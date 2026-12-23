@@ -86,6 +86,9 @@ pub struct RuntimeIntrospection {
     pub habit_runner: HabitRunnerSlot,
 }
 
+/// The agent's other machines, filled once the daemon knows of them.
+pub type CopiesSlot = Arc<std::sync::OnceLock<Arc<crate::heart::copies::Copies>>>;
+
 pub struct DaemonTools {
     desk: DeskRecord,
     bundle_root: PathBuf,
@@ -98,6 +101,7 @@ pub struct DaemonTools {
     mcp_tools: Option<Arc<McpClientTools>>,
     runtime_info: RuntimeIntrospection,
     steering: Option<Arc<Steering>>,
+    copies: CopiesSlot,
 }
 
 /// The sense that knows where people who share their location are.
@@ -182,6 +186,7 @@ impl DaemonTools {
             mcp_tools: None,
             runtime_info: RuntimeIntrospection::default(),
             steering: None,
+            copies: Arc::default(),
         }
     }
 
@@ -213,6 +218,11 @@ impl DaemonTools {
     }
 
     /// Lets `steer_session` reach the turns running now.
+    pub fn with_copies(mut self, copies: CopiesSlot) -> Self {
+        self.copies = copies;
+        self
+    }
+
     pub fn with_steering(mut self, steering: Option<Arc<Steering>>) -> Self {
         self.steering = steering;
         self
@@ -683,6 +693,7 @@ impl DaemonTools {
         input: &Value,
         call_id: &str,
         ctx: &ToolContext,
+        cancel: &CancelToken,
     ) -> Result<String, String> {
         if ctx.trust < Trust::Friend {
             return Err(format!(
@@ -709,6 +720,25 @@ impl DaemonTools {
                  effective trust is {:?}. Send the text alone.",
                 ctx.trust
             ));
+        }
+        let host = self.host();
+        let away = !host.as_ref().is_some_and(|h| h.is_connected(sense));
+        if let Some(copies) = self.copies.get().filter(|c| away && c.has_others()) {
+            if !files.is_empty() {
+                return Err(harness_gap(format!(
+                    "sense `{sense}` isn't connected on this machine, and files can't go through \
+                     another one yet; text alone can. Nothing was sent."
+                )));
+            }
+            let paused = self.store.as_ref().map(|s| s.flag("paused"));
+            if !matches!(paused, None | Some(Ok(false))) {
+                return Err("you are paused, so nothing was sent".into());
+            }
+            let key =
+                self.send_message_key(&ctx.session_id, action_id(ctx, call_id), &to, text, &[]);
+            return copies
+                .send_through_another(sense, &ctx.session_id, ctx.trust, &key, input, cancel)
+                .map_err(|e| e.why);
         }
         let host = self.connected_host(sense)?;
         let attachments = host
@@ -1030,6 +1060,8 @@ impl DaemonTools {
             None => (false, BTreeMap::new()),
         };
 
+        let copies = self.copies.get();
+        let elsewhere = copies.map(|c| c.senses_elsewhere()).unwrap_or_default();
         let mut sense_entries = Vec::new();
         for (name, enabled) in &self.runtime_info.configured_senses {
             let connected = host.as_ref().is_some_and(|h| h.is_connected(name));
@@ -1057,6 +1089,7 @@ impl DaemonTools {
                 "enabled": enabled,
                 "connected": connected,
                 "status": status,
+                "connected_on": elsewhere.get(name),
                 "paused": sense_paused_map.get(name).copied().unwrap_or(paused),
                 "health": health,
             }));
@@ -1383,12 +1416,12 @@ impl ToolExecutor for DaemonTools {
             .with_effect(Effect::Write, false),
             ToolDescriptor::new(
                 "send_message",
-                "Send a message to a conversation through a connected sense. Files go before the text, by absolute path: images, PDF, plain text, audio or MP4, up to 25 MiB each and 10 per message, on a sense that sends files. With `in_reply_to` it answers one earlier message inline. In the chat you are answering it replaces your final text, so send the answer with it. The same text to the same chat within 10 minutes is refused. From another session, text alone to a chat with a running turn goes out in or right after that turn (receipt `handed`); otherwise the receipt has `message_id` and the files sent.",
+                "Send a message to a conversation through a sense connected on this machine or another of yours; one on another machine takes up to a minute, and its receipt has `via`. Files go before the text, by absolute path: images, PDF, plain text, audio or MP4, up to 25 MiB each and 10 per message, on a sense that sends files. With `in_reply_to` it answers one earlier message inline. In the chat you are answering it replaces your final text, so send the answer with it. The same text to the same chat within 10 minutes is refused. From another session, text alone to a chat with a running turn goes out in or right after that turn (receipt `handed`); otherwise the receipt has `message_id` and the files sent.",
                 json!({
                     "type": "object",
                     "required": ["sense", "conversation_id"],
                     "properties": {
-                        "sense": {"type": "string", "description": "Target connected sense id (for example `teams`, `imessage`, `mail`, `a2a`, or `ahp`)."},
+                        "sense": {"type": "string", "description": "Target sense id (for example `teams`, `imessage`, `mail`, `a2a`, or `ahp`)."},
                         "conversation_id": {"type": "string", "description": "Destination conversation, chat, or peer identifier (for a2a, the peer's did:key). A session id (`<sense>:<conversation_id>`) works too."},
                         "in_reply_to": {"type": "string", "description": IN_REPLY_TO},
                         "text": {"type": "string", "description": "Outbound message text to deliver; a caption when files are attached. Required unless `attachments` names a file."},
@@ -1539,7 +1572,7 @@ impl ToolExecutor for DaemonTools {
             "sense_status" => self.sense_status(ctx),
             "report_friction" => self.report_friction(&call.input, ctx),
             "resolve_friction" => self.resolve_friction(&call.input, ctx),
-            "send_message" => self.send_message(&call.input, &call.id, ctx),
+            "send_message" => self.send_message(&call.input, &call.id, ctx, cancel),
             "voice_call" => self.voice_call(&call.input, &call.id, ctx),
             "steer_session" => self.steer_session(&call.input, ctx),
             "peek_session" => self.peek_session(&call.input, ctx),
@@ -1813,6 +1846,8 @@ pub struct BaseToolsSpec<'a> {
     pub session_locks: SessionLocks,
     /// The turns running now, so `steer_session` can reach one; `None` where nothing runs.
     pub steering: Option<Arc<Steering>>,
+    /// The agent's other machines, for a sense that isn't connected here.
+    pub copies: CopiesSlot,
     pub extra: Vec<Arc<dyn ToolExecutor>>,
 }
 
@@ -1941,6 +1976,7 @@ pub fn build_base_tools_with_credentials(
             .with_sense_host(spec.sense_host)
             .with_session_locks(spec.session_locks)
             .with_steering(spec.steering)
+            .with_copies(spec.copies)
             .with_mcp_tools(Arc::clone(&spec.mcp_tools))
             .with_runtime_info(spec.runtime_info);
     let mut schedule_tools = ScheduleTools::new(Arc::clone(&spec.store), Arc::clone(&spec.clock))

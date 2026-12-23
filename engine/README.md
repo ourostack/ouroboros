@@ -183,6 +183,12 @@ A task switched off (`enabled: false`) on one copy is off on that copy only. Can
 
 `cargo test -p ouro-cli --test ouro-cli two_machines -- --ignored` checks this with two real daemons on one machine. It takes about 15 minutes.
 
+#### Sending through another machine
+
+`send_message` and the Control API's send work on every copy, wherever the sense is connected. When it isn't connected here, this copy leaves the message for a machine that has it, sealed on the bundle's git remote under `refs/ouro/calls/`, and waits for the receipt, which comes back under `refs/ouro/answers/` with `via` naming that machine. It usually takes 10 to 20 seconds, because each machine looks for messages every 10 seconds. `sense_status` shows where each sense is connected. Files can't be sent this way yet.
+
+The answer says "Nothing was sent" only when that is certain. If the other machine goes quiet for 3 minutes first, the message is taken back and the answer says it may have gone out. The same text from the same session within a day asks about that message again, and brings its receipt or sends it once. A message that machine couldn't send within 3 minutes is never sent later on its own.
+
 #### One answer per message
 
 No copy answers for the agent as a whole: there is no lease, leader or standby, and two copies can be answering two people at the same moment. A deployment that needs exactly one machine answering at a time can't get it from the copies.
@@ -208,7 +214,7 @@ The copies tell each other what they did in small encrypted notes on the bundle'
 
 **Don't start a second copy whose iMessage or mail sense is on** until someone has checked, on two real Macs, that both give one message the same id. The copies tell a message by its id, so if the ids differ, both answer it.
 
-**If the key leaks**, treat every note pushed so far as read by others: they hold chat names, scheduled-task prompts and when each turn ran. Then run this on one machine:
+**If the key leaks**, treat every note pushed so far as read by others: they hold chat names, scheduled-task prompts, when each turn ran and the text of messages sent through another machine. Whoever has the key and can push to the remote can also have the agent send a message. Then run this on one machine:
 
 ```bash
 ouro vault copies-key --agent <agent> --new
