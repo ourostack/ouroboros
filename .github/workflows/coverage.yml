@@ -726,6 +726,11 @@ jobs:
           echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
           echo "publishing @ouro.bot/cli with dist-tag ${TAG}"
 
+      # npm installs everything the package's lockfile lists, so it ships without the development tools.
+      - name: Leave the development tools out of the package
+        if: steps.release-version.outputs.release == 'true'
+        run: node scripts/production-lock.cjs
+
       - name: Publish @ouro.bot/cli
         if: steps.release-version.outputs.release == 'true'
         run: node scripts/npm-publish-idempotency.cjs publish "${{ steps.cli-publish-tag.outputs.tag }}"

@@ -1,0 +1,1 @@
+- Installing `@ouro.bot/cli` no longer downloads the tools Ouroboros is developed with (its test runner, linter and compiler): 185 packages and about 120 MB less.
