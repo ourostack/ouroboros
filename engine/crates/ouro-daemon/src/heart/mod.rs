@@ -17,11 +17,12 @@ use ouro_core::{OsRng, random_hex};
 
 impl crate::Daemon {
     /// Wakes the agent once, now, with `prompt`: a one-shot scheduled task of its own, so it
-    /// waits for no chat.
-    pub(crate) fn wake_agent(&self, title: String, prompt: String) -> crate::Result<()> {
+    /// waits for no chat. Answers the task's id.
+    pub(crate) fn wake_agent(&self, title: String, prompt: String) -> crate::Result<String> {
         let now_ms = self.clock().now_ms();
+        let id = format!("task-{now_ms}-{}", random_hex(&OsRng, 4));
         self.arc_store()?.create_scheduled_task(&ScheduledTask {
-            id: format!("task-{now_ms}-{}", random_hex(&OsRng, 4)),
+            id: id.clone(),
             title,
             prompt,
             schedule: ouro_arc::format_iso8601_utc(now_ms),
@@ -39,6 +40,6 @@ impl crate::Daemon {
             trust: Some("family".into()),
         })?;
         self.mark_snapshots_dirty();
-        Ok(())
+        Ok(id)
     }
 }

@@ -6,8 +6,8 @@ use ouro_arc::{events_log_path, parse_iso8601_utc_ms};
 use ouro_core::ManualClock;
 use ouro_daemon::Daemon;
 use ouro_daemon::senses::peers::{
-    DARK_AFTER, Peer, READ_EVERY, Seen, check, dark_prompt, observe, peers, probe_card, recovery,
-    report, spawn, told,
+    CHECK_EVERY, DARK_AFTER, Peer, READ_EVERY, Seen, check, dark_prompt, names_an_upgrade, observe,
+    peers, probe_card, recovery, report, spawn, told,
 };
 use serde_json::{Value, json};
 use std::cell::{Cell, RefCell};
@@ -36,6 +36,10 @@ fn bundle(dir: &Path, peers: Option<serde_json::Value>) -> PathBuf {
         std::fs::write(dir.join("peers.json"), peers.to_string()).unwrap();
     }
     root
+}
+
+fn idle(_: &str) -> bool {
+    false
 }
 
 fn no_kvm(_: &str) -> bool {
@@ -101,22 +105,26 @@ fn a_peer_is_dark_after_three_misses_and_back_when_it_answers() {
     };
     let mut seen = Seen::default();
     for _ in 1..DARK_AFTER {
-        assert_eq!(observe(&mut seen, &peer, false), None);
+        assert_eq!(observe(&mut seen, &peer, false, &idle), None);
     }
     assert_eq!(
-        observe(&mut seen, &peer, false).as_deref(),
+        observe(&mut seen, &peer, false, &idle).as_deref(),
         Some("a2a Ouroboros dark aris-mac-mini")
     );
-    assert_eq!(observe(&mut seen, &peer, false), None, "dark is said once");
     assert_eq!(
-        observe(&mut seen, &peer, true).as_deref(),
+        observe(&mut seen, &peer, false, &idle),
+        None,
+        "dark is said once"
+    );
+    assert_eq!(
+        observe(&mut seen, &peer, true, &idle).as_deref(),
         Some("a2a Ouroboros back aris-mac-mini")
     );
-    assert_eq!(observe(&mut seen, &peer, true), None);
+    assert_eq!(observe(&mut seen, &peer, true, &idle), None);
     assert_eq!(seen, Seen::default());
     // One miss and an answer is no event.
-    assert_eq!(observe(&mut seen, &peer, false), None);
-    assert_eq!(observe(&mut seen, &peer, true), None);
+    assert_eq!(observe(&mut seen, &peer, false, &idle), None);
+    assert_eq!(observe(&mut seen, &peer, true, &idle), None);
 }
 
 #[test]
@@ -128,7 +136,14 @@ fn the_dark_prompt_tells_a_dead_agent_from_a_gone_machine() {
         host: "aris-mac-mini".into(),
     };
     let kept = |host: &str| host == "aris-mac-mini";
-    let says = |tailnet| dark_prompt(&peer, "timed out", &recovery(&peer.host, tailnet, &kept));
+    let says = |tailnet| {
+        dark_prompt(
+            &peer,
+            DARK_AFTER,
+            "timed out",
+            &recovery(&peer.host, tailnet, &kept),
+        )
+    };
     let (up, gone, unknown) = (says(Some(true)), says(Some(false)), says(None));
     for text in [&up, &gone, &unknown] {
         for want in [
@@ -202,13 +217,13 @@ fn a_dark_peer_wakes_the_agent_once_and_its_return_is_heard() {
     .unwrap();
     for _ in 1..DARK_AFTER {
         assert!(
-            check(&daemon, &probe, &no_kvm, &no_doctor)
+            check(&daemon, &probe, &idle, &no_kvm, &no_doctor)
                 .unwrap()
                 .is_empty()
         );
     }
     assert_eq!(
-        check(&daemon, &probe, &no_kvm, &no_doctor).unwrap(),
+        check(&daemon, &probe, &idle, &no_kvm, &no_doctor).unwrap(),
         vec!["a2a Ouroboros dark aris-mac-mini"]
     );
     let tasks = daemon.arc_store().unwrap().list_scheduled_tasks().unwrap();
@@ -229,7 +244,7 @@ fn a_dark_peer_wakes_the_agent_once_and_its_return_is_heard() {
     // A daemon that starts again reads what was seen: no second wake while it stays dark.
     let again = Daemon::open(&root).unwrap();
     assert!(
-        check(&again, &probe, &no_kvm, &no_doctor)
+        check(&again, &probe, &idle, &no_kvm, &no_doctor)
             .unwrap()
             .is_empty()
     );
@@ -245,7 +260,7 @@ fn a_dark_peer_wakes_the_agent_once_and_its_return_is_heard() {
 
     mini_up.set(true);
     assert_eq!(
-        check(&again, &probe, &no_kvm, &no_doctor).unwrap(),
+        check(&again, &probe, &idle, &no_kvm, &no_doctor).unwrap(),
         vec!["a2a Ouroboros back aris-mac-mini"]
     );
     let log = std::fs::read_to_string(events_log_path(&root)).unwrap();
@@ -253,6 +268,89 @@ fn a_dark_peer_wakes_the_agent_once_and_its_return_is_heard() {
         log,
         "a2a Ouroboros dark aris-mac-mini\na2a Ouroboros back aris-mac-mini\n"
     );
+}
+
+/// Butler's ships on 2026-12-23: he stopped answering for a few minutes while the upgrader ran, and
+/// the 03:04Z wake started at 03:10Z, four minutes after he was back.
+#[test]
+fn a_planned_ship_wakes_nobody_and_one_that_hangs_still_does() {
+    let dir = tempfile::tempdir().unwrap();
+    let daemon = a2a_daemon(
+        dir.path(),
+        json!([{"name": "Butler", "did": "did:key:b", "url": "http://sanctuary:18940"}]),
+    );
+    let (up, shipping) = (Cell::new(false), Cell::new(true));
+    let look = |times: u32| -> Vec<String> {
+        let probe = |_: &Peer| match up.get() {
+            true => Ok(json!({})),
+            false => Err("connection refused".to_string()),
+        };
+        let upgrading = |host: &str| host == "sanctuary" && shipping.get();
+        (0..times)
+            .flat_map(|_| check(&daemon, &probe, &upgrading, &no_kvm, &no_doctor).unwrap())
+            .collect()
+    };
+    let wakes = || {
+        let tasks = daemon.arc_store().unwrap().list_scheduled_tasks().unwrap();
+        tasks
+            .into_iter()
+            .map(|t| (t.status, t.prompt))
+            .collect::<Vec<_>>()
+    };
+    // Dark for longer than it takes to be called dark, then back, with the upgrader running.
+    assert!(look(DARK_AFTER + 3).is_empty());
+    up.set(true);
+    assert!(look(1).is_empty());
+    assert!(wakes().is_empty());
+
+    // An upgrader that ends and leaves him down wakes the agent at the next check.
+    up.set(false);
+    assert!(look(DARK_AFTER + 3).is_empty());
+    shipping.set(false);
+    assert_eq!(look(2), ["a2a Butler dark sanctuary"]);
+    assert_eq!(wakes().len(), 1);
+    assert!(
+        wakes()[0].1.contains("has not answered for 7 minutes"),
+        "{}",
+        wakes()[0].1
+    );
+    // Back before that wake started: it is cancelled.
+    up.set(true);
+    assert_eq!(look(1), ["a2a Butler back sanctuary"]);
+    assert_eq!(wakes()[0].0, "cancelled");
+
+    // An upgrade that hangs: dark once he has been silent for READ_EVERY.
+    up.set(false);
+    shipping.set(true);
+    let hung = (READ_EVERY.as_secs() / CHECK_EVERY.as_secs()) as u32;
+    assert!(look(hung - 1).is_empty());
+    assert_eq!(look(1), ["a2a Butler dark sanctuary"]);
+    let live = wakes()
+        .into_iter()
+        .filter(|w| w.0 == "active")
+        .collect::<Vec<_>>();
+    assert_eq!(live.len(), 1);
+    assert!(live[0].1.contains("has not answered for 30 minutes"));
+}
+
+#[test]
+fn an_upgrade_is_known_by_its_command_line() {
+    for ship in [
+        "/usr/local/bin/node /tmp/ouro-ship-0.1.0-alpha.2555/sanctuary-butler-upgrade.mjs upgrade 0.1.0-alpha.2555",
+        "/Users/me/.local/bin/ouro-v2 update --version v2-alpha.68",
+    ] {
+        assert!(names_an_upgrade(&format!("/sbin/init\n{ship}\n")), "{ship}");
+    }
+    for other in [
+        "node /opt/ouro/dist/heart/daemon/daemon-entry.js --package-managed-agent butler",
+        "/Users/me/.local/bin/ouro-v2 up",
+        "vi ouro-v2 update",
+        "apt upgrade",
+        "node",
+        "",
+    ] {
+        assert!(!names_an_upgrade(other), "{other}");
+    }
 }
 
 #[test]
@@ -270,7 +368,7 @@ fn a_peer_whose_senses_outlive_its_daemon_is_dark() {
                     ..peer.clone()
                 })
             };
-            check(&daemon, &probe, &no_kvm, &no_doctor).unwrap()
+            check(&daemon, &probe, &idle, &no_kvm, &no_doctor).unwrap()
         })
         .collect();
     assert_eq!(lines.len(), 2, "{lines:?}");
@@ -288,12 +386,20 @@ fn a_dark_peer_behind_a_proxy_is_named_by_its_last_card() {
     let root = daemon.bundle().root();
     let says = |machine: &str| {
         let card = json!({"metadata": {"ouro": {"machine": machine}}});
-        check(&daemon, &|_: &Peer| Ok(card.clone()), &no_kvm, &no_doctor).unwrap()
+        check(
+            &daemon,
+            &|_: &Peer| Ok(card.clone()),
+            &idle,
+            &no_kvm,
+            &no_doctor,
+        )
+        .unwrap()
     };
     let miss = || {
         check(
             &daemon,
             &|_: &Peer| Err("refused".into()),
+            &idle,
             &no_kvm,
             &no_doctor,
         )
@@ -326,6 +432,7 @@ fn a_bundle_without_peers_writes_nothing() {
         check(
             &daemon,
             &|_: &Peer| Err("unused".into()),
+            &idle,
             &no_kvm,
             &no_doctor
         )
@@ -416,7 +523,7 @@ fn doctor_sees_the_watched_peers_only_with_the_a2a_sense_on() {
     assert_eq!(report(&off, None, &probe, &no_kvm), None);
     let daemon = a2a_daemon(dir.path(), two_peers());
     for _ in 0..DARK_AFTER {
-        check(&daemon, &probe, &no_kvm, &no_doctor).unwrap();
+        check(&daemon, &probe, &idle, &no_kvm, &no_doctor).unwrap();
     }
     let got = report(&daemon, None, &probe, &no_kvm).unwrap();
     assert_eq!(got["peers"][0]["dark"], true);
@@ -457,7 +564,11 @@ fn a_peers_red_doctor_line_wakes_the_agent_once_and_doctor_says_when_it_was_read
     let round = |lines: Result<Vec<Value>, String>| {
         *answer.borrow_mut() = lines;
         clock.advance(READ_EVERY.as_millis() as u64);
-        assert!(check(&daemon, &probe, &no_kvm, &doctor).unwrap().is_empty());
+        assert!(
+            check(&daemon, &probe, &idle, &no_kvm, &doctor)
+                .unwrap()
+                .is_empty()
+        );
         let mut tasks = daemon.arc_store().unwrap().list_scheduled_tasks().unwrap();
         tasks.sort_by_key(|t| t.created_at_ms);
         tasks
@@ -480,7 +591,7 @@ fn a_peers_red_doctor_line_wakes_the_agent_once_and_doctor_says_when_it_was_read
     assert!(first[0].prompt.contains("has 1 line(s)"));
 
     // Within the half hour it isn't asked again.
-    check(&daemon, &probe, &no_kvm, &doctor).unwrap();
+    check(&daemon, &probe, &idle, &no_kvm, &doctor).unwrap();
     assert_eq!(asked.borrow().len(), 1);
 
     // The same problem, older, wakes nobody; nor does a read that fails, which doctor shows.
@@ -509,7 +620,7 @@ fn a_peers_red_doctor_line_wakes_the_agent_once_and_doctor_says_when_it_was_read
     clock.advance(half_hour);
     let now_ms = daemon.clock().now_ms();
     told(daemon.bundle().root(), &["ouroboros"], now_ms).unwrap();
-    check(&daemon, &probe, &no_kvm, &doctor).unwrap();
+    check(&daemon, &probe, &idle, &no_kvm, &doctor).unwrap();
     assert_eq!(asked.borrow().len(), before);
     let got = report(&daemon, None, &probe, &no_kvm).unwrap();
     assert_eq!(got["peers"][0]["doctor_read_ago_ms"], 0);

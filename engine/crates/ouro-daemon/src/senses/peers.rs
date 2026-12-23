@@ -5,8 +5,10 @@
 //! Each minute it asks every peer with a `url` for its agent card. A peer that misses
 //! [`DARK_AFTER`] checks in a row is dark: the events log gets `a2a <peer> dark <machine>`, and the
 //! agent is woken at once by a one-shot scheduled task that names the machine and how to bring
-//! it back. When the peer answers again the log gets `a2a <peer> back <machine>`. What it last saw
-//! is kept in `state/events/a2a-peers.json`, so a restart neither repeats a wake nor misses one.
+//! it back. While an upgrade is running on the peer's machine it isn't called dark yet, for up to
+//! [`READ_EVERY`], so a planned ship wakes nobody and one that hangs still does. When the peer
+//! answers again the log gets `a2a <peer> back <machine>`, and a wake that hasn't started is
+//! cancelled. What it last saw is kept in `state/events/a2a-peers.json`, so a restart neither repeats a wake nor misses one.
 //!
 //! A peer can also answer and still be half alive: a sense down, a lane without its credential. So
 //! each peer's own doctor is read too, on its machine over ssh, by the agent and machine its card
@@ -56,6 +58,9 @@ pub struct Peer {
 pub struct Seen {
     pub misses: u32,
     pub dark: bool,
+    /// The task that woke the agent for it.
+    #[serde(default)]
+    pub wake: Option<String>,
     /// The machine its last good card named.
     pub machine: Option<String>,
     /// What was last read of its own doctor.
@@ -112,6 +117,26 @@ pub fn told(root: &Path, peers: &[&str], now_ms: u64) -> std::io::Result<()> {
 
 /// Reads the doctor of an agent, given its machine and its name, as its lines.
 pub type ReadDoctor<'a> = &'a dyn Fn(&str, &str) -> Result<Vec<Value>, String>;
+
+/// Whether an Ouro upgrade is running on `host`, by its process list over ssh. A machine that
+/// can't be asked counts as no.
+pub fn upgrading(host: &str) -> bool {
+    let mut cmd = Command::new("ssh");
+    cmd.args(["-o", "BatchMode=yes", "-o", "ConnectTimeout=10", host])
+        .arg("ps -axo args || ps -eo args");
+    crate::credentials::output_by(&mut cmd, Some(Instant::now() + READ_TIMEOUT))
+        .is_ok_and(|out| names_an_upgrade(&String::from_utf8_lossy(&out.stdout)))
+}
+
+/// Whether one of these command lines is Ouro's `upgrade` or `update`, run directly or by `node`.
+pub fn names_an_upgrade(commands: &str) -> bool {
+    commands.lines().any(|line| {
+        let mut words = line.split_whitespace().peekable();
+        words.next_if(|w| w.rsplit('/').next() == Some("node"));
+        words.next().is_some_and(|program| program.contains("ouro"))
+            && matches!(words.next(), Some("upgrade" | "update"))
+    })
+}
 
 /// Runs `agent`'s own doctor on `host` over ssh and answers its lines.
 pub fn read_doctor(host: &str, agent: &str) -> Result<Vec<Value>, String> {
@@ -213,15 +238,22 @@ pub fn peers(bundle_root: &Path) -> Vec<Peer> {
         .collect()
 }
 
-/// The event line for one check of `peer`, if its state flipped, updating `seen`.
-pub fn observe(seen: &mut Seen, peer: &Peer, answered: bool) -> Option<String> {
+/// The event line for one check of `peer`, if its state flipped, updating `seen`. `upgrading`
+/// says whether an upgrade is running there, which is asked only when the peer would go dark.
+pub fn observe(
+    seen: &mut Seen,
+    peer: &Peer,
+    answered: bool,
+    upgrading: &dyn Fn(&str) -> bool,
+) -> Option<String> {
     if answered {
         seen.misses = 0;
         return std::mem::take(&mut seen.dark)
             .then(|| format!("a2a {} back {}", peer.name, peer.host));
     }
     seen.misses = seen.misses.saturating_add(1);
-    if seen.misses >= DARK_AFTER && !seen.dark {
+    let long = CHECK_EVERY * seen.misses >= READ_EVERY;
+    if seen.misses >= DARK_AFTER && !seen.dark && (long || !upgrading(&peer.host)) {
         seen.dark = true;
         return Some(format!("a2a {} dark {}", peer.name, peer.host));
     }
@@ -287,7 +319,7 @@ pub fn recovery(host: &str, tailnet: Option<bool>, kvm: &dyn Fn(&str) -> bool) -
 }
 
 /// What the agent is told when `peer` goes dark, with how to bring it back ([`recovery`]).
-pub fn dark_prompt(peer: &Peer, why: &str, recovery: &str) -> String {
+pub fn dark_prompt(peer: &Peer, misses: u32, why: &str, recovery: &str) -> String {
     format!(
         "{name}, your A2A peer on {host}, has not answered for {mins} minutes ({url}: {why}). \
          You are on another machine, so bringing it back may be yours. {recovery} Its lanes' work \
@@ -298,18 +330,20 @@ pub fn dark_prompt(peer: &Peer, why: &str, recovery: &str) -> String {
          events log when it answers again.",
         name = peer.name,
         host = peer.host,
-        mins = DARK_AFTER as u64 * CHECK_EVERY.as_secs() / 60,
+        mins = u64::from(misses) * CHECK_EVERY.as_secs() / 60,
         url = peer.card_url,
     )
 }
 
 /// Checks every peer once with `probe` (`Ok` when its card answered), writes the lines for
-/// those that flipped, wakes the agent for each that went dark (`kvm` as in [`recovery`]) and
-/// for each whose own `doctor`, by its machine and agent, has a line that turned red, and keeps
+/// those that flipped, wakes the agent for each that went dark (`upgrading` as in [`observe`],
+/// `kvm` as in [`recovery`]), cancels that wake if the peer is back before it starts, wakes it for
+/// each whose own `doctor`, by its machine and agent, has a line that turned red, and keeps
 /// what it saw. Returns the lines written.
 pub fn check(
     daemon: &Daemon,
     probe: &dyn Fn(&Peer) -> Result<Value, String>,
+    upgrading: &dyn Fn(&str) -> bool,
     kvm: &dyn Fn(&str) -> bool,
     doctor: ReadDoctor<'_>,
 ) -> std::io::Result<Vec<String>> {
@@ -354,13 +388,21 @@ pub fn check(
                 }
             }
         }
-        let Some(line) = observe(seen, &peer, result.is_ok()) else {
+        let on = |host: &str| tailnet.get(host) != Some(&false) && upgrading(host);
+        let Some(line) = observe(seen, &peer, result.is_ok(), &on) else {
             continue;
         };
         if seen.dark {
             let why = result.err().unwrap_or_default();
             let how = recovery(&peer.host, tailnet.get(&peer.host).copied(), kvm);
-            wake(daemon, &peer, &why, &how)?;
+            seen.wake = Some(wake(daemon, &peer, seen.misses, &why, &how)?);
+        } else if let Some(id) = seen.wake.take() {
+            let arc = daemon.arc_store().map_err(std::io::Error::other)?;
+            let task = arc.get_scheduled_task(&id).map_err(std::io::Error::other)?;
+            if task.is_some_and(|t| t.body.status == "active") {
+                arc.cancel_scheduled_task(&id)
+                    .map_err(std::io::Error::other)?;
+            }
         }
         lines.push(line);
     }
@@ -382,11 +424,17 @@ fn red_prompt(name: &str, host: &str, agent: &str, fresh: &[String]) -> String {
     )
 }
 
-fn wake(daemon: &Daemon, peer: &Peer, why: &str, how: &str) -> std::io::Result<()> {
-    daemon
+fn wake(
+    daemon: &Daemon,
+    peer: &Peer,
+    misses: u32,
+    why: &str,
+    how: &str,
+) -> std::io::Result<String> {
+    let id = daemon
         .wake_agent(
             format!("{} on {} is dark", peer.name, peer.host),
-            dark_prompt(peer, &daemon.redactor().redact(why), how),
+            dark_prompt(peer, misses, &daemon.redactor().redact(why), how),
         )
         .map_err(std::io::Error::other)?;
     let now_ms = daemon.clock().now_ms();
@@ -395,7 +443,7 @@ fn wake(daemon: &Daemon, peer: &Peer, why: &str, how: &str) -> std::io::Result<(
             .attr("peer", peer.name.clone())
             .attr("host", peer.host.clone()),
     );
-    Ok(())
+    Ok(id)
 }
 
 /// Fetches a peer's agent card. A card that names another agent's DID is not this peer's answer,
@@ -420,7 +468,8 @@ pub fn spawn(daemon: Arc<Daemon>, stop: Arc<(Mutex<bool>, Condvar)>) {
         .name("ouro-peer-watch".into())
         .spawn(move || {
             while !crate::senses::events::wait_stopped(&stop, CHECK_EVERY) {
-                if let Err(error) = check(&daemon, &probe_card, &kvm_here, &read_doctor) {
+                if let Err(error) = check(&daemon, &probe_card, &upgrading, &kvm_here, &read_doctor)
+                {
                     let now_ms = daemon.clock().now_ms();
                     daemon.telemetry_sink().emit(
                         TelemetryEvent::new("senses", "a2a_peer_watch_failed", Level::Warn, now_ms)

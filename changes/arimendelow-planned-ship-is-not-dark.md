@@ -1,0 +1,1 @@
+Your agent is no longer woken because a peer on another machine is dark while an Ouro upgrade is running there. If the upgrade ends and the peer stays down, or the peer has been silent for 30 minutes, it is woken as before. A wake that hasn't started when the peer answers again is cancelled.
