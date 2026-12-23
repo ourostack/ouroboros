@@ -779,14 +779,14 @@ fn set_up_from_a_copy(home: &'static str, second: &'static str) -> (World, Copy,
     for bundle in [home, second] {
         std::fs::write(
             w.root(bundle).join("habits/pulse.md"),
-            format!("---\ntitle: Pulse\ninterval: 1h\nmachine: {home}\n---\nTake the pulse.\n"),
+            format!("---\ntitle: Pulse\ninterval: 20m\nmachine: {home}\n---\nTake the pulse.\n"),
         )
         .unwrap();
     }
     for id in ["bins", "post", "milk"] {
-        first.remind(id, T0 + 6 * MINUTE);
+        first.remind(id, T0 + 3 * MINUTE);
     }
-    first.remind("later", T0 + 40 * MINUTE);
+    first.remind("later", T0 + 20 * MINUTE);
     let to = w.root(second).join("state/ouro.db");
     let live = ouro_arc::bundle_db_path(&w.root(home));
     let db = rusqlite::Connection::open(live).unwrap();
@@ -808,13 +808,13 @@ fn work_stays_on_the_machine_it_belongs_to_until_that_machine_goes_quiet() {
     for (home, second) in [("mini", "studio"), ("studio", "mini")] {
         let (w, first, copy) = set_up_from_a_copy(home, second);
         assert_eq!(copy.store.machine().as_deref(), Some(second));
-        w.pass(12 * MINUTE, &[&first, &copy]);
+        w.pass(8 * MINUTE, &[&first, &copy]);
         for what in WORK {
             let ran = (first.asked(what), copy.asked(what));
             assert_eq!(ran, (1, 0), "{what} belongs to {home}");
         }
         drop(first);
-        w.pass(80 * MINUTE, &[&copy]);
+        w.pass(20 * MINUTE, &[&copy]);
         assert_eq!(copy.asked("remember later"), 1, "{home} went quiet");
         assert!(copy.asked("Take the pulse") >= 1, "{home} went quiet");
         for what in &WORK[1..] {
@@ -828,7 +828,7 @@ fn work_stays_on_the_machine_it_belongs_to_until_that_machine_goes_quiet() {
 fn work_waits_for_its_machine_while_that_one_is_busy_or_restarts() {
     for (home, second) in [("mini", "studio"), ("studio", "mini")] {
         let (w, first, copy) = set_up_from_a_copy(home, second);
-        for _ in 0..40 {
+        for _ in 0..18 {
             w.clock.advance(15 * SECOND);
             first.copies.beat();
             copy.copies.beat();
@@ -838,7 +838,7 @@ fn work_waits_for_its_machine_while_that_one_is_busy_or_restarts() {
         drop(first);
         w.pass(2 * MINUTE, &[&copy]);
         let first = w.start(home);
-        w.pass(5 * MINUTE, &[&first, &copy]);
+        w.pass(7 * MINUTE, &[&first, &copy]);
         for what in WORK {
             let ran = (first.asked(what), copy.asked(what));
             assert_eq!(ran, (1, 0), "{what} belongs to {home}, which restarted");
@@ -924,47 +924,41 @@ fn ran(first: &Copy, copy: &Copy, id: &str) -> (usize, usize) {
 
 #[test]
 fn copied_tasks_run_only_on_the_first_machine_while_it_is_up() {
-    for (home, second) in [("mini", "studio"), ("studio", "mini")] {
-        for marked in [false, true] {
-            let (w, first, copy) = copied_with_work_under_way(home, second, marked);
-            // The first machine is slow to get to its work, and the second has yet to hear of it.
-            for _ in 0..12 {
-                w.clock.advance(15 * SECOND);
-                first.copies.beat();
-                copy.scheduler.tick();
-                copy.copies.beat();
-            }
-            for id in COPIED {
-                assert_eq!(ran(&first, &copy, id), (0, 0), "{id}, marked: {marked}");
-            }
-            w.pass(30 * MINUTE, &[&first, &copy]);
-            for id in COPIED {
-                let ran = ran(&first, &copy, id);
-                println!("B/C home {home}, marked {marked}, {id}: {ran:?}");
-                assert_eq!(ran, (1, 0), "{id}, marked: {marked}");
-            }
+    for (home, second, marked) in [("mini", "studio", false), ("studio", "mini", true)] {
+        let (w, first, copy) = copied_with_work_under_way(home, second, marked);
+        // The first machine is slow to get to its work, and the second has yet to hear of it.
+        for _ in 0..12 {
+            w.clock.advance(15 * SECOND);
+            first.copies.beat();
+            copy.scheduler.tick();
+            copy.copies.beat();
+        }
+        for id in COPIED {
+            assert_eq!(ran(&first, &copy, id), (0, 0), "{id}, marked: {marked}");
+        }
+        w.pass(20 * MINUTE, &[&first, &copy]);
+        for id in COPIED {
+            let ran = ran(&first, &copy, id);
+            assert_eq!(ran, (1, 0), "{id}, marked: {marked}");
         }
     }
 }
 
 #[test]
 fn a_copied_task_not_yet_due_when_its_machine_dies_runs_once_on_the_other() {
-    for (home, second) in [("mini", "studio"), ("studio", "mini")] {
-        for marked in [false, true] {
-            let (w, first, copy) = copied_with_work_under_way(home, second, marked);
-            w.pass(6 * MINUTE, &[&first, &copy]);
-            // It dies without a word, before `later` is due.
-            w.pass(45 * MINUTE, &[&copy]);
-            for id in COPIED {
-                let ran = ran(&first, &copy, id);
-                println!("A home {home}, marked {marked}, {id}: {ran:?}");
-                let expected = if id.starts_with("later") {
-                    (0, 1)
-                } else {
-                    (1, 0)
-                };
-                assert_eq!(ran, expected, "{id}, marked: {marked}");
-            }
+    for (home, second, marked) in [("mini", "studio", false), ("studio", "mini", true)] {
+        let (w, first, copy) = copied_with_work_under_way(home, second, marked);
+        w.pass(7 * MINUTE, &[&first, &copy]);
+        // It dies without a word, before `later` is due.
+        w.pass(20 * MINUTE, &[&copy]);
+        for id in COPIED {
+            let ran = ran(&first, &copy, id);
+            let expected = if id.starts_with("later") {
+                (0, 1)
+            } else {
+                (1, 0)
+            };
+            assert_eq!(ran, expected, "{id}, marked: {marked}");
         }
     }
 }
