@@ -224,7 +224,7 @@ impl ArcStore {
     }
 
     /// Forgets what was recorded before `before_ms` about how messages were answered: which turn
-    /// each joined, and which were settled or left unanswered. Nothing reads it once a message is
+    /// each joined, which were settled or left unanswered, and which answers never left. Nothing reads it once a message is
     /// older than the window for owed ones. Returns how many records it dropped.
     pub fn forget_answers(&self, before_ms: u64) -> Result<usize> {
         let before = to_i64(before_ms, "before_ms")?;
@@ -233,7 +233,8 @@ impl ArcStore {
                 "DELETE FROM control_flags WHERE changed_at_ms < ?1 AND (\
                  (name > 'joined:' AND name < 'joined;') \
                  OR (name > 'owed-settled:' AND name < 'owed-settled;') \
-                 OR (name > 'unanswered:' AND name < 'unanswered;'))",
+                 OR (name > 'unanswered:' AND name < 'unanswered;') \
+                 OR (name > 'unsent:' AND name < 'unsent;'))",
                 params![before],
             )?)
         })

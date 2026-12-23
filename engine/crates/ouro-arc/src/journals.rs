@@ -131,9 +131,10 @@ pub struct RecentTurn {
     /// That call's own limit, from its start.
     #[serde(default)]
     pub limit_ms: u64,
-    /// It is `done`, but nothing shows that its answer went out.
+    /// Whether an answer of its may have reached the chat: `false` when each certainly never left
+    /// ([`ArcStore::mark_unsent`]), `None` when it gave none or its build doesn't say.
     #[serde(default)]
-    pub unsent: bool,
+    pub went_out: Option<bool>,
 }
 
 const RECENT_TURNS_SQL: &str = "\
@@ -155,15 +156,12 @@ SELECT i.idempotency_key,
        END,
        coalesce((SELECT b.generation FROM runtime_blobs b WHERE b.key =
                  'session_history:' || json_extract(i.payload, '$.session')), 0),
-       EXISTS (SELECT 1 FROM side_effect_journal j
-               WHERE j.idempotency_key > 'out:' || i.idempotency_key || ':'
-               AND j.idempotency_key < 'out:' || i.idempotency_key || ';')
-       AND NOT EXISTS (SELECT 1 FROM side_effect_journal j
-                       WHERE j.idempotency_key > 'out:' || i.idempotency_key || ':'
-                       AND j.idempotency_key < 'out:' || i.idempotency_key || ';'
-                       AND j.receipt IS NOT NULL)
-       AND NOT EXISTS (SELECT 1 FROM control_flags f
-                       WHERE f.name = 'owed-settled:' || i.idempotency_key AND f.value = 1)
+       (SELECT max(NOT (j.receipt IS NULL AND j.attempts = 1
+                        AND EXISTS (SELECT 1 FROM control_flags f
+                                    WHERE f.name = 'unsent:' || j.idempotency_key AND f.value = 1)))
+        FROM side_effect_journal j
+        WHERE j.idempotency_key > 'out:' || i.idempotency_key || ':'
+        AND j.idempotency_key < 'out:' || i.idempotency_key || ';')
 FROM inbound_journal i JOIN turn_attempts t ON t.inbound_key = i.idempotency_key
 WHERE i.received_at_ms >= ?1
 ORDER BY i.seq DESC LIMIT ?2";
@@ -464,7 +462,7 @@ impl ArcStore {
                     trail: r.get::<_, i64>(4)?.unsigned_abs(),
                     call: 0,
                     limit_ms: 0,
-                    unsent: r.get(5)?,
+                    went_out: r.get(5)?,
                 })
             })?;
             Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
@@ -921,6 +919,12 @@ impl ArcStore {
             let payload = load_side_effect_payload_with_approval(tx, key)?;
             Ok((record, payload))
         })
+    }
+
+    /// Records that the first attempt at `key` certainly never left. It says nothing of a later
+    /// attempt.
+    pub fn mark_unsent(&self, key: &str, now_ms: u64) -> Result<()> {
+        self.set_flag(&format!("unsent:{key}"), true, now_ms)
     }
 
     /// Re-attempts a record left `attempted` using the identical key. Only targets that
