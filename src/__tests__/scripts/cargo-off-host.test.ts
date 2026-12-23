@@ -18,7 +18,7 @@ function git(cwd: string, ...args: string[]) {
 
 // A clone whose origin is a local folder, a `gh` that answers as GitHub would, and a `rustup` that
 // says it was the one called.
-function setUp({ workflowOnMain = true, code = 0, finishes = true } = {}) {
+function setUp({ workflowOnMain = true, code = 0, finishes = true, answers = [] as string[] } = {}) {
   const base = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "cargo-off-host-")))
   tempDirs.push(base)
   const bare = path.join(base, "origin.git")
@@ -57,11 +57,14 @@ case "$*" in
   *dispatches*) cat > "${base}/request"; git -C "${bare}" for-each-ref --format='%(refname)' refs/run > "${base}/refs"; echo 7 ;;
   *jobs/9/logs*) cat "${base}/log" ;;
   *runs/7/jobs*) echo 9 ;;
-  *runs/7*) echo completed ;;
+  *runs/7*) next=$(head -1 "${base}/answers"); sed -i.bak 1d "${base}/answers"; echo "\${next:-completed}" ;;
 esac
 `,
     { mode: 0o755 },
   )
+  // What GitHub says of the run, one answer a look, until it says it is completed.
+  fs.writeFileSync(path.join(base, "answers"), answers.map((answer) => `${answer}\n`).join(""))
+  fs.writeFileSync(path.join(bin, "sleep"), "#!/bin/bash\n", { mode: 0o755 })
 
   const cargo = (args: string[], cwd = path.join(repo, "engine"), extra: NodeJS.ProcessEnv = {}) =>
     childProcess.spawnSync(shim, args, {
@@ -136,6 +139,14 @@ describe("engine/tools/cargo", { timeout: 60_000 }, () => {
     const { base, cargo } = setUp({ workflowOnMain: false })
     expect(cargo(["test"]).stdout).toBe("on this Mac: test\n")
     expect(cargo(["test"], base).stdout).toBe("on this Mac: test\n")
+  })
+
+  it("waits for a run GitHub doesn't show yet, and gives up on one that is gone", () => {
+    const missing = "gh: Not Found (HTTP 404)"
+    expect(setUp({ answers: [missing, "queued"] }).cargo(["test"]).status).toBe(0)
+    const gone = setUp({ answers: ["queued", missing] }).cargo(["test"])
+    expect(gone.status).toBe(1)
+    expect(gone.stderr).toContain("can't follow")
   })
 
   it("says so, and how to run it here, when the runner stops early", () => {
