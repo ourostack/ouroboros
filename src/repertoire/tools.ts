@@ -360,6 +360,10 @@ function ouroShellRiskReason(command: string): string | null {
   const tokens = shellTokens(command)
   if (tokens[0] !== "ouro") return null
 
+  if (/[{$]/.test(command)) {
+    return "shell line has { or $, which the shell may turn into other words than the ones read here; write the ouro command out in full."
+  }
+
   const first = tokens[1] ?? ""
   const declared = declaredOuroCommand(tokens.slice(1))
   if (declared && READ_ONLY_OURO_SHELL_COMMANDS.has(declared)) {
