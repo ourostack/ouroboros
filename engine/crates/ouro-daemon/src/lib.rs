@@ -682,7 +682,7 @@ pub struct Daemon {
     state: OnceLock<Arc<SharedState>>,
     /// This machine's id; asked for once the state opens unless given.
     machine: Option<String>,
-    copies: OnceLock<Arc<heart::copies::Copies>>,
+    copies: hands::tools::CopiesSlot,
     /// Serializes cold initialization of [`Self::state`] (and cold [`Self::open_arc_readonly`]
     /// checks) so concurrent callers inside one daemon open a single shared SQLite connection.
     state_init: Mutex<()>,
@@ -1861,7 +1861,7 @@ impl Daemon {
             policy: PolicyEngine::default(),
             state: OnceLock::new(),
             machine: None,
-            copies: OnceLock::new(),
+            copies: Arc::default(),
             state_init: Mutex::new(()),
             sense_host: Arc::clone(&sense_host),
             session_locks: Arc::new(Mutex::new(HashMap::new())),
@@ -2214,6 +2214,7 @@ impl Daemon {
                 runtime_info: self.runtime_introspection(),
                 session_locks: Arc::clone(&self.session_locks),
                 steering: Some(Arc::clone(&self.steering)),
+                copies: Arc::clone(&self.copies),
                 extra: self.extra_tools.clone(),
             },
             Some(Arc::clone(&self.credentials)),
@@ -2404,6 +2405,34 @@ impl Daemon {
             action_key: None,
         };
         Ok(tools.execute(call, &ctx))
+    }
+
+    /// Makes a `send_message` call another of the agent's machines left for this one. The policy
+    /// there let it through.
+    pub(crate) fn send_for_another(
+        &self,
+        call: &heart::copies::Call,
+    ) -> std::result::Result<String, String> {
+        let ctx = ToolContext {
+            bundle_id: self.bundle().agent.name.clone(),
+            session_id: call.session.clone(),
+            trust: call.trust,
+            approved: true,
+            subagent_depth: 0,
+            action_key: Some(call.id.clone()),
+        };
+        let send = ouro_core::ToolCall {
+            id: call.id.clone(),
+            name: "send_message".into(),
+            input: call.input.clone(),
+        };
+        let state = self.ensure_state().map_err(|e| e.to_string())?;
+        let out = state.base_tools.execute(&send, &ctx);
+        if out.is_error {
+            Err(out.content)
+        } else {
+            Ok(out.content)
+        }
     }
 
     /// Returns the sorted tool descriptors available to turns in this daemon.

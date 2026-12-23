@@ -46,6 +46,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
+mod calls;
+pub use calls::{Call, NoReceipt};
+
 const REFS: &str = "refs/ouro/copies/";
 const MINUTE: u64 = 60_000;
 /// How often a copy with company publishes its note and reads the others'.
@@ -115,6 +118,9 @@ struct Note {
     /// What it says about Teams ([`teams_endpoint`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     teams: Option<Word>,
+    /// Its build sends for another machine ([`calls`]).
+    #[serde(default)]
+    takes_calls: bool,
 }
 
 /// A run a restart cut off that won't be gone on with.
@@ -373,6 +379,7 @@ pub struct Copies {
     git: Mutex<()>,
     stop: AtomicBool,
     kicked: (Mutex<bool>, Condvar),
+    calls: calls::Calls,
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -504,7 +511,7 @@ fn make_key(bundle: &Path) -> std::io::Result<()> {
     writeln!(file, "{}", BASE64.encode(bytes))
 }
 
-fn seal(note: &Note, key: &XChaCha20Poly1305) -> Option<String> {
+fn seal(note: &impl Serialize, key: &XChaCha20Poly1305) -> Option<String> {
     let mut sealed = vec![0; 24];
     getrandom::fill(&mut sealed).ok()?;
     let text = serde_json::to_vec(note).ok()?;
@@ -513,7 +520,7 @@ fn seal(note: &Note, key: &XChaCha20Poly1305) -> Option<String> {
     Some(BASE64.encode(sealed))
 }
 
-fn unseal(line: &str, key: &XChaCha20Poly1305) -> Option<Note> {
+fn unseal<T: serde::de::DeserializeOwned>(line: &str, key: &XChaCha20Poly1305) -> Option<T> {
     let sealed = BASE64.decode(line).ok()?;
     let (nonce, text) = sealed.split_at_checked(24)?;
     let text = key.decrypt(XNonce::from_slice(nonce), text).ok()?;
@@ -537,7 +544,7 @@ fn read_notes(place: &Place) -> Option<(Vec<Note>, Unread)> {
         let mut parts = line.splitn(3, ' ');
         let machine = parts.next()?.trim_start_matches(REFS);
         let at: u64 = parts.next()?.parse().ok()?;
-        let note = key.as_ref().and_then(|k| unseal(parts.next()?, k));
+        let note: Option<Note> = key.as_ref().and_then(|k| unseal(parts.next()?, k));
         match note.filter(|n| n.machine == machine) {
             Some(note) => notes.push(note),
             None => unread.push((machine.to_string(), at * 1_000)),
@@ -568,11 +575,22 @@ impl Copies {
             git: Mutex::new(()),
             stop: AtomicBool::new(false),
             kicked: (Mutex::new(false), Condvar::new()),
+            calls: calls::Calls::default(),
         }
     }
 
     fn git(&self, args: &[&str], stdin: Option<&str>) -> Result<String, String> {
-        let mut c = git_in(&self.place.repo());
+        self.git_at(&self.place.repo(), args, stdin, &self.stop)
+    }
+
+    fn git_at(
+        &self,
+        repo: &Path,
+        args: &[&str],
+        stdin: Option<&str>,
+        stop: &AtomicBool,
+    ) -> Result<String, String> {
+        let mut c = git_in(repo);
         // The bundle's own settings say how to reach and sign in to its remote.
         let config = self.place.bundle.join(".git/config");
         c.arg("-c")
@@ -582,7 +600,7 @@ impl Copies {
             let in_bundle = |args: &[&str]| {
                 let mut c = git_in(bundle);
                 c.args(args);
-                run_until(c, None, GIT_LIMIT, &self.stop)
+                run_until(c, None, GIT_LIMIT, stop)
             };
             let agent = bundle.file_stem().unwrap_or_default().to_string_lossy();
             let taken = format!("--remotes={}", self.place.remote);
@@ -591,7 +609,7 @@ impl Copies {
         }
         c.args(["-c", "core.bare=true", "--git-dir=."]);
         c.args(args);
-        run_until(c, stdin, GIT_LIMIT, &self.stop).map(|s| s.trim().to_string())
+        run_until(c, stdin, GIT_LIMIT, stop).map(|s| s.trim().to_string())
     }
 
     /// Makes the notes' repository.
@@ -751,6 +769,7 @@ impl Copies {
             turns_since_ms,
             given_up,
             teams: here.teams,
+            takes_calls: self.calls.made_here(),
         })
     }
 
@@ -1245,8 +1264,12 @@ impl Copies {
 
     /// Runs the beats on a thread of their own until the handle is dropped.
     pub fn start(self: &Arc<Self>) -> Beating {
-        let copies = Arc::clone(self);
+        let (copies, calls) = (Arc::clone(self), Arc::clone(self));
         Beating {
+            calls: std::thread::Builder::new()
+                .name("ouro-calls".into())
+                .spawn(move || calls.look_for_calls())
+                .ok(),
             thread: std::thread::Builder::new()
                 .name("ouro-copies".into())
                 .spawn(move || copies.run())
@@ -1294,6 +1317,7 @@ pub fn meet(daemon: &Arc<Daemon>, host: Option<&Arc<Host>>) -> Option<Beating> {
         log,
     ));
     daemon.set_copies(Arc::clone(&copies));
+    copies.make_calls_with(daemon);
     if let Some(host) = host {
         host.set_copies(copies.clone());
     }
@@ -1306,6 +1330,8 @@ pub fn meet(daemon: &Arc<Daemon>, host: Option<&Arc<Host>>) -> Option<Beating> {
 pub struct Beating {
     copies: Arc<Copies>,
     thread: Option<std::thread::JoinHandle<()>>,
+    /// Sends for the other machines.
+    calls: Option<std::thread::JoinHandle<()>>,
     /// Who takes Teams; stopped with the beats.
     teams: Option<teams_endpoint::Watching>,
 }
@@ -1314,9 +1340,13 @@ impl Drop for Beating {
     fn drop(&mut self) {
         // Its last word goes out with the stopped note, not after it.
         drop(self.teams.take());
+        self.copies.calls.stop();
         self.copies.stop.store(true, Ordering::SeqCst);
         self.copies.kick();
-        if let Some(thread) = self.thread.take() {
+        for thread in [self.calls.take(), self.thread.take()]
+            .into_iter()
+            .flatten()
+        {
             let _ = thread.join();
         }
     }

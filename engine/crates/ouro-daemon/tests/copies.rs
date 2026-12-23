@@ -8,7 +8,7 @@ use ouro_arc::{ArcStore, ScheduledTask};
 use ouro_core::redact::SecretRedactor;
 use ouro_core::{
     CancelToken, Clock, ManualClock, ModelError, ModelEvent, ModelExecutor, ModelRequest,
-    ModelStream, StopReason,
+    ModelStream, StopReason, Trust,
 };
 use ouro_daemon::credentials::CredentialManager;
 use ouro_daemon::hands::mcp_client::{McpClientTools, McpEntryTransport, McpServerEntry};
@@ -16,8 +16,8 @@ use ouro_daemon::heart::copies::{
     COPIES_ONE_MACHINE, COPIES_TOO_FEW, Copies, Here, Place, health, report, report_at,
 };
 use ouro_daemon::{
-    BackgroundScheduler, Daemon, SchedulerConfig, SyntheticModel, build_sense_host,
-    ensure_sense_token,
+    BackgroundScheduler, ControlConfig, ControlServer, Daemon, SchedulerConfig, SyntheticModel,
+    build_sense_host, ensure_sense_token,
 };
 use ouro_mind::LaneName;
 use ouro_sense_host::host::{Copies as _, Host};
@@ -293,6 +293,8 @@ impl World {
             daemon.telemetry_sink(),
         ));
         daemon.set_copies(copies.clone());
+        copies.make_calls_with(&daemon);
+        daemon.attach_sense_host(host.clone());
         host.set_copies(copies.clone());
         let sent = Arc::default();
         let (_, token) = ensure_sense_token(&root, "imessage").unwrap();
@@ -2344,6 +2346,246 @@ fn a_message_that_failed_before_the_copy_is_left_to_its_machine_while_its_sense_
     let here = w.teams_on(&first);
     w.pass_for_chats_while_busy(5 * MINUTE, &[&first, &second]);
     assert_eq!((sent_by(&here), sent_by(&there)), (1, 0));
+}
+
+/// Has `from` send `text` to a Teams chat from its session `cli:here`, on a thread of its own.
+fn sending(
+    from: &Copy,
+    text: &str,
+    key: &'static str,
+) -> JoinHandle<Result<String, ouro_daemon::heart::copies::NoReceipt>> {
+    let copies = Arc::clone(&from.copies);
+    let input = json!({"sense": "teams", "conversation_id": "chat-ari", "text": text});
+    std::thread::spawn(move || {
+        let cancel = CancelToken::new();
+        copies.send_through_another("teams", "cli:here", Trust::Family, key, &input, &cancel)
+    })
+}
+
+/// Two copies that have heard each other, Teams being on the first alone.
+fn teams_on_the_first() -> (World, Copy, Copy, Chatting) {
+    let w = World::new();
+    let (first, second) = (w.start("mini"), w.start("studio"));
+    let teams = w.teams_on(&first);
+    w.pass(MINUTE, &[&first, &second]);
+    (w, first, second, teams)
+}
+
+/// Lets `up` go on, making calls, until `send` has an end.
+fn until_sent<T>(w: &World, up: &[&Copy], send: JoinHandle<T>) -> T {
+    let until = std::time::Instant::now() + Duration::from_secs(120);
+    while !send.is_finished() {
+        assert!(std::time::Instant::now() < until, "it still waits");
+        w.pass(15 * SECOND, up);
+        for copy in up {
+            copy.copies.make_calls();
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    send.join().unwrap()
+}
+
+#[test]
+fn a_message_goes_out_once_through_the_copy_that_has_the_sense() {
+    let (w, first, second, teams) = teams_on_the_first();
+    let on = second.copies.senses_elsewhere();
+    assert_eq!(on["teams"], ["mini"]);
+    let up = [&first, &second];
+    // The second time, the sender was cut off after it had its receipt and calls again.
+    for _ in 0..2 {
+        let receipt = until_sent(&w, &up, sending(&second, "ready", "call-1")).unwrap();
+        let receipt: Value = serde_json::from_str(&receipt).unwrap();
+        assert_eq!(
+            (&receipt["delivered"], &receipt["via"]),
+            (&json!(true), &json!("mini"))
+        );
+        assert_eq!(*teams.sent.lock().unwrap(), ["ready"]);
+    }
+    // Nothing is left behind on the remote.
+    let left = Command::new("git")
+        .args(["for-each-ref", "refs/ouro/calls", "refs/ouro/answers"])
+        .current_dir(w.dir.path().join("remote.git"))
+        .output()
+        .unwrap();
+    assert_eq!(String::from_utf8_lossy(&left.stdout), "");
+}
+
+#[test]
+fn a_sender_that_restarts_while_it_waits_gets_the_answer_to_the_call_it_left() {
+    let (w, first, second, teams) = teams_on_the_first();
+    let waiting = sending(&second, "ready", "call-1");
+    let refs = w.dir.path().join("remote.git/refs/ouro/calls/mini");
+    let until = std::time::Instant::now() + Duration::from_secs(30);
+    while !refs.exists() {
+        assert!(std::time::Instant::now() < until, "the call never left");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    first.copies.make_calls();
+    // Another daemon on the same database sends the same words under another key.
+    let again = w.start("studio");
+    w.pass(MINUTE, &[&first, &again]);
+    let said = until_sent(&w, &[&first, &again], sending(&again, "ready", "call-2"));
+    assert!(said.is_ok(), "{said:?}");
+    assert_eq!(sent_by(&teams), 1);
+    drop(waiting);
+}
+
+#[test]
+fn a_call_to_a_copy_that_goes_quiet_is_taken_back_and_not_made_hours_later() {
+    let (w, first, second, teams) = teams_on_the_first();
+    let said = until_sent(&w, &[&second], sending(&second, "dinner?", "call-1")).unwrap_err();
+    assert!(
+        !said.never_sent && said.why.contains("may have"),
+        "{said:?}"
+    );
+    w.pass(60 * MINUTE, &[&second]);
+    w.pass(MINUTE, &[&first, &second]);
+    first.copies.make_calls();
+    assert_eq!(sent_by(&teams), 0);
+    // The same words again ask about the same call.
+    let said = until_sent(
+        &w,
+        &[&first, &second],
+        sending(&second, "dinner?", "call-2"),
+    );
+    assert!(said.is_ok(), "{said:?}");
+    assert_eq!(sent_by(&teams), 1);
+}
+
+#[test]
+fn the_send_tool_and_the_control_api_reach_a_sense_on_another_machine() {
+    let (w, first, second, teams) = teams_on_the_first();
+    let up = [&first, &second];
+    let input = json!({"sense": "teams", "conversation_id": "chat-ari", "text": "from the tool"});
+    *w.tool.lock().unwrap() = Some(("send_message", input));
+    second.remind("tell", w.clock.now_ms());
+    let until = std::time::Instant::now() + Duration::from_secs(60);
+    let scheduler = Arc::clone(&second.scheduler);
+    let turn = std::thread::spawn(move || scheduler.tick());
+    while sent_by(&teams) == 0 {
+        assert!(std::time::Instant::now() < until, "the tool sent nothing");
+        first.copies.make_calls();
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    turn.join().unwrap();
+    let server = ControlServer::start(
+        second.daemon.clone(),
+        second.model.clone(),
+        Some(second.host.clone()),
+        ControlConfig::default(),
+    )
+    .unwrap();
+    let client = server.client();
+    let send = std::thread::spawn(move || {
+        client.send_sense_message(
+            "teams",
+            &json!({"conversation_id": "chat-ari", "text": "from the api"}),
+        )
+    });
+    let receipt = until_sent(&w, &up, send).unwrap();
+    assert_eq!(
+        (&receipt["ok"], &receipt["via"]),
+        (&json!(true), &json!("mini"))
+    );
+    assert_eq!(
+        *teams.sent.lock().unwrap(),
+        ["from the tool", "from the api"]
+    );
+}
+
+/// The text goes out, and word of it can't get back before that machine goes quiet.
+#[test]
+fn a_message_whose_receipt_was_lost_is_not_known_and_asking_again_brings_the_receipt() {
+    for restarts in [false, true] {
+        let (w, mut first, second, mut teams) = teams_on_the_first();
+        let hook = w.dir.path().join("remote.git/hooks/update");
+        std::fs::create_dir_all(hook.parent().unwrap()).unwrap();
+        std::fs::write(
+            &hook,
+            "#!/bin/sh\ncase $1 in refs/ouro/answers/*) exit 1;; esac\n",
+        )
+        .unwrap();
+        #[cfg(unix)]
+        std::fs::set_permissions(&hook, std::os::unix::fs::PermissionsExt::from_mode(0o755))
+            .unwrap();
+        let send = sending(&second, "ready", "call-1");
+        let until = std::time::Instant::now() + Duration::from_secs(60);
+        while sent_by(&teams) == 0 {
+            assert!(std::time::Instant::now() < until, "it never went out");
+            first.copies.make_calls();
+        }
+        let went_out = Arc::clone(&teams.sent);
+        let said = until_sent(&w, &[&second], send).unwrap_err();
+        assert!(
+            !said.never_sent && said.why.contains("may have"),
+            "{said:?}"
+        );
+        std::fs::remove_file(&hook).unwrap();
+        if restarts {
+            teams.sense.shutdown();
+            drop(first);
+            first = w.start("mini");
+            teams = w.teams_on(&first);
+        }
+        w.pass(MINUTE, &[&first, &second]);
+        let said = until_sent(&w, &[&first, &second], sending(&second, "ready", "call-2"));
+        let receipt: Value = serde_json::from_str(&said.unwrap()).unwrap();
+        assert_eq!(receipt["delivered"], true, "{receipt}");
+        let mut texts = went_out.lock().unwrap().clone();
+        if restarts {
+            texts.extend(teams.sent.lock().unwrap().clone());
+        }
+        assert_eq!(texts, ["ready"], "restarts: {restarts}");
+    }
+}
+
+#[test]
+fn a_call_its_sender_could_not_take_back_is_not_made_hours_later() {
+    let (w, first, second, teams) = teams_on_the_first();
+    let send = sending(&second, "dinner?", "call-1");
+    let refs = w.dir.path().join("remote.git/refs/ouro/calls/mini");
+    let until = std::time::Instant::now() + Duration::from_secs(30);
+    while !refs.exists() {
+        assert!(std::time::Instant::now() < until, "the call never left");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let (remote, away) = (w.dir.path().join("remote.git"), w.dir.path().join("away"));
+    std::fs::rename(&remote, &away).unwrap();
+    assert!(!until_sent(&w, &[&second], send).unwrap_err().never_sent);
+    std::fs::rename(&away, &remote).unwrap();
+    w.pass(60 * MINUTE, &[&second]);
+    w.pass(MINUTE, &[&first, &second]);
+    first.copies.make_calls();
+    assert_eq!(sent_by(&teams), 0);
+}
+
+#[test]
+fn a_message_no_copy_can_send_is_said_to_be_unsent_and_why() {
+    let w = World::new();
+    let (first, second) = (w.start("mini"), w.start("studio"));
+    w.pass(MINUTE, &[&first, &second]);
+    let said = sending(&second, "ready", "a").join().unwrap().unwrap_err();
+    assert!(
+        said.never_sent && said.why.contains("any other of your machines"),
+        "{said:?}"
+    );
+    let teams = w.teams_on(&first);
+    w.pass(MINUTE, &[&first, &second]);
+    w.pass(6 * MINUTE, &[&second]);
+    let said = sending(&second, "ready", "b").join().unwrap().unwrap_err();
+    assert!(
+        said.never_sent && said.why.contains("mini had it"),
+        "{said:?}"
+    );
+    // One whose notes can't be read lately may have it.
+    std::fs::rename(w.dir.path().join("remote.git"), w.dir.path().join("away")).unwrap();
+    w.pass(6 * MINUTE, &[&second]);
+    let said = sending(&second, "ready", "c").join().unwrap().unwrap_err();
+    assert!(
+        said.never_sent && said.why.contains("can't be told"),
+        "{said:?}"
+    );
+    assert_eq!(sent_by(&teams), 0);
 }
 
 /// Waits, with no time passing for the copies, until one of `copies` has answered: the first in
