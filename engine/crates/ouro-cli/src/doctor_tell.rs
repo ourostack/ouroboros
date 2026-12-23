@@ -359,7 +359,8 @@ mod tests {
         assert_eq!(cleared.len(), 1);
         assert!(told.remove(&cleared[0]).unwrap().contains(sonnet));
 
-        let (fresh, cleared) = news(&run(&[]), &told);
+        let none = run(&[]);
+        let (fresh, cleared) = news(&none, &told);
         assert!(fresh.is_empty());
         assert_eq!(cleared.len(), 1);
         assert!(told[&cleared[0]].contains(gpt));

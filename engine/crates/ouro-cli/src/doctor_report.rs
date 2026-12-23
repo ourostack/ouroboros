@@ -745,6 +745,7 @@ fn copies_line(copies: &Value) -> Line {
         fix: Some(fix),
         actor: Some(actor.into()),
         problem: Some(problem.into()),
+        ..Line::default()
     }
 }
 
@@ -799,6 +800,7 @@ fn teams_bot_line(copies: &Value) -> Option<Line> {
         problem: Some(fix.clone()),
         fix: Some(fix),
         actor: Some(actor.into()),
+        ..Line::default()
     };
     let (agent, human) = ("agent-runnable", "human-choice");
     let words: Vec<&Value> = copies
@@ -1177,6 +1179,7 @@ fn mcp_lines(mcp: &Value) -> Vec<Line> {
                 fix: Some(fix),
                 actor: Some("agent-runnable".into()),
                 problem: Some(format!("mcp_server_failed:{name}")),
+                ..Line::default()
             }
         })
         .collect();
@@ -1504,6 +1507,7 @@ pub(crate) fn lines(data: &Value) -> Vec<Line> {
             problem: build["fix"]
                 .as_str()
                 .map(ouro_daemon::senses::peers::steady),
+            ..Line::default()
         });
     }
     let update = &data["auto_update"];
