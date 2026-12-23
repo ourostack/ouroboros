@@ -1,0 +1,1 @@
+- When iMessage is signed out on the Mac that sends your agent's messages, the doctor now says so and names the Mac user to sign in on. Before, it only said that BlueBubbles had failed. This needs BlueBubbles' Private API to be on.

@@ -481,6 +481,25 @@ impl BlueBubblesApi {
             .map(drop)
     }
 
+    /// The Mac user whose Messages has no iMessage account in use, so nothing goes out or comes
+    /// in. `None` when one is, and when BlueBubbles can't tell: it needs its Private API for this.
+    pub fn signed_out_user(&self) -> Option<String> {
+        let read = |path: &str| {
+            let url = self.endpoint(path)?;
+            handle_json_response(path, self.agent.get(&url).call(), &self.password)
+        };
+        let account = read("api/v1/icloud/account").ok()?["data"].take();
+        // Messages gives no account at all then. `server/info` still names the last one used.
+        let none = |key: &str| account.get(key).is_some_and(Value::is_null);
+        if !(none("apple_id") && none("active_alias")) {
+            return None;
+        }
+        let info = read("api/v1/server/info").unwrap_or_default();
+        let computer = info["data"]["computer_id"].as_str().unwrap_or_default();
+        let user = computer.split('@').next().filter(|user| !user.is_empty());
+        Some(user.unwrap_or("the Messages user").to_string())
+    }
+
     pub fn check_health(&self) -> Result<(), RpcError> {
         let path = "api/v1/server/info";
         let url = self.endpoint(path)?;
