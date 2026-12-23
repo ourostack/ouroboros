@@ -425,7 +425,7 @@ mod tests {
 
     #[test]
     fn an_update_job_starts_once_with_the_agents_own_program() {
-        let calls = RefCell::default();
+        let calls: RefCell<Vec<String>> = RefCell::default();
         let plists = [("bot.ouro.v2.slugger", UP.to_vec())];
         let agents = Path::new("/agents");
         let submit = |fails: &[&str]| {
