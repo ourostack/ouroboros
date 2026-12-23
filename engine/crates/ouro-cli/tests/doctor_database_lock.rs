@@ -140,7 +140,7 @@ fn doctor_reports_a_lost_lock_and_leaves_the_database_alone() {
             .unwrap();
         file.seek(SeekFrom::Start(UNUSED)).unwrap();
         file.write_all(b"kept").unwrap();
-        for more in [&[][..], &["--fix"][..]] {
+        for more in [&[][..], &["--probe", "--fix"][..]] {
             let report = doctor(&root, dir.path(), more);
             let after = std::fs::read(shm(&root)).unwrap();
             assert!(
