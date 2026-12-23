@@ -1,0 +1,1 @@
+A product built on the harness, such as the Butler, can live in its own repository: the package now opens the core modules the Butler uses by name (for example `@ouro.bot/cli/heart/identity`) and ships their type declarations. Every other module stays closed, and `docs/extension-api.json` lists what is open.

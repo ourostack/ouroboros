@@ -28,7 +28,231 @@
   ],
   "exports": {
     ".": "./dist/heart/daemon/daemon-cli.js",
-    "./runOuroCli": "./dist/heart/daemon/daemon-cli.js"
+    "./runOuroCli": "./dist/heart/daemon/daemon-cli.js",
+    "./a2a/delegated-command-grants": {
+      "types": "./dist/a2a/delegated-command-grants.d.ts",
+      "default": "./dist/a2a/delegated-command-grants.js"
+    },
+    "./a2a/escalation-grants": {
+      "types": "./dist/a2a/escalation-grants.d.ts",
+      "default": "./dist/a2a/escalation-grants.js"
+    },
+    "./a2a/replay-harness": {
+      "types": "./dist/a2a/replay-harness.d.ts",
+      "default": "./dist/a2a/replay-harness.js"
+    },
+    "./arc/cares": {
+      "types": "./dist/arc/cares.d.ts",
+      "default": "./dist/arc/cares.js"
+    },
+    "./arc/obligations": {
+      "types": "./dist/arc/obligations.d.ts",
+      "default": "./dist/arc/obligations.js"
+    },
+    "./eval/transport/telegram-turn": {
+      "types": "./dist/eval/transport/telegram-turn.d.ts",
+      "default": "./dist/eval/transport/telegram-turn.js"
+    },
+    "./extension/friends": {
+      "types": "./dist/extension/friends.d.ts",
+      "default": "./dist/extension/friends.js"
+    },
+    "./heart/approval-store": {
+      "types": "./dist/heart/approval-store.d.ts",
+      "default": "./dist/heart/approval-store.js"
+    },
+    "./heart/atomic-file": {
+      "types": "./dist/heart/atomic-file.d.ts",
+      "default": "./dist/heart/atomic-file.js"
+    },
+    "./heart/awaiting/a2a-await-delivery": {
+      "types": "./dist/heart/awaiting/a2a-await-delivery.d.ts",
+      "default": "./dist/heart/awaiting/a2a-await-delivery.js"
+    },
+    "./heart/awaiting/await-parser": {
+      "types": "./dist/heart/awaiting/await-parser.d.ts",
+      "default": "./dist/heart/awaiting/await-parser.js"
+    },
+    "./heart/core": {
+      "types": "./dist/heart/core.d.ts",
+      "default": "./dist/heart/core.js"
+    },
+    "./heart/daemon/cli-commands/failure-code": {
+      "types": "./dist/heart/daemon/cli-commands/failure-code.d.ts",
+      "default": "./dist/heart/daemon/cli-commands/failure-code.js"
+    },
+    "./heart/daemon/container-runtime": {
+      "types": "./dist/heart/daemon/container-runtime.d.ts",
+      "default": "./dist/heart/daemon/container-runtime.js"
+    },
+    "./heart/daemon/daemon": {
+      "types": "./dist/heart/daemon/daemon.d.ts",
+      "default": "./dist/heart/daemon/daemon.js"
+    },
+    "./heart/daemon/daemon-bootstrap-startup": {
+      "types": "./dist/heart/daemon/daemon-bootstrap-startup.d.ts",
+      "default": "./dist/heart/daemon/daemon-bootstrap-startup.js"
+    },
+    "./heart/daemon/daemon-health": {
+      "types": "./dist/heart/daemon/daemon-health.d.ts",
+      "default": "./dist/heart/daemon/daemon-health.js"
+    },
+    "./heart/daemon/scheduler-attestation": {
+      "types": "./dist/heart/daemon/scheduler-attestation.d.ts",
+      "default": "./dist/heart/daemon/scheduler-attestation.js"
+    },
+    "./heart/daemon/supercronic-supervisor": {
+      "types": "./dist/heart/daemon/supercronic-supervisor.d.ts",
+      "default": "./dist/heart/daemon/supercronic-supervisor.js"
+    },
+    "./heart/external-events/router": {
+      "types": "./dist/heart/external-events/router.d.ts",
+      "default": "./dist/heart/external-events/router.js"
+    },
+    "./heart/frontend-socket-client": {
+      "types": "./dist/heart/frontend-socket-client.d.ts",
+      "default": "./dist/heart/frontend-socket-client.js"
+    },
+    "./heart/identity": {
+      "types": "./dist/heart/identity.d.ts",
+      "default": "./dist/heart/identity.js"
+    },
+    "./heart/machine-identity": {
+      "types": "./dist/heart/machine-identity.d.ts",
+      "default": "./dist/heart/machine-identity.js"
+    },
+    "./heart/product/active": {
+      "types": "./dist/heart/product/active.d.ts",
+      "default": "./dist/heart/product/active.js"
+    },
+    "./heart/product/types": {
+      "types": "./dist/heart/product/types.d.ts",
+      "default": "./dist/heart/product/types.js"
+    },
+    "./heart/provider-credentials": {
+      "types": "./dist/heart/provider-credentials.d.ts",
+      "default": "./dist/heart/provider-credentials.js"
+    },
+    "./heart/provider-ping": {
+      "types": "./dist/heart/provider-ping.d.ts",
+      "default": "./dist/heart/provider-ping.js"
+    },
+    "./heart/run-ledger": {
+      "types": "./dist/heart/run-ledger.d.ts",
+      "default": "./dist/heart/run-ledger.js"
+    },
+    "./heart/runtime-credentials": {
+      "types": "./dist/heart/runtime-credentials.d.ts",
+      "default": "./dist/heart/runtime-credentials.js"
+    },
+    "./heart/session-events": {
+      "types": "./dist/heart/session-events.d.ts",
+      "default": "./dist/heart/session-events.js"
+    },
+    "./heart/session-path": {
+      "types": "./dist/heart/session-path.d.ts",
+      "default": "./dist/heart/session-path.js"
+    },
+    "./heart/source-grounding": {
+      "types": "./dist/heart/source-grounding.d.ts",
+      "default": "./dist/heart/source-grounding.js"
+    },
+    "./heart/sqlite": {
+      "types": "./dist/heart/sqlite.d.ts",
+      "default": "./dist/heart/sqlite.js"
+    },
+    "./heart/tool-approval": {
+      "types": "./dist/heart/tool-approval.d.ts",
+      "default": "./dist/heart/tool-approval.js"
+    },
+    "./heart/turn-context": {
+      "types": "./dist/heart/turn-context.d.ts",
+      "default": "./dist/heart/turn-context.js"
+    },
+    "./mind/bundle-manifest": {
+      "types": "./dist/mind/bundle-manifest.d.ts",
+      "default": "./dist/mind/bundle-manifest.js"
+    },
+    "./mind/context": {
+      "types": "./dist/mind/context.d.ts",
+      "default": "./dist/mind/context.js"
+    },
+    "./mind/house-names": {
+      "types": "./dist/mind/house-names.d.ts",
+      "default": "./dist/mind/house-names.js"
+    },
+    "./mind/session-transaction": {
+      "types": "./dist/mind/session-transaction.d.ts",
+      "default": "./dist/mind/session-transaction.js"
+    },
+    "./nerves/runtime": {
+      "types": "./dist/nerves/runtime.d.ts",
+      "default": "./dist/nerves/runtime.js"
+    },
+    "./repertoire/mcp-manager": {
+      "types": "./dist/repertoire/mcp-manager.d.ts",
+      "default": "./dist/repertoire/mcp-manager.js"
+    },
+    "./repertoire/relationship-authorization": {
+      "types": "./dist/repertoire/relationship-authorization.d.ts",
+      "default": "./dist/repertoire/relationship-authorization.js"
+    },
+    "./repertoire/tool-arguments": {
+      "types": "./dist/repertoire/tool-arguments.d.ts",
+      "default": "./dist/repertoire/tool-arguments.js"
+    },
+    "./repertoire/tool-error-code": {
+      "types": "./dist/repertoire/tool-error-code.d.ts",
+      "default": "./dist/repertoire/tool-error-code.js"
+    },
+    "./repertoire/tools": {
+      "types": "./dist/repertoire/tools.d.ts",
+      "default": "./dist/repertoire/tools.js"
+    },
+    "./repertoire/tools-base": {
+      "types": "./dist/repertoire/tools-base.d.ts",
+      "default": "./dist/repertoire/tools-base.js"
+    },
+    "./repertoire/tools-chat": {
+      "types": "./dist/repertoire/tools-chat.d.ts",
+      "default": "./dist/repertoire/tools-chat.js"
+    },
+    "./senses/shared-turn": {
+      "types": "./dist/senses/shared-turn.d.ts",
+      "default": "./dist/senses/shared-turn.js"
+    },
+    "./senses/telegram": {
+      "types": "./dist/senses/telegram.d.ts",
+      "default": "./dist/senses/telegram.js"
+    },
+    "./senses/telegram-admission": {
+      "types": "./dist/senses/telegram-admission.d.ts",
+      "default": "./dist/senses/telegram-admission.js"
+    },
+    "./senses/telegram-approval-runtime": {
+      "types": "./dist/senses/telegram-approval-runtime.d.ts",
+      "default": "./dist/senses/telegram-approval-runtime.js"
+    },
+    "./senses/telegram-audit-ledger": {
+      "types": "./dist/senses/telegram-audit-ledger.d.ts",
+      "default": "./dist/senses/telegram-audit-ledger.js"
+    },
+    "./senses/telegram-client": {
+      "types": "./dist/senses/telegram-client.d.ts",
+      "default": "./dist/senses/telegram-client.js"
+    },
+    "./senses/telegram-effect-adapter": {
+      "types": "./dist/senses/telegram-effect-adapter.d.ts",
+      "default": "./dist/senses/telegram-effect-adapter.js"
+    },
+    "./senses/telegram-evidence": {
+      "types": "./dist/senses/telegram-evidence.d.ts",
+      "default": "./dist/senses/telegram-evidence.js"
+    },
+    "./senses/telegram-identity-key": {
+      "types": "./dist/senses/telegram-identity-key.d.ts",
+      "default": "./dist/senses/telegram-identity-key.js"
+    }
   },
   "scripts": {
     "dev": "tsc && node dist/heart/daemon/ouro-bot-entry.js dev",

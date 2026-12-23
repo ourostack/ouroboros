@@ -1,0 +1,498 @@
+{
+  "a2a/delegated-command-grants": {
+    "values": [
+      "viewDelegatedCommandGrants"
+    ],
+    "types": []
+  },
+  "a2a/escalation-grants": {
+    "values": [
+      "readEscalationGrants"
+    ],
+    "types": []
+  },
+  "a2a/replay-harness": {
+    "values": [
+      "appendReplayNotice",
+      "isAnyReplayWindowOpen",
+      "isReplayIdentity",
+      "isReplayWindowOpen"
+    ],
+    "types": []
+  },
+  "arc/cares": {
+    "values": [
+      "CARE_INCIDENT_RECOVERY_REVIEW_RISK",
+      "projectCareEvidence"
+    ],
+    "types": [
+      "CareIncidentBinding",
+      "CareRecord"
+    ]
+  },
+  "arc/obligations": {
+    "values": [
+      "advanceObligation",
+      "createObligation",
+      "findPendingObligationForRequest",
+      "markObligationReturnReady"
+    ],
+    "types": [
+      "Obligation"
+    ]
+  },
+  "eval/transport/telegram-turn": {
+    "values": [],
+    "types": [
+      "TelegramTurnHouse"
+    ]
+  },
+  "extension/friends": {
+    "values": [
+      "FileFriendStore",
+      "getChannelCapabilities"
+    ],
+    "types": [
+      "FriendRecord",
+      "TrustLevel"
+    ]
+  },
+  "heart/approval-store": {
+    "values": [
+      "canonicalApprovalArguments",
+      "openApprovalStore",
+      "readApprovalsByScenarioHandleDigest"
+    ],
+    "types": [
+      "ApprovalAcceptanceProjection",
+      "ApprovalOwnerBinding",
+      "ApprovalRecord",
+      "JsonValue"
+    ]
+  },
+  "heart/atomic-file": {
+    "values": [
+      "writeFileAtomicSync"
+    ],
+    "types": []
+  },
+  "heart/awaiting/a2a-await-delivery": {
+    "values": [
+      "defaultNotifyOwner"
+    ],
+    "types": [
+      "NotifyOwner"
+    ]
+  },
+  "heart/awaiting/await-parser": {
+    "values": [
+      "parseAwaitFile"
+    ],
+    "types": [
+      "AwaitFile"
+    ]
+  },
+  "heart/core": {
+    "values": [
+      "getProviderRuntime",
+      "resumeApprovalContinuation",
+      "runAgent"
+    ],
+    "types": [
+      "ApprovalCoordinator",
+      "ProviderCapability",
+      "ProviderRuntime",
+      "ResumeApprovalContinuationOptions",
+      "RunAgentOptions",
+      "ToolCallBoundaryReceipt"
+    ]
+  },
+  "heart/daemon/cli-commands/failure-code": {
+    "values": [
+      "failureCodeLine"
+    ],
+    "types": []
+  },
+  "heart/daemon/container-runtime": {
+    "values": [
+      "hasManagedAgentProcess",
+      "hasManagedSupercronicProcess",
+      "hasManagedTelegramProcess",
+      "isContainerRuntimePolicy"
+    ],
+    "types": []
+  },
+  "heart/daemon/daemon": {
+    "values": [],
+    "types": [
+      "DaemonResponse"
+    ]
+  },
+  "heart/daemon/daemon-bootstrap-startup": {
+    "values": [
+      "DaemonPreparationFailure"
+    ],
+    "types": []
+  },
+  "heart/daemon/daemon-health": {
+    "values": [
+      "getDefaultHealthPath",
+      "readHealth"
+    ],
+    "types": [
+      "DaemonHealthState"
+    ]
+  },
+  "heart/daemon/scheduler-attestation": {
+    "values": [
+      "durableExclusiveJson"
+    ],
+    "types": [
+      "DurableFs",
+      "SchedulerOrigin"
+    ]
+  },
+  "heart/daemon/supercronic-supervisor": {
+    "values": [],
+    "types": [
+      "SupercronicSupervisorSnapshot"
+    ]
+  },
+  "heart/external-events/router": {
+    "values": [
+      "getExternalEventRoot",
+      "listExternalEventStatus",
+      "readExternalEventRecord",
+      "recordExternalEvent",
+      "renewExternalEventClaim"
+    ],
+    "types": [
+      "ExternalEventInput",
+      "ExternalEventLeaseMember",
+      "ExternalEventRecord",
+      "ExternalEventStatus",
+      "PrivilegedProtectiveAction"
+    ]
+  },
+  "heart/frontend-socket-client": {
+    "values": [
+      "SocketFrontendClient"
+    ],
+    "types": []
+  },
+  "heart/identity": {
+    "values": [
+      "getAgentBundlesRoot",
+      "getAgentName",
+      "getAgentRoot",
+      "getRepoRoot",
+      "loadAgentConfig"
+    ],
+    "types": []
+  },
+  "heart/machine-identity": {
+    "values": [
+      "loadOrCreateMachineIdentity"
+    ],
+    "types": []
+  },
+  "heart/product/active": {
+    "values": [
+      "hasRelationshipRole",
+      "requiredRelationshipProfileId"
+    ],
+    "types": []
+  },
+  "heart/product/types": {
+    "values": [],
+    "types": [
+      "OuroProduct",
+      "ProductAcceptanceMarker",
+      "ProductHabitRunInput",
+      "ProductHostApprovals",
+      "ProductOwnerSession",
+      "ProductRelationships",
+      "ProductRequiredToolCalls",
+      "ProductTelegramAcceptance",
+      "ProductTelegramGateway",
+      "ProductTelegramGatewayInput",
+      "ProductTelegramTurnEvidence",
+      "ProductToolSelectionInput",
+      "ProductTurnContracts",
+      "ProductTurnContractsInput",
+      "TelegramEvidenceVersion"
+    ]
+  },
+  "heart/provider-credentials": {
+    "values": [
+      "readProviderCredentialRecord"
+    ],
+    "types": []
+  },
+  "heart/provider-ping": {
+    "values": [
+      "pingProvider"
+    ],
+    "types": [
+      "PingResult"
+    ]
+  },
+  "heart/run-ledger": {
+    "values": [
+      "readRunLedger"
+    ],
+    "types": [
+      "RunLedgerRecord"
+    ]
+  },
+  "heart/runtime-credentials": {
+    "values": [
+      "mergeMachineRuntimeCredentialConfig",
+      "mergeRuntimeCredentialConfig",
+      "readMachineRuntimeCredentialConfig",
+      "readRuntimeCredentialConfig",
+      "refreshMachineRuntimeCredentialConfig",
+      "refreshRuntimeCredentialConfig",
+      "upsertMachineRuntimeCredentialConfig",
+      "upsertRuntimeCredentialConfig"
+    ],
+    "types": [
+      "RuntimeCredentialConfigReadResult"
+    ]
+  },
+  "heart/session-events": {
+    "values": [
+      "loadSessionEnvelopeFile",
+      "selectEffectiveSessionEvents"
+    ],
+    "types": []
+  },
+  "heart/session-path": {
+    "values": [
+      "getSenseSessionPath"
+    ],
+    "types": []
+  },
+  "heart/source-grounding": {
+    "values": [
+      "addHouseVocabulary"
+    ],
+    "types": [
+      "WorkLookups"
+    ]
+  },
+  "heart/sqlite": {
+    "values": [
+      "openDatabase"
+    ],
+    "types": []
+  },
+  "heart/tool-approval": {
+    "values": [
+      "ApprovalExecutionFailedError",
+      "digestApprovalSuspensionCheckpointPayload",
+      "digestApprovalToolDefinition",
+      "recoverAttemptedApproval"
+    ],
+    "types": [
+      "ApprovalSuspensionCheckpoint"
+    ]
+  },
+  "heart/turn-context": {
+    "values": [
+      "readSenseStatusLines"
+    ],
+    "types": []
+  },
+  "mind/bundle-manifest": {
+    "values": [
+      "getPackageVersion"
+    ],
+    "types": []
+  },
+  "mind/context": {
+    "values": [
+      "loadSession",
+      "saveSession"
+    ],
+    "types": []
+  },
+  "mind/house-names": {
+    "values": [
+      "fillHouseNames",
+      "houseNameFields"
+    ],
+    "types": [
+      "HouseNameKey"
+    ]
+  },
+  "mind/session-transaction": {
+    "values": [
+      "readSessionTransaction",
+      "withImmediateSessionTurnLease",
+      "withSessionTurnLease",
+      "writeSessionTransaction"
+    ],
+    "types": [
+      "SessionTurnLease"
+    ]
+  },
+  "nerves/runtime": {
+    "values": [
+      "emitNervesEvent"
+    ],
+    "types": []
+  },
+  "repertoire/mcp-manager": {
+    "values": [
+      "getSharedMcpManager"
+    ],
+    "types": []
+  },
+  "repertoire/relationship-authorization": {
+    "values": [
+      "SELF_FRIEND_ID",
+      "authorizeRelationshipAccess",
+      "loadRelationshipCapabilityRegistry",
+      "routineActionDenied"
+    ],
+    "types": []
+  },
+  "repertoire/tool-arguments": {
+    "values": [
+      "digestJson",
+      "freezeToolValue"
+    ],
+    "types": []
+  },
+  "repertoire/tool-error-code": {
+    "values": [
+      "withCode"
+    ],
+    "types": []
+  },
+  "repertoire/tools": {
+    "values": [
+      "observeTool",
+      "ponderTool",
+      "preflightToolCall",
+      "resolveToolDefinition",
+      "restTool",
+      "selectToolsForChannel",
+      "settleCheckBackTool",
+      "settleTool",
+      "speakTool",
+      "toolSelectionSchemas"
+    ],
+    "types": [
+      "ToolContext"
+    ]
+  },
+  "repertoire/tools-base": {
+    "values": [],
+    "types": [
+      "ToolContext",
+      "ToolDefinition",
+      "ToolDoorCard",
+      "ToolErrorCard",
+      "ToolOwnerApproval"
+    ]
+  },
+  "repertoire/tools-chat": {
+    "values": [
+      "chatToolDefinitions"
+    ],
+    "types": []
+  },
+  "senses/shared-turn": {
+    "values": [
+      "getSenseSessionPath"
+    ],
+    "types": []
+  },
+  "senses/telegram": {
+    "values": [
+      "opaqueTelegramSubject",
+      "readOrCreateTelegramIdentityKey"
+    ],
+    "types": []
+  },
+  "senses/telegram-admission": {
+    "values": [
+      "FileTelegramAdmissionStore"
+    ],
+    "types": [
+      "TelegramAdmissionStatus"
+    ]
+  },
+  "senses/telegram-approval-runtime": {
+    "values": [
+      "createTelegramApprovalRuntime"
+    ],
+    "types": [
+      "TelegramApprovalRuntime"
+    ]
+  },
+  "senses/telegram-audit-ledger": {
+    "values": [
+      "TELEGRAM_ACCEPTANCE_AUDIT_HEAD_RELATIVE_PATH",
+      "TELEGRAM_ACCEPTANCE_AUDIT_RELATIVE_PATH",
+      "verifyTelegramAuditLedger"
+    ],
+    "types": []
+  },
+  "senses/telegram-client": {
+    "values": [
+      "FileTelegramOffsetStore",
+      "FileTelegramPendingApprovalStore",
+      "MAX_TELEGRAM_UPLOAD_BYTES",
+      "TELEGRAM_ALLOWED_UPDATES",
+      "TELEGRAM_APPROVAL_TERMINAL_EDIT_TIMEOUT_MS",
+      "TELEGRAM_APPROVAL_TTL_MS",
+      "TELEGRAM_TEST_ID_FLOOR",
+      "TelegramApiError",
+      "createTelegramBotApi",
+      "isTelegramInputFile",
+      "isTelegramTestId",
+      "telegramUpdateMessageCoordinates"
+    ],
+    "types": [
+      "TelegramApprovalTransport",
+      "TelegramAuthorityTransportMetadata",
+      "TelegramBotApi",
+      "TelegramGatewaySenseCredentials",
+      "TelegramGatewayTransport",
+      "TelegramInputFile",
+      "TelegramPersistedPendingApproval",
+      "TelegramUpdate"
+    ]
+  },
+  "senses/telegram-effect-adapter": {
+    "values": [
+      "FIXED_ADMISSION_ACKNOWLEDGEMENT",
+      "FileTelegramEffectJournal",
+      "createTelegramApprovalEffectPort",
+      "createTelegramAuthorizedEffectExecutor",
+      "recordTelegramEffectsInSession"
+    ],
+    "types": [
+      "TelegramApprovalEffectPort",
+      "TelegramEffectPartState"
+    ]
+  },
+  "senses/telegram-evidence": {
+    "values": [
+      "canonicalEvidenceJson",
+      "telegramApprovalEvidenceMac",
+      "telegramEvidenceDigest",
+      "telegramLifecycleMac"
+    ],
+    "types": []
+  },
+  "senses/telegram-identity-key": {
+    "values": [
+      "readOrCreateTelegramIdentityKey"
+    ],
+    "types": []
+  }
+}

@@ -5,7 +5,7 @@ import { describe, expect, it } from "vitest"
 /**
  * M3's ratchet: core harness files must stop importing Butler code. Butler code is any file under src/ whose path names
  * the Butler (`sanctuary` or `butler`, which includes src/heart/butler-agent.ts) or sits under src/products/, plus
- * the image's own checks in BUTLER_CONTAINER_FILES. Every other file under src/ is core.
+ * the files scripts/extension-api.cjs lists by name. Every other file under src/ is core.
  *
  * ALLOWED is empty: core imports no Butler code, and it stays that way. Core reaches the Butler through the product seam.
  */
@@ -13,15 +13,8 @@ const ALLOWED: Record<string, readonly string[]> = {}
 
 const SRC = path.resolve(process.cwd(), "src")
 
-/** The Butler image's own healthcheck and mount audit. Only that image and its host scripts run them; their paths stay until the Butler has its own repo. */
-const BUTLER_CONTAINER_FILES = new Set(["heart/daemon/container-healthcheck", "heart/daemon/container-spec-auditor", "heart/daemon/container-spec-auditor-main"])
-
-/** The house's tools: the Butler's, under names from before it had its own product. Only the Butler imports them; they move with it to its own repo. */
-const BUTLER_TOOL_FILES = new Set(["heart/steward-policy", "repertoire/house-sweep", "repertoire/tools-house-care", "repertoire/tools-steward-policy", "repertoire/tools-unraid", "repertoire/unraid-client", "repertoire/unraid-restart", "repertoire/unraid-restart-requester"])
-
-function isButlerCode(relative: string): boolean {
-  return /sanctuary|butler/i.test(relative) || relative.startsWith("products/") || BUTLER_CONTAINER_FILES.has(relative) || BUTLER_TOOL_FILES.has(relative)
-}
+// The definition of Butler code is shared with the script that lists what he may import from core.
+const { isButlerCode } = require(path.resolve(process.cwd(), "scripts/extension-api.cjs")) as { isButlerCode(moduleId: string): boolean }
 
 function sourceFiles(dir: string): string[] {
   return fs.readdirSync(dir, { withFileTypes: true }).flatMap((entry) => {
