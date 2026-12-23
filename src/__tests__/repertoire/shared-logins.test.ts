@@ -495,15 +495,15 @@ describe("shared passkey sign-in", () => {
   // Bitwarden also returns the item's stored record as JSON text in a top-level `data`. A counter save leaves it out,
   // and the server rebuilds it from what was sent. `rebuilt` can change that record or replace its text.
   type StoredRecord = Record<string, unknown> & { Fido2Credentials: Array<Record<string, unknown>> }
-  async function signInWithStoredRecord({ first, rebuilt = (record) => JSON.stringify(record) }: { first?: string; rebuilt?: (record: StoredRecord) => string } = {}) {
+  async function signInWithStoredRecord({ first, rebuilt = (record) => JSON.stringify(record) }: { first?: string | null; rebuilt?: (record: StoredRecord) => string | null } = {}) {
     const account = await syntheticAccount()
     addGhPasskey(account)
-    const stored = () => (account.sync.ciphers as Array<{ id: string; data?: string; login: { fido2Credentials: Array<Record<string, unknown>> } }>).find((entry) => entry.id === "gh-pk")!
+    const stored = () => (account.sync.ciphers as Array<{ id: string; data?: string | null; login: { fido2Credentials: Array<Record<string, unknown>> } }>).find((entry) => entry.id === "gh-pk")!
     const record = (): StoredRecord => ({
       Fido2Credentials: stored().login.fido2Credentials.map((cred) => ({ KeyValue: cred.keyValue, Counter: cred.counter })),
       ServerOnly: "kept",
     })
-    stored().data = first ?? JSON.stringify(record())
+    stored().data = first === undefined ? JSON.stringify(record()) : first
     const server = fakeBitwarden(account)
     const deps = { ...server.deps, request: async (url: string, init: VaultHttpRequest) => {
       const answer = await server.deps.request(url, init)
@@ -529,7 +529,8 @@ describe("shared passkey sign-in", () => {
     await expect(signin.next()).rejects.toThrow("more than its counter")
   })
 
-  it.each([
+  it.each<[string, string | null, string]>([
+    ["empty", null, "opaque"],
     ["not JSON", "opaque-1", "opaque-2"],
     ["JSON but not an object", "[1]", "[2]"],
   ])("does not sign when a stored record that is %s changed, and signs when it didn't", async (_what, first, second) => {
