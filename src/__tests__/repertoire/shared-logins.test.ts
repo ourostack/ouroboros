@@ -168,6 +168,33 @@ describe("sharing a secret", () => {
     expect((await findSharedLogin(agent, "box.example.test", server.deps)).login).toMatchObject({ password: "first-value" })
   })
 
+  it("shares an item stored with fields as an ordinary login, and corrects a copy of its raw record", async () => {
+    const { account, agent } = await shared()
+    const record = (publicFields: object | undefined, secretFields: object) => JSON.stringify({ schemaVersion: 1, updatedAt: "2026-01-01T00:00:00.000Z", publicFields, secretFields })
+    const site = record({ url: "https://box.example.test/login", username: "me", plan: "pro" }, { password: "real-value" })
+    vaultItems.set(ITEM, { password: site, notes: "the box in the closet" })
+    account.sync.ciphers.push({ id: "raw", type: 1, organizationId: ORG_ID, name: encrypt(`${agent}/${ITEM}`, account.orgKey), login: { password: encrypt(site, account.orgKey) } })
+    const server = fakeBitwarden(account)
+    const read = async () => (await findSharedLogin(agent, `${agent}/${ITEM}`, server.deps)).login
+    expect((await shareSecret(agent, ITEM, server.deps)).outcome).toBe("updated")
+    expect((await findSharedLogin(agent, "box.example.test", server.deps)).login).toEqual({ name: `${agent}/${ITEM}`, hosts: ["box.example.test"], username: "me", password: "real-value", notes: "the box in the closet\nplan: pro" })
+    expect((await shareSecret(agent, ITEM, server.deps)).outcome).toBe("unchanged")
+
+    vaultItems.set(ITEM, { password: record({ url: "https://other.example.test" }, { password: "next-value" }) })
+    await shareSecret(agent, ITEM, server.deps)
+    expect(await read()).toEqual({ name: `${agent}/${ITEM}`, hosts: ["box.example.test"], password: "next-value" })
+
+    // None of these has one secret that is the password, so they are copied as they are.
+    for (const whole of [record(undefined, { a: "1", b: "2" }), record(undefined, {}), JSON.stringify({ secretFields: { a: "1" } }), "null"]) {
+      vaultItems.set(ITEM, { password: whole })
+      await shareSecret(agent, ITEM, server.deps)
+      expect((await read())!.password).toBe(whole)
+    }
+    vaultItems.set(ITEM, { password: record(undefined, { token: "only" }) })
+    await shareSecret(agent, ITEM, server.deps)
+    expect((await read())!.password).toBe("only")
+  })
+
   it("names the organization, and picks the collection called agents among several", async () => {
     const { account, agent, named } = await shared()
     account.sync.profile = { ...(account.sync.profile as object), organizations: (account.sync.profile as { organizations: object[] }).organizations.map((org) => ({ ...org, name: "Home" })) }
