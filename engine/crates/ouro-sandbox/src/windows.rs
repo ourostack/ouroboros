@@ -80,6 +80,8 @@ pub fn prepare(_spec: &SandboxSpec, _cmd: &CommandSpec) -> Result<Launch, Sandbo
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::create_suspended;
+    use crate::{CommandSpec, Sandbox, SandboxSpec};
+    use ouro_core::CancelToken;
     use std::fs;
     use std::os::windows::io::{AsHandle, AsRawHandle, FromRawHandle, OwnedHandle};
     use std::process::{Command, Stdio};
@@ -89,6 +91,91 @@ mod tests {
     use windows_sys::Win32::System::Threading::{
         OpenProcess, PROCESS_SYNCHRONIZE, TerminateProcess, WaitForSingleObject,
     };
+
+    fn observe(pid: u32) -> OwnedHandle {
+        // SAFETY: the fixture announced this child. Only ask to wait, never to signal
+        // a pid. Take ownership of the returned handle exactly once.
+        #[allow(unsafe_code)]
+        unsafe {
+            let raw = OpenProcess(PROCESS_SYNCHRONIZE, 0, pid);
+            assert!(!raw.is_null());
+            let handle = OwnedHandle::from_raw_handle(raw);
+            assert_eq!(WaitForSingleObject(raw, 0), WAIT_TIMEOUT);
+            handle
+        }
+    }
+
+    fn assert_exited(process: &OwnedHandle) {
+        // SAFETY: the process handle is valid for the entire wait.
+        #[allow(unsafe_code)]
+        unsafe {
+            assert_eq!(
+                WaitForSingleObject(process.as_raw_handle(), 5000),
+                WAIT_OBJECT_0
+            );
+        }
+    }
+
+    #[test]
+    fn foreground_preserves_arguments_environment_directory_and_streams() {
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = dir.path().join("working directory");
+        fs::create_dir(&cwd).unwrap();
+        fs::write(
+            cwd.join("check.cmd"),
+            "@echo off\r\nset /p unexpected=\r\nif not errorlevel 1 exit /b 2\r\necho [%~1][%~2][%~3]\r\n1>&2 echo %TEST_VALUE%\r\nexit /b 19\r\n",
+        )
+        .unwrap();
+        let args = ["/D", "/C", "check.cmd", "two words", "", r"trail\"];
+        let mut cmd = CommandSpec::new("cmd", &args, &cwd);
+        cmd.env
+            .push(("TEST_VALUE".into(), "from environment".into()));
+        let result = Sandbox::detect()
+            .run(
+                &SandboxSpec::unsandboxed("owner"),
+                &cmd,
+                &CancelToken::new(),
+                None,
+            )
+            .unwrap();
+        assert_eq!(result.exit_code, Some(19), "{result:?}");
+        assert_eq!(result.stdout.trim(), r"[two words][][trail\]");
+        assert_eq!(result.stderr.trim(), "from environment");
+    }
+
+    #[test]
+    fn cancelling_foreground_stops_the_child_holding_the_pipes() {
+        let dir = tempfile::tempdir().unwrap();
+        let cmd = CommandSpec::new(
+            "cmd",
+            &[
+                "/C",
+                "powershell -NoProfile -NonInteractive -Command Set-Content -Encoding ascii leaf $PID; Start-Sleep -Seconds 30; Set-Content late ran",
+            ],
+            dir.path(),
+        );
+        let cancel = CancelToken::new();
+        std::thread::scope(|scope| {
+            let running = scope.spawn(|| {
+                Sandbox::detect().run(&SandboxSpec::unsandboxed("owner"), &cmd, &cancel, None)
+            });
+            let deadline = Instant::now() + Duration::from_secs(30);
+            let child = loop {
+                if let Ok(text) = fs::read_to_string(dir.path().join("leaf"))
+                    && text.ends_with('\n')
+                {
+                    break observe(text.trim().parse().unwrap());
+                }
+                assert!(!running.is_finished() && Instant::now() < deadline);
+                std::thread::sleep(Duration::from_millis(10));
+            };
+            cancel.cancel();
+            assert_exited(&child);
+            let result = running.join().unwrap().unwrap();
+            assert!(result.cancelled && !result.timed_out, "{result:?}");
+            assert!(!dir.path().join("late").exists());
+        });
+    }
 
     #[test]
     #[ignore = "the startup test kills this owner before it resumes the child"]
@@ -135,18 +222,9 @@ mod tests {
         while !ready.exists() && Instant::now() < deadline && owner.try_wait().unwrap().is_none() {
             std::thread::sleep(Duration::from_millis(10));
         }
-        let process = fs::read_to_string(ready).ok().map(|s| {
-            // SAFETY: the owner holds this exact suspended child alive. We request only
-            // permission to wait and own any non-null handle returned by OpenProcess.
-            #[allow(unsafe_code)]
-            unsafe {
-                let raw = OpenProcess(PROCESS_SYNCHRONIZE, 0, s.parse().unwrap());
-                assert!(!raw.is_null());
-                let handle = OwnedHandle::from_raw_handle(raw);
-                assert_eq!(WaitForSingleObject(raw, 0), WAIT_TIMEOUT);
-                handle
-            }
-        });
+        let process = fs::read_to_string(ready)
+            .ok()
+            .map(|s| observe(s.parse().unwrap()));
         owner.kill().unwrap();
         owner.wait().unwrap();
         assert!(
@@ -154,14 +232,7 @@ mod tests {
             "the child exists outside the job before assignment"
         );
         let process = process.expect("the owner did not reach the creation boundary");
-        // SAFETY: the process handle is valid for the entire wait.
-        #[allow(unsafe_code)]
-        unsafe {
-            assert_eq!(
-                WaitForSingleObject(process.as_raw_handle(), 5000),
-                WAIT_OBJECT_0
-            );
-        }
+        assert_exited(&process);
         assert!(!dir.path().join("marker").exists());
     }
 }
