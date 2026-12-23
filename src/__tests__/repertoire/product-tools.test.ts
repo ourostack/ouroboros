@@ -51,10 +51,11 @@ describe("a product's tools", () => {
   it("may add core's own registered tools, and copies of the product's with the same handler, but nothing else", () => {
     const { definition } = probe("helper_probe")
     const seen: ProductToolSelectionInput[] = []
-    useProduct({ definitions: [definition], select: (input) => { seen.push(input); return [input.registered("read_file")!, Object.freeze({ ...definition })] } })
-    expect(names(select("inner")).slice(-3)).toEqual(["read_file", "helper_probe", "surface"])
+    useProduct({ definitions: [definition], select: (input) => { seen.push(input); return [input.core.find((core) => core.tool.function.name === "read_file")!, Object.freeze({ ...definition })] } })
+    expect(names(select("inner")).slice(-2)).toEqual(["helper_probe", "surface"])
+    expect(names(select("inner")).filter((name) => name === "read_file")).toEqual(["read_file"])
     expect(seen[0]).toMatchObject({ channel: "inner", relationshipScoped: false, context: { agentName: "helper" } })
-    expect(seen[0]!.registered("no_such_tool")).toBeUndefined()
+    expect(seen[0]!.mcp).toEqual([])
     const stranger = probe("helper_probe").definition
     useProduct({ definitions: [definition], select: () => [stranger] })
     expect(() => select("inner")).toThrow("the product selected a tool that isn't registered: helper_probe")
@@ -76,9 +77,11 @@ describe("a product's tools", () => {
     // shell is in core's own menu but never in a scoped one, so it shows which of the two the turn was given.
     const offered = (profileId: string) => names(select("cli", { relationshipAuthorization: { profileId, authorizedContextScopes: [], advertisedToolNames: ["query_active_work", "shell"], authorizeTool: vi.fn() } } as never)).sort()
     expect(offered("guest")).toEqual(["query_active_work", "shell"])
-    loadProduct(PATH, () => ({ product: {
-      seamVersion: PRODUCT_SEAM_VERSION, id: "example", agents: ["helper"], relationships: { owner: "boss", household: "guest", event: "alarm", agentPeer: "colleague" },
-    } }))
+    const relationships = { owner: "boss", household: "guest", event: "alarm", agentPeer: "colleague" }
+    const base = { seamVersion: PRODUCT_SEAM_VERSION, id: "example", agents: ["helper"] as [string], relationships }
+    loadProduct(PATH, () => ({ product: base }))
+    expect(offered("guest")).toEqual([])
+    loadProduct(PATH, () => ({ product: { ...base, tools: { definitions: [], select: (input) => input.relationshipScoped ? input.core.filter((core) => core.tool.function.name === "query_active_work") : [] } } }))
     expect(offered("guest")).toEqual(["query_active_work"])
     expect(offered("reader")).toEqual(["query_active_work", "shell"])
   })

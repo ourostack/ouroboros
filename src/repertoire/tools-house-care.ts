@@ -3,7 +3,8 @@ import { appendReplayNotice, isAnyReplayWindowOpen, isReplayIdentity, isReplayWi
 import { defaultNotifyOwner, type NotifyOwner } from "../heart/awaiting/a2a-await-delivery"
 import { emitNervesEvent } from "../nerves/runtime"
 import { alreadyTold, clip, readLastDigestAt, readLedger, recallSweep, runHouseSweep, safe, sameUtcDay, writeLedger, type HouseSweepDeps } from "./house-sweep"
-import { SELF_FRIEND_ID, type ToolContext, type ToolDefinition } from "./tools-base"
+import { SELF_FRIEND_ID } from "./relationship-authorization"
+import type { ToolContext, ToolDefinition } from "./tools-base"
 
 /**
  * The Butler's two house-care tools. `house_sweep` is one read-only call that gathers everything the daily sweep

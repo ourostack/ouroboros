@@ -1,0 +1,1 @@
+- The Butler's house tools (Unraid, steward policy and house care) and the menu each relationship gets now come from the Butler's product instead of the harness. Every Butler menu stays the same; an agent without the Butler no longer registers those tools.

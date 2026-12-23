@@ -276,14 +276,15 @@ export interface ProductTools {
   definitions: readonly ToolDefinition[]
   /**
    * Whether this agent's turns are scoped to a relationship whenever one is known, and whenever the turn comes from outside
-   * the host (any channel but inner, cli and mcp): such a turn gets only the relationship menu, and no tools at all
-   * without a known profile.
+   * the host (any channel but inner, cli and mcp): such a turn gets only what `select` returns for it, and no tools at
+   * all unless its profile holds one of the product's `relationships`.
    */
   relationshipScoped?: boolean
   /**
-   * Tools to add to this turn's menu, after core's own selection and before core's filters (chat-action channels, the
-   * relationship's advertised names, provider capabilities). Return only registered definitions: core's, through
-   * `input.registered`, or one of `definitions` (or a copy with the same handler). Anything else stops the selection.
+   * Tools for this turn's menu, before core's filters (chat-action channels, the relationship's advertised names, provider
+   * capabilities). A turn scoped to a relationship starts with none, so this is its whole menu; any other turn keeps core's
+   * own and gets these too. Return only registered definitions: from `input.core` or `input.mcp`, or one of `definitions`
+   * (or a copy with the same handler). Anything else stops the selection.
    */
   select?(input: ProductToolSelectionInput): readonly ToolDefinition[]
 }
@@ -295,8 +296,10 @@ export interface ProductToolSelectionInput {
   relationshipScoped: boolean
   providerCapabilities: ReadonlySet<ProviderCapability> | undefined
   context: ProductToolSelectionContext
-  /** One of core's registered tools by name, or undefined. */
-  registered(name: string): ToolDefinition | undefined
+  /** Every tool core registers, in menu order. */
+  core: readonly ToolDefinition[]
+  /** The tools of the MCP servers connected to this turn. */
+  mcp: readonly ToolDefinition[]
 }
 
 export type ProductToolSelectionContext = Pick<ToolContext, "agentName" | "agentRoot" | "rootHost" | "context" | "currentSession" | "currentExternalEvent"> & {

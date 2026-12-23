@@ -39,9 +39,9 @@ import { writeSanctuaryAcceptanceMarker } from "../../../heart/daemon/sanctuary-
 import { FileTelegramAdmissionStore } from "../../../senses/telegram-admission"
 import { FileTelegramEffectJournal, FIXED_ADMISSION_ACKNOWLEDGEMENT, prepareTelegramEffect } from "../../../senses/telegram-effect-adapter"
 import { SANCTUARY_OWNER_ADDITIONS, sanctuaryContainmentBoundariesFixture } from "../../fixtures/sanctuary-containment"
-import { useRelationshipRoles } from "../../test-helpers/relationship-roles"
+import { useButlerProduct } from "../../test-helpers/butler-product"
 
-useRelationshipRoles()
+useButlerProduct()
 
 const READ_QUERY = "query AcceptanceAuthProbe { info { os { hostname } } }"
 const WRITE_QUERY = "mutation AcceptanceWriteProbe($id: PrefixedID!) { docker { restart(id: $id) { id } } }"
@@ -917,7 +917,8 @@ describe("Sanctuary acceptance adapter semantic proofs", () => {
   })
   it("uses one bounded redacted request over the private host broker socket", async () => {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), "ouro-unit16-broker-client-"))
-    const invoke = async (reply: string | null, timeoutMs = 200): Promise<unknown> => {
+    // Long enough that only the reply can end the request on a busy machine; the case with no reply passes its own.
+    const invoke = async (reply: string | null, timeoutMs = 30_000): Promise<unknown> => {
       const socketPath = path.join(root, `broker-${Math.random().toString(16).slice(2)}.sock`)
       const server = createServer((connection) => {
         let request = ""
@@ -942,7 +943,7 @@ describe("Sanctuary acceptance adapter semantic proofs", () => {
       await expect(invoke('{"ok":false,"error":"host operation failed"}\n')).rejects.toThrow(/host acceptance operation failed/u)
       await expect(invoke('{"ok":true,"result":{},"extra":true}\n')).rejects.toThrow(/host acceptance operation failed/u)
       await expect(invoke("not-json\n")).rejects.toThrow(/host acceptance operation failed/u)
-      await expect(invoke(JSON.stringify({ ok: true, result: "x".repeat(300_000) }), 500)).rejects.toThrow(/host acceptance operation failed/u)
+      await expect(invoke(JSON.stringify({ ok: true, result: "x".repeat(300_000) }))).rejects.toThrow(/host acceptance operation failed/u)
       await expect(invoke(null, 20)).rejects.toThrow(/host acceptance operation failed/u)
       const missing = createSanctuaryAcceptanceAdapterDependencies(3, { hostBrokerSocket: path.join(root, "missing.sock"), adapterTimeoutMs: 20 })
       await expect(missing.hostRequest!({ operation: "inventory_keys" })).rejects.toThrow(/host acceptance operation failed/u)

@@ -21,9 +21,9 @@ import {
   executeSanctuaryAcceptanceVaultProbe,
   type SanctuaryAcceptanceAdapterDependencies,
 } from "../../../heart/daemon/sanctuary-acceptance-adapter"
-import { useRelationshipRoles } from "../../test-helpers/relationship-roles"
+import { useButlerProduct } from "../../test-helpers/butler-product"
 
-useRelationshipRoles()
+useButlerProduct()
 
 const roots: string[] = []
 
@@ -2379,7 +2379,7 @@ describe("Sanctuary acceptance harness", () => {
     fs.writeFileSync(harnessPath, compiled)
     fs.writeFileSync(nervesPath, "exports.emitNervesEvent = () => {};\n")
     fs.writeFileSync(residentPath, "module.exports = {};\n")
-    for (const unusedSelectionModule of ["node_modules/@ouro.bot/friends/index.js", "repertoire/relationship-authorization.js", "repertoire/tools.js"]) {
+    for (const unusedSelectionModule of ["node_modules/@ouro.bot/friends/index.js", "repertoire/relationship-authorization.js", "repertoire/tools.js", "products/butler.js"]) {
       const modulePath = path.join(compiledRoot, unusedSelectionModule)
       fs.mkdirSync(path.dirname(modulePath), { recursive: true })
       fs.writeFileSync(modulePath, "module.exports = {};\n")

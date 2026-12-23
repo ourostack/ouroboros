@@ -1,10 +1,13 @@
 import * as fs from "node:fs"
 import * as os from "node:os"
 import * as path from "node:path"
-import { afterEach, describe, expect, it, vi } from "vitest"
-import type { ProductToolSelectionInput } from "../../heart/product/types"
-import { BUTLER_HOUSE_CARE_TOOL_NAMES, product, selectButlerTools } from "../../products/butler"
+import { afterEach, describe, expect, it, onTestFinished, vi } from "vitest"
+import type { ProductRelationshipRole, ProductToolSelectionInput } from "../../heart/product/types"
+import { product, selectButlerTools } from "../../products/butler"
 import { houseCareToolDefinitions } from "../../repertoire/tools-house-care"
+import { stewardPolicyToolDefinition } from "../../repertoire/tools-steward-policy"
+import { unraidToolDefinitions } from "../../repertoire/tools-unraid"
+import type { ToolDefinition } from "../../repertoire/tools"
 import { rootHostToolDefinition } from "../../repertoire/tools-sanctuary-host"
 import * as identity from "../../heart/identity"
 
@@ -13,7 +16,7 @@ function input(overrides: Partial<ProductToolSelectionInput>): ProductToolSelect
   return {
     channel: "inner", relationshipScoped: false, providerCapabilities: new Set(["approval-continuation"]),
     context: { agentName: "butler" },
-    registered: (name) => houseCareToolDefinitions.find((definition) => definition.tool.function.name === name),
+    core: [], mcp: [],
     ...overrides,
   }
 }
@@ -21,27 +24,44 @@ function input(overrides: Partial<ProductToolSelectionInput>): ProductToolSelect
 afterEach(() => { vi.restoreAllMocks() })
 
 describe("the Butler's tools", () => {
-  it("register the root-host tool, which carries its own authorize, and scope remote and relationship turns", () => {
-    expect(product.tools!.definitions).toEqual([rootHostToolDefinition])
+  it("are the house's own, and scope remote and relationship turns", () => {
+    expect(product.tools!.definitions).toEqual([rootHostToolDefinition, ...unraidToolDefinitions, stewardPolicyToolDefinition, ...houseCareToolDefinitions])
     expect(rootHostToolDefinition.authorize).toEqual(expect.any(Function))
     expect(product.tools!.relationshipScoped).toBe(true)
     expect(product.tools!.select).toBe(selectButlerTools)
   })
 
-  it("name the house-care tools core registers", () => {
-    expect([...BUTLER_HOUSE_CARE_TOOL_NAMES]).toEqual(houseCareToolDefinitions.map((definition) => definition.tool.function.name))
+  it("load without core's tool registry, as every process on the image loads the product", async () => {
+    vi.resetModules()
+    vi.doMock("../../repertoire/tools-base", () => { throw new Error("the product loaded core's whole tool registry") })
+    onTestFinished(() => { vi.doUnmock("../../repertoire/tools-base"); vi.resetModules() })
+    expect((await import("../../products/butler")).product.id).toBe("butler")
   })
 
-  it("give the Butler's own unscoped private turns house care, and no other turn", () => {
+  it("give the Butler's own unscoped private turns house care, and no other unscoped turn", () => {
     expect(selectButlerTools(input({}))).toEqual(houseCareToolDefinitions)
-    expect(selectButlerTools(input({ relationshipScoped: true }))).toEqual([])
     expect(selectButlerTools(input({ channel: "cli" }))).toEqual([])
     expect(selectButlerTools(input({ channel: undefined }))).toEqual([])
-    expect(() => selectButlerTools(input({ registered: () => undefined }))).toThrow("the Butler's house-care tool house_sweep is not registered")
+  })
+
+  it("give each relationship the house's tools and the core and MCP tools its role may use", () => {
+    const named = (name: string, mcpBinding?: unknown) => ({ tool: { function: { name } }, mcpBinding }) as unknown as ToolDefinition
+    const core = [named("query_active_work"), named("shell"), named("bundle_push"), named("stripe_create_card")]
+    const mcp = [named("media_queue", { server: "media", source: "builtin" }), named("media_fake", { server: "media", source: "agent" }), named("notes_read", { server: "notes", source: "builtin" })]
+    const menu = (role: ProductRelationshipRole) => selectButlerTools(input({
+      channel: "a2a", relationshipScoped: true, core, mcp, context: { agentName: "butler", relationshipAuthorization: { profileId: product.relationships![role], advertisedToolNames: [] } },
+    })).map((definition) => definition.tool.function.name)
+    const house = [...unraidToolDefinitions, stewardPolicyToolDefinition].map((definition) => definition.tool.function.name)
+    const care = ["house_sweep", "house_digest_send"]
+    expect(menu("owner")).toEqual(["query_active_work", "shell", ...house, ...care, "bundle_push", "media_queue", "media_fake", "notes_read"])
+    expect(menu("agentPeer")).toEqual(["query_active_work", "shell", ...house, ...care, "media_queue", "media_fake", "notes_read"])
+    expect(menu("household")).toEqual(["query_active_work", ...house, "media_queue"])
+    expect(menu("event")).toEqual(["query_active_work", ...house])
   })
 
   it("offer the root-host tool in Telegram only to a turn bound to the owner's verified request", () => {
-    expect(selectButlerTools(input({ channel: "telegram" }))).toEqual([])
+    // By name: the selector offers a frozen copy of the definition, never the definition itself.
+    expect(selectButlerTools(input({ channel: "telegram", relationshipScoped: true })).map((definition) => definition.tool.function.name)).not.toContain(rootHostToolDefinition.tool.function.name)
   })
 
   it("add the Butler's operational status to query_active_work", async () => {

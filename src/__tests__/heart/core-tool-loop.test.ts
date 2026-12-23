@@ -93,7 +93,7 @@ import * as fs from "fs"
 import * as identity from "../../heart/identity"
 import type { ChannelCallbacks, ProviderRuntime, RunAgentOptions } from "../../heart/core"
 import type { TurnResult } from "../../heart/streaming"
-import { loadRelationshipRolesNow } from "../test-helpers/relationship-roles"
+import { loadButlerProductNow } from "../test-helpers/butler-product"
 
 async function setupMinimax() {
   vi.mocked(identity.loadAgentConfig).mockReturnValue({
@@ -147,18 +147,23 @@ function expectProviderOnlyRejection(messages: unknown[], callId: string, fragme
   expect(outbound).toContain(fragment)
 }
 
+/** The Butler's tools go only to the Butler's agents, so its turns run as one, with that agent's own credentials. */
+async function giveButlerCredentials(): Promise<void> {
+  const credentials = await import("../../heart/provider-credentials")
+  credentials.cacheProviderCredentialRecords("sanctuary", [credentials.createProviderCredentialRecord({
+    provider: "minimax", credentials: { apiKey: "sanctuary-test-key" }, config: {}, provenance: { source: "auth" },
+  })])
+}
+
 describe("relationship-scoped canonical option boundaries", () => {
   beforeEach(async () => {
     vi.resetModules()
-    await loadRelationshipRolesNow()
+    await loadButlerProductNow()
     vi.mocked(fs.readFileSync).mockImplementation(defaultReadFileSync)
     mockCreate.mockReset()
     mockResponsesCreate.mockReset()
     await setupMinimax()
-    const credentials = await import("../../heart/provider-credentials")
-    credentials.cacheProviderCredentialRecords("sanctuary", [credentials.createProviderCredentialRecord({
-      provider: "minimax", credentials: { apiKey: "sanctuary-test-key" }, config: {}, provenance: { source: "auth" },
-    })])
+    await giveButlerCredentials()
   })
 
   function call(name: string, args: Record<string, unknown>) {
@@ -428,11 +433,12 @@ describe("settle answer versus reply text written beside it", () => {
 describe("runAgent tool loop guard", () => {
   beforeEach(async () => {
     vi.resetModules()
-    await loadRelationshipRolesNow()
+    await loadButlerProductNow()
     vi.mocked(fs.readFileSync).mockImplementation(defaultReadFileSync)
     mockCreate.mockReset()
     mockResponsesCreate.mockReset()
     await setupMinimax()
+    await giveButlerCredentials()
   })
 
   it("fits a huge tool result to the model's budget instead of overflowing the turn", async () => {
@@ -1008,7 +1014,7 @@ describe("runAgent tool loop guard", () => {
     it("files it under the turn's relationship, and refuses with the reason when that fails", async () => {
       const relationshipContext = () => ({
         signin: async () => undefined,
-        agentName: "testagent",
+        agentName: "sanctuary",
         agentRoot: "/mock/repo/testagent",
         relationshipAuthorization: {
           profileId: "sanctuary-household",
@@ -2637,7 +2643,7 @@ describe("runAgent tool loop guard", () => {
 
         const result = await runAgent([{ role: "user", content: "restart calibre-web" }], makeCallbacks(), "telegram", controller.signal, {
           tools: [tool], execTool, approvalCoordinator: { propose },
-          toolContext: { signin: async () => undefined, agentName: "testagent", agentRoot: "/mock/repo/testagent", currentSession: { friendId: "ari", channel: "telegram", key: "telegram_owner" }, relationshipAuthorization },
+          toolContext: { signin: async () => undefined, agentName: "sanctuary", agentRoot: "/mock/repo/testagent", currentSession: { friendId: "ari", channel: "telegram", key: "telegram_owner" }, relationshipAuthorization },
         } as any)
 
         expect(propose).not.toHaveBeenCalled()
@@ -2668,7 +2674,7 @@ describe("runAgent tool loop guard", () => {
 
         await runAgent([{ role: "user", content: "restart calibre-web" }], makeCallbacks(), "telegram", controller.signal, {
           tools: [tool], execTool,
-          toolContext: { signin: async () => undefined, agentName: "testagent", agentRoot: "/mock/repo/testagent", currentSession: { friendId: "ari", channel: "telegram", key: "telegram_owner" }, relationshipAuthorization },
+          toolContext: { signin: async () => undefined, agentName: "sanctuary", agentRoot: "/mock/repo/testagent", currentSession: { friendId: "ari", channel: "telegram", key: "telegram_owner" }, relationshipAuthorization },
         } as any)
 
         expect(execTool).toHaveBeenCalledWith("unraid_restart_container", { container: "calibre-web" }, expect.objectContaining({ routineActionSelection: { kind: "standing", agentRoot: "/mock/repo/testagent", key: "unraid.restart:calibre-web", target: "calibre-web", expectedPolicyVersion: 2, expectedDesiredStateVersion: 1, expectedGrantVersion: 2, requester, authorizationVersion: 7 } }))
