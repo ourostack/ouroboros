@@ -349,6 +349,24 @@ impl World {
     }
 
     /// Has the next model call, on whichever copy, hang until the answer is set to `false`.
+    fn in_teams(&self) -> InboundParams {
+        InboundParams {
+            idempotency_key: "teams:chat:one".into(),
+            transport: "teams".into(),
+            conversation_id: "a:chat".into(),
+            sender_external_id: "aad-ari".into(),
+            ..self.message("one")
+        }
+    }
+
+    fn copy_database(&self) {
+        let to = self.root("studio").join("state/ouro.db");
+        rusqlite::Connection::open(ouro_arc::bundle_db_path(&self.root("mini")))
+            .unwrap()
+            .execute("VACUUM INTO ?1", [to.to_str().unwrap()])
+            .unwrap();
+    }
+
     fn hang_next(&self) -> Arc<AtomicBool> {
         let hangs = Arc::new(AtomicBool::new(true));
         *self.hang.lock().unwrap() = Some(Arc::clone(&hangs));
@@ -2197,24 +2215,38 @@ fn copied_with_teams_up(unconfirmed: bool) -> (World, Copy, Chatting, Arc<Atomic
     let teams = w.teams_that(&first, unconfirmed);
     w.pass(MINUTE, &[&first]);
     let hangs = w.hang_next();
-    let mut message = w.message("one");
-    message.idempotency_key = "teams:chat:one".into();
-    message.transport = "teams".into();
-    message.conversation_id = "a:chat".into();
-    message.sender_external_id = "aad-ari".into();
-    assert!(teams.sense.send_inbound(&message).unwrap().accepted);
+    assert!(teams.sense.send_inbound(&w.in_teams()).unwrap().accepted);
     let until = std::time::Instant::now() + Duration::from_secs(30);
     while first.asked("question one") == 0 {
         assert!(std::time::Instant::now() < until, "the turn never began");
         std::thread::sleep(Duration::from_millis(20));
     }
-    let to = w.root("studio").join("state/ouro.db");
-    let live = ouro_arc::bundle_db_path(&w.root("mini"));
-    rusqlite::Connection::open(live)
-        .unwrap()
-        .execute("VACUUM INTO ?1", [to.to_str().unwrap()])
-        .unwrap();
+    w.copy_database();
     (w, first, teams, hangs)
+}
+
+/// The first machine failed to answer a Teams message, and then its database is copied.
+fn copied_after_failing() -> (World, Copy, Chatting) {
+    let w = World::new();
+    let first = w.start("mini");
+    let teams = w.teams_on(&first);
+    w.pass(MINUTE, &[&first]);
+    let message = w.in_teams();
+    let event = ouro_arc::InboundEvent {
+        transport: "teams",
+        idempotency_key: &message.idempotency_key,
+        payload: &json!({"sense_id": "teams", "params": message}),
+    };
+    first
+        .store
+        .record_inbound(&event, w.clock.now_ms())
+        .unwrap();
+    first
+        .store
+        .fail_turn(&message.idempotency_key, "down", 0)
+        .unwrap();
+    w.copy_database();
+    (w, first, teams)
 }
 
 fn sent_by(teams: &Chatting) -> usize {
@@ -2275,6 +2307,40 @@ fn an_answer_that_may_have_arrived_before_a_move_is_not_given_again() {
     let there = w.teams_on(&second);
     w.pass_for_chats_while_busy(8 * MINUTE, &[&first, &second]);
     assert_eq!((arrived.lock().unwrap().len(), sent_by(&there)), (1, 0));
+}
+
+#[test]
+fn a_message_that_failed_before_a_move_is_answered_once_where_its_sense_moved_to() {
+    let (w, first, teams) = copied_after_failing();
+    teams.sense.shutdown();
+    until_teams_is_gone(&first);
+    let second = w.start("studio");
+    let there = w.teams_on(&second);
+    w.pass_for_chats_while_busy(8 * MINUTE, &[&first, &second]);
+    assert_eq!(sent_by(&there), 1);
+    // Its Teams comes back, and it still owes that answer by its own records.
+    let back = w.teams_on(&first);
+    w.pass_for_chats_while_busy(5 * MINUTE, &[&first, &second]);
+    assert_eq!((sent_by(&back), sent_by(&there)), (0, 1));
+}
+
+#[test]
+fn a_message_that_failed_before_the_copy_is_left_to_its_machine_while_its_sense_is_there() {
+    let (w, first, _teams) = copied_after_failing();
+    let mut second = w.start("studio");
+    let mut there = w.teams_on(&second);
+    w.pass_for_chats_while_busy(5 * MINUTE, &[&first, &second]);
+    assert_eq!(sent_by(&there), 0);
+    // It still knows whose message it holds after a restart.
+    drop((there, second));
+    second = w.start("studio");
+    there = w.teams_on(&second);
+    w.pass_for_chats_while_busy(5 * MINUTE, &[&first, &second]);
+    assert_eq!(sent_by(&there), 0);
+    // The first machine tries again at its next connection.
+    let here = w.teams_on(&first);
+    w.pass_for_chats_while_busy(5 * MINUTE, &[&first, &second]);
+    assert_eq!((sent_by(&here), sent_by(&there)), (1, 0));
 }
 
 /// Waits, with no time passing for the copies, until one of `copies` has answered: the first in

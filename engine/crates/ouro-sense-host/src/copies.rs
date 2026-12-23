@@ -7,7 +7,8 @@
 //! silent, never when another copy has answered.
 //!
 //! A message a machine was answering when its database was copied is held the same way: it is
-//! that machine's while its sense is connected there, and moves here with the sense.
+//! that machine's while its sense is connected there, and moves here with the sense. So is one it
+//! had failed to answer.
 
 use super::*;
 use ouro_arc::HEARD_BY_EVERY_COPY;
@@ -57,7 +58,8 @@ impl Host {
     pub(super) fn enqueue(&self, job: Job) {
         let held = self.inner.copies.get().filter(|copies| {
             job.came_from.is_some()
-                || HEARD_BY_EVERY_COPY.contains(&job.sense_id.as_str())
+                || (HEARD_BY_EVERY_COPY.contains(&job.sense_id.as_str())
+                    || owed::is_owed_replay(&job.key))
                     && (!copies.alone() || !lock(&self.inner.held).is_empty())
         });
         let Some(copies) = held else {
@@ -118,9 +120,16 @@ impl Host {
             .inner
             .store
             .owed_in_chat(&p.transport, &p.conversation_id, since);
-        for m in owed.unwrap_or_default() {
-            if copies.done(&m.inbound_key) {
-                let _ = self.inner.store.settle_owed(&m.inbound_key, self.now());
+        if let Ok(mut owed) = owed {
+            owed.retain(|m| {
+                let done = copies.done(&m.inbound_key);
+                if done {
+                    let _ = self.inner.store.settle_owed(&m.inbound_key, self.now());
+                }
+                !done
+            });
+            if owed::is_owed_replay(&job.key) && owed.is_empty() {
+                return Say::Done;
             }
         }
         copies.say(&job.key, chat, &job.sense_id, job.came_from.as_deref())

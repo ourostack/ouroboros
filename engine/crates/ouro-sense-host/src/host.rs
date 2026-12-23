@@ -4850,8 +4850,10 @@ impl Host {
             burst: None,
             at: Instant::now(),
             bound_approval,
-            came_from: t
-                .machine_id
+            came_from: t.payload["came_from"]
+                .as_str()
+                .map(String::from)
+                .or(t.machine_id)
                 .filter(|id| self.inner.store.elsewhere()(Some(id))),
         })
     }
