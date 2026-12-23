@@ -14,7 +14,7 @@ import { UPDATER_PLIST_LABEL } from "./updater-launchd"
  *   programs, so an unattended pass from v1's job does nothing either;
  * - `nothing`: v1's job is missing.
  *
- * `v1JobLoaded` asks launchd, since v1's job can be on disk and no longer loaded.
+ * `v1JobLoaded` asks launchd, as ouro-v2 does, since v1's job can be on disk and no longer loaded.
  */
 export type MacUpdates =
   | { by: "updater" | "nothing" }
@@ -46,7 +46,7 @@ function readMacUpdates(homeDir: string, v1JobLoaded: () => boolean): MacUpdates
   const v1JobWritten = fs.existsSync(path.join(homeDir, "Library", "LaunchAgents", `${UPDATER_PLIST_LABEL}.plist`))
   if (agents.length === 0) return { by: v1JobWritten ? "updater" : "nothing" }
   // ouro-v2 stands aside for v1's job while launchd has it.
-  if (v1JobWritten && v1JobLoaded()) return { by: "updater" }
+  if (v1JobLoaded()) return { by: "updater" }
   return { by: "ouro-v2", ...ouroV2LastRun(homeDir) }
 }
 

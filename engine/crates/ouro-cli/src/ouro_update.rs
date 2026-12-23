@@ -272,7 +272,10 @@ pub(crate) fn line(home: &Path, launchctl: launchd::Runner<'_>) -> Option<Line> 
     match keeper(home, &[], launchctl) {
         Keeper::Us(_) => Some(says(
             kept(home).as_ref(),
-            installed_ms().unwrap_or(u64::MAX),
+            std::env::current_exe()
+                .ok()
+                .and_then(|exe| installed_ms(&exe))
+                .unwrap_or(u64::MAX),
             SystemClock.now_ms(),
         )),
         Keeper::Held(agent) => Some(Line::green(AREA, held(&agent))),
@@ -280,12 +283,18 @@ pub(crate) fn line(home: &Path, launchctl: launchd::Runner<'_>) -> Option<Line> 
     }
 }
 
-/// When this build was installed; its first hourly job should have followed.
-fn installed_ms() -> Option<u64> {
-    let exe = std::env::current_exe().ok()?;
-    let at = std::fs::metadata(exe).ok()?.modified().ok()?;
-    let since = at.duration_since(std::time::UNIX_EPOCH).ok()?;
-    u64::try_from(since.as_millis()).ok()
+/// When this build was installed; its first hourly job should have followed. The file's inode
+/// change time says so, since release archives date every file 1970.
+#[cfg(unix)]
+fn installed_ms(exe: &Path) -> Option<u64> {
+    use std::os::unix::fs::MetadataExt;
+    let secs = u64::try_from(std::fs::metadata(exe).ok()?.ctime()).ok()?;
+    secs.checked_mul(1000)
+}
+
+#[cfg(not(unix))]
+fn installed_ms(_exe: &Path) -> Option<u64> {
+    None
 }
 
 fn says(kept: Option<&Kept>, installed_ms: u64, now_ms: u64) -> Line {
@@ -513,6 +522,17 @@ echo "self-update: updated: 0.1.0-alpha.2720 -> 0.1.0-alpha.2744""#;
         assert!(!home.red());
         let stopped = says(kept(home.path()).as_ref(), 0, 2_000 + STOPPED_AFTER_MS);
         assert!(!stopped.ok && stopped.says.starts_with("no update check since"));
+    }
+
+    #[test]
+    fn a_release_binary_dated_1970_was_installed_when_it_was_unpacked() {
+        let home = tempfile::tempdir().unwrap();
+        let exe = home.path().join("ouro-v2");
+        std::fs::write(&exe, "").unwrap();
+        let file = std::fs::File::options().write(true).open(&exe).unwrap();
+        file.set_modified(std::time::UNIX_EPOCH).unwrap();
+        let ago = SystemClock.now_ms() - installed_ms(&exe).unwrap();
+        assert!(ago < 60_000, "{ago} ms ago");
     }
 
     #[test]
