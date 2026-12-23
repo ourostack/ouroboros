@@ -46,6 +46,7 @@ RUN npm ci --omit=dev --legacy-peer-deps --workspaces=false --no-audit --no-fund
 # took minutes on Unraid's array (D-036). Dropping them removes about 40% of the files.
 RUN find /opt/ouro/node_modules -type f \( -name '*.map' -o -name '*.d.ts' -o -name '*.d.mts' -o -name '*.d.cts' -o -name '*.md' -o -name '*.markdown' \) -delete
 COPY dist ./dist
+RUN find dist -name '*.d.ts' -delete
 COPY assets ./assets
 COPY skills ./skills
 COPY changelog.json ./changelog.json

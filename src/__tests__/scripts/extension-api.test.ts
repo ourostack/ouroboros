@@ -49,13 +49,13 @@ describe("the modules a product may import (docs/extension-api.json)", () => {
         import fs from "node:fs"
         declare module "../heart/open" { interface Open { y?: number } }
         export type S = import("../heart/shape").Shape
-        export const later = () => import("../heart/late")
+        export const later = async () => { const { late: renamed } = await import("../heart/late"); return [renamed, (await import("../heart/late")).later] }
         void [a, other, fs, getChannelCapabilities]`,
     })
     expect(readImports(root)).toEqual({
       "extension/friends": { values: ["getChannelCapabilities"], types: [] },
       "heart/core": { values: ["a"], types: ["B", "C"] },
-      "heart/late": { values: [], types: [] },
+      "heart/late": { values: ["late", "later"], types: [] },
       "heart/open": { values: [], types: [] },
       "heart/shape": { values: [], types: ["Shape"] },
       "mind/index": { values: ["m"], types: [] },
@@ -65,6 +65,8 @@ describe("the modules a product may import (docs/extension-api.json)", () => {
   it("refuses an import of a whole module, which the list can't describe", () => {
     const root = repo({ "src/heart/core.ts": "export const a = 1", "src/products/butler.ts": `import * as core from "../heart/core"; void core` })
     expect(() => readImports(root)).toThrow("name what it uses")
+    const later = repo({ "src/heart/core.ts": "export const a = 1", "src/products/butler.ts": `export const core = () => import("../heart/core")` })
+    expect(() => readImports(later)).toThrow("without naming what it uses")
   })
 
   it("fails with the command to run when an import is new, and that command fixes it", () => {

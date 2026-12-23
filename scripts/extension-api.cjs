@@ -33,6 +33,18 @@ function sourceFiles(dir) {
   })
 }
 
+/** The names a dynamic import takes from its module, or null when they can't be read from the code around it. */
+function namesTaken(call) {
+  let node = call
+  while (ts.isAwaitExpression(node.parent) || ts.isParenthesizedExpression(node.parent)) node = node.parent
+  const { parent } = node
+  if (ts.isPropertyAccessExpression(parent)) return [parent.name.text]
+  if (ts.isVariableDeclaration(parent) && ts.isObjectBindingPattern(parent.name) && parent.name.elements.every((element) => !element.dotDotDotToken)) {
+    return parent.name.elements.map((element) => (element.propertyName ?? element.name).text)
+  }
+  return null
+}
+
 /** The core modules the product's code imports, each with the names it uses: `{ values, types }`, sorted. */
 function readImports(repoRoot = REPO_ROOT) {
   const src = path.join(repoRoot, "src")
@@ -62,10 +74,14 @@ function readImports(repoRoot = REPO_ROOT) {
         if (id && bindings && !bindings.elements) throw new Error(`${idOf(file)} imports all of ${id}; name what it uses, so the list can say it`)
         if (id && bindings) for (const element of bindings.elements) names(id)[clause.isTypeOnly || element.isTypeOnly ? "types" : "values"].add((element.propertyName ?? element.name).text)
       }
-      // `await import("../x")` and `import("../x").Name`: the module must be open; its names are checked by the compiler.
+      // `await import("../x")` and `import("../x").Name`: the names it takes are read from `const { a } = await import(…)` and `(await import(…)).a`.
       if (ts.isCallExpression(node) && (node.expression.kind === ts.SyntaxKind.ImportKeyword || node.expression.getText(source) === "require") && node.arguments[0] && ts.isStringLiteral(node.arguments[0])) {
         const id = coreModule(node.arguments[0].text)
-        if (id) names(id)
+        if (id) {
+          const taken = namesTaken(node)
+          if (!taken) throw new Error(`${idOf(file)} imports ${id} without naming what it uses; write \`const { name } = await import(…)\`, so the list can say it`)
+          for (const name of taken) names(id).values.add(name)
+        }
       }
       if (ts.isImportTypeNode(node)) {
         const id = coreModule(node.argument.literal.text)
