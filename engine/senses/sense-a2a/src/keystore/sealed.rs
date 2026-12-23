@@ -166,20 +166,26 @@ impl SealedKeyStore {
         let Some(bytes) = private::read(&path)? else {
             return Ok(None);
         };
-        let problem = match serde_json::from_slice::<serde_json::Value>(&bytes) {
-            Ok(body) if body["version"].as_u64().is_some_and(|v| v > 1) => {
-                "was written by a newer sense-a2a. Update sense-a2a to use it, and keep this file: it may be the only copy of the key".into()
-            }
-            body => match body.and_then(serde_json::from_value::<SealedFile>) {
-                Ok(file) => return Ok(Some(file)),
-                // A plaintext key beside it is not taken in: nothing here can say it is the same.
-                Err(_) => format!(
+        let body = serde_json::from_slice::<serde_json::Value>(&bytes);
+        if let Ok(body) = &body
+            && body["version"].as_u64().is_some_and(|v| v > 1)
+        {
+            return Err(KeyStoreError::key_file(
+                &path,
+                "was written by a newer sense-a2a. Update sense-a2a to use it, and keep this file: it may be the only copy of the key",
+            ));
+        }
+        match body.and_then(serde_json::from_value::<SealedFile>) {
+            Ok(file) => Ok(Some(file)),
+            // A plaintext key beside it is not taken in: nothing here can say it is the same.
+            Err(_) => Err(KeyStoreError::kept_key_lost(
+                &path,
+                format!(
                     "is damaged, so no key was read and none was made. Restore this file from a backup. Or, if you have a copy of the key, move this file to another folder and {}",
                     self.bring_a_copy(id)?
                 ),
-            },
-        };
-        Err(KeyStoreError::key_file(&path, problem))
+            )),
+        }
     }
 
     fn unseal(&self, id: &str, file: &SealedFile) -> Result<Zeroizing<[u8; 32]>, Closed> {
@@ -270,6 +276,14 @@ impl SealedKeyStore {
         seed: &[u8; 32],
         sealed: Option<&SealedFile>,
     ) -> Result<(), String> {
+        self.keep(id, seed, sealed)?;
+        let plain = self.plain_path(id).map_err(|e| e.to_string())?;
+        private::wipe_and_remove(&plain)
+            .map_err(|e| format!("{} could not be removed ({e})", plain.display()))
+    }
+
+    /// Makes the sealed file hold `seed`, and reads it back to be sure.
+    fn keep(&self, id: &str, seed: &[u8; 32], sealed: Option<&SealedFile>) -> Result<(), String> {
         let opens = |file: &SealedFile| {
             self.unseal(id, file)
                 .is_ok_and(|kept| same_seed(&kept, seed))
@@ -284,9 +298,7 @@ impl SealedKeyStore {
         if !kept.as_ref().is_some_and(opens) {
             return Err(format!("{} did not keep the key", path.display()));
         }
-        let plain = self.plain_path(id).map_err(|e| e.to_string())?;
-        private::wipe_and_remove(&plain)
-            .map_err(|e| format!("{} could not be removed ({e})", plain.display()))
+        Ok(())
     }
 }
 
@@ -337,21 +349,20 @@ impl A2AKeyStore for SealedKeyStore {
             )),
             None => match sealed {
                 Some(file) => self.unseal(id, &file).map(Some).map_err(|closed| {
-                    let problem = match closed {
-                        Closed::NoMachineId => format!(
+                    match closed {
+                        Closed::NoMachineId => KeyStoreError::key_file(&sealed_path, format!(
                             "could not be opened because this machine's {} could not be read. The file was left as it is; try again",
                             file.source
-                        ),
-                        Closed::NotForHere => format!(
+                        )),
+                        Closed::NotForHere => KeyStoreError::kept_key_lost(&sealed_path, format!(
                             "holds the key for {} but does not open here: it was encrypted on another machine or for another OS user, this machine's {} changed, or the file is damaged. No new key was made. To fix it, {}",
                             file.did,
                             file.source,
                             self.bring_a_copy(id).unwrap_or_default()
-                        ),
-                    };
-                    KeyStoreError::key_file(&sealed_path, problem)
+                        )),
+                    }
                 }),
-                None => Err(KeyStoreError::key_file(
+                None => Err(KeyStoreError::kept_key_lost(
                     &sealed_path,
                     format!(
                         "is missing: restore the canonical A2A key from a backup; no replacement was made. To restore it, {}",
@@ -384,6 +395,27 @@ impl A2AKeyStore for SealedKeyStore {
                     let _ = std::fs::remove_dir(&self.dir);
                 }
             })
+    }
+
+    fn put_back(&self, id: &str, seed: &[u8; 32]) -> Result<(), KeyStoreError> {
+        let _held = self.locked();
+        // Read again under the lock: another process may have changed it since it was found lost.
+        let sealed = match self.read_sealed(id) {
+            Err(KeyStoreError::KeptKeyLost { .. }) => None,
+            read => read?,
+        };
+        let did = did_of(seed);
+        if let Some(file) = sealed.as_ref().filter(|file| file.did != did) {
+            return Err(KeyStoreError::key_file(
+                &self.sealed_path(id)?,
+                format!(
+                    "holds the key for {}, so the copy of the key for {did} was not put in its place",
+                    file.did
+                ),
+            ));
+        }
+        self.keep(id, seed, sealed.as_ref())
+            .map_err(KeyStoreError::Backend)
     }
 
     fn delete_seed(&self, id: &str) -> Result<(), KeyStoreError> {

@@ -102,7 +102,9 @@ pub fn open_or_restore(
 ) -> Result<OpenedIdentity, KeyStoreError> {
     let open = || open_known_identity(store, identity_id, legacy_key_file, published_did);
     let lost = match open() {
-        Err(lost @ KeyStoreError::KnownKeyMissing { .. }) => lost,
+        Err(lost @ (KeyStoreError::KnownKeyMissing { .. } | KeyStoreError::KeptKeyLost { .. })) => {
+            lost
+        }
         opened => return opened,
     };
     let (Some(vault), Some(did)) = (vault, published_did) else {
@@ -110,7 +112,7 @@ pub fn open_or_restore(
     };
     let why = match vault.read(did) {
         Ok(Some(seed)) => {
-            match store.store_seed(identity_id, &seed) {
+            match store.put_back(identity_id, &seed) {
                 // Another process may have put it back first.
                 Ok(()) | Err(KeyStoreError::AlreadyStored { .. }) => {}
                 Err(e) => return Err(e),

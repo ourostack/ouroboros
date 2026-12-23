@@ -3,7 +3,7 @@
 #![cfg(unix)]
 
 use sense_a2a::crypto::A2AIdentity;
-use sense_a2a::keystore::{A2AKeyStore, KeyStoreError, MemoryKeyStore};
+use sense_a2a::keystore::{A2AKeyStore, KeyStoreError, MemoryKeyStore, SealedKeyStore};
 use sense_a2a::vault_key::{KeyVault, open_or_restore};
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
@@ -58,6 +58,67 @@ fn a_lost_key_comes_back_from_the_vault_with_the_same_did() {
         opened.notices
     );
     assert_eq!(*empty.load_seed("alice").unwrap().unwrap(), SEED);
+}
+
+fn sealed_on(machine: &'static str, dir: &Path) -> SealedKeyStore {
+    SealedKeyStore::with_machine_id(dir.into(), Box::new(move |_| Some(machine.into())))
+}
+
+/// The store the live agents use. It reports a key it can't open as an error of its own.
+#[test]
+fn a_sealed_key_that_is_gone_damaged_or_from_another_machine_comes_back_too() {
+    let dir = tempfile::tempdir().unwrap();
+    let vault = vault(dir.path());
+    let known = did(&SEED);
+    vault.save(&holding(&SEED), "alice").unwrap();
+    let keys = dir.path().join("alice.identity");
+    sealed_on("old-mac", &keys)
+        .store_seed("alice", &SEED)
+        .unwrap();
+    let file = keys.join("alice.sealed");
+    let store = sealed_on("new-mac", &keys);
+    let restores = |case: &str| {
+        let opened = open_or_restore(&store, "alice", None, Some(&known), Some(&vault))
+            .unwrap_or_else(|e| panic!("{case}: {e}"));
+        assert_eq!(opened.identity.did, known, "{case}");
+        assert!(
+            opened.notices[0].contains("came back from the agent's vault"),
+            "{case}: {:?}",
+            opened.notices
+        );
+        assert_eq!(*store.load_seed("alice").unwrap().unwrap(), SEED, "{case}");
+        assert_eq!(std::fs::read_dir(&keys).unwrap().count(), 1, "{case}");
+    };
+    restores("sealed to another machine");
+    std::fs::write(&file, "{").unwrap();
+    restores("damaged");
+    std::fs::remove_file(&file).unwrap();
+    restores("gone");
+}
+
+#[test]
+fn a_sealed_file_that_may_hold_another_key_is_never_written_over() {
+    let dir = tempfile::tempdir().unwrap();
+    let vault = vault(dir.path());
+    vault.save(&holding(&SEED), "alice").unwrap();
+    let keys = dir.path().join("alice.identity");
+    let changed = [8; 32];
+    sealed_on("old-mac", &keys)
+        .store_seed("alice", &changed)
+        .unwrap();
+    let file = keys.join("alice.sealed");
+    let store = sealed_on("new-mac", &keys);
+    let refuses = |why: &str| {
+        let before = std::fs::read(&file).unwrap();
+        let err = open_or_restore(&store, "alice", None, Some(&did(&SEED)), Some(&vault))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains(why), "{err}");
+        assert_eq!(std::fs::read(&file).unwrap(), before);
+    };
+    refuses(&format!("holds the key for {}", did(&changed)));
+    std::fs::write(&file, r#"{"version": 2}"#).unwrap();
+    refuses("written by a newer sense-a2a");
 }
 
 #[test]
@@ -121,7 +182,7 @@ fn an_agent_with_no_vault_is_told_only_that_its_key_is_missing() {
     assert!(KeyVault::of(dir.path()).is_none());
 }
 
-/// The real binary, on a machine without a keychain so the key is a file the test can lose.
+/// The real binary, with its key sealed to the machine as the live agents keep theirs.
 #[cfg(target_os = "linux")]
 #[test]
 fn the_sense_saves_its_key_on_start_and_gets_it_back_after_losing_it() {
@@ -139,11 +200,21 @@ fn the_sense_saves_its_key_on_start_and_gets_it_back_after_losing_it() {
     let home = tempfile::tempdir().unwrap();
     let bin = home.path().join(".ouro-cli/bin");
     let bundle = home.path().join("AgentBundles/alice.ouro");
-    let keys = home.path().join("keys");
+    let keys = home.path().join(".ouro-cli/a2a/identities/alice.identity");
     for dir in [&bin, &bundle.join("state"), &keys] {
         std::fs::create_dir_all(dir).unwrap();
     }
     std::fs::set_permissions(&keys, std::fs::Permissions::from_mode(0o700)).unwrap();
+    SealedKeyStore::with_machine_id(
+        keys.clone(),
+        Box::new(|source| {
+            (source == "machine-id")
+                .then(|| std::fs::read_to_string("/etc/machine-id").ok())
+                .flatten()
+        }),
+    )
+    .store_seed("alice", &SEED)
+    .unwrap();
     std::fs::write(
         bundle.join("agent.json"),
         r#"{"vault":{"email":"alice@example.com"}}"#,
@@ -170,8 +241,6 @@ fn the_sense_saves_its_key_on_start_and_gets_it_back_after_losing_it() {
                 .arg(home.path().join("seen"))
                 .arg("--state-dir")
                 .arg(bundle.join("state"))
-                .arg("--plaintext-key-dir")
-                .arg(&keys)
                 .stderr(Stdio::piped())
                 .spawn()
                 .unwrap(),
