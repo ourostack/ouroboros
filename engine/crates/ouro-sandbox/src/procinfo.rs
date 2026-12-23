@@ -175,7 +175,7 @@ pub fn kill_group(pid: u32) {
 
 #[cfg(test)]
 mod tests {
-    use super::locks_byte;
+    use super::*;
 
     #[test]
     fn the_boot_time_is_read_on_each_system() {
