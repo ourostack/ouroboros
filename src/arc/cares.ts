@@ -40,14 +40,6 @@ export interface CareRecord {
 
 export const CARE_INCIDENT_RECOVERY_REVIEW_RISK = "The verified incident recovered, but this Care still has unresolved context that needs review."
 
-export function isManagedDockerCareIncidentBinding(binding: CareIncidentBinding): boolean {
-  return binding.source === "sanctuary-health::Docker_critical_image_disk_utilization"
-    && /^docker-image-disk-(?:100|[1-9]?[0-9])pct-[0-9]{8}T[0-9]{4}Z$/u.test(binding.incidentKey)
-    && /^[a-f0-9]{64}$/u.test(binding.classifiedRevision)
-    && binding.correlationKey === undefined
-    && binding.resolvedAt === undefined
-}
-
 export interface StaleCareEvidence {
   id: string
   kind: "system"
@@ -323,6 +315,8 @@ export function resolveCareIncident(
     incidentKey: string
     expectedUpdatedAt: string
     display?: Partial<Pick<CareRecord, "label" | "why" | "currentRisk" | "nextCheckAt">>
+    /** Whether an incident is the whole reason for a system Care's risk, so resolving it may clear that risk. Without it, none is. */
+    explainsRisk?: (binding: CareIncidentBinding) => boolean
   },
 ): CareRecord {
   return withCareMutationLock(agentRoot, () => {
@@ -349,7 +343,7 @@ export function resolveCareIncident(
     if (!bindings[index].resolvedAt) bindings[index] = { ...bindings[index], resolvedAt: now }
     const noUnresolvedBindings = bindings.every((binding) => binding.resolvedAt)
     const unresolvedBindingsBeforeResolution = care.incidentBindings!.filter((binding) => !binding.resolvedAt)
-    const soleBindingOwnsRisk = care.kind === "system" && unresolvedBindingsBeforeResolution.length === 1 && isManagedDockerCareIncidentBinding(unresolvedBindingsBeforeResolution[0]!)
+    const soleBindingOwnsRisk = care.kind === "system" && unresolvedBindingsBeforeResolution.length === 1 && input.explainsRisk?.(unresolvedBindingsBeforeResolution[0]!) === true
     const unresolvedContextRemains = !noUnresolvedBindings || (care.currentRisk !== null && !soleBindingOwnsRisk)
     const canonicalDisplay = requestedDisplay && requestedDisplay.currentRisk === null && unresolvedContextRemains
       ? { ...requestedDisplay, currentRisk: CARE_INCIDENT_RECOVERY_REVIEW_RISK, nextCheckAt: requestedDisplay.nextCheckAt ?? new Date(Date.parse(now) + 15 * 60_000).toISOString() }

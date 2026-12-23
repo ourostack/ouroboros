@@ -164,6 +164,11 @@ function hookFailed(product: OuroProduct, hook: string, agent: string, error: un
   })
 }
 
+/** The product's own test for an incident that is the whole reason for a Care's risk, or undefined when it has none. */
+export function productExplainsCareRisk(agentName: string): OuroProduct["explainsCareRisk"] {
+  return productFor(agentName)?.explainsCareRisk
+}
+
 /** The tools the product adds for this agent's turns (J3), or null when the agent has no product or the product adds none. */
 export function productTools(agentName: unknown): ProductTools | null {
   return productFor(agentName)?.tools ?? null

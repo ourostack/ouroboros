@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto"
-import { CARE_INCIDENT_RECOVERY_REVIEW_RISK, isManagedDockerCareIncidentBinding, projectCareEvidence, type CareIncidentBinding, type CareRecord } from "../arc/cares"
+import { CARE_INCIDENT_RECOVERY_REVIEW_RISK, projectCareEvidence, type CareIncidentBinding, type CareRecord } from "../arc/cares"
 import { emitNervesEvent } from "../nerves/runtime"
 
 const REQUIRED_TOOL_NAMES = ["query_active_work", "query_cares", "unraid_get_system", "unraid_list_containers", "unraid_get_storage", "unraid_get_notifications", "sanctuary_get_download_queue"] as const
@@ -128,6 +128,15 @@ const ACTIVE_RISK = "A fresh Unraid notification reports high Docker image disk 
 
 type CapturedDockerCare = Pick<CareRecord, "id" | "updatedAt" | "currentRisk" | "salience" | "steward"> & { nextCheckAt: string; binding: CareIncidentBinding; hasOtherUnresolvedBindings: boolean }
 export type StaleDockerMutation = Record<string, string>
+
+/** A Docker image disk alert the Butler opened and still manages: it is the whole reason for its Care's risk. */
+export function isManagedDockerCareIncidentBinding(binding: CareIncidentBinding): boolean {
+  return binding.source === "sanctuary-health::Docker_critical_image_disk_utilization"
+    && /^docker-image-disk-(?:100|[1-9]?[0-9])pct-[0-9]{8}T[0-9]{4}Z$/u.test(binding.incidentKey)
+    && /^[a-f0-9]{64}$/u.test(binding.classifiedRevision)
+    && binding.correlationKey === undefined
+    && binding.resolvedAt === undefined
+}
 
 function qualifyingDockerCare(care: CareRecord, now: number): CapturedDockerCare | undefined {
   if (projectCareEvidence(care, now) === care) return undefined

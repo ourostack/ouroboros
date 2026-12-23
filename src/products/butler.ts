@@ -20,6 +20,7 @@ import { stewardPolicyToolDefinition } from "../repertoire/tools-steward-policy"
 import { unraidToolDefinitions } from "../repertoire/tools-unraid"
 import { readOrCreateTelegramIdentityKey } from "../senses/telegram-identity-key"
 import { DEFAULT_SANCTUARY_HOUSE, readSanctuaryHouse } from "../senses/sanctuary-house"
+import { isManagedDockerCareIncidentBinding } from "../senses/sanctuary-full-visibility-contract"
 import { presentSanctuaryDownloadCreditReply } from "../senses/sanctuary-download-credit-presentation"
 import type { DaemonResponse } from "../heart/daemon/daemon"
 
@@ -90,7 +91,8 @@ export const BUTLER_RELATIONSHIPS = {
 /**
  * The tool calls the Butler's Telegram turns must make before they answer. The owner's questions about storage, stale
  * Docker care, full visibility, install state and version, and the household's media questions, each have a contract.
- * Everyone else's turns have none. The contract modules load at the turn, not with the product.
+ * Everyone else's turns have none. The contract modules load at the turn, not with the
+ * product, except full visibility's, which also holds `explainsCareRisk`.
  */
 export async function butlerTurnContracts(input: ProductTurnContractsInput): Promise<ProductTurnContracts> {
   const owner = input.profileId === BUTLER_RELATIONSHIPS.owner
@@ -227,6 +229,7 @@ export const product: OuroProduct = {
   // J3: the profiles in the Butler's tool-profiles.json, by role. Live bundles and friend records carry these ids.
   relationships: BUTLER_RELATIONSHIPS,
   // J7: query_active_work adds the Butler's operational status. Loaded at the call: it reads Telegram's and the house's stores.
+  explainsCareRisk: isManagedDockerCareIncidentBinding,
   status: {
     activeWorkSections: async ({ agentName, section, offset, limit }) => {
       const { formatButlerOperationalVisibility, readButlerOperationalVisibility } = await import("../repertoire/butler-status")
