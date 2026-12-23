@@ -4,7 +4,6 @@ import * as os from "node:os"
 import * as path from "node:path"
 
 import Database from "better-sqlite3"
-import { build } from "rolldown"
 import { afterAll, onTestFinished, TestRunner } from "vitest"
 
 import { runAgent, resumeApprovalContinuation } from "../../heart/core"
@@ -151,20 +150,25 @@ function proposal(sessionPath: string, args: JsonObject): PrepareApprovalInput {
 }
 
 export async function waitForApprovalWorker(child: ChildProcess, label: string, signal: AbortSignal): Promise<string> {
-  const phases = createPhaseTimer(`${label} (pid ${child.pid})`)
+  const phases = createPhaseTimer(child.pid === undefined ? label : `${label} (pid ${child.pid})`)
   phases.enter("worker startup")
+  let failure: Error | undefined
+  const closed = new Promise<void>(resolve => {
+    child.once("error", error => {
+      failure = error
+      if (child.pid === undefined) resolve()
+    })
+    child.once("close", () => resolve())
+  })
   child.on("message", step => { if (typeof step === "string") phases.enter(step) })
   let stdout = ""
   let stderr = ""
-  let failure: Error | undefined
-  child.stdout!.on("data", chunk => { stdout += chunk })
-  child.stderr!.on("data", chunk => { stderr += chunk })
-  child.once("error", error => { failure = error })
-  const closed = new Promise<void>(resolve => child.once("close", () => resolve()))
+  child.stdout?.on("data", chunk => { stdout += chunk })
+  child.stderr?.on("data", chunk => { stderr += chunk })
   // Vitest aborts the test before reporting its timeout, even if the worker is
   // stuck in synchronous code. Stop it before it can write into the next test.
   const stop = () => {
-    if (child.exitCode === null && child.signalCode === null && !child.killed) child.kill("SIGKILL")
+    if (child.pid !== undefined && child.exitCode === null && child.signalCode === null && !child.killed) child.kill("SIGKILL")
   }
   const abort = () => { phases.annotate(signal.reason); stop() }
   if (signal.aborted) abort()
@@ -181,27 +185,18 @@ export async function waitForApprovalWorker(child: ChildProcess, label: string, 
   return line
 }
 
-// Compile current sources once per test file with Vite's compiler. Keep the
-// CommonJS module boundaries and the worker's provider and identity mocks.
+// The first scenario pays for compilation under its own deadline. Cache the
+// failure too, and reap the writer before later tests or teardown can run.
+export function createApprovalWorkerBuild(start: () => ChildProcess) {
+  let result: Promise<string> | undefined
+  return (signal: AbortSignal) => result ??= waitForApprovalWorker(start(), "compile worker modules", signal)
+}
+
 const workerDir = fs.mkdtempSync(path.join(os.tmpdir(), "ouro-approval-js-"))
 afterAll(() => fs.rmSync(workerDir, { recursive: true, force: true }))
-let workerBuild: Promise<void> | undefined
-async function compileWorkers(): Promise<void> {
-  await build({
-    input: [
-      "src/heart/core.ts", "src/heart/tool-approval.ts", "src/heart/approval-store.ts",
-      "src/heart/config.ts", "src/heart/session-events.ts", "src/repertoire/tools.ts",
-      "src/repertoire/tool-arguments.ts", "src/repertoire/tools-shell.ts",
-    ],
-    platform: "node",
-    treeshake: false,
-    external: [/^[^./]/, /^\.\/identity$/],
-    output: { format: "cjs", dir: workerDir, preserveModules: true, preserveModulesRoot: "src", entryFileNames: "[name].js" },
-  })
-  for (const dir of ["node_modules", "actions"]) {
-    fs.symlinkSync(path.resolve(dir), path.join(workerDir, dir), "junction")
-  }
-}
+const compileWorkers = createApprovalWorkerBuild(() => spawn(process.execPath, [
+  path.join(__dirname, "compile-synthetic-approval.mjs"), workerDir,
+], { stdio: ["ignore", "pipe", "pipe", "ipc"] }))
 
 async function runWorker<T>(role: string, script: string, fixturePath: string): Promise<T> {
   const test = TestRunner.getCurrentTest()!
@@ -465,7 +460,7 @@ export async function runSyntheticApprovalScenario(scenario: SyntheticApprovalSc
   signal.addEventListener("abort", abort, { once: true })
   onTestFinished(() => { signal.removeEventListener("abort", abort); phases.done() })
   phases.enter("compile worker modules")
-  await (workerBuild ??= compileWorkers())
+  await compileWorkers(signal)
   signal.throwIfAborted()
   phases.enter("prepare fixture")
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "ouro-synthetic-approval-"))
