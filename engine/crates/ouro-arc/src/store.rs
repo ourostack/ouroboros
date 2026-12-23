@@ -924,7 +924,9 @@ mod tests {
                 "PRAGMA journal_mode = WAL;
                  CREATE TABLE runtime_blobs (key TEXT PRIMARY KEY, body TEXT, generation INTEGER);
                  INSERT INTO runtime_blobs VALUES ('session_history:legacy', '[]', 1);
-                 PRAGMA user_version = 6;
+                 CREATE TABLE jobs (job_id TEXT PRIMARY KEY);
+             CREATE TABLE turn_attempts (inbound_key TEXT PRIMARY KEY);
+             PRAGMA user_version = 6;
                  BEGIN IMMEDIATE;",
             )
             .unwrap();

@@ -4721,6 +4721,13 @@ impl Host {
                 .now()
                 .saturating_sub(self.inner.config.turn_replay_window_ms);
             for t in turns.replay {
+                // One that every copy hears waits for the others' word ([`Self::judge`]).
+                if store.elsewhere()(t.machine_id.as_deref())
+                    && !ouro_arc::HEARD_BY_EVERY_COPY.contains(&sense_id)
+                {
+                    let _ = store.fail_turn(&t.inbound_key, "another machine is answering it", 0);
+                    continue;
+                }
                 if self.is_stale_unanswered(&t, stale_before) {
                     let _ = store.fail_turn(&t.inbound_key, STALE_TURN_REASON, 0);
                     self.alert("turn_abandoned", &t.inbound_key, STALE_TURN_REASON);
