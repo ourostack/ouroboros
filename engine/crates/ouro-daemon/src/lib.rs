@@ -49,6 +49,7 @@ use ouro_arc::{
     import_v1_arc, update_bundle_runtime_version,
 };
 use ouro_core::hooks::Hooks;
+use ouro_core::message::media_note;
 use ouro_core::policy::{ApprovalAnswer, ApprovalStore, PolicyEngine};
 use ouro_core::redact::SecretRedactor;
 use ouro_core::telemetry::{EchoSink, Level, RedactingSink, TelemetryEvent, TelemetrySink};
@@ -83,7 +84,7 @@ use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 
 pub use control_api::{
@@ -1020,6 +1021,10 @@ fn counts(diagnostics: &[Diagnostic]) -> Value {
 const SESSION_MEDIA_SCHEME: &str = "session-media:";
 /// The largest attachment a session keeps (the providers' own limit for a document).
 const MAX_SESSION_MEDIA_BYTES: u64 = 32 * 1024 * 1024;
+/// How much base64 a request's images may add up to.
+/// 24 MB: Claude 2026-12-23, below what Copilot takes with room for the text; measured: a step
+/// with 31.5 MB of images passed and the next, with 33.1 MB, was refused.
+const MAX_REQUEST_IMAGE_BYTES: usize = 24_000_000;
 /// What context estimates count for one inline image; a saved handle stands in for one.
 const INLINE_MEDIA_ESTIMATE_BYTES: usize = 6_400;
 
@@ -1032,22 +1037,6 @@ fn sha256_hex(bytes: &[u8]) -> String {
         .iter()
         .map(|b| format!("{b:02x}"))
         .collect()
-}
-
-fn block_has_inline_media(block: &ContentBlock) -> bool {
-    match block {
-        ContentBlock::Media { handle, .. } => handle.starts_with("data:"),
-        ContentBlock::ToolResult { media, .. } => media.iter().any(block_has_inline_media),
-        _ => false,
-    }
-}
-
-fn block_has_session_media(block: &ContentBlock) -> bool {
-    match block {
-        ContentBlock::Media { handle, .. } => handle.starts_with(SESSION_MEDIA_SCHEME),
-        ContentBlock::ToolResult { media, .. } => media.iter().any(block_has_session_media),
-        _ => false,
-    }
 }
 
 /// Stores the bytes of one inline `data:` handle under `state/session-media/`, returning the
@@ -1091,53 +1080,6 @@ fn store_session_media(
         std::fs::rename(&tmp, &path).map_err(|e| format!("cannot store: {e}"))?;
     }
     Ok((format!("{SESSION_MEDIA_SCHEME}{digest}"), mime.to_string()))
-}
-
-/// `block` as it is saved: inline media become `session-media:` handles. Media that can't be
-/// stored are left out (a top-level image becomes a short note) and their reason is collected.
-fn compact_media_block(
-    bundle_root: &Path,
-    block: &ContentBlock,
-    top_level: bool,
-    dropped: &mut Vec<String>,
-) -> Option<ContentBlock> {
-    match block {
-        ContentBlock::Media {
-            handle,
-            mime_type,
-            alt_text,
-        } if handle.starts_with("data:") => {
-            match store_session_media(bundle_root, handle, mime_type) {
-                Ok((handle, mime_type)) => Some(ContentBlock::Media {
-                    handle,
-                    mime_type,
-                    alt_text: alt_text.clone(),
-                }),
-                Err(reason) => {
-                    let note = ContentBlock::text(format!("[image not kept: {reason}]"));
-                    dropped.push(reason);
-                    top_level.then_some(note)
-                }
-            }
-        }
-        ContentBlock::ToolResult {
-            tool_use_id,
-            content,
-            is_error,
-            cache_control,
-            media,
-        } if media.iter().any(block_has_inline_media) => Some(ContentBlock::ToolResult {
-            tool_use_id: tool_use_id.clone(),
-            content: content.clone(),
-            is_error: *is_error,
-            cache_control: cache_control.clone(),
-            media: media
-                .iter()
-                .filter_map(|m| compact_media_block(bundle_root, m, false, dropped))
-                .collect(),
-        }),
-        other => Some(other.clone()),
-    }
 }
 
 /// Loaded session history paired with its authoritative SQLite row generation (`0` when no
@@ -1323,28 +1265,27 @@ fn prepare_media_compacted_history<'a>(
     sink: &dyn TelemetrySink,
     clock: &dyn Clock,
 ) -> Cow<'a, [Message]> {
-    if !history
-        .iter()
-        .flat_map(|m| &m.content)
-        .any(block_has_inline_media)
-    {
+    let mut handles = history.iter().flat_map(Message::media_handles);
+    if !handles.any(|handle| handle.starts_with("data:")) {
         return Cow::Borrowed(history);
     }
     let mut dropped = Vec::new();
-    let saved: Vec<Message> = history
-        .iter()
-        .map(|m| Message {
-            role: m.role,
-            content: m
-                .content
-                .iter()
-                .filter_map(|b| compact_media_block(bundle_root, b, true, &mut dropped))
-                .collect(),
-            id: m.id.clone(),
-            proactive_outbound: m.proactive_outbound,
-            removed: m.removed.clone(),
-        })
-        .collect();
+    let mut saved = history.to_vec();
+    for block in saved.iter_mut().flat_map(Message::media_blocks_mut) {
+        if let ContentBlock::Media {
+            handle, mime_type, ..
+        } = block
+            && handle.starts_with("data:")
+        {
+            match store_session_media(bundle_root, handle, mime_type) {
+                Ok(stored) => (*handle, *mime_type) = stored,
+                Err(reason) => {
+                    *block = ContentBlock::text(format!("[image not kept: {reason}]"));
+                    dropped.push(reason);
+                }
+            }
+        }
+    }
     for reason in dropped {
         sink.emit(
             TelemetryEvent::new(
@@ -1363,20 +1304,11 @@ fn prepare_media_compacted_history<'a>(
 /// The tokens context estimates miss for saved image handles: core counts an inline image as
 /// [`INLINE_MEDIA_ESTIMATE_BYTES`] but a handle as a short URL, and each is sent inline.
 fn session_media_estimate_gap(history: &[Message]) -> usize {
-    fn gap(block: &ContentBlock) -> usize {
-        match block {
-            ContentBlock::Media { handle, .. } if handle.starts_with(SESSION_MEDIA_SCHEME) => {
-                INLINE_MEDIA_ESTIMATE_BYTES
-                    .saturating_sub(handle.len().min(INLINE_MEDIA_ESTIMATE_BYTES) + 256)
-            }
-            ContentBlock::ToolResult { media, .. } => media.iter().map(gap).sum(),
-            _ => 0,
-        }
-    }
     history
         .iter()
-        .flat_map(|m| &m.content)
-        .map(gap)
+        .flat_map(Message::media_handles)
+        .filter(|handle| handle.starts_with(SESSION_MEDIA_SCHEME))
+        .map(|handle| INLINE_MEDIA_ESTIMATE_BYTES.saturating_sub(handle.len() + 256))
         .sum::<usize>()
         .div_ceil(4)
 }
@@ -1405,14 +1337,20 @@ fn load_session_media(
 
 /// Sends requests whose history names saved images by handle: each `session-media:` handle
 /// goes out as a `data:` URL again, read and checked just for the request. An image that can't
-/// be read is left out (a top-level one becomes a short note) and reported once per turn
-/// (`session_media_unavailable`), so the request still goes out.
+/// be read becomes a short note and is reported once per turn (`session_media_unavailable`), so
+/// the request still goes out.
+///
+/// The oldest images give way when together they outgrow a request, and more do when the
+/// provider still refuses its size, each leaving a note that says how to see it again. No message
+/// is dropped for an image: the caller hears of an overflow only once no inline image is left.
 pub(crate) struct SessionMediaExecutor<'a> {
     inner: &'a dyn ModelExecutor,
     bundle_root: &'a Path,
     sink: &'a dyn TelemetrySink,
     clock: &'a dyn Clock,
     loaded: Mutex<HashMap<String, std::result::Result<String, &'static str>>>,
+    /// The most image bytes a request carries, lowered to what a refusing provider then took.
+    image_bytes: AtomicUsize,
 }
 
 impl<'a> SessionMediaExecutor<'a> {
@@ -1428,6 +1366,7 @@ impl<'a> SessionMediaExecutor<'a> {
             sink,
             clock,
             loaded: Mutex::new(HashMap::new()),
+            image_bytes: AtomicUsize::new(MAX_REQUEST_IMAGE_BYTES),
         }
     }
 
@@ -1453,40 +1392,54 @@ impl<'a> SessionMediaExecutor<'a> {
         result
     }
 
-    fn materialize(&self, block: ContentBlock, top_level: bool) -> Option<ContentBlock> {
-        match block {
-            ContentBlock::Media {
+    /// Puts a saved image's bytes back in `block`.
+    fn materialize(&self, block: &mut ContentBlock) {
+        if let ContentBlock::Media {
+            handle, mime_type, ..
+        } = block
+            && handle.starts_with(SESSION_MEDIA_SCHEME)
+        {
+            match self.load(handle, mime_type) {
+                Ok(data) => *handle = format!("data:{mime_type};base64,{data}"),
+                Err(reason) => {
+                    *block = ContentBlock::text(format!("[image unavailable: {reason}]"));
+                }
+            }
+        }
+    }
+
+    /// Leaves the oldest inline images out of `messages` once they add up to more than `limit`
+    /// bytes, and returns what the rest add up to. Half of `limit` goes at a time, so a new image
+    /// seldom changes the cached prompt before it.
+    fn fit(&self, messages: &mut [Message], limit: usize) -> usize {
+        let handles = messages.iter().flat_map(Message::media_handles);
+        let inline = handles.filter(|handle| handle.starts_with("data:"));
+        let total: usize = inline.map(str::len).sum();
+        let part = (limit / 2).max(1);
+        let excess = total.saturating_sub(limit).div_ceil(part) * part;
+        let mut left_out = 0;
+        for block in messages.iter_mut().flat_map(Message::media_blocks_mut) {
+            if left_out >= excess {
+                break;
+            }
+            if let ContentBlock::Media {
                 handle,
                 mime_type,
                 alt_text,
-            } if handle.starts_with(SESSION_MEDIA_SCHEME) => match self.load(&handle, &mime_type) {
-                Ok(data) => Some(ContentBlock::Media {
-                    handle: format!("data:{mime_type};base64,{data}"),
-                    mime_type,
-                    alt_text,
-                }),
-                Err(reason) => {
-                    top_level.then(|| ContentBlock::text(format!("[image unavailable: {reason}]")))
+            } = block
+                && handle.starts_with("data:")
+            {
+                left_out += handle.len();
+                let mut why = "older images make room for newer ones".to_string();
+                if let Ok((stored, _)) = store_session_media(self.bundle_root, handle, mime_type) {
+                    let digest = stored.trim_start_matches(SESSION_MEDIA_SCHEME);
+                    let path = session_media_path(self.bundle_root, digest);
+                    why += &format!("; see it again with view_image `{}`", path.display());
                 }
-            },
-            ContentBlock::ToolResult {
-                tool_use_id,
-                content,
-                is_error,
-                cache_control,
-                media,
-            } => Some(ContentBlock::ToolResult {
-                tool_use_id,
-                content,
-                is_error,
-                cache_control,
-                media: media
-                    .into_iter()
-                    .filter_map(|m| self.materialize(m, false))
-                    .collect(),
-            }),
-            other => Some(other),
+                *block = media_note(mime_type, alt_text.as_deref(), &why);
+            }
         }
+        total - left_out
     }
 }
 
@@ -1496,22 +1449,40 @@ impl ModelExecutor for SessionMediaExecutor<'_> {
         request: &ModelRequest,
         cancel: &CancelToken,
     ) -> std::result::Result<ModelStream, ModelError> {
-        if !request
-            .messages
-            .iter()
-            .flat_map(|m| &m.content)
-            .any(block_has_session_media)
-        {
+        let mut handles = request.messages.iter().flat_map(Message::media_handles);
+        if handles.next().is_none() {
             return self.inner.complete(request, cancel);
         }
         let mut request = request.clone();
-        for message in &mut request.messages {
-            message.content = std::mem::take(&mut message.content)
-                .into_iter()
-                .filter_map(|b| self.materialize(b, true))
-                .collect();
+        let blocks = request.messages.iter_mut();
+        blocks
+            .flat_map(Message::media_blocks_mut)
+            .for_each(|block| self.materialize(block));
+        let mut limit = self.image_bytes.load(Ordering::SeqCst);
+        loop {
+            let sent = self.fit(&mut request.messages, limit);
+            let answer = self.inner.complete(&request, cancel);
+            match answer.and_then(until_first_output) {
+                Err(error) if sent > 0 && is_context_overflow(&error) => {
+                    self.sink.emit(
+                        TelemetryEvent::new(
+                            "daemon",
+                            "request_images_refused",
+                            Level::Warn,
+                            self.clock.now_ms(),
+                        )
+                        .attr("image_bytes", sent)
+                        .attr("error", error.to_string()),
+                    );
+                    limit = sent / 2;
+                }
+                Ok(stream) => {
+                    self.image_bytes.store(limit, Ordering::SeqCst);
+                    return Ok(stream);
+                }
+                refused => return refused,
+            }
         }
-        self.inner.complete(&request, cancel)
     }
 }
 
@@ -3970,6 +3941,7 @@ impl Daemon {
             rng: Arc::new(OsRng),
             telemetry: self.telemetry_sink(),
             store: Arc::clone(&shared.arc),
+            bundle_root: self.bundle().root().to_path_buf(),
             base: cfg,
             max_depth: 2,
         });
@@ -5673,6 +5645,7 @@ impl Daemon {
             rng: Arc::new(OsRng),
             telemetry: self.telemetry_sink(),
             store: Arc::clone(&shared.arc),
+            bundle_root: self.bundle().root().to_path_buf(),
             base: cfg_preview,
             max_depth: 2,
         }));

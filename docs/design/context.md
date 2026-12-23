@@ -7,6 +7,7 @@
 - Past it, the oldest messages are dropped until the conversation measures `maxTokens × (1 − contextMargin/100)` (`contextMargin` defaults to 20). The margin means trimming happens now and then, not on every message, so the cached prompt stays put between trims.
 - A tool call is always dropped together with its result, and nothing past the target goes: the kept history may start at the agent's own message, which providers take (the daily provider contract check sends them that shape). The message being answered is never dropped.
 - Each cut is one line in the daemon's log: `context_trimmed` with the measure, the target, and how many messages there were and how many went (`context_overflow_retry` when the provider asked for it).
+- Images give way before messages. A request carries at most `MAX_REQUEST_IMAGE_BYTES` of them (`engine/crates/ouro-daemon/src/lib.rs`), the newest ones, and fewer when the provider refuses its size (`request_images_refused` in the log). Each image left out becomes a note with the path `view_image` opens it from. The stored session keeps them all.
 - If the provider still says the conversation is too long, the oldest messages before the current turn are dropped once more and the step is sent again.
 - The stored session is trimmed the same way, so it stays bounded.
 
