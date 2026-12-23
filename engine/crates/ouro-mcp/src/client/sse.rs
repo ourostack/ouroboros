@@ -86,7 +86,7 @@ impl SseParser {
     }
 }
 
-/// Reads events until EOF, an oversized event or `on_event` returns false, or fails to.
+/// Reads events until EOF or `on_event` returns false. An oversized event is `InvalidData`.
 pub fn read_events<R: BufRead>(
     mut reader: R,
     mut on_event: impl FnMut(SseEvent) -> bool,
@@ -106,7 +106,7 @@ pub fn read_events<R: BufRead>(
             return Ok(());
         }
         if parser.size > MAX_EVENT_BYTES {
-            return Ok(());
+            return Err(std::io::ErrorKind::InvalidData.into());
         }
     }
 }

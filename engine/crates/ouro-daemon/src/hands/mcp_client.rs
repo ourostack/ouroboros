@@ -2947,6 +2947,12 @@ impl McpClientTools {
             }
             Err(e) => match lost_connection(&first.client, &e) {
                 Some(reason) => reason,
+                None if matches!(&e, McpError::Timeout { method } if method == "initialize") => {
+                    return self.failure(&format!(
+                        "`{}` did not run: the `{server}` MCP server had ended its session and did not start a new one in time.",
+                        call.name
+                    ));
+                }
                 None if matches!(e, McpError::Timeout { .. }) => {
                     let how = match limit {
                         Some(limit) => format!("did not finish within {}", human_duration(limit)),

@@ -7,7 +7,7 @@ use serde_json::{Value, json};
 use std::io::{Read, Write};
 use std::net::TcpStream;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 
 fn connect(url: &str, options: HttpTransportOptions) -> Result<Client, McpError> {
@@ -179,6 +179,70 @@ fn a_reply_stream_that_ends_early_is_asked_for_the_rest_or_fails_the_call() {
     client.call_tool("resumed", json!({})).unwrap();
     let error = client.call_tool("gone", json!({})).unwrap_err();
     assert!(matches!(&error, McpError::Transport(_)), "{error}");
+}
+
+/// Servers number their questions from 0 or 1, as we number our requests.
+#[test]
+fn answering_a_question_with_the_calls_own_id_does_not_end_the_call() {
+    let answered = Arc::new(AtomicBool::new(false));
+    let seen = Arc::clone(&answered);
+    let script = Script::start(move |req| {
+        let body = req.json();
+        match body["method"].as_str() {
+            Some("initialize") => Response::json(200, &init_result(&body["id"])),
+            Some("tools/call") => {
+                let ask = json!({"jsonrpc":"2.0","id":body["id"],"method":"ping"});
+                at_once(&format!("id: 1\nretry: 10\ndata: {ask}\n\n"))
+            }
+            None if req.method == "GET" => {
+                if seen.swap(false, Ordering::SeqCst) {
+                    return Response::empty(405);
+                }
+                // Not before our answer has gone out and been taken.
+                while !seen.load(Ordering::SeqCst) {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                std::thread::sleep(Duration::from_millis(100));
+                at_once("id: 2\ndata:\n\n")
+            }
+            None => {
+                seen.store(true, Ordering::SeqCst);
+                Response::empty(202)
+            }
+            _ => Response::empty(202),
+        }
+    });
+    let client = connect(&script.url("/mcp"), quiet()).unwrap();
+    let limit = Some(Duration::from_secs(5));
+    let error = client
+        .call_tool_keyed("build", json!({}), None, None, limit)
+        .unwrap_err();
+    assert!(matches!(&error, McpError::Transport(_)), "{error}");
+}
+
+#[test]
+fn a_reply_too_large_to_read_fails_the_call_and_is_not_asked_for_again() {
+    let gets = Arc::new(AtomicUsize::new(0));
+    let seen = Arc::clone(&gets);
+    let script = Script::start(move |req| {
+        let body = req.json();
+        match body["method"].as_str() {
+            Some("initialize") => Response::json(200, &init_result(&body["id"])),
+            Some("tools/call") => at_once(&format!(
+                "id: 1\nretry: 10\ndata:\n\ndata: {}\n\n",
+                "x".repeat(9 * 1024 * 1024)
+            )),
+            None if req.method == "GET" => {
+                seen.fetch_add(1, Ordering::SeqCst);
+                Response::empty(405)
+            }
+            _ => Response::empty(202),
+        }
+    });
+    let client = connect(&script.url("/mcp"), quiet()).unwrap();
+    let error = client.call_tool("build", json!({})).unwrap_err();
+    assert!(matches!(&error, McpError::Protocol(_)), "{error}");
+    assert_eq!(gets.load(Ordering::SeqCst), 0);
 }
 
 #[test]
