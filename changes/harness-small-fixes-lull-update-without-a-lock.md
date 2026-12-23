@@ -1,0 +1,1 @@
+- `ouro-v2 update --at-lull` run by hand now starts the same background update job the daemon starts, or says that job is already under way, and returns at once. Before, it did the update itself, kept from clashing with that job by a lock file.
