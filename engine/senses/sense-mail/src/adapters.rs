@@ -2,8 +2,8 @@
 //! direct HEY CLI/API doors. Zero embedded SMTP listener.
 
 use crate::contract::{
-    EncryptedPayload, MailAuthenticationSummary, PrivateMailEnvelope, mail_threading_headers,
-    normalize_mail_address,
+    EncryptedPayload, MailAuthenticationSummary, MailSenderPolicyAction, MailSenderPolicyRecord,
+    PrivateMailEnvelope, mail_threading_headers, normalize_mail_address,
 };
 use ouro_sense_sdk::{RpcError, code};
 use serde::{Deserialize, Serialize};
@@ -29,6 +29,15 @@ pub struct MailPollItem {
     pub plaintext: Option<PrivateMailEnvelope>,
 }
 
+/// One read of the mailbox: its newest mail, and who has been let in or turned away. The two
+/// come together, so a decision takes effect at the next read.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MailPoll {
+    pub messages: Vec<MailPollItem>,
+    pub sender_policies: Vec<MailSenderPolicyRecord>,
+}
+
 /// One message to send. A reply carries the subject and RFC 5322 threading headers of the
 /// message it answers (see [`crate::threads`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -46,8 +55,25 @@ pub struct MailOutboundRequest {
 
 pub trait MailAdapter: Send + Sync {
     fn name(&self) -> &'static str;
-    fn poll_inbound(&self) -> Result<Vec<MailPollItem>, RpcError>;
+    fn poll_inbound(&self) -> Result<MailPoll, RpcError>;
     fn send_outbound(&self, req: &MailOutboundRequest) -> Result<String, RpcError>;
+
+    /// Lets `sender` in, or turns them away, and says whether that changed anything.
+    fn decide_sender(
+        &self,
+        _sender: &str,
+        _action: MailSenderPolicyAction,
+        _reason: &str,
+    ) -> Result<bool, RpcError> {
+        Err(RpcError::new(
+            code::UNSUPPORTED,
+            format!(
+                "this mailbox is read through `{}`, which can't let senders in; only a hosted \
+                 mailbox (--work-substrate-url) can",
+                self.name()
+            ),
+        ))
+    }
 }
 
 // ---- 1. Hosted ouro-work-substrate adapter ----------------------------------------------
@@ -143,7 +169,7 @@ impl MailAdapter for WorkSubstrateAdapter {
         "ouro-work-substrate"
     }
 
-    fn poll_inbound(&self) -> Result<Vec<MailPollItem>, RpcError> {
+    fn poll_inbound(&self) -> Result<MailPoll, RpcError> {
         let url = self
             .base
             .join(&format!("v1/mail/{}/messages", self.agent_id))
@@ -156,11 +182,11 @@ impl MailAdapter for WorkSubstrateAdapter {
         match resp {
             Ok(r) => {
                 let text = r.into_string().unwrap_or_default();
-                let val: Value = serde_json::from_str(&text)
-                    .map_err(|_| RpcError::new(code::RETRYABLE, "invalid work-substrate JSON"))?;
-                let list = val.get("messages").cloned().unwrap_or(val);
-                serde_json::from_value(list).map_err(|e| {
-                    RpcError::new(code::TERMINAL, format!("bad mail item schema: {e}"))
+                serde_json::from_str(&text).map_err(|e| {
+                    RpcError::new(
+                        code::RETRYABLE,
+                        format!("work-substrate read {url} answered unreadable mail: {e}"),
+                    )
                 })
             }
             Err(ureq::Error::Status(s, r)) => Err(work_substrate_status_error(
@@ -234,6 +260,49 @@ impl MailAdapter for WorkSubstrateAdapter {
             Err(_) => Err(RpcError::new(code::RETRYABLE, "work-substrate send failed")),
         }
     }
+
+    fn decide_sender(
+        &self,
+        sender: &str,
+        action: MailSenderPolicyAction,
+        reason: &str,
+    ) -> Result<bool, RpcError> {
+        let mut url = self.base.clone();
+        if let Ok(mut path) = url.path_segments_mut() {
+            path.pop_if_empty()
+                .extend(["v1", "mail", &self.agent_id, "senders", sender]);
+        }
+        let resp = self
+            .agent
+            .put(url.as_str())
+            .set("Authorization", &format!("Bearer {}", self.token))
+            .set("Content-Type", "application/json")
+            .send_string(&json!({"action": action, "reason": reason}).to_string());
+        match resp {
+            Ok(r) => {
+                let answer: Value =
+                    serde_json::from_str(&read_bounded_body(r)).unwrap_or(Value::Null);
+                answer["changed"].as_bool().ok_or_else(|| {
+                    RpcError::new(
+                        code::RETRYABLE,
+                        "the mail service didn't say whether it saved this; it's safe to repeat",
+                    )
+                })
+            }
+            Err(ureq::Error::Status(s, r)) => Err(work_substrate_status_error(
+                "the mail service refused:",
+                s,
+                &read_bounded_body(r),
+            )),
+            Err(e) => Err(RpcError::new(
+                code::RETRYABLE,
+                format!(
+                    "the mail service didn't answer ({}); it's safe to repeat",
+                    e.kind()
+                ),
+            )),
+        }
+    }
 }
 
 // ---- 2. Standard IMAP4rev1 direct-door adapter ------------------------------------------
@@ -270,7 +339,7 @@ impl MailAdapter for ImapAdapter {
         "imap"
     }
 
-    fn poll_inbound(&self) -> Result<Vec<MailPollItem>, RpcError> {
+    fn poll_inbound(&self) -> Result<MailPoll, RpcError> {
         let stream = (self.connect)()
             .map_err(|e| RpcError::new(code::RETRYABLE, format!("imap connect failed: {e}")))?;
         let mut reader = BufReader::new(stream);
@@ -312,7 +381,10 @@ impl MailAdapter for ImapAdapter {
             out.push(item);
         }
         let _ = imap_cmd(&mut reader, "A9", "LOGOUT");
-        Ok(out)
+        Ok(MailPoll {
+            messages: out,
+            ..MailPoll::default()
+        })
     }
 
     fn send_outbound(&self, _req: &MailOutboundRequest) -> Result<String, RpcError> {
@@ -547,7 +619,7 @@ impl MailAdapter for HeyAdapter {
         "hey"
     }
 
-    fn poll_inbound(&self) -> Result<Vec<MailPollItem>, RpcError> {
+    fn poll_inbound(&self) -> Result<MailPoll, RpcError> {
         let out = Command::new(&self.binary)
             .args(["imbox", "--json"])
             .output()
@@ -559,7 +631,10 @@ impl MailAdapter for HeyAdapter {
             ));
         }
         let stdout = String::from_utf8_lossy(&out.stdout);
-        Self::parse_hey_json(&stdout, &self.mailbox_address)
+        Ok(MailPoll {
+            messages: Self::parse_hey_json(&stdout, &self.mailbox_address)?,
+            ..MailPoll::default()
+        })
     }
 
     fn send_outbound(&self, req: &MailOutboundRequest) -> Result<String, RpcError> {

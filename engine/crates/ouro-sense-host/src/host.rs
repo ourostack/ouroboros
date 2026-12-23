@@ -1938,7 +1938,10 @@ impl Host {
         let screened = p.transport_meta["screened_sender"].as_str();
         let who = screened.unwrap_or(&p.sender_external_id);
         let let_in = match screened {
-            Some(_) => "screening them in lets their mail through",
+            Some(who) if who.ends_with("(unverified)") => {
+                "nothing proves that address wrote it, so it can't be let in"
+            }
+            Some(_) => "`mail_sender` lets them in or turns them away",
             None => "a friend record of acquaintance or above lets them in",
         };
         let told = match unchecked {

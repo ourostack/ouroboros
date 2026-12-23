@@ -4,9 +4,10 @@
 use ouro_sense_sdk::telemetry::Level;
 use ouro_sense_sdk::testing::MockHost;
 use ouro_sense_sdk::{
-    Frame, Limits, MemorySink, OutboundKind, OutboundParams, RpcError, code, method,
+    ActionName, ActionRequest, ActionResult, ActionStatus, Frame, Limits, MemorySink, OutboundKind,
+    OutboundParams, RpcError, code, method, now_ms,
 };
-use sense_mail::adapters::{MailAdapter, MailOutboundRequest, MailPollItem};
+use sense_mail::adapters::{MailAdapter, MailOutboundRequest, MailPoll, MailPollItem};
 use sense_mail::contract::{
     MailAuthenticationState, MailAuthenticationSummary, MailAutonomyPolicy, MailAutonomyRateLimit,
     MailCompartmentKind, MailConfigError, MailPlacement, MailSenderPolicyAction,
@@ -21,7 +22,7 @@ use sense_mail::{
     MailSense, MailSenseConfig, OWNER_PRIVATE_SCREENER, SCREENER_SENDER_ID, resolve_threads_file,
     threads_file_in,
 };
-use serde_json::Value;
+use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -29,11 +30,41 @@ use std::time::{Duration, Instant};
 
 const MAILBOX: &str = "assistant@ouro.bot";
 
-/// A mail service in memory: lists the mail queued so far, and records what was sent.
-#[derive(Default)]
+/// A mail service in memory: lists the mail queued so far and who was decided on, and records
+/// what was sent. `friend@example.com` starts let in.
 struct FakeMail {
     inbox: Mutex<Vec<MailPollItem>>,
+    policies: Mutex<Vec<MailSenderPolicyRecord>>,
     sent: Mutex<Vec<MailOutboundRequest>>,
+}
+
+impl Default for FakeMail {
+    fn default() -> Self {
+        Self {
+            inbox: Mutex::default(),
+            policies: Mutex::new(vec![decision(
+                "friend@example.com",
+                MailSenderPolicyAction::Allow,
+            )]),
+            sent: Mutex::default(),
+        }
+    }
+}
+
+fn decision(sender: &str, action: MailSenderPolicyAction) -> MailSenderPolicyRecord {
+    MailSenderPolicyRecord {
+        schema_version: 1,
+        policy_id: format!("policy-{sender}"),
+        agent_id: "assistant".into(),
+        scope: "native".into(),
+        matcher: MailSenderPolicyMatch {
+            kind: SenderPolicyMatchKind::Email,
+            value: sender.into(),
+        },
+        action,
+        reason: "known".into(),
+        created_at: "2026-12-08T00:00:00Z".into(),
+    }
 }
 
 impl FakeMail {
@@ -51,13 +82,30 @@ impl MailAdapter for FakeMail {
         "fake"
     }
 
-    fn poll_inbound(&self) -> Result<Vec<MailPollItem>, RpcError> {
-        Ok(self.inbox.lock().unwrap().clone())
+    fn poll_inbound(&self) -> Result<MailPoll, RpcError> {
+        Ok(MailPoll {
+            messages: self.inbox.lock().unwrap().clone(),
+            sender_policies: self.policies.lock().unwrap().clone(),
+        })
     }
 
     fn send_outbound(&self, req: &MailOutboundRequest) -> Result<String, RpcError> {
         self.sent.lock().unwrap().push(req.clone());
         Ok(format!("sent:{}", req.idempotency_key))
+    }
+
+    fn decide_sender(
+        &self,
+        sender: &str,
+        action: MailSenderPolicyAction,
+        reason: &str,
+    ) -> Result<bool, RpcError> {
+        if reason != "Ari asked" {
+            return Err(RpcError::new(code::TERMINAL, "the mail service said no"));
+        }
+        let mut policies = self.policies.lock().unwrap();
+        *policies = vec![decision(sender, action)];
+        Ok(true)
     }
 }
 
@@ -133,19 +181,6 @@ fn config(threads_file: Option<PathBuf>) -> MailSenseConfig {
             default_placement: MailPlacement::Screener,
             source: None,
         },
-        sender_policies: vec![MailSenderPolicyRecord {
-            schema_version: 1,
-            policy_id: "allow-friend".into(),
-            agent_id: "assistant".into(),
-            scope: "native".into(),
-            matcher: MailSenderPolicyMatch {
-                kind: SenderPolicyMatchKind::Email,
-                value: "friend@example.com".into(),
-            },
-            action: MailSenderPolicyAction::Allow,
-            reason: "known".into(),
-            created_at: "2026-12-08T00:00:00Z".into(),
-        }],
         private_keys: BTreeMap::new(),
         autonomy_policy: Some(autonomy_policy()),
         poll_interval: Duration::ZERO,
@@ -187,6 +222,11 @@ impl Rig {
     fn receive(&self, item: MailPollItem) -> Value {
         self.mail.deliver(item);
         assert_eq!(self.sense.poll_now().unwrap(), 1);
+        self.inbound()
+    }
+
+    /// The next inbound turn the host got.
+    fn inbound(&self) -> Value {
         let Some(Frame::Request { params, .. }) = self
             .host
             .recv_method(method::INBOUND, Duration::from_secs(3))
@@ -194,6 +234,26 @@ impl Rig {
             panic!("the host got no inbound turn");
         };
         params
+    }
+
+    /// Asks the sense to do `action` and returns what it said.
+    fn act(&self, id: &str, action: ActionName, args: Value) -> ActionResult {
+        let request = ActionRequest {
+            meta: self.host.meta(),
+            request_id: id.into(),
+            action,
+            args,
+            deadline: now_ms() + 3_000,
+        };
+        assert!(self.host.push(method::ACTION_REQUEST, &request, None));
+        let wait = Duration::from_secs(3);
+        let answer = self.host.recv_method(method::ACTION_RESULT, wait);
+        match answer.expect("the sense gave no result") {
+            Frame::Request { params, .. } | Frame::Notification { params, .. } => {
+                serde_json::from_value(params).unwrap()
+            }
+            other => panic!("not an action result: {other:?}"),
+        }
     }
 
     fn reply(&self, id: u64, conversation: &str, thread: Option<&str>) -> Result<Value, RpcError> {
@@ -335,6 +395,63 @@ fn a_screener_notice_is_owner_private_and_a_reply_to_it_is_never_emailed() {
     );
     assert!(rig.mail.sent().is_empty());
     assert_eq!(rig.events("owner_private_reply_withheld").len(), 2);
+    rig.sense.stop();
+}
+
+#[test]
+fn a_notice_about_an_unproven_address_does_not_offer_to_let_it_in() {
+    let rig = Rig::start(config(None));
+    let env = envelope(None, None, None, "Hello");
+    let notice = rig.receive(mail("u1", "bo@example.org (unverified)", env));
+    let text = notice["content_blocks"][0]["text"].as_str().unwrap();
+    assert!(text.contains("nothing proves"), "{text}");
+    assert!(!text.contains("mail_sender"), "{text}");
+    rig.sense.stop();
+}
+
+#[test]
+fn waiting_mail_starts_a_turn_once_its_sender_is_let_in_and_not_after_they_are_turned_away() {
+    let rig = Rig::start(config(None));
+    let from_new = |id: &str| {
+        let env = envelope(Some(&format!("<{id}@example.org>")), None, None, "Hello");
+        mail(id, "new@example.org", env)
+    };
+    let notice = rig.receive(from_new("n1"));
+    assert_eq!(notice["conversation_id"], OWNER_PRIVATE_SCREENER);
+    // Still waiting: the next reads say nothing more about it.
+    assert_eq!(rig.sense.poll_now().unwrap(), 0);
+
+    let args = |action: &str, reason: &str| json!({"sender": "new@example.org", "action": action, "reason": reason});
+    let mail_decides = ActionName::MailDecideSender;
+    let done = rig.act("a1", mail_decides, args("allow", "Ari asked"));
+    assert_eq!(done.status, ActionStatus::Ok);
+    assert_eq!(done.result.unwrap(), json!({"changed": true}));
+    assert_eq!(rig.sense.poll_now().unwrap(), 1);
+    let turn = rig.inbound();
+    assert_eq!(turn["conversation_id"], "new@example.org");
+    assert_eq!(turn["thread_id"], "<n1@example.org>");
+    assert_eq!(turn["transport_meta"]["admitted"], true);
+    assert_eq!(rig.sense.poll_now().unwrap(), 0);
+
+    // Turned away, their next mail starts nothing; let in again, it does, oldest first.
+    rig.act("a2", mail_decides, args("discard", "Ari asked"));
+    let mut newest = from_new("n3");
+    newest.received_at_ms += 1;
+    rig.mail.deliver(newest);
+    rig.mail.deliver(from_new("n2"));
+    assert_eq!(rig.sense.poll_now().unwrap(), 0);
+    rig.act("a3", mail_decides, args("allow", "Ari asked"));
+    assert_eq!(rig.sense.poll_now().unwrap(), 2);
+    assert_eq!(rig.inbound()["thread_id"], "<n2@example.org>");
+    assert_eq!(rig.inbound()["thread_id"], "<n3@example.org>");
+
+    // What went wrong comes back in words, for a refusal and for an action mail doesn't have.
+    let refused = rig.act("a4", mail_decides, args("allow", "no idea"));
+    assert_eq!(refused.error.unwrap().message, "the mail service said no");
+    let unread = rig.act("a5", mail_decides, json!({"sender": "new@example.org"}));
+    assert!(unread.error.unwrap().message.contains("missing field"));
+    let wrong = rig.act("a6", ActionName::PersonLocate, json!({}));
+    assert_eq!(wrong.error.unwrap().code, code::UNSUPPORTED);
     rig.sense.stop();
 }
 

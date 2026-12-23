@@ -179,12 +179,11 @@ Ouroboros v2 **completely removes** v1's embedded `0.0.0.0` cleartext SMTP liste
      --work-substrate-url <work-substrate-url> \
      --api-token-file <vault-rendered-token-file> \
      --private-key-id <key-id> --private-key-file <vault-rendered-key-file> \
-     --sender-policies-file <sender-policies.json> \
      --autonomy-policy-file <autonomy-policy.json> \
      --health-listen 127.0.0.1:<port>
    ```
 
-   Set `senses.mail.health_listen` in `agent.json` to the same address, so `ouro-v2 doctor` checks the sense's `/health` for failing mailbox reads and sends. Sender policies let known senders into the Imbox; everyone else waits in Screener, and the owner gets a body-safe notice in the private `owner-private:mail-screener` conversation, where a reply is never emailed to the unscreened sender. Replies carry the subject, `In-Reply-To` and `References` of the message they answer, and threads are kept in `state/senses/mail/threads.json`. Without `--autonomy-policy-file`, outbound mail is not gated and the sense warns at startup.
+   Set `senses.mail.health_listen` in `agent.json` to the same address, so `ouro-v2 doctor` checks the sense's `/health` for failing mailbox reads and sends. Who is let in is kept with the hosted mailbox and read with the mail, so a decision needs no restart: `mail_sender` lets an address in or turns it away. Everyone else waits in Screener, and the owner gets a body-safe notice in the private `owner-private:mail-screener` conversation, where a reply is never emailed to the unscreened sender. Replies carry the subject, `In-Reply-To` and `References` of the message they answer, and threads are kept in `state/senses/mail/threads.json`. Without `--autonomy-policy-file`, outbound mail is not gated and the sense warns at startup.
 5. **Human-confirmed production gates (`human-required`):** DNS/MX changes, SPF/DKIM/DMARC records, and enabling autonomous native-agent outbound sending (`mailroom.autonomousSendPolicy`) remain explicitly human-confirmed.
 
 ### 3.5 Agent-to-Agent Sense (`sense-a2a`) & Moving the v1 Key
