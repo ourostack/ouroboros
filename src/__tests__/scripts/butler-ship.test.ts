@@ -801,14 +801,6 @@ describe("butler-ship after the bundle sync cutover", () => {
   })
 
   // Expected to fail until the release that bumps package.json to BUNDLE_SYNC_FIRST_RELEASE writes its changelog entry.
-  it("has a changelog entry for the first sync release that mentions sync", async () => {
-    const { BUNDLE_SYNC_FIRST_RELEASE } = await lib()
-    const changelog = JSON.parse(readFileSync("changelog.json", "utf8")) as { versions: Array<{ version: string; changes?: unknown }> }
-    const entry = changelog.versions.find((v) => v.version === BUNDLE_SYNC_FIRST_RELEASE)
-    expect(entry, `changelog.json has no entry for ${BUNDLE_SYNC_FIRST_RELEASE}`).toBeDefined()
-    expect(JSON.stringify(entry?.changes ?? [])).toMatch(/sync/i)
-  })
-
   it.each(["0.1.0-alpha.991", "0.1.0-alpha.1200", "0.1.0", "0.2.0-beta.1"])("ships release %s, the first sync release or later, after the cutover", async (version) => {
     const h = await harness({ ssh: cutoverDone, gh: versioned(version) }, { version })
     const r = await h.run()

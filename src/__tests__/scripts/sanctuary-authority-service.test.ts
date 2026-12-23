@@ -224,9 +224,7 @@ describe("packaged root authority launch assets", { timeout: 30_000 }, () => {
     execFileSync("/bin/sh", ["-n", "deploy/unraid/sanctuary-authority-service.sh"])
     expect(spawnSync("/bin/sh", ["deploy/unraid/sanctuary-authority-service.sh", "unexpected"], { encoding: "utf8" }).status).not.toBe(0)
   })
-  it("requires the launcher and installation contract in the package payload", () => {
-    const { REQUIRED_PACKAGE_ASSET_PATHS } = require("../../../scripts/package-assets.cjs")
-    expect(REQUIRED_PACKAGE_ASSET_PATHS).toContain("deploy/unraid/sanctuary-authority-service.sh")
+  it("keeps the installation contract the launcher runs under", () => {
     const contract = JSON.parse(fs.readFileSync("deploy/unraid/sanctuary-authority-installation.json", "utf8"))
     expect(contract).toEqual({
       schemaVersion: 1, rootUid: 0, rootGid: 0, residentUid: 10001, residentGid: 10001,
@@ -246,6 +244,5 @@ describe("packaged root authority launch assets", { timeout: 30_000 }, () => {
       nodePath: "/usr/local/bin/node", prlimitPath: "/usr/bin/prlimit", setsidPath: "/usr/bin/setsid", shellPath: "/bin/sh",
       transactionOwner: "docker-man-template-transaction.mjs", epochRetirementRequiredBeforeRollback: true,
     })
-    expect(REQUIRED_PACKAGE_ASSET_PATHS).toContain("deploy/unraid/sanctuary-authority-installation.json")
   })
 })

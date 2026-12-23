@@ -134,10 +134,12 @@ export const BUTLER_RENAME_PREDECESSOR_MARKERS = [
   ["deploy/unraid/migrate-sanctuary-bundle.mjs", "--butler-name"],
   ["dist/heart/external-events/router.js", "externalEventAwaitRecordPath"],
 ]
+/** Where the harness is in an image from the Butler's own repository; its files are in the image's own `dist` before that. */
+const HARNESS_FOLDER = "node_modules/@ouro.bot/cli"
 /** Null when an upgrade from Butler name `running` to `target` may go ahead; otherwise why not. `read(file)` is the running release's file, or null. */
 export function renamePredecessorProblem(running, target, read) {
   if (running === target) return null
-  const missing = BUTLER_RENAME_PREDECESSOR_MARKERS.filter(([file, marker]) => !(read(file) ?? "").includes(marker)).map(([file]) => file)
+  const missing = BUTLER_RENAME_PREDECESSOR_MARKERS.filter(([file, marker]) => ![file, `${HARNESS_FOLDER}/${file}`].some((place) => (read(place) ?? "").includes(marker))).map(([file]) => file)
   if (missing.length === 0) return null
   return `this upgrade renames the Butler from ${running} to ${target}, but the running release cannot take a rollback across that rename (its ${missing.join(" and ")} predate it). Ship a release from after M2 step 4b ("Butler: what the rename needs first") with the name unchanged first, then the release that renames it`
 }
