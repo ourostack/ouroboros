@@ -654,19 +654,17 @@ impl BackgroundScheduler {
         let now = std::time::UNIX_EPOCH + Duration::from_millis(now_ms);
         let root = self.daemon.bundle().root();
         let swept = crate::heart::upkeep::sweep(root, now);
-        let promises = if bundle_db_path(root).exists() {
-            self.daemon
-                .arc_store()
-                .ok()
-                .map(|arc| crate::heart::obligations::sweep(&arc, root, now_ms))
-                .unwrap_or_default()
-        } else {
-            crate::heart::obligations::Swept::default()
-        };
-        if let Some(error) = &promises.fold_error {
+        let mut promises = crate::heart::obligations::Swept::default();
+        if bundle_db_path(root).exists() {
+            match self.daemon.arc_store() {
+                Ok(arc) => promises = crate::heart::obligations::sweep(&arc, root, now_ms),
+                Err(e) => promises.fold_error = Some(e.to_string()),
+            }
+        }
+        if let Some(error) = promises.fold_error.take() {
             self.emit(
                 TelemetryEvent::new("scheduler", "old_promises_not_moved", Level::Warn, now_ms)
-                    .attr("error", error.clone()),
+                    .attr("error", error),
             );
         }
         if promises != crate::heart::obligations::Swept::default() {

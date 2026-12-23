@@ -254,12 +254,22 @@ describe("start-of-turn packet", () => {
       expect(packet.resumeHint.length).toBeGreaterThan(0)
     })
 
-    it("names every open intention with the id that closes it", () => {
-      const openIntentions = [1, 2, 3, 4, 5].map((n) => makeIntention({ id: `int-${n}`, content: `write article ${n}` }))
-      const packet = buildStartOfTurnPacket(makeView({ openIntentions }))
-      for (const n of [1, 2, 3, 4, 5]) {
-        expect(packet.resumeHint).toContain(`write article ${n} [intention int-${n}]`)
+    it("names every open intention with the id that closes it, over budget or not, and keeps what is owed", () => {
+      const openIntentions = Array.from({ length: 60 }, (_, n) =>
+        makeIntention({ id: `int-${n}`, content: `write article ${n} ${"about homes ".repeat(10)}` }))
+      const view = makeView({ tempo: "brief", openIntentions, activeObligations: [makeObligation({ content: "finish the review" })] })
+      const rendered = renderStartOfTurnPacket(buildStartOfTurnPacket(view))
+      expect(estimateTokens(rendered)).toBeGreaterThan(TEMPO_BUDGETS.brief.max)
+      for (const { id, content } of openIntentions) {
+        expect(rendered).toContain(`- ${content} [intention ${id}]`)
       }
+      expect(rendered).toContain("**Owed:**")
+      expect(rendered).toContain("finish the review")
+    })
+
+    it("shows an open intention when there is nothing else to show", () => {
+      const packet = buildStartOfTurnPacket(makeView({ openIntentions: [makeIntention({ id: "int-april", content: "carve out space" })] }))
+      expect(renderStartOfTurnPacket(packet)).toContain("- carve out space [intention int-april]")
     })
 
     it("carries tempo from view", () => {
@@ -747,7 +757,7 @@ describe("start-of-turn packet", () => {
       const longHint = "x".repeat(2000)
       const view = makeView({
         tempo: "brief",
-        openIntentions: [makeIntention({ content: longHint })],
+        activeObligations: [makeObligation({ meaning: { salience: "high", stalenessClass: "fresh", resumeHint: longHint } })],
       })
       const packet = buildStartOfTurnPacket(view)
       const rendered = renderStartOfTurnPacket(packet)
@@ -827,8 +837,7 @@ describe("start-of-turn packet", () => {
 
       const packet = buildStartOfTurnPacket(view, { canonicalObligations: canonical })
       expect(packet.obligations).toBe("")
-      // resumeHint should fall back to intentions since no obligation hints
-      expect(packet.resumeHint).toContain("fallback intention")
+      expect(packet.openIntentions).toContain("fallback intention")
     })
 
     it("prepends primary resumeHint in resume hint when canonicalObligations.primary has one", () => {
