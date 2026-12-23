@@ -3,7 +3,7 @@ import { readContainerRuntimePolicy } from "../daemon/container-runtime"
 import type { TelegramTurnHouse } from "../../eval/transport/telegram-turn"
 import type { ToolDefinition } from "../../repertoire/tools-base"
 import type {
-  OuroProduct, ProductAcceptanceMarker, ProductEventSource, ProductNotice, ProductOwnerReply, ProductOwnerSession, ProductHabit, ProductSense, ProductSenseReadiness, ProductSenseReadinessInput, ProductSenses, ProductStatusInput, ProductTelegramGateway, ProductTelegramGatewayInput,
+  OuroProduct, ProductAcceptanceMarker, ProductEventSource, ProductPrivilegedEventKind, ProductNotice, ProductOwnerReply, ProductOwnerSession, ProductHabit, ProductSense, ProductSenseReadiness, ProductSenseReadinessInput, ProductSenses, ProductStatusInput, ProductTelegramGateway, ProductTelegramGatewayInput,
   ProductRelationshipRole, ProductToolSelectionInput, ProductTools, ProductTurnContracts, ProductTurnContractsInput, ProductTurnContext, ProductTurnContextInput,
 } from "./types"
 
@@ -59,6 +59,9 @@ function validProduct(value: unknown, modulePath: string): OuroProduct {
     if (new Set(ids).size !== ids.length) throw invalid(modulePath, "its relationships give one profile two roles")
   }
   if (a2a?.delegation !== undefined && relationships === undefined) throw invalid(modulePath, "it takes delegated commands but its relationships do not say who the owner is")
+  const privileged = Object.values((product as { eventSources?: Record<string, ProductEventSource> }).eventSources ?? {}).filter((source) => source.privileged !== undefined)
+  // The container mounts one root-owned spool, so one source owns it.
+  if (privileged.length > 1) throw invalid(modulePath, "it has more than one privileged event source")
   return product as OuroProduct
 }
 
@@ -130,6 +133,13 @@ export function productHabit(agentName: string, habitName: string): ProductHabit
 export function productEventSource(agentName: string, source: string): ProductEventSource | null {
   const sources = productFor(agentName)?.eventSources
   return sources && Object.hasOwn(sources, source) ? sources[source]! : null
+}
+
+/** The event source only the root-owned spool may record for, and the events it may leave there, or null when no product here has one. Asked for the whole process: no caller may use the name, whichever agent it gives. */
+export function productPrivilegedEventSource(): { source: string; kinds: readonly ProductPrivilegedEventKind[] } | null {
+  settle()
+  for (const [source, { privileged }] of Object.entries(active?.eventSources ?? {})) if (privileged) return { source, kinds: privileged }
+  return null
 }
 
 /**

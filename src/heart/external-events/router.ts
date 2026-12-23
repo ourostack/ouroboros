@@ -5,7 +5,7 @@ import * as path from "node:path"
 import { emitNervesEvent } from "../../nerves/runtime"
 import { getOuroCliHome } from "../versioning/ouro-version-manager"
 import { writeFileAtomicSync } from "../atomic-file"
-import { productAgentAmong, productFor } from "../product/active"
+import { productAgentAmong, productFor, productPrivilegedEventSource } from "../product/active"
 
 export type ExternalEventTransition = "opened" | "unchanged" | "changed" | "escalated" | "recovered"
 export type ExternalEventExecutionState = "received" | "queued" | "running" | "handled" | "retry_wait" | "dead_letter"
@@ -85,7 +85,7 @@ interface ExternalEventObservation {
 }
 
 export interface PrivilegedProtectiveAction {
-  action: "sabnzbd.pause"
+  action: string
   actionReceipt: string
   transitionId: string
   critical: boolean
@@ -170,29 +170,30 @@ const MAX_EVENT_RECORDS_PER_SOURCE = 512
 const MAX_EVENT_SOURCES_PER_AGENT = 64
 export const UNDISPATCHED_EXTERNAL_EVENT_MAX_AGE_DAYS = 30
 export const UNDISPATCHED_EXTERNAL_EVENT_MAX_AGE_MS = UNDISPATCHED_EXTERNAL_EVENT_MAX_AGE_DAYS * 24 * 60 * 60_000
-const PRIVILEGED_EVENT_SOURCE = "sanctuary-usenet"
 const PRIVILEGED_SPOOL_MAX_BYTES = 32 * 1024
 const PRIVILEGED_REPLAY_BITS = 65_536
 const PRIVILEGED_REPLAY_HASHES = 7
 const PRIVILEGED_REPLAY_STATE_FILE = ".privileged-replay-manifest.json"
 const privilegedIngress = Symbol("privileged external-event ingress")
 
+type PrivilegedEventSource = NonNullable<ReturnType<typeof productPrivilegedEventSource>>
+
 interface PrivilegedReplayState extends ExternalEventReplayManifest {
   schemaVersion: 1
   agent: string
-  source: typeof PRIVILEGED_EVENT_SOURCE
+  source: string
   updatedAt: string
 }
 
 interface PrivilegedExternalEventEnvelope {
   schemaVersion: 1
   agent: string
-  source: typeof PRIVILEGED_EVENT_SOURCE
-  eventType: "usenet.protective_action" | "usenet.health_observation"
+  source: string
+  eventType: string
   incidentKey: string
   transitionId: string
   observationRevision: string
-  action: "sabnzbd.pause" | "usenet.observe"
+  action: string
   actionReceipt: string
   protectiveStateVerified: boolean
   protectiveStateDigest: string
@@ -563,8 +564,8 @@ interface ButlerEventFolderMergeResult { moved: number; quarantined: number; qua
  */
 function mergeButlerEventFolders(from: string, to: string, quarantine: string, butler: string, now: string): ButlerEventFolderMergeResult {
   const plan = planButlerEventFolderMerge(from, to)
-  const privilegedSource = path.join(from, PRIVILEGED_EVENT_SOURCE)
-  const nonces = plan.conflicts.filter((conflict) => path.dirname(conflict.from) === privilegedSource).map((conflict) => quarantinedNonce(conflict.from)).filter((nonce): nonce is string => nonce !== null)
+  const privileged = productPrivilegedEventSource()
+  const nonces = plan.conflicts.filter((conflict) => privileged !== null && path.dirname(conflict.from) === path.join(from, privileged.source)).map((conflict) => quarantinedNonce(conflict.from)).filter((nonce): nonce is string => nonce !== null)
   for (const replay of plan.replays) {
     const running = readReplayStateForMerge(replay.to)
     const other = readReplayStateForMerge(replay.from)
@@ -575,7 +576,7 @@ function mergeButlerEventFolders(from: string, to: string, quarantine: string, b
     }
     let merged = mergeReplayManifests(running, other)
     for (const nonce of nonces) merged = replayAdd(merged, nonce)
-    atomicWriteJson(replay.to, replayStateFromManifest(merged, now, butler), "Privileged replay manifest")
+    atomicWriteJson(replay.to, replayStateFromManifest(merged, now, butler, running.source), "Privileged replay manifest")
     // Gone at once, so a start interrupted after this point does not combine (and count) the same manifest again.
     fs.unlinkSync(replay.from)
   }
@@ -1182,7 +1183,7 @@ function recordExternalEventInternal(given: ExternalEventInput, options: RecordE
       return updated
     }
     const quietInitialReceipt = options.quietInitialReceipt === true && !existing
-    const quietBaselineChanged = existing?.source === PRIVILEGED_EVENT_SOURCE && existing.eventType === "usenet.health_observation"
+    const quietBaselineChanged = isPrivilegedObservation(existing)
       && existing.executionState === "handled" && !existing.disposition && revision !== existing.observationRevision
     const exhaustedRecoveryReopens = options.reopenExhausted === true && options.dispatchEnabled !== false && existing?.executionState === "dead_letter" && existing.dispatchEnabled !== false
       && existing.recoveryGrant?.generation === existing.generation && existing.failureProvenance !== undefined
@@ -1246,7 +1247,7 @@ function recordExternalEventInternal(given: ExternalEventInput, options: RecordE
 
 export function recordExternalEvent(input: ExternalEventInput, options: { root?: string; now?: () => string; dispatchEnabled?: boolean } = {}): ExternalEventRecord {
   validateExternalEventInput(input)
-  if (input.source === PRIVILEGED_EVENT_SOURCE) throw new Error(`External event source '${PRIVILEGED_EVENT_SOURCE}' is reserved for privileged spool ingress`)
+  if (input.source === productPrivilegedEventSource()?.source) throw new Error(`External event source '${input.source}' is reserved for privileged spool ingress`)
   // Only public receipts may reopen an exhausted dead letter; the privileged spool path never sets this.
   return recordExternalEventInternal(input, { ...options, reopenExhausted: true })
 }
@@ -1259,18 +1260,23 @@ function boundedIdentifier(value: unknown): value is string {
   return typeof value === "string" && /^[a-zA-Z0-9._:-]{1,160}$/u.test(value)
 }
 
-function parsePrivilegedEnvelope(raw: string, fileName: string, now: string): PrivilegedExternalEventEnvelope {
+/** Whether a saved record is one of the product's privileged observations: a change it reports is news, unlike a repeat of an action taken. */
+function isPrivilegedObservation(record: ExternalEventRecord | null | undefined): record is ExternalEventRecord {
+  const privileged = productPrivilegedEventSource()
+  return !!record && record.source === privileged?.source && privileged.kinds.some((kind) => kind.eventType === record.eventType && !kind.protective)
+}
+
+function parsePrivilegedEnvelope(raw: string, fileName: string, now: string, privileged: PrivilegedEventSource): { envelope: PrivilegedExternalEventEnvelope; protective: boolean } {
   if (Buffer.byteLength(raw) > PRIVILEGED_SPOOL_MAX_BYTES) throw new Error("Privileged event envelope must be bounded")
   const parsed: unknown = JSON.parse(raw)
   if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) throw new Error("Privileged event envelope is invalid")
   const value = parsed as Record<string, unknown>
-  const eventShapeIsAllowed = value.eventType === "usenet.protective_action" && value.action === "sabnzbd.pause"
-    || (value.eventType === "usenet.health_observation" && value.action === "usenet.observe")
-  const observationTransitionIsAllowed = value.eventType !== "usenet.health_observation" || /^(?:auth-failed|stalled|recovered|indeterminate):\d{8}T\d{6}Z$/u.test(String(value.transitionId))
+  const kind = privileged.kinds.find((each) => each.eventType === value.eventType && each.action === value.action
+    && (each.transitionId === undefined || each.transitionId.test(String(value.transitionId))))
   const expectedKeys = ["action", "actionReceipt", "agent", "createdAt", "critical", "eventType", "evidence", "expiresAt", "incidentKey", "nonce", "observationRevision", "protectiveStateDigest", "protectiveStateObservedAt", "protectiveStateVerified", "schemaVersion", "source", "summary", "transitionId"]
   if (Object.keys(value).sort().join("\0") !== expectedKeys.sort().join("\0")
-    || value.schemaVersion !== 1 || !isProductAgentName(value.agent) || value.source !== PRIVILEGED_EVENT_SOURCE
-    || !eventShapeIsAllowed || !observationTransitionIsAllowed
+    || value.schemaVersion !== 1 || !isProductAgentName(value.agent) || value.source !== privileged.source
+    || !kind
     || value.critical !== true || !boundedIdentifier(value.incidentKey) || !boundedIdentifier(value.transitionId)
     || !/^[a-f0-9]{64}$/u.test(String(value.observationRevision)) || !/^[a-f0-9]{64}$/u.test(String(value.nonce))
     || typeof value.actionReceipt !== "string" || !value.actionReceipt || Buffer.byteLength(value.actionReceipt) > 512
@@ -1287,7 +1293,7 @@ function parsePrivilegedEnvelope(raw: string, fileName: string, now: string): Pr
   if (Math.abs(protectiveObservedMs - createdMs) > 5 * 60_000 || protectiveObservedMs > expiresMs) throw new Error("Privileged protective-state verification is stale")
   const expectedName = `${createHash("sha256").update(`${value.source}\0${value.incidentKey}\0${value.transitionId}`).digest("hex")}.json`
   if (fileName !== expectedName) throw new Error("Privileged event envelope filename is invalid")
-  return value as unknown as PrivilegedExternalEventEnvelope
+  return { envelope: value as unknown as PrivilegedExternalEventEnvelope, protective: kind.protective }
 }
 
 function mountIsReadOnly(spoolRoot: string): boolean {
@@ -1427,23 +1433,23 @@ function acquirePrivilegedReplayLock(sourceDir: string): { lock: PrivilegedLockH
   return tryCreateLock()
 }
 
-function replayStatePath(eventRoot: string, agent: string): string {
-  return path.join(eventRoot, agent, PRIVILEGED_EVENT_SOURCE, PRIVILEGED_REPLAY_STATE_FILE)
+function replayStatePath(eventRoot: string, agent: string, source: string): string {
+  return path.join(eventRoot, agent, source, PRIVILEGED_REPLAY_STATE_FILE)
 }
 
-function replayStateFromManifest(manifest: ExternalEventReplayManifest, updatedAt: string, agent: string): PrivilegedReplayState {
-  return { schemaVersion: 1, agent, source: PRIVILEGED_EVENT_SOURCE, ...manifest, updatedAt }
+function replayStateFromManifest(manifest: ExternalEventReplayManifest, updatedAt: string, agent: string, source: string): PrivilegedReplayState {
+  return { schemaVersion: 1, agent, source, ...manifest, updatedAt }
 }
 
 function isReplayState(value: unknown): value is PrivilegedReplayState {
   if (!value || typeof value !== "object" || Array.isArray(value)) return false
   const state = value as Partial<PrivilegedReplayState>
-  if (state.schemaVersion !== 1 || !isProductAgentName(state.agent) || state.source !== PRIVILEGED_EVENT_SOURCE || !canonicalIso(state.updatedAt)) return false
+  if (state.schemaVersion !== 1 || !isProductAgentName(state.agent) || state.source !== productPrivilegedEventSource()?.source || !canonicalIso(state.updatedAt)) return false
   try { replayBytes(state as PrivilegedReplayState); return true } catch { return false }
 }
 
-function loadReplayState(eventRoot: string, agent: string, sourceExisted: boolean, now: string): PrivilegedReplayState {
-  const statePath = replayStatePath(eventRoot, agent)
+function loadReplayState(eventRoot: string, agent: string, source: string, sourceExisted: boolean, now: string): PrivilegedReplayState {
+  const statePath = replayStatePath(eventRoot, agent, source)
   const sourceDir = path.dirname(statePath)
   const stateExists = fs.existsSync(statePath)
   let state: PrivilegedReplayState | null = null
@@ -1471,7 +1477,7 @@ function loadReplayState(eventRoot: string, agent: string, sourceExisted: boolea
     }
   }
   if (!state && sourceExisted && !legacyFound) throw new Error("Privileged replay manifest is missing")
-  const next = replayStateFromManifest(authority, now, agent)
+  const next = replayStateFromManifest(authority, now, agent, source)
   atomicWriteJson(statePath, next, "Privileged replay manifest")
   for (const migration of migrations) {
     const retentionSummary = migration.record.retentionSummary ? retentionWithoutReplayManifest(migration.record.retentionSummary) : undefined
@@ -1485,30 +1491,35 @@ function loadReplayState(eventRoot: string, agent: string, sourceExisted: boolea
   return next
 }
 
-/** `agent` is the Butler the daemon runs: its events, and the replay manifest that guards them, live under its name. */
+/**
+ * Files the events the product's host watch leaves in the root-owned spool, each at most once. `agent` is the product's agent the
+ * daemon runs: its events, and the replay manifest that guards them, live under its name. Without
+ * an agent, or a product that declares a privileged source, it accepts nothing.
+ */
 export function scanPrivilegedEventSpool(options: { spoolRoot: string; eventRoot?: string; agent?: string; now?: () => string }): { accepted: number; rejected: number; replayed: number } {
   const entries = safeSpoolEntries(options.spoolRoot)
   let accepted = 0
   let rejected = 0
   let replayed = 0
   const eventRoot = options.eventRoot ?? getExternalEventRoot()
-  const agent = options.agent ?? "sanctuary"
-  const sourceDir = path.dirname(replayStatePath(eventRoot, agent))
+  const { agent } = options
+  const privileged = productPrivilegedEventSource()
   let rootSafe = false
   try {
     const root = fs.lstatSync(options.spoolRoot)
     rootSafe = root.isDirectory() && !root.isSymbolicLink() && root.uid === 0 && (root.mode & 0o777) === 0o755 && mountIsReadOnly(options.spoolRoot)
   } catch { rootSafe = false }
-  if (!rootSafe) rejected = Math.max(1, entries.length)
+  if (!rootSafe || !privileged || agent === undefined) rejected = Math.max(1, entries.length)
   else {
-    const acquired = acquirePrivilegedReplayLock(sourceDir)
+    const statePath = replayStatePath(eventRoot, agent, privileged.source)
+    const acquired = acquirePrivilegedReplayLock(path.dirname(statePath))
     if (acquired) try {
       const { lock: replayLock, sourceExisted } = acquired
       const initialNow = options.now?.() ?? new Date().toISOString()
       let replayState: PrivilegedReplayState
-      try { replayState = loadReplayState(eventRoot, agent, sourceExisted, initialNow) } catch {
+      try { replayState = loadReplayState(eventRoot, agent, privileged.source, sourceExisted, initialNow) } catch {
         rejected = Math.max(1, entries.length)
-        replayState = replayStateFromManifest(emptyReplayManifest(), initialNow, agent)
+        replayState = replayStateFromManifest(emptyReplayManifest(), initialNow, agent, privileged.source)
       }
       if (rejected === 0) for (const entry of entries) {
         replayLock.refresh()
@@ -1526,9 +1537,9 @@ export function scanPrivilegedEventSpool(options: { spoolRoot: string; eventRoot
           raw = fs.readFileSync(handle, "utf8")
         } finally { fs.closeSync(handle) }
         const now = options.now?.() ?? new Date().toISOString()
-        const envelope = parsePrivilegedEnvelope(raw, entry.name, now)
+        const { envelope, protective } = parsePrivilegedEnvelope(raw, entry.name, now, privileged)
         if (replayContains(replayState, envelope.nonce)) throw new Error("Privileged external event replayed nonce")
-        const protectiveAction = envelope.action === "usenet.observe" ? undefined : {
+        const protectiveAction = !protective ? undefined : {
           action: envelope.action,
           actionReceipt: envelope.actionReceipt,
           transitionId: envelope.transitionId,
@@ -1537,7 +1548,7 @@ export function scanPrivilegedEventSpool(options: { spoolRoot: string; eventRoot
           expiresAt: envelope.expiresAt,
           verification: { verified: envelope.protectiveStateVerified, digest: envelope.protectiveStateDigest, observedAt: envelope.protectiveStateObservedAt },
         }
-        const transition: ExternalEventTransition = envelope.eventType === "usenet.health_observation" && envelope.transitionId.startsWith("recovered:") ? "recovered" : "opened"
+        const transition: ExternalEventTransition = !protective && envelope.transitionId.startsWith("recovered:") ? "recovered" : "opened"
         const quietInitialReceipt = transition === "recovered" && !fs.existsSync(externalEventRecordPath(eventRoot, { agent, source: envelope.source, eventId: envelope.incidentKey }))
         // The host's emitter may still name the Butler by its other name; the event is filed under the Butler this daemon runs.
         recordExternalEventInternal({
@@ -1552,8 +1563,8 @@ export function scanPrivilegedEventSpool(options: { spoolRoot: string; eventRoot
           observationRevision: envelope.observationRevision,
           transition,
         }, { root: eventRoot, now: () => now, quietInitialReceipt, [privilegedIngress]: { nonce: envelope.nonce, protectiveAction } })
-        replayState = replayStateFromManifest(replayAdd(replayState, envelope.nonce), now, agent)
-        atomicWriteJson(replayStatePath(eventRoot, agent), replayState, "Privileged replay manifest")
+        replayState = replayStateFromManifest(replayAdd(replayState, envelope.nonce), now, agent, privileged.source)
+        atomicWriteJson(statePath, replayState, "Privileged replay manifest")
         accepted += 1
       } catch (error) {
         if (error instanceof Error && error.message === "Privileged external event replayed nonce") replayed += 1
@@ -1587,7 +1598,7 @@ function commitMutation(recordPath: string, record: ExternalEventRecord, now: st
 export function bindPrivilegedFailsafeArtifact(recordPath: string, input: { artifactId: string; verificationRef: string; recordedAt?: string }): ExternalEventRecord {
   return withRecordLock(recordPath, () => {
     const record = readExternalEventRecord(recordPath)
-    if (!isProductAgentName(record.agent) || record.source !== PRIVILEGED_EVENT_SOURCE || !record.privilegedProtectiveAction) {
+    if (!isProductAgentName(record.agent) || record.source !== productPrivilegedEventSource()?.source || !record.privilegedProtectiveAction) {
       throw new Error("System failsafe requires a privileged Sanctuary event")
     }
     if (!/^[a-f0-9]{64}$/u.test(input.artifactId)) throw new Error("System failsafe artifact id is invalid")

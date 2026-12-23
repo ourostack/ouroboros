@@ -7,8 +7,12 @@ import { pathToFileURL } from "node:url"
 
 import { afterEach, describe, expect, it, vi } from "vitest"
 
-import { claimExternalEvent, commitExternalEventDisposition, listExternalEventStatus, prepareButlerExternalEvents, readExternalEventRecord, recordExternalEvent, scanPrivilegedEventSpool } from "../../../heart/external-events/router"
+import { claimExternalEvent, commitExternalEventDisposition, listExternalEventStatus, prepareButlerExternalEvents, readExternalEventRecord, recordExternalEvent, scanPrivilegedEventSpool as scanSpool } from "../../../heart/external-events/router"
+import { loadProduct } from "../../../heart/product/active"
 import { BUTLER_PRODUCT_PATH, useButlerProduct } from "../../test-helpers/butler-product"
+
+/** Scans as a daemon that runs the Butler under its first name, unless the test says otherwise. */
+const scanPrivilegedEventSpool = (options: Parameters<typeof scanSpool>[0]) => scanSpool({ agent: "sanctuary", ...options })
 
 const spoolMock = vi.hoisted(() => ({ root: "", readOnly: false, mountInfo: null as string | null, mountReadError: false, replaceLockOwner: false, failReplayLockMkdir: false, changeOpenedFile: false, preserveReplayLock: false, oversizedFdRead: false, skipDurabilityFsync: false, vanishLockOnStat: false, raceInitRename: false }))
 vi.mock("node:fs", async (importOriginal) => {
@@ -224,7 +228,7 @@ const SCANNER_CHILD_SCRIPT = [
   "try {",
   "  const { BUTLER_AGENT_NAMES } = require(path.join(config.repoRoot, 'src/heart/butler-agent'));",
   "  const { loadProduct } = require(path.join(config.repoRoot, 'src/heart/product/active'));",
-  "  loadProduct(config.butlerProductPath, () => ({ product: { seamVersion: 1, id: 'butler', agents: [...BUTLER_AGENT_NAMES] } }));",
+  "  loadProduct(config.butlerProductPath, () => ({ product: { seamVersion: 1, id: 'butler', agents: [...BUTLER_AGENT_NAMES], eventSources: { 'sanctuary-usenet': { ready: async () => {}, privileged: [{ eventType: 'usenet.protective_action', action: 'sabnzbd.pause', protective: true }] } } } }));",
   "  const { scanPrivilegedEventSpool } = require(path.join(config.repoRoot, 'src/heart/external-events/router'));",
   "  if (config.startBarrier) {",
   "    const sb = config.startBarrier;",
@@ -236,7 +240,7 @@ const SCANNER_CHILD_SCRIPT = [
   "  }",
   "  let result;",
   "  try {",
-  "    result = scanPrivilegedEventSpool({ spoolRoot: config.spoolRoot, eventRoot: config.eventRoot, now: () => config.now });",
+  "    result = scanPrivilegedEventSpool({ agent: 'sanctuary', spoolRoot: config.spoolRoot, eventRoot: config.eventRoot, now: () => config.now });",
   "  } finally {",
   "    if (config.donePath) actual.writeFileSync(config.donePath, 'done');",
   "  }",
@@ -298,6 +302,22 @@ afterEach(() => {
 
 describe("privileged external-event spool", () => {
   useButlerProduct()
+  it("accepts nothing, and leaves no event folder, without an agent or a product that has a privileged source", () => {
+    const spoolRoot = root("ouro-privileged-unowned-spool")
+    const eventRoot = root("ouro-privileged-unowned-events")
+    fs.chmodSync(spoolRoot, 0o755)
+    writeSpoolFile(spoolRoot, envelope())
+    spoofRootOwnership(spoolRoot)
+
+    const nothing = { accepted: 0, rejected: 1, replayed: 0 }
+    expect(scanSpool({ spoolRoot, eventRoot, now: () => NOW })).toEqual(nothing)
+    const without = { seamVersion: 1, id: "butler", agents: ["butler", "sanctuary"] }
+    loadProduct(BUTLER_PRODUCT_PATH, () => ({ product: { ...without, eventSources: { "sanctuary-usenet": { ready: async () => {} } } } }))
+    expect(scanPrivilegedEventSpool({ spoolRoot, eventRoot, now: () => NOW })).toEqual(nothing)
+    loadProduct(undefined)
+    expect(scanPrivilegedEventSpool({ spoolRoot, eventRoot, now: () => NOW })).toEqual(nothing)
+    expect(fs.readdirSync(eventRoot)).toEqual([])
+  })
   it("accepts one root-owned file from a read-only mount into the canonical receipt and fences replay across scanner restart", () => {
     const spoolRoot = root("ouro-privileged-spool")
     const eventRoot = root("ouro-privileged-events")
