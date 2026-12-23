@@ -27,7 +27,6 @@
       "source": "src",
       "handlers": ["src/repertoire/tools.ts"],
       "passthrough": ["src/repertoire/mcp-tools.ts#mcpToolSchema#view.entries#entry.name#entry.pluginId#entry.cachedTools#server#name#closingTools#scrub#tools.name"],
-      "approvals": ["src/repertoire/tools.ts#classifyApprovalForInvocation"],
       "reshape": ["src/heart/streaming.ts#toResponsesTools", "src/senses/voice/realtime-tool-schema.ts#realtimeToolsFromDefinitions"],
       "skip": ["src/ouro-ax"]
     },
