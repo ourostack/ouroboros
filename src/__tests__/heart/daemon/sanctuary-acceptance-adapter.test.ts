@@ -1522,6 +1522,39 @@ describe("Sanctuary acceptance adapter semantic proofs", () => {
     fs.rmSync(agentRoot, { recursive: true, force: true })
   })
 
+  it("counts a restart that ran again for one approval, and no other tool's run", async () => {
+    const agentRoot = fs.mkdtempSync(path.join(os.tmpdir(), "ouro-restart-replay-"))
+    const scenarioHandleDigest = "a".repeat(64)
+    writeSanctuaryAcceptanceMarker("sanctuary", {
+      schemaVersion: "sanctuary-acceptance-marker-v1", label: "unit-16m-restart-continuation", scenarioHandleDigest, startedAt: "2026-08-20T15:59:00.000Z",
+    }, agentRoot)
+    const store = openApprovalStore({ databasePath: path.join(agentRoot, "state", "approvals", "approvals.sqlite") })
+    const { record } = store.prepare({
+      toolCallId: "call-1", toolName: "unraid_restart_container", arguments: { container: "calibre-web" },
+      schemaDigest: "1".repeat(64), toolDigest: "2".repeat(64), policyDigest: "3".repeat(64), policyId: "restart",
+      sessionKey: "telegram:tg", sessionPath: path.join(agentRoot, "session.json"), baseSessionRevision: "4".repeat(64), checkpointDigest: "5".repeat(64),
+      requesterId: "tg", transport: "telegram", transportUserId: "tg", transportChatId: "tg",
+      expiresAt: new Date(Date.now() + 300_000).toISOString(), scenarioHandleDigest,
+      frozenAssistantMessage: { role: "assistant", content: null, tool_calls: [{ id: "call-1", type: "function", function: { name: "unraid_restart_container", arguments: '{"container":"calibre-web"}' } }] },
+    })
+    store.close()
+    const replays = async (...toolNames: string[]) => {
+      const audit = toolNames.map((toolName, index) => `${JSON.stringify({
+        ts: `2026-08-20T16:00:0${index}.000Z`, event: "senses.telegram_approved_tool_end", meta: { scenarioHandleDigest, approvalId: record.approvalId, toolName },
+      })}\n`).join("")
+      const files = chainedAuditFiles(agentRoot, audit)
+      const facts = await readDefaultSanctuaryScenarioFacts("unit-16m-restart-continuation", scenarioHandleDigest, unit16Deps({
+        readFixedFile: (file) => { if (file in files) return files[file]!; throw Object.assign(new Error("missing"), { code: "ENOENT" }) },
+        telegramCredentials: () => ({ botId: "123", authorizedUserId: "123456789", authorizedChatId: "987654321" }),
+      }), agentRoot, { skipContainerSnapshot: true })
+      return facts.approvals.map(({ approvalId, replayMutationCount }) => ({ approvalId, replayMutationCount }))
+    }
+    // The approval never succeeded, so each restart the audit holds for it is one that shouldn't have run.
+    await expect(replays("unraid_restart_container", "sanctuary_resume_download_queue")).resolves.toEqual([{ approvalId: record.approvalId, replayMutationCount: 1 }])
+    await expect(replays("sanctuary_resume_download_queue")).resolves.toEqual([{ approvalId: record.approvalId, replayMutationCount: 0 }])
+    fs.rmSync(agentRoot, { recursive: true, force: true })
+  })
+
   it("exact-parses broker-owned interactive receipts without accepting synthetic aliases", async () => {
     const agentRoot = fs.mkdtempSync(path.join(os.tmpdir(), "ouro-interactive-receipt-"))
     const scenarioHandleDigest = "a".repeat(64)
