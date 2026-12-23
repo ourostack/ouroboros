@@ -161,7 +161,7 @@ describe("github owner browser", () => {
 describe("github owner browser, shared sign-in", () => {
   it("stops before opening a browser when the installed CLI has no shared sign-in", async () => {
     const edge = fakeEdge([])
-    const sharedPasskey = () => { throw new Error("the installed Ouro CLI has no shared-passkey sign-in (update it with `ouro-v2 update`, then try again)") }
+    const sharedPasskey = () => { throw new Error("the installed Ouro CLI has no shared-passkey sign-in (update it with `ouro self-update`, then try again)") }
     await expect(gh.withSharedTab(async () => "ran", { sharedPasskey, launch: edge.launch })).rejects.toThrow("no shared-passkey sign-in")
     expect(edge.profiles).toEqual([])
   })

@@ -152,7 +152,7 @@ function loadSharedPasskey() {
   let mod
   try { mod = require(SHARED_LOGINS) } catch { mod = {} }
   if (typeof mod.sharedPasskeySignIn !== "function") {
-    throw new Error("the installed Ouro CLI has no shared-passkey sign-in (update it with `ouro-v2 update`, then try again)")
+    throw new Error("the installed Ouro CLI has no shared-passkey sign-in (update it with `ouro self-update`, then try again)")
   }
   return (rpId) => mod.sharedPasskeySignIn(VAULT_AGENT, rpId)
 }
