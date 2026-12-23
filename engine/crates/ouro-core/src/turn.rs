@@ -6213,7 +6213,18 @@ fn execute_group(
                     ..base.clone()
                 };
                 cancel.beat();
-                let out = tools.execute_cancellable(&member.call, &ctx, cancel);
+                let work = || tools.execute_cancellable(&member.call, &ctx, cancel);
+                let out = if *approved {
+                    // Its panic fails the turn, and the replay says nobody knows what it did.
+                    work()
+                } else {
+                    crate::panics::catch(work).unwrap_or_else(|said| {
+                        ToolOutcome::error(format!(
+                            "the tool hit a bug and stopped, maybe partway: {said}. Check what it \
+                             did before you call it again."
+                        ))
+                    })
+                };
                 cancel.beat();
                 Ok(Some(out))
             }

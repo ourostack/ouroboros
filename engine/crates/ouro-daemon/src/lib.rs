@@ -187,6 +187,8 @@ pub enum DaemonError {
     InvalidCredential { provider: String, detail: String },
     #[error("turn failed: {0}")]
     Turn(#[from] TurnError),
+    #[error("the turn hit a bug and stopped: {0}")]
+    TurnPanicked(String),
     #[error("session history at `{}` is unreadable: {detail}", path.display())]
     History { path: PathBuf, detail: String },
     #[error("hooks.json is invalid: {0}")]
@@ -213,7 +215,7 @@ impl DaemonError {
             Self::CredentialRequired { .. } => "credential_required",
             Self::CredentialUnreadable { .. } => "credential_unreadable",
             Self::InvalidCredential { .. } => "credential_error",
-            Self::Turn(_) => "turn_failed",
+            Self::Turn(_) | Self::TurnPanicked(_) => "turn_failed",
             Self::History { .. } => "history_unreadable",
             Self::Hooks(_) => "hooks_invalid",
             Self::NoPendingApproval(_) => "approval_not_found",
@@ -728,10 +730,16 @@ pub type SessionLocks = Arc<Mutex<HashMap<String, Arc<Mutex<()>>>>>;
 /// The lock that serializes everything touching `session`'s history.
 pub(crate) fn lock_for_session(locks: &SessionLocks, session: &str) -> Arc<Mutex<()>> {
     let mut map = locks.lock().unwrap_or_else(PoisonError::into_inner);
-    Arc::clone(
-        map.entry(session.to_string())
-            .or_insert_with(|| Arc::new(Mutex::new(()))),
-    )
+    let lock = map.entry(session.to_string()).or_default();
+    // It holds no data, so a turn that panicked just let go of it.
+    lock.clear_poison();
+    Arc::clone(lock)
+}
+
+/// Runs a turn whose panic is that turn's failure alone.
+fn alone(turn: impl FnOnce() -> Result<TurnReport>) -> Result<TurnReport> {
+    let ran = ouro_core::panics::catch(turn);
+    ran.unwrap_or_else(|said| Err(DaemonError::TurnPanicked(said)))
 }
 
 /// Where `session`'s history lives in the bundle at `bundle_root`.
@@ -4812,16 +4820,18 @@ impl Daemon {
                 random_hex(&OsRng, 12)
             )
         });
-        let result = self.attempt(
-            req,
-            &model_name,
-            shared,
-            model,
-            child_model,
-            &key,
-            TurnMailbox::Caller(cancel),
-            on_delta,
-        )?;
+        let result = alone(|| {
+            self.attempt(
+                req,
+                &model_name,
+                shared,
+                model,
+                child_model,
+                &key,
+                TurnMailbox::Caller(cancel),
+                on_delta,
+            )
+        })?;
         let _ = shared.exporter.flush_if_due();
         Ok(result)
     }
@@ -4920,16 +4930,19 @@ impl Daemon {
         let session_lock = self.session_lock(&req.session);
         let _guard =
             held.unwrap_or_else(|| session_lock.lock().unwrap_or_else(PoisonError::into_inner));
-        match self.attempt(
-            req,
-            model_name,
-            shared,
-            model,
-            child_model,
-            &key,
-            TurnMailbox::own(req, by, Some(attempt)),
-            on_delta,
-        ) {
+        let ran = alone(|| {
+            self.attempt(
+                req,
+                model_name,
+                shared,
+                model,
+                child_model,
+                &key,
+                TurnMailbox::own(req, by, Some(attempt)),
+                on_delta,
+            )
+        });
+        match ran {
             Ok(r) => {
                 arc.complete_turn(&key)?;
                 let _ = shared.exporter.flush_if_due();
@@ -5596,7 +5609,24 @@ impl Daemon {
             .result
     }
 
+    /// [`Self::resume_uncaught`], whose panic is this turn's failure alone.
     fn resume_inner_detailed(
+        &self,
+        req: &TurnRequest,
+        answer: &ApprovalAnswer,
+        model: &dyn ModelExecutor,
+        child_model: Option<Arc<dyn ModelExecutor>>,
+        mailbox: TurnMailbox,
+    ) -> DaemonResumeOutcome {
+        ouro_core::panics::catch(|| self.resume_uncaught(req, answer, model, child_model, mailbox))
+            .unwrap_or_else(|said| DaemonResumeOutcome {
+                disposition: None,
+                checkpoint_retired: false,
+                result: Err(DaemonError::TurnPanicked(said)),
+            })
+    }
+
+    fn resume_uncaught(
         &self,
         req: &TurnRequest,
         answer: &ApprovalAnswer,
@@ -6040,6 +6070,90 @@ mod approval_durability_tests {
                     )
                 })
         }));
+    }
+
+    /// Approves a `deploy`, has that turn panic, and answers the replay the sense then makes.
+    /// Returns how the replay settled the approval, and how often the tool ran.
+    fn replay_after_a_panic(tool_panics: bool) -> (Option<ApprovalDisposition>, usize) {
+        struct Panics(DeployOnceTool, bool);
+        impl ToolExecutor for Panics {
+            fn descriptors(&self) -> Vec<ToolDescriptor> {
+                self.0.descriptors()
+            }
+            fn execute(&self, call: &ToolCall, ctx: &ToolContext) -> ToolOutcome {
+                let ran = self.0.execute(call, ctx);
+                assert!(!self.1, "it blew up");
+                ran
+            }
+        }
+        struct Model(SuspendThenOutageModel, AtomicBool);
+        impl ModelExecutor for Model {
+            fn complete(
+                &self,
+                req: &ModelRequest,
+                cancel: &CancelToken,
+            ) -> std::result::Result<ModelStream, ModelError> {
+                assert!(!self.1.swap(false, Ordering::SeqCst), "it blew up");
+                self.0.complete(req, cancel)
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let runs = Arc::new(AtomicUsize::new(0));
+        let tool = Panics(DeployOnceTool(runs.clone()), tool_panics);
+        let daemon = Daemon::open(make_test_bundle(dir.path()))
+            .unwrap()
+            .with_tools(Box::new(tool));
+        let daemon = Arc::new(daemon);
+        let calm = SuspendThenOutageModel {
+            outage: AtomicBool::new(false),
+        };
+        let model = Arc::new(Model(calm, AtomicBool::new(false)));
+        let mut req = TurnRequest::new("sess-panic", "ship v9");
+        req.trust = Trust::Family;
+        let asked = daemon
+            .run_turn_unjournaled_arc(&req, model.clone(), CancelToken::new())
+            .unwrap();
+        let approval = asked.approval.expect("approval payload");
+        let decision = ouro_sense_host::runner::ApprovalDecision {
+            checkpoint_id: approval["checkpoint_id"].as_str().unwrap().into(),
+            digest: approval["digest"].as_str().unwrap().into(),
+            approved: true,
+            actor_trust: Trust::Family,
+            reply_to: None,
+        };
+        let lane = LaneName::Outward;
+        let runner = DaemonTurnRunner::new(daemon.clone(), model.clone(), lane);
+        let resume = || {
+            use ouro_sense_host::runner::TurnRunner;
+            runner.resume_with_disposition("sess-panic", &decision, &CancelToken::new())
+        };
+        model.1.store(!tool_panics, Ordering::SeqCst);
+        let ouro_sense_host::runner::TurnReply::Failed {
+            retryable, detail, ..
+        } = resume().reply
+        else {
+            panic!("the turn panicked");
+        };
+        assert!(retryable && detail.contains("it blew up"), "{detail}");
+        assert!(!daemon.is_session_busy("sess-panic"));
+
+        let replayed = resume();
+        assert!(replayed.checkpoint_retired);
+        let arc = daemon.arc_store().unwrap();
+        assert!(arc.get(&decision.checkpoint_id).unwrap().is_none());
+        (replayed.disposition, runs.load(Ordering::SeqCst))
+    }
+
+    #[test]
+    fn a_turn_that_panics_after_its_approved_tool_ran_is_replayed_without_running_it_again() {
+        let executed = (Some(ApprovalDisposition::Executed), 1);
+        assert_eq!(replay_after_a_panic(false), executed);
+    }
+
+    #[test]
+    fn an_approved_tool_that_panics_is_not_run_again_and_its_outcome_is_unknown() {
+        let unknown = (Some(ApprovalDisposition::InterruptedUnknown), 1);
+        assert_eq!(replay_after_a_panic(true), unknown);
     }
 
     #[test]

@@ -1,7 +1,11 @@
+import { spawn } from "node:child_process"
+import { tmpdir } from "node:os"
+import { join } from "node:path"
+
 import { afterEach, describe, expect, it } from "vitest"
 
 import { openApprovalStore } from "../../heart/approval-store"
-import { runSyntheticApprovalScenario, syntheticApprovalProductionSeams } from "../fixtures/synthetic-approval-harness"
+import { createApprovalWorkerBuild, runSyntheticApprovalScenario, syntheticApprovalProductionSeams, waitForApprovalWorker } from "../fixtures/synthetic-approval-harness"
 import {
   DOCKER_RESTART,
   countTerminalPairs,
@@ -188,5 +192,54 @@ describe("synthetic approval vertical slice", { timeout: 20_000 }, () => {
     expect(readNdjson<ProviderEntry>(artifacts.providerLogPath).filter((entry) => entry.kind === "continuation")).toHaveLength(0)
     expect(countTerminalPairs(readProviderMessages(artifacts))).toBe(0)
     expect(deliveries).toEqual([expect.objectContaining({ kind: "direct", text: expect.stringContaining("session changed") })])
+  })
+
+  it("preserves the spawn error and phase when a worker has no output streams", async ({ signal }) => {
+    const child = spawn(join(tmpdir(), "missing-approval-executable"), { stdio: "ignore" })
+    let original: Error | undefined
+    child.once("error", error => { original = error })
+    const result = waitForApprovalWorker(child, "origin", signal)
+    await expect(result).rejects.toMatchObject({ code: "ENOENT", message: expect.stringContaining("worker startup") })
+    await expect(result).rejects.toBe(original)
+  })
+
+  it("stops a stalled compiler once and fails later scenarios without rebuilding", async () => {
+    const controller = new AbortController()
+    const timeout = new Error("Test timed out")
+    const compilers: ReturnType<typeof spawn>[] = []
+    const prepare = createApprovalWorkerBuild(() => {
+      const child = spawn(process.execPath, ["-e", `
+        process.send("emitting modules")
+        process.stdin.resume()
+      `], { stdio: ["pipe", "pipe", "pipe", "ipc"] })
+      compilers.push(child)
+      child.once("message", () => queueMicrotask(() => controller.abort(timeout)))
+      return child
+    })
+
+    await expect(prepare(controller.signal)).rejects.toBe(timeout)
+    expect(timeout.message).toContain("compile worker modules")
+    expect(timeout.message).toContain("emitting modules")
+    expect(compilers[0]!.signalCode).toBe("SIGKILL")
+    await expect(prepare(new AbortController().signal)).rejects.toBe(timeout)
+    expect(compilers).toHaveLength(1)
+  })
+
+  it("reports the pending approval step and reaps a stuck worker on timeout", async ({ onTestFinished }) => {
+    const child = spawn(process.execPath, ["-e", `
+      process.send("loading modules")
+      process.send("runAgent")
+      process.stdin.resume()
+    `], { stdio: ["pipe", "pipe", "pipe", "ipc"] })
+    onTestFinished(() => { child.stdin?.end() })
+    const controller = new AbortController()
+    const timeout = new Error("Test timed out")
+    const result = waitForApprovalWorker(child, "origin", controller.signal)
+    child.on("message", step => { if (step === "runAgent") controller.abort(timeout) })
+
+    await expect(result).rejects.toBe(timeout)
+    expect(timeout.message).toContain(`origin (pid ${child.pid})`)
+    expect(timeout.message).toContain("latest observed phase runAgent")
+    expect(child.signalCode).toBe("SIGKILL")
   })
 })

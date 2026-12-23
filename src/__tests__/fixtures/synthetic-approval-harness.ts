@@ -1,9 +1,10 @@
-import { spawn } from "node:child_process"
+import { spawn, type ChildProcess } from "node:child_process"
 import * as fs from "node:fs"
 import * as os from "node:os"
 import * as path from "node:path"
 
 import Database from "better-sqlite3"
+import { afterAll, onTestFinished, TestRunner } from "vitest"
 
 import { runAgent, resumeApprovalContinuation } from "../../heart/core"
 import { openApprovalStore, type JsonObject, type PrepareApprovalInput } from "../../heart/approval-store"
@@ -23,6 +24,7 @@ import {
 import { digestJson, validateAdvertisedToolArguments } from "../../repertoire/tool-arguments"
 import { approvalPolicyForToolName, shellRiskProfile } from "../../repertoire/tools"
 import { shellToolDefinitions } from "../../repertoire/tools-shell"
+import { createPhaseTimer } from "../test-helpers/phase-timer"
 
 export const syntheticApprovalProductionSeams = {
   runAgent,
@@ -147,19 +149,71 @@ function proposal(sessionPath: string, args: JsonObject): PrepareApprovalInput {
   }
 }
 
+export async function waitForApprovalWorker(child: ChildProcess, label: string, signal: AbortSignal): Promise<string> {
+  const phases = createPhaseTimer(child.pid === undefined ? label : `${label} (pid ${child.pid})`)
+  phases.enter("worker startup")
+  let failure: Error | undefined
+  const closed = new Promise<void>(resolve => {
+    child.once("error", error => {
+      failure = error
+      if (child.pid === undefined) resolve()
+    })
+    child.once("close", () => resolve())
+  })
+  child.on("message", step => { if (typeof step === "string") phases.enter(step) })
+  let stdout = ""
+  let stderr = ""
+  child.stdout?.on("data", chunk => { stdout += chunk })
+  child.stderr?.on("data", chunk => { stderr += chunk })
+  // Vitest aborts the test before reporting its timeout, even if the worker is
+  // stuck in synchronous code. Stop it before it can write into the next test.
+  const stop = () => {
+    if (child.pid !== undefined && child.exitCode === null && child.signalCode === null && !child.killed) child.kill("SIGKILL")
+  }
+  const abort = () => { phases.annotate(signal.reason); stop() }
+  if (signal.aborted) abort()
+  else signal.addEventListener("abort", abort, { once: true })
+  onTestFinished(() => { stop(); return closed })
+  await closed
+  signal.removeEventListener("abort", abort)
+  signal.throwIfAborted()
+  if (failure) throw phases.annotate(failure)
+  const line = stdout.trim().split("\n").at(-1)
+  if (child.exitCode !== 0 || !line) {
+    throw phases.annotate(new Error(`worker exited ${child.signalCode ?? child.exitCode}: ${stderr}`))
+  }
+  return line
+}
+
+// The first scenario pays for compilation under its own deadline. Cache the
+// failure too, and reap the writer before later tests or teardown can run.
+export function createApprovalWorkerBuild(start: () => ChildProcess) {
+  let result: Promise<string> | undefined
+  return (signal: AbortSignal) => result ??= waitForApprovalWorker(start(), "compile worker modules", signal)
+}
+
+const workerDir = fs.mkdtempSync(path.join(os.tmpdir(), "ouro-approval-js-"))
+afterAll(() => fs.rmSync(workerDir, { recursive: true, force: true }))
+const compileWorkers = createApprovalWorkerBuild(() => spawn(process.execPath, [
+  path.join(__dirname, "compile-synthetic-approval.mjs"), workerDir,
+], { stdio: ["ignore", "pipe", "pipe", "ipc"] }))
+
+async function runWorker<T>(role: string, script: string, fixturePath: string): Promise<T> {
+  const test = TestRunner.getCurrentTest()!
+  const child = spawn(process.execPath, ["-e", script, fixturePath], { cwd: workerDir, stdio: ["ignore", "pipe", "pipe", "ipc"] })
+  return JSON.parse(await waitForApprovalWorker(child, role, test.context.signal))
+}
+
 function workerScript(): string {
   return String.raw`
-const ts = require("typescript")
-require.extensions[".ts"] = (module, filename) => {
-  const source = require("fs").readFileSync(filename, "utf8")
-  module._compile(ts.transpileModule(source, { compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022, esModuleInterop: true }, fileName: filename }).outputText, filename)
-}
+process.send("loading modules")
 const workerFs = require("fs")
 const workerModule = require("module")
-const workerFixture = JSON.parse(workerFs.readFileSync(process.argv[6], "utf8"))
+const workerFixture = JSON.parse(workerFs.readFileSync(process.argv[1], "utf8"))
 const workerStream = chunks => ({ [Symbol.asyncIterator]: async function* () { for (const chunk of chunks) yield chunk } })
 class WorkerMockOpenAI {
   chat = { completions: { create: async request => {
+    process.send("continuation provider")
     workerFs.appendFileSync(workerFixture.traceLogPath, JSON.stringify({ sequence: Date.now(), pid: process.pid, atMs: workerFixture.decisionAtMs, type: "continuation_provider_start" }) + "\n")
     workerFs.appendFileSync(workerFixture.providerLogPath, JSON.stringify({ pid: process.pid, kind: "continuation", invokedBy: "resumeApprovalContinuation", approvalId: workerFixture.approvalId, messages: structuredClone(request.messages) }) + "\n")
     const text = workerFixture.decision.decision === "deny" ? "I did not restart calibre-web." : workerFixture.handlerMode === "observable_failure" ? "calibre-web restart failed safely." : "calibre-web is back up"
@@ -183,14 +237,10 @@ workerModule._load = function(request, parent, isMain) {
 
 function originWorkerScript(): string {
   return String.raw`
-const ts = require("typescript")
-require.extensions[".ts"] = (module, filename) => {
-  const source = require("fs").readFileSync(filename, "utf8")
-  module._compile(ts.transpileModule(source, { compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022, esModuleInterop: true }, fileName: filename }).outputText, filename)
-}
+process.send("loading modules")
 const fs = require("fs")
 const Module = require("module")
-const fixture = JSON.parse(fs.readFileSync(process.argv[8], "utf8"))
+const fixture = JSON.parse(fs.readFileSync(process.argv[1], "utf8"))
 let providerRequest = null
 let providerCall = 0
 const stream = chunks => ({ [Symbol.asyncIterator]: async function* () { for (const chunk of chunks) yield chunk } })
@@ -215,13 +265,12 @@ Module._load = function(request, parent, isMain) {
   }
   return originalLoad.call(this, request, parent, isMain)
 }
-const core = require(process.argv[1])
-const approval = require(process.argv[2])
-const storeModule = require(process.argv[3])
-const argsModule = require(process.argv[4])
-const shellModule = require(process.argv[5])
-const config = require(process.argv[6])
-const events = require(process.argv[7])
+const core = require("./heart/core")
+const approval = require("./heart/tool-approval")
+const storeModule = require("./heart/approval-store")
+const shellModule = require("./repertoire/tools-shell")
+const config = require("./heart/config")
+const events = require("./heart/session-events")
 config.patchRuntimeConfig({ providers: { minimax: { apiKey: "synthetic-test-key", model: "minimax-text-01" } } })
 const append = (file, value) => fs.appendFileSync(file, JSON.stringify(value) + "\n")
 const readAll = file => fs.existsSync(file) ? JSON.parse(fs.readFileSync(file, "utf8")) : {}
@@ -235,6 +284,7 @@ const tokens = {
   has: id => id in readAll(fixture.tokenPath), get: id => readAll(fixture.tokenPath)[id] || null,
   remove: id => { const all = readAll(fixture.tokenPath); delete all[id]; fs.writeFileSync(fixture.tokenPath, JSON.stringify(all)) },
 }
+process.send("openApprovalStore")
 const store = storeModule.openApprovalStore({ databasePath: fixture.databasePath, now: () => new Date(fixture.originNow) })
 const persisted = []
 let generated = []
@@ -242,13 +292,15 @@ const callbacks = { onModelStart() {}, onModelStreamStart() {}, onTextChunk() {}
 (async () => {
   try {
     const messages = [{ role: "user", content: "restart calibre-web" }]
+    process.send("runAgent")
     const result = await core.runAgent(messages, callbacks, "telegram", undefined, {
       captureGeneratedMessages: value => { generated = structuredClone(value) },
-      tools: fixture.batch ? fixture.batch.map(call => require(process.argv[9]).resolveToolDefinition(call.name).tool) : [shellModule.shellToolDefinitions[0].tool],
+      tools: fixture.batch ? fixture.batch.map(call => require("./repertoire/tools").resolveToolDefinition(call.name).tool) : [shellModule.shellToolDefinitions[0].tool],
       execTool: async () => { append(fixture.traceLogPath, { sequence: 3, pid: process.pid, atMs: 0, type: "handler_start" }); throw new Error("protected handler ran before approval") },
       toolContext: { signin: async () => undefined }, daemonRunning: false, senseStatusLines: [], bundleMeta: null, daemonHealth: null,
       approvalCoordinator: { propose: async request => {
-        const policy = require(process.argv[9]).approvalPolicyForToolName("shell", request.arguments)
+        process.send("commitApprovalProposal")
+        const policy = require("./repertoire/tools").approvalPolicyForToolName("shell", request.arguments)
         const committed = approval.commitApprovalProposal({ approvalStore: store, checkpointStore: checkpoints, tokenStore: tokens,
           proposal: { toolCallId: request.toolCall.id, toolName: "shell", arguments: request.arguments, schemaDigest: request.schemaDigest, toolDigest: request.toolDigest, policyDigest: request.policyDigest, policyId: request.policyId,
             sessionKey: "telegram:chat-7", sessionPath: fixture.sessionPath, baseSessionRevision: fixture.baseRevision, checkpointDigest: "e".repeat(64), requesterId: "friend-ari", transport: "telegram", transportUserId: "42", transportChatId: "7", expiresAt: fixture.expiresAt, frozenAssistantMessage: request.frozenAssistantMessage },
@@ -257,6 +309,7 @@ const callbacks = { onModelStart() {}, onModelStreamStart() {}, onTextChunk() {}
         return { approvalId: committed.record.approvalId, checkpointDigest: committed.record.checkpointDigest, suspendedSessionRevision: committed.record.suspendedSessionRevision }
       } },
     })
+    process.send("check origin result")
     if (fixture.expectRejected) {
       if (result.suspension) throw new Error("rejected origin unexpectedly suspended")
       const isRejection = message => message.role === "tool" && typeof message.content === "string" && (message.content.includes("rejected:") || message.content.includes("invalid tool arguments"))
@@ -276,35 +329,28 @@ const callbacks = { onModelStart() {}, onModelStreamStart() {}, onTextChunk() {}
     append(fixture.traceLogPath, { sequence: 2, pid: process.pid, atMs: 0, type: "proposal_suspended" })
     process.stdout.write(JSON.stringify({ pid: process.pid, approvalId: result.suspension.approvalId }) + "\n")
   } catch (error) { process.stdout.write(JSON.stringify({ pid: process.pid, error: String(error && error.stack || error) }) + "\n") }
-  finally { store.close() }
+  finally { process.send("close origin store"); store.close() }
 })()
 `
 }
 
 function runOriginWorker(fixturePath: string): Promise<{ pid: number; approvalId?: string; error?: string }> {
-  return new Promise((resolve, reject) => {
-    const child = spawn(process.execPath, ["-e", originWorkerScript(), path.resolve("src/heart/core.ts"), path.resolve("src/heart/tool-approval.ts"), path.resolve("src/heart/approval-store.ts"),
-      path.resolve("src/repertoire/tool-arguments.ts"), path.resolve("src/repertoire/tools-shell.ts"), path.resolve("src/heart/config.ts"), path.resolve("src/heart/session-events.ts"), fixturePath,
-      path.resolve("src/repertoire/tools.ts")], { cwd: process.cwd(), stdio: ["ignore", "pipe", "pipe"] })
-    let stdout = ""; let stderr = ""
-    child.stdout.on("data", chunk => { stdout += String(chunk) }); child.stderr.on("data", chunk => { stderr += String(chunk) })
-    child.once("exit", code => { const line = stdout.trim().split("\n").at(-1); if (!line) reject(new Error("origin worker exited " + code + ": " + stderr)); else resolve(JSON.parse(line)) })
-  })
+  return runWorker("origin", originWorkerScript(), fixturePath)
 }
 
 function workerScriptTail(): string {
   return String.raw`
 const fs = require("fs")
-const approval = require(process.argv[1])
-const core = require(process.argv[2])
-const storeModule = require(process.argv[3])
-const argsModule = require(process.argv[4])
-const shellModule = require(process.argv[5])
-const fixture = JSON.parse(fs.readFileSync(process.argv[6], "utf8"))
-require(process.argv[8]).patchRuntimeConfig({ providers: { minimax: { apiKey: "synthetic-test-key", model: "minimax-text-01" } } })
+const approval = require("./heart/tool-approval")
+const core = require("./heart/core")
+const storeModule = require("./heart/approval-store")
+const shellModule = require("./repertoire/tools-shell")
+const fixture = workerFixture
+require("./heart/config").patchRuntimeConfig({ providers: { minimax: { apiKey: "synthetic-test-key", model: "minimax-text-01" } } })
 const append = (file, value) => fs.appendFileSync(file, JSON.stringify(value) + "\n")
 const readCheckpoints = () => JSON.parse(fs.readFileSync(fixture.checkpointPath, "utf8"))
 const checkpoints = { read: id => readCheckpoints()[id] || null, list: () => Object.values(readCheckpoints()), write: () => { throw new Error("worker cannot write checkpoint") }, remove: () => {} }
+process.send("openApprovalStore")
 const store = storeModule.openApprovalStore({ databasePath: fixture.databasePath, now: () => new Date(fixture.decisionNow) })
 const trace = (type, detail) => append(fixture.traceLogPath, { sequence: Date.now(), pid: process.pid, atMs: fixture.decisionAtMs, type, ...(detail ? { detail } : {}) })
 let continuationClaim
@@ -322,12 +368,13 @@ const liveDefinition = () => {
   return clone
 }
 const persist = messages => {
-  const events = require(process.argv[7])
+  const events = require("./heart/session-events")
   const envelope = events.buildCanonicalSessionEnvelope({ existing: null, previousMessages: [], currentMessages: messages, trimmedMessages: messages, recordedAt: "2026-08-17T17:30:00.000Z", projectionBasis: { maxTokens: null, contextMargin: null, inputTokens: null } }).envelope
   fs.writeFileSync(fixture.sessionPath, JSON.stringify(envelope))
 }
 async function resume(record) {
   if (fixture.crashAt === "after_terminal_persist") throw new Error("synthetic_crash")
+  process.send("resumeApprovalContinuation")
   await core.resumeApprovalContinuation({
     record, checkpoint: checkpoints.read(fixture.approvalId), currentSessionRevision: fixture.currentRevision,
     sessionMessages: fixture.preCallMessages, callbacks: { onTextChunk: () => {} }, channel: "telegram",
@@ -357,6 +404,7 @@ async function resume(record) {
       process.stdout.write(JSON.stringify({ pid: process.pid, accepted: false, reason: "continuation recovery" }) + "\n")
       return
     }
+    process.send("coordinateApprovalDecision")
     const coordinated = await approval.coordinateApprovalDecision({
       withSessionLease: work => work({ ownerId, ownerToken: ownerId + "-token" }),
       readCurrentRevision: () => fixture.currentRevision,
@@ -366,7 +414,8 @@ async function resume(record) {
         resolveTool: liveDefinition,
         liveGuard: () => ({ ok: true }), liveRisk: () => ({ ok: true }),
         preflight: async ({ record, arguments: args, definition }) => {
-          const tools = require(require("path").resolve("src/repertoire/tools.ts"))
+          process.send("preflightToolCall")
+          const tools = require("./repertoire/tools")
           const checked = await tools.preflightToolCall(record.toolName, args, {
             signin: async () => undefined, agentName: "synthetic", agentRoot: fixture.root,
             context: { friend: { id: "friend-ari", trustLevel: "family" } },
@@ -376,6 +425,7 @@ async function resume(record) {
           return checked.kind === "ready" ? { ok: true } : { ok: false, reason: checked.text }
         },
         execute: async () => {
+          process.send("execute handler")
           trace("handler_start")
           if (fixture.handlerMode === "observable_failure") throw new approval.ApprovalExecutionFailedError("restart failed")
           append(fixture.effectsLogPath, { pid: process.pid, command: "docker restart calibre-web" }); return { kind: "handler_succeeded", text: "restarted" }
@@ -386,37 +436,33 @@ async function resume(record) {
           afterHandler: () => { if (fixture.crashAt === "after_handler") throw new Error("synthetic_crash") },
         },
       }),
-      persist: record => trace("terminal_persisted", record.state),
+      persist: record => { process.send("persist terminal result"); trace("terminal_persisted", record.state) },
       resume,
     })
     process.stdout.write(JSON.stringify({ pid: process.pid, accepted, reason, state: coordinated.record.state }) + "\n")
   } catch (error) {
     const message = String(error && error.message || error)
     process.stdout.write(JSON.stringify({ pid: process.pid, accepted, reason: accepted ? reason : message, error: message }) + "\n")
-  } finally { store.close() }
+  } finally { process.send("close decision store"); store.close() }
 })()
 `
 }
 
-function runWorker(fixturePath: string): Promise<{ pid: number; accepted: boolean; reason: string; error?: string }> {
-  return new Promise((resolve, reject) => {
-    const child = spawn(process.execPath, ["-e", workerScript() + workerScriptTail(),
-      path.resolve("src/heart/tool-approval.ts"), path.resolve("src/heart/core.ts"), path.resolve("src/heart/approval-store.ts"),
-      path.resolve("src/repertoire/tool-arguments.ts"), path.resolve("src/repertoire/tools-shell.ts"), fixturePath,
-      path.resolve("src/heart/session-events.ts"), path.resolve("src/heart/config.ts"),
-    ], { cwd: process.cwd(), stdio: ["ignore", "pipe", "pipe"] })
-    let stdout = ""; let stderr = ""
-    child.stdout.on("data", (chunk) => { stdout += String(chunk) })
-    child.stderr.on("data", (chunk) => { stderr += String(chunk) })
-    child.once("exit", (code) => {
-      const line = stdout.trim().split("\n").at(-1)
-      if (!line) reject(new Error(`synthetic worker exited ${code}: ${stderr}`))
-      else resolve(JSON.parse(line))
-    })
-  })
+function runDecisionWorker(fixturePath: string): Promise<{ pid: number; accepted: boolean; reason: string; error?: string }> {
+  return runWorker("decision", workerScript() + workerScriptTail(), fixturePath)
 }
 
 export async function runSyntheticApprovalScenario(scenario: SyntheticApprovalScenario): Promise<SyntheticApprovalArtifacts> {
+  const test = TestRunner.getCurrentTest()!
+  const { signal } = test.context
+  const phases = createPhaseTimer(test.name)
+  const abort = () => { phases.annotate(signal.reason) }
+  signal.addEventListener("abort", abort, { once: true })
+  onTestFinished(() => { signal.removeEventListener("abort", abort); phases.done() })
+  phases.enter("compile worker modules")
+  await compileWorkers(signal)
+  signal.throwIfAborted()
+  phases.enter("prepare fixture")
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "ouro-synthetic-approval-"))
   const approvalDatabasePath = path.join(root, "approvals.sqlite")
   const sessionPath = path.join(root, "session.json")
@@ -434,11 +480,13 @@ export async function runSyntheticApprovalScenario(scenario: SyntheticApprovalSc
 
   const argumentsJson = scenario.argumentsJson ?? JSON.stringify({ command: scenario.command ?? "docker restart calibre-web" })
   const rejectedOrigin = async (rejectionAt: "pre_proposal_schema" | "protected_batch", batch?: SyntheticApprovalScenario["batch"]): Promise<SyntheticApprovalArtifacts> => {
+    phases.enter(`reject at ${rejectionAt}`)
     const originFixturePath = path.join(root, "origin-rejection-worker.json")
     fs.writeFileSync(originFixturePath, JSON.stringify({ root, databasePath: approvalDatabasePath, checkpointPath, tokenPath, sessionPath, providerLogPath, traceLogPath,
       argumentsJson, batch, expectRejected: true, baseRevision: BASE_REVISION, suspendedRevision: SUSPENDED_REVISION, originNow: RECORDED_AT, expiresAt: "2099-08-17T18:30:00.000Z" }))
     const origin = await runOriginWorker(originFixturePath)
     if (origin.error) throw new Error(`synthetic rejection origin failed: ${origin.error}`)
+    phases.enter("check rejection")
     return { ...base, originPid: origin.pid, rejectionAt }
   }
   if (scenario.batch) return rejectedOrigin("protected_batch", scenario.batch)
@@ -448,6 +496,7 @@ export async function runSyntheticApprovalScenario(scenario: SyntheticApprovalSc
   const risk = shellRiskProfile(args as Record<string, string>)
   append(traceLogPath, { sequence: 1, pid: process.pid, atMs: 0, type: "classification", detail: `required:${risk.risk}` })
 
+  phases.enter("prepare proposal")
   let store = openApprovalStore({ databasePath: approvalDatabasePath })
   const checkpoints = fileCheckpointStore(checkpointPath)
   const tokens = fileTokenStore(tokenPath)
@@ -458,11 +507,13 @@ export async function runSyntheticApprovalScenario(scenario: SyntheticApprovalSc
   try {
     if (!commitCrash) {
       store.close()
+      phases.enter("run origin worker")
       const originFixturePath = path.join(root, "origin-worker.json")
       fs.writeFileSync(originFixturePath, JSON.stringify({ root, databasePath: approvalDatabasePath, checkpointPath, tokenPath, sessionPath, providerLogPath, traceLogPath,
         argumentsJson, baseRevision: BASE_REVISION, suspendedRevision: SUSPENDED_REVISION, originNow: RECORDED_AT, expiresAt: "2099-08-17T18:30:00.000Z" }))
       const origin = await runOriginWorker(originFixturePath)
       if (origin.error || !origin.approvalId) throw new Error(`synthetic origin worker failed: ${origin.error ?? "missing approval id"}`)
+      phases.enter("read suspended proposal")
       originPid = origin.pid
       approvalId = origin.approvalId
       decisionToken = tokens.get(approvalId) ?? ""
@@ -498,6 +549,7 @@ export async function runSyntheticApprovalScenario(scenario: SyntheticApprovalSc
   }
   if (!approvalId) throw new Error("approval proposal did not produce an id")
   if (scenario.crashAt !== "after_prompt_accept_before_bind") {
+    phases.enter("bind prompt")
     store.bindPrompt({ approvalId, transport: "telegram", transportChatId: "7", transportMessageId: "99" })
   }
 
@@ -507,6 +559,7 @@ export async function runSyntheticApprovalScenario(scenario: SyntheticApprovalSc
   }
 
   if (scenario.corruptJournalAfterProposal) {
+    phases.enter("read corrupt journal")
     store.close()
     const database = new Database(approvalDatabasePath)
     const row = database.prepare("SELECT record_json FROM approval_actions WHERE approval_id = ?").get(approvalId) as { record_json: string }
@@ -535,10 +588,12 @@ export async function runSyntheticApprovalScenario(scenario: SyntheticApprovalSc
     decisionAtMs, liveSchemaMutation: scenario.liveSchemaMutation, crashAt: scenario.crashAt, handlerMode: scenario.handlerMode,
     decision: { approvalId, decisionToken, decision: scenario.decision ?? "approve", requesterId: "friend-ari", transport: "telegram", transportUserId: "42", transportChatId: "7", transportMessageId: "99", sessionKey: "telegram:chat-7" } }))
   const workerCount = scenario.concurrentDecisionProcesses ?? 1
-  const results = await Promise.all(Array.from({ length: workerCount }, () => runWorker(fixturePath)))
+  phases.enter("run decision workers")
+  const results = await Promise.all(Array.from({ length: workerCount }, () => runDecisionWorker(fixturePath)))
   const decisionPids = results.map((result) => result.pid)
   let runErrorCode: string | null = results.find((result) => result.error)?.error ?? null
 
+  phases.enter("read decision journal")
   const recoveryStore = openApprovalStore({ databasePath: approvalDatabasePath })
   let record = recoveryStore.read(approvalId)
   if (scenario.crashAt === "after_claim" && record?.state === "claimed") {
@@ -547,6 +602,7 @@ export async function runSyntheticApprovalScenario(scenario: SyntheticApprovalSc
     append(deliveryLogPath, { pid: process.pid, kind: "direct", text: "request a fresh approval" })
   }
   if ((scenario.crashAt === "after_attempt" || scenario.crashAt === "after_handler") && record?.state === "attempted") {
+    phases.enter("recover attempted approval")
     record = recoverAttemptedApproval({ approvalStore: recoveryStore, approvalId })
     let continuationClaim: ReturnType<typeof recoveryStore.claimContinuation>
     await resumeApprovalContinuation({
@@ -568,6 +624,7 @@ export async function runSyntheticApprovalScenario(scenario: SyntheticApprovalSc
     })
   }
   if (["after_terminal_persist", "after_terminal_pair_persist_before_materialized", "after_materialized_marker_before_continuation_attempt", "after_continuation_attempt"].includes(scenario.crashAt ?? "")) {
+    phases.enter("recover terminal continuation")
     record = recoveryStore.read(approvalId)
     if (!record) throw new Error("terminal recovery lost approval record")
     const envelope = parseSessionEnvelope(JSON.parse(fs.readFileSync(sessionPath, "utf8")))
@@ -602,6 +659,7 @@ export async function runSyntheticApprovalScenario(scenario: SyntheticApprovalSc
   }
   recoveryStore.close()
 
+  phases.enter("collect provider results")
   const providers = fs.readFileSync(providerLogPath, "utf8").trim().split("\n").filter(Boolean).map((line) => JSON.parse(line))
   return { ...base, approvalId, originPid, initialOutcome: "suspended", rejectionAt: null, runErrorCode,
     decisionPids: decisionPids.slice(0, workerCount), continuationPids: providers.filter((entry) => entry.kind === "continuation").map((entry) => entry.pid),

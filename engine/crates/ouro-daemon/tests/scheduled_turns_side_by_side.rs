@@ -3,6 +3,8 @@
 //! Each test holds the turn of a task named `long` open at its model call and checks that the
 //! other work starts meanwhile. Where that work comes due only then, the scheduler ticks every
 //! 20 ms, so what hasn't started was held up by `long`, not by the wait for the next tick.
+//!
+//! The turn of a task or habit named `boom` panics instead: that run fails, and nothing else does.
 
 use ouro_arc::{ArcStore, KIND_JOB_MONITORS, ScheduledTask, TASK_WATCHING};
 use ouro_core::{CancelToken, ModelError, ModelExecutor, ModelRequest, ModelStream, Role, Trust};
@@ -10,9 +12,11 @@ use ouro_daemon::senses::events::append;
 use ouro_daemon::{
     BackgroundScheduler, Daemon, SchedulerConfig, SchedulerHandle, SyntheticModel, TurnRequest,
 };
+use ouro_mind::LaneName;
 use ouro_mind::prompt::turn_context_of;
 use serde_json::json;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
@@ -28,7 +32,8 @@ struct Turns {
     let_go: bool,
 }
 
-/// Answers every turn at once, except `long`'s, which it holds until [`HoldsLong::let_go`].
+/// Answers every turn at once, except `long`'s, which it holds until [`HoldsLong::let_go`], and
+/// the first of `boom`'s, which panics.
 #[derive(Default)]
 struct HoldsLong {
     turns: Mutex<Turns>,
@@ -67,14 +72,19 @@ impl ModelExecutor for HoldsLong {
         // Without the harness's evidence in front, which may name other tasks.
         let evidence = user.and_then(turn_context_of).unwrap_or_default();
         let asked = text.strip_prefix(evidence).unwrap_or(&text);
-        let task = ["long", "next"]
+        let task = ["long", "next", "boom"]
             .into_iter()
-            .find(|id| asked.contains(&format!("Run {id}.")))
+            .find(|id| !asked.starts_with("/tool") && asked.contains(&format!("Run {id}.")))
             .unwrap_or("other");
 
         let mut turns = self.turns.lock().unwrap();
+        let first = !turns.seen.contains(&format!("{task} started"));
         turns.seen.push(format!("{task} started"));
         self.changed.notify_all();
+        if task == "boom" && first {
+            drop(turns);
+            panic!("boom went off");
+        }
         if task == "long" {
             // Longer than a test waits, and not forever: one that panics must still end.
             turns = self
@@ -125,16 +135,21 @@ impl World {
 
     /// Makes a one-shot task `id` that came due `ago_ms` ago.
     fn due(&self, id: &str, ago_ms: u64) {
+        self.due_on(id, ago_ms, "once");
+    }
+
+    /// Makes a task `id` on `schedule` that came due `ago_ms` ago.
+    fn due_on(&self, id: &str, ago_ms: u64, schedule: &str) {
         let at = self.daemon.clock().now_ms() - ago_ms;
         let task = ScheduledTask {
             id: id.into(),
             title: id.into(),
             prompt: format!("Run {id}."),
-            schedule: "once".into(),
+            schedule: schedule.into(),
             next_run_ms: Some(at),
             last_run_ms: None,
             enabled: true,
-            one_shot: true,
+            one_shot: schedule == "once",
             target_sense: None,
             target_conversation_id: None,
             created_by_session: None,
@@ -145,6 +160,37 @@ impl World {
             trust: Some("friend".into()),
         };
         self.store.create_scheduled_task(&task).unwrap();
+    }
+
+    /// What `tool` returns to a turn on the inner lane, where habits run too.
+    fn call(&self, tool: &str, input: serde_json::Value) -> String {
+        let mut req = TurnRequest::new("cli", &format!("/tool {tool} {input}"));
+        req.trust = Trust::Family;
+        req.lane = LaneName::Inner;
+        let turn = self.daemon.run_turn_arc(&req, self.model.clone());
+        turn.unwrap().text
+    }
+
+    fn habit(&self, id: &str) {
+        std::fs::create_dir_all(self.root.join("habits")).unwrap();
+        let habit = format!("---\ntitle: {id}\ncadence: 1h\n---\n\nRun {id}.\n");
+        std::fs::write(self.root.join(format!("habits/{id}.md")), habit).unwrap();
+    }
+
+    /// How each run of the task or habit `id` ended, with what its receipt says, oldest first.
+    fn runs(&self, id: &str) -> Vec<(String, String)> {
+        let mut receipts = self.store.list_habit_receipts(Some(id)).unwrap();
+        receipts.sort_by_key(|r| r.ran_at_ms);
+        let ended = receipts.into_iter().map(|r| (r.outcome, r.summary));
+        ended.collect()
+    }
+
+    fn scheduler(&self) -> BackgroundScheduler {
+        let config = SchedulerConfig {
+            tick_interval: TICK,
+            ..SchedulerConfig::default()
+        };
+        BackgroundScheduler::new(self.daemon.clone(), self.model.clone(), config)
     }
 
     fn status(&self, id: &str) -> String {
@@ -250,4 +296,125 @@ fn pausing_during_a_long_turn_starts_nothing_until_it_is_resumed() {
     w.next_starts_beside_long(handle, "next");
     assert_eq!(seen, ["long started"]);
     assert_eq!(waiting, "active");
+}
+
+#[test]
+fn a_repeating_task_whose_run_panics_runs_again_on_its_schedule() {
+    static SCHEDULER_PANICKED: AtomicBool = AtomicBool::new(false);
+    let report = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        if std::thread::current().name() == Some("ouro-scheduler") {
+            SCHEDULER_PANICKED.store(true, Ordering::SeqCst);
+        }
+        report(info);
+    }));
+    let w = World::new();
+    w.due_on("boom", 1_000, "every 1s");
+    w.due("next", 0);
+    let handle = w.scheduler().spawn();
+    assert!(w.model.sees("next ended"), "{:?}", w.model.seen());
+    let again = w.model.sees("boom ended");
+    let status = w.status("boom");
+    drop(handle);
+    assert!(
+        again,
+        "{PATIENCE:?} after its run panicked, a task due every second had not run again: it was \
+         still `{status}`"
+    );
+    let runs = w.runs("boom");
+    assert_eq!(runs[0].0, "failed", "{runs:?}");
+    assert!(runs[0].1.contains("boom went off"), "{runs:?}");
+    assert_eq!(runs[1].0, "completed", "{runs:?}");
+    assert_eq!(w.status("next"), "completed");
+    assert!(
+        !SCHEDULER_PANICKED.load(Ordering::SeqCst),
+        "stopping the scheduler panicked"
+    );
+}
+
+#[test]
+fn a_one_shot_whose_run_panics_fails_and_is_tried_again() {
+    let w = World::new();
+    w.due("boom", 0);
+    w.scheduler().tick();
+    let runs = w.runs("boom");
+    assert_eq!(runs.len(), 1, "{runs:?}");
+    assert_eq!(runs[0].0, "failed", "{runs:?}");
+    assert!(runs[0].1.contains("boom went off"), "{runs:?}");
+    // As after any other failure, it waits a minute and tries again.
+    let task = w.store.get_scheduled_task("boom").unwrap().unwrap().body;
+    assert_eq!(task.status, "active");
+    assert!(task.next_run_ms > Some(w.daemon.clock().now_ms()));
+}
+
+#[test]
+fn a_habit_whose_run_panics_fails_and_the_next_habit_still_runs() {
+    let w = World::new();
+    w.habit("boom");
+    w.habit("next");
+    w.scheduler().tick();
+    let runs = w.runs("boom");
+    assert_eq!(runs.len(), 1, "{runs:?}");
+    assert_eq!(runs[0].0, "failed", "{runs:?}");
+    assert_eq!(w.runs("next")[0].0, "completed");
+}
+
+#[test]
+fn a_habit_run_by_hand_that_panics_can_run_again() {
+    let w = World::new();
+    w.habit("boom");
+    let said = w.call("run_habit_now", json!({"id": "boom"}));
+    assert!(said.contains("boom went off"), "{said}");
+    w.scheduler().tick();
+    assert_eq!(w.runs("boom")[0].0, "completed");
+}
+
+#[test]
+fn a_chat_turn_that_panics_fails_and_the_next_one_runs() {
+    let w = World::new();
+    let ask = || {
+        let req = TurnRequest::new("chat", "Run boom.");
+        let model = w.model.clone();
+        w.daemon
+            .run_turn_unjournaled_arc(&req, model, CancelToken::new())
+    };
+    let failed = ask().unwrap_err().to_string();
+    assert!(failed.contains("boom went off"), "{failed}");
+    assert!(!w.daemon.is_session_busy("chat"));
+    assert_eq!(ask().unwrap().status, "completed");
+}
+
+#[test]
+fn a_sub_agent_that_panics_reports_it() {
+    let w = World::new();
+    let spawned = w.call("subagent_spawn", json!({"task": "Run boom."}));
+    let id = spawned.split('"').find(|part| part.starts_with("sub-"));
+    let said = w.call("subagent_wait", json!({"id": id.expect(&spawned)}));
+    assert!(said.contains("interrupted"), "{said}");
+    assert!(said.contains("boom went off"), "{said}");
+}
+
+#[test]
+fn no_turn_that_panics_ends_the_daemons_process() {
+    let child = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--ignored", "--exact"])
+        .arg("scheduled_turns_side_by_side::the_process")
+        .output()
+        .unwrap();
+    assert!(child.status.success(), "{child:?}");
+    let said = String::from_utf8_lossy(&child.stdout);
+    assert!(said.contains("1 passed"), "{said}");
+}
+
+/// The process [`no_turn_that_panics_ends_the_daemons_process`] starts, where a panic that
+/// nothing catches ends the process, as in the daemon.
+#[test]
+#[ignore = "started by no_turn_that_panics_ends_the_daemons_process"]
+fn the_process() {
+    ouro_core::panics::end_process_on_panic();
+    a_repeating_task_whose_run_panics_runs_again_on_its_schedule();
+    a_habit_whose_run_panics_fails_and_the_next_habit_still_runs();
+    a_habit_run_by_hand_that_panics_can_run_again();
+    a_chat_turn_that_panics_fails_and_the_next_one_runs();
+    a_sub_agent_that_panics_reports_it();
 }

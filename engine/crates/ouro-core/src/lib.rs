@@ -11,6 +11,7 @@ pub mod exec;
 pub mod hooks;
 pub mod message;
 pub mod ouro_cli;
+pub mod panics;
 pub mod policy;
 pub mod redact;
 pub mod subagent;

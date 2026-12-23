@@ -55,7 +55,6 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::panic::AssertUnwindSafe;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::RecvTimeoutError;
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
@@ -1621,14 +1620,16 @@ impl Host {
         while let Some(mut job) = next {
             self.gather(&mut job, ck);
             let key = job.key.clone();
-            let outcome = std::panic::catch_unwind(AssertUnwindSafe(|| self.process(&job, ck)));
-            let settled = outcome.unwrap_or_else(|_| {
-                let _ = self.inner.store.fail_turn(
-                    &key,
-                    "turn worker panicked",
-                    self.inner.config.max_turn_attempts,
-                );
-                self.alert("turn_panic", &key, "a turn worker panicked");
+            let outcome = ouro_core::panics::catch(|| self.process(&job, ck));
+            let settled = outcome.unwrap_or_else(|said| {
+                let why = format!("turn worker panicked: {said}");
+                let store = &self.inner.store;
+                let max = self.inner.config.max_turn_attempts;
+                if matches!(store.fail_turn(&key, &why, max), Ok(TurnStatus::Pending)) {
+                    let tried = store.turn_attempt(&key).ok().flatten();
+                    self.book_replay(&job, tried.map_or(1, |turn| turn.attempts));
+                }
+                self.alert("turn_panic", &key, &why);
                 false
             });
             let (absorbed, following) = self.finish_turn(ck);

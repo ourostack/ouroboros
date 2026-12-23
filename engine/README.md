@@ -11,13 +11,13 @@
 
 ## Verified Resource Budgets & Engineering Bar
 
-Measured on Linux `x86_64` release builds (`lto = "thin"`, `strip = true`, `panic = "abort"`, Rust `1.100.1`, edition `2024`) and enforced continuously in CI:
+Measured on Linux `x86_64` release builds (`lto = "thin"`, `strip = true`, Rust `1.100.1`, edition `2024`) and enforced continuously in CI:
 
 | Metric | Measured on `main` | RFC 0001 Target / Gate | How it is verified |
 |---|---|---|---|
 | **Wired idle daemon RSS** (`ouro-daemon` + `ArcStore` + `ouro-sense-host` + 3 connected senses + 1 bundle) | **9.9 MB** | `<= 35 MB` | `cargo run --release --locked -p ouro-eval -- bench` |
 | **Cold startup latency (p95)** | **15.5 ms** | `<= 150 ms` daemon / `<= 25 ms` CLI | `ouro-eval bench --iterations 7 --settle-ms 500` |
-| **Stripped `ouro-v2` release binary** | **8.9 MB** | Single static-SQLite binary | `cargo build --release --locked --bin ouro-v2` |
+| **Stripped `ouro-v2` release binary** | **20.6 MB** (x86-64 Linux) | Single static-SQLite binary | `cargo build --release --locked --bin ouro-v2` |
 | **Distroless OCI container** (`Dockerfile.v2`, `nonroot`, zero exposed ports) | **13.4 MB** | Minimal non-root image | `docker build -f engine/Dockerfile.v2 engine` |
 | **Deterministic fault injection (`ouro-sim`)** | **400 seeds × 6 scenarios = 2,400 runs** | 0 failures, 0 wall-clock sleeps | `OURO_SIM_SEEDS=400 cargo test -p ouro-sim --locked` |
 | **Workspace safety & DAG** | **22 acyclic crates** | `unsafe_code = "forbid"`, 0 production `unwrap`/`expect`/`panic`, `crates.io` lockfile only | `python3 engine/tools/check-dag.py` + `cargo clippy -- -D warnings` |
