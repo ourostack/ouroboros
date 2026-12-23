@@ -1,10 +1,23 @@
 import * as fs from "fs"
 import * as os from "os"
 import * as path from "path"
-import { afterEach, describe, expect, it, vi } from "vitest"
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
+
+const updateHooks = vi.hoisted(() => ({ applyPendingUpdates: vi.fn() }))
+vi.mock("../../../heart/versioning/update-hooks", async (original) => ({ ...await original<object>(), ...updateHooks }))
+
+const launchctl = vi.hoisted(() => vi.fn())
+vi.mock("child_process", async (original) => {
+  const real = await original<typeof import("child_process")>()
+  const execFileSync = (file: string, ...rest: unknown[]): unknown =>
+    file === "launchctl" ? launchctl(...rest) : (real.execFileSync as (...args: unknown[]) => unknown)(file, ...rest)
+  return { ...real, execFileSync }
+})
 
 import { runOuroCli, type OuroCliDeps } from "../../../heart/daemon/daemon-cli"
 import { findLiveV2Daemon, findOuroV2Binary, isV2Bundle, startV2Chat } from "../../../heart/daemon/v2-daemon"
+import { runtimeReplacementMarkerPath } from "../../../heart/daemon/runtime-replacement-handoff"
+import { createDefaultSelfUpdateDeps } from "../../../heart/versioning/self-update-defaults"
 
 // A pid no process can have: Linux caps pids at 2^22 and macOS at 99998, so kill(pid, 0) answers ESRCH.
 const EXITED_PID = 2147483647
@@ -295,6 +308,110 @@ describe("the home menu's other entries for an agent that runs on ouro-v2", () =
       `  Run: ouro-v2 doctor --bundle ${bundleRoot}`,
     ].join("\n"))
     expect(deps.promptInput).toHaveBeenCalledOnce()
+  })
+})
+
+describe("ouro up when every agent on the machine runs on ouro-v2", () => {
+  const PAST_THE_GUARD = "ouro up went on to the v1 daemon"
+  const V1_AGENT_JSON = { version: 2, enabled: true, sync: { enabled: true } }
+
+  /** `ouro up` as production wires it, with every launchd and update step a stand-in. */
+  function upDeps(bundlesRoot: string, v1DaemonAlive = false) {
+    return {
+      ...msgDeps(bundlesRoot),
+      checkSocketAlive: vi.fn(async () => v1DaemonAlive),
+      ensureDaemonBootPersistence: vi.fn(),
+      ensureUpdaterAgent: vi.fn(() => "installed" as const),
+      checkForCliUpdate: vi.fn(async () => ({ available: false, latestVersion: "0.1.0-alpha.1" })),
+      setExitCode: vi.fn(),
+    }
+  }
+
+  beforeEach(() => {
+    vi.stubEnv("OURO_UNATTENDED", undefined)
+    updateHooks.applyPendingUpdates.mockReset().mockRejectedValue(new Error(PAST_THE_GUARD))
+  })
+  afterEach(() => {
+    vi.unstubAllEnvs()
+  })
+
+  it("starts no v1 daemon and writes no launchd job, counting an agent the v1 lists leave out", async () => {
+    const bundlesRoot = tempRoot()
+    const slugger = writeBundle(bundlesRoot, "slugger", { agentJson: { ...V2_AGENT_JSON, sync: { enabled: true } } })
+    const plain = writeBundle(bundlesRoot, "plain", { agentJson: { version: 2 }, meta: { engine: "rust-v2" } })
+    writeBundle(bundlesRoot, "scaffold", { agentJson: { version: 2 } })
+    writeBundle(bundlesRoot, "off", { agentJson: { ...V1_AGENT_JSON, enabled: false } })
+    writeBundle(bundlesRoot, "guide", { agentJson: { ...V1_AGENT_JSON, kind: "library" } })
+    const deps = upDeps(bundlesRoot)
+
+    const text = await runOuroCli(["up"], deps)
+
+    expect(text).toBe([
+      "plain runs on ouro-v2, which `ouro up` can't start or check.",
+      `  Check plain: ouro-v2 doctor --bundle ${plain}`,
+      `  Start plain: ouro-v2 up --bundle ${plain}`,
+      "slugger runs on ouro-v2, which `ouro up` can't start or check.",
+      `  Check slugger: ouro-v2 doctor --bundle ${slugger}`,
+      `  Start slugger: ouro-v2 up --bundle ${slugger}`,
+    ].join("\n"))
+    expect(deps.writeStdout).toHaveBeenCalledWith(text)
+    expect(deps.startDaemonProcess).not.toHaveBeenCalled()
+    expect(deps.ensureDaemonBootPersistence).not.toHaveBeenCalled()
+    expect(deps.setExitCode).not.toHaveBeenCalled()
+    expect(deps.checkForCliUpdate).toHaveBeenCalledOnce()
+    expect(deps.ensureUpdaterAgent).toHaveBeenCalledOnce()
+  })
+
+  it("leaves a v1 daemon that is still running alone and says so", async () => {
+    const bundlesRoot = tempRoot()
+    writeBundle(bundlesRoot, "slugger", { agentJson: V2_AGENT_JSON })
+    const deps = upDeps(bundlesRoot, true)
+
+    expect(await runOuroCli(["up"], deps)).toContain("Ouro's older daemon is still running here, and `ouro up` left it as it was.")
+    expect(deps.sendCommand).not.toHaveBeenCalled()
+    expect(deps.startDaemonProcess).not.toHaveBeenCalled()
+  })
+
+  it("restarts a running v1 daemon for an update pass, which would otherwise roll the release back", async () => {
+    const bundlesRoot = tempRoot()
+    writeBundle(bundlesRoot, "slugger", { agentJson: V2_AGENT_JSON })
+    vi.stubEnv("OURO_UNATTENDED", "1")
+
+    await expect(runOuroCli(["up"], upDeps(bundlesRoot, true))).rejects.toThrow(PAST_THE_GUARD)
+    expect(await runOuroCli(["up"], upDeps(bundlesRoot, false))).toContain("Start slugger: ouro-v2 up")
+  })
+
+  it.each<[string, Record<string, unknown>]>([
+    ["v1 and v2 agents", { slugger: V2_AGENT_JSON, butler: V1_AGENT_JSON }],
+    ["only v1 agents", { butler: V1_AGENT_JSON }],
+    ["no agents", {}],
+  ])("goes on as before with %s", async (_label, agents) => {
+    const bundlesRoot = tempRoot()
+    for (const [agent, agentJson] of Object.entries(agents)) writeBundle(bundlesRoot, agent, { agentJson })
+
+    await expect(runOuroCli(["up"], upDeps(bundlesRoot))).rejects.toThrow(PAST_THE_GUARD)
+  })
+
+  it("gives the update pass no v1 daemon to bring back", () => {
+    const homeDir = path.dirname(tempRoot())
+    const strandedV1Daemon = (): boolean => createDefaultSelfUpdateDeps({ homeDir }).isDaemonReplacementStranded!()
+    const plist = path.join(homeDir, "Library", "LaunchAgents", "bot.ouro.daemon.plist")
+    const marker = runtimeReplacementMarkerPath(path.join(homeDir, ".ouro-cli"))
+    for (const file of [plist, marker]) {
+      fs.mkdirSync(path.dirname(file), { recursive: true })
+      fs.writeFileSync(file, "")
+    }
+    fs.utimesSync(marker, new Date(0), new Date(0))
+    const platform = vi.spyOn(process, "platform", "get").mockReturnValue("darwin")
+    launchctl.mockImplementation(() => { throw new Error("the job isn't loaded") })
+    try {
+      writeBundle(path.join(homeDir, "AgentBundles"), "butler", { agentJson: V1_AGENT_JSON })
+      expect(strandedV1Daemon()).toBe(true)
+      writeBundle(path.join(homeDir, "AgentBundles"), "butler", { agentJson: V2_AGENT_JSON })
+      expect(strandedV1Daemon()).toBe(false)
+    } finally {
+      platform.mockRestore()
+    }
   })
 })
 
