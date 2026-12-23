@@ -1534,16 +1534,26 @@ fn connect_messages() -> ExecResult {
         .and_then(|home| {
             let run = &ouro_daemon::heart::launchd::system;
             let now = ouro_core::Clock::now_ms(&ouro_core::SystemClock);
-            ouro_daemon::hands::messages::install(run, &home, now)
+            ouro_daemon::hands::messages::install(
+                run,
+                &home,
+                ouro_daemon::senses::peers::this_kvm,
+                now,
+            )
         });
     let (out, text) = match installed {
         Ok(text) => (OutcomeBuilder::done("connect-messages", &text), text),
         Err(problem) => {
-            let fix = match ouro_daemon::hands::messages::needs_person(&problem) {
-                true => "`imsg` is installed; ask the person at this Mac to give it the access, and `read_chat` works from then on".into(),
+            use ouro_daemon::hands::messages::{needs_access, needs_person};
+            let person = needs_person(&problem);
+            let fix = match needs_access(&problem) {
+                true => "`imsg` is installed; give it the access as the problem says, and `read_chat` works from then on".into(),
                 false => format!("clear what it names, then run `{TOOL_NAME} connect-messages` again"),
             };
-            let out = failure("connect-messages", "connect_messages_failed", problem, fix);
+            let mut out = failure("connect-messages", "connect_messages_failed", problem, fix);
+            if let Some(error) = out.error.as_mut().filter(|_| person) {
+                error.actor = Some("human-required".into());
+            }
             (out, String::new())
         }
     };

@@ -114,6 +114,23 @@ pub(crate) fn full_disk_access(home: &Path, bundle: &Path) -> Option<&'static st
     }
 }
 
+/// In every text about an access that can't be given from here.
+pub const NO_KVM: &str = "No KVM for this Mac is set up here";
+
+/// How the agent reading this gives a program Full Disk Access: `change` is what to do in its
+/// list, `kvm` the name Housesitter keeps a KVM for this Mac under.
+pub fn give_full_disk_access(change: &str, kvm: Option<&str>) -> String {
+    let list = "System Settings > Privacy & Security > Full Disk Access";
+    match kvm {
+        Some(mac) => format!(
+            "Give it yourself through this Mac's KVM: `housesitter want-desktop {mac} --minutes 10 --why \"<who asked, and for what>\"` unlocks the screen, and `housesitter screenshot`, `click`, `type` and `key` work it. In {list}, {change}. If macOS asks for the Mac's password, the sitter types its own sealed copy (`sitter_type_secret`, name `mac`); only if it has none does the person enter the password."
+        ),
+        None => format!(
+            "It is given in {list}: {change}. {NO_KVM}, so Housesitter can't do that; if you have another tool that controls this Mac's screen, do it with that."
+        ),
+    }
+}
+
 pub(crate) struct Installation {
     path: PathBuf,
     #[cfg(unix)]

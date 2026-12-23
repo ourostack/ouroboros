@@ -11,6 +11,9 @@
 //! Mac this is, so a direct caller could send or delete their messages. This tool only reads.
 
 use crate::heart::launchd::{Runner, Service};
+use crate::installation::NO_KVM;
+#[cfg(unix)]
+use crate::installation::give_full_disk_access;
 use crate::local_time::ago;
 use ouro_arc::parse_iso8601_utc_ms;
 use ouro_core::{Clock, Effect, ToolCall, ToolContext, ToolDescriptor};
@@ -30,12 +33,15 @@ const SIGNED_BY: &str = "=identifier \"com.steipete.imsg\" and anchor apple gene
 /// `imsg`'s error code when it can't open the Messages database.
 #[cfg(unix)]
 const NO_DATABASE: i64 = -32002;
-/// What only the person at the Mac can give.
+/// In every text about the access `imsg` lacks.
 const ACCESS: &str = "given it Full Disk Access";
 /// How long one read may take.
 // 2 min: Claude 12-22, above the 32 s a read took on a Mac at load 187; measured once
 #[cfg(unix)]
 const READ_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// Finds the name Housesitter keeps a KVM for this Mac under: [`crate::senses::peers::this_kvm`].
+pub type Kvm = fn() -> Option<String>;
 
 /// The folder `imsg` and its socket live in.
 fn folder(home: &Path) -> PathBuf {
@@ -46,12 +52,25 @@ fn socket(home: &Path) -> PathBuf {
     folder(home).join("imsg.sock")
 }
 
+/// Another way to the same messages, when this program, and so the shell it runs, has one.
+#[cfg(unix)]
+fn other_way(home: &Path) -> String {
+    let copy = home.join("Library/Messages/chat.db");
+    match std::fs::File::open(&copy) {
+        Ok(_) => format!(
+            " Until then your shell can read the same messages: `sqlite3 -readonly '{}'`.",
+            copy.display()
+        ),
+        Err(_) => String::new(),
+    }
+}
+
 /// Asks `imsg` for one thing.
 #[cfg(unix)]
-fn ask(home: &Path, method: &str, params: Value) -> Result<Value, String> {
+fn ask(home: &Path, kvm: Kvm, method: &str, params: Value) -> Result<Value, String> {
     use std::io::{Read, Write};
     let mut stream = std::os::unix::net::UnixStream::connect(socket(home)).map_err(|e| {
-        format!("reading Messages isn't set up on this Mac ({e}). Run `ouro-v2 connect-messages`, then try again.")
+        format!("reading Messages isn't set up on this Mac ({e}). Run `ouro-v2 connect-messages` yourself, then try again; if macOS withholds the access, its error says how to give it.{}", other_way(home))
     })?;
     let request = json!({"jsonrpc": "2.0", "id": 1, "method": method, "params": params});
     let mut answer = String::new();
@@ -68,10 +87,16 @@ fn ask(home: &Path, method: &str, params: Value) -> Result<Value, String> {
         )
     })?;
     if answer["error"]["code"].as_i64() == Some(NO_DATABASE) {
+        let program = folder(home).join("imsg");
+        let change = format!(
+            "add {} with + (Cmd-Shift-G takes a path) and leave its switch on",
+            program.display()
+        );
         return Err(format!(
-            "`imsg` can't open this Mac's Messages ({}). If Messages is set up here, macOS hasn't {ACCESS} yet. The person at this Mac gives it once: System Settings > Privacy & Security > Full Disk Access > +, then {} (Cmd-Shift-G takes a path). Then `read_chat` works, and updates keep it.",
+            "`imsg` can't open this Mac's Messages ({}). If Messages is set up here, macOS hasn't {ACCESS} yet. {} Then `read_chat` works, and updates keep it.{}",
             text(&answer["error"]["data"], "detail").unwrap_or("it gave no reason"),
-            folder(home).join("imsg").display()
+            give_full_disk_access(&change, kvm().as_deref()),
+            other_way(home)
         ));
     }
     match answer["error"].is_null() {
@@ -81,7 +106,7 @@ fn ask(home: &Path, method: &str, params: Value) -> Result<Value, String> {
 }
 
 #[cfg(not(unix))]
-fn ask(_: &Path, _: &str, _: Value) -> Result<Value, String> {
+fn ask(_: &Path, _: Kvm, _: &str, _: Value) -> Result<Value, String> {
     Err("Messages chats can only be read on a Mac.".into())
 }
 
@@ -93,8 +118,8 @@ struct Chats {
 }
 
 impl Chats {
-    fn read(home: &Path) -> Result<Self, String> {
-        let mut answer = ask(home, "chats.list", json!({"limit": u32::MAX}))?;
+    fn read(home: &Path, kvm: Kvm) -> Result<Self, String> {
+        let mut answer = ask(home, kvm, "chats.list", json!({"limit": u32::MAX}))?;
         let list: Vec<Value> = serde_json::from_value(answer["chats"].take())
             .map_err(|e| format!("`imsg` listed no chats: {e}"))?;
         let names = list
@@ -270,6 +295,7 @@ fn message_line(m: &Value) -> String {
 /// `read_chat`, for the Mac user whose home folder is `home`.
 pub struct MessagesTools {
     pub home: PathBuf,
+    pub kvm: Kvm,
     pub clock: Arc<dyn Clock>,
 }
 
@@ -282,7 +308,7 @@ impl MessagesTools {
         }
         // 50: Claude 12-22, imsg's own default page, and `before` pages on; judgment
         let count = input["limit"].as_u64().unwrap_or(50).max(1);
-        let chats = Chats::read(&self.home)?;
+        let chats = Chats::read(&self.home, self.kvm)?;
         let fresh = chats.freshness(self.clock.now_ms());
         let wanted = match &input["chat"] {
             blank if blank.is_null() || blank.as_str().is_some_and(|c| c.trim().is_empty()) => {
@@ -302,7 +328,7 @@ impl MessagesTools {
         if let Some(before) = text(input, "before") {
             params["end"] = json!(before);
         }
-        let answer = ask(&self.home, "messages.history", params)?;
+        let answer = ask(&self.home, self.kvm, "messages.history", params)?;
         let mut messages = answer["messages"].as_array().cloned().unwrap_or_default();
         // The one extra message says whether there are more. A page ends between two times, never
         // inside one: `before` would skip the rest of that time's messages.
@@ -362,21 +388,29 @@ impl ToolExecutor for MessagesTools {
 /// it can, or was never set up.
 ///
 /// [`needs_person`] says who clears it.
-pub fn blocked(home: &Path) -> Option<String> {
-    socket(home).exists().then(|| Chats::read(home).err())?
+pub fn blocked(home: &Path, kvm: Kvm) -> Option<String> {
+    socket(home)
+        .exists()
+        .then(|| Chats::read(home, kvm).err())?
 }
 
-/// Whether only the person at the Mac can clear this problem.
-pub fn needs_person(problem: &str) -> bool {
+/// Whether this problem is the access `imsg` lacks.
+pub fn needs_access(problem: &str) -> bool {
     problem.contains(ACCESS)
+}
+
+/// Whether the agent has no way of its own to clear this problem: the access takes this Mac's
+/// screen, and no KVM reaches it.
+pub fn needs_person(problem: &str) -> bool {
+    needs_access(problem) && problem.contains(NO_KVM)
 }
 
 /// Puts `imsg` in its own folder and has launchd start it for each reader, now and after every
 /// restart. Says what the Mac can read, or what is still in the way.
-pub fn install(run: Runner<'_>, home: &Path, now_ms: u64) -> Result<String, String> {
+pub fn install(run: Runner<'_>, home: &Path, kvm: Kvm, now_ms: u64) -> Result<String, String> {
     fetch(run, &folder(home), RELEASE_SHA256)?;
     start(run, home)?;
-    let chats = Chats::read(home)?;
+    let chats = Chats::read(home, kvm)?;
     Ok(format!(
         "`read_chat` can read {} chats on this Mac. {}",
         chats.list.len(),
@@ -495,7 +529,8 @@ mod tests {
         fn call_as(&self, input: Value, trust: Trust) -> Result<String, String> {
             let clock = Arc::new(At("2026-12-22T20:16:16Z"));
             let home = self.dir.path().to_path_buf();
-            MessagesTools { home, clock }.read_chat(&input, trust)
+            let kvm = || None;
+            MessagesTools { home, kvm, clock }.read_chat(&input, trust)
         }
     }
 
@@ -648,17 +683,40 @@ mod tests {
                 .unwrap_err()
         };
         let no_access = Mac::new(json!({"chats.list": {"error": {"code": NO_DATABASE}}}));
-        assert!(needs_person(&blocked(no_access.dir.path()).unwrap()));
-        assert_eq!(blocked(mac.dir.path()), None, "it can read");
+        let home = no_access.dir.path();
+        let by_kvm = blocked(home, || Some("studio".into())).unwrap();
+        assert!(needs_access(&by_kvm) && !needs_person(&by_kvm), "{by_kvm}");
+        assert!(
+            by_kvm.contains("`housesitter want-desktop studio"),
+            "{by_kvm}"
+        );
+        assert!(by_kvm.contains("Privacy & Security > Full Disk Access"));
+        assert!(!by_kvm.contains("sqlite3"), "{by_kvm}");
+        let by_nothing = blocked(home, || None).unwrap();
+        assert!(needs_person(&by_nothing) && by_nothing.contains(NO_KVM));
+        assert!(by_nothing.contains("Privacy & Security > Full Disk Access"));
+        assert!(!by_nothing.contains("`housesitter"), "{by_nothing}");
+        // Its own shell can read the same messages where `ouro-v2` has the access.
+        std::fs::create_dir_all(home.join("Library/Messages")).unwrap();
+        std::fs::write(home.join("Library/Messages/chat.db"), "").unwrap();
+        assert!(
+            blocked(home, || None)
+                .unwrap()
+                .contains("`sqlite3 -readonly '")
+        );
+        std::fs::remove_file(socket(home)).unwrap();
+        let absent = no_access.call(json!({})).unwrap_err();
+        assert!(absent.contains("`sqlite3 -readonly '"), "{absent}");
+        assert_eq!(blocked(mac.dir.path(), || None), None, "it can read");
         let closed =
             refused(json!({"error": {"code": NO_DATABASE, "data": {"detail": "not permitted"}}}));
         assert!(closed.contains("Messages (not permitted)"), "{closed}");
         assert!(closed.contains(".ouro-cli/imsg/imsg"), "{closed}");
         let other = refused(json!({"error": {"code": -1}}));
-        assert!(other.contains("refused `chats.list`") && !needs_person(&other));
+        assert!(other.contains("refused `chats.list`") && !needs_access(&other));
 
         std::fs::remove_file(socket(mac.dir.path())).unwrap();
-        assert_eq!(blocked(mac.dir.path()), None, "never set up");
+        assert_eq!(blocked(mac.dir.path(), || None), None, "never set up");
         let absent = mac.call(json!({})).unwrap_err();
         assert!(absent.contains("ouro-v2 connect-messages"), "{absent}");
     }
@@ -672,7 +730,7 @@ mod tests {
             std::fs::write(args[2], "something else").unwrap();
             Ok(String::new())
         };
-        let ended = install(&run, home.path(), 0);
+        let ended = install(&run, home.path(), || None, 0);
         assert_eq!(*ran.lock().unwrap(), ["curl"]);
         assert!(ended.unwrap_err().contains("nothing was installed"));
     }

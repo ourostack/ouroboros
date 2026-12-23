@@ -104,9 +104,10 @@ pub(crate) fn report(daemon: &Daemon, agent: &str, probe: bool) -> Value {
             "verify the current login password against the login keychain using macOS before relying on unattended login; do not change either password to run this check",
         ));
     }
+    use ouro_daemon::senses::peers::this_kvm;
     let unread = crate::user_home_dir()
         .filter(|_| probe)
-        .and_then(|home| ouro_daemon::hands::messages::blocked(&home));
+        .and_then(|home| ouro_daemon::hands::messages::blocked(&home, this_kvm));
     if let Some(why) = unread {
         let actor = match ouro_daemon::hands::messages::needs_person(&why) {
             true => RepairActor::HumanRequired,
@@ -222,6 +223,9 @@ pub(crate) fn report(daemon: &Daemon, agent: &str, probe: bool) -> Value {
     }
     if let Some(status) = &status {
         data["macos"] = json!({"full_disk_access": status["full_disk_access"], "version": status["engine"]["version"]});
+        if status["full_disk_access"] == json!("lost") {
+            data["macos"]["kvm"] = json!(this_kvm());
+        }
         if macos_line(&data["macos"]).is_some_and(|line| !line.ok) {
             data["ok"] = json!(false);
         }
@@ -1019,13 +1023,26 @@ fn macos_line(macos: &Value) -> Option<Line> {
         _ if !text(&macos["version"]).starts_with("v2-") => Some(red(
             "ouro-v2 lost Full Disk Access: this build was made on a Mac, so it lacks the signature macOS gave the access to",
             "agent-runnable",
-            "install the newest release with `ouro-v2 update --version <v2-tag>`; if this line stays red after that, it says what the person at this Mac does",
+            "install the newest release with `ouro-v2 update --version <v2-tag>`; if this line stays red after that, it says how to give the access again",
         )),
-        _ => Some(red(
-            "ouro-v2 lost Full Disk Access, so it can't read Messages, Mail or Safari data on this Mac",
-            "human-required",
-            "the person at this Mac opens System Settings > Privacy & Security > Full Disk Access, removes ouro-v2 with - and adds it again with + (Cmd-Shift-G takes the path, usually ~/.local/bin/ouro-v2); then run `ouro-v2 restart`. If they turned it off on purpose, delete state/full-disk-access in the bundle",
-        )),
+        _ => {
+            let kvm = macos["kvm"].as_str();
+            let give = ouro_daemon::installation::give_full_disk_access(
+                "remove ouro-v2 with - and add it again with + (Cmd-Shift-G takes the path, usually ~/.local/bin/ouro-v2)",
+                kvm,
+            );
+            Some(red(
+                "ouro-v2 lost Full Disk Access, so it can't read Messages, Mail or Safari data on this Mac",
+                if kvm.is_some() {
+                    "agent-runnable"
+                } else {
+                    "human-required"
+                },
+                &format!(
+                    "if it was turned off on purpose, leave it off and delete state/full-disk-access in the bundle. Otherwise: {give} Then run `ouro-v2 restart`"
+                ),
+            ))
+        }
     }
 }
 
@@ -1732,8 +1749,9 @@ mod tests {
 
     #[test]
     fn a_lost_full_disk_access_is_red_and_says_who_brings_it_back() {
-        let line = |access: Value, version: &str| {
-            let data = json!({"macos": {"full_disk_access": access, "version": version}});
+        let line_by = |kvm: Option<&str>, access: Value, version: &str| {
+            let data =
+                json!({"macos": {"full_disk_access": access, "version": version, "kvm": kvm}});
             let line = lines(&data).into_iter().find(|l| l.area == "macos")?;
             Some((
                 line.ok,
@@ -1741,11 +1759,15 @@ mod tests {
                 line.fix.unwrap_or_default(),
             ))
         };
+        let line = |access: Value, version: &str| line_by(None, access, version);
         assert_eq!(line(Value::Null, "v2-alpha.70"), None, "never had it");
         assert!(line(json!("granted"), "v2-alpha.70").unwrap().0);
         let (ok, actor, fix) = line(json!("lost"), "v2-alpha.70").unwrap();
         assert_eq!((ok, actor.as_str()), (false, "human-required"));
         assert!(fix.contains("Full Disk Access"), "{fix}");
+        let (_, actor, fix) = line_by(Some("studio"), json!("lost"), "v2-alpha.70").unwrap();
+        assert_eq!(actor, "agent-runnable");
+        assert!(fix.contains("`housesitter want-desktop studio"), "{fix}");
         let (ok, actor, fix) = line(json!("lost"), "0.1.0").unwrap();
         assert_eq!((ok, actor.as_str()), (false, "agent-runnable"));
         assert!(fix.contains("ouro-v2 update --version"), "{fix}");
