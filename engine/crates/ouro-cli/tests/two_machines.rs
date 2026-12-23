@@ -266,16 +266,20 @@ fn a_task_and_a_habit_stay_on_their_machine_until_it_stops() {
     Command::new("kill").arg(pid).status().unwrap();
     stopped.wait().unwrap();
     let within = Duration::from_secs(8 * 60);
-    for chat in later.map(|id| format!("scheduled:{id}")) {
+    let later = later.map(|id| format!("scheduled:{id}"));
+    for chat in &later {
         wait_for("the other machine takes over", within, || {
-            (second.ran(&chat) == 1).then_some(())
+            (second.ran(chat) == 1).then_some(())
         });
-        assert_eq!(first.ran(&chat), 0);
+        assert_eq!(first.ran(chat), 0);
     }
     wait_for("the other machine takes the habit over", within, || {
         (second.ran("habit:heartbeat") > pulses).then_some(())
     });
     for id in &soon {
         assert_eq!(second.ran(&format!("scheduled:{id}")), 0, "{id} ran again");
+    }
+    for chat in &later {
+        assert_eq!(second.ran(chat), 1, "{chat} ran again");
     }
 }

@@ -280,9 +280,9 @@ impl World {
             store.clone(),
             clock,
             Box::new(move || {
-                let on = seen.is_connected("imessage");
                 let mut here = Here::of(&asked.upgrade().unwrap(), Some(&seen));
-                here.senses = on.then(|| "imessage".to_string()).into_iter().collect();
+                here.senses = ["imessage", "teams", "a2a"].map(String::from).into();
+                here.senses.retain(|sense| seen.is_connected(sense));
                 here
             }),
             daemon.telemetry_sink(),
@@ -2142,6 +2142,100 @@ fn a_teams_message_whose_copy_is_stuck_is_answered_late_by_that_copy_alone() {
     let chat = reach.teams();
     assert_eq!(by(&chat), ["mini"]);
     assert!(chat[0].at_ms >= now + 6 * MINUTE, "{chat:?}");
+}
+
+/// A machine's own Teams, and what it sent there.
+struct Chatting {
+    sense: SenseClient,
+    sent: Arc<Mutex<Vec<String>>>,
+}
+
+impl World {
+    fn teams_on(&self, copy: &Copy) -> Chatting {
+        let sent = Arc::default();
+        let phone = Phone {
+            sent: Arc::clone(&sent),
+            chat: Arc::default(),
+            clock: self.clock.clone(),
+        };
+        let sense = self.connect(copy, Capabilities::default(), Arc::new(phone));
+        Chatting { sense, sent }
+    }
+}
+
+/// The first machine is answering a Teams message when its database is copied. Its Teams then
+/// goes away. Returns what lets its model go on.
+fn copied_while_answering() -> (World, Copy, Arc<AtomicBool>) {
+    let w = World::new();
+    let first = w.start("mini");
+    let teams = w.teams_on(&first);
+    w.pass(MINUTE, &[&first]);
+    let hangs = w.hang_next();
+    let mut message = w.message("one");
+    message.idempotency_key = "teams:chat:one".into();
+    message.transport = "teams".into();
+    message.conversation_id = "a:chat".into();
+    message.sender_external_id = "aad-ari".into();
+    assert!(teams.sense.send_inbound(&message).unwrap().accepted);
+    let until = std::time::Instant::now() + Duration::from_secs(30);
+    while first.asked("question one") == 0 {
+        assert!(std::time::Instant::now() < until, "the turn never began");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let to = w.root("studio").join("state/ouro.db");
+    let live = ouro_arc::bundle_db_path(&w.root("mini"));
+    rusqlite::Connection::open(live)
+        .unwrap()
+        .execute("VACUUM INTO ?1", [to.to_str().unwrap()])
+        .unwrap();
+    teams.sense.shutdown();
+    while first.host.is_connected("teams") {
+        assert!(std::time::Instant::now() < until, "Teams never went away");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    (w, first, hangs)
+}
+
+fn sent_by(teams: &Chatting) -> usize {
+    teams.sent.lock().unwrap().len()
+}
+
+#[test]
+fn a_second_copy_leaves_a_cut_off_chat_turn_to_its_machine_while_its_sense_restarts() {
+    let (w, first, hangs) = copied_while_answering();
+    hangs.store(false, SeqCst);
+    assert!(first.host.wait_idle(Duration::from_secs(30)));
+    let second = w.start("studio");
+    let there = w.teams_on(&second);
+    w.pass_for_chats_while_busy(MINUTE, &[&first, &second]);
+    let here = w.teams_on(&first);
+    w.pass_for_chats_while_busy(6 * MINUTE, &[&first, &second]);
+    assert_eq!((sent_by(&here), sent_by(&there)), (1, 0));
+}
+
+#[test]
+fn a_chat_turn_cut_off_by_a_move_is_answered_on_the_machine_its_sense_moved_to() {
+    let (w, first, hangs) = copied_while_answering();
+    // The first machine's daemon goes on without Teams; what it was doing is cut off.
+    drop(first);
+    let first = w.start("mini");
+    let second = w.start("studio");
+    let there = w.teams_on(&second);
+    w.pass_for_chats_while_busy(8 * MINUTE, &[&first, &second]);
+    assert_eq!(sent_by(&there), 1);
+    hangs.store(false, SeqCst);
+}
+
+#[test]
+fn an_answer_the_old_machine_could_not_send_after_a_move_is_given_by_the_new_one() {
+    let (w, first, hangs) = copied_while_answering();
+    hangs.store(false, SeqCst);
+    assert!(first.host.wait_idle(Duration::from_secs(30)));
+    let second = w.start("studio");
+    let there = w.teams_on(&second);
+    w.pass_for_chats_while_busy(8 * MINUTE, &[&first, &second]);
+    let turns = first.store.recent_turns(T0, 50).unwrap();
+    assert_eq!(sent_by(&there), 1, "{turns:?}");
 }
 
 /// Waits, with no time passing for the copies, until one of `copies` has answered: the first in

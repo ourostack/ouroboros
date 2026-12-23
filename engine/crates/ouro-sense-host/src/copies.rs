@@ -5,6 +5,9 @@
 //! so every copy hears the same message. Those are held here until this copy knows it is the one
 //! to answer: at once when it is alone or first in line, later when the copies ahead of it stay
 //! silent, never when another copy has answered.
+//!
+//! A message a machine was answering when its database was copied is held the same way: it is
+//! that machine's while its sense is connected there, and moves here with the sense.
 
 use super::*;
 use ouro_arc::HEARD_BY_EVERY_COPY;
@@ -33,8 +36,9 @@ pub trait Copies: Send + Sync {
     /// Whether another copy did the work `key`.
     fn done(&self, key: &str) -> bool;
     /// Who does the work `key` in `chat`. Once it is `Act`, the other copies are told this one
-    /// is on it. Only copies with `sense` connected come first.
-    fn say(&self, key: &str, chat: &str, sense: Option<&str>) -> Say;
+    /// is on it. Only copies with `sense` connected come first. A message that came in on the
+    /// machine `home` is that machine's while `sense` is connected there.
+    fn say(&self, key: &str, chat: &str, sense: &str, home: Option<&str>) -> Say;
     /// Whether every other copy that is up has said since `since_ms` what it is on, and none is
     /// on the work `key`.
     fn nobody_on(&self, key: &str, since_ms: u64) -> bool;
@@ -49,8 +53,9 @@ impl Host {
     /// Admits a job now, or holds it while another copy may be the one to answer it.
     pub(super) fn enqueue(&self, job: Job) {
         let held = self.inner.copies.get().filter(|copies| {
-            HEARD_BY_EVERY_COPY.contains(&job.sense_id.as_str())
-                && (!copies.alone() || !lock(&self.inner.held).is_empty())
+            job.came_from.is_some()
+                || HEARD_BY_EVERY_COPY.contains(&job.sense_id.as_str())
+                    && (!copies.alone() || !lock(&self.inner.held).is_empty())
         });
         let Some(copies) = held else {
             return self.start(job);
@@ -115,7 +120,7 @@ impl Host {
                 let _ = self.inner.store.settle_owed(&m.inbound_key, self.now());
             }
         }
-        copies.say(&job.key, chat, Some(&job.sense_id))
+        copies.say(&job.key, chat, &job.sense_id, job.came_from.as_deref())
     }
 
     /// Whether another copy answered `job` while this one worked on it, asked just before the
