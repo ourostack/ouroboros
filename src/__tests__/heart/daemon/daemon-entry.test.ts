@@ -984,6 +984,8 @@ describe("daemon entrypoint", () => {
     expect(checkAgentConfig).toHaveBeenCalledWith("slugger", expect.any(String))
     expect(checkAgentConfigWithProviderHealth).toHaveBeenCalledWith("slugger", expect.any(String), { pingProvider: expect.any(Function) })
     const supervisorOptions = supercronicMocks.options.mock.calls[0]?.[0] as { onFatal: (error: Error) => void }
+    // This daemon runs no product agent, so the container's one crontab carries the name of the agent it does run.
+    expect(supervisorOptions).toMatchObject({ crontabPath: expect.stringMatching(/scheduler\/slugger\.crontab$/u) })
     supervisorOptions.onFatal(new Error("restart budget exhausted in test"))
     expect(emitNervesEvent).toHaveBeenCalledWith({
       level: "error",
@@ -999,7 +1001,7 @@ describe("daemon entrypoint", () => {
     expect(sanctuaryAcceptanceMocks.verifyFire).toHaveBeenCalledWith(schedulerCommand, expect.objectContaining({ childPid: 42, scenarioHandleDigest: null, identityKey: "k".repeat(43), crontabPath: expect.stringMatching(/scheduler\/sanctuary\.crontab$/u) }))
     const schedulerOrigin = { schedulerRunId: "run-1", occurrenceId: "occurrence-1" }
     daemonOptions.schedulerFireConsumer(schedulerOrigin, { agent: "sanctuary", habitName: "sanctuary-health" })
-    expect(sanctuaryAcceptanceMocks.consumeFire).toHaveBeenCalledWith(expect.stringMatching(/sanctuary\.ouro$/u), "sanctuary-health", schedulerOrigin)
+    expect(sanctuaryAcceptanceMocks.consumeFire).toHaveBeenCalledWith(expect.stringMatching(/slugger\.ouro$/u), "sanctuary-health", schedulerOrigin)
 
     sanctuaryAcceptanceMocks.marker = { label: "unit-16f-cron-fingerprint", scenarioHandleDigest: "a".repeat(64) }
     expect(daemonOptions.schedulerFireVerifier(schedulerCommand)).toEqual({ schedulerRunId: "run-1", occurrenceId: "occurrence-1" })

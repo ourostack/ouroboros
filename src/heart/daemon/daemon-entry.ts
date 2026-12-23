@@ -131,8 +131,9 @@ const mode = detectRuntimeMode(getRepoRoot())
 const daemonMachine = loadOrCreateMachineIdentity()
 const daemonMachineId = daemonMachine.machineId
 const managedAgents = listHomeBundleAgents({ machineId: daemonMachineId })
-// The Butler under whichever name its bundle has; its container paths follow that name.
-const butlerName = productAgentAmong(managedAgents) ?? "sanctuary"
+// The agent whose name the container's one crontab carries: the product's, under whichever name its bundle has, or the first
+// one here. A container with no agent yet still needs a file to watch.
+const schedulerAgent = productAgentAmong(managedAgents) ?? managedAgents[0] ?? "ouro"
 // Its saved external events follow that name too: a folder left under the other name (by the rename or a rollback) moves over.
 // It must: records left under the other name can't be settled, so a failed move or merge stops the start.
 try {
@@ -404,7 +405,7 @@ const containerRuntimePolicy = readContainerRuntimePolicy()
 const supercronicSupervisor = containerRuntimePolicy?.scheduler === "supercronic"
   ? new SupercronicSupervisor({
       binaryPath: "/usr/local/bin/supercronic",
-      crontabPath: schedulerCrontabPath(butlerName),
+      crontabPath: schedulerCrontabPath(schedulerAgent),
       onFatal: (error) => {
         emitNervesEvent({ level: "error", component: "daemon", event: "daemon.supercronic_state", message: "Supercronic restart budget exhausted", meta: { error: error.message } })
         process.exit(1)
@@ -575,14 +576,14 @@ const daemon = new OuroDaemon({
   schedulerFireVerifier: (command) => {
     if (!supercronicSupervisor) throw new Error("Supercronic scheduler is unavailable")
     return verifySchedulerFireCommand(command, {
-      childPid: supercronicSupervisor.authenticatedSnapshot(`habit:${butlerName}`).childPid,
+      childPid: supercronicSupervisor.authenticatedSnapshot(`habit:${schedulerAgent}`).childPid,
       crontabPath: schedulerCrontabPath(command.agent),
-      identityKey: readOrCreateTelegramIdentityKey(path.join(getAgentBundlesRoot(), `${butlerName}.ouro`)),
-      scenarioHandleDigest: productHabit(command.agent, command.habitName)?.attestationScenario?.(butlerName) ?? null, now: () => new Date(),
+      identityKey: readOrCreateTelegramIdentityKey(path.join(getAgentBundlesRoot(), `${schedulerAgent}.ouro`)),
+      scenarioHandleDigest: productHabit(command.agent, command.habitName)?.attestationScenario?.(schedulerAgent) ?? null, now: () => new Date(),
       readFile: (target) => fs.readFileSync(target, "utf8"), readLink: (target) => fs.readlinkSync(target),
     })
   },
-  schedulerFireConsumer: (origin, fire) => consumeSchedulerFire(path.join(getAgentBundlesRoot(), `${butlerName}.ouro`), fire.habitName, origin),
+  schedulerFireConsumer: (origin, fire) => consumeSchedulerFire(path.join(getAgentBundlesRoot(), `${schedulerAgent}.ouro`), fire.habitName, origin),
   // A habit the agent's product runs itself; every other habit wakes the agent as usual.
   nativeHabitRunner: async (input): Promise<DaemonResponse | null> => {
     const habit = productHabit(input.agent, input.habitName)
