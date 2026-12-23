@@ -246,7 +246,7 @@ pub(crate) fn database_lock(root: &std::path::Path) -> Option<(u32, bool)> {
     let shm = ouro_arc::bundle_db_path(root).with_extension("db-shm");
     let (daemon, _) = crate::live_client_for(root)?;
     let shm = ouro_arc::not_live_db(&shm).ok()?;
-    Some((daemon.pid, ouro_sandbox::holds_lock(shm, daemon.pid, 128)?))
+    Some((daemon.pid, ouro_daemon::holds_lock(shm, daemon.pid, 128)?))
 }
 
 /// A credential nothing stores is only a finding when a running daemon lacks it too: a daemon

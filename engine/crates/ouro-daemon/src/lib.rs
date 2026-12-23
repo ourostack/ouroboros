@@ -109,7 +109,7 @@ pub use heart::scheduler::{
 pub use mcp_bridge::{
     DaemonMcpDriver, bind_mcp_http, build_mcp_server, serve_acp_stdio, serve_mcp_stdio,
 };
-pub use ouro_sandbox::{stop_foreground, stop_if_told, watch_for_stop};
+pub use ouro_sandbox::{holds_lock, stop_foreground, stop_if_told, watch_for_stop};
 pub use providers::{
     DeferredLaneExecutor, LaneExecutorRegistry, build_lane_executor, lanes_share_executor,
     model_offer_diagnostics, parse_lane_fallbacks, provider_settings,
