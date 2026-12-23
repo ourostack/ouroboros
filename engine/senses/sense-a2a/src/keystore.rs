@@ -74,6 +74,10 @@ pub enum KeyStoreError {
     AlreadyStored { identity_id: String },
     #[error("{path} {problem}")]
     KeyFile { path: String, problem: String },
+    /// A key this store is known to have kept is gone or won't open here, so a copy of it is the
+    /// repair ([`A2AKeyStore::put_back`]).
+    #[error("{path} {problem}")]
+    KeptKeyLost { path: String, problem: String },
     #[error(
         "{path} holds a different key ({file_did}) from the one {store} already keeps for `{identity_id}` ({stored_did}). Nothing was moved. Keep the key your peers know: to keep the stored one, delete the file; to keep the file's, delete the stored key and move the file again"
     )]
@@ -115,6 +119,13 @@ pub enum KeyStoreError {
 impl KeyStoreError {
     fn key_file(path: &Path, problem: impl Into<String>) -> Self {
         Self::KeyFile {
+            path: path.display().to_string(),
+            problem: problem.into(),
+        }
+    }
+
+    fn kept_key_lost(path: &Path, problem: impl Into<String>) -> Self {
+        Self::KeptKeyLost {
             path: path.display().to_string(),
             problem: problem.into(),
         }
@@ -165,6 +176,11 @@ pub trait A2AKeyStore: Send + Sync {
     /// Keeps a seed for an identity that has none. Never replaces a seed: when one is already
     /// stored it returns [`KeyStoreError::AlreadyStored`] and leaves it as it is.
     fn store_seed(&self, identity_id: &str, seed: &[u8; 32]) -> Result<(), KeyStoreError>;
+    /// Puts back a copy of a key this store lost. Like [`A2AKeyStore::store_seed`] it never
+    /// replaces a key that still opens, or one known to be a different key.
+    fn put_back(&self, identity_id: &str, seed: &[u8; 32]) -> Result<(), KeyStoreError> {
+        self.store_seed(identity_id, seed)
+    }
     /// Removes the identity's seed; removing one that is not there is not an error.
     fn delete_seed(&self, identity_id: &str) -> Result<(), KeyStoreError>;
     fn backend_name(&self) -> &'static str;

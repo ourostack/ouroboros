@@ -1,0 +1,1 @@
+A v2 agent that keeps its A2A key sealed to its machine now gets a lost key back from its vault too, and also when the sealed file is damaged or came from another Mac. Before, its A2A sense refused to start until someone put a copy back by hand. The vault copy never replaces a different key.
