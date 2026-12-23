@@ -16,6 +16,7 @@ use crate::crypto::{
     check_envelope_binding, decode_did_key, message_envelope, message_send_request,
     open_sealed_envelope, seal_envelope, verify_envelope_signature, x25519_public_from_ed25519,
 };
+use crate::handoff::KEY_HANDOFFS_FIELD;
 use crate::seen::SeenLedger;
 use crate::sense::A2AHandler;
 use crate::{MAX_A2A_REQUEST_BYTES, TRANSPORT};
@@ -287,6 +288,7 @@ pub fn verify_and_build_inbound(
             "friends_kind": opened.friends_kind.as_str(),
             "on_behalf_of": opened.envelope.get("onBehalfOf"),
             "board": opened.envelope.get("board"),
+            KEY_HANDOFFS_FIELD: opened.envelope.get(KEY_HANDOFFS_FIELD),
         }),
     };
     Ok((params, seen_key))
@@ -434,6 +436,14 @@ fn serve_one(mut req: tiny_http::Request, ctx: &ServerContext) {
             return;
         }
     };
+
+    // A peer that changed its key is moved to it first, so this message is judged as that peer's.
+    if let Some(meta) = inbound.transport_meta.as_object_mut()
+        && let Some(carried) = meta.remove(KEY_HANDOFFS_FIELD)
+    {
+        ctx.handler
+            .follow_key_change(&inbound.sender_external_id, &carried);
+    }
 
     // Only a peer in the peers file may be trusted above Friend.
     if ctx.handler.knows(&inbound.sender_external_id) {

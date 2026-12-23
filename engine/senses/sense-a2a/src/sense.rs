@@ -19,6 +19,7 @@ use crate::crypto::{
     A2AIdentity, FriendsKind, SealedEnvelope, decode_did_key, message_envelope, message_id,
     message_send_request, seal_envelope_as, x25519_public_from_ed25519,
 };
+use crate::handoff::{self, PeerFiles};
 use crate::health::{A2AHealth, A2AHealthReport};
 use crate::relay::RelayClient;
 use crate::seen::SeenLedger;
@@ -178,6 +179,8 @@ pub struct A2AConfig {
     pub peers: HashMap<String, PeerEndpoint>,
     /// The daemon's board file (see [`crate::peers::board_for`]).
     pub board_file: Option<std::path::PathBuf>,
+    /// The files to move when a trusted peer changes its key; without them no key change is followed.
+    pub peer_files: Option<PeerFiles>,
     pub allow_loopback_http: bool,
 }
 
@@ -190,6 +193,7 @@ impl A2AConfig {
             rate_limit: RateLimitConfig::default(),
             peers: HashMap::new(),
             board_file: None,
+            peer_files: None,
             allow_loopback_http: false,
         }
     }
@@ -208,6 +212,7 @@ pub struct A2AHandler {
     /// The address peers reach this sense at, once it serves it.
     public_url: std::sync::OnceLock<String>,
     board_file: std::sync::OnceLock<std::path::PathBuf>,
+    peer_files: std::sync::OnceLock<PeerFiles>,
 }
 
 impl A2AHandler {
@@ -241,6 +246,7 @@ impl A2AHandler {
             health,
             public_url: std::sync::OnceLock::new(),
             board_file: std::sync::OnceLock::new(),
+            peer_files: std::sync::OnceLock::new(),
         }
     }
 
@@ -252,6 +258,38 @@ impl A2AHandler {
     /// Where the daemon leaves the board Family peers get; set once at start.
     pub fn set_board_file(&self, file: std::path::PathBuf) {
         let _ = self.board_file.set(file);
+    }
+
+    /// The files that say who a peer is; set once at start.
+    pub fn set_peer_files(&self, files: PeerFiles) {
+        let _ = self.peer_files.set(files);
+    }
+
+    /// Follows the key change `did`'s verified message carried, before its trust is looked up.
+    pub(crate) fn follow_key_change(&self, did: &str, carried: &Value) {
+        let Some(files) = self.peer_files.get() else {
+            return;
+        };
+        let mut peers = lock(&self.peers);
+        match handoff::follow(files, did, carried, now_ms()) {
+            Ok(None) => {}
+            Ok(Some(old)) => {
+                if let Some(mut peer) = peers.remove(&old) {
+                    peer.peer_did = did.to_owned();
+                    peers.entry(did.to_owned()).or_insert(peer);
+                }
+                self.telemetry.emit(
+                    event("a2a_key_change_followed", Level::Info)
+                        .attr("old_did", old.as_str())
+                        .attr("new_did", did),
+                );
+            }
+            Err(why) => self.telemetry.emit(
+                event("a2a_key_change_refused", Level::Warn)
+                    .attr("new_did", did)
+                    .attr("reason", why.as_str()),
+            ),
+        }
     }
 
     pub fn register_peer(&self, peer: PeerEndpoint) {
@@ -621,6 +659,9 @@ impl A2ASense {
         handler.set_public_url(&cfg.public_url);
         if let Some(file) = cfg.board_file {
             handler.set_board_file(file);
+        }
+        if let Some(files) = cfg.peer_files {
+            handler.set_peer_files(files);
         }
         let health = handler.health();
         health.register_secret(sense_token);

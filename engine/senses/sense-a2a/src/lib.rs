@@ -2,8 +2,8 @@
 //!
 //! - Wire-compatible with `ouro-friends` A2A envelopes: `did:key` identity, RFC 8785 JCS
 //!   canonical JSON, Ed25519 detached signatures, ephemeral X25519 + BLAKE2b-256 +
-//!   XChaCha20-Poly1305 sealing, signed `binding: { to, kind, id }` freshness checks, and
-//!   dual-key rotation proofs.
+//!   XChaCha20-Poly1305 sealing, and signed `binding: { to, kind, id }` freshness checks.
+//! - Follows a trusted peer that changes its key on purpose ([`handoff`]).
 //! - Durable restart-safe replay seen-ledger (`seen::FileSeenLedger`).
 //! - Signing-key custody (`keystore`, `#1692`): keys live in the OS keychain;
 //!   a plaintext key file only by explicit choice on a machine with no keychain, flagged
@@ -17,6 +17,7 @@
 //!   a receipt, and only an unreached peer falls back to its relay.
 
 pub mod crypto;
+pub mod handoff;
 pub mod health;
 pub mod keystore;
 pub mod peers;
@@ -27,17 +28,17 @@ pub mod server;
 
 pub use crypto::{
     A2AIdentity, BindingOptions, BindingOutcome, BindingRejection, FriendsKind, OpenedEnvelope,
-    RotationProof, SealedBlob, SealedEnvelope, StructuredProof, check_envelope_binding,
-    decode_did_key, encode_did_key, jcs_bytes, open_sealed_envelope, seal_envelope,
-    verify_envelope_signature, verify_rotation_proof,
+    SealedBlob, SealedEnvelope, StructuredProof, check_envelope_binding, decode_did_key,
+    encode_did_key, jcs_bytes, open_sealed_envelope, seal_envelope, verify_envelope_signature,
 };
+pub use handoff::{KEY_HANDOFFS_FIELD, KeyHandoff, PeerFiles};
 pub use health::{A2AHealth, A2AHealthReport, RequestRejection};
 pub use keystore::{
     A2AKeyStore, KeyStoreError, MemoryKeyStore, OsKeychainKeyStore, reject_plaintext_key_path,
 };
 pub use peers::{
-    board_file_in, board_for, bundle_state_dir, load_peers_file, peers_file_in, publish_own_did,
-    published_own_did, resolve_peers_file,
+    board_file_in, board_for, bundle_of, bundle_state_dir, load_peers_file, peers_file_in,
+    publish_own_did, published_own_did, resolve_peers_file,
 };
 pub use relay::{RelayClient, RelayConfig, RelayMessage};
 pub use seen::{FileSeenLedger, MemorySeenLedger, SEEN_RETENTION_MS, SeenLedger};
