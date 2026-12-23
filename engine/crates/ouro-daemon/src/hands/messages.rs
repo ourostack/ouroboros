@@ -24,11 +24,13 @@ const RELEASE_SHA256: &str = "f1ebde3e97c249b61d3ba4ed778609cb2a48a00d1a928557cd
 /// Who must have signed `imsg`: what macOS ties its Full Disk Access to.
 const SIGNED_BY: &str = "=identifier \"com.steipete.imsg\" and anchor apple generic and certificate leaf[subject.OU] = Y5PE65HELJ";
 /// `imsg`'s error code when it can't open the Messages database.
+#[cfg(unix)]
 const NO_DATABASE: i64 = -32002;
 /// What only the person at the Mac can give.
 const ACCESS: &str = "given it Full Disk Access";
 /// How long one read may take.
 // 2 min: Claude 12-22, above the 32 s a read took on a Mac at load 187; measured once
+#[cfg(unix)]
 const READ_TIMEOUT: Duration = Duration::from_secs(120);
 
 /// The folder `imsg` and its socket live in.
