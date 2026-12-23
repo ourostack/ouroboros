@@ -552,11 +552,21 @@ fn a_turn_another_machine_was_running_when_the_database_was_copied_is_left_to_it
     let (daemon, model, store) = quiet(&root);
     store.set_machine("old-mac").unwrap();
     cut_off(&store, "desk", AFTER_CALL, 1, false);
+    cut_off(&store, "desk", "every-time", 3, false);
+    cut_off(&store, "desk", "failed", 1, false);
+    store.fail_turn("failed", "no vault", 3).unwrap();
     store.set_machine("new-mac").unwrap();
     assert!(daemon.interrupted_turns().unwrap().is_empty());
-    let turn = store.turn_attempt(AFTER_CALL).unwrap().unwrap();
-    assert_eq!(turn.status, TurnStatus::Abandoned);
-    assert!(turn.last_error.unwrap().contains("another machine"));
+    for (key, why) in [
+        (AFTER_CALL, "another machine"),
+        ("every-time", "another machine"),
+        ("failed", "no vault"),
+    ] {
+        let turn = store.turn_attempt(key).unwrap().unwrap();
+        assert_eq!(turn.status, TurnStatus::Abandoned, "{key}");
+        assert!(turn.last_error.unwrap().contains(why), "{key}");
+    }
+    assert!(told(&store).is_empty(), "its own machine tells of it");
     assert!(model.1.lock().unwrap().is_empty(), "the model isn't asked");
 }
 
