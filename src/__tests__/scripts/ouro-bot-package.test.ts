@@ -33,9 +33,12 @@ function writeInstalledRuntime(home: string, version: string): void {
   fs.symlinkSync(versionDir, currentLink)
 }
 
-function writeFakeNpm(binDir: string, version: string): void {
+/** `failure` is what npm prints for the exact version; `older` is what it then serves for the versions before it. */
+interface FakeNpm { failure?: string; older?: string }
+
+function writeFakeNpm(binDir: string, version: string, { failure, older }: FakeNpm): void {
   const fakeNpmPath = path.join(binDir, "npm")
-  const installedEntry = installedEntryScript(version)
+  const installedEntry = installedEntryScript(older ?? version)
   const script = `#!/usr/bin/env node
 const fs = require("fs")
 const path = require("path")
@@ -50,7 +53,12 @@ if (args[0] === "install") {
   const prefixIndex = args.indexOf("--prefix")
   const prefix = args[prefixIndex + 1]
   const packageRef = args.find((arg) => arg.startsWith("@ouro.bot/cli@"))
-  if (packageRef !== ${JSON.stringify(`@ouro.bot/cli@${version}`)}) {
+  const failure = ${JSON.stringify(failure ?? "")}
+  if (failure && packageRef === ${JSON.stringify(`@ouro.bot/cli@${version}`)}) {
+    process.stderr.write(failure)
+    process.exit(1)
+  }
+  if (packageRef !== ${JSON.stringify(`@ouro.bot/cli@${older ? "<" : ""}${version}`)}) {
     process.stderr.write("unexpected cli package ref: " + JSON.stringify(packageRef) + "\\n")
     process.exit(1)
   }
@@ -58,6 +66,7 @@ if (args[0] === "install") {
   fs.mkdirSync(path.dirname(entry), { recursive: true })
   fs.writeFileSync(entry, ${JSON.stringify(installedEntry)})
   fs.chmodSync(entry, 0o755)
+  fs.writeFileSync(path.join(prefix, "node_modules", "@ouro.bot", "cli", "package.json"), ${JSON.stringify(JSON.stringify({ version: older ?? version }))})
   process.exit(0)
 }
 
@@ -67,14 +76,14 @@ process.exit(1)
   fs.writeFileSync(fakeNpmPath, script, { mode: 0o755 })
 }
 
-function runWrapper(args: string[], options: { version?: string; shell?: string; setupHome?: (home: string) => void } = {}) {
-  const { version = wrapperPackageVersion, shell = "/bin/zsh", setupHome } = options
+function runWrapper(args: string[], options: { version?: string; shell?: string; setupHome?: (home: string) => void; npm?: FakeNpm } = {}) {
+  const { version = wrapperPackageVersion, shell = "/bin/zsh", setupHome, npm = {} } = options
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "ouro-bot-package-test-"))
   const home = path.join(root, "home")
   const binDir = path.join(root, "bin")
   fs.mkdirSync(home, { recursive: true })
   fs.mkdirSync(binDir, { recursive: true })
-  writeFakeNpm(binDir, version)
+  writeFakeNpm(binDir, version, npm)
   setupHome?.(home)
 
   const result = spawnSync(process.execPath, [wrapperPath, ...args], {
@@ -241,6 +250,95 @@ describe("ouro.bot package bootstrap", () => {
     const result = runWrapper(["--version"], { shell: "/bin/tcsh" })
     try {
       expect(result.stderr).toContain("restart your shell")
+    } finally {
+      result.cleanup()
+    }
+  })
+
+  const notListed = `npm error code ETARGET\nnpm error notarget No matching version found for @ouro.bot/cli@${wrapperPackageVersion}.\n`
+  const tarballMissing = `npm error code E404\nnpm error 404 Not Found - GET https://registry.npmjs.org/@ouro.bot/cli/-/cli-${wrapperPackageVersion}.tgz\n`
+  const older = "0.1.0-alpha.7"
+
+  it.each([
+    ["the version isn't listed, on a first install", notListed, null],
+    ["its tarball is a 404, on a first install", tarballMissing, null],
+    ["the version isn't listed, on an update", notListed, "0.0.1"],
+    ["an earlier install left half a folder", notListed, "partial"],
+    ["the version it falls back to is already installed", notListed, older],
+  ])("installs the newest version before its own when %s", (_name, failure, installed) => {
+    const result = runWrapper(["--version"], {
+      npm: { failure, older },
+      setupHome: (home) => { 
+        if (installed === "partial") fs.mkdirSync(path.join(home, ".ouro-cli", "versions", older, "node_modules"), { recursive: true })
+        else if (installed) writeInstalledRuntime(home, installed)
+      },
+    })
+    try {
+      const ouroHome = path.join(result.home, ".ouro-cli")
+      expect(result.status, result.stderr).toBe(0)
+      expect(result.stdout).toBe(`${older}\n`)
+      expect(result.stderr).toContain(`npm isn't serving ${wrapperPackageVersion} yet`)
+      expect(path.basename(fs.readlinkSync(path.join(ouroHome, "CurrentVersion")))).toBe(older)
+      expect(JSON.parse(fs.readFileSync(path.join(ouroHome, "version-intent.json"), "utf8")).targetVersion).toBe(older)
+      expect(fs.readdirSync(path.join(ouroHome, "versions"))).not.toContain(wrapperPackageVersion)
+      expect(fs.readdirSync(path.join(ouroHome, "staging"))).toEqual([])
+    } finally {
+      result.cleanup()
+    }
+  })
+
+  it.each([
+    ["npm error code ENOTFOUND\nnpm error syscall getaddrinfo\nnpm error network request to https://registry.npmjs.org failed\n", "network request to https://registry.npmjs.org failed"],
+    ["npm error code E404\nnpm error 404 Not Found - GET https://registry.npmjs.org/@ouro.bot%2fcli - Not found\n", "404 Not Found - GET https://registry.npmjs.org/@ouro.bot%2fcli - Not found"],
+    ["sh: npm: command not found\n", "sh: npm: command not found"],
+    ["npm warn deprecated something\n", "Command failed: npm install"],
+  ])("stops with one plain line and keeps the installed version when npm fails: %j", (failure, reason) => {
+    const result = runWrapper(["--version"], {
+      npm: { failure },
+      setupHome: (home) => writeInstalledRuntime(home, "0.0.1"),
+    })
+    try {
+      const ouroHome = path.join(result.home, ".ouro-cli")
+      expect(result.status).toBe(1)
+      const lines = result.stderr.trimEnd().split("\n")
+      expect(lines).toHaveLength(2)
+      expect(lines[1]).toContain(`could not install ouro ${wrapperPackageVersion}: ${reason}`)
+      expect(lines[1]).toMatch(/\. ouro 0\.0\.1 is still installed\. To try again, run: npx ouro\.bot@latest$/)
+      expect(fs.readdirSync(path.join(ouroHome, "versions"))).toEqual(["0.0.1"])
+      const kept = spawnSync(process.execPath, [path.join(ouroHome, "bin", "ouro-launcher.js"), "--version"], { env: { ...process.env, HOME: result.home }, encoding: "utf8" })
+      expect(kept.stdout).toBe("0.0.1\n")
+    } finally {
+      result.cleanup()
+    }
+  })
+
+  it("keeps an installed version newer than the one npm falls back to", () => {
+    const newer = "0.1.0-alpha.10"
+    const result = runWrapper(["--version"], {
+      npm: { failure: notListed, older },
+      setupHome: (home) => writeInstalledRuntime(home, newer),
+    })
+    try {
+      expect(result.status, result.stderr).toBe(0)
+      expect(result.stdout).toBe(`${newer}\n`)
+      expect(result.stderr).toContain(`keeping ouro ${newer}, which is newer than ${older}`)
+      expect(JSON.parse(fs.readFileSync(path.join(result.home, ".ouro-cli", "version-intent.json"), "utf8")).targetVersion).toBe(newer)
+    } finally {
+      result.cleanup()
+    }
+  })
+
+  it("doesn't claim a version is still installed when its folder is gone", () => {
+    const result = runWrapper(["--version"], {
+      npm: { failure: "npm error code ENOSPC\n" },
+      setupHome: (home) => {
+        writeInstalledRuntime(home, "0.0.1")
+        fs.rmSync(path.join(home, ".ouro-cli", "versions", "0.0.1"), { recursive: true })
+      },
+    })
+    try {
+      expect(result.status).toBe(1)
+      expect(result.stderr).not.toContain("still installed")
     } finally {
       result.cleanup()
     }
