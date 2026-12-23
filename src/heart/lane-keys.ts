@@ -16,15 +16,32 @@ function isRecord(value: unknown): value is JsonRecord {
 }
 
 /** Whether agent.json names a lane the ouro-v2 way. */
-export function hasV2LaneKeys(parsed: JsonRecord): boolean {
+function hasV2LaneKeys(parsed: JsonRecord): boolean {
   return LANE_KEYS.some(({ v2 }) => isRecord(parsed[v2]))
 }
 
-/** agent.json as v1 code reads it: each lane under v1's name, taken from ouro-v2's name when the file has that. */
+/** Whether agent.json has a provider lane under either name. */
+export function hasLanes(parsed: JsonRecord): boolean {
+  return LANE_KEYS.some(({ v1, v2 }) => isRecord(parsed[v1]) || isRecord(parsed[v2]))
+}
+
+/** Senses as v1 reads them: ouro-v2 also takes `"teams": true`, and counts an entry without `enabled` as off. */
+function withV1Senses(senses: JsonRecord): JsonRecord {
+  return Object.fromEntries(Object.entries(senses).map(([name, sense]) => {
+    if (typeof sense === "boolean") return [name, { enabled: sense }]
+    return [name, isRecord(sense) ? { enabled: false, ...sense } : sense]
+  }))
+}
+
+/** agent.json as v1 code reads it: each lane under v1's name, taken from ouro-v2's name when the file has that, and
+ * an ouro-v2 file's senses in v1's shape. */
 export function withV1LaneKeys(parsed: JsonRecord): JsonRecord {
   const read = { ...parsed }
   for (const { v1, v2 } of LANE_KEYS) {
     if (isRecord(parsed[v2])) read[v1] = parsed[v2]
+  }
+  if ((hasV2LaneKeys(parsed) || isRecord(parsed.providerFallback)) && isRecord(parsed.senses)) {
+    read.senses = withV1Senses(parsed.senses)
   }
   return read
 }
@@ -37,12 +54,13 @@ function persistedSenses(senses: unknown): unknown {
 }
 
 /** Write a config read through `withV1LaneKeys`, changing each lane under every name the file already had for it.
+ * A lane the file lacked takes the naming its other lane uses.
  * `senses` stays as it is on disk: the reader drops senses and settings only ouro-v2 knows, such as `senses.imessage`. */
 export function writeAgentConfigFile(configPath: string, config: object): void {
   const onDisk = JSON.parse(fs.readFileSync(configPath, "utf-8")) as JsonRecord
   const next: JsonRecord = { ...config, senses: persistedSenses(onDisk.senses) }
   for (const { v1, v2 } of LANE_KEYS) {
-    if (!isRecord(onDisk[v2])) continue
+    if (!isRecord(onDisk[v2]) && !(hasV2LaneKeys(onDisk) && !(v1 in onDisk))) continue
     const changed = JSON.stringify(next[v1]) !== JSON.stringify(onDisk[v2])
     next[v2] = next[v1]
     if (!(v1 in onDisk)) delete next[v1]

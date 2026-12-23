@@ -4149,9 +4149,10 @@ function enableAgentSense(agent: string, sense: "bluebubbles" | "teams" | "mail"
 function declareBlueBubblesHost(agent: string, hostUsername: string, deps: OuroCliDeps): void {
   // readAgentConfigForAgent has already validated senses (an object when present).
   const { configPath } = readAgentConfigForAgent(agent, deps.bundlesRoot)
-  const raw = JSON.parse(fs.readFileSync(configPath, "utf-8")) as { senses?: Record<string, Record<string, unknown> | undefined> }
+  const raw = JSON.parse(fs.readFileSync(configPath, "utf-8")) as { senses?: Record<string, Record<string, unknown> | boolean | undefined> }
   const senses = raw.senses ?? {}
-  raw.senses = { ...senses, bluebubbles: { ...(senses.bluebubbles ?? { enabled: false }), hostUsername } }
+  const current = typeof senses.bluebubbles === "object" ? senses.bluebubbles : { enabled: senses.bluebubbles ?? false }
+  raw.senses = { ...senses, bluebubbles: { ...current, hostUsername } }
   fs.writeFileSync(configPath, `${JSON.stringify(raw, null, 2)}\n`, "utf-8")
 }
 
@@ -6421,8 +6422,8 @@ function writeAgentProviderBinding(input: {
   model: string
   deps: OuroCliDeps
 }): void {
-  const { configPath, config } = readAgentConfigForAgent(input.agent, input.deps.bundlesRoot)
   const facingKey = providerFacingKeyForLane(input.lane)
+  const { configPath, config } = readAgentConfigForAgent(input.agent, input.deps.bundlesRoot, facingKey)
   const nextConfig: AgentConfig = {
     ...config,
     [facingKey]: {
@@ -6445,6 +6446,9 @@ async function appendBundleSyncSummary(message: string, agent: string, deps: Our
   return syncSummary ? [message, syncSummary].join("\n") : message
 }
 
+/** The providers this CLI and ouro-v2 share (provider_settings in engine/crates/ouro-daemon/src/providers.rs). */
+const V2_PROVIDERS: AgentProvider[] = ["anthropic", "openai-codex", "github-copilot", "minimax"]
+
 async function executeProviderUse(
   command: Extract<ResolvedOuroCliCommand, { kind: "provider.use" }>,
   deps: OuroCliDeps,
@@ -6455,6 +6459,9 @@ async function executeProviderUse(
     progress?.end()
     if (options.writeStdout !== false) deps.writeStdout(message)
     return message
+  }
+  if (!V2_PROVIDERS.includes(command.provider) && runsOnV2(command.agent, deps)) {
+    return writeMessage(`${command.agent} runs on ouro-v2, which has no ${command.provider} provider. Pick one of: ${V2_PROVIDERS.join(", ")}. Nothing was changed.`)
   }
   const mismatch = getProviderModelMismatchMessage(command.provider, command.model)
   if (mismatch) {

@@ -84,6 +84,8 @@ function readJsonRecord(filePath: string, label: string): Record<string, unknown
 export function readAgentConfigForAgent(
   agentName: string,
   bundlesRoot = getAgentBundlesRoot(),
+  /** The lane the caller is about to replace, which may be missing or name a provider this CLI doesn't know. */
+  replacing?: "humanFacing" | "agentFacing",
 ): { configPath: string; config: AgentConfig & { senses: AgentSensesConfig } } {
   const agentRoot = path.join(bundlesRoot, `${agentName}.ouro`)
   const configPath = path.join(agentRoot, "agent.json")
@@ -101,11 +103,12 @@ export function readAgentConfigForAgent(
   // Validate v2 required facing fields
   const humanFacing = parsed.humanFacing as Record<string, unknown> | undefined
   const agentFacing = parsed.agentFacing as Record<string, unknown> | undefined
-  if (!humanFacing || typeof humanFacing !== "object") {
+  if (replacing !== "humanFacing" && (!humanFacing || typeof humanFacing !== "object")) {
     throw new Error(`agent.json at ${configPath} has unsupported provider '${String(parsed.provider)}'`)
   }
-  const provider = humanFacing.provider
+  const provider = humanFacing?.provider
   if (
+    replacing !== "humanFacing" &&
     provider !== "azure" &&
     provider !== "anthropic" &&
     provider !== "minimax" &&
@@ -116,7 +119,7 @@ export function readAgentConfigForAgent(
   ) {
     throw new Error(`agent.json at ${configPath} has unsupported provider '${String(provider)}'`)
   }
-  if (!agentFacing || typeof agentFacing !== "object") {
+  if (replacing !== "agentFacing" && (!agentFacing || typeof agentFacing !== "object")) {
     throw new Error(`agent.json at ${configPath} has unsupported provider '${String(parsed.provider)}'`)
   }
 

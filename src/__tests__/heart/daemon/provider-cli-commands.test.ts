@@ -8836,6 +8836,46 @@ describe("provider CLI command execution", () => {
     })
 
     it.each([
+      ["inner", { outward: lane }, { outward: lane, inner: { provider: "minimax", model: "MiniMax-M2.5" } }],
+      ["outward", { inner: lane }, { outward: { provider: "minimax", model: "MiniMax-M2.5" }, inner: lane }],
+      ["outward", { outward: { provider: "openai", model: "m" }, inner: lane }, { outward: { provider: "minimax", model: "MiniMax-M2.5" }, inner: lane }],
+      ["outward", { agentFacing: lane }, { humanFacing: { provider: "minimax", model: "MiniMax-M2.5" }, agentFacing: lane }],
+    ])("`ouro use` sets %s when agent.json has %o", async (target, before, after) => {
+      const { bundlesRoot, homeDir } = v2Agent(true)
+      writeJson(path.join(agentRoot(bundlesRoot, "Slugger"), "agent.json"), { version: 2, ...before })
+
+      await runOuroCli(["use", "--agent", "Slugger", "--lane", target, "--provider", "minimax", "--model", "MiniMax-M2.5", "--force"], makeCliDeps(homeDir, bundlesRoot))
+
+      expect(readAgentConfig(bundlesRoot, "Slugger")).toEqual({ version: 2, ...after })
+    })
+
+    it("`ouro use` refuses a provider ouro-v2 doesn't have", async () => {
+      const { bundlesRoot, homeDir } = v2Agent(true)
+      const before = readAgentConfig(bundlesRoot, "Slugger")
+
+      const result = await runOuroCli(["use", "--agent", "Slugger", "--lane", "outward", "--provider", "azure", "--model", "gpt-5", "--force"], makeCliDeps(homeDir, bundlesRoot))
+
+      expect(result).toContain("Slugger runs on ouro-v2, which has no azure provider. Pick one of: anthropic,")
+      expect(readAgentConfig(bundlesRoot, "Slugger")).toEqual(before)
+    })
+
+    it("keeps BlueBubbles on when agent.json says it with a plain true", async () => {
+      const { bundlesRoot, homeDir } = v2Agent(true)
+      writeMachineIdentity(homeDir, "machine_v2")
+      writeJson(path.join(agentRoot(bundlesRoot, "Slugger"), "agent.json"), { version: 2, outward: lane, inner: lane, senses: { bluebubbles: true } })
+      const answers = ["http://127.0.0.1:1234", "", "", "", "", "clawdbot"]
+      const deps = makeCliDeps(homeDir, bundlesRoot, {
+        promptInput: async () => answers.shift() ?? "",
+        promptSecret: async () => "secret",
+        setupBlueBubblesHost: async () => { throw new Error("host setup stopped") },
+      })
+
+      await expect(runOuroCli(["connect", "bluebubbles", "--agent", "Slugger"], deps)).rejects.toThrow("host setup stopped")
+
+      expect(readAgentConfig(bundlesRoot, "Slugger").senses).toEqual({ bluebubbles: { enabled: true, hostUsername: "clawdbot" } })
+    })
+
+    it.each([
       ["perplexity", []],
       ["bluebubbles", ["http://127.0.0.1:1234", "", "", "", "", "clawdbot"]],
     ])("connects %s without restarting the v1 daemon other agents use", async (target, answers) => {
