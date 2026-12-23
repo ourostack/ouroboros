@@ -17,10 +17,13 @@ use ouro_sense_sdk::{
 };
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Duration;
+use turn_watchdog::step;
+
+#[path = "common/turn_watchdog.rs"]
+mod turn_watchdog;
 
 const WAIT: Duration = Duration::from_secs(20);
 /// A prompt containing this makes the model wait inside its turn until the test lets it go.
@@ -552,10 +555,10 @@ impl World {
 impl Drop for World {
     fn drop(&mut self) {
         if let Some(plugin) = self.plugin.take() {
-            eprintln!("shutting down the plugin");
+            step("shutting down the plugin");
             plugin.shutdown();
         }
-        eprintln!("shutting down the control server");
+        step("shutting down the control server");
         self.server.shutdown();
     }
 }
@@ -934,166 +937,52 @@ fn a_message_the_running_turn_never_said_follows_it_once_as_written() {
     assert_eq!(world.model.requests.lock().unwrap().len(), asked);
 }
 
-fn wait_for_exit(
-    child: &mut Child,
-    limit: Duration,
-    shorten_after: Option<&Path>,
-) -> std::io::Result<Option<ExitStatus>> {
-    let mut deadline = Instant::now() + limit;
-    loop {
-        let status = child.try_wait()?;
-        if status.is_some() || Instant::now() >= deadline {
-            return Ok(status);
-        }
-        // Exercise the timeout only once the synthetic turn is held, even on a slow runner.
-        if let Some(marker) = shorten_after
-            && marker.try_exists()?
-        {
-            deadline = deadline.min(Instant::now() + Duration::from_millis(100));
-        }
-        std::thread::sleep(Duration::from_millis(10));
-    }
-}
-
-fn stop_and_reap(child: &mut Child) -> String {
-    let kill = child.kill();
-    match wait_for_exit(child, Duration::from_secs(5), None) {
-        Ok(Some(status)) => format!("reaped {} ({status})", child.id()),
-        result => format!(
-            "could not reap {}: kill={kill:?}, wait={result:?}",
-            child.id()
-        ),
-    }
-}
-
-#[cfg(target_os = "macos")]
-fn sample_running_turn(pid: u32, dir: &Path) -> String {
-    let path = dir.join("sample.txt");
-    let mut sample = match Command::new("/usr/bin/sample")
-        .arg(pid.to_string())
-        .args(["1", "-file"])
-        .arg(&path)
-        .spawn()
-    {
-        Ok(sample) => sample,
-        Err(error) => return format!("could not start sample: {error}"),
-    };
-    match wait_for_exit(&mut sample, Duration::from_secs(5), None) {
-        Ok(Some(status)) if status.success() => std::fs::read_to_string(path)
-            .unwrap_or_else(|error| format!("could not read sample: {error}")),
-        Ok(Some(status)) => format!("sample failed: {status}"),
-        result => format!(
-            "sample did not finish: {result:?}; {}",
-            stop_and_reap(&mut sample)
-        ),
-    }
-}
-
-// The model's waits do not cover daemon calls or shutdown. Keep the deadline outside the
-// process that can get stuck, and keep its bundle here so a killed child leaves nothing behind.
-fn run_running_turn(stall: bool) -> Result<(), String> {
-    let dir = tempfile::tempdir().unwrap();
-    let log = dir.path().join("steps");
-    let held = dir.path().join("running-turn-held");
-    if stall {
-        write_file(dir.path(), "stall-running-turn", "");
-    }
-    let mut child = Command::new(std::env::current_exe().unwrap())
-        .args([
-            "--ignored",
-            "--exact",
-            "proactive_send::running_turn_process",
-            "--nocapture",
-        ])
-        .current_dir(dir.path())
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(std::fs::File::create(&log).unwrap())
-        .spawn()
-        .unwrap();
-    let started = Instant::now();
-    let outcome = match wait_for_exit(&mut child, WAIT * 3, stall.then_some(held.as_path())) {
-        Ok(Some(status)) if status.success() => {
-            // libtest also succeeds if the exact filter matched no test.
-            if std::fs::read_to_string(&log)
-                .unwrap()
-                .contains("running turn finished")
-            {
-                return Ok(());
-            }
-            "running turn did not finish".to_string()
-        }
-        Ok(Some(status)) => format!("running turn failed: {status}"),
-        Ok(None) => {
-            let elapsed = started.elapsed();
-            #[cfg(target_os = "macos")]
-            let sample = sample_running_turn(child.id(), dir.path());
-            #[cfg(not(target_os = "macos"))]
-            let sample = "";
-            format!(
-                "running turn timed out after {elapsed:?}; {}\n{sample}",
-                stop_and_reap(&mut child)
-            )
-        }
-        Err(error) => format!(
-            "cannot wait for running turn: {error}; {}",
-            stop_and_reap(&mut child)
-        ),
-    };
-    Err(format!(
-        "{outcome}\n{}",
-        std::fs::read_to_string(log).unwrap()
-    ))
+fn run_running_turn(expected_stall: Option<&str>) {
+    turn_watchdog::run(
+        "proactive_send::running_turn_process",
+        "running turn",
+        expected_stall,
+    )
 }
 
 #[test]
 fn a_stalled_running_turn_fails_with_its_last_step_before_the_job_is_cancelled() {
-    let error = run_running_turn(true).unwrap_err();
-    assert!(error.contains("timed out"), "{error}");
-    assert!(error.contains("waiting for the held turn"), "{error}");
-    assert!(
-        error.lines().next().unwrap().contains("; reaped "),
-        "{error}"
-    );
-    #[cfg(target_os = "macos")]
-    assert!(error.contains("Call graph:"), "{error}");
+    run_running_turn(Some("waiting for the held turn"));
 }
 
 #[test]
 fn a_send_into_a_running_turns_conversation_reaches_that_turn_before_it_answers() {
-    run_running_turn(false).unwrap_or_else(|error| panic!("{error}"));
+    run_running_turn(None);
 }
 
 #[test]
 #[ignore = "run in its own process by the running-turn tests"]
 fn running_turn_process() {
-    eprintln!("starting the daemon and plugin");
+    step("starting the daemon and plugin");
     let world = World::in_dir(tempfile::tempdir_in(std::env::current_dir().unwrap()).unwrap());
     // The held turn sends itself an update first, so it takes one more model step after the
     // relayed send arrives.
-    eprintln!("delivering the inbound message");
+    step("delivering the inbound message");
     world.deliver_from(FAMILY_PHONE, "chat-10", &format!("{HOLD} {UPDATE} yes"));
-    eprintln!("waiting for the model to hold the turn");
+    step("waiting for the model to hold the turn");
     world.model.wait_until_held();
-    if Path::new("stall-running-turn").try_exists().unwrap() {
-        eprintln!("waiting for the held turn");
-        std::fs::File::create_new("running-turn-held").unwrap();
+    if turn_watchdog::stall_at("waiting for the held turn") {
         world.outbox.wait_for(1);
     }
 
-    eprintln!("sending to the idle chat");
+    step("sending to the idle chat");
     let idle = world.send_message("mcp-v1:worker", "chat-11", "Elsewhere: lunch at 1.");
     assert!(idle.get("session_record").is_none(), "{idle}");
     assert!(idle.get("steered_running_turn").is_none(), "{idle}");
     let link = "Sign in to npm: https://example.test/login";
-    eprintln!("sending to the running turn");
+    step("sending to the running turn");
     let relayed = world.send_message("mcp-v1:worker", "chat-10", link);
     assert!(relayed.get("session_record").is_none(), "{relayed}");
     assert_eq!(relayed["handed"], true, "{relayed}");
 
-    eprintln!("releasing the model");
+    step("releasing the model");
     world.model.release();
-    eprintln!("waiting for the turn to end");
+    step("waiting for the turn to end");
     assert!(world.daemon.sense_host().unwrap().wait_idle(WAIT));
     let sent = world.outbox.sent();
     assert_eq!(sent.len(), 3, "{sent:?}");
@@ -1101,7 +990,7 @@ fn running_turn_process() {
     assert_eq!(sent[1], ("chat-10".into(), UPDATE_TEXT.into()));
     assert_eq!(sent[2], ("chat-10".into(), link.into()));
     let guidance = "[from your session mcp-v1:worker, for this chat;";
-    eprintln!("checking the model requests");
+    step("checking the model requests");
     let requests = world.model.requests.lock().unwrap();
     let answering = requests
         .iter()
@@ -1122,7 +1011,7 @@ fn running_turn_process() {
     );
     drop(requests);
 
-    eprintln!("reading the chat histories");
+    step("reading the chat histories");
     assert_eq!(
         world.records("imessage:chat-10"),
         vec![format!("[you sent this via send_message] {link}")]
@@ -1132,7 +1021,7 @@ fn running_turn_process() {
         vec!["[you sent this via send_message] Elsewhere: lunch at 1."]
     );
     drop(world);
-    eprintln!("running turn finished");
+    step("running turn finished");
 }
 
 /// What the sender wrote: a user turn's text after the harness's `<turn_context>` block, which

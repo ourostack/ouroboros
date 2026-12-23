@@ -1,0 +1,1 @@
+If the Control API's detached-turn test stalls during setup, the turn or shutdown, it now fails after a minute and reports the last step it reached. On macOS it also requests a stack sample of that test process.
