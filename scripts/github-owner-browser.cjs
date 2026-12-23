@@ -25,6 +25,18 @@ const PASSKEY_NAME = "slugger-agent-key"
 const CREDENTIAL_ACCESS = path.join(os.homedir(), ".ouro-cli/CurrentVersion/node_modules/@ouro.bot/cli/dist/repertoire/credential-access.js")
 const loadVault = () => require(CREDENTIAL_ACCESS).getCredentialStore(VAULT_AGENT)
 
+// Deleting the temp Edge profile matters: it holds a signed-in GitHub session for a real account. A busy Edge can keep
+// a handle on a file for a moment after close (we have hit ENOTEMPTY here), so retry the delete; if it still won't go,
+// print the path so a human can clear it, rather than leaving the session on disk without a word. Never throws: cleanup
+// must not mask the caller's own error.
+function removeProfile(profile, say = (line) => process.stderr.write(`${line}\n`), rm = fs.rmSync) {
+  try {
+    rm(profile, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 })
+  } catch (error) {
+    try { say(`could not delete the sign-in profile at ${profile}; it holds a signed-in GitHub session -- delete it by hand: ${error.message}`) } catch { /* reporting must not mask the caller's error */ }
+  }
+}
+
 /** The owner's GitHub item from the vault: { username, password, passkey, item }. passkey is null before enrolment. */
 async function readOwner({ vault = loadVault } = {}) {
   const item = JSON.parse(await vault().getRawSecret(VAULT_ITEM, "password"))
@@ -118,8 +130,8 @@ async function withOwnerTab(run, { owner = readOwner, launch = edge.launchEdge, 
   try {
     return await run(await edge.openTab(browser, { credential: key, transport: "internal" }), who)
   } finally {
-    await browser.close()
-    fs.rmSync(profile, { recursive: true, force: true })
+    try { await browser.close() } catch { /* best effort */ }
+    removeProfile(profile)
   }
 }
 
@@ -182,7 +194,7 @@ async function withSharedTab(run, { sharedPasskey = loadSharedPasskey, rpId = "g
   // Clean up with each step guarded, so a close or remove failure can neither skip the profile delete (leaving a
   // GitHub session on disk) nor replace the run's own error or the settle error we mean to throw.
   try { await browser.close() } catch { /* best effort */ }
-  try { fs.rmSync(profile, { recursive: true, force: true }) } catch { /* best effort */ }
+  removeProfile(profile, say)
   if (!outcome.ok) throw outcome.error
   if (settleError) throw settleError
   return outcome.value
@@ -329,4 +341,4 @@ if (require.main === module) {
   })
 }
 
-module.exports = { approveDevice, check, drive, enrol, main, packagePublic, readOwner, storePasskey, withSharedTab, PASSKEY_NAME, READ_PAGE, VAULT_ITEM }
+module.exports = { approveDevice, check, drive, enrol, main, packagePublic, readOwner, removeProfile, storePasskey, withSharedTab, PASSKEY_NAME, READ_PAGE, VAULT_ITEM }
