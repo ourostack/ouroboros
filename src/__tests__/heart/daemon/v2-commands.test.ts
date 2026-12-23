@@ -116,10 +116,16 @@ describe("commands ouro-v2 does", () => {
     expect(deps.runV2Command.mock.calls).toEqual([["connect-messages", ["connect-messages", "--json"]]])
   })
 
-  it.each([["models", "config models"], ["run-turn", "msg"], ["friction add", "desk friction add"]])("names the v1 command that does the job of %s, and ouro has it", async (name, instead) => {
+  it.each([["models", "config models"], ["run-turn", "msg"], ["friction add", "desk friction add"], ["sessions", "session list"]])("names the v1 command that does the job of %s, and ouro has it", async (name, instead) => {
     const args = name.split(" ")
-    await expect(cli(home({ butler: "v1" })).run(...args, "--agent", "butler")).rejects.toMatchObject({ code: "needs-v2", message: expect.stringContaining(`For butler, run: ouro ${instead} --agent butler`) })
-    await expect(cli(home({ butler: "v1" })).run(...args)).rejects.toMatchObject({ code: "no-agent", message: expect.stringContaining(`run: ouro ${instead} --agent <name>`) })
+    const refusal = await cli(home({ butler: "v1" })).run(...args, "--agent", "butler").catch((error: unknown) => error)
+    expect(refusal).toMatchObject({ code: "needs-v2", message: expect.stringContaining(`For butler, run: ouro ${instead} `) })
+    await expect(cli(home({ butler: "v1" })).run(...args)).rejects.toMatchObject({ code: "no-agent", message: expect.stringMatching(new RegExp(`run: ouro ${instead} .*<name>$`)) })
+    // The line it names is one ouro takes, for that agent.
+    const line = [...(refusal as Error).message.split("run: ouro ")[1]!.matchAll(/"([^"]*)"|(\S+)/g)].map(([, quoted, bare]) => quoted ?? bare!)
+    const gated = gateCommandArgs(line)
+    expect(gated).toMatchObject({ kind: "pass" })
+    expect(JSON.stringify(parseOuroCommand((gated as { args: string[] }).args))).toContain('"butler"')
     expect(CLI_COMMANDS.map((command) => command.name)).toContain(instead)
   })
 
@@ -244,12 +250,21 @@ describe("commands ouro-v2 does", () => {
     const line = ["approvals", "decide", "--checkpoint", "c", "--digest", "d", "--deny"]
     await expect(run(...line)).rejects.toThrow("needs-why")
     await expect(run(...line, "--why", "Ari said no", "--dry-run")).rejects.toThrow(/preview.*nothing was sent/)
+    // A flag after a bare --why is the command's own: losing --deny would approve.
+    for (const why of [["--why"], ["--why", "--deny"], ["--why", " "], ["--why="], ["--why", "Ari said no", "--why"]]) {
+      await expect(run(...line.slice(0, -1), ...why)).rejects.toThrow("needs-why")
+    }
+    for (const missing of [line.slice(0, 2), line.slice(0, 4), [...line.slice(0, 2), "--digest=d"]]) {
+      await expect(run(...missing, "--why", "x")).rejects.toThrow(/nothing was decided. Fix: run `ouro approvals`/)
+    }
     await expect(run("approvals", "--checkpoint", "c")).rejects.toThrow("run `ouro approvals decide`, which takes it")
     expect(deps.runV2Command).not.toHaveBeenCalled()
     await run(...line, "--why", "Ari said no")
+    expect(deps.runV2Command.mock.calls).toEqual([["approvals decide", ["approvals", "--checkpoint", "c", "--digest", "d", "--deny", "--bundle", path.join(bundlesRoot, "slugger.ouro")]]])
+    await run("approvals", "--agent", "slugger", ...line.slice(1), "--why=Ari said no")
+    expect(deps.runV2Command.mock.calls[1]).toEqual(deps.runV2Command.mock.calls[0])
     await run(...line, "--why", "Ari said no", "--lane", "inner", "--trust", "friend", "--session=s", "--bundle", "/b")
     expect(deps.runV2Command).toHaveBeenLastCalledWith("approvals decide", ["approvals", ...line.slice(2), "--lane", "inner", "--trust", "friend", "--session=s", "--bundle", "/b"])
-    expect(deps.runV2Command).toHaveBeenCalledWith("approvals decide", ["approvals", "--checkpoint", "c", "--digest", "d", "--deny", "--bundle", path.join(bundlesRoot, "slugger.ouro")])
   })
 
   it("matches ouro-v2's own command table", () => {
@@ -268,7 +283,7 @@ describe("commands ouro-v2 does", () => {
       const own = [...flags.matchAll(/Flag::\w+\(\s*"([^"]+)"/g)].map(([, flag]) => flag)
       for (const flag of [...shared, ...own]) {
         const expected = ONLY_OURO_V2.includes(flag) ? "refuse" : "pass"
-        expect(gateCommandArgs([...name.split(" "), `--${flag}=x`, "--why", "x"].slice(0, name === "approvals decide" ? undefined : -2), false).kind, `ouro ${name} --${flag}`).toBe(expected)
+        expect(gateCommandArgs([...name.split(" "), `--${flag}=x`, ...(name === "approvals decide" ? ["--checkpoint=c", "--digest=d", "--why", "x"] : [])]).kind, `ouro ${name} --${flag}`).toBe(expected)
       }
     }
     expect(V2_COMMANDS.filter(({ name }) => parseOuroCommand([...name.split(" "), "x"]).kind === "v2.read").map(({ name }) => name)).toEqual(V2_COMMANDS.filter(({ readOnly }) => readOnly).map(({ name }) => name))

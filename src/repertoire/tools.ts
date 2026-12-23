@@ -310,14 +310,16 @@ const READ_ONLY_OURO_SHELL_COMMANDS = readOnlyOuroShellCommands()
 const DECLARED_OURO_COMMANDS = CLI_COMMANDS.map((command) => command.name)
 
 function shellTokens(command: string): string[] {
-  return command.trim().split(/\s+/).filter(Boolean)
+  // Only what separates words in a shell: \s also matches others, such as a no-break space.
+  return command.trim().split(/[ \t\n]+/).filter(Boolean)
 }
 
 /**
  * The declared command a shell line names: the longest declaration its words start with, read past flags as the
  * CLI's gate reads them (see commandWords), so `ouro a2a --agent x message` names `a2a message`. A group's
  * declaration (one with longer declarations under it) followed by any other word names no command, since that word
- * is an undeclared one under the group.
+ * is an undeclared one under the group. Null too when something before the name's last word could make the line run
+ * another command than the one read here.
  */
 function declaredOuroCommand(args: readonly string[]): string | null {
   if (args.length > 0 && OURO_INFO_FLAGS.includes(args[0]!)) return args[0]!
@@ -326,9 +328,24 @@ function declaredOuroCommand(args: readonly string[]): string | null {
     const name = words.slice(0, length).join(" ")
     if (!DECLARED_OURO_COMMANDS.includes(name)) continue
     const isGroup = DECLARED_OURO_COMMANDS.some((other) => other.startsWith(`${name} `))
-    return length < words.length && isGroup ? null : name
+    return (length < words.length && isGroup) || !onlyAgentBefore(args, length) ? null : name
   }
   return null
+}
+
+/**
+ * Whether only `--agent <plain name>` sits before the command's last word. The shell reads `--agent a\ sessions restart` as
+ * one name and then `restart`, and `backup --bundle list` backs up `./list`, so neither is the read its words spell.
+ */
+function onlyAgentBefore(args: readonly string[], length: number): boolean {
+  const plain = /^[A-Za-z0-9][\w.-]*$/
+  let taken = 0
+  for (let index = 0; taken < length; index++) {
+    const token = args[index]!
+    if (token === "--agent" ? !plain.test(args[++index]!) : token.startsWith("--agent=") ? !plain.test(token.slice(8)) : token.startsWith("-")) return false
+    if (!token.startsWith("--agent")) taken++
+  }
+  return true
 }
 
 /** Where a shell line starts another command: its start, after an operator, or inside a substitution. */
