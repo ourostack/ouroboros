@@ -235,7 +235,7 @@ import { createProviderPingProgressReporter } from "./provider-ping-progress"
 import { COPILOT_INTEGRATION_HEADERS } from "../providers/account-pool"
 import type { PingResult, ProviderPingOptions } from "../provider-ping"
 import { recordProviderLaneReadiness } from "../provider-readiness-cache"
-import { listAllBundleAgents, listBundleSyncRows, listEnabledBundleAgents, listHomeBundleAgents } from "./agent-discovery"
+import { listAllBundleAgents, listBundleSyncRows, listHomeBundleAgents } from "./agent-discovery"
 import { machineDisplayName, moveAgentHomeHere } from "./agent-home"
 import { handoffPresenceSense, joinPresenceRoster, presenceFailover, presenceStatusJson, renderPresenceStatus } from "./presence-roster"
 import { PRESENCE_FIRST_VERSION, compareVersions, leavePresence, readFailoverLeases, readLocalPresenceSettings, readPeerRecords, readPresence, readPresenceForAgent, writeLocalPresenceSettings } from "./presence"
@@ -255,7 +255,7 @@ import {
   vaultItemTemplateSecretFields,
 } from "./vault-items"
 import { buildMcpBridgeRepairGuidance, buildMcpDoctorNextSteps, formatMcpStatusCanaryResult, formatMcpStatusDoctorResult, runMcpStatusCanary, SETUP_CANARY_TIMEOUT_MS, shellArg } from "./mcp-canary"
-import { agentsOnV2OnlyMachine, findLiveV2Daemon, isV2Bundle, runsOnOuroV2, startV2Chat } from "./v2-daemon"
+import { agentsOnV2OnlyMachine, findLiveV2Daemon, isV2Bundle, listChoosableAgents, runsOnOuroV2, startV2Chat } from "./v2-daemon"
 import { activatePortableGit } from "./portable-git"
 import { productTopLevelConfigKeys } from "../product/active"
 import {
@@ -661,9 +661,14 @@ async function listCliAgents(deps: OuroCliDeps): Promise<string[]> {
     return Promise.resolve(deps.listDiscoveredAgents())
   }
   if (deps.bundlesRoot) {
-    return listEnabledBundleAgents({ bundlesRoot: deps.bundlesRoot })
+    return listChoosableAgents({ bundlesRoot: deps.bundlesRoot })
   }
   return []
+}
+
+/** Whether to ask which agent to use. A script gets the names and exit 1 instead: its stdin may never answer. */
+function canAskPerson(deps: OuroCliDeps): boolean {
+  return deps.canAskPerson?.() ?? true
 }
 
 type AgentResolutionFailureMode = "throw" | "return-message"
@@ -881,7 +886,7 @@ async function resolveMissingAgentName(
   if (discoveredAgents.length === 1) {
     return { ok: true, agent: discoveredAgents[0] }
   }
-  if (!deps.promptInput) {
+  if (!deps.promptInput || !canAskPerson(deps)) {
     return { ok: false, code: "which-agent", message: multipleAgentsFoundMessage(discoveredAgents), failureMode }
   }
 
@@ -7871,6 +7876,7 @@ export async function runOuroCli(args: string[], deps: OuroCliDeps = createDefau
   const resolvedCommand = await resolveCommandAgent(parsedCommand, deps)
   if (!resolvedCommand.ok) {
     if (resolvedCommand.failureMode === "return-message") {
+      deps.setExitCode?.(1)
       deps.writeStdout(resolvedCommand.message)
       return resolvedCommand.message
     }
@@ -7934,7 +7940,7 @@ export async function runOuroCli(args: string[], deps: OuroCliDeps = createDefau
       deps.listDiscoveredAgents ? deps.listDiscoveredAgents() : defaultListDiscoveredAgents(),
     )
     /* v8 ignore start -- the interactive home shell is exercised extensively in daemon-cli tests; V8 miscounts this orchestrator because it chains through recursive command handoffs and early chat health exits @preserve */
-    if (interactiveHumanSurfaceEnabled(deps)) {
+    if (interactiveHumanSurfaceEnabled(deps) && canAskPerson(deps)) {
       const homePrompt = renderOuroHomeScreen({
         agents: discovered,
         isTTY: true,
@@ -8060,7 +8066,7 @@ export async function runOuroCli(args: string[], deps: OuroCliDeps = createDefau
       }
       command = { kind: "chat.connect", agent: discovered[0] }
     } else {
-      if (deps.startChat && deps.promptInput) {
+      if (deps.startChat && deps.promptInput && canAskPerson(deps)) {
         const prompt = `who do you want to talk to?\n${discovered.map((a, i) => `${i + 1}. ${a}`).join("\n")}\n`
         const answer = await deps.promptInput(prompt)
         const selected = discovered.includes(answer) ? answer : discovered[parseInt(answer, 10) - 1]
@@ -8073,6 +8079,7 @@ export async function runOuroCli(args: string[], deps: OuroCliDeps = createDefau
         return ""
       }
       const message = `who do you want to talk to? ${discovered.join(", ")} (use: ouro chat <agent>)`
+      deps.setExitCode?.(1)
       deps.writeStdout(message)
       return message
     }
@@ -10056,6 +10063,7 @@ export async function runOuroCli(args: string[], deps: OuroCliDeps = createDefau
       }
       const resolvedAgent = await resolveMissingAgentName(deps, "return-message")
       if (!resolvedAgent.ok) {
+        deps.setExitCode?.(1)
         deps.writeStdout(resolvedAgent.message)
         return resolvedAgent.message
       }
@@ -10418,7 +10426,7 @@ export async function runOuroCli(args: string[], deps: OuroCliDeps = createDefau
       }
       if (discovered.length === 1) {
         agent = discovered[0]
-      } else if (deps.promptInput) {
+      } else if (deps.promptInput && canAskPerson(deps)) {
         const prompt = `who do you want to talk to?\n${discovered.map((a, i) => `${i + 1}. ${a}`).join("\n")}\n`
         const answer = await deps.promptInput(prompt)
         agent = discovered.includes(answer) ? answer : discovered[parseInt(answer, 10) - 1]
@@ -10428,6 +10436,7 @@ export async function runOuroCli(args: string[], deps: OuroCliDeps = createDefau
         }
       } else {
         const message = `who do you want to talk to? ${discovered.join(", ")} (use: ouro chat <agent>)`
+        deps.setExitCode?.(1)
         deps.writeStdout(message)
         return message
       }
