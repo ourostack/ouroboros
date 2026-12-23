@@ -73,6 +73,57 @@ pub fn is_alive(pid: u32) -> bool {
     inspect(pid).is_some_and(|p| !p.zombie)
 }
 
+/// Whether process `pid` holds a POSIX lock on `byte` of `file`; `None` when this system can't say.
+/// Asking takes no lock, but on macOS it opens and closes `file`, which drops any lock this process
+/// itself holds on it.
+#[cfg(target_os = "macos")]
+pub fn holds_lock(file: &std::path::Path, pid: u32, byte: i64) -> Option<bool> {
+    use std::os::fd::AsRawFd;
+    /// `F_GETLK` for the locks of the one process in `l_pid` (<sys/fcntl.h>). Plain `F_GETLK` names
+    /// only the first holder, which hides that another has lost its lock.
+    const F_GETLKPID: libc::c_int = 66;
+    let file = std::fs::File::open(file).ok()?;
+    let mut lock = libc::flock {
+        l_start: byte,
+        l_len: 1,
+        l_pid: i32::try_from(pid).ok()?,
+        l_type: libc::F_WRLCK,
+        l_whence: libc::SEEK_SET as libc::c_short,
+    };
+    // SAFETY: `file` is open for the whole call, and `lock` is a live `flock`, the one pointer
+    // this command reads and writes.
+    #[allow(unsafe_code)]
+    let asked = unsafe { libc::fcntl(file.as_raw_fd(), F_GETLKPID, &mut lock) };
+    (asked == 0).then_some(lock.l_type != libc::F_UNLCK)
+}
+
+#[cfg(target_os = "linux")]
+pub fn holds_lock(file: &std::path::Path, pid: u32, byte: i64) -> Option<bool> {
+    use std::os::unix::fs::MetadataExt;
+    let inode = std::fs::metadata(file).ok()?.ino();
+    let locks = std::fs::read_to_string("/proc/locks").ok()?;
+    Some(locks.lines().any(|l| locks_byte(l, inode, pid, byte)))
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+pub fn holds_lock(_: &std::path::Path, _: u32, _: i64) -> Option<bool> {
+    None
+}
+
+/// A `/proc/locks` line, as in `1: POSIX  ADVISORY  READ 4242 08:01:131 128 128`: pid, then
+/// device and inode, then first and last byte. A waiting lock's line has `->` after its number.
+#[cfg(any(target_os = "linux", test))]
+fn locks_byte(line: &str, inode: u64, pid: u32, byte: i64) -> bool {
+    let fields: Vec<&str> = line.split_whitespace().collect();
+    let [_, "POSIX", _, _, holder, place, first, last] = fields[..] else {
+        return false;
+    };
+    holder.parse() == Ok(pid)
+        && place.rsplit(':').next().and_then(|i| i.parse().ok()) == Some(inode)
+        && first.parse().is_ok_and(|first: i64| first <= byte)
+        && (last == "EOF" || last.parse().is_ok_and(|last: i64| byte <= last))
+}
+
 #[cfg(unix)]
 pub fn kill_group(pid: u32) {
     let Ok(pid) = i32::try_from(pid) else { return };
@@ -95,4 +146,24 @@ pub fn kill_group(pid: u32) {
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
         .status();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::locks_byte;
+
+    #[test]
+    fn a_proc_locks_line_counts_only_for_its_own_process_file_and_bytes() {
+        let held = "3: POSIX  ADVISORY  READ 4242 08:01:131 128 128";
+        assert!(locks_byte(held, 131, 4242, 128));
+        assert!(!locks_byte(held, 131, 4243, 128), "another process");
+        assert!(!locks_byte(held, 132, 4242, 128), "another file");
+        assert!(!locks_byte(held, 131, 4242, 127), "another byte");
+        let whole = "4: POSIX  ADVISORY  WRITE 4242 08:01:131 0 EOF";
+        assert!(locks_byte(whole, 131, 4242, 128));
+        let waiting = "3: -> POSIX  ADVISORY  READ 4242 08:01:131 128 128";
+        assert!(!locks_byte(waiting, 131, 4242, 128));
+        let flock = "5: FLOCK  ADVISORY  WRITE 4242 08:01:131 0 EOF";
+        assert!(!locks_byte(flock, 131, 4242, 128));
+    }
 }

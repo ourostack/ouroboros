@@ -8,6 +8,8 @@ mod chat_repl_streaming;
 mod cli;
 mod control_plane;
 mod daemon_chat_streaming;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod doctor_database_lock;
 mod doctor_fix;
 mod doctor_fleet;
 mod doctor_self_healing;

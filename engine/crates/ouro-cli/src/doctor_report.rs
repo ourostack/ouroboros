@@ -17,7 +17,28 @@ use serde_json::{Value, json};
 /// With `probe`, each model in each lane's chain is also called once, live, and each green
 /// sense runs its own round trip ([`probe_senses`]).
 pub(crate) fn report(daemon: &Daemon, agent: &str, live: Option<&Value>, probe: bool) -> Value {
+    let database = database_lock(daemon.bundle().root());
+    if let Some((pid, false)) = database {
+        let mut data = json!({"ok": false, "database": {"pid": pid, "locked": false}});
+        let lost = Diagnostic::new(
+            Severity::Error,
+            DATABASE_LOCK_LOST,
+            format!(
+                "the daemon (pid {pid}) has lost its lock on state/ouro.db, so the next process to open the database can crash it or lose what it writes; doctor's other checks open it, so they were skipped"
+            ),
+            RepairActor::AgentRunnable,
+            format!(
+                "run `ouro-v2 restart --bundle {}`, then doctor again; the new daemon takes the lock",
+                daemon.bundle().root().display()
+            ),
+        );
+        crate::doctor_fix::add_findings(&mut data, &[lost]);
+        return data;
+    }
     let mut data = daemon.doctor();
+    if let Some((pid, _)) = database {
+        data["database"] = json!({"pid": pid, "locked": true});
+    }
     imessage_health::extend_doctor(daemon, live, &mut data);
     crate::launchd_check::extend_doctor(agent, daemon.bundle().root(), &mut data);
     if let Some(failed) = crate::restart_cli::last_failure(daemon.bundle().root()) {
@@ -213,6 +234,19 @@ pub(crate) fn report(daemon: &Daemon, agent: &str, live: Option<&Value>, probe: 
         }
     }
     data
+}
+
+const DATABASE_LOCK_LOST: &str = "database_lock_lost";
+
+/// The running daemon's pid, and whether it holds the lock that says the database is in use: byte
+/// 128 of `-shm`, which SQLite holds as long as it has the database open (`UNIX_SHM_DMS` in
+/// sqlite3.c). Asked before anything here opens the database. `None` when no daemon runs, this
+/// process has the database open itself, or the system can't say.
+pub(crate) fn database_lock(root: &std::path::Path) -> Option<(u32, bool)> {
+    let shm = ouro_arc::bundle_db_path(root).with_extension("db-shm");
+    let (daemon, _) = crate::live_client_for(root)?;
+    let shm = ouro_arc::not_live_db(&shm).ok()?;
+    Some((daemon.pid, ouro_sandbox::holds_lock(shm, daemon.pid, 128)?))
 }
 
 /// A credential nothing stores is only a finding when a running daemon lacks it too: a daemon
@@ -1188,6 +1222,20 @@ pub(crate) fn lines(data: &Value) -> Vec<Line> {
         .filter_map(|s| s["code"].as_str())
         .collect();
     let mut out = Vec::new();
+
+    // Nothing else was checked.
+    if let Some(lost) = diagnostics.iter().find(|d| d["code"] == DATABASE_LOCK_LOST) {
+        return vec![Line::red("database", lost)];
+    }
+    if data["database"]["locked"] == true {
+        out.push(Line::green(
+            "database",
+            format!(
+                "the daemon (pid {}) holds its lock",
+                data["database"]["pid"]
+            ),
+        ));
+    }
 
     for s in data["senses"].as_array().unwrap_or(&empty) {
         let area = text(&s["sense"]);
