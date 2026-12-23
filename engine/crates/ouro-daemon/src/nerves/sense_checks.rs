@@ -79,7 +79,7 @@ pub struct SenseVerdict {
     pub says: String,
     pub problem: Option<Problem>,
     pub activity: SenseActivity,
-    /// The machine of another copy that has it, when it isn't connected here. Nothing here is to
+    /// The machine of another copy that had it last, when it isn't on here. Nothing here is to
     /// be asked, repaired or started: two copies could then answer the same person.
     pub runs_on: Option<String>,
 }
@@ -140,16 +140,18 @@ pub fn check_senses(daemon: &Daemon, live: Option<&Value>) -> Vec<SenseVerdict> 
     )
 }
 
-/// The live copy on another machine that has sense `id` connected, by its machine's name.
-fn copy_with(copies: &Value, id: &str) -> Option<String> {
+/// The copy on another machine whose latest note has sense `id` connected, by its machine's name,
+/// and whether it has been heard from lately. One that said it stopped has nothing.
+fn copy_with(copies: &Value, id: &str) -> Option<(String, bool)> {
     let has = |c: &&Value| {
         let senses = c["senses"].as_array();
         c["here"] == false
-            && c["alive"] == true
+            && c["stopped"] != true
             && senses.is_some_and(|all| all.iter().any(|s| s == id))
     };
-    let name = &copies.as_array()?.iter().find(has)?["name"];
-    name.as_str().map(str::to_string)
+    let having = copies.as_array()?.iter().filter(has);
+    let found = having.max_by_key(|c| c["alive"] == true)?;
+    Some((found["name"].as_str()?.into(), found["alive"] == true))
 }
 
 /// [`check_senses`] on its parts. `copies` reads the agent's copies, when a sense isn't here.
@@ -172,18 +174,31 @@ pub fn check(
         .map(|(id, _)| {
             let activity = read_activity(db, id, now_ms);
             let found = verdict(id, live, &restart, activity, now_ms, redactor);
-            let off = |p: &Problem| p.code == codes::SENSE_DISCONNECTED;
-            match found.problem.as_ref().filter(|p| off(p)) {
-                Some(_) => match copy_with(&copies, id) {
-                    Some(machine) => SenseVerdict {
-                        says: format!("runs on {machine}, not here"),
-                        problem: None,
-                        runs_on: Some(machine),
-                        ..found
-                    },
-                    None => found,
-                },
+            let off_here = live.is_some_and(|live| live["paused"] != true)
+                && found.problem.as_ref().is_some_and(|p| {
+                    matches!(p.code, codes::SENSE_DISCONNECTED | codes::SENSE_PAUSED)
+                });
+            match off_here.then(|| copy_with(&copies, id)).flatten() {
                 None => found,
+                Some((machine, true)) => SenseVerdict {
+                    says: format!("runs on {machine}, not here"),
+                    problem: None,
+                    runs_on: Some(machine),
+                    ..found
+                },
+                // Not heard from is not gone: this machine may be the one that is cut off.
+                Some((machine, false)) => SenseVerdict {
+                    says: format!("ran on {machine}, which hasn't been heard from lately"),
+                    problem: Some(Problem {
+                        code: codes::SENSE_DISCONNECTED,
+                        fix: format!(
+                            "check that {machine} is up and both machines are online; start sense-{id} here only if it is gone from there, or two copies could answer the same person"
+                        ),
+                        actor: RepairActor::AgentRunnable,
+                    }),
+                    runs_on: Some(machine),
+                    ..found
+                },
             }
         })
         .collect()
@@ -845,7 +860,7 @@ mod tests {
         let run = |live: Option<&Value>, here: bool, alive: bool, senses: Value| {
             let copies = json!([
                 {"name": "old-mac", "here": true, "alive": true, "senses": []},
-                {"name": "new-mac", "here": here, "alive": alive, "senses": senses},
+                {"name": "new-mac", "here": here, "alive": alive, "stopped": !alive, "senses": senses},
             ]);
             check(&b, live, &db, NOW, &SecretRedactor::new(), &|| {
                 copies.clone()
@@ -866,6 +881,27 @@ mod tests {
             assert_eq!(nobody.problem.unwrap().code, codes::SENSE_DISCONNECTED);
             assert_eq!(nobody.runs_on, None);
         }
+        // Turned off by pausing it here is off here too; pausing the whole agent is something else.
+        let held = json!([{"id": "imessage", "connected": true, "paused": true}]);
+        let one = run(
+            Some(&live(held.clone(), false)),
+            false,
+            true,
+            json!(["imessage"]),
+        );
+        assert!(one.ok());
+        let all = run(Some(&live(held, true)), false, true, json!(["imessage"]));
+        assert_eq!(all.problem.unwrap().code, codes::SENSE_PAUSED);
+
+        // Unheard of, it is red, and still not this machine's to start.
+        let copies = json!([{"name": "new-mac", "here": false, "alive": false, "stopped": false,
+                             "senses": ["imessage"]}]);
+        let unheard = check(&b, Some(&off), &db, NOW, &SecretRedactor::new(), &|| {
+            copies.clone()
+        });
+        assert!(!unheard[0].ok());
+        assert_eq!(unheard[0].runs_on.as_deref(), Some("new-mac"));
+
         // Connected here, or with no daemon here, it is judged as before.
         let on = live(json!([connected("imessage")]), false);
         assert_eq!(

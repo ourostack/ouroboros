@@ -1222,7 +1222,7 @@ fn run_self_healing(
     let thresholds = SelfHealingThresholds::default();
     let senses = check_senses(daemon, live.map(|status| &status["senses"]));
     // Its `/health` is on the other machine, so no answer here says nothing.
-    let moved = |s: &SenseVerdict| s.sense == "imessage" && s.runs_on.is_some();
+    let moved = |s: &SenseVerdict| s.sense == "imessage" && s.ok() && s.runs_on.is_some();
     if senses.iter().any(moved) {
         (imessage, imessage_diagnostics) = (SenseCheck::Off, Vec::new());
     }

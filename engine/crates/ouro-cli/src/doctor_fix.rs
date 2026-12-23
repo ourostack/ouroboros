@@ -740,8 +740,7 @@ fn repair_senses(daemon: &Daemon) -> Vec<Value> {
 /// One that has dropped off the daemon has its launchd job restarted (`restart`) and is given
 /// time to reconnect (`back`); each connected one is asked to put right its own wiring (`ask`,
 /// `sense.repair`: a BlueBubbles webhook for iMessage). One that runs on another machine is left
-/// alone. One receipt per sense that said or did
-/// something.
+/// alone. One receipt per sense that said or did something.
 fn repairs(
     verdicts: &[ouro_daemon::nerves::sense_checks::SenseVerdict],
     ask: impl Fn(&str) -> Result<Value, String>,
@@ -1035,7 +1034,7 @@ mod tests {
         };
         let moved = SenseVerdict {
             runs_on: Some("new-mac".into()),
-            ..v("moved", None)
+            ..v("moved", Some(codes::SENSE_DISCONNECTED))
         };
         let verdicts = [
             v("imessage", None),

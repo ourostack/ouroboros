@@ -121,6 +121,22 @@ fn tell_with_no_daemon_to_hear_it_records_nothing() {
     assert!(!h.join(".ouro-cli/doctor-told.json").exists());
 }
 
+/// The second look reads an agent as the first did, so a bundle that can't open stays red.
+#[test]
+fn a_bundle_that_cannot_open_is_told_by_the_scheduled_fix() {
+    let home = tempfile::tempdir().unwrap();
+    let h = home.path();
+    write(&h.join("AgentBundles/here.ouro/agent.json"), "not JSON");
+    write(
+        &h.join(".ouro-cli/fleet.json"),
+        r#"{"agents": [{"agent": "here"}]}"#,
+    );
+    let (_, text) = doctor(h, &["--all", "--fix", "--tell", "here", "--json"]);
+    let v: Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(v["data"]["told"]["new_red"], 1, "{text}");
+    assert_eq!(v["data"]["told"]["error"], "here's daemon isn't running");
+}
+
 /// An ssh or launchd run's `PATH` lacks the folder Node is in, which `ouro` needs to start.
 #[cfg(unix)]
 #[test]

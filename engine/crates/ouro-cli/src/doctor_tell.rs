@@ -47,8 +47,8 @@ fn unread(key: &str, results: &[(Member, Vec<Line>)]) -> bool {
 pub(crate) fn news<'a>(
     results: &'a [(Member, Vec<Line>)],
     told: &BTreeMap<String, String>,
-) -> (Vec<(String, &'a str, &'a Line)>, Vec<String>) {
-    let red: Vec<(String, &str, &Line)> = results
+) -> (Vec<(String, &'a Member, &'a Line)>, Vec<String>) {
+    let red: Vec<(String, &Member, &Line)> = results
         .iter()
         .flat_map(|(m, lines)| {
             lines
@@ -57,11 +57,11 @@ pub(crate) fn news<'a>(
                     !l.ok
                         && (m.ssh.is_none() || peers::concerns_a_peer(&l.area, l.actor.as_deref()))
                 })
-                .map(move |l| (key(&m.agent, l), m.agent.as_str(), l))
+                .map(move |l| (key(&m.agent, l), m, l))
         })
         .collect();
     // One problem can have a line per lane; it is told once.
-    let mut fresh: Vec<(String, &str, &Line)> = Vec::new();
+    let mut fresh: Vec<(String, &Member, &Line)> = Vec::new();
     for line in &red {
         if !told.contains_key(&line.0) && !fresh.iter().any(|(k, _, _)| *k == line.0) {
             fresh.push(line.clone());
@@ -80,7 +80,7 @@ type Read = Vec<(Member, Vec<Line>)>;
 
 /// The message the agent gets: each newly red line with its fix, then what cleared.
 pub(crate) fn message(
-    fresh: &[(String, &str, &Line)],
+    fresh: &[(String, &Member, &Line)],
     cleared: &[String],
     told: &BTreeMap<String, String>,
     restart: Option<(u64, Vec<String>)>,
@@ -98,13 +98,13 @@ pub(crate) fn message(
             "Doctor: {} line(s) turned red. Each is sent once; you'll hear when it clears.",
             fresh.len()
         ));
-        for (_, agent, l) in fresh {
+        for (_, m, l) in fresh {
             let fix = match (&l.fix, &l.actor) {
                 (Some(f), Some(a)) => format!(" Fix ({a}): {f}"),
                 (Some(f), None) => format!(" Fix: {f}"),
                 _ => String::new(),
             };
-            out.push(format!("- {agent} {}: {}.{fix}", l.area, l.says));
+            out.push(format!("- {} {}: {}.{fix}", m.agent, l.area, l.says));
         }
     }
     if !cleared.is_empty() {
@@ -135,40 +135,37 @@ pub(crate) fn tell(
         .ok()
         .and_then(|t| serde_json::from_str(&t).ok())
         .unwrap_or_default();
-    let was_red: Vec<(String, String)> = news(results, &told)
+    let was_red: Vec<(Member, String)> = news(results, &told)
         .0
         .into_iter()
-        .map(|(key, agent, _)| (key, agent.to_string()))
+        .map(|(_, m, l)| (m.clone(), l.area.clone()))
         .collect();
-    let doubted: Vec<Member> = results
-        .iter()
-        .map(|(m, _)| m)
-        .filter(|m| was_red.iter().any(|(_, agent)| *agent == m.agent))
-        .cloned()
-        .collect();
+    let mut doubted: Vec<Member> = was_red.iter().map(|(m, _)| m.clone()).collect();
+    doubted.dedup();
     if !doubted.is_empty() {
         for (m, lines) in again(&doubted) {
-            if let Some(read) = results.iter_mut().find(|(r, _)| r.agent == m.agent) {
+            if let Some(read) = results.iter_mut().find(|(r, _)| *r == m) {
                 read.1 = lines;
             }
         }
     }
     let results = &*results;
     let (mut fresh, cleared) = news(results, &told);
-    fresh.retain(|(key, _, _)| was_red.iter().any(|(k, _)| k == key));
+    // Red both times, though a fault may word itself anew. A look that got no report (`doctor`)
+    // can't tell which of its lines the other saw.
+    fresh.retain(|(_, m, l)| {
+        let mut seen = was_red.iter().filter(|(was, _)| was == *m);
+        seen.any(|(_, area)| *area == l.area || area == "doctor" || l.area == "doctor")
+    });
     let last_run = std::fs::metadata(&path).and_then(|m| m.modified()).ok();
     let restarted = booted_ms.filter(|&at| last_run.is_some_and(|last| at > ms(last)));
-    let here = |agent: &str| {
-        let mut all = results.iter();
-        all.any(|(m, _)| m.agent == agent && m.ssh.is_none())
-    };
     // One elsewhere that can't be reached may be waiting for this Mac's network.
     let (starting, fresh): (Vec<_>, Vec<_>) = fresh
         .into_iter()
-        .partition(|(_, agent, l)| restarted.is_some() && (here(agent) || l.area == "doctor"));
+        .partition(|(_, m, l)| restarted.is_some() && (m.ssh.is_none() || l.area == "doctor"));
     let starting: Vec<String> = starting
         .iter()
-        .map(|(_, agent, l)| format!("{agent} {}", l.area))
+        .map(|(_, m, l)| format!("{} {}", m.agent, l.area))
         .collect();
     let record = |told: &BTreeMap<String, String>| {
         std::fs::create_dir_all(path.parent().unwrap_or(home))
@@ -208,8 +205,8 @@ pub(crate) fn tell(
     for k in &cleared {
         next.remove(k);
     }
-    for (k, agent, l) in &fresh {
-        next.insert(k.clone(), format!("{agent} {}: {}", l.area, l.says));
+    for (k, m, l) in &fresh {
+        next.insert(k.clone(), format!("{} {}: {}", m.agent, l.area, l.says));
     }
     json!({"agent": target, "sent": true, "new_red": fresh.len(), "cleared": cleared.len(),
         "starting": waiting, "recorded": record(&next)})
@@ -609,7 +606,7 @@ mod tests {
             then: &[(Member, Vec<Line>)],
         ) -> Value {
             let again = |doubted: &[Member]| {
-                let asked = |m: &Member| doubted.iter().any(|d| d.agent == m.agent);
+                let asked = |m: &Member| doubted.contains(m);
                 then.iter().filter(|(m, _)| asked(m)).cloned().collect()
             };
             let send = |text: &str| {
@@ -661,6 +658,35 @@ mod tests {
             "{}",
             sent[0]
         );
+    }
+
+    #[test]
+    fn a_red_that_words_itself_anew_or_that_only_one_look_could_read_is_still_sent() {
+        let of = |area: &str, says: &str| vec![(member("slugger"), vec![line(area, false, says)])];
+        for (first, second) in [
+            (of("lanes", "timed out"), of("lanes", "connection refused")),
+            (of("doctor", "no answer in 90 s"), of("mail", "mail is off")),
+            (of("mail", "mail is off"), of("doctor", "no answer in 90 s")),
+        ] {
+            let runs = Runs {
+                home: tempfile::tempdir().unwrap(),
+                sent: Default::default(),
+            };
+            assert_eq!(runs.run(None, &first, &second)["new_red"], 1);
+            assert!(runs.sent.borrow()[0].contains(&second[0].1[0].says));
+        }
+        // Two entries of one name are two agents: each keeps its own lines.
+        let there = Member {
+            ssh: Some("box".into()),
+            ..member("slugger")
+        };
+        let mut both = of("copies", "alone here");
+        both.push((there, vec![line("a2a", false, "a2a is off")]));
+        let runs = Runs {
+            home: tempfile::tempdir().unwrap(),
+            sent: Default::default(),
+        };
+        assert_eq!(runs.run(None, &both, &both)["new_red"], 2);
     }
 
     #[test]

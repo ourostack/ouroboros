@@ -1749,6 +1749,7 @@ fn doctor_for_fleet(p: &Parsed) -> Option<std::result::Result<ExecResult, Usage>
         doctor_fleet::Mode {
             probe: has(p, "probe"),
             fix: has(p, "fix"),
+            apart: false,
         },
         flag(p, "tell"),
     );

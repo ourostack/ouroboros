@@ -134,6 +134,8 @@ fn remote_path(path: &str) -> String {
 pub(crate) struct Mode {
     pub probe: bool,
     pub fix: bool,
+    /// Read one that lives here as `--fix` does, in a process with a time limit.
+    pub apart: bool,
 }
 
 impl Mode {
@@ -273,7 +275,7 @@ fn check_member(m: &Member, home: Option<&Path>, mode: Mode) -> Vec<Line> {
     }
     let Some(host) = &m.ssh else {
         let root = m.local_root(home);
-        if mode.fix {
+        if mode.fix || mode.apart {
             let mut args = vec!["doctor".to_string(), "--bundle".into()];
             args.push(root.to_string_lossy().into_owned());
             args.push("--json".into());
@@ -286,7 +288,7 @@ fn check_member(m: &Member, home: Option<&Path>, mode: Mode) -> Vec<Line> {
                 Ok(outcome) => lines_of_outcome(m, &outcome),
                 Err(why) => vec![red(
                     "doctor",
-                    format!("doctor --fix couldn't run for {}: {why}", m.agent),
+                    format!("doctor couldn't run for {}: {why}", m.agent),
                     format!(
                         "run `ouro-v2 doctor --bundle {} --fix` and read what it prints",
                         root.display()
@@ -457,7 +459,12 @@ pub(crate) fn outcome(
     let again = |doubted: &[Member]| {
         let (services, agents): (Vec<_>, Vec<_>) =
             doubted.iter().cloned().partition(|m| m.agent == INFRA);
-        let mut read = check_all(&agents, home, Mode { fix: false, ..mode });
+        let look = Mode {
+            fix: false,
+            apart: true,
+            ..mode
+        };
+        let mut read = check_all(&agents, home, look);
         read.extend(services.into_iter().map(|m| (m, check_infra())));
         read
     };
@@ -560,7 +567,8 @@ mod tests {
                 &fleet[1],
                 Mode {
                     probe: true,
-                    fix: true
+                    fix: true,
+                    apart: false,
                 }
             ),
             "'/opt/o v2' doctor --bundle ~/'AgentBundles/ouroboros.ouro' --json --probe --fix"
