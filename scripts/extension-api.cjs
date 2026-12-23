@@ -5,6 +5,8 @@
 // While the Butler's code still lives in this repository, the list is what his code imports from core:
 //   node scripts/extension-api.cjs           checks the list and package.json against his code
 //   node scripts/extension-api.cjs --write   updates both
+//   node scripts/extension-api.cjs --prune-types   after a build: deletes the declarations no open module leads to, since
+//                                                  every install of the harness carries what the package ships
 const fs = require("node:fs")
 const path = require("node:path")
 const ts = require("typescript")
@@ -107,7 +109,32 @@ function exportsFor(contract, current) {
   return { ...own, ...Object.fromEntries(Object.keys(contract).map((id) => [`./${id}`, { types: `./dist/${id}.d.ts`, default: `./dist/${id}.js` }])) }
 }
 
+/** Deletes each `.d.ts` in dist that no open module reaches. A built module without one had none to reach (a handwritten `.d.ts`), which the packed-package check reports. */
+function pruneTypes(repoRoot) {
+  const dist = path.join(repoRoot, "dist")
+  const waiting = Object.keys(JSON.parse(fs.readFileSync(path.join(repoRoot, CONTRACT), "utf8"))).map((id) => path.join(dist, `${id}.d.ts`))
+  const reached = new Set()
+  while (waiting.length > 0) {
+    const file = waiting.pop()
+    if (reached.has(file) || !fs.existsSync(file)) continue
+    reached.add(file)
+    for (const { fileName } of ts.preProcessFile(fs.readFileSync(file, "utf8"), true, true).importedFiles) {
+      if (!fileName.startsWith(".")) continue
+      const base = path.join(path.dirname(file), fileName.replace(/\.js$/u, ""))
+      waiting.push(`${base}.d.ts`, path.join(base, "index.d.ts"))
+    }
+  }
+  const all = fs.readdirSync(dist, { recursive: true }).filter((name) => name.endsWith(".d.ts")).map((name) => path.join(dist, name))
+  for (const file of all) if (!reached.has(file)) fs.rmSync(file)
+  return { kept: reached.size, removed: all.length - reached.size }
+}
+
 function main(args, repoRoot = REPO_ROOT, write = (text) => process.stdout.write(text)) {
+  if (args.includes("--prune-types")) {
+    const { kept, removed } = pruneTypes(repoRoot)
+    write(`extension api: kept ${kept} type declarations, removed ${removed} that no open module reaches\n`)
+    return 0
+  }
   const contractPath = path.join(repoRoot, CONTRACT)
   const packagePath = path.join(repoRoot, "package.json")
   const imports = readImports(repoRoot)
