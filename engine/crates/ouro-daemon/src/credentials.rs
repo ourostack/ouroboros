@@ -437,8 +437,10 @@ fn read_with_ouro(cmd: &mut Command, deadline: Instant) -> ProviderVaultRead {
     }
     match said_code(&out.stderr).as_deref() {
         Some("provider-item-missing") => Ok(None),
-        Some("unknown-door") => Err(
-            "the installed `ouro` can't hand v2 the vault's credential yet; update it with `ouro up`"
+        // An `ouro` from before this command. `self-update` leaves a stopped v1 daemon stopped;
+        // `ouro up` would start it.
+        Some("unknown-door" | "usage") => Err(
+            "the installed `ouro` can't hand v2 the vault's credential yet; update it with `ouro self-update`"
                 .into(),
         ),
         Some(code) => Err(format!(
@@ -507,11 +509,14 @@ fn ouro_hands_on_the_vaults_copilot_credential_or_why_it_could_not() {
             .unwrap_err();
     assert!(refused.contains("(vault-read-failed)"));
     assert!(!refused.contains("gho_leaked"), "only the code is kept");
-    assert!(
-        read("echo 'code: unknown-door' >&2; exit 1")
-            .unwrap_err()
-            .contains("ouro up")
-    );
+    // The second is what 0.1.0-alpha.2601 says.
+    for old in [
+        "code: unknown-door",
+        "Usage: ouro vault create|replace|recover|unlock|status [--agent <name>]\ncode: usage",
+    ] {
+        let said = read(&format!("echo '{old}' >&2; exit 1")).unwrap_err();
+        assert!(said.contains("update it with `ouro self-update`"), "{said}");
+    }
     assert!(read("exit 1").unwrap_err().contains("could not read"));
     assert!(
         read(r#"printf '{"other":1}'"#)

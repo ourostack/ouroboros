@@ -1,0 +1,1 @@
+- `ouro-v2 doctor` says to update `ouro` when the installed one is too old to hand over the vault's credential, instead of saying the vault can't be read. It names `ouro self-update`, which leaves a stopped v1 daemon stopped.
