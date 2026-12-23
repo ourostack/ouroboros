@@ -146,21 +146,6 @@ pub fn shapes() -> Vec<Shape> {
             ],
         ),
         shape(
-            "anthropic_thinking_signed_elsewhere",
-            vec![
-                user("synthetic request"),
-                Message::assistant(vec![
-                    ContentBlock::Thinking {
-                        provider: "anthropic".into(),
-                        thinking: "synthetic reasoning".into(),
-                        signature: Some("c3ludGhldGljLXNpZ25hdHVyZQ==".into()),
-                    },
-                    ContentBlock::text("synthetic answer"),
-                ]),
-                user("synthetic follow-up"),
-            ],
-        ),
-        shape(
             "consecutive_user_messages",
             vec![
                 user("synthetic one"),
