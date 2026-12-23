@@ -1,5 +1,9 @@
+import * as fs from "node:fs"
+import * as os from "node:os"
+import * as path from "node:path"
 import { describe, expect, it } from "vitest"
 import { butlerTelegramAcceptance, butlerTelegramReceiptMac } from "../../products/butler-telegram-receipts"
+import { sanctuaryGroundingDigest } from "../../senses/sanctuary-grounding"
 import { telegramApprovalEvidenceMac, telegramDroppedUpdateMac, telegramEvidenceDigest, telegramLifecycleMac } from "../../senses/telegram-evidence"
 
 const scenarioHandleDigest = "a".repeat(64)
@@ -25,6 +29,27 @@ describe("the Butler's Telegram receipts", () => {
       "a7818da5b59a99482e293232b796e799ee4fcf1965d9ce288a9df9321983dc3a",
       "d4b16ed0e13e472d53ef16dfd2986e4366073622eca5c1bbe5769dea876f7995",
     ])
+  })
+
+  it.each([
+    ["an ordinary run digests the reply as sent", undefined, "v3", "call 555-0100"],
+    ["a grounded run digests the redacted reply it keeps", "unit-16d-whats-up", "v4", "call [REDACTED]"],
+  ] as const)("%s", async (_name, label, version, digested) => {
+    const agentRoot = fs.mkdtempSync(path.join(os.tmpdir(), "butler-receipt-"))
+    const identityKey = "k".repeat(43), facts = { serverName: "house", unraidVersion: "7", apiVersion: "4", arrayState: "STARTED", degraded: false }
+    await butlerTelegramAcceptance.recordTurn({
+      marker: { scenarioHandleDigest, ...(label ? { label } : {}) }, agentRoot, identityKey, status: "success", errorCategory: null, updateId: 1, messageId: "2",
+      deliveries: [{ messageId: 3, text: "call 555-0100" }], redact: (text) => text.replaceAll("555-0100", "[REDACTED]"),
+      toolReceipts: {
+        toolResultDigests: ["b".repeat(64)],
+        toolGroundings: [{ toolName: "unraid_get_system", resultDigest: "b".repeat(64), groundingDigest: sanctuaryGroundingDigest(facts), sourceIdentityDigest: "9".repeat(64), observedAt: "2026-08-20T16:00:00.000Z", facts }],
+      },
+      providerInvocationCount: 1, toolInvocationCount: 1,
+    })
+    const raw = fs.readFileSync(path.join(agentRoot, "state", "acceptance", "telegram-turns.ndjson"), "utf8")
+    expect(JSON.parse(raw).deliveries[0].chunkDigest).toBe(telegramEvidenceDigest(identityKey, version, "chunk", digested))
+    expect(raw).not.toContain("555-0100")
+    fs.rmSync(agentRoot, { recursive: true })
   })
 
   it.each([

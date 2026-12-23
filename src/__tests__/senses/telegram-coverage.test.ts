@@ -69,6 +69,8 @@ import {
 } from "../../senses/telegram"
 import { FileFriendStore } from "@ouro.bot/friends"
 import { awaitingToolDefinitions } from "../../repertoire/tools-awaiting"
+import { butlerTelegramAcceptance } from "../../products/butler-telegram-receipts"
+import { telegramDroppedUpdateMac, telegramEvidenceDigest, telegramLifecycleMac } from "../../senses/telegram-evidence"
 import { useButlerProduct } from "../test-helpers/butler-product"
 
 const credentials = { botToken: "synthetic-test-token", authorizedUserId: "42", authorizedChatId: "43" }
@@ -710,6 +712,7 @@ describe("Telegram sense coverage contracts", () => {
       credentials,
       identityKey: "k".repeat(43),
       acceptanceMarker: () => ({ schemaVersion: "sanctuary-acceptance-marker-v1", label: "unit-16d-whats-up", scenarioHandleDigest: "a".repeat(64), startedAt: "2026-08-20T00:00:00.000Z" }),
+      acceptanceEvidence: { ...butlerTelegramAcceptance, recordTurn: async () => undefined },
     })
     await f.getOnMessage()({ updateId: 918273645, messageId: "817263540", userId: "42", chatId: "43", text: "restart calibre-web" })
     const lifecycle = mocks.emitNervesEvent.mock.calls.map(([entry]) => entry).filter((entry) => entry.event === "senses.telegram_turn_start" || entry.event === "senses.telegram_turn_end")
@@ -724,6 +727,9 @@ describe("Telegram sense coverage contracts", () => {
     for (const key of ["turnDigest", "updateDigest", "identityDigest", "sessionDigest", "argumentDigest"]) expect(start.meta[key]).toMatch(/^[0-9a-f]{64}$/u)
     expect(end.meta).toMatchObject({ outcome: "success", errorDigest: null, deliveryCount: 1 })
     expect(JSON.stringify(lifecycle)).not.toMatch(/918273645|817263540|"42"|"43"/u)
+    // The product signs this run as v4, so the harness that checks it expects v4 on every event.
+    for (const entry of lifecycle) expect(entry.meta.lifecycleMac).toBe(telegramLifecycleMac("k".repeat(43), "v4", entry.event, entry.meta))
+    expect(start.meta.turnDigest).toBe(telegramEvidenceDigest("k".repeat(43), "v4", "turn", ["918273645", "817263540"].join("\0")))
     const longPollOptions = mocks.createTelegramLongPoll.mock.calls.at(-1)![0]
     const droppedMeta = longPollOptions.acceptanceEventMeta({ update_id: 123456789, message: { message_id: 987654321, from: { id: 99 }, chat: { id: 99, type: "private" }, text: "unauthorized" } }, true)
     expect(droppedMeta).toEqual({
@@ -735,6 +741,9 @@ describe("Telegram sense coverage contracts", () => {
       nextOffsetDigest: expect.stringMatching(/^[0-9a-f]{64}$/u),
       dropMac: expect.stringMatching(/^[0-9a-f]{64}$/u),
     })
+    const { dropMac, ...binding } = droppedMeta
+    expect(dropMac).toBe(telegramDroppedUpdateMac("k".repeat(43), "v4", binding))
+    expect(droppedMeta.updateDigest).toBe(telegramEvidenceDigest("k".repeat(43), "v4", "update", ["123456789", "987654321"].join("\0")))
     expect(droppedMeta.senderIdentityDigest).not.toBe(droppedMeta.authorizedIdentityDigest)
     expect(JSON.stringify(droppedMeta)).not.toMatch(/123456789|987654321|"99"/u)
     const authorizedWrongChat = longPollOptions.acceptanceEventMeta({ update_id: 123456790, message: { message_id: 987654322, from: { id: 42 }, chat: { id: 99, type: "private" }, text: "wrong chat" } }, false)
