@@ -30,7 +30,7 @@ export const PARSER_FLAGS: readonly string[] = [
   "--payload", "--persist", "--port", "--pr", "--prefix", "--print", "--priority", "--process", "--profile", "--provider",
   "--public-field", "--public-url", "--question", "--reason", "--replay-output", "--repo-path", "--report",
   "--report-title", "--request-id", "--require-sense", "--reserve-mb", "--role", "--root", "--rotate-missing-mail-keys",
-  "--run-id", "--scope", "--secret-field", "--secret-file", "--server", "--session", "--setup-token",
+  "--run-id", "--save-from", "--scope", "--secret-field", "--secret-file", "--server", "--session", "--setup-token",
   "--silent-consent", "--since", "--socket", "--source", "--state", "--status", "--store", "--strict", "--summary",
   "--surface", "--switch", "--task", "--template", "--text", "--title", "--to", "--tool", "--topic", "--track", "--trigger",
   "--trust", "--trust-gateway", "--ttl-minutes", "--type", "--uid", "--unattended", "--upstream", "--username",
