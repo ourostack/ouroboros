@@ -29,6 +29,11 @@ mod timeout;
 mod windows;
 #[cfg(windows)]
 mod winfile;
+#[cfg(windows)]
+mod winjob;
+
+#[cfg(windows)]
+pub use winjob::{ForegroundExits, observe_foreground_exit};
 
 use ouro_core::CancelToken;
 use std::path::Path;

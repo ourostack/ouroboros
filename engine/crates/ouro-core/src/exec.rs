@@ -101,7 +101,20 @@ impl TurnSignals {
 /// stops the turn at its next checkpoint; `steer` queues guidance that the turn loop delivers
 /// as a user message before its next model step and before any consequential tool call.
 #[derive(Debug, Clone, Default)]
-pub struct CancelToken(Arc<TurnSignals>);
+pub struct CancelToken(
+    Arc<TurnSignals>,
+    #[cfg(windows)] Option<Arc<ForegroundScope>>,
+);
+
+/// The daemon session to which a running Windows command belongs. The turn's workers
+/// share the scope, including workers with their own cancellation fence.
+#[cfg(windows)]
+#[derive(Debug)]
+pub struct ForegroundScope {
+    pub directory: std::path::PathBuf,
+    pub session: String,
+    pub host: String,
+}
 
 impl CancelToken {
     pub fn new() -> Self {
@@ -112,10 +125,25 @@ impl CancelToken {
     /// steering queue, while allowing local cancellation (such as ownership-fence loss)
     /// without cancelling `self`.
     pub fn child(&self) -> Self {
-        Self(Arc::new(TurnSignals {
-            parent: Some(Arc::clone(&self.0)),
-            ..TurnSignals::default()
-        }))
+        Self(
+            Arc::new(TurnSignals {
+                parent: Some(Arc::clone(&self.0)),
+                ..TurnSignals::default()
+            }),
+            #[cfg(windows)]
+            self.1.clone(),
+        )
+    }
+
+    #[cfg(windows)]
+    pub fn with_foreground_scope(mut self, scope: ForegroundScope) -> Self {
+        self.1 = Some(Arc::new(scope));
+        self
+    }
+
+    #[cfg(windows)]
+    pub fn foreground_scope(&self) -> Option<&ForegroundScope> {
+        self.1.as_deref()
     }
 
     pub fn cancel(&self) {

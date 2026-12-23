@@ -153,6 +153,13 @@ impl DaemonTurnRunner {
 }
 
 impl TurnRunner for DaemonTurnRunner {
+    #[cfg(windows)]
+    fn wait_for_foreground(&self, session: &str) -> bool {
+        self.daemon
+            .foreground_exits
+            .wait(&self.daemon.canonical_session(session))
+    }
+
     fn run(&self, req: &SenseTurnRequest, on_delta: &mut dyn FnMut(&str)) -> TurnReply {
         self.run_inbound(req, &format!("sense:{}", random_hex(&OsRng, 12)), on_delta)
     }

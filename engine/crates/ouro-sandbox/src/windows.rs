@@ -14,7 +14,10 @@ use windows_spawn::{Child, Command, Job, SpawnOptions, Stdio, SuspendedChild};
 /// PROC_THREAD_ATTRIBUTE_JOB_LIST puts the child in the job as part of CreateProcess.
 /// Even a crash before resume cannot leave an unassigned suspended process behind.
 #[cfg(windows)]
-fn create_suspended(command: &std::process::Command) -> std::io::Result<(SuspendedChild, Job)> {
+fn create_suspended(
+    command: &std::process::Command,
+    observation: Option<&Job>,
+) -> std::io::Result<(SuspendedChild, Job)> {
     let job = Job::create()?;
     job.set_kill_on_close(true)?;
     let mut spawn = Command::new(command.get_program());
@@ -33,14 +36,26 @@ fn create_suspended(command: &std::process::Command) -> std::io::Result<(Suspend
             spawn.env_remove(key);
         }
     }
-    let child = spawn.spawn_suspended_with(SpawnOptions::new().job(&job))?;
+    let mut options = SpawnOptions::new();
+    if let Some(outer) = observation {
+        options = options.job(outer);
+    }
+    let child = spawn.spawn_suspended_with(options.job(&job))?;
     Ok((child, job))
 }
 
 #[cfg(windows)]
-pub(crate) fn spawn_foreground(command: &std::process::Command) -> std::io::Result<(Child, Job)> {
-    let (child, job) = create_suspended(command)?;
-    Ok((child.resume()?, job))
+pub(crate) fn spawn_foreground(
+    command: &std::process::Command,
+    scope: Option<&ouro_core::ForegroundScope>,
+) -> std::io::Result<(Child, Job, Option<crate::winjob::Observer>)> {
+    let observation = scope.map(|_| Job::create()).transpose()?;
+    let (child, job) = create_suspended(command, observation.as_ref())?;
+    let observer = scope
+        .zip(observation)
+        .map(|(scope, outer)| crate::winjob::Observer::start(scope, outer))
+        .transpose()?;
+    Ok((child.resume()?, job, observer))
 }
 
 pub struct RealWindowsProbe;
@@ -185,7 +200,8 @@ mod tests {
         }
         let mut command = Command::new("cmd");
         command.args(["/C", "echo ran>marker"]);
-        let (child, job) = create_suspended(&command).unwrap();
+        let observation = windows_spawn::Job::create().unwrap();
+        let (child, job) = create_suspended(&command, Some(&observation)).unwrap();
         let process = child.as_handle().as_raw_handle();
         let mut member = 0;
         // SAFETY: the returned process and job are still owned here. Clean up the exact

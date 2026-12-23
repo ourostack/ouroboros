@@ -1893,6 +1893,15 @@ fn run_up(p: &Parsed, daemon: Daemon, lane: LaneName, stdin: &mut dyn Read) -> E
     }
 
     if has(p, "foreground") {
+        #[cfg(windows)]
+        if let Err(error) = daemon.observe_commands() {
+            return refused(Box::new(daemon_error_outcome(
+                "up",
+                &error,
+                "agent-runnable",
+                "check the bundle's foreground job records",
+            )));
+        }
         daemon.log_provider_events();
         let model = if explicit_model {
             match model_for(p, &daemon, lane, stdin) {

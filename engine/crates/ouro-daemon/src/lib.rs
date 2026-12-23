@@ -109,6 +109,8 @@ pub use heart::scheduler::{
 pub use mcp_bridge::{
     DaemonMcpDriver, bind_mcp_http, build_mcp_server, serve_acp_stdio, serve_mcp_stdio,
 };
+#[cfg(windows)]
+pub use ouro_sandbox::observe_foreground_exit;
 pub use ouro_sandbox::{holds_lock, stop_foreground, stop_if_told, watch_for_stop};
 pub use providers::{
     DeferredLaneExecutor, LaneExecutorRegistry, build_lane_executor, lanes_share_executor,
@@ -692,6 +694,10 @@ pub struct Daemon {
     /// The running turns whose process wasn't gone for certain when [`Self::interrupted_turns`]
     /// last looked, each with its session. `None` until it first does.
     in_doubt: Mutex<Option<BTreeMap<String, Value>>>,
+    #[cfg(windows)]
+    foreground_exits: ouro_sandbox::ForegroundExits,
+    #[cfg(windows)]
+    observe_commands: AtomicBool,
     /// The later releases of the lanes' models their providers last listed ([Self::check_for_newer_models]).
     newer_models: Mutex<Vec<models::Newer>>,
 }
@@ -1865,6 +1871,10 @@ impl Daemon {
             serves: AtomicBool::new(false),
             logs_providers: AtomicBool::new(false),
             in_doubt: Mutex::default(),
+            #[cfg(windows)]
+            foreground_exits: ouro_sandbox::ForegroundExits::default(),
+            #[cfg(windows)]
+            observe_commands: AtomicBool::new(false),
             newer_models: Mutex::default(),
         })
     }
@@ -2665,6 +2675,13 @@ impl Daemon {
         if let Some(at) = last_inbound {
             status["last_inbound_ms"] = at;
         }
+        #[cfg(windows)]
+        {
+            let waiting = self.foreground_exits.sessions();
+            if !waiting.is_empty() {
+                status["waiting_for_foreground_exit"] = json!(waiting);
+            }
+        }
         Ok(status)
     }
 
@@ -2936,6 +2953,25 @@ impl Daemon {
         }
     }
 
+    /// The serving binary can also run a one-command observer. Read prior jobs before
+    /// binding any sense socket, which may accept a reconnect before the control server.
+    #[cfg(windows)]
+    pub fn observe_commands(&self) -> Result<()> {
+        self.recheck_foreground()?;
+        self.observe_commands.store(true, Ordering::SeqCst);
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    fn recheck_foreground(&self) -> Result<()> {
+        self.foreground_exits
+            .recheck(
+                &self.bundle().root().join("state/foreground-jobs"),
+                heart::copies::host_id(),
+            )
+            .map_err(|e| DaemonError::ControlApi(format!("checking Windows foreground exits: {e}")))
+    }
+
     /// At start: the turns the previous run was cut off in, ready to run again, oldest first.
     /// The scheduler runs its own again when it claims their occurrence, and each sense its own
     /// when it connects. One that can't run again is told in the log and by `doctor`. A turn whose
@@ -2946,6 +2982,10 @@ impl Daemon {
         let arc = self.arc_store()?;
         // Before any turn goes on, end the commands of a daemon that was killed: one of them may
         // still be doing what the turn would do again.
+        #[cfg(windows)]
+        self.recheck_foreground()?;
+        #[cfg(windows)]
+        let waiting = self.foreground_exits.sessions();
         let commands = self.bundle().root().join("state/foreground");
         let stopped =
             ouro_sandbox::stop_left_behind(&commands, hands::tools::child_registry::owner_stopped);
@@ -2966,6 +3006,11 @@ impl Daemon {
                     .as_ref()
                     .is_none_or(|turns| turns.contains_key(&t.inbound_key));
             let gone = cut_off && hands::tools::child_registry::owner_stopped(&t.payload["owner"]);
+            #[cfg(windows)]
+            let gone = gone
+                && !t.payload["session"]
+                    .as_str()
+                    .is_some_and(|s| waiting.contains(s));
             if cut_off && !gone {
                 let session = t.payload["session"].clone();
                 if in_doubt.is_none() {
@@ -3042,6 +3087,10 @@ impl Daemon {
 
     /// Whether [`Self::interrupted_turns`] left turns whose process may still live.
     pub(crate) fn has_turns_in_doubt(&self) -> bool {
+        #[cfg(windows)]
+        if !self.foreground_exits.sessions().is_empty() {
+            return true;
+        }
         let in_doubt = self.in_doubt.lock().unwrap_or_else(PoisonError::into_inner);
         in_doubt.as_ref().is_some_and(|turns| !turns.is_empty())
     }
@@ -3975,6 +4024,10 @@ impl Daemon {
     }
 
     fn is_session_in_doubt(&self, session: &str) -> bool {
+        #[cfg(windows)]
+        if self.foreground_exits.sessions().contains(session) {
+            return true;
+        }
         let in_doubt = self.in_doubt.lock().unwrap_or_else(PoisonError::into_inner);
         let mut held = in_doubt.iter().flat_map(BTreeMap::values);
         held.any(|taken| *taken == *session)
@@ -3987,7 +4040,7 @@ impl Daemon {
         session: &str,
         mailbox: TurnMailbox,
     ) -> (CancelToken, Option<OwnTurnListing<'_>>) {
-        match mailbox {
+        let (token, listing) = match mailbox {
             TurnMailbox::Caller(token) => (token, None),
             TurnMailbox::Own { transport, attempt } => {
                 let token = CancelToken::new();
@@ -4008,7 +4061,18 @@ impl Daemon {
                 };
                 (token, Some(listing))
             }
-        }
+        };
+        #[cfg(windows)]
+        let token = if self.observe_commands.load(Ordering::SeqCst) {
+            token.with_foreground_scope(ouro_core::ForegroundScope {
+                directory: self.bundle().root().join("state/foreground-jobs"),
+                session: session.into(),
+                host: heart::copies::host_id().into(),
+            })
+        } else {
+            token
+        };
+        (token, listing)
     }
 
     /// Every turn running now, oldest first: the sense host's conversations (`sense_host`, else
@@ -4880,6 +4944,12 @@ impl Daemon {
         by: &str,
         on_delta: Option<&mut dyn FnMut(&str)>,
     ) -> Result<TurnReport> {
+        #[cfg(windows)]
+        if !self.foreground_exits.wait(&req.session) {
+            return Err(DaemonError::ControlApi(
+                "stopped while waiting for foreground exit".into(),
+            ));
+        }
         let arc = &shared.arc;
         let now = self.clock.now_ms();
         let key = req

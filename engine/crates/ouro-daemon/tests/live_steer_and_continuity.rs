@@ -369,6 +369,71 @@ impl Drop for SenseWorld {
     }
 }
 
+#[cfg(windows)]
+#[test]
+fn windows_reconnecting_sense_waits_before_attempt_two_without_holding_another_chat() {
+    use std::io::Write;
+    let dir = tempfile::tempdir().unwrap();
+    let root = bundle(dir.path());
+    let daemon = Arc::new(Daemon::open(&root).unwrap());
+    let store = daemon.arc_store().unwrap();
+    let message = |id: &str, chat: &str| InboundParams {
+        idempotency_key: id.into(),
+        transport: "imessage".into(),
+        conversation_id: chat.into(),
+        thread_id: None,
+        sender_external_id: SAM_PHONE.into(),
+        sent_at: 1_000,
+        content_blocks: vec![ouro_sense_sdk::ContentBlock::Text { text: id.into() }],
+        attachments: Vec::new(),
+        transport_meta: Value::Null,
+    };
+    let key = "imessage:imessage:held";
+    let now = daemon.clock().now_ms();
+    store.record_inbound(&ouro_arc::InboundEvent {
+        transport:"imessage", idempotency_key:key,
+        payload:&json!({"sense_id":"imessage","params":message("held", SAM_CHAT),"key":key,"bound_approval":null}),
+    },now).unwrap();
+    store.begin_turn(key, 3, now).unwrap();
+    let path = "state/foreground-jobs/held.job";
+    write(
+        &root,
+        path,
+        &format!("{}\n", json!({"session":SAM_SESSION,"boot":null})),
+    );
+    assert!(daemon.interrupted_turns().unwrap().is_empty());
+    let host = build_sense_host(
+        daemon.clone(),
+        Arc::new(ouro_daemon::SyntheticModel),
+        LaneName::Outward,
+        vec![],
+    )
+    .unwrap();
+    let (_, token) = ensure_sense_token(&root, "imessage").unwrap();
+    let outbox = Arc::new(Outbox::default());
+    let plugin = connect(&host, &token, outbox.clone());
+    wait_for("held turn queued", || {
+        host.active_turns_snapshot()
+            .iter()
+            .any(|t| t.session_id == SAM_SESSION)
+    });
+    plugin.send_inbound(&message("fresh", "unrelated")).unwrap();
+    assert_eq!(outbox.wait_for(1)[0].0, "unrelated");
+    assert_eq!(store.turn_attempt(key).unwrap().unwrap().attempts, 1);
+    std::fs::OpenOptions::new()
+        .append(true)
+        .open(root.join(path))
+        .unwrap()
+        .write_all(b"exited\n")
+        .unwrap();
+    assert!(daemon.interrupted_turns().unwrap().is_empty());
+    assert!(host.wait_idle(WAIT));
+    assert_eq!(store.turn_attempt(key).unwrap().unwrap().attempts, 2);
+    assert_eq!(outbox.sent()[1].0, SAM_CHAT);
+    plugin.shutdown();
+    host.shutdown();
+}
+
 #[test]
 fn a_steer_reaches_a_sense_turn_before_its_next_step() {
     let w = SenseWorld::new();

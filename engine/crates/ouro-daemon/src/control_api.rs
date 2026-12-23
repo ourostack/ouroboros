@@ -232,6 +232,8 @@ impl ServerState {
 
     fn request_shutdown(&self) {
         self.stop.store(true, Ordering::SeqCst);
+        #[cfg(windows)]
+        self.daemon.foreground_exits.shutdown();
         if let Some(sched) = self
             .scheduler
             .lock()
