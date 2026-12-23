@@ -4,8 +4,8 @@
 //! Places calls (`voice_place_call`) that land on the same media path as incoming ones, wires
 //! typed Sense Protocol host->plugin call-control frames (`voice_pass`, `voice_send_dtmf`,
 //! `voice_end_call`, `response.cancel`), enforces PSTN caller-ID trust ceilings and single-use
-//! call admission tokens, serves audio artifacts strictly path-confined with per-call HMAC auth,
-//! and produces post-call transcript summaries.
+//! call admission tokens, and serves audio artifacts strictly path-confined with per-call HMAC
+//! auth.
 //!
 //! The sense is only as capable as its media actuator ([`CallControlSink`]). With a live one
 //! ([`bridge::TwilioRealtimeBridge`]) it declares realtime voice and the call-control actions.

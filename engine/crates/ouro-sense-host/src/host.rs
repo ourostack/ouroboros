@@ -1966,12 +1966,9 @@ impl Host {
         );
         // Nobody will speak on this call, so the line is not left open.
         if self.offers(&job.sense_id, ActionName::VoiceEndCall) {
-            let args = json!({"call_id": p.conversation_id, "reason": "unknown caller"});
-            let ended = self
-                .request_action(&job.sense_id, ActionName::VoiceEndCall, args)
-                .and_then(|id| self.decide_action(&id, Decision::Granted));
+            let ended = self.end_call(&job.sense_id, &p.conversation_id, "", "unknown caller");
             if let Err(e) = ended {
-                self.alert("stranger_call_not_ended", &job.key, &e.to_string());
+                self.alert("stranger_call_not_ended", &job.key, &e);
             }
         }
         self.inner.store.complete_turn(&job.key).is_ok()
@@ -5141,6 +5138,40 @@ impl Host {
             },
         )
         .map_err(|e| ActionError::Send(request_id.into(), e.to_string()))
+    }
+
+    /// Hangs up `call_id` once the other side has heard `last_words` and anything still being
+    /// said, however long that takes. `false` when they had already hung up.
+    pub fn end_call(
+        &self,
+        sense_id: &str,
+        call_id: &str,
+        last_words: &str,
+        reason: &str,
+    ) -> Result<bool, String> {
+        let link = self.link_for(sense_id).map_err(|e| e.to_string())?;
+        let args = json!({"call_id": call_id, "last_words": last_words, "reason": reason});
+        let id = self
+            .request_action(sense_id, ActionName::VoiceEndCall, args)
+            .and_then(|id| self.decide_action(&id, Decision::Granted).map(|()| id))
+            .map_err(|e| e.to_string())?;
+        loop {
+            match self.wait_action_result(&id, Duration::from_secs(1)) {
+                Some(done) => {
+                    return match done.error {
+                        None => Ok(true),
+                        Some(e) if e.is_call_ended() => Ok(false),
+                        Some(e) => Err(e.message),
+                    };
+                }
+                None if link.is_open() => {}
+                None => {
+                    return Err(
+                        "The voice sense disconnected, so the line may still be open".into(),
+                    );
+                }
+            }
+        }
     }
 
     pub fn cancel_action(&self, request_id: &str) -> Result<(), ActionError> {

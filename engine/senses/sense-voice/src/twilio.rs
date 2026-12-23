@@ -18,6 +18,9 @@ use std::collections::BTreeMap;
 const CALL_TOKEN_TTL_MS: u64 = 120_000;
 const STREAM_FAILURE_LINE: &str = "Sorry, I couldn't connect this call. Please try again.";
 
+/// Starts the name of a mark whose reply ended before all of it was said.
+pub(crate) const CUT_SHORT: &str = "cut:";
+
 /// Computes Twilio's `X-Twilio-Signature`: Base64(HMAC-SHA1(auth_token, url + sorted(k+v))).
 pub fn compute_twilio_signature(
     auth_token: &str,
@@ -258,7 +261,6 @@ pub fn handle_media_stream_frame(
                 TRANSPORT_PSTN,
                 &rec.caller_external_id,
                 Some(stream_sid),
-                now,
             );
             *active_call_id = Some(rec.call_id.clone());
             let placed = (rec.direction == CallDirection::Outbound)
@@ -358,7 +360,16 @@ pub fn handle_media_stream_frame(
             ) else {
                 return MediaFrameOutcome::Noop;
             };
-            handler.on_assistant_speech_done(call_id, name);
+            let name = match name.strip_prefix(CUT_SHORT) {
+                Some(cut) => {
+                    handler.on_assistant_speech_cut_short(call_id, cut);
+                    cut
+                }
+                None => {
+                    handler.on_assistant_speech_done(call_id, name);
+                    name
+                }
+            };
             MediaFrameOutcome::Played {
                 call_id: call_id.into(),
                 response_id: name.into(),
@@ -368,7 +379,7 @@ pub fn handle_media_stream_frame(
             let Some(call_id) = active_call_id.take() else {
                 return MediaFrameOutcome::Noop;
             };
-            let _ = handler.end_call(&call_id, "stream_stopped", now);
+            handler.end_call(&call_id);
             MediaFrameOutcome::Ended { call_id }
         }
         _ => MediaFrameOutcome::Noop,

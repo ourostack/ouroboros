@@ -1,4 +1,4 @@
-//! A per-turn tool: only the host can supply a tapback destination.
+//! A per-turn tool: only the host can supply a tapback destination, or the call to hang up.
 
 use crate::{Daemon, TurnRequest, push_line, recent_exchange};
 use ouro_arc::ArcStore;
@@ -9,6 +9,7 @@ use ouro_core::{
 use ouro_mind::prompt::neutralize_turn_context_tags;
 use ouro_sense_host::host::{Host, OWED_WINDOW_MS};
 use ouro_sense_host::runner::ReplyTo;
+use ouro_sense_sdk::ActionName;
 use serde_json::json;
 use std::sync::{Arc, OnceLock};
 
@@ -28,6 +29,8 @@ pub(crate) struct Rest {
     clock: Arc<dyn Clock>,
     host: Option<Host>,
     reply: Option<ReplyTo>,
+    /// The phone call this turn is on. Whoever is on the line, the agent may leave it.
+    call: Option<ReplyTo>,
     owed: String,
     decision: OnceLock<RestDecision>,
 }
@@ -52,6 +55,7 @@ impl Rest {
             key,
             host: None,
             reply: None,
+            call: None,
             owed: String::new(),
             decision: OnceLock::new(),
         }
@@ -126,8 +130,14 @@ impl Rest {
             push_line(evidence, &line);
             line
         };
+        let host = daemon.sense_host();
+        let on_call = |to: &ReplyTo| {
+            let host = host.as_ref();
+            host.is_some_and(|h| h.offers(&to.sense, ActionName::VoiceEndCall))
+        };
         Self {
-            host: daemon.sense_host(),
+            call: req.reply_to.clone().filter(on_call),
+            host,
             reply: req.reply_to.clone().filter(|_| req.trust >= Trust::Friend),
             owed,
             ..Self::local(
@@ -136,6 +146,22 @@ impl Rest {
                 daemon.redactor.clone(),
                 key.into(),
             )
+        }
+    }
+
+    /// Ends the call after `last_words`. An error leaves the line open, or in doubt.
+    fn hang_up(&self, last_words: &str) -> Result<&'static str, String> {
+        let (Some(call), Some(host)) = (&self.call, &self.host) else {
+            return Err("You're not on a phone call, so there's nothing to hang up.".into());
+        };
+        let words = self.redactor.redact(last_words.trim());
+        match host.end_call(&call.sense, &call.conversation_id, &words, "agent hung up") {
+            Ok(true) if words.is_empty() => Ok("; you hung up"),
+            Ok(true) => Ok("; they heard your last words, then you hung up"),
+            Ok(false) => Ok("; they had already hung up"),
+            Err(e) => Err(format!(
+                "{e}. To hear them, rest without hang_up. To try again, give hang_up your last words, or leave it empty to say nothing more."
+            )),
         }
     }
 
@@ -153,15 +179,26 @@ impl Rest {
 
 impl ToolExecutor for Rest {
     fn descriptors(&self) -> Vec<ToolDescriptor> {
-        vec![ToolDescriptor::new(
-            "rest",
+        let mut args = json!({"type":"object","required":["reason"],"additionalProperties":false,
+        "properties":{
+            "reason":{"type":"string","minLength":1,"maxLength":160,"description":"Why stay quiet? For example: already answered, or they're off to bed."},
+            "react":{"type":"string","description":"Optional tapback, such as heart, thumbs_up or laugh. No text fallback."}
+        }});
+        let mut about = String::from(
             "End the turn without a message. Call alone with a short reason when listening, someone else was asked, or the conversation has run its course. Before you rest in a live conversation, ask whether it is alive, not only whether you owe an answer: with a friend, something you're curious about or want to tell them is reason enough to speak. If a heartbeat finds nothing surprising, rest rather than inventing work. An owed answer stays visible. Optionally react to this message on a supported chat (Friend trust).",
-            json!({"type":"object","required":["reason"],"additionalProperties":false,
-                "properties":{
-                    "reason":{"type":"string","minLength":1,"maxLength":160,"description":"Why stay quiet? For example: already answered, or they're off to bed."},
-                    "react":{"type":"string","description":"Optional tapback, such as heart, thumbs_up or laugh. No text fallback."}
-                }}),
-        ).with_effect(if self.reply.is_some() { Effect::Write } else { Effect::Read }, false)]
+        );
+        if self.call.is_some() {
+            about.push_str(" On this phone call, rest alone keeps the line open and listens. To end the call, include hang_up.");
+            args["properties"]["hang_up"] = json!({"type":"string","description":"Ends this phone call. Give your last words, such as your goodbye: they hear all of it, then the line drops. A goodbye sent as a reply leaves the line open. Empty hangs up without another word, even while they talk."});
+        }
+        vec![ToolDescriptor::new("rest", about, args).with_effect(
+            if self.reply.is_some() {
+                Effect::Write
+            } else {
+                Effect::Read
+            },
+            false,
+        )]
     }
 
     fn execute(&self, call: &ToolCall, ctx: &ToolContext) -> ToolOutcome {
@@ -174,10 +211,10 @@ impl ToolExecutor for Rest {
         };
         if call.input.as_object().is_some_and(|args| {
             args.keys()
-                .any(|k| !matches!(k.as_str(), "reason" | "react"))
+                .any(|k| !matches!(k.as_str(), "reason" | "react" | "hang_up"))
         }) {
             return ToolOutcome::error(
-                "Use only reason and optional react. A tapback can only reach this message.",
+                "Use only reason, optional react and, on a phone call, hang_up. A tapback can only reach this message.",
             );
         }
         let reason = self
@@ -205,6 +242,15 @@ impl ToolExecutor for Rest {
                     receipt["reacted"] = json!(false);
                     result.push_str(&format!("; tapback not sent or unconfirmed: {e}"));
                 }
+            }
+        }
+        if let Some(value) = call.input.get("hang_up") {
+            let Some(last_words) = value.as_str() else {
+                return ToolOutcome::error("Give hang_up your last words, or an empty string.");
+            };
+            match self.hang_up(last_words) {
+                Ok(how) => result.push_str(how),
+                Err(e) => return ToolOutcome::error(e),
             }
         }
         if !self.owed.is_empty() {

@@ -1,0 +1,1 @@
+On a phone call, an agent can now hang up. `rest` takes `hang_up`, its last words: the caller hears all of them, then the line drops. If the caller talks over them or the hang-up fails, the agent is told and can try again.

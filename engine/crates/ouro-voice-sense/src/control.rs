@@ -28,9 +28,10 @@ pub enum VoiceControlCommand {
     },
     /// Send validated DTMF tones (`0-9`, `*`, `#`, `A-D`, `w`/`W`) on the active call leg.
     VoiceSendDtmf { call_id: String, digits: String },
-    /// Immediately end the call leg with zero fallback delay.
+    /// Hang up once the caller has heard everything being said to them, `last_words` included.
     VoiceEndCall {
         call_id: String,
+        last_words: Option<String>,
         reason: Option<String>,
     },
     /// Cancel the currently active spoken Realtime response (barge-in or operator interrupt).
@@ -179,8 +180,11 @@ pub fn decode_control_request(req: &ActionRequest) -> Result<VoiceControlCommand
         }
         ActionName::VoiceEndCall => {
             let call_id = require_str(&req.args, "call_id")?.to_string();
-            let reason = optional_str(&req.args, "reason");
-            Ok(VoiceControlCommand::VoiceEndCall { call_id, reason })
+            Ok(VoiceControlCommand::VoiceEndCall {
+                call_id,
+                last_words: optional_str(&req.args, "last_words"),
+                reason: optional_str(&req.args, "reason"),
+            })
         }
         ActionName::ResponseCancel => {
             let call_id = require_str(&req.args, "call_id")?.to_string();

@@ -253,21 +253,21 @@ fn voice_sense_wires_host_actions_barge_in_and_authenticated_audio_serving() {
 
     // Transcription failure recovers cleanly: the floor is free, so the prompt is spoken.
     let tx_fail = json!({"type": "conversation.item.input_audio_transcription.failed"});
-    assert!(matches!(
-        handle_realtime_event(
-            "CA777",
-            &tx_fail,
-            sense.handler(),
-            Some(sense.client()),
-            now_ms()
-        ),
-        RealtimeEventOutcome::TranscriptionRecovery(TranscriptionRecovery {
-            delivery: PromptDelivery::Spoken { .. },
-            ..
-        })
-    ));
+    let RealtimeEventOutcome::TranscriptionRecovery(TranscriptionRecovery {
+        delivery: PromptDelivery::Spoken { response_id },
+        ..
+    }) = handle_realtime_event(
+        "CA777",
+        &tx_fail,
+        sense.handler(),
+        Some(sense.client()),
+        now_ms(),
+    )
+    else {
+        panic!("the prompt must be spoken");
+    };
 
-    // Authorized voice_end_call terminates immediately with post-call summary.
+    // Authorized voice_end_call hangs up once the caller has heard the prompt that is playing.
     let end_req = ActionRequest {
         meta: host.meta(),
         request_id: "act-end".into(),
@@ -288,6 +288,9 @@ fn voice_sense_wires_host_actions_barge_in_and_authenticated_audio_serving() {
         },
         None,
     ));
+    sense
+        .handler()
+        .on_assistant_speech_done("CA777", &response_id);
     let end_res = host
         .recv_method(method::ACTION_RESULT, Duration::from_secs(2))
         .unwrap();
@@ -295,7 +298,7 @@ fn voice_sense_wires_host_actions_barge_in_and_authenticated_audio_serving() {
         panic!("expected end result");
     };
     assert_eq!(params["status"], "ok");
-    assert_eq!(sense.handler().take_summaries().len(), 1);
+    assert_eq!(sense.handler().active_calls(), 0);
 
     let events = control.events();
     assert!(events.iter().any(|e| e.starts_with("cancel:CA777:")));
