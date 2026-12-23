@@ -6,6 +6,7 @@ const os = require("os")
 const path = require("path")
 const { lastNonEmptyLine } = require("./release-smoke.cjs")
 const { validatePackageAssets } = require("./package-assets.cjs")
+const { stripDevelopmentTools } = require("./production-lock.cjs")
 const { runExtensionApiSmoke } = require("./extension-api-smoke.cjs")
 
 // The release tarball carries its own first-party packages, so installing it
@@ -314,14 +315,16 @@ function runPackageE2ESuite(input, deps = defaultDeps()) {
   ]
 }
 
-function packCurrentRepo(deps = defaultDeps()) {
+/** Packs this checkout the way the release job does: without the development tools. */
+function packCurrentRepo(deps = defaultDeps(), root = path.resolve(__dirname, "..")) {
   const packDir = deps.mkdtempSync(path.join(deps.tmpdir(), "ouro-package-pack-"))
+  const putBack = stripDevelopmentTools(root)
   try {
     const output = deps.execFileSync(
       "npm",
       ["pack", "--pack-destination", packDir],
       {
-        cwd: path.resolve(__dirname, ".."),
+        cwd: root,
         encoding: "utf-8",
         stdio: ["ignore", "pipe", "pipe"],
       },
@@ -337,6 +340,8 @@ function packCurrentRepo(deps = defaultDeps()) {
   } catch (error) {
     deps.rmSync(packDir, { recursive: true, force: true })
     throw error
+  } finally {
+    putBack()
   }
 }
 
