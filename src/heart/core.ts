@@ -3042,16 +3042,14 @@ async function runCountedTurn(
           // report_failure on offer and unused is asked once, and only while there are iterations left to file it: a reply beats none.
           // A settle straight after a tool search that led to nothing is the same gap, even when it calls the polite no complete.
           const reportOffered = scopedOrdinaryActiveTools.some((tool) => tool.function.name === "report_failure")
-          // Filing takes report_failure and a settle, and find_tools first when the door waits behind it.
-          const reportDeferred = !candidateToolNames.has("report_failure")
           const blockedWithoutReport = !contentMismatch && (intent === "blocked" || searchLeftUnused) && reportOffered && !sawBlockedReportNudge
-            && providerIterations < stepBudget - (reportDeferred ? 3 : 2)
+            && providerIterations < stepBudget - 2
             && !turnToolRecords.some((record) => record.name === "report_failure")
-            ? (intent === "blocked" ? FLOW_TOOL_REFUSALS.settleBlockedWithoutReport : FLOW_TOOL_REFUSALS.settleSearchedWithoutReport)(reportDeferred)
+            ? (intent === "blocked" ? FLOW_TOOL_REFUSALS.settleBlockedWithoutReport : FLOW_TOOL_REFUSALS.settleSearchedWithoutReport)
             : null
           if (blockedWithoutReport) {
             sawBlockedReportNudge = true
-            emitNervesEvent({ level: "warn", component: "engine", event: "engine.settle_blocked_without_report", message: "settle at a tool gap with report_failure unused; asking once", meta: { deferred: reportDeferred, intent: intent ?? null, searched: searchLeftUnused } })
+            emitNervesEvent({ level: "warn", component: "engine", event: "engine.settle_blocked_without_report", message: "settle at a tool gap with report_failure unused; asking once", meta: { intent, searched: searchLeftUnused } })
           }
           const retryError = contentMismatch
             ?? blockedWithoutReport

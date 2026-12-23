@@ -916,12 +916,6 @@ describe("runAgent tool loop guard", () => {
       expect(mockCreate).toHaveBeenCalledTimes(MAX_PROVIDER_ITERATIONS - 1)
     })
 
-    it("names find_tools only when report_failure waits behind it", async () => {
-      const { FLOW_TOOL_REFUSALS } = await import("../../repertoire/tools-flow")
-      expect(FLOW_TOOL_REFUSALS.settleBlockedWithoutReport(true)).toContain("(load it with find_tools first)")
-      expect(FLOW_TOOL_REFUSALS.settleBlockedWithoutReport(false)).not.toContain("find_tools")
-    })
-
     it("sends at once when report_failure was filed this turn", async () => {
       const execTool = vi.fn(async () => JSON.stringify({ ok: true, filed: "r1" }))
       mockCreate

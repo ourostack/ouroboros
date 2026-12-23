@@ -73,6 +73,7 @@ vi.mock("../../mind/note-search", () => ({
 import * as fs from "fs"
 import * as identity from "../../heart/identity"
 import type { ChannelCallbacks } from "../../heart/core"
+import { FLOW_TOOL_REFUSALS } from "../../repertoire/tools-flow"
 
 function makeStream(chunks: any[]) {
   return { [Symbol.asyncIterator]: async function* () { for (const chunk of chunks) yield chunk } }
@@ -150,11 +151,15 @@ describe("the tool catalog in runAgent", () => {
       expect(mockCreate).toHaveBeenCalledTimes(3)
     })
 
-    it("says what it saw, and names find_tools only when report_failure waits behind it", async () => {
-      const { FLOW_TOOL_REFUSALS } = await import("../../repertoire/tools-flow")
-      expect(FLOW_TOOL_REFUSALS.settleSearchedWithoutReport(true)).toContain("(load it with find_tools first)")
-      expect(FLOW_TOOL_REFUSALS.settleSearchedWithoutReport(false)).not.toContain("find_tools")
-      expect(FLOW_TOOL_REFUSALS.settleSearchedWithoutReport(false)).toContain("you searched for a tool")
+    it("says what it saw", () => {
+      expect(FLOW_TOOL_REFUSALS.settleSearchedWithoutReport).toContain("you searched for a tool")
+    })
+
+    it("offers report_failure from the first step, with no search needed", async () => {
+      mockCreate.mockReturnValueOnce(makeStream(callChunk("settle", { answer: "ok", intent: "complete" }, "s1")))
+      await run(thermostat())
+      expect(toolNames(0)).toContain("report_failure")
+      expect(toolNames(0)).not.toContain("failure_reports")
     })
   })
 
