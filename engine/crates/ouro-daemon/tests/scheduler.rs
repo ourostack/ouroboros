@@ -1601,7 +1601,10 @@ fn the_agent_tunes_its_own_habits_rhythm() {
     );
     assert!(raw.contains("\"next_run\":\"paused"), "{raw}");
     // The owner's messages here come over the CLI, so only one in a chat is activity.
-    for next_run in ["after the next conversation settles", "2026-12-10T08:05:00Z"] {
+    for next_run in [
+        "after the next conversation settles",
+        "2026-12-10T08:05:00Z",
+    ] {
         let (raw, _) = tune(
             json!({"id": "heartbeat", "status": "active", "cadence": ""}),
             Trust::Family,
