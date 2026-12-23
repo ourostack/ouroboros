@@ -349,7 +349,7 @@ describe("Ouro Butler Community Apps release", () => {
 
   it("checks the installed template's URL against the release URL and main's older one", () => {
     const runbook = fs.readFileSync("deploy/unraid/README.txt", "utf8")
-    expect(runbook).toContain('$expectedUrls = ["https://github.com/ourostack/ouroboros/releases/latest/download/sanctuary.xml", "https://raw.githubusercontent.com/ourostack/ouroboros/main/deploy/unraid/sanctuary.xml"];')
+    expect(runbook).toContain('$expectedUrls = ["https://github.com/ourostack/ouroboros/releases/latest/download/sanctuary.xml", "https://github.com/ourostack/butler/releases/latest/download/sanctuary.xml", "https://raw.githubusercontent.com/ourostack/ouroboros/main/deploy/unraid/sanctuary.xml"];')
     expect(runbook).toContain("!in_array((string)$xml->TemplateURL, $expectedUrls, true)")
     expect(runbook).not.toContain("$expectedUrl =")
   })

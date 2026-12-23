@@ -71,9 +71,11 @@ const LEGACY_ALPHA742_MOUNTS = expectedMounts("sanctuary").slice(0, 2)
 
 const EXPECTED_EXTRA_PARAMS = "--restart=unless-stopped --user=10001:10001"
 const EXPECTED_NAME = "ouro-butler"
-// The release's own template, then main's copy, which templates carried before releases moved off pull requests.
+// The release's own template, from here or from the Butler's own repository, then main's copy, which templates carried before
+// releases moved off pull requests.
 const EXPECTED_TEMPLATE_URLS: ReadonlySet<string> = new Set([
   "https://github.com/ourostack/ouroboros/releases/latest/download/sanctuary.xml",
+  "https://github.com/ourostack/butler/releases/latest/download/sanctuary.xml",
   "https://raw.githubusercontent.com/ourostack/ouroboros/main/deploy/unraid/sanctuary.xml",
 ])
 const EXPECTED_ICON = "https://raw.githubusercontent.com/ourostack/ouroboros/main/assets/ouroboros.png"

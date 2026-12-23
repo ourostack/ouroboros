@@ -1,0 +1,1 @@
+- The Butler's upgrade and audit accept an Unraid template and an image that come from his own repository, `ourostack/butler`, as well as from this one, so a server can move to his releases and back.
