@@ -364,18 +364,18 @@ impl BlueBubblesApi {
     }
 
     /// A GET that gives up after `limit` when that is given, else after the usual timeout.
-    fn get(&self, url: &str, limit: Option<Duration>) -> Result<ureq::Response, ureq::Error> {
-        let request = self.agent.get(url);
-        match limit {
-            Some(limit) => request.timeout(limit).call(),
-            None => request.call(),
+    fn get_json(&self, path: &str, url: &str, limit: Option<Duration>) -> Result<Value, RpcError> {
+        let mut request = self.agent.get(url);
+        if let Some(limit) = limit {
+            request = request.timeout(limit);
         }
+        handle_json_response(path, request.call(), &self.password)
     }
 
     fn chat_info(&self, chat_guid: &str, limit: Option<Duration>) -> Result<ChatInfo, RpcError> {
         let path = format!("api/v1/chat/{}", encode_segment(chat_guid));
         let url = format!("{}&with=participants", self.endpoint(&path)?);
-        let body = handle_json_response(&path, self.get(&url, limit), &self.password)?;
+        let body = self.get_json(&path, &url, limit)?;
         let data = body.get("data").unwrap_or(&Value::Null);
         let participants = data.get("participants").and_then(Value::as_array);
         Ok(ChatInfo {
@@ -504,7 +504,7 @@ impl BlueBubblesApi {
     ) -> Result<Option<Verdict>, RpcError> {
         let path = format!("api/v1/message/{}", encode_segment(guid));
         let url = self.endpoint(&path)?;
-        let body = handle_json_response(&path, self.get(&url, limit), &self.password)?;
+        let body = self.get_json(&path, &url, limit)?;
         let verdict = verdict_of(&body["data"]);
         if let Some(verdict) = &verdict {
             self.send_health.record_verdict(guid, verdict);
