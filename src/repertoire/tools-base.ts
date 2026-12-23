@@ -6,6 +6,7 @@ import type { FlightRecorderProducedRef, HabitPermissionEnvelope, HabitSurfaceAt
 import type { RsvpHabitRuntimePolicy } from "../rsvp/habit-policy";
 import type { RoutineActionRequester } from "../heart/steward-policy";
 import type { ApprovalOwnerBinding } from "../heart/approval-store";
+import type { ProductToolContext } from "../heart/product/types";
 import type { McpToolBinding } from "./mcp-manager";
 
 import { fileToolDefinitions } from "./tools-files";
@@ -121,7 +122,7 @@ export interface ToolResultImage {
   mimeType: string
 }
 
-export interface ToolContext {
+export interface ToolContext extends ProductToolContext {
   /** Set by the engine for one tool call: hands images from the result to the model. */
   attachToolImages?: (images: ToolResultImage[]) => void;
   /** Set by the engine for one tool call: called once every guard has passed, just before the handler runs. */
@@ -236,22 +237,6 @@ export interface ToolContext {
   commerceAuthority?: {
     checkoutId: string;
     reservationToken: string;
-  };
-  sanctuary?: {
-    listContainers(): Promise<unknown>;
-    getContainerLogs(args: { container: string; tailLines: number }): Promise<unknown>;
-    getStorage(): Promise<unknown>;
-    getDisks(): Promise<unknown>;
-    getNotifications(): Promise<unknown>;
-    getSystem(): Promise<unknown>;
-    getInstallState(): Promise<unknown>;
-    checkServices(): Promise<unknown>;
-    getDownloadQueue(): Promise<unknown>;
-    getMediaOptimization(): Promise<unknown>;
-    searchMediaCatalog(args: { query?: string; limit?: number }): Promise<unknown>;
-    resumeDownloadQueue(): Promise<unknown>;
-    restartContainer(args: { container: string }, execution?: import("./unraid-restart").UnraidRestartExecution): Promise<unknown>;
-    recoverRoutineActions?(): Promise<unknown>;
   };
   /** Immutable standing-policy selection made before this exact tool dispatch. */
   routineActionSelection?: Readonly<

@@ -2244,9 +2244,9 @@ export function createTelegramSenseApp(options: CreateTelegramSenseAppOptions): 
         failInboundsPastRedelivery()
         await runWithAcceptanceAuditOwner(reconcileSystemFailsafes)
         try {
-          await runWithAcceptanceAuditOwner(async () => { await toolContext?.sanctuary?.recoverRoutineActions?.() })
+          await runWithAcceptanceAuditOwner(async () => { if (toolContext) await ownerSession?.recover?.(toolContext) })
         } catch (error) {
-          emitNervesEvent({ level: "error", component: "senses", event: "senses.sanctuary_routine_recovery_error", message: "Sanctuary routine action recovery requires inspection", meta: { agentName: options.agentName, subject, category: error instanceof Error ? error.name : "unknown" } })
+          emitNervesEvent({ level: "error", component: "senses", event: "senses.telegram_product_recovery_error", message: "work the product left unfinished could not be settled and needs inspection", meta: { agentName: options.agentName, subject, category: error instanceof Error ? error.name : "unknown" } })
         }
         await runWithAcceptanceAuditOwner(async () => { await approvalRuntime?.recover() })
         await runWithAcceptanceAuditOwner(async () => { await hostApprovals?.recover() })

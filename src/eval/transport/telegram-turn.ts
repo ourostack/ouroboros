@@ -36,6 +36,7 @@ import path from "node:path"
 import { FileFriendStore } from "@ouro.bot/friends"
 import type { ProviderRuntime, ProviderTurnRequest, RunAgentOptions } from "../../heart/core"
 import type { ToolContext } from "../../repertoire/tools-base"
+import type { ProductToolContext } from "../../heart/product/types"
 import { getAgentRoot, setAgentName } from "../../heart/identity"
 import { saveSession } from "../../mind/context"
 import { productEvalHouse, productTelegramOwnerSession } from "../../heart/product/active"
@@ -53,7 +54,7 @@ import type { Case, Observation, TraceCall, TraceReply } from "../domain/case"
 export type TelegramTurnHouse = {
   agentName: string
   ownerProfileId: string
-  toolContext: Pick<ToolContext, "answerGates" | "sanctuary">
+  toolContext: Pick<ToolContext, "answerGates"> & ProductToolContext
 }
 
 const BOT_ID = "7001"

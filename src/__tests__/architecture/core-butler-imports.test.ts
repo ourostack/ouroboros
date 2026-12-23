@@ -16,9 +16,8 @@ const SRC = path.resolve(process.cwd(), "src")
 /** The Butler image's own healthcheck and mount audit. Only that image and its host scripts run them; their paths stay until the Butler has its own repo. */
 const BUTLER_CONTAINER_FILES = new Set(["heart/daemon/container-healthcheck", "heart/daemon/container-spec-auditor", "heart/daemon/container-spec-auditor-main"])
 
-/** The house's tools: the Butler's, under names from before it had its own product. Only the Butler imports them; they move with it to its own repo.
- * unraid-client and unraid-restart join them once the house's runtime type leaves ToolContext. */
-const BUTLER_TOOL_FILES = new Set(["repertoire/house-sweep", "repertoire/tools-house-care", "repertoire/tools-steward-policy", "repertoire/tools-unraid", "repertoire/unraid-restart-requester"])
+/** The house's tools: the Butler's, under names from before it had its own product. Only the Butler imports them; they move with it to its own repo. */
+const BUTLER_TOOL_FILES = new Set(["repertoire/house-sweep", "repertoire/tools-house-care", "repertoire/tools-steward-policy", "repertoire/tools-unraid", "repertoire/unraid-client", "repertoire/unraid-restart", "repertoire/unraid-restart-requester"])
 
 function isButlerCode(relative: string): boolean {
   return /sanctuary|butler/i.test(relative) || relative.startsWith("products/") || BUTLER_CONTAINER_FILES.has(relative) || BUTLER_TOOL_FILES.has(relative)
@@ -62,6 +61,11 @@ function coreImportsOfButlerCode(): Record<string, string[]> {
 }
 
 describe("core harness files and Butler code (M3)", () => {
+  it("no core file reads the Butler's field on the tool context", () => {
+    const readers = sourceFiles(SRC).filter((file) => !isButlerCode(moduleId(file)) && /[?!\w)\]]\.sanctuary\b/.test(fs.readFileSync(file, "utf-8"))).map(moduleId)
+    expect(readers, "Core carries the product's tool context without reading it. Give the product a hook instead.").toEqual([])
+  })
+
   const actual = coreImportsOfButlerCode()
 
   it("no core file gains an import of Butler code", () => {

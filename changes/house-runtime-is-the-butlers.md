@@ -1,0 +1,1 @@
+The house tools reach the server through a field that is now declared in the Butler's own code. The core passes it along without knowing about it, and settles unfinished restarts at startup by asking the Butler's code to.

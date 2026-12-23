@@ -56,6 +56,7 @@ export async function openButlerTelegramGateway({ agentName, waitForAuthority }:
 export const butlerOwnerSession: ProductOwnerSession = {
   profileId: "sanctuary-owner",
   collectToolReceipts: (operation, receipts) => runWithSanctuaryToolReceiptCollection(operation, receipts as SanctuaryToolReceiptObserver),
+  recover: async (context) => { await context.sanctuary?.recoverRoutineActions?.() },
   groundingDigest: (facts) => sanctuaryGroundingDigest(facts),
   groundedReply: (toolName, facts) => renderSanctuaryGroundedResponse(toolName as SanctuaryGroundingToolName, facts),
   hostApprovals: {
