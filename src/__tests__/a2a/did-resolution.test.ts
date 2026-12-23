@@ -2,7 +2,6 @@ import { afterEach, beforeAll, describe, expect, it, vi } from "vitest"
 import {
   ready,
   didKeyIdentityFromEd25519,
-  signFullSuccessor,
   MemoryPinStore,
   type DidKeyIdentity,
   type PinStore,
@@ -11,7 +10,8 @@ import {
 import { createTmpBundle, type TmpBundleHandle } from "../test-helpers/tmpdir-bundle"
 import { FileA2APinStore } from "../../a2a/pin-store"
 import { FileFriendStore, findFriendByDid, upsertAgentPeer } from "@ouro.bot/friends"
-import { makeDidResolution, type OwnerNotice, type SuccessorStatement } from "../../a2a/did-resolution"
+import { makeDidResolution, type OwnerNotice } from "../../a2a/did-resolution"
+import { readKeyHandoffs, signKeyHandoff } from "../../a2a/key-handoff"
 import * as nerves from "../../nerves/runtime"
 
 let sodium: Sodium
@@ -108,68 +108,87 @@ describe("DidResolution.resolveAndPin (first-contact + rotation, did:key)", () =
   })
 })
 
-/**
- * Rotation. friends calls `resolveAndPin` with the signed sender DID as both `fromAgentId` and `did`, so a peer that
- * rotated arrives as a DID with no pin. A successor statement (old key and new key both signing, over `issuedAt`) is
- * judged against the OLD DID's pin, at the trust of the OLD record. The friends wire has no carrier for statements, so
- * the host channel (`successorFor`) supplies them; production omits it.
- */
-describe("DidResolution.resolveAndPin (signed successor statement)", () => {
+/** A signed handoff is judged against the OLD DID's pin, at the trust of the OLD record, before the message is. */
+describe("DidResolution.settleSender (signed key handoffs)", () => {
   const ISSUED = "2026-11-06T10:00:00.000Z"
 
-  async function setup(trustLevel: "family" | "friend" | "acquaintance" | "stranger") {
+  async function setup(trustLevel: "family" | "friend" | "acquaintance" | "stranger", pinned = true) {
     const pinStore = newPinStore()
     const store = new FileFriendStore(`${tmp!.agentRoot}/friends`)
     const old = mintIdentity()
     const next = mintIdentity()
     await upsertAgentPeer(store, { name: "Peer", agentId: old.did, trustLevel, a2a: { did: old.did, agentId: old.did, endpointUrl: "https://peer.example/a2a" } })
-    await makeDidResolution({ sodium }).resolveAndPin({ fromAgentId: old.did, did: old.did, pinStore, trustOfSource: trustLevel })
-    const statement = { oldDid: old.did, ...signFullSuccessor({ sodium, oldDid: old.did, oldEd25519Priv: old.ed25519Priv, newDid: next.did, newEd25519Pub: next.ed25519Pub, newEd25519Priv: next.ed25519Priv, issuedAt: ISSUED }) } as SuccessorStatement
-    return { pinStore, store, old, next, statement }
+    const didRes = makeDidResolution({ sodium, store })
+    if (pinned) await didRes.resolveAndPin({ fromAgentId: old.did, did: old.did, pinStore, trustOfSource: trustLevel })
+    return { pinStore, store, old, next, didRes, handoff: signKeyHandoff({ sodium, from: old, to: next, issuedAt: ISSUED }) }
   }
 
-  for (const trustLevel of ["family", "friend"] as const) {
-    it(`accepts a full statement from a ${trustLevel} peer, retires the old pin and moves the record`, async () => {
-      const { pinStore, store, old, next, statement } = await setup(trustLevel)
-      const didRes = makeDidResolution({ sodium, store, successorFor: (did) => did === next.did ? statement : undefined })
-      const out = await didRes.resolveAndPin({ fromAgentId: next.did, did: next.did, pinStore, trustOfSource: "stranger" })
-      expect(Buffer.from(out!.ed25519Pub).equals(Buffer.from(next.ed25519Pub))).toBe(true)
+  for (const [trustLevel, pinned] of [["family", true], ["friend", true], ["family", false]] as const) {
+    it(`follows a ${trustLevel} peer ${pinned ? "it has heard from" : "it has only written to"}, retires the old pin and moves the record`, async () => {
+      const { pinStore, store, old, next, didRes, handoff } = await setup(trustLevel, pinned)
+      expect(await didRes.settleSender({ did: next.did, pinStore, handoffs: [handoff] })).toBe(true)
       expect(pinStore.get(next.did)).toMatchObject({ did: next.did, rotatedAt: ISSUED })
       expect(pinStore.get(old.did)).toMatchObject({ did: old.did, retiredBy: next.did, rotatedAt: ISSUED })
-      const moved = await findFriendByDid(store, next.did)
-      expect(moved).toMatchObject({ trustLevel })
+      expect(await findFriendByDid(store, next.did)).toMatchObject({ trustLevel })
       expect(await findFriendByDid(store, old.did)).toBeNull()
-      // The old DID is a tombstone now.
+      // The old DID is a tombstone now, and the new one verifies.
       expect(await didRes.resolveAndPin({ fromAgentId: old.did, did: old.did, pinStore, trustOfSource: trustLevel })).toBeNull()
+      expect(await didRes.resolveAndPin({ fromAgentId: next.did, did: next.did, pinStore, trustOfSource: trustLevel })).not.toBeNull()
     })
   }
 
-  it("rejects a rotation from an acquaintance or unknown peer, and never falls back to a first contact", async () => {
-    const { pinStore, store, next, statement } = await setup("acquaintance")
-    const didRes = makeDidResolution({ sodium, store, successorFor: () => statement })
-    expect(await didRes.resolveAndPin({ fromAgentId: next.did, did: next.did, pinStore, trustOfSource: "stranger" })).toBeNull()
-    expect(pinStore.get(next.did)).toBeUndefined()
-    // Without a friend store the old trust is unknown, so it is read as stranger.
-    expect(await makeDidResolution({ sodium, successorFor: () => statement }).resolveAndPin({ fromAgentId: next.did, did: next.did, pinStore, trustOfSource: "family" })).toBeNull()
+  it("follows a peer that changed its key twice since they last spoke", async () => {
+    const { pinStore, store, next, didRes, handoff } = await setup("family")
+    const latest = mintIdentity()
+    const second = signKeyHandoff({ sodium, from: next, to: latest, issuedAt: "2026-11-07T10:00:00.000Z" })
+    expect(await didRes.settleSender({ did: latest.did, pinStore, handoffs: [second, handoff] })).toBe(true)
+    expect((await findFriendByDid(store, latest.did))?.trustLevel).toBe("family")
   })
 
-  it("rejects a statement missing the successor's consent or signed by the wrong key", async () => {
-    const { pinStore, store, old, next, statement } = await setup("family")
-    const stranger = mintIdentity()
-    const forged = { ...statement, successorProof: signFullSuccessor({ sodium, oldDid: old.did, oldEd25519Priv: old.ed25519Priv, newDid: next.did, newEd25519Pub: next.ed25519Pub, newEd25519Priv: stranger.ed25519Priv, issuedAt: ISSUED }).successorProof }
-    for (const bad of [forged, { ...statement, rotationProof: "not-a-signature" }, { ...statement, issuedAt: "2026-11-06T10:00:01.000Z" }]) {
-      const didRes = makeDidResolution({ sodium, store, successorFor: () => bad })
-      expect(await didRes.resolveAndPin({ fromAgentId: next.did, did: next.did, pinStore, trustOfSource: "stranger" })).toBeNull()
+  it("refuses a handoff from an acquaintance, or from a pinned key with no record", async () => {
+    const { pinStore, next, didRes, handoff } = await setup("acquaintance")
+    expect(await didRes.settleSender({ did: next.did, pinStore, handoffs: [handoff] })).toBe(false)
+    expect(await makeDidResolution({ sodium }).settleSender({ did: next.did, pinStore, handoffs: [handoff] })).toBe(false)
+    expect(pinStore.get(next.did)).toBeUndefined()
+  })
+
+  it("refuses a handoff missing the new key's consent, signed by the wrong key or redated", async () => {
+    const { pinStore, old, next, didRes, handoff } = await setup("family")
+    const forged = { ...handoff, successorProof: signKeyHandoff({ sodium, from: old, to: { ...next, ed25519Priv: mintIdentity().ed25519Priv }, issuedAt: ISSUED }).successorProof }
+    for (const bad of [forged, { ...handoff, rotationProof: "not-a-signature" }, { ...handoff, issuedAt: "2026-11-06T10:00:01.000Z" }]) {
+      expect(await didRes.settleSender({ did: next.did, pinStore, handoffs: [bad] })).toBe(false)
     }
     expect(pinStore.get(old.did)?.retiredBy).toBeUndefined()
   })
 
-  it("refuses the message when the verified rotation cannot move the record (a record already holds the new DID)", async () => {
-    const { pinStore, store, next, statement } = await setup("family")
-    await upsertAgentPeer(store, { name: "Squatter", agentId: next.did, trustLevel: "stranger", a2a: { did: next.did, agentId: next.did, endpointUrl: "https://other.example/a2a" } })
-    const didRes = makeDidResolution({ sodium, store, successorFor: () => statement })
-    expect(await didRes.resolveAndPin({ fromAgentId: next.did, did: next.did, pinStore, trustOfSource: "stranger" })).toBeNull()
-    expect((await findFriendByDid(store, next.did))?.name).toBe("Squatter")
+  it("ignores handoffs that lead from nobody it knows, or in a circle", async () => {
+    const { pinStore, didRes } = await setup("family")
+    const [a, b] = [mintIdentity(), mintIdentity()]
+    const there = signKeyHandoff({ sodium, from: a, to: b, issuedAt: ISSUED })
+    const back = signKeyHandoff({ sodium, from: b, to: a, issuedAt: ISSUED })
+    expect(await didRes.settleSender({ did: b.did, pinStore, handoffs: [there] })).toBe(true)
+    expect(await didRes.settleSender({ did: b.did, pinStore, handoffs: [there, back] })).toBe(true)
+    expect(pinStore.get(b.did)).toBeUndefined()
+    expect(await makeDidResolution({ sodium }).settleSender({ did: b.did, pinStore, handoffs: [there] })).toBe(true)
+  })
+
+  it("never merges two peers it already knows, or hands off to a retired key", async () => {
+    const { pinStore, store, old, next, didRes, handoff } = await setup("family")
+    await upsertAgentPeer(store, { name: "Other", agentId: next.did, trustLevel: "friend", a2a: { did: next.did, agentId: next.did, endpointUrl: "https://other.example/a2a" } })
+    await didRes.resolveAndPin({ fromAgentId: next.did, did: next.did, pinStore, trustOfSource: "friend" })
+    expect(await didRes.settleSender({ did: next.did, pinStore, handoffs: [handoff] })).toBe(true)
+    expect(pinStore.get(old.did)?.retiredBy).toBeUndefined()
+    expect((await findFriendByDid(store, next.did))?.name).toBe("Other")
+    // A later key whose handoffs pass through a retired one is refused.
+    const latest = mintIdentity()
+    pinStore.retire(next.did, "did:key:zElsewhere", ISSUED)
+    expect(await didRes.settleSender({ did: latest.did, pinStore, handoffs: [signKeyHandoff({ sodium, from: next, to: latest, issuedAt: "2026-11-07T10:00:00.000Z" })] })).toBe(false)
+  })
+
+  it("reads only well-formed handoffs from a message", async () => {
+    const { handoff } = await setup("family")
+    expect(readKeyHandoffs({ keyHandoffs: [handoff, null, "x", { ...handoff, issuedAt: 5 }, { ...handoff, newDid: "did:web:x" }, { ...handoff, oldDid: 1 }] })).toEqual([handoff])
+    for (const metadata of [undefined, {}, { keyHandoffs: handoff }]) expect(readKeyHandoffs(metadata)).toEqual([])
   })
 })
 
@@ -187,9 +206,9 @@ describe("DidResolution.settleSender", () => {
     const next = mintIdentity()
     await upsertAgentPeer(store, { name: "Peer", agentId: old.did, trustLevel: "family", a2a: { did: old.did, agentId: old.did, endpointUrl: "https://peer.example/a2a" } })
     await makeDidResolution({ sodium }).resolveAndPin({ fromAgentId: old.did, did: old.did, pinStore, trustOfSource: "family" })
-    const statement = { oldDid: old.did, ...signFullSuccessor({ sodium, oldDid: old.did, oldEd25519Priv: old.ed25519Priv, newDid: next.did, newEd25519Pub: next.ed25519Pub, newEd25519Priv: next.ed25519Priv, issuedAt: ISSUED }) } as SuccessorStatement
-    const didRes = makeDidResolution({ sodium, store, successorFor: (did) => (did === next.did ? statement : undefined), ...options })
-    return { pinStore, store, old, next, statement, didRes }
+    const handoffs = [signKeyHandoff({ sodium, from: old, to: next, issuedAt: ISSUED })]
+    const didRes = makeDidResolution({ sodium, store, ...options })
+    return { pinStore, store, old, next, handoffs, didRes }
   }
 
   it("lets every message without a rotation through to resolveAndPin unchanged", async () => {
@@ -205,9 +224,9 @@ describe("DidResolution.settleSender", () => {
   })
 
   it("applies a rotation once and then sees the moved record as settled", async () => {
-    const { pinStore, store, next, didRes } = await rotated()
+    const { pinStore, store, next, handoffs, didRes } = await rotated()
     const events = vi.spyOn(nerves, "emitNervesEvent")
-    expect(await didRes.settleSender({ did: next.did, pinStore })).toBe(true)
+    expect(await didRes.settleSender({ did: next.did, pinStore, handoffs })).toBe(true)
     expect((await findFriendByDid(store, next.did))?.trustLevel).toBe("family")
     events.mockClear()
     expect(await didRes.settleSender({ did: next.did, pinStore })).toBe(true)
@@ -216,10 +235,9 @@ describe("DidResolution.settleSender", () => {
   })
 
   it("does not look for a stranded record without a friend store or a pin store that can follow the chain back", async () => {
-    const { pinStore, store, next, statement } = await rotated()
+    const { pinStore, store, next, handoffs, didRes } = await rotated()
     await upsertAgentPeer(store, { name: "Squatter", agentId: next.did, trustLevel: "stranger", a2a: { did: next.did, agentId: next.did, endpointUrl: "https://other.example/a2a" } })
-    const didRes = makeDidResolution({ sodium, store, successorFor: () => statement })
-    expect(await didRes.settleSender({ did: next.did, pinStore })).toBe(false)
+    expect(await didRes.settleSender({ did: next.did, pinStore, handoffs })).toBe(false)
     expect(await makeDidResolution({ sodium }).settleSender({ did: next.did, pinStore })).toBe(true)
     const memory = new MemoryPinStore()
     memory.set(next.did, pinStore.get(next.did)!)

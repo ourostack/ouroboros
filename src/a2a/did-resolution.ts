@@ -9,28 +9,9 @@ import {
   type Sodium,
 } from "@ouro.bot/friends/a2a-client"
 import { createHash } from "node:crypto"
-import type { FriendRecord, FriendStore, TrustLevel } from "@ouro.bot/friends"
+import { isTrustedLevel, type FriendRecord, type FriendStore, type TrustLevel } from "@ouro.bot/friends"
 import { emitNervesEvent } from "../nerves/runtime"
-
-/**
- * A signed successor statement: the peer's OLD key names its new DID and key (`rotationProof`, from friends'
- * `signSuccessor`), and the NEW key consents to succeed the old DID (`successorProof`, from `signSuccessorConsent`),
- * both over the same `issuedAt`. friends verifies both signatures and that `issuedAt` is newer than the old pin's last
- * rotation, so a statement cannot be replayed.
- */
-export interface SuccessorStatement {
-  oldDid: string
-  rotationProof: string
-  successorProof: string
-  issuedAt: string
-}
-
-/**
- * A host-owned channel that supplies the successor statement for a DID seen for the first time, if one exists. The
- * friends wire has no carrier for a statement, so in the production inbound path none is presented (this is omitted)
- * and a new DID is a first contact. Tests, and a later carrier, inject statements here.
- */
-export type SuccessorStatementResolver = (newDid: string, newEd25519Pub: Uint8Array) => SuccessorStatement | undefined
+import type { KeyHandoff } from "./key-handoff"
 
 /** A pin store that can name the DID that rotated to a given DID (`FileA2APinStore`). Without it, a record left behind by
  * a rotation is not looked for. */
@@ -48,8 +29,6 @@ export interface MakeDidResolutionInput {
   sodium: Sodium
   /** The friend store, so an accepted rotation moves the peer's record (and its trust) to the new DID. */
   store?: FriendStore
-  /** Optional host successor-statement channel. Omitted ⇒ no rotation (production). */
-  successorFor?: SuccessorStatementResolver
   /** The agent's name, used in the fix command an owner notice names. */
   agentName?: string
   /** Tells the owner when a verified rotation leaves the peer's friend record behind. Omitted: only nerves records it. */
@@ -60,11 +39,11 @@ export interface MakeDidResolutionInput {
 export interface HarnessDidResolution extends DidResolution {
   /**
    * Settle the sender's DID before its trust is read, so a message is judged against the record it belongs to: apply
-   * an accepted rotation that arrives with the first message from a new DID, and finish a rotation whose record did not
+   * the signed handoffs that arrive with the first message from a new DID, and finish a rotation whose record did not
    * follow its pins. Returns false when the message must be refused (`resolve_failed`): a presented rotation was
    * rejected, or the record still cannot follow.
    */
-  settleSender(args: { did: string; pinStore: PinStore }): Promise<boolean>
+  settleSender(args: { did: string; pinStore: PinStore; handoffs?: KeyHandoff[] }): Promise<boolean>
 }
 
 type RecordMoveFailure = Extract<ApplyRotationResult, { ok: false }>["reason"]
@@ -90,14 +69,11 @@ function refused(fromAgentId: string, reason: string, message: string): null {
  * consumes. friends calls it with the SIGNED sender DID as both `fromAgentId` and `did`, so pins are keyed by DID:
  *   unparseable or empty DID, or a retired pin  → refused (null)
  *   pinned                                       → the pinned key (a did:key's key cannot change under the same DID)
- *   not pinned, with a successor statement       → `evaluateRotation` from the old DID (at the OLD record's trust);
- *                                                  accepted: `applyAcceptedRotation` moves the record, then the new key
- *                                                  rejected: refused, never a silent first contact
- *   not pinned, no statement                     → first contact (TOFU `pinOnFirstContact`)
- * The receive paths call `settleSender` first, so by the time `resolveAndPin` runs a rotation is already applied.
+ *   not pinned                                   → first contact (TOFU `pinOnFirstContact`)
+ * The receive paths call `settleSender` first, so by the time `resolveAndPin` runs a key handoff is already applied.
  */
 export function makeDidResolution(input: MakeDidResolutionInput): HarnessDidResolution {
-  const { sodium, store, successorFor } = input
+  const { sodium, store } = input
   const toldOwner = new Set<string>()
 
   /** Tell the owner, once per rotation, that the record could not follow and how to fix it. */
@@ -154,21 +130,31 @@ export function makeDidResolution(input: MakeDidResolutionInput): HarnessDidReso
     return false
   }
 
-  /** Judge a successor statement for an unpinned DID and, when accepted, move the record. */
-  async function rotateIn(pinStore: PinStore, did: string, ed25519Pub: Uint8Array, statement: SuccessorStatement): Promise<boolean> {
+  /** Judge a signed handoff to an unpinned DID and, when accepted, move the record. */
+  async function rotateIn(pinStore: PinStore, handoff: KeyHandoff): Promise<boolean> {
+    const { oldDid, newDid } = handoff
     // A rotation is judged at the trust of the peer the OLD DID belongs to: the new DID itself is still unknown.
-    const oldRecord = store ? await store.findByExternalId("a2a-agent", statement.oldDid) : null
+    const oldRecord = store ? await store.findByExternalId("a2a-agent", oldDid) : null
     const oldTrust: TrustLevel = oldRecord?.trustLevel ?? "stranger"
+    // A trusted peer this agent has only ever written to has no pin yet. Its DID is its key, so the record names the key.
+    if (!pinStore.get(oldDid) && isTrustedLevel(oldTrust)) pinOnFirstContact({ pinStore, fromAgentId: oldDid, did: oldDid, ed25519Pub: parseDidKey(oldDid)!.ed25519Pub })
+    // friends pins every sender, trusted or not, so a message that came without its handoff left a pin that says no more
+    // than the DID itself. It must not block the handoff, so the judge does not see it.
+    const judged: PinStore = {
+      get: (did) => (did === newDid && pinStore.get(did)?.retiredBy === undefined ? undefined : pinStore.get(did)),
+      set: (did, pinned) => pinStore.set(did, pinned),
+      retire: (did, retiredBy, rotatedAt) => pinStore.retire(did, retiredBy, rotatedAt),
+    }
     const decision = evaluateRotation({
       sodium,
-      pinStore,
-      fromAgentId: statement.oldDid,
+      pinStore: judged,
+      fromAgentId: oldDid,
       trustOfSource: oldTrust,
-      newDid: did,
-      newEd25519Pub: ed25519Pub,
-      rotationProof: statement.rotationProof,
-      successorProof: statement.successorProof,
-      issuedAt: statement.issuedAt,
+      newDid,
+      newEd25519Pub: parseDidKey(newDid)!.ed25519Pub,
+      rotationProof: handoff.rotationProof,
+      successorProof: handoff.successorProof,
+      issuedAt: handoff.issuedAt,
     })
     if (decision.decision !== "accepted") {
       emitNervesEvent({
@@ -177,19 +163,36 @@ export function makeDidResolution(input: MakeDidResolutionInput): HarnessDidReso
         event: "channel.a2a_rotation_rejected",
         message: "A2A key rotation rejected",
         /* v8 ignore next -- the new DID has no pin, so evaluateRotation cannot call it unchanged @preserve */
-        meta: { oldDid: statement.oldDid, newDid: did, trustOfSource: oldTrust, reason: decision.decision === "rejected" ? decision.reason : decision.decision },
+        meta: { oldDid, newDid, trustOfSource: oldTrust, reason: decision.decision === "rejected" ? decision.reason : decision.decision },
       })
       return false
     }
     // Accepted means the old record is family or friend, which was read from `store`, so both are present.
-    if (!(await moveRecord(store!, pinStore, statement.oldDid, did, oldRecord!))) return false
+    if (!(await moveRecord(store!, pinStore, oldDid, newDid, oldRecord!))) return false
     emitNervesEvent({
       component: "channels",
       event: "channel.a2a_rotation_accepted",
       message: "A2A signed key rotation accepted",
-      meta: { oldDid: statement.oldDid, newDid: did, trustOfSource: oldTrust },
+      meta: { oldDid, newDid, trustOfSource: oldTrust },
     })
     return true
+  }
+
+  /**
+   * The handoffs that lead to `did` from a DID this agent already knows, oldest first. Empty when they lead from no
+   * known DID, so an unknown sender's handoffs change nothing and it stays a first contact.
+   */
+  async function handoffsFromKnownDid(pinStore: PinStore, did: string, handoffs: KeyHandoff[]): Promise<KeyHandoff[]> {
+    const chain: KeyHandoff[] = []
+    let current = did
+    while (chain.length < MAX_PREDECESSOR_HOPS) {
+      const step = handoffs.find((handoff) => handoff.newDid === current)
+      if (!step) return []
+      chain.unshift(step)
+      if (pinStore.get(step.oldDid) || await store?.findByExternalId("a2a-agent", step.oldDid)) return chain
+      current = step.oldDid
+    }
+    return []
   }
 
   /**
@@ -224,14 +227,19 @@ export function makeDidResolution(input: MakeDidResolutionInput): HarnessDidReso
   }
 
   return {
-    async settleSender({ did, pinStore }): Promise<boolean> {
-      const parsed = parseDidKey(did)
+    async settleSender({ did, pinStore, handoffs = [] }): Promise<boolean> {
       // An unusable DID is refused by `resolveAndPin` itself.
-      if (!parsed) return true
+      if (!parseDidKey(did)) return true
       const pinned = pinStore.get(did)
-      if (pinned) return pinned.rotatedAt !== undefined && pinned.retiredBy === undefined ? finishMove(pinStore, did) : true
-      const statement = successorFor?.(did, parsed.ed25519Pub)
-      return statement ? rotateIn(pinStore, did, parsed.ed25519Pub, statement) : true
+      if (pinned?.retiredBy !== undefined) return true
+      if (pinned?.rotatedAt !== undefined) return finishMove(pinStore, did)
+      const chain = await handoffsFromKnownDid(pinStore, did, handoffs)
+      // A pinned sender with its own friend record is already a peer in its own right: a handoff must not merge the two.
+      if (pinned && chain.length > 0 && await store?.findByExternalId("a2a-agent", did)) return true
+      for (const handoff of chain) {
+        if (!(await rotateIn(pinStore, handoff))) return false
+      }
+      return true
     },
 
     async resolveAndPin(args: {
@@ -256,19 +264,15 @@ export function makeDidResolution(input: MakeDidResolutionInput): HarnessDidReso
         return refused(fromAgentId, decision.decision === "rejected" ? decision.reason : "key_changed", "A2A DID resolve refused (pinned key differs)")
       }
 
-      const statement = successorFor?.(did, parsed.ed25519Pub)
-      if (!statement) {
-        // First contact (TOFU): accept + pin the (did, key) under fromAgentId.
-        pinOnFirstContact({ pinStore, fromAgentId, did, ed25519Pub: parsed.ed25519Pub })
-        emitNervesEvent({
-          component: "channels",
-          event: "channel.a2a_pin_first_contact",
-          message: "A2A DID pinned on first contact",
-          meta: { fromAgentId, did },
-        })
-        return { ed25519Pub: parsed.ed25519Pub }
-      }
-      return (await rotateIn(pinStore, did, parsed.ed25519Pub, statement)) ? { ed25519Pub: parsed.ed25519Pub } : null
+      // First contact (TOFU): accept + pin the (did, key) under fromAgentId.
+      pinOnFirstContact({ pinStore, fromAgentId, did, ed25519Pub: parsed.ed25519Pub })
+      emitNervesEvent({
+        component: "channels",
+        event: "channel.a2a_pin_first_contact",
+        message: "A2A DID pinned on first contact",
+        meta: { fromAgentId, did },
+      })
+      return { ed25519Pub: parsed.ed25519Pub }
     },
   }
 }

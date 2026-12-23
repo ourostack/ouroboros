@@ -1,0 +1,1 @@
+- An agent now follows a trusted agent that changes its A2A key on purpose. A handoff signed by the old and the new key travels with the message, and the friend record and its trust move to the new key by themselves. A handoff that fails its check is refused, and one from an unknown agent changes nothing.

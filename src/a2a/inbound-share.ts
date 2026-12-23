@@ -20,6 +20,7 @@ import {
 import { emitNervesEvent } from "../nerves/runtime"
 import type { HarnessDidResolution } from "./did-resolution"
 import type { A2AIdentity } from "./identity"
+import { readKeyHandoffs } from "./key-handoff"
 import { bindingWindowsWithinRetention } from "./seen-ledger"
 import type { A2AMessage } from "./types"
 import type { DidMismatch } from "./refusals"
@@ -110,7 +111,7 @@ async function didMismatch(message: A2AMessage, senderDid: string, store: Friend
  *      one whose record did not follow, BEFORE trust is read, so the first message
  *      after a rotation is judged against the moved record. A rejected rotation, or
  *      a record that still cannot follow ⇒ `resolve_failed`, nothing consumed. (A
- *      successor statement carries its own two signatures, so applying it before
+ *      key handoff carries its own two signatures, so applying it before
  *      this message's signature is checked gives a forger nothing.)
  *   4. `findFriendByDid(store, verifiedDid)` — read trust off that record; an
  *      unknown DID ⇒ `stranger` (never a default-up).
@@ -162,7 +163,7 @@ export async function receiveInboundShare(
   }
 
   const verifiedDid = opened.fromAgentId
-  if (!(await deps.didResolution.settleSender({ did: verifiedDid, pinStore: deps.pinStore }))) {
+  if (!(await deps.didResolution.settleSender({ did: verifiedDid, pinStore: deps.pinStore, handoffs: readKeyHandoffs(message.metadata) }))) {
     emitNervesEvent({
       component: "channels",
       event: "channel.a2a_inbound_rejected",
