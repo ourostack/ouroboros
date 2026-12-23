@@ -63,12 +63,15 @@ RUN chown root:root /etc/ouro /etc/ouro/github_known_hosts /usr/local/libexec/ou
   && chmod 0440 /etc/sudoers.d/ouro-sync \
   && visudo -cf /etc/sudoers.d/ouro-sync
 COPY assets/sanctuary-host-launcher.sh /opt/ouro/deploy/unraid/sanctuary-host-launcher.sh
-RUN chown -R 10001:10001 /opt/ouro /home/ouro
-# The runtime policy names the product module to load, so the agent (10001) must not be able to change it.
-RUN chown root:root /opt/ouro/container-runtime.json && chmod 0444 /opt/ouro/container-runtime.json
+RUN chown -R 10001:10001 /home/ouro
+# /opt/ouro stays root's: the agent (10001) runs its own program and dependencies but can't change them, nor the runtime
+# policy that names the product module to load. Its data is in /home/ouro.
+RUN chmod 0444 /opt/ouro/container-runtime.json
 
 USER 10001:10001
 ENV HOME=/home/ouro
+# As the agent: every program file must be readable, and none writable.
+RUN test -z "$(find /opt/ouro ! -type l \( -writable -o ! -readable \) -print -quit)"
 RUN BW_VERIFY_ROOT="$(mktemp -d)" \
   && trap 'rm -rf -- "$BW_VERIFY_ROOT"' 0 \
   && mkdir "$BW_VERIFY_ROOT/appdata" \

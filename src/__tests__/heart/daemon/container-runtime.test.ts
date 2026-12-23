@@ -54,10 +54,13 @@ describe("container runtime policy", () => {
 
   it("keeps the product choice out of the agent's reach in the image", () => {
     const dockerfile = fs.readFileSync("deploy/unraid/Dockerfile", "utf8")
-    const chownAll = dockerfile.indexOf("RUN chown -R 10001:10001 /opt/ouro /home/ouro")
-    const rootOwned = dockerfile.indexOf("RUN chown root:root /opt/ouro/container-runtime.json && chmod 0444 /opt/ouro/container-runtime.json")
-    expect(chownAll).toBeGreaterThan(-1)
-    expect(rootOwned).toBeGreaterThan(chownAll)
+    // The agent runs as 10001, so nothing in /opt/ouro may ever be handed to it; the build then proves it as that user.
+    expect(dockerfile).toContain("RUN chown -R 10001:10001 /home/ouro\n")
+    expect(dockerfile).not.toMatch(/chown[^\n]*\/opt\/ouro/u)
+    expect(dockerfile).not.toContain("--chown")
+    expect(dockerfile).toContain("RUN chmod 0444 /opt/ouro/container-runtime.json\n")
+    const proof = dockerfile.indexOf('RUN test -z "$(find /opt/ouro ! -type l \\( -writable -o ! -readable \\) -print -quit)"')
+    expect(proof).toBeGreaterThan(dockerfile.indexOf("USER 10001:10001"))
   })
 
   it("uses the packaged default path and distinguishes a missing policy from read failures", () => {
