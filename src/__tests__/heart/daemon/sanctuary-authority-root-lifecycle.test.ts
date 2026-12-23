@@ -1672,7 +1672,7 @@ describe("in-place authority upgrade", () => {
     })
     const lifecycleFor = () => new SanctuaryAuthorityRootLifecycle(JSON.parse(fs.readFileSync(f.p(`${rootPath}/activation.json`), "utf8")), f.rootOptions)
     // The installed package can take a rollback across a change of the Butler's name (it has #1983 and M2 step 4b).
-    const renameReady = (markers = BUTLER_RENAME_PREDECESSOR_MARKERS) => { for (const [file, marker] of markers) f.write(`${rootPath}/package/${file}`, `/* ${marker} */`) }
+    const renameReady = (markers: readonly (readonly [string, string])[] = BUTLER_RENAME_PREDECESSOR_MARKERS) => { for (const [file, marker] of markers) f.write(`${rootPath}/package/${file}`, `/* ${marker} */`) }
     return { ...f, resident, bundleOps, failing, nextRequest, manifest: upgradeManifest, snapshot, lifecycleFor, renameReady, setPending: (value: boolean) => { pendingMigration = value } }
   }
   function readEpoch(f: { p: (name: string) => string }) {
@@ -2057,7 +2057,7 @@ describe("in-place authority upgrade", () => {
     expect(migrate.slice(migrate.indexOf("--operation"))).toEqual(["--operation", "migrate", "--rollback-image-id", digest("new-image"), "--target-image-id", digest("next-image"), "--butler-name", target])
   })
 
-  it.each([["sanctuary", "butler"], ["butler", "sanctuary"]] as const)("refuses to rename the Butler from %s to %s while the installed release can't take the rollback", async (running, target) => {
+  it.each([["sanctuary", "butler", ""], ["butler", "sanctuary", "node_modules/@ouro.bot/cli/"]] as const)("refuses to rename the Butler from %s to %s while the installed release can't take the rollback", async (running, target, harnessAt) => {
     const f = await upgradeFixture()
     if (running === "butler") butlerImages.add(digest("new-image"))
     if (target === "butler") butlerImages.add(digest("next-image"))
@@ -2069,7 +2069,9 @@ describe("in-place authority upgrade", () => {
     expect(f.snapshot()).toEqual(before)
     expect(f.bundleOps).toEqual([])
 
-    f.renameReady()
+    // The harness's half is in the image's own dist, or in node_modules when the image is from the Butler's own repository.
+    const [his, [file, marker]] = BUTLER_RENAME_PREDECESSOR_MARKERS
+    f.renameReady([his, [`${harnessAt}${file}`, marker]])
     await f.lifecycle.upgrade({ targetImageId: digest("next-image"), imageReference: nextReference })
     expect(f.bundleOps).toEqual(["migrate", "commit"])
   })

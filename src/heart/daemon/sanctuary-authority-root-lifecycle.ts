@@ -1059,9 +1059,10 @@ export class SanctuaryAuthorityRootLifecycle {
   #offset(): string { return `${this.#hostBundle()}/${OFFSET}` }
   /** Whether the package at `root` can be rolled back to across a change of the Butler's name (BUTLER_RENAME_PREDECESSOR_MARKERS). */
   #packageTakesRename(root: string): boolean {
-    return BUTLER_RENAME_PREDECESSOR_MARKERS.every(([file, marker]) => {
-      try { return fs.readFileSync(this.#p(`${root}/${file}`), "utf8").includes(marker) } catch { return false }
-    })
+    // An image from the Butler's own repository has the harness, and so the harness's half of the list, in node_modules.
+    return BUTLER_RENAME_PREDECESSOR_MARKERS.every(([file, marker]) => [file, `node_modules/@ouro.bot/cli/${file}`].some((place) => {
+      try { return fs.readFileSync(this.#p(`${root}/${place}`), "utf8").includes(marker) } catch { return false }
+    }))
   }
   /** The Butler an image runs, from its own ENTRYPOINT. */
   #imageButler(imageId: string): ButlerAgentName {

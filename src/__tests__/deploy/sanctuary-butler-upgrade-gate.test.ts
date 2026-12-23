@@ -1005,6 +1005,8 @@ describe("the Butler's name follows the image", () => {
     it.each([["sanctuary", "butler"], ["butler", "sanctuary"]])("lets a rename from %s to %s through only when the running release can take its rollback", (running, target) => {
       expect(upgrade.renamePredecessorProblem(running, target, ready)).toBeNull()
       expect(upgrade.renamePredecessorProblem(running, target, () => null)).toBe(`this upgrade renames the Butler from ${running} to ${target}, but the running release cannot take a rollback across that rename (its deploy/unraid/migrate-sanctuary-bundle.mjs and dist/heart/external-events/router.js predate it). Ship a release from after M2 step 4b ("Butler: what the rename needs first") with the name unchanged first, then the release that renames it`)
+      // An image from the Butler's own repository keeps the harness in node_modules; its own dist only forwards to it.
+      expect(upgrade.renamePredecessorProblem(running, target, release({ "deploy/unraid/migrate-sanctuary-bundle.mjs": "--butler-name", "dist/heart/external-events/router.js": "module.exports = require()", "node_modules/@ouro.bot/cli/dist/heart/external-events/router.js": "externalEventAwaitRecordPath" }))).toBeNull()
       // An M2 step 4a release: it has --butler-name but not the event Await lookup.
       expect(upgrade.renamePredecessorProblem(running, target, release({ "deploy/unraid/migrate-sanctuary-bundle.mjs": "--butler-name" }))).toContain("(its dist/heart/external-events/router.js predate it)")
     })
@@ -1012,8 +1014,8 @@ describe("the Butler's name follows the image", () => {
       const lifecycle = await import("../../heart/daemon/sanctuary-authority-root-lifecycle")
       expect(upgrade.BUTLER_RENAME_PREDECESSOR_MARKERS).toEqual(lifecycle.BUTLER_RENAME_PREDECESSOR_MARKERS)
       for (const [file, marker] of upgrade.BUTLER_RENAME_PREDECESSOR_MARKERS as Array<[string, string]>) {
-        const sourceFile = file.replace(/^dist\//u, "src/").replace(/\.js$/u, ".ts")
-        expect(fs.readFileSync(path.resolve(__dirname, "../../..", sourceFile), "utf8")).toContain(marker)
+        const held = file.startsWith("dist/") ? Object.keys(await import("../../heart/external-events/router")).join() : fs.readFileSync(path.resolve(__dirname, "../../..", file), "utf8")
+        expect(held).toContain(marker)
       }
     })
     it("is checked by preflight, the upgrade before it stages anything, and the install", () => {

@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto"
 import { spawn, spawnSync } from "node:child_process"
 import * as fs from "node:fs"
+import { isBuiltin } from "node:module"
 import * as os from "node:os"
 import * as path from "node:path"
 import * as ts from "typescript"
@@ -2369,20 +2370,16 @@ describe("Sanctuary acceptance harness", () => {
     const dir = root()
     const compiledRoot = path.join(dir, "compiled")
     const harnessPath = path.join(compiledRoot, "heart", "daemon", "sanctuary-acceptance-harness.cjs")
-    const nervesPath = path.join(compiledRoot, "nerves", "runtime.js")
-    const residentPath = path.join(compiledRoot, "senses", "sanctuary-authority-resident.js")
     fs.mkdirSync(path.dirname(harnessPath), { recursive: true })
-    fs.mkdirSync(path.dirname(nervesPath), { recursive: true })
-    fs.mkdirSync(path.dirname(residentPath), { recursive: true })
     const source = fs.readFileSync(path.join(process.cwd(), "src", "heart", "daemon", "sanctuary-acceptance-harness.ts"), "utf8")
     const compiled = ts.transpileModule(source, { compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 } }).outputText
     fs.writeFileSync(harnessPath, compiled)
-    fs.writeFileSync(nervesPath, "exports.emitNervesEvent = () => {};\n")
-    fs.writeFileSync(residentPath, "module.exports = {};\n")
-    for (const unusedSelectionModule of ["node_modules/@ouro.bot/friends/index.js", "repertoire/relationship-authorization.js", "repertoire/tools.js", "products/butler.js"]) {
-      const modulePath = path.join(compiledRoot, unusedSelectionModule)
+    // The race needs none of the modules this one loads, wherever they come from, so each is a stand-in whose exports do nothing.
+    for (const { fileName } of ts.preProcessFile(compiled, true, true).importedFiles) {
+      if (isBuiltin(fileName)) continue
+      const modulePath = fileName.startsWith(".") ? path.resolve(path.dirname(harnessPath), `${fileName}.js`) : path.join(compiledRoot, "node_modules", `${fileName}.js`)
       fs.mkdirSync(path.dirname(modulePath), { recursive: true })
-      fs.writeFileSync(modulePath, "module.exports = {};\n")
+      fs.writeFileSync(modulePath, "module.exports = new Proxy({}, { get: () => () => undefined })\n")
     }
     const evidencePath = path.join(dir, "claim.json")
     const mutationPath = path.join(dir, "mutations.log")
