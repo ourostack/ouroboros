@@ -55,6 +55,11 @@ export interface OuroProduct {
    * last open one, may clear the risk and close the Care; any other leaves the risk for the agent to review.
    */
   explainsCareRisk?(incident: CareIncidentBinding): boolean
+  /**
+   * The owner's standing policy as it is now, for an external event's disposition that says it follows one: the policy's
+   * version and the keys it has something to say about. A throw refuses the disposition.
+   */
+  standingPolicy?(agentRoot: string): ProductStandingPolicy
   /** What the agent reads about itself (J7). */
   status?: ProductStatus
   /**
@@ -100,6 +105,11 @@ export interface ProductA2A {
   }
   /** File failure reports from escalation peers, and confirm each one to the owner once the running version carries its fix. */
   escalation?: boolean
+}
+
+export interface ProductStandingPolicy {
+  version: number
+  keys: readonly string[]
 }
 
 /** A notice for the owner: its id keeps a retry from sending it twice. */

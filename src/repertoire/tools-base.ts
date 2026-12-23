@@ -4,7 +4,6 @@ import type { BridgeRecord, BridgeSessionRef } from "../heart/bridges/store";
 import type { ActiveWorkFrame } from "../heart/active-work";
 import type { FlightRecorderProducedRef, HabitPermissionEnvelope, HabitSurfaceAttempt } from "../arc/flight-recorder";
 import type { RsvpHabitRuntimePolicy } from "../rsvp/habit-policy";
-import type { RoutineActionRequester } from "../heart/steward-policy";
 import type { ApprovalOwnerBinding } from "../heart/approval-store";
 import type { ProductToolContext } from "../heart/product/types";
 import type { McpToolBinding } from "./mcp-manager";
@@ -47,7 +46,6 @@ export { ponderTool, observeTool, settleTool, restTool, speakTool } from "./tool
 // Re-export renderInnerProgressStatus for consumers
 export { renderInnerProgressStatus } from "./tools-session";
 export { routineActionDenied, SELF_FRIEND_ID } from "./relationship-authorization";
-export type { RoutineActionRequester } from "../heart/steward-policy";
 
 export interface CodingFeedbackTarget {
   send: (message: string) => Promise<void>;
@@ -238,9 +236,9 @@ export interface ToolContext extends ProductToolContext {
     checkoutId: string;
     reservationToken: string;
   };
-  /** Immutable standing-policy selection made before this exact tool dispatch. */
+  /** Immutable standing-policy selection made before this exact tool dispatch. The requester's shape is the product's own. */
   routineActionSelection?: Readonly<
-    | { kind: "standing"; agentRoot: string; key: string; target: string; expectedPolicyVersion: number; expectedDesiredStateVersion: number; expectedGrantVersion: number; requester: RoutineActionRequester; authorizationVersion: number }
+    | { kind: "standing"; agentRoot: string; key: string; target: string; expectedPolicyVersion: number; expectedDesiredStateVersion: number; expectedGrantVersion: number; requester: object; authorizationVersion: number }
     | { kind: "denied"; reason: string }
   >;
   /** Set by core only while it runs a call the owner approved, for a tool that declares `ownerApproval`: what the approval is bound to. */

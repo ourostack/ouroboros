@@ -7,7 +7,7 @@ import type { ToolContext, ToolDefinition, ToolDoorCard, ToolErrorCard } from ".
 import { routineActionDenied } from "./relationship-authorization"
 import { authorizeRestartApprovalRequester, authorizeRoutineActionRequester, restartOwnerApproval, routineActionRequester } from "./unraid-restart-requester"
 import { canonicalApprovalArguments } from "../heart/approval-store"
-import { inspectRoutineActionGrant } from "../heart/steward-policy"
+import { inspectRoutineActionGrant, type RoutineActionRequester } from "../heart/steward-policy"
 import { ApprovalExecutionFailedError } from "../heart/tool-approval"
 import { advanceObligation, createObligation, findPendingObligationForRequest, markObligationReturnReady, type Obligation } from "../arc/obligations"
 import type { UnraidRestartExecution } from "./unraid-restart"
@@ -390,8 +390,10 @@ function verifyApprovedRestart(result: string): void {
 }
 
 function householdRepairObligation(selection: ToolContext["routineActionSelection"], target: string): Obligation | null {
-  if (selection?.kind !== "standing" || selection.requester.kind !== "household_request") return null
-  const { agentRoot, requester } = selection
+  if (selection?.kind !== "standing") return null
+  const { agentRoot } = selection
+  const requester = selection.requester as RoutineActionRequester
+  if (requester.kind !== "household_request") return null
   const existing = findPendingObligationForRequest(agentRoot, { requestId: requester.requestId, owedTo: requester.origin })
   if (existing) return existing
   return createObligation(agentRoot, {
@@ -598,7 +600,8 @@ export const unraidToolDefinitions: ToolDefinition[] = [
       if (ctx.routineActionSelection) {
         if (!ctx.agentRoot) return denied("routine action authorization is unavailable")
         if (ctx.agentRoot !== ctx.routineActionSelection.agentRoot) return denied("routine action agent root changed")
-        const { key, expectedPolicyVersion, expectedDesiredStateVersion, expectedGrantVersion, requester, authorizationVersion } = ctx.routineActionSelection
+        const { key, expectedPolicyVersion, expectedDesiredStateVersion, expectedGrantVersion, authorizationVersion } = ctx.routineActionSelection
+        const requester = ctx.routineActionSelection.requester as RoutineActionRequester
         if (ctx.routineActionSelection.target !== target) return denied("routine action arguments changed")
         const decision = inspectRoutineActionGrant(ctx.agentRoot, { key, action: "unraid.container.restart", target, expectedPolicyVersion, expectedDesiredStateVersion, expectedGrantVersion, requester, authorizationVersion })
         if (!decision.allowed) return denied(decision.reason)

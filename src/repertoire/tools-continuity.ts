@@ -2,7 +2,7 @@ import * as path from "node:path";
 import * as fs from "node:fs";
 import { getAgentRoot, getAgentName } from "../heart/identity";
 import { commitExternalEventDisposition, externalEventAwaitRecordPath, getExternalEventRoot, readExternalEventRecord } from "../heart/external-events/router";
-import { productExplainsCareRisk } from "../heart/product/active";
+import { productExplainsCareRisk, productStandingPolicy } from "../heart/product/active";
 import { emitNervesEvent } from "../nerves/runtime";
 import { readRecentEpisodes, emitEpisode } from "../arc/episodes";
 import { bindCareIncident, createCare, projectCareEvidence, readActiveCares, readCares, resolveCare, resolveCareIncident, updateCare, upsertCareForIncident } from "../arc/cares";
@@ -10,7 +10,6 @@ import { readPresence, readPeerPresence } from "../arc/presence";
 import { captureIntention, resolveIntention, dismissIntention } from "../arc/intentions";
 import type { ToolContext, ToolDefinition } from "./tools-base";
 import { withCode } from "./tool-error-code";
-import { readStewardPolicy } from "../heart/steward-policy";
 import { parseAwaitFile } from "../heart/awaiting/await-parser";
 
 const externalEventDispositionProperties = {
@@ -93,14 +92,14 @@ function prepareExternalEventDisposition(a: Record<string, unknown>, ctx?: ToolC
   const actionRefs = Array.isArray(a.actionRefs) ? a.actionRefs.map(String) : [];
   const verificationRefs = Array.isArray(a.verificationRefs) ? a.verificationRefs.map(String) : [];
   const agentRoot = getAgentRoot();
-  const policy = readStewardPolicy(agentRoot);
+  const policy = productStandingPolicy(agentName, agentRoot);
   let stewardPolicy: import("../heart/external-events/router").ExternalEventDisposition["stewardPolicy"];
   if (policyKind === "none") {
     stewardPolicy = { kind: "none" };
   } else {
     const key = String(a.stewardPolicyKey ?? "").trim();
     if (!key) throw new Error(withCode("External event disposition is invalid", "disposition-invalid"));
-    if (policy.version !== policyVersion || (!policy.desiredStates[key] && !policy.routineActionGrants[key])) {
+    if (policy?.version !== policyVersion || !policy.keys.includes(key)) {
       throw new Error(withCode("External event steward policy is not the exact current key/version", "policy-not-current"));
     }
     stewardPolicy = { kind: "current", key, version: policyVersion };
