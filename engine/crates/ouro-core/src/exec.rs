@@ -15,7 +15,8 @@ pub const MAX_SHELL_TIMEOUT_MS: u64 = 600_000;
 #[derive(Debug, Default)]
 struct TurnSignals {
     cancelled: AtomicBool,
-    steering: Mutex<Vec<String>>,
+    /// Each piece of guidance: its words, and the pictures that go with them.
+    steering: Mutex<Vec<(String, Vec<ContentBlock>)>>,
     beats: AtomicU64,
     /// The limit of each tool call under way that can say nothing for long, by its number.
     limits: Mutex<Vec<(u64, Duration)>>,
@@ -111,9 +112,14 @@ impl CancelToken {
 
     /// Queues guidance for the running turn. Blank text is ignored.
     pub fn steer(&self, text: impl Into<String>) {
+        self.steer_with(text, Vec::new());
+    }
+
+    /// [`Self::steer`], with the pictures the words describe.
+    pub fn steer_with(&self, text: impl Into<String>, pictures: Vec<ContentBlock>) {
         let text = text.into();
         if !text.trim().is_empty() {
-            self.steering().push(text);
+            self.steering().push((text, pictures));
         }
     }
 
@@ -124,11 +130,17 @@ impl CancelToken {
 
     /// Drains queued guidance in arrival order. The turn loop calls this to deliver it; a host
     /// calls it after a turn returns to pick up guidance that arrived too late for that turn.
-    pub fn take_steering(&self) -> Vec<String> {
+    pub fn take_guidance(&self) -> Vec<(String, Vec<ContentBlock>)> {
         std::mem::take(&mut *self.steering())
     }
 
-    fn steering(&self) -> MutexGuard<'_, Vec<String>> {
+    /// The words of [`Self::take_guidance`], which it drains the same way.
+    pub fn take_steering(&self) -> Vec<String> {
+        let guidance = self.take_guidance().into_iter();
+        guidance.map(|(text, _)| text).collect()
+    }
+
+    fn steering(&self) -> MutexGuard<'_, Vec<(String, Vec<ContentBlock>)>> {
         self.0
             .root()
             .steering

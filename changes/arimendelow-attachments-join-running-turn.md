@@ -1,0 +1,4 @@
+- A photo, file or voice note sent while the agent is working now joins the running turn with its content, and so does what the person sends after it. Before, it waited for a turn of its own and held up every later message. A voice note joins once it is transcribed. A file that could not be downloaded is named with the reason.
+- A reaction no longer holds up the messages sent after it.
+- A Teams smiley reaches the agent as the emoji itself, or its name for a custom one, where it was written in the message, instead of as a small picture.
+- On iMessage, a slow photo download no longer holds up the messages after it.

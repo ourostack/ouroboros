@@ -6,6 +6,7 @@ use crate::activity::{
 };
 use crate::card::choice_from_value;
 use crate::hub::Hub;
+use crate::smiley;
 use crate::token::TokenProvider;
 use ouro_chat_sense::reaction::from_platform;
 use ouro_sense_sdk::{AttachmentRef, ContentBlock, InboundParams};
@@ -294,6 +295,8 @@ pub fn candidates(act: &Activity) -> Vec<Candidate> {
     let service_origin = origin_of(&act.service_url);
     let mut out = Vec::new();
     let mut seen_urls = HashSet::new();
+    // Teams sends a smiley's picture too; the text already says it.
+    let smileys: HashSet<String> = act.html().flat_map(smiley::folders).collect();
     for (i, a) in act.attachments.iter().enumerate() {
         let name = a.name.clone().unwrap_or_else(|| format!("attachment-{i}"));
         let ct = normalize_mime(&a.content_type);
@@ -321,6 +324,7 @@ pub fn candidates(act: &Activity) -> Vec<Candidate> {
         } else if !ct.starts_with("text/html")
             && !ct.starts_with("application/vnd.microsoft.card")
             && let Some(url) = a.content_url.as_deref().filter(|u| !u.is_empty())
+            && !smileys.contains(smiley::folder(url))
             && seen_urls.insert(url.to_string())
         {
             let needs_bot_token = (service_origin.is_some() && origin_of(url) == service_origin)
@@ -336,17 +340,11 @@ pub fn candidates(act: &Activity) -> Vec<Candidate> {
     // Some Teams clients embed pasted inline images only as `<img src="...">` inside a `text/html`
     // attachment. Extract trusted Teams/service-origin image URLs without duplicating ones already
     // declared in explicit attachments.
-    for (i, a) in act.attachments.iter().enumerate() {
-        if !normalize_mime(&a.content_type).starts_with("text/html") {
-            continue;
-        }
-        let Some(html) = a.content.as_str() else {
-            continue;
-        };
-        for (j, url) in extract_html_img_srcs(html).into_iter().enumerate() {
+    for (i, html) in act.html().enumerate() {
+        for (j, url) in smiley::img_srcs(html).enumerate() {
             let trusted = (service_origin.is_some() && origin_of(&url) == service_origin)
                 || is_trusted_teams_media_host(&url);
-            if trusted && seen_urls.insert(url.clone()) {
+            if trusted && !smileys.contains(smiley::folder(&url)) && seen_urls.insert(url.clone()) {
                 out.push(Candidate {
                     url,
                     name: format!("inline-image-{i}-{j}"),
@@ -395,58 +393,6 @@ fn mime_for_extension(ext: &str) -> &'static str {
             ouro_sense_sdk::media::mime_for_extension(other).unwrap_or("application/octet-stream")
         }
     }
-}
-
-fn extract_html_img_srcs(html: &str) -> Vec<String> {
-    let mut urls = Vec::new();
-    let lower = html.to_ascii_lowercase();
-    let mut offset = 0;
-    while let Some(rel) = lower[offset..].find("<img") {
-        let tag_start = offset + rel;
-        let Some(tag_end_rel) = lower[tag_start..].find('>') else {
-            break;
-        };
-        let tag_end = tag_start + tag_end_rel;
-        let tag_orig = &html[tag_start..tag_end];
-        let tag_lower = &lower[tag_start..tag_end];
-        if let Some(src_rel) = find_attr_value(tag_orig, tag_lower, "src") {
-            let unescaped = src_rel.replace("&amp;", "&");
-            if !unescaped.is_empty() {
-                urls.push(unescaped);
-            }
-        }
-        offset = tag_end + 1;
-    }
-    urls
-}
-
-fn find_attr_value(tag_orig: &str, tag_lower: &str, attr: &str) -> Option<String> {
-    let needle = format!("{attr}=");
-    let mut start = 0;
-    while let Some(rel) = tag_lower[start..].find(&needle) {
-        let pos = start + rel;
-        let boundary_ok = pos == 0 || tag_lower.as_bytes()[pos - 1].is_ascii_whitespace();
-        let val_start = pos + needle.len();
-        if boundary_ok && val_start < tag_orig.len() {
-            let rest = &tag_orig[val_start..];
-            if let Some(quoted) = rest.strip_prefix('"') {
-                if let Some(end) = quoted.find('"') {
-                    return Some(quoted[..end].trim().to_string());
-                }
-            } else if let Some(quoted) = rest.strip_prefix('\'') {
-                if let Some(end) = quoted.find('\'') {
-                    return Some(quoted[..end].trim().to_string());
-                }
-            } else {
-                let end = rest
-                    .find(|c: char| c.is_ascii_whitespace())
-                    .unwrap_or(rest.len());
-                return Some(rest[..end].trim().to_string());
-            }
-        }
-        start = val_start;
-    }
-    None
 }
 
 #[derive(Debug, Clone)]

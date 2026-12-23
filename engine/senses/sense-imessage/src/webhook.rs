@@ -2,7 +2,7 @@
 //! deduplicates deliveries, stages attachments safely to disk, and forwards `InboundParams`.
 
 use crate::api::{BlueBubblesApi, ChatInfo};
-use crate::event::{ParsedEvent, parse_webhook_event};
+use crate::event::{AttachmentDescriptor, ParsedEvent, parse_webhook_event};
 use crate::outbound::lock;
 use ouro_sense_sdk::media;
 use ouro_sense_sdk::telemetry::{Level, TelemetryEvent, TelemetrySink};
@@ -49,6 +49,18 @@ impl Reply {
             retry_after: None,
             body: body.into(),
         }
+    }
+}
+
+/// A message on its way to the host, its files not fetched yet.
+pub(crate) struct Message {
+    params: InboundParams,
+    pending_attachments: Vec<AttachmentDescriptor>,
+}
+
+impl Message {
+    pub(crate) fn has_files(&self) -> bool {
+        !self.pending_attachments.is_empty()
     }
 }
 
@@ -124,18 +136,27 @@ impl Webhook {
     }
 
     pub fn handle(&self, presented_secret: Option<&str>, raw_body: &[u8]) -> Reply {
-        if !self.verify_secret(presented_secret) {
-            return Reply::text(401, "unauthorized");
+        self.open(presented_secret, raw_body)
+            .map_or_else(|reply| reply, |message| self.hand_over(message))
+    }
+
+    /// The message in a posted event, or the answer to one that brings the host nothing.
+    pub(crate) fn open(&self, secret: Option<&str>, raw_body: &[u8]) -> Result<Message, Reply> {
+        if !self.verify_secret(secret) {
+            return Err(Reply::text(401, "unauthorized"));
         }
-        match serde_json::from_slice::<Value>(raw_body) {
-            Ok(body) => self.accept(body),
-            Err(_) => Reply::text(400, "invalid json"),
-        }
+        let body = serde_json::from_slice(raw_body);
+        self.read(body.map_err(|_| Reply::text(400, "invalid json"))?)
     }
 
     /// Hands the host one BlueBubbles event. 200: the host has it or nothing in it is for the
     /// agent; 400: it can't be read; 429 or 503: try again later.
-    pub(crate) fn accept(&self, mut body: Value) -> Reply {
+    pub(crate) fn accept(&self, body: Value) -> Reply {
+        self.read(body)
+            .map_or_else(|reply| reply, |message| self.hand_over(message))
+    }
+
+    fn read(&self, mut body: Value) -> Result<Message, Reply> {
         self.fetch_missing_parts(&mut body);
         let parsed = match parse_webhook_event(&body, now_ms()) {
             Ok(p) => p,
@@ -150,7 +171,7 @@ impl Webhook {
                     .attr("guid", body["data"]["guid"].clone())
                     .attr("error", e.as_str()),
                 );
-                return Reply::text(400, &e);
+                return Err(Reply::text(400, &e));
             }
         };
         let ParsedEvent::Inbound {
@@ -158,12 +179,24 @@ impl Webhook {
             pending_attachments,
         } = parsed
         else {
-            return Reply::text(200, "ignored");
+            return Err(Reply::text(200, "ignored"));
         };
         if lock(&self.seen).contains(&params.idempotency_key) {
-            return Reply::text(200, "duplicate");
+            return Err(Reply::text(200, "duplicate"));
         }
         self.hydrate_group(&mut params);
+        Ok(Message {
+            params: *params,
+            pending_attachments,
+        })
+    }
+
+    /// Fetches a message's files and hands it to the host.
+    pub(crate) fn hand_over(&self, message: Message) -> Reply {
+        let Message {
+            mut params,
+            pending_attachments,
+        } = message;
         if !pending_attachments.is_empty() {
             let mut staged = Vec::new();
             let mut errors = Vec::new();

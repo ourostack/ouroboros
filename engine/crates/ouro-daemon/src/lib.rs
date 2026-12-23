@@ -73,7 +73,7 @@ use ouro_providers::wire::is_context_overflow;
 use ouro_providers::{HttpTransport, TransportConfig, UreqTransport, model_context_window};
 use ouro_sandbox::Sandbox;
 use ouro_sense_host::host::Host;
-use ouro_sense_host::media::{DEFAULT_MAX_VLM_BYTES, StagedMedia, magic_matches};
+use ouro_sense_host::media::{StagedMedia, magic_matches, read_vlm_image_bytes};
 use ouro_sense_host::steer::{ActiveTurn, SteerError, SteerReceipt};
 use proprioception::steering::Steering;
 use resume::Found;
@@ -82,7 +82,6 @@ use sha2::{Digest, Sha256};
 use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, HashMap};
-use std::io::Read as _;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
@@ -985,38 +984,6 @@ fn spoken_text(message: &Message) -> String {
 fn counts(diagnostics: &[Diagnostic]) -> Value {
     let n = |sev| diagnostics.iter().filter(|d| d.severity == sev).count();
     json!({"error": n(Severity::Error), "warning": n(Severity::Warning), "info": n(Severity::Info)})
-}
-
-fn read_vlm_image_bytes(
-    path: &Path,
-    mime: &str,
-    max_bytes: u64,
-) -> std::result::Result<Vec<u8>, &'static str> {
-    let meta = std::fs::metadata(path).map_err(|_| "unreadable")?;
-    if !meta.is_file() {
-        return Err("not_regular_file");
-    }
-    if meta.len() == 0 {
-        return Err("empty");
-    }
-    if meta.len() > max_bytes {
-        return Err("exceeds_max_vlm_bytes");
-    }
-    let file = std::fs::File::open(path).map_err(|_| "open_failed")?;
-    let mut bytes = Vec::with_capacity(usize::try_from(meta.len()).unwrap_or(0));
-    file.take(max_bytes + 1)
-        .read_to_end(&mut bytes)
-        .map_err(|_| "read_failed")?;
-    if bytes.is_empty() {
-        return Err("empty");
-    }
-    if bytes.len() as u64 > max_bytes {
-        return Err("exceeds_max_vlm_bytes");
-    }
-    if !magic_matches(mime, &bytes) {
-        return Err("magic_mismatch");
-    }
-    Ok(bytes)
 }
 
 /// Saved session history names each image by a `session-media:<sha256 hex>` handle for a
@@ -4932,24 +4899,9 @@ impl Daemon {
         if !req.message.is_empty() {
             blocks.push(ContentBlock::text(&req.message));
         }
-        for item in &req.media {
-            if !item.vlm_safe
-                || !matches!(
-                    item.mime.as_str(),
-                    "image/png" | "image/jpeg" | "image/gif" | "image/webp"
-                )
-            {
-                continue;
-            }
-            match read_vlm_image_bytes(&item.original, &item.mime, DEFAULT_MAX_VLM_BYTES) {
-                Ok(bytes) => {
-                    let b64 = B64.encode(&bytes);
-                    blocks.push(ContentBlock::media(
-                        format!("data:{};base64,{b64}", item.mime),
-                        item.mime.clone(),
-                        item.name.clone().or_else(|| Some(item.handle.clone())),
-                    ));
-                }
+        for item in req.media.iter().filter(|item| item.vlm_safe) {
+            match item.block() {
+                Ok(block) => blocks.push(block),
                 Err(reason) => {
                     self.sink.emit(
                         TelemetryEvent::new(

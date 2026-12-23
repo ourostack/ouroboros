@@ -11,10 +11,14 @@
 
 use crate::preview::Ffmpeg;
 use crate::transcribe::Transcriber;
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD;
+use ouro_core::ContentBlock;
 use ouro_sense_sdk::AttachmentRef;
 pub use ouro_sense_sdk::media::sniff_mime;
 use ouro_sense_sdk::media::{extension_for_mime, mime_for_extension};
 use sha2::{Digest, Sha256};
+use std::io::Read as _;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -128,6 +132,50 @@ impl StagedMedia {
             self.original.display()
         )
     }
+
+    /// The image itself, as a model is sent it.
+    pub fn block(&self) -> Result<ContentBlock, &'static str> {
+        let bytes = read_vlm_image_bytes(&self.original, &self.mime, DEFAULT_MAX_VLM_BYTES)?;
+        let alt = self.name.clone().unwrap_or_else(|| self.handle.clone());
+        Ok(ContentBlock::media(
+            format!("data:{};base64,{}", self.mime, STANDARD.encode(bytes)),
+            self.mime.clone(),
+            Some(alt),
+        ))
+    }
+}
+
+/// Reads an image a model is sent, when its bytes are the type and size they should be.
+pub fn read_vlm_image_bytes(
+    path: &Path,
+    mime: &str,
+    max_bytes: u64,
+) -> Result<Vec<u8>, &'static str> {
+    let meta = std::fs::metadata(path).map_err(|_| "unreadable")?;
+    if !meta.is_file() {
+        return Err("not_regular_file");
+    }
+    if meta.len() == 0 {
+        return Err("empty");
+    }
+    if meta.len() > max_bytes {
+        return Err("exceeds_max_vlm_bytes");
+    }
+    let file = std::fs::File::open(path).map_err(|_| "open_failed")?;
+    let mut bytes = Vec::with_capacity(usize::try_from(meta.len()).unwrap_or(0));
+    file.take(max_bytes + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|_| "read_failed")?;
+    if bytes.is_empty() {
+        return Err("empty");
+    }
+    if bytes.len() as u64 > max_bytes {
+        return Err("exceeds_max_vlm_bytes");
+    }
+    if !magic_matches(mime, &bytes) {
+        return Err("magic_mismatch");
+    }
+    Ok(bytes)
 }
 
 /// What the model reads for an attachment the host could not use: what it was, where it said
@@ -182,7 +230,6 @@ pub fn validate(
     // Trust the file, not the claim.
     let mut head = [0u8; 16];
     let n = {
-        use std::io::Read;
         let mut f =
             std::fs::File::open(&real).map_err(|e| MediaError::Unreadable(e.to_string()))?;
         f.read(&mut head)
