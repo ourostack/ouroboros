@@ -782,6 +782,13 @@ describe("Unraid typed read tools", () => {
       expect(restartContainer).not.toHaveBeenCalled()
     })
 
+    it("keeps one tool's captured denial from refusing a tool that takes no standing grant", async () => {
+      const { context, relationship, listContainers } = fixture("owner")
+      const relationshipAuthorization = { ...relationship, advertisedToolNames: ["unraid_list_containers"] }
+      await execTool("unraid_list_containers", {}, { ...context, relationshipAuthorization, routineActionSelection: { kind: "denied", reason: "restart refused" } })
+      expect(listContainers).toHaveBeenCalledOnce()
+    })
+
     it("rejects a selection moved to another agent root even when policy and requester values match", async () => {
       const original = fixture("owner")
       const other = fixture("owner")
