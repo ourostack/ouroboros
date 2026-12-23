@@ -2163,6 +2163,9 @@ export class TwilioOpenAIRealtimeMediaStreamSession implements TwilioMediaStream
   private friendStore: FileFriendStore | undefined
   private resolvedContext: ResolvedContext | undefined
   private sessionMessages: OpenAI.ChatCompletionMessageParam[] = []
+  private pendingLocalSession = false
+  private localInstructions?: Promise<string>
+  private localSessionClosed?: Promise<void>
   private playbackState: RealtimePlaybackState | undefined
   private playbackMarkIndex = 0
   private readonly playbackMarks = new Map<string, RealtimePlaybackMark>()
@@ -2223,15 +2226,16 @@ export class TwilioOpenAIRealtimeMediaStreamSession implements TwilioMediaStream
     })
   }
 
-  end(silent?: string): void {
+  end(silent?: string): void | Promise<void> {
     this.close(silent)
     this.socket.close()
+    return this.localSessionClosed
   }
 
   /** End cleanly by choice: utterances with no spoken reply settle as silent, while unplayed speech fails. */
-  leave(reason?: string): void {
+  leave(reason?: string): void | Promise<void> {
     this.utterances?.hangingUp(reason)
-    this.end()
+    return this.end()
   }
 
   /** Feed a raw Twilio message that arrived before this session attached (the bridge holds the first `start`). */
@@ -2290,6 +2294,7 @@ export class TwilioOpenAIRealtimeMediaStreamSession implements TwilioMediaStream
             remotePhone: this.from || undefined,
             callSid: this.callSid,
           })
+      if (local && this.closed) return
       this.friendId = voiceContext.friendId
       this.friendStore = voiceContext.friendStore
       this.resolvedContext = voiceContext.resolved
@@ -2351,6 +2356,7 @@ export class TwilioOpenAIRealtimeMediaStreamSession implements TwilioMediaStream
     const bootstrapContext = this.ensureVoiceToolContext()
     const instructionsPromise = this.buildInstructions()
       .catch(() => realtimeBootstrapInstructions(this.options.agentName))
+    if (this.identity.local) this.localInstructions = instructionsPromise
     const toolsPromise = prepareRealtimeToolContext(bootstrapContext).catch((error) => {
       emitNervesEvent({
         level: "error", component: "senses", event: "senses.voice_twilio_realtime_tool_config_error",
@@ -2535,7 +2541,7 @@ export class TwilioOpenAIRealtimeMediaStreamSession implements TwilioMediaStream
     })
   }
 
-  /* v8 ignore start -- unchanged instruction and hangup transport owners @preserve */
+  /* v8 ignore start -- unchanged instruction loading @preserve */
   private async buildInstructions(): Promise<string> {
     setAgentName(this.options.agentName)
     const agentRoot = resolveTwilioPhoneAgentRoot(this.options)
@@ -2555,14 +2561,21 @@ export class TwilioOpenAIRealtimeMediaStreamSession implements TwilioMediaStream
       realtimeVoiceSpeed: this.options.openaiRealtime ? realtimeVoiceSpeed(this.options.openaiRealtime) : undefined,
       realtimeModel: this.options.openaiRealtime?.model,
     })
+    /* v8 ignore stop */
     this.sessionMessages = existing?.messages && existing.messages.length > 0
       ? existing.messages
       : [{ role: "system", content: realtimeSystem }]
-    if (!existing) saveSession(this.sessionPath, this.sessionMessages)
+    // A new room has no transcript yet. Taking the lease and syncing a system-only file here
+    // blocks both the opening update and its bootstrap timer. Save it with the first words or on close.
+    if (!existing) {
+      if (this.identity.local) this.pendingLocalSession = true
+      else saveSession(this.sessionPath, this.sessionMessages)
+    }
 
     return realtimeSystem
   }
 
+  /* v8 ignore start -- unchanged hangup transport @preserve */
   private requestHangupFromTool(): void {
     if (!this.hangupRequested) {
       this.floor.apply({ type: "hangup.requested", atMs: Date.now(), reason: "voice_end_call" })
@@ -3297,20 +3310,25 @@ export class TwilioOpenAIRealtimeMediaStreamSession implements TwilioMediaStream
     const content = text.trim()
     if (!content || !this.sessionPath) return
     this.sessionMessages.push({ role, content })
+    this.saveTranscript()
+  }
+
+  private saveTranscript(): void {
     try {
       saveSession(this.sessionPath, this.sessionMessages)
+      this.pendingLocalSession = false
     } catch (error) {
       emitNervesEvent({
         level: "error",
         component: "senses",
         event: "senses.voice_transcript_save_error",
-        message: "voice transcript could not be saved; the call continues",
+        message: this.closed ? "voice transcript could not be saved at close" : "voice transcript could not be saved; the call continues",
         meta: { agentName: this.options.agentName, callSid: safeSegment(this.callSid), error: errorMessage(error) },
       })
     }
   }
 
-  /* v8 ignore start -- unchanged hangup and close transport @preserve */
+  /* v8 ignore start -- unchanged hangup transport @preserve */
 
   private completeHangupIfReady(trigger: string): void {
     if (!this.hangupRequested || this.closed) return
@@ -3328,6 +3346,12 @@ export class TwilioOpenAIRealtimeMediaStreamSession implements TwilioMediaStream
     this.closed = true
     this.utterances?.ended(silent)
     this.disclosure?.stop()
+    /* v8 ignore stop */
+    // The transport shuts down live audio synchronously, then awaits this same write on every close.
+    this.localSessionClosed = this.localInstructions?.then(() => {
+      if (this.pendingLocalSession) this.saveTranscript()
+    })
+    /* v8 ignore start -- unchanged socket and timer cleanup @preserve */
     if (this.openaiWs && (this.openaiWs.readyState === WebSocket.OPEN || this.openaiWs.readyState === WebSocket.CONNECTING)) {
       this.openaiWs.close()
     }

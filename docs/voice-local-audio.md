@@ -50,6 +50,8 @@ sox can ignore SIGTERM while it is blocked inside CoreAudio, so shutdown sends S
 
 The agent is told it is in a shared audio room, not on a phone line. The instructions say several people may share the audio, that it cannot tell voices apart, and that it should infer from content and ask when it matters. Participants and occasion are passed as data stated by the person who started the session.
 
+A new room saves its instructions with the first transcript. If no transcript arrives, leaving stops live capture and playback before waiting for the instructions to be saved. The call metadata, including consent for a silent join, is still recorded at startup.
+
 Trust is acquaintance unless the join says the owner is alone (`--owner-alone`). When the owner is alone and the friend is identified, the recorded trust level applies. In every other case the session runs at acquaintance, so tool guardrails behave accordingly. Identity is injected into the session when the join starts. Nothing about the room can raise it.
 
 ## Disclosure
