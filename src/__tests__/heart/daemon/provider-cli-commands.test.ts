@@ -5897,7 +5897,7 @@ describe("provider CLI command execution", () => {
       await expect(save("   ")).rejects.toMatchObject({ code: "provider-credential-unsupported" })
       expect(saved()).toMatchObject({ credentials: { githubToken: "gho_synthetic_bare" } })
 
-      mockProviderCredentials.refreshProviderCredentialPool.mockResolvedValueOnce({ ok: false, reason: "unavailable", poolPath: "p", error: "vault went away" })
+      vi.spyOn(mockVaultDeps.rawSecrets, "set").mockImplementationOnce(() => { throw new Error("vault went away") })
       await expect(save("gho_synthetic_late")).rejects.toMatchObject({ code: "vault-write-failed" })
       await expect(save("gho_synthetic", "SerpentGuide")).rejects.toThrow("no provider credentials")
     } finally {
