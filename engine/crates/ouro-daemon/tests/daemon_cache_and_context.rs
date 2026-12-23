@@ -1165,8 +1165,15 @@ fn a_refused_stored_item_is_named_removed_by_the_recovery_turn_and_the_next_turn
     stored.extend([
         Message::user_text("Batch 7?"),
         Message::assistant_text(" "),
-        Message::user_text("Here is the POISON block."),
-        Message::assistant_text("Noted."),
+        Message::assistant(vec![
+            ContentBlock::Thinking {
+                provider: "anthropic".into(),
+                thinking: "left out of later turns' requests".into(),
+                signature: Some("sig".into()),
+            },
+            ContentBlock::text("Here is the POISON block."),
+        ]),
+        Message::user_text("Noted."),
     ]);
     let poison = stored.len() - 2;
     seed_history(&root, "ledger", &stored);

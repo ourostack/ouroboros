@@ -375,9 +375,7 @@ fn sendable_id(id: &str, seen: &mut HashSet<String>) -> String {
 /// Every tool call is answered by the next user message, results first, under an id unique in
 /// the request: a call that never got a result gets [`UNANSWERED_TOOL_CALL`], and a result
 /// whose call is gone is sent as plain text. An image that can't be loaded or that breaks a
-/// provider's limits goes as a short note. Thinking is kept only after the latest user message
-/// that is more than tool results: its signature is checked by the provider and model that made
-/// it, and a provider needs it only to continue a tool loop. Each wire builder sends only this.
+/// provider's limits goes as a short note. Each wire builder sends only this.
 pub fn sendable_messages(messages: &[Message]) -> Vec<Message> {
     sendable_with_sources(messages)
         .into_iter()
@@ -411,18 +409,11 @@ pub fn sendable_with_sources(messages: &[Message]) -> Vec<(Option<usize>, Messag
     } else {
         MAX_IMAGE_PX
     };
-    let turn_start = messages.iter().rposition(|m| {
-        m.role == Role::User
-            && m.removed.is_none()
-            && (m.content.iter()).any(|b| !matches!(b, ContentBlock::ToolResult { .. }))
-    });
     for (i, m) in messages.iter().enumerate() {
         if m.removed.is_some() {
             continue;
         }
-        let earlier_turn = turn_start.is_some_and(|t| i < t);
         let mut content: Vec<ContentBlock> = (m.content.iter())
-            .filter(|b| !(earlier_turn && b.is_thinking()))
             .filter_map(|b| sendable_block(b, max_px))
             .collect();
         match m.role {
