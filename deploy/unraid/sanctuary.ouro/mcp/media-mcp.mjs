@@ -249,7 +249,7 @@ export async function readLibrary(kind = "any") {
     { value: settled.flatMap((r) => (r.status === "rejected" ? [`library_unavailable: ${r.reason?.message ?? r.reason}`] : [])) })
 }
 
-// Subject matching. People name a film by what it is about as often as by its title: on 2026-11-19 Ari asked for
+// Subject matching. People name a film by what it is about as often as by its title: on 2026-11-19 the owner asked for
 // "that new holmes documentary", which was Radarr 1061, You Can See Everything, and a title-only search said it had
 // never been requested. So after the title matches come tracked items whose overview contains every distinctive
 // word of the query. They are labelled match "subject" with the overview text, and nothing acts on one by itself.
@@ -765,7 +765,7 @@ export function diagnose({ result, chain, entity, kind }) {
                percent_complete: result.download.percent_complete,
                detail: items,
                ...(neverStarted.length ? { never_started: { likely_fix: "blocklist_and_research", items: neverStarted } } : {}),
-               summary: `${facts.join(". ")}. Whether to keep waiting, find another release, or give up is for the household to choose (the owner, family, or a family-trust agent such as Slugger): removing a partial download loses its progress, so this leaves it in place until one of them says to clear it, then media_blocklist_stalled with its queue_ids and go_ahead does.${neverStarted.length ? ` Separately, ${neverStarted.length} download(s) didn't start (${neverStarted.map((i) => i.title ?? "a release").join("; ")}); those can be blocklisted and searched again (blocklist_and_research) without asking.` : ""} media_fill_missing can look for a seeded alternative without deleting the partial first; it removes the partial only after a seeded replacement is grabbed.` }
+               summary: `${facts.join(". ")}. Whether to keep waiting, find another release, or give up is for the household to choose (the owner, family, or a family-trust agent): removing a partial download loses its progress, so this leaves it in place until one of them says to clear it, then media_blocklist_stalled with its queue_ids and go_ahead does.${neverStarted.length ? ` Separately, ${neverStarted.length} download(s) didn't start (${neverStarted.map((i) => i.title ?? "a release").join("; ")}); those can be blocklisted and searched again (blocklist_and_research) without asking.` : ""} media_fill_missing can look for a seeded alternative without deleting the partial first; it removes the partial only after a seeded replacement is grabbed.` }
     }
     const oldest = Math.max(...items.map((i) => i.age_hours))
     return { stuck_stage: "download", stuck_reason: "stalled_no_progress",
@@ -1180,7 +1180,7 @@ export async function mediaBlocklistStalled(a) {
     return true
   })
   // Unasked, only a confirmed-dead download goes (2026-10-05: the only copy, a 75.9% pack, went on "yes please get them").
-  // Anyone in the household or a family-trust agent may say to clear one (2026-12-19: Slugger's go-ahead was refused).
+  // Anyone in the household or a family-trust agent may say to clear one (2026-12-19: such an agent's go-ahead was refused).
   const goAhead = typeof a.go_ahead === "string" ? a.go_ahead.trim() : ""
   if (goAhead && !(Array.isArray(a.queue_ids) && a.queue_ids.length)) {
     return { result: "go_ahead_needs_queue_ids", message: "go_ahead removes only the downloads it names: call again with their queue_ids.", queue: queueReport(rows, a.kind) }
@@ -1196,7 +1196,7 @@ export async function mediaBlocklistStalled(a) {
   }
   if (!targets.length && kept.length) {
     return { result: "kept_downloads", kept, queue: queueReport(rows, a.kind),
-             message: "Nothing removed: these downloads are not confirmed dead, and removing one deletes its progress. A partial download is dead once it moves under 1 MB in 30 minutes, so call again 30 minutes after the first call to confirm. If someone already told you to clear it (the owner, family, or a family-trust agent such as Slugger), call again with its queue_ids and go_ahead set to their words; 'get them' is not a go-ahead to remove. For missing episodes call media_fill_missing instead: it replaces a stalled download only when a seeded alternative exists." }
+             message: "Nothing removed: these downloads are not confirmed dead, and removing one deletes its progress. A partial download is dead once it moves under 1 MB in 30 minutes, so call again 30 minutes after the first call to confirm. If someone already told you to clear it (the owner, family, or a family-trust agent), call again with its queue_ids and go_ahead set to their words; 'get them' is not a go-ahead to remove. For missing episodes call media_fill_missing instead: it replaces a stalled download only when a seeded alternative exists." }
   }
   if (!targets.length) return { result: "nothing_to_blocklist", queue: queueReport(rows, a.kind),
                                 message: rows.length ? "Nothing removed: no download here looks stalled. To check one, call again with its queue_ids; to clear one someone told you to clear, add go_ahead with their words." : "Nothing removed: nothing for this is in the queue.",
@@ -2493,13 +2493,13 @@ const TOOL_LIST = [
   },
   {
     name: "media_blocklist_stalled",
-    description: "Clear stuck downloads for a series or movie already in Sonarr/Radarr: remove stalled queue rows from the download client, blocklist those releases so they are not grabbed again, then search again (research, default true). Use this to clear stuck or stalled downloads; no Jellyseerr request id is needed. Without queue_ids it targets the item's stalled rows; with queue_ids only those, and each must belong to the item. A download still moving, or stalled but not yet confirmed dead, is kept (result kept_downloads) because removing it deletes its progress: a partial download counts as dead once two calls at least 30 minutes apart see it move under 1 MB. When someone has told you to clear a download (the owner, family, or a family-trust agent such as Slugger), pass its queue_ids and go_ahead with their words: it is removed whatever its state. For missing episodes use media_fill_missing instead. Rows of one season pack are removed once; a delete that fails is reported in `failed` and the re-search still runs.",
+    description: "Clear stuck downloads for a series or movie already in Sonarr/Radarr: remove stalled queue rows from the download client, blocklist those releases so they are not grabbed again, then search again (research, default true). Use this to clear stuck or stalled downloads; no Jellyseerr request id is needed. Without queue_ids it targets the item's stalled rows; with queue_ids only those, and each must belong to the item. A download still moving, or stalled but not yet confirmed dead, is kept (result kept_downloads) because removing it deletes its progress: a partial download counts as dead once two calls at least 30 minutes apart see it move under 1 MB. When someone has told you to clear a download (the owner, family, or a family-trust agent), pass its queue_ids and go_ahead with their words: it is removed whatever its state. For missing episodes use media_fill_missing instead. Rows of one season pack are removed once; a delete that fails is reported in `failed` and the re-search still runs.",
     inputSchema: { type: "object", properties: {
       kind: { type: "string", enum: ["series", "movie"] },
       service_id: { type: "number", description: "Sonarr series id or Radarr movie id (media_search_now returns it)." },
       queue_ids: { type: "array", items: { type: "number" } },
       research: { type: "boolean", description: "Search again afterwards. Default true." },
-      go_ahead: { type: "string", description: "The words of whoever told you to clear these downloads: the owner, family, or a family-trust agent such as Slugger. Requires queue_ids. 'Get them' is not a go-ahead to remove." },
+      go_ahead: { type: "string", description: "The words of whoever told you to clear these downloads: the owner, family, or a family-trust agent. Requires queue_ids. 'Get them' is not a go-ahead to remove." },
       dry_run: { type: "boolean", description: "true returns the plan (would_remove) and changes nothing. Default false." },
     }, required: ["kind", "service_id"] },
   },

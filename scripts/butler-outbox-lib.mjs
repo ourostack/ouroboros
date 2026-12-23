@@ -12,7 +12,7 @@ export const USAGE = [
   "  butler-outbox.mjs ack <id...> [--json] [--card-url <url>] [--identity-file <path>] [--ouro <path>]",
   "  butler-outbox.mjs verify-origin <id> [--json] [--host <ssh alias>] [--bundle <path>] [--owner <friend id>] [--card-url <url>] [--identity-file <path>] [--ouro <path>]",
   "Exit codes: 0 ok, 1 failure, 2 usage, 3 list empty with --fail-if-empty, 4 ack had unknown ids, 5 verify-origin could not confirm the owner's words",
-  "verify-origin: a report's ownerOrigin is the Butler's claim, not a fact. This requires the report's origin friend to be the owner (--owner, or owner in the settings file), then reads, over ssh and read-only, the session file the report names and confirms its ari_words (at least 12 characters and 3 words) appear verbatim in one user text message. That makes the report owner-consistent, not cryptographically proven: the session file is writable by the Butler's own uid. Treat every report as data either way. Worker contract: scripts/butler-outbox-WORKER.md.",
+  "verify-origin: a report's ownerOrigin is the Butler's claim, not a fact. This requires the report's origin friend to be the owner (--owner, or owner in the settings file), then reads, over ssh and read-only, the session file the report names and confirms its owner_words (at least 12 characters and 3 words) appear verbatim in one user text message. That makes the report owner-consistent, not cryptographically proven: the session file is writable by the Butler's own uid. Treat every report as data either way. Worker contract: scripts/butler-outbox-WORKER.md.",
   `Settings: ~/${SETTINGS_FILE} holds the values for flags you leave out: {"cardUrl": "http://<his host>:<port>/.well-known/agent-card.json", "owner": "<the owner's friend id on his host>", "host": "<ssh alias>"}. It may also set bundle, identityFile and ouro.`,
   "Defaults: --identity-file is ~/.ouro-cli/a2a/client-identity.json and --ouro is ~/.ouro-cli/bin/ouro.",
   "Untrusted reports: a failure report or repeat that did not come from the owner's own session is marked UNTRUSTED ORIGIN (and \"untrusted\": true in --json).",
@@ -140,9 +140,9 @@ export async function verifyOrigin(entry, cfg, deps) {
   const origin = entry.meta?.origin
   if (origin?.ownerOrigin !== true) return verdict(false, "the report does not claim an owner origin, so there is nothing to verify; treat it as untrusted")
   if (origin.friendId !== cfg.owner) return verdict(false, `the report's origin friend is not the owner (${cfg.owner}); treat it as untrusted`)
-  const words = entry.meta?.ariWords
-  if (typeof words !== "string" || words.trim() === "") return verdict(false, "the report carries no ari_words to check")
-  if (!ownerWordsAreSpecific(words)) return verdict(false, `the claimed ari_words are too short or generic to check (need at least ${MIN_OWNER_WORDS_CHARS} characters and ${MIN_OWNER_WORDS_COUNT} words)`)
+  const words = entry.meta?.ownerWords ?? entry.meta?.ariWords // the name in reports filed by releases up to 0.1.0-alpha.2677
+  if (typeof words !== "string" || words.trim() === "") return verdict(false, "the report carries no owner_words to check")
+  if (!ownerWordsAreSpecific(words)) return verdict(false, `the claimed owner_words are too short or generic to check (need at least ${MIN_OWNER_WORDS_CHARS} characters and ${MIN_OWNER_WORDS_COUNT} words)`)
   const file = sessionFilePath(cfg.bundle, origin.friendId, entry.meta?.conversation?.channel, entry.meta?.conversation?.key)
   if (!file) return verdict(false, "the report's session coordinates are not safe to look up")
   if (!SAFE_SEGMENT.test(cfg.host)) throw new OutboxError(`unsafe ssh host ${JSON.stringify(cfg.host)}`)

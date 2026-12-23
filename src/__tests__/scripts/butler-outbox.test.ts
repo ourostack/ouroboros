@@ -273,7 +273,7 @@ describe("butler-outbox entry module", () => {
 describe("butler-outbox verify-origin", () => {
   const ID = "1760000000000-abc123"
   const FRIEND = "22222222-2222-4222-8222-222222222222"
-  const owned = (extra: Record<string, unknown> = {}) => entry(ID, { meta: { origin: { friendId: OWNER, ownerOrigin: true }, conversation: { channel: "telegram", key: "telegram:12:34" }, ariWords: "turn the porch light on", ...extra } })
+  const owned = (extra: Record<string, unknown> = {}) => entry(ID, { meta: { origin: { friendId: OWNER, ownerOrigin: true }, conversation: { channel: "telegram", key: "telegram:12:34" }, ownerWords: "turn the porch light on", ...extra } })
   const listOf = (e: unknown, more = false) => JSON.stringify({ entries: [e], nextCursor: ID, more })
   const session = (text: unknown, role = "user") => JSON.stringify({ events: [{ role: "assistant", content: "ok" }, { role, content: text }] })
 
@@ -326,8 +326,8 @@ describe("butler-outbox verify-origin", () => {
     const unsafe: Array<[string, Record<string, unknown>]> = [
       ["not owner", { origin: { friendId: FRIEND, ownerOrigin: false } }],
       ["no origin", { origin: undefined }],
-      ["no words", { ariWords: "  " }],
-      ["words missing", { ariWords: undefined }],
+      ["no words", { ownerWords: "  " }],
+      ["words missing", { ownerWords: undefined }],
       ["path traversal", { conversation: { channel: "telegram", key: "../../etc/passwd" } }],
       ["shell characters", { conversation: { channel: "telegram;rm -rf /", key: "k" } }],
       
@@ -402,9 +402,12 @@ describe("butler-outbox verify-origin", () => {
     expect(await run(["verify-origin", ID, "--owner", FRIEND], byFlag.io, byFlag.deps)).toBe(0)
     const bySettings = verifyHarness(listOf(owned({ origin: { friendId: FRIEND, ownerOrigin: true } })), session("turn the porch light on"), { owner: FRIEND })
     expect(await run(["verify-origin", ID], bySettings.io, bySettings.deps)).toBe(0)
-    for (const ariWords of ["ok", "do it now", "twelve-chars-only", "a b"]) {
-      const h = verifyHarness(listOf(owned({ ariWords })), session(`well ${ariWords} please`))
-      expect(await run(["verify-origin", ID], h.io, h.deps), ariWords).toBe(5)
+    // a report filed before the field was renamed
+    const older = verifyHarness(listOf(owned({ ownerWords: undefined, ariWords: "turn the porch light on" })), session("turn the porch light on"))
+    expect(await run(["verify-origin", ID], older.io, older.deps)).toBe(0)
+    for (const ownerWords of ["ok", "do it now", "twelve-chars-only", "a b"]) {
+      const h = verifyHarness(listOf(owned({ ownerWords })), session(`well ${ownerWords} please`))
+      expect(await run(["verify-origin", ID], h.io, h.deps), ownerWords).toBe(5)
       expect(h.sshCalls).toEqual([])
     }
     for (const content of [[{ type: "tool_result", text: "turn the porch light on" }], [{ type: "text", content: [{ type: "text", text: "turn the porch light on" }] }], 5, null]) {

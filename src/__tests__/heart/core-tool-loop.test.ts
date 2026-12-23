@@ -859,7 +859,7 @@ describe("runAgent tool loop guard", () => {
     it("sends at once when report_failure was filed this turn", async () => {
       const execTool = vi.fn(async () => JSON.stringify({ ok: true, filed: "r1" }))
       mockCreate
-        .mockReturnValueOnce(toolCall("report_failure", { ari_words: "set the thermostat to 68", tried: "no thermostat tool", error: "missing tool" }, "call_report"))
+        .mockReturnValueOnce(toolCall("report_failure", { owner_words: "set the thermostat to 68", tried: "no thermostat tool", error: "missing tool" }, "call_report"))
         .mockReturnValueOnce(settleCall(blocked, "call_after"))
       const { result } = await run({ execTool })
       expect(result.outcome).toBe("blocked")

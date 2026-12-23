@@ -22,13 +22,13 @@ export const reportFailureToolDefinition: ToolDefinition = {
       parameters: {
         type: "object",
         properties: {
-          ari_words: { type: "string", description: "What the owner asked for, verbatim from the conversation." },
+          owner_words: { type: "string", description: "What the owner asked for, verbatim from the conversation." },
           tried: { type: "string", description: "What you tried: tool names and arguments, summarized." },
           error: { type: "string", description: "The tool error, or what stopped you." },
           failed_tool: { type: "string", description: "The tool that failed or that you wished existed, if there is one." },
           severity: { type: "string", enum: ["low", "medium", "high"], description: "How much this blocks the owner." },
         },
-        required: ["ari_words", "tried", "error"],
+        required: ["owner_words", "tried", "error"],
         additionalProperties: false,
       },
     },
@@ -38,7 +38,7 @@ export const reportFailureToolDefinition: ToolDefinition = {
     const severity = (["low", "medium", "high"] as const).includes(args.severity as FailureSeverity) ? args.severity as FailureSeverity : "medium"
     const store = new FileFriendStore(path.join(ctx.agentRoot, "friends"))
     const result = await fileFailureReport(ctx.agentRoot, store, {
-      ariWords: text(args.ari_words), tried: text(args.tried), error: text(args.error),
+      ownerWords: text(args.owner_words), tried: text(args.tried), error: text(args.error),
       ...(text(args.failed_tool) ? { failedTool: text(args.failed_tool) } : {}),
       severity,
       origin: { friendId: ctx.currentSession?.friendId ?? null, channel: ctx.currentSession?.channel ?? null, key: ctx.currentSession?.key ?? null },
@@ -60,7 +60,7 @@ export const reportFailureToolDefinition: ToolDefinition = {
   // description (file before you settle) stayed unseen, and the Butler twice told someone no and filed nothing.
   ax: { id: "tool:report_failure", eager: true, group: "turn-escalation", when: "Pick this when a tool you need is missing or keeps failing in a way you can't get around, to hand it to the engineers who fix you.", effect: "write", errors: [
     { code: "no-agent-runtime", means: "This turn runs without an agent home, so there is nowhere to file from.", fix: "Tell the person plainly what failed; the report can be filed from a normal chat later." },
-    { code: "report-not-filed", means: "The report was refused, usually because ari_words, tried or error is missing; the message gives the reason.", fix: "Fill in all three fields and call report_failure again." },
+    { code: "report-not-filed", means: "The report was refused, usually because owner_words, tried or error is missing; the message gives the reason.", fix: "Fill in all three fields and call report_failure again." },
   ] },
 }
 
@@ -69,7 +69,7 @@ async function reportView(agentRoot: string, store: FileFriendStore, record: Fai
   const name = async (id: string) => (await store.get(id))?.name ?? id
   return {
     shortId: record.shortId, status: record.status, filedAt: record.createdAt, lastSeenAt: record.lastSeenAt, occurrences: record.occurrences,
-    asked: record.ariWords, error: record.error, failedTool: record.failedTool,
+    asked: record.ownerWords, error: record.error, failedTool: record.failedTool,
     recipients: await Promise.all(record.recipients.map(name)),
     dispatches: await Promise.all(reportDispatchLog(agentRoot, record).map(async sent => ({ ...sent, to: await name(sent.to) }))),
     ...(record.resolution ? { fix: { version: record.resolution.version, note: record.resolution.note } } : {}),
@@ -104,7 +104,7 @@ export const failureReportsToolDefinition: ToolDefinition = {
       const order = { open: 0, resolved: 1, closed: 2 }
       const reports = listFailureReports(ctx.agentRoot).filter(record => !record.replay)
         .sort((a, b) => order[a.status] - order[b.status] || b.createdAt.localeCompare(a.createdAt))
-      return JSON.stringify({ reports: reports.map(record => ({ shortId: record.shortId, status: record.status, filedAt: record.createdAt, asked: record.ariWords.slice(0, 160) })) })
+      return JSON.stringify({ reports: reports.map(record => ({ shortId: record.shortId, status: record.status, filedAt: record.createdAt, asked: record.ownerWords.slice(0, 160) })) })
     }
     if (!reason) {
       const record = findFailureReport(ctx.agentRoot, id)

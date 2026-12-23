@@ -32,7 +32,7 @@ import { emitNervesEvent } from "../nerves/runtime"
 import type { TelegramApprovalRuntime, TelegramRelayAnswer } from "./telegram-approval-runtime"
 import type { TelegramApprovalTransport } from "./telegram-client"
 
-/** What the relay sends back to Slugger, who tells Ari word for word. */
+/** What the relay sends back to the primary agent, which tells the owner word for word. */
 export type RelayReply =
   | TelegramRelayAnswer
   | "refused:switch_off"
@@ -263,7 +263,7 @@ export function approvalRelayRequestFor(input: {
   const relaySwitch = readApprovalRelaySwitch(input.agentRoot, now)
   if (!relaySwitch.on) return undefined
   const skip = (reason: string): undefined => {
-    emitNervesEvent({ level: "warn", component: "senses", event: "senses.telegram_relay_request_skipped", message: "sent the approval without a relay request; Ari can still tap", meta: { reason } })
+    emitNervesEvent({ level: "warn", component: "senses", event: "senses.telegram_relay_request_skipped", message: "sent the approval without a relay request; the owner can still tap", meta: { reason } })
     return undefined
   }
   // A config that can't be read leaves the card as it would be without the relay; it never stops the card.
