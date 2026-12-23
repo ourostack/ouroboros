@@ -1859,8 +1859,10 @@ describe("ouro CLI execution", () => {
           config: { baseUrl: "https://api.test.com" },
         },
       })
-      const result = await runOuroCli(["auth", "verify", "--agent", tmp.agentName, "--provider", "github-copilot"], deps)
+      const setExitCode = vi.fn()
+      const result = await runOuroCli(["auth", "verify", "--agent", tmp.agentName, "--provider", "github-copilot"], { ...deps, setExitCode })
       expect(result).toBe("github-copilot: failed (token expired)")
+      expect(setExitCode).toHaveBeenCalledWith(1)
     } finally {
       tmp.cleanup()
     }
