@@ -82,15 +82,20 @@ async function openTab(browser, { credential, transport = "usb", shared } = {}) 
   // adds it with the saved number, so a press that somehow fired before its count was saved finds no key and fails
   // rather than signing with a made-up count below the vault's — the very regression this path exists to avoid.
   if (credential && !shared) await page("WebAuthn.addCredential", { authenticatorId, credential: { ...credential, signCount: Math.floor(Date.now() / 1000) } })
+  const evaluate = async (expression) => (await page("Runtime.evaluate", { expression, returnByValue: true, userGesture: true })).result.value
+  const credentials = async () => (await page("WebAuthn.getCredentials", { authenticatorId })).credentials
+  // What the virtual key's counter reads right now (it holds just our one credential); undefined before it is added.
+  // After an assertion this is the number the key last sent, so the caller can keep the vault from falling behind it.
+  const count = async () => { const held = await credentials(); return held.length ? held[0].signCount : undefined }
   const arm = async () => {
     if (!credential || !shared) return
-    const send = await shared.next() // Saves the count and reads it back first; throws, and arm() with it, if that did not land.
+    // Pass the count the key has already reached so a stray assertion since the last press is caught up, then save the
+    // next number and read it back before letting the press fire; a save that did not land throws and stops the press.
+    const send = await shared.next((await count()) ?? 0)
     await page("WebAuthn.removeCredential", { authenticatorId, credentialId: credential.credentialId }).catch(() => {})
     await page("WebAuthn.addCredential", { authenticatorId, credential: { ...credential, signCount: send - 1 } })
   }
-  const evaluate = async (expression) => (await page("Runtime.evaluate", { expression, returnByValue: true, userGesture: true })).result.value
-  const credentials = async () => (await page("WebAuthn.getCredentials", { authenticatorId })).credentials
-  return { page, evaluate, credentials, arm }
+  return { page, evaluate, credentials, count, arm }
 }
 
 /** Deletes every cookie of `site` (a domain such as npmjs.com) except those named in `keep`. */

@@ -228,14 +228,14 @@ describe("sharing a secret", () => {
 describe("shared passkey sign-in", () => {
   // A GitHub passkey the owner shares, its fido2 fields encrypted with the organization key like the GitHub login item.
   type GhPasskeyOptions = { counter?: string; id?: string; username?: string | null; userHandle?: string | null; duplicate?: boolean }
-  function addGhPasskey(account: Awaited<ReturnType<typeof syntheticAccount>>, { counter = "102", id = "gh-pk", username = "arimendelow", userHandle = "user-handle", duplicate = false }: GhPasskeyOptions = {}) {
+  function addGhPasskey(account: Awaited<ReturnType<typeof syntheticAccount>>, { counter = "41", id = "gh-pk", username = "octo-owner", userHandle = "user-handle", duplicate = false }: GhPasskeyOptions = {}) {
     const credentialId = crypto.randomBytes(16)
     const privateKeyPkcs8 = crypto.generateKeyPairSync("ec", { namedCurve: "P-256" }).privateKey.export({ type: "pkcs8", format: "der" }) as Buffer
     const makeCred = () => ({
       credentialId: encrypt(`b64.${crypto.randomBytes(16).toString("base64url")}`, account.orgKey),
       keyValue: encrypt((crypto.generateKeyPairSync("ec", { namedCurve: "P-256" }).privateKey.export({ type: "pkcs8", format: "der" }) as Buffer).toString("base64url"), account.orgKey),
       rpId: encrypt("github.com", account.orgKey),
-      userName: encrypt("arimendelow", account.orgKey),
+      userName: encrypt("octo-owner", account.orgKey),
       counter: encrypt(counter, account.orgKey),
     })
     const fido2Credentials: unknown[] = [{
@@ -243,7 +243,7 @@ describe("shared passkey sign-in", () => {
       keyValue: encrypt(privateKeyPkcs8.toString("base64url"), account.orgKey),
       rpId: encrypt("github.com", account.orgKey),
       ...(userHandle ? { userHandle: encrypt(Buffer.from(userHandle).toString("base64url"), account.orgKey) } : {}),
-      userName: encrypt("arimendelow", account.orgKey),
+      userName: encrypt("octo-owner", account.orgKey),
       counter: encrypt(counter, account.orgKey),
     }]
     if (duplicate) fido2Credentials.push(makeCred()) // two passkeys for github.com in the one item
@@ -268,8 +268,8 @@ describe("shared passkey sign-in", () => {
     const account = await syntheticAccount()
     const { credentialId, privateKeyPkcs8 } = addGhPasskey(account)
     const signin = await sharedPasskeySignIn(configuredAgent(), "github.com", fakeBitwarden(account).deps)
-    expect(signin.username).toBe("arimendelow")
-    expect(signin.counter).toBe(102)
+    expect(signin.username).toBe("octo-owner")
+    expect(signin.counter).toBe(41)
     expect(signin.credential.rpId).toBe("github.com")
     expect(signin.credential.isResidentCredential).toBe(true)
     expect(Buffer.from(signin.credential.credentialId, "base64").equals(credentialId)).toBe(true)
@@ -281,10 +281,10 @@ describe("shared passkey sign-in", () => {
     const account = await syntheticAccount()
     addGhPasskey(account)
     const signin = await sharedPasskeySignIn(configuredAgent(), "github.com", fakeBitwarden(account).deps)
-    expect(await signin.next()).toBe(103)
-    expect(counterOf(account)).toBe(103)
-    expect(await signin.next()).toBe(104)
-    expect(counterOf(account)).toBe(104)
+    expect(await signin.next()).toBe(42)
+    expect(counterOf(account)).toBe(42)
+    expect(await signin.next()).toBe(43)
+    expect(counterOf(account)).toBe(43)
   })
 
   it("retries a save the server refuses as out of date, taking the next number", async () => {
@@ -298,8 +298,8 @@ describe("shared passkey sign-in", () => {
       return inner(url, init)
     } }
     const signin = await sharedPasskeySignIn(configuredAgent(), "github.com", deps)
-    expect(await signin.next()).toBe(103)
-    expect(counterOf(account)).toBe(103)
+    expect(await signin.next()).toBe(42)
+    expect(counterOf(account)).toBe(42)
     expect(puts).toBe(2)
   })
 
@@ -316,7 +316,7 @@ describe("shared passkey sign-in", () => {
     const signin = await sharedPasskeySignIn(configuredAgent(), "github.com", deps)
     await expect(signin.next()).rejects.toThrow("after repeated conflicts")
     expect(puts).toBe(3)
-    expect(counterOf(account)).toBe(102)
+    expect(counterOf(account)).toBe(41)
   })
 
   it("surfaces a save error that isn't a conflict, without retrying or signing", async () => {
@@ -332,7 +332,7 @@ describe("shared passkey sign-in", () => {
     const signin = await sharedPasskeySignIn(configuredAgent(), "github.com", deps)
     await expect(signin.next()).rejects.toThrow("HTTP 500")
     expect(puts).toBe(1)
-    expect(counterOf(account)).toBe(102)
+    expect(counterOf(account)).toBe(41)
   })
 
   it("refuses a counter-0 passkey, so the owner's own copy keeps working", async () => {
@@ -371,7 +371,7 @@ describe("shared passkey sign-in", () => {
     addGhPasskey(account)
     const signin = await sharedPasskeySignIn(configuredAgent(), "github.com", fakeBitwarden(account, { dropWrites: true }).deps)
     await expect(signin.next()).rejects.toThrow("did not take")
-    expect(counterOf(account)).toBe(102)
+    expect(counterOf(account)).toBe(41)
   })
 
   it("resolves a passkey that carries no username or user handle", async () => {
@@ -381,5 +381,114 @@ describe("shared passkey sign-in", () => {
     expect(signin.username).toBeUndefined()
     expect(signin.credential.userHandle).toBeUndefined()
     expect(Buffer.from(signin.credential.credentialId, "base64").equals(credentialId)).toBe(true)
+  })
+
+  it("catches up to the count the authenticator already reached, not just the stored one", async () => {
+    const account = await syntheticAccount()
+    addGhPasskey(account) // stored 41
+    const signin = await sharedPasskeySignIn(configuredAgent(), "github.com", fakeBitwarden(account).deps)
+    // The key has already signed up to 44 this session (two assertions after one arm, say); the next number must clear it.
+    expect(await signin.next(44)).toBe(45)
+    expect(counterOf(account)).toBe(45)
+  })
+
+  it("settle() raises the stored count to what the authenticator reached, so the vault never lags GitHub", async () => {
+    const account = await syntheticAccount()
+    addGhPasskey(account) // stored 41
+    const signin = await sharedPasskeySignIn(configuredAgent(), "github.com", fakeBitwarden(account).deps)
+    await signin.settle(50)
+    expect(counterOf(account)).toBe(50)
+  })
+
+  it("settle() retries a conflicted save and still lands the authenticator's count", async () => {
+    const account = await syntheticAccount()
+    addGhPasskey(account) // stored 41
+    const server = fakeBitwarden(account)
+    const inner = server.deps.request
+    let puts = 0
+    const deps = { ...server.deps, request: async (url: string, init: VaultHttpRequest) => {
+      if (init.method === "PUT" && new URL(url).pathname.startsWith("/api/ciphers/") && ++puts === 1) return { status: 409, body: JSON.stringify({ message: "The client copy of this cipher is out of date." }) }
+      return inner(url, init)
+    } }
+    const signin = await sharedPasskeySignIn(configuredAgent(), "github.com", deps)
+    await signin.settle(60) // the key reached 60; the vault must catch up even through a conflict
+    expect(counterOf(account)).toBe(60)
+    expect(puts).toBe(2)
+  })
+
+  it("accepts a read-back whose keys come back in a different case", async () => {
+    const pascalize = (value: unknown): unknown => {
+      if (Array.isArray(value)) return value.map(pascalize)
+      if (value && typeof value === "object") return Object.fromEntries(Object.entries(value as Record<string, unknown>).map(([k, v]) => [k.charAt(0).toUpperCase() + k.slice(1), pascalize(v)]))
+      return value
+    }
+    const account = await syntheticAccount()
+    addGhPasskey(account)
+    const server = fakeBitwarden(account)
+    const inner = server.deps.request
+    const deps = { ...server.deps, request: async (url: string, init: VaultHttpRequest) => {
+      const answer = await inner(url, init)
+      if (init.method === "PUT" && new URL(url).pathname.startsWith("/api/ciphers/")) {
+        account.sync.ciphers = (account.sync.ciphers as unknown[]).map((c) => pascalize(c)) as never // server echoes PascalCase
+      }
+      return answer
+    } }
+    const signin = await sharedPasskeySignIn(configuredAgent(), "github.com", deps)
+    expect(await signin.next()).toBe(42) // the case change alone is not "more than its counter"
+  })
+
+  it("settle() writes nothing when the vault already holds the authenticator's count, or the count is unreadable", async () => {
+    const account = await syntheticAccount()
+    addGhPasskey(account) // stored 41
+    const server = fakeBitwarden(account)
+    const signin = await sharedPasskeySignIn(configuredAgent(), "github.com", server.deps)
+    const before = server.calls.length
+    await signin.settle(41)
+    await signin.settle(10)
+    await signin.settle(Number.NaN) // an unreadable authenticator count: do nothing rather than guess
+    expect(counterOf(account)).toBe(41)
+    expect(server.calls.filter((c, i) => i >= before && c.init.method === "PUT")).toHaveLength(0)
+  })
+
+  it("ignores an unreadable observed count and still raises from the stored one", async () => {
+    const account = await syntheticAccount()
+    addGhPasskey(account) // stored 41
+    const signin = await sharedPasskeySignIn(configuredAgent(), "github.com", fakeBitwarden(account).deps)
+    expect(await signin.next(Number.NaN)).toBe(42) // max(41, 0) + 1
+    expect(counterOf(account)).toBe(42)
+  })
+
+  it("does not sign when the read-back shows anything but the counter changed", async () => {
+    const account = await syntheticAccount()
+    addGhPasskey(account)
+    const server = fakeBitwarden(account)
+    const inner = server.deps.request
+    const deps = { ...server.deps, request: async (url: string, init: VaultHttpRequest) => {
+      const answer = await inner(url, init)
+      if (init.method === "PUT" && new URL(url).pathname.startsWith("/api/ciphers/")) {
+        const stored = (account.sync.ciphers as Array<{ id: string; name?: unknown; login?: unknown }>).find((entry) => entry.id === "gh-pk")!
+        delete stored.name // the server "loses" a field on the way back
+        delete stored.login // ...and the whole login block, so the read-back has no passkey array to blank
+      }
+      return answer
+    } }
+    const signin = await sharedPasskeySignIn(configuredAgent(), "github.com", deps)
+    await expect(signin.next()).rejects.toThrow("more than its counter")
+  })
+
+  it("does not sign when the item has vanished from the read-back", async () => {
+    const account = await syntheticAccount()
+    addGhPasskey(account)
+    const server = fakeBitwarden(account)
+    const inner = server.deps.request
+    const deps = { ...server.deps, request: async (url: string, init: VaultHttpRequest) => {
+      const answer = await inner(url, init)
+      if (init.method === "PUT" && new URL(url).pathname.startsWith("/api/ciphers/")) {
+        account.sync.ciphers = (account.sync.ciphers as Array<{ id: string }>).filter((entry) => entry.id !== "gh-pk") // the item is gone on read-back
+      }
+      return answer
+    } }
+    const signin = await sharedPasskeySignIn(configuredAgent(), "github.com", deps)
+    await expect(signin.next()).rejects.toThrow("more than its counter")
   })
 })

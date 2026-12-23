@@ -525,6 +525,13 @@ export class NativeVaultReader {
     }
   }
 
+  /** The raw (still-encrypted) cipher from the latest sync, deep-copied, so a caller can compare an item before and
+   * after a write. Null when the item is not in the latest sync. Reads nothing from the server. */
+  rawItem(itemId: string): Json | null {
+    const existing = this.cache?.raw.get(itemId)
+    return existing ? (structuredClone(existing) as Json) : null
+  }
+
   /**
    * Raise the signature counter of the one passkey on login item `itemId` whose rpId is `rpId` to
    * `counter`, re-encrypting only that one field and sending every other stored value — name, notes,
@@ -556,7 +563,7 @@ export class NativeVaultReader {
         key: stringField(existing, "key") ?? null,
         name: field(existing, "name") ?? null,
         notes: field(existing, "notes") ?? null,
-        login: withField(login && typeof login === "object" ? (login as Json) : {}, "fido2Credentials", nextCredentials),
+        login: withField(login as Json, "fido2Credentials", nextCredentials), // an object: fido2CredentialsFor just read its passkey
         encryptedFor: session.userId,
         lastKnownRevisionDate: stringField(existing, "revisionDate") ?? null,
       }
@@ -576,11 +583,13 @@ export class NativeVaultReader {
     })
   }
 
-  /** The key that decrypts and re-encrypts an item's own fields: its own item key, or the base key. */
+  /** The key that decrypts and re-encrypts an item's own fields: its own item key wrapped under the
+   * organization key (for a shared item) or the user key (for a personal one). An item reaches here only from
+   * the last sync's `raw`, which holds an organization item only when its organization key decrypted, so that
+   * key is always in `orgKeys`; a personal item has none and falls back to the user key. */
   private itemKey(existing: unknown, session: NativeSession): Buffer {
     const organizationId = stringField(existing, "organizationId")
     const orgKey = organizationId ? this.cache?.orgKeys.get(organizationId) : undefined
-    if (organizationId && !orgKey) throw new Error(`the key of organization ${organizationId} is not in the latest sync; read the vault before writing to it`)
     const itemKeyString = stringField(existing, "key")
     const baseKey = orgKey ?? session.userKey
     return itemKeyString ? decryptKey(itemKeyString, baseKey, "item key") : baseKey

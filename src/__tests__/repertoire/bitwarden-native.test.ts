@@ -600,4 +600,98 @@ describe("NativeVaultReader passkeys", () => {
     await vault.items()
     await expect(vault.updateFido2Counter("gh", "github.com", 103)).rejects.toThrow("vault counter update for Agent@Example.test failed: HTTP 400 The client copy of this cipher is out of date.")
   })
+
+  it("reads a hex credential id, no user name and a missing counter as a counter of zero", async () => {
+    const keys = await vaultKeys()
+    const { itemKey, stored } = passkeyItem(keys.userKey)
+    const cred = stored.login.fido2Credentials[0] as Record<string, string>
+    cred.credentialId = encrypt("aabbccdd", itemKey) // no "b64." prefix: read as hex
+    delete cred.userName
+    delete cred.counter
+    const vault = reader(fakeServer(keys, { sync: () => json(200, { ciphers: [stored] }) }))
+    await vault.items()
+    const passkey = await vault.fido2Credential("gh", "github.com")
+    expect(passkey.credentialId.equals(Buffer.from("aabbccdd", "hex"))).toBe(true)
+    expect(passkey.userName).toBeUndefined()
+    expect(passkey.counter).toBe(0)
+  })
+
+  it("treats a counter that doesn't decrypt to a number as zero", async () => {
+    const keys = await vaultKeys()
+    const { itemKey, stored } = passkeyItem(keys.userKey)
+    ;(stored.login.fido2Credentials[0] as Record<string, string>).counter = encrypt("not-a-number", itemKey)
+    const vault = reader(fakeServer(keys, { sync: () => json(200, { ciphers: [stored] }) }))
+    await vault.items()
+    expect((await vault.fido2Credential("gh", "github.com")).counter).toBe(0)
+  })
+
+  it("refuses a passkey missing its credential id or its private key", async () => {
+    const keys = await vaultKeys()
+    const blank = passkeyItem(keys.userKey)
+    ;(blank.stored.login.fido2Credentials[0] as Record<string, string>).credentialId = encrypt("", blank.itemKey)
+    const noId = reader(fakeServer(keys, { sync: () => json(200, { ciphers: [blank.stored] }) }))
+    await noId.items()
+    await expect(noId.fido2Credential("gh", "github.com")).rejects.toThrow("no credential id or key")
+
+    const keys2 = await vaultKeys()
+    const empty = passkeyItem(keys2.userKey)
+    ;(empty.stored.login.fido2Credentials[0] as Record<string, string>).keyValue = encrypt("", empty.itemKey)
+    const noKey = reader(fakeServer(keys2, { sync: () => json(200, { ciphers: [empty.stored] }) }))
+    await noKey.items()
+    await expect(noKey.fido2Credential("gh", "github.com")).rejects.toThrow("no credential id or key")
+  })
+
+  it("refuses to read a passkey for an item that isn't in the latest sync", async () => {
+    const keys = await vaultKeys()
+    const { stored } = passkeyItem(keys.userKey)
+    const vault = reader(fakeServer(keys, { sync: () => json(200, { ciphers: [stored] }) }))
+    await vault.items()
+    await expect(vault.fido2Credential("not-here", "github.com")).rejects.toThrow("not in the latest sync")
+  })
+
+  it("leaves the item's other passkeys untouched when it raises one", async () => {
+    const keys = await vaultKeys()
+    const { itemKey, cred, stored } = passkeyItem(keys.userKey)
+    const other = { ...(cred as Record<string, string>), rpId: encrypt("example.com", itemKey), counter: encrypt("7", itemKey) }
+    stored.login.fido2Credentials = [cred, other] as never
+    const writes: Array<Record<string, any>> = []
+    const vault = reader(fakeServer(keys, {
+      sync: () => json(200, { ciphers: [stored] }),
+      write: (_p, init) => { writes.push(JSON.parse(init.body!)); return json(200, { Id: "gh" }) },
+    }))
+    await vault.items()
+    await vault.updateFido2Counter("gh", "github.com", 103)
+    const sent = writes[0]!.login.fido2Credentials
+    expect(sent).toHaveLength(2)
+    expect(sent[1].counter).toBe(other.counter) // example.com's passkey is sent back exactly as it was
+    expect(sent[0].counter).not.toBe(cred.counter) // github.com's is the only one re-encrypted
+  })
+
+  it("sends null for a name and revision date the item lacks, and adds a counter a passkey had none of", async () => {
+    const keys = await vaultKeys()
+    const { stored } = passkeyItem(keys.userKey)
+    delete (stored as Record<string, unknown>).name
+    delete (stored as Record<string, unknown>).revisionDate
+    delete (stored.login.fido2Credentials[0] as Record<string, string>).counter
+    const writes: Array<Record<string, any>> = []
+    const vault = reader(fakeServer(keys, {
+      sync: () => json(200, { ciphers: [stored] }),
+      write: (_p, init) => { writes.push(JSON.parse(init.body!)); return json(200, { Id: "gh" }) },
+    }))
+    await vault.items()
+    await vault.updateFido2Counter("gh", "github.com", 5)
+    expect(writes[0]).toMatchObject({ name: null, lastKnownRevisionDate: null })
+    expect(typeof writes[0]!.login.fido2Credentials[0].counter).toBe("string") // the counter field was added fresh
+  })
+
+  it("refuses to write with an access token that names no user", async () => {
+    const keys = await vaultKeys()
+    const { stored } = passkeyItem(keys.userKey)
+    const vault = reader(fakeServer(keys, {
+      token: () => json(200, { access_token: jwt("no-sub", null), expires_in: 3600, Key: encrypt(keys.userKey, keys.stretched) }),
+      sync: () => json(200, { ciphers: [stored] }),
+    }))
+    await vault.items()
+    await expect(vault.updateFido2Counter("gh", "github.com", 103)).rejects.toThrow(NativeVaultUnsupportedError)
+  })
 })

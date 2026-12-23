@@ -1,13 +1,13 @@
 #!/usr/bin/env node
 // The agent's hands on github.com for the owner's account (arimendelow), so a GitHub web step, such as a package's
-// visibility, or a gh sign-in on a new machine, needs no one's phone. It signs in with a passkey held in Slugger's vault
-// (item ops/github/arimendelow), in Edge driven over the DevTools protocol (edge-devtools.cjs).
+// visibility, or a gh sign-in on a new machine, needs no one's phone. It signs in with a passkey in Edge driven over the
+// DevTools protocol (edge-devtools.cjs). The owner's real work (package-public, device) uses the passkey the owner
+// shares in their own Bitwarden, raising its signature counter by one on each use so the owner's own copy keeps working;
+// enrol/check manage the agent's separate enrolled passkey (vault item ops/github/arimendelow).
 //
 //   enrol                 one time: sign in with the vault's password, wait for the owner's one GitHub Mobile
-//                         approval (the digits to pick are printed), add the passkey and keep it in the vault
-//   check                 sign in with the passkey alone, in a fresh profile, and say who it signed in as
-//   check-shared          sign in with the passkey the owner shares in Bitwarden, raising its counter by one on
-//                         each use so the owner's own copy keeps working (needs an up-to-date installed CLI)
+//                         approval (the digits to pick are printed), add the agent's passkey and keep it in the vault
+//   check                 sign in with the agent's enrolled passkey alone, in a fresh profile, and say who it signed in as
 //   package-public <org>/<name>
 //                         make a container package public (GitHub has no API for this). It can't be made private again.
 //   device <code>         approve a gh (OAuth device flow) sign-in code, so `gh auth login` needs no phone
@@ -145,29 +145,29 @@ function loadSharedPasskey() {
   return (rpId) => mod.sharedPasskeySignIn(VAULT_AGENT, rpId)
 }
 
-/** A fresh Edge profile with the already-resolved shared passkey plugged in; armed before each press; deleted after. */
-async function withSharedTab(signin, run, { launch = edge.launchEdge } = {}) {
+/**
+ * Runs `run(tab, who)` signed in with the passkey the owner shares in Bitwarden, in a fresh Edge profile that is
+ * deleted afterwards. Resolves the passkey (feature-detecting the installed CLI and refusing a bad counter) and checks
+ * it carries a username before any browser opens, so a stop leaves nothing on screen. Before closing — even when `run`
+ * fails — it raises the vault counter to whatever the key reached, so the vault is never left behind GitHub.
+ */
+async function withSharedTab(run, { sharedPasskey = loadSharedPasskey, rpId = "github.com", launch = edge.launchEdge } = {}) {
+  const signin = await sharedPasskey()(rpId)
+  if (!signin.username) throw new Error(`the shared login for ${rpId} has no username; add one to the shared item`)
   const profile = fs.mkdtempSync(path.join(os.tmpdir(), "github-shared-"))
   const browser = await launch({ profile })
+  let tab
   try {
-    const tab = await edge.openTab(browser, { credential: signin.credential, transport: "internal", shared: { next: signin.next } })
+    tab = await edge.openTab(browser, { credential: signin.credential, transport: "internal", shared: { next: signin.next } })
     return await run(tab, signin)
   } finally {
+    if (tab) {
+      try { const reached = await tab.count(); if (reached !== undefined) await signin.settle(reached) }
+      catch { /* best effort: each press already saved its own count before firing */ }
+    }
     await browser.close()
     fs.rmSync(profile, { recursive: true, force: true })
   }
-}
-
-/** Signs in to github.com with the passkey the owner shares in Bitwarden, its count kept in step on each use. */
-async function checkShared({ sharedPasskey = loadSharedPasskey, rpId = "github.com", ...options } = {}) {
-  // Feature-detect the installed CLI, resolve the one shared passkey (refusing a bad counter) and check it carries a
-  // username — all before any browser opens, so a stop leaves nothing on screen and spins up no Edge.
-  const signin = await sharedPasskey()(rpId)
-  if (!signin.username) throw new Error(`the shared login for ${rpId} has no username; add one to the shared item`)
-  return withSharedTab(signin, async (tab, who) => {
-    await drive(tab, { url: "https://github.com/login", done: signedInAs(who.username), steps: PASSKEY_STEPS, ...options.drive })
-    return `signed in to github.com as ${who.username} with the shared passkey, its counter kept in step`
-  }, options)
 }
 
 /** Makes a container package public through its settings page; confirms it by pulling a token anonymously. */
@@ -175,8 +175,10 @@ function packagePublic(spec, { fetch = globalThis.fetch, ...options } = {}) {
   const [org, name] = spec.split("/")
   if (!org || !name) throw new Error(`package-public takes <org>/<name>, got "${spec}"`)
   const anonymousPull = async () => (await fetch(`https://ghcr.io/token?scope=repository:${org}/${name}:pull`)).ok
-  return withOwnerTab(async (tab, who) => {
-    if (await anonymousPull()) return `ghcr.io/${org}/${name} is already public`
+  // The already-public check runs before any sign-in, so a package that is already public needs no browser at all.
+  return (async () => {
+  if (await anonymousPull()) return `ghcr.io/${org}/${name} is already public`
+  return withSharedTab(async (tab, who) => {
     await drive(tab, { url: "https://github.com/login", done: signedInAs(who.username), steps: PASSKEY_STEPS, ...options.drive })
     let confirmed = false
     await drive(tab, {
@@ -200,13 +202,14 @@ function packagePublic(spec, { fetch = globalThis.fetch, ...options } = {}) {
     }
     throw new Error(`GitHub's settings page took the change, but ghcr.io/${org}/${name} still refuses an anonymous pull`)
   }, options)
+  })()
 }
 
 /** Approves a gh device-flow code (the XXXX-XXXX that `gh auth login` prints). */
 function approveDevice(code, options = {}) {
   if (!/^[A-Z0-9]{4}-?[A-Z0-9]{4}$/i.test(code)) throw new Error(`device takes the 8-character code gh prints, got "${code}"`)
   const chars = code.replace("-", "").toUpperCase()
-  return withOwnerTab(async (tab, who) => {
+  return withSharedTab(async (tab, who) => {
     await drive(tab, { url: "https://github.com/login", done: signedInAs(who.username), steps: PASSKEY_STEPS, ...options.drive })
     await drive(tab, {
       url: "https://github.com/login/device",
@@ -294,11 +297,10 @@ async function main(argv) {
   const run = {
     enrol: () => enrol(options),
     check: () => check(options),
-    "check-shared": () => checkShared(options),
     "package-public": () => packagePublic(arg ?? "", options),
     device: () => approveDevice(arg ?? "", options),
   }[command]
-  if (!run) throw new Error("usage: github-owner-browser.cjs enrol | check | check-shared | package-public <org>/<name> | device <code>")
+  if (!run) throw new Error("usage: github-owner-browser.cjs enrol | check | package-public <org>/<name> | device <code>")
   sayLine(await run())
 }
 
@@ -309,4 +311,4 @@ if (require.main === module) {
   })
 }
 
-module.exports = { approveDevice, check, checkShared, drive, enrol, main, packagePublic, readOwner, storePasskey, PASSKEY_NAME, READ_PAGE, VAULT_ITEM }
+module.exports = { approveDevice, check, drive, enrol, main, packagePublic, readOwner, storePasskey, withSharedTab, PASSKEY_NAME, READ_PAGE, VAULT_ITEM }
