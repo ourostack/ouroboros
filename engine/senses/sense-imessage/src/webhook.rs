@@ -1,7 +1,7 @@
 //! Authenticated BlueBubbles webhook processor: verifies shared secret in constant time,
 //! deduplicates deliveries, stages attachments safely to disk, and forwards `InboundParams`.
 
-use crate::api::{BlueBubblesApi, ChatInfo};
+use crate::api::{BlueBubblesApi, ChatInfo, verdict_of};
 use crate::event::{AttachmentDescriptor, ParsedEvent, parse_webhook_event};
 use crate::outbound::lock;
 use ouro_sense_sdk::media;
@@ -193,22 +193,15 @@ impl Webhook {
         })
     }
 
-    /// What became of a text sent from this Mac. BlueBubbles posts it again once it is delivered,
-    /// and posts `message-send-error` when Messages fails one it had already accepted.
+    /// What became of a text this sense sent, when BlueBubbles posts it again.
     fn note_own_text(&self, body: &Value) {
         let data = &body["data"];
-        let (true, Some(guid)) = (data["isFromMe"] == true, data["guid"].as_str()) else {
-            return;
-        };
-        let health = self.api.send_health();
-        if body["type"] == "message-send-error" {
-            let why = format!(
-                "Messages failed to send it after BlueBubbles accepted it (Messages error {})",
-                data["error"]
-            );
-            health.record_undelivered(now_ms(), guid, &why);
-        } else if let Some(at) = data["dateDelivered"].as_u64() {
-            health.record_delivered(guid, at);
+        if let (true, Some(guid), Some(verdict)) = (
+            data["isFromMe"] == true,
+            data["guid"].as_str(),
+            verdict_of(data),
+        ) {
+            self.api.send_health().record_verdict(guid, &verdict);
         }
     }
 

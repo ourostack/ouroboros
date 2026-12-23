@@ -25,7 +25,7 @@ use std::collections::{HashMap, VecDeque};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 pub(crate) fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(PoisonError::into_inner)
@@ -66,6 +66,14 @@ impl Default for OutboundConfig {
     }
 }
 
+/// How often a text just sent is looked up while its verdict is awaited. A quarter of a second:
+/// harness-small-fixes lane 2026-12-23, as most receipts read that day came in 0.1 to 0.5 s.
+const VERDICT_LOOK_EVERY: Duration = Duration::from_millis(250);
+
+/// A send stops waiting for its verdict this long after it began. 10 s: harness-small-fixes lane
+/// 2026-12-23, well inside the host's 15 s limit on a send, past which it calls it failed.
+const VERDICT_BY: Duration = Duration::from_secs(10);
+
 #[derive(Default)]
 pub struct ShutdownSignal {
     done: Mutex<bool>,
@@ -87,14 +95,14 @@ impl ShutdownSignal {
     }
 }
 
-pub(crate) struct BoundedMap<T> {
+struct BoundedMap<T> {
     cap: usize,
     order: VecDeque<String>,
     items: HashMap<String, T>,
 }
 
 impl<T> BoundedMap<T> {
-    pub(crate) fn new(cap: usize) -> Self {
+    fn new(cap: usize) -> Self {
         Self {
             cap: cap.max(1),
             order: VecDeque::new(),
@@ -102,7 +110,7 @@ impl<T> BoundedMap<T> {
         }
     }
 
-    pub(crate) fn insert(&mut self, k: &str, v: T) {
+    fn insert(&mut self, k: &str, v: T) {
         if self.items.insert(k.to_string(), v).is_none() {
             self.order.push_back(k.to_string());
             while self.order.len() > self.cap {
@@ -113,7 +121,7 @@ impl<T> BoundedMap<T> {
         }
     }
 
-    pub(crate) fn get(&self, k: &str) -> Option<&T> {
+    fn get(&self, k: &str) -> Option<&T> {
         self.items.get(k)
     }
 
@@ -377,6 +385,7 @@ impl IMessageHandler {
     }
 
     fn send_message(&self, p: &OutboundParams) -> Result<DeliveryReceipt, RpcError> {
+        let started = Instant::now();
         let mut text = p.text.clone();
         if let Some(ui) = &p.composed_ui {
             text = format_composed_ui(ui);
@@ -430,35 +439,63 @@ impl IMessageHandler {
                 }
             }
         }
-        self.check_none_failed(p, parts.len())?;
+        self.check_none_failed(p, parts.len(), started)?;
         Ok(self.record_receipt(&p.idempotency_key, &first_guid))
     }
 
-    /// BlueBubbles accepts a text before Messages has sent it. One that Messages then fails is
-    /// forgotten, so a retry sends it again and not the rest, and the agent hears it failed.
-    fn check_none_failed(&self, p: &OutboundParams, parts: usize) -> Result<(), RpcError> {
-        // Only iMessage gives receipts.
-        if p.conversation_id.starts_with("SMS;") {
+    /// BlueBubbles accepts a text before Messages has sent it, and seldom posts that one failed,
+    /// so each is looked up until Messages delivers or fails it. Those it fails are forgotten, so
+    /// a retry sends them again and not the rest, and the agent hears what didn't go out.
+    fn check_none_failed(
+        &self,
+        p: &OutboundParams,
+        parts: usize,
+        started: Instant,
+    ) -> Result<(), RpcError> {
+        let left = VERDICT_BY.saturating_sub(started.elapsed());
+        let until = Instant::now() + self.cfg.verdict_wait.min(left);
+        if self.cfg.verdict_wait.is_zero() || !self.api.is_imessage(&p.conversation_id) {
             return Ok(());
         }
         let key = &p.idempotency_key;
         let files = (0..p.attachments.len()).map(|idx| format!("{key}:att:{idx}"));
         let texts = (0..parts).map(|idx| format!("{key}:part:{idx}"));
-        let (keys, guids): (Vec<String>, Vec<String>) = {
+        let mut waiting: Vec<(String, String)> = {
             let receipts = lock(&self.receipts);
             files
                 .chain(texts)
-                .filter_map(|k| {
-                    let guid = receipts.get(&k)?.external_message_id.clone();
-                    Some((k, guid))
-                })
-                .unzip()
+                .filter_map(|k| Some((receipts.get(&k)?.external_message_id.clone(), k)))
+                .collect()
         };
-        let health = self.api.send_health();
-        let Some((place, why)) = health.undelivered(&guids, self.cfg.verdict_wait) else {
+        let sent = waiting.len();
+        let mut failed = Vec::new();
+        loop {
+            waiting.retain(|(guid, key)| match self.api.look_up_verdict(guid) {
+                Ok(None) => true,
+                Ok(Some(Err(why))) => {
+                    lock(&self.receipts).remove(key);
+                    failed.push(why);
+                    false
+                }
+                // Delivered, or BlueBubbles can't say, and asking again won't help.
+                Ok(Some(Ok(_))) | Err(_) => false,
+            });
+            if waiting.is_empty() || Instant::now() >= until {
+                break;
+            }
+            std::thread::sleep(VERDICT_LOOK_EVERY);
+        }
+        let Some(why) = failed.first() else {
             return Ok(());
         };
-        lock(&self.receipts).remove(&keys[place]);
+        let why = if sent == 1 {
+            why.clone()
+        } else {
+            format!(
+                "{} of this message's {sent} parts didn't go out, and the rest did: {why}",
+                failed.len()
+            )
+        };
         self.emit("message_undelivered", Level::Warn, &why);
         Err(RpcError::new(code::RETRYABLE, why))
     }
@@ -634,6 +671,9 @@ impl IMessageHandler {
     }
 
     pub fn tick(&self, now: u64) {
+        for guid in self.api.send_health().due_a_look(now) {
+            let _ = self.api.look_up_verdict(&guid);
+        }
         let streams: Vec<(String, Arc<Mutex<Stream>>)> = lock(&self.streams)
             .iter()
             .map(|(k, v)| (k.clone(), Arc::clone(v)))
@@ -871,7 +911,7 @@ impl SenseHandler for IMessageHandler {
             return Err(RpcError::new(
                 code::TERMINAL,
                 format!(
-                    "iMessage is signed out on {user}, so nothing goes out or comes in; sign in to Messages there with this agent's Apple account"
+                    "iMessage is signed out on {user}, so nothing goes out or comes in. Fix: sign in to Messages there with this agent's Apple account"
                 ),
             ));
         }

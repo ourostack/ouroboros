@@ -409,16 +409,17 @@ fn probe_senses(data: &mut Value, probe: impl Fn(&str) -> Result<Value, String>)
             s["says"] = json!(format!("{}; {says}", text(&s["says"])));
         } else if answer["ok"] == json!(false) {
             failed = true;
-            s["says"] = json!(format!(
-                "its live round trip failed: {}",
-                text(&answer["error"])
+            // A sense that knows the repair ends its error with `Fix: ` and what to do.
+            let error = text(&answer["error"]);
+            let (error, fix) = error.split_once(" Fix: ").unwrap_or((
+                &error,
+                "run `ouro-v2 doctor --fix`, which asks the sense to repair its own wiring; if it stays red, check the sense's credential (`ouro-v2 connect`) and its service's status",
             ));
+            s["says"] = json!(format!("its live round trip failed: {error}"));
+            s["fix"] = json!(fix);
             if s["ok"] == true {
                 s["code"] = json!("sense_probe_failed");
             }
-            s["fix"] = json!(
-                "run `ouro-v2 doctor --fix`, which asks the sense to repair its own wiring; if it stays red, check the sense's credential (`ouro-v2 connect`) and its service's status"
-            );
             s["actor"] = json!("agent-runnable");
             s["ok"] = json!(false);
         }
@@ -1310,6 +1311,9 @@ pub(crate) fn lines(data: &Value) -> Vec<Line> {
     if data["self_healing"]["imessage_probe"]["reachable"] == false {
         for l in out.iter_mut().filter(|l| l.area == "imessage") {
             l.unread = true;
+            if l.ok {
+                l.says += "; not proven: its `/health` gave no answer, as while it restarts";
+            }
         }
     }
     // Quiet proves nothing, so it isn't green; it isn't a fault either, so it isn't red.
@@ -2117,7 +2121,9 @@ mod tests {
         let mut d = data();
         d["senses"] = json!([red("imessage"), red("teams")]);
         probe_senses(&mut d, |id| match id {
-            "imessage" => Ok(json!({"ok": false, "error": "iMessage is signed out on bot"})),
+            "imessage" => Ok(
+                json!({"ok": false, "error": "iMessage is signed out on bot. Fix: sign in there"}),
+            ),
             _ => Ok(json!({"ok": true, "says": "answers"})),
         });
         let lines = lines(&d);
@@ -2128,8 +2134,10 @@ mod tests {
         };
         assert_eq!(
             says("imessage"),
-            "its live round trip failed: iMessage is signed out on bot"
+            "its live round trip failed: iMessage is signed out on bot."
         );
+        let fix = lines.iter().find(|l| l.area == "imessage").unwrap();
+        assert_eq!(fix.fix.as_deref(), Some("sign in there"));
         assert_eq!(says("teams"), "2 replies have no receipt");
     }
 

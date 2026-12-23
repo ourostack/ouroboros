@@ -10,12 +10,11 @@
 //! process has proved nothing. BlueBubbles accepting a send proves nothing either: Messages can
 //! fail it afterwards. Only a delivery receipt or a message received after the failure clears it.
 
-use crate::outbound::{BoundedMap, lock};
+use crate::outbound::lock;
 use ouro_sense_sdk::{OffsetFile, now_ms};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
-use std::sync::{Condvar, Mutex};
-use std::time::{Duration, Instant};
+use std::sync::Mutex;
 
 /// Consecutive outbound send failures required before `GET /health` reports `503 Service
 /// Unavailable`. A single transient blip keeps health `200 OK` while sustained breakage fails
@@ -73,18 +72,31 @@ struct Failing {
     last_failure_ms: Option<u64>,
 }
 
-/// What Messages said of a text after BlueBubbles accepted it: delivered, or why it failed.
-type Verdict = Result<(), String>;
+/// What Messages says of a text BlueBubbles accepted: when it was delivered, or why it failed.
+pub type Verdict = Result<u64, String>;
 
-/// How many texts' verdicts are remembered: as many as the webhook's own list of seen messages.
-const VERDICTS_KEPT: usize = 4096;
+/// A text BlueBubbles accepted that Messages has said nothing of yet.
+#[derive(Debug)]
+struct Accepted {
+    guid: String,
+    at_ms: u64,
+    looks: usize,
+}
+
+/// Texts without a verdict that are remembered. 256: harness-small-fixes lane 2026-12-23, only
+/// so a chat that never gives receipts can't grow the list forever; the oldest goes first.
+const ACCEPTED_KEPT: usize = 256;
+
+/// How long after a text was accepted it is looked up again when no verdict came, for a failure
+/// BlueBubbles doesn't post. 1 and 10 minutes: harness-small-fixes lane 2026-12-23, a guess, since
+/// how long Messages takes to fail a text wasn't measured. Each look is one local request.
+const LOOK_AGAIN_MS: [u64; 2] = [60_000, 600_000];
 
 /// Thread-safe tracker for BlueBubbles outbound `send_text` / reply / edit health.
 pub struct SendHealth {
     state: Mutex<SendHealthState>,
     file: Option<OffsetFile<Failing>>,
-    verdicts: Mutex<BoundedMap<Verdict>>,
-    judged: Condvar,
+    accepted: Mutex<Vec<Accepted>>,
 }
 
 impl Default for SendHealth {
@@ -95,8 +107,7 @@ impl Default for SendHealth {
                 ..SendHealthState::default()
             }),
             file: None,
-            verdicts: Mutex::new(BoundedMap::new(VERDICTS_KEPT)),
-            judged: Condvar::new(),
+            accepted: Mutex::default(),
         }
     }
 }
@@ -169,6 +180,20 @@ impl SendHealth {
         lock(&self.state).last_success_ms = Some(now_ms);
     }
 
+    /// Records a new text BlueBubbles accepted, whose verdict is to come.
+    pub fn record_accepted(&self, now_ms: u64, guid: &str) {
+        self.record_ok(now_ms);
+        let mut accepted = lock(&self.accepted);
+        if accepted.len() >= ACCEPTED_KEPT {
+            accepted.remove(0);
+        }
+        accepted.push(Accepted {
+            guid: guid.to_string(),
+            at_ms: now_ms,
+            looks: 0,
+        });
+    }
+
     /// Records a failed outbound send with a sanitized error message.
     pub fn record_failure(&self, now_ms: u64, err: &str) {
         let mut s = lock(&self.state);
@@ -193,53 +218,35 @@ impl SendHealth {
         }
     }
 
-    /// Records a delivery receipt for a text sent from this Mac.
-    pub fn record_delivered(&self, guid: &str, at_ms: u64) {
-        self.judge(guid, Ok(()));
-        self.prove(at_ms);
-    }
-
-    /// Records that Messages failed a text BlueBubbles had accepted, once for each text.
-    pub fn record_undelivered(&self, now_ms: u64, guid: &str, why: &str) {
-        if self.judge(guid, Err(why.to_string())) {
-            self.record_failure(now_ms, why);
-        }
-    }
-
-    /// Keeps the verdict on a text; `false` when it already had the same one.
-    fn judge(&self, guid: &str, verdict: Verdict) -> bool {
-        let mut verdicts = lock(&self.verdicts);
-        if verdicts.get(guid) == Some(&verdict) {
-            return false;
-        }
-        verdicts.insert(guid, verdict);
-        self.judged.notify_all();
-        true
-    }
-
-    /// The first of these texts that Messages failed, by its place, and why. Waits up to `wait`
-    /// for word on each: `None` when all were delivered or no word came.
-    pub fn undelivered(&self, guids: &[String], wait: Duration) -> Option<(usize, String)> {
-        let until = Instant::now() + wait;
-        let mut verdicts = lock(&self.verdicts);
-        loop {
-            let mut waiting = false;
-            for (place, guid) in guids.iter().enumerate() {
-                match verdicts.get(guid) {
-                    Some(Err(why)) => return Some((place, why.clone())),
-                    Some(Ok(())) => {}
-                    None => waiting = true,
-                }
-            }
-            let left = until.saturating_duration_since(Instant::now());
-            if !waiting || left.is_zero() {
-                return None;
-            }
-            verdicts = match self.judged.wait_timeout(verdicts, left) {
-                Ok((guard, _)) => guard,
-                Err(e) => e.into_inner().0,
+    /// Records Messages' verdict on a text this process sent, once. A text sent from another
+    /// device, or in an earlier run, says nothing about this one.
+    pub fn record_verdict(&self, guid: &str, verdict: &Verdict) {
+        let sent_ms = {
+            let mut accepted = lock(&self.accepted);
+            let Some(place) = accepted.iter().position(|a| a.guid == guid) else {
+                return;
             };
+            accepted.remove(place).at_ms
+        };
+        match verdict {
+            Ok(delivered_ms) => self.prove(*delivered_ms),
+            // One found late, after a newer text got through, is already disproved.
+            Err(_) if lock(&self.state).proven_ms > Some(sent_ms) => {}
+            Err(why) => self.record_failure(sent_ms, why),
         }
+    }
+
+    /// The accepted texts due another look at what became of them.
+    pub fn due_a_look(&self, now_ms: u64) -> Vec<String> {
+        let mut due = Vec::new();
+        for a in lock(&self.accepted).iter_mut() {
+            let next = LOOK_AGAIN_MS.get(a.looks);
+            if next.is_some_and(|after| now_ms.saturating_sub(a.at_ms) >= *after) {
+                a.looks += 1;
+                due.push(a.guid.clone());
+            }
+        }
+        due
     }
 
     /// Records an authenticated inbound webhook handled cleanly (`200 OK`).
