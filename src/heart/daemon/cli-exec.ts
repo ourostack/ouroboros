@@ -1093,6 +1093,8 @@ function v2AgentCheckLines(agent: string, deps: OuroCliDeps): string[] {
   ]
 }
 
+const V2_MESSAGES_SETUP = "https://github.com/ourostack/ouroboros/blob/main/docs/migrations/v1-to-v2-cutover.md#32-imessage-sense-sense-imessage"
+
 /** The command that says whether an ouro-v2 agent's iMessage works. */
 function v2MessagesCheck(agent: string, deps: OuroCliDeps): string {
   return `ouro-v2 doctor --bundle ${shellArg(agentBundleRoot(agent, deps))}`
@@ -4191,6 +4193,8 @@ function connectMenuIsTTY(deps: OuroCliDeps): boolean {
 function readConnectBaySenseFlags(agent: string, deps: OuroCliDeps): {
   teamsEnabled: boolean
   blueBubblesEnabled: boolean
+  /** Whether ouro-v2 has its iMessage sense on; it takes either name, and a plain true. */
+  v2MessagesEnabled: boolean
   mailEnabled: boolean
   voiceEnabled: boolean
   a2aEnabled: boolean
@@ -4203,6 +4207,7 @@ function readConnectBaySenseFlags(agent: string, deps: OuroCliDeps): {
     senses?: {
       teams?: { enabled?: boolean }
       bluebubbles?: { enabled?: boolean }
+      imessage?: { enabled?: boolean } | boolean
       mail?: { enabled?: boolean }
       voice?: { enabled?: boolean }
       a2a?: { enabled?: boolean }
@@ -4224,6 +4229,7 @@ function readConnectBaySenseFlags(agent: string, deps: OuroCliDeps): {
   return {
     teamsEnabled: senses?.teams?.enabled === true,
     blueBubblesEnabled: senses?.bluebubbles?.enabled === true,
+    v2MessagesEnabled: [senses?.imessage, senses?.bluebubbles].some((sense: unknown) => sense === true || (sense as { enabled?: unknown } | undefined)?.enabled === true),
     mailEnabled: senses?.mail?.enabled === true,
     voiceEnabled: senses?.voice?.enabled === true,
     a2aEnabled: senses?.a2a?.enabled === true,
@@ -4375,6 +4381,7 @@ async function buildConnectMenu(
   const {
     teamsEnabled,
     blueBubblesEnabled,
+    v2MessagesEnabled,
     mailEnabled,
     voiceEnabled,
     a2aEnabled,
@@ -4492,7 +4499,7 @@ async function buildConnectMenu(
       : "missing"
     : runtimeConfigReadStatus(runtimeConfig)
   const messagesOnV2 = runsOnV2(agent, deps)
-  const blueBubblesStatus = messagesOnV2 ? "run by ouro-v2" : machineRuntime.ok
+  const blueBubblesStatus = messagesOnV2 ? (v2MessagesEnabled ? "run by ouro-v2" : "not attached") : machineRuntime.ok
     ? hasRuntimeConfigValue(machineRuntime.config, "bluebubbles.serverUrl")
       && hasRuntimeConfigValue(machineRuntime.config, "bluebubbles.password")
       && blueBubblesEnabled
@@ -4609,8 +4616,10 @@ async function buildConnectMenu(
       name: "BlueBubbles iMessage",
       section: "This machine",
       status: blueBubblesStatus,
-      description: messagesOnV2 ? "Check it with ouro-v2; this menu can't set it up." : "Local Mac Messages bridge.",
-      nextAction: messagesOnV2 ? v2MessagesCheck(agent, deps) : connectEntryNeedsAttention({
+      description: messagesOnV2
+        ? v2MessagesEnabled ? "Check it with ouro-v2; this menu can't set it up." : `Off. Set it up for ouro-v2: ${V2_MESSAGES_SETUP}`
+        : "Local Mac Messages bridge.",
+      nextAction: messagesOnV2 ? (v2MessagesEnabled ? v2MessagesCheck(agent, deps) : undefined) : connectEntryNeedsAttention({
         option: "5",
         name: "BlueBubbles iMessage",
         section: "This machine",
@@ -5128,7 +5137,7 @@ async function executeConnectBlueBubbles(agent: string, deps: OuroCliDeps): Prom
     throw new Error([
       `${agent} runs on ouro-v2, whose own iMessage program (sense-imessage) doesn't read what this command saves. Nothing was changed.`,
       `  Check iMessage: ${v2MessagesCheck(agent, deps)}`,
-      "  Set it up: https://github.com/ourostack/ouroboros/blob/main/docs/migrations/v1-to-v2-cutover.md#32-imessage-sense-sense-imessage",
+      `  Set it up: ${V2_MESSAGES_SETUP}`,
     ].join("\n"))
   }
   const promptInput = requirePromptInput(deps, "BlueBubbles setup")

@@ -8895,6 +8895,25 @@ describe("provider CLI command execution", () => {
       expect(readAgentConfig(bundlesRoot, "Slugger")).toEqual(before)
     })
 
+    it.each([
+      [{ imessage: { enabled: false } }, /BlueBubbles iMessage.*not attached/],
+      [{ bluebubbles: true }, /BlueBubbles iMessage.*run by ouro-v2/],
+    ])("reads whether ouro-v2 has iMessage on from %o", async (senses, row) => {
+      const { bundlesRoot, homeDir } = v2Agent(true)
+      writeMachineIdentity(homeDir, "machine_v2")
+      writeJson(path.join(agentRoot(bundlesRoot, "Slugger"), "agent.json"), { version: 2, outward: lane, inner: lane, senses })
+
+      let menu = ""
+      await runOuroCli(["connect", "--agent", "Slugger"], makeCliDeps(homeDir, bundlesRoot, {
+        isTTY: true, stdoutColumns: 240, promptInput: async (text) => { menu = text; return "" },
+      }))
+
+      // eslint-disable-next-line no-control-regex -- the menu is colored
+      const plain = menu.replace(/\x1b\[[0-9;]*m/g, "")
+      expect(plain).toMatch(row)
+      expect(plain.includes("Off. Set it up for ouro-v2:")).toBe(senses.bluebubbles === undefined)
+    })
+
     it("keeps BlueBubbles on when agent.json says it with a plain true", async () => {
       const { bundlesRoot, homeDir } = v2Agent(false)
       writeMachineIdentity(homeDir, "machine_v2")
