@@ -35,6 +35,9 @@ pub trait Copies: Send + Sync {
     fn alone(&self) -> bool;
     /// Whether another copy did the work `key`.
     fn done(&self, key: &str) -> bool;
+    /// Whether another copy gave an answer to the message `key`: `Done` when it did, `Wait` while
+    /// its note can't be known yet, else `Act`.
+    fn given(&self, key: &str) -> Say;
     /// Who does the work `key` in `chat`. Once it is `Act`, the other copies are told this one
     /// is on it. Only copies with `sense` connected come first. A message that came in on the
     /// machine `home` is that machine's while `sense` is connected there.
@@ -121,6 +124,29 @@ impl Host {
             }
         }
         copies.say(&job.key, chat, &job.sense_id, job.came_from.as_deref())
+    }
+
+    /// Whether the unconfirmed answer `key` may be sent again: not once another copy has answered
+    /// its message, which settles it.
+    pub(super) fn may_resend(&self, key: &str) -> Say {
+        let turn = key.strip_prefix("out:").and_then(|k| {
+            let k = k.strip_suffix(":whole").unwrap_or(k);
+            Some(k.rsplit_once(':')?.0)
+        });
+        let (Some(turn), Some(copies)) = (turn, self.inner.copies.get()) else {
+            return Say::Act;
+        };
+        let say = copies.given(turn);
+        if say == Say::Done {
+            let _ = self.inner.store.quarantine_side_effect(key, self.now());
+            let _ = self.inner.store.settle_owed(turn, self.now());
+            self.emit(
+                "answered_by_another_copy",
+                Level::Info,
+                &[("key", json!(turn))],
+            );
+        }
+        say
     }
 
     /// Whether another copy answered `job` while this one worked on it, asked just before the
