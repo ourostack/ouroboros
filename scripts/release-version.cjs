@@ -19,7 +19,8 @@
 // subjects). So the notes of a number npm never had (a failed publish, a rebase merge's skipped numbers) go into the
 // next version npm has, and no entry names a version npm never had. A commit that set a version (a new line, an
 // old-style bump) puts its own changelog.json entry first in the entry it lands in; when npm never had that version,
-// changelog.json leaves it out (folded). A note renamed within changes/ is counted once. Entries from before the
+// changelog.json leaves it out (folded). A note renamed within changes/ is counted once. A note removed from changes/
+// leaves every later changelog, and a version left with no note has no entry. Entries from before the
 // switch come from main's changelog.json as committed.
 //
 //   node scripts/release-version.cjs version              prints HEAD's version
@@ -148,6 +149,20 @@ function addedNotes(changes) {
   return changes.filter((change) => change.status === "A" && isChangeNotePath(change.file)).map((change) => change.file)
 }
 
+// Which notes changes/ still has at the end of `walk` (oldest first), as "<commit that added it>:<path it was added
+// at>". A renamed note is followed to its new name; a removed one is gone, even when a later note takes its name.
+function keptNotes(walk) {
+  const live = new Map()
+  for (const { sha, changes } of walk) {
+    const moved = changes.filter((change) => change.status === "R").map((change) => [change.file, live.get(change.from), change.from])
+    for (const change of changes) if (change.status === "D") live.delete(change.file)
+    for (const [, , from] of moved) live.delete(from)
+    for (const [file, note] of moved) if (note) live.set(file, note)
+    for (const file of addedNotes(changes)) live.set(file, `${sha}:${file}`)
+  }
+  return new Set(live.values())
+}
+
 function isReleasableCommit(files) {
   return versionBumpRequired(files) || wrapperPackageChanged(files) || files.some(isChangeNotePath)
 }
@@ -175,7 +190,7 @@ function firstParentCommits(git, range) {
       const [status, first, second] = line.split("\t")
       if (!status.startsWith("R")) return [{ status, file: first }]
       return isChangeNotePath(first) && isChangeNotePath(second)
-        ? [{ status: "R", file: second }]
+        ? [{ status: "R", file: second, from: first }]
         : [{ status: "D", file: first }, { status: "A", file: second }]
     })
     return { sha, subject, changes }
@@ -546,21 +561,25 @@ function planRelease(input = {}) {
   // those commits' notes goes into this push's entry.
   if (bucket.length > 0) close(current, bucket[bucket.length - 1].sha)
 
+  const kept = keptNotes(walk)
   const noteSpecs = (group) => group.commits.flatMap((commit) => commit.notes.map((file) => ({
     at: `${group.at}:${file}`,
     added: `${commit.sha}:${file}`,
-  })))
+  }))).filter((spec) => kept.has(spec.added))
   const blobs = readBlobs(root, execFileSyncImpl, [...new Set(groups.flatMap(noteSpecs).flatMap((spec) => [spec.at, spec.added]))])
   const entries = groups.map((group) => {
     const notes = noteSpecs(group).flatMap((spec) => parseChangeNote(blobs.get(spec.at) ?? blobs.get(spec.added) ?? ""))
     const changes = [...group.committed, ...notes]
-    const subjects = group.commits.map((commit) => commit.subject)
+    // Subjects stand in only for commits that never had a note, never for a removed one.
+    const removed = group.commits.filter((commit) => commit.notes.some((file) => !kept.has(`${commit.sha}:${file}`)))
+    if (changes.length === 0 && removed.length > 0 && releaseAt.has(group.at)) return null
+    const subjects = group.commits.filter((commit) => !removed.includes(commit)).map((commit) => commit.subject)
     return {
       version: group.version,
       commit: group.at,
-      changes: changes.length > 0 ? changes : subjects.length > 0 ? subjects : [walk.find((commit) => commit.sha === group.at)?.subject ?? group.version],
+      changes: changes.length > 0 ? changes : subjects.length > 0 ? subjects : [(removed.length > 0 ? undefined : walk.find((commit) => commit.sha === group.at)?.subject) ?? group.version],
     }
-  }).reverse()
+  }).filter(Boolean).reverse()
   const pushEntry = entries.length > 0 && !releaseAt.has(entries[0].commit) ? entries[0] : null
 
   return {

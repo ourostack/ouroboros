@@ -248,7 +248,7 @@ describe("planRelease", { timeout: 30_000 }, () => {
     expect(entryPairs(plan).map(([v]) => v)).toEqual(["0.1.0-alpha.13"])
   })
 
-  it("reads a change note in a push as the push left it", () => {
+  it("reads a change note in a push as the push left it, and leaves out one the push removed", () => {
     const root = makeRepo()
     const before = head(root)
     write(root, "changes/first.md", "First.\n")
@@ -259,7 +259,7 @@ describe("planRelease", { timeout: 30_000 }, () => {
     commit(root, "third commit of a rebase merge")
     fs.renameSync(path.join(root, "changes/gone.md"), path.join(root, "gone.md.aside"))
     commit(root, "fourth commit of a rebase merge")
-    expect(entryPairs(planRelease({ root, before }))).toEqual([["0.1.0-alpha.13", ["First, reworded.", "More.", "Gone."]]])
+    expect(entryPairs(planRelease({ root, before }))).toEqual([["0.1.0-alpha.13", ["First, reworded.", "More."]]])
   })
 
   it("releases nothing for a commit that only removes change notes", () => {
@@ -644,6 +644,45 @@ describe("planRelease", { timeout: 30_000 }, () => {
     expect(later.folded).toEqual([lineStart])
     applyRelease({ root, plan: later })
     expect(readJson(root, "changelog.json").versions.map((entry: { version: string }) => entry.version)).toEqual(["0.2.0-alpha.2", "0.2.0-alpha.1", BASE, "0.1.0-alpha.9"])
+  })
+
+  it("leaves a removed note out of every later changelog, with its version when nothing else is left, and never falls back to its subject", () => {
+    const root = makeRepo()
+    const release = (subject: string, notes: Record<string, string>): string => {
+      for (const [file, text] of Object.entries(notes)) write(root, `changes/${file}.md`, text)
+      commit(root, subject)
+      return head(root)
+    }
+    const base = head(root)
+    const alone = release("subject of alone (#3)", { alone: "Alone.\n" })
+    write(root, "src/a.ts", "export const a = 2\n")
+    commit(root, "no note, same version as gone (#4)")
+    const mixed = release("subject of mixed (#5)", { gone: "Gone.\n", stays: "Stays.\n" })
+    const moved = release("subject of moved (#6)", { moved: "Moved.\n" })
+    const reused = release("subject of reused (#7)", { reused: "First text.\n" })
+    git(root, "mv", "changes/moved.md", "changes/moved-again.md")
+    git(root, "rm", "-q", "changes/alone.md", "changes/gone.md", "changes/reused.md")
+    commit(root, "remove notes (#8)")
+    const before = head(root)
+    release("a new note takes an old name (#9)", { reused: "Second text.\n" })
+    const plan = planRelease({
+      root,
+      before,
+      registry: registry({
+        [BASE]: { commit: base },
+        "0.1.0-alpha.11": { commit: alone },
+        "0.1.0-alpha.13": { commit: mixed },
+        "0.1.0-alpha.14": { commit: moved },
+        "0.1.0-alpha.15": { commit: reused },
+      }),
+    })
+    expect(plan.entries.map(({ version, changes }: any) => ({ version, changes }))).toEqual([
+      { version: "0.1.0-alpha.16", changes: ["Second text."] },
+    ])
+    expect(plan.history.map(({ version, changes }: any) => ({ version, changes }))).toEqual([
+      { version: "0.1.0-alpha.14", changes: ["Moved."] },
+      { version: "0.1.0-alpha.13", changes: ["Stays."] },
+    ])
   })
 
   it("counts a note once when a later commit renames it within changes/", () => {
