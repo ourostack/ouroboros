@@ -520,24 +520,39 @@ fn concurrent_open_on_fresh_database_never_fails_with_database_is_locked() {
             let db = db.clone();
             let barrier = Arc::clone(&barrier);
             handles.push(std::thread::spawn(move || {
-                let mut context = String::new();
                 barrier.wait();
-                let store = ArcStore::open_with_busy_report(&db, |report| {
-                    context = format!(" ({report})");
-                })
-                .unwrap_or_else(|e| {
-                    panic!("round {round} thread {idx} failed to open fresh db: {e}{context}")
+                let (store, context) = ArcStore::open_with_setup_report(&db);
+                let store = store.unwrap_or_else(|e| {
+                    panic!("round {round} thread {idx} failed to open fresh db: {e} ({context})")
                 });
-                assert_eq!(store.schema_version().unwrap(), ouro_arc::SCHEMA_VERSION);
+                assert_eq!(
+                    store.schema_version().unwrap(),
+                    ouro_arc::SCHEMA_VERSION,
+                    "{context}"
+                );
                 store
                     .put_record("cares", &format!("care-{idx}"), &json!({"idx": idx}))
                     .unwrap_or_else(|e| {
-                        panic!("round {round} thread {idx} failed to write after open: {e}")
+                        panic!(
+                            "round {round} thread {idx} failed to write after open: {e} ({context})"
+                        )
                     });
+                format!("round {round} thread {idx} opened fresh db: {context}")
             }));
         }
+        // A waiter can fail before the writer commits. Join everyone before
+        // failing the round so the writer's timings make it into the CI log.
+        let mut reports = Vec::new();
+        let mut failure = None;
         for handle in handles {
-            handle.join().unwrap();
+            match handle.join() {
+                Ok(report) => reports.push(report),
+                Err(err) => failure = Some(err),
+            }
+        }
+        if let Some(failure) = failure {
+            eprintln!("{}", reports.join("\n"));
+            std::panic::resume_unwind(failure);
         }
         let verify = ArcStore::open(&db).unwrap();
         assert_eq!(verify.list("cares").unwrap().len(), THREADS);
