@@ -279,22 +279,55 @@ function packagePublic(spec, { fetch = globalThis.fetch, ...options } = {}) {
   })()
 }
 
+// Each box is named by its place in the dashed code: user-code-0 to -3, the dash at -4, then -5 to -8. So fill by name, not by order.
+const typeDeviceCode = (chars) => `(() => {
+  const boxes = [...document.querySelectorAll('input[name^="user-code"], input[id^="user-code"]')]
+  const place = (b) => Number(((b.name || b.id).match(/\\d+$/) || [])[0])
+  const dashed = ${JSON.stringify(`${chars.slice(0, 4)}-${chars.slice(4)}`)}
+  const text = boxes.some((b) => place(b) === 8) ? dashed : ${JSON.stringify(chars)}
+  for (const b of boxes) {
+    b.value = boxes.length === 1 ? dashed : text[place(b)] || ""
+    b.dispatchEvent(new Event("input", { bubbles: true }))
+  }
+  return boxes.length
+})()`
+
+const FIND_AUTHORIZE = `(() => {
+  const button = [...document.querySelectorAll("button, input[type=submit]")].find((e) => e.offsetParent !== null && /^Authorize github$/i.test((e.innerText || e.value || "").trim()))
+  if (!button) return null
+  button.scrollIntoView({ block: "center" })
+  const box = button.getBoundingClientRect()
+  return { x: box.x + box.width / 2, y: box.y + box.height / 2 }
+})()`
+
+// GitHub keeps this button disabled until the page has focus and gets real pointer input, so a scripted click() does nothing.
+async function pressAuthorize(tab) {
+  await tab.page("Emulation.setFocusEmulationEnabled", { enabled: true })
+  const at = await tab.evaluate(FIND_AUTHORIZE)
+  if (!at) return
+  await tab.page("Input.dispatchMouseEvent", { type: "mouseMoved", ...at, button: "none", clickCount: 0 })
+  for (const type of ["mousePressed", "mouseReleased"]) await tab.page("Input.dispatchMouseEvent", { type, ...at, button: "left", clickCount: 1 })
+}
+
 /** Approves a gh device-flow code (the XXXX-XXXX that `gh auth login` prints). */
 function approveDevice(code, options = {}) {
   if (!/^[A-Z0-9]{4}-?[A-Z0-9]{4}$/i.test(code)) throw new Error(`device takes the 8-character code gh prints, got "${code}"`)
-  const chars = code.replace("-", "").toUpperCase()
+  const typeCode = typeDeviceCode(code.replace("-", "").toUpperCase())
   return withSharedTab(async (tab, who) => {
+    const signedInText = new RegExp(`Signed in as\\s+${who.username}(?![\\w-])`)
     await drive(tab, { url: "https://github.com/login", done: signedInAs(who.username), steps: PASSKEY_STEPS, ...options.drive })
     await drive(tab, {
       url: "https://github.com/login/device",
       done: (s) => /all set|device (is now )?connected|you may now close/i.test(s.text),
       steps: [
         ...PASSKEY_STEPS,
-        { name: "authorize", when: (s) => s.buttons.some((b) => /^Authorize/i.test(b)), act: (t) => t.evaluate(click("/^Authorize/i")) },
+        // GitHub first asks which signed-in account approves the code; a fresh profile holds only the owner's.
+        { name: "account", when: (s) => /\/login\/device\/select_account/.test(s.url) && signedInText.test(s.text), act: (t) => t.evaluate(click("/^Continue$/i")) },
+        // Only gh's own button, which names the app's owner. A bare "Authorize" beside an organization starts its single sign-on, which isn't ours to do.
+        { name: "authorize", when: (s) => s.buttons.some((b) => /^Authorize github$/i.test(b)), act: pressAuthorize },
+        { name: "past single sign-on", when: (s) => /\/login\/device\/confirmation/.test(s.url) && s.buttons.some((b) => /^Continue$/i.test(b)), act: (t) => t.evaluate(click("/^Continue$/i")) },
         { name: "code", when: (s) => s.inputs.some((n) => /user-code/i.test(n)), act: async (t) => {
-          await t.evaluate(`(() => { const boxes = [...document.querySelectorAll('input[name^="user-code"], input[id^="user-code"]')]
-            const set = (input, value) => { input.value = value; input.dispatchEvent(new Event("input", { bubbles: true })) }
-            if (boxes.length === 1) set(boxes[0], ${JSON.stringify(code.toUpperCase())}); else boxes.forEach((b, i) => set(b, ${JSON.stringify(chars)}[i] || "")) })()`)
+          await t.evaluate(typeCode)
           await t.evaluate(click("/^Continue$/i"))
         } },
       ],
@@ -393,4 +426,4 @@ if (require.main === module) {
   })
 }
 
-module.exports = { approveDevice, check, drive, enrol, main, packagePublic, readOwner, removeProfile, saveStop, storePasskey, withSharedTab, PASSKEY_NAME, READ_PAGE, VAULT_ITEM }
+module.exports = { approveDevice, check, drive, enrol, main, packagePublic, readOwner, removeProfile, saveStop, storePasskey, typeDeviceCode, withSharedTab, FIND_AUTHORIZE, PASSKEY_NAME, READ_PAGE, VAULT_ITEM }

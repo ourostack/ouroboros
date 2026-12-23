@@ -11,8 +11,9 @@ type Page = { url?: string; user?: string; passwordForm?: boolean; sudo?: boolea
 
 const signedIn: Page = { url: "https://github.com/", user: "owner" }
 
-function fakeEdge(pages: Page[], { made = [{ rpId: "github.com", credentialId: "new" }], closeThrows = false } = {}) {
+function fakeEdge(pages: Page[], { made = [{ rpId: "github.com", credentialId: "new" }], closeThrows = false, answer = (_expression: string): unknown => true } = {}) {
   const actions: string[] = []
+  const input: Array<[string, Record<string, unknown>]> = []
   const navigations: string[] = []
   const profiles: string[] = []
   let credential: unknown = undefined
@@ -24,6 +25,7 @@ function fakeEdge(pages: Page[], { made = [{ rpId: "github.com", credentialId: "
     if (method === "WebAuthn.addCredential") credential = params.credential
     if (method === "WebAuthn.getCredentials") return { credentials: made }
     if (method === "Page.navigate") navigations.push(params.url as string)
+    if (/^(Input|Emulation)\./.test(method)) input.push([method, params])
     if (method === "Runtime.evaluate") {
       const expression = params.expression as string
       if (expression === gh.READ_PAGE) {
@@ -31,13 +33,13 @@ function fakeEdge(pages: Page[], { made = [{ rpId: "github.com", credentialId: "
         return { result: { value: next ? { url: "https://github.com/x", user: "", passwordForm: false, sudo: false, mobileDigits: "", deviceVerification: false, buttons: [], inputs: [], trouble: "", text: "", ...next } : undefined } }
       }
       actions.push(expression)
-      return { result: { value: true } }
+      return { result: { value: answer(expression) } }
     }
     return {}
   }
   return {
     launch: async ({ profile }: { profile: string }) => { profiles.push(profile); return { send, close: async () => { closed++; if (closeThrows) throw new Error("socket already gone") } } },
-    actions, navigations, profiles,
+    actions, input, navigations, profiles,
     credential: () => credential,
     closed: () => closed,
   }
@@ -197,12 +199,62 @@ describe("github owner browser", () => {
     await expect(gh.packagePublic("o/p", { sharedPasskey: sharedResolver(), launch: edge.launch, fetch: async () => ({ ok: false }), drive })).rejects.toThrow("still refuses an anonymous pull")
   })
 
-  it("approves a gh device code in the per-character boxes, then authorizes", async () => {
-    const edge = fakeEdge([signedIn, { inputs: ["user-code-0", "user-code-1"] }, {}, {}, { buttons: ["Authorize github"] }, {}, {}, { text: "Congratulations, you're all set!" }])
+  // The pages GitHub showed on 2026-12-23, in order: which account, the code, gh's own approval behind the organizations' sign-on, then done.
+  const devicePages: Page[] = [
+    signedIn,
+    { url: "https://github.com/login/device/select_account", text: "Device Activation\nSigned in as owner", buttons: ["Continue", "Use a different account"] },
+    { url: "https://github.com/login/device", inputs: Array.from({ length: 9 }, (_, i) => `user-code-${i}`), buttons: ["Continue"] },
+    { url: "https://github.com/login/device/confirmation", buttons: ["Authorize", "Continue"] },
+    { url: "https://github.com/login/device/confirmation", buttons: ["Cancel", "Authorize github"] },
+    { text: "Congratulations, you're all set!" },
+  ]
+
+  it("approves a gh device code: account, code, past single sign-on, then a real pointer press on gh's own button", async () => {
+    const edge = fakeEdge([...devicePages], { answer: (e) => (e === gh.FIND_AUTHORIZE ? { x: 30, y: 40 } : true) })
     expect(await gh.approveDevice("abcd-1234", { sharedPasskey: sharedResolver(), launch: edge.launch, drive: quiet() })).toBe("approved gh device code abcd-1234 as owner")
-    expect(edge.actions.some((a) => a.includes('"ABCD1234"'))).toBe(true)
-    expect(edge.actions.some((a) => a.includes("^Authorize"))).toBe(true)
+    expect(edge.actions).toContain(gh.typeDeviceCode("ABCD1234"))
+    // No scripted click ever names an Authorize button: a bare one starts an organization's single sign-on.
+    expect(edge.actions.filter((a) => /authorize/i.test(a))).toEqual([gh.FIND_AUTHORIZE])
+    expect(edge.input).toEqual([
+      ["Emulation.setFocusEmulationEnabled", { enabled: true }],
+      ["Input.dispatchMouseEvent", { type: "mouseMoved", x: 30, y: 40, button: "none", clickCount: 0 }],
+      ["Input.dispatchMouseEvent", { type: "mousePressed", x: 30, y: 40, button: "left", clickCount: 1 }],
+      ["Input.dispatchMouseEvent", { type: "mouseReleased", x: 30, y: 40, button: "left", clickCount: 1 }],
+    ])
+  })
+
+  it("presses nothing for a device code when another account is signed in, or when gh's button has gone", async () => {
+    const other = fakeEdge([signedIn, { ...devicePages[1], text: "Signed in as owner-two" }])
+    await expect(gh.approveDevice("ABCD-1234", { sharedPasskey: sharedResolver(), launch: other.launch, drive: { ...quiet(), looks: 1 } })).rejects.toThrow("select_account")
+    expect(other.actions).toEqual([])
+    const gone = fakeEdge([signedIn, devicePages[4], devicePages[5]], { answer: () => null })
+    await gh.approveDevice("ABCD-1234", { sharedPasskey: sharedResolver(), launch: gone.launch, drive: quiet() })
+    expect(gone.input.map(([method]) => method)).toEqual(["Emulation.setFocusEmulationEnabled"])
+  })
+
+  it("types a device code by each box's place, whatever their number, and finds only gh's Authorize button", () => {
+    const typed = (names: string[]) => {
+      const { window } = new JSDOM(names.map((n) => `<input name="${n}">`).join(""), { runScripts: "outside-only" })
+      window.eval(gh.typeDeviceCode("ABCD1234"))
+      return [...window.document.querySelectorAll("input")].map((b) => b.value).join("")
+    }
+    const places = (n: number) => Array.from({ length: n }, (_, i) => `user-code-${i}`)
+    expect(typed(places(9))).toBe("ABCD-1234")
+    expect(typed(places(9).filter((n) => n !== "user-code-4"))).toBe("ABCD1234")
+    expect(typed(places(8))).toBe("ABCD1234")
+    expect(typed(["user-code"])).toBe("ABCD-1234")
     expect(() => gh.approveDevice("123")).toThrow("8-character code")
+
+    const find = (html: string) => {
+      const { window } = new JSDOM(html, { runScripts: "outside-only" })
+      // jsdom lays nothing out, so say each element is shown and where.
+      Object.defineProperty(window.HTMLElement.prototype, "offsetParent", { get: () => window.document.body })
+      window.HTMLElement.prototype.scrollIntoView = () => {}
+      window.HTMLElement.prototype.getBoundingClientRect = () => ({ x: 10, y: 20, width: 40, height: 10 }) as DOMRect
+      return window.eval(gh.FIND_AUTHORIZE)
+    }
+    expect(find('<input type="submit" value="Authorize"><input type="submit" value="Authorize github">')).toEqual({ x: 30, y: 25 })
+    expect(find("<button>Authorize</button>")).toBeNull()
   })
 
   it("enrols: password, prints the GitHub Mobile digits once, adds and names the passkey, keeps it in the vault", async () => {
