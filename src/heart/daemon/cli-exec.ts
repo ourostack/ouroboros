@@ -6423,7 +6423,7 @@ function writeAgentProviderBinding(input: {
   deps: OuroCliDeps
 }): void {
   const facingKey = providerFacingKeyForLane(input.lane)
-  const { configPath, config } = readAgentConfigForAgent(input.agent, input.deps.bundlesRoot, facingKey)
+  const { configPath, config } = readAgentConfigForAgent(input.agent, input.deps.bundlesRoot, "unchecked")
   const nextConfig: AgentConfig = {
     ...config,
     [facingKey]: {
@@ -6557,7 +6557,7 @@ async function executeProviderCheck(
     return message
   }
   try {
-    const { config, configPath } = readAgentConfigForAgent(command.agent, deps.bundlesRoot)
+    const { config, configPath } = readAgentConfigForAgent(command.agent, deps.bundlesRoot, "checked")
     const agentRoot = path.dirname(configPath)
     const binding = providerConfigBinding(config, command.lane)
     progress.startPhase(`reading ${binding.provider} credentials`)
@@ -6637,7 +6637,7 @@ async function executeProviderStatus(
   const agentRoot = providerCliAgentRoot(command, deps)
   const progress = createHumanCommandProgress(deps, "provider status")
   try {
-    const { config } = readAgentConfigForAgent(command.agent, deps.bundlesRoot)
+    const { config } = readAgentConfigForAgent(command.agent, deps.bundlesRoot, "checked")
     {
       const selectedProviders = [...new Set([
         config.humanFacing.provider,
@@ -6764,7 +6764,7 @@ async function executeAuthRun(
   command: Extract<ResolvedOuroCliCommand, { kind: "auth.run" }>,
   deps: OuroCliDeps,
 ): Promise<string> {
-  const provider = command.provider ?? readAgentConfigForAgent(command.agent, deps.bundlesRoot).config.humanFacing.provider
+  const provider = command.provider ?? readAgentConfigForAgent(command.agent, deps.bundlesRoot, "checked").config.humanFacing.provider
   const apiKey = command.apiKeyFile ? readApiKeyFile(command.apiKeyFile) : undefined
   /* v8 ignore next -- tests always inject runAuthFlow; default is for production @preserve */
   const authRunner = deps.runAuthFlow ?? (await import("../auth/auth-flow")).runRuntimeAuthFlow
@@ -7027,7 +7027,7 @@ async function executeLegacyAuthSwitch(
   command: Extract<ResolvedOuroCliCommand, { kind: "auth.switch" }>,
   deps: OuroCliDeps,
 ): Promise<string> {
-  const { config } = readAgentConfigForAgent(command.agent, deps.bundlesRoot)
+  const { config } = readAgentConfigForAgent(command.agent, deps.bundlesRoot, "checked")
   const lanes: ProviderLane[] = command.facing
     ? [command.facing === "human" ? "outward" : "inner"]
     : ["outward", "inner"]
@@ -7059,7 +7059,7 @@ async function executeLegacyConfigModel(
   deps: OuroCliDeps,
 ): Promise<string> {
   const lane: ProviderLane = command.facing === "agent" ? "inner" : "outward"
-  const { configPath, config } = readAgentConfigForAgent(command.agent, deps.bundlesRoot)
+  const { configPath, config } = readAgentConfigForAgent(command.agent, deps.bundlesRoot, "checked")
   const binding = providerConfigBinding(config, lane)
   const mismatch = getProviderModelMismatchMessage(binding.provider, command.modelName)
   if (mismatch) {
@@ -9905,7 +9905,7 @@ export async function runOuroCli(args: string[], deps: OuroCliDeps = createDefau
   // ── config models (local, no daemon socket needed) ──
   /* v8 ignore start -- config models: tested via daemon-cli.test.ts @preserve */
   if (command.kind === "config.models") {
-    const { config } = readAgentConfigForAgent(command.agent, deps.bundlesRoot)
+    const { config } = readAgentConfigForAgent(command.agent, deps.bundlesRoot, "checked")
     const provider = config.humanFacing.provider
     if (provider !== "github-copilot") {
       const message = `model listing not available for ${provider} — check provider documentation.`

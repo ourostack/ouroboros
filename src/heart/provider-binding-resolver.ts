@@ -275,7 +275,7 @@ function resolveAgentConfigLane(input: ResolveEffectiveProviderBindingInput, lan
 } {
   const configPath = path.join(input.agentRoot, "agent.json")
   try {
-    const { config, configPath: resolvedConfigPath } = readAgentConfigForAgent(input.agentName, path.dirname(input.agentRoot))
+    const { config, configPath: resolvedConfigPath } = readAgentConfigForAgent(input.agentName, path.dirname(input.agentRoot), "checked")
     const facingKey = facingKeyForProviderLane(lane)
     const binding = config[facingKey]
     /* v8 ignore next -- readAgentConfigForAgent rejects unsupported providers before this defensive guard @preserve */

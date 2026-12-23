@@ -6,7 +6,8 @@ import { githubDeviceLogin } from "./github-device-login"
 import { emitNervesEvent } from "../../nerves/runtime"
 import { getAgentBundlesRoot, normalizeSenses, PROVIDER_CREDENTIALS, type AgentConfig, type AgentProvider, type AgentSensesConfig } from "../identity"
 import { migrateAgentConfigV1ToV2 } from "../migrate-config"
-import { withV1LaneKeys, writeAgentConfigFile } from "../lane-keys"
+import { isV2Bundle } from "../daemon/v2-daemon"
+import { hasV2LaneKeys, withV1LaneKeys, writeAgentConfigFile } from "../lane-keys"
 import { resolveModelForProviderSelection } from "../provider-models"
 import { validateAgentDisplayName } from "../../senses/shepherd/agent-presentation"
 import type { Facing } from "@ouro.bot/friends"
@@ -84,8 +85,10 @@ function readJsonRecord(filePath: string, label: string): Record<string, unknown
 export function readAgentConfigForAgent(
   agentName: string,
   bundlesRoot = getAgentBundlesRoot(),
-  /** The lane the caller is about to replace, which may be missing or name a provider this CLI doesn't know. */
-  replacing?: "humanFacing" | "agentFacing",
+  /** Whether a lane that is missing or names a provider this CLI doesn't know is an error. Pass "checked" to use a
+   * lane's provider or model, "unchecked" to replace a lane. By default only a v1 agent's lanes are checked: ouro-v2
+   * reads its own, and has providers this CLI lacks. */
+  lanes?: "checked" | "unchecked",
 ): { configPath: string; config: AgentConfig & { senses: AgentSensesConfig } } {
   const agentRoot = path.join(bundlesRoot, `${agentName}.ouro`)
   const configPath = path.join(agentRoot, "agent.json")
@@ -98,17 +101,19 @@ export function readAgentConfigForAgent(
     parsed = readJsonRecord(configPath, "agent config")
   }
 
-  parsed = withV1LaneKeys(parsed)
+  const runsOnV2 = isV2Bundle(agentRoot) || hasV2LaneKeys(parsed)
+  const checkLanes = (lanes ?? (runsOnV2 ? "unchecked" : "checked")) === "checked"
+  parsed = withV1LaneKeys(parsed, runsOnV2)
 
   // Validate v2 required facing fields
   const humanFacing = parsed.humanFacing as Record<string, unknown> | undefined
   const agentFacing = parsed.agentFacing as Record<string, unknown> | undefined
-  if (replacing !== "humanFacing" && (!humanFacing || typeof humanFacing !== "object")) {
+  if (checkLanes && (!humanFacing || typeof humanFacing !== "object")) {
     throw new Error(`agent.json at ${configPath} has unsupported provider '${String(parsed.provider)}'`)
   }
   const provider = humanFacing?.provider
   if (
-    replacing !== "humanFacing" &&
+    checkLanes &&
     provider !== "azure" &&
     provider !== "anthropic" &&
     provider !== "minimax" &&
@@ -119,7 +124,7 @@ export function readAgentConfigForAgent(
   ) {
     throw new Error(`agent.json at ${configPath} has unsupported provider '${String(provider)}'`)
   }
-  if (replacing !== "agentFacing" && (!agentFacing || typeof agentFacing !== "object")) {
+  if (checkLanes && (!agentFacing || typeof agentFacing !== "object")) {
     throw new Error(`agent.json at ${configPath} has unsupported provider '${String(parsed.provider)}'`)
   }
 
@@ -146,7 +151,7 @@ export function writeAgentProviderSelection(
   provider: AgentProvider,
   bundlesRoot = getAgentBundlesRoot(),
 ): string {
-  const { configPath, config } = readAgentConfigForAgent(agentName, bundlesRoot)
+  const { configPath, config } = readAgentConfigForAgent(agentName, bundlesRoot, "checked")
   const facingKey = facing === "human" ? "humanFacing" : "agentFacing"
   const previousFacing = config[facingKey]
   const resolved = resolveModelForProviderSelection(provider, previousFacing.model)
@@ -199,7 +204,7 @@ export function writeAgentModel(
   modelName: string,
   deps: { bundlesRoot?: string } = {},
 ): { configPath: string; provider: AgentProvider; previousModel: string } {
-  const { configPath, config } = readAgentConfigForAgent(agentName, deps.bundlesRoot)
+  const { configPath, config } = readAgentConfigForAgent(agentName, deps.bundlesRoot, "checked")
   const facingKey = facing === "human" ? "humanFacing" : "agentFacing"
   const facingBlock = config[facingKey]
   const previousModel = facingBlock.model

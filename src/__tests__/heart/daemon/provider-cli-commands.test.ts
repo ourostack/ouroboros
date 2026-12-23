@@ -8839,6 +8839,8 @@ describe("provider CLI command execution", () => {
       ["inner", { outward: lane }, { outward: lane, inner: { provider: "minimax", model: "MiniMax-M2.5" } }],
       ["outward", { inner: lane }, { outward: { provider: "minimax", model: "MiniMax-M2.5" }, inner: lane }],
       ["outward", { outward: { provider: "openai", model: "m" }, inner: lane }, { outward: { provider: "minimax", model: "MiniMax-M2.5" }, inner: lane }],
+      ["inner", { outward: { provider: "openai", model: "m" }, inner: lane }, { outward: { provider: "openai", model: "m" }, inner: { provider: "minimax", model: "MiniMax-M2.5" } }],
+      ["outward", {}, { humanFacing: { provider: "minimax", model: "MiniMax-M2.5" } }],
       ["outward", { agentFacing: lane }, { humanFacing: { provider: "minimax", model: "MiniMax-M2.5" }, agentFacing: lane }],
     ])("`ouro use` sets %s when agent.json has %o", async (target, before, after) => {
       const { bundlesRoot, homeDir } = v2Agent(true)
@@ -8857,6 +8859,21 @@ describe("provider CLI command execution", () => {
 
       expect(result).toContain("Slugger runs on ouro-v2, which has no azure provider. Pick one of: anthropic,")
       expect(readAgentConfig(bundlesRoot, "Slugger")).toEqual(before)
+    })
+
+    it("turns Telegram on for an agent whose provider only ouro-v2 has, and asks which provider `ouro auth` means", async () => {
+      const { bundlesRoot, homeDir } = v2Agent(true)
+      const lanes = { outward: { provider: "openai", model: "m" }, inner: lane }
+      writeJson(path.join(agentRoot(bundlesRoot, "Slugger"), "agent.json"), { version: 2, ...lanes })
+      const deps = makeCliDeps(homeDir, bundlesRoot, {
+        promptInput: async () => "424242",
+        promptSecret: async () => "123456:private-bot-token",
+      })
+
+      await runOuroCli(["connect", "telegram", "--agent", "Slugger"], deps)
+
+      expect(readAgentConfig(bundlesRoot, "Slugger")).toMatchObject({ ...lanes, senses: { telegram: { enabled: true } } })
+      await expect(runOuroCli(["auth", "--agent", "Slugger"], deps)).rejects.toThrow("unsupported provider 'openai'")
     })
 
     it("keeps BlueBubbles on when agent.json says it with a plain true", async () => {
