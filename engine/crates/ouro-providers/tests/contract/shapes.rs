@@ -175,6 +175,19 @@ pub fn shapes() -> Vec<Shape> {
                 user("synthetic reply"),
             ],
         ),
+        // What a trim leaves of a long tool run (docs/design/context.md).
+        shape(
+            "starts_with_a_tool_call",
+            vec![
+                Message::assistant(vec![call("toolu_first", json!({"q": "synthetic"}))]),
+                Message::user(vec![
+                    result("toolu_first", "synthetic output"),
+                    ContentBlock::text("synthetic text sent meanwhile"),
+                ]),
+                assistant("synthetic answer"),
+                user("synthetic follow-up"),
+            ],
+        ),
         shape(
             "small_image",
             vec![Message::user(vec![

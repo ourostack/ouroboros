@@ -24,8 +24,9 @@ impl TrimReport {
 /// Deletes the oldest tool-coherent blocks of `messages` while `measured_tokens` is over the
 /// budget's target, counting each message as an equal share of `measured_tokens`, as v1 does.
 /// A block is an assistant message with tool calls and the tool results after it, or any other
-/// single message. Messages from `keep_from` on (the current turn) are never deleted, and the
-/// history left always starts at a user message that is not a tool result, so it stays valid.
+/// single message, so the history left never opens with a tool result. It may open with the
+/// agent's own message, which providers take (the live contract check sends them that
+/// shape, `starts_with_a_tool_call`). Messages from `keep_from` on (the current turn) are never deleted.
 pub fn trim_messages(
     messages: &mut Vec<Message>,
     budget: &ContextBudget,
@@ -50,9 +51,6 @@ pub fn trim_messages(
         let end = block_end(messages, cut).min(keep_from);
         remaining -= per_message * (end - cut) as f64;
         cut = end;
-    }
-    while cut < keep_from && !starts_history(&messages[cut]) {
-        cut += 1;
     }
     messages.drain(..cut);
     report.messages_dropped = cut;
@@ -80,8 +78,4 @@ fn is_tool_result(m: &Message) -> bool {
         && m.content
             .iter()
             .any(|b| matches!(b, ContentBlock::ToolResult { .. }))
-}
-
-fn starts_history(m: &Message) -> bool {
-    m.role == Role::User && !is_tool_result(m)
 }
