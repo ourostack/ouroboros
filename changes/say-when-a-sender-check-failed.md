@@ -1,0 +1,1 @@
+When a v2 agent on Teams can't check which tenant an unknown sender in a group chat belongs to, its note about the message now says the check failed, why, and that the sender may be a colleague. It used to call them a stranger.

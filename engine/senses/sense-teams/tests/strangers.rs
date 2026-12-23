@@ -35,18 +35,18 @@ impl TurnRunner for Turns {
     }
 }
 
-/// What one message led to: the turns it started, whether it was noted as a stranger's, and
-/// how many times Teams was asked who sent it.
+/// What one message led to: the turns it started, how it was noted if it
+/// started none, and how many times Teams was asked who sent it.
 #[derive(Debug, PartialEq)]
 struct Outcome {
     turns: Vec<Trust>,
-    noted: bool,
+    note: Option<&'static str>,
     lookups: usize,
 }
 
 const BLOCKED: Outcome = Outcome {
     turns: vec![],
-    noted: true,
+    note: Some("a stranger"),
     lookups: 1,
 };
 
@@ -131,6 +131,13 @@ fn send(allowed: &[&str], kind: &str, member: Option<Value>, known: Option<Trust
     assert!(host.wait_idle(T));
     let requests = fake.requests.lock().unwrap().clone();
     let noted = store.get_side_effect(&format!("stranger:{key}")).unwrap();
+    let note = noted.map(|row| {
+        let said = row.receipt.unwrap()["reason"].to_string();
+        ["a stranger", "may be one"]
+            .into_iter()
+            .find(|kind| said.contains(kind))
+            .unwrap_or_else(|| panic!("{said}"))
+    });
     let turns = turns.0.lock().unwrap().clone();
     assert_eq!(
         requests.iter().any(|r| r.path.ends_with("/activities")),
@@ -139,7 +146,7 @@ fn send(allowed: &[&str], kind: &str, member: Option<Value>, known: Option<Trust
     );
     Outcome {
         turns,
-        noted: noted.is_some(),
+        note,
         lookups: requests.iter().filter(|r| r.path == MEMBER).count(),
     }
 }
@@ -147,7 +154,7 @@ fn send(allowed: &[&str], kind: &str, member: Option<Value>, known: Option<Trust
 fn answered_as(trust: Trust, lookups: usize) -> Outcome {
     Outcome {
         turns: vec![trust],
-        noted: false,
+        note: None,
         lookups,
     }
 }
@@ -184,8 +191,15 @@ fn an_outsider_in_a_group_chat_an_allowed_tenant_hosts_starts_no_turn() {
 }
 
 #[test]
-fn a_failed_lookup_starts_no_turn() {
-    assert_eq!(send(&["tenant-1"], "groupChat", None, None), BLOCKED);
+fn a_failed_lookup_starts_no_turn_and_says_they_may_be_a_colleague() {
+    let got = send(&["tenant-1"], "groupChat", None, None);
+    assert_eq!(
+        got,
+        Outcome {
+            note: Some("may be one"),
+            ..BLOCKED
+        }
+    );
 }
 
 #[test]
