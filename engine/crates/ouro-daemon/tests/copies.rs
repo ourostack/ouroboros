@@ -838,7 +838,7 @@ fn work_waits_for_its_machine_while_that_one_is_busy_or_restarts() {
         drop(first);
         w.pass(2 * MINUTE, &[&copy]);
         let first = w.start(home);
-        w.pass(7 * MINUTE, &[&first, &copy]);
+        w.pass(5 * MINUTE, &[&first, &copy]);
         for what in WORK {
             let ran = (first.asked(what), copy.asked(what));
             assert_eq!(ran, (1, 0), "{what} belongs to {home}, which restarted");

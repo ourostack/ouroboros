@@ -1016,9 +1016,11 @@ impl Copies {
             let home_there = at_home(&peer.note.machine, &peer.note.name);
             // One that stopped on purpose may only be starting again, as for an update.
             let back_soon = home_there && now.saturating_sub(peer.moved_ms) < SILENT;
+            if chat.contains("pulse") && !peer.alive(now) && !back_soon { eprintln!("DBG {} skips {} moved {} stopped {}", self.place.machine, peer.note.machine, now - peer.moved_ms, peer.note.stopped); }
             if !peer.alive(now) && !back_soon {
                 continue;
             }
+            if chat.contains("pulse") { eprintln!("DBG {} sees {} moved {} still {:?} home_there {home_there} home_here {home_here} back {back_soon} at {now}", self.place.machine, peer.note.machine, now - peer.moved_ms, peer.still(chat, now)); }
             match peer.still(chat, now) {
                 Some(still) if still < SILENT => on_it = true,
                 // It hangs, so it is no reason to wait.
