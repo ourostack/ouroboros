@@ -21,9 +21,9 @@ import { DEFAULT_SELF_UPDATE_MIN_MEM_AVAILABLE_MB, gentleUpdaterCommand, memAvai
 const DAEMON_UP_TIMEOUT_MS = 10 * 60_000
 const DAEMON_HEALTH_WAIT_MS = 90_000
 
-function execFileText(command: string, args: string[], options: { timeoutMs: number }): Promise<string> {
+function execFileText(command: string, args: string[], options: { timeoutMs: number; env?: Record<string, string> }): Promise<string> {
   return new Promise((resolve, reject) => {
-    execFileCb(command, args, { timeout: options.timeoutMs, maxBuffer: 16 * 1024 * 1024, env: process.env }, (error, stdout, stderr) => {
+    execFileCb(command, args, { timeout: options.timeoutMs, maxBuffer: 16 * 1024 * 1024, env: { ...process.env, ...options.env } }, (error, stdout, stderr) => {
       if (error) {
         // All of stderr: the caller picks the lines that matter (npm names the failing file near the top).
         reject(new Error(commandFailure(command, args, error, String(stderr || ""), options.timeoutMs)))
@@ -138,7 +138,8 @@ export function createDefaultSelfUpdateDeps(options: { homeDir?: string; socketP
     readState: () => readUpdateState({ homeDir }),
     writeState: (state) => writeUpdateState(state, { homeDir }),
     lookupLatest: () => lookupLatestRelease(releaseSourceDeps),
-    install: (version, lookup) => installRelease(version, lookup, cliHome, releaseSourceDeps),
+    isInstalled: (version) => fs.existsSync(versionEntry(cliHome, version)) && validateInstalledVersionForActivation(version, { homeDir }).ok,
+    install: (version, lookup) => installRelease(version, lookup, cliHome, { ...releaseSourceDeps, discardDownloads: readHostSelfUpdateConfig(cliHome)?.lean === true }),
     validate: (version) => validateInstalledVersionForActivation(version, { homeDir }),
     smokeTest: async (version) => {
       try {

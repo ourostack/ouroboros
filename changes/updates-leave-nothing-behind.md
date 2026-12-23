@@ -1,0 +1,1 @@
+On a small machine, an Ouro update no longer leaves npm's downloads and Node's build headers behind (137 MB on a KVM with 973 MB of storage), and an update that is installed but waiting for memory is not downloaded again on every pass.

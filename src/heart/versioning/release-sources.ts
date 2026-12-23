@@ -32,11 +32,13 @@ export interface GithubReleaseSource {
 
 export interface ReleaseSourceDeps {
   fetchJson: (url: string, timeoutMs: number, headers?: Record<string, string>) => Promise<unknown>
-  execFile: (command: string, args: string[], options: { timeoutMs: number }) => Promise<string>
+  execFile: (command: string, args: string[], options: { timeoutMs: number; env?: Record<string, string> }) => Promise<string>
   /** Defaults to the ourostack/ouroboros GitHub releases. */
   github?: GithubReleaseSource
   /** Ask and install from GitHub only (the package end-to-end test). */
   githubOnly?: boolean
+  /** Delete npm's and node-gyp's downloads after an install: they came to 137 MB on a KVM with 973 MB of storage. */
+  discardDownloads?: boolean
   /** Per-source lookup time limit; defaults to 15 s. `ouro up` passes a short one. */
   lookupTimeoutMs?: number
   /**
@@ -362,7 +364,7 @@ export async function installRelease(
   version: string,
   lookup: ReleaseLookup,
   cliHome: string,
-  deps: Pick<ReleaseSourceDeps, "execFile" | "githubOnly" | "fetchBytes">,
+  deps: Pick<ReleaseSourceDeps, "execFile" | "githubOnly" | "fetchBytes" | "discardDownloads">,
 ): Promise<ReleaseSourceName> {
   const prefix = path.join(cliHome, "versions", version)
   const staging = path.join(cliHome, "staging")
@@ -382,13 +384,17 @@ export async function installRelease(
   const failures: string[] = []
   for (const [source, spec] of attempts.filter(([source]) => !deps.githubOnly || source === "github")) {
     const folder = fs.mkdtempSync(path.join(staging, `${version}-`))
+    const downloads = deps.discardDownloads ? fs.mkdtempSync(path.join(staging, "downloads-")) : null
     let verified: string | null = null
     try {
       if (source === "github" && github?.sha256) {
         verified = await downloadVerified(github.tarballUrl as string, github.sha256, deps)
         spec[0] = verified
       }
-      await deps.execFile("npm", ["install", "--prefix", folder, ...spec], { timeoutMs: INSTALL_TIMEOUT_MS })
+      await deps.execFile("npm", ["install", "--prefix", folder, ...spec], {
+        timeoutMs: INSTALL_TIMEOUT_MS,
+        ...(downloads ? { env: { npm_config_cache: path.join(downloads, "npm"), npm_config_devdir: path.join(downloads, "node-gyp") } } : {}),
+      })
       fs.rmSync(prefix, { recursive: true, force: true })
       fs.renameSync(folder, prefix)
       emitNervesEvent({
@@ -402,6 +408,7 @@ export async function installRelease(
       failures.push(`${source}: ${failureTail(message(error))}`)
     } finally {
       fs.rmSync(folder, { recursive: true, force: true })
+      if (downloads) fs.rmSync(downloads, { recursive: true, force: true })
       if (verified) fs.rmSync(path.dirname(verified), { recursive: true, force: true })
     }
   }
