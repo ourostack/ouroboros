@@ -9,7 +9,7 @@ vi.mock("node:fs", async (importOriginal) => {
   return { ...actual, lstatSync: vi.fn((...args: Parameters<typeof actual.lstatSync>) => actual.lstatSync(...args)) }
 })
 
-import { claimExternalEvent, failExternalEventAttempt, prepareButlerExternalEvents, readExternalEventRecord, recordExternalEvent, repairExternalEventsFromManifest, reviveExternalEventAfterRecovery } from "../../../heart/external-events/router"
+import { claimExternalEvent, failExternalEventAttempt, prepareProductExternalEvents, readExternalEventRecord, recordExternalEvent, repairExternalEventsFromManifest, reviveExternalEventAfterRecovery } from "../../../heart/external-events/router"
 import { useButlerProduct } from "../../test-helpers/butler-product"
 
 const roots: string[] = []
@@ -52,7 +52,7 @@ describe("external event repair manifest", () => {
   it("applies a reviewed manifest naming the Butler's other name to the record the running Butler adopted", () => {
     const eventRoot = root(); const item = fixture(eventRoot, "evt-1", "sanctuary"); const manifest = manifestPath(eventRoot, [item])
     try {
-      expect(prepareButlerExternalEvents(eventRoot, ["butler"])).toBe("adopted")
+      expect(prepareProductExternalEvents(eventRoot, ["butler"])).toBe("adopted")
       const moved = path.join(eventRoot, "butler", "source-a", "evt-1.json")
       expect(repairExternalEventsFromManifest(manifest, { root: eventRoot })).toMatchObject({ applied: ["sanctuary/source-a/evt-1"], failed: [], pending: [] })
       expect(readExternalEventRecord(moved)).toMatchObject({ agent: "butler", failureProvenance: { class: "execution_lease_expired" } })
@@ -60,7 +60,7 @@ describe("external event repair manifest", () => {
       // With the record under neither name, the repair fails closed.
       fs.rmSync(moved)
       expect(repairExternalEventsFromManifest(manifest, { root: eventRoot })).toMatchObject({ applied: [], failed: [{ identity: "sanctuary/source-a/evt-1" }] })
-    } finally { prepareButlerExternalEvents(eventRoot, []) }
+    } finally { prepareProductExternalEvents(eventRoot, []) }
   })
 
   it("applies the only allowed transition and reruns idempotently", () => {

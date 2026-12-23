@@ -54,7 +54,7 @@ import { awaitNameFromPrivateWakeCommand, buildAwaitPrivateWakeCommand } from ".
 import { buildHabitPrivateWakeCommand, habitMessageFromPrivateWakeCommand } from "./habit-private-wake"
 import { createDegradedHabitFile, parseHabitFile, type HabitFile } from "../habits/habit-parser"
 import { applyHabitRuntimeState } from "../habits/habit-runtime-state"
-import { buildExternalEventMessage, claimExternalEvent, deadLetterExternalEvent, runningButlerAgent, externalEventRecoveryFailure, getExternalEventRoot, isExactLegacyProviderRecoveryFailure, isExternalEventUndispatchedStale, listExternalEventStatus, ExternalEventScanCache, reconcileExternalEvent, recordExternalEvent, repairExternalEventsFromManifest, reviveExternalEventAfterRecovery, scanPrivilegedEventSpool, settleExternalEventFailureIfOwned, UNDISPATCHED_EXTERNAL_EVENT_MAX_AGE_DAYS, type ExternalEventFailureClass, type ExternalEventLeaseContext, type ExternalEventLeaseMember, type ExternalEventRecord, type ExternalEventStatus } from "../external-events/router"
+import { buildExternalEventMessage, claimExternalEvent, deadLetterExternalEvent, runningProductAgent, externalEventRecoveryFailure, getExternalEventRoot, isExactLegacyProviderRecoveryFailure, isExternalEventUndispatchedStale, listExternalEventStatus, ExternalEventScanCache, reconcileExternalEvent, recordExternalEvent, repairExternalEventsFromManifest, reviveExternalEventAfterRecovery, scanPrivilegedEventSpool, settleExternalEventFailureIfOwned, UNDISPATCHED_EXTERNAL_EVENT_MAX_AGE_DAYS, type ExternalEventFailureClass, type ExternalEventLeaseContext, type ExternalEventLeaseMember, type ExternalEventRecord, type ExternalEventStatus } from "../external-events/router"
 import { isRsvpHabitName } from "../../rsvp/habit-policy"
 import { readContainerRuntimePolicy } from "./container-runtime"
 import type { RunNativeRsvpHabitInput, RunNativeRsvpHabitResult } from "../../rsvp/native-habit-runner"
@@ -2286,9 +2286,9 @@ export class OuroDaemon {
       const now = new Date().toISOString()
       const nowMs = Date.parse(now)
       if (fs.existsSync(this.privilegedEventSpoolRoot)) {
-        // The Butler the daemon start adopted the event folders for, so envelopes are filed where it reads them.
-        const butler = runningButlerAgent()
-        this.privilegedEventScanner({ spoolRoot: this.privilegedEventSpoolRoot, eventRoot: this.externalEventRootPath(), ...(butler ? { agent: butler } : {}) })
+        // The product's agent the daemon start adopted the event folders for, so envelopes are filed where it reads them.
+        const agent = runningProductAgent()
+        this.privilegedEventScanner({ spoolRoot: this.privilegedEventSpoolRoot, eventRoot: this.externalEventRootPath(), ...(agent ? { agent } : {}) })
       }
       const scanned = this.externalEventScanCache.scan(this.externalEventRootPath())
       const localAgentCache = new Map<string, boolean>()

@@ -173,7 +173,7 @@ vi.mock("../../../heart/sync-lock", () => ({
 
 vi.mock("../../../heart/external-events/router", () => ({
   getExternalEventRoot: vi.fn(() => "/mock/external-events"),
-  prepareButlerExternalEvents: vi.fn(),
+  prepareProductExternalEvents: vi.fn(),
 }))
 
 vi.mock("../../../heart/awaiting/a2a-await-delivery", () => ({

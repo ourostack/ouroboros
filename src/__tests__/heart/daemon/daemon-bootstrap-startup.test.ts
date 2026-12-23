@@ -12,15 +12,15 @@ vi.mock("../../../heart/daemon/daemon-tombstone", () => ({
 
 import {
   createProviderReadinessPreparationFailure,
-  createSanctuaryBundlePreparationFailure,
-  failFastButlerExternalEventsStartup,
+  DaemonPreparationFailure,
+  failFastExternalEventsStartup,
   failFastContainerCredentialBootstrapStartup,
-  failFastSanctuaryBundlePreparationStartup,
+  failFastBundlePreparationStartup,
   productStartupFor,
   providerReadinessAgents,
   startDaemonAfterContainerCredentialBootstrap,
 } from "../../../heart/daemon/daemon-bootstrap-startup"
-import { ButlerExternalEventAdoptionError } from "../../../heart/external-events/router"
+import { ExternalEventAdoptionError } from "../../../heart/external-events/router"
 import { loadProduct } from "../../../heart/product/active"
 import type { OuroProduct, ProductStartupInput } from "../../../heart/product/types"
 
@@ -57,7 +57,7 @@ describe("a product prepares its bundle at startup (J2)", () => {
     loadProduct(product ? "/fixture.js" : undefined, () => ({ product }))
     startupMocks.emit.mockClear()
     const startup = productStartupFor({ ...flagged, managedAgents })!
-    expect(() => startup.preflight()).toThrow("human-required: roll back to a verified Ouro Butler release or install that release again")
+    expect(() => startup.preflight()).toThrow("human-required: roll back to a verified release, or install that release again")
     expect(() => startup.prepareManagedBundle()).toThrow("human-required")
     expect(startupMocks.emit).toHaveBeenCalledWith(expect.objectContaining({ level: "error", event: "daemon.product_startup_missing", meta: expect.objectContaining({ managedAgents: [...managedAgents] }) }))
   })
@@ -69,21 +69,6 @@ describe("daemon container credential bootstrap startup boundary", () => {
     expect(providerReadinessAgents(["ouroboros", "slugger"], "missing")).toEqual(["ouroboros", "slugger"])
     expect(providerReadinessAgents(["ouroboros", "slugger"], "../ouroboros")).toEqual(["ouroboros", "slugger"])
     expect(providerReadinessAgents(["ouroboros", "slugger"], undefined)).toEqual(["ouroboros", "slugger"])
-  })
-
-  it("turns structured Sanctuary repair actions into plain guidance", () => {
-    const messages = [
-      createSanctuaryBundlePreparationFailure("restart_from_verified_release").message,
-      createSanctuaryBundlePreparationFailure("run_verified_update_recovery").message,
-      createSanctuaryBundlePreparationFailure("roll_back_or_install_verified_release").message,
-    ]
-
-    expect(messages).toEqual([
-      "Sanctuary installation needs attention\n  human-required: restart Ouro Butler from its verified release so the installed bundle can finish updating",
-      "Sanctuary installation needs attention\n  human-required: resume the reviewed Butler update recovery procedure",
-      "Sanctuary installation needs attention\n  human-required: roll back to a verified Ouro Butler release or install that release again",
-    ])
-    expect(messages.join("\n")).not.toMatch(/(?:restart_from|run_verified|roll_back)/u)
   })
 
   it("runs package preflight, credential migration, bundle ensure, and provider preparation in order before starting", async () => {
@@ -146,7 +131,7 @@ describe("daemon container credential bootstrap startup boundary", () => {
     const exit = vi.fn()
 
     await expect(startDaemonAfterContainerCredentialBootstrap({
-      preflight: vi.fn(() => { throw createSanctuaryBundlePreparationFailure("roll_back_or_install_verified_release") }),
+      preflight: vi.fn(() => { throw new DaemonPreparationFailure("Example needs attention\n  human-required: install it again") }),
       loadBootstrap,
       prepareManagedBundle,
       prepareDaemon,
@@ -162,7 +147,7 @@ describe("daemon container credential bootstrap startup boundary", () => {
     expect(prepareManagedBundle).not.toHaveBeenCalled()
     expect(prepareDaemon).not.toHaveBeenCalled()
     expect(startDaemon).not.toHaveBeenCalled()
-    expect(startupMocks.writeTombstone).toHaveBeenCalledWith("startupFailurePublic", expect.objectContaining({ message: "Sanctuary installation needs attention\n  human-required: roll back to a verified Ouro Butler release or install that release again" }))
+    expect(startupMocks.writeTombstone).toHaveBeenCalledWith("startupFailurePublic", expect.objectContaining({ message: "Example needs attention\n  human-required: install it again" }))
   })
 
   it("classifies bundle ensure failure separately and stops before provider preparation", async () => {
@@ -176,7 +161,7 @@ describe("daemon container credential bootstrap startup boundary", () => {
     await expect(startDaemonAfterContainerCredentialBootstrap({
       preflight: vi.fn(),
       loadBootstrap: vi.fn(async () => undefined),
-      prepareManagedBundle: vi.fn(async () => { throw createSanctuaryBundlePreparationFailure("run_verified_update_recovery") }),
+      prepareManagedBundle: vi.fn(async () => { throw new DaemonPreparationFailure("Example needs attention\n  human-required: finish the update") }),
       prepareDaemon,
       startDaemon,
       markStartupFailure,
@@ -189,7 +174,7 @@ describe("daemon container credential bootstrap startup boundary", () => {
     expect(startDaemon).not.toHaveBeenCalled()
     expect(startupMocks.emit).toHaveBeenCalledWith(expect.objectContaining({
       event: "daemon.entry_error",
-      message: "Sanctuary installation needs attention\n  human-required: resume the reviewed Butler update recovery procedure",
+      message: "Example needs attention\n  human-required: finish the update",
     }))
   })
 
@@ -301,17 +286,17 @@ describe("daemon container credential bootstrap startup boundary", () => {
     expect(JSON.stringify(startupMocks.emit.mock.calls)).not.toContain("secret-bearing rejection")
   })
 
-  it("reports only controlled or fixed Sanctuary preparation guidance", () => {
+  it("reports only controlled or fixed bundle preparation guidance", () => {
     startupMocks.writeTombstone.mockClear()
     startupMocks.emit.mockClear()
     const controlledExit = vi.fn()
-    failFastSanctuaryBundlePreparationStartup({ failure: createSanctuaryBundlePreparationFailure("roll_back_or_install_verified_release"), exit: controlledExit })
-    expect(startupMocks.writeTombstone).toHaveBeenLastCalledWith("startupFailurePublic", expect.objectContaining({ message: "Sanctuary installation needs attention\n  human-required: roll back to a verified Ouro Butler release or install that release again" }))
+    failFastBundlePreparationStartup({ failure: new DaemonPreparationFailure("Example needs attention\n  human-required: install it again"), exit: controlledExit })
+    expect(startupMocks.writeTombstone).toHaveBeenLastCalledWith("startupFailurePublic", expect.objectContaining({ message: "Example needs attention\n  human-required: install it again" }))
     expect(controlledExit).toHaveBeenCalledWith(1)
 
     const redactedExit = vi.fn()
-    failFastSanctuaryBundlePreparationStartup({ failure: new Error("secret raw path"), exit: redactedExit })
-    expect(startupMocks.writeTombstone).toHaveBeenLastCalledWith("startupFailurePublic", expect.objectContaining({ message: "Sanctuary installation needs attention\n  human-required: resume the reviewed Butler update recovery procedure" }))
+    failFastBundlePreparationStartup({ failure: new Error("secret raw path"), exit: redactedExit })
+    expect(startupMocks.writeTombstone).toHaveBeenLastCalledWith("startupFailurePublic", expect.objectContaining({ message: "The packaged agent bundle needs attention\n  human-required: roll back to a verified release, or install that release again" }))
     expect(JSON.stringify(startupMocks.writeTombstone.mock.calls)).not.toContain("secret raw path")
     expect(redactedExit).toHaveBeenCalledWith(1)
   })
@@ -320,14 +305,14 @@ describe("daemon container credential bootstrap startup boundary", () => {
     startupMocks.writeTombstone.mockClear()
     startupMocks.emit.mockClear()
     const exit = vi.fn()
-    const guidance = "Butler external events need attention: merging /e/sanctuary into /e/butler failed: differ\n  agent-runnable: fix it"
-    failFastButlerExternalEventsStartup({ failure: new ButlerExternalEventAdoptionError(guidance), exit })
+    const guidance = "External events need attention: merging /e/sanctuary into /e/butler failed: differ\n  agent-runnable: fix it"
+    failFastExternalEventsStartup({ failure: new ExternalEventAdoptionError(guidance), exit })
     expect(startupMocks.writeTombstone).toHaveBeenLastCalledWith("startupFailurePublic", expect.objectContaining({ message: guidance }))
     expect(startupMocks.emit).toHaveBeenLastCalledWith(expect.objectContaining({ level: "error", event: "daemon.entry_error", meta: { error: guidance } }))
     expect(exit).toHaveBeenCalledWith(1)
 
-    failFastButlerExternalEventsStartup({ failure: new Error("raw detail"), exit })
-    expect(startupMocks.writeTombstone).toHaveBeenLastCalledWith("startupFailurePublic", expect.objectContaining({ message: expect.stringMatching(/^Butler external events need attention\n  agent-runnable: /u) }))
+    failFastExternalEventsStartup({ failure: new Error("raw detail"), exit })
+    expect(startupMocks.writeTombstone).toHaveBeenLastCalledWith("startupFailurePublic", expect.objectContaining({ message: expect.stringMatching(/^External events need attention\n  agent-runnable: /u) }))
     expect(JSON.stringify(startupMocks.writeTombstone.mock.calls)).not.toContain("raw detail")
   })
 

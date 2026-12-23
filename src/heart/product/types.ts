@@ -29,6 +29,8 @@ export interface OuroProduct {
    * `prepareManagedBundle` runs between them; a throw from either stops the start with the error's message.
    */
   startup?(input: ProductStartupInput): ProductStartup
+  /** The daemon's external-events folder as the product's host sees it, for repair steps someone follows outside the container. */
+  hostExternalEventRoot?: string
   /**
    * Habits the daemon runs itself instead of waking the agent (J5), by habit name. A poke or cron fire of one of these
    * habits for this product's agent runs `run`, and the daemon records the run as it records any habit's.

@@ -7,7 +7,7 @@ import { pathToFileURL } from "node:url"
 
 import { afterEach, describe, expect, it, vi } from "vitest"
 
-import { bindPrivilegedFailsafeArtifact, claimExternalEvent, commitExternalEventDisposition, listExternalEventStatus, prepareButlerExternalEvents, readExternalEventRecord, recordExternalEvent, scanPrivilegedEventSpool as scanSpool } from "../../../heart/external-events/router"
+import { bindPrivilegedFailsafeArtifact, claimExternalEvent, commitExternalEventDisposition, listExternalEventStatus, prepareProductExternalEvents, readExternalEventRecord, recordExternalEvent, scanPrivilegedEventSpool as scanSpool } from "../../../heart/external-events/router"
 import { loadProduct } from "../../../heart/product/active"
 import { BUTLER_PRODUCT_PATH, useButlerProduct } from "../../test-helpers/butler-product"
 
@@ -397,7 +397,7 @@ describe("privileged external-event spool", () => {
       return spoolRoot
     })
     try {
-      expect(prepareButlerExternalEvents(eventRoot, [running], () => NOW)).toBe("merged")
+      expect(prepareProductExternalEvents(eventRoot, [running], () => NOW)).toBe("merged")
       expect(fs.existsSync(path.join(eventRoot, other))).toBe(false)
       expect(JSON.parse(fs.readFileSync(path.join(eventRoot, running, "sanctuary-usenet", SOURCE_MANIFEST), "utf8"))).toMatchObject({ agent: running, observedCount: 2 })
       for (const spoolRoot of spools) {
@@ -405,7 +405,7 @@ describe("privileged external-event spool", () => {
         expect(scanPrivilegedEventSpool({ spoolRoot, eventRoot, agent: running, now: () => NOW })).toEqual({ accepted: 0, rejected: 0, replayed: 1 })
       }
       expect(listExternalEventStatus(eventRoot).map((row) => [row.agent, row.eventId]).sort()).toEqual([[running, `guard-${running}`], [running, `guard-${other}`]].sort())
-    } finally { prepareButlerExternalEvents("/nonexistent", []) }
+    } finally { prepareProductExternalEvents("/nonexistent", []) }
   })
 
   it("retains replay authority after more than 128 transitions and a scanner restart", () => {

@@ -63,8 +63,8 @@ import type { ConfigCheckResult } from "./agent-config-check"
 import { loadContainerCredentialBootstrap } from "./container-credential-bootstrap"
 import {
   createProviderReadinessPreparationFailure,
-  failFastButlerExternalEventsStartup,
-  failFastSanctuaryBundlePreparationStartup,
+  failFastExternalEventsStartup,
+  failFastBundlePreparationStartup,
   productStartupFor,
   providerReadinessAgents,
   startDaemonAfterContainerCredentialBootstrap,
@@ -77,7 +77,7 @@ import { abortInFlightSync, syncNow } from "../sync"
 import { PresenceTicker } from "./presence-daemon"
 import { leavePresence, readLocalPresenceSettings } from "./presence"
 import { clearOwnStaleSyncLock } from "../sync-lock"
-import { getExternalEventRoot, prepareButlerExternalEvents } from "../external-events/router"
+import { getExternalEventRoot, prepareProductExternalEvents } from "../external-events/router"
 
 function parseSocketPath(argv: string[]): string {
   const socketIndex = argv.indexOf("--socket")
@@ -136,9 +136,9 @@ const butlerName = productAgentAmong(managedAgents) ?? "sanctuary"
 // Its saved external events follow that name too: a folder left under the other name (by the rename or a rollback) moves over.
 // It must: records left under the other name can't be settled, so a failed move or merge stops the start.
 try {
-  prepareButlerExternalEvents(getExternalEventRoot(), managedAgents)
+  prepareProductExternalEvents(getExternalEventRoot(), managedAgents)
 } catch (failure) {
-  failFastButlerExternalEventsStartup({ failure, exit: (code) => process.exit(code) })
+  failFastExternalEventsStartup({ failure, exit: (code) => process.exit(code) })
   throw failure
 }
 const readinessAgents = providerReadinessAgents(
@@ -151,7 +151,7 @@ try {
   productStartup = productStartupFor({ mode, argv: process.argv, managedAgents, repoRoot: getRepoRoot(), bundlesRoot: getAgentBundlesRoot(), runtimePackageVersion: getPackageVersion() })
   productStartup?.preflight()
 } catch (failure) {
-  failFastSanctuaryBundlePreparationStartup({ failure, exit: (code) => process.exit(code) })
+  failFastBundlePreparationStartup({ failure, exit: (code) => process.exit(code) })
   throw failure
 }
 emitNervesEvent({
