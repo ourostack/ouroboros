@@ -7876,7 +7876,7 @@ export async function runOuroCli(args: string[], deps: OuroCliDeps = createDefau
   const resolvedCommand = await resolveCommandAgent(parsedCommand, deps)
   if (!resolvedCommand.ok) {
     if (resolvedCommand.failureMode === "return-message") {
-      deps.setExitCode?.(1)
+      if (resolvedCommand.code === "which-agent") deps.setExitCode?.(1)
       deps.writeStdout(resolvedCommand.message)
       return resolvedCommand.message
     }
@@ -10063,7 +10063,7 @@ export async function runOuroCli(args: string[], deps: OuroCliDeps = createDefau
       }
       const resolvedAgent = await resolveMissingAgentName(deps, "return-message")
       if (!resolvedAgent.ok) {
-        deps.setExitCode?.(1)
+        if (resolvedAgent.code === "which-agent") deps.setExitCode?.(1)
         deps.writeStdout(resolvedAgent.message)
         return resolvedAgent.message
       }
