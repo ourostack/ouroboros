@@ -2568,9 +2568,11 @@ fn a_limit_reaches_the_family_agents_who_serve_the_same_person() {
     let dir = tempfile::tempdir().unwrap();
     let root = bundle(dir.path());
     know_peer(&root, "family");
-    // A stranger's record with Pat's name in another case doesn't hold back what names Pat.
-    let namesake = r#"{"id": "friend-namesake", "name": "pat", "trustLevel": "stranger"}"#;
-    write(&root, "friends/friend-namesake.json", namesake);
+    // A stranger on record as Pat too, in any case, doesn't hold back what Pat said.
+    for (id, name) in [("friend-lower", "pat"), ("friend-same", "Pat")] {
+        let namesake = json!({"id": id, "name": name, "trustLevel": "stranger"});
+        write(&root, &format!("friends/{id}.json"), &namesake.to_string());
+    }
     let pat = |text: &str| limit("friend-owner", "friend-owner", text, None);
     impressions(
         &root,
@@ -2584,7 +2586,8 @@ fn a_limit_reaches_the_family_agents_who_serve_the_same_person() {
     // Sam is no one the peer serves, so what is about Sam stays here.
     let sam = limit("friend-sam", "friend-owner", "don't write", None);
     let unknown = limit("friend-owner", "friend-gone", "he hates mornings", None);
-    impressions(&root, "b", json!([sam, unknown]));
+    let namesakes = limit("friend-same", "friend-same", "about the other Pat", None);
+    impressions(&root, "b", json!([sam, unknown, namesakes]));
     let clock = Arc::new(ManualClock::new(T1430));
     let d = Daemon::open(&root)
         .unwrap()

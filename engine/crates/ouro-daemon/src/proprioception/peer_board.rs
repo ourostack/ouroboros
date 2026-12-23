@@ -97,16 +97,33 @@ fn marks(friend: &FriendRecord) -> impl Iterator<Item = String> {
         .map(|id| format!("{:x}", Sha256::digest(id.to_lowercase())))
 }
 
-/// The first names of the Family people that a peer who `serves` those marks serves too. A name
-/// that anyone else here has as well is left out: a quote says only a first name.
-pub(super) fn shared(friends: &[FriendRecord], serves: &[String]) -> Vec<String> {
-    let first = |f: &FriendRecord| f.name.split_whitespace().next().map(str::to_string);
-    let (both, others): (Vec<_>, Vec<_>) = friends.iter().filter(|f| !is_agent(f)).partition(|f| {
-        f.trust_level == Trust::Family && marks(f).any(|mark| serves.contains(&mark))
+fn first(friend: &FriendRecord) -> Option<String> {
+    friend.name.split_whitespace().next().map(str::to_string)
+}
+
+/// The Family people that a peer who `serves` those marks serves too: their records' ids and
+/// their first names.
+pub(super) fn both(friends: &[FriendRecord], serves: &[String]) -> (Vec<String>, Vec<String>) {
+    let served = friends.iter().filter(|f| {
+        !is_agent(f)
+            && f.trust_level == Trust::Family
+            && marks(f).any(|mark| serves.contains(&mark))
     });
-    let others: Vec<_> = others.into_iter().filter_map(first).collect();
-    let both = both.into_iter().filter_map(first);
-    both.filter(|name| !others.contains(name)).collect()
+    served
+        .filter_map(|f| Some((f.id.clone(), first(f)?)))
+        .unzip()
+}
+
+/// Those first names, without any that someone else here has as well: a quote says only a first
+/// name.
+fn shared(friends: &[FriendRecord], serves: &[String]) -> Vec<String> {
+    let (ids, names) = both(friends, serves);
+    let others = friends
+        .iter()
+        .filter(|f| !is_agent(f) && !ids.contains(&f.id));
+    let others: Vec<_> = others.filter_map(first).collect();
+    let names = names.into_iter();
+    names.filter(|name| !others.contains(name)).collect()
 }
 
 /// What `line` quotes one of `people` saying, and nothing else on it. The sentence up to the quote
@@ -242,6 +259,7 @@ pub(crate) fn publish(
     let board = |peer: &FriendRecord| {
         let theirs = left.serves.get(&peer.id).map_or(&[][..], Vec::as_slice);
         let people = shared(&friends, theirs);
+        let (ids, names) = both(&friends, theirs);
         let mut room = BOARD_BYTES;
         let mut fits = |size: usize| {
             let fits = size <= room;
@@ -251,8 +269,8 @@ pub(crate) fn publish(
         // First, so that no card crowds one out. Whom it is about and who said it are both shared.
         let limits: Vec<Limit> = limits
             .iter()
-            .filter(|limit| limit.rests_on(&people))
-            .filter(|limit| !names_others(&limit.text, &friends, &people))
+            .filter(|limit| limit.rests_on.iter().all(|id| ids.contains(id)))
+            .filter(|limit| !names_others(&limit.text, &friends, &names))
             .map(|limit| Limit {
                 text: redactor.redact(&limit.text),
                 ..limit.clone()
