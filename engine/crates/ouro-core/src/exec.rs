@@ -30,7 +30,30 @@ pub fn tool_path() -> std::ffi::OsString {
         ]
         .map(Into::into),
     );
+    dirs.extend(std::env::home_dir().iter().flat_map(|home| nvm_bins(home)));
     std::env::join_paths(dirs).unwrap_or(path)
+}
+
+/// The folders nvm keeps each Node in, which only an interactive shell puts on `PATH`.
+fn nvm_bins(home: &std::path::Path) -> Vec<std::path::PathBuf> {
+    std::fs::read_dir(home.join(".nvm/versions/node"))
+        .map(|versions| versions.flatten().map(|v| v.path().join("bin")).collect())
+        .unwrap_or_default()
+}
+
+#[cfg(test)]
+mod tool_path_tests {
+    #[test]
+    #[allow(clippy::unwrap_used)]
+    fn a_node_from_nvm_is_found() {
+        let home = std::env::temp_dir().join(format!("ouro-nvm-{}", std::process::id()));
+        assert!(super::nvm_bins(&home).is_empty());
+        let bin = home.join(".nvm/versions/node/v22.12.0/bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let found = super::nvm_bins(&home);
+        std::fs::remove_dir_all(&home).unwrap();
+        assert_eq!(found, [bin]);
+    }
 }
 
 /// One piece of guidance for a running turn.

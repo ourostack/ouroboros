@@ -8,7 +8,7 @@
 use crate::TOOL_NAME;
 use crate::auto_update::Agent;
 use crate::doctor_report::Line;
-use ouro_core::ouro_cli;
+use ouro_core::{Clock, SystemClock, ouro_cli};
 use ouro_daemon::heart::launchd;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -20,13 +20,17 @@ use std::time::{Duration, Instant};
 pub(crate) const AREA: &str = "ouro";
 /// v1's own update job, which older `ouro` releases install.
 const V1_UPDATER: &str = "bot.ouro.updater";
-// 25 min: this session for #3238 12-23, `ouro`'s own 10-minute limit for an install, from each of
-// its two sources, plus 5 for lookups and checks; derived from INSTALL_TIMEOUT_MS in
-// src/heart/versioning/release-sources.ts.
-const PASS_ENDS_WITHIN: Duration = Duration::from_secs(25 * 60);
+// 45 min: this session for #3238 12-23, `ouro`'s own 10-minute limit for each install it may try
+// (three sources) and for the one download, plus 5 for lookups and checks; derived from
+// INSTALL_TIMEOUT_MS in src/heart/versioning/release-sources.ts.
+const PASS_ENDS_WITHIN: Duration = Duration::from_secs(45 * 60);
 // 3 passes: this session for #3238 12-23, the three hours after which `ouro status` calls its
 // updater stale, so one lost connection isn't a red line; derived from formatUpdateStatusLine.
 const UNREACHABLE_IS_RED: u32 = 3;
+
+// 48 h: this session for #3238 12-23, a guess: the job is hourly, and a laptop can sleep through a
+// day without its updates having stopped.
+const STOPPED_AFTER_MS: u64 = 48 * 60 * 60 * 1000;
 
 /// What the last pass did, in `~/.ouro-cli/auto-update-ouro.json`.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -99,8 +103,9 @@ fn updates_itself(bundle: &Path) -> bool {
 }
 
 /// The bundles in `folder` when ouro-v2 runs all of their agents; `None` when v1 runs one, or
-/// there is no agent. The same reading as v1's `agentsOnV2OnlyMachine`
-/// (src/heart/daemon/v2-daemon.ts), so both programs agree on whose Mac this is.
+/// there is no agent. It reads the bundles as v1's `agentsOnV2OnlyMachine`
+/// (src/heart/daemon/v2-daemon.ts) does, so both programs agree on whose Mac this is. v1 also
+/// counts a bundle an ouro-v2 daemon is serving; that one has the database looked for here.
 fn v2_bundles(folder: &Path) -> Option<Vec<PathBuf>> {
     let mut found = Vec::new();
     for entry in std::fs::read_dir(folder).ok()?.flatten() {
@@ -109,7 +114,9 @@ fn v2_bundles(folder: &Path) -> Option<Vec<PathBuf>> {
             continue;
         }
         let agent = object(&bundle.join("agent.json"));
-        if agent.as_ref().is_some_and(|a| a["kind"] == "library") {
+        // v1 doesn't look inside a linked folder, so it can't tell that nothing runs there.
+        let linked = entry.file_type().is_ok_and(|kind| kind.is_symlink());
+        if !linked && agent.as_ref().is_some_and(|a| a["kind"] == "library") {
             continue;
         }
         let meta = object(&bundle.join("bundle-meta.json")).unwrap_or_default();
@@ -122,7 +129,7 @@ fn v2_bundles(folder: &Path) -> Option<Vec<PathBuf>> {
             continue;
         }
         match agent {
-            Some(agent) if !v1_runs(&agent) => {}
+            Some(agent) if !linked && !v1_runs(&agent) => {}
             // One that doesn't parse may be v1's.
             None if !bundle.join("agent.json").exists() => {}
             _ => return None,
@@ -177,8 +184,6 @@ fn run_within(
     };
     let mut cmd = Command::new(ouro);
     cmd.args(["self-update", "--unattended"])
-        // launchd starts this job with a PATH that lacks the folder Node is in.
-        .env("PATH", ouro_core::exec::tool_path())
         .env("OURO_UNATTENDED", "1")
         // The one switch every installed `ouro` knows that keeps a pass from installing v1's
         // update job or touching v1's daemon. Without a test server's address beside it, which
@@ -240,7 +245,7 @@ pub(crate) fn line(home: &Path, launchctl: launchd::Runner<'_>) -> Option<Line> 
         return None;
     }
     match keeper(home, &[], launchctl) {
-        Keeper::Us(_) => Some(says(kept(home).as_ref())),
+        Keeper::Us(_) => Some(says(kept(home).as_ref(), SystemClock.now_ms())),
         Keeper::Held(agent) => Some(Line::green(
             AREA,
             format!("`autoUpdate` is off for {agent}, so `ouro` updates only by hand"),
@@ -249,24 +254,42 @@ pub(crate) fn line(home: &Path, launchctl: launchd::Runner<'_>) -> Option<Line> 
     }
 }
 
-fn says(kept: Option<&Kept>) -> Line {
+fn says(kept: Option<&Kept>, now_ms: u64) -> Line {
     let Some(kept) = kept else {
         return Line::green(
             AREA,
-            format!("`{TOOL_NAME}`'s hourly update job updates it too, and has not run yet"),
+            format!("no update check yet; `{TOOL_NAME}`'s hourly update job does it"),
         );
     };
     let when = ouro_arc::format_iso8601_utc(kept.at_ms);
+    let stopped = now_ms.saturating_sub(kept.at_ms) > STOPPED_AFTER_MS;
+    if stopped {
+        return Line {
+            says: format!("no update check since {when}: {}", kept.says),
+            ..red(format!(
+                "`{TOOL_NAME}`'s hourly update job does it: `{TOOL_NAME} update --at-lull` starts that job now, or says why it can't"
+            ))
+        };
+    }
     if kept.ok || (1..UNREACHABLE_IS_RED).contains(&kept.unreachable) {
         return Line::green(AREA, format!("last update check {when}: {}", kept.says));
     }
+    let fix = if Some(kept.says.as_str()) == ouro_cli::no_node(b"ouro needs Node ") {
+        "`brew install node`; the next hourly check then finds it".into()
+    } else {
+        format!("it is tried again within the hour; `{TOOL_NAME} update --at-lull` tries now")
+    };
+    Line {
+        says: format!("the update at {when} failed: {}", kept.says),
+        ..red(fix)
+    }
+}
+
+fn red(fix: String) -> Line {
     Line {
         area: AREA.into(),
         ok: false,
-        says: format!("the update at {when} failed: {}", kept.says),
-        fix: Some(format!(
-            "it is tried again within the hour; `{TOOL_NAME} update --at-lull` tries now"
-        )),
+        fix: Some(fix),
         actor: Some("agent-runnable".into()),
         problem: Some("`ouro` can't update itself".into()),
         ..Line::default()
@@ -313,7 +336,7 @@ mod tests {
             run(self.path(), &[], &no_job, 1_000)
         }
         fn red(&self) -> bool {
-            !says(kept(self.path()).as_ref()).ok
+            !says(kept(self.path()).as_ref(), 2_000).ok
         }
     }
 
@@ -405,6 +428,14 @@ echo "self-update: updated: 0.1.0-alpha.2720 -> 0.1.0-alpha.2744""#;
         // An older v1 may have dropped the engine from bundle-meta.json.
         let by_lane = json!({"vault": vault, "providerFallback": {"outward": []}});
         assert!(ours(v1(by_lane)));
+        // v1 can't see that nothing runs in a linked folder, so neither program counts it out.
+        let linked = Home::new(OLD_OURO, &[v2(json!({}))]);
+        let library = linked.path().join("elsewhere");
+        std::fs::create_dir(&library).unwrap();
+        std::fs::write(library.join("agent.json"), r#"{"kind":"library"}"#).unwrap();
+        let link = linked.path().join("AgentBundles/guide.ouro");
+        std::os::unix::fs::symlink(&library, link).unwrap();
+        assert_eq!(keeper(linked.path(), &[], &no_job), Keeper::V1);
         let nobody = Home::new(OLD_OURO, &[]);
         assert_eq!(keeper(nobody.path(), &[], &no_job), Keeper::V1);
         let none = Home::new(OLD_OURO, &[v2(json!({}))]);
@@ -418,7 +449,7 @@ echo "self-update: updated: 0.1.0-alpha.2720 -> 0.1.0-alpha.2744""#;
         let failing = "echo 'self-update: install-failed: npm said no'; exit 1";
         let home = Home::new(failing, &agents);
         assert_eq!(home.run().unwrap(), "install-failed: npm said no");
-        let red = says(kept(home.path()).as_ref());
+        let red = says(kept(home.path()).as_ref(), 2_000);
         assert!(!red.ok && red.says.contains("npm said no"), "{}", red.says);
         assert!(red.fix.unwrap().contains("ouro-v2 update --at-lull"));
 
@@ -427,6 +458,8 @@ echo "self-update: updated: 0.1.0-alpha.2720 -> 0.1.0-alpha.2744""#;
         std::fs::copy(works.path().join(ouro), home.path().join(ouro)).unwrap();
         home.run();
         assert!(!home.red());
+        let stopped = says(kept(home.path()).as_ref(), 2_000 + STOPPED_AFTER_MS);
+        assert!(!stopped.ok && stopped.says.starts_with("no update check since"));
     }
 
     #[test]
@@ -434,7 +467,8 @@ echo "self-update: updated: 0.1.0-alpha.2720 -> 0.1.0-alpha.2744""#;
         let agents = [v2(json!({}))];
         let home = Home::new("echo 'ouro needs Node 22' >&2; exit 1", &agents);
         assert!(home.run().unwrap().contains("needs Node 22 or newer"));
-        assert!(home.red());
+        let line = says(kept(home.path()).as_ref(), 2_000);
+        assert!(!line.ok && line.fix.unwrap().contains("brew install node"));
 
         let hangs = Home::new("exec sleep 60", &agents);
         let time = Duration::from_millis(200);

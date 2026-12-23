@@ -99,7 +99,7 @@ describe("ouro self-update: execution", () => {
     const deps = makeDeps({
       runSelfUpdate: vi.fn(async () => ({ outcome: "current" as const, summary: "current at b" })),
       ensureUpdaterAgent: () => "left-to-ouro-v2",
-      readMacUpdates: () => ({ by: "ouro-v2" }),
+      readMacUpdates: () => ({ by: "ouro-v2", works: true }),
     })
     expect(await runOuroCli(["self-update"], deps)).toBe(
       "self-update: current: current at b\nunattended updater: ouro-v2's hourly update job updates `ouro` here, so none of its own was installed",
