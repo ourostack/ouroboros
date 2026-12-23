@@ -1531,8 +1531,10 @@ fn stream_handler(addr: std::net::SocketAddr) -> Result<sense_imessage::IMessage
         allow_loopback_http: true,
         timeout: Duration::from_secs(5),
     })?;
-    let mut cfg = OutboundConfig::default();
-    cfg.verdict_wait = Duration::ZERO;
+    let mut cfg = OutboundConfig {
+        verdict_wait: Duration::ZERO,
+        ..OutboundConfig::default()
+    };
     cfg.throttle.min_interval_ms = 0;
     cfg.throttle.min_delta_chars = 1;
     Ok(IMessageHandler::new(
