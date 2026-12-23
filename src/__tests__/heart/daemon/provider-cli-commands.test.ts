@@ -5818,32 +5818,45 @@ describe("provider CLI command execution", () => {
     writeAgentConfig(bundlesRoot, "Slugger")
     const run = (overrides: Partial<OuroCliDeps> = {}, agent = "Slugger") =>
       runOuroCli(["vault", "provider-credential", "--agent", agent], makeCliDeps(homeDir, bundlesRoot, { isTTY: false, ...overrides }))
-    const item = "Slugger:providers/github-copilot"
-    const record = (credentials: Record<string, string>, config: Record<string, string> = {}) => JSON.stringify({
-      schemaVersion: 1, kind: "provider-credential", provider: "github-copilot", updatedAt: NOW,
-      credentials, config, provenance: { source: "auth-flow", updatedAt: NOW },
-    })
+    const poolPath = "vault:Slugger:providers/*"
+    const holding = (credentials: Record<string, string>, config: Record<string, string> = {}) =>
+      mockProviderCredentials.pools.set("Slugger", {
+        ok: true,
+        poolPath,
+        pool: {
+          schemaVersion: 1,
+          updatedAt: NOW,
+          providers: {
+            "github-copilot": {
+              provider: "github-copilot", revision: "r1", updatedAt: NOW,
+              credentials, config, provenance: { source: "auth-flow", updatedAt: NOW },
+            },
+          },
+        },
+      })
 
-    mockVaultDeps.rawSecrets.delete(item)
-    await expect(run()).rejects.toMatchObject({ code: "provider-item-missing" })
-    mockVaultDeps.rawSecrets.set(item, "not json")
-    await expect(run()).rejects.toMatchObject({ code: "vault-read-failed" })
-    mockVaultDeps.rawSecrets.set(item, record({ githubToken: " " }))
-    await expect(run()).rejects.toThrow("no compatible v2 credential")
+    try {
+      await expect(run()).rejects.toMatchObject({ code: "provider-item-missing" })
+      mockProviderCredentials.pools.set("Slugger", { ok: false, reason: "unavailable", poolPath, error: "vault login refused" })
+      await expect(run()).rejects.toMatchObject({ message: "vault login refused", code: "vault-read-failed" })
+      holding({ githubToken: " " })
+      await expect(run()).rejects.toThrow("no compatible v2 credential")
 
-    mockVaultDeps.rawSecrets.set(item, record({ githubToken: "gho_synthetic" }, { baseUrl: "https://copilot-api.example.ghe.com" }))
-    const written: string[] = []
-    expect(JSON.parse(await run({ writeStdout: text => written.push(text) })))
-      .toEqual({ githubToken: "gho_synthetic", baseUrl: "https://copilot-api.example.ghe.com" })
-    expect(written).toHaveLength(1)
+      holding({ githubToken: "gho_synthetic" }, { baseUrl: "https://copilot-api.example.ghe.com" })
+      const written: string[] = []
+      expect(JSON.parse(await run({ writeStdout: text => written.push(text) })))
+        .toEqual({ githubToken: "gho_synthetic", baseUrl: "https://copilot-api.example.ghe.com" })
+      expect(written).toHaveLength(1)
 
-    const shown: string[] = []
-    await expect(run({ isTTY: true, writeStdout: text => shown.push(text) })).rejects.toMatchObject({ code: "private-protocol-required" })
-    expect(shown).toEqual([])
-    await expect(run({}, "SerpentGuide")).rejects.toThrow("no provider credentials")
+      const shown: string[] = []
+      await expect(run({ isTTY: true, writeStdout: text => shown.push(text) })).rejects.toMatchObject({ code: "private-protocol-required" })
+      expect(shown).toEqual([])
+      await expect(run({}, "SerpentGuide")).rejects.toThrow("no provider credentials")
+    } finally {
+      mockProviderCredentials.pools.delete("Slugger")
+    }
     expect(parseOuroCommand(["vault", "provider-credential"])).toEqual({ kind: "vault.provider-credential" })
     expect(() => parseOuroCommand(["vault", "provider-credential", "github-copilot"])).toThrow("Usage: ouro vault provider-credential")
-    mockVaultDeps.rawSecrets.delete(item)
   })
 
   it("vault item set guards hidden entry, blank secrets, SerpentGuide, and harness-managed item names", async () => {
