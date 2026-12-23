@@ -380,6 +380,26 @@ export function botIdFromGetMe(body, token) {
   if (String(token).split(":")[0] !== id) throw new Error("the bot token does not belong to the bot Telegram names")
   return id
 }
+/**
+ * Why the live Butler can't log in to Telegram, or null when he can. The gateway on the host holds the token and makes his calls, so
+ * this asks Telegram about the token the gateway runs on. His container log can't say: his Telegram requests never reach it, and
+ * looking for "401" in it only ever matched random ids. The answer never carries the token.
+ */
+export async function telegramLoginProblem({ read = (file) => readFileSync(file, "utf8"), ask = fetch } = {}) {
+  let active, token
+  try {
+    active = JSON.parse(read(`${ROOT}/active.json`))
+    token = read(active.tokenPath).trim()
+  } catch { return "the gateway's Telegram token can't be read" }
+  let body
+  try {
+    // 15 s: the wait the authority install already gives this same call (sanctuary-authority-root-lifecycle.ts).
+    body = await (await ask(`https://api.telegram.org/bot${token}/getMe`, { signal: AbortSignal.timeout(15_000) })).json()
+  } catch { return "Telegram could not be reached, so his login is unchecked" }
+  try {
+    return botIdFromGetMe(body, token) === String(active.botId) ? null : "the gateway's token belongs to a different bot"
+  } catch (error) { return error.message }
+}
 /** The incoming request for an in-place upgrade: the same identity, new pins, and a fresh install's contract carried forward. */
 export function upgradeRequest(current, pins) {
   return {
@@ -1704,12 +1724,12 @@ async function upgrade(version, rehearse, { noGate = false, plant } = {}) {
 
 // ---- verify ---------------------------------------------------------------
 
-function verify(withGate = false) {
+async function verify(withGate = false) {
   say("verify")
   const st = docker(["inspect", CONTAINER, "--format", "{{.Config.Image}} {{.State.Status}}/{{.State.Health.Status}} restarts={{.RestartCount}}"]).trim()
   ok(`butler: ${st}`)
-  const auth = docker(["logs", CONTAINER, "--since", "2m"], { stdio: ["ignore","pipe","pipe"] }).split("\n").filter((l) => l.includes("401")).length
-  auth === 0 ? ok("no Telegram auth failures in the last 2m") : bad(`${auth} 401s in the last 2m`)
+  const login = await telegramLoginProblem()
+  login === null ? ok("Telegram accepts the bot token the gateway runs on") : bad(login)
   const policy = policyFile()
   existsSync(policy) ? ok(`steward policy ${sha12(policy)}`) : installedRequest()?.predecessorContract === "none" ? ok("no steward policy yet") : bad("steward policy missing")
   // The paths inside the resident follow the Butler name its image runs.
@@ -1774,7 +1794,7 @@ async function run(argv) {
   if (args.phase === "preflight") preflight(args.version, { fresh: args.fresh })
   else if (args.phase === "prepare") await prepare(args.version, { fresh: args.fresh, ownerId: args.ownerId })
   else if (args.phase === "install") install(args.version)
-  else if (args.phase === "verify") verify(args.gate)
+  else if (args.phase === "verify") await verify(args.gate)
   else if (args.phase === "recover") {
     await refuseBesideOlderWork()
     if (existsSync(UPGRADE_JOURNAL)) recover()

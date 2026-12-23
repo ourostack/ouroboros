@@ -1,0 +1,1 @@
+The Butler's health check now asks Telegram whether his login works. Before, it looked for the text "401" in a log that never carries his Telegram requests, so it would have missed a real login failure and could fail on a random ID.
