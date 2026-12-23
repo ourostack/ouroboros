@@ -227,16 +227,20 @@ export function gateCommandArgs(args: string[]): GateResult {
         `ouro ${name} needs --why: other people will see this, so say who asked you and what they said. Fix: add --why "<who asked you, and what they said>" to the command.`,
       );
     }
-    if (name === "approvals decide" && !["--checkpoint", "--digest"].every((flag) => rest.some((token) => token.split("=")[0] === flag))) {
-      // ouro-v2 lists approvals when neither is given, which would look like a decision made.
-      return refuse(name, "needs-approval", `"ouro ${name}" needs --checkpoint and --digest; nothing was decided. Fix: run \`ouro approvals\`, which shows both for each waiting approval.`);
-    }
+    const missing = name === "approvals decide" ? ["--checkpoint", "--digest"].filter((flag) => !rest.some((token) => token.split("=")[0] === flag)) : [];
     if (rest.includes("--dry-run")) {
       const json = rest.includes("--json");
+      const again = missing.length > 0
+        ? `As typed it would be refused: it needs ${missing.join(" and ")}, which \`ouro approvals\` shows.`
+        : "Run it again without --dry-run to do it.";
       const text = json
-        ? JSON.stringify({ state: "preview", command: name, effect: declaration.effect, dryRun: true, summary: declaration.summary })
-        : `Would ${declaration.summary.replace(/\.$/, "").toLowerCase()}. Other people will see this when it runs; nothing was sent or changed. Run it again without --dry-run to do it.`;
+        ? JSON.stringify({ state: "preview", command: name, effect: declaration.effect, dryRun: true, summary: declaration.summary, ...(missing.length > 0 ? { missing } : {}) })
+        : `Would ${declaration.summary.replace(/\.$/, "").toLowerCase()}. Other people will see this when it runs; nothing was sent or changed. ${again}`;
       return { kind: "preview", text };
+    }
+    if (missing.length > 0) {
+      // ouro-v2 lists approvals when neither is given, which would look like a decision made.
+      return refuse(name, "needs-approval", `"ouro ${name}" needs --checkpoint and --digest; nothing was decided. Fix: run \`ouro approvals\`, which shows both for each waiting approval.`);
     }
   }
 

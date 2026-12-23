@@ -256,6 +256,9 @@ describe("commands ouro-v2 does", () => {
     }
     for (const missing of [line.slice(0, 2), line.slice(0, 4), [...line.slice(0, 2), "--digest=d"]]) {
       await expect(run(...missing, "--why", "x")).rejects.toThrow(/nothing was decided. Fix: run `ouro approvals`/)
+      const previewOf = (...flags: string[]) => gateCommandArgs([...missing, "--why", "x", "--dry-run", ...flags])
+      expect(previewOf()).toMatchObject({ kind: "preview", text: expect.stringMatching(/nothing was sent or changed\. As typed it would be refused: it needs .*--(checkpoint|digest)/) })
+      expect(previewOf("--json")).toMatchObject({ kind: "preview", text: expect.stringContaining('"missing":["--') })
     }
     await expect(run("approvals", "--checkpoint", "c")).rejects.toThrow("run `ouro approvals decide`, which takes it")
     expect(deps.runV2Command).not.toHaveBeenCalled()
