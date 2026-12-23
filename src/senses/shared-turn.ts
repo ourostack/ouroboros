@@ -14,6 +14,7 @@ import { shieldDelegatedBanner } from "../a2a/delegated-command"
 import { runAgent } from "../heart/core"
 import { getAgentRoot, setAgentName } from "../heart/identity"
 import { getSenseSessionPath } from "../heart/session-path"
+import { drainOutboundRecords } from "../mind/outbound-record"
 import { selectEffectiveSessionEvents, stampIngressRelations, stampIngressTime, type SessionEvent, type SessionIngressRelations } from "../heart/session-events"
 import { loadSession } from "../mind/context"
 import { buildSystem, flattenSystemPrompt } from "../mind/prompt"
@@ -588,6 +589,8 @@ async function runSenseTurnExclusive(options: RunSenseTurnOptions, owner: McpOwn
   const runWithLease = options._withSessionTurnLease ?? withSessionTurnLease
   try {
   return await runWithLease(sessPath, async (sessionTurnLease) => {
+  // What this agent sent into this chat while another turn held it goes in first, so an answer to it has its question.
+  if (!options.disablePersistence) drainOutboundRecords(agentRoot, friendId, channel, sessionKey, sessionTurnLease)
   const baseSession = readSessionTransaction(sessPath, sessionTurnLease)
   const baseSessionRevision = baseSession.revision
   const existing = options.disablePersistence ? undefined : loadSession(sessPath)

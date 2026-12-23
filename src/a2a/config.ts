@@ -6,6 +6,14 @@ export const A2A_DEFAULT_PROTOCOL_VERSION = "1.0"
 export const A2A_DEFAULT_HOST = "127.0.0.1"
 export const A2A_DEFAULT_PATH = "/a2a"
 
+/** The chat a peer's messages land in when they name none, as an answer to something this agent sent does. */
+export const A2A_DEFAULT_CONTEXT = "default"
+
+/** The folder a peer's A2A chats are kept under, from the DID or other id it is known by. */
+export function a2aPeerSessionId(peerExternalId: string): string {
+  return `a2a-${createHash("sha256").update(peerExternalId).digest("hex").slice(0, 24)}`
+}
+
 export function defaultA2APort(agentName: string): number {
   // A product's agent keeps the port its first name gave, whatever it is called now: peers saved its agent card at that
   // port, so a rename must not move it. Its names run current first, so the first name is the last one listed.

@@ -10,6 +10,8 @@ import { pushOutboxes } from "../../a2a/outbox-push"
 import { FileOutboxStore, OUTBOX_MAX_BODY_CHARS } from "../../a2a/outbox-store"
 import { writeRelayContact } from "../../a2a/relay-contacts"
 import { cacheMachineRuntimeCredentialConfig } from "../../heart/runtime-credentials"
+import { a2aPeerSessionId } from "../../a2a/config"
+import { loadSession } from "../../mind/context"
 import { deliverToAgentPeer } from "../../repertoire/tools-a2a"
 
 let sodium: Sodium
@@ -51,6 +53,8 @@ async function closedOrigin(): Promise<string> {
   await new Promise((resolve) => listener.close(resolve))
   return `http://127.0.0.1:${port}`
 }
+/** What the chat that receives this peer's answers holds. */
+const answeredIn = (did: string): unknown[] | undefined => loadSession(`${tmp!.agentRoot}/state/sessions/${a2aPeerSessionId(did)}/a2a/default.json`)?.messages.map((message) => message.content)
 const withCard = (peer: FriendRecord, origin: string): FriendRecord => ({ ...peer, agentMeta: { ...peer.agentMeta!, a2a: { ...peer.agentMeta!.a2a!, cardUrl: `${origin}/.well-known/agent-card.json` } } })
 
 describe("send_message to an agent friend", () => {
@@ -63,6 +67,8 @@ describe("send_message to an agent friend", () => {
     await upsertAgentPeer(new FileFriendStore(`${other.agentRoot}/friends`), { name: "Butler", agentId: self.did, trustLevel: "family", a2a: { did: self.did, agentId: self.did } })
     expect(await send()).toEqual({ status: "delivered_now", detail: `message delivered to Slugger (${recipient.did}) over the direct rung.` })
     expect(heard).toMatchObject({ message: "should Ari read the saga?", peerAgentId: self.did })
+    // 2026-12-22: Butler denied a message it had sent, because the chat Slugger's answer reached did not have it.
+    expect(answeredIn(recipient.did)).toEqual(["[you sent this via send_message] should Ari read the saga?"])
     other.cleanup()
   })
 
@@ -75,6 +81,7 @@ describe("send_message to an agent friend", () => {
     expect(result.status).toBe("failed")
     expect(result.detail).toMatch(/^A2A to Slugger at http.* failed: .*untrusted_source/)
     expect(new FileOutboxStore(tmp!.agentRoot).list(peer.id).entries).toEqual([])
+    expect(answeredIn(recipient.did)).toBeUndefined()
     other.cleanup()
   })
 
@@ -98,6 +105,7 @@ describe("send_message to an agent friend", () => {
     expect(result.status).toBe("forwarded")
     expect(result.detail).toContain(`A2A to Slugger at ${down}/a2a failed: `)
     expect(result.detail).toContain("sent again every 30 seconds until Slugger takes it")
+    expect(answeredIn(recipient.did)).toEqual(["[you sent this via send_message] should Ari read the saga?"])
     const taken: string[] = []
     expect(await pushOutboxes({ agentRoot: tmp!.agentRoot, store: friends, identity: self, deliver: async ({ text }) => { taken.push(text); return { taskId: "t" } } })).toEqual({ pushed: 1, failed: 0 })
     expect(taken).toEqual(["should Ari read the saga?"])

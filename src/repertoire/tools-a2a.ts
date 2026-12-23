@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto"
 import * as path from "node:path"
 import { getAgentRoot } from "../heart/identity"
 import { readMachineRuntimeCredentialConfig } from "../heart/runtime-credentials"
@@ -17,12 +18,14 @@ import { endpointForCard, fetchA2AAgentCard, getA2ATask, sendA2AMessage } from "
 import { onboardA2APeer } from "../a2a/onboarding"
 import { loadSelfA2AIdentity } from "../a2a/identity"
 import { A2AUnreachableError, makeA2ATransport, type DeliveredRung } from "../a2a/transport"
+import { A2A_DEFAULT_CONTEXT, a2aPeerSessionId } from "../a2a/config"
 import { pushTarget } from "../a2a/outbox-push"
 import { FileOutboxStore, OUTBOX_MAX_BODY_CHARS, OUTBOX_PUSH_INTERVAL_MS } from "../a2a/outbox-store"
 import { markRelayContactStale, readRelayContact, refreshRelayContact, relayContactNeedsRefresh } from "../a2a/relay-contacts"
 import { delegationStoresFor } from "../a2a/delegation-stores"
 import { wrapMissionResultDataPart } from "../a2a/mission-result-wire"
 import type { A2ATask } from "../a2a/types"
+import { OUTBOUND_ORIGIN_LABELS, recordOutboundInSession } from "../mind/outbound-record"
 import type { CrossChatDirectDeliveryResult } from "../heart/cross-chat-delivery"
 import { withCode, type ToolContext, type ToolDefinition } from "./tools-base"
 
@@ -256,6 +259,14 @@ async function sealAndSendToPeer(input: {
   })
 }
 
+/** Note a sent or saved message in the chat the peer's answer lands in, so the turn that reads the answer knows the question. */
+function recordSentToPeer(agentRoot: string, did: string, content: string): void {
+  recordOutboundInSession({
+    agentRoot, friendId: a2aPeerSessionId(did), channel: "a2a", key: A2A_DEFAULT_CONTEXT, content,
+    origin: "send_message", deliveryId: randomUUID(), originLabel: OUTBOUND_ORIGIN_LABELS.send_message,
+  })
+}
+
 /** A failed send, in words the agent can pass on: which peer, at which address, and the exact error. */
 function sendFailure(peer: FriendRecord, error: unknown): string {
   const route = peer.agentMeta?.a2a?.endpointUrl
@@ -276,12 +287,14 @@ export async function deliverToAgentPeer(input: { agentName: string; agentRoot: 
   if (!isTrustedLevel(peer.trustLevel)) return { status: "blocked", detail: `${peer.name} is below friend trust, so nothing was sent` }
   try {
     const delivery = await sealAndSendToPeer({ ...input, peer, did, message: input.content })
+    recordSentToPeer(input.agentRoot, did, input.content)
     return { status: delivery.rung === "direct" ? "delivered_now" : "forwarded", detail: deliveryText(peer.name, did, delivery, "message") }
   } catch (error) {
     const failure = sendFailure(peer, error)
     // The outbox shortens a longer body, so a message over its limit fails here instead of arriving cut off.
     if (error instanceof A2AUnreachableError && error.certainlyNotDelivered && pushTarget(peer) && input.content.length <= OUTBOX_MAX_BODY_CHARS) {
       new FileOutboxStore(input.agentRoot).append(peer.id, { kind: "message", body: input.content })
+      recordSentToPeer(input.agentRoot, did, input.content)
       return { status: "forwarded", detail: `${failure}. The message is saved and is sent again every ${OUTBOX_PUSH_INTERVAL_MS / 1000} seconds until ${peer.name} takes it; don't send it again` }
     }
     return { status: "failed", detail: failure }
@@ -466,14 +479,16 @@ export const a2aToolDefinitions: ToolDefinition[] = [
         try {
           /* v8 ignore next -- in-turn a2a_send_message always carries a bundle agentRoot; the ambient-name fallback is defensive @preserve */
           const agentName = agentNameFromRoot(ctx?.agentRoot) ?? "ouro-agent"
+          /* v8 ignore next -- same defensive ambient fallback as agentName @preserve */
+          const agentRoot = ctx?.agentRoot ?? getAgentRoot(agentName)
           const delivery = await sealAndSendToPeer({
             agentName,
-            /* v8 ignore next -- same defensive ambient fallback as agentName @preserve */
-            agentRoot: ctx?.agentRoot ?? getAgentRoot(agentName),
+            agentRoot,
             peer,
             did,
             message: args.message,
           })
+          recordSentToPeer(agentRoot, did, args.message)
           return deliveryText(peer.name, did, delivery)
         } catch (error) {
           return withCode(sendFailure(peer, error), "send-failed")

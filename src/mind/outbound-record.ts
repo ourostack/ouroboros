@@ -129,7 +129,7 @@ function drainUnderLease(agentRoot: string, friendId: string, channel: string, k
 export function recordOutboundInSession(input: {
   agentRoot: string
   friendId: string
-  channel: "bluebubbles" | "teams"
+  channel: "bluebubbles" | "teams" | "a2a"
   key: string
   content: string
   origin: OutboundOrigin
