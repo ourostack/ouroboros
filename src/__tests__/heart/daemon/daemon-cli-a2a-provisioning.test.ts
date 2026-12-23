@@ -48,12 +48,12 @@ function agentBundle(bundlesRoot: string, agent = "slugger"): string {
 
 describe("A2A provisioning CLI parsing", () => {
   it("parses the machine bind flags only for connect a2a", () => {
-    expect(parseOuroCommand(["connect", "a2a", "--agent", "sanctuary", "--host", "100.73.66.84", "--port", "18940", "--public-url", "http://100.73.66.84:18940/"])).toEqual({
-      kind: "connect", agent: "sanctuary", target: "a2a", a2aHost: "100.73.66.84", a2aPort: 18940, a2aPublicUrl: "http://100.73.66.84:18940",
+    expect(parseOuroCommand(["connect", "a2a", "--agent", "sanctuary", "--host", "100.64.0.7", "--port", "18940", "--public-url", "http://100.64.0.7:18940/"])).toEqual({
+      kind: "connect", agent: "sanctuary", target: "a2a", a2aHost: "100.64.0.7", a2aPort: 18940, a2aPublicUrl: "http://100.64.0.7:18940",
     })
     expect(() => parseOuroCommand(["connect", "a2a", "--port", "0"])).toThrow("A2A port")
     expect(() => parseOuroCommand(["connect", "a2a", "--public-url", "ftp://peer.example"])).toThrow("http(s)")
-    expect(() => parseOuroCommand(["connect", "mail", "--host", "100.73.66.84"])).toThrow("require `ouro connect a2a`")
+    expect(() => parseOuroCommand(["connect", "mail", "--host", "100.64.0.7"])).toThrow("require `ouro connect a2a`")
   })
 
   it("parses every relationship field of friend update and refuses bad ones", () => {
@@ -80,9 +80,9 @@ describe("A2A provisioning CLI execution", () => {
     const homeDir = root("ouro-a2a-home-")
     agentBundle(bundlesRoot)
     merged.mockResolvedValue({ ok: true })
-    const result = await runOuroCli(["connect", "a2a", "--agent", "slugger", "--host", "100.73.66.84", "--port", "18940", "--public-url", "http://100.73.66.84:18940"], deps({ bundlesRoot, homeDir, now: () => Date.parse("2026-09-24T12:00:00.000Z") }))
-    expect(merged).toHaveBeenCalledWith("slugger", expect.any(String), { a2a: { host: "100.73.66.84", port: 18940, publicUrl: "http://100.73.66.84:18940" } }, new Date("2026-09-24T12:00:00.000Z"))
-    expect(result).toContain("This machine's A2A listener: 100.73.66.84:18940, advertised as http://100.73.66.84:18940")
+    const result = await runOuroCli(["connect", "a2a", "--agent", "slugger", "--host", "100.64.0.7", "--port", "18940", "--public-url", "http://100.64.0.7:18940"], deps({ bundlesRoot, homeDir, now: () => Date.parse("2026-09-24T12:00:00.000Z") }))
+    expect(merged).toHaveBeenCalledWith("slugger", expect.any(String), { a2a: { host: "100.64.0.7", port: 18940, publicUrl: "http://100.64.0.7:18940" } }, new Date("2026-09-24T12:00:00.000Z"))
+    expect(result).toContain("This machine's A2A listener: 100.64.0.7:18940, advertised as http://100.64.0.7:18940")
   })
 
   it("reports the loopback default when only a public URL is set, and writes nothing without flags", async () => {
