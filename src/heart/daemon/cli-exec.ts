@@ -7305,7 +7305,7 @@ async function executeA2AClientCommand(command: A2AClientCliCommand, deps: OuroC
   const { changeSelfA2AKey, copyA2AIdentityForV2, defaultA2AIdentityFile, loadOrMintA2AIdentityFile, loadSelfA2AIdentity } = await import("../../a2a/identity")
   if (command.kind === "a2a.identity" && command.agent && command.changeKey) {
     const changed = await changeSelfA2AKey({ agentName: command.agent })
-    const next = `Restart the daemon to use the new key (\`ouro stop\`, then \`ouro up\`): until then ${command.agent} still uses the old one. Agents that trust ${command.agent} follow it from its next message. Grants an operator tied to the old DID must be granted again.`
+    const next = `Restart the daemon to use the new key (\`ouro stop\`, then \`ouro up\`): until then ${command.agent} still uses the old one. Agents that trust ${command.agent} follow it from its next message. Grants an operator tied to the old DID must be granted again. If a buddy agent keeps vault copies with ${command.agent}, seal them again: \`ouro vault escrow --agent <buddy>\`, then \`ouro vault escrow --agent ${command.agent}\`.`
     const message = command.json ? JSON.stringify({ agent: command.agent, ...changed, next }) : `old did: ${changed.oldDid}\nnew did: ${changed.newDid}\n${next}`
     deps.writeStdout(message)
     return message
