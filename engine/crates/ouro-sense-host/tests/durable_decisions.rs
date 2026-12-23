@@ -131,6 +131,11 @@ struct ProbedRunner {
 }
 
 impl TurnRunner for ProbedRunner {
+    #[cfg(windows)]
+    fn wait_for_foreground(&self, session: &str) -> bool {
+        self.inner.wait_for_foreground(session)
+    }
+
     fn run(&self, req: &TurnRequest, on_delta: &mut dyn FnMut(&str)) -> TurnReply {
         self.probe.mark(0);
         let reply = self.inner.run(req, on_delta);
@@ -441,6 +446,8 @@ struct CoreRunner {
     rng: SeqRng,
     histories: Mutex<HashMap<String, Vec<Message>>>,
     resumes: AtomicUsize,
+    #[cfg(windows)]
+    held_session: Mutex<Option<String>>,
 }
 
 impl CoreRunner {
@@ -453,6 +460,8 @@ impl CoreRunner {
             rng: SeqRng::default(),
             histories: Mutex::new(HashMap::new()),
             resumes: AtomicUsize::new(0),
+            #[cfg(windows)]
+            held_session: Mutex::default(),
         })
     }
 
@@ -547,6 +556,11 @@ impl CoreRunner {
 }
 
 impl TurnRunner for CoreRunner {
+    #[cfg(windows)]
+    fn wait_for_foreground(&self, session: &str) -> bool {
+        self.held_session.lock().unwrap().as_deref() != Some(session)
+    }
+
     fn run(&self, req: &TurnRequest, _on_delta: &mut dyn FnMut(&str)) -> TurnReply {
         let user = Message::user_text(req.text.clone());
         self.drive(
@@ -776,6 +790,48 @@ fn an_approved_step_runs_once_and_its_real_answer_arrives_after_an_outage() {
 #[test]
 fn a_typed_approval_cut_off_by_an_outage_runs_once_and_answers() {
     approve_through_an_outage(Approve::Typed);
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_reconnect_waits_for_the_approved_thread_before_spending_the_last_attempt() {
+    let dir = tempfile::tempdir().unwrap();
+    let clock = Arc::new(ManualClock::new(START_MS));
+    let store = ArcStore::open_bundle(dir.path()).unwrap();
+    let runner = CoreRunner::new(store.clone(), clock.clone());
+    let first = host_on(dir.path(), &clock, runner.clone());
+    let (client, _) = connected(&first);
+    let mut request = dm("m1", "ship v7");
+    request.thread_id = Some("release".into());
+    client.send_inbound(&request).unwrap();
+    assert!(first.host.wait_idle(T), "{}", idle_report(&first));
+    runner.model.set_down(true);
+    client.send_inbound(&dm("m2", "1")).unwrap();
+    assert!(first.host.wait_idle(T), "{}", idle_report(&first));
+    assert_eq!(runner.tool_runs(), 1);
+    assert_eq!(turn(&first, "m2"), (TurnStatus::Pending, 1));
+    stop(first, client);
+
+    // Attempt two was cut off during a foreground command in the approved thread.
+    runner.model.set_down(false);
+    store.begin_turn(&turn_key("m2"), 3, START_MS).unwrap();
+    *runner.held_session.lock().unwrap() = Some("chat-dm:c1#release".into());
+    let next = host_on(dir.path(), &clock, runner.clone());
+    let (client, rec) = connected(&next);
+    assert!(next.host.wait_idle(T), "{}", idle_report(&next));
+    assert_eq!(turn(&next, "m2").1, 2);
+    assert!(rec.texts().is_empty());
+    client.shutdown();
+    wait_for("the sense to go", || !next.host.is_connected("chat"));
+
+    *runner.held_session.lock().unwrap() = None;
+    let (client, rec) = connected(&next);
+    assert!(next.host.wait_idle(T), "{}", idle_report(&next));
+    assert_eq!(turn(&next, "m2"), (TurnStatus::Completed, 3));
+    assert_eq!(rec.texts(), ["Shipped: deployed v7, run 1"]);
+    assert_eq!(runner.tool_runs(), 1);
+    assert_eq!(runner.resumes(), 1);
+    stop(next, client);
 }
 
 // ---- a model that answers with what it was told --------------------------------------------

@@ -1774,11 +1774,24 @@ impl Host {
     /// Returns whether the turn was settled (completed), which the messages it took in follow.
     fn process(&self, job: &Job, ck: &str) -> bool {
         #[cfg(windows)]
-        let link = {
-            if !self
-                .inner
-                .runner
-                .wait_for_foreground(&session_of(ck, &job.params))
+        let (link, decided) = {
+            let session = session_of(ck, &job.params);
+            let runner = &self.inner.runner;
+            if !runner.wait_for_foreground(&session) {
+                return false;
+            }
+            // A card answered outside its thread resumes the original session, even
+            // after the checkpoint was spent. Check it before taking another attempt.
+            let decided = match self.decisions().decided(&job.key) {
+                Ok(decided) => decided,
+                Err(e) => {
+                    self.decision_store_failed("replay", &e);
+                    return false;
+                }
+            };
+            if let Some(Decided::Approval(approved)) = &decided
+                && approved.session_id != session
+                && !runner.wait_for_foreground(&approved.session_id)
             {
                 return false;
             }
@@ -1791,7 +1804,7 @@ impl Host {
             else {
                 return false;
             };
-            link
+            (link, decided)
         };
         let max = self.inner.config.max_turn_attempts;
         // Whatever took the turn up (a fresh message, a reconnect or a replay), it no longer
@@ -1873,7 +1886,12 @@ impl Host {
         let store = &self.inner.store;
         // A hangup refusal already completed the turn alongside its journal entry,
         // even when an approval had to return false to keep its card undelivered.
-        (self.run_job(&mut ctx) && store.complete_turn(&job.key).is_ok())
+        let finished = self.run_job(
+            &mut ctx,
+            #[cfg(windows)]
+            decided,
+        );
+        (finished && store.complete_turn(&job.key).is_ok())
             || (job.sense_id == "voice"
                 && matches!(store.turn_attempt(&job.key), Ok(Some(t)) if t.status == TurnStatus::Completed))
     }
@@ -1946,7 +1964,7 @@ impl Host {
     }
 
     /// Returns whether the turn is finished (false leaves it incomplete for replay).
-    fn run_job(&self, ctx: &mut Ctx<'_>) -> bool {
+    fn run_job(&self, ctx: &mut Ctx<'_>, #[cfg(windows)] decided: Option<Decided>) -> bool {
         let p = &ctx.job.params;
         if let Some(handed) = Handed::of(p) {
             return self.send_handed(ctx, &handed);
@@ -1965,19 +1983,18 @@ impl Host {
         }
         // A replay applies what its first attempt decided on a card, and never decides again:
         // by now the card it answered is let go.
-        let decided = if ctx.attempt > 1 {
-            match self.decisions().decided(&ctx.job.key) {
+        if ctx.attempt > 1 {
+            #[cfg(not(windows))]
+            let decided = match self.decisions().decided(&ctx.job.key) {
                 Ok(decided) => decided,
                 Err(e) => {
                     self.decision_store_failed("replay", &e);
                     return false;
                 }
+            };
+            if let Some(Decided::Approval(approved)) = decided {
+                return self.replay_approval(ctx, &ck, approved);
             }
-        } else {
-            None
-        };
-        if let Some(Decided::Approval(approved)) = decided {
-            return self.replay_approval(ctx, &ck, approved);
         }
         let mut text = String::new();
         let mut answer: Option<(String, String, Decision)> = None;
