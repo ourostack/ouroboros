@@ -1602,9 +1602,15 @@ fn resume_turns(state: &Arc<ServerState>, turns: Vec<TurnRequest>) {
         std::thread::spawn(move || {
             for req in turns {
                 let model = state.lanes.executor(req.lane);
-                let ran = state.daemon.run_turn_arc(&req, model);
-                // A failure is saved with the turn, where `doctor` reads it.
-                let _ = ran.map(|report| finished_turn(&state, &report, &req.session));
+                match state.daemon.run_turn_arc(&req, model) {
+                    Ok(report) => {
+                        finished_turn(&state, &report, &req.session);
+                    }
+                    // A failure is saved with the turn, where `doctor` reads it.
+                    Err(error) => {
+                        let _ = state.daemon.resumed_turn_failed(&req, &error);
+                    }
+                }
             }
         });
     }

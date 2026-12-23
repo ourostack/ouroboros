@@ -84,7 +84,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
@@ -3057,7 +3057,8 @@ impl Daemon {
         ouro_sandbox::note_foreground(commands, hands::tools::child_registry::owner());
         let mut in_doubt = self.in_doubt.lock().unwrap_or_else(PoisonError::into_inner);
         let left = RefCell::new(BTreeMap::new());
-        let found = arc.recover_incomplete_where(MAX_TURN_ATTEMPTS, |t| {
+        // Nothing is given up in here, so that the agent is told of it first.
+        let found = arc.recover_incomplete_where(u32::MAX, |t| {
             let cut_off = t.payload["sense_id"].is_null()
                 && t.last_error.is_none()
                 && in_doubt
@@ -3097,25 +3098,58 @@ impl Daemon {
             }
             gone
         })?;
+        // A turn an earlier process left failed is run by nobody: it is over, with why it failed.
+        let failed = RefCell::new(BTreeSet::new());
+        let untold = RefCell::new(Vec::new());
+        let owner_boot = hands::tools::child_registry::owner()["boot"].clone();
+        arc.recover_incomplete_where(0, |t| {
+            let Some(why) = &t.last_error else {
+                return false;
+            };
+            if heart::scheduler::is_occurrence(&t.inbound_key) {
+                failed.borrow_mut().insert(t.inbound_key.clone());
+                return false;
+            }
+            if !t.payload["sense_id"].is_null() {
+                return false;
+            }
+            // Whoever ran a command or stopped a turn knows, and of one that stood still the agent
+            // was told then.
+            let known = t.payload["command"] == true
+                || why == imessage_health::STOPPED_ON_REQUEST
+                || why.starts_with(imessage_health::STOOD_STILL);
+            if owner_stopped(&t.payload["owner"]) {
+                failed.borrow_mut().insert(t.inbound_key.clone());
+                if !known {
+                    untold
+                        .borrow_mut()
+                        .push((t.inbound_key.clone(), why.clone()));
+                }
+            } else if !known && t.payload["owner"]["boot"] != owner_boot {
+                // Looked at again until its process is gone. It holds no session meanwhile.
+                left.borrow_mut().insert(t.inbound_key.clone(), Value::Null);
+            }
+            false
+        })?;
         *in_doubt = Some(left.into_inner());
         drop(in_doubt);
-        // Builds before this one left a scheduled run that failed pending for good.
-        arc.recover_incomplete_where(0, |t| {
-            t.last_error.is_some() && heart::scheduler::is_occurrence(&t.inbound_key)
-        })?;
+        let failed = failed.into_inner();
+        let mut untold = untold.into_inner();
         let mut turns = Vec::new();
-        let mut lost: Vec<(String, String)> = found
-            .abandoned
-            .into_iter()
-            .map(|key| {
+        let mut lost: Vec<(String, String)> = Vec::new();
+        for turn in found.replay {
+            let command = turn.payload["command"] == true;
+            if turn.attempts >= MAX_TURN_ATTEMPTS {
                 let why = format!(
                     "the daemon stopped each of the {MAX_TURN_ATTEMPTS} times this turn ran; it \
                      won't be tried again"
                 );
-                (key, why)
-            })
-            .collect();
-        for turn in found.replay {
+                if !command && !heart::scheduler::is_occurrence(&turn.inbound_key) {
+                    untold.push((turn.inbound_key.clone(), why.clone()));
+                }
+                lost.push((turn.inbound_key, why));
+                continue;
+            }
             let scheduled = if turn.payload["owner"].is_null() {
                 None
             } else {
@@ -3126,7 +3160,7 @@ impl Daemon {
                 (Some(false), _) => {
                     "the daemon stopped while this turn ran, and its habit or task is no longer on"
                 }
-                (None, Ok(_)) if turn.payload["command"] == true => {
+                (None, Ok(_)) if command => {
                     "the command running this turn was stopped; send the message again if it is \
                      still wanted"
                 }
@@ -3139,10 +3173,31 @@ impl Daemon {
                      little of it to run it again"
                 }
             };
+            // The scheduler looks after its own.
+            if !command && !heart::scheduler::is_occurrence(&turn.inbound_key) {
+                untold.push((turn.inbound_key.clone(), why.into()));
+            }
             lost.push((turn.inbound_key, why.into()));
         }
-        for (key, why) in &lost {
-            arc.fail_turn(key, why, 0)?;
+        // Told first: stopped in between, the next start tells of them again rather than never.
+        let settled = self.tell_unanswered(&untold).and_then(|()| {
+            // One its caller has sent again meanwhile runs, and has no error any more.
+            arc.recover_incomplete_where(0, |t| {
+                t.last_error.is_some() && failed.contains(&t.inbound_key)
+            })?;
+            for (key, why) in &lost {
+                arc.fail_turn(key, why, 0)?;
+            }
+            Ok(())
+        });
+        if let Err(error) = settled {
+            // The next start finds them again. The turns that can go on don't wait for that.
+            let now = self.clock.now_ms();
+            self.sink.emit(
+                TelemetryEvent::new("daemon", "turns_not_settled", Level::Warn, now)
+                    .attr("error", error.to_string()),
+            );
+            return Ok(turns);
         }
         if !lost.is_empty() {
             let keys: Vec<String> = lost.into_iter().map(|(key, _)| key).collect();
@@ -3155,6 +3210,53 @@ impl Daemon {
             EchoSink::stderr(self.telemetry_sink(), Level::Warn).emit(event.attr("turns", keys));
         }
         Ok(turns)
+    }
+
+    /// Settles a turn gone on with after a restart that then failed. Nobody waits for its reply any
+    /// more, so the agent is told, unless someone stopped the turn. One that failed before it
+    /// started is left for the next start.
+    pub(crate) fn resumed_turn_failed(&self, req: &TurnRequest, error: &DaemonError) -> Result<()> {
+        let Some(key) = &req.inbound_key else {
+            return Ok(());
+        };
+        let (arc, why) = (self.arc_store()?, error.to_string());
+        let turn = arc.turn_attempt(key)?;
+        if turn.is_none_or(|t| t.last_error.as_ref() != Some(&why)) {
+            return Ok(());
+        }
+        let stopped = matches!(
+            error,
+            DaemonError::Turn(TurnError::Model(ModelError::Cancelled))
+        );
+        if !stopped {
+            self.tell_unanswered(&[(key.clone(), why)])?;
+        }
+        arc.recover_incomplete_where(0, |t| t.inbound_key == *key && t.last_error.is_some())?;
+        Ok(())
+    }
+
+    /// Wakes the agent once about messages that failed and won't run again, each with why, so that
+    /// whoever sent one hears from it.
+    fn tell_unanswered(&self, turns: &[(String, String)]) -> Result<()> {
+        if turns.is_empty() {
+            return Ok(());
+        }
+        let list: Vec<String> = turns
+            .iter()
+            .map(|(key, why)| format!("- `{key}`: {why}"))
+            .collect();
+        self.wake_agent(
+            "Messages were left unanswered".into(),
+            self.redactor.redact(&format!(
+                "These messages failed and won't run again by themselves:\n{}\n\nEach is in \
+                 `inbound_journal` under its key: read it with `arc_query`. A turn may have acted \
+                 before it failed, so check before you repeat anything. Answer what still matters, \
+                 leave what was replaced or is out of date, and tell a sender who still waits if \
+                 you won't do what they asked.",
+                list.join("\n")
+            )),
+        )?;
+        Ok(())
     }
 
     /// Whether [`Self::interrupted_turns`] left turns whose process may still live.
@@ -5138,12 +5240,16 @@ impl Daemon {
                 );
             }
             TurnStart::Exhausted { attempts } => {
-                return ended("abandoned", &format!("gave up after {attempts} attempts"));
+                let why = arc.turn_attempt(&key)?.and_then(|t| t.last_error);
+                let why = why.map(|why| format!(": {why}")).unwrap_or_default();
+                return ended(
+                    "abandoned",
+                    &format!("gave up after {attempts} attempts{why}"),
+                );
             }
         };
-        if attempt > 1 {
-            arc.set_turn_owner(&key, &owner)?;
-        }
+        // Another process may have recorded it first.
+        arc.set_turn_owner(&key, &owner)?;
         let session_lock = self.session_lock(&req.session);
         let _guard =
             held.unwrap_or_else(|| session_lock.lock().unwrap_or_else(PoisonError::into_inner));
