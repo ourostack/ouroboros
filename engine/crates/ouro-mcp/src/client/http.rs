@@ -1,10 +1,10 @@
 //! Streamable HTTP transport (MCP 2025-11-25): POST per message, JSON or SSE replies,
 //! `Mcp-Session-Id` / `MCP-Protocol-Version` headers, optional GET listener, DELETE on close.
 
+use super::ClientOptions;
 use super::sse::read_events;
 use super::transport::Transport;
 use crate::error::{McpError, Result};
-use crate::jsonrpc::{RpcError, response_err};
 use crate::oauth::BearerSource;
 use crate::util::lock;
 use serde_json::Value;
@@ -36,6 +36,7 @@ pub struct HttpTransport {
     listen: bool,
     listener_started: AtomicBool,
     startup_deadline: Mutex<Option<Instant>>,
+    message_timeout: Duration,
 }
 
 pub struct HttpTransportOptions {
@@ -44,6 +45,8 @@ pub struct HttpTransportOptions {
     /// Open the optional GET stream for server-initiated messages after the handshake.
     pub listen: bool,
     pub read_timeout: Duration,
+    /// How long any message but a tool call may take, its reply included.
+    pub message_timeout: Duration,
 }
 
 impl Default for HttpTransportOptions {
@@ -53,6 +56,7 @@ impl Default for HttpTransportOptions {
             auth: None,
             listen: true,
             read_timeout: Duration::from_secs(300),
+            message_timeout: ClientOptions::default().request_timeout,
         }
     }
 }
@@ -81,6 +85,7 @@ impl HttpTransport {
             listen: options.listen,
             listener_started: AtomicBool::new(false),
             startup_deadline: Mutex::new(None),
+            message_timeout: options.message_timeout,
         }
     }
 
@@ -136,10 +141,13 @@ impl Shared {
         }
     }
 
-    fn pump_sse(&self, reader: Box<dyn Read + Send + Sync>) -> Option<u64> {
-        let mut retry = None;
+    /// Passes a stream's messages on until it ends. Answers the retry delay it asked for, and
+    /// whether it gave an event id.
+    fn pump_sse(&self, reader: Box<dyn Read + Send + Sync>) -> (Option<u64>, bool) {
+        let (mut retry, mut has_id) = (None, false);
         read_events(BufReader::new(reader), |ev| {
             if let Some(id) = &ev.id {
+                has_id = true;
                 *lock(&self.last_event_id) = Some(id.clone());
             }
             if ev.retry.is_some() {
@@ -152,7 +160,7 @@ impl Shared {
             }
             !self.closed.load(Ordering::SeqCst)
         });
-        retry
+        (retry, has_id)
     }
 }
 
@@ -190,6 +198,8 @@ impl Transport for HttpTransport {
                     });
                 }
                 req = req.timeout(remaining);
+            } else if message.get("method").and_then(Value::as_str) != Some("tools/call") {
+                req = req.timeout(self.message_timeout);
             }
             match req.send_string(&body) {
                 Ok(resp) => break resp,
@@ -230,21 +240,16 @@ impl Transport for HttpTransport {
             return Ok(());
         }
         if is_sse(&resp) {
-            let shared = Arc::clone(shared);
-            let reader = resp.into_reader();
-            let id = message.get("id").cloned();
-            std::thread::spawn(move || {
-                shared.pump_sse(reader);
-                // Without an event id the rest can't be asked for again, so if the answer hasn't
-                // come it won't. If it has, nobody waits for this.
-                if let Some(id) = id
-                    && lock(&shared.last_event_id).is_none()
-                {
-                    let lost = "the server ended its reply without an answer";
-                    shared.push(response_err(id, &RpcError::new(-32000, lost)));
-                }
-            });
-            return Ok(());
+            // The answer arrives through `pump_sse`. If it hasn't by the time the stream ends, it
+            // won't, unless the stream gave an id to ask for the rest with.
+            let resumable = shared.pump_sse(resp.into_reader()).1;
+            return if resumable || message.get("id").is_none() {
+                Ok(())
+            } else {
+                Err(McpError::Transport(
+                    "the server ended its reply without an answer".into(),
+                ))
+            };
         }
         let mut text = String::new();
         resp.into_reader()
@@ -338,7 +343,7 @@ fn run_listener(shared: &Shared) {
         match req.call() {
             Ok(resp) if is_sse(&resp) && resp.status() == 200 => {
                 failures = 0;
-                if let Some(r) = shared.pump_sse(resp.into_reader()) {
+                if let (Some(r), _) = shared.pump_sse(resp.into_reader()) {
                     retry_ms = r;
                 }
             }

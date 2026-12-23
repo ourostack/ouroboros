@@ -3,6 +3,7 @@
 //! refused, as before. The mock server is this test binary, run with `--ignored`.
 
 use ouro_core::redact::SecretRedactor;
+use ouro_core::{ToolCall, ToolContext, ToolExecutor, Trust};
 use ouro_daemon::credentials::CredentialManager;
 use ouro_daemon::hands::mcp_client::{McpClientTools, McpEntryTransport, McpServerEntry};
 use ouro_mcp::{ClientHandler, RpcError};
@@ -72,7 +73,7 @@ fn mock_sampling_server() {
     }
 }
 
-struct Echo(Mutex<Vec<Value>>);
+struct Echo(Mutex<Vec<Value>>, Duration);
 
 impl ClientHandler for Echo {
     fn supports_sampling(&self) -> bool {
@@ -80,6 +81,7 @@ impl ClientHandler for Echo {
     }
     fn create_message(&self, params: &Value) -> Result<Value, RpcError> {
         self.0.lock().unwrap().push(params.clone());
+        std::thread::sleep(self.1);
         Ok(
             json!({"role": "assistant", "content": {"type": "text", "text": "a quiet room"}, "model": "m"}),
         )
@@ -122,7 +124,7 @@ fn tools(entries: Vec<McpServerEntry>, sampler: Arc<Echo>) -> McpClientTools {
 
 #[test]
 fn only_a_server_configured_for_sampling_reaches_the_agents_model() {
-    let sampler = Arc::new(Echo(Mutex::new(Vec::new())));
+    let sampler = Arc::new(Echo(Mutex::default(), Duration::ZERO));
     let mcp = tools(
         vec![entry("friends", true), entry("other", false)],
         Arc::clone(&sampler),
@@ -142,4 +144,34 @@ fn only_a_server_configured_for_sampling_reaches_the_agents_model() {
     assert_eq!(sampler.0.lock().unwrap().len(), 1);
 
     assert!(mcp.call("absent", "think", json!({})).is_none());
+}
+
+#[test]
+fn a_slow_answer_from_our_model_fails_no_call_but_the_daemons_own() {
+    let sampler = Arc::new(Echo(Mutex::default(), Duration::from_secs(4)));
+    let mcp = tools(vec![entry("friends", true)], sampler)
+        .with_timeout(Duration::from_secs(3))
+        .with_call_timeout(Duration::from_secs(1));
+    let call = ToolCall {
+        id: "t".into(),
+        name: "mcp__friends__think".into(),
+        input: json!({}),
+    };
+    let ctx = ToolContext {
+        bundle_id: "mock".into(),
+        session_id: "s".into(),
+        trust: Trust::Family,
+        approved: false,
+        subagent_depth: 0,
+        action_key: None,
+    };
+    let outcome = mcp.execute(&call, &ctx);
+    assert!(!outcome.is_error, "{}", outcome.content);
+    assert_eq!(outcome.content, "sampled: a quiet room");
+
+    // Every turn waits for the daemon's own calls, so those don't wait for the model.
+    let ended = mcp.call("friends", "think", json!({})).unwrap();
+    let why = ended.unwrap_err();
+    assert!(why.contains("did not finish within 3s"), "{why}");
+    assert!(why.contains("check before you call it again"), "{why}");
 }

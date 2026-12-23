@@ -109,13 +109,22 @@ fn a_reply_stream_that_ends_without_its_answer_fails_the_call() {
         let body = req.json();
         match body["method"].as_str() {
             Some("initialize") => Response::json(200, &init_result(&body["id"])),
+            // An id on another stream says nothing about the one that ends.
+            Some("tools/list") => {
+                let listed = json!({"jsonrpc":"2.0","id":body["id"],"result":{"tools":[]}});
+                Response::sse(&[&format!("id: 7\ndata: {listed}\n\n")])
+            }
             Some("tools/call") => Response::sse(&[": working\n\n"]),
             _ => Response::empty(202),
         }
     });
     let client = connect(&script.url("/mcp"), quiet()).unwrap();
+    client.list_tools().unwrap();
     let error = client.call_tool("build", json!({})).unwrap_err();
-    assert!(error.to_string().contains("without an answer"), "{error}");
+    assert!(
+        matches!(&error, McpError::Transport(why) if why.contains("without an answer")),
+        "{error}"
+    );
 }
 
 #[test]
