@@ -439,12 +439,13 @@ fn is_home(home: &str, id: &str, name: &str) -> bool {
     home == id || bare(home) == bare(name)
 }
 
-/// Which of two copies' accounts of one task is the later.
+/// Which of two copies' accounts of one task is the later. One cut off (`interrupted`) didn't end,
+/// so a copy that still means to run it knows more.
 fn how_far(t: &ScheduledTask) -> (bool, Option<u64>, bool, Option<u64>) {
     (
         t.status == "cancelled",
         t.last_run_ms,
-        !t.enabled && !paused_here(t),
+        !t.enabled && !paused_here(t) && t.status != "interrupted",
         t.next_run_ms,
     )
 }

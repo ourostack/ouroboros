@@ -808,6 +808,15 @@ fn work_stays_on_the_machine_it_belongs_to_until_that_machine_goes_quiet() {
     for (home, second) in [("mini", "studio"), ("studio", "mini")] {
         let (w, first, copy) = set_up_from_a_copy(home, second);
         assert_eq!(copy.store.machine().as_deref(), Some(second));
+        // As a clean-up of the copied database leaves it.
+        let mut later = copy.store.get_scheduled_task("later").unwrap().unwrap();
+        (later.body.status, later.body.enabled) = ("interrupted".into(), false);
+        later.body.next_run_ms = None;
+        let body = serde_json::to_value(&later.body).unwrap();
+        let kind = ouro_arc::KIND_SCHEDULED_TASKS;
+        copy.store
+            .cas_update(kind, "later", later.generation, &body)
+            .unwrap();
         w.pass(12 * MINUTE, &[&first, &copy]);
         for what in WORK {
             let ran = (first.asked(what), copy.asked(what));
