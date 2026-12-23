@@ -53,7 +53,7 @@ import type { ProductHostApprovals, ProductOwnerSession, ProductToolReceipts, Pr
 import { createTelegramApprovalRuntime, type TelegramApprovalRuntime } from "./telegram-approval-runtime"
 import { createTelegramAuditLedger, type TelegramAuditLedger } from "./telegram-audit-ledger"
 import { extractEventText, loadSessionEnvelopeFile, selectEffectiveSessionEvents } from "../heart/session-events"
-import { OWNER_ROUTE_BACK_TEXT, OWNER_ROUTE_DOWN_TEXT, OWNER_ROUTE_FALLBACK_PREFIX, OWNER_ROUTE_WATCH_FAILURES, OWNER_ROUTE_WATCH_INTERVAL_MS, ownerRouteForAgent, ownerRouteItem, ownerRouteRetry, type OwnerRoute } from "./telegram-owner-route"
+import { OWNER_ROUTE_WATCH_FAILURES, OWNER_ROUTE_WATCH_INTERVAL_MS, ownerRouteBackText, ownerRouteDownText, ownerRouteFallbackPrefix, ownerRouteForAgent, ownerRouteItem, ownerRouteRetry, ownerRouteWords, type OwnerRoute, type OwnerRouteWords } from "./telegram-owner-route"
 import { foldHeldNotices, isCriticalNoticeKey, ownerChatHandedOff, readHeldNotices, readReleasedHeldKeys, recordReleasedHeldKeys, writeHeldNotices } from "./telegram-handoff"
 import type { ToolContext } from "../repertoire/tools-base"
 import { ExternalEventScanCache, getExternalEventRoot, type PrivilegedProtectiveAction } from "../heart/external-events/router"
@@ -1040,7 +1040,9 @@ export function createTelegramSenseApp(options: CreateTelegramSenseAppOptions): 
   }
   let recordAcceptedEffects!: (sessionPath: string, artifacts: TelegramEffectArtifact[], bootstrapInbound?: { text: string; reference: string; attachmentIds?: readonly string[] }, causalEventIds?: Readonly<Record<string, string>>) => Promise<void>
   const configuredOwnerTarget = (): Extract<TelegramEffectTarget, { kind: "approved_relationship" }> => ({ kind: "approved_relationship", friendId: configuredOwnerFriendId, sessionKey: configuredOwnerSessionKey })
-  const fallbackText = (text: string): string => `${OWNER_ROUTE_FALLBACK_PREFIX}\n\n${text}`
+  // Read only for an agent that has a route: they come from the product's own settings.
+  const routeWords = (): OwnerRouteWords => options.ownerRoute?.words ?? ownerRouteWords(options.agentName)
+  const fallbackText = (text: string): string => `${ownerRouteFallbackPrefix(routeWords().peer)}\n\n${text}`
   const executeOnTelegram = createTelegramAuthorizedEffectExecutor({
     store: getEffectJournal,
     api,
@@ -1060,7 +1062,7 @@ export function createTelegramSenseApp(options: CreateTelegramSenseAppOptions): 
     }
     const effect = input.effect
     const choices = effect.buttons.flat().map((button) => button.text).join(", ")
-    const item = ownerRouteItem(input.idempotencyKey, `${effect.text}\n\nOptions: ${choices}. The buttons are on the card in the Butler's Telegram chat.`, true)
+    const item = ownerRouteItem(input.idempotencyKey, `${effect.text}\n\nOptions: ${choices}. The buttons are on the card in ${routeWords().name}'s Telegram chat.`, true, routeWords().keyPrefix)
     const approvalId = /^approval:(.+):prompt$/u.exec(input.idempotencyKey)?.[1]
     let approvalRequest: ReturnType<typeof approvalRelayRequestFor>
     // Building the relay request never stops the card: any error builds none, and the card goes as before.
@@ -1094,6 +1096,7 @@ export function createTelegramSenseApp(options: CreateTelegramSenseAppOptions): 
     toolContext = ownerSession ? (options.productContext ?? {}) : undefined
     if (toolContext && options.telegramContactManager) (toolContext as import("../repertoire/tools-base").ToolContext).telegramContactManager = options.telegramContactManager
     approvalRuntime = options.approvalRuntime ?? (ownerSession ? (options._createApprovalRuntime ?? createTelegramApprovalRuntime)({
+      ...(options.ownerRoute ? { relayPeerName: routeWords().peer } : {}),
       agentName: options.agentName,
       api,
       authorizedUserId,
@@ -1326,7 +1329,7 @@ export function createTelegramSenseApp(options: CreateTelegramSenseAppOptions): 
     if (!options.ownerRoute) return text
     // Older held notices go first, so the peer hears them in order.
     await releaseHeldNotices(signal)
-    const item = ownerRouteItem(key, text, critical)
+    const item = ownerRouteItem(key, text, critical, routeWords().keyPrefix)
     const outcome = await options.ownerRoute(item)
     if (outcome.status === "delivered") {
       recordReleasedHeldKeys(routedKeysPath, [key])
@@ -1363,7 +1366,7 @@ export function createTelegramSenseApp(options: CreateTelegramSenseAppOptions): 
       // The record is cleared before the silent "back" notice goes out: one that sticks must not keep the next outage from being told.
       if (state.failures || state.alertedAt) writeOwnerRouteWatch({ failures: 0, alertedAt: null })
       if (state.alertedAt) {
-        await executeAuthorizedEffect({ idempotencyKey: `owner-route-watch:back:${state.alertedAt}`, target: configuredOwnerTarget(), authorClass: "butler", effect: { kind: "text", text: OWNER_ROUTE_BACK_TEXT, silent: true } })
+        await executeAuthorizedEffect({ idempotencyKey: `owner-route-watch:back:${state.alertedAt}`, target: configuredOwnerTarget(), authorClass: "butler", effect: { kind: "text", text: ownerRouteBackText(routeWords().peer), silent: true } })
         emitNervesEvent({ component: "senses", event: "senses.telegram_owner_route_back", message: "told the owner, silently, that the primary agent is reachable again", meta: { agentName: options.agentName, downSince: state.alertedAt } })
       }
       return
@@ -1374,7 +1377,7 @@ export function createTelegramSenseApp(options: CreateTelegramSenseAppOptions): 
       return
     }
     const alertedAt = new Date().toISOString()
-    await executeAuthorizedEffect({ idempotencyKey: `owner-route-watch:down:${alertedAt}`, target: configuredOwnerTarget(), authorClass: "butler", effect: { kind: "text", text: `${OWNER_ROUTE_DOWN_TEXT} What failed: ${outcome.detail}` } })
+    await executeAuthorizedEffect({ idempotencyKey: `owner-route-watch:down:${alertedAt}`, target: configuredOwnerTarget(), authorClass: "butler", effect: { kind: "text", text: `${ownerRouteDownText(routeWords().peer)} What failed: ${outcome.detail}` } })
     writeOwnerRouteWatch({ failures, alertedAt })
     emitNervesEvent({ level: "warn", component: "senses", event: "senses.telegram_owner_route_down", message: "told the owner on Telegram that the primary agent has been unreachable for 15 minutes", meta: { agentName: options.agentName, detail: outcome.detail } })
   }
@@ -1383,7 +1386,7 @@ export function createTelegramSenseApp(options: CreateTelegramSenseAppOptions): 
     const sessionPath = getSenseSessionPath(options.agentName, configuredOwnerFriendId, "telegram", configuredOwnerSessionKey, agentRoot)
     for (const notice of readHeldNotices(heldNoticesPath)) {
       const critical = isCriticalNoticeKey(notice.key)
-      const outcome = await route(ownerRouteItem(notice.key, notice.text, critical))
+      const outcome = await route(ownerRouteItem(notice.key, notice.text, critical, routeWords().keyPrefix))
       if (outcome.status !== "delivered" && !critical) continue
       writeHeldNotices(heldNoticesPath, readHeldNotices(heldNoticesPath).filter((entry) => entry.key !== notice.key))
       if (outcome.status === "delivered") {

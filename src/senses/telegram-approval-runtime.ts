@@ -147,6 +147,8 @@ export function createTelegramApprovalRuntime(options: {
   resolveOwnerRelationship?: (binding: Readonly<ApprovalOwnerBinding>) => Promise<RelationshipAuthorizationEvaluator>
   resolveLiveToolContext?: (record: ApprovalRecord) => Promise<ToolContext>
   effects: TelegramApprovalTransportOptions["effects"]
+  /** What the owner calls the agent that relays their answers. */
+  relayPeerName?: string
   effectBarrier?: () => void
   dependencies?: {
     agentRoot?: string
@@ -483,6 +485,7 @@ export function createTelegramApprovalRuntime(options: {
     expectedChatId: options.authorizedChatId,
     pendingStore,
     createOpaqueHandle: () => randomBytes(12).toString("base64url"),
+    relayPeerName: options.relayPeerName,
     acceptanceEventMeta: () => {
       const scenarioHandleDigest = acceptanceMarker()?.scenarioHandleDigest
       const meta: Record<string, string> = scenarioHandleDigest ? { scenarioHandleDigest } : {}

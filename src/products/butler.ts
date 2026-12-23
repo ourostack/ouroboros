@@ -265,6 +265,10 @@ export const product: OuroProduct = {
         const { ownerName } = readSanctuaryHouse(getAgentRoot(agentName))
         return ownerName === DEFAULT_SANCTUARY_HOUSE.ownerName ? "Owner" : ownerName
       },
+      introduction: (agentName) => {
+        const { ownerName } = readSanctuaryHouse(getAgentRoot(agentName))
+        return { name: "the Butler", from: `the Butler (${ownerName}'s house server)`, owner: ownerName, why: "it is about the house, and the Butler reports to the owner" }
+      },
       // "Why aren't my shows downloading?" gets the household's credit top-up reply, never the downloaders' internals.
       presentOwnerReply: (agentName, { request, text }) =>
         presentSanctuaryDownloadCreditReply(agentName, request === "why aren't my shows downloading?", text),

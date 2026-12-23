@@ -4,8 +4,8 @@ import { approvalRelayToken } from "../../a2a/approval-relay"
 import {
   classifyTelegramPersistedApprovalState,
   createTelegramApprovalTransport,
-  TELEGRAM_APPROVAL_RELAYED_NOTE,
-  TELEGRAM_APPROVAL_RELAYED_UNAPPLIED_NOTE,
+  telegramApprovalRelayedNote,
+  telegramApprovalRelayedUnappliedNote,
   TELEGRAM_APPROVAL_TTL_MS,
   type TelegramApprovalRelayRequest,
   type TelegramPendingApprovalStore,
@@ -23,6 +23,7 @@ function fixture(input: {
   onDecision?: ReturnType<typeof vi.fn>
   resolveDecisionToken?: () => Promise<string>
   sendCard?: () => Promise<number>
+  relayPeerName?: string
 } = {}) {
   let records = structuredClone(input.records ?? [])
   const store: TelegramPendingApprovalStore = { load: () => structuredClone(records), save: (next) => { records = structuredClone(next) } }
@@ -31,6 +32,7 @@ function fixture(input: {
   const acknowledgements: Array<{ callbackQueryId: string; text?: string }> = []
   const onDecision = input.onDecision ?? vi.fn(async (decision: { relay?: unknown }) => { order.push("decide"); return { accepted: false, terminalText: "❌ Denied — no action taken", ...(decision.relay ? { relayApplied: true } : {}) } })
   const transport = createTelegramApprovalTransport({
+    relayPeerName: input.relayPeerName,
     api: { request: vi.fn(), stop: vi.fn() },
     expectedUserId: "10",
     expectedChatId: "10",
@@ -60,13 +62,20 @@ async function sent(f: ReturnType<typeof fixture>) {
 }
 
 describe("relayDeny", () => {
+  it("names the agent that relayed the answer, when the owner's settings do", async () => {
+    const f = fixture({ relayPeerName: "Slugger" })
+    await sent(f)
+    await f.transport.relayDeny(relayed())
+    expect(f.edits).toEqual(["❌ Denied — no action taken\n\n↪️ Answered through Slugger: Deny"])
+  })
+
   it("decides deny with the relay's provenance, then edits the card once, to its final state", async () => {
     const f = fixture()
     await sent(f)
     expect(await f.transport.relayDeny(relayed())).toEqual({ status: "settled", approvalId: "approval-1" })
     expect(f.order).toEqual([
       "decide",
-      `edit:❌ Denied — no action taken\n\n${TELEGRAM_APPROVAL_RELAYED_NOTE}`,
+      `edit:❌ Denied — no action taken\n\n${telegramApprovalRelayedNote("your main agent")}`,
     ])
     expect(f.onDecision).toHaveBeenCalledWith(expect.objectContaining({
       approvalId: "approval-1", decisionToken: TOKEN, decision: "deny", decisionAt: 1_000_000,
@@ -121,8 +130,8 @@ describe("relayDeny", () => {
     const f = fixture({ onDecision: vi.fn(async () => ({ accepted: true, terminalText: "✅ Approved — restarted", relayApplied: false })) })
     await sent(f)
     expect(await f.transport.relayDeny(relayed())).toEqual({ status: "settled", approvalId: "approval-1" })
-    expect(f.edits).toEqual([`✅ Approved — restarted\n\n${TELEGRAM_APPROVAL_RELAYED_UNAPPLIED_NOTE}`])
-    expect(f.edits.join("\n")).not.toContain(TELEGRAM_APPROVAL_RELAYED_NOTE)
+    expect(f.edits).toEqual([`✅ Approved — restarted\n\n${telegramApprovalRelayedUnappliedNote("your main agent")}`])
+    expect(f.edits.join("\n")).not.toContain(telegramApprovalRelayedNote("your main agent"))
   })
 
   it("makes a tap during a relayed deny wait, then find the card already settled", async () => {
@@ -173,7 +182,7 @@ describe("a relayed deny across a restart", () => {
     const g = fixture({ records: await crashed() })
     expect(await g.transport.recoverDecisionAttempt("approval-1")).toBe(true)
     expect(g.onDecision).toHaveBeenCalledWith(expect.objectContaining({ decision: "deny", relay: { senderDid: ROUTE, envelopeBindingId: "bind-1" } }))
-    expect(g.edits).toEqual([`❌ Denied — no action taken\n\n${TELEGRAM_APPROVAL_RELAYED_NOTE}`])
+    expect(g.edits).toEqual([`❌ Denied — no action taken\n\n${telegramApprovalRelayedNote("your main agent")}`])
     expect(g.records()).toEqual([])
   })
 

@@ -12,7 +12,7 @@ import { startA2AServer, type A2AServerHandle } from "../../a2a/server"
 import { loadOrMintA2AIdentityFile, type A2AIdentity } from "../../a2a/identity"
 import { createTelegramSenseApp } from "../../senses/telegram"
 import { butlerOwnerSession } from "../../products/butler-telegram"
-import { createA2AOwnerRoute, OWNER_ROUTE_FALLBACK_PREFIX } from "../../senses/telegram-owner-route"
+import { createA2AOwnerRoute, ownerRouteFallbackPrefix, ownerRouteWords } from "../../senses/telegram-owner-route"
 import { FileTelegramUpdateInboxStore, type TelegramLongPollOptions } from "../../senses/telegram-client"
 import { APPROVAL_RELAY_FILE } from "../../a2a/approval-relay"
 import { operatorTrustDir } from "../../a2a/operator-trust"
@@ -48,7 +48,7 @@ async function primaryAgent() {
   const stop = async () => { if (server) { await server.close(); server = null } }
   cleanups.push(stop)
   const cardUrl = new URL("/.well-known/agent-card.json", server.url).toString()
-  const route = createA2AOwnerRoute({ cardUrl, did: identity.did, loadIdentity: async () => butler, send: (input) => import("../../a2a/client").then(({ deliverSealedA2AChat }) => deliverSealedA2AChat({ ...input, sodium })) })
+  const route = createA2AOwnerRoute({ cardUrl, did: identity.did, words: { name: "the Butler", from: "the Butler", owner: "Ada", why: "it is about the house", peer: "Slugger", keyPrefix: "butler" }, loadIdentity: async () => butler, send: (input) => import("../../a2a/client").then(({ deliverSealedA2AChat }) => deliverSealedA2AChat({ ...input, sodium })) })
   return { route, heard, stop }
 }
 
@@ -101,7 +101,7 @@ describe("approval cards go to the primary agent over A2A first", () => {
     await effects.sendCard({ idempotencyKey: "approval:restart-2:prompt", chatId: "42", text: "Restart sonarr?", buttons })
     expect(slugger.heard).toHaveLength(1)
     const loud = telegram.cards()[1]!
-    expect(loud.text).toBe(`${OWNER_ROUTE_FALLBACK_PREFIX}\n\nRestart sonarr?`)
+    expect(loud.text).toBe(`${ownerRouteFallbackPrefix("Slugger")}\n\nRestart sonarr?`)
     expect(loud).not.toHaveProperty("disable_notification")
   })
 
@@ -131,7 +131,7 @@ describe("approval cards go to the primary agent over A2A first", () => {
     expect(slugger.heard[0]).toMatch(/dedupe key: butler-owner-card-/u)
     const [card] = telegram.cards().filter((body) => body.chat_id === "42")
     expect(card).toMatchObject({ disable_notification: true })
-    expect(String(card!.text).startsWith(OWNER_ROUTE_FALLBACK_PREFIX)).toBe(false)
+    expect(String(card!.text).startsWith(ownerRouteFallbackPrefix("Slugger"))).toBe(false)
   })
 
   it("hands the route a relay request for a tool approval while the relay switch names the route's peer, and none once it's off", async () => {
@@ -151,15 +151,17 @@ describe("approval cards go to the primary agent over A2A first", () => {
     const relayToken = "r".repeat(43)
     const approvalRelayRequest = vi.fn(() => ({ relayToken, prompt: "Restart calibre-web?", expiresAt: Date.now() + 300_000 }))
     let effects!: { sendCard(input: { idempotencyKey: string; chatId: string; text: string; buttons: Array<Array<{ text: string; callbackData: string }>> }): Promise<number> }
+    let relayPeerName: string | undefined
     const app = createTelegramSenseApp({
       ownerSession: butlerOwnerSession,
       agentName: "sanctuary", credentials: { botToken: "777:secret", authorizedUserId: "42", authorizedChatId: "42" },
       identityKey: "k".repeat(43), _agentRoot: bundle.agentRoot, productContext: {} as never,
       migrateIdentity: async () => undefined, api: fakeTelegram().api, offsetStore: { load: () => 0, save: vi.fn() },
       createLongPoll: () => ({ pollOnce: vi.fn(), run: vi.fn(), stop: vi.fn() }),
-      ownerRoute: Object.assign(async (item: OwnerRouteItem) => { routed.push(item); return { status: "delivered" as const } }, { peerDid }),
-      _createApprovalRuntime: ((input: { effects: typeof effects }) => {
+      ownerRoute: Object.assign(async (item: OwnerRouteItem) => { routed.push(item); return { status: "delivered" as const } }, { peerDid, words: ownerRouteWords("sanctuary", "Slugger") }),
+      _createApprovalRuntime: ((input: { effects: typeof effects; relayPeerName?: string }) => {
         effects = input.effects
+        relayPeerName = input.relayPeerName
         return {
           transport: { sendApproval: vi.fn(), handleUpdate: vi.fn(), recoverDecisionAttempt: vi.fn(), reconcileExpired: vi.fn(), terminalizeOrphaned: vi.fn(), terminalizeRecovered: vi.fn(), listPendingDeliveries: vi.fn(() => []), approvalRelayRequest },
           coordinator: vi.fn(), recover: vi.fn(), close: vi.fn(),
@@ -167,6 +169,7 @@ describe("approval cards go to the primary agent over A2A first", () => {
       }) as never,
     })
     cleanups.push(() => app.stop())
+    expect(relayPeerName).toBe("Slugger")
     const buttons = [[{ text: "Approve", callbackData: "a:1" }, { text: "Deny", callbackData: "d:1" }]]
 
     await effects.sendCard({ idempotencyKey: "approval:restart-1:prompt", chatId: "42", text: "Restart calibre-web?", buttons })

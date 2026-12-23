@@ -1303,9 +1303,9 @@ export type TelegramRelayDenyResult =
   | { status: "expired" }
 
 /** The line a relayed answer adds to its card, before the decision and in the final state. */
-export const TELEGRAM_APPROVAL_RELAYED_NOTE = "↪️ Answered through Slugger: Deny"
+export const telegramApprovalRelayedNote = (peer: string): string => `↪️ Answered through ${peer}: Deny`
 /** When the relayed deny didn't take effect (the store had already decided), the card says so instead. */
-export const TELEGRAM_APPROVAL_RELAYED_UNAPPLIED_NOTE = "↪️ A Deny came through Slugger, but this was already decided"
+export const telegramApprovalRelayedUnappliedNote = (peer: string): string => `↪️ A Deny came through ${peer}, but this was already decided`
 
 export interface TelegramApprovalTransportOptions {
   api: TelegramBotApi
@@ -1323,6 +1323,8 @@ export interface TelegramApprovalTransportOptions {
   onDecision: (decision: TelegramApprovalDecision) => Promise<{ accepted: boolean; terminalText: string; relayApplied?: boolean }>
   onExpire?: (approvalId: string) => void | Promise<void>
   resolveDecisionToken?: (approvalId: string) => Promise<string>
+  /** What the owner calls the agent that relays their answers, for the line a relayed answer adds to its card. */
+  relayPeerName?: string
   now?: () => number
   acceptanceEventMeta?: () => Record<string, string>
   effectBarrier?: () => void
@@ -1356,8 +1358,8 @@ function relayQueryIdDigest(relay: TelegramRelayOrigin): string {
   return createHash("sha256").update(`relay\0${relay.envelopeBindingId}`).digest("hex")
 }
 
-function withRelayedNote(text: string, applied: boolean): string {
-  const note = `\n\n${applied ? TELEGRAM_APPROVAL_RELAYED_NOTE : TELEGRAM_APPROVAL_RELAYED_UNAPPLIED_NOTE}`
+function withRelayedNote(text: string, applied: boolean, peer: string): string {
+  const note = `\n\n${(applied ? telegramApprovalRelayedNote : telegramApprovalRelayedUnappliedNote)(peer)}`
   return `${text.slice(0, 4_096 - note.length)}${note}`
 }
 
@@ -1741,7 +1743,7 @@ export function createTelegramApprovalTransport(options: TelegramApprovalTranspo
         ...(pending.acceptanceBinding ? { acceptanceBinding: pending.acceptanceBinding } : {}),
         ...(attempt.relay ? { relay: { ...attempt.relay } } : {}),
       })
-      outcome = attempt.relay ? { accepted: decided.accepted, terminalText: withRelayedNote(decided.terminalText, decided.relayApplied === true) } : decided
+      outcome = attempt.relay ? { accepted: decided.accepted, terminalText: withRelayedNote(decided.terminalText, decided.relayApplied === true, options.relayPeerName ?? "your main agent") } : decided
       persistMutation(pending, () => {
         pending.terminal = outcome
         pending.terminalMac = signState("telegram.approval_terminal_outcome_state", pending, terminalOutcomeFields(pending))
