@@ -2,6 +2,7 @@
 //! machine is known as copied: what it already held stays the first machine's.
 
 use crate::error::Result;
+use crate::schema::MADE_ON_A_MACHINE;
 use crate::store::{ArcStore, Tx};
 use rusqlite::{OptionalExtension, params};
 use std::path::Path;
@@ -39,7 +40,7 @@ impl ArcStore {
                 None if !came_from_elsewhere(tx)? => Some(machine.to_string()),
                 before => before,
             };
-            for table in ["jobs", "turn_attempts"] {
+            for table in MADE_ON_A_MACHINE {
                 tx.conn().execute(
                     &format!("UPDATE {table} SET machine_id = ?1 WHERE machine_id IS NULL"),
                     params![made_by.as_deref().unwrap_or(UNKNOWN)],
@@ -137,6 +138,29 @@ mod tests {
             payload: &payload,
         };
         store.record_inbound(&event, 1).unwrap();
+    }
+
+    #[test]
+    fn a_database_an_older_build_used_again_still_says_whose_work_is_whose() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = ArcStore::open_bundle(dir.path()).unwrap();
+        assert_eq!(store.schema_version().unwrap(), 7, "older builds open it");
+        store.set_machine("old").unwrap();
+        // The older build fills in no machine.
+        job(&store, &dir.path().join("state/jobs/job-1/out.log"));
+        let db = rusqlite::Connection::open(store.path()).unwrap();
+        db.execute("UPDATE jobs SET machine_id = NULL", []).unwrap();
+        store.set_machine("old").unwrap();
+        assert!(!store.elsewhere()(jobs_machine(&store).as_deref()));
+        store.set_machine("new").unwrap();
+        assert_eq!(jobs_machine(&store).as_deref(), Some("old"));
+
+        // A database from before the column gets it at the version it has.
+        db.execute_batch("ALTER TABLE jobs DROP COLUMN machine_id")
+            .unwrap();
+        let store = ArcStore::open_bundle(dir.path()).unwrap();
+        assert_eq!(jobs_machine(&store), None);
+        assert_eq!(store.schema_version().unwrap(), 7);
     }
 
     #[test]
