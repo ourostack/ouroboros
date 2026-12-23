@@ -537,8 +537,6 @@ export interface RunAgentOptions {
    */
   captureGeneratedMessages?: (messages: OpenAI.ChatCompletionMessageParam[]) => void;
   approvalCoordinator?: ApprovalCoordinator;
-  /** Exact runtime-owned profile for deterministic private work. */
-  toolProfile?: "sanctuary-health-private";
 
   // ── Pre-read state from TurnContext ─────────────────────────────
   /** Whether the daemon socket is alive. When provided, skips the fs check. */
@@ -2207,7 +2205,7 @@ async function runCountedTurn(
   const toolPreferences = currentContext?.friend?.toolPreferences;
   const filterTrustedTools = (tools: OpenAI.ChatCompletionFunctionTool[], selected: ToolSelection) => tools.filter((tool) =>
     !selected.engine.some((engine) => engine.function.name === tool.function.name)
-    && (channel !== "inner" || options?.toolProfile === "sanctuary-health-private" || !["send_message", "surface"].includes(tool.function.name)
+    && (channel !== "inner" || !["send_message", "surface"].includes(tool.function.name)
       || selected.ordinary.some((definition) => definition.tool.function.name === tool.function.name)))
   const selectCurrentTools = (): ToolSelection => {
     if (options?.hardDisableTools) return Object.freeze({ ordinary: Object.freeze([]), engine: Object.freeze([]) })
@@ -2295,7 +2293,7 @@ async function runCountedTurn(
     // The catalog narrows only what is advertised; the scoped list above is still the authority on what may exist.
     // Doors whose card isn't eager wait for find_tools (or a skill that declares them).
     // A caller that hands the turn its own tool list has already chosen the menu, so only the default selection defers.
-    const deferralPossible = !options?.hardDisableTools && options?.tools === undefined && options?.toolProfile !== "sanctuary-health-private"
+    const deferralPossible = !options?.hardDisableTools && options?.tools === undefined
     const deferralKeep = new Set(requiredToolCallNames)
     for (const effect of unresolvedHistoricalEffects) deferralKeep.add(effect.name)
     const toolCatalog = buildToolCatalog(scopedOrdinaryActiveTools.map((tool) => {
@@ -2309,14 +2307,6 @@ async function runCountedTurn(
       : scopedOrdinaryActiveTools
     const candidateActiveTools = options?.hardDisableTools
       ? []
-      : options?.toolProfile === "sanctuary-health-private"
-      ? (() => {
-          const sendTools = baseTools.filter((tool) => tool.function.name === "send_message")
-          if (channel !== "inner" || sendTools.length !== 1 || baseTools.length !== 1) {
-            throw new Error("sanctuary-health-private requires inner channel with exactly one canonical send_message definition")
-          }
-          return [sendTools[0]!, restTool]
-      })()
       : ordinaryActiveTools;
     const candidateToolNames = new Set(candidateActiveTools.map((tool) => tool.function.name))
     turnTally.offer(candidateActiveTools, deferralPool, ordinaryDefinitionsByName)
