@@ -16,7 +16,7 @@ import { createLogger, type DurableLogSink, type LogEvent } from "../../nerves"
 import { setRuntimeLogger } from "../../nerves/runtime"
 import { digestJson, validateAdvertisedToolArguments } from "../../repertoire/tool-arguments"
 import { execTool, resolveToolDefinition } from "../../repertoire/tools"
-import { routineActionRequester } from "../../repertoire/relationship-authorization"
+import { routineActionRequester } from "../../repertoire/unraid-restart-requester"
 import { stewardPolicyToolDefinition } from "../../repertoire/tools-steward-policy"
 import { createApprovedUnraidRestartExecutor, type ApprovedUnraidRestartOptions, type UnraidRestartAttempt } from "../../repertoire/unraid-restart"
 import { createProductionTelegramRelationshipComposition, createTelegramSenseApp, opaqueTelegramSubject, readOrCreateTelegramIdentityKey, sanctuaryTelegramApprovalEvidenceMac } from "../../senses/telegram"
@@ -472,8 +472,8 @@ describe("production-composed Telegram approval lifecycle", { timeout: 20_000 },
       if (change === "different session key") context.currentSession = { ...context.currentSession!, key: "telegram:other" }
       if (change === "different session path") context.currentSession = { ...context.currentSession!, sessionPath: path.join(agentRoot, "other.json") }
       if (change === "different root") context.agentRoot = path.join(agentRoot, "other")
-      if (change === "lost marker") delete context.restartApproval
-      if (change === "changed marker digest") context.restartApproval = { ...context.restartApproval!, argumentDigest: "0".repeat(64) }
+      if (change === "lost marker") delete context.ownerApproval
+      if (change === "changed marker digest") context.ownerApproval = { ...context.ownerApproval!, argumentDigest: "0".repeat(64) }
       if (change === "mixed event") Object.defineProperty(context, "currentExternalEvent", { value: { schemaVersion: 1, source: "sanctuary-health" } })
       if (change === "mixed standing") context.routineActionSelection = { kind: "denied", reason: "unexpected second authority" }
       if (change === "changed arguments") executionArguments.container = "jellyfin"
@@ -534,8 +534,8 @@ describe("production-composed Telegram approval lifecycle", { timeout: 20_000 },
       resolveOwnerRelationship: async (binding) => {
         const current = await owner.runtimeOptions.resolveOwnerRelationship(binding)
         if (loadWriteApiKey.mock.calls.length && executionContext) {
-          if (change === "lost marker during final authorization") delete executionContext.restartApproval
-          if (change === "changed marker digest during final authorization") executionContext.restartApproval = { ...executionContext.restartApproval!, argumentDigest: "0".repeat(64) }
+          if (change === "lost marker during final authorization") delete executionContext.ownerApproval
+          if (change === "changed marker digest during final authorization") executionContext.ownerApproval = { ...executionContext.ownerApproval!, argumentDigest: "0".repeat(64) }
           if (change === "different session path during final authorization") executionContext.currentSession = { ...executionContext.currentSession!, sessionPath: path.join(agentRoot, "other.json") }
           if (change === "mixed standing during final authorization") executionContext.routineActionSelection = { kind: "denied", reason: "unexpected second authority" }
         }
@@ -837,7 +837,7 @@ describe("production-composed Telegram approval lifecycle", { timeout: 20_000 },
             requestId: owner.binding.requestId, profileId: "sanctuary-owner",
             actor: { friendId: owner.binding.friendId, trustLevel: "family", sessionEventId: owner.binding.sessionEventId },
           })
-          expect(context).toHaveProperty("restartApproval", {
+          expect(context).toHaveProperty("ownerApproval", {
             approvalId: suspension.approvalId, agentRoot, sessionPath, ownerBinding: owner.binding,
             argumentDigest: canonicalApprovalArguments({ container: "calibre-web" }).digest,
             target: { id: "container-1", name: "calibre-web" },
@@ -1163,10 +1163,10 @@ describe("production-composed Telegram approval lifecycle", { timeout: 20_000 },
       dependencies: {
         agentRoot, acceptanceMarker: () => null, runProvider: async () => ({ outcome: "settled" }),
         executeTool: async (name, args, context) => {
-          if (!context?.restartApproval) throw new Error("callback did not supply the frozen owner binding")
-          const marker = { ...context.restartApproval }
-          const changedContext: ToolContext = { ...context, restartApproval: marker }
-          if (change === "lost marker") delete changedContext.restartApproval
+          if (!context?.ownerApproval) throw new Error("callback did not supply the frozen owner binding")
+          const marker = { ...context.ownerApproval }
+          const changedContext: ToolContext = { ...context, ownerApproval: marker }
+          if (change === "lost marker") delete changedContext.ownerApproval
           if (change === "mixed standing") changedContext.routineActionSelection = {
             kind: "standing", agentRoot, key: "unraid.restart:calibre-web", target: "calibre-web",
             expectedPolicyVersion: 1, expectedDesiredStateVersion: 1, expectedGrantVersion: 1,
@@ -1237,7 +1237,7 @@ describe("production-composed Telegram approval lifecycle", { timeout: 20_000 },
     const provider = vi.fn<typeof runAgent>(async (_messages, _callbacks, _channel, _signal, options) => {
       const context = options?.toolContext
       if (!context || !options?.approvalCoordinator) throw new Error("continuation context is unavailable")
-      expect(context.restartApproval).toBeUndefined()
+      expect(context.ownerApproval).toBeUndefined()
       expect(context.relationshipAuthorization?.advertisedToolNames).toEqual([])
       expect(context.relationshipAuthorization?.authorizedContextScopes).toEqual([])
       expect(context.toolSelection).toEqual({ ordinary: [], engine: [] })
@@ -1365,7 +1365,7 @@ describe("production-composed Telegram approval lifecycle", { timeout: 20_000 },
         agentRoot, acceptanceMarker: () => null,
         runProvider: async (messages, _callbacks, _channel, _signal, options) => {
           expect(options?.toolContext?.relationshipAuthorization).toMatchObject({ requestId: owner.binding.requestId, profileId: "sanctuary-owner" })
-          expect(options?.toolContext?.restartApproval).toBeUndefined()
+          expect(options?.toolContext?.ownerApproval).toBeUndefined()
           if (!options?.toolContext || !options.approvalCoordinator) throw new Error("continuation owner context is unavailable")
           const next = proposalRequest(options.toolContext)
           next.toolCall.id = "call-next"

@@ -45,7 +45,7 @@ export { ponderTool, observeTool, settleTool, restTool, speakTool } from "./tool
 
 // Re-export renderInnerProgressStatus for consumers
 export { renderInnerProgressStatus } from "./tools-session";
-export { routineActionDenied, routineActionRequester, SELF_FRIEND_ID } from "./relationship-authorization";
+export { routineActionDenied, SELF_FRIEND_ID } from "./relationship-authorization";
 export type { RoutineActionRequester } from "../heart/steward-policy";
 
 export interface CodingFeedbackTarget {
@@ -258,7 +258,8 @@ export interface ToolContext {
     | { kind: "standing"; agentRoot: string; key: string; target: string; expectedPolicyVersion: number; expectedDesiredStateVersion: number; expectedGrantVersion: number; requester: RoutineActionRequester; authorizationVersion: number }
     | { kind: "denied"; reason: string }
   >;
-  restartApproval?: Readonly<{
+  /** Set by core only while it runs a call the owner approved, for a tool that declares `ownerApproval`: what the approval is bound to. */
+  ownerApproval?: Readonly<{
     approvalId: string;
     agentRoot: string;
     sessionPath: string;
@@ -293,6 +294,21 @@ export type ToolApprovalPolicy =
       actionClass: string
       requiresSoleCall: true
     }
+
+/**
+ * For a tool whose approval counts only for the request the owner made it in. Core binds the approval to that request and
+ * checks again, before the call runs, that the owner, the session and the request are still the same; the tool says who may
+ * ask and what exactly the call acts on. Core refuses the call when either can't be answered.
+ */
+export interface ToolOwnerApproval {
+  /**
+   * Checks the live request against the owner's current relationship. Without `binding`, answers what to bind a new
+   * approval to; with it, allows only the request that binding names.
+   */
+  authorize(args: Record<string, unknown>, ctx: ToolContext | undefined, binding?: Readonly<ApprovalOwnerBinding>): Promise<{ allowed: true; binding: ApprovalOwnerBinding } | { allowed: false; reason: string }>
+  /** The one thing the approved call acts on, as it is now. */
+  resolveTarget(args: Record<string, unknown>, ctx: ToolContext): Promise<{ ok: true; target: { id: string; name: string } } | { ok: false; reason: string }>
+}
 
 export type ToolApprovalPolicyResolver = (args: Record<string, unknown>) => ToolApprovalPolicy
 
@@ -343,6 +359,8 @@ export interface ToolDefinition {
    * of `ApprovalExecutionFailedError` records the call as failed, with the error's message.
    */
   verifyApproved?(result: string): void;
+  /** For a tool that needs approval: binds each approval to the owner's own request, checked again before the call runs. */
+  ownerApproval?: ToolOwnerApproval;
   terminalProjection?: {
     mode: "verbatim";
     requiresSoleCall: true;

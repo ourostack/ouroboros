@@ -17,8 +17,8 @@ const SRC = path.resolve(process.cwd(), "src")
 const BUTLER_CONTAINER_FILES = new Set(["heart/daemon/container-healthcheck", "heart/daemon/container-spec-auditor", "heart/daemon/container-spec-auditor-main"])
 
 /** The house's tools: the Butler's, under names from before it had its own product. Only the Butler imports them; they move with it to its own repo.
- * unraid-client and unraid-restart join them once core's restart approval moves behind the seam. */
-const BUTLER_TOOL_FILES = new Set(["repertoire/house-sweep", "repertoire/tools-house-care", "repertoire/tools-steward-policy", "repertoire/tools-unraid"])
+ * unraid-client and unraid-restart join them once the house's runtime type leaves ToolContext. */
+const BUTLER_TOOL_FILES = new Set(["repertoire/house-sweep", "repertoire/tools-house-care", "repertoire/tools-steward-policy", "repertoire/tools-unraid", "repertoire/unraid-restart-requester"])
 
 function isButlerCode(relative: string): boolean {
   return /sanctuary|butler/i.test(relative) || relative.startsWith("products/") || BUTLER_CONTAINER_FILES.has(relative) || BUTLER_TOOL_FILES.has(relative)

@@ -55,7 +55,7 @@ import { createApprovedUnraidRestartExecutor, SANCTUARY_RESTART_MUTATION, type A
 import * as policy from "../../heart/steward-policy"
 import { claimExternalEvent, commitExternalEventDisposition, readExternalEventRecord, recordExternalEvent, renewExternalEventClaim } from "../../heart/external-events/router"
 import { acquireSessionTurnLease, currentSessionTurnLease } from "../../mind/session-transaction"
-import { authorizeRoutineActionRequester } from "../../repertoire/relationship-authorization"
+import { authorizeRoutineActionRequester } from "../../repertoire/unraid-restart-requester"
 import type { ToolContext } from "../../repertoire/tools-base"
 import { useRelationshipRoles } from "../test-helpers/relationship-roles"
 

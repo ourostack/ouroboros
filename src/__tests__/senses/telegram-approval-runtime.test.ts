@@ -141,6 +141,7 @@ import {
 import { ApprovalExecutionFailedError } from "../../heart/tool-approval"
 import { getSenseSessionPath } from "../../senses/shared-turn"
 import type { ToolContext } from "../../repertoire/tools-base"
+import { unraidToolDefinitions } from "../../repertoire/tools-unraid"
 import { useButlerProduct } from "../test-helpers/butler-product"
 
 function success(text: string) { return { kind: "handler_succeeded" as const, text } }
@@ -264,7 +265,10 @@ beforeEach(() => {
   runtimeMocks.selectToolsForChannel.mockReturnValue({
     ordinary: [{ tool: { type: "function", function: { name: "unraid_restart_container" } } }], engine: [],
   })
-  runtimeMocks.resolveToolDefinition.mockImplementation((name, selection) => selection?.ordinary.find((definition) => definition.tool.function.name === name))
+  // As the real lookup does: without a turn's selection, it searches every registered tool.
+  runtimeMocks.resolveToolDefinition.mockImplementation((name, selection) => selection
+    ? selection.ordinary.find((definition) => definition.tool.function.name === name)
+    : unraidToolDefinitions.find((definition) => definition.tool.function.name === name))
   runtimeMocks.preflightToolCall.mockResolvedValue({ kind: "ready" })
   runtimeMocks.executeTool.mockResolvedValue(success('{"ok":true,"data":{"container":{"id":"abc","name":"calibre-web"},"beforeState":"running","afterState":"running","observedRestart":true,"degraded":false}}'))
 })
@@ -711,6 +715,20 @@ describe("Telegram approval runtime orchestration", () => {
     })
     await transportOptions().onDecision({ approvalId: "approval-1", decision: "approve" })
     expect(runtimeMocks.execTool).not.toHaveBeenCalled()
+    expect(runtimeMocks.executeTool).not.toHaveBeenCalled()
+  })
+
+  it("refuses an approval bound to the owner when its tool no longer declares the owner check", async () => {
+    makeRuntime()
+    const bound = { ...baseRecord, state: "proposed", ownerBinding: { friendId: "ari", requestId: "request-1", sessionEventId: "event-1", sessionKey: baseRecord.sessionKey, profileVersion: 1 } }
+    runtimeMocks.store.read.mockReturnValue(bound)
+    runtimeMocks.resolveToolDefinition.mockImplementation((name) => ({ tool: { type: "function", function: { name } }, handler: vi.fn() }))
+    runtimeMocks.executeApprovalDecision.mockImplementation(async (options) => {
+      await expect(options.liveGuard({ record: bound, arguments: { container: "calibre-web" } })).resolves.toEqual({ ok: false, reason: "approval owner binding is unavailable" })
+      await expect(options.execute(bound.toolName, { container: "calibre-web" })).resolves.toMatchObject({ kind: "rejected_before_handler" })
+      return { ...bound, state: "drifted" }
+    })
+    await expect(transportOptions().onDecision({ approvalId: "approval-1", decision: "approve" })).resolves.toMatchObject({ accepted: false })
     expect(runtimeMocks.executeTool).not.toHaveBeenCalled()
   })
 

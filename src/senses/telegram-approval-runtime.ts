@@ -12,11 +12,11 @@ import { productAcceptanceMarker, productRunAcceptanceApproved, hasRelationshipR
 import { sanctuaryTelegramApprovalEvidenceMac } from "./telegram"
 import { saveSession } from "../mind/context"
 import { readSessionTransaction, withSessionTurnLease } from "../mind/session-transaction"
-import { authorizeRestartApprovalRequester, authorizeRoutineActionRequester, type RelationshipAuthorizationEvaluator } from "../repertoire/relationship-authorization"
+import type { RelationshipAuthorizationEvaluator } from "../repertoire/relationship-authorization"
 import { approvalPolicyForInvocation, executeTool, preflightToolCall, resolveToolDefinition, selectToolsForChannel } from "../repertoire/tools"
 import type { execTool } from "../repertoire/tools"
 import { getSharedMcpManager } from "../repertoire/mcp-manager"
-import type { ToolContext, ToolDefinition, ToolExecutionOutcome } from "../repertoire/tools-base"
+import type { ToolContext, ToolDefinition, ToolExecutionOutcome, ToolOwnerApproval } from "../repertoire/tools-base"
 import type { TelegramEffectAuthorizationInput } from "./telegram-effect-adapter"
 import { emitNervesEvent, emitNervesEventDurable } from "../nerves/runtime"
 import { getSenseSessionPath } from "./shared-turn"
@@ -173,6 +173,10 @@ export function createTelegramApprovalRuntime(options: {
   const resolveTool = options.dependencies?.resolveTool ?? resolveToolDefinition
   const agentRoot = options.dependencies?.agentRoot ?? getAgentRoot(options.agentName)
   const owner = Object.freeze({ agentName: options.agentName, agentRoot })
+  // Read from every registered tool, never from one turn's selection: a tool a turn lost must not lose its check with it.
+  const ownerApprovalOf = (toolName: string): ToolOwnerApproval | undefined => resolveTool(toolName)?.ownerApproval
+  /** Either sign is enough: a bound record whose tool no longer declares the check, or the reverse, is refused, not run unchecked. */
+  const isOwnerBound = (record: ApprovalRecord): boolean => record.ownerBinding !== undefined || ownerApprovalOf(record.toolName) !== undefined
   const currentOptions = async (record: ApprovalRecord, phase: "decision" | "continuation"): Promise<(RunAgentOptions & { toolContext: ToolContext }) | null> => {
     try {
       if (!options.resolveLiveToolContext) throw new Error("current owner authority producer is unavailable")
@@ -185,15 +189,15 @@ export function createTelegramApprovalRuntime(options: {
         || context.currentSession.key !== record.sessionKey || context.currentSession.sessionPath !== record.sessionPath) {
         throw new Error("current approval owner coordinates are not exact")
       }
-      if (record.toolName === "unraid_restart_container") {
-        const restartOwner = await resolveRestartOwnerContext(record, context)
-        if (restartOwner.allowed) {
-          context = restartOwner.context
+      if (isOwnerBound(record)) {
+        const bound = await resolveBoundOwnerContext(record, context)
+        if (bound.allowed) {
+          context = bound.context
         } else {
-          const { reason } = restartOwner
+          const { reason } = bound
           emitNervesEvent({
             level: "warn", component: "senses", event: "senses.telegram_approval_owner_denied",
-            message: "restart approval owner revalidation failed",
+            message: "approval owner revalidation failed",
             meta: { approvalId: record.approvalId, reason, phase },
           })
           if (phase === "decision") return null
@@ -222,10 +226,10 @@ export function createTelegramApprovalRuntime(options: {
       return null
     }
   }
-  const invocationContext = (current: RunAgentOptions & { toolContext: ToolContext }, definition: ToolDefinition, restartApproval?: ToolContext["restartApproval"]): ToolContext => ({
+  const invocationContext = (current: RunAgentOptions & { toolContext: ToolContext }, definition: ToolDefinition, ownerApproval?: ToolContext["ownerApproval"]): ToolContext => ({
     ...current.toolContext,
     toolSelection: Object.freeze({ ordinary: Object.freeze([definition]), engine: Object.freeze([]) }),
-    ...(restartApproval ? { restartApproval } : {}),
+    ...(ownerApproval ? { ownerApproval } : {}),
   })
   const stateRoot = path.join(agentRoot, "state", "approvals")
   const store = openApprovalStore({ databasePath: path.join(stateRoot, "approvals.sqlite"), now: () => new Date(now()) })
@@ -240,17 +244,18 @@ export function createTelegramApprovalRuntime(options: {
     const latestUser = envelope && selectEffectiveSessionEvents(envelope.events).findLast((event) => event.role === "user")
     return latestUser?.id === binding.sessionEventId && latestUser.relations.references.includes(binding.requestId)
   }
-  const resolveRestartOwnerContext = async (record: ApprovalRecord, currentContext: ToolContext): Promise<
+  const resolveBoundOwnerContext = async (record: ApprovalRecord, currentContext: ToolContext): Promise<
     | { allowed: true; context: ToolContext }
     | { allowed: false; reason: string }
   > => {
     const resolve = options.resolveOwnerRelationship
     const binding = record.ownerBinding && Object.freeze({ ...record.ownerBinding })
-    if (!binding || !resolve || (options.toolContext.agentRoot ?? agentRoot) !== agentRoot || record.sessionKey !== binding.sessionKey) {
-      return { allowed: false, reason: "restart approval owner binding is unavailable" }
+    const ownerApproval = ownerApprovalOf(record.toolName)
+    if (!binding || !resolve || !ownerApproval || (options.toolContext.agentRoot ?? agentRoot) !== agentRoot || record.sessionKey !== binding.sessionKey) {
+      return { allowed: false, reason: "approval owner binding is unavailable" }
     }
     try {
-      if (!ownerSessionMatches(binding, record.sessionPath)) return { allowed: false, reason: "restart approval owner session changed" }
+      if (!ownerSessionMatches(binding, record.sessionPath)) return { allowed: false, reason: "approval owner session changed" }
       const relationship = await resolve(binding)
       const context: ToolContext = {
         ...currentContext,
@@ -259,15 +264,15 @@ export function createTelegramApprovalRuntime(options: {
           requestId: binding.requestId,
           authorizeTool: async (name, args) => {
             const current = await resolve(binding)
-            if (!ownerSessionMatches(binding, record.sessionPath)) return { allowed: false, reason: "restart approval owner session changed" }
+            if (!ownerSessionMatches(binding, record.sessionPath)) return { allowed: false, reason: "approval owner session changed" }
             return current.authorizeTool(name, args)
           },
         },
       }
-      const authorization = await authorizeRestartApprovalRequester(context, record.arguments, binding)
+      const authorization = await ownerApproval.authorize(record.arguments, context, binding)
       return authorization.allowed ? { allowed: true, context } : authorization
     } catch {
-      return { allowed: false, reason: "restart approval owner authorization is unavailable" }
+      return { allowed: false, reason: "approval owner authorization is unavailable" }
     }
   }
   const commitAcceptanceEvidence = options.dependencies?.commitAcceptanceEvidence ?? (async (event: string, meta: Record<string, unknown>): Promise<void> => {
@@ -295,21 +300,17 @@ export function createTelegramApprovalRuntime(options: {
       if (request.toolCall.type !== "function") throw new Error("approval requires a function tool call")
       effectBarrier()
       let ownerBinding: ApprovalOwnerBinding | undefined
-      if (request.toolCall.function.name === "unraid_restart_container") {
+      const ownerApproval = ownerApprovalOf(request.toolCall.function.name)
+      if (ownerApproval) {
         const live = request.liveToolContext
-        const authorization = await authorizeRoutineActionRequester(live, request.arguments)
-        if (!authorization.allowed || authorization.requester.kind !== "owner"
-          || live?.agentRoot !== agentRoot || live.currentSession?.sessionPath !== context.sessionPath) {
-          throw new Error("restart approval requires a current owner request")
+        const authorization = await ownerApproval.authorize(request.arguments, live)
+        if (!authorization.allowed || live?.agentRoot !== agentRoot || live.currentSession?.sessionPath !== context.sessionPath) {
+          throw new Error("this approval requires a current owner request")
         }
-        const requester = authorization.requester
-        ownerBinding = {
-          friendId: requester.friendId, requestId: requester.requestId, sessionEventId: requester.sessionEventId,
-          sessionKey: requester.origin.key, profileVersion: authorization.profileVersion,
-        }
-        if (!ownerSessionMatches(ownerBinding, context.sessionPath)) throw new Error("restart approval owner session changed")
-        const policy = await approvalPolicyForInvocation("unraid_restart_container", request.arguments, live)
-        if (policy.kind !== "required") throw new Error("restart approval no longer has owner fallback")
+        ownerBinding = authorization.binding
+        if (!ownerSessionMatches(ownerBinding, context.sessionPath)) throw new Error("approval owner session changed")
+        const policy = await approvalPolicyForInvocation(request.toolCall.function.name, request.arguments, live)
+        if (policy.kind !== "required") throw new Error("this approval no longer has owner fallback")
       }
       const scenarioHandleDigest = acceptanceMarker()?.scenarioHandleDigest
       const committed = commitApprovalProposal({
@@ -529,7 +530,7 @@ export function createTelegramApprovalRuntime(options: {
         record = recoverAttemptedApproval({ approvalStore: store, approvalId: existing.approvalId })
       } else if (existing.state === "proposed") {
         const ownerId = `telegram-decision-${randomUUID()}`
-        let restartApproval: ToolContext["restartApproval"]
+        let approvedFor: ToolContext["ownerApproval"]
         let definition: ToolDefinition | undefined
         record = await withSessionTurnLease(existing.sessionPath, async (lease) => executeApprovalDecision({
             approvalStore: store,
@@ -554,49 +555,35 @@ export function createTelegramApprovalRuntime(options: {
               return current ? approvalPolicyForInvocation(name, args, current.toolContext) : { kind: "not_required" }
             },
             liveGuard: async (context) => {
-              if (existing.toolName !== "unraid_restart_container") return { ok: true }
+              if (!isOwnerBound(existing)) return { ok: true }
               const current = await currentOptions(existing, "decision")
-              if (!current || !existing.ownerBinding) return { ok: false, reason: "restart approval owner binding is unavailable" }
-              const restartToolContext = current.toolContext
-              const authorization = await authorizeRestartApprovalRequester(restartToolContext, context.arguments, existing.ownerBinding)
+              const ownerApproval = ownerApprovalOf(existing.toolName)
+              if (!current || !existing.ownerBinding || !ownerApproval) return { ok: false, reason: "approval owner binding is unavailable" }
+              const authorization = await ownerApproval.authorize(context.arguments, current.toolContext, existing.ownerBinding)
               if (!authorization.allowed) return { ok: false, reason: authorization.reason }
-              try {
-                const listed = await restartToolContext.sanctuary?.listContainers()
-                if (!listed || typeof listed !== "object" || !("ok" in listed) || listed.ok !== true
-                  || !("data" in listed) || !listed.data || typeof listed.data !== "object"
-                  || !("truncated" in listed.data) || listed.data.truncated !== false
-                  || !("containers" in listed.data) || !Array.isArray(listed.data.containers)) {
-                  return { ok: false, reason: "restart approval inventory is invalid" }
-                }
-                const matches = listed.data.containers.filter((target) => target?.name === context.arguments.container)
-                const target = matches[0]
-                if (matches.length !== 1 || typeof target?.id !== "string" || !target.id.trim() || target.id !== target.id.trim() || target.degraded !== false) {
-                  return { ok: false, reason: "restart approval target is not exact" }
-                }
-                restartApproval = Object.freeze({
-                  approvalId: existing.approvalId, agentRoot, sessionPath: existing.sessionPath,
-                  ownerBinding: Object.freeze({ ...existing.ownerBinding }),
-                  argumentDigest: existing.argumentDigest,
-                  target: Object.freeze({ id: target.id, name: String(context.arguments.container) }),
-                })
-                return { ok: true }
-              } catch {
-                return { ok: false, reason: "restart approval target is unavailable" }
-              }
+              const resolved = await ownerApproval.resolveTarget(context.arguments, current.toolContext)
+              if (!resolved.ok) return resolved
+              approvedFor = Object.freeze({
+                approvalId: existing.approvalId, agentRoot, sessionPath: existing.sessionPath,
+                ownerBinding: Object.freeze({ ...existing.ownerBinding }),
+                argumentDigest: existing.argumentDigest,
+                target: Object.freeze({ ...resolved.target }),
+              })
+              return { ok: true }
             },
             liveRisk: async () => ({ ok: true }),
             preflight: async (context) => {
               const current = await currentOptions(existing, "decision")
               if (!current) return { ok: false, reason: "current tool authority is unavailable" }
-              const result = await preflightToolCall(context.record.toolName, context.arguments as Record<string, string>, invocationContext(current, context.definition, restartApproval))
+              const result = await preflightToolCall(context.record.toolName, context.arguments as Record<string, string>, invocationContext(current, context.definition, approvedFor))
               return result.kind === "ready" ? { ok: true } : { ok: false, reason: result.text }
             },
             hooks: telegramApprovalDecisionBarrierHooks(effectBarrier),
             execute: async (name, args) => {
-              if (name === "unraid_restart_container" && !restartApproval) return { kind: "rejected_before_handler", text: "restart approval was not revalidated" }
+              if (isOwnerBound(existing) && !approvedFor) return { kind: "rejected_before_handler", text: "the owner's approval was not revalidated" }
               const current = await currentOptions(existing, "decision")
               if (!current || !definition) return { kind: "rejected_before_handler", text: "current approved tool authority is unavailable" }
-              const approvedToolContext = invocationContext(current, definition, restartApproval)
+              const approvedToolContext = invocationContext(current, definition, approvedFor)
               const { verifyApproved } = definition
               const execute = () => executeApprovedTelegramTool(
                 name,
