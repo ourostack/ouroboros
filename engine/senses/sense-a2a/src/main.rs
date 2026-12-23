@@ -402,6 +402,10 @@ fn change_key(home: &Path, id: &str, bundle: &Path) -> Result<String, String> {
     lines.push(
         "a copy of the old key, such as one in a vault, no longer restores this agent: replace it using --copy-key-to".into(),
     );
+    // What a buddy sealed to the old key opens with nothing now.
+    lines.push(format!(
+        "if a buddy agent keeps vault copies with this one, seal them again: ouro vault escrow --agent <buddy>, then ouro vault escrow --agent {id}"
+    ));
     Ok(lines.join("\nsense-a2a: "))
 }
 
@@ -669,6 +673,7 @@ mod tests {
         let new = did();
         assert_ne!(new, old);
         assert!(said.contains(&old) && said.contains(&new) && said.contains("ouro-v2 restart"));
+        assert!(said.contains("ouro vault escrow --agent slugger"), "{said}");
         assert_eq!(published_own_did(&state).as_deref(), Some(new.as_str()));
         let kept = own_handoffs(&bundle).unwrap();
         assert_eq!((&kept[0].old_did, &kept[0].new_did), (&old, &new));
