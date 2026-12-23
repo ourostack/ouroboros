@@ -2,7 +2,7 @@ import type OpenAI from "openai";
 import { isDeepStrictEqual } from "node:util";
 import { toolCandidates } from "./tool-candidates";
 import { FIND_TOOLS_NAME } from "./tool-catalog";
-import { baseToolDefinitions, editFileReadTracker, routineActionDenied, routineActionRequester, withCode } from "./tools-base";
+import { baseToolDefinitions, editFileReadTracker, routineActionDenied, withCode } from "./tools-base";
 import type { ToolApprovalPolicy, ToolContext, ToolDefinition, ToolExecutionOutcome, ToolSelection } from "./tools-base";
 import { teamsToolDefinitions } from "./tools-teams";
 import { CHAT_ACTION_TOOL_CHANNELS, chatToolDefinitions } from "./tools-chat";
@@ -30,8 +30,6 @@ import { mailToolDefinitions, mailToolsEnabled } from "./tools-mail";
 import { mailboxToolDefinitions, mailboxToolRefusal } from "../heart/letters/doors-tools";
 import { appSessionsToolDefinitions, appSessionsToolsEnabled } from "./tools-app-sessions";
 import type { ToolHighRiskMutationKind, ToolRiskProfile } from "./tools-base";
-import { inspectRoutineActionGrant } from "../heart/steward-policy";
-import { authorizeRoutineActionRequester } from "./relationship-authorization";
 import { ApprovalExecutionFailedError } from "../heart/tool-approval";
 import { localAudioToolGate, voiceLocalAudioToolDefinition } from "./tools-voice-local";
 import { CLI_COMMANDS } from "../heart/daemon/cli-manifest";
@@ -267,29 +265,14 @@ export function approvalPolicyForToolName(name: string, args: Record<string, unk
   return resolveToolDefinition(name, selection)?.approvalPolicy?.(args) ?? { kind: "not_required" }
 }
 
-async function routineActionInvocation(args: Record<string, unknown>, ctx?: ToolContext): Promise<NonNullable<ToolContext["routineActionSelection"]> | null> {
-  const agentRoot = ctx?.agentRoot
-  const relationship = ctx?.relationshipAuthorization
-  const sanctuary = ctx?.sanctuary
-  const target = typeof args?.container === "string" ? args.container : ""
-  const authorization = await authorizeRoutineActionRequester(ctx, args)
-  if (!authorization.allowed) return { kind: "denied", reason: authorization.reason }
-  const currentRequester = routineActionRequester(ctx, authorization.requester.kind === "owner_event" ? { friendId: authorization.requester.friendId, target: authorization.requester.target } : undefined)
-  if (!ctx || !agentRoot || ctx.agentRoot !== agentRoot || ctx.relationshipAuthorization !== relationship || ctx.sanctuary !== sanctuary
-    || args.container !== target || Object.keys(args).length !== 1 || !isDeepStrictEqual(currentRequester, authorization.requester)) return { kind: "denied", reason: "routine request binding changed after authorization" }
-  const key = `unraid.restart:${target}`
-  const decision = inspectRoutineActionGrant(agentRoot, { key, action: "unraid.container.restart", target, requester: authorization.requester, authorizationVersion: authorization.profileVersion })
-  if (!decision.allowed) return decision.approvalFallback ? null : { kind: "denied", reason: decision.reason }
-  return Object.freeze({ kind: "standing", agentRoot, key, target, expectedPolicyVersion: decision.policyVersion, expectedDesiredStateVersion: decision.desiredStateVersion, expectedGrantVersion: decision.grantVersion, requester: structuredClone(decision.requester), authorizationVersion: decision.authorizationVersion })
-}
-
 export async function classifyApprovalForInvocation(name: string, args: Record<string, unknown>, ctx?: ToolContext): Promise<{
   policy: ToolApprovalPolicy
   routineActionSelection?: NonNullable<ToolContext["routineActionSelection"]>
 }> {
-  const fallback = approvalPolicyForToolName(name, args, ctx?.toolSelection)
-  if (name !== "unraid_restart_container" || fallback.kind !== "required") return { policy: fallback }
-  const routineActionSelection = await routineActionInvocation(args, ctx)
+  const definition = resolveToolDefinition(name, ctx?.toolSelection)
+  const fallback: ToolApprovalPolicy = definition?.approvalPolicy?.(args) ?? { kind: "not_required" }
+  if (!definition?.standingGrant || fallback.kind !== "required") return { policy: fallback }
+  const routineActionSelection = await definition.standingGrant(args, ctx)
   return routineActionSelection ? { policy: { kind: "not_required" }, routineActionSelection } : { policy: fallback }
 }
 
@@ -455,7 +438,7 @@ export async function preflightToolCall(name: string, args: Record<string, strin
     if (def?.authorize) await def.authorize(ctx, args)
 
     assertRelationshipToolOwner(ctx)
-    if (name === "unraid_restart_container" && ctx?.routineActionSelection?.kind === "denied") {
+    if (def?.standingGrant && ctx?.routineActionSelection?.kind === "denied") {
       return { kind: "rejected_before_handler", text: routineActionDenied(ctx.routineActionSelection.reason) }
     }
     const relationship = ctx?.relationshipAuthorization
