@@ -193,6 +193,12 @@ pub(crate) fn report(daemon: &Daemon, agent: &str, live: Option<&Value>, probe: 
     if data["build"]["ok"] == json!(false) {
         data["ok"] = json!(false);
     }
+    if let Some(status) = &status {
+        data["macos"] = json!({"full_disk_access": status["full_disk_access"], "version": status["engine"]["version"]});
+        if macos_line(&data["macos"]).is_some_and(|line| !line.ok) {
+            data["ok"] = json!(false);
+        }
+    }
     data
 }
 
@@ -955,6 +961,31 @@ fn teams_bot_line(copies: &Value) -> Option<Line> {
 
 /// The `desk` line: whether the agent has Desk's skills, and whether its running daemon serves its
 /// desks. Red only when a daemon runs without them; one that isn't up fetches Desk as it starts.
+fn macos_line(macos: &Value) -> Option<Line> {
+    let red = |says: &str, actor: &str, fix: &str| Line {
+        area: "macos".into(),
+        ok: false,
+        says: says.into(),
+        fix: Some(fix.into()),
+        actor: Some(actor.into()),
+        ..Line::default()
+    };
+    match macos["full_disk_access"].as_str()? {
+        "granted" => Some(Line::green("macos", "Full Disk Access is on for ouro-v2")),
+        // macOS ties the grant to the release signature, which a build made on this Mac lacks.
+        _ if !text(&macos["version"]).starts_with("v2-") => Some(red(
+            "ouro-v2 lost Full Disk Access: this build was made on a Mac, so it lacks the signature macOS gave the access to",
+            "agent-runnable",
+            "install the newest release with `ouro-v2 update --version <v2-tag>`; if this line stays red after that, it says what the person at this Mac does",
+        )),
+        _ => Some(red(
+            "ouro-v2 lost Full Disk Access, so it can't read Messages, Mail or Safari data on this Mac",
+            "human-required",
+            "the person at this Mac opens System Settings > Privacy & Security > Full Disk Access, removes ouro-v2 with - and adds it again with + (Cmd-Shift-G takes the path, usually ~/.local/bin/ouro-v2); then run `ouro-v2 restart`. If they turned it off on purpose, delete state/full-disk-access in the bundle",
+        )),
+    }
+}
+
 fn desk_line(desk: &Value) -> Option<Line> {
     desk.as_object()?;
     if desk["off"] == json!(true) {
@@ -1222,6 +1253,7 @@ pub(crate) fn lines(data: &Value) -> Vec<Line> {
     }
 
     out.extend(desk_line(&data["desk"]));
+    out.extend(macos_line(&data["macos"]));
     out.extend(mcp_lines(&data["mcp"]));
     let custody = |d: &Value| text(&d["code"]).starts_with("custody_");
     out.extend(
@@ -1627,6 +1659,27 @@ mod tests {
         let mut d = data();
         d["mcp"] = json!({"servers": [{"name": "gh", "status": "failed", "error": "x"}]});
         assert!(super::lines(&d).iter().any(|l| l.area == "mcp" && !l.ok));
+    }
+
+    #[test]
+    fn a_lost_full_disk_access_is_red_and_says_who_brings_it_back() {
+        let line = |access: Value, version: &str| {
+            let data = json!({"macos": {"full_disk_access": access, "version": version}});
+            let line = lines(&data).into_iter().find(|l| l.area == "macos")?;
+            Some((
+                line.ok,
+                line.actor.unwrap_or_default(),
+                line.fix.unwrap_or_default(),
+            ))
+        };
+        assert_eq!(line(Value::Null, "v2-alpha.70"), None, "never had it");
+        assert!(line(json!("granted"), "v2-alpha.70").unwrap().0);
+        let (ok, actor, fix) = line(json!("lost"), "v2-alpha.70").unwrap();
+        assert_eq!((ok, actor.as_str()), (false, "human-required"));
+        assert!(fix.contains("Full Disk Access"), "{fix}");
+        let (ok, actor, fix) = line(json!("lost"), "0.1.0").unwrap();
+        assert_eq!((ok, actor.as_str()), (false, "agent-runnable"));
+        assert!(fix.contains("ouro-v2 update --version"), "{fix}");
     }
 
     #[test]

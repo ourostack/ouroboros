@@ -97,6 +97,23 @@ pub fn current() -> Value {
     info
 }
 
+/// Whether macOS lets this daemon, and so the shell it runs, read what Full Disk Access guards.
+/// `lost` when it once could and no longer can; `None` when it never could. macOS asks nobody
+/// about this permission, so trying it is silent.
+pub(crate) fn full_disk_access(home: &Path, bundle: &Path) -> Option<&'static str> {
+    let had = bundle.join("state/full-disk-access");
+    match File::open(home.join("Library/Messages/chat.db")) {
+        Ok(_) => {
+            if !had.exists() {
+                let _ = std::fs::write(&had, "");
+            }
+            Some("granted")
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied && had.exists() => Some("lost"),
+        Err(_) => None,
+    }
+}
+
 pub(crate) struct Installation {
     path: PathBuf,
     #[cfg(unix)]
@@ -236,6 +253,28 @@ impl Installation {
 mod tests {
     use super::*;
     use std::fs;
+
+    #[cfg(unix)]
+    #[test]
+    fn full_disk_access_is_lost_only_after_this_daemon_had_it() {
+        use std::os::unix::fs::PermissionsExt;
+        let (home, bundle) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        fs::create_dir(bundle.path().join("state")).unwrap();
+        let access = || full_disk_access(home.path(), bundle.path());
+        assert_eq!(access(), None, "no Messages here");
+        let db = home.path().join("Library/Messages/chat.db");
+        fs::create_dir_all(db.parent().unwrap()).unwrap();
+        fs::write(&db, "").unwrap();
+        let allow = |mode| fs::set_permissions(&db, fs::Permissions::from_mode(mode)).unwrap();
+        allow(0o000);
+        assert_eq!(access(), None, "never granted");
+        allow(0o600);
+        assert_eq!(access(), Some("granted"));
+        allow(0o000);
+        assert_eq!(access(), Some("lost"));
+        allow(0o600);
+        assert_eq!(access(), Some("granted"), "granted again");
+    }
 
     #[test]
     fn equal_size_and_timestamp_do_not_hide_a_replacement_or_missing_file() {

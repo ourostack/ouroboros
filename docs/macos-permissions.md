@@ -8,7 +8,16 @@ macOS asks before a program reaches some of the owner's data. Grant the permissi
 | Screen Recording, Accessibility | `ouro-find-my` (installed by `engine/senses/sense-imessage/find-my/install.sh`) | Reads people's locations from the Find My app's window. | The iMessage sense can't say where someone is. |
 | Login items (Background Items Added) | `ouro-v2` and each `sense-*` | Each runs as a LaunchAgent so the agent comes back after a restart or log-in. | The daemon and senses stop at log-out and don't start again on their own. |
 
-`ouro-v2` needs no Full Disk Access: the iMessage sense talks to the BlueBubbles server over loopback and never opens the Messages database.
+`ouro-v2` needs no Full Disk Access of its own: the iMessage sense talks to the BlueBubbles server over loopback, and `read_chat` reads Messages through `imsg`. Grant it only if the owner's shell commands should read such data themselves, for example `sqlite3 -readonly ~/Library/Messages/chat.db`.
+
+## Updates keep the permissions
+
+macOS remembers a grant by who signed the program and the identifier it was signed with. Every release after v2-alpha.68 signs `ouro-v2` as `bot.ouro.ouro-v2` and each sense as `bot.ouro.sense-<name>`, with Ouro's Developer ID (team 743GT2AJ24), so a grant given to one release holds for the next.
+
+- **Coming from v2-alpha.68 or older:** those builds were unsigned, so grant once more after the first signed release. Remove the old `ouro-v2` entry before you add the new one.
+- **A build made on the Mac** (`ouro-v2 update --from-main`) isn't signed and gets none of the release's grants. They are back once a release is installed again.
+
+`ouro-v2 doctor` has a red `macos` line when the daemon had Full Disk Access and lost it, with the fix.
 
 ## Folders file search stays out of
 

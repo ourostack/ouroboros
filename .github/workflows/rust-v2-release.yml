@@ -2,7 +2,7 @@ name: rust-v2-release
 
 # Cross-platform release packaging for Ouroboros v2 (ouro-v2):
 # - Tag pushes (`v2-*`): builds stripped binaries across macOS (arm64 + x86_64),
-#   Linux (x86_64 + native arm64), and Windows (x86_64), runs the lived-in release gate
+#   Linux (x86_64 + native arm64), and Windows (x86_64), signs the macOS ones, runs the lived-in release gate
 #   (engine/tools/lived-in, strict) on the macOS arm64 and Linux x86_64 binaries before
 #   they are packaged, verifies engine/Dockerfile.v2 on native linux/amd64 and linux/arm64,
 #   emits deterministic archives + SHA256SUMS.txt, attests SLSA build provenance, and
@@ -317,6 +317,36 @@ jobs:
           cargo build --release --locked --target "${{ matrix.target }}" "${BUILD_ARGS[@]}"
           for b in "${BINS[@]}"; do
             ls -lh "target/${{ matrix.target }}/release/${b}${{ matrix.ext }}"
+          done
+
+      # macOS ties a privacy grant, such as Full Disk Access, to who signed a program and the
+      # identifier it was signed with. An ad-hoc build is only its own hash, so each update lost its
+      # grants. 743GT2AJ24 is the team Ouro MD ships with; a renewed certificate keeps the grants,
+      # another team or identifier loses them on every Mac.
+      - name: Sign with the Developer ID
+        if: endsWith(matrix.target, '-apple-darwin')
+        working-directory: engine/target/${{ matrix.target }}/release
+        env:
+          CERTIFICATE: ${{ secrets.APPLE_DEVELOPER_ID_CERTIFICATE_BASE64 }}
+          PASSWORD: ${{ secrets.APPLE_DEVELOPER_ID_CERTIFICATE_PASSWORD }}
+        run: |
+          KEYCHAIN="$RUNNER_TEMP/signing.keychain-db"
+          P12="$RUNNER_TEMP/signing.p12"
+          trap 'rm -f "$P12"; security delete-keychain "$KEYCHAIN"' EXIT
+          LOCK="$(uuidgen)"
+          security create-keychain -p "$LOCK" "$KEYCHAIN"
+          security unlock-keychain -p "$LOCK" "$KEYCHAIN"
+          base64 --decode <<< "$CERTIFICATE" > "$P12"
+          security import "$P12" -k "$KEYCHAIN" -P "$PASSWORD" -T /usr/bin/codesign
+          security set-key-partition-list -S apple-tool:,apple: -s -k "$LOCK" "$KEYCHAIN" > /dev/null
+          security list-keychains -d user -s "$KEYCHAIN" $(security list-keychains -d user | tr -d '"')
+          read -ra BINS < "$GITHUB_WORKSPACE/engine/crates/ouro-core/release-binaries.txt"
+          for b in "${BINS[@]}"; do
+            codesign --force --timestamp --identifier "bot.ouro.$b" \
+              --sign "Developer ID Application: Ari Mendelow (743GT2AJ24)" "$b"
+            codesign --verify --strict "$b"
+            codesign -d -r- "$b" 2>/dev/null | tee "$RUNNER_TEMP/requirement.txt"
+            grep -qxF "designated => identifier \"bot.ouro.$b\" and anchor apple generic and certificate 1[field.1.2.840.113635.100.6.2.6] /* exists */ and certificate leaf[field.1.2.840.113635.100.6.1.13] /* exists */ and certificate leaf[subject.OU] = \"743GT2AJ24\"" "$RUNNER_TEMP/requirement.txt"
           done
 
       - name: Smoke-verify binaries

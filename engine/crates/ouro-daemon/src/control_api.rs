@@ -225,6 +225,11 @@ struct ServerState {
 }
 
 impl ServerState {
+    fn full_disk_access(&self) -> Option<&'static str> {
+        let home = ouro_mind::bundle::user_home_dir()?;
+        crate::installation::full_disk_access(&home, self.daemon.bundle().root())
+    }
+
     fn request_shutdown(&self) {
         self.stop.store(true, Ordering::SeqCst);
         if let Some(sched) = self
@@ -317,6 +322,9 @@ impl ControlServer {
             scheduler: Mutex::new(None),
             turns: ApiTurns::default(),
         });
+
+        // Notes a grant, so a build that loses it can tell.
+        state.full_disk_access();
 
         if config.write_descriptor {
             let desc = DaemonDescriptor {
@@ -899,6 +907,7 @@ fn dispatch_http(state: &Arc<ServerState>, req: &HttpReq, client: &TcpStream) ->
                 if let Some(installation) = &state.installation {
                     installation.add_status(&mut data);
                 }
+                data["full_disk_access"] = json!(state.full_disk_access());
                 if let Some(obj) = data.as_object_mut() {
                     if let Some(sock) = &state.sense_socket {
                         obj.insert("sense_socket".into(), json!(sock));
