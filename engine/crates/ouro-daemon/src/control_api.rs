@@ -3325,7 +3325,7 @@ mod tests {
     fn detached_turn_process() {
         step("creating the detached turn fixture");
         let dir = tempfile::tempdir_in(std::env::current_dir().unwrap()).unwrap();
-        let (_model, clock, daemon, server, client) = stalled(dir.path());
+        let (model, clock, daemon, server, client) = stalled(dir.path());
 
         // With its client waiting it is left alone. The first look finds its two steps, so the
         // count starts there.
@@ -3393,6 +3393,9 @@ mod tests {
             "{}",
             told[0].prompt
         );
+        // The scheduler may already be running the task that tells the agent, on this same model,
+        // and shutting down waits for it.
+        model.go.store(true, Ordering::SeqCst);
         step("shutting down the Control API");
         drop(server);
         step("dropping the daemon");
@@ -3472,7 +3475,7 @@ mod tests {
     #[test]
     fn a_turn_still_waiting_for_its_session_is_stopped_on_its_own() {
         let dir = tempfile::tempdir().unwrap();
-        let (_model, _clock, daemon, server, _client) = stalled(dir.path());
+        let (model, _clock, daemon, server, _client) = stalled(dir.path());
         let lock = daemon.session_lock("queue");
         let held = super::lock(&lock);
         let api = server.client();
@@ -3495,6 +3498,8 @@ mod tests {
             told.contains("`cli:queue:"),
             "it names the journal entry: {told}"
         );
+        // As above: shutting down waits for the task that tells the agent.
+        model.go.store(true, Ordering::SeqCst);
     }
 
     #[test]
