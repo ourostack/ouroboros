@@ -30,7 +30,7 @@ import { TelegramApiError, type TelegramBotApi, type TelegramUpdate } from "../.
 import { createTelegramApprovalEffectPort, createTelegramAuthorizedEffectExecutor, FileTelegramEffectJournal, recordTelegramEffectsInSession, type TelegramApprovalEffectPort } from "../../senses/telegram-effect-adapter"
 import { getSenseSessionPath } from "../../senses/shared-turn"
 import { readSanctuaryAcceptanceApproval } from "../../heart/daemon/sanctuary-acceptance-marker"
-import { useButlerProduct } from "../test-helpers/butler-product"
+import { loadButlerProductNow, useButlerProduct } from "../test-helpers/butler-product"
 import type { ToolContext } from "../../repertoire/tools-base"
 import { a003RetainedHistoryEnvelope } from "../fixtures/a003-session"
 import { createPhaseTimer } from "../test-helpers/phase-timer"
@@ -301,7 +301,9 @@ function approvalEffects(agentRoot: string, api: TelegramBotApi, owner: Awaited<
 }
 
 beforeAll(async () => {
-  await ensureOwnerTemplate()
+  // The owner composition asks the product for the owner's profile, and the per-test product isn't loaded yet.
+  const unload = await loadButlerProductNow()
+  try { await ensureOwnerTemplate() } finally { unload() }
 })
 
 afterAll(() => {

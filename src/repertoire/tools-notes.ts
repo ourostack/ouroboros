@@ -1,3 +1,4 @@
+import { isRelationshipProfile } from "../heart/product/active"
 import { spawnSync } from "child_process";
 import * as path from "path";
 import { listSkills, loadSkill } from "./skills";
@@ -459,7 +460,7 @@ export const notesToolDefinitions: ToolDefinition[] = [
       if (a.type !== "name" && isOwnPersonaNote(a.key, a.content)) return withCode(OWN_PERSONA_NOTE_REFUSAL, "persona-note");
 
       const actor = ctx.relationshipAuthorization?.actor;
-      const hasRelationshipProfile = ctx.context.friend?.capabilityProfileId !== undefined;
+      const hasRelationshipProfile = isRelationshipProfile(ctx.context.friend?.capabilityProfileId);
       const preferenceSource = a.source as RelationshipPolicyProvenance | undefined;
       const isReachChannel = a.type === "tool_preference" && a.key === "reachChannel";
       if ((hasRelationshipProfile || isReachChannel) && a.type === "tool_preference" && !["stated", "observed", "default"].includes(String(preferenceSource))) {
