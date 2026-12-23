@@ -91,6 +91,7 @@ pub fn wait_for(what: &str, cond: impl Fn() -> bool) {
 
 pub fn friend(id: &str, trust: Trust, transport: &str, ext: &str) -> FriendRecord {
     FriendRecord {
+        admission_state: None,
         kind: Some("human".into()),
         id: id.into(),
         name: id.into(),

@@ -204,6 +204,8 @@ pub struct ActiveCallState {
     speech_turn: Arc<Mutex<()>>,
     /// Whether the actuator is currently refusing this call's caller audio.
     caller_audio_failing: bool,
+    /// The agent placed this call.
+    placed: bool,
 }
 
 /// How the prompt asking the caller to repeat themselves fared.
@@ -323,7 +325,15 @@ impl VoiceHandler {
     /// Sends a caller's words (or the call's connection) to the host as an inbound turn. A
     /// refusal is logged, never dropped: a call the mind never hears is a broken call.
     pub fn deliver(&self, client: &SenseClient, params: &InboundParams) {
-        if let Err(error) = client.send_inbound(params) {
+        let mut params = params.clone();
+        // Whoever the agent called is no stranger on that call.
+        if lock(&self.calls)
+            .get(&params.conversation_id)
+            .is_some_and(|c| c.placed)
+        {
+            params.transport_meta["admitted"] = json!(true);
+        }
+        if let Err(error) = client.send_inbound(&params) {
             self.telemetry.emit(
                 TelemetryEvent::new("sense_voice", "inbound_refused", Level::Error, now_ms())
                     .attr("call_id", params.conversation_id.as_str())
@@ -371,8 +381,16 @@ impl VoiceHandler {
             audio_turn: Arc::new(Mutex::new(())),
             speech_turn: Arc::new(Mutex::new(())),
             caller_audio_failing: false,
+            placed: false,
         };
         lock(&self.calls).insert(call_id.into(), state);
+    }
+
+    /// Marks a call as one the agent placed.
+    pub fn mark_placed(&self, call_id: &str) {
+        if let Some(call) = lock(&self.calls).get_mut(call_id) {
+            call.placed = true;
+        }
     }
 
     pub fn caller_external_id(&self, call_id: &str) -> Option<String> {

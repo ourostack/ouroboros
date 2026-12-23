@@ -210,6 +210,11 @@ impl World {
         std::fs::write(root.join("agent.json"), agent.to_string()).unwrap();
         std::fs::write(root.join(".gitignore"), "state/\n").unwrap();
         std::fs::write(root.join("psyche/SOUL.md"), "Kind.").unwrap();
+        std::fs::create_dir_all(root.join("friends")).unwrap();
+        let ids = [("imessage", "+15550199"), ("aad", "aad-ari")]
+            .map(|(provider, id)| json!({"provider": provider, "externalId": id}));
+        let asker = json!({"id": "asker", "name": "Asker", "trustLevel": "acquaintance", "externalIds": ids});
+        std::fs::write(root.join("friends/asker.json"), asker.to_string()).unwrap();
         std::fs::write(
             root.join("habits/pulse.md"),
             "---\ntitle: Pulse\ninterval: 1h\nstatus: active\n---\nTake the pulse.\n",

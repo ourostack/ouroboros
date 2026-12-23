@@ -614,6 +614,8 @@ fn process_item(
                 transport_meta: json!({
                     "adapter": adapter_name,
                     "placement": "imbox",
+                    // The Screener let this sender in.
+                    "admitted": true,
                     "message_id": item.message_id,
                     "subject": envelope.subject,
                     "untrusted_external_evidence": true,

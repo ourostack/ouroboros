@@ -126,9 +126,17 @@ pub struct FriendRecord {
     /// `human` or `agent`, as the bundle's record says; absent on older records.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kind: Option<String>,
+    /// `unverified`, `active` or `revoked`; absent on older records.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub admission_state: Option<String>,
 }
 
 impl FriendRecord {
+    /// Whether this person was let in once and then shut out.
+    pub fn revoked(&self) -> bool {
+        self.admission_state.as_deref() == Some("revoked")
+    }
+
     /// Whether this record can be the owner: a Family human with an id on this machine's own
     /// account (provider `local`).
     fn could_own(&self) -> bool {

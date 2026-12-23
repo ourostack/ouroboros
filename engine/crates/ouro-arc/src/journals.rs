@@ -1109,6 +1109,13 @@ impl ArcStore {
         self.record_local("rest", &format!("rest:{inbound}"), choice, now_ms)
     }
 
+    /// A stranger's message no turn answered, in the timeline as a rest under `stranger:<inbound>`.
+    /// It answers nothing the chat still owes.
+    pub fn hold_stranger(&self, inbound: &str, note: &Value, now_ms: u64) -> Result<()> {
+        self.mark_unanswered(inbound, now_ms)?;
+        self.record_local("rest", &format!("stranger:{inbound}"), note, now_ms)
+    }
+
     /// Guidance one of the agent's sessions left for another, listed in the other's timeline
     /// under `id`. Its words travel by the session's history, not from here.
     pub fn record_steer(&self, id: &str, session: &str, text: &str, now_ms: u64) -> Result<()> {

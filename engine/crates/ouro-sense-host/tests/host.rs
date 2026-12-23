@@ -88,12 +88,12 @@ fn trust_ceiling_limits_control_and_unbound_transport_is_refused() {
     assert_eq!(rec.texts()[0], "Acquaintance");
     assert!(!rig.host.notices().is_paused().unwrap());
 
-    // A stranger is a stranger even on a trusting transport.
-    client
-        .send_inbound(&inbound("chat-dm", "c9", "nobody", "p2", "hi"))
-        .unwrap();
-    wait_for("stranger reply", || rec.texts().len() == 2);
-    assert_eq!(rec.texts()[1], "Stranger");
+    // A sender the sense says was already let in is an acquaintance, on a trusting transport too.
+    let mut admitted = inbound("chat-dm", "c9", "nobody", "p2", "hi");
+    admitted.transport_meta = json!({"admitted": true});
+    client.send_inbound(&admitted).unwrap();
+    wait_for("admitted reply", || rec.texts().len() == 2);
+    assert_eq!(rec.texts()[1], "Acquaintance");
 
     // The voice sense's transport is not this plugin's to speak for.
     let err = client
@@ -101,6 +101,78 @@ fn trust_ceiling_limits_control_and_unbound_transport_is_refused() {
         .unwrap_err();
     assert!(matches!(err, ClientError::Rejected(e) if e.code == code::FORBIDDEN));
     assert_eq!(seen.load(Ordering::SeqCst), 2);
+    client.shutdown();
+}
+
+/// What was recorded about the stranger's message `key`: where it arrived and what was noted.
+fn held(rig: &Rig, key: &str) -> Option<serde_json::Value> {
+    let row = rig.store.get_side_effect(&format!("stranger:{key}"));
+    row.unwrap().and_then(|r| r.receipt)
+}
+
+#[test]
+fn a_strangers_message_starts_no_turn_however_it_arrives() {
+    let turns = Arc::new(Mutex::new(Vec::new()));
+    let seen = turns.clone();
+    let rig = rig_with(
+        FnRunner::new(move |req, _| {
+            seen.lock().unwrap().push(req.text.clone());
+            TurnReply::Text("hello".into())
+        }),
+        |_| {},
+    );
+    // One was journaled before a restart, so recovery replays it.
+    let left_over = inbound("chat-dm", "c9", "nobody", "s0", "anyone there?");
+    let mut keys = vec![journal_turn(&rig, "chat", &left_over)];
+
+    let (client, rec) = connected(&rig, text_caps());
+    // A question, a control phrase, an approval answer, and one in a group with Alice in it.
+    for (key, conv, text) in [
+        ("s1", "c9", "hi, who is this?"),
+        ("s2", "c9", "/pause"),
+        ("s3", "c9", "1"),
+        ("s4", "c1", "hi all"),
+    ] {
+        let p = inbound("chat-dm", conv, "nobody", key, text);
+        client.send_inbound(&p).unwrap();
+        keys.push(format!("chat:chat-dm:{key}"));
+    }
+    wait_for("every message settled", || {
+        let done = Some(TurnStatus::Completed);
+        keys.iter().all(|k| turn_status(&rig, k) == done)
+    });
+    assert!(rig.host.wait_idle(T));
+    assert!(turns.lock().unwrap().is_empty(), "{:?}", turns.lock());
+    assert!(rec.texts().is_empty() && rec.typing.lock().unwrap().is_empty());
+    assert!(!rig.host.notices().is_paused().unwrap());
+    for key in &keys {
+        let note = held(&rig, key).unwrap_or_else(|| panic!("{key} left no note"));
+        assert!(note["reason"].as_str().unwrap().contains("nobody, wrote"));
+    }
+    assert_eq!(held(&rig, &keys[4]).unwrap()["session"], "chat-dm:c1");
+
+    // Alice, in the same chat, is answered as ever.
+    client.send_inbound(&dm("a1", "morning")).unwrap();
+    wait_for("alice's reply", || rec.texts() == ["hello"]);
+    assert_eq!(held(&rig, "chat:chat-dm:a1"), None);
+    client.shutdown();
+}
+
+#[test]
+fn a_call_from_a_stranger_is_hung_up() {
+    let rig = rig_with(echo_runner(), |_| {});
+    let caps = Capabilities {
+        actions: vec![ActionName::VoiceEndCall.as_str().into()],
+        ..text_caps()
+    };
+    let (client, rec) = connect(&rig.host, "voice", "tok-voice", caps);
+    assert!(client.wait_connected(T));
+    let ring = inbound("phone", "CA1", "+15550142", "ring", "[call connected]");
+    client.send_inbound(&ring).unwrap();
+    wait_for("the hang-up", || rec.executed.lock().unwrap().len() == 1);
+    assert!(rig.host.wait_idle(T));
+    assert!(rec.texts().is_empty());
+    assert!(held(&rig, "voice:phone:ring").is_some());
     client.shutdown();
 }
 
@@ -449,9 +521,9 @@ fn low_trust_cannot_approve() {
     client.send_inbound(&dm("l1", "deploy")).unwrap();
     wait_for("card", || rec.texts().len() == 1);
     assert!(rig.host.wait_idle(T));
-    // Same conversation, but the answer comes through the acquaintance-capped transport id.
+    // Same conversation, but the answer comes from someone who is only an acquaintance.
     let mut p = inbound("chat-dm", "c1", "nobody", "l2", "1");
-    p.sender_external_id = "nobody".into();
+    p.transport_meta = json!({"admitted": true});
     client.send_inbound(&p).unwrap();
     wait_for("refusal", || rec.texts().len() == 2);
     assert!(rec.texts()[1].contains("higher trust"));

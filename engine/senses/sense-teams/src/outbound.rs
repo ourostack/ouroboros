@@ -9,8 +9,8 @@ use ouro_chat_sense::stream::{StreamSession, StreamThrottle};
 use ouro_chat_sense::typing::TypingKeepalive;
 use ouro_sense_sdk::telemetry::{Level, TelemetrySink};
 use ouro_sense_sdk::{
-    AttachmentRef, ComposedUi, DeliveryReceipt, OutboundKind, OutboundParams, RpcError,
-    SenseHandler, TypingParams, TypingState, code, now_ms,
+    ActionName, ActionRequest, ActionResult, AttachmentRef, ComposedUi, DeliveryReceipt,
+    OutboundKind, OutboundParams, RpcError, SenseHandler, TypingParams, TypingState, code, now_ms,
 };
 use serde_json::{Value, json};
 use std::collections::HashMap;
@@ -114,6 +114,7 @@ pub struct TeamsHandler {
     receipts: Mutex<Bounded<Delivery>>,
     streams: Mutex<HashMap<String, Arc<Mutex<Stream>>>>,
     typing: Mutex<HashMap<String, Typing>>,
+    allowed_tenants: Vec<String>,
 }
 
 impl TeamsHandler {
@@ -133,7 +134,49 @@ impl TeamsHandler {
             receipts: Mutex::new(Bounded::new(4096)),
             streams: Mutex::new(HashMap::new()),
             typing: Mutex::new(HashMap::new()),
+            allowed_tenants: vec![],
         }
+    }
+
+    /// The tenants whose people the agent works with; with none, Teams is an open channel.
+    pub fn with_allowed_tenants(mut self, tenants: Vec<String>) -> Self {
+        self.allowed_tenants = tenants;
+        self
+    }
+
+    /// Whether the sender of an inbound belongs to an allowed tenant. A one-on-one chat is its
+    /// tenant's own. A group chat or channel can hold people from anywhere, so there Teams is
+    /// asked for the sender's own tenant; guests and anonymous people are outsiders whatever
+    /// tenant they are shown under.
+    fn knows(&self, args: &Value) -> Result<bool, RpcError> {
+        let allowed = |tenant: &Value| {
+            tenant.as_str().is_some_and(|t| {
+                self.allowed_tenants
+                    .iter()
+                    .any(|a| a.eq_ignore_ascii_case(t))
+            })
+        };
+        let meta = &args["transport_meta"];
+        if !allowed(&meta["tenant_id"]) {
+            return Ok(false);
+        }
+        if meta["conversation_type"] == "personal" {
+            return Ok(true);
+        }
+        let conv_id = args["conversation_id"].as_str().unwrap_or_default();
+        let (Some(conv), Some(id)) = (
+            self.hub.conversation(conv_id),
+            meta["member_id"].as_str().filter(|id| !id.is_empty()),
+        ) else {
+            return Ok(false);
+        };
+        let member = self.api.member(conv_id, &conv, id)?;
+        let outsider = member["userRole"].as_str().is_some_and(|role| {
+            ["guest", "anonymous"]
+                .iter()
+                .any(|r| r.eq_ignore_ascii_case(role))
+        });
+        Ok(allowed(&member["tenantId"]) && !outsider)
     }
 
     pub fn send_health(&self) -> Arc<SendHealth> {
@@ -621,6 +664,25 @@ fn human_size(bytes: u64) -> String {
 }
 
 impl SenseHandler for TeamsHandler {
+    fn execute_action(&self, req: &ActionRequest) -> ActionResult {
+        if req.action != ActionName::PersonVouch {
+            let e = RpcError::new(code::UNSUPPORTED, "action not supported by sense-teams");
+            return ActionResult::error(&req.request_id, e);
+        }
+        match self.knows(&req.args) {
+            Ok(known) => ActionResult::ok(&req.request_id, json!({"known": known})),
+            Err(e) => {
+                emit(
+                    self.telemetry.as_ref(),
+                    "member_lookup_failed",
+                    Level::Warn,
+                    &[("error", e.message.clone().into())],
+                );
+                ActionResult::error(&req.request_id, e)
+            }
+        }
+    }
+
     fn probe(&self) -> Result<String, RpcError> {
         self.api
             .refresh_credential()

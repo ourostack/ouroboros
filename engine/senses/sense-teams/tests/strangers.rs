@@ -1,0 +1,215 @@
+//! Who gets a turn on Teams, with the real sense, the real Ouroboros host and a fake Bot
+//! Framework: someone from an allowed tenant does, even with no friend record; an outsider in
+//! a chat that tenant hosts, or anyone when no tenant is named, never reaches the runner.
+
+use crate::common::*;
+use ouro_arc::{ArcStore, TurnStatus};
+use ouro_core::exec::{CancelToken, SystemClock, Trust};
+use ouro_core::telemetry::NullSink;
+use ouro_sense_host::config::{HostConfig, SenseBinding, TransportBinding};
+use ouro_sense_host::friends::{ExternalId, FriendRecord, StaticFriends};
+use ouro_sense_host::host::{Host, HostParts};
+use ouro_sense_host::media::MediaPolicy;
+use ouro_sense_host::runner::{ApprovalDecision, TurnReply, TurnRequest, TurnRunner};
+use ouro_sense_sdk::transport::{Connection, duplex};
+use sense_teams::jwt::StaticKeySet;
+use sense_teams::{StaticToken, TeamsConfig, TeamsSense};
+use serde_json::{Value, json};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+const T: Duration = Duration::from_secs(20);
+const MEMBER: &str = "/v3/conversations/19%3Aconv-1%40thread.v2/members/29%3Auser-1";
+
+/// Records the trust of every turn the host starts.
+#[derive(Default)]
+struct Turns(Mutex<Vec<Trust>>);
+
+impl TurnRunner for Turns {
+    fn run(&self, req: &TurnRequest, _: &mut dyn FnMut(&str)) -> TurnReply {
+        self.0.lock().unwrap().push(req.sender.effective);
+        TurnReply::Text("hello".into())
+    }
+    fn resume(&self, _: &str, _: &ApprovalDecision, _: &CancelToken) -> TurnReply {
+        TurnReply::Silent
+    }
+}
+
+/// What one message led to: the turns it started, whether it was noted as a stranger's, and
+/// how many times Teams was asked who sent it.
+#[derive(Debug, PartialEq)]
+struct Outcome {
+    turns: Vec<Trust>,
+    noted: bool,
+    lookups: usize,
+}
+
+const BLOCKED: Outcome = Outcome {
+    turns: vec![],
+    noted: true,
+    lookups: 1,
+};
+
+/// Sends one message in a `kind` conversation hosted by `tenant-1`, from `aad-user-1`, whose
+/// record in that conversation is `member` (none: Teams answers 404).
+fn send(allowed: &[&str], kind: &str, member: Option<Value>, known: Option<Trust>) -> Outcome {
+    let dir = tempfile::tempdir().unwrap();
+    let fake = Fake::start();
+    if let Some(member) = member {
+        fake.serve_file(MEMBER, member.to_string().as_bytes());
+    }
+    let mut config = HostConfig::new("testagent", MediaPolicy::new(dir.path()));
+    let teams = TransportBinding {
+        transport: "teams".into(),
+        trust_ceiling: Trust::Family,
+    };
+    config.senses = vec![SenseBinding::new("teams", "secret", vec![teams], true)];
+    let record = |trust_level| FriendRecord {
+        kind: None,
+        admission_state: None,
+        id: "sam".into(),
+        name: "Sam".into(),
+        trust_level,
+        external_ids: vec![ExternalId {
+            provider: "aad".into(),
+            external_id: "aad-user-1".into(),
+            tenant_id: None,
+        }],
+    };
+    let store = ArcStore::open_bundle(dir.path()).unwrap();
+    let turns = Arc::new(Turns::default());
+    let host = Host::new(HostParts {
+        config,
+        store: store.clone(),
+        friends: Arc::new(StaticFriends(known.map(record).into_iter().collect())),
+        runner: turns.clone(),
+        clock: Arc::new(SystemClock),
+        telemetry: Arc::new(NullSink),
+    });
+    let h = host.clone();
+    let connector = move || -> std::io::Result<Connection> {
+        let (plugin_end, host_end) = duplex();
+        let h = h.clone();
+        std::thread::spawn(move || h.serve_connection(host_end));
+        Ok(plugin_end)
+    };
+    let mut cfg = TeamsConfig::new(APP_ID, "127.0.0.1:0", dir.path().join("staging"));
+    cfg.allow_loopback_http = true;
+    cfg.allowed_tenants = allowed.iter().map(|t| (*t).into()).collect();
+    let sense = TeamsSense::start(
+        cfg,
+        "secret",
+        Arc::new(connector),
+        Arc::new(StaticKeySet::new(vec![key().jwk.clone()])),
+        Arc::new(StaticToken("bot-token".into())),
+        Arc::new(ouro_sense_sdk::NullSink),
+    )
+    .unwrap();
+    assert!(sense.client().wait_connected(T));
+
+    let mut act = message(&fake.url, "m1", "hello there");
+    act["conversation"]["conversationType"] = json!(kind);
+    let answered = ureq::post(&format!(
+        "http://{}/api/messages",
+        sense.local_addr().unwrap()
+    ))
+    .set("Authorization", &bearer(&fake.url))
+    .send_string(&act.to_string())
+    .unwrap();
+    assert_eq!(answered.status(), 200);
+
+    let key = "teams:teams:teams:19:conv-1@thread.v2:m1";
+    let end = Instant::now() + T;
+    let settled = || {
+        let turn = store.turn_attempt(key).unwrap();
+        turn.is_some_and(|t| t.status == TurnStatus::Completed)
+    };
+    while !settled() {
+        assert!(Instant::now() < end, "the message was never settled");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(host.wait_idle(T));
+    let requests = fake.requests.lock().unwrap().clone();
+    let noted = store.get_side_effect(&format!("stranger:{key}")).unwrap();
+    let turns = turns.0.lock().unwrap().clone();
+    assert_eq!(
+        requests.iter().any(|r| r.path.ends_with("/activities")),
+        !turns.is_empty(),
+        "only a turn posts to the chat: {requests:?}"
+    );
+    Outcome {
+        turns,
+        noted: noted.is_some(),
+        lookups: requests.iter().filter(|r| r.path == MEMBER).count(),
+    }
+}
+
+fn answered_as(trust: Trust, lookups: usize) -> Outcome {
+    Outcome {
+        turns: vec![trust],
+        noted: false,
+        lookups,
+    }
+}
+
+#[test]
+fn a_one_on_one_chat_in_an_allowed_tenant_needs_no_lookup() {
+    let got = send(&["tenant-1"], "personal", None, None);
+    assert_eq!(got, answered_as(Trust::Acquaintance, 0));
+    // Nor does a record that says stranger, which is left as it is.
+    let got = send(&["tenant-1"], "personal", None, Some(Trust::Stranger));
+    assert_eq!(got, answered_as(Trust::Acquaintance, 0));
+}
+
+#[test]
+fn a_colleague_in_a_group_chat_or_channel_is_an_acquaintance() {
+    let colleague = || Some(json!({"id": "29:user-1", "tenantId": "TENANT-1", "userRole": "user"}));
+    for kind in ["groupChat", "channel"] {
+        let got = send(&["tenant-1"], kind, colleague(), None);
+        assert_eq!(got, answered_as(Trust::Acquaintance, 1), "{kind}");
+    }
+}
+
+#[test]
+fn an_outsider_in_a_group_chat_an_allowed_tenant_hosts_starts_no_turn() {
+    for member in [
+        json!({"id": "29:user-1", "tenantId": "tenant-9", "userRole": "user"}),
+        json!({"id": "29:user-1", "tenantId": "tenant-1", "userRole": "guest"}),
+        json!({"id": "29:user-1", "tenantId": "tenant-1", "userRole": "anonymous"}),
+        json!({"id": "29:user-1"}),
+    ] {
+        let got = send(&["tenant-1"], "groupChat", Some(member.clone()), None);
+        assert_eq!(got, BLOCKED, "{member}");
+    }
+}
+
+#[test]
+fn a_failed_lookup_starts_no_turn() {
+    assert_eq!(send(&["tenant-1"], "groupChat", None, None), BLOCKED);
+}
+
+#[test]
+fn with_no_tenant_named_teams_is_open() {
+    for kind in ["personal", "groupChat"] {
+        let colleague = json!({"id": "29:user-1", "tenantId": "tenant-1", "userRole": "user"});
+        let got = send(&[], kind, Some(colleague), None);
+        assert_eq!(
+            got,
+            Outcome {
+                lookups: 0,
+                ..BLOCKED
+            },
+            "{kind}"
+        );
+    }
+}
+
+#[test]
+fn people_with_a_record_are_answered_without_a_lookup() {
+    for trust in [Trust::Friend, Trust::Family] {
+        for allowed in [&["tenant-1"][..], &[]] {
+            let got = send(allowed, "groupChat", None, Some(trust));
+            assert_eq!(got, answered_as(trust, 0));
+        }
+    }
+}

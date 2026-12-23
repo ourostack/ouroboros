@@ -214,7 +214,8 @@ pub fn inbound_for(
             );
         }
     }
-    let mut meta = json!({ "ahp": ahp });
+    // Only programs on this machine reach this sense.
+    let mut meta = json!({ "ahp": ahp, "admitted": true });
     if let Some(obj) = meta.as_object_mut() {
         let mode = if source.steer { STEER_MODE } else { QUEUE_MODE };
         obj.insert("mode".into(), json!(mode));

@@ -1,6 +1,7 @@
 use crate::config::SenseBinding;
 use crate::friends::FriendDirectory;
 use ouro_core::exec::{Trust, effective_trust};
+use ouro_sense_sdk::InboundParams;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BoundSender {
@@ -56,6 +57,46 @@ pub fn bind_in_tenant(
         ceiling,
         effective: effective_trust(friend_trust, ceiling),
     })
+}
+
+/// Binds whoever sent `p`, for a turn. Every channel is open unless its sense says otherwise: a
+/// sender no friend record raises above stranger stays one, and the host runs no turn for them.
+/// They are an acquaintance instead, never more, when they were already let in:
+///
+/// - the sense says so of this message, with `transport_meta.admitted` (mail screened in, a call
+///   the agent placed, a program on this machine) or `peer` (a DID in the A2A peers file);
+/// - they call from a number a known friend has. Caller ID can be faked, so the call is answered
+///   but not bound to that friend;
+/// - `vouched`, asked only of someone who would otherwise stay a stranger, says so.
+///
+/// A friend record that was revoked is never raised.
+pub fn bind_inbound(
+    binding: &SenseBinding,
+    directory: &dyn FriendDirectory,
+    p: &InboundParams,
+    vouched: impl FnOnce() -> bool,
+) -> Result<BoundSender, BindError> {
+    let (from, tenant) = (p.sender_external_id.as_str(), crate::host::tenant_of(p));
+    let mut sender = bind_in_tenant(binding, directory, &p.transport, from, tenant)?;
+    let known = |f: crate::friends::FriendRecord| f.trust_level > Trust::Stranger && !f.revoked();
+    let says = |key: &str| p.transport_meta.get(key) == Some(&true.into());
+    if sender.friend_trust == Trust::Stranger
+        && !directory
+            .lookup_in_tenant(&p.transport, from, tenant)
+            .is_some_and(|f| f.revoked())
+        && (says("admitted")
+            || says("peer")
+            || (p.transport == "voice_pstn"
+                && ["voice", "imessage"]
+                    .iter()
+                    .any(|t| directory.lookup(t, from).is_some_and(known)))
+            || vouched())
+    {
+        sender.friend_trust = Trust::Acquaintance;
+        sender.effective = effective_trust(sender.friend_trust, sender.ceiling);
+    }
+    cap_unlisted_peer(&binding.sense_id, &mut sender, &p.transport_meta);
+    Ok(sender)
 }
 
 /// The A2A sense trusts a sender above Friend only when it vouches that the signer's DID is in

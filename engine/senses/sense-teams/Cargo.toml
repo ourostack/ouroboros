@@ -29,6 +29,10 @@ tiny_http = "0.12"
 ureq = { version = "2", default-features = false, features = ["tls"] }
 
 [dev-dependencies]
+# Who gets a turn is settled between this sense and the real host. Test-only, as in sense-ahp.
+ouro-sense-host.workspace = true
+ouro-core.workspace = true
+ouro-arc.workspace = true
 rand_core = { version = "0.6", features = ["getrandom"] }
 tempfile.workspace = true
 

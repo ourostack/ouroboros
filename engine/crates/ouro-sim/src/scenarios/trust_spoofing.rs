@@ -122,6 +122,7 @@ pub fn run(seed: u64) -> Result<ScenarioReport, SimFailure> {
         friend("owner", Trust::Family, "pstn-public", "+15550199"),
         // Migrated v1 friend records using legacy provider names + tenantId scoping.
         FriendRecord {
+            admission_state: None,
             kind: None,
             id: "migrated-owner".into(),
             name: "Migrated Owner".into(),
@@ -140,6 +141,7 @@ pub fn run(seed: u64) -> Result<ScenarioReport, SimFailure> {
             ],
         },
         FriendRecord {
+            admission_state: None,
             kind: None,
             id: "migrated-friend".into(),
             name: "Migrated Friend".into(),
@@ -525,6 +527,7 @@ pub fn run(seed: u64) -> Result<ScenarioReport, SimFailure> {
         ),
     ];
 
+    let mut answered = 0;
     for (idx, (transport, sender_id, meta, expected_text, invariant)) in
         migrated_cases.iter().enumerate()
     {
@@ -539,26 +542,29 @@ pub fn run(seed: u64) -> Result<ScenarioReport, SimFailure> {
         c_migrated
             .send_inbound(&msg)
             .map_err(|e| fail_err(seed, SCENARIO, invariant, e))?;
-        let target_count = idx + 1;
+        // A stranger's message starts no turn; everyone else's is answered at their trust.
+        let stranger = *expected_text == "effective=Stranger";
+        if stranger {
+            faults += 1;
+        } else {
+            answered += 1;
+        }
         check(
             seed,
             SCENARIO,
-            rec_migrated.wait_outbound(target_count, WAIT_TIMEOUT) && host.wait_idle(WAIT_TIMEOUT),
+            rec_migrated.wait_outbound(answered, WAIT_TIMEOUT) && host.wait_idle(WAIT_TIMEOUT),
             invariant,
             || format!("timed out waiting for migrated turn {idx}"),
             &mut checks,
         )?;
         let texts = rec_migrated.texts();
-        let got = texts.last().map(String::as_str).unwrap_or("");
-        if *expected_text == "effective=Stranger" {
-            faults += 1;
-        }
         check(
             seed,
             SCENARIO,
-            got == *expected_text,
+            texts.len() == answered
+                && (stranger || texts.last().is_some_and(|t| t == expected_text)),
             invariant,
-            || format!("expected {expected_text:?}, got {got:?}"),
+            || format!("expected {expected_text:?}, got {texts:?}"),
             &mut checks,
         )?;
     }
