@@ -3,10 +3,12 @@
 //! The sending copy names the machine that has the sense and leaves the call for it on the
 //! bundle's git remote, sealed like the notes. That machine makes the call as its own daemon
 //! would, under the call's id, so making it twice sends once, and leaves the answer the same
-//! way. Nothing is reserved: a machine that goes quiet gets the call taken back, and the sender
-//! is told what isn't known.
+//! way. Nothing is reserved. Both sides go by the time the call was left: after [`SILENT`] the
+//! other machine refuses it, and soon after that the sender stops waiting and says what it
+//! doesn't know. The machines' clocks must agree to well within that.
 
 use super::*;
+use crate::hands::tools::sent_key;
 use ouro_core::{CancelToken, Trust};
 use std::collections::HashMap;
 
@@ -15,13 +17,17 @@ const CALLS: &str = "refs/ouro/calls/";
 const ANSWERS: &str = "refs/ouro/answers/";
 /// The calls this copy hasn't had an answer to.
 const KIND_CALLS: &str = "calls_to_copies";
-/// How often a copy looks for calls: a person is waiting. Chosen by the author, 2026-12-23, by
-/// judgement; one fetch of a few hundred bytes.
+/// How often a copy looks for calls: a person is waiting, and a look is one small fetch. Chosen by
+/// the agent that wrote this, 2026-12-23, by judgement.
 const LOOK_FOR_CALLS: Duration = Duration::from_secs(10);
+/// How often a sender looks for its answer. Chosen the same way.
 const LOOK_FOR_ANSWER: Duration = Duration::from_secs(2);
-/// The same words from the same session mean the same call while it has no answer. After a day
-/// they are new: what an owed message counts as stale after, too.
-const SAME_CALL: u64 = 24 * 60 * MINUTE;
+/// How long a sender waits: until the other machine refuses the call, and [`BEAT`] for its answer.
+const WAIT: u64 = SILENT + BEAT;
+/// The same words from the same session mean the same call while it has no receipt. After a day
+/// they are new, as an owed message is stale. Chosen by the agent that wrote this, 2026-12-23, by
+/// judgement: long enough for an agent to come back to it, short of tomorrow's "good morning".
+const SAME_CALL: u64 = 20 * 60 * MINUTE;
 
 /// A `send_message` for another machine to make.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -41,7 +47,7 @@ pub struct Call {
 }
 
 /// Why there is no receipt.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NoReceipt {
     pub why: String,
     /// The message certainly didn't go out.
@@ -55,6 +61,16 @@ impl NoReceipt {
             never_sent: true,
         }
     }
+
+    fn unknown(why: impl std::fmt::Display) -> Self {
+        Self {
+            why: format!(
+                "{why}, so it may have gone out. Sending the same text again from this session \
+                 asks about this one and doesn't send a second; other words send a new message."
+            ),
+            never_sent: false,
+        }
+    }
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -62,7 +78,7 @@ struct Answer {
     id: String,
     /// Which time it was asked: one that failed then says nothing of a later try.
     left_ms: u64,
-    said: Result<String, String>,
+    said: Result<String, NoReceipt>,
 }
 
 /// What this copy knows of calls.
@@ -79,10 +95,6 @@ pub(super) struct Calls {
 }
 
 impl Calls {
-    pub(super) fn stop(&self) {
-        self.stop.store(true, Ordering::SeqCst);
-    }
-
     /// Whether this copy makes other copies' calls.
     pub(super) fn made_here(&self) -> bool {
         self.makes.get().is_some()
@@ -90,6 +102,11 @@ impl Calls {
 }
 
 impl Copies {
+    /// Ends the waits for other machines' answers, and making their calls.
+    pub(crate) fn stop_calls(&self) {
+        self.calls.stop.store(true, Ordering::SeqCst);
+    }
+
     /// Has `daemon` make the calls other copies leave for this machine.
     pub fn make_calls_with(&self, daemon: &Arc<Daemon>) {
         let _ = self.calls.makes.set(Arc::downgrade(daemon));
@@ -108,123 +125,156 @@ impl Copies {
         found
     }
 
-    /// Whether the agent has other machines to send through.
-    pub fn has_others(&self) -> bool {
-        let state = lock(&self.state);
-        !state.peers.is_empty() || !state.unread.is_empty()
+    /// Whether `input`, a `send_message` call, goes through [`Self::send_through_another`]: its
+    /// sense isn't `connected` here, or another machine may have sent it already. One this machine
+    /// tried itself stays here.
+    pub fn carries(&self, connected: bool, session: &str, key: &str, input: &Value) -> bool {
+        let others = {
+            let state = lock(&self.state);
+            !state.peers.is_empty() || !state.unread.is_empty()
+        };
+        let tried = || self.store.get_side_effect(key).ok().flatten();
+        self.unanswered(session, input).is_some()
+            || others && !connected && tried().is_none_or(|t| t.receipt.is_some())
     }
 
-    /// Sends `input`, a `send_message` call, through the machine that has `sense`, and returns
+    /// Sends `input`, a `send_message` call, through the machine that has its sense, and returns
     /// what it said. `key` is the same for the same call made again.
     pub fn send_through_another(
         &self,
-        sense: &str,
         session: &str,
         trust: Trust,
         key: &str,
         input: &Value,
         cancel: &CancelToken,
     ) -> Result<String, NoReceipt> {
-        let session = format!("{session} on {}", self.place.name);
-        let (mut call, asked_before) = self.call(sense, &session, trust, key, input)?;
-        call.left_ms = self.clock.now_ms();
-        if !asked_before {
-            let body = serde_json::to_value(&call).map_err(NoReceipt::unsent)?;
-            self.store
-                .put_record(KIND_CALLS, &call.id, &body)
-                .map_err(NoReceipt::unsent)?;
+        let _within = cancel.within(Duration::from_millis(WAIT) + GIT_LIMIT);
+        let sent = self.store.get_side_effect(key).ok().flatten();
+        if let Some(receipt) = sent.and_then(|s| s.receipt) {
+            return Ok(receipt.to_string());
         }
-        let at = format!("{CALLS}{}/{}", call.to, call.id);
-        if let Err(why) = self.leave(&at, &call) {
-            // A push that failed here may still have arrived there.
-            let there = self.calls_git(&["ls-remote", &self.place.remote, &at]);
-            if !asked_before && there.is_ok_and(|refs| refs.is_empty()) {
-                self.forget(&call);
-                return Err(NoReceipt::unsent(format!(
-                    "{} has `{sense}`, but the message couldn't be handed to it ({why})",
-                    call.to_name
-                )));
-            }
-        }
-        loop {
-            if let Some(said) = self.answer_to(&call) {
-                self.forget(&call);
-                let said = said.map_err(|why| NoReceipt {
-                    why,
-                    never_sent: false,
-                });
-                return said.map(|receipt| match serde_json::from_str(&receipt) {
-                    Ok(Value::Object(mut receipt)) => {
-                        receipt.insert("via".into(), json!(call.to_name));
-                        Value::Object(receipt).to_string()
-                    }
-                    _ => receipt,
-                });
-            }
-            let now = self.clock.now_ms();
-            let there = lock(&self.state)
-                .peers
-                .get(&call.to)
-                .is_some_and(|p| p.alive(now));
-            let given_up = cancel.is_cancelled() || self.calls.stop.load(Ordering::SeqCst);
-            if !there || given_up {
-                // Taken back, so it isn't sent hours from now.
-                let _ = self.calls_git(&["push", "-q", &self.place.remote, &format!(":{at}")]);
-                let how = if there {
-                    "hadn't yet said"
+        let sense = input["sense"].as_str().unwrap_or_default().trim();
+        let waiting = self.unanswered(session, input);
+        let asked = waiting.is_some();
+        for flag in ["paused", &format!("paused:{sense}")] {
+            if self.store.flag(flag).unwrap_or(true) {
+                let why = "outbound messaging is paused";
+                return Err(if asked {
+                    NoReceipt::unknown(format!("{why}, and an earlier try has no receipt"))
                 } else {
-                    "went quiet before it said"
-                };
-                return Err(NoReceipt {
-                    why: format!(
-                        "{} has `{sense}` and {how} whether this went out, so it may have. \
-                         Sending the same text again from this session asks about this one and \
-                         doesn't send a second.",
+                    NoReceipt::unsent(why)
+                });
+            }
+        }
+        let now = self.clock.now_ms();
+        let mut call = match waiting {
+            Some(call) => call,
+            None => {
+                let call = self
+                    .new_call(sense, session, trust, key, input, now)
+                    .map_err(NoReceipt::unsent)?;
+                let body = serde_json::to_value(&call).map_err(NoReceipt::unsent)?;
+                self.store
+                    .put_record(KIND_CALLS, &call.id, &body)
+                    .map_err(NoReceipt::unsent)?;
+                call
+            }
+        };
+        call.trust = call.trust.min(trust);
+        call.left_ms = now;
+        let at = format!("{CALLS}{}/{}", call.to, call.id);
+        let mut left = Err(String::new());
+        loop {
+            if left.is_err() {
+                left = self.leave(&at, &call);
+            }
+            match self.answer_to(&call) {
+                Some(Ok(receipt)) => return Ok(self.keep_receipt(&call, key, &receipt)),
+                // Only once that machine can't find it again.
+                Some(Err(e)) if e.never_sent && self.forget(&call) => return Err(e),
+                Some(Err(e)) if e.never_sent => return Err(NoReceipt::unknown(e.why)),
+                Some(Err(e)) => return Err(e),
+                None => {}
+            }
+            let late = self.clock.now_ms().saturating_sub(call.left_ms) >= WAIT;
+            if late || cancel.is_cancelled() || self.calls.stop.load(Ordering::SeqCst) {
+                // Only this machine takes a call off, so one that isn't there never was.
+                let seen = self.calls_git(&["ls-remote", &self.place.remote, &at]);
+                let never = seen.is_ok_and(|refs| refs.is_empty());
+                self.take_back(&at);
+                return Err(match left {
+                    // One still on its way would be refused by now.
+                    Err(why) if late && never && !asked && self.forget(&call) => {
+                        NoReceipt::unsent(format!(
+                            "{} has `{sense}`, but the message couldn't be handed to it ({why})",
+                            call.to_name
+                        ))
+                    }
+                    _ => NoReceipt::unknown(format!(
+                        "{} has `{sense}` and hasn't said whether it sent this",
                         call.to_name
-                    ),
-                    never_sent: false,
+                    )),
                 });
             }
             std::thread::sleep(LOOK_FOR_ANSWER);
         }
     }
 
-    /// The call to make: the one with the same words this session still has no answer to, or a
-    /// new one for the machine that has `sense`. Also whether it was asked before.
-    fn call(
+    /// Keeps the receipt of `call` as this machine's own send under `key`, so a restart finds it.
+    fn keep_receipt(&self, call: &Call, key: &str, receipt: &str) -> String {
+        let mut receipt: Value = serde_json::from_str(receipt).unwrap_or_else(|_| json!({}));
+        receipt["via"] = json!(call.to_name);
+        let mut kept = receipt.clone();
+        // As a sense's own receipt names it.
+        kept["external_message_id"] = receipt["message_id"].clone();
+        let now = self.clock.now_ms();
+        if self.store.record_sent_elsewhere(key, &kept, now).is_ok() {
+            self.forget(call);
+        }
+        receipt.to_string()
+    }
+
+    /// `session` as another machine knows it, never taken for one of its own.
+    fn abroad(&self, session: &str) -> String {
+        format!("{session} on {}", self.place.name)
+    }
+
+    /// The call with the same words this session still has no receipt for.
+    fn unanswered(&self, session: &str, input: &Value) -> Option<Call> {
+        let (session, now) = (self.abroad(session), self.clock.now_ms());
+        let calls = self.store.list(KIND_CALLS).unwrap_or_default().into_iter();
+        let mut calls = calls.filter_map(|r| serde_json::from_value::<Call>(r.body).ok());
+        calls.find(|call| {
+            let old = now.saturating_sub(call.at_ms) >= SAME_CALL;
+            if old {
+                self.forget(call);
+            }
+            !old && call.session == session && call.input == *input
+        })
+    }
+
+    fn new_call(
         &self,
         sense: &str,
         session: &str,
         trust: Trust,
         key: &str,
         input: &Value,
-    ) -> Result<(Call, bool), NoReceipt> {
-        let now = self.clock.now_ms();
-        let waiting = self.store.list(KIND_CALLS).map_err(NoReceipt::unsent)?;
-        for call in waiting
-            .into_iter()
-            .filter_map(|r| serde_json::from_value::<Call>(r.body).ok())
-        {
-            if now.saturating_sub(call.at_ms) >= SAME_CALL {
-                self.forget(&call);
-            } else if call.session == session && call.input == *input {
-                return Ok((call, true));
-            }
-        }
-        let (to, to_name) = self.who_has(sense, now).map_err(NoReceipt::unsent)?;
-        let id = Sha256::digest(format!("{}\n{to}\n{session}\n{key}", self.place.machine));
-        let call = Call {
+        now: u64,
+    ) -> Result<Call, String> {
+        let (to, to_name) = self.who_has(sense, now)?;
+        let id = Sha256::digest(format!("{}\n{session}\n{key}", self.place.machine));
+        Ok(Call {
             id: id[..16].iter().map(|b| format!("{b:02x}")).collect(),
             to,
             to_name,
             from: self.place.machine.clone(),
-            session: session.into(),
+            session: self.abroad(session),
             trust,
             input: input.clone(),
             at_ms: now,
             left_ms: now,
-        };
-        Ok((call, false))
+        })
     }
 
     /// The machine to send through, or why there is none.
@@ -263,42 +313,40 @@ impl Copies {
         })
     }
 
-    /// Makes each call left for this machine, and leaves its answer. A copy that has stopped or
-    /// gone quiet isn't waiting any more, so its calls are left alone.
+    /// Makes each call left for this machine, and leaves its answer.
     pub fn make_calls(&self) {
         let Some(daemon) = self.calls.makes.get().and_then(std::sync::Weak::upgrade) else {
             return;
         };
-        let mine = format!("{CALLS}{}/", self.place.machine);
-        for call in self.fetch::<Call>(&mine) {
-            let now = self.clock.now_ms();
-            let waiting = lock(&self.state)
-                .peers
-                .get(&call.from)
-                .is_some_and(|p| p.alive(now));
-            if call.to != self.place.machine || !waiting {
-                continue;
-            }
+        let Some(calls) = self.fetch::<Call>(&format!("{CALLS}{}/", self.place.machine)) else {
+            return;
+        };
+        lock(&self.calls.answers).retain(|(id, _), _| calls.iter().any(|c| c.id == *id));
+        for call in calls {
             let this = (call.id.clone(), call.left_ms);
             let given = lock(&self.calls.answers).get(&this).cloned();
             let answer = match given {
                 Some((_, true)) => continue,
                 Some((answer, false)) => answer,
                 None => {
+                    let sense = call.input["sense"].as_str().unwrap_or_default().trim();
                     let host = daemon.sense_host();
-                    let sense = call.input["sense"].as_str().unwrap_or_default();
-                    let said = if now.saturating_sub(call.left_ms) >= SILENT {
-                        // Its sender may have given up without reaching the remote to say so.
-                        Err(format!(
-                            "{} couldn't send this within 3 minutes. An earlier try may have gone out.",
-                            self.place.name
-                        ))
+                    let old = self.clock.now_ms().saturating_sub(call.left_ms);
+                    let said = if old >= SILENT {
+                        Err(format!("{} couldn't send this in time", self.place.name))
                     } else if host.is_some_and(|h| h.is_connected(sense)) {
                         daemon.send_for_another(&call)
                     } else {
                         // It may only be connecting again.
                         continue;
                     };
+                    // The journal outlives a restart, so it knows of every try.
+                    let key = sent_key(&call.session, &call.id, &call.input);
+                    let tried = key.map(|key| self.store.get_side_effect(&key));
+                    let said = said.map_err(|why| match tried {
+                        Some(Ok(None)) => NoReceipt::unsent(why.trim_end_matches('.')),
+                        _ => NoReceipt::unknown(why.trim_end_matches('.')),
+                    });
                     Answer {
                         id: call.id.clone(),
                         left_ms: call.left_ms,
@@ -312,26 +360,32 @@ impl Copies {
         }
     }
 
-    fn answer_to(&self, call: &Call) -> Option<Result<String, String>> {
+    fn answer_to(&self, call: &Call) -> Option<Result<String, NoReceipt>> {
         let answers = self.fetch::<Answer>(&format!("{ANSWERS}{}/", self.place.machine));
-        let mut answers = answers.into_iter();
+        let mut answers = answers?.into_iter();
         let ours = |a: &Answer| a.id == call.id && (a.said.is_ok() || a.left_ms == call.left_ms);
         answers.find(ours).map(|a| a.said)
     }
 
-    /// Drops a call that is over, and its answer.
-    fn forget(&self, call: &Call) {
+    /// Drops a call that is over, and its answer. Whether the other machine can't find it again.
+    fn forget(&self, call: &Call) -> bool {
         if let Ok(Some(kept)) = self.store.get_record(KIND_CALLS, &call.id) {
             let _ = self
                 .store
                 .delete_record(KIND_CALLS, &call.id, kept.generation);
         }
-        let made = format!(":{CALLS}{}/{}", call.to, call.id);
-        let answered = format!(":{ANSWERS}{}/{}", call.from, call.id);
-        for gone in [made, answered] {
-            let _ = self.calls_git(&["push", "-q", &self.place.remote, &gone]);
-        }
-        let _ = self.calls_git(&["gc", "-q", "--prune=now"]);
+        self.take_back(&format!("{ANSWERS}{}/{}", call.from, call.id));
+        self.take_back(&format!("{CALLS}{}/{}", call.to, call.id))
+    }
+
+    /// Takes the ref `at` off the remote. Whether it is off.
+    fn take_back(&self, at: &str) -> bool {
+        let remote = &self.place.remote;
+        self.calls_git(&["push", "-q", remote, &format!(":{at}")])
+            .is_ok()
+            || self
+                .calls_git(&["ls-remote", remote, at])
+                .is_ok_and(|refs| refs.is_empty())
     }
 
     /// Leaves `what` on the remote, sealed, at the ref `at`.
@@ -354,20 +408,20 @@ impl Copies {
             None,
             &self.calls.stop,
         )?;
+        let _ = self.git_at(&repo, &["gc", "--auto", "-q"], None, &self.calls.stop);
         Ok(())
     }
 
     /// What is on the remote under `prefix`, as far as it can be read.
-    fn fetch<T: serde::de::DeserializeOwned>(&self, prefix: &str) -> Vec<T> {
+    fn fetch<T: serde::de::DeserializeOwned>(&self, prefix: &str) -> Option<Vec<T>> {
         let refs = format!("+{prefix}*:{prefix}*");
         let remote = &self.place.remote;
-        let fetched = self.calls_git(&["fetch", "-q", "--prune", "--no-tags", remote, &refs]);
-        let Some(key) = fetched.ok().and_then(|_| key(&self.place.bundle)) else {
-            return Vec::new();
-        };
+        self.calls_git(&["fetch", "-q", "--prune", "--no-tags", remote, &refs])
+            .ok()?;
+        let key = key(&self.place.bundle)?;
         let listed = self.calls_git(&["for-each-ref", "--format=%(contents:subject)", prefix]);
-        let listed = listed.unwrap_or_default();
-        listed.lines().filter_map(|l| unseal(l, &key)).collect()
+        let listed = listed.ok()?;
+        Some(listed.lines().filter_map(|l| unseal(l, &key)).collect())
     }
 
     fn calls_git(&self, args: &[&str]) -> Result<String, String> {

@@ -1340,7 +1340,7 @@ impl Drop for Beating {
     fn drop(&mut self) {
         // Its last word goes out with the stopped note, not after it.
         drop(self.teams.take());
-        self.copies.calls.stop();
+        self.copies.stop_calls();
         self.copies.stop.store(true, Ordering::SeqCst);
         self.copies.kick();
         for thread in [self.calls.take(), self.thread.take()]

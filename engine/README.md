@@ -187,7 +187,7 @@ A task switched off (`enabled: false`) on one copy is off on that copy only. Can
 
 `send_message` and the Control API's send work on every copy, wherever the sense is connected. When it isn't connected here, this copy leaves the message for a machine that has it, sealed on the bundle's git remote under `refs/ouro/calls/`, and waits for the receipt, which comes back under `refs/ouro/answers/` with `via` naming that machine. It usually takes 10 to 20 seconds, because each machine looks for messages every 10 seconds. `sense_status` shows where each sense is connected. Files can't be sent this way yet.
 
-The answer says "Nothing was sent" only when that is certain. If the other machine goes quiet for 3 minutes first, the message is taken back and the answer says it may have gone out. The same text from the same session within a day asks about that message again, and brings its receipt or sends it once. A message that machine couldn't send within 3 minutes is never sent later on its own.
+The answer says "Nothing was sent" only when that is certain. If the other machine hasn't answered after 3 and a half minutes, the message is taken back and the answer says it may have gone out. The same text from the same session within 20 hours asks about that message again, and brings its receipt or sends it once; other words send a new message. A machine refuses a message left more than 3 minutes ago, so one that wakes up hours later sends nothing old. This needs the machines' clocks to agree to within a minute or so.
 
 #### One answer per message
 
