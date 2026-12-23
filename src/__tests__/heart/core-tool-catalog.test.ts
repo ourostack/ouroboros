@@ -113,6 +113,7 @@ describe("the tool catalog in runAgent", () => {
 
   it("holds back doors whose card isn't eager, loads them through find_tools, and advertises them on the next step", async () => {
     mockCreate.mockReturnValueOnce(makeStream(callChunk("find_tools", { query: "spawn a coding agent" }, "f1")))
+    mockCreate.mockReturnValueOnce(makeStream(callChunk("coding_status", {}, "c1")))
     mockCreate.mockReturnValueOnce(makeStream(callChunk("settle", { answer: "ready", intent: "complete" }, "s1")))
     const messages: any[] = [{ role: "user", content: "delegate this" }]
     const result = await run(messages)
@@ -126,6 +127,35 @@ describe("the tool catalog in runAgent", () => {
     expect(second.indexOf("coding_spawn")).toBeGreaterThan(second.indexOf("find_tools"))
     const found = messages.find((message) => message.role === "tool" && message.tool_call_id === "f1")
     expect(found.content).toContain("coding_spawn")
+  })
+
+  describe("a settle straight after a search that led to nothing", () => {
+    const search = (id: string) => makeStream(callChunk("find_tools", { query: "thermostat home climate control" }, id))
+    const politeNo = (id: string) => makeStream(callChunk("settle", { answer: "i can't do that one; i have no thermostat tool", intent: "complete" }, id))
+    const asked = (call: number) => JSON.stringify(mockCreate.mock.calls[call]![0].messages).includes("blocked-without-report")
+    const thermostat = () => [{ role: "user", content: "please set the living room thermostat to 68 degrees" }]
+
+    it("asks once for a report, though the settle says complete, then sends the same answer", async () => {
+      mockCreate.mockReturnValueOnce(search("f1")).mockReturnValueOnce(politeNo("s1")).mockReturnValueOnce(politeNo("s2"))
+      const messages: any[] = thermostat()
+      expect((await run(messages)).outcome).toBe("settled")
+      expect(mockCreate).toHaveBeenCalledTimes(3)
+      expect(asked(2)).toBe(true)
+      expect(messages.filter((message) => message.role === "tool" && message.content === "(delivered)")).toHaveLength(1)
+    })
+
+    it("doesn't ask when a tool ran after the search", async () => {
+      mockCreate.mockReturnValueOnce(search("f1")).mockReturnValueOnce(makeStream(callChunk("coding_status", {}, "c1"))).mockReturnValueOnce(politeNo("s1"))
+      expect((await run(thermostat())).outcome).toBe("settled")
+      expect(mockCreate).toHaveBeenCalledTimes(3)
+    })
+
+    it("says what it saw, and names find_tools only when report_failure waits behind it", async () => {
+      const { FLOW_TOOL_REFUSALS } = await import("../../repertoire/tools-flow")
+      expect(FLOW_TOOL_REFUSALS.settleSearchedWithoutReport(true)).toContain("(load it with find_tools first)")
+      expect(FLOW_TOOL_REFUSALS.settleSearchedWithoutReport(false)).not.toContain("find_tools")
+      expect(FLOW_TOOL_REFUSALS.settleSearchedWithoutReport(false)).toContain("you searched for a tool")
+    })
   })
 
   it("runs a held-back door called by name and keeps it loaded", async () => {
@@ -241,6 +271,8 @@ describe("the tool catalog in runAgent", () => {
     const skillOnly = messages.find((message) => message.tool_call_id === "f3").content as string
     expect(skillOnly.startsWith("no held-back tool matched (")).toBe(true)
     expect(skillOnly).toContain("skill shelf-keeping documents this")
+    // The skill answered the last search, so the settle after it isn't asked for a missing-tool report.
+    expect(JSON.stringify(mockCreate.mock.calls.map((call) => call[0].messages))).not.toContain("blocked-without-report")
   })
 
   it("loads a tool only once across repeated selects", async () => {

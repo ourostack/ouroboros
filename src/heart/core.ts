@@ -2009,6 +2009,8 @@ async function runCountedTurn(
   let sawPonder = false;
   let sawSettleContentMismatch = false;
   let sawBlockedReportNudge = false;
+  // A find_tools search nothing has followed up: no skill answered it and no tool has run since.
+  let searchLeftUnused = false;
   let sawQuerySession = false;
   let sawBridgeManage = false;
   let sawExternalStateQuery = false;
@@ -3037,17 +3039,18 @@ async function runCountedTurn(
           const { error: answerGateError, replacement } = answerGateVerdict(deliveredAnswer, intent)
           // A gap with no report ends at a polite no and fails the same way next time (#1660), so a blocked settle with
           // report_failure on offer and unused is asked once, and only while there are iterations left to file it: a reply beats none.
+          // A settle straight after a tool search that led to nothing is the same gap, even when it calls the polite no complete.
           const reportOffered = scopedOrdinaryActiveTools.some((tool) => tool.function.name === "report_failure")
           // Filing takes report_failure and a settle, and find_tools first when the door waits behind it.
           const reportDeferred = !candidateToolNames.has("report_failure")
-          const blockedWithoutReport = !contentMismatch && intent === "blocked" && reportOffered && !sawBlockedReportNudge
+          const blockedWithoutReport = !contentMismatch && (intent === "blocked" || searchLeftUnused) && reportOffered && !sawBlockedReportNudge
             && providerIterations < stepBudget - (reportDeferred ? 3 : 2)
             && !turnToolRecords.some((record) => record.name === "report_failure")
-            ? FLOW_TOOL_REFUSALS.settleBlockedWithoutReport(reportDeferred)
+            ? (intent === "blocked" ? FLOW_TOOL_REFUSALS.settleBlockedWithoutReport : FLOW_TOOL_REFUSALS.settleSearchedWithoutReport)(reportDeferred)
             : null
           if (blockedWithoutReport) {
             sawBlockedReportNudge = true
-            emitNervesEvent({ level: "warn", component: "engine", event: "engine.settle_blocked_without_report", message: "blocked settle with report_failure unused; asking once", meta: { deferred: reportDeferred } })
+            emitNervesEvent({ level: "warn", component: "engine", event: "engine.settle_blocked_without_report", message: "settle at a tool gap with report_failure unused; asking once", meta: { deferred: reportDeferred, intent: intent ?? null, searched: searchLeftUnused } })
           }
           const retryError = contentMismatch
             ?? blockedWithoutReport
@@ -3453,6 +3456,7 @@ async function runCountedTurn(
             turnTally.findTools(matched.map((tool) => tool.function.name))
             // A job a bundle does with a command its skill documents has no door to find; the skill's section answers.
             const skills = findToolsSkillNote(query, activeToolNames)
+            searchLeftUnused = skills.hits === 0
             if (matched.length > 0 || skills.hits > 0) lastProgressIteration = providerIterations
             const found = withBudgetNote(formatFindToolsReply(matched, skills.note), isLastCall(tc), candidateToolNames)
             pushGenerated({ role: "tool", tool_call_id: tc.id, content: found })
@@ -3733,6 +3737,7 @@ async function runCountedTurn(
           }
           if (invoked && requiredToolCallNames.includes(tc.name) && !options?.requiredToolCalls?.requireSuccessfulResults) dispatchedRequiredToolCalls.add(tc.name);
           turnToolRecords.push({ name: tc.name, args, result: toolResult });
+          searchLeftUnused = false;
           for (const saved of surfacesReachedLater(turnToolRecords)) {
             try { withdrawDeferredReturn(getAgentName(), saved.friendId, saved.content) } catch { /* a stale saved copy only repeats the news */ }
           }
