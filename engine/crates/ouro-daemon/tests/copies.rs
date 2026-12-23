@@ -808,15 +808,6 @@ fn work_stays_on_the_machine_it_belongs_to_until_that_machine_goes_quiet() {
     for (home, second) in [("mini", "studio"), ("studio", "mini")] {
         let (w, first, copy) = set_up_from_a_copy(home, second);
         assert_eq!(copy.store.machine().as_deref(), Some(second));
-        // As a clean-up of the copied database leaves it.
-        let mut later = copy.store.get_scheduled_task("later").unwrap().unwrap();
-        (later.body.status, later.body.enabled) = ("interrupted".into(), false);
-        later.body.next_run_ms = None;
-        let body = serde_json::to_value(&later.body).unwrap();
-        let kind = ouro_arc::KIND_SCHEDULED_TASKS;
-        copy.store
-            .cas_update(kind, "later", later.generation, &body)
-            .unwrap();
         w.pass(12 * MINUTE, &[&first, &copy]);
         for what in WORK {
             let ran = (first.asked(what), copy.asked(what));
@@ -851,6 +842,129 @@ fn work_waits_for_its_machine_while_that_one_is_busy_or_restarts() {
         for what in WORK {
             let ran = (first.asked(what), copy.asked(what));
             assert_eq!(ran, (1, 0), "{what} belongs to {home}, which restarted");
+        }
+    }
+}
+
+/// What a set-up may do to a copied database before its daemon opens it: mark what the first
+/// machine still means to run `interrupted`, with everything else as it was.
+fn mark_copied_tasks_interrupted(db: &rusqlite::Connection) {
+    db.execute(
+        "UPDATE scheduled_tasks SET generation = generation + 1, body = json_remove(\
+         json_set(body, '$.status', 'interrupted'), '$.claim_token', '$.claimed_at_ms') \
+         WHERE json_extract(body, '$.status') IN ('active', 'running')",
+        [],
+    )
+    .unwrap();
+}
+
+/// A one-shot and a recurring task due in 20 minutes, one of each due as the second machine
+/// starts, and a one-shot and a recurring one the first machine was running when the database was
+/// copied. The first machine ends those runs before the second starts. With `marked`, the copy is
+/// cleaned up first.
+fn copied_with_work_under_way(
+    home: &'static str,
+    second: &'static str,
+    marked: bool,
+) -> (World, Copy, Copy) {
+    let w = World::new();
+    let first = w.start(home);
+    w.pass(MINUTE, &[&first]);
+    let now = w.clock.now_ms();
+    let tasks = [("later", 20 * MINUTE), ("now", MINUTE / 2), ("running", 0)];
+    for (id, after) in tasks {
+        first.remind(id, now + after);
+        let every = format!("{id}-hourly");
+        first.remind(&every, now + after);
+        let mut kept = first.store.get_scheduled_task(&every).unwrap().unwrap();
+        (kept.body.schedule, kept.body.one_shot) = ("1h".into(), false);
+        let body = serde_json::to_value(&kept.body).unwrap();
+        let kind = ouro_arc::KIND_SCHEDULED_TASKS;
+        first
+            .store
+            .cas_update(kind, &every, kept.generation, &body)
+            .unwrap();
+    }
+    let claims = [(); 2].map(|()| {
+        let claimed = first
+            .store
+            .claim_due_scheduled_task(now, "claim", false, &[]);
+        claimed.unwrap().unwrap()
+    });
+    let to = w.root(second).join("state/ouro.db");
+    let live = ouro_arc::bundle_db_path(&w.root(home));
+    let db = rusqlite::Connection::open(live).unwrap();
+    db.execute("VACUUM INTO ?1", [to.to_str().unwrap()])
+        .unwrap();
+    if marked {
+        mark_copied_tasks_interrupted(&rusqlite::Connection::open(&to).unwrap());
+    }
+    for claimed in &claims {
+        assert!(first.store.release_scheduled_task_claim(claimed).unwrap());
+    }
+    w.clock.advance(MINUTE / 2);
+    let copy = w.start(second);
+    (w, first, copy)
+}
+
+const COPIED: [&str; 6] = [
+    "later",
+    "later-hourly",
+    "now",
+    "now-hourly",
+    "running",
+    "running-hourly",
+];
+
+/// How often each copy was asked to do `id`.
+fn ran(first: &Copy, copy: &Copy, id: &str) -> (usize, usize) {
+    let what = format!("remember {id}\"");
+    (first.asked(&what), copy.asked(&what))
+}
+
+#[test]
+fn copied_tasks_run_only_on_the_first_machine_while_it_is_up() {
+    for (home, second) in [("mini", "studio"), ("studio", "mini")] {
+        for marked in [false, true] {
+            let (w, first, copy) = copied_with_work_under_way(home, second, marked);
+            // The first machine is slow to get to its work, and the second has yet to hear of it.
+            for _ in 0..12 {
+                w.clock.advance(15 * SECOND);
+                first.copies.beat();
+                copy.scheduler.tick();
+                copy.copies.beat();
+            }
+            for id in COPIED {
+                assert_eq!(ran(&first, &copy, id), (0, 0), "{id}, marked: {marked}");
+            }
+            w.pass(30 * MINUTE, &[&first, &copy]);
+            for id in COPIED {
+                let ran = ran(&first, &copy, id);
+                println!("B/C home {home}, marked {marked}, {id}: {ran:?}");
+                assert_eq!(ran, (1, 0), "{id}, marked: {marked}");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_copied_task_not_yet_due_when_its_machine_dies_runs_once_on_the_other() {
+    for (home, second) in [("mini", "studio"), ("studio", "mini")] {
+        for marked in [false, true] {
+            let (w, first, copy) = copied_with_work_under_way(home, second, marked);
+            w.pass(6 * MINUTE, &[&first, &copy]);
+            // It dies without a word, before `later` is due.
+            w.pass(45 * MINUTE, &[&copy]);
+            for id in COPIED {
+                let ran = ran(&first, &copy, id);
+                println!("A home {home}, marked {marked}, {id}: {ran:?}");
+                let expected = if id.starts_with("later") {
+                    (0, 1)
+                } else {
+                    (1, 0)
+                };
+                assert_eq!(ran, expected, "{id}, marked: {marked}");
+            }
         }
     }
 }
