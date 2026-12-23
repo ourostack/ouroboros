@@ -1,0 +1,1 @@
+- A message that failed with nobody waiting for its reply, as after a restart, is no longer left "pending" for good. It ends with the reason it failed, never runs late, and your agent is woken once with the list so it can answer what still matters or tell the sender. This covers messages an earlier version left behind too.

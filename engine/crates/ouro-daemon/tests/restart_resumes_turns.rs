@@ -303,6 +303,119 @@ fn a_turn_every_restart_cut_off_is_given_up_and_told() {
     assert!(turn.last_error.unwrap().contains("3 times"));
     let status = daemon.status().unwrap();
     assert_eq!(status["recent_turn_failures"]["count"], 1, "{status}");
+    assert_eq!(told(&store).len(), 1);
+}
+
+fn lives_until_its_input_closes() -> std::process::Child {
+    Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--ignored",
+            "--exact",
+            "restart_resumes_turns::daemon_that_dies",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .spawn()
+        .unwrap()
+}
+
+/// What the agent was woken to hear about messages left unanswered.
+fn told(store: &ArcStore) -> Vec<String> {
+    let mut tasks = store.list_scheduled_tasks().unwrap();
+    tasks.retain(|t| t.title == "Messages were left unanswered");
+    tasks.into_iter().map(|t| t.prompt).collect()
+}
+
+#[test]
+fn a_turn_that_fails_after_a_restart_is_over_and_the_agent_is_told_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = bundle(dir.path());
+    let (daemon, _, store) = quiet(&root);
+    cut_off(&store, "desk", AFTER_CALL, 1, false);
+    let config = ControlConfig::default();
+    let _server = ControlServer::start(Arc::clone(&daemon), Arc::new(Down), None, config).unwrap();
+    let give_up = Instant::now() + PATIENCE;
+    while told(&store).is_empty() {
+        assert!(Instant::now() < give_up, "the agent was never told");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let turn = store.turn_attempt(AFTER_CALL).unwrap().unwrap();
+    assert_eq!((turn.status, turn.attempts), (TurnStatus::Abandoned, 2));
+    assert!(daemon.interrupted_turns().unwrap().is_empty());
+    let told = told(&store);
+    assert_eq!(told.len(), 1);
+    assert!(told[0].contains(&format!("- `{AFTER_CALL}`: ")), "{told:?}");
+    assert!(told[0].contains("not supported"), "{told:?}");
+}
+
+#[test]
+fn a_failed_turn_its_sender_or_the_agent_knows_of_is_over_and_not_told_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = bundle(dir.path());
+    let (daemon, _, store) = quiet(&root);
+    for (key, command, why) in [
+        ("stopped", false, "stopped on request before it finished"),
+        ("still", false, "stood still: no step for 10 minutes"),
+        ("command", true, "the model said no"),
+    ] {
+        cut_off(&store, "desk", key, 1, command);
+        store.fail_turn(key, why, 3).unwrap();
+    }
+    cut_off(&store, "desk", "cut-off-command", 3, true);
+    assert!(daemon.interrupted_turns().unwrap().is_empty());
+    for key in ["stopped", "still", "command", "cut-off-command"] {
+        let turn = store.turn_attempt(key).unwrap().unwrap();
+        assert_eq!(turn.status, TurnStatus::Abandoned, "{key}");
+    }
+    assert!(told(&store).is_empty());
+}
+
+/// The daemon this one replaces may still answer its caller, who may send the message again.
+#[test]
+fn a_failed_turn_is_told_once_its_process_is_gone() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = bundle(dir.path());
+    let (daemon, _, store) = quiet(&root);
+    let mut old = lives_until_its_input_closes();
+    cut_off_in(old.id(), &store, "desk", AFTER_CALL, 1, false);
+    store.fail_turn(AFTER_CALL, "no vault", 3).unwrap();
+    let status = || store.turn_attempt(AFTER_CALL).unwrap().unwrap().status;
+    for _ in 0..2 {
+        assert!(daemon.interrupted_turns().unwrap().is_empty());
+        assert_eq!(status(), TurnStatus::Pending);
+        assert!(told(&store).is_empty());
+    }
+    drop(old.stdin.take());
+    old.wait().unwrap();
+    for _ in 0..2 {
+        assert!(daemon.interrupted_turns().unwrap().is_empty());
+        assert_eq!(status(), TurnStatus::Abandoned);
+        assert_eq!(told(&store).len(), 1);
+    }
+}
+
+#[test]
+fn a_turn_that_could_not_start_after_a_restart_is_kept_for_the_next() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = bundle(dir.path());
+    let agent = std::fs::read(root.join("agent.json")).unwrap();
+    // No lane names a model, so no turn can start.
+    std::fs::write(root.join("agent.json"), r#"{"name": "companion"}"#).unwrap();
+    let (daemon, model, store) = quiet(&root);
+    cut_off(&store, "desk", AFTER_CALL, 1, false);
+    let refused = daemon.run_turn(&TurnRequest::new("other", "hi"), model.as_ref());
+    assert!(refused.is_err());
+    let config = ControlConfig::default();
+    let server = ControlServer::start(daemon, model, None, config).unwrap();
+    std::thread::sleep(Duration::from_millis(500));
+    drop(server);
+    let turn = store.turn_attempt(AFTER_CALL).unwrap().unwrap();
+    assert_eq!((turn.status, turn.attempts), (TurnStatus::Pending, 1));
+    assert!(told(&store).is_empty());
+
+    std::fs::write(root.join("agent.json"), agent).unwrap();
+    let (next, _, _) = quiet(&root);
+    assert_eq!(next.interrupted_turns().unwrap().len(), 1);
 }
 
 #[cfg(windows)]
@@ -492,17 +605,7 @@ fn a_turn_whose_daemon_may_still_live_goes_on_once_it_is_gone() {
     }))
     .unwrap();
     store.create_scheduled_task(&reminder).unwrap();
-    // A process that lives until its input closes.
-    let mut old = Command::new(std::env::current_exe().unwrap())
-        .args([
-            "--ignored",
-            "--exact",
-            "restart_resumes_turns::daemon_that_dies",
-        ])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::null())
-        .spawn()
-        .unwrap();
+    let mut old = lives_until_its_input_closes();
     cut_off_in(old.id(), &store, "desk", AFTER_CALL, 1, false);
     cut_off_in(old.id(), &store, "scheduled:rem-1", REMINDER, 1, false);
     // The old daemon works on another wake of this one, so its conversation is taken too.
@@ -762,17 +865,7 @@ fn a_task_an_old_daemon_may_still_run_does_not_use_up_the_start_of_the_next() {
         .unwrap();
         store.create_scheduled_task(&task).unwrap();
     }
-    // A process that lives until its input closes.
-    let mut old = Command::new(std::env::current_exe().unwrap())
-        .args([
-            "--ignored",
-            "--exact",
-            "restart_resumes_turns::daemon_that_dies",
-        ])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::null())
-        .spawn()
-        .unwrap();
+    let mut old = lives_until_its_input_closes();
     cut_off_in(old.id(), &store, "scheduled:rem-1", REMINDER, 1, false);
     assert!(daemon.interrupted_turns().unwrap().is_empty());
     // One start a pass, and one pass while the test waits.

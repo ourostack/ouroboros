@@ -1,7 +1,7 @@
 //! A daemon started while its credential store can't be read, as after a restart before the vault
 //! opens: its turns wait, status says what for, and each is answered once the store opens.
 
-use ouro_arc::{ArcStore, ScheduledTask, TurnStatus};
+use ouro_arc::{ArcStore, InboundEvent, ScheduledTask, TurnStatus};
 use ouro_core::policy::ApprovalAnswer;
 use ouro_core::redact::SecretRedactor;
 use ouro_core::{CancelToken, ModelExecutor, Trust};
@@ -210,6 +210,41 @@ fn turns_wait_for_an_unreadable_credential_and_run_once_it_opens() {
     });
     let status = daemon.status().unwrap();
     assert_eq!(status["credential_waits"], json!([]), "nothing waits now");
+}
+
+/// Before turns waited for the vault, a message that found it shut failed and was left pending.
+#[test]
+fn a_message_an_older_daemon_failed_never_runs_late_and_the_agent_is_told() {
+    let w = world();
+    let mut left = serde_json::to_value(TurnRequest::new("desk", "are you there?")).unwrap();
+    left["owner"] = json!({"boot": "gone", "owner_pid": 999_999_999, "owner_start": 0});
+    let event = InboundEvent {
+        transport: "mcp",
+        idempotency_key: MESSAGE,
+        payload: &left,
+    };
+    let why = "provider `github-copilot` cannot read its credential from `vaultwarden`";
+    w.store.record_inbound(&event, 1000).unwrap();
+    w.store.begin_turn(MESSAGE, 3, 1000).unwrap();
+    w.store.fail_turn(MESSAGE, why, 3).unwrap();
+
+    let _server = serve(&w);
+    let turn = || w.store.turn_attempt(MESSAGE).unwrap().unwrap();
+    assert_eq!(turn().status, TurnStatus::Abandoned);
+    assert_eq!(turn().last_error.as_deref(), Some(why));
+    let wakes: Vec<_> = w.store.list_scheduled_tasks().unwrap();
+    let wakes: Vec<_> = wakes.iter().filter(|t| t.id != "rem-1").collect();
+    assert_eq!(wakes.len(), 1, "{wakes:?}");
+    assert!(wakes[0].prompt.contains(&format!("- `{MESSAGE}`: {why}")));
+
+    // The wake itself waits for the vault, and runs once it opens.
+    waiting(&w.daemon, 3);
+    w.vault.open.store(true, Ordering::SeqCst);
+    until("the agent is told", || {
+        let task = w.store.get_scheduled_task(&wakes[0].id).unwrap()?;
+        (task.body.status == "completed").then_some(())
+    });
+    assert_eq!(turn().attempts, 1, "the message itself never ran late");
 }
 
 #[test]
