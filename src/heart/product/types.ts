@@ -86,7 +86,14 @@ export interface ProductA2A {
    * announces each one through `notifyPrincipal` before it runs; a rejection refuses the command. Needs `relationships`,
    * which say who the owner is.
    */
-  delegation?: { notifyPrincipal(agentName: string, notice: ProductNotice): Promise<void> }
+  delegation?: {
+    notifyPrincipal(agentName: string, notice: ProductNotice): Promise<void>
+    /**
+     * The product's own tools a delegated command may use, by name, on top of core's. A relay key can be copied or misused,
+     * so leave out anything that restarts, deletes or runs commands. A tool that isn't named is refused.
+     */
+    tools?: readonly string[]
+  }
   /** File failure reports from escalation peers, and confirm each one to the owner once the running version carries its fix. */
   escalation?: boolean
 }

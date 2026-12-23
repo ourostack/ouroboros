@@ -11,16 +11,21 @@ import { createTmpBundle, type TmpBundleHandle } from "../test-helpers/tmpdir-bu
 import { startA2AServer, type A2AServerHandle, type A2ATurnRunnerInput } from "../../a2a/server"
 import { A2ARpcError, sendSealedA2AChat } from "../../a2a/client"
 import { loadOrMintA2AIdentityFile, type A2AIdentity } from "../../a2a/identity"
-import { admitDelegatedCommand, DELEGABLE_TOOLS, delegatedCommandNotice, delegatedCommandWasNoticed, delegationRefusalGuidance, type A2ADelegationOptions } from "../../a2a/delegated-command"
+import { admitDelegatedCommand, delegableTools, delegatedCommandNotice, delegatedCommandWasNoticed, delegationRefusalGuidance, type A2ADelegationOptions } from "../../a2a/delegated-command"
 import { delegatedCommandGrantsPath, setDelegatedCommandGrant } from "../../a2a/delegated-command-grants"
 import { replaySinkPath, replayWindowPath } from "../../a2a/replay-harness"
 import { mockOwners } from "../test-helpers/replay-owners"
 import { loadRelationshipCapabilityRegistry } from "../../repertoire/relationship-authorization"
 import { stewardPolicyToolDefinition } from "../../repertoire/tools-steward-policy"
 import { readStewardPolicy } from "../../heart/steward-policy"
+import { product as butlerProduct } from "../../products/butler"
+import { baseToolDefinitions } from "../../repertoire/tools-base"
 import { useRelationshipRoles } from "../test-helpers/relationship-roles"
 
 useRelationshipRoles()
+
+/** The tools the Butler lets a relayed command use, as its product hands them to the server. */
+const productTools = butlerProduct.a2a!.delegation!.tools!
 
 vi.mock("node:fs", async (original) => ({ ...await original<typeof fs>() }))
 
@@ -76,6 +81,7 @@ async function setup(options: { registry?: boolean; grant?: boolean; legacyGrant
   const delegation: A2ADelegationOptions | undefined = options.delegation === null ? undefined : {
     principalProfileId: "sanctuary-owner",
     agentRoot: tmp.agentRoot,
+    productTools,
     notifyPrincipal: async (notice) => { events.push("notice"); notices.push(notice) },
     ...options.delegation,
   }
@@ -266,7 +272,7 @@ describe("admitDelegatedCommand", () => {
     const admission = await admitDelegatedCommand({
       friend: owner({ id: "peer", name: "Claude Code", capabilityProfileId: "sanctuary-agent-peer" }),
       did: "did:key:z6MkPeer", text: "Books stays on", commandId: "cmd-books", store, registry: loadRelationshipCapabilityRegistry(tmp.agentRoot),
-      options: { principalProfileId: "sanctuary-owner", agentRoot: tmp.agentRoot, notifyPrincipal: async () => undefined },
+      options: { principalProfileId: "sanctuary-owner", agentRoot: tmp.agentRoot, productTools, notifyPrincipal: async () => undefined },
     })
     if (!admission.ok) throw new Error(`not admitted: ${admission.reason}`)
     expect(admission.relationship.requestId).toBe("cmd-books")
@@ -286,7 +292,14 @@ describe("admitDelegatedCommand", () => {
     // A tool added to the owner's profile fails this until someone decides which side it belongs on.
     const refused = ["shell", "shell_status", "shell_tail", "sanctuary_host_execute", "write_file", "edit_file", "bundle_push", "bundle_pull_rebase", "restart_runtime", "revive_sense",
       "unraid_restart_container", "telegram_contact_manage", "set_reasoning_effort", "external_event_disposition", "save_friend_note", "diary_write", "note", "send_message", "ponder", "let_go"]
-    expect([...DELEGABLE_TOOLS, ...refused].sort()).toEqual([...PROFILES.profiles["sanctuary-owner"].toolNames].sort())
+    expect([...delegableTools(productTools), ...refused].sort()).toEqual([...PROFILES.profiles["sanctuary-owner"].toolNames].sort())
+  })
+
+  it("lets a product add only its own tools, never one core keeps from relays, and gives a command only core's without them", () => {
+    const core = baseToolDefinitions.map((definition) => definition.tool.function.name)
+    expect(productTools.filter((name) => core.includes(name))).toEqual([])
+    expect([...delegableTools()].filter((name) => /^(?:unraid|sanctuary|house|media|steward)_/u.test(name))).toEqual([])
+    expect(delegableTools().has("settle")).toBe(true)
   })
 
   it("refuses a revoked delegate", async () => {

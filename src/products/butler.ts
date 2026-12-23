@@ -279,6 +279,18 @@ export const product: OuroProduct = {
         const { sendTelegramDelegatedAuditNotice } = await import("../senses/telegram")
         await sendTelegramDelegatedAuditNotice(agentName, { ...notice, signal: AbortSignal.timeout(30_000) })
       },
+      // Restarting a container and running a host command are left out: those need the owner himself.
+      tools: [
+        // See how the house is doing.
+        "unraid_list_containers", "unraid_get_container_logs", "unraid_get_storage", "unraid_get_disks", "unraid_get_notifications", "unraid_get_system",
+        "unraid_check_services", "sanctuary_get_media_optimization", "sanctuary_search_media_catalog", "sanctuary_get_install_state",
+        "sanctuary_get_download_queue", "sanctuary_resume_download_queue", "house_sweep", "house_digest_send", "steward_policy_manage",
+        // Media. The write guard holds a relayed command to a friend's rung, so none of these deletes a library file or changes a quality profile.
+        // It may clear a dead download.
+        "media_search", "media_request", "media_request_status", "media_diagnose_and_fix", "media_chain_health", "media_play_or_resolve", "media_search_now",
+        "media_queue", "media_blocklist_stalled", "media_episodes", "media_monitor", "media_watch_history", "media_indexer_search", "media_release_search",
+        "media_release_grab", "media_blocklist", "media_manual_import", "media_quality_profile", "media_release_profile", "media_fill_missing",
+      ],
     },
     escalation: true,
   },

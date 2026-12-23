@@ -3,7 +3,7 @@ import * as path from "node:path"
 import type { ConfirmDeps } from "../heart/failure-reports"
 import { emitNervesEvent } from "../nerves/runtime"
 import { getAgentRoot } from "../heart/identity"
-import { productDelegationNotifier, productFor, requiredRelationshipProfileId } from "../heart/product/active"
+import { productDelegableTools, productDelegationNotifier, productFor, requiredRelationshipProfileId } from "../heart/product/active"
 import type { A2ADelegationOptions } from "./delegated-command"
 
 /**
@@ -35,6 +35,7 @@ export function delegationOptionsFor(agentName: string): { delegation?: A2ADeleg
       principalProfileId: requiredRelationshipProfileId("owner"),
       agentRoot: getAgentRoot(agentName),
       notifyPrincipal,
+      productTools: productDelegableTools(agentName),
     },
   }
 }
