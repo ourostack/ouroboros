@@ -53,7 +53,7 @@ export interface OuroProduct {
   /**
    * The capability profiles this product gives people by their role (J3), as `tool-profiles.json` and friend records name
    * them. Core asks for a role, never for a profile by name. One profile can't hold two roles. Without it, a friend's
-   * profile gives them no role, and a turn scoped to one gets no tools.
+   * profile gives them no role, and only the tools the profile lists.
    */
   relationships?: ProductRelationships
   /** Core senses the product runs its own way (J6). */

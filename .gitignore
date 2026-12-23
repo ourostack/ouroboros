@@ -18,3 +18,5 @@ packages/mailbox-ui/
 # Ouroboros v2 Rust engine build output.
 /engine/target
 *.profraw
+# Written by root-host-approval-runtime.test.ts, and left behind when a run is killed.
+/.s5-runtime-tests/

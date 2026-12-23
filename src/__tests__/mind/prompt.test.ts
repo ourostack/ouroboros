@@ -1,6 +1,7 @@
 import { describe, it, expect, vi, beforeAll, beforeEach, onTestFinished } from "vitest"
 import * as path from "path"
 import * as nodeFs from "node:fs"
+import { loadRelationshipRolesNow } from "../test-helpers/relationship-roles"
 
 const tripStoreMocks = vi.hoisted(() => ({
   listTripIds: vi.fn((): string[] => []),
@@ -650,6 +651,7 @@ describe("buildSystem", () => {
     it("names the provider and model to the owner only in the relationship-scoped prompt", async () => {
       withProduct("")
       const { buildSystem, flattenSystemPrompt } = await load()
+      await loadRelationshipRolesNow()
       const owner = flattenSystemPrompt(await buildSystem("telegram", { relationshipContextScopes: ["household.private"], relationshipProfileId: "sanctuary-owner" }, scopedContext))
       expect(owner).toMatch(/## my provider\n\S/)
       expect(flattenSystemPrompt(await buildSystem("telegram", { relationshipContextScopes: ["household.status"], relationshipProfileId: "sanctuary-household" }, scopedContext))).not.toContain("## my provider")
@@ -3419,6 +3421,7 @@ describe("buildSystem with context", () => {
     patchRuntimeConfig({ providers: { minimax: { apiKey: "test-key" } } })
     const { buildSystem, flattenSystemPrompt, resetPsycheCache } = await import("../../mind/prompt")
     resetPsycheCache()
+    await loadRelationshipRolesNow()
     const friend = { id: "relative", name: "Relative", trustLevel: "friend" as const, admissionState: "active" as const, initiativePolicy: "request_follow_up_only" as const, capabilityProfileId: "sanctuary-household", connections: [{ name: "Ari", relationship: "brother" }, { name: "PRIVATE_UNRELATED_PERSON", relationship: "private relationship" }], externalIds: [], tenantMemberships: [], toolPreferences: {}, notes: {}, totalTokens: 0, createdAt: "", updatedAt: "", schemaVersion: 1 }
     const result = flattenSystemPrompt(await buildSystem("telegram", { relationshipContextScopes: ["household.status", "own_requests"] }, { friend, channel: { channel: "telegram", senseType: "chat", isRemote: true, isGroup: false, availableIntegrations: [], supportsAttachments: false, supportsReactions: false, chatStyle: true, supportsStreaming: false, supportsRichCards: true, maxMessageLength: 4096 } } as never))
     expect(result).not.toContain("## my desk")
@@ -3438,6 +3441,7 @@ describe("buildSystem with context", () => {
     patchRuntimeConfig({ providers: { minimax: { apiKey: "test-key" } } })
     const { buildSystem, flattenSystemPrompt, resetPsycheCache } = await import("../../mind/prompt")
     resetPsycheCache()
+    await loadRelationshipRolesNow()
     const friend = { id: "ari", name: "Ari", trustLevel: "family" as const, admissionState: "active" as const, initiativePolicy: "proactive" as const, capabilityProfileId: "sanctuary-owner", relationshipPolicy: { schemaVersion: 1 as const, version: 2, preferences: { communication: { value: "Lead with outcomes", provenance: "stated" as const, version: 1, source: "telegram explicit turn evt-1" }, timing: { value: "Do not use this stale timing", provenance: "observed" as const, version: 1, source: "telegram observed pattern evt-old", expiresAt: "2020-01-01T00:00:00.000Z" } } }, externalIds: [], tenantMemberships: [], toolPreferences: {}, notes: {}, totalTokens: 0, createdAt: "", updatedAt: "", schemaVersion: 1 }
     const result = flattenSystemPrompt(await buildSystem("telegram", { relationshipContextScopes: ["household.status", "household.policy"] }, { friend, channel: { channel: "telegram", senseType: "chat", isRemote: true, isGroup: false, availableIntegrations: [], supportsAttachments: false, supportsReactions: false, chatStyle: true, supportsStreaming: false, supportsRichCards: true, maxMessageLength: 4096 } } as never))
     expect(result).toContain("## my lore")
@@ -3468,6 +3472,7 @@ describe("buildSystem with context", () => {
     const { buildSystem, flattenSystemPrompt, resetPsycheCache } = await import("../../mind/prompt")
     resetPsycheCache()
     const self = { id: "self", name: "Sanctuary", trustLevel: "family" as const, externalIds: [], tenantMemberships: [], toolPreferences: {}, notes: {}, totalTokens: 0, createdAt: "", updatedAt: "", schemaVersion: 1 }
+    await loadRelationshipRolesNow()
     const result = flattenSystemPrompt(await buildSystem("inner", { relationshipContextScopes: ["household.status"], relationshipProfileId: "sanctuary-event" }, { friend: self, channel: { channel: "inner", senseType: "private", isRemote: false, isGroup: false, availableIntegrations: [], supportsAttachments: false, supportsReactions: false, chatStyle: false, supportsStreaming: false, supportsRichCards: false, maxMessageLength: 4096 } } as never))
     expect(result).toContain("## my lore")
     expect(result).toContain("## tacit knowledge")
@@ -3481,6 +3486,7 @@ describe("buildSystem with context", () => {
     const { buildSystem, flattenSystemPrompt, resetPsycheCache } = await import("../../mind/prompt")
     resetPsycheCache()
     const self = { id: "self", name: "Sanctuary", trustLevel: "family" as const, externalIds: [], tenantMemberships: [], toolPreferences: {}, notes: {}, totalTokens: 0, createdAt: "", updatedAt: "", schemaVersion: 1 }
+    await loadRelationshipRolesNow()
     const result = flattenSystemPrompt(await buildSystem("inner", { relationshipContextScopes: ["own_requests"], relationshipProfileId: "sanctuary-event" }, { friend: self, channel: { channel: "inner", senseType: "private", isRemote: false, isGroup: false, availableIntegrations: [], supportsAttachments: false, supportsReactions: false, chatStyle: false, supportsStreaming: false, supportsRichCards: false, maxMessageLength: 4096 } } as never))
     expect(result).not.toContain("## my lore")
     expect(result).not.toContain("## tacit knowledge")
