@@ -172,14 +172,22 @@ pub fn bundle_state_dir(token_file: Option<&Path>, socket: Option<&Path>) -> Opt
     })
 }
 
-/// `<bundle>/a2a/public-identity.json`, for a `state_dir` that is a bundle's `state` directory.
-fn own_did_file(state_dir: &Path) -> Option<PathBuf> {
-    let bundle = state_dir
+/// The bundle a `state_dir` belongs to, when it is a bundle's `state` directory.
+pub fn bundle_of(state_dir: &Path) -> Option<PathBuf> {
+    state_dir
         .file_name()
         .is_some_and(|n| n == "state")
-        .then(|| state_dir.parent())
-        .flatten()?;
-    Some(bundle.join("a2a").join("public-identity.json"))
+        .then(|| state_dir.parent().map(Path::to_path_buf))
+        .flatten()
+}
+
+/// `<bundle>/a2a/public-identity.json`.
+fn own_did_file(state_dir: &Path) -> Option<PathBuf> {
+    Some(
+        bundle_of(state_dir)?
+            .join("a2a")
+            .join("public-identity.json"),
+    )
 }
 
 /// The DID this agent's bundle already publishes, if any.

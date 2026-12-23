@@ -18,8 +18,8 @@ use sense_a2a::keystore::{
 };
 use sense_a2a::seen::FileSeenLedger;
 use sense_a2a::{
-    A2AConfig, A2ASense, DirectSendOptions, board_file_in, bundle_state_dir, load_peers_file,
-    publish_own_did, published_own_did, resolve_peers_file, send_direct,
+    A2AConfig, A2ASense, DirectSendOptions, PeerFiles, board_file_in, bundle_of, bundle_state_dir,
+    load_peers_file, publish_own_did, published_own_did, resolve_peers_file, send_direct,
 };
 use serde_json::json;
 use std::path::{Path, PathBuf};
@@ -476,14 +476,18 @@ fn run() -> Result<(), String> {
     .map_err(|e| e.to_string())?;
     let telemetry: Arc<dyn TelemetrySink> = Arc::new(StderrSink);
     report_custody(telemetry.as_ref(), &id_key, &opened);
-    if let Some(dir) = state_dir
-        && let Err(e) = publish_own_did(&dir, &opened.identity.did)
+    if let Some(dir) = &state_dir
+        && let Err(e) = publish_own_did(dir, &opened.identity.did)
     {
         eprintln!("sense-a2a: could not publish this agent's DID into its bundle: {e}");
     }
     let mut cfg = A2AConfig::new(&agent_name, &listen, &public_url);
     cfg.peers = peers;
     cfg.board_file = peers_file.as_deref().map(board_file_in);
+    cfg.peer_files = state_dir
+        .as_deref()
+        .and_then(bundle_of)
+        .map(|bundle| PeerFiles { bundle, peers_file });
     let sense = A2ASense::start(
         cfg,
         &sense_token,

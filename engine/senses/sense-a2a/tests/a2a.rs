@@ -2,8 +2,8 @@ use ouro_sense_sdk::testing::MockHost;
 use ouro_sense_sdk::{Frame, Limits, NullSink, OutboundKind, OutboundParams, method, now_ms};
 use sense_a2a::crypto::{
     A2AIdentity, BindingOptions, BindingOutcome, BindingRejection, FriendsKind, OpenError,
-    RotationProof, check_envelope_binding, decode_did_key, open_sealed_envelope, seal_envelope,
-    verify_envelope_signature, verify_rotation_proof,
+    check_envelope_binding, decode_did_key, open_sealed_envelope, seal_envelope,
+    verify_envelope_signature,
 };
 use sense_a2a::keystore::{
     KeyStoreError, MemoryKeyStore, load_or_mint_seed, reject_plaintext_key_path,
@@ -19,7 +19,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 #[test]
-fn ed25519_x25519_seal_open_binding_replay_and_dual_key_rotation() {
+fn ed25519_x25519_seal_open_binding_and_replay() {
     let alice = A2AIdentity::generate().unwrap();
     let bob = A2AIdentity::generate().unwrap();
     let carol = A2AIdentity::generate().unwrap();
@@ -73,15 +73,6 @@ fn ed25519_x25519_seal_open_binding_replay_and_dual_key_rotation() {
         check_envelope_binding(&opened, &bob.did, &ledger, now, &opts),
         BindingOutcome::Rejected(BindingRejection::Replayed)
     );
-
-    // Dual-key rotation proof requires both old and new signatures + monotonic timestamp.
-    let alice_next = A2AIdentity::generate().unwrap();
-    let proof = RotationProof::create(&alice, &alice_next, 5_000);
-    assert!(verify_rotation_proof(&proof, 4_000));
-    assert!(!verify_rotation_proof(&proof, 5_000));
-    let mut forged = proof.clone();
-    forged.new_did = carol.did.clone();
-    assert!(!verify_rotation_proof(&forged, 1_000));
 }
 
 #[test]

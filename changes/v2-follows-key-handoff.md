@@ -1,0 +1,1 @@
+- An agent on v2 now follows a trusted agent that changes its A2A key on purpose. When a message carries a handoff signed by both the old and the new key, the friend record and `peers.json` move to the new key before the message is judged, so nobody has to reconnect the two agents. It reads the same handoffs v1 agents sign.
