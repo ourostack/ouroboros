@@ -1,6 +1,7 @@
 import * as fs from "fs"
 import * as os from "os"
 import * as path from "path"
+import { loadProduct, PRODUCT_SEAM_VERSION } from "../../../heart/product/active"
 import { execFileSync } from "child_process"
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 import { emitNervesEvent } from "../../../nerves/runtime"
@@ -5492,15 +5493,27 @@ describe("provider CLI command execution", () => {
     const valueFile = path.join(homeDir, "unraid-read-key")
     fs.writeFileSync(valueFile, "file-held-key\n")
     resetRuntimeCredentialConfigCache()
-    const fileSet = await runOuroCli(
-      ["vault", "config", "set", "--agent", "Slugger", "--scope", "machine", "--key", "unraidReadApiKey", "--value-file", valueFile],
+    // A bare key is only for an agent whose product reads it.
+    writeAgentConfig(bundlesRoot, "helper")
+    const setForHelper = (key: string) => runOuroCli(
+      ["vault", "config", "set", "--agent", "helper", "--scope", "machine", "--key", key, "--value-file", valueFile],
       makeCliDeps(homeDir, bundlesRoot, { now: () => Date.parse(NOW) }),
     )
-    expect(fileSet).toContain("stored unraidReadApiKey for Slugger")
+    await setForHelper("bluebubbles.password")
+    await expect(setForHelper("unraidReadApiKey")).rejects.toThrow(/^runtime config key must be a dotted path such as bluebubbles\.password$/u)
+    loadProduct("/opt/example/product.js", () => ({ product: { seamVersion: PRODUCT_SEAM_VERSION, id: "example", agents: ["helper"], topLevelConfigKeys: ["unraidReadApiKey"] } }))
+    let fileSet: string
+    try {
+      fileSet = await setForHelper("unraidReadApiKey")
+      await expect(setForHelper("bluebubbles")).rejects.toThrow("such as bluebubbles.password, or one of unraidReadApiKey")
+    } finally {
+      loadProduct(undefined)
+    }
+    expect(fileSet).toContain("stored unraidReadApiKey for helper")
     expect(fileSet).not.toContain("file-held-key")
-    expect(readRuntimeSecret("Slugger", "runtime/machines/machine_config/config").config).toMatchObject({
+    expect(readRuntimeSecret("helper", "runtime/machines/machine_config/config").config).toMatchObject({
       unraidReadApiKey: "file-held-key",
-      bluebubbles: { password: "local-password" },
+      bluebubbles: { password: "file-held-key" },
     })
 
     writeRuntimeConfig("Slugger", {

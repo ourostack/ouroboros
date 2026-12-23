@@ -12,7 +12,7 @@ import { getAgentRoot, getAgentName, getRepoRoot, loadAgentConfig, type AgentSen
 import { recoverRuntimeCwd } from "../heart/runtime-cwd";
 import { loadConfig } from "../heart/config";
 import { readMachineRuntimeCredentialConfig, readRuntimeCredentialConfig } from "../heart/runtime-credentials";
-import { productSenseReadiness, isRelationshipProfile } from "../heart/product/active";
+import { productSenseReadiness, productTelegramPersonality, isRelationshipProfile } from "../heart/product/active";
 import { detectRuntimeMode } from "../heart/daemon/runtime-mode";
 import { isTrustedLevel, describeTrustContext, getChannelCapabilities, isRemoteChannel, channelToFacing, type Channel, type ChannelCapabilities, type ResolvedContext } from "@ouro.bot/friends";
 import { emitNervesEvent } from "../nerves/runtime";
@@ -489,7 +489,7 @@ export function runtimeInfoSection(channel: Channel, options?: BuildSystemOption
     );
   } else if (channel === "telegram") {
     lines.push(
-      "i am responding in Telegram. i keep replies concise and phone-native. phone-native does not mean sterile: i stay warm, dry, and capable, with one small flash of household-butler personality when it fits. i may use only Telegram-native *bold*, _italic_, and `inline code` markdown; no markdown links; i write necessary urls in full; no headings, tables, or raw html. on boot i answer without introducing myself.",
+      `i am responding in Telegram. i keep replies concise and phone-native. phone-native does not mean sterile: i stay warm, dry, and capable, with one small flash of ${productTelegramPersonality(agentName)} when it fits. i may use only Telegram-native *bold*, _italic_, and \`inline code\` markdown; no markdown links; i write necessary urls in full; no headings, tables, or raw html. on boot i answer without introducing myself.`,
     );
   } else if (channel === "bluebubbles") {
     lines.push(

@@ -332,6 +332,16 @@ export function productSenseOwnerReply(agentName: string, sense: keyof ProductSe
   }
 }
 
+/** The personality the agent's Telegram prompt names. */
+export function productTelegramPersonality(agentName: string): string {
+  return productFor(agentName)?.senses?.telegram?.personality ?? "personality"
+}
+
+/** The config keys the agent's product reads by a bare name. */
+export function productTopLevelConfigKeys(agentName: string): readonly string[] {
+  return productFor(agentName)?.topLevelConfigKeys ?? []
+}
+
 /** The product's acceptance run in progress for this agent, or null (no product, or no run). A throw fails the caller. */
 export function productAcceptanceMarker(agentName: string): ProductAcceptanceMarker | null {
   const product = productFor(agentName)

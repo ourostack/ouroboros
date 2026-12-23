@@ -256,6 +256,7 @@ import {
 import { buildMcpBridgeRepairGuidance, buildMcpDoctorNextSteps, formatMcpStatusCanaryResult, formatMcpStatusDoctorResult, runMcpStatusCanary, SETUP_CANARY_TIMEOUT_MS, shellArg } from "./mcp-canary"
 import { findLiveV2Daemon } from "./v2-daemon"
 import { activatePortableGit } from "./portable-git"
+import { productTopLevelConfigKeys } from "../product/active"
 import {
   blueBubblesListenerReadyAfterApply,
   formatBlueBubblesHostActionText,
@@ -3034,14 +3035,13 @@ async function executeVaultStatus(
 const RUNTIME_CONFIG_KEY_SEGMENT = /^[A-Za-z][A-Za-z0-9_-]*$/
 const FORBIDDEN_RUNTIME_CONFIG_KEY_SEGMENTS = new Set(["__proto__", "prototype", "constructor"])
 
-// The Sanctuary runtime reads these machine credentials at the top level of the config (sanctuary-runtime.ts); every
-// other key is a dotted path, so a mistyped key cannot replace a whole section with a string.
-const TOP_LEVEL_RUNTIME_CONFIG_KEYS = new Set(["unraidGraphqlUrl", "unraidReadApiKey", "unraidWriteApiKey", "sabnzbdApiKey"])
-
-function parseRuntimeConfigKey(key: string): string[] {
+// Only the names the agent's product reads bare may stand alone; every other key is a dotted path, so a mistyped key
+// cannot replace a whole section with a string.
+function parseRuntimeConfigKey(agent: string, key: string): string[] {
+  const topLevelKeys = productTopLevelConfigKeys(agent)
   const segments = key.split(".").map((segment) => segment.trim()).filter(Boolean)
-  if (segments.length < 2 && !(segments.length === 1 && TOP_LEVEL_RUNTIME_CONFIG_KEYS.has(segments[0]!))) {
-    throw new Error(`runtime config key must be a dotted path such as bluebubbles.password, or one of ${[...TOP_LEVEL_RUNTIME_CONFIG_KEYS].join(", ")}`)
+  if (segments.length < 2 && !(segments.length === 1 && topLevelKeys.includes(segments[0]!))) {
+    throw new Error(`runtime config key must be a dotted path such as bluebubbles.password${topLevelKeys.length > 0 ? `, or one of ${topLevelKeys.join(", ")}` : ""}`)
   }
   for (const segment of segments) {
     if (!RUNTIME_CONFIG_KEY_SEGMENT.test(segment) || FORBIDDEN_RUNTIME_CONFIG_KEY_SEGMENTS.has(segment)) {
@@ -3052,11 +3052,12 @@ function parseRuntimeConfigKey(key: string): string[] {
 }
 
 function setRuntimeConfigValue(
+  agent: string,
   config: RuntimeCredentialConfig,
   key: string,
   value: string,
 ): RuntimeCredentialConfig {
-  const segments = parseRuntimeConfigKey(key)
+  const segments = parseRuntimeConfigKey(agent, key)
   const next: RuntimeCredentialConfig = JSON.parse(JSON.stringify(config)) as RuntimeCredentialConfig
   let cursor: Record<string, unknown> = next
   for (const segment of segments.slice(0, -1)) {
@@ -3293,7 +3294,7 @@ async function storeRuntimeConfigKeys(input: {
   }
   for (const entry of input.entries) {
     input.onProgress?.(`storing ${entry.key} in ${runtimeScopeLabel(input.scope)}`)
-    nextConfig = setRuntimeConfigValue(nextConfig, entry.key, entry.value)
+    nextConfig = setRuntimeConfigValue(input.agent, nextConfig, entry.key, entry.value)
   }
   const stored = input.scope === "machine"
     ? await mergeMachineRuntimeCredentialConfig(input.agent, machineId!, nextConfig, providerCliNow(input.deps))
