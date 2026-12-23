@@ -41,7 +41,7 @@ export const OWN_PERSONA_NOTE_REFUSAL =
   "that note is about my own personality or voice, not about this person, so it belongs in my psyche, not in a friend note. what i learn about how the house works goes into psyche/TACIT.md, and the rest of my psyche changes when my owner asks me directly. a note about the person themselves (their facts, preferences, voice, a character in a game) saves normally.";
 
 // An unknown name is answered with the names that do load, so the fix needs no other tool: a profile may hold load_skill
-// without list_skills (the Sanctuary owner profile does), and the folder paths only invited the agent to go and look.
+// without list_skills (the Butler's owner profile does), and the folder paths only invited the agent to go and look.
 function skillNotFound(name: string, error: unknown): string {
   let names: string[];
   try {
@@ -427,13 +427,13 @@ export const notesToolDefinitions: ToolDefinition[] = [
       function: {
         name: "save_friend_note",
         description:
-          "save something i learned about my friend: type name (display name), tool_preference, or note. Sanctuary relationship preferences take source stated (they said it), observed (my revisable inference) or default, and only keys communication or timing. Any friend may save key reachChannel (with source): bluebubbles or teams, the channel to reach them on outside a conversation. A note grants no authority; authority lives in steward policy. override=true replaces an existing value.",
+          "save something i learned about my friend: type name (display name), tool_preference, or note. In a chat scoped to a relationship, preferences take source stated (they said it), observed (my revisable inference) or default, and only keys communication or timing. Any friend may save key reachChannel (with source): bluebubbles or teams, the channel to reach them on outside a conversation. A note grants no authority; authority lives in steward policy. override=true replaces an existing value.",
         parameters: {
           type: "object",
           properties: {
             type: { type: "string", enum: ["name", "tool_preference", "note"], description: "what kind of information to save" },
             key: { type: "string", description: "category key (required for tool_preference and note)" },
-            source: { type: "string", enum: ["stated", "observed", "default"], description: "preference provenance; required for Sanctuary relationship preferences and for reachChannel" },
+            source: { type: "string", enum: ["stated", "observed", "default"], description: "preference provenance; required in a chat scoped to a relationship and for reachChannel" },
             content: { type: "string", description: "the value to save" },
             override: { type: "string", enum: ["true", "false"], description: "set to 'true' to overwrite an existing value" },
           },
@@ -470,7 +470,7 @@ export const notesToolDefinitions: ToolDefinition[] = [
         return withCode("i can only reach people on bluebubbles or teams", "invalid-reach-channel");
       }
       if (hasRelationshipProfile && a.type === "tool_preference" && !isReachChannel && !["communication", "timing"].includes(a.key ?? "")) {
-        return withCode("Sanctuary relationship preferences are limited to communication or timing; desired state and action authority belong in steward policy", "preference-not-allowed");
+        return withCode("relationship preferences are limited to communication or timing; desired state and action authority belong in steward policy", "preference-not-allowed");
       }
       if (actor?.trustLevel === "friend" && (actor.friendId !== friendId || a.type !== "tool_preference" || !["communication", "timing", "reachChannel"].includes(a.key ?? ""))) {
         return withCode("household members may only save their own communication or timing preferences; preferences never grant authority", "preference-not-allowed");

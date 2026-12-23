@@ -43,8 +43,8 @@ function safeGetAgentRoot(): string | undefined {
   }
 }
 
-/** Channels a Sanctuary turn can arrive on from the host itself, not from a remote party. */
-const SANCTUARY_LOCAL_CHANNELS: ReadonlySet<string> = new Set(["inner", "cli", "mcp"])
+/** Channels a turn can arrive on from the host itself, not from a remote party. */
+const HOST_LOCAL_CHANNELS: ReadonlySet<string> = new Set(["inner", "cli", "mcp"])
 
 // Re-export types and constants used by the rest of the codebase
 export { tools, settleTool, observeTool, ponderTool, restTool, speakTool } from "./tools-base";
@@ -127,11 +127,11 @@ export function selectToolsForChannel(
   // (Telegram, A2A, any future remote sense) then gets no tools at all without a known capability profile. Only its
   // own local channels (the inner loop and the host-local CLI/MCP) keep the unscoped tool set.
   const channel = capabilities?.channel
-  const remote = channel !== undefined && !SANCTUARY_LOCAL_CHANNELS.has(channel)
+  const remote = channel !== undefined && !HOST_LOCAL_CHANNELS.has(channel)
   const product = productTools(context?.agentName)
-  const sanctuary = (product?.relationshipScoped === true && (relationship !== undefined || remote))
+  const scoped = (product?.relationshipScoped === true && (relationship !== undefined || remote))
     || isRelationshipProfile(profileId)
-  const knownSanctuaryProfile = isRelationshipProfile(profileId)
+  const knownProfile = isRelationshipProfile(profileId)
   const mcp = mcpManager ? mcpToolsAsDefinitions(mcpManager) : []
   const native = [...baseToolDefinitions, ...additionalDefinitions]
   const productDefinitions = productToolDefinitions()
@@ -141,7 +141,7 @@ export function selectToolsForChannel(
   ])
   // A scoped turn starts from nothing: its whole menu is what the product gives that relationship.
   let ordinary: ToolDefinition[] = []
-  if (!sanctuary) {
+  if (!scoped) {
     const available = new Set(capabilities?.availableIntegrations ?? [])
     const integrations = [...teamsToolDefinitions, ...adoSemanticToolDefinitions, ...githubToolDefinitions]
       .filter(() => available.size > 0)
@@ -166,7 +166,7 @@ export function selectToolsForChannel(
     ]
   }
   const added = productToolSelection(context?.agentName, {
-    channel, relationshipScoped: sanctuary, providerCapabilities,
+    channel, relationshipScoped: scoped, providerCapabilities,
     context: { ...context, context: _context ?? context?.context },
     core: native, mcp,
   })
@@ -182,7 +182,7 @@ export function selectToolsForChannel(
   }
   // A product adds to a turn's menu but never widens one core scoped to nothing: a scoped turn without a known profile gets none.
   // It may name a core tool the turn already has, which stays listed once.
-  if (!sanctuary || knownSanctuaryProfile) ordinary.push(...added.filter((definition) => !ordinary.includes(definition)))
+  if (!scoped || knownProfile) ordinary.push(...added.filter((definition) => !ordinary.includes(definition)))
   const inner = capabilities?.channel === "inner"
   const habit = context?.habitSession
   if (inner) {
@@ -205,7 +205,7 @@ export function selectToolsForChannel(
     ...(context?.noSend ? [] : [ponderTool]),
     ...(inner ? [restTool] : [observeTool, offersCheckBack ? settleCheckBackTool : settleTool]),
     ...(offersMidTurnSpeech(capabilities) ? [speakTool] : []),
-  ].filter((tool) => (!sanctuary || knownSanctuaryProfile)
+  ].filter((tool) => (!scoped || knownProfile)
     && (!relationship || relationship.advertisedToolNames.includes(tool.function.name))
     && (!context?.allowedEngineTools || context.allowedEngineTools.includes(tool.function.name)))
   return Object.freeze({
@@ -479,7 +479,7 @@ export async function preflightToolCall(name: string, args: Record<string, strin
 
     const risk = riskProfileForTool(def, name, args)
     const orientationPolicy = ctx?.orientationFrame?.actionPolicy
-    // A family speaker's hold is advice; a relationship-scoped turn (Sanctuary) always enforces it.
+    // A family speaker's hold is advice; a relationship-scoped turn always enforces it.
     if (orientationPolicy?.mode === "correction_hold" && (!orientationPolicy.advisory || ctx?.relationshipAuthorization)
       && orientationPolicyBlocks(risk, orientationPolicy.blockedMutationKinds)) {
       emitNervesEvent({

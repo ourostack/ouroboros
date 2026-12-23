@@ -274,7 +274,7 @@ describe("notes/friend tools", () => {
     expect(friendStore.put).not.toHaveBeenCalled()
   })
 
-  it("keeps Sanctuary relationship preferences within the canonical categories", async () => {
+  it("keeps relationship preferences within the canonical categories", async () => {
     const { execTool } = await import("../../repertoire/tools")
     const friend = makeFriend({ capabilityProfileId: "sanctuary-household" } as Partial<FriendRecord>)
     const friendStore = {
@@ -298,7 +298,7 @@ describe("notes/friend tools", () => {
       friendStore,
     })
 
-    expect(result).toBe("Sanctuary relationship preferences are limited to communication or timing; desired state and action authority belong in steward policy (code: preference-not-allowed)")
+    expect(result).toBe("relationship preferences are limited to communication or timing; desired state and action authority belong in steward policy (code: preference-not-allowed)")
     expect(await execTool("save_friend_note", {
       type: "tool_preference",
       source: "stated",
@@ -310,7 +310,7 @@ describe("notes/friend tools", () => {
         channel: { channel: "telegram", availableIntegrations: [], supportsMarkdown: true, supportsStreaming: false, supportsRichCards: false, maxMessageLength: 4096 },
       },
       friendStore,
-    })).toBe("Sanctuary relationship preferences are limited to communication or timing; desired state and action authority belong in steward policy (code: preference-not-allowed)")
+    })).toBe("relationship preferences are limited to communication or timing; desired state and action authority belong in steward policy (code: preference-not-allowed)")
     expect(friendStore.put).not.toHaveBeenCalled()
   })
 
