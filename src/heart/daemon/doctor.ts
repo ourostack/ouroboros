@@ -42,6 +42,7 @@ import { loadOrCreateMachineIdentity } from "../machine-identity"
 import { withV1LaneKeys } from "../lane-keys"
 import { createDegradedHabitFile, parseHabitFile, type HabitFile } from "../habits/habit-parser"
 import { parseCadenceToCron } from "./cadence"
+import { isV2Bundle } from "./v2-daemon"
 import { defaultServicePath } from "./linux-service"
 import { DEFAULT_MAX_LOG_SIZE_BYTES } from "../../nerves"
 import { readRsvpConfig, validateRsvpReadiness, type RsvpNativeConfig, type RsvpReadinessCheck } from "../../rsvp/config"
@@ -603,6 +604,16 @@ export async function checkSenses(deps: DoctorDeps): Promise<DoctorCategory> {
           status: "pass",
           detail: senseObj.enabled ? "enabled" : "disabled",
         })
+      }
+
+      const bundleRoot = `${deps.bundlesRoot}/${agentDir}`
+      if (sense === "bluebubbles" && senseObj.enabled === true && isV2Bundle(bundleRoot)) {
+        checks.push({
+          label: `${agentDir} bluebubbles config`,
+          status: "pass",
+          detail: `not checked here, because ouro-v2 runs it; run: ouro-v2 doctor --bundle '${bundleRoot}'`,
+        })
+        continue
       }
 
       if (sense === "bluebubbles" && senseObj.enabled === true) {
