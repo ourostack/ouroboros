@@ -5,9 +5,9 @@ import { selectToolsForChannel } from "../../../repertoire/tools"
 import { continuityToolDefinitions } from "../../../repertoire/tools-continuity"
 import { parseToolArguments } from "../../../senses/voice/twilio-phone"
 import { getChannelCapabilities } from "@ouro.bot/friends"
-import { useRelationshipRoles } from "../../test-helpers/relationship-roles"
+import { useButlerProduct } from "../../test-helpers/butler-product"
 
-useRelationshipRoles()
+useButlerProduct()
 
 const FORBIDDEN = ["oneOf", "anyOf", "allOf", "enum", "const", "not"]
 

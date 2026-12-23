@@ -1,4 +1,5 @@
-import { withCode, type ToolDefinition } from "./tools-base"
+import { withCode } from "./tool-error-code"
+import type { ToolDefinition } from "./tools-base"
 import { assertNotReplayIdentity, readStewardPolicy, updateStewardPolicy, type StewardPolicyMutation } from "../heart/steward-policy"
 import { emitNervesEvent } from "../nerves/runtime"
 

@@ -59,9 +59,9 @@ import { readObligations } from "../../arc/obligations"
 import { claimExternalEvent, readExternalEventRecord, recordExternalEvent } from "../../heart/external-events/router"
 import * as relationshipAuthorizationOwner from "../../repertoire/relationship-authorization"
 import type { ToolContext } from "../../repertoire/tools-base"
-import { useRelationshipRoles } from "../test-helpers/relationship-roles"
+import { useButlerProduct } from "../test-helpers/butler-product"
 
-useRelationshipRoles()
+useButlerProduct()
 
 const LIVE_SERVER_ID = `${"a".repeat(64)}:vars`
 
@@ -80,7 +80,7 @@ const currentOwnerRequester = { kind: "owner" as const, friendId: "ari", profile
 
 function ownerContext(agentRoot: string) {
   return {
-    signin: async () => undefined, agentName: "testagent", agentRoot, currentSession: { ...currentOwnerRequester.origin },
+    signin: async () => undefined, agentName: "butler", agentRoot, currentSession: { ...currentOwnerRequester.origin },
     relationshipAuthorization: {
       profileId: "sanctuary-owner", requestId: "request-2", authorizedContextScopes: [], advertisedToolNames: ["unraid_restart_container"],
       actor: { friendId: "ari", trustLevel: "family" as const, sessionEventId: "evt-2" },
@@ -931,7 +931,7 @@ describe("Unraid typed read tools", () => {
     const authorizeTool = vi.fn(async () => ({ allowed: true as const, receiptId: "household-request-authorization", profileVersion: 1 }))
     const context = {
       signin: async () => undefined,
-      agentName: "testagent",
+      agentName: "butler",
       agentRoot,
       currentSession: { friendId: "brother", channel: "telegram", key: "telegram:777:888", sessionPath: path.join(agentRoot, "session.json") },
       relationshipAuthorization: {
@@ -978,7 +978,7 @@ describe("Unraid typed read tools", () => {
     const restartContainer = failure === "reported failure"
       ? vi.fn(async () => ({ ok: false, error: { message: "still down" } }))
       : vi.fn(async () => { throw new Error("restart transport failed") })
-    const context = { signin: async () => undefined, agentName: "testagent", agentRoot,
+    const context = { signin: async () => undefined, agentName: "butler", agentRoot,
       currentSession: { friendId: "brother", channel: "telegram", key: "telegram:777:888", sessionPath: path.join(agentRoot, "session.json") },
       relationshipAuthorization: { profileId: "sanctuary-household", requestId: `request-${failure}`, authorizedContextScopes: ["own_requests"], advertisedToolNames: ["unraid_restart_container"],
         actor: { friendId: "brother", trustLevel: "friend" as const, sessionEventId: "evt-request" }, authorizeTool: async () => ({ allowed: true as const, receiptId: "request-auth", profileVersion: 1 }) },

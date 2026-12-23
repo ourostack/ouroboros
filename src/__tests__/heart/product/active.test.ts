@@ -205,7 +205,7 @@ describe("the product seam", () => {
     const definition = { tool: { type: "function", function: { name: "helper_tool" } }, ax: { id: "tool:helper_tool" } } as unknown as ToolDefinition
     const select = vi.fn((_input: ProductToolSelectionInput): readonly ToolDefinition[] => [definition])
     const tools = { definitions: [definition], relationshipScoped: true, select }
-    const input = { channel: "inner", relationshipScoped: false, providerCapabilities: undefined, context: {}, registered: () => undefined }
+    const input = { channel: "inner", relationshipScoped: false, providerCapabilities: undefined, context: {}, core: [], mcp: [] }
     expect(productToolDefinitions()).toEqual([])
     expect(productToolSelection("helper", input)).toEqual([])
     loadProduct(PATH, () => ({ product }))
@@ -228,7 +228,7 @@ describe("the product seam", () => {
     let thrown: unknown = new Error("binding is unreadable")
     const tools = { definitions: [], select: () => { throw thrown } }
     loadProduct(PATH, () => ({ product: { ...product, tools } }))
-    const input = { channel: "telegram", relationshipScoped: true, providerCapabilities: undefined, context: {}, registered: () => undefined }
+    const input = { channel: "telegram", relationshipScoped: true, providerCapabilities: undefined, context: {}, core: [], mcp: [] }
     expect(() => productToolSelection("helper", input)).toThrow("binding is unreadable")
     thrown = "not an error"
     expect(() => productToolSelection("helper", input)).toThrow("not an error")

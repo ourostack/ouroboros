@@ -14,6 +14,10 @@ import type { OuroProduct, ProductHabitRunInput, ProductRelationships, ProductRe
 import type { ToolDefinition } from "../repertoire/tools-base"
 import type { ButlerVisibilitySection } from "../repertoire/butler-status"
 import { rootHostToolDefinition, selectRootHostTool } from "../repertoire/tools-sanctuary-host"
+import { chatToolDefinitions } from "../repertoire/tools-chat"
+import { houseCareToolDefinitions } from "../repertoire/tools-house-care"
+import { stewardPolicyToolDefinition } from "../repertoire/tools-steward-policy"
+import { unraidToolDefinitions } from "../repertoire/tools-unraid"
 import { readOrCreateTelegramIdentityKey } from "../senses/telegram-identity-key"
 import { DEFAULT_SANCTUARY_HOUSE, readSanctuaryHouse } from "../senses/sanctuary-house"
 import { presentSanctuaryDownloadCreditReply } from "../senses/sanctuary-download-credit-presentation"
@@ -31,8 +35,8 @@ function cronFingerprintScenario(agent: string): SanctuaryAcceptanceMarker | nul
  * Butler. During the cron-fingerprint acceptance run it also records the liveness receipt that proves the fire was the
  * scheduler's and did no paid work.
  */
-// The Butler's runtime is loaded at its first use, not with the product: it imports Sanctuary's whole tool registry, and every
-// process on the image (each CLI command, the scheduler's poke) loads the product.
+// The Butler's runtime is loaded at its first use, not with the product: most processes on the image (each CLI command, the
+// scheduler's poke) load the product and never need the runtime.
 async function sanctuaryRuntime(): Promise<typeof import("../senses/sanctuary-runtime")> {
   return import("../senses/sanctuary-runtime")
 }
@@ -43,7 +47,7 @@ async function runSanctuaryHealth(input: ProductHabitRunInput): Promise<DaemonRe
   const before = schedulerScenario ? readSanctuaryHealthCursor(agentRoot) : null
   let providerInvocationCount = 0
   let privateTurnCount = 0
-  // Loaded here, not with the product: it imports Sanctuary's tool registry.
+  // Loaded here, not with the product: only this habit needs it.
   const { runSanctuaryHealthHabit } = await import("../senses/sanctuary-health-runner")
   const result = await runSanctuaryHealthHabit(input.agent, {
     submitEvidence: input.submitExternalEvent,
@@ -75,12 +79,6 @@ async function runSanctuaryHealth(input: ProductHabitRunInput): Promise<DaemonRe
   }
   return result
 }
-
-/**
- * The house-care tools the Butler's own scheduled turns get (tools-house-care.ts). Named, not imported: their module loads
- * core's whole tool registry, and every process on the image loads the product. Core registers them, so a turn gets core's own.
- */
-export const BUTLER_HOUSE_CARE_TOOL_NAMES = ["house_sweep", "house_digest_send"] as const
 
 export const BUTLER_RELATIONSHIPS = {
   owner: "sanctuary-owner",
@@ -123,20 +121,77 @@ export async function butlerTurnContracts(input: ProductTurnContractsInput): Pro
   return { contracts, ...(fullVisibility ? { emptyResponseFallback: fullVisibility.emptyResponseFallback } : {}) }
 }
 
-/** The tools the Butler adds to a turn's menu: the root-host tool in the owner's Telegram chat, and house care on its own private turns. */
+/** Core tools every relationship's menu starts from; the profile's own list narrows it. */
+const BUTLER_RELATIONSHIP_BASE_TOOLS: ReadonlySet<string> = new Set([
+  // The chat actions, which only the chat a turn came from offers.
+  ...chatToolDefinitions.map((definition) => definition.tool.function.name),
+  "external_event_disposition",
+  "query_active_work",
+  "save_friend_note",
+  "telegram_contact_manage",
+  "query_cares",
+  "care_manage",
+  "await_condition",
+  "report_failure",
+  "resolve_await",
+  "cancel_await",
+  "list_recent_attachments",
+  "materialize_attachment",
+  "describe_image",
+  "send_message",
+])
+
+/**
+ * Sanctuary tool names that the packaged owner profile authorizes but that are
+ * supplied at runtime by the packaged `media` MCP server rather than by a native
+ * definition. They resolve only when an MCP manager is attached to the turn, so
+ * containment audits that select tools without one must exclude them before
+ * comparing the profile against the resolved schema list.
+ */
+export const SANCTUARY_MCP_PROVIDED_TOOLS: ReadonlySet<string> = new Set([
+  "media_search", "media_request", "media_request_status",
+  "media_diagnose_and_fix", "media_chain_health", "media_play_or_resolve",
+  "media_search_now", "media_queue", "media_blocklist_stalled", "media_episodes", "media_monitor", "media_watch_history", "media_indexer_search", "media_release_search", "media_release_grab", "media_blocklist", "media_manual_import", "media_quality_profile", "media_release_profile", "media_fill_missing",
+])
+
+/** Core tools only the owner and the agents trusted as family get. */
+export const SANCTUARY_OWNER_ADDITIONS: ReadonlySet<string> = new Set([
+  "shell", "shell_status", "shell_tail", "read_file", "write_file", "edit_file", "glob", "grep",
+  "web_search", "search_facts", "consult_diary", "consult_notes", "get_friend_note",
+  "session_summary", "query_session", "set_reasoning_effort", "restart_runtime", "revive_sense",
+  "ls", "fetch_url", "note", "diary_write", "load_skill", "failure_reports",
+])
+
+/** The bundle sync tools, granted to the Sanctuary owner alone. */
+const BUTLER_OWNER_SYNC_TOOLS: ReadonlySet<string> = new Set(["bundle_push", "bundle_pull_rebase"])
+
+/** The menu a relationship starts from: the house's tools and the core tools that role may use. Its profile's own tool list then narrows it. */
+function relationshipMenu(input: ProductToolSelectionInput, profileId: string | undefined): readonly ToolDefinition[] {
+  const owner = profileId === BUTLER_RELATIONSHIPS.owner
+  // A trusted peer agent acting for the owner gets the owner's chat tool menu. Host execution and approval-gated routine
+  // actions stay Telegram-owner-only: the host tool is only ever added on the Telegram channel, and the peer profile omits them.
+  const ownerLike = owner || profileId === BUTLER_RELATIONSHIPS.agentPeer
+  const core = (names: ReadonlySet<string>) => input.core.filter((definition) => names.has(definition.tool.function.name))
+  // A friend gets only the Butler's own media server, and of it only what the profile lists;
+  // mcp-write-guard keeps the family-only arguments to family.
+  const friendMcp = profileId === BUTLER_RELATIONSHIPS.household
+    ? input.mcp.filter((definition) => definition.mcpBinding?.server === "media" && definition.mcpBinding.source === "builtin") : []
+  return [
+    ...core(ownerLike ? new Set([...BUTLER_RELATIONSHIP_BASE_TOOLS, ...SANCTUARY_OWNER_ADDITIONS]) : BUTLER_RELATIONSHIP_BASE_TOOLS),
+    ...unraidToolDefinitions, stewardPolicyToolDefinition, ...(ownerLike ? houseCareToolDefinitions : []),
+    ...(owner ? core(BUTLER_OWNER_SYNC_TOOLS) : []),
+    ...(ownerLike ? input.mcp : friendMcp),
+  ]
+}
+
+/** The Butler's menu for a turn: a relationship's own, the root-host tool in the owner's Telegram chat, and house care on its own private turns. */
 export function selectButlerTools(input: ProductToolSelectionInput): readonly ToolDefinition[] {
-  if (input.channel === "telegram") {
-    // Offered only when this turn carries the owner's current, verified request; selectRootHostTool says so.
-    const hostTool = selectRootHostTool(input.context, input.providerCapabilities)
-    return hostTool ? [hostTool] : []
-  }
   // The Butler's own scheduled turns (the daily house-care await) carry no relationship, so they cannot take the owner profile's menu.
-  if (input.channel !== "inner" || input.relationshipScoped) return []
-  return BUTLER_HOUSE_CARE_TOOL_NAMES.map((name) => {
-    const definition = input.registered(name)
-    if (!definition) throw new Error(`the Butler's house-care tool ${name} is not registered`)
-    return definition
-  })
+  if (!input.relationshipScoped) return input.channel === "inner" ? houseCareToolDefinitions : []
+  const menu = relationshipMenu(input, input.context.relationshipAuthorization?.profileId)
+  // Offered only when this turn carries the owner's current, verified request; selectRootHostTool says so.
+  const hostTool = input.channel === "telegram" ? selectRootHostTool(input.context, input.providerCapabilities) : undefined
+  return hostTool ? [...menu, hostTool] : menu
 }
 
 /**
@@ -163,9 +218,9 @@ export const product: OuroProduct = {
   },
   // J4: every turn gets the house runtime its tools read, and the answer gates the Butler opts in to.
   turnContext: async ({ agentName }) => (await sanctuaryRuntime()).createSanctuaryToolContext(agentName),
-  // J3: remote and relationship turns get only the relationship menu; the root-host tool is the Butler's own.
+  // J3: the house's tools are the Butler's own, and remote and relationship turns get only the menu it gives that relationship.
   tools: {
-    definitions: [rootHostToolDefinition],
+    definitions: [rootHostToolDefinition, ...unraidToolDefinitions, stewardPolicyToolDefinition, ...houseCareToolDefinitions],
     relationshipScoped: true,
     select: selectButlerTools,
   },

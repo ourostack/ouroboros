@@ -30,7 +30,7 @@ const temporaryDefinitions: ToolDefinition[] = []
 
 function relationshipContext(profileId: string, extra: string[] = []): ToolContext {
   return {
-    ...MCP_CONTEXT,
+    ...MCP_CONTEXT, agentName: "sanctuary",
     relationshipAuthorization: {
       profileId,
       authorizedContextScopes: [],

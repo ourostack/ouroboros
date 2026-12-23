@@ -10,6 +10,15 @@ import { emitNervesEvent } from "../nerves/runtime"
 import type { ToolContext } from "./tools-base"
 import { hasRelationshipRole, relationshipProfileId, requiredRelationshipProfileId } from "../heart/product/active"
 
+/** The friend id of the agent talking to itself: every private-runtime turn (awaits and its own reflection) runs with this friend. */
+export const SELF_FRIEND_ID = "self"
+
+export function routineActionDenied(reason: string): string {
+  const message = reason.slice(0, 500)
+  emitNervesEvent({ component: "repertoire", event: "repertoire.routine_action_denied", message: "routine action denied", meta: { reason: message } })
+  return JSON.stringify({ ok: false, error: { code: "routine_action_denied", message, degraded: true } })
+}
+
 export function routineActionRequester(ctx?: ToolContext, eventTarget?: { friendId: string; target: { id: string; name: string } }): RoutineActionRequester | null {
   const relationship = ctx?.relationshipAuthorization
   if (!relationship) return null

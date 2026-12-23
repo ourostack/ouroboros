@@ -24,7 +24,8 @@ import { emitNervesEvent } from "../../nerves/runtime"
 import type { TelegramUpdate } from "../../senses/telegram-client"
 import { openSanctuaryResidentAuthority } from "../../senses/sanctuary-authority-resident"
 import { loadRelationshipCapabilityRegistry } from "../../repertoire/relationship-authorization"
-import { SANCTUARY_OWNER_ADDITIONS, resolveToolDefinition, selectToolsForChannel, toolSelectionSchemas } from "../../repertoire/tools"
+import { SANCTUARY_OWNER_ADDITIONS } from "../../products/butler"
+import { resolveToolDefinition, selectToolsForChannel, toolSelectionSchemas } from "../../repertoire/tools"
 import type { ProviderCapability } from "../core"
 
 const MAX_ADAPTER_OUTPUT = 1_048_576

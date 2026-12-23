@@ -16,8 +16,12 @@ const SRC = path.resolve(process.cwd(), "src")
 /** The Butler image's own healthcheck and mount audit. Only that image and its host scripts run them; their paths stay until the Butler has its own repo. */
 const BUTLER_CONTAINER_FILES = new Set(["heart/daemon/container-healthcheck", "heart/daemon/container-spec-auditor", "heart/daemon/container-spec-auditor-main"])
 
+/** The house's tools: the Butler's, under names from before it had its own product. Only the Butler imports them; they move with it to its own repo.
+ * unraid-client and unraid-restart join them once core's restart approval moves behind the seam. */
+const BUTLER_TOOL_FILES = new Set(["repertoire/house-sweep", "repertoire/tools-house-care", "repertoire/tools-steward-policy", "repertoire/tools-unraid"])
+
 function isButlerCode(relative: string): boolean {
-  return /sanctuary|butler/i.test(relative) || relative.startsWith("products/") || BUTLER_CONTAINER_FILES.has(relative)
+  return /sanctuary|butler/i.test(relative) || relative.startsWith("products/") || BUTLER_CONTAINER_FILES.has(relative) || BUTLER_TOOL_FILES.has(relative)
 }
 
 function sourceFiles(dir: string): string[] {
@@ -90,7 +94,7 @@ describe("core harness files and Butler code (M3)", () => {
 })
 
 /** Butler code whose file names don't say so yet. It moves behind the product's tools next, and its line goes with it. */
-const BUTLER_CODE_WITH_CORE_NAMES = ["eval/transport/telegram-turn", "heart/steward-policy", "repertoire/tools-house-care", "repertoire/tools-steward-policy"]
+const BUTLER_CODE_WITH_CORE_NAMES = ["eval/transport/telegram-turn", "heart/steward-policy"]
 
 describe("core harness files and the Butler's relationship profiles (M3)", () => {
   const PROFILE = /["'`]sanctuary-(?:owner|household|event|agent-peer)["'`]|startsWith\(["']sanctuary-["']\)/u

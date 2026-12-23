@@ -17,6 +17,9 @@ import {
 import { acquireSessionTurnLease } from "../../mind/session-transaction"
 import { resolveToolDefinition } from "../../repertoire/tools"
 import { stewardPolicyToolDefinition } from "../../repertoire/tools-steward-policy"
+import { useButlerProduct } from "../test-helpers/butler-product"
+
+useButlerProduct()
 
 vi.mock("node:fs", async (importOriginal) => {
   const actual = await importOriginal<typeof import("node:fs")>()
