@@ -15,6 +15,7 @@ pub(crate) mod child_registry;
 use crate::ENGINE_NAME;
 use crate::ENGINE_VERSION;
 use crate::SessionLocks;
+use crate::SessionMediaExecutor;
 use crate::credentials::{CredentialLookup, CredentialManager};
 use crate::hands::mcp_client::McpClientTools;
 use crate::hands::memory_tools::MemoryTools;
@@ -1946,6 +1947,7 @@ pub struct DaemonSubagentRuntime {
     pub rng: Arc<dyn Rng>,
     pub telemetry: Arc<dyn TelemetrySink>,
     pub store: Arc<ArcStore>,
+    pub bundle_root: PathBuf,
     pub base: TurnConfig,
     pub max_depth: u32,
 }
@@ -2019,8 +2021,14 @@ fn run_child(
 ) -> SubagentResult {
     let approvals = MemoryApprovalStore::default();
     let child_tools = NarrowedTools::new(Arc::clone(&rt.tools), spec.allowed_tools.clone());
+    let model = SessionMediaExecutor::new(
+        rt.model.as_ref(),
+        &rt.bundle_root,
+        rt.telemetry.as_ref(),
+        rt.clock.as_ref(),
+    );
     let deps = TurnDeps {
-        model: rt.model.as_ref(),
+        model: &model,
         tools: &child_tools,
         hooks: &rt.hooks,
         policy: &rt.policy,
