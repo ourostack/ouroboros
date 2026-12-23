@@ -183,14 +183,24 @@ fn green(lines: &[(String, bool)]) -> BTreeSet<String> {
         .collect()
 }
 
+/// Why [`restart_onto`] stopped, and how many agents it had restarted by then (counting the
+/// one it stopped at when it restarted that one).
+#[derive(Debug)]
+struct Halt {
+    restarted: usize,
+    why: String,
+    /// The agent kept running a turn, so it was left alone: nothing says the build is bad.
+    busy: bool,
+}
+
 /// Restarts each of `agents` onto `commit`, once none runs a turn, and waits until it runs that
-/// build with every area of `before` still green. Answers why one did not.
+/// build with every area of `before` still green.
 fn restart_onto(
     host: &dyn Host,
     agents: &[(Agent, BTreeSet<String>)],
     commit: &str,
-) -> Result<(), String> {
-    for (agent, before) in agents {
+) -> Result<(), Halt> {
+    for (done, (agent, before)) in agents.iter().enumerate() {
         let mut idle = false;
         for _ in 0..LOOKS {
             idle = match host.live(agent) {
@@ -204,10 +214,18 @@ fn restart_onto(
             host.pause(LOOK_EVERY);
         }
         if !idle {
-            return Err(format!("{} kept running a turn for an hour", agent.name));
+            return Err(Halt {
+                restarted: done,
+                why: format!("{} kept running a turn for an hour", agent.name),
+                busy: true,
+            });
         }
-        host.restart(agent)
-            .map_err(|e| format!("{} did not restart: {e}", agent.name))?;
+        // A failed restart may have stopped the daemon, so it counts as restarted.
+        host.restart(agent).map_err(|e| Halt {
+            restarted: done + 1,
+            why: format!("{} did not restart: {e}", agent.name),
+            busy: false,
+        })?;
         let mut why = String::new();
         for look in 0..SETTLE_LOOKS {
             if look > 0 {
@@ -235,7 +253,11 @@ fn restart_onto(
             );
         }
         if !why.is_empty() {
-            return Err(why);
+            return Err(Halt {
+                restarted: done + 1,
+                why,
+                busy: false,
+            });
         }
     }
     Ok(())
@@ -250,8 +272,13 @@ pub(crate) fn run(host: &dyn Host) -> Done {
             .find(|a| !a.auto_update)
             .map(|a| Done::Held(a.name.clone()))
     };
-    if let Some(done) = held(&host.agents()) {
+    let none = || Done::Failed("no agent's LaunchAgent starts this install".into());
+    let agents = host.agents();
+    if let Some(done) = held(&agents) {
         return done;
+    }
+    if agents.is_empty() {
+        return none();
     }
     let mut state = host.state();
     let tag = match host.newer() {
@@ -277,6 +304,9 @@ pub(crate) fn run(host: &dyn Host) -> Done {
         let agents = host.agents();
         if let Some(done) = held(&agents) {
             return done;
+        }
+        if agents.is_empty() {
+            return none();
         }
         match at_lull(host, &agents, state.seen_ms) {
             Ok(()) => break agents,
@@ -307,17 +337,21 @@ pub(crate) fn run(host: &dyn Host) -> Done {
     }
     let checked = match host.installed() {
         Some((_, commit)) => restart_onto(host, &running, &commit),
-        None => Err(format!(
-            "{tag} was installed and its build could not be read"
-        )),
+        None => Err(Halt {
+            restarted: 0,
+            why: format!("{tag} was installed and its build could not be read"),
+            busy: false,
+        }),
     };
-    let Err(why) = checked else {
+    let Err(halt) = checked else {
         state = State::default();
         host.save(&state);
         return Done::Installed(tag);
     };
-    let only_build: Vec<(Agent, BTreeSet<String>)> = running
+    // Only the agents it restarted run the new build; the rest still run the old one.
+    let restarted: Vec<(Agent, BTreeSet<String>)> = running
         .iter()
+        .take(halt.restarted)
         .map(|(a, _)| (a.clone(), BTreeSet::new()))
         .collect();
     let back = host
@@ -326,7 +360,12 @@ pub(crate) fn run(host: &dyn Host) -> Done {
             Some((_, commit)) if commit == from_commit => Ok(()),
             _ => Err(format!("{from} is not what is installed")),
         })
-        .and_then(|()| restart_onto(host, &only_build, &from_commit));
+        .and_then(|()| restart_onto(host, &restarted, &from_commit).map_err(|h| h.why));
+    let why = halt.why;
+    if halt.busy && back.is_ok() {
+        // The build was never judged: it is tried again at the next lull.
+        return Done::Waiting(format!("{tag} was put back for now: {why}"));
+    }
     let failed = Failure {
         tag: tag.clone(),
         from: from.clone(),
@@ -431,6 +470,9 @@ pub(crate) fn read_state() -> State {
 /// This Mac, with the install the job's own program is in.
 struct Mac {
     dir: PathBuf,
+    /// The bundle of the agent whose daemon started the job, which may live outside
+    /// `~/AgentBundles`.
+    starter: Option<PathBuf>,
     state: PathBuf,
     target: updater::ReleaseTarget,
 }
@@ -480,10 +522,20 @@ impl Host for Mac {
     fn agents(&self) -> Vec<Agent> {
         let home = crate::env_agent_home()
             .or_else(|| crate::user_home_dir().map(|h| h.join("AgentBundles")));
-        let roots = home.and_then(|h| std::fs::read_dir(h).ok());
+        let starter_home = self
+            .starter
+            .as_ref()
+            .and_then(|b| b.parent())
+            .map(Path::to_path_buf);
+        let mut roots: BTreeSet<PathBuf> = BTreeSet::new();
+        for folder in [home, starter_home].into_iter().flatten() {
+            for entry in std::fs::read_dir(folder).into_iter().flatten().flatten() {
+                roots.insert(entry.path());
+            }
+        }
         let here = self.dir.canonicalize().unwrap_or_else(|_| self.dir.clone());
         let mut found = Vec::new();
-        for root in roots.into_iter().flatten().flatten().map(|e| e.path()) {
+        for root in roots {
             if !root.join("agent.json").is_file() {
                 continue;
             }
@@ -665,8 +717,8 @@ fn said(done: &Done) -> (String, bool) {
 
 /// `ouro-v2 update --at-lull`, as the launchd job runs it. Only one runs at a time; the job is
 /// removed once it ends, and the daemon starts it again within the hour.
-pub(crate) fn command() -> ExecResult {
-    let (out, text) = match job() {
+pub(crate) fn command(starter: Option<&str>) -> ExecResult {
+    let (out, text) = match job(starter.map(PathBuf::from)) {
         Ok(done) => {
             let (text, failed) = said(&done);
             let out = if failed {
@@ -705,8 +757,29 @@ pub(crate) fn command() -> ExecResult {
     crate::backup_cli::reply(out, text)
 }
 
-/// Runs the job once, under its lock, and removes it from launchd when it ends.
-fn job() -> Result<Done, String> {
+/// Runs the job once, and removes it from launchd however it ends, since launchd runs a
+/// submitted job again each time it exits. Run by hand, it leaves the launchd job alone.
+fn job(starter: Option<PathBuf>) -> Result<Done, String> {
+    let done = job_once(starter);
+    let now = ouro_arc::format_iso8601_utc(SystemClock.now_ms());
+    let text = match &done {
+        Ok(done) => said(done).0,
+        Err(why) => why.clone(),
+    };
+    let mut stdout = std::io::stdout();
+    let _ = writeln!(stdout, "{now} {text}");
+    let _ = stdout.flush();
+    // launchd names the job a process runs in XPC_SERVICE_NAME.
+    let ours = std::env::var("XPC_SERVICE_NAME").is_ok_and(|job| job == launchd::UPDATE_JOB);
+    if ours {
+        // Ends this process, which is why everything is said first.
+        let _ = launchd::system("launchctl", &["remove", launchd::UPDATE_JOB]);
+    }
+    done
+}
+
+/// One run under the lock.
+fn job_once(starter: Option<PathBuf>) -> Result<Done, String> {
     if !cfg!(target_os = "macos") {
         return Err("automatic updates run under macOS launchd".into());
     }
@@ -719,15 +792,12 @@ fn job() -> Result<Done, String> {
     if lock.try_lock().is_err() {
         return Ok(Done::Waiting("another update is under way".into()));
     }
-    let done = run(&Mac { dir, state, target });
-    let now = ouro_arc::format_iso8601_utc(SystemClock.now_ms());
-    let (text, _) = said(&done);
-    let mut stdout = std::io::stdout();
-    let _ = writeln!(stdout, "{now} {text}");
-    let _ = stdout.flush();
-    // Ends this process when launchd runs it, which is why everything is said first.
-    let _ = launchd::system("launchctl", &["remove", launchd::UPDATE_JOB]);
-    Ok(done)
+    Ok(run(&Mac {
+        dir,
+        starter,
+        state,
+        target,
+    }))
 }
 
 #[cfg(test)]
@@ -956,6 +1026,122 @@ mod tests {
         let before = late.0.now.get();
         assert_eq!(run(&late), Done::Installed(NEW.into()));
         assert_eq!(late.0.now.get(), before + 2 * MIN, "it waited out the turn");
+    }
+
+    #[test]
+    fn a_turn_that_never_ends_puts_the_release_back_without_calling_it_bad() {
+        struct Busy(World);
+        impl Host for Busy {
+            fn now_ms(&self) -> u64 {
+                self.0.now_ms()
+            }
+            fn pause(&self, time: Duration) {
+                self.0.pause(time)
+            }
+            fn agents(&self) -> Vec<Agent> {
+                self.0.agents()
+            }
+            fn live(&self, a: &Agent) -> Live {
+                self.0.live(a)
+            }
+            fn newer(&self) -> Result<Option<String>, String> {
+                self.0.newer()
+            }
+            fn installed(&self) -> Option<(String, String)> {
+                self.0.installed()
+            }
+            fn keep(&self) -> Result<(), String> {
+                self.0.keep()
+            }
+            fn install(&self, tag: &str) -> Result<(), String> {
+                self.0.install(tag)?;
+                *self.0.turns.borrow_mut() = vec![1];
+                Ok(())
+            }
+            fn put_back(&self) -> Result<(), String> {
+                self.0.put_back()
+            }
+            fn restart(&self, a: &Agent) -> Result<(), String> {
+                self.0.restart(a)
+            }
+            fn runs(&self, a: &Agent, c: &str) -> bool {
+                self.0.runs(a, c)
+            }
+            fn lines(&self, a: &Agent) -> Option<Vec<(String, bool)>> {
+                self.0.lines(a)
+            }
+            fn state(&self) -> State {
+                self.0.state()
+            }
+            fn save(&self, s: &State) {
+                self.0.save(s)
+            }
+        }
+        let busy = Busy(World::new(true));
+        let Done::Waiting(why) = run(&busy) else {
+            panic!("a busy agent is never restarted")
+        };
+        assert!(why.contains("kept running a turn"), "{why}");
+        assert_eq!(
+            *busy.0.steps.borrow(),
+            ["keep", "install v2-alpha.48", "put back"],
+            "nothing was restarted"
+        );
+        let state = busy.state();
+        assert_eq!(state.failed, None, "the release is tried again");
+        assert_eq!(state.candidate.as_deref(), Some(NEW));
+    }
+
+    #[test]
+    fn with_no_agent_found_on_the_install_nothing_is_installed() {
+        struct Nobody(World);
+        impl Host for Nobody {
+            fn now_ms(&self) -> u64 {
+                self.0.now_ms()
+            }
+            fn pause(&self, time: Duration) {
+                self.0.pause(time)
+            }
+            fn agents(&self) -> Vec<Agent> {
+                Vec::new()
+            }
+            fn live(&self, a: &Agent) -> Live {
+                self.0.live(a)
+            }
+            fn newer(&self) -> Result<Option<String>, String> {
+                self.0.newer()
+            }
+            fn installed(&self) -> Option<(String, String)> {
+                self.0.installed()
+            }
+            fn keep(&self) -> Result<(), String> {
+                self.0.keep()
+            }
+            fn install(&self, tag: &str) -> Result<(), String> {
+                self.0.install(tag)
+            }
+            fn put_back(&self) -> Result<(), String> {
+                self.0.put_back()
+            }
+            fn restart(&self, a: &Agent) -> Result<(), String> {
+                self.0.restart(a)
+            }
+            fn runs(&self, a: &Agent, c: &str) -> bool {
+                self.0.runs(a, c)
+            }
+            fn lines(&self, a: &Agent) -> Option<Vec<(String, bool)>> {
+                self.0.lines(a)
+            }
+            fn state(&self) -> State {
+                self.0.state()
+            }
+            fn save(&self, s: &State) {
+                self.0.save(s)
+            }
+        }
+        let nobody = Nobody(World::new(true));
+        assert!(matches!(run(&nobody), Done::Failed(_)));
+        assert!(nobody.0.steps.borrow().is_empty());
     }
 
     #[test]

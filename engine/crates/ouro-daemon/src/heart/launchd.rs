@@ -362,7 +362,7 @@ pub fn submit_update(
         return Ok(false);
     }
     let log = update_log(bundle);
-    let log = log.to_string_lossy();
+    let (log, root) = (log.to_string_lossy(), bundle.to_string_lossy());
     let job = [
         "submit",
         "-l",
@@ -375,6 +375,8 @@ pub fn submit_update(
         &args[0],
         "update",
         "--at-lull",
+        "--bundle",
+        &root,
     ];
     run("launchctl", &job).map(|_| true)
 }
@@ -438,7 +440,7 @@ mod tests {
         assert_eq!(submit(&["launchctl list"]), Ok(true));
         assert_eq!(
             calls.borrow().last().unwrap(),
-            "launchctl submit -l bot.ouro.v2.auto-update -o /b/slugger.ouro/state/auto-update.log -e /b/slugger.ouro/state/auto-update.log -- /x/ouro-v2 update --at-lull"
+            "launchctl submit -l bot.ouro.v2.auto-update -o /b/slugger.ouro/state/auto-update.log -e /b/slugger.ouro/state/auto-update.log -- /x/ouro-v2 update --at-lull --bundle /b/slugger.ouro"
         );
         assert_eq!(submit(&[]), Ok(false), "one under way is left to finish");
         assert!(!calls.borrow().iter().any(|c| c.contains("submit")));
