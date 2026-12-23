@@ -291,8 +291,8 @@ pub(crate) fn product_text(html: &str) -> Option<String> {
     ))
 }
 
-/// The page without its unfilled templates (`aok-hidden`) or the price block of each offer that
-/// isn't picked. Other hidden parts stay: the specification table is one until it is opened.
+/// The page without its unfilled templates (`aok-hidden`) or the price blocks of each offer
+/// that isn't picked. Other hidden parts stay: the specification table is one until it is opened.
 fn shown(html: &str) -> String {
     // Scripts hold markup of their own, which would throw off where an element ends.
     let html = strip_tag_blocks(&strip_html_comments(html), "script");
@@ -302,7 +302,7 @@ fn shown(html: &str) -> String {
         out.push_str(before);
         let (attributes, after) = tag.split_once('>').unwrap_or((tag, ""));
         let hidden = attributes.contains("aok-hidden")
-            || attributes.contains("id=\"apex_desktop_") && attributes.contains("display:none");
+            || attributes.contains("_desktop_") && attributes.contains("display:none");
         let name = attributes.split_whitespace().next().unwrap_or_default();
         rest = match hidden.then(|| after_element(after, name)).flatten() {
             Some(after) => after,
@@ -420,7 +420,8 @@ mod tests {
         assert_eq!(product_text(&PAGE.replace("productTitle", "x")), None);
         assert_eq!(product_text("<p>Hello</p>"), None);
     }
-    /// Markup from https://www.amazon.com/dp/B08BFMV68M and B08PP48979 on 2026-12-22.
+    /// Markup from https://www.amazon.com/dp/B08BFMV68M and B08PP48979 on 2026-12-22, and
+    /// B07ZPKN6YR on 2026-12-23.
     #[test]
     fn page_text_leaves_out_unfilled_countdowns_and_the_price_of_an_offer_not_picked() {
         let page = r#"<link rel="canonical" href="https://www.amazon.com/x/dp/B08BFMV68M"/>
@@ -431,6 +432,8 @@ mod tests {
                  style=""><div><span>$53.99</span></div><div>FREE Returns</div></div>
             <div id="apex_desktop_usedAccordionRow"
                  style="display:none;"><script>x = "<div>";</script><div><span>$51.29</span></div><div>FREE Returns</div></div>
+            <div id="reinvent_price_desktop_newAccordionRow"
+                 style="display:none;">Pay $85.65 $145.65 upon approval for Amazon Visa.</div>
             <div style="display:none;">Wattage 1500 watts</div>"#;
         let text = product_text(page).unwrap();
         let (_, body) = text.split_once("From the page:\n").unwrap();
