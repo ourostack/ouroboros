@@ -1,4 +1,4 @@
-import { createHash, randomBytes } from "node:crypto"
+import { createHash, randomInt } from "node:crypto"
 import * as fs from "node:fs"
 import * as path from "node:path"
 import { withFileLock } from "../heart/file-lock"
@@ -95,12 +95,24 @@ function sortedIds(dir: string): string[] {
   return names.filter((name) => name.endsWith(".json") && isOutboxEntryId(name.slice(0, -5))).map((name) => name.slice(0, -5)).sort()
 }
 
+/**
+ * A new entry's id: its time, then a random part. When the same millisecond already has entries, it follows the newest of
+ * them, so it can't overwrite one and the ids keep the order the messages were sent in.
+ */
+function newEntryId(agentRoot: string, friendId: string, now: number): string {
+  const time = String(Math.trunc(now)).padStart(13, "0")
+  const newest = sortedIds(entryDir(agentRoot, friendId)).filter((id) => id.startsWith(`${time}-`)).at(-1)
+  // The random part starts in the lower half, which leaves room above it for far more entries than an outbox holds.
+  const part = newest ? parseInt(newest.slice(14), 16) + 1 : randomInt(0x800000)
+  return `${time}-${part.toString(16).padStart(6, "0")}`
+}
+
 export class FileOutboxStore {
   constructor(private readonly agentRoot: string) {}
 
   /** Adds one entry for `friendId`. The oldest entries beyond the cap are dropped so a peer that never reads cannot fill the disk. */
   append(friendId: string, input: { kind: string; body: string; meta?: Record<string, unknown> }, now: number = Date.now()): OutboxEntry {
-    return this.persistEntry(friendId, input, `${String(Math.trunc(now)).padStart(13, "0")}-${randomBytes(3).toString("hex")}`, now)
+    return this.persistEntry(friendId, input, newEntryId(this.agentRoot, friendId, now), now)
   }
 
   private persistEntry(friendId: string, input: { kind: string; body: string; meta?: Record<string, unknown> }, id: string, now: number): OutboxEntry {
@@ -147,7 +159,7 @@ export class FileOutboxStore {
         const file = onceReceiptFile(this.agentRoot, friendId, dedupeKey)
         let receipt = readOnceReceipt(file)
         if (!receipt) {
-          receipt = { id: `${String(Math.trunc(now)).padStart(13, "0")}-${randomBytes(3).toString("hex")}`, acknowledged: false }
+          receipt = { id: newEntryId(this.agentRoot, friendId, now), acknowledged: false }
           writeOnceReceipt(file, receipt)
         }
         const entry = readEntry(path.join(dir, `${receipt.id}.json`))

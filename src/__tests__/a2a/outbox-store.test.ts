@@ -40,6 +40,15 @@ describe("peer outbox store", () => {
     expect(outbox.list("peer-b").entries.map((entry) => entry.body)).toEqual(["other peer"])
   })
 
+  it("keeps every message sent in the same millisecond, in the order they were sent", () => {
+    const { store: outbox } = store()
+    const bodies = Array.from({ length: 40 }, (_, i) => `message ${i}`)
+    const sent = bodies.map((body) => outbox.append("p", { kind: "k", body }, 1_760_000_000_000))
+    expect(new Set(sent.map((entry) => entry.id)).size).toBe(40)
+    expect(sent.every((entry) => isOutboxEntryId(entry.id))).toBe(true)
+    expect(outbox.list("p", { limit: 50 }).entries.map((entry) => entry.body)).toEqual(bodies)
+  })
+
   it("limits a listing by count and by size, and flags that more remain", () => {
     const { store: outbox } = store()
     for (let i = 0; i < 5; i += 1) outbox.append("p", { kind: "k", body: `body ${i}` }, 1_760_000_000_000 + i)
