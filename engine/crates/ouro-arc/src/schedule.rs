@@ -10,6 +10,7 @@
 use crate::error::{ArcError, Result};
 use crate::store::{ArcStore, KIND_HABIT_RECEIPTS, KIND_SCHEDULED_TASKS, Record};
 use crate::util::{day_from_ms, validate_id};
+use rusqlite::OptionalExtension;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -1390,6 +1391,25 @@ impl ArcStore {
             (a, b) => a.or(b),
         };
         due
+    }
+
+    /// When a person (or another agent) last messaged the agent, or `None` when nobody has: the
+    /// newest inbound on any transport but the agent's own habits, scheduled tasks and
+    /// sub-agents. It reads back from the newest entry, so it stays cheap on a long journal.
+    pub fn last_external_inbound_ms(&self) -> Result<Option<u64>> {
+        self.read_transaction(|tx| {
+            let at: Option<i64> = tx
+                .conn()
+                .query_row(
+                    "SELECT received_at_ms FROM inbound_journal \
+                     WHERE transport NOT IN ('habit', 'scheduler', 'subagent') \
+                     ORDER BY seq DESC LIMIT 1",
+                    [],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            Ok(at.and_then(|v| u64::try_from(v).ok()))
+        })
     }
 
     /// When a person (or another agent) last messaged the agent after `since_ms`: inbound on any

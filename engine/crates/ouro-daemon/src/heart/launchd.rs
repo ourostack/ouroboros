@@ -325,6 +325,60 @@ pub fn submit_restart(
     run("launchctl", &args).map(drop)
 }
 
+/// The launchd job that updates this machine's `ouro-v2` at a lull: one for every agent, since
+/// they share the binaries it replaces.
+pub const UPDATE_JOB: &str = "bot.ouro.v2.auto-update";
+
+/// Where that job writes what it did, in the bundle of the agent that started it.
+pub fn update_log(bundle: &Path) -> PathBuf {
+    bundle.join("state/auto-update.log")
+}
+
+/// Starts the job that waits for a lull and then installs a newer release
+/// (`ouro-v2 update --at-lull`), with the program `agent`'s LaunchAgent starts, unless the job
+/// is under way. Answers whether it started one. The job removes itself when it is done.
+pub fn submit_update(
+    run: Runner<'_>,
+    agents_dir: &Path,
+    agent: &str,
+    bundle: &Path,
+) -> Result<bool, String> {
+    let plist = agents_dir.join(format!("{}.plist", label_for(agent)));
+    let args = run(
+        "plutil",
+        &["-convert", "json", "-o", "-", &plist.to_string_lossy()],
+    )
+    .ok()
+    .and_then(|text| plist_arguments(&text))
+    .filter(|args| runs_this_agent(args, bundle))
+    .ok_or_else(|| {
+        format!(
+            "no LaunchAgent in {} runs `ouro-v2` for {}",
+            agents_dir.display(),
+            bundle.display()
+        )
+    })?;
+    if run("launchctl", &["list", UPDATE_JOB]).is_ok() {
+        return Ok(false);
+    }
+    let log = update_log(bundle);
+    let log = log.to_string_lossy();
+    let job = [
+        "submit",
+        "-l",
+        UPDATE_JOB,
+        "-o",
+        &log,
+        "-e",
+        &log,
+        "--",
+        &args[0],
+        "update",
+        "--at-lull",
+    ];
+    run("launchctl", &job).map(|_| true)
+}
+
 // Unix only: the paths and programs here are a Mac's.
 #[cfg(all(test, unix))]
 #[allow(clippy::unwrap_used)]
@@ -365,6 +419,36 @@ mod tests {
     fn submit(run: Runner<'_>) -> Result<(), String> {
         let bundle = Path::new(BUNDLE);
         submit_restart(run, Path::new("/agents"), "slugger", bundle, 100)
+    }
+
+    #[test]
+    fn an_update_job_starts_once_with_the_agents_own_program() {
+        let calls = RefCell::default();
+        let plists = [("bot.ouro.v2.slugger", UP.to_vec())];
+        let agents = Path::new("/agents");
+        let submit = |fails: &[&str]| {
+            calls.borrow_mut().clear();
+            submit_update(
+                &mac(&plists, fails, &calls),
+                agents,
+                "slugger",
+                Path::new(BUNDLE),
+            )
+        };
+        assert_eq!(submit(&["launchctl list"]), Ok(true));
+        assert_eq!(
+            calls.borrow().last().unwrap(),
+            "launchctl submit -l bot.ouro.v2.auto-update -o /b/slugger.ouro/state/auto-update.log -e /b/slugger.ouro/state/auto-update.log -- /x/ouro-v2 update --at-lull"
+        );
+        assert_eq!(submit(&[]), Ok(false), "one under way is left to finish");
+        assert!(!calls.borrow().iter().any(|c| c.contains("submit")));
+        let other = submit_update(
+            &mac(&plists, &[], &calls),
+            agents,
+            "slugger",
+            Path::new("/b/other.ouro"),
+        );
+        assert!(other.unwrap_err().contains("no LaunchAgent"));
     }
 
     #[test]

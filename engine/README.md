@@ -98,6 +98,14 @@ Every `ouro-v2 update`, including one that finds nothing new to install, ends by
 
 `data.on_main` in `--version --json` reports ancestry at build time. It is `null` when Git history cannot answer. Use `ouro-v2 doctor --probe` to compare with main today.
 
+### Updates at a lull
+
+A daemon on a Mac updates its install by itself. Once an hour it starts a launchd job, `ouro-v2 update --at-lull`, which looks for a newer `v2-*` release through the same SHA-256-verified path as `ouro-v2 update`. The job installs it only at a lull: no turn running in any agent that install starts, and nobody has messaged any of them for 15 minutes. Habits, scheduled tasks and sub-agents don't count as messages. Once a release has waited 24 hours, the next moment with no turn running is enough. The job waits for a running turn to end and never cuts one off.
+
+After the install the job restarts each agent that was running. It checks that each runs the new build, as `ouro-v2 status` shows it, and that every `ouro-v2 doctor` line that was green before is still green. Lines that were already red, such as `copies` on one machine, don't count. If an agent fails either check, the job puts the old binaries back and restarts the agents onto them. Doctor's `update` line then turns red, says which release failed and why, and stays red until another build is installed. The job doesn't try that release again; a newer one installs at the next lull. If the old build can't be seen running again either, the red line gives the commands that put it back by hand. Each run writes what it did to `state/auto-update.log` in the bundle of the agent that started it.
+
+`"autoUpdate": false` in `agent.json` turns this off. Agents that start one install share its binaries, so any of them turning it off holds updates for all of them. The first build with this feature has to be installed once with `ouro-v2 update`; each release after it installs itself. On Linux and Windows, `ouro-v2 status` shows `auto_update: unsupported` and doctor's `update` line says to run `ouro-v2 update` by hand.
+
 ### Everyday `ouro-v2` commands
 
 ```bash

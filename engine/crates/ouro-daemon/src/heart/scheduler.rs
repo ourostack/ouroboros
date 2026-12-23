@@ -651,6 +651,7 @@ impl BackgroundScheduler {
             return;
         }
         self.swept_at_ms.store(now_ms.max(1), Ordering::SeqCst);
+        self.start_auto_update(now_ms);
         let now = std::time::UNIX_EPOCH + Duration::from_millis(now_ms);
         let root = self.daemon.bundle().root();
         let swept = crate::heart::upkeep::sweep(root, now);
@@ -682,6 +683,31 @@ impl BackgroundScheduler {
                     .attr("promises_pruned", promises.pruned as u64)
                     .attr("promises_folded", promises.folded as u64),
             );
+        }
+    }
+
+    /// With `autoUpdate` on, starts the launchd job that installs a newer release at the next
+    /// lull (`ouro-v2 update --at-lull`), at most once an hour since it runs with the sweep. The
+    /// job, not the daemon, waits for the lull, so a daemon it restarts cannot cut it off. Only a
+    /// Mac's launchd runs it; doctor says so elsewhere.
+    fn start_auto_update(&self, now_ms: u64) {
+        let bundle = self.daemon.bundle();
+        if !cfg!(target_os = "macos") || !bundle.agent.auto_update {
+            return;
+        }
+        let (run, agents) = (
+            &crate::heart::launchd::system,
+            crate::heart::launchd::agents_dir(),
+        );
+        let started =
+            crate::heart::launchd::submit_update(run, &agents, &bundle.agent.name, bundle.root());
+        if started == Ok(true) {
+            self.emit(TelemetryEvent::new(
+                "scheduler",
+                "auto_update_started",
+                Level::Info,
+                now_ms,
+            ));
         }
     }
 

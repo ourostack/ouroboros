@@ -2582,12 +2582,15 @@ impl Daemon {
         let mut records = serde_json::Map::new();
         let mut pending_approvals = 0usize;
         let mut running_jobs = 0usize;
+        // When someone last messaged the agent (null: nobody has), left out when unreadable.
+        let mut last_inbound = Some(Value::Null);
         if let Some(arc) = self.open_arc_readonly()? {
             for kind in TYPED_KINDS {
                 records.insert((*kind).into(), json!(arc.list(kind)?.len()));
             }
             pending_approvals = arc.list_approvals(Some(self.clock.now_ms()))?.len();
             running_jobs = arc.list_jobs(Some(ouro_arc::JobStatus::Running))?.len();
+            last_inbound = arc.last_external_inbound_ms().ok().map(|at| json!(at));
         }
         let snapshot_dirty = self.state.get().is_some_and(|s| s.exporter.is_dirty());
         let ready = !self.bundle().has_errors();
@@ -2610,10 +2613,16 @@ impl Daemon {
                 self.bundle().agent.name
             )
         };
-        Ok(json!({
+        let mut status = json!({
             "status": status_label,
             "message": message,
             "engine": installation::current(),
+            // Whether a newer release installs at a lull: only a Mac's launchd runs the job.
+            "auto_update": match (cfg!(target_os = "macos"), self.bundle().agent.auto_update) {
+                (false, _) => "unsupported",
+                (true, true) => "on",
+                (true, false) => "off",
+            },
             "agent": self.bundle().agent.name,
             "ready": ready,
             "paused": paused,
@@ -2637,7 +2646,11 @@ impl Daemon {
                 self.clock.now_ms(),
                 &self.redactor,
             ),
-        }))
+        });
+        if let Some(at) = last_inbound {
+            status["last_inbound_ms"] = at;
+        }
+        Ok(status)
     }
 
     pub fn doctor(&self) -> Value {

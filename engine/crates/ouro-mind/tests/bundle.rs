@@ -495,3 +495,23 @@ fn keys_the_engine_does_not_read_each_get_a_warning() {
     );
     assert!(!b.has_errors(), "an unread key is a warning, never a stop");
 }
+
+#[test]
+fn auto_update_is_on_unless_agent_json_turns_it_off() {
+    let (_d, b) = bundle_with(agent_json());
+    assert!(b.agent.auto_update);
+    assert!(!codes_of(&b).contains(&codes::AGENT_JSON_KEY_UNREAD));
+
+    let mut off = agent_json();
+    off["autoUpdate"] = json!(false);
+    let (_d, b) = bundle_with(off);
+    assert!(!b.agent.auto_update);
+    assert!(!codes_of(&b).contains(&codes::AGENT_JSON_KEY_UNREAD));
+
+    let mut odd = agent_json();
+    odd["autoUpdate"] = json!("yes");
+    let (_d, b) = bundle_with(odd);
+    assert!(!b.agent.auto_update, "a value it can't read holds updates");
+    assert!(codes_of(&b).contains(&codes::AUTO_UPDATE_INVALID));
+    assert!(!b.has_errors());
+}
