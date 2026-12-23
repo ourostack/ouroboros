@@ -172,6 +172,7 @@ fn send(target: &str, members: &[Member], home: &Path, text: &str) -> Result<(),
     if waits.as_array().is_some_and(|w| !w.is_empty()) {
         return Err(format!("{target} can't read its credential yet"));
     }
+    let key = format!("doctor:{}", now_ms());
     client
         .post_message(
             "mcp:local:doctor",
@@ -179,11 +180,23 @@ fn send(target: &str, members: &[Member], home: &Path, text: &str) -> Result<(),
                 "message": text,
                 "lane": "outward",
                 "trust": "friend",
-                "inbound_key": format!("doctor:{}", now_ms()),
+                "inbound_key": key,
                 "transport": "mcp",
             }),
         )
         .map(drop)
+        .or_else(|error| arrived(&root, &key).then_some(()).ok_or(error))
+}
+
+/// Whether the agent holds the message sent as `key` though no reply came back: a daemon that
+/// stops while it answers runs the turn again when it starts.
+fn arrived(root: &Path, key: &str) -> bool {
+    let sql = format!(
+        "SELECT 1 FROM turn_attempts WHERE inbound_key = '{key}' \
+         AND status <> 'abandoned' AND last_error IS NULL"
+    );
+    ouro_arc::query_readonly_sql(&ouro_arc::bundle_db_path(root), &sql, Default::default())
+        .is_ok_and(|found| !found.rows.is_empty())
 }
 
 #[cfg(test)]
@@ -260,6 +273,27 @@ mod tests {
              - slugger imessage: latest message 12 min ago, no reply\n\
              The whole picture: `ouro-v2 doctor --all`."
         );
+    }
+
+    #[test]
+    fn a_message_cut_off_by_a_restart_was_told_and_one_that_failed_was_not() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = ouro_arc::ArcStore::open_bundle(dir.path()).unwrap();
+        let took = |key: &str| {
+            let event = ouro_arc::InboundEvent {
+                transport: "mcp",
+                idempotency_key: key,
+                payload: &json!({"session": "mcp:local:doctor"}),
+            };
+            store.record_inbound(&event, 1).unwrap();
+            store.begin_turn(key, 3, 1).unwrap();
+        };
+        took("doctor:1");
+        took("doctor:2");
+        store.fail_turn("doctor:2", "no model", 3).unwrap();
+        assert!(arrived(dir.path(), "doctor:1"));
+        assert!(!arrived(dir.path(), "doctor:2"));
+        assert!(!arrived(dir.path(), "doctor:3"), "it never got there");
     }
 
     #[test]
