@@ -202,6 +202,16 @@ function firstPlayUrl(body: string | Uint8Array | AsyncIterable<Uint8Array>): st
   return match[1]!.replace(/&amp;/g, "&")
 }
 
+/**
+ * Wait for a reply past the first `count`, with only the test's own limit as the deadline. A shorter one here fails when
+ * the machine freezes for that long: it and the reply's timer fall due together, before the reply has crossed the socket.
+ */
+async function responseAfter(messages: Record<string, unknown>[], count: number): Promise<void> {
+  while (messages.filter((event) => event.type === "response.create").length <= count) {
+    await new Promise((resolve) => setTimeout(resolve, 20))
+  }
+}
+
 function waitForSocketOpen(socket: WebSocket): Promise<void> {
   if (socket.readyState === WebSocket.OPEN) return Promise.resolve()
   return new Promise((resolve, reject) => {
@@ -4870,9 +4880,7 @@ describe("Twilio phone voice bridge", () => {
         transcript: "I was saying something",
       }))
 
-      await vi.waitFor(() => {
-        expect(openaiMessages.filter((e) => e.type === "response.create").length).toBeGreaterThan(baselineResponseCreates)
-      }, { timeout: 5_000 })
+      await responseAfter(openaiMessages, baselineResponseCreates)
     } finally {
       for (const ws of openaiSockets) {
         if (ws.readyState === WebSocket.OPEN) await closeSocket(ws)
@@ -5084,9 +5092,7 @@ describe("Twilio phone voice bridge", () => {
       // in caller-speaking from the unresolved barge-in, the gate would block
       // the user-turn-final timer's response.create and Slugger would be silent
       // for the rest of the call.
-      await vi.waitFor(() => {
-        expect(openaiMessages.filter((e) => e.type === "response.create").length).toBeGreaterThan(baselineResponseCreates)
-      }, { timeout: 5_000 })
+      await responseAfter(openaiMessages, baselineResponseCreates)
     } finally {
       for (const ws of openaiSockets) {
         if (ws.readyState === WebSocket.OPEN) await closeSocket(ws)
@@ -5198,11 +5204,9 @@ describe("Twilio phone voice bridge", () => {
 
       // The 700ms user-turn-final timer must fire response.create through the
       // gate. If the floor was left at floorOwner=caller by the
-      // response.done-first ordering, this assertion times out and Slugger is
+      // response.done-first ordering, this test times out and Slugger is
       // silent for the rest of the call.
-      await vi.waitFor(() => {
-        expect(openaiMessages.filter((e) => e.type === "response.create").length).toBeGreaterThan(baselineResponseCreates)
-      }, { timeout: 5_000 })
+      await responseAfter(openaiMessages, baselineResponseCreates)
     } finally {
       for (const ws of openaiSockets) {
         if (ws.readyState === WebSocket.OPEN) await closeSocket(ws)
@@ -5297,9 +5301,7 @@ describe("Twilio phone voice bridge", () => {
         transcript: "hey can you help me with something",
       }))
 
-      await vi.waitFor(() => {
-        expect(openaiMessages.filter((e) => e.type === "response.create").length).toBeGreaterThan(baselineResponseCreates)
-      }, { timeout: 5_000 })
+      await responseAfter(openaiMessages, baselineResponseCreates)
     } finally {
       for (const ws of openaiSockets) {
         if (ws.readyState === WebSocket.OPEN) await closeSocket(ws)
