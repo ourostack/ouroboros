@@ -47,6 +47,8 @@ const ENCODED_AND_UNRESOLVED_REFS: &str = "encoded_and_unresolved_refs";
 const FLOAT_ARRAY_BOUNDS: &str = "float_array_bounds";
 /// Version 2 marks `do_thing` destructive, still idempotent.
 const DESTRUCTIVE: &str = "destructive";
+/// Every process adds tools whose `_meta` keeps some or all of their calls to Family trust.
+const NEEDS_FAMILY: &str = "needs_family";
 
 fn deep_true_schema(depth: usize) -> Value {
     let mut schema = json!(true);
@@ -121,6 +123,20 @@ fn v1_tools() -> Vec<Value> {
 fn v2_tools(change: &str) -> Vec<Value> {
     let mut tools = v1_tools();
     match change {
+        NEEDS_FAMILY => {
+            for (name, needs) in [
+                ("set_trust", json!(true)),
+                ("onboard", json!(["trustLevel"])),
+                ("misspelled", json!("stranger")),
+                ("open", json!(false)),
+            ] {
+                tools.push(json!({
+                    "name": name,
+                    "inputSchema": {"type": "object"},
+                    "_meta": {"ouro.bot/needs-family": needs},
+                }));
+            }
+        }
         REMOVED => tools.retain(|t| t["name"] != "read_item"),
         NOT_REPEATABLE => {
             tools[2]["annotations"] = json!({"idempotentHint": false, "destructiveHint": true});
@@ -250,7 +266,7 @@ fn mock_versioned_server() {
     let change = std::env::var("MOCK_V2").unwrap();
     let start = record_start(&dir);
     let version = if start == 1 { 1 } else { 2 };
-    let tools = if version == 1 {
+    let tools = if version == 1 && change != NEEDS_FAMILY {
         v1_tools()
     } else {
         v2_tools(&change)
@@ -394,6 +410,16 @@ fn mcp_tools(root: &Path, entries: Vec<McpServerEntry>) -> McpClientTools {
 }
 
 fn call(mcp: &McpClientTools, tool: &str, input: Value, approved: bool) -> ToolOutcome {
+    call_as(Trust::Friend, mcp, tool, input, approved)
+}
+
+fn call_as(
+    trust: Trust,
+    mcp: &McpClientTools,
+    tool: &str,
+    input: Value,
+    approved: bool,
+) -> ToolOutcome {
     mcp.execute(
         &ToolCall {
             id: "call".into(),
@@ -403,7 +429,7 @@ fn call(mcp: &McpClientTools, tool: &str, input: Value, approved: bool) -> ToolO
         &ToolContext {
             bundle_id: "mock".into(),
             session_id: "cli:contract".into(),
-            trust: Trust::Friend,
+            trust,
             approved,
             subagent_depth: 0,
             action_key: None,
@@ -980,6 +1006,51 @@ fn a_call_planned_before_a_restart_waits_for_approval_the_restarted_server_now_n
         r#"do_thing v2 #2: {"id":"a"}"#
     );
     assert_eq!(calls(dir.path()), ["1 ping {}", r#"2 do_thing {"id":"a"}"#]);
+}
+
+#[test]
+fn a_tool_its_server_keeps_to_family_is_refused_below_it_and_never_sent() {
+    let dir = tempfile::tempdir().unwrap();
+    let mcp = mcp_tools(
+        dir.path(),
+        vec![mock_entry("mock", dir.path(), "", NEEDS_FAMILY, false)],
+    );
+    let refused = |tool: &str, input: Value| {
+        let out = call(&mcp, tool, input, true);
+        assert!(out.is_error, "{}", out.content);
+        out.content
+    };
+    assert_eq!(
+        refused("mcp__mock__set_trust", json!({"friendId": "me"})),
+        "`mcp__mock__set_trust` needs Family trust, and this turn has Friend trust, so Ouro did not send it. Someone with Family trust can ask for it in their own chat with you."
+    );
+    let seat = json!({"trustLevel": "family"});
+    assert!(
+        refused("mcp__mock__onboard", seat.clone())
+            .starts_with("`mcp__mock__onboard` with `trustLevel` needs Family trust")
+    );
+    // A value Ouro doesn't know asks for more trust, never less.
+    refused("mcp__mock__misspelled", json!({}));
+    assert!(calls(dir.path()).is_empty());
+
+    for tool in ["onboard", "open", "do_thing"] {
+        let out = call(
+            &mcp,
+            &format!("mcp__mock__{tool}"),
+            json!({"id": "a"}),
+            false,
+        );
+        assert!(!out.is_error, "{}", out.content);
+    }
+    for tool in ["set_trust", "onboard", "misspelled"] {
+        let tool = format!("mcp__mock__{tool}");
+        let out = call_as(Trust::Family, &mcp, &tool, seat.clone(), false);
+        assert!(!out.is_error, "{}", out.content);
+    }
+    assert_eq!(calls(dir.path()).len(), 6);
+    // The field can't lower Ouro's own floor.
+    let open = call_as(Trust::Stranger, &mcp, "mcp__mock__open", json!({}), false);
+    assert!(open.is_error, "{}", open.content);
 }
 
 #[test]

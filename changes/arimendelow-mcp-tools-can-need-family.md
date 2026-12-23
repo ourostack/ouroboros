@@ -1,0 +1,1 @@
+An MCP server can now keep a tool, or a call that passes certain arguments, to people your agent trusts as Family: it marks the tool with `ouro.bot/needs-family`, and Ouro refuses the call from anyone else before sending it. This is for tools that change who your agent trusts.
