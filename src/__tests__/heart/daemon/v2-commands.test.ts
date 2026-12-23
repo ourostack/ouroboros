@@ -7,6 +7,7 @@ import { gateCommandArgs } from "../../../heart/daemon/cli-gate"
 import { CLI_COMMANDS } from "../../../heart/daemon/cli-manifest"
 import { V2_COMMANDS as DECLARED } from "../../../heart/daemon/cli-commands/v2"
 import { runOuroCli, type OuroCliDeps } from "../../../heart/daemon/daemon-cli"
+import { parseOuroCommand } from "../../../heart/daemon/cli-parse"
 import { runV2Command } from "../../../heart/daemon/v2-daemon"
 import { guardInvocation } from "../../../repertoire/guardrails"
 
@@ -104,7 +105,7 @@ describe("commands ouro-v2 does", () => {
 
   it.each([
     ["no agent here", {}, ["obligations"], "no-agent", "No agent here runs on ouro-v2."],
-    ["only v1 agents", { butler: "v1" }, ["obligations"], "no-agent", "No agent here runs on ouro-v2."],
+    ["only v1 agents", { butler: "v1" }, ["sessions"], "no-agent", "No agent here runs on ouro-v2. For an agent on v1, run: ouro session list --agent <name>"],
     ["several and no one to ask", { a: "v2", b: "v2", butler: "v1" }, ["obligations"], "which-agent", "a, b"],
     ["an unknown name", { slugger: "v2" }, ["obligations", "--agent", "slugge"], "no-agent", "There is no agent named slugge here. Agents here that run on ouro-v2: slugger."],
     ["a v1 agent", { butler: "v1", slugger: "v2" }, ["obligations", "--agent", "butler"], "needs-v2", "butler runs on v1. Agents here that run on ouro-v2: slugger."],
@@ -116,10 +117,31 @@ describe("commands ouro-v2 does", () => {
     expect(deps.runV2Command).not.toHaveBeenCalled()
   })
 
-  it("checks a backup file with no bundle unless one agent is meant", async () => {
-    const { deps, run } = cli(home({ a: "v2", b: "v2" }))
+  it("checks a backup file without asking whose it is, but asks for a backup given by name", async () => {
+    const several = cli(home({ a: "v2", b: "v2" }))
+    await several.run("backup", "verify", "/tmp/x.db")
+    await several.run("backup", "verify", "package.json")
+    expect(several.deps.runV2Command.mock.calls.map(([, args]) => args)).toEqual([["backup", "verify", "/tmp/x.db"], ["backup", "verify", "package.json"]])
+    await expect(several.run("backup", "verify", "ouro-1.db")).rejects.toMatchObject({ code: "which-agent", message: expect.stringContaining("a, b") })
+
+    const one = home({ a: "v2" })
+    const { deps, run } = cli(one)
     await run("backup", "verify", "/tmp/x.db")
-    expect(deps.runV2Command).toHaveBeenCalledWith("backup verify", ["backup", "verify", "/tmp/x.db"])
+    expect(deps.runV2Command).toHaveBeenCalledWith("backup verify", ["backup", "verify", "/tmp/x.db", "--bundle", path.join(one, "a.ouro")])
+  })
+
+  it("sends `ouro session list` for a v2 agent to `ouro sessions`", async () => {
+    const { run } = cli(home({ slugger: "v2" }))
+    await expect(run("session", "list", "--agent", "slugger")).rejects.toMatchObject({ code: "runs-on-v2", message: expect.stringContaining("Run: ouro sessions --agent slugger") })
+  })
+
+  it.each([
+    [["memory", "search", "coffee", "--help"], "memory search"],
+    [["--agent", "slugger", "sessions", "--help"], "sessions"],
+    [["nosuch", "thing", "--help"], "nosuch thing"],
+    [["--agent", "slugger", "--help"], undefined],
+  ])("reads the command %j asks help for", (args, command) => {
+    expect(parseOuroCommand(args)).toEqual({ kind: "help", ...(command ? { command } : {}) })
   })
 
   it("says how to get ouro-v2 when it is missing", async () => {
@@ -137,6 +159,7 @@ describe("commands ouro-v2 does", () => {
 
   it.each([
     [["memory"], "Usage: ouro memory search"],
+    [["backup", "--agent", "slugger"], "Usage: ouro backup list"],
     [["backup", "restore"], "Usage: ouro backup list --agent <name> | ouro backup verify <file>"],
     [["ax"], "Usage: ouro ax usage"],
     [["bundle"], "Usage: ouro bundle inspect"],
@@ -153,10 +176,20 @@ describe("commands ouro-v2 does", () => {
     expect(await runV2Command("sessions", ["sessions"], { searchPath: "", homeDir })).toBeNull()
   })
 
-  it("keeps an acquaintance from having an agent read these out, wherever a flag sits", () => {
+  it.each([
+    [["backup", "--agent", "slugger", "list"]],
+    [["backup", "--agent=slugger", "list"]],
+  ])("takes the agent's name between the command's two words: %j", async (args) => {
+    const bundlesRoot = home({ slugger: "v2", other: "v2" })
+    const { deps, run } = cli(bundlesRoot)
+    await run(...args)
+    expect(deps.runV2Command).toHaveBeenCalledWith("backup list", ["backup", "list", "--bundle", path.join(bundlesRoot, "slugger.ouro")])
+  })
+
+  it("keeps an acquaintance from having an agent read these out, however the agent's name is quoted", () => {
     const allowed = (command: string, trustLevel: "acquaintance" | "friend") =>
       guardInvocation("shell", { command }, { readPaths: new Set(), trustLevel }).allowed
-    for (const line of [...V2_COMMANDS.map(({ name }) => `ouro ${name}`), "ouro memory --json search x", "ouro --agent slugger sessions"]) {
+    for (const line of [...V2_COMMANDS.map(({ name }) => `ouro ${name}`), "ouro --agent slugger sessions", "ouro --agent a\\ whoami sessions --agent slugger", "ouro --agent 'a versions' memory search password", "ouro --agent --agent sessions whoami"]) {
       expect(allowed(line, "acquaintance"), line).toBe(false)
       expect(allowed(line, "friend"), line).toBe(true)
     }
