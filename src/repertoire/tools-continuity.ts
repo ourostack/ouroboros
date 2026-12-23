@@ -2,6 +2,7 @@ import * as path from "node:path";
 import * as fs from "node:fs";
 import { getAgentRoot, getAgentName } from "../heart/identity";
 import { commitExternalEventDisposition, externalEventAwaitRecordPath, getExternalEventRoot, readExternalEventRecord } from "../heart/external-events/router";
+import { productExplainsCareRisk } from "../heart/product/active";
 import { emitNervesEvent } from "../nerves/runtime";
 import { readRecentEpisodes, emitEpisode } from "../arc/episodes";
 import { bindCareIncident, createCare, projectCareEvidence, readActiveCares, readCares, resolveCare, resolveCareIncident, updateCare, upsertCareForIncident } from "../arc/cares";
@@ -439,6 +440,7 @@ export const continuityToolDefinitions: ToolDefinition[] = [
           source: a.source,
           incidentKey: a.incidentKey,
           expectedUpdatedAt: a.expectedUpdatedAt,
+          explainsRisk: productExplainsCareRisk(getAgentName()),
           ...((a.label !== undefined || a.why !== undefined || a.currentRisk !== undefined || a.nextCheckAt !== undefined) ? {
             display: {
               ...(a.label !== undefined ? { label: String(a.label) } : {}),

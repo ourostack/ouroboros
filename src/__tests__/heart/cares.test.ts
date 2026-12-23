@@ -18,6 +18,9 @@ import {
 } from "../../arc/cares"
 import { expectCappedAgentContent, makeOversizedAgentContent } from "../helpers/content-cap"
 
+// A product's test for an incident that is the whole reason for a Care's risk.
+const explainsRisk = (binding: { source: string }) => binding.source === "house::disk_full"
+
 describe("care store", () => {
   let tmpDir: string
 
@@ -420,17 +423,17 @@ describe("care store", () => {
 
     it("atomically resolves an incident and replaces stale display prose under the same CAS", () => {
       const created = createCare(tmpDir, { ...baseCareInput, kind: "system", label: "Docker at 100%", why: "writes fail", currentRisk: "full", nextCheckAt: "2020-01-01T00:00:00.000Z" })
-      const bound = bindCareIncident(tmpDir, created.id, { source: "sanctuary-health::Docker_critical_image_disk_utilization", incidentKey: "docker-image-disk-100pct-20260831T1427Z", classifiedRevision: "a".repeat(64) }, { expectedUpdatedAt: created.updatedAt })
+      const bound = bindCareIncident(tmpDir, created.id, { source: "house::disk_full", incidentKey: "docker-image-disk-100pct-20260831T1427Z", classifiedRevision: "a".repeat(64) }, { expectedUpdatedAt: created.updatedAt })
       expect(() => resolveCareIncident(tmpDir, created.id, {
-        source: "sanctuary-health::Docker_critical_image_disk_utilization", incidentKey: "docker-image-disk-100pct-20260831T1427Z", expectedUpdatedAt: created.updatedAt,
-        display: { label: "Docker image disk utilization", why: "Verified from current Unraid notifications.", currentRisk: null, nextCheckAt: null },
+        source: "house::disk_full", incidentKey: "docker-image-disk-100pct-20260831T1427Z", expectedUpdatedAt: created.updatedAt,
+        display: { label: "Docker image disk utilization", why: "Verified from current Unraid notifications.", currentRisk: null, nextCheckAt: null }, explainsRisk,
       })).toThrow(/CAS/u)
       expect(readCares(tmpDir).find((care) => care.id === created.id)).toEqual(bound)
       const resolved = resolveCareIncident(tmpDir, created.id, {
-        source: "sanctuary-health::Docker_critical_image_disk_utilization",
+        source: "house::disk_full",
         incidentKey: "docker-image-disk-100pct-20260831T1427Z",
         expectedUpdatedAt: bound.updatedAt,
-        display: { label: "Docker image disk utilization", why: "Verified from current Unraid notifications.", currentRisk: null, nextCheckAt: null },
+        display: { label: "Docker image disk utilization", why: "Verified from current Unraid notifications.", currentRisk: null, nextCheckAt: null }, explainsRisk,
       })
       expect(resolved).toMatchObject({ label: "Docker image disk utilization", why: "Verified from current Unraid notifications.", currentRisk: null, nextCheckAt: null })
       expect(resolved.status).toBe("resolved")
@@ -515,25 +518,35 @@ describe("care store", () => {
 
     it("does not close the whole Care while another incident remains unresolved", () => {
       const care = createCare(tmpDir, { ...baseCareInput, kind: "system", currentRisk: "old" })
-      const first = bindCareIncident(tmpDir, care.id, { source: "sanctuary-health::Docker_critical_image_disk_utilization", incidentKey: "docker-image-disk-100pct-20260831T1427Z", classifiedRevision: "a".repeat(64) }, { expectedUpdatedAt: care.updatedAt })
+      const first = bindCareIncident(tmpDir, care.id, { source: "house::disk_full", incidentKey: "docker-image-disk-100pct-20260831T1427Z", classifiedRevision: "a".repeat(64) }, { expectedUpdatedAt: care.updatedAt })
       const second = bindCareIncident(tmpDir, care.id, { source: "guard", incidentKey: "other", classifiedRevision: "rev" }, { expectedUpdatedAt: first.updatedAt })
       const updated = resolveCareIncident(tmpDir, care.id, {
-        source: "sanctuary-health::Docker_critical_image_disk_utilization", incidentKey: "docker-image-disk-100pct-20260831T1427Z", expectedUpdatedAt: second.updatedAt,
-        display: { label: "Docker image disk utilization", why: "Current evidence checked.", currentRisk: null, nextCheckAt: null },
+        source: "house::disk_full", incidentKey: "docker-image-disk-100pct-20260831T1427Z", expectedUpdatedAt: second.updatedAt,
+        display: { label: "Docker image disk utilization", why: "Current evidence checked.", currentRisk: null, nextCheckAt: null }, explainsRisk,
       })
       expect(updated).toMatchObject({ status: "active", currentRisk: CARE_INCIDENT_RECOVERY_REVIEW_RISK })
       expect(updated.incidentBindings!.filter((binding) => !binding.resolvedAt)).toHaveLength(1)
     })
 
     it("lets the sole unresolved managed binding own risk despite a resolved historical neighbor", () => {
-      const target = { source: "sanctuary-health::Docker_critical_image_disk_utilization", incidentKey: "docker-image-disk-100pct-20260831T1427Z", classifiedRevision: "a".repeat(64) }
+      const target = { source: "house::disk_full", incidentKey: "docker-image-disk-100pct-20260831T1427Z", classifiedRevision: "a".repeat(64) }
       const care = createCare(tmpDir, { ...baseCareInput, kind: "system", currentRisk: "historical Docker risk", incidentBindings: [target, { source: "other", incidentKey: "old", classifiedRevision: "rev", resolvedAt: "2026-08-31T00:00:00.000Z" }] })
       const updated = resolveCareIncident(tmpDir, care.id, {
         source: target.source, incidentKey: target.incidentKey, expectedUpdatedAt: care.updatedAt,
-        display: { label: "Docker image disk utilization", why: "Current evidence checked.", currentRisk: null, nextCheckAt: null },
+        display: { label: "Docker image disk utilization", why: "Current evidence checked.", currentRisk: null, nextCheckAt: null }, explainsRisk,
       })
       expect(updated).toMatchObject({ status: "resolved", currentRisk: null, nextCheckAt: null })
       expect(updated.incidentBindings!.every((binding) => binding.resolvedAt)).toBe(true)
+    })
+
+    it("leaves a risk for review when nothing says the incident explains it, or the Care is not a system's", () => {
+      const target = { source: "house::disk_full", incidentKey: "disk-1", classifiedRevision: "rev" }
+      const display = { currentRisk: null, nextCheckAt: null }
+      for (const [kind, test] of [["system", undefined], ["system", () => false], ["project", explainsRisk]] as const) {
+        const care = createCare(tmpDir, { ...baseCareInput, kind, currentRisk: "the disk is full", incidentBindings: [target] })
+        const updated = resolveCareIncident(tmpDir, care.id, { source: target.source, incidentKey: target.incidentKey, expectedUpdatedAt: care.updatedAt, display, explainsRisk: test })
+        expect(updated).toMatchObject({ status: "active", currentRisk: CARE_INCIDENT_RECOVERY_REVIEW_RISK })
+      }
     })
 
     it("targets duplicate incident identities by exact Care id", () => {

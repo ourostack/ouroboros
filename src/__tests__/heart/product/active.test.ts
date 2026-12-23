@@ -3,7 +3,7 @@ import * as os from "node:os"
 import * as path from "node:path"
 import { afterEach, describe, expect, it, vi } from "vitest"
 import {
-  loadImageProduct, loadProduct, productAcceptanceEventMeta, productAcceptanceMarker, productRunAcceptanceApproved, PRODUCT_SEAM_VERSION, productActiveWorkSections, productAgentAmong, productEventSource, productFor, productHabit,
+  loadImageProduct, loadProduct, productAcceptanceEventMeta, productAcceptanceMarker, productRunAcceptanceApproved, PRODUCT_SEAM_VERSION, productActiveWorkSections, productAgentAmong, productEventSource, productExplainsCareRisk, productFor, productHabit,
   productOpensTelegramGateway, productSense, productSenseOwnerName, productSenseOwnerReply, productSenseReadiness, productSenseRepairHint, productToolDefinitions, productTelegramGateway, productTelegramOwnerSession, productEvalHouse, hasRelationshipRole, isRelationshipProfile, relationshipProfileId, requiredRelationshipProfileId, productTools, productToolSelection, productTurnContext,
 } from "../../../heart/product/active"
 import type { ProductToolSelectionInput } from "../../../heart/product/types"
@@ -84,6 +84,13 @@ describe("the product seam", () => {
       expect(isRelationshipProfile("boss")).toBe(false)
       expect(() => requiredRelationshipProfileId("owner")).toThrow(/no product here says which capability profile is the owner's/u)
     }
+  })
+
+  it("says which incidents explain a Care's risk only for the product's own agent", () => {
+    const explainsCareRisk = () => true
+    loadProduct(PATH, () => ({ product: { ...product, explainsCareRisk } }))
+    expect(productExplainsCareRisk(product.agents[0])).toBe(explainsCareRisk)
+    expect(productExplainsCareRisk("someone-else")).toBeUndefined()
   })
 
   it("loads the product the image's runtime policy names, and none when the policy names none or is absent", () => {

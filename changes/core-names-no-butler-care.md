@@ -1,0 +1,1 @@
+The Butler's Docker disk alert is no longer written into the harness's care store. A product now says which incidents explain a concern's whole risk (`explainsCareRisk`), so closing one can close the concern. The Butler's concerns close as before.

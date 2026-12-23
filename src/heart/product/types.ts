@@ -5,7 +5,7 @@ import type { SupercronicSupervisorSnapshot } from "../daemon/supercronic-superv
 import type { ExternalEventInput, PrivilegedProtectiveAction } from "../external-events/router"
 import type { ToolContext, ToolDefinition } from "../../repertoire/tools-base"
 import type { ProviderCapability, RunAgentOptions } from "../core"
-import type { CareRecord } from "../../arc/cares"
+import type { CareIncidentBinding, CareRecord } from "../../arc/cares"
 import type { TelegramTurnHouse } from "../../eval/transport/telegram-turn"
 import type { ApprovalCoordinator } from "../core"
 import type { TelegramApprovalTransport, TelegramAuthorityTransportMetadata, TelegramGatewaySenseCredentials, TelegramGatewayTransport, TelegramUpdate } from "../../senses/telegram-client"
@@ -48,6 +48,11 @@ export interface OuroProduct {
   turnContext?(input: ProductTurnContextInput): Promise<ProductTurnContext>
   /** The product's tools, and the turns of its agent that get them (J3). */
   tools?: ProductTools
+  /**
+   * Whether an incident is the whole reason for a system Care's risk. Resolving such an incident, when it is the Care's
+   * last open one, may clear the risk and close the Care; any other leaves the risk for the agent to review.
+   */
+  explainsCareRisk?(incident: CareIncidentBinding): boolean
   /** What the agent reads about itself (J7). */
   status?: ProductStatus
   /**
