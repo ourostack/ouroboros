@@ -751,7 +751,6 @@
  "src/__tests__/scripts/butler-ship.test.ts": 0.5,
  "src/__tests__/scripts/changelog-gate.test.ts": 0.2,
  "src/__tests__/scripts/claude-code-hook.test.ts": 0.2,
- "src/__tests__/scripts/container-image-release-gate.test.ts": 0.4,
  "src/__tests__/scripts/coverage-gate.test.ts": 0.4,
  "src/__tests__/scripts/docker-man-template-transaction.test.ts": 1.5,
  "src/__tests__/scripts/docker-man-template-xml.test.ts": 0.2,
