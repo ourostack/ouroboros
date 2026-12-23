@@ -59,6 +59,8 @@ describe("the product seam", () => {
       [{ product: { ...product, relationships: { ...relationships, household: " " } } }, /relationships do not name a profile for each/u],
       [{ product: { ...product, relationships: { ...relationships, household: "boss" } } }, /relationships give one profile two roles/u],
       [{ product: { ...product, a2a: { delegation: { notifyPrincipal: async () => {} } } } }, /takes delegated commands but its relationships do not say who the owner is/u],
+      ...["media_search", null, [""], [" "], ["media_search", 7]].map((tools): [unknown, RegExp] =>
+        [{ product: { ...product, relationships, a2a: { delegation: { notifyPrincipal: async () => {}, tools } } } }, /lets a delegated command use are not a list of tool names/u]),
       [{ product: { ...product, eventSources: { one: { ready: async () => {}, privileged: [] }, two: { ready: async () => {}, privileged: [] } } } }, /more than one privileged event source/u],
     ]
     for (const [exported, problem] of cases) {

@@ -1,0 +1,1 @@
+The tools another agent may use when it relays a command for the owner are now split: the core lists its own, and the Butler's code lists the house and media ones. The Butler's full list is unchanged.

@@ -40,6 +40,8 @@ export interface A2ADelegationOptions {
   notifyPrincipal(input: { noticeId: string; text: string }): Promise<void>
   /** The agent's bundle root: names the operator trust directory, and a notice for a sender with an open replay window goes to the local replay sink instead of `notifyPrincipal`. */
   agentRoot: string
+  /** The product's own tools a command may use besides core's. Without them it gets only core's. */
+  productTools?: readonly string[]
 }
 
 export type DelegationRefusal = "not_enabled" | DelegatedCommandGrantRefusal | "principal_unresolved" | "notice_failed"
@@ -149,28 +151,25 @@ export function delegatedCommandNotice(input: { delegateName: string; text: stri
 
 /**
  * The most a relayed command may do, whatever the owner's own profile allows. A relay key can be copied or misused, so it
- * reaches only what relays are for: media, house status, cares, follow-ups and steward-policy notes. Left out on purpose:
+ * reaches only what relays are for: looking things up, cares, follow-ups and answers, and whatever of its own the agent's
+ * product declares for relays (`a2a.delegation.tools`). Left out on purpose:
  * restarts, deletions, shell, host execution, file and bundle writes, contacts, the agent's diary and settings, and
  * messages to other people, `ponder`, which hands its text to a private turn with the agent's full tools, and `let_go`,
  * which closes any promise without checking whose it is. A tool that isn't named here isn't delegable, so a new one is refused until someone decides.
  */
-export const DELEGABLE_TOOLS: ReadonlySet<string> = new Set([
+const CORE_DELEGABLE_TOOLS: readonly string[] = [
   // Look things up.
   "query_active_work", "query_cares", "list_recent_attachments", "read_file", "load_skill", "glob", "grep", "ls", "web_search", "fetch_url",
   "search_facts", "consult_diary", "consult_notes", "get_friend_note", "session_summary", "query_session", "materialize_attachment", "describe_image",
-  // See how the house is doing.
-  "unraid_list_containers", "unraid_get_container_logs", "unraid_get_storage", "unraid_get_disks", "unraid_get_notifications", "unraid_get_system",
-  "unraid_check_services", "sanctuary_get_media_optimization", "sanctuary_search_media_catalog", "sanctuary_get_install_state",
-  "sanctuary_get_download_queue", "sanctuary_resume_download_queue", "house_sweep", "house_digest_send", "steward_policy_manage",
-  // Media. The write guard holds a relayed command to a friend's rung, so none of these deletes a library file or changes a quality profile.
-  // It may clear a dead download.
-  "media_search", "media_request", "media_request_status", "media_diagnose_and_fix", "media_chain_health", "media_play_or_resolve", "media_search_now",
-  "media_queue", "media_blocklist_stalled", "media_episodes", "media_monitor", "media_watch_history", "media_indexer_search", "media_release_search",
-  "media_release_grab", "media_blocklist", "media_manual_import", "media_quality_profile", "media_release_profile", "media_fill_missing",
   // Follow up and answer.
   "care_manage", "await_condition", "resolve_await", "cancel_await", "report_failure", "failure_reports", "rest", "observe", "settle",
   "speak", "react", "set_reply_target", "send_file",
-])
+]
+
+/** Every tool a relayed command may use: core's, and the ones the agent's product declared. */
+export function delegableTools(productTools: readonly string[] = []): ReadonlySet<string> {
+  return new Set([...CORE_DELEGABLE_TOOLS, ...productTools])
+}
 
 async function resolvePrincipal(store: FriendStore, profileId: string): Promise<FriendRecord | null> {
   const friends = await store.listAll?.() ?? []
@@ -224,7 +223,7 @@ export async function admitDelegatedCommand(input: {
     ...createRelationshipAuthorizationEvaluator({
       friend: principal,
       registry,
-      onlyTools: DELEGABLE_TOOLS,
+      onlyTools: delegableTools(input.options.productTools),
       requestId: input.commandId,
       requestPhase: "inbound",
       sessionEventId: `a2a-delegated:${input.commandId}`,

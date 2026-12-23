@@ -52,13 +52,15 @@ function validProduct(value: unknown, modulePath: string): OuroProduct {
     const names = (definitions as Array<{ tool: { function: { name: string } } }>).map((definition) => definition.tool.function.name)
     if (new Set(names).size !== names.length) throw invalid(modulePath, "its tools list a name twice")
   }
-  const { relationships, a2a } = product as { relationships?: Record<string, unknown> | null; a2a?: { delegation?: unknown } }
+  const { relationships, a2a } = product as { relationships?: Record<string, unknown> | null; a2a?: { delegation?: { tools?: unknown } } }
   if (relationships !== undefined) {
     const ids = RELATIONSHIP_ROLES.map((role) => relationships?.[role])
     if (!ids.every((id) => typeof id === "string" && id.trim().length > 0)) throw invalid(modulePath, `its relationships do not name a profile for each of ${RELATIONSHIP_ROLES.join(", ")}`)
     if (new Set(ids).size !== ids.length) throw invalid(modulePath, "its relationships give one profile two roles")
   }
   if (a2a?.delegation !== undefined && relationships === undefined) throw invalid(modulePath, "it takes delegated commands but its relationships do not say who the owner is")
+  const relayed = a2a?.delegation?.tools
+  if (relayed !== undefined && !(Array.isArray(relayed) && relayed.every((name) => typeof name === "string" && name.trim().length > 0))) throw invalid(modulePath, "the tools it lets a delegated command use are not a list of tool names")
   const privileged = Object.values((product as { eventSources?: Record<string, ProductEventSource> }).eventSources ?? {}).filter((source) => source.privileged !== undefined)
   // The container mounts one root-owned spool, so one source owns it.
   if (privileged.length > 1) throw invalid(modulePath, "it has more than one privileged event source")
@@ -253,6 +255,11 @@ export function productDelegationNotifier(agentName: string): ((notice: ProductN
       throw error
     }
   }
+}
+
+/** The product's own tools a delegated command may use (J8). None unless it declares them, so a new tool is refused until it does. */
+export function productDelegableTools(agentName: string): readonly string[] {
+  return productFor(agentName)?.a2a?.delegation?.tools ?? []
 }
 
 /** How this agent's product runs one of core's senses (J6), or null when it runs it core's way. */

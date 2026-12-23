@@ -10,7 +10,7 @@ import { getSharedMcpManager } from "../repertoire/mcp-manager"
 import { getToolsForChannel } from "../repertoire/tools"
 import { SELF_FRIEND_ID } from "../repertoire/tools-base"
 import { cancelStaleAwait, failBrokenAwait, readOwnerAskForAwait, hasActiveExternalEventAwait, inspectPeerAwait, inspectRelationshipFollowUp, isBrokenBindingReason } from "../repertoire/tools-awaiting"
-import { DELEGABLE_TOOLS, delegatedCommandWasNoticed } from "../a2a/delegated-command"
+import { delegableTools, delegatedCommandWasNoticed } from "../a2a/delegated-command"
 import { checkDelegatedCommandGrant } from "../a2a/delegated-command-grants"
 import { friendDid } from "../a2a/resolution-proof"
 import { renderRelationshipPreferences } from "../repertoire/relationship-authorization"
@@ -60,7 +60,7 @@ import { readFlightRecorderResume, formatFlightRecorderResume } from "../arc/fli
 import { deskRecordOrientationSection } from "../mind/desk-section"
 import type { HabitSessionToolContext, ToolContext } from "../repertoire/tools-base"
 import type { ExternalEventLeaseContext } from "../heart/external-events/router"
-import { productEventSource, productTurnContext, hasRelationshipRole, requiredRelationshipProfileId } from "../heart/product/active"
+import { productDelegableTools, productEventSource, productTurnContext, hasRelationshipRole, requiredRelationshipProfileId } from "../heart/product/active"
 import type { ProductTurnContext } from "../heart/product/types"
 import { getSenseSessionPath } from "./shared-turn"
 import { capabilityProfileIdOf, createRelationshipAuthorizationEvaluator, loadRelationshipCapabilityRegistry, resolveProfileScopedRelationshipAuthorization } from "../repertoire/relationship-authorization"
@@ -221,7 +221,7 @@ async function resolveA2APrincipal(agentRoot: string, store: FileFriendStore, pe
   return owner
 }
 
-async function resolveRelationshipAwaitAuthority(agentRoot: string, store: FileFriendStore, registry: ReturnType<typeof loadRelationshipCapabilityRegistry>, coordinates: RelationshipAwaitCoordinates) {
+async function resolveRelationshipAwaitAuthority(agentName: string, agentRoot: string, store: FileFriendStore, registry: ReturnType<typeof loadRelationshipCapabilityRegistry>, coordinates: RelationshipAwaitCoordinates) {
   const friend = await store.get(coordinates.friendId)
   if (!friend) {
     if (exactFriendFileIsMissing(agentRoot, coordinates.friendId)) throw new StaleRelationshipAwaitError("friend is missing")
@@ -247,7 +247,7 @@ async function resolveRelationshipAwaitAuthority(agentRoot: string, store: FileF
     : coordinates.channel === "a2a"
       // The follow-up carries the delegating owner's authority (as the delegated command did), but the turn profile
       // is the peer's own, which can only narrow it, and so can the delegable tools: never wider than a peer chat turn or the original command.
-      ? createRelationshipAuthorizationEvaluator({ friend: subjectFriend, registry, profileId, onlyTools: DELEGABLE_TOOLS, requestId: coordinates.requestId!, requestPhase: "follow_up" })
+      ? createRelationshipAuthorizationEvaluator({ friend: subjectFriend, registry, profileId, onlyTools: delegableTools(productDelegableTools(agentName)), requestId: coordinates.requestId!, requestPhase: "follow_up" })
       : createRelationshipAuthorizationEvaluator({ friend, registry, requestId: coordinates.requestId!, requestPhase: "follow_up" })
   if (authorization.subject.friendId !== subjectFriend.id) throw new Error("Relationship await authority friend is ambiguous")
   if (!authorization.authorizeTool("resolve_await").allowed) throw new StaleRelationshipAwaitError("admission or profile is not active")
@@ -1421,7 +1421,7 @@ export async function runPrivateRuntimeTurn(options?: RunPrivateRuntimeTurnOptio
             relationshipAuthorization: undefined,
           }
         }
-        const resolve = () => resolveRelationshipAwaitAuthority(agentRoot, store, loadRelationshipCapabilityRegistry(agentRoot), relationshipAwaitCoordinatesValue)
+        const resolve = () => resolveRelationshipAwaitAuthority(agentName, agentRoot, store, loadRelationshipCapabilityRegistry(agentRoot), relationshipAwaitCoordinatesValue)
         const resolveOrCancel = async () => {
           try {
             return await resolve()

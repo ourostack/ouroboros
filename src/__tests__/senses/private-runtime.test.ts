@@ -216,7 +216,8 @@ import {
   type RunPrivateRuntimeTurnOptions,
 } from "../../senses/private-runtime"
 import { advanceObligation, createObligation, fulfillObligation } from "../../arc/obligations"
-import { useButlerProduct } from "../test-helpers/butler-product"
+import { loadProduct } from "../../heart/product/active"
+import { BUTLER_PRODUCT_PATH, useButlerProduct } from "../test-helpers/butler-product"
 
 describe("private runtime", () => {
   useButlerProduct()
@@ -2768,7 +2769,12 @@ describe("private runtime", () => {
       })
     })
 
-    it("offers the media MCP tools in the await tick by handing the shared MCP manager to tool selection, still filtered by the profile", async () => {
+    it.each([
+      ["to an agent whose product lets a relayed command use them", ["test-agent"], ["media_queue"]],
+      ["not to an agent the product doesn't run", ["butler"], []],
+    ])("offers the media MCP tools in the await tick by handing the shared MCP manager to tool selection, still filtered by the profile: %s", async (_label, agents, media) => {
+      const { product } = await import("../../products/butler")
+      loadProduct(BUTLER_PRODUCT_PATH, () => ({ product: { ...product, agents } }))
       await setup()
       fs.writeFileSync(path.join(agentRoot, "tool-profiles.json"), JSON.stringify({ version: 2, profiles: {
         "sanctuary-owner": { ...profiles.profiles["sanctuary-owner"], toolNames: [...profiles.profiles["sanctuary-owner"].toolNames, "media_queue", "media_fill_missing"] },
@@ -2785,8 +2791,8 @@ describe("private runtime", () => {
       }
       const runOptions = mockHandleInboundTurn.mock.calls[0][0].runAgentOptions
       expect(mockGetToolsForChannel.mock.calls.at(-1)![4]).toBe(manager)
-      expect(runOptions.tools.map((tool: any) => tool.function.name)).toEqual(["await_condition", "resolve_await", "media_queue"])
-      expect(runOptions.toolContext.relationshipAuthorization.advertisedToolNames).toContain("media_queue")
+      expect(runOptions.tools.map((tool: any) => tool.function.name)).toEqual(["await_condition", "resolve_await", ...media])
+      expect(runOptions.toolContext.relationshipAuthorization.advertisedToolNames.filter((name: string) => name.startsWith("media_"))).toEqual(media)
       expect(runOptions.toolContext.relationshipAuthorization.advertisedToolNames).not.toContain("media_fill_missing")
     })
 
