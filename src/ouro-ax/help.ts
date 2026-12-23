@@ -126,7 +126,7 @@ function columns(left: string, text: string, width: number): string[] {
 /** One line per flag: usage on the left, what it does on the right; the built-ins and the tool's own are left out. */
 function flagLines(cli: Cli, cmd: CommandDef, width: number = DEFAULT_WIDTH): string[] {
   return Object.entries(flagsOf(cli, cmd))
-    .filter(([name]) => !(name in BUILTIN_FLAGS) && !(name in cli.globalFlags))
+    .filter(([name]) => !(name in BUILTIN_FLAGS) && (name in (cmd.flags ?? {}) || !(name in cli.globalFlags)))
     .flatMap(([name, spec]) => columns(flagUsage(name, spec), `${spec.description}${spec.default === undefined ? "" : ` (default: ${typeof spec.default === "string" ? shellWord(spec.default) : String(spec.default)})`}${spec.required ? (spec.unless === undefined ? " Required." : ` Required unless ${(typeof spec.unless === "string" ? [spec.unless] : spec.unless).map((u) => `--${u}`).join(" or ")}.`) : ""}${spec.repeat ? " Repeat it for each value." : ""}${spec.stdin ? ' "-" reads it from stdin.' : ""}`, width));
 }
 
@@ -141,8 +141,8 @@ function definitionLines(cli: Cli, cmd: CommandDef, width: number = DEFAULT_WIDT
 }
 
 /** The tool's own global flags (`--agent`, `--quiet`), a line apiece: the help of a command lists the ones it takes. */
-function sharedFlagLines(cli: Cli, width: number = DEFAULT_WIDTH): string[] {
-  const shared = Object.entries(cli.globalFlags).filter(([name]) => !(name in BUILTIN_FLAGS));
+function sharedFlagLines(cli: Cli, cmd: CommandDef, width: number = DEFAULT_WIDTH): string[] {
+  const shared = Object.entries(cli.globalFlags).filter(([name]) => !(name in BUILTIN_FLAGS) && !(name in (cmd.flags ?? {})));
   return shared.length ? ["", "Also takes", ...shared.flatMap(([name, spec]) => columns(flagUsage(name, spec), spec.description, width))] : [];
 }
 
@@ -158,7 +158,7 @@ function renderCommand(cli: Cli, cmd: CommandDef, width: number = DEFAULT_WIDTH)
     ...wrap(`${invocation(cli, cmd)}: ${cmd.summary}`, 2, 0, width),
     "",
     ...definitionLines(cli, cmd, width),
-    ...sharedFlagLines(cli, width),
+    ...sharedFlagLines(cli, cmd, width),
   ];
   if (cmd.output) lines.push("", "--json", ...wrap(cmd.output, 4, 2, width));
   if (cmd.examples?.length) lines.push("", "Examples", ...cmd.examples.map((x) => `  ${x}`));

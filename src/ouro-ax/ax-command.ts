@@ -561,7 +561,7 @@ function flagUsage(name: string, spec: FlagSpec): string {
 
 /** The command's usage line from its definition: words, arguments, required flags, then the optional ones. */
 function usageOf(cli: Pick<Cli, "globalFlags" | "defaultCommand">, cmd: CommandDef): string {
-  const flags = Object.entries(flagsOf(cli, cmd)).filter(([name]) => !(name in BUILTIN_FLAGS) && !(name in cli.globalFlags));
+  const flags = Object.entries(flagsOf(cli, cmd)).filter(([name]) => !(name in BUILTIN_FLAGS) && (name in (cmd.flags ?? {}) || !(name in cli.globalFlags)));
   const required = flags.filter(([, s]) => s.required).map(([n, s]) => flagUsage(n, s));
   const optional = flags.filter(([, s]) => !s.required).map(([n, s]) => `[${flagUsage(n, s)}]`);
   return [...commandWords(cli, cmd), ...(cmd.args ?? []).map(argUsage), ...required, ...optional].join(" ");
@@ -721,7 +721,8 @@ function parse(cli: Cli, argv: readonly string[]): Parsed | HelpAsked {
         exit: usage(cli),
         thing,
         problem: `there is no --${name}${own.length ? `; its flags are ${own.map((f) => `--${f}`).join(", ")}` : "; it takes no flags of its own"}`,
-        fix: near ? at(i, [`--${near}${inline === undefined ? "" : `=${inline}`}`]) : at(i, [], span),
+        // Dropping --dry-run from the line would offer the real act to someone who asked for none.
+        fix: name === DRY_RUN_FLAG ? commandLine([cli.name, ...words, "--help"]) : near ? at(i, [`--${near}${inline === undefined ? "" : `=${inline}`}`]) : at(i, [], span),
       });
     }
     if (Object.hasOwn(input, name) && !spec.repeat) throw new AxError({ code: "duplicate-flag", exit: usage(cli), thing, problem: `--${name} is given twice`, fix: at(i, [], spec.type === "boolean" || inline !== undefined ? 1 : 2) });
