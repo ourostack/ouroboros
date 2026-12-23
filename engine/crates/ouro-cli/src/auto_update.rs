@@ -1436,7 +1436,9 @@ mod tests {
         }
 
         fn runs_build(&self, binary: &Path) -> bool {
-            self.runs(&self.agent, &Record::read(binary).unwrap().commit)
+            let build = Record::read(binary)
+                .unwrap_or_else(|| panic!("no build of ouro-v2 at {}", binary.display()));
+            self.runs(&self.agent, &build.commit)
         }
     }
 
@@ -1502,7 +1504,8 @@ mod tests {
     }
 
     /// Run it on a Mac no agent lives on, since it adds a LaunchAgent:
-    /// `cargo test -p ouro-cli --lib goes_back_to_v2_alpha_74 -- --ignored`
+    /// `cargo test -p ouro-cli goes_back_to_v2_alpha_74 -- --ignored`. Without `--lib`, which
+    /// leaves this build's `ouro-v2` unbuilt.
     #[cfg(target_os = "macos")]
     #[test]
     #[ignore = "downloads a release and adds a LaunchAgent"]
@@ -1588,9 +1591,9 @@ mod tests {
             new: std::env::current_exe()
                 .unwrap()
                 .ancestors()
-                .nth(2)
-                .unwrap()
-                .join("ouro-v2"),
+                .map(|dir| dir.join("ouro-v2"))
+                .find(|built| built.is_file())
+                .expect("this build's ouro-v2"),
         };
         let service = launchd::Service::new(&launchd::system, &label, plist.clone()).unwrap();
         service

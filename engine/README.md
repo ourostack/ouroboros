@@ -166,9 +166,10 @@ A background job, a monitor and an unfinished turn stay with the machine that st
 
 A task switched off (`enabled: false`) on one copy is off on that copy only. Cancelling it ends it on all of them.
 
-**A copied database.** You can set a new machine up from a copy of another's `state/ouro.db`. The database remembers the machine it was on, so the daemon that opens the copy leaves the old tasks, jobs, monitors and unfinished turns to that machine. It also leaves it the messages that machine still owes an answer, except on iMessage and mail, where the copies settle who answers. For this to work:
+**A copied database.** You can set a new machine up from a copy of another's `state/ouro.db`. The database remembers the machine it was on, so the daemon that opens the copy leaves the old tasks, jobs, monitors and unfinished turns to that machine. It also leaves it the messages that machine still owes an answer, except on iMessage and mail, where the copies settle who answers. A message it was in the middle of answering follows its sense: once that sense has been off there for 3 minutes, or that machine has been silent as long, the new machine answers. For this to work:
 
 - Update the first machine, and let its daemon start once, before you copy the database. An older build doesn't write down which machine it is.
+- Open the copy first with a build that writes down whose jobs and turns they are, which v2-alpha.74 doesn't. Otherwise the copied jobs and turns count as the new machine's own.
 - Leave `~/.ouro-cli/machine.json` out of the copy. Two machines with one id count as one copy.
 - Update both machines. An older build doesn't know that work belongs anywhere, and can still run it after 45 seconds.
 
