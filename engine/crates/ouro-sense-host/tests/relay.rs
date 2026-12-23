@@ -338,7 +338,7 @@ impl Copies for AnswersFirst {
     fn done(&self, _: &str) -> bool {
         true
     }
-    fn say(&self, _: &str, _: &str, _: Option<&str>) -> Say {
+    fn say(&self, _: &str, _: &str, _: &str, _: Option<&str>) -> Say {
         Say::Act
     }
     fn nobody_on(&self, _: &str, _: u64) -> bool {
