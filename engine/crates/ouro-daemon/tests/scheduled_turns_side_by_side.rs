@@ -12,6 +12,7 @@ use ouro_daemon::senses::events::append;
 use ouro_daemon::{
     BackgroundScheduler, Daemon, SchedulerConfig, SchedulerHandle, SyntheticModel, TurnRequest,
 };
+use ouro_mind::LaneName;
 use ouro_mind::prompt::turn_context_of;
 use serde_json::json;
 use std::path::PathBuf;
@@ -73,7 +74,7 @@ impl ModelExecutor for HoldsLong {
         let asked = text.strip_prefix(evidence).unwrap_or(&text);
         let task = ["long", "next", "boom"]
             .into_iter()
-            .find(|id| asked.contains(&format!("Run {id}.")))
+            .find(|id| !asked.starts_with("/tool") && asked.contains(&format!("Run {id}.")))
             .unwrap_or("other");
 
         let mut turns = self.turns.lock().unwrap();
@@ -159,6 +160,21 @@ impl World {
             trust: Some("friend".into()),
         };
         self.store.create_scheduled_task(&task).unwrap();
+    }
+
+    /// What `tool` returns to a turn on the inner lane, where habits run too.
+    fn call(&self, tool: &str, input: serde_json::Value) -> String {
+        let mut req = TurnRequest::new("cli", &format!("/tool {tool} {input}"));
+        req.trust = Trust::Family;
+        req.lane = LaneName::Inner;
+        let turn = self.daemon.run_turn_arc(&req, self.model.clone());
+        turn.unwrap().text
+    }
+
+    fn habit(&self, id: &str) {
+        std::fs::create_dir_all(self.root.join("habits")).unwrap();
+        let habit = format!("---\ntitle: {id}\ncadence: 1h\n---\n\nRun {id}.\n");
+        std::fs::write(self.root.join(format!("habits/{id}.md")), habit).unwrap();
     }
 
     /// How each run of the task or habit `id` ended, with what its receipt says, oldest first.
@@ -334,14 +350,69 @@ fn a_one_shot_whose_run_panics_fails_and_is_tried_again() {
 #[test]
 fn a_habit_whose_run_panics_fails_and_the_next_habit_still_runs() {
     let w = World::new();
-    std::fs::create_dir_all(w.root.join("habits")).unwrap();
-    for id in ["boom", "next"] {
-        let habit = format!("---\ntitle: {id}\ncadence: 1h\n---\n\nRun {id}.\n");
-        std::fs::write(w.root.join(format!("habits/{id}.md")), habit).unwrap();
-    }
+    w.habit("boom");
+    w.habit("next");
     w.scheduler().tick();
     let runs = w.runs("boom");
     assert_eq!(runs.len(), 1, "{runs:?}");
     assert_eq!(runs[0].0, "failed", "{runs:?}");
     assert_eq!(w.runs("next")[0].0, "completed");
+}
+
+#[test]
+fn a_habit_run_by_hand_that_panics_can_run_again() {
+    let w = World::new();
+    w.habit("boom");
+    let said = w.call("run_habit_now", json!({"id": "boom"}));
+    assert!(said.contains("boom went off"), "{said}");
+    w.scheduler().tick();
+    assert_eq!(w.runs("boom")[0].0, "completed");
+}
+
+#[test]
+fn a_chat_turn_that_panics_fails_and_the_next_one_runs() {
+    let w = World::new();
+    let ask = || {
+        let req = TurnRequest::new("chat", "Run boom.");
+        let model = w.model.clone();
+        w.daemon
+            .run_turn_unjournaled_arc(&req, model, CancelToken::new())
+    };
+    let failed = ask().unwrap_err().to_string();
+    assert!(failed.contains("boom went off"), "{failed}");
+    assert!(!w.daemon.is_session_busy("chat"));
+    assert_eq!(ask().unwrap().status, "completed");
+}
+
+#[test]
+fn a_sub_agent_that_panics_reports_it() {
+    let w = World::new();
+    let spawned = w.call("subagent_spawn", json!({"task": "Run boom."}));
+    let spawned: serde_json::Value = serde_json::from_str(&spawned).unwrap();
+    let said = w.call("subagent_wait", json!({"id": spawned["id"]}));
+    assert!(said.contains("interrupted"), "{said}");
+    assert!(said.contains("boom went off"), "{said}");
+}
+
+#[test]
+fn no_turn_that_panics_ends_the_daemons_process() {
+    let child = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--ignored", "--exact"])
+        .arg("scheduled_turns_side_by_side::the_process")
+        .output()
+        .unwrap();
+    assert!(child.status.success(), "{child:?}");
+}
+
+/// The process [`no_turn_that_panics_ends_the_daemons_process`] starts, where a panic that
+/// nothing catches ends the process, as in the daemon.
+#[test]
+#[ignore = "started by no_turn_that_panics_ends_the_daemons_process"]
+fn the_process() {
+    ouro_core::panics::end_process_on_panic();
+    a_repeating_task_whose_run_panics_runs_again_on_its_schedule();
+    a_habit_whose_run_panics_fails_and_the_next_habit_still_runs();
+    a_habit_run_by_hand_that_panics_can_run_again();
+    a_chat_turn_that_panics_fails_and_the_next_one_runs();
+    a_sub_agent_that_panics_reports_it();
 }

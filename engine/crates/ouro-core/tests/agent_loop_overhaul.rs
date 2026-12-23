@@ -456,7 +456,7 @@ fn writes_and_consequential_calls_run_alone_in_call_order() {
 }
 
 #[test]
-fn a_tool_that_panics_fails_its_call_and_the_one_beside_it_still_answers() {
+pub(crate) fn a_tool_that_panics_fails_its_call_and_the_one_beside_it_still_answers() {
     let rig = Rig::new(Scripted::new(vec![
         // Without a tag, `read` panics.
         calls(&[
@@ -1296,7 +1296,7 @@ fn a_spawn_without_allowed_tools_grants_the_parents_read_only_tools() {
 }
 
 #[test]
-fn a_child_that_dies_reports_interrupted_instead_of_running_forever() {
+pub(crate) fn a_child_that_dies_reports_interrupted_instead_of_running_forever() {
     let spawner = LoopSubagentSpawner::new(runtime(
         Arc::new(Exploding),
         Arc::new(Lab::new(CancelToken::new())),
@@ -1305,7 +1305,7 @@ fn a_child_that_dies_reports_interrupted_instead_of_running_forever() {
     let done = spawner.wait(&handle).unwrap();
     assert_eq!(done.status, SubagentStatus::Interrupted);
     assert!(
-        done.summary.contains("stopped before reporting"),
+        done.summary.contains("the model blew up"),
         "{}",
         done.summary
     );

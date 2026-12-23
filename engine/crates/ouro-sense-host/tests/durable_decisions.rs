@@ -987,6 +987,23 @@ fn a_denial_cut_off_by_an_outage_carries_on_with_what_was_decided() {
     stop(rig, client);
 }
 
+#[test]
+fn a_panicking_turn_does_not_end_the_daemons_process() {
+    let child = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--ignored", "--exact", "durable_decisions::the_process"])
+        .output()
+        .unwrap();
+    assert!(child.status.success(), "{child:?}");
+}
+
+/// The process [`a_panicking_turn_does_not_end_the_daemons_process`] starts.
+#[test]
+#[ignore = "started by a_panicking_turn_does_not_end_the_daemons_process"]
+fn the_process() {
+    ouro_core::panics::end_process_on_panic();
+    a_crash_while_resuming_resumes_again_when_the_turn_is_recovered();
+}
+
 // ---- what a restart reads ------------------------------------------------------------------
 
 /// Writes card `id` as an earlier host would have kept it.
