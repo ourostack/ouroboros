@@ -22,11 +22,16 @@ function manualScheduler() {
       return () => { task.cancelled = true }
     },
     due: (ms: number) => tasks.filter((task) => !task.cancelled && task.ms === ms).length,
-    run: async (ms: number) => {
-      for (const task of tasks.filter((entry) => !entry.cancelled && entry.ms === ms)) {
+    run: async (ms: number, { closes = false } = {}) => {
+      const due = tasks.filter((entry) => !entry.cancelled && entry.ms === ms)
+      const before = tasks.length
+      for (const task of due) {
         task.cancelled = true
         task.fn()
       }
+      // A poll reads over a real socket and schedules the next one when it is done, unless it closes the watcher; a slow
+      // runner takes longer than any fixed wait.
+      if (ms === POLL_MS && due.length > 0 && !closes) await vi.waitFor(() => expect(tasks.slice(before).some((task) => task.ms === POLL_MS)).toBe(true), { timeout: 4_000 })
       await new Promise((resolve) => setTimeout(resolve, 20))
     },
   }
@@ -487,8 +492,8 @@ describe("cmux host: returned control", () => {
     await scheduler.run(POLL_MS)
     expect(observed).toHaveBeenCalledTimes(2)
     clock += QUIET_MS
-    await scheduler.run(POLL_MS)
-    expect(returned).toHaveBeenCalledOnce()
+    await scheduler.run(POLL_MS, { closes: true })
+    await vi.waitFor(() => expect(returned).toHaveBeenCalledOnce())
     expect(returned.mock.calls[0]).toEqual([expect.objectContaining({ cwd: null })])
     expect(observed).toHaveBeenCalledTimes(2)
     expect(scheduler.due(POLL_MS)).toBe(0)
@@ -780,6 +785,7 @@ describe("cmux host: returned control", () => {
 
   it("polls terminals no hook speaks for, and counts output that held still for the quiet window as one return", async () => {
     const { watcher, returned } = await watching()
+    await vi.waitFor(() => expect(scheduler.due(POLL_MS)).toBe(1), { timeout: 4_000 })
     // The first poll learns each screen; an unchanged, never-active screen is not a return.
     expect(server.methods.filter((call) => call.method === "surface.read_text").map((call) => call.params.surface_id)).toEqual(["SF-1", "SF-2"])
     server.push(hookEvent(101, "PreToolUse"))
