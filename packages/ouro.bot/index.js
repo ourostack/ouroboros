@@ -84,8 +84,8 @@ function resolveBundledVersion() {
 
 function getCurrentVersion() {
   try {
-    const target = fs.readlinkSync(CURRENT_LINK);
-    return path.basename(target);
+    const version = path.basename(fs.readlinkSync(CURRENT_LINK));
+    return fs.existsSync(installedEntryPath(version)) ? version : null;
   } catch {
     return null;
   }
@@ -101,14 +101,52 @@ function ensureLayout() {
   fs.mkdirSync(VERSIONS_DIR, { recursive: true });
 }
 
-function installVersion(version) {
-  const versionDir = path.join(VERSIONS_DIR, version);
-  if (fs.existsSync(installedEntryPath(version))) {
-    return; // Already installed
+/** npm can serve this wrapper minutes before the cli it names. Same rule as isTarballNotServedYet in src/heart/versioning/self-update.ts. */
+function isNotServedYet(text) {
+  return /\bETARGET\b/.test(text) || (/\bE404\b/.test(text) && /\.tgz\b/.test(text));
+}
+
+/** The one line of npm's output that says what went wrong. */
+function npmFailure(error) {
+  const lines = `${error.stderr ?? ""}\n${error.message}`.split("\n")
+    .map((line) => line.replace(/^npm (error|ERR!)\s*/, "").trim())
+    .filter((line) => line && !/^npm (warn|notice)\b/i.test(line));
+  const line = lines.find((entry) => !/^(code|errno|syscall|path|dest|command failed)\b/.test(entry)) || lines[0];
+  return line.replace(/\.$/, "");
+}
+
+/** Installs `version`, or an earlier one when npm doesn't serve it yet, never older than `current`. Returns the version to run. */
+function installVersion(version, current) {
+  if (fs.existsSync(installedEntryPath(version))) return version;
+  // npm writes to a staging folder, so a failed install never leaves a broken versions/<version>.
+  const staging = path.join(OURO_HOME, "staging");
+  fs.mkdirSync(staging, { recursive: true });
+  const folder = fs.mkdtempSync(path.join(staging, `${version}-`));
+  const npmInstall = (range) => execSync(`npm install --prefix "${folder}" "@ouro.bot/cli@${range}"`, { stdio: "pipe" });
+  try {
+    let installed = version;
+    console.error(`installing @ouro.bot/cli@${version}...`);
+    try {
+      npmInstall(version);
+    } catch (error) {
+      if (!isNotServedYet(String(error.stderr))) throw error;
+      console.error(`npm isn't serving ${version} yet; installing the one before it...`);
+      npmInstall(`<${version}`);
+      installed = JSON.parse(fs.readFileSync(path.join(folder, "node_modules/@ouro.bot/cli/package.json"), "utf8")).version;
+      // npm prefers its "latest" tag, which can trail what is already installed here.
+      if (current && current.localeCompare(installed, undefined, { numeric: true }) > 0) {
+        console.error(`keeping ouro ${current}, which is newer than ${installed}`);
+        return current;
+      }
+    }
+    if (!fs.existsSync(installedEntryPath(installed))) {
+      fs.rmSync(path.join(VERSIONS_DIR, installed), { recursive: true, force: true });
+      fs.renameSync(folder, path.join(VERSIONS_DIR, installed));
+    }
+    return installed;
+  } finally {
+    fs.rmSync(folder, { recursive: true, force: true });
   }
-  console.error(`installing @ouro.bot/cli@${version}...`);
-  fs.mkdirSync(versionDir, { recursive: true });
-  execSync(`npm install --prefix "${versionDir}" @ouro.bot/cli@${version}`, { stdio: "pipe" });
 }
 
 function activateVersion(version) {
@@ -186,18 +224,25 @@ const previousVersion = getCurrentVersion();
 const bundledVersion = resolveBundledVersion();
 ensureLayout();
 installWrapper();
-installVersion(bundledVersion);
-const nextIntent = { schemaVersion: 1, mode: "pinned", targetVersion: bundledVersion };
+let version;
+try {
+  version = installVersion(bundledVersion, previousVersion);
+} catch (error) {
+  const kept = previousVersion ? ` ouro ${previousVersion} is still installed.` : "";
+  console.error(`could not install ouro ${bundledVersion}: ${npmFailure(error)}.${kept} To try again, run: npx ouro.bot@latest`);
+  process.exit(1);
+}
+const nextIntent = { schemaVersion: 1, mode: "pinned", targetVersion: version };
 const intentTemp = `${INTENT_PATH}.${process.pid}.tmp`;
 fs.writeFileSync(intentTemp, JSON.stringify(nextIntent, null, 2) + "\n", { mode: 0o600 });
 fs.renameSync(intentTemp, INTENT_PATH);
 
-if (previousVersion !== bundledVersion) {
-  activateVersion(bundledVersion);
+if (previousVersion !== version) {
+  activateVersion(version);
   if (previousVersion) {
-    console.error(`ouro updated to ${bundledVersion} (was ${previousVersion})`);
+    console.error(`ouro updated to ${version} (was ${previousVersion})`);
   } else {
-    console.error(`ouro installed ${bundledVersion}`);
+    console.error(`ouro installed ${version}`);
   }
 }
 

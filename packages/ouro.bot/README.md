@@ -16,7 +16,7 @@ ouro status
 
 Running `npx ouro.bot@latest` performs a clean, versioned install under `~/.ouro-cli/`:
 
-- Installs `@ouro.bot/cli` at the exact version matching `ouro.bot` into `~/.ouro-cli/versions/<version>/`
+- Installs `@ouro.bot/cli` at the exact version matching `ouro.bot` into `~/.ouro-cli/versions/<version>/`, or an earlier one while npm isn't serving that version yet
 - Links `~/.ouro-cli/CurrentVersion` and installs a recovery launcher (`~/.ouro-cli/bin/ouro`)
 - Adds `~/.ouro-cli/bin` to your shell profile (`zsh`, `bash`, or `fish`)
 - Passes any CLI arguments straight through to `ouro`
