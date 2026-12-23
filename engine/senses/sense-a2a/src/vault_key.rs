@@ -26,8 +26,12 @@ pub struct KeyVault {
 }
 
 impl KeyVault {
-    /// The vault of the agent in `bundle`, or `None` for an agent without one.
+    /// The vault of the agent in `bundle`, or `None` for an agent without one. Not on Windows yet:
+    /// the key is saved through `/dev/stdin`, which Windows lacks.
     pub fn of(bundle: &Path) -> Option<Self> {
+        if cfg!(windows) {
+            return None;
+        }
         let (ouro, agent) = vault_cli(bundle)?;
         Some(Self { ouro, agent })
     }

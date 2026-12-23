@@ -16,9 +16,11 @@ export function a2aKeyItem(did: string): string {
   return `${A2A_KEYS_PREFIX}${key}`
 }
 
+export interface A2AKeyFile { did: string; saved: string }
+
 /** The DID and the item text for the key file `sense-a2a` hands over. Throws when it holds no key, or one that doesn't make the DID it names. */
-async function parseKeyFile(text: string): Promise<{ did: string; saved: string }> {
-  const refused = (why: string): Error => Object.assign(new Error(`${why}. Nothing was saved.`), { code: "a2a-key-unsupported" })
+export async function parseA2AKeyFile(text: string): Promise<A2AKeyFile> {
+  const refused = (why: string): Error => new Error(`${why}. Nothing was saved.`)
   let parsed: { did?: unknown; seed?: unknown } | null
   try {
     parsed = JSON.parse(text) as typeof parsed
@@ -40,12 +42,11 @@ export async function readVaultA2AKey(store: CredentialStore, did: string): Prom
   return await store.get(item) === null ? null : store.getRawSecret(item, "password")
 }
 
-/** Saves the key in a key file, unless the vault has it. A DID names one key, so an item that is there is already right. */
-export async function saveVaultA2AKey(store: CredentialStore, text: string): Promise<{ did: string; item: string; added: boolean }> {
-  const { did, saved } = await parseKeyFile(text)
+/** Saves a parsed key file, unless the vault has it. A DID names one key, so an item that is there is already right. */
+export async function saveVaultA2AKey(store: CredentialStore, { did, saved }: A2AKeyFile): Promise<{ item: string; added: boolean }> {
   const item = a2aKeyItem(did)
-  if (await store.get(item) !== null && await store.getRawSecret(item, "password") === saved) return { did, item, added: false }
+  if (await store.get(item) !== null && await store.getRawSecret(item, "password") === saved) return { item, added: false }
   await store.store(item, { password: saved, notes: `The A2A key for ${did}. sense-a2a saves it and gets it back when this agent's machine loses it.` })
   emitNervesEvent({ component: "channels", event: "channel.a2a_key_saved_to_vault", message: "saved a copy of the agent's A2A key in its vault", meta: { did } })
-  return { did, item, added: true }
+  return { item, added: true }
 }

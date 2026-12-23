@@ -547,7 +547,7 @@ The other way works too: `ouro-v2 auth --provider github-copilot --credential-st
 
 An agent's peers know it by its A2A key, so losing the key would make it a stranger to all of them. `sense-a2a` keeps the key on its machine and, on every start, saves a copy in the agent's vault through `ouro vault a2a-key --agent <agent> --save-from /dev/stdin`. The item is `runtime/a2a-keys/<key id>`, one per DID, so a key changed on purpose gets its own copy and never replaces the old one.
 
-When a start finds no key for the DID that `a2a/public-identity.json` names, it runs `ouro vault a2a-key --agent <agent> --did <did>`, checks that what comes back makes exactly that DID, and puts it back. No one has to do anything as long as the vault holds the copy and this machine can still unlock the vault. If it can't get the key, it says why, keeps trying once a minute and never makes a new one. This covers agents in `~/AgentBundles/<agent>.ouro` whose `agent.json` names a vault. v1 keeps its key in the vault already, in the machine's runtime config.
+When a start finds no key for the DID that `a2a/public-identity.json` names, it runs `ouro vault a2a-key --agent <agent> --did <did>`, checks that what comes back makes exactly that DID, and puts it back. No one has to do anything as long as the vault holds the copy and this machine can still unlock the vault. If it can't get the key, it says why, keeps trying once a minute and never makes a new one. This covers agents in `~/AgentBundles/<agent>.ouro` whose `agent.json` names a vault. v1 keeps its key in the vault already, in the machine's runtime config. Windows doesn't keep v2's key in the vault yet.
 
 ## Existing Agents
 

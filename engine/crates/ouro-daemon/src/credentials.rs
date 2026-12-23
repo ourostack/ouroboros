@@ -12,6 +12,7 @@ use ouro_core::redact::SecretRedactor;
 use serde::Serialize;
 use std::collections::HashMap;
 use std::fmt;
+#[cfg(unix)]
 use std::path::Path;
 use std::process::Command;
 use std::sync::{Arc, Mutex, RwLock};
