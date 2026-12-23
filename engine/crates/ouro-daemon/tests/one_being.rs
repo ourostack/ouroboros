@@ -301,7 +301,7 @@ fn an_empty_reply_to_a_chat_fails_the_turn_and_only_rest_ends_it_quietly() {
     let rest = || calls("rest", json!({"reason":"already answered"}));
     let run = |session: &str, mut script: Vec<_>| {
         let dir = tempfile::tempdir().unwrap();
-        let d = Daemon::open(&bundle(dir.path())).unwrap();
+        let d = Daemon::open(bundle(dir.path())).unwrap();
         script.reverse();
         let script = std::sync::Mutex::new(script);
         let model = ouro_mind::testing::ScriptedModel::new(Box::new(move |_, _| {
