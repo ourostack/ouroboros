@@ -41,8 +41,7 @@ fn context_trim_oldest_to_max_tokens_less_margin_never_summarize() {
     let original = thread(10);
     let mut messages = original.clone();
     // 40 messages measured at 1,200 tokens: 30 each. The target is 800, so whole blocks go
-    // until 400 tokens are gone (15 messages: the last block is a tool call with its result),
-    // then the answer after it goes too, so the history starts again at a question.
+    // until 400 tokens are gone: 15 messages, the last block a tool call with its result.
     let report = trim_all(&mut messages, &budget, 1_200);
 
     assert_eq!(report.target_tokens, 800, "{DESIGN}");
@@ -52,7 +51,7 @@ fn context_trim_oldest_to_max_tokens_less_margin_never_summarize() {
         original[report.messages_dropped..],
         "the newest messages stay word for word. {DESIGN}"
     );
-    assert_eq!(report.messages_dropped, 16, "{DESIGN}");
+    assert_eq!(report.messages_dropped, 15, "{DESIGN}");
     assert!(
         messages
             .iter()
@@ -74,23 +73,25 @@ fn under_the_target_nothing_changes() {
     assert!(!trim_messages(&mut empty, &budget, 5_000, 0).trimmed());
 }
 
+/// The shape of a real chat that was wiped: one long tool run, the person's texts stored after
+/// the tool results they arrived with. The trim used to look past its target for a message that
+/// opened with a person's text, and dropped the whole conversation.
 #[test]
-fn a_tool_call_leaves_with_its_result_and_history_restarts_at_a_question() {
-    let budget = ContextBudget::new(1_000, 20);
-    for measured in [810, 900, 1_000, 1_500, 3_000] {
-        let mut messages = thread(5);
-        trim_all(&mut messages, &budget, measured);
-        if let Some(first) = messages.first() {
-            assert_eq!(first.role, Role::User, "measured {measured}");
-            assert!(
-                first
-                    .content
-                    .iter()
-                    .all(|b| !matches!(b, ContentBlock::ToolResult { .. })),
-                "measured {measured}: a tool result never opens the history"
-            );
-        }
+fn a_cut_inside_a_long_tool_run_stops_at_the_target() {
+    let budget = ContextBudget::new(200_000, 20);
+    let mut original = thread(1);
+    for i in 1..=20 {
+        let [_, call, mut result, _]: [Message; 4] = exchange(i).try_into().unwrap();
+        result
+            .content
+            .push(ContentBlock::text(format!("texted meanwhile {i}")));
+        original.extend([call, result]);
     }
+    let mut messages = original.clone();
+    let report = trim_all(&mut messages, &budget, 246_210);
+    assert_eq!((report.messages_before, report.messages_dropped), (44, 16));
+    assert_eq!(messages, original[16..]);
+    assert_eq!(messages[0].role, Role::Assistant, "a call with its result");
 }
 
 #[test]

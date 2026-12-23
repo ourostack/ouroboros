@@ -1778,6 +1778,7 @@ impl ModelExecutor for TrimmingExecutor<'_> {
             )
             .attr("session_id", self.session_id)
             .attr("error", overflow.to_string())
+            .attr("messages_before", trim.messages_before)
             .attr("messages_dropped", trim.messages_dropped),
         );
         let sent = self.send(request, Some(&working), cancel, &measured);
@@ -2085,13 +2086,14 @@ impl Daemon {
         Arc::clone(&self.sink) as Arc<dyn TelemetrySink>
     }
 
-    /// Writes the waits, fallbacks and refusals of the lanes built from here on to stderr too,
-    /// scrubbed. For a daemon, whose stderr is its log; in a chat it is the person's terminal.
+    /// Writes every trim, and the waits, fallbacks and refusals of the lanes built from here on,
+    /// to stderr too, scrubbed. For a daemon, whose stderr is its log; in a chat it is the
+    /// person's terminal.
     pub fn log_provider_events(&self) {
         self.logs_providers.store(true, Ordering::SeqCst);
     }
 
-    fn provider_sink(&self) -> Arc<dyn TelemetrySink> {
+    fn log_sink(&self) -> Arc<dyn TelemetrySink> {
         if !self.logs_providers.load(Ordering::SeqCst) {
             return self.telemetry_sink();
         }
@@ -2445,7 +2447,7 @@ impl Daemon {
             lookup,
             transport,
             Arc::clone(&self.clock),
-            self.provider_sink(),
+            self.log_sink(),
         )
     }
 
@@ -2483,7 +2485,7 @@ impl Daemon {
                 agent.clone(),
                 Arc::clone(&self.credentials),
                 Arc::clone(&self.clock),
-                self.provider_sink(),
+                self.log_sink(),
             )
             .with_lookup(lookup),
         )
@@ -5135,18 +5137,20 @@ impl Daemon {
             ),
         };
         let trim = trim_messages(&mut history, &budget, measured, own);
+        let log = self.log_sink();
         if trim.trimmed() {
-            self.sink.emit(
+            log.emit(
                 TelemetryEvent::new(
                     "daemon",
                     "context_trimmed",
-                    Level::Info,
+                    Level::Warn,
                     self.clock.now_ms(),
                 )
                 .attr("session_id", req.session.as_str())
                 .attr("target_tokens", trim.target_tokens)
                 .attr("measured_tokens", trim.measured_tokens)
                 .attr("measured_by", measured_by)
+                .attr("messages_before", trim.messages_before)
                 .attr("messages_dropped", trim.messages_dropped),
             );
         }
@@ -5155,7 +5159,7 @@ impl Daemon {
             &model,
             budget,
             &req.session,
-            self.sink.as_ref(),
+            log.as_ref(),
             self.clock.as_ref(),
             TurnGuard {
                 start: turn_start,
@@ -5594,11 +5598,12 @@ impl Daemon {
         );
         // Everything from here on is new: the turn's evidence is already in the saved history.
         let turn_start = history.len();
+        let log = self.log_sink();
         let looped = TrimmingExecutor::new(
             &model,
             self.budget(&cfg.model),
             &req.session,
-            self.sink.as_ref(),
+            log.as_ref(),
             self.clock.as_ref(),
             TurnGuard {
                 start: turn_start,
