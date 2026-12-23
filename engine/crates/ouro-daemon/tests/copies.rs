@@ -1555,6 +1555,7 @@ fn every_old_cut_off_run_is_given_up_at_once_though_a_recent_one_waits() {
 /// A message from the agent as its receiver saw it.
 #[derive(Debug, Clone)]
 struct Reply {
+    text: String,
     /// The machine whose copy wrote it, read from the words each copy's [`Model`] signs.
     by: String,
     /// The chat it landed in: the Teams conversation, or the A2A signer's DID.
@@ -1741,6 +1742,7 @@ impl BotService {
                     let edited = unescape(tail.trim_start_matches('/'));
                     for known in kept.lock().unwrap().iter_mut().filter(|k| k.0 == edited) {
                         known.1.by = writer(text);
+                        known.1.text = text.into();
                     }
                     return json!({"id": edited});
                 }
@@ -1751,6 +1753,7 @@ impl BotService {
                 let mut kept = kept.lock().unwrap();
                 let id = format!("m{}", kept.len() + 1);
                 let reply = Reply {
+                    text: text.into(),
                     by: writer(text),
                     chat: unescape(conversation),
                     from: activity["from"]["id"].as_str().unwrap_or_default().into(),
@@ -1801,9 +1804,10 @@ impl Peer {
             match verify_and_build_inbound(&sealed, &me, &seen, &opts, now, "direct") {
                 Ok((answer, seen_key)) => {
                     seen.mark_seen(&seen_key, now);
-                    let by = writer(&text_of(&answer));
+                    let text = text_of(&answer);
                     kept.lock().unwrap().push(Reply {
-                        by,
+                        by: writer(&text),
+                        text,
                         chat: answer.conversation_id,
                         from: answer.sender_external_id,
                         at_ms: clock.now_ms(),
@@ -2007,6 +2011,43 @@ fn turn_for(copy: &Copy, id: &str) -> Option<String> {
         .into_iter()
         .map(|t| t.key)
         .find(|key| key.ends_with(id))
+}
+
+#[test]
+fn teams_emoji_are_native_only_on_the_wire() {
+    let w = World::new();
+    let a = w.start("mini");
+    let reach = w.reach(&[&a]);
+    let mut message = reach.teams_message("emoji");
+    message.text = Some("Lantern 🙂".into());
+    reach.teams_to(&a, &message, w.clock.now_ms());
+    assert!(a.host.wait_idle(Duration::from_secs(30)));
+    let chat = reach.teams();
+    assert_eq!(chat.len(), 1);
+    assert!(chat[0].text.contains("alt=\"🙂\""), "{chat:?}");
+    assert_eq!(a.asked("@name"), 1);
+
+    let session = "teams:a:1-chat-emoji";
+    let history = a.daemon.read_conversation(session).unwrap();
+    let answer = "synthetic reply: Lantern 🙂 (mini)";
+    assert_eq!(history["messages"][1]["text"], answer);
+    for (name, args) in [
+        ("peek_session", json!({"session": session})),
+        (
+            "arc_query",
+            json!({"sql": "SELECT json_extract(payload, '$.text') FROM side_effect_payloads WHERE payload LIKE '%Lantern 🙂%'"}),
+        ),
+    ] {
+        let mut req = ouro_daemon::TurnRequest::new(name, &format!("/tool {name} {args}"));
+        req.trust = ouro_core::Trust::Family;
+        a.daemon.run_turn(&req, a.model.as_ref()).unwrap();
+        let seen = a.model.asked.lock().unwrap();
+        let result = seen.last().unwrap();
+        assert!(
+            result.contains(answer) && !result.contains("<img"),
+            "{name}: {result}"
+        );
+    }
 }
 
 /// Bot Framework posts each Teams message to the bot's one address, and a peer each A2A message

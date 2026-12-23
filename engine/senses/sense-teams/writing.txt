@@ -1,0 +1,2 @@
+Type emoji normally (🙂). Known ones become Teams emoji outside code and links. Markdown tables become bullet lists.
+You can't send reactions or notify someone with @name. Use words if a reply helps. The harness sends approval cards; plain replies can't add buttons.

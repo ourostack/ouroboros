@@ -184,6 +184,217 @@ fn tables_are_flattened_for_mobile() {
     assert_eq!(r.fake.posts()[0].body["text"], "- a: 1, b: 2");
 }
 
+// The full Markdown shape observed as a native smile in a Teams bot message.
+const SMILE: &str = r#"<span itemscope itemtype="http://schema.skype.com/Emoji" itemid="smile"><img itemid="smile" itemtype="http://schema.skype.com/Emoji" alt="🙂" title="Smile" src="https://statics.teams.cdn.office.net/evergreen-assets/personal-expressions/v2/assets/emoticons/smile/default/20_f.png" width="20" height="20"></span>"#;
+
+#[test]
+fn native_emoji_reach_the_connector_on_posts_and_edits() {
+    let r = rig(4000);
+    r.handler.outbound(msg("one", "Thanks 🙂")).unwrap();
+    for (kind, key, text) in [
+        (OutboundKind::StreamStart, "start", ""),
+        (OutboundKind::StreamUpdate, "edit", "Hi 🙂"),
+        (OutboundKind::StreamFinal, "final", "Hi 🙂!"),
+    ] {
+        r.handler
+            .outbound(params(kind, key, Some("s"), text))
+            .unwrap();
+    }
+    let posts = r.fake.posts();
+    assert_eq!(posts.len(), 4);
+    for (post, method, expected) in [
+        (&posts[0], "POST", format!("Thanks {SMILE}")),
+        (&posts[2], "PUT", format!("Hi {SMILE}")),
+        (&posts[3], "PUT", format!("Hi {SMILE}!")),
+    ] {
+        assert_eq!(post.method, method);
+        assert_eq!(post.body["textFormat"], "markdown");
+        assert_eq!(post.body["text"], expected);
+    }
+}
+
+#[test]
+fn native_emoji_keep_the_exact_character_or_the_whole_unknown_sequence() {
+    let r = rig(4000);
+    let unknown = "🇵🇹👨‍👩‍👧‍👦🙂‍🛸👍🏽‍🚀✌︎ © 2026 Example™";
+    r.handler
+        .outbound(msg("k", &format!("🙂❤️👋🏻👍🏽👩🏿‍💻👏 {unknown}")))
+        .unwrap();
+    let posts = r.fake.posts();
+    let text = posts[0].body["text"].as_str().unwrap();
+    assert_eq!(text.matches("<img ").count(), 6, "{text}");
+    for (alt, id, asset) in [
+        ("🙂", "smile", "smile/default/20_f.png"),
+        ("❤️", "heart", "heart/default/20_f.png"),
+        (
+            "👋🏻",
+            "1f44b_wavinghand-tone1",
+            "1f44b_wavinghand/default/20_f_s2.png",
+        ),
+        ("👍🏽", "yes-tone3", "yes/default/20_f_s4.png"),
+        (
+            "👩🏿‍💻",
+            "womandeveloper-tone5",
+            "womandeveloper/default/20_f_s6.png",
+        ),
+        ("👏", "clap", "clap/default/20_f.png"),
+    ] {
+        let tag = text
+            .split("</span>")
+            .find(|s| s.contains(&format!("alt=\"{alt}\"")))
+            .unwrap();
+        assert_eq!(tag.matches(&format!("itemid=\"{id}\"")).count(), 2);
+        assert!(tag.contains(asset), "{tag}");
+    }
+    assert!(text.ends_with(unknown), "{text}");
+}
+
+#[test]
+fn native_emoji_leave_literals_links_and_hand_written_markup_alone() {
+    use sense_teams::chunk_teams_markdown;
+    let link = "[🙂](https://example.test/🙂)";
+    assert_eq!(
+        chunk_teams_markdown(&format!("{link}🙂"), 4000, 24_000),
+        [format!("{link}{SMILE}")]
+    );
+    for literal in [
+        "`🙂` and `` `🙂` ``",
+        "```rs\nlet s = \"🙂\";\n```",
+        "~~~\n🙂\n~~~",
+        "> ```\n> 🙂\n> ```",
+        "example:\n\n    print('🙂')",
+        "[🙂](https://example.test/🙂(a) \"🙂\")",
+        "![🙂](file/🙂)",
+        "[🙂][guide]\n\n[guide]: https://example.test/🙂",
+        "(https://example.test/🙂) <https://example.test/🙂> www.example.test/🙂",
+        "<a href='https://example.test/🙂'>🙂</a> <code>🙂</code>",
+        SMILE,
+    ] {
+        let input = format!("{literal}\n\nReply 🙂");
+        let expected = format!("{literal}\n\nReply {SMILE}");
+        assert_eq!(chunk_teams_markdown(&input, 4000, 24_000), [expected]);
+    }
+}
+
+#[test]
+fn native_emoji_count_towards_both_budgets_and_never_split_a_tag() {
+    use sense_teams::chunk_teams_markdown;
+    for (chars, bytes) in [
+        (4000, 24_000),
+        (4000, SMILE.len()),
+        (SMILE.chars().count(), 24_000),
+    ] {
+        let chunks = chunk_teams_markdown(&format!("{}{}", "🙂".repeat(35), SMILE), chars, bytes);
+        assert!(chunks.len() > 1);
+        for chunk in &chunks {
+            assert!(chunk.len() <= bytes && chunk.chars().count() <= chars);
+            assert!(
+                !chunk.is_empty() && chunk.replace(SMILE, "").is_empty(),
+                "{chunk}"
+            );
+        }
+        assert_eq!(chunks.concat(), SMILE.repeat(36));
+    }
+    assert_eq!(chunk_teams_markdown("🙂🙂", 100, 120), ["🙂🙂"]);
+    assert_eq!(
+        chunk_teams_markdown("🙂 🙂", SMILE.chars().count(), 24_000),
+        [SMILE, SMILE]
+    );
+    assert_eq!(chunk_teams_markdown(SMILE, 100, 120), ["🙂"]);
+    let image = SMILE
+        .split_once('>')
+        .unwrap()
+        .1
+        .strip_suffix("</span>")
+        .unwrap();
+    assert_eq!(chunk_teams_markdown(image, 100, 120), ["🙂"]);
+    let url = "https://example.test/🙂";
+    assert_eq!(
+        chunk_teams_markdown(&format!("{url}{SMILE}"), SMILE.chars().count(), 24_000),
+        [url, SMILE]
+    );
+    let code = format!("```rs\n{}\n```\n🙂🙂", "x".repeat(500));
+    let pieces = chunk_teams_markdown(&code, 400, 24_000);
+    assert_eq!(
+        pieces
+            .iter()
+            .map(|c| c.matches(SMILE).count())
+            .sum::<usize>(),
+        2
+    );
+    assert!(pieces.iter().all(|c| c.chars().count() <= 400));
+    let code = "```\nhttps://example.test/1234567\n```";
+    assert!(
+        chunk_teams_markdown(code, 32, 32)
+            .iter()
+            .all(|c| c.len() <= 32)
+    );
+}
+
+#[test]
+fn a_streamed_checklist_edits_then_posts_every_row_with_one_complete_picture() {
+    let r = rig(4000);
+    let sid = Some("checklist");
+    r.handler
+        .outbound(params(OutboundKind::StreamStart, "start", sid, "Checking"))
+        .unwrap();
+    let rows = (1..=15)
+        .map(|i| format!("- ✅ Task {i}"))
+        .collect::<Vec<_>>();
+    r.handler
+        .outbound(params(
+            OutboundKind::StreamFinal,
+            "end",
+            sid,
+            &rows.join("\n"),
+        ))
+        .unwrap();
+    let posts = r.fake.posts();
+    assert_eq!(posts[1].method, "PUT");
+    assert_eq!(posts[2].method, "POST");
+    let mut expected = rows.iter();
+    for post in &posts[1..] {
+        let text = post.body["text"].as_str().unwrap();
+        assert!(text.chars().count() <= 4000);
+        for row in text.lines() {
+            let (before, picture) = row.split_once("<span ").unwrap();
+            let (picture, after) = picture.split_once("</span>").unwrap();
+            assert!(picture.contains("alt=\"✅\""));
+            assert_eq!(&format!("{before}✅{after}"), expected.next().unwrap());
+        }
+    }
+    assert!(expected.next().is_none());
+}
+
+#[test]
+fn a_late_final_updates_the_overflow_of_a_stalled_emoji_reply() {
+    let r = rig(4000);
+    let sid = Some("stalled");
+    let partial = "🙂".repeat(15);
+    r.handler
+        .outbound(params(OutboundKind::StreamStart, "start", sid, &partial))
+        .unwrap();
+    r.handler.tick(now_ms() + 60_000);
+    let stalled = r.fake.posts();
+    assert_eq!(stalled.len(), 2);
+    r.handler
+        .outbound(params(
+            OutboundKind::StreamFinal,
+            "final",
+            sid,
+            &format!("{partial} Finished."),
+        ))
+        .unwrap();
+    let posts = r.fake.posts();
+    assert_eq!(posts.len(), 3);
+    assert_eq!(posts[2].method, "PUT");
+    assert_eq!(posts[2].path, format!("{CONV_PATH}/m2"));
+    assert_eq!(
+        posts[2].body["text"],
+        format!("{} Finished.", stalled[1].body["text"].as_str().unwrap())
+    );
+}
+
 #[test]
 fn a_chat_message_answers_only_what_the_agent_names_and_a_channel_post_stays_in_its_thread() {
     let r = rig(4000);

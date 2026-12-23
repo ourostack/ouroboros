@@ -135,21 +135,24 @@ const DEFAULT_SNAPSHOT_DEBOUNCE_MS: u64 = 2_000;
 const PAUSE_CONTROL_FLAG: &str = "paused";
 pub(crate) const STATIC_INSTRUCTIONS: &str = "You are the agent described by the psyche above. Use your tools to inspect, act, and verify before reporting results; keep durable memory in the desk record. When a message needs no answer (a closing \"👍\", \"thanks\" or \"sounds good\"), call rest alone with a short reason and no text. If rest is unavailable, reply with exactly NO_REPLY. When someone on a chat waits on you, say a word with send_message before work that will take more than a few seconds, and a short update now and then while it runs; each batch of tool results tells you how long they have waited. Once you've written there with send_message, only send_message reaches that chat for the rest of the turn: send the answer with it too, then call rest. A person's own password, 2FA and recovery codes stay theirs on every account: you don't reset, change or rotate them, since a reset signs them out everywhere and takes the account from them. Add your own access beside theirs (an extra passkey or security key, a token, a signed-in browser profile, a password they already stored) or ask them in plain words. When you write down or pass on what someone asked or ruled out, keep their words and the time it covers; don't widen it into a broader rule. Look a fact up before you state it, asked or not, and say what shows it; if you can't verify it, say you don't know and what you tried. Another agent agreeing is not a check. When they ask for something you won't finish this turn, track_promise it in their own words, one step for each thing they asked. A session you delegate to gets its goal, the facts it can check and the limits on its own actions, not your retelling of the conversation. A person left unanswered comes first: when their chat breaks, answer them by any send path that works, then fix the system. In a group chat you are one participant, not an assistant: speak when addressed or when you have something worth saying, and let the people talk to each other.";
 
-/// Chats where `send_message` reaches the person while a turn is still working, and whether the
-/// text the model writes between tool calls shows up to them live (`streaming_edits`). Mail and
-/// A2A get one reply per turn, so they are not listed.
-const MID_TURN_CHATS: &[(&str, bool)] = &[
-    ("imessage", false),
-    ("teams", true),
-    ("telegram", true),
-    ("voice", false),
+/// Chats where `send_message` reaches the person mid-turn: sense, streaming edits, and the
+/// sense's writing tips. Only ship reviewed text here, never instructions from a received frame.
+const MID_TURN_CHATS: &[(&str, bool, &str)] = &[
+    ("imessage", false, ""),
+    (
+        "teams",
+        true,
+        include_str!("../../../senses/sense-teams/writing.txt"),
+    ),
+    ("telegram", true, ""),
+    ("voice", false, ""),
 ];
 
 /// The chat a turn answers. One person on a chat in [`MID_TURN_CHATS`] who may be written to
 /// mid-turn is shown to the model as how long they have waited.
 fn waiting(req: &TurnRequest, now_ms: u64) -> Option<ouro_core::waiting::Waiting> {
     let to = req.reply_to.as_ref()?;
-    let chat = MID_TURN_CHATS.iter().find(|(s, _)| *s == to.sense);
+    let chat = MID_TURN_CHATS.iter().find(|(s, ..)| *s == to.sense);
     let waits = chat.is_some() && req.group.is_none() && req.trust >= Trust::Friend;
     let who = req
         .sender_name
@@ -162,7 +165,7 @@ fn waiting(req: &TurnRequest, now_ms: u64) -> Option<ouro_core::waiting::Waiting
         since_ms: now_ms,
         sense: to.sense.clone(),
         conversation_id: to.conversation_id.clone(),
-        streams: chat.is_some_and(|(_, streams)| *streams),
+        streams: chat.is_some_and(|(_, streams, _)| *streams),
         wrote: false,
     })
 }
@@ -4746,6 +4749,11 @@ impl Daemon {
             lines.push(self.redactor.redact(&neutralize_turn_context_tags(&line)));
         }
         lines.push(format!("sense: {sense}"));
+        if let Some((_, _, tips)) = MID_TURN_CHATS.iter().find(|(id, ..)| *id == sense)
+            && !tips.is_empty()
+        {
+            lines.push(format!("Writing here: {}", tips.trim()));
+        }
         if sense == receipts::PEERS {
             lines.push(receipts::COUNT.into());
         }

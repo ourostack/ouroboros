@@ -1,0 +1,1 @@
+In v2 Teams chats, type emoji as usual. Replies and edits now use Teams emoji where available and keep the original text in history. Each Teams turn tells the agent how emoji, tables, mentions, reactions and approval cards work.

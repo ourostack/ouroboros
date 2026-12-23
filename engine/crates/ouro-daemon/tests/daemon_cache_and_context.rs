@@ -369,6 +369,11 @@ fn system_stays_byte_identical_across_turns_and_turn_evidence_rides_on_the_user_
     // Each turn's evidence leads its own user message, ahead of what the person wrote.
     let current1 = t1.messages.last().unwrap();
     let evidence1 = turn_context_of(current1).expect("turn 1 carries its evidence");
+    assert!(
+        evidence1.contains("emoji") && evidence1.contains("@name"),
+        "{evidence1}"
+    );
+    assert!(!evidence1.contains("<img") && !system.contains("@name"));
     for line in [
         "time_utc: 2026-01-01T00:00:00Z",
         "sense: teams",
@@ -384,6 +389,7 @@ fn system_stays_byte_identical_across_turns_and_turn_evidence_rides_on_the_user_
     assert_eq!(spoken(current1), "hello");
     let current2 = t2.messages.last().unwrap();
     let evidence2 = turn_context_of(current2).expect("turn 2 carries its evidence");
+    assert!(!evidence2.contains("@name"), "{evidence2}");
     for line in [
         "time_utc: 2026-01-01T00:01:00Z",
         "sense: imessage",
