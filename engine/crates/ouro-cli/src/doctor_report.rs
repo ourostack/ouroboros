@@ -1204,6 +1204,20 @@ const LANE_RED_CODES: [&str; 5] = [
     "lane_model_busy",
 ];
 
+/// The model a probe finding is about, which stays its problem whichever way it fails to answer.
+/// The words alone can't tell two models apart: a line is compared without its numbers.
+fn silent_model(d: &Value) -> Option<String> {
+    if !matches!(
+        d["code"].as_str(),
+        Some("lane_model_unanswered" | "lane_model_busy")
+    ) {
+        return None;
+    }
+    let mut quoted = d["message"].as_str()?.split('`').skip(1).step_by(2);
+    let model = quoted.find(|name| name.contains('/'))?;
+    Some(format!("{model} doesn't answer"))
+}
+
 /// The report's lines, read from its JSON alone.
 pub(crate) fn lines(data: &Value) -> Vec<Line> {
     let empty = Vec::new();
@@ -1248,7 +1262,11 @@ pub(crate) fn lines(data: &Value) -> Vec<Line> {
     }
     for d in diagnostics.iter().filter(finding) {
         if text(&d["code"]).starts_with("imessage_") {
-            out.push(Line::red("imessage", d));
+            // Its count and last error change while it stays the same problem.
+            out.push(Line {
+                problem: d["code"].as_str().map(str::to_string),
+                ..Line::red("imessage", d)
+            });
         }
     }
 
@@ -1295,7 +1313,10 @@ pub(crate) fn lines(data: &Value) -> Vec<Line> {
             format!("{}, {}{live}", lane("outward"), lane("inner")),
         ));
     } else {
-        out.extend(lane_red.iter().map(|d| Line::red("lanes", d)));
+        out.extend(lane_red.iter().map(|d| Line {
+            problem: silent_model(d),
+            ..Line::red("lanes", d)
+        }));
         for l in incomplete.into_iter().filter(|_| !says_incomplete) {
             out.push(Line {
                 area: "lanes".into(),
