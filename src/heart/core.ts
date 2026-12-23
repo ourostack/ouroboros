@@ -2009,7 +2009,8 @@ async function runCountedTurn(
   let sawPonder = false;
   let sawSettleContentMismatch = false;
   let sawBlockedReportNudge = false;
-  // A find_tools search nothing has followed up: no skill answered it and no tool has run since.
+  // A find_tools search nothing has followed up: no skill answered it and no tool has run since. A search that loaded tools
+  // counts too: asked for a thermostat it loads await_condition and glob, so only a tool that then runs shows it helped.
   let searchLeftUnused = false;
   let sawQuerySession = false;
   let sawBridgeManage = false;

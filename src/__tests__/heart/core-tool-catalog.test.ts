@@ -235,8 +235,10 @@ describe("the tool catalog in runAgent", () => {
   it("answers an unmatched query with guidance and loads nothing", async () => {
     mockCreate.mockReturnValueOnce(makeStream(callChunk("find_tools", { query: "zzzz" }, "f1")))
     mockCreate.mockReturnValueOnce(makeStream(callChunk("settle", { answer: "ok", intent: "complete" }, "s1")))
+    // The search found nothing, so the first settle is asked once about a report.
+    mockCreate.mockReturnValueOnce(makeStream(callChunk("settle", { answer: "ok", intent: "complete" }, "s2")))
     const messages: any[] = [{ role: "user", content: "x" }]
-    await run(messages)
+    expect((await run(messages)).outcome).toBe("settled")
     expect(messages.find((message) => message.tool_call_id === "f1").content).toContain("no matching tools")
     expect(toolNames(1)).not.toContain("coding_spawn")
   })
@@ -278,9 +280,10 @@ describe("the tool catalog in runAgent", () => {
   it("loads a tool only once across repeated selects", async () => {
     mockCreate.mockReturnValueOnce(makeStream(callChunk("find_tools", { query: "select:coding_status" }, "f2")))
     mockCreate.mockReturnValueOnce(makeStream(callChunk("find_tools", { query: "select:coding_status" }, "f3")))
+    mockCreate.mockReturnValueOnce(makeStream(callChunk("coding_status", {}, "c1")))
     mockCreate.mockReturnValueOnce(makeStream(callChunk("settle", { answer: "ok", intent: "complete" }, "s1")))
     const messages: any[] = [{ role: "user", content: "x" }]
-    await run(messages)
+    expect((await run(messages)).outcome).toBe("settled")
     expect(toolNames(2).filter((name) => name === "coding_status")).toHaveLength(1)
   })
 
