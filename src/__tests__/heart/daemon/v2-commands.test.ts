@@ -147,6 +147,10 @@ describe("commands ouro-v2 does", () => {
   it("says how to get ouro-v2 when it is missing", async () => {
     const { run } = cli(home({ slugger: "v2" }), { runV2Command: vi.fn(async () => null) })
     await expect(run("sessions")).rejects.toMatchObject({ code: "v2-missing", message: expect.stringContaining("install-a-shared-binary") })
+    // The error is logged, so what was searched for stays out of it, whether or not the line names the bundle itself.
+    for (const line of [["memory", "search", "diagnosis"], ["memory", "search", "diagnosis", "--bundle", "/b"]]) {
+      await expect(run(...line)).rejects.toMatchObject({ code: "v2-missing", message: expect.not.stringContaining("diagnosis") })
+    }
   })
 
   it.each([
@@ -186,10 +190,17 @@ describe("commands ouro-v2 does", () => {
     expect(deps.runV2Command).toHaveBeenCalledWith("backup list", ["backup", "list", "--bundle", path.join(bundlesRoot, "slugger.ouro")])
   })
 
+  it("ends on a line that names agents over and over before the subcommand", async () => {
+    const { deps, run } = cli(home({ slugger: "v2", other: "v2" }))
+    await run("backup", "--agent=other", "--agent", "slugger", "list")
+    expect(deps.runV2Command).toHaveBeenCalledTimes(1)
+    await expect(run("ax", "--agent=a", "--agent=b")).rejects.toThrow("--agent")
+  })
+
   it("keeps an acquaintance from having an agent read these out, however the agent's name is quoted", () => {
     const allowed = (command: string, trustLevel: "acquaintance" | "friend") =>
       guardInvocation("shell", { command }, { readPaths: new Set(), trustLevel }).allowed
-    for (const line of [...V2_COMMANDS.map(({ name }) => `ouro ${name}`), "ouro --agent slugger sessions", "ouro --agent a\\ whoami sessions --agent slugger", "ouro --agent 'a versions' memory search password", "ouro --agent --agent sessions whoami"]) {
+    for (const line of [...V2_COMMANDS.map(({ name }) => `ouro ${name}`), "ouro --agent slugger sessions", "ouro --agent a\\ whoami sessions --agent slugger", "ouro --agent 'a versions' memory search password", "ouro --agent --agent sessions whoami", "ouro --agent a\u00a0whoami sessions --agent slugger"]) {
       expect(allowed(line, "acquaintance"), line).toBe(false)
       expect(allowed(line, "friend"), line).toBe(true)
     }
