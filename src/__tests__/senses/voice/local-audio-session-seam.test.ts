@@ -4,6 +4,7 @@ import type { WebSocket } from "ws"
 import { closeWebSocketServer, loopbackWebSocketServer } from "../../test-helpers/loopback-websocket-server"
 import { afterEach, describe, expect, it, vi } from "vitest"
 import { registerGlobalLogSink } from "../../../nerves"
+import { loadSession } from "../../../mind/context"
 import { disclosureTimings } from "../../../senses/voice/local-audio-disclosure"
 import type { VoiceCallIdentity } from "../../../senses/voice/call-auth"
 import { TwilioOpenAIRealtimeMediaStreamSession, tonesOnly, type VoiceSessionSocket } from "../../../senses/voice/twilio-phone"
@@ -169,7 +170,7 @@ async function localSession(local: Partial<NonNullable<VoiceCallIdentity["local"
     const label = timelineEvents[entry.event]
     if (label && entry.component === "senses" && entry.meta.callSid === callSid) timeline.mark(label)
   })
-  closers.push(async () => { removeSink(); gate.seen(new Error("cleaned up")) })
+  closers.push(async () => { removeSink(); gate.seen(new Error("cleaned up")); await session.end() })
   session.attach()
   timeline.mark("session attached")
   fake.handlers.message!(start(callSid, {}) as never)
@@ -177,7 +178,8 @@ async function localSession(local: Partial<NonNullable<VoiceCallIdentity["local"
   timeline.mark("gate armed")
   await gate.arm()
   await settle(120)
-  return { f, fake, session, fromOpenAI, sockets }
+  const sessionPath = path.join(f.options.agentRoot!, "state", "sessions", friendId ?? "local-audio-room", "voice", `local-audio-${callSid}.json`)
+  return { f, fake, session, fromOpenAI, sockets, sessionPath, callSid }
 }
 
 const sessionUpdate = (events: Array<Record<string, unknown>>) =>
@@ -191,6 +193,39 @@ const echoMark = (fake: ReturnType<typeof fakeSocket>, name: string): void => {
 }
 const systemNotes = (events: Array<Record<string, unknown>>) =>
   events.filter((e) => e.type === "conversation.item.create" && (e.item as { role?: string }).role === "system")
+
+describe("local audio session storage", () => {
+  it("opens the room without a system-only write and saves the instructions with the first transcript", async () => {
+    const { sessionPath, fromOpenAI, sockets, fake, session } = await localSession({}, undefined, undefined, () => "silent")
+    expect(sessionUpdate(fromOpenAI).instructions).toContain("trust=acquaintance")
+    await expect(fs.stat(sessionPath)).rejects.toMatchObject({ code: "ENOENT" })
+    respond(sockets[0]!, () => "complete", 1)
+    await vi.waitFor(() => expect(marksSent(fake)).toHaveLength(1))
+    const saved = loadSession(sessionPath)
+    expect(saved?.messages).toEqual([
+      { role: "system", content: expect.stringContaining("trust=acquaintance") },
+      { role: "assistant", content: "I'm slugger, an AI assistant; I'm transcribing." },
+    ])
+    await session.end()
+    expect(loadSession(sessionPath)).toEqual(saved)
+  })
+
+  it("keeps a record when the room closes without a transcript", async () => {
+    const { sessionPath, session } = await localSession({ disclosure: "silent", consentStatement: "Everyone agreed." })
+    await session.end()
+    expect(loadSession(sessionPath)?.messages).toEqual([
+      { role: "system", content: expect.stringContaining("trust=acquaintance") },
+    ])
+  })
+
+  it("keeps the first transcript available when reconnecting to the same room", async () => {
+    const { f, fake, session, callSid } = await localSession()
+    await vi.waitFor(() => expect(marksSent(fake)).toHaveLength(1))
+    await session.end()
+    const reconnect = await localSessionIn(f, { disclosure: "silent", consentStatement: "Everyone agreed." }, "local-audio-room", callSid)
+    expect(sessionUpdate(reconnect).instructions).toContain("assistant: I'm slugger, an AI assistant; I'm transcribing.")
+  })
+})
 
 describe("local audio disclosure is guaranteed", () => {
   it("counts the notice as spoken only once its audio has played out, then tells the model it announced itself", async () => {
@@ -261,7 +296,7 @@ describe("local audio disclosure is guaranteed", () => {
     let failed = 0
     const { session } = await localSession({}, undefined, undefined, () => "silent", { onDisclosureFailed: () => { failed++ } })
     await vi.waitFor(() => expect(failed).toBe(1))
-    session.end()
+    await session.end()
   })
 
   it("does not send the notice twice while its request is still on the wire, then gives up at the deadline", async () => {
@@ -345,7 +380,7 @@ describe("local audio identity in the Realtime session", () => {
   })
 })
 
-async function localSessionIn(f: Awaited<ReturnType<typeof fixture>>, local: Partial<NonNullable<VoiceCallIdentity["local"]>>, friendId: string) {
+async function localSessionIn(f: Awaited<ReturnType<typeof fixture>>, local: Partial<NonNullable<VoiceCallIdentity["local"]>>, friendId: string, callSid = `local-${Math.random().toString(36).slice(2, 8)}`) {
   const fromOpenAI: Array<Record<string, unknown>> = []
   const { server, url } = await loopbackWebSocketServer()
   closers.push(() => closeWebSocketServer(server))
@@ -362,11 +397,11 @@ async function localSessionIn(f: Awaited<ReturnType<typeof fixture>>, local: Par
   closers.push(async () => { for (const socket of sockets) socket.terminate() })
   f.options.openaiRealtime = { apiKey: "k", websocketUrl: url, model: "gpt-realtime-2" } as never
   const fake = fakeSocket()
-  const callSid = `local-${Math.random().toString(36).slice(2, 8)}`
   const session = new TwilioOpenAIRealtimeMediaStreamSession(fake.socket, {
     callSid, agentName: "slugger", direction: "inbound", from: "local-audio-room", to: "local-audio:slugger", engine: "openai-realtime", friendId,
     local: { mode: "conversation", ownerAlone: false, disclosure: "spoken", ...local },
   }, f.options, undefined)
+  closers.push(async () => session.end())
   session.attach()
   fake.handlers.message!(start(callSid, {}) as never)
   await vi.waitFor(() => expect(fromOpenAI.some((e) => e.type === "session.update")).toBe(true))

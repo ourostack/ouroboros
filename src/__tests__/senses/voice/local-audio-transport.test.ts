@@ -4,13 +4,15 @@ import { EventEmitter } from "events"
 import * as os from "os"
 import * as path from "path"
 import { PassThrough } from "stream"
-import type { WebSocket } from "ws"
-import { loopbackWebSocketServer } from "../../test-helpers/loopback-websocket-server"
+import { WebSocket } from "ws"
+import { closeWebSocketServer, loopbackWebSocketServer } from "../../test-helpers/loopback-websocket-server"
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 import * as atomicFile from "../../../heart/atomic-file"
+import * as context from "../../../mind/context"
 import * as nerves from "../../../nerves/runtime"
 import * as mcp from "../../../repertoire/mcp-manager"
 import type { VoiceCallIdentity } from "../../../senses/voice/call-auth"
+import * as localIdentity from "../../../senses/voice/local-audio-identity"
 import type { ChildProcessLike, LocalAudioProcessSpawner } from "../../../senses/voice/local-audio-devices"
 import {
   LOCAL_AUDIO_MODE_LIMITS,
@@ -246,6 +248,119 @@ describe("LocalAudioDeviceTransport device mode", () => {
 })
 
 describe("LocalAudioDeviceTransport ending", () => {
+  async function silentRoom() {
+    vi.spyOn(mcp, "getSharedMcpManager").mockResolvedValue(null)
+    const h = harness({ request: { silentConsent: "Everyone agreed to a silent join." } })
+    const { server, url } = await loopbackWebSocketServer()
+    const connected = Promise.withResolvers<void>()
+    const configured = Promise.withResolvers<void>()
+    server.on("connection", (ws) => {
+      connected.resolve()
+      ws.on("message", (raw) => {
+        if (JSON.parse(String(raw)).type === "session.update") configured.resolve()
+      })
+    })
+    h.deps.createSession = undefined
+    h.deps.bridgeOptions.openaiRealtime = { apiKey: "fixture-key", websocketUrl: url }
+    const sessionDir = path.join(h.deps.bridgeOptions.agentRoot!, "state", "sessions", "local-audio-room", "voice")
+    const sessionPath = path.join(sessionDir, `local-audio-${h.transport.status().callSid}.json`)
+    return {
+      ...h, sessionPath, connected: connected.promise, configured: configured.promise,
+      async close() {
+        await h.transport.leave()
+        for (const ws of server.clients) ws.terminate()
+        await closeWebSocketServer(server)
+      },
+    }
+  }
+
+  it("stops capture, playback and both sockets before the silent room's final write", async () => {
+    const h = await silentRoom()
+    try {
+      const events = vi.spyOn(nerves, "emitNervesEvent")
+      const close = vi.spyOn(WebSocket.prototype, "close")
+      const save = context.saveSession
+      const atWrite: Array<{ stopped: number[], streamClosed: boolean, realtimeCloseRequested: boolean }> = []
+      vi.spyOn(context, "saveSession").mockImplementation((...args) => {
+        atWrite.push({
+          stopped: h.killed.slice(-2),
+          streamClosed: events.mock.calls.some(([event]) => event.event === "senses.voice_local_stream_closed"),
+          realtimeCloseRequested: close.mock.calls.length > 0,
+        })
+        return save(...args)
+      })
+      await h.transport.start()
+      await h.configured
+      await h.transport.leave()
+      expect(atWrite).toEqual([{ stopped: [5002, 5003], streamClosed: true, realtimeCloseRequested: true }])
+      expect(context.loadSession(h.sessionPath)?.messages).toEqual([{ role: "system", content: expect.stringContaining("trust=acquaintance") }])
+    } finally { await h.close() }
+  })
+
+  it("waits for pending instructions after stopping audio and reports a failed final write once", async () => {
+    const h = await silentRoom()
+    const building = Promise.withResolvers<void>()
+    const release = Promise.withResolvers<void>()
+    try {
+      h.deps.createSession = (...args) => {
+        const session = defaultCreateSession(...args)
+        const builder = session as typeof session & { buildInstructions(): Promise<string> }
+        const build = builder.buildInstructions.bind(session)
+        builder.buildInstructions = async () => {
+          building.resolve()
+          await release.promise
+          return build()
+        }
+        return session
+      }
+      const events = vi.spyOn(nerves, "emitNervesEvent")
+      const save = vi.spyOn(context, "saveSession").mockImplementation(() => { throw new Error("fixture disk full") })
+      await h.transport.start()
+      await Promise.all([h.connected, building.promise])
+      let left = false
+      const leave = () => h.transport.leave().then(() => { left = true })
+      const leaving = Promise.all([leave(), leave()])
+      await h.tick()
+      expect(left).toBe(false)
+      expect(h.killed.slice(-2)).toEqual([5002, 5003])
+      release.resolve()
+      await leaving
+      expect(save).toHaveBeenCalledExactlyOnceWith(h.sessionPath, [{ role: "system", content: expect.stringContaining("trust=acquaintance") }])
+      expect(events.mock.calls.filter(([event]) => event.event === "senses.voice_transcript_save_error")).toEqual([
+        [expect.objectContaining({ level: "error", meta: expect.objectContaining({ error: "fixture disk full" }) })],
+      ])
+      expect(fs.existsSync(h.sessionPath)).toBe(false)
+    } finally {
+      release.resolve()
+      await h.close()
+    }
+  })
+
+  it("does not start a new Realtime connection after leaving during room identification", async () => {
+    const h = await silentRoom()
+    const release = Promise.withResolvers<void>()
+    const resolved = Promise.withResolvers<void>()
+    const resolve = localIdentity.resolveLocalAudioFriend
+    vi.spyOn(localIdentity, "resolveLocalAudioFriend").mockImplementation(async (options) => {
+      const friend = await resolve(options)
+      await release.promise
+      resolved.resolve()
+      return friend
+    })
+    const events = vi.spyOn(nerves, "emitNervesEvent")
+    try {
+      await h.transport.start()
+      await h.transport.leave()
+      release.resolve()
+      await resolved.promise
+      await h.tick()
+      expect(events.mock.calls.some(([event]) => event.event === "senses.voice_twilio_realtime_start")).toBe(false)
+    } finally {
+      release.resolve()
+      await h.close()
+    }
+  })
+
   it("leave stops sox, closes the session once, and resolves with the reason", async () => {
     const killed: number[] = []
     const h = harness({ killed })
