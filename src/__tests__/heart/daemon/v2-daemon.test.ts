@@ -215,6 +215,22 @@ describe("chat with an agent that runs on ouro-v2", () => {
     expect(deps.setExitCode).toHaveBeenCalledWith(3)
   })
 
+  it("runs the installed ouro-v2 when nothing stands in for it", async () => {
+    const bundlesRoot = tempRoot()
+    writeBundle(bundlesRoot, "slugger", { agentJson: V2_AGENT_JSON })
+    const { startV2Chat: _standIn, ...deps } = chatDeps(bundlesRoot, ["slugger"])
+    vi.stubEnv("PATH", installOuroV2(path.dirname(bundlesRoot), "#!/bin/sh\nexit 3\n"))
+
+    try {
+      await runOuroCli(["chat", "slugger"], deps)
+    } finally {
+      vi.unstubAllEnvs()
+    }
+
+    expect(deps.setExitCode).toHaveBeenCalledWith(3)
+    expect(deps.startChat).not.toHaveBeenCalled()
+  })
+
   it("says what to do when ouro-v2 is missing", async () => {
     const bundlesRoot = tempRoot()
     const bundleRoot = writeBundle(bundlesRoot, "slugger", { agentJson: V2_AGENT_JSON })
