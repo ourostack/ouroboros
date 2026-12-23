@@ -224,6 +224,7 @@ export const mailboxDeliver = defineAction({
 export const mailboxAnswer = defineAction({
   id: "mailbox_answer",
   consent: "person-only",
+  source: "https://github.com/ourostack/ouroboros/pull/1842",
   label: "Answer a letter",
   description: "Answer a letter by picking one of its options.",
   agent: "The person's own answer to a letter.",
