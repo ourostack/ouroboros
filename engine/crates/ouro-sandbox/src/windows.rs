@@ -9,7 +9,7 @@ use crate::probe::WindowsProbe;
 use crate::spec::{CommandSpec, SandboxError, SandboxSpec};
 
 #[cfg(windows)]
-use windows_spawn::{Child, Command, Job, SpawnOptions, Stdio, SuspendedChild};
+use windows_spawn::{Command, Job, SpawnOptions, Stdio, SuspendedChild};
 
 /// PROC_THREAD_ATTRIBUTE_JOB_LIST puts the child in the job as part of CreateProcess.
 /// Even a crash before resume cannot leave an unassigned suspended process behind.
@@ -45,17 +45,19 @@ fn create_suspended(
 }
 
 #[cfg(windows)]
-pub(crate) fn spawn_foreground(
+pub(crate) fn prepare_foreground(
     command: &std::process::Command,
-    scope: Option<&ouro_core::ForegroundScope>,
-) -> std::io::Result<(Child, Job, Option<crate::winjob::Observer>)> {
+    cancel: &ouro_core::CancelToken,
+    deadline: std::time::Instant,
+) -> std::io::Result<(SuspendedChild, Job, Option<crate::winjob::Observer>)> {
+    let scope = cancel.foreground_scope();
     let observation = scope.map(|_| Job::create()).transpose()?;
     let (child, job) = create_suspended(command, observation.as_ref())?;
     let observer = scope
         .zip(observation)
-        .map(|(scope, outer)| crate::winjob::Observer::start(scope, outer))
+        .map(|(scope, outer)| crate::winjob::Observer::start(scope, outer, cancel, deadline))
         .transpose()?;
-    Ok((child.resume()?, job, observer))
+    Ok((child, job, observer))
 }
 
 pub struct RealWindowsProbe;

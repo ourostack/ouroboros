@@ -548,6 +548,30 @@ fn a_turn_whose_daemon_may_still_live_goes_on_once_it_is_gone() {
 
 #[cfg(windows)]
 #[test]
+fn windows_unreadable_exit_proof_only_holds_its_known_session() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = bundle(dir.path());
+    let (daemon, _, store) = quiet(&root);
+    let gates = root.join("state/foreground-jobs");
+    std::fs::create_dir_all(&gates).unwrap();
+    let path = gates.join("lost.job");
+    std::fs::write(&path, "{\"session\":\"desk\"}\n").unwrap();
+    daemon.interrupted_turns().unwrap();
+    std::fs::write(path, [0xff]).unwrap();
+    cut_off(&store, "desk", AFTER_CALL, 1, false);
+    cut_off(&store, "kitchen", IN_CALL, 1, false);
+    let replacement = Daemon::open(&root).unwrap();
+    let recovered = replacement.interrupted_turns().unwrap();
+    assert_eq!(recovered.len(), 1);
+    assert_eq!(recovered[0].session, "kitchen");
+    assert_eq!(
+        replacement.status().unwrap()["waiting_for_foreground_exit"][0],
+        "desk"
+    );
+}
+
+#[cfg(windows)]
+#[test]
 fn windows_lost_observer_keeps_only_its_scheduled_task_in_doubt() {
     let dir = tempfile::tempdir().unwrap();
     let root = bundle(dir.path());
@@ -577,6 +601,12 @@ fn windows_lost_observer_keeps_only_its_scheduled_task_in_doubt() {
     std::fs::rename(&gate, gates.join("moved")).unwrap();
     assert!(daemon.interrupted_turns().unwrap().is_empty());
     assert!(scheduler.tick().tasks_ran.is_empty());
+    let replacement = Daemon::open(&root).unwrap();
+    assert!(replacement.interrupted_turns().unwrap().is_empty());
+    assert_eq!(
+        replacement.status().unwrap()["waiting_for_foreground_exit"][0],
+        "scheduled:rem-1"
+    );
     assert_eq!(store.turn_attempt(REMINDER).unwrap().unwrap().attempts, 1);
     assert_eq!(
         store

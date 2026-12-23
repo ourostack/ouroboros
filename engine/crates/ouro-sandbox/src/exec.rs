@@ -144,7 +144,15 @@ pub fn run(
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    let (mut child, foreground) = Foreground::start(&mut launch, cancel)?;
+    let limit = Duration::from_millis(limits.timeout_ms);
+    #[cfg(windows)]
+    let deadline = Instant::now() + limit;
+    let (mut child, foreground) = Foreground::start(
+        &mut launch,
+        cancel,
+        #[cfg(windows)]
+        deadline,
+    )?;
     #[cfg(windows)]
     let mut foreground = foreground;
     let out = child
@@ -155,8 +163,8 @@ pub fn run(
         .stderr
         .take()
         .map(|s| capture(s, limits.max_capture_bytes, cancel.clone()));
-    let limit = Duration::from_millis(limits.timeout_ms);
     let _within = cancel.within(limit);
+    #[cfg(not(windows))]
     let deadline = Instant::now() + limit;
     let (mut timed_out, mut cancelled) = (false, false);
     let status = loop {

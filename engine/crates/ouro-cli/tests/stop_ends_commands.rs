@@ -182,10 +182,12 @@ fn killing_a_daemon_ends_its_foreground_shell_and_child_before_resume() {
     let pending: Vec<_> = std::fs::read_dir(&jobs)
         .unwrap()
         .map(|e| e.unwrap().path())
+        .filter(|p| p.extension().is_some_and(|s| s == "job"))
         .collect();
     assert_eq!(pending.len(), 1, "only the foreground command is watched");
     let record = std::fs::read_to_string(&pending[0]).unwrap();
-    let record: serde_json::Value = serde_json::from_str(&record).unwrap();
+    assert!(record.ends_with("\nobserving\n"));
+    let record: serde_json::Value = serde_json::from_str(record.lines().next().unwrap()).unwrap();
     assert_eq!(record["session"], "desk");
     daemon.0.kill().unwrap();
     daemon.0.wait().unwrap();
@@ -220,6 +222,44 @@ fn killing_a_daemon_ends_its_foreground_shell_and_child_before_resume() {
     );
     assert!(shell < resumed && child < resumed && !finished);
     assert!(!pending[0].exists());
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_subagent_foreground_belongs_to_the_parent_session() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = bundle(dir.path());
+    let (_daemon, client) = start(&root);
+    let shell = json!({"command":"powershell -NoProfile -NonInteractive -Command Set-Content active yes; \
+        $end = [DateTime]::UtcNow.AddSeconds(30); \
+        while (-not (Test-Path release) -and [DateTime]::UtcNow -lt $end) { Start-Sleep -Milliseconds 20 }; \
+        Set-Content ended yes","cwd":root});
+    let task = json!({"task":format!("/tool shell {shell}"),"allowed_tools":["shell"]});
+    let message = json!({"message":format!("/tool subagent_spawn {task}"),"inbound_key":"parent","trust":"family"});
+    let reply = client.post_message("desk", &message).unwrap();
+    assert!(reply.to_string().contains("sub-"), "{reply}");
+    wait_for("the child's foreground command", || {
+        root.join("active").exists().then_some(())
+    });
+    let records: Vec<_> = std::fs::read_dir(root.join("state/foreground-jobs"))
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .filter(|p| p.extension().is_some_and(|s| s == "job"))
+        .collect();
+    let sessions: Vec<_> = records
+        .iter()
+        .map(|path| {
+            let text = std::fs::read_to_string(path).unwrap();
+            let record: serde_json::Value =
+                serde_json::from_str(text.lines().next().unwrap()).unwrap();
+            record["session"].clone()
+        })
+        .collect();
+    std::fs::write(root.join("release"), "now").unwrap();
+    wait_for("the child's exit", || {
+        root.join("ended").exists().then_some(())
+    });
+    assert_eq!(sessions, [json!("desk")]);
 }
 
 #[cfg(windows)]

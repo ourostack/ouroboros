@@ -116,12 +116,18 @@ impl Foreground {
     pub(crate) fn start(
         launch: &mut Launch,
         _cancel: &ouro_core::CancelToken,
+        #[cfg(windows)] deadline: std::time::Instant,
     ) -> Result<(Child, Self), SandboxError> {
+        #[cfg(windows)]
+        let (suspended, job, observer) =
+            crate::windows::prepare_foreground(&launch.command, _cancel, deadline)
+                .map_err(|e| SandboxError::Spawn(e.to_string()))?;
+        // A slow observer must not hold the process-wide shutdown lock.
         let mut running = running();
         #[cfg(windows)]
-        let (child, job, observer) =
-            crate::windows::spawn_foreground(&launch.command, _cancel.foreground_scope())
-                .map_err(|e| SandboxError::Spawn(e.to_string()))?;
+        let child = suspended
+            .resume()
+            .map_err(|e| SandboxError::Spawn(e.to_string()))?;
         #[cfg(not(windows))]
         let child = crate::exec::start(&mut launch.command)
             .map_err(|e| SandboxError::Spawn(e.to_string()))?;

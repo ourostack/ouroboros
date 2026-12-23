@@ -138,7 +138,7 @@ ouro-v2 down --bundle ~/AgentBundles/<agent>.ouro --json
 
 On Windows, the daemon starts a foreground command inside a job that stops its process tree when the daemon dies. A short-lived observer watches a separate, enclosing job and records exit in `state/foreground-jobs`. A replacement daemon waits for proof of exit before the affected conversation or scheduled task runs again. `waiting_for_foreground_exit` in the daemon's status lists sessions still waiting. Other sessions and background jobs can continue.
 
-If both the daemon and observer die before recording exit, a session can stay in doubt. A new boot counts as proof only when the same host reports a changed boot sequence and lower uptime. A missing process, elapsed time or a boot attempt alone does not count. Stopping a command cannot undo work it finished before the crash.
+If both the daemon and observer die before recording exit, a session can stay in doubt. A new boot counts as proof only when the same host reports a changed boot sequence and either reset uptime or newer Windows records for both a full boot and an operating system start. A missing process, elapsed time or a boot attempt alone does not count. Stopping a command cannot undo work it finished before the crash.
 
 ### Where a provider credential lives (`ouro-v2`)
 

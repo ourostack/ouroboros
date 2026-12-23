@@ -372,6 +372,17 @@ impl Drop for SenseWorld {
 #[cfg(windows)]
 #[test]
 fn windows_reconnecting_sense_waits_before_attempt_two_without_holding_another_chat() {
+    reconnect_while_held(false);
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_disconnect_during_wait_preserves_the_final_attempt() {
+    reconnect_while_held(true);
+}
+
+#[cfg(windows)]
+fn reconnect_while_held(disconnect: bool) {
     use std::io::Write;
     let dir = tempfile::tempdir().unwrap();
     let root = bundle(dir.path());
@@ -395,6 +406,11 @@ fn windows_reconnecting_sense_waits_before_attempt_two_without_holding_another_c
         payload:&json!({"sense_id":"imessage","params":message("held", SAM_CHAT),"key":key,"bound_approval":null}),
     },now).unwrap();
     store.begin_turn(key, 3, now).unwrap();
+    if disconnect {
+        store.fail_turn(key, "earlier attempt", 3).unwrap();
+        store.begin_turn(key, 3, now).unwrap();
+    }
+    let attempts = if disconnect { 2 } else { 1 };
     let path = "state/foreground-jobs/held.job";
     write(
         &root,
@@ -419,7 +435,11 @@ fn windows_reconnecting_sense_waits_before_attempt_two_without_holding_another_c
     });
     plugin.send_inbound(&message("fresh", "unrelated")).unwrap();
     assert_eq!(outbox.wait_for(1)[0].0, "unrelated");
-    assert_eq!(store.turn_attempt(key).unwrap().unwrap().attempts, 1);
+    assert_eq!(store.turn_attempt(key).unwrap().unwrap().attempts, attempts);
+    if disconnect {
+        plugin.stop();
+        wait_for("sense disconnect", || !host.is_connected("imessage"));
+    }
     std::fs::OpenOptions::new()
         .append(true)
         .open(root.join(path))
@@ -428,7 +448,20 @@ fn windows_reconnecting_sense_waits_before_attempt_two_without_holding_another_c
         .unwrap();
     assert!(daemon.interrupted_turns().unwrap().is_empty());
     assert!(host.wait_idle(WAIT));
-    assert_eq!(store.turn_attempt(key).unwrap().unwrap().attempts, 2);
+    let plugin = if disconnect {
+        assert_eq!(store.turn_attempt(key).unwrap().unwrap().attempts, attempts);
+        plugin.shutdown();
+        let reconnected = connect(&host, &token, outbox.clone());
+        assert!(host.wait_idle(WAIT));
+        reconnected
+    } else {
+        plugin
+    };
+    assert_eq!(
+        store.turn_attempt(key).unwrap().unwrap().attempts,
+        attempts + 1
+    );
+    assert_eq!(outbox.sent().len(), 2);
     assert_eq!(outbox.sent()[1].0, SAM_CHAT);
     plugin.shutdown();
     host.shutdown();
