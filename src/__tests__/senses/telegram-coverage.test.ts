@@ -751,6 +751,20 @@ describe("Telegram sense coverage contracts", () => {
     expect(authorizedWrongChat.senderIdentityDigest).toBe(authorizedWrongChat.authorizedIdentityDigest)
   })
 
+  it("signs a dropped update as v3 when the product has no Telegram rules of its own", () => {
+    defaultFixture()
+    createTelegramSenseApp({
+      agentName: "slugger",
+      credentials,
+      identityKey: "k".repeat(43),
+      acceptanceMarker: () => ({ label: "unit-16d-whats-up", scenarioHandleDigest: "a".repeat(64) }),
+    })
+    const longPollOptions = mocks.createTelegramLongPoll.mock.calls.at(-1)![0]
+    const { dropMac, ...binding } = longPollOptions.acceptanceEventMeta({ update_id: 5, message: { message_id: 6, from: { id: 99 }, chat: { id: 99, type: "private" }, text: "unauthorized" } }, true)
+    expect(dropMac).toBe(telegramDroppedUpdateMac("k".repeat(43), "v3", binding))
+    expect(binding.updateDigest).toBe(telegramEvidenceDigest("k".repeat(43), "v3", "update", ["5", "6"].join("\0")))
+  })
+
   it("uses one deterministic domain-safe opaque subject for turn, friend, identity, and log surfaces", async () => {
     const privateCredentials = {
       botToken: "privacy-test-bot-token",

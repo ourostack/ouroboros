@@ -3,7 +3,7 @@ import * as os from "node:os"
 import * as path from "node:path"
 import { afterEach, describe, expect, it, vi } from "vitest"
 import {
-  loadImageProduct, loadProduct, productAcceptanceEventMeta, productAcceptanceMarker, productPrivilegedEventSource, productRunAcceptanceApproved, PRODUCT_SEAM_VERSION, productActiveWorkSections, productAgentAmong, productEventSource, productExplainsCareRisk, productFor, productHabit, productIntroduction,
+  loadImageProduct, loadProduct, productAcceptanceEventMeta, productAcceptanceMarker, productTelegramAcceptance, productPrivilegedEventSource, productRunAcceptanceApproved, PRODUCT_SEAM_VERSION, productActiveWorkSections, productAgentAmong, productEventSource, productExplainsCareRisk, productFor, productHabit, productIntroduction,
   productOpensTelegramGateway, productSense, productSenseOwnerName, productSenseOwnerReply, productSenseReadiness, productSenseRepairHint, productToolDefinitions, productTelegramGateway, productTelegramOwnerSession, productEvalHouse, hasRelationshipRole, isRelationshipProfile, relationshipProfileId, requiredRelationshipProfileId, productTools, productToolSelection, productTurnContext,
 } from "../../../heart/product/active"
 import type { ProductToolSelectionInput } from "../../../heart/product/types"
@@ -424,6 +424,17 @@ describe("the product seam", () => {
     expect(productAcceptanceEventMeta("helper")).toEqual({})
     loadProduct(PATH, () => ({ product: { ...product, acceptance: { ...acceptance, marker: () => { throw new Error("marker is invalid") } } } }))
     expect(() => productAcceptanceMarker("helper")).toThrow("marker is invalid")
+  })
+
+  it("gives the product's Telegram evidence rules to its own agent only, and none when it has no rules", () => {
+    expect(productTelegramAcceptance("helper")).toBeNull()
+    const acceptance = { marker: () => null, runApproved: <T>(_approval: unknown, operation: () => T) => operation() }
+    loadProduct(PATH, () => ({ product: { ...product, acceptance } }))
+    expect(productTelegramAcceptance("helper")).toBeNull()
+    const telegram = { evidenceVersion: () => "v3" as const, answeringTool: () => null, recordTurn: async () => undefined }
+    loadProduct(PATH, () => ({ product: { ...product, acceptance: { ...acceptance, telegram } } }))
+    expect(productTelegramAcceptance("helper")).toBe(telegram)
+    expect(productTelegramAcceptance("slugger")).toBeNull()
   })
 
   it("runs an approved call inside the product's acceptance run for its own agent, and plainly otherwise", () => {
