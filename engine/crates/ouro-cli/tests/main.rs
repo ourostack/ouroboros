@@ -13,6 +13,8 @@ mod doctor_database_lock;
 mod doctor_fix;
 mod doctor_fleet;
 mod doctor_self_healing;
+#[cfg(unix)]
+mod ends_on_panic;
 mod memory_cli;
 mod relative_bundle;
 mod stop_ends_commands;

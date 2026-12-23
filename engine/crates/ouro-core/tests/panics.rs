@@ -30,6 +30,8 @@ fn a_panic_nothing_catches_ends_the_process() {
 fn the_process() {
     end_process_on_panic();
     assert!(catch(|| panic!("caught")).is_err());
+    crate::agent_loop_overhaul::a_tool_that_panics_fails_its_call_and_the_one_beside_it_still_answers();
+    crate::agent_loop_overhaul::a_child_that_dies_reports_interrupted_instead_of_running_forever();
     println!("outlived a caught panic");
     let _ = std::thread::spawn(|| panic!("not caught")).join();
     println!("outlived a lost thread");

@@ -6048,6 +6048,44 @@ mod approval_durability_tests {
     }
 
     #[test]
+    fn an_approved_turn_that_panics_fails_and_leaves_its_session_free() {
+        struct Panics;
+        impl ModelExecutor for Panics {
+            fn complete(
+                &self,
+                _: &ModelRequest,
+                _: &CancelToken,
+            ) -> std::result::Result<ModelStream, ModelError> {
+                panic!("the model blew up")
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let daemon = Daemon::open(make_test_bundle(dir.path()))
+            .unwrap()
+            .with_tools(Box::new(DeployOnceTool(Arc::default())));
+        let model = SuspendThenOutageModel {
+            outage: AtomicBool::new(false),
+        };
+        let mut req = TurnRequest::new("sess-panic", "ship v9");
+        req.trust = Trust::Family;
+        let asked = daemon
+            .run_turn_unjournaled_arc(&req, Arc::new(model), CancelToken::new())
+            .unwrap();
+        let approval = asked.approval.expect("approval payload");
+        let answer = ApprovalAnswer {
+            checkpoint_id: approval["checkpoint_id"].as_str().unwrap().into(),
+            digest: approval["digest"].as_str().unwrap().into(),
+            approved: true,
+            actor_trust: Trust::Family,
+        };
+        let failed = daemon
+            .resume_with_cancel_arc(&req, &answer, Arc::new(Panics), CancelToken::new())
+            .unwrap_err();
+        assert!(failed.to_string().contains("the model blew up"), "{failed}");
+        assert!(!daemon.is_session_busy("sess-panic"));
+    }
+
+    #[test]
     fn daemon_fenced_history_commit_prevents_stalled_writer_from_overwriting_winner_history() {
         let dir = tempfile::tempdir().unwrap();
         let root = make_test_bundle(dir.path());
