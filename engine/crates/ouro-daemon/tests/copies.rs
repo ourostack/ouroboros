@@ -348,7 +348,6 @@ impl World {
         }
     }
 
-    /// Has the next model call, on whichever copy, hang until the answer is set to `false`.
     fn in_teams(&self) -> InboundParams {
         InboundParams {
             idempotency_key: "teams:chat:one".into(),
@@ -367,6 +366,7 @@ impl World {
             .unwrap();
     }
 
+    /// Has the next model call, on whichever copy, hang until the answer is set to `false`.
     fn hang_next(&self) -> Arc<AtomicBool> {
         let hangs = Arc::new(AtomicBool::new(true));
         *self.hang.lock().unwrap() = Some(Arc::clone(&hangs));
