@@ -265,6 +265,7 @@ fn a_caption_follows_its_photo() {
         ))
         .unwrap();
     assert_eq!(receipt.external_message_id, "bb-text-1");
+    assert_eq!(receipt.other_message_ids, ["bb-file-1"]);
     let paths: Vec<String> = bb.calls().into_iter().map(|(path, _)| path).collect();
     assert_eq!(
         paths,

@@ -2928,6 +2928,7 @@ impl SenseHandler for FlakyApprovalCardSense {
         Ok(DeliveryReceipt {
             external_message_id: "ext-flaky".into(),
             delivered_at: 1,
+            other_message_ids: vec![],
         })
     }
     fn typing(&self, _p: TypingParams) {}
@@ -5952,12 +5953,14 @@ fn startup_recovery_quarantines_mismatched_attempted_outbound_digest_without_sen
                 return Ok(DeliveryReceipt {
                     external_message_id: "cached-ordinary-text-receipt".into(),
                     delivered_at: START_MS,
+                    other_message_ids: vec![],
                 });
             }
             self.outbound.lock().unwrap().push(p);
             Ok(DeliveryReceipt {
                 external_message_id: "ext-fresh".into(),
                 delivered_at: START_MS + 1,
+                other_message_ids: vec![],
             })
         }
 

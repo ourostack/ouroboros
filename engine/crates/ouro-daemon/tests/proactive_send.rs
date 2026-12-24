@@ -137,6 +137,7 @@ impl SenseHandler for Outbox {
         Ok(DeliveryReceipt {
             external_message_id: "tap-1".into(),
             delivered_at: 1_000,
+            other_message_ids: vec![],
         })
     }
 
@@ -148,6 +149,7 @@ impl SenseHandler for Outbox {
         Ok(DeliveryReceipt {
             external_message_id,
             delivered_at: 1_000,
+            other_message_ids: vec![],
         })
     }
 }

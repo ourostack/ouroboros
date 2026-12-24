@@ -1109,6 +1109,8 @@ fn a_long_reply_retried_after_a_part_fails_sends_only_the_missing_parts() {
         ]
     );
     assert_eq!(receipt.external_message_id, "bb-text-1");
+    // A reply to a later part names that part.
+    assert_eq!(receipt.other_message_ids.len(), 2);
 
     // The host's retry of a message that went out whole is answered from the receipt.
     let again = handler.outbound(message("k-long", text)).unwrap();

@@ -1,0 +1,1 @@
+When someone replies to or reacts to a photo you sent, or to a later part of a long message, the now board counts it as an answer to that message, and the reply quotes what you sent. Before, only the first part counted, so the board could say a photo they had hearted was not known to be seen. This covers messages sent from now on, in iMessage, Teams and Telegram.
