@@ -94,7 +94,9 @@ fn serve(
                 && data["recipientDid"] == *did
                 && data["v"].is_number()
                 && data["sealed"]["v"].is_number()
-                && ["ePk", "n", "ct"].iter().all(|k| data["sealed"][k].is_string()))
+                && ["ePk", "n", "ct"]
+                    .iter()
+                    .all(|k| data["sealed"][k].is_string()))
             {
                 return no(400, "malformed_message");
             }
