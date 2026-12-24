@@ -1117,6 +1117,8 @@ function privateGateNote(reason: string): string {
 }
 
 /** A reply that talks about the runtime's correction (its formatting rules, the retry itself) instead of answering the person. */
+/** An answer that offers to file a report instead of filing it ("tell me and i'll file the request", the Butler, 2026-12-24). */
+const OFFERS_A_REPORT = /\b(?:i(?:['\u2019]ll| will| can| could)|(?:want|like) me to|(?:should|shall|can) i)\s+(?:also\s+|then\s+)?(?:file|report)\b/i
 const GATE_NOTE_ECHO = /\b(?:markdown|bold\s+(?:section\s+)?labels?|section\s+labels?|question\s+at\s+the\s+end|closing\s+question|settle\s+again|rewrite\s+the\s+reply|cap\s+it|runtime\s+note|private\s+note)\b/i
 
 /** The settle call as delivered, so the history holds what the person got rather than a draft the runtime replaced. */
@@ -2130,6 +2132,16 @@ async function runCountedTurn(
     }
     return groundingError ?? brevityError
   }
+  /** Why an answer goes back once for a report_failure it skipped, or null. Holds a settle and a plain-text reply alike. */
+  const unfiledReportNudge = (answer: string, intent: string | undefined, offered: ReadonlyArray<{ function: { name: string } }>): string | null => {
+    const offersReport = OFFERS_A_REPORT.test(answer)
+    if (!(intent === "blocked" || searchLeftUnused || offersReport) || sawBlockedReportNudge || providerIterations >= stepBudget - 2
+      || !offered.some((tool) => tool.function.name === "report_failure") || turnToolRecords.some((record) => record.name === "report_failure")) return null
+    sawBlockedReportNudge = true
+    emitNervesEvent({ level: "warn", component: "engine", event: "engine.settle_blocked_without_report", message: "answer at a tool gap with report_failure unused; asking once", meta: { intent: intent ?? null, searched: searchLeftUnused, offered: offersReport } })
+    if (offersReport) return FLOW_TOOL_REFUSALS.answerOffersReport
+    return intent === "blocked" ? FLOW_TOOL_REFUSALS.settleBlockedWithoutReport : FLOW_TOOL_REFUSALS.settleSearchedWithoutReport
+  }
   // The tools this step offered, so a whole-batch rejection can carry the step-budget note too.
   let budgetNoteToolNames: ReadonlySet<string> = new Set()
   const rejectToolBatch = (assistant: OpenAI.ChatCompletionAssistantMessageParam, reasons: string[]): void => {
@@ -2801,6 +2813,14 @@ async function runCountedTurn(
           rejectAttempt(msg, [{ role: "user", content: textVerdict.error }]);
           continue;
         }
+        // A polite no in plain text skips settle, so the report it owes is asked for here too.
+        const textReportNudge = textAnswer && !textVerdict?.replacement ? unfiledReportNudge(textAnswer, undefined, scopedOrdinaryActiveTools) : null
+        if (textReportNudge) {
+          streamCallbackBuffer?.discard();
+          callbacks.onClearText?.();
+          rejectAttempt(msg, [{ role: "user", content: privateGateNote(textReportNudge) }]);
+          continue;
+        }
         if (textVerdict?.replacement) {
           streamCallbackBuffer?.discard();
           callbacks.onClearText?.();
@@ -3031,16 +3051,7 @@ async function runCountedTurn(
           // A gap with no report ends at a polite no and fails the same way next time (#1660), so a blocked settle with
           // report_failure on offer and unused is asked once, and only while there are iterations left to file it: a reply beats none.
           // A settle straight after a tool search that led to nothing is the same gap, even when it calls the polite no complete.
-          const reportOffered = scopedOrdinaryActiveTools.some((tool) => tool.function.name === "report_failure")
-          const blockedWithoutReport = !contentMismatch && (intent === "blocked" || searchLeftUnused) && reportOffered && !sawBlockedReportNudge
-            && providerIterations < stepBudget - 2
-            && !turnToolRecords.some((record) => record.name === "report_failure")
-            ? (intent === "blocked" ? FLOW_TOOL_REFUSALS.settleBlockedWithoutReport : FLOW_TOOL_REFUSALS.settleSearchedWithoutReport)
-            : null
-          if (blockedWithoutReport) {
-            sawBlockedReportNudge = true
-            emitNervesEvent({ level: "warn", component: "engine", event: "engine.settle_blocked_without_report", message: "settle at a tool gap with report_failure unused; asking once", meta: { intent, searched: searchLeftUnused } })
-          }
+          const blockedWithoutReport = contentMismatch ? null : unfiledReportNudge(deliveredAnswer, intent, scopedOrdinaryActiveTools)
           const retryError = contentMismatch
             ?? blockedWithoutReport
             ?? answerGateError

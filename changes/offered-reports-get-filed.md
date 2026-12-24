@@ -1,0 +1,1 @@
+When someone asks an agent for something none of its tools can do, it now files a report with the engineers instead of offering to. Before, an answer like "tell me and I'll file the request" went out as it was, and a reply in plain text was never checked at all.
