@@ -165,6 +165,7 @@ mod tool_path_tests {
 #[derive(Debug)]
 struct Guidance {
     text: String,
+    note_id: Option<String>,
     /// The pictures that go with the words.
     pictures: Vec<ContentBlock>,
     /// Whether it should change what the turn is about to do.
@@ -172,14 +173,58 @@ struct Guidance {
 }
 
 #[derive(Debug, Default)]
+struct Steering {
+    queued: Vec<Guidance>,
+    read: Vec<String>,
+}
+
+impl Steering {
+    fn knows(&self, id: &str) -> bool {
+        self.read.iter().any(|seen| seen == id)
+            || self
+                .queued
+                .iter()
+                .any(|piece| piece.note_id.as_deref() == Some(id))
+    }
+
+    fn take(&mut self, count: usize) -> impl Iterator<Item = (String, Vec<ContentBlock>)> + '_ {
+        let read = &mut self.read;
+        self.queued.drain(..count).filter_map(move |piece| {
+            if let Some(id) = piece.note_id {
+                if read.contains(&id) {
+                    return None;
+                }
+                read.push(id);
+            }
+            Some((piece.text, piece.pictures))
+        })
+    }
+}
+
+struct ApprovalStop(Box<dyn Fn() -> Result<(), String> + Send + Sync>);
+
+impl std::fmt::Debug for ApprovalStop {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("ApprovalStop")
+    }
+}
+
+#[derive(Debug, Default)]
 struct TurnSignals {
     cancelled: AtomicBool,
-    steering: Mutex<Vec<Guidance>>,
+    approval_stop: Option<ApprovalStop>,
+    steering: Mutex<Steering>,
     beats: AtomicU64,
     beat_at: BeatAt,
     /// The limit of each tool call under way that can say nothing for long, by its number.
     limits: Mutex<Vec<(u64, Duration)>>,
     parent: Option<Arc<TurnSignals>>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct SteerNotes {
+    pub read: Vec<String>,
+    pub unread: Vec<String>,
 }
 
 /// When a turn last beat, or began.
@@ -259,6 +304,26 @@ impl std::fmt::Debug for ForegroundScope {
 impl CancelToken {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// The host owns the approval answer, independently of whoever owns the
+    /// checkpoint. Record its stop before control leaves the model loop.
+    pub fn for_approval(stop: impl Fn() -> Result<(), String> + Send + Sync + 'static) -> Self {
+        Self(
+            Arc::new(TurnSignals {
+                approval_stop: Some(ApprovalStop(Box::new(stop))),
+                ..TurnSignals::default()
+            }),
+            #[cfg(windows)]
+            None,
+        )
+    }
+
+    pub(crate) fn stop_refused_approval(&self) -> Result<(), String> {
+        if let Some(ApprovalStop(record)) = &self.0.root().approval_stop {
+            record()?;
+        }
+        Ok(())
     }
 
     /// Returns a child token that observes cancellation from `self` and shares `self`'s
@@ -343,41 +408,137 @@ impl CancelToken {
 
     /// [`Self::steer`], with the pictures the words describe.
     pub fn steer_with(&self, text: impl Into<String>, pictures: Vec<ContentBlock>) {
-        self.queue(text.into(), pictures, true);
+        self.queue(text.into(), pictures, true, None);
+    }
+
+    /// False when the pending-file reader or another push already took this ID.
+    pub fn steer_note(&self, text: &str, id: Option<&str>) -> bool {
+        self.queue(text.into(), Vec::new(), true, id.map(str::to_owned))
     }
 
     /// Queues words for the turn to read with its next step, skipping and interrupting nothing.
     pub fn note(&self, text: impl Into<String>) {
-        self.queue(text.into(), Vec::new(), false);
+        self.queue(text.into(), Vec::new(), false, None);
     }
 
-    fn queue(&self, text: String, pictures: Vec<ContentBlock>, urgent: bool) {
-        if !text.trim().is_empty() {
-            self.steering().push(Guidance {
-                text,
-                pictures,
-                urgent,
-            });
+    fn queue(
+        &self,
+        text: String,
+        pictures: Vec<ContentBlock>,
+        urgent: bool,
+        note_id: Option<String>,
+    ) -> bool {
+        if text.trim().is_empty() {
+            return false;
         }
+        let mut steering = self.steering();
+        if note_id.as_deref().is_some_and(|id| steering.knows(id)) {
+            return false;
+        }
+        steering.queued.push(Guidance {
+            text,
+            note_id,
+            pictures,
+            urgent,
+        });
+        true
     }
 
     /// True while guidance queued with [`Self::steer`] is not yet delivered.
     pub fn has_steering(&self) -> bool {
-        self.steering().iter().any(|piece| piece.urgent)
+        self.steering().queued.iter().any(|piece| piece.urgent)
     }
 
     /// How many pieces of guidance are queued and not yet delivered.
     pub fn steering_len(&self) -> usize {
-        self.steering().len()
+        self.steering().queued.len()
     }
 
-    /// Drains queued guidance in arrival order. The turn loop calls this to deliver it; a host
-    /// calls it after a turn returns to pick up guidance that arrived too late for that turn.
+    /// Idle notes and guidance waiting behind an approval are read from storage rather
+    /// than queued on the running turn. Account for them at the same consumption boundary.
+    pub fn read_note(&self, id: &str) {
+        let mut steering = self.steering();
+        if !steering.read.iter().any(|seen| seen == id) {
+            steering.read.push(id.into());
+        }
+    }
+
+    /// Compete with the live push under the same lock. No file or journal
+    /// access happens while the mailbox is locked.
+    pub fn claim_pending_note(&self, id: &str) -> bool {
+        let mut steering = self.steering();
+        if steering.knows(id) {
+            return false;
+        }
+        steering.read.push(id.into());
+        true
+    }
+
+    /// Observe durable note IDs at a checkpoint without closing the live mailbox.
+    pub fn steer_notes(&self) -> SteerNotes {
+        let steering = self.steering();
+        SteerNotes {
+            read: steering.read.clone(),
+            unread: steering
+                .queued
+                .iter()
+                .filter_map(|g| g.note_id.clone())
+                .collect(),
+        }
+    }
+
+    /// The step must show live guidance to its news reader before it knows
+    /// whether that read will succeed. Keep the original queue for recovery.
+    pub(crate) fn preview_guidance(&self) -> (usize, usize, Vec<ContentBlock>) {
+        let steering = self.steering();
+        let mut blocks = Vec::new();
+        for piece in &steering.queued {
+            if piece
+                .note_id
+                .as_ref()
+                .is_some_and(|id| steering.read.contains(id))
+            {
+                continue;
+            }
+            blocks.push(ContentBlock::text(&piece.text));
+            blocks.extend_from_slice(&piece.pictures);
+        }
+        (steering.queued.len(), steering.read.len(), blocks)
+    }
+
+    /// Only the prefix seen before the news callback belongs to this checkpoint.
+    pub(crate) fn step_note_ids(&self, count: usize) -> Vec<String> {
+        let steering = self.steering();
+        let mut ids = steering.read.clone();
+        for id in steering
+            .queued
+            .iter()
+            .take(count)
+            .filter_map(|g| g.note_id.as_ref())
+        {
+            if !ids.contains(id) {
+                ids.push(id.clone());
+            }
+        }
+        ids
+    }
+
+    pub(crate) fn finish_guidance(&self, count: usize, read_before: usize, accepted: bool) {
+        let mut steering = self.steering();
+        if !accepted {
+            // Only the reader adds IDs here. Producers append to the queue.
+            steering.read.truncate(read_before);
+        } else if count <= steering.queued.len() {
+            // A barge-in can already have closed and drained this mailbox.
+            steering.take(count).for_each(drop);
+        }
+    }
+
+    /// Drains queued guidance in arrival order for callers outside the turn loop.
     pub fn take_guidance(&self) -> Vec<(String, Vec<ContentBlock>)> {
-        std::mem::take(&mut *self.steering())
-            .into_iter()
-            .map(|piece| (piece.text, piece.pictures))
-            .collect()
+        let mut steering = self.steering();
+        let count = steering.queued.len();
+        steering.take(count).collect()
     }
 
     /// The words of [`Self::take_guidance`], which it drains the same way.
@@ -386,7 +547,19 @@ impl CancelToken {
         guidance.map(|(text, _)| text).collect()
     }
 
-    fn steering(&self) -> MutexGuard<'_, Vec<Guidance>> {
+    /// Closes a mailbox without treating its remaining guidance as read.
+    pub fn take_unread(&self) -> (usize, SteerNotes) {
+        let Steering { queued: left, read } = std::mem::take(&mut *self.steering());
+        (
+            left.len(),
+            SteerNotes {
+                read,
+                unread: left.into_iter().filter_map(|g| g.note_id).collect(),
+            },
+        )
+    }
+
+    fn steering(&self) -> MutexGuard<'_, Steering> {
         self.0
             .root()
             .steering
@@ -689,6 +862,9 @@ pub enum ModelEvent {
 
 #[derive(Debug, Clone, PartialEq, thiserror::Error)]
 pub enum ModelError {
+    /// A terminal content decision. The private reason is never part of a public error.
+    #[error("the model refused the turn")]
+    Refused(String),
     #[error("rate limited by the model provider{}", asked_wait(*.retry_after_ms))]
     RateLimited { retry_after_ms: Option<u64> },
     #[error("credits or quota exhausted: {0}")]
@@ -719,6 +895,30 @@ fn asked_wait(ms: Option<u64>) -> String {
 }
 
 impl ModelError {
+    /// Only recognized category codes can cross from a provider into the private journal.
+    pub fn refusal_category(reason: &str) -> Option<&str> {
+        matches!(
+            reason,
+            "refusal"
+                | "content_filter"
+                | "content_policy_violation"
+                | "safety"
+                | "policy"
+                | "policy_violation"
+                | "copyright"
+                | "safety_policy"
+        )
+        .then_some(reason)
+    }
+
+    pub fn refusal(code: &str) -> Option<Self> {
+        matches!(
+            code,
+            "refusal" | "content_filter" | "content_policy_violation"
+        )
+        .then(|| Self::Refused(code.to_string()))
+    }
+
     /// Outage-class errors where a deterministic non-LLM fallback beats failing the turn.
     pub fn is_outage(&self) -> bool {
         matches!(
@@ -859,7 +1059,14 @@ pub fn collect_response_streaming(
                 blocks.push(b);
             }
             ModelEvent::Usage(u) => usage.add(&u),
-            ModelEvent::Stop(s) => stop = s,
+            ModelEvent::Stop(s) => {
+                if let StopReason::Other(code) = &s
+                    && let Some(refusal) = ModelError::refusal(code)
+                {
+                    return Err(refusal);
+                }
+                stop = s;
+            }
         }
     }
     flush(&mut text, &mut blocks);

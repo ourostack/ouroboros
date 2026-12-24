@@ -1625,7 +1625,7 @@ fn turn_model(
 
 fn completed(ran: &crate::Result<TurnReport>) -> bool {
     ran.as_ref()
-        .is_ok_and(|report| report.status == "completed")
+        .is_ok_and(|report| matches!(report.status.as_str(), "completed" | "refused"))
 }
 
 /// A finished turn's reply: its report, with the `id` it ran under, `role` and `session`,

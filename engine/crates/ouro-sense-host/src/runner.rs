@@ -17,6 +17,7 @@ use ouro_core::turn::{
     ApprovalDisposition, TRUNCATION_MARKER, TurnConfig, TurnDeps, TurnError, TurnObserver,
     TurnOutcome, resume_turn_durable, run_turn_streaming,
 };
+use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, PoisonError};
 
@@ -86,11 +87,59 @@ pub enum TurnReply {
     Silent,
     /// The turn answered with `send_message` to its own chat, so its final text is not sent.
     Sent,
+    Refused {
+        reason: String,
+        already_sent: bool,
+    },
+    /// The model refused, but this approval owner did not commit that decision.
+    RefusalUnconfirmed,
     Failed {
         retryable: bool,
         outage: bool,
         detail: String,
     },
+}
+
+pub const REFUSAL_REPLY: &str = "Your message was received, but the model refused the turn. The turn ended before completion. Don’t send it again.";
+
+/// A task's prompt is visible in listings. Only name the local journal sequence and
+/// a safe label from a bound identity, never a session key or provider explanation.
+pub fn refusal_notice(
+    store: &ouro_arc::ArcStore,
+    key: &str,
+    transport: &str,
+    sender: Option<(&str, &str)>,
+    trust: Trust,
+    redactor: &SecretRedactor,
+    now: u64,
+) -> ouro_arc::Result<ouro_arc::ScheduledTask> {
+    let digest = format!("{:x}", Sha256::digest(key.as_bytes()));
+    let safe = |s: &str| {
+        !s.is_empty()
+            && s.bytes()
+                .all(|c| c.is_ascii_alphanumeric() || b"_-.".contains(&c))
+            && redactor.redact(s) == s
+    };
+    let channel = match transport {
+        "mcp" => "MCP",
+        "a2a" => "A2A",
+        "imessage" | "teams" | "telegram" | "mail" | "cli" => transport,
+        _ => "chat",
+    };
+    let sender = sender.and_then(|(name, id)| [name, id].into_iter().find(|s| safe(s)));
+    let who = sender.unwrap_or(if channel == "MCP" {
+        "the local MCP client"
+    } else {
+        "an unidentified sender"
+    });
+    let message = format!("journal #{}", store.inbound_sequence(key)?);
+    Ok(store.wake_task(
+        format!("refusal-{digest}"),
+        "A model refused a turn".into(),
+        format!("The model refused {channel} message `{message}` from {who}. The turn ended before completion. Account for confirmed actions and identify what you still owe the sender. Do not fetch, repeat, reword or retry the request. This is a private notice; do not send another reply automatically."),
+        &format!("{trust:?}").to_ascii_lowercase(),
+        now,
+    ))
 }
 
 impl TurnReply {
@@ -202,6 +251,12 @@ pub trait TurnRunner: Send + Sync {
     /// when the runner stops first, which leaves the turn for the next start.
     fn wait_ready(&self) -> bool {
         true
+    }
+
+    /// A durable runner can confirm a prior send when a restart separated the turn's
+    /// last model step from delivery of its receipt.
+    fn already_sent(&self, _session: &str, _key: &str, _to: &ReplyTo) -> Result<bool, String> {
+        Ok(false)
     }
 
     /// `on_delta` receives text as it is produced; a runner that cannot stream just returns
@@ -344,6 +399,11 @@ impl CoreTurnRunner {
                 outage: false,
                 detail: format!("turn ended early: {other:?}"),
             },
+            Err(TurnError::Model(ouro_core::ModelError::Refused(reason))) => TurnReply::Refused {
+                reason,
+                already_sent: false,
+            },
+            Err(TurnError::RefusalRetirement(_)) => TurnReply::RefusalUnconfirmed,
             Err(TurnError::Model(e)) => TurnReply::Failed {
                 retryable: e.is_outage(),
                 outage: e.is_outage(),

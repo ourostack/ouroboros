@@ -75,8 +75,9 @@ mod owed;
 pub use owed::{OWED_ORIENT_AFTER_MS, OWED_WINDOW_MS, STALE_OWED_MS, owed_orientation};
 
 use decisions::{
-    ApprovalIdentity, Approved, Decided, Decisions, ResumedDisposition, ResumedRecord, Resuming,
-    approval_digest_in_params, payload_carries_approval_digest, stored_payload_matches_approval,
+    ApprovalIdentity, ApprovalOrigin, Approved, Decided, Decisions, ResumedDisposition,
+    ResumedRecord, Resuming, approval_digest_in_params, payload_carries_approval_digest,
+    stored_payload_matches_approval,
 };
 
 const SEND_TIMEOUT: Duration = Duration::from_secs(15);
@@ -266,6 +267,7 @@ struct Turn {
     /// Steering messages the turn took in. They settle with it: completed when it completes,
     /// otherwise left for replay like it.
     absorbed: Vec<Job>,
+    notes: ouro_core::SteerNotes,
 }
 
 /// A running turn's control handle and the guidance queued on it, oldest first. `None` is
@@ -300,6 +302,7 @@ impl Turn {
             started_ms: now_ms,
             mailbox: None,
             absorbed: Vec::new(),
+            notes: Default::default(),
         }
     }
 
@@ -422,7 +425,8 @@ impl Conv {
         let Some(mailbox) = self.turn.mailbox.take() else {
             return unseen;
         };
-        let left = mailbox.token.take_steering().len();
+        let (left, notes) = mailbox.token.take_unread();
+        self.turn.notes = notes;
         let (seen, missed) = steer::split_unseen(mailbox.steers, left);
         self.turn.absorbed.extend(seen.into_iter().flatten());
         for steer in missed.into_iter().rev() {
@@ -475,6 +479,7 @@ impl Conv {
 
 #[derive(Clone)]
 struct PendingApproval {
+    origin: Option<ApprovalOrigin>,
     /// Its number in the decision store.
     id: u64,
     session_id: String,
@@ -927,29 +932,43 @@ impl Host {
         conversation_id: &str,
         message: &str,
     ) -> Result<SteerReceipt, SteerError> {
+        self.steer_active_note(transport, conversation_id, message, None)
+    }
+
+    pub fn steer_active_note(
+        &self,
+        transport: &str,
+        conversation_id: &str,
+        message: &str,
+        note_id: Option<&str>,
+    ) -> Result<SteerReceipt, SteerError> {
         if message.trim().is_empty() {
             return Err(SteerError::Blank);
         }
         let ck = conv_key(transport, conversation_id);
-        let session_id = {
+        let (session_id, added) = {
             let mut convs = lock(&self.inner.convs);
             convs.get_mut(&ck).and_then(|conv| {
                 let mailbox = conv.turn.open_mailbox()?;
-                mailbox.token.steer(message);
-                mailbox.steers.push(None);
-                Some(conv.turn.session_id.clone())
+                let added = mailbox.token.steer_note(message, note_id);
+                if added {
+                    mailbox.steers.push(None);
+                }
+                Some((conv.turn.session_id.clone(), added))
             })
         }
         .ok_or(SteerError::NotSteerable(ck))?;
-        self.emit(
-            "turn_steered",
-            Level::Info,
-            &[
-                ("transport", json!(transport)),
-                ("source", json!("host")),
-                ("count", json!(1)),
-            ],
-        );
+        if added {
+            self.emit(
+                "turn_steered",
+                Level::Info,
+                &[
+                    ("transport", json!(transport)),
+                    ("source", json!("host")),
+                    ("count", json!(1)),
+                ],
+            );
+        }
         Ok(SteerReceipt { session_id })
     }
 
@@ -1856,6 +1875,14 @@ impl Host {
     fn settle_absorbed(&self, turn_key: &str, settled: bool, absorbed: &[Job]) {
         let store = &self.inner.store;
         if settled {
+            match store.turn_refused(turn_key) {
+                Ok(true) => return,
+                Err(error) => {
+                    self.alert("turn_status_unreadable", turn_key, &error.to_string());
+                    return;
+                }
+                Ok(false) => {}
+            }
             // A turn that failed without an answer leaves what it took in owed with it, unless
             // its recovery turn settled the chat.
             let failed = store
@@ -2038,6 +2065,11 @@ impl Host {
             return self.hold_stranger(job, ck, unchecked.map(|e| e.message));
         }
         let mut ctx = Ctx {
+            origin: ApprovalOrigin {
+                key: job.key.clone(),
+                friend_id: sender.friend_id.clone(),
+                trust: sender.effective,
+            },
             link: &link,
             job,
             session_id: session_of(ck, p),
@@ -2048,6 +2080,7 @@ impl Host {
             asked: String::new(),
             recovering: false,
             recovery_failed: false,
+            refusal_settled: false,
             wrote: false,
             preface: None,
         };
@@ -2066,7 +2099,8 @@ impl Host {
                 )
             },
         );
-        (finished && store.complete_turn(&job.key).is_ok())
+        ctx.refusal_settled
+            || (finished && store.complete_turn(&job.key).is_ok())
             || (job.sense_id == "voice"
                 && matches!(store.turn_attempt(&job.key), Ok(Some(t)) if t.status == TurnStatus::Completed))
     }
@@ -2382,7 +2416,7 @@ impl Host {
         );
         self.close_mailbox(ck, &reply, &cancel);
         self.typing(ctx.link, &job.params, TypingState::Stop);
-        let reply = if cancel.is_cancelled() {
+        let reply = if cancel.is_cancelled() && !matches!(reply, TurnReply::Refused { .. }) {
             // A barge-in retracts the unfinished speech; rest keeps any visible progress.
             stream.buffer.clear();
             TurnReply::Silent
@@ -2493,6 +2527,90 @@ impl Host {
         let stream_id = stream.as_ref().and_then(|s| s.id.clone());
         let sent = reply == TurnReply::Sent;
         match reply {
+            TurnReply::RefusalUnconfirmed => {
+                self.alert(
+                    "refusal_retirement_unconfirmed",
+                    &ctx.job.key,
+                    "The model refused, but this approval owner could not confirm settlement.",
+                );
+                // Consume only the approval answer. Never replay it, touch the original
+                // owner's decision, or claim that a reply was delivered.
+                true
+            }
+            TurnReply::Refused {
+                reason,
+                already_sent,
+            } => {
+                let store = &self.inner.store;
+                let key = ctx.origin.key.clone();
+                let now = self.now();
+                // A2A carries replies as plain text. Only once the provider has explicitly
+                // refused, don't answer another agent's identical receipt with one of our own.
+                let receipt = ctx.job.sense_id == "a2a"
+                    && ctx.job.params.attachments.is_empty()
+                    && matches!(ctx.job.params.content_blocks.as_slice(), [ContentBlock::Text { text }] if text == crate::runner::REFUSAL_REPLY);
+                let notice = (!receipt)
+                    .then(|| {
+                        crate::runner::refusal_notice(
+                            store,
+                            &key,
+                            &ctx.sender.transport,
+                            ctx.origin.friend_id.as_deref().map(|id| (id, id)),
+                            ctx.origin.trust.min(ctx.sender.effective),
+                            &self.inner.config.redactor,
+                            now,
+                        )
+                    })
+                    .transpose();
+                let reason = ouro_core::ModelError::refusal_category(&reason).unwrap_or("refusal");
+                let (mut joined, notes): (Vec<String>, _) = lock(&self.inner.convs)
+                    .get(ck)
+                    .map(|c| {
+                        (
+                            c.turn
+                                .absorbed
+                                .iter()
+                                .filter(|j| !j.is_handed())
+                                .map(|j| j.key.clone())
+                                .collect(),
+                            c.turn.notes.clone(),
+                        )
+                    })
+                    .unwrap_or_default();
+                if ctx.job.key != key {
+                    joined.push(ctx.job.key.clone());
+                }
+                if let Err(e) = notice.and_then(|task| {
+                    store.refuse_turn(&key, reason, task.as_ref(), &joined, &notes, now)
+                }) {
+                    self.alert("refusal_not_recorded", &key, &e.to_string());
+                    return false;
+                }
+                ctx.refusal_settled = true;
+                // A send already confirmed in this chat must not acquire a second answer.
+                if already_sent
+                    || receipt
+                    || (ctx.job.sense_id == "a2a" && ctx.job.params.transport_meta["peer"] != true)
+                {
+                    if let Some(id) = stream_id {
+                        self.deliver_notice(ctx, OutboundKind::StreamFinal, Some(id), "");
+                    }
+                } else {
+                    let kind = if stream_id.is_some() {
+                        OutboundKind::StreamFinal
+                    } else {
+                        OutboundKind::Message
+                    };
+                    if !self.deliver(ctx, kind, stream_id, crate::runner::REFUSAL_REPLY, None) {
+                        self.alert(
+                            "refusal_reply_undelivered",
+                            &key,
+                            "the refusal receipt could not be delivered",
+                        );
+                    }
+                }
+                true
+            }
             TurnReply::Text(t) => {
                 let kind = if stream_id.is_some() {
                     OutboundKind::StreamFinal
@@ -2534,6 +2652,7 @@ impl Host {
                     digest: prompt.digest.clone(),
                 };
                 let mut pending = PendingApproval {
+                    origin: Some(ctx.origin.clone()),
                     id: 0,
                     session_id: ctx.session_id.clone(),
                     out_key,
@@ -2712,7 +2831,8 @@ impl Host {
             return 0;
         }
         let sql = format!(
-            "WITH chat AS (SELECT i.seq, t.status, t.last_error FROM inbound_journal i \
+            "WITH chat AS (SELECT i.seq, t.status, CASE WHEN NOT EXISTS (SELECT 1 FROM control_flags f \
+             WHERE f.name = 'turn-refused:' || t.inbound_key AND f.value = 1) THEN t.last_error END AS last_error FROM inbound_journal i \
              JOIN turn_attempts t ON t.inbound_key = i.idempotency_key \
              WHERE i.transport = {transport} \
              AND json_extract(i.payload, '$.params.conversation_id') = {conversation} \
@@ -3181,6 +3301,14 @@ impl Host {
             );
         }
         let approved = Approved {
+            origin: pending.origin.or_else(|| {
+                let (key, _) = pending.out_key.strip_prefix("out:")?.rsplit_once(':')?;
+                Some(ApprovalOrigin {
+                    key: key.into(),
+                    friend_id: None,
+                    trust: Trust::Stranger,
+                })
+            }),
             session_id: pending.session_id,
             checkpoint_id: pending.prompt.checkpoint_id,
             digest: digest.into(),
@@ -3204,6 +3332,9 @@ impl Host {
     /// approval spent: a replay of the turn goes on from the session's history instead (see
     /// [`Self::replay_approval`]).
     fn resume_approved(&self, ctx: &mut Ctx<'_>, ck: &str, approved: &Approved) -> bool {
+        if let Some(origin) = &approved.origin {
+            ctx.origin.clone_from(origin);
+        }
         // Record in-flight resume state BEFORE invoking `runner.resume`, along with whether
         // the checkpoint lives in our `ArcStore`. If the process crashes after the runner
         // consumes the checkpoint and before `decisions().resumed()` runs below, recovery
@@ -3257,7 +3388,13 @@ impl Host {
             return false;
         }
         // A resumed turn runs on like any other, so it can be steered and barged in on too.
-        let cancel = CancelToken::new();
+        let store = self.inner.store.clone();
+        let answer_key = ctx.job.key.clone();
+        let cancel = CancelToken::for_approval(move || {
+            Decisions(&store)
+                .stop_refused_answer(&answer_key)
+                .map_err(|e| e.to_string())
+        });
         self.open_mailbox(ck, &approved.session_id, &cancel);
         let resumed = self.inner.runner.resume_with_disposition(
             &approved.session_id,
@@ -3270,6 +3407,17 @@ impl Host {
             },
             &cancel,
         );
+        if matches!(resumed.reply, TurnReply::RefusalUnconfirmed)
+            || (!resumed.checkpoint_retired && matches!(resumed.reply, TurnReply::Refused { .. }))
+        {
+            // A non-core runner can report the same outcome without using the
+            // mailbox callback. This fact is write-once, before any alert or close.
+            if let Err(e) = self.decisions().stop_refused_answer(&ctx.job.key) {
+                self.decision_store_failed("refusal_stop", &e);
+            }
+            self.close_mailbox(ck, &TurnReply::RefusalUnconfirmed, &cancel);
+            return self.finish_reply(ctx, ck, TurnReply::RefusalUnconfirmed, None);
+        }
         self.close_mailbox(ck, &resumed.reply, &cancel);
         let reconcilable = resumed.is_reconcilable();
         // Atomically inspect `(checkpoint, shared_disposition)` in a single SQLite read
@@ -3338,6 +3486,9 @@ impl Host {
         if !cancel.is_cancelled() && reconcilable {
             match (cp_after, shared_disp) {
                 (None, Some(shared)) => {
+                    if let Some(settled) = self.finish_retired_refusal(ctx, ck, approved) {
+                        return settled;
+                    }
                     let resolved = ResumedDisposition::from(shared);
                     if let Some(prompt) =
                         self.successor_approval_prompt(approved, Some(prior_approvals.as_slice()))
@@ -3395,6 +3546,48 @@ impl Host {
         self.finish_reply(ctx, ck, unless_cancelled(&cancel, resumed.reply), None)
     }
 
+    /// A retired checkpoint can have a confirmed tool effect and a refused continuation.
+    /// Never ask the model to carry on when that decision is recorded or cannot be read.
+    fn finish_retired_refusal(
+        &self,
+        ctx: &mut Ctx<'_>,
+        ck: &str,
+        approved: &Approved,
+    ) -> Option<bool> {
+        let reason = match self.inner.store.retired_refusal(&approved.checkpoint_id) {
+            Ok(reason) => reason?,
+            Err(e) => {
+                self.decision_store_failed("retired_refusal", &e);
+                return Some(false);
+            }
+        };
+        let already_sent = match self.reply_to(ctx.job, &approved.session_id) {
+            None => false,
+            Some(to) => {
+                match self
+                    .inner
+                    .runner
+                    .already_sent(&approved.session_id, &ctx.origin.key, &to)
+                {
+                    Ok(sent) => sent,
+                    Err(error) => {
+                        self.alert("refusal_delivery_unreadable", &ctx.job.key, &error);
+                        return Some(false);
+                    }
+                }
+            }
+        };
+        Some(self.finish_reply(
+            ctx,
+            ck,
+            TurnReply::Refused {
+                reason,
+                already_sent,
+            },
+            None,
+        ))
+    }
+
     /// A replay of a turn that answered an approval. If its session never resumed (or crashed
     /// while the checkpoint is still in `ArcStore`, whether `Pending` or `Executed`), it
     /// resumes with the recorded decision and `ouro_core::turn::resume_turn_durable` handles
@@ -3405,6 +3598,17 @@ impl Host {
     /// decided (or delivers any follow-up approval checkpoint the resumed step suspended on).
     /// Either way the step runs once and the person gets the real answer.
     fn replay_approval(&self, ctx: &mut Ctx<'_>, ck: &str, approved: Approved) -> bool {
+        match self.decisions().refused_answer_stopped(&ctx.job.key) {
+            Ok(true) => return true,
+            Ok(false) => {}
+            Err(e) => {
+                self.decision_store_failed("refusal_stop", &e);
+                return false;
+            }
+        }
+        if let Some(origin) = &approved.origin {
+            ctx.origin.clone_from(origin);
+        }
         // A crash between recording the decision and letting go of the card left the card open.
         let left_open = {
             let mut approvals = lock(&self.inner.approvals);
@@ -3448,6 +3652,9 @@ impl Host {
         {
             Ok((cp, d)) => (cp, d.map(ResumedDisposition::from)),
             Err(e) => {
+                if let Some(settled) = self.finish_retired_refusal(ctx, ck, &approved) {
+                    return settled;
+                }
                 self.emit(
                     "decision_store_failed",
                     Level::Error,
@@ -3479,6 +3686,9 @@ impl Host {
             ResumedDisposition::Denied
         };
         let spent = resumed || spent_by_shared || spent_in_flight;
+        if spent && let Some(settled) = self.finish_retired_refusal(ctx, ck, &approved) {
+            return settled;
+        }
         let disposition = if spent {
             // Shared ArcStore disposition is strictly authoritative over any stale local
             // `decisions:resumed` record, and is sufficient on its own to establish retirement
@@ -3625,7 +3835,10 @@ impl Host {
             (unseen, joined.collect::<Vec<_>>())
         });
         if let Some((unseen, joined)) = closed {
-            let failed = matches!(reply, TurnReply::Failed { .. });
+            let failed = matches!(
+                reply,
+                TurnReply::Failed { .. } | TurnReply::RefusalUnconfirmed
+            );
             for key in joined.into_iter().filter(|_| !failed) {
                 let _ = self
                     .inner
@@ -5534,7 +5747,7 @@ impl Host {
 
 /// A cancelled turn's reply is dropped: the person talked over it.
 fn unless_cancelled(cancel: &CancelToken, reply: TurnReply) -> TurnReply {
-    if cancel.is_cancelled() {
+    if cancel.is_cancelled() && !matches!(reply, TurnReply::Refused { .. }) {
         TurnReply::Silent
     } else {
         reply
@@ -5542,6 +5755,8 @@ fn unless_cancelled(cancel: &CancelToken, reply: TurnReply) -> TurnReply {
 }
 
 struct Ctx<'a> {
+    origin: ApprovalOrigin,
+    refusal_settled: bool,
     link: &'a Arc<SenseLink>,
     job: &'a Job,
     session_id: String,

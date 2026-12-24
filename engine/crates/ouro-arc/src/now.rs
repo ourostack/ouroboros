@@ -103,8 +103,11 @@ WITH moments AS (
          json_extract(p.payload, '$.conversation_id') AS conv,
          json_extract(p.payload, '$.thread_id') AS thread,
          NULL AS sender,
-         coalesce(json_extract(p.payload, '$.text'), json_extract(j.receipt, '$.reason'),
-                  json_extract(j.receipt, '$.text')) AS text,
+         CASE WHEN j.action = 'steer' AND EXISTS (SELECT 1 FROM control_flags f
+                  WHERE f.name = 'steer-read:' || j.idempotency_key)
+              THEN '[guidance for a refused turn]'
+              ELSE coalesce(json_extract(p.payload, '$.text'), json_extract(j.receipt, '$.reason'),
+                  json_extract(j.receipt, '$.text')) END AS text,
          json_array_length(p.payload, '$.attachments') AS files,
          coalesce(j.resolved_at_ms, j.attempted_at_ms) AS at
   FROM side_effect_journal j LEFT JOIN side_effect_payloads p USING (idempotency_key)
@@ -118,10 +121,13 @@ WITH moments AS (
          json_extract(payload, '$.params.conversation_id'),
          json_extract(payload, '$.params.thread_id'),
          json_extract(payload, '$.params.sender_external_id'),
-         coalesce((SELECT group_concat(json_extract(b.value, '$.text'), char(10))
+         CASE WHEN EXISTS (SELECT 1 FROM control_flags f
+                  WHERE f.name = 'turn-refused:' || inbound_journal.idempotency_key AND f.value = 1)
+              THEN '[model refused this turn]'
+              ELSE coalesce((SELECT group_concat(json_extract(b.value, '$.text'), char(10))
                    FROM json_each(payload, '$.params.content_blocks') b
                    WHERE json_extract(b.value, '$.kind') = 'text'),
-                  json_extract(payload, '$.message')),
+                  json_extract(payload, '$.message')) END,
          json_array_length(payload, '$.params.attachments'), received_at_ms
   FROM inbound_journal
   WHERE NOT ?6 AND idempotency_key NOT LIKE 'owed:%' AND received_at_ms BETWEEN ?2 AND ?4
@@ -214,13 +220,15 @@ impl ArcStore {
         )
     }
 
-    /// Every steer, newest first.
+    /// Steers the waiting board can still count, newest first.
     pub fn steers(&self) -> Result<Vec<Moment>> {
         self.read_transaction(|tx| {
             let mut stmt = tx.conn().prepare(
                 "SELECT idempotency_key, json_extract(receipt, '$.session'),
                         json_extract(receipt, '$.text'), coalesce(resolved_at_ms, attempted_at_ms) AS at
                  FROM side_effect_journal WHERE action = 'steer' AND status = 'receipt'
+                 AND NOT EXISTS (SELECT 1 FROM control_flags f
+                                 WHERE f.name = 'steer-read:' || side_effect_journal.idempotency_key)
                  ORDER BY at DESC, idempotency_key DESC",
             )?;
             let steers = stmt.query_map([], |r| {
@@ -352,6 +360,7 @@ impl ArcStore {
     /// anything of. Only those before `before_key` (the inbound being answered) count, by journal
     /// order, so one queued behind this turn doesn't, and only those with text or attachments, so
     /// a reaction doesn't. `matches(transport, sender, tenant)` says whether a sender is them.
+    /// A refused turn still establishes when and where they wrote, but cannot be quoted.
     pub fn find_message<T>(
         &self,
         friend_id: &str,
@@ -486,7 +495,12 @@ const PREVIOUS_MESSAGE_SQL: &str = "SELECT received_at_ms, transport,
         json_extract(payload, '$.friend_id'), json_extract(payload, '$.params.sender_external_id'),
         coalesce(json_extract(payload, '$.params.transport_meta.tenant_id'),
                  json_extract(payload, '$.params.transport_meta.tenantId')),
-        payload
+        CASE WHEN EXISTS (SELECT 1 FROM control_flags f
+                          WHERE f.name = 'turn-refused:' || inbound_journal.idempotency_key AND f.value = 1)
+             THEN json_object('transport', transport, 'refused', json('true'), 'params', json_object(
+                 'sent_at', json_extract(payload, '$.params.sent_at'),
+                 'conversation_id', json_extract(payload, '$.params.conversation_id')))
+             ELSE payload END
     FROM inbound_journal
     WHERE seq < coalesce((SELECT seq FROM inbound_journal WHERE idempotency_key = ?1),
                          9223372036854775807)

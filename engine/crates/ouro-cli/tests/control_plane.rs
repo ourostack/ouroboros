@@ -307,6 +307,165 @@ fn mcp_serve_speaks_v1_tools_through_the_running_daemon_for_a_friend() {
 }
 
 #[test]
+fn mcp_reports_a_refused_turn_once_without_replaying_the_message() {
+    check_mcp_refusal(ouro_providers::FakeResponse::sse(
+        "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"refusal\"}}\n\n\
+         data: {\"type\":\"message_stop\"}\n\n",
+    ));
+}
+
+#[test]
+fn mcp_never_repairs_a_policy_rejection_after_a_large_http_error_field() {
+    let body = json!({"error":{"message":"x".repeat(64 * 1024),"type":"content_policy_violation"}});
+    check_mcp_refusal(ouro_providers::FakeResponse::json(400, &body));
+}
+
+fn check_mcp_refusal(response: ouro_providers::FakeResponse) {
+    use ouro_core::{ManualClock, ModelError, ModelEvent, StopReason, telemetry::MemorySink};
+    use ouro_daemon::{BackgroundScheduler, ControlServer, Daemon, LaneExecutorRegistry};
+    use ouro_mind::testing::ScriptedModel;
+    use ouro_providers::{
+        AnthropicConfig, AnthropicProvider, FailoverChain, FailoverEntry, FakeTransport,
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = synthetic_bundle(dir.path());
+    std::fs::write(
+        root.join("friends/rook.json"),
+        json!({"id":"rook", "name":"Rook", "trustLevel":"acquaintance"}).to_string(),
+    )
+    .unwrap();
+    let now = 1_800_000_000_000;
+    let clock = Arc::new(ManualClock::new(now));
+    let daemon = Arc::new(Daemon::open(&root).unwrap().with_clock(clock.clone()));
+    // Hold background work until we can inspect what survived a restart.
+    daemon.set_paused(true).unwrap();
+    let store = daemon.arc_store().unwrap();
+    store
+        .record_rest(
+            "other",
+            &json!({"session":"other","reason":"BOARD_ONLY"}),
+            now,
+        )
+        .unwrap();
+    let wire = Arc::new(FakeTransport::new());
+    wire.route("/v1/messages", response);
+    let primary = AnthropicProvider::new(AnthropicConfig::new("test-key"), wire.clone());
+    let backup = Arc::new(ScriptedModel::failing(ModelError::Invalid(
+        "backup called".into(),
+    )));
+    let chain = FailoverChain::new(
+        "outward",
+        vec![
+            FailoverEntry::new("outward", "primary", "test", Arc::new(primary)),
+            FailoverEntry::new("outward", "backup", "test", backup.clone()),
+        ],
+        Arc::new(MemorySink::default()),
+        clock.clone(),
+    )
+    .unwrap();
+    let notices = Arc::new(ScriptedModel::new(Box::new(|_, _| {
+        Ok(vec![ModelEvent::Stop(StopReason::Other("refusal".into()))])
+    })));
+    let lanes = LaneExecutorRegistry::new(Arc::new(chain)).with_inner(notices.clone());
+    let server =
+        ControlServer::start_with_lanes(daemon.clone(), lanes.clone(), None, Default::default())
+            .unwrap();
+    let results = mcp_session(
+        &[
+            "mcp-serve",
+            "--bundle",
+            root.to_str().unwrap(),
+            "--friend",
+            "rook",
+            "--synthetic",
+        ],
+        &[
+            ("send_message", json!({"message":"REQUEST_ONLY"})),
+            ("check_response", json!({})),
+        ],
+    );
+    let reply = &results[0];
+    let data = &reply["structuredContent"];
+    assert_eq!(data["status"], "refused", "{reply}");
+    assert_eq!(data["received"], true);
+    assert_eq!(data["retryable"], false);
+    assert_eq!(data["silent"], false);
+    let text = reply_text(reply).to_lowercase().replace('’', "'");
+    eprintln!("{}", reply_text(reply));
+    assert!(
+        text.contains("received")
+            && text.contains("refused")
+            && text.contains("don't send it again"),
+        "{text}"
+    );
+    assert!(!text.contains("request_only") && !text.contains("500"));
+    assert_eq!(reply_text(&results[1]), "no pending messages");
+    assert_eq!(wire.request_count(), 1);
+    let sent = wire
+        .last_request()
+        .unwrap()
+        .body_json()
+        .unwrap()
+        .to_string();
+    assert!(sent.contains("REQUEST_ONLY") && sent.contains("BOARD_ONLY"));
+    assert_eq!(backup.call_count(), 0);
+    assert_eq!(notices.call_count(), 0);
+
+    let original = store.recent_turns(0, 1).unwrap().pop().unwrap();
+    let tasks = store.list_scheduled_tasks().unwrap();
+    assert_eq!(tasks.len(), 1);
+    let task = &tasks[0];
+    assert!(task.one_shot && task.target_sense.is_none() && task.target_conversation_id.is_none());
+    assert_eq!(task.next_run_ms, Some(now));
+    assert!(!task.prompt.contains("REQUEST_ONLY"));
+    drop(server);
+    drop(daemon);
+
+    let restarted = Arc::new(Daemon::open(&root).unwrap().with_clock(clock));
+    assert!(restarted.interrupted_turns().unwrap().is_empty());
+    let mut req = ouro_daemon::TurnRequest::new(&original.chat, "REQUEST_ONLY");
+    req.inbound_key = Some(original.key.clone());
+    req.transport = Some("mcp".into());
+    assert_eq!(restarted.turn_end(&req).unwrap().unwrap().status, "refused");
+    assert_eq!(
+        restarted.run_turn(&req, backup.as_ref()).unwrap().status,
+        "refused"
+    );
+    assert_eq!(backup.call_count(), 0);
+    restarted.set_paused(false).unwrap();
+    let scheduler = BackgroundScheduler::with_lanes(restarted, lanes, Default::default());
+    assert_eq!(scheduler.tick().tasks_ran, [task.id.clone()]);
+    let calls = notices.requests();
+    assert_eq!(calls.len(), 1);
+    let notice = serde_json::to_string(&calls[0]).unwrap();
+    let reference = format!(
+        "journal #{}",
+        store.inbound_sequence(&original.key).unwrap()
+    );
+    assert!(notice.contains("Rook") && notice.contains(&reference));
+    assert!(!notice.contains(&original.key) && !notice.contains(&original.chat));
+    assert!(notice.contains("trust: Acquaintance"));
+    assert!(!notice.contains("REQUEST_ONLY") && !notice.contains("BOARD_ONLY"));
+    eprintln!("{}", task.prompt);
+    assert_eq!(
+        store.recent_turns(0, 1).unwrap()[0].chat,
+        format!("scheduled:{}", task.id)
+    );
+    assert!(scheduler.tick().tasks_ran.is_empty());
+    assert!(
+        store
+            .list_scheduled_tasks()
+            .unwrap()
+            .iter()
+            .all(|t| !t.enabled)
+    );
+    assert_eq!(notices.call_count(), 1);
+    assert_eq!(wire.request_count(), 1);
+    assert_eq!(backup.call_count(), 0);
+}
+
+#[test]
 fn mcp_serve_without_a_daemon_runs_no_turn_of_its_own() {
     let dir = tempfile::tempdir().unwrap();
     let root = synthetic_bundle(dir.path());

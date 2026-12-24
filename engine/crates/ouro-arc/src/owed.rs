@@ -17,7 +17,7 @@
 use crate::error::Result;
 use crate::store::ArcStore;
 use crate::util::to_i64;
-use rusqlite::params;
+use rusqlite::{OptionalExtension, params};
 use serde_json::Value;
 
 /// The key prefix of the turn the sense host runs to answer a chat's owed messages. Such a turn
@@ -49,9 +49,10 @@ pub fn answered_sql(key: &str) -> String {
     )
 }
 
-/// The flag that says `inbound_key` joined the running turn `turn_key`. No key holds a newline.
-pub(crate) fn joined_flag(turn_key: &str, inbound_key: &str) -> String {
-    format!("joined:{inbound_key}\n{turn_key}")
+/// A restart group shares a reader for the life of its journal entries. Unlike
+/// `joined:` (a sense's answer tracking), `waited:` survives debt cleanup.
+pub(crate) fn waited_flag(reader: &str, member: &str) -> String {
+    format!("waited:{member}\n{reader}")
 }
 
 /// One owed message.
@@ -127,6 +128,12 @@ chat AS (
           OR coalesce(json_array_length(i.payload, '$.params.attachments'), 0) > 0) AS words
   FROM inbound_journal i JOIN turns t ON t.inbound_key = i.idempotency_key
   WHERE i.received_at_ms >= ?1
+  AND NOT EXISTS (SELECT 1 FROM control_flags f
+                  WHERE f.name = 'turn-refused:' || i.idempotency_key AND f.value = 1)
+  -- A stopped approval answer is neither owed nor an answer to earlier debt.
+  -- The stop belongs to this inbound, not to every message sharing its answerer.
+  AND NOT EXISTS (SELECT 1 FROM side_effect_payloads p
+                  WHERE p.idempotency_key = 'decisions:refusal_stop:' || i.idempotency_key)
   -- What another of the agent's sessions handed the chat is neither owed nor an answer.
   AND json_type(i.payload, '$.params.transport_meta.relay') IS NULL
 ),
@@ -232,34 +239,47 @@ impl ArcStore {
     /// Records that a message joined a running turn, before that turn's answer is sent: whatever
     /// becomes of the answer is then true of the message too, across a crash.
     pub fn join_turn(&self, turn_key: &str, inbound_key: &str, now_ms: u64) -> Result<()> {
-        self.set_flag(&joined_flag(turn_key, inbound_key), true, now_ms)
+        self.set_flag(&format!("joined:{inbound_key}\n{turn_key}"), true, now_ms)
     }
 
     /// The turn a message joined.
     pub fn joined_turn(&self, inbound_key: &str) -> Result<Option<String>> {
-        let prefix = joined_flag("", inbound_key);
-        let end = prefix.replace('\n', "\u{b}");
-        self.read_transaction(|tx| {
-            let mut stmt = tx.conn().prepare(
-                "SELECT substr(name, length(?1) + 1) FROM control_flags \
-                 WHERE name >= ?1 AND name < ?2 ORDER BY name LIMIT 1",
-            )?;
-            let mut rows = stmt.query_map([&prefix, &end], |r| r.get(0))?;
-            Ok(rows.next().transpose()?)
-        })
+        self.read_transaction(|tx| Self::joined_turn_in(tx, inbound_key))
+    }
+
+    pub(crate) fn joined_turn_in(
+        tx: &crate::store::Tx<'_>,
+        inbound_key: &str,
+    ) -> Result<Option<String>> {
+        let mut stmt = tx.conn().prepare(
+            "SELECT substr(name, length(?1) + 1) FROM control_flags \
+             WHERE name >= ?1 AND name < ?2 ORDER BY name LIMIT 1",
+        )?;
+        for prefix in [
+            waited_flag("", inbound_key),
+            format!("joined:{inbound_key}\n"),
+        ] {
+            let end = prefix.replace('\n', "\u{b}");
+            if let Some(reader) = stmt.query_row([&prefix, &end], |r| r.get(0)).optional()? {
+                return Ok(Some(reader));
+            }
+        }
+        Ok(None)
     }
 
     /// The messages that joined turn `turn_key`.
     pub fn joined_to(&self, turn_key: &str) -> Result<Vec<String>> {
-        self.read_transaction(|tx| {
-            let mut stmt = tx.conn().prepare(
-                "SELECT substr(name, 8, length(name) - 8 - length(?1)) FROM control_flags \
-                 WHERE name >= 'joined:' AND name < 'joined;' \
-                 AND substr(name, -length(?1) - 1) = char(10) || ?1 ORDER BY rowid",
-            )?;
-            let keys = stmt.query_map([turn_key], |r| r.get(0))?;
-            Ok(keys.collect::<std::result::Result<_, _>>()?)
-        })
+        self.read_transaction(|tx| Self::joined_to_in(tx, turn_key))
+    }
+
+    pub(crate) fn joined_to_in(tx: &crate::store::Tx<'_>, turn_key: &str) -> Result<Vec<String>> {
+        let mut stmt = tx.conn().prepare(
+            "SELECT substr(name, 8, length(name) - 8 - length(?1)) FROM control_flags \
+             WHERE ((name >= 'waited:' AND name < 'waited;') OR (name >= 'joined:' AND name < 'joined;')) \
+             AND substr(name, -length(?1) - 1) = char(10) || ?1 ORDER BY rowid",
+        )?;
+        let keys = stmt.query_map([turn_key], |r| r.get(0))?;
+        Ok(keys.collect::<std::result::Result<_, _>>()?)
     }
 
     /// A silent turn completed successfully, but did not answer earlier messages.
@@ -272,12 +292,21 @@ impl ArcStore {
         self.set_flag(&settled_flag(inbound_key), true, now_ms)
     }
 
-    /// Forgets what was recorded before `before_ms` about how messages were answered: which turn
-    /// each joined, which were settled or left unanswered, and which answers never left. Nothing reads it once a message is
-    /// older than the window for owed ones. Returns how many records it dropped.
+    /// Forgets answer tracking older than the debt window, not restart-group identities.
+    /// Returns how many records it dropped.
     pub fn forget_answers(&self, before_ms: u64) -> Result<usize> {
         let before = to_i64(before_ms, "before_ms")?;
         self.transaction(|tx| {
+            // Older builds wrote both kinds as `joined:`. Preserve a still-known
+            // group before expiring its links; never infer membership from words.
+            tx.conn().execute(
+                "UPDATE control_flags SET name = 'waited:' || substr(name, 8) \
+                 WHERE changed_at_ms < ?1 AND name > 'joined:' AND name < 'joined;' \
+                 AND EXISTS (SELECT 1 FROM inbound_journal i \
+                     WHERE i.idempotency_key = substr(name, instr(name, char(10)) + 1) \
+                     AND json_type(i.payload, '$.waited') = 'array')",
+                params![before],
+            )?;
             Ok(tx.conn().execute(
                 "DELETE FROM control_flags WHERE changed_at_ms < ?1 AND (\
                  (name > 'joined:' AND name < 'joined;') \

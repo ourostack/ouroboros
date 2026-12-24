@@ -178,7 +178,7 @@ pub const STEP_END: &str = "\u{1e}";
 
 type OnDelta<'a> = &'a mut dyn FnMut(&str);
 type OnStep<'a> = &'a mut dyn FnMut(&[Message]);
-type News<'a> = &'a mut dyn FnMut(&[Message]) -> Vec<String>;
+type News<'a> = &'a mut dyn FnMut(&[Message]) -> Result<Vec<String>, String>;
 
 /// Optional callbacks into a running turn; all default to none.
 #[derive(Default)]
@@ -556,6 +556,18 @@ pub struct ResumeReport {
 }
 
 impl ResumeReport {
+    fn unconfirmed_refusal(
+        deps: &TurnDeps<'_>,
+        disposition: Option<ApprovalDisposition>,
+        cause: ApprovalError,
+    ) -> Self {
+        let cause = match deps.cancel.stop_refused_approval() {
+            Ok(()) => cause,
+            Err(detail) => ApprovalError::Store(detail),
+        };
+        Self::failed(disposition, false, TurnError::RefusalRetirement(cause))
+    }
+
     fn ok(
         disposition: Option<ApprovalDisposition>,
         checkpoint_retired: bool,
@@ -587,6 +599,8 @@ pub enum TurnError {
     Model(#[from] ModelError),
     #[error(transparent)]
     Approval(#[from] ApprovalError),
+    #[error("the model refused the turn, but approval settlement was not confirmed; do not retry")]
+    RefusalRetirement(#[source] ApprovalError),
     #[error("history is not resumable: {0}")]
     NotResumable(String),
     #[error("failed to persist session history: {0}")]
@@ -1217,6 +1231,9 @@ pub fn resume_turn_durable_with_liveness(
                 checkpoint.session_id, cfg.session_id
             )),
         );
+    }
+    for id in &checkpoint.read_notes {
+        deps.cancel.read_note(id);
     }
     let mut usage = Usage::default();
     let disposition: ApprovalDisposition;
@@ -2309,11 +2326,12 @@ pub fn resume_turn_durable_with_liveness(
     );
     if ownership_lost {
         drop(executed_reservation);
-        return ResumeReport::failed(
-            None,
-            false,
-            TurnError::Approval(ApprovalError::AlreadyClaimed(checkpoint.id)),
-        );
+        let cause = ApprovalError::AlreadyClaimed(checkpoint.id);
+        return if matches!(drive_res, Err(TurnError::Model(ModelError::Refused(_)))) {
+            ResumeReport::unconfirmed_refusal(deps, None, cause)
+        } else {
+            ResumeReport::failed(None, false, TurnError::Approval(cause))
+        };
     }
     match drive_res {
         Ok(FencedDriveOutcome {
@@ -2371,16 +2389,35 @@ pub fn resume_turn_durable_with_liveness(
             // `history`; record the authoritative shared disposition and retire the spent
             // checkpoint conditionally on our generation while preserving the model error
             // for outage retry handling.
-            let retired = matches!(
-                deps.approvals.retire_if_generation_with_disposition(
+            if let TurnError::Model(ModelError::Refused(reason)) = &err {
+                let retired = deps.approvals.retire_refused_if_generation(
                     &checkpoint.id,
                     final_gen,
                     disposition,
-                ),
-                Ok(true)
+                    reason,
+                    &deps.cancel.steer_notes(),
+                    deps.clock.now_ms(),
+                );
+                drop(executed_reservation);
+                // Only the owner that committed the refusal may settle it. Losing the
+                // generation is not an invitation to resume or retry the refused request.
+                return match retired {
+                    Ok(true) => ResumeReport::failed(Some(disposition), true, err),
+                    Ok(false) => ResumeReport::unconfirmed_refusal(
+                        deps,
+                        None,
+                        ApprovalError::AlreadyClaimed(checkpoint.id),
+                    ),
+                    Err(error) => ResumeReport::unconfirmed_refusal(deps, Some(disposition), error),
+                };
+            }
+            let retired = deps.approvals.retire_if_generation_with_disposition(
+                &checkpoint.id,
+                final_gen,
+                disposition,
             );
             drop(executed_reservation);
-            ResumeReport::failed(Some(disposition), retired, err)
+            ResumeReport::failed(Some(disposition), matches!(retired, Ok(true)), err)
         }
     }
 }
@@ -2824,7 +2861,9 @@ fn with_checkpoint_heartbeat<T>(
         }
     }
     let lost = ownership_lost.load(Ordering::Acquire);
-    if lost {
+    // Preserve an observed refusal without granting the stale owner permission
+    // to commit. Ordinary cancellation still takes the contention path.
+    if lost && !matches!(body_res, Err(TurnError::Model(ModelError::Refused(_)))) {
         (
             Err(TurnError::Approval(ApprovalError::AlreadyClaimed(
                 hcfg.checkpoint.id.clone(),
@@ -2833,7 +2872,7 @@ fn with_checkpoint_heartbeat<T>(
             true,
         )
     } else {
-        (body_res, final_gen, false)
+        (body_res, final_gen, lost)
     }
 }
 
@@ -5621,34 +5660,58 @@ fn push_user_blocks(history: &mut Vec<Message>, blocks: Vec<ContentBlock>) {
     }
 }
 
-/// Moves queued guidance, and the host's news, into history as the user's, after the step they
-/// arrived during; returns whether there was any. Guidance that arrives too late stays queued for
-/// the host.
+/// Show live guidance to the news callback, but keep it queued until the step
+/// succeeds. Roll back the preview if news or a fenced history commit fails.
 fn deliver_steering(
     deps: &TurnDeps,
     cfg: &TurnConfig,
     history: &mut Vec<Message>,
-    observer: &mut TurnObserver<'_>,
-) -> bool {
-    let guidance = deps.cancel.take_guidance();
-    let count = guidance.len();
-    let blocks = guidance
-        .into_iter()
-        .flat_map(|(text, pictures)| std::iter::once(ContentBlock::text(text)).chain(pictures));
-    push_user_blocks(history, blocks.collect());
-    let news = match observer.news.as_deref_mut() {
-        Some(news) => news(history),
-        None => Vec::new(),
-    };
-    if count == 0 && news.is_empty() {
-        return false;
+    dctx: &mut DriveContext<'_, '_, '_>,
+) -> Result<(), TurnError> {
+    let (count, read_before, blocks) = deps.cancel.preview_guidance();
+    let before = history.len();
+    let tail = history.last().map_or(0, |m| m.content.len());
+    push_user_blocks(history, blocks);
+    let mut prior_ids = None;
+    let result = (|| {
+        let news = match dctx.observer.news.as_deref_mut() {
+            Some(news) => news(history).map_err(TurnError::HistoryPersist)?,
+            None => Vec::new(),
+        };
+        if count == 0 && news.is_empty() {
+            return Ok(());
+        }
+        push_user_blocks(history, news.into_iter().map(ContentBlock::text).collect());
+        if let Some(opening) = history.get_mut(dctx.turn_start) {
+            prior_ids = Some(std::mem::replace(
+                &mut opening.read_notes,
+                deps.cancel.step_note_ids(count),
+            ));
+        }
+        commit_step(
+            history,
+            dctx.observer,
+            dctx.commit_history,
+            dctx.ownership_fence,
+        )
+    })();
+    deps.cancel
+        .finish_guidance(count, read_before, result.is_ok());
+    if let Err(error) = result {
+        if let Some(ids) = prior_ids {
+            history[dctx.turn_start].read_notes = ids;
+        }
+        history.truncate(before);
+        if let Some(last) = history.last_mut() {
+            last.content.truncate(tail);
+        }
+        return Err(error);
     }
-    push_user_blocks(history, news.into_iter().map(ContentBlock::text).collect());
     if count > 0 {
         deps.telemetry
             .emit(event(deps, cfg, "turn_steered", Level::Info).attr("count", count));
     }
-    true
+    Ok(())
 }
 
 struct DriveContext<'a, 'b, 'c> {
@@ -5706,15 +5769,11 @@ fn drive(
         }
         breaker.begin_step();
         let steps_left = cfg.step_budget.is_none_or(|b| breaker.steps() < b);
-        if deliver_steering(deps, cfg, history, dctx.observer) {
-            commit_step(
-                history,
-                dctx.observer,
-                dctx.commit_history,
-                dctx.ownership_fence,
-            )?;
-        }
+        deliver_steering(deps, cfg, history, dctx)?;
         let mut req_messages = history.clone();
+        for message in &mut req_messages {
+            message.read_notes.clear();
+        }
         // A provider needs all of the running turn's thinking to go on with it. An earlier turn's
         // may be signed for another route, which refuses the request.
         for m in &mut req_messages[..dctx.turn_start] {
@@ -5754,6 +5813,7 @@ fn drive(
         };
         let stream = match sent {
             Ok(stream) => stream,
+            Err(err @ ModelError::Refused(_)) => return Err(err.into()),
             Err(err) => {
                 if let Some(fence) = dctx.ownership_fence
                     && fence.is_lost()
@@ -5803,6 +5863,7 @@ fn drive(
         };
         let mut response = match response_res {
             Ok(resp) => resp,
+            Err(err @ ModelError::Refused(_)) => return Err(err.into()),
             Err(err) => {
                 if let Some(fence) = dctx.ownership_fence
                     && fence.is_lost()
@@ -5856,7 +5917,7 @@ fn drive(
             })
             .collect();
         if calls.is_empty() {
-            // Nothing said, and nothing written to the chat earlier: a refusal looks like this too.
+            // Explicit refusals have already ended the turn in the stream collector.
             let blank =
                 text.trim().is_empty() && stop != StopReason::MaxTokens && !continuing && !wrote;
             let answers_a_chat = can_rest && cfg.chat.is_some();
@@ -6593,6 +6654,7 @@ fn process_calls(
             results.clone(),
         );
         cp.assistant_message = assistant_message.cloned();
+        cp.read_notes = deps.cancel.steer_notes().read;
         cp.assistant_message_id = assistant_message_id
             .map(str::to_string)
             .or_else(|| assistant_message.and_then(|m| m.id.clone()));

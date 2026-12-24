@@ -399,6 +399,9 @@ pub struct ApprovalCheckpoint {
     pub call_index: usize,
     /// Tool results already produced for earlier calls in the same assistant message.
     pub completed: Vec<ContentBlock>,
+    /// Durable note IDs consumed before suspension. The words stay in the history.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub read_notes: Vec<String>,
     /// Durable lifecycle stage across crash-restart boundaries.
     #[serde(default, skip_serializing_if = "ApprovalStage::is_pending")]
     pub stage: ApprovalStage,
@@ -460,6 +463,7 @@ impl ApprovalCheckpoint {
             min_approver_trust: Trust::Friend,
             call_index,
             completed,
+            read_notes: Vec::new(),
             stage: ApprovalStage::Pending,
             assistant_message: None,
             assistant_message_id: None,
@@ -622,6 +626,20 @@ pub trait ApprovalStore: Send + Sync {
             self.record_disposition(id, disposition)?;
         }
         Ok(removed)
+    }
+
+    /// A durable store must keep the model's terminal decision alongside the tool's
+    /// disposition. In-memory stores have no restart to recover.
+    fn retire_refused_if_generation(
+        &self,
+        id: &str,
+        expected_generation: u64,
+        disposition: ApprovalDisposition,
+        _reason: &str,
+        _notes: &crate::SteerNotes,
+        _now_ms: u64,
+    ) -> Result<bool, ApprovalError> {
+        self.retire_if_generation_with_disposition(id, expected_generation, disposition)
     }
 
     /// Atomically deletes every listed checkpoint iff EVERY checkpoint's stored generation

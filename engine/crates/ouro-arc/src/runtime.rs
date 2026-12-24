@@ -7,6 +7,15 @@ use ouro_core::policy::{
     ApprovalCheckpoint, ApprovalDisposition, ApprovalError, ApprovalStore, StoredApproval,
 };
 use rusqlite::{OptionalExtension, TransactionBehavior, params};
+use std::sync::Arc;
+
+/// Only the handle for this direct resume has this binding. Sense approvals instead
+/// have a separate inbound decision, settled with its original by the sense host.
+pub(crate) struct DirectApproval {
+    checkpoint: String,
+    key: String,
+    notice: Option<crate::ScheduledTask>,
+}
 
 /// Key prefix in `side_effect_payloads` for authoritative shared approval dispositions keyed by
 /// `checkpoint_id` (machine-local runtime state, never exported into git).
@@ -254,6 +263,24 @@ impl ApprovalStore for ArcStore {
             .map_err(store_err)
     }
 
+    fn retire_refused_if_generation(
+        &self,
+        id: &str,
+        expected_generation: u64,
+        disposition: ApprovalDisposition,
+        reason: &str,
+        notes: &ouro_core::SteerNotes,
+        now_ms: u64,
+    ) -> std::result::Result<bool, ApprovalError> {
+        self.retire_approval_result(
+            id,
+            expected_generation,
+            disposition,
+            Some((reason, notes, now_ms)),
+        )
+        .map_err(store_err)
+    }
+
     fn retire_many_with_dispositions(
         &self,
         entries: &[(&str, u64, ApprovalDisposition)],
@@ -295,6 +322,14 @@ impl ArcStore {
             return Ok(None);
         };
         Ok(Some(serde_json::from_value(val)?))
+    }
+
+    /// A refusal after the tool ran is independent of the tool's write-once disposition.
+    pub fn retired_refusal(&self, id: &str) -> Result<Option<String>> {
+        self.side_effect_payload(&format!("approval_refusal:{id}"))?
+            .map(serde_json::from_value)
+            .transpose()
+            .map_err(ArcError::from)
     }
 
     /// Reads both the stored [`ApprovalCheckpoint`] and the authoritative shared
@@ -823,6 +858,21 @@ impl ArcStore {
         })
     }
 
+    pub fn for_direct_approval(
+        &self,
+        checkpoint: &str,
+        key: &str,
+        notice: Option<crate::ScheduledTask>,
+    ) -> Self {
+        let mut handle = self.clone();
+        handle.direct_approval = Some(Arc::new(DirectApproval {
+            checkpoint: checkpoint.into(),
+            key: key.into(),
+            notice,
+        }));
+        handle
+    }
+
     /// Atomically deletes `id` iff its stored generation equals `expected_generation`, and
     /// persists `disposition` in the same `IMMEDIATE` transaction iff the deletion won.
     pub fn retire_approval_if_generation_with_disposition(
@@ -830,6 +880,16 @@ impl ArcStore {
         id: &str,
         expected_generation: u64,
         disposition: ApprovalDisposition,
+    ) -> Result<bool> {
+        self.retire_approval_result(id, expected_generation, disposition, None)
+    }
+
+    fn retire_approval_result(
+        &self,
+        id: &str,
+        expected_generation: u64,
+        disposition: ApprovalDisposition,
+        refusal: Option<(&str, &ouro_core::SteerNotes, u64)>,
     ) -> Result<bool> {
         let key = approval_disposition_key(id);
         let body = serde_json::to_string(&serde_json::json!({ "disposition": disposition }))?;
@@ -845,6 +905,30 @@ impl ArcStore {
                      ON CONFLICT(idempotency_key) DO NOTHING",
                     params![key, body],
                 )?;
+                if let Some((reason, notes, now)) = refusal {
+                    let code = ouro_core::ModelError::refusal_category(reason).unwrap_or("refusal");
+                    if let Some(direct) = self.direct_approval.as_ref().filter(|d| d.checkpoint == id) {
+                        let mut notice = direct.notice.clone();
+                        if let Some(task) = &mut notice {
+                            task.next_run_ms = Some(now);
+                            task.created_at_ms = Some(now);
+                            task.schedule = crate::format_iso8601_utc(now);
+                            if !notes.unread.is_empty() {
+                                task.prompt.push_str(&format!(" Unread guidance: {}.", notes.unread.len()));
+                            }
+                        }
+                        // No reader can see a retired checkpoint and an unmarked history.
+                        Self::refuse_in(tx, &direct.key, code, notice.as_ref(), &[], notes, now)?;
+                    } else {
+                        // A restarted sense host has a new mailbox. Keep just the IDs
+                        // and their disposition here, before its recovery can run.
+                        Self::record_refused_notes(tx, notes, now)?;
+                    }
+                    tx.conn().execute(
+                        "INSERT INTO side_effect_payloads (idempotency_key, payload) VALUES (?1, ?2)",
+                        params![format!("approval_refusal:{id}"), serde_json::to_string(code)?],
+                    )?;
+                }
                 Ok(true)
             } else {
                 Ok(false)

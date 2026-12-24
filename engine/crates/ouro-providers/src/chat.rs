@@ -491,6 +491,9 @@ impl Decoder for ChatDecoder {
         }
         let v = parse_json(&ev.data)?;
         if let Some(err) = v.get("error").filter(|e| !e.is_null()) {
+            if let Some(error) = crate::wire::policy_error(err) {
+                return Err(error);
+            }
             let kind = err["type"]
                 .as_str()
                 .or_else(|| err["code"].as_str())
@@ -511,6 +514,18 @@ impl Decoder for ChatDecoder {
             return Ok(out);
         };
         let delta = &choice["delta"];
+        if let Some(error) = choice["finish_reason"]
+            .as_str()
+            .and_then(|r| crate::wire::refusal(r, choice))
+        {
+            return Err(error);
+        }
+        if [&delta["refusal"], &choice["message"]["refusal"]]
+            .iter()
+            .any(|v| v.as_str().is_some_and(|s| !s.trim().is_empty()))
+        {
+            return Err(ModelError::Refused("refusal".into()));
+        }
         if let Some(t) = delta["content"].as_str().filter(|t| !t.is_empty()) {
             out.push(ModelEvent::TextDelta(t.to_string()));
         }

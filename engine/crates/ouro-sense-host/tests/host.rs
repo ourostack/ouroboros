@@ -177,6 +177,47 @@ fn a_call_from_a_stranger_is_hung_up() {
 }
 
 #[test]
+fn a_peer_refusal_receipt_cannot_start_a_reply_loop() {
+    let mut records = friends();
+    records.iter_mut().find(|f| f.id == "butler").unwrap().name = "Équipe Test".into();
+    let rig = rig_with_friends(
+        FnRunner::new(|_, _| TurnReply::Refused {
+            reason: "safety".into(),
+            already_sent: false,
+        }),
+        |c| {
+            c.senses.push(SenseBinding::new(
+                "a2a",
+                "tok-a2a",
+                vec![TransportBinding {
+                    transport: "a2a".into(),
+                    trust_ceiling: Trust::Family,
+                }],
+                true,
+            ))
+        },
+        records,
+    );
+    let (client, rec) = connect(&rig.host, "a2a", "tok-a2a", text_caps());
+    assert!(client.wait_connected(T));
+    let peer = "did:key:butler";
+    for (id, text) in [
+        ("a1", "hello"),
+        ("a2", ouro_sense_host::runner::REFUSAL_REPLY),
+    ] {
+        let mut msg = inbound("a2a", peer, peer, id, text);
+        msg.transport_meta = json!({"peer":true});
+        client.send_inbound(&msg).unwrap();
+        assert!(rig.host.wait_idle(T));
+    }
+    assert_eq!(rec.texts(), [ouro_sense_host::runner::REFUSAL_REPLY]);
+    let notices = rig.store.list_scheduled_tasks().unwrap();
+    assert_eq!(notices.len(), 1);
+    assert!(notices[0].prompt.contains("butler") && !notices[0].prompt.contains(peer));
+    client.shutdown();
+}
+
+#[test]
 fn an_a2a_sender_passes_friend_only_as_a_peer_the_sense_vouches_for() {
     let rig = rig_with(
         FnRunner::new(|req, _| TurnReply::Text(format!("{:?}", req.sender.effective))),
@@ -511,6 +552,43 @@ fn composed_ui_degrades_to_numbered_text_and_back_to_a_card() {
     client.send_inbound(&good).unwrap();
     wait_for("denied", || rec.texts().len() == 4);
     assert_eq!(rec.texts()[3], "approved=false");
+    client.shutdown();
+}
+
+#[test]
+fn a_refusal_after_approval_names_the_original_sender_even_across_restart() {
+    let runner = || {
+        let mut r = approval_runner();
+        Arc::get_mut(&mut r).unwrap().resume = Box::new(|_| TurnReply::Refused {
+            reason: "safety".into(),
+            already_sent: false,
+        });
+        r
+    };
+    let rig = rig_with(runner(), |_| {});
+    let (client, rec) = connected(&rig, text_caps());
+    client
+        .send_inbound(&inbound("chat-dm", "c1", "bob-ext", "question", "hello"))
+        .unwrap();
+    wait_for("card", || rec.texts().len() == 1);
+    assert!(rig.host.wait_idle(T));
+    let key = "chat:chat-dm:question";
+    let seq = rig.store.inbound_sequence(key).unwrap();
+    client.shutdown();
+    let rig = reopen(rig, runner());
+    let (client, _) = connected(&rig, text_caps());
+    client.send_inbound(&dm("approval", "1")).unwrap();
+    assert!(rig.host.wait_idle(T));
+    let tasks = rig.store.list_scheduled_tasks().unwrap();
+    assert_eq!(tasks.len(), 1);
+    assert!(
+        tasks[0].prompt.contains("bob") && tasks[0].prompt.contains(&format!("journal #{seq}"))
+    );
+    assert!(!tasks[0].prompt.contains("alice"));
+    assert_eq!(tasks[0].trust.as_deref(), Some("friend"));
+    assert!(rig.store.turn_refused(key).unwrap());
+    assert!(rig.store.turn_refused("chat:chat-dm:approval").unwrap());
+    assert!(rig.store.owed_inbound(0).unwrap().is_empty());
     client.shutdown();
 }
 

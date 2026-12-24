@@ -7,8 +7,8 @@ use crate::sse::SseEvent;
 use crate::transport::{HttpRequest, HttpTransport};
 use crate::wire::{
     DecodedStream, Decoder, ThinkingShape, anthropic_effort, anthropic_effort_levels,
-    anthropic_effort_needs_beta, anthropic_thinking_shape, effort_for, join_url, map_http_error,
-    map_stream_error, map_transport_error, parse_json,
+    anthropic_effort_needs_beta, anthropic_thinking_shape, effort_for, join_url, map_stream_error,
+    parse_json, send_checked,
 };
 use ouro_core::exec::{
     CancelToken, Clock, Effort, ModelError, ModelEvent, ModelExecutor, ModelRequest, ModelStream,
@@ -23,7 +23,6 @@ use std::sync::Arc;
 /// Provider label stamped on thinking blocks; only these are replayed to Anthropic.
 pub const THINKING_PROVIDER: &str = "anthropic";
 const MAX_BREAKPOINTS: usize = 4;
-const ERROR_BODY_LIMIT: u64 = 64 * 1024;
 /// The smallest `thinking.budget_tokens` the Messages API accepts.
 const MIN_THINKING_BUDGET: u32 = 1024;
 /// The beta Opus 4.5 needs before it accepts `output_config.effort` (GA from 4.6 on).
@@ -143,15 +142,7 @@ fn attempt(
         add_beta(&mut h, EFFORT_BETA);
     }
     h.push(("accept".into(), "text/event-stream".into()));
-    let resp = transport
-        .send(HttpRequest::post_json(url, h, &body))
-        .map_err(map_transport_error)?;
-    if !(200..300).contains(&resp.status) {
-        let status = resp.status;
-        let resp_headers = resp.headers.clone();
-        let text = resp.read_body_capped(ERROR_BODY_LIMIT);
-        return Err(map_http_error(status, &resp_headers, &text));
-    }
+    let resp = send_checked(transport, HttpRequest::post_json(url, h, &body))?;
     Ok(DecodedStream::boxed(
         resp.body,
         AnthropicDecoder::default(),
@@ -517,18 +508,17 @@ impl AnthropicDecoder {
     /// Ends the message: releases what was held, in order (the tool calls that are safe to run
     /// and the output that followed them), then usage and the stop reason. A `max_tokens` stop
     /// drops the call that was cut (the last block) and any call whose arguments do not parse;
-    /// a refusal drops every call. Otherwise a tool block left open, or arguments that are not
+    /// a refusal ends the stream before this point. Otherwise a tool block left open, or arguments that are not
     /// JSON, fail the response instead of running a partial call.
     fn finish_events(&mut self) -> Result<Vec<ModelEvent>, ModelError> {
         self.done = true;
         let stop = self.stop.take().unwrap_or(StopReason::EndTurn);
         let truncated = stop == StopReason::MaxTokens;
-        let refused = matches!(&stop, StopReason::Other(r) if r == "refusal");
         let open_tool = self
             .blocks
             .values()
             .any(|b| matches!(b, Partial::Tool { .. }));
-        if open_tool && !truncated && !refused {
+        if open_tool && !truncated {
             return Err(ModelError::Unavailable(
                 "stream ended inside a tool call".into(),
             ));
@@ -542,7 +532,7 @@ impl AnthropicDecoder {
                 }
                 Held::Tool(tool) => tool,
             };
-            if refused || (truncated && Some(tool.index) == self.last_index) {
+            if truncated && Some(tool.index) == self.last_index {
                 continue;
             }
             match tool.input {
@@ -693,12 +683,18 @@ impl Decoder for AnthropicDecoder {
             },
             "message_delta" => {
                 if let Some(r) = v["delta"]["stop_reason"].as_str() {
+                    if let Some(error) = crate::wire::refusal(r, &v["delta"]) {
+                        return Err(error);
+                    }
                     self.stop = Some(map_stop(r));
                 }
                 merge_usage(&mut self.usage, &v["usage"]);
             }
             "message_stop" => out.extend(self.finish_events()?),
             "error" => {
+                if let Some(error) = crate::wire::policy_error(&v["error"]) {
+                    return Err(error);
+                }
                 return Err(map_stream_error(
                     v["error"]["type"].as_str().unwrap_or("error"),
                     v["error"]["message"].as_str().unwrap_or_default(),

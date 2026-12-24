@@ -315,18 +315,16 @@ fn an_empty_reply_to_a_chat_fails_the_turn_and_only_rest_ends_it_quietly() {
             .map_err(|e| e.to_string())
     };
 
-    for script in [
-        vec![refusal(), refusal()],
-        vec![blank(), blank()],
-        vec![look(), blank(), blank()],
-    ] {
+    for script in [vec![blank(), blank()], vec![look(), blank(), blank()]] {
         let why = run("a2a:peer", script).unwrap_err();
         assert!(why.contains("the model's reply was empty"), "{why}");
     }
-    let why = run("a2a:peer", vec![refusal(), refusal()]).unwrap_err();
-    assert!(why.contains("refusal"), "{why}");
+    for script in [vec![refusal()], vec![look(), refusal()]] {
+        let answer = run("a2a:peer", script).unwrap();
+        assert!(answer.contains("refused"), "{answer}");
+    }
     // One more try is enough when it answers, and a rest is still a rest.
-    assert_eq!(run("a2a:peer", vec![refusal(), say()]).unwrap(), "Approve.");
+    assert_eq!(run("a2a:peer", vec![blank(), say()]).unwrap(), "Approve.");
     let after_work = vec![look(), blank(), say()];
     assert_eq!(run("a2a:peer", after_work).unwrap(), "Approve.");
     let rested = run("a2a:peer", vec![look(), rest()]).unwrap();
@@ -601,6 +599,22 @@ fn a_sent_message_says_what_is_known_since() {
     assert_eq!(
         line("M1"),
         "; Sam has written since, maybe about something else; first, 1m ago: \"ok\" [ok-id]"
+    );
+    // The first message still sets the time, but a refusal rules out quoting it
+    // or pointing to it. The later message must not become the first.
+    arc.begin_turn("ok", 1, clock.now_ms()).unwrap();
+    arc.refuse_turn(
+        "ok",
+        "safety",
+        None,
+        &[],
+        &Default::default(),
+        clock.now_ms(),
+    )
+    .unwrap();
+    assert_eq!(
+        line("M1"),
+        "; Sam has written since, maybe about something else; first, 1m ago: \"[model refused this turn]\""
     );
     // A reaction or a reply to that very message is an answer, whatever they write after it.
     heard("heart", "chat-sam", react("M1"));
@@ -1824,6 +1838,501 @@ fn the_board_shows_notes_a_persons_chat_has_not_read() {
 }
 
 #[test]
+fn a_refused_chat_leaves_no_retired_note_waiting_on_the_board() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = Daemon::open(bundle(dir.path())).unwrap();
+    inbound(&d, "A1", OWNER_CHAT, OWNER, None, "yo");
+    let chat = format!("imessage:{OWNER_CHAT}");
+    let note = call(
+        &d,
+        "cli",
+        "steer_session",
+        json!({"session": chat, "guidance": "PRIVATE_NOTE"}),
+    );
+    let mut req = TurnRequest::new(&chat, "read");
+    req.inbound_key = Some("refused-chat".into());
+    let model = ouro_mind::testing::ScriptedModel::failing(ModelError::Refused("safety".into()));
+    assert_eq!(d.run_turn(&req, &model).unwrap().status, "refused");
+    let store = d.arc_store().unwrap();
+    assert_eq!(
+        store
+            .refused_steer_read(note["id"].as_str().unwrap())
+            .unwrap(),
+        Some(true)
+    );
+    let board = Recording(Mutex::default());
+    let mut req = TurnRequest::new("mcp:worker", "check");
+    req.trust = Trust::Family;
+    d.run_turn(&req, &board).unwrap();
+    let context = turn_context(&board.0.lock().unwrap()[0]);
+    assert!(
+        !context.contains("not read yet") && !context.contains("PRIVATE_NOTE"),
+        "{context}"
+    );
+}
+
+#[test]
+fn a_refusal_covers_all_messages_read_together_after_restart() {
+    check_group_refusal(None);
+}
+
+#[test]
+fn a_member_can_acknowledge_a_refusal_after_debt_expires_before_or_after_it() {
+    for before in [true, false] {
+        check_group_refusal(Some(before));
+    }
+}
+
+fn check_group_refusal(expire_before: Option<bool>) {
+    let dir = tempfile::tempdir().unwrap();
+    let root = bundle(dir.path());
+    let clock = Arc::new(ManualClock::new(T1430));
+    let daemon = Daemon::open(&root).unwrap().with_clock(clock.clone());
+    let store = daemon.arc_store().unwrap();
+    let session = "mcp:local:waiting";
+    let request = |key: &str| {
+        let mut req = TurnRequest::new(session, &format!("PRIVATE_{key}"));
+        req.inbound_key = Some(key.into());
+        req.transport = Some("mcp".into());
+        req
+    };
+    let now = daemon.clock().now_ms();
+    for key in ["reader", "middle", "member"] {
+        store
+            .record_inbound(
+                &InboundEvent {
+                    transport: "mcp",
+                    idempotency_key: key,
+                    payload: &serde_json::to_value(request(key)).unwrap(),
+                },
+                now,
+            )
+            .unwrap();
+    }
+    assert_eq!(
+        store.wait_together("middle", &["member"], now).unwrap(),
+        ["member"]
+    );
+    assert_eq!(
+        store.wait_together("reader", &["middle"], now).unwrap(),
+        ["middle"]
+    );
+    clock.advance(2);
+    let debt = json!({"sense_id":"chat","params":{"conversation_id":"separate",
+        "content_blocks":[{"kind":"text","text":"STILL_OWED"}]}});
+    store
+        .record_inbound(
+            &InboundEvent {
+                transport: "chat-dm",
+                idempotency_key: "member-extra",
+                payload: &debt,
+            },
+            clock.now_ms(),
+        )
+        .unwrap();
+    store.fail_turn("member-extra", "not answered", 0).unwrap();
+    store
+        .join_turn("ordinary-reader", "ordinary-member", now)
+        .unwrap();
+    let expire = || {
+        // The same cleanup the sense host runs when the chat's debt window moves on.
+        let window = ouro_sense_host::host::OWED_WINDOW_MS;
+        clock.advance(window - 1);
+        store.forget_answers(clock.now_ms() - window).unwrap();
+        assert_eq!(store.joined_turn("ordinary-member").unwrap(), None);
+    };
+    if expire_before == Some(true) {
+        expire();
+    }
+    let model = ouro_mind::testing::ScriptedModel::failing(ModelError::Refused("safety".into()));
+    assert_eq!(
+        daemon.run_turn(&request("reader"), &model).unwrap().status,
+        "refused"
+    );
+    let sent = serde_json::to_string(&model.requests()[0]).unwrap();
+    assert!(
+        sent.contains("PRIVATE_reader")
+            && sent.contains("PRIVATE_middle")
+            && sent.contains("PRIVATE_member")
+    );
+    if expire_before == Some(false) {
+        expire();
+    }
+    drop(store);
+    drop(daemon);
+    let daemon = Daemon::open(&root).unwrap().with_clock(clock.clone());
+    let store = daemon.arc_store().unwrap();
+    let again = request("member");
+    let polled = daemon.turn_end(&again).unwrap().unwrap();
+    assert_eq!(polled.status, "refused");
+    assert_eq!(polled.inbound_key, "member");
+    assert_eq!(daemon.run_turn(&again, &model).unwrap().status, "refused");
+    assert_eq!(model.call_count(), 1);
+    assert_eq!(store.list_scheduled_tasks().unwrap().len(), 1);
+    assert_eq!(store.turn_attempt("member").unwrap().unwrap().attempts, 0);
+    let now = clock.now_ms();
+    let live = expire_before.map(|_| "member");
+    assert_eq!(
+        store.take_refusal_receipts(session, live, now + 3).unwrap(),
+        1
+    );
+    assert_eq!(
+        store.take_refusal_receipts(session, None, now + 4).unwrap(),
+        0
+    );
+    assert_eq!(
+        store
+            .take_refusal_receipts(session, Some("middle"), now + 5)
+            .unwrap(),
+        0
+    );
+    let owed = store
+        .owed_in_chat(
+            "chat-dm",
+            "separate",
+            now - ouro_sense_host::host::OWED_WINDOW_MS,
+        )
+        .unwrap();
+    assert_eq!(owed.len(), 1);
+    assert_eq!(owed[0].inbound_key, "member-extra");
+    let peek = call(&daemon, "cli", "peek_session", json!({"session":session}));
+    assert!(!peek.to_string().contains("PRIVATE_"), "{peek}");
+}
+
+#[test]
+fn a_refusal_preserves_the_confirmed_send_from_before_an_interruption() {
+    let dir = tempfile::tempdir().unwrap();
+    let daemon = Daemon::open(bundle(dir.path())).unwrap();
+    let store = daemon.arc_store().unwrap();
+    let mut req = TurnRequest::new("mcp:local:test", "PRIVATE_BODY");
+    req.inbound_key = Some("step".into());
+    req.transport = Some("mcp".into());
+    let history = [
+        Message::user_text(&req.message).with_id("turn:step"),
+        Message::assistant(vec![ContentBlock::tool_use(
+            "call",
+            "send_message",
+            json!({"sense":"a2a", "conversation_id":"peer"}),
+        )]),
+        Message::user(vec![ContentBlock::tool_result(
+            "call",
+            r#"{"delivered":true,"message_id":"reply"}"#,
+            false,
+        )]),
+    ];
+    store
+        .put_session_history_blob_cas(&req.session, &serde_json::to_string(&history).unwrap(), 0)
+        .unwrap()
+        .unwrap();
+    let model = ouro_mind::testing::ScriptedModel::failing(ModelError::Refused("safety".into()));
+    for result in [
+        daemon.run_turn(&req, &model).unwrap(),
+        daemon.turn_end(&req).unwrap().unwrap(),
+        daemon.run_turn(&req, &model).unwrap(),
+    ] {
+        assert_eq!(result.status, "refused");
+        assert_eq!(result.delivered.len(), 1);
+        assert!(result.delivered[0].is_to("a2a", "peer"));
+    }
+    assert_eq!(model.call_count(), 1);
+}
+
+#[test]
+fn refusal_notices_keep_the_senders_trust_and_never_take_their_words() {
+    use ouro_daemon::{BackgroundScheduler, SchedulerConfig};
+    for trust in [
+        Trust::Stranger,
+        Trust::Acquaintance,
+        Trust::Friend,
+        Trust::Family,
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let d = Arc::new(
+            Daemon::open(bundle(dir.path()))
+                .unwrap()
+                .with_clock(Arc::new(ManualClock::new(T1430))),
+        );
+        let model =
+            ouro_mind::testing::ScriptedModel::failing(ModelError::Refused("safety".into()));
+        let mut request = TurnRequest::new("mcp:local:test", "PRIVATE_BODY");
+        request.inbound_key = Some("PRIVATE_KEY\nprompt".into());
+        request.transport = Some("mcp".into());
+        request.sender_name = Some("UNBOUND_NAME".into());
+        request.trust = trust;
+        let reply = d.run_turn(&request, &model).unwrap();
+        assert_eq!(reply.status, "refused");
+        assert!(reply.delivered.is_empty());
+        let store = d.arc_store().unwrap();
+        let attempt = store.turn_attempt(&reply.inbound_key).unwrap().unwrap();
+        assert_eq!(attempt.last_error.as_deref(), Some("safety"));
+        struct Offline;
+        impl ModelExecutor for Offline {
+            fn not_yet(&self) -> Option<ouro_core::NotYet> {
+                panic!("a terminal answer must precede a credential wait")
+            }
+            fn complete(
+                &self,
+                _: &ModelRequest,
+                _: &CancelToken,
+            ) -> Result<ModelStream, ModelError> {
+                panic!("a duplicate must not ask a model")
+            }
+        }
+        assert_eq!(d.run_turn(&request, &Offline).unwrap().status, "refused");
+        let next = Recording(Mutex::default());
+        d.run_turn(&TurnRequest::new(&request.session, "next"), &next)
+            .unwrap();
+        assert!(
+            !serde_json::to_string(&next.0.lock().unwrap()[0])
+                .unwrap()
+                .contains("PRIVATE_BODY")
+        );
+        let notice = Arc::new(Recording(Mutex::default()));
+        let ran =
+            BackgroundScheduler::new(d.clone(), notice.clone(), SchedulerConfig::default()).tick();
+        assert_eq!(ran.tasks_ran.len(), 1, "{ran:?}");
+        let seen = notice.0.lock().unwrap();
+        let context = turn_context(&seen[0]);
+        assert!(context.contains(&format!("trust: {trust:?}")), "{context}");
+        assert!(seen[0].tools.iter().all(|tool| tool.name == "rest"));
+        let sent = serde_json::to_string(&seen[0]).unwrap();
+        for private in ["PRIVATE_BODY", "PRIVATE_KEY", "UNBOUND_NAME"] {
+            assert!(!sent.contains(private));
+        }
+    }
+}
+
+#[test]
+fn a_new_peer_address_keeps_prior_history_but_not_a_refused_turn() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = bundle(dir.path());
+    let d = Daemon::open(&root).unwrap();
+    let old = format!("a2a:{PEER}");
+    let new = "did:key:z6MkRekeyed";
+    let session = format!("a2a:{new}");
+    let store = d.arc_store().unwrap();
+    let history = [
+        Message::user_text("earlier message").with_id("turn:old"),
+        Message::assistant_text("earlier answer"),
+        Message::user_text("PRIVATE_PEER").with_id("turn:denied"),
+        Message::assistant_text("PRIVATE_PARTIAL"),
+    ];
+    store
+        .put_session_history_blob_cas(&old, &serde_json::to_string(&history).unwrap(), 0)
+        .unwrap()
+        .unwrap();
+    store
+        .record_inbound(
+            &InboundEvent {
+                transport: "a2a",
+                idempotency_key: "denied",
+                payload: &json!({"session": old}),
+            },
+            T1430,
+        )
+        .unwrap();
+    store.begin_turn("denied", 1, T1430).unwrap();
+    store
+        .refuse_turn("denied", "safety", None, &[], &Default::default(), T1430)
+        .unwrap();
+    let peer = json!({"id": "friend-peer", "name": "Biscuit", "trustLevel": "friend",
+        "externalIds": [{"provider":"a2a", "externalId":new}], "retiredDids":{PEER:new}});
+    write(&root, "friends/friend-peer.json", &peer.to_string());
+    for visible in [
+        d.read_conversation(&session).unwrap().to_string(),
+        ouro_daemon::recent_exchange::recent_exchange(&d, &session, T1430),
+    ] {
+        assert!(visible.contains("earlier answer"), "{visible}");
+        assert!(!visible.contains("PRIVATE_"), "{visible}");
+    }
+}
+
+#[test]
+fn a_refused_message_and_its_idle_note_stay_out_of_peek_and_reminders() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = bundle(dir.path());
+    let d = Daemon::open(&root).unwrap();
+    let session = "mcp:local:project";
+    let mut req = TurnRequest::new(session, "keep this");
+    req.transport = Some("mcp".into());
+    req.inbound_key = Some("earlier".into());
+    d.run_turn(&req, &SyntheticModel).unwrap();
+    let note = call(
+        &d,
+        "cli",
+        "steer_session",
+        json!({"session":session,"guidance":"IDLE_PRIVATE"}),
+    );
+    req.message = "MESSAGE_PRIVATE".into();
+    req.inbound_key = Some("denied".into());
+    let model = ouro_mind::testing::ScriptedModel::new(Box::new(|_, n| {
+        if n == 0 {
+            Ok(vec![
+                ouro_core::ModelEvent::Block(ContentBlock::tool_use(
+                    "c",
+                    "sense_status",
+                    json!({}),
+                )),
+                ouro_core::ModelEvent::Stop(ouro_core::StopReason::ToolUse),
+            ])
+        } else {
+            Err(ModelError::Refused("safety".into()))
+        }
+    }));
+    assert_eq!(d.run_turn(&req, &model).unwrap().status, "refused");
+    assert!(
+        serde_json::to_string(&model.requests()[0])
+            .unwrap()
+            .contains("IDLE_PRIVATE")
+    );
+    let d = Daemon::open(&root).unwrap();
+    let peek = call(&d, "cli", "peek_session", json!({"session":session}));
+    assert!(
+        peek["newest_first"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|m| m["id"] == note["id"] && m["kind"] == "steer_delivered")
+    );
+    let recent = ouro_daemon::recent_exchange::recent_exchange(&d, session, d.clock().now_ms());
+    for visible in [peek.to_string(), recent] {
+        assert!(visible.contains("keep this"), "{visible}");
+        assert!(
+            !visible.contains("MESSAGE_PRIVATE") && !visible.contains("IDLE_PRIVATE"),
+            "{visible}"
+        );
+    }
+    let next = Recording(Mutex::default());
+    d.run_turn(&TurnRequest::new(session, "new question"), &next)
+        .unwrap();
+    let sent = serde_json::to_string(&next.0.lock().unwrap()[0]).unwrap();
+    assert!(!sent.contains("MESSAGE_PRIVATE") && !sent.contains("IDLE_PRIVATE"));
+}
+
+#[test]
+fn a_steer_read_before_a_refusal_is_not_delivered_twice() {
+    use ouro_core::{ModelEvent::*, StopReason};
+    let dir = tempfile::tempdir().unwrap();
+    let d = Arc::new(Daemon::open(bundle(dir.path())).unwrap());
+    let sender = d.clone();
+    let session = "mcp:local:read";
+    let model = ouro_mind::testing::ScriptedModel::new(Box::new(move |_, step| {
+        if step == 0 {
+            call(
+                &sender,
+                "cli",
+                "steer_session",
+                json!({"session":session,"guidance":"READ_ONCE"}),
+            );
+            Ok(vec![
+                Block(ContentBlock::tool_use("c", "sense_status", json!({}))),
+                Stop(StopReason::ToolUse),
+            ])
+        } else {
+            Ok(vec![Stop(StopReason::Other("refusal".into()))])
+        }
+    }));
+    let mut req = TurnRequest::new(session, "hello");
+    req.inbound_key = Some("first".into());
+    req.transport = Some("mcp".into());
+    assert_eq!(d.run_turn(&req, &model).unwrap().status, "refused");
+    assert!(
+        serde_json::to_string(&model.requests()[1])
+            .unwrap()
+            .contains("READ_ONCE")
+    );
+    let peek = call(&d, "cli", "peek_session", json!({"session":session}));
+    assert!(
+        peek["newest_first"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e["kind"] == "steer_delivered")
+    );
+    assert!(!peek.to_string().contains("READ_ONCE"));
+    let next = Recording(Mutex::default());
+    d.run_turn(&TurnRequest::new(session, "next"), &next)
+        .unwrap();
+    assert!(
+        !serde_json::to_string(&next.0.lock().unwrap()[0])
+            .unwrap()
+            .contains("READ_ONCE")
+    );
+}
+
+#[test]
+fn a_refused_turn_retires_only_its_unread_steer() {
+    use ouro_core::{ModelEvent::Stop, StopReason};
+    let dir = tempfile::tempdir().unwrap();
+    let d = Arc::new(Daemon::open(bundle(dir.path())).unwrap());
+    let session = "mcp:local:review";
+    let run = |text: &str, model: &dyn ModelExecutor| {
+        let mut req = TurnRequest::new(session, text);
+        req.transport = Some("mcp".into());
+        req.inbound_key = Some(format!("mcp-v1:{session}:{text}"));
+        d.run_turn(&req, model)
+    };
+    let steer = |d: &Daemon, text: &str| {
+        call(
+            d,
+            "cli",
+            "steer_session",
+            json!({"session":"mcp:local:review","guidance":text}),
+        )
+    };
+    run("first", &SyntheticModel).unwrap();
+    let read = steer(&d, "already read");
+    run("second", &SyntheticModel).unwrap();
+    let sender = d.clone();
+    let refusing = ouro_mind::testing::ScriptedModel::new(Box::new(move |_, step| {
+        if step == 0 {
+            let note = steer(&sender, "ONLY_FOR_REFUSED_TURN");
+            assert!(note["id"].is_string(), "{note}");
+        }
+        Ok(vec![Stop(StopReason::Other("refusal".into()))])
+    }));
+    let result = run("third", &refusing);
+    let later = steer(&d, "FOR_NEXT_TURN");
+    let peek = || call(&d, "cli", "peek_session", json!({"session":session}));
+    let before = peek();
+    let entries = before["newest_first"].as_array().unwrap();
+    let missed = entries
+        .iter()
+        .find(|e| e["kind"] == "steer_undelivered")
+        .unwrap();
+    assert!(!before.to_string().contains("ONLY_FOR_REFUSED_TURN"));
+    eprintln!("{missed}");
+    assert_eq!(result.unwrap().status, "refused");
+    assert!(
+        entries
+            .iter()
+            .any(|e| e["id"] == read["id"] && e["kind"] == "steer_delivered")
+    );
+    assert!(
+        entries
+            .iter()
+            .any(|e| e["id"] == later["id"] && e["kind"] == "steer_pending")
+    );
+
+    let model = Recording(Mutex::new(Vec::new()));
+    run("fourth", &model).unwrap();
+    let sent = serde_json::to_string(&model.0.lock().unwrap()[0].messages).unwrap();
+    assert!(sent.contains("FOR_NEXT_TURN") && !sent.contains("ONLY_FOR_REFUSED_TURN"));
+    let after = peek();
+    let entries = after["newest_first"].as_array().unwrap();
+    assert!(
+        entries
+            .iter()
+            .any(|e| e["id"] == missed["id"] && e["kind"] == "steer_undelivered")
+    );
+    assert!(
+        entries
+            .iter()
+            .any(|e| e["id"] == later["id"] && e["kind"] == "steer_delivered")
+    );
+}
+
+#[test]
 fn guidance_for_an_idle_session_is_there_when_its_next_turn_starts() {
     let dir = tempfile::tempdir().unwrap();
     let root = bundle(dir.path());
@@ -1892,6 +2401,159 @@ fn notes_left_during_a_call_a_restart_cut_off_reach_the_turn_once_when_it_goes_o
     read_once(&model.0.lock().unwrap());
     let seen = call(&d, "cli", "peek_session", json!({"session": "a2a:peer"})).to_string();
     assert_eq!(seen.matches("steer_delivered").count(), 2, "{seen}");
+}
+
+#[test]
+fn persisted_and_live_notes_have_one_delivery_in_either_order() {
+    use ouro_core::{ModelEvent, StopReason};
+    use ouro_daemon::hands::outbound_record::SessionRecord;
+    for live_first in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let d = Daemon::open(bundle(dir.path())).unwrap();
+        let session = "mcp:local:cut";
+        let mut req = TurnRequest::new(session, "continue");
+        req.inbound_key = Some("cut".into());
+        let cut = [
+            Message::user_text(&req.message).with_id("turn:cut"),
+            Message::assistant(vec![ContentBlock::tool_use("c", "sense_status", json!({}))]),
+        ];
+        let store = d.arc_store().unwrap();
+        store
+            .put_session_history_blob_cas(session, &serde_json::to_string(&cut).unwrap(), 0)
+            .unwrap()
+            .unwrap();
+        let (id, text, record) =
+            d.outbound_recorder("steer_session")
+                .note(session, "helper", "1", "ONLY_ONCE", T1430);
+        assert_eq!(record, SessionRecord::Deferred);
+        let token = CancelToken::new();
+        let producer = token.clone();
+        if live_first {
+            assert!(producer.steer_note(&text, Some(&id)));
+        }
+        let note_id = id.clone();
+        let model = ouro_mind::testing::ScriptedModel::new(Box::new(move |_, step| {
+            if step == 0 {
+                // In the disk-first order the producer resumes only after the
+                // first request, leaving a second step to catch a duplicate.
+                if !live_first {
+                    assert!(!producer.steer_note(&text, Some(&note_id)));
+                }
+                Ok(vec![
+                    ModelEvent::Block(ContentBlock::tool_use("look", "sense_status", json!({}))),
+                    ModelEvent::Stop(StopReason::ToolUse),
+                ])
+            } else {
+                Ok(vec![
+                    ModelEvent::TextDelta("ok".into()),
+                    ModelEvent::Stop(StopReason::EndTurn),
+                ])
+            }
+        }));
+        d.run_turn_unjournaled(&req, &model, token.clone()).unwrap();
+        assert_eq!(model.call_count(), 2);
+        for request in model.requests() {
+            let sent = serde_json::to_string(&request.messages).unwrap();
+            assert_eq!(sent.matches("ONLY_ONCE").count(), 1);
+            assert!(!sent.contains(&id));
+        }
+        let saved = store.session_history_blob(session).unwrap().unwrap();
+        assert_eq!(saved.matches("ONLY_ONCE").count(), 1);
+        assert_eq!(saved.matches(id.as_str()).count(), 1);
+        let (missed, notes) = token.take_unread();
+        assert_eq!(missed, 0);
+        assert_eq!(notes.read, [id]);
+    }
+}
+
+#[test]
+fn a_refusal_after_a_second_interruption_masks_the_notes_read_with_the_call() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = bundle(dir.path());
+    let clock = Arc::new(ManualClock::new(T1430));
+    let open = || Daemon::open(&root).unwrap().with_clock(clock.clone());
+    let d = open();
+    let session = "mcp:local:cut";
+    let mut req = TurnRequest::new(session, "write the reply");
+    req.inbound_key = Some("cut".into());
+    req.transport = Some("mcp".into());
+    let cut = [
+        Message::user_text(&req.message).with_id("turn:cut"),
+        Message::assistant(vec![ContentBlock::tool_use("c", "shell", json!({}))]),
+    ];
+    d.arc_store()
+        .unwrap()
+        .put_session_history_blob_cas(session, &serde_json::to_string(&cut).unwrap(), 0)
+        .unwrap()
+        .unwrap();
+    let ids = ["PRIVATE_FIRST", "PRIVATE_SECOND"].map(|guidance| {
+        clock.advance(MIN);
+        call(
+            &d,
+            "cli",
+            "steer_session",
+            json!({"session": session, "guidance": guidance}),
+        )["id"]
+            .clone()
+    });
+    let interrupted =
+        ouro_mind::testing::ScriptedModel::failing(ModelError::Unavailable("offline".into()));
+    d.run_turn(&req, &interrupted).unwrap_err();
+    let saved = d
+        .arc_store()
+        .unwrap()
+        .session_history_blob(session)
+        .unwrap()
+        .unwrap();
+    for id in &ids {
+        assert!(saved.contains(id.as_str().unwrap()));
+    }
+    drop(d);
+    let d = open();
+    let refused = ouro_mind::testing::ScriptedModel::failing(ModelError::Refused("safety".into()));
+    assert_eq!(d.run_turn(&req, &refused).unwrap().status, "refused");
+    for model in [&interrupted, &refused] {
+        assert_eq!(model.call_count(), 1);
+        let sent = serde_json::to_string(&model.requests()[0].messages).unwrap();
+        assert_eq!(sent.matches("PRIVATE_FIRST").count(), 1);
+        assert_eq!(sent.matches("PRIVATE_SECOND").count(), 1);
+        assert!(sent.find("PRIVATE_FIRST") < sent.find("PRIVATE_SECOND"));
+        assert!(!sent.contains("\"read_notes\""));
+    }
+    drop(d);
+    let d = open();
+    let peek = call(&d, "cli", "peek_session", json!({"session":session}));
+    for id in ids {
+        let entry = peek["newest_first"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|item| item["id"] == id)
+            .unwrap();
+        assert_eq!(entry["kind"], "steer_delivered");
+        assert_eq!(entry["text"], "[guidance for a refused turn]");
+    }
+    let store = d.arc_store().unwrap();
+    assert_eq!(
+        store
+            .take_refusal_receipts(session, None, clock.now_ms())
+            .unwrap(),
+        1
+    );
+    assert_eq!(
+        store
+            .take_refusal_receipts(session, None, clock.now_ms())
+            .unwrap(),
+        0
+    );
+    let next = Recording(Mutex::default());
+    d.run_turn(&TurnRequest::new(session, "new topic"), &next)
+        .unwrap();
+    assert!(
+        !serde_json::to_string(&next.0.lock().unwrap()[0])
+            .unwrap()
+            .contains("PRIVATE_")
+    );
 }
 
 /// Sends from another session while its own turn is on its first step.

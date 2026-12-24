@@ -1763,6 +1763,16 @@ pub(crate) fn lines(data: &Value) -> Vec<Line> {
     }
     out.extend(waiting_line(&data["waiting"]));
 
+    for d in diagnostics
+        .iter()
+        .filter(|d| d["code"] == imessage_health::codes::TURN_REFUSED)
+    {
+        out.push(Line::green(
+            "refusals",
+            format!("{} {}", text(&d["message"]), text(&d["repair"])),
+        ));
+    }
+
     if data["sync"].is_object() {
         out.push(sync_line(&data["sync"]));
     }
@@ -2930,6 +2940,32 @@ mod tests {
         let red = line(unset).unwrap();
         assert!(red.says.starts_with("no copy is set up to take Teams"));
         assert_eq!(red.actor.as_deref(), Some("human-choice"));
+    }
+
+    #[test]
+    fn a_refusal_is_visible_with_its_advice_without_a_red_alert() {
+        let mut d = data();
+        let counters = imessage_health::RuntimeCounters {
+            refused_turns: 1,
+            ..Default::default()
+        };
+        let mut diagnostics = json!(imessage_health::runtime_diagnostics(
+            &counters,
+            std::path::Path::new("test.ouro"),
+            0,
+            &Default::default(),
+            &ouro_core::redact::SecretRedactor::new(),
+        ));
+        diagnostics.as_array_mut().unwrap().push(json!({
+            "severity":"warning","code":"turn_failed_recently","message":"an outage","repair":"wait"
+        }));
+        d["diagnostics"] = diagnostics;
+        let shown = lines(&d);
+        let line = shown.iter().find(|l| l.says.contains("refused")).unwrap();
+        let printed = row(line, line.area.len());
+        assert!(line.ok && printed.contains("Don't retry or switch models"));
+        eprintln!("{printed}");
+        assert!(shown.iter().any(|l| !l.ok && l.says == "an outage"));
     }
 
     #[test]

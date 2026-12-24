@@ -466,6 +466,7 @@ pub struct ArcStore {
     conn: Arc<Mutex<Connection>>,
     path: PathBuf,
     snapshot_read_failures: Arc<AtomicUsize>,
+    pub(crate) direct_approval: Option<Arc<crate::runtime::DirectApproval>>,
 }
 
 impl Clone for ArcStore {
@@ -475,6 +476,7 @@ impl Clone for ArcStore {
             conn: Arc::clone(&self.conn),
             path: self.path.clone(),
             snapshot_read_failures: Arc::clone(&self.snapshot_read_failures),
+            direct_approval: self.direct_approval.clone(),
         }
     }
 }
@@ -650,6 +652,7 @@ impl ArcStore {
             conn: Arc::new(Mutex::new(conn)),
             path: path.to_path_buf(),
             snapshot_read_failures: Arc::new(AtomicUsize::new(0)),
+            direct_approval: None,
         })
     }
 

@@ -10,7 +10,7 @@ use crate::backoff::{
 };
 use crate::error::{ArcError, Result};
 use crate::machine::remembered;
-use crate::owed::joined_flag;
+use crate::owed::waited_flag;
 use crate::store::{ArcStore, Tx};
 use crate::util::{day_from_ms, from_i64, to_i64};
 use rusqlite::{OptionalExtension, params, params_from_iter};
@@ -168,7 +168,9 @@ SELECT i.idempotency_key,
                 json_extract(i.payload, '$.session'), ''),
        t.last_started_ms,
        CASE
-         WHEN (t.status = 'completed' AND t.last_error IS NULL) OR {answered} THEN 'done'
+         WHEN (t.status = 'completed' AND t.last_error IS NULL) OR {answered}
+           OR EXISTS (SELECT 1 FROM control_flags WHERE name = 'turn-refused:' || t.inbound_key AND value = 1)
+           THEN 'done'
          WHEN t.status = 'running' THEN 'running'
          WHEN t.status = 'pending' AND t.attempts = 0 THEN 'queued'
          ELSE 'open'
@@ -529,6 +531,197 @@ impl ArcStore {
         }
     }
 
+    /// Read the marker and terminal state from one snapshot, independently of attempt budgets.
+    pub fn turn_refused(&self, key: &str) -> Result<bool> {
+        self.read_transaction(|tx| refused_in(tx, key))
+    }
+
+    /// Return only the marked turns in the history being read, including interleaved attempts.
+    pub fn refused_keys(&self, keys: &[&str]) -> Result<std::collections::HashSet<String>> {
+        self.read_transaction(|tx| {
+            let mut query = tx.conn().prepare(
+                "SELECT k.value FROM json_each(?1) k JOIN control_flags f \
+                 ON f.name = 'turn-refused:' || k.value AND f.value = 1 \
+                 JOIN turn_attempts t ON t.inbound_key = k.value AND t.status = 'completed'",
+            )?;
+            let rows = query.query_map([serde_json::to_string(keys)?], |r| r.get(0))?;
+            Ok(rows.collect::<rusqlite::Result<_>>()?)
+        })
+    }
+
+    /// A caller which lost its connection reads the same receipt from the terminal marker.
+    /// Messages read together share one receipt, acknowledged by any of their callers.
+    pub fn take_refusal_receipts(
+        &self,
+        session: &str,
+        key: Option<&str>,
+        now_ms: u64,
+    ) -> Result<usize> {
+        self.transaction(|tx| {
+            let reader = key.map(|k| Self::joined_turn_in(tx, k)).transpose()?.flatten();
+            let key = reader.as_deref().or(key);
+            Ok(tx.conn().execute(
+                "INSERT OR IGNORE INTO control_flags(name,value,changed_at_ms) \
+                 SELECT 'refusal-read:' || i.idempotency_key, 1, ?3 \
+                 FROM inbound_journal i JOIN turn_attempts t ON t.inbound_key = i.idempotency_key \
+                 JOIN control_flags f ON f.name = 'turn-refused:' || t.inbound_key AND f.value = 1 \
+                 WHERE i.transport = 'mcp' AND t.status = 'completed' \
+                 AND NOT EXISTS (SELECT 1 FROM control_flags m WHERE m.name = 'refusal-member:' || t.inbound_key) \
+                 AND json_extract(i.payload,'$.session') = ?1 AND (?2 IS NULL OR t.inbound_key = ?2)",
+                params![session, key, to_i64(now_ms, "now_ms")?],
+            )?)
+        })
+    }
+
+    /// The local reference for a message whose transport key may contain private data.
+    pub fn inbound_sequence(&self, key: &str) -> Result<u64> {
+        self.read_transaction(|tx| {
+            Ok(tx.conn().query_row(
+                "SELECT seq FROM inbound_journal WHERE idempotency_key = ?1",
+                [key],
+                |r| r.get(0),
+            )?)
+        })
+    }
+
+    /// A resumed turn still belongs to its original sender, not the approver.
+    pub fn turn_origin(
+        &self,
+        key: &str,
+    ) -> Result<Option<(String, Option<String>, ouro_core::Trust)>> {
+        self.read_transaction(|tx| {
+            let origin = tx.conn().query_row(
+                "SELECT transport, json_extract(payload, '$.friend_id'), json_extract(payload, '$.trust') \
+                 FROM inbound_journal WHERE idempotency_key = ?1", [key],
+                |r| Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?, r.get::<_, Option<String>>(2)?)),
+            ).optional()?;
+            Ok(origin.map(|(transport, friend, trust)| {
+                let trust = match trust.as_deref() {
+                    Some("family") => ouro_core::Trust::Family,
+                    Some("friend") => ouro_core::Trust::Friend,
+                    Some("acquaintance") => ouro_core::Trust::Acquaintance,
+                    _ => ouro_core::Trust::Stranger,
+                };
+                (transport, friend, trust)
+            }))
+        })
+    }
+
+    /// Commit the terminal decision and its private wake together. Neither recording a
+    /// refusal nor sending its receipt answers an unrelated question in the same chat.
+    pub fn refuse_turn(
+        &self,
+        key: &str,
+        reason: &str,
+        notice: Option<&crate::ScheduledTask>,
+        absorbed: &[String],
+        notes: &ouro_core::SteerNotes,
+        now_ms: u64,
+    ) -> Result<()> {
+        self.transaction(|tx| Self::refuse_in(tx, key, reason, notice, absorbed, notes, now_ms))
+    }
+
+    pub(crate) fn record_refused_notes(
+        tx: &Tx<'_>,
+        notes: &ouro_core::SteerNotes,
+        now_ms: u64,
+    ) -> Result<()> {
+        let now = to_i64(now_ms, "now_ms")?;
+        for (ids, read) in [(&notes.read, true), (&notes.unread, false)] {
+            for id in ids {
+                tx.conn().execute(
+                    "INSERT OR IGNORE INTO control_flags(name,value,changed_at_ms) \
+                     VALUES ('steer-read:' || ?1, ?2, ?3)",
+                    params![id, read, now],
+                )?;
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn refuse_in(
+        tx: &Tx<'_>,
+        key: &str,
+        reason: &str,
+        notice: Option<&crate::ScheduledTask>,
+        absorbed: &[String],
+        notes: &ouro_core::SteerNotes,
+        now_ms: u64,
+    ) -> Result<()> {
+        let reason = ouro_core::ModelError::refusal_category(reason).unwrap_or("refusal");
+        let now = to_i64(now_ms, "now_ms")?;
+        let mark = |name: String| -> Result<()> {
+            tx.conn().execute(
+                "INSERT OR IGNORE INTO control_flags (name, value, changed_at_ms) VALUES (?1, 1, ?2)",
+                params![name, now],
+            )?;
+            Ok(())
+        };
+        Self::record_refused_notes(tx, notes, now_ms)?;
+        for id in std::iter::once(key).chain(absorbed.iter().map(String::as_str)) {
+            let turn = load_turn(tx, id)?.ok_or_else(|| ArcError::NotFound {
+                kind: "turn_attempts".into(),
+                id: id.into(),
+            })?;
+            if refused_in(tx, id)? || (id != key && turn.status == TurnStatus::Completed) {
+                continue;
+            }
+            // An approval paused a completed turn; a final recovery can answer an
+            // abandoned one. Both stay terminal, with their original attempt count.
+            set_turn(
+                tx,
+                id,
+                TurnStatus::Completed,
+                turn.attempts,
+                None,
+                Some(reason),
+            )?;
+            mark(format!("turn-refused:{id}"))?;
+            if id != key {
+                mark(format!("refusal-member:{id}"))?;
+            }
+            if id == key {
+                // wait_together completed these rows before the reader ran. Their
+                // individual timeline entries must not expose what it just refused.
+                if tx.conn().query_row(
+                    "SELECT json_type(payload, '$.waited') IS 'array' FROM inbound_journal WHERE idempotency_key = ?1",
+                    [key], |r| r.get::<_, bool>(0),
+                )? {
+                    for member in Self::joined_to_in(tx, key)? {
+                        mark(format!("turn-refused:{member}"))?;
+                        mark(format!("refusal-member:{member}"))?;
+                    }
+                }
+                let original = crate::answers(key);
+                // A caller-supplied key that merely resembles a replay must not settle another turn.
+                if original != key
+                    && tx.conn().query_row(
+                        "SELECT json_extract(payload, '$.sense_id') IS NOT NULL \
+                     FROM inbound_journal WHERE idempotency_key = ?1",
+                        [key],
+                        |r| r.get::<_, bool>(0),
+                    )?
+                {
+                    tx.conn().execute(
+                        "UPDATE turn_attempts SET status = 'completed', last_error = ?2, \
+                         generation = generation + 1 WHERE inbound_key = ?1 AND status IN ('completed','abandoned')",
+                        params![original, reason],
+                    )?;
+                    mark(format!("turn-refused:{original}"))?;
+                    mark(format!("refusal-member:{original}"))?;
+                }
+                if let Some(task) = notice {
+                    tx.put_record(
+                        crate::KIND_SCHEDULED_TASKS,
+                        &task.id,
+                        &serde_json::to_value(task)?,
+                    )?;
+                }
+            }
+        }
+        Ok(())
+    }
+
     pub fn turn_attempt(&self, inbound_key: &str) -> Result<Option<TurnAttempt>> {
         self.transaction(|tx| load_turn(tx, inbound_key))
     }
@@ -602,11 +795,11 @@ impl ArcStore {
                 let Some(turn) = pending(key)? else { break };
                 waited.extend(self::waited(tx, key)?);
                 set_turn(tx, key, TurnStatus::Completed, turn.attempts, None, None)?;
-                set_flag(tx, &joined_flag(reader, key), true, now_ms)?;
+                set_flag(tx, &waited_flag(reader, key), true, now_ms)?;
                 // Those it had taken in itself go along.
                 tx.conn().execute(
                     "UPDATE control_flags SET name = substr(name, 1, length(name) - length(?1)) || ?2 \
-                     WHERE name >= 'joined:' AND name < 'joined;' \
+                     WHERE ((name >= 'waited:' AND name < 'waited;') OR (name >= 'joined:' AND name < 'joined;')) \
                      AND substr(name, -length(?1) - 1) = char(10) || ?1",
                     [key, &reader],
                 )?;
@@ -675,6 +868,9 @@ impl ArcStore {
         max_attempts: u32,
     ) -> Result<TurnStatus> {
         self.transaction(|tx| {
+            if refused_in(tx, inbound_key)? {
+                return Ok(TurnStatus::Completed);
+            }
             let turn = load_turn(tx, inbound_key)?.ok_or_else(|| ArcError::NotFound {
                 kind: "turn_attempts".into(),
                 id: inbound_key.into(),
@@ -693,6 +889,9 @@ impl ArcStore {
     /// settled by completing the turn, which keeps this error.
     pub fn note_turn_error(&self, inbound_key: &str, error: &str) -> Result<()> {
         self.transaction(|tx| {
+            if refused_in(tx, inbound_key)? {
+                return Ok(());
+            }
             let turn = load_turn(tx, inbound_key)?.ok_or_else(|| ArcError::NotFound {
                 kind: "turn_attempts".into(),
                 id: inbound_key.into(),
@@ -1294,6 +1493,19 @@ impl ArcStore {
         self.record_local("steer", id, &note, now_ms)
     }
 
+    pub fn refused_steer_read(&self, id: &str) -> Result<Option<bool>> {
+        self.read_transaction(|tx| {
+            Ok(tx
+                .conn()
+                .query_row(
+                    "SELECT value FROM control_flags WHERE name = 'steer-read:' || ?1",
+                    [id],
+                    |r| r.get(0),
+                )
+                .optional()?)
+        })
+    }
+
     /// The receipt of a message another of the agent's machines sent for this one, kept under the
     /// key it would have had here.
     pub fn record_sent_elsewhere(&self, key: &str, receipt: &Value, now_ms: u64) -> Result<()> {
@@ -1388,6 +1600,16 @@ fn begin_side_effect_in_tx(
     }
 }
 
+fn refused_in(tx: &Tx<'_>, key: &str) -> Result<bool> {
+    Ok(tx.conn().query_row(
+        "SELECT EXISTS (SELECT 1 FROM turn_attempts t JOIN control_flags f \
+         ON f.name = 'turn-refused:' || t.inbound_key AND f.value = 1 \
+         WHERE t.inbound_key = ?1 AND t.status = 'completed')",
+        [key],
+        |r| r.get(0),
+    )?)
+}
+
 fn load_turn(tx: &Tx<'_>, key: &str) -> Result<Option<TurnAttempt>> {
     let raw = tx
         .conn()
@@ -1464,6 +1686,127 @@ fn set_turn(
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_group_read_sees_only_committed_members_while_settlement_sees_its_own_writes() {
+        let dir = tempfile::tempdir().unwrap();
+        let writer = ArcStore::open_bundle(dir.path()).unwrap();
+        let reader = ArcStore::open_bundle(dir.path()).unwrap();
+        // A second BEGIN IMMEDIATE must fail immediately rather than wait on this test.
+        reader
+            .lock_conn()
+            .busy_timeout(std::time::Duration::ZERO)
+            .unwrap();
+        writer.join_turn("turn", "live", 1).unwrap();
+        writer
+            .transaction(|tx| {
+                set_flag(tx, &waited_flag("turn", "waiting"), true, 2)?;
+                assert_eq!(ArcStore::joined_to_in(tx, "turn")?, ["live", "waiting"]);
+                assert_eq!(reader.joined_to("turn")?, ["live"]);
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(reader.joined_to("turn").unwrap(), ["live", "waiting"]);
+    }
+
+    #[test]
+    fn cleanup_preserves_an_older_restart_group_but_not_ordinary_joins() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = ArcStore::open_bundle(dir.path()).unwrap();
+        for key in ["reader", "member", "ordinary"] {
+            let mut payload = json!({"session": "test", "message": "same words"});
+            if key == "reader" {
+                payload["waited"] = json!([["same words", 1], ["same words", 1]]);
+            }
+            store
+                .record_inbound(
+                    &InboundEvent {
+                        transport: "mcp",
+                        idempotency_key: key,
+                        payload: &payload,
+                    },
+                    1,
+                )
+                .unwrap();
+        }
+        store.complete_turn("member").unwrap();
+        // The on-disk shape before restart groups got their own identity.
+        store.join_turn("reader", "member", 1).unwrap();
+        store.join_turn("ordinary", "member-extra", 1).unwrap();
+        assert_eq!(store.forget_answers(2).unwrap(), 1);
+        assert_eq!(store.forget_answers(3).unwrap(), 0);
+        assert_eq!(store.joined_turn("member-extra").unwrap(), None);
+        assert_eq!(store.joined_to("reader").unwrap(), ["member"]);
+        store.begin_turn("reader", 1, 4).unwrap();
+        store
+            .refuse_turn("reader", "safety", None, &[], &Default::default(), 5)
+            .unwrap();
+        assert!(store.turn_refused("member").unwrap());
+        assert!(!store.turn_refused("ordinary").unwrap());
+        assert_eq!(
+            store
+                .take_refusal_receipts("test", Some("member"), 6)
+                .unwrap(),
+            1
+        );
+        assert_eq!(store.take_refusal_receipts("test", None, 7).unwrap(), 0);
+    }
+
+    #[test]
+    fn a_refusal_is_terminal_without_settling_a_different_message() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = ArcStore::open_bundle(dir.path()).unwrap();
+        for key in ["older", "refused", "joined", "handed"] {
+            let payload = json!({"params":{"conversation_id":"test","content_blocks":[{"kind":"text","text":"test"}]}});
+            store
+                .record_inbound(
+                    &InboundEvent {
+                        transport: "chat",
+                        idempotency_key: key,
+                        payload: &payload,
+                    },
+                    1,
+                )
+                .unwrap();
+        }
+        store.begin_turn("older", 3, 2).unwrap();
+        store.fail_turn("older", "refusal", 0).unwrap();
+        store.begin_turn("refused", 3, 3).unwrap();
+        store.complete_turn("handed").unwrap();
+        store
+            .refuse_turn(
+                "refused",
+                "safety",
+                None,
+                &["joined".into(), "handed".into()],
+                &Default::default(),
+                4,
+            )
+            .unwrap();
+        assert_eq!(
+            store.fail_turn("refused", "late failure", 3).unwrap(),
+            TurnStatus::Completed
+        );
+        assert!(!store.turn_refused("handed").unwrap());
+        assert_eq!(
+            store.turn_attempt("handed").unwrap().unwrap().last_error,
+            None
+        );
+        for key in ["refused", "joined"] {
+            assert_eq!(
+                store.begin_turn(key, 3, 5).unwrap(),
+                TurnStart::AlreadyCompleted
+            );
+            let ended = store.poll_turn_attempt(key).unwrap().unwrap();
+            assert!(store.turn_refused(key).unwrap());
+            assert_eq!(ended.last_error.as_deref(), Some("safety"));
+        }
+        let owed = store.owed_inbound(0).unwrap();
+        assert_eq!(owed[0].messages.len(), 1);
+        assert_eq!(owed[0].messages[0].inbound_key, "older");
+        assert!(!store.turn_refused("older").unwrap());
+        assert!(store.recover_incomplete(3).unwrap().replay.is_empty());
+    }
 
     fn waiter(writer: &ArcStore) -> ArcStore {
         let reader = ArcStore::open(writer.path()).unwrap();

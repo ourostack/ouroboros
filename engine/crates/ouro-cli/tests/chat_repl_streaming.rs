@@ -710,6 +710,45 @@ fn ctrl_c_stops_a_running_turn_and_the_chat_carries_on() {
 }
 
 #[test]
+fn a_refusal_after_partial_output_stays_visible_and_does_not_resend_a_steer() {
+    let dir = tempfile::tempdir().unwrap();
+    let daemon = Daemon::open(bundle(dir.path())).unwrap();
+    let (started_tx, started) = mpsc::channel();
+    let (release, release_rx) = mpsc::channel();
+    let gate = Mutex::new(release_rx);
+    let model = Arc::new(ouro_mind::testing::ScriptedModel::new(Box::new(
+        move |_, step| {
+            if step == 0 {
+                started_tx.send(()).unwrap();
+                gate.lock().unwrap().recv_timeout(PATIENCE).unwrap();
+            }
+            Ok(vec![
+                ModelEvent::TextDelta("Checking.".into()),
+                ModelEvent::Stop(StopReason::Other("refusal".into())),
+            ])
+        },
+    )));
+    let (summary, tty) = at_terminal(
+        "review",
+        || local(&daemon, model.clone()),
+        |tty, keys| {
+            keys.press("review\r");
+            started.recv_timeout(PATIENCE).unwrap();
+            keys.press("wait for a note\r");
+            tty.wait_for("↳ steering: wait for a note");
+            release.send(()).unwrap();
+            tty.wait_for("the model refused the turn");
+            keys.press("\x04");
+            tty.wait_for("goodbye.");
+        },
+    );
+    let screen = tty.screen().join("\n");
+    assert!(screen.contains("Checking.") && screen.contains("the model refused the turn"));
+    assert_eq!(summary.turns, 1);
+    assert_eq!(model.call_count(), 1);
+}
+
+#[test]
 fn a_message_typed_during_a_turn_steers_it_and_a_command_waits_for_it() {
     let dir = tempfile::tempdir().unwrap();
     let root = bundle(dir.path());

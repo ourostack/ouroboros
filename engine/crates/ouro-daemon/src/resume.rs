@@ -21,9 +21,42 @@ const GO_ON: &str = "[You were cut off before you finished. The steps you comple
      above. Go on from there without repeating them, until they have the reply you owe.]";
 
 const MARK: &str = "turn:";
+pub(crate) const REFUSED: &str = "model refused the turn";
+
+/// Checkpoints can predate the refusal. Project the journal's decision on every read,
+/// rather than relying on a second, fallible history write. A later attempt may follow
+/// unrelated turns in the same session, so each opening starts a new span.
+pub(crate) fn hide_refused(store: &ArcStore, history: &mut [Message]) -> ouro_arc::Result<()> {
+    let keys: Vec<_> = history.iter().filter_map(turn_key).collect();
+    let refused = store.refused_keys(&keys)?;
+    let mut hidden = false;
+    for message in history {
+        if let Some(key) = turn_key(message) {
+            hidden = refused.contains(key);
+        }
+        let suppress = match message.id.as_deref() {
+            Some(id) if id.starts_with("note:") => store.refused_steer_read(id)?.is_some(),
+            _ => hidden && !message.proactive_outbound,
+        };
+        if suppress {
+            message.removed = Some(REFUSED.into());
+        }
+    }
+    Ok(())
+}
 
 pub(crate) fn turn_key(message: &Message) -> Option<&str> {
     message.id.as_deref()?.strip_prefix(MARK)
+}
+
+/// The pending file can be gone by the next attempt. Recover only the IDs
+/// checkpointed with this turn, even if another turn ran between attempts.
+pub(crate) fn restore_read_notes(history: &[Message], key: &str, cancel: &ouro_core::CancelToken) {
+    for message in history.iter().filter(|m| turn_key(m) == Some(key)) {
+        for id in &message.read_notes {
+            cancel.read_note(id);
+        }
+    }
 }
 
 /// `message` as the opening message of turn `key`.
@@ -49,8 +82,19 @@ fn span(history: &[Message], key: &str) -> Option<(usize, usize, usize)> {
 
 /// What turn `key` delivered with `send_message`, read from the saved history (a turn that
 /// failed keeps every step it finished).
-pub(crate) fn delivered(history: &[Message], key: &str) -> Vec<Delivered> {
-    span(history, key).map_or_else(Vec::new, |(start, _, end)| deliveries(&history[start..end]))
+pub(crate) fn delivered(mut history: &[Message], key: &str) -> Vec<Delivered> {
+    let mut sent = Vec::new();
+    while let Some(start) = history.iter().position(|m| turn_key(m) == Some(key)) {
+        let this = &history[start..];
+        let end = this
+            .iter()
+            .skip(1)
+            .position(|m| turn_key(m).is_some())
+            .map_or(this.len(), |i| i + 1);
+        sent.extend(deliveries(&this[..end]));
+        history = &this[end..];
+    }
+    sent
 }
 
 /// Where the turn that `history` ends in opened.
@@ -152,6 +196,82 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let store = ArcStore::open_bundle(dir.path()).unwrap();
         (dir, store)
+    }
+
+    #[test]
+    fn a_refusal_survives_an_old_checkpoint_without_hiding_intervening_turns() {
+        let (dir, store) = store();
+        store
+            .record_inbound(
+                &ouro_arc::InboundEvent {
+                    transport: "mcp",
+                    idempotency_key: "refused",
+                    payload: &json!({"session":"mcp:test"}),
+                },
+                1,
+            )
+            .unwrap();
+        store.begin_turn("refused", 3, 2).unwrap();
+        let checkpoint = [
+            opening("PRIVATE_ONE", "refused"),
+            Message::assistant_text("partial"),
+            opening("unrelated", "kept"),
+            Message::assistant_text("finished"),
+            opening("PRIVATE_TWO", "refused"),
+            Message::assistant_text("independent").with_proactive_outbound(),
+            Message::user_text("later note").with_id("note:other:1"),
+        ];
+        store
+            .put_session_history_blob_cas(
+                "mcp:test",
+                &serde_json::to_string(&checkpoint).unwrap(),
+                0,
+            )
+            .unwrap()
+            .unwrap();
+        store
+            .refuse_turn(
+                "refused",
+                "private sentence",
+                None,
+                &[],
+                &Default::default(),
+                3,
+            )
+            .unwrap();
+        drop(store);
+        let reopened = ArcStore::open_bundle(dir.path()).unwrap();
+        let mut saved: Vec<Message> =
+            serde_json::from_str(&reopened.session_history_blob("mcp:test").unwrap().unwrap())
+                .unwrap();
+        hide_refused(&reopened, &mut saved).unwrap();
+        let visible: Vec<_> = saved
+            .iter()
+            .filter(|m| m.removed.is_none())
+            .map(Message::text)
+            .collect();
+        assert_eq!(
+            visible,
+            ["unrelated", "finished", "independent", "later note"]
+        );
+        assert_eq!(reopened.take_refusal_receipts("other", None, 4).unwrap(), 0);
+        assert_eq!(
+            reopened.take_refusal_receipts("mcp:test", None, 4).unwrap(),
+            1
+        );
+        assert_eq!(
+            reopened.take_refusal_receipts("mcp:test", None, 5).unwrap(),
+            0
+        );
+        assert_eq!(
+            reopened
+                .turn_attempt("refused")
+                .unwrap()
+                .unwrap()
+                .last_error
+                .as_deref(),
+            Some("refusal")
+        );
     }
 
     #[test]

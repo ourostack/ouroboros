@@ -9137,7 +9137,15 @@ fn executed_ownership_loss_during_drive_cancels_inflight_model_and_fences_tools_
     use std::sync::mpsc;
     use std::time::{Duration, Instant};
 
+    #[derive(Clone, Copy)]
+    enum AfterTakeover {
+        Cancelled,
+        Refused,
+        StreamRefused,
+    }
+
     struct CancellableBlockingModel {
+        result: AfterTakeover,
         calls: AtomicUsize,
         saw_cancel: AtomicBool,
         entered_tx: Mutex<Option<mpsc::Sender<()>>>,
@@ -9157,7 +9165,13 @@ fn executed_ownership_loss_during_drive_cancels_inflight_model_and_fences_tools_
             while Instant::now() < deadline {
                 if cancel.is_cancelled() {
                     self.saw_cancel.store(true, Ordering::SeqCst);
-                    return Err(ModelError::Cancelled);
+                    return match self.result {
+                        AfterTakeover::Cancelled => Err(ModelError::Cancelled),
+                        AfterTakeover::Refused => Err(ModelError::Refused("safety".into())),
+                        AfterTakeover::StreamRefused => Ok(Box::new(std::iter::once(Ok(
+                            ModelEvent::Stop(StopReason::Other("refusal".into())),
+                        )))),
+                    };
                 }
                 std::thread::sleep(Duration::from_millis(5));
             }
@@ -9368,20 +9382,29 @@ fn executed_ownership_loss_during_drive_cancels_inflight_model_and_fences_tools_
         Some(ApprovalDisposition::Executed),
     );
 
-    // Part 1: Async heartbeat detects remote ownership takeover mid-drive(), sets
-    // `ownership_lost` and triggers `fence_cancel.cancel()` -> in-flight `model.complete`
-    // aborts cleanly with AlreadyClaimed, ZERO tool calls, ZERO further model/commit calls!
-    {
+    // A late cancellation can be reconciled. An explicit refusal, even from a
+    // stream that was already in flight, must never become a request to carry on.
+    for result in [
+        AfterTakeover::Cancelled,
+        AfterTakeover::Refused,
+        AfterTakeover::StreamRefused,
+    ] {
         let shared_store = Arc::new(MemoryApprovalStore::default());
         shared_store.put(&unowned_executed).unwrap();
         let (entered_tx, entered_rx) = mpsc::channel();
         let model = Arc::new(CancellableBlockingModel {
+            result,
             calls: AtomicUsize::new(0),
             saw_cancel: AtomicBool::new(false),
             entered_tx: Mutex::new(Some(entered_tx)),
         });
         let tools = Arc::new(Tools::new());
-        let caller_cancel = CancelToken::new();
+        let stops = Arc::new(AtomicUsize::new(0));
+        let observed = stops.clone();
+        let caller_cancel = CancelToken::for_approval(move || {
+            observed.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        });
         let commit_calls = Arc::new(AtomicUsize::new(0));
 
         let p1_store = Arc::clone(&shared_store);
@@ -9465,13 +9488,23 @@ fn executed_ownership_loss_during_drive_cancels_inflight_model_and_fences_tools_
             !caller_cancel.is_cancelled(),
             "child fence_cancel must not mutate caller's outer CancelToken"
         );
-        assert!(
-            matches!(
-                report.result,
-                Err(TurnError::Approval(ApprovalError::AlreadyClaimed(ref id))) if id == &cp_a.id
+        match result {
+            AfterTakeover::Cancelled => assert!(matches!(
+                &report.result,
+                Err(TurnError::Approval(ApprovalError::AlreadyClaimed(id))) if id == &cp_a.id
+            )),
+            _ => assert!(
+                matches!(
+                    &report.result,
+                    Err(TurnError::RefusalRetirement(ApprovalError::AlreadyClaimed(id))) if id == &cp_a.id
+                ),
+                "lost refusal became replayable: {:?}",
+                report.result
             ),
-            "mid-drive ownership loss must return AlreadyClaimed, got {:?}",
-            report.result
+        }
+        assert_eq!(
+            stops.load(Ordering::SeqCst),
+            usize::from(!matches!(result, AfterTakeover::Cancelled))
         );
         assert!(!report.checkpoint_retired);
         assert_eq!(report.disposition, None);

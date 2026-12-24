@@ -329,6 +329,40 @@ fn a_plain_follow_up_steers_by_default_and_one_marked_queue_waits_its_turn() {
 }
 
 #[test]
+fn a_delayed_push_for_an_already_read_note_keeps_unseen_follow_ups_aligned() {
+    let gate = Arc::new(Gate::default());
+    let g = gate.clone();
+    let rig = rig_with(
+        Scripted::new(move |req, _| {
+            if req.text == "first" {
+                req.cancel.read_note("note:helper:1");
+                g.pass();
+                assert_eq!(req.cancel.steering_len(), 1);
+            }
+            TurnReply::Text(format!("echo: {}", req.text))
+        }),
+        |_| {},
+    );
+    let (client, rec) = connected(&rig, text_caps());
+    client.send_inbound(&dm("k1", "first")).unwrap();
+    gate.wait_reached(1);
+    client
+        .send_inbound(&steering(dm("k2", "still owed")))
+        .unwrap();
+    rig.host
+        .steer_active_note("chat-dm", "c1", "read from disk", Some("note:helper:1"))
+        .unwrap();
+    gate.release();
+    assert!(rig.host.wait_idle(T));
+    assert_eq!(rec.texts(), ["echo: first", "echo: still owed"]);
+    assert_eq!(counts(&host_events(&rig, "turn_steered")), [json!(1)]);
+    assert_eq!(counts(&host_events(&rig, "steer_requeued")), [json!(1)]);
+    assert!(host_events(&rig, "steer_undelivered").is_empty());
+    assert!(rig.host.take_alerts().is_empty());
+    client.shutdown();
+}
+
+#[test]
 fn a_follow_up_the_turn_never_saw_runs_next_as_its_own_turn() {
     let gate = Arc::new(Gate::default());
     let g = gate.clone();

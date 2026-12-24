@@ -79,6 +79,8 @@ use ouro_providers::{
 use ouro_sandbox::Sandbox;
 use ouro_sense_host::host::Host;
 use ouro_sense_host::media::{StagedMedia, magic_matches, read_vlm_image_bytes};
+pub use ouro_sense_host::runner::REFUSAL_REPLY;
+use ouro_sense_host::runner::refusal_notice;
 use ouro_sense_host::steer::{ActiveTurn, SteerError, SteerReceipt};
 use proprioception::steering::Steering;
 use resume::Found;
@@ -323,8 +325,10 @@ impl TurnRequest {
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct TurnReport {
+    /// Private bridge metadata; never part of the public reply or JSON.
+    pub(crate) refusal_code: Option<String>,
     /// `completed`, `completed_truncated`, `awaiting_approval`, `loop_broken`, `cancelled`,
-    /// `budget_exceeded`, `timed_out`, `duplicate`, `in_progress` or `abandoned`.
+    /// `budget_exceeded`, `timed_out`, `duplicate`, `in_progress`, `refused` or `abandoned`.
     pub status: String,
     pub text: String,
     pub steps: u32,
@@ -585,6 +589,22 @@ fn turn_sense(req: &TurnRequest) -> &str {
         .unwrap_or("cli")
 }
 
+/// Notes waiting when this turn opened precede its first message. Their IDs stay
+/// there across an approval, even though the resumed turn has a fresh mailbox.
+fn account_idle_notes(cancel: &CancelToken, before: &[Message]) {
+    for item in before.iter().rev() {
+        if item.proactive_outbound {
+            continue;
+        }
+        let Some(id) = item.id.as_deref().filter(|id| id.starts_with("note:")) else {
+            break;
+        };
+        if item.removed.is_none() {
+            cancel.read_note(id);
+        }
+    }
+}
+
 /// Who holds a turn's [`CancelToken`], its mailbox: the holder steers the turn and settles the
 /// guidance it never saw.
 enum TurnMailbox {
@@ -647,11 +667,15 @@ impl OwnTurnListing<'_> {
     /// Takes the turn off the list, then counts the guidance it never saw: [`Daemon::steer_turn`]
     /// queues guidance only while the turn is listed, so nothing joins it after this.
     fn settle(&mut self) -> u32 {
+        self.close().0
+    }
+
+    fn close(&mut self) -> (u32, ouro_core::SteerNotes) {
         if std::mem::replace(&mut self.settled, true) {
-            return 0;
+            return Default::default();
         }
         self.daemon.steering.own().remove(&self.session);
-        let missed = self.token.take_steering().len();
+        let (missed, notes) = self.token.take_unread();
         if missed > 0 {
             self.daemon.sink.emit(
                 TelemetryEvent::new(
@@ -664,7 +688,7 @@ impl OwnTurnListing<'_> {
                 .attr("count", missed),
             );
         }
-        u32::try_from(missed).unwrap_or(u32::MAX)
+        (u32::try_from(missed).unwrap_or(u32::MAX), notes)
     }
 }
 
@@ -837,6 +861,7 @@ type BeforeOrdinarySaveHook = Box<dyn FnMut(&str, u64) -> bool>;
 
 #[cfg(test)]
 std::thread_local! {
+    static TEST_STOP_AFTER_REFUSAL_RETIRE: Cell<bool> = const { Cell::new(false) };
     static TEST_FAIL_NEXT_HISTORY_WRITE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static TEST_BEFORE_FENCED_HISTORY_COMMIT: std::cell::RefCell<Option<BeforeFencedCommitHook>> =
         const { std::cell::RefCell::new(None) };
@@ -1525,6 +1550,19 @@ impl ModelExecutor for SessionMediaExecutor<'_> {
         request: &ModelRequest,
         cancel: &CancelToken,
     ) -> std::result::Result<ModelStream, ModelError> {
+        // Keep completed effects in the audit history without exposing a refused span to
+        // media materialization, a different executor, or a new turn in the same session.
+        let filtered = request
+            .messages
+            .iter()
+            .any(|m| m.removed.as_deref() == Some(resume::REFUSED))
+            .then(|| {
+                let mut sent = request.clone();
+                sent.messages
+                    .retain(|m| m.removed.as_deref() != Some(resume::REFUSED));
+                sent
+            });
+        let request = filtered.as_ref().unwrap_or(request);
         let mut handles = request.messages.iter().flat_map(Message::media_handles);
         if handles.next().is_none() {
             return self.inner.complete(request, cancel);
@@ -1839,6 +1877,7 @@ impl ModelExecutor for TrimmingExecutor<'_> {
 
 fn report(key: &str, status: &str, text: &str) -> TurnReport {
     TurnReport {
+        refusal_code: None,
         status: status.into(),
         text: text.into(),
         steps: 0,
@@ -3651,6 +3690,7 @@ impl Daemon {
         let history = self.load_history(session)?;
         let messages: Vec<Value> = history
             .iter()
+            .filter(|m| m.removed.as_deref() != Some(resume::REFUSED))
             .map(|m| {
                 json!({
                     "role": format!("{:?}", m.role).to_lowercase(),
@@ -4031,9 +4071,9 @@ impl Daemon {
                         "effect": "private",
                         "audience": {"only": true, "who": "only you"},
                         "target": {"kind": "conversation", "id": session},
-                        "state": if r.approval.is_some() { "needs-human" } else { "done" },
+                        "state": if r.status == "refused" { "refused" } else if r.approval.is_some() { "needs-human" } else { "done" },
                         "summary": if r.approval.is_some() { "Turn paused awaiting digest-bound approval.".into() } else { format!("Turn {}: {}", r.status, r.text) },
-                        "postcondition": {"checked": true, "holds": r.approval.is_none(), "how": "saved conversation history"},
+                        "postcondition": {"checked": true, "holds": r.approval.is_none() && r.status != "refused", "how": "saved conversation history"},
                         "receipt": null,
                         "next": [],
                     },
@@ -4498,7 +4538,7 @@ impl Daemon {
     ) -> std::result::Result<SteerReceipt, SteerError> {
         let session = self.canonical_session(session);
         self.steering
-            .steer(sense_host, &session, guidance, self.clock.now_ms())
+            .steer(sense_host, &session, guidance, None, self.clock.now_ms())
     }
 
     fn history_path(&self, session: &str) -> PathBuf {
@@ -4540,14 +4580,13 @@ impl Daemon {
 
     fn load_history_with_generation(&self, session: &str) -> Result<LoadedHistory> {
         let path = self.history_path(session);
-        if let Some(shared) = self.state.get() {
-            return load_session_history_authoritative(&shared.arc, session, self.bundle().root())
-                .map_err(|detail| DaemonError::History { path, detail });
-        }
-        if ouro_arc::bundle_db_path(self.bundle().root()).exists() {
+        if self.state.get().is_some() || ouro_arc::bundle_db_path(self.bundle().root()).exists() {
             let shared = self.ensure_state()?;
-            return load_session_history_authoritative(&shared.arc, session, self.bundle().root())
-                .map_err(|detail| DaemonError::History { path, detail });
+            let mut loaded =
+                load_session_history_authoritative(&shared.arc, session, self.bundle().root())
+                    .map_err(|detail| DaemonError::History { path, detail })?;
+            resume::hide_refused(&shared.arc, &mut loaded.messages)?;
+            return Ok(loaded);
         }
         let messages =
             read_session_history(&path).map_err(|detail| DaemonError::History { path, detail })?;
@@ -5399,6 +5438,13 @@ impl Daemon {
         on_delta: Option<&mut dyn FnMut(&str)>,
     ) -> Result<TurnReport> {
         self.refresh_bundle();
+        // A caller reconnecting after a refusal needs no working model or credentials.
+        if let Some(key) = req.inbound_key.as_deref()
+            && let Some(arc) = self.open_arc_readonly()?
+            && arc.turn_refused(key)?
+        {
+            return self.refused_report(&self.canonical_session(&req.session), key);
+        }
         self.check_ready()?;
         let canonical = self.canonical_request(req);
         let req: &TurnRequest = &canonical;
@@ -5490,6 +5536,9 @@ impl Daemon {
                     let end = self.turn_end(req)?;
                     return Ok(end.unwrap_or_else(|| report(&key, "in_progress", "")));
                 }
+                if arc.turn_refused(&key)? {
+                    return self.refused_report(&req.session, &key);
+                }
                 return ended(
                     "duplicate",
                     "already handled; the model was not called again",
@@ -5524,6 +5573,7 @@ impl Daemon {
             )
         });
         match ran {
+            Ok(r) if r.status == "refused" => Ok(r),
             Ok(r) => {
                 arc.complete_turn(&key)?;
                 let _ = shared.exporter.flush_if_due();
@@ -5537,6 +5587,86 @@ impl Daemon {
                 Err(e)
             }
         }
+    }
+
+    fn refused_report(&self, session: &str, key: &str) -> Result<TurnReport> {
+        let mut result = report(key, "refused", REFUSAL_REPLY);
+        let reader = self.arc_store()?.joined_turn(key)?;
+        result.delivered = resume::delivered(
+            &self.load_history(session)?,
+            reader.as_deref().unwrap_or(key),
+        );
+        Ok(result)
+    }
+
+    fn settle_refusal(
+        &self,
+        req: &TurnRequest,
+        key: &str,
+        reason: &str,
+        history: &[Message],
+        listing: Option<&mut OwnTurnListing<'_>>,
+        settled_at_retirement: bool,
+    ) -> Result<TurnReport> {
+        let Some(listing) = listing else {
+            // The host settles a sense turn, its mailbox and absorbed messages together.
+            return Err(TurnError::Model(ModelError::Refused(reason.into())).into());
+        };
+        let (missed, notes) = listing.close();
+        let arc = self.arc_store()?;
+        let now = self.clock.now_ms();
+        if settled_at_retirement {
+            // Only guidance that arrived between the retirement snapshot and
+            // mailbox closure can still need recording. Never queue a second wake.
+            if missed > 0 {
+                arc.refuse_turn(key, reason, None, &[], &notes, now)?;
+            }
+            self.mark_snapshots_dirty();
+        } else if let Some(origin) = arc.turn_origin(key)? {
+            let mut notice = self.direct_notice(&arc, req, key, origin)?;
+            if missed > 0
+                && let Some(task) = &mut notice
+            {
+                task.prompt
+                    .push_str(&format!(" Unread guidance: {missed}."));
+            }
+            arc.refuse_turn(key, reason, notice.as_ref(), &[], &notes, now)?;
+            self.mark_snapshots_dirty();
+        }
+        let mut result = report(key, "refused", REFUSAL_REPLY);
+        result.delivered = resume::delivered(history, key);
+        result.undelivered_guidance = missed;
+        Ok(result)
+    }
+
+    fn direct_notice(
+        &self,
+        arc: &ArcStore,
+        req: &TurnRequest,
+        key: &str,
+        (sense, friend_id, trust): (String, Option<String>, Trust),
+    ) -> Result<Option<ouro_arc::ScheduledTask>> {
+        use ouro_sense_host::friends::{BundleFriends, FriendDirectory};
+        if matches!(sense.as_str(), "scheduler" | "habit" | "subagent")
+            || req.session == "mcp:local:doctor"
+        {
+            return Ok(None);
+        }
+        let sender = friend_id.and_then(|id| {
+            BundleFriends::new(self.bundle().root())
+                .records()
+                .into_iter()
+                .find(|f| f.id == id && !f.revoked())
+        });
+        Ok(Some(refusal_notice(
+            arc,
+            key,
+            &sense,
+            sender.as_ref().map(|f| (f.name.as_str(), f.id.as_str())),
+            trust.min(req.trust),
+            &self.redactor,
+            self.clock.now_ms(),
+        )?))
     }
 
     /// How the turn `req` asked for under its key ended, read from what the daemon saved and
@@ -5561,6 +5691,9 @@ impl Daemon {
         };
         if turn.is_in_progress() {
             return Ok(None);
+        }
+        if arc.turn_refused(&by)? {
+            return self.refused_report(&req.session, key).map(Some);
         }
         // One that was stopped is completed, with why.
         if let Some(why) = turn.last_error {
@@ -5692,6 +5825,9 @@ impl Daemon {
         mailbox: TurnMailbox,
         on_delta: Option<&mut dyn FnMut(&str)>,
     ) -> Result<TurnReport> {
+        if shared.arc.turn_refused(key)? {
+            return self.refused_report(&req.session, key);
+        }
         self.drain_outbound_records(&req.session);
         let loaded = self.load_history_with_generation(&req.session)?;
         let mut history = loaded.messages;
@@ -5709,7 +5845,13 @@ impl Daemon {
                 return Ok(self.render(key, TurnOutcome::AwaitingApproval(checkpoint), 0));
             }
         };
-        let mut evidence = self.turn_evidence(req, !req.inner_habit());
+        let private_notice = req.transport.as_deref() == Some("scheduler")
+            && req.session.starts_with("scheduled:refusal-");
+        let mut evidence = if private_notice {
+            self.volatile_context(req)
+        } else {
+            self.turn_evidence(req, !req.inner_habit())
+        };
         let inner_model = req.inner_habit().then_some(model);
         let rest = Arc::new(rest::Rest::new(
             self,
@@ -5739,20 +5881,25 @@ impl Daemon {
             saved
         };
         let hooks = Arc::new(self.hooks()?);
-        let active_tools = self.with_experiments(
-            shared,
-            &req.session,
-            Arc::new(CompositeTools::new(vec![
-                rest.clone(),
-                rest.watch(self.tools_with_subagents(
-                    shared,
-                    &hooks,
-                    self.subagent_turn_config(req, model_name, &evidence),
-                    child_model,
-                )),
-                Arc::clone(&chat_history) as Arc<dyn ToolExecutor>,
-            ])),
-        );
+        let active_tools: Arc<dyn ToolExecutor> = if private_notice {
+            // A receipt is for orientation only. It cannot look up the request or send a reply.
+            rest.clone()
+        } else {
+            self.with_experiments(
+                shared,
+                &req.session,
+                Arc::new(CompositeTools::new(vec![
+                    rest.clone(),
+                    rest.watch(self.tools_with_subagents(
+                        shared,
+                        &hooks,
+                        self.subagent_turn_config(req, model_name, &evidence),
+                        child_model,
+                    )),
+                    Arc::clone(&chat_history) as Arc<dyn ToolExecutor>,
+                ])),
+            )
+        };
         let mut cfg = self.conversation_turn_config(req, model_name);
         if cut_off.is_some() {
             wrote_already(&mut cfg, &resume::delivered(&history, key));
@@ -5777,13 +5924,15 @@ impl Daemon {
             &rng,
         );
         let injected = ouro_core::turn::session_start(&opening, &cfg);
-        push_line(&mut evidence, &injected.join("\n"));
+        if !private_notice {
+            push_line(&mut evidence, &injected.join("\n"));
+        }
         let user_message = match cut_off {
             Some((_, ask)) => Message::user_text(ask),
             None => self.build_user_message(req),
         };
         // What the agent's desk already says about this, read once for the whole turn.
-        let desk = (req.transport.as_deref() != Some("subagent"))
+        let desk = (!private_notice && req.transport.as_deref() != Some("subagent"))
             .then(|| {
                 Desk::seen_by(
                     &self.view(req, &shared.arc, &req.session),
@@ -5810,7 +5959,9 @@ impl Daemon {
             report.undelivered_guidance = undelivered;
             return Ok(self.finish(&cfg, report));
         }
-        push_line(&mut evidence, &started.injected_context.join("\n"));
+        if !private_notice {
+            push_line(&mut evidence, &started.injected_context.join("\n"));
+        }
         // Only an admitted habit consumes a reading. A blocked turn or approval replay
         // must not advance the baseline or claim to have shown a notice.
         if let Some(provider) = inner_model {
@@ -5917,14 +6068,22 @@ impl Daemon {
             &req.session,
             self.clock.now_ms(),
         );
-        let mut waiting = outbound_record::waiting_guidance(self.bundle().root(), &req.session);
+        let mut waiting = outbound_record::waiting_guidance(
+            self.bundle().root(),
+            &shared.arc,
+            &req.session,
+            &cancel,
+        );
         let mut news = |history: &[Message]| {
-            let mut news = waiting(history);
+            if private_notice {
+                return Ok(Vec::new());
+            }
+            let mut news = waiting(history)?;
             news.extend(self.news(req, &shared.arc));
             let related = desk.as_ref().map(|desk| desk.news(history, &self.redactor));
             news.extend(related.into_iter().flatten());
             news.extend(own_jobs.news(history));
-            news
+            Ok(news)
         };
         let observer = TurnObserver {
             // Reborrowed so the observer's lifetime can be the local checkpoint's.
@@ -5932,9 +6091,20 @@ impl Daemon {
             on_step_complete: Some(&mut checkpoint),
             news: Some(&mut news),
         };
+        account_idle_notes(&cancel, &history[..mine]);
+        resume::restore_read_notes(&history[mine..], key, &cancel);
         let outcome = run_turn_observed(&deps, &cfg, &mut history, user_message, observer);
+        let refused = match &outcome {
+            Err(TurnError::Model(ModelError::Refused(reason))) => {
+                Some(self.settle_refusal(req, key, reason, &history, listing.as_mut(), false))
+            }
+            _ => None,
+        };
         own_jobs.end(&history, outcome.as_ref().is_ok_and(answered_or_waits));
         ouro_core::turn::turn_end(&deps, &cfg, sense, &outcome);
+        if let Some(result) = refused {
+            return result.map(|r| self.finish(&cfg, r));
+        }
         let undelivered = listing.as_mut().map_or(0, OwnTurnListing::settle);
         let before = kept.len() + trim.messages_dropped;
         let outcome =
@@ -6337,7 +6507,23 @@ impl Daemon {
         };
         // The turn goes on under the board it started with; what came since is its news.
         let mut evidence = self.turn_evidence(req, false);
-        let opened = resume::opened(&history);
+        let checkpoint = match shared.arc.get(&answer.checkpoint_id) {
+            Ok(checkpoint) => checkpoint,
+            Err(error) => return early_err(TurnError::Approval(error).into()),
+        };
+        let origin = checkpoint
+            .as_ref()
+            .and_then(|cp| cp.assistant_message_id.as_deref())
+            .and_then(|id| {
+                history
+                    .iter()
+                    .rposition(|m| m.role == Role::Assistant && m.id.as_deref() == Some(id))
+            });
+        let opened = resume::opened(origin.map_or(&history[..], |i| &history[..=i]));
+        let original_key = history
+            .get(opened)
+            .and_then(resume::turn_key)
+            .map(str::to_owned);
         let rest = Arc::new(rest::Rest::new(
             self,
             shared.arc.clone(),
@@ -6385,11 +6571,34 @@ impl Daemon {
         );
         let rng = OsRng;
         let (cancel, mut listing) = self.open_mailbox(&req.session, mailbox);
+        let approvals = if listing.is_some()
+            && let Some(key) = original_key.as_deref()
+        {
+            let origin = match shared.arc.turn_origin(key) {
+                Ok(origin) => origin,
+                Err(error) => return early_err(error.into()),
+            };
+            if let Some(origin) = origin {
+                let notice = match self.direct_notice(&shared.arc, req, key, origin) {
+                    Ok(notice) => notice,
+                    Err(error) => return early_err(error),
+                };
+                Some(
+                    shared
+                        .arc
+                        .for_direct_approval(&answer.checkpoint_id, key, notice),
+                )
+            } else {
+                None
+            }
+        } else {
+            None
+        };
         let deps = self.deps(
             &looped,
             active_tools.as_ref(),
             &hooks,
-            &shared.arc,
+            approvals.as_ref().unwrap_or(&shared.arc),
             &cancel,
             &rng,
         );
@@ -6433,9 +6642,14 @@ impl Daemon {
             &req.session,
             self.clock.now_ms(),
         );
-        let mut waiting = outbound_record::waiting_guidance(self.bundle().root(), &req.session);
+        let mut waiting = outbound_record::waiting_guidance(
+            self.bundle().root(),
+            &shared.arc,
+            &req.session,
+            &cancel,
+        );
         let mut news = |history: &[Message]| {
-            let mut news = waiting(history);
+            let mut news = waiting(history)?;
             news.extend(own_jobs.news(history));
             let said = view.news(self.clock.now_ms());
             news.extend(said.map(|text| self.redactor.redact(&text)));
@@ -6445,7 +6659,7 @@ impl Daemon {
                     .into_iter()
                     .flatten(),
             );
-            news
+            Ok(news)
         };
         let observer = TurnObserver {
             news: Some(&mut news),
@@ -6456,6 +6670,10 @@ impl Daemon {
         if cancel.is_cancelled() && !declining_unanswered {
             return early_err(TurnError::Model(ModelError::Cancelled).into());
         }
+        account_idle_notes(&cancel, &history[..opened]);
+        if let Some(key) = original_key.as_deref() {
+            resume::restore_read_notes(&history, key, &cancel);
+        }
         let resume = resume_turn_durable(
             &deps,
             &cfg,
@@ -6464,12 +6682,46 @@ impl Daemon {
             observer,
             Some(&mut commit_history),
         );
+        #[cfg(test)]
+        if resume.checkpoint_retired
+            && matches!(
+                &resume.result,
+                Err(TurnError::Model(ModelError::Refused(_)))
+            )
+            && TEST_STOP_AFTER_REFUSAL_RETIRE.with(|stop| stop.replace(false))
+        {
+            return early_err(DaemonError::ControlApi("stopped after retirement".into()));
+        }
+        let refused = match (&resume.result, original_key.as_deref()) {
+            (Err(TurnError::Model(ModelError::Refused(reason))), Some(key))
+                if resume.checkpoint_retired =>
+            {
+                let result = if listing.is_some() {
+                    self.settle_refusal(req, key, reason, &history, listing.as_mut(), true)
+                } else {
+                    // The host closes the original and the approval reply in one transaction.
+                    let mut result = report(key, "refused", REFUSAL_REPLY);
+                    result.refusal_code = ModelError::refusal_category(reason).map(str::to_owned);
+                    result.delivered = resume::delivered(&history, key);
+                    Ok(result)
+                };
+                Some(result)
+            }
+            _ => None,
+        };
         let finished = resume.result.as_ref().is_ok_and(answered_or_waits);
         own_jobs.end(&history, finished);
         ouro_core::turn::turn_end(&deps, &cfg, turn_sense(req), &resume.result);
         let undelivered = listing.as_mut().map_or(0, OwnTurnListing::settle);
         let disposition = resume.disposition;
         let checkpoint_retired = resume.checkpoint_retired;
+        if let Some(result) = refused {
+            return DaemonResumeOutcome {
+                disposition,
+                checkpoint_retired,
+                result,
+            };
+        }
         let outcome = match resume.result {
             Ok(outcome) => outcome,
             Err(TurnError::HistoryPersist(detail)) => {
@@ -6657,6 +6909,412 @@ mod approval_durability_tests {
         .unwrap();
         std::fs::write(root.join("psyche/SOUL.md"), "Truthful and reversible.").unwrap();
         root
+    }
+
+    #[test]
+    fn direct_approval_refusal_is_visible_before_the_daemon_finishes_settlement() {
+        for transport in ["mcp", "cli"] {
+            let dir = tempfile::tempdir().unwrap();
+            let root = make_test_bundle(dir.path());
+            let runs = Arc::new(AtomicUsize::new(0));
+            let d = Daemon::open(&root)
+                .unwrap()
+                .with_tools(Box::new(DeployOnceTool(runs.clone())));
+            let mut req = TurnRequest::new("review", "PRIVATE_DIRECT_REQUEST");
+            req.inbound_key = Some("original".into());
+            req.transport = Some(transport.into());
+            req.trust = Trust::Family;
+            let first = SuspendThenOutageModel {
+                outage: AtomicBool::new(false),
+            };
+            let card = d.run_turn(&req, &first).unwrap().approval.unwrap();
+            let answer = ApprovalAnswer {
+                checkpoint_id: card["checkpoint_id"].as_str().unwrap().into(),
+                digest: card["digest"].as_str().unwrap().into(),
+                approved: true,
+                actor_trust: Trust::Family,
+            };
+            let refusing =
+                ouro_mind::testing::ScriptedModel::failing(ModelError::Refused("safety".into()));
+            TEST_STOP_AFTER_REFUSAL_RETIRE.with(|stop| stop.set(true));
+            let error = d
+                .decide_approval(&answer, None, LaneName::Outward, &refusing)
+                .unwrap_err();
+            assert!(error.to_string().contains("stopped after retirement"));
+            drop(d);
+            let restarted = Daemon::open(&root).unwrap();
+            let store = restarted.arc_store().unwrap();
+            assert_eq!(
+                store
+                    .get_approval_checkpoint_and_disposition(&answer.checkpoint_id)
+                    .unwrap(),
+                (None, Some(ApprovalDisposition::Executed))
+            );
+            // The first reader after a restart must be safe, without a repair pass.
+            assert!(
+                !restarted
+                    .read_conversation(&req.session)
+                    .unwrap()
+                    .to_string()
+                    .contains("PRIVATE_DIRECT_REQUEST")
+            );
+            assert!(store.turn_refused("original").unwrap());
+            assert_eq!(store.list_scheduled_tasks().unwrap().len(), 1);
+            assert_eq!(
+                store.take_refusal_receipts(&req.session, None, 1).unwrap(),
+                usize::from(transport == "mcp")
+            );
+            assert_eq!(
+                store.take_refusal_receipts(&req.session, None, 2).unwrap(),
+                0
+            );
+            assert_eq!(restarted.turn_end(&req).unwrap().unwrap().status, "refused");
+            assert_eq!(
+                restarted.run_turn(&req, &refusing).unwrap().status,
+                "refused"
+            );
+            assert_eq!(refusing.call_count(), 1);
+            assert_eq!(runs.load(Ordering::SeqCst), 1);
+        }
+    }
+
+    #[test]
+    fn a_live_steer_consumed_before_approval_stays_masked_after_refusal() {
+        check_live_steer_after_approval(false);
+    }
+
+    #[test]
+    fn a_sense_crash_at_retirement_keeps_consumed_guidance_out_of_peek() {
+        check_live_steer_after_approval(true);
+    }
+
+    fn check_live_steer_after_approval(crash_before_host_settlement: bool) {
+        let dir = tempfile::tempdir().unwrap();
+        let root = make_test_bundle(dir.path());
+        let d = Arc::new(
+            Daemon::open(&root)
+                .unwrap()
+                .with_extra_tools(Arc::new(DeployOnceTool(Arc::default()))),
+        );
+        let session = "mcp:local:review";
+        let mut req = TurnRequest::new(session, "review");
+        req.transport = Some("mcp".into());
+        req.inbound_key = Some("original".into());
+        req.trust = Trust::Family;
+        let helper = Arc::clone(&d);
+        let note = Arc::new(OnceLock::new());
+        let id = note.clone();
+        let model = ouro_mind::testing::ScriptedModel::new(Box::new(move |request, step| {
+            let call = if step == 0 {
+                let steer = ToolCall {
+                    id: "steer".into(),
+                    name: "steer_session".into(),
+                    input: json!({"session": session, "guidance": "LIVE_BEFORE_APPROVAL"}),
+                };
+                let result = helper
+                    .run_tool_unattended("helper", Trust::Family, &steer)
+                    .unwrap();
+                assert!(!result.is_error, "{}", result.content);
+                let receipt: Value = serde_json::from_str(&result.content).unwrap();
+                assert!(receipt["seen"].as_str().unwrap().contains("running turn"));
+                id.set(receipt["id"].as_str().unwrap().to_owned()).unwrap();
+                ContentBlock::tool_use("look", "sense_status", json!({}))
+            } else {
+                assert!(
+                    serde_json::to_string(request)
+                        .unwrap()
+                        .contains("LIVE_BEFORE_APPROVAL")
+                );
+                ContentBlock::tool_use("call-deploy", "deploy", json!({"release": "v9"}))
+            };
+            Ok(vec![
+                ModelEvent::Block(call),
+                ModelEvent::Stop(StopReason::ToolUse),
+            ])
+        }));
+        let card = d.run_turn(&req, &model).unwrap().approval.unwrap();
+        drop(model);
+        drop(d);
+        let d = Daemon::open(&root)
+            .unwrap()
+            .with_extra_tools(Arc::new(DeployOnceTool(Arc::default())));
+        let answer = ApprovalAnswer {
+            checkpoint_id: card["checkpoint_id"].as_str().unwrap().into(),
+            digest: card["digest"].as_str().unwrap().into(),
+            approved: true,
+            actor_trust: Trust::Family,
+        };
+        let refusing =
+            ouro_mind::testing::ScriptedModel::failing(ModelError::Refused("safety".into()));
+        if crash_before_host_settlement {
+            TEST_STOP_AFTER_REFUSAL_RETIRE.with(|stop| stop.set(true));
+            let result = d.resume_with_cancel_arc_detailed(
+                &req,
+                &answer,
+                Arc::new(refusing),
+                CancelToken::new(),
+            );
+            assert!(
+                result
+                    .result
+                    .unwrap_err()
+                    .to_string()
+                    .contains("stopped after retirement")
+            );
+            let store = d.arc_store().unwrap();
+            assert_eq!(
+                store
+                    .retired_refusal(&answer.checkpoint_id)
+                    .unwrap()
+                    .as_deref(),
+                Some("safety")
+            );
+            assert!(store.list_scheduled_tasks().unwrap().is_empty());
+        } else {
+            assert_eq!(
+                d.decide_approval(&answer, None, LaneName::Outward, &refusing)
+                    .unwrap()
+                    .status,
+                "refused"
+            );
+        }
+        drop(d);
+        let d = Daemon::open(&root).unwrap();
+        let peek = d
+            .run_tool_unattended(
+                "helper",
+                Trust::Family,
+                &ToolCall {
+                    id: "peek".into(),
+                    name: "peek_session".into(),
+                    input: json!({"session":session}),
+                },
+            )
+            .unwrap();
+        assert!(
+            !peek.is_error && !peek.content.contains("LIVE_BEFORE_APPROVAL"),
+            "{}",
+            peek.content
+        );
+        let data: Value = serde_json::from_str(&peek.content).unwrap();
+        let entry = data["newest_first"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|item| item["id"] == note.get().unwrap().as_str())
+            .unwrap();
+        assert_eq!(entry["kind"], "steer_delivered");
+        assert_eq!(entry["text"], "[guidance for a refused turn]");
+    }
+
+    #[test]
+    fn an_uncommitted_approval_refusal_cannot_replace_another_owner_or_queue_a_notice() {
+        use ouro_core::policy::ApprovalError;
+        use ouro_sense_host::runner::{ApprovalDecision, TurnReply, TurnRunner};
+        for (sense, competing_owner) in [(false, true), (false, false), (true, true), (true, false)]
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let root = make_test_bundle(dir.path());
+            let runs = Arc::new(AtomicUsize::new(0));
+            let d = Arc::new(
+                Daemon::open(&root)
+                    .unwrap()
+                    .with_tools(Box::new(DeployOnceTool(runs.clone()))),
+            );
+            let mut req = TurnRequest::new("review", "review");
+            req.inbound_key = Some("original".into());
+            req.transport = Some("mcp".into());
+            req.trust = Trust::Family;
+            let first = SuspendThenOutageModel {
+                outage: AtomicBool::new(false),
+            };
+            let card = d.run_turn(&req, &first).unwrap().approval.unwrap();
+            let answer = ApprovalAnswer {
+                checkpoint_id: card["checkpoint_id"].as_str().unwrap().into(),
+                digest: card["digest"].as_str().unwrap().into(),
+                approved: true,
+                actor_trust: Trust::Family,
+            };
+            let id = answer.checkpoint_id.clone();
+            let winner = ArcStore::open_bundle(&root).unwrap();
+            let refusing = Arc::new(ouro_mind::testing::ScriptedModel::new(Box::new(
+                move |_, _| {
+                    if competing_owner {
+                        winner
+                            .retire_approval_with_disposition(&id, ApprovalDisposition::Executed)
+                            .unwrap();
+                    } else {
+                        rusqlite::Connection::open(winner.path())
+                            .unwrap()
+                            .execute_batch(
+                                "CREATE TRIGGER fail_retire BEFORE INSERT ON side_effect_payloads
+                                 WHEN NEW.idempotency_key LIKE 'approval_refusal:%'
+                                 BEGIN SELECT RAISE(ABORT, 'retirement write failed'); END;",
+                            )
+                            .unwrap();
+                    }
+                    Err(ModelError::Refused("safety".into()))
+                },
+            )));
+            if sense {
+                let runner = crate::sense_bridge::DaemonTurnRunner::new(
+                    d.clone(),
+                    refusing.clone(),
+                    LaneName::Outward,
+                );
+                let result = runner.resume_with_disposition(
+                    &req.session,
+                    &ApprovalDecision {
+                        checkpoint_id: answer.checkpoint_id.clone(),
+                        digest: answer.digest.clone(),
+                        approved: true,
+                        actor_trust: Trust::Family,
+                        reply_to: None,
+                    },
+                    &CancelToken::new(),
+                );
+                assert!(!result.checkpoint_retired);
+                assert_eq!(result.reply, TurnReply::RefusalUnconfirmed);
+            } else {
+                let err = d
+                    .decide_approval(&answer, None, LaneName::Outward, refusing.as_ref())
+                    .unwrap_err();
+                let DaemonError::Turn(TurnError::RefusalRetirement(cause)) = err else {
+                    panic!("expected a refusal retirement error, got {err:?}");
+                };
+                match cause {
+                    ApprovalError::AlreadyClaimed(_) => assert!(competing_owner),
+                    ApprovalError::Store(text) => {
+                        assert!(!competing_owner && text.contains("retirement write failed"))
+                    }
+                    other => panic!("unexpected retirement cause: {other:?}"),
+                }
+            }
+            let store = d.arc_store().unwrap();
+            let (checkpoint, disposition) = store
+                .get_approval_checkpoint_and_disposition(&answer.checkpoint_id)
+                .unwrap();
+            assert_eq!(
+                disposition,
+                competing_owner.then_some(ApprovalDisposition::Executed)
+            );
+            assert_eq!(checkpoint.is_some(), !competing_owner);
+            assert_eq!(store.retired_refusal(&answer.checkpoint_id).unwrap(), None);
+            assert!(!store.turn_refused("original").unwrap());
+            assert_eq!(
+                store.take_refusal_receipts(&req.session, None, 1).unwrap(),
+                0
+            );
+            assert!(store.list_scheduled_tasks().unwrap().is_empty());
+            assert_eq!(runs.load(Ordering::SeqCst), 1);
+            assert_eq!(refusing.call_count(), 1);
+        }
+    }
+
+    #[test]
+    fn a_refusal_after_approval_keeps_the_effect_and_never_resumes_it_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let root = make_test_bundle(dir.path());
+        let open = || {
+            Daemon::open(&root)
+                .unwrap()
+                .with_tools(Box::new(DeployOnceTool(calls.clone())))
+        };
+        let daemon = open();
+        let mut req = TurnRequest::new("mcp:local:test", "ORIGINAL_ONLY");
+        req.transport = Some("mcp".into());
+        req.inbound_key = Some("paused".into());
+        req.trust = Trust::Family;
+        let note_for = |session, id, text| {
+            daemon
+                .outbound_recorder("steer_session")
+                .note(session, "helper", id, text, daemon.clock().now_ms())
+                .0
+        };
+        let earlier = note_for(&req.session, "earlier", "EARLIER_NOTE");
+        daemon
+            .run_turn(&TurnRequest::new(&req.session, "hello"), &SyntheticModel)
+            .unwrap();
+        let idle = note_for(&req.session, "idle", "IDLE_BEFORE_APPROVAL");
+        let other = note_for("mcp:local:other", "other", "OTHER_NOTE");
+        let first = SuspendThenOutageModel {
+            outage: AtomicBool::new(false),
+        };
+        let approval = daemon.run_turn(&req, &first).unwrap().approval.unwrap();
+        let answer = ApprovalAnswer {
+            checkpoint_id: approval["checkpoint_id"].as_str().unwrap().into(),
+            digest: approval["digest"].as_str().unwrap().into(),
+            approved: true,
+            actor_trust: Trust::Family,
+        };
+        let (note, _, _) = daemon.outbound_recorder("steer_session").note(
+            &req.session,
+            "helper",
+            "note1",
+            "WAITING_AT_APPROVAL",
+            daemon.clock().now_ms(),
+        );
+        drop(daemon);
+        let daemon = open();
+        let refusing =
+            ouro_mind::testing::ScriptedModel::failing(ModelError::Refused("safety".into()));
+        let ended = daemon
+            .decide_approval(&answer, None, LaneName::Outward, &refusing)
+            .unwrap();
+        assert_eq!(ended.status, "refused");
+        assert_eq!(daemon.turn_end(&req).unwrap().unwrap().status, "refused");
+        assert_eq!(daemon.run_turn(&req, &first).unwrap().status, "refused");
+        assert!(
+            daemon
+                .arc_store()
+                .unwrap()
+                .get(&answer.checkpoint_id)
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert_eq!(refusing.call_count(), 1);
+        let store = daemon.arc_store().unwrap();
+        assert_eq!(store.refused_steer_read(&idle).unwrap(), Some(true));
+        assert_eq!(store.refused_steer_read(&earlier).unwrap(), None);
+        assert_eq!(store.refused_steer_read(&other).unwrap(), None);
+        assert!(
+            serde_json::to_string(&refusing.requests()[0])
+                .unwrap()
+                .contains("WAITING_AT_APPROVAL")
+        );
+        assert_eq!(
+            daemon
+                .arc_store()
+                .unwrap()
+                .refused_steer_read(&note)
+                .unwrap(),
+            Some(true)
+        );
+        let next = ouro_mind::testing::ScriptedModel::new(Box::new(|_, _| {
+            Ok(vec![
+                ModelEvent::TextDelta("ok".into()),
+                ModelEvent::Stop(StopReason::EndTurn),
+            ])
+        }));
+        daemon
+            .run_turn(&TurnRequest::new(&req.session, "next"), &next)
+            .unwrap();
+        let prompt = serde_json::to_string(&next.requests()[0]).unwrap();
+        assert!(
+            !prompt.contains("WAITING_AT_APPROVAL") && !prompt.contains("IDLE_BEFORE_APPROVAL")
+        );
+        assert!(prompt.contains("EARLIER_NOTE"));
+        assert_eq!(
+            daemon
+                .arc_store()
+                .unwrap()
+                .list_scheduled_tasks()
+                .unwrap()
+                .len(),
+            1
+        );
     }
 
     #[cfg(windows)]

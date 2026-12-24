@@ -36,7 +36,7 @@ use crate::{
     session_history_path, write_session_history_raw,
 };
 use ouro_arc::{ArcStore, Moment, OutboundHistoryCommit};
-use ouro_core::{Clock, ContentBlock, Message, OsRng, Role, random_hex};
+use ouro_core::{CancelToken, Clock, ContentBlock, Message, OsRng, Role, random_hex};
 use ouro_mind::prompt::neutralize_turn_context_tags;
 use ouro_sense_host::host::Host;
 use ouro_sense_host::media::OutboundMedia;
@@ -117,6 +117,9 @@ struct PendingRecord {
     /// `text` is a note from another of the agent's sessions, not something the chat was sent.
     #[serde(default)]
     note: bool,
+    /// Older writers gave the file a delivery ID but checkpointed only its words.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    tracks_note_id: bool,
 }
 
 /// How a note from another of the agent's sessions starts.
@@ -146,16 +149,24 @@ pub(crate) fn note_read(
         .iter()
         .any(|(_, record)| record.delivery_id == steer.key);
     let history = load_session_history_authoritative(arc, &steer.session, bundle_root)?.messages;
-    let text = note_text(from, steer.at_ms, &steer.text);
-    let after = (0..history.len())
-        .rev()
-        .find(|i| holds_guidance(&history[*i..=*i], &text));
-    Ok(match after {
-        Some(at) => history[at..]
+    let after = history.iter().rposition(|m| holds_note(m, &steer.key));
+    if after.is_none() && queued {
+        return Ok(false);
+    }
+    // While an ID is pending, identical words alone aren't a delivery receipt.
+    let after = after.or_else(|| {
+        let text = note_text(from, steer.at_ms, &steer.text);
+        history.iter().rposition(|m| {
+            m.read_notes.is_empty()
+                && !m.id.as_deref().is_some_and(|id| id.starts_with("note:"))
+                && holds_guidance(std::slice::from_ref(m), &text)
+        })
+    });
+    Ok(after.is_none_or(|at| {
+        history[at..]
             .iter()
-            .any(|m| m.role == Role::Assistant && !m.proactive_outbound),
-        None => !queued,
-    })
+            .any(|m| m.role == Role::Assistant && !m.proactive_outbound)
+    }))
 }
 
 /// The guidance a turn running in the conversation gets for a send, written as the turn's history
@@ -316,6 +327,7 @@ impl OutboundRecorder {
             sent_at_ms: self.clock.now_ms(),
             guidance: guidance.map(str::to_string),
             note: false,
+            tracks_note_id: false,
         })
     }
 
@@ -342,6 +354,7 @@ impl OutboundRecorder {
             sent_at_ms,
             guidance: Some(text.clone()),
             note: true,
+            tracks_note_id: true,
         });
         (id, text, record)
     }
@@ -405,6 +418,26 @@ fn holds_guidance(history: &[Message], guidance: &str) -> bool {
         .filter(|m| m.role == Role::User)
         .flat_map(|m| &m.content)
         .any(|b| matches!(b, ContentBlock::Text { text, .. } if text == guidance))
+}
+
+fn holds_note(message: &Message, id: &str) -> bool {
+    message.id.as_deref() == Some(id) || message.read_notes.iter().any(|read| read == id)
+}
+
+impl PendingRecord {
+    fn already_in(&self, history: &[Message]) -> bool {
+        if self.note {
+            let matched = history.iter().any(|m| holds_note(m, &self.delivery_id));
+            // A resumed opening may acquire other IDs after upgrade. Only the
+            // pending writer tells us whether this note could be text-only.
+            if matched || self.tracks_note_id {
+                return matched;
+            }
+        }
+        self.guidance
+            .as_deref()
+            .is_some_and(|text| holds_guidance(history, text))
+    }
 }
 
 fn pending_dir(bundle_root: &Path, session: &str) -> PathBuf {
@@ -477,6 +510,7 @@ pub(crate) fn keep_unsaved(
             text,
             sent_at_ms: now_ms,
             note: true,
+            tracks_note_id: true,
         },
     )
 }
@@ -535,15 +569,42 @@ fn load_pending(
 /// while that call has no result. It is news, because steering would skip a call just approved.
 pub(crate) fn waiting_guidance(
     bundle_root: &Path,
+    arc: &ArcStore,
     session: &str,
-) -> impl FnMut(&[Message]) -> Vec<String> {
+    cancel: &CancelToken,
+) -> impl FnMut(&[Message]) -> Result<Vec<String>, String> {
     let mut waiting = Some(bundle_root);
     move |history| {
-        let root = waiting.take();
-        let pending = root.and_then(|root| load_pending(root, session).ok());
-        let guidance = pending.into_iter().flatten().map(|(_, r)| r.guidance);
-        let guidance = guidance.flatten().filter(|g| !holds_guidance(history, g));
-        guidance.collect()
+        let Some(root) = waiting.take() else {
+            return Ok(Vec::new());
+        };
+        let pending = load_pending(root, session)?;
+        let mut ready = Vec::new();
+        for (_, record) in pending {
+            if record.already_in(history) {
+                continue;
+            }
+            if record.note
+                && arc
+                    .refused_steer_read(&record.delivery_id)
+                    .map_err(|e| e.to_string())?
+                    .is_some()
+            {
+                continue;
+            }
+            if let Some(words) = record.guidance {
+                ready.push((record.note.then_some(record.delivery_id), words));
+            }
+        }
+        // Finish every fallible read before claiming anything. A live producer
+        // can win right up to this point, including while the journal is read.
+        Ok(ready
+            .into_iter()
+            .filter_map(|(id, words)| {
+                id.is_none_or(|id| cancel.claim_pending_note(&id))
+                    .then_some(words)
+            })
+            .collect())
     }
 }
 
@@ -582,15 +643,19 @@ pub(crate) fn drain_pending_with_store(
         }
         let before = history.len();
         for (_, record) in &pending {
-            if record
-                .guidance
-                .as_deref()
-                .is_some_and(|g| holds_guidance(&history[..before], g))
+            if record.note
+                && arc
+                    .refused_steer_read(&record.delivery_id)
+                    .map_err(|e| e.to_string())?
+                    .is_some()
             {
                 continue;
             }
+            if record.already_in(&history[..before]) {
+                continue;
+            }
             history.push(if record.note {
-                Message::user_text(&record.text)
+                Message::user_text(&record.text).with_id(&record.delivery_id)
             } else {
                 Message::assistant_text(recorded_text(&record.via, &record.text))
                     .with_proactive_outbound()
@@ -650,20 +715,137 @@ mod tests {
             sent_at_ms,
             guidance: None,
             note: false,
+            tracks_note_id: false,
         }
+    }
+
+    #[test]
+    fn a_legacy_checkpoint_suppresses_only_its_own_pending_note_on_upgrade() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let arc = Arc::new(ArcStore::open_bundle(root).unwrap());
+        let session = "mcp:local:cut";
+        let words = "[from your own session helper at 1970-01-01T00:00:00Z] same words";
+        // The old writer saved guidance before calling the model. Its pending
+        // file survived the crash, but the checkpoint had no ID for the note.
+        let checkpoint = json!([{"role":"user", "id":"turn:cut", "content":[
+            {"type":"text", "text":"continue"}, {"type":"text", "text":words}
+        ]}]);
+        arc.put_session_history_blob_cas(session, &checkpoint.to_string(), 0)
+            .unwrap()
+            .unwrap();
+        let folder = pending_dir(root, session);
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(
+            folder.join("legacy.json"),
+            json!({"session":session, "delivery_id":"note:helper:1", "via":"send_message",
+                "text":words, "sent_at_ms":0, "guidance":words, "note":true})
+            .to_string(),
+        )
+        .unwrap();
+
+        let locks: SessionLocks = Arc::new(Mutex::new(HashMap::new()));
+        let lock = lock_for_session(&locks, session);
+        let guard = lock.lock().unwrap();
+        let recorder = OutboundRecorder::new(
+            root,
+            locks,
+            Arc::new(ouro_core::ManualClock::new(0)),
+            "send_message",
+        )
+        .with_store(arc.clone());
+        let (id, text, state) = recorder.note(session, "helper", "2", "same words", 0);
+        assert_eq!(state, SessionRecord::Deferred);
+        assert_eq!(text, words);
+        let history = load_session_history_authoritative(&arc, session, root)
+            .unwrap()
+            .messages;
+        let cancel = CancelToken::new();
+        let mut waiting = waiting_guidance(root, &arc, session, &cancel);
+        assert_eq!(waiting(&history).unwrap(), [words]);
+        assert_eq!(cancel.steer_notes().read, [id.clone()]);
+
+        // A resumed approval can add a new ID to the old opening before drain.
+        let mut resumed = history.clone();
+        resumed[0].read_notes.push(id.clone());
+        resumed[0].content.push(ContentBlock::text(words));
+        let next = CancelToken::new();
+        assert!(
+            waiting_guidance(root, &arc, session, &next)(&resumed)
+                .unwrap()
+                .is_empty()
+        );
+
+        // A restart before that preview commits takes the other path, the drain.
+        let drained = drain_pending_with_store(root, &arc, session).unwrap();
+        assert!(drained.iter().any(|key| key == "note:helper:1"));
+        drop(guard);
+        let saved = load_session_history_authoritative(&arc, session, root)
+            .unwrap()
+            .messages;
+        assert_eq!(
+            saved,
+            [history[0].clone(), Message::user_text(words).with_id(id)]
+        );
+        assert!(!has_pending_records(root, session).unwrap());
+    }
+
+    #[test]
+    fn a_different_pending_id_is_not_masked_by_identical_words_in_history() {
+        let dir = tempfile::tempdir().unwrap();
+        let arc = ArcStore::open_bundle(dir.path()).unwrap();
+        let cancel = CancelToken::new();
+        let words = note_text("helper", 1, "same words");
+        let mut prior = Message::user_text("earlier").with_id("turn:other");
+        prior.read_notes.push("note:helper:old".into());
+        // The ID is on the opening, the words on a later step.
+        let history = [
+            prior,
+            Message::user_text(&words),
+            Message::assistant_text("earlier answer"),
+        ];
+        arc.put_session_history_blob_cas("s", &serde_json::to_string(&history).unwrap(), 0)
+            .unwrap()
+            .unwrap();
+        let mut pending = record("s", "note:helper:new", &words, 1);
+        pending.note = true;
+        pending.tracks_note_id = true;
+        pending.guidance = Some(pending.text.clone());
+        write_pending(dir.path(), &pending).unwrap();
+        arc.record_steer(&pending.delivery_id, "s", "same words", 1)
+            .unwrap();
+        let steer = arc.steers().unwrap().pop().unwrap();
+        assert!(!note_read(dir.path(), &arc, "helper", &steer).unwrap());
+        let mut waiting = waiting_guidance(dir.path(), &arc, "s", &cancel);
+        assert_eq!(waiting(&history).unwrap(), [words]);
+        assert_eq!(cancel.steer_notes().read, ["note:helper:new"]);
     }
 
     #[test]
     fn guidance_a_turn_already_took_does_not_wait_for_it_again() {
         let dir = tempfile::tempdir().unwrap();
+        let arc = ArcStore::open_bundle(dir.path()).unwrap();
+        let cancel = CancelToken::new();
+        let mut waiting = waiting_guidance(dir.path(), &arc, "s", &cancel);
         for (id, text) in [("a", "taken"), ("b", "still waiting")] {
             let mut pending = record("s", id, text, 1);
             pending.guidance = Some(text.into());
             write_pending(dir.path(), &pending).unwrap();
         }
+        let mut note = record("s", "note:helper:1", "late note", 2);
+        note.note = true;
+        note.guidance = Some(note.text.clone());
+        write_pending(dir.path(), &note).unwrap();
+        let mut already_live = record("s", "note:helper:2", "live", 3);
+        already_live.note = true;
+        already_live.guidance = Some(already_live.text.clone());
+        write_pending(dir.path(), &already_live).unwrap();
+        cancel.steer_note("live", Some(&already_live.delivery_id));
         let history = [Message::user_text("taken")];
-        let waiting = waiting_guidance(dir.path(), "s")(&history);
-        assert_eq!(waiting, ["still waiting"]);
+        assert_eq!(waiting(&history).unwrap(), ["still waiting", "late note"]);
+        assert!(waiting(&[]).unwrap().is_empty());
+        assert_eq!(cancel.steer_notes().read, ["note:helper:1"]);
+        assert_eq!(cancel.take_steering(), ["live"]);
     }
 
     fn history_texts(root: &Path, session: &str) -> Vec<String> {

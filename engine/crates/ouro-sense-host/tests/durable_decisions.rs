@@ -1225,6 +1225,8 @@ enum ResumeCrash {
 struct CrashableShipModel {
     inner: ShipModel,
     crash_on_post_tool: AtomicBool,
+    refuse_on_post_tool: AtomicBool,
+    takeover: Mutex<Option<(ArcStore, String, bool)>>,
 }
 
 impl CrashableShipModel {
@@ -1232,6 +1234,8 @@ impl CrashableShipModel {
         Self {
             inner: ShipModel::default(),
             crash_on_post_tool: AtomicBool::new(crash_on_post_tool),
+            refuse_on_post_tool: AtomicBool::new(false),
+            takeover: Mutex::new(None),
         }
     }
 }
@@ -1249,6 +1253,28 @@ impl ModelExecutor for CrashableShipModel {
         });
         if has_tool_result && self.crash_on_post_tool.swap(false, Ordering::SeqCst) {
             panic!("simulated daemon crash during post-tool model step");
+        }
+        if has_tool_result && self.refuse_on_post_tool.swap(false, Ordering::SeqCst) {
+            if let Some((winner, id, retire)) = self.takeover.lock().unwrap().take() {
+                let current = winner.get_with_generation(&id).unwrap().unwrap();
+                if retire {
+                    winner
+                        .retire_approval_with_disposition(&id, ApprovalDisposition::Executed)
+                        .unwrap();
+                } else {
+                    let mut claimed = current.checkpoint;
+                    let ApprovalStage::Executed { claim_id, .. } = &mut claimed.stage else {
+                        panic!("tool was not committed before takeover");
+                    };
+                    *claim_id = "other-owner".into();
+                    assert!(
+                        winner
+                            .compare_and_swap_approval(current.generation, &claimed)
+                            .unwrap()
+                    );
+                }
+            }
+            return Err(ModelError::Refused("safety".into()));
         }
         self.inner.complete(request, cancel)
     }
@@ -1391,6 +1417,9 @@ impl DiskCoreRunner {
 
 impl TurnRunner for DiskCoreRunner {
     fn run(&self, req: &TurnRequest, _on_delta: &mut dyn FnMut(&str)) -> TurnReply {
+        if self.model.refuse_on_post_tool.load(Ordering::SeqCst) {
+            req.cancel.read_note("note:helper:live");
+        }
         let user = Message::user_text(req.text.clone());
         self.drive(
             &req.session_id,
@@ -1535,6 +1564,329 @@ fn crash_after_checkpoint_consumed(how: Approve) {
     assert_eq!(attr(&replayed[0], "kind"), "approval");
     assert_eq!(attr(&replayed[0], "how"), "carry_on");
     stop(second, client);
+}
+
+#[test]
+fn a_refusal_survives_retirement_before_the_host_records_resume() {
+    let dir = tempfile::tempdir().unwrap();
+    let sessions = dir.path().join("sessions");
+    let clock = Arc::new(ManualClock::new(START_MS));
+    let tool = Arc::new(DeployTool::default());
+    let runner = |crash| {
+        DiskCoreRunner::new(
+            ArcStore::open_bundle(dir.path()).unwrap(),
+            sessions.clone(),
+            tool.clone(),
+            clock.clone(),
+            crash,
+        )
+    };
+    let before = runner(ResumeCrash::AfterCheckpointConsumed);
+    before
+        .model
+        .refuse_on_post_tool
+        .store(true, Ordering::SeqCst);
+    let first = host_on(dir.path(), &clock, before.clone());
+    let (client, rec) = connected(&first);
+    first
+        .store
+        .record_steer(
+            "note:helper:live",
+            "chat-dm:c1",
+            "PRIVATE_LIVE_NOTE",
+            START_MS,
+        )
+        .unwrap();
+    first
+        .store
+        .record_steer("note:helper:other", "chat-dm:c1", "UNRELATED", START_MS)
+        .unwrap();
+    client.send_inbound(&dm("m1", "ship v7")).unwrap();
+    assert!(first.host.wait_idle(T));
+    let id = first.store.list_approvals(None).unwrap()[0].id.clone();
+    client.send_inbound(&dm("m2", "1")).unwrap();
+    assert!(first.host.wait_idle(T));
+    assert!(before.crashed.load(Ordering::SeqCst));
+    assert!(!before.model.refuse_on_post_tool.load(Ordering::SeqCst));
+    assert_eq!(tool.runs.load(Ordering::SeqCst), 1);
+    let (checkpoint, disposition) = first
+        .store
+        .get_approval_checkpoint_and_disposition(&id)
+        .unwrap();
+    assert!(checkpoint.is_none());
+    assert_eq!(
+        disposition,
+        Some(ouro_core::turn::ApprovalDisposition::Executed)
+    );
+    assert_eq!(
+        first.store.retired_refusal(&id).unwrap().as_deref(),
+        Some("safety")
+    );
+    assert_eq!(
+        first.store.refused_steer_read("note:helper:live").unwrap(),
+        Some(true)
+    );
+    assert!(
+        first
+            .store
+            .side_effect_payload(&format!("decisions:resumed:{}", turn_key("m2")))
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(turn(&first, "m2"), (TurnStatus::Pending, 1));
+    assert_eq!(rec.texts().len(), 1);
+    stop(first, client);
+    drop(before);
+
+    let after = runner(ResumeCrash::None);
+    let second = host_on(dir.path(), &clock, after.clone());
+    let (client, rec) = connected(&second);
+    wait_for("the approval reply is settled", || {
+        turn(&second, "m2").0 == TurnStatus::Completed
+    });
+    assert!(second.host.wait_idle(T));
+    assert_eq!(after.resumes(), 0);
+    assert!(
+        after.model.inner.asked.lock().unwrap().is_empty(),
+        "retired refusal reached the model again"
+    );
+    assert_eq!(tool.runs.load(Ordering::SeqCst), 1);
+    assert_eq!(rec.texts(), [ouro_sense_host::runner::REFUSAL_REPLY]);
+    assert_eq!(second.store.list_scheduled_tasks().unwrap().len(), 1);
+    assert!(second.store.turn_refused(&turn_key("m1")).unwrap());
+    assert!(second.store.turn_refused(&turn_key("m2")).unwrap());
+    assert_eq!(
+        second.store.refused_steer_read("note:helper:live").unwrap(),
+        Some(true)
+    );
+    assert_eq!(
+        second
+            .store
+            .refused_steer_read("note:helper:other")
+            .unwrap(),
+        None
+    );
+    assert_eq!(
+        second
+            .store
+            .turn_attempt(&turn_key("m1"))
+            .unwrap()
+            .unwrap()
+            .last_error
+            .as_deref(),
+        Some("safety")
+    );
+    stop(second, client);
+}
+
+#[test]
+fn a_lost_refusal_survives_a_crash_before_the_approval_answer_finishes() {
+    check_lost_refusal_after_crash(false);
+}
+
+#[test]
+fn a_stopped_approval_crashing_on_its_last_attempt_is_not_owed() {
+    check_lost_refusal_after_crash(true);
+}
+
+fn check_lost_refusal_after_crash(last_attempt: bool) {
+    for retired in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let clock = Arc::new(ManualClock::new(START_MS));
+        let tool = Arc::new(DeployTool::default());
+        let runner = |crash| {
+            DiskCoreRunner::new(
+                ArcStore::open_bundle(dir.path()).unwrap(),
+                dir.path().join("sessions"),
+                tool.clone(),
+                clock.clone(),
+                crash,
+            )
+        };
+        let before = runner(ResumeCrash::AfterCheckpointConsumed);
+        let first = if last_attempt {
+            host_on_with_attempts(dir.path(), &clock, before.clone(), 1)
+        } else {
+            host_on(dir.path(), &clock, before.clone())
+        };
+        let (client, rec) = connected(&first);
+        client.send_inbound(&dm("m1", "ship v7")).unwrap();
+        assert!(first.host.wait_idle(T));
+        let id = first.store.list_approvals(None).unwrap()[0].id.clone();
+        *before.model.takeover.lock().unwrap() = Some((
+            ArcStore::open_bundle(dir.path()).unwrap(),
+            id.clone(),
+            retired,
+        ));
+        before
+            .model
+            .refuse_on_post_tool
+            .store(true, Ordering::SeqCst);
+        client.send_inbound(&dm("m2", "1")).unwrap();
+        assert!(first.host.wait_idle(T));
+        assert!(before.crashed.load(Ordering::SeqCst));
+        assert!(!before.model.refuse_on_post_tool.load(Ordering::SeqCst));
+        assert_eq!(rec.texts().len(), 1);
+        let expected = if last_attempt {
+            TurnStatus::Abandoned
+        } else {
+            TurnStatus::Pending
+        };
+        assert_eq!(turn(&first, "m2"), (expected, 1));
+        assert_eq!(
+            first
+                .store
+                .side_effect_payload(&format!("decisions:refusal_stop:{}", turn_key("m2")))
+                .unwrap(),
+            Some(json!({}))
+        );
+        let winner = first
+            .store
+            .get_approval_checkpoint_and_disposition(&id)
+            .unwrap();
+        assert_eq!(winner.0.is_none(), retired);
+        assert_eq!(winner.1, retired.then_some(ApprovalDisposition::Executed));
+        stop(first, client);
+        drop(before);
+
+        let after = runner(ResumeCrash::None);
+        let second = host_on(dir.path(), &clock, after.clone());
+        if last_attempt {
+            let store = &second.store;
+            assert!(store.owed_inbound(0).unwrap().is_empty());
+            // This message joined the same turn, but its own question is still owed.
+            let key = turn_key("m2-extra");
+            let payload = json!({
+                "sense_id": "chat", "key": key, "bound_approval": null,
+                "params": dm("m2-extra", "STILL_OWED"),
+            });
+            store
+                .record_inbound(
+                    &InboundEvent {
+                        transport: "chat-dm",
+                        idempotency_key: &key,
+                        payload: &payload,
+                    },
+                    START_MS,
+                )
+                .unwrap();
+            store.join_turn(&turn_key("m2"), &key, START_MS).unwrap();
+            store.fail_turn(&key, "abandoned with its turn", 0).unwrap();
+            let owed = store.owed_in_chat("chat-dm", "c1", 0).unwrap();
+            assert_eq!(owed.len(), 1);
+            assert_eq!(owed[0].inbound_key, key);
+        }
+        let (client, rec) = connected(&second);
+        wait_for("only the unrelated question may run", || {
+            if last_attempt {
+                !rec.texts().is_empty()
+            } else {
+                turn(&second, "m2").0 == TurnStatus::Completed
+            }
+        });
+        assert!(second.host.wait_idle(T));
+        assert_eq!(after.resumes(), 0);
+        assert_eq!(
+            second
+                .store
+                .get_approval_checkpoint_and_disposition(&id)
+                .unwrap(),
+            winner
+        );
+        assert!(second.store.retired_refusal(&id).unwrap().is_none());
+        assert!(!second.store.turn_refused(&turn_key("m1")).unwrap());
+        assert!(second.store.list_scheduled_tasks().unwrap().is_empty());
+        assert_eq!(tool.runs.load(Ordering::SeqCst), 1);
+        if last_attempt {
+            let asked = after.model.inner.asked.lock().unwrap();
+            assert_eq!(asked.len(), 1);
+            assert!(asked[0].contains("[harness: owed]"));
+            assert!(asked[0].contains("  > STILL_OWED\n"));
+            assert!(!asked[0].contains("  > 1\n"));
+            assert_eq!(turn(&second, "m2"), (TurnStatus::Abandoned, 1));
+        } else {
+            assert!(after.model.inner.asked.lock().unwrap().is_empty());
+            assert!(rec.texts().is_empty());
+            client.send_inbound(&dm("m3", "unrelated")).unwrap();
+            assert!(second.host.wait_idle(T));
+        }
+        assert_eq!(after.model.inner.asked.lock().unwrap().len(), 1);
+        assert_eq!(rec.texts().len(), 1);
+        stop(second, client);
+    }
+}
+
+#[test]
+fn an_unconfirmed_refusal_cannot_settle_over_the_approval_winner() {
+    struct StaleRunner(ArcStore);
+    impl TurnRunner for StaleRunner {
+        fn run(&self, _: &TurnRequest, _: &mut dyn FnMut(&str)) -> TurnReply {
+            TurnReply::NeedsApproval(deploy_prompt())
+        }
+        fn resume(&self, _: &str, _: &ApprovalDecision, _: &CancelToken) -> TurnReply {
+            unreachable!()
+        }
+        fn resume_with_disposition(
+            &self,
+            _: &str,
+            decision: &ApprovalDecision,
+            _: &CancelToken,
+        ) -> ResumeReply {
+            self.0
+                .retire_approval_with_disposition(
+                    &decision.checkpoint_id,
+                    ApprovalDisposition::Executed,
+                )
+                .unwrap();
+            ResumeReply {
+                reply: TurnReply::Refused {
+                    reason: "safety".into(),
+                    already_sent: false,
+                },
+                disposition: None,
+                checkpoint_retired: false,
+                checkpoint_unknown: false,
+                checkpoint_already_claimed: false,
+            }
+        }
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let clock = Arc::new(ManualClock::new(START_MS));
+    let runner = Arc::new(StaleRunner(ArcStore::open_bundle(dir.path()).unwrap()));
+    let rig = host_on(dir.path(), &clock, runner);
+    let (client, rec) = connected(&rig);
+    client.send_inbound(&dm("m1", "ship v7")).unwrap();
+    assert!(rig.host.wait_idle(T));
+    client.send_inbound(&dm("m2", "1")).unwrap();
+    assert!(rig.host.wait_idle(T));
+    assert_eq!(rec.texts().len(), 1);
+    assert_eq!(
+        rig.store.approval_disposition("cp1").unwrap(),
+        Some(ApprovalDisposition::Executed)
+    );
+    assert!(!rig.store.turn_refused(&turn_key("m1")).unwrap());
+    assert!(!rig.store.turn_refused(&turn_key("m2")).unwrap());
+    assert_eq!(turn(&rig, "m2"), (TurnStatus::Completed, 1));
+    assert!(
+        rig.store
+            .side_effect_payload(&format!("decisions:refusal_stop:{}", turn_key("m2")))
+            .unwrap()
+            .is_some()
+    );
+    assert!(
+        rig.store
+            .side_effect_payload(&format!("decisions:resumed:{}", turn_key("m2")))
+            .unwrap()
+            .is_none()
+    );
+    assert!(rig.store.list_scheduled_tasks().unwrap().is_empty());
+    assert!(host_events(&rig, "recovery_turn").is_empty());
+    assert!(
+        host_events(&rig, "alert")
+            .iter()
+            .any(|e| attr(e, "kind") == "refusal_retirement_unconfirmed")
+    );
+    stop(rig, client);
 }
 
 #[test]

@@ -771,7 +771,11 @@ impl<'a> Labels<'a> {
         Some(match first {
             Some((at, payload)) => Since::Wrote {
                 who,
-                words: asked_text(&payload).unwrap_or_else(|| "[files]".into()),
+                words: if payload["refused"] == true {
+                    "[model refused this turn]".into()
+                } else {
+                    asked_text(&payload).unwrap_or_else(|| "[files]".into())
+                },
                 id: match &payload["params"]["transport_meta"]["message_id"] {
                     Value::Null => None,
                     Value::String(id) => Some(id.clone()),

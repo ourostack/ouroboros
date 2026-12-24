@@ -41,6 +41,7 @@ pub mod codes {
     pub const HABIT_FAILING_REPEATEDLY: &str = "habit_failing_repeatedly";
     /// Turns failed within the recent-failure window; the latest one's error says why.
     pub const TURN_FAILED_RECENTLY: &str = "turn_failed_recently";
+    pub const TURN_REFUSED: &str = "turn_refused";
     /// `state/ouro.db` exists but could not be read.
     pub const RUNTIME_STATE_UNREADABLE: &str = "runtime_state_unreadable";
 }
@@ -539,6 +540,7 @@ pub struct RuntimeCounters {
     pub state_db: StateDb,
     pub turns: TurnCounters,
     pub failed_turns: FailedTurns,
+    pub refused_turns: u64,
     pub sends: SendCounters,
     /// Active habits at or past the failure-streak threshold, longest streak first.
     pub failing_habits: Vec<HabitStreak>,
@@ -606,10 +608,18 @@ fn read_counters(
     }
 
     if has("turn_attempts") {
-        out.failed_turns = read_failed_turns(
+        let since = now_ms.saturating_sub(thresholds.recent_failure_window_ms);
+        out.failed_turns = read_failed_turns(db, since)?;
+        let rows = run_query(
             db,
-            now_ms.saturating_sub(thresholds.recent_failure_window_ms),
+            &format!(
+                "SELECT count(*) AS total FROM turn_attempts t JOIN control_flags f \
+             ON f.name = 'turn-refused:' || t.inbound_key AND f.value = 1 \
+             WHERE f.changed_at_ms >= {since} AND t.inbound_key NOT LIKE 'scheduled:refusal-%' \
+             AND NOT EXISTS (SELECT 1 FROM control_flags member WHERE member.name = 'refusal-member:' || t.inbound_key)"
+            ),
         )?;
+        out.refused_turns = rows.first().map_or(0, |r| count(r, "total"));
     }
 
     if has("side_effect_journal") {
@@ -765,6 +775,7 @@ fn failed_turns_sql(cutoff_ms: u64) -> String {
            COUNT(*) OVER () AS total \
          FROM turn_attempts \
          WHERE last_error IS NOT NULL AND last_error <> '{STOPPED_ON_REQUEST}' \
+           AND NOT EXISTS (SELECT 1 FROM control_flags WHERE name = 'turn-refused:' || inbound_key AND value = 1) \
            AND last_started_ms >= {cutoff_ms} AND NOT {answered} \
          ORDER BY last_started_ms DESC, inbound_key ASC LIMIT {MAX_NAMED_FAILED_TURNS}"
     )
@@ -884,6 +895,24 @@ pub fn runtime_diagnostics(
             format!(
                 "run {restart}; each sense reconnects on its own, and on reconnect the host replays that sense's incomplete turns (up to 3 attempts) and abandons the rest"
             ),
+        ));
+    }
+    if counters.refused_turns > 0 {
+        out.push(Diagnostic::new(
+            Severity::Info,
+            codes::TURN_REFUSED,
+            format!(
+                "The model refused {} {} in the last {}.",
+                counters.refused_turns,
+                if counters.refused_turns == 1 {
+                    "turn"
+                } else {
+                    "turns"
+                },
+                age_text(thresholds.recent_failure_window_ms)
+            ),
+            RepairActor::AgentRunnable,
+            "Check what is still owed to the sender. Don't retry or switch models.",
         ));
     }
     if let Some(latest) = counters.failed_turns.latest.first() {
@@ -2230,6 +2259,64 @@ mod tests {
     }
 
     // ---- doctor ------------------------------------------------------------------------------
+
+    #[test]
+    fn a_refusal_is_informational_even_after_the_sender_got_a_receipt() {
+        let dir = tempfile::tempdir().unwrap();
+        write_bundle(dir.path(), json!({"cli":{"enabled":true}}));
+        let daemon = Daemon::open(dir.path())
+            .unwrap()
+            .with_clock(std::sync::Arc::new(ouro_core::ManualClock::new(NOW)));
+        let arc = daemon.arc_store().unwrap();
+        let key = "test-refused";
+        arc.record_inbound(
+            &ouro_arc::InboundEvent {
+                transport: "mcp",
+                idempotency_key: key,
+                payload: &json!({}),
+            },
+            NOW,
+        )
+        .unwrap();
+        arc.begin_turn(key, 3, NOW).unwrap();
+        let decision = "approval-reply";
+        arc.record_inbound(
+            &ouro_arc::InboundEvent {
+                transport: "chat",
+                idempotency_key: decision,
+                payload: &json!({}),
+            },
+            NOW,
+        )
+        .unwrap();
+        arc.begin_turn(decision, 3, NOW).unwrap();
+        arc.refuse_turn(
+            key,
+            "safety",
+            None,
+            &[decision.into()],
+            &Default::default(),
+            NOW,
+        )
+        .unwrap();
+        arc.settle_owed(key, NOW).unwrap();
+        let mut doctor = daemon.doctor();
+        extend_doctor(&daemon, None, &mut doctor);
+        let diagnostics = doctor["diagnostics"].as_array().unwrap();
+        let found = diagnostics
+            .iter()
+            .find(|d| d["code"] == "turn_refused")
+            .unwrap();
+        assert_eq!(found["severity"], "info");
+        assert!(found["message"].as_str().unwrap().contains("1 turn in"));
+        assert!(found["repair"].as_str().unwrap().contains("switch models"));
+        assert!(!found.to_string().contains("safety"));
+        assert!(
+            !diagnostics
+                .iter()
+                .any(|d| d["code"] == "turn_failed_recently")
+        );
+    }
 
     #[test]
     fn extend_doctor_and_status_read_a_daemons_bundle_with_its_clock() {
