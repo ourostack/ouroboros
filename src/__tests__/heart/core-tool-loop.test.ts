@@ -1129,6 +1129,36 @@ describe("runAgent tool loop guard", () => {
     ])
   })
 
+  it("runs no further action once a message arrives, even one already asked for in the same step", async () => {
+    const click = (id: string) => ({ index: Number(id.slice(-1)), id, function: { name: "read_file", arguments: `{"path":"/tmp/${id}"}` } })
+    let secondRequest: any[] = []
+    mockCreate
+      .mockImplementationOnce(() => makeStream([makeChunk(undefined, [click("call_0"), click("call_1"), click("call_2")])]))
+      .mockImplementationOnce((request: { messages: any[] }) => {
+        secondRequest = structuredClone(request.messages)
+        return makeStream([makeChunk(undefined, [{ index: 0, id: "call_settle", function: { name: "settle", arguments: '{"answer":"stopped after the first","intent":"complete"}' } }])])
+      })
+    const said: Array<{ text: string }> = []
+    // The person says stop while the first of three actions is running.
+    const execTool = vi.fn(async () => { said.push({ text: "stop" }); return "read" })
+    const { runAgent } = await import("../../heart/core")
+
+    const result = await runAgent([{ role: "system", content: "prompt" }, { role: "user", content: "read all three" }], makeCallbacks(), "mcp", undefined, {
+      toolChoiceRequired: true,
+      execTool,
+      isFollowUpWaiting: () => said.length > 0,
+      drainSteeringFollowUps: () => said.splice(0),
+      toolContext: { signin: async () => undefined },
+    })
+
+    expect(execTool).toHaveBeenCalledTimes(1)
+    const after = secondRequest.slice(secondRequest.findIndex((message) => message.tool_call_id === "call_0"))
+    expect(after.map((message) => message.tool_call_id ?? message.content)).toEqual(["call_0", "call_1", "call_2", "stop"])
+    expect(after[1].content).toContain("newer-message-first")
+    expect(after[2].content).toContain("newer-message-first")
+    expect(result.outcome).toBe("settled")
+  })
+
   it("blocks repeated no-progress polling and lets the model recover with settle", async () => {
     let callCount = 0
     mockCreate.mockImplementation(() => {
@@ -2618,6 +2648,28 @@ describe("runAgent tool loop guard", () => {
       expect(relationshipAuthorization.authorizeTool).toHaveBeenCalledTimes(2)
       expect(standingGrant).toHaveBeenCalledOnce()
       expect(standingGrant).toHaveBeenCalledWith({ container: "calibre-web" }, expect.objectContaining({ agentRoot: "/mock/repo/testagent" }))
+    })
+
+    it.each([{ said: [], asked: 1 }, { said: [{ text: "stop" }], asked: 0 }])("asks nobody to approve an action while a message is waiting ($asked)", async ({ said, asked }) => {
+      await loadRestartWithGrant(vi.fn(async () => null) as any)
+      const { resolveToolDefinition } = await import("../../repertoire/tools")
+      const waiting: Array<{ text: string }> = []
+      // The message comes while the model is still choosing the action.
+      mockCreate.mockImplementationOnce(() => { waiting.push(...said); return streamedCall("house_restart", JSON.stringify({ container: "calibre-web" }), "call_restart") })
+        .mockReturnValueOnce(makeStream([makeChunk("stopped")]))
+      const propose = vi.fn(async () => ({ approvalId: "approval-1", checkpointDigest: "a".repeat(64), suspendedSessionRevision: "b".repeat(64) }))
+      const execTool = vi.fn(async () => "restarted")
+      const { runAgent } = await import("../../heart/core")
+
+      const result = await runAgent([{ role: "user", content: "restart calibre-web" }], makeCallbacks(), "telegram", undefined, {
+        tools: [resolveToolDefinition("house_restart")!.tool], execTool, approvalCoordinator: { propose },
+        isFollowUpWaiting: () => waiting.length > 0, drainSteeringFollowUps: () => waiting.splice(0),
+        toolContext: { signin: async () => undefined, agentName: "caretaker", agentRoot: "/mock/repo/testagent", currentSession: { friendId: "ari", channel: "telegram", key: "telegram_owner" } },
+      } as any)
+
+      expect(propose).toHaveBeenCalledTimes(asked)
+      expect(execTool).not.toHaveBeenCalled()
+      expect(result.outcome).toBe(asked ? "suspended" : "settled")
     })
 
     it("executes the exact family standing-policy restart without an approval coordinator", async () => {

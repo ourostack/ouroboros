@@ -892,6 +892,19 @@ describe("frontend approval settlement", () => {
     ])
   })
 
+  it("still hears the person after a permission answer", async () => {
+    const fixture = settlementFixture()
+    const followUps = { waiting: vi.fn(() => true), take: vi.fn(() => [{ text: "stop" }]) }
+    const { settleFrontendApproval } = await import("../../heart/frontend-approval-runtime")
+    let options: any
+    const resume = fixture.deps.resumeApprovalContinuation
+    const deps = { ...fixture.deps, resumeApprovalContinuation: async (input: any) => { options = await input.revalidate(); return (resume as any)(input) } }
+
+    await settleFrontendApproval({ ...fixture.input, followUps }, deps as never)
+    expect(options.isFollowUpWaiting()).toBe(true)
+    expect(options.drainSteeringFollowUps()).toEqual([{ text: "stop" }])
+  })
+
   it("uses a pre-aborted continuation for cancellation and an expiry decision timestamp", async () => {
     const cancelled = settlementFixture()
     cancelled.input.optionId = "cancelled"
