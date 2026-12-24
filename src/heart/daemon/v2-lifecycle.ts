@@ -4,10 +4,11 @@ import * as fs from "fs"
 import * as path from "path"
 import { emitNervesEvent } from "../../nerves/runtime"
 import { getAgentBundlesRoot } from "../identity"
+import { v2Missing } from "./cli-exec"
 import type { OuroCliDeps } from "./cli-types"
 import type { DoctorCategory, DoctorCheck } from "./doctor-types"
 import { shellArg } from "./mcp-canary"
-import { agentsOnV2OnlyMachine, captureV2Command, findLiveV2Daemon, listChoosableAgents, listV2Agents, v2Missing, type V2Agent, type V2Answer } from "./v2-daemon"
+import { agentsOnV2OnlyMachine, captureV2Command, findLiveV2Daemon, listChoosableAgents, listV2Agents, type V2Agent, type V2Answer } from "./v2-daemon"
 
 type V2Verb = "up" | "down" | "status" | "doctor"
 
