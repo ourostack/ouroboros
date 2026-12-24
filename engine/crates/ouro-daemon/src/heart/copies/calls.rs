@@ -24,9 +24,9 @@ const CALLS: &str = "refs/ouro/calls/";
 const ANSWERS: &str = "refs/ouro/answers/";
 /// The files of a call are at `<FILES><machine>/<id>`, each named by its place among them.
 const FILES: &str = "refs/ouro/files/";
-/// How long a message's files may take to go up, and to come down: as long as the other machine
-/// takes a call for, since files that come later are refused with it. Chosen by the agent that
-/// wrote this, 2026-12-23, by judgement; no real upload was timed.
+/// How long a message's files may take to go up, and to come down.
+/// 3 min: Claude 12-23, the other machine refuses a call and its files after that; derived from
+/// [`SILENT`], no real upload was timed.
 const FILES_LIMIT: Duration = Duration::from_millis(SILENT);
 /// The calls this copy hasn't had an answer to.
 const KIND_CALLS: &str = "calls_to_copies";
