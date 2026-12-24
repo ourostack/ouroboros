@@ -320,9 +320,11 @@ impl Work {
     }
 }
 
-/// Before the cards and tasks that have nothing live on them.
+/// Before the cards and tasks that have nothing live on them. It names what it can't see, so that
+/// a lane working elsewhere isn't started twice.
 const IDLE: &str = "- on this machine, nothing is set to wake me for these and no session or task \
-     on them is running: ";
+     on them is running (a lane elsewhere shows only once a watch names its card, so look before \
+     starting one): ";
 
 /// `s` on one line, cut to [`GIST_CHARS`].
 fn gist(s: &str) -> String {
