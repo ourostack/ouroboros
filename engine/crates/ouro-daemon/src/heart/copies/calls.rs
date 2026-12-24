@@ -29,8 +29,8 @@ const FILES: &str = "refs/ouro/files/";
 /// 3 min: Claude 12-23, the other machine refuses a call and its files after that; derived from
 /// [`SILENT`], no real upload was timed.
 const FILES_LIMIT: Duration = Duration::from_millis(SILENT);
-/// The most a file that comes back may hold.
-/// 74 MiB: Claude 12-24, GitHub refuses one over 100 MB, and sealing adds a third; derived
+/// The most that the files of one answer may hold.
+/// 74 MiB: Claude 12-24, GitHub refuses a file over 100 MB, and sealing adds a third; derived
 const LARGEST: u64 = 74 * 1024 * 1024;
 /// The calls this copy hasn't had an answer to.
 const KIND_CALLS: &str = "calls_to_copies";
@@ -550,8 +550,18 @@ impl Copies {
             }
         };
         call.trust = call.trust.min(trust);
-        let left = self
-            .leave_files(&call, files.iter().map(|file| file.staged.as_path()))
+        // An earlier try may have left them.
+        let at = format!("{FILES}{}/{}", call.to, call.id);
+        let there = match files {
+            [] => Ok(true),
+            _ => (self.calls_git(&["ls-remote", &self.place.remote, &at])).map(|r| !r.is_empty()),
+        };
+        let paths: Vec<_> = files.iter().map(|file| file.staged.as_path()).collect();
+        let left = there
+            .and_then(|there| match there {
+                true => Ok(()),
+                false => self.leave_files(&call, &paths),
+            })
             .map_err(|why| format!("the files couldn't be handed to {} ({why})", call.to_name));
         // It may have been stopped while they went up.
         let left = left.and_then(|()| match files {
@@ -786,8 +796,9 @@ impl Copies {
                     *said = found.to_string();
                 }
                 Err(why) => {
-                    let why = format!("here are the files, but they didn't come over ({why})");
-                    end = End::Said(Err(tool.undone(why)));
+                    end = End::Never(format!(
+                        "it answered, but its files didn't come over: {why}"
+                    ));
                 }
             }
         }
@@ -1034,6 +1045,12 @@ impl Copies {
         lock(&self.calls.answers).retain(|(id, _), _| calls.iter().any(|c| c.id == *id));
         lock(&self.calls.files).retain(|id, _| calls.iter().any(|c| c.id == *id));
         for call in calls {
+            let age = self.clock.now_ms().saturating_sub(call.left_ms);
+            if call.tool.is_safe_again() && age >= 2 * WAIT {
+                // Its sender went away, and nobody else takes it and its files off.
+                self.forget(&call);
+                continue;
+            }
             let this = (call.id.clone(), call.left_ms);
             let given = lock(&self.calls.answers).get(&this).cloned();
             let answer = match given {
@@ -1234,23 +1251,26 @@ impl Copies {
         let Ok(mut said) = serde_json::from_str::<Value>(said) else {
             return Ok(said.into());
         };
-        let mut paths = Vec::new();
+        let (mut paths, mut room) = (Vec::new(), LARGEST);
         for file in said["attachments"].as_array_mut().into_iter().flatten() {
             let Some(path) = file["path"].as_str().map(PathBuf::from) else {
                 continue;
             };
-            if std::fs::metadata(&path).is_ok_and(|m| m.len() > LARGEST) {
+            let size = std::fs::metadata(&path).map_or(0, |m| m.len());
+            if let Some(left) = room.checked_sub(size) {
+                room = left;
+                paths.push(path);
+            } else {
                 let why = format!(
-                    "too large to bring over; on {} it is {}",
+                    "too large to bring over with the others (a small `limit` brings fewer); on {} it is {}",
                     self.place.name,
                     path.display()
                 );
                 (file["path"], file["why"]) = (Value::Null, json!(why));
-            } else {
-                paths.push(path);
             }
         }
-        self.leave_files(call, paths.iter().map(PathBuf::as_path))
+        let paths: Vec<_> = paths.iter().map(PathBuf::as_path).collect();
+        self.leave_files(call, &paths)
             .map_err(|why| format!("the files couldn't be handed over ({why})"))?;
         let asked = format!("{CALLS}{}/{}", call.to, call.id);
         let asked = self.calls_git(&["ls-remote", &self.place.remote, &asked]);
@@ -1261,17 +1281,13 @@ impl Copies {
         Ok(said.to_string())
     }
 
-    /// Leaves `files` beside `call`, unless an earlier try did.
-    fn leave_files<'f>(
-        &self,
-        call: &Call,
-        files: impl ExactSizeIterator<Item = &'f Path>,
-    ) -> Result<(), String> {
-        let at = format!("{FILES}{}/{}", call.to, call.id);
-        let remote = &self.place.remote;
-        if files.len() == 0 || !self.calls_git(&["ls-remote", remote, &at])?.is_empty() {
+    /// Leaves `files` beside `call`.
+    fn leave_files(&self, call: &Call, files: &[&Path]) -> Result<(), String> {
+        if files.is_empty() {
             return Ok(());
         }
+        let at = format!("{FILES}{}/{}", call.to, call.id);
+        let remote = &self.place.remote;
         let key = key(&self.place.bundle).ok_or("state/copies.key can't be read")?;
         // One of their own, gone afterwards, so that nothing waits for them.
         let repo = tempfile::tempdir().map_err(|e| e.to_string())?;
@@ -1280,7 +1296,7 @@ impl Copies {
         };
         git(&["init", "-q", "--bare"], None)?;
         let mut tree = String::new();
-        for (n, file) in files.enumerate() {
+        for (n, file) in files.iter().enumerate() {
             let bytes = std::fs::read(file).map_err(|e| e.to_string())?;
             let sealed = seal_bytes(&bytes, &key).ok_or("they can't be encrypted")?;
             let blob = git(&["hash-object", "-w", "--stdin"], Some(&sealed))?;

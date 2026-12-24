@@ -8,7 +8,7 @@ macOS asks before a program reaches some of the owner's data. Grant the permissi
 | Accessibility, for Find My only (macOS 27 calls it System & App Protection Override) | `sense-imessage` | Reads people's locations from the Find My app. | The iMessage sense can't say where someone is. |
 | Login items (Background Items Added) | `ouro-v2` and each `sense-*` | Each runs as a LaunchAgent so the agent comes back after a restart or log-in. | The daemon and senses stop at log-out and don't start again on their own. |
 
-`ouro-v2` needs no Full Disk Access of its own: the iMessage sense talks to the BlueBubbles server over loopback, and `read_chat` reads Messages through `imsg`. Grant it only if the owner's shell commands should read such data themselves, for example `sqlite3 -readonly ~/Library/Messages/chat.db`.
+`ouro-v2` needs no Full Disk Access of its own: the iMessage sense talks to the BlueBubbles server over loopback, and `read_chat` reads Messages through `imsg`. A chat's files are the exception: `read_chat` with `files` opens them itself, so it needs the grant, and says so when it lacks it. Otherwise grant it only if the owner's shell commands should read such data themselves, for example `sqlite3 -readonly ~/Library/Messages/chat.db`.
 
 ## Updates keep the permissions
 
