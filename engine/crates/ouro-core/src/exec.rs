@@ -659,14 +659,20 @@ fn repaired_block(block: &ContentBlock) -> Option<ContentBlock> {
         } => Some(crate::message::media_note(
             mime_type,
             alt_text.as_deref(),
-            "the provider refused the request with it",
+            "the request was refused with it; this model may not take pictures",
         )),
         ContentBlock::ToolResult {
             tool_use_id,
             content,
             is_error,
+            media,
             ..
-        } => Some(ContentBlock::tool_result(tool_use_id, content, *is_error)),
+        } => Some(ContentBlock::tool_result_with_media(
+            tool_use_id,
+            content,
+            *is_error,
+            media.iter().filter_map(repaired_block).collect(),
+        )),
         other => Some(other.clone()),
     }
 }
