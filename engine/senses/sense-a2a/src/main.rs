@@ -11,7 +11,7 @@
 use ouro_sense_sdk::telemetry::{Level, TelemetryEvent, TelemetrySink};
 use ouro_sense_sdk::transport::{Connector, stdio_connector};
 use sense_a2a::crypto::A2AIdentity;
-use sense_a2a::handoff::{keep_own_handoff, own_handoffs};
+use sense_a2a::handoff::{keep_own_handoff, own_handoffs, tell_through_relay};
 use sense_a2a::keystore::{
     A2AKeyStore, DEFAULT_IDENTITY_ID, DEFAULT_KEYCHAIN_SERVICE, KeyMove, KeyStoreError,
     OpenedIdentity, OsKeychainKeyStore, canonical_store, choose_store, copy_key_file,
@@ -586,12 +586,29 @@ fn change_key(home: &Path, id: &str, bundle: &Path) -> Result<String, String> {
     lines.push(
         "the restart also saves the new key in the agent's vault, for an agent that has one. Any other copy you made is of the old key and no longer restores this agent".into(),
     );
-    if let Ok(Some(relay)) = relay_in(&peers_file_in(&state)) {
+    let peers_file = peers_file_in(&state);
+    if let Ok(Some(relay)) = relay_in(&peers_file) {
         lines.push(format!(
-            "the old key is off the relay at {relay}. Before you restart the agent, register the new one with a new invite: sense-a2a join-relay {relay} --bundle {} --identity-id {id}. A peer you reach only through it needs {} in its peers file before it hears you again",
-            bundle.display(),
-            new.did
+            "the old key is off the relay at {relay}. Now register the new one with a new invite, then restart the agent: sense-a2a join-relay {relay} --bundle {} --identity-id {id}",
+            bundle.display()
         ));
+        // The key has changed whatever happens here, so a failure is said and not returned.
+        let untold = load_peers_file(&peers_file).and_then(|mut peers| {
+            let untold =
+                tell_through_relay(&relay, &old, &new, &own_handoffs(bundle)?, peers.keys())?;
+            // One with a url is told again directly, at the restart.
+            peers.retain(|did, peer| peer.direct_url.is_none() && untold.contains_key(did));
+            Ok(peers
+                .into_keys()
+                .map(|did| (untold[&did].clone(), did))
+                .collect::<Vec<_>>())
+        });
+        for (why, peer) in untold.unwrap_or_else(|why| vec![(why, "the peers on it".into())]) {
+            lines.push(format!(
+                "{peer} couldn't be told of the new key through the relay: {why}. Until {} is in its peers file and friend record, it doesn't hear this agent",
+                new.did
+            ));
+        }
     }
     // What a buddy sealed to the old key opens with nothing now.
     lines.push(format!(
@@ -995,6 +1012,51 @@ mod tests {
         assert_eq!(published_own_did(&state).as_deref(), Some(new.as_str()));
         let kept = own_handoffs(&bundle).unwrap();
         assert_eq!((&kept[0].old_did, &kept[0].new_did), (&old, &new));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn changing_a_key_tells_the_peers_through_the_relay_and_names_those_it_could_not() {
+        let dir = tempfile::tempdir().unwrap();
+        let (home, bundle) = (dir.path().join("home"), dir.path().join("bundle"));
+        let state = bundle.join("state");
+        let login = MemoryKeyStore::new();
+        login.store_seed("ada", &[7; 32]).unwrap();
+        let old = A2AIdentity::from_seed([7; 32].into()).did;
+        keep_off_keychain(&home, &login, "ada", &old).unwrap();
+        publish_own_did(&state, &old).unwrap();
+        let [there, away, direct] = [1, 2, 3].map(|n| A2AIdentity::from_seed([n; 32].into()).did);
+
+        let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", server.server_addr().to_ip().unwrap());
+        let registered = format!("/a2a/{there}");
+        let told = Arc::new(Mutex::new(0));
+        let count = Arc::clone(&told);
+        std::thread::spawn(move || {
+            for req in server.incoming_requests() {
+                let (status, said) = match req.url() {
+                    to if to == registered => {
+                        *count.lock().unwrap() += 1;
+                        (202, r#"{"taskId":"q1"}"#)
+                    }
+                    to if to.starts_with("/a2a/") => (404, r#"{"error":"unknown_handle"}"#),
+                    _ => (200, r#"{"messages":[]}"#),
+                };
+                let _ =
+                    req.respond(tiny_http::Response::from_string(said).with_status_code(status));
+            }
+        });
+        let file = peers_file_in(&state);
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        let peers = json!({"relay": url, "peers": [{"did": there}, {"did": away},
+            {"did": direct, "url": "https://bob.example/a2a"}]});
+        std::fs::write(&file, peers.to_string()).unwrap();
+
+        let said = change_key(&home, "ada", &bundle).unwrap();
+        assert_eq!(*told.lock().unwrap(), 1);
+        assert!(said.contains(&format!("{away} couldn't be told")), "{said}");
+        assert!(said.contains("isn't registered there"), "{said}");
+        assert!(!said.contains(&there) && !said.contains(&direct), "{said}");
     }
 
     #[test]

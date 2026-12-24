@@ -7,12 +7,15 @@
 //! record, so its key counts for nothing here. The record keeps it as an address only
 //! ([`RETIRED_DIDS`]), so what was sent or stored under it still finds the peer.
 //!
-//! A peer that writes to the old DID first learns the new one from the refusal, which carries the
-//! same handoffs.
+//! The agent also tells its peers by itself: at each start directly, and at the change itself
+//! through the relay ([`tell_through_relay`]). A peer that writes to the old DID before that learns
+//! the new one from the refusal, which carries the same handoffs.
 
 use crate::crypto::{
-    A2AIdentity, decode_did_key, format_iso8601_utc_ms, jcs_bytes, parse_iso8601_utc_ms,
+    A2AIdentity, FriendsKind, decode_did_key, format_iso8601_utc_ms, jcs_bytes, message_envelope,
+    parse_iso8601_utc_ms, random_id, seal_envelope, x25519_public_from_ed25519,
 };
+use crate::relay::RelayClient;
 use base64::{Engine, engine::general_purpose::STANDARD};
 use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
 use ouro_sense_sdk::RETIRED_DIDS;
@@ -148,6 +151,30 @@ pub fn keep_own_handoff(
         std::fs::rename(&tmp, &file)
     };
     write().map_err(|e| format!("cannot write `{}`: {e}", file.display()))
+}
+
+/// Leaves the agent's handoffs at the relay for each of `peers`, sealed by its `new` key. A peer's
+/// inbox takes messages only from DIDs the peer lists, so it is the `old` key that is let in, and
+/// this is the last moment there is one. Returns why, for each peer it couldn't leave them for.
+pub fn tell_through_relay<'a>(
+    relay: &str,
+    old: &A2AIdentity,
+    new: &A2AIdentity,
+    handoffs: &[KeyHandoff],
+    peers: impl Iterator<Item = &'a String>,
+) -> Result<HashMap<String, String>, String> {
+    let relay = RelayClient::new(relay, old)?;
+    let mut news = message_envelope(&new.did, "", ouro_sense_sdk::now_ms());
+    news[KEY_HANDOFFS_FIELD] = json!(handoffs);
+    let tell = |did: &str| {
+        let key = decode_did_key(did).and_then(|key| x25519_public_from_ed25519(&key));
+        let key = key.ok_or("its DID is not a valid Ed25519 did:key")?;
+        let sealed = seal_envelope(&news, FriendsKind::Message, new, did, &key)?;
+        // Not made from the DIDs: the relay could then check a guess at who is writing.
+        relay.send(did, &random_id()?, &sealed).map_err(|e| e.why)
+    };
+    let untold = peers.filter_map(|did| Some((did.clone(), tell(did).err()?)));
+    Ok(untold.collect())
 }
 
 /// The files that say who a peer is.

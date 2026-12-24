@@ -14,10 +14,9 @@
 //! took (a refusal, no answer and no relay) extends it. An answer to a sender with no way back
 //! is not tried, so it counts as neither.
 
-use crate::SENSE_ID;
 use crate::crypto::{
     A2AIdentity, FriendsKind, SealedEnvelope, decode_did_key, message_envelope, message_id,
-    message_send_request, seal_envelope_as, x25519_public_from_ed25519,
+    message_send_request, random_id, seal_envelope_as, x25519_public_from_ed25519,
 };
 use crate::handoff::{self, KEY_HANDOFFS_FIELD, KeyHandoff, PeerFiles};
 use crate::health::{A2AHealth, A2AHealthReport};
@@ -26,10 +25,11 @@ use crate::seen::SeenLedger;
 use crate::server::{
     A2AHttpServer, Intake, REPLAYED, RateLimitConfig, ServerStartParams, valid_conversation_id,
 };
+use crate::{SENSE_ID, TRANSPORT};
 use ouro_sense_sdk::telemetry::{Level, TelemetryEvent, TelemetrySink};
 use ouro_sense_sdk::transport::Connector;
 use ouro_sense_sdk::{
-    Capabilities, ClientConfig, DeliveryReceipt, OutboundKind, OutboundParams, RpcError,
+    Capabilities, ClientConfig, DeliveryReceipt, HostMeta, OutboundKind, OutboundParams, RpcError,
     SenseClient, SenseHandler, code, current_did, now_ms, past_dids,
 };
 use serde_json::{Value, json};
@@ -179,6 +179,13 @@ impl ShutdownSignal {
 /// messages-without-a-direct-route chose 8 s on 2026-12-24 for that sum; it is not measured.
 pub(crate) const DIRECT_BEFORE_RELAY: Duration = Duration::from_secs(8);
 
+/// How soon a peer that hasn't answered is told again of this agent's key change. The wait doubles
+/// each time up to [`TELL_AGAIN_AT_MOST`]. Lane a2a-peer-speaks-first chose both on 2026-12-24, not
+/// from measured times: a restarting peer hears within a minute, and one that stays away costs 24
+/// small requests a day.
+const TELL_AGAIN: Duration = Duration::from_secs(10);
+const TELL_AGAIN_AT_MOST: Duration = Duration::from_secs(3600);
+
 #[derive(Debug, Clone)]
 pub struct PeerEndpoint {
     pub peer_did: String,
@@ -203,6 +210,8 @@ pub struct A2AConfig {
     pub own_handoffs: Vec<KeyHandoff>,
     /// How often the relay is read.
     pub collect_every: Duration,
+    /// How soon a peer that hasn't answered is told again of this agent's key change.
+    pub tell_again: Duration,
 }
 
 impl A2AConfig {
@@ -217,6 +226,7 @@ impl A2AConfig {
             peer_files: None,
             own_handoffs: Vec::new(),
             collect_every: relay::COLLECT_EVERY,
+            tell_again: TELL_AGAIN,
         }
     }
 }
@@ -539,6 +549,44 @@ impl SenseHandler for A2AHandler {
 }
 
 impl A2AHandler {
+    /// Tells every peer of this agent's key changes, until each has answered. Runs at every start,
+    /// so nobody has to remember who has heard. It carries no text, so no turn starts at the peer,
+    /// and `key` is random because the relay could guess the rest of what its id is made from.
+    fn tell_peers(&self, key: &str, mut wait: Duration) {
+        let mut untold: Vec<String> = lock(&self.peers).keys().cloned().collect();
+        loop {
+            untold.retain(|did| {
+                let to = self.current_did(did).unwrap_or_else(|| did.clone());
+                let news = OutboundParams {
+                    meta: HostMeta {
+                        nonce: String::new(),
+                        seq: 0,
+                    },
+                    idempotency_key: key.into(),
+                    transport: TRANSPORT.into(),
+                    conversation_id: to.clone(),
+                    thread_id: None,
+                    in_reply_to: None,
+                    kind: OutboundKind::Message,
+                    stream_id: None,
+                    text: String::new(),
+                    composed_ui: None,
+                    attachments: vec![],
+                };
+                !self.shutdown.wait(Duration::ZERO)
+                    && self.deliver(&news, &to, true).is_err_and(|e| {
+                        // A refusal is an answer too, unless the peer was only busy.
+                        let refused = e.data.is_some_and(|d| d["verdict"] == "refused");
+                        !refused || e.code == code::RETRYABLE
+                    })
+            });
+            if untold.is_empty() || self.shutdown.wait(wait) {
+                return;
+            }
+            wait = (wait * 2).min(TELL_AGAIN_AT_MOST);
+        }
+    }
+
     /// Seals a message for the peer `to` and delivers it directly, else through the relay. When
     /// the peer refuses it as one whose key has changed since, follows the change and, `once`,
     /// sends it to the new key.
@@ -785,6 +833,11 @@ impl A2ASense {
             rate_limit: cfg.rate_limit,
             intake: Arc::clone(&intake),
         })?;
+        if handler.own_handoffs().is_some() {
+            let handler = Arc::clone(&handler);
+            let key = random_id().map_err(std::io::Error::other)?;
+            std::thread::spawn(move || handler.tell_peers(&key, cfg.tell_again));
+        }
         let collector = relay.map(|relay| {
             let shutdown = Arc::clone(&shutdown);
             std::thread::spawn(move || {

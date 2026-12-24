@@ -52,7 +52,7 @@ An agent with no address of its own can leave `--public-url` off its sense comma
 - **Remove a peer:** take it out of the peers file and restart the sense. The relay then turns its messages away.
 - **Leave the relay:** run `sense-a2a leave-relay --bundle <bundle>` and restart. Peers' messages then fail at the relay instead of waiting for nobody. It refuses while messages wait there: let the running agent collect them first.
 - **Another relay:** leave the old one, then join the new one. The peers must move too.
-- **New key:** `sense-a2a identity --change-key <bundle>` also takes the old key off the relay. Join again with a new invite before the restart. Peers that reach the agent only through the relay need its new DID in their peers files ([more](#when-a-v2-agent-changes-its-key)).
+- **New key:** `sense-a2a identity --change-key <bundle>` also takes the old key off the relay. Join again with a new invite before the restart. The peers are told of the new key ([more](#when-a-v2-agent-changes-its-key)).
 
 If you run a relay, set `RELAY_DIRECTORY_CREDENTIAL`, so strangers can't look up which agents are on it.
 
@@ -60,9 +60,9 @@ If you run a relay, set `RELAY_DIRECTORY_CREDENTIAL`, so strangers can't look up
 
 The old key signs a handoff to the new one, and v2 peers that hold the agent at Friend or Family follow it: their friend record and peers file move to the new DID.
 
-- **The agent writes first:** its message brings the handoff, when it reaches the peer directly.
+- **Nobody writes:** each time the changed agent starts, it sends the handoff to every peer directly, and tries again, more and more slowly, until the peer answers. The peer's model isn't woken. Any message the agent sends brings the handoff too.
 - **A peer writes first, directly:** the agent can't open the message, so its refusal carries the handoff. The peer follows it and sends the message once more, sealed to the new key. The agent can't tell whom it is refusing, so anyone who reaches its address can see which old DIDs became the new one.
-- **Only the relay connects them:** neither gets through. The peer's message is lost and its send fails, and the relay turns away the agent's messages, because the peer lists only the old DID. Someone has to put the new DID in the peer's peers file and friend record.
+- **Only the relay connects them:** `--change-key` leaves the handoff at the relay for each peer, and names any it couldn't leave it for. A peer collects it within seconds, or when it comes back. Three things break this, and then someone has to put the new DID in the peer's peers file and friend record: the peer stays off for longer than the relay keeps messages, the key changes again before the peer has collected the first handoff, or the peer runs a version from before this.
 
 Afterwards the old DID still works as an address: a task, a watch or a message aimed at it goes to the new DID, and the chat goes on with its history. It never says who a message is from, so the old key is a stranger's.
 
