@@ -121,6 +121,9 @@ struct Note {
     /// Its build sends for another machine ([`calls`]).
     #[serde(default)]
     takes_calls: bool,
+    /// The watches it keeps that aren't over. A build that doesn't say takes no call to end one.
+    #[serde(default)]
+    watches: Option<Vec<String>>,
 }
 
 /// A run a restart cut off that won't be gone on with.
@@ -732,6 +735,7 @@ impl Copies {
             r.summary.clear();
         }
         let mut tasks = store.list_scheduled_tasks().map_err(err)?;
+        let watches = crate::heart::monitors::kept_here(store, &tasks);
         // A monitor watches a job on its own machine.
         tasks.retain(|t| !paused_here(t) && crate::heart::monitors::of(store, &t.id).is_none());
         // Until the task is settled, how its run ended is not the last word on it.
@@ -770,6 +774,7 @@ impl Copies {
             given_up,
             teams: here.teams,
             takes_calls: self.calls.made_here(),
+            watches: self.calls.made_here().then_some(watches),
         })
     }
 

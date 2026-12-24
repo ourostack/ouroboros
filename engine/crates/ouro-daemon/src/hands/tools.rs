@@ -735,7 +735,7 @@ impl DaemonTools {
                 ctx.trust
             ));
         }
-        // One made for another machine (see `Daemon::send_for_another`) goes no further.
+        // One made for another machine (see `Daemon::call_for_another`) goes no further.
         let made_here = ctx.action_key.as_deref() != Some(call_id);
         if let Some(copies) = self.copies.get().filter(|_| made_here) {
             let key =
@@ -1989,12 +1989,13 @@ pub fn build_base_tools_with_credentials(
             .with_sense_host(spec.sense_host)
             .with_session_locks(spec.session_locks)
             .with_steering(spec.steering)
-            .with_copies(spec.copies)
+            .with_copies(Arc::clone(&spec.copies))
             .with_mcp_tools(Arc::clone(&spec.mcp_tools))
             .with_runtime_info(spec.runtime_info);
     let mut schedule_tools = ScheduleTools::new(Arc::clone(&spec.store), Arc::clone(&spec.clock))
         .with_redactor(Arc::clone(&spec.redactor))
         .with_runner_slot(habit_runner)
+        .with_copies(spec.copies)
         .with_bundle_root(spec.bundle_root.to_path_buf());
     if let Some(hook) = spec.on_arc_write {
         daemon_tools = daemon_tools.with_arc_write_hook(Arc::clone(&hook));
