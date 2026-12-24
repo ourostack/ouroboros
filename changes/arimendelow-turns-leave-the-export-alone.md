@@ -1,1 +1,2 @@
 - A finished turn no longer writes the agent's records out as files before it ends. The daemon already does that on its own, a couple of seconds after things go quiet, so the next message in the same chat waits less on a busy Mac.
+- A daemon that starts after a crash writes out any of those files the last one had not got to.
