@@ -5,6 +5,7 @@ Run: python3 -m unittest discover -s engine/tools/lived-in
 
 from __future__ import annotations
 
+import base64
 import hashlib
 import http.server
 import io
@@ -664,9 +665,9 @@ class HelperTests(unittest.TestCase):
         self.assertEqual(li.parse_scenarios(["p,o", "R"]), ["O", "P", "R"])
         self.assertEqual(li.parse_scenarios(["r", "P"]), ["P", "R"])
         self.assertEqual(li.parse_scenarios(["u,s", "T"]), ["S", "T", "U"])
-        self.assertEqual(li.parse_scenarios(["y,w", "X"]), ["W", "X", "Y"])
+        self.assertEqual(li.parse_scenarios(["z,w", "X"]), ["W", "X", "Z"])
         with self.assertRaises(ValueError):
-            li.parse_scenarios(["Z"])
+            li.parse_scenarios(["Q"])
 
     def test_every_scenario_is_registered_titled_and_documented(self) -> None:
         self.assertEqual(list(li.SCENARIOS), list(li.SCENARIO_IDS))
@@ -809,7 +810,8 @@ class HelperTests(unittest.TestCase):
             self.assertEqual(meta["engine"], "rust-v2")
             friend = json.loads((root / "friends" / f"{li.FRIEND_ID}.json").read_text())
             self.assertEqual(friend["externalIds"],
-                             [{"provider": "imessage", "externalId": li.FRIEND_HANDLE}])
+                             [{"provider": "imessage", "externalId": li.FRIEND_HANDLE},
+                          {"provider": "aad", "externalId": li.TEAMS_USER}])
             self.assertFalse((root / "habits").exists())
             for name in ("SOUL", "IDENTITY", "LORE", "TACIT", "ASPIRATIONS"):
                 self.assertTrue((root / "psyche" / f"{name}.md").is_file())
@@ -993,7 +995,7 @@ class HelperTests(unittest.TestCase):
             self.assertFalse((kept / "synthetic-slugger.ouro" / "state" / "s.sock").exists())
             self.assertFalse((kept / "home" / ".cache").exists())
             recorded = json.loads((kept / "artifacts.json").read_text())
-            self.assertEqual(set(recorded), {"bluebubbles", "model_requests"})
+            self.assertEqual(set(recorded), {"bluebubbles", "teams", "model_requests"})
 
     def test_a_file_removed_while_a_world_is_copied_is_left_out(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -1018,7 +1020,7 @@ class HelperTests(unittest.TestCase):
             with self.assertRaises(li.HarnessError) as caught:
                 li.resolve_bin_dir(tmp)
         message = str(caught.exception)
-        self.assertIn("lacks sense-imessage, sense-ahp, sense-a2a", message)
+        self.assertIn("lacks sense-imessage, sense-ahp, sense-a2a, sense-teams", message)
         self.assertIn(li.BUILD_COMMAND, message)
 
     def test_the_waiting_line_after_tool_results_is_not_the_person(self) -> None:
@@ -1380,6 +1382,69 @@ class TurnStreamTests(unittest.TestCase):
         self.assertTrue(stream.wait_closed(5))
         self.assertEqual([e.data for e in stream.named("done")], [{"text": "hi"}])
         self.assertEqual(seen[0]["auth"], "Bearer t-1")
+
+
+class TeamsMockTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.teams = li.TeamsMock()
+        self.teams.start()
+        self.addCleanup(self.teams.stop)
+
+    def post(self, kind: str, text: str, **info: Any) -> Any:
+        activity: Dict[str, Any] = {"type": kind, "text": text}
+        if info:
+            activity["entities"] = [{"type": "streaminfo", **info}]
+        return li.http_request(
+            "POST", f"{self.teams.url}/v3/conversations/{li.TEAMS_CHAT}/activities", activity)
+
+    def test_a_stream_grows_one_message_and_closes_it(self) -> None:
+        _, opened = self.post("typing", "On", streamType="streaming", streamSequence=1)
+        sid = opened["id"]
+        self.assertEqual(self.teams.on_screen(), [("agent", "On", True)])
+        more = {"streamType": "streaming", "streamId": sid}
+        self.assertEqual(self.post("typing", "On it", streamSequence=2, **more)[0], 201)
+        for text, number in (("Off", 3), ("On it now", 5)):
+            self.assertEqual(self.post("typing", text, streamSequence=number, **more)[0], 403)
+        final = {"streamType": "final", "streamId": sid}
+        self.assertEqual(self.post("message", "On it.", **final)[0], 201)
+        self.assertEqual(self.post("message", "On it.", **final)[0], 403)
+        self.assertEqual(self.post("typing", "Hm", streamType="streaming", streamSequence=2)[0], 403)
+        self.assertEqual(self.post("typing", "Hm", **final)[0], 403)
+        self.assertEqual(self.post("message", "Hm", streamType="final", streamId="gone")[0], 403)
+        self.assertEqual(self.teams.on_screen(), [("agent", "On it.", False)])
+        self.assertEqual(self.teams.chat[0].seen, ["On", "On it", "On it."])
+        self.assertEqual(len(self.teams.refused), 6)
+
+    def test_messages_typing_and_edits(self) -> None:
+        self.teams.activity("m1", "hi")
+        self.post("typing", "")
+        _, sent = self.post("message", "Hello")
+        path = f"{self.teams.url}/v3/conversations/{li.TEAMS_CHAT}/activities/{sent['id']}"
+        self.assertEqual(li.http_request("PUT", path, {"text": "Hello!"})[0], 201)
+        self.assertEqual(self.teams.on_screen(),
+                         [("person", "hi", False), ("agent", "Hello!", False)])
+        self.assertEqual(li.http_request("GET", f"{self.teams.url}/elsewhere")[0], 404)
+
+    def test_its_tokens_verify_with_the_key_it_publishes(self) -> None:
+        def decode(part: str) -> bytes:
+            return base64.urlsafe_b64decode(part + "=" * (-len(part) % 4))
+
+        _, meta = li.http_request("GET", f"{self.teams.url}/openid")
+        _, keys = li.http_request("GET", meta["jwks_uri"])
+        head, body, signature = self.teams.bearer().split(" ")[1].split(".")
+        self.assertEqual(json.loads(decode(body))["aud"], li.TEAMS_APP_ID)
+        n = int.from_bytes(decode(keys["keys"][0]["n"]), "big")
+        opened = pow(int.from_bytes(decode(signature), "big"), 65537, n)
+        digest = hashlib.sha256(f"{head}.{body}".encode()).digest()
+        self.assertEqual(opened.to_bytes(128, "big")[-32:], digest)
+        self.assertEqual(li.http_request("POST", f"{self.teams.url}/token")[1]["expires_in"], 3600)
+
+    def test_a_reply_can_speak_and_then_call_a_tool(self) -> None:
+        events = li.completion_events(li.Reply(chunks=["a", "b"], tool_name="t"), "r")
+        deltas = [e["choices"][0]["delta"] for e in events if e["choices"]]
+        self.assertEqual([d.get("content") for d in deltas], ["a", "b", None, None])
+        self.assertEqual(deltas[2]["tool_calls"][0]["function"]["name"], "t")
+        self.assertEqual(events[-2]["choices"][0]["finish_reason"], "tool_calls")
 
 
 class McpServerTests(unittest.TestCase):
@@ -1880,7 +1945,7 @@ class ScorecardTests(unittest.TestCase):
         self.assertTrue(text.startswith(
             "### Lived-in release gate: FAILED (1/3 scenarios, strict mode)\n"))
         self.assertIn("`ouro-v2` abc123abc123, `sense-imessage` def456def456, `sense-ahp` ?,"
-                      " `sense-a2a` ? (ouro-v2 v2-test)", text)
+                      " `sense-a2a` ?, `sense-teams` ? (ouro-v2 v2-test)", text)
         self.assertIn("\nFirst starts, before any scenario: `ouro-v2` 31.2s; failed: sense-ahp never"
                       " connected:\n", text)
         self.assertIn("| A | scenario A | pass |", text)
@@ -1958,11 +2023,12 @@ class ScorecardTests(unittest.TestCase):
             self.assertEqual(listen, f"127.0.0.1:{world.a2a_port}")
             started.append(("sense-a2a", timeout, world.label))
 
-        names = ("ouro-v2", "sense-imessage", "sense-ahp", "sense-a2a")
+        names = ("ouro-v2", "sense-imessage", "sense-ahp", "sense-a2a", "sense-teams")
         with mock.patch.object(li.World, "start_daemon", recorder("ouro-v2")), \
                 mock.patch.object(li.World, "start_sense", recorder("sense-imessage")), \
                 mock.patch.object(li.World, "start_second_sense", recorder("sense-ahp")), \
                 mock.patch.object(li.World, "start_a2a_sense", a2a), \
+                mock.patch.object(li.World, "start_teams_sense", recorder("sense-teams")), \
                 mock.patch.object(li, "log") as logged:
             seconds = li.warm_up(li.Context(Path(".")))
         self.assertEqual(started, [(name, li.FIRST_START_SECONDS, "warm-up") for name in names])
