@@ -283,3 +283,46 @@ fn a_task_and_a_habit_stay_on_their_machine_until_it_stops() {
         assert_eq!(second.ran(chat), 1, "{chat} ran again");
     }
 }
+
+/// Scratch proof, never committed.
+#[test]
+fn proof_run_turn_waits() {
+    std::thread::scope(|s| {
+        for restart in [false, true] {
+            s.spawn(move || {
+                let dir = tempfile::tempdir().unwrap();
+                let mut m = Machine::new(dir.path(), "old-mac", "old-mac");
+                m.start();
+                let ran = dir.path().join("ran");
+                let ask = json!({"command": format!("echo started >> {}; sleep 330; echo slept", ran.display()), "timeout_ms": 500_000});
+                let began = Instant::now();
+                let child = Command::new(env!("CARGO_BIN_EXE_ouro-v2"))
+                    .args(["run-turn", "--json", "--session", "desk", "--trust", "family", "--bundle"])
+                    .arg(m.root())
+                    .arg("--message")
+                    .arg(format!("/tool shell {ask}"))
+                    .env("HOME", &m.home)
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::piped())
+                    .spawn()
+                    .unwrap();
+                wait_for("the command runs", Duration::from_secs(60), || (starts(&ran) == 1).then_some(()));
+                if restart {
+                    std::thread::sleep(Duration::from_secs(20));
+                    let mut old = m.daemon.take().unwrap();
+                    old.kill().unwrap();
+                    old.wait().unwrap();
+                    std::thread::sleep(Duration::from_secs(10));
+                    m.start();
+                }
+                let out = child.wait_with_output().unwrap();
+                println!(
+                    "PROOF restart={restart} after={}s exit={:?} commands={} turns={}\nPROOF out={}\nPROOF err={}",
+                    began.elapsed().as_secs(), out.status.code(), starts(&ran), m.ran("desk"),
+                    String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr)
+                );
+                for t in m.store().recent_turns(0, 300).unwrap() { println!("PROOF turn {t:?}"); }
+            });
+        }
+    });
+}
