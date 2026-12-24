@@ -8974,40 +8974,26 @@ export async function runOuroCli(args: string[], deps: OuroCliDeps = createDefau
   /* v8 ignore start -- rollback/versions: tested via daemon-cli-rollback/versions tests @preserve */
   if (command.kind === "rollback") {
     const currentVersion = deps.getCurrentCliVersion?.() ?? "unknown"
-    let targetVersion: string
-
-    if (command.version) {
-      targetVersion = command.version
-      // Rollback to a specific version
-      const installed = deps.listCliVersions?.() ?? []
-      if (!installed.includes(command.version)) {
-        try {
-          await deps.installCliVersion!(command.version)
-        } catch (error) {
-          const message = `failed to install version ${command.version}: ${error instanceof Error ? error.message : /* v8 ignore next -- defensive: non-Error catch branch @preserve */ String(error)}`
-          deps.writeStdout(message)
-          return message
-        }
-      }
-      const validation = deps.validateCliVersionForActivation?.(command.version)
-      if (validation && !validation.ok) {
-        const message = `refusing to roll back to ${command.version}: ${validation.message}`
-        return returnCliFailure(deps, message)
-      }
-    } else {
-      // Rollback to previous version
-      const previousVersion = deps.getPreviousCliVersion?.()
-      if (!previousVersion) {
-        const message = "no previous version to roll back to"
+    const targetVersion = command.version ?? deps.getPreviousCliVersion?.()
+    if (!targetVersion) {
+      const message = "no previous version to roll back to"
+      deps.writeStdout(message)
+      return message
+    }
+    // The previous version can be gone too: an update that waits for its switch takes its place on a small disk.
+    if (deps.listCliVersions && !deps.listCliVersions().includes(targetVersion)) {
+      try {
+        await deps.installCliVersion!(targetVersion)
+      } catch (error) {
+        const message = `failed to install version ${targetVersion}: ${error instanceof Error ? error.message : /* v8 ignore next -- defensive: non-Error catch branch @preserve */ String(error)}`
         deps.writeStdout(message)
         return message
       }
-      const validation = deps.validateCliVersionForActivation?.(previousVersion)
-      if (validation && !validation.ok) {
-        const message = `refusing to roll back to ${previousVersion}: ${validation.message}`
-        return returnCliFailure(deps, message)
-      }
-      targetVersion = previousVersion
+    }
+    const validation = deps.validateCliVersionForActivation?.(targetVersion)
+    if (validation && !validation.ok) {
+      const message = `refusing to roll back to ${targetVersion}: ${validation.message}`
+      return returnCliFailure(deps, message)
     }
 
     // A daemon below presence knows only `home`: leave every roster first and publish it, so peers

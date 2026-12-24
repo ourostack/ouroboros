@@ -73,36 +73,47 @@ async function main() {
     fs.symlinkSync(path.join(cliHome, "versions", OLD_VERSION), path.join(cliHome, "CurrentVersion"))
 
     const entry = path.join(prefix, "node_modules", "@ouro.bot", "cli", "dist", "heart", "daemon", "ouro-entry.js")
-    const result = childProcess.spawnSync(process.execPath, [entry, "self-update"], {
-      cwd: root,
-      env: {
-        ...process.env,
-        HOME: home,
-        USERPROFILE: home,
-        // Keep this machine's npm configuration (registry, auth) in the throwaway HOME.
-        ...(fs.existsSync(path.join(os.homedir(), ".npmrc")) ? { npm_config_userconfig: path.join(os.homedir(), ".npmrc") } : {}),
-        OURO_SELF_UPDATE_E2E: "1",
-        OURO_SELF_UPDATE_E2E_GITHUB_BASE: `http://127.0.0.1:${port}`,
-      },
-      encoding: "utf8",
-      stdio: ["ignore", "pipe", "pipe"],
-      timeout: 15 * 60_000,
-    })
-    const output = `${result.stdout || ""}${result.stderr || ""}`
-    const current = path.basename(fs.readlinkSync(path.join(cliHome, "CurrentVersion")))
-    const state = JSON.parse(fs.readFileSync(path.join(cliHome, "update-state.json"), "utf8"))
-    const failures = []
-    if (result.status !== 0) failures.push(`ouro self-update exited ${result.status}`)
-    if (!output.includes("self-update: updated")) failures.push("output did not report self-update: updated")
-    if (current !== version) failures.push(`CurrentVersion is ${current}, expected ${version}`)
-    if (state.outcome !== "updated" || state.source !== "github") failures.push(`update-state.json recorded ${state.outcome} via ${state.source}`)
-    if (failures.length) {
-      console.error(`self-update package e2e: FAIL: ${failures.join("; ")}`)
-      console.error(output)
-      process.exitCode = 1
-      return
+    const versionDir = (name) => path.join(cliHome, "versions", name)
+    const packageIn = (name) => path.join(versionDir(name), "node_modules", "@ouro.bot", "cli")
+    const nativeModule = (name) => path.join(packageIn(name), "node_modules", "better-sqlite3", "prebuilds", `${process.platform}-${process.arch}.node`)
+    const update = (how) => {
+      const result = childProcess.spawnSync(process.execPath, [entry, "self-update"], {
+        cwd: root,
+        env: {
+          ...process.env,
+          HOME: home,
+          USERPROFILE: home,
+          // Keep this machine's npm configuration (registry, auth) in the throwaway HOME.
+          ...(fs.existsSync(path.join(os.homedir(), ".npmrc")) ? { npm_config_userconfig: path.join(os.homedir(), ".npmrc") } : {}),
+          OURO_SELF_UPDATE_E2E: "1",
+          OURO_SELF_UPDATE_E2E_GITHUB_BASE: `http://127.0.0.1:${port}`,
+        },
+        encoding: "utf8",
+        stdio: ["ignore", "pipe", "pipe"],
+        timeout: 15 * 60_000,
+      })
+      const output = `${result.stdout || ""}${result.stderr || ""}`
+      const current = path.basename(fs.readlinkSync(path.join(cliHome, "CurrentVersion")))
+      const state = JSON.parse(fs.readFileSync(path.join(cliHome, "update-state.json"), "utf8"))
+      const failures = []
+      if (result.status !== 0) failures.push(`ouro self-update exited ${result.status}`)
+      if (!output.includes("self-update: updated")) failures.push("output did not report self-update: updated")
+      if (current !== version) failures.push(`CurrentVersion is ${current}, expected ${version}`)
+      if (state.outcome !== "updated" || state.source !== "github") failures.push(`update-state.json recorded ${state.outcome} via ${state.source}`)
+      if (failures.length) throw new Error(`${how}: ${failures.join("; ")}\n${output}`)
+      // The daemon needs its native module, which --version doesn't load.
+      childProcess.execFileSync(process.execPath, ["-e", "new (require('better-sqlite3'))(':memory:').exec('select 1')"], { cwd: packageIn(version) })
     }
-    console.log(`ouro self-update installed and activated ${version} from a GitHub release (${OLD_VERSION} -> ${current})`)
+
+    update("with npm")
+    // The same machine one release on: its installed version has the dependencies the release needs.
+    fs.rmSync(versionDir(OLD_VERSION), { recursive: true })
+    fs.renameSync(versionDir(version), versionDir(OLD_VERSION))
+    fs.unlinkSync(path.join(cliHome, "CurrentVersion"))
+    fs.symlinkSync(versionDir(OLD_VERSION), path.join(cliHome, "CurrentVersion"))
+    update("from the installed dependencies")
+    if (fs.statSync(nativeModule(version)).ino !== fs.statSync(nativeModule(OLD_VERSION)).ino) throw new Error("the second update did not share the installed version's dependencies")
+    console.log(`ouro self-update installed and activated ${version} from a GitHub release, with npm and then from the installed dependencies`)
   } finally {
     child.kill()
     fs.rmSync(root, { recursive: true, force: true })

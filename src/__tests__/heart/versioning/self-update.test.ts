@@ -330,6 +330,33 @@ describe("runSelfUpdate", () => {
     expect((await runSelfUpdate(unknown.deps)).outcome).toBe("updated")
   })
 
+  it("checks room for a release's own files first, and for its dependencies too only when npm has to run", async () => {
+    const MB = 1024 * 1024
+    const m = machine()
+    m.deps.diskSpace = vi.fn((withNpm: boolean) => ({ freeBytes: 150 * MB, neededBytes: (withNpm ? 219 : 148) * MB }))
+    expect((await runSelfUpdate(m.deps)).outcome).toBe("updated")
+    expect(m.deps.diskSpace).toHaveBeenCalledTimes(1)
+
+    const npm = machine()
+    npm.deps.diskSpace = m.deps.diskSpace
+    npm.deps.install = vi.fn(async (_version, _lookup, beforeNpm) => { beforeNpm(); return "npmjs" as const })
+    const result = await runSelfUpdate(npm.deps)
+    expect(result).toMatchObject({ outcome: "install-failed", summary: "not enough free disk to install 0.1.0-alpha.896: 150 MiB free, about 219 MiB needed; staying on 0.1.0-alpha.805" })
+    expect(npm.state).toMatchObject({ failedVersions: [] })
+    npm.deps.diskSpace = () => null
+    expect((await runSelfUpdate(npm.deps)).outcome).toBe("updated")
+  })
+
+  it("while a version waits for its switch, removes the versions beyond the ones to keep", async () => {
+    const MB = 1024 * 1024
+    const m = machine({ daemonRunning: true })
+    m.deps.memory = () => ({ availableBytes: 300 * MB, floorBytes: 250 * MB })
+    m.deps.sleep = async () => undefined
+    m.deps.pruneWaiting = vi.fn()
+    expect((await runSelfUpdate(m.deps)).outcome).toBe("deferred")
+    expect(m.deps.pruneWaiting).toHaveBeenCalledWith("0.1.0-alpha.896")
+  })
+
   it("restarts a running daemon only once MemAvailable clears the floor plus the restart's headroom", async () => {
     const MB = 1024 * 1024
     const floor = 250 * MB
@@ -499,7 +526,7 @@ describe("runSelfUpdate", () => {
         if (args.includes("--registry")) throw new Error("npm error code ENOTCONN")
         return ""
       }),
-      fetchBytes: vi.fn(async () => bytes),
+      download: vi.fn(async (_url: string, file: string) => fs.writeFileSync(file, bytes)),
       githubToken,
       hasCustomNpmRegistry: () => true,
     })
@@ -514,7 +541,7 @@ describe("runSelfUpdate", () => {
     const updated = await runSelfUpdate(withGh.deps)
     expect(updated.outcome).toBe("updated")
     expect(withGh.state).toMatchObject({ outcome: "updated", currentVersion: target, source: "github" })
-    expect(d.fetchBytes).toHaveBeenCalledWith(tarballUrl, 600_000)
+    expect(d.download).toHaveBeenCalledWith(tarballUrl, expect.any(String), 600_000)
 
     const withoutGh = machine({ current: "0.1.0-alpha.1836" })
     wire(withoutGh, sources(() => null))
