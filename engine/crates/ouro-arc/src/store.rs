@@ -645,12 +645,33 @@ impl ArcStore {
         retry_on_busy(&mut conn, &mut wait, &mut report, configure_connection)?;
         retry_on_busy(&mut conn, &mut wait, report, schema::migrate)?;
         conn.busy_timeout(SQLITE_BUSY_TIMEOUT)?;
-        Ok(Self {
+        Ok(Self::connected(path, conn))
+    }
+
+    /// A separate `status` process must never set up the store or queue behind a writer.
+    pub fn open_for_status(path: &Path) -> Result<Option<Self>> {
+        if !path.try_exists().map_err(|e| io_err(path, e))? {
+            return Ok(None);
+        }
+        let conn = open_readonly_connection(path)?;
+        conn.busy_timeout(Duration::ZERO)?;
+        let found = schema::supported_version(&conn)?;
+        if found < schema::SCHEMA_VERSION {
+            return Err(ArcError::SchemaTooOld {
+                found,
+                supported: schema::SCHEMA_VERSION,
+            });
+        }
+        Ok(Some(Self::connected(path, conn)))
+    }
+
+    fn connected(path: &Path, conn: Connection) -> Self {
+        Self {
             readers: Arc::default(),
             conn: Arc::new(Mutex::new(conn)),
             path: path.to_path_buf(),
             snapshot_read_failures: Arc::new(AtomicUsize::new(0)),
-        })
+        }
     }
 
     #[doc(hidden)]

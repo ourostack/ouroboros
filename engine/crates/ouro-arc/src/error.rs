@@ -34,6 +34,8 @@ pub enum ArcError {
     Invalid { what: &'static str, detail: String },
     #[error("database schema version {found} is newer than supported version {supported}")]
     SchemaTooNew { found: u32, supported: u32 },
+    #[error("database schema version {found} needs an upgrade to version {supported}")]
+    SchemaTooOld { found: u32, supported: u32 },
     #[error(
         "a v1 daemon holds mutation locks ({}); stop it before importing",
         locks.iter().map(|p| p.display().to_string()).collect::<Vec<_>>().join(", ")

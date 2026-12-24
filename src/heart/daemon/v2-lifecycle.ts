@@ -171,7 +171,9 @@ interface AgentStatus {
 async function statusOf(agent: V2Agent, deps: OuroCliDeps, json: boolean): Promise<AgentStatus> {
   const running = findLiveV2Daemon(agent.bundleRoot) !== null
   const absent = running ? null : notExpected(agent)
-  if (absent) return { text: absent, json: { agent: agent.name, running: false, enabled: agent.enabled, here: agent.here }, expected: false }
+  const skipped = absent ? { text: absent, json: { agent: agent.name, running: false, enabled: agent.enabled, here: agent.here }, expected: false } : null
+  // On a first start, only ouro-v2 can verify that the process named beside the lock still owns it.
+  if (skipped && (!agent.enabled || !fs.existsSync(path.join(agent.bundleRoot, "state", "daemon.starting.owner")))) return skipped
   const failed = (why: string, known: boolean): AgentStatus => {
     deps.setExitCode?.(1)
     return {
@@ -186,11 +188,16 @@ async function statusOf(agent: V2Agent, deps: OuroCliDeps, json: boolean): Promi
     if (json) {
       const data = jsonData(answer.stdout)
       if (!data) return failed(`ouro-v2's answer made no sense. See it: ouro-v2 status --json --bundle ${shellArg(agent.bundleRoot)}`, true)
-      return { text: "", json: { ...data, agent: agent.name, running, enabled: agent.enabled, here: agent.here }, expected: true }
+      const starting = data.status === "starting"
+      const live = !starting && (skipped ? data.daemon_running === true : running)
+      if (skipped && !starting && !live) return skipped
+      return { text: "", json: { ...data, agent: agent.name, running: live, enabled: agent.enabled, here: agent.here || starting || live }, expected: true }
     }
     // Its first line says "ready" for an agent whose daemon is stopped, because its settings are.
     const [headline, ...details] = answer.stdout.trimEnd().split("\n")
-    const first = running ? headline! : `${agent.name}: stopped. Start it: ${startIt(agent)}`
+    const reported = running || headline?.endsWith(": daemon is starting") || (skipped && headline?.includes(" (daemon "))
+    if (skipped && !reported) return skipped
+    const first = reported ? headline! : `${agent.name}: stopped. Start it: ${startIt(agent)}`
     return { text: [first, ...details].join("\n"), json: {}, expected: true }
   } catch (error) {
     return failed((error as Error).message, true)

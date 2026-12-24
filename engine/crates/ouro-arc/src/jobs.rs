@@ -220,6 +220,17 @@ impl ArcStore {
         })
     }
 
+    /// Status needs no job details. Older v7 stores don't yet have the machine column.
+    pub fn running_job_count(&self) -> Result<usize> {
+        self.read_transaction(|tx| {
+            Ok(tx.conn().query_row(
+                "SELECT count(*) FROM jobs WHERE status = 'running'",
+                [],
+                |row| row.get(0),
+            )?)
+        })
+    }
+
     /// CAS status change (`exited`, `killed`, ...). Returns the new generation.
     pub fn set_job_status(
         &self,
