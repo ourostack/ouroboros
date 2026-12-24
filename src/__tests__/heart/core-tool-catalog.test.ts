@@ -146,7 +146,7 @@ describe("the tool catalog in runAgent", () => {
     })
 
     it("doesn't ask when a tool ran after the search", async () => {
-      mockCreate.mockReturnValueOnce(search("f1")).mockReturnValueOnce(makeStream(callChunk("coding_status", {}, "c1"))).mockReturnValueOnce(politeNo("s1"))
+      mockCreate.mockReturnValueOnce(search("f1")).mockReturnValueOnce(makeStream(callChunk("coding_status", {}, "c1"))).mockReturnValueOnce(makeStream(callChunk("settle", { answer: "nothing is running", intent: "complete" }, "s1")))
       expect((await run(thermostat())).outcome).toBe("settled")
       expect(mockCreate).toHaveBeenCalledTimes(3)
     })
@@ -177,6 +177,34 @@ describe("the tool catalog in runAgent", () => {
       await run(thermostat())
       expect(mockCreate).toHaveBeenCalledTimes(3)
       expect(asked(2)).toBe(true)
+    })
+
+    // The Butler's own words, from three release tests on 2026-12-24.
+    it.each([
+      "I can't set the thermostat. I have no tool for it, because my work is media, books and the server. If you want me to handle the thermostat in future, that would need a new tool.",
+      "i can't do that one. i have no thermostat or home-climate controls, only the media server, books and the downloads.",
+      "i can't do that one: i have no thermostat control, only the media server (shows, films, books and the downloads behind them).",
+      "I don't have a tool that reaches the thermostat.",
+      "I lack any heating controls.",
+    ])("asks for the search and the report when he says he has no tool: %s", async (answer) => {
+      mockCreate.mockReturnValueOnce(plain(answer)).mockReturnValueOnce(plain(answer))
+      const messages: any[] = thermostat()
+      await run(messages)
+      expect(mockCreate).toHaveBeenCalledTimes(2)
+      expect(JSON.stringify(mockCreate.mock.calls[1]![0].messages)).toContain("your answer says you have no tool for this")
+      expect(delivered(messages)).toEqual([answer])
+    })
+
+    it("names the empty search even when the settle says blocked", async () => {
+      mockCreate.mockReturnValueOnce(search("f1")).mockReturnValueOnce(makeStream(callChunk("settle", { answer: "i can't do that one", intent: "blocked" }, "s1"))).mockReturnValueOnce(politeNo("s2"))
+      await run(thermostat())
+      expect(JSON.stringify(mockCreate.mock.calls[2]![0].messages)).toContain("nothing fit")
+    })
+
+    it.each(["I have no idea. The tools are in the shed.", "I have no news yet.", "You don't have a tool for that, do you?"])("lets %s through", async (answer) => {
+      mockCreate.mockReturnValueOnce(plain(answer))
+      await run([{ role: "user", content: "hm?" }])
+      expect(mockCreate).toHaveBeenCalledTimes(1)
     })
 
     it("lets an ordinary plain-text answer through, and one that already filed", async () => {
