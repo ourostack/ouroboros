@@ -281,6 +281,9 @@ jobs:
       - name: Install Dependencies
         run: bash scripts/ci-install.sh
 
+      - name: Fetch the pinned Desk release
+        run: bash .github/scripts/fetch-desk.sh
+
       - name: Household fake tests
         run: python3 -m unittest discover -s src/eval/fakes -v
 
@@ -331,6 +334,9 @@ jobs:
 
       - name: Install Dependencies
         run: bash scripts/ci-install.sh
+
+      - name: Fetch the pinned Desk release
+        run: bash .github/scripts/fetch-desk.sh
 
       - name: Run Local Package E2E Lane
         run: |
@@ -485,6 +491,10 @@ jobs:
           test "$(node scripts/release-version.cjs apply "$BEFORE")" = "${{ steps.release-version.outputs.version }}"
           node scripts/changelog-gate.cjs
           node scripts/release-version.cjs assert-new "${{ steps.release-version.outputs.version }}"
+
+      - name: Fetch the pinned Desk release
+        if: steps.release-version.outputs.release == 'true'
+        run: bash .github/scripts/fetch-desk.sh
 
       - name: Build
         if: steps.release-version.outputs.release == 'true'

@@ -6,6 +6,7 @@ const fetchError = "desk-vendor: git fetch -q --depth 1 https://github.com/examp
 const connection = `${fetchError}unable to access 'https://github.com/example/repo.git/': `
 const reset = `${connection}Recv failure: Connection reset by peer`
 const refused = `${connection}Failed to connect to github.com port 443 after 40 ms: Could not connect to server`
+const unresolved = `${connection}Could not resolve host: github.com`
 
 // Each invocation consumes one result from stdin, even inside a command substitution.
 function run(...results) {
@@ -22,8 +23,8 @@ function run(...results) {
   `], { encoding: "utf8", input: results.join("\n") + "\n" })
 }
 
-test("stop at the first successful fetch, even after a connection failure or reset", () => {
-  for (const errors of [[], [reset], [refused, reset]]) {
+test("stop at the first successful fetch, even after a connection failure, reset or DNS failure", () => {
+  for (const errors of [[], [reset], [refused, reset], [unresolved]]) {
     const result = run(...errors, "ok")
     assert.equal(result.status, 0, result.stderr)
     assert.equal(result.stdout, "wait\n".repeat(errors.length) + "fetched\n")
