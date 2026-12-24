@@ -5877,10 +5877,14 @@ impl Daemon {
             &req.session,
             self.clock.now_ms(),
         );
+        let mut waiting = outbound_record::waiting_guidance(self.bundle().root(), &req.session);
         let mut news = |history: &[Message]| {
+            let mut news = waiting(history);
+            news.extend(self.news(req, &shared.arc));
             let related = desk.as_ref().map(|desk| desk.news(history, &self.redactor));
-            let related = related.into_iter().flatten().chain(own_jobs.news(history));
-            Vec::from_iter(self.news(req, &shared.arc).into_iter().chain(related))
+            news.extend(related.into_iter().flatten());
+            news.extend(own_jobs.news(history));
+            news
         };
         let observer = TurnObserver {
             // Reborrowed so the observer's lifetime can be the local checkpoint's.
@@ -6382,9 +6386,6 @@ impl Daemon {
                 }
             }
         };
-        // Not steering, which would skip the call that was just approved.
-        let mut waiting =
-            outbound_record::waiting_guidance(self.bundle().root(), &req.session, &history);
         let desk = Desk::seen_by(&view, self.clock.now_ms());
         let own_jobs = OwnJobs::of_turn(
             &shared.arc,
@@ -6392,8 +6393,9 @@ impl Daemon {
             &req.session,
             self.clock.now_ms(),
         );
+        let mut waiting = outbound_record::waiting_guidance(self.bundle().root(), &req.session);
         let mut news = |history: &[Message]| {
-            let mut news = std::mem::take(&mut waiting);
+            let mut news = waiting(history);
             news.extend(own_jobs.news(history));
             let said = view.news(self.clock.now_ms());
             news.extend(said.map(|text| self.redactor.redact(&text)));
