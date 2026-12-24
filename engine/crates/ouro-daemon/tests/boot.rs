@@ -96,6 +96,103 @@ fn a_lost_keychain_copy_comes_back_from_the_vault_and_is_put_back() {
 }
 
 #[test]
+fn this_machine_takes_the_vaults_copy_and_leaves_the_vault_alone() {
+    let held = Arc::new(Mutex::new(Ok(Some("gho_synthetic_old"))));
+    let read = held.clone();
+    let keychain = Arc::new(MemoryKeychain::new());
+    let manager = CredentialManager::new("taker", Arc::new(SecretRedactor::new()))
+        .with_keychain(keychain.clone())
+        .with_provider_vault(Arc::new(move || {
+            let answer: Result<Option<&str>, String> = read.lock().unwrap().clone();
+            Ok(answer?.map(|token| json!({"token": token}).to_string().into()))
+        }))
+        .with_provider_vault_save(Arc::new(|_: &str| panic!("the vault is only read")));
+    let kept = || {
+        let found = manager.resolve("github-copilot", &CredentialLookup::default());
+        found.unwrap().secret.to_string()
+    };
+    assert!(kept().contains("gho_synthetic_old"));
+
+    // Signed in again elsewhere: the copy here and the vault answer from a moment ago are old.
+    *held.lock().unwrap() = Ok(Some("gho_synthetic_new"));
+    assert!(kept().contains("gho_synthetic_old"));
+    manager.store_from_provider_vault("github-copilot").unwrap();
+    assert!(kept().contains("gho_synthetic_new"));
+
+    // Nothing to take leaves this machine's copy as it was. Windows keeps none beside the vault's.
+    #[cfg(not(windows))]
+    for nothing in [Ok(None), Err("the vault is locked".to_string())] {
+        *held.lock().unwrap() = nothing;
+        assert!(manager.store_from_provider_vault("github-copilot").is_err());
+        assert!(kept().contains("gho_synthetic_new"));
+    }
+}
+
+/// A keychain whose credential is replaced, and the daemon told, while its first read is running.
+#[derive(Default)]
+struct ReplacedMidRead {
+    manager: std::sync::OnceLock<std::sync::Weak<CredentialManager>>,
+    reads: std::sync::atomic::AtomicUsize,
+}
+
+impl ouro_daemon::KeychainBackend for ReplacedMidRead {
+    fn get(&self, _: &str, _: &str) -> Result<Option<String>, String> {
+        if self.reads.fetch_add(1, Ordering::SeqCst) > 0 {
+            return Ok(Some("sk-synthetic-new".into()));
+        }
+        let manager = self.manager.get().unwrap().upgrade().unwrap();
+        manager.forget("anthropic");
+        Ok(Some("sk-synthetic-old".into()))
+    }
+    fn set(&self, _: &str, _: &str, _: &str) -> Result<(), String> {
+        Ok(())
+    }
+    fn delete(&self, _: &str, _: &str) -> Result<(), String> {
+        Ok(())
+    }
+    fn backend_name(&self) -> &'static str {
+        "test"
+    }
+}
+
+#[test]
+fn a_credential_replaced_while_it_is_being_read_is_read_again() {
+    let keychain = Arc::new(ReplacedMidRead::default());
+    let manager = Arc::new(
+        CredentialManager::new("reader", Arc::new(SecretRedactor::new()))
+            .with_keychain(keychain.clone()),
+    );
+    keychain.manager.set(Arc::downgrade(&manager)).unwrap();
+    for _ in 0..2 {
+        let found = manager.resolve("anthropic", &CredentialLookup::default());
+        assert_eq!(found.unwrap().secret.as_str(), "sk-synthetic-new");
+    }
+}
+
+#[test]
+fn a_slow_vault_read_does_not_undo_a_credential_stored_meanwhile() {
+    let keychain = Arc::new(MemoryKeychain::new());
+    let stored = keychain.clone();
+    let manager = CredentialManager::new("slow-vault", Arc::new(SecretRedactor::new()))
+        .with_keychain(keychain.clone())
+        .with_provider_vault(Arc::new(move || {
+            stored
+                .set("ouroboros-v2.slow-vault", "providers/github-copilot", "new")
+                .unwrap();
+            Ok(Some("old".to_string().into()))
+        }));
+    let found = manager.resolve("github-copilot", &CredentialLookup::default());
+    assert_eq!(found.unwrap().secret.as_str(), "new");
+    assert_eq!(
+        keychain
+            .get("ouroboros-v2.slow-vault", "providers/github-copilot")
+            .unwrap()
+            .as_deref(),
+        Some("new")
+    );
+}
+
+#[test]
 fn auth_saves_a_copilot_copy_in_the_vault_and_says_when_it_could_not() {
     let saved = Arc::new(Mutex::new(Vec::<String>::new()));
     let into = saved.clone();

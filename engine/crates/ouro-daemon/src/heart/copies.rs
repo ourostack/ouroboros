@@ -25,6 +25,7 @@
 use crate::Daemon;
 use crate::canonical_session;
 use crate::heart::git::{address, git_in, run_until};
+use crate::heart::monitors::{self, Watched};
 use crate::senses::teams_endpoint::{self, Word};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
@@ -134,6 +135,9 @@ struct Note {
     /// The watches it keeps that aren't over. A build that doesn't say takes no call to end one.
     #[serde(default)]
     watches: Option<Vec<String>>,
+    /// What those are for.
+    #[serde(default)]
+    watching: Vec<Watched>,
 }
 
 /// A run a restart cut off that won't be gone on with.
@@ -797,7 +801,8 @@ impl Copies {
             r.summary.clear();
         }
         let mut tasks = store.list_scheduled_tasks().map_err(err)?;
-        let watches = crate::heart::monitors::kept_here(store, &tasks);
+        let watches = monitors::kept_here(store, &tasks);
+        let watching = monitors::watched(store, &self.place.bundle, &tasks);
         // A monitor watches a job on its own machine.
         tasks.retain(|t| !paused_here(t) && crate::heart::monitors::of(store, &t.id).is_none());
         // Until the task is settled, how its run ended is not the last word on it.
@@ -853,6 +858,7 @@ impl Copies {
             takes_files: self.calls.made_here(),
             takes_phone_calls: self.calls.made_here() && here.phones,
             watches: self.calls.made_here().then_some(watches),
+            watching,
         })
     }
 
@@ -1067,6 +1073,20 @@ impl Copies {
             teams: p.note.teams.clone(),
         });
         others.collect()
+    }
+
+    /// What the watches the other copies keep are for, each with its machine's name.
+    pub(crate) fn watching(&self) -> Vec<(String, Watched)> {
+        let now = self.clock.now_ms();
+        let state = lock(&self.state);
+        let up = state.peers.values().filter(|p| p.alive(now));
+        let on = |p: &Peer| {
+            let watches = p.note.watching.iter().cloned();
+            watches
+                .map(|w| (p.note.name.clone(), w))
+                .collect::<Vec<_>>()
+        };
+        up.flat_map(on).collect()
     }
 
     /// Whether this copy read the others' notes lately and knows what they are doing.

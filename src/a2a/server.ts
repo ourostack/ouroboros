@@ -25,8 +25,6 @@ import { FileA2ATaskStore } from "./task-store"
 import { openIntakeDedupe } from "./intake-dedupe"
 import { admitDelegatedCommand, delegationRefusalGuidance, shieldDelegatedBanner, type A2ADelegationOptions, type DelegatedCommandContext } from "./delegated-command"
 import { receiveRefusalError, type DidMismatch } from "./refusals"
-import { startRelayInbox, type RelayConfigStore, type RelayInboxHandle, type RelayOwnerNotifier, type RelayTimers } from "./relay-inbox"
-import { fileRelayRetirements } from "./relay-retirements"
 import { handleOutboxCommand, isOutboxMethod, parseOutboxCommand, OUTBOX_ERROR_INVALID, OUTBOX_ERROR_REFUSED } from "./outbox-wire"
 import { FileOutboxStore, OUTBOX_PUSH_INTERVAL_MS } from "./outbox-store"
 import { pushOutboxes, pushTarget } from "./outbox-push"
@@ -91,9 +89,6 @@ export interface StartA2AServerOptions {
   notifyOwner?: (notice: { noticeId: string; text: string }) => Promise<void>
   /** Enables telling the owner when a resolved failure report's fix is live. Absent: reports can be resolved but never confirmed. */
   escalation?: ConfirmDeps & { confirmIntervalMs?: number }
-  /** This agent's friends-relay inbox (needs `identity`): peers queue sealed messages there while it is offline, and the
-   * server polls it and runs each one as a `message/send`. Absent: no relay inbox. */
-  relay?: { config: RelayConfigStore; fetchImpl?: typeof fetch; intervalMs?: number; timers?: RelayTimers; notifyOwner?: RelayOwnerNotifier }
   /** How long one turn may run before it is stopped and recorded as failed. Default `A2A_TURN_TIMEOUT_MS`. */
   turnTimeoutMs?: number
 }
@@ -104,23 +99,22 @@ export interface A2AServerHandle {
   server: http.Server
   url: string
   endpointUrl: string
-  /** The relay inbox poller, when `relay` was given with an identity. */
-  relay?: RelayInboxHandle
   /** Settles once the inbounds an earlier process left pending have been replayed or recorded as failed. */
   replayed: Promise<void>
-  /** Stops in-flight turns (a relayed message stays pending for the next process) and closes the server. */
+  /** Stops in-flight turns (an `accepted` message stays pending for the next process) and closes the server. */
   close(): Promise<void>
 }
 
 /**
- * Where an inbound came from: a direct POST, whose sender waits on the HTTP reply; a direct POST that asked to be
- * answered once taken (`accepted`); or the relay inbox. Only a `direct` sender waits, so only its turn is not replayed.
+ * Whether an inbound's sender waits on the HTTP reply (`direct`) or asked to be answered once it was taken (`accepted`).
+ * Only a `direct` sender waits, so only its turn is not replayed. An entry an older version journaled may still say
+ * "relay": anything but `direct` is replayed, so it runs like an accepted one.
  */
-type A2AInboundOrigin = "direct" | "accepted" | "relay"
+type A2AInboundOrigin = "direct" | "accepted"
 
 /**
  * One inbound turn as plain data, written to the inbound journal before the turn runs, so the next process can replay
- * it (a relayed message) or record why it can't (a direct one, whose reply channel closed with the old process).
+ * it (an accepted message) or record why it can't (a direct one, whose reply channel closed with the old process).
  */
 interface A2AInboundRecord {
   origin: A2AInboundOrigin
@@ -232,8 +226,8 @@ function metadataString(message: A2AMessage | null, key: string): string | undef
   return metadataStringFromRecord(metadataRecord(message), key)
 }
 
-function headerString(req: http.IncomingMessage | undefined, key: string): string | undefined {
-  const value = req?.headers[key]
+function headerString(req: http.IncomingMessage, key: string): string | undefined {
+  const value = req.headers[key]
   /* v8 ignore next -- Node lower-cases singular request headers here; array values are defensive compatibility @preserve */
   if (Array.isArray(value)) return value[0]
   return typeof value === "string" && value.trim() ? value.trim() : undefined
@@ -333,7 +327,7 @@ function rejectionErrorCode(reason: string): number {
   return -32003
 }
 
-function senderHintFromMessage(req: http.IncomingMessage | undefined, inbound: A2AMessage): { idHint?: string; name: string } {
+function senderHintFromMessage(req: http.IncomingMessage, inbound: A2AMessage): { idHint?: string; name: string } {
   const idHint = metadataString(inbound, "senderAgentId")
     ?? metadataString(inbound, "senderCardUrl")
     ?? metadataString(inbound, "agentId")
@@ -562,8 +556,6 @@ export async function startA2AServer(options: StartA2AServerOptions): Promise<A2
     pushing = pushOutboxes({ agentRoot, store: inboundShareDeps.store, identity: options.identity! }).finally(() => { pushing = null })
   }
 
-  // The message/send branch as one function, so a sealed message that arrives through the relay inbox runs exactly the
-  // path a direct POST runs. `req` is absent for a relayed message: there are no HTTP headers to take a sender hint from.
   /**
    * A verified message carrying a signed `approvalAnswer`: forward it to the Telegram sense, which opens and checks it
    * again, and send back its one-word outcome, sealed to the sender. It is never journaled and never reaches a model
@@ -612,7 +604,7 @@ export async function startA2AServer(options: StartA2AServerOptions): Promise<A2
     return jsonResponse(rpcId, publicTask(task, accessToken, responseStyle, true))
   }
 
-  const handleMessageSend = async (rpc: A2AJsonRpcRequest, req?: http.IncomingMessage, origin: A2AInboundOrigin = "direct"): Promise<A2AJsonRpcResponse> => {
+  const handleMessageSend = async (rpc: A2AJsonRpcRequest, req: http.IncomingMessage): Promise<A2AJsonRpcResponse> => {
     const responseStyle: A2AResponseStyle = rpc.method === "message/send" ? "legacy" : "latest"
     const parsedInbound = messageFromParams(rpc.params)
     const inbound = parsedInbound ? { ...parsedInbound, kind: parsedInbound.kind ?? "message" } : null
@@ -721,9 +713,9 @@ export async function startA2AServer(options: StartA2AServerOptions): Promise<A2
     const taskId = continuationTask?.id ?? randomUUID()
     const accessToken = continuationToken && continuationTask ? continuationToken : randomUUID()
     const clientTaskId = continuationTask ? taskA2AMetadata(continuationTask).clientTaskId as string | undefined : inbound.taskId
-    const immediate = origin === "direct" && verifiedChat?.onBehalfOf !== "principal" && returnsImmediately(rpc.params)
+    const immediate = verifiedChat?.onBehalfOf !== "principal" && returnsImmediately(rpc.params)
     const record: A2AInboundRecord = {
-      origin: immediate ? "accepted" : origin,
+      origin: immediate ? "accepted" : "direct",
       responseStyle,
       taskId,
       accessTokenHash: accessTokenHash(accessToken),
@@ -892,7 +884,7 @@ export async function startA2AServer(options: StartA2AServerOptions): Promise<A2
       const spokeEntry = journal.get(inboundId)
       const spoke = spokeEntry?.spoke === true
       if (stop === "shutdown" && record.origin !== "direct" && !spoke) {
-        // Nobody waits on a relayed or taken message's reply: it stays pending, and the next process runs it again. A clean
+        // Nobody waits on an accepted message's reply: it stays pending, and the next process runs it again. A clean
         // shutdown is not the turn failing, so it gives its attempt back; only crashes use attempts up.
         journal.refundAttempt(inboundId)
         return errorResponse(rpcId, -32000, AGENT_RESTARTING)
@@ -968,7 +960,7 @@ export async function startA2AServer(options: StartA2AServerOptions): Promise<A2
 
   /**
    * The inbounds an earlier process left pending. A direct one's sender saw its connection drop and can't receive a
-   * late reply, so it is recorded as failed. A relayed one is run again, until it has used its attempts.
+   * late reply, so it is recorded as failed. An accepted one is run again, until it has used its attempts.
    */
   const replayOne = async (leftOverEntry: PendingInbound<A2AInboundRecord>): Promise<void> => {
     // Read again: it may have been settled since the list was taken, and its attempts are counted on disk.
@@ -1005,7 +997,7 @@ export async function startA2AServer(options: StartA2AServerOptions): Promise<A2
       recordFailure(entry.id, record, "the sender's friend record or this agent's A2A identity is gone, so the message cannot be answered")
       return
     }
-    emitNervesEvent({ component: "channels", event: "channel.a2a_inbound_replayed", message: "replaying a relayed message an earlier process left pending", meta: { agentName: options.agentName, inboundId: entry.id, attempts: entry.attempts } })
+    emitNervesEvent({ component: "channels", event: "channel.a2a_inbound_replayed", message: "replaying a message an earlier process left pending", meta: { agentName: options.agentName, inboundId: entry.id, attempts: entry.attempts } })
     await runInboundTurn(null, entry.id, record, { friend })
   }
 
@@ -1023,7 +1015,6 @@ export async function startA2AServer(options: StartA2AServerOptions): Promise<A2
     }
   }
 
-  let relayInbox: RelayInboxHandle | undefined
   let publicBaseUrl = options.baseUrl
   const server = http.createServer(async (req, res) => {
     /* v8 ignore next -- Node always supplies url/host for accepted HTTP requests; fallback keeps malformed local calls safe @preserve */
@@ -1081,10 +1072,8 @@ export async function startA2AServer(options: StartA2AServerOptions): Promise<A2
           writeJson(res, 200, errorResponse(rpc.id, OUTBOX_ERROR_INVALID, "the signed method does not match the requested method"))
           return
         }
-        const ownRelay = relayInbox?.registration()
         const outcome = await handleOutboxCommand({
           agentRoot, friend: bridged.friend, method: command.method, params: command.params, verifiedDid: bridged.verifiedDid,
-          relayContact: ownRelay ? { url: ownRelay.relayUrl, handle: ownRelay.handle, sendCredential: ownRelay.sendCredential } : null,
         })
         if (!outcome.ok) {
           writeJson(res, 200, errorResponse(rpc.id, outcome.code, outcome.message))
@@ -1200,20 +1189,6 @@ export async function startA2AServer(options: StartA2AServerOptions): Promise<A2
   const pushTimer = setInterval(pushPeerOutboxes, OUTBOX_PUSH_INTERVAL_MS)
   pushTimer.unref()
 
-  if (options.relay && inboundShareDeps) {
-    const seen = inboundShareDeps.seen as FileA2ASeenLedger
-    relayInbox = startRelayInbox({
-      ...options.relay,
-      // Each old relay's failure clock, and a retirement waiting only for its vault write, survive a restart here.
-      retirements: fileRelayRetirements(agentRoot),
-      did: inboundShareDeps.identity.did,
-      agentName: options.agentName,
-      handle: (rpc) => handleMessageSend(rpc, undefined, "relay"),
-      // Asked only after a handler throws: was this copy verified (and so recorded) before it failed?
-      seen: seen.has.bind(seen),
-    })
-  }
-
   const replayed = replayPendingInbound()
 
   emitNervesEvent({
@@ -1227,14 +1202,12 @@ export async function startA2AServer(options: StartA2AServerOptions): Promise<A2
     server,
     url: publicBaseUrl,
     endpointUrl: endpointUrl.toString(),
-    ...(relayInbox ? { relay: relayInbox } : {}),
     replayed,
     close: () => new Promise<void>((resolve, reject) => {
       closing = true
       for (const active of activeTurns) active.controller.abort(new A2ATurnStopped("shutdown"))
       clearInterval(confirmTimer)
       clearInterval(pushTimer)
-      relayInbox?.stop()
       server.close((error) => {
         if (error) {
           reject(error)

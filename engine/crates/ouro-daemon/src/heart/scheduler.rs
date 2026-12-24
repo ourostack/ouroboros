@@ -1620,6 +1620,7 @@ pub(crate) struct LiveHabitRunner {
     pub(crate) base_tools: Weak<dyn ToolExecutor>,
     pub(crate) exporter: Weak<DebouncedSnapshotExporter>,
     pub(crate) steering: Arc<crate::proprioception::steering::Steering>,
+    pub(crate) copies: crate::hands::tools::CopiesSlot,
 }
 
 impl LiveHabitRunner {
@@ -1762,6 +1763,7 @@ impl HabitRunner for LiveHabitRunner {
         );
         let view = crate::proprioception::now_board::View {
             arc: &self.store,
+            copies: self.copies.get().map(Arc::as_ref),
             bundle_root: self.bundle.root(),
             steering: &self.steering,
             session: &session,

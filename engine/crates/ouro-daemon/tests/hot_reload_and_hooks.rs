@@ -386,6 +386,29 @@ fn a_lane_provider_edit_runs_the_next_turn_on_the_new_provider() {
     assert!(r.text.contains("on the new lane"), "{}", r.text);
 }
 
+#[test]
+fn a_new_credential_leaves_a_daemon_that_reads_none_on_its_own_model() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = bundle(dir.path());
+    let mut agent = agent_json();
+    agent["humanFacing"] = json!({"provider": "anthropic", "model": "claude-x"});
+    write(&root, "agent.json", &agent.to_string());
+    let d = Daemon::open(&root).unwrap();
+    let handed = Capturing::default();
+    assert!(d.reload_credential("anthropic").is_empty());
+    d.run_turn(&TurnRequest::new("s", "hello"), &handed)
+        .unwrap();
+    assert_eq!(handed.calls(), 1);
+
+    // Its other lane, on another provider, reads the stored credential.
+    agent["agentFacing"] = json!({"provider": "github-copilot", "model": "claude-x"});
+    write(&root, "agent.json", &agent.to_string());
+    let d = Daemon::open(&root).unwrap();
+    d.set_model(Arc::new(Capturing::default()));
+    assert_eq!(d.reload_credential("github-copilot"), ["inner"]);
+    assert!(d.reload_credential("anthropic").is_empty());
+}
+
 /// Holds its first request until the test lets it go, so a lane edit can land mid-turn.
 struct Gated {
     reached: Mutex<Option<std::sync::mpsc::Sender<()>>>,

@@ -1408,6 +1408,22 @@ fn dispatch_http(state: &Arc<ServerState>, req: &HttpReq, client: &TcpStream) ->
                     }),
                 );
             }
+            if action == "reload_credential" {
+                let Some(provider) = body.get("provider").and_then(Value::as_str) else {
+                    return HttpResp::err(
+                        400,
+                        "Bad Request",
+                        "invalid_input",
+                        "`provider` names the provider whose credential changed",
+                    );
+                };
+                let lanes = state.daemon.reload_credential(provider);
+                return HttpResp::json(
+                    200,
+                    "OK",
+                    &json!({"ok": true, "action": action, "provider": provider, "lanes": lanes}),
+                );
+            }
             if action == "restart" {
                 let bundle = state.daemon.bundle();
                 return restart_reply(launchd::submit_restart(
@@ -2503,6 +2519,14 @@ impl ControlClient {
         expect_200(self.post_turn(
             &format!("/v1/actions/{}", percent_encode_segment(name)),
             body,
+        ))
+    }
+
+    /// Tells the daemon that `provider`'s stored credential changed ([`Daemon::reload_credential`]).
+    pub fn reload_credential(&self, provider: &str) -> std::result::Result<Value, String> {
+        expect_200(self.post(
+            "/v1/actions/reload_credential",
+            &json!({"provider": provider}),
         ))
     }
 

@@ -294,6 +294,34 @@ impl LiveLanes {
             inner: next(LaneName::Inner, &self.inner),
         }
     }
+
+    /// Whether `lane` asks `provider`, first or as a fallback.
+    pub(crate) fn uses(&self, lane: LaneName, provider: &str) -> bool {
+        let configured = self.agent.lane(lane);
+        configured.is_complete()
+            && (configured.provider.as_deref() == Some(provider)
+                || parse_lane_fallbacks(&self.agent, lane)
+                    .iter()
+                    .any(|target| target.provider == provider))
+    }
+
+    /// The same lanes, with the new executor `build` gives for each one that uses `provider`. One it
+    /// gives none for stays as it is.
+    pub(crate) fn rebuilt_for(
+        &self,
+        provider: &str,
+        build: impl Fn(LaneName) -> Option<Arc<dyn ModelExecutor>>,
+    ) -> Self {
+        let next = |lane: LaneName, kept: &Option<Arc<dyn ModelExecutor>>| {
+            let new = self.uses(lane, provider).then(|| build(lane)).flatten();
+            new.or_else(|| kept.clone())
+        };
+        Self {
+            agent: self.agent.clone(),
+            outward: next(LaneName::Outward, &self.outward),
+            inner: next(LaneName::Inner, &self.inner),
+        }
+    }
 }
 
 /// Whether one executor can serve both lanes without borrowing a provider: both lanes name the

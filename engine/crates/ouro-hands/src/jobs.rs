@@ -132,18 +132,18 @@ impl JobManager {
         }
     }
 
-    /// Starts `command` in the background under `spec` and returns its job id. The job
-    /// directory is added to the writable scope so the exit code can be recorded.
-    pub fn start(&self, spec: &SandboxSpec, command: &str, cwd: &Path) -> Result<String, JobError> {
-        let id = format!("job-{}", random_hex(&OsRng, 6));
-        let job_dir = self.dir.join(&id);
-        std::fs::create_dir_all(&job_dir).map_err(|e| JobError::Io(e.to_string()))?;
-        let log = job_dir.join("out.log");
-        let exit = exit_file(&self.dir, &id);
-        let spec = spec.clone().writes(&job_dir);
-        let cmd = if cfg!(windows) {
+    /// Foreground commands and jobs get the same child-only environment. A Unix job's outer
+    /// shell also records its exit code so a restarted daemon can recover it.
+    pub(crate) fn shell_command(
+        &self,
+        session: &str,
+        command: &str,
+        cwd: &Path,
+        exit: Option<&Path>,
+    ) -> Result<CommandSpec, JobError> {
+        let mut cmd = if cfg!(windows) {
             CommandSpec::new("cmd", &["/C", command], cwd)
-        } else {
+        } else if let Some(exit) = exit {
             CommandSpec::new(
                 "/bin/sh",
                 &[
@@ -155,8 +155,30 @@ impl JobManager {
                 ],
                 cwd,
             )
+        } else {
+            CommandSpec::new("/bin/sh", &["-c", command], cwd)
         };
-        let mut cmd = cmd;
+        let id = self.store.shell_session_id(session)?;
+        cmd.env.push(("OURO_SESSION_ID".into(), id));
+        Ok(cmd)
+    }
+
+    /// Starts `command` in the background under `spec` and returns its job id. The job
+    /// directory is added to the writable scope so the exit code can be recorded.
+    pub fn start(
+        &self,
+        spec: &SandboxSpec,
+        command: &str,
+        cwd: &Path,
+        session: &str,
+    ) -> Result<String, JobError> {
+        let id = format!("job-{}", random_hex(&OsRng, 6));
+        let job_dir = self.dir.join(&id);
+        let log = job_dir.join("out.log");
+        let exit = exit_file(&self.dir, &id);
+        let mut cmd = self.shell_command(session, command, cwd, Some(&exit))?;
+        std::fs::create_dir_all(&job_dir).map_err(|e| JobError::Io(e.to_string()))?;
+        let spec = spec.clone().writes(&job_dir);
         cmd.container_name = Some(format!("ouro-{id}"));
         let mut detached = self.sandbox.spawn_detached(&spec, &cmd, &log)?;
         let token = inspect_process(detached.pid).map_or(0, |i| token(i.start_token));

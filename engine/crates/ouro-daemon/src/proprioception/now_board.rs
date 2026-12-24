@@ -10,6 +10,7 @@
 //! a session already read is in its history, so it is not shown again, except the last thing each
 //! chat was sent. The current session's own chat and sends are left off: its history holds them.
 
+use crate::heart::copies::Copies;
 use crate::heart::monitors;
 use crate::heart::obligations::{ASKED, DUE_SOON_MS, PROMISE_KINDS, due_ms, title, unkept};
 use crate::local_time;
@@ -45,8 +46,18 @@ pub(crate) struct View<'a> {
     /// Everyone who reads this session is Family, so other chats' words may show whole. They stay
     /// in its history, where anyone who writes in the chat can get at them.
     pub whole: bool,
+    /// The agent's copies on other machines.
+    pub copies: Option<&'a Copies>,
     /// How far back to read (`context.nowBoardHours`).
     pub hours: u64,
+}
+
+/// A watch's words, after the name of the other machine it runs on.
+fn place(on: &str, what: &str) -> String {
+    if on.is_empty() {
+        return what.into();
+    }
+    format!("on {on}: {what}")
 }
 
 impl View<'_> {
@@ -86,10 +97,12 @@ impl View<'_> {
             .collect();
         let (said, sent_sessions) = self.said(now_ms, true);
         let (asked, since) = self.asked(&labels);
+        let (work, unnamed) = self.work(&since, now_ms);
         NowBoard {
             working,
             asked,
-            work: self.work(&since, now_ms),
+            work,
+            unnamed,
             due: self.promises(now_ms),
             people: people_times(
                 arc,
@@ -152,10 +165,11 @@ impl View<'_> {
     /// What is live on each card and task in `since`, by what a turn, a task or a watch leaves in
     /// the store anyway. A task or watch counts for each card it names, and for the card of a
     /// session it names or was started by. A habit runs whatever happens, so it counts for none.
-    /// All of it is this machine's.
-    fn work(&self, since: &BTreeMap<String, u64>, now_ms: u64) -> Vec<Work> {
+    /// Of the agent's other machines it knows only the watches. Beside it come the standing
+    /// watches that name no card, on any machine: each may cover any of them.
+    fn work(&self, since: &BTreeMap<String, u64>, now_ms: u64) -> (Vec<Work>, Vec<String>) {
         let Some(first) = since.values().min().filter(|_| self.whole) else {
-            return Vec::new();
+            return Default::default();
         };
         let watches = monitors::all(self.arc);
         let mut tasks = self.arc.list_scheduled_tasks().unwrap_or_default();
@@ -175,7 +189,15 @@ impl View<'_> {
             })
             .collect();
         let sessions = self.sessions(since, *first, now_ms);
-        since
+        let there = self.copies.map(Copies::watching).unwrap_or_default();
+        let here = monitors::watched(self.arc, self.bundle_root, &tasks);
+        let here = here.into_iter().map(|w| (String::new(), w));
+        let unnamed = here
+            .chain(there.iter().cloned())
+            .filter(|(_, w)| w.standing && w.cards.is_empty())
+            .map(|(on, w)| place(&on, &w.what))
+            .collect();
+        let work = since
             .iter()
             .map(|(id, asked)| {
                 let on: Vec<&Session> = sessions.iter().filter(|s| s.on.contains(&id)).collect();
@@ -197,6 +219,9 @@ impl View<'_> {
                         work.wakes.push((what.clone(), at));
                     }
                 }
+                for (on, w) in there.iter().filter(|(_, w)| w.cards.contains(id)) {
+                    work.wakes.push((place(on, &w.what), None));
+                }
                 for s in on {
                     if s.running {
                         work.running.push(s.id.clone());
@@ -210,7 +235,8 @@ impl View<'_> {
                 }
                 work
             })
-            .collect()
+            .collect();
+        (work, unnamed)
     }
 
     /// The sessions that run now or took a turn since `first`, with the cards in `since` each is
