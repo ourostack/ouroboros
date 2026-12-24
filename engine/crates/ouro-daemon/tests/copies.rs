@@ -1289,6 +1289,56 @@ fn a_note_on_the_remote_shows_no_chat_or_prompt_and_a_wrong_key_shows_in_doctor(
     );
 }
 
+/// How many notes `machine`'s own repository of them holds.
+fn notes_kept(w: &World, machine: &str) -> usize {
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(w.root(machine).join("state/copies.git"))
+        .args(["cat-file", "--batch-all-objects"])
+        .arg("--batch-check=%(objecttype)")
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let kinds = String::from_utf8(out.stdout).unwrap();
+    kinds.lines().filter(|kind| *kind == "commit").count()
+}
+
+#[test]
+fn a_copy_whose_bundle_is_a_partial_clone_drops_old_notes_but_not_right_after_it_starts() {
+    let w = World::new();
+    git(
+        &w.dir.path().join("remote.git"),
+        &["config", "uploadpack.allowFilter", "true"],
+    );
+    let set = |on: &str, value: &str| git(&w.root("mini"), &["config", on, value]);
+    set("remote.origin.promisor", "true");
+    set("remote.origin.partialclonefilter", "blob:limit=1g");
+    let (first, other) = (w.start("mini"), w.start("studio"));
+    w.pass(2 * MINUTE, &[&first, &other]);
+    // What an earlier build left: packs marked as a partial clone's.
+    let repo = w.root("mini").join("state/copies.git");
+    git(&repo, &["repack", "-adq"]);
+    let packs = std::fs::read_dir(repo.join("objects/pack")).unwrap();
+    for pack in packs.map(|f| f.unwrap().path()) {
+        if pack.extension().is_some_and(|e| e == "pack") {
+            let mark = pack.with_extension("promisor");
+            assert!(!mark.exists(), "a read still marks what it brings");
+            std::fs::write(mark, "").unwrap();
+        }
+    }
+    drop(first);
+    let before = notes_kept(&w, "mini");
+
+    let back = w.start("mini");
+    back.copies.beat();
+    back.copies.beat();
+    let after = notes_kept(&w, "mini");
+    assert!(after >= before, "it tidied at once: {before} to {after}");
+    w.pass(5 * MINUTE, &[&back, &other]);
+    let kept = notes_kept(&w, "mini");
+    assert!(kept < 30, "{before} notes at the start, {kept} now");
+}
+
 #[test]
 fn doctor_hears_of_the_copies_and_a_clean_stop() {
     let w = World::new();
