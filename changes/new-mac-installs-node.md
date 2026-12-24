@@ -1,0 +1,2 @@
+- An agent on a Mac it just moved to has its Desk, and every other tool server that runs on Node, with nobody installing Node. When `ouro-v2` starts on a Mac without it, it downloads Node 24 from nodejs.org into `~/.ouro-cli/tools`, where every agent on that Mac, its tool servers and its unsandboxed shell find `node`, `npm` and `npx`. One you installed yourself is used first.
+- Tool servers now find programs in the same folders as the rest of `ouro-v2`, so one that runs on Homebrew's or nvm's Node starts however the daemon was started.

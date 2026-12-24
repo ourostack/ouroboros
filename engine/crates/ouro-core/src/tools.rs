@@ -12,6 +12,25 @@ pub(crate) fn folder() -> Option<PathBuf> {
     std::env::home_dir().map(|home| home.join(".ouro-cli/tools"))
 }
 
+/// Node.js's own build, which brings `npm` and `npx` too. Its checksums are nodejs.org's.
+fn node() -> Download {
+    let (arch, sha256) = if cfg!(target_arch = "aarch64") {
+        (
+            "arm64",
+            "a729e07b7a04780eaf657544ab0a6d6c25a64a06f835cbc4caf50d9fe4126e14",
+        )
+    } else {
+        (
+            "x64",
+            "584e8ea7a28ae61bd74d550c23883026b6febf7c0def35588a0ff62128875272",
+        )
+    };
+    Download {
+        url: format!("https://nodejs.org/dist/v24.24.0/node-v24.24.0-darwin-{arch}.tar.gz"),
+        sha256: sha256.into(),
+    }
+}
+
 /// The programs on this computer, and those it can get.
 #[derive(Debug, Clone)]
 pub struct Tools {
@@ -48,6 +67,7 @@ impl Tools {
                     "ffmpeg-9.1",
                     "aa327ee578837d8501f6e7c6daec9fb7ea734d76fcba0a31cc23ac8fbbb818ff",
                 ),
+                ("node", node()),
             ];
         }
         Self {
@@ -70,7 +90,17 @@ impl Tools {
     /// Downloads `name` if this computer lacks it.
     pub fn get(&self, name: &str) -> Result<(), String> {
         match (self.builds.iter().find(|(built, _)| *built == name)).zip(self.dirs.last()) {
-            Some(((_, build), dir)) if self.can_get(name) => build.fetch(&dir.join(name)),
+            Some(((_, build), dir)) if self.can_get(name) => {
+                if build.url.ends_with(".tar.gz") {
+                    let to = dir.join(name);
+                    // Another agent's daemon may have put it there first, and cleaned up.
+                    build
+                        .unpack(&to)
+                        .or_else(|why| to.is_dir().then_some(()).ok_or(why))
+                } else {
+                    build.fetch(&dir.join(name))
+                }
+            }
             _ => self.find(name).map(drop),
         }
     }
@@ -143,10 +173,91 @@ impl Download {
         std::fs::rename(&part, to).map_err(|e| fail(e.to_string()))
     }
 
+    /// Downloads an archive and puts the one folder in it at `to`, whole or not at all.
+    fn unpack(&self, to: &Path) -> Result<(), String> {
+        let archive = to.with_extension("tar.gz");
+        self.fetch(&archive)?;
+        let scratch = to.with_extension(std::process::id().to_string());
+        let unpacked = std::fs::create_dir_all(&scratch)
+            .and_then(|()| {
+                Command::new("/usr/bin/tar")
+                    .args(["--strip-components", "1", "-xzf"])
+                    .args([&archive, Path::new("-C"), &scratch])
+                    .stdin(Stdio::null())
+                    .output()
+            })
+            .and_then(|out| {
+                if out.status.success() {
+                    std::fs::rename(&scratch, to)
+                } else {
+                    Err(std::io::Error::other(
+                        String::from_utf8_lossy(&out.stderr).trim().to_owned(),
+                    ))
+                }
+            });
+        let _ = std::fs::remove_dir_all(&scratch);
+        let _ = std::fs::remove_file(&archive);
+        unpacked.map_err(|e| format!("could not unpack {}: {e}", archive.display()))
+    }
+
     fn is(&self, file: &Path) -> bool {
         let mut hash = Sha256::new();
         std::fs::File::open(file)
             .and_then(|mut f| std::io::copy(&mut f, &mut hash))
             .is_ok_and(|_| format!("{:x}", hash.finalize()) == self.sha256)
+    }
+}
+
+#[cfg(all(test, unix))]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_program_that_comes_in_an_archive_is_unpacked_whole_or_not_at_all() {
+        let home = std::env::temp_dir().join(format!("ouro-unpack-{}", std::process::id()));
+        let made = home.join("node-v1/bin");
+        std::fs::create_dir_all(&made).unwrap();
+        std::fs::write(made.join("node"), "node").unwrap();
+        std::os::unix::fs::symlink("node", made.join("npm")).unwrap();
+        let archive = home.join("node-v1.tar.gz");
+        let packed = Command::new("tar")
+            .args([Path::new("-czf"), &archive, Path::new("-C"), &home])
+            .arg("node-v1")
+            .status();
+        assert!(packed.unwrap().success());
+        let sum = |file: &Path| format!("{:x}", Sha256::digest(std::fs::read(file).unwrap()));
+        let tools = |file: &Path| Tools {
+            dirs: vec![home.join("tools/node/bin"), home.join("tools")],
+            builds: vec![(
+                "node",
+                Download {
+                    url: format!("file://{}", file.display()),
+                    sha256: sum(file),
+                },
+            )],
+        };
+        let left = || {
+            let files = std::fs::read_dir(home.join("tools")).unwrap();
+            files
+                .map(|f| f.unwrap().file_name().into_string().unwrap())
+                .collect::<Vec<_>>()
+        };
+
+        let broken = home.join("broken.tar.gz");
+        std::fs::write(&broken, "not an archive").unwrap();
+        let why = tools(&broken).get("node").unwrap_err();
+        assert!(why.contains("could not unpack"), "{why}");
+        assert_eq!(left(), [""; 0]);
+
+        let tools = tools(&archive);
+        assert!(tools.can_get("node"));
+        tools.get("node").unwrap();
+        assert!(!tools.can_get("node"));
+        assert_eq!(left(), ["node"]);
+        // `npm` is a link inside the folder, and still leads to its program.
+        let npm = tools.find("npm").unwrap();
+        assert_eq!(std::fs::read_to_string(npm).unwrap(), "node");
+        std::fs::remove_dir_all(&home).unwrap();
     }
 }
