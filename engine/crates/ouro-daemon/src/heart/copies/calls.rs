@@ -8,8 +8,8 @@
 //! other machine refuses it, and soon after that the sender stops waiting and says what it
 //! doesn't know. The machines' clocks must agree to well within that.
 //!
-//! A message's files go first, sealed, at a ref of their own, so a large one never holds up
-//! another call.
+//! Files, a message's or a chat's, go first, sealed, at a ref of their own, so a large one never
+//! holds up another call.
 
 use super::*;
 use crate::hands::tools::{phone_key, said_receipt, sent_key};
@@ -25,10 +25,13 @@ const CALLS: &str = "refs/ouro/calls/";
 const ANSWERS: &str = "refs/ouro/answers/";
 /// The files of a call are at `<FILES><machine>/<id>`, each named by its place among them.
 const FILES: &str = "refs/ouro/files/";
-/// How long a message's files may take to go up, and to come down.
+/// How long a call's files may take to go up, and to come down.
 /// 3 min: Claude 12-23, the other machine refuses a call and its files after that; derived from
 /// [`SILENT`], no real upload was timed.
 const FILES_LIMIT: Duration = Duration::from_millis(SILENT);
+/// The most a file that comes back may hold.
+/// 74 MiB: Claude 12-24, GitHub refuses one over 100 MB, and sealing adds a third; derived
+const LARGEST: u64 = 74 * 1024 * 1024;
 /// The calls this copy hasn't had an answer to.
 const KIND_CALLS: &str = "calls_to_copies";
 /// How often a copy looks for calls: a person is waiting, and a look is one small fetch. Chosen by
@@ -208,6 +211,11 @@ fn has_files(input: &Value) -> bool {
     input["attachments"]
         .as_array()
         .is_some_and(|files| !files.is_empty())
+}
+
+/// Whether `call`'s answer has files, a chat's.
+fn wants_files(tool: For, input: &Value) -> bool {
+    tool == For::ReadChat && input["files"].is_string()
 }
 
 /// `session` as another machine knows it, never taken for one of its own.
@@ -543,7 +551,7 @@ impl Copies {
         };
         call.trust = call.trust.min(trust);
         let left = self
-            .leave_files(&call, files)
+            .leave_files(&call, files.iter().map(|file| file.staged.as_path()))
             .map_err(|why| format!("the files couldn't be handed to {} ({why})", call.to_name));
         // It may have been stopped while they went up.
         let left = left.and_then(|()| match files {
@@ -749,7 +757,8 @@ impl Copies {
         input: &Value,
         cancel: &CancelToken,
     ) -> End {
-        let _within = cancel.within(Duration::from_millis(WAIT) + GIT_LIMIT);
+        let coming_down = FILES_LIMIT * u32::from(wants_files(tool, input));
+        let _within = cancel.within(coming_down + Duration::from_millis(WAIT) + GIT_LIMIT);
         let now = self.clock.now_ms();
         let mut call = Call {
             id: random_hex(&OsRng, 16),
@@ -764,7 +773,24 @@ impl Copies {
             at_ms: now,
             left_ms: now,
         };
-        let end = self.ask(&mut call, cancel);
+        let mut end = self.ask(&mut call, cancel);
+        // A build too old to hand files over answers in words.
+        if wants_files(tool, input)
+            && let End::Said(Ok(said)) = &mut end
+            && let Ok(found) = serde_json::from_str(said)
+        {
+            match self.bring_files(&call, found) {
+                Ok((folder, found)) => {
+                    // The system clears it out in time, as it does all its temporary files.
+                    let _ = folder.keep();
+                    *said = found.to_string();
+                }
+                Err(why) => {
+                    let why = format!("here are the files, but they didn't come over ({why})");
+                    end = End::Said(Err(tool.undone(why)));
+                }
+            }
+        }
         self.forget(&call);
         end
     }
@@ -1069,7 +1095,11 @@ impl Copies {
         } else if let Some(said) = made_before.clone() {
             said
         } else if again || connected {
-            daemon.call_for_another(&call)
+            let said = daemon.call_for_another(&call);
+            match wants_files(call.tool, &call.input) {
+                true => said.and_then(|said| self.hand_over(&call, &said)),
+                false => said,
+            }
         } else {
             // It may only be connecting again.
             return None;
@@ -1155,7 +1185,7 @@ impl Copies {
                 .store
                 .delete_record(KIND_CALLS, &call.id, kept.generation);
         }
-        if has_files(&call.input) {
+        if has_files(&call.input) || wants_files(call.tool, &call.input) {
             self.take_back(&format!("{FILES}{}/{}", call.to, call.id));
         }
         self.take_back(&format!("{ANSWERS}{}/{}", call.from, call.id));
@@ -1198,11 +1228,48 @@ impl Copies {
         Ok(())
     }
 
-    /// Leaves `files` for the machine that makes `call`, unless an earlier try did.
-    fn leave_files(&self, call: &Call, files: &[OutboundMedia]) -> Result<(), String> {
+    /// Leaves the files that `said`, the answer to `call`, names for the machine that asked, and
+    /// returns the answer.
+    fn hand_over(&self, call: &Call, said: &str) -> Result<String, String> {
+        let Ok(mut said) = serde_json::from_str::<Value>(said) else {
+            return Ok(said.into());
+        };
+        let mut paths = Vec::new();
+        for file in said["attachments"].as_array_mut().into_iter().flatten() {
+            let Some(path) = file["path"].as_str().map(PathBuf::from) else {
+                continue;
+            };
+            if std::fs::metadata(&path).is_ok_and(|m| m.len() > LARGEST) {
+                let why = format!(
+                    "too large to bring over; on {} it is {}",
+                    self.place.name,
+                    path.display()
+                );
+                (file["path"], file["why"]) = (Value::Null, json!(why));
+            } else {
+                paths.push(path);
+            }
+        }
+        self.leave_files(call, paths.iter().map(PathBuf::as_path))
+            .map_err(|why| format!("the files couldn't be handed over ({why})"))?;
+        let asked = format!("{CALLS}{}/{}", call.to, call.id);
+        let asked = self.calls_git(&["ls-remote", &self.place.remote, &asked]);
+        if asked.is_ok_and(|refs| refs.is_empty()) {
+            // The other stopped waiting, so nobody else would take them off.
+            self.take_back(&format!("{FILES}{}/{}", call.to, call.id));
+        }
+        Ok(said.to_string())
+    }
+
+    /// Leaves `files` beside `call`, unless an earlier try did.
+    fn leave_files<'f>(
+        &self,
+        call: &Call,
+        files: impl ExactSizeIterator<Item = &'f Path>,
+    ) -> Result<(), String> {
         let at = format!("{FILES}{}/{}", call.to, call.id);
         let remote = &self.place.remote;
-        if files.is_empty() || !self.calls_git(&["ls-remote", remote, &at])?.is_empty() {
+        if files.len() == 0 || !self.calls_git(&["ls-remote", remote, &at])?.is_empty() {
             return Ok(());
         }
         let key = key(&self.place.bundle).ok_or("state/copies.key can't be read")?;
@@ -1213,8 +1280,8 @@ impl Copies {
         };
         git(&["init", "-q", "--bare"], None)?;
         let mut tree = String::new();
-        for (n, file) in files.iter().enumerate() {
-            let bytes = std::fs::read(&file.staged).map_err(|e| e.to_string())?;
+        for (n, file) in files.enumerate() {
+            let bytes = std::fs::read(file).map_err(|e| e.to_string())?;
             let sealed = seal_bytes(&bytes, &key).ok_or("they can't be encrypted")?;
             let blob = git(&["hash-object", "-w", "--stdin"], Some(&sealed))?;
             tree.push_str(&format!("100644 blob {blob}\t{n}\n"));
@@ -1240,7 +1307,7 @@ impl Copies {
             let Some(copies) = daemon.copies() else {
                 return;
             };
-            let here = copies.bring_files(&call);
+            let here = copies.bring_files(&call, call.input.clone());
             let mut files = lock(&copies.calls.files);
             if let Ok(here) = here {
                 files.insert(call.id, Some(here));
@@ -1252,24 +1319,33 @@ impl Copies {
         None
     }
 
-    fn bring_files(&self, call: &Call) -> Result<Files, String> {
+    /// The files beside `call`, and `named`, which names them, with the path each has here.
+    fn bring_files(&self, call: &Call, mut named: Value) -> Result<Files, String> {
         let key = key(&self.place.bundle).ok_or("state/copies.key can't be read")?;
-        let dir = tempfile::tempdir().map_err(|e| e.to_string())?;
+        let temp = || tempfile::tempdir().map_err(|e| e.to_string());
+        let (repo, dir) = (temp()?, temp()?);
         let git =
-            |args: &[&str]| self.git_for(FILES_LIMIT, dir.path(), args, None, &self.calls.stop);
-        let at = format!("{FILES}{}/{}", call.to, call.id);
-        git(&["init", "-q", "--bare"])?;
-        git(&["fetch", "-q", "--no-tags", &self.place.remote, &at])?;
-        let mut input = call.input.clone();
-        let files = input["attachments"].as_array_mut();
-        for (n, file) in files.into_iter().flatten().enumerate() {
+            |args: &[&str]| self.git_for(FILES_LIMIT, repo.path(), args, None, &self.calls.stop);
+        let files = named["attachments"].as_array_mut().into_iter().flatten();
+        // One that is gone has no path; a message's own have none yet.
+        let files: Vec<_> = files
+            .filter(|f| f.get("path") != Some(&Value::Null))
+            .collect();
+        if !files.is_empty() {
+            let at = format!("{FILES}{}/{}", call.to, call.id);
+            git(&["init", "-q", "--bare"])?;
+            git(&["fetch", "-q", "--no-tags", &self.place.remote, &at])?;
+        }
+        for (n, file) in files.into_iter().enumerate() {
             let sealed = git(&["cat-file", "blob", &format!("FETCH_HEAD:{n}")])?;
             let bytes = unseal_bytes(&sealed, &key).ok_or("a file can't be read")?;
-            let path = dir.path().join(n.to_string());
+            let name = file["path"].as_str().and_then(|p| Path::new(p).file_name());
+            let name = name.unwrap_or_default().to_string_lossy();
+            let path = dir.path().join(format!("{n}-{name}").trim_end_matches('-'));
             std::fs::write(&path, bytes).map_err(|e| e.to_string())?;
             file["path"] = json!(path);
         }
-        Ok((dir, input))
+        Ok((dir, named))
     }
 
     /// What is on the remote under `prefix`, as far as it can be read.
