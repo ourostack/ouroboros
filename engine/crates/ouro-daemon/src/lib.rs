@@ -1876,7 +1876,7 @@ impl Daemon {
         let workspace_root = bundle.root().to_path_buf();
         let clock: Arc<dyn Clock> = Arc::new(SystemClock);
         let redactor = Arc::new(SecretRedactor::new());
-        let extensions = Arc::new(BundleExtensions::load(bundle.root(), None));
+        let extensions = Arc::new(BundleExtensions::load(bundle.root(), Vec::new()));
         let credentials = CredentialManager::new(bundle.agent.name.clone(), Arc::clone(&redactor));
         let credentials = match ouro_vault::AgentVault::of(bundle.root()) {
             Some(vault) => {
@@ -2072,12 +2072,11 @@ impl Daemon {
     }
 
     /// Gives the agent the Desk that `home` holds: its skills, and a server for each of its
-    /// desks. An agent that turned Desk off gets nothing.
+    /// desks, then the plugins `agent.json` names. An agent that turned Desk off gets only those.
     pub fn with_desk(mut self, home: Option<PathBuf>) -> Self {
         self.desk_home = home;
         let bundle = self.bundle().clone();
-        let desk = self.desk().and_then(std::result::Result::ok);
-        let extensions = Arc::new(BundleExtensions::load(bundle.root(), desk));
+        let extensions = Arc::new(BundleExtensions::load(bundle.root(), self.desk_plugins()));
         self.versions = BundleVersion::new(bundle, extensions);
         self.with_configured_mcp()
     }
@@ -2091,6 +2090,20 @@ impl Daemon {
         let home = self.desk_home.as_deref()?;
         let on = self.versions.latest().bundle.agent.desk;
         on.then(|| hands::desk::load(home))
+    }
+
+    /// The agent's Desk, when this machine has it, then each plugin `agent.json` names.
+    fn desk_plugins(&self) -> Vec<std::result::Result<ouro_hands::plugins::Plugin, String>> {
+        let Some(home) = self.desk_home.as_deref() else {
+            return Vec::new();
+        };
+        let named = self.versions.latest().bundle.agent.plugins.clone();
+        let named = named.iter().map(|name| hands::desk::load_named(home, name));
+        self.desk()
+            .filter(|desk| desk.is_ok())
+            .into_iter()
+            .chain(named)
+            .collect()
     }
 
     /// The MCP servers `agent.json` configures, then Desk's, and what is wrong with the former.
@@ -4757,7 +4770,7 @@ impl Daemon {
                 if changed.iter().any(|path| path.starts_with("skills/")) {
                     Arc::new(BundleExtensions::load(
                         watcher.bundle().root(),
-                        self.desk().and_then(std::result::Result::ok),
+                        self.desk_plugins(),
                     ))
                 } else {
                     Arc::clone(&latest.extensions)

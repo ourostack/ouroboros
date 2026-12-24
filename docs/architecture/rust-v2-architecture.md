@@ -104,6 +104,8 @@ Ouroboros v2 acts as both an **MCP `2025-11-25` client** (consuming external too
 
 Every agent has [Desk](https://github.com/ourostack/desk) without configuring it: its skills, a `desk` server for the agent's own desk (`<bundle>/desk`) and a `desk-<name>` server for each desk that `desks` in `agent.json` names. `"desk": false` turns it off. The release is the one [`desk.lock.json`](../../desk.lock.json) pins, which the daemon fetches to `~/.cache/ouroboros/desk` as it starts, and `ouro-v2 restart` fetches before it stops the old daemon (v1 uses the same copy). A server the agent configures under one of those names, or a skill of its own with the same name as one of Desk's, takes its place.
 
+`"plugins": ["people-skills"]` in `agent.json` adds the skills of other plugins in Desk's repository, by name, after `ouro-v2 restart`. They come from the commit that pin names, so they move forward with Desk.
+
 Add an `"mcpServers"` object to `<bundle>/agent.json` for stdio or HTTP MCP servers:
 
 ```json
