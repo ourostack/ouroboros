@@ -32,6 +32,7 @@ import http.client
 import http.server
 import json
 import os
+import random
 import re
 import shutil
 import socket
@@ -229,9 +230,17 @@ def wait_until(predicate: Callable[[], Any], timeout: float, interval: float = 0
 
 
 def free_port() -> int:
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
-        s.bind(("127.0.0.1", 0))
-        return int(s.getsockname()[1])
+    """A loopback port nothing listens on, from below the ports systems give outgoing connections
+    (Linux from 32768, macOS and Windows from 49152): one of those could be taken by any program's
+    connection before the program meant to listen there starts."""
+    for port in random.sample(range(20000, 32768), 100):
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+            try:
+                s.bind(("127.0.0.1", port))
+            except OSError:
+                continue
+            return port
+    raise HarnessError("no free loopback port between 20000 and 32767")
 
 
 def sha256_file(path: Path) -> str:
