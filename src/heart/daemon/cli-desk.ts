@@ -22,7 +22,6 @@
  *   ouro desk search <query>                            → desk_search {query}
  *   ouro desk recall <topic>                            → desk_recall {topic}
  *   ouro desk status | doctor | reindex                 → desk_status | desk_doctor | desk_doctor {reindex: true}
- *   ouro task ...                                       (alias for ouro desk task ...)
  *
  * The Hosted Desk admin verbs (invite, access, delete-account) are parsed by
  * desk-admin.ts and reach the Hosted Desk gateway, not an MCP server.
@@ -59,9 +58,6 @@ export function deskUsage(): string {
     "  ouro desk access <account> on|off",
     "  ouro desk delete-account <account> --yes",
     "  (each takes --gateway <url> --trust-gateway to manage a Hosted Desk other than desk.ouro.bot)",
-    "",
-    "Alias:",
-    "  ouro task list|new|done|archive|show ...    (routes through ouro desk task ...)",
   ].join("\n")
 }
 
@@ -307,14 +303,6 @@ export function parseDeskCommand(args: string[]): OuroCliCommand {
   }
 
   throw usageError()
-}
-
-/**
- * Parse `ouro task <subverb> ...` as an alias for `ouro desk task <subverb> ...`.
- */
-export function parseTaskAliasCommand(args: string[]): OuroCliCommand {
-  const { target, rest } = extractTarget(args)
-  return parseTaskSubverb(rest, target)
 }
 
 // ── Executor ──

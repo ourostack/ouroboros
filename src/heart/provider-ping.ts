@@ -8,8 +8,6 @@ import type {
   OpenAICodexProviderConfig,
   OpenAICompatibleProviderConfig,
 } from "./config"
-import { classifyHttpError } from "./providers/error-classification"
-import { COPILOT_INTEGRATION_HEADERS, githubCopilotUsesChatCompletions } from "./providers/account-pool"
 import { getDefaultModelForProvider } from "./provider-models"
 import { emitNervesEvent } from "../nerves/runtime"
 import {
@@ -22,10 +20,6 @@ import { refreshProviderCredentialPool } from "./provider-credentials"
 export type PingResult =
   | { ok: true; attempts?: ProviderAttemptRecord[] }
   | { ok: false; classification: ProviderErrorClassification; message: string; attempts?: ProviderAttemptRecord[] }
-
-export type GithubCopilotModelPingResult =
-  | { ok: true }
-  | { ok: false; error: string }
 
 export type ProviderRuntimeConfig =
   | AnthropicProviderConfig
@@ -45,24 +39,7 @@ export interface ProviderPingOptions {
 }
 
 const PING_TIMEOUT_MS = 10_000
-const PING_PROMPT = "ping"
-const CHAT_PING_MAX_TOKENS = 1
-const RESPONSE_PING_MAX_OUTPUT_TOKENS = 16
 const DEFAULT_AZURE_API_VERSION = "2025-04-01-preview"
-
-type PingMessage = { role: "user"; content: string }
-
-function createPingMessages(): PingMessage[] {
-  return [{ role: "user", content: PING_PROMPT }]
-}
-
-function createChatPingRequest(model: string): { model: string; max_tokens: number; messages: PingMessage[] } {
-  return { model, max_tokens: CHAT_PING_MAX_TOKENS, messages: createPingMessages() }
-}
-
-function createResponsePingRequest(model: string): { model: string; input: string; max_output_tokens: number } {
-  return { model, input: PING_PROMPT, max_output_tokens: RESPONSE_PING_MAX_OUTPUT_TOKENS }
-}
 
 /**
  * Strip raw JSON/HTML API response bodies from error messages.
@@ -97,28 +74,6 @@ export function sanitizeErrorMessage(message: string): string {
   return message
 }
 
-async function readGithubCopilotModelPingError(response: Response): Promise<string> {
-  let detail = `HTTP ${response.status}`
-  try {
-    const json = await response.json() as Record<string, unknown>
-    /* v8 ignore start -- error format parsing: all branches tested via config-models.test.ts @preserve */
-    if (typeof json.error === "string") detail = json.error
-    else if (typeof json.error === "object" && json.error !== null) {
-      const errObj = json.error as Record<string, unknown>
-      if (typeof errObj.message === "string") detail = errObj.message
-    }
-    else if (typeof json.message === "string") detail = json.message
-    /* v8 ignore stop */
-  } catch {
-    // response body not JSON — keep HTTP status
-  }
-  return detail
-}
-
-function createStatusError(message: string, status: number): Error {
-  return Object.assign(new Error(message), { status })
-}
-
 function normalizePingTimeoutMs(timeoutMs: number | undefined): number {
   if (timeoutMs === undefined) return PING_TIMEOUT_MS
   if (!Number.isFinite(timeoutMs)) return PING_TIMEOUT_MS
@@ -148,46 +103,6 @@ async function runPingWithHardTimeout(runtime: ProviderRuntime, timeoutMs: numbe
   } finally {
     clearTimeout(timeout)
   }
-}
-
-export async function pingGithubCopilotModel(
-  baseUrl: string,
-  token: string,
-  model: string,
-  fetchImpl: typeof fetch = fetch,
-): Promise<GithubCopilotModelPingResult> {
-  const base = baseUrl.replace(/\/+$/, "")
-  const chat = githubCopilotUsesChatCompletions(model)
-  const url = chat ? `${base}/chat/completions` : `${base}/responses`
-  const body = JSON.stringify(chat ? createChatPingRequest(model) : createResponsePingRequest(model))
-
-  const attempt = await runProviderAttempt({
-    operation: "model-ping",
-    provider: "github-copilot",
-    model,
-    classifyError: classifyHttpError,
-    policy: {
-      maxAttempts: 3,
-      baseDelayMs: 0,
-      backoffMultiplier: 2,
-    },
-    run: async () => {
-      const response = await fetchImpl(url, {
-        method: "POST",
-        headers: {
-          Authorization: `Bearer ${token}`,
-          "Content-Type": "application/json",
-          ...COPILOT_INTEGRATION_HEADERS,
-        },
-        body,
-      })
-      if (!response.ok) {
-        throw createStatusError(await readGithubCopilotModelPingError(response), response.status)
-      }
-    },
-  })
-
-  return attempt.ok ? { ok: true } : { ok: false, error: attempt.error.message }
 }
 
 function hasEmptyCredentials(provider: AgentProvider, config: ProviderRuntimeConfig): boolean {

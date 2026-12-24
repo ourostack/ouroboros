@@ -389,26 +389,3 @@ export function runContextLossGauntlet(
 
   return report
 }
-
-function statusToken(status: ContextLossGauntletStatus): string {
-  if (status === "not_applicable") return "N/A"
-  return status.toUpperCase()
-}
-
-export function formatContextLossGauntletText(report: ContextLossGauntletReport): string {
-  return [
-    `Context-loss gauntlet - ${report.agent}`,
-    `generated: ${report.generatedAt}`,
-    `verdict: ${report.verdict} (${report.score.earned}/${report.score.possible}, ${report.score.percentage}%)`,
-    `summary: ${report.summary}`,
-    "",
-    "Recovery",
-    report.currentAsk.available
-      ? `  current ask: ${report.currentAsk.value} (${report.currentAsk.confidence})`
-      : `  current ask: unavailable (${report.currentAsk.source})`,
-    `  next action: ${report.nextAction.actor}: ${report.nextAction.summary}`,
-    "",
-    "Checks",
-    ...report.checks.map((check) => `  - ${statusToken(check.status)} ${check.id}: ${check.detail}`),
-  ].join("\n").trim()
-}

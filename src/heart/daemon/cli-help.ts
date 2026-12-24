@@ -166,14 +166,6 @@ export const COMMAND_REGISTRY: Record<string, CommandHelp & { category: CommandC
     example: "ouro shepherd chat --agent ouroboros",
     subcommands: ["chat", "status", "inspect", "pause", "resume", "mandate", "reconcile", "maintenance"],
   },
-  config: {
-    category: "Agents",
-    description: "Legacy model compatibility helpers; prefer `ouro use` and `ouro check`",
-    usage: "ouro config <subcommand> [--agent <name>]",
-    example: "ouro config models",
-    subcommands: ["model", "models"],
-    hidden: true,
-  },
   changelog: {
     category: "Agents",
     description: "View the agent changelog",
@@ -238,19 +230,12 @@ export const COMMAND_REGISTRY: Record<string, CommandHelp & { category: CommandC
     example: "ouro desk invite --name \"Sam\"",
     subcommands: ["task", "track", "friction", "lesson", "search", "recall", "status", "doctor", "reindex", "invite", "access", "delete-account"],
   },
-  task: {
-    category: "Tasks",
-    description: "Alias for `ouro desk task ...`.",
-    usage: "ouro task <list|new|done|archive|show> [...]",
-    example: "ouro task list",
-    subcommands: ["list", "new", "done", "archive", "show"],
-  },
   work: {
     category: "Tasks",
-    description: "Show durable Arc work state, recovery Sentinel state, or run the context-loss gauntlet.",
-    usage: "ouro work card|gauntlet|sentinel [refresh] [--agent <name>] [--format text|json|--json]",
+    description: "Show durable Arc work state or recovery Sentinel state.",
+    usage: "ouro work card|sentinel [refresh] [--agent <name>] [--format text|json|--json]",
     example: "ouro work sentinel --agent my-agent --format json",
-    subcommands: ["card", "gauntlet", "sentinel"],
+    subcommands: ["card", "sentinel"],
   },
   "nerves-review": {
     category: "Internal",
@@ -263,13 +248,6 @@ export const COMMAND_REGISTRY: Record<string, CommandHelp & { category: CommandC
     description: "Show the agent's durable Work Card compiled from arc records.",
     usage: "ouro work card [--agent <name>] [--format text|json|--json]",
     example: "ouro work card --agent my-agent --format json",
-    hidden: true,
-  },
-  "work gauntlet": {
-    category: "Tasks",
-    description: "Score whether durable Arc, flight recorder, and Desk state can recover after context loss.",
-    usage: "ouro work gauntlet [--agent <name>] [--format text|json|--json]",
-    example: "ouro work gauntlet --agent my-agent --format json",
     hidden: true,
   },
   "work sentinel": {
@@ -378,13 +356,6 @@ export const COMMAND_REGISTRY: Record<string, CommandHelp & { category: CommandC
     example: "ouro private status --agent ouroboros",
     subcommands: ["status", "decisions"],
   },
-  inner: {
-    category: "Internal",
-    description: "Legacy alias for `ouro private status`",
-    usage: "ouro inner [--agent <name>]",
-    example: "ouro inner",
-    hidden: true,
-  },
   attention: {
     category: "Internal",
     description: "View agent attention items",
@@ -460,7 +431,7 @@ export const COMMAND_REGISTRY: Record<string, CommandHelp & { category: CommandC
   },
   models: {
     category: "Agents",
-    description: "List the models an ouro-v2 agent can use, or move it to one after a test",
+    description: "List the models an agent can use, or move an ouro-v2 agent to one after a test",
     usage: "ouro models [--agent <name>] [--use <model>] [--lane outward|inner|both] [--provider <provider>] [--json]",
     example: "ouro models --use claude-opus-5.7",
   },
@@ -624,11 +595,6 @@ const SUBCOMMAND_HELP: Record<string, CommandHelp> = {
     description: "Verify agent provider credentials without changing provider/model lanes",
     usage: "ouro auth verify [--agent <name>] [--provider <provider>]",
     example: "ouro auth verify --provider openai-codex",
-  },
-  "auth switch": {
-    description: "Deprecated compatibility wrapper; use `ouro use` for provider/model lane selection",
-    usage: "ouro auth switch [--agent <name>] --provider <provider> [--facing human|agent]",
-    example: "ouro use --agent ouroboros --lane outward --provider minimax --model MiniMax-M2.5",
   },
   "connect perplexity": {
     description: "Connect portable Perplexity search that travels with this agent",

@@ -585,7 +585,7 @@ function signalStatusForImpact(impact: ContextLossSentinelVerdictImpact): Pick<C
 }
 
 function providerCheckCommand(agentName: string, lane: ProviderVisibilityLane["lane"]): string {
-  return `ouro provider check --agent ${agentName} --lane ${lane}`
+  return `ouro check --agent ${agentName} --lane ${lane}`
 }
 
 function sourceForLane(lane: ProviderVisibilityLane["lane"]): ContextLossSentinelSource {

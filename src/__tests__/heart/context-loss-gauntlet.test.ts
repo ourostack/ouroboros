@@ -6,7 +6,7 @@ import { afterEach, describe, expect, it } from "vitest"
 import { writeFlightRecorderResume } from "../../arc/flight-recorder"
 import { advanceObligation, createObligation } from "../../arc/obligations"
 import { createPonderPacket } from "../../arc/packets"
-import { formatContextLossGauntletText, runContextLossGauntlet } from "../../heart/context-loss-gauntlet"
+import { runContextLossGauntlet } from "../../heart/context-loss-gauntlet"
 
 const tempDirs: string[] = []
 
@@ -179,7 +179,6 @@ describe("context-loss gauntlet", () => {
     expect(report.verdict).toBe("blocked")
     expect(checkStatus(report, "current_ask")).toBe("fail")
     expect(report.checks.find((check) => check.id === "current_ask")?.detail).toContain("No durable current ask")
-    expect(formatContextLossGauntletText(report)).toContain("current ask: unavailable")
   })
 
   it("warns when the current ask exists but is stale-risky", () => {
@@ -306,29 +305,5 @@ describe("context-loss gauntlet", () => {
     expect(checkStatus(report, "blockers_surface")).toBe("pass")
     expect(checkStatus(report, "stale_guard")).toBe("fail")
     expect(report.verdict).toBe("blocked")
-  })
-
-  it("formats a compact text report for IRL validation", () => {
-    const agentRoot = makeAgentRoot()
-    scaffoldDeskRecord(agentRoot)
-    createPonderPacket(agentRoot, {
-      kind: "research",
-      objective: "validate the harness recovery path",
-      summary: "Run the deterministic drill.",
-      successCriteria: ["agent can resume without session context"],
-      payload: {},
-    })
-    writeReadyResume(agentRoot)
-
-    const text = formatContextLossGauntletText(runContextLossGauntlet("slugger", agentRoot, {
-      now: () => new Date("2026-06-08T12:00:00.000Z"),
-      homeDir: agentRoot,
-    }))
-
-    expect(text).toContain("Context-loss gauntlet - slugger")
-    expect(text).toContain("verdict: ready")
-    expect(text).toContain("current ask: finish the context-loss drill")
-    expect(text).toContain("PASS current_ask")
-    expect(text).toContain("N/A return_routes_visible")
   })
 })

@@ -1,0 +1,2 @@
+- `ouro` loses commands that repeated another one: `config`, `inner`, `task`, `auth switch`, `provider check` and `work gauntlet`. Typing one now says what to run instead: `ouro use`, `ouro models`, `ouro private status`, `ouro desk task`, `ouro check` or `ouro work sentinel`.
+- `ouro models` lists the models an agent can use for agents on v1 too, with `--json`.
