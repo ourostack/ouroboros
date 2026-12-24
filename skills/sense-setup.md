@@ -20,7 +20,7 @@ bluebubbles setup truth: run `ouro connect bluebubbles --agent <agent>` from the
 
 a2a setup truth: run `ouro connect a2a --agent <agent>` to enable the A2A sense, `ouro a2a card --agent <agent> --base-url <public-url>` to publish an agent card, and `ouro a2a onboard --agent <agent> --card-url <peer-card-url>` to add a peer as an agent friend. A2A uses the existing friend trust model, not a separate trust registry.
 
-On ouro-v2, each message to an agent friend in Family also carries my board: the cards I touched lately, my lessons and the limits people set. To keep a kind of work off it, I list it once under `senses.a2a.keepOffBoard` in `agent.json`, as `["job/", "Blue Harbor"]`: `job/` is every card on that track, and any other entry is a name or word that keeps off every card, lesson and limit that says it. It holds from my next step, for new cards too. `ouro-v2 peer-board` shows what each agent gets and what stays off.
+On ouro-v2, each message to an agent friend in Family also carries my board: the cards I touched lately, my lessons and the limits people set. To keep a kind of work off it, I list it once under `senses.a2a.keepOffBoard` in `agent.json`, as `["job/", "Blue Harbor"]`: `job/` is every card on that track, and any other entry is a name or word that keeps off every card, lesson and limit that says it. Lessons and limits have no track, so I list the names they use too. It holds from my next message, for new cards too. `ouro-v2 peer-board` shows what each agent gets and what stays off.
 
 ## Workbench
 

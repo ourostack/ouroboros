@@ -2167,12 +2167,7 @@ fn what_an_agent_keeps_off_its_board_is_not_in_the_message_its_peer_opens() {
         ids.sort();
         ids
     };
-    answer("first");
-    // A Family turn reads whom the peer serves, so that limits about them go too.
-    let mut req = ouro_daemon::TurnRequest::new("cli", "hi");
-    req.trust = ouro_core::Trust::Family;
-    a.daemon.run_turn(&req, a.model.as_ref()).unwrap();
-    let all = answer("second");
+    let all = answer("first");
     assert_eq!(ids(&all), ["home/boat", "home/desk", "job/review"]);
     assert_eq!(all["board"]["lessons"], json!([weather, deploys]));
     assert_eq!(all["board"]["limits"].as_array().unwrap().len(), 2);
@@ -2203,11 +2198,18 @@ fn what_an_agent_keeps_off_its_board_is_not_in_the_message_its_peer_opens() {
     for kept in ["job/", "blue", "harbor", "kept_off", "offer", "review"] {
         assert!(!whole.contains(kept), "{kept} in {whole}");
     }
-    let left = std::fs::read_to_string(root.join("state/senses/a2a/board.json")).unwrap();
-    let left: Value = serde_json::from_str(&left).unwrap();
-    assert_eq!(left["kept_off"]["cards"].as_array().unwrap().len(), 3);
-    assert_eq!(left["kept_off"]["lessons"], 1);
-    assert_eq!(left["kept_off"]["limits"], 1);
+    let off = a.daemon.peer_board()["kept_off"].clone();
+    assert_eq!(off["cards"].as_array().unwrap().len(), 3);
+    assert_eq!((&off["lessons"], &off["limits"]), (&json!(1), &json!(1)));
+
+    // An edit and a send with nothing between them: no turn has run since.
+    keep_off(json!(["home/", "job/", "Blue Harbor"]));
+    let host = a.daemon.sense_host().unwrap();
+    host.send_proactive_with_attachments("a2a", &reach.peer.key.did, None, "by hand", &[], "k-1")
+        .unwrap();
+    let sent = reach.peer.opened.lock().unwrap().last().unwrap().clone();
+    assert!(sent.to_string().contains("by hand"));
+    assert_eq!(sent["board"]["cards"], json!([]));
 
     // A list that can't be read may name anything, so nothing goes but the message.
     keep_off(json!("job/"));

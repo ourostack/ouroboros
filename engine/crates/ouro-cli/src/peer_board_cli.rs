@@ -1,5 +1,5 @@
 //! `ouro-v2 peer-board`: what this agent's messages carry to each agent in Family beside their
-//! words, and what stays off, as the daemon last left it for the A2A sense to send.
+//! words, and what stays off. It is worked out now, as it is for each message.
 
 use crate::ExecResult;
 use crate::ax::{AxRef, OutcomeBuilder, Postcondition};
@@ -34,9 +34,7 @@ fn said(left: &Value) -> String {
         ));
     }
     if lines.is_empty() {
-        return "no agent in Family gets a board; one is left at the agent's next turn once \
-                there is such a friend"
-            .into();
+        return "no agent in Family gets a board: no friend is one".into();
     }
     let off = &left["kept_off"];
     let by = off["by"].as_array().map(|by| {
@@ -57,18 +55,21 @@ fn said(left: &Value) -> String {
             let cards: Vec<&str> = cards.filter_map(Value::as_str).collect();
             let count = |what: &str| off[what].as_u64().unwrap_or(0);
             let kept = counted(&cards, count("lessons"), count("limits"));
-            format!("kept off by `{SETTING}` ({by}): {kept}")
+            let unused = off["unused"].as_array().into_iter().flatten();
+            let unused: Vec<&str> = unused.filter_map(Value::as_str).collect();
+            let unused = if unused.is_empty() {
+                String::new()
+            } else {
+                format!("; nothing says {} now", unused.join(", "))
+            };
+            format!("kept off by `{SETTING}` ({by}): {kept}{unused}")
         }
     });
     lines.join("\n")
 }
 
 pub(crate) fn run(daemon: &Daemon, agent: String) -> ExecResult {
-    let file = daemon.bundle().root().join("state/senses/a2a/board.json");
-    let left = std::fs::read(file).ok();
-    let left: Value = left
-        .and_then(|raw| serde_json::from_slice(&raw).ok())
-        .unwrap_or_default();
+    let left = daemon.peer_board();
     let text = said(&left);
     let mut out = OutcomeBuilder::done("peer-board", &text);
     out.target = Some(AxRef {
@@ -79,7 +80,7 @@ pub(crate) fn run(daemon: &Daemon, agent: String) -> ExecResult {
     out.postcondition = Postcondition {
         checked: true,
         holds: Some(true),
-        how: "read the board the A2A sense sends, left at the agent's last step".into(),
+        how: "worked out the board as for a message sent now".into(),
     };
     out.data = Some(left);
     ExecResult::Outcome {
