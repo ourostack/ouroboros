@@ -181,6 +181,8 @@ A task switched off (`enabled: false`) on one copy is off on that copy only. Can
 
 The answer says "Nothing was sent" only when that is certain. If the other machine hasn't answered after 3 and a half minutes, the message is taken back and the answer says it may have gone out. The same text from the same session within 20 hours asks about that message again, and brings its receipt or sends it once; other words send a new message. A machine refuses a message left more than 3 minutes ago, so one that wakes up hours later sends nothing old. This needs the machines' clocks to agree to within a minute or so.
 
+`cancel_scheduled_task` goes the same way for a watch another machine runs: that machine stops the job, and the answer says so. When it can't be reached, the watch isn't cancelled and the answer says which machine it may still be running on. `list_scheduled_tasks` shows such a watch as `watching`, or `ended` once that machine's notes no longer list it, or `unknown` while its notes can't be read.
+
 #### One answer per message
 
 No copy answers for the agent as a whole: there is no lease, leader or standby, and two copies can be answering two people at the same moment. A deployment that needs exactly one machine answering at a time can't get it from the copies.

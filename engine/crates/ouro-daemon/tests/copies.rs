@@ -43,7 +43,7 @@ use std::io::{BufReader, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
 use std::time::Duration;
@@ -2940,4 +2940,197 @@ fn a_second_task_begun_here_does_not_hide_the_first_from_the_other_copy() {
         }
         w.clock.advance(15 * SECOND);
     }
+}
+
+/// The result of `tool` called on `daemon` from a Family turn.
+#[cfg(unix)]
+fn tool_by(daemon: &Arc<Daemon>, tool: &str, input: &Value) -> Result<Value, String> {
+    let mut req = TurnRequest::new("cli", &format!("/tool {tool} {input}"));
+    req.trust = Trust::Family;
+    static CALLS: AtomicUsize = AtomicUsize::new(0);
+    req.inbound_key = Some(format!("call-{}", CALLS.fetch_add(1, SeqCst)));
+    daemon.run_turn_arc(&req, Arc::new(SyntheticModel)).unwrap();
+    let store = daemon.arc_store().unwrap();
+    let session = daemon.canonical_session("cli");
+    let history = store.session_history_blob(&session).unwrap().unwrap();
+    let history: Vec<Value> = serde_json::from_str(&history).unwrap();
+    let blocks = history.iter().rev().filter_map(|m| m["content"].as_array());
+    let result = blocks
+        .flatten()
+        .find(|b| b["type"] == "tool_result")
+        .unwrap();
+    let text = result["content"].as_str().unwrap();
+    if result["is_error"] == true {
+        return Err(text.into());
+    }
+    Ok(serde_json::from_str(text).unwrap())
+}
+
+#[cfg(unix)]
+fn tool_on(copy: &Copy, tool: &str, input: Value) -> Result<Value, String> {
+    tool_by(&copy.daemon, tool, &input)
+}
+
+/// The status, machine and `done` that `copy` lists watch `id` with.
+#[cfg(unix)]
+fn listed(copy: &Copy, id: &str) -> (Value, Value, Value) {
+    let list = tool_on(copy, "list_scheduled_tasks", json!({})).unwrap();
+    let tasks = list["scheduled_tasks"]
+        .as_array()
+        .unwrap_or_else(|| panic!("{list}"));
+    let task = tasks.iter().find(|t| t["id"] == id);
+    let task = task.unwrap_or_else(|| panic!("no {id} in {list}"));
+    let done = task["monitor"]["done"].clone();
+    (task["status"].clone(), task["machine"].clone(), done)
+}
+
+#[cfg(unix)]
+#[test]
+fn a_watch_is_listed_as_it_is_where_it_runs_and_cancelled_there_from_either_copy() {
+    let w = World::new();
+    let first = w.start("mini");
+    w.pass(MINUTE, &[&first]);
+    let watch = |command: &str| {
+        let input = json!({"command": command, "wake_on": "exit"});
+        let made = tool_on(&first, "shell", input).unwrap();
+        let text = |key: &str| made[key].as_str().unwrap().to_string();
+        (text("monitor_id"), text("job_id"))
+    };
+    let (kept, kept_job) = watch("sleep 600");
+    let (ends, _) = watch("while [ ! -f ended ]; do sleep 0.1; done");
+    let (here, here_job) = watch("sleep 601");
+    let (older, older_job) = watch("sleep 602");
+    let to = w.root("studio").join("state/ouro.db");
+    let db = rusqlite::Connection::open(ouro_arc::bundle_db_path(&w.root("mini"))).unwrap();
+    db.execute("VACUUM INTO ?1", [to.to_str().unwrap()])
+        .unwrap();
+    // As the move kit leaves them.
+    rusqlite::Connection::open(&to)
+        .unwrap()
+        .execute(
+            "UPDATE arc_records SET body = json_set(body, '$.done', json('true')) \
+             WHERE kind = 'job_monitors'",
+            [],
+        )
+        .unwrap();
+    let second = w.start("studio");
+    // One whose rows never said whose it is, and one an older build only cancelled here.
+    let mut nameless = second.store.get_scheduled_task(&kept).unwrap().unwrap();
+    nameless.body.machine_id = None;
+    let body = serde_json::to_value(&nameless.body).unwrap();
+    second
+        .store
+        .cas_update("scheduled_tasks", &kept, nameless.generation, &body)
+        .unwrap();
+    rusqlite::Connection::open(&to)
+        .unwrap()
+        .execute(
+            "UPDATE jobs SET machine_id = NULL WHERE job_id = ?1",
+            [&kept_job],
+        )
+        .unwrap();
+    second.store.cancel_scheduled_task(&older).unwrap();
+    let up = [&first, &second];
+    let runs = |job: &str| {
+        let job = tool_on(&first, "job_status", json!({"job_id": job})).unwrap();
+        job["status"] == "running"
+    };
+    let (watching, mini) = (json!("watching"), json!("mini"));
+
+    // Before it has heard from the other machine, it says only whose the watch is.
+    assert_eq!(listed(&second, &kept).0, "unknown");
+    let refused = tool_on(&second, "cancel_scheduled_task", json!({"id": kept})).unwrap_err();
+    assert!(refused.contains("Not cancelled"), "{refused}");
+
+    w.pass(MINUTE, &up);
+    for copy in up {
+        let as_it_is = (watching.clone(), mini.clone(), json!(false));
+        assert_eq!(listed(copy, &kept), as_it_is, "{}", copy.machine);
+    }
+    let cancel = |copy: &Copy, id: &str| {
+        let (daemon, id) = (Arc::clone(&copy.daemon), id.to_string());
+        std::thread::spawn(move || tool_by(&daemon, "cancel_scheduled_task", &json!({"id": id})))
+    };
+    let done = until_sent(&w, &up, cancel(&second, &kept)).unwrap();
+    assert_eq!(done["job"], "stopped on mini");
+    w.pass(15 * SECOND, &up);
+    assert!(!runs(&kept_job));
+    assert_eq!(listed(&second, &kept).0, "cancelled");
+
+    // Pausing that machine doesn't keep a cancelled job going.
+    assert_eq!(listed(&second, &older).0, watching);
+    let pause = |on| {
+        first
+            .store
+            .set_flag("paused", on, w.clock.now_ms())
+            .unwrap()
+    };
+    pause(true);
+    let done = until_sent(&w, &up, cancel(&second, &older)).unwrap();
+    assert_eq!(done["job"], "stopped on mini");
+    w.pass(15 * SECOND, &up);
+    pause(false);
+    assert!(!runs(&older_job));
+
+    // One that ended there is over here too, and there is nothing left to stop.
+    let cwd = db
+        .query_row(
+            "SELECT json_extract(body, '$.cwd') FROM arc_records WHERE kind = 'job_monitors'",
+            [],
+            |r| r.get::<_, String>(0),
+        )
+        .unwrap();
+    std::fs::write(Path::new(&cwd).join("ended"), "").unwrap();
+    std::thread::sleep(Duration::from_secs(1));
+    w.pass(2 * MINUTE, &up);
+    assert_eq!(
+        listed(&second, &ends),
+        (json!("ended"), mini.clone(), json!(true))
+    );
+    let over = tool_on(&second, "cancel_scheduled_task", json!({"id": ends})).unwrap();
+    assert_eq!(over["job"], "had already ended on mini");
+
+    // Its machine can't answer, and then goes quiet: the watch isn't said to be cancelled.
+    let hook = refusing(&w, "calls");
+    let said = until_sent(&w, &up, cancel(&second, &here)).unwrap_err();
+    assert!(said.contains("still running on mini"), "{said}");
+    std::fs::remove_file(&hook).unwrap();
+    w.pass(5 * MINUTE, &[&second]);
+    assert_eq!(
+        listed(&second, &here),
+        (json!("unknown"), mini, json!(null))
+    );
+    let said = tool_on(&second, "cancel_scheduled_task", json!({"id": here})).unwrap_err();
+    assert!(said.contains("mini, which can't be reached now"), "{said}");
+    assert!(runs(&here_job));
+    tool_on(&first, "cancel_scheduled_task", json!({"id": here})).unwrap();
+    w.pass(15 * SECOND, &[&first]);
+    assert!(!runs(&here_job));
+}
+
+/// The machine that runs a watch can't be heard, and another that can be doesn't list it.
+#[cfg(unix)]
+#[test]
+fn a_watch_is_not_said_to_have_ended_because_a_machine_that_never_ran_it_does_not_list_it() {
+    let w = World::new();
+    let first = w.start("mini");
+    w.pass(MINUTE, &[&first]);
+    let input = json!({"command": "sleep 600", "wake_on": "exit"});
+    let made = tool_on(&first, "shell", input).unwrap();
+    let id = made["monitor_id"].as_str().unwrap();
+    w.bundle("air");
+    let to = w.root("air").join("state/ouro.db");
+    rusqlite::Connection::open(ouro_arc::bundle_db_path(&w.root("mini")))
+        .unwrap()
+        .execute("VACUUM INTO ?1", [to.to_str().unwrap()])
+        .unwrap();
+    let remote = w.dir.path().join("remote.git");
+    git(&remote, &["update-ref", "-d", "refs/ouro/copies/mini"]);
+    let (second, third) = (w.start("studio"), w.start("air"));
+    w.pass(MINUTE, &[&second, &third]);
+    assert_eq!(listed(&third, id).0, "unknown");
+    let said = tool_on(&third, "cancel_scheduled_task", json!({"id": id})).unwrap_err();
+    assert!(said.contains("Not cancelled"), "{said}");
+    tool_on(&first, "cancel_scheduled_task", json!({"id": id})).unwrap();
+    w.pass(15 * SECOND, &[&first]);
 }
