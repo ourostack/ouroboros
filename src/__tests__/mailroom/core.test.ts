@@ -208,23 +208,23 @@ describe("mailroom core", () => {
         "Content-Type: text/html; charset=UTF-8",
         "",
         "<html><head><style>.tiny{font-size:8px}</style></head><body>",
-        "<h1>Booking overview</h1><p>Seattle&nbsp;to&nbsp;Zurich &amp; Lugano.</p>",
-        "<script>ignore()</script><div>Confirmation &#35;5313227</div>",
+        "<h1>Booking overview</h1><p>Eastport&nbsp;to&nbsp;Norwick &amp; Lakeside.</p>",
+        "<script>ignore()</script><div>Confirmation &#35;1234567</div>",
         "</body></html>",
       ].join("\r\n")),
     })
     const bookingPrivate = htmlOnlyBooking.message.private
     expect(bookingPrivate.text).toMatch(/booking overview/i)
-    expect(bookingPrivate.text.replace(/\u00a0/g, " ")).toContain("Seattle to Zurich & Lugano.")
-    expect(bookingPrivate.text).toContain("Confirmation #5313227")
+    expect(bookingPrivate.text.replace(/\u00a0/g, " ")).toContain("Eastport to Norwick & Lakeside.")
+    expect(bookingPrivate.text).toContain("Confirmation #1234567")
     expect(bookingPrivate.text).not.toContain("font-size")
 	    expect(mailroomCore.htmlMailBodyToText([
 	      "<html><head><style>.tiny{font-size:8px}</style></head><body>",
-	      "<h1>Booking overview</h1><p>Seattle&nbsp;to&nbsp;Zurich &amp; Lugano.</p>",
-	      "<script>ignore()</script><div>Confirmation &#35;5313227</div>",
+	      "<h1>Booking overview</h1><p>Eastport&nbsp;to&nbsp;Norwick &amp; Lakeside.</p>",
+	      "<script>ignore()</script><div>Confirmation &#35;1234567</div>",
 	      "<div>Seat &#x41;</div>",
 	      "</body></html>",
-	    ].join(""))).toContain("Seattle to Zurich & Lugano.")
+	    ].join(""))).toContain("Eastport to Norwick & Lakeside.")
 	    expect(mailroomCore.htmlMailBodyToText("<div>Seat &#x41;</div>")).toContain("Seat A")
 	    expect(mailroomCore.htmlMailBodyToText("Bad hex &#x110000; and unknown &madeup; entity."))
 	      .toContain("Bad hex &#x110000;")

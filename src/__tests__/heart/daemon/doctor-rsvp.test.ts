@@ -98,8 +98,8 @@ function writeNativeRsvpConfig(agentRoot: string, overrides: Record<string, unkn
     mode: "shadow",
     source: {
       kind: "aisleplanner",
-      weddingId: "484532",
-      eventId: "2081539",
+      weddingId: "100001",
+      eventId: "2000002",
     },
     credentialRef: {
       runtimeConfigItem: "runtime/config",
@@ -128,8 +128,8 @@ function writeLegacyRsvpRoot(): { legacyRoot: string; sharedSecretsPath: string 
     aisleplanner: {
       username: "ari@example.com",
       password: "aisleplanner-password",
-      wedding_id: "484532",
-      event_id: "2081539",
+      wedding_id: "100001",
+      event_id: "2000002",
     },
     bluebubbles: {
       server_url: forbiddenLegacyServerUrl,

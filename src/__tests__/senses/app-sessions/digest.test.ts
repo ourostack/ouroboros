@@ -106,11 +106,11 @@ describe("buildDigest and renderDigest", () => {
   })
 
   it("lists every stopped lane under Broken, since nothing resumes it here", async () => {
-    const tracker = "ad8f4be3-3a5a-4bc7-bb55-7821d8b5934c"
+    const tracker = "cccccccc-0000-0000-0000-00000000000c"
     const again = "aaaaaaaa-0000-0000-0000-00000000000a"
-    const rows = [row(tracker, "Ouro migration: customer tracker", "stuck", { lastActivity: iso(30) }), row(again, "Again lane", "stuck", { lastActivity: iso(20) })]
+    const rows = [row(tracker, "Garden planner: seed list", "stuck", { lastActivity: iso(30) }), row(again, "Again lane", "stuck", { lastActivity: iso(20) })]
     const text = renderDigest(await buildDigest(input(rows)), NOW)
-    expect(text).toContain("**Broken**\n- Ouro migration: customer tracker — stuck (stuck detail)\n- Again lane — stuck (stuck detail)")
+    expect(text).toContain("**Broken**\n- Garden planner: seed list — stuck (stuck detail)\n- Again lane — stuck (stuck detail)")
     expect(text).not.toContain("Fixed by me")
   })
 

@@ -44,9 +44,9 @@ describe("briefStyleViolation", () => {
     expect(briefStyleViolation("**Status:** all fine")).toContain("section")
     expect(briefStyleViolation("- **Status** — fine")).toContain("section")
   })
-  // 2026-10-11, Rach handoff: a closing-question rule threw away the questions Ari asked the Butler to ask her.
+  // A rule against closing questions threw away questions the owner had asked the agent to ask someone.
   it("lets a brief reply end with a question", () => {
-    expect(briefStyleViolation("Hi Sam! Silly or swoony tonight?")).toBeNull()
+    expect(briefStyleViolation("Hi Sam! Soup or salad tonight?")).toBeNull()
     expect(briefStyleViolation("It is nine. Want me to set a reminder?")).toBeNull()
   })
   it("does not apply to a blocked reply or to a reply that asks for a confirmation or a choice", () => {

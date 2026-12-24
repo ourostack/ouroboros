@@ -1,11 +1,9 @@
 // Regression for the post-#699 near-duplicate BlueBubbles delivery class
-// (2026-05-09 05:24–05:28 UTC, friend chat:any;-;owner@example.test).
 //
 // Symptom: a single inbound iMessage produced two near-identical answers
-// (evt-001814 + evt-001818, both starting "yep — I looked it up… Assuming
-// you mean AMC's The Audacity…") and then three overlapping inner/status
-// surface updates about the same duplicate issue (evt-001820, evt-001821,
-// evt-001823). PR #699 normalized only whitespace + case, so the LLM's
+// (both starting "yep — I looked it up… Assuming you mean the Paper Lanterns
+// miniseries…") and then three overlapping inner/status surface updates about
+// the same duplicate issue. PR #699 normalized only whitespace + case, so the LLM's
 // slight rephrasings on a settle/recovery loop bypassed it.
 //
 // The guard added by this fix:
@@ -55,30 +53,30 @@ const TOP_LEVEL_REPLY_TARGET = {
 
 const CHAT = { chatGuid: "iMessage;-;owner@example.test" }
 
-const AUDACITY_A
-  = "yep — I looked it up. Assuming you mean AMC's The Audacity, the executives are composites of Silicon Valley founders — there's a Duncan Park figure who reads as Adam Neumann-ish."
-const AUDACITY_B
-  = "yep — looked it up. Assuming you mean AMC's The Audacity, the executives are composites of Silicon Valley founders — Duncan Park reads as Adam Neumann-ish."
+const LANTERNS_A
+  = "yep — I looked it up. Assuming you mean the Paper Lanterns miniseries, the shopkeepers are composites of old harbor families — there's a Miss Finch figure who reads as the village baker."
+const LANTERNS_B
+  = "yep — looked it up. Assuming you mean the Paper Lanterns miniseries, the shopkeepers are composites of old harbor families — Miss Finch reads as the village baker."
 
-describe("BlueBubbles near-duplicate outward send guard (post-#699 evt-001814/001818)", () => {
+describe("BlueBubbles near-duplicate outward send guard (post-#699)", () => {
   it("suppresses an LLM rephrasing of the same answer across two flushNow calls", async () => {
     const { client, sendText } = makeStubClient()
     const callbacks = createBlueBubblesCallbacks(client as never, CHAT, TOP_LEVEL_REPLY_TARGET, false)
 
     callbacks.onModelStart()
 
-    callbacks.onTextChunk(AUDACITY_A)
+    callbacks.onTextChunk(LANTERNS_A)
     await callbacks.flushNow!()
 
     // PR #699's exact-norm dedupe lets this through — the bytes differ. The
     // Jaccard guard treats it as a near-duplicate.
-    callbacks.onTextChunk(AUDACITY_B)
+    callbacks.onTextChunk(LANTERNS_B)
     await callbacks.flushNow!()
 
-    const audacitySends = sendText.mock.calls.filter((call) =>
-      typeof call[0]?.text === "string" && call[0].text.includes("Audacity"),
+    const lanternSends = sendText.mock.calls.filter((call) =>
+      typeof call[0]?.text === "string" && call[0].text.includes("Lanterns"),
     )
-    expect(audacitySends).toHaveLength(1)
+    expect(lanternSends).toHaveLength(1)
 
     const suppressed = (emitNervesEvent as ReturnType<typeof vi.fn>).mock.calls.find(
       (call) => call[0]?.event === "bluebubbles.duplicate_outward_suppressed",
@@ -94,16 +92,16 @@ describe("BlueBubbles near-duplicate outward send guard (post-#699 evt-001814/00
 
     callbacks.onModelStart()
 
-    callbacks.onTextChunk(AUDACITY_A)
+    callbacks.onTextChunk(LANTERNS_A)
     await callbacks.flushNow!()
 
-    callbacks.onTextChunk(AUDACITY_B)
+    callbacks.onTextChunk(LANTERNS_B)
     await callbacks.flush()
 
-    const audacitySends = sendText.mock.calls.filter((call) =>
-      typeof call[0]?.text === "string" && call[0].text.includes("Audacity"),
+    const lanternSends = sendText.mock.calls.filter((call) =>
+      typeof call[0]?.text === "string" && call[0].text.includes("Lanterns"),
     )
-    expect(audacitySends).toHaveLength(1)
+    expect(lanternSends).toHaveLength(1)
 
     await callbacks.finish()
   })
@@ -210,23 +208,23 @@ describe("BlueBubbles status surfaces stay out of iMessage", () => {
     callbacks.onModelStart()
 
     // Agent delivers the answer.
-    callbacks.onTextChunk(AUDACITY_A)
+    callbacks.onTextChunk(LANTERNS_A)
     await callbacks.flushNow!()
 
     // Then a tool failure reports a near-rephrasing of the answer. iMessage
     // should remain final-answer-only; the error belongs in nerves telemetry.
-    callbacks.onError(new Error(AUDACITY_B), "transient")
+    callbacks.onError(new Error(LANTERNS_B), "transient")
 
     await callbacks.flush()
 
-    const audacitySends = sendText.mock.calls.filter((call) =>
-      typeof call[0]?.text === "string" && call[0].text.includes("Audacity"),
+    const lanternSends = sendText.mock.calls.filter((call) =>
+      typeof call[0]?.text === "string" && call[0].text.includes("Lanterns"),
     )
-    expect(audacitySends).toHaveLength(1)
+    expect(lanternSends).toHaveLength(1)
     expect(emitNervesEvent).toHaveBeenCalledWith(
       expect.objectContaining({
         event: "senses.bluebubbles_turn_error",
-        meta: expect.objectContaining({ severity: "transient", reason: AUDACITY_B }),
+        meta: expect.objectContaining({ severity: "transient", reason: LANTERNS_B }),
       }),
     )
 
@@ -260,10 +258,10 @@ describe("BlueBubbles status surfaces stay out of iMessage", () => {
 
 describe("near-duplicate similarity primitives", () => {
   it("tokenizes case-insensitively and ignores punctuation", () => {
-    const tokens = tokenizeForDedupe("Yep — I looked IT up… Assuming you mean AMC's, ok?")
+    const tokens = tokenizeForDedupe("Yep — I looked IT up… Assuming you mean Finch's, ok?")
     expect(tokens.has("yep")).toBe(true)
     expect(tokens.has("looked")).toBe(true)
-    expect(tokens.has("amc's")).toBe(true)
+    expect(tokens.has("finch's")).toBe(true)
     expect(tokens.has("—")).toBe(false)
   })
 
@@ -272,8 +270,8 @@ describe("near-duplicate similarity primitives", () => {
   })
 
   it("reports high similarity for near-duplicate answer rephrasings", () => {
-    const a = tokenizeForDedupe(AUDACITY_A)
-    const b = tokenizeForDedupe(AUDACITY_B)
+    const a = tokenizeForDedupe(LANTERNS_A)
+    const b = tokenizeForDedupe(LANTERNS_B)
     expect(jaccardSimilarity(a, b)).toBeGreaterThanOrEqual(0.7)
   })
 

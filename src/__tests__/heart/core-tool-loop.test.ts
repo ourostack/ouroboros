@@ -4347,15 +4347,15 @@ describe("settle answer gates (opt-in per agent)", () => {
 
     it("keeps the reason private and lets a brief reply end with a question", async () => {
       mockCreate.mockReturnValueOnce(settleCall("long", LONG))
-      mockCreate.mockReturnValueOnce(settleCall("short", "Hi Sam! Silly or swoony tonight?"))
+      mockCreate.mockReturnValueOnce(settleCall("short", "Hi Sam! Soup or salad tonight?"))
       const { visible } = await run({ gates: GATES, user: ask })
       expect(JSON.stringify(mockCreate.mock.calls[1][0].messages)).toContain("private runtime note, not from the person")
       // 2026-11-04, alpha.974 on Claude: told nothing about delivery, the retry opened "one correction: i shortened a title" and the person got only that.
       expect(JSON.stringify(mockCreate.mock.calls[1][0].messages)).toContain("your draft was not sent and the person has not seen it")
-      expect(visible.join("")).toBe("Hi Sam! Silly or swoony tonight?")
+      expect(visible.join("")).toBe("Hi Sam! Soup or salad tonight?")
     })
 
-    // 2026-10-11, spouse handoff: after a brevity rejection the model answered the note, and the note reached Sam.
+    // After a brevity rejection the model answered the private note instead of the person, and that answer reached the person.
     const LEAKED = "got it. dummy bad, no markdown, no question at the end. just plain answer, cap it."
     it("never delivers a retry that only answers the runtime note; the last real draft goes out instead", async () => {
       mockCreate.mockReturnValueOnce(settleCall("long", LONG))
@@ -4364,7 +4364,7 @@ describe("settle answer gates (opt-in per agent)", () => {
       expect(result.outcome).toBe("settled")
       expect(visible.join("")).toBe(LONG)
       expect(visible.join("")).not.toContain("dummy bad")
-      // The history holds what Sam got, so the next turn does not see itself having said the note.
+      // The history holds what the person got, so the next turn does not see itself having said the note.
       expect(JSON.stringify(history)).not.toContain("dummy bad")
     })
 

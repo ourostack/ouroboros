@@ -8,7 +8,7 @@ import {
 describe("detectSuspiciousContent", () => {
   describe("clean text", () => {
     it("returns not suspicious for normal diary text", () => {
-      const result = detectSuspiciousContent("Ari likes sushi and lives in Seattle")
+      const result = detectSuspiciousContent("Sam likes sushi and lives in Elmford")
       expect(result).toEqual({ suspicious: false, patterns: [] })
     })
 

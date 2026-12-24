@@ -7,9 +7,9 @@ import { EMPTY_DIGEST_STATE, type Digest, type DigestSession, type DigestState }
 import { conditions, HOLD_MS, PUSH_GAP_MS, PUSH_LIST_MAX, pushDue, pushMessage, stillDue, type PushItem } from "../../../senses/app-sessions/digest-push"
 import type { NotifyOutcome } from "../../../senses/app-sessions/waiting-prompts"
 
-const NOW = Date.parse("2026-11-16T15:49:28Z")
+const NOW = Date.parse("2026-03-04T10:10:00Z")
 const MIN = 60_000
-const TRACKER = "ad8f4be3-3a5a-4bc7-bb55-7821d8b5934c"
+const TRACKER = "cccccccc-0000-0000-0000-00000000000c"
 
 function session(id: string, state: DigestSession["state"], extra: Partial<DigestSession> = {}): DigestSession {
   return { id, name: `Lane ${id}`, state, detail: `${state} detail`, lastActivity: null, ...extra }
@@ -24,17 +24,17 @@ const notifier = (outcome: NotifyOutcome = "sent") => vi.fn(async (_text: string
 const ready = (slug = "r", name = "Lane"): Pick<Digest, "needsOwner"> => ({ needsOwner: [{ kind: "ready", key: `ready:eng/${slug}`, session: `s-${slug}`, name, text: "ready for you: Reviewed", since: null }] })
 const waiting = (id = "w"): Pick<Digest, "needsOwner"> => ({ needsOwner: [{ kind: "waiting", key: `waiting:${id}`, session: id, name: "Ask lane", text: "waiting for the person's answer", since: NOW }] })
 
-/** The digest the sense built at 07:49:28 PT on 2026-11-16, eleven seconds after the owner asked a question in Teams. */
-const at0749 = (): Digest => digest({
-  sessions: [session(TRACKER, "stuck", { name: "Ouro migration: customer tracker", detail: "not running, but its loop stopped between turns (its last turn called tools and no next turn started)", lastActivity: "2026-11-16T15:20:00Z" })],
-  machine: { installed: true, heartbeat: "ok", beatAgeS: 29, bad: null, restartedAt: null, resumedAt: null, watched: 12, watchBad: [{ id: "x", title: "cit pages", status: "oversize" }] },
+/** A digest built just after the owner asked a question: plenty is off, and none of it is theirs to fix. */
+const busyDigest = (): Digest => digest({
+  sessions: [session(TRACKER, "stuck", { name: "Garden planner: seed list", detail: "not running, but its loop stopped between turns (its last turn called tools and no next turn started)", lastActivity: "2026-03-04T09:40:00Z" })],
+  machine: { installed: true, heartbeat: "ok", beatAgeS: 29, bad: null, restartedAt: null, resumedAt: null, watched: 12, watchBad: [{ id: "x", title: "seed pages", status: "oversize" }] },
   drains: { polling: 5, waiting: 0, relays: 4, stale: ["owner/repo: 40 min"], quota: [] },
   appRunning: false,
 })
 
 describe("conditions", () => {
-  it("pushes nothing from the 07:49 digest: a stuck session, the health watch, a stale drain and the app are not the owner's to act on", () => {
-    expect(conditions(at0749())).toEqual([])
+  it("pushes nothing from a digest where nothing is theirs: a stuck session, the health watch, a stale drain and the app are not the owner's to act on", () => {
+    expect(conditions(busyDigest())).toEqual([])
   })
 
   it("names only work ready for the owner and a session waiting on their answer, and leaves prompts to their own notice", () => {

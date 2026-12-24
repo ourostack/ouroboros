@@ -8,14 +8,13 @@ vi.mock("../../../nerves/runtime", () => ({ emitNervesEvent: vi.fn() }))
 import { CONVERSATION_QUIET_MS, ownerConversationHold, UNANSWERED_HOLD_MS } from "../../../senses/shepherd/conversation-hold"
 
 /**
- * Replays the owner's Teams chat of 2026-11-16: a proactive morning note at 07:42:15 PT, the owner's question at
- * 07:49:16 (Teams handed it to the agent at 07:49:33), a "Still broken" push at 07:49:28 that landed before the answer,
- * and the answer at 07:50:02. Times are UTC here.
+ * A proactive morning note, the owner's question about seven minutes later, a push that lands just before the agent
+ * is handed that question, and the answer half a minute after.
  */
-const NOTE = Date.parse("2026-11-16T15:42:15Z")
-const ASKED = Date.parse("2026-11-16T15:49:33Z")
-const PUSHED = Date.parse("2026-11-16T15:49:28Z")
-const ANSWERED = Date.parse("2026-11-16T15:50:02Z")
+const NOTE = Date.parse("2026-03-04T10:00:00Z")
+const ASKED = Date.parse("2026-03-04T10:07:30Z")
+const PUSHED = Date.parse("2026-03-04T10:07:25Z")
+const ANSWERED = Date.parse("2026-03-04T10:08:00Z")
 const KEY = "a_1owner"
 let root: string
 
@@ -50,8 +49,8 @@ beforeEach(() => {
 
 afterEach(() => fs.rmSync(root, { recursive: true, force: true }))
 
-describe("ownerConversationHold, replaying the owner's chat", () => {
-  it("holds the 07:49:28 push: the agent's own note seven minutes earlier means a reply may be on its way", () => {
+describe("ownerConversationHold, around the owner's chat", () => {
+  it("holds the push: the agent's own note seven minutes earlier means a reply may be on its way", () => {
     chat([...earlier(NOTE), event(3, "assistant", NOTE, "synthetic")])
     expect(ownerConversationHold(root, "ari", PUSHED, { inFlight: () => false })).toBe("recent-message")
   })

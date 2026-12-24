@@ -24,7 +24,7 @@ describe("July 9 BlueBubbles context regression", () => {
       renderedModelInputHash: "sha256:july9-rendered-model-input",
     })
     expect(result.modelInput).toContain("RSVP Update")
-    expect(result.modelInput).toContain("149 attending / 123 declined / 1 pending")
+    expect(result.modelInput).toContain("40 attending / 12 declined / 1 pending")
     expect(result.modelInput).toContain("who is pending?")
     expect(querySession).not.toHaveBeenCalled()
   })

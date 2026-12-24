@@ -4,7 +4,7 @@ import * as path from "node:path"
 import { describe, expect, it } from "vitest"
 import { foldHeldNotices, handoffWordsForMessage, isCriticalNoticeKey, OWNER_CHAT_HANDOFF_MS, ownerChatHandedOff, readHeldNotices, readReleasedHeldKeys, recordReleasedHeldKeys, writeHeldNotices } from "../../senses/telegram-handoff"
 
-const at = Date.parse("2026-10-11T04:27:28.812Z")
+const at = Date.parse("2026-03-04T10:00:00.000Z")
 const event = (role: string, content: string, observedAt: string | null = new Date(at).toISOString(), recordedAt = new Date(at).toISOString()) => ({
   id: "e", sequence: 1, role, content, name: null, toolCallId: null, toolCalls: [], attachments: [],
   time: { authoredAt: null, authoredAtSource: "unknown", observedAt, observedAtSource: "ingest", recordedAt, recordedAtSource: "save" },
@@ -13,8 +13,8 @@ const event = (role: string, content: string, observedAt: string | null = new Da
 }) as any
 
 describe("ownerChatHandedOff", () => {
-  it("is on within the window after Ari hands the chat over, and off after it", () => {
-    const events = [event("user", "hello pal! I’m going to hand you to my wife, Sam."), event("user", "i want something silly")]
+  it("is on within the window after the owner hands the chat over, and off after it", () => {
+    const events = [event("user", "hi there! I’m going to hand you to my neighbor, Sam."), event("user", "i want a soup recipe")]
     expect(ownerChatHandedOff(events, at + 60_000)).toBe(true)
     expect(ownerChatHandedOff(events, at + OWNER_CHAT_HANDOFF_MS)).toBe(false)
     expect(ownerChatHandedOff([event("user", "say hi to her!", null)], at + 60_000)).toBe(true)
@@ -24,7 +24,7 @@ describe("ownerChatHandedOff", () => {
 
   it("stays on while the handed-off conversation keeps going, and goes off two hours after its last message", () => {
     const later = new Date(at + OWNER_CHAT_HANDOFF_MS).toISOString()
-    const events = [event("user", "say hi to her!"), event("assistant", "Hi Sam!", later), event("user", "something silly please", later)]
+    const events = [event("user", "say hi to her!"), event("assistant", "Hi Sam!", later), event("user", "what goes with lentils?", later)]
     expect(ownerChatHandedOff(events, at + OWNER_CHAT_HANDOFF_MS + 60_000)).toBe(true)
     expect(ownerChatHandedOff(events, at + 2 * OWNER_CHAT_HANDOFF_MS)).toBe(false)
     expect(ownerChatHandedOff([event("user", "say hi to her!", null, "not a date")], at)).toBe(false)
@@ -37,10 +37,10 @@ describe("ownerChatHandedOff", () => {
 })
 
 describe("handoffWordsForMessage", () => {
-  const words = "I'm passing you over to my wife, Sam. Ask what she's in the mood for."
+  const words = "I'm passing you over to my neighbor, Sam. Ask what they want to cook."
   it("gives the owner's own words for the handoff message itself and for what the other person says next", () => {
     expect(handoffWordsForMessage(words, [], at)).toBe(words)
-    expect(handoffWordsForMessage("something silly", [event("user", words), event("assistant", "Hi Sam!")], at + 60_000)).toBe(words)
+    expect(handoffWordsForMessage("a soup recipe", [event("user", words), event("assistant", "Hi Sam!")], at + 60_000)).toBe(words)
   })
 
   it("gives nothing once the handoff has lapsed, or when there was none", () => {

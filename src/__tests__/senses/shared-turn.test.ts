@@ -613,7 +613,7 @@ describe("runSenseTurn", () => {
     const { runSenseTurn } = await import("../../senses/shared-turn")
     const { buildOrientationFrame } = await import("../../heart/orientation-frame")
     const handedOver = { by: "Alex", words: "say hi to Sam!" }
-    await runSenseTurn({ agentName: "test-agent", channel: "telegram", sessionKey: "session-123", friendId: "friend-1", userMessage: "something silly", handedOver })
+    await runSenseTurn({ agentName: "test-agent", channel: "telegram", sessionKey: "session-123", friendId: "friend-1", userMessage: "a soup recipe", handedOver })
     expect(buildOrientationFrame({ channel: "telegram", messages: mockHandleInboundTurn.mock.calls[0]![0].messages }).source).toEqual({ kind: "telegram", handedOver })
   })
 
