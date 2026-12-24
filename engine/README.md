@@ -112,6 +112,8 @@ On a Mac where every agent runs on `ouro-v2`, the job first updates `ouro`, thro
 
 ### Everyday `ouro-v2` commands
 
+With no `--bundle` or `--agent`, a command is about the agent whose folder you're in, or else the only agent on `ouro-v2` in `~/AgentBundles`. With several there it names them and asks for `--agent <agent>`. It never picks an agent that runs on v1.
+
 ```bash
 ouro-v2 doctor --bundle ~/AgentBundles/<agent>.ouro --json
 ouro-v2 bundle inspect --bundle ~/AgentBundles/<agent>.ouro --json
