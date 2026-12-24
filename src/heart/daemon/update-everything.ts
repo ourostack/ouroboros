@@ -3,6 +3,8 @@
 import gt from "semver/functions/gt"
 import valid from "semver/functions/valid"
 import { emitNervesEvent } from "../../nerves/runtime"
+import { pinHoldsUntil } from "../versioning/self-update"
+import { readUpdateState } from "../versioning/update-state"
 import { runCliUpdateCheckWithTimeout, SELF_UPDATE_FAILURE_OUTCOMES, updaterAgentLine, v2Missing } from "./cli-exec"
 import type { OuroCliCommand, OuroCliDeps } from "./cli-types"
 import { runV2Command } from "./v2-daemon"
@@ -56,7 +58,12 @@ async function checkOuro(deps: OuroCliDeps): Promise<Part> {
   // The update installs over the installed version, which isn't always the one running this (a checkout, an old shell).
   const installed = valid(deps.getCurrentCliVersion?.() ?? null)
   if (!(installed ? gt(result.latestVersion, installed) : result.available)) return { ok: true, text: `ouro: up to date (latest ${result.latestVersion})` }
-  const pin = deps.readVersionIntent?.()
-  const pinned = pin?.mode === "pinned" && pin.reason !== "auto-rollback" ? `, but it is pinned to ${pin.targetVersion}: ouro up --latest ends the pin` : ""
-  return { ok: true, text: `ouro: update available: ${installed ? `${installed} -> ` : ""}${result.latestVersion}${pinned}` }
+  const { latestVersion } = result
+  if (readUpdateState({ homeDir: deps.homeDir })?.failedVersions.includes(latestVersion)) {
+    return { ok: true, text: `ouro: ${latestVersion} is out, but it failed its checks on this machine, so ouro stays${installed ? ` on ${installed}` : ""} until a newer release` }
+  }
+  const pin = deps.readVersionIntent?.() ?? null
+  const until = pinHoldsUntil(pin, Date.now())
+  const pinned = pin && until ? `, but ouro is pinned to ${pin.targetVersion} until ${new Date(until).toISOString()}: ouro up --latest ends the pin` : ""
+  return { ok: true, text: `ouro: update available: ${installed ? `${installed} -> ` : ""}${latestVersion}${pinned}` }
 }
