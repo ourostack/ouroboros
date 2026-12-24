@@ -156,8 +156,8 @@ mod tests {
 
     fn turn(group: bool) -> TurnRequest {
         let mut req = TurnRequest::new("s1", "can you look at this?");
-        req.friend_id = Some("ari".into());
-        req.sender_name = Some("Ari".into());
+        req.friend_id = Some("theo".into());
+        req.sender_name = Some("Theo".into());
         req.reply_to = Some(ReplyTo {
             sense: "imessage".into(),
             conversation_id: "chat1".into(),
@@ -165,7 +165,7 @@ mod tests {
         });
         if group {
             req.group = Some(GroupChat {
-                name: Some("Consciousness TBD".into()),
+                name: Some("Book club".into()),
                 participants: Vec::new(),
             });
         }
@@ -179,9 +179,9 @@ mod tests {
             args,
             json!({
                 "room": "imessage:chat1",
-                "roomName": "Consciousness TBD",
+                "roomName": "Book club",
                 "roomKind": "group",
-                "events": [{ "type": "message", "from": "ari", "text": "can you look at this?", "messageId": "m1" }],
+                "events": [{ "type": "message", "from": "theo", "text": "can you look at this?", "messageId": "m1" }],
             })
         );
     }
@@ -192,7 +192,7 @@ mod tests {
         req.friend_id = Some("  ".into());
         let args = inbound_observation(&req).unwrap();
         assert_eq!(args["roomKind"], "direct");
-        assert_eq!(args["events"][0]["from"], "Ari");
+        assert_eq!(args["events"][0]["from"], "Theo");
         assert_eq!(args["events"][0]["to"], json!(["agent"]));
         assert!(args.get("roomName").is_none());
     }
@@ -258,11 +258,11 @@ mod tests {
 
     #[test]
     fn rest_keeps_its_reason_and_a_tapback_is_a_reaction_to_the_message() {
-        let quiet = rested("not addressed; Rachel and Ephy mid-thread", None);
+        let quiet = rested("not addressed; Nina and Juno mid-thread", None);
         let args = outbound_observation(&turn(true), "completed", "", &[], Some(&quiet)).unwrap();
         assert_eq!(
             args["events"],
-            json!([{ "type": "rest", "from": "agent", "text": "not addressed; Rachel and Ephy mid-thread", "replyTo": "m1" }])
+            json!([{ "type": "rest", "from": "agent", "text": "not addressed; Nina and Juno mid-thread", "replyTo": "m1" }])
         );
 
         let tapback = rested("  ", Some("heart"));
