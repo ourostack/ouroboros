@@ -103,9 +103,13 @@ fn world() -> World {
 impl World {
     /// Calls `tool` with `input` from a Family turn in session `cli`, returning its result.
     fn call(&self, tool: &str, input: Value) -> (Value, bool) {
+        self.call_as(Trust::Family, tool, input)
+    }
+
+    fn call_as(&self, trust: Trust, tool: &str, input: Value) -> (Value, bool) {
         self.clock.advance(1_000);
         let mut req = TurnRequest::new("cli", &format!("/tool {tool} {input}"));
-        req.trust = Trust::Family;
+        req.trust = trust;
         self.daemon
             .run_turn_arc(&req, Arc::new(SyntheticModel))
             .unwrap();
@@ -376,6 +380,110 @@ fn cancelling_a_monitor_stops_its_job_and_killing_the_job_ends_it_quietly() {
     assert_eq!(w.job(&cancelled).status, JobStatus::Killed);
     assert!(w.record(&cancelled).done && w.record(&killed).done);
     assert_eq!(w.status(&killed), "cancelled");
+}
+
+#[test]
+fn a_relaunched_watch_keeps_the_shell_session_id_of_its_starter() {
+    check_relaunched_watch(world(), Trust::Family);
+}
+
+#[test]
+fn a_sandboxed_watch_keeps_its_shell_session_id_and_confinement_after_restart() {
+    let w = world();
+    if let Err(reason) = w
+        .daemon
+        .sandbox()
+        .select(&ouro_sandbox::SandboxSpec::locked_down("workspace"))
+    {
+        let (body, failed) = w.call_as(
+            Trust::Friend,
+            "shell",
+            json!({"command": "echo probe", "wake_on": "exit"}),
+        );
+        assert!(
+            failed && body.to_string().contains("sandbox unavailable"),
+            "{body}"
+        );
+        assert!(w.arc().list(KIND_JOB_MONITORS).unwrap().is_empty());
+        eprintln!("Sandbox unavailable; verified refusal only: {reason}");
+        return;
+    }
+    check_relaunched_watch(w, Trust::Friend);
+}
+
+fn check_relaunched_watch(w: World, trust: Trust) {
+    let command = if cfg!(windows) {
+        "echo %OURO_SESSION_ID%"
+    } else {
+        r#"echo "$OURO_SESSION_ID""#
+    };
+    let (foreground, failed) = w.call_as(trust, "shell", json!({"command": command}));
+    assert!(!failed, "{foreground}");
+    let starter = foreground["stdout"].as_str().unwrap().trim();
+    assert!(!starter.is_empty());
+    let (another, failed) = world().call_as(trust, "shell", json!({"command": command}));
+    assert!(!failed, "{another}");
+    assert_ne!(another["stdout"], foreground["stdout"]);
+    let (watch, failed) = w.call_as(
+        trust,
+        "shell",
+        json!({
+            "command": command, "wake_on": "exit",
+            "target_sense": "teams", "target_conversation_id": "elsewhere"
+        }),
+    );
+    assert!(!failed, "{watch}");
+    let id = watch["watch_id"].as_str().unwrap();
+    let first = w.record(id).job_id;
+    let check = |daemon: &Daemon, job_id: &str, expected: &str| {
+        let jobs = daemon.job_manager().unwrap();
+        let job = || jobs.store().get_job(job_id).unwrap().unwrap();
+        assert!(wait_for(|| job().status == JobStatus::Exited));
+        assert_eq!(jobs.log_tail(&job(), 4000).trim(), expected);
+        job()
+    };
+    let original = check(&w.daemon, &first, starter);
+    assert_eq!(
+        original.sandbox_profile.starts_with("none:"),
+        trust == Trust::Family
+    );
+    // Stand in for a vanished process without leaving any live children.
+    w.arc()
+        .set_job_status(&first, original.generation, JobStatus::Dead, None)
+        .unwrap();
+    drop(w.scheduler);
+    drop(w.daemon);
+    let reopened = Daemon::open(&w.root).unwrap().with_clock(w.clock.clone());
+    let arc = reopened.arc_store().unwrap();
+    let relaunch = |previous: &str, expected: &str| {
+        let scan = scan(&reopened, reopened.clock().now_ms());
+        assert!(scan.errors.is_empty(), "{scan:?}");
+        let watch = arc.get_record(KIND_JOB_MONITORS, id).unwrap().unwrap();
+        let restarted: JobMonitor = serde_json::from_value(watch.body).unwrap();
+        assert_ne!(restarted.job_id, previous);
+        let job = check(&reopened, &restarted.job_id, expected);
+        assert_eq!(job.machine_id, original.machine_id);
+        assert_eq!(job.sandbox_profile, original.sandbox_profile);
+        job
+    };
+    let mut job = relaunch(&first, starter);
+
+    // An old watch without a usable creator keeps its own scheduled identity.
+    let fallback = arc.shell_session_id(&format!("scheduled:{id}")).unwrap();
+    assert!(!fallback.is_empty() && fallback != starter);
+    for missing in [Value::Null, json!("  ")] {
+        let mut task = arc.get_record(KIND_SCHEDULED_TASKS, id).unwrap().unwrap();
+        task.body["created_by_session"] = missing;
+        arc.cas_update(KIND_SCHEDULED_TASKS, id, task.generation, &task.body)
+            .unwrap();
+        arc.set_job_status(&job.job_id, job.generation, JobStatus::Dead, None)
+            .unwrap();
+        job = relaunch(&job.job_id, &fallback);
+    }
+    eprintln!(
+        "Verified {trust:?} watch and relaunch under {}",
+        original.sandbox_profile
+    );
 }
 
 #[test]

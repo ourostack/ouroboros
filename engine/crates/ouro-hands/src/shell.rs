@@ -12,7 +12,7 @@ use ouro_core::{
     CancelToken, Clock, Effect, SystemClock, ToolCall, ToolContext, ToolDescriptor, ToolExecutor,
     ToolOutcome, Trust,
 };
-use ouro_sandbox::{CommandSpec, Sandbox, SandboxSpec};
+use ouro_sandbox::{Sandbox, SandboxSpec};
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -151,7 +151,7 @@ impl ShellTools {
         if let Some(monitor) = monitor {
             let id = self
                 .jobs
-                .start(&spec, command, &cwd)
+                .start(&spec, command, &cwd, &ctx.session_id)
                 .map_err(|e| e.to_string())?;
             let cwd = cwd.to_string_lossy();
             let now_ms = self.clock.now_ms();
@@ -174,7 +174,7 @@ impl ShellTools {
         {
             let id = self
                 .jobs
-                .start(&spec, command, &cwd)
+                .start(&spec, command, &cwd, &ctx.session_id)
                 .map_err(|e| e.to_string())?;
             return Ok(ToolOutcome::ok(
                 json!({
@@ -185,11 +185,10 @@ impl ShellTools {
                 .to_string(),
             ));
         }
-        let cmd = if cfg!(windows) {
-            CommandSpec::new("cmd", &["/C", command], &cwd)
-        } else {
-            CommandSpec::new("/bin/sh", &["-c", command], &cwd)
-        };
+        let cmd = self
+            .jobs
+            .shell_command(&ctx.session_id, command, &cwd, None)
+            .map_err(|e| e.to_string())?;
         let out = self
             .sandbox
             .run(&spec, &cmd, cancel, self.overflow_dir.as_deref())
