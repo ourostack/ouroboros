@@ -37,7 +37,7 @@ vi.mock("../../heart/awaiting/await-alert", () => ({ deliverAwaitAlert: vi.fn().
 import { readVerifiedPendingObligations } from "../../arc/obligations"
 import { claimExternalEvent, commitExternalEventDisposition, getExternalEventRoot, recordExternalEvent, scanPrivilegedEventSpool } from "../../heart/external-events/router"
 import { awaitingToolDefinitions, inspectRelationshipFollowUp } from "../../repertoire/tools-awaiting"
-import { loadButlerProductNow } from "../test-helpers/butler-product"
+import { loadSampleProductNow } from "../test-helpers/sample-product"
 
 const fileAwait = awaitingToolDefinitions.find((entry) => entry.tool.function.name === "await_condition")!
 const resolveAwait = awaitingToolDefinitions.find((entry) => entry.tool.function.name === "resolve_await")!
@@ -109,10 +109,10 @@ describe("await authority filesystem failures", () => {
   })
 
   it("leaves a stale privileged replay lock alone when another contender wins its rename", async () => {
-    const unload = await loadButlerProductNow()
+    const unload = await loadSampleProductNow()
     const spoolRoot = path.join(root, "privileged-spool")
     const eventRoot = path.join(root, "privileged-events")
-    const lockPath = path.join(eventRoot, "sanctuary", "sanctuary-usenet", ".privileged-replay.lock")
+    const lockPath = path.join(eventRoot, "caretaker", "house-watch", ".privileged-replay.lock")
     fs.mkdirSync(spoolRoot, { recursive: true, mode: 0o755 })
     fs.chmodSync(spoolRoot, 0o755)
     fs.mkdirSync(lockPath, { recursive: true })
@@ -120,7 +120,7 @@ describe("await authority filesystem failures", () => {
     fault.privilegedSpoolRoot = spoolRoot
     fault.renamePath = lockPath
 
-    expect(scanPrivilegedEventSpool({ agent: "sanctuary", spoolRoot, eventRoot })).toEqual({ accepted: 0, rejected: 0, replayed: 0 })
+    expect(scanPrivilegedEventSpool({ agent: "caretaker", spoolRoot, eventRoot })).toEqual({ accepted: 0, rejected: 0, replayed: 0 })
     expect(fs.existsSync(lockPath)).toBe(true)
     unload()
   })

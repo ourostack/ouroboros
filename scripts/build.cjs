@@ -33,11 +33,6 @@ function buildSteps(repoRoot, deps = defaultDeps()) {
       command: deps.execPath,
       args: [deps.join(repoRoot, "scripts", "copy-action-doors.cjs"), repoRoot],
     },
-    {
-      label: "smoke Sanctuary health acceptance probe entry",
-      command: deps.execPath,
-      args: [deps.join(repoRoot, "scripts", "sanctuary-health-acceptance-probe-entry-smoke.cjs")],
-    },
   ]
 }
 

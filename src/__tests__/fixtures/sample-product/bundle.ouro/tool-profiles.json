@@ -1,0 +1,180 @@
+{
+  "version": 2,
+  "profiles": {
+    "sample-owner": {
+      "version": 1,
+      "contextScopes": [
+        "household.status",
+        "household.policy",
+        "household.private"
+      ],
+      "toolNames": [
+        "external_event_disposition",
+        "query_active_work",
+        "save_friend_note",
+        "telegram_contact_manage",
+        "query_cares",
+        "care_manage",
+        "await_condition",
+        "report_failure",
+        "failure_reports",
+        "let_go",
+        "resolve_await",
+        "cancel_await",
+        "list_recent_attachments",
+        "materialize_attachment",
+        "describe_image",
+        "bundle_push",
+        "bundle_pull_rebase",
+        "send_message",
+        "ponder",
+        "rest",
+        "observe",
+        "settle",
+        "speak",
+        "shell",
+        "shell_status",
+        "shell_tail",
+        "read_file",
+        "load_skill",
+        "write_file",
+        "edit_file",
+        "glob",
+        "grep",
+        "ls",
+        "web_search",
+        "fetch_url",
+        "note",
+        "diary_write",
+        "search_facts",
+        "consult_diary",
+        "consult_notes",
+        "get_friend_note",
+        "session_summary",
+        "query_session",
+        "set_reasoning_effort",
+        "restart_runtime",
+        "revive_sense",
+        "react",
+        "set_reply_target",
+        "send_file",
+        "house_status",
+        "house_restart",
+        "house_chore",
+        "house_host_execute"
+      ],
+      "effectScopes": [
+        "telegram.proactive",
+        "telegram.request_return",
+        "telegram.owner_event"
+      ]
+    },
+    "sample-household": {
+      "version": 1,
+      "contextScopes": [
+        "household.status",
+        "own_requests"
+      ],
+      "toolNames": [
+        "save_friend_note",
+        "await_condition",
+        "resolve_await",
+        "cancel_await",
+        "list_recent_attachments",
+        "materialize_attachment",
+        "describe_image",
+        "observe",
+        "settle",
+        "speak",
+        "react",
+        "set_reply_target",
+        "house_status"
+      ],
+      "effectScopes": [
+        "telegram.request_return"
+      ]
+    },
+    "sample-event": {
+      "version": 1,
+      "contextScopes": [
+        "household.status",
+        "household.policy"
+      ],
+      "toolNames": [
+        "external_event_disposition",
+        "query_cares",
+        "care_manage",
+        "await_condition",
+        "resolve_await",
+        "ponder",
+        "rest",
+        "house_status",
+        "house_restart"
+      ],
+      "effectScopes": [
+        "telegram.owner_event"
+      ]
+    },
+    "sample-agent-peer": {
+      "version": 1,
+      "toolNames": [
+        "external_event_disposition",
+        "query_active_work",
+        "save_friend_note",
+        "telegram_contact_manage",
+        "query_cares",
+        "care_manage",
+        "await_condition",
+        "report_failure",
+        "failure_reports",
+        "let_go",
+        "resolve_await",
+        "cancel_await",
+        "list_recent_attachments",
+        "materialize_attachment",
+        "describe_image",
+        "send_message",
+        "ponder",
+        "rest",
+        "observe",
+        "settle",
+        "speak",
+        "shell",
+        "shell_status",
+        "shell_tail",
+        "read_file",
+        "load_skill",
+        "write_file",
+        "edit_file",
+        "glob",
+        "grep",
+        "web_search",
+        "fetch_url",
+        "search_facts",
+        "consult_diary",
+        "consult_notes",
+        "get_friend_note",
+        "session_summary",
+        "query_session",
+        "set_reasoning_effort",
+        "restart_runtime",
+        "revive_sense",
+        "react",
+        "set_reply_target",
+        "send_file",
+        "house_status",
+        "house_chore"
+      ],
+      "contextScopes": [
+        "household.status",
+        "household.policy",
+        "household.private"
+      ],
+      "effectScopes": [
+        "telegram.proactive",
+        "telegram.request_return",
+        "telegram.owner_event"
+      ]
+    }
+  }
+}

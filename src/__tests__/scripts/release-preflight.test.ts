@@ -206,8 +206,8 @@ function makePackageRootWithRequiredAssets(): string {
 describe("release-preflight", () => {
   it("checks the required source asset before build without weakening packed-artifact validation", () => {
     const packageRoot = makePackageRootWithRequiredAssets()
-    const compiled = path.join(packageRoot, "dist/heart/daemon/sanctuary-host-supervisor-entry.js")
-    const source = path.join(packageRoot, "src/heart/daemon/sanctuary-host-supervisor-entry.ts")
+    const compiled = path.join(packageRoot, "dist/actions/generated/mailbox/actions.json")
+    const source = path.join(packageRoot, "actions/generated/mailbox/actions.json")
     fs.unlinkSync(compiled)
     fs.mkdirSync(path.dirname(source), { recursive: true })
     fs.writeFileSync(source, "export {}")
@@ -232,11 +232,10 @@ describe("release-preflight", () => {
     expect(versionBumpRequired(["scripts/package-e2e.cjs"])).toBe(true)
     expect(versionBumpRequired(["scripts/release-preflight.cjs"])).toBe(true)
     expect(versionBumpRequired(["scripts/release-smoke.cjs"])).toBe(true)
-    expect(versionBumpRequired(["deploy/unraid/Dockerfile"])).toBe(true)
     expect(versionBumpRequired(["src/__tests__/scripts/changelog-gate.test.ts"])).toBe(false)
   })
 
-  it("releases a change to any other file the package or image ships, such as a lockfile-only security fix", () => {
+  it("releases a change to any other file the package ships, such as a lockfile-only security fix", () => {
     for (const file of ["npm-shrinkwrap.json", "package-lock.json", "SerpentGuide.ouro/agent.json", "RepairGuide.ouro/psyche/SOUL.md", "assets/ouroboros.png"]) {
       expect(versionBumpRequired([file])).toBe(true)
     }
@@ -252,7 +251,6 @@ describe("release-preflight", () => {
     expect(pathRequiresChangelogFreshness("src/heart/daemon/daemon-cli.ts")).toBe(true)
     expect(pathRequiresChangelogFreshness("scripts/release-preflight.cjs")).toBe(true)
     expect(pathRequiresChangelogFreshness("skills/work-planner/SKILL.md")).toBe(true)
-    expect(pathRequiresChangelogFreshness("deploy/unraid/Dockerfile")).toBe(true)
     expect(pathRequiresChangelogFreshness("packages/ouro.bot/index.js")).toBe(true)
     expect(pathRequiresChangelogFreshness("packages/ouro.bot/package.json")).toBe(false)
     expect(pathRequiresChangelogFreshness("src/__tests__/scripts/release-preflight.test.ts")).toBe(false)

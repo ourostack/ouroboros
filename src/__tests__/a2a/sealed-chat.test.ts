@@ -12,9 +12,9 @@ import { sendSealedA2AChat } from "../../a2a/client"
 import { EMPTY_CHAT_REPLY, openChatMessage, sealChatMessage } from "../../a2a/sealed-chat"
 import { loadOrMintA2AIdentityFile, type A2AIdentity } from "../../a2a/identity"
 import { FileA2ASeenLedger } from "../../a2a/seen-ledger"
-import { useRelationshipRoles } from "../test-helpers/relationship-roles"
+import { sampleToolProfiles, useSampleProduct } from "../test-helpers/sample-product"
 
-useRelationshipRoles()
+useSampleProduct()
 
 let sodium: Sodium
 let tmp: TmpBundleHandle | null = null
@@ -36,9 +36,9 @@ function asSelf(id: DidKeyIdentity): A2AIdentity {
   return { ...id, seed: Buffer.from(sodium.randombytes_buf(32)).toString("base64url") }
 }
 
-const PROFILES = JSON.parse(fs.readFileSync("deploy/unraid/sanctuary.ouro/tool-profiles.json", "utf8"))
+const PROFILES = sampleToolProfiles()
 
-/** A Sanctuary-shaped agent with the packaged capability registry and a trusted client. */
+/** An agent of the sample product, with its capability registry and a trusted client. */
 async function setup(options: { registry?: boolean; reply?: (input: A2ATurnRunnerInput) => string } = {}) {
   tmp = createTmpBundle({ agentName: `chat-${Date.now()}-${Math.random().toString(36).slice(2, 10)}` })
   if (options.registry !== false) fs.writeFileSync(path.join(tmp.agentRoot, "tool-profiles.json"), JSON.stringify(PROFILES))
@@ -49,7 +49,7 @@ async function setup(options: { registry?: boolean; reply?: (input: A2ATurnRunne
     name: "Claude Code", agentId: client.did, trustLevel: "family",
     a2a: { did: client.did, agentId: client.did, endpointUrl: "https://client.example/a2a" },
   })
-  await store.put(record.id, { ...record, admissionState: "active", initiativePolicy: "reactive_only", capabilityProfileId: "sanctuary-agent-peer" })
+  await store.put(record.id, { ...record, admissionState: "active", initiativePolicy: "reactive_only", capabilityProfileId: "sample-agent-peer" })
   const turns: A2ATurnRunnerInput[] = []
   server = await startA2AServer({
     agentName: tmp.agentName, agentRoot: tmp.agentRoot, port: 0, identity: agent,
@@ -89,10 +89,10 @@ describe("sealed A2A chat between a client and an agent", () => {
     expect(turns[0]!.peerName).toBe("Claude Code")
     expect(turns[0]!.sessionKey).toBe(reply.conversationId)
     const relationship = turns[0]!.relationshipAuthorization!
-    expect(relationship.profileId).toBe("sanctuary-agent-peer")
+    expect(relationship.profileId).toBe("sample-agent-peer")
     expect(relationship.advertisedToolNames).toContain("shell")
-    expect(relationship.advertisedToolNames).not.toContain("sanctuary_host_execute")
-    expect(relationship.advertisedToolNames).not.toContain("unraid_restart_container")
+    expect(relationship.advertisedToolNames).not.toContain("house_host_execute")
+    expect(relationship.advertisedToolNames).not.toContain("house_restart")
 
     // Neither the question nor the answer ever crosses the wire in the clear.
     expect(tap.bodies.join("\n")).not.toContain("are you up?")

@@ -1,9 +1,9 @@
 import { describe, expect, it } from "vitest"
 import { callInTurnTool, DISPATCH_ERRORS, listInTurnTools, neverSignIn } from "../../repertoire/in-turn-tools-door"
-import { useButlerProduct } from "../test-helpers/butler-product"
+import { ownerRestartTools, useSampleProduct } from "../test-helpers/sample-product"
 
 // The X-ray serves the tools with the Butler's product loaded, so its root-host tool is listed as on its image.
-useButlerProduct()
+useSampleProduct({ tools: ownerRestartTools })
 
 describe("the in-turn tools door", () => {
   it("lists every registered tool once, each a function definition with an Ouro AX card", () => {
@@ -37,10 +37,10 @@ describe("the in-turn tools door", () => {
     expect(outcome).toMatchObject({ state: "refused", code: "invalid-arguments" })
     expect(outcome.text).toMatch(/path/)
   })
-  it("names the missing arguments of the root host tool too, before its authority is asked", async () => {
-    const outcome = await callInTurnTool("sanctuary_host_execute", {})
+  it("names the missing arguments of a product's tool too", async () => {
+    const outcome = await callInTurnTool("house_restart", {})
     expect(outcome).toMatchObject({ state: "refused", code: "invalid-arguments" })
-    expect(outcome.text).toMatch(/targetHost/)
+    expect(outcome.text).toMatch(/container/)
   })
 
   it("answers a call that passes every check without running the tool", async () => {

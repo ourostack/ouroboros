@@ -6,7 +6,7 @@ const agentArgIndex = process.argv.indexOf("--agent")
 const agentName = agentArgIndex >= 0 ? process.argv[agentArgIndex + 1] : undefined
 if (!agentName) {
   // eslint-disable-next-line no-console -- pre-boot guard: --agent check before imports
-  console.error(`Missing required --agent <name> argument.\nUsage: node dist/senses/telegram-entry.js --agent butler\ncode: ${MISSING_AGENT}`)
+  console.error(`Missing required --agent <name> argument.\nUsage: node dist/senses/telegram-entry.js --agent <name>\ncode: ${MISSING_AGENT}`)
   process.exit(1)
 }
 

@@ -6,7 +6,7 @@ import { afterEach, describe, expect, it, vi } from "vitest"
 
 import type { ApprovalProposalRequest, ChannelCallbacks } from "../../heart/core"
 import type { ChatCompletionMessageParam } from "openai/resources/chat/completions"
-import type { ToolContext } from "../../repertoire/tools-base"
+import type { ToolContext, ToolDefinition } from "../../repertoire/tools-base"
 import type { FrontendTurnRequest } from "../../heart/frontend-session-service"
 import { openApprovalStore, type JsonObject } from "../../heart/approval-store"
 import { FileApprovalCheckpointStore, FileApprovalTokenStore } from "../../heart/approval-files"
@@ -22,9 +22,22 @@ import { loadSession, postTurnPersist } from "../../mind/context"
 import { withTurnExecutionLease } from "../../heart/turn-execution-lease"
 import { digestJson, validateAdvertisedToolArguments } from "../../repertoire/tool-arguments"
 import { createMinimaxProviderRuntime } from "../../heart/providers/minimax"
-import { useButlerProduct } from "../test-helpers/butler-product"
+import { ownerRestartTools, useSampleProduct } from "../test-helpers/sample-product"
 
-useButlerProduct()
+/** A change with no arguments, which the owner approves: the simplest call to carry through the real store and dispatcher. */
+const resumeDownloads = {
+  tool: { type: "function", function: { name: "downloads_resume", description: "Resume the paused downloads.", parameters: { type: "object", properties: {}, additionalProperties: false } } },
+  ax: { id: "tool:downloads_resume", group: "turn-sample", effect: "consequential", confirm: "Resume downloads?", when: "Pick this when the owner wants paused downloads to go on.", errors: [] },
+  handler: async (_args, ctx) => JSON.stringify(await (ctx as unknown as { resume(): Promise<unknown> }).resume()),
+  riskProfile: { risk: "high", mutates: "external_side_effect", reason: "downloads can cost money" },
+  approvalPolicy: () => ({ kind: "required", policyId: "sample.downloads.resume.v1", actionClass: "sample.downloads.resume", requiresSoleCall: true }),
+} as ToolDefinition
+
+useSampleProduct({ tools: {
+  ...ownerRestartTools,
+  definitions: [...ownerRestartTools.definitions, resumeDownloads],
+  select: (input) => [...ownerRestartTools.select!(input), resumeDownloads],
+} })
 
 function turn(): FrontendTurnRequest {
   return {
@@ -42,7 +55,7 @@ function proposal(): ApprovalProposalRequest {
     toolCall: {
       id: "call-1",
       type: "function",
-      function: { name: "unraid_restart_container", arguments: '{"container":"calibre-web"}' },
+      function: { name: "house_restart", arguments: '{"container":"calibre-web"}' },
     },
     arguments: { container: "calibre-web" },
     preCallMessages: [{ role: "user", content: "restart it" }],
@@ -52,7 +65,7 @@ function proposal(): ApprovalProposalRequest {
       tool_calls: [{
         id: "call-1",
         type: "function",
-        function: { name: "unraid_restart_container", arguments: '{"container":"calibre-web"}' },
+        function: { name: "house_restart", arguments: '{"container":"calibre-web"}' },
       }],
     },
     schemaDigest: "a".repeat(64),
@@ -113,7 +126,7 @@ describe("frontend approval runtime", () => {
       requestId: suspension.approvalId,
       turnId: request.turnId,
       toolCallId: "call-1",
-      title: "Approve unraid_restart_container",
+      title: "Approve house_restart",
       options: [
         { optionId: "allow-once", name: "Allow once", kind: "allow_once" },
         { optionId: "reject-once", name: "Reject", kind: "reject_once" },
@@ -130,7 +143,7 @@ describe("frontend approval runtime", () => {
       data: {
         requestId: suspension.approvalId,
         toolCallId: "call-1",
-        title: "Approve unraid_restart_container",
+        title: "Approve house_restart",
         options: [
           { optionId: "allow-once", name: "Allow once", kind: "allow_once" },
           { optionId: "reject-once", name: "Reject", kind: "reject_once" },
@@ -262,7 +275,7 @@ describe("frontend approval settlement", () => {
       approvalId: "approval-1",
       state: "proposed",
       toolCallId: "call-1",
-      toolName: "unraid_restart_container",
+      toolName: "house_restart",
       arguments: { container: "calibre-web" },
       argumentDigest: "e".repeat(64),
       schemaDigest: "a".repeat(64),
@@ -438,7 +451,7 @@ describe("frontend approval settlement", () => {
   }
 
   it.each([
-    ["unraid_restart_container", false], ["unraid_restart_container", true], ["shell", false], ["shell", true],
+    ["house_restart", false], ["house_restart", true], ["shell", false], ["shell", true],
   ] as const)("A006 preserves frontend %s settlement with supplied context=%s through the real policy and decision owners", async (name, suppliedContext) => {
     const fixture = settlementFixture()
     const root = fs.mkdtempSync(path.join(os.tmpdir(), "frontend-approval-policy-"))
@@ -617,7 +630,7 @@ describe("frontend approval settlement", () => {
     async (change) => {
       const root = fs.mkdtempSync(path.join(os.tmpdir(), "frontend-native-approval-"))
       const fixture = settlementFixture()
-      const request = { ...turn(), agent: "sanctuary", message: "resume downloads" }
+      const request = { ...turn(), agent: "caretaker", message: "resume downloads" }
       const sessionPath = path.join(root, "state", "sessions", request.friendId, request.channel, "session-1.json")
       const retainedHistory = change === "retained-history" ? a003RetainedHistoryEnvelope() : null
       if (retainedHistory) {
@@ -643,7 +656,7 @@ describe("frontend approval settlement", () => {
         return { outcome: "settled" as const }
       })
       const relationship = {
-        profileId: "sanctuary-owner", authorizedContextScopes: ["session.read"], advertisedToolNames: ["sanctuary_resume_download_queue"],
+        profileId: "sample-owner", authorizedContextScopes: ["session.read"], advertisedToolNames: ["downloads_resume"],
         actor: { friendId: request.friendId, trustLevel: "family" as const, sessionEventId: retainedHistory ? "evt-000005" : "fixture-ingress" },
         authorizeTool: async () => active ? { allowed: true as const, receiptId: "current-owner" } : { allowed: false as const, reason: "revoked" },
         resolveCurrent: async () => {
@@ -655,8 +668,8 @@ describe("frontend approval settlement", () => {
         signin: async () => undefined, agentName: request.agent, agentRoot: root, relationshipAuthorization: relationship,
         currentSession: { friendId: request.friendId, channel: request.channel, key: request.sessionKey, sessionPath },
         context: { friend: { id: request.friendId, trustLevel: "family" }, channel: request.channel } as ToolContext["context"],
-        sanctuary: { resumeDownloadQueue: handler } as ToolContext["sanctuary"],
       }
+      Object.assign(liveToolContext, { resume: handler })
       if (change === "guard-held") liveToolContext.orientationFrame = {
         actionPolicy: { mode: "correction_hold", blockedMutationKinds: ["external_side_effect"], reason: "current guard hold" },
       } as ToolContext["orientationFrame"]
@@ -689,7 +702,7 @@ describe("frontend approval settlement", () => {
         }),
       })
       try {
-        const definition = resolveToolDefinition("sanctuary_resume_download_queue")!
+        const definition = resolveToolDefinition("downloads_resume")!
         const toolCall = { id: "call-1", type: "function" as const, function: { name: definition.tool.function.name, arguments: "{}" } }
         const draft: ApprovalProposalRequest = {
           ...proposal(), arguments: {}, toolCall,
@@ -779,7 +792,7 @@ describe("frontend approval settlement", () => {
       }),
     }))
     expect(fixture.executeTool).toHaveBeenCalledWith(
-      "unraid_restart_container",
+      "house_restart",
       { container: "calibre-web" },
       expect.objectContaining({
         ...fixture.liveToolContext,

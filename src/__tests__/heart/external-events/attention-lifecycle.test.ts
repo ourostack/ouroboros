@@ -22,7 +22,7 @@ import {
   externalEventRecordPath,
   UNDISPATCHED_EXTERNAL_EVENT_MAX_AGE_MS,
 } from "../../../heart/external-events/router"
-import { useButlerProduct } from "../../test-helpers/butler-product"
+import { useSampleProduct } from "../../test-helpers/sample-product"
 
 const roots: string[] = []
 
@@ -38,12 +38,12 @@ afterEach(() => {
 })
 
 describe("external event attention lifecycle", () => {
-  useButlerProduct()
+  useSampleProduct()
   it("wakes once before classification and updates unchanged evidence without another generation", () => {
     const eventRoot = root()
     const input = {
-      agent: "sanctuary",
-      source: "sanctuary-health",
+      agent: "caretaker",
+      source: "house-health",
       eventType: "health.observed",
       eventId: "container:jellyfin",
       observationRevision: "rev-1",
@@ -61,7 +61,7 @@ describe("external event attention lifecycle", () => {
   it("persists a Butler disposition and evaluates only its saved wake predicate", () => {
     const eventRoot = root()
     const first = recordExternalEvent({
-      agent: "sanctuary", source: "sanctuary-health", eventType: "health.observed", eventId: "container:books",
+      agent: "caretaker", source: "house-health", eventType: "health.observed", eventId: "container:books",
       observationRevision: "rev-1", transition: "opened", evidence: ["Books is stopped"],
     }, { root: eventRoot, now: () => "2026-08-29T17:00:00.000Z" })
     const claimed = claimExternalEvent(first.recordPath, {
@@ -80,16 +80,16 @@ describe("external event attention lifecycle", () => {
 
     expect(handled).toMatchObject({ executionState: "handled", shouldWake: false, disposition: { reason: "Books is intentionally available only when requested." } })
     expect(listExternalEventStatus(eventRoot)).toEqual([expect.objectContaining({
-      source: "sanctuary-health", eventId: "container:books", executionState: "handled", classification: "expected",
+      source: "house-health", eventId: "container:books", executionState: "handled", classification: "expected",
       decision: "silent", reason: "Books is intentionally available only when requested.", stewardPolicy: { kind: "current", key: "service:books", version: 3 },
     })])
 
     const unchanged = recordExternalEvent({
-      agent: "sanctuary", source: "sanctuary-health", eventType: "health.observed", eventId: "container:books",
+      agent: "caretaker", source: "house-health", eventType: "health.observed", eventId: "container:books",
       observationRevision: "rev-1", transition: "unchanged", evidence: ["Books is stopped"],
     }, { root: eventRoot, now: () => "2026-08-29T17:05:00.000Z" })
     const changed = recordExternalEvent({
-      agent: "sanctuary", source: "sanctuary-health", eventType: "health.observed", eventId: "container:books",
+      agent: "caretaker", source: "house-health", eventType: "health.observed", eventId: "container:books",
       observationRevision: "rev-2", transition: "changed", evidence: ["Books is unhealthy rather than stopped"],
     }, { root: eventRoot, now: () => "2026-08-29T17:06:00.000Z" })
 
@@ -101,7 +101,7 @@ describe("external event attention lifecycle", () => {
   it("fences claims by version and generation, retries with a bound, and reclaims stale leases", () => {
     const eventRoot = root()
     const first = recordExternalEvent({
-      agent: "sanctuary", source: "guard", eventType: "download.failed", eventId: "usenet-credit",
+      agent: "caretaker", source: "guard", eventType: "download.failed", eventId: "usenet-credit",
       observationRevision: "rev-1", transition: "opened",
     }, { root: eventRoot, now: () => "2026-08-29T17:00:00.000Z" })
     const claim = claimExternalEvent(first.recordPath, {
@@ -131,7 +131,7 @@ describe("external event attention lifecycle", () => {
     expect(dead).toMatchObject({ executionState: "dead_letter", attemptCount: 2, nextAttemptAt: null })
 
     const other = recordExternalEvent({
-      agent: "sanctuary", source: "guard", eventType: "download.failed", eventId: "another",
+      agent: "caretaker", source: "guard", eventType: "download.failed", eventId: "another",
     }, { root: eventRoot, now: () => "2026-08-29T18:00:00.000Z" })
     claimExternalEvent(other.recordPath, {
       owner: "crashed-worker", expectedVersion: other.version, expectedGeneration: 1,
@@ -145,14 +145,14 @@ describe("external event attention lifecycle", () => {
 
   it("directly reclaims an expired running lease with a new attempt owner", () => {
     const eventRoot = root()
-    const first = recordExternalEvent({ agent: "sanctuary", source: "guard", eventType: "health.observed", eventId: "expired-direct" }, { root: eventRoot, now: () => "2026-08-29T18:00:00.000Z" })
+    const first = recordExternalEvent({ agent: "caretaker", source: "guard", eventType: "health.observed", eventId: "expired-direct" }, { root: eventRoot, now: () => "2026-08-29T18:00:00.000Z" })
     const expired = claimExternalEvent(first.recordPath, { owner: "worker-a", expectedVersion: first.version, expectedGeneration: 1, leaseMs: 1, now: () => "2026-08-29T18:00:00.000Z" })
     expect(claimExternalEvent(first.recordPath, { owner: "worker-b", expectedVersion: expired.version, expectedGeneration: 1, now: () => "2026-08-29T18:00:01.000Z" })).toMatchObject({ claimOwner: "worker-b", attemptCount: 2 })
   })
 
   it("types an exhausted execution lease and requires inspect-before-action on its single recovery", () => {
     const eventRoot = root()
-    const first = recordExternalEvent({ agent: "sanctuary", source: "guard", eventType: "health.observed", eventId: "expired-dead" }, {
+    const first = recordExternalEvent({ agent: "caretaker", source: "guard", eventType: "health.observed", eventId: "expired-dead" }, {
       root: eventRoot,
       now: () => "2026-08-29T18:00:00.000Z",
     })
@@ -192,7 +192,7 @@ describe("external event attention lifecycle", () => {
 
   it("reclassifies a consumed provider recovery only when trusted lease reconciliation observes expiry", () => {
     const eventRoot = root()
-    const first = recordExternalEvent({ agent: "sanctuary", source: "guard", eventType: "health.observed", eventId: "provider-then-expired" }, { root: eventRoot, now: () => "2026-08-29T18:00:00.000Z" })
+    const first = recordExternalEvent({ agent: "caretaker", source: "guard", eventType: "health.observed", eventId: "provider-then-expired" }, { root: eventRoot, now: () => "2026-08-29T18:00:00.000Z" })
     const providerClaim = claimExternalEvent(first.recordPath, { owner: "provider-worker", expectedVersion: first.version, expectedGeneration: 1, now: () => "2026-08-29T18:00:00.000Z" })
     const providerDead = failExternalEventAttempt(first.recordPath, { owner: "provider-worker", expectedVersion: providerClaim.version, expectedGeneration: 1, error: "provider unavailable", failureClass: "provider_lane_unavailable", maxAttempts: 1, now: () => "2026-08-29T18:00:01.000Z" })
     const providerRecovery = reviveExternalEventAfterRecovery(first.recordPath, { expectedVersion: providerDead.version, expectedGeneration: 1, evidence: { class: "provider_lane_unavailable", observedAt: "2026-08-29T18:00:02.000Z" }, now: () => "2026-08-29T18:00:02.000Z" })
@@ -216,7 +216,7 @@ describe("external event attention lifecycle", () => {
   })
 
   describe("exhausted recovery reopening", () => {
-    const input = { agent: "sanctuary", source: "guard", eventType: "health.observed", eventId: "parity", observationRevision: "rev-1" }
+    const input = { agent: "caretaker", source: "guard", eventType: "health.observed", eventId: "parity", observationRevision: "rev-1" }
     const at = (iso: string) => ({ now: () => iso })
     const shift = (iso: string, ms: number) => new Date(Date.parse(iso) + ms).toISOString()
     const exhaust = (eventRoot: string, failedAt = "2026-09-02T02:39:55.000Z") => {
@@ -317,7 +317,7 @@ describe("external event attention lifecycle", () => {
 
   it("does not let the general failure API clear a consumed provider recovery grant", () => {
     const eventRoot = root()
-    const first = recordExternalEvent({ agent: "sanctuary", source: "guard", eventType: "health.observed", eventId: "untrusted-reclassify" }, { root: eventRoot, now: () => "2026-08-29T18:00:00.000Z" })
+    const first = recordExternalEvent({ agent: "caretaker", source: "guard", eventType: "health.observed", eventId: "untrusted-reclassify" }, { root: eventRoot, now: () => "2026-08-29T18:00:00.000Z" })
     const claim = claimExternalEvent(first.recordPath, { owner: "provider-worker", expectedVersion: first.version, expectedGeneration: 1 })
     const dead = failExternalEventAttempt(first.recordPath, { owner: "provider-worker", expectedVersion: claim.version, expectedGeneration: 1, error: "provider unavailable", failureClass: "provider_lane_unavailable", maxAttempts: 1, now: () => "2026-08-29T18:00:01.000Z" })
     const revived = reviveExternalEventAfterRecovery(first.recordPath, { expectedVersion: dead.version, expectedGeneration: 1, evidence: { class: "provider_lane_unavailable", observedAt: "2026-08-29T18:00:02.000Z" }, now: () => "2026-08-29T18:00:02.000Z" })
@@ -328,7 +328,7 @@ describe("external event attention lifecycle", () => {
 
   it("renews only the exact live claim so a long turn is not reclaimed", () => {
     const eventRoot = root()
-    const first = recordExternalEvent({ agent: "sanctuary", source: "guard", eventType: "health.observed", eventId: "long-turn" }, { root: eventRoot, now: () => "2026-08-29T18:00:00.000Z" })
+    const first = recordExternalEvent({ agent: "caretaker", source: "guard", eventType: "health.observed", eventId: "long-turn" }, { root: eventRoot, now: () => "2026-08-29T18:00:00.000Z" })
     const claimed = claimExternalEvent(first.recordPath, { owner: "worker-a", expectedVersion: first.version, expectedGeneration: 1, leaseMs: 1_000, now: () => "2026-08-29T18:00:00.000Z" })
     const renewed = renewExternalEventClaim(first.recordPath, { owner: "worker-a", expectedGeneration: 1, leaseMs: 1_000, now: () => "2026-08-29T18:00:00.900Z" })
 
@@ -341,7 +341,7 @@ describe("external event attention lifecycle", () => {
   describe("bounded claim callback", () => {
     function claimed() {
       const first = recordExternalEvent({
-        agent: "sanctuary", source: "sanctuary-health", eventType: "health.observed",
+        agent: "caretaker", source: "house-health", eventType: "health.observed",
         eventId: "container:Docker:jellyfin:availability", observationRevision: "stopped-1", transition: "opened",
       }, { root: root() })
       return claimExternalEvent(first.recordPath, { owner: "worker-a", expectedVersion: first.version, expectedGeneration: 1 })
@@ -483,7 +483,7 @@ describe("external event attention lifecycle", () => {
   it("rejects unbounded event input before writing a receipt", () => {
     const eventRoot = root()
     expect(() => recordExternalEvent({
-      agent: "sanctuary",
+      agent: "caretaker",
       source: "guard",
       eventType: "health.observed",
       eventId: "oversized",
@@ -494,7 +494,7 @@ describe("external event attention lifecycle", () => {
 
   it("rejects an unbounded disposition without changing the live claim", () => {
     const eventRoot = root()
-    const first = recordExternalEvent({ agent: "sanctuary", source: "guard", eventType: "health.observed", eventId: "bounded-disposition" }, { root: eventRoot })
+    const first = recordExternalEvent({ agent: "caretaker", source: "guard", eventType: "health.observed", eventId: "bounded-disposition" }, { root: eventRoot })
     const claimed = claimExternalEvent(first.recordPath, { owner: "lease-1", expectedVersion: first.version, expectedGeneration: 1 })
     expect(() => commitExternalEventDisposition(first.recordPath, {
       owner: "lease-1", expectedVersion: claimed.version, expectedGeneration: 1,
@@ -508,9 +508,9 @@ describe("external event attention lifecycle", () => {
 
   it("compacts oldest handled receipts but preserves active and dead-letter truth", () => {
     const eventRoot = root()
-    const sourceDir = path.join(eventRoot, "sanctuary", "guard")
+    const sourceDir = path.join(eventRoot, "caretaker", "guard")
     fs.mkdirSync(sourceDir, { recursive: true })
-    const template = recordExternalEvent({ agent: "sanctuary", source: "guard", eventType: "health.observed", eventId: "template" }, { root: eventRoot })
+    const template = recordExternalEvent({ agent: "caretaker", source: "guard", eventType: "health.observed", eventId: "template" }, { root: eventRoot })
     fs.unlinkSync(template.recordPath)
     for (let index = 0; index < 512; index += 1) {
       const state = index === 510 ? "received" : index === 511 ? "dead_letter" : "handled"
@@ -518,7 +518,7 @@ describe("external event attention lifecycle", () => {
       fs.writeFileSync(recordPath, JSON.stringify({ ...template, eventId: `old-${index}`, recordPath, executionState: state, updatedAt: new Date(index).toISOString() }))
     }
 
-    const newest = recordExternalEvent({ agent: "sanctuary", source: "guard", eventType: "health.observed", eventId: "new" }, { root: eventRoot })
+    const newest = recordExternalEvent({ agent: "caretaker", source: "guard", eventType: "health.observed", eventId: "new" }, { root: eventRoot })
     const statuses = listExternalEventStatus(eventRoot)
     expect(statuses).toHaveLength(512)
     expect(statuses.some((row) => row.eventId === "old-510" && row.executionState === "received")).toBe(true)
@@ -529,9 +529,9 @@ describe("external event attention lifecycle", () => {
 
   it("merges prior retention bounds and fails closed when capacity contains no handled receipt", () => {
     const eventRoot = root()
-    const sourceDir = path.join(eventRoot, "sanctuary", "guard")
+    const sourceDir = path.join(eventRoot, "caretaker", "guard")
     fs.mkdirSync(sourceDir, { recursive: true })
-    const template = recordExternalEvent({ agent: "sanctuary", source: "guard", eventType: "health.observed", eventId: "template" }, { root: eventRoot })
+    const template = recordExternalEvent({ agent: "caretaker", source: "guard", eventType: "health.observed", eventId: "template" }, { root: eventRoot })
     fs.unlinkSync(template.recordPath)
     for (let index = 0; index < 513; index += 1) {
       const recordPath = path.join(sourceDir, `handled-${index}.json`)
@@ -544,30 +544,30 @@ describe("external event attention lifecycle", () => {
         ...(index === 0 ? { retentionSummary: { compactedHandledCount: 2, oldestCompactedAt: new Date(-1_000).toISOString(), newestCompactedAt: new Date(99_999).toISOString(), digest: "a".repeat(64) } } : {}),
       }))
     }
-    const newest = recordExternalEvent({ agent: "sanctuary", source: "guard", eventType: "health.observed", eventId: "new" }, { root: eventRoot })
+    const newest = recordExternalEvent({ agent: "caretaker", source: "guard", eventType: "health.observed", eventId: "new" }, { root: eventRoot })
     expect(newest.retentionSummary).toMatchObject({ compactedHandledCount: 4, oldestCompactedAt: new Date(-1_000).toISOString(), newestCompactedAt: new Date(99_999).toISOString() })
 
     const blockedRoot = root()
-    const blockedDir = path.join(blockedRoot, "sanctuary", "guard")
+    const blockedDir = path.join(blockedRoot, "caretaker", "guard")
     fs.mkdirSync(blockedDir, { recursive: true })
     for (let index = 0; index < 512; index += 1) {
       const recordPath = path.join(blockedDir, `active-${index}.json`)
       fs.writeFileSync(recordPath, JSON.stringify({ ...template, eventId: `active-${index}`, recordPath, executionState: "received" }))
     }
-    expect(() => recordExternalEvent({ agent: "sanctuary", source: "guard", eventType: "health.observed", eventId: "blocked" }, { root: blockedRoot })).toThrow("capacity is exhausted")
+    expect(() => recordExternalEvent({ agent: "caretaker", source: "guard", eventType: "health.observed", eventId: "blocked" }, { root: blockedRoot })).toThrow("capacity is exhausted")
   })
 
   it("bounds distinct sources per agent before creating another source directory", () => {
     const eventRoot = root()
-    const agentDir = path.join(eventRoot, "sanctuary")
+    const agentDir = path.join(eventRoot, "caretaker")
     for (let index = 0; index < 64; index += 1) fs.mkdirSync(path.join(agentDir, `source-${index}`), { recursive: true })
-    expect(() => recordExternalEvent({ agent: "sanctuary", source: "source-overflow", eventType: "health.observed", eventId: "event" }, { root: eventRoot })).toThrow(/source capacity/u)
+    expect(() => recordExternalEvent({ agent: "caretaker", source: "source-overflow", eventType: "health.observed", eventId: "event" }, { root: eventRoot })).toThrow(/source capacity/u)
     expect(fs.existsSync(path.join(agentDir, "source-overflow"))).toBe(false)
   })
 
   it("uses a cross-process record lock and reclaims only stale lock directories", () => {
     const eventRoot = root()
-    const first = recordExternalEvent({ agent: "sanctuary", source: "guard", eventType: "download.failed", eventId: "locked" }, { root: eventRoot })
+    const first = recordExternalEvent({ agent: "caretaker", source: "guard", eventType: "download.failed", eventId: "locked" }, { root: eventRoot })
     const lockPath = `${first.recordPath}.lock`
     fs.mkdirSync(lockPath)
     expect(() => claimExternalEvent(first.recordPath, { owner: "worker", expectedVersion: first.version, expectedGeneration: 1 })).toThrow(/busy/u)
@@ -579,7 +579,7 @@ describe("external event attention lifecycle", () => {
 
   it("fails closed when stale-lock cleanup cannot establish a successor lock", () => {
     const eventRoot = root()
-    const first = recordExternalEvent({ agent: "sanctuary", source: "guard", eventType: "download.failed", eventId: "broken-lock" }, { root: eventRoot })
+    const first = recordExternalEvent({ agent: "caretaker", source: "guard", eventType: "download.failed", eventId: "broken-lock" }, { root: eventRoot })
     const lockPath = `${first.recordPath}.lock`
     fs.mkdirSync(path.join(lockPath, "owner"), { recursive: true })
     const stale = new Date(Date.now() - 31_000)
@@ -589,11 +589,11 @@ describe("external event attention lifecycle", () => {
 
   it("uses collision-safe canonical paths and reports corrupt receipts truthfully", () => {
     const eventRoot = root()
-    const slash = recordExternalEvent({ agent: "sanctuary", source: "guard", eventType: "download.failed", eventId: "a/b" }, { root: eventRoot })
-    const underscore = recordExternalEvent({ agent: "sanctuary", source: "guard", eventType: "download.failed", eventId: "a_b" }, { root: eventRoot })
+    const slash = recordExternalEvent({ agent: "caretaker", source: "guard", eventType: "download.failed", eventId: "a/b" }, { root: eventRoot })
+    const underscore = recordExternalEvent({ agent: "caretaker", source: "guard", eventType: "download.failed", eventId: "a_b" }, { root: eventRoot })
     expect(slash.recordPath).not.toBe(underscore.recordPath)
 
-    const corruptPath = path.join(eventRoot, "sanctuary", "guard", "corrupt.json")
+    const corruptPath = path.join(eventRoot, "caretaker", "guard", "corrupt.json")
     fs.writeFileSync(corruptPath, "{bad")
     expect(listExternalEventStatus(eventRoot)).toContainEqual(expect.objectContaining({
       recordPath: corruptPath,
@@ -606,31 +606,31 @@ describe("external event attention lifecycle", () => {
   it("ignores non-receipt filesystem entries while retaining invalid structured duplicate counts", () => {
     const eventRoot = root()
     fs.writeFileSync(path.join(eventRoot, "not-an-agent"), "ignored")
-    fs.mkdirSync(path.join(eventRoot, "sanctuary"), { recursive: true })
-    fs.writeFileSync(path.join(eventRoot, "sanctuary", "not-a-source"), "ignored")
-    fs.mkdirSync(path.join(eventRoot, "sanctuary", "guard"), { recursive: true })
-    fs.mkdirSync(path.join(eventRoot, "sanctuary", "guard", "directory.json"))
-    fs.writeFileSync(path.join(eventRoot, "sanctuary", "guard", "notes.txt"), "ignored")
-    const invalidPath = path.join(eventRoot, "sanctuary", "guard", "invalid.json")
+    fs.mkdirSync(path.join(eventRoot, "caretaker"), { recursive: true })
+    fs.writeFileSync(path.join(eventRoot, "caretaker", "not-a-source"), "ignored")
+    fs.mkdirSync(path.join(eventRoot, "caretaker", "guard"), { recursive: true })
+    fs.mkdirSync(path.join(eventRoot, "caretaker", "guard", "directory.json"))
+    fs.writeFileSync(path.join(eventRoot, "caretaker", "guard", "notes.txt"), "ignored")
+    const invalidPath = path.join(eventRoot, "caretaker", "guard", "invalid.json")
     fs.writeFileSync(invalidPath, JSON.stringify({ duplicateCount: 4 }))
 
-    const recorded = recordExternalEvent({ agent: "sanctuary", source: "guard", eventType: "health.observed", eventId: "invalid" }, { root: eventRoot })
+    const recorded = recordExternalEvent({ agent: "caretaker", source: "guard", eventType: "health.observed", eventId: "invalid" }, { root: eventRoot })
     expect(recorded.duplicateCount).toBe(5)
     expect(listExternalEventStatus(eventRoot)).toHaveLength(1)
   })
 
   it.each([null, "invalid", []])("replaces invalid receipt shape %j safely", (invalid) => {
     const eventRoot = root()
-    const receiptDir = path.join(eventRoot, "sanctuary", "guard")
+    const receiptDir = path.join(eventRoot, "caretaker", "guard")
     fs.mkdirSync(receiptDir, { recursive: true })
     fs.writeFileSync(path.join(receiptDir, "shape.json"), JSON.stringify(invalid))
-    expect(recordExternalEvent({ agent: "sanctuary", source: "guard", eventType: "health.observed", eventId: "shape" }, { root: eventRoot })).toMatchObject({ generation: 1, duplicateCount: 1 })
+    expect(recordExternalEvent({ agent: "caretaker", source: "guard", eventType: "health.observed", eventId: "shape" }, { root: eventRoot })).toMatchObject({ generation: 1, duplicateCount: 1 })
   })
 
   it("preserves a generation claim while unchanged telemetry advances the receipt version", () => {
     const eventRoot = root()
     const first = recordExternalEvent({
-      agent: "sanctuary", source: "sanctuary-health", eventType: "health.observed", eventId: "container:books",
+      agent: "caretaker", source: "house-health", eventType: "health.observed", eventId: "container:books",
       observationRevision: "rev-1", transition: "opened", evidence: ["Books is stopped"],
     }, { root: eventRoot, now: () => "2026-08-29T17:00:00.000Z" })
     const claimed = claimExternalEvent(first.recordPath, {
@@ -638,7 +638,7 @@ describe("external event attention lifecycle", () => {
       now: () => "2026-08-29T17:00:01.000Z",
     })
     const duplicate = recordExternalEvent({
-      agent: "sanctuary", source: "sanctuary-health", eventType: "health.observed", eventId: "container:books",
+      agent: "caretaker", source: "house-health", eventType: "health.observed", eventId: "container:books",
       observationRevision: "rev-1", transition: "unchanged", evidence: ["Books is stopped"],
     }, { root: eventRoot, now: () => "2026-08-29T17:00:02.000Z" })
 
@@ -670,9 +670,9 @@ describe("external event attention lifecycle", () => {
 
   it("fences changed evidence behind the running generation and promotes it after disposition", () => {
     const eventRoot = root()
-    const first = recordExternalEvent({ agent: "sanctuary", source: "guard", eventType: "health.observed", eventId: "array", observationRevision: "rev-1", evidence: ["array degraded"] }, { root: eventRoot })
+    const first = recordExternalEvent({ agent: "caretaker", source: "guard", eventType: "health.observed", eventId: "array", observationRevision: "rev-1", evidence: ["array degraded"] }, { root: eventRoot })
     const claimed = claimExternalEvent(first.recordPath, { owner: "lease-1", expectedVersion: first.version, expectedGeneration: first.generation })
-    const pending = recordExternalEvent({ agent: "sanctuary", source: "guard", eventType: "health.observed", eventId: "array", observationRevision: "rev-2", transition: "changed", evidence: ["array degraded and disk hot"] }, { root: eventRoot })
+    const pending = recordExternalEvent({ agent: "caretaker", source: "guard", eventType: "health.observed", eventId: "array", observationRevision: "rev-2", transition: "changed", evidence: ["array degraded and disk hot"] }, { root: eventRoot })
 
     expect(pending).toMatchObject({ generation: 1, observationRevision: "rev-1", executionState: "running", pendingObservation: { observationRevision: "rev-2" } })
     const promoted = commitExternalEventDisposition(first.recordPath, {
@@ -698,19 +698,19 @@ describe("external event attention lifecycle", () => {
 
   it("defaults optional changed-observation fields without overwriting the active generation", () => {
     const eventRoot = root()
-    const first = recordExternalEvent({ agent: "sanctuary", source: "guard", eventType: "health.observed", eventId: "defaults", observationRevision: "rev-1" }, { root: eventRoot })
+    const first = recordExternalEvent({ agent: "caretaker", source: "guard", eventType: "health.observed", eventId: "defaults", observationRevision: "rev-1" }, { root: eventRoot })
     claimExternalEvent(first.recordPath, { owner: "lease", expectedVersion: first.version, expectedGeneration: 1 })
-    expect(recordExternalEvent({ agent: "sanctuary", source: "guard", eventType: "health.observed", eventId: "defaults", observationRevision: "rev-1" }, { root: eventRoot })).toMatchObject({ executionState: "running", shouldWake: false })
-    const pending = recordExternalEvent({ agent: "sanctuary", source: "guard", eventType: "health.observed", eventId: "defaults", observationRevision: "rev-2" }, { root: eventRoot })
+    expect(recordExternalEvent({ agent: "caretaker", source: "guard", eventType: "health.observed", eventId: "defaults", observationRevision: "rev-1" }, { root: eventRoot })).toMatchObject({ executionState: "running", shouldWake: false })
+    const pending = recordExternalEvent({ agent: "caretaker", source: "guard", eventType: "health.observed", eventId: "defaults", observationRevision: "rev-2" }, { root: eventRoot })
     expect(pending.pendingObservation).toMatchObject({ summary: null, evidence: [], payloadPath: null, priority: "high", transition: "changed" })
   })
 
   it("keeps a dead-lettered unchanged revision dormant", () => {
     const eventRoot = root()
-    const first = recordExternalEvent({ agent: "sanctuary", source: "guard", eventType: "health.observed", eventId: "poison", observationRevision: "rev-1" }, { root: eventRoot })
+    const first = recordExternalEvent({ agent: "caretaker", source: "guard", eventType: "health.observed", eventId: "poison", observationRevision: "rev-1" }, { root: eventRoot })
     const claim = claimExternalEvent(first.recordPath, { owner: "worker", expectedVersion: first.version, expectedGeneration: 1 })
     const dead = failExternalEventAttempt(first.recordPath, { owner: "worker", expectedVersion: claim.version, expectedGeneration: 1, error: "poison", maxAttempts: 1 })
-    const unchanged = recordExternalEvent({ agent: "sanctuary", source: "guard", eventType: "health.observed", eventId: "poison", observationRevision: "rev-1" }, { root: eventRoot })
+    const unchanged = recordExternalEvent({ agent: "caretaker", source: "guard", eventType: "health.observed", eventId: "poison", observationRevision: "rev-1" }, { root: eventRoot })
     expect(dead.executionState).toBe("dead_letter")
     expect(unchanged).toMatchObject({ executionState: "dead_letter", generation: 1, shouldWake: false })
   })
@@ -718,7 +718,7 @@ describe("external event attention lifecycle", () => {
   it("consumes one typed recovery grant without changing observation or attempt identity", () => {
     const eventRoot = root()
     const first = recordExternalEvent({
-      agent: "sanctuary", source: "guard", eventType: "health.observed", eventId: "provider-lane", observationRevision: "rev-1",
+      agent: "caretaker", source: "guard", eventType: "health.observed", eventId: "provider-lane", observationRevision: "rev-1",
     }, { root: eventRoot, now: () => "2026-08-29T17:00:00.000Z" })
     const claimed = claimExternalEvent(first.recordPath, {
       owner: "worker-1", expectedVersion: first.version, expectedGeneration: 1,
@@ -726,7 +726,7 @@ describe("external event attention lifecycle", () => {
     })
     const dead = failExternalEventAttempt(first.recordPath, {
       owner: "worker-1", expectedVersion: claimed.version, expectedGeneration: 1,
-      error: "private-runtime wake denied for sanctuary: provider lane resolution failed",
+      error: "private-runtime wake denied for caretaker: provider lane resolution failed",
       failureClass: "provider_lane_unavailable", maxAttempts: 1,
       now: () => "2026-08-29T17:00:02.000Z",
     })
@@ -751,7 +751,7 @@ describe("external event attention lifecycle", () => {
     })
 
     const duplicate = recordExternalEvent({
-      agent: "sanctuary", source: "guard", eventType: "health.observed", eventId: "provider-lane", observationRevision: "rev-1",
+      agent: "caretaker", source: "guard", eventType: "health.observed", eventId: "provider-lane", observationRevision: "rev-1",
     }, { root: eventRoot, now: () => "2026-08-29T17:00:05.000Z" })
     expect(duplicate).toMatchObject({ generation: 1, recoveryGrant: { generation: 1 }, failureProvenance: dead.failureProvenance })
     const recoveryClaim = claimExternalEvent(duplicate.recordPath, {
@@ -774,7 +774,7 @@ describe("external event attention lifecycle", () => {
       evidence: { class: "provider_lane_unavailable", observedAt: "2026-08-29T17:00:08.000Z" },
     })).toMatchObject({ revived: false, reason: "grant_consumed" })
     const changed = recordExternalEvent({
-      agent: "sanctuary", source: "guard", eventType: "health.observed", eventId: "provider-lane", observationRevision: "rev-2",
+      agent: "caretaker", source: "guard", eventType: "health.observed", eventId: "provider-lane", observationRevision: "rev-2",
     }, { root: eventRoot, now: () => "2026-08-29T17:00:09.000Z" })
     expect(changed).toMatchObject({ generation: 2, observationRevision: "rev-2", attemptCount: 0 })
     expect(changed.failureProvenance).toBeUndefined()
@@ -784,7 +784,7 @@ describe("external event attention lifecycle", () => {
   it("migrates only the anchored same-agent legacy provider denial", () => {
     const eventRoot = root()
     const makeDead = (eventId: string, error: string) => {
-      const first = recordExternalEvent({ agent: "sanctuary", source: "guard", eventType: "health.observed", eventId }, {
+      const first = recordExternalEvent({ agent: "caretaker", source: "guard", eventType: "health.observed", eventId }, {
         root: eventRoot, now: () => "2026-08-29T17:00:00.000Z",
       })
       const claim = claimExternalEvent(first.recordPath, { owner: eventId, expectedVersion: first.version, expectedGeneration: 1 })
@@ -793,9 +793,9 @@ describe("external event attention lifecycle", () => {
         now: () => "2026-08-29T17:00:02.000Z",
       })
     }
-    const exact = makeDead("exact", "private-runtime wake denied for sanctuary: provider lane resolution failed")
+    const exact = makeDead("exact", "private-runtime wake denied for caretaker: provider lane resolution failed")
     const otherAgent = makeDead("other-agent", "private-runtime wake denied for slugger: provider lane resolution failed")
-    const substring = makeDead("substring", "prefix private-runtime wake denied for sanctuary: provider lane resolution failed")
+    const substring = makeDead("substring", "prefix private-runtime wake denied for caretaker: provider lane resolution failed")
 
     expect(reviveExternalEventAfterRecovery(exact.recordPath, {
       expectedVersion: exact.version, expectedGeneration: 1,
@@ -811,7 +811,7 @@ describe("external event attention lifecycle", () => {
 
   it("fails closed at every dead-letter revival boundary", () => {
     const eventRoot = root()
-    const received = recordExternalEvent({ agent: "sanctuary", source: "guard", eventType: "health.observed", eventId: "boundaries" }, { root: eventRoot })
+    const received = recordExternalEvent({ agent: "caretaker", source: "guard", eventType: "health.observed", eventId: "boundaries" }, { root: eventRoot })
     expect(reviveExternalEventAfterRecovery(received.recordPath, {
       expectedVersion: received.version, expectedGeneration: 1,
       evidence: { class: "provider_lane_unavailable", observedAt: "2026-08-29T17:00:03.000Z" },
@@ -849,7 +849,7 @@ describe("external event attention lifecycle", () => {
       now: () => "not-a-time",
     })).toThrow(/consumed time/u)
 
-    const disabled = recordExternalEvent({ agent: "sanctuary", source: "guard", eventType: "health.observed", eventId: "boundaries" }, {
+    const disabled = recordExternalEvent({ agent: "caretaker", source: "guard", eventType: "health.observed", eventId: "boundaries" }, {
       root: eventRoot, dispatchEnabled: false,
     })
     expect(reviveExternalEventAfterRecovery(disabled.recordPath, {
@@ -864,7 +864,7 @@ describe("external event attention lifecycle", () => {
 
   it("advances an exact await-backed disposition once and exposes persisted silence status", () => {
     const eventRoot = root()
-    const first = recordExternalEvent({ agent: "sanctuary", source: "guard", eventType: "credit.low", eventId: "usenet" }, { root: eventRoot })
+    const first = recordExternalEvent({ agent: "caretaker", source: "guard", eventType: "credit.low", eventId: "usenet" }, { root: eventRoot })
     const claim = claimExternalEvent(first.recordPath, { owner: "worker", expectedVersion: first.version, expectedGeneration: 1 })
     const handled = commitExternalEventDisposition(first.recordPath, {
       owner: "worker", expectedVersion: claim.version, expectedGeneration: 1,
@@ -888,7 +888,7 @@ describe("external event attention lifecycle", () => {
 
   it("uses the current time when an await-backed advance has no injected clock", () => {
     const eventRoot = root()
-    const first = recordExternalEvent({ agent: "sanctuary", source: "guard", eventType: "credit.low", eventId: "default-time" }, { root: eventRoot })
+    const first = recordExternalEvent({ agent: "caretaker", source: "guard", eventType: "credit.low", eventId: "default-time" }, { root: eventRoot })
     const claim = claimExternalEvent(first.recordPath, { owner: "worker", expectedVersion: first.version, expectedGeneration: 1 })
     const handled = commitExternalEventDisposition(first.recordPath, {
       owner: "worker",
@@ -901,7 +901,7 @@ describe("external event attention lifecycle", () => {
 
   it("rejects a time disposition without a valid await-backed return", () => {
     const eventRoot = root()
-    const first = recordExternalEvent({ agent: "sanctuary", source: "guard", eventType: "credit.low", eventId: "invalid-await" }, { root: eventRoot })
+    const first = recordExternalEvent({ agent: "caretaker", source: "guard", eventType: "credit.low", eventId: "invalid-await" }, { root: eventRoot })
     const claim = claimExternalEvent(first.recordPath, { owner: "worker", expectedVersion: first.version, expectedGeneration: 1 })
     expect(() => commitExternalEventDisposition(first.recordPath, {
       owner: "worker",
@@ -924,7 +924,7 @@ describe("external event attention lifecycle", () => {
 
   it("rejects an unknown steward-policy shape", () => {
     const eventRoot = root()
-    const first = recordExternalEvent({ agent: "sanctuary", source: "guard", eventType: "health.observed", eventId: "invalid-policy" }, { root: eventRoot })
+    const first = recordExternalEvent({ agent: "caretaker", source: "guard", eventType: "health.observed", eventId: "invalid-policy" }, { root: eventRoot })
     const claim = claimExternalEvent(first.recordPath, { owner: "worker", expectedVersion: first.version, expectedGeneration: 1 })
     expect(() => commitExternalEventDisposition(first.recordPath, {
       owner: "worker", expectedVersion: claim.version, expectedGeneration: 1,
@@ -934,7 +934,7 @@ describe("external event attention lifecycle", () => {
 
   it("keeps a valid owner-message record on the disposition and rejects a malformed one", () => {
     const eventRoot = root()
-    const first = recordExternalEvent({ agent: "sanctuary", source: "guard", eventType: "health.observed", eventId: "owner-message" }, { root: eventRoot })
+    const first = recordExternalEvent({ agent: "caretaker", source: "guard", eventType: "health.observed", eventId: "owner-message" }, { root: eventRoot })
     const claim = claimExternalEvent(first.recordPath, { owner: "worker", expectedVersion: first.version, expectedGeneration: 1 })
     const disposition = { classifiedRevision: first.observationRevision, classification: "needs_attention" as const, stewardPolicy: { kind: "none" as const }, decision: "report" as const, reason: "Covered by the batch warning.", nextWake: { kind: "on_change" as const }, careId: null, awaitId: null, actionRefs: [], verificationRefs: [] }
     const commit = (ownerMessage: unknown) => commitExternalEventDisposition(first.recordPath, { owner: "worker", expectedVersion: claim.version, expectedGeneration: 1, disposition: { ...disposition, ownerMessage: ownerMessage as never } })
@@ -945,7 +945,7 @@ describe("external event attention lifecycle", () => {
 
   it("keeps an owner message saved for the owner's next message", () => {
     const eventRoot = root()
-    const first = recordExternalEvent({ agent: "sanctuary", source: "guard", eventType: "health.observed", eventId: "owner-message-saved" }, { root: eventRoot })
+    const first = recordExternalEvent({ agent: "caretaker", source: "guard", eventType: "health.observed", eventId: "owner-message-saved" }, { root: eventRoot })
     const claim = claimExternalEvent(first.recordPath, { owner: "worker", expectedVersion: first.version, expectedGeneration: 1 })
     const committed = commitExternalEventDisposition(first.recordPath, {
       owner: "worker", expectedVersion: claim.version, expectedGeneration: 1,
@@ -956,7 +956,7 @@ describe("external event attention lifecycle", () => {
 
   it("rejects invalid claims, owners, retry policies, and await combinations", () => {
     const eventRoot = root()
-    const first = recordExternalEvent({ agent: "sanctuary", source: "guard", eventType: "health.observed", eventId: "validation" }, { root: eventRoot })
+    const first = recordExternalEvent({ agent: "caretaker", source: "guard", eventType: "health.observed", eventId: "validation" }, { root: eventRoot })
     expect(() => claimExternalEvent(first.recordPath, { owner: "", expectedVersion: first.version, expectedGeneration: 1 })).toThrow(/claim is invalid/u)
     expect(() => claimExternalEvent(first.recordPath, { owner: "worker", leaseMs: 0, expectedVersion: first.version, expectedGeneration: 1 })).toThrow(/claim is invalid/u)
     const claim = claimExternalEvent(first.recordPath, { owner: "worker", expectedVersion: first.version, expectedGeneration: 1 })
@@ -982,12 +982,12 @@ describe("external event attention lifecycle", () => {
     for (const input of [
       { agent: "", source: "guard", eventType: "health", eventId: "id" },
       { agent: " sanctuary", source: "guard", eventType: "health", eventId: "id" },
-      { agent: "sanctuary", source: "guard", eventType: "health", eventId: "id", evidence: ["x".repeat(4_097)] },
-      { agent: "sanctuary", source: "guard", eventType: "health", eventId: "id", summary: "x".repeat(70_000) },
-      { agent: "sanctuary", source: "guard", eventType: "health", eventId: "id", evidence: Array.from({ length: 32 }, () => "x".repeat(4_096)) },
+      { agent: "caretaker", source: "guard", eventType: "health", eventId: "id", evidence: ["x".repeat(4_097)] },
+      { agent: "caretaker", source: "guard", eventType: "health", eventId: "id", summary: "x".repeat(70_000) },
+      { agent: "caretaker", source: "guard", eventType: "health", eventId: "id", evidence: Array.from({ length: 32 }, () => "x".repeat(4_096)) },
     ]) expect(() => recordExternalEvent(input as any, { root: eventRoot })).toThrow()
 
-    const first = recordExternalEvent({ agent: "sanctuary", source: "guard", eventType: "health", eventId: "bounds" }, { root: eventRoot })
+    const first = recordExternalEvent({ agent: "caretaker", source: "guard", eventType: "health", eventId: "bounds" }, { root: eventRoot })
     const claim = claimExternalEvent(first.recordPath, { owner: "worker", expectedVersion: first.version, expectedGeneration: 1 })
     expect(() => renewExternalEventClaim(first.recordPath, { owner: "worker", expectedGeneration: 2 })).toThrow("generation")
     expect(() => renewExternalEventClaim(first.recordPath, { owner: "worker", expectedGeneration: 1, leaseMs: 0 })).toThrow("renewal")
@@ -1007,7 +1007,7 @@ describe("external event attention lifecycle", () => {
     ["current", { kind: "current", key: "test", version: 1 }, [], []],
     ["none", { kind: "none" }, [], []],
   ] as const)("accepts a valid %s steward disposition with bounded receipt lists", (_label, stewardPolicy, actionRefs, verificationRefs) => {
-    const first = recordExternalEvent({ agent: "sanctuary", source: "guard", eventType: "health", eventId: `valid-${_label}` }, { root: root() })
+    const first = recordExternalEvent({ agent: "caretaker", source: "guard", eventType: "health", eventId: `valid-${_label}` }, { root: root() })
     const claim = claimExternalEvent(first.recordPath, { owner: "worker", expectedVersion: first.version, expectedGeneration: 1 })
     expect(commitExternalEventDisposition(first.recordPath, {
       owner: "worker", expectedVersion: claim.version, expectedGeneration: 1,
@@ -1021,7 +1021,7 @@ describe("external event attention lifecycle", () => {
     ["too many action receipts", { actionRefs: Array.from({ length: 33 }, () => "action") }],
     ["too many verification receipts", { verificationRefs: Array.from({ length: 33 }, () => "verification") }],
   ] as const)("rejects %s in an independently claimed event", (_label, override) => {
-    const first = recordExternalEvent({ agent: "sanctuary", source: "guard", eventType: "health", eventId: `invalid-${_label}` }, { root: root() })
+    const first = recordExternalEvent({ agent: "caretaker", source: "guard", eventType: "health", eventId: `invalid-${_label}` }, { root: root() })
     const claim = claimExternalEvent(first.recordPath, { owner: "worker", expectedVersion: first.version, expectedGeneration: 1 })
     const base = { classifiedRevision: first.observationRevision, classification: "expected" as const, stewardPolicy: { kind: "current" as const, key: "test", version: 1 }, decision: "silent" as const, reason: "quiet", nextWake: { kind: "on_change" as const }, careId: null, awaitId: null, actionRefs: [], verificationRefs: [] }
     expect(() => commitExternalEventDisposition(first.recordPath, { owner: "worker", expectedVersion: claim.version, expectedGeneration: 1, disposition: { ...base, ...override } as any })).toThrow()
@@ -1029,7 +1029,7 @@ describe("external event attention lifecycle", () => {
 
   it("preserves compacted retention while fencing a changed running observation", () => {
     const eventRoot = root()
-    const first = recordExternalEvent({ agent: "sanctuary", source: "guard", eventType: "health.observed", eventId: "retained-running", observationRevision: "rev-1" }, { root: eventRoot })
+    const first = recordExternalEvent({ agent: "caretaker", source: "guard", eventType: "health.observed", eventId: "retained-running", observationRevision: "rev-1" }, { root: eventRoot })
     claimExternalEvent(first.recordPath, { owner: "worker", expectedVersion: first.version, expectedGeneration: 1 })
     const running = readExternalEventRecord(first.recordPath)
     fs.writeFileSync(first.recordPath, JSON.stringify({
@@ -1042,16 +1042,16 @@ describe("external event attention lifecycle", () => {
       },
     }))
 
-    expect(recordExternalEvent({ agent: "sanctuary", source: "guard", eventType: "health.observed", eventId: "retained-running", observationRevision: "rev-2" }, { root: eventRoot }))
+    expect(recordExternalEvent({ agent: "caretaker", source: "guard", eventType: "health.observed", eventId: "retained-running", observationRevision: "rev-2" }, { root: eventRoot }))
       .toMatchObject({ pendingObservation: { observationRevision: "rev-2" }, retentionSummary: { compactedHandledCount: 2 } })
   })
 
   it("binds a privileged failsafe exactly once and rejects changed or invalid bindings", () => {
     const eventRoot = root()
-    const ordinarySeed = recordExternalEvent({ agent: "sanctuary", source: "guard", eventType: "usenet.protective_action", eventId: "spend" }, { root: eventRoot })
-    const recordPath = path.join(eventRoot, "sanctuary", "sanctuary-usenet", "spend.json")
+    const ordinarySeed = recordExternalEvent({ agent: "caretaker", source: "guard", eventType: "watch.protective_action", eventId: "spend" }, { root: eventRoot })
+    const recordPath = path.join(eventRoot, "caretaker", "house-watch", "spend.json")
     fs.mkdirSync(path.dirname(recordPath), { recursive: true })
-    const privileged = { ...ordinarySeed, source: "sanctuary-usenet", recordPath, privilegedProtectiveAction: { action: "sabnzbd.pause", actionReceipt: "receipt", transitionId: "transition", critical: true, createdAt: "2026-08-29T00:00:00.000Z", expiresAt: "2026-08-30T00:00:00.000Z", verification: { verified: true, digest: "d".repeat(64), observedAt: "2026-08-29T00:00:00.000Z" } } }
+    const privileged = { ...ordinarySeed, source: "house-watch", recordPath, privilegedProtectiveAction: { action: "downloads.pause", actionReceipt: "receipt", transitionId: "transition", critical: true, createdAt: "2026-08-29T00:00:00.000Z", expiresAt: "2026-08-30T00:00:00.000Z", verification: { verified: true, digest: "d".repeat(64), observedAt: "2026-08-29T00:00:00.000Z" } } }
     fs.writeFileSync(recordPath, JSON.stringify(privileged))
     expect(() => bindPrivilegedFailsafeArtifact(recordPath, { artifactId: "bad", verificationRef: "verified" })).toThrow("artifact id")
     expect(() => bindPrivilegedFailsafeArtifact(recordPath, { artifactId: "a".repeat(64), verificationRef: " " })).toThrow("reference")
@@ -1060,27 +1060,27 @@ describe("external event attention lifecycle", () => {
     expect(bound.privilegedFailsafe?.artifactId).toBe("a".repeat(64))
     expect(bindPrivilegedFailsafeArtifact(recordPath, { artifactId: "a".repeat(64), verificationRef: "verified" })).toMatchObject({ version: bound.version })
     expect(() => bindPrivilegedFailsafeArtifact(recordPath, { artifactId: "b".repeat(64), verificationRef: "verified" })).toThrow("binding changed")
-    const ordinary = recordExternalEvent({ agent: "sanctuary", source: "guard", eventType: "health", eventId: "ordinary" }, { root: eventRoot })
+    const ordinary = recordExternalEvent({ agent: "caretaker", source: "guard", eventType: "health", eventId: "ordinary" }, { root: eventRoot })
     expect(() => bindPrivilegedFailsafeArtifact(ordinary.recordPath, { artifactId: "a".repeat(64), verificationRef: "verified" })).toThrow("privileged")
 
-    const preseededPath = externalEventRecordPath(eventRoot, { agent: "sanctuary", source: "sanctuary-usenet", eventId: "preseeded" })
+    const preseededPath = externalEventRecordPath(eventRoot, { agent: "caretaker", source: "house-watch", eventId: "preseeded" })
     fs.writeFileSync(preseededPath, JSON.stringify({ ...privileged, eventId: "preseeded", recordPath: preseededPath, evidence: [`system failsafe artifact: ${"c".repeat(64)}`], privilegedFailsafe: undefined }))
     expect(bindPrivilegedFailsafeArtifact(preseededPath, { artifactId: "c".repeat(64), verificationRef: "checked" }).evidence).toContain("protective state verification: checked")
 
-    const fullPath = externalEventRecordPath(eventRoot, { agent: "sanctuary", source: "sanctuary-usenet", eventId: "full" })
+    const fullPath = externalEventRecordPath(eventRoot, { agent: "caretaker", source: "house-watch", eventId: "full" })
     fs.writeFileSync(fullPath, JSON.stringify({ ...privileged, eventId: "full", recordPath: fullPath, evidence: Array.from({ length: 32 }, (_, index) => `evidence-${index}`), privilegedFailsafe: undefined }))
     expect(() => bindPrivilegedFailsafeArtifact(fullPath, { artifactId: "d".repeat(64), verificationRef: "checked" })).toThrow("evidence exceeds")
   })
 
   it("advances every exact Await-bound status and ignores corrupt or unrelated rows", () => {
     const eventRoot = root()
-    const first = recordExternalEvent({ agent: "sanctuary", source: "guard", eventType: "credit", eventId: "bulk-await" }, { root: eventRoot })
+    const first = recordExternalEvent({ agent: "caretaker", source: "guard", eventType: "credit", eventId: "bulk-await" }, { root: eventRoot })
     const claim = claimExternalEvent(first.recordPath, { owner: "worker", expectedVersion: first.version, expectedGeneration: 1 })
     commitExternalEventDisposition(first.recordPath, { owner: "worker", expectedVersion: claim.version, expectedGeneration: 1, disposition: { classifiedRevision: first.observationRevision, classification: "snoozed", stewardPolicy: { kind: "none" }, decision: "silent", reason: "wait", nextWake: { kind: "at", at: "2026-09-01T00:00:00.000Z" }, careId: null, awaitId: "wake", actionRefs: [], verificationRefs: [] } })
-    const corruptPath = path.join(eventRoot, "sanctuary", "guard", "corrupt.json")
+    const corruptPath = path.join(eventRoot, "caretaker", "guard", "corrupt.json")
     fs.writeFileSync(corruptPath, "bad")
     expect(advanceExternalEventsFromAwait(eventRoot, "other", "wake")).toEqual([])
-    expect(advanceExternalEventsFromAwait(eventRoot, "sanctuary", "wake")).toEqual([expect.objectContaining({ executionState: "queued" })])
+    expect(advanceExternalEventsFromAwait(eventRoot, "caretaker", "wake")).toEqual([expect.objectContaining({ executionState: "queued" })])
   })
 
   it.each([
@@ -1092,7 +1092,7 @@ describe("external event attention lifecycle", () => {
   ] as const)("evaluates %s wake predicates against %s evidence", (kind, transition, shouldWake) => {
     const eventRoot = root()
     const eventId = `${kind}-${transition}`
-    const first = recordExternalEvent({ agent: "sanctuary", source: "guard", eventType: "health.observed", eventId, observationRevision: "rev-1" }, { root: eventRoot })
+    const first = recordExternalEvent({ agent: "caretaker", source: "guard", eventType: "health.observed", eventId, observationRevision: "rev-1" }, { root: eventRoot })
     const claim = claimExternalEvent(first.recordPath, { owner: "worker", expectedVersion: first.version, expectedGeneration: 1 })
     const nextWake = kind === "at" ? { kind, at: "2026-08-30T17:00:00.000Z" } : { kind }
     commitExternalEventDisposition(first.recordPath, {
@@ -1112,12 +1112,12 @@ describe("external event attention lifecycle", () => {
         verificationRefs: [],
       },
     })
-    const observed = recordExternalEvent({ agent: "sanctuary", source: "guard", eventType: "health.observed", eventId, observationRevision: "rev-2", transition }, { root: eventRoot })
+    const observed = recordExternalEvent({ agent: "caretaker", source: "guard", eventType: "health.observed", eventId, observationRevision: "rev-2", transition }, { root: eventRoot })
     expect(observed.shouldWake).toBe(shouldWake)
   })
 
   describe("recovery without a model turn", () => {
-    const base = { agent: "sanctuary", source: "sanctuary-health", eventType: "health.observed" }
+    const base = { agent: "caretaker", source: "house-health", eventType: "health.observed" }
     const disposeSilently = (recordPath: string) => {
       const current = readExternalEventRecord(recordPath)
       const claim = claimExternalEvent(recordPath, { owner: "worker", expectedVersion: current.version, expectedGeneration: current.generation })
@@ -1167,14 +1167,14 @@ describe("external event attention lifecycle", () => {
       const duplicateAt = "2026-10-10T00:00:00.000Z"
       const first = recordExternalEvent({
         agent: "missing-agent",
-        source: "sanctuary-health",
+        source: "house-health",
         eventType: "health.observed",
         eventId: "endpoint:https://example.test/health",
         observationRevision: "rev-1",
       }, { root: eventRoot, now: () => openedAt })
       const duplicate = recordExternalEvent({
         agent: "missing-agent",
-        source: "sanctuary-health",
+        source: "house-health",
         eventType: "health.observed",
         eventId: "endpoint:https://example.test/health",
         observationRevision: "rev-1",
@@ -1201,7 +1201,7 @@ describe("external event attention lifecycle", () => {
       const eventRoot = root()
       const opened = recordExternalEvent({
         agent: "missing-agent",
-        source: "sanctuary-health",
+        source: "house-health",
         eventType: "health.observed",
         eventId: "endpoint:https://example.test/health",
         observationRevision: "rev-1",
@@ -1239,7 +1239,7 @@ describe("external event attention lifecycle", () => {
       // Unchanged duplicates leave the explicitly dead-lettered receipt terminal without waking.
       const unchanged = recordExternalEvent({
         agent: "missing-agent",
-        source: "sanctuary-health",
+        source: "house-health",
         eventType: "health.observed",
         eventId: "endpoint:https://example.test/health",
         observationRevision: "rev-1",
@@ -1254,7 +1254,7 @@ describe("external event attention lifecycle", () => {
 
       // Handled receipts are also terminal and cannot be dead-lettered.
       const handledSeed = recordExternalEvent({
-        agent: "sanctuary",
+        agent: "caretaker",
         source: "guard",
         eventType: "health.observed",
         eventId: "already-handled",

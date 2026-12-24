@@ -1,7 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 import * as fs from "fs"
 import * as identity from "../../heart/identity"
-import type { StewardPolicyRecord } from "../../heart/steward-policy"
 
 // ── Mock continuity store modules ────────────────────────────────
 
@@ -24,7 +23,7 @@ const mockGetExternalEventRoot = vi.fn(() => "/events")
 const mockReadExternalEventRecord = vi.fn()
 const mockClaimExternalEvent = vi.fn()
 const mockCommitExternalEventDisposition = vi.fn()
-const mockReadStewardPolicy = vi.fn<(agentRoot: string) => StewardPolicyRecord>()
+const mockStandingPolicy = vi.fn<(agentRoot: string) => { version: number; keys: string[] }>()
 
 vi.mock("../../arc/episodes", () => ({
   readRecentEpisodes: (...args: any[]) => mockReadRecentEpisodes(...args),
@@ -76,11 +75,6 @@ vi.mock("../../heart/external-events/router", async (importOriginal) => ({
   commitExternalEventDisposition: (...args: any[]) => mockCommitExternalEventDisposition(...args),
 }))
 
-vi.mock("../../heart/steward-policy", async (importOriginal) => ({
-  ...await importOriginal<typeof import("../../heart/steward-policy")>(),
-  readStewardPolicy: (agentRoot: string) => mockReadStewardPolicy(agentRoot),
-}))
-
 afterEach(() => vi.useRealTimers())
 
 // Minimal mocks for tools-base dependencies
@@ -128,7 +122,7 @@ vi.mock("../../repertoire/coding", () => ({
 
 import { baseToolDefinitions, type ToolDefinition } from "../../repertoire/tools-base"
 import { validateAdvertisedToolArguments } from "../../repertoire/tool-arguments"
-import { BUTLER_PRODUCT_PATH, useButlerProduct } from "../test-helpers/butler-product"
+import { SAMPLE_PRODUCT_PATH, useSampleProduct } from "../test-helpers/sample-product"
 import { loadProduct } from "../../heart/product/active"
 
 // ── Test helpers ─────────────────────────────────────────────────
@@ -142,12 +136,12 @@ function findTool(name: string): ToolDefinition {
 // ── Tests ────────────────────────────────────────────────────────
 
 describe("continuity tools", () => {
-  useButlerProduct()
+  useSampleProduct()
   beforeEach(() => {
     vi.clearAllMocks()
     vi.mocked(fs.existsSync).mockReturnValue(false)
     vi.mocked(fs.readFileSync).mockReturnValue("")
-    mockReadStewardPolicy.mockReturnValue({ schemaVersion: 1, version: 2, desiredStates: { "service:books": { value: "on", provenance: "stated", version: 2, source: "ari" }, "service:sonarr": { value: "on", provenance: "stated", version: 2, source: "ari" }, test: { value: "on", provenance: "stated", version: 2, source: "ari" } }, routineActionGrants: {}, updatedAt: "2026-08-29T00:00:00.000Z" })
+    mockStandingPolicy.mockReturnValue({ version: 2, keys: ["service:books", "service:sonarr", "test"] })
     mockReadCares.mockReturnValue([])
   })
 
@@ -360,19 +354,19 @@ describe("continuity tools", () => {
     })
 
     it("binds a machine incident to an existing care with CAS", async () => {
-      mockBindCareIncident.mockReturnValue({ id: "c-1", incidentBindings: [{ source: "sanctuary-health", incidentKey: "container:books" }] })
+      mockBindCareIncident.mockReturnValue({ id: "c-1", incidentBindings: [{ source: "house-health", incidentKey: "container:books" }] })
       const tool = findTool("care_manage")
       await tool.handler({
         action: "bind_incident",
         id: "c-1",
-        source: "sanctuary-health",
+        source: "house-health",
         incidentKey: "container:books",
         classifiedRevision: "rev-2",
         correlationKey: "library",
         expectedUpdatedAt: "2026-08-29T17:00:00.000Z",
       })
       expect(mockBindCareIncident).toHaveBeenCalledWith("/mock/agent-root", "c-1", {
-        source: "sanctuary-health",
+        source: "house-health",
         incidentKey: "container:books",
         classifiedRevision: "rev-2",
         correlationKey: "library",
@@ -389,9 +383,9 @@ describe("continuity tools", () => {
     it("resolves one care incident without closing the care", async () => {
       mockResolveCareIncident.mockReturnValue({ id: "c-1", status: "active" })
       const tool = findTool("care_manage")
-      await tool.handler({ action: "resolve_incident", id: "c-1", source: "sanctuary-health", incidentKey: "container:books", expectedUpdatedAt: "2026-08-29T17:00:00.000Z" })
+      await tool.handler({ action: "resolve_incident", id: "c-1", source: "house-health", incidentKey: "container:books", expectedUpdatedAt: "2026-08-29T17:00:00.000Z" })
       expect(mockResolveCareIncident).toHaveBeenCalledWith("/mock/agent-root", "c-1", {
-        source: "sanctuary-health",
+        source: "house-health",
         incidentKey: "container:books",
         expectedUpdatedAt: "2026-08-29T17:00:00.000Z",
       })
@@ -401,13 +395,13 @@ describe("continuity tools", () => {
     it("forwards the atomic safe-display replacement with incident resolution", async () => {
       mockResolveCareIncident.mockReturnValue({ id: "c-docker", status: "resolved" })
       await findTool("care_manage").handler({
-        action: "resolve_incident", id: "c-docker", source: "sanctuary-health::Docker_critical_image_disk_utilization",
+        action: "resolve_incident", id: "c-docker", source: "house-health::Docker_critical_image_disk_utilization",
         incidentKey: "docker-image-disk-100pct-20260831T1427Z", expectedUpdatedAt: "v1",
-        label: "Docker image disk utilization", why: "Verified from current Unraid notifications.", currentRisk: "", nextCheckAt: "",
+        label: "Docker image disk utilization", why: "Verified from current house notifications.", currentRisk: "", nextCheckAt: "",
       })
       expect(mockResolveCareIncident).toHaveBeenCalledWith("/mock/agent-root", "c-docker", expect.objectContaining({
         expectedUpdatedAt: "v1",
-        display: { label: "Docker image disk utilization", why: "Verified from current Unraid notifications.", currentRisk: null, nextCheckAt: null },
+        display: { label: "Docker image disk utilization", why: "Verified from current house notifications.", currentRisk: null, nextCheckAt: null },
       }))
       await findTool("care_manage").handler({
         action: "resolve_incident", id: "c-docker", source: "guard", incidentKey: "docker", expectedUpdatedAt: "v2",
@@ -425,30 +419,30 @@ describe("continuity tools", () => {
     it("preserves omitted metadata during a routine incident refresh", async () => {
       mockUpsertCareForIncident.mockReturnValue({ id: "c-books", label: "Books service", status: "watching" })
       await findTool("care_manage").handler({
-        action: "upsert_incident", id: "c-books", source: "sanctuary-health", incidentKey: "container:books",
+        action: "upsert_incident", id: "c-books", source: "house-health", incidentKey: "container:books",
         classifiedRevision: "rev-2", currentRisk: "Container is restarting", nextCheckAt: "2026-09-01T08:15:00.000Z", expectedUpdatedAt: "v1",
       })
       expect(mockUpsertCareForIncident).toHaveBeenCalledWith("/mock/agent-root", {
         id: "c-books", currentRisk: "Container is restarting", nextCheckAt: "2026-09-01T08:15:00.000Z",
         relatedFriendIds: [], relatedAgentIds: [], relatedObligationIds: [], relatedEpisodeIds: [],
-        incident: { source: "sanctuary-health", incidentKey: "container:books", classifiedRevision: "rev-2" }, expectedUpdatedAt: "v1",
+        incident: { source: "house-health", incidentKey: "container:books", classifiedRevision: "rev-2" }, expectedUpdatedAt: "v1",
       })
     })
 
     it("atomically upserts one Care for an incident identity", async () => {
-      mockUpsertCareForIncident.mockReturnValue({ id: "c-existing", incidentBindings: [{ source: "sanctuary-health", incidentKey: "container:books" }] })
+      mockUpsertCareForIncident.mockReturnValue({ id: "c-existing", incidentBindings: [{ source: "house-health", incidentKey: "container:books" }] })
       const tool = findTool("care_manage")
       const result = await tool.handler({
         action: "upsert_incident",
         label: "Books service",
         why: "Keep the family library available",
-        source: "sanctuary-health",
+        source: "house-health",
         incidentKey: "container:books",
         classifiedRevision: "rev-2",
       })
       expect(mockUpsertCareForIncident).toHaveBeenCalledWith("/mock/agent-root", expect.objectContaining({
         label: "Books service",
-        incident: expect.objectContaining({ source: "sanctuary-health", incidentKey: "container:books", classifiedRevision: "rev-2" }),
+        incident: expect.objectContaining({ source: "house-health", incidentKey: "container:books", classifiedRevision: "rev-2" }),
       }))
       expect(result).toContain("c-existing")
     })
@@ -456,7 +450,7 @@ describe("continuity tools", () => {
     it("forwards exact Care identity and status during incident refresh", async () => {
       mockUpsertCareForIncident.mockReturnValue({ id: "c-docker", status: "watching" })
       await findTool("care_manage").handler({
-        action: "upsert_incident", id: "c-docker", label: "Docker image disk utilization", why: "Verified from current Unraid notifications.",
+        action: "upsert_incident", id: "c-docker", label: "Docker image disk utilization", why: "Verified from current house notifications.",
         kind: "system", status: "watching", salience: "critical", stewardship: "mine", source: "guard", incidentKey: "docker", classifiedRevision: "b".repeat(64), expectedUpdatedAt: "v1",
       })
       expect(mockUpsertCareForIncident).toHaveBeenCalledWith("/mock/agent-root", expect.objectContaining({ id: "c-docker", status: "watching", salience: "critical", steward: "mine", expectedUpdatedAt: "v1" }))
@@ -485,16 +479,16 @@ describe("continuity tools", () => {
   })
 
   describe("external_event_disposition", () => {
-    // These events are the agent "ouroboros"'s, so it runs the Butler's product here and has his standing policy.
+    // These events are the agent "ouroboros"'s, so it runs the sample product here, with a standing policy.
     beforeEach(async () => {
-      const { product } = await import("../../products/butler")
-      loadProduct(BUTLER_PRODUCT_PATH, () => ({ product: { ...product, agents: [...product.agents, "ouroboros"] } }))
+      const { sampleProduct: product } = await import("../test-helpers/sample-product")
+      loadProduct(SAMPLE_PRODUCT_PATH, () => ({ product: { ...product, agents: [...product.agents, "ouroboros"], standingPolicy: mockStandingPolicy } }))
     })
     const batchMember = (index: number) => ({
       schemaVersion: 1 as const,
-      recordPath: `/events/ouroboros/sanctuary-health/service-${index}.json`,
+      recordPath: `/events/ouroboros/house-health/service-${index}.json`,
       agent: "ouroboros",
-      source: "sanctuary-health",
+      source: "house-health",
       eventId: `service-${index}`,
       generation: index + 1,
       observationRevision: `rev-${index}`,
@@ -570,7 +564,7 @@ describe("continuity tools", () => {
         [null, valid[1]],
         [{}, valid[1]],
         [...valid, valid[0]],
-        [...valid, { ...valid[1], recordPath: "/events/other/sanctuary-health/foreign.json" }],
+        [...valid, { ...valid[1], recordPath: "/events/other/house-health/foreign.json" }],
         [...valid, { ...valid[1], classifiedRevision: "" }],
         Array.from({ length: 33 }, (_, index) => batchDisposition(batchMember(index))),
       ]) {
@@ -659,53 +653,53 @@ describe("continuity tools", () => {
     })
 
     it("delivers an explicit current-policy report once before committing the disposition", async () => {
-      mockReadStewardPolicy.mockReturnValue({ schemaVersion: 1, version: 4, desiredStates: { "service:books": { value: "on", provenance: "stated", version: 4, source: "ari" } }, routineActionGrants: {}, updatedAt: "2026-08-29T00:00:00.000Z" })
-      mockReadExternalEventRecord.mockReturnValue({ agent: "ouroboros", source: "sanctuary-health", eventId: "books", transition: "opened", version: 4, generation: 2, observationRevision: "rev-2", executionState: "running", claimOwner: "lease-2" })
+      mockStandingPolicy.mockReturnValue({ version: 4, keys: ["service:books"] })
+      mockReadExternalEventRecord.mockReturnValue({ agent: "ouroboros", source: "house-health", eventId: "books", transition: "opened", version: 4, generation: 2, observationRevision: "rev-2", executionState: "running", claimOwner: "lease-2" })
       mockCommitExternalEventDisposition.mockReturnValue({ executionState: "handled" })
       const deliverOwnerDecision = vi.fn(async () => ({ status: "sent" as const, effectKey: "external-event:books" }))
       const recordCommittedDisposition = vi.fn()
 
       await findTool("external_event_disposition").handler({
-        recordPath: "/events/ouroboros/sanctuary-health/books.json", expectedGeneration: 2, classifiedRevision: "rev-2", classification: "needs_attention",
+        recordPath: "/events/ouroboros/house-health/books.json", expectedGeneration: 2, classifiedRevision: "rev-2", classification: "needs_attention",
         stewardPolicyKind: "current", stewardPolicyKey: "service:books", stewardPolicyVersion: 4, decision: "report", reason: "Books down, policy current.", owner_message: "Books is down. I’m checking it now.", nextWake: "on_change",
       }, {
         signin: async () => undefined,
-        currentExternalEvent: { schemaVersion: 1, recordPath: "/events/ouroboros/sanctuary-health/books.json", agent: "ouroboros", source: "sanctuary-health", eventId: "books", generation: 2, observationRevision: "rev-2", claimOwner: "lease-2" },
+        currentExternalEvent: { schemaVersion: 1, recordPath: "/events/ouroboros/house-health/books.json", agent: "ouroboros", source: "house-health", eventId: "books", generation: 2, observationRevision: "rev-2", claimOwner: "lease-2" },
         externalEventAuthority: { authorizeDisposition: () => ({ allowed: true, reason: "current" }), recordCommittedDisposition },
         externalEventEffects: { deliverOwnerDecision },
       } as any)
 
-      expect(deliverOwnerDecision).toHaveBeenCalledWith({ source: "sanctuary-health", eventId: "books", generation: 2, text: "Books is down. I’m checking it now.", relatedEvents: [] })
+      expect(deliverOwnerDecision).toHaveBeenCalledWith({ source: "house-health", eventId: "books", generation: 2, text: "Books is down. I’m checking it now.", relatedEvents: [] })
       expect(deliverOwnerDecision.mock.invocationCallOrder[0]).toBeLessThan(mockCommitExternalEventDisposition.mock.invocationCallOrder[0]!)
       expect(mockCommitExternalEventDisposition).toHaveBeenCalledWith(expect.any(String), expect.objectContaining({ disposition: expect.objectContaining({ stewardPolicy: { kind: "current", key: "service:books", version: 4 }, ownerMessage: { status: "sent", effectKey: "external-event:books" } }) }))
-      expect(recordCommittedDisposition).toHaveBeenCalledWith(expect.objectContaining({ recordPath: "/events/ouroboros/sanctuary-health/books.json", generation: 2, claimOwner: "lease-2" }))
+      expect(recordCommittedDisposition).toHaveBeenCalledWith(expect.objectContaining({ recordPath: "/events/ouroboros/house-health/books.json", generation: 2, claimOwner: "lease-2" }))
       expect(mockCommitExternalEventDisposition.mock.invocationCallOrder[0]).toBeLessThan(recordCommittedDisposition.mock.invocationCallOrder[0]!)
     })
 
     it("rejects stale current policy and allows no-policy dispositions for any transition, including unchanged and recovered", async () => {
-      mockReadStewardPolicy.mockReturnValue({ schemaVersion: 1, version: 0, desiredStates: {}, routineActionGrants: {}, updatedAt: null })
-      mockReadExternalEventRecord.mockReturnValue({ agent: "ouroboros", source: "sanctuary-health", eventId: "books", transition: "unchanged", version: 4, generation: 2, observationRevision: "rev-2", executionState: "running", claimOwner: "lease-2" })
-      const context = { signin: async () => undefined, currentExternalEvent: { schemaVersion: 1 as const, recordPath: "/events/ouroboros/sanctuary-health/books.json", agent: "ouroboros", source: "sanctuary-health", eventId: "books", generation: 2, observationRevision: "rev-2", claimOwner: "lease-2" }, externalEventAuthority: { authorizeDisposition: () => ({ allowed: true, reason: "test" }) } }
+      mockStandingPolicy.mockReturnValue({ version: 0, keys: [] })
+      mockReadExternalEventRecord.mockReturnValue({ agent: "ouroboros", source: "house-health", eventId: "books", transition: "unchanged", version: 4, generation: 2, observationRevision: "rev-2", executionState: "running", claimOwner: "lease-2" })
+      const context = { signin: async () => undefined, currentExternalEvent: { schemaVersion: 1 as const, recordPath: "/events/ouroboros/house-health/books.json", agent: "ouroboros", source: "house-health", eventId: "books", generation: 2, observationRevision: "rev-2", claimOwner: "lease-2" }, externalEventAuthority: { authorizeDisposition: () => ({ allowed: true, reason: "test" }) } }
       expect(() => findTool("external_event_disposition").handler({ recordPath: context.currentExternalEvent.recordPath, expectedGeneration: 2, classifiedRevision: "rev-2", classification: "expected", stewardPolicyKind: "current", stewardPolicyKey: "service:books", stewardPolicyVersion: 4, decision: "silent", reason: "Expected.", nextWake: "on_change" }, context)).toThrow(/exact current key\/version/u)
       await expect(findTool("external_event_disposition").handler({ recordPath: context.currentExternalEvent.recordPath, expectedGeneration: 2, classifiedRevision: "rev-2", classification: "expected", stewardPolicyKind: "none", decision: "silent", reason: "No policy yet.", nextWake: "on_change" }, context)).resolves.toContain("handled")
-      mockReadExternalEventRecord.mockReturnValue({ agent: "ouroboros", source: "sanctuary-health", eventId: "books", transition: "recovered", version: 4, generation: 2, observationRevision: "rev-2", executionState: "running", claimOwner: "lease-2" })
+      mockReadExternalEventRecord.mockReturnValue({ agent: "ouroboros", source: "house-health", eventId: "books", transition: "recovered", version: 4, generation: 2, observationRevision: "rev-2", executionState: "running", claimOwner: "lease-2" })
       await expect(findTool("external_event_disposition").handler({ recordPath: context.currentExternalEvent.recordPath, expectedGeneration: 2, classifiedRevision: "rev-2", classification: "resolved", stewardPolicyKind: "none", decision: "silent", reason: "Recovered.", nextWake: "on_change" }, context)).resolves.toContain("handled")
-      mockReadExternalEventRecord.mockReturnValue({ agent: "ouroboros", source: "sanctuary-health", eventId: "books", transition: "opened", version: 4, generation: 2, observationRevision: "rev-2", executionState: "running", claimOwner: "lease-2" })
-      mockReadStewardPolicy.mockReturnValue({ schemaVersion: 1, version: 1, desiredStates: { "service:other": { value: "on", provenance: "stated", version: 1, source: "ari" } }, routineActionGrants: {}, updatedAt: "2026-08-29T00:00:00.000Z" })
+      mockReadExternalEventRecord.mockReturnValue({ agent: "ouroboros", source: "house-health", eventId: "books", transition: "opened", version: 4, generation: 2, observationRevision: "rev-2", executionState: "running", claimOwner: "lease-2" })
+      mockStandingPolicy.mockReturnValue({ version: 1, keys: ["service:other"] })
       await expect(findTool("external_event_disposition").handler({ recordPath: context.currentExternalEvent.recordPath, expectedGeneration: 2, classifiedRevision: "rev-2", classification: "expected", stewardPolicyKind: "none", decision: "silent", reason: "No applicable policy yet.", nextWake: "on_change" }, context)).resolves.toContain("handled")
       // An agent without a product has no standing policy, whatever a policy file says.
       loadProduct(undefined)
-      mockReadStewardPolicy.mockClear()
+      mockStandingPolicy.mockClear()
       expect(() => findTool("external_event_disposition").handler({ recordPath: context.currentExternalEvent.recordPath, expectedGeneration: 2, classifiedRevision: "rev-2", classification: "expected", stewardPolicyKind: "current", stewardPolicyKey: "service:other", stewardPolicyVersion: 1, decision: "silent", reason: "Policy applies.", nextWake: "on_change" }, context)).toThrow("not the exact current key/version")
-      expect(mockReadStewardPolicy).not.toHaveBeenCalled()
+      expect(mockStandingPolicy).not.toHaveBeenCalled()
     })
 
     it("validates Care incident ownership and the exact pending Await time", async () => {
-      mockReadStewardPolicy.mockReturnValue({ schemaVersion: 1, version: 0, desiredStates: {}, routineActionGrants: {}, updatedAt: null })
-      mockReadExternalEventRecord.mockReturnValue({ agent: "ouroboros", source: "sanctuary-health", eventId: "books", recordPath: "/events/ouroboros/sanctuary-health/books.json", transition: "opened", version: 4, generation: 2, observationRevision: "rev-2", executionState: "running", claimOwner: "lease-2" })
-      mockReadCares.mockReturnValue([{ id: "care-books", incidentBindings: [{ source: "sanctuary-health", incidentKey: "books", classifiedRevision: "rev-2" }] }])
-      vi.mocked(fs.readFileSync).mockImplementation((filePath: any) => String(filePath).endsWith("await-top-up.md") ? "---\nstatus: pending\nwake_at: 2026-08-30T17:00:00.000Z\nfiled_from: external-event\nfiled_from_key: /events/ouroboros/sanctuary-health/books.json\n---\n\nWaiting.\n" : "")
-      const context = { signin: async () => undefined, currentExternalEvent: { schemaVersion: 1 as const, recordPath: "/events/ouroboros/sanctuary-health/books.json", agent: "ouroboros", source: "sanctuary-health", eventId: "books", generation: 2, observationRevision: "rev-2", claimOwner: "lease-2" }, externalEventAuthority: { authorizeDisposition: () => ({ allowed: true, reason: "test" }) }, externalEventEffects: { deliverOwnerDecision: vi.fn(async () => undefined) } }
+      mockStandingPolicy.mockReturnValue({ version: 0, keys: [] })
+      mockReadExternalEventRecord.mockReturnValue({ agent: "ouroboros", source: "house-health", eventId: "books", recordPath: "/events/ouroboros/house-health/books.json", transition: "opened", version: 4, generation: 2, observationRevision: "rev-2", executionState: "running", claimOwner: "lease-2" })
+      mockReadCares.mockReturnValue([{ id: "care-books", incidentBindings: [{ source: "house-health", incidentKey: "books", classifiedRevision: "rev-2" }] }])
+      vi.mocked(fs.readFileSync).mockImplementation((filePath: any) => String(filePath).endsWith("await-top-up.md") ? "---\nstatus: pending\nwake_at: 2026-08-30T17:00:00.000Z\nfiled_from: external-event\nfiled_from_key: /events/ouroboros/house-health/books.json\n---\n\nWaiting.\n" : "")
+      const context = { signin: async () => undefined, currentExternalEvent: { schemaVersion: 1 as const, recordPath: "/events/ouroboros/house-health/books.json", agent: "ouroboros", source: "house-health", eventId: "books", generation: 2, observationRevision: "rev-2", claimOwner: "lease-2" }, externalEventAuthority: { authorizeDisposition: () => ({ allowed: true, reason: "test" }) }, externalEventEffects: { deliverOwnerDecision: vi.fn(async () => undefined) } }
       const base = { recordPath: context.currentExternalEvent.recordPath, expectedGeneration: 2, classifiedRevision: "rev-2", classification: "snoozed", stewardPolicyKind: "none", decision: "silent", reason: "Waiting.", nextWake: "at", wakeAt: "2026-08-30T17:00:00.000Z", awaitId: "await-top-up" }
       await expect(findTool("external_event_disposition").handler({ ...base, careId: "care-books" }, context)).resolves.toContain("handled")
       mockReadCares.mockReturnValue([{ id: "care-books", incidentBindings: [{ source: "other", incidentKey: "books", classifiedRevision: "rev-2" }] }])
@@ -714,17 +708,17 @@ describe("continuity tools", () => {
       expect(() => findTool("external_event_disposition").handler({ ...base, wakeAt: "2026-08-30T18:00:00.000Z" }, context)).toThrow(/exact wake time/u)
     })
 
-    it.each([["butler", "sanctuary"], ["sanctuary", "butler"]] as const)("as %s, accepts a timed Await filed under %s before the folder was adopted, and refuses one with no key", async (running, other) => {
+    it.each([["caretaker", "old-caretaker"], ["old-caretaker", "caretaker"]] as const)("as %s, accepts a timed Await filed under %s before the folder was adopted, and refuses one with no key", async (running, other) => {
       vi.mocked(identity.getAgentName).mockReturnValue(running)
       try {
-        mockReadStewardPolicy.mockReturnValue({ schemaVersion: 1, version: 0, desiredStates: {}, routineActionGrants: {}, updatedAt: null })
-        const recordPath = `/events/${running}/sanctuary-health/books.json`
-        mockReadExternalEventRecord.mockReturnValue({ agent: running, source: "sanctuary-health", eventId: "books", recordPath, transition: "opened", version: 4, generation: 2, observationRevision: "rev-2", executionState: "running", claimOwner: "lease-2" })
+        mockStandingPolicy.mockReturnValue({ version: 0, keys: [] })
+        const recordPath = `/events/${running}/house-health/books.json`
+        mockReadExternalEventRecord.mockReturnValue({ agent: running, source: "house-health", eventId: "books", recordPath, transition: "opened", version: 4, generation: 2, observationRevision: "rev-2", executionState: "running", claimOwner: "lease-2" })
         mockReadCares.mockReturnValue([])
         const awaitFile = (key: string) => `---\nstatus: pending\nwake_at: 2026-08-30T17:00:00.000Z\nfiled_from: external-event\n${key}---\n\nWaiting.\n`
         vi.mocked(fs.existsSync).mockReturnValue(false)
-        vi.mocked(fs.readFileSync).mockImplementation((filePath: any) => String(filePath).endsWith("await-renamed.md") ? awaitFile(`filed_from_key: /events/${other}/sanctuary-health/books.json\n`) : String(filePath).endsWith("await-keyless.md") ? awaitFile("") : "")
-        const context = { signin: async () => undefined, currentExternalEvent: { schemaVersion: 1 as const, recordPath, agent: running, source: "sanctuary-health", eventId: "books", generation: 2, observationRevision: "rev-2", claimOwner: "lease-2" }, externalEventAuthority: { authorizeDisposition: () => ({ allowed: true, reason: "test" }) }, externalEventEffects: { deliverOwnerDecision: vi.fn(async () => undefined) } }
+        vi.mocked(fs.readFileSync).mockImplementation((filePath: any) => String(filePath).endsWith("await-renamed.md") ? awaitFile(`filed_from_key: /events/${other}/house-health/books.json\n`) : String(filePath).endsWith("await-keyless.md") ? awaitFile("") : "")
+        const context = { signin: async () => undefined, currentExternalEvent: { schemaVersion: 1 as const, recordPath, agent: running, source: "house-health", eventId: "books", generation: 2, observationRevision: "rev-2", claimOwner: "lease-2" }, externalEventAuthority: { authorizeDisposition: () => ({ allowed: true, reason: "test" }) }, externalEventEffects: { deliverOwnerDecision: vi.fn(async () => undefined) } }
         const base = { recordPath, expectedGeneration: 2, classifiedRevision: "rev-2", classification: "snoozed", stewardPolicyKind: "none", decision: "silent", reason: "Waiting.", nextWake: "at", wakeAt: "2026-08-30T17:00:00.000Z" }
         await expect(findTool("external_event_disposition").handler({ ...base, awaitId: "await-renamed" }, context)).resolves.toContain("handled")
         expect(() => findTool("external_event_disposition").handler({ ...base, awaitId: "await-keyless" }, context)).toThrow(/not owned by this exact external event/u)
@@ -736,7 +730,7 @@ describe("continuity tools", () => {
     it("prevents a second event from binding an Await owned by the first event", async () => {
       const tool = findTool("external_event_disposition")
       const awaitText = "---\nstatus: pending\nwake_at: 2026-08-30T17:00:00.000Z\nfiled_from: external-event\nfiled_for_friend_id: owner\nfiled_from_key: /events/ouroboros/health/event-a.json\n---\n"
-      mockReadStewardPolicy.mockReturnValue({ schemaVersion: 1, version: 2, desiredStates: {}, routineActionGrants: {}, updatedAt: "2026-08-29T00:00:00.000Z" })
+      mockStandingPolicy.mockReturnValue({ version: 2, keys: [] })
       vi.mocked(fs.readFileSync).mockImplementation((filePath: any) => String(filePath).endsWith("shared-wake.md") ? awaitText : "")
       mockCommitExternalEventDisposition.mockReturnValue({ executionState: "handled" })
       const timed = { expectedGeneration: 1, classifiedRevision: "rev-1", classification: "snoozed", stewardPolicyKind: "none", decision: "silent", reason: "Wait.", nextWake: "at", wakeAt: "2026-08-30T17:00:00.000Z", awaitId: "shared-wake" }
@@ -759,7 +753,7 @@ describe("continuity tools", () => {
     })
     it("disposes an independently fenced member of a coalesced event turn", async () => {
       const tool = findTool("external_event_disposition")
-      const related = { schemaVersion: 1 as const, recordPath: "/events/ouroboros/sanctuary-health/sonarr.json", agent: "ouroboros", source: "sanctuary-health", eventId: "sonarr", generation: 3, observationRevision: "rev-sonarr", claimOwner: "lease-sonarr" }
+      const related = { schemaVersion: 1 as const, recordPath: "/events/ouroboros/house-health/sonarr.json", agent: "ouroboros", source: "house-health", eventId: "sonarr", generation: 3, observationRevision: "rev-sonarr", claimOwner: "lease-sonarr" }
       mockReadExternalEventRecord.mockReturnValue({ agent: "ouroboros", eventId: "sonarr", version: 8, generation: 3, observationRevision: "rev-sonarr", executionState: "running", claimOwner: "lease-sonarr" })
       mockCommitExternalEventDisposition.mockReturnValue({ executionState: "handled" })
       const authorizeDisposition = vi.fn(() => ({ allowed: true, reason: "approved" }))
@@ -769,18 +763,18 @@ describe("continuity tools", () => {
         stewardPolicyKey: "service:sonarr", stewardPolicyVersion: 2, decision: "silent", reason: "Expected off.", nextWake: "on_change",
       }, {
         signin: async () => undefined,
-        currentExternalEvent: { schemaVersion: 1, recordPath: "/events/ouroboros/sanctuary-health/books.json", agent: "ouroboros", source: "sanctuary-health", eventId: "books", generation: 2, observationRevision: "rev-books", claimOwner: "lease-books", relatedEvents: [related] },
+        currentExternalEvent: { schemaVersion: 1, recordPath: "/events/ouroboros/house-health/books.json", agent: "ouroboros", source: "house-health", eventId: "books", generation: 2, observationRevision: "rev-books", claimOwner: "lease-books", relatedEvents: [related] },
         externalEventAuthority: { authorizeDisposition },
       } as any)
       expect(authorizeDisposition).toHaveBeenCalledWith(expect.objectContaining({ event: related, stewardPolicy: { kind: "current", key: "service:sonarr", version: 2 } }))
       expect(mockCommitExternalEventDisposition).toHaveBeenCalledWith(related.recordPath, expect.objectContaining({ owner: "lease-sonarr", expectedGeneration: 3 }))
     })
-    it("claims and commits the current event generation with the Butler's typed reason", async () => {
+    it("claims and commits the current event generation with the agent's typed reason", async () => {
       mockReadExternalEventRecord.mockReturnValue({ agent: "ouroboros", eventId: "books", version: 4, generation: 2, observationRevision: "rev-2", executionState: "running", claimOwner: "lease-2" })
       mockCommitExternalEventDisposition.mockReturnValue({ executionState: "handled", disposition: { reason: "Expected while the library is sleeping." } })
       const tool = findTool("external_event_disposition")
       const result = await tool.handler({
-        recordPath: "/events/ouroboros/sanctuary-health/books.json",
+        recordPath: "/events/ouroboros/house-health/books.json",
         expectedGeneration: "2",
         classifiedRevision: "rev-2",
         classification: "expected",
@@ -792,11 +786,11 @@ describe("continuity tools", () => {
         nextWake: "on_change",
       }, {
         signin: async () => undefined,
-        currentExternalEvent: { schemaVersion: 1, recordPath: "/events/ouroboros/sanctuary-health/books.json", agent: "ouroboros", source: "sanctuary-health", eventId: "books", generation: 2, observationRevision: "rev-2", claimOwner: "lease-2" },
+        currentExternalEvent: { schemaVersion: 1, recordPath: "/events/ouroboros/house-health/books.json", agent: "ouroboros", source: "house-health", eventId: "books", generation: 2, observationRevision: "rev-2", claimOwner: "lease-2" },
         externalEventAuthority: { authorizeDisposition: () => ({ allowed: true, reason: "test" }) },
       })
 
-      expect(mockCommitExternalEventDisposition).toHaveBeenCalledWith("/events/ouroboros/sanctuary-health/books.json", expect.objectContaining({
+      expect(mockCommitExternalEventDisposition).toHaveBeenCalledWith("/events/ouroboros/house-health/books.json", expect.objectContaining({
         owner: "lease-2",
         expectedGeneration: 2,
         disposition: expect.objectContaining({ classifiedRevision: "rev-2", reason: "Expected while the library is sleeping.", nextWake: { kind: "on_change" } }),
@@ -822,7 +816,7 @@ describe("continuity tools", () => {
 
       const tool = findTool("external_event_disposition")
       await tool.handler({
-        recordPath: "/events/ouroboros/sanctuary-health/books.json",
+        recordPath: "/events/ouroboros/house-health/books.json",
         expectedGeneration: "3",
         classifiedRevision: "rev-3",
         classification: "expected",
@@ -834,13 +828,13 @@ describe("continuity tools", () => {
         nextWake: "on_change",
       }, {
         signin: async () => undefined,
-        currentExternalEvent: { schemaVersion: 1, recordPath: "/events/ouroboros/sanctuary-health/books.json", agent: "ouroboros", source: "sanctuary-health", eventId: "books", generation: 3, observationRevision: "rev-3", claimOwner: "agent-disposition:ouroboros:3" },
+        currentExternalEvent: { schemaVersion: 1, recordPath: "/events/ouroboros/house-health/books.json", agent: "ouroboros", source: "house-health", eventId: "books", generation: 3, observationRevision: "rev-3", claimOwner: "agent-disposition:ouroboros:3" },
         externalEventAuthority: { authorizeDisposition: () => ({ allowed: true, reason: "test" }) },
       })
 
       expect(mockClaimExternalEvent).not.toHaveBeenCalled()
       expect(mockCommitExternalEventDisposition).toHaveBeenCalledWith(
-        "/events/ouroboros/sanctuary-health/books.json",
+        "/events/ouroboros/house-health/books.json",
         expect.objectContaining({
           owner: "agent-disposition:ouroboros:3",
           expectedGeneration: 3,
@@ -852,14 +846,14 @@ describe("continuity tools", () => {
 
     it("refuses a lease whose receipt belongs to another agent", async () => {
       const tool = findTool("external_event_disposition")
-      const recordPath = "/events/ouroboros/sanctuary-health/books.json"
+      const recordPath = "/events/ouroboros/house-health/books.json"
       // The receipt itself is this agent's, but the turn lease that claims it was minted for a
       // different agent. The receipt-owner check alone would pass, so this is the lease-ownership
       // guard: the lease may only dispose receipts for the agent it was issued to.
       mockReadExternalEventRecord.mockReturnValue({
         agent: "ouroboros",
         eventId: "books",
-        source: "sanctuary-health",
+        source: "house-health",
         version: 3,
         generation: 2,
         observationRevision: "rev-2",
@@ -880,7 +874,7 @@ describe("continuity tools", () => {
         nextWake: "on_change",
       }, {
         signin: async () => undefined,
-        currentExternalEvent: { schemaVersion: 1, recordPath, agent: "someone-else", source: "sanctuary-health", eventId: "books", generation: 2, observationRevision: "rev-2", claimOwner: "lease-2" },
+        currentExternalEvent: { schemaVersion: 1, recordPath, agent: "someone-else", source: "house-health", eventId: "books", generation: 2, observationRevision: "rev-2", claimOwner: "lease-2" },
         externalEventAuthority: { authorizeDisposition: () => ({ allowed: true, reason: "test" }) },
       } as any)).toThrow(/does not belong to the current agent/u)
       expect(mockCommitExternalEventDisposition).not.toHaveBeenCalled()
@@ -888,13 +882,13 @@ describe("continuity tools", () => {
 
     it("refuses to dispose a receipt the daemon already dead-lettered", async () => {
       const tool = findTool("external_event_disposition")
-      const recordPath = "/events/ouroboros/sanctuary-health/books.json"
+      const recordPath = "/events/ouroboros/house-health/books.json"
       // A dead-lettered receipt is the daemon's final word on this generation. Disposing it would
       // claim that an agent successfully classified work the daemon has already given up on.
       mockReadExternalEventRecord.mockReturnValue({
         agent: "ouroboros",
         eventId: "books",
-        source: "sanctuary-health",
+        source: "house-health",
         version: 9,
         generation: 2,
         observationRevision: "rev-2",
@@ -915,7 +909,7 @@ describe("continuity tools", () => {
         nextWake: "on_change",
       }, {
         signin: async () => undefined,
-        currentExternalEvent: { schemaVersion: 1, recordPath, agent: "ouroboros", source: "sanctuary-health", eventId: "books", generation: 2, observationRevision: "rev-2", claimOwner: "lease-2" },
+        currentExternalEvent: { schemaVersion: 1, recordPath, agent: "ouroboros", source: "house-health", eventId: "books", generation: 2, observationRevision: "rev-2", claimOwner: "lease-2" },
         externalEventAuthority: { authorizeDisposition: () => ({ allowed: true, reason: "test" }) },
       } as any)).toThrow(/dead-lettered and cannot be dispositioned/u)
       expect(mockCommitExternalEventDisposition).not.toHaveBeenCalled()
@@ -925,7 +919,7 @@ describe("continuity tools", () => {
       mockReadExternalEventRecord.mockReturnValue({
         agent: "ouroboros",
         eventId: "books",
-        source: "sanctuary-health",
+        source: "house-health",
         version: 1747,
         generation: 21,
         // The receipt's own revision drifts as newer observations land on it; the lease revision is stable.
@@ -938,7 +932,7 @@ describe("continuity tools", () => {
 
       const tool = findTool("external_event_disposition")
       await expect(tool.handler({
-        recordPath: "/events/ouroboros/sanctuary-health/books.json",
+        recordPath: "/events/ouroboros/house-health/books.json",
         expectedGeneration: 21,
         classifiedRevision: "rev-21",
         classification: "resolved",
@@ -948,13 +942,13 @@ describe("continuity tools", () => {
         nextWake: "on_change",
       }, {
         signin: async () => undefined,
-        currentExternalEvent: { schemaVersion: 1, recordPath: "/events/ouroboros/sanctuary-health/books.json", agent: "ouroboros", source: "sanctuary-health", eventId: "books", generation: 21, observationRevision: "rev-21", claimOwner: "lease-21" },
+        currentExternalEvent: { schemaVersion: 1, recordPath: "/events/ouroboros/house-health/books.json", agent: "ouroboros", source: "house-health", eventId: "books", generation: 21, observationRevision: "rev-21", claimOwner: "lease-21" },
         externalEventAuthority: { authorizeDisposition: () => ({ allowed: true, reason: "test" }) },
       } as any)).resolves.toContain("handled")
 
       // No expectedVersion: the lease heartbeat advances the receipt version underneath the turn.
       expect(mockCommitExternalEventDisposition).toHaveBeenCalledWith(
-        "/events/ouroboros/sanctuary-health/books.json",
+        "/events/ouroboros/house-health/books.json",
         expect.objectContaining({ expectedGeneration: 21, owner: "lease-21" }),
       )
       expect(mockCommitExternalEventDisposition.mock.calls[0]![1]).not.toHaveProperty("expectedVersion")
@@ -964,11 +958,11 @@ describe("continuity tools", () => {
       const tool = findTool("external_event_disposition")
       const context = {
         signin: async () => undefined,
-        currentExternalEvent: { schemaVersion: 1 as const, recordPath: "/events/ouroboros/sanctuary-health/books.json", agent: "ouroboros", source: "sanctuary-health", eventId: "books", generation: 21, observationRevision: "rev-21", claimOwner: "lease-21" },
+        currentExternalEvent: { schemaVersion: 1 as const, recordPath: "/events/ouroboros/house-health/books.json", agent: "ouroboros", source: "house-health", eventId: "books", generation: 21, observationRevision: "rev-21", claimOwner: "lease-21" },
         externalEventAuthority: { authorizeDisposition: () => ({ allowed: true, reason: "test" }) },
       }
       const base = {
-        recordPath: "/events/ouroboros/sanctuary-health/books.json",
+        recordPath: "/events/ouroboros/house-health/books.json",
         expectedGeneration: 21,
         classifiedRevision: "rev-21",
         classification: "resolved",
@@ -979,17 +973,17 @@ describe("continuity tools", () => {
       }
 
       // The generation moved on: the receipt is now a different generation than the one classified.
-      mockReadExternalEventRecord.mockReturnValue({ agent: "ouroboros", eventId: "books", source: "sanctuary-health", version: 1481, generation: 22, observationRevision: "rev-21", executionState: "retry_wait", claimOwner: null, disposition: null })
+      mockReadExternalEventRecord.mockReturnValue({ agent: "ouroboros", eventId: "books", source: "house-health", version: 1481, generation: 22, observationRevision: "rev-21", executionState: "retry_wait", claimOwner: null, disposition: null })
       expect(() => tool.handler(base, context as any)).toThrow(/generation/u)
 
       // The revision classified is not the one the turn lease was handed.
-      mockReadExternalEventRecord.mockReturnValue({ agent: "ouroboros", eventId: "books", source: "sanctuary-health", version: 1481, generation: 21, observationRevision: "rev-21", executionState: "retry_wait", claimOwner: null, disposition: null })
+      mockReadExternalEventRecord.mockReturnValue({ agent: "ouroboros", eventId: "books", source: "house-health", version: 1481, generation: 21, observationRevision: "rev-21", executionState: "retry_wait", claimOwner: null, disposition: null })
       expect(() => tool.handler({ ...base, classifiedRevision: "rev-other" }, context as any)).toThrow(/revision/u)
 
-      mockReadExternalEventRecord.mockReturnValue({ agent: "ouroboros", eventId: "sonarr", source: "sanctuary-health", version: 1481, generation: 21, observationRevision: "rev-21", executionState: "retry_wait", claimOwner: null, disposition: null })
+      mockReadExternalEventRecord.mockReturnValue({ agent: "ouroboros", eventId: "sonarr", source: "house-health", version: 1481, generation: 21, observationRevision: "rev-21", executionState: "retry_wait", claimOwner: null, disposition: null })
       expect(() => tool.handler(base, context as any)).toThrow(/event/u)
 
-      mockReadExternalEventRecord.mockReturnValue({ agent: "other-agent", eventId: "books", source: "sanctuary-health", version: 1481, generation: 21, observationRevision: "rev-21", executionState: "retry_wait", claimOwner: null, disposition: null })
+      mockReadExternalEventRecord.mockReturnValue({ agent: "other-agent", eventId: "books", source: "house-health", version: 1481, generation: 21, observationRevision: "rev-21", executionState: "retry_wait", claimOwner: null, disposition: null })
       expect(() => tool.handler(base, context as any)).toThrow(/current agent/u)
 
       expect(mockCommitExternalEventDisposition).not.toHaveBeenCalled()
@@ -999,7 +993,7 @@ describe("continuity tools", () => {
       mockReadExternalEventRecord.mockReturnValue({
         agent: "ouroboros",
         eventId: "books",
-        source: "sanctuary-health",
+        source: "house-health",
         version: 1482,
         generation: 21,
         observationRevision: "rev-21",
@@ -1010,7 +1004,7 @@ describe("continuity tools", () => {
 
       const tool = findTool("external_event_disposition")
       expect(() => tool.handler({
-        recordPath: "/events/ouroboros/sanctuary-health/books.json",
+        recordPath: "/events/ouroboros/house-health/books.json",
         expectedGeneration: 21,
         classifiedRevision: "rev-21",
         classification: "resolved",
@@ -1020,7 +1014,7 @@ describe("continuity tools", () => {
         nextWake: "on_change",
       }, {
         signin: async () => undefined,
-        currentExternalEvent: { schemaVersion: 1, recordPath: "/events/ouroboros/sanctuary-health/books.json", agent: "ouroboros", source: "sanctuary-health", eventId: "books", generation: 21, observationRevision: "rev-21", claimOwner: "lease-21" },
+        currentExternalEvent: { schemaVersion: 1, recordPath: "/events/ouroboros/house-health/books.json", agent: "ouroboros", source: "house-health", eventId: "books", generation: 21, observationRevision: "rev-21", claimOwner: "lease-21" },
         externalEventAuthority: { authorizeDisposition: () => ({ allowed: true, reason: "test" }) },
       } as any)).toThrow(/already dispositioned/u)
 
@@ -1037,14 +1031,14 @@ describe("continuity tools", () => {
       const tool = findTool("external_event_disposition")
       expect(() => tool.handler({})).toThrow(/current agent/u)
       mockReadExternalEventRecord.mockReturnValue({ agent: "other" })
-      expect(() => tool.handler({ recordPath: "/events/ouroboros/sanctuary-health/books.json" })).toThrow(/current agent/u)
+      expect(() => tool.handler({ recordPath: "/events/ouroboros/house-health/books.json" })).toThrow(/current agent/u)
     })
 
     it("fails closed without the exact turn lease", async () => {
       mockReadExternalEventRecord.mockReturnValue({ agent: "ouroboros", eventId: "books", version: 4, generation: 2, observationRevision: "rev-2", executionState: "running", claimOwner: "lease-2" })
       const tool = findTool("external_event_disposition")
       expect(() => tool.handler({
-        recordPath: "/events/ouroboros/sanctuary-health/books.json",
+        recordPath: "/events/ouroboros/house-health/books.json",
         expectedGeneration: 2,
         classifiedRevision: "rev-2",
       }, { signin: async () => undefined })).toThrow(/exact turn lease/u)
@@ -1054,9 +1048,9 @@ describe("continuity tools", () => {
     it("fails closed when the disposition omits its classified revision", () => {
       mockReadExternalEventRecord.mockReturnValue({ agent: "ouroboros", eventId: "books", version: 4, generation: 2, observationRevision: "rev-2", executionState: "running", claimOwner: "lease-2" })
       const tool = findTool("external_event_disposition")
-      expect(() => tool.handler({ recordPath: "/events/ouroboros/sanctuary-health/books.json", expectedGeneration: 2 }, {
+      expect(() => tool.handler({ recordPath: "/events/ouroboros/house-health/books.json", expectedGeneration: 2 }, {
         signin: async () => undefined,
-        currentExternalEvent: { schemaVersion: 1, recordPath: "/events/ouroboros/sanctuary-health/books.json", agent: "ouroboros", source: "sanctuary-health", eventId: "books", generation: 2, observationRevision: "rev-2", claimOwner: "lease-2" },
+        currentExternalEvent: { schemaVersion: 1, recordPath: "/events/ouroboros/house-health/books.json", agent: "ouroboros", source: "house-health", eventId: "books", generation: 2, observationRevision: "rev-2", claimOwner: "lease-2" },
       })).toThrow(/exact turn lease/u)
     })
 
@@ -1064,7 +1058,7 @@ describe("continuity tools", () => {
       mockReadExternalEventRecord.mockReturnValue({ agent: "ouroboros", eventId: "books", version: 4, generation: 2, observationRevision: "rev-2", executionState: "running", claimOwner: "lease-2" })
       const tool = findTool("external_event_disposition")
       expect(() => tool.handler({
-        recordPath: "/events/ouroboros/sanctuary-health/books.json",
+        recordPath: "/events/ouroboros/house-health/books.json",
         expectedGeneration: 2,
         classifiedRevision: "rev-2",
         classification: "expected",
@@ -1076,7 +1070,7 @@ describe("continuity tools", () => {
         nextWake: "on_change",
       }, {
         signin: async () => undefined,
-        currentExternalEvent: { schemaVersion: 1, recordPath: "/events/ouroboros/sanctuary-health/books.json", agent: "ouroboros", source: "sanctuary-health", eventId: "books", generation: 2, observationRevision: "rev-2", claimOwner: "lease-2" },
+        currentExternalEvent: { schemaVersion: 1, recordPath: "/events/ouroboros/house-health/books.json", agent: "ouroboros", source: "house-health", eventId: "books", generation: 2, observationRevision: "rev-2", claimOwner: "lease-2" },
       })).toThrow(/authority unavailable/u)
       expect(mockCommitExternalEventDisposition).not.toHaveBeenCalled()
     })
@@ -1086,7 +1080,7 @@ describe("continuity tools", () => {
       const authorizeDisposition = vi.fn()
       const tool = findTool("external_event_disposition")
       expect(() => tool.handler({
-        recordPath: "/events/ouroboros/sanctuary-health/books.json",
+        recordPath: "/events/ouroboros/house-health/books.json",
         expectedGeneration: 2,
         classifiedRevision: "rev-2",
         classification: "expected",
@@ -1098,7 +1092,7 @@ describe("continuity tools", () => {
         nextWake: "on_change",
       }, {
         signin: async () => undefined,
-        currentExternalEvent: { schemaVersion: 1, recordPath: "/events/ouroboros/sanctuary-health/books.json", agent: "ouroboros", source: "sanctuary-health", eventId: "books", generation: 2, observationRevision: "rev-2", claimOwner: "lease-2" },
+        currentExternalEvent: { schemaVersion: 1, recordPath: "/events/ouroboros/house-health/books.json", agent: "ouroboros", source: "house-health", eventId: "books", generation: 2, observationRevision: "rev-2", claimOwner: "lease-2" },
         externalEventAuthority: { authorizeDisposition },
       })).toThrow(/disposition is invalid/u)
       expect(authorizeDisposition).not.toHaveBeenCalled()
@@ -1116,7 +1110,7 @@ describe("continuity tools", () => {
       mockReadExternalEventRecord.mockReturnValue({ agent: "ouroboros", eventId: "books", version: 4, generation: 2, observationRevision: "rev-2", executionState: "running", claimOwner: "lease-2" })
       const tool = findTool("external_event_disposition")
       expect(() => tool.handler({
-        recordPath: "/events/ouroboros/sanctuary-health/books.json",
+        recordPath: "/events/ouroboros/house-health/books.json",
         expectedGeneration: 2,
         classifiedRevision: "rev-2",
         classification: "expected",
@@ -1129,22 +1123,22 @@ describe("continuity tools", () => {
         ...override,
       }, {
         signin: async () => undefined,
-        currentExternalEvent: { schemaVersion: 1, recordPath: "/events/ouroboros/sanctuary-health/books.json", agent: "ouroboros", source: "sanctuary-health", eventId: "books", generation: 2, observationRevision: "rev-2", claimOwner: "lease-2" },
+        currentExternalEvent: { schemaVersion: 1, recordPath: "/events/ouroboros/house-health/books.json", agent: "ouroboros", source: "house-health", eventId: "books", generation: 2, observationRevision: "rev-2", claimOwner: "lease-2" },
         externalEventAuthority: { authorizeDisposition: () => ({ allowed: true, reason: "test" }) },
       })).toThrow(/disposition is invalid/u)
     })
 
     it("passes an await-backed time disposition and optional Care references to authority", async () => {
-      mockReadExternalEventRecord.mockReturnValue({ agent: "ouroboros", source: "sanctuary-health", eventId: "books", recordPath: "/events/ouroboros/sanctuary-health/books.json", version: 4, generation: 2, observationRevision: "rev-2", executionState: "running", claimOwner: "lease-2" })
+      mockReadExternalEventRecord.mockReturnValue({ agent: "ouroboros", source: "house-health", eventId: "books", recordPath: "/events/ouroboros/house-health/books.json", version: 4, generation: 2, observationRevision: "rev-2", executionState: "running", claimOwner: "lease-2" })
       mockCommitExternalEventDisposition.mockReturnValue({ executionState: "handled" })
-      mockReadCares.mockReturnValue([{ id: "care-downloads", incidentBindings: [{ source: "sanctuary-health", incidentKey: "books", classifiedRevision: "rev-2" }] }])
-      mockReadStewardPolicy.mockReturnValue({ schemaVersion: 1, version: 2, desiredStates: { "service:books": { value: "on", provenance: "stated", version: 2, source: "ari" } }, routineActionGrants: {}, updatedAt: "2026-08-29T00:00:00.000Z" })
-      vi.mocked(fs.readFileSync).mockImplementation((filePath: any) => String(filePath).endsWith("await-top-up.md") ? "---\nstatus: pending\nwake_at: 2026-08-30T17:00:00.000Z\nfiled_from: external-event\nfiled_from_key: /events/ouroboros/sanctuary-health/books.json\n---\n\nWaiting.\n" : "")
+      mockReadCares.mockReturnValue([{ id: "care-downloads", incidentBindings: [{ source: "house-health", incidentKey: "books", classifiedRevision: "rev-2" }] }])
+      mockStandingPolicy.mockReturnValue({ version: 2, keys: ["service:books"] })
+      vi.mocked(fs.readFileSync).mockImplementation((filePath: any) => String(filePath).endsWith("await-top-up.md") ? "---\nstatus: pending\nwake_at: 2026-08-30T17:00:00.000Z\nfiled_from: external-event\nfiled_from_key: /events/ouroboros/house-health/books.json\n---\n\nWaiting.\n" : "")
       const authorizeDisposition = vi.fn(() => ({ allowed: true, reason: "approved" }))
       const deliverOwnerDecision = vi.fn(async () => ({ status: "sent" as const, effectKey: "external-event:books" }))
       const tool = findTool("external_event_disposition")
       await tool.handler({
-        recordPath: "/events/ouroboros/sanctuary-health/books.json",
+        recordPath: "/events/ouroboros/house-health/books.json",
         expectedGeneration: 2,
         classifiedRevision: "rev-2",
         classification: "snoozed",
@@ -1160,7 +1154,7 @@ describe("continuity tools", () => {
         careId: "care-downloads",
       }, {
         signin: async () => undefined,
-        currentExternalEvent: { schemaVersion: 1, recordPath: "/events/ouroboros/sanctuary-health/books.json", agent: "ouroboros", source: "sanctuary-health", eventId: "books", generation: 2, observationRevision: "rev-2", claimOwner: "lease-2" },
+        currentExternalEvent: { schemaVersion: 1, recordPath: "/events/ouroboros/house-health/books.json", agent: "ouroboros", source: "house-health", eventId: "books", generation: 2, observationRevision: "rev-2", claimOwner: "lease-2" },
         externalEventAuthority: { authorizeDisposition }, externalEventEffects: { deliverOwnerDecision },
       })
       expect(authorizeDisposition).toHaveBeenCalledWith(expect.objectContaining({ wakeAt: "2026-08-30T17:00:00.000Z", awaitId: "await-top-up", careId: "care-downloads", stewardPolicy: { kind: "current", key: "service:books", version: 2 } }))
@@ -1173,7 +1167,7 @@ describe("continuity tools", () => {
       const tool = findTool("external_event_disposition")
       const context = {
         signin: async () => undefined,
-        currentExternalEvent: { schemaVersion: 1 as const, recordPath: "/events/ouroboros/sanctuary-health/books.json", agent: "ouroboros", source: "sanctuary-health", eventId: "books", generation: 2, observationRevision: "rev-2", claimOwner: "lease-2" },
+        currentExternalEvent: { schemaVersion: 1 as const, recordPath: "/events/ouroboros/house-health/books.json", agent: "ouroboros", source: "house-health", eventId: "books", generation: 2, observationRevision: "rev-2", claimOwner: "lease-2" },
         externalEventAuthority: { authorizeDisposition: vi.fn(() => ({ allowed: false, reason: "missing await" })) },
       }
       expect(() => tool.handler({ recordPath: context.currentExternalEvent.recordPath, expectedGeneration: 2, classifiedRevision: "rev-2", classification: "expected", stewardPolicyKind: "current", stewardPolicyKey: "test", stewardPolicyVersion: 2, decision: "silent", nextWake: "on_change" }, context)).toThrow(/invalid/u)
@@ -1183,19 +1177,19 @@ describe("continuity tools", () => {
 
     it("covers exact policy, adoption, Await safety, and owner-delivery rejection boundaries", async () => {
       const tool = findTool("external_event_disposition")
-      const currentExternalEvent = { schemaVersion: 1 as const, recordPath: "/events/ouroboros/sanctuary-health/books.json", agent: "ouroboros", source: "sanctuary-health", eventId: "books", generation: 2, observationRevision: "rev-2", claimOwner: "lease-2" }
+      const currentExternalEvent = { schemaVersion: 1 as const, recordPath: "/events/ouroboros/house-health/books.json", agent: "ouroboros", source: "house-health", eventId: "books", generation: 2, observationRevision: "rev-2", claimOwner: "lease-2" }
       const authority = { authorizeDisposition: vi.fn(() => ({ allowed: true, reason: "ok" })) }
       const base = { recordPath: currentExternalEvent.recordPath, expectedGeneration: 2, classifiedRevision: "rev-2", classification: "expected", stewardPolicyKind: "current", stewardPolicyKey: "service:books", stewardPolicyVersion: 2, decision: "silent", reason: "Expected.", nextWake: "on_change" }
-      mockReadExternalEventRecord.mockReturnValue({ agent: "ouroboros", source: "sanctuary-health", eventId: "books", recordPath: currentExternalEvent.recordPath, transition: "opened", version: 4, generation: 2, observationRevision: "rev-2", executionState: "running", claimOwner: "lease-2" })
+      mockReadExternalEventRecord.mockReturnValue({ agent: "ouroboros", source: "house-health", eventId: "books", recordPath: currentExternalEvent.recordPath, transition: "opened", version: 4, generation: 2, observationRevision: "rev-2", executionState: "running", claimOwner: "lease-2" })
       expect(() => tool.handler({ ...base, stewardPolicyKey: "" }, { signin: async () => undefined, currentExternalEvent, externalEventAuthority: authority })).toThrow("invalid")
       expect(() => tool.handler({ ...base, stewardPolicyKey: undefined }, { signin: async () => undefined, currentExternalEvent, externalEventAuthority: authority })).toThrow("invalid")
       expect(() => tool.handler({ ...base, classification: "adopted" }, { signin: async () => undefined, currentExternalEvent, externalEventAuthority: authority })).toThrow("requires a Care")
       expect(() => tool.handler({ ...base, classification: "adopted", careId: 42 }, { signin: async () => undefined, currentExternalEvent, externalEventAuthority: authority })).toThrow("requires a Care")
-      mockReadCares.mockReturnValue([{ id: "adopted-care", incidentBindings: [{ source: "sanctuary-health", incidentKey: "books", classifiedRevision: "rev-2" }] }])
+      mockReadCares.mockReturnValue([{ id: "adopted-care", incidentBindings: [{ source: "house-health", incidentKey: "books", classifiedRevision: "rev-2" }] }])
       expect(() => tool.handler({ ...base, classification: "adopted", careId: "adopted-care" }, { signin: async () => undefined, currentExternalEvent, externalEventAuthority: authority })).not.toThrow()
       expect(() => tool.handler({ ...base, careId: "" }, { signin: async () => undefined, currentExternalEvent, externalEventAuthority: authority })).not.toThrow()
-      mockReadStewardPolicy.mockReturnValue({ schemaVersion: 1, version: 2, desiredStates: {}, routineActionGrants: { "service:books": { action: "restart", targets: ["books"], exclusions: [], maxCount: 1, windowMs: 1, verificationRequired: true, provenance: "stated", version: 2, issuer: "ari", authorizedAt: "2026-08-29T00:00:00.000Z", authorizingSessionEvent: "evt-owner" } }, updatedAt: "2026-08-29T00:00:00.000Z" })
-      vi.mocked(fs.readFileSync).mockImplementation((filePath: any) => String(filePath).endsWith("resolved.md") ? "---\nstatus: resolved\nwake_at: 2026-08-30T17:00:00.000Z\nfiled_from: external-event\nfiled_from_key: /events/ouroboros/sanctuary-health/books.json\n---\n\nDone.\n" : "")
+      mockStandingPolicy.mockReturnValue({ version: 2, keys: ["service:books"] })
+      vi.mocked(fs.readFileSync).mockImplementation((filePath: any) => String(filePath).endsWith("resolved.md") ? "---\nstatus: resolved\nwake_at: 2026-08-30T17:00:00.000Z\nfiled_from: external-event\nfiled_from_key: /events/ouroboros/house-health/books.json\n---\n\nDone.\n" : "")
       expect(() => tool.handler(base, { signin: async () => undefined, currentExternalEvent, externalEventAuthority: authority })).not.toThrow()
       expect(() => tool.handler({ ...base, nextWake: "at", wakeAt: "2026-08-30T17:00:00.000Z", awaitId: "resolved" }, { signin: async () => undefined, currentExternalEvent, externalEventAuthority: authority })).toThrow("does not match the exact wake time")
       vi.mocked(fs.lstatSync).mockReturnValueOnce({ isFile: () => false, isSymbolicLink: () => true } as any)
@@ -1212,7 +1206,7 @@ describe("continuity tools", () => {
       const authorizeDisposition = vi.fn(() => ({ allowed: true, reason: "approved by Unit 2" }))
       const tool = findTool("external_event_disposition")
       await tool.handler({
-        recordPath: "/events/ouroboros/sanctuary-health/books.json",
+        recordPath: "/events/ouroboros/house-health/books.json",
         expectedGeneration: 2,
         classifiedRevision: "rev-2",
         classification: "needs_attention",
@@ -1226,7 +1220,7 @@ describe("continuity tools", () => {
         verificationRefs: ["check:books:healthy"],
       }, {
         signin: async () => undefined,
-        currentExternalEvent: { schemaVersion: 1, recordPath: "/events/ouroboros/sanctuary-health/books.json", agent: "ouroboros", source: "sanctuary-health", eventId: "books", generation: 2, observationRevision: "rev-2", claimOwner: "lease-2" },
+        currentExternalEvent: { schemaVersion: 1, recordPath: "/events/ouroboros/house-health/books.json", agent: "ouroboros", source: "house-health", eventId: "books", generation: 2, observationRevision: "rev-2", claimOwner: "lease-2" },
         externalEventAuthority: { authorizeDisposition },
       })
       expect(authorizeDisposition).toHaveBeenCalledWith(expect.objectContaining({

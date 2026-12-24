@@ -3,16 +3,15 @@ import { spawn } from "node:child_process"
 import * as fs from "node:fs"
 import * as os from "node:os"
 import * as path from "node:path"
-import { pathToFileURL } from "node:url"
 
 import { afterEach, describe, expect, it, vi } from "vitest"
 
 import { bindPrivilegedFailsafeArtifact, claimExternalEvent, commitExternalEventDisposition, listExternalEventStatus, prepareProductExternalEvents, readExternalEventRecord, recordExternalEvent, scanPrivilegedEventSpool as scanSpool } from "../../../heart/external-events/router"
 import { loadProduct } from "../../../heart/product/active"
-import { BUTLER_PRODUCT_PATH, useButlerProduct } from "../../test-helpers/butler-product"
+import { SAMPLE_PRODUCT_PATH, useSampleProduct } from "../../test-helpers/sample-product"
 
-/** Scans as a daemon that runs the Butler under its first name, unless the test says otherwise. */
-const scanPrivilegedEventSpool = (options: Parameters<typeof scanSpool>[0]) => scanSpool({ agent: "sanctuary", ...options })
+/** Scans as a daemon that runs the sample product's agent, unless the test says otherwise. */
+const scanPrivilegedEventSpool = (options: Parameters<typeof scanSpool>[0]) => scanSpool({ agent: "caretaker", ...options })
 
 const spoolMock = vi.hoisted(() => ({ root: "", readOnly: false, mountInfo: null as string | null, mountReadError: false, replaceLockOwner: false, failReplayLockMkdir: false, changeOpenedFile: false, preserveReplayLock: false, oversizedFdRead: false, skipDurabilityFsync: false, vanishLockOnStat: false, raceInitRename: false }))
 vi.mock("node:fs", async (importOriginal) => {
@@ -47,7 +46,7 @@ vi.mock("node:fs", async (importOriginal) => {
       return actual.statSync(target, options as never)
     },
     renameSync(oldPath: fs.PathLike, newPath: fs.PathLike) {
-      if (spoolMock.raceInitRename && String(oldPath).includes(".init-") && String(newPath).endsWith("/sanctuary-usenet")) {
+      if (spoolMock.raceInitRename && String(oldPath).includes(".init-") && String(newPath).endsWith("/house-watch")) {
         spoolMock.raceInitRename = false
         const winnerLock = path.join(String(newPath), ".privileged-replay.lock")
         actual.mkdirSync(winnerLock, { recursive: true })
@@ -83,19 +82,19 @@ function root(name: string): string {
 function envelope(overrides: Record<string, unknown> = {}): Record<string, unknown> {
   return {
     schemaVersion: 1,
-    agent: "sanctuary",
-    source: "sanctuary-usenet",
-    eventType: "usenet.protective_action",
+    agent: "caretaker",
+    source: "house-watch",
+    eventType: "watch.protective_action",
     incidentKey: "spend-guard",
     transitionId: "2026-08-29:pause:50000:20",
     observationRevision: "a".repeat(64),
-    action: "sabnzbd.pause",
-    actionReceipt: "sabnzbd:pause:2026-08-29:50000:20",
+    action: "downloads.pause",
+    actionReceipt: "downloads:pause:2026-08-29:50000:20",
     protectiveStateVerified: true,
     protectiveStateDigest: "d".repeat(64),
     protectiveStateObservedAt: "2026-08-29T19:55:01.000Z",
     critical: true,
-    summary: "SABnzbd was paused after article success fell below the spend guard.",
+    summary: "Downloads were paused after article success fell below the spend guard.",
     evidence: ["50,000 articles attempted; 20% succeeded."],
     createdAt: "2026-08-29T19:55:00.000Z",
     expiresAt: "2026-08-29T20:10:00.000Z",
@@ -104,17 +103,17 @@ function envelope(overrides: Record<string, unknown> = {}): Record<string, unkno
   }
 }
 
-function healthEnvelope(state: "auth-failed" | "stalled" | "recovered" | "indeterminate", slot: string): Record<string, unknown> {
+function healthEnvelope(state: "failing" | "stalled" | "recovered" | "unknown", slot: string): Record<string, unknown> {
   return envelope({
-    eventType: "usenet.health_observation",
-    action: "usenet.observe",
-    actionReceipt: `usenet:provider-health:${slot}:${state}`,
+    eventType: "watch.observation",
+    action: "watch.observe",
+    actionReceipt: `watch:provider-health:${slot}:${state}`,
     incidentKey: "provider-health",
     transitionId: `${state}:${slot}`,
     observationRevision: createHash("sha256").update(`revision:${state}`).digest("hex"),
     nonce: createHash("sha256").update(`nonce:${state}:${slot}`).digest("hex"),
-    summary: `Usenet provider health: ${state}`,
-    evidence: [`SABnzbd provider-health observation: ${state}`],
+    summary: `Provider health: ${state}`,
+    evidence: [`Provider-health observation: ${state}`],
   })
 }
 
@@ -132,28 +131,6 @@ function writeSpoolFile(spoolRoot: string, value: Record<string, unknown>, mode 
 function spoofRootOwnership(spoolRoot: string): void {
   spoolMock.root = spoolRoot
   spoolMock.readOnly = true
-}
-
-function producerOptions(spoolRoot: string, nonce = "b".repeat(64)) {
-  return {
-    spoolRoot,
-    effectiveUid: 0,
-    expectedSpoolOwnerUid: process.getuid?.() ?? 0,
-    now: () => "2026-08-29T19:55:00.000Z",
-    nonce: () => nonce,
-  }
-}
-
-function runProducerProcess(producerPath: string, input: Record<string, unknown>, options: { spoolRoot: string; nonce: string; maxSpoolFiles?: number }): Promise<{ code: number | null; stdout: string; stderr: string }> {
-  return new Promise((resolve) => {
-    const program = `import { emitEvent } from ${JSON.stringify(pathToFileURL(producerPath).href)}; try { const result = emitEvent(${JSON.stringify(input)}, { spoolRoot: ${JSON.stringify(options.spoolRoot)}, effectiveUid: 0, expectedSpoolOwnerUid: process.getuid(), now: () => ${JSON.stringify("2026-08-29T19:55:00.000Z")}, nonce: () => ${JSON.stringify(options.nonce)}, maxSpoolFiles: ${JSON.stringify(options.maxSpoolFiles)} }); process.stdout.write(JSON.stringify(result)); } catch (error) { process.stderr.write(error.message); process.exitCode = 1 }`
-    const child = spawn(process.execPath, ["--input-type=module", "--eval", program], { stdio: ["ignore", "pipe", "pipe"] })
-    let stdout = ""
-    let stderr = ""
-    child.stdout.on("data", (chunk) => { stdout += String(chunk) })
-    child.stderr.on("data", (chunk) => { stderr += String(chunk) })
-    child.on("close", (code) => resolve({ code, stdout, stderr }))
-  })
 }
 
 interface ScannerProcessOutcome {
@@ -226,9 +203,8 @@ const SCANNER_CHILD_SCRIPT = [
   "  return entries;",
   "};",
   "try {",
-  "  const { BUTLER_AGENT_NAMES } = require(path.join(config.repoRoot, 'src/heart/butler-agent'));",
   "  const { loadProduct } = require(path.join(config.repoRoot, 'src/heart/product/active'));",
-  "  loadProduct(config.butlerProductPath, () => ({ product: { seamVersion: 1, id: 'butler', agents: [...BUTLER_AGENT_NAMES], eventSources: { 'sanctuary-usenet': { ready: async () => {}, privileged: [{ eventType: 'usenet.protective_action', action: 'sabnzbd.pause', protective: true }] } } } }));",
+  "  loadProduct(config.sampleProductPath, () => ({ product: { seamVersion: 1, id: 'sample', agents: ['caretaker', 'old-caretaker'], eventSources: { 'house-watch': { ready: async () => {}, privileged: [{ eventType: 'watch.protective_action', action: 'downloads.pause', protective: true }] } } } }));",
   "  const { scanPrivilegedEventSpool } = require(path.join(config.repoRoot, 'src/heart/external-events/router'));",
   "  if (config.startBarrier) {",
   "    const sb = config.startBarrier;",
@@ -240,7 +216,7 @@ const SCANNER_CHILD_SCRIPT = [
   "  }",
   "  let result;",
   "  try {",
-  "    result = scanPrivilegedEventSpool({ agent: 'sanctuary', spoolRoot: config.spoolRoot, eventRoot: config.eventRoot, now: () => config.now });",
+  "    result = scanPrivilegedEventSpool({ agent: 'caretaker', spoolRoot: config.spoolRoot, eventRoot: config.eventRoot, now: () => config.now });",
   "  } finally {",
   "    if (config.donePath) actual.writeFileSync(config.donePath, 'done');",
   "  }",
@@ -257,7 +233,7 @@ function spawnScannerProcess(options: ScannerProcessConfig): { pid: number | und
     ...options,
     now: options.now ?? NOW,
     repoRoot,
-    butlerProductPath: BUTLER_PRODUCT_PATH,
+    sampleProductPath: SAMPLE_PRODUCT_PATH,
     mountInfoLine: `1 1 0:1 / ${options.spoolRoot.replace(/ /gu, "\\040")} ro,nosuid,nodev - bind none ro\n`,
   }
   const child = spawn(process.execPath, ["-e", SCANNER_CHILD_SCRIPT, JSON.stringify(payload)], {
@@ -301,7 +277,7 @@ afterEach(() => {
 })
 
 describe("privileged external-event spool", () => {
-  useButlerProduct()
+  useSampleProduct()
   it("accepts nothing, and leaves no event folder, without an agent or a product that has a privileged source", () => {
     const spoolRoot = root("ouro-privileged-unowned-spool")
     const eventRoot = root("ouro-privileged-unowned-events")
@@ -311,8 +287,8 @@ describe("privileged external-event spool", () => {
 
     const nothing = { accepted: 0, rejected: 1, replayed: 0 }
     expect(scanSpool({ spoolRoot, eventRoot, now: () => NOW })).toEqual(nothing)
-    const without = { seamVersion: 1, id: "butler", agents: ["butler", "sanctuary"] }
-    loadProduct(BUTLER_PRODUCT_PATH, () => ({ product: { ...without, eventSources: { "sanctuary-usenet": { ready: async () => {} } } } }))
+    const without = { seamVersion: 1, id: "sample", agents: ["caretaker", "old-caretaker"] }
+    loadProduct(SAMPLE_PRODUCT_PATH, () => ({ product: { ...without, eventSources: { "house-watch": { ready: async () => {} } } } }))
     expect(scanPrivilegedEventSpool({ spoolRoot, eventRoot, now: () => NOW })).toEqual(nothing)
     loadProduct(undefined)
     expect(scanPrivilegedEventSpool({ spoolRoot, eventRoot, now: () => NOW })).toEqual(nothing)
@@ -329,13 +305,13 @@ describe("privileged external-event spool", () => {
     expect(scanPrivilegedEventSpool({ spoolRoot, eventRoot, now: () => NOW })).toEqual({ accepted: 1, rejected: 0, replayed: 0 })
     expect(scanPrivilegedEventSpool({ spoolRoot, eventRoot, now: () => NOW })).toEqual({ accepted: 0, rejected: 0, replayed: 1 })
     const [status] = listExternalEventStatus(eventRoot)
-    expect(status).toMatchObject({ agent: "sanctuary", source: "sanctuary-usenet", eventId: "spend-guard", executionState: "received" })
+    expect(status).toMatchObject({ agent: "caretaker", source: "house-watch", eventId: "spend-guard", executionState: "received" })
     expect(readExternalEventRecord(status!.recordPath)).toMatchObject({
       observationRevision: "a".repeat(64),
       privilegedIngressNonce: "b".repeat(64),
       privilegedProtectiveAction: {
-        action: "sabnzbd.pause",
-        actionReceipt: "sabnzbd:pause:2026-08-29:50000:20",
+        action: "downloads.pause",
+        actionReceipt: "downloads:pause:2026-08-29:50000:20",
         transitionId: "2026-08-29:pause:50000:20",
         critical: true,
         createdAt: "2026-08-29T19:55:00.000Z",
@@ -346,47 +322,47 @@ describe("privileged external-event spool", () => {
           observedAt: "2026-08-29T19:55:01.000Z",
         },
       },
-      evidence: expect.arrayContaining(["protective action receipt: sabnzbd:pause:2026-08-29:50000:20"]),
+      evidence: expect.arrayContaining(["protective action receipt: downloads:pause:2026-08-29:50000:20"]),
     })
     expect(readExternalEventRecord(status!.recordPath)).not.toHaveProperty("privilegedReplayManifest")
-    const sourceManifestPath = path.join(eventRoot, "sanctuary", "sanctuary-usenet", SOURCE_MANIFEST)
+    const sourceManifestPath = path.join(eventRoot, "caretaker", "house-watch", SOURCE_MANIFEST)
     expect(JSON.parse(fs.readFileSync(sourceManifestPath, "utf8"))).toMatchObject({
       schemaVersion: 1,
-      agent: "sanctuary",
-      source: "sanctuary-usenet",
+      agent: "caretaker",
+      source: "house-watch",
       algorithm: "sha256-bloom-v1",
       observedCount: 1,
     })
     expect(fs.statSync(sourceManifestPath).size).toBeLessThan(64 * 1024)
   })
 
-  it("accepts an envelope from the Butler under its new name, keeping replay authority in one place", () => {
-    const spoolRoot = root("ouro-privileged-butler")
-    const eventRoot = root("ouro-privileged-butler-events")
+  it("accepts an envelope that names the product's agent by its new name, keeping replay authority in one place", () => {
+    const spoolRoot = root("ouro-privileged-renamed")
+    const eventRoot = root("ouro-privileged-renamed-events")
     fs.chmodSync(spoolRoot, 0o755)
-    writeSpoolFile(spoolRoot, envelope({ agent: "butler" }))
+    writeSpoolFile(spoolRoot, envelope({ agent: "caretaker" }))
     spoofRootOwnership(spoolRoot)
 
-    expect(scanPrivilegedEventSpool({ spoolRoot, eventRoot, agent: "butler", now: () => NOW })).toEqual({ accepted: 1, rejected: 0, replayed: 0 })
-    expect(scanPrivilegedEventSpool({ spoolRoot, eventRoot, agent: "butler", now: () => NOW })).toEqual({ accepted: 0, rejected: 0, replayed: 1 })
-    expect(listExternalEventStatus(eventRoot)).toEqual([expect.objectContaining({ agent: "butler", source: "sanctuary-usenet", eventId: "spend-guard" })])
-    const manifest = JSON.parse(fs.readFileSync(path.join(eventRoot, "butler", "sanctuary-usenet", ".privileged-replay-manifest.json"), "utf8"))
-    expect(manifest).toMatchObject({ agent: "butler", source: "sanctuary-usenet" })
-    expect(fs.existsSync(path.join(eventRoot, "sanctuary"))).toBe(false)
+    expect(scanPrivilegedEventSpool({ spoolRoot, eventRoot, agent: "caretaker", now: () => NOW })).toEqual({ accepted: 1, rejected: 0, replayed: 0 })
+    expect(scanPrivilegedEventSpool({ spoolRoot, eventRoot, agent: "caretaker", now: () => NOW })).toEqual({ accepted: 0, rejected: 0, replayed: 1 })
+    expect(listExternalEventStatus(eventRoot)).toEqual([expect.objectContaining({ agent: "caretaker", source: "house-watch", eventId: "spend-guard" })])
+    const manifest = JSON.parse(fs.readFileSync(path.join(eventRoot, "caretaker", "house-watch", ".privileged-replay-manifest.json"), "utf8"))
+    expect(manifest).toMatchObject({ agent: "caretaker", source: "house-watch" })
+    expect(fs.existsSync(path.join(eventRoot, "old-caretaker"))).toBe(false)
   })
 
-  it.each([["butler", "sanctuary"], ["sanctuary", "butler"]] as const)("a daemon running the Butler as %s files an envelope that names it %s under its own name", (agent, named) => {
+  it.each([["caretaker", "old-caretaker"], ["old-caretaker", "caretaker"]] as const)("a daemon running the product's agent as %s files an envelope that names it %s under its own name", (agent, named) => {
     const spoolRoot = root(`ouro-privileged-${agent}-other`)
     const eventRoot = root(`ouro-privileged-${agent}-other-events`)
     fs.chmodSync(spoolRoot, 0o755)
     writeSpoolFile(spoolRoot, envelope({ agent: named }))
     spoofRootOwnership(spoolRoot)
     expect(scanPrivilegedEventSpool({ spoolRoot, eventRoot, agent, now: () => NOW })).toEqual({ accepted: 1, rejected: 0, replayed: 0 })
-    expect(listExternalEventStatus(eventRoot)).toEqual([expect.objectContaining({ agent, source: "sanctuary-usenet", eventId: "spend-guard" })])
+    expect(listExternalEventStatus(eventRoot)).toEqual([expect.objectContaining({ agent, source: "house-watch", eventId: "spend-guard" })])
     expect(fs.existsSync(path.join(eventRoot, named))).toBe(false)
   })
 
-  it.each([["butler", "sanctuary"], ["sanctuary", "butler"]] as const)("merging %s's folder with %s's unions the replay manifests, so neither name's accepted envelope is accepted again", (running, other) => {
+  it.each([["caretaker", "old-caretaker"], ["old-caretaker", "caretaker"]] as const)("merging %s's folder with %s's unions the replay manifests, so neither name's accepted envelope is accepted again", (running, other) => {
     const eventRoot = root(`ouro-privileged-merge-${running}-events`)
     const spools = [running, other].map((agent) => {
       const spoolRoot = root(`ouro-privileged-merge-${running}-${agent}`)
@@ -399,7 +375,7 @@ describe("privileged external-event spool", () => {
     try {
       expect(prepareProductExternalEvents(eventRoot, [running], () => NOW)).toBe("merged")
       expect(fs.existsSync(path.join(eventRoot, other))).toBe(false)
-      expect(JSON.parse(fs.readFileSync(path.join(eventRoot, running, "sanctuary-usenet", SOURCE_MANIFEST), "utf8"))).toMatchObject({ agent: running, observedCount: 2 })
+      expect(JSON.parse(fs.readFileSync(path.join(eventRoot, running, "house-watch", SOURCE_MANIFEST), "utf8"))).toMatchObject({ agent: running, observedCount: 2 })
       for (const spoolRoot of spools) {
         spoofRootOwnership(spoolRoot)
         expect(scanPrivilegedEventSpool({ spoolRoot, eventRoot, agent: running, now: () => NOW })).toEqual({ accepted: 0, rejected: 0, replayed: 1 })
@@ -423,10 +399,10 @@ describe("privileged external-event spool", () => {
 
     expect(scanPrivilegedEventSpool({ spoolRoot, eventRoot, now: () => NOW })).toEqual({ accepted: 140, rejected: 0, replayed: 0 })
     expect(scanPrivilegedEventSpool({ spoolRoot, eventRoot, now: () => NOW })).toEqual({ accepted: 0, rejected: 0, replayed: 140 })
-    expect(JSON.parse(fs.readFileSync(path.join(eventRoot, "sanctuary", "sanctuary-usenet", SOURCE_MANIFEST), "utf8"))).toMatchObject({ observedCount: 140 })
+    expect(JSON.parse(fs.readFileSync(path.join(eventRoot, "caretaker", "house-watch", SOURCE_MANIFEST), "utf8"))).toMatchObject({ observedCount: 140 })
   }, 15_000)
 
-  it("records an authenticated pause claim whose independent SAB read says unpaused as agent-visible unverified evidence", () => {
+  it("records an authenticated pause claim whose independent read says unpaused as agent-visible unverified evidence", () => {
     const spoolRoot = root("ouro-privileged-unverified")
     const eventRoot = root("ouro-privileged-unverified-events")
     fs.chmodSync(spoolRoot, 0o755)
@@ -445,17 +421,17 @@ describe("privileged external-event spool", () => {
     const spoolRoot = root("ouro-privileged-observation")
     const eventRoot = root("ouro-privileged-observation-events")
     fs.chmodSync(spoolRoot, 0o755)
-    writeSpoolFile(spoolRoot, healthEnvelope("auth-failed", "20260829T195500Z"))
+    writeSpoolFile(spoolRoot, healthEnvelope("failing", "20260829T195500Z"))
     spoofRootOwnership(spoolRoot)
 
     expect(scanPrivilegedEventSpool({ spoolRoot, eventRoot, now: () => NOW })).toEqual({ accepted: 1, rejected: 0, replayed: 0 })
     const record = readExternalEventRecord(listExternalEventStatus(eventRoot)[0]!.recordPath)
-    expect(record).toMatchObject({ eventType: "usenet.health_observation", eventId: "provider-health", priority: "critical", transition: "opened", executionState: "received", shouldWake: true })
+    expect(record).toMatchObject({ eventType: "watch.observation", eventId: "provider-health", priority: "critical", transition: "opened", executionState: "received", shouldWake: true })
     expect(record).not.toHaveProperty("privilegedProtectiveAction")
     expect(record.evidence).not.toEqual(expect.arrayContaining([expect.stringContaining("protective action:")]))
   })
 
-  it.each(["auth-failed", "stalled", "indeterminate"] as const)("keeps initial health and unchanged %s quiet, but wakes for failure and recovery", (failureState) => {
+  it.each(["failing", "stalled", "unknown"] as const)("keeps initial health and unchanged %s quiet, but wakes for failure and recovery", (failureState) => {
     const spoolRoot = root(`ouro-privileged-${failureState}`)
     const eventRoot = root(`ouro-privileged-${failureState}-events`)
     fs.chmodSync(spoolRoot, 0o755)
@@ -479,18 +455,18 @@ describe("privileged external-event spool", () => {
     expect(scanPrivilegedEventSpool({ spoolRoot, eventRoot, now: () => NOW })).toEqual({ accepted: 1, rejected: 0, replayed: 2 })
     record = readExternalEventRecord(record.recordPath)
     expect(record).toMatchObject({ transition: "opened", executionState: "received", shouldWake: true, generation: 2 })
-    const claimed = claimExternalEvent(record.recordPath, { owner: "butler", expectedVersion: record.version, expectedGeneration: 2, now: () => "2026-08-29T20:00:01.000Z" })
+    const claimed = claimExternalEvent(record.recordPath, { owner: "caretaker", expectedVersion: record.version, expectedGeneration: 2, now: () => "2026-08-29T20:00:01.000Z" })
     const handled = commitExternalEventDisposition(record.recordPath, {
-      owner: "butler",
+      owner: "caretaker",
       expectedVersion: claimed.version,
       expectedGeneration: 2,
       now: () => "2026-08-29T20:00:02.000Z",
       disposition: {
         classifiedRevision: record.observationRevision,
         classification: "needs_attention",
-        stewardPolicy: { kind: "current", key: "usenet:provider-health", version: 1 },
+        stewardPolicy: { kind: "current", key: "watch:provider-health", version: 1 },
         decision: "act",
-        reason: "The Butler investigated the provider failure and will wait for recovery.",
+        reason: "The agent investigated the provider failure and will wait for recovery.",
         nextWake: { kind: "on_recovery" },
         careId: null,
         awaitId: null,
@@ -552,7 +528,7 @@ describe("privileged external-event spool", () => {
     writeSpoolFile(spoolRoot, envelope())
     spoofRootOwnership(spoolRoot)
     expect(scanPrivilegedEventSpool({ spoolRoot, eventRoot, now: () => NOW }).accepted).toBe(1)
-    const manifestPath = path.join(eventRoot, "sanctuary", "sanctuary-usenet", SOURCE_MANIFEST)
+    const manifestPath = path.join(eventRoot, "caretaker", "house-watch", SOURCE_MANIFEST)
     if (failure === "deleted") fs.unlinkSync(manifestPath)
     else fs.writeFileSync(manifestPath, "not-json")
 
@@ -631,7 +607,7 @@ describe("privileged external-event spool", () => {
     }
     try {
       await readyPath()
-      const lockPath = path.join(eventRoot, "sanctuary", "sanctuary-usenet", ".privileged-replay.lock")
+      const lockPath = path.join(eventRoot, "caretaker", "house-watch", ".privileged-replay.lock")
       const owner = JSON.parse(fs.readFileSync(path.join(lockPath, "owner.json"), "utf8"))
       expect(owner).toMatchObject({ token: expect.any(String), pid: holder.pid, processStart: expect.any(String), leaseUntil: expect.any(String) })
       fs.utimesSync(lockPath, new Date(0), new Date(0))
@@ -653,9 +629,9 @@ describe("privileged external-event spool", () => {
     ["wrong source", { source: "attacker" }],
     ["wrong schema", { schemaVersion: 2 }],
     ["wrong action", { action: "shell.exec" }],
-    ["observation action on a protective event", { action: "usenet.observe" }],
-    ["protective action on an observation event", { eventType: "usenet.health_observation" }],
-    ["invalid observation transition", { eventType: "usenet.health_observation", action: "usenet.observe", transitionId: "recovered:daily" }],
+    ["observation action on a protective event", { action: "watch.observe" }],
+    ["protective action on an observation event", { eventType: "watch.observation" }],
+    ["invalid observation transition", { eventType: "watch.observation", action: "watch.observe", transitionId: "recovered:daily" }],
     ["expired", { expiresAt: "2026-08-29T19:59:59.000Z" }],
     ["future", { createdAt: "2026-08-29T20:00:01.000Z" }],
     ["stale verification", { protectiveStateObservedAt: "2026-08-29T19:49:59.999Z" }],
@@ -718,7 +694,7 @@ describe("privileged external-event spool", () => {
       const eventRoot = root("ouro-privileged-stale-owner-events")
       fs.chmodSync(spoolRoot, 0o755)
       spoofRootOwnership(spoolRoot)
-      const lockPath = path.join(eventRoot, "sanctuary", "sanctuary-usenet", ".privileged-replay.lock")
+      const lockPath = path.join(eventRoot, "caretaker", "house-watch", ".privileged-replay.lock")
       fs.mkdirSync(lockPath, { recursive: true })
       fs.writeFileSync(path.join(lockPath, "owner.json"), JSON.stringify(owner))
       fs.utimesSync(lockPath, new Date(0), new Date(0))
@@ -733,7 +709,7 @@ describe("privileged external-event spool", () => {
       const eventRoot = root(`ouro-privileged-lock-events-${name}`)
       fs.chmodSync(spoolRoot, 0o755)
       spoofRootOwnership(spoolRoot)
-      const lockPath = path.join(eventRoot, "sanctuary", "sanctuary-usenet", ".privileged-replay.lock")
+      const lockPath = path.join(eventRoot, "caretaker", "house-watch", ".privileged-replay.lock")
       fs.mkdirSync(lockPath, { recursive: true })
       return { spoolRoot, eventRoot, lockPath }
     }
@@ -766,9 +742,9 @@ describe("privileged external-event spool", () => {
     spoolMock.failReplayLockMkdir = true
     const inaccessibleFreshEvents = root("ouro-privileged-lock-inaccessible-events")
     expect(() => scanPrivilegedEventSpool({ spoolRoot: inaccessible, eventRoot: inaccessibleFreshEvents })).toThrow("denied")
-    expect(fs.readdirSync(path.join(inaccessibleFreshEvents, "sanctuary"))).toEqual([])
+    expect(fs.readdirSync(path.join(inaccessibleFreshEvents, "caretaker"))).toEqual([])
     const inaccessibleExistingEvents = root("ouro-privileged-lock-inaccessible-existing-events")
-    fs.mkdirSync(path.join(inaccessibleExistingEvents, "sanctuary", "sanctuary-usenet"), { recursive: true })
+    fs.mkdirSync(path.join(inaccessibleExistingEvents, "caretaker", "house-watch"), { recursive: true })
     expect(() => scanPrivilegedEventSpool({ spoolRoot: inaccessible, eventRoot: inaccessibleExistingEvents })).toThrow("denied")
     spoolMock.failReplayLockMkdir = false
 
@@ -787,7 +763,7 @@ describe("privileged external-event spool", () => {
     const eventRoot = root("ouro-privileged-lock-vanished-events")
     fs.chmodSync(spoolRoot, 0o755)
     spoofRootOwnership(spoolRoot)
-    const lockPath = path.join(eventRoot, "sanctuary", "sanctuary-usenet", ".privileged-replay.lock")
+    const lockPath = path.join(eventRoot, "caretaker", "house-watch", ".privileged-replay.lock")
     fs.mkdirSync(lockPath, { recursive: true })
     spoolMock.vanishLockOnStat = true
     expect(scanPrivilegedEventSpool({ spoolRoot, eventRoot, now: () => NOW })).toEqual({ accepted: 0, rejected: 0, replayed: 0 })
@@ -803,7 +779,7 @@ describe("privileged external-event spool", () => {
     spoolMock.raceInitRename = true
     expect(scanPrivilegedEventSpool({ spoolRoot, eventRoot, now: () => NOW })).toEqual({ accepted: 0, rejected: 0, replayed: 0 })
     spoolMock.raceInitRename = false
-    expect(fs.readdirSync(path.join(eventRoot, "sanctuary"))).toEqual(["sanctuary-usenet"])
+    expect(fs.readdirSync(path.join(eventRoot, "caretaker"))).toEqual(["house-watch"])
   })
 
   it("fails closed when stale replay-lock cleanup cannot remove unknown contents", () => {
@@ -811,7 +787,7 @@ describe("privileged external-event spool", () => {
     const eventRoot = root("ouro-privileged-stale-dirty-events")
     fs.chmodSync(spoolRoot, 0o755)
     spoofRootOwnership(spoolRoot)
-    const lockPath = path.join(eventRoot, "sanctuary", "sanctuary-usenet", ".privileged-replay.lock")
+    const lockPath = path.join(eventRoot, "caretaker", "house-watch", ".privileged-replay.lock")
     fs.mkdirSync(lockPath, { recursive: true })
     fs.writeFileSync(path.join(lockPath, "owner.json"), JSON.stringify({ bad: true }))
     fs.writeFileSync(path.join(lockPath, "unknown"), "preserve")
@@ -822,15 +798,15 @@ describe("privileged external-event spool", () => {
   it.each([
     null,
     [],
-    { schemaVersion: 2, agent: "sanctuary", source: "sanctuary-usenet", algorithm: "sha256-bloom-v1", bitCount: 65536, hashCount: 7, bits: "", observedCount: 0, updatedAt: NOW },
-    { schemaVersion: 1, agent: "sanctuary", source: "sanctuary-usenet", algorithm: "wrong", bitCount: 65536, hashCount: 7, bits: "", observedCount: 0, updatedAt: NOW },
-    { schemaVersion: 1, agent: "sanctuary", source: "sanctuary-usenet", algorithm: "sha256-bloom-v1", bitCount: 65536, hashCount: 7, bits: "bad", observedCount: 0, updatedAt: NOW },
+    { schemaVersion: 2, agent: "caretaker", source: "house-watch", algorithm: "sha256-bloom-v1", bitCount: 65536, hashCount: 7, bits: "", observedCount: 0, updatedAt: NOW },
+    { schemaVersion: 1, agent: "caretaker", source: "house-watch", algorithm: "wrong", bitCount: 65536, hashCount: 7, bits: "", observedCount: 0, updatedAt: NOW },
+    { schemaVersion: 1, agent: "caretaker", source: "house-watch", algorithm: "sha256-bloom-v1", bitCount: 65536, hashCount: 7, bits: "bad", observedCount: 0, updatedAt: NOW },
   ])("rejects structurally corrupt replay authority", (state) => {
     const spoolRoot = root("ouro-privileged-state-shape")
     const eventRoot = root("ouro-privileged-state-shape-events")
     fs.chmodSync(spoolRoot, 0o755)
     spoofRootOwnership(spoolRoot)
-    const statePath = path.join(eventRoot, "sanctuary", "sanctuary-usenet", SOURCE_MANIFEST)
+    const statePath = path.join(eventRoot, "caretaker", "house-watch", SOURCE_MANIFEST)
     fs.mkdirSync(path.dirname(statePath), { recursive: true })
     fs.writeFileSync(statePath, JSON.stringify(state))
     expect(scanPrivilegedEventSpool({ spoolRoot, eventRoot, now: () => NOW })).toEqual({ accepted: 0, rejected: 1, replayed: 0 })
@@ -846,7 +822,7 @@ describe("privileged external-event spool", () => {
     const receipt = listExternalEventStatus(eventRoot)[0]!
     const raw = readExternalEventRecord(receipt.recordPath)
     fs.writeFileSync(receipt.recordPath, JSON.stringify({ ...raw, privilegedReplayNonces: ["c".repeat(64)] }))
-    const statePath = path.join(eventRoot, "sanctuary", "sanctuary-usenet", SOURCE_MANIFEST)
+    const statePath = path.join(eventRoot, "caretaker", "house-watch", SOURCE_MANIFEST)
     fs.unlinkSync(statePath)
     expect(scanPrivilegedEventSpool({ spoolRoot, eventRoot, now: () => NOW }).accepted).toBe(1)
     expect(readExternalEventRecord(receipt.recordPath).privilegedReplayNonces).toBeUndefined()
@@ -862,9 +838,9 @@ describe("privileged external-event spool", () => {
     expect(scanPrivilegedEventSpool({ spoolRoot, eventRoot, now: () => NOW }).accepted).toBe(1)
     const receipt = listExternalEventStatus(eventRoot)[0]!
     const raw = readExternalEventRecord(receipt.recordPath)
-    const manifest = JSON.parse(fs.readFileSync(path.join(eventRoot, "sanctuary", "sanctuary-usenet", SOURCE_MANIFEST), "utf8"))
+    const manifest = JSON.parse(fs.readFileSync(path.join(eventRoot, "caretaker", "house-watch", SOURCE_MANIFEST), "utf8"))
     fs.writeFileSync(receipt.recordPath, JSON.stringify({ ...raw, privilegedIngressNonce: undefined, privilegedReplayManifest: manifest, privilegedReplayNonces: undefined, retentionSummary: { compactedHandledCount: 1, oldestCompactedAt: NOW, newestCompactedAt: NOW, digest: "legacy", privilegedReplayManifest: manifest } }))
-    fs.unlinkSync(path.join(eventRoot, "sanctuary", "sanctuary-usenet", SOURCE_MANIFEST))
+    fs.unlinkSync(path.join(eventRoot, "caretaker", "house-watch", SOURCE_MANIFEST))
     expect(scanPrivilegedEventSpool({ spoolRoot, eventRoot, now: () => NOW }).replayed).toBe(1)
     expect(readExternalEventRecord(receipt.recordPath).retentionSummary).not.toHaveProperty("privilegedReplayManifest")
     expect(scanPrivilegedEventSpool({ spoolRoot, eventRoot, now: () => NOW }).replayed).toBe(1)
@@ -957,8 +933,8 @@ describe("privileged external-event spool", () => {
     expect(listExternalEventStatus(eventRoot)).toEqual([])
   })
 
-  it.each(["sanctuary", "butler", "slugger"])("keeps the reserved privileged source unavailable to ordinary event submission for %s", (agent) => {
-    expect(() => recordExternalEvent({ agent, source: "sanctuary-usenet", eventType: "usenet.protective_action", eventId: "spoof" }, { root: root("ordinary-event") }))
+  it.each(["caretaker", "old-caretaker", "slugger"])("keeps the reserved privileged source unavailable to ordinary event submission for %s", (agent) => {
+    expect(() => recordExternalEvent({ agent, source: "house-watch", eventType: "watch.protective_action", eventId: "spoof" }, { root: root("ordinary-event") }))
       .toThrow("reserved for privileged spool ingress")
   })
 
@@ -969,178 +945,22 @@ describe("privileged external-event spool", () => {
     writeSpoolFile(spoolRoot, envelope({ transitionId: "recovered:20260829T195500Z" }))
     spoofRootOwnership(spoolRoot)
     expect(scanPrivilegedEventSpool({ spoolRoot, eventRoot, now: () => NOW }).accepted).toBe(1)
-    expect(readExternalEventRecord(listExternalEventStatus(eventRoot)[0]!.recordPath)).toMatchObject({ transition: "opened", executionState: "received", privilegedProtectiveAction: { action: "sabnzbd.pause" } })
+    expect(readExternalEventRecord(listExternalEventStatus(eventRoot)[0]!.recordPath)).toMatchObject({ transition: "opened", executionState: "received", privilegedProtectiveAction: { action: "downloads.pause" } })
   })
 
   it("binds a failsafe only to a record from the reserved source, whatever another record claims", () => {
-    const { recordPath } = recordExternalEvent({ agent: "sanctuary", source: "sanctuary-health", eventType: "usenet.protective_action", eventId: "claims" }, { root: root("ordinary-claims-protective") })
-    const action = { action: "sabnzbd.pause", actionReceipt: "r", transitionId: "t", critical: true, createdAt: NOW, expiresAt: NOW, verification: { verified: true, digest: "d".repeat(64), observedAt: NOW } }
+    const { recordPath } = recordExternalEvent({ agent: "caretaker", source: "house-health", eventType: "watch.protective_action", eventId: "claims" }, { root: root("ordinary-claims-protective") })
+    const action = { action: "downloads.pause", actionReceipt: "r", transitionId: "t", critical: true, createdAt: NOW, expiresAt: NOW, verification: { verified: true, digest: "d".repeat(64), observedAt: NOW } }
     fs.writeFileSync(recordPath, JSON.stringify({ ...JSON.parse(fs.readFileSync(recordPath, "utf8")), privilegedProtectiveAction: action }))
     expect(readExternalEventRecord(recordPath).privilegedProtectiveAction).toEqual(action)
     expect(() => bindPrivilegedFailsafeArtifact(recordPath, { artifactId: "a".repeat(64), verificationRef: "verified" })).toThrow("requires a privileged event")
   })
 
-  it.each([" sanctuary-usenet", "sanctuary-usenet ", "\tsanctuary-usenet"])('rejects noncanonical reserved-source identity %j before deriving a path', (source) => {
+  it.each([" house-watch", "house-watch ", "\thouse-watch"])('rejects noncanonical reserved-source identity %j before deriving a path', (source) => {
     const eventRoot = root("ordinary-noncanonical-event")
-    expect(() => recordExternalEvent({ agent: "sanctuary", source, eventType: "usenet.protective_action", eventId: "spoof" }, { root: eventRoot }))
+    expect(() => recordExternalEvent({ agent: "caretaker", source, eventType: "watch.protective_action", eventId: "spoof" }, { root: eventRoot }))
       .toThrow("identity must be canonical")
     expect(fs.readdirSync(eventRoot)).toEqual([])
-  })
-})
-
-describe("packaged root event producer", () => {
-  it("writes one canonical bounded envelope with fsync and atomic no-replace publication and is idempotent", async () => {
-    const producerPath = path.resolve(__dirname, "../../../../deploy/unraid/ouro-events/emit-event.mjs")
-    const producer = await import(`${pathToFileURL(producerPath).href}?test=${Date.now()}`) as {
-      emitEvent(input: Record<string, unknown>, options: ReturnType<typeof producerOptions>): { filePath: string; created: boolean }
-    }
-    const spoolRoot = root("ouro-producer")
-    fs.chmodSync(spoolRoot, 0o755)
-    const input = envelope({ createdAt: undefined, expiresAt: undefined, nonce: undefined })
-    const first = producer.emitEvent(input, producerOptions(spoolRoot))
-    const second = producer.emitEvent(input, { ...producerOptions(spoolRoot, "c".repeat(64)), now: () => "2026-08-29T19:56:00.000Z" })
-
-    expect(first).toEqual({ filePath: path.join(spoolRoot, envelopeName(envelope())), created: true })
-    expect(second).toEqual({ filePath: first.filePath, created: false })
-    expect(fs.readdirSync(spoolRoot)).toEqual([path.basename(first.filePath)])
-    expect(fs.statSync(first.filePath).mode & 0o777).toBe(0o444)
-    expect(JSON.parse(fs.readFileSync(first.filePath, "utf8"))).toMatchObject({ ...envelope(), createdAt: "2026-08-29T19:55:00.000Z", expiresAt: "2026-08-29T20:10:00.000Z", nonce: "b".repeat(64) })
-  })
-
-  it("publishes a health observation through the existing privileged spool", async () => {
-    const producerPath = path.resolve(__dirname, "../../../../deploy/unraid/ouro-events/emit-event.mjs")
-    const producer = await import(`${pathToFileURL(producerPath).href}?observation=${Date.now()}`) as {
-      emitEvent(input: Record<string, unknown>, options: ReturnType<typeof producerOptions>): { filePath: string; created: boolean }
-    }
-    const spoolRoot = root("ouro-producer-observation")
-    fs.chmodSync(spoolRoot, 0o755)
-    const input = envelope({
-      eventType: "usenet.health_observation",
-      action: "usenet.observe",
-      actionReceipt: "usenet:provider-health:indeterminate",
-      incidentKey: "provider-health",
-      transitionId: "indeterminate:20260829T195500Z",
-      createdAt: undefined,
-      expiresAt: undefined,
-      nonce: undefined,
-    })
-
-    const result = producer.emitEvent(input, producerOptions(spoolRoot))
-
-    expect(result.created).toBe(true)
-    expect(JSON.parse(fs.readFileSync(result.filePath, "utf8"))).toMatchObject({ eventType: "usenet.health_observation", action: "usenet.observe", incidentKey: "provider-health" })
-  })
-
-  it("rejects non-root CLI execution, traversal, oversized content, and conflicting transition reuse", async () => {
-    const producerPath = path.resolve(__dirname, "../../../../deploy/unraid/ouro-events/emit-event.mjs")
-    const producer = await import(`${pathToFileURL(producerPath).href}?negative=${Date.now()}`) as {
-      emitEvent(input: Record<string, unknown>, options: ReturnType<typeof producerOptions>): unknown
-    }
-    const spoolRoot = root("ouro-producer-negative")
-    fs.chmodSync(spoolRoot, 0o755)
-    expect(() => producer.emitEvent(envelope(), { ...producerOptions(spoolRoot), effectiveUid: 10001 })).toThrow("must run as root")
-    expect(() => producer.emitEvent(envelope(), { ...producerOptions(spoolRoot), expectedSpoolOwnerUid: 0 })).toThrow("root-owned")
-    expect(() => producer.emitEvent(envelope({ incidentKey: "../escape" }), producerOptions(spoolRoot))).toThrow("invalid")
-    expect(() => producer.emitEvent(envelope({ summary: "x".repeat(4097) }), producerOptions(spoolRoot))).toThrow("bounded")
-    expect(() => producer.emitEvent(envelope({ action: "usenet.observe" }), producerOptions(spoolRoot))).toThrow("invalid")
-    expect(() => producer.emitEvent(envelope({ action: "prowlarr.disable-indexer", transitionId: "retired-prowlarr-action" }), producerOptions(spoolRoot))).toThrow("invalid")
-    expect(() => producer.emitEvent(envelope({ eventType: "usenet.health_observation" }), producerOptions(spoolRoot))).toThrow("invalid")
-    expect(() => producer.emitEvent(envelope({ eventType: "usenet.health_observation", action: "usenet.observe", transitionId: "recovered:daily" }), producerOptions(spoolRoot))).toThrow("invalid")
-    producer.emitEvent(envelope(), producerOptions(spoolRoot))
-    expect(() => producer.emitEvent(envelope({ summary: "different" }), { ...producerOptions(spoolRoot, "c".repeat(64)), now: () => "2026-08-29T19:56:00.000Z" })).toThrow("transition already exists with different content")
-  })
-
-  it("publishes without replacement when concurrent processes emit conflicting content", async () => {
-    const producerPath = path.resolve(__dirname, "../../../../deploy/unraid/ouro-events/emit-event.mjs")
-    const spoolRoot = root("ouro-producer-concurrent")
-    fs.chmodSync(spoolRoot, 0o755)
-    const outcomes = await Promise.all([
-      runProducerProcess(producerPath, envelope({ createdAt: undefined, expiresAt: undefined, nonce: undefined, summary: "first contender" }), { spoolRoot, nonce: "c".repeat(64) }),
-      runProducerProcess(producerPath, envelope({ createdAt: undefined, expiresAt: undefined, nonce: undefined, summary: "second contender" }), { spoolRoot, nonce: "d".repeat(64) }),
-    ])
-
-    expect(outcomes.filter((outcome) => outcome.code === 0)).toHaveLength(1)
-    expect(outcomes.filter((outcome) => outcome.stderr.includes("different content")), JSON.stringify(outcomes)).toHaveLength(1)
-    expect(fs.readdirSync(spoolRoot)).toHaveLength(1)
-    expect(JSON.parse(fs.readFileSync(path.join(spoolRoot, fs.readdirSync(spoolRoot)[0]!), "utf8")).summary).toMatch(/contender/u)
-  })
-
-  it("recovers a dead producer lock and publishes a single-link final file without hard links", async () => {
-    const producerPath = path.resolve(__dirname, "../../../../deploy/unraid/ouro-events/emit-event.mjs")
-    const producer = await import(`${pathToFileURL(producerPath).href}?recovery=${Date.now()}`) as {
-      emitEvent(input: Record<string, unknown>, options: ReturnType<typeof producerOptions>): { filePath: string; created: boolean }
-    }
-    const spoolRoot = root("ouro-producer-recovery")
-    fs.chmodSync(spoolRoot, 0o755)
-    const value = envelope({ createdAt: undefined, expiresAt: undefined, nonce: undefined })
-    const lockDir = path.join(spoolRoot, ".producer.lock")
-    fs.mkdirSync(lockDir)
-    fs.writeFileSync(path.join(lockDir, "owner.json"), JSON.stringify({ token: "stale-token", pid: process.pid, processStart: "reused-pid", leaseUntil: new Date(0).toISOString() }))
-    fs.writeFileSync(path.join(lockDir, "event.tmp"), "partial")
-
-    const result = producer.emitEvent(value, producerOptions(spoolRoot))
-    expect(result.created).toBe(true)
-    expect(fs.statSync(result.filePath).nlink).toBe(1)
-    expect(fs.existsSync(lockDir)).toBe(false)
-    expect(fs.readFileSync(producerPath, "utf8")).not.toContain("fs.linkSync(")
-  })
-
-  it("fails closed on a dangling producer lock instead of retrying forever", async () => {
-    const producerPath = path.resolve(__dirname, "../../../../deploy/unraid/ouro-events/emit-event.mjs")
-    const producer = await import(`${pathToFileURL(producerPath).href}?dangling-lock=${Date.now()}`) as {
-      emitEvent(input: Record<string, unknown>, options: ReturnType<typeof producerOptions>): unknown
-    }
-    const spoolRoot = root("ouro-producer-dangling-lock")
-    fs.chmodSync(spoolRoot, 0o755)
-    fs.symlinkSync("missing-lock-target", path.join(spoolRoot, ".producer.lock"))
-
-    expect(() => producer.emitEvent(envelope(), producerOptions(spoolRoot))).toThrow("event transition publication lock is unsafe")
-  })
-
-  it("prunes only canonical safely-opened envelopes expired past grace on every detector tick", async () => {
-    const producerPath = path.resolve(__dirname, "../../../../deploy/unraid/ouro-events/emit-event.mjs")
-    const producer = await import(`${pathToFileURL(producerPath).href}?maintenance=${Date.now()}`) as {
-      maintainSpool(options: ReturnType<typeof producerOptions> & { graceMs: number }): { pruned: number; preserved: number }
-      emitEvent(input: Record<string, unknown>, options: ReturnType<typeof producerOptions> & { graceMs: number; maxSpoolFiles: number }): { created: boolean }
-    }
-    const spoolRoot = root("ouro-producer-maintenance")
-    fs.chmodSync(spoolRoot, 0o755)
-    const expired = envelope({ createdAt: "2026-08-27T19:00:00.000Z", expiresAt: "2026-08-27T20:00:00.000Z", transitionId: "expired", nonce: "1".repeat(64) })
-    const recent = envelope({ createdAt: "2026-08-29T19:40:00.000Z", expiresAt: "2026-08-29T20:10:00.000Z", transitionId: "recent", nonce: "2".repeat(64) })
-    const expiredPath = writeSpoolFile(spoolRoot, expired)
-    const recentPath = writeSpoolFile(spoolRoot, recent)
-    const invalidPath = path.join(spoolRoot, `${"a".repeat(64)}.json`)
-    fs.writeFileSync(invalidPath, "not-json", { mode: 0o444 })
-    fs.chmodSync(invalidPath, 0o444)
-    const options = { ...producerOptions(spoolRoot), graceMs: 60 * 60_000 }
-
-    expect(producer.maintainSpool(options)).toEqual({ pruned: 1, preserved: 2 })
-    expect(fs.existsSync(expiredPath)).toBe(false)
-    expect(fs.existsSync(recentPath)).toBe(true)
-    expect(fs.existsSync(invalidPath)).toBe(true)
-    expect(producer.emitEvent(envelope({ createdAt: undefined, expiresAt: undefined, nonce: undefined, incidentKey: "after-prune", transitionId: "after-prune" }), { ...options, maxSpoolFiles: 3 }).created).toBe(true)
-  })
-
-  it("fails closed at bounded spool capacity while preserving existing idempotency", async () => {
-    const producerPath = path.resolve(__dirname, "../../../../deploy/unraid/ouro-events/emit-event.mjs")
-    const producer = await import(`${pathToFileURL(producerPath).href}?capacity=${Date.now()}`) as {
-      emitEvent(input: Record<string, unknown>, options: ReturnType<typeof producerOptions> & { maxSpoolFiles: number }): { filePath: string; created: boolean }
-    }
-    const spoolRoot = root("ouro-producer-capacity")
-    fs.chmodSync(spoolRoot, 0o755)
-    const firstInput = envelope({ createdAt: undefined, expiresAt: undefined, nonce: undefined, incidentKey: "capacity-1", transitionId: "capacity-1" })
-    const options = { ...producerOptions(spoolRoot), maxSpoolFiles: 1 }
-    expect(producer.emitEvent(firstInput, options).created).toBe(true)
-    expect(producer.emitEvent(firstInput, options).created).toBe(false)
-    expect(() => producer.emitEvent(envelope({ createdAt: undefined, expiresAt: undefined, nonce: undefined, incidentKey: "capacity-2", transitionId: "capacity-2" }), options)).toThrow("capacity")
-    expect(fs.readdirSync(spoolRoot).filter((name) => name.endsWith(".json"))).toHaveLength(1)
-
-    const concurrentRoot = root("ouro-producer-concurrent-capacity")
-    fs.chmodSync(concurrentRoot, 0o755)
-    const outcomes = await Promise.all([1, 2].map((index) => runProducerProcess(producerPath, envelope({ createdAt: undefined, expiresAt: undefined, nonce: undefined, incidentKey: `bounded-${index}`, transitionId: `bounded-${index}` }), { spoolRoot: concurrentRoot, nonce: String(index).repeat(64), maxSpoolFiles: 1 })))
-    expect(outcomes.filter((outcome) => outcome.code === 0)).toHaveLength(1)
-    expect(outcomes.filter((outcome) => outcome.stderr.includes("capacity"))).toHaveLength(1)
-    expect(fs.readdirSync(concurrentRoot).filter((name) => name.endsWith(".json"))).toHaveLength(1)
   })
 })
 
@@ -1148,7 +968,7 @@ describe("external-event record bound", () => {
   it("refuses a final serialized receipt larger than 64 KiB", () => {
     const eventRoot = root("ouro-record-bound")
     expect(() => recordExternalEvent({
-      agent: "sanctuary",
+      agent: "caretaker",
       source: "bounded-source",
       eventType: "large",
       eventId: "large",

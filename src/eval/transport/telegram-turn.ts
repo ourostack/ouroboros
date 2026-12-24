@@ -20,9 +20,8 @@
  * - No retry of a provider error. Core retries an error unless it says `retryable: false`, and each retry refreshes
  *   the agent's credentials and rebuilds its runtime from `agent.json`, dropping the override. Every error from the
  *   injected runtime is marked not retryable, so a turn makes one call per step and never reaches a real provider.
- * - Nothing from the live host. The Sanctuary service context (Unraid, SABnzbd, Jellyfin) is synthetic
- *   (`synthetic-sanctuary.ts`): reads return fixed data, a restart or queue resume reports unavailable; the local
- *   interactive-control socket is not opened.
+ * - Nothing from the live host. The fake house comes from the product (`src/eval/house/product.ts` in the eval image),
+ *   and the local interactive-control socket is not opened.
  *
  * What the turn writes in the bundle: `friends/eval-owner.json`, the session under `state/sessions/`, the identity
  * key and other runtime state under `state/`, and the flight recorder under `arc/`. A bundle runs one turn: the

@@ -10,12 +10,7 @@ const CHANGED_FILES = [
   "npm-shrinkwrap.json",
   "packages/ouro.bot/package.json",
   "changelog.json",
-  "deploy/unraid/sanctuary.xml",
-  "deploy/unraid/sanctuary.ouro/bundle-meta.json",
 ]
-
-const SANCTUARY_REPOSITORY = /<Repository>ghcr\.io\/ourostack\/ouroboros-butler:[^<]+<\/Repository>/g
-const SANCTUARY_NAME = /<Name>ouro-butler<\/Name>/g
 
 function parseArgs(argv) {
   const options = {
@@ -104,25 +99,6 @@ function updateChangelog(changelog, version, changes, replace = false) {
   }
 }
 
-function updateSanctuaryRepository(template, version) {
-  if ((template.match(SANCTUARY_NAME) ?? []).length !== 1) {
-    throw new Error("sanctuary.xml must contain exactly one Docker-valid ouro-butler Name")
-  }
-  const matches = template.match(SANCTUARY_REPOSITORY) ?? []
-  if (matches.length !== 1) {
-    throw new Error("deploy/unraid/sanctuary.xml must contain exactly one Butler Repository tag")
-  }
-  return template.replace(SANCTUARY_REPOSITORY, `<Repository>ghcr.io/ourostack/ouroboros-butler:${version}</Repository>`)
-}
-
-function validateSanctuaryBundleMeta(value) {
-  if (!value || typeof value !== "object" || Array.isArray(value)
-    || typeof value.runtimeVersion !== "string" || value.bundleSchemaVersion !== 3) {
-    throw new Error("deploy/unraid/sanctuary.ouro/bundle-meta.json must be a schema-3 runtime metadata object")
-  }
-  return value
-}
-
 const VERSION_FILES = CHANGED_FILES.filter((file) => file !== "changelog.json")
 
 // Reads and checks every release file except changelog.json for `version`, and returns the function that writes them,
@@ -138,15 +114,11 @@ function prepareReleaseVersion(input) {
   const packageLockPath = path.join(root, "package-lock.json")
   const shrinkwrapPath = path.join(root, "npm-shrinkwrap.json")
   const wrapperPackageJsonPath = path.join(root, "packages/ouro.bot/package.json")
-  const sanctuaryTemplatePath = path.join(root, "deploy/unraid/sanctuary.xml")
-  const sanctuaryBundleMetaPath = path.join(root, "deploy/unraid/sanctuary.ouro/bundle-meta.json")
 
   const packageJson = readJson(packageJsonPath)
   const packageLock = readJson(packageLockPath)
   const shrinkwrap = readJson(shrinkwrapPath)
   const wrapperPackageJson = readJson(wrapperPackageJsonPath)
-  const sanctuaryTemplate = updateSanctuaryRepository(fs.readFileSync(sanctuaryTemplatePath, "utf8"), version)
-  const sanctuaryBundleMeta = validateSanctuaryBundleMeta(readJson(sanctuaryBundleMetaPath))
 
   packageJson.version = version
   packageLock.version = version
@@ -160,15 +132,12 @@ function prepareReleaseVersion(input) {
   }
   shrinkwrap.packages[""].version = version
   wrapperPackageJson.version = version
-  sanctuaryBundleMeta.runtimeVersion = version
 
   return () => {
     writeJson(packageJsonPath, packageJson)
     writeJson(packageLockPath, packageLock)
     writeJson(shrinkwrapPath, shrinkwrap)
     writeJson(wrapperPackageJsonPath, wrapperPackageJson)
-    fs.writeFileSync(sanctuaryTemplatePath, sanctuaryTemplate)
-    writeJson(sanctuaryBundleMetaPath, sanctuaryBundleMeta)
     return { version, changedFiles: [...VERSION_FILES] }
   }
 }

@@ -5,9 +5,9 @@ import { selectToolsForChannel } from "../../../repertoire/tools"
 import { continuityToolDefinitions } from "../../../repertoire/tools-continuity"
 import { parseToolArguments } from "../../../senses/voice/twilio-phone"
 import { getChannelCapabilities } from "@ouro.bot/friends"
-import { useButlerProduct } from "../../test-helpers/butler-product"
+import { useSampleProduct } from "../../test-helpers/sample-product"
 
-useButlerProduct()
+useSampleProduct()
 
 const FORBIDDEN = ["oneOf", "anyOf", "allOf", "enum", "const", "not"]
 
@@ -105,12 +105,12 @@ describe("realtimeToolsFromDefinitions", () => {
 
   it("makes every real voice selection valid for Realtime without dropping a tool", () => {
     const sanctuaryAuth = (profileId: string) => ({
-      agentName: "sanctuary",
+      agentName: "caretaker",
       relationshipAuthorization: { profileId, advertisedToolNames: { includes: () => true } },
     })
     const selections = [
       ["default", selectToolsForChannel(getChannelCapabilities("voice"))],
-      ...["sanctuary-owner", "sanctuary-household", "sanctuary-agent-peer"].map((profile) =>
+      ...["sample-owner", "sample-household", "sample-agent-peer"].map((profile) =>
         [profile, selectToolsForChannel(getChannelCapabilities("voice"), undefined, undefined, undefined, undefined, undefined, sanctuaryAuth(profile) as never)] as const),
     ] as const
     for (const [label, selected] of selections) {

@@ -2,7 +2,6 @@ import { afterEach, describe, expect, it, vi } from "vitest"
 import * as fs from "fs"
 import * as os from "os"
 import * as path from "path"
-import { createHash } from "node:crypto"
 import { createRequire } from "node:module"
 import * as vm from "node:vm"
 
@@ -52,7 +51,7 @@ describe("package asset validation", () => {
     const root = makeRoot()
     writeRequiredAssets(root)
     for (const valid of [true, false]) {
-      if (!valid) fs.unlinkSync(path.join(root, "deploy/unraid/sanctuary-authority-service.sh"))
+      if (!valid) fs.unlinkSync(path.join(root, "assets/bluebubbles-host"))
       const stdout: string[] = []
       const stderr: string[] = []
       const entryModule = { exports: {} }
@@ -61,7 +60,7 @@ describe("package asset validation", () => {
       vm.runInNewContext(source, { require: Object.assign((id: string) => nativeRequire(id), { main: entryModule }), module: entryModule, process: runtime }, { filename })
       expect(runtime.exitCode).toBe(valid ? 0 : 1)
       expect(stdout.join("")).toBe(valid ? "package assets verified\n" : "")
-      expect(stderr.join("")).toBe(valid ? "" : "missing required package assets: deploy/unraid/sanctuary-authority-service.sh\n")
+      expect(stderr.join("")).toBe(valid ? "" : "missing required package assets: assets/bluebubbles-host\n")
     }
   })
 
@@ -73,7 +72,7 @@ describe("package asset validation", () => {
     const err = vi.spyOn(process.stderr, "write").mockReturnValue(true)
     try {
       expect(runPackageAssetsCli([])).toBe(0)
-      fs.unlinkSync(path.join(root, "deploy/unraid/sanctuary-authority-service.sh"))
+      fs.unlinkSync(path.join(root, "assets/bluebubbles-host"))
       writeFile(root, "dist/outlook-ui/index.js", "obsolete")
       expect(runPackageAssetsCli([])).toBe(1)
       expect(err).toHaveBeenCalledWith(expect.stringContaining("; disallowed package assets:"))
@@ -94,19 +93,6 @@ describe("package asset validation", () => {
     expect(packageRootFromBinPath(bin, undefined, { ...fs, ...path, realpathSync: () => { throw new Error("not a link") } })).toBe(root)
   })
 
-  it.each([
-    ["sanctuary-authority-root-lifecycle", "daemon"],
-    ["sanctuary-telegram-authority-entry", "daemon"],
-    ["sanctuary-host-supervisor-entry", "daemon"],
-  ])("keeps compiled %s mandatory outside explicit source-tree checks", (name, directory) => {
-    const root = makeRoot()
-    writeRequiredAssets(root)
-    const compiled = `dist/heart/${directory}/${name}.js`
-    fs.unlinkSync(path.join(root, compiled))
-    writeFile(root, `src/heart/${directory}/${name}.ts`, "export {}")
-    expect(validatePackageAssets(root).missing).toContain(compiled)
-    expect(validatePackageAssets(root, undefined, { sourceTree: true }).ok).toBe(true)
-  })
   it("accepts the generated mailbox doors from actions/generated before a build, and requires the dist copies after", () => {
     const { ACTION_DOOR_FILES } = require("../../../scripts/copy-action-doors.cjs") as { ACTION_DOOR_FILES: string[] }
     const root = makeRoot()
@@ -132,17 +118,6 @@ describe("package asset validation", () => {
     expect(validatePackageAssets(root).missing).toEqual(expect.arrayContaining(SHIPPED_OURO_AX_PROGRAM_PATHS))
     expect(validatePackageAssets(root, undefined, { sourceTree: true }).ok).toBe(true)
   })
-  it("requires the complete compiled root lifecycle entry surface, not just deployment scripts", () => {
-    for (const asset of [
-      "dist/heart/daemon/sanctuary-authority-root-lifecycle.js",
-      "dist/heart/daemon/sanctuary-telegram-authority-entry.js",
-      "dist/heart/daemon/sanctuary-host-supervisor-entry.js",
-      "assets/sanctuary-host-launcher.sh",
-      "deploy/unraid/sanctuary-authority-service.sh",
-      "deploy/unraid/sanctuary-authority-installation.json",
-    ]) expect(REQUIRED_PACKAGE_ASSET_PATHS).toContain(asset)
-    expect(fs.readFileSync("deploy/unraid/Dockerfile", "utf8")).toContain("COPY assets/sanctuary-host-launcher.sh /opt/ouro/deploy/unraid/sanctuary-host-launcher.sh")
-  })
   it("ships the generated mailbox doors inside dist, beside the code that reads them", () => {
     const { ACTION_DOOR_FILES, SHIPPED_ACTION_DOOR_PATHS } = require("../../../scripts/copy-action-doors.cjs") as { ACTION_DOOR_FILES: string[]; SHIPPED_ACTION_DOOR_PATHS: string[] }
     expect(SHIPPED_ACTION_DOOR_PATHS).toEqual(["dist/actions/generated/mailbox/actions.json", "dist/actions/generated/mailbox/commands.json", "dist/actions/generated/mailbox/mcp.json", "dist/actions/generated/mailbox-tools/tools.json"])
@@ -152,43 +127,11 @@ describe("package asset validation", () => {
     const files = (JSON.parse(fs.readFileSync("package.json", "utf8")) as { files: string[] }).files
     expect(files.filter((file) => file.startsWith("actions/"))).toEqual([])
   })
-  it("documents owner-only sequential Jellyfin provisioning without installation authority or weak rollback", () => {
-    const readme = fs.readFileSync("deploy/unraid/README.txt", "utf8")
-    const heading = "Bounded Jellyfin stewardship"
-    expect(readme).toContain(heading)
-    const section = readme.slice(readme.indexOf(heading))
-    for (const requirement of [
-      "fresh authenticated owner Telegram message after installation",
-      "set_desired_state -> read -> grant_routine_action -> read",
-      "container:jellyfin=on", "unraid.restart:jellyfin", "unraid.container.restart",
-      "2 attempts per 1800000 ms", "365 days after authorization",
-      "verificationRequired=true", "exclusions=[]", "provenance=stated",
-      "Packaged desired states and grants remain empty",
-      "Do not start a weak predecessor after policy exists",
-      "state/policy/policy-audit.ndjson", "state/policy/action-receipts.ndjson",
-    ]) expect(section).toContain(requirement)
-  })
-
-  // The pins move only with a reviewed psyche change. The last one (2026-11-03) removed duplicated and contradictory
-  // rules, named the Butler's job in IDENTITY, and made a refusal one line with no lecture.
-  it("ships the reviewed psyche without any other psyche content change", () => {
-    const root = path.resolve("deploy/unraid")
-    for (const [name, expected] of Object.entries({
-      "ASPIRATIONS.md": "d12f65caf25f0d9600687a284e8111b2bde4ae22af1d0967fa9693e7c95c05ea",
-      "IDENTITY.md": "95a15bdf36227f1770feca244017a1d2cf565dc93b535b057625f0ae9327525d",
-      "LORE.md": "3d29482c2edc30197032d5355c6f501353ae502afa9ad608775a50ad7c02e7cc",
-      "SOUL.md": "e3fa4cd3d1d6591e20d15c720806b6220a8fc349f25bf10eceb85872417d7849",
-      "TACIT.md": "5d3356ebfb1bcdca0735b205548d77a482ec037ad8cbe66992590b777c4d0adf",
-    })) expect(createHash("sha256").update(fs.readFileSync(path.join(root, "sanctuary.ouro/psyche", name))).digest("hex")).toBe(expected)
-    const contract = JSON.parse(fs.readFileSync(path.join(root, "sanctuary-acceptance-contract.json"), "utf8"))
-    expect(JSON.stringify(contract.scenarioSources["containment-audit"])).toContain("sanctuary-containment-audit-v2")
-  })
-
   it("allows only an explicit source-checkout validation before compilation while packed assets remain strict", () => {
     const root = makeRoot()
     writeRequiredAssets(root)
-    const compiled = "dist/heart/daemon/sanctuary-host-supervisor-entry.js"
-    const source = "src/heart/daemon/sanctuary-host-supervisor-entry.ts"
+    const compiled = "dist/actions/generated/mailbox/actions.json"
+    const source = "actions/generated/mailbox/actions.json"
     fs.unlinkSync(path.join(root, compiled))
     writeFile(root, source, "export {}")
     expect(validatePackageAssets(root).missing).toContain(compiled)
@@ -207,9 +150,9 @@ describe("package asset validation", () => {
     (options) => {
       const root = makeRoot()
       writeRequiredAssets(root)
-      const compiled = "dist/heart/daemon/sanctuary-host-supervisor-entry.js"
+      const compiled = "dist/actions/generated/mailbox/actions.json"
       fs.unlinkSync(path.join(root, compiled))
-      writeFile(root, "src/heart/daemon/sanctuary-host-supervisor-entry.ts", "export {}")
+      writeFile(root, "actions/generated/mailbox/actions.json", "export {}")
       expect(validatePackageAssets(root, undefined, options).missing).toContain(compiled)
     },
   )
@@ -217,10 +160,10 @@ describe("package asset validation", () => {
   it.each(["missing", "directory"])("refuses a %s cold-checkout source asset", (kind) => {
     const root = makeRoot()
     writeRequiredAssets(root)
-    const compiled = "dist/heart/daemon/sanctuary-host-supervisor-entry.js"
+    const compiled = "dist/actions/generated/mailbox/actions.json"
     fs.unlinkSync(path.join(root, compiled))
     if (kind === "directory") {
-      fs.mkdirSync(path.join(root, "src/heart/daemon/sanctuary-host-supervisor-entry.ts"), { recursive: true })
+      fs.mkdirSync(path.join(root, "actions/generated/mailbox/actions.json"), { recursive: true })
     }
     expect(validatePackageAssets(root, undefined, { sourceTree: true }).missing).toContain(compiled)
   })
@@ -228,8 +171,8 @@ describe("package asset validation", () => {
   it("does not accept a symlink as a cold-checkout source asset", () => {
     const root = makeRoot()
     writeRequiredAssets(root)
-    const compiled = "dist/heart/daemon/sanctuary-host-supervisor-entry.js"
-    const source = path.join(root, "src/heart/daemon/sanctuary-host-supervisor-entry.ts")
+    const compiled = "dist/actions/generated/mailbox/actions.json"
+    const source = path.join(root, "actions/generated/mailbox/actions.json")
     fs.unlinkSync(path.join(root, compiled))
     fs.mkdirSync(path.dirname(source), { recursive: true })
     writeFile(root, "outside.ts", "export {}")
@@ -240,8 +183,8 @@ describe("package asset validation", () => {
   it("keeps other required assets and disallowed payload checks active in source mode", () => {
     const root = makeRoot()
     writeRequiredAssets(root)
-    fs.unlinkSync(path.join(root, "dist/heart/daemon/sanctuary-host-supervisor-entry.js"))
-    writeFile(root, "src/heart/daemon/sanctuary-host-supervisor-entry.ts", "export {}")
+    fs.unlinkSync(path.join(root, "dist/actions/generated/mailbox/actions.json"))
+    writeFile(root, "actions/generated/mailbox/actions.json", "export {}")
     fs.unlinkSync(path.join(root, "assets/bluebubbles-host"))
     writeFile(root, "dist/outlook-ui/index.js", "obsolete")
     expect(validatePackageAssets(root, undefined, { sourceTree: true })).toMatchObject({
@@ -266,36 +209,6 @@ describe("package asset validation", () => {
     expect(REQUIRED_PACKAGE_ASSET_PATHS).toContain("RepairGuide.ouro/psyche/IDENTITY.md")
     expect(REQUIRED_PACKAGE_ASSET_PATHS).toContain("RepairGuide.ouro/psyche/SOUL.md")
     expect(REQUIRED_PACKAGE_ASSET_PATHS).toContain("RepairGuide.ouro/skills/diagnose-vault-expired.md")
-    expect(REQUIRED_PACKAGE_ASSET_PATHS).toContain("deploy/unraid/sanctuary.ouro/agent.json")
-    expect(REQUIRED_PACKAGE_ASSET_PATHS).toContain("deploy/unraid/sanctuary.ouro/bundle-meta.json")
-    expect(REQUIRED_PACKAGE_ASSET_PATHS).toContain("deploy/unraid/sanctuary.ouro/provider-readiness.json")
-    expect(REQUIRED_PACKAGE_ASSET_PATHS).toContain("deploy/unraid/sanctuary.ouro/tool-profiles.json")
-    expect(REQUIRED_PACKAGE_ASSET_PATHS).toContain("deploy/unraid/sanctuary.ouro/state/policy/steward.json")
-    expect(REQUIRED_PACKAGE_ASSET_PATHS).toContain("deploy/unraid/migrate-sanctuary-bundle.mjs")
-    expect(REQUIRED_PACKAGE_ASSET_PATHS).toContain("deploy/unraid/docker-man-template-transaction.mjs")
-    expect(REQUIRED_PACKAGE_ASSET_PATHS).toContain("deploy/unraid/docker-man-template-xml.cjs")
-    expect(REQUIRED_PACKAGE_ASSET_PATHS).toContain("deploy/unraid/sanctuary.xml")
-    expect(REQUIRED_PACKAGE_ASSET_PATHS).toContain("deploy/unraid/ouro-events/emit-event.mjs")
-    expect(REQUIRED_PACKAGE_ASSET_PATHS).toContain("deploy/unraid/ouro-events/bootstrap-spool.sh")
-    expect(REQUIRED_PACKAGE_ASSET_PATHS).toContain("deploy/unraid/ouro-events/emit-usenet-event.sh")
-    expect(REQUIRED_PACKAGE_ASSET_PATHS).toContain("deploy/unraid/ouro-events/usenet-health.sh")
-    expect(REQUIRED_PACKAGE_ASSET_PATHS).toContain("deploy/unraid/ouro-events/install-usenet-guard.sh")
-    expect(REQUIRED_PACKAGE_ASSET_PATHS).toContain("deploy/unraid/sanctuary-acceptance-harness.sh")
-    expect(REQUIRED_PACKAGE_ASSET_PATHS).toContain("deploy/unraid/sanctuary-unit16-host-broker.mjs")
-    expect(REQUIRED_PACKAGE_ASSET_PATHS).toContain("deploy/unraid/sanctuary-deployment-target.mjs")
-    expect(REQUIRED_PACKAGE_ASSET_PATHS).toContain("deploy/unraid/sanctuary-unit18-target-audit.sh")
-    expect(REQUIRED_PACKAGE_ASSET_PATHS).toContain("deploy/unraid/sanctuary-unit16-run.sh")
-    expect(REQUIRED_PACKAGE_ASSET_PATHS).toContain("deploy/unraid/README.txt")
-    expect(REQUIRED_PACKAGE_ASSET_PATHS).toContain("deploy/unraid/sanctuary.ouro/psyche/SOUL.md")
-    expect(REQUIRED_PACKAGE_ASSET_PATHS).toContain("deploy/unraid/sanctuary.ouro/psyche/IDENTITY.md")
-  })
-
-  it("ships no restart authority or fabricated owner session identity", () => {
-    const policy = JSON.parse(fs.readFileSync("deploy/unraid/sanctuary.ouro/state/policy/steward.json", "utf8"))
-    expect(policy.desiredStates).toEqual({})
-    expect(policy.routineActionGrants).toEqual({})
-    expect(JSON.stringify(policy)).not.toContain("owner-contract")
-    expect(JSON.stringify(policy)).not.toContain('"issuer":"ari"')
   })
 
   it("declares the removed Mailbox UI output as disallowed", () => {
@@ -323,7 +236,6 @@ describe("package asset validation", () => {
   it("declares package payload roots that are safe to scan before npm pack", () => {
     expect(PACKAGE_PAYLOAD_PATH_PREFIXES).toEqual([
       "assets/",
-      "deploy/unraid/",
       "dist/",
       "RepairGuide.ouro/",
       "SerpentGuide.ouro/",
@@ -638,11 +550,5 @@ describe("package asset validation", () => {
     expect(() => packageRootFromBinPath(path.parse(process.cwd()).root, "@ouro.bot/cli")).toThrow(
       "could not derive @ouro.bot/cli package root",
     )
-  })
-})
-
-describe("the Butler product rules ship in the package", () => {
-  it("lists product/PRODUCT.md as a required package asset", () => {
-    expect(REQUIRED_PACKAGE_ASSET_PATHS).toContain("deploy/unraid/sanctuary.ouro/product/PRODUCT.md")
   })
 })

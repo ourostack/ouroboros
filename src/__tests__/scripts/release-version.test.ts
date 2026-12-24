@@ -46,8 +46,6 @@ function writeReleaseFiles(root: string, version: string, changelog: unknown[]):
   json(root, "npm-shrinkwrap.json", lock)
   json(root, "packages/ouro.bot/package.json", { name: "ouro.bot", version })
   json(root, "changelog.json", { versions: changelog })
-  write(root, "deploy/unraid/sanctuary.xml", `<Container><Name>ouro-butler</Name><Repository>ghcr.io/ourostack/ouroboros-butler:${version}</Repository></Container>\n`)
-  json(root, "deploy/unraid/sanctuary.ouro/bundle-meta.json", { runtimeVersion: version, bundleSchemaVersion: 3 })
 }
 
 // A repository whose last version change (the anchor) set BASE, as main looks once releases stop bumping in PRs.
@@ -878,8 +876,6 @@ describe("applyRelease", { timeout: 30_000 }, () => {
       const parsed = readJson(root, lock)
       expect([parsed.version, parsed.packages[""].version]).toEqual([next, next])
     }
-    expect(fs.readFileSync(path.join(root, "deploy/unraid/sanctuary.xml"), "utf8")).toContain(`ouroboros-butler:${next}</Repository>`)
-    expect(readJson(root, "deploy/unraid/sanctuary.ouro/bundle-meta.json").runtimeVersion).toBe(next)
     expect(readJson(root, "changelog.json").versions).toEqual([
       { version: next, changes: ["First.", "Second."] },
       { version: BASE, changes: ["base release"] },
@@ -1046,7 +1042,6 @@ describe("runReleaseVersionCli", { timeout: 30_000 }, () => {
     expect(published.asked).toEqual(["0.1.0-alpha.12"])
     expect(readJson(root, "changelog.json").versions).toEqual(tarball)
     expect(readJson(root, "package.json").version).toBe("0.1.0-alpha.12")
-    expect(readJson(root, "deploy/unraid/sanctuary.ouro/bundle-meta.json").runtimeVersion).toBe("0.1.0-alpha.12")
     expect(capture(root, ["apply", "--npm-changelog"])).toMatchObject({ code: 2 })
     expect(capture(root, ["version", "--npm-changelog"])).toMatchObject({ code: 2 })
   })

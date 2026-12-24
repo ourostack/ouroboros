@@ -1,5 +1,5 @@
 // Copies the doors ouro-actions generated into dist/, beside the compiled code that reads them
-// (src/heart/letters/doors.ts). Every runtime ships dist/: the npm package, the Sanctuary image and the eval sandbox's
+// (src/heart/letters/doors.ts). Every runtime ships dist/: the npm package (and the image of any product built on it) and the eval sandbox's
 // agent image, so the doors go where the code goes and no image has to copy them on its own.
 const fs = require("fs")
 const path = require("path")

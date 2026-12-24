@@ -9,7 +9,6 @@ import { bookletWordsIn } from "../../../scripts/ouro-census/cards.mts"
 // every string literal in these files, with the census's own booklet-word matcher.
 const ROOT = path.resolve(__dirname, "../../..")
 const FILES = [
-  "deploy/unraid/sanctuary.ouro/mcp/media-mcp.mjs",
   "src/repertoire/mcp-write-guard.ts",
   "src/mind/prompt.ts",
 ]
@@ -18,8 +17,7 @@ const FILES = [
 const ALLOW: { file: string; text: string; word: string }[] = []
 
 function bookletStrings(file: string): { line: number; text: string; words: string[] }[] {
-  const source = ts.createSourceFile(file, fs.readFileSync(path.join(ROOT, file), "utf8"), ts.ScriptTarget.Latest, true,
-    file.endsWith(".mjs") ? ts.ScriptKind.JS : ts.ScriptKind.TS)
+  const source = ts.createSourceFile(file, fs.readFileSync(path.join(ROOT, file), "utf8"), ts.ScriptTarget.Latest, true, ts.ScriptKind.TS)
   const found: { line: number; text: string; words: string[] }[] = []
   const visit = (node: ts.Node): void => {
     if (ts.isStringLiteral(node) || ts.isNoSubstitutionTemplateLiteral(node) || ts.isTemplateHead(node) || ts.isTemplateMiddle(node) || ts.isTemplateTail(node)) {

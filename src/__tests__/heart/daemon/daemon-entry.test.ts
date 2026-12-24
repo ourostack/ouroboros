@@ -9,26 +9,16 @@ const { listEnabledBundleAgentsMock, readPrivateRuntimeConfigMock } = vi.hoisted
   readPrivateRuntimeConfigMock: vi.fn(() => ({ autoStart: false, source: "default" })),
 }))
 
-const sanctuaryPackageManagementMocks = vi.hoisted(() => ({
-  resolve: vi.fn(() => ({ kind: "inactive" as const })),
-  require: vi.fn((decision: { kind: string; failure?: Error }) => { if (decision.kind === "invalid") throw decision.failure }),
+/** What the sample product does when the daemon starts, and when its habit runs. */
+const productMocks = vi.hoisted(() => ({
+  startup: vi.fn(),
+  preflight: vi.fn(),
   prepare: vi.fn(),
+  runHabit: vi.fn(async (input: any): Promise<unknown> => ({ ok: true, message: `health:${input.agent}` })),
+  scenario: null as string | null,
 }))
 
-vi.mock("../../../heart/daemon/sanctuary-package-management", () => ({
-  resolveSanctuaryPackageManagementActivation: sanctuaryPackageManagementMocks.resolve,
-  requireSanctuaryPackageManagementDecision: sanctuaryPackageManagementMocks.require,
-  prepareSanctuaryPackageManagedBundle: sanctuaryPackageManagementMocks.prepare,
-}))
-
-const { runSanctuaryHealthHabitMock } = vi.hoisted(() => ({
-  runSanctuaryHealthHabitMock: vi.fn(async (agent: string) => ({ ok: true, message: `health:${agent}` })),
-}))
-
-const sanctuaryAcceptanceMocks = vi.hoisted(() => ({
-  marker: null as null | { label: string; scenarioHandleDigest: string },
-  readCursor: vi.fn(() => ({ sweepCount: 1, deliveryCount: 0 })),
-  recordReceipt: vi.fn(),
+const schedulerFireMocks = vi.hoisted(() => ({
   verifyFire: vi.fn((_command: unknown, options: { readFile(path: string): string; readLink(path: string): string; now(): Date }) => {
     options.readFile("/dev/null")
     options.readLink("/dev/stdin")
@@ -38,23 +28,10 @@ const sanctuaryAcceptanceMocks = vi.hoisted(() => ({
   consumeFire: vi.fn(() => ({ schedulerRunId: "run-1", occurrenceId: "occurrence-1" })),
 }))
 
-vi.mock("../../../senses/sanctuary-health-runner", () => ({
-  runSanctuaryHealthHabit: runSanctuaryHealthHabitMock,
-}))
-
-vi.mock("../../../heart/daemon/sanctuary-acceptance-marker", () => ({
-  readSanctuaryAcceptanceMarker: () => sanctuaryAcceptanceMocks.marker,
-}))
-
-vi.mock("../../../heart/daemon/sanctuary-scheduler-liveness", () => ({
-  readSanctuaryHealthCursor: sanctuaryAcceptanceMocks.readCursor,
-  recordSanctuarySchedulerLivenessReceipt: sanctuaryAcceptanceMocks.recordReceipt,
-}))
-
 vi.mock("../../../heart/daemon/scheduler-attestation", async (importOriginal) => ({
   ...await importOriginal<typeof import("../../../heart/daemon/scheduler-attestation")>(),
-  verifySchedulerFireCommand: sanctuaryAcceptanceMocks.verifyFire,
-  consumeSchedulerFire: sanctuaryAcceptanceMocks.consumeFire,
+  verifySchedulerFireCommand: schedulerFireMocks.verifyFire,
+  consumeSchedulerFire: schedulerFireMocks.consumeFire,
 }))
 
 vi.mock("../../../senses/telegram-identity-key", () => ({ readOrCreateTelegramIdentityKey: () => "k".repeat(43) }))
@@ -68,17 +45,24 @@ const supercronicMocks = vi.hoisted(() => ({
 
 const imageProduct = vi.hoisted(() => ({ product: undefined as unknown }))
 
-// The image names the Butler's product, so the entry's first load registers the Butler's names. importDaemonEntry has the
+// The image names the sample product, so the entry's first load registers its agents' names. importDaemonEntry has the
 // product ready before that: the product's own tools import this registry, so a mock factory that waited on the product here
 // would never resolve.
 vi.mock("../../../heart/product/active", async (importOriginal) => {
   const actual = await importOriginal<typeof import("../../../heart/product/active")>()
-  return { ...actual, loadImageProduct: () => actual.loadProduct("/opt/ouro/dist/products/butler.js", () => ({ product: imageProduct.product })) }
+  return { ...actual, loadImageProduct: () => actual.loadProduct("/opt/sample/dist/product.js", () => ({ product: imageProduct.product })) }
 })
 
-/** Starts the daemon as the Butler's image does, with its product in the module graph the test is using now. */
+/** Starts the daemon as the product's image does, with its product in the module graph the test is using now. */
 async function importDaemonEntry(): Promise<typeof import("../../../heart/daemon/daemon-entry")> {
-  imageProduct.product = (await import("../../../products/butler")).product
+  imageProduct.product = {
+    ...(await import("../../test-helpers/sample-product")).sampleProduct,
+    startup: (input: unknown) => {
+      productMocks.startup(input)
+      return { preflight: productMocks.preflight, prepareManagedBundle: productMocks.prepare }
+    },
+    habits: { "house-health": { run: productMocks.runHabit, requiresSchedulerAttestation: true, attestationScenario: () => productMocks.scenario } },
+  }
   return import("../../../heart/daemon/daemon-entry")
 }
 
@@ -300,15 +284,13 @@ describe("daemon entrypoint", () => {
     awaitSchedulerGetDegradedAwaitsMock.mockReturnValue([])
     habitSchedulerTriggerJobMock.mockResolvedValue({ ok: false, message: "unhandled habit trigger" })
     supercronicMocks.policy = null
-    sanctuaryAcceptanceMocks.marker = null
-    sanctuaryAcceptanceMocks.readCursor.mockReset()
-    sanctuaryAcceptanceMocks.readCursor.mockReturnValue({ sweepCount: 1, deliveryCount: 0 })
-    sanctuaryAcceptanceMocks.recordReceipt.mockReset()
-    sanctuaryAcceptanceMocks.verifyFire.mockClear()
-    sanctuaryAcceptanceMocks.consumeFire.mockClear()
-    sanctuaryPackageManagementMocks.resolve.mockReset().mockReturnValue({ kind: "inactive" })
-    sanctuaryPackageManagementMocks.require.mockReset().mockImplementation((decision: { kind: string; failure?: Error }) => { if (decision.kind === "invalid") throw decision.failure })
-    sanctuaryPackageManagementMocks.prepare.mockReset()
+    productMocks.scenario = null
+    productMocks.startup.mockReset()
+    productMocks.preflight.mockReset()
+    productMocks.prepare.mockReset()
+    productMocks.runHabit.mockClear()
+    schedulerFireMocks.verifyFire.mockClear()
+    schedulerFireMocks.consumeFire.mockClear()
   })
 
   afterEach(() => {
@@ -433,8 +415,8 @@ describe("daemon entrypoint", () => {
 
     expect(daemonCtor).toHaveBeenCalledTimes(1)
     // No product runs slugger, so nothing prepares a packaged bundle.
-    expect(sanctuaryPackageManagementMocks.resolve).not.toHaveBeenCalled()
-    expect(sanctuaryPackageManagementMocks.prepare).not.toHaveBeenCalled()
+    expect(productMocks.startup).not.toHaveBeenCalled()
+    expect(productMocks.prepare).not.toHaveBeenCalled()
     expect(processManagerCtor).toHaveBeenCalledTimes(1)
 
     return {
@@ -462,14 +444,14 @@ describe("daemon entrypoint", () => {
 
   it("stops invalid package activation before runtime constructors or health heartbeat", async () => {
     vi.resetModules()
-    listEnabledBundleAgentsMock.mockReturnValue(["sanctuary"])
+    listEnabledBundleAgentsMock.mockReturnValue(["caretaker"])
     const capturedEvents: Array<{ event: string }> = []
     const nerves = await import("../../../nerves/runtime")
     const { createLogger } = await import("../../../nerves")
     const configureDaemonRuntimeLogger = vi.fn(() => nerves.setRuntimeLogger(createLogger({ sinks: [(entry) => capturedEvents.push(entry)] })))
     vi.doMock("../../../heart/daemon/runtime-logging", () => ({ configureDaemonRuntimeLogger }))
     const { DaemonPreparationFailure } = await import("../../../heart/daemon/daemon-bootstrap-startup")
-    sanctuaryPackageManagementMocks.resolve.mockReturnValue({ kind: "invalid", failure: new DaemonPreparationFailure("Example needs attention\n  human-required: install it again") })
+    productMocks.preflight.mockImplementation(() => { throw new DaemonPreparationFailure("Example needs attention\n  human-required: install it again") })
     const daemonCtor = vi.fn()
     const processManagerCtor = vi.fn()
     const senseManagerCtor = vi.fn()
@@ -483,13 +465,13 @@ describe("daemon entrypoint", () => {
       const actual = await vi.importActual<typeof import("../../../heart/daemon/daemon-health")>("../../../heart/daemon/daemon-health")
       return { ...actual, startDaemonHealthHeartbeat: startHeartbeat }
     })
-    vi.spyOn(process, "argv", "get").mockReturnValue(["node", "daemon-entry.js", "--package-managed-agent", "sanctuary"])
+    vi.spyOn(process, "argv", "get").mockReturnValue(["node", "daemon-entry.js", "--package-managed-agent", "caretaker"])
 
     await expect(importDaemonEntry()).rejects.toThrow("human-required: install it again")
     expect(exit).toHaveBeenCalledOnce()
     expect(exit).toHaveBeenCalledWith(1)
     expect(configureDaemonRuntimeLogger).toHaveBeenCalledWith("daemon")
-    expect(configureDaemonRuntimeLogger.mock.invocationCallOrder[0]).toBeLessThan(sanctuaryPackageManagementMocks.resolve.mock.invocationCallOrder[0]!)
+    expect(configureDaemonRuntimeLogger.mock.invocationCallOrder[0]).toBeLessThan(productMocks.startup.mock.invocationCallOrder[0]!)
     expect(capturedEvents).toContainEqual(expect.objectContaining({ level: "error", component: "daemon", event: "daemon.entry_error" }))
     expect(daemonCtor).not.toHaveBeenCalled()
     expect(processManagerCtor).not.toHaveBeenCalled()
@@ -499,9 +481,9 @@ describe("daemon entrypoint", () => {
     vi.doUnmock("../../../heart/daemon/daemon-health")
   })
 
-  it("stops before runtime constructors when the Butler's external events can't be adopted", async () => {
+  it("stops before runtime constructors when the product's external events can't be adopted", async () => {
     vi.resetModules()
-    listEnabledBundleAgentsMock.mockReturnValue(["butler"])
+    listEnabledBundleAgentsMock.mockReturnValue(["caretaker"])
     const capturedEvents: Array<{ event: string; level?: string }> = []
     const nerves = await import("../../../nerves/runtime")
     const { createLogger } = await import("../../../nerves")
@@ -517,7 +499,7 @@ describe("daemon entrypoint", () => {
 
     try {
       await expect(importDaemonEntry()).rejects.toThrow("agent-runnable: fix the folder")
-      expect(prepare).toHaveBeenCalledWith(expect.any(String), ["butler"])
+      expect(prepare).toHaveBeenCalledWith(expect.any(String), ["caretaker"])
       expect(exit).toHaveBeenCalledWith(1)
       expect(capturedEvents).toContainEqual(expect.objectContaining({ level: "error", component: "daemon", event: "daemon.entry_error" }))
       expect(daemonCtor).not.toHaveBeenCalled()
@@ -527,15 +509,15 @@ describe("daemon entrypoint", () => {
     }
   })
 
-  it("has the Butler's product prepare its packaged bundle before the daemon starts", async () => {
-    await importDaemonEntryWithHabitDispatch({ socketPath: "/tmp/ouro-butler-startup.sock", agent: "butler" })
+  it("has the product prepare its packaged bundle before the daemon starts", async () => {
+    await importDaemonEntryWithHabitDispatch({ socketPath: "/tmp/ouro-product-startup.sock", agent: "caretaker" })
 
-    expect(sanctuaryPackageManagementMocks.resolve).toHaveBeenCalledTimes(1)
-    expect(sanctuaryPackageManagementMocks.resolve).toHaveBeenCalledWith(expect.objectContaining({ managedAgents: ["butler"], argv: ["node", "daemon-entry.js", "--socket", "/tmp/ouro-butler-startup.sock"] }))
+    expect(productMocks.startup).toHaveBeenCalledTimes(1)
+    expect(productMocks.startup).toHaveBeenCalledWith(expect.objectContaining({ managedAgents: ["caretaker"], argv: ["node", "daemon-entry.js", "--socket", "/tmp/ouro-product-startup.sock"] }))
     // preflight runs at entry and again after credential bootstrap, with prepare between them
-    expect(sanctuaryPackageManagementMocks.require).toHaveBeenCalledTimes(2)
-    expect(sanctuaryPackageManagementMocks.prepare).toHaveBeenCalledTimes(1)
-    expect(sanctuaryPackageManagementMocks.require.mock.invocationCallOrder[1]).toBeLessThan(sanctuaryPackageManagementMocks.prepare.mock.invocationCallOrder[0]!)
+    expect(productMocks.preflight).toHaveBeenCalledTimes(2)
+    expect(productMocks.prepare).toHaveBeenCalledTimes(1)
+    expect(productMocks.preflight.mock.invocationCallOrder[1]).toBeLessThan(productMocks.prepare.mock.invocationCallOrder[0]!)
   })
 
   async function importDaemonEntryWithPulseDispatch(options: {
@@ -813,19 +795,14 @@ describe("daemon entrypoint", () => {
       nativeHabitMatch: (agent: string, habitName: string) => boolean
       schedulerFireVerifier: (command: unknown) => unknown
     }
-    expect(daemonOptions.nativeHabitMatch("sanctuary", "sanctuary-health")).toBe(true)
-    expect(daemonOptions.nativeHabitMatch("slugger", "sanctuary-health")).toBe(false)
-    expect(daemonOptions.nativeHabitMatch("sanctuary", "other")).toBe(false)
-    await expect(daemonOptions.nativeHabitRunner({ agent: "slugger", habitName: "sanctuary-health" })).resolves.toBeNull()
-    await expect(daemonOptions.nativeHabitRunner({ agent: "sanctuary", habitName: "other" })).resolves.toBeNull()
-    await expect(daemonOptions.nativeHabitRunner({ agent: "sanctuary", habitName: "sanctuary-health" })).resolves.toEqual({ ok: true, message: "health:sanctuary" })
-    // With no Supercronic to attest, a cron-fingerprint run cannot record its liveness receipt.
-    sanctuaryAcceptanceMocks.marker = { label: "unit-16f-cron-fingerprint", scenarioHandleDigest: "a".repeat(64) }
-    try {
-      await expect((daemonOptions.nativeHabitRunner as (input: unknown) => Promise<unknown>)({
-        agent: "sanctuary", habitName: "sanctuary-health", trigger: "cron", occurrenceId: "cron:slot", runnerId: "runner-0", schedulerOrigin: { occurrenceId: "cron:slot" },
-      })).rejects.toThrow("supervisor provenance is unavailable")
-    } finally { sanctuaryAcceptanceMocks.marker = null }
+    expect(daemonOptions.nativeHabitMatch("caretaker", "house-health")).toBe(true)
+    expect(daemonOptions.nativeHabitMatch("slugger", "house-health")).toBe(false)
+    expect(daemonOptions.nativeHabitMatch("caretaker", "other")).toBe(false)
+    await expect(daemonOptions.nativeHabitRunner({ agent: "slugger", habitName: "house-health" })).resolves.toBeNull()
+    await expect(daemonOptions.nativeHabitRunner({ agent: "caretaker", habitName: "other" })).resolves.toBeNull()
+    await expect(daemonOptions.nativeHabitRunner({ agent: "caretaker", habitName: "house-health" })).resolves.toEqual({ ok: true, message: "health:caretaker" })
+    // With no Supercronic to attest, the habit's run is told there is no scheduler snapshot.
+    expect(productMocks.runHabit.mock.calls.at(-1)![0].schedulerSnapshot()).toBeNull()
     expect(() => daemonOptions.schedulerFireVerifier({ kind: "scheduler.fire" })).toThrow("Supercronic scheduler is unavailable")
     expect(daemonOptions.senseManager.listSenseRows()).toEqual([])
     expect(daemonOptions.scheduler.listJobs()).toEqual([])
@@ -996,47 +973,41 @@ describe("daemon entrypoint", () => {
     })
     expect(process.exit).toHaveBeenCalledWith(1)
 
-    const schedulerCommand = { kind: "habit.scheduler-fire", agent: "sanctuary", habitName: "sanctuary-health" }
+    const schedulerCommand = { kind: "habit.scheduler-fire", agent: "caretaker", habitName: "house-health" }
     expect(daemonOptions.schedulerFireVerifier(schedulerCommand)).toEqual({ schedulerRunId: "run-1", occurrenceId: "occurrence-1" })
-    expect(sanctuaryAcceptanceMocks.verifyFire).toHaveBeenCalledWith(schedulerCommand, expect.objectContaining({ childPid: 42, scenarioHandleDigest: null, identityKey: "k".repeat(43), crontabPath: expect.stringMatching(/scheduler\/sanctuary\.crontab$/u) }))
+    expect(schedulerFireMocks.verifyFire).toHaveBeenCalledWith(schedulerCommand, expect.objectContaining({ childPid: 42, scenarioHandleDigest: null, identityKey: "k".repeat(43), crontabPath: expect.stringMatching(/scheduler\/caretaker\.crontab$/u) }))
     const schedulerOrigin = { schedulerRunId: "run-1", occurrenceId: "occurrence-1" }
-    daemonOptions.schedulerFireConsumer(schedulerOrigin, { agent: "sanctuary", habitName: "sanctuary-health" })
-    expect(sanctuaryAcceptanceMocks.consumeFire).toHaveBeenCalledWith(expect.stringMatching(/slugger\.ouro$/u), "sanctuary-health", schedulerOrigin)
+    daemonOptions.schedulerFireConsumer(schedulerOrigin, { agent: "caretaker", habitName: "house-health" })
+    expect(schedulerFireMocks.consumeFire).toHaveBeenCalledWith(expect.stringMatching(/slugger\.ouro$/u), "house-health", schedulerOrigin)
 
-    sanctuaryAcceptanceMocks.marker = { label: "unit-16f-cron-fingerprint", scenarioHandleDigest: "a".repeat(64) }
+    productMocks.scenario = "a".repeat(64)
     expect(daemonOptions.schedulerFireVerifier(schedulerCommand)).toEqual({ schedulerRunId: "run-1", occurrenceId: "occurrence-1" })
-    // The Butler's habit binds the fire to the acceptance run in progress; a habit that is not the product's binds none.
-    expect(sanctuaryAcceptanceMocks.verifyFire).toHaveBeenLastCalledWith(schedulerCommand, expect.objectContaining({ scenarioHandleDigest: "a".repeat(64) }))
+    // The product's habit binds the fire to the acceptance run in progress; a habit that is not the product's binds none.
+    expect(schedulerFireMocks.verifyFire).toHaveBeenLastCalledWith(schedulerCommand, expect.objectContaining({ scenarioHandleDigest: "a".repeat(64) }))
     daemonOptions.schedulerFireVerifier({ ...schedulerCommand, habitName: "other" })
-    expect(sanctuaryAcceptanceMocks.verifyFire).toHaveBeenLastCalledWith(expect.anything(), expect.objectContaining({ scenarioHandleDigest: null }))
-    runSanctuaryHealthHabitMock.mockImplementationOnce(async (_agent, options: any) => {
-      options.acceptanceMetrics.onPrivateTurnStart()
-      options.acceptanceMetrics.onProviderInvocation()
-      await expect(options.submitEvidence({ source: "sanctuary-health", eventId: "books" })).resolves.toEqual({ shouldWake: true })
+    expect(schedulerFireMocks.verifyFire).toHaveBeenLastCalledWith(expect.anything(), expect.objectContaining({ scenarioHandleDigest: null }))
+    productMocks.runHabit.mockImplementationOnce(async (input: any) => {
+      expect(input.schedulerSnapshot()).toEqual({ childPid: 42, schemaVersion: "supercronic-supervisor-snapshot-v1" })
+      await expect(input.submitExternalEvent({ source: "house-health", eventId: "books" })).resolves.toEqual({ shouldWake: true })
       return { ok: true, message: "acceptance health" }
     })
-    await expect(daemonOptions.nativeHabitRunner({
-      agent: "sanctuary", habitName: "sanctuary-health", trigger: "cron", occurrenceId: "occurrence-1", runnerId: "runner-1", schedulerOrigin,
-    })).resolves.toEqual({ ok: true, message: "acceptance health" })
-    expect(sanctuaryAcceptanceMocks.recordReceipt).toHaveBeenCalledWith(expect.objectContaining({ occurrenceId: "occurrence-1", runnerId: "runner-1", providerInvocationCount: 1, privateTurnCount: 1 }))
-    expect(handleCommand).toHaveBeenCalledWith(expect.objectContaining({ kind: "external.event.submit", source: "sanctuary-health", eventId: "books" }))
+    const cronRun = { agent: "caretaker", habitName: "house-health", trigger: "cron", occurrenceId: "occurrence-1", runnerId: "runner-1", schedulerOrigin }
+    await expect(daemonOptions.nativeHabitRunner(cronRun)).resolves.toEqual({ ok: true, message: "acceptance health" })
+    expect(productMocks.runHabit).toHaveBeenLastCalledWith(expect.objectContaining(cronRun))
+    expect(handleCommand).toHaveBeenCalledWith(expect.objectContaining({ kind: "external.event.submit", source: "house-health", eventId: "books" }))
 
     handleCommand.mockResolvedValueOnce({ ok: false, error: "evidence rejected" } as never)
-    runSanctuaryHealthHabitMock.mockImplementationOnce(async (_agent, options: any) => options.submitEvidence({ source: "sanctuary-health", eventId: "books" }))
+    productMocks.runHabit.mockImplementationOnce(async (input: any) => input.submitExternalEvent({ source: "house-health", eventId: "books" }))
     await expect(daemonOptions.nativeHabitRunner({
-      agent: "sanctuary", habitName: "sanctuary-health",
+      agent: "caretaker", habitName: "house-health",
     })).rejects.toThrow("evidence rejected")
     handleCommand.mockResolvedValueOnce({ ok: false } as never)
-    runSanctuaryHealthHabitMock.mockImplementationOnce(async (_agent, options: any) => options.submitEvidence({ source: "sanctuary-health", eventId: "books" }))
+    productMocks.runHabit.mockImplementationOnce(async (input: any) => input.submitExternalEvent({ source: "house-health", eventId: "books" }))
     await expect(daemonOptions.nativeHabitRunner({
-      agent: "sanctuary", habitName: "sanctuary-health",
-    })).rejects.toThrow("sanctuary-health could not submit its external event")
+      agent: "caretaker", habitName: "house-health",
+    })).rejects.toThrow("house-health could not submit its external event")
 
-    sanctuaryAcceptanceMocks.readCursor.mockReturnValueOnce(null)
-    await expect(daemonOptions.nativeHabitRunner({
-      agent: "sanctuary", habitName: "sanctuary-health", trigger: "cron", occurrenceId: "occurrence-2", runnerId: "runner-2", schedulerOrigin,
-    })).rejects.toThrow("supervisor provenance is unavailable")
-    sanctuaryAcceptanceMocks.marker = null
+    productMocks.scenario = null
     expect(processManagerOptions.agents[0]?.getRuntimeCredentialBootstrap()).toMatchObject({
       agentName: "slugger",
       runtimeConfig: { mailroom: { mailboxAddress: "slugger@ouro.bot" } },
@@ -1106,7 +1077,7 @@ describe("daemon entrypoint", () => {
     await importDaemonEntry()
 
     await vi.waitFor(() => expect(checkAgentConfigWithProviderHealth).toHaveBeenCalledWith("slugger", expect.any(String), { pingProvider: expect.any(Function) }))
-    expect(sanctuaryPackageManagementMocks.prepare).not.toHaveBeenCalled()
+    expect(productMocks.prepare).not.toHaveBeenCalled()
     expect(start).not.toHaveBeenCalled()
     expect(refreshContextLossSentinel).not.toHaveBeenCalled()
 
@@ -1610,18 +1581,18 @@ describe("daemon entrypoint", () => {
     expect(processManagerSendToAgent).not.toHaveBeenCalled()
   })
 
-  it("routes every Sanctuary health scheduler source through the native habit command", async () => {
+  it("routes the product's own habit from every scheduler source through the native habit command", async () => {
     const { schedulerOptions, sendDaemonCommand } = await importDaemonEntryWithHabitDispatch({
-      socketPath: "/tmp/ouro-sanctuary-health-poke.sock",
-      agent: "sanctuary",
+      socketPath: "/tmp/ouro-house-health-poke.sock",
+      agent: "caretaker",
     })
 
-    schedulerOptions.onHabitFire("sanctuary-health", "overdue", { occurrenceId: "overdue:first-run:15m" })
+    schedulerOptions.onHabitFire("house-health", "overdue", { occurrenceId: "overdue:first-run:15m" })
 
-    expect(sendDaemonCommand).toHaveBeenCalledWith("/tmp/ouro-sanctuary-health-poke.sock", {
+    expect(sendDaemonCommand).toHaveBeenCalledWith("/tmp/ouro-house-health-poke.sock", {
       kind: "habit.poke",
-      agent: "sanctuary",
-      habitName: "sanctuary-health",
+      agent: "caretaker",
+      habitName: "house-health",
       trigger: "overdue",
       occurrenceId: "overdue:first-run:15m",
     })

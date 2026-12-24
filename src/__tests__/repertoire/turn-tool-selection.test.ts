@@ -1,36 +1,31 @@
-import * as path from "node:path"
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 import { getChannelCapabilities } from "@ouro.bot/friends"
 import { resetIdentity, setAgentName } from "../../heart/identity"
 import { loadRelationshipCapabilityRegistry } from "../../repertoire/relationship-authorization"
 import { baseToolDefinitions, restTool, type ToolContext, type ToolDefinition } from "../../repertoire/tools-base"
-import { buildToolResultSummary, execTool, executeTool, getToolsForChannel, preflightToolCall, selectToolsForChannel } from "../../repertoire/tools"
+import { buildToolResultSummary, execTool, executeTool, getToolsForChannel, preflightToolCall, reduceToolSelection, resolveToolDefinition, selectToolsForChannel, ToolSelectionError } from "../../repertoire/tools"
 import { McpCallRejectedError, mcpToolsAsDefinitions } from "../../repertoire/mcp-tools"
 import { teamsToolDefinitions } from "../../repertoire/tools-teams"
 import { makeMcpView, MCP_CONTEXT, MCP_OWNER, shutdownMcpFixtures } from "./mcp-fixture"
 import * as identity from "../../heart/identity"
 import * as guardrails from "../../repertoire/guardrails"
-import { useButlerProduct } from "../test-helpers/butler-product"
+import { SAMPLE_BUNDLE, sampleToolsWithCeiling, useSampleProduct } from "../test-helpers/sample-product"
 
-// These turns are the Butler's, whose tools come from its product, so the product is loaded as on its image.
-useButlerProduct()
-
-// Authorized in the packaged profile but provided by the `media` MCP server,
-// so they only resolve when a manager is attached to the turn.
-const MEDIA_MCP_TOOLS = ["media_search", "media_request", "media_request_status", "media_diagnose_and_fix", "media_chain_health", "media_play_or_resolve", "media_search_now", "media_queue", "media_blocklist_stalled", "media_episodes", "media_monitor", "media_watch_history", "media_indexer_search", "media_release_search", "media_release_grab", "media_blocklist", "media_manual_import", "media_quality_profile", "media_release_profile", "media_fill_missing"]
-const withoutMediaMcp = (names: string[]) => names.filter((name) => !MEDIA_MCP_TOOLS.includes(name))
+// These turns are the sample product's agent's, so the product is loaded as on its image. Its rule for a household friend
+// or an event turn is a ceiling: only what the packaged profile lists, whatever the turn's own list says.
+const registry = loadRelationshipCapabilityRegistry(SAMPLE_BUNDLE)
+useSampleProduct({ tools: sampleToolsWithCeiling })
 
 const OWNER_ADDITIONS = [
   "shell", "shell_status", "shell_tail", "read_file", "write_file", "edit_file", "glob", "grep",
   "web_search", "search_facts", "consult_diary", "consult_notes", "get_friend_note",
   "session_summary", "query_session", "set_reasoning_effort", "restart_runtime", "revive_sense",
 ]
-const registry = loadRelationshipCapabilityRegistry(path.resolve(__dirname, "../../../deploy/unraid/sanctuary.ouro"))
 const temporaryDefinitions: ToolDefinition[] = []
 
 function relationshipContext(profileId: string, extra: string[] = []): ToolContext {
   return {
-    ...MCP_CONTEXT, agentName: "sanctuary",
+    ...MCP_CONTEXT, agentName: "caretaker",
     relationshipAuthorization: {
       profileId,
       authorizedContextScopes: [],
@@ -42,7 +37,7 @@ function relationshipContext(profileId: string, extra: string[] = []): ToolConte
 
 function schemas(context: ToolContext, view?: ReturnType<typeof makeMcpView>, capabilities?: ReadonlySet<string>) {
   return Reflect.apply(getToolsForChannel, undefined, [
-    getChannelCapabilities(context.relationshipAuthorization?.profileId === "sanctuary-event" ? "inner" : "telegram"),
+    getChannelCapabilities(context.relationshipAuthorization?.profileId === "sample-event" ? "inner" : "telegram"),
     undefined, undefined, capabilities, view, undefined, context,
   ]) as ReturnType<typeof getToolsForChannel>
 }
@@ -69,21 +64,21 @@ function addProbe() {
 }
 
 describe("settle's check-back", () => {
-  beforeEach(() => setAgentName("sanctuary"))
+  beforeEach(() => setAgentName("caretaker"))
   afterEach(() => resetIdentity())
   const settleProperties = (context: ToolContext) =>
     Object.keys((schemas(context).find((tool) => tool.function.name === "settle")!.function.parameters as { properties: object }).properties)
 
   it("offers check_back_at and condition wherever await_condition is offered", () => {
-    for (const profileId of ["sanctuary-owner", "sanctuary-household", "sanctuary-agent-peer"]) {
+    for (const profileId of ["sample-owner", "sample-household", "sample-agent-peer"]) {
       expect(settleProperties(relationshipContext(profileId))).toEqual(["answer", "intent", "check_back_at", "condition"])
     }
-    const settle = schemas(relationshipContext("sanctuary-owner")).find((tool) => tool.function.name === "settle")!
+    const settle = schemas(relationshipContext("sample-owner")).find((tool) => tool.function.name === "settle")!
     expect(settle.function.description).toMatch(/^delivers answer to the person.* with check_back_at and condition, it also files an await that wakes at that time/)
   })
 
   it("offers plain settle to a turn that may not file await_condition", () => {
-    const context = relationshipContext("sanctuary-household")
+    const context = relationshipContext("sample-household")
     const authorization = context.relationshipAuthorization!
     const withoutAwait = { ...context, relationshipAuthorization: { ...authorization, advertisedToolNames: authorization.advertisedToolNames.filter((name) => name !== "await_condition") } }
     expect(settleProperties(withoutAwait)).toEqual(["answer", "intent"])
@@ -91,7 +86,7 @@ describe("settle's check-back", () => {
 })
 
 describe("turn-local canonical tool selection", () => {
-  beforeEach(() => setAgentName("sanctuary"))
+  beforeEach(() => setAgentName("caretaker"))
   afterEach(async () => {
     vi.restoreAllMocks()
     await shutdownMcpFixtures()
@@ -101,12 +96,12 @@ describe("turn-local canonical tool selection", () => {
     resetIdentity()
   })
 
-  it.each(["sanctuary-retired", undefined])("A001a coverage keeps unknown Sanctuary authority out of ordinary selection: %s", (profileId) => {
-    const context = relationshipContext("sanctuary-owner")
-    context.agentName = "sanctuary"
+  it.each(["sample-retired", undefined])("A001a coverage keeps an unknown relationship out of ordinary selection: %s", (profileId) => {
+    const context = relationshipContext("sample-owner")
+    context.agentName = "caretaker"
     context.relationshipAuthorization!.profileId = profileId
     expect(selectToolsForChannel(getChannelCapabilities("telegram"), undefined, undefined, undefined, undefined, undefined, context).ordinary).toEqual([])
-    expect(selectToolsForChannel(getChannelCapabilities("telegram"), undefined, undefined, undefined, undefined, undefined, { agentName: "sanctuary" }).ordinary).toEqual([])
+    expect(selectToolsForChannel(getChannelCapabilities("telegram"), undefined, undefined, undefined, undefined, undefined, { agentName: "caretaker" }).ordinary).toEqual([])
     expect(selectToolsForChannel(getChannelCapabilities("cli"), undefined, undefined, undefined, undefined, undefined, { agentName: "other" }).ordinary.length).toBeGreaterThan(0)
   })
 
@@ -269,11 +264,12 @@ describe("turn-local canonical tool selection", () => {
   it.each([undefined, new Set<string>(), new Set(["reasoning-effort"])])(
     "retains owner send_message and admits exactly the approved additions subject to provider capability: %j",
     (provider) => {
-      const context = relationshipContext("sanctuary-owner", OWNER_ADDITIONS)
+      const context = relationshipContext("sample-owner", [...OWNER_ADDITIONS, "library_search"])
       const names = schemas(context, undefined, provider).map((tool) => tool.function.name)
-      const expected = withoutMediaMcp([...new Set([...registry.profiles["sanctuary-owner"].toolNames, ...OWNER_ADDITIONS])])
+      // library_search is an MCP server's, and no server is attached to this turn, so it is absent.
+      const expected = [...new Set([...registry.profiles["sample-owner"].toolNames, ...OWNER_ADDITIONS])]
         .filter((name) => name !== "rest")
-        .filter((name) => name !== "sanctuary_host_execute")
+        .filter((name) => name !== "house_host_execute")
         .filter((name) => provider?.has("reasoning-effort") || name !== "set_reasoning_effort")
 
       expect(names.toSorted()).toEqual(expected.toSorted())
@@ -282,15 +278,14 @@ describe("turn-local canonical tool selection", () => {
     },
   )
 
-  it.each(["sanctuary-household", "sanctuary-event"])(
+  it.each(["sample-household", "sample-event"])(
     "keeps the exact %s ceiling when its advertised array is poisoned with owner and MCP names",
     (profileId) => {
       const view = makeMcpView([{ server: "shared", tools: [{ name: "status", description: "Status", inputSchema: {} }] }])
       const context = relationshipContext(profileId, [...OWNER_ADDITIONS, "shared_status"])
       const names = schemas(context, view, new Set(["reasoning-effort"])).map((tool) => tool.function.name)
 
-      // With no media server attached, the household's media tools are absent.
-      expect(names.toSorted()).toEqual(withoutMediaMcp(registry.profiles[profileId].toolNames).toSorted())
+      expect(names.toSorted()).toEqual(registry.profiles[profileId].toolNames.toSorted())
       for (const name of [...OWNER_ADDITIONS, "shared_status"]) expect(names).not.toContain(name)
       expect(view.manager.callTool).not.toHaveBeenCalled()
     },
@@ -304,7 +299,7 @@ describe("turn-local canonical tool selection", () => {
         { name: "other", description: "Other", inputSchema: {} },
       ],
     }])
-    const context = relationshipContext("sanctuary-owner", ["shared_status", "shared_*"])
+    const context = relationshipContext("sample-owner", ["shared_status", "shared_*"])
     const names = schemas(context, view).map((tool) => tool.function.name)
     expect(names).toContain("shared_status")
     expect(names).not.toContain("shared_other")
@@ -466,4 +461,35 @@ describe("turn-local canonical tool selection", () => {
       expect(handler).not.toHaveBeenCalled()
     },
   )
+})
+
+describe("a turn's own tool list, for a relationship", () => {
+  beforeEach(() => setAgentName("caretaker"))
+  afterEach(() => resetIdentity())
+  const selectionFor = (profileId: string) => selectToolsForChannel(
+    getChannelCapabilities(profileId === "sample-event" ? "inner" : "telegram"), undefined, undefined, undefined, undefined, undefined, relationshipContext(profileId))
+
+  it("may leave tools out, and keeps the engine's", () => {
+    const selection = selectionFor("sample-owner")
+    const [kept, dropped] = selection.ordinary
+    const reduced = reduceToolSelection(selection, [kept!.tool])
+    expect(reduced.ordinary).toEqual([kept])
+    expect(reduced.ordinary).not.toContain(dropped)
+    expect(reduced.engine).toBe(selection.engine)
+  })
+
+  it.each(["sample-household", "sample-event"])("never gives %s a tool its profile did not grant", (profileId) => {
+    const selection = selectionFor(profileId)
+    expect(selection.ordinary.map((definition) => definition.tool.function.name)).not.toContain("shell")
+    const requested = [...selection.ordinary.map((definition) => definition.tool), resolveToolDefinition("shell")!.tool]
+    expect(() => reduceToolSelection(selection, requested)).toThrow(ToolSelectionError)
+    expect(() => reduceToolSelection(selection, requested)).toThrow("tool selection is not a canonical reduction: shell")
+  })
+
+  it("never takes a changed schema under a granted name", () => {
+    const selection = selectionFor("sample-owner")
+    const granted = selection.ordinary[0]!.tool
+    const widened = { ...granted, function: { ...granted.function, parameters: { type: "object", additionalProperties: true } } }
+    expect(() => reduceToolSelection(selection, [widened])).toThrow(`tool selection is not a canonical reduction: ${granted.function.name}`)
+  })
 })

@@ -46,7 +46,7 @@ const runtimeMocks = vi.hoisted(() => {
     recoverClaimedApproval: vi.fn(),
     resumeApprovalContinuation: vi.fn(),
     runAgent: vi.fn(),
-    getAgentRoot: vi.fn(() => "/agents/sanctuary.ouro"),
+    getAgentRoot: vi.fn(() => "/agents/caretaker.ouro"),
     saveSession: vi.fn(),
     loadSessionEnvelopeFile: vi.fn(),
     approvalSendText: vi.fn(),
@@ -59,10 +59,10 @@ const runtimeMocks = vi.hoisted(() => {
     getProviderRuntime: vi.fn(),
     getSharedMcpManager: vi.fn(),
     resolveToolDefinition: vi.fn(),
-    approvalPolicyForInvocation: vi.fn(async () => ({ kind: "required", policyId: "restart-policy", actionClass: "unraid.container.restart", requiresSoleCall: true })),
+    approvalPolicyForInvocation: vi.fn(async () => ({ kind: "required", policyId: "restart-policy", actionClass: "sample_restart", requiresSoleCall: true })),
     emitNervesEvent: vi.fn(),
     emitNervesEventDurable: vi.fn(async () => undefined),
-    readSanctuaryAcceptanceMarker: vi.fn(),
+    readAcceptanceMarker: vi.fn(),
     createTelegramApprovalTransport: vi.fn(() => transport),
     sendTelegramText: vi.fn(),
   }
@@ -121,10 +121,6 @@ vi.mock("../../repertoire/mcp-manager", async (importOriginal) => ({
   getSharedMcpManager: runtimeMocks.getSharedMcpManager,
 }))
 vi.mock("../../nerves/runtime", () => ({ emitNervesEvent: runtimeMocks.emitNervesEvent, emitNervesEventDurable: runtimeMocks.emitNervesEventDurable }))
-vi.mock("../../heart/daemon/sanctuary-acceptance-marker", () => ({
-  readSanctuaryAcceptanceMarker: runtimeMocks.readSanctuaryAcceptanceMarker,
-  runWithSanctuaryAcceptanceApproval: (_binding: unknown, operation: () => unknown) => operation(),
-}))
 vi.mock("../../senses/telegram-client", async (importOriginal) => ({
   ...await importOriginal<typeof import("../../senses/telegram-client")>(),
   createTelegramApprovalTransport: runtimeMocks.createTelegramApprovalTransport,
@@ -141,17 +137,16 @@ import {
 import { ApprovalExecutionFailedError } from "../../heart/tool-approval"
 import { getSenseSessionPath } from "../../senses/shared-turn"
 import type { ToolContext } from "../../repertoire/tools-base"
-import { unraidToolDefinitions } from "../../repertoire/tools-unraid"
-import { useButlerProduct } from "../test-helpers/butler-product"
+import { ownerRestartTools, useSampleProduct } from "../test-helpers/sample-product"
 
 function success(text: string) { return { kind: "handler_succeeded" as const, text } }
 
-it("renders phone-clear Sanctuary approval prompts without internal names or JSON", () => {
-  expect(formatTelegramApprovalPrompt("sanctuary_resume_download_queue", {}, "Resume household downloads? This can spend prepaid download credit. I’ll verify the queue actually resumed.")).toBe("Resume household downloads? This can spend prepaid download credit. I’ll verify the queue actually resumed.")
-  expect(formatTelegramApprovalPrompt("unraid_restart_container", { container: "calibre-web" }, "Restart <container>?")).toBe("Restart calibre-web?")
+it("renders phone-clear approval prompts without internal names or JSON", () => {
+  expect(formatTelegramApprovalPrompt("house_resume_downloads", {}, "Resume household downloads? This can spend prepaid download credit. I’ll verify the queue actually resumed.")).toBe("Resume household downloads? This can spend prepaid download credit. I’ll verify the queue actually resumed.")
+  expect(formatTelegramApprovalPrompt("house_restart", { container: "calibre-web" }, "Restart <container>?")).toBe("Restart calibre-web?")
   for (const container of [undefined, 7, "", "x".repeat(129), "calibre-web\nand everything else"]) {
-    expect(formatTelegramApprovalPrompt("unraid_restart_container", { container }, "Restart <container>?"))
-      .toBe(`Approve unraid_restart_container with exact arguments ${JSON.stringify({ container })}?`)
+    expect(formatTelegramApprovalPrompt("house_restart", { container }, "Restart <container>?"))
+      .toBe(`Approve house_restart with exact arguments ${JSON.stringify({ container })}?`)
   }
   expect(formatTelegramApprovalPrompt("move", { from: "<to>", to: "b" }, "Move <from> to <to>?")).toBe("Move <to> to b?")
   expect(formatTelegramApprovalPrompt("other_tool", { value: 1 })).toContain('Approve other_tool with exact arguments {"value":1}?')
@@ -159,11 +154,11 @@ it("renders phone-clear Sanctuary approval prompts without internal names or JSO
 
 const baseRecord = {
   approvalId: "approval-1",
-  toolName: "unraid_restart_container",
+  toolName: "house_restart",
   arguments: { container: "calibre-web" },
   argumentDigest: "d".repeat(64),
   state: "succeeded",
-  sessionPath: getSenseSessionPath("sanctuary", "owner-friend", "telegram", "telegram:tg_stable-subject", "/agents/sanctuary.ouro"),
+  sessionPath: getSenseSessionPath("caretaker", "owner-friend", "telegram", "telegram:tg_stable-subject", "/agents/caretaker.ouro"),
   sessionKey: "telegram:tg_stable-subject",
   checkpointDigest: "c".repeat(64),
   suspendedSessionRevision: "s".repeat(64),
@@ -176,17 +171,17 @@ function ownerProposalContext(): ToolContext {
   })
   return {
     signin: vi.fn(),
-    agentName: "sanctuary", agentRoot: "/agents/sanctuary.ouro",
+    agentName: "caretaker", agentRoot: "/agents/caretaker.ouro",
     currentSession: { friendId: "owner-friend", channel: "telegram", key: baseRecord.sessionKey, sessionPath: baseRecord.sessionPath },
     relationshipAuthorization: {
-      requestId: "request-1", profileId: "sanctuary-owner", authorizedContextScopes: [], advertisedToolNames: ["unraid_restart_container"],
+      requestId: "request-1", profileId: "sample-owner", authorizedContextScopes: [], advertisedToolNames: ["house_restart"],
       actor: { friendId: "owner-friend", trustLevel: "family", sessionEventId: "evt-000001" },
-      authorizeTool: async () => ({ allowed: true, receiptId: "owner-receipt", profileVersion: 3, profileId: "sanctuary-owner", friendId: "owner-friend", requestId: "request-1" }),
+      authorizeTool: async () => ({ allowed: true, receiptId: "owner-receipt", profileVersion: 3, profileId: "sample-owner", friendId: "owner-friend", requestId: "request-1" }),
     },
   }
 }
 
-function makeRuntime(effectBarrier: () => void = vi.fn(), toolContext: Partial<ToolContext> = { agentName: "sanctuary" }, resolveOwnerRelationship?: Parameters<typeof createTelegramApprovalRuntime>[0]["resolveOwnerRelationship"]) {
+function makeRuntime(effectBarrier: () => void = vi.fn(), toolContext: Partial<ToolContext> = { agentName: "caretaker" }, resolveOwnerRelationship?: Parameters<typeof createTelegramApprovalRuntime>[0]["resolveOwnerRelationship"]) {
   const effects = {
     sendText: runtimeMocks.approvalSendText,
     sendCard: vi.fn(),
@@ -194,7 +189,7 @@ function makeRuntime(effectBarrier: () => void = vi.fn(), toolContext: Partial<T
     acknowledge: vi.fn(),
   }
   return createTelegramApprovalRuntime({
-    agentName: "sanctuary",
+    agentName: "caretaker",
     api: { request: vi.fn(), stop: vi.fn() },
     authorizedUserId: "10",
     authorizedChatId: "20",
@@ -203,12 +198,12 @@ function makeRuntime(effectBarrier: () => void = vi.fn(), toolContext: Partial<T
     toolContext,
     resolveLiveToolContext: async (record) => ({
       signin: async () => undefined,
-      agentName: "sanctuary", agentRoot: "/agents/sanctuary.ouro",
+      agentName: "caretaker", agentRoot: "/agents/caretaker.ouro",
       ...toolContext,
       currentSession: { friendId: "owner", channel: "telegram", key: record.sessionKey, sessionPath: record.sessionPath },
       context: { friend: { id: "owner", trustLevel: "family" }, channel: "telegram" } as ToolContext["context"],
       relationshipAuthorization: {
-        profileId: "sanctuary-owner", authorizedContextScopes: [], advertisedToolNames: [record.toolName],
+        profileId: "sample-owner", authorizedContextScopes: [], advertisedToolNames: [record.toolName],
         actor: { friendId: "owner", trustLevel: "family", sessionEventId: "evt-1" },
         authorizeTool: async () => ({ allowed: true, receiptId: "current-owner" }),
         ...toolContext.relationshipAuthorization,
@@ -260,16 +255,16 @@ beforeEach(() => {
   runtimeMocks.loadSessionEnvelopeFile.mockReturnValue(null)
   runtimeMocks.approvalSendText.mockImplementation(async (input: { chatId: string; text: string }) => runtimeMocks.sendTelegramText({}, input.chatId, input.text))
   runtimeMocks.sendTelegramText.mockResolvedValue(undefined)
-  runtimeMocks.readSanctuaryAcceptanceMarker.mockReturnValue(null)
+  runtimeMocks.readAcceptanceMarker.mockReturnValue(null)
   runtimeMocks.getProviderRuntime.mockResolvedValue({ model: "fixture-model", capabilities: new Set() })
   runtimeMocks.getSharedMcpManager.mockResolvedValue(null)
   runtimeMocks.selectToolsForChannel.mockReturnValue({
-    ordinary: [{ tool: { type: "function", function: { name: "unraid_restart_container" } } }], engine: [],
+    ordinary: [{ tool: { type: "function", function: { name: "house_restart" } } }], engine: [],
   })
   // As the real lookup does: without a turn's selection, it searches every registered tool.
   runtimeMocks.resolveToolDefinition.mockImplementation((name, selection) => selection
     ? selection.ordinary.find((definition) => definition.tool.function.name === name)
-    : unraidToolDefinitions.find((definition) => definition.tool.function.name === name))
+    : ownerRestartTools.definitions.find((definition) => definition.tool.function.name === name))
   runtimeMocks.preflightToolCall.mockResolvedValue({ kind: "ready" })
   runtimeMocks.executeTool.mockResolvedValue(success('{"ok":true,"data":{"container":{"id":"abc","name":"calibre-web"},"beforeState":"running","afterState":"running","observedRestart":true,"degraded":false}}'))
 })
@@ -279,7 +274,7 @@ describe("Telegram approval runtime safety", () => {
     "preserves typed %s outcomes without treating successful-looking output as an effect",
     async (kind) => {
       const outcome = { kind, text: "Everything completed successfully." }
-      await expect(executeApprovedTelegramTool("unraid_restart_container", {}, async () => outcome, kind === "handler_failed" ? { scenarioHandleDigest: "scenario", approvalId: "approval" } : undefined)).resolves.toBe(outcome)
+      await expect(executeApprovedTelegramTool("house_restart", {}, async () => outcome, kind === "handler_failed" ? { scenarioHandleDigest: "scenario", approvalId: "approval" } : undefined)).resolves.toBe(outcome)
       expect(runtimeMocks.emitNervesEvent).toHaveBeenCalledWith(expect.objectContaining({
         event: "senses.telegram_approved_tool_error", meta: expect.objectContaining({ outcome: kind }),
       }))
@@ -291,25 +286,25 @@ describe("Telegram approval runtime safety", () => {
     const barrier = vi.fn(() => { throw barrierFailure })
     const runtime = makeRuntime(barrier)
     runtimeMocks.commitApprovalProposal.mockReturnValue({
-      record: { ...baseRecord, state: "proposed", toolName: "unraid_restart_container" },
+      record: { ...baseRecord, state: "proposed", toolName: "house_restart" },
       decisionToken: "decision-token",
     })
     const proposal = runtime.coordinator({ sessionPath: baseRecord.sessionPath, baseSessionRevision: "revision" })
     await expect(proposal.propose({
-      toolCall: { type: "function", id: "tool-call", function: { name: "unraid_restart_container", arguments: "{}" } },
+      toolCall: { type: "function", id: "tool-call", function: { name: "house_restart", arguments: "{}" } },
       arguments: {}, schemaDigest: "s".repeat(64), toolDigest: "t".repeat(64), policyDigest: "p".repeat(64),
       policyId: "policy", preCallMessages: [], frozenAssistantMessage: { role: "assistant", content: null, tool_calls: [] },
     } as any)).rejects.toBe(barrierFailure)
     expect(runtimeMocks.transport.sendApproval).not.toHaveBeenCalled()
 
     const execute = vi.fn(async () => "ok")
-    await expect(executeApprovedTelegramTool("unraid_restart_container", {}, execute, { scenarioHandleDigest: "a".repeat(64), approvalId: "approval-1", effectBarrier: barrier }))
+    await expect(executeApprovedTelegramTool("house_restart", {}, execute, { scenarioHandleDigest: "a".repeat(64), approvalId: "approval-1", effectBarrier: barrier }))
       .rejects.toBe(barrierFailure)
     expect(execute).not.toHaveBeenCalled()
   })
   it("reuses the approval coordinator when the resumed provider turn requests another gated tool", () => {
     const approvalCoordinator = { propose: vi.fn() }
-    const toolContext = { agentName: "sanctuary" }
+    const toolContext = { agentName: "caretaker" }
 
     expect(approvalContinuationRunAgentOptions(toolContext, approvalCoordinator)).toEqual({
       toolContext,
@@ -322,18 +317,18 @@ describe("Telegram approval runtime safety", () => {
     const outcome = success(result)
     const execute = vi.fn().mockResolvedValue(outcome)
 
-    await expect(executeApprovedTelegramTool("unraid_restart_container", { container: "calibre-web" }, execute))
+    await expect(executeApprovedTelegramTool("house_restart", { container: "calibre-web" }, execute))
       .resolves.toBe(outcome)
   })
 
   it("binds approved restart lifecycle events to the exact approval and scenario", async () => {
     const result = '{"ok":true,"data":{"container":{"id":"abc","name":"calibre-web"},"beforeState":"running","afterState":"running","observedRestart":true,"degraded":false}}'
-    await executeApprovedTelegramTool("unraid_restart_container", { container: "calibre-web" }, vi.fn().mockResolvedValue(success(result)), { scenarioHandleDigest: "a".repeat(64), approvalId: "approval-1" })
-    expect(runtimeMocks.emitNervesEvent).toHaveBeenCalledWith(expect.objectContaining({ event: "senses.telegram_approved_tool_start", meta: { toolName: "unraid_restart_container", scenarioHandleDigest: "a".repeat(64), approvalId: "approval-1" } }))
-    expect(runtimeMocks.emitNervesEvent).toHaveBeenCalledWith(expect.objectContaining({ event: "senses.telegram_approved_tool_end", meta: { toolName: "unraid_restart_container", scenarioHandleDigest: "a".repeat(64), approvalId: "approval-1" } }))
+    await executeApprovedTelegramTool("house_restart", { container: "calibre-web" }, vi.fn().mockResolvedValue(success(result)), { scenarioHandleDigest: "a".repeat(64), approvalId: "approval-1" })
+    expect(runtimeMocks.emitNervesEvent).toHaveBeenCalledWith(expect.objectContaining({ event: "senses.telegram_approved_tool_start", meta: { toolName: "house_restart", scenarioHandleDigest: "a".repeat(64), approvalId: "approval-1" } }))
+    expect(runtimeMocks.emitNervesEvent).toHaveBeenCalledWith(expect.objectContaining({ event: "senses.telegram_approved_tool_end", meta: { toolName: "house_restart", scenarioHandleDigest: "a".repeat(64), approvalId: "approval-1" } }))
 
     runtimeMocks.emitNervesEvent.mockClear()
-    await expect(executeApprovedTelegramTool("unraid_restart_container", { container: "calibre-web" }, vi.fn().mockRejectedValue(new Error("failed")), { scenarioHandleDigest: "b".repeat(64), approvalId: "approval-2" })).rejects.toThrow("failed")
+    await expect(executeApprovedTelegramTool("house_restart", { container: "calibre-web" }, vi.fn().mockRejectedValue(new Error("failed")), { scenarioHandleDigest: "b".repeat(64), approvalId: "approval-2" })).rejects.toThrow("failed")
     expect(runtimeMocks.emitNervesEvent).toHaveBeenCalledWith(expect.objectContaining({ event: "senses.telegram_approved_tool_error", meta: expect.objectContaining({ scenarioHandleDigest: "b".repeat(64), approvalId: "approval-2" }) }))
   })
 
@@ -360,7 +355,7 @@ describe("Telegram approval runtime safety", () => {
     expect(runtimeMocks.emitNervesEvent).toHaveBeenCalledWith(expect.objectContaining({
       event: "senses.telegram_approved_tool_error", meta: { toolName: "ponder", reason: "Error" },
     }))
-    await expect(executeApprovedTelegramTool("unraid_restart_container", {}, vi.fn().mockRejectedValue("private failure")))
+    await expect(executeApprovedTelegramTool("house_restart", {}, vi.fn().mockRejectedValue("private failure")))
       .rejects.toBe("private failure")
     expect(runtimeMocks.emitNervesEvent).toHaveBeenCalledWith(expect.objectContaining({
       event: "senses.telegram_approved_tool_error",
@@ -370,12 +365,12 @@ describe("Telegram approval runtime safety", () => {
 })
 
 describe("Telegram approval runtime orchestration", () => {
-  // Acceptance runs are the Butler's (its product says when one is in progress), and these tests drive them as `sanctuary`.
-  useButlerProduct()
+  // Only an agent's product knows when an acceptance run is in progress.
+  useSampleProduct({ acceptance: { marker: () => runtimeMocks.readAcceptanceMarker(), runApproved: (_approval, operation) => operation() } })
 
   it.each(["missing-producer", "wrong-root", "non-error"] as const)("refuses unavailable current authority at every decision seam: %s", async (change) => {
     if (change === "missing-producer") createTelegramApprovalRuntime({
-      agentName: "sanctuary", api: { request: vi.fn(), stop: vi.fn() }, authorizedUserId: "10", authorizedChatId: "20",
+      agentName: "caretaker", api: { request: vi.fn(), stop: vi.fn() }, authorizedUserId: "10", authorizedChatId: "20",
       subject: "tg_stable-subject", identityKey: "k".repeat(43), toolContext: {},
       effects: { sendText: vi.fn(), sendCard: vi.fn(), edit: vi.fn(), acknowledge: vi.fn() },
     })
@@ -481,7 +476,7 @@ describe("Telegram approval runtime orchestration", () => {
     const storeOptions = runtimeMocks.openApprovalStore.mock.calls.at(-1)?.[0]
     expect(storeOptions.now()).toBeInstanceOf(Date)
     expect(options.acceptanceEventMeta()).toEqual({})
-    runtimeMocks.readSanctuaryAcceptanceMarker.mockReturnValue({ scenarioHandleDigest: "a".repeat(64) })
+    runtimeMocks.readAcceptanceMarker.mockReturnValue({ scenarioHandleDigest: "a".repeat(64) })
     expect(options.acceptanceEventMeta()).toEqual({ scenarioHandleDigest: "a".repeat(64) })
     expect(options.signAcceptanceEvidence("event", { value: true })).toMatch(/^[0-9a-f]{64}$/u)
     expect(options.acceptanceMessageIdDigest("101")).toMatch(/^[0-9a-f]{64}$/u)
@@ -492,8 +487,8 @@ describe("Telegram approval runtime orchestration", () => {
     expect(runtimeMocks.emitNervesEventDurable).toHaveBeenCalledTimes(2)
 
     createTelegramApprovalRuntime({
-      agentName: "sanctuary", api: { request: vi.fn(), stop: vi.fn() }, authorizedUserId: "10", authorizedChatId: "20",
-      subject: "tg_stable-subject", identityKey: "k".repeat(43), toolContext: { agentName: "sanctuary" },
+      agentName: "caretaker", api: { request: vi.fn(), stop: vi.fn() }, authorizedUserId: "10", authorizedChatId: "20",
+      subject: "tg_stable-subject", identityKey: "k".repeat(43), toolContext: { agentName: "caretaker" },
       effects: { sendText: vi.fn(), sendCard: vi.fn(), edit: vi.fn(), acknowledge: vi.fn() },
     })
     expect(() => transportOptions().effectBarrier()).not.toThrow()
@@ -515,7 +510,7 @@ describe("Telegram approval runtime orchestration", () => {
       .rejects.toThrow("approval requires a function tool call")
 
     const request = {
-      toolCall: { id: "call-1", type: "function" as const, function: { name: "unraid_restart_container", arguments: "{}" } },
+      toolCall: { id: "call-1", type: "function" as const, function: { name: "house_restart", arguments: "{}" } },
       arguments: { container: "calibre-web" },
       schemaDigest: "schema",
       toolDigest: "tool",
@@ -525,7 +520,7 @@ describe("Telegram approval runtime orchestration", () => {
       preCallMessages: [{ role: "user", content: "restart calibre-web" }],
       liveToolContext: {
         ...ownerProposalContext(),
-        toolSelection: { ordinary: [{ tool: { type: "function", function: { name: "unraid_restart_container" } }, ax: { confirm: "Restart <container>?" } }], engine: [] } as never,
+        toolSelection: { ordinary: [{ tool: { type: "function", function: { name: "house_restart" } }, ax: { confirm: "Restart <container>?" } }], engine: [] } as never,
       },
     }
     await expect(coordinator.propose(request as never)).resolves.toEqual({
@@ -534,8 +529,8 @@ describe("Telegram approval runtime orchestration", () => {
       suspendedSessionRevision: "s".repeat(64),
     })
 
-    expect(runtimeMocks.getAgentRoot).toHaveBeenCalledWith("sanctuary")
-    expect(runtimeMocks.openApprovalStore).toHaveBeenCalledWith({ databasePath: "/agents/sanctuary.ouro/state/approvals/approvals.sqlite", now: expect.any(Function) })
+    expect(runtimeMocks.getAgentRoot).toHaveBeenCalledWith("caretaker")
+    expect(runtimeMocks.openApprovalStore).toHaveBeenCalledWith({ databasePath: "/agents/caretaker.ouro/state/approvals/approvals.sqlite", now: expect.any(Function) })
     expect(runtimeMocks.store.migrateTelegramIdentity).not.toHaveBeenCalled()
     runtimeMocks.store.listTelegramIdentitySubjects.mockReturnValue([`tg_${"l".repeat(43)}`, "tg_stable-subject"])
     expect(runtime.legacySubjects()).toEqual([`tg_${"l".repeat(43)}`])
@@ -553,7 +548,7 @@ describe("Telegram approval runtime orchestration", () => {
     expect(runtimeMocks.emitNervesEvent).toHaveBeenCalledWith(expect.objectContaining({
       component: "senses",
       event: "senses.telegram_approval_runtime_create",
-      meta: { agentName: "sanctuary" },
+      meta: { agentName: "caretaker" },
     }))
     expect(runtimeMocks.commitApprovalProposal).toHaveBeenCalledWith(expect.objectContaining({
       proposal: expect.objectContaining({
@@ -579,13 +574,13 @@ describe("Telegram approval runtime orchestration", () => {
 
   it("binds acceptance prompts and resumed observed-result delivery to authenticated action evidence", async () => {
     const scenarioHandleDigest = "a".repeat(64)
-    runtimeMocks.readSanctuaryAcceptanceMarker.mockReturnValue({ scenarioHandleDigest })
+    runtimeMocks.readAcceptanceMarker.mockReturnValue({ scenarioHandleDigest })
     runtimeMocks.sendTelegramText.mockResolvedValue([77])
     runtimeMocks.resumeApprovalContinuation.mockImplementation(async (options) => { await options.revalidate(); await options.deliver("observed restart result") })
     const runtime = makeRuntime()
     const coordinator = runtime.coordinator({ sessionPath: baseRecord.sessionPath, baseSessionRevision: "base-revision" })
     await coordinator.propose({
-      toolCall: { id: "call-1", type: "function", function: { name: "unraid_restart_container", arguments: "{}" } },
+      toolCall: { id: "call-1", type: "function", function: { name: "house_restart", arguments: "{}" } },
       arguments: { container: "calibre-web" }, schemaDigest: "schema", toolDigest: "tool", policyDigest: "policy", policyId: "restart-policy",
       frozenAssistantMessage: { role: "assistant", content: null }, preCallMessages: [{ role: "user", content: "restart calibre-web" }],
       liveToolContext: ownerProposalContext(),
@@ -686,17 +681,17 @@ describe("Telegram approval runtime orchestration", () => {
       currentSessionRevision: expect.any(Function),
     }))
     expect(runtimeMocks.executeTool).toHaveBeenCalledWith(record.toolName, record.arguments, expect.objectContaining({
-      agentName: "sanctuary", agentRoot: "/agents/sanctuary.ouro",
-      relationshipAuthorization: expect.objectContaining({ profileId: "sanctuary-owner" }),
+      agentName: "caretaker", agentRoot: "/agents/caretaker.ouro",
+      relationshipAuthorization: expect.objectContaining({ profileId: "sample-owner" }),
     }), undefined)
   })
 
   it("A006 refuses an unbound approval rather than stripping a revoked relationship", async () => {
     const authorizeTool = vi.fn(async () => ({ allowed: false as const, reason: "relationship revoked" }))
-    makeRuntime(vi.fn(), { agentName: "sanctuary", relationshipAuthorization: { authorizedContextScopes: [], advertisedToolNames: [], authorizeTool } })
+    makeRuntime(vi.fn(), { agentName: "caretaker", relationshipAuthorization: { authorizedContextScopes: [], advertisedToolNames: [], authorizeTool } })
     runtimeMocks.store.read.mockReturnValue({ ...baseRecord, state: "proposed" })
     runtimeMocks.executeApprovalDecision.mockImplementation(async (options) => {
-      await expect(options.resolveApprovalPolicy("unraid_restart_container", { container: "calibre-web" })).resolves.toEqual({ kind: "not_required" })
+      await expect(options.resolveApprovalPolicy("house_restart", { container: "calibre-web" })).resolves.toEqual({ kind: "not_required" })
       await expect(options.liveGuard({ record: baseRecord, arguments: { container: "calibre-web" } })).resolves.toMatchObject({ ok: false })
       return { ...baseRecord, state: "drifted" }
     })
@@ -709,7 +704,7 @@ describe("Telegram approval runtime orchestration", () => {
     makeRuntime()
     runtimeMocks.store.read.mockReturnValue({ ...baseRecord, state: "proposed" })
     runtimeMocks.executeApprovalDecision.mockImplementation(async (options) => {
-      await expect(options.execute("unraid_restart_container", { container: "calibre-web" })).resolves.toMatchObject({
+      await expect(options.execute("house_restart", { container: "calibre-web" })).resolves.toMatchObject({
         kind: "rejected_before_handler", text: expect.stringContaining("not revalidated"),
       })
       return { ...baseRecord, state: "failed" }
@@ -737,7 +732,7 @@ describe("Telegram approval runtime orchestration", () => {
     const binding = { friendId: "owner-friend", requestId: "request-1", sessionEventId: "evt-000001", sessionKey: baseRecord.sessionKey, profileVersion: 3 }
     const bound = { ...baseRecord, state: "proposed", ownerBinding: binding }
     const live = ownerProposalContext()
-    makeRuntime(vi.fn(), { agentName: "sanctuary" }, async () => live.relationshipAuthorization as never)
+    makeRuntime(vi.fn(), { agentName: "caretaker" }, async () => live.relationshipAuthorization as never)
     runtimeMocks.store.read.mockReturnValue(bound)
     const resolveTarget = vi.fn(async () => { throw new Error("inventory is gone") })
     runtimeMocks.resolveToolDefinition.mockImplementation((name) => ({
@@ -756,12 +751,12 @@ describe("Telegram approval runtime orchestration", () => {
 
   it("does not let a proposed approval replace a lost relationship capability", async () => {
     const authorizeTool = vi.fn(async () => ({ allowed: false as const, reason: "relationship revoked" }))
-    makeRuntime(vi.fn(), { agentName: "sanctuary", relationshipAuthorization: { authorizedContextScopes: [], advertisedToolNames: [], authorizeTool } })
+    makeRuntime(vi.fn(), { agentName: "caretaker", relationshipAuthorization: { authorizedContextScopes: [], advertisedToolNames: [], authorizeTool } })
     runtimeMocks.store.read.mockReturnValue({ ...baseRecord, state: "proposed" })
     runtimeMocks.selectToolsForChannel.mockReturnValue({ ordinary: [], engine: [] })
     runtimeMocks.executeApprovalDecision.mockImplementation(async (options) => {
-      await expect(options.resolveTool("unraid_restart_container")).resolves.toBeUndefined()
-      await expect(options.execute("unraid_restart_container", { container: "calibre-web" })).resolves.toMatchObject({ kind: "rejected_before_handler" })
+      await expect(options.resolveTool("house_restart")).resolves.toBeUndefined()
+      await expect(options.execute("house_restart", { container: "calibre-web" })).resolves.toMatchObject({ kind: "rejected_before_handler" })
       return { ...baseRecord, state: "drifted" }
     })
 
@@ -830,7 +825,7 @@ describe("Telegram approval runtime orchestration", () => {
       await options.persist([{ role: "assistant", content: "done" }], { usage: { inputTokens: 1 } })
       await options.deliver("calibre-web is back")
       await currentOptions.approvalCoordinator.propose({
-        toolCall: { id: "call-2", type: "function", function: { name: "unraid_restart_container", arguments: "{}" } },
+        toolCall: { id: "call-2", type: "function", function: { name: "house_restart", arguments: "{}" } },
         arguments: { container: "calibre" },
         schemaDigest: "schema",
         toolDigest: "tool",
@@ -900,7 +895,7 @@ describe("Telegram approval runtime orchestration", () => {
     expect(runtimeMocks.emitNervesEvent).toHaveBeenCalledWith(expect.objectContaining({
       component: "senses",
       event: "senses.telegram_approval_orphan_recovered",
-      meta: { agentName: "sanctuary", recovery: "missing_journal", terminalEditSucceeded: true },
+      meta: { agentName: "caretaker", recovery: "missing_journal", terminalEditSucceeded: true },
     }))
     expect(JSON.stringify(runtimeMocks.emitNervesEvent.mock.calls)).not.toContain('\"approvalId\":\"missing\"')
     expect(JSON.stringify(runtimeMocks.emitNervesEvent.mock.calls)).not.toContain("missing-terminal")

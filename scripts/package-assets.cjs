@@ -2,11 +2,7 @@ const fs = require("fs")
 const path = require("path")
 
 const REQUIRED_PACKAGE_ASSET_PATHS = [
-  "dist/heart/daemon/sanctuary-authority-root-lifecycle.js",
-  "dist/heart/daemon/sanctuary-telegram-authority-entry.js",
-  "dist/heart/daemon/sanctuary-host-supervisor-entry.js",
   "assets/bluebubbles-host",
-  "assets/sanctuary-host-launcher.sh",
   "RepairGuide.ouro/agent.json",
   "RepairGuide.ouro/psyche/IDENTITY.md",
   "RepairGuide.ouro/psyche/SOUL.md",
@@ -14,42 +10,6 @@ const REQUIRED_PACKAGE_ASSET_PATHS = [
   "RepairGuide.ouro/skills/diagnose-stacked-typed-issues.md",
   "RepairGuide.ouro/skills/diagnose-sync-blocked.md",
   "RepairGuide.ouro/skills/diagnose-vault-expired.md",
-  "deploy/unraid/Dockerfile",
-  "deploy/unraid/audit-container-spec.sh",
-  "deploy/unraid/README.txt",
-  "deploy/unraid/container-runtime.json",
-  "deploy/unraid/sanctuary-authority-service.sh",
-  "deploy/unraid/sanctuary-authority-installation.json",
-  "deploy/unraid/ouro-events/emit-event.mjs",
-  "deploy/unraid/ouro-events/bootstrap-spool.sh",
-  "deploy/unraid/ouro-events/emit-usenet-event.sh",
-  "deploy/unraid/ouro-events/usenet-health.sh",
-  "deploy/unraid/ouro-events/install-usenet-guard.sh",
-  "deploy/unraid/sanctuary-acceptance-harness.sh",
-  "deploy/unraid/sanctuary-unit16-host-broker.mjs",
-  "deploy/unraid/sanctuary-deployment-target.mjs",
-  "deploy/unraid/sanctuary-unit18-target-audit.sh",
-  "deploy/unraid/sanctuary-unit16-run.sh",
-  "deploy/unraid/sanctuary-acceptance-adapter.sh",
-  "deploy/unraid/sanctuary-acceptance-contract.json",
-  "deploy/unraid/sanctuary.xml",
-  "deploy/unraid/sanctuary.ouro/agent.json",
-  "deploy/unraid/sanctuary.ouro/bundle-meta.json",
-  "deploy/unraid/sanctuary.ouro/provider-readiness.json",
-  "deploy/unraid/sanctuary.ouro/tool-profiles.json",
-  "deploy/unraid/sanctuary.ouro/state/policy/steward.json",
-  "deploy/unraid/migrate-sanctuary-bundle.mjs",
-  "deploy/unraid/docker-man-template-transaction.mjs",
-  "deploy/unraid/docker-man-template-xml.cjs",
-  "deploy/unraid/sanctuary.ouro/arc/README.md",
-  "deploy/unraid/sanctuary.ouro/habits/sanctuary-health.md",
-  "deploy/unraid/sanctuary.ouro/awaiting/house-care-sweep.md",
-  "deploy/unraid/sanctuary.ouro/product/PRODUCT.md",
-  "deploy/unraid/sanctuary.ouro/psyche/ASPIRATIONS.md",
-  "deploy/unraid/sanctuary.ouro/psyche/IDENTITY.md",
-  "deploy/unraid/sanctuary.ouro/psyche/LORE.md",
-  "deploy/unraid/sanctuary.ouro/psyche/SOUL.md",
-  "deploy/unraid/sanctuary.ouro/psyche/TACIT.md",
   // The mailbox doors ouro-actions generated, copied beside the code that reads them (scripts/copy-action-doors.cjs).
   ...require("./copy-action-doors.cjs").SHIPPED_ACTION_DOOR_PATHS,
   // The Ouro AX kit programs declared as entry points, built into dist/ouro-ax (scripts/build-ouro-ax.cjs).
@@ -60,9 +20,6 @@ const REQUIRED_PACKAGE_ASSET_PATHS = [
 ]
 
 const REQUIRED_PACKAGE_ASSET_SOURCES = {
-  "dist/heart/daemon/sanctuary-authority-root-lifecycle.js": "src/heart/daemon/sanctuary-authority-root-lifecycle.ts",
-  "dist/heart/daemon/sanctuary-telegram-authority-entry.js": "src/heart/daemon/sanctuary-telegram-authority-entry.ts",
-  "dist/heart/daemon/sanctuary-host-supervisor-entry.js": "src/heart/daemon/sanctuary-host-supervisor-entry.ts",
   // The build copies the generated mailbox doors into dist (scripts/copy-action-doors.cjs).
   ...require("./copy-action-doors.cjs").ACTION_DOOR_SOURCES,
   // The build compiles the Ouro AX kit programs into dist/ouro-ax (scripts/build-ouro-ax.cjs).
@@ -80,7 +37,6 @@ const DISALLOWED_PACKAGE_ASSET_PATH_PREFIXES = [
 
 const PACKAGE_PAYLOAD_PATH_PREFIXES = [
   "assets/",
-  "deploy/unraid/",
   "dist/",
   "RepairGuide.ouro/",
   "SerpentGuide.ouro/",

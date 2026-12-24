@@ -11,7 +11,7 @@ import { FileA2ATaskStore } from "../../a2a/task-store"
 import type { A2AJsonRpcRequest, A2AJsonRpcResponse, A2ATask } from "../../a2a/types"
 import { FriendResolver, FileFriendStore } from "@ouro.bot/friends"
 import { loadProduct } from "../../heart/product/active"
-import { product as butlerProduct } from "../../products/butler"
+import { SAMPLE_PRODUCT_PATH, sampleProduct } from "../test-helpers/sample-product"
 
 let tmp: TmpBundleHandle | null = null
 let server: A2AServerHandle | null = null
@@ -797,11 +797,11 @@ describe("A2A core substrate", () => {
 
 describe("defaultA2APort", () => {
   it("gives a product's agent the port its first name gave, under either name", () => {
-    loadProduct("/opt/ouro/dist/products/butler.js", () => ({ product: butlerProduct }))
-    expect(defaultA2APort("sanctuary")).toBe(18940)
-    expect(defaultA2APort("butler")).toBe(18940)
-    expect(defaultA2APort("slugger")).not.toBe(18940)
+    loadProduct(SAMPLE_PRODUCT_PATH, () => ({ product: sampleProduct }))
+    expect(defaultA2APort("old-caretaker")).toBe(18937)
+    expect(defaultA2APort("caretaker")).toBe(18937)
+    expect(defaultA2APort("slugger")).not.toBe(18937)
     loadProduct(undefined)
-    expect(defaultA2APort("butler")).toBe(18972)
+    expect(defaultA2APort("caretaker")).toBe(18920)
   })
 })

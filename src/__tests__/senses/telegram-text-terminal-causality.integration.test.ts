@@ -19,7 +19,7 @@ vi.mock("../../heart/identity", async () => {
   const actual = await vi.importActual<typeof import("../../heart/identity")>("../../heart/identity")
   return {
     ...actual,
-    getAgentName: () => "sanctuary",
+    getAgentName: () => "caretaker",
     getAgentRoot: () => harness.agentRoot,
     getAgentStateRoot: () => path.join(harness.agentRoot, "state"),
     loadAgentConfig: () => JSON.parse(fs.readFileSync(path.join(harness.agentRoot, "agent.json"), "utf8")),
@@ -46,25 +46,29 @@ import { resetIdentity } from "../../heart/identity"
 import { loadSessionEnvelopeFile } from "../../heart/session-events"
 import { saveSession } from "../../mind/context"
 import { createTelegramSenseApp, opaqueTelegramSubject } from "../../senses/telegram"
-import { butlerOwnerSession } from "../../products/butler-telegram"
+import { sampleOwnerSession, sampleProduct, useSampleProduct } from "../test-helpers/sample-product"
 import { getSenseSessionPath } from "../../senses/shared-turn"
 import type { TelegramInboundMessage, TelegramLongPollOptions } from "../../senses/telegram-client"
 import * as nervesRuntime from "../../nerves/runtime"
 import type { ProviderRuntime } from "../../heart/core"
-import { useButlerProduct } from "../test-helpers/butler-product"
 
 const DRAFT = "Yes, I can see titles like The Pitt."
 const MID_TURN = "i found the shelf — checking the final count now"
 const FINAL = "Yes, the shelf is visible again. I can see 11,870 movies and episodes."
 const OLD_ANSWER = "UNMISTAKABLE OLD ANSWER THAT MUST NEVER RETURN"
-const CATALOG_RESULT = JSON.stringify({
+const STATUS_RESULT = JSON.stringify({
   ok: true,
   data: { totalItems: 11_870, matchedItems: 1, items: [{ untrustedTitle: "The Pitt" }] },
 })
 
 describe("Telegram text-terminal delivery causality", () => {
-  // The Butler's image: its product sets the owner's and household's turn contracts.
-  useButlerProduct()
+  // The product sets the turn's contract: a question about the library must read the house before it answers.
+  useSampleProduct({ senses: { telegram: { ...sampleProduct.senses!.telegram!, turnContracts: async ({ profileId, userMessage, advertisedToolNames }) => ({
+    contracts: profileId === "sample-owner" && userMessage.includes("library") && advertisedToolNames.includes("house_status") ? [{
+      names: ["house_status"], requireSuccessfulResults: true, retryMessage: "Read the house before answering.",
+      validateRequiredToolResult: (name, result) => name === "house_status" && JSON.parse(result).ok === true,
+    }] : [],
+  }) } } })
 
   let originalArgv: string[]
   const identityKey = "k".repeat(43)
@@ -77,9 +81,9 @@ describe("Telegram text-terminal delivery causality", () => {
 
   beforeEach(async () => {
     originalArgv = process.argv
-    process.argv = [...process.argv, "--agent", "sanctuary"]
+    process.argv = [...process.argv, "--agent", "caretaker"]
     harness.agentRoot = fs.mkdtempSync(path.join(os.tmpdir(), "telegram-text-terminal-causality-"))
-    fs.cpSync(path.resolve("deploy/unraid/sanctuary.ouro"), harness.agentRoot, { recursive: true })
+    fs.cpSync(path.resolve("src/__tests__/fixtures/sample-product/bundle.ouro"), harness.agentRoot, { recursive: true })
     harness.runAgent.mockReset()
     resetConfigCache()
     const now = "2026-09-05T12:00:00.000Z"
@@ -89,7 +93,7 @@ describe("Telegram text-terminal delivery causality", () => {
       trustLevel: "family",
       admissionState: "active",
       initiativePolicy: "proactive",
-      capabilityProfileId: "sanctuary-owner",
+      capabilityProfileId: "sample-owner",
       externalIds: [{ provider: "telegram-user", externalId: subject, linkedAt: now }],
       tenantMemberships: [],
       toolPreferences: {},
@@ -111,8 +115,8 @@ describe("Telegram text-terminal delivery causality", () => {
   function createAuthorizedApp(apiRequest: ReturnType<typeof vi.fn>) {
     let onMessage!: (message: TelegramInboundMessage) => Promise<void>
     const app = createTelegramSenseApp({
-      ownerSession: butlerOwnerSession,
-      agentName: "sanctuary",
+      ownerSession: sampleOwnerSession,
+      agentName: "caretaker",
       credentials: { botToken, authorizedUserId: userId, authorizedChatId: chatId },
       identityKey,
       _agentRoot: harness.agentRoot,
@@ -133,9 +137,9 @@ describe("Telegram text-terminal delivery causality", () => {
       migrateIdentity: async () => undefined,
       resolveRelationshipAuthorization: vi.fn(async (input) => ({
         subject: { friendId: input.friendId, trustLevel: "family", admissionState: "active", initiativePolicy: "proactive" },
-        profileId: "sanctuary-owner",
+        profileId: "sample-owner",
         authorizedContextScopes: ["household.status"],
-        advertisedToolNames: ["sanctuary_search_media_catalog", "settle"],
+        advertisedToolNames: ["house_status", "settle"],
         actor: { friendId: input.friendId, trustLevel: "family", sessionEventId: input.sessionEventId },
         authorizeTool: vi.fn(async () => ({ allowed: true })),
       } as any)),
@@ -176,17 +180,17 @@ describe("Telegram text-terminal delivery causality", () => {
     }
   })
 
-  it("A003 runs a rejected attempt through real core before one catalog receipt and one visible terminal", async () => {
+  it("A003 runs a rejected attempt through real core before one tool receipt and one visible terminal", async () => {
     const prior: any[] = [{ role: "system", content: "System" }]
     for (let index = 0; index < 12; index++) prior.push({ role: "user", content: `Old question ${index}` }, { role: "assistant", content: OLD_ANSWER })
-    const sessionPath = getSenseSessionPath("sanctuary", friendId, "telegram", sessionKey, harness.agentRoot)
+    const sessionPath = getSenseSessionPath("caretaker", friendId, "telegram", sessionKey, harness.agentRoot)
     fs.mkdirSync(path.dirname(sessionPath), { recursive: true })
     saveSession(sessionPath, prior)
-    const rejected = "REJECTED UNGROUNDED CATALOG DRAFT"
+    const rejected = "REJECTED UNGROUNDED DRAFT"
     const callerViews: any[][] = []
     const providerViews: any[][] = []
     const generated: any[][] = []
-    const execTool = vi.fn(async () => CATALOG_RESULT)
+    const execTool = vi.fn(async () => STATUS_RESULT)
     harness.runAgent.mockImplementationOnce(async (messages: any[], callbacks: any, channel: string, signal: AbortSignal | undefined, options: any) => {
       expect(messages.length).toBeGreaterThan(20)
       const ingress = messages.findLast((message) => message.role === "user")
@@ -202,7 +206,7 @@ describe("Telegram text-terminal delivery causality", () => {
           request.callbacks.onTextChunk(content)
           return {
             content,
-            toolCalls: step === 2 ? [{ id: "a003-catalog-read", name: "sanctuary_search_media_catalog", arguments: '{"query":""}' }] : [],
+            toolCalls: step === 2 ? [{ id: "a003-status-read", name: "house_status", arguments: '{}' }] : [],
             outputItems: [],
           }
         },
@@ -231,7 +235,7 @@ describe("Telegram text-terminal delivery causality", () => {
       const envelope = loadOnlySession()
       expect(JSON.stringify(envelope)).not.toContain(rejected)
       expect(JSON.stringify(envelope)).not.toContain("Missing required tool calls")
-      expect(envelope.events.filter((event) => event.role === "tool" && event.toolCallId === "a003-catalog-read")).toHaveLength(1)
+      expect(envelope.events.filter((event) => event.role === "tool" && event.toolCallId === "a003-status-read")).toHaveLength(1)
       const terminals = envelope.events.filter((event) => event.role === "assistant" && event.content === FINAL)
       expect(terminals).toHaveLength(1)
       const artifacts = readArtifacts()
@@ -246,13 +250,13 @@ describe("Telegram text-terminal delivery causality", () => {
     const nerves = vi.spyOn(nervesRuntime, "emitNervesEvent")
     const priorMessages: any[] = [{ role: "system", content: "System" }]
     for (let index = 0; index < 12; index++) priorMessages.push({ role: "user", content: `Old question ${index}` }, { role: "assistant", content: index === 11 ? OLD_ANSWER : `Old answer ${index}` })
-    const sessionPath = getSenseSessionPath("sanctuary", friendId, "telegram", sessionKey, harness.agentRoot)
+    const sessionPath = getSenseSessionPath("caretaker", friendId, "telegram", sessionKey, harness.agentRoot)
     fs.mkdirSync(path.dirname(sessionPath), { recursive: true })
     saveSession(sessionPath, priorMessages)
 
     harness.runAgent.mockImplementationOnce(async (messages: any[], callbacks: any, channel: string, _signal: AbortSignal | undefined, options: any) => {
       expect(channel).toBe("telegram")
-      expect(options.requiredToolCalls.names).toEqual(["sanctuary_search_media_catalog"])
+      expect(options.requiredToolCalls.names).toEqual(["house_status"])
       const preTrimCount = messages.length
       expect(preTrimCount).toBeGreaterThan(20)
       const currentIngress = messages.findLast((message) => message.role === "user")
@@ -265,15 +269,15 @@ describe("Telegram text-terminal delivery causality", () => {
         role: "assistant",
         content: DRAFT,
         tool_calls: [{
-          id: "catalog-call",
+          id: "status-call",
           type: "function",
-          function: { name: "sanctuary_search_media_catalog", arguments: JSON.stringify({ query: "" }) },
+          function: { name: "house_status", arguments: JSON.stringify({}) },
         }],
       })
-      callbacks.onToolStart("sanctuary_search_media_catalog", { query: "" })
-      expect(options.requiredToolCalls.validateRequiredToolResult("sanctuary_search_media_catalog", CATALOG_RESULT, { query: "" })).toBe(true)
-      messages.push({ role: "tool", tool_call_id: "catalog-call", content: CATALOG_RESULT })
-      callbacks.onToolEnd("sanctuary_search_media_catalog", "catalog visible", true)
+      callbacks.onToolStart("house_status", {})
+      expect(options.requiredToolCalls.validateRequiredToolResult("house_status", STATUS_RESULT, {})).toBe(true)
+      messages.push({ role: "tool", tool_call_id: "status-call", content: STATUS_RESULT })
+      callbacks.onToolEnd("house_status", "house read", true)
 
       callbacks.onModelStart()
       callbacks.onTextChunk(FINAL)

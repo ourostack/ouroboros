@@ -338,247 +338,19 @@ jobs:
           npm run test:e2e:ouro-bot-package
           npm run test:e2e:self-update
 
-  package-e2e-image:
-    if: github.event_name != 'schedule'
-    runs-on: ubuntu-latest
-    timeout-minutes: 40
-    steps:
-      - name: Checkout
-        uses: actions/checkout@v6
-        with:
-          fetch-depth: 0
-
-      - name: Setup Node
-        uses: actions/setup-node@v6
-        with:
-          node-version: 22
-          cache: npm
-
-      - name: Install Dependencies
-        run: bash scripts/ci-install.sh
-
-      - name: Build Packaged Unraid Image
-        run: |
-          PACKAGE_ROOT="$(mktemp -d)"
-          trap 'rm -rf "$PACKAGE_ROOT"' EXIT
-          npm pack --pack-destination "$PACKAGE_ROOT" >/dev/null
-          PACKAGE_TARBALL="$(find "$PACKAGE_ROOT" -maxdepth 1 -type f -name '*.tgz' -print -quit)"
-          test -n "$PACKAGE_TARBALL"
-          tar -xzf "$PACKAGE_TARBALL" -C "$PACKAGE_ROOT"
-          node scripts/package-assets.cjs "$PACKAGE_ROOT/package"
-          PACKAGE_VERSION="$(node -p "require('./package.json').version")"
-          docker build --pull --no-cache --file "$PACKAGE_ROOT/package/deploy/unraid/Dockerfile" --tag ouro-butler-package-smoke:"$PACKAGE_VERSION" "$PACKAGE_ROOT/package"
-          AUDIT_VERSION_IMAGE="ghcr.io/ourostack/ouroboros-butler:$PACKAGE_VERSION"
-          docker tag ouro-butler-package-smoke:"$PACKAGE_VERSION" "$AUDIT_VERSION_IMAGE"
-          docker run --rm --read-only --tmpfs /tmp:rw,noexec,nosuid,size=16m,mode=1777 --entrypoint /bin/sh ouro-butler-package-smoke:"$PACKAGE_VERSION" -ceu '
-            BW_VERIFY_ROOT="$(mktemp -d)"
-            trap '\''rm -rf -- "$BW_VERIFY_ROOT"'\'' 0
-            mkdir "$BW_VERIFY_ROOT/appdata"
-            printf "%s" "{}" >"$BW_VERIFY_ROOT/appdata/data.json"
-            test ! -e "/home/ouro/.config/Bitwarden CLI"
-            test "$(id -u)" = 10001
-            test "$(id -g)" = 10001
-            command -v bw >/dev/null
-            BW_VERSION="$(BITWARDENCLI_APPDATA_DIR="$BW_VERIFY_ROOT/appdata" bw --version 2>"$BW_VERIFY_ROOT/stderr")"
-            test ! -s "$BW_VERIFY_ROOT/stderr"
-            test "$BW_VERSION" = 2026.9.1
-            rm -rf -- "$BW_VERIFY_ROOT"
-            trap - 0
-            test ! -e "/home/ouro/.config/Bitwarden CLI"
-          '
-          docker run --rm --entrypoint node ouro-butler-package-smoke:"$PACKAGE_VERSION" -e '
-            const expected = process.argv[1]
-            const packageVersion = require("/opt/ouro/package.json").version
-            const shrinkwrap = require("/opt/ouro/npm-shrinkwrap.json")
-            if (packageVersion !== expected || shrinkwrap.version !== expected || shrinkwrap.packages[""].version !== expected) process.exit(1)
-            const Database = require("/opt/ouro/node_modules/better-sqlite3")
-            const db = new Database(":memory:")
-            if (db.prepare("SELECT 1 AS ready").get().ready !== 1) process.exit(1)
-            db.close()
-          ' "$PACKAGE_VERSION"
-          AUDIT_PERMISSION_ROOT="$PACKAGE_ROOT/audit-permissions"
-          mkdir "$AUDIT_PERMISSION_ROOT"
-          chmod 0700 "$AUDIT_PERMISSION_ROOT"
-          umask 077
-          AUDIT_IMAGE_ID="$(docker image inspect --format '{{.Id}}' ouro-butler-package-smoke:"$PACKAGE_VERSION")"
-          for AUDIT_SOURCE in \
-            /mnt/user/appdata/ouro-butler/runtime/.ouro-cli \
-            /mnt/user/appdata/ouro-butler/agent/sanctuary.ouro \
-            /boot/config/custom/ouro-events/spool \
-            /run/ouro-authority; do
-            test ! -e "$AUDIT_SOURCE"
-          done
-          sudo mkdir -p \
-            /mnt/user/appdata/ouro-butler/runtime/.ouro-cli \
-            /mnt/user/appdata/ouro-butler/agent/sanctuary.ouro \
-            /mnt/user/appdata/ouro-butler/trust/sanctuary \
-            /boot/config/custom/ouro-events/spool \
-            /run/ouro-authority
-          trap 'docker rm -f ouro-butler >/dev/null 2>&1 || true; sudo rm -rf -- /mnt/user/appdata/ouro-butler/runtime/.ouro-cli /mnt/user/appdata/ouro-butler/agent/sanctuary.ouro /mnt/user/appdata/ouro-butler/trust /boot/config/custom/ouro-events/spool /run/ouro-authority; sudo rm -rf -- "$PACKAGE_ROOT"' EXIT
-          AUDIT_ICON="https://raw.githubusercontent.com/ourostack/ouroboros/main/assets/ouroboros.png"
-          docker create --pull=never --name ouro-butler --network host --restart unless-stopped --user 10001:10001 \
-            --label net.unraid.docker.managed=dockerman \
-            --label "net.unraid.docker.icon=$AUDIT_ICON" \
-            --mount type=bind,src=/mnt/user/appdata/ouro-butler/runtime/.ouro-cli,dst=/home/ouro/.ouro-cli \
-            --mount type=bind,src=/mnt/user/appdata/ouro-butler/agent/sanctuary.ouro,dst=/home/ouro/AgentBundles/butler.ouro \
-            --mount type=bind,src=/boot/config/custom/ouro-events/spool,dst=/run/ouro-events,readonly \
-            --mount type=bind,src=/run/ouro-authority,dst=/run/ouro-authority,readonly \
-            --mount type=bind,src=/mnt/user/appdata/ouro-butler/trust/sanctuary,dst=/etc/ouro/trust/butler,readonly \
-            "$AUDIT_VERSION_IMAGE"
-          test "$(docker inspect --format '{{.Config.Image}}' ouro-butler)" = "$AUDIT_VERSION_IMAGE"
-          test "$(docker inspect --format '{{.Image}}' ouro-butler)" = "$AUDIT_IMAGE_ID"
-          docker inspect ouro-butler >"$AUDIT_PERMISSION_ROOT/container.json"
-          docker image inspect "$AUDIT_IMAGE_ID" >"$AUDIT_PERMISSION_ROOT/image.json"
-          cp "$PACKAGE_ROOT/package/deploy/unraid/container-runtime.json" "$AUDIT_PERMISSION_ROOT/container-runtime.json"
-          cp "$PACKAGE_ROOT/package/deploy/unraid/sanctuary.xml" "$AUDIT_PERMISSION_ROOT/sanctuary.xml"
-          node - "$AUDIT_PERMISSION_ROOT/sanctuary.xml" "$AUDIT_PERMISSION_ROOT/sanctuary.exact-image.xml" "$AUDIT_IMAGE_ID" <<'NODE'
-          const fs = require('fs')
-          const [source, destination, imageId] = process.argv.slice(2)
-          const template = fs.readFileSync(source, 'utf8')
-          const updated = template.replace(/<Repository>[^<]+<\/Repository>/u, `<Repository>${imageId}</Repository>`)
-          if (updated === template) throw new Error('staged template Repository was not replaced')
-          fs.writeFileSync(destination, updated)
-          NODE
-          chmod 0600 "$AUDIT_PERMISSION_ROOT"/*.json "$AUDIT_PERMISSION_ROOT"/*.xml
-          sudo chown root:root "$AUDIT_PERMISSION_ROOT"/*
-          if docker run --rm --network none --read-only --cap-drop ALL --security-opt no-new-privileges \
-            --mount "type=bind,src=$AUDIT_PERMISSION_ROOT/container.json,dst=/audit/container.json,readonly" \
-            --entrypoint /bin/cat ouro-butler-package-smoke:"$PACKAGE_VERSION" /audit/container.json >/dev/null 2>&1; then
-            echo "default image UID unexpectedly read the root-private audit input" >&2
-            exit 1
-          fi
-          set +e
-          EFFECTIVE_RESULT=$(docker run --rm --network none --user 0:0 --read-only --cap-drop ALL --security-opt no-new-privileges \
-            --entrypoint /opt/ouro/deploy/unraid/audit-container-spec.sh \
-            --mount "type=bind,src=$AUDIT_PERMISSION_ROOT/container.json,dst=/audit/container.json,readonly" \
-            --mount "type=bind,src=$AUDIT_PERMISSION_ROOT/image.json,dst=/audit/image.json,readonly" \
-            ouro-butler-package-smoke:"$PACKAGE_VERSION" \
-            --inspect /audit/container.json --image-inspect /audit/image.json --expected-image "$AUDIT_IMAGE_ID" --expected-image-reference "$AUDIT_VERSION_IMAGE" --expected-icon "$AUDIT_ICON" --mount-contract canonical-gateway \
-            2>&1)
-          AUDIT_STATUS=$?
-          set -e
-          test "$AUDIT_STATUS" = 0
-          printf '%s\n' "$EFFECTIVE_RESULT" | grep -F '"ok":true'
-          if printf '%s\n' "$EFFECTIVE_RESULT" | grep -F "inputs are unreadable"; then
-            echo "constrained root could not read effective audit inputs" >&2
-            exit 1
-          fi
-          set +e
-          PERSISTENT_RESULT=$(docker run --rm --network none --user 0:0 --read-only --cap-drop ALL --security-opt no-new-privileges \
-            --entrypoint /opt/ouro/deploy/unraid/audit-container-spec.sh \
-            --mount "type=bind,src=$AUDIT_PERMISSION_ROOT/sanctuary.xml,dst=/audit/sanctuary.xml,readonly" \
-            --mount "type=bind,src=$AUDIT_PERMISSION_ROOT/container-runtime.json,dst=/audit/container-runtime.json,readonly" \
-            ouro-butler-package-smoke:"$PACKAGE_VERSION" \
-            --persistent-template /audit/sanctuary.xml --runtime-policy /audit/container-runtime.json --expected-image-reference "$AUDIT_VERSION_IMAGE" --mount-contract canonical-gateway \
-            2>&1)
-          PERSISTENT_AUDIT_STATUS=$?
-          set -e
-          test "$PERSISTENT_AUDIT_STATUS" = 0
-          printf '%s\n' "$PERSISTENT_RESULT" | grep -F '"ok":true'
-          set +e
-          STAGED_RESULT=$(docker run --rm --network none --user 0:0 --read-only --cap-drop ALL --security-opt no-new-privileges \
-            --entrypoint /opt/ouro/deploy/unraid/audit-container-spec.sh \
-            --mount "type=bind,src=$AUDIT_PERMISSION_ROOT/sanctuary.exact-image.xml,dst=/audit/sanctuary.exact-image.xml,readonly" \
-            --mount "type=bind,src=$AUDIT_PERMISSION_ROOT/container-runtime.json,dst=/audit/container-runtime.json,readonly" \
-            ouro-butler-package-smoke:"$PACKAGE_VERSION" \
-            --template /audit/sanctuary.exact-image.xml --runtime-policy /audit/container-runtime.json --expected-image "$AUDIT_IMAGE_ID" --mount-contract canonical-gateway \
-            2>&1)
-          STAGED_AUDIT_STATUS=$?
-          set -e
-          test "$STAGED_AUDIT_STATUS" = 0
-          printf '%s\n' "$STAGED_RESULT" | grep -F '"ok":true'
-          if printf '%s\n' "$STAGED_RESULT" | grep -F "inputs are unreadable"; then
-            echo "constrained root could not read staged audit inputs" >&2
-            exit 1
-          fi
-          LEGACY_ALPHA742_IMAGE_ID=sha256:681449ad47a2621705cd339b481e6339236b31dc65e195b1cf5025d0f2191d7d
-          SNAPSHOT_ROOT="$PACKAGE_ROOT/legacy-snapshot"
-          SNAPSHOT_VERIFIER="$PACKAGE_ROOT/verify-snapshot.sh"
-          awk '
-            /^    verify_sanctuary_snapshot_provenance\(\) \{/ { active = 1 }
-            active {
-              ending = ($0 == "    }")
-              sub(/^    /, "")
-              print
-              if (ending) active = 0
-            }
-          ' "$PACKAGE_ROOT/package/deploy/unraid/README.txt" >"$SNAPSHOT_VERIFIER"
-          grep -Fq 'verify_sanctuary_snapshot_provenance() {' "$SNAPSHOT_VERIFIER"
-          sudo install -d -m 0700 -o 0 -g 0 \
-            "$SNAPSHOT_ROOT" \
-            "$SNAPSHOT_ROOT/runtime" \
-            "$SNAPSHOT_ROOT/agent" \
-            "$SNAPSHOT_ROOT/host" \
-            "$SNAPSHOT_ROOT/provenance" \
-            "$SNAPSHOT_ROOT/host/custom" \
-            "$SNAPSHOT_ROOT/host/custom/ouro-events"
-          for SNAPSHOT_FILE in \
-            "$SNAPSHOT_ROOT/host/inventory" \
-            "$SNAPSHOT_ROOT/host/go.butler-lines" \
-            "$SNAPSHOT_ROOT/host/crontab.butler-lines" \
-            "$SNAPSHOT_ROOT/host/global-state" \
-            "$SNAPSHOT_ROOT/provenance/image-id" \
-            "$SNAPSHOT_ROOT/provenance/container-inspect.json" \
-            "$SNAPSHOT_ROOT/provenance/image-inspect.json" \
-            "$SNAPSHOT_ROOT/provenance/package-version" \
-            "$SNAPSHOT_ROOT/provenance/manifest.sha256"; do
-            sudo install -m 0600 -o 0 -g 0 /dev/null "$SNAPSHOT_FILE"
-          done
-          sudo tee "$SNAPSHOT_ROOT/host/inventory" >/dev/null <<'EOF'
-          absent	custom/usenet_health.sh
-          absent	custom/ouro-events/bootstrap-spool.sh
-          absent	custom/ouro-events/emit-event.mjs
-          absent	custom/ouro-events/emit-usenet-event.sh
-          absent	custom/ouro-events/install-usenet-guard.sh
-          present	go.butler-lines
-          present	crontab.butler-lines
-          present	global-state
-          EOF
-          sudo tee "$SNAPSHOT_ROOT/host/global-state" >/dev/null <<'EOF'
-          go	absent	-	0
-          crontab	absent	-	0
-          EOF
-          printf '%s\n' "$LEGACY_ALPHA742_IMAGE_ID" | sudo tee "$SNAPSHOT_ROOT/provenance/image-id" >/dev/null
-          printf '[{"Image":"%s"}]\n' "$LEGACY_ALPHA742_IMAGE_ID" | sudo tee "$SNAPSHOT_ROOT/provenance/container-inspect.json" >/dev/null
-          printf '[{"Id":"%s","Config":{"Labels":{}}}]\n' "$LEGACY_ALPHA742_IMAGE_ID" | sudo tee "$SNAPSHOT_ROOT/provenance/image-inspect.json" >/dev/null
-          printf '%s\n' "$PACKAGE_VERSION" | sudo tee "$SNAPSHOT_ROOT/provenance/package-version" >/dev/null
-          sudo sh -ceu 'cd "$1"; find runtime agent host provenance -xdev -type f ! -path provenance/manifest.sha256 -exec sha256sum -- {} + | LC_ALL=C sort -k2 >provenance/manifest.sha256' snapshot-manifest "$SNAPSHOT_ROOT"
-          docker run --rm --network none --user 0:0 --read-only --tmpfs /tmp:rw,noexec,nosuid,size=16m,mode=1777 \
-            --mount "type=bind,src=$SNAPSHOT_ROOT,dst=/snapshot,readonly" \
-            --mount "type=bind,src=$SNAPSHOT_VERIFIER,dst=/verify-snapshot.sh,readonly" \
-            --entrypoint /bin/bash ouro-butler-package-smoke:"$PACKAGE_VERSION" -ceu \
-            'source /verify-snapshot.sh; verify_sanctuary_snapshot_provenance /snapshot "$1"' \
-            -- "$LEGACY_ALPHA742_IMAGE_ID"
-          printf '%s\n' "$AUDIT_IMAGE_ID" | sudo tee "$SNAPSHOT_ROOT/provenance/image-id" >/dev/null
-          printf '[{"Image":"%s"}]\n' "$AUDIT_IMAGE_ID" | sudo tee "$SNAPSHOT_ROOT/provenance/container-inspect.json" >/dev/null
-          printf '[{"Id":"%s","Config":{"Labels":{}}}]\n' "$AUDIT_IMAGE_ID" | sudo tee "$SNAPSHOT_ROOT/provenance/image-inspect.json" >/dev/null
-          sudo sh -ceu 'cd "$1"; find runtime agent host provenance -xdev -type f ! -path provenance/manifest.sha256 -exec sha256sum -- {} + | LC_ALL=C sort -k2 >provenance/manifest.sha256' snapshot-manifest "$SNAPSHOT_ROOT"
-          set +e
-          docker run --rm --network none --user 0:0 --read-only --tmpfs /tmp:rw,noexec,nosuid,size=16m,mode=1777 \
-            --mount "type=bind,src=$SNAPSHOT_ROOT,dst=/snapshot,readonly" \
-            --mount "type=bind,src=$SNAPSHOT_VERIFIER,dst=/verify-snapshot.sh,readonly" \
-            --entrypoint /bin/bash ouro-butler-package-smoke:"$PACKAGE_VERSION" -ceu \
-            'source /verify-snapshot.sh; verify_sanctuary_snapshot_provenance /snapshot "$1"' \
-            -- "$AUDIT_IMAGE_ID"
-          UNLABELED_CURRENT_STATUS=$?
-          set -e
-          test "$UNLABELED_CURRENT_STATUS" != 0
-
   # The required `package-e2e` check. It runs even when a lane failed or was
   # cancelled, so it reports a failure instead of being skipped (a skipped
   # required check counts as passing).
   package-e2e:
     needs:
       - package-e2e-npm
-      - package-e2e-image
     if: ${{ !cancelled() && github.event_name != 'schedule' }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
-      - name: Require both package end-to-end lanes
+      - name: Require the package end-to-end lane
         run: |
           test "${{ needs.package-e2e-npm.result }}" = success
-          test "${{ needs.package-e2e-image.result }}" = success
 
   # Publishes the moment a commit lands on main. It does not wait for this run's own
   # test jobs: the pull request ran every one of them, and the run's test jobs stay as
@@ -703,8 +475,8 @@ jobs:
         if: steps.release-version.outputs.release == 'true'
         run: bash scripts/ci-install.sh
 
-      # Writes the version into package.json, the lockfiles, the wrapper and the Sanctuary
-      # deploy files, and the change notes into changelog.json, in this checkout only.
+      # Writes the version into package.json, the lockfiles and the wrapper,
+      # and the change notes into changelog.json, in this checkout only.
       - name: Write the release version and changelog
         if: steps.release-version.outputs.release == 'true'
         env:

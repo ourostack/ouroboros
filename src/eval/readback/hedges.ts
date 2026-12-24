@@ -1,7 +1,7 @@
 /**
- * The live replay gate's reply word rules, for the offline eval. The gate (`deploy/unraid/sanctuary-replay-gate.mjs`)
- * stays one dependency-free file on the Unraid host, so this is a copy, not an import:
- * `src/__tests__/deploy/sanctuary-replay-gate.test.ts` pins the two to identical terms and identical results.
+ * The live replay gate's reply word rules, for the offline eval. The gate is the Media Server
+ * Butler's (ourostack/butler, `deploy/unraid/sanctuary-replay-gate.mjs`), one dependency-free file on the Unraid host, so
+ * this is a copy, not an import. His own tests pin the two to identical terms and identical results.
  */
 import { emitNervesEvent } from "../../nerves/runtime"
 

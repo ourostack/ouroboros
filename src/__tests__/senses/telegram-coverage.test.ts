@@ -10,14 +10,13 @@ const mocks = vi.hoisted(() => ({
   loadAgentConfig: vi.fn(() => ({ senses: { telegram: { enabled: true } } }) as any),
   readRuntimeCredentialConfig: vi.fn(),
   readMachineRuntimeCredentialConfig: vi.fn(() => ({ ok: true, config: {} })),
-  openSanctuaryResidentAuthority: vi.fn(),
+  openGateway: vi.fn(),
   runSenseTurn: vi.fn(),
   createTelegramBotApi: vi.fn(),
   createTelegramLongPoll: vi.fn(),
   sendTelegramText: vi.fn(),
-  createSanctuaryToolContext: vi.fn(() => ({ sanctuary: true, agentRoot: "/bundles/sanctuary.ouro" })),
-  createSanctuaryInteractiveControl: vi.fn(() => ({ start: vi.fn(async () => undefined), stop: vi.fn(async () => undefined) })),
-  runWithSanctuaryToolReceiptCollection: vi.fn(async (operation: () => Promise<unknown>, observer?: { toolResultDigests: string[] }) => {
+  turnContext: vi.fn(async () => ({ house: true, agentRoot: "/bundles/caretaker.ouro" })),
+  collectToolReceipts: vi.fn(async (operation: () => Promise<unknown>, observer?: { toolResultDigests: string[] }) => {
     const result = await operation()
     return { result, toolResultDigests: [...(observer?.toolResultDigests ?? [])] }
   }),
@@ -28,16 +27,10 @@ const mocks = vi.hoisted(() => ({
 
 vi.mock("../../heart/identity", () => ({ getAgentRoot: mocks.getAgentRoot, getAgentName: () => "slugger", loadAgentConfig: mocks.loadAgentConfig }))
 vi.mock("../../heart/runtime-credentials", () => ({ readRuntimeCredentialConfig: mocks.readRuntimeCredentialConfig, readMachineRuntimeCredentialConfig: mocks.readMachineRuntimeCredentialConfig }))
-vi.mock("../../senses/sanctuary-authority-resident", () => ({ openSanctuaryResidentAuthority: mocks.openSanctuaryResidentAuthority }))
 vi.mock("../../senses/shared-turn", async (importOriginal) => ({
   ...await importOriginal<typeof import("../../senses/shared-turn")>(),
   runSenseTurn: mocks.runSenseTurn,
 }))
-vi.mock("../../senses/sanctuary-runtime", () => ({
-  createSanctuaryToolContext: mocks.createSanctuaryToolContext,
-  runWithSanctuaryToolReceiptCollection: mocks.runWithSanctuaryToolReceiptCollection,
-}))
-vi.mock("../../senses/sanctuary-interactive-control", () => ({ createSanctuaryInteractiveControl: mocks.createSanctuaryInteractiveControl }))
 vi.mock("../../senses/telegram-approval-runtime", () => ({ createTelegramApprovalRuntime: mocks.createTelegramApprovalRuntime }))
 vi.mock("../../senses/telegram-effect-adapter", async (importActual) => {
   const actual = await importActual<typeof import("../../senses/telegram-effect-adapter")>()
@@ -52,7 +45,6 @@ vi.mock("../../senses/telegram-client", async (importActual) => ({
   sendTelegramText: mocks.sendTelegramText,
 }))
 
-import { butlerOwnerSession, createSabQueueProtectiveStateVerifier } from "../../products/butler-telegram"
 import {
   createTelegramSenseApp,
   loadTelegramSenseCredentials,
@@ -69,9 +61,10 @@ import {
 } from "../../senses/telegram"
 import { FileFriendStore } from "@ouro.bot/friends"
 import { awaitingToolDefinitions } from "../../repertoire/tools-awaiting"
-import { butlerTelegramAcceptance } from "../../products/butler-telegram-receipts"
 import { telegramDroppedUpdateMac, telegramEvidenceDigest, telegramLifecycleMac } from "../../senses/telegram-evidence"
-import { useButlerProduct } from "../test-helpers/butler-product"
+import { sampleOwnerSession as ownerSession, sampleProduct, useSampleProduct } from "../test-helpers/sample-product"
+
+const sampleOwnerSession = { ...ownerSession, collectToolReceipts: mocks.collectToolReceipts as never }
 
 const credentials = { botToken: "synthetic-test-token", authorizedUserId: "42", authorizedChatId: "43" }
 const isolatedRoots: string[] = []
@@ -129,7 +122,10 @@ afterEach(() => {
 const MARKDOWN_SEND = { renderHtml: expect.any(Function), fallbackHtml: expect.any(Function), split: expect.any(Function) }
 
 describe("Telegram sense coverage contracts", () => {
-  useButlerProduct()
+  useSampleProduct({
+    turnContext: mocks.turnContext,
+    senses: { telegram: { ...sampleProduct.senses!.telegram!, ownerSession: async () => sampleOwnerSession, openGateway: mocks.openGateway } },
+  })
 
   const acceptanceEvent = (name = "senses.telegram_turn_start") => ({
     event: name,
@@ -142,20 +138,6 @@ describe("Telegram sense coverage contracts", () => {
   const emitGlobal = (entry: ReturnType<typeof acceptanceEvent>) => {
     createLogger({ level: "info", sinks: [() => undefined], now: () => new Date("2026-08-20T20:00:00.000Z") }).info(entry)
   }
-
-  it("uses verifier defaults and rejects an unsuccessful SAB response", async () => {
-    expect(createSabQueueProtectiveStateVerifier()).toBeTypeOf("function")
-    const verify = createSabQueueProtectiveStateVerifier({
-      loadApiKey: async () => "secret",
-      fetch: vi.fn(async () => ({ ok: false })) as never,
-    })
-    await expect(verify({ action: "sabnzbd.pause", actionReceipt: "r", transitionId: "t", critical: true, createdAt: "2026-01-01T00:00:00.000Z", expiresAt: "2099-01-01T00:00:00.000Z", verification: { verified: true, digest: "d", observedAt: "2026-01-01T00:00:00.000Z" } })).rejects.toThrow("request failed")
-    const verifyWithClockDefault = createSabQueueProtectiveStateVerifier({
-      loadApiKey: async () => "secret",
-      fetch: vi.fn(async () => ({ ok: true, json: async () => ({ queue: { paused: false } }) })) as never,
-    })
-    await expect(verifyWithClockDefault({ action: "sabnzbd.pause", actionReceipt: "r", transitionId: "t", critical: true, createdAt: "2026-01-01T00:00:00.000Z", expiresAt: "2099-01-01T00:00:00.000Z", verification: { verified: true, digest: "d", observedAt: "2026-01-01T00:00:00.000Z" } })).resolves.toMatchObject({ verified: false, reference: expect.stringContaining("sabnzbd.queue.paused:") })
-  })
 
   it("creates one durable mode-0600 identity key in a repaired mode-0700 directory and rejects corrupt or permissive keys", () => {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), "ouro-telegram-identity-"))
@@ -582,10 +564,10 @@ describe("Telegram sense coverage contracts", () => {
 
   it("constructs default API, stores, turn runner, tool context, approval runtime, and poll paths", async () => {
     const f = defaultFixture()
-    const app = createTelegramSenseApp({ ownerSession: butlerOwnerSession, agentName: "sanctuary", credentials, productContext: { sanctuary: true, agentRoot: "/bundles/sanctuary.ouro" } as never })
+    const app = createTelegramSenseApp({ ownerSession: sampleOwnerSession, agentName: "caretaker", credentials, productContext: { house: true, agentRoot: "/bundles/caretaker.ouro" } as never })
     expect(mocks.createTelegramBotApi).toHaveBeenCalledWith({ token: credentials.botToken })
     expect(mocks.createTelegramApprovalRuntime).toHaveBeenCalledWith(expect.objectContaining({
-      agentName: "sanctuary", api: f.api, authorizedUserId: "42", authorizedChatId: "43", toolContext: { sanctuary: true, agentRoot: "/bundles/sanctuary.ouro" },
+      agentName: "caretaker", api: f.api, authorizedUserId: "42", authorizedChatId: "43", toolContext: { house: true, agentRoot: "/bundles/caretaker.ouro" },
     }))
     expect(mocks.createTelegramLongPoll).toHaveBeenCalledWith(expect.objectContaining({
       api: f.api, expectedUserId: "42", expectedChatId: "43",
@@ -602,8 +584,8 @@ describe("Telegram sense coverage contracts", () => {
     mocks.getAgentRoot.mockReturnValueOnce(root)
     const f = defaultFixture()
     const app = createTelegramSenseApp({
-      ownerSession: butlerOwnerSession,
-      agentName: "sanctuary",
+      ownerSession: sampleOwnerSession,
+      agentName: "caretaker",
       credentials,
       identityKey: "k".repeat(43),
       acceptanceMarker: () => ({ scenarioHandleDigest: "a".repeat(64) }),
@@ -620,7 +602,7 @@ describe("Telegram sense coverage contracts", () => {
       ]
       emitGlobal(acceptanceEvent())
       expect(fs.readFileSync(ledgerPath, "utf8")).toBe("")
-      const owner = telegramAcceptanceAuditOwnerDigest("k".repeat(43), "sanctuary", root)
+      const owner = telegramAcceptanceAuditOwnerDigest("k".repeat(43), "caretaker", root)
       for (const name of requiredEvents) emitGlobal({ ...acceptanceEvent(name), meta: { scenarioHandleDigest: "a".repeat(64), acceptanceAuditOwnerDigest: owner } })
       expect(fs.readFileSync(ledgerPath, "utf8").trim().split("\n")).toHaveLength(requiredEvents.length)
       await app.stop()
@@ -635,13 +617,13 @@ describe("Telegram sense coverage contracts", () => {
     mocks.getAgentRoot.mockReturnValue(root)
     defaultFixture()
     mocks.createTelegramLongPoll.mockImplementationOnce(() => { throw new Error("Telegram offset state is corrupt") })
-    expect(() => createTelegramSenseApp({ ownerSession: butlerOwnerSession, agentName: "sanctuary", credentials, identityKey: "k".repeat(43), acceptanceMarker: () => ({ scenarioHandleDigest: "a".repeat(64) }) })).toThrow("Telegram offset state is corrupt")
+    expect(() => createTelegramSenseApp({ ownerSession: sampleOwnerSession, agentName: "caretaker", credentials, identityKey: "k".repeat(43), acceptanceMarker: () => ({ scenarioHandleDigest: "a".repeat(64) }) })).toThrow("Telegram offset state is corrupt")
     const ledgerPath = path.join(root, TELEGRAM_ACCEPTANCE_AUDIT_RELATIVE_PATH)
     emitGlobal(acceptanceEvent())
     expect(fs.readFileSync(ledgerPath, "utf8")).toBe("")
 
     const retry = defaultFixture()
-    const app = createTelegramSenseApp({ ownerSession: butlerOwnerSession, agentName: "sanctuary", credentials, identityKey: "k".repeat(43), acceptanceMarker: () => ({ scenarioHandleDigest: "a".repeat(64) }) })
+    const app = createTelegramSenseApp({ ownerSession: sampleOwnerSession, agentName: "caretaker", credentials, identityKey: "k".repeat(43), acceptanceMarker: () => ({ scenarioHandleDigest: "a".repeat(64) }) })
     await app.stop()
     const stopped = fs.readFileSync(ledgerPath, "utf8")
     emitGlobal(acceptanceEvent())
@@ -656,7 +638,7 @@ describe("Telegram sense coverage contracts", () => {
     const f = defaultFixture()
     const primary = new Error("approval runtime close failed")
     f.runtime.close.mockImplementationOnce(() => { throw primary })
-    const app = createTelegramSenseApp({ ownerSession: butlerOwnerSession, agentName: "sanctuary", credentials, identityKey: "k".repeat(43), acceptanceMarker: () => ({ scenarioHandleDigest: "a".repeat(64) }) })
+    const app = createTelegramSenseApp({ ownerSession: sampleOwnerSession, agentName: "caretaker", credentials, identityKey: "k".repeat(43), acceptanceMarker: () => ({ scenarioHandleDigest: "a".repeat(64) }) })
     await expect(app.stop()).rejects.toBe(primary)
     const ledgerPath = path.join(root, TELEGRAM_ACCEPTANCE_AUDIT_RELATIVE_PATH)
     const stopped = fs.readFileSync(ledgerPath, "utf8")
@@ -669,7 +651,7 @@ describe("Telegram sense coverage contracts", () => {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), "ouro-telegram-audit-integrity-"))
     mocks.getAgentRoot.mockReturnValue(root)
     defaultFixture()
-    const app = createTelegramSenseApp({ ownerSession: butlerOwnerSession, agentName: "sanctuary", credentials, identityKey: "k".repeat(43), acceptanceMarker: () => ({ scenarioHandleDigest: "a".repeat(64) }) })
+    const app = createTelegramSenseApp({ ownerSession: sampleOwnerSession, agentName: "caretaker", credentials, identityKey: "k".repeat(43), acceptanceMarker: () => ({ scenarioHandleDigest: "a".repeat(64) }) })
     const ledgerPath = path.join(root, TELEGRAM_ACCEPTANCE_AUDIT_RELATIVE_PATH)
     const headPath = path.join(root, TELEGRAM_ACCEPTANCE_AUDIT_HEAD_RELATIVE_PATH)
     fs.writeFileSync(headPath, "{}\n")
@@ -678,26 +660,26 @@ describe("Telegram sense coverage contracts", () => {
     fs.rmSync(headPath, { force: true })
 
     defaultFixture()
-    const repaired = createTelegramSenseApp({ ownerSession: butlerOwnerSession, agentName: "sanctuary", credentials, identityKey: "k".repeat(43), acceptanceMarker: () => ({ scenarioHandleDigest: "a".repeat(64) }) })
+    const repaired = createTelegramSenseApp({ ownerSession: sampleOwnerSession, agentName: "caretaker", credentials, identityKey: "k".repeat(43), acceptanceMarker: () => ({ scenarioHandleDigest: "a".repeat(64) }) })
     await expect(repaired.stop()).resolves.toBeUndefined()
     fs.rmSync(root, { recursive: true, force: true })
   })
 
   it("supplies an empty tool context when it is given no product context", () => {
     const f = defaultFixture()
-    createTelegramSenseApp({ ownerSession: butlerOwnerSession, agentName: "sanctuary", credentials })
+    createTelegramSenseApp({ ownerSession: sampleOwnerSession, agentName: "caretaker", credentials })
     expect(mocks.createTelegramApprovalRuntime).toHaveBeenCalledWith(expect.objectContaining({ api: f.api, toolContext: {} }))
   })
 
-  it("starts a non-Sanctuary Telegram agent without constructing Sanctuary runtime state", async () => {
+  it("starts another agent's Telegram without any of the product's runtime state", async () => {
     const f = defaultFixture()
     createTelegramSenseApp({ agentName: "slugger", credentials })
 
-    expect(mocks.createSanctuaryToolContext).not.toHaveBeenCalled()
+    expect(mocks.turnContext).not.toHaveBeenCalled()
     expect(mocks.createTelegramApprovalRuntime).not.toHaveBeenCalled()
     await f.getOnMessage()({ updateId: 1, messageId: "2", text: "hello" })
     const turnOptions = mocks.runSenseTurn.mock.calls[0]![0]
-    // Only the chat actions every Telegram turn gets; no Sanctuary runtime state.
+    // Only the chat actions every Telegram turn gets; no product runtime state.
     expect(turnOptions.toolContext).toEqual({ chatActions: { react: expect.any(Function), setReplyTarget: expect.any(Function), sendFile: expect.any(Function) } })
     expect(turnOptions).not.toHaveProperty("approvalCoordinatorFactory")
     expect(mocks.sendTelegramText).toHaveBeenCalledExactlyOnceWith(f.api, "43", "fallback", {
@@ -711,8 +693,8 @@ describe("Telegram sense coverage contracts", () => {
       agentName: "slugger",
       credentials,
       identityKey: "k".repeat(43),
-      acceptanceMarker: () => ({ schemaVersion: "sanctuary-acceptance-marker-v1", label: "unit-16d-whats-up", scenarioHandleDigest: "a".repeat(64), startedAt: "2026-08-20T00:00:00.000Z" }),
-      acceptanceEvidence: { ...butlerTelegramAcceptance, recordTurn: async () => undefined },
+      acceptanceMarker: () => ({ label: "whats-up", scenarioHandleDigest: "a".repeat(64) }),
+      acceptanceEvidence: { evidenceVersion: () => "v4", answeringTool: () => null, recordTurn: async () => undefined },
     })
     await f.getOnMessage()({ updateId: 918273645, messageId: "817263540", userId: "42", chatId: "43", text: "restart calibre-web" })
     const lifecycle = mocks.emitNervesEvent.mock.calls.map(([entry]) => entry).filter((entry) => entry.event === "senses.telegram_turn_start" || entry.event === "senses.telegram_turn_end")
@@ -757,7 +739,7 @@ describe("Telegram sense coverage contracts", () => {
       agentName: "slugger",
       credentials,
       identityKey: "k".repeat(43),
-      acceptanceMarker: () => ({ label: "unit-16d-whats-up", scenarioHandleDigest: "a".repeat(64) }),
+      acceptanceMarker: () => ({ label: "whats-up", scenarioHandleDigest: "a".repeat(64) }),
     })
     const longPollOptions = mocks.createTelegramLongPoll.mock.calls.at(-1)![0]
     const { dropMac, ...binding } = longPollOptions.acceptanceEventMeta({ update_id: 5, message: { message_id: 6, from: { id: 99 }, chat: { id: 99, type: "private" }, text: "unauthorized" } }, true)
@@ -835,8 +817,8 @@ describe("Telegram sense coverage contracts", () => {
     mocks.getAgentRoot.mockReturnValueOnce(root)
     const f = defaultFixture()
     const app = createTelegramSenseApp({
-      ownerSession: butlerOwnerSession,
-      agentName: "sanctuary",
+      ownerSession: sampleOwnerSession,
+      agentName: "caretaker",
       credentials,
       identityKey: "k".repeat(43),
       acceptanceMarker: () => ({ scenarioHandleDigest: "a".repeat(64) }),
@@ -858,7 +840,7 @@ describe("Telegram sense coverage contracts", () => {
     const identityKey = "k".repeat(43)
     const originalScenario = "a".repeat(64)
     let activeScenario = originalScenario
-    const owner = telegramAcceptanceAuditOwnerDigest(identityKey, "sanctuary", root)
+    const owner = telegramAcceptanceAuditOwnerDigest(identityKey, "caretaker", root)
     mocks.runSenseTurn.mockImplementationOnce(async (turn: any) => {
       activeScenario = "b".repeat(64)
       emitGlobal({ ...acceptanceEvent("senses.telegram_turn_start"), meta: { scenarioHandleDigest: originalScenario, acceptanceAuditOwnerDigest: owner } })
@@ -866,8 +848,8 @@ describe("Telegram sense coverage contracts", () => {
       return { response: "must not escape", deliveries: [], deliveryFailures: [], ponderDeferred: false }
     })
     const app = createTelegramSenseApp({
-      ownerSession: butlerOwnerSession,
-      agentName: "sanctuary",
+      ownerSession: sampleOwnerSession,
+      agentName: "caretaker",
       credentials,
       identityKey,
       acceptanceMarker: () => ({ scenarioHandleDigest: activeScenario }),
@@ -887,16 +869,16 @@ describe("Telegram sense coverage contracts", () => {
     const identityKey = "k".repeat(43)
     const originalScenario = "a".repeat(64)
     let activeScenario = originalScenario
-    const owner = telegramAcceptanceAuditOwnerDigest(identityKey, "sanctuary", root)
-    mocks.runWithSanctuaryToolReceiptCollection.mockImplementationOnce(async (operation: () => Promise<unknown>) => {
+    const owner = telegramAcceptanceAuditOwnerDigest(identityKey, "caretaker", root)
+    mocks.collectToolReceipts.mockImplementationOnce(async (operation: () => Promise<unknown>) => {
       const result = await operation()
       activeScenario = "b".repeat(64)
       emitGlobal({ ...acceptanceEvent("approval.acceptance_transition"), meta: { scenarioHandleDigest: originalScenario, acceptanceAuditOwnerDigest: owner } })
       return { result, toolResultDigests: [] }
     })
     const app = createTelegramSenseApp({
-      ownerSession: butlerOwnerSession,
-      agentName: "sanctuary",
+      ownerSession: sampleOwnerSession,
+      agentName: "caretaker",
       credentials,
       identityKey,
       acceptanceMarker: () => ({ scenarioHandleDigest: activeScenario }),
@@ -916,15 +898,15 @@ describe("Telegram sense coverage contracts", () => {
     const identityKey = "k".repeat(43)
     const originalScenario = "a".repeat(64)
     let activeScenario = originalScenario
-    const owner = telegramAcceptanceAuditOwnerDigest(identityKey, "sanctuary", root)
+    const owner = telegramAcceptanceAuditOwnerDigest(identityKey, "caretaker", root)
     f.transport.handleUpdate.mockImplementationOnce(async () => {
       activeScenario = "b".repeat(64)
       emitGlobal({ ...acceptanceEvent("telegram.callback_settled"), meta: { scenarioHandleDigest: originalScenario, acceptanceAuditOwnerDigest: owner } })
       return { handled: true }
     })
     const app = createTelegramSenseApp({
-      ownerSession: butlerOwnerSession,
-      agentName: "sanctuary",
+      ownerSession: sampleOwnerSession,
+      agentName: "caretaker",
       credentials,
       identityKey,
       acceptanceMarker: () => ({ scenarioHandleDigest: activeScenario }),
@@ -942,8 +924,8 @@ describe("Telegram sense coverage contracts", () => {
     mocks.getAgentRoot.mockReturnValueOnce(root)
     const f = defaultFixture()
     const app = createTelegramSenseApp({
-      ownerSession: butlerOwnerSession,
-      agentName: "sanctuary",
+      ownerSession: sampleOwnerSession,
+      agentName: "caretaker",
       credentials,
       identityKey: "k".repeat(43),
       acceptanceMarker: () => ({ scenarioHandleDigest: "a".repeat(64) }),
@@ -970,7 +952,7 @@ describe("Telegram sense coverage contracts", () => {
       quarantineStranded: vi.fn(() => []), acknowledgeIndeterminateWarning: vi.fn(() => true),
       capture: vi.fn(() => true), claim: vi.fn(() => true), complete: vi.fn(),
     }
-    const owner = telegramAcceptanceAuditOwnerDigest(identityKey, "sanctuary", root)
+    const owner = telegramAcceptanceAuditOwnerDigest(identityKey, "caretaker", root)
     const api = {
       request: vi.fn(async (method: string) => {
         if (method === "getUpdates") {
@@ -988,8 +970,8 @@ describe("Telegram sense coverage contracts", () => {
     mocks.createTelegramBotApi.mockReturnValue(api)
     mocks.createTelegramLongPoll.mockImplementationOnce(createTelegramLongPoll)
     const app = createTelegramSenseApp({
-      ownerSession: butlerOwnerSession,
-      agentName: "sanctuary", credentials, identityKey, offsetStore, inboxStore,
+      ownerSession: sampleOwnerSession,
+      agentName: "caretaker", credentials, identityKey, offsetStore, inboxStore,
       acceptanceMarker: () => ({ scenarioHandleDigest }),
       _acceptanceAuditMaxBytes: 8 * (64 * 1024 + 1) + 256,
     })
@@ -1009,7 +991,7 @@ describe("Telegram sense coverage contracts", () => {
     mocks.getAgentRoot.mockReturnValue(root)
     const identityKey = "k".repeat(43)
     const scenarioHandleDigest = "a".repeat(64)
-    const owner = telegramAcceptanceAuditOwnerDigest(identityKey, "sanctuary", root)
+    const owner = telegramAcceptanceAuditOwnerDigest(identityKey, "caretaker", root)
     let offset = 0
     const offsetStore = { load: () => offset, save: (value: number) => { offset = value } }
     const update = { update_id: 7, callback_query: { id: "foreign", from: { id: 99 }, data: "ignored", message: { message_id: 8, chat: { id: 99 } } } }
@@ -1027,8 +1009,8 @@ describe("Telegram sense coverage contracts", () => {
       return firstPoll
     })
     const firstApp = createTelegramSenseApp({
-      ownerSession: butlerOwnerSession,
-      agentName: "sanctuary", credentials, identityKey, offsetStore,
+      ownerSession: sampleOwnerSession,
+      agentName: "caretaker", credentials, identityKey, offsetStore,
       acceptanceMarker: () => ({ scenarioHandleDigest }),
     })
 
@@ -1046,8 +1028,8 @@ describe("Telegram sense coverage contracts", () => {
     mocks.getAgentRoot.mockReturnValueOnce(firstRoot).mockReturnValueOnce(secondRoot)
     defaultFixture()
     const first = createTelegramSenseApp({
-      ownerSession: butlerOwnerSession,
-      agentName: "sanctuary",
+      ownerSession: sampleOwnerSession,
+      agentName: "caretaker",
       credentials,
       identityKey,
       acceptanceMarker: () => ({ scenarioHandleDigest: "a".repeat(64) }),
@@ -1055,20 +1037,20 @@ describe("Telegram sense coverage contracts", () => {
     defaultFixture()
     const secondScenario = "b".repeat(64)
     const second = createTelegramSenseApp({
-      ownerSession: butlerOwnerSession,
-      agentName: "sanctuary",
+      ownerSession: sampleOwnerSession,
+      agentName: "caretaker",
       credentials,
       identityKey,
       acceptanceMarker: () => ({ scenarioHandleDigest: secondScenario }),
     })
-    const firstOwner = telegramAcceptanceAuditOwnerDigest(identityKey, "sanctuary", firstRoot)
+    const firstOwner = telegramAcceptanceAuditOwnerDigest(identityKey, "caretaker", firstRoot)
     emitGlobal({ ...acceptanceEvent(), meta: { scenarioHandleDigest: "a".repeat(64), acceptanceAuditOwnerDigest: firstOwner } })
 
     const firstLedger = fs.readFileSync(path.join(firstRoot, TELEGRAM_ACCEPTANCE_AUDIT_RELATIVE_PATH), "utf8").trim().split("\n").filter(Boolean)
     const secondLedger = fs.readFileSync(path.join(secondRoot, TELEGRAM_ACCEPTANCE_AUDIT_RELATIVE_PATH), "utf8").trim().split("\n").filter(Boolean)
     expect(firstLedger).toHaveLength(1)
     expect(secondLedger).toHaveLength(0)
-    const secondOwner = telegramAcceptanceAuditOwnerDigest(identityKey, "sanctuary", secondRoot)
+    const secondOwner = telegramAcceptanceAuditOwnerDigest(identityKey, "caretaker", secondRoot)
     emitGlobal({ ...acceptanceEvent(), meta: { scenarioHandleDigest: secondScenario, acceptanceAuditOwnerDigest: secondOwner } })
     expect(fs.readFileSync(path.join(firstRoot, TELEGRAM_ACCEPTANCE_AUDIT_RELATIVE_PATH), "utf8").trim().split("\n").filter(Boolean)).toHaveLength(1)
     expect(fs.readFileSync(path.join(secondRoot, TELEGRAM_ACCEPTANCE_AUDIT_RELATIVE_PATH), "utf8").trim().split("\n").filter(Boolean)).toHaveLength(1)
@@ -1088,7 +1070,7 @@ describe("Telegram sense coverage contracts", () => {
     f.poll.stop.mockImplementationOnce(() => { throw stopFailure })
     f.api.stop.mockImplementationOnce(() => { throw apiFailure })
     f.runtime.close.mockImplementationOnce(() => { throw runtimeFailure })
-    const app = createTelegramSenseApp({ ownerSession: butlerOwnerSession, agentName: "sanctuary", credentials, identityKey: "k".repeat(43) })
+    const app = createTelegramSenseApp({ ownerSession: sampleOwnerSession, agentName: "caretaker", credentials, identityKey: "k".repeat(43) })
 
     const error = await app.stop().catch((caught) => caught)
     expect(error).toBeInstanceOf(AggregateError)
@@ -1109,8 +1091,8 @@ describe("Telegram sense coverage contracts", () => {
     let caught: unknown
     try {
       createTelegramSenseApp({
-        ownerSession: butlerOwnerSession,
-        agentName: "sanctuary",
+        ownerSession: sampleOwnerSession,
+        agentName: "caretaker",
         credentials,
         identityKey: "k".repeat(43),
         acceptanceMarker: () => ({ scenarioHandleDigest: "a".repeat(64) }),
@@ -1129,10 +1111,10 @@ describe("Telegram sense coverage contracts", () => {
 
   it("passes default tool and approval context, then sends a response only when no streamed delivery occurred", async () => {
     const f = defaultFixture()
-    createTelegramSenseApp({ ownerSession: butlerOwnerSession, agentName: "sanctuary", credentials, productContext: { sanctuary: true, agentRoot: "/bundles/sanctuary.ouro" } as never })
+    createTelegramSenseApp({ ownerSession: sampleOwnerSession, agentName: "caretaker", credentials, productContext: { house: true, agentRoot: "/bundles/caretaker.ouro" } as never })
     await f.getOnMessage()({ updateId: 1, messageId: "2", text: "hello" })
     expect(mocks.runSenseTurn).toHaveBeenCalledWith(expect.objectContaining({
-      toolContext: { sanctuary: true, agentRoot: "/bundles/sanctuary.ouro", chatActions: { react: expect.any(Function), setReplyTarget: expect.any(Function), sendFile: expect.any(Function) } },
+      toolContext: { house: true, agentRoot: "/bundles/caretaker.ouro", chatActions: { react: expect.any(Function), setReplyTarget: expect.any(Function), sendFile: expect.any(Function) } },
       approvalCoordinatorFactory: f.runtime.coordinator,
     }))
     expect(mocks.sendTelegramText).toHaveBeenCalledExactlyOnceWith(f.api, "43", "fallback", {
@@ -1224,8 +1206,8 @@ describe("Telegram sense coverage contracts", () => {
     const f = defaultFixture()
     f.transport.reconcileExpired.mockRejectedValue(new Error("private owner 908172635401234567"))
     const app = createTelegramSenseApp({
-      ownerSession: butlerOwnerSession,
-      agentName: "sanctuary",
+      ownerSession: sampleOwnerSession,
+      agentName: "caretaker",
       credentials: { botId: "777", authorizedUserId: "908172635401234567", authorizedChatId: "908172635401234567" },
       authorityTransport: {
         api: f.api, settleTransport: vi.fn(), downloadFile: vi.fn(), metadataForUpdate: vi.fn(),
@@ -1263,7 +1245,7 @@ describe("Telegram sense coverage contracts", () => {
 
   it("records approval-runtime owner effects through the configured relationship session", async () => {
     defaultFixture()
-    const app = createTelegramSenseApp({ ownerSession: butlerOwnerSession, agentName: "sanctuary", credentials, productContext: {} as never })
+    const app = createTelegramSenseApp({ ownerSession: sampleOwnerSession, agentName: "caretaker", credentials, productContext: {} as never })
     const runtimeOptions = mocks.createTelegramApprovalRuntime.mock.calls.at(-1)?.[0] as { effects: { sendText(input: { idempotencyKey: string; chatId: string; text: string; authorClass: "control"; causalEventId?: string }): Promise<number[]> } }
     await expect(runtimeOptions.effects.sendText({ idempotencyKey: "approval:coverage", chatId: "43", text: "Approval text", authorClass: "control" })).resolves.toEqual([71])
     await expect(runtimeOptions.effects.sendText({ idempotencyKey: "approval:causal-coverage", chatId: "43", text: "Approval text", authorClass: "control", causalEventId: "missing-causal-event" })).resolves.toEqual([71])
@@ -1300,22 +1282,13 @@ describe("Telegram sense coverage contracts", () => {
     expect(mocks.createTelegramBotApi).not.toHaveBeenCalled()
   })
 
-  it.each(["runtime", "machine"])("refuses Sanctuary startup when the %s credential inventory is unavailable", async (owner) => {
-    defaultFixture()
-    mocks.readRuntimeCredentialConfig.mockReturnValue({ ok: owner !== "runtime", config: {} })
-    mocks.readMachineRuntimeCredentialConfig.mockReturnValue({ ok: owner !== "machine", config: {} })
-    await expect(startTelegramSenseApp("sanctuary")).rejects.toThrow("credential inventory is unavailable")
-    expect(mocks.openSanctuaryResidentAuthority).not.toHaveBeenCalled()
-    expect(mocks.createTelegramBotApi).not.toHaveBeenCalled()
-  })
-
-  it("keeps managed startup pending through delayed gateway pins instead of repeatedly exiting", async () => {
+  it("stays pending until the product's gateway opens instead of falling back to a token", async () => {
     vi.useFakeTimers()
     const f = defaultFixture()
-    fs.copyFileSync("deploy/unraid/sanctuary.ouro/tool-profiles.json", path.join(isolatedRoot, "tool-profiles.json"))
+    fs.copyFileSync("src/__tests__/fixtures/sample-product/bundle.ouro/tool-profiles.json", path.join(isolatedRoot, "tool-profiles.json"))
     const now = new Date().toISOString()
     await new FileFriendStore(path.join(isolatedRoot, "friends")).put("ari", {
-      id: "ari", name: "Ari", trustLevel: "family", admissionState: "active", initiativePolicy: "proactive", capabilityProfileId: "sanctuary-owner",
+      id: "ari", name: "Ari", trustLevel: "family", admissionState: "active", initiativePolicy: "proactive", capabilityProfileId: "sample-owner",
       externalIds: [{ provider: "telegram-user", externalId: "42", tenantId: "777", linkedAt: now }], tenantMemberships: [], toolPreferences: {}, notes: {}, totalTokens: 0, createdAt: now, updatedAt: now, schemaVersion: 1,
     })
     mocks.readRuntimeCredentialConfig.mockReturnValue({ ok: true, config: {} })
@@ -1323,23 +1296,22 @@ describe("Telegram sense coverage contracts", () => {
     const gateway = { credentials: { botId: "777", authorizedUserId: "42", authorizedChatId: "42" }, authorityTransport: {
       api: f.api, settleTransport: vi.fn(), downloadFile: vi.fn(), metadataForUpdate: vi.fn(), admitChat: vi.fn(), revokeChat: vi.fn(),
     } }
-    mocks.openSanctuaryResidentAuthority.mockImplementation(() => { throw Object.assign(new Error("pins not published"), { code: "ENOENT" }) })
+    let openGateway!: () => void
+    mocks.openGateway.mockReturnValue(new Promise((resolve) => { openGateway = () => resolve({ ...gateway, verifyProtectiveState: async () => ({ verified: false, reference: "" }) }) }))
     let finished = false
-    const start = startTelegramSenseApp("sanctuary", true).finally(() => { finished = true })
+    const start = startTelegramSenseApp("caretaker", true).finally(() => { finished = true })
     const observed = start.catch((error) => error)
     try {
       await vi.advanceTimersByTimeAsync(30_000)
       expect(finished).toBe(false)
       expect(mocks.createTelegramBotApi).not.toHaveBeenCalled()
-      expect(mocks.openSanctuaryResidentAuthority.mock.calls.length).toBeGreaterThan(1)
-      expect(mocks.emitNervesEvent.mock.calls.filter(([event]) => event.event === "senses.sanctuary_gateway_waiting")).toHaveLength(1)
-      mocks.openSanctuaryResidentAuthority.mockReturnValue(gateway)
-      await vi.advanceTimersByTimeAsync(1_000)
+      expect(mocks.openGateway).toHaveBeenCalledExactlyOnceWith({ agentName: "caretaker", waitForAuthority: true })
+      openGateway()
       const app = await observed
       expect(app).not.toBeInstanceOf(Error)
-      // The production start asks the Butler's product for its house runtime and hands it to the app.
-      expect(mocks.createSanctuaryToolContext).toHaveBeenCalledWith("sanctuary")
-      expect(mocks.createTelegramApprovalRuntime.mock.calls.at(-1)?.[0]?.toolContext).toMatchObject({ sanctuary: true, agentRoot: "/bundles/sanctuary.ouro" })
+      // The production start asks the product for its house runtime and hands it to the app.
+      expect(mocks.turnContext).toHaveBeenCalledWith(expect.objectContaining({ agentName: "caretaker" }))
+      expect(mocks.createTelegramApprovalRuntime.mock.calls.at(-1)?.[0]?.toolContext).toMatchObject({ house: true, agentRoot: "/bundles/caretaker.ouro" })
       await (app as Awaited<ReturnType<typeof startTelegramSenseApp>>).run()
       // The gateway's verifier reaches the failsafe sweep, or a protective notice would never go out.
       expect(mocks.sweepTelegramSystemFailsafes).toHaveBeenCalledWith(expect.objectContaining({ verifyProtectiveState: expect.any(Function) }))
@@ -1348,22 +1320,22 @@ describe("Telegram sense coverage contracts", () => {
     } finally { vi.useRealTimers() }
   })
 
-  it.each([Object.assign(new Error("unsafe pins"), { code: "EACCES" }), null])("never waits or falls back on unsafe gateway metadata (%s)", async (failure) => {
+  it.each([new Error("unsafe pins"), null])("never falls back to a token when the product's gateway fails to open (%s)", async (failure) => {
     defaultFixture()
     mocks.readRuntimeCredentialConfig.mockReturnValue({ ok: true, config: {} })
     mocks.readMachineRuntimeCredentialConfig.mockReturnValue({ ok: true, config: {} })
-    mocks.openSanctuaryResidentAuthority.mockImplementation(() => { throw failure })
-    await expect(startTelegramSenseApp("sanctuary", true)).rejects.toBe(failure)
+    mocks.openGateway.mockRejectedValue(failure)
+    await expect(startTelegramSenseApp("caretaker", true)).rejects.toBe(failure)
     expect(mocks.createTelegramBotApi).not.toHaveBeenCalled()
   })
-  it.each(["sanctuary", "butler", "slugger"])("closes only its owned gateway when %s composition fails", async (agentName) => {
+  it.each(["caretaker", "old-caretaker", "slugger"])("closes only its owned gateway when %s composition fails", async (agentName) => {
     defaultFixture()
     const stop = vi.fn()
     mocks.readRuntimeCredentialConfig.mockReturnValue({ ok: true, config: {
       telegramBotToken: "777:secret", telegramAuthorizedUserId: "42", telegramAuthorizedChatId: "43",
     } })
     mocks.readMachineRuntimeCredentialConfig.mockReturnValue({ ok: true, config: {} })
-    mocks.openSanctuaryResidentAuthority.mockReturnValue({
+    mocks.openGateway.mockResolvedValue({
       credentials: { botId: "777", authorizedUserId: "42", authorizedChatId: "43" },
       authorityTransport: { api: { stop } },
     })
@@ -1383,12 +1355,12 @@ describe("Telegram sense coverage contracts", () => {
       telegramAuthorizedChatId: "42",
     } })
     fs.writeFileSync(path.join(isolatedRoot, "tool-profiles.json"), JSON.stringify({ version: 2, profiles: {
-      "sanctuary-owner": { version: 1, contextScopes: ["household.private"], toolNames: [], effectScopes: ["telegram.owner_event", "telegram.proactive"] },
-      "sanctuary-household": { version: 1, contextScopes: ["own_requests"], toolNames: [], effectScopes: ["telegram.request_return"] },
+      "sample-owner": { version: 1, contextScopes: ["household.private"], toolNames: [], effectScopes: ["telegram.owner_event", "telegram.proactive"] },
+      "sample-household": { version: 1, contextScopes: ["own_requests"], toolNames: [], effectScopes: ["telegram.request_return"] },
     } }))
     const friends = new FileFriendStore(path.join(isolatedRoot, "friends"))
     const now = new Date().toISOString()
-    await friends.put("ari", { id: "ari", name: "Ari", trustLevel: "family", admissionState: "active", initiativePolicy: "proactive", capabilityProfileId: "sanctuary-owner",
+    await friends.put("ari", { id: "ari", name: "Ari", trustLevel: "family", admissionState: "active", initiativePolicy: "proactive", capabilityProfileId: "sample-owner",
       externalIds: [{ provider: "telegram-user", externalId: "42", tenantId: "777", linkedAt: now }], tenantMemberships: [], toolPreferences: {}, notes: {}, totalTokens: 0, createdAt: now, updatedAt: now, schemaVersion: 1 })
 
     const gatewayApi = { request: vi.fn(), stop: vi.fn() }
@@ -1396,16 +1368,14 @@ describe("Telegram sense coverage contracts", () => {
       api: gatewayApi, settleTransport: vi.fn(), downloadFile: vi.fn(), metadataForUpdate: vi.fn(),
       admitChat: vi.fn(), revokeChat: vi.fn(),
     }
-    mocks.readRuntimeCredentialConfig.mockReturnValueOnce({ ok: true, config: { telegramAuthorizedUserId: "42", telegramAuthorizedChatId: "42" } })
-    mocks.readMachineRuntimeCredentialConfig.mockReturnValue({ ok: true, config: {} })
-    mocks.openSanctuaryResidentAuthority.mockReturnValue({
+    mocks.openGateway.mockResolvedValue({
       credentials: { botId: "777", authorizedUserId: "42", authorizedChatId: "42" }, authorityTransport,
     })
-    // The Butler names its owner route in agent.json; building the app reads it and sends nothing.
+    // An agent names its owner route in agent.json; building the app reads it and sends nothing.
     mocks.loadAgentConfig.mockReturnValueOnce({ senses: { telegram: { enabled: true, ownerNoticesTo: { cardUrl: "http://127.0.0.1:9/.well-known/agent-card.json", did: "did:key:z6MkppLXDVabJRdmx5bFg1W8SKxMLwbccrxW8Y5PhYmKkGKt" } } } })
-    const sanctuary = await startTelegramSenseApp("sanctuary")
-    expect(mocks.openSanctuaryResidentAuthority).toHaveBeenCalledWith({ telegramAuthorizedUserId: "42", telegramAuthorizedChatId: "42" }, {})
-    await sanctuary.stop()
+    const caretaker = await startTelegramSenseApp("caretaker")
+    expect(mocks.openGateway).toHaveBeenCalledWith({ agentName: "caretaker", waitForAuthority: false })
+    await caretaker.stop()
     expect(gatewayApi.stop).toHaveBeenCalledOnce()
 
     await sendTelegramExternalEventDecision("slugger", { source: "health", eventId: "books", generation: 1, text: "Books recovered." })

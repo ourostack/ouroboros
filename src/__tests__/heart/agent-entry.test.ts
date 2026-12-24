@@ -77,16 +77,9 @@ function createWorkerControllerMock() {
 
 function mockWorkerModules(
   startPrivateRuntimeWorker = vi.fn(async () => createWorkerControllerMock()),
-  options: { mockProviderCredentials?: boolean; ensureSanctuarySourceRuntimeReady?: () => Promise<void> } = {},
+  options: { mockProviderCredentials?: boolean } = {},
 ) {
   vi.doMock("../../senses/private-runtime-worker", () => ({ startPrivateRuntimeWorker }))
-  // agent-entry imports sanctuary-runtime after the worker starts. Unmocked, that pulls the real tool graph in
-  // before the worker would have loaded it, and its a2a/tools-base cycle throws "a2aToolDefinitions is not
-  // iterable" after the test has ended, so agent-entry's catch calls process.exit(1). Tests that assert on
-  // readiness pass their own function here: a second doMock of the same module, made later in the test, does
-  // not always win, and the readiness test then failed about 1 run in 3.
-  const ensureSanctuarySourceRuntimeReady = options.ensureSanctuarySourceRuntimeReady ?? vi.fn(async () => undefined)
-  vi.doMock("../../senses/sanctuary-runtime", () => ({ ensureSanctuarySourceRuntimeReady }))
   if (options.mockProviderCredentials !== false) mockProviderCredentialModule()
   return { startPrivateRuntimeWorker }
 }
@@ -267,7 +260,6 @@ describe("agent entrypoint", () => {
       resolveBootstrap = resolve
     }))
     vi.doMock("../../nerves/cli-logging", () => ({ configureCliRuntimeLogger }))
-    vi.doMock("../../senses/sanctuary-runtime", () => ({ ensureSanctuarySourceRuntimeReady: vi.fn(async () => undefined) }))
     vi.doMock("../../heart/runtime-credentials", () => runtimeCredentialMock({
       waitForRuntimeCredentialBootstrap,
       readRuntimeCredentialConfig: vi.fn(() => ({ ok: true, itemPath: "runtime/config", config: {}, revision: "rev", updatedAt: "2026-05-08T00:00:00.000Z" })),
@@ -514,7 +506,6 @@ describe("agent entrypoint", () => {
       loadOrCreateMachineIdentity: vi.fn(() => ({ machineId: "machine-test" })),
     }))
     vi.doMock("../../nerves/cli-logging", () => ({ configureCliRuntimeLogger }))
-    vi.doMock("../../senses/sanctuary-runtime", () => ({ ensureSanctuarySourceRuntimeReady: vi.fn(async () => undefined) }))
     vi.doMock("../../heart/runtime-credentials", () => runtimeCredentialMock({
       readRuntimeCredentialConfig: vi.fn(() => ({ ok: true, itemPath: "runtime/config", config: {}, revision: "rev", updatedAt: "2026-05-08T00:00:00.000Z" })),
       readMachineRuntimeCredentialConfig: vi.fn(() => ({ ok: false, reason: "missing", itemPath: "runtime/machine", error: "missing" })),
@@ -566,7 +557,6 @@ describe("agent entrypoint", () => {
       loadOrCreateMachineIdentity: vi.fn(() => ({ machineId: "machine-test" })),
     }))
     vi.doMock("../../nerves/cli-logging", () => ({ configureCliRuntimeLogger }))
-    vi.doMock("../../senses/sanctuary-runtime", () => ({ ensureSanctuarySourceRuntimeReady: vi.fn(async () => undefined) }))
     vi.doMock("../../heart/runtime-credentials", () => runtimeCredentialMock({
       readRuntimeCredentialConfig: vi.fn(() => ({ ok: true, itemPath: "runtime/config", config: {}, revision: "rev", updatedAt: "2026-05-08T00:00:00.000Z" })),
       readMachineRuntimeCredentialConfig: vi.fn(() => ({ ok: false, reason: "missing", itemPath: "runtime/machine", error: "missing" })),
@@ -836,7 +826,7 @@ describe("agent entrypoint", () => {
     consoleError.mockRestore()
   })
 
-  it("awaits Sanctuary source readiness and exact worker completion before acknowledging dispatch", async () => {
+  it("awaits the product's source readiness and exact worker completion before acknowledging dispatch", async () => {
     vi.resetModules()
     ;(globalThis as unknown as Record<symbol, unknown>)[Symbol.for("ouro.agentEntry.ipcState")] = {
       bufferedRuntimeCredentialMessages: [], bufferedMessages: [], installed: false, workerMessageHandler: null,
@@ -847,9 +837,9 @@ describe("agent entrypoint", () => {
       return process
     }) as never)
     const controller = createWorkerControllerMock()
-    const readiness = new Promise<void>((resolve) => { (globalThis as any).__resolveSanctuaryReadiness = resolve })
-    const ensureSanctuarySourceRuntimeReady = vi.fn(() => readiness)
-    const { startPrivateRuntimeWorker } = mockWorkerModules(vi.fn(async () => controller), { ensureSanctuarySourceRuntimeReady })
+    const readiness = new Promise<void>((resolve) => { (globalThis as any).__resolveSourceReadiness = resolve })
+    const sourceReady = vi.fn(() => readiness)
+    const { startPrivateRuntimeWorker } = mockWorkerModules(vi.fn(async () => controller))
     vi.doMock("../../nerves/cli-logging", () => ({ configureCliRuntimeLogger: vi.fn() }))
     const emitNervesEvent = vi.fn()
     vi.doMock("../../nerves/runtime", () => ({ emitNervesEvent }))
@@ -861,30 +851,29 @@ describe("agent entrypoint", () => {
     const originalSend = process.send
     const send = vi.fn()
     process.send = send as typeof process.send
-    const argvSpy = vi.spyOn(process, "argv", "get").mockReturnValue(["node", "agent-entry.js", "--agent", "sanctuary"])
+    const argvSpy = vi.spyOn(process, "argv", "get").mockReturnValue(["node", "agent-entry.js", "--agent", "caretaker"])
 
     try {
       await import("../../heart/agent-entry")
-      // The image names the Butler's product, which declares sanctuary-health's readiness (loaded in this module graph).
-      const { product } = await import("../../products/butler")
-      ;(await import("../../heart/product/active")).loadProduct("/opt/ouro/dist/products/butler.js", () => ({ product }))
+      // The image names the sample product, which declares house-health's readiness (loaded in this module graph).
+      await (await import("../test-helpers/sample-product")).loadSampleProductNow({ eventSources: { "house-health": { ready: sourceReady } } })
       await vi.waitFor(() => expect(startPrivateRuntimeWorker).toHaveBeenCalledOnce())
       // Separate "the entry has not finished installing its worker handler" from "the dispatch was dropped":
       // a timeout here means the import chain stalled; a later timeout means the readiness call never ran.
       const ipcState = (globalThis as unknown as Record<symbol, { workerMessageHandler: unknown }>)[Symbol.for("ouro.agentEntry.ipcState")]
       await vi.waitFor(() => expect(ipcState.workerMessageHandler, "agent-entry worker handler not installed").not.toBeNull())
-      messageHandler?.({ type: "message", dispatchId: "dispatch-cancelled", externalEvent: { source: "sanctuary-health" } })
-      await vi.waitFor(() => expect(ensureSanctuarySourceRuntimeReady).toHaveBeenCalledWith("sanctuary", "sanctuary-health"))
+      messageHandler?.({ type: "message", dispatchId: "dispatch-cancelled", externalEvent: { source: "house-health" } })
+      await vi.waitFor(() => expect(sourceReady).toHaveBeenCalledWith("caretaker"))
       expect(controller.handleMessage).not.toHaveBeenCalled()
       expect(send).not.toHaveBeenCalled()
 
       messageHandler?.({ type: "ouro.privateRuntimeDispatchCancel", dispatchId: "dispatch-cancelled" })
-      ;(globalThis as any).__resolveSanctuaryReadiness()
+      ;(globalThis as any).__resolveSourceReadiness()
       await new Promise((resolve) => setTimeout(resolve, 0))
       expect(controller.handleMessage).not.toHaveBeenCalled()
       expect(send).not.toHaveBeenCalled()
 
-      messageHandler?.({ type: "message", dispatchId: "dispatch-1", externalEvent: { source: "sanctuary-health" } })
+      messageHandler?.({ type: "message", dispatchId: "dispatch-1", externalEvent: { source: "house-health" } })
       await vi.waitFor(() => expect(controller.handleMessage).toHaveBeenCalledOnce())
       await vi.waitFor(() => expect(send).toHaveBeenCalledWith({ type: "ouro.privateRuntimeDispatchResult", dispatchId: "dispatch-1", ok: true }))
 
@@ -927,28 +916,28 @@ describe("agent entrypoint", () => {
       expect(JSON.stringify(send.mock.calls)).not.toContain("secret string payload")
 
       const workerCallsBeforeLegacyExternalEvent = controller.handleMessage.mock.calls.length
-      messageHandler?.({ type: "message", externalEvent: { source: "sanctuary-health" } })
+      messageHandler?.({ type: "message", externalEvent: { source: "house-health" } })
       await vi.waitFor(() => expect(controller.handleMessage).toHaveBeenCalledTimes(workerCallsBeforeLegacyExternalEvent + 1))
 
       controller.handleMessage.mockRejectedValueOnce("legacy string failure")
       messageHandler?.({ type: "message" })
       await vi.waitFor(() => expect(emitNervesEvent).toHaveBeenCalledWith(expect.objectContaining({
         event: "senses.private_runtime_dispatch_error",
-        meta: expect.objectContaining({ agentName: "sanctuary", error: "legacy string failure" }),
+        meta: expect.objectContaining({ agentName: "caretaker", error: "legacy string failure" }),
       })))
 
       controller.handleMessage.mockRejectedValueOnce(new Error("legacy Error failure"))
       messageHandler?.({ type: "message" })
       await vi.waitFor(() => expect(emitNervesEvent).toHaveBeenCalledWith(expect.objectContaining({
         event: "senses.private_runtime_dispatch_error",
-        meta: expect.objectContaining({ agentName: "sanctuary", error: "legacy Error failure" }),
+        meta: expect.objectContaining({ agentName: "caretaker", error: "legacy Error failure" }),
       })))
 
       messageHandler?.({ type: "ouro.privateRuntimeDispatchCancel", dispatchId: "dispatch-queued" })
       await vi.waitFor(() => expect(controller.cancelMessage).toHaveBeenCalledWith("dispatch-queued"))
     } finally {
       process.send = originalSend
-      delete (globalThis as any).__resolveSanctuaryReadiness
+      delete (globalThis as any).__resolveSourceReadiness
       processOnSpy.mockRestore()
       argvSpy.mockRestore()
     }

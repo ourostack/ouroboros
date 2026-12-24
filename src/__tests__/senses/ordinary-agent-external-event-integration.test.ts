@@ -5,7 +5,7 @@ import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } 
 import type { ChatCompletionMessageParam } from "openai/resources/chat/completions"
 import type { DaemonProcessManagerLike } from "../../heart/daemon/daemon"
 
-// An ordinary agent (no tool-profiles.json, no Sanctuary relationship) takes an external event end to end through the
+// An ordinary agent (no tool-profiles.json, no product relationship) takes an external event end to end through the
 // real daemon, private-runtime worker, turn pipeline and external_event_disposition tool; only the model is scripted.
 
 const mocks = vi.hoisted(() => ({ home: "", create: vi.fn() }))
@@ -49,11 +49,6 @@ interface ModelRequest {
 interface ToolStep { name: string; args: Record<string, unknown> }
 
 let modelCallSequence = 0
-
-function lastToolText(request: ModelRequest): string {
-  const message = request.messages.filter((item) => item.role === "tool").at(-1)
-  return typeof message?.content === "string" ? message.content : ""
-}
 
 function leaseArguments(request: ModelRequest): Record<string, unknown> {
   for (const message of [...request.messages].reverse()) {
@@ -116,8 +111,8 @@ async function fixture() {
   setAgentName("plainagent")
   const agentRoot = getAgentRoot()
   fs.mkdirSync(agentRoot, { recursive: true })
-  fs.cpSync(path.join(getRepoRoot(), "deploy/unraid/sanctuary.ouro/psyche"), path.join(agentRoot, "psyche"), { recursive: true })
-  const agentJson = JSON.parse(fs.readFileSync(path.join(getRepoRoot(), "deploy/unraid/sanctuary.ouro/agent.json"), "utf8"))
+  fs.cpSync(path.join(getRepoRoot(), "src/__tests__/fixtures/sample-product/bundle.ouro/psyche"), path.join(agentRoot, "psyche"), { recursive: true })
+  const agentJson = JSON.parse(fs.readFileSync(path.join(getRepoRoot(), "src/__tests__/fixtures/sample-product/bundle.ouro/agent.json"), "utf8"))
   agentJson.humanFacing = { provider: "minimax", model: "MiniMax-M3" }
   agentJson.agentFacing = { provider: "minimax", model: "MiniMax-M3" }
   fs.writeFileSync(path.join(agentRoot, "agent.json"), `${JSON.stringify(agentJson, null, 2)}\n`)

@@ -51,8 +51,6 @@ function makeRepos(): { work: string; origin: string } {
   json(work, "npm-shrinkwrap.json", lock)
   json(work, "packages/ouro.bot/package.json", { name: "ouro.bot", version: BASE })
   json(work, "changelog.json", { versions: [{ version: BASE, changes: ["base"] }] })
-  write(work, "deploy/unraid/sanctuary.xml", `<Container><Name>ouro-butler</Name><Repository>ghcr.io/ourostack/ouroboros-butler:${BASE}</Repository></Container>\n`)
-  json(work, "deploy/unraid/sanctuary.ouro/bundle-meta.json", { runtimeVersion: BASE, bundleSchemaVersion: 3 })
   for (const script of ["rebase-and-rebump.sh", "release-bump.cjs", "release-drop-bump.cjs"]) {
     fs.mkdirSync(path.join(work, "scripts"), { recursive: true })
     fs.copyFileSync(path.join(repoRoot, "scripts", script), path.join(work, "scripts", script))
@@ -101,7 +99,7 @@ function expectOneCommitOn(work: string, base: string): void {
 }
 
 function expectReleaseFilesMatchMain(work: string): void {
-  for (const file of ["package-lock.json", "npm-shrinkwrap.json", "packages/ouro.bot/package.json", "changelog.json", "deploy/unraid/sanctuary.xml", "deploy/unraid/sanctuary.ouro/bundle-meta.json"]) {
+  for (const file of ["package-lock.json", "npm-shrinkwrap.json", "packages/ouro.bot/package.json", "changelog.json"]) {
     expect(read(work, file), file).toBe(git(work, "show", `origin/main:${file}`))
   }
   expect(JSON.parse(read(work, "package.json")).version).toBe("0.1.0-alpha.11")

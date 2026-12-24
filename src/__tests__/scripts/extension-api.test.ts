@@ -4,9 +4,8 @@ import * as path from "node:path"
 import { afterEach, describe, expect, it, vi } from "vitest"
 
 interface Names { values: string[]; types: string[] }
-const { main, readImports } = require(path.resolve(process.cwd(), "scripts/extension-api.cjs")) as {
+const { main } = require(path.resolve(process.cwd(), "scripts/extension-api.cjs")) as {
   main(args: string[], repoRoot?: string, write?: (text: string) => void): number
-  readImports(repoRoot?: string): Record<string, Names>
 }
 const { runExtensionApiSmoke, typecheckSource } = require(path.resolve(process.cwd(), "scripts/extension-api-smoke.cjs")) as {
   runExtensionApiSmoke(input: { installDir: string; contract: Record<string, Names>; env: NodeJS.ProcessEnv }, deps: Record<string, unknown>): { ok: boolean; output: string; message: string }
@@ -26,54 +25,15 @@ function repo(files: Record<string, string>): string {
 afterEach(() => { for (const folder of folders.splice(0)) fs.rmSync(folder, { recursive: true, force: true }) })
 
 describe("the modules a product may import (docs/extension-api.json)", () => {
-  it("lists exactly what the Butler's code imports, and package.json opens exactly those", () => {
+  it("names modules that exist, and package.json opens exactly those", () => {
     const said: string[] = []
     expect(main([], process.cwd(), (text) => said.push(text)), said.join("")).toBe(0)
   })
 
-  it("reads every form of import, and leaves out the product's own files", () => {
-    const root = repo({
-      "src/heart/core.ts": "export const a = 1; export type B = string; export type C = string",
-      "src/heart/late.ts": "export const late = 1",
-      "src/heart/shape.ts": "export interface Shape { x: number }",
-      "src/heart/open.ts": "export interface Open {}",
-      "src/heart/unused.ts": "export const unused = 1",
-      "src/mind/index.ts": "export const m = 1",
-      "src/products/other.ts": "export const other = 1",
-      "src/products/butler.ts": `
-        import { a, type B } from "../heart/core.js"
-        import type { C } from "../heart/core"
-        import { other } from "./other"
-        import { getChannelCapabilities } from "@ouro.bot/friends"
-        export { m } from "../mind"
-        import fs from "node:fs"
-        declare module "../heart/open" { interface Open { y?: number } }
-        export type S = import("../heart/shape").Shape
-        export const later = async () => { const { late: renamed } = await import("../heart/late"); return [renamed, (await import("../heart/late")).later] }
-        void [a, other, fs, getChannelCapabilities]`,
-    })
-    expect(readImports(root)).toEqual({
-      "extension/friends": { values: ["getChannelCapabilities"], types: [] },
-      "heart/core": { values: ["a"], types: ["B", "C"] },
-      "heart/late": { values: ["late", "later"], types: [] },
-      "heart/open": { values: [], types: [] },
-      "heart/shape": { values: [], types: ["Shape"] },
-      "mind/index": { values: ["m"], types: [] },
-    })
-  })
-
-  it("refuses an import of a whole module, which the list can't describe", () => {
-    const root = repo({ "src/heart/core.ts": "export const a = 1", "src/products/butler.ts": `import * as core from "../heart/core"; void core` })
-    expect(() => readImports(root)).toThrow("name what it uses")
-    const later = repo({ "src/heart/core.ts": "export const a = 1", "src/products/butler.ts": `export const core = () => import("../heart/core")` })
-    expect(() => readImports(later)).toThrow("without naming what it uses")
-  })
-
-  it("fails with the command to run when an import is new, and that command fixes it", () => {
-    const root = repo({ "src/heart/core.ts": "export const a = 1", "src/products/butler.ts": `import { a } from "../heart/core"; void a` })
+  it("fails with the command to run when package.json doesn't match the list, and that command fixes it", () => {
+    const root = repo({ "src/heart/core.ts": "export const a = 1", "docs/extension-api.json": JSON.stringify({ "heart/core": { values: ["a"], types: [] } }) })
     const said: string[] = []
     expect(main([], root, (text) => said.push(text))).toBe(1)
-    expect(said.join("")).toContain("docs/extension-api.json and package.json")
     expect(said.join("")).toContain("node scripts/extension-api.cjs --write")
     expect(main(["--write"], root, () => undefined)).toBe(0)
     expect(JSON.parse(fs.readFileSync(path.join(root, "package.json"), "utf8")).exports).toEqual({
@@ -81,6 +41,12 @@ describe("the modules a product may import (docs/extension-api.json)", () => {
       "./heart/core": { types: "./dist/heart/core.d.ts", default: "./dist/heart/core.js" },
     })
     expect(main([], root, () => undefined)).toBe(0)
+  })
+
+  it("names a listed module that is gone, since products elsewhere import it", () => {
+    const said: string[] = []
+    expect(main([], repo({ "docs/extension-api.json": JSON.stringify({ "heart/gone": { values: [], types: [] } }) }), (text) => said.push(text))).toBe(1)
+    expect(said.join("")).toContain("lists modules that are gone: heart/gone")
   })
 })
 

@@ -59,21 +59,6 @@ function makeReleaseRoot(): string {
       },
     ],
   })
-  fs.mkdirSync(path.join(root, "deploy/unraid/sanctuary.ouro"), { recursive: true })
-  fs.writeFileSync(path.join(root, "deploy/unraid/sanctuary.xml"), [
-    "<?xml version=\"1.0\"?>",
-    "<Container version=\"2\">",
-    "  <Name>ouro-butler</Name>",
-    "  <Repository>ghcr.io/ourostack/ouroboros-butler:0.1.0-alpha.587</Repository>",
-    "  <Overview>preserve me</Overview>",
-    "</Container>",
-    "",
-  ].join("\n"))
-  writeJson(path.join(root, "deploy/unraid/sanctuary.ouro/bundle-meta.json"), {
-    runtimeVersion: "0.1.0-alpha.587",
-    bundleSchemaVersion: 3,
-    lastUpdated: "2026-08-30T00:00:00.000Z",
-  })
   return root
 }
 
@@ -98,8 +83,6 @@ describe("release-bump helper", () => {
           "npm-shrinkwrap.json",
           "packages/ouro.bot/package.json",
           "changelog.json",
-          "deploy/unraid/sanctuary.xml",
-          "deploy/unraid/sanctuary.ouro/bundle-meta.json",
         ],
       })
       expect(readJson(path.join(root, "package.json")).version).toBe("0.1.0-alpha.588")
@@ -108,15 +91,6 @@ describe("release-bump helper", () => {
       expect(readJson(path.join(root, "npm-shrinkwrap.json")).version).toBe("0.1.0-alpha.588")
       expect(readJson(path.join(root, "npm-shrinkwrap.json")).packages[""].version).toBe("0.1.0-alpha.588")
       expect(readJson(path.join(root, "packages/ouro.bot/package.json")).version).toBe("0.1.0-alpha.588")
-      expect(fs.readFileSync(path.join(root, "deploy/unraid/sanctuary.xml"), "utf8")).toContain(
-        "<Repository>ghcr.io/ourostack/ouroboros-butler:0.1.0-alpha.588</Repository>",
-      )
-      expect(fs.readFileSync(path.join(root, "deploy/unraid/sanctuary.xml"), "utf8")).toContain("<Overview>preserve me</Overview>")
-      expect(readJson(path.join(root, "deploy/unraid/sanctuary.ouro/bundle-meta.json"))).toEqual({
-        runtimeVersion: "0.1.0-alpha.588",
-        bundleSchemaVersion: 3,
-        lastUpdated: "2026-08-30T00:00:00.000Z",
-      })
 
       const changelog = readJson(path.join(root, "changelog.json"))
       expect(changelog.versions[0]).toEqual({
@@ -128,8 +102,7 @@ describe("release-bump helper", () => {
       })
       expect(changelog.versions[1].version).toBe("0.1.0-alpha.587")
 
-      const templateAfterFirstRun = fs.readFileSync(path.join(root, "deploy/unraid/sanctuary.xml"), "utf8")
-      const bundleMetaAfterFirstRun = fs.readFileSync(path.join(root, "deploy/unraid/sanctuary.ouro/bundle-meta.json"), "utf8")
+      const changelogAfterFirstRun = fs.readFileSync(path.join(root, "changelog.json"), "utf8")
       bumpReleaseVersion({
         root,
         version: "0.1.0-alpha.588",
@@ -138,8 +111,7 @@ describe("release-bump helper", () => {
           "Future release metadata errors fail before long validation starts.",
         ],
       })
-      expect(fs.readFileSync(path.join(root, "deploy/unraid/sanctuary.xml"), "utf8")).toBe(templateAfterFirstRun)
-      expect(fs.readFileSync(path.join(root, "deploy/unraid/sanctuary.ouro/bundle-meta.json"), "utf8")).toBe(bundleMetaAfterFirstRun)
+      expect(fs.readFileSync(path.join(root, "changelog.json"), "utf8")).toBe(changelogAfterFirstRun)
     } finally {
       fs.rmSync(root, { recursive: true, force: true })
     }
@@ -156,14 +128,11 @@ describe("release-bump helper", () => {
           "package-lock.json",
           "npm-shrinkwrap.json",
           "packages/ouro.bot/package.json",
-          "deploy/unraid/sanctuary.xml",
-          "deploy/unraid/sanctuary.ouro/bundle-meta.json",
         ],
       })
       expect(readJson(path.join(root, "package.json")).version).toBe("0.1.0-alpha.600")
       expect(readJson(path.join(root, "npm-shrinkwrap.json")).packages[""].version).toBe("0.1.0-alpha.600")
       expect(readJson(path.join(root, "packages/ouro.bot/package.json")).version).toBe("0.1.0-alpha.600")
-      expect(readJson(path.join(root, "deploy/unraid/sanctuary.ouro/bundle-meta.json")).runtimeVersion).toBe("0.1.0-alpha.600")
       expect(fs.readFileSync(path.join(root, "changelog.json"), "utf8")).toBe(changelogBefore)
       expect(() => writeReleaseVersion({ root, version: "nope" })).toThrow("release version must be valid semver")
     } finally {
@@ -226,53 +195,6 @@ describe("release-bump helper", () => {
       )
     } finally {
       fs.rmSync(root, { recursive: true, force: true })
-    }
-  })
-
-  it("fails before writing when the Sanctuary image coordinate is not exact", () => {
-    const root = makeReleaseRoot()
-    try {
-      fs.writeFileSync(path.join(root, "deploy/unraid/sanctuary.xml"), "<Container><Name>ouro-butler</Name><Repository>wrong/image:old</Repository></Container>\n")
-      expect(() => bumpReleaseVersion({ root, version: "0.1.0-alpha.588", changes: ["note"] })).toThrow(
-        "sanctuary.xml must contain exactly one Butler Repository tag",
-      )
-      expect(readJson(path.join(root, "package.json")).version).toBe("0.1.0-alpha.587")
-    } finally {
-      fs.rmSync(root, { recursive: true, force: true })
-    }
-  })
-
-  it("fails before writing when the Sanctuary technical name is not exactly Docker-valid ouro-butler", () => {
-    const root = makeReleaseRoot()
-    try {
-      const templatePath = path.join(root, "deploy/unraid/sanctuary.xml")
-      fs.writeFileSync(templatePath, fs.readFileSync(templatePath, "utf8").replace("<Name>ouro-butler</Name>", "<Name>Ouro Butler</Name>"))
-      expect(() => bumpReleaseVersion({ root, version: "0.1.0-alpha.588", changes: ["note"] })).toThrow(
-        "sanctuary.xml must contain exactly one Docker-valid ouro-butler Name",
-      )
-      expect(readJson(path.join(root, "package.json")).version).toBe("0.1.0-alpha.587")
-    } finally {
-      fs.rmSync(root, { recursive: true, force: true })
-    }
-  })
-
-  it("rejects malformed Sanctuary bundle metadata before writing any release file", () => {
-    for (const malformed of [
-      null,
-      [],
-      { runtimeVersion: 7, bundleSchemaVersion: 3 },
-      { runtimeVersion: "0.1.0-alpha.587", bundleSchemaVersion: 2 },
-    ]) {
-      const root = makeReleaseRoot()
-      try {
-        writeJson(path.join(root, "deploy/unraid/sanctuary.ouro/bundle-meta.json"), malformed)
-        expect(() => bumpReleaseVersion({ root, version: "0.1.0-alpha.588", changes: ["note"] })).toThrow(
-          "bundle-meta.json must be a schema-3 runtime metadata object",
-        )
-        expect(readJson(path.join(root, "package.json")).version).toBe("0.1.0-alpha.587")
-      } finally {
-        fs.rmSync(root, { recursive: true, force: true })
-      }
     }
   })
 

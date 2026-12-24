@@ -22,7 +22,6 @@
     "skills/",
     "assets/",
     "vendor/desk/",
-    "deploy/unraid/",
     "npm-shrinkwrap.json",
     "changelog.json"
   ],
@@ -278,7 +277,6 @@
     "lint": "eslint src/ && node scripts/limit-origins-gate.cjs",
     "package:verify-assets": "node scripts/package-assets.cjs",
     "prepack": "npm run build && npm run package:verify-assets",
-    "butler:ship": "node scripts/butler-ship.mjs",
     "release:bump": "node scripts/release-bump.cjs",
     "release:drop-bump": "node scripts/release-drop-bump.cjs",
     "release:preflight": "node scripts/release-preflight.cjs",

@@ -1,0 +1,9 @@
+{
+  "version": 2,
+  "enabled": true,
+  "humanFacing": { "provider": "anthropic", "model": "claude-opus-5-5" },
+  "agentFacing": { "provider": "anthropic", "model": "claude-sonnet-5-5" },
+  "context": { "maxTokens": 80000, "contextMargin": 20 },
+  "phrases": { "thinking": ["looking around"], "tool": ["checking"], "followup": ["coming back"] },
+  "senses": { "cli": { "enabled": false }, "a2a": { "enabled": false }, "telegram": { "enabled": true } }
+}

@@ -7,13 +7,6 @@
       "owner": "Shepherd",
       "due": "2026-12-13",
       "removalCriteria": "Add an explicitly authorized, audited reconciliation/archive path for permanently uncertain feedback review or delivery records, preserving immutable receipts, actor/conversation binding and no automatic replay; verify capacity can be reclaimed without re-invoking model/tool effects or duplicating unknown Teams sends."
-    },
-    {
-      "id": "sanctuary-alpha797-source-compatibility",
-      "status": "resolved",
-      "owner": "Sanctuary Butler",
-      "due": "2026-09-12",
-      "removalCriteria": "After a verified package-managed release is installed and is the retained rollback, remove the pinned alpha.797 source contract/constant/runbook branch and its tests; never use it for target creation."
     }
   ]
 }

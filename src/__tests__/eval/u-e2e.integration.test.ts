@@ -18,7 +18,7 @@ import { U_CASE, U_JOB_MESSAGE, U_KIT } from "../../eval/interviews/u/kit"
 import { buildSandboxImage, dockerCli, HOUSEHOLD_IMAGE, runSandboxed, SANDBOX_IMAGE } from "../../eval/sandbox/docker"
 
 const REPO = path.resolve(__dirname, "../../..")
-const SEED = path.join(REPO, "deploy/unraid/sanctuary.ouro")
+const SEED = path.join(REPO, "src/eval/house/bundle")
 // Named so nothing takes it for the session image, which holds the real kits.
 const STUB_IMAGE = "ouro-eval-u-stub-ci:local"
 

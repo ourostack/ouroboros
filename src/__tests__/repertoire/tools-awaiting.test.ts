@@ -36,7 +36,7 @@ import {
 import { expectedCappedContent, expectedTruncationMarker, expectCappedAgentContent, makeOversizedAgentContent } from "../helpers/content-cap"
 import { claimExternalEvent, commitExternalEventDisposition, externalEventAwaitRecordPath, getExternalEventRoot, prepareProductExternalEvents, readExternalEventRecord, recordExternalEvent } from "../../heart/external-events/router"
 import { advanceObligation, createObligation, readVerifiedPendingObligations } from "../../arc/obligations"
-import { useButlerProduct } from "../test-helpers/butler-product"
+import { useSampleProduct } from "../test-helpers/sample-product"
 
 const fileAwaitDef = awaitingToolDefinitions.find((d) => d.tool.function.name === "await_condition")!
 const resolveAwaitDef = awaitingToolDefinitions.find((d) => d.tool.function.name === "resolve_await")!
@@ -55,7 +55,7 @@ function readDoneFile(agentRoot: string, name: string): string {
 }
 
 describe("tools-awaiting", () => {
-  useButlerProduct()
+  useSampleProduct()
   const cleanup: string[] = []
   let agentRoot: string
 
@@ -80,10 +80,10 @@ describe("tools-awaiting", () => {
 
   describe("await_condition", () => {
     it("files external-event awaits with exact event provenance and no human obligation", async () => {
-      const recordPath = path.join(agentRoot, "external-events", "sanctuary", "usenet", "event-1.json")
+      const recordPath = path.join(agentRoot, "external-events", "caretaker", "usenet", "event-1.json")
       const eventCtx = {
         context: { friend: { id: "owner" } },
-        currentExternalEvent: { schemaVersion: 1, recordPath, agent: "sanctuary", source: "usenet", eventId: "event-1", generation: 2, observationRevision: "revision-1", claimOwner: "worker" },
+        currentExternalEvent: { schemaVersion: 1, recordPath, agent: "caretaker", source: "usenet", eventId: "event-1", generation: 2, observationRevision: "revision-1", claimOwner: "worker" },
       } as any
       // Cadence alone can never be bound to the event's disposition, so it is refused before anything is written.
       expect(parse(await fileAwaitDef.handler({ name: "unsafe_event_wait", condition: "later", cadence: "5m" }, eventCtx) as string).code).toBe("event-await-needs-wake-at")
@@ -104,36 +104,36 @@ describe("tools-awaiting", () => {
 
     it("authorizes an external-event await only for its exact handled disposition and wake time", () => {
       const eventRoot = path.join(agentRoot, "external-events")
-      const first = recordExternalEvent({ agent: "sanctuary", source: "usenet", eventType: "credit.low", eventId: "event-1" }, { root: eventRoot })
+      const first = recordExternalEvent({ agent: "caretaker", source: "usenet", eventType: "credit.low", eventId: "event-1" }, { root: eventRoot })
       const claim = claimExternalEvent(first.recordPath, { owner: "worker", expectedVersion: first.version, expectedGeneration: first.generation })
       commitExternalEventDisposition(first.recordPath, {
         owner: "worker", expectedVersion: claim.version, expectedGeneration: claim.generation,
         disposition: { classifiedRevision: first.observationRevision, classification: "snoozed", stewardPolicy: { kind: "none" }, decision: "silent", reason: "Wait.", nextWake: { kind: "at", at: "2026-08-30T17:00:00.000Z" }, careId: null, awaitId: "event-wait", actionRefs: [], verificationRefs: [] },
       })
 
-      expect(hasActiveExternalEventAwait("sanctuary", { recordPath: first.recordPath, awaitName: "event-wait", wakeAt: "2026-08-30T17:00:00.000Z" }, eventRoot)).toBe(true)
-      expect(hasActiveExternalEventAwait("sanctuary", { recordPath: first.recordPath, awaitName: "event-wait", wakeAt: "2026-08-30T17:01:00.000Z" }, eventRoot)).toBe(false)
-      expect(hasActiveExternalEventAwait("sanctuary", { recordPath: first.recordPath, awaitName: "other", wakeAt: "2026-08-30T17:00:00.000Z" }, eventRoot)).toBe(false)
+      expect(hasActiveExternalEventAwait("caretaker", { recordPath: first.recordPath, awaitName: "event-wait", wakeAt: "2026-08-30T17:00:00.000Z" }, eventRoot)).toBe(true)
+      expect(hasActiveExternalEventAwait("caretaker", { recordPath: first.recordPath, awaitName: "event-wait", wakeAt: "2026-08-30T17:01:00.000Z" }, eventRoot)).toBe(false)
+      expect(hasActiveExternalEventAwait("caretaker", { recordPath: first.recordPath, awaitName: "other", wakeAt: "2026-08-30T17:00:00.000Z" }, eventRoot)).toBe(false)
 
-      const second = recordExternalEvent({ agent: "sanctuary", source: "storage", eventType: "credit.low", eventId: "event-2" }, { root: eventRoot })
+      const second = recordExternalEvent({ agent: "caretaker", source: "storage", eventType: "credit.low", eventId: "event-2" }, { root: eventRoot })
       const secondClaim = claimExternalEvent(second.recordPath, { owner: "worker-2", expectedVersion: second.version, expectedGeneration: second.generation })
       commitExternalEventDisposition(second.recordPath, {
         owner: "worker-2", expectedVersion: secondClaim.version, expectedGeneration: secondClaim.generation,
         disposition: { classifiedRevision: second.observationRevision, classification: "snoozed", stewardPolicy: { kind: "none" }, decision: "silent", reason: "Wait.", nextWake: { kind: "at", at: "2026-08-30T17:00:00.000Z" }, careId: null, awaitId: "event-wait", actionRefs: [], verificationRefs: [] },
       })
-      expect(hasActiveExternalEventAwait("sanctuary", { recordPath: first.recordPath, awaitName: "event-wait", wakeAt: "2026-08-30T17:00:00.000Z" }, eventRoot)).toBe(true)
+      expect(hasActiveExternalEventAwait("caretaker", { recordPath: first.recordPath, awaitName: "event-wait", wakeAt: "2026-08-30T17:00:00.000Z" }, eventRoot)).toBe(true)
 
       const changed = readExternalEventRecord(first.recordPath)
       fs.writeFileSync(first.recordPath, JSON.stringify({ ...changed, executionState: "received", disposition: null }), "utf8")
-      expect(hasActiveExternalEventAwait("sanctuary", { recordPath: first.recordPath, awaitName: "event-wait", wakeAt: "2026-08-30T17:00:00.000Z" }, eventRoot)).toBe(false)
+      expect(hasActiveExternalEventAwait("caretaker", { recordPath: first.recordPath, awaitName: "event-wait", wakeAt: "2026-08-30T17:00:00.000Z" }, eventRoot)).toBe(false)
     })
 
     it("does not classify an unreadable exact external-event record as stale", () => {
       const eventRoot = path.join(agentRoot, "external-events")
-      const event = recordExternalEvent({ agent: "sanctuary", source: "usenet", eventType: "credit.low", eventId: "event-corrupt" }, { root: eventRoot })
+      const event = recordExternalEvent({ agent: "caretaker", source: "usenet", eventType: "credit.low", eventId: "event-corrupt" }, { root: eventRoot })
       fs.writeFileSync(event.recordPath, "{not-json", "utf8")
 
-      expect(() => hasActiveExternalEventAwait("sanctuary", { recordPath: event.recordPath, awaitName: "event-wait", wakeAt: "2026-08-30T17:00:00.000Z" }, eventRoot)).toThrow()
+      expect(() => hasActiveExternalEventAwait("caretaker", { recordPath: event.recordPath, awaitName: "event-wait", wakeAt: "2026-08-30T17:00:00.000Z" }, eventRoot)).toThrow()
     })
 
     it("files a new await with required fields", async () => {
@@ -371,7 +371,7 @@ describe("tools-awaiting", () => {
         } as any)
         await resolveAwaitDef.handler({ name: "books-recheck", verdict: "yes", observation: "recheck time reached" }, {
           currentSession: { friendId: "owner", channel: "external-event", key: handled.recordPath, sessionPath: "/private/session.json" },
-          relationshipAuthorization: { profileId: "sanctuary-event", authorizedContextScopes: [], advertisedToolNames: ["resolve_await"], authorizeTool: vi.fn() },
+          relationshipAuthorization: { profileId: "sample-event", authorizedContextScopes: [], advertisedToolNames: ["resolve_await"], authorizeTool: vi.fn() },
         } as any)
 
         expect(readExternalEventRecord(handled.recordPath)).toMatchObject({ executionState: "queued", generation: 2, disposition: null })
@@ -381,7 +381,7 @@ describe("tools-awaiting", () => {
       }
     })
 
-    it.each([["sanctuary", "butler"], ["butler", "sanctuary"]] as const)("resolves an await filed as %s after the running Butler (%s) took over the event folder", async (filedAs, runningAs) => {
+    it.each([["old-caretaker", "caretaker"], ["caretaker", "old-caretaker"]] as const)("resolves an await filed as %s after the running agent (%s) took over the event folder", async (filedAs, runningAs) => {
       const previousHome = process.env.HOME
       process.env.HOME = agentRoot
       mockGetAgentName.mockReturnValue(filedAs)
@@ -423,18 +423,18 @@ describe("tools-awaiting", () => {
 
     it("looks an event Await's record up under the other name only between Butler names", () => {
       const root = path.join(agentRoot, "external-events")
-      const sanctuaryKey = path.join(root, "sanctuary", "guard", "books.json")
+      const sanctuaryKey = path.join(root, "caretaker", "guard", "books.json")
       // Not a Butler, the same name, a key outside the Butler folders, or a record still where it was: the key is used as is.
       expect(externalEventAwaitRecordPath("slugger", sanctuaryKey, root)).toBe(sanctuaryKey)
-      expect(externalEventAwaitRecordPath("sanctuary", sanctuaryKey, root)).toBe(sanctuaryKey)
-      expect(externalEventAwaitRecordPath("butler", path.join(root, "slugger", "guard", "books.json"), root)).toBe(path.join(root, "slugger", "guard", "books.json"))
-      expect(externalEventAwaitRecordPath("butler", path.join(agentRoot, "elsewhere.json"), root)).toBe(path.join(agentRoot, "elsewhere.json"))
+      expect(externalEventAwaitRecordPath("caretaker", sanctuaryKey, root)).toBe(sanctuaryKey)
+      expect(externalEventAwaitRecordPath("caretaker", path.join(root, "slugger", "guard", "books.json"), root)).toBe(path.join(root, "slugger", "guard", "books.json"))
+      expect(externalEventAwaitRecordPath("caretaker", path.join(agentRoot, "elsewhere.json"), root)).toBe(path.join(agentRoot, "elsewhere.json"))
       fs.mkdirSync(path.dirname(sanctuaryKey), { recursive: true })
       fs.writeFileSync(sanctuaryKey, "{}")
-      expect(externalEventAwaitRecordPath("butler", sanctuaryKey, root)).toBe(sanctuaryKey)
+      expect(externalEventAwaitRecordPath("caretaker", sanctuaryKey, root)).toBe(sanctuaryKey)
       fs.rmSync(sanctuaryKey)
-      expect(externalEventAwaitRecordPath("butler", sanctuaryKey, root)).toBe(path.join(root, "butler", "guard", "books.json"))
-      expect(externalEventAwaitRecordPath("sanctuary", path.join(root, "butler", "guard", "books.json"), root)).toBe(sanctuaryKey)
+      expect(externalEventAwaitRecordPath("caretaker", sanctuaryKey, root)).toBe(path.join(root, "caretaker", "guard", "books.json"))
+      expect(externalEventAwaitRecordPath("caretaker", path.join(root, "caretaker", "guard", "books.json"), root)).toBe(sanctuaryKey)
     })
 
     it("verdict=no records observation, does not archive", async () => {

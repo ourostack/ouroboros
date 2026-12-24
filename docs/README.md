@@ -43,8 +43,6 @@ Start at the [repository README](../README.md) or visit [ouroboros.bot](https://
 | [`state-retention.md`](state-retention.md) | Automatic daemon compaction for legacy session archives and hosted mailroom copies, live session recall retention, log pruning, and `ouro-v2 db compact` |
 | [`mcp-repair.md`](mcp-repair.md) | Troubleshooting MCP bridges connected to developer tools (Claude Code, Codex) |
 | [`testing-guide.md`](testing-guide.md) | End-to-end operator smoke checklist (`npx ouro.bot@latest` → `ouro up` → `ouro hatch` → `ouro chat`) |
-| [`deploy/unraid/INSTALL.md`](../deploy/unraid/INSTALL.md) | Installing and running Ouro Butler on Unraid 7.2+ |
-| [`butler-github-backup.md`](butler-github-backup.md) | Backing up and syncing an agent bundle with a private GitHub repository |
 
 ## Senses & Protocols
 
@@ -58,7 +56,7 @@ Start at the [repository README](../README.md) or visit [ouroboros.bot](https://
 
 ## Extracted Verticals & Transitional v1 References
 
-Product verticals (`sanctuary-butler`, `rsvp`, `trips`, `commerce`) are extracted into standalone Agent Plugins 1.0 packages for v2 under [`plugins/`](../plugins/README.md); their v1 operational guides remain here during cutover:
+Product verticals (`rsvp`, `trips`, `commerce`) are extracted into standalone Agent Plugins 1.0 packages for v2 under [`plugins/`](../plugins/README.md); their v1 operational guides remain here during cutover:
 
 - [`rsvp-triage.md`](rsvp-triage.md) — v1 RSVP habit triage (v2 plugin: [`plugins/rsvp/MIGRATION.md`](../plugins/rsvp/MIGRATION.md))
 - [`trip-ledger.md`](trip-ledger.md) — v1 encrypted trip ledger (v2 plugin: [`plugins/trips/MIGRATION.md`](../plugins/trips/MIGRATION.md))

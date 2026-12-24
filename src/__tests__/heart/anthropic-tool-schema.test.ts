@@ -2,7 +2,6 @@ import { describe, it, expect } from "vitest"
 import { emitNervesEvent } from "../../nerves/runtime"
 import { toAnthropicTools } from "../../heart/providers/anthropic"
 import { baseToolDefinitions } from "../../repertoire/tools-base"
-import { rootHostToolDefinition } from "../../repertoire/tools-sanctuary-host"
 
 function emitTestEvent(testName: string): void {
   emitNervesEvent({
@@ -17,7 +16,7 @@ describe("Anthropic tool schemas", () => {
   it("never sends oneOf, allOf or anyOf at the top level of a tool's input_schema", () => {
     emitTestEvent("anthropic tool schema top-level combinators")
     // The API rejects the whole request when any tool has one, which silenced every Anthropic turn.
-    const tools = toAnthropicTools([...baseToolDefinitions.map((definition) => definition.tool), rootHostToolDefinition.tool])
+    const tools = toAnthropicTools(baseToolDefinitions.map((definition) => definition.tool))
     expect(tools.some((tool) => tool.name === "external_event_disposition")).toBe(true)
     for (const tool of tools) {
       const schema = tool.input_schema as Record<string, unknown>

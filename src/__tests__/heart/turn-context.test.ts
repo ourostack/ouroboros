@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, beforeEach, onTestFinished } from "vitest"
-import { loadButlerProductNow } from "../test-helpers/butler-product"
+import { loadSampleProductNow, tokenlessTelegram } from "../test-helpers/sample-product"
 import { emitNervesEvent } from "../../nerves/runtime"
 
 // ── Mocks ────────────────────────────────────────────────────────
@@ -878,14 +878,14 @@ describe("buildTurnContext", () => {
     expect((await buildTurnContext(makeInput())).senseStatusLines).toContain("- Telegram: needs_config")
   })
 
-  it("reports Sanctuary's tokenless root-authority Telegram as ready, and a token in the resident as needs_config (D-047)", async () => {
-    const unload = await loadButlerProductNow()
+  it("reports a product's gateway Telegram as its product judges it: ready without a token, needs_config with one (D-047)", async () => {
+    const unload = await loadSampleProductNow(tokenlessTelegram)
     onTestFinished(unload)
-    mockGetAgentName.mockReturnValue("sanctuary")
+    mockGetAgentName.mockReturnValue("caretaker")
     mockLoadAgentConfig.mockReturnValue({ senses: { telegram: { enabled: true } } })
     const runtime = (config: Record<string, unknown>, ok = true) => ok
-      ? { ok: true, itemPath: "vault:sanctuary:runtime/config", revision: "r", updatedAt: "2026-09-24T00:00:00.000Z", config }
-      : { ok: false, reason: "unavailable", itemPath: "vault:sanctuary:runtime/config", error: "locked" }
+      ? { ok: true, itemPath: "vault:caretaker:runtime/config", revision: "r", updatedAt: "2026-09-24T00:00:00.000Z", config }
+      : { ok: false, reason: "unavailable", itemPath: "vault:caretaker:runtime/config", error: "locked" }
     mockReadRuntimeCredentialConfig.mockReturnValue(runtime({ telegramAuthorizedUserId: "42", telegramAuthorizedChatId: "42" }))
     mockReadMachineRuntimeCredentialConfig.mockReturnValue(runtime({}))
     expect((await buildTurnContext(makeInput())).senseStatusLines).toContain("- Telegram: ready")

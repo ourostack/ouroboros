@@ -4,13 +4,12 @@ import * as path from "node:path"
 import { afterEach, describe, expect, it, vi } from "vitest"
 import {
   loadImageProduct, loadProduct, productAcceptanceEventMeta, productAcceptanceMarker, productStandingPolicy, productTelegramAcceptance, productPrivilegedEventSource, productRunAcceptanceApproved, PRODUCT_SEAM_VERSION, productActiveWorkSections, productAgentAmong, productEventSource, productExplainsCareRisk, productFor, productHabit, productIntroduction,
-  productOpensTelegramGateway, productSense, productSenseOwnerName, productSenseOwnerReply, productSenseReadiness, productSenseRepairHint, productToolDefinitions, productTelegramGateway, productTelegramOwnerSession, productEvalHouse, hasRelationshipRole, isRelationshipProfile, relationshipProfileId, requiredRelationshipProfileId, productTools, productToolSelection, productTurnContext,
+  productOpensTelegramGateway, productSense, productSenseOwnerName, productSenseOwnerReply, productSenseReadiness, productSenseRepairHint, productSenseTurnContracts, productToolDefinitions, productTelegramGateway, productTelegramOwnerSession, productEvalHouse, hasRelationshipRole, isRelationshipProfile, relationshipProfileId, requiredRelationshipProfileId, productTools, productToolSelection, productTurnContext,
 } from "../../../heart/product/active"
+import type { TelegramTurnHouse } from "../../../eval/transport/telegram-turn"
 import type { ProductToolSelectionInput } from "../../../heart/product/types"
 import type { ToolDefinition } from "../../../repertoire/tools-base"
-import { product as butlerProduct } from "../../../products/butler"
-import { readSanctuaryAcceptanceApproval } from "../../../heart/daemon/sanctuary-acceptance-marker"
-import { cacheMachineRuntimeCredentialConfig } from "../../../heart/runtime-credentials"
+import { SAMPLE_PRODUCT_PATH, sampleProduct } from "../../test-helpers/sample-product"
 
 const PATH = "/opt/example/dist/product.js"
 const product = { seamVersion: PRODUCT_SEAM_VERSION, id: "example", agents: ["helper", "old-helper"] }
@@ -40,7 +39,7 @@ describe("the product seam", () => {
     const cases: Array<[unknown, RegExp]> = [
       [{}, /does not export `product`/u],
       [null, /does not export `product`/u],
-      [{ product: "butler" }, /does not export `product`/u],
+      [{ product: "caretaker" }, /does not export `product`/u],
       [{ product: { ...product, seamVersion: 2 } }, /seam version 2, and this harness runs version 1/u],
       [{ product: { ...product, id: "Example" } }, /id is not a lowercase name/u],
       [{ product: { ...product, version: "v7.1" } }, /version is not a semantic version/u],
@@ -79,7 +78,7 @@ describe("the product seam", () => {
     expect(hasRelationshipRole("boss", "owner")).toBe(true)
     expect(hasRelationshipRole("guest", "owner")).toBe(false)
     expect(isRelationshipProfile("colleague")).toBe(true)
-    expect(isRelationshipProfile("sanctuary-owner")).toBe(false)
+    expect(isRelationshipProfile("sample-owner")).toBe(false)
     for (const none of [undefined, () => ({ product })]) {
       loadProduct(none ? PATH : undefined, none)
       expect(relationshipProfileId("owner")).toBeUndefined()
@@ -119,19 +118,19 @@ describe("the product seam", () => {
     const switches = globalThis as Record<symbol, unknown>
     try {
       // Unit tests' setup says there is no image, so a fresh process answers none without reading the policy.
-      expect((await import("../../../heart/product/active")).productFor("butler")).toBeNull()
+      expect((await import("../../../heart/product/active")).productFor("caretaker")).toBeNull()
       vi.resetModules()
       switches[noImage] = false
       const fresh = await import("../../../heart/product/active")
       // A product the image names but that will not load fails every question, never answering as if there were none.
-      expect(() => fresh.productFor("butler")).toThrow(/did not load/u)
-      expect(() => fresh.productFor("butler")).toThrow(/did not load/u)
+      expect(() => fresh.productFor("caretaker")).toThrow(/did not load/u)
+      expect(() => fresh.productFor("caretaker")).toThrow(/did not load/u)
       expect(() => fresh.productToolDefinitions()).toThrow(/did not load/u)
       // The reserved event source too: answering none would let any caller record under it.
       expect(() => fresh.productPrivilegedEventSource()).toThrow(/did not load/u)
       policy = null
       expect(fresh.productToolDefinitions()).toEqual([])
-      expect(fresh.productFor("butler")).toBeNull()
+      expect(fresh.productFor("caretaker")).toBeNull()
       expect(fresh.productFor(7)).toBeNull()
     } finally {
       switches[noImage] = true
@@ -147,21 +146,11 @@ describe("the product seam", () => {
     expect(productAgentAmong(["helper", "old-helper"])).toBeNull()
   })
 
-  it("registers the Butler under its name and its name from before the rename", () => {
-    expect(loadProduct("/opt/ouro/dist/products/butler.js", () => ({ product: butlerProduct }))).toBe(butlerProduct)
-    expect(butlerProduct.agents).toEqual(["butler", "sanctuary"])
-    expect(productFor("sanctuary")).toBe(butlerProduct)
-  })
-
-  it("has the Butler prepare its packaged bundle only when the daemon is told to manage one", () => {
-    const input = { mode: "production" as const, managedAgents: ["butler"], bundlesRoot: "/bundles" }
-    const plain = butlerProduct.startup!({ ...input, argv: ["node", "daemon-entry.js"] })
-    expect(() => plain.preflight()).not.toThrow()
-    expect(() => plain.prepareManagedBundle()).not.toThrow()
-    // Told to manage a bundle that isn't there: the start stops.
-    const missing = butlerProduct.startup!({ ...input, bundlesRoot: path.join(os.tmpdir(), "no-such-bundles"), argv: ["node", "daemon-entry.js", "--package-managed-agent", "butler"] })
-    expect(() => missing.preflight()).toThrow(/human-required/u)
-    expect(() => missing.prepareManagedBundle()).toThrow(/human-required/u)
+  it("registers a renamed product agent under its name and its name from before the rename", () => {
+    expect(loadProduct(SAMPLE_PRODUCT_PATH, () => ({ product: sampleProduct }))).toBe(sampleProduct)
+    expect(sampleProduct.agents).toEqual(["caretaker", "old-caretaker"])
+    expect(productFor("caretaker")).toBe(sampleProduct)
+    expect(productFor("old-caretaker")).toBe(sampleProduct)
   })
 
   it("answers a habit only for the product's agent and the product's own habit names", () => {
@@ -175,11 +164,6 @@ describe("the product seam", () => {
     expect(productHabit("helper", "constructor")).toBeNull()
     loadProduct(PATH, () => ({ product }))
     expect(productHabit("helper", "sweep")).toBeNull()
-  })
-
-  it("has the Butler run its house check in the daemon, fired only with the scheduler's proof", () => {
-    expect(Object.keys(butlerProduct.habits!)).toEqual(["sanctuary-health"])
-    expect(butlerProduct.habits!["sanctuary-health"]!.requiresSchedulerAttestation).toBe(true)
   })
 
   it("answers an event source only for the product's agent and the product's own source names", () => {
@@ -203,14 +187,6 @@ describe("the product seam", () => {
     expect(productPrivilegedEventSource()).toBeNull()
     loadProduct(undefined)
     expect(productPrivilegedEventSource()).toBeNull()
-  })
-
-  it("lets the Butler's host watch pause SABnzbd or report on the news server, and nothing else", () => {
-    expect(Object.entries(butlerProduct.eventSources!).filter(([, source]) => source.privileged).map(([name]) => name)).toEqual(["sanctuary-usenet"])
-    expect(butlerProduct.eventSources!["sanctuary-usenet"]!.privileged!.map(({ eventType, action, protective }) => ({ eventType, action, protective }))).toEqual([
-      { eventType: "usenet.protective_action", action: "sabnzbd.pause", protective: true },
-      { eventType: "usenet.health_observation", action: "usenet.observe", protective: false },
-    ])
   })
 
   it("gives a turn the product's part of its tool context, and nothing for an agent without one", async () => {
@@ -360,9 +336,10 @@ describe("the product seam", () => {
   })
 
   it("runs an eval turn only in the house the agent's own product keeps for it", async () => {
-    await expect(productEvalHouse("sanctuary")).rejects.toThrow("no product here has an eval house for sanctuary")
-    loadProduct("/p.js", () => ({ product: butlerProduct }))
-    expect((await productEvalHouse("sanctuary")).ownerProfileId).toBe("sanctuary-owner")
+    await expect(productEvalHouse("caretaker")).rejects.toThrow("no product here has an eval house for caretaker")
+    const house = { ownerProfileId: "sample-owner" } as unknown as TelegramTurnHouse
+    loadProduct("/p.js", () => ({ product: { ...sampleProduct, evalHouse: async () => house } }))
+    expect(await productEvalHouse("caretaker")).toBe(house)
     await expect(productEvalHouse("slugger")).rejects.toThrow("eval house for slugger")
   })
 
@@ -399,14 +376,6 @@ describe("the product seam", () => {
     expect(productSenseOwnerReply("slugger", "telegram", reply)).toBe("because")
     loadProduct(PATH, () => ({ product: { ...product, senses: { telegram: { ...base, presentOwnerReply: () => { throw new Error("bad reply") } } } } }))
     expect(() => productSenseOwnerReply("helper", "telegram", reply)).toThrow("bad reply")
-  })
-
-  it("has the Butler rewrite only the exact download question's credit reply, for the owner of its own agent", () => {
-    const present = butlerProduct.senses!.telegram!.presentOwnerReply!
-    const broken = "SABnzbd says credit is exhausted. Top up at https://www.astraweb.com/login."
-    expect(present("butler", { request: "why aren't my shows downloading?", text: broken })).toMatch(/^Downloads are paused to protect your prepaid credit\./u)
-    expect(present("butler", { request: "why is it slow?", text: broken })).toBe(broken)
-    expect(present("butler", { request: null, text: broken })).toBe(broken)
   })
 
   it("reads the product's acceptance run for its own agent only, gives its digest as event meta, and fails the caller when the read fails", () => {
@@ -462,34 +431,20 @@ describe("the product seam", () => {
     expect(productRunAcceptanceApproved("slugger", approval, () => "plain")).toBe("plain")
     expect(runApproved).toHaveBeenCalledTimes(1)
   })
+})
 
-  it("has the Butler bind an approved call to its acceptance run, refusing an approval that isn't one", () => {
-    const approval = { approvalId: "approval-1", argumentDigest: "c".repeat(64) }
-    expect(butlerProduct.acceptance!.runApproved(approval, () => readSanctuaryAcceptanceApproval())).toEqual(approval)
-    expect(() => butlerProduct.acceptance!.runApproved({ approvalId: "", argumentDigest: "x" }, () => "ran")).toThrow("acceptance approval context is invalid")
-    expect(butlerProduct.acceptance!.marker("slugger")).toBeNull()
+describe("a product's turn contracts", () => {
+  const input = { agentName: "helper", profileId: "boss", userMessage: "hi", advertisedToolNames: [], activeCares: [], careEvidenceNow: 1_000 }
+
+  it("are none for an agent with no product, or a product with none", async () => {
+    expect(await productSenseTurnContracts("telegram", input)).toEqual({ contracts: [] })
+    loadProduct(PATH, () => ({ product }))
+    expect(await productSenseTurnContracts("telegram", input)).toEqual({ contracts: [] })
   })
 
-  it("judges the Butler's Telegram ready only with both configs readable and no bot token in either, since the gateway holds it", () => {
-    const telegram = butlerProduct.senses!.telegram!
-    const both = (runtime: Record<string, unknown>, machine: Record<string, unknown>, ok = { runtime: true, machine: true }) => telegram.readiness({ runtime: { ok: ok.runtime, config: runtime }, machine: { ok: ok.machine, config: machine } })
-    expect(telegram.needsMachineConfig).toBe(true)
-    expect(both({}, {})).toEqual({ configured: true, detail: "root authority transport; gateway validated at process startup" })
-    expect(both({ telegramBotToken: "123:leaked" }, {}).configured).toBe(false)
-    expect(both({}, { telegramBotToken: "123:leaked" }).configured).toBe(false)
-    expect(both({}, {}, { runtime: true, machine: false })).toEqual({ configured: false, detail: "root authority migration requires available tokenless credential inventories" })
-    expect(both({}, {}, { runtime: false, machine: true }).configured).toBe(false)
-    expect(telegram.repairHint("butler")).toBe("Agent-runnable: complete or recover the root authority migration; do not restore a resident Telegram token.")
-  })
-
-  it("gives the Butler's turns its house runtime, which needs the machine's house config", async () => {
-    loadProduct("/opt/ouro/dist/products/butler.js", () => ({ product: butlerProduct }))
-    await expect(productTurnContext({ agentName: "butler", channel: "telegram" })).rejects.toThrow(/machine runtime config is missing/u)
-  })
-
-  it("holds the Butler's house and Usenet events until its machine config has what each needs", async () => {
-    cacheMachineRuntimeCredentialConfig("sanctuary", {})
-    await expect(butlerProduct.eventSources!["sanctuary-health"]!.ready("sanctuary")).rejects.toThrow(/\[agent-runnable\] Sanctuary machine runtime/u)
-    await expect(butlerProduct.eventSources!["sanctuary-usenet"]!.ready("sanctuary")).rejects.toThrow(/\[agent-runnable\] Sanctuary machine runtime/u)
+  it("fail the turn when they throw", async () => {
+    const telegram = { ...sampleProduct.senses!.telegram!, turnContracts: async () => { throw new Error("contract module missing") } }
+    loadProduct(PATH, () => ({ product: { ...product, senses: { telegram } } }))
+    await expect(productSenseTurnContracts("telegram", input)).rejects.toThrow("contract module missing")
   })
 })

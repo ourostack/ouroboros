@@ -34,7 +34,7 @@ function runCaseFor(args: EvalArgs): RunCase {
     return remoteRunCase({
       start: sshStart(host, `${root}/harness/dist/eval/remote-entry.js`),
       paths: {
-        bundleDir: args.bundle, seedBundleDir: args.seedBundle ?? `${root}/harness/deploy/unraid/sanctuary.ouro`, workRoot: `${root}/work`,
+        bundleDir: args.bundle, seedBundleDir: args.seedBundle ?? `${root}/harness/src/eval/house/bundle`, workRoot: `${root}/work`,
         ...(args.oracleBooks ? { oracleBooks: args.oracleBooks } : {}),
         ...(args.sandboxImages ? { images: args.sandboxImages } : {}),
       },
@@ -43,7 +43,7 @@ function runCaseFor(args: EvalArgs): RunCase {
   const docker = dockerCli()
   const oracle = args.oracleBooks ? dockerOracle({ docker, image: args.sandboxImages?.household ?? HOUSEHOLD_IMAGE, booksLib: args.oracleBooks }) : undefined
   return ({ case: c, host, budget }) => runSandboxed({
-    case: c, bundleDir: args.bundle, seedBundleDir: args.seedBundle ?? path.join(REPO, "deploy/unraid/sanctuary.ouro"), host, budget, docker,
+    case: c, bundleDir: args.bundle, seedBundleDir: args.seedBundle ?? path.join(REPO, "src/eval/house/bundle"), host, budget, docker,
     ...(oracle ? { oracle } : {}),
     ...(args.sandboxImages ? { images: args.sandboxImages } : {}),
   })
