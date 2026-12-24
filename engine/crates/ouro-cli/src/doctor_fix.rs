@@ -11,7 +11,8 @@
 //! Everything else doctor finds stays as it is and is listed in `skipped_manual`, with who repairs
 //! it and why `--fix` did not: findings that are a person's to repair, and files this module
 //! cannot edit without guessing (links, notes that are not habits, text that is not UTF-8,
-//! read-only files, a `---` block the loader cannot read). Credentials, token contents and
+//! read-only files, a `---` block the loader cannot read), and anything else a red line of plain
+//! doctor says, such as a sense that doesn't answer. Credentials, token contents and
 //! `state/ouro.db` are never read or written. The same scan adds its findings to plain
 //! `ouro-v2 doctor`, so the report names each problem `--fix` repairs.
 
@@ -20,6 +21,7 @@ use crate::ax::{
     AxErrorShape, AxRef, EXIT_ERROR, NextStep, OutcomeBuilder, OutcomeState, Postcondition,
     TOOL_NAME, next_step,
 };
+use crate::doctor_report::Line;
 use ouro_arc::is_operational_habit_file;
 use ouro_daemon::Daemon;
 use ouro_mind::diagnostics::codes::HABIT_FRONTMATTER_MISSING;
@@ -603,9 +605,18 @@ pub(crate) fn add_findings(report: &mut Value, findings: &[Diagnostic]) {
     }
 }
 
-/// Every warning and error in `report` that `--fix` leaves: the scan's own, path by path, then
-/// each other finding as doctor reported it, with why `--fix` did not repair it.
-fn skipped_manual(scan: &Scan, report: &Value) -> Vec<Value> {
+fn why_left(actor: &str) -> &'static str {
+    match actor {
+        "human-required" => "human-required: only a person can make this repair",
+        "human-choice" => "human-choice: this repair is a person's decision",
+        _ => "this needs its own fix",
+    }
+}
+
+/// Every warning and error in `report` that `--fix` leaves: the scan's own, path by path, each
+/// other finding as doctor reported it, then each red line no finding said, with why `--fix` did
+/// not repair it.
+fn skipped_manual(scan: &Scan, report: &Value, lines: &[Line]) -> Vec<Value> {
     let mut out: Vec<Value> = scan
         .skipped
         .iter()
@@ -624,28 +635,63 @@ fn skipped_manual(scan: &Scan, report: &Value) -> Vec<Value> {
     let findings = report["diagnostics"]
         .as_array()
         .map_or(&[][..], Vec::as_slice);
+    let sends_on_a_sense = findings
+        .iter()
+        .any(|d| d["code"] == "sense_sends_unconfirmed");
     for d in findings {
+        // The same send, as in plain doctor's lines.
+        if sends_on_a_sense && d["code"] == "outbound_send_unresolved" {
+            continue;
+        }
         let severity = d["severity"].as_str().unwrap_or_default();
         let code = d["code"].as_str().unwrap_or_default();
         if !matches!(severity, "warning" | "error") || HANDLED.contains(&code) {
             continue;
         }
         let actor = d["actor"].as_str().unwrap_or("agent-runnable");
-        let why = match actor {
-            "human-required" => "human-required: only a person can make this repair",
-            "human-choice" => "human-choice: this repair is a person's decision",
-            _ => "`--fix` makes only the bundle-hygiene repairs, and this finding needs its own",
-        };
         out.push(json!({
             "code": code,
             "severity": severity,
             "actor": actor,
             "message": d["message"],
             "repair": d["repair"],
-            "why": why,
+            "why": why_left(actor),
+        }));
+    }
+    // A sense's finding opens with the sense's name; its line has that as the area.
+    let found = |l: &Line| {
+        findings.iter().any(|d| {
+            let message = d["message"].as_str().unwrap_or_default();
+            message == l.says || message.strip_prefix(&format!("{}: ", l.area)) == Some(&l.says)
+        })
+    };
+    for l in lines.iter().filter(|l| !l.ok && !found(l)) {
+        let actor = l.actor.as_deref().unwrap_or("agent-runnable");
+        out.push(json!({
+            "code": l.area,
+            "severity": "error",
+            "actor": actor,
+            "message": l.says,
+            "repair": l.fix,
+            "why": why_left(actor),
         }));
     }
     out
+}
+
+/// What to do after `doctor --fix`, from a fix that says to run it first: it just ran.
+fn past_this_command(fix: &str) -> Option<&str> {
+    fix.strip_prefix("run `ouro-v2 doctor --fix`, which ")?
+        .split_once("; if it stays red, ")
+        .map(|(_, rest)| rest)
+}
+
+/// The report's lines, kept in it as plain doctor does, with `ok` the same: no line is red.
+fn judge(data: &mut Value) -> Vec<Line> {
+    let lines = crate::doctor_report::lines(data);
+    data["ok"] = json!(lines.iter().all(|l| l.ok));
+    data["lines"] = Value::Array(lines.iter().map(Line::to_json).collect());
+    lines
 }
 
 fn skipped_lines(skipped: &[Value]) -> Vec<String> {
@@ -851,10 +897,15 @@ pub(crate) fn run(daemon: &Daemon, agent: String, dry_run: bool, probe: bool) ->
         held
     });
 
-    let data_report = doctor_report(&reloaded, &after, &agent, probe);
-    let skipped = skipped_manual(&after, &data_report);
-    let ok = data_report["ok"] == json!(true);
-    let mut data = data_report;
+    let mut data = doctor_report(&reloaded, &after, &agent, probe);
+    let lines = judge(&mut data);
+    let mut skipped = skipped_manual(&after, &data, &lines);
+    for left in &mut skipped {
+        if let Some(rest) = left["repair"].as_str().and_then(past_this_command) {
+            left["repair"] = json!(rest);
+        }
+    }
+    let ok = data["ok"] == json!(true);
     data["fix"] = json!({
         "dry_run": false,
         "writes": writes,
@@ -952,7 +1003,8 @@ fn failure(repair: &Repair, error: &str) -> Value {
 
 fn plan(daemon: &Daemon, agent: String, scan: &Scan) -> ExecResult {
     let mut data = doctor_report(daemon, scan, &agent, false);
-    let skipped = skipped_manual(scan, &data);
+    let lines = judge(&mut data);
+    let skipped = skipped_manual(scan, &data, &lines);
     let ok = data["ok"] == json!(true);
     let planned: Vec<Value> = scan.repairs.iter().map(Repair::to_json).collect();
     data["fix"] = json!({
@@ -1012,7 +1064,46 @@ fn plan(daemon: &Daemon, agent: String, scan: &Scan) -> ExecResult {
 
 #[cfg(test)]
 mod tests {
-    use super::{first_heading, loader_reads_frontmatter, quote};
+    use super::{
+        Scan, first_heading, loader_reads_frontmatter, past_this_command, quote, skipped_manual,
+    };
+
+    /// Plain doctor is red for a failed MCP server and for a sense's failed round trip, which no
+    /// finding names; a sense's own finding is said once.
+    #[test]
+    fn a_red_line_that_no_finding_said_is_left_with_its_fix() {
+        use serde_json::json;
+        let ask_first = "run `ouro-v2 doctor --fix`, which asks the sense to repair its own wiring; if it stays red, check its service";
+        let mut data = json!({
+            "diagnostics": [{"code": "sense_paused", "severity": "warning", "actor": "human-choice",
+                "message": "sms: paused, so messages wait unanswered", "repair": "resume it"},
+                {"code": "sense_sends_unconfirmed", "severity": "warning", "message": "teams: one send has no receipt"},
+                {"code": "outbound_send_unresolved", "severity": "warning", "message": "a send has no receipt"}],
+            "senses": [
+                {"sense": "sms", "ok": false, "says": "paused, so messages wait unanswered",
+                    "code": "sense_paused", "fix": "resume it", "actor": "human-choice"},
+                {"sense": "mail", "ok": false, "says": "its live round trip failed: refused",
+                    "code": "sense_probe_failed", "fix": ask_first, "actor": "agent-runnable"},
+            ],
+            "mcp": {"servers": [{"name": "gh", "status": "failed", "error": "x"}]},
+        });
+        let lines = super::judge(&mut data);
+        assert_eq!(data["ok"], false);
+        let left = skipped_manual(&Scan::default(), &data, &lines);
+        let codes: Vec<_> = left.iter().map(|l| l["code"].as_str().unwrap()).collect();
+        assert_eq!(
+            codes,
+            ["sense_paused", "sense_sends_unconfirmed", "mail", "mcp"]
+        );
+        assert!(
+            left[3]["repair"]
+                .as_str()
+                .unwrap()
+                .contains("ouro-v2 restart")
+        );
+        assert_eq!(past_this_command(ask_first), Some("check its service"));
+        assert_eq!(past_this_command("sign in"), None);
+    }
 
     /// A sense off the daemon is restarted; a connected one is asked to repair itself, and
     /// says what it did, says nothing, or fails; a paused one, one that moved to another machine, and an

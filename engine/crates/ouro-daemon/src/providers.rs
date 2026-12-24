@@ -478,12 +478,27 @@ impl ModelExecutor for DeferredLaneExecutor {
     }
 }
 
+/// The providers `ouro auth` and `ouro use` take for an agent on ouro-v2. The engine knows a few
+/// other names, which only `ouro-v2` takes.
+pub const OURO_PROVIDERS: [&str; 4] = ["anthropic", "openai-codex", "github-copilot", "minimax"];
+
+/// The command that stores a new `provider` credential for `agent`.
+fn sign_in(agent: &str, provider: &str) -> String {
+    if OURO_PROVIDERS.contains(&provider) {
+        format!("`ouro auth --agent {agent} --provider {provider}`")
+    } else {
+        format!("`ouro-v2 auth --agent {agent} --provider {provider} --credential-stdin`")
+    }
+}
+
 /// How many of a provider's models a `model_not_offered` finding names.
 const NAMED_OFFERED_MODELS: usize = 12;
 
 /// Diagnoses unusable stored primary credentials and models their provider does not offer.
 /// A provider that cannot be reached or lists nothing is not evidence that a model is gone.
+/// `known_as` is the agent as `ouro --agent` takes it ([`ouro_core::ouro_cli::agent_word`]).
 pub fn model_offer_diagnostics(
+    known_as: &str,
     agent: &AgentConfig,
     creds: &CredentialManager,
     transport: Arc<dyn HttpTransport>,
@@ -534,9 +549,21 @@ pub fn model_offer_diagnostics(
                         },
                         format!("the `{}` lane's stored `{provider}` credential {why}", lane.as_str()),
                         RepairActor::AgentRunnable,
-                        format!(
-                            "restore access to the credential store or pass the credential to `ouro-v2 auth --bundle <bundle> --provider {provider} --credential-stdin`; restart the agent if it had cached an invalid credential. `ouro-v2 doctor --probe` says whether the agent's vault holds a copy"
-                        ),
+                        match *why {
+                            "is missing" => {
+                                format!("sign in: {}", sign_in(known_as, &provider))
+                            }
+                            "could not be read" => format!(
+                                "unlock this machine's credential store, or sign in again: {}",
+                                sign_in(known_as, &provider)
+                            ),
+                            _ => format!(
+                                "sign in again: {}, or move the lane to another provider: `ouro use --agent {} --lane {} --provider <provider> --model <model>`",
+                                sign_in(known_as, &provider),
+                                known_as,
+                                lane.as_str()
+                            ),
+                        },
                     ));
                     continue;
                 }
@@ -551,8 +578,8 @@ pub fn model_offer_diagnostics(
                 (
                     "model",
                     format!(
-                        "pick a model it offers (`ouro-v2 models --agent {} --use <model> --lane {lane}` lists them and moves the lane)",
-                        agent.name
+                        "pick a model it offers (`ouro models --agent {} --use <model> --lane {lane}` lists them and moves the lane)",
+                        known_as
                     ),
                 )
             } else {
@@ -822,8 +849,9 @@ pub fn provider_offer(
     })
 }
 
-/// One finding per model that didn't answer, naming each lane that uses it.
-pub fn lane_probe_diagnostics(probes: &[LaneProbe]) -> Vec<Diagnostic> {
+/// One finding per model of `agent`'s that didn't answer, naming each lane that uses it. `agent` is
+/// as `ouro --agent` takes it ([`ouro_core::ouro_cli::agent_word`]).
+pub fn lane_probe_diagnostics(agent: &str, probes: &[LaneProbe]) -> Vec<Diagnostic> {
     let mut silent: Vec<(&LaneProbe, &Unanswered, Vec<String>)> = Vec::new();
     for p in probes {
         let Err(why) = &p.answered else { continue };
@@ -862,9 +890,14 @@ pub fn lane_probe_diagnostics(probes: &[LaneProbe]) -> Vec<Diagnostic> {
             (
                 "lane_model_unanswered",
                 format!("{which} didn't answer a one-line request: {why}"),
-                format!(
-                    "check that the `{provider}` credential is there (`ouro-v2 auth --provider {provider} --check`) and the provider's status; if the model is gone, pick another with `ouro-v2 models --use <model> --lane <lane> --provider {provider}`"
-                ),
+                if *cause == Silence::NotBuilt {
+                    format!("sign in: {}", sign_in(agent, provider))
+                } else {
+                    format!(
+                        "`ouro models --agent {agent} --test --lane {}` tests it again and says whether to sign in, wait or pick another model",
+                        p.lane
+                    )
+                },
             )
         };
         Diagnostic::new(Severity::Error, code, says, RepairActor::AgentRunnable, fix)

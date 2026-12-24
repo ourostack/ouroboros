@@ -21,6 +21,7 @@ import { parseShepherdOperation, SHEPHERD_UUID } from "../shepherd/operations"
 import { parseNotifySession } from "../../senses/voice/local-audio-control"
 import type { LocalAudioJoinRequest } from "../../senses/voice/local-audio-transport"
 import { deskUsage, parseDeskCommand } from "./cli-desk"
+import { shellArg } from "./mcp-canary"
 import { isHabitRunTrigger } from "../../arc/flight-recorder"
 import type { HabitRunTrigger } from "../../arc/flight-recorder"
 import type { HabitSummaryWhich } from "../habits/habit-session-summary"
@@ -3052,8 +3053,8 @@ export function parseOuroCommand(args: string[]): OuroCliCommand {
 
   if (head === "--agent" && second) {
     const [verb = "up", ...rest] = args.slice(2)
-    // Dropping the name here would start, stop or check every agent.
-    if (["up", "stop", "down", "status", "doctor"].includes(verb) && !rest.some((token) => token.startsWith("--agent"))) {
+    // Dropping the name here would start, stop, check or repair every agent.
+    if (["up", "stop", "down", "status", "doctor", "repair"].includes(verb) && !rest.some((token) => token.startsWith("--agent"))) {
       return parseOuroCommand([verb, "--agent", second, ...rest])
     }
     const command = parseOuroCommand(args.slice(2))
@@ -3313,6 +3314,10 @@ export function parseOuroCommand(args: string[]): OuroCliCommand {
   if (head === "sync") return parseSyncCommand(args.slice(1))
   if (head === "doctor") {
     const tail = args.slice(1)
+    if (tail.includes("--fix")) {
+      const { agent } = extractAgentFlag(tail)
+      throw new Error(`ouro doctor only checks, so nothing was changed. To fix what it finds, run: ouro repair${agent ? ` --agent ${shellArg(agent)}` : ""}`)
+    }
     const json = tail.includes("--json")
     const hasCategoryFlag = tail.includes("--category")
     const hasStrictFlag = tail.includes("--strict")

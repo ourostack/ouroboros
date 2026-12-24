@@ -144,7 +144,8 @@ fn check_with_readable(
                         RepairActor::HumanRequired,
                         if creds.vault_connected() {
                             format!(
-                                "the owner gives the credential to `ouro-v2 auth --bundle <bundle> --provider {p} --credential-stdin`, which stores it in that vault"
+                                "the owner gives the credential to `ouro-v2 auth --bundle {} --provider {p} --credential-stdin`, which stores it in that vault",
+                                ouro_core::ouro_cli::shell_word(&bundle.root().to_string_lossy())
                             )
                         } else if let Ok(name) = &known {
                             format!("save `{p}` to this agent's vault: `ouro auth --agent {name} --provider {p}`")
@@ -469,6 +470,14 @@ mod tests {
         let absent = one(check(&bundle, &reader, keeper(), not_asked));
         assert_eq!(absent.code, ABSENT);
         assert!(absent.message.contains("the vault v2 reads"));
+        assert!(!absent.repair.contains("<bundle>"), "{}", absent.repair);
+        assert!(
+            absent.repair.contains(&ouro_core::ouro_cli::shell_word(
+                &bundle.root().to_string_lossy()
+            )),
+            "{}",
+            absent.repair
+        );
 
         vault
             .set_secret("providers/github-copilot", "apiKey", "synthetic-copy")

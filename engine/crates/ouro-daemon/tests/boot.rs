@@ -1669,7 +1669,13 @@ fn doctor_names_a_lane_model_its_provider_does_not_offer_and_fails_open_otherwis
     let transport = Arc::new(FakeTransport::new());
     transport.push(models(&["claude-sonnet-4.5", "gpt-5"]));
 
-    let found = model_offer_diagnostics(&agent, &creds, transport.clone(), clock.clone());
+    let found = model_offer_diagnostics(
+        "'my agent'",
+        &agent,
+        &creds,
+        transport.clone(),
+        clock.clone(),
+    );
     // One `/models` call per provider; anthropic has no credential, so it is skipped.
     assert_eq!(transport.requests().len(), 1);
     assert_eq!(
@@ -1692,7 +1698,7 @@ fn doctor_names_a_lane_model_its_provider_does_not_offer_and_fails_open_otherwis
     );
     assert_eq!(
         found[0].1,
-        "pick a model it offers (`ouro-v2 models --agent synthetic --use <model> --lane outward` lists them and moves the lane), or point the `github-copilot` credential at an endpoint that offers `gemini-4-neon`"
+        "pick a model it offers (`ouro models --agent 'my agent' --use <model> --lane outward` lists them and moves the lane), or point the `github-copilot` credential at an endpoint that offers `gemini-4-neon`"
     );
     assert!(
         found[1]
@@ -1711,7 +1717,10 @@ fn doctor_names_a_lane_model_its_provider_does_not_offer_and_fails_open_otherwis
     for response in [FakeResponse::new(503, "down"), models(&[])] {
         let transport = Arc::new(FakeTransport::new());
         transport.push(response);
-        assert!(model_offer_diagnostics(&agent, &creds, transport, clock.clone()).is_empty());
+        assert!(
+            model_offer_diagnostics("'my agent'", &agent, &creds, transport, clock.clone())
+                .is_empty()
+        );
     }
 }
 
@@ -1754,7 +1763,7 @@ fn lane_probe(
         sleeper.clone(),
         &SecretRedactor::new(),
     );
-    let found = ouro_daemon::providers::lane_probe_diagnostics(&probes);
+    let found = ouro_daemon::providers::lane_probe_diagnostics("probe-agent", &probes);
     (probes, found, sleeper.total_ms())
 }
 
@@ -1832,6 +1841,10 @@ fn a_live_lane_probe_asks_each_model_and_names_the_one_that_does_not_answer() {
         "{}",
         d.message
     );
+    assert_eq!(
+        d.repair,
+        "sign in: `ouro auth --agent probe-agent --provider anthropic`"
+    );
 }
 
 #[test]
@@ -1908,7 +1921,8 @@ fn a_copilot_listing_rejected_with_401_still_calls_for_a_credential_check() {
     assert_eq!(d.code, "lane_model_unanswered");
     assert!(d.message.contains("HTTP 401"), "{}", d.message);
     assert!(
-        d.repair.contains("auth --provider github-copilot --check"),
+        d.repair
+            .contains("`ouro models --agent probe-agent --test --lane outward`"),
         "{}",
         d.repair
     );
