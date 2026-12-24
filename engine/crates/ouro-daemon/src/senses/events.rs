@@ -4,11 +4,14 @@
 //!
 //! Webhooks (GitHub, App Store Connect) reach the agent through the event relay, a Cloudflare
 //! Worker in `ourostack/ouro-work-substrate` (`apps/event-relay`) that verifies each webhook and
-//! holds it until the daemon takes it, so none is lost while the Mac sleeps or the daemon
-//! restarts. [`spawn_relay`] long-polls it. Each pull acknowledges the ones before it, and the
-//! cursor is kept in `ouro.db` only after the lines are written, so a crash between the two
-//! repeats an event (skipped by its id) rather than losing it. App Store events are also kept in
-//! `flight_events`, so the agent can look up an app's state instead of remembering it.
+//! keeps it for days, so none is lost while the Mac sleeps or the daemon restarts.
+//! [`spawn_relay`] long-polls it. Each machine the agent runs on has a cursor of its own, so each
+//! hears every event. The cursor is kept in `ouro.db` only after the lines are written, so a crash
+//! between the two repeats an event (skipped by its id) rather than losing it. An event that comes
+//! late says when the relay got it ([`undated`]), and wakes only monitors that were set by then.
+//! App Store events are also kept in `flight_events`, so the agent can look up an app's state
+//! instead of remembering it. A monitor due to expire waits until this machine has heard
+//! everything up to its expiry, unless pulls keep failing. [`doctor`] turns red when they do.
 //!
 //! `agent.json`: `"senses": {"events": {"enabled": true, "relay": "https://events.ouro.bot"}}`.
 //! The pull token is read from `tokenFile`, by default `~/.ouro-cli/v2/<agent>/events-token`.
@@ -19,6 +22,7 @@
 //! still heard when it starts.
 
 use crate::Daemon;
+use ouro_arc::{format_iso8601_utc, parse_iso8601_utc_ms};
 use ouro_core::telemetry::{Level, TelemetryEvent};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -35,6 +39,24 @@ const ROTATE_BYTES: u64 = 8 * 1024 * 1024;
 const PULL_WAIT_SECONDS: u64 = 25;
 /// Event ids remembered, so an event pulled twice is written once.
 const REMEMBERED_IDS: usize = 200;
+// 10 s: every-mac-hears-events lane 2026-12-23, over the seconds a live event takes and the two
+// clocks may differ by; guess.
+/// An event the relay got longer ago than this is marked late in the events log.
+const LATE_MS: u64 = 10_000;
+// 10 min: every-mac-hears-events lane 2026-12-23, ten of the longest waits between failed pulls,
+// so a short network drop alarms nobody; guess.
+/// When pulls have failed for this long, [`doctor`] says this machine is deaf.
+const DEAF_AFTER_MS: u64 = 10 * 60_000;
+// 3 min: every-mac-hears-events lane 2026-12-23, over the 100 s a pull and the wait before it can
+// take; guess.
+/// Failed pulls further apart than this are two failures, with sleep or a stopped daemon between.
+const ONE_FAILURE_MS: u64 = 3 * 60_000;
+// 1 day: every-mac-hears-events lane 2026-12-23, so a gap found overnight is still there to read
+// in the morning; guess.
+/// How long [`doctor`] tells of events the relay dropped before this machine asked for them.
+const GAP_TOLD_MS: u64 = 24 * 60 * 60_000;
+/// What a late event's line ends with, before the time the relay got it.
+const LATE: &str = " (late, from ";
 
 /// Appends `lines` to the events log, one per line, moving a long log aside first.
 pub fn append(bundle_root: &Path, lines: &[String]) -> std::io::Result<()> {
@@ -221,11 +243,158 @@ impl Relay {
     }
 }
 
+/// The pull token. One that can't go in a header is refused here, because the HTTP client would
+/// print it in its error.
+fn token(relay: &Relay) -> Result<String, String> {
+    let file = relay.token_file.display();
+    let text = std::fs::read_to_string(&relay.token_file)
+        .map_err(|e| format!("events token `{file}`: {e}"))?;
+    let token = text.trim();
+    if token.is_empty() || !token.bytes().all(|b| b.is_ascii_graphic()) {
+        return Err(format!(
+            "events token `{file}`: it isn't one word of plain characters"
+        ));
+    }
+    Ok(token.to_string())
+}
+
+/// Asks the relay for the events after `after`, holding up to `wait_seconds` for one.
+fn ask(relay: &Relay, after: u64, wait_seconds: u64) -> Result<Value, String> {
+    let token = token(relay)?;
+    let url = format!(
+        "{}/v1/events/{}?after={after}&wait={wait_seconds}",
+        relay.url, relay.agent
+    );
+    ureq::get(&url)
+        .set("Authorization", &format!("Bearer {token}"))
+        .timeout(Duration::from_secs(wait_seconds + 15))
+        .call()
+        .map_err(|e| format!("event relay: {e}"))?
+        .into_string()
+        .map_err(|e| format!("event relay: {e}"))
+        .and_then(|text| serde_json::from_str(&text).map_err(|e| format!("event relay: {e}")))
+}
+
+/// What this machine keeps about the relay: its cursor, and when it last heard it or failed to.
+fn kept(daemon: &Daemon) -> Value {
+    let arc = daemon.arc_store().ok();
+    arc.and_then(|arc| arc.get_record(KIND_EVENT_RELAY, "cursor").ok()?)
+        .map_or(Value::Null, |record| record.body)
+}
+
+/// Why pulls fail, when they have for [`DEAF_AFTER_MS`] and still do.
+fn deaf(kept: &Value, now_ms: u64) -> Option<&str> {
+    let failing = &kept["failing"];
+    let since = |at: &Value| at.as_u64().map(|at| now_ms.saturating_sub(at));
+    let still = since(&failing["tried_ms"])? < ONE_FAILURE_MS;
+    (still && since(&failing["since_ms"])? >= DEAF_AFTER_MS).then(|| failing["why"].as_str())?
+}
+
+/// The time up to which this machine has heard the relay's events, when it hears a relay. An
+/// event from before then has been written to the events log; a later one may still be coming.
+pub(crate) fn heard_to_ms(daemon: &Daemon) -> Option<u64> {
+    let relay = Relay::of(daemon)?;
+    let kept = kept(daemon);
+    let hears = relay.token_file.exists() && deaf(&kept, daemon.clock().now_ms()).is_none();
+    hears.then(|| kept["heard_to_ms"].as_u64().unwrap_or(0))
+}
+
+/// Doctor's `events` line, if the bundle sets up a relay. It is red when the token is missing,
+/// when pulls have failed for [`DEAF_AFTER_MS`], and for a day after this machine was away so long
+/// that the relay dropped events it never got. A last pull long ago proves nothing either way:
+/// the machine may just have woken.
+pub fn doctor(daemon: &Daemon) -> Option<Value> {
+    let relay = Relay::of(daemon)?;
+    let kept = kept(daemon);
+    let now_ms = daemon.clock().now_ms();
+    let since = |at: &Value| at.as_u64().map(|at| now_ms.saturating_sub(at));
+    let red = |says: String, fix: String, problem: &str| {
+        Some(
+            json!({"ok": false, "says": says, "fix": fix, "actor": "agent-runnable", "problem": problem}),
+        )
+    };
+    let why = match token(&relay) {
+        Err(why) => Some(why),
+        Ok(_) => deaf(&kept, now_ms).map(str::to_string),
+    };
+    if let Some(why) = why {
+        let fix = if why.starts_with("events token") || why.contains("status code 401") {
+            format!(
+                "copy `{}` from another machine this agent runs on, or from its vault (mode 600); the daemon reads it within a minute, with no restart",
+                relay.token_file.display()
+            )
+        } else {
+            format!("check that this machine reaches {}/health", relay.url)
+        };
+        return red(
+            format!("hears no GitHub or App Store events: {why}"),
+            fix,
+            "hears no relayed events",
+        );
+    }
+    let gap = &kept["gap"];
+    if since(&gap["at_ms"]).is_some_and(|ms| ms < GAP_TOLD_MS) {
+        return red(
+            format!(
+                "the relay had dropped {} events before this machine asked for them, found at {}",
+                gap["missed"],
+                format_iso8601_utc(gap["at_ms"].as_u64().unwrap_or_default())
+            ),
+            "look up on GitHub or App Store Connect whatever you were waiting to hear about; those events can't be had again. This line clears after a day".into(),
+            "missed relayed events",
+        );
+    }
+    let heard = since(&kept["at_ms"]);
+    let says = match heard {
+        Some(ms) => format!("last asked the relay {} ago", ouro_mind::now::ago(ms)),
+        None => {
+            "the relay hasn't been asked yet; the daemon reads this setting when it starts".into()
+        }
+    };
+    let unread = heard.is_none_or(|ms| ms >= DEAF_AFTER_MS);
+    Some(json!({"ok": true, "says": says, "unread": unread}))
+}
+
+/// Keeps that a pull failed, and since when they have.
+fn keep_failure(daemon: &Daemon, why: &str) -> Result<(), crate::DaemonError> {
+    let arc = daemon.arc_store()?;
+    let now_ms = daemon.clock().now_ms();
+    let record = arc.get_record(KIND_EVENT_RELAY, "cursor")?;
+    let mut body = record.as_ref().map_or(json!({}), |r| r.body.clone());
+    let failing = &body["failing"];
+    let since = failing["tried_ms"]
+        .as_u64()
+        .filter(|tried| now_ms < tried + ONE_FAILURE_MS)
+        .and_then(|_| failing["since_ms"].as_u64())
+        .unwrap_or(now_ms);
+    body["failing"] = json!({"since_ms": since, "tried_ms": now_ms, "why": why});
+    arc.transaction(|tx| match &record {
+        Some(r) => tx.cas_update(KIND_EVENT_RELAY, "cursor", r.generation, &body),
+        None => tx.put_record(KIND_EVENT_RELAY, "cursor", &body),
+    })?;
+    Ok(())
+}
+
+/// `line` as the events log keeps it: with the time the relay got it when that was over
+/// [`LATE_MS`] before `now_ms`.
+fn dated(line: &str, received_ms: Option<u64>, now_ms: u64) -> String {
+    match received_ms.filter(|at| at.saturating_add(LATE_MS) < now_ms) {
+        Some(at) => format!("{line}{LATE}{})", format_iso8601_utc(at)),
+        None => line.to_string(),
+    }
+}
+
+/// A line of the events log without its late mark, and when the relay got the event if it has one.
+pub(crate) fn undated(line: &str) -> (&str, Option<u64>) {
+    line.strip_suffix(')')
+        .and_then(|l| l.rsplit_once(LATE))
+        .and_then(|(said, at)| Some((said, Some(parse_iso8601_utc_ms(at).ok()?))))
+        .unwrap_or((line, None))
+}
+
 /// Takes the events waiting at the relay (holding up to `wait_seconds` for one), writes their
 /// lines to the events log and keeps the cursor. Returns how many lines it wrote.
 pub fn pull(daemon: &Daemon, relay: &Relay, wait_seconds: u64) -> Result<usize, String> {
-    let token = std::fs::read_to_string(&relay.token_file)
-        .map_err(|e| format!("events token `{}`: {e}", relay.token_file.display()))?;
     let arc = daemon.arc_store().map_err(|e| e.to_string())?;
     let record = arc
         .get_record(KIND_EVENT_RELAY, "cursor")
@@ -242,25 +411,21 @@ pub fn pull(daemon: &Daemon, relay: &Relay, wait_seconds: u64) -> Result<usize, 
                 .collect()
         })
         .unwrap_or_default();
-    let url = format!(
-        "{}/v1/events/{}?after={after}&wait={wait_seconds}",
-        relay.url, relay.agent
-    );
-    let body: Value = ureq::get(&url)
-        .set("Authorization", &format!("Bearer {}", token.trim()))
-        .timeout(Duration::from_secs(wait_seconds + 15))
-        .call()
-        .map_err(|e| format!("event relay: {e}"))?
-        .into_string()
-        .map_err(|e| format!("event relay: {e}"))
-        .and_then(|text| serde_json::from_str(&text).map_err(|e| format!("event relay: {e}")))?;
+    let asked_ms = daemon.clock().now_ms();
+    let body = ask(relay, after, wait_seconds)?;
+    let now_ms = daemon.clock().now_ms();
     let events = body["events"].as_array().cloned().unwrap_or_default();
     let fresh: Vec<&Value> = events
         .iter()
         .filter(|e| !ids.iter().any(|id| Some(id.as_str()) == e["id"].as_str()))
         .collect();
     let lines: Vec<String> = fresh.iter().map(|e| line(e)).collect();
-    append(daemon.bundle().root(), &lines).map_err(|e| format!("events log: {e}"))?;
+    let heard: Vec<String> = fresh
+        .iter()
+        .zip(&lines)
+        .map(|(e, line)| dated(line, e["received_at_ms"].as_u64(), now_ms))
+        .collect();
+    append(daemon.bundle().root(), &heard).map_err(|e| format!("events log: {e}"))?;
     ids.extend(
         fresh
             .iter()
@@ -269,7 +434,25 @@ pub fn pull(daemon: &Daemon, relay: &Relay, wait_seconds: u64) -> Result<usize, 
     let over = ids.len().saturating_sub(REMEMBERED_IDS);
     ids.drain(..over);
     let cursor = body["cursor"].as_u64().unwrap_or(after).max(after);
-    let body = json!({"cursor": cursor, "ids": ids});
+    // The relay numbers events one by one, so a hole is events it dropped for age or number
+    // before this machine asked. A first pull has no place to have missed them from.
+    let missed = (cursor - after).saturating_sub(events.len() as u64);
+    let mut gap = kept["gap"].clone();
+    if after > 0 && missed > 0 {
+        // One absence is caught up over several pulls.
+        let same = gap["at_ms"]
+            .as_u64()
+            .is_some_and(|at| now_ms < at + DEAF_AFTER_MS);
+        let before = gap["missed"].as_u64().filter(|_| same).unwrap_or(0);
+        gap = json!({"missed": before + missed, "at_ms": now_ms});
+        daemon.telemetry_sink().emit(
+            TelemetryEvent::new("senses", "events_missed", Level::Warn, now_ms)
+                .attr("count", missed),
+        );
+    }
+    // With nothing more waiting, this machine was up to date when it asked. It may have slept since.
+    let last = events.last().and_then(|e| e["received_at_ms"].as_u64());
+    let body = json!({"cursor": cursor, "ids": ids, "at_ms": now_ms, "heard_to_ms": last.unwrap_or(asked_ms), "gap": gap});
     arc.transaction(|tx| {
         // App Store events are the only record of a state change, so they are kept in the flight
         // record, once: with the cursor, or not at all. GitHub's thousands a day are not.
@@ -289,7 +472,6 @@ pub fn pull(daemon: &Daemon, relay: &Relay, wait_seconds: u64) -> Result<usize, 
     })
     .map_err(|e| e.to_string())?;
     if !lines.is_empty() {
-        let now_ms = daemon.clock().now_ms();
         daemon.telemetry_sink().emit(
             TelemetryEvent::new("senses", "events_relayed", Level::Info, now_ms)
                 .attr("count", lines.len()),
@@ -319,6 +501,8 @@ pub fn spawn_relay(daemon: Arc<Daemon>, stop: Arc<(Mutex<bool>, Condvar)>) {
                         failing = false;
                     }
                     Err(error) => {
+                        let error = daemon.redactor().redact(&error);
+                        let _ = keep_failure(&daemon, &error);
                         if !failing {
                             let now_ms = daemon.clock().now_ms();
                             daemon.telemetry_sink().emit(
@@ -328,7 +512,7 @@ pub fn spawn_relay(daemon: Arc<Daemon>, stop: Arc<(Mutex<bool>, Condvar)>) {
                                     Level::Warn,
                                     now_ms,
                                 )
-                                .attr("error", daemon.redactor().redact(&error)),
+                                .attr("error", error),
                             );
                         }
                         failing = true;
