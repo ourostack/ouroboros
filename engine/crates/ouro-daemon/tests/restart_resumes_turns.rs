@@ -197,6 +197,12 @@ fn a_daemon_killed_mid_turn_loses_no_turn_and_repeats_no_side_effect() {
         assert_eq!(turn.status, TurnStatus::Running, "{key}");
     }
 
+    // Whoever waits for one is told that it isn't over, and then its reply.
+    let mut waited_for = TurnRequest::new("desk", "note it");
+    waited_for.inbound_key = Some(AFTER_CALL.into());
+    let reader = Daemon::open(&root).unwrap();
+    assert!(reader.turn_end(&waited_for).unwrap().is_none());
+
     let (daemon, model, server) = start(&root, Arc::new(Stuck(None)));
     let give_up = Instant::now() + PATIENCE;
     for key in TURNS {
@@ -210,6 +216,9 @@ fn a_daemon_killed_mid_turn_loses_no_turn_and_repeats_no_side_effect() {
         };
         assert_eq!((turn.attempts, turn.last_error), (2, None), "{key}");
     }
+
+    let end = reader.turn_end(&waited_for).unwrap().unwrap();
+    assert_eq!((&*end.status, &*end.text), ("completed", REPLY));
 
     // Each call ran once, and each turn replied once, from one more request.
     let notes = std::fs::read_to_string(root.join("notes.txt")).unwrap();
