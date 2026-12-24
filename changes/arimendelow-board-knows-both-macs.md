@@ -1,0 +1,1 @@
+The now board counts a watch on the agent's other machine for the cards it names. Where a standing watch names no card, as one over every lane does, the board says it can't tell whether the idle cards are covered and names that watch, so the agent looks before starting the same work twice.

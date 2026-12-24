@@ -3643,4 +3643,64 @@ mod phone {
             "mini"
         );
     }
+
+#[cfg(unix)]
+#[test]
+fn the_board_counts_a_watch_on_the_other_machine_and_names_one_that_names_no_card() {
+    let w = World::new();
+    let (first, second) = (w.start("mini"), w.start("studio"));
+    let up = [&first, &second];
+    for card in ["film", "launch"] {
+        let id = format!("site/{card}-day");
+        for machine in ["mini", "studio"] {
+            let dir = w.root(machine).join("desk").join(&id);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("task.md"), "---\nstatus: processing\n---\n").unwrap();
+        }
+        let ask = json!({"status": "asked", "words": card, "keptBy": id,
+            "createdAt": "2026-12-20T10:00:00Z", "origin": {"friendId": "friend-owner"}});
+        let kind = ouro_arc::KIND_OBLIGATIONS;
+        second.store.put_record(kind, card, &ask).unwrap();
+    }
+    let watch = |input: Value| {
+        let made = tool_on(&first, "shell", input).unwrap();
+        made["monitor_id"].as_str().unwrap().to_string()
+    };
+    let idle = "nothing I can see is set to wake me for these";
+    let board = || {
+        w.pass(MINUTE, &up);
+        let mut req = TurnRequest::new("cli:board", "what is open?");
+        req.trust = Trust::Family;
+        let model = Arc::clone(&second.model);
+        second.daemon.run_turn_arc(&req, model).unwrap();
+        // As `Debug` writes it.
+        let asked = second.model.asked.lock().unwrap().pop().unwrap();
+        asked.replace("\\\"", "\"")
+    };
+    let seen = board();
+    assert!(
+        seen.contains(idle) && seen.contains("site/film-day; site/launch-day"),
+        "{seen}"
+    );
+
+    let named = json!({"command": "sleep 600", "wake_on": "exit",
+        "prompt": "The film lane ended. Read card site/film-day."});
+    let lanes = json!({"command": "sleep 601", "wake_on": "line", "match": "ACT",
+        "max_wakes": 100, "prompt": "A lane needs a move."});
+    let ids = [watch(named), watch(lanes)];
+    let seen = board();
+    assert!(!seen.contains(idle), "{seen}");
+    for line in [
+        "- on site/film-day (\"on mini: The film lane ended. Read card site/film-day.\" wakes me)",
+        "these watches name no card and may cover some: \"on mini: A lane needs a move.\". Look before starting one: site/launch-day",
+    ] {
+        assert!(seen.contains(line), "{seen}");
+    }
+
+    // Once they are over, nothing is.
+    for id in &ids {
+        tool_on(&first, "cancel_scheduled_task", json!({"id": id})).unwrap();
+    }
+    let seen = board();
+    assert!(seen.contains(idle) && !seen.contains("on mini:"), "{seen}");
 }
