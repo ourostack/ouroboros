@@ -1661,6 +1661,7 @@ name = "sense-imessage"
 version = "0.1.0"
 dependencies = [
  "accessibility",
+ "accessibility-sys",
  "base64",
  "core-foundation",
  "jiff",
