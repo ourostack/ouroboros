@@ -955,7 +955,9 @@ fn a_command_missing_its_word_says_how_to_give_it() {
     assert_eq!(v["error"]["problem"], "needs <path>");
     assert_eq!(
         v["error"]["fix"],
-        "run `ouro-v2 backup list` to list them, then `ouro-v2 backup verify <path>`"
+        format!(
+            "run `ouro-v2 backup list --bundle {b}` to list them, then `ouro-v2 backup verify --bundle {b} <path>`"
+        )
     );
     let (_, v) = call_json(&["memory", "search", "--query=coffee", "--bundle", b]);
     let fix = v["error"]["fix"].as_str().unwrap();
