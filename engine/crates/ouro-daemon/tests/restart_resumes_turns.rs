@@ -219,17 +219,6 @@ fn a_daemon_killed_mid_turn_loses_no_turn_and_repeats_no_side_effect() {
 
     let end = reader.turn_end(&waited_for).unwrap().unwrap();
     assert_eq!((&*end.status, &*end.text), ("completed", REPLY));
-    // The daemon notes why it stopped a turn beside its end.
-    let mut stopped = TurnRequest::new("kitchen", "note it");
-    stopped.inbound_key = Some(IN_CALL.into());
-    store
-        .note_turn_error(IN_CALL, "stopped on request")
-        .unwrap();
-    let end = reader.turn_end(&stopped).unwrap().unwrap();
-    assert_eq!(
-        (&*end.status, &*end.text),
-        ("abandoned", "stopped on request")
-    );
 
     // Each call ran once, and each turn replied once, from one more request.
     let notes = std::fs::read_to_string(root.join("notes.txt")).unwrap();
@@ -254,6 +243,17 @@ fn a_daemon_killed_mid_turn_loses_no_turn_and_repeats_no_side_effect() {
     assert_eq!(ask(&server, AFTER_CALL).unwrap()["status"], "duplicate");
     let status = daemon.status().unwrap();
     assert_eq!(status["recent_turn_failures"]["count"], 0, "{status}");
+    // The daemon notes why it stopped a turn beside its end.
+    let mut stopped = TurnRequest::new("kitchen", "note it");
+    stopped.inbound_key = Some(IN_CALL.into());
+    store
+        .note_turn_error(IN_CALL, "stopped on request")
+        .unwrap();
+    let end = reader.turn_end(&stopped).unwrap().unwrap();
+    assert_eq!(
+        (&*end.status, &*end.text),
+        ("abandoned", "stopped on request")
+    );
     let task = || store.get_scheduled_task("rem-1").unwrap().unwrap().body;
     while task().status != "completed" {
         assert!(Instant::now() < give_up, "{:?}", task());
