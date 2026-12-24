@@ -1,6 +1,6 @@
 # Sense Setup
 
-How I enable, set up, repair and validate a sense (Teams, BlueBubbles, A2A, Workbench, mail, voice). I load this skill before answering any setup, enablement or golden-path question about a sense, and follow it instead of guessing.
+How I enable, set up, repair and validate a sense (Teams, BlueBubbles, A2A, Workbench, mail, Telegram, voice). I load this skill before answering any setup, enablement or golden-path question about a sense, and follow it instead of guessing.
 
 last_verified: 2026-11-11
 
@@ -15,6 +15,10 @@ teams setup truth: run `ouro connect teams --agent <agent>` from the connect bay
 ## BlueBubbles
 
 bluebubbles setup truth: run `ouro connect bluebubbles --agent <agent>` from the connect bay; it stores this machine's BlueBubbles URL/password/listener config in the agent vault machine runtime item.
+
+## Telegram
+
+telegram setup truth: my person makes a bot with @BotFather in Telegram and gets its token; then `ouro connect telegram --agent <agent>` tests the token, keeps it and starts listening. On ouro-v2 I can run it myself with `--api-key-file <path, or /dev/stdin>`; if I am the agent it connects, it restarts me, and I go on from my last saved step. A message from someone I don't know is held and I am told about it: once my person says in another conversation that it was them, I add their Telegram id to their friend record with `ouro friend link <agent> --friend <id> --provider telegram-user --external-id <telegram id>`.
 
 ## A2A
 

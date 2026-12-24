@@ -183,7 +183,7 @@ pub fn senses(run: Runner<'_>, agents_dir: &Path, bundle: &Path) -> Vec<(String,
 }
 
 /// [`senses`], loaded or not.
-fn defined_senses(run: Runner<'_>, agents_dir: &Path, bundle: &Path) -> Vec<(String, Service)> {
+pub fn defined_senses(run: Runner<'_>, agents_dir: &Path, bundle: &Path) -> Vec<(String, Service)> {
     let socket = bundle.join("state/sense.sock");
     let sense = |plist: PathBuf| {
         let args = ["-convert", "json", "-o", "-", &plist.to_string_lossy()];

@@ -8,7 +8,7 @@ pub mod webhook;
 
 use ouro_sense_sdk::telemetry::TelemetrySink;
 use ouro_sense_sdk::transport::Connector;
-use ouro_sense_sdk::{Capabilities, ClientConfig, OffsetFile, SenseClient};
+use ouro_sense_sdk::{Capabilities, ClientConfig, HealthPublisher, OffsetFile, SenseClient};
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -154,6 +154,8 @@ impl TelegramSense {
                 let api_p = Arc::clone(&api);
                 let handler_p = Arc::clone(&handler);
                 let tele_p = Arc::clone(&telemetry);
+                let health = HealthPublisher::new();
+                health.attach(&client);
                 let thread = std::thread::spawn(move || {
                     webhook::run_poll_loop(
                         &stop_flag,
@@ -163,6 +165,7 @@ impl TelegramSense {
                         &sink,
                         &tele_p,
                         poll_timeout_secs,
+                        &|problem| health.publish(|| problem),
                     );
                 });
                 (None, Some(thread))

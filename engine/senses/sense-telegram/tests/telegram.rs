@@ -1,8 +1,8 @@
 use ouro_sense_sdk::testing::MockHost;
 use ouro_sense_sdk::{
     ActionAuthorize, ActionName, ActionRequest, ComposedUi, ContentBlock, Decision, Frame,
-    HostMeta, Limits, NullSink, OffsetFile, OutboundKind, OutboundParams, SenseHandler, UiAction,
-    UiStyle, method,
+    HealthStatus, HostMeta, Limits, NullSink, OffsetFile, OutboundKind, OutboundParams,
+    SenseHandler, UiAction, UiStyle, method,
 };
 use sense_telegram::update::{ParsedUpdate, encode_approval_callback, parse_update};
 use sense_telegram::webhook::Offset;
@@ -11,6 +11,7 @@ use sense_telegram::{
     TelegramHandler, TelegramSense,
 };
 use serde_json::{Value, json};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -461,4 +462,46 @@ fn a_long_message_names_every_part_it_went_out_as() {
         send(OutboundKind::StreamFinal, "k3", long),
         named("779", "780")
     );
+}
+
+#[test]
+fn a_refused_poll_is_reported_and_clears_once_telegram_hands_over_messages() {
+    let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+    let addr = server.server_addr().to_ip().unwrap();
+    let refuses = Arc::new(AtomicBool::new(true));
+    let refuses_now = Arc::clone(&refuses);
+    std::thread::spawn(move || {
+        for request in server.incoming_requests() {
+            let (status, body) = if refuses_now.load(Ordering::SeqCst) {
+                let why = "Conflict: terminated by other getUpdates request";
+                (409, json!({"ok": false, "description": why}))
+            } else {
+                std::thread::sleep(Duration::from_millis(20));
+                (200, json!({"ok": true, "result": []}))
+            };
+            let answer = tiny_http::Response::from_string(body.to_string());
+            let _ = request.respond(answer.with_status_code(status));
+        }
+    });
+    let dir = tempfile::tempdir().unwrap();
+    let (_host, connector) = MockHost::new("tok-tg", Limits::default(), true);
+    let mut cfg = TelegramConfig::long_poll("123:BOTTOKEN", dir.path().join("offset"));
+    cfg.api_root = format!("http://{addr}");
+    cfg.allow_loopback_http = true;
+    let sense =
+        TelegramSense::start(cfg, "tok-tg", Arc::new(connector), Arc::new(NullSink)).unwrap();
+    let reaches = |want: HealthStatus| {
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while sense.client().health().0 != want && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        sense.client().health()
+    };
+    let (status, detail) = reaches(HealthStatus::Error);
+    assert_eq!(status, HealthStatus::Error);
+    let detail = detail.unwrap();
+    assert!(detail.contains("Conflict"), "{detail}");
+    assert!(!detail.contains("BOTTOKEN"), "{detail}");
+    refuses.store(false, Ordering::SeqCst);
+    assert_eq!(reaches(HealthStatus::Running).0, HealthStatus::Running);
 }

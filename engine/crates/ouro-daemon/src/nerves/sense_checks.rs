@@ -142,7 +142,7 @@ pub fn check_senses(daemon: &Daemon, live: Option<&Value>) -> Vec<SenseVerdict> 
 
 /// The copy on another machine whose latest note has sense `id` connected, by its machine's name,
 /// and whether it has been heard from lately. One that said it stopped has nothing.
-fn copy_with(copies: &Value, id: &str) -> Option<(String, bool)> {
+pub fn copy_with(copies: &Value, id: &str) -> Option<(String, bool)> {
     let has = |c: &&Value| {
         let senses = c["senses"].as_array();
         c["here"] == false

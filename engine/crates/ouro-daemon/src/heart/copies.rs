@@ -67,7 +67,7 @@ const LONE_NOTE: u64 = 15 * MINUTE;
 /// a copy that is on it arrives first.
 const TURN_TO_ACT: u64 = 45_000;
 /// A copy whose note has not moved for this long is not counted on.
-const SILENT: u64 = 3 * MINUTE;
+pub const SILENT: u64 = 3 * MINUTE;
 /// A copy not heard for this long is no company.
 const GONE: u64 = 60 * MINUTE;
 /// How long a copy that starts next to others, or for the first time, reads before it acts: long

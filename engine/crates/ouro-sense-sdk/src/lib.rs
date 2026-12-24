@@ -8,6 +8,7 @@
 pub mod client;
 pub mod gate;
 pub mod health_publisher;
+pub mod keychain;
 pub mod media;
 pub mod offset;
 pub mod protocol;

@@ -105,6 +105,11 @@ impl ExternalId {
                 matches!(self.provider.as_str(), "a2a" | "a2a-agent")
                     && self.external_id == external_id
             }
+            // `ouro friend link` saves v1's name for it.
+            "telegram" => {
+                matches!(self.provider.as_str(), "telegram" | "telegram-user")
+                    && self.external_id == external_id
+            }
             "voice" | "pstn" => {
                 matches!(self.provider.as_str(), "voice" | "pstn" | "phone")
                     && handles_match_phone_or_ci(&self.external_id, external_id)

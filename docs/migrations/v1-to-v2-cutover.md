@@ -216,6 +216,12 @@ Off until the person turns them on:
 
 ### 3.9 Telegram (`sense-telegram`)
 
+On a Mac, get a bot token from Telegram's @BotFather (`human-required`), then run `ouro connect telegram --agent <agent>` (`agent-runnable` with `--api-key-file`). It tests the token, keeps it in the login keychain, turns the sense on, writes and loads the LaunchAgent `bot.ouro.v2.<agent>.telegram`, restarts the agent if it has to, and waits until messages get in. Run it again to change the bot. A LaunchAgent you made by hand is left alone.
+
+The agent holds messages from people it doesn't know. Message the bot, then tell the agent in `ouro chat <agent>` that it was you.
+
+By hand, and on other systems:
+
 1. Get a bot token from Telegram's @BotFather and save it in a file only this OS user can read (mode 600) (`human-required`).
 2. Set `"telegram": { "enabled": true }` under `senses` in `agent.json`, then run `ouro restart --agent <agent>`, which writes the sense's token (`agent-runnable`).
 3. Start the sense (`agent-runnable`):

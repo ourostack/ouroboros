@@ -374,6 +374,26 @@ fn identity_comes_from_the_directory_and_the_ceiling_from_the_host() {
     ));
 }
 
+/// `ouro friend link` saves `telegram-user`, as v1 did.
+#[test]
+fn a_friend_linked_by_ouro_is_known_on_telegram() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(dir.path().join("friends")).unwrap();
+    let record = json!({"id": "ari", "name": "Ari", "trustLevel": "family",
+        "externalIds": [{"provider": "telegram-user", "externalId": "99"}]});
+    std::fs::write(dir.path().join("friends/ari.json"), record.to_string()).unwrap();
+    let transports = vec![TransportBinding {
+        transport: "telegram".into(),
+        trust_ceiling: Trust::Family,
+    }];
+    let binding = SenseBinding::new("telegram", "tok", transports, true);
+    let friends = BundleFriends::new(dir.path());
+    let known = bind(&binding, &friends, "telegram", "99").unwrap();
+    assert_eq!(known.friend_id.as_deref(), Some("ari"));
+    let stranger = bind(&binding, &friends, "telegram", "100").unwrap();
+    assert_eq!(stranger.friend_id, None);
+}
+
 #[test]
 fn migrated_v1_provider_aliases_and_tenant_scoping_fail_closed() {
     let dir = tempfile::tempdir().unwrap();

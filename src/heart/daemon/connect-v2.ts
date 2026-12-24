@@ -29,6 +29,11 @@ const CHANNELS: Channel[] = [
   { target: "a2a", label: "Other agents (A2A)", senses: ["a2a"], guide: `${GUIDE}#35-agent-to-agent-sense-sense-a2a--moving-the-v1-key` },
 ]
 
+/** ouro-v2 sets Telegram up itself where launchd runs its programs; every other channel is still set up by hand. */
+function setsUpHere(channel: Channel): boolean {
+  return channel.target === "telegram" && process.platform === "darwin"
+}
+
 /** The menu's numbered rows, in order. The numbers, the typed names and the printed commands all come from this list. */
 const ROWS: Array<{ target: ConnectTarget; word: string }> = [
   { target: "providers", word: "providers" },
@@ -36,7 +41,8 @@ const ROWS: Array<{ target: ConnectTarget; word: string }> = [
   ...CHANNELS.map(({ target }) => ({ target, word: target === "bluebubbles" ? "imessage" : target })),
 ]
 
-type Row = Pick<TerminalWizardItem, "status" | "summary" | "command">
+/** `elsewhere` is the other machine that has it, or had it last. */
+type Row = Pick<TerminalWizardItem, "status" | "summary" | "command"> & { elsewhere?: string }
 
 interface V2Data {
   lanes?: Array<{ lane: string; provider: string; model: string; answered_ms: number | null; error: string | null; fallback?: boolean; busy?: boolean }>
@@ -161,11 +167,11 @@ function channelRow(agent: string, names: string[], { on, checked, unread }: Sen
   if (!isOn(names, on)) return { works: false, status: "not attached", summary: "Off." }
   const found = checked.find((sense) => names.includes(sense.sense!))
   if (!found) return { works: false, status: "needs attention", summary: "On, and doctor says nothing about it.", command: doctor }
-  if (found.ok && found.runs_on) return { works: true, status: "ready", summary: `Runs on ${found.runs_on}, so leave it off here.` }
+  if (found.ok && found.runs_on) return { works: true, status: "ready", summary: `Runs on ${found.runs_on}, so leave it off here.`, elsewhere: found.runs_on }
   if (found.ok) return { works: true, status: found.unproven ? "attached" : "ready", summary: sentence(found.says!) }
   if (found.code === "daemon_not_running") return { works: false, status: "needs attention", summary: `On, but ${agent} isn't running here.`, command: `ouro up --agent ${name}` }
   // Repair restarts the channel's own job where it has one; doctor alone would only name that repair.
-  return { works: false, status: "needs attention", summary: sentence(found.says!), command: found.code === "sense_disconnected" ? `ouro repair --agent ${name}` : doctor }
+  return { works: false, status: "needs attention", summary: sentence(found.says!), command: found.code === "sense_disconnected" ? `ouro repair --agent ${name}` : doctor, ...(found.runs_on ? { elsewhere: found.runs_on } : {}) }
 }
 
 async function readMenu(agent: string, deps: OuroCliDeps): Promise<{ items: TerminalWizardItem[]; others: TerminalWizardItem[] }> {
@@ -179,7 +185,10 @@ async function readMenu(agent: string, deps: OuroCliDeps): Promise<{ items: Term
       ...CHANNELS.map((channel, index) => {
         const { works: _works, ...row } = channelRow(agent, channel.senses, senses)
         const setUp = !senses.unread && !isOn(channel.senses, senses.on)
-        return { key: String(index + 3), label: channel.label, ...row, ...(setUp ? { summary: `Off. Set up by hand: ${channel.guide}` } : {}) }
+        const how = setsUpHere(channel)
+          ? { summary: "Off. It needs a bot of its own, which @BotFather in Telegram makes.", command: `ouro connect ${channel.target} --agent ${shellArg(agent)}` }
+          : { summary: `Off. Set up by hand: ${channel.guide}` }
+        return { key: String(index + 3), label: channel.label, ...row, ...(setUp ? how : {}) }
       }),
     ],
     others: senses.checked.filter((sense) => !known.has(sense.sense!)).map((sense) => {
@@ -192,7 +201,8 @@ async function readMenu(agent: string, deps: OuroCliDeps): Promise<{ items: Term
 function nextStep(agent: string, items: TerminalWizardItem[]): TerminalWizardNextStep {
   // A stopped agent first, since nothing else can work until it runs; then the rows in order, with search last.
   const wanting = items.filter((item) => item.status === "needs attention")
-  const first = wanting.find((item) => item.command?.startsWith("ouro up")) ?? wanting[0] ?? items.find((item) => item.status === "not attached" && item.command)
+  // A channel that is off is a choice, so only search is suggested.
+  const first = wanting.find((item) => item.command?.startsWith("ouro up")) ?? wanting[0] ?? items.find((item) => item.status === "not attached" && item.label === "Web search")
   if (!first) return { label: "Nothing needs doing", detail: `Nothing ${agent} has turned on is known to be broken.` }
   return { label: first.label, detail: first.summary, command: first.command }
 }
@@ -244,22 +254,41 @@ function named(answer: string): ConnectTarget | undefined {
   }
 }
 
-async function connectChannel(agent: string, channel: Channel, deps: OuroCliDeps): Promise<string> {
+/** Hands ouro-v2 the bot's token, which it tests, keeps and starts listening with. It says how that went. */
+async function connectTelegram(agent: string, keyFile: string | undefined, deps: OuroCliDeps): Promise<string> {
+  const token = await askForKey({
+    question: `Bot token for ${agent}, from @BotFather in Telegram (send it /newbot): `,
+    noTerminal: `${agent} needs the token of a Telegram bot, which @BotFather in Telegram gives, and there is no terminal to type it in unseen. Put it in a file or pipe it in, and run: ouro connect telegram --agent ${shellArg(agent)} --api-key-file <path, or /dev/stdin>`,
+    keyFile,
+  }, deps)
+  return runOnV2(agent, "senses", ["--connect", "telegram"], "nothing was changed", deps, token)
+}
+
+async function connectChannel(agent: string, channel: Channel, keyFile: string | undefined, deps: OuroCliDeps): Promise<string> {
+  const here = setsUpHere(channel)
+  if (here && keyFile) return connectTelegram(agent, keyFile, deps)
+  const again = `ouro connect telegram --agent ${shellArg(agent)} --api-key-file <path, or /dev/stdin>`
   const senses = await readSenses(v2Asker(agent, deps))
   const row = channelRow(agent, channel.senses, senses)
   if (row.works) {
-    const message = `${channel.label} is set up. ${row.summary}`
+    const message = `${channel.label} is set up. ${row.summary}${here && !row.elsewhere ? ` To give it another bot, run: ${again}` : ""}`
     deps.writeStdout(message)
     return message
   }
   if (senses.unread) throw connectRefusal("sense-not-working", `${channel.label} ${row.summary!.replace(/^C/, "c")} Nothing was changed. Run: ${row.command}`)
   if (!isOn(channel.senses, senses.on)) {
+    if (here) return connectTelegram(agent, undefined, deps)
     throw connectRefusal("sense-not-set-up", `${channel.label} is off for ${agent}, which runs on ouro-v2. Setting it up is still done by hand, and nothing was changed. The steps: ${channel.guide}`)
+  }
+  if (here && canAskPerson(deps) && !row.command!.startsWith("ouro up")) {
+    deps.writeStdout(`${channel.label} is on for ${agent} but doesn't work: ${row.summary} ${row.elsewhere ? `Set it up here only if it is gone from ${row.elsewhere}, or two copies could answer the same person.` : "Setting it up again usually fixes that."} To leave it as it is, press Return and run: ${row.command}`)
+    return connectTelegram(agent, undefined, deps)
   }
   const lines = [`${channel.label} is on for ${agent} but doesn't work: ${row.summary} Nothing was changed.`, `Run: ${row.command}`]
   if (row.command!.startsWith("ouro repair")) {
     lines.push(`If ${agent} has it on another machine, leave it off here. If it was never set up on this one, the steps: ${channel.guide}`)
   }
+  if (here) lines.push(row.elsewhere ? `To set it up here, only if it is gone from ${row.elsewhere}: ${again}` : `To set it up again with its bot's token: ${again}`)
   throw connectRefusal("sense-not-working", lines.join("\n"))
 }
 
@@ -345,7 +374,7 @@ async function connect(agent: string, target: ConnectTarget, keyFile: string | u
   if (elsewhere) throw connectRefusal("runs-on-v2", `${agent} runs on ouro-v2, ${elsewhere(shellArg(agent))}`)
   if (target === "providers") return executeConnectProviders(agent, deps)
   if (target === "search") return connectSearch(agent, keyFile, deps)
-  return connectChannel(agent, CHANNELS.find((channel) => channel.target === target)!, deps)
+  return connectChannel(agent, CHANNELS.find((channel) => channel.target === target)!, keyFile, deps)
 }
 
 /** `ouro connect` for an agent on ouro-v2: the menu, or the one connection named. */
