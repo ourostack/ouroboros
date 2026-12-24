@@ -2036,13 +2036,42 @@ fn voice_notes_reach_the_model_with_their_transcript_and_never_go_missing() {
 }
 
 #[test]
+fn ffmpeg_is_looked_for_when_a_file_comes_not_only_at_the_start() {
+    static LOOKS: AtomicUsize = AtomicUsize::new(0);
+    let rig = rig_with(FnRunner::new(|_, _| TurnReply::Text("ok".into())), |cfg| {
+        cfg.media.ffmpeg = || {
+            LOOKS.fetch_add(1, Ordering::SeqCst);
+            Err("ffmpeg is not installed".into())
+        };
+    });
+    let (client, _rec) = connected(&rig, text_caps());
+    let heic = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/IMG_0525.heic");
+    let path = rig.dir.path().join("staging/a.heic");
+    let bytes = std::fs::copy(heic, &path).unwrap();
+    for key in ["h1", "h2"] {
+        let mut p = dm(key, "look");
+        p.attachments = vec![AttachmentRef {
+            handle: format!("attachment:chat-dm:{key}"),
+            mime: "image/heic".into(),
+            bytes,
+            name: None,
+            path: Some(path.to_string_lossy().into()),
+        }];
+        client.send_inbound(&p).unwrap();
+        assert!(rig.host.wait_idle(T));
+    }
+    assert_eq!(LOOKS.load(Ordering::SeqCst), 2);
+    client.shutdown();
+}
+
+#[test]
 fn a_phone_video_and_photo_reach_the_model_as_pictures_and_words() {
     // An iPhone sends video as QuickTime `.mov` and photos as HEIC: neither may be refused, and
     // the model, which takes neither, gets pictures of them, the video's sound and its length.
-    let Ok(ffmpeg) = ouro_sense_host::preview::Ffmpeg::discover() else {
+    if ouro_sense_host::preview::Ffmpeg::discover().is_err() {
         eprintln!("skipped: ffmpeg is not installed here");
         return;
-    };
+    }
     let seen = Arc::new(Mutex::new((String::new(), Vec::new())));
     let s = seen.clone();
     let heard = Arc::new(NamedTranscriber::default());
@@ -2054,7 +2083,7 @@ fn a_phone_video_and_photo_reach_the_model_as_pictures_and_words() {
         }),
         |cfg| {
             cfg.media.transcriber = Some(t);
-            cfg.media.ffmpeg = Ok(ffmpeg);
+            cfg.media.ffmpeg = ouro_sense_host::preview::Ffmpeg::discover;
         },
     );
     let (client, _rec) = connected(&rig, text_caps());

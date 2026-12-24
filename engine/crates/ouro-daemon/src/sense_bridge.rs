@@ -27,7 +27,7 @@ use ouro_sense_host::runner::{
     ApprovalDecision, ApprovalPrompt, FrictionNote, ReplyTo, ResumeReply, TurnReply,
     TurnRequest as SenseTurnRequest, TurnRunner,
 };
-use ouro_sense_host::transcribe::{Transcriber, Unavailable, WhisperCpp};
+use ouro_sense_host::transcribe::Whisper;
 use serde_json::{Value, json};
 use std::io::Write;
 #[cfg(unix)]
@@ -426,19 +426,11 @@ pub fn ensure_sense_token(
     Ok((path, token))
 }
 
-/// Hears voice notes with whisper.cpp, its model found where v1 kept it
-/// (`<bundle>/state/tools/whisper-cpp/models`) or in `~/.agentstate/tools/whisper-cpp/models`.
-/// When whisper can't be set up, voice notes arrive as attachments with the reason beside them.
-fn voice_note_transcriber(state: &Path) -> Arc<dyn Transcriber> {
-    let models = Path::new("tools").join("whisper-cpp").join("models");
-    let mut dirs = vec![state.join(&models)];
-    if let Some(home) = std::env::var_os("HOME") {
-        dirs.push(Path::new(&home).join(".agentstate").join(&models));
-    }
-    match WhisperCpp::discover(&dirs) {
-        Ok(w) => Arc::new(w),
-        Err(why) => Arc::new(Unavailable(why)),
-    }
+/// Hears voice notes with whisper.cpp, kept where v1 kept it (`<bundle>/state/tools/whisper-cpp`);
+/// a model in `~/.agentstate/tools/whisper-cpp/models` also serves.
+fn voice_note_transcriber(state: &Path) -> Whisper {
+    let home = std::env::home_dir().map(|h| h.join(".agentstate/tools/whisper-cpp/models"));
+    Whisper::new(state.join("tools/whisper-cpp"), home.into_iter().collect())
 }
 
 /// Derives `HostConfig` from `agent.json`'s `senses` section plus any extra runtime bindings.
@@ -455,8 +447,8 @@ pub fn host_config_from_daemon(daemon: &Daemon, extra_bindings: Vec<SenseBinding
     // Senses stage what they receive under their own state folders (for example
     // `state/senses/imessage-staging`), so those count as staging too.
     media.extra_staging_roots.push(state.join("senses"));
-    media.transcriber = Some(voice_note_transcriber(&state));
-    media.ffmpeg = ouro_sense_host::preview::Ffmpeg::discover();
+    media.transcriber = Some(Arc::new(voice_note_transcriber(&state)));
+    media.ffmpeg = ouro_sense_host::preview::Ffmpeg::discover;
     let mut cfg = HostConfig::new(&daemon.bundle().agent.name, media);
     cfg.lane = "outward".into();
     cfg.redactor = daemon.redactor();

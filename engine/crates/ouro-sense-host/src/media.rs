@@ -23,6 +23,7 @@ use std::io::Read as _;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
 
 /// Default maximum size (5 MiB) for an image forwarded directly to a vision model.
 pub const DEFAULT_MAX_VLM_BYTES: u64 = 5 * 1024 * 1024;
@@ -42,8 +43,11 @@ pub struct MediaPolicy {
     pub allowed_mimes: Vec<String>,
     /// Hears audio and video attachments before the turn; none means they arrive as attachments only.
     pub transcriber: Option<Arc<dyn Transcriber>>,
-    /// Makes pictures of videos and of images a vision model can't take, or says why not.
-    pub ffmpeg: Result<Ffmpeg, String>,
+    /// How long to wait before trying again to get what the transcriber needs.
+    pub hear_retry: Duration,
+    /// Finds what makes pictures of videos and of images a vision model can't take, or says why
+    /// not. Asked for each file, so an ffmpeg installed since the start is found.
+    pub ffmpeg: fn() -> Result<Ffmpeg, String>,
 }
 
 impl MediaPolicy {
@@ -74,7 +78,8 @@ impl MediaPolicy {
             .map(String::from)
             .to_vec(),
             transcriber: None,
-            ffmpeg: Err("ffmpeg is not set up".into()),
+            hear_retry: Duration::from_secs(60),
+            ffmpeg: || Err("ffmpeg is not set up".into()),
         }
     }
 }

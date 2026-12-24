@@ -25,12 +25,11 @@ impl ouro_sense_host::transcribe::Transcriber for Ears {
 #[test]
 fn every_file_a_phone_sends_reaches_the_model() {
     // Pictures of video and HEIC need ffmpeg; without it only "never refused" is checked.
-    let ffmpeg = ouro_sense_host::preview::Ffmpeg::discover().ok();
+    let has_ffmpeg = ouro_sense_host::preview::Ffmpeg::discover().is_ok();
     let seen = Arc::new(Mutex::new((String::new(), 0usize)));
     let s = seen.clone();
     let ears = Arc::new(Ears::default());
     let e = ears.clone();
-    let has_ffmpeg = ffmpeg.is_some();
     let rig = rig_with(
         FnRunner::new(move |req, _| {
             *s.lock().unwrap() = (req.text.clone(), req.media.len());
@@ -38,9 +37,7 @@ fn every_file_a_phone_sends_reaches_the_model() {
         }),
         |cfg| {
             cfg.media.transcriber = Some(e);
-            if let Some(f) = ffmpeg {
-                cfg.media.ffmpeg = Ok(f);
-            }
+            cfg.media.ffmpeg = ouro_sense_host::preview::Ffmpeg::discover;
         },
     );
     let (client, _rec) = connect(&rig.host, "chat", "tok-chat", text_caps());

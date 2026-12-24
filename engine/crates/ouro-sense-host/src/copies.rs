@@ -55,7 +55,24 @@ impl Host {
     }
 
     /// Admits a job now, or holds it while another copy may be the one to answer it.
-    pub(super) fn enqueue(&self, job: Job) {
+    pub(super) fn enqueue(&self, mut job: Job) {
+        // A late transcript holds up nobody: it comes in once it is there to read. A reconnect
+        // meanwhile replays it, which needs no second reader.
+        if job.is_transcript() && job.read().next().is_none() {
+            job.burst = None;
+            if lock(&self.inner.unheard).insert(job.key.clone()) {
+                let host = self.clone();
+                std::thread::spawn(move || {
+                    let key = job.key.clone();
+                    if host.wait_to_hear() {
+                        host.read_files(&job);
+                        host.enqueue(job);
+                    }
+                    lock(&host.inner.unheard).remove(&key);
+                });
+            }
+            return;
+        }
         let held = self.inner.copies.get().filter(|copies| {
             job.came_from.is_some()
                 || (HEARD_BY_EVERY_COPY.contains(&job.sense_id.as_str())
