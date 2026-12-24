@@ -6641,12 +6641,11 @@ const V2_PROVIDERS: AgentProvider[] = ["anthropic", "openai-codex", "github-copi
 async function executeProviderUse(
   command: Extract<ResolvedOuroCliCommand, { kind: "provider.use" }>,
   deps: OuroCliDeps,
-  options: { writeStdout?: boolean } = {},
 ): Promise<string> {
-  const progress = options.writeStdout === false ? null : createHumanCommandProgress(deps, "provider use")
+  const progress = createHumanCommandProgress(deps, "provider use")
   const writeMessage = (message: string): string => {
-    progress?.end()
-    if (options.writeStdout !== false) deps.writeStdout(message)
+    progress.end()
+    deps.writeStdout(message)
     return message
   }
   if (!V2_PROVIDERS.includes(command.provider) && runsOnV2(command.agent, deps)) {
@@ -6661,12 +6660,12 @@ async function executeProviderUse(
     ].join("\n"))
   }
   try {
-    progress?.startPhase(`reading ${command.provider} credentials`)
+    progress.startPhase(`reading ${command.provider} credentials`)
     const credential = await readProviderCredentialRecord(command.agent, command.provider, deps, {
-      onProgress: (message) => progress?.updateDetail(message),
+      onProgress: (message) => progress.updateDetail(message),
     })
     if (!credential.ok) {
-      progress?.completePhase(`reading ${command.provider} credentials`, credential.reason)
+      progress.completePhase(`reading ${command.provider} credentials`, credential.reason)
       if (!command.force) {
         const message = [
           `no credentials stored for ${command.provider}.`,
@@ -6689,19 +6688,19 @@ async function executeProviderUse(
       return writeMessage(message)
     }
 
-    progress?.completePhase(`reading ${command.provider} credentials`, "found")
-    progress?.startPhase(`checking ${command.provider} / ${command.model}`)
+    progress.completePhase(`reading ${command.provider} credentials`, "found")
+    progress.startPhase(`checking ${command.provider} / ${command.model}`)
     const pingResult = await pingProvider(command.provider, credentialPingConfig(credential.record), {
       model: command.model,
       attemptPolicy: { baseDelayMs: 0 },
       sleep: deps.sleep,
       ...createProviderPingProgressReporter(
         { provider: command.provider, model: command.model },
-        (message) => progress?.updateDetail(message),
+        (message) => progress.updateDetail(message),
       ),
     })
     const status = pingResult.ok ? "ready" : `failed (${pingResult.message})`
-    progress?.completePhase(`checking ${command.provider} / ${command.model}`, status)
+    progress.completePhase(`checking ${command.provider} / ${command.model}`, status)
     if (!pingResult.ok && !command.force) {
       const message = [
         `${command.agent} ${command.lane} ${command.provider} / ${command.model}: failed (${pingResult.message})`,
@@ -6730,7 +6729,7 @@ async function executeProviderUse(
     })
     return writeMessage(message)
   } catch (error) {
-    progress?.end()
+    progress.end()
     throw error
   }
 }
