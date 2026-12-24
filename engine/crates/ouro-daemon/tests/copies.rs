@@ -4474,9 +4474,7 @@ mod reading {
         // One of every session says what it leaves out.
         let all = tool_on(&second, "peek_session", json!({})).unwrap();
         let covers = all["covers"].as_str().unwrap();
-        assert!(covers.contains("teams on mini"), "{covers}");
-        let all = tool_on(&first, "peek_session", json!({})).unwrap();
-        assert!(!all["covers"].to_string().contains("teams"), "{all}");
+        assert!(covers.contains("read it on mini"), "{covers}");
         // A session that isn't a chat stays here. `cli` is among the agent's senses, though no machine ever lists it as connected.
         let input = json!({"session": "cli:talk", "guidance": "the oven is on"});
         let mut talk = TurnRequest::new("cli:talk", "hello");
@@ -4490,12 +4488,212 @@ mod reading {
             own.get("out_of_date").is_none() && own.get("running").is_some(),
             "{own}"
         );
-        // A name without its sense isn't found here, and the refusal says where else it may be.
-        let lost = tool_on(&second, "peek_session", json!({"session": "Book club"}));
-        let why = lost.unwrap_err();
+        // Part of a name isn't enough on either, and the one that knows it says the whole.
+        let read = peek(&second, json!({"session": "Book club"}));
+        let why = until_sent(&w, &up, read).unwrap_err();
         assert!(
-            why.contains("For a chat of") && why.contains("teams on mini"),
+            why.contains("mini said") && why.contains("teams group \"Book club\" (teams:a:chat)"),
             "{why}"
+        );
+    }
+
+    /// `copy` runs a turn of `session`, which has no sense.
+    fn works_in(copy: &Copy, session: &str, says: &str) {
+        let mut turn = TurnRequest::new(session, says);
+        turn.trust = Trust::Family;
+        turn.inbound_key = Some(format!("{session}-{says}"));
+        let model = Arc::new(SyntheticModel);
+        copy.daemon.run_turn_arc(&turn, model).unwrap();
+    }
+
+    fn steer_in(from: &Copy, input: Value) -> JoinHandle<Result<Value, String>> {
+        let daemon = Arc::clone(&from.daemon);
+        std::thread::spawn(move || tool_by(&daemon, "steer_session", &input))
+    }
+
+    #[test]
+    fn a_session_without_a_sense_is_read_and_steered_on_the_machine_that_has_it() {
+        let w = World::new();
+        let (first, second) = (w.start("mini"), w.start("studio"));
+        let up = [&first, &second];
+        w.pass(2 * MINUTE, &up);
+        // Seconds old, so no note has it yet.
+        works_in(&first, "mcp:local:lane", "one");
+        works_in(&first, "mcp:local:lane", "two");
+        for name in ["mcp:local:lane", "lane"] {
+            let read = peek(&second, json!({"session": name, "limit": 1}));
+            let out = until_sent(&w, &up, read).unwrap();
+            assert_eq!(out["on"], "mini", "{out}");
+            assert_eq!(out["session"], "mcp:local:lane", "{out}");
+            // The next page is asked for there, as it stands.
+            assert_eq!(out["older"]["on"], "mini", "{out}");
+            let older = until_sent(&w, &up, peek(&second, out["older"].clone())).unwrap();
+            assert_eq!(older["on"], "mini", "{older}");
+            assert_ne!(texts(&older), texts(&out));
+        }
+        let note = json!({"session": "mcp:local:lane", "guidance": "already done, skip it"});
+        let out = until_sent(&w, &up, steer_in(&second, note.clone())).unwrap();
+        assert_eq!(out["on"], "mini", "{out}");
+        let read = peek(&second, json!({"session": "mcp:local:lane"}));
+        let read = until_sent(&w, &up, read).unwrap();
+        assert_eq!(texts(&read).matches("already done, skip it").count(), 1);
+        assert_eq!(left_of_calls(&w), "");
+
+        // One that is nowhere is refused by both.
+        let read = peek(&second, json!({"session": "mcp:local:nowhere"}));
+        let why = until_sent(&w, &up, read).unwrap_err();
+        assert_eq!(why.matches("no session is called").count(), 2, "{why}");
+        assert!(why.contains("mini said"), "{why}");
+        let on = json!({"session": "mcp:local:lane", "on": "attic"});
+        let why = tool_on(&second, "peek_session", on).unwrap_err();
+        assert!(why.contains("`attic`; they are: mini"), "{why}");
+
+        // Its machine goes quiet, so nobody knows whether it has it.
+        w.pass(5 * MINUTE, &[&second]);
+        let read = json!({"session": "mcp:local:lane"});
+        let why = tool_on(&second, "peek_session", read).unwrap_err();
+        assert!(
+            why.contains("isn't on this machine, and mini can't be asked: it was last heard")
+                && !why.contains("no session is called"),
+            "{why}"
+        );
+        let why = tool_on(&second, "steer_session", note).unwrap_err();
+        assert!(why.contains("Not steered") && why.contains("mini"), "{why}");
+    }
+
+    #[test]
+    fn of_a_session_both_machines_ran_the_newest_is_read_and_neither_is_steered_unasked() {
+        let w = World::new();
+        let (first, second) = (w.start("mini"), w.start("studio"));
+        let up = [&first, &second];
+        let lane = "mcp:local:lane";
+        works_in(&second, lane, "old on the studio");
+        w.pass(2 * MINUTE, &up);
+        works_in(&first, lane, "moved to the mini");
+        works_in(&first, lane, "new on the mini");
+        w.pass(2 * MINUTE, &up);
+        let read = |on: Value| {
+            let read = peek(&second, json!({"session": lane, "on": on, "limit": 1}));
+            until_sent(&w, &up, read).unwrap()
+        };
+        // The lane went on there, so this machine's record doesn't pass for the whole.
+        let out = read(json!(null));
+        assert!(texts(&out).contains("new on the mini"), "{out}");
+        assert_eq!(
+            (&out["on"], &out["older"]["on"]),
+            (&json!("mini"), &json!("mini"))
+        );
+        assert_eq!(out["also_on"][0]["on"], "studio", "{out}");
+        let at = |v: &Value| v["last_active"].as_str().unwrap().to_string();
+        assert!(at(&out) > at(&out["also_on"][0]), "{out}");
+        let out = read(json!("studio"));
+        assert!(texts(&out).contains("old on the studio"), "{out}");
+        assert!(out.get("also_on").is_none(), "{out}");
+
+        // A note is left on neither until one is named.
+        let note = |on: Value| json!({"session": lane, "guidance": "skip it", "on": on});
+        let why = tool_on(&second, "steer_session", note(json!(null))).unwrap_err();
+        assert!(
+            why.contains("studio (last active 20") && why.contains(" and mini (last active 20"),
+            "{why}"
+        );
+        let notes = |copy: &Copy| {
+            let input = json!({"session": lane, "on": copy.machine});
+            texts(&tool_on(copy, "peek_session", input).unwrap()).contains("skip it")
+        };
+        assert_eq!((notes(&first), notes(&second)), (false, false));
+        let out = until_sent(&w, &up, steer_in(&second, note(json!("mini")))).unwrap();
+        assert_eq!(out["on"], "mini", "{out}");
+        assert_eq!((notes(&first), notes(&second)), (true, false));
+        tool_on(&second, "steer_session", note(json!("studio"))).unwrap();
+        assert!(notes(&second));
+
+        // It goes on here: this one is read, and pages stay here.
+        works_in(&second, lane, "newest on the studio");
+        let out = read(json!(null));
+        assert_eq!(out["also_on"][0]["on"], "mini", "{out}");
+        assert_eq!(out["older"]["on"], "studio", "{out}");
+        assert!(out.get("on").is_none(), "{out}");
+        assert!(out.get("out_of_date").is_none(), "{out}");
+
+        // The other can't be asked, so it may have gone on since.
+        w.pass(5 * MINUTE, &[&second]);
+        let out = tool_on(&second, "peek_session", json!({"session": lane})).unwrap();
+        assert!(texts(&out).contains("newest on the studio"), "{out}");
+        let old = out["out_of_date"].as_str().unwrap();
+        assert!(old.contains("may be missing: mini can't be asked"), "{old}");
+    }
+
+    /// The rows a copied database brought say nothing of where a session went on.
+    #[test]
+    fn a_session_that_only_came_with_a_copied_database_is_on_one_machine() {
+        let w = World::new();
+        let first = w.start("mini");
+        for lane in ["mcp:local:still", "mcp:local:moved"] {
+            works_in(&first, lane, "before the copy");
+        }
+        w.pass(MINUTE, &[&first]);
+        w.copy_database();
+        let second = w.start("studio");
+        let up = [&first, &second];
+        w.pass(5 * MINUTE, &up);
+        works_in(&second, "mcp:local:moved", "after the copy");
+        w.pass(2 * MINUTE, &up);
+        for copy in up {
+            let input = json!({"session": "mcp:local:still"});
+            let out = tool_on(copy, "peek_session", input).unwrap();
+            assert!(out.get("also_on").is_none(), "{out}");
+        }
+        let read = peek(&first, json!({"session": "mcp:local:moved"}));
+        let out = until_sent(&w, &up, read).unwrap();
+        assert_eq!(out["on"], "studio", "{out}");
+        assert!(texts(&out).contains("after the copy"), "{out}");
+        assert_eq!(out["also_on"][0]["on"], "mini", "{out}");
+        // Where it went on, the other has nothing that this one lacks.
+        let input = json!({"session": "mcp:local:moved"});
+        let out = tool_on(&second, "peek_session", input).unwrap();
+        assert!(texts(&out).contains("after the copy"), "{out}");
+        assert!(out.get("also_on").is_none(), "{out}");
+    }
+
+    #[test]
+    fn a_session_two_other_machines_have_is_not_guessed() {
+        let w = World::new();
+        let (first, second) = (w.start("mini"), w.start("studio"));
+        w.bundle("attic");
+        let third = w.start("attic");
+        let up = [&first, &second, &third];
+        w.pass(2 * MINUTE, &up);
+        works_in(&first, "mcp:local:both", "one");
+        w.pass(SECOND, &up);
+        works_in(&second, "mcp:local:both", "two");
+        works_in(&second, "mcp:local:alone", "three");
+        let note = |session: &str| json!({"session": session, "guidance": "skip it"});
+        let read = peek(&third, json!({"session": "mcp:local:both"}));
+        let out = until_sent(&w, &up, read).unwrap();
+        assert_eq!(
+            (&out["on"], &out["also_on"][0]["on"]),
+            (&json!("studio"), &json!("mini"))
+        );
+        let asked = steer_in(&third, note("mcp:local:both"));
+        let why = until_sent(&w, &up, asked).unwrap_err();
+        assert!(
+            why.contains("mini and studio") || why.contains("studio and mini"),
+            "{why}"
+        );
+        let out = until_sent(&w, &up, steer_in(&third, note("alone"))).unwrap();
+        assert_eq!(
+            (&out["on"], &out["steered"]),
+            (&json!("studio"), &json!("mcp:local:alone"))
+        );
+        // One of them can't be asked: what the other has is read, and that is said.
+        w.pass(5 * MINUTE, &[&second, &third]);
+        let read = peek(&third, json!({"session": "mcp:local:both"}));
+        let out = until_sent(&w, &[&second, &third], read).unwrap();
+        assert_eq!(out["on"], "studio", "{out}");
+        assert!(
+            out["not_asked"].to_string().contains("mini can't be asked"),
+            "{out}"
         );
     }
 

@@ -201,6 +201,8 @@ The answer says "Nothing was sent" only when that is certain. If the other machi
 
 `cancel_scheduled_task` goes the same way for a watch another machine runs: that machine stops the job, and the answer says so. When it can't be reached, the watch isn't cancelled and the answer says which machine it may still be running on. A watch this machine has no record of is found through the other machines' notes, or by asking them. `list_scheduled_tasks` lists the other machines' watches too, as `watching`, or `ended` once that machine's notes no longer list one that was copied here, or `unknown` while that can't be told.
 
+`peek_session` and `steer_session` work on any session of any machine. A chat is read and steered where its sense is. Any other session, such as a scheduled, habit or MCP one, is looked for here first and then on each other machine, and `on` in the answer names the one that has it. If this machine and another both ran a session with the same id in about the last day, reading shows the one that was active last, with `last_active` and the others in `also_on`, and steering asks which is meant. Turns that only came with a copied database don't count. Pass `on` with a machine's name to choose. When a machine can't be asked, the answer says so.
+
 #### One answer per message
 
 No copy answers for the agent as a whole: there is no lease, leader or standby, and two copies can be answering two people at the same moment. A deployment that needs exactly one machine answering at a time can't get it from the copies.

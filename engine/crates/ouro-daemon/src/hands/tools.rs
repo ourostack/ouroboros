@@ -187,6 +187,28 @@ fn infer_session_sense(session_id: &str) -> String {
     "cli".into()
 }
 
+/// Where a session that `peek_session` or `steer_session` names is.
+enum Found {
+    Here {
+        session: String,
+        /// The others here with that name.
+        same_name: Vec<String>,
+        /// When it was last active here, if other machines ran one with that id too.
+        last_active: Option<u64>,
+        /// Those machines, each with when.
+        also_on: Vec<Value>,
+        /// Why this machine's record of it may be old.
+        out_of_date: Option<String>,
+    },
+    /// On another machine, which said this.
+    There(Value),
+}
+
+/// A machine, by name, and when a session was last active there.
+fn active_on(name: &str, at_ms: u64) -> Value {
+    json!({"on": name, "last_active": crate::format_utc_iso8601(at_ms)})
+}
+
 impl DaemonTools {
     pub fn new(bundle_root: PathBuf, clock: Arc<dyn Clock>) -> Self {
         Self {
@@ -257,51 +279,211 @@ impl DaemonTools {
         }
     }
 
-    /// What came of `tool`, for the session `asked` names, on the machine that has its chat. `None`
-    /// when that is this one, or this call was made for another. `found` is what it names here.
-    fn in_session_there(
+    /// Where the session `asked` names is, and what came of `tool` if that is another machine.
+    /// `found` is what it names here. A chat is where its sense is; any other session is looked
+    /// for here, and then on each other machine, unless `input` says `on` which. Of one that
+    /// several ran, the newest is read, and none is steered.
+    fn find_session(
         &self,
         tool: For,
         asked: &str,
-        found: &Result<(String, Vec<String>), String>,
+        found: Result<(String, Vec<String>), String>,
         call: (&str, &Value),
         ctx: &ToolContext,
         cancel: &CancelToken,
-    ) -> Option<Result<String, String>> {
+    ) -> Result<Found, String> {
         let (call_id, input) = call;
+        let here = |(session, same_name), out_of_date| {
+            Ok(Found::Here {
+                session,
+                same_name,
+                last_active: None,
+                also_on: Vec::new(),
+                out_of_date,
+            })
+        };
+        // One made for another machine goes no further.
         let made_here = ctx.action_key.as_deref() != Some(call_id);
-        let copies = self.copies.get().filter(|_| made_here)?;
+        let Some(copies) = self.copies.get().filter(|_| made_here) else {
+            return here(found?, None);
+        };
+        let host = self.host();
         // Its transport, whether by its id or its name: `imessage chat with Pat`.
         let named = found.as_ref().map_or(asked, |(id, _)| id);
-        let sense = named.split([':', ' ']).next()?.to_lowercase();
-        (self.runtime_info.configured_senses.contains_key(&sense)
-            && copies.is_elsewhere(self.host().as_ref(), &sense))
-        .then(|| copies.in_session_there(tool, &sense, &ctx.session_id, ctx.trust, input, cancel))
-    }
-
-    /// `why` no session here has a name, and how to look for it on another machine.
-    fn searched_here(&self, why: String, ctx: &ToolContext, call_id: &str) -> String {
-        let elsewhere = self.not_here();
-        if elsewhere.is_empty() || ctx.action_key.as_deref() == Some(call_id) {
-            return why;
+        let sense = named.split([':', ' ']).next().unwrap_or_default();
+        let sense = sense.to_lowercase();
+        if host.as_ref().is_some_and(|h| h.is_connected(&sense)) {
+            return here(found?, None);
         }
-        format!(
-            "{why}\nOnly this machine was searched. For a chat of {}, begin with the sense, like \
-             `imessage chat with Pat`.",
-            elsewhere.join(", ")
-        )
-    }
-
-    /// The senses connected only on other machines of the agent, each with its machines.
-    fn not_here(&self) -> Vec<String> {
-        let (host, copies) = (self.host(), self.copies.get());
-        copies
-            .map(|c| c.senses_elsewhere())
-            .unwrap_or_default()
-            .iter()
-            .filter(|(sense, _)| host.as_ref().is_none_or(|h| !h.is_connected(sense)))
-            .map(|(sense, on)| format!("{sense} on {}", on.join(" and ")))
-            .collect()
+        let mut input = input.clone();
+        let on = input.as_object_mut().and_then(|i| i.remove("on"));
+        let on = on.as_ref().and_then(Value::as_str).map(str::trim);
+        let on = on.filter(|on| !on.is_empty());
+        let (from, trust) = (&ctx.session_id, ctx.trust);
+        if self.runtime_info.configured_senses.contains_key(&sense)
+            && copies.is_elsewhere(host.as_ref(), &sense)
+        {
+            return match copies.in_chat_there(tool, &sense, from, trust, &input, cancel) {
+                Ok(said) => Ok(Found::There(said)),
+                Err(why) => match found {
+                    Ok(found) if tool == For::PeekSession => here(found, Some(why)),
+                    _ if tool == For::PeekSession => Err(why),
+                    _ => Err(format!("Not confirmed: {why}.")),
+                },
+            };
+        }
+        let mut others = copies.session_machines();
+        if let Some(on) = on {
+            if copies.is_here(on) {
+                return here(found?, None);
+            }
+            let names: Vec<String> = others.iter().map(|o| o.name.clone()).collect();
+            others.retain(|o| o.machine == on || o.name.eq_ignore_ascii_case(on));
+            if others.is_empty() {
+                return Err(format!(
+                    "none of your other machines is called `{on}`; they are: {}",
+                    names.join(", ")
+                ));
+            }
+        } else if let Ok((session, same_name)) = found {
+            let (here_at, ran) = copies.last_ran(&[&session, asked]);
+            others.retain(|o| ran.contains_key(&o.machine));
+            others.sort_by_key(|o| std::cmp::Reverse(ran[&o.machine]));
+            let Some(newest) = others.first() else {
+                return here((session, same_name), None);
+            };
+            let mut also_on: Vec<Value> = others
+                .iter()
+                .map(|o| active_on(&o.name, ran[&o.machine]))
+                .collect();
+            if tool == For::SteerSession {
+                also_on.insert(0, active_on(copies.name(), here_at));
+                let each: Vec<String> = also_on
+                    .iter()
+                    .map(|m| {
+                        let text = |key: &str| m[key].as_str().unwrap_or_default().to_string();
+                        format!("{} (last active {})", text("on"), text("last_active"))
+                    })
+                    .collect();
+                return Err(format!(
+                    "Not steered: `{session}` is on {}. Say which with `on`.",
+                    each.join(" and ")
+                ));
+            }
+            // One that can't be asked may have gone on since its last note.
+            let mut out_of_date = others.iter().find_map(|o| {
+                let why = o.cant.as_ref()?;
+                Some(format!("{} can't be asked: {why}", o.name))
+            });
+            if newest.cant.is_none() && ran[&newest.machine] > here_at {
+                let to = (newest.machine.as_str(), newest.name.as_str());
+                match copies.in_session_on(tool, to, "", from, trust, &input, cancel) {
+                    Ok(mut out) => {
+                        out["last_active"] = also_on.remove(0)["last_active"].take();
+                        also_on.push(active_on(copies.name(), here_at));
+                        out["also_on"] = json!(also_on);
+                        if out["older"].is_object() {
+                            out["older"]["on"] = json!(to.1);
+                        }
+                        if let Some(why) = out_of_date {
+                            out["not_asked"] = json!([why]);
+                        }
+                        return Ok(Found::There(out));
+                    }
+                    Err(e) => out_of_date = Some(e.why),
+                }
+            }
+            return Ok(Found::Here {
+                session,
+                same_name,
+                last_active: Some(here_at),
+                also_on,
+                out_of_date,
+            });
+        }
+        // Reading says which machine has it, so a note is left on one alone.
+        let look = tool == For::SteerSession && others.len() > 1;
+        let (first, read) = if look {
+            (For::PeekSession, json!({"session": asked, "limit": 1}))
+        } else {
+            (tool, input.clone())
+        };
+        let mut not = "Not steered: ";
+        let (mut has, mut said, mut unasked) = (Vec::new(), Vec::new(), Vec::new());
+        for other in &others {
+            if let Some(why) = &other.cant {
+                unasked.push(format!("{} can't be asked: {why}", other.name));
+                continue;
+            }
+            let to = (other.machine.as_str(), other.name.as_str());
+            match copies.in_session_on(first, to, "", from, trust, &read, cancel) {
+                Ok(out) => has.push((to, out)),
+                Err(e) if e.said => said.push(e.why),
+                Err(e) => {
+                    not = "Not confirmed: ";
+                    unasked.push(e.why);
+                }
+            }
+        }
+        if on.is_none() && copies.misses_a_note() {
+            unasked.push("what another of your machines says can't be read here".into());
+        }
+        let not = match tool {
+            For::SteerSession => not,
+            _ => "",
+        };
+        let (to, mut out) = match has.len() {
+            0 if unasked.is_empty() => {
+                let here = found.err().filter(|_| on.is_none());
+                return Err(here.into_iter().chain(said).collect::<Vec<_>>().join("\n"));
+            }
+            0 => {
+                let here = match on {
+                    Some(_) => String::new(),
+                    None => format!("`{asked}` isn't on this machine, and "),
+                };
+                return Err(format!("{not}{here}{}.", unasked.join("; ")));
+            }
+            1 => has.remove(0),
+            _ if tool == For::PeekSession => {
+                // Its note may be older than what it just read.
+                let last = |((id, _), out): &((&str, &str), Value)| {
+                    let session = out["session"].as_str().unwrap_or(asked);
+                    let noted = copies.last_ran(&[session]).1.remove(*id).unwrap_or(0);
+                    let read = out["newest_first"][0]["at"].as_str();
+                    let read = read.and_then(|at| ouro_arc::parse_iso8601_utc_ms(at).ok());
+                    noted.max(read.unwrap_or(0))
+                };
+                has.sort_by_cached_key(|m| std::cmp::Reverse(last(m)));
+                let mut also_on: Vec<Value> =
+                    has.iter().map(|m| active_on(m.0.1, last(m))).collect();
+                let (to, mut out) = has.remove(0);
+                out["last_active"] = also_on.remove(0)["last_active"].take();
+                out["also_on"] = json!(also_on);
+                (to, out)
+            }
+            _ => {
+                let names: Vec<&str> = has.iter().map(|((_, name), _)| *name).collect();
+                return Err(format!(
+                    "Not steered: `{asked}` is on {}. Say which with `on`.",
+                    names.join(" and ")
+                ));
+            }
+        };
+        if look {
+            input["session"] = out["session"].clone();
+            out = copies
+                .in_session_on(tool, to, "", from, trust, &input, cancel)
+                .map_err(|e| format!("Not confirmed: {}.", e.why.trim_end_matches('.')))?;
+        }
+        // The next page is there too.
+        if out["older"].is_object() {
+            out["older"]["on"] = json!(to.1);
+        }
+        if !unasked.is_empty() {
+            out["not_asked"] = json!(unasked);
+        }
+        Ok(Found::There(out))
     }
 
     /// `steer_session`: taps another session on the shoulder, whether or not a turn is running
@@ -327,16 +509,21 @@ impl DaemonTools {
             .ok_or_else(|| harness_gap("the store is not open"))?;
         let labels = Labels::new(store, &self.bundle_root);
         let found = labels.resolve(session, &ctx.session_id, &self.running());
-        if matches!(&found, Ok((session, _)) if *session == ctx.session_id) {
+        // With `on`, it may be another machine's of the same id.
+        if input["on"].is_null() && matches!(&found, Ok((id, _)) if *id == ctx.session_id) {
             return Err("that is this session: act on it here".into());
         }
         let call = (call_id, input);
-        if let Some(out) =
-            self.in_session_there(For::SteerSession, session, &found, call, ctx, cancel)
-        {
-            return out.map_err(|why| format!("Not confirmed: {why}."));
+        let (session, others) =
+            match self.find_session(For::SteerSession, session, found, call, ctx, cancel)? {
+                Found::There(out) => return Ok(out.to_string()),
+                Found::Here {
+                    session, same_name, ..
+                } => (session, same_name),
+            };
+        if session == ctx.session_id {
+            return Err("that is this session: act on it here".into());
         }
-        let (session, others) = found.map_err(|why| self.searched_here(why, ctx, call_id))?;
         let steering = self
             .steering
             .as_ref()
@@ -629,20 +816,25 @@ impl DaemonTools {
         let running = self.running();
         let asked = input["session"].as_str().map(str::trim);
         let asked = asked.filter(|s| !s.is_empty());
-        let found = asked.map(|s| labels.resolve(s, &ctx.session_id, &running));
         let call = (call_id, input);
-        let there = asked.zip(found.as_ref()).and_then(|(asked, found)| {
-            self.in_session_there(For::PeekSession, asked, found, call, ctx, cancel)
-        });
-        let out_of_date = match there {
-            Some(Ok(out)) => return Ok(out),
-            Some(Err(why)) if matches!(found, Some(Err(_))) => return Err(why),
-            there => there.and_then(Result::err),
-        };
-        let found = found.transpose();
-        let (session, others) = found
-            .map_err(|why| self.searched_here(why, ctx, call_id))?
-            .unzip();
+        let (mut session, mut others, mut out_of_date) = Default::default();
+        let (mut last_active, mut also_on) = (None, Vec::new());
+        if let Some(asked) = asked {
+            let found = labels.resolve(asked, &ctx.session_id, &running);
+            match self.find_session(For::PeekSession, asked, found, call, ctx, cancel)? {
+                Found::There(out) => return Ok(out.to_string()),
+                Found::Here {
+                    session: id,
+                    same_name,
+                    last_active: at,
+                    also_on: on,
+                    out_of_date: why,
+                } => {
+                    (session, others, out_of_date) = (Some(id), same_name, why);
+                    (last_active, also_on) = (at, on);
+                }
+            }
+        }
         let mark = |key: &str| -> Result<Option<Mark>, String> {
             let raw = match &input[key] {
                 Value::Null => return Ok(None),
@@ -742,12 +934,21 @@ impl DaemonTools {
                 "This is only what this machine has, so newer messages and notes may be missing: {why}."
             ));
         }
-        let elsewhere = self.not_here();
+        let elsewhere = self
+            .copies
+            .get()
+            .map(|c| c.session_machines())
+            .unwrap_or_default();
         if asked.is_none() && !elsewhere.is_empty() {
+            let names: Vec<&str> = elsewhere.iter().map(|o| o.name.as_str()).collect();
             out["covers"] = json!(format!(
-                "This machine's sessions only. Not {}; name a chat to read it there.",
-                elsewhere.join(", ")
+                "This machine's sessions only. Name a session to read it on {}.",
+                names.join(" or ")
             ));
+        }
+        if let Some(at) = last_active {
+            out["last_active"] = json!(crate::format_utc_iso8601(at));
+            out["also_on"] = json!(also_on);
         }
         if let Some(older) = older {
             // The whole next call, so its session and since aren't lost.
@@ -757,10 +958,14 @@ impl DaemonTools {
             if let Some(session) = &session {
                 out["older"]["session"] = json!(session);
             }
+            // The other may be the newest by then.
+            if let Some(copies) = self.copies.get().filter(|_| last_active.is_some()) {
+                out["older"]["on"] = json!(copies.name());
+            }
         }
         if let Some(session) = &session {
             out["session"] = json!(session);
-            if let Some(others) = others.filter(|o| !o.is_empty()) {
+            if !others.is_empty() {
                 out["same_name"] = json!(others);
             }
             if let Some(chat) = labels.session(session).name {
@@ -1650,7 +1855,8 @@ impl ToolExecutor for DaemonTools {
                     "required": ["session", "guidance"],
                     "properties": {
                         "session": {"type": "string", "description": "The session to steer, by its name or its id on the now board (`imessage chat with Pat` or `imessage:any;+;421f…`). A name several share means the one newest on your board; the result lists the rest in `same_name`."},
-                        "guidance": {"type": "string", "description": "What it should know or do, in your own words."}
+                        "guidance": {"type": "string", "description": "What it should know or do, in your own words."},
+                        "on": {"type": "string", "description": "The machine whose session you mean, when several have one with this name. A chat is always steered where its sense is."}
                     }
                 }),
             )
@@ -1696,14 +1902,15 @@ impl ToolExecutor for DaemonTools {
             .with_effect(Effect::Write, false),
             ToolDescriptor::new(
                 "peek_session",
-                "Read what happened in a session, newest first, and whether a turn is running there now. A chat on another of your machines is read there (`on`). Each entry has a `kind`: `sent` is yours, `by` the session of yours that sent it; `received` came in, `by` that person; `rested` is why you said nothing; `steer_pending` is guidance from `steer_session` the session has not acted on yet, `steer_delivered` once it has. `since`, `until` and `limit` have no maximum; `older` in the result is the call for the next page. To pass one on word for word, pipe `ouro-v2 sessions --message <id>`. Family trust.",
+                "Read what happened in a session, newest first, and whether a turn is running there now. One on another of your machines is read there (`on`); of several, the newest; `also_on` has the rest. `kind`: `sent` is yours, `by` the session of yours that sent it; `received` came in, `by` that person; `rested` is why you said nothing; `steer_pending` is `steer_session` guidance not acted on yet, then `steer_delivered`. `since`, `until` and `limit` have no maximum; `older` in the result is the call for the next page. To pass one on word for word, pipe `ouro-v2 sessions --message <id>`. Family trust.",
                 json!({
                     "type": "object",
                     "properties": {
                         "session": {"type": "string", "description": "The session, by its name or its id on the now board. A name several share means the one newest on your board; the result lists the rest in `same_name`. Leave it out to read every session together."},
                         "since": {"type": "string", "description": "From here on: a time (`2026-12-22T00:13:00Z`) or a message id. From the beginning by default."},
                         "until": {"type": "string", "description": "Before here: a time or a message id. Now by default."},
-                        "limit": {"type": "integer", "minimum": 1, "description": "How many; 20 by default."}
+                        "limit": {"type": "integer", "minimum": 1, "description": "How many; 20 by default."},
+                        "on": {"type": "string", "description": "The machine whose session you mean, when several have one with this name. A chat is always read where its sense is."}
                     }
                 }),
             )
