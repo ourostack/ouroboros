@@ -145,6 +145,7 @@ fn help_json_conforms_to_ouro_ax_catalog_schema() {
         "run-turn",
         "chat",
         "update",
+        "rollback",
         "help",
     ];
     for name in required_commands {
