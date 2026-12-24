@@ -8465,7 +8465,7 @@ export async function runOuroCli(args: string[], deps: OuroCliDeps = createDefau
       printedUpdateMessage = true
     }
 
-    const v2Start = await startV2Agents(command.agent, deps, (label) => progress.startPhase(label))
+    const v2Start = await startV2Agents(command.agent, deps, progress)
     if (v2Start) {
       if (v2Start.leaveV1Alone) progress.end()
       deps.writeStdout(v2Start.text)
