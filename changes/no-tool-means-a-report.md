@@ -1,0 +1,1 @@
+When an agent tells someone it has no tool for what they asked, it is now asked once to look for one and, if nothing fits, to report the gap to its engineers. Before, an agent that said so straight away, without searching, was never asked. The reminder after a search that finds nothing is also plainer about what to do.

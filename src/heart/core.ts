@@ -1119,6 +1119,9 @@ function privateGateNote(reason: string): string {
 /** A reply that talks about the runtime's correction (its formatting rules, the retry itself) instead of answering the person. */
 /** An answer that offers to file a report instead of filing it ("tell me and i'll file the request", the Butler, 2026-12-24). */
 const OFFERS_A_REPORT = /\b(?:i(?:['\u2019]ll| will| can| could)|(?:want|like) me to|(?:should|shall|can) i)\s+(?:also\s+|then\s+)?(?:file|report)\b/i
+/** An answer that says the agent has no tool for something: the gap a report is for, whether or not it searched first. The Butler
+ * turned a request down this way in his first step twice, with no search and no report (2026-12-24). */
+const SAYS_NO_TOOL = /\bi(?: have|['\u2019]ve got) no\b[^.;:!?\n]{0,60}?\b(?:tools?|controls?)\b|\bi (?:don['\u2019]?t|do not) have (?:a|an|any)\b[^.;:!?\n]{0,60}?\b(?:tools?|controls?)\b|\bi lack (?:a|an|any)\b[^.;:!?\n]{0,60}?\b(?:tools?|controls?)\b/i
 const GATE_NOTE_ECHO = /\b(?:markdown|bold\s+(?:section\s+)?labels?|section\s+labels?|question\s+at\s+the\s+end|closing\s+question|settle\s+again|rewrite\s+the\s+reply|cap\s+it|runtime\s+note|private\s+note)\b/i
 
 /** The settle call as delivered, so the history holds what the person got rather than a draft the runtime replaced. */
@@ -2135,12 +2138,15 @@ async function runCountedTurn(
   /** Why an answer goes back once for a report_failure it skipped, or null. Holds a settle and a plain-text reply alike. */
   const unfiledReportNudge = (answer: string, intent: string | undefined, offered: ReadonlyArray<{ function: { name: string } }>): string | null => {
     const offersReport = OFFERS_A_REPORT.test(answer)
-    if (!(intent === "blocked" || searchLeftUnused || offersReport) || sawBlockedReportNudge || providerIterations >= stepBudget - 2
+    const saysNoTool = SAYS_NO_TOOL.test(answer)
+    if (!(intent === "blocked" || searchLeftUnused || offersReport || saysNoTool) || sawBlockedReportNudge || providerIterations >= stepBudget - 2
       || !offered.some((tool) => tool.function.name === "report_failure") || turnToolRecords.some((record) => record.name === "report_failure")) return null
     sawBlockedReportNudge = true
-    emitNervesEvent({ level: "warn", component: "engine", event: "engine.settle_blocked_without_report", message: "answer at a tool gap with report_failure unused; asking once", meta: { intent: intent ?? null, searched: searchLeftUnused, offered: offersReport } })
+    emitNervesEvent({ level: "warn", component: "engine", event: "engine.settle_blocked_without_report", message: "answer at a tool gap with report_failure unused; asking once", meta: { intent: intent ?? null, searched: searchLeftUnused, offered: offersReport, saysNoTool } })
     if (offersReport) return FLOW_TOOL_REFUSALS.answerOffersReport
-    return intent === "blocked" ? FLOW_TOOL_REFUSALS.settleBlockedWithoutReport : FLOW_TOOL_REFUSALS.settleSearchedWithoutReport
+    // The empty search is the plainest evidence, so its note comes before the blocked one, which allows for waiting on the person.
+    if (searchLeftUnused) return FLOW_TOOL_REFUSALS.settleSearchedWithoutReport
+    return saysNoTool ? FLOW_TOOL_REFUSALS.answerSaysNoTool : FLOW_TOOL_REFUSALS.settleBlockedWithoutReport
   }
   // The tools this step offered, so a whole-batch rejection can carry the step-budget note too.
   let budgetNoteToolNames: ReadonlySet<string> = new Set()
