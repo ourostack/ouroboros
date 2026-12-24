@@ -802,6 +802,7 @@ describe("provider CLI command parsing", () => {
       lane: "outward",
       legacyFacing: "human",
     })
+    expect(() => parseOuroCommand(["check", "--agent", "Slugger", "--facing", "both"])).toThrow("--facing must be 'human' or 'agent'")
     expect(parseOuroCommand(["check", "--lane", "inner"])).toEqual({
       kind: "provider.check",
       lane: "inner",
@@ -10392,6 +10393,21 @@ describe("provider CLI command execution", () => {
     expect(stateResult.ok).toBe(true)
     if (!stateResult.ok) throw new Error(stateResult.error)
     expect(stateResult.state.readiness?.inner).toBeUndefined()
+  })
+
+  it("ouro check tests the provider's default model when the lane names none", async () => {
+    emitTestEvent("provider cli check default model")
+    const bundlesRoot = makeTempDir("provider-cli-check-default-bundles")
+    const homeDir = makeTempDir("provider-cli-check-default-home")
+    writeAgentConfig(bundlesRoot, "Slugger")
+    const configPath = path.join(agentRoot(bundlesRoot, "Slugger"), "agent.json")
+    writeJson(configPath, { ...JSON.parse(fs.readFileSync(configPath, "utf-8")), agentFacing: { provider: "minimax", model: "" } })
+    writeProviderCredentialPool(homeDir, credentialPool())
+    mockPingProvider.mockResolvedValue({ ok: true, message: "ok" })
+
+    const result = await runOuroCli(["check", "--agent", "Slugger", "--lane", "inner"], makeCliDeps(homeDir, bundlesRoot))
+
+    expect(result).toContain("minimax / MiniMax-")
   })
 
   it("ouro check reports missing selected credentials without pinging", async () => {
