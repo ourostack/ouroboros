@@ -1433,7 +1433,7 @@ impl ArcStore {
     /// which can go on all day, so they aren't counted.
     pub fn last_activity_ms(&self, since_ms: u64) -> Result<Option<u64>> {
         let since = crate::util::to_i64(since_ms, "since_ms")?;
-        self.transaction(|tx| {
+        self.read_transaction(|tx| {
             let at: Option<i64> = tx.conn().query_row(
                 "SELECT max(received_at_ms) FROM inbound_journal WHERE received_at_ms > ?1 \
                  AND json_type(payload, '$.sense_id') IS NOT NULL",

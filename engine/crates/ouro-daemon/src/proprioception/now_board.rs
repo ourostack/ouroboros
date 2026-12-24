@@ -814,6 +814,10 @@ impl<'a> Labels<'a> {
         if let Some(id) = crate::recorded_session_id(self.bundle_root, asked) {
             return Ok((id, Vec::new()));
         }
+        // Listing every session reads every message, so an id that has a history goes first.
+        if self.arc.has_session_history(asked).unwrap_or(false) {
+            return Ok((asked.to_string(), Vec::new()));
+        }
         let mut ids = self.arc.sessions().map_err(|e| e.to_string())?;
         for turn in running {
             if !ids.contains(&turn.session_id) {

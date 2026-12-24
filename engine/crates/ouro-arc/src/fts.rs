@@ -1706,7 +1706,7 @@ impl ArcStore {
         let kinds = normalize_kinds(&options.kinds)?;
         let limit = effective_limit(options.limit);
         let query = query.map(str::trim).filter(|q| !q.is_empty());
-        self.transaction(|tx| match query {
+        self.read_transaction(|tx| match query {
             Some(q) => ranked_recall(tx, q, &kinds, limit, options.now_ms, keep),
             None => listed_recall(tx, &kinds, limit, keep),
         })

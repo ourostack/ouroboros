@@ -521,6 +521,18 @@ impl ArcStore {
             .map(|row| row.body))
     }
 
+    /// Whether the store has a history for `session_id`, without reading it.
+    pub fn has_session_history(&self, session_id: &str) -> Result<bool> {
+        let key = session_history_blob_key(session_id);
+        self.read_transaction(|tx| {
+            Ok(tx.conn().query_row(
+                "SELECT EXISTS (SELECT 1 FROM runtime_blobs WHERE key = ?1)",
+                params![key],
+                |r| r.get(0),
+            )?)
+        })
+    }
+
     /// Reads the stored session history JSON blob together with its monotonic SQLite generation
     /// and `authoritative` flag from `runtime_blobs` for `session_id`, if any.
     pub fn session_history_blob_with_generation(
@@ -842,7 +854,7 @@ impl ArcStore {
 
     /// Reads an approval checkpoint together with its monotonic generation.
     pub fn get_approval_with_generation(&self, id: &str) -> Result<Option<StoredApproval>> {
-        self.transaction(|tx| {
+        self.read_transaction(|tx| {
             let row: Option<(String, i64)> = tx
                 .conn()
                 .query_row(
@@ -957,7 +969,7 @@ impl ArcStore {
 
     /// Lists all approval checkpoints for `session_id`, ordered by expiry then id.
     pub fn list_session_approvals(&self, session_id: &str) -> Result<Vec<ApprovalCheckpoint>> {
-        self.transaction(|tx| {
+        self.read_transaction(|tx| {
             let mut stmt = tx.conn().prepare(
                 "SELECT id, body FROM approvals WHERE session_id = ?1 \
                  ORDER BY expires_at_ms ASC, id ASC",
@@ -984,7 +996,7 @@ impl ArcStore {
     /// When `now_ms` is `Some`, expired checkpoints are excluded.
     pub fn list_approvals(&self, now_ms: Option<u64>) -> Result<Vec<ApprovalCheckpoint>> {
         let cutoff = now_ms.map(|ms| to_i64(ms, "now_ms")).transpose()?;
-        self.transaction(|tx| {
+        self.read_transaction(|tx| {
             let mut stmt = tx.conn().prepare(
                 "SELECT id, body FROM approvals WHERE (?1 IS NULL OR expires_at_ms > ?1) \
                  ORDER BY expires_at_ms ASC, id ASC",
@@ -1108,7 +1120,7 @@ impl ArcStore {
 
     /// How many identical notices were suppressed for this key.
     pub fn suppressed_count(&self, channel: &str, content_key: &str) -> Result<u64> {
-        self.transaction(|tx| {
+        self.read_transaction(|tx| {
             let n: Option<i64> = tx
                 .conn()
                 .query_row(
@@ -1162,7 +1174,7 @@ impl ArcStore {
     }
 
     pub fn counter(&self, name: &str) -> Result<u64> {
-        self.transaction(|tx| {
+        self.read_transaction(|tx| {
             let v: Option<i64> = tx
                 .conn()
                 .query_row(
@@ -1181,7 +1193,7 @@ impl ArcStore {
 
     /// Counters whose names start with `prefix`, in name order.
     pub fn counters_with_prefix(&self, prefix: &str) -> Result<Vec<(String, u64)>> {
-        self.transaction(|tx| {
+        self.read_transaction(|tx| {
             let mut stmt = tx.conn().prepare(
                 "SELECT name, value FROM counters WHERE substr(name, 1, length(?1)) = ?1 \
                  ORDER BY name",

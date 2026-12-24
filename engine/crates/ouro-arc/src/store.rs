@@ -5,6 +5,7 @@
 //! Every write runs inside an `IMMEDIATE` transaction, so a failure leaves nothing behind.
 
 use crate::error::{ArcError, Result, io_err};
+use crate::query::open_readonly_connection;
 use crate::schema;
 use crate::util::{from_i64, to_i64, validate_id};
 use rusqlite::types::Value as Sql;
@@ -458,6 +459,10 @@ impl<'a> Tx<'a> {
 }
 
 pub struct ArcStore {
+    /// Idle read-only connections, one for each read that ran at the same time as others. They
+    /// come before `conn` so that they close first: only a connection that can write tidies the
+    /// WAL away as the last one closes.
+    readers: Arc<Mutex<Vec<Connection>>>,
     conn: Arc<Mutex<Connection>>,
     path: PathBuf,
     snapshot_read_failures: Arc<AtomicUsize>,
@@ -466,6 +471,7 @@ pub struct ArcStore {
 impl Clone for ArcStore {
     fn clone(&self) -> Self {
         Self {
+            readers: Arc::clone(&self.readers),
             conn: Arc::clone(&self.conn),
             path: self.path.clone(),
             snapshot_read_failures: Arc::clone(&self.snapshot_read_failures),
@@ -640,6 +646,7 @@ impl ArcStore {
         retry_on_busy(&mut conn, &mut wait, report, schema::migrate)?;
         conn.busy_timeout(SQLITE_BUSY_TIMEOUT)?;
         Ok(Self {
+            readers: Arc::default(),
             conn: Arc::new(Mutex::new(conn)),
             path: path.to_path_buf(),
             snapshot_read_failures: Arc::new(AtomicUsize::new(0)),
@@ -687,14 +694,21 @@ impl ArcStore {
         Ok(out)
     }
 
-    /// Runs a read-only `f` in one `DEFERRED` transaction so all queries inside `f` observe
-    /// the exact same SQLite WAL snapshot without taking a write lock.
+    /// Runs a read-only `f` in one `DEFERRED` transaction, so all queries inside `f` observe the
+    /// exact same SQLite WAL snapshot. It has a connection to itself, so however long it takes,
+    /// no write and no other read waits for it.
     pub(crate) fn read_transaction<T>(&self, f: impl FnOnce(&Tx<'_>) -> Result<T>) -> Result<T> {
-        let mut guard = self.lock();
-        let tx = guard.transaction_with_behavior(TransactionBehavior::Deferred)?;
+        let idle = self.readers().pop();
+        let mut conn = idle.map_or_else(|| open_readonly_connection(&self.path), Ok)?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Deferred)?;
         let out = f(&Tx { conn: &tx })?;
         tx.commit()?;
+        self.readers().push(conn);
         Ok(out)
+    }
+
+    fn readers(&self) -> MutexGuard<'_, Vec<Connection>> {
+        self.readers.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     pub fn put_record(&self, kind: &str, id: &str, body: &Value) -> Result<u64> {
@@ -702,7 +716,7 @@ impl ArcStore {
     }
 
     pub fn get_record(&self, kind: &str, id: &str) -> Result<Option<Record>> {
-        self.transaction(|tx| tx.get_record(kind, id))
+        self.read_transaction(|tx| tx.get_record(kind, id))
     }
 
     pub fn cas_update(&self, kind: &str, id: &str, expected: u64, body: &Value) -> Result<u64> {
@@ -714,7 +728,7 @@ impl ArcStore {
     }
 
     pub fn list(&self, kind: &str) -> Result<Vec<Record>> {
-        self.transaction(|tx| tx.list_records(kind))
+        self.read_transaction(|tx| tx.list_records(kind))
     }
 
     pub fn obligations(&self, lane: Lane) -> Records<'_> {
@@ -778,7 +792,7 @@ impl ArcStore {
     }
 
     pub fn trace_lines(&self, case_id: &str) -> Result<Vec<Value>> {
-        self.transaction(|tx| tx.trace_lines(case_id))
+        self.read_transaction(|tx| tx.trace_lines(case_id))
     }
 
     pub fn append_flight_event(&self, day: &str, event: &Value) -> Result<u64> {
@@ -786,12 +800,12 @@ impl ArcStore {
     }
 
     pub fn flight_events(&self, day: &str) -> Result<Vec<Value>> {
-        self.transaction(|tx| tx.flight_events(day))
+        self.read_transaction(|tx| tx.flight_events(day))
     }
 
     /// Persisted migration receipt body by name, if any.
     pub fn migration_receipt(&self, name: &str) -> Result<Option<Value>> {
-        self.transaction(|tx| {
+        self.read_transaction(|tx| {
             let text: Option<String> = tx
                 .conn()
                 .query_row(
@@ -914,8 +928,9 @@ mod tests {
                  CREATE TABLE runtime_blobs (key TEXT PRIMARY KEY, body TEXT, generation INTEGER);
                  INSERT INTO runtime_blobs VALUES ('session_history:legacy', '[]', 1);
                  CREATE TABLE jobs (job_id TEXT PRIMARY KEY);
-             CREATE TABLE turn_attempts (inbound_key TEXT PRIMARY KEY);
-             PRAGMA user_version = 6;
+                 CREATE TABLE turn_attempts (inbound_key TEXT PRIMARY KEY);
+                 CREATE TABLE inbound_journal (seq INTEGER PRIMARY KEY, transport, payload);
+                 PRAGMA user_version = 6;
                  BEGIN IMMEDIATE;",
             )
             .unwrap();

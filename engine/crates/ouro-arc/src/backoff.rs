@@ -117,7 +117,7 @@ impl ArcStore {
     }
 
     pub fn flag(&self, name: &str) -> Result<bool> {
-        self.transaction(|tx| {
+        self.read_transaction(|tx| {
             let v: Option<i64> = tx
                 .conn()
                 .query_row(
@@ -309,7 +309,7 @@ impl ArcStore {
     }
 
     pub fn side_effect_payload(&self, key: &str) -> Result<Option<serde_json::Value>> {
-        let raw: Option<String> = self.transaction(|tx| {
+        let raw: Option<String> = self.read_transaction(|tx| {
             Ok(tx
                 .conn()
                 .query_row(

@@ -234,10 +234,18 @@ fn migration_7() -> String {
 /// build an update goes back to still opens the database.
 pub(crate) const MADE_ON_A_MACHINE: [&str; 2] = ["jobs", "turn_attempts"];
 
-fn says_machines(conn: &Connection) -> Result<bool> {
+/// Finds a chat's newest message without opening the others ([`crate::ArcStore::chat_identity`]).
+/// It came without a new schema version, for the same reason.
+const INBOUND_CHAT: &str = "\
+CREATE INDEX IF NOT EXISTS inbound_chat ON inbound_journal
+(transport, json_extract(payload, '$.params.conversation_id'), seq);";
+
+/// Whether the database has what came without a new schema version.
+fn has_unversioned(conn: &Connection) -> Result<bool> {
     let found: usize = conn.query_row(
         "SELECT count(*) FROM pragma_table_info('jobs') j, pragma_table_info('turn_attempts') t \
-         WHERE j.name = 'machine_id' AND t.name = 'machine_id'",
+         WHERE j.name = 'machine_id' AND t.name = 'machine_id' \
+         AND EXISTS (SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = 'inbound_chat')",
         [],
         |r| r.get(0),
     )?;
@@ -300,7 +308,7 @@ pub(crate) fn supported_version(conn: &Connection) -> Result<u32> {
 
 pub(crate) fn migrate(conn: &mut Connection, phase: &mut OpenPhase) -> Result<()> {
     *phase = OpenPhase::VersionRead;
-    if supported_version(conn)? == SCHEMA_VERSION && says_machines(conn)? {
+    if supported_version(conn)? == SCHEMA_VERSION && has_unversioned(conn)? {
         return Ok(());
     }
     let all = migrations();
@@ -342,6 +350,7 @@ pub(crate) fn migrate(conn: &mut Connection, phase: &mut OpenPhase) -> Result<()
         let version = SCHEMA_VERSION as usize;
         ensure_column(&tx, phase, version, table, "machine_id", "TEXT")?;
     }
+    tx.execute_batch(INBOUND_CHAT)?;
     *phase = OpenPhase::Commit(SCHEMA_VERSION);
     tx.commit()?;
     Ok(())

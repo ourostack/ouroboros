@@ -1,0 +1,2 @@
+- A long read of the agent's store no longer holds up the rest of the daemon. Reads have their own connection, so status, scheduled tasks and other turns go on meanwhile.
+- Peeking at or steering another session is much quicker when the agent has many sessions. An id is found without reading every message, and a chat's name no longer takes a search through all of them.

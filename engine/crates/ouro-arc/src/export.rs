@@ -141,7 +141,7 @@ fn summary(outward: &[Record], inner: &[Record], cares: &[Record]) -> String {
 }
 
 fn collect(store: &ArcStore) -> Result<BTreeMap<String, Content>> {
-    store.transaction(|tx| {
+    store.read_transaction(|tx| {
         let mut files = BTreeMap::new();
         let mut lists: BTreeMap<&str, Vec<Record>> = BTreeMap::new();
         for (kind, dir) in EXPORTED_KINDS {
