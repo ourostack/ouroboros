@@ -196,7 +196,7 @@ fn check_with_readable(
                     Err(e) => (
                         UNKNOWN,
                         match e {
-                            // The reader's own words, which repeat nothing `ouro` printed.
+                            // The reader's own words: of what `ouro` printed, only its code and the vault's answer.
                             CredentialError::Backend { detail, .. } if !creds.vault_connected() => format!(
                                 "whether the agent's vault holds the `{p}` credential is unknown: {detail}"
                             ),

@@ -308,7 +308,7 @@ pub(crate) fn unix_provider_vault_save(bundle: &Path) -> Option<Arc<ProviderVaul
 }
 
 /// Runs `ouro vault provider-credential --save-from` with `secret` on its stdin. Only its `code:`
-/// line is kept from what it says on stderr.
+/// line and the vault's answer are kept from what it says on stderr.
 #[cfg(unix)]
 fn save_with_ouro(cmd: &mut Command, secret: &str, deadline: Instant) -> Result<(), String> {
     let input = Zeroizing::new(secret.as_bytes().to_vec());
@@ -329,7 +329,7 @@ fn save_with_ouro(cmd: &mut Command, secret: &str, deadline: Instant) -> Result<
 }
 
 /// Runs `ouro vault provider-credential` and reads the Copilot credential it prints to the pipe.
-/// Only its `code:` line is kept from what it says on stderr.
+/// Only its `code:` line and the vault's answer are kept from what it says on stderr.
 #[cfg(unix)]
 fn read_with_ouro(cmd: &mut Command, deadline: Instant) -> ProviderVaultRead {
     let out = output_by(cmd, Some(deadline)).map_err(|e| {
@@ -416,6 +416,33 @@ fn ouro_hands_on_the_vaults_copilot_credential_or_why_it_could_not() {
             .unwrap_err();
     assert!(refused.contains("(vault-read-failed)"));
     assert!(!refused.contains("gho_leaked"), "only the code is kept");
+    for (line, answer) in [
+        (
+            "vault login for a@b.c failed: HTTP 429 Too many login requests",
+            "HTTP 429 (too many requests)",
+        ),
+        (
+            "vault login for a@b.c failed: HTTP 502 you sent password=hunter2",
+            "HTTP 502",
+        ),
+        (
+            "vault login for a@b.c failed: username or password is incorrect (the saved one)",
+            "username or password is incorrect (the saved one)",
+        ),
+        (
+            "Ouro credential vault is locked on this machine for a.",
+            "the vault is locked on this machine",
+        ),
+    ] {
+        let refused = read(&format!(
+            "echo '{line}' >&2; echo 'code: vault-read-failed' >&2; exit 1"
+        ))
+        .unwrap_err();
+        assert!(
+            refused.ends_with(&format!("(vault-read-failed): {answer}")),
+            "{refused}"
+        );
+    }
     // The second is what 0.1.0-alpha.2601 says.
     for old in [
         "code: unknown-door",
