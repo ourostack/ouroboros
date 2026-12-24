@@ -7,8 +7,8 @@ use crate::sse::SseEvent;
 use crate::transport::{HttpRequest, HttpTransport};
 use crate::wire::{
     DecodedStream, Decoder, ThinkingShape, anthropic_effort, anthropic_effort_levels,
-    anthropic_effort_needs_beta, anthropic_thinking_shape, effort_for, join_url, map_http_error,
-    map_stream_error, map_transport_error, parse_json,
+    anthropic_effort_needs_beta, anthropic_thinking_shape, call_input, effort_for, join_url,
+    map_http_error, map_stream_error, map_transport_error, parse_json,
 };
 use ouro_core::exec::{
     CancelToken, Clock, Effort, ModelError, ModelEvent, ModelExecutor, ModelRequest, ModelStream,
@@ -491,7 +491,7 @@ struct HeldTool {
     index: u64,
     id: String,
     name: String,
-    input: Result<Value, String>,
+    json: String,
 }
 
 /// Everything from the first tool call on, held in arrival order until the message ends, so
@@ -515,9 +515,9 @@ pub struct AnthropicDecoder {
 
 impl AnthropicDecoder {
     /// Ends the message: releases what was held, in order (the tool calls that are safe to run
-    /// and the output that followed them), then usage and the stop reason. A `max_tokens` stop
-    /// drops the call that was cut (the last block) and any call whose arguments do not parse;
-    /// a refusal drops every call. Otherwise a tool block left open, or arguments that are not
+    /// and the output that followed them), then usage and the stop reason. On a `max_tokens` stop
+    /// the call that was cut (the last block) and any call whose arguments do not parse have a
+    /// null input; a refusal drops every call. Otherwise a tool block left open, or arguments that are not
     /// JSON, fail the response instead of running a partial call.
     fn finish_events(&mut self) -> Result<Vec<ModelEvent>, ModelError> {
         self.done = true;
@@ -533,6 +533,17 @@ impl AnthropicDecoder {
                 "stream ended inside a tool call".into(),
             ));
         }
+        // A block the limit cut may never have been closed.
+        for (index, block) in std::mem::take(&mut self.blocks) {
+            if let Partial::Tool { id, name, json } = block {
+                self.held.push(Held::Tool(HeldTool {
+                    index,
+                    id,
+                    name,
+                    json,
+                }));
+            }
+        }
         let mut out = Vec::new();
         for item in std::mem::take(&mut self.held) {
             let tool = match item {
@@ -542,23 +553,19 @@ impl AnthropicDecoder {
                 }
                 Held::Tool(tool) => tool,
             };
-            if refused || (truncated && Some(tool.index) == self.last_index) {
+            if refused {
                 continue;
             }
-            match tool.input {
-                Ok(input) => out.push(ModelEvent::Block(ContentBlock::ToolUse {
-                    id: tool.id,
-                    name: tool.name,
-                    input,
-                })),
-                Err(_) if truncated => {}
-                Err(e) => {
-                    return Err(ModelError::Invalid(format!(
-                        "tool `{}` arguments are not JSON: {e}",
-                        tool.name
-                    )));
-                }
-            }
+            let input = if truncated && Some(tool.index) == self.last_index {
+                Value::Null
+            } else {
+                call_input(&tool.name, &tool.json, truncated)?
+            };
+            out.push(ModelEvent::Block(ContentBlock::ToolUse {
+                id: tool.id,
+                name: tool.name,
+                input,
+            }));
         }
         out.push(ModelEvent::Usage(self.usage));
         out.push(ModelEvent::Stop(stop));
@@ -670,16 +677,11 @@ impl Decoder for AnthropicDecoder {
             }
             "content_block_stop" => match self.blocks.remove(&index) {
                 Some(Partial::Tool { id, name, json }) => {
-                    let input = if json.trim().is_empty() {
-                        Ok(json!({}))
-                    } else {
-                        serde_json::from_str(&json).map_err(|e| e.to_string())
-                    };
                     self.held.push(Held::Tool(HeldTool {
                         index,
                         id,
                         name,
-                        input,
+                        json,
                     }));
                 }
                 Some(Partial::Thinking { text, signature }) => {

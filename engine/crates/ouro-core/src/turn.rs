@@ -35,12 +35,14 @@ use std::time::Duration;
 /// Default for [`TurnConfig::max_parallel_reads`].
 pub const DEFAULT_MAX_PARALLEL_READS: usize = 8;
 
-/// Ends a reply that stopped at the output token limit, so a cut-off answer never reads as
-/// complete to an agent reading it. Senses leave it off what people see.
-pub const TRUNCATION_MARKER: &str = "[reply cut off: it reached the output token limit]";
+/// Sent as the user's next message when a step hit the output token limit in its text.
+const CONTINUE_PROMPT: &str = "[harness: cut off] Your reply was cut off at the output token limit. Continue exactly where it stopped, without repeating anything.";
 
-/// Sent as the user's next message when a cut-off reply is continued.
-const CONTINUE_PROMPT: &str = "Your reply was cut off at the output token limit. Continue exactly where it stopped, without repeating anything.";
+/// Sent instead when the step had only thought: no text and no call came out of it.
+const THOUGHT_ONLY_PROMPT: &str = "[harness: cut off] Your last step used its whole output token limit on thinking, so it said nothing and called nothing. That thinking is gone. Go on with a smaller piece of the work: thinking, text and calls share one limit per step.";
+
+/// The result of a call the output token limit cut (its input is null).
+const CUT_OFF_CALL: &str = "not run: your step reached its output token limit before this call's arguments were complete, so nothing was run or changed. Send it again in smaller parts, one part per step: write the first part of a long file now, say, and add the rest with later calls. Thinking, text and every call in a step share the one limit.";
 
 /// Result text for calls skipped because guidance arrived before a consequential call ran.
 const STEERED_SKIP: &str = "new guidance from the user arrived before this ran; re-plan with it";
@@ -85,9 +87,6 @@ pub struct TurnConfig {
     pub step_budget: Option<u32>,
     /// Absolute `Clock` deadline in ms.
     pub deadline_ms: Option<u64>,
-    /// How many times a reply cut off by `max_tokens` (with no tool calls) is continued before
-    /// the turn completes as truncated. 0 ends the reply with [`TRUNCATION_MARKER`] instead.
-    pub max_tokens_continuations: u32,
     /// Most consecutive read-only tool calls run at the same time; 1 runs them one by one.
     pub max_parallel_reads: usize,
     /// The chat this turn answers, if any: each batch of tool results tells the model how long
@@ -149,7 +148,6 @@ impl TurnConfig {
             token_budget: None,
             step_budget: None,
             deadline_ms: None,
-            max_tokens_continuations: 0,
             max_parallel_reads: DEFAULT_MAX_PARALLEL_READS,
             waiting: None,
             chat: None,
@@ -216,7 +214,6 @@ pub enum TurnOutcome {
         text: String,
         steps: u32,
         usage: Usage,
-        truncated: bool,
     },
     AwaitingApproval(Box<ApprovalCheckpoint>),
     LoopBroken {
@@ -673,7 +670,6 @@ pub fn blocked_turn(reason: &str) -> TurnOutcome {
         text: format!("blocked by hook: {reason}"),
         steps: 0,
         usage: Usage::default(),
-        truncated: false,
     }
 }
 
@@ -689,13 +685,8 @@ pub fn turn_end(
         return;
     }
     let input = match outcome {
-        Ok(TurnOutcome::Completed {
-            text,
-            steps,
-            truncated,
-            ..
-        }) => serde_json::json!({
-            "outcome": "completed", "text": text, "steps": steps, "truncated": truncated
+        Ok(TurnOutcome::Completed { text, steps, .. }) => serde_json::json!({
+            "outcome": "completed", "text": text, "steps": steps
         }),
         Ok(TurnOutcome::AwaitingApproval(cp)) => serde_json::json!({
             "outcome": "awaiting_approval", "tool": cp.tool_call.name
@@ -5483,12 +5474,10 @@ fn completed_assistant_reply_for(
     {
         cb(&text);
     }
-    let truncated = text.ends_with(TRUNCATION_MARKER);
     Some(TurnOutcome::Completed {
         text,
         steps: 0,
         usage: Usage::default(),
-        truncated,
     })
 }
 
@@ -5674,11 +5663,9 @@ fn drive(
     let mut ran_tool = dctx.prior_tool_effect;
     let mut empty_retried = false;
     let mut emitted_prior_step = false;
-    // A reply cut off by `max_tokens`: the text so far, whether this step continues it, and
-    // how many continuations it has had.
+    // A reply cut off by `max_tokens`: the text so far, and whether this step continues it.
     let mut continued = String::new();
     let mut continuing = false;
-    let mut continuations = 0u32;
     // When the agent last wrote to the person this turn answers (`cfg.waiting`).
     let mut last_word_ms: Option<u64> = None;
     // Whether it wrote there with `send_message`: from then on its text goes nowhere.
@@ -5875,9 +5862,38 @@ fn drive(
                 ))
                 .into());
             }
+            if stop == StopReason::MaxTokens {
+                let prompt = if text.trim().is_empty() {
+                    // Thinking with nothing after it can't be sent back, so it isn't kept.
+                    THOUGHT_ONLY_PROMPT
+                } else {
+                    continuing = true;
+                    continued.push_str(&text);
+                    history.push(message);
+                    CONTINUE_PROMPT
+                };
+                history.push(Message::user_text(prompt));
+                deps.telemetry.emit(
+                    event(deps, cfg, "max_tokens_continuation", Level::Info)
+                        .attr("step", breaker.steps()),
+                );
+                commit_step(
+                    history,
+                    dctx.observer,
+                    dctx.commit_history,
+                    dctx.ownership_fence,
+                )?;
+                // The same words again and again, or none, are no progress.
+                if let Some(reason) = breaker.record("reply", &text.into(), prompt) {
+                    return Ok(loop_broken(deps, cfg, reason, *usage));
+                }
+                continue;
+            }
             // Hand an unsent answer back, unless that is what it was just answering.
             let handed_back = history.last().is_some_and(|m| m.text() == NOT_SENT);
             if wrote && !handed_back && steps_left && !crate::is_silent_reply(&text) {
+                continuing = false;
+                continued.clear();
                 history.extend([message, Message::user_text(NOT_SENT)]);
                 deps.telemetry
                     .emit(event(deps, cfg, "final_text_handed_back", Level::Info));
@@ -5889,46 +5905,8 @@ fn drive(
                 )?;
                 continue;
             }
-            if stop == StopReason::MaxTokens
-                && continuations < cfg.max_tokens_continuations
-                && steps_left
-            {
-                continuations += 1;
-                continuing = true;
-                continued.push_str(&text);
-                history.push(message);
-                history.push(Message::user_text(CONTINUE_PROMPT));
-                deps.telemetry.emit(
-                    event(deps, cfg, "max_tokens_continuation", Level::Info)
-                        .attr("continuation", continuations),
-                );
-                commit_step(
-                    history,
-                    dctx.observer,
-                    dctx.commit_history,
-                    dctx.ownership_fence,
-                )?;
-                continue;
-            }
-            let truncated = stop == StopReason::MaxTokens;
             let mut reply = std::mem::take(&mut continued);
             reply.push_str(&text);
-            if truncated {
-                if let Some(cb) = dctx.observer.on_delta.as_deref_mut() {
-                    cb(&format!(
-                        "{}{TRUNCATION_MARKER}",
-                        if emitted_prior_step { "\n\n" } else { "" }
-                    ));
-                }
-                if !reply.trim().is_empty() {
-                    reply.push_str("\n\n");
-                }
-                reply.push_str(TRUNCATION_MARKER);
-                deps.telemetry.emit(
-                    event(deps, cfg, "reply_truncated", Level::Warn)
-                        .attr("continuations", continuations),
-                );
-            }
             history.push(message);
             commit_step(
                 history,
@@ -5940,7 +5918,6 @@ fn drive(
                 text: reply,
                 steps: breaker.steps(),
                 usage: *usage,
-                truncated,
             });
         }
         let said = continuing || !silent && !text.trim().is_empty();
@@ -6004,7 +5981,6 @@ fn drive(
                     text: crate::SILENT_REPLY.into(),
                     steps: breaker.steps(),
                     usage: *usage,
-                    truncated: false,
                 });
             }
             Step::Done(mut results) | Step::Steered(mut results) => {
@@ -6041,13 +6017,7 @@ fn drive(
                     dctx.commit_history,
                     dctx.ownership_fence,
                 )?;
-                deps.telemetry.emit(
-                    event(deps, cfg, "loop_broken", Level::Warn).attr("reason", reason.to_string()),
-                );
-                return Ok(TurnOutcome::LoopBroken {
-                    reason,
-                    usage: *usage,
-                });
+                return Ok(loop_broken(deps, cfg, reason, *usage));
             }
             Step::Cancelled(results) => {
                 if let Some(fence) = dctx.ownership_fence
@@ -6069,6 +6039,17 @@ fn drive(
     }
 }
 
+fn loop_broken(
+    deps: &TurnDeps,
+    cfg: &TurnConfig,
+    reason: BreakReason,
+    usage: Usage,
+) -> TurnOutcome {
+    deps.telemetry
+        .emit(event(deps, cfg, "loop_broken", Level::Warn).attr("reason", reason.to_string()));
+    TurnOutcome::LoopBroken { reason, usage }
+}
+
 /// The reply a saved turn ended with ([`crate::SILENT_REPLY`] when it rested), or `None` when
 /// `turn`, the messages it added to history, stops before the end.
 pub fn finished_reply(turn: &[Message]) -> Option<String> {
@@ -6086,10 +6067,22 @@ pub fn finished_reply(turn: &[Message]) -> Option<String> {
         return None;
     }
     let mut reply = last.text();
-    while said.next().is_some_and(|m| m.text() == CONTINUE_PROMPT) {
-        reply.insert_str(0, &said.next()?.text());
+    loop {
+        let before = said.next().map(Message::text);
+        match before.as_deref() {
+            Some(CONTINUE_PROMPT) => reply.insert_str(0, &said.next()?.text()),
+            Some(THOUGHT_ONLY_PROMPT) => {}
+            _ => break,
+        }
     }
     Some(reply)
+}
+
+/// The reply `turn` was in the middle of when it stopped at the output token limit, if it was.
+pub(crate) fn cut_off_reply(turn: &[Message]) -> Option<String> {
+    let cut = turn.iter().rposition(|m| m.role == Role::Assistant)?;
+    let went_on = turn.get(cut + 1)?.text() == CONTINUE_PROMPT;
+    went_on.then(|| finished_reply(&turn[..=cut]))?
 }
 
 /// Whether a call in this batch delivered a message to the waiting person.
@@ -6131,7 +6124,12 @@ enum Step {
 }
 
 fn skip(call: &ToolCall, why: &str) -> ContentBlock {
-    ContentBlock::tool_result(&call.id, format!("skipped: {why}"), true)
+    let why = if call.input.is_null() {
+        CUT_OFF_CALL.into()
+    } else {
+        format!("skipped: {why}")
+    };
+    ContentBlock::tool_result(&call.id, why, true)
 }
 
 fn skipped(calls: &[ToolCall], from: usize, results: &mut Vec<ContentBlock>, why: &str) {
@@ -6160,6 +6158,13 @@ fn preflight(
     descriptors: &[ToolDescriptor],
     original: &ToolCall,
 ) -> Gate {
+    if original.input.is_null() {
+        return Gate::Ready(Prepared {
+            call: original.clone(),
+            action: Err(CUT_OFF_CALL.into()),
+            context: Vec::new(),
+        });
+    }
     let mut call = original.clone();
     let pre = run_hooks(deps, cfg, HookEvent::PreToolUse, &call.name, &call.input);
     if let Some(args) = pre.args {

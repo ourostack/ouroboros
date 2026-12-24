@@ -102,7 +102,6 @@ impl TurnDriver for DaemonMcpDriver {
 fn stop_for(status: &str) -> AcpStopReason {
     match status {
         "cancelled" => AcpStopReason::Cancelled,
-        "completed_truncated" => AcpStopReason::MaxTokens,
         "budget_exceeded" | "timed_out" | "loop_broken" => AcpStopReason::Refusal,
         _ => AcpStopReason::EndTurn,
     }

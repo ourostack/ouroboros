@@ -1,0 +1,3 @@
+- When one step of an ouro-v2 agent's work hits the output token limit, the agent now carries on instead of ending its turn there. If the limit cut a tool call, that call never runs, and the agent is told so and why, so it can send it again in smaller parts. This holds for every provider and for chats, scheduled tasks and child agents.
+- A long reply that hits the limit now reaches its reader whole, as one reply, however many steps it takes. It no longer ends in "[reply cut off]", and no turn ends as `completed_truncated`.
+- A child agent stopped by its own step, token or time limit in the middle of a reply now hands back what it had said so far.

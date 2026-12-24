@@ -1223,7 +1223,7 @@ impl ArcStore {
                 task.enabled = false;
                 task.next_run_ms = None;
                 task.status = match outcome {
-                    "completed" | "completed_truncated" => "completed",
+                    "completed" => "completed",
                     "rested" => "rested",
                     _ => "failed",
                 }

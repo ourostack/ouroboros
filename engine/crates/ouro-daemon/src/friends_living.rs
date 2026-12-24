@@ -95,7 +95,7 @@ pub fn outbound_observation(
     delivered: &[Delivered],
     rest: Option<&RestDecision>,
 ) -> Option<Value> {
-    if !matches!(status, "completed" | "completed_truncated") {
+    if status != "completed" {
         return None;
     }
     let room = room_of(req)?;

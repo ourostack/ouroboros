@@ -2507,10 +2507,6 @@ impl Host {
             self.end_step(ctx, stream);
             return;
         }
-        // Core streams the cut-off marker as its own piece; it is for agents, not people.
-        if delta.trim_start() == ouro_core::turn::TRUNCATION_MARKER {
-            return;
-        }
         // A new message starts with its words, not the break before them.
         let delta = if stream.buffer.is_empty() {
             delta.trim_start()

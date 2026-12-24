@@ -239,12 +239,14 @@ fn run_child(
         ),
         Ok(TurnOutcome::BudgetExceeded { usage }) => (
             SubagentStatus::BudgetExceeded,
-            "step or token budget exhausted".into(),
+            stopped_short("step or token budget exhausted", &history),
             usage,
         ),
-        Ok(TurnOutcome::TimedOut { usage }) => {
-            (SubagentStatus::TimedOut, "timed out".into(), usage)
-        }
+        Ok(TurnOutcome::TimedOut { usage }) => (
+            SubagentStatus::TimedOut,
+            stopped_short("timed out", &history),
+            usage,
+        ),
         Ok(TurnOutcome::Cancelled) => (
             SubagentStatus::Cancelled,
             "cancelled".into(),
@@ -264,6 +266,14 @@ fn run_child(
         artifacts: Vec::new(),
         evidence_refs,
         usage,
+    }
+}
+
+/// `why` a child's own bounds stopped it, with the reply it was in the middle of, if any.
+pub fn stopped_short(why: &str, history: &[Message]) -> String {
+    match crate::turn::cut_off_reply(history) {
+        Some(said) => format!("{why}, in the middle of this reply:\n\n{said}"),
+        None => why.into(),
     }
 }
 

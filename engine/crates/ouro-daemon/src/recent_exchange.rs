@@ -209,11 +209,11 @@ fn plain_messages(
 /// Owed messages arrive quoted before the new message. They are listed separately from
 /// the journal and must never be attributed to the person who just spoke.
 fn spoken(text: &str) -> &str {
-    if text.starts_with("[harness: recovery]") {
-        return "";
-    }
     if text.starts_with("[harness: owed]") {
         return text.split_once("\n\n").map_or("", |(_, body)| body);
+    }
+    if text.starts_with("[harness") {
+        return "";
     }
     text
 }
@@ -541,6 +541,7 @@ mod tests {
             inbound("Ari", t0(), "When is it?"),
             Message::assistant_text("At 4."),
             Message::user_text(ouro_core::waiting::NOT_SENT),
+            Message::user_text("[harness: cut off] Your last step"),
             Message::assistant_text("NO_REPLY"),
         ];
         let text = render_recent_exchange("teams:c", &history, t0());
@@ -548,7 +549,10 @@ mod tests {
             text.contains("When is it?") && !text.contains("At 4"),
             "{text}"
         );
-        assert!(!text.contains("Not sent"), "{text}");
+        assert!(
+            !text.contains("Not sent") && !text.contains("cut off"),
+            "{text}"
+        );
     }
 
     #[test]

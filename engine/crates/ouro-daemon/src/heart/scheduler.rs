@@ -278,12 +278,7 @@ pub(crate) fn truncate_summary(redacted: &str) -> String {
 pub(crate) fn report_is_paid_turn(report: &TurnReport) -> bool {
     matches!(
         report.status.as_str(),
-        "completed"
-            | "completed_truncated"
-            | "loop_broken"
-            | "budget_exceeded"
-            | "timed_out"
-            | "awaiting_approval"
+        "completed" | "loop_broken" | "budget_exceeded" | "timed_out" | "awaiting_approval"
     )
 }
 
@@ -1093,7 +1088,7 @@ impl BackgroundScheduler {
             let why = match (&waiting_on, outcome_str.as_str()) {
                 (Some(tool), _) => format!("it is waiting for approval to run `{tool}`"),
                 (None, "failed") => format!("the turn failed: {summary}"),
-                (None, "completed" | "completed_truncated") => {
+                (None, "completed") => {
                     "the turn ended without a successful `send_message`".to_string()
                 }
                 (None, other) => {
@@ -1142,7 +1137,7 @@ impl BackgroundScheduler {
         if let Some(ReminderVerdict::Retry { why, .. } | ReminderVerdict::Undelivered { why, .. }) =
             &verdict
         {
-            if matches!(outcome_str.as_str(), "completed" | "completed_truncated") {
+            if outcome_str == "completed" {
                 outcome_str = "undelivered".into();
             }
             summary = truncate_summary(&format!("Not delivered: {why}."));
@@ -1931,22 +1926,9 @@ impl HabitRunner for LiveHabitRunner {
         history_gen.set(new_gen);
 
         let (status, raw_text, steps, paid_turn) = match outcome {
-            TurnOutcome::Completed {
-                text,
-                steps,
-                truncated,
-                ..
-            } => (
-                if truncated {
-                    "completed_truncated"
-                } else {
-                    "completed"
-                }
-                .to_string(),
-                text,
-                steps,
-                true,
-            ),
+            TurnOutcome::Completed { text, steps, .. } => {
+                ("completed".to_string(), text, steps, true)
+            }
             TurnOutcome::AwaitingApproval(c) => (
                 "awaiting_approval".into(),
                 format!("awaiting approval for `{}`", c.tool_call.name),

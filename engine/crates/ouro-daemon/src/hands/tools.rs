@@ -38,7 +38,7 @@ use ouro_arc::{
 use ouro_core::hooks::Hooks;
 use ouro_core::policy::{MemoryApprovalStore, PolicyEngine};
 use ouro_core::redact::SecretRedactor;
-use ouro_core::subagent::NarrowedTools;
+use ouro_core::subagent::{NarrowedTools, stopped_short};
 use ouro_core::telemetry::{Level, TelemetryEvent, TelemetrySink};
 use ouro_core::turn::{TurnConfig, TurnDeps, TurnObserver, TurnOutcome, run_turn_observed};
 use ouro_core::{
@@ -2779,12 +2779,14 @@ fn run_child(
         ),
         Ok(TurnOutcome::BudgetExceeded { usage }) => (
             SubagentStatus::BudgetExceeded,
-            "step or token budget exhausted".into(),
+            stopped_short("step or token budget exhausted", &history),
             usage,
         ),
-        Ok(TurnOutcome::TimedOut { usage }) => {
-            (SubagentStatus::TimedOut, "timed out".into(), usage)
-        }
+        Ok(TurnOutcome::TimedOut { usage }) => (
+            SubagentStatus::TimedOut,
+            stopped_short("timed out", &history),
+            usage,
+        ),
         Ok(TurnOutcome::Cancelled) => (
             SubagentStatus::Cancelled,
             "cancelled".into(),

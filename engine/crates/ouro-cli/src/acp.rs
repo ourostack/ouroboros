@@ -579,7 +579,7 @@ impl AgentDriver for AcpDriver {
 fn stop_for(status: &str) -> AcpStopReason {
     match status {
         "cancelled" => AcpStopReason::Cancelled,
-        "completed_truncated" | "budget_exceeded" => AcpStopReason::MaxTokens,
+        "budget_exceeded" => AcpStopReason::MaxTokens,
         _ => AcpStopReason::EndTurn,
     }
 }
@@ -1370,7 +1370,6 @@ mod tests {
     fn stop_reasons_keep_exchanges_the_daemon_kept() {
         assert_eq!(stop_for("completed"), AcpStopReason::EndTurn);
         assert_eq!(stop_for("cancelled"), AcpStopReason::Cancelled);
-        assert_eq!(stop_for("completed_truncated"), AcpStopReason::MaxTokens);
         assert_eq!(stop_for("budget_exceeded"), AcpStopReason::MaxTokens);
         for kept in ["loop_broken", "timed_out", "awaiting_approval"] {
             assert_eq!(stop_for(kept), AcpStopReason::EndTurn, "{kept}");

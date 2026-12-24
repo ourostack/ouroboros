@@ -57,7 +57,7 @@ data: [DONE]\n\n";
 }
 
 #[test]
-fn truncated_tool_call_under_length_is_dropped_but_complete_ones_kept() {
+fn a_call_cut_under_length_has_no_input_and_complete_ones_are_kept() {
     let sse = "data: {\"choices\":[{\"delta\":{\"tool_calls\":[\
 {\"index\":0,\"id\":\"c0\",\"function\":{\"name\":\"ok\",\"arguments\":\"{}\"}},\
 {\"index\":1,\"id\":\"c1\",\"function\":{\"name\":\"cut\",\"arguments\":\"{\\\"a\\\":\"}}]}}]}\n\n\
@@ -66,12 +66,27 @@ data: [DONE]\n\n";
     let t = Arc::new(FakeTransport::new());
     t.push(FakeResponse::sse(sse));
     let ev = events(&provider(&t), &req("m"));
-    let calls: Vec<_> = ev
-        .iter()
-        .filter(|e| matches!(e, ModelEvent::Block(_)))
-        .collect();
-    assert_eq!(calls.len(), 1);
+    assert_eq!(
+        ev[..2],
+        [
+            ModelEvent::Block(ContentBlock::tool_use("c0", "ok", json!({}))),
+            ModelEvent::Block(ContentBlock::tool_use("c1", "cut", json!(null))),
+        ]
+    );
     assert_eq!(ev.last(), Some(&ModelEvent::Stop(StopReason::MaxTokens)));
+}
+
+#[test]
+fn a_call_cut_before_its_first_argument_has_no_input() {
+    let sse = "data: {\"choices\":[{\"delta\":{\"tool_calls\":[\
+{\"index\":0,\"id\":\"c0\",\"function\":{\"name\":\"cut\",\"arguments\":\"\"}}]}}]}\n\n\
+data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"length\"}]}\n\n";
+    let t = Arc::new(FakeTransport::new());
+    t.push(FakeResponse::sse(sse));
+    assert_eq!(
+        events(&provider(&t), &req("m"))[0],
+        ModelEvent::Block(ContentBlock::tool_use("c0", "cut", json!(null)))
+    );
 }
 
 #[test]

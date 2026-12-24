@@ -42,6 +42,8 @@ pub enum ContentBlock {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         cache_control: Option<CacheControl>,
     },
+    /// `input` is null for a call the output token limit cut: it never runs, and its result
+    /// says why.
     ToolUse {
         id: String,
         name: String,
