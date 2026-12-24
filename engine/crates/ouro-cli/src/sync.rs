@@ -8,6 +8,7 @@
 
 use ouro_mind::origins::unowned_limits;
 use std::cell::Cell;
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
@@ -84,6 +85,14 @@ impl Syncing {
         let _ = self.thread.join();
     }
 }
+
+/// A path that both sides touched, and what each did to it.
+type Clash = (String, &'static str);
+/// A merge's tree, and its clashes.
+type Merged = (String, Vec<Clash>);
+
+const CHANGED_HERE: &str = "changed here, deleted there";
+const CHANGED_THERE: &str = "deleted here, changed there";
 
 struct Repo<'a> {
     root: &'a Path,
@@ -413,9 +422,10 @@ impl Repo<'_> {
                 return Err(why);
             }
             // Reapply only the original staged change. Never add the working files again.
-            let next = self.merged_tree(&now, &commit)?.ok_or_else(|| {
-                "a local commit conflicts with the staged files. Compare `git diff --cached` with `git diff`, settle the changes, then stage and commit the resolution".to_string()
-            })?;
+            let (next, clashes) = self.merged_tree(&now, &commit, "-Xfind-renames")?;
+            if !clashes.is_empty() {
+                return Err("a local commit conflicts with the staged files. Compare `git diff --cached` with `git diff`, settle the changes, then stage and commit the resolution".into());
+            }
             self.still_at(&now)?;
             self.whole(&["read-tree", "-m", "-i", &parent, &now])?;
             if self.git(&["write-tree"])? != next
@@ -431,14 +441,76 @@ impl Repo<'_> {
         }
     }
 
-    /// With no stderr, exit 1 is merge-tree's conflict result. Keep diagnostics
-    /// from failed commands intact.
-    fn merged_tree(&self, ours: &str, theirs: &str) -> Result<Option<String>, String> {
-        match self.git(&["merge-tree", "--write-tree", "--name-only", ours, theirs]) {
-            Ok(tree) => Ok(Some(tree)),
-            Err(e) if matches!(e.as_str(), "git: exit status: 1" | "git: exit code: 1") => Ok(None),
-            Err(e) => Err(e),
+    /// The merge of two commits, made beside the files, and every path the two sides clash on.
+    fn merged_tree(&self, ours: &str, theirs: &str, how: &str) -> Result<Merged, String> {
+        // With --stdin git exits 0 on a conflict too. All it says is NUL-separated: whether the
+        // merge is clean, its tree, then `<mode> <id> <stage>\t<path>` for each side of a conflict.
+        let output = self.run(
+            &[
+                "merge-tree",
+                "--write-tree",
+                "--stdin",
+                "--no-messages",
+                "-z",
+                how,
+            ],
+            Some(&format!("{ours} {theirs}\n")),
+            SHORT,
+            self.stopped,
+        )?;
+        let mut fields = output.split('\0');
+        let (Some(clean @ ("0" | "1")), Some(tree)) = (fields.next(), fields.next()) else {
+            return Err("git merge-tree did not report a merge result".into());
+        };
+        let mut stages: BTreeMap<&str, String> = BTreeMap::new();
+        for (side, path) in fields.filter_map(|f| f.split_once('\t')) {
+            stages.entry(path).or_default().extend(side.chars().last());
         }
+        let mut clashes: Vec<Clash> = stages
+            .into_iter()
+            .map(|(path, has)| {
+                let what = match has.as_str() {
+                    "12" => CHANGED_HERE,
+                    "13" => CHANGED_THERE,
+                    _ => "changed on both sides",
+                };
+                (path.to_string(), what)
+            })
+            .collect();
+        // Git can stop without naming a file, as when one side split a folder in two.
+        if clean == "0" && clashes.is_empty() {
+            clashes.push((
+                ".".into(),
+                "folders moved on one side, changed on the other",
+            ));
+        }
+        Ok((tree.to_string(), clashes))
+    }
+
+    /// `merged_tree`, with only the clashes that a person has to settle. A file under `arc/` that
+    /// one side deleted and the other changed needs nobody. The merge keeps it, as git does: a
+    /// machine deletes only its own export of a record it no longer has, and the change is the
+    /// other machine's.
+    fn settled_tree(&self, ours: &str, theirs: &str) -> Result<Merged, String> {
+        let left = |mut merged: Merged| {
+            merged.1.retain(|(path, what)| {
+                // Git gives a file whose name is now a folder's another name, with a `~`.
+                !path.starts_with("arc/")
+                    || path.contains('~')
+                    || ![CHANGED_HERE, CHANGED_THERE].contains(what)
+            });
+            merged
+        };
+        let merged = left(self.merged_tree(ours, theirs, "-Xfind-renames")?);
+        // Records look alike, so git can take one deleted and another added for a rename.
+        if !merged.1.is_empty()
+            && merged.1.iter().all(|(path, _)| path.starts_with("arc/"))
+            && let Ok(apart) = self.merged_tree(ours, theirs, "-Xno-renames").map(left)
+            && apart.1.is_empty()
+        {
+            return Ok(apart);
+        }
+        Ok(merged)
     }
 
     /// Takes in what the remote has and this bundle hasn't. The merge is made beside the files
@@ -457,12 +529,17 @@ impl Repo<'_> {
         let to = if self.count(&format!("{theirs}..{ours}"))? == 0 {
             theirs.to_string()
         } else {
-            let tree = self.merged_tree(ours, theirs)?.ok_or_else(|| {
-                    let (remote, branch) = (&self.to.remote, &self.to.branch);
-                    format!(
-                        "the bundle and its remote changed the same lines. In the bundle, run `git merge {remote}/{branch}`, settle the conflicts and commit"
-                    )
-                })?;
+            let (tree, clashes) = self.settled_tree(ours, theirs)?;
+            if !clashes.is_empty() {
+                let (remote, branch) = (&self.to.remote, &self.to.branch);
+                let each = clashes
+                    .iter()
+                    .map(|(path, what)| format!("`{path}` ({what})"));
+                return Err(format!(
+                    "the bundle and its remote don't agree on {}. In the bundle, run `git merge {remote}/{branch}`, settle the conflicts and commit",
+                    Vec::from_iter(each).join(", ")
+                ));
+            }
             let message = format!("{} sync: merge", self.to.agent);
             self.git(&[
                 "commit-tree",
@@ -558,29 +635,10 @@ impl Repo<'_> {
     /// A scratch merge can leave a cleanly merged file in the index only.
     /// Staging the actual checkout during resolution would undo that merge.
     fn needs_handoff(&self, target: &str, local: &str, theirs: &str) -> Result<bool, String> {
-        // With --stdin Git returns a status, tree and conflicted names, all NUL-separated.
-        let output = self.run(
-            &[
-                "merge-tree",
-                "--write-tree",
-                "--stdin",
-                "--name-only",
-                "--no-messages",
-                "-z",
-            ],
-            Some(&format!("{local} {theirs}\n")),
-            SHORT,
-            self.stopped,
-        )?;
-        let mut fields = output.split('\0');
-        let (status, tree) = (fields.next(), fields.next());
-        if status == Some("1") {
+        if self.settled_tree(local, theirs)?.1.is_empty() {
             return Ok(false);
         }
-        let (Some("0"), Some(tree)) = (status, tree) else {
-            return Err("git merge-tree did not report a merge result".into());
-        };
-        let conflicts: Vec<_> = fields.take_while(|p| !p.is_empty()).collect();
+        let (tree, clashes) = self.merged_tree(local, theirs, "-Xfind-renames")?;
         let changed = self.list(&[
             "diff",
             "--name-only",
@@ -588,12 +646,12 @@ impl Repo<'_> {
             "--no-renames",
             "--no-ext-diff",
             target,
-            tree,
+            &tree,
             "--",
         ])?;
         if changed
             .iter()
-            .any(|path| !conflicts.contains(&path.as_str()))
+            .any(|path| !clashes.iter().any(|(p, _)| p == path))
         {
             self.mark("merge")?;
             return Err(self.manual_merge());
@@ -1114,7 +1172,10 @@ git rev-parse HEAD > state/writer"#;
         for _ in 0..2 {
             assert!(!w.sync(), "{:?}", w.line());
             let (ok, said, _) = w.line();
-            assert!(!ok && said.contains("same lines"), "{said}");
+            assert!(
+                !ok && said.contains("`b.md` (changed on both sides)"),
+                "{said}"
+            );
             assert_eq!(w.sh("git -C remote.git rev-parse main"), remote);
             assert_eq!(
                 w.sh("git -C twin.ouro rev-parse HEAD"),
@@ -1933,7 +1994,7 @@ exec git "$@"
         assert!(!w.sync());
         let (ok, said, fix) = w.line();
         assert!(
-            !ok && said.contains("same lines") && fix.is_some(),
+            !ok && said.contains("`note.md` (changed on both sides)") && fix.is_some(),
             "{said}"
         );
         assert_eq!(w.sh("cat twin.ouro/note.md"), "ours");
@@ -1944,6 +2005,82 @@ exec git "$@"
               echo both > note.md && git add -A && git -c user.name=o -c user.email=o@x commit -qm settled");
         assert!(w.sync() && w.line().0);
         assert_eq!(w.sh("git -C remote.git show main:note.md"), "both");
+    }
+
+    /// `one` and `two` are changed on one side and deleted on the other, both ways round.
+    fn delete_against_change(folder: &str) -> World {
+        let w = World::new();
+        w.sh(&format!(
+            "cd other && mkdir -p {folder} && echo old > {folder}/one && echo old > {folder}/two
+             git add -A && git commit -qm base && git push -q
+             cd ../twin.ouro && git pull -q origin main && rm {folder}/one && echo new > {folder}/two
+             cd ../other && echo new > {folder}/one && git rm -q {folder}/two && echo hi > diary.md
+             git add -A && git commit -qm theirs && git push -q"
+        ));
+        w
+    }
+
+    #[test]
+    fn a_record_one_machine_deleted_and_the_other_changed_is_kept_on_both() {
+        let w = delete_against_change("arc/job_monitors");
+        assert!(w.sync() && w.line().0, "{:?}", w.line());
+        assert!(w.sync());
+        w.sh("cd other && git pull -q");
+        for copy in ["other", "twin.ouro"] {
+            let read =
+                format!("cd {copy} && cat arc/job_monitors/one arc/job_monitors/two diary.md");
+            assert_eq!(w.sh(&read), "new\nnew\nhi", "{copy}");
+            assert_eq!(w.sh(&format!("git -C {copy} status --porcelain")), "");
+        }
+    }
+
+    #[test]
+    fn a_record_that_looks_like_a_deleted_one_is_not_taken_for_it() {
+        let w = World::new();
+        let record = |job: u8, done: bool| {
+            format!(
+                "printf 'a watch\\nin its folder\\nwaits for a line\\njob {job}\\ndone {done}\\n'"
+            )
+        };
+        w.sh(&format!(
+            "cd other && mkdir arc && {} > arc/one && git add -A && git commit -qm base && git push -q
+             cd ../twin.ouro && git pull -q origin main && rm arc/one && {} > arc/two
+             cd ../other && {} > arc/one && git commit -qam theirs && git push -q",
+            record(1, false),
+            record(2, false),
+            record(1, true)
+        ));
+        assert!(w.sync() && w.line().0, "{:?}", w.line());
+        let read = "git -C remote.git show main:arc/one main:arc/two | grep -v ' .* '";
+        assert_eq!(
+            w.sh(read),
+            "a watch\njob 1\ndone true\na watch\njob 2\ndone false"
+        );
+    }
+
+    #[test]
+    fn a_clash_that_git_names_no_file_for_still_waits() {
+        let w = World::new();
+        w.sh("cd other && mkdir -p desk/d && for n in 1 2 3 4; do seq $n 9$n > desk/d/$n; done
+              git add -A && git commit -qm base && git push -q
+              cd ../twin.ouro && git pull -q origin main && mkdir desk/x desk/y
+              mv desk/d/1 desk/d/2 desk/x && mv desk/d/3 desk/d/4 desk/y
+              cd ../other && echo five > desk/d/5 && git add -A && git commit -qm theirs && git push -q");
+        assert!(!w.sync());
+        assert!(w.line().1.contains("folders moved"), "{:?}", w.line());
+    }
+
+    #[test]
+    fn a_page_deleted_on_one_side_and_changed_on_the_other_is_named_and_waits() {
+        let w = delete_against_change("desk");
+        assert!(!w.sync());
+        let said = w.line().1;
+        for each in [
+            "`desk/one` (deleted here, changed there)",
+            "`desk/two` (changed here, deleted there)",
+        ] {
+            assert!(said.contains(each), "{said}");
+        }
     }
 
     #[test]
