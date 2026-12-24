@@ -250,6 +250,36 @@ fn an_answer_that_may_already_be_there_is_not_sent_again_and_the_agent_hears_so(
 }
 
 #[test]
+fn an_answer_goes_out_at_once_on_the_connection_a_restarted_sense_came_back_on() {
+    let (begun, wait_begun) = std::sync::mpsc::channel();
+    let (go, wait_go) = std::sync::mpsc::channel();
+    let wait_go = Mutex::new(wait_go);
+    let runner = FnRunner::new(move |_, on_delta| {
+        on_delta("Here is the whole ");
+        begun.send(()).unwrap();
+        wait_go.lock().unwrap().recv_timeout(T).unwrap();
+        TurnReply::Text(ANSWER.into())
+    });
+    let rig = rig_with(runner, |c| c.outbound_retry_ms = vec![0, 0, 0]);
+    let first = connect_scripted(&rig, Scripted::new(|_, _| Ok(())));
+    first.send_inbound(&dm("t1", "tell me")).unwrap();
+    wait_begun.recv_timeout(T).unwrap();
+    first.shutdown();
+    let back = Scripted::new(|_, _| Ok(()));
+    let second = connect_scripted(&rig, back.clone());
+    go.send(()).unwrap();
+    assert!(rig.host.wait_idle(T));
+    assert_eq!(
+        back.whole(OutboundKind::StreamFinal),
+        1,
+        "{:?}",
+        back.kinds()
+    );
+    assert_eq!(attempted(&rig), 0, "nothing waits for the sweep");
+    second.shutdown();
+}
+
+#[test]
 fn when_nothing_gets_through_the_agent_is_told_on_its_next_turn_there() {
     let (rig, turns) = rig_and_turns();
     // The network is down for the first turn's answer only.

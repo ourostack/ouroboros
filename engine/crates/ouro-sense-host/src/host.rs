@@ -3834,6 +3834,13 @@ impl Host {
         params: &OutboundParams,
         approval: Option<ApprovalIdentity>,
     ) -> bool {
+        // A sense that restarted during the turn is on a new connection. It is looked up before
+        // the row is journaled, so a reconnect's recovery never sends the same row too.
+        let current = (!link.is_open()).then(|| self.link_for(&link.sense_id));
+        let link = current
+            .as_ref()
+            .and_then(|l| l.as_deref().ok())
+            .unwrap_or(link);
         let key = params.idempotency_key.as_str();
         let payload = serde_json::to_value(params).unwrap_or(Value::Null);
         let digest = digest_of(&payload);
