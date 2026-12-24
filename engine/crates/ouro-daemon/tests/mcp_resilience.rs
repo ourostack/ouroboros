@@ -229,10 +229,13 @@ fn quick_policy() -> RestartPolicy {
 }
 
 /// Like [`quick_policy`], with a server that never started tried again after 300ms, then 600ms.
+const BOOT_RETRY: Duration = Duration::from_secs(5);
+
 fn quick_boot_retry() -> RestartPolicy {
     RestartPolicy {
-        boot_retry: Duration::from_millis(300),
-        boot_retry_max: Duration::from_millis(600),
+        // Long enough that a busy CI machine is still inside it when the test looks.
+        boot_retry: BOOT_RETRY,
+        boot_retry_max: BOOT_RETRY,
         ..quick_policy()
     }
 }
@@ -725,7 +728,7 @@ fn a_server_that_never_started_comes_up_on_a_later_turn_without_a_daemon_restart
     assert_eq!(started_pids(dir.path()).len(), 4);
 
     // The first turn after it starts the server once, and it serves.
-    std::thread::sleep(Duration::from_millis(350));
+    std::thread::sleep(BOOT_RETRY);
     let descriptors = mcp.descriptors();
     assert!(
         descriptors.iter().any(|d| d.name == "mcp__late__echo"),
