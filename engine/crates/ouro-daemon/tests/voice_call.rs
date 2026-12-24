@@ -291,8 +291,8 @@ fn on_a_call_the_agent_hangs_up_after_its_last_words_and_is_told_how_it_went() {
     assert_eq!(asked[0]["call_id"], "CA1");
     assert_eq!(asked[0]["last_words"], "Thanks, bye!");
 
-    let quiet = r#"/tool rest {"reason":"said goodbye already","hang_up":""}"#;
-    assert!(last("CA2", quiet).1.ends_with("; you hung up"));
+    let quiet = r#"/tool rest {"reason":"said goodbye already.","hang_up":""}"#;
+    assert!(last("CA2", quiet).1.ends_with("already; you hung up"));
 
     // They hung up first: nothing went wrong.
     w.answers(Err(RpcError::call_ended()));

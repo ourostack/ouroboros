@@ -169,11 +169,6 @@ pub(crate) fn serve(req: &HttpRequest, mut stream: TcpStream, leftover: Vec<u8>,
     }
     if let Some(call_id) = attached {
         st.handler.detach_media(&call_id);
-        st.telemetry.emit(
-            TelemetryEvent::new("sense_voice", "call_ended", Level::Info, now_ms())
-                .attr("call_id", call_id.as_str())
-                .attr("reason", "stream_closed"),
-        );
     }
     let _ = ws.close(None);
     let _ = ws.flush();
