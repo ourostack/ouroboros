@@ -1,0 +1,1 @@
+When a chat connection such as iMessage is down and this machine has no job for it, `ouro-v2 doctor` now says to check whether it moved to another machine before starting it here. Before, it said to start it by hand, which on the old machine could have two copies answering the same person.

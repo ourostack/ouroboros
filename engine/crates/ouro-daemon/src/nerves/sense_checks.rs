@@ -249,7 +249,7 @@ fn verdict(
             format!("sense-{id} isn't connected to the daemon, so nothing arrives or leaves here"),
             codes::SENSE_DISCONNECTED,
             format!(
-                "run `ouro-v2 doctor --fix`, which restarts sense-{id}'s launchd job; elsewhere, start sense-{id} again by hand. It reconnects to the daemon's sense socket by itself"
+                "run `ouro-v2 doctor --fix`, which restarts sense-{id}'s launchd job. If it has no such job here, find out whether sense-{id} moved to another machine before you start it: if it did, leave it off here, or two copies could answer the same person. Otherwise start it by hand, and it reconnects by itself"
             ),
             RepairActor::AgentRunnable,
         );
@@ -879,7 +879,10 @@ mod tests {
             run(Some(&off), false, true, json!(["mail"])),
             run(Some(&off), true, true, json!(["imessage"])),
         ] {
-            assert_eq!(nobody.problem.unwrap().code, codes::SENSE_DISCONNECTED);
+            let problem = nobody.problem.unwrap();
+            assert_eq!(problem.code, codes::SENSE_DISCONNECTED);
+            // Following this on the machine it moved from must not start a second copy.
+            assert!(problem.fix.contains("two copies could answer"));
             assert_eq!(nobody.runs_on, None);
         }
         // Paused, it is off here too, unless it is still connected: messages may come only here.
