@@ -8,7 +8,7 @@ import { v2Missing } from "./cli-exec"
 import type { OuroCliDeps } from "./cli-types"
 import type { DoctorCategory, DoctorCheck } from "./doctor-types"
 import { shellArg } from "./mcp-canary"
-import { agentsOnV2OnlyMachine, captureV2Command, findLiveV2Daemon, listChoosableAgents, listV2Agents, type V2Agent, type V2Answer, type V2Patience } from "./v2-daemon"
+import { agentsOnV2OnlyMachine, captureV2Command, findLiveV2Daemon, hasStartupOwnerFile, listChoosableAgents, listV2Agents, type V2Agent, type V2Answer, type V2Patience } from "./v2-daemon"
 
 type V2Verb = "up" | "down" | "status" | "doctor"
 
@@ -16,8 +16,8 @@ export function bundlesRootOf(deps: OuroCliDeps): string {
   return deps.bundlesRoot ?? getAgentBundlesRoot()
 }
 
-export function v2AgentsHere(deps: OuroCliDeps): V2Agent[] {
-  return listV2Agents(bundlesRootOf(deps), deps.homeDir)
+export function v2AgentsHere(deps: OuroCliDeps, purpose?: "status"): V2Agent[] {
+  return listV2Agents(bundlesRootOf(deps), deps.homeDir, purpose)
 }
 
 export function v1AgentsHere(deps: OuroCliDeps, v2Agents: V2Agent[]): string[] {
@@ -173,7 +173,7 @@ async function statusOf(agent: V2Agent, deps: OuroCliDeps, json: boolean): Promi
   const absent = running ? null : notExpected(agent)
   const skipped = absent ? { text: absent, json: { agent: agent.name, running: false, enabled: agent.enabled, here: agent.here }, expected: false } : null
   // On a first start, only ouro-v2 can verify that the process named beside the lock still owns it.
-  if (skipped && (!agent.enabled || !fs.existsSync(path.join(agent.bundleRoot, "state", "daemon.starting.owner")))) return skipped
+  if (skipped && (!agent.enabled || !hasStartupOwnerFile(agent.bundleRoot))) return skipped
   const failed = (why: string, known: boolean): AgentStatus => {
     deps.setExitCode?.(1)
     return {
@@ -220,7 +220,7 @@ async function statusOfAll(agents: V2Agent[], deps: OuroCliDeps, json: boolean):
 
 /** `ouro status --agent <name>` for an ouro-v2 agent, printed; null for any other. */
 export async function v2AgentStatus(name: string, json: boolean, deps: OuroCliDeps): Promise<string | null> {
-  const all = v2AgentsHere(deps)
+  const all = v2AgentsHere(deps, "status")
   const v1Agents = v1AgentsHere(deps, all)
   const agent = findV2Agent(name, all, v1Agents)
   if (!agent) {
@@ -235,8 +235,8 @@ export async function v2AgentStatus(name: string, json: boolean, deps: OuroCliDe
 
 /** `ouro status` where every agent runs on ouro-v2, so the v1 daemon has nothing to say; null anywhere else. */
 export async function v2OnlyMachineStatus(json: boolean, deps: OuroCliDeps, withUpdateLine: (text: string) => string): Promise<string | null> {
-  if (agentsOnV2OnlyMachine(bundlesRootOf(deps)).length === 0) return null
-  const statuses = await statusOfAll(v2AgentsHere(deps), deps, json)
+  if (agentsOnV2OnlyMachine(bundlesRootOf(deps), "status").length === 0) return null
+  const statuses = await statusOfAll(v2AgentsHere(deps, "status"), deps, json)
   if (json) {
     const expected = statuses.filter((status) => status.expected)
     const ok = expected.length > 0 && expected.every((status) => status.json.running === true)
@@ -249,7 +249,7 @@ export async function v2OnlyMachineStatus(json: boolean, deps: OuroCliDeps, with
 
 /** The v1 daemon's status with each ouro-v2 agent here added; unchanged when there are none. */
 export async function addV2AgentStatus(v1Status: string, json: boolean, deps: OuroCliDeps): Promise<string> {
-  const agents = v2AgentsHere(deps)
+  const agents = v2AgentsHere(deps, "status")
   if (agents.length === 0) return v1Status
   const statuses = await statusOfAll(agents, deps, json)
   if (json) return JSON.stringify({ ...JSON.parse(v1Status) as Record<string, unknown>, v2Agents: statuses.map((status) => status.json) }, null, 2)
