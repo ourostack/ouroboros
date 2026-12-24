@@ -12,11 +12,11 @@ const REPO: &str = crate::updater::DEFAULT_REPO;
 
 /// Runs `gh api`.
 pub(crate) fn gh_api(path: &str, jq: &str) -> Result<String, String> {
-    let out = Command::new("gh")
-        .env("PATH", ouro_core::exec::tool_path())
-        .args(["api", path, "--jq", jq])
-        .output()
-        .map_err(|e| format!("couldn't run `gh`: {e}"))?;
+    let mut gh = Command::new("gh");
+    gh.env("PATH", ouro_core::exec::tool_path())
+        .args(["api", path, "--jq", jq]);
+    ouro_core::exec::find_program(&mut gh);
+    let out = gh.output().map_err(|e| format!("couldn't run `gh`: {e}"))?;
     let said = if out.status.success() {
         Ok(out.stdout)
     } else {

@@ -87,11 +87,13 @@ fn newest_run(spec: &str) -> Result<String, String> {
     let (repo, workflow) = spec
         .rsplit_once('/')
         .ok_or_else(|| format!("`{spec}` isn't owner/repo/workflow.yml"))?;
-    let out = Command::new("gh")
-        .env("PATH", ouro_core::exec::tool_path())
+    let mut gh = Command::new("gh");
+    gh.env("PATH", ouro_core::exec::tool_path())
         .args(["run", "list", "--repo", repo, "--workflow", workflow])
         .args(["--branch", "main", "--status", "completed", "--limit", "1"])
-        .args(["--json", "conclusion,createdAt,url"])
+        .args(["--json", "conclusion,createdAt,url"]);
+    ouro_core::exec::find_program(&mut gh);
+    let out = gh
         .output()
         .map_err(|e| format!("couldn't run `gh` to read {spec}: {e}"))?;
     let runs: Value = serde_json::from_slice(&out.stdout).map_err(|_| {
