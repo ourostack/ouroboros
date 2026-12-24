@@ -177,9 +177,8 @@ impl Copies {
         let mut call = match waiting {
             Some(call) => call,
             None => {
-                let (call, left_before) = self
-                    .new_call(sense, session, trust, key, input, now)
-                    .map_err(NoReceipt::unsent)?;
+                let (call, left_before) =
+                    self.new_call(sense, session, trust, key, input, now, cancel)?;
                 asked = left_before;
                 let body = serde_json::to_value(&call).map_err(NoReceipt::unsent)?;
                 self.store
@@ -205,11 +204,9 @@ impl Copies {
                 Some(Err(e)) => return Err(e),
                 None => {}
             }
-            let waited = self.clock.now_ms().saturating_sub(call.left_ms) >= WAIT;
-            // The clock may be set back meanwhile.
-            let late = waited || began.elapsed() >= Duration::from_millis(WAIT);
-            let ends = cancel.is_cancelled() || self.calls.stop.load(Ordering::SeqCst);
-            if late || ends || self.paused(sense) {
+            let late = self.waited(call.left_ms, began);
+            let paused = self.paused(sense);
+            if late || paused || self.ends(cancel) {
                 // Only this machine takes a call off, so one that isn't there never was.
                 let seen = self.calls_git(&["ls-remote", &self.place.remote, &at]);
                 let never = seen.is_ok_and(|refs| refs.is_empty());
@@ -222,6 +219,10 @@ impl Copies {
                             call.to_name
                         ))
                     }
+                    _ if paused => NoReceipt::unknown(format!(
+                        "outbound messaging is paused, and {} hasn't said whether it sent this",
+                        call.to_name
+                    )),
                     _ => NoReceipt::unknown(format!(
                         "{} has `{sense}` and hasn't said whether it sent this",
                         call.to_name
@@ -280,19 +281,46 @@ impl Copies {
     }
 
     /// The machine a call with this `id` was left for before, by a machine whose turn this one
-    /// has taken over.
-    fn left_before(&self, id: &str) -> Option<(String, String)> {
+    /// has taken over. Fails when the remote can't be asked, once or, to `insist`, for as
+    /// long as a call waits.
+    fn left_before(
+        &self,
+        id: &str,
+        insist: bool,
+        cancel: &CancelToken,
+    ) -> Result<Option<(String, String)>, String> {
         let any = format!("{CALLS}*/{id}");
-        let seen = self
-            .calls_git(&["ls-remote", &self.place.remote, &any])
-            .ok()?;
-        let machine = seen.split(CALLS).nth(1)?.split('/').next()?.to_string();
-        let peers = &lock(&self.state).peers;
-        let name = peers.get(&machine).map_or(&machine, |p| &p.note.name);
-        Some((machine.clone(), name.clone()))
+        let (from, began) = (self.clock.now_ms(), std::time::Instant::now());
+        let seen = loop {
+            match self.calls_git(&["ls-remote", &self.place.remote, &any]) {
+                Ok(seen) => break seen,
+                Err(why) if !insist || self.waited(from, began) || self.ends(cancel) => {
+                    return Err(why);
+                }
+                Err(_) => std::thread::sleep(LOOK_FOR_ANSWER),
+            }
+        };
+        let machine = seen.split(CALLS).nth(1).and_then(|at| at.split('/').next());
+        Ok(machine.map(|machine| {
+            let peers = &lock(&self.state).peers;
+            let name = peers.get(machine).map_or(machine, |p| &p.note.name);
+            (machine.to_string(), name.to_string())
+        }))
+    }
+
+    /// Whether a call waited as long as one does. The clock may be set back meanwhile.
+    fn waited(&self, from: u64, began: std::time::Instant) -> bool {
+        self.clock.now_ms().saturating_sub(from) >= WAIT
+            || began.elapsed() >= Duration::from_millis(WAIT)
+    }
+
+    /// Whether whoever waits is to stop now.
+    fn ends(&self, cancel: &CancelToken) -> bool {
+        cancel.is_cancelled() || self.calls.stop.load(Ordering::SeqCst)
     }
 
     /// The call to leave, and whether another machine had left it before.
+    #[allow(clippy::too_many_arguments)]
     fn new_call(
         &self,
         sense: &str,
@@ -301,13 +329,24 @@ impl Copies {
         key: &str,
         input: &Value,
         now: u64,
-    ) -> Result<(Call, bool), String> {
+        cancel: &CancelToken,
+    ) -> Result<(Call, bool), NoReceipt> {
         // The same whichever machine asks, for one that takes over another's turn.
         let id = Sha256::digest(format!("{session}\n{key}"));
         let id: String = id[..16].iter().map(|b| format!("{b:02x}")).collect();
-        let before = self.left_before(&id);
+        let has = self.who_has(sense, now);
+        let before = match self.left_before(&id, has.is_ok(), cancel) {
+            Ok(before) => before,
+            Err(why) if has.is_ok() => {
+                return Err(NoReceipt::unknown(format!(
+                    "The git remote can't be reached to see whether another machine left this \
+                     message ({why})"
+                )));
+            }
+            Err(_) => None,
+        };
         let left_before = before.is_some();
-        let (to, to_name) = before.map_or_else(|| self.who_has(sense, now), Ok)?;
+        let (to, to_name) = before.map_or(has, Ok).map_err(NoReceipt::unsent)?;
         let call = Call {
             id,
             to,

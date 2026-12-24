@@ -2757,7 +2757,7 @@ fn a_message_that_waits_for_another_copy_is_taken_back_when_its_sender_is_paused
     let store = &second.store;
     store.set_flag("paused", true, w.clock.now_ms()).unwrap();
     let said = until_sent(&w, &[&second], send).unwrap_err();
-    assert!(!said.never_sent, "{said:?}");
+    assert!(!said.never_sent && said.why.contains("paused"), "{said:?}");
     assert_eq!(calls_left(&w), "");
     first.copies.make_calls();
     assert_eq!(sent_by(&teams), 0);
@@ -2796,6 +2796,23 @@ fn a_call_that_a_machine_left_before_it_died_is_not_made_by_a_third_one() {
     let up = [&first, &third, &fourth];
     w.pass(MINUTE, &up);
     assert_eq!(third.copies.senses_elsewhere()["teams"], ["pro"]);
+    // While it can't see what was left, it neither sends this nor says that nobody did.
+    let (remote, away) = (
+        w.dir.path().join("remote.git"),
+        w.dir.path().join("away.git"),
+    );
+    std::fs::rename(&remote, &away).unwrap();
+    let send = sending(&third, "ready", "call-1");
+    let until = std::time::Instant::now() + Duration::from_secs(60);
+    while !send.is_finished() {
+        assert!(std::time::Instant::now() < until, "it still waits");
+        w.clock.advance(MINUTE);
+        std::thread::sleep(Duration::from_secs(1));
+    }
+    let said = send.join().unwrap().unwrap_err();
+    assert!(!said.never_sent, "{said:?}");
+    std::fs::rename(&away, &remote).unwrap();
+    w.pass(MINUTE, &up);
     let said = until_sent(&w, &up, sending(&third, "ready", "call-1")).unwrap_err();
     assert!(!said.never_sent, "{said:?}");
     assert_eq!(sent_by(&there), 0);
