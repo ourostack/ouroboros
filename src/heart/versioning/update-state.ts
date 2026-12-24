@@ -100,12 +100,12 @@ export function formatUpdateStatusLine(
   const missing = options.macUpdates?.by === "nothing"
   if (options.macUpdates?.by === "held") {
     const version = state?.currentVersion ? `, staying on ${state.currentVersion}` : ""
-    return `Updates: held${version}: \`autoUpdate\` is off for ${options.macUpdates.heldBy}; \`ouro self-update\` updates by hand`
+    return `Updates: held${version}: \`autoUpdate\` is off for ${options.macUpdates.heldBy}; \`ouro update\` updates by hand`
   }
   if (!state) {
     return missing
-      ? "Updates: needs attention: the unattended updater is not installed; run `ouro self-update` once"
-      : "Updates: no update check recorded yet; run `ouro self-update`"
+      ? "Updates: needs attention: the unattended updater is not installed; run `ouro update` once"
+      : "Updates: no update check recorded yet; run `ouro update`"
   }
   const ageMs = options.now - Date.parse(state.lastRunAt)
   const age = formatAge(ageMs)
@@ -137,7 +137,7 @@ export function formatUpdateStatusLine(
     line += `; needs attention: the updater has not run since ${state.lastRunAt}`
   }
   if (missing) {
-    line += "; needs attention: the unattended updater is not installed; run `ouro self-update` once"
+    line += "; needs attention: the unattended updater is not installed; run `ouro update` once"
   }
   return line
 }

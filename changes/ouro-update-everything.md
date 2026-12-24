@@ -1,0 +1,1 @@
+- **`ouro update` updates everything.** It brings `ouro` to the newest release, then `ouro-v2` where it is installed, and says what happened to each; if one fails, the other still updates and the command exits 1. `ouro update --check` says what is available and changes nothing. `ouro self-update` still works and stays what the hourly job runs.

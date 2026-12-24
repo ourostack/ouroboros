@@ -43,7 +43,7 @@ describe("what keeps ouro up to date on a Mac", () => {
     for (const ran of [() => {}, () => ouroV2Ran(97)]) {
       ran()
       expect(macUpdates(home)).toEqual({ by: "ouro-v2", works: false })
-      expect(renderMacUpdates(macUpdates(home))).toMatch(/not seen working .*`ouro self-update` updates `ouro` now/)
+      expect(renderMacUpdates(macUpdates(home))).toMatch(/not seen working .*`ouro update` updates both now/)
     }
     // v1's job on disk but not in launchd updates nothing.
     v1Job()
@@ -82,7 +82,7 @@ describe("what keeps ouro up to date on a Mac", () => {
     bundle("slugger", JSON.stringify({ autoUpdate: false }), "rust-v2")
     bundle("butler", JSON.stringify({ senses: { teams: { enabled: true } } }))
     expect(macUpdates(home)).toEqual({ by: "nothing" })
-    expect(renderMacUpdates(macUpdates(home))).toContain("turn on with `ouro self-update`")
+    expect(renderMacUpdates(macUpdates(home))).toContain("turn on with `ouro update`")
     v1Job()
     expect(macUpdates(home)).toEqual({ by: "updater" })
   })

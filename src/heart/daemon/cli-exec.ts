@@ -491,7 +491,7 @@ function formatDaemonStartupProgressLine(
     : base
 }
 
-async function runCliUpdateCheckWithTimeout(
+export async function runCliUpdateCheckWithTimeout(
   checkForCliUpdate: NonNullable<OuroCliDeps["checkForCliUpdate"]>,
   timeoutMs = CLI_UPDATE_CHECK_TIMEOUT_MS,
 ): Promise<{ result: CheckForUpdateResult; timedOut: boolean }> {
@@ -2343,7 +2343,7 @@ async function installPortableGitForCli(deps: OuroCliDeps, force: boolean): Prom
 // ── toDaemonCommand ──
 
 function toDaemonCommand(command: Exclude<OuroCliCommand, import("../shepherd/operations").ShepherdOperation | { kind: "shepherd.chat" }
- | { kind: "daemon.up" } | { kind: "daemon.dev" } | { kind: "daemon.logs.prune" } | { kind: "hatch.start" } | AuthCliCommand | AuthVerifyCliCommand | ProviderCliCommand | RepairCliCommand | VaultCliCommand | DnsCliCommand | FriendCliCommand | A2ACliCommand | GatewayServeCliCommand | A2AClientCliCommand | WhoamiCliCommand | VoiceCliCommand | SessionCliCommand | ThoughtsCliCommand | ChangelogCliCommand | RollbackCliCommand | VersionsCliCommand | SelfUpdateCliCommand | AttentionCliCommand | PrivateDecisionsCliCommand | PrivateStatusCliCommand | WorkCardCliCommand | WorkSentinelCliCommand | NervesReviewCliCommand | McpServeCliCommand | AcpServeCliCommand | McpCanaryCliCommand | McpDoctorCliCommand | SetupCliCommand | HookCliCommand | HabitLocalCliCommand | DeskCliCommand | DeskAdminCliCommand | MigrateToDeskCliCommand | DoctorCliCommand | RsvpCliCommand | CloneCliCommand | SyncCliCommand | HelpCliCommand | { kind: "bluebubbles.replay" } | { kind: "bluebubbles.context-smoke" } | { kind: "bluebubbles.host" } | { kind: "bluebubbles.host.collect" } | { kind: "connect" } | { kind: "account.ensure" } | { kind: "mail.backfill-indexes" } | { kind: "mail.sync-cache" } | { kind: "mail.sweep-orphans" } | { kind: "plugin.install" } | { kind: "plugin.list" } | { kind: "plugin.remove" } | { kind: "agent.move" } | { kind: "presence.join" } | { kind: "presence.handoff" } | { kind: "presence.status" } | { kind: "presence.failover" } | { kind: "presence.location" } | { kind: "sanctuary.git-exclude" } | { kind: "service.install" } | { kind: "service.uninstall" } | { kind: "self-update.enable" } | { kind: "self-update.disable" } | { kind: "self-update.status" } | { kind: "git.install" } | { kind: "git.status" } | { kind: "v2.run" | "v2.read" } | { kind: "mailbox.action" } | { kind: "mailbox.handle.set" }>): DaemonCommand {
+ | { kind: "daemon.up" } | { kind: "daemon.dev" } | { kind: "daemon.logs.prune" } | { kind: "hatch.start" } | AuthCliCommand | AuthVerifyCliCommand | ProviderCliCommand | RepairCliCommand | VaultCliCommand | DnsCliCommand | FriendCliCommand | A2ACliCommand | GatewayServeCliCommand | A2AClientCliCommand | WhoamiCliCommand | VoiceCliCommand | SessionCliCommand | ThoughtsCliCommand | ChangelogCliCommand | RollbackCliCommand | VersionsCliCommand | SelfUpdateCliCommand | { kind: "update" } | AttentionCliCommand | PrivateDecisionsCliCommand | PrivateStatusCliCommand | WorkCardCliCommand | WorkSentinelCliCommand | NervesReviewCliCommand | McpServeCliCommand | AcpServeCliCommand | McpCanaryCliCommand | McpDoctorCliCommand | SetupCliCommand | HookCliCommand | HabitLocalCliCommand | DeskCliCommand | DeskAdminCliCommand | MigrateToDeskCliCommand | DoctorCliCommand | RsvpCliCommand | CloneCliCommand | SyncCliCommand | HelpCliCommand | { kind: "bluebubbles.replay" } | { kind: "bluebubbles.context-smoke" } | { kind: "bluebubbles.host" } | { kind: "bluebubbles.host.collect" } | { kind: "connect" } | { kind: "account.ensure" } | { kind: "mail.backfill-indexes" } | { kind: "mail.sync-cache" } | { kind: "mail.sweep-orphans" } | { kind: "plugin.install" } | { kind: "plugin.list" } | { kind: "plugin.remove" } | { kind: "agent.move" } | { kind: "presence.join" } | { kind: "presence.handoff" } | { kind: "presence.status" } | { kind: "presence.failover" } | { kind: "presence.location" } | { kind: "sanctuary.git-exclude" } | { kind: "service.install" } | { kind: "service.uninstall" } | { kind: "self-update.enable" } | { kind: "self-update.disable" } | { kind: "self-update.status" } | { kind: "git.install" } | { kind: "git.status" } | { kind: "v2.run" | "v2.read" } | { kind: "mailbox.action" } | { kind: "mailbox.handle.set" }>): DaemonCommand {
   if (command.kind === "habit.probe") {
     return {
       kind: "habit.probe",
@@ -7253,7 +7253,24 @@ function writeVersionIntentWithRecoveryLauncher(deps: OuroCliDeps, intent: Versi
   deps.writeVersionIntent(intent)
 }
 
-const SELF_UPDATE_FAILURE_OUTCOMES = new Set(["unreachable", "install-failed", "rejected", "rolled-back"])
+export const SELF_UPDATE_FAILURE_OUTCOMES = new Set(["unreachable", "install-failed", "rejected", "rolled-back"])
+
+/**
+ * Installs or refreshes the hourly updater and says what happened. Call it after an update pass, so the updater's first
+ * run (RunAtLoad) does not race that pass for the update lock. "asked" also says when there is nothing to install here.
+ */
+export function updaterAgentLine(deps: OuroCliDeps, detail?: "asked" | "unattended"): string | null {
+  if (!deps.ensureUpdaterAgent) return null
+  try {
+    const agent = deps.ensureUpdaterAgent()
+    if (agent === "installed") return "unattended updater: installed (runs hourly and at login)"
+    if (agent === "written-reload-pending") return "unattended updater: refreshed; reloads on the next interactive run"
+    if (agent === "left-to-ouro-v2" && detail) return "unattended updater: ouro-v2's hourly update job updates `ouro` here, so none of its own was installed"
+    return agent === null && detail === "asked" ? "unattended updater: not available on this platform" : null
+  } catch (error) {
+    return `unattended updater: could not install: ${error instanceof Error ? error.message : /* v8 ignore next -- defensive: non-Error catch branch @preserve */ String(error)}`
+  }
+}
 
 async function executeSelfUpdate(command: SelfUpdateCliCommand, deps: OuroCliDeps): Promise<string> {
   if (!deps.runSelfUpdate) {
@@ -7261,25 +7278,14 @@ async function executeSelfUpdate(command: SelfUpdateCliCommand, deps: OuroCliDep
   }
   const held = command.unattended ? deps.readMacUpdates?.() : null
   if (held?.by === "held") {
-    const message = `self-update: held: \`autoUpdate\` is off for ${held.heldBy}; \`ouro self-update\` updates by hand`
+    const message = `self-update: held: \`autoUpdate\` is off for ${held.heldBy}; \`ouro update\` updates by hand`
     deps.writeStdout(message)
     return message
   }
   const result = await deps.runSelfUpdate()
   const lines = [`self-update: ${result.outcome}: ${result.summary}`]
-  // Install or refresh the hourly updater after the pass so its first run
-  // (RunAtLoad) does not race this one for the update lock.
-  if (deps.ensureUpdaterAgent) {
-    try {
-      const agent = deps.ensureUpdaterAgent()
-      if (agent === "installed") lines.push("unattended updater: installed (runs hourly and at login)")
-      else if (agent === "written-reload-pending") lines.push("unattended updater: refreshed; reloads on the next interactive run")
-      else if (agent === "left-to-ouro-v2") lines.push("unattended updater: ouro-v2's hourly update job updates `ouro` here, so none of its own was installed")
-      else if (agent === null && !command.unattended) lines.push("unattended updater: not available on this platform")
-    } catch (error) {
-      lines.push(`unattended updater: could not install: ${error instanceof Error ? error.message : /* v8 ignore next -- defensive: non-Error catch branch @preserve */ String(error)}`)
-    }
-  }
+  const updater = updaterAgentLine(deps, command.unattended ? "unattended" : "asked")
+  if (updater) lines.push(updater)
   const message = lines.join("\n")
   if (SELF_UPDATE_FAILURE_OUTCOMES.has(result.outcome)) {
     return returnCliFailure(deps, message)
@@ -8974,6 +8980,8 @@ export async function runOuroCli(args: string[], deps: OuroCliDeps = createDefau
   if (command.kind === "a2a.identity" || command.kind === "a2a.message" || command.kind === "a2a.outbox") {
     return executeA2AClientCommand(command, deps)
   }
+
+  if (command.kind === "update") return (await import("./update-everything")).updateEverything(command, deps)
 
   // ── self-update (unattended-safe update pass; never starts a stopped daemon) ──
   if (command.kind === "self-update") {
