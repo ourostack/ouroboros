@@ -3643,6 +3643,7 @@ mod phone {
             "mini"
         );
     }
+}
 
 #[cfg(unix)]
 #[test]
@@ -3664,7 +3665,8 @@ fn the_board_counts_a_watch_on_the_other_machine_and_names_one_that_names_no_car
     }
     let watch = |input: Value| {
         let made = tool_on(&first, "shell", input).unwrap();
-        made["monitor_id"].as_str().unwrap().to_string()
+        let id = made["watch_id"].as_str();
+        id.unwrap_or_else(|| panic!("{made}")).to_string()
     };
     let idle = "nothing I can see is set to wake me for these";
     let board = || {
