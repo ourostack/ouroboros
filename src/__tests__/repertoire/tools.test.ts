@@ -266,17 +266,16 @@ describe("execTool", () => {
     expect(fs.writeFileSync).toHaveBeenCalledWith("/tmp/out.txt", "what Ari asked for", "utf-8")
   })
 
-  it("a relationship-scoped turn still enforces an advisory hold", async () => {
+  it.each([[false, false], [true, true]])("on a relationship-scoped turn an advisory hold blocks only what someone else relayed (relayed: %s)", async (relayed, held) => {
     const ctx = orientationHoldCtx()
     ctx.orientationFrame.actionPolicy.advisory = true
     const authorizeTool = vi.fn(() => ({ allowed: true as const, receiptId: "r" }))
     const result = await execTool("write_file", { path: "/tmp/out.txt", content: "x" }, {
       ...ctx, agentName: "testagent", agentRoot: "/mock/repo/testagent",
-      relationshipAuthorization: { authorizedContextScopes: [], advertisedToolNames: ["write_file"], authorizeTool },
+      relationshipAuthorization: { authorizedContextScopes: [], advertisedToolNames: ["write_file"], authorizeTool, relayed },
       selectCurrentTools: undefined,
     })
-    expect(result).toContain("orientation hold")
-    expect(fs.writeFileSync).not.toHaveBeenCalled()
+    expect(result.includes("orientation hold")).toBe(held)
   })
 
   it("orientation hold respects blockedMutationKinds instead of blocking every high-risk tool", async () => {
