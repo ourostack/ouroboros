@@ -238,7 +238,7 @@ pub fn run(seed: u64) -> Result<ScenarioReport, SimFailure> {
         conversation_id: "call-1".into(),
         thread_id: None,
         sender_external_id: "+15550199".into(),
-        sent_at: 1,
+        sent_at: 0,
         content_blocks: vec![ouro_sense_sdk::ContentBlock::Text {
             text: "/pause".into(),
         }],
