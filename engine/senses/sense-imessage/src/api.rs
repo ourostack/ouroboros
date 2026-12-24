@@ -1,6 +1,7 @@
 //! BlueBubbles REST client: sends text, replies, edits, tapbacks, typing state, and downloads
 //! attachments. Never leaks the server password in error strings.
 
+use crate::event::normalize_handle;
 use crate::format::{Bubble, StyleRange};
 use crate::health::{SendHealth, Verdict, sanitize_error_message};
 use ouro_sense_sdk::{RpcError, code, now_ms};
@@ -512,20 +513,39 @@ impl BlueBubblesApi {
         Ok(verdict)
     }
 
+    fn read(&self, path: &str) -> Result<Value, RpcError> {
+        let url = self.endpoint(path)?;
+        handle_json_response(path, self.agent.get(&url).call(), &self.password)
+    }
+
+    fn account(&self) -> Result<Value, RpcError> {
+        Ok(self.read("api/v1/icloud/account")?["data"].take())
+    }
+
+    /// The addresses people reach this Messages account at, normalized. BlueBubbles needs its
+    /// Private API to tell.
+    pub fn own_handles(&self) -> Result<Vec<String>, RpcError> {
+        let account = self.account()?;
+        let aliases = account["vetted_aliases"].as_array().into_iter().flatten();
+        Ok(aliases
+            .map(|alias| &alias["Alias"])
+            .chain([&account["apple_id"], &account["active_alias"]])
+            .filter_map(Value::as_str)
+            .map(normalize_handle)
+            .filter(|handle| !handle.is_empty())
+            .collect())
+    }
+
     /// The Mac user whose Messages has no iMessage account in use, so nothing goes out or comes
     /// in. `None` when one is, and when BlueBubbles can't tell: it needs its Private API for this.
     pub fn signed_out_user(&self) -> Option<String> {
-        let read = |path: &str| {
-            let url = self.endpoint(path)?;
-            handle_json_response(path, self.agent.get(&url).call(), &self.password)
-        };
-        let account = read("api/v1/icloud/account").ok()?["data"].take();
+        let account = self.account().ok()?;
         // Messages gives no account at all then. `server/info` still names the last one used.
         let none = |key: &str| account.get(key).is_some_and(Value::is_null);
         if !(none("apple_id") && none("active_alias")) {
             return None;
         }
-        let info = read("api/v1/server/info").unwrap_or_default();
+        let info = self.read("api/v1/server/info").unwrap_or_default();
         let computer = info["data"]["computer_id"].as_str().unwrap_or_default();
         let user = computer.split('@').next().filter(|user| !user.is_empty());
         Some(user.unwrap_or("the Messages user").to_string())
