@@ -1,7 +1,7 @@
 // `ouro mailbox handle set`, declared by hand outside the generated mailbox group, so it has a CLI door only: no MCP
 // tool, in-turn tool or A2A door reaches it (design §3.4). Only the owner, at a shell, says whose messages answer.
 import type { CliCommandDeclaration } from "../cli-manifest"
-import { agentErrors, needsSubcommand, unknownFlag, usageError } from "./cards"
+import { agentErrors, needsSubcommand, runsOnV2, unknownFlag, usageError } from "./cards"
 
 export const MAILBOX_HANDLE_COMMANDS: readonly CliCommandDeclaration[] = [
   {
@@ -27,6 +27,7 @@ export const MAILBOX_HANDLE_COMMANDS: readonly CliCommandDeclaration[] = [
         { code: "answering-unreadable", means: "The answering handles file doesn't read, so it wasn't replaced and no handle was lost.", fix: "Move the file the refusal names aside, then set each person's handle again." },
         unknownFlag("mailbox handle set"),
         ...agentErrors("mailbox handle set"),
+        runsOnV2("mailbox handle set", "friend list"),
       ],
     },
   },

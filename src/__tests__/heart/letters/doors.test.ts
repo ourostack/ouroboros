@@ -279,7 +279,7 @@ describe("each door's projection", () => {
       name: "mailbox list", effect: "private", readOnly: true, summary: command.summary, example: "mailbox list --json",
       ax: expect.objectContaining({ id: "cli:mailbox list", group: "mailbox", effect: "read", idempotent: true, when: expect.stringMatching(/^From a shell, pick this to see /) }),
     })
-    expect(list!.ax!.errors.map((e) => e.code)).toEqual(["daemon-down", "bad-input", "no-agent", "which-agent", "unknown-flag", "usage"])
+    expect(list!.ax!.errors.map((e) => e.code)).toEqual(["daemon-down", "bad-input", "no-agent", "which-agent", "unknown-flag", "runs-on-v2", "usage"])
     expect(group).toEqual(expect.objectContaining({ name: "mailbox", readOnly: true, ax: expect.objectContaining({ id: "cli:mailbox", group: "mailbox", effect: "read" }) }))
     expect(group!.ax!.errors.map((e) => e.code)).toEqual(["usage", "unknown-flag", "person-only"])
     expect(group!.ax!.errors[2]!.means).toBe("Only the person does what these words do, so they refuse every agent: ouro mailbox answer. The refusal says how the person does it.")
