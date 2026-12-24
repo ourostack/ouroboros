@@ -3867,6 +3867,14 @@ fn watch_on(copy: &Copy, command: &str) -> (String, String) {
     (text("watch_id"), text("job_id"))
 }
 
+/// Task `id`, whole, as `copy` shows it while `up` go on.
+#[cfg(unix)]
+fn whole_on(w: &World, up: &[&Copy], copy: &Copy, id: &str) -> Result<Value, String> {
+    let (daemon, input) = (Arc::clone(&copy.daemon), json!({"id": id}));
+    let ask = std::thread::spawn(move || tool_by(&daemon, "list_scheduled_tasks", &input));
+    until_sent(w, up, ask)
+}
+
 /// Cancels task `id` on `copy` while `up` go on.
 #[cfg(unix)]
 fn cancelled_on(w: &World, up: &[&Copy], copy: &Copy, id: &str) -> Result<Value, String> {
@@ -3916,13 +3924,23 @@ fn a_watch_made_after_both_copies_exist_is_listed_and_cancelled_from_either() {
         let (id, job) = watch_on(from, "sleep 600");
         if wait > 0 {
             w.pass(wait, &up);
-            let (status, machine, _) = listed(to, &id);
+            let list = tool_on(to, "list_scheduled_tasks", json!({})).unwrap();
+            let task = &list["scheduled_tasks"][0];
+            let machine = json!(from.machine);
             assert_eq!(
-                (status, machine),
-                (json!("watching"), json!(from.machine)),
-                "{id}"
+                (&task["id"], &task["status"], &task["machine"]),
+                (&json!(id), &json!("watching"), &machine),
+                "{list}"
             );
+            assert!(list["elsewhere_note"].is_string(), "{list}");
         }
+        // Its id shows it as the machine that runs it does, whether or not a note has it yet.
+        let whole = whole_on(&w, &up, to, &id).unwrap();
+        let there = tool_on(from, "list_scheduled_tasks", json!({"id": id})).unwrap();
+        assert_eq!(whole["on"], json!(from.machine));
+        let (whole, there) = (&whole["scheduled_tasks"][0], &there["scheduled_tasks"][0]);
+        assert_eq!(whole, there);
+        assert_eq!(whole["watch"]["done"], json!(false), "{whole}");
         let done = cancelled_on(&w, &up, to, &id).unwrap();
         assert_eq!(done["job"], format!("stopped on {}", from.machine));
         assert_eq!(done["task"]["id"], id.as_str());
@@ -3968,12 +3986,23 @@ fn a_watch_made_after_both_copies_exist_is_listed_and_cancelled_from_either() {
         said.contains("isn't on this machine, and mini said") && said.contains("not found"),
         "{said}"
     );
+    let said = whole_on(&w, &up, &second, "no-such-task").unwrap_err();
+    assert!(
+        said.contains("found on this machine; mini said: no scheduled task"),
+        "{said}"
+    );
 
     // Its machine goes quiet.
     let (id, job) = watch_on(&first, "sleep 600");
     w.pass(MINUTE, &up);
     w.pass(5 * MINUTE, &[&second]);
     assert_eq!(listed(&second, &id).0, "unknown");
+    let list = tool_on(&second, "list_scheduled_tasks", json!({"id": id})).unwrap();
+    let why = list["scheduled_tasks"][0]["not_whole"].as_str().unwrap();
+    assert!(
+        why.contains("mini can't be asked: it was last heard"),
+        "{why}"
+    );
     let said = tool_on(&second, "cancel_scheduled_task", json!({"id": id})).unwrap_err();
     assert!(
         said.contains("belongs to mini") && said.contains("can't be reached now"),
