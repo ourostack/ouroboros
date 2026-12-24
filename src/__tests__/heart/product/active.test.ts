@@ -9,6 +9,7 @@ import {
 import type { TelegramTurnHouse } from "../../../eval/transport/telegram-turn"
 import type { ProductToolSelectionInput } from "../../../heart/product/types"
 import type { ToolDefinition } from "../../../repertoire/tools-base"
+import { registerGlobalLogSink } from "../../../nerves"
 import { SAMPLE_PRODUCT_PATH, sampleProduct } from "../../test-helpers/sample-product"
 
 const PATH = "/opt/example/dist/product.js"
@@ -442,9 +443,12 @@ describe("a product's turn contracts", () => {
     expect(await productSenseTurnContracts("telegram", input)).toEqual({ contracts: [] })
   })
 
-  it("fail the turn when they throw", async () => {
+  it("fail the turn when they throw, and log which hook failed", async () => {
+    const logged: Array<{ event: string; meta?: unknown }> = []
+    const unregister = registerGlobalLogSink((entry) => { logged.push(entry) })
     const telegram = { ...sampleProduct.senses!.telegram!, turnContracts: async () => { throw new Error("contract module missing") } }
     loadProduct(PATH, () => ({ product: { ...product, senses: { telegram } } }))
-    await expect(productSenseTurnContracts("telegram", input)).rejects.toThrow("contract module missing")
+    await expect(productSenseTurnContracts("telegram", input)).rejects.toThrow("contract module missing").finally(unregister)
+    expect(logged).toContainEqual(expect.objectContaining({ event: "daemon.product_hook_error", meta: expect.objectContaining({ hook: "senses.turnContracts", agent: "helper" }) }))
   })
 })
