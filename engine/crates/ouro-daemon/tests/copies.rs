@@ -3725,4 +3725,70 @@ mod reading {
             1
         );
     }
+
+    fn steer(from: &Copy, guidance: &str) -> JoinHandle<Result<Value, String>> {
+        let daemon = Arc::clone(&from.daemon);
+        let input = json!({"session": "teams:a:chat", "guidance": guidance});
+        std::thread::spawn(move || tool_by(&daemon, "steer_session", &input))
+    }
+
+    #[test]
+    fn a_chat_is_steered_on_the_machine_that_has_its_sense() {
+        let (w, first, second, teams) = teams_on_the_first();
+        let up = [&first, &second];
+        book_club(&w, &teams, &up);
+        let out = until_sent(&w, &up, steer(&second, "Sam has the book")).unwrap();
+        assert_eq!(
+            (&out["on"], &out["steered"]),
+            (&json!("mini"), &json!("teams:a:chat"))
+        );
+        let kind = |up: &[&Copy]| {
+            let read = until_sent(&w, up, peek(&second, json!({"session": "teams:a:chat"})));
+            let read = read.unwrap();
+            let notes = read["newest_first"].as_array().unwrap().iter();
+            let mut notes = notes.filter(|n| n["id"] == out["id"]);
+            let kind = notes.next().unwrap()["kind"].clone();
+            assert!(notes.next().is_none(), "{read}");
+            kind
+        };
+        assert_eq!(kind(&up), "steer_pending");
+        let next = InboundParams {
+            idempotency_key: "teams:chat:two".into(),
+            ..w.in_teams()
+        };
+        assert!(teams.sense.send_inbound(&next).unwrap().accepted);
+        w.pass(MINUTE, &up);
+        assert_eq!(kind(&up), "steer_delivered");
+        // Its machine goes to sleep: the note isn't left here, where no turn would read it.
+        w.pass(5 * MINUTE, &[&second]);
+        let why = steer(&second, "and the cake").join().unwrap().unwrap_err();
+        assert!(why.contains("mini had it and was last heard"), "{why}");
+        let here = tool_on(&second, "peek_session", json!({})).unwrap();
+        assert!(!texts(&here).contains("\"steer_pending\""), "{here}");
+    }
+
+    #[test]
+    fn a_steer_made_again_after_a_restart_leaves_one_note() {
+        let (w, first, second, teams) = teams_on_the_first();
+        book_club(&w, &teams, &[&first, &second]);
+        let notes = |copy: &Copy| {
+            let read = tool_on(copy, "peek_session", json!({"session": "teams:a:chat"}));
+            texts(&read.unwrap()).matches("\"kind\":\"steer_").count()
+        };
+        // It leaves the note, and stops before it can say so.
+        let hook = refusing(&w, "answers");
+        let asked = steer(&second, "Sam has the book");
+        let until = std::time::Instant::now() + Duration::from_secs(60);
+        while notes(&first) == 0 {
+            assert!(std::time::Instant::now() < until, "it never got there");
+            first.copies.make_calls();
+        }
+        teams.sense.shutdown();
+        drop(first);
+        std::fs::remove_file(&hook).unwrap();
+        let first = w.start("mini");
+        let _teams = w.teams_on(&first);
+        until_sent(&w, &[&first, &second], asked).unwrap();
+        assert_eq!(notes(&first), 1);
+    }
 }
