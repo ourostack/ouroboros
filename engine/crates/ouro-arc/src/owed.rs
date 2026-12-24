@@ -96,13 +96,14 @@ impl OwedChat {
 
 /// Every turn received since `?1`, with what decides whether it is owed or answers what is.
 const OWED_SQL: &str = "\
-WITH joined AS (
-  SELECT substr(name, 8, instr(name, char(10)) - 8) AS k, substr(name, instr(name, char(10)) + 1) AS turn
-  FROM control_flags WHERE name > 'joined:' AND name < 'joined;'
-),
-turns AS (
-  SELECT t.*, CASE WHEN t.attempts = 0 THEN coalesce(jn.turn, t.inbound_key) ELSE t.inbound_key END AS answerer
-  FROM turn_attempts t LEFT JOIN joined jn ON jn.k = t.inbound_key
+WITH turns AS (
+  -- The flag is sought by its name (see `joined_flag`): a join would walk every one for each turn.
+  SELECT t.*, CASE WHEN t.attempts = 0 THEN coalesce(
+      (SELECT substr(f.name, length('joined:' || t.inbound_key) + 2) FROM control_flags f
+       WHERE f.name > 'joined:' || t.inbound_key || char(10)
+       AND f.name < 'joined:' || t.inbound_key || char(11)),
+      t.inbound_key) ELSE t.inbound_key END AS answerer
+  FROM turn_attempts t
 ),
 chat AS (
   SELECT i.seq, i.idempotency_key AS k, i.transport AS tr,
@@ -292,5 +293,48 @@ impl ArcStore {
     /// Whether [`Self::settle_owed`] marked `inbound_key`.
     pub fn owed_settled(&self, inbound_key: &str) -> Result<bool> {
         self.flag(&settled_flag(inbound_key))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::journals::InboundEvent;
+    use rusqlite::StatementStatus;
+    use serde_json::json;
+
+    /// SQLite's steps for looking over 40 turns, each its own chat's message, when `joined` of the
+    /// agent's messages were read by another turn.
+    fn steps(joined: usize) -> i32 {
+        let dir = tempfile::tempdir().unwrap();
+        let store = ArcStore::open(&dir.path().join("ouro.db")).unwrap();
+        for n in 0..40 {
+            let key = format!("chat:{n}");
+            let payload = json!({"params": {"conversation_id": format!("c{n}"),
+                "content_blocks": [{"kind": "text", "text": "hello"}]}});
+            let ev = InboundEvent {
+                transport: "chat",
+                idempotency_key: &key,
+                payload: &payload,
+            };
+            store.record_inbound(&ev, 1_000).unwrap();
+        }
+        for n in 0..joined {
+            let flag = joined_flag("chat:0", &format!("old:{n}"));
+            store.set_flag(&flag, true, 1_000).unwrap();
+        }
+        let conn = store.lock_conn();
+        let mut stmt = conn.prepare(OWED_SQL).unwrap();
+        let mut rows = stmt.query(params![0, REPLY_UNCONFIRMED]).unwrap();
+        assert!(rows.next().unwrap().is_none(), "nothing failed");
+        drop(rows);
+        stmt.get_status(StatementStatus::VmStep)
+    }
+
+    /// Each held message asks this again every two seconds, and it once took seconds, all of them
+    /// spent on flags of other messages (ouroboros#3530).
+    #[test]
+    fn looking_for_owed_messages_costs_no_more_when_many_messages_joined_turns() {
+        assert_eq!(steps(0), steps(500));
     }
 }
