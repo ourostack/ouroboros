@@ -96,19 +96,22 @@ fn a_bundle_with_nothing_to_sweep_is_left_alone() {
     assert_eq!(sweep(dir.path(), SystemTime::now()), Swept::default());
 }
 
+fn synthetic(dir: &std::path::Path) -> std::path::PathBuf {
+    let root = dir.join("synthetic.ouro");
+    fs::create_dir_all(root.join("psyche")).unwrap();
+    let lane = json!({"provider": "synthetic", "model": "synthetic-1"});
+    let agent = json!({"name": "synthetic", "humanFacing": lane, "agentFacing": lane});
+    fs::write(root.join("agent.json"), agent.to_string()).unwrap();
+    root
+}
+
 /// The export reads every record, and a turn that ran it kept its session busy meanwhile
 /// (ouroboros#3530). A command that runs one turn itself has no loop to leave it to.
 #[test]
 fn a_turn_leaves_the_export_to_the_daemons_loop() {
     for served in [true, false] {
         let dir = tempfile::tempdir().unwrap();
-        let root = dir.path().join("synthetic.ouro");
-        fs::create_dir_all(root.join("psyche")).unwrap();
-        fs::write(
-            root.join("agent.json"),
-            r#"{"name":"synthetic","humanFacing":{"provider":"synthetic","model":"synthetic-1"},"agentFacing":{"provider":"synthetic","model":"synthetic-1"}}"#,
-        )
-        .unwrap();
+        let root = synthetic(dir.path());
         let clock = Arc::new(ManualClock::new(1_800_000_000_000));
         let daemon = Daemon::open(&root)
             .unwrap()
@@ -134,4 +137,33 @@ fn a_turn_leaves_the_export_to_the_daemons_loop() {
         daemon.flush_snapshots_if_due().unwrap();
         assert!(file.exists(), "served: {served}");
     }
+}
+
+/// Nothing remembers that a daemon was killed before it wrote its last changes out, so the next
+/// one writes everything out.
+#[test]
+fn the_next_daemon_writes_out_what_a_killed_one_had_not() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = synthetic(dir.path());
+    let clock = Arc::new(ManualClock::new(1_800_000_000_000));
+    let open = || {
+        let clock = Arc::clone(&clock) as Arc<dyn Clock>;
+        let daemon = Daemon::open(&root).unwrap().with_clock(clock);
+        daemon.interrupted_turns().unwrap();
+        daemon
+    };
+    let killed = open();
+    let store = killed.arc_store().unwrap();
+    let body = json!({"id": "tidy", "status": "active"});
+    store.put_record(KIND_OBLIGATIONS, "tidy", &body).unwrap();
+    let turn = TurnRequest::new("s1", "hello");
+    killed.run_turn(&turn, &SyntheticModel).unwrap();
+    drop((killed, store));
+    let file = root.join("arc/obligations/tidy.json");
+    assert!(!file.exists());
+
+    let next = open();
+    clock.advance(60_000);
+    next.flush_snapshots_if_due().unwrap();
+    assert!(file.exists());
 }

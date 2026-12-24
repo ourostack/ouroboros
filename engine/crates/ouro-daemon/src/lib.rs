@@ -3238,6 +3238,8 @@ impl Daemon {
     fn recover_turns(&self, owner_stopped: impl Fn(&Value) -> bool) -> Result<Vec<TurnRequest>> {
         self.serves.store(true, Ordering::SeqCst);
         let arc = self.arc_store()?;
+        // Nothing says whether the last daemon wrote out all it changed before it stopped.
+        self.mark_snapshots_dirty();
         // Before any turn goes on, end the commands of a daemon that was killed: one of them may
         // still be doing what the turn would do again.
         #[cfg(windows)]
