@@ -6,9 +6,11 @@ use ouro_arc::{
     parse_iso8601_utc_ms,
 };
 use ouro_core::{
-    CancelToken, ManualClock, ModelError, ModelExecutor, ModelRequest, ModelStream, Trust,
+    CancelToken, ContentBlock, ManualClock, ModelError, ModelEvent, ModelExecutor, ModelRequest,
+    ModelStream, StopReason, Trust,
 };
 use ouro_daemon::heart::monitors::{MAX_RELAUNCHES, scan};
+use ouro_daemon::heart::scheduler::run_habit_now_on_daemon;
 use ouro_daemon::{BackgroundScheduler, Daemon, SchedulerConfig, SyntheticModel, TurnRequest};
 use ouro_mind::prompt::turn_context_of;
 use serde_json::{Value, json};
@@ -815,4 +817,224 @@ fn tools_that_spend_a_turn_per_wake_point_to_a_shell_script() {
         let text = tool.input_schema["properties"][param]["description"].as_str();
         assert!(text.unwrap().contains(says), "{param}: {text:?}");
     }
+}
+
+/// A model whose first answer starts a job that wakes on exit. Its second waits until a scan has
+/// seen the job exit, and `then` says how the turn goes on from there.
+struct StartsAJob {
+    daemon: Arc<Daemon>,
+    then: Then,
+    steps: Mutex<Vec<String>>,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Then {
+    /// Takes one more step, and answers.
+    Reads,
+    /// Answers at once, so the wake never reaches the turn.
+    Ends,
+    /// Takes one more step, whose model call fails with the wake in it.
+    Fails,
+    /// Reads the wake, calls a tool, and fails on the step after.
+    FailsLater,
+}
+
+impl ModelExecutor for StartsAJob {
+    fn complete(&self, req: &ModelRequest, _: &CancelToken) -> Result<ModelStream, ModelError> {
+        let mut steps = self.steps.lock().unwrap();
+        steps.push(req.messages.last().map(|m| m.text()).unwrap_or_default());
+        let step = steps.len();
+        let call = |name: &str, input: Value| {
+            vec![
+                ModelEvent::Block(ContentBlock::tool_use(format!("call-{step}"), name, input)),
+                ModelEvent::Stop(StopReason::ToolUse),
+            ]
+        };
+        if step == 2 {
+            let arc = self.daemon.arc_store().unwrap();
+            let now = self.daemon.clock().now_ms();
+            assert!(wait_for(|| {
+                let fired = scan(&self.daemon, now).fired;
+                assert!(fired.is_empty(), "woke while its starter ran: {fired:?}");
+                let monitors = arc.list(KIND_JOB_MONITORS).unwrap();
+                monitors.iter().any(|m| !m.body["wake"].is_null())
+            }));
+        }
+        let events = match (step, self.then) {
+            (1, _) => call(
+                "shell",
+                json!({"command": "echo the mac is up", "wake_on": "exit", "prompt": "Tell Ari."}),
+            ),
+            (2, Then::Reads | Then::Fails) | (2 | 3, Then::FailsLater) => {
+                call("list_scheduled_tasks", json!({}))
+            }
+            (3, Then::Fails) | (4, Then::FailsLater) => {
+                return Err(ModelError::Invalid("cut off".into()));
+            }
+            _ => vec![
+                ModelEvent::TextDelta("Done.".into()),
+                ModelEvent::Stop(StopReason::EndTurn),
+            ],
+        };
+        Ok(Box::new(events.into_iter().map(Ok)))
+    }
+}
+
+/// Runs a turn with [`StartsAJob`] through `run`, then ticks: what the turn's steps were sent, the
+/// prompt of the wake's own turn if one ran, and the monitor's id. `None` where no job can start.
+fn job_that_exits_mid_turn(
+    w: &World,
+    then: Then,
+    run: impl FnOnce(Arc<StartsAJob>),
+) -> Option<(Vec<String>, Option<String>, String)> {
+    if cfg!(windows) {
+        return None;
+    }
+    let model = Arc::new(StartsAJob {
+        daemon: Arc::clone(&w.daemon),
+        then,
+        steps: Mutex::default(),
+    });
+    run(Arc::clone(&model));
+    let id = w.arc().list(KIND_JOB_MONITORS).unwrap()[0].id.clone();
+    let before = w.model.all().len();
+    let ran = w.scheduler.tick().tasks_ran;
+    let prompt = w.model.all().get(before).cloned();
+    assert_eq!(ran.is_empty(), prompt.is_none(), "{ran:?}");
+    // Told once, whoever was told.
+    assert!(w.scheduler.tick().tasks_ran.is_empty());
+    assert!(w.record(&id).done);
+    assert_eq!(w.status(&id), "completed");
+    let steps = model.steps.lock().unwrap().clone();
+    Some((steps, prompt, id))
+}
+
+fn family_turn(w: &World, model: Arc<StartsAJob>) -> bool {
+    let mut req = TurnRequest::new("cli:chat", "Check the Mac.");
+    req.trust = Trust::Family;
+    w.daemon.run_turn_arc(&req, model).is_ok()
+}
+
+#[test]
+fn a_job_that_exits_while_its_turn_runs_is_told_to_that_turn_and_starts_no_other() {
+    let w = world();
+    let Some((steps, prompt, id)) = job_that_exits_mid_turn(&w, Then::Reads, |model| {
+        assert!(family_turn(&w, model));
+    }) else {
+        return;
+    };
+    assert_eq!(prompt, None);
+    for part in [
+        id.as_str(),
+        "it exited with code 0",
+        "the mac is up",
+        "Tell Ari.",
+    ] {
+        assert!(steps[2].contains(part), "{part}: {}", steps[2]);
+    }
+}
+
+#[test]
+fn a_job_whose_turn_ends_or_fails_before_it_is_dealt_with_wakes_and_names_the_session() {
+    for then in [Then::Ends, Then::Fails, Then::FailsLater] {
+        let w = world();
+        let Some((_, prompt, _)) = job_that_exits_mid_turn(&w, then, |model| {
+            assert_eq!(family_turn(&w, model), then == Then::Ends);
+        }) else {
+            return;
+        };
+        let prompt = prompt.unwrap();
+        for part in ["the mac is up", "It was started in session `cli:chat`."] {
+            assert!(prompt.contains(part), "{part}: {prompt}");
+        }
+    }
+}
+
+#[test]
+fn a_habit_and_a_sub_agent_hear_of_their_own_jobs_too() {
+    let w = world();
+    std::fs::create_dir_all(w.root.join("habits")).unwrap();
+    std::fs::write(
+        w.root.join("habits/look.md"),
+        "---\ntitle: Look\ncadence: 1h\nstatus: active\n---\n\nLook at the Mac.\n",
+    )
+    .unwrap();
+    let habit = job_that_exits_mid_turn(&w, Then::Reads, |model| {
+        run_habit_now_on_daemon(&w.daemon, model, "look").unwrap();
+    });
+    let w = world();
+    let child = job_that_exits_mid_turn(&w, Then::Reads, |model| {
+        w.daemon
+            .delegate_subagent(
+                "cli:chat",
+                "Look.",
+                ouro_mind::LaneName::Outward,
+                Trust::Family,
+                model,
+            )
+            .unwrap();
+    });
+    for (steps, prompt, _) in [habit, child].into_iter().flatten() {
+        assert_eq!(prompt, None);
+        assert!(steps[2].contains("the mac is up"), "{}", steps[2]);
+    }
+}
+
+/// Starts a job that prints a line and runs on, reads the line's wake, takes one more step, and
+/// then fails.
+struct FailsAfterALine(Arc<Daemon>, Mutex<Vec<String>>);
+
+impl ModelExecutor for FailsAfterALine {
+    fn complete(&self, req: &ModelRequest, _: &CancelToken) -> Result<ModelStream, ModelError> {
+        let mut steps = self.1.lock().unwrap();
+        steps.push(req.messages.last().map(|m| m.text()).unwrap_or_default());
+        let (name, input) = match steps.len() {
+            1 => (
+                "shell",
+                json!({"command": "echo 'match one'; sleep 60", "wake_on": "line",
+                       "match": "^match", "max_wakes": 5}),
+            ),
+            2 => {
+                let arc = self.0.arc_store().unwrap();
+                assert!(wait_for(|| {
+                    scan(&self.0, self.0.clock().now_ms());
+                    let monitors = arc.list(KIND_JOB_MONITORS).unwrap();
+                    monitors.iter().any(|m| !m.body["wake"].is_null())
+                }));
+                ("list_scheduled_tasks", json!({}))
+            }
+            3 | 4 => ("list_scheduled_tasks", json!({"include_completed": true})),
+            _ => return Err(ModelError::Invalid("cut off".into())),
+        };
+        let id = format!("call-{}", steps.len());
+        Ok(Box::new(
+            [
+                Ok(ModelEvent::Block(ContentBlock::tool_use(id, name, input))),
+                Ok(ModelEvent::Stop(StopReason::ToolUse)),
+            ]
+            .into_iter(),
+        ))
+    }
+}
+
+#[test]
+fn a_line_a_failed_turn_had_read_wakes_again_while_its_monitor_watches_on() {
+    if cfg!(windows) {
+        return;
+    }
+    let w = world();
+    let model = Arc::new(FailsAfterALine(Arc::clone(&w.daemon), Mutex::default()));
+    let mut req = TurnRequest::new("cli:chat", "Watch it.");
+    req.trust = Trust::Family;
+    assert!(
+        w.daemon
+            .run_turn_arc(&req, Arc::clone(&model) as _)
+            .is_err()
+    );
+    assert!(model.1.lock().unwrap()[2].contains("match one"));
+    assert_eq!(w.scheduler.tick().tasks_ran.len(), 1);
+    let prompt = w.model.all().pop().unwrap();
+    assert!(prompt.contains("match one"), "{prompt}");
+    let id = w.arc().list(KIND_JOB_MONITORS).unwrap()[0].id.clone();
+    let _ = w.daemon.job_manager().unwrap().kill(&w.record(&id).job_id);
 }

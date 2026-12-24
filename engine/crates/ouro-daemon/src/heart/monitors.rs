@@ -4,8 +4,10 @@
 //!
 //! Each monitor wakes the agent through its one-shot scheduled task, kept in status
 //! [`TASK_WATCHING`] until it fires: the scan makes the task `active` and due now, and the
-//! scheduler runs it like any other, so a wake reaches its chat, waits while that chat (or the
-//! session that started it) is busy and leaves a receipt. A match that lands while a wake is
+//! scheduler runs it like any other, so a wake reaches its chat, waits while that chat is busy and
+//! leaves a receipt. While the turn that started a job still runs, the wake is held for it
+//! ([`OwnJobs`]): that turn reads it at its next step and no other turn starts. If the turn stops
+//! before it has finished, the next scan wakes the agent as usual. A match that lands while a wake is
 //! queued or running is kept, and wakes the agent again once that turn ends, if wakes are left.
 //! After its last wake (by default the first) the job's process group is stopped. A job still
 //! running at its expiry is stopped, and the agent hears it expired. A job whose process vanished
@@ -24,11 +26,17 @@ use ouro_arc::{
     ArcStore, JobMonitor, JobStatus, KIND_JOB_MONITORS, KIND_SCHEDULED_TASKS, MonitorEnd,
     MonitorWake, ScheduledTask, TASK_WATCHING, WakeOn, bundle_db_path, format_iso8601_utc,
 };
+use ouro_core::redact::SecretRedactor;
 use ouro_core::telemetry::{Level, TelemetryEvent};
-use ouro_core::{OsRng, ToolCall, random_hex};
+use ouro_core::{ContentBlock, Message, OsRng, Role, ToolCall, random_hex};
 use ouro_hands::JobManager;
+use ouro_mind::now::NEWS_PREFIX;
 use serde_json::{Value, json};
+use std::cell::RefCell;
+use std::collections::HashMap;
 use std::io::{Read, Seek, SeekFrom};
+use std::path::PathBuf;
+use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
 
 /// Times a job whose process vanished is started again before its monitor reports a crash.
 pub const MAX_RELAUNCHES: u32 = 3;
@@ -69,10 +77,7 @@ fn scan_all(daemon: &Daemon, now_ms: u64) -> crate::Result<Scan> {
         return Ok(scan);
     }
     let state = daemon.ensure_state()?;
-    let _scanning = state
-        .monitor_scan
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _scanning = scanning();
     let (arc, jobs) = (&*state.arc, &*state.jobs);
     for rec in arc.list(KIND_JOB_MONITORS)? {
         let stepped = match serde_json::from_value::<JobMonitor>(rec.body) {
@@ -173,10 +178,6 @@ fn step(
                             .attr("last", wake.last),
                     );
                     monitor.wake = Some(wake);
-                    task.status = "active".into();
-                    task.enabled = true;
-                    task.next_run_ms = Some(now_ms);
-                    scan.fired.push(id.to_string());
                 }
                 // Killed by the agent or a person, with nothing matched to tell: end quietly.
                 None if monitor.ended.is_some() => {
@@ -186,6 +187,15 @@ fn step(
                 }
                 None => {}
             }
+        }
+        if task.status == TASK_WATCHING
+            && monitor.wake.is_some()
+            && !starter_still_runs(arc, &monitor, &task)
+        {
+            task.status = "active".into();
+            task.enabled = true;
+            task.next_run_ms = Some(now_ms);
+            scan.fired.push(id.to_string());
         }
     }
     if monitor == kept && task == task_rec.body {
@@ -398,6 +408,185 @@ fn next_wake(monitor: &mut JobMonitor, now_ms: u64) -> Option<MonitorWake> {
         at_ms: now_ms,
         attempts: 0,
     })
+}
+
+/// Held while monitors are scanned or a wake is settled, so no two act on one monitor at once.
+fn scanning() -> MutexGuard<'static, ()> {
+    static SCANNING: Mutex<()> = Mutex::new(());
+    SCANNING.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// The turns running in this process, by their bundle's database and session, and when each began.
+fn running_turns() -> MutexGuard<'static, HashMap<(PathBuf, String), u64>> {
+    static RUNNING: OnceLock<Mutex<HashMap<(PathBuf, String), u64>>> = OnceLock::new();
+    let running = RUNNING.get_or_init(Mutex::default);
+    running.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+fn turn_key(arc: &ArcStore, session: &str) -> (PathBuf, String) {
+    let db = std::fs::canonicalize(arc.path()).unwrap_or_else(|_| arc.path().to_path_buf());
+    (db, session.to_string())
+}
+
+/// Whether the turn that started the monitor's job is still running, and so reads its wake itself.
+/// A wake for a chat keeps its own turn, which runs again until it is delivered there.
+fn starter_still_runs(arc: &ArcStore, monitor: &JobMonitor, task: &ScheduledTask) -> bool {
+    monitor.wake_on != WakeOn::Event
+        && task.target_sense.is_none()
+        && task.created_by_session.as_deref().is_some_and(|session| {
+            let began = running_turns().get(&turn_key(arc, session)).copied();
+            began.is_some_and(|began| task.created_at_ms.is_some_and(|at| at >= began))
+        })
+}
+
+/// A running turn's hold on the wakes of the jobs it starts, until it is dropped.
+pub(crate) struct OwnJobs<'a> {
+    arc: &'a ArcStore,
+    redactor: &'a SecretRedactor,
+    key: (PathBuf, String),
+    /// The matched lines settled at a step so far, by monitor.
+    told: RefCell<Vec<(String, Vec<String>)>>,
+}
+
+impl<'a> OwnJobs<'a> {
+    pub(crate) fn of_turn(
+        arc: &'a ArcStore,
+        redactor: &'a SecretRedactor,
+        session: &str,
+        now_ms: u64,
+    ) -> Self {
+        let key = turn_key(arc, session);
+        running_turns().insert(key.clone(), now_ms);
+        Self {
+            arc,
+            redactor,
+            key,
+            told: RefCell::default(),
+        }
+    }
+
+    /// The wakes held for this turn that `history` doesn't show yet, to call at each step.
+    pub(crate) fn news(&self, history: &[Message]) -> Vec<String> {
+        let mut news = Vec::new();
+        for (id, monitor, wake, task) in self.held() {
+            let head = wake_head(&id, &monitor);
+            match answered(history, &head) {
+                None => {
+                    let said = wake_lines(&monitor, &wake, &id);
+                    let text = format!("{head}\n{said}{}", task.prompt.trim());
+                    news.push(self.redactor.redact(&text));
+                }
+                // Its monitor watches on, so the next match needs the place this one holds.
+                Some(true) if !wake.last => {
+                    self.settle(&id, monitor.wakes);
+                    self.told.borrow_mut().push((id, wake.lines));
+                }
+                Some(_) => {}
+            }
+        }
+        news
+    }
+
+    /// Ends the hold. When the turn `finished` its work, the wakes the model answered after are
+    /// settled; any other gets a turn of its own from the next scan, and so do the lines settled
+    /// at a step of a turn that didn't finish.
+    pub(crate) fn end(self, history: &[Message], finished: bool) {
+        for (id, lines) in self.told.take().into_iter().rev().filter(|_| !finished) {
+            self.put_back(&id, lines);
+        }
+        for (id, monitor, _, _) in self.held() {
+            if finished && answered(history, &wake_head(&id, &monitor)) == Some(true) {
+                self.settle(&id, monitor.wakes);
+            }
+        }
+    }
+
+    /// The monitors holding a wake for this turn, by id.
+    fn held(&self) -> Vec<(String, JobMonitor, MonitorWake, ScheduledTask)> {
+        let monitors = self.arc.list(KIND_JOB_MONITORS).unwrap_or_default();
+        let held = monitors.into_iter().filter_map(|rec| {
+            let monitor: JobMonitor = serde_json::from_value(rec.body).ok()?;
+            let wake = monitor.wake.clone()?;
+            let task = self.arc.get_scheduled_task(&rec.id).ok()??.body;
+            let mine = task.created_by_session.as_deref() == Some(self.key.1.as_str())
+                && task.status == TASK_WATCHING
+                && starter_still_runs(self.arc, &monitor, &task);
+            mine.then_some((rec.id, monitor, wake, task))
+        });
+        held.collect()
+    }
+
+    /// Queues `lines` again, before any the monitor `id` has matched since.
+    fn put_back(&self, id: &str, mut lines: Vec<String>) {
+        let _scanning = scanning();
+        let Ok(Some(rec)) = self.arc.get_record(KIND_JOB_MONITORS, id) else {
+            return;
+        };
+        let Ok(mut monitor) = serde_json::from_value::<JobMonitor>(rec.body) else {
+            return;
+        };
+        if !monitor.done {
+            lines.append(&mut monitor.matched);
+            monitor.matched = lines;
+            monitor.matched_since_ms.get_or_insert(0);
+            let _ = save(self.arc, id, rec.generation, &monitor, None);
+        }
+    }
+
+    /// Marks wake number `wakes` of monitor `id` as told, unless a scan has moved it on.
+    fn settle(&self, id: &str, wakes: u32) {
+        let _scanning = scanning();
+        let Ok(Some(rec)) = self.arc.get_record(KIND_JOB_MONITORS, id) else {
+            return;
+        };
+        let Ok(Some(task)) = self.arc.get_scheduled_task(id) else {
+            return;
+        };
+        let Ok(mut monitor) = serde_json::from_value::<JobMonitor>(rec.body) else {
+            return;
+        };
+        if monitor.wakes != wakes || task.body.status != TASK_WATCHING {
+            return;
+        }
+        let Some(wake) = monitor.wake.take() else {
+            return;
+        };
+        let mut told = task.body;
+        if wake.last {
+            monitor.done = true;
+            told.status = "completed".into();
+            told.enabled = false;
+        }
+        let told = wake.last.then_some((task.generation, &told));
+        // Unsaved, the wake gets a turn of its own: told twice rather than never.
+        let _ = save(self.arc, id, rec.generation, &monitor, told);
+    }
+}
+
+/// How the news of a monitor's current wake begins, which is how the history is seen to hold it.
+fn wake_head(id: &str, monitor: &JobMonitor) -> String {
+    format!(
+        "{NEWS_PREFIX} a job this turn started woke you (monitor `{id}`, wake {}).",
+        monitor.wakes
+    )
+}
+
+/// Whether the model has answered since `history` showed the news beginning with `head`; `None`
+/// when it doesn't show it.
+fn answered(history: &[Message], head: &str) -> Option<bool> {
+    let shows =
+        |b: &ContentBlock| matches!(b, ContentBlock::Text { text, .. } if text.starts_with(head));
+    let mut rest = history
+        .iter()
+        .skip_while(|m| m.role != Role::User || !m.content.iter().any(shows));
+    rest.next()?;
+    Some(rest.any(|m| m.role == Role::Assistant))
+}
+
+impl Drop for OwnJobs<'_> {
+    fn drop(&mut self) {
+        running_turns().remove(&self.key);
+    }
 }
 
 /// Keeps `monitor` (expected at `generation`) and, when given, its task (expected at its
