@@ -7,8 +7,8 @@ use ouro_core::redact::SecretRedactor;
 use ouro_core::{CancelToken, ModelExecutor, Trust};
 use ouro_daemon::credentials::{CredentialLookup, CredentialManager};
 use ouro_daemon::{
-    ControlConfig, ControlServer, Daemon, DaemonError, DaemonTurnRunner, MemoryKeychain,
-    TurnRequest, VaultSecretBackend,
+    ControlConfig, ControlServer, Daemon, DaemonError, DaemonTurnRunner, KeychainBackend,
+    MemoryKeychain, TurnRequest, VaultSecretBackend,
 };
 use ouro_mind::LaneName;
 use ouro_sense_host::runner::TurnRunner;
@@ -49,30 +49,40 @@ impl VaultSecretBackend for Vault {
     }
 }
 
-/// A provider on this machine that answers every request, and notes each path asked for.
+/// A provider on this machine that answers every request, and notes the credential and body of each.
 fn provider() -> (String, Arc<Mutex<Vec<String>>>) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
     let asked = Arc::new(Mutex::new(Vec::new()));
-    let paths = Arc::clone(&asked);
+    let notes = Arc::clone(&asked);
     std::thread::spawn(move || {
         for client in listener.incoming() {
             let mut client = BufReader::new(client.unwrap());
             let (mut line, mut length) = (String::new(), 0);
+            let mut credential = String::new();
             client.read_line(&mut line).unwrap();
-            let path = line.split(' ').nth(1).unwrap_or_default().to_string();
             while line.trim() != "" {
                 line.clear();
                 client.read_line(&mut line).unwrap();
                 if let Some(n) = line.to_ascii_lowercase().strip_prefix("content-length:") {
                     length = n.trim().parse().unwrap();
                 }
+                if let Some((name, value)) = line.split_once(':')
+                    && name.eq_ignore_ascii_case("authorization")
+                {
+                    credential = value.trim().to_string();
+                }
             }
-            client.read_exact(&mut vec![0; length]).unwrap();
+            let mut request = vec![0; length];
+            client.read_exact(&mut request).unwrap();
             let chunk = json!({"choices": [{"index": 0, "delta": {"content": "Here now."},
                 "finish_reason": "stop"}]});
             let body = format!("data: {chunk}\n\ndata: [DONE]\n\n");
-            paths.lock().unwrap().push(path);
+            let request = String::from_utf8_lossy(&request);
+            notes
+                .lock()
+                .unwrap()
+                .push(format!("{credential} {request}"));
             let _ = write!(
                 client.get_mut(),
                 "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
@@ -210,6 +220,65 @@ fn turns_wait_for_an_unreadable_credential_and_run_once_it_opens() {
     });
     let status = daemon.status().unwrap();
     assert_eq!(status["credential_waits"], json!([]), "nothing waits now");
+}
+
+/// `ouro-v2 auth` runs in another process, so it stores the credential and then tells the daemon.
+#[test]
+fn a_running_daemon_uses_a_replaced_credential_from_its_next_turn_once_told() {
+    let w = world();
+    let (url, asked) = provider();
+    let keychain = Arc::new(MemoryKeychain::new());
+    let store = |token: &str| {
+        let secret = json!({"token": token, "base_url": url}).to_string();
+        let (service, item) = ("ouroboros-v2.throwaway", "providers/github-copilot");
+        keychain.set(service, item, &secret).unwrap();
+    };
+    store("gho_before_0123456789");
+    let creds = CredentialManager::new("throwaway", Arc::new(SecretRedactor::new()))
+        .with_keychain(Arc::clone(&keychain) as Arc<dyn KeychainBackend>);
+    let root = w.daemon.bundle().root().to_path_buf();
+    let daemon = Arc::new(
+        Daemon::open(root)
+            .unwrap()
+            .with_credentials(Arc::new(creds)),
+    );
+    let model = daemon.deferred_lane_executor(LaneName::Outward, &CredentialLookup::default());
+    let server = ControlServer::start(daemon, model, None, ControlConfig::default()).unwrap();
+    let client = server.client();
+    // The habit and the reminder run beside these turns, and one that began before the change quotes
+    // the messages so far, so each message has its own words.
+    let sent = std::cell::Cell::new(0);
+    let used = |lane: &str| {
+        sent.set(sent.get() + 1);
+        let message = format!("Is it raining in town {}?", sent.get());
+        asked.lock().unwrap().clear();
+        let turn = json!({"message": message, "lane": lane});
+        let reply: Value = client.post_message("desk", &turn).unwrap();
+        assert_eq!(reply["text"], "Here now.", "{reply}");
+        let asked = asked.lock().unwrap();
+        let request = asked.iter().find(|r| r.contains(&message)).unwrap();
+        request.split(" {").next().unwrap().to_string()
+    };
+    assert_eq!(used("outward"), "Bearer gho_before_0123456789");
+
+    store("gho_after_0123456789");
+    assert_eq!(
+        client.reload_credential("anthropic").unwrap()["lanes"],
+        json!([])
+    );
+    assert_eq!(used("outward"), "Bearer gho_before_0123456789");
+
+    let told = client.reload_credential("github-copilot").unwrap();
+    assert_eq!(told["lanes"], json!(["outward", "inner"]));
+    assert_eq!(used("outward"), "Bearer gho_after_0123456789");
+    assert_eq!(used("inner"), "Bearer gho_after_0123456789");
+    assert_eq!(
+        client
+            .post("/v1/actions/reload_credential", &json!({}))
+            .unwrap()
+            .0,
+        400
+    );
 }
 
 /// Before turns waited for the vault, a message that found it shut failed and was left pending.
