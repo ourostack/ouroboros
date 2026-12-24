@@ -437,7 +437,7 @@ pub fn ensure_sense_token(
 
 /// Hears voice notes with whisper.cpp, its model kept where v1 kept it
 /// (`<bundle>/state/tools/whisper-cpp/models`); one in `~/.agentstate` also serves.
-fn voice_note_transcriber(state: &Path) -> Whisper {
+pub fn voice_note_transcriber(state: &Path) -> Whisper {
     let mut models = vec![state.join("tools/whisper-cpp/models")];
     models.extend(std::env::home_dir().map(|h| h.join(".agentstate/tools/whisper-cpp/models")));
     Whisper::new(models)

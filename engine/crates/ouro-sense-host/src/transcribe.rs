@@ -7,7 +7,7 @@
 //! each time it is asked, and downloads what a Mac lacks. Nothing here may lose the message: every
 //! failure is a reason the host shows beside the attachment.
 
-use ouro_core::tools::{Download, Tools};
+use ouro_core::tools::{Download, Tools, Waiting};
 use std::ffi::OsString;
 use std::fmt;
 use std::path::{Path, PathBuf};
@@ -55,6 +55,12 @@ const BEST_MODEL: &str = "ggml-large-v3-turbo-q5_0.bin";
 /// Model files, best first: large-v3-turbo hears far better and knows many languages.
 const MODELS: [&str; 2] = [BEST_MODEL, "ggml-base.en.bin"];
 
+fn find_model(dirs: &[PathBuf]) -> Option<PathBuf> {
+    dirs.iter()
+        .flat_map(|d| MODELS.iter().map(move |m| d.join(m)))
+        .find(|p| p.is_file())
+}
+
 /// Hears with whisper.cpp from wherever its pieces are; [`Transcriber::set_up`] gets missing ones.
 #[derive(Debug)]
 pub struct Whisper {
@@ -76,6 +82,12 @@ impl Whisper {
             },
             tools: Tools::of_this_computer(),
         }
+    }
+
+    /// How the download of the model is going, if there is none here.
+    pub fn waiting_for_model(&self) -> Option<Waiting> {
+        let none = find_model(&self.model_dirs).is_none();
+        none.then(|| self.model.waiting(&self.model_dirs[0].join(BEST_MODEL)))
     }
 
     fn find(&self) -> Result<WhisperCpp, Missing> {
@@ -135,15 +147,10 @@ impl WhisperCpp {
         let converter = find("ffmpeg")
             .or_else(|| find("afconvert"))
             .ok_or(Missing::Converter)?;
-        let model = model_dirs
-            .iter()
-            .flat_map(|d| MODELS.iter().map(move |m| d.join(m)))
-            .find(|p| p.is_file())
-            .ok_or_else(|| {
-                let dirs: Vec<String> =
-                    model_dirs.iter().map(|d| d.display().to_string()).collect();
-                Missing::Model(dirs.join(" or "))
-            })?;
+        let model = find_model(model_dirs).ok_or_else(|| {
+            let dirs: Vec<String> = model_dirs.iter().map(|d| d.display().to_string()).collect();
+            Missing::Model(dirs.join(" or "))
+        })?;
         Ok(Self {
             whisper_cli,
             model,

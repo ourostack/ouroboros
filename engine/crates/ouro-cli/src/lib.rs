@@ -22,6 +22,7 @@ mod doctor_fleet;
 mod doctor_infra;
 mod doctor_report;
 mod doctor_tell;
+mod doctor_tools;
 mod flight_cli;
 mod launchd_check;
 mod mcp_cli;
