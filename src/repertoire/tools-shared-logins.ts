@@ -33,7 +33,7 @@ export async function readSharedLogin(agentName: string, login: string, deps?: N
     const { account, login: found, candidates } = await findSharedLogin(agentName, query, deps)
     if (found) return { text: JSON.stringify(found, null, 2) }
     if (candidates.length > 1) {
-      return { text: `${candidates.length} shared items match "${query}": ${candidates.map((c) => JSON.stringify(sharedLabel(c))).join(", ")}. Ask again with one exact name; if two are the same, ask the person to rename one.`, code: "shared-login-ambiguous" }
+      return { text: `${candidates.length} shared items match "${query}": ${candidates.map((c) => JSON.stringify(sharedLabel(c))).join(", ")}. Ask again with one exact name; if two are the same, ask the person to rename one, since only they can sign in to their Bitwarden.`, code: "shared-login-ambiguous" }
     }
     const { items } = await listSharedLogins(agentName, deps)
     if (items.length === 0) return { text: `No shared item matches "${query}". ${sharingHint(account)}`, code: "shared-login-not-found" }
@@ -41,7 +41,7 @@ export async function readSharedLogin(agentName: string, login: string, deps?: N
       const about = item.hosts?.join(", ") || aboutShared(item)
       return JSON.stringify(item.name) + (about ? ` (${about})` : "")
     }).join(", ")
-    return { text: `No shared item matches "${query}". Shared with ${account}: ${shared}. If the one you need isn't there, ask the person to share it.`, code: "shared-login-not-found" }
+    return { text: `No shared item matches "${query}". Shared with ${account}: ${shared}. If the one you need isn't there, ask the person to share it: only they can sign in to their Bitwarden.`, code: "shared-login-not-found" }
   } catch (err) {
     if (err instanceof SharedLoginsNotSetUpError) return { text: err.message, code: "shared-logins-not-set-up" }
     return { text: `Shared logins couldn't be read: ${err instanceof Error ? err.message : String(err)}`, code: "shared-logins-read-failed" }

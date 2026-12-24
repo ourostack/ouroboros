@@ -230,7 +230,7 @@ fn find(items: &Items, asked: &str, account: &str) -> Result<String, VaultError>
     if !found.is_empty() {
         let names = found.iter().map(|(i, s)| json!(label(i, s)).to_string());
         return Err(VaultError::failed(format!(
-            "{} shared items match \"{asked}\": {}. Ask again with one exact name; if two are the same, ask the person to rename one.",
+            "{} shared items match \"{asked}\": {}. Ask again with one exact name; if two are the same, ask the person to rename one, since only they can sign in to their Bitwarden.",
             found.len(),
             names.collect::<Vec<_>>().join(", ")
         )));
@@ -249,7 +249,7 @@ fn find(items: &Items, asked: &str, account: &str) -> Result<String, VaultError>
     let hint = match names.is_empty() {
         true => nothing_shared(account),
         false => format!(
-            "Shared with {account}: {}. If the one you need isn't there, ask the person to share it.",
+            "Shared with {account}: {}. If the one you need isn't there, ask the person to share it: only they can sign in to their Bitwarden.",
             names.join(", ")
         ),
     };

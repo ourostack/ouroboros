@@ -311,7 +311,7 @@ fn shared_logins_are_listed_without_passwords_and_found_by_name_or_host() {
     let said = vault.shared_login("github.com").unwrap_err().to_string();
     assert_eq!(
         said,
-        r#"2 shared items match "github.com": "GitHub (octo)", "GitHub (work)". Ask again with one exact name; if two are the same, ask the person to rename one."#
+        r#"2 shared items match "github.com": "GitHub (octo)", "GitHub (work)". Ask again with one exact name; if two are the same, ask the person to rename one, since only they can sign in to their Bitwarden."#
     );
     let said = vault.shared_login("nothing").unwrap_err().to_string();
     assert!(said.contains(r#"No shared item matches "nothing". Shared with Ada@Example.com: "GitHub" (github.com)"#), "{said}");

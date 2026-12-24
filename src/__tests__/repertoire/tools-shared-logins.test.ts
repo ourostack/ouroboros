@@ -59,13 +59,13 @@ describe("shared_login", () => {
 
   it("names the candidates when several match", async () => {
     findSharedLogin.mockResolvedValue({ account: ACCOUNT, candidates: LOGINS })
-    expect(await tool.handler({ login: "github.com" })).toBe('2 shared items match "github.com": "GitHub (octo-person)", "notes only". Ask again with one exact name; if two are the same, ask the person to rename one. (code: shared-login-ambiguous)')
+    expect(await tool.handler({ login: "github.com" })).toBe('2 shared items match "github.com": "GitHub (octo-person)", "notes only". Ask again with one exact name; if two are the same, ask the person to rename one, since only they can sign in to their Bitwarden. (code: shared-login-ambiguous)')
   })
 
   it("lists what is shared when nothing matches", async () => {
     findSharedLogin.mockResolvedValue({ account: ACCOUNT, candidates: [] })
     listSharedLogins.mockResolvedValue({ account: ACCOUNT, organizations: ORGANIZATIONS, items: LOGINS })
-    expect(await tool.handler({ login: "npmjs.com" })).toBe(`No shared item matches "npmjs.com". Shared with ${ACCOUNT}: "GitHub" (github.com), "notes only". If the one you need isn't there, ask the person to share it. (code: shared-login-not-found)`)
+    expect(await tool.handler({ login: "npmjs.com" })).toBe(`No shared item matches "npmjs.com". Shared with ${ACCOUNT}: "GitHub" (github.com), "notes only". If the one you need isn't there, ask the person to share it: only they can sign in to their Bitwarden. (code: shared-login-not-found)`)
     listSharedLogins.mockResolvedValue({ account: ACCOUNT, organizations: ORGANIZATIONS, items: [] })
     expect(await tool.handler({ login: "npmjs.com" })).toMatch(/^No shared item matches "npmjs.com". Nothing is shared with .*\(code: shared-login-not-found\)$/)
   })

@@ -46,7 +46,7 @@
     "passportNumber": "X0000000",
     "licenseNumber": "L0000000"
   },
-  "home": "2 shared items match \"home\": \"Home (card)\", \"Home (identity)\". Ask again with one exact name; if two are the same, ask the person to rename one.",
-  "github.com": "2 shared items match \"github.com\": \"GitHub (octo)\", \"GitHub (work)\". Ask again with one exact name; if two are the same, ask the person to rename one.",
-  "a note": "No shared item matches \"a note\". Shared with Ada@Example.com: \"GitHub\" (github.com), \"GitHub\" (github.com), \"npm\" (registry.npmjs.com), \"Groceries\" (Visa 1111), \"Home\" (card), \"Home\" (identity). If the one you need isn't there, ask the person to share it."
+  "home": "2 shared items match \"home\": \"Home (card)\", \"Home (identity)\". Ask again with one exact name; if two are the same, ask the person to rename one, since only they can sign in to their Bitwarden.",
+  "github.com": "2 shared items match \"github.com\": \"GitHub (octo)\", \"GitHub (work)\". Ask again with one exact name; if two are the same, ask the person to rename one, since only they can sign in to their Bitwarden.",
+  "a note": "No shared item matches \"a note\". Shared with Ada@Example.com: \"GitHub\" (github.com), \"GitHub\" (github.com), \"npm\" (registry.npmjs.com), \"Groceries\" (Visa 1111), \"Home\" (card), \"Home\" (identity). If the one you need isn't there, ask the person to share it: only they can sign in to their Bitwarden."
 }
