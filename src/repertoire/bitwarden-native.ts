@@ -27,7 +27,7 @@ export interface NativeVaultItem {
   id: string
   name: string
   login?: { username?: string; password?: string; uris?: Array<{ uri: string }> }
-  /** A card's or identity's kind, and the fields it has. */
+  /** A card's or identity's kind, and the fields it has; set only on organization items. */
   details?: { kind: "card" | "identity"; fields: Record<string, string> }
   notes?: string | null
   revisionDate?: string
@@ -239,7 +239,7 @@ export function decryptSyncItems(sync: unknown, userKey: Buffer, options: { orga
               },
             }
           : {}),
-        ...decryptDetails(cipher, key),
+        ...(orgKeys ? decryptDetails(cipher, key) : {}),
         notes: decryptText(field(cipher, "notes"), key) ?? null,
         revisionDate: stringField(cipher, "revisionDate"),
         ...(orgKeys ? { organizationId } : {}),

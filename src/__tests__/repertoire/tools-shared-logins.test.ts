@@ -59,7 +59,7 @@ describe("shared_login", () => {
 
   it("names the candidates when several match", async () => {
     findSharedLogin.mockResolvedValue({ account: ACCOUNT, candidates: LOGINS })
-    expect(await tool.handler({ login: "github.com" })).toBe('2 shared items match "github.com": "GitHub (octo-person)", "notes only". Ask again with one exact name. (code: shared-login-ambiguous)')
+    expect(await tool.handler({ login: "github.com" })).toBe('2 shared items match "github.com": "GitHub (octo-person)", "notes only". Ask again with one exact name; if two are the same, ask the person to rename one. (code: shared-login-ambiguous)')
   })
 
   it("lists what is shared when nothing matches", async () => {

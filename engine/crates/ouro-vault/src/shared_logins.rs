@@ -230,7 +230,7 @@ fn find(items: &Items, asked: &str, account: &str) -> Result<String, VaultError>
     if !found.is_empty() {
         let names = found.iter().map(|(i, s)| json!(label(i, s)).to_string());
         return Err(VaultError::failed(format!(
-            "{} shared items match \"{asked}\": {}. Ask again with one exact name.",
+            "{} shared items match \"{asked}\": {}. Ask again with one exact name; if two are the same, ask the person to rename one.",
             found.len(),
             names.collect::<Vec<_>>().join(", ")
         )));

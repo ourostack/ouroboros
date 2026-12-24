@@ -33,7 +33,7 @@ export async function readSharedLogin(agentName: string, login: string, deps?: N
     const { account, login: found, candidates } = await findSharedLogin(agentName, query, deps)
     if (found) return { text: JSON.stringify(found, null, 2) }
     if (candidates.length > 1) {
-      return { text: `${candidates.length} shared items match "${query}": ${candidates.map((c) => JSON.stringify(sharedLabel(c))).join(", ")}. Ask again with one exact name.`, code: "shared-login-ambiguous" }
+      return { text: `${candidates.length} shared items match "${query}": ${candidates.map((c) => JSON.stringify(sharedLabel(c))).join(", ")}. Ask again with one exact name; if two are the same, ask the person to rename one.`, code: "shared-login-ambiguous" }
     }
     const { items } = await listSharedLogins(agentName, deps)
     if (items.length === 0) return { text: `No shared item matches "${query}". ${sharingHint(account)}`, code: "shared-login-not-found" }

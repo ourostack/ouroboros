@@ -608,7 +608,7 @@ fn read_items(sync: &Value, user_key: &Key, shared: bool) -> Result<Items, Vault
         let Some(key) = key.filter(|_| field(cipher, "deletedDate").is_null()) else {
             continue;
         };
-        match read_item(cipher, key) {
+        match read_item(cipher, key, shared) {
             Ok(item) => items.all.push(item),
             Err(e) if e.kind == VaultErrorKind::Unsupported => return Err(e),
             Err(_) => items.unreadable += 1,
@@ -646,7 +646,8 @@ fn item_key(cipher: &Value, above: &Key) -> Result<Key, VaultError> {
     }
 }
 
-fn read_item(cipher: &Value, above: &Key) -> Result<Item, VaultError> {
+/// Cards and identities are opened only when `shared`: an agent's own vault has no use for them.
+fn read_item(cipher: &Value, above: &Key, shared: bool) -> Result<Item, VaultError> {
     let key = item_key(cipher, above)?;
     let login = field(cipher, "login");
     let login = if login.is_object() {
@@ -665,7 +666,7 @@ fn read_item(cipher: &Value, above: &Key) -> Result<Item, VaultError> {
     let mut details = None;
     for (kind, names) in KINDS {
         let held = field(cipher, kind);
-        if held.is_object() {
+        if shared && held.is_object() {
             let mut fields = Vec::new();
             for name in names.split(' ') {
                 fields.extend(opened(held, name, &key)?.map(|value| (name, value)));
