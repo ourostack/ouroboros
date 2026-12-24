@@ -119,6 +119,17 @@ pub struct Earlier {
     pub count: usize,
 }
 
+/// Notes from the agent's other sessions that a chat has not read: it reads them when it next runs,
+/// which may be only once the person writes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Waiting {
+    pub chat: Named,
+    pub count: usize,
+    pub oldest_ms: u64,
+    /// The oldest one's id.
+    pub oldest: String,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct NowBoard {
     pub working: Vec<Working>,
@@ -130,6 +141,7 @@ pub struct NowBoard {
     /// The standing watches that name no card, so may cover any in `work`.
     pub unnamed: Vec<String>,
     pub due: Vec<Due>,
+    pub waiting: Vec<Waiting>,
     /// The people the board mentions, in their own time: `Sam: Sun 20 Dec 6:30am, morning, ...`.
     pub people: Vec<String>,
     pub earlier: Vec<Earlier>,
@@ -146,6 +158,7 @@ impl NowBoard {
             && self.rested.is_empty()
             && self.asked.is_empty()
             && self.due.is_empty()
+            && self.waiting.is_empty()
     }
 
     /// The board as turn-context lines, or `None` when there is nothing on it.
@@ -231,6 +244,21 @@ impl NowBoard {
         if self.due.iter().any(|d| d.unkept.is_some()) {
             out.push(UNKEPT_NEXT.into());
         }
+        out.extend(self.waiting.iter().map(|w| {
+            format!(
+                "- {} from your other sessions, the oldest {} old, not read yet in {}, whose next \
+                 turn reads them: peek_session {{\"session\": \"{}\", \"since\": \"{}\"}}",
+                if w.count == 1 {
+                    "1 note".into()
+                } else {
+                    format!("{} notes", w.count)
+                },
+                ago(w.oldest_ms),
+                self.named(&w.chat),
+                clean(&w.chat.id),
+                clean(&w.oldest),
+            )
+        }));
         for p in &self.people {
             out.push(format!("- {}", clean(p)));
         }

@@ -186,6 +186,30 @@ impl ArcStore {
         )
     }
 
+    /// Every steer, newest first.
+    pub fn steers(&self) -> Result<Vec<Moment>> {
+        self.read_transaction(|tx| {
+            let mut stmt = tx.conn().prepare(
+                "SELECT idempotency_key, json_extract(receipt, '$.session'),
+                        json_extract(receipt, '$.text'), coalesce(resolved_at_ms, attempted_at_ms) AS at
+                 FROM side_effect_journal WHERE action = 'steer' AND status = 'receipt'
+                 ORDER BY at DESC, idempotency_key DESC",
+            )?;
+            let steers = stmt.query_map([], |r| {
+                Ok(Moment {
+                    kind: MomentKind::Steered,
+                    key: r.get(0)?,
+                    message_id: None,
+                    session: r.get(1)?,
+                    sender: None,
+                    text: r.get(2)?,
+                    at_ms: u64::try_from(r.get::<_, i64>(3)?).unwrap_or(0),
+                })
+            })?;
+            Ok(steers.collect::<rusqlite::Result<_>>()?)
+        })
+    }
+
     /// Every session that has a moment or a history, the one with the newest moment first.
     pub fn sessions(&self) -> Result<Vec<String>> {
         self.spanned(

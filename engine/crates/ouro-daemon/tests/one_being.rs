@@ -1534,6 +1534,54 @@ fn a_steer_is_listed_as_pending_until_the_session_reads_it() {
 }
 
 #[test]
+fn the_board_shows_notes_a_persons_chat_has_not_read() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = bundle(dir.path());
+    let clock = Arc::new(ManualClock::new(T1430));
+    let d = Daemon::open(&root).unwrap().with_clock(clock.clone());
+    inbound(&d, "A1", OWNER_CHAT, OWNER, None, "yo");
+    let chat = format!("imessage:{OWNER_CHAT}");
+    d.run_turn(&TurnRequest::new("a2a:peer", "hello"), &SyntheticModel)
+        .unwrap();
+    let board = |session: &str, trust| {
+        let model = Recording(Mutex::new(Vec::new()));
+        let mut req = TurnRequest::new(session, "hi");
+        req.trust = trust;
+        clock.advance(MIN);
+        req.inbound_key = Some(format!("{session}{}", clock.now_ms()));
+        d.run_turn(&req, &model).unwrap();
+        turn_context(&model.0.lock().unwrap()[0])
+    };
+    let steer = |to: &str, words: &str| {
+        let input = json!({"session": to, "guidance": words});
+        call(&d, "scheduled:film", "steer_session", input)["id"].clone()
+    };
+    let first = steer(&chat, "the draft is out");
+    // An agent's chat owes no person news.
+    steer("a2a:peer", "hold on");
+    clock.advance(4 * 60 * MIN);
+    steer(&chat, "if he asks, it is 3 minutes long");
+
+    let seen = board("mcp:worker", Trust::Family);
+    let lines: Vec<&str> = seen
+        .lines()
+        .filter(|l| l.contains("not read yet"))
+        .collect();
+    let since = format!("\"since\": {first}}}");
+    assert_eq!(lines.len(), 1, "{seen}");
+    assert!(
+        lines[0].starts_with("- 2 notes from your other sessions, the oldest 4h"),
+        "{seen}"
+    );
+    assert!(lines[0].ends_with(&since), "{seen}");
+    // Its words can be private, so whoever is below Family doesn't see that it waits.
+    assert!(!board("mcp:guest", Trust::Friend).contains("not read yet"));
+    // Its own turn reads them, and then none waits.
+    assert!(!board(&chat, Trust::Family).contains("not read yet"));
+    assert!(!board("mcp:worker", Trust::Family).contains("not read yet"));
+}
+
+#[test]
 fn guidance_for_an_idle_session_is_there_when_its_next_turn_starts() {
     let dir = tempfile::tempdir().unwrap();
     let root = bundle(dir.path());

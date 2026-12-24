@@ -1,0 +1,1 @@
+The now board shows an agent the notes its other sessions left for a person's chat that the chat has not read: how many, how old the oldest is and how to read them. A chat reads its notes only when it next runs, so news for someone could sit there until they wrote first. The agent decides what to do with them; nothing is sent by itself.
