@@ -5670,14 +5670,16 @@ mod follow_up_tests {
     fn a_command_that_does_not_parse_still_names_the_agent_to_try_again_with() {
         let args =
             |given: &[&str]| -> Vec<String> { given.iter().map(|a| a.to_string()).collect() };
+        let root = std::path::absolute("/x/a.ouro").unwrap();
+        let root = crate::memory_cli::shell_word(&root.display().to_string());
         for given in [
             &["backup", "verify", "--bundle", "/x/a.ouro"][..],
             &["backup", "verify", "--bundle=/x/a.ouro"],
         ] {
             let said = super::run(&args(given), &mut std::io::empty()).stderr;
             assert!(
-                said.contains("`ouro-v2 backup list --bundle /x/a.ouro`")
-                    && said.contains("`ouro-v2 backup verify --bundle /x/a.ouro <path>`"),
+                said.contains(&format!("`ouro-v2 backup list --bundle {root}`"))
+                    && said.contains(&format!("`ouro-v2 backup verify --bundle {root} <path>`")),
                 "{said}"
             );
         }

@@ -3432,7 +3432,7 @@ should-not-run
         assert!(
             left.contains(&format!(
                 "note: 1 approval(s) in session `pay` still wait; `/cancel` in `ouro-v2 chat --bundle {} --session pay` declines them",
-                root.display()
+                crate::memory_cli::shell_word(&root.display().to_string())
             )),
             "leaving warns about the stranded turn: {left}"
         );

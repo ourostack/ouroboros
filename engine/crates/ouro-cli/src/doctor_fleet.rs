@@ -650,11 +650,13 @@ mod tests {
             let line = lines.remove(0);
             (line.says, line.fix.unwrap())
         };
+        let here = std::path::absolute("/nowhere/AgentBundles/o.ouro").unwrap();
+        let here = crate::memory_cli::shell_word(&here.display().to_string());
         assert_eq!(
             fix(&member("o", None), "run `ouro-v2 restart`"),
             (
-                "`ouro-v2 status --bundle /nowhere/AgentBundles/o.ouro` shows it".into(),
-                "run `ouro-v2 restart --bundle /nowhere/AgentBundles/o.ouro`".into()
+                format!("`ouro-v2 status --bundle {here}` shows it"),
+                format!("run `ouro-v2 restart --bundle {here}`")
             )
         );
         let far = member("o", Some("mini"));

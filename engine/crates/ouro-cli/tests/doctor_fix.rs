@@ -228,6 +228,16 @@ fn snapshot(root: &Path) -> BTreeMap<String, Node> {
     out
 }
 
+/// A bundle's path as a suggested command shows it: Windows paths need quotes.
+fn shown(bundle: &Path) -> String {
+    let path = bundle.display();
+    if cfg!(windows) {
+        format!("'{path}'")
+    } else {
+        path.to_string()
+    }
+}
+
 #[test]
 fn doctor_reports_what_fix_repairs_and_dry_run_plans_it_without_touching_disk() {
     let dir = tempfile::tempdir().unwrap();
@@ -322,7 +332,7 @@ fn doctor_reports_what_fix_repairs_and_dry_run_plans_it_without_touching_disk() 
         report["next"][0]["command"],
         format!(
             "ouro-v2 doctor --bundle {} --fix --dry-run --json",
-            root.display()
+            shown(&root)
         ),
         "{report}"
     );
@@ -812,10 +822,10 @@ fn dry_run_alone_is_a_usage_error_that_names_the_command_to_run() {
     let v: Value = serde_json::from_str(out.stdout.trim()).unwrap();
     assert_eq!(v["error"]["code"], "usage");
     assert!(
-        v["error"]["fix"].as_str().unwrap().contains(&format!(
-            "doctor --bundle {} --fix --dry-run",
-            root.display()
-        )),
+        v["error"]["fix"]
+            .as_str()
+            .unwrap()
+            .contains(&format!("doctor --bundle {} --fix --dry-run", shown(&root))),
         "{v}"
     );
     assert_eq!(snapshot(&root), before);
@@ -881,7 +891,8 @@ fn text_output_names_each_repair_and_what_is_left() {
     );
     assert!(
         plain.stdout.contains(&format!(
-            "{repairs} safe repairs ready: `ouro-v2 doctor --bundle {b} --fix --dry-run` lists them"
+            "{repairs} safe repairs ready: `ouro-v2 doctor --bundle {} --fix --dry-run` lists them",
+            shown(&root)
         )),
         "{}",
         plain.stdout
