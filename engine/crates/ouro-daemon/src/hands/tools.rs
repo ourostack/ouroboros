@@ -2001,23 +2001,28 @@ impl SearchKeyProvider for DaemonSearchKeyProvider {
     }
 }
 
+/// The names a Copilot credential is stored under, the first one found being used.
+const COPILOT_CREDENTIALS: [&str; 2] = ["github-copilot", "copilot"];
+
 /// Runs `web_search` through GitHub Copilot's hosted search with the agent's own
-/// `github-copilot` credential, the same one its lanes resolve. Built on first use and kept, so
-/// a token exchange is cached like a lane's.
+/// `github-copilot` credential, the same one its lanes resolve. Built on first use and kept until
+/// a new credential is stored, so a token exchange is cached like a lane's.
 struct DaemonCopilotSearch {
     credentials: Arc<CredentialManager>,
     clock: Arc<dyn Clock>,
-    provider: Mutex<Option<Arc<CopilotProvider>>>,
+    /// With [`CredentialManager::times_forgotten`] as it was before the credential was read.
+    provider: Mutex<Option<([u64; 2], Arc<CopilotProvider>)>>,
 }
 
 impl DaemonCopilotSearch {
     fn provider(&self) -> std::result::Result<Arc<CopilotProvider>, String> {
         let mut built = self.provider.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some(provider) = built.as_ref() {
+        let forgotten = COPILOT_CREDENTIALS.map(|name| self.credentials.times_forgotten(name));
+        if let Some((_, provider)) = built.as_ref().filter(|(at, _)| *at == forgotten) {
             return Ok(Arc::clone(provider));
         }
         let lookup = CredentialLookup::default();
-        let resolved = ["github-copilot", "copilot"]
+        let resolved = COPILOT_CREDENTIALS
             .iter()
             .find_map(|name| self.credentials.resolve(name, &lookup).ok())
             .ok_or_else(|| "no github-copilot credential".to_string())?;
@@ -2032,7 +2037,7 @@ impl DaemonCopilotSearch {
             transport,
             Arc::clone(&self.clock),
         ));
-        *built = Some(Arc::clone(&provider));
+        *built = Some((forgotten, Arc::clone(&provider)));
         Ok(provider)
     }
 }
@@ -2528,15 +2533,13 @@ mod web_search_wiring_tests {
                 "{\"token\": \"gho_test_copilot_token\", \"base_url\": \"https://api.enterprise.githubcopilot.com\"}",
             )
             .unwrap();
-        // A fresh manager, as after `ouro-v2 auth` and a daemon restart.
-        let search = DaemonCopilotSearch {
-            credentials: creds(Arc::clone(&keychain), &redactor),
-            clock: Arc::new(SystemClock),
-            provider: Mutex::new(None),
-        };
+        // `ouro-v2 auth` stored it and told the daemon.
+        search.credentials.forget("github-copilot");
         let first = search.provider().unwrap();
         let second = search.provider().unwrap();
         assert!(Arc::ptr_eq(&first, &second));
+        search.credentials.forget("github-copilot");
+        assert!(!Arc::ptr_eq(&first, &search.provider().unwrap()));
         assert!(
             !redactor
                 .redact("gho_test_copilot_token")

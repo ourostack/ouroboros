@@ -657,7 +657,7 @@ fn credential_chain_resolves_all_tiers_and_redacts_secrets() {
     // 3. Store into vault and reload after cache clear.
     let stored_in = creds.store("openai", "custom-vault-secret-999").unwrap();
     assert_eq!(stored_in, CredentialSource::Vault);
-    assert!(creds.clear_cache() >= 1);
+    creds.forget("openai");
     let from_vault = creds
         .resolve("openai", &CredentialLookup::default())
         .unwrap();
@@ -677,7 +677,7 @@ fn credential_chain_resolves_all_tiers_and_redacts_secrets() {
             .unwrap(),
         CredentialSource::Keychain
     );
-    kc_only.clear_cache();
+    kc_only.forget("github-copilot");
     let from_kc = kc_only
         .resolve("github-copilot", &CredentialLookup::default())
         .unwrap();

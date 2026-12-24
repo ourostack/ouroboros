@@ -709,7 +709,9 @@ pub struct Daemon {
     live_lanes: Mutex<Arc<providers::LiveLanes>>,
     /// How the daemon's own lane looked up its credential (`--allow-env`), so a lane built later
     /// looks its credential up the same way. It never keeps an inline secret.
-    lane_lookup: Mutex<CredentialLookup>,
+    lane_lookup: Mutex<Option<CredentialLookup>>,
+    /// The lanes that started on an executor this daemon was handed.
+    handed_lanes: std::sync::OnceLock<Vec<LaneName>>,
     /// Shared runner slot populated once `SharedState` initializes (uses `Weak` to avoid cycles).
     habit_runner_slot: HabitRunnerSlot,
     /// Whether this process is the agent's daemon. A command that runs one turn itself isn't.
@@ -1883,7 +1885,8 @@ impl Daemon {
             session_locks: Arc::new(Mutex::new(HashMap::new())),
             steering: Arc::new(Steering::new(sense_host, sink)),
             lanes,
-            lane_lookup: Mutex::new(CredentialLookup::default()),
+            lane_lookup: Mutex::new(None),
+            handed_lanes: std::sync::OnceLock::new(),
             habit_runner_slot: HabitRunnerSlot::new(),
             serves: AtomicBool::new(false),
             stopping: CancelToken::new(),
@@ -1931,12 +1934,16 @@ impl Daemon {
         } else if lanes_share_executor(agent) {
             Some(Arc::clone(&executor))
         } else {
-            let lookup = self
-                .lane_lookup
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
+            let lookup = self.stored_lookup().unwrap_or_default();
             Some(self.make_deferred_executor(other, &lookup))
         };
+        self.handed_lanes.get_or_init(|| {
+            if lanes_share_executor(agent) {
+                vec![lane, other]
+            } else {
+                vec![lane]
+            }
+        });
         match (lane, other_executor) {
             (LaneName::Outward, Some(inner)) => {
                 LaneExecutorRegistry::new(executor).with_inner(inner)
@@ -2497,7 +2504,8 @@ impl Daemon {
         *self
             .lane_lookup
             .lock()
-            .unwrap_or_else(PoisonError::into_inner) = providers::lookup_without_inline(lookup);
+            .unwrap_or_else(PoisonError::into_inner) =
+            Some(providers::lookup_without_inline(lookup));
         let transport: Arc<dyn HttpTransport> =
             Arc::new(UreqTransport::new(&TransportConfig::default()));
         build_lane_executor(
@@ -2522,8 +2530,18 @@ impl Daemon {
         *self
             .lane_lookup
             .lock()
-            .unwrap_or_else(PoisonError::into_inner) = providers::lookup_without_inline(lookup);
+            .unwrap_or_else(PoisonError::into_inner) =
+            Some(providers::lookup_without_inline(lookup));
         self.make_deferred_executor(lane, lookup)
+    }
+
+    /// How this daemon's lanes look up stored credentials; `None` when none of them does, as with
+    /// `--synthetic`.
+    fn stored_lookup(&self) -> Option<CredentialLookup> {
+        self.lane_lookup
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
     }
 
     fn make_deferred_executor(
@@ -4674,15 +4692,70 @@ impl Daemon {
         configured: &ouro_mind::AgentConfig,
         now: u64,
     ) {
-        let lookup = providers::lookup_without_inline(
-            &self
-                .lane_lookup
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner),
-        );
-        let next = Arc::new(live.edited(configured, |lane| {
+        let lookup = self.stored_lookup().unwrap_or_default();
+        self.install_lanes(live.edited(configured, |lane| {
             self.deferred_executor_for(lane, configured, &lookup)
         }));
+        let named = |lane: LaneName| {
+            let l = configured.lane(lane);
+            format!(
+                "{}/{}",
+                l.provider.as_deref().unwrap_or("-"),
+                l.model.as_deref().unwrap_or("-")
+            )
+        };
+        self.sink.emit(
+            TelemetryEvent::new("daemon", "lanes_reloaded", Level::Info, now)
+                .attr("outward", named(LaneName::Outward))
+                .attr("inner", named(LaneName::Inner)),
+        );
+    }
+
+    /// Makes the next turns read `provider`'s stored credential again, because it was replaced or
+    /// removed, and names the lanes that use it. A turn running now finishes on the one it started
+    /// with. A lane given its credential at `up` gives that one up for the stored one.
+    pub fn reload_credential(&self, provider: &str) -> Vec<&'static str> {
+        // `refresh_bundle` holds this while it replaces the lanes.
+        let _watcher = self.watcher.lock().unwrap_or_else(PoisonError::into_inner);
+        self.credentials.forget(provider);
+        let live = self.live_lanes();
+        let lookup = self.stored_lookup();
+        // A lane still on a model that reads no stored credential, as with `--synthetic`, keeps it.
+        let reads_stored = |lane: LaneName| {
+            lookup.is_some()
+                || live.executor(lane).is_some()
+                || self
+                    .handed_lanes
+                    .get()
+                    .is_some_and(|handed| !handed.contains(&lane))
+        };
+        self.install_lanes(live.rebuilt_for(provider, |lane| {
+            reads_stored(lane).then(|| {
+                let lookup = lookup.clone().unwrap_or_default();
+                self.deferred_executor_for(lane, &live.agent, &lookup)
+            })
+        }));
+        let lanes: Vec<&str> = [LaneName::Outward, LaneName::Inner]
+            .into_iter()
+            .filter(|lane| live.uses(*lane, provider) && reads_stored(*lane))
+            .map(LaneName::as_str)
+            .collect();
+        self.sink.emit(
+            TelemetryEvent::new(
+                "daemon",
+                "credential_reloaded",
+                Level::Info,
+                self.clock.now_ms(),
+            )
+            .attr("provider", provider)
+            .attr("lanes", lanes.join(",")),
+        );
+        lanes
+    }
+
+    /// Makes `next` the lanes of the turns that start from now on.
+    fn install_lanes(&self, next: providers::LiveLanes) {
+        let next = Arc::new(next);
         *self
             .live_lanes
             .lock()
@@ -4697,7 +4770,7 @@ impl Daemon {
                 .executor(LaneName::Outward)
                 .unwrap_or_else(|| lanes.executor(LaneName::Outward));
             let mut updated = LaneExecutorRegistry::new(Arc::clone(&outward));
-            if configured.inner.is_complete() {
+            if next.agent.lane(LaneName::Inner).is_complete() {
                 updated = updated.with_inner(
                     next.executor(LaneName::Inner)
                         .unwrap_or_else(|| lanes.executor(LaneName::Inner)),
@@ -4705,19 +4778,6 @@ impl Daemon {
             }
             *lanes = updated;
         }
-        let named = |lane: LaneName| {
-            let l = configured.lane(lane);
-            format!(
-                "{}/{}",
-                l.provider.as_deref().unwrap_or("-"),
-                l.model.as_deref().unwrap_or("-")
-            )
-        };
-        self.sink.emit(
-            TelemetryEvent::new("daemon", "lanes_reloaded", Level::Info, now)
-                .attr("outward", named(LaneName::Outward))
-                .attr("inner", named(LaneName::Inner)),
-        );
     }
 
     /// The lanes a turn starts on now.
