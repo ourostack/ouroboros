@@ -422,7 +422,7 @@ const COMMANDS: &[Command] = &[
             ),
             Flag::str_opt(
                 "tell",
-                "Send this agent (a v2 agent on this machine) each line of its own doctor that is red, or with --all of the whole fleet's: when it turns red, again after 6 hours unless a person decides on it, and when it clears; what was told is kept in its bundle's state/doctor-said.json",
+                "Tell this local v2 agent when its own lines turn red or clear, or the fleet's with --all. Reminders after 6 hours skip fixes that need a person or have an open owner in fleet.json. Its bundle keeps state/doctor-said.json",
             ),
             Flag::bool_opt(
                 "fix",
@@ -1776,13 +1776,12 @@ fn doctor_for_fleet(p: &Parsed) -> Option<std::result::Result<ExecResult, Usage>
         }
     } else if let Some(agent) = flag(p, "tell") {
         // Its own doctor, where it lives here.
-        vec![doctor_fleet::Member {
-            agent: agent.to_string(),
-            ssh: None,
-            bundle: flag(p, "bundle").map(str::to_string),
-            binary: None,
-            v1: false,
-        }]
+        vec![doctor_fleet::Member::for_self(
+            agent,
+            flag(p, "bundle"),
+            home.as_deref(),
+            fleet.as_deref().unwrap_or_default(),
+        )]
     } else {
         let name = flag(p, "agent")?;
         let member = fleet

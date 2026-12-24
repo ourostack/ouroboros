@@ -1,6 +1,6 @@
 //! `ouro-v2 doctor --tell <agent>`: tells one agent what is red. Each red line is sent when it
-//! first turns red, and again if it is still red after [`peers::SAY_AGAIN`]; when it is green
-//! again the agent hears that it cleared.
+//! first turns red. Reminders after [`peers::SAY_AGAIN`] skip lines needing a person or owned by
+//! open work. When a line is green again the agent hears that it cleared.
 //!
 //! Each agent's daemon runs this for its own doctor ([`peers::watch_own`]). With `--all`, run on a
 //! schedule, it tells the agent about the whole fleet. Both keep what was told in one file, the
@@ -13,7 +13,7 @@
 //! in one line, and the next run sends the ones still red. A restart is one since that file was
 //! last written, which every run that told what it had does.
 
-use crate::doctor_fleet::{INFRA, Member};
+use crate::doctor_fleet::{INFRA, Member, Owner};
 use crate::doctor_report::{Line, PEER_DARK};
 use ouro_daemon::senses::peers;
 use serde_json::{Value, json};
@@ -68,13 +68,17 @@ fn unread(key: &str, results: &[(Member, Vec<Line>)]) -> bool {
     })
 }
 
+fn actionable(line: &Line) -> bool {
+    !peers::needs_person(line.actor.as_deref()) && !line.owner.as_ref().is_some_and(Owner::open)
+}
+
 /// What is new since `told`: each red line not yet told (with its key), and each told key whose
 /// line is no longer red. A line that wasn't read this time has not cleared.
 pub(crate) fn news<'a>(
     results: &'a [(Member, Vec<Line>)],
     told: &BTreeMap<String, String>,
 ) -> (Vec<(String, &'a Member, &'a Line)>, Vec<String>) {
-    let red: Vec<(String, &Member, &Line)> = results
+    let red: Vec<_> = results
         .iter()
         .flat_map(|(m, lines)| {
             lines
@@ -86,10 +90,17 @@ pub(crate) fn news<'a>(
                 .map(move |l| (key(&m.agent, l), m, l))
         })
         .collect();
-    // One problem can have a line per lane; it is told once.
+    // Two machines or lanes can share a key. Tell it once, with the fix the agent can make.
     let mut fresh: Vec<(String, &Member, &Line)> = Vec::new();
     for line in &red {
-        if !told.contains_key(&line.0) && !fresh.iter().any(|(k, _, _)| *k == line.0) {
+        if told.contains_key(&line.0) {
+            continue;
+        }
+        if let Some(previous) = fresh.iter_mut().find(|(k, _, _)| *k == line.0) {
+            if !actionable(previous.2) && actionable(line.2) {
+                *previous = line.clone();
+            }
+        } else {
             fresh.push(line.clone());
         }
     }
@@ -109,9 +120,8 @@ fn to_say<'a>(
 ) -> Vec<(String, &'a Member, &'a Line)> {
     let (mut red, _) = news(results, &BTreeMap::new());
     red.retain(|(k, _, l)| {
-        // One a person decides on may stay so for good, and the agent knows.
-        let again = |at| l.actor.as_deref() != Some("human-choice") && peers::say_again(at, now);
-        at.get(k).is_none_or(|&at| again(at))
+        at.get(k)
+            .is_none_or(|&at| actionable(l) && peers::say_again(at, now))
     });
     red
 }
@@ -137,8 +147,8 @@ pub(crate) fn message(
     }
     if !fresh.is_empty() {
         out.push(format!(
-            "Doctor: {} red line(s) for you. One still red in {} hours is sent again; you'll hear \
-             when it clears.",
+            "Doctor: {} red line(s) for you. Reminders after {} hours skip fixes that need a \
+             person or have an open owner. You'll hear when a line clears.",
             fresh.len(),
             peers::SAY_AGAIN.as_secs() / 3600
         ));
@@ -153,7 +163,18 @@ pub(crate) fn message(
                 (Some(f), None) => format!(" Fix: {f}"),
                 _ => String::new(),
             };
-            out.push(format!("- {} {}: {still}{}.{fix}", m.agent, l.area, l.says));
+            let dot = if fix.is_empty() && l.owner.is_some() {
+                ""
+            } else {
+                "."
+            };
+            out.push(format!(
+                "- {} {}: {still}{}{dot}{fix}{}",
+                m.agent,
+                l.area,
+                l.says,
+                l.owner_note()
+            ));
         }
     }
     if !cleared.is_empty() {
@@ -331,7 +352,7 @@ pub(crate) fn ms(at: SystemTime) -> u64 {
         .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
 }
 
-fn now_ms() -> u64 {
+pub(crate) fn now_ms() -> u64 {
     ms(SystemTime::now())
 }
 
@@ -394,6 +415,7 @@ mod tests {
             bundle: None,
             binary: None,
             v1: false,
+            owners: Value::Null,
         }
     }
 
@@ -427,7 +449,7 @@ mod tests {
         assert!(cleared.is_empty());
         assert_eq!(
             message(&fresh, &cleared, &told, None, "`ouro-v2 doctor --all`"),
-            "Doctor: 1 red line(s) for you. One still red in 6 hours is sent again; you'll hear when it clears.\n\
+            "Doctor: 1 red line(s) for you. Reminders after 6 hours skip fixes that need a person or have an open owner. You'll hear when a line clears.\n\
              - slugger imessage: latest message 12 min ago, no reply. Fix (agent-runnable): answer the person\n\
              The whole picture: `ouro-v2 doctor --all`."
         );
@@ -778,7 +800,7 @@ mod tests {
     }
 
     #[test]
-    fn a_line_still_red_hours_later_is_said_again_unless_a_person_decides_on_it() {
+    fn a_line_still_red_hours_later_is_said_again_unless_it_needs_a_person() {
         let runs = Runs {
             home: tempfile::tempdir().unwrap(),
             sent: Default::default(),
@@ -786,15 +808,19 @@ mod tests {
         };
         let mut choice = line("copies", false, "one copy");
         choice.actor = Some("human-choice".into());
+        let mut required = line("custody", false, "login unverified");
+        required.actor = Some("human-required".into());
         let red = vec![(
             member("slugger"),
             vec![
                 line("lanes", true, "ok"),
                 line("mail", false, "mail is off"),
                 choice,
+                required,
             ],
         )];
-        assert_eq!(runs.run(None, &red, &red)["new_red"], 2);
+        assert_eq!(runs.run(None, &red, &red)["new_red"], 3);
+        assert!(runs.sent.borrow()[0].contains("login unverified"));
         assert_eq!(runs.run(None, &red, &red)["new_red"], 0);
         // Only the time it was told is older now.
         let path = said(runs.home.path());
@@ -808,25 +834,125 @@ mod tests {
         assert_eq!(runs.run(None, &red, &red)["new_red"], 0);
         {
             let sent = runs.sent.borrow();
+            assert!(!sent[1].contains("login unverified"), "{}", sent[1]);
             assert!(
                 sent[1].contains("- slugger mail: still red, mail is off"),
                 "{}",
                 sent[1]
             );
         }
+        let green = vec![(member("slugger"), vec![line("lanes", true, "ok")])];
+        assert_eq!(runs.run(None, &green, &green)["cleared"], 3);
+        assert_eq!(runs.run(None, &red, &red)["new_red"], 3);
         // What an older version kept has no time: it was told by the file's last write,
         // and that file was elsewhere.
         let old = json!({"slugger mail: mail is off": "slugger mail: mail is off",
-                         "slugger copies: one copy": "slugger copies: one copy"});
+                         "slugger copies: one copy": "slugger copies: one copy",
+                         "slugger custody: login unverified": "slugger custody: login unverified"});
         std::fs::remove_file(&path).unwrap();
         std::fs::create_dir_all(runs.home.path().join(".ouro-cli")).unwrap();
         std::fs::write(told_before(runs.home.path()), old.to_string()).unwrap();
         assert_eq!(runs.run(None, &red, &red)["new_red"], 0);
         // Nor whether only a run that probes could see it, so only one of those clears it.
-        let green = vec![(member("slugger"), vec![line("lanes", true, "ok")])];
         assert_eq!(runs.run(None, &green, &green)["cleared"], 0);
         runs.probe.set(true);
-        assert_eq!(runs.run(None, &green, &green)["cleared"], 2);
+        assert_eq!(runs.run(None, &green, &green)["cleared"], 3);
+    }
+
+    #[test]
+    fn an_open_owner_stops_only_reminders_and_closure_resumes_them_without_a_false_clear() {
+        let runs = Runs {
+            home: tempfile::tempdir().unwrap(),
+            sent: Default::default(),
+            probe: Default::default(),
+        };
+        let red = |status: &str| {
+            let mut required = line("custody", false, "login unverified");
+            required.actor = Some("human-required".into());
+            let mut lines = vec![
+                line("lanes", true, "ok"),
+                line("mail", false, "no answer for 2 h"),
+                line("mail", false, "not connected"),
+                required,
+            ];
+            let owners = json!([{"area":"mail","problem":"no answer for 12 min",
+                "ref":"ops/mail","status":status,"until":"2099-01-01T00:00:00Z"}]);
+            crate::doctor_fleet::mark_owners(&mut lines, &owners, now_ms());
+            vec![(member("slugger"), lines)]
+        };
+        let open = red("open");
+        let closed = red("closed");
+        let failed = tell(
+            "slugger",
+            &[member("slugger")],
+            &mut open.clone(),
+            runs.home.path(),
+            Run::default(),
+            &|_| open.clone(),
+            &|_| Err("offline".into()),
+        );
+        assert_eq!(failed["error"], "offline");
+        assert!(!said(runs.home.path()).exists());
+        assert_eq!(runs.run(None, &open, &open)["new_red"], 3);
+        assert!(runs.sent.borrow()[0].contains("Owner: ops/mail (fleet: open until"));
+        assert_eq!(runs.run(None, &closed, &closed)["sent"], false);
+        let path = said(runs.home.path());
+        let read = || serde_json::from_slice::<Value>(&std::fs::read(&path).unwrap()).unwrap();
+        let mut kept = read();
+        for record in kept.as_object_mut().unwrap().values_mut() {
+            record["at_ms"] = json!(1);
+        }
+        std::fs::write(&path, kept.to_string()).unwrap();
+        assert_eq!(runs.run(None, &open, &open)["new_red"], 1);
+        let after = read();
+        assert_eq!(after.as_object().unwrap().len(), 3);
+        assert_eq!(after["slugger mail: no answer for"]["at_ms"], 1);
+        assert_eq!(after["slugger custody: login unverified"]["at_ms"], 1);
+        assert!(runs.sent.borrow()[1].contains("still red, not connected"));
+        let resumed = runs.run(None, &closed, &closed);
+        assert_eq!(resumed["new_red"], 1);
+        assert_eq!(resumed["cleared"], 0);
+        assert!(runs.sent.borrow()[2].contains("still red, no answer for 2 h"));
+        let green = vec![(member("slugger"), vec![line("lanes", true, "ok")])];
+        assert_eq!(runs.run(None, &green, &green)["cleared"], 3);
+        assert_eq!(runs.run(None, &open, &open)["new_red"], 3);
+    }
+
+    #[test]
+    fn a_quiet_twin_cannot_hide_an_actionable_first_notice_or_reminder_in_either_order() {
+        let mut human = line("mail", false, "no answer for 2 h");
+        human.actor = Some("human-required".into());
+        let mut owned = line("mail", false, "no answer for 2 h");
+        crate::doctor_fleet::mark_owners(
+            std::slice::from_mut(&mut owned),
+            &json!([{"area":"mail","problem":"no answer for 12 min","ref":"ops/mail",
+                "status":"open","until":"2099-01-01T00:00:00Z"}]),
+            now_ms(),
+        );
+        assert!(owned.owner.as_ref().is_some_and(Owner::open));
+        let remote = Member {
+            ssh: Some("box".into()),
+            ..member("one")
+        };
+        let at = BTreeMap::from([("one mail: no answer for".into(), 0)]);
+        let due = peers::SAY_AGAIN.as_millis() as u64;
+        for quiet in [human, owned] {
+            let mut red = vec![
+                (member("one"), vec![quiet]),
+                (
+                    remote.clone(),
+                    vec![line("mail", false, "no answer for 10 min")],
+                ),
+            ];
+            for _ in 0..2 {
+                assert!(to_say(&red, &at, due - 1).is_empty());
+                for notices in [to_say(&red, &BTreeMap::new(), 0), to_say(&red, &at, due)] {
+                    assert_eq!(notices.len(), 1);
+                    assert_eq!(notices[0].1.ssh.as_deref(), Some("box"));
+                }
+                red.reverse();
+            }
+        }
     }
 
     #[test]

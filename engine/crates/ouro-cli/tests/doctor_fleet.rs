@@ -66,7 +66,7 @@ fn all_checks_each_agent_where_it_lives() {
         "{text}"
     );
     assert!(
-        lines.contains(&"  old   senses  red    old runs v1 on box, so its senses aren't checked. Fix (agent-runnable): move old to the v2 engine"),
+        lines.contains(&"  old   senses  red    old runs v1 on box, so its senses aren't checked. Fix (agent-runnable): check the migration plan before moving old to v2"),
         "{text}"
     );
 
@@ -95,6 +95,39 @@ fn all_checks_each_agent_where_it_lives() {
         "{text}"
     );
     assert!(root.join("state/media").is_dir(), "the local fix ran");
+}
+
+#[test]
+fn a_fleet_owner_is_visible_without_hiding_the_finding_or_changing_its_fix() {
+    let home = tempfile::tempdir().unwrap();
+    let h = home.path();
+    write(
+        &h.join(".ouro-cli/fleet.json"),
+        &json!({"agents":[{"agent":"old","ssh":"box","engine":"v1","doctor_owners":[{
+            "area":"senses","problem":"old runs v1 on box, so its senses aren't checked",
+            "ref":"ops/move-old","status":"open","until":"2099-01-01T00:00:00Z"
+        }]}]})
+        .to_string(),
+    );
+    let (code, text) = doctor(h, &["--all"]);
+    assert_eq!(code, 3, "{text}");
+    assert!(text.contains("senses  red"), "{text}");
+    assert!(
+        text.contains("Fix (agent-runnable): check the migration plan"),
+        "{text}"
+    );
+    assert!(
+        text.contains("Owner: ops/move-old (fleet: open until 2099-01-01"),
+        "{text}"
+    );
+    let (code, text) = doctor(h, &["--all", "--json"]);
+    assert_eq!(code, 3, "{text}");
+    let out: Value = serde_json::from_str(&text).unwrap();
+    let line = &out["data"]["agents"][0]["lines"][0];
+    assert_eq!(line["ok"], false);
+    assert_eq!(line["owner"]["ref"], "ops/move-old");
+    assert_eq!(line["owner"]["status"], "open");
+    assert_eq!(line["actor"], "agent-runnable");
 }
 
 /// The scheduled run: `--tell` names who hears the red lines, and with no daemon to hear them

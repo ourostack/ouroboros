@@ -13,7 +13,7 @@
 //! A peer can also answer and still be half alive: a sense down, a lane without its credential. So
 //! each peer's own doctor is read too, on its machine over ssh, by the agent and machine its card
 //! names ([`READ_EVERY`]). A line that turned red wakes the agent, with its fix, and what is still
-//! red after [`SAY_AGAIN`] is said again. A machine this one can't ssh into is only not read,
+//! red after [`SAY_AGAIN`] is said again unless it needs a person. A machine this one can't ssh into is only not read,
 //! which doctor's `peers` line says.
 //!
 //! The agent's own doctor on this machine is run too, peers or none ([`watch_own`]).
@@ -125,6 +125,11 @@ pub fn concerns_a_peer(area: &str, actor: Option<&str>) -> bool {
     area != "work" && actor != Some("human-choice")
 }
 
+/// A person may have to act or decide. Neither calls for another agent turn.
+pub fn needs_person(actor: Option<&str>) -> bool {
+    matches!(actor, Some("human-required" | "human-choice"))
+}
+
 /// Keeps that this machine's fleet doctor just told the agent in `root` about `peers`, so the
 /// watch doesn't read them again.
 pub fn told(root: &Path, peers: &[&str], now_ms: u64) -> std::io::Result<()> {
@@ -180,7 +185,7 @@ pub fn say_again(at: u64, now_ms: u64) -> bool {
 }
 
 /// The lines in `lines` that turned red since `seen`, which then holds those red now. Once
-/// [`SAY_AGAIN`] has passed, all that are red.
+/// [`SAY_AGAIN`] has passed, those that don't need a person.
 pub fn turned_red(seen: &mut Doctor, lines: &[Value], now_ms: u64) -> Vec<String> {
     let again = seen.said_ms.is_some_and(|at| say_again(at, now_ms));
     if again || seen.red.is_empty() || seen.said_ms.is_none() {
@@ -188,6 +193,7 @@ pub fn turned_red(seen: &mut Doctor, lines: &[Value], now_ms: u64) -> Vec<String
     }
     let mut fresh = Vec::new();
     let mut red = BTreeSet::new();
+    let mut sent: BTreeMap<String, (usize, bool)> = BTreeMap::new();
     for line in lines.iter().filter(|l| l["ok"] == false) {
         let text = |key: &str| line[key].as_str();
         let (area, says) = (
@@ -199,13 +205,25 @@ pub fn turned_red(seen: &mut Doctor, lines: &[Value], now_ms: u64) -> Vec<String
         }
         let key = problem(area, text("problem"), says);
         let was = seen.red.contains(&key);
-        if (again || !was) && !red.contains(&key) {
+        let human = needs_person(text("actor"));
+        if !was || (again && !human) {
             let fix = text("fix").map_or_else(String::new, |fix| {
                 let actor = text("actor").map_or_else(String::new, |a| format!(" ({a})"));
                 format!(" Fix{actor}: {fix}")
             });
             let still = if was { "still red, " } else { "" };
-            fresh.push(format!("- {area}: {still}{says}.{fix}"));
+            let notice = format!("- {area}: {still}{says}.{fix}");
+            match sent.get_mut(&key) {
+                None => {
+                    sent.insert(key.clone(), (fresh.len(), human));
+                    fresh.push(notice);
+                }
+                Some((slot, was_human)) if *was_human && !human => {
+                    fresh[*slot] = notice;
+                    *was_human = false;
+                }
+                _ => {}
+            }
         }
         red.insert(key);
     }
@@ -452,8 +470,8 @@ pub fn check(
 fn red_prompt(name: &str, host: &str, agent: &str, fresh: &[String]) -> String {
     format!(
         "{name}'s own doctor on {host} has {} line(s) that turned red:\n{}\n{name} may not have \
-         noticed. Ask it whether it is on this, and fix what it can't. What is still red in {} \
-         hours is sent again. Now: \
+         noticed. Ask it whether it is on this, and help where you can. Reminders after {} \
+         hours skip fixes that need a person. Now: \
          `ssh {host} '~/.local/bin/ouro-v2 doctor --bundle ~/AgentBundles/{agent}.ouro'`.",
         fresh.len(),
         fresh.join("\n"),
@@ -629,6 +647,55 @@ pub fn report(
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn peer_reminders_keep_the_first_notice_but_skip_fixes_that_need_a_person()
+    -> serde_json::Result<()> {
+        let required = json!({"area":"custody","ok":false,"actor":"human-required",
+            "says":"login unverified","problem":"login"});
+        let other = json!({"area":"mail","ok":false,"actor":"agent-runnable","says":"mail is off",
+            "owner":{"status":"open"}});
+        let lines = [required.clone(), other];
+        let mut seen = Doctor::default();
+        let first = turned_red(&mut seen, &lines, 0);
+        assert_eq!(first.len(), 2);
+        assert!(first[0].contains("login unverified"));
+        let prompt = red_prompt("Peer", "box", "peer", &first);
+        assert!(prompt.contains("need a person"), "{prompt}");
+
+        let mut saved = serde_json::to_value(&seen)?;
+        let mut seen: Doctor = serde_json::from_value(saved.clone())?;
+        saved["said_ms"] = Value::Null;
+        let mut legacy: Doctor = serde_json::from_value(saved)?;
+        assert!(turned_red(&mut legacy, &lines, 1).is_empty());
+        let due = SAY_AGAIN.as_millis() as u64;
+        assert!(turned_red(&mut seen, &lines, due - 1).is_empty());
+        let again = turned_red(&mut seen, &lines, due);
+        assert_eq!(again, ["- mail: still red, mail is off."]);
+        assert!(turned_red(&mut seen, &lines, due + 1).is_empty());
+        let twin = json!({"area":"custody","ok":false,"actor":"agent-runnable",
+            "says":"retry login","problem":"login"});
+        for pair in [[&required, &twin], [&twin, &required]] {
+            let lines = [
+                pair[0].clone(),
+                pair[1].clone(),
+                json!({"area":"other",
+                "ok":false,"says":"needs approval","actor":"human-required"}),
+            ];
+            assert_eq!(
+                turned_red(&mut Doctor::default(), &lines, 0),
+                ["- custody: retry login.", "- other: needs approval."]
+            );
+        }
+        let again = turned_red(&mut seen, &[required.clone(), twin], due * 2);
+        assert_eq!(again, ["- custody: still red, retry login."]);
+        assert!(turned_red(&mut seen, &[], due * 2).is_empty());
+        assert_eq!(
+            turned_red(&mut seen, &[required], due * 2),
+            [first[0].clone()]
+        );
+        Ok(())
+    }
 
     #[test]
     fn an_area_that_could_not_be_read_keeps_what_was_red_in_it() {
