@@ -1,0 +1,1 @@
+- When an Ouro v2 reminder comes due and the agent decides the person doesn't need it, for example because they already know, it can now rest. The reminder is then over and its record says why. Before this it counted as undelivered and the whole turn ran twice more.

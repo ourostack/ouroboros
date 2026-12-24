@@ -1463,7 +1463,7 @@ fn a_scheduled_task_into_a_chat_sees_the_recent_exchange_there() {
         ),
         "{reminder}"
     );
-    assert!(reminder.contains("cancel_scheduled_task"), "{reminder}");
+    assert!(reminder.contains("rest, saying so"), "{reminder}");
 }
 
 /// A person messages the agent on a sense.
