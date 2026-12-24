@@ -88,7 +88,7 @@ describe("ouro acp-serve CLI", () => {
   })
 
   it.each([
-    [[], "--agent"],
+    [["--agent"], "--agent"],
     [["--agent", "../Boss"], "safe agent"],
     [["--agent", "Boss", "--friend-id"], "--friend-id"],
     [["--agent", "Boss", "--socket"], "--socket"],

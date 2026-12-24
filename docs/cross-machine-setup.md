@@ -101,7 +101,7 @@ If a machine's identity is ever replaced (a new `machine.json`), the agents home
 
 ### One agent on several machines at once (presence)
 
-An agent can instead be present on several machines at the same time: one named agent, one bundle synced through git, and a presence on each machine that knows exactly which machine it is on. Each machine opts in, and the bundle carries a roster:
+An agent can instead be present on several machines at the same time: one named agent, one bundle synced through git, and a presence on each machine that knows exactly which machine it is on. Each machine opts in, and the bundle carries a roster. This is for agents on v1: copies of an agent on ouro-v2 need no roster, home or handoff, and `ouro doctor` lists them.
 
 ```bash
 ouro presence join --agent <agent> --role always-on --name <machine name>   # on each machine

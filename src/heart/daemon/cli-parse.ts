@@ -47,7 +47,7 @@ export function extractAgentFlag(args: string[]): { agent?: string; rest: string
   return { agent, rest }
 }
 
-const VOICE_USAGE = "Usage: ouro voice join --agent <name> [--friend <id>] [--participants <text>] [--occasion <text>] [--mode conversation] | ouro voice leave --agent <name> | ouro voice status --agent <name>"
+const VOICE_USAGE = "Usage: ouro voice join [--agent <name>] [--friend <id>] [--participants <text>] [--occasion <text>] [--mode <conversation>] | ouro voice leave [--agent <name>] | ouro voice status [--agent <name>]"
 
 const VOICE_TEXT_FLAGS: Record<string, "friendId" | "participants" | "occasion" | "ownerName" | "silentConsent"> = {
   "--friend": "friendId",
@@ -94,6 +94,7 @@ function parseVoiceCommand(args: string[]): OuroCliCommand {
   const [sub, ...flags] = args
   if (sub !== "join" && sub !== "leave" && sub !== "status") throw new Error(VOICE_USAGE)
   const request: LocalAudioJoinRequest = { agentName: "" }
+  let agent: string | undefined
   let inputPath: string | undefined
   let outputPath: string | undefined
   for (let i = 0; i < flags.length; i += 1) {
@@ -106,7 +107,7 @@ function parseVoiceCommand(args: string[]): OuroCliCommand {
     if (value === undefined || value.startsWith("--")) throw new Error(VOICE_USAGE)
     i += 1
     if (flag === "--agent") {
-      request.agentName = value
+      agent = value
     } else if (sub !== "join") {
       throw new Error(VOICE_USAGE)
     } else if (flag in VOICE_TEXT_FLAGS) {
@@ -130,11 +131,11 @@ function parseVoiceCommand(args: string[]): OuroCliCommand {
       throw new Error(VOICE_USAGE)
     }
   }
-  if (!request.agentName) throw new Error(VOICE_USAGE)
-  if (sub !== "join") return { kind: sub === "leave" ? "voice.leave" : "voice.status", agent: request.agentName }
+  const named = agent ? { agent } : {}
+  if (sub !== "join") return { kind: sub === "leave" ? "voice.leave" : "voice.status", ...named }
   if ((inputPath === undefined) !== (outputPath === undefined)) throw new Error(VOICE_USAGE)
   if (inputPath !== undefined && outputPath !== undefined) request.files = { inputPath, outputPath }
-  return { kind: "voice.join", request }
+  return { kind: "voice.join", ...named, request }
 }
 
 const SERVICE_USAGE = "Usage: ouro service install --init <sysv|systemd> [--path <file>] [--print] [--min-mem-available-mb <mb>] [--max-old-space-size <mb>] [--oom-score-adj <-1000..1000>] [--alert-file <file>] [--worker-idle-minutes <min>] | ouro service uninstall"
@@ -407,13 +408,13 @@ export function usage(): string {
     "  ouro a2a delegated-commands revoke --friend <id> [--agent <name>]   (run as root)",
     "  ouro a2a delegated-commands list [--json] [--agent <name>]",
     "  ouro whoami [--agent <name>]",
-    "  ouro voice join --agent <name> [--friend <id>] [--participants <text>] [--occasion <text>] [--mode conversation] [--owner-alone] [--owner-name <name>] [--silent-consent <statement>]",
-    "  ouro voice leave --agent <name>",
-    "  ouro voice status --agent <name>",
-    "  ouro presence join --agent <name> [--role <role>] [--name <machine name>]",
-    "  ouro presence handoff <sense> <machine> --agent <name>",
-    "  ouro presence status --agent <name> [--json]",
-    "  ouro presence failover take|release <sense> --agent <name> [--reason <why>]",
+    "  ouro voice join [--agent <name>] [--friend <id>] [--participants <text>] [--occasion <text>] [--mode <conversation>] [--owner-alone] [--owner-name <name>] [--silent-consent <statement>]",
+    "  ouro voice leave [--agent <name>]",
+    "  ouro voice status [--agent <name>]",
+    "  ouro presence join [--agent <name>] [--role <role>] [--name <machine name>]",
+    "  ouro presence handoff <sense> <machine> [--agent <name>]",
+    "  ouro presence status [--agent <name>] [--json]",
+    "  ouro presence failover take|release <sense> [--agent <name>] [--reason <why>]",
     "  ouro presence location <place>",
     "  ouro move <agent> here",
     "  ouro shepherd chat --agent <name> [--session <UUID>] [--web]",
@@ -450,10 +451,10 @@ export function usage(): string {
     "  ouro mailbox handle set <person> <handle> [--agent <name>]",
     "  ouro mcp list",
     "  ouro mcp call <server> <tool> [--args '{...}']",
-    "  ouro mcp doctor --agent <name> [--json]",
-    "  ouro mcp canary --agent <name> [--json]",
-    "  ouro mcp-serve --agent <name> [--friend <id>]",
-    "  ouro acp-serve --agent <name> [--friend-id <id>] [--workbench-mcp [path]] [--observe-only]",
+    "  ouro mcp doctor [--agent <name>] [--json]",
+    "  ouro mcp canary [--agent <name>] [--json]",
+    "  ouro mcp-serve [--agent <name>] [--friend <id>]",
+    "  ouro acp-serve [--agent <name>] [--friend-id <id>] [--workbench-mcp [path]] [--observe-only]",
     "  ouro update [--check]",
     "  ouro rollback [<version>] [--force]",
     "  ouro version",
@@ -2152,10 +2153,10 @@ function parseMcpCommand(args: string[]): OuroCliCommand {
         continue
       }
     }
-    if (!agent) throw new Error("mcp canary requires --agent <name>")
+    if (rest.includes("--agent")) throw new Error("mcp canary requires a name after --agent")
     return {
       kind: "mcp.canary",
-      agent,
+      ...(agent ? { agent } : {}),
       ...(socketOverride ? { socketOverride } : {}),
       ...(requiredSenses.length > 0 ? { requiredSenses } : {}),
       ...(json ? { json: true } : {}),
@@ -2182,10 +2183,9 @@ function parseMcpCommand(args: string[]): OuroCliCommand {
       }
       throw new Error(`Unknown mcp doctor flag: ${rest[i]}`)
     }
-    if (!agent) throw new Error("mcp doctor requires --agent <name>")
     return {
       kind: "mcp.doctor",
-      agent,
+      ...(agent ? { agent } : {}),
       ...(socketOverride ? { socketOverride } : {}),
       ...(json ? { json: true } : {}),
       ...(hostStallObserved ? { hostStallObserved: true } : {}),
@@ -2251,7 +2251,11 @@ export function parseMcpServeCommand(args: string[]): OuroCliCommand & { socketO
   // opt-in and the daemon self-discovers the installed OuroWorkbenchMCP binary.
   let workbenchMcp: string | true | undefined
   for (let i = 0; i < args.length; i++) {
-    if (args[i] === "--agent" && args[i + 1]) { agent = args[++i]; continue }
+    if (args[i] === "--agent") {
+      if (!args[i + 1] || args[i + 1]!.startsWith("--")) throw new Error("mcp-serve requires a name after --agent")
+      agent = args[++i]
+      continue
+    }
     if (args[i] === "--friend" && args[i + 1]) { friendId = args[++i]; continue }
     if (args[i] === "--socket" && args[i + 1]) { socketOverride = args[++i]; continue }
     if (args[i] === "--workbench-mcp") {
@@ -2262,10 +2266,9 @@ export function parseMcpServeCommand(args: string[]): OuroCliCommand & { socketO
     }
 
   }
-  if (!agent) throw new Error("mcp-serve requires --agent <name>")
   return {
     kind: "mcp-serve",
-    agent,
+    ...(agent ? { agent } : {}),
     ...(friendId ? { friendId } : {}),
     ...(socketOverride ? { socketOverride } : {}),
     ...(workbenchMcp !== undefined ? { workbenchMcp } : {}),
@@ -2273,7 +2276,7 @@ export function parseMcpServeCommand(args: string[]): OuroCliCommand & { socketO
 }
 
 export function parseAcpServeCommand(args: string[]): OuroCliCommand {
-  const usage = "Usage: ouro acp-serve --agent <name> [--friend-id <id>] [--socket <path>] [--workbench-mcp [path]] [--observe-only]"
+  const usage = "Usage: ouro acp-serve [--agent <name>] [--friend-id <id>] [--socket <path>] [--workbench-mcp [path]] [--observe-only]"
   let agent: string | undefined
   let friendId: string | undefined
   let socketOverride: string | undefined
@@ -2302,11 +2305,10 @@ export function parseAcpServeCommand(args: string[]): OuroCliCommand {
     }
     throw new Error(usage)
   }
-  if (!agent) throw new Error(`acp-serve requires --agent <name>\n${usage}`)
-  if (!/^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(agent)) throw new Error("acp-serve requires a safe agent name")
+  if (agent && !/^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(agent)) throw new Error("acp-serve requires a safe agent name")
   return {
     kind: "acp-serve",
-    agent,
+    ...(agent ? { agent } : {}),
     ...(friendId ? { friendId } : {}),
     ...(socketOverride ? { socketOverride } : {}),
     ...(workbenchMcp !== undefined ? { workbenchMcp } : {}),
@@ -3154,25 +3156,25 @@ export function parseOuroCommand(args: string[]): OuroCliCommand {
     return { kind: "version" }
   }
   if (head === "presence") {
-    const usage = "Usage: ouro presence join --agent <name> [--role <role>] [--name <machine name>] | ouro presence handoff <sense> <machine> --agent <name> | ouro presence status --agent <name> [--json] | ouro presence failover take|release <sense> --agent <name> [--reason <why>] | ouro presence location <home|office|…>"
+    const usage = "Usage: ouro presence join [--agent <name>] [--role <role>] [--name <machine name>] | ouro presence handoff <sense> <machine> [--agent <name>] | ouro presence status [--agent <name>] [--json] | ouro presence failover take|release <sense> [--agent <name>] [--reason <why>] | ouro presence location <home|office|…>"
     const { agent, rest } = extractAgentFlag(args.slice(1))
     const [sub, ...tail] = rest
     if (sub === "location") {
       if (tail.length !== 1 || !tail[0]) throw new Error(usage)
       return { kind: "presence.location", location: tail[0] }
     }
-    if (!agent) throw new Error(usage)
-    if (sub === "status" && tail.length === 0) return { kind: "presence.status", agent }
-    if (sub === "status" && tail.length === 1 && tail[0] === "--json") return { kind: "presence.status", agent, json: true }
-    if (sub === "handoff" && tail.length === 2) return { kind: "presence.handoff", agent, sense: tail[0], machine: tail[1] }
+    const named = agent ? { agent } : {}
+    if (sub === "status" && tail.length === 0) return { kind: "presence.status", ...named }
+    if (sub === "status" && tail.length === 1 && tail[0] === "--json") return { kind: "presence.status", ...named, json: true }
+    if (sub === "handoff" && tail.length === 2) return { kind: "presence.handoff", ...named, sense: tail[0], machine: tail[1] }
     if (sub === "failover" && (tail[0] === "take" || tail[0] === "release") && tail[1]) {
       const [action, sense, ...options] = tail as ["take" | "release", string, ...string[]]
-      if (options.length === 0) return { kind: "presence.failover", agent, action, sense }
-      if (action === "take" && options.length === 2 && options[0] === "--reason" && options[1]) return { kind: "presence.failover", agent, action, sense, reason: options[1] }
+      if (options.length === 0) return { kind: "presence.failover", ...named, action, sense }
+      if (action === "take" && options.length === 2 && options[0] === "--reason" && options[1]) return { kind: "presence.failover", ...named, action, sense, reason: options[1] }
       throw new Error(usage)
     }
     if (sub === "join") {
-      const command: { kind: "presence.join"; agent: string; role?: string; name?: string } = { kind: "presence.join", agent }
+      const command: { kind: "presence.join"; agent?: string; role?: string; name?: string } = { kind: "presence.join", ...named }
       for (let i = 0; i < tail.length; i++) {
         const value = tail[i + 1]
         if ((tail[i] === "--role" || tail[i] === "--name") && value) {

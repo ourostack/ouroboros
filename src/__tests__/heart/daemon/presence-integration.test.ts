@@ -300,7 +300,7 @@ describe("ouro presence", () => {
     expect(parseOuroCommand(["presence", "handoff", "teams", "mini", "--agent", "o"])).toEqual({ kind: "presence.handoff", agent: "o", sense: "teams", machine: "mini" })
     expect(parseOuroCommand(["presence", "status", "--agent", "o"])).toEqual({ kind: "presence.status", agent: "o" })
     expect(parseOuroCommand(["presence", "location", "office"])).toEqual({ kind: "presence.location", location: "office" })
-    for (const bad of [["presence"], ["presence", "status"], ["presence", "location"], ["presence", "join", "--agent", "o", "--role"], ["presence", "join", "--agent", "o", "--bogus", "x"], ["presence", "handoff", "teams", "--agent", "o"], ["presence", "nope", "--agent", "o"]]) {
+    for (const bad of [["presence"], ["presence", "status", "--agent"], ["presence", "location"], ["presence", "join", "--agent", "o", "--role"], ["presence", "join", "--agent", "o", "--bogus", "x"], ["presence", "handoff", "teams", "--agent", "o"], ["presence", "nope", "--agent", "o"]]) {
       expect(() => parseOuroCommand(bad)).toThrow("Usage: ouro presence")
     }
   })

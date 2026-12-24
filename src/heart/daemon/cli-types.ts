@@ -87,9 +87,9 @@ export type OuroCliCommand =
   | { kind: "external.event.repair"; manifestPath: string }
   | { kind: "task.poke"; agent: string; taskId: string }
   | { kind: "whoami"; agent?: string }
-  | { kind: "voice.join"; request: LocalAudioJoinRequest }
-  | { kind: "voice.leave"; agent: string }
-  | { kind: "voice.status"; agent: string }
+  | { kind: "voice.join"; agent?: string; request: LocalAudioJoinRequest }
+  | { kind: "voice.leave"; agent?: string }
+  | { kind: "voice.status"; agent?: string }
   | { kind: "session.list"; agent?: string; json?: boolean }
   | { kind: "v2.run"; name: string; args: string[]; agent?: string }
   | { kind: "v2.read"; name: string; args: string[]; agent?: string }
@@ -117,16 +117,16 @@ export type OuroCliCommand =
   | { kind: "changelog"; from?: string; agent?: string }
   | { kind: "mcp.list"; agent?: string; json?: boolean }
   | { kind: "mcp.call"; agent?: string; server: string; tool: string; args?: string; json?: boolean }
-  | { kind: "mcp.canary"; agent: string; socketOverride?: string; requiredSenses?: string[]; json?: boolean }
-  | { kind: "mcp.doctor"; agent: string; socketOverride?: string; json?: boolean; hostStallObserved?: boolean }
+  | { kind: "mcp.canary"; agent?: string; socketOverride?: string; requiredSenses?: string[]; json?: boolean }
+  | { kind: "mcp.doctor"; agent?: string; socketOverride?: string; json?: boolean; hostStallObserved?: boolean }
   | { kind: "hatch.start"; agentName?: string; humanName?: string; provider?: AgentProvider; credentials?: HatchCredentialsInput; migrationPath?: string; answersFile?: string; secretFile?: string; noChat?: boolean }
   | { kind: "rollback"; version?: string; force?: boolean }
   | { kind: "version" }
   | { kind: "agent.move"; agent: string }
-  | { kind: "presence.join"; agent: string; role?: string; name?: string }
-  | { kind: "presence.handoff"; agent: string; sense: string; machine: string }
-  | { kind: "presence.status"; agent: string; json?: boolean }
-  | { kind: "presence.failover"; agent: string; action: "take" | "release"; sense: string; reason?: string }
+  | { kind: "presence.join"; agent?: string; role?: string; name?: string }
+  | { kind: "presence.handoff"; agent?: string; sense: string; machine: string }
+  | { kind: "presence.status"; agent?: string; json?: boolean }
+  | { kind: "presence.failover"; agent?: string; action: "take" | "release"; sense: string; reason?: string }
   | { kind: "presence.location"; location: string }
   | { kind: "update"; check?: true }
   | { kind: "self-update"; unattended?: boolean }
@@ -147,8 +147,8 @@ export type OuroCliCommand =
   | { kind: "git.install"; force: boolean }
   | { kind: "git.status" }
   | { kind: "service.uninstall" }
-  | { kind: "mcp-serve"; agent: string; friendId?: string; workbenchMcp?: string | true }
-  | { kind: "acp-serve"; agent: string; friendId?: string; socketOverride?: string; workbenchMcp?: string | true; observeOnly?: boolean }
+  | { kind: "mcp-serve"; agent?: string; friendId?: string; workbenchMcp?: string | true }
+  | { kind: "acp-serve"; agent?: string; friendId?: string; socketOverride?: string; workbenchMcp?: string | true; observeOnly?: boolean }
   | { kind: "setup"; tool: "claude-code" | "codex"; agent?: string }
   | { kind: "plugin.install"; source: string; agent?: string; version?: string }
   | { kind: "plugin.list"; agent?: string }
