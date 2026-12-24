@@ -189,6 +189,8 @@ A task switched off (`enabled: false`) on one copy is off on that copy only. Can
 
 The answer says "Nothing was sent" only when that is certain. If the other machine hasn't answered after 3 and a half minutes, the message is taken back and the answer says it may have gone out. The same message from the same session within 20 hours, with the same files if it had any, asks about that one again, and brings its receipt or sends it once; anything else is a new message. A machine refuses a message left more than 3 minutes ago, so one that wakes up hours later sends nothing old. This needs the machines' clocks to agree to within a minute or so.
 
+`voice_call` goes the same way: the machine with the voice sense phones, and the call's session is there. It writes each call down before it dials, so a repeat of one brings its result and never rings twice, even after a restart. The answer says "Nobody was called" only when that is certain. A pause stops messages, not phone calls, on every machine.
+
 `cancel_scheduled_task` goes the same way for a watch another machine runs: that machine stops the job, and the answer says so. When it can't be reached, the watch isn't cancelled and the answer says which machine it may still be running on. `list_scheduled_tasks` shows such a watch as `watching`, or `ended` once that machine's notes no longer list it, or `unknown` while its notes can't be read.
 
 #### One answer per message
@@ -216,7 +218,7 @@ The copies tell each other what they did in small encrypted notes on the bundle'
 
 **Don't start a second copy whose iMessage or mail sense is on** until someone has checked, on two real Macs, that both give one message the same id. The copies tell a message by its id, so if the ids differ, both answer it.
 
-**If the key leaks**, treat every note pushed so far as read by others: they hold chat names, scheduled-task prompts, when each turn ran and the text and files of messages sent through another machine. Whoever has the key and can push to the remote can also have the agent send a message. Then run this on one machine:
+**If the key leaks**, treat every note pushed so far as read by others: they hold chat names, scheduled-task prompts, when each turn ran and the text and files of messages sent through another machine. Whoever has the key and can push to the remote can also have the agent send a message or phone someone. Then run this on one machine:
 
 ```bash
 ouro vault copies-key --agent <agent> --new
