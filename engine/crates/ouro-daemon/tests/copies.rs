@@ -2631,7 +2631,7 @@ fn a_text_cut_off_by_a_restart_is_answered_once_when_the_other_copy_has_imessage
 
 mod reconnect {
     use super::*;
-    use ouro_sense_host::host::{Copies as _, Say};
+    use ouro_sense_host::host::Say;
 
     fn wait_for(what: &str, ready: impl Fn() -> bool) {
         let until = std::time::Instant::now() + Duration::from_secs(30);
