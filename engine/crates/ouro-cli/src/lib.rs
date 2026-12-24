@@ -2984,6 +2984,9 @@ impl ToldDaemon {
                 state: "reloaded",
                 said: if answer["lanes"].as_array().is_some_and(|l| !l.is_empty()) {
                     " The running daemon picks this up from its next turn.".into()
+                } else if matches!(provider, "tavily" | "brave-search") {
+                    // The search tool reads its key at each search, so no lane has to.
+                    " The agent uses it from its next web search.".into()
                 } else {
                     " The running daemon was told; none of its lanes reads this credential.".into()
                 },

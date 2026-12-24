@@ -38,7 +38,7 @@ export type { RsvpCutoverAction } from "../../rsvp/cutover"
 
 export type RuntimeConfigScope = "agent" | "machine"
 export type RuntimeConfigStatusScope = RuntimeConfigScope | "all"
-export type ConnectTarget = "providers" | "perplexity" | "embeddings" | "teams" | "bluebubbles" | "mail" | "voice" | "a2a" | "telegram" | "workbench"
+export type ConnectTarget = "providers" | "search" | "perplexity" | "embeddings" | "teams" | "bluebubbles" | "mail" | "voice" | "a2a" | "telegram" | "workbench"
 export type DnsWorkflowAction = "backup" | "plan" | "apply" | "verify" | "rollback" | "certificate"
 export type RsvpCliMode = "shadow" | "live"
 export type RsvpSmokeMode = "preflight" | "live"
@@ -72,7 +72,7 @@ export type OuroCliCommand =
   | { kind: "vault.item.status"; agent?: string; item: string; compatibilityAlias?: VaultItemCompatibilityAlias }
   | { kind: "vault.item.list"; agent?: string; prefix?: string; compatibilityAlias?: VaultItemCompatibilityAlias }
   | { kind: "dns.workflow"; action: DnsWorkflowAction; agent?: string; bindingPath: string; outputPath?: string; backupPath?: string; yes?: boolean }
-  | { kind: "connect"; agent?: string; target?: ConnectTarget; rotateMissingMailKeys?: boolean; a2aHost?: string; a2aPort?: number; a2aPublicUrl?: string }
+  | { kind: "connect"; agent?: string; target?: ConnectTarget; rotateMissingMailKeys?: boolean; a2aHost?: string; a2aPort?: number; a2aPublicUrl?: string; apiKeyFile?: string }
   | { kind: "account.ensure"; agent?: string; rotateMissingMailKeys?: boolean }
   | { kind: "mail.backfill-indexes"; agent?: string; foreground?: boolean; operationId?: string }
   | { kind: "mail.sweep-orphans"; agent?: string; live?: boolean }

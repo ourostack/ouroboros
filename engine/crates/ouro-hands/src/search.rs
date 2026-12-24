@@ -47,7 +47,7 @@ pub const ENV_BRAVE_SEARCH_API_KEY: &str = "BRAVE_SEARCH_API_KEY";
 pub const ENV_TAVILY_API_KEY: &str = "TAVILY_API_KEY";
 
 /// What a failed search tells the agent to do next.
-const NEXT_STEPS: &str = "Next: open a known URL with fetch_url (for example https://en.wikipedia.org/wiki/<Topic> or the project's own docs). For full web search, give this agent a github-copilot credential, or store a key with `ouro-v2 auth --provider tavily --credential-stdin` (or `--provider brave-search`), and restart the daemon.";
+const NEXT_STEPS: &str = "Next: open a known URL with fetch_url (for example https://en.wikipedia.org/wiki/<Topic> or the project's own docs). For full web search, give this agent a github-copilot credential, or have its person run `ouro connect search`, which takes a Tavily or Brave Search key.";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -443,7 +443,7 @@ impl WebSearchTools {
         let mut notes = failures;
         if backend == SearchBackend::Wikipedia {
             notes.push(
-                "wikipedia: keyless fallback that covers encyclopedia topics only; full web search needs a github-copilot credential or a tavily or brave-search key stored with `ouro-v2 auth`".into(),
+                "wikipedia: keyless fallback that covers encyclopedia topics only; full web search needs a github-copilot credential, or a Tavily or Brave Search key saved with `ouro connect search`".into(),
             );
         }
         Ok(WebSearchResponse {
@@ -634,7 +634,7 @@ impl ToolExecutor for WebSearchTools {
         vec![
             ToolDescriptor::new(
                 "web_search",
-                "Search the public web. Returns JSON hits (title, url, snippet), the backend that answered and notes on any that failed. It tries GitHub Copilot search, then Brave and Tavily when their keys are stored with `ouro-v2 auth`, then Wikipedia. With site amazon.com it searches Amazon's products, not its help pages, and gives each one's /dp/ link, price and rating. Optional max_results (default 5, at most 10) and site.",
+                "Search the public web. Returns JSON hits (title, url, snippet), the backend that answered and notes on any that failed. It tries GitHub Copilot search, then Brave and Tavily when their keys are saved with `ouro connect search`, then Wikipedia. With site amazon.com it searches Amazon's products, not its help pages, and gives each one's /dp/ link, price and rating. Optional max_results (default 5, at most 10) and site.",
                 json!({
                     "type": "object",
                     "required": ["query"],
@@ -1376,7 +1376,7 @@ mod tests {
             msg.contains("https://en.wikipedia.org/wiki/<Topic>"),
             "{msg}"
         );
-        assert!(msg.contains("ouro-v2 auth --provider tavily"), "{msg}");
+        assert!(msg.contains("`ouro connect search`"), "{msg}");
         assert!(!msg.contains("secret-"), "{msg}");
     }
 

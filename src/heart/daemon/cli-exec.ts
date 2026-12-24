@@ -669,7 +669,7 @@ async function listCliAgents(deps: OuroCliDeps): Promise<string[]> {
 }
 
 /** Whether to ask which agent to use. A script gets the names and exit 1 instead: its stdin may never answer. */
-function canAskPerson(deps: OuroCliDeps): boolean {
+export function canAskPerson(deps: OuroCliDeps): boolean {
   return deps.canAskPerson?.() ?? true
 }
 
@@ -1174,7 +1174,7 @@ export function v2Missing(why: string, effect: string, run: string): Error {
   return Object.assign(new Error(message), { code: "v2-missing" })
 }
 
-function agentBundleRoot(agent: string, deps: OuroCliDeps): string {
+export function agentBundleRoot(agent: string, deps: OuroCliDeps): string {
   return path.join(deps.bundlesRoot ?? getAgentBundlesRoot(), `${agent}.ouro`)
 }
 
@@ -1217,7 +1217,7 @@ async function serveFromV2(command: Extract<ResolvedOuroCliCommand, { kind: "mcp
 }
 
 /** Runs an ouro-v2 command on an agent that runs there, and leaves the output and exit code to ouro-v2. */
-async function runOnV2(agent: string, name: string, args: string[], withoutIt: string, deps: OuroCliDeps, input?: string): Promise<string> {
+export async function runOnV2(agent: string, name: string, args: string[], withoutIt: string, deps: OuroCliDeps, input?: string): Promise<string> {
   const line = [name, ...args, "--bundle", agentBundleRoot(agent, deps)]
   /* v8 ignore next -- production default: tests stand in for ouro-v2 @preserve */
   const exitCode = await (deps.runV2Command ?? runV2Command)(name, line, ...(input === undefined ? [] : [{ input }]))
@@ -1385,18 +1385,11 @@ async function agentForV2Command({ name, args, agent: named }: Extract<OuroCliCo
 /** The command that makes `agent` pick up a change to its settings. */
 function startCommand(agent: string, deps: OuroCliDeps): string {
   const bundleRoot = agentBundleRoot(agent, deps)
-  if (findLiveV2Daemon(bundleRoot)) return `ouro-v2 restart --bundle ${shellArg(bundleRoot)}`
+  if (findLiveV2Daemon(bundleRoot)) return `ouro restart --agent ${shellArg(agent)}`
   return isV2Bundle(bundleRoot) ? `ouro up --agent ${shellArg(agent)}` : "ouro up"
 }
 
-const V2_MESSAGES_SETUP = "https://github.com/ourostack/ouroboros/blob/main/docs/migrations/v1-to-v2-cutover.md#32-imessage-sense-sense-imessage"
-
 const V2_SENSE_SETUP = "https://github.com/ourostack/ouroboros/blob/main/docs/migrations/v1-to-v2-cutover.md#phase-3-starting-the-v2-daemon--native-senses"
-
-/** The command that says whether an ouro-v2 agent's iMessage works. */
-function v2MessagesCheck(agent: string, deps: OuroCliDeps): string {
-  return `ouro-v2 doctor --bundle ${shellArg(agentBundleRoot(agent, deps))}`
-}
 
 function daemonUnavailableStatusJsonOutput(socketPath: string, healthFilePath?: string): string {
   return JSON.stringify({
@@ -1492,7 +1485,7 @@ export function summarizeSyncProbeFindings(findings: readonly BootSyncProbeFindi
   return `${findings.length} finding${findings.length === 1 ? "" : "s"} (${parts.join(", ")})`
 }
 
-function createHumanCommandProgress(deps: OuroCliDeps, commandName: string): CommandProgress {
+export function createHumanCommandProgress(deps: OuroCliDeps, commandName: string): CommandProgress {
   return new CommandProgress({
     write: deps.writeRaw ?? deps.writeStdout,
     isTTY: deps.isTTY ?? false,
@@ -1503,7 +1496,7 @@ function createHumanCommandProgress(deps: OuroCliDeps, commandName: string): Com
   })
 }
 
-async function runCommandProgressPhase<T>(
+export async function runCommandProgressPhase<T>(
   progress: CommandProgress,
   label: string,
   run: (report: (detail: string) => void) => T | Promise<T>,
@@ -3877,7 +3870,6 @@ async function applyRuntimeChangeToRunningAgent(
   onProgress?: (message: string) => void,
   options: { skipRestartConfigCheck?: boolean } = {},
 ): Promise<string> {
-  if (runsOnV2(agent, deps)) return `${agent} runs on ouro-v2; run \`${startCommand(agent, deps)}\` to load the change`
   try {
     onProgress?.("checking whether Ouro is already running")
     const alive = await deps.checkSocketAlive(deps.socketPath)
@@ -4661,8 +4653,6 @@ function connectMenuIsTTY(deps: OuroCliDeps): boolean {
 function readConnectBaySenseFlags(agent: string, deps: OuroCliDeps): {
   teamsEnabled: boolean
   blueBubblesEnabled: boolean
-  /** Whether ouro-v2 has its iMessage sense on; it takes either name, and a plain true. */
-  v2MessagesEnabled: boolean
   mailEnabled: boolean
   voiceEnabled: boolean
   a2aEnabled: boolean
@@ -4675,7 +4665,6 @@ function readConnectBaySenseFlags(agent: string, deps: OuroCliDeps): {
     senses?: {
       teams?: { enabled?: boolean }
       bluebubbles?: { enabled?: boolean }
-      imessage?: { enabled?: boolean } | boolean
       mail?: { enabled?: boolean }
       voice?: { enabled?: boolean }
       a2a?: { enabled?: boolean }
@@ -4697,7 +4686,6 @@ function readConnectBaySenseFlags(agent: string, deps: OuroCliDeps): {
   return {
     teamsEnabled: senses?.teams?.enabled === true,
     blueBubblesEnabled: senses?.bluebubbles?.enabled === true,
-    v2MessagesEnabled: [senses?.imessage, senses?.bluebubbles].some((sense: unknown) => sense === true || (sense as { enabled?: unknown } | undefined)?.enabled === true),
     mailEnabled: senses?.mail?.enabled === true,
     voiceEnabled: senses?.voice?.enabled === true,
     a2aEnabled: senses?.a2a?.enabled === true,
@@ -4849,7 +4837,6 @@ async function buildConnectMenu(
   const {
     teamsEnabled,
     blueBubblesEnabled,
-    v2MessagesEnabled,
     mailEnabled,
     voiceEnabled,
     a2aEnabled,
@@ -4966,8 +4953,7 @@ async function buildConnectMenu(
       ? "ready"
       : "missing"
     : runtimeConfigReadStatus(runtimeConfig)
-  const messagesOnV2 = runsOnV2(agent, deps)
-  const blueBubblesStatus = messagesOnV2 ? (v2MessagesEnabled ? "run by ouro-v2" : "not attached") : machineRuntime.ok
+  const blueBubblesStatus = machineRuntime.ok
     ? hasRuntimeConfigValue(machineRuntime.config, "bluebubbles.serverUrl")
       && hasRuntimeConfigValue(machineRuntime.config, "bluebubbles.password")
       && blueBubblesEnabled
@@ -5084,10 +5070,8 @@ async function buildConnectMenu(
       name: "BlueBubbles iMessage",
       section: "This machine",
       status: blueBubblesStatus,
-      description: messagesOnV2
-        ? v2MessagesEnabled ? "Check it with ouro-v2; this menu can't set it up." : `Off. Set it up for ouro-v2: ${V2_MESSAGES_SETUP}`
-        : "Local Mac Messages bridge.",
-      nextAction: messagesOnV2 ? (v2MessagesEnabled ? v2MessagesCheck(agent, deps) : undefined) : connectEntryNeedsAttention({
+      description: "Local Mac Messages bridge.",
+      nextAction: connectEntryNeedsAttention({
         option: "5",
         name: "BlueBubbles iMessage",
         section: "This machine",
@@ -5600,13 +5584,6 @@ export async function setupBlueBubblesHostForConnect(
 async function executeConnectBlueBubbles(agent: string, deps: OuroCliDeps): Promise<string> {
   if (agent === "SerpentGuide") {
     throw new Error("SerpentGuide has no persistent runtime credentials. Attach BlueBubbles on the hatchling agent instead.")
-  }
-  if (runsOnV2(agent, deps)) {
-    throw new Error([
-      `${agent} runs on ouro-v2, whose own iMessage program (sense-imessage) doesn't read what this command saves. Nothing was changed.`,
-      `  Check iMessage: ${v2MessagesCheck(agent, deps)}`,
-      `  Set it up: ${V2_MESSAGES_SETUP}`,
-    ].join("\n"))
   }
   const promptInput = requirePromptInput(deps, "BlueBubbles setup")
   const promptSecret = requirePromptSecret(deps, "BlueBubbles password entry")
@@ -6597,9 +6574,9 @@ async function executeMailBackfillIndexes(
   }
 }
 
-async function executeConnectProviders(agent: string, deps: OuroCliDeps): Promise<string> {
+export async function executeConnectProviders(agent: string, deps: OuroCliDeps): Promise<string> {
   const choices = runsOnV2(agent, deps) ? V2_PROVIDERS : CONNECT_PROVIDER_CHOICES
-  const promptInput = deps.promptInput
+  const promptInput = canAskPerson(deps) ? deps.promptInput : undefined
   if (!promptInput) {
     const message = [
       `Provider auth for ${agent}`,
@@ -6820,12 +6797,21 @@ async function executeConnectWorkbench(agent: string, deps: OuroCliDeps): Promis
   return message
 }
 
+/** Why `ouro connect` changed nothing for an agent on ouro-v2. */
+export function connectRefusal(code: "runs-on-v2" | "v1-only-flag" | "search-key-refused" | "sense-not-set-up" | "sense-not-working", message: string): Error {
+  return Object.assign(new Error(message), { code })
+}
+
 async function executeConnect(
   command: Extract<ResolvedOuroCliCommand, { kind: "connect" }>,
   deps: OuroCliDeps,
 ): Promise<string> {
+  if (runsOnV2(command.agent, deps)) return (await import("./connect-v2")).connectOnV2(command, deps)
+  if (command.apiKeyFile !== undefined) {
+    throw Object.assign(new Error(`--api-key-file works only for agents that run on ouro-v2, and ${command.agent} runs on v1. Without it, run: ouro connect search --agent ${shellArg(command.agent)}`), { code: "usage" })
+  }
   if (command.target === "providers") return executeConnectProviders(command.agent, deps)
-  if (command.target === "perplexity") return executeConnectPerplexity(command.agent, deps)
+  if (command.target === "perplexity" || command.target === "search") return executeConnectPerplexity(command.agent, deps)
   if (command.target === "embeddings") return executeConnectEmbeddings(command.agent, deps)
   if (command.target === "teams") return executeConnectTeams(command.agent, deps)
   if (command.target === "bluebubbles") return executeConnectBlueBubbles(command.agent, deps)
@@ -6856,7 +6842,7 @@ async function executeConnect(
       `Run: ouro connect perplexity --agent ${command.agent}`,
       `Run: ouro connect embeddings --agent ${command.agent}`,
       `Run: ouro connect teams --agent ${command.agent}`,
-      `Run: ${runsOnV2(command.agent, deps) ? v2MessagesCheck(command.agent, deps) : `ouro connect bluebubbles --agent ${command.agent}`}`,
+      `Run: ouro connect bluebubbles --agent ${command.agent}`,
       `Run: ouro connect mail --agent ${command.agent}`,
       `Run: ouro connect voice --agent ${command.agent}`,
       `Run: ouro connect a2a --agent ${command.agent}`,
@@ -6959,7 +6945,7 @@ async function appendBundleSyncSummary(message: string, agent: string, deps: Our
 }
 
 /** The providers this CLI and ouro-v2 share (provider_settings in engine/crates/ouro-daemon/src/providers.rs). */
-const V2_PROVIDERS: AgentProvider[] = ["anthropic", "openai-codex", "github-copilot", "minimax"]
+export const V2_PROVIDERS: AgentProvider[] = ["anthropic", "openai-codex", "github-copilot", "minimax"]
 
 function notOnV2(agent: string, provider: AgentProvider): Error {
   return Object.assign(new Error(`${agent} runs on ouro-v2, which has no ${provider} provider. Pick one of: ${V2_PROVIDERS.join(", ")}. Nothing was changed.`), { code: "provider-not-on-v2" })
@@ -7321,15 +7307,23 @@ function refuseClaudeSignIn(provider: AgentProvider, key: string, { who, withKey
   throw Object.assign(new Error(`That is a Claude sign-in token, which works only for agents on v1. ${who}, which uses an API key from console.anthropic.com. Nothing was changed. With the key, run: ${withKey}`), { code: "usage" })
 }
 
+/** Reads a key from the file named, or asks for it at a hidden prompt. */
+export async function askForKey(ask: { question: string; noTerminal: string; keyFile?: string }, deps: OuroCliDeps): Promise<string> {
+  if (!ask.keyFile && (!deps.promptSecret || !canAskPerson(deps))) throw needsTerminal(ask.noTerminal)
+  const key = ask.keyFile ? readApiKeyFile(ask.keyFile) : (await deps.promptSecret!(ask.question)).trim()
+  if (!key) throw new Error("No key was typed, so nothing was changed.")
+  return key
+}
+
 /** Asks the person for a provider's API key, or signs them in to GitHub Copilot. */
 async function askV2Credential(agent: string, provider: AgentProvider, words: V2CredentialWords, deps: OuroCliDeps, apiKeyFile?: string): Promise<HatchCredentialsInput> {
   const keyName = V2_API_KEYS[provider]
   if (keyName) {
-    if (!apiKeyFile && (!deps.promptSecret || !canAskPerson(deps))) {
-      throw needsTerminal(`${words.who}, which uses your ${keyName}, and there is no terminal to type it in unseen. Put it in a file or pipe it in, and run: ${words.withKey}`)
-    }
-    const apiKey = apiKeyFile ? readApiKeyFile(apiKeyFile) : (await deps.promptSecret!(`${keyName}: `)).trim()
-    if (!apiKey) throw new Error("No key was typed, so nothing was changed.")
+    const apiKey = await askForKey({
+      question: `${keyName}: `,
+      noTerminal: `${words.who}, which uses your ${keyName}, and there is no terminal to type it in unseen. Put it in a file or pipe it in, and run: ${words.withKey}`,
+      keyFile: apiKeyFile,
+    }, deps)
     refuseClaudeSignIn(provider, apiKey, words)
     return { apiKey }
   }

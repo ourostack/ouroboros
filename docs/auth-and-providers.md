@@ -199,6 +199,7 @@ Guided integration and local-sense setup starts with:
 ```bash
 ouro connect --agent <agent>
 ouro connect providers --agent <agent>
+ouro connect search --agent <agent>
 ouro connect perplexity --agent <agent>
 ouro connect embeddings --agent <agent>
 ouro connect teams --agent <agent>
@@ -209,6 +210,8 @@ ouro connect voice --agent <agent>
 `ouro connect` opens the connect bay as a shared wizard: one recommended next step, separate sections for providers, portable capabilities, and machine-local attachments, and a prompt that lets the human choose by number or name instead of remembering subcommands first. Every time the root connect bay opens, Ouro uses the shared provider credential read and live ping machinery, but with an orientation policy: one live attempt, a short hard timeout, and no provider-lane mutation. That keeps the menu truthful without spending the full startup retry budget before the human can choose a setup task. `ouro up`, `ouro check`, `ouro auth verify`, and chat startup still own full provider retry behavior. Portable capabilities with saved keys, such as Perplexity search and memory embeddings, are live-checked there too. Before the menu appears, Ouro prints a short `checking current connections` progress step while it verifies providers and reads portable and machine-local runtime settings. If a provider is slow, that step says which provider/model is being checked and then routes the quick failure into the menu as `needs attention` instead of leaving the terminal looking dead.
 
 Guided connectors open with a short capability guide that answers three questions up front: what this unlocks, what the human needs, and where the credential will live. They close with the same shared outcome guide language used by auth, vault, and hatch: a calm title, `What changed`, and `Next moves`.
+
+For an agent that runs on ouro-v2, `ouro connect` reads everything from ouro-v2 instead: `ouro-v2 models --test` for each lane's model, the keys it would search the web with, and what `ouro-v2 doctor` says about each channel. `ouro connect search` tests a Tavily or Brave Search key with one search and has ouro-v2 keep it on this machine; pipe the key in with `--api-key-file /dev/stdin` where there is no terminal. The channels are still set up by hand, so `ouro connect <channel>` says how one is doing here, or links to [its steps](migrations/v1-to-v2-cutover.md#phase-3-starting-the-v2-daemon--native-senses). For an agent on v1, `ouro connect search` is `ouro connect perplexity`.
 
 When a human runs bare `ouro` in a TTY, Ouro opens the same command family from the home deck instead of silently behaving like `ouro up`. The home deck routes into `ouro up`, `ouro connect`, `ouro repair`, `ouro chat`, `ouro hatch`, and help without requiring the human to remember exact command names first. For an agent that runs on the Rust daemon, chat (from the deck, `ouro chat <agent>` or `ouro <agent>`) opens `ouro-v2 chat` on that agent's bundle, and "Start Ouro" starts it, as `ouro up` does. `ouro up`, `ouro status`, `ouro doctor` and `ouro stop` cover the agents on both daemons, and `--agent <agent>` picks one; when every agent on the machine runs on the Rust daemon they leave the TypeScript daemon alone.
 
@@ -683,6 +686,7 @@ ouro vault ops porkbun set --agent <agent> --account <account>
 ouro vault ops porkbun status --agent <agent> [--account <account>]
 ouro connect --agent <agent>
 ouro connect providers --agent <agent>
+ouro connect search --agent <agent>
 ouro connect perplexity --agent <agent>
 ouro connect embeddings --agent <agent>
 ouro connect teams --agent <agent>
