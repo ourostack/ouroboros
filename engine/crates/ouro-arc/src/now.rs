@@ -78,6 +78,16 @@ pub struct RunningInbound {
     pub started_ms: u64,
 }
 
+/// A reply or reaction to one message.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Answer {
+    pub at_ms: u64,
+    /// Their id on the transport.
+    pub sender: String,
+    /// The reaction's name; `None` for a reply.
+    pub reaction: Option<String>,
+}
+
 /// Transports where a reply in a thread stays in the chat's one session. Everywhere else a thread
 /// is its own session, `<transport>:<conversation>#<thread>`.
 pub const UNIFIED_THREAD_TRANSPORTS: &[&str] = &["imessage"];
@@ -156,6 +166,16 @@ SELECT json_extract(payload, '$.params.transport_meta.chat_name'),
                 json_extract(payload, '$.params.transport_meta.tenantId'))
 FROM inbound_journal
 WHERE transport = ?1 AND json_extract(payload, '$.params.conversation_id') IN (?2, ?3)
+ORDER BY seq DESC LIMIT 1";
+
+const ANSWER_SQL: &str = "\
+SELECT received_at_ms, json_extract(payload, '$.params.sender_external_id') AS sender,
+       (SELECT json_extract(b.value, '$.name') FROM json_each(payload, '$.params.content_blocks') b
+        WHERE json_extract(b.value, '$.target_external_id') = ?3) AS reaction
+FROM inbound_journal
+WHERE transport = ?1 AND json_extract(payload, '$.params.conversation_id') = ?2
+  AND sender IS NOT NULL AND (reaction IS NOT NULL
+    OR CAST(json_extract(payload, '$.params.transport_meta.reply_to.message_id') AS TEXT) = ?3)
 ORDER BY seq DESC LIMIT 1";
 
 impl ArcStore {
@@ -275,21 +295,32 @@ impl ArcStore {
         })
     }
 
-    /// When this person last wrote, in any chat, before `before_key` (the inbound being
-    /// answered): by journal order, so a message queued behind this turn doesn't count, and only
-    /// messages with text or attachments, so a reaction doesn't. `matches(transport, sender,
-    /// tenant)` says whether a sender is this person.
-    pub fn previous_message_ms(
+    /// The newest reply or reaction to the message `message_id` in a chat; someone who answered it
+    /// saw it.
+    pub fn answer_to(
         &self,
-        friend_id: &str,
-        before_key: Option<&str>,
-        matches: impl Fn(&str, &str, Option<&str>) -> bool,
-    ) -> Result<Option<u64>> {
-        self.find_message(friend_id, before_key, matches, |at, _| Some(at))
+        transport: &str,
+        conversation_id: &str,
+        message_id: &str,
+    ) -> Result<Option<Answer>> {
+        self.read_transaction(|tx| {
+            let mut stmt = tx.conn().prepare(ANSWER_SQL)?;
+            let mut rows =
+                stmt.query_map(params![transport, conversation_id, message_id], |r| {
+                    Ok(Answer {
+                        at_ms: u64::try_from(r.get::<_, i64>(0)?).unwrap_or(0),
+                        sender: r.get(1)?,
+                        reaction: r.get(2)?,
+                    })
+                })?;
+            Ok(rows.next().transpose()?)
+        })
     }
 
     /// What `found` makes of the newest message from this person, in any chat, that it makes
-    /// anything of, with the arguments of [`Self::previous_message_ms`].
+    /// anything of. Only those before `before_key` (the inbound being answered) count, by journal
+    /// order, so one queued behind this turn doesn't, and only those with text or attachments, so
+    /// a reaction doesn't. `matches(transport, sender, tenant)` says whether a sender is them.
     pub fn find_message<T>(
         &self,
         friend_id: &str,

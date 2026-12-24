@@ -112,8 +112,8 @@ fn delivered(d: &Daemon, key: &str, conv: &str, text: &str) {
         now,
     )
     .unwrap();
-    arc.record_receipt(key, &json!({"delivered_at": now}), now)
-        .unwrap();
+    let receipt = json!({"delivered_at": now, "external_message_id": key});
+    arc.record_receipt(key, &receipt, now).unwrap();
 }
 
 struct Recording(Mutex<Vec<ModelRequest>>);
@@ -524,6 +524,92 @@ fn a_scheduled_check_sees_the_apology_another_session_already_sent() {
         )),
         "{seen}"
     );
+}
+
+/// "Ari was told" went into always-loaded notes about a message he had only been sent.
+#[test]
+fn a_sent_message_says_what_is_known_since() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = bundle(dir.path());
+    let clock = Arc::new(ManualClock::new(T1430));
+    let d = Daemon::open(&root).unwrap().with_clock(clock.clone());
+    let arc = d.arc_store().unwrap();
+    // `extra` goes over what a plain message from Sam has.
+    let heard = |id: &str, conv: &str, extra: serde_json::Value| {
+        let mut params = json!({
+            "conversation_id": conv, "transport": "imessage", "sender_external_id": SAM,
+            "content_blocks": [{"kind": "text", "text": "ok"}], "transport_meta": {},
+            "sent_at": clock.now_ms(),
+        });
+        let fields = params.as_object_mut().unwrap();
+        fields.extend(extra.as_object().unwrap().clone());
+        let event = InboundEvent {
+            transport: "imessage",
+            idempotency_key: id,
+            payload: &json!({"params": params}),
+        };
+        arc.record_inbound(&event, clock.now_ms()).unwrap();
+    };
+    let send = |id: &str, conv: &str| {
+        delivered(&d, id, conv, id);
+        clock.advance(MIN);
+    };
+    let looks = AtomicUsize::new(0);
+    let line = |id: &str| {
+        let model = Recording(Mutex::new(Vec::new()));
+        let mut req = TurnRequest::new("mcp:worker", "hi");
+        req.trust = Trust::Family;
+        req.inbound_key = Some(looks.fetch_add(1, Ordering::Relaxed).to_string());
+        d.run_turn(&req, &model).unwrap();
+        let seen = turn_context(&model.0.lock().unwrap()[0]);
+        let line = seen.lines().find(|l| l.contains(&format!("\"{id}\"")));
+        let line = line.unwrap_or_else(|| panic!("{seen}"));
+        line.split_once(&format!("\"{id}\"")).unwrap().1.to_string()
+    };
+    let unseen = "; no message from Sam since, so not known to be seen";
+
+    heard("hi", "chat-sam", json!({}));
+    clock.advance(MIN);
+    send("M1", "chat-sam");
+    assert_eq!(line("M1"), unseen);
+    // One that crossed with it, an agent speaking for them, and a reaction to something else.
+    heard("crossed", "chat-sam", json!({"sent_at": T1430}));
+    let lane = json!({"transport": "mcp", "friend_id": "friend-sam", "message": "done"});
+    let event = InboundEvent {
+        transport: "mcp",
+        idempotency_key: "lane",
+        payload: &lane,
+    };
+    arc.record_inbound(&event, clock.now_ms()).unwrap();
+    let react = |to: &str| json!({"content_blocks": [{"kind": "reaction", "target_external_id": to, "name": "heart"}]});
+    heard("other", "chat-sam", react("M0"));
+    assert_eq!(line("M1"), unseen);
+    // A later "ok", in any chat, may be about something else.
+    let group = json!({"transport_meta": {"is_group": true, "chat_name": "Book club"}});
+    heard("ok", GROUP, group.clone());
+    clock.advance(MIN);
+    assert_eq!(
+        line("M1"),
+        "; Sam has written since, 1m ago, maybe about something else"
+    );
+    // A reaction or a reply to that very message is an answer, whatever they write after it.
+    heard("heart", "chat-sam", react("M1"));
+    heard("later", "chat-sam", json!({}));
+    assert_eq!(line("M1"), "; Sam reacted \"heart\" to it <1m ago");
+    let reply = |to: &str| json!({"transport_meta": {"reply_to": {"message_id": to}}});
+    heard("reply", "chat-sam", reply("M1"));
+    // Ids can repeat between chats.
+    heard("elsewhere", "chat-else", reply("M2"));
+    assert_eq!(line("M1"), "; Sam replied to it <1m ago");
+    send("M2", "chat-sam");
+    assert_eq!(line("M2"), unseen);
+
+    // A group shows only an answer.
+    send("G1", GROUP);
+    heard("chatter", GROUP, group);
+    assert_eq!(line("G1"), "");
+    heard("yes", GROUP, react("G1"));
+    assert_eq!(line("G1"), "; Sam reacted \"heart\" to it <1m ago");
 }
 
 #[test]
