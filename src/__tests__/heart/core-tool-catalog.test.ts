@@ -151,6 +151,44 @@ describe("the tool catalog in runAgent", () => {
       expect(mockCreate).toHaveBeenCalledTimes(3)
     })
 
+    // 2026-12-24: the Butler answered in plain text, with no search and no settle, so nothing asked him for the report.
+    const offer = "i can't do that one. if you want a thermostat tool added to my kit, tell me and i'll file the request."
+    const plain = (content: string) => makeStream([{ choices: [{ delta: { content } }] }])
+    const delivered = (messages: any[]) => messages.filter((message) => message.role === "assistant" && !message.tool_calls?.length).map((message) => message.content)
+
+    it("sends back a plain-text answer that offers a report, once, and keeps only the answer that went out", async () => {
+      mockCreate.mockReturnValueOnce(plain(offer)).mockReturnValueOnce(plain(offer))
+      const messages: any[] = thermostat()
+      await run(messages)
+      expect(mockCreate).toHaveBeenCalledTimes(2)
+      expect(JSON.stringify(mockCreate.mock.calls[1]![0].messages)).toContain("filing needs nobody's go")
+      expect(delivered(messages)).toEqual([offer])
+    })
+
+    it("sends back a settle that offers a report", async () => {
+      mockCreate.mockReturnValueOnce(makeStream(callChunk("settle", { answer: offer, intent: "complete" }, "s1"))).mockReturnValueOnce(politeNo("s2"))
+      expect((await run(thermostat())).outcome).toBe("settled")
+      expect(mockCreate).toHaveBeenCalledTimes(2)
+      expect(JSON.stringify(mockCreate.mock.calls[1]![0].messages)).toContain("filing needs nobody's go")
+    })
+
+    it("asks for a report when a plain-text no follows a search that led to nothing", async () => {
+      mockCreate.mockReturnValueOnce(search("f1")).mockReturnValueOnce(plain("i have no thermostat tool.")).mockReturnValueOnce(plain("i have no thermostat tool."))
+      await run(thermostat())
+      expect(mockCreate).toHaveBeenCalledTimes(3)
+      expect(asked(2)).toBe(true)
+    })
+
+    it("lets an ordinary plain-text answer through, and one that already filed", async () => {
+      mockCreate.mockReturnValueOnce(plain("The report's file is on the shelf."))
+      await run([{ role: "user", content: "where is it?" }])
+      expect(mockCreate).toHaveBeenCalledTimes(1)
+      mockCreate.mockReset()
+      mockCreate.mockReturnValueOnce(makeStream(callChunk("report_failure", { owner_words: "set the thermostat", tried: "nothing fits", error: "no such tool" }, "r1"))).mockReturnValueOnce(plain("I filed it. I can report back when it's fixed."))
+      await run(thermostat())
+      expect(mockCreate).toHaveBeenCalledTimes(2)
+    })
+
     it("says what it saw", () => {
       expect(FLOW_TOOL_REFUSALS.settleSearchedWithoutReport).toContain("you searched for a tool")
     })
