@@ -2416,9 +2416,9 @@ impl Daemon {
         Ok(tools.execute(call, &ctx))
     }
 
-    /// Makes a `send_message` call another of the agent's machines left for this one. The policy
-    /// there let it through.
-    pub(crate) fn send_for_another(
+    /// Makes a call another of the agent's machines left for this one. The policy there let it
+    /// through.
+    pub(crate) fn call_for_another(
         &self,
         call: &heart::copies::Call,
     ) -> std::result::Result<String, String> {
@@ -2430,13 +2430,13 @@ impl Daemon {
             subagent_depth: 0,
             action_key: Some(call.id.clone()),
         };
-        let send = ouro_core::ToolCall {
+        let made = ouro_core::ToolCall {
             id: call.id.clone(),
-            name: "send_message".into(),
+            name: call.tool.tool().into(),
             input: call.input.clone(),
         };
         let state = self.ensure_state().map_err(|e| e.to_string())?;
-        let out = state.base_tools.execute(&send, &ctx);
+        let out = state.base_tools.execute(&made, &ctx);
         if out.is_error {
             Err(out.content)
         } else {

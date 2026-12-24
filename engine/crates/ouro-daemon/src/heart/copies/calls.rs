@@ -1,4 +1,5 @@
-//! Messages one machine sends through a sense that only another of the agent's machines has.
+//! Calls one of the agent's machines makes on another: a message for a sense only that one has, or
+//! an end to a watch whose job runs there.
 //!
 //! The sending copy names the machine that has the sense and leaves the call for it on the
 //! bundle's git remote, sealed like the notes. That machine makes the call as its own daemon
@@ -9,6 +10,7 @@
 
 use super::*;
 use crate::hands::tools::sent_key;
+use crate::heart::monitors::ANOTHER_MACHINE;
 use ouro_arc::SENT_ELSEWHERE;
 use ouro_core::{CancelToken, Trust};
 use std::collections::HashMap;
@@ -30,10 +32,12 @@ const WAIT: u64 = SILENT + BEAT;
 /// judgement: long enough for an agent to come back to it, short of tomorrow's "good morning".
 const SAME_CALL: u64 = 20 * 60 * MINUTE;
 
-/// A `send_message` for another machine to make.
+/// A call for another machine to make.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Call {
     pub id: String,
+    #[serde(default)]
+    pub tool: For,
     /// The machine that makes it, and what people call it.
     to: String,
     to_name: String,
@@ -47,6 +51,45 @@ pub struct Call {
     at_ms: u64,
     /// When it was last left for the other machine.
     left_ms: u64,
+}
+
+/// The tools one machine can use on another. A call for any other can't be read.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum For {
+    #[default]
+    SendMessage,
+    CancelScheduledTask,
+}
+
+impl For {
+    pub fn tool(self) -> &'static str {
+        match self {
+            Self::SendMessage => "send_message",
+            Self::CancelScheduledTask => "cancel_scheduled_task",
+        }
+    }
+}
+
+/// How a call that was left for another machine ended.
+enum End {
+    Said(Result<String, NoReceipt>),
+    /// This try never got there, and why.
+    Never(String),
+    /// A message was taken back, for this machine sends none now.
+    Paused,
+    Silent,
+}
+
+/// A watch another machine keeps.
+pub struct Watch {
+    /// The machine, as people call it.
+    pub on: String,
+    /// Whether it still runs there, when that is known.
+    pub runs: Option<bool>,
+    /// It is up, but its build takes no call to end a watch.
+    too_old: bool,
+    machine: Option<String>,
 }
 
 /// `session` as another machine knows it, never taken for one of its own.
@@ -188,46 +231,150 @@ impl Copies {
             }
         };
         call.trust = call.trust.min(trust);
-        call.left_ms = now;
+        match self.ask(&mut call, cancel) {
+            End::Said(Ok(receipt)) => Ok(self.keep_receipt(&call, key, &receipt)),
+            // Only once that machine can't find it again.
+            End::Said(Err(e)) if e.never_sent && self.withdraw(&call) => Err(e),
+            End::Said(Err(e)) if e.never_sent => Err(NoReceipt::unknown(e.why)),
+            End::Said(Err(e)) => Err(e),
+            End::Never(why) if !asked && self.withdraw(&call) => Err(NoReceipt::unsent(format!(
+                "{} has `{sense}`, but the message couldn't be handed to it ({why})",
+                call.to_name
+            ))),
+            End::Paused => Err(NoReceipt::unknown(format!(
+                "outbound messaging is paused, and {} hasn't said whether it sent this",
+                call.to_name
+            ))),
+            End::Never(_) | End::Silent => Err(NoReceipt::unknown(format!(
+                "{} has `{sense}` and hasn't said whether it sent this",
+                call.to_name
+            ))),
+        }
+    }
+
+    /// Where watch `id`, which `machine` keeps, is, and whether it still runs. A watch may have
+    /// been copied before it said whose it is, so the machine that lists it is the one, or else
+    /// the only other there is.
+    pub fn watch(&self, machine: &str, id: &str) -> Watch {
+        let (state, now) = (lock(&self.state), self.clock.now_ms());
+        let lists = |p: &Peer| p.note.watches.as_ref().map(|w| w.iter().any(|w| w == id));
+        let up = |p: &&Peer| p.alive(now);
+        let running = state
+            .peers
+            .values()
+            .filter(up)
+            .find(|p| lists(p) == Some(true));
+        // Only when every other copy is known is the one there is the one it must be.
+        let only = machine == ANOTHER_MACHINE && state.peers.len() == 1 && state.unread.is_empty();
+        let only = state.peers.values().next().filter(|_| only);
+        let named = running.or_else(|| state.peers.get(machine));
+        let Some(peer) = named.or(only) else {
+            return Watch {
+                on: machine.into(),
+                runs: None,
+                too_old: false,
+                machine: None,
+            };
+        };
+        let runs = lists(peer).filter(|_| peer.alive(now));
+        Watch {
+            on: peer.note.name.clone(),
+            runs,
+            too_old: peer.alive(now) && runs.is_none(),
+            machine: runs.map(|_| peer.note.machine.clone()),
+        }
+    }
+
+    /// Has the machine that keeps `watch` cancel it, which ends its job too. Asking again is safe.
+    pub fn cancel_watch(
+        &self,
+        watch: &Watch,
+        id: &str,
+        session: &str,
+        trust: Trust,
+        cancel: &CancelToken,
+    ) -> Result<(), String> {
+        let _within = cancel.within(Duration::from_millis(WAIT) + GIT_LIMIT);
+        let on = &watch.on;
+        let again = "To try again, cancel it again.";
+        if watch.too_old {
+            return Err(format!(
+                "Not cancelled. This watch belongs to {on}, whose Ouro is too old to end it for \
+                 another machine, so its job may still be running there. Update Ouro there."
+            ));
+        }
+        let Some(to) = &watch.machine else {
+            return Err(format!(
+                "Not cancelled. This watch belongs to {on}, which can't be reached now, so its \
+                 job may still be running there. {again}"
+            ));
+        };
+        let now = self.clock.now_ms();
+        let hash = Sha256::digest(format!("{}\ncancel\n{id}\n{now}", self.place.machine));
+        let mut call = Call {
+            id: hash[..16].iter().map(|b| format!("{b:02x}")).collect(),
+            tool: For::CancelScheduledTask,
+            to: to.clone(),
+            to_name: on.clone(),
+            from: self.place.machine.clone(),
+            session: abroad(session),
+            trust,
+            input: json!({"id": id}),
+            key: String::new(),
+            at_ms: now,
+            left_ms: now,
+        };
+        let end = self.ask(&mut call, cancel);
+        self.forget(&call);
+        match end {
+            End::Said(Ok(_)) => {
+                // Its next note says so too.
+                let mut state = lock(&self.state);
+                let peer = state.peers.get_mut(to);
+                if let Some(watches) = peer.and_then(|p| p.note.watches.as_mut()) {
+                    watches.retain(|w| w != id);
+                }
+                Ok(())
+            }
+            End::Said(Err(e)) => Err(format!("Not cancelled: {on} runs it, and said: {}", e.why)),
+            End::Never(why) => Err(format!(
+                "Not cancelled. This watch is still running on {on}, which couldn't be told \
+                 ({why}). {again}"
+            )),
+            End::Paused | End::Silent => Err(format!(
+                "{on} runs this watch and hasn't said that it stopped it, so it may still be \
+                 running there. {again}"
+            )),
+        }
+    }
+
+    /// Leaves `call` for its machine and waits for how it ends.
+    fn ask(&self, call: &mut Call, cancel: &CancelToken) -> End {
+        call.left_ms = self.clock.now_ms();
         let at = format!("{CALLS}{}/{}", call.to, call.id);
         let mut left = Err(String::new());
         let began = std::time::Instant::now();
         loop {
             if left.is_err() {
-                left = self.leave(&at, &call);
+                left = self.leave(&at, call);
             }
-            match self.answer_to(&call) {
-                Some(Ok(receipt)) => return Ok(self.keep_receipt(&call, key, &receipt)),
-                // Only once that machine can't find it again.
-                Some(Err(e)) if e.never_sent && self.withdraw(&call) => return Err(e),
-                Some(Err(e)) if e.never_sent => return Err(NoReceipt::unknown(e.why)),
-                Some(Err(e)) => return Err(e),
-                None => {}
+            if let Some(said) = self.answer_to(call) {
+                return End::Said(said);
             }
             let late = self.waited(call.left_ms, began);
-            let paused = self.paused(sense);
+            let sense = call.input["sense"].as_str().unwrap_or_default().trim();
+            let paused = call.tool == For::SendMessage && self.paused(sense);
             if late || paused || self.ends(cancel) {
                 // Only this machine takes a call off, so one that isn't there never was.
                 let seen = self.calls_git(&["ls-remote", &self.place.remote, &at]);
                 let never = seen.is_ok_and(|refs| refs.is_empty());
                 self.take_back(&at);
-                return Err(match left {
+                return match left {
                     // One still on its way would be refused by now.
-                    Err(why) if late && never && !asked && self.withdraw(&call) => {
-                        NoReceipt::unsent(format!(
-                            "{} has `{sense}`, but the message couldn't be handed to it ({why})",
-                            call.to_name
-                        ))
-                    }
-                    _ if paused => NoReceipt::unknown(format!(
-                        "outbound messaging is paused, and {} hasn't said whether it sent this",
-                        call.to_name
-                    )),
-                    _ => NoReceipt::unknown(format!(
-                        "{} has `{sense}` and hasn't said whether it sent this",
-                        call.to_name
-                    )),
-                });
+                    Err(why) if late && never => End::Never(why),
+                    _ if paused => End::Paused,
+                    _ => End::Silent,
+                };
             }
             std::thread::sleep(LOOK_FOR_ANSWER);
         }
@@ -349,6 +496,7 @@ impl Copies {
         let (to, to_name) = before.map_or(has, Ok).map_err(NoReceipt::unsent)?;
         let call = Call {
             id,
+            tool: For::SendMessage,
             to,
             to_name,
             from: self.place.machine.clone(),
@@ -418,9 +566,15 @@ impl Copies {
                     let host = daemon.sense_host();
                     let old = self.clock.now_ms().saturating_sub(call.left_ms);
                     let said = if old >= SILENT {
+                        if call.tool == For::CancelScheduledTask {
+                            // Its sender can't tell whether an earlier try did it.
+                            continue;
+                        }
                         Err(format!("{} couldn't send this in time", self.place.name))
-                    } else if host.as_ref().is_some_and(|h| h.is_connected(sense)) {
-                        daemon.send_for_another(&call)
+                    } else if call.tool == For::CancelScheduledTask
+                        || host.as_ref().is_some_and(|h| h.is_connected(sense))
+                    {
+                        daemon.call_for_another(&call)
                     } else {
                         // It may only be connecting again.
                         continue;
@@ -434,6 +588,12 @@ impl Copies {
                         Some(!was_handed && row.is_none())
                     };
                     let said = said.map_err(|why| {
+                        if call.tool == For::CancelScheduledTask {
+                            return NoReceipt {
+                                why,
+                                never_sent: false,
+                            };
+                        }
                         let why = why.trim_end_matches('.');
                         if untried() == Some(true) {
                             NoReceipt::unsent(why)
