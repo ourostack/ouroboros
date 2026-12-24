@@ -68,7 +68,7 @@ use ouro_hands::{CompositeTools, JobManager, SkillTools, with_subagents};
 use ouro_mind::bundle::{BundleReload, BundleWatcher};
 use ouro_mind::prompt::{attach_turn_context, neutralize_turn_context_tags, turn_context_of};
 use ouro_mind::{
-    Bundle, BundleError, ContextBudget, Diagnostic, LaneName, Severity, trim_messages,
+    Bundle, BundleError, ContextBudget, Diagnostic, LaneName, RepairActor, Severity, trim_messages,
 };
 use ouro_providers::wire::is_context_overflow;
 use ouro_providers::{
@@ -2716,7 +2716,20 @@ impl Daemon {
         // What turns will run: a broken `hooks.json` stops every turn.
         let hooks = match self.load_hooks() {
             Ok((hooks, skipped)) => {
-                checks.push(json!({"check": "hooks_load", "ok": true}));
+                checks.push(json!({"check": "hooks_load", "ok": skipped.is_empty()}));
+                diagnostics.extend(skipped.iter().map(|(plugin, error)| {
+                    Diagnostic::new(
+                        Severity::Error,
+                        "plugin_hooks_skipped",
+                        format!(
+                            "plugin `{plugin}` is on, but turns run without its hooks: {error}"
+                        ),
+                        RepairActor::AgentRunnable,
+                        format!(
+                            "fix or reinstall `{plugin}`; its hooks run again from the next turn"
+                        ),
+                    )
+                }));
                 let skipped: Vec<Value> = skipped
                     .into_iter()
                     .map(|(plugin, error)| json!({"plugin": plugin, "error": error}))
