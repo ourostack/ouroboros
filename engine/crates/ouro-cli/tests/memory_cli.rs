@@ -1276,3 +1276,39 @@ fn friction_add_refuses_a_missing_or_unknown_severity_and_says_when_it_cannot_wr
         "{v}"
     );
 }
+
+#[test]
+fn peer_board_says_what_each_agent_gets_and_what_stays_off() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = bundle(dir.path());
+    let args = ["peer-board", "--bundle", root.to_str().unwrap()];
+    let shown = |left: &Value| {
+        write(&root, "state/senses/a2a/board.json", &left.to_string());
+        let out = call(&args);
+        assert_eq!(out.exit, EXIT_DONE, "{out:?}");
+        out.stdout
+    };
+    assert!(
+        call(&args)
+            .stdout
+            .contains("no agent in Family gets a board")
+    );
+
+    let mut left = json!({
+        "boards": {"did:key:z6MkPeer": {"cards": [{"id": "home/boat"}, {"id": "home/shed"}],
+            "lessons": ["- Look twice."], "limits": []}},
+        "names": {"did:key:z6MkPeer": "Biscuit"},
+        "kept_off": {"by": ["job/", "Blue Harbor"], "cards": ["job/offer"], "lessons": 2, "limits": 1},
+    });
+    assert_eq!(
+        shown(&left),
+        "Biscuit gets 2 cards (home/boat, home/shed), 1 lesson, 0 limits with each message\n\
+         kept off by `senses.a2a.keepOffBoard` (job/, Blue Harbor): 1 card (job/offer), 2 lessons, \
+         1 limit\n"
+    );
+    assert_eq!(call_json(&args).1["data"], left);
+    left["kept_off"]["by"] = json!([]);
+    assert!(shown(&left).contains("nothing is kept off; list a track"));
+    left["kept_off"]["by"] = Value::Null;
+    assert!(shown(&left).contains("everything is kept off"));
+}

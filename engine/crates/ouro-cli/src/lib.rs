@@ -28,6 +28,7 @@ mod memory;
 mod memory_cli;
 mod models_cli;
 mod ouro_update;
+mod peer_board_cli;
 mod restart_cli;
 mod serve;
 mod serve_v1;
@@ -402,6 +403,18 @@ const COMMANDS: &[Command] = &[
             "watch_ended",
         ],
         example: "ouro-v2 flight AS342 2026-12-24 --from TPA --agent me",
+    },
+    Command {
+        name: "peer-board",
+        aliases: &[],
+        summary: "Show what each message to an agent in Family carries beside its words (cards, lessons, limits) and what `senses.a2a.keepOffBoard` in agent.json keeps off",
+        effect: AxEffect::Private,
+        read_only: true,
+        protocol: false,
+        args: &[],
+        flags: &[BUNDLE, AGENT],
+        refusals: &["bundle_unreadable"],
+        example: "ouro-v2 peer-board --agent me --json",
     },
     Command {
         name: "doctor",
@@ -4207,6 +4220,7 @@ fn execute(
         "restart" => restart_cli::run(p, &daemon),
         "cancel" => cancel_cli::run(p, &daemon),
         "flight" => flight_cli::run(p, &daemon, stdout),
+        "peer-board" => peer_board_cli::run(&daemon, agent),
         "doctor" if has(p, "fix") => {
             doctor_fix::run(&daemon, agent, has(p, "dry-run"), has(p, "probe"))
         }

@@ -289,7 +289,7 @@ fn closed(status: &str) -> bool {
 }
 
 /// `text` as its bare words, so that a quote is found however it was wrapped or escaped.
-fn plain(text: &str) -> String {
+pub(super) fn plain(text: &str) -> String {
     let mut out = String::from(" ");
     for word in text.split(|c: char| !c.is_alphanumeric()) {
         if !word.is_empty() {

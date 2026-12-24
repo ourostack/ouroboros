@@ -1,0 +1,2 @@
+- An agent on ouro-v2 can keep a kind of work off the board its messages carry to other agents in Family. List it once in `agent.json` under `senses.a2a.keepOffBoard`, as `["job/", "Blue Harbor"]`: a track, or a name or word. Every card, lesson and limit about it stays out of the message, including cards made later. The message itself always goes.
+- `ouro-v2 peer-board` shows what each agent gets with a message and what is kept off.
