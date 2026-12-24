@@ -5837,12 +5837,15 @@ mod tests {
         // A daemon from before it could be told.
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap().to_string();
+        // Open until it's read: on macOS ureq panics when the other end has already closed.
+        let (keep, _open) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
             let (mut client, _) = listener.accept().unwrap();
             let _ = client.read(&mut [0; 4096]);
             let _ = client.write_all(
                 b"HTTP/1.1 404 Not Found\r\ncontent-length: 2\r\nconnection: close\r\n\r\n{}",
             );
+            let _ = keep.send(client);
         });
         let descriptor =
             json!({"pid": 1, "addr": addr, "token": "t", "agent": "ada", "started_at_ms": 1});
