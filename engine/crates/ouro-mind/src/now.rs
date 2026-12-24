@@ -60,43 +60,20 @@ pub struct Sent {
 pub enum Since {
     /// They have sent no message since.
     Nothing { who: String },
-    /// They have sent one since, which may be about something else.
-    Wrote { who: String, ago_ms: u64 },
+    /// The first message they have sent since, which may be about something else.
+    Wrote {
+        who: String,
+        words: String,
+        /// The transport's id for it, where it gave one.
+        id: Option<String>,
+        ago_ms: u64,
+    },
     /// They replied to that very message, or reacted to it.
     Answered {
         who: String,
         reaction: Option<String>,
         ago_ms: u64,
     },
-}
-
-impl std::fmt::Display for Since {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Nothing { who } => write!(
-                f,
-                "no message from {} since, so not known to be seen",
-                clean(who)
-            ),
-            Self::Wrote { who, ago_ms } => write!(
-                f,
-                "{} has written since, {} ago, maybe about something else",
-                clean(who),
-                ago(*ago_ms)
-            ),
-            Self::Answered {
-                who,
-                reaction,
-                ago_ms,
-            } => {
-                let how = match reaction {
-                    Some(name) => format!("reacted \"{}\"", clean(name)),
-                    None => "replied".into(),
-                };
-                write!(f, "{} {how} to it {} ago", clean(who), ago(*ago_ms))
-            }
-        }
-    }
 }
 
 /// An open promise that is coming due, or that nothing is keeping.
@@ -359,7 +336,7 @@ impl NowBoard {
             } else {
                 format!(" by {}", self.named(&s.by))
             };
-            let since = s.since.iter().map(|since| format!("; {since}"));
+            let since = s.since.iter().map(|s| format!("; {}", self.since(s)));
             format!(
                 "- sent {} ago to {}{by}: \"{}\"{}",
                 ago(s.ago_ms),
@@ -391,6 +368,42 @@ impl NowBoard {
             )
         });
         sent.chain(rested).chain(earlier).collect()
+    }
+
+    fn since(&self, since: &Since) -> String {
+        match since {
+            Since::Nothing { who } => format!(
+                "no message from {} since, so not known to be seen",
+                clean(who)
+            ),
+            Since::Wrote {
+                who,
+                words,
+                id,
+                ago_ms,
+            } => {
+                // Only Family can peek, and only they read a board that isn't the gist.
+                let id = id.iter().filter(|_| !self.gist);
+                format!(
+                    "{} has written since, maybe about something else; first, {} ago: \"{}\"{}",
+                    clean(who),
+                    ago(*ago_ms),
+                    self.quote(words),
+                    id.map(|id| format!(" [{}]", clean(id))).collect::<String>()
+                )
+            }
+            Since::Answered {
+                who,
+                reaction,
+                ago_ms,
+            } => {
+                let how = match reaction {
+                    Some(name) => format!("reacted \"{}\"", clean(name)),
+                    None => "replied".into(),
+                };
+                format!("{} {how} to it {} ago", clean(who), ago(*ago_ms))
+            }
+        }
     }
 
     /// A session by name and id. The gist has no use for the id, which can be a phone number.

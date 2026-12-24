@@ -1,0 +1,1 @@
+When someone has written since an agent's message, the now board on ouro-v2 quotes the first thing they wrote, with its id for `peek_session`, so the agent reads their words instead of looking them up. It still says they may be about something else.
