@@ -23,7 +23,6 @@ mod os;
 mod sealed;
 
 pub use file::{FileKeyStore, KeyMove, copy_key_file, move_key_file, v1_client_identity_file};
-pub(crate) use file::{key_file_text, seed_for_did};
 pub use os::{KeychainKind, KeychainTool, OsKeychainKeyStore, SystemKeychainTool, ToolOutput};
 pub use sealed::{MachineIdReader, SealedKeyStore};
 

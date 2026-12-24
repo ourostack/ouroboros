@@ -22,6 +22,7 @@ ouro-mind.workspace = true
 ouro-providers.workspace = true
 ouro-daemon.workspace = true
 ouro-mcp.workspace = true
+ouro-vault.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
@@ -30,6 +31,7 @@ zeroize.workspace = true
 tempfile.workspace = true
 
 [dev-dependencies]
+ouro-vault = { workspace = true, features = ["stand-in"] }
 rusqlite.workspace = true
 tiny_http = "0.12"
 

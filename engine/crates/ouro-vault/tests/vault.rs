@@ -1,0 +1,344 @@
+//! An agent's vault against a stand-in server, with a vault `ouro` encrypted and one it reads.
+
+use ouro_vault::stand_in::StandIn;
+use ouro_vault::{Address, AgentVault, StoreKind, Unlocks, VaultErrorKind, copies_key_is_valid};
+use serde_json::{Value, json};
+use std::time::Duration;
+
+const EMAIL: &str = "ada@ouro.bot";
+
+/// A vault `ouro`'s own TypeScript client encrypted.
+fn written_by_ouro() -> Value {
+    serde_json::from_str(include_str!("fixtures/written-by-ouro.json")).unwrap()
+}
+
+fn home() -> tempfile::TempDir {
+    tempfile::tempdir().unwrap()
+}
+
+fn password(vault: &AgentVault, name: &str) -> Option<String> {
+    let item = vault.item(name).unwrap()?;
+    Some(item.password.to_string())
+}
+
+/// Shared logins of the account in [`written_by_ouro`], asked by an agent whose own vault names it.
+fn sharing(home: &std::path::Path) -> (StandIn, StandIn, AgentVault) {
+    let written = written_by_ouro();
+    let bitwarden = StandIn::holding(&written);
+    let own = StandIn::start(EMAIL, &format!("pw {}", home.display()));
+    own.put(
+        "ops/bitwarden/ada",
+        written["email"].as_str().unwrap(),
+        written["password"].as_str().unwrap(),
+    );
+    own.put("ops/bitwarden/ada/api-key", "user.1", "client-secret");
+    let vault = own.vault(home, "ada").with_bitwarden(&bitwarden.url);
+    (own, bitwarden, vault)
+}
+
+#[test]
+fn it_reads_a_vault_ouro_wrote() {
+    let (home, server) = (home(), StandIn::holding(&written_by_ouro()));
+    let vault = server.vault(home.path(), "ada");
+    let plain = vault.item("plain").unwrap().unwrap();
+    assert_eq!((&*plain.username, &**plain.password), ("u", "p ü"));
+    assert_eq!(password(&vault, "with its own key").as_deref(), Some("p2"));
+    assert_eq!(password(&vault, "PascalCase").as_deref(), Some("p3"));
+    assert_eq!(password(&vault, "deleted"), None);
+    assert_eq!(password(&vault, "npm"), None, "an organization's");
+}
+
+#[test]
+fn a_copilot_credential_is_saved_in_ouros_record_and_replaced_in_place() {
+    let (home, server) = (home(), StandIn::start(EMAIL, "one"));
+    let vault = server.vault(home.path(), "ada");
+    assert!(vault.copilot_credential().unwrap().is_none());
+    vault.save_copilot_credential("ghu_first\n").unwrap();
+    assert_eq!(
+        **vault.copilot_credential().unwrap().unwrap(),
+        *r#"{"githubToken":"ghu_first"}"#
+    );
+    vault
+        .save_copilot_credential(r#"{"token":"ghu_second","base_url":"https://x.example"}"#)
+        .unwrap();
+    let read: Value = serde_json::from_str(&vault.copilot_credential().unwrap().unwrap()).unwrap();
+    assert_eq!(
+        read,
+        json!({"githubToken": "ghu_second", "baseUrl": "https://x.example"})
+    );
+    let record = password(&vault, "providers/github-copilot").unwrap();
+    let record: Value = serde_json::from_str(&record).unwrap();
+    assert_eq!(record["schemaVersion"], 1);
+    assert_eq!(record["credentials"], json!({"githubToken": "ghu_second"}));
+    assert_eq!(record["updatedAt"], record["provenance"]["updatedAt"]);
+    assert_eq!(
+        server.account().sync["ciphers"].as_array().unwrap().len(),
+        1
+    );
+
+    for (text, why) in [
+        (r#"{"token":"t","refresh":"r"}"#, "not refresh"),
+        (r#"{"base_url":"https://x"}"#, "has no token"),
+        ("{", "not readable JSON"),
+    ] {
+        let said = vault.save_copilot_credential(text).unwrap_err().to_string();
+        assert!(said.contains(why), "{said}");
+    }
+}
+
+#[test]
+fn a_copilot_record_that_is_wrong_or_there_twice_is_not_used() {
+    for (records, why) in [
+        (
+            vec![r#"{"kind":"provider-credential","provider":"minimax"}"#],
+            "not one ouro wrote",
+        ),
+        (vec!["ghu_bare"], "not one ouro wrote"),
+        (vec!["{}", "{}"], "more than one"),
+    ] {
+        let (home, server) = (home(), StandIn::start(EMAIL, why));
+        for record in records {
+            server.put("providers/github-copilot", "", record);
+        }
+        let vault = server.vault(home.path(), "ada");
+        let said = vault.copilot_credential().unwrap_err().to_string();
+        assert!(said.contains(why), "{said}");
+    }
+}
+
+#[test]
+fn an_item_changed_elsewhere_since_it_was_read_is_not_overwritten() {
+    let (home, server) = (home(), StandIn::start(EMAIL, "changed"));
+    let vault = server.vault(home.path(), "ada");
+    vault.save_copilot_credential("ghu_first").unwrap();
+    let refusal = json!({"message": "The cipher you are updating is out of date."});
+    server.account().instead = vec![("/api/ciphers/", 400, refusal)];
+    let said = vault.save_copilot_credential("ghu_second").unwrap_err();
+    assert!(said.to_string().contains("HTTP 400"), "{said}");
+    let kept = vault.copilot_credential().unwrap().unwrap();
+    assert!(kept.contains("ghu_first"));
+}
+
+#[test]
+fn the_copies_key_is_the_vaults_then_this_machines_then_a_new_one() {
+    let (home, server) = (home(), StandIn::start(EMAIL, "copies"));
+    let vault = server.vault(home.path(), "ada");
+    let here = "MDEyMzQ1Njc4OTAxMjM0NTY3ODkwMTIzNDU2Nzg5MDE=";
+    assert_eq!(
+        **vault.copies_key(Some(&format!("{here}\n"))).unwrap(),
+        *here
+    );
+    assert_eq!(
+        password(&vault, "runtime/copies-key").as_deref(),
+        Some(here)
+    );
+    let other = "ICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICA=";
+    assert_eq!(**vault.copies_key(Some(other)).unwrap(), *here);
+
+    let fresh = StandIn::start(EMAIL, "copies");
+    let vault = fresh.vault(home.path(), "ada");
+    let made = vault.copies_key(Some("not a key")).unwrap();
+    assert!(copies_key_is_valid(&made));
+    assert_eq!(vault.copies_key(None).unwrap(), made);
+
+    let damaged = StandIn::start(EMAIL, "copies");
+    damaged.put("runtime/copies-key", "", "damaged");
+    let vault = damaged.vault(home.path(), "ada");
+    let said = vault.copies_key(Some(here)).unwrap_err().to_string();
+    assert!(said.contains("is not a key"), "{said}");
+}
+
+#[test]
+fn an_item_that_cannot_be_read_is_never_taken_for_none() {
+    let (home, server) = (home(), StandIn::start(EMAIL, "unreadable"));
+    server.put("runtime/copies-key", "", "x");
+    let elsewhere = StandIn::holding(&written_by_ouro());
+    let foreign = elsewhere.account().sync["ciphers"][0]["name"].clone();
+    server.account().sync["ciphers"][0]["name"] = foreign;
+    let vault = server.vault(home.path(), "ada");
+    let said = vault.copies_key(None).unwrap_err().to_string();
+    assert!(
+        said.contains("whether it has runtime/copies-key is unknown"),
+        "{said}"
+    );
+    assert_eq!(server.asked("/api/ciphers"), 0);
+}
+
+#[test]
+fn an_a2a_key_comes_back_for_its_own_identity_only() {
+    let (home, server) = (home(), StandIn::start(EMAIL, "a2a"));
+    let vault = server.vault(home.path(), "ada");
+    let did = "did:key:z6MkfirstKey";
+    assert!(vault.a2a_seed(did).unwrap().is_none());
+    vault.save_a2a_seed(did, &[7; 32]).unwrap();
+    assert_eq!(**vault.a2a_seed(did).unwrap().unwrap(), [7; 32]);
+    let writes = server.asked("/api/ciphers");
+    vault.save_a2a_seed(did, &[7; 32]).unwrap();
+    assert_eq!(server.asked("/api/ciphers"), writes, "already kept");
+    assert!(vault.a2a_seed("did:key:z6Mkother").unwrap().is_none());
+    assert!(vault.a2a_seed("did:web:x").is_err());
+}
+
+#[test]
+fn a_refused_unlock_is_sent_once_and_a_person_is_told_the_fix() {
+    let (home, server) = (home(), StandIn::start(EMAIL, "right"));
+    server.account().password = "wrong".into();
+    let vault = server.vault(home.path(), "ada");
+    for _ in 0..2 {
+        let said = vault.item("x").unwrap_err();
+        assert_eq!(said.kind, VaultErrorKind::WrongSecret);
+        let said = said.to_string();
+        assert!(said.contains("`ouro vault unlock --agent ada`"), "{said}");
+        assert!(!said.contains("You sent secrets"), "{said}");
+    }
+    assert_eq!(server.asked("/connect/token"), 1);
+}
+
+#[test]
+fn a_machine_without_an_unlock_says_who_opens_the_vault() {
+    let home = home();
+    let unlocks = Unlocks::in_one_store(home.path().into(), StoreKind::PlaintextFile);
+    let vault = AgentVault::at(
+        unlocks,
+        Address::new("ada", Some("http://127.0.0.1:9"), EMAIL),
+    );
+    let said = vault.item("x").unwrap_err();
+    assert_eq!(said.kind, VaultErrorKind::Locked);
+    assert!(
+        said.to_string().contains("ouro vault unlock --agent ada"),
+        "{said}"
+    );
+}
+
+#[test]
+fn a_token_the_server_ended_is_replaced_and_a_passing_failure_asked_again() {
+    let (home, server) = (home(), StandIn::start(EMAIL, "ended"));
+    server.put("x", "", "1");
+    let vault = server.vault(home.path(), "ada");
+    assert_eq!(password(&vault, "x").as_deref(), Some("1"));
+    server.account().end_sessions();
+    assert_eq!(password(&vault, "x").as_deref(), Some("1"));
+    assert_eq!(server.asked("/connect/token"), 2);
+    server.account().instead = vec![("/api/sync", 503, Value::Null)];
+    assert_eq!(password(&vault, "x").as_deref(), Some("1"));
+}
+
+#[test]
+fn an_account_v2_cannot_open_says_so() {
+    let (home, server) = (home(), StandIn::start(EMAIL, "argon"));
+    server.account().kdf = 1;
+    let said = server.vault(home.path(), "ada").item("x").unwrap_err();
+    assert_eq!(said.kind, VaultErrorKind::Unsupported);
+}
+
+#[test]
+fn a_slow_vault_is_left_when_time_is_up() {
+    let silent = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}", silent.local_addr().unwrap());
+    let (home, server) = (home(), StandIn::start(EMAIL, "slow"));
+    let saved = server.vault(home.path(), "ada");
+    assert_eq!(saved.agent(), "ada");
+    let file = home.path().join("x");
+    let unlocks = Unlocks::in_one_store(file, StoreKind::PlaintextFile);
+    let at = Address::new("ada", Some(&url), EMAIL);
+    unlocks.save(&at, "slow").unwrap();
+    let vault = AgentVault::at(unlocks, at);
+    let said = vault.within(Duration::from_millis(50), |v| v.item("x"));
+    assert!(
+        said.unwrap_err()
+            .to_string()
+            .contains("did not answer in time")
+    );
+}
+
+#[test]
+fn a_save_nobody_waits_for_any_more_writes_nothing() {
+    let (home, server) = (home(), StandIn::start(EMAIL, "too late"));
+    let vault = server.vault(home.path(), "ada");
+    // The server answers nothing while its account is held.
+    let held = server.account();
+    let saved = vault.within(Duration::from_millis(200), |v| {
+        v.save_copilot_credential("ghu_late")
+    });
+    assert!(saved.unwrap_err().to_string().contains("in time"));
+    drop(held);
+    for _ in 0..200 {
+        if server.asked("/api/sync") > 0 {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    // This waits its turn behind the save.
+    assert!(vault.copilot_credential().unwrap().is_none());
+    assert_eq!(server.asked("/api/ciphers"), 0);
+}
+
+#[test]
+fn shared_logins_are_listed_without_passwords_and_found_by_name_or_host() {
+    let home = home();
+    let (_own, _bitwarden, vault) = sharing(home.path());
+    let said = vault.shared_login(" ").unwrap();
+    assert!(
+        !said.contains("gh-pass") && !said.contains("npm-pass"),
+        "{said}"
+    );
+    let said: Value = serde_json::from_str(&said).unwrap();
+    assert_eq!(said["account"], "Ada@Example.com");
+    assert_eq!(said["organizations"][0]["name"], "Family");
+    assert_eq!(
+        said["organizations"][0]["people"],
+        json!([
+            {"email": "ada@example.com", "name": "Ada", "membership": "confirmed"},
+            {"email": "new@example.com", "membership": "invited"},
+        ])
+    );
+    assert_eq!(
+        said["logins"][0],
+        json!({"name": "GitHub", "hosts": ["github.com"], "username": "octo"})
+    );
+    assert_eq!(said["logins"].as_array().unwrap().len(), 3, "not its own");
+
+    for asked in ["NPM", "npmjs.com", "https://registry.npmjs.com/login"] {
+        let said: Value = serde_json::from_str(&vault.shared_login(asked).unwrap()).unwrap();
+        assert_eq!(said["password"], "npm-pass", "{asked}");
+    }
+    let one: Value = serde_json::from_str(&vault.shared_login("github (octo)").unwrap()).unwrap();
+    assert_eq!(
+        (&one["password"], &one["notes"]),
+        (&json!("gh-pass"), &json!("2fa in app"))
+    );
+
+    let said = vault.shared_login("github.com").unwrap_err().to_string();
+    assert_eq!(
+        said,
+        r#"2 shared logins match "github.com": "GitHub (octo)", "GitHub (work)". Ask again with one exact name."#
+    );
+    let said = vault.shared_login("nothing").unwrap_err().to_string();
+    assert!(said.contains(r#"No shared login matches "nothing". Shared with Ada@Example.com: "GitHub" (github.com)"#), "{said}");
+}
+
+#[test]
+fn shared_logins_that_are_not_set_up_say_what_to_save() {
+    let (home, server) = (home(), StandIn::start(EMAIL, "no account"));
+    server.put("ops/bitwarden/ada", "ada@example.com", "pw");
+    let said = server
+        .vault(home.path(), "ada")
+        .shared_login("x")
+        .unwrap_err();
+    assert_eq!(said.kind, VaultErrorKind::NotSetUp);
+    let said = said.to_string();
+    assert!(
+        said.contains("its vault has no ops/bitwarden/ada/api-key. Save"),
+        "{said}"
+    );
+}
+
+#[test]
+fn an_unlock_is_only_for_the_agent_in_its_own_folder() {
+    let home = home();
+    let copy = home.path().join("ada.ouro");
+    std::fs::create_dir(&copy).unwrap();
+    let config = json!({"vault": {"email": EMAIL}}).to_string();
+    std::fs::write(copy.join("agent.json"), config).unwrap();
+    assert!(AgentVault::of(&copy).is_none());
+}

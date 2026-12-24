@@ -17,6 +17,7 @@ ALLOWED = {
     "ouro-core": set(),
     "ouro-arc": {"ouro-core"},
     "ouro-mind": {"ouro-core", "ouro-arc"},
+    "ouro-vault": {"ouro-core"},
     "ouro-providers": {"ouro-core"},
     "ouro-sandbox": {"ouro-core"},
     "ouro-mcp": {"ouro-core"},
@@ -31,6 +32,7 @@ ALLOWED = {
         "ouro-mcp",
         "ouro-sense-host",
         "ouro-sense-sdk",
+        "ouro-vault",
     },
     "ouro-sense-sdk": {"ouro-core"},
     "ouro-chat-sense": {"ouro-sense-sdk"},
@@ -43,8 +45,9 @@ ALLOWED = {
     "sense-telegram": {"ouro-sense-sdk", "ouro-chat-sense"},
     "sense-mail": {"ouro-sense-sdk"},
     "sense-voice": {"ouro-sense-sdk", "ouro-voice-sense"},
-    "sense-a2a": {"ouro-core", "ouro-sense-sdk"},
-    "ouro-cli": {"ouro-core", "ouro-arc", "ouro-mind", "ouro-providers", "ouro-daemon", "ouro-mcp"},
+    # a2a also keeps a copy of its key in the agent's vault.
+    "sense-a2a": {"ouro-core", "ouro-sense-sdk", "ouro-vault"},
+    "ouro-cli": {"ouro-core", "ouro-arc", "ouro-mind", "ouro-providers", "ouro-daemon", "ouro-mcp", "ouro-vault"},
     # Layer 5 (CI & verification): strictly acyclic downward edges only.
     "ouro-sim": {"ouro-core", "ouro-arc", "ouro-mind", "ouro-sense-sdk", "ouro-sense-host"},
     "ouro-eval": {

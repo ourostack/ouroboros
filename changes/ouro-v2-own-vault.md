@@ -1,0 +1,2 @@
+- `ouro-v2` opens an agent's vault by itself. Getting back a lost GitHub Copilot credential, the key an agent's copies share, its A2A key and the logins people share with it no longer needs `ouro` or Node.js on that machine. It uses the unlock `ouro` already saved there, so nobody has to unlock anything again.
+- On Windows, `ouro-v2` can now also get the copies' key from the vault and read shared logins. Before, it could only read the Copilot credential.

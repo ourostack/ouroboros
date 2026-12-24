@@ -696,7 +696,7 @@ fn sync_line(sync: &Value) -> Line {
 }
 
 /// How to give every copy the key the others' notes are written with.
-const COPIES_KEY_FIX: &str = "the copies key is missing here or differs between machines. On each machine, unlock the vault with `ouro vault unlock --agent <name>`, update `ouro` if it doesn't know the next command, then run `ouro vault copies-key --agent <name>`: the copy uses the key within a minute. For an agent without a vault, copy `state/copies.key` in the bundle from one machine to the others";
+const COPIES_KEY_FIX: &str = "the copies key is missing here or differs between machines. On each machine, unlock the vault with `ouro vault unlock --agent <name>`: the copy takes the vault's key by itself within 15 minutes, or at its next start. For an agent without a vault, copy `state/copies.key` in the bundle from one machine to the others";
 
 /// The `waiting` line: due work that belongs to another machine, left undone because this copy
 /// can't hear whether that machine is up. `None` when none waits.
@@ -2317,7 +2317,11 @@ mod tests {
                 "can't reach the bundle's git remote",
                 "`git fetch`",
             ),
-            ("copy_unreadable", "can't read the notes", "copies-key"),
+            (
+                "copy_unreadable",
+                "can't read the notes",
+                "ouro vault unlock",
+            ),
         ] {
             d["waiting"] = json!([
                 {"what": "habit", "title": "heartbeat", "home": "old-mac", "why": why},
