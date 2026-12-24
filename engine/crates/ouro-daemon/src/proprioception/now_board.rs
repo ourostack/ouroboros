@@ -684,11 +684,17 @@ impl<'a> Labels<'a> {
         if person.kind.as_deref() == Some("agent") {
             return None;
         }
-        let wrote = local_time::last_wrote(self.arc, &person, None).ok()?;
+        let first = local_time::first_since(self.arc, &person, sent.at_ms).ok()?;
         let who = person.name;
-        Some(match wrote.filter(|at| *at > sent.at_ms) {
-            Some(at) => Since::Wrote {
+        Some(match first {
+            Some((at, payload)) => Since::Wrote {
                 who,
+                words: asked_text(&payload).unwrap_or_else(|| "[files]".into()),
+                id: match &payload["params"]["transport_meta"]["message_id"] {
+                    Value::Null => None,
+                    Value::String(id) => Some(id.clone()),
+                    id => Some(id.to_string()),
+                },
                 ago_ms: ago(at),
             },
             None => Since::Nothing { who },

@@ -555,13 +555,16 @@ fn a_sent_message_says_what_is_known_since() {
         clock.advance(MIN);
     };
     let looks = AtomicUsize::new(0);
-    let line = |id: &str| {
+    let board = || {
         let model = Recording(Mutex::new(Vec::new()));
         let mut req = TurnRequest::new("mcp:worker", "hi");
         req.trust = Trust::Family;
         req.inbound_key = Some(looks.fetch_add(1, Ordering::Relaxed).to_string());
         d.run_turn(&req, &model).unwrap();
-        let seen = turn_context(&model.0.lock().unwrap()[0]);
+        turn_context(&model.0.lock().unwrap()[0])
+    };
+    let line = |id: &str| {
+        let seen = board();
         let line = seen.lines().find(|l| l.contains(&format!("\"{id}\"")));
         let line = line.unwrap_or_else(|| panic!("{seen}"));
         line.split_once(&format!("\"{id}\"")).unwrap().1.to_string()
@@ -585,12 +588,18 @@ fn a_sent_message_says_what_is_known_since() {
     heard("other", "chat-sam", react("M0"));
     assert_eq!(line("M1"), unseen);
     // A later "ok", in any chat, may be about something else.
-    let group = json!({"transport_meta": {"is_group": true, "chat_name": "Book club"}});
+    let group = json!({"transport_meta": {"is_group": true, "chat_name": "Book club", "message_id": "ok-id"}});
     heard("ok", GROUP, group.clone());
     clock.advance(MIN);
+    // The first since is quoted, not the newest.
+    heard(
+        "bye",
+        "chat-sam",
+        json!({"content_blocks": [{"kind": "text", "text": "bye"}]}),
+    );
     assert_eq!(
         line("M1"),
-        "; Sam has written since, 1m ago, maybe about something else"
+        "; Sam has written since, maybe about something else; first, 1m ago: \"ok\" [ok-id]"
     );
     // A reaction or a reply to that very message is an answer, whatever they write after it.
     heard("heart", "chat-sam", react("M1"));
@@ -603,6 +612,18 @@ fn a_sent_message_says_what_is_known_since() {
     assert_eq!(line("M1"), "; Sam replied to it <1m ago");
     send("M2", "chat-sam");
     assert_eq!(line("M2"), unseen);
+
+    // One "ok" after two messages marks neither as answered.
+    send("M3", "chat-sam");
+    send("M4", "chat-sam");
+    heard("one-ok", "chat-sam", json!({}));
+    // Nor does one sent before them that arrives last hide it.
+    heard("late", "chat-sam", json!({"sent_at": T1430}));
+    let seen = board();
+    let since = "; Sam has written since, maybe about something else; first, <1m ago: \"ok\"";
+    for id in ["M3", "M4"] {
+        assert!(seen.contains(&format!("\"{id}\"{since}")), "{id}: {seen}");
+    }
 
     // A group shows only an answer.
     send("G1", GROUP);

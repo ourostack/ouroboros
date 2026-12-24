@@ -9,8 +9,9 @@
 use jiff::Timestamp;
 use jiff::tz::TimeZone;
 use ouro_arc::ArcStore;
-use ouro_sense_host::friends::{BundleFriends, FriendDirectory};
+use ouro_sense_host::friends::{BundleFriends, FriendDirectory, FriendRecord};
 use serde_json::Value;
+use std::cell::RefCell;
 use std::path::Path;
 
 /// A person's rhythm as the friends layer records it. Empty when there is no file yet.
@@ -359,13 +360,41 @@ pub(crate) fn sender_lines(
     lines
 }
 
-/// When `person` last wrote, in any chat, before `before_key`: when they sent it, which can be long
-/// before it arrived. Another agent speaking for them over MCP isn't them.
+/// When `person` last wrote, in any chat, before `before_key`.
 pub(crate) fn last_wrote(
     arc: &ArcStore,
-    person: &ouro_sense_host::friends::FriendRecord,
+    person: &FriendRecord,
     before_key: Option<&str>,
 ) -> ouro_arc::Result<Option<u64>> {
+    newest_from(arc, person, before_key, |_, sent, _| Some(sent))
+}
+
+/// The first message `person` sent after `after_ms`, in any chat, as journaled.
+pub(crate) fn first_since(
+    arc: &ArcStore,
+    person: &FriendRecord,
+    after_ms: u64,
+) -> ouro_arc::Result<Option<(u64, Value)>> {
+    let first = RefCell::new(None);
+    // One sent before can arrive after, so it is passed over, not the end.
+    newest_from(arc, person, None, |arrived, sent, payload| {
+        if sent > after_ms && first.borrow().as_ref().is_none_or(|(at, _)| sent <= *at) {
+            first.replace(Some((sent, payload.clone())));
+        }
+        (arrived <= after_ms).then_some(())
+    })?;
+    Ok(first.into_inner())
+}
+
+/// What `found` makes of the newest message from `person` that it makes anything of, given when it
+/// arrived and when they sent it, which can be long before. Another agent speaking for them over
+/// MCP isn't them.
+fn newest_from<T>(
+    arc: &ArcStore,
+    person: &FriendRecord,
+    before_key: Option<&str>,
+    found: impl Fn(u64, u64, &Value) -> Option<T>,
+) -> ouro_arc::Result<Option<T>> {
     arc.find_message(
         &person.id,
         before_key,
@@ -374,8 +403,11 @@ pub(crate) fn last_wrote(
             ids.any(|e| e.matches(transport, sender, tenant))
         },
         |at, payload| {
+            if payload["transport"] == "mcp" {
+                return None;
+            }
             let sent = payload["params"]["sent_at"].as_u64();
-            (payload["transport"] != "mcp").then(|| sent.map_or(at, |sent| sent.min(at)))
+            found(at, sent.map_or(at, |sent| sent.min(at)), payload)
         },
     )
 }
