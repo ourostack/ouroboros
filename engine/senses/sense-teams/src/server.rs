@@ -10,13 +10,19 @@ use crate::health::HealthSources;
 use crate::webhook::{MESSAGES_PATH, Reply, Webhook};
 use ouro_sense_sdk::now_ms;
 use std::io::Read;
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::thread::JoinHandle;
 use std::time::Duration;
+#[cfg(not(target_os = "macos"))]
 use tiny_http::{Header, Method, Request, Response, Server};
+#[cfg(target_os = "macos")]
+use tiny_http_fork::{
+    Header, Listener, Method, Request, Response, Server, SslContextWrap, util::TaskPool,
+};
 
+const STOP_POLL: Duration = Duration::from_millis(100);
 const HEALTH_PATH: &str = "/health";
 /// The header the daemon's probe of this machine's public address carries its nonce in.
 const PROBE_HEADER: &str = "X-Ouro-Probe";
@@ -39,23 +45,74 @@ pub struct WebhookServer {
     thread: Option<JoinHandle<()>>,
 }
 
+#[cfg(target_os = "macos")]
+fn mac_requests(
+    listener: TcpListener,
+    stop: Arc<AtomicBool>,
+) -> std::io::Result<std::sync::mpsc::Receiver<Request>> {
+    let listener = Listener::from(listener);
+    let http = SslContextWrap::build_ssl_capabilities(None).map_err(std::io::Error::other)?;
+    let readers = TaskPool::new(None, None)?;
+    // An EOF can make the parser write a response ordered behind the last request.
+    // Hand that request directly to dispatch, or drop it here if dispatch has stopped.
+    let (send, receive) = std::sync::mpsc::sync_channel(0);
+    std::thread::Builder::new().spawn(move || {
+        while !stop.load(Ordering::SeqCst) {
+            let Ok(Some(mut client)) = Server::accept_connection(&listener, &http) else {
+                std::thread::sleep(STOP_POLL);
+                continue;
+            };
+            if stop.load(Ordering::SeqCst) {
+                break;
+            }
+            let send = send.clone();
+            let read = move || {
+                for request in &mut client {
+                    let Ok(request) = request else { break };
+                    if send.send(request).is_err() {
+                        break;
+                    }
+                }
+            };
+            if readers.spawn(Box::new(read)).is_err() {
+                std::thread::sleep(STOP_POLL);
+            }
+        }
+    })?;
+    Ok(receive)
+}
+
 impl WebhookServer {
     pub fn start(
         listen: &str,
         webhook: Arc<Webhook>,
         health: Arc<HealthSources>,
     ) -> std::io::Result<Self> {
-        let server = Server::http(listen).map_err(|e| std::io::Error::other(e.to_string()))?;
-        let addr = server
-            .server_addr()
-            .to_ip()
-            .ok_or_else(|| std::io::Error::other("listener is not an IP socket"))?;
+        Self::listen(TcpListener::bind(listen)?, move |request| {
+            serve(request, &webhook, &health);
+        })
+    }
+
+    fn listen(
+        listener: TcpListener,
+        handle: impl Fn(Request) + Send + Sync + 'static,
+    ) -> std::io::Result<Self> {
+        let addr = listener.local_addr()?;
         let stop = Arc::new(AtomicBool::new(false));
+        #[cfg(target_os = "macos")]
+        let server = mac_requests(listener, Arc::clone(&stop))?;
+        #[cfg(not(target_os = "macos"))]
+        let server = Server::from_listener(listener, None).map_err(std::io::Error::other)?;
+        let handle = Arc::new(handle);
         let flag = Arc::clone(&stop);
         let active = Arc::new(AtomicUsize::new(0));
         let thread = std::thread::spawn(move || {
             while !flag.load(Ordering::SeqCst) {
-                let Ok(Some(request)) = server.recv_timeout(Duration::from_millis(100)) else {
+                let Ok(request) = server.recv_timeout(STOP_POLL) else {
+                    continue;
+                };
+                #[cfg(not(target_os = "macos"))]
+                let Some(request) = request else {
                     continue;
                 };
                 if active.fetch_add(1, Ordering::SeqCst) >= MAX_CONNECTIONS {
@@ -72,13 +129,26 @@ impl WebhookServer {
                     );
                     continue;
                 }
-                let webhook = Arc::clone(&webhook);
-                let health = Arc::clone(&health);
+                let handle = Arc::clone(&handle);
                 let active = Arc::clone(&active);
                 std::thread::spawn(move || {
-                    serve(request, &webhook, &health);
+                    handle(request);
                     active.fetch_sub(1, Ordering::SeqCst);
                 });
+            }
+            #[cfg(target_os = "macos")]
+            {
+                // Release any waiting sender and wake the blocking accept.
+                drop(server);
+                let mut wake = addr;
+                if addr.ip().is_unspecified() {
+                    wake.set_ip(if addr.is_ipv4() {
+                        IpAddr::V4(Ipv4Addr::LOCALHOST)
+                    } else {
+                        IpAddr::V6(Ipv6Addr::LOCALHOST)
+                    });
+                }
+                let _ = std::net::TcpStream::connect_timeout(&wake, STOP_POLL);
             }
         });
         Ok(Self {
@@ -145,14 +215,11 @@ fn serve(mut request: Request, webhook: &Webhook, health: &HealthSources) {
     // `/wp-login.php`), so it is refused without being counted as a webhook Teams sent. A `GET`
     // of the webhook may carry the daemon's probe nonce, which only the loopback report shows.
     let delivery = *request.method() == Method::Post;
-    if path == MESSAGES_PATH && *request.method() == Method::Get {
-        let probe = request
-            .headers()
-            .iter()
-            .find(|h| h.field.equiv(PROBE_HEADER));
-        if let Some(probe) = probe {
-            health.probes.record(probe.value.as_str());
-        }
+    if path == MESSAGES_PATH
+        && *request.method() == Method::Get
+        && let Some(probe) = header(&request, PROBE_HEADER)
+    {
+        health.probes.record(probe);
     }
     let reply = if path != MESSAGES_PATH {
         Reply::refused(404, "unknown path")
@@ -161,11 +228,7 @@ fn serve(mut request: Request, webhook: &Webhook, health: &HealthSources) {
     } else if request.body_length().is_some_and(|n| n > MAX_BODY) {
         Reply::refused(413, "payload too large")
     } else {
-        let auth = request
-            .headers()
-            .iter()
-            .find(|h| h.field.equiv("Authorization"))
-            .map(|h| h.value.as_str().to_string());
+        let auth = header(&request, "Authorization").map(str::to_owned);
         let mut body = Vec::new();
         let read = request
             .as_reader()
@@ -186,22 +249,29 @@ fn serve(mut request: Request, webhook: &Webhook, health: &HealthSources) {
     respond(request, &reply, false);
 }
 
+fn header<'a>(request: &'a Request, name: &'static str) -> Option<&'a str> {
+    #[cfg(target_os = "macos")]
+    let value = request.headers().get(name);
+    #[cfg(not(target_os = "macos"))]
+    let value = request
+        .headers()
+        .iter()
+        .find(|h| h.field.equiv(name))
+        .map(|h| &h.value);
+    value.map(|v| v.as_str())
+}
+
 /// A loopback peer that names a loopback `Host` (and `Origin`, when it sends one) and came
 /// through no proxy: so neither the public endpoint nor a web page's request can read health.
 fn is_local(request: &Request) -> bool {
-    let header = |name: &'static str| {
-        request
-            .headers()
-            .iter()
-            .find(|h| h.field.equiv(name))
-            .map(|h| h.value.as_str())
-    };
     request
         .remote_addr()
         .is_some_and(|a| is_loopback_ip(a.ip()))
-        && !PROXY_HEADERS.iter().any(|name| header(name).is_some())
-        && header("Host").is_none_or(is_loopback_host)
-        && header("Origin").is_none_or(origin_is_loopback)
+        && !PROXY_HEADERS
+            .iter()
+            .any(|name| header(request, name).is_some())
+        && header(request, "Host").is_none_or(is_loopback_host)
+        && header(request, "Origin").is_none_or(origin_is_loopback)
 }
 
 fn is_loopback_ip(ip: IpAddr) -> bool {
@@ -277,6 +347,105 @@ fn respond(request: Request, reply: &Reply, no_store: bool) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::{BufRead, BufReader, Write};
+    use std::net::TcpStream;
+
+    fn read_ok(client: &mut BufReader<TcpStream>) -> std::io::Result<()> {
+        let mut line = String::new();
+        client.read_line(&mut line)?;
+        assert!(line.starts_with("HTTP/1.1 200"), "{line}");
+        loop {
+            line.clear();
+            assert_ne!(client.read_line(&mut line)?, 0);
+            if line == "\r\n" {
+                return Ok(());
+            }
+        }
+    }
+
+    #[test]
+    fn stopping_releases_a_request_that_finishes_after_dispatch_stops() -> std::io::Result<()> {
+        finish_after_stop(b"Connection: close\r\n")
+    }
+
+    #[test]
+    fn stopping_releases_a_persistent_request_when_the_client_finishes_writing()
+    -> std::io::Result<()> {
+        finish_after_stop(b"")
+    }
+
+    fn finish_after_stop(connection: &[u8]) -> std::io::Result<()> {
+        let server = WebhookServer::listen(TcpListener::bind("127.0.0.1:0")?, |request| {
+            respond(request, &plain(200), false);
+        })?;
+        let mut client = BufReader::new(TcpStream::connect(server.local_addr())?);
+        client
+            .get_ref()
+            .set_read_timeout(Some(Duration::from_secs(5)))?;
+        for _ in 0..2 {
+            client
+                .get_mut()
+                .write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n")?;
+            read_ok(&mut client)?;
+        }
+        client
+            .get_mut()
+            .write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\n")?;
+        client.get_mut().write_all(connection)?;
+        server.stop();
+        // No dispatcher remains to acknowledge the request when its final line arrives.
+        client.get_mut().write_all(b"\r\n")?;
+        if connection.is_empty() {
+            client.get_ref().shutdown(std::net::Shutdown::Write)?;
+        }
+        client.read_to_end(&mut Vec::new())?;
+        Ok(())
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn an_early_disconnect_leaves_the_listener_answering() -> std::io::Result<()> {
+        let child = std::process::Command::new(std::env::current_exe()?)
+            .args(["--ignored", "--exact", "server::tests::disconnect_fixture"])
+            .arg("--nocapture")
+            .output()?;
+        let out = String::from_utf8_lossy(&child.stdout);
+        assert!(
+            child.status.success() && out.contains("next request answered"),
+            "{}: {out}\n{}",
+            child.status,
+            String::from_utf8_lossy(&child.stderr)
+        );
+        Ok(())
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    #[ignore = "runs in its own process with the sense's fatal panic hook"]
+    fn disconnect_fixture() -> Result<(), Box<dyn std::error::Error>> {
+        ouro_sense_sdk::version_asked("sense-teams", env!("OURO_BUILD_COMMIT"));
+        let listener = TcpListener::bind("127.0.0.1:0")?;
+        let addr = listener.local_addr()?;
+        // Queue one complete request, then disconnect before accept can look up the peer.
+        let mut client = TcpStream::connect(addr)?;
+        socket2::SockRef::from(&client).set_linger(Some(Duration::ZERO))?;
+        client.write_all(b"GET /gone HTTP/1.1\r\nHost: localhost\r\n\r\n")?;
+        drop(client);
+
+        let server = WebhookServer::listen(listener, |request| {
+            assert_eq!(request.url(), "/health");
+            assert!(is_local(&request));
+            respond(request, &plain(200), true);
+        })?;
+        let response = ureq::get(&format!("http://{addr}/health"))
+            .timeout(Duration::from_secs(10))
+            .call()?;
+        assert_eq!(response.status(), 200);
+        assert_eq!(response.header("Cache-Control"), Some("no-store"));
+        server.stop();
+        println!("next request answered");
+        Ok(())
+    }
 
     #[test]
     fn loopback_hosts_and_origins_are_recognised() {

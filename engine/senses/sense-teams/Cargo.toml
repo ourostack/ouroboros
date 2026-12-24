@@ -27,9 +27,15 @@ serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
 thiserror.workspace = true
-tiny_http = "0.12"
 unicode-segmentation = "1"
 ureq = { version = "2", default-features = false, features = ["tls"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+# Includes tiny-http/tiny-http#285 and keeps response notifications off plain HTTP.
+tiny_http_fork = "0.12.18"
+
+[target.'cfg(not(target_os = "macos"))'.dependencies]
+tiny_http = "0.12"
 
 [dev-dependencies]
 # Who gets a turn is settled between this sense and the real host. Test-only, as in sense-ahp.
@@ -38,6 +44,10 @@ ouro-core.workspace = true
 ouro-arc.workspace = true
 rand = "0.10"
 tempfile.workspace = true
+
+[target.'cfg(target_os = "macos")'.dev-dependencies]
+socket2 = "0.6"
+tiny_http = "0.12"
 
 [lints]
 workspace = true
