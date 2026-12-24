@@ -10,7 +10,7 @@
     "axe-core": "4.11.0",
     "dom-accessibility-api": "0.5.16",
     "esbuild": "0.25.12",
-    "jsdom": "26.1.0",
+    "jsdom": "31.3.0",
     "typescript": "5.9.3"
   }
 }
