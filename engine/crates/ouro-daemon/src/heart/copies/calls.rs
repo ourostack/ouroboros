@@ -1,5 +1,5 @@
-//! Calls one of the agent's machines makes on another: a message for a sense only that one has, or
-//! an end to a watch whose job runs there.
+//! Calls one of the agent's machines makes on another: a message or a phone call for a sense only
+//! that one has, or an end to a watch whose job runs there.
 //!
 //! The sending copy names the machine that has the sense and leaves the call for it on the
 //! bundle's git remote, sealed like the notes. That machine makes the call as its own daemon
@@ -12,12 +12,12 @@
 //! another call.
 
 use super::*;
-use crate::hands::tools::sent_key;
+use crate::hands::tools::{phone_key, sent_key};
 use crate::heart::monitors::ANOTHER_MACHINE;
-use ouro_arc::SENT_ELSEWHERE;
+use ouro_arc::{SENT_ELSEWHERE, SideEffectStatus};
 use ouro_core::{CancelToken, Trust};
 use ouro_sense_host::media::OutboundMedia;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 /// Calls for a machine are at `<CALLS><machine>/<id>`, answers for it at `<ANSWERS><machine>/<id>`.
 const CALLS: &str = "refs/ouro/calls/";
@@ -69,6 +69,7 @@ pub struct Call {
 pub enum For {
     #[default]
     SendMessage,
+    VoiceCall,
     CancelScheduledTask,
 }
 
@@ -76,7 +77,46 @@ impl For {
     pub fn tool(self) -> &'static str {
         match self {
             Self::SendMessage => "send_message",
+            Self::VoiceCall => "voice_call",
             Self::CancelScheduledTask => "cancel_scheduled_task",
+        }
+    }
+
+    /// That it certainly didn't happen, and why.
+    fn undone(self, why: impl std::fmt::Display) -> NoReceipt {
+        let nothing = match self {
+            Self::VoiceCall => "Nobody was called",
+            _ => "Nothing was sent",
+        };
+        NoReceipt {
+            why: format!("{why}. {nothing}."),
+            never_sent: true,
+        }
+    }
+
+    fn unknown(self, why: impl std::fmt::Display) -> NoReceipt {
+        let rest = match self {
+            Self::VoiceCall => {
+                "so the phone may have rung. Making the same call again from this session, with the \
+                 same number and purpose, asks about this one and doesn't ring twice; anything else \
+                 is a new call."
+            }
+            _ => {
+                "so it may have gone out. Sending the same message again from this session, with the \
+                 same files if it had any, asks about this one and doesn't send a second; anything \
+                 else is a new message."
+            }
+        };
+        NoReceipt {
+            why: format!("{why}, {rest}"),
+            never_sent: false,
+        }
+    }
+
+    fn did_it(self) -> &'static str {
+        match self {
+            Self::VoiceCall => "made this call",
+            _ => "sent this",
         }
     }
 }
@@ -118,28 +158,8 @@ fn abroad(session: &str) -> String {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NoReceipt {
     pub why: String,
-    /// The message certainly didn't go out.
+    /// The message certainly didn't go out, or nobody's phone rang.
     pub never_sent: bool,
-}
-
-impl NoReceipt {
-    fn unsent(why: impl std::fmt::Display) -> Self {
-        Self {
-            why: format!("{why}. Nothing was sent."),
-            never_sent: true,
-        }
-    }
-
-    fn unknown(why: impl std::fmt::Display) -> Self {
-        Self {
-            why: format!(
-                "{why}, so it may have gone out. Sending the same message again from this session, \
-                 with the same files if it had any, asks about this one and doesn't send a second; \
-                 anything else is a new message."
-            ),
-            never_sent: false,
-        }
-    }
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -163,8 +183,10 @@ pub(super) struct Calls {
     answers: Mutex<HashMap<(String, u64), (Answer, bool)>>,
     /// The files of the calls to make, by the call's id: `None` while they come down.
     files: Mutex<HashMap<String, Option<Files>>>,
-    /// Some came down since the last look.
-    files_came: AtomicBool,
+    /// The calls being phoned now, by id.
+    phoning: Mutex<HashSet<String>>,
+    /// Some files came down, or a phone call has its answer, since the last look.
+    look_now: AtomicBool,
 }
 
 /// A call's files, for as long as their folder is kept, and its input, which names them.
@@ -201,7 +223,7 @@ impl Copies {
         found
     }
 
-    /// Whether `input`, a `send_message` call, goes through [`Self::send_through_another`]: its
+    /// Whether `input`, a call that names its `sense`, goes through [`Self::send_through_another`]: its
     /// sense isn't `connected` here, or another machine may have sent it already. One this machine
     /// tried itself stays here.
     pub fn carries(&self, connected: bool, session: &str, key: &str, input: &Value) -> bool {
@@ -215,10 +237,12 @@ impl Copies {
             || others && !connected && tried.is_none_or(|t| t.receipt.is_some())
     }
 
-    /// Sends `input`, a `send_message` call, through the machine that has its sense, and returns
-    /// what it said. `key` is the same for the same call made again.
+    /// Makes the call of `tool` with `input` on the machine that has the `sense` it names, and
+    /// returns what it said. `key` is the same for the same call made again.
+    #[allow(clippy::too_many_arguments)]
     pub fn send_through_another(
         &self,
+        tool: For,
         session: &str,
         trust: Trust,
         key: &str,
@@ -235,12 +259,12 @@ impl Copies {
         let sense = input["sense"].as_str().unwrap_or_default().trim();
         let waiting = self.unanswered(session, key, input);
         let mut asked = waiting.is_some();
-        if self.paused(sense) {
+        if self.paused(tool, sense) {
             let why = "outbound messaging is paused";
             return Err(if asked {
-                NoReceipt::unknown(format!("{why}, and an earlier try has no receipt"))
+                tool.unknown(format!("{why}, and an earlier try has no receipt"))
             } else {
-                NoReceipt::unsent(why)
+                tool.undone(why)
             });
         }
         let now = self.clock.now_ms();
@@ -248,12 +272,12 @@ impl Copies {
             Some(call) => call,
             None => {
                 let (call, left_before) =
-                    self.new_call(sense, session, trust, key, input, now, cancel)?;
+                    self.new_call(tool, sense, session, trust, key, input, now, cancel)?;
                 asked = left_before;
-                let body = serde_json::to_value(&call).map_err(NoReceipt::unsent)?;
+                let body = serde_json::to_value(&call).map_err(|e| tool.undone(e))?;
                 self.store
                     .put_record(KIND_CALLS, &call.id, &body)
-                    .map_err(NoReceipt::unsent)?;
+                    .map_err(|e| tool.undone(e))?;
                 call
             }
         };
@@ -263,36 +287,38 @@ impl Copies {
             .map_err(|why| format!("the files couldn't be handed to {} ({why})", call.to_name));
         // It may have been stopped while they went up.
         let left = left.and_then(|()| match files {
-            [_, ..] if self.paused(sense) => Err("outbound messaging is paused".into()),
+            [_, ..] if self.paused(tool, sense) => Err("outbound messaging is paused".into()),
             [_, ..] if self.ends(cancel) => Err("it was stopped".into()),
             _ => Ok(()),
         });
         if let Err(why) = left {
             if asked {
                 let why = format!("{why}, and an earlier try has no receipt");
-                return Err(NoReceipt::unknown(why));
+                return Err(tool.unknown(why));
             }
             // The call itself was never left.
             self.forget(&call);
-            return Err(NoReceipt::unsent(why));
+            return Err(tool.undone(why));
         }
         match self.ask(&mut call, cancel) {
             End::Said(Ok(receipt)) => Ok(self.keep_receipt(&call, key, &receipt)),
             // Only once that machine can't find it again.
             End::Said(Err(e)) if e.never_sent && self.withdraw(&call) => Err(e),
-            End::Said(Err(e)) if e.never_sent => Err(NoReceipt::unknown(e.why)),
+            End::Said(Err(e)) if e.never_sent => Err(tool.unknown(e.why)),
             End::Said(Err(e)) => Err(e),
-            End::Never(why) if !asked && self.withdraw(&call) => Err(NoReceipt::unsent(format!(
-                "{} has `{sense}`, but the message couldn't be handed to it ({why})",
+            End::Never(why) if !asked && self.withdraw(&call) => Err(tool.undone(format!(
+                "{} has `{sense}`, but this couldn't be handed to it ({why})",
                 call.to_name
             ))),
-            End::Paused => Err(NoReceipt::unknown(format!(
-                "outbound messaging is paused, and {} hasn't said whether it sent this",
-                call.to_name
+            End::Paused => Err(tool.unknown(format!(
+                "outbound messaging is paused, and {} hasn't said whether it {}",
+                call.to_name,
+                tool.did_it()
             ))),
-            End::Never(_) | End::Silent => Err(NoReceipt::unknown(format!(
-                "{} has `{sense}` and hasn't said whether it sent this",
-                call.to_name
+            End::Never(_) | End::Silent => Err(tool.unknown(format!(
+                "{} has `{sense}` and hasn't said whether it {}",
+                call.to_name,
+                tool.did_it()
             ))),
         }
     }
@@ -408,7 +434,7 @@ impl Copies {
             }
             let late = self.waited(call.left_ms, began);
             let sense = call.input["sense"].as_str().unwrap_or_default().trim();
-            let paused = call.tool == For::SendMessage && self.paused(sense);
+            let paused = self.paused(call.tool, sense);
             if late || paused || self.ends(cancel) {
                 // Only this machine takes a call off, so one that isn't there never was.
                 let seen = self.calls_git(&["ls-remote", &self.place.remote, &at]);
@@ -450,11 +476,13 @@ impl Copies {
         gone
     }
 
-    /// Whether nothing goes out through `sense` now, or that can't be read.
-    fn paused(&self, sense: &str) -> bool {
-        ["paused", &format!("paused:{sense}")]
-            .iter()
-            .any(|flag| self.store.flag(flag).unwrap_or(true))
+    /// Whether no message goes out through `sense` now, or that can't be read. A pause stops
+    /// messages alone, here as there.
+    fn paused(&self, tool: For, sense: &str) -> bool {
+        tool == For::SendMessage
+            && ["paused", &format!("paused:{sense}")]
+                .iter()
+                .any(|flag| self.store.flag(flag).unwrap_or(true))
     }
 
     /// The call made under `key`, or with the same words, that this session still has no receipt
@@ -515,6 +543,7 @@ impl Copies {
     #[allow(clippy::too_many_arguments)]
     fn new_call(
         &self,
+        tool: For,
         sense: &str,
         session: &str,
         trust: Trust,
@@ -526,22 +555,22 @@ impl Copies {
         // The same whichever machine asks, for one that takes over another's turn.
         let id = Sha256::digest(format!("{session}\n{key}"));
         let id: String = id[..16].iter().map(|b| format!("{b:02x}")).collect();
-        let has = self.who_has(sense, has_files(input), now);
+        let has = self.who_has(tool, sense, has_files(input), now);
         let before = match self.left_before(&id, has.is_ok(), cancel) {
             Ok(before) => before,
             Err(why) if has.is_ok() => {
-                return Err(NoReceipt::unknown(format!(
+                return Err(tool.unknown(format!(
                     "The git remote can't be reached to see whether another machine left this \
-                     message ({why})"
+                     already ({why})"
                 )));
             }
             Err(_) => None,
         };
         let left_before = before.is_some();
-        let (to, to_name) = before.map_or(has, Ok).map_err(NoReceipt::unsent)?;
+        let (to, to_name) = before.map_or(has, Ok).map_err(|why| tool.undone(why))?;
         let call = Call {
             id,
-            tool: For::SendMessage,
+            tool,
             to,
             to_name,
             from: self.place.machine.clone(),
@@ -556,7 +585,13 @@ impl Copies {
     }
 
     /// The machine to send through, or why there is none.
-    fn who_has(&self, sense: &str, files: bool, now: u64) -> Result<(String, String), String> {
+    fn who_has(
+        &self,
+        tool: For,
+        sense: &str,
+        files: bool,
+        now: u64,
+    ) -> Result<(String, String), String> {
         let state = lock(&self.state);
         let cant_tell = if now.saturating_sub(state.read_ms) >= SILENT {
             Some(NOTES_OUT_OF_REACH)
@@ -566,7 +601,9 @@ impl Copies {
         let has = |p: &&Peer| p.note.senses.iter().any(|s| s == sense);
         let up = state.peers.values().filter(has).filter(|p| p.alive(now));
         let (able, old): (Vec<_>, Vec<_>) = up.partition(|p| {
-            if files {
+            if tool == For::VoiceCall {
+                p.note.takes_phone_calls
+            } else if files {
                 p.note.takes_files
             } else {
                 p.note.takes_calls
@@ -581,9 +618,13 @@ impl Copies {
         let here = format!("sense `{sense}` isn't connected on this machine");
         Err(if let Some(peer) = old.first() {
             format!(
-                "{here}. {} has it, but its Ouro is too old to send {}for another machine; update it",
+                "{here}. {} has it, but its Ouro is too old to {} for another machine; update it",
                 peer.note.name,
-                if files { "files " } else { "" }
+                match tool {
+                    For::VoiceCall => "phone",
+                    _ if files => "send files",
+                    _ => "send",
+                }
             )
         } else if let Some(why) = cant_tell {
             format!("{here}, and whether another of your machines has it can't be told: {why}")
@@ -608,74 +649,100 @@ impl Copies {
         };
         lock(&self.calls.answers).retain(|(id, _), _| calls.iter().any(|c| c.id == *id));
         lock(&self.calls.files).retain(|id, _| calls.iter().any(|c| c.id == *id));
-        for mut call in calls {
+        for call in calls {
             let this = (call.id.clone(), call.left_ms);
             let given = lock(&self.calls.answers).get(&this).cloned();
             let answer = match given {
                 Some((_, true)) => continue,
                 Some((answer, false)) => answer,
-                None => {
-                    let sense = call.input["sense"].as_str().unwrap_or_default();
-                    let sense = &sense.trim().to_string();
-                    let host = daemon.sense_host();
-                    let connected = host.as_ref().is_some_and(|h| h.is_connected(sense));
-                    let too_old =
-                        |call: &Call| self.clock.now_ms().saturating_sub(call.left_ms) >= SILENT;
-                    // Kept until the message has gone.
-                    let mut files = None;
-                    if connected && has_files(&call.input) && !too_old(&call) {
-                        let Some((folder, input)) = self.files_of(&daemon, &call) else {
-                            continue;
-                        };
-                        files = Some(folder);
-                        call.input = input;
-                    }
-                    let said = if too_old(&call) {
-                        if call.tool == For::CancelScheduledTask {
-                            // Its sender can't tell whether an earlier try did it.
-                            continue;
-                        }
-                        Err(format!("{} couldn't send this in time", self.place.name))
-                    } else if call.tool == For::CancelScheduledTask || connected {
-                        daemon.call_for_another(&call)
-                    } else {
-                        // It may only be connecting again.
-                        continue;
-                    };
-                    drop(files);
-                    // The journal outlives a restart, so it knows of every try, and of every
-                    // hand-over to a turn running in that chat.
-                    let untried = || {
-                        let key = sent_key(&call.session, &call.id, &call.input)?;
-                        let was_handed = host.as_ref()?.was_handed(sense, &key).ok()?;
-                        let row = self.store.get_side_effect(&key).ok()?;
-                        Some(!was_handed && row.is_none())
-                    };
-                    let said = said.map_err(|why| {
-                        if call.tool == For::CancelScheduledTask {
-                            return NoReceipt {
-                                why,
-                                never_sent: false,
+                // It rings for most of a minute, and no other call waits for that.
+                None if call.tool == For::VoiceCall => {
+                    if lock(&self.calls.phoning).insert(call.id.clone()) {
+                        let daemon = Arc::clone(&daemon);
+                        std::thread::spawn(move || {
+                            let Some(copies) = daemon.copies() else {
+                                return;
                             };
-                        }
-                        let why = why.trim_end_matches('.');
-                        if untried() == Some(true) {
-                            NoReceipt::unsent(why)
-                        } else {
-                            NoReceipt::unknown(why)
-                        }
-                    });
-                    Answer {
-                        id: call.id.clone(),
-                        left_ms: call.left_ms,
-                        said,
+                            if let Some(answer) = copies.make(&daemon, call) {
+                                lock(&copies.calls.answers).insert(this.clone(), (answer, false));
+                                copies.calls.look_now.store(true, Ordering::SeqCst);
+                            }
+                            lock(&copies.calls.phoning).remove(&this.0);
+                        });
                     }
+                    continue;
                 }
+                None => match self.make(&daemon, call.clone()) {
+                    Some(answer) => answer,
+                    None => continue,
+                },
             };
             let at = format!("{ANSWERS}{}/{}", call.from, call.id);
             let left = self.leave(&at, &answer).is_ok();
             lock(&self.calls.answers).insert(this, (answer, left));
         }
+    }
+
+    /// Makes `call` and returns its answer, or `None` when it can't be made yet, or has none.
+    fn make(&self, daemon: &Arc<Daemon>, mut call: Call) -> Option<Answer> {
+        let sense = call.input["sense"].as_str().unwrap_or_default();
+        let sense = &sense.trim().to_string();
+        let host = daemon.sense_host();
+        let connected = host.as_ref().is_some_and(|h| h.is_connected(sense));
+        let too_old = |call: &Call| self.clock.now_ms().saturating_sub(call.left_ms) >= SILENT;
+        // Kept until the message has gone.
+        let mut files = None;
+        if connected && has_files(&call.input) && !too_old(&call) {
+            let (folder, input) = self.files_of(daemon, &call)?;
+            files = Some(folder);
+            call.input = input;
+        }
+        let watch = call.tool == For::CancelScheduledTask;
+        let said = if too_old(&call) {
+            if watch {
+                // Its sender can't tell whether an earlier try did it.
+                return None;
+            }
+            Err(format!("{} didn't get to this in time", self.place.name))
+        } else if watch || connected {
+            daemon.call_for_another(&call)
+        } else {
+            // It may only be connecting again.
+            return None;
+        };
+        drop(files);
+        // The journal outlives a restart, so it knows of every try, and of every hand-over to a
+        // turn running in that chat.
+        let untried = || {
+            if call.tool == For::VoiceCall {
+                let key = phone_key(&call.session, &call.id, &call.input);
+                let row = self.store.get_side_effect(&key).ok()?;
+                return Some(row.is_none_or(|row| row.status == SideEffectStatus::Cleared));
+            }
+            let key = sent_key(&call.session, &call.id, &call.input)?;
+            let was_handed = host.as_ref()?.was_handed(sense, &key).ok()?;
+            let row = self.store.get_side_effect(&key).ok()?;
+            Some(!was_handed && row.is_none())
+        };
+        let said = said.map_err(|why| {
+            if watch {
+                return NoReceipt {
+                    why,
+                    never_sent: false,
+                };
+            }
+            let why = why.trim_end_matches('.');
+            if untried() == Some(true) {
+                call.tool.undone(why)
+            } else {
+                call.tool.unknown(why)
+            }
+        });
+        Some(Answer {
+            id: call.id,
+            left_ms: call.left_ms,
+            said,
+        })
     }
 
     fn answer_to(&self, call: &Call) -> Option<Result<String, NoReceipt>> {
@@ -781,7 +848,7 @@ impl Copies {
             let mut files = lock(&copies.calls.files);
             if let Ok(here) = here {
                 files.insert(call.id, Some(here));
-                copies.calls.files_came.store(true, Ordering::SeqCst);
+                copies.calls.look_now.store(true, Ordering::SeqCst);
             } else {
                 files.remove(&call.id);
             }
@@ -847,7 +914,7 @@ impl Copies {
             let looked = std::time::Instant::now();
             while looked.elapsed() < LOOK_FOR_CALLS
                 && !self.calls.stop.load(Ordering::SeqCst)
-                && !self.calls.files_came.swap(false, Ordering::SeqCst)
+                && !self.calls.look_now.swap(false, Ordering::SeqCst)
             {
                 std::thread::sleep(Duration::from_millis(200));
             }
