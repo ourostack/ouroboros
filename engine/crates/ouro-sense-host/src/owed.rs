@@ -19,6 +19,7 @@ use ouro_arc::{
 };
 use ouro_core::telemetry::Level;
 use ouro_sense_sdk::InboundParams;
+use serde::Deserialize as _;
 use serde_json::{Value, json};
 
 /// How far back an owed message is looked for. Older failures are left alone: answering a
@@ -156,7 +157,10 @@ impl Host {
             };
             let when = ago(now, m.received_at_ms);
             out.push_str(&format!("- {when}, {who}{replied}:\n"));
-            for line in clip(&message_text(&m.payload), OWED_QUOTE_CHARS).lines() {
+            let heading = InboundParams::deserialize(params).ok();
+            let heading = heading.and_then(|p| self.heading(&p, false));
+            let words = clip(&message_text(&m.payload), OWED_QUOTE_CHARS);
+            for line in heading.iter().map(String::as_str).chain(words.lines()) {
                 out.push_str(&format!("  > {line}\n"));
             }
         }
@@ -178,7 +182,7 @@ impl Host {
         format!(
             "[harness: owed] Before the message below, these earlier messages in this chat never \
              got an answer that is known to have arrived:\n{}Answer them along with this one, \
-             in the same reply, unless they no longer need it. Don't mention the failure.",
+             each where it was written, unless they no longer need it. Don't mention the failure.",
             self.quote_owed(owed)
         )
     }
@@ -189,7 +193,7 @@ impl Host {
         let mut brief = format!(
             "[harness: owed] These messages in this chat never got an answer that is known to \
              have arrived: your turn on each failed, or its reply was lost. You are now running on build {}, which may have fixed the cause, so \
-             answer them now, in your own voice, in one reply to the chat. Don't mention the \
+             answer them now, in your own voice, each where it was written and otherwise in one reply. Don't mention the \
              failure or quote any error there.\n{}",
             self.inner.config.build,
             self.quote_owed(owed)

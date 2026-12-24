@@ -59,9 +59,9 @@
 //!   name, type and size in a note under the text instead of silently dropped.
 //! * Whether every Teams client shows a card message's `summary` in its notification is
 //!   unverified.
-//! * In a chat the agent answers at the top level, even when the person wrote in a thread:
-//!   Teams' threads in one-on-one agent chats (in preview) take replies through its
-//!   reply-chain endpoint, which this sense does not call yet.
+//! * In a chat the agent answers at the top level unless it names a message, which posts to
+//!   that message's `/activities/{id}`. Whether Teams shows that in the person's thread, for a
+//!   reply's id as for the root's, is unverified.
 //! * Redirects on attachment downloads are not followed, and removed reactions are ignored.
 //! * Single process, in-memory dedupe: a restart forgets which webhook deliveries it has
 //!   seen; the host's idempotency journal still dedupes them.

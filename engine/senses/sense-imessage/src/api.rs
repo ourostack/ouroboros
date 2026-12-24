@@ -193,13 +193,15 @@ impl BlueBubblesApi {
         Ok(extract_guid(&body).unwrap_or_else(|| temp_guid.to_string()))
     }
 
-    /// Sends a local file attachment via BlueBubbles' multipart attachment endpoint.
+    /// Sends a local file (optionally replying to a message guid) via BlueBubbles' multipart
+    /// attachment endpoint.
     pub fn send_attachment(
         &self,
         chat_guid: &str,
         file_path: &std::path::Path,
         filename: &str,
         mime: &str,
+        reply_to_guid: Option<&str>,
         temp_guid: &str,
     ) -> Result<String, RpcError> {
         let bytes = std::fs::read(file_path).map_err(|e| {
@@ -231,7 +233,10 @@ impl BlueBubblesApi {
             ("tempGuid", temp_guid),
             ("name", safe_name.as_str()),
             ("method", "private-api"),
-        ] {
+        ]
+        .into_iter()
+        .chain(reply_to_guid.map(|guid| ("selectedMessageGuid", guid)))
+        {
             body.extend_from_slice(
                 format!(
                     "--{boundary}\r\nContent-Disposition: form-data; name=\"{field}\"\r\n\r\n{val}\r\n"

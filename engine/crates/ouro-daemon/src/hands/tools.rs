@@ -1949,7 +1949,7 @@ impl ToolExecutor for DaemonTools {
             .with_effect(Effect::Write, false),
             ToolDescriptor::new(
                 "send_message",
-                "Send a message through a sense connected on this machine or another of yours. Another one takes up to 4 minutes (7 with files), and its receipt says `via`. Files go before the text, by absolute path: images, PDF, plain text, audio or MP4, up to 25 MiB each and 10 per message. `in_reply_to` answers one earlier message inline. In the chat you are answering it replaces your final text, so send the answer with it. The same text to the same chat within 10 minutes is refused. From another session, text alone to a chat with a running turn goes out in or right after that turn (receipt `handed`).",
+                "Send a message through a sense connected on this machine or another of yours. Another one takes up to 4 minutes (7 with files), and its receipt says `via`. Files go before the text, by absolute path: images, PDF, plain text, audio or MP4, up to 25 MiB each and 10 per message. `in_reply_to` answers in a thread. In the chat you are answering it replaces your final text, so send the answer with it. The same text to the same chat within 10 minutes is refused. From another session, text alone to a chat with a running turn goes out in or right after that turn (receipt `handed`).",
                 json!({
                     "type": "object",
                     "required": ["sense", "conversation_id"],
@@ -2213,7 +2213,7 @@ impl BundleExtensions {
 }
 
 /// What `in_reply_to` does and when to use it, for every tool that sends into a chat.
-const IN_REPLY_TO: &str = "Optional id of one message in that conversation to answer inline (an iMessage inline reply, a Telegram quoted reply, a Teams chat reply). Use it only to answer one specific earlier message in a busy chat, where a plain message would be ambiguous; leave it out otherwise and the message goes out top-level. The message you were just sent is `message_id` in `<turn_context>`; a `[replying to ...]` line names the message the person answered. Senses without inline replies ignore it.";
+const IN_REPLY_TO: &str = "Id of the message to answer inline, which puts yours in its thread (iMessage, Telegram and Teams chats; other senses ignore it). Answer where they wrote. A message headed `[message <id>, replying to ...]` was written in a thread: give its own id, the first one, so that topic stays there. Leave this out to answer any other message, and yours goes to the main chat, as your final text does, never into a reply thread. When two threads wait on you, or a thread and the main chat, send each its own message about its own topic.";
 
 /// Where a send goes: its non-empty `sense` and `conversation_id`, trimmed, and the message it
 /// answers inline, if `in_reply_to` names one.
@@ -2345,8 +2345,8 @@ pub(crate) fn destination(input: &Value) -> Result<Destination<'_>, String> {
         _ => {
             return Err(
                 "`in_reply_to` must be a message id from that conversation (`message_id` in \
-                 `<turn_context>`, or one in a `[replying to ...]` line); leave it out to send \
-                 top-level"
+                 `<turn_context>`, or one in a `[message ...]` line); leave it out to send to \
+                 the main chat"
                     .into(),
             );
         }

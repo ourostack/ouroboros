@@ -329,12 +329,8 @@ impl IMessageHandler {
     /// the agent hears the message failed instead of its caption arriving alone. Each upload
     /// is remembered under the message's key, so a retry of the same message after a later
     /// failure skips what already went out.
-    fn send_attachments(
-        &self,
-        chat_guid: &str,
-        idempotency_key: &str,
-        attachments: &[AttachmentRef],
-    ) -> Result<(Vec<String>, Vec<String>), RpcError> {
+    fn send_attachments(&self, p: &OutboundParams) -> Result<(Vec<String>, Vec<String>), RpcError> {
+        let (idempotency_key, attachments) = (&p.idempotency_key, &p.attachments);
         for (idx, att) in attachments.iter().enumerate() {
             let Some(path) = attachment_path(att) else {
                 continue;
@@ -370,7 +366,14 @@ impl IMessageHandler {
                     let temp_guid = format!("ouro:att:{idempotency_key}:{idx}");
                     let guid = self
                         .api
-                        .send_attachment(chat_guid, path, &label, &att.mime, &temp_guid)
+                        .send_attachment(
+                            &p.conversation_id,
+                            path,
+                            &label,
+                            &att.mime,
+                            p.in_reply_to.as_deref(),
+                            &temp_guid,
+                        )
                         .map_err(|mut e| {
                             e.message = format!(
                                 "attachment `{label}` ({} of {}) not sent: {}",
@@ -396,8 +399,7 @@ impl IMessageHandler {
         if let Some(ui) = &p.composed_ui {
             text = format_composed_ui(ui);
         }
-        let (mut guids, undelivered) =
-            self.send_attachments(&p.conversation_id, &p.idempotency_key, &p.attachments)?;
+        let (mut guids, undelivered) = self.send_attachments(p)?;
         if !undelivered.is_empty() {
             let note = format!(
                 "({} attachment(s) not delivered: {})",
@@ -416,7 +418,6 @@ impl IMessageHandler {
         if !has_text && guids.is_empty() {
             return Err(RpcError::new(code::TERMINAL, "message has no text"));
         }
-        let reply_to = p.in_reply_to.clone();
         let mut first_guid = guids.first().cloned().unwrap_or_default();
         if has_text {
             for (idx, part) in parts.iter().enumerate() {
@@ -433,7 +434,7 @@ impl IMessageHandler {
                         let guid = self.api.send_text(
                             &p.conversation_id,
                             part,
-                            if idx == 0 { reply_to.as_deref() } else { None },
+                            p.in_reply_to.as_deref(),
                             &temp_guid,
                         )?;
                         self.record_receipt(&progress_key, &guid);
@@ -609,8 +610,7 @@ impl IMessageHandler {
             // Never opened here, or dropped after its edits kept failing: send it whole.
             return self.send_message(p);
         };
-        let (files, undelivered) =
-            self.send_attachments(&p.conversation_id, &p.idempotency_key, &p.attachments)?;
+        let (files, undelivered) = self.send_attachments(p)?;
         let mut s = lock(&stream);
         s.files = files;
         let now = now_ms();
@@ -1042,6 +1042,10 @@ mod tests {
                     let text = sent["message"].as_str().unwrap_or_default().to_string();
                     let inline = sent["selectedMessageGuid"].as_str().map(str::to_string);
                     lock(&log).push((text, inline));
+                } else if req.url().starts_with("/api/v1/message/attachment") {
+                    let inline = body.split("name=\"selectedMessageGuid\"\r\n\r\n").nth(1);
+                    let inline = inline.and_then(|s| s.lines().next()).map(str::to_string);
+                    lock(&log).push(("[file]".into(), inline));
                 }
                 let reply = json!({"status": 200, "data": {"guid": "bb-msg-1"}}).to_string();
                 let _ = req.respond(tiny_http::Response::from_string(reply));
@@ -1171,7 +1175,7 @@ mod tests {
     }
 
     #[test]
-    fn a_message_is_inline_only_when_the_agent_names_a_message_and_only_its_first_part() {
+    fn a_message_is_inline_only_when_the_agent_names_a_message_and_then_all_of_it_is() {
         let (url, sent) = bluebubbles();
         let h = handler(&url);
         let mut in_thread = message("top", "hi", None);
@@ -1183,9 +1187,21 @@ mod tests {
             None,
         );
         inline.in_reply_to = Some("msg-7".into());
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("plan.txt");
+        std::fs::write(&path, "plan").unwrap();
+        inline.attachments = vec![AttachmentRef {
+            handle: "a1".into(),
+            mime: "text/plain".into(),
+            bytes: 4,
+            name: Some("plan.txt".into()),
+            path: Some(path.to_string_lossy().into()),
+        }];
         h.outbound(inline).unwrap();
         let targets: Vec<Option<String>> = lock(&sent).iter().map(|(_, i)| i.clone()).collect();
-        assert_eq!(targets, [None, Some("msg-7".into()), None]);
+        assert_eq!(targets[0], None);
+        // The file and both parts of the text.
+        assert_eq!(targets[1..], vec![Some("msg-7".to_string()); 3]);
     }
 
     #[test]

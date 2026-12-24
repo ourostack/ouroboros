@@ -11,6 +11,7 @@ use crate::{Daemon, read_session_history, session_history_path};
 use ouro_arc::ArcStore;
 use ouro_core::{ContentBlock, Message, Role};
 use ouro_mind::prompt::{neutralize_turn_context_tags, turn_context_of};
+use ouro_sense_host::host::split_headings;
 use ouro_sense_host::identity::GroupChat;
 use ouro_sense_host::runner::is_silent_reply;
 use std::path::Path;
@@ -281,7 +282,7 @@ fn questions_in(
         questions.retain(|(ask, target)| {
             !target.eq_ignore_ascii_case(&s.who) && (*target != "the room" || ask.who == s.who)
         });
-        let text = one_line(&s.text);
+        let text = one_line(&split_headings(&s.text).1);
         let addressed = |name: &str| {
             let name = name.trim().to_lowercase();
             let text = text.to_lowercase();
@@ -452,6 +453,19 @@ mod tests {
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         std::fs::write(&path, "not json").unwrap();
         assert!(chat_history(&arc, dir.path(), "teams:c").is_err());
+    }
+
+    #[test]
+    fn a_heading_hides_no_name_and_asks_no_question() {
+        let mut req = crate::TurnRequest::new("imessage:g", "");
+        req.group = Some(GroupChat::default());
+        let owed = |req: &mut crate::TurnRequest, text: &str| {
+            req.message = text.into();
+            turn_taking(&[], req, "Blue", t0()).1.len()
+        };
+        let quoted = "[message m1, replying to you: \"Lunch?\" (message a1)]\nBlue, ";
+        assert_eq!(owed(&mut req, &format!("{quoted}when is it?")), 1);
+        assert_eq!(owed(&mut req, &format!("{quoted}sounds good")), 0);
     }
 
     #[test]

@@ -183,6 +183,24 @@ fn spoken(mime: &str) -> Option<&'static str> {
     }
 }
 
+/// The `transport_meta` key a burst's opening message keeps the id of its newest one under.
+const NEWEST_META: &str = "newest_message_id";
+
+/// The message ids in the headings (`Host::heading`) of a turn's text, and its other lines:
+/// what the person wrote.
+pub fn split_headings(text: &str) -> (Vec<String>, String) {
+    let heading = |line: &&str| {
+        line.ends_with(']')
+            && ["[message ", "[edited", "[replying to "]
+                .iter()
+                .any(|start| line.starts_with(start))
+    };
+    let (headings, words): (Vec<_>, Vec<_>) = text.lines().partition(heading);
+    let ids = headings.iter().filter_map(|h| h.strip_prefix("[message "));
+    let ids = ids.filter_map(|h| h.split([',', ']']).next().map(str::to_string));
+    (ids.collect(), words.join("\n"))
+}
+
 /// An unread file for each of `p`'s attachments.
 fn unread_files(p: &InboundParams) -> Vec<Arc<OnceLock<FileRead>>> {
     p.attachments.iter().map(|_| Arc::default()).collect()
@@ -1822,13 +1840,19 @@ impl Host {
                 Err(left) => std::thread::sleep(left),
             }
         };
+        if !burst.is_empty()
+            && let Some(text) = self.heading(&job.params, true)
+        {
+            let heading = ContentBlock::Text { text };
+            job.params.content_blocks.insert(0, heading);
+        }
         for next in burst {
             // A replay gathers them again, for the turn's saved steps may already hold them all.
             let _ = self.inner.store.join_turn(&job.key, &next.key, self.now());
             let (into, from) = (&mut job.params, next.params);
-            let marker = self.reply_marker(&from);
-            let marker = marker.map(|text| ContentBlock::Text { text });
-            into.content_blocks.extend(marker);
+            let heading = self.heading(&from, true);
+            let heading = heading.map(|text| ContentBlock::Text { text });
+            into.content_blocks.extend(heading);
             into.content_blocks.extend(from.content_blocks);
             into.attachments.extend(from.attachments);
             job.files.extend(next.files);
@@ -1837,9 +1861,9 @@ impl Host {
             else {
                 continue;
             };
-            // Its newest message is the one to react to or answer inline.
+            // Its newest message is the one to react to.
             if let Some(id) = newer.remove("message_id") {
-                meta.insert("message_id".into(), id);
+                meta.insert(NEWEST_META.into(), id);
             }
             if let Some(Value::Array(lost)) = newer.remove("attachment_errors")
                 && let Value::Array(all) =
@@ -2303,13 +2327,13 @@ impl Host {
             return true;
         }
         // After control and approval matching, so an inline `/pause` or `1` still works.
-        if let Some(marker) = self.reply_marker(p)
-            && !text.contains(&marker)
+        if let Some(heading) = self.heading(p, false)
+            && !text.contains(&heading)
         {
             text = if text.is_empty() {
-                marker
+                heading
             } else {
-                format!("{marker}\n{text}")
+                format!("{heading}\n{text}")
             };
         }
         for note in &media_notes {
@@ -2415,7 +2439,9 @@ impl Host {
         (session_id == sent_to).then(|| ReplyTo {
             sense: sense.clone(),
             conversation_id: p.conversation_id.clone(),
-            message_id: p.transport_meta.get("message_id").and_then(id_text),
+            message_id: [NEWEST_META, "message_id"]
+                .iter()
+                .find_map(|key| p.transport_meta.get(*key).and_then(id_text)),
         })
     }
 
@@ -3580,9 +3606,9 @@ impl Host {
         if answers_card {
             return None;
         }
-        Some(match self.reply_marker(p) {
-            Some(marker) if words.is_empty() => marker,
-            Some(marker) if !words.contains(&marker) => format!("{marker}\n{words}"),
+        Some(match self.heading(p, true) {
+            Some(heading) if words.is_empty() => heading,
+            Some(heading) if !words.contains(&heading) => format!("{heading}\n{words}"),
             _ => words,
         })
     }
@@ -3686,20 +3712,34 @@ impl Host {
 
     // ---- reply context -------------------------------------------------------------------
 
-    /// What the turn text says about the message an inline reply answers: who wrote it and
-    /// what it said when the sense or this host's own journals know, and always its id, so the
-    /// agent can answer it inline with `in_reply_to`.
-    fn reply_marker(&self, p: &InboundParams) -> Option<String> {
-        let id = reply_target(p)?;
-        let quote = sense_quote(p).or_else(|| self.recall_quote(p, &id));
-        Some(match quote {
-            Some(q) => format!(
-                "[replying to {}: \"{}\" (message {id})]",
-                self.quote_author(p, &q.author),
-                q.text
-            ),
-            None => format!("[replying to message {id}]"),
-        })
+    /// The line above a message in the turn text: its own id, which `in_reply_to` takes to
+    /// answer in its thread; whether it is an edit; and the message it answers inline, with who
+    /// wrote that and what it said when the sense or this host's own journals know. `None` when
+    /// there is nothing to say: a message with neither that didn't join (`joined`) a turn
+    /// another one opened, whose id `<turn_context>` gives.
+    pub(super) fn heading(&self, p: &InboundParams, joined: bool) -> Option<String> {
+        let edited = p.transport_meta["edited"] == true;
+        let answers = reply_target(p).map(|id| {
+            let quote = sense_quote(p).or_else(|| self.recall_quote(p, &id));
+            match quote {
+                Some(q) => format!(
+                    "replying to {}: \"{}\" (message {id})",
+                    self.quote_author(p, &q.author),
+                    q.text
+                ),
+                None => format!("replying to message {id}"),
+            }
+        });
+        if !joined && !edited && answers.is_none() {
+            return None;
+        }
+        let own = p.transport_meta.get("message_id").and_then(id_text);
+        let own = own.map(|id| format!("message {id}"));
+        let said: Vec<_> = [own, edited.then(|| "edited".into()), answers]
+            .into_iter()
+            .flatten()
+            .collect();
+        (!said.is_empty()).then(|| format!("[{}]", said.join(", ")))
     }
 
     /// Finds a replied-to message among what this host handled in the same conversation:

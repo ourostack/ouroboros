@@ -1,0 +1,5 @@
+- When you write inside a reply thread in iMessage or Telegram, your agent now answers in that thread, and an ordinary message still gets an ordinary reply. In Teams chats it answers the message you wrote in the thread; whether Teams shows that in the thread is not checked yet. Before, it was told to keep out of threads. The agent still chooses; nothing threads by itself.
+- When several of your messages reach an agent in one turn, or one arrives while it works, it now sees each message's own id, so two threads each get their own answer. Before, it saw only the newest one's.
+- In iMessage, a long answer in a thread stays there whole, with its files. Before, only its first part did.
+- In iMessage and Telegram, an agent is now told when a message is an edit of an earlier one.
+- An agent that answered a message in its thread is no longer told it still owes that answer, and a message it retries after a failure keeps its thread.
