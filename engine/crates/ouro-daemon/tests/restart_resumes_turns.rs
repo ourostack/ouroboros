@@ -941,9 +941,19 @@ fn a_turn_that_cancelled_its_own_task_goes_on_from_its_steps_after_a_restart() {
         let turn = store.turn_attempt(key).unwrap().unwrap();
         assert_eq!(turn.status, TurnStatus::Completed, "{key}: {turn:?}");
     }
-    assert!(!root.join("notes.txt").exists(), "no call is repeated");
+    // The turn that hears of the stuck one may already have made a call of its own.
+    let notes = std::fs::read_to_string(root.join("notes.txt")).unwrap_or_default();
+    let repeated = |note: &str| ["habit:walk", "scheduled:watch"].contains(&note);
+    assert!(!notes.lines().any(repeated), "a call was repeated: {notes}");
     let asked = model.1.lock().unwrap();
-    assert!(asked.iter().all(|messages| messages.len() > 3), "{asked:?}");
+    for key in keys {
+        let id = format!("turn:{key}");
+        let of = |messages: &&Vec<Message>| messages[0].id.as_ref() == Some(&id);
+        let mut of_turn = asked.iter().filter(of).peekable();
+        assert!(of_turn.peek().is_some(), "{key}: {asked:?}");
+        assert!(of_turn.all(|messages| messages.len() > 3), "{asked:?}");
+    }
+    drop(asked);
     let told = told(&store);
     assert!(
         matches!(&told[..], [one] if one.contains(stuck)),
