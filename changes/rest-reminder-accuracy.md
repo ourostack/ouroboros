@@ -1,0 +1,1 @@
+`rest` now checks what the agent sent in this chat during the turn. An inline reply to one question leaves the other visible. When a message could have been a progress update, `rest` no longer says an answer is definitely overdue. If delivery is uncertain, it says to check the chat before sending again.

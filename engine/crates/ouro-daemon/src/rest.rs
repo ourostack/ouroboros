@@ -1,17 +1,21 @@
 //! A per-turn tool: only the host can supply a tapback destination, or the call to hang up.
 
-use crate::{Daemon, TurnRequest, push_line, recent_exchange};
-use ouro_arc::ArcStore;
+use crate::{
+    Daemon, Delivered, TurnRequest, hands::tools, push_line, recent_exchange, resume, send_results,
+};
+use ouro_arc::{ArcStore, REPLY_UNCONFIRMED, SideEffectStatus};
 use ouro_core::redact::SecretRedactor;
 use ouro_core::{
-    Clock, Effect, Message, ToolCall, ToolContext, ToolDescriptor, ToolExecutor, ToolOutcome, Trust,
+    CancelToken, Clock, Effect, Message, ToolCall, ToolContext, ToolDescriptor, ToolExecutor,
+    ToolOutcome, Trust,
 };
 use ouro_mind::prompt::neutralize_turn_context_tags;
 use ouro_sense_host::host::{Host, OWED_WINDOW_MS};
 use ouro_sense_host::runner::ReplyTo;
 use ouro_sense_sdk::ActionName;
-use serde_json::json;
-use std::sync::{Arc, OnceLock};
+use serde_json::{Value, json};
+use std::collections::HashSet;
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct RestDecision {
@@ -31,11 +35,213 @@ pub(crate) struct Rest {
     reply: Option<ReplyTo>,
     /// The phone call this turn is on. Whoever is on the line, the agent may leave it.
     call: Option<ReplyTo>,
-    owed: String,
+    owed: Mutex<Vec<Owed>>,
+    has_copies: bool,
     decision: OnceLock<RestDecision>,
 }
 
+/// A reminder for this turn only. Nothing here settles the host's recovery journal.
+pub(crate) struct Owed {
+    message_id: Option<String>,
+    inbound_key: Option<String>,
+    text: String,
+    ambiguous: bool,
+    reply: Reply,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Reply {
+    None,
+    Sent,
+    Unconfirmed,
+}
+
+impl Owed {
+    pub(crate) fn new(
+        message_id: Option<String>,
+        inbound_key: Option<String>,
+        who: &str,
+        text: &str,
+    ) -> Self {
+        Self {
+            message_id,
+            inbound_key,
+            text: format!("{who}: {text}"),
+            // The host joins a burst with newlines and gives it only the newest message's id.
+            ambiguous: text.trim().contains('\n') || text.matches(['?', '？']).nth(1).is_some(),
+            reply: Reply::None,
+        }
+    }
+
+    fn excerpt(&self, redactor: &SecretRedactor) -> String {
+        let text = redactor.redact(&self.text);
+        let flat = text.split_whitespace().collect::<Vec<_>>().join(" ");
+        redactor
+            .redact(&neutralize_turn_context_tags(&flat))
+            .chars()
+            .take(180)
+            .collect()
+    }
+}
+
+/// Keep the opening line's budget across all kinds of reminder, after removing replies.
+fn reminders(owed: &[Owed], redactor: &SecretRedactor, opening: bool) -> Vec<(Reply, String)> {
+    let mut lines = Vec::new();
+    let status = |m: &Owed| if opening { Reply::None } else { m.reply };
+    let mut left = 3;
+    let mut groups = [Reply::None, Reply::Unconfirmed, Reply::Sent]
+        .into_iter()
+        .map(|reply| (reply, owed.iter().filter(|m| status(m) == reply).count()))
+        .filter(|(_, n)| *n > 0)
+        .collect::<Vec<_>>()
+        .into_iter();
+    while let Some((reply, count)) = groups.next() {
+        // Include at least one example of each kind we name.
+        let shown = count.min(left - groups.len());
+        left -= shown;
+        let flat = owed
+            .iter()
+            .rev()
+            .filter(|m| status(m) == reply)
+            .take(shown)
+            .map(|m| m.excerpt(redactor))
+            .collect::<Vec<_>>()
+            .join("; ");
+        let label = match reply {
+            Reply::None => format!("still owed ({count})"),
+            Reply::Sent => {
+                let which = if count == 1 { "this" } else { "these" };
+                format!("You sent a message in this chat. If it answered {which}, do nothing")
+            }
+            Reply::Unconfirmed => {
+                "Delivery unconfirmed. Check the chat before sending again".into()
+            }
+        };
+        lines.push((reply, format!("{label}: {flat}")));
+    }
+    lines
+}
+
+/// Observe this turn's own sends before a post-tool hook can redact their receipts.
+struct WatchSends {
+    tools: Arc<dyn ToolExecutor>,
+    rest: Arc<Rest>,
+}
+
+impl ToolExecutor for WatchSends {
+    fn descriptors(&self) -> Vec<ToolDescriptor> {
+        self.tools.descriptors()
+    }
+
+    fn execute(&self, call: &ToolCall, ctx: &ToolContext) -> ToolOutcome {
+        self.execute_cancellable(call, ctx, &CancelToken::new())
+    }
+
+    fn execute_cancellable(
+        &self,
+        call: &ToolCall,
+        ctx: &ToolContext,
+        cancel: &CancelToken,
+    ) -> ToolOutcome {
+        let outcome = self.tools.execute_cancellable(call, ctx, cancel);
+        if call.name == "send_message" {
+            self.rest.note_send(
+                &call.input,
+                &outcome.content,
+                outcome.is_error,
+                Some((ctx, &call.id)),
+            );
+        }
+        outcome
+    }
+}
+
 impl Rest {
+    pub(crate) fn watch(self: &Arc<Self>, tools: Arc<dyn ToolExecutor>) -> Arc<dyn ToolExecutor> {
+        if self.reply.is_none()
+            || self
+                .owed
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .is_empty()
+        {
+            return tools;
+        }
+        Arc::new(WatchSends {
+            tools,
+            rest: Arc::clone(self),
+        })
+    }
+
+    fn note_send(
+        &self,
+        input: &Value,
+        content: &str,
+        error: bool,
+        live: Option<(&ToolContext, &str)>,
+    ) {
+        let (Some(chat), Ok(to)) = (&self.reply, tools::destination(input)) else {
+            return;
+        };
+        if to.sense != chat.sense || to.conversation_id != chat.conversation_id {
+            return;
+        }
+        let confirmed = if error {
+            // A refused call has no attempt. A lost receipt can look like the same tool error.
+            // A file's key needs its original bytes, and another copy may still have the call.
+            let files = input["attachments"]
+                .as_array()
+                .is_some_and(|a| !a.is_empty());
+            let key = live.and_then(|(ctx, id)| {
+                let action = tools::action_id(ctx, id);
+                if files || action.trim().is_empty() {
+                    return None;
+                }
+                tools::sent_key(&ctx.session_id, action, input)
+            });
+            if let Some(key) = key {
+                match self.store.get_side_effect(&key) {
+                    Ok(None) if !self.has_copies => return,
+                    Ok(Some(row)) if row.status == SideEffectStatus::Cleared => return,
+                    _ => {}
+                }
+            }
+            false
+        } else {
+            let receipt = serde_json::from_str::<Value>(content).ok();
+            let delivered = receipt
+                .as_ref()
+                .and_then(|r| Delivered::from_receipt(input, r));
+            if delivered
+                .as_ref()
+                .is_some_and(|d| !d.is_to(&chat.sense, &chat.conversation_id))
+            {
+                return;
+            }
+            // Without a turn-bound key a replay can belong to a previous turn.
+            delivered.is_some()
+                && (live.is_some_and(|(ctx, _)| ctx.action_key.is_some())
+                    || !receipt.is_some_and(|r| r["replayed"] == true))
+        };
+        let mut owed = self.owed.lock().unwrap_or_else(PoisonError::into_inner);
+        owed.retain_mut(|m| {
+            if to.in_reply_to.is_some() && to.in_reply_to != m.message_id.as_deref() {
+                return true;
+            }
+            // A top-level message may be a progress note. Even a linked reply identifies
+            // a message, not which questions in it were answered.
+            if confirmed && to.in_reply_to.is_some() && !m.ambiguous {
+                return false;
+            }
+            if !confirmed {
+                m.reply = Reply::Unconfirmed;
+            } else if m.reply == Reply::None {
+                m.reply = Reply::Sent;
+            }
+            true
+        });
+    }
+
     pub(crate) fn decision(&self, hooks: &ouro_core::hooks::Hooks) -> Option<RestDecision> {
         let mut choice = self.decision.get()?.clone();
         choice.via_hook = hooks.has_command(ouro_core::hooks::HookEvent::PostToolUse, "rest");
@@ -56,7 +262,8 @@ impl Rest {
             host: None,
             reply: None,
             call: None,
-            owed: String::new(),
+            owed: Mutex::default(),
+            has_copies: false,
             decision: OnceLock::new(),
         }
     }
@@ -67,6 +274,7 @@ impl Rest {
         req: &TurnRequest,
         key: &str,
         history: &[Message],
+        continuing: Option<usize>,
         evidence: &mut String,
     ) -> Self {
         let now = daemon.clock.now_ms();
@@ -79,6 +287,7 @@ impl Rest {
             }
             owed = questions;
         }
+        let questions = owed.len();
         if let Some(to) = &req.reply_to {
             let transport = req.transport.as_deref().unwrap_or(&to.sense);
             if let Ok(messages) = store.owed_in_chat(
@@ -101,52 +310,86 @@ impl Rest {
                     } else {
                         &text
                     };
-                    owed.push(format!("{who}: {text}"));
+                    let id = match &p["transport_meta"]["message_id"] {
+                        Value::String(id) if !id.trim().is_empty() => Some(id.trim().to_string()),
+                        Value::Number(id) => Some(id.to_string()),
+                        _ => None,
+                    };
+                    let mut pending = Owed::new(id, Some(m.inbound_key), who, text);
+                    if m.last_error.as_deref() == Some(REPLY_UNCONFIRMED) {
+                        pending.reply = Reply::Unconfirmed;
+                    }
+                    owed.push(pending);
                 }
             }
         }
-        let owed = if owed.is_empty() {
-            String::new()
-        } else {
-            let flat = owed
-                .iter()
-                .rev()
-                .take(3)
-                .map(|s| {
-                    s.split_whitespace()
-                        .collect::<Vec<_>>()
-                        .join(" ")
-                        .chars()
-                        .take(180)
-                        .collect::<String>()
-                })
-                .collect::<Vec<_>>()
-                .join("; ");
-            let line = format!(
-                "still owed ({}): {}",
-                owed.len(),
-                daemon.redactor.redact(&neutralize_turn_context_tags(&flat))
-            );
+        for (_, line) in reminders(&owed, &daemon.redactor, true) {
             push_line(evidence, &line);
-            line
-        };
+        }
+        let journal = owed.split_off(questions);
+        // The opening context stays as it was. For rest, reconstruct the questions before
+        // this turn spoke, then apply only its own sends, even if another turn ran between tries.
+        let prior = continuing
+            .and_then(|i| history.get(i))
+            .and_then(resume::turn_key);
+        if let Some(id) = prior
+            && req.reply_to.is_some()
+            && let Some(start) = history.iter().position(|m| resume::turn_key(m) == Some(id))
+        {
+            owed = recent_exchange::at_opening(
+                &history[..=start],
+                req,
+                &daemon.bundle().agent.name,
+                now,
+            );
+        }
+        // A failed turn can also be in history. Only the journal knows delivery is uncertain.
+        let recorded: HashSet<_> = journal
+            .iter()
+            .filter_map(|m| m.message_id.as_deref())
+            .collect();
+        let keys: HashSet<_> = journal
+            .iter()
+            .filter_map(|m| m.inbound_key.as_deref())
+            .collect();
+        owed.retain(|m| {
+            m.message_id
+                .as_deref()
+                .is_none_or(|id| !recorded.contains(id))
+                && m.inbound_key
+                    .as_deref()
+                    .is_none_or(|key| !keys.contains(key))
+        });
+        owed.extend(journal);
         let host = daemon.sense_host();
         let on_call = |to: &ReplyTo| {
             let host = host.as_ref();
             host.is_some_and(|h| h.offers(&to.sense, ActionName::VoiceEndCall))
         };
-        Self {
+        let rest = Self {
             call: req.reply_to.clone().filter(on_call),
             host,
             reply: req.reply_to.clone().filter(|_| req.trust >= Trust::Friend),
-            owed,
+            owed: Mutex::new(owed),
+            has_copies: daemon.copies().is_some(),
             ..Self::local(
                 store,
                 daemon.clock.clone(),
                 daemon.redactor.clone(),
                 key.into(),
             )
+        };
+        if let Some(id) = prior {
+            for attempt in history
+                .chunk_by(|_, next| resume::turn_key(next).is_none())
+                .filter(|part| resume::turn_key(&part[0]) == Some(id))
+            {
+                for (input, content, error) in send_results(attempt) {
+                    rest.note_send(input, content, error, None);
+                }
+            }
         }
+        rest
     }
 
     /// Ends the call after `last_words`. An error leaves the line open, or in doubt.
@@ -253,10 +496,14 @@ impl ToolExecutor for Rest {
                 Err(e) => return ToolOutcome::error(e),
             }
         }
-        if !self.owed.is_empty() {
-            receipt["owed"] = json!(self.owed);
-            result.push_str(&format!("; {}", self.owed));
+        let owed = self.owed.lock().unwrap_or_else(PoisonError::into_inner);
+        for (reply, line) in reminders(&owed, &self.redactor, false) {
+            if reply == Reply::None {
+                receipt["owed"] = json!(line);
+            }
+            result.push_str(&format!("; {line}"));
         }
+        drop(owed);
         receipt["call_id"] = json!(call.id);
         receipt["result"] = json!(self.redactor.redact(&result));
         if let Err(e) = self

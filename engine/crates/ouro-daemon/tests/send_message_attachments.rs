@@ -13,7 +13,7 @@ use ouro_sense_sdk::{
 };
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -32,12 +32,19 @@ fn write(root: &Path, rel: &str, bytes: &[u8]) -> PathBuf {
 #[derive(Default)]
 struct Phone {
     sent: Mutex<Vec<OutboundParams>>,
+    lose_receipt: AtomicBool,
 }
 
 impl SenseHandler for Phone {
     fn outbound(&self, params: OutboundParams) -> Result<DeliveryReceipt, RpcError> {
         let mut sent = self.sent.lock().unwrap();
         sent.push(params);
+        if self.lose_receipt.load(Ordering::SeqCst) {
+            return Err(RpcError::new(
+                ouro_sense_sdk::code::INTERNAL_ERROR,
+                "no receipt",
+            ));
+        }
         Ok(DeliveryReceipt {
             external_message_id: format!("imsg-{}", sent.len()),
             delivered_at: 1_000,
@@ -420,4 +427,590 @@ fn a_message_answers_one_message_inline_only_when_the_agent_names_it() {
         "{}",
         refusal.refusal()
     );
+}
+
+fn ask(id: &str, question: &str) -> TurnRequest {
+    use ouro_sense_host::runner::ReplyTo;
+
+    let mut req = TurnRequest::new(&format!("imessage:{CHAT}"), question);
+    req.transport = Some("imessage".into());
+    req.sender_name = Some("Sam".into());
+    req.inbound_key = Some(id.into());
+    req.reply_to = Some(ReplyTo {
+        sense: "imessage".into(),
+        conversation_id: CHAT.into(),
+        message_id: Some(id.into()),
+    });
+    req
+}
+
+/// Ask a question, make the scripted sends through the in-memory phone, then rest.
+fn rest_after(w: &World, id: &str, question: &str, sends: Vec<Value>) -> String {
+    rest_in(w, ask(id, question), sends)
+}
+
+fn rest_in(w: &World, req: TurnRequest, sends: Vec<Value>) -> String {
+    use ouro_core::{ContentBlock, ModelEvent, StopReason};
+    use ouro_mind::prompt::turn_context_of;
+    use ouro_mind::testing::ScriptedModel;
+
+    let steps = sends.len() + 1;
+    let model = ScriptedModel::new(Box::new(move |_, step| {
+        let call = match sends.get(step) {
+            Some(input) => {
+                ContentBlock::tool_use(format!("send-{step}"), "send_message", input.clone())
+            }
+            None => ContentBlock::tool_use("quiet", "rest", json!({"reason":"listening"})),
+        };
+        Ok(vec![
+            ModelEvent::Block(call),
+            ModelEvent::Stop(StopReason::ToolUse),
+        ])
+    }));
+    let report = w.daemon.run_turn(&req, &model).unwrap();
+    assert_eq!(model.call_count(), steps);
+    assert!(report.rest.is_some() && ouro_core::is_silent_reply(&report.text));
+    let opening = model.requests();
+    let context = opening[0]
+        .messages
+        .iter()
+        .rev()
+        .find_map(turn_context_of)
+        .unwrap();
+    assert!(context.contains("still owed"), "{context}");
+    rest_result(&w.daemon, &req.session, req.inbound_key.as_deref().unwrap())
+}
+
+fn rest_result(daemon: &Daemon, session: &str, id: &str) -> String {
+    use ouro_core::ContentBlock;
+    let store = daemon.arc_store().unwrap();
+    let saved = store.session_history_blob(session).unwrap().unwrap();
+    let history: Vec<ouro_core::Message> = serde_json::from_str(&saved).unwrap();
+    let ContentBlock::ToolResult {
+        content,
+        is_error: false,
+        ..
+    } = &history.last().unwrap().content[0]
+    else {
+        panic!("expected the result of rest")
+    };
+    let receipt = store
+        .get_side_effect(&format!("rest:{id}"))
+        .unwrap()
+        .unwrap()
+        .receipt
+        .unwrap();
+    assert_eq!(receipt["result"], content.as_str());
+    assert_eq!(
+        receipt.get("owed").is_some(),
+        content.contains("still owed"),
+        "{receipt}"
+    );
+    if let Some(owed) = receipt.get("owed") {
+        let owed = owed.as_str().unwrap();
+        assert!(
+            owed.starts_with("still owed") && content.contains(owed),
+            "{receipt}"
+        );
+    }
+    println!("{id}: {content}");
+    content.clone()
+}
+
+#[test]
+fn rest_after_an_interruption_remembers_the_inline_reply_without_sending_again() {
+    use ouro_core::{CancelToken, ContentBlock, ModelError, ModelEvent, StopReason};
+    use ouro_mind::testing::ScriptedModel;
+    let w = World::new();
+    rest_after(&w, "time", "When is dinner?", vec![]);
+    let req = ask("place", "Where is dinner?");
+    let interrupted = ScriptedModel::new(Box::new(|_, step| {
+        if step != 0 {
+            return Err(ModelError::Unavailable("interrupted".into()));
+        }
+        let send = json!({"sense":"imessage","conversation_id":CHAT,"text":"At the club.","in_reply_to":"place"});
+        Ok(vec![
+            ModelEvent::Block(ContentBlock::tool_use("sent", "send_message", send)),
+            ModelEvent::Stop(StopReason::ToolUse),
+        ])
+    }));
+    let error = w
+        .daemon
+        .run_turn_unjournaled(&req, &interrupted, CancelToken::new())
+        .unwrap_err();
+    assert!(error.to_string().contains("interrupted"), "{error}");
+    assert_eq!(w.sent()[0].in_reply_to.as_deref(), Some("place"));
+    // Another turn spoke in between. Its send cannot have answered for this one.
+    let other = json!({"sense":"imessage","conversation_id":CHAT,"text":"Yes."});
+    rest_after(&w, "other", "Can I call?", vec![other]);
+    let result = rest_after(&w, "place", &req.message, vec![]);
+    assert_eq!(w.sent().len(), 2);
+    assert!(
+        result.contains("still owed (1)") && result.contains("When") && !result.contains("Where"),
+        "{result}"
+    );
+}
+
+#[test]
+fn rest_after_a_reused_call_id_keeps_only_the_actual_send_receipt() {
+    use ouro_core::{ContentBlock, Message};
+    let w = World::new();
+    let req = ask("time", "When is dinner?");
+    let mut opening = Message::user_text(&req.message);
+    opening.id = Some("turn:time".into());
+    let input = json!({"sense":"imessage","conversation_id":CHAT,"text":"At seven."});
+    let receipt = json!({"delivered":true,"sense":"imessage","conversation_id":CHAT});
+    let saved = json!([
+        opening,
+        Message::assistant(vec![ContentBlock::tool_use(
+            "call_0",
+            "send_message",
+            input
+        )]),
+        Message::user(vec![ContentBlock::tool_result(
+            "call_0",
+            receipt.to_string(),
+            false
+        )]),
+        Message::assistant(vec![ContentBlock::tool_use(
+            "call_0",
+            "sense_status",
+            json!({})
+        )]),
+        Message::user(vec![ContentBlock::tool_result("call_0", "{}", false)])
+    ]);
+    w.daemon
+        .arc_store()
+        .unwrap()
+        .put_session_history_blob_cas_if_no_active_approval(&req.session, &saved.to_string(), 0)
+        .unwrap();
+    let result = rest_after(&w, "time", &req.message, vec![]);
+    assert!(
+        result.contains("If it answered") && !result.contains("unconfirmed"),
+        "{result}"
+    );
+}
+
+#[test]
+fn rest_after_a_handoff_or_an_unscoped_replay_has_no_confirmed_answer() {
+    use ouro_core::{ContentBlock, Message};
+    for receipt in [
+        json!({"handed":true,"sense":"imessage","conversation_id":CHAT}),
+        json!({"delivered":true,"sense":"imessage","conversation_id":CHAT,"replayed":true}),
+    ] {
+        let w = World::new();
+        let req = ask("time", "When is dinner?");
+        let mut opening = ouro_mind::prompt::attach_turn_context(
+            &Message::user_text(&req.message),
+            "sender: Sam\nmessage_id: time",
+        );
+        opening.id = Some("turn:time".into());
+        let input = json!({"sense":"imessage","conversation_id":CHAT,"in_reply_to":"time","text":"At seven."});
+        let saved = json!([
+            opening,
+            Message::assistant(vec![ContentBlock::tool_use("send", "send_message", input)]),
+            Message::user(vec![ContentBlock::tool_result(
+                "send",
+                receipt.to_string(),
+                false
+            )])
+        ]);
+        w.daemon
+            .arc_store()
+            .unwrap()
+            .put_session_history_blob_cas_if_no_active_approval(&req.session, &saved.to_string(), 0)
+            .unwrap();
+        let result = rest_after(&w, "time", &req.message, vec![]);
+        assert!(
+            result.contains("unconfirmed") && result.contains("When"),
+            "{result}"
+        );
+        assert!(
+            !result.contains("You sent") && w.sent().is_empty(),
+            "{result}"
+        );
+    }
+}
+
+#[test]
+fn rest_after_approval_remembers_the_group_and_the_question_answered_before_the_pause() {
+    use ouro_core::policy::ApprovalAnswer;
+    use ouro_core::{
+        ContentBlock, Effect, ModelEvent, StopReason, ToolCall, ToolContext, ToolDescriptor,
+        ToolExecutor, ToolOutcome,
+    };
+    use ouro_mind::testing::ScriptedModel;
+    use ouro_sense_host::identity::{GroupChat, Participant};
+    struct Reserve;
+    impl ToolExecutor for Reserve {
+        fn descriptors(&self) -> Vec<ToolDescriptor> {
+            vec![
+                ToolDescriptor::new("reserve", "Reserve a seat", json!({"type":"object"}))
+                    .with_effect(Effect::Consequential, true),
+            ]
+        }
+        fn execute(&self, _: &ToolCall, ctx: &ToolContext) -> ToolOutcome {
+            assert!(ctx.approved);
+            ToolOutcome::ok("reserved")
+        }
+    }
+    let w = World::new();
+    let group = |id, text| {
+        let mut req = ask(id, text);
+        req.group = Some(GroupChat {
+            name: Some("Dinner".into()),
+            participants: vec![Participant {
+                handle: "Pat".into(),
+                friend: None,
+            }],
+        });
+        req
+    };
+    rest_in(&w, group("time", "Companion, When is dinner?"), vec![]);
+    rest_in(&w, group("guest", "Pat, are you joining?"), vec![]);
+    let daemon = Daemon::open(&w.root)
+        .unwrap()
+        .with_extra_tools(Arc::new(Reserve));
+    daemon.attach_sense_host(w.daemon.sense_host().unwrap());
+    let mut req = group("place", "Companion, Where is dinner?");
+    let model = ScriptedModel::new(Box::new(|_, step| {
+        let call = match step {
+            0 => ContentBlock::tool_use(
+                "sent",
+                "send_message",
+                json!({"sense":"imessage","conversation_id":CHAT,"text":"At seven.","in_reply_to":"time"}),
+            ),
+            1 => ContentBlock::tool_use("seat", "reserve", json!({})),
+            _ => ContentBlock::tool_use("quiet", "rest", json!({"reason":"listening"})),
+        };
+        Ok(vec![
+            ModelEvent::Block(call),
+            ModelEvent::Stop(StopReason::ToolUse),
+        ])
+    }));
+    let approval = daemon.run_turn(&req, &model).unwrap().approval.unwrap();
+    let answer = ApprovalAnswer {
+        checkpoint_id: approval["checkpoint_id"].as_str().unwrap().into(),
+        digest: approval["digest"].as_str().unwrap().into(),
+        approved: true,
+        actor_trust: Trust::Family,
+    };
+    req.message.clear();
+    req.inbound_key = None;
+    req.group = None;
+    req.sender_name = None;
+    req.reply_to.as_mut().unwrap().message_id = Some("approval".into());
+    req.trust = Trust::Family;
+    assert!(daemon.resume(&req, &answer, &model).unwrap().rest.is_some());
+    assert_eq!(w.sent().len(), 1);
+    let result = rest_result(&daemon, &req.session, &answer.checkpoint_id);
+    assert!(!result.contains("joining"), "{result}");
+    assert!(
+        result.contains("still owed (1)") && result.contains("Where") && !result.contains("When"),
+        "{result}"
+    );
+}
+
+#[test]
+fn rest_after_an_inline_reply_to_the_last_message_of_a_burst_keeps_the_question() {
+    let w = World::new();
+    let send =
+        json!({"sense":"imessage","conversation_id":CHAT,"text":"Thanks.","in_reply_to":"latest"});
+    let result = rest_after(
+        &w,
+        "latest",
+        "When is dinner?\nI found the address.",
+        vec![send],
+    );
+    assert!(
+        result.contains("When") && result.contains("If it answered"),
+        "{result}"
+    );
+    assert!(!result.contains("still owed"), "{result}");
+}
+
+#[test]
+fn rest_after_a_question_redacts_the_whole_value_before_cutting_the_excerpt() {
+    let w = World::new();
+    let value = "sensitive-placeholder-for-testing";
+    w.daemon.redactor().add_vault_value(value);
+    let question = format!("When? {}{value}", "x".repeat(155));
+    let result = rest_after(&w, "time", &question, vec![]);
+    assert!(
+        result.contains("[REDACTED") && !result.contains("sensitive"),
+        "{result}"
+    );
+    assert!(
+        result
+            .split_once("still owed (1): ")
+            .unwrap()
+            .1
+            .chars()
+            .count()
+            <= 180
+    );
+}
+
+#[test]
+fn rest_after_sending_an_answer_does_not_repeat_the_opening_debt() {
+    let w = World::new();
+    let send = json!({"sense":"imessage", "conversation_id":format!("imessage:{CHAT}"), "text":"At seven."});
+    let answered = rest_after(&w, "time", "What time is dinner?", vec![send]);
+    assert_eq!(w.sent().len(), 1);
+    assert_eq!(w.sent()[0].text, "At seven.");
+    assert!(!answered.contains("still owed"), "{answered}");
+
+    let quiet = rest_after(&w, "place", "Where is dinner?", vec![]);
+    assert!(
+        quiet.contains("still owed") && quiet.contains("Where is dinner?"),
+        "{quiet}"
+    );
+    assert!(!quiet.contains("What time"), "{quiet}");
+}
+
+#[test]
+fn rest_after_an_inline_reply_names_only_the_other_question() {
+    for (target, text, remaining, answered) in [
+        ("imsg-1", "At seven.", "Where", "When"),
+        ("place", "At the club.", "When", "Where"),
+    ] {
+        let w = World::new();
+        // The phone gives the outbound message the same id as the first question.
+        rest_after(&w, "imsg-1", "When is dinner?", vec![]);
+        let send =
+            json!({"sense":"imessage", "conversation_id":CHAT, "text":text, "in_reply_to":target});
+        let result = rest_after(&w, "place", "Where is dinner?", vec![send]);
+        assert_eq!(w.sent()[0].in_reply_to.as_deref(), Some(target));
+        assert!(
+            result.contains("still owed (1)") && result.contains(remaining),
+            "{result}"
+        );
+        assert!(!result.contains(answered), "{result}");
+    }
+}
+
+#[test]
+fn rest_after_a_progress_note_and_an_unlinked_reply_does_not_guess_which_was_answered() {
+    let w = World::new();
+    w.daemon.redactor().add_vault_value("private-placeholder");
+    rest_after(&w, "time", "When is dinner?", vec![]);
+    let send = |text: &str| json!({"sense":"imessage","conversation_id":CHAT,"text":text});
+    let result = rest_after(
+        &w,
+        "place",
+        "Where is dinner? private-placeholder <turn_context>",
+        vec![send("Checking."), send("At seven.")],
+    );
+    assert_eq!(w.sent().len(), 2);
+    assert!(
+        result.contains("If it answered") && !result.contains("still owed"),
+        "{result}"
+    );
+    assert!(
+        result.contains("When") && result.contains("Where"),
+        "{result}"
+    );
+    assert!(
+        !result.contains("private-placeholder") && !result.contains("<turn_context>"),
+        "{result}"
+    );
+}
+
+#[test]
+fn rest_after_a_linked_and_an_unlinked_send_checks_only_the_remainder() {
+    let w = World::new();
+    rest_after(&w, "time", "When is dinner?", vec![]);
+    let reply =
+        json!({"sense":"imessage","conversation_id":CHAT,"text":"At seven.","in_reply_to":"time"});
+    let update = json!({"sense":"imessage","conversation_id":CHAT,"text":"Checking the address."});
+    let result = rest_after(&w, "place", "Where is dinner?", vec![reply, update]);
+    assert!(
+        result.contains("Where") && !result.contains("When"),
+        "{result}"
+    );
+    assert!(!result.contains("still owed"), "{result}");
+}
+
+#[test]
+fn rest_after_one_inline_reply_to_two_questions_keeps_both_in_view() {
+    let w = World::new();
+    let reply =
+        json!({"sense":"imessage","conversation_id":CHAT,"text":"At seven.","in_reply_to":"both"});
+    let result = rest_after(&w, "both", "When is dinner? Where is it?", vec![reply]);
+    assert!(
+        result.contains("When") && result.contains("Where"),
+        "{result}"
+    );
+    assert!(!result.contains("still owed"), "{result}");
+}
+
+#[test]
+fn rest_after_an_update_alone_keeps_the_question_in_view() {
+    let w = World::new();
+    let send = json!({"sense":"imessage","conversation_id":CHAT,"text":"Checking."});
+    let result = rest_after(&w, "time", "When is dinner?", vec![send]);
+    assert!(
+        result.contains("If it answered") && result.contains("When"),
+        "{result}"
+    );
+    assert!(!result.contains("still owed"), "{result}");
+}
+
+#[test]
+fn rest_after_a_lost_receipt_does_not_claim_delivery_or_demand_a_repeat() {
+    let w = World::new();
+    w.phone.lose_receipt.store(true, Ordering::SeqCst);
+    let send =
+        json!({"sense":"imessage","conversation_id":CHAT,"text":"At seven.","in_reply_to":"time"});
+    let result = rest_after(&w, "time", "When is dinner?", vec![send]);
+    assert_eq!(w.sent().len(), 1);
+    assert!(
+        result.contains("unconfirmed") && result.contains("When"),
+        "{result}"
+    );
+    assert!(
+        !result.contains("You sent") && !result.contains("still owed"),
+        "{result}"
+    );
+}
+
+#[test]
+fn rest_after_an_unrelated_send_or_a_refused_repeat_keeps_the_question() {
+    let w = World::new();
+    let send = |chat: &str| json!({"sense":"imessage","conversation_id":chat,"text":"At seven."});
+    rest_after(&w, "start", "When does the film start?", vec![send(CHAT)]);
+    let unrelated =
+        json!({"sense":"imessage","conversation_id":CHAT,"text":"Yes.","in_reply_to":"start"});
+    let result = rest_after(
+        &w,
+        "time",
+        "When is dinner?",
+        vec![send("other"), send(CHAT), unrelated],
+    );
+    assert_eq!(w.sent().len(), 3);
+    assert_eq!(w.sent()[1].conversation_id, "other");
+    assert!(
+        result.contains("still owed") && result.contains("When is dinner?"),
+        "{result}"
+    );
+}
+
+fn earlier_message(w: &World, meta: Value) {
+    let store = w.daemon.arc_store().unwrap();
+    let now = w.daemon.clock().now_ms();
+    let payload = json!({"sense_id":"imessage", "params":{
+        "conversation_id":CHAT, "sender_external_id":"Sam",
+        "transport_meta":meta,
+        "content_blocks":[{"kind":"text","text":"Please confirm the time."}]
+    }});
+    store
+        .record_inbound(
+            &ouro_arc::InboundEvent {
+                transport: "imessage",
+                idempotency_key: "earlier",
+                payload: &payload,
+            },
+            now,
+        )
+        .unwrap();
+    store.begin_turn("earlier", 1, now).unwrap();
+}
+
+#[test]
+fn rest_after_another_reply_keeps_a_previous_uncertain_delivery_uncertain() {
+    let w = World::new();
+    rest_after(&w, "42", "Can you confirm the time?", vec![]);
+    earlier_message(&w, json!({"message_id":42}));
+    lose_earlier_receipt(&w);
+    let send = json!({"sense":"imessage","conversation_id":CHAT,"text":"At the club.","in_reply_to":"place"});
+    let result = rest_after(&w, "place", "Where is dinner?", vec![send]);
+    assert!(
+        result.contains("unconfirmed") && result.contains("confirm the time"),
+        "{result}"
+    );
+    assert!(
+        !result.contains("still owed") && !result.contains("Where"),
+        "{result}"
+    );
+    assert_eq!(result.matches("confirm the time").count(), 1, "{result}");
+    let store = w.daemon.arc_store().unwrap();
+    assert_eq!(
+        store.owed_in_chat("imessage", CHAT, 0).unwrap()[0]
+            .last_error
+            .as_deref(),
+        Some(ouro_arc::REPLY_UNCONFIRMED)
+    );
+}
+
+fn lose_earlier_receipt(w: &World) {
+    let store = w.daemon.arc_store().unwrap();
+    let now = w.daemon.clock().now_ms();
+    let key = "out:earlier:1";
+    store
+        .begin_side_effect(
+            &ouro_arc::SideEffectAttempt {
+                idempotency_key: key,
+                action: "sense.outbound",
+                digest: "d",
+                supports_idempotency: false,
+                can_reconcile: false,
+            },
+            now,
+        )
+        .unwrap();
+    store.quarantine_side_effect(key, now).unwrap();
+    store.complete_turn("earlier").unwrap();
+}
+
+#[test]
+fn rest_after_an_uncertain_delivery_without_an_id_matches_the_inbound_not_the_words() {
+    use ouro_core::Message;
+    let w = World::new();
+    earlier_message(&w, json!({}));
+    lose_earlier_receipt(&w);
+    let asked = |key: &str, name: &str| {
+        let mut m = ouro_mind::prompt::attach_turn_context(
+            &Message::user_text("Can you confirm the time?"),
+            &format!("sender: {name}"),
+        );
+        m.id = Some(format!("turn:{key}"));
+        m
+    };
+    let history = json!([asked("earlier", "Sam"), asked("different", "Pat")]);
+    let req = ask("place", "Where is dinner?");
+    w.daemon
+        .arc_store()
+        .unwrap()
+        .put_session_history_blob_cas_if_no_active_approval(&req.session, &history.to_string(), 0)
+        .unwrap();
+    let send = json!({"sense":"imessage","conversation_id":CHAT,"text":"At the club.","in_reply_to":"place"});
+    let result = rest_in(&w, req, vec![send]);
+    assert!(
+        result.contains("still owed (1): Pat: Can you confirm the time?"),
+        "{result}"
+    );
+    assert!(
+        result.contains("unconfirmed") && result.contains("Sam: Please confirm"),
+        "{result}"
+    );
+    assert_eq!(result.matches("Sam:").count(), 1, "{result}");
+}
+
+#[test]
+fn rest_after_replying_to_an_older_journaled_message_leaves_recovery_alone() {
+    let w = World::new();
+    earlier_message(&w, json!({"message_id":42}));
+    let store = w.daemon.arc_store().unwrap();
+    store.fail_turn("earlier", "interrupted", 1).unwrap();
+
+    let send =
+        json!({"sense":"imessage","conversation_id":CHAT,"text":"At seven.","in_reply_to":" 42 "});
+    let result = rest_after(&w, "place", "Where is dinner?", vec![send]);
+    assert!(
+        result.contains("still owed (1)")
+            && result.contains("Where")
+            && !result.contains("confirm"),
+        "{result}"
+    );
+    assert_eq!(store.owed_in_chat("imessage", CHAT, 0).unwrap().len(), 1);
 }

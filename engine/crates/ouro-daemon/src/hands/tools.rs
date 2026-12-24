@@ -1333,7 +1333,7 @@ impl DaemonTools {
 
 /// What tells a repeat of this call: the key from what caused the turn, which another copy of
 /// the agent on the same message gets too, else the call's own id.
-fn action_id<'a>(ctx: &'a ToolContext, call_id: &'a str) -> &'a str {
+pub(crate) fn action_id<'a>(ctx: &'a ToolContext, call_id: &'a str) -> &'a str {
     ctx.action_key.as_deref().unwrap_or(call_id)
 }
 
@@ -1699,10 +1699,10 @@ const IN_REPLY_TO: &str = "Optional id of one message in that conversation to an
 
 /// Where a send goes: its non-empty `sense` and `conversation_id`, trimmed, and the message it
 /// answers inline, if `in_reply_to` names one.
-struct Destination<'a> {
-    sense: &'a str,
-    conversation_id: &'a str,
-    in_reply_to: Option<&'a str>,
+pub(crate) struct Destination<'a> {
+    pub(crate) sense: &'a str,
+    pub(crate) conversation_id: &'a str,
+    pub(crate) in_reply_to: Option<&'a str>,
 }
 
 /// The key every retry of call `call_id` of `tool` shares (see [`DaemonTools::call_key`]).
@@ -1773,7 +1773,7 @@ pub(crate) fn sent_receipt(
     }))
 }
 
-fn destination(input: &Value) -> Result<Destination<'_>, String> {
+pub(crate) fn destination(input: &Value) -> Result<Destination<'_>, String> {
     let sense = input["sense"]
         .as_str()
         .map(str::trim)
