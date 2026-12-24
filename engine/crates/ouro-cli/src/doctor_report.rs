@@ -161,6 +161,12 @@ pub(crate) fn report(daemon: &Daemon, agent: &str, probe: bool) -> Value {
         }
         data["peers"] = peers;
     }
+    if let Some(events) = ouro_daemon::senses::events::doctor(daemon) {
+        if events["ok"] == json!(false) {
+            data["ok"] = json!(false);
+        }
+        data["events"] = events;
+    }
     if let Some(sync) = crate::sync::report(daemon.bundle().root(), daemon.clock().now_ms()) {
         if !sync_line(&sync).ok {
             data["ok"] = json!(false);
@@ -1658,6 +1664,7 @@ pub(crate) fn lines(data: &Value) -> Vec<Line> {
         });
     }
     for (area, key) in [
+        ("events", "events"),
         ("update", "auto_update"),
         (crate::ouro_update::AREA, "auto_update_ouro"),
     ] {
@@ -1670,7 +1677,7 @@ pub(crate) fn lines(data: &Value) -> Vec<Line> {
                 fix: update["fix"].as_str().map(str::to_string),
                 actor: update["actor"].as_str().map(str::to_string),
                 problem: update["problem"].as_str().map(str::to_string),
-                ..Line::default()
+                unread: update["unread"] == true,
             });
         }
     }

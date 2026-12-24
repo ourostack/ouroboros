@@ -19,6 +19,7 @@
 //! restarted daemon reads on from where the last one stopped.
 
 use crate::Daemon;
+use crate::senses::events::{heard_to_ms, undated};
 use ouro_arc::{
     ArcStore, JobMonitor, JobStatus, KIND_JOB_MONITORS, KIND_SCHEDULED_TASKS, MonitorEnd,
     MonitorWake, ScheduledTask, TASK_WATCHING, WakeOn, bundle_db_path, format_iso8601_utc,
@@ -206,8 +207,22 @@ fn follow_job(
 ) -> bool {
     if monitor.wake_on == WakeOn::Event {
         let log = ouro_arc::events_log_path(daemon.bundle().root());
-        let caught_up = read_lines(daemon, monitor, &log, true, now_ms);
-        if monitor.ended.is_none() && now_ms >= monitor.expires_at_ms {
+        let set_ms = task.created_at_ms.unwrap_or_default();
+        // An event from before the expiry may still be at the relay, as after sleep. This is read
+        // before the log, which has every event up to then.
+        let expired = now_ms >= monitor.expires_at_ms
+            && heard_to_ms(daemon).is_none_or(|heard| heard >= monitor.expires_at_ms);
+        // A log moved aside since the last scan is read to its end first.
+        let len = |path: &std::path::Path| std::fs::metadata(path).map_or(0, |m| m.len());
+        if len(&log) < monitor.offset {
+            let aside = log.with_extension("log.1");
+            if len(&aside) >= monitor.offset {
+                while !read_lines(daemon, monitor, &aside, true, now_ms, Some(set_ms)) {}
+            }
+            monitor.offset = 0;
+        }
+        let caught_up = read_lines(daemon, monitor, &log, true, now_ms, Some(set_ms));
+        if monitor.ended.is_none() && expired {
             monitor.ended = Some(MonitorEnd {
                 reason: "expired".into(),
                 exit_code: None,
@@ -223,7 +238,14 @@ fn follow_job(
     let caught_up = match &job {
         Some(job) if monitor.wake_on == WakeOn::Line => {
             let running = job.status == JobStatus::Running;
-            read_lines(daemon, monitor, job.log_path.as_ref(), running, now_ms)
+            read_lines(
+                daemon,
+                monitor,
+                job.log_path.as_ref(),
+                running,
+                now_ms,
+                None,
+            )
         }
         _ => true,
     };
@@ -294,6 +316,7 @@ fn read_lines(
     log: &std::path::Path,
     running: bool,
     now_ms: u64,
+    event_monitor_set_ms: Option<u64>,
 ) -> bool {
     if std::fs::metadata(log).is_ok_and(|m| m.len() < monitor.offset) {
         monitor.offset = 0;
@@ -313,7 +336,21 @@ fn read_lines(
     };
     let redactor = daemon.redactor();
     for line in String::from_utf8_lossy(&buf[..whole]).lines() {
-        if pattern.is_match(line) {
+        // An event the relay got before the monitor was set, or after it expired, is no news to
+        // it, however late it reaches this machine. (A log line's time has whole seconds.)
+        let (said, news) = match event_monitor_set_ms {
+            Some(set_ms) => {
+                let (said, late_from) = undated(line);
+                (
+                    said,
+                    late_from.is_none_or(|at| {
+                        (set_ms / 1000 * 1000..=monitor.expires_at_ms).contains(&at)
+                    }),
+                )
+            }
+            None => (line, true),
+        };
+        if news && pattern.is_match(said) {
             monitor.matched.push(redactor.redact(line.trim_end()));
             monitor.matched_since_ms.get_or_insert(now_ms);
         }

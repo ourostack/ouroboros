@@ -465,6 +465,249 @@ fn pulled_events_are_written_once_and_the_cursor_kept() {
 }
 
 #[test]
+fn a_late_event_wakes_only_monitors_set_before_the_relay_got_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let token = dir.path().join("events-token");
+    std::fs::write(&token, "t").unwrap();
+    let start = parse_iso8601_utc_ms("2026-12-21T18:00:00Z").unwrap();
+    let at = |seq: u64, minutes: u64| {
+        let mut event = github_event(seq, &format!("d{seq}"));
+        event["received_at_ms"] = json!(start + minutes * 60_000);
+        event
+    };
+    let (url, _) = relay_server(vec![(
+        200,
+        json!({"events": [at(1, 10), at(2, 119)], "cursor": 2}),
+    )]);
+    let w = world(Some(
+        json!({"enabled": true, "relay": url, "tokenFile": token}),
+    ));
+    let watch = |title: &str| {
+        let input =
+            json!({"title": title, "prompt": "p", "on_event": "^github ourostack/ouroboros ping$"});
+        w.call("schedule_task", input).0["monitor_id"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    };
+    // The machine is off from here until 20:00; the first event came at 18:10.
+    let before = watch("before");
+    w.clock.advance(60 * 60_000);
+    let after = watch("after");
+    w.clock.advance(60 * 60_000);
+    assert_eq!(
+        pull(&w.daemon, &Relay::of(&w.daemon).unwrap(), 0).unwrap(),
+        2
+    );
+    let mut fired = scan(&w.daemon, w.daemon.clock().now_ms()).fired;
+    fired.sort();
+    let mut both = vec![before.clone(), after.clone()];
+    both.sort();
+    assert_eq!(fired, both);
+    let old = "github ourostack/ouroboros ping (late, from 2026-12-21T18:10:00Z)";
+    let new = "github ourostack/ouroboros ping (late, from 2026-12-21T19:59:00Z)";
+    assert_eq!(w.record(&before).wake.unwrap().lines, [old, new]);
+    assert_eq!(w.record(&after).wake.unwrap().lines, [new]);
+}
+
+#[test]
+fn a_monitor_that_expired_while_the_machine_slept_still_hears_its_event() {
+    let dir = tempfile::tempdir().unwrap();
+    let token = dir.path().join("events-token");
+    std::fs::write(&token, "t").unwrap();
+    let start = parse_iso8601_utc_ms("2026-12-21T18:00:00Z").unwrap();
+    let mut event = github_event(1, "d1");
+    event["received_at_ms"] = json!(start + 30 * 60_000);
+    let (url, _) = relay_server(vec![
+        (200, json!({"events": [event], "cursor": 1})),
+        (200, json!({"events": [], "cursor": 1})),
+    ]);
+    let w = world(Some(
+        json!({"enabled": true, "relay": url, "tokenFile": token}),
+    ));
+    let watch = |pattern: &str| {
+        let input =
+            json!({"title": "t", "prompt": "p", "on_event": pattern, "expires_in_minutes": 60});
+        w.call("schedule_task", input).0["monitor_id"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    };
+    let (heard, unheard) = (watch("ping"), watch("push"));
+    let scan = || scan(&w.daemon, w.daemon.clock().now_ms()).fired;
+    // It wakes two hours later, and scans before its first pull is back.
+    w.clock.advance(2 * 60 * 60_000);
+    assert!(scan().is_empty());
+    let relay = Relay::of(&w.daemon).unwrap();
+    pull(&w.daemon, &relay, 0).unwrap();
+    assert_eq!(scan(), std::slice::from_ref(&heard));
+    assert_eq!(w.record(&heard).wake.unwrap().reason, "matched");
+    // Once nothing more is waiting, the other one expires.
+    pull(&w.daemon, &relay, 0).unwrap();
+    assert_eq!(scan(), std::slice::from_ref(&unheard));
+    assert_eq!(w.record(&unheard).wake.unwrap().reason, "expired");
+}
+
+#[test]
+fn a_monitor_reads_a_log_moved_aside_to_its_end() {
+    let w = world(None);
+    w.hear(&["before the monitor"]);
+    let (body, _) = w.call(
+        "schedule_task",
+        json!({"title": "t", "prompt": "p", "on_event": "^(last|first)$"}),
+    );
+    let id = body["monitor_id"].as_str().unwrap().to_string();
+    w.hear(&["last"]);
+    let log = events_log_path(&w.root);
+    std::fs::rename(&log, log.with_extension("log.1")).unwrap();
+    w.hear(&["first"]);
+    scan(&w.daemon, w.daemon.clock().now_ms());
+    assert_eq!(w.record(&id).wake.unwrap().lines, ["last", "first"]);
+}
+
+#[test]
+fn doctor_says_when_this_machine_hears_no_events_and_what_it_missed() {
+    use ouro_daemon::senses::events::doctor;
+    let dir = tempfile::tempdir().unwrap();
+    let token = dir.path().join("events-token");
+    let (url, _) = relay_server(vec![
+        (200, json!({"events": [github_event(7, "d7")], "cursor": 7})),
+        // Two answers to one long absence: 9 to 19 are gone, and then 21 to 23.
+        (
+            200,
+            json!({"events": [github_event(8, "d8"), github_event(20, "d20")], "cursor": 20}),
+        ),
+        (
+            200,
+            json!({"events": [github_event(24, "d24")], "cursor": 24}),
+        ),
+    ]);
+    assert!(doctor(&world(None).daemon).is_none());
+    let w = world(Some(
+        json!({"enabled": true, "relay": url, "tokenFile": token}),
+    ));
+    let relay = Relay::of(&w.daemon).unwrap();
+    let line = || {
+        let line = doctor(&w.daemon).unwrap();
+        let part = |key: &str| line[key].as_str().unwrap_or_default().to_string();
+        let state = match (line["ok"] == true, line["unread"] == true) {
+            (true, false) => "green",
+            (true, true) => "unproven",
+            (false, _) => "red",
+        };
+        (state, part("says"), part("fix"))
+    };
+    let (state, says, fix) = line();
+    assert!(state == "red" && says.contains("events token"), "{says}");
+    assert!(
+        fix.starts_with("copy `") && fix.contains("another machine"),
+        "{fix}"
+    );
+    // A token no header can carry is refused, and not printed.
+    std::fs::write(&token, "secret\nsecond").unwrap();
+    assert!(!pull(&w.daemon, &relay, 0).unwrap_err().contains("secret"));
+    let (state, says, _) = line();
+    assert!(state == "red" && !says.contains("secret"), "{says}");
+
+    // A first pull starts where the relay's log does: nothing before it was missed.
+    std::fs::write(&token, "t").unwrap();
+    assert_eq!(line().0, "unproven");
+    pull(&w.daemon, &relay, 0).unwrap();
+    let green = (
+        "green",
+        "last asked the relay <1m ago".into(),
+        String::new(),
+    );
+    assert_eq!(line(), green);
+    // Just awake after an hour, before the next pull: no alarm.
+    w.clock.advance(60 * 60_000);
+    assert_eq!(line().0, "unproven");
+
+    pull(&w.daemon, &relay, 0).unwrap();
+    pull(&w.daemon, &relay, 0).unwrap();
+    let (state, says, _) = line();
+    assert!(
+        state == "red" && says.contains("dropped 14 events"),
+        "{says}"
+    );
+    // A day later the gap is no longer news.
+    w.clock.advance(25 * 60 * 60_000);
+    assert_eq!(line().0, "unproven");
+}
+
+#[test]
+fn doctor_turns_red_when_pulls_keep_failing_and_not_over_a_sleep() {
+    use ouro_daemon::senses::events::doctor;
+    let dir = tempfile::tempdir().unwrap();
+    let token = dir.path().join("events-token");
+    std::fs::write(&token, "t").unwrap();
+    let (url, seen) = relay_server(vec![(500, json!({})), (401, json!({}))]);
+    let w = world(Some(
+        json!({"enabled": true, "relay": url, "tokenFile": token}),
+    ));
+    let stop = Arc::new((Mutex::new(false), Condvar::new()));
+    let arc = w.daemon.arc_store().unwrap();
+    let failing = || {
+        let record = arc.get_record("event_relay", "cursor").unwrap();
+        record.map_or(Value::Null, |r| r.body["failing"].clone())
+    };
+    let until = |done: &dyn Fn() -> bool| {
+        let end = Instant::now() + Duration::from_secs(20);
+        while !done() && Instant::now() < end {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    };
+    spawn_relay(Arc::clone(&w.daemon), Arc::clone(&stop));
+    until(&|| failing().is_object());
+    let first = failing();
+    assert!(
+        first["why"].as_str().unwrap().contains("status code 500"),
+        "{first}"
+    );
+    assert_eq!(doctor(&w.daemon).unwrap()["ok"], true);
+    // The second failure comes two minutes later: one failure, going on.
+    w.clock.advance(2 * 60_000);
+    until(&|| failing() != first);
+    assert_eq!(seen.lock().unwrap().len(), 2);
+    let (lock, cvar) = &*stop;
+    *lock.lock().unwrap() = true;
+    cvar.notify_all();
+    assert_eq!(failing()["since_ms"], first["since_ms"]);
+
+    let set = |since_ago: u64, tried_ago: u64, why: &str| {
+        let record = arc.get_record("event_relay", "cursor").unwrap().unwrap();
+        let now = w.daemon.clock().now_ms();
+        let mut body = record.body.clone();
+        body["failing"] =
+            json!({"since_ms": now - since_ago, "tried_ms": now - tried_ago, "why": why});
+        arc.cas_update("event_relay", "cursor", record.generation, &body)
+            .unwrap();
+        doctor(&w.daemon).unwrap()
+    };
+    let hour = 60 * 60_000;
+    // A watch due to expire waits for the relay after a sleep, but not on a relay that stays away.
+    let input = json!({"title": "t", "prompt": "p", "on_event": "ping", "expires_in_minutes": 1});
+    let (watch, _) = w.call("schedule_task", input);
+    let scan = || scan(&w.daemon, w.daemon.clock().now_ms()).fired;
+    w.clock.advance(2 * 60_000);
+    set(3 * hour, 2 * hour, "event relay: x");
+    assert!(scan().is_empty());
+    set(hour, 60_000, "event relay: status code 401");
+    assert_eq!(scan(), [watch["monitor_id"].as_str().unwrap()]);
+
+    let red = set(hour, 60_000, "event relay: status code 500");
+    assert_eq!(red["ok"], false);
+    assert!(red["fix"].as_str().unwrap().contains("/health"), "{red}");
+    let refused = set(hour, 60_000, "event relay: status code 401");
+    assert!(
+        refused["fix"].as_str().unwrap().starts_with("copy `"),
+        "{refused}"
+    );
+    // It failed before the machine slept, and hasn't tried since.
+    assert_eq!(set(3 * hour, 2 * hour, "event relay: x")["ok"], true);
+}
+
+#[test]
 fn app_store_events_are_recorded_once_with_the_state_they_name() {
     let dir = tempfile::tempdir().unwrap();
     let token = dir.path().join("events-token");
