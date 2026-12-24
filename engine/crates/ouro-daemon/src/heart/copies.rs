@@ -88,6 +88,10 @@ const VAULT_LIMIT: Duration = Duration::from_secs(120);
 const VAULT_AGAIN: u64 = 15 * MINUTE;
 /// Notes published between tidy-ups of the notes' own repository.
 const TIDY_EVERY: u32 = 1_000;
+/// The first note since the start to be followed by a tidy-up, about five minutes in when others
+/// are around. After the first notes a waiting message needs the repository
+/// ([`State::told_and_read`]).
+const TIDY_FIRST: u32 = 10;
 
 /// What a copy says of itself.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -988,12 +992,25 @@ impl Copies {
                 state.told_ms.entry(sense).or_insert(told);
             }
             state.notes += 1;
-            state.notes % TIDY_EVERY == 1
+            state.notes % TIDY_EVERY == TIDY_FIRST
         };
         if tidy {
-            let _ = self.git(&["gc", "-q", "--prune=now"], None);
+            self.tidy();
         }
         Ok(())
+    }
+
+    /// Drops the notes that newer ones replaced. The caller holds the repository.
+    fn tidy(&self) {
+        // Git never drops what a pack with this mark holds. Reads made while the bundle is a
+        // partial clone used to leave the mark.
+        let packs = std::fs::read_dir(self.place.repo().join("objects/pack"));
+        for file in packs.into_iter().flatten().flatten() {
+            if file.path().extension().is_some_and(|e| e == "promisor") {
+                let _ = std::fs::remove_file(file.path());
+            }
+        }
+        let _ = self.git(&["gc", "-q", "--prune=now"], None);
     }
 
     /// Reads the other copies' notes, and takes in the runs they tell of.
@@ -1007,6 +1024,8 @@ impl Copies {
                 "-q",
                 "--prune",
                 "--no-tags",
+                // Else a bundle that is a partial clone has git keep every note for good.
+                "--no-filter",
                 &self.place.remote,
                 &refs,
             ],

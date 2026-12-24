@@ -1,0 +1,2 @@
+- After a restart, an agent with a copy on another machine answers a waiting text sooner. It used to tidy the repository of the copies' notes (`state/copies.git`) right after its first note, which kept the message waiting for about 12 seconds on a busy Mac. It now tidies some minutes later.
+- When the agent's bundle is a partial clone, old notes between copies are dropped again. They were all kept, more than 500 MB on one Mac; that space comes back by itself within minutes of the next start.
