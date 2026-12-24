@@ -945,6 +945,16 @@ fn sessions_take_a_hashed_stand_in_under_its_canonical_id() {
     assert_eq!(v["target"]["id"], "teams:x");
 }
 
+/// A bundle's path as a suggested command shows it: Windows paths need quotes.
+fn shown(bundle: &Path) -> String {
+    let path = bundle.display();
+    if cfg!(windows) {
+        format!("'{path}'")
+    } else {
+        path.to_string()
+    }
+}
+
 #[test]
 fn a_command_missing_its_word_says_how_to_give_it() {
     let dir = tempfile::tempdir().unwrap();
@@ -956,7 +966,8 @@ fn a_command_missing_its_word_says_how_to_give_it() {
     assert_eq!(
         v["error"]["fix"],
         format!(
-            "run `ouro-v2 backup list --bundle {b}` to list them, then `ouro-v2 backup verify --bundle {b} <path>`"
+            "run `ouro-v2 backup list --bundle {0}` to list them, then `ouro-v2 backup verify --bundle {0} <path>`",
+            shown(&root)
         )
     );
     let (_, v) = call_json(&["memory", "search", "--query=coffee", "--bundle", b]);
