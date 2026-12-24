@@ -168,13 +168,14 @@ interface AgentStatus {
   expected: boolean
 }
 
-async function statusOf(agent: V2Agent, deps: OuroCliDeps, json: boolean): Promise<AgentStatus> {
+async function statusOf(agent: V2Agent, deps: OuroCliDeps, json: boolean): Promise<AgentStatus | null> {
   const running = findLiveV2Daemon(agent.bundleRoot) !== null
   const absent = running ? null : notExpected(agent)
   const skipped = absent ? { text: absent, json: { agent: agent.name, running: false, enabled: agent.enabled, here: agent.here }, expected: false } : null
   // On a first start, only ouro-v2 can verify that the process named beside the lock still owns it.
-  if (skipped && (!agent.enabled || !hasStartupOwnerFile(agent.bundleRoot))) return skipped
-  const failed = (why: string, known: boolean): AgentStatus => {
+  if (skipped && !agent.verifyStartup && (!agent.enabled || !hasStartupOwnerFile(agent.bundleRoot))) return skipped
+  const failed = (why: string, known: boolean): AgentStatus | null => {
+    if (agent.verifyStartup) return null
     deps.setExitCode?.(1)
     return {
       text: `${agent.name}: couldn't be checked.\n${indent(why)}`,
@@ -189,13 +190,15 @@ async function statusOf(agent: V2Agent, deps: OuroCliDeps, json: boolean): Promi
       const data = jsonData(answer.stdout)
       if (!data) return failed(`ouro-v2's answer made no sense. See it: ouro-v2 status --json --bundle ${shellArg(agent.bundleRoot)}`, true)
       const starting = data.status === "starting"
-      const live = !starting && (skipped ? data.daemon_running === true : running)
+      if (agent.verifyStartup && !starting && data.daemon_running !== true) return null
+      const live = !starting && (skipped || agent.verifyStartup ? data.daemon_running === true : running)
       if (skipped && !starting && !live) return skipped
       return { text: "", json: { ...data, agent: agent.name, running: live, enabled: agent.enabled, here: agent.here || starting || live }, expected: true }
     }
     // Its first line says "ready" for an agent whose daemon is stopped, because its settings are.
     const [headline, ...details] = answer.stdout.trimEnd().split("\n")
-    const reported = running || headline?.endsWith(": daemon is starting") || (skipped && headline?.includes(" (daemon "))
+    const reported = running || headline?.endsWith(": daemon is starting") || ((skipped || agent.verifyStartup) && headline?.includes(" (daemon "))
+    if (agent.verifyStartup && !reported) return null
     if (skipped && !reported) return skipped
     const first = reported ? headline! : `${agent.name}: stopped. Start it: ${startIt(agent)}`
     return { text: [first, ...details].join("\n"), json: {}, expected: true }
@@ -214,10 +217,6 @@ export function jsonData(stdout: string): Record<string, unknown> | null {
   }
 }
 
-async function statusOfAll(agents: V2Agent[], deps: OuroCliDeps, json: boolean): Promise<AgentStatus[]> {
-  return await Promise.all(agents.map((agent) => statusOf(agent, deps, json)))
-}
-
 /** `ouro status --agent <name>` for an ouro-v2 agent, printed; null for any other. */
 export async function v2AgentStatus(name: string, json: boolean, deps: OuroCliDeps): Promise<string | null> {
   const all = v2AgentsHere(deps, "status")
@@ -228,15 +227,25 @@ export async function v2AgentStatus(name: string, json: boolean, deps: OuroCliDe
     throw noAgent(name, all, v1Agents)
   }
   const status = await statusOf(agent, deps, json)
+  if (!status) return null
   const text = json ? JSON.stringify(status.json, null, 2) : status.text
   deps.writeStdout(text)
   return text
 }
 
-/** `ouro status` where every agent runs on ouro-v2, so the v1 daemon has nothing to say; null anywhere else. */
-export async function v2OnlyMachineStatus(json: boolean, deps: OuroCliDeps, withUpdateLine: (text: string) => string): Promise<string | null> {
-  if (agentsOnV2OnlyMachine(bundlesRootOf(deps), "status").length === 0) return null
-  const statuses = await statusOfAll(v2AgentsHere(deps, "status"), deps, json)
+/** Ask each candidate once. Where v1 also has agents, add the same verified replies to its answer. */
+export async function v2MachineStatus(json: boolean, deps: OuroCliDeps, withUpdateLine: (text: string) => string): Promise<string | ((v1: string) => string)> {
+  const agents = v2AgentsHere(deps, "status")
+  const answers = await Promise.all(agents.map((agent) => statusOf(agent, deps, json)))
+  const reported = new Set(agents.filter((_, i) => answers[i]).map((agent) => agent.name))
+  const statuses = answers.filter((answer) => answer !== null)
+  if (agentsOnV2OnlyMachine(bundlesRootOf(deps), reported).length === 0) {
+    return (v1) => {
+      if (statuses.length === 0) return v1
+      if (json) return JSON.stringify({ ...JSON.parse(v1) as Record<string, unknown>, v2Agents: statuses.map((status) => status.json) }, null, 2)
+      return [v1.trimEnd(), ...statuses.map((status) => status.text)].join("\n\n")
+    }
+  }
   if (json) {
     const expected = statuses.filter((status) => status.expected)
     const ok = expected.length > 0 && expected.every((status) => status.json.running === true)
@@ -245,15 +254,6 @@ export async function v2OnlyMachineStatus(json: boolean, deps: OuroCliDeps, with
   const lines = statuses.map((status) => status.text)
   if (await deps.checkSocketAlive(deps.socketPath)) lines.push("Ouro's v1 daemon is still running here, and no agent on this machine uses it. Stop it: ouro stop --v1")
   return withUpdateLine(lines.join("\n"))
-}
-
-/** The v1 daemon's status with each ouro-v2 agent here added; unchanged when there are none. */
-export async function addV2AgentStatus(v1Status: string, json: boolean, deps: OuroCliDeps): Promise<string> {
-  const agents = v2AgentsHere(deps, "status")
-  if (agents.length === 0) return v1Status
-  const statuses = await statusOfAll(agents, deps, json)
-  if (json) return JSON.stringify({ ...JSON.parse(v1Status) as Record<string, unknown>, v2Agents: statuses.map((status) => status.json) }, null, 2)
-  return [v1Status.trimEnd(), ...statuses.map((status) => status.text)].join("\n\n")
 }
 
 /** What the ouro-v2 agents here add to `ouro doctor`, and which v1 checks still say something; null when only v1's do. */
