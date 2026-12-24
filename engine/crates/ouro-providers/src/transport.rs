@@ -146,6 +146,9 @@ impl UreqTransport {
             .timeout_write(Duration::from_millis(config.write_timeout_ms))
             .user_agent(&config.user_agent)
             .redirects(0)
+            // ureq drops the timeouts from a connection it keeps, so a request that reused one
+            // could wait for its answer for ever.
+            .max_idle_connections(0)
             .build();
         Self { agent }
     }
