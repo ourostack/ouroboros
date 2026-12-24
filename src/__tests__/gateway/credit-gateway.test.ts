@@ -305,10 +305,9 @@ describe("credit gateway server", () => {
   })
 
   it("answers 502 on a network error without advancing keys", async () => {
-    const stub = await startStub(() => {})
-    await stub.close()
     const dir = makeKeysDir()
-    const { gateway, logs } = await startGateway({ keysDir: dir, upstream: stub.url })
+    // Never a port just closed: the gateway can be given it, and then answers itself.
+    const { gateway, logs } = await startGateway({ keysDir: dir, upstream: "http://127.0.0.1:1" })
     const response = await post(gateway)
     expect(response.status).toBe(502)
     expect(await response.json()).toEqual({ type: "error", error: { type: "api_error", message: "credit gateway could not reach the upstream API" } })

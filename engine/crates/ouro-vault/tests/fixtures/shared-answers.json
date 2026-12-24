@@ -1,0 +1,52 @@
+{
+  "": {
+    "account": "Ada@Example.com",
+    "items": [
+      { "name": "GitHub", "kind": "login", "hosts": ["github.com"], "username": "octo" },
+      { "name": "GitHub", "kind": "login", "hosts": ["github.com"], "username": "work" },
+      { "name": "npm", "kind": "login", "hosts": ["registry.npmjs.com"], "username": "ada" },
+      { "name": "Groceries", "kind": "card", "brand": "Visa", "last4": "1111" },
+      { "name": "Home", "kind": "card" },
+      { "name": "Home", "kind": "identity" }
+    ],
+    "next": "Ask again with an item's name, or a login's host, to get its password or fields."
+  },
+  "groceries": {
+    "name": "Groceries",
+    "kind": "card",
+    "brand": "Visa",
+    "last4": "1111",
+    "cardholderName": "Ada Example",
+    "number": "4111 1111 1111 1111",
+    "expMonth": "12",
+    "expYear": "2031",
+    "code": "987",
+    "notes": "ask before big orders"
+  },
+  "home (card)": { "name": "Home", "kind": "card", "number": "60012345" },
+  "Home (identity)": {
+    "name": "Home",
+    "kind": "identity",
+    "title": "Ms",
+    "firstName": "Ada",
+    "middleName": "B",
+    "lastName": "Example",
+    "address1": "1 Example Street",
+    "address2": "Flat 2",
+    "address3": "Back door",
+    "city": "Exampleton",
+    "state": "EX",
+    "postalCode": "00000",
+    "country": "US",
+    "company": "Example Co",
+    "email": "ada@example.com",
+    "phone": "555-0100",
+    "ssn": "000-00-0000",
+    "username": "ada-example",
+    "passportNumber": "X0000000",
+    "licenseNumber": "L0000000"
+  },
+  "home": "2 shared items match \"home\": \"Home (card)\", \"Home (identity)\". Ask again with one exact name; if two are the same, ask the person to rename one, since only they can sign in to their Bitwarden.",
+  "github.com": "2 shared items match \"github.com\": \"GitHub (octo)\", \"GitHub (work)\". Ask again with one exact name; if two are the same, ask the person to rename one, since only they can sign in to their Bitwarden.",
+  "a note": "No shared item matches \"a note\". Shared with Ada@Example.com: \"GitHub\" (github.com), \"GitHub\" (github.com), \"npm\" (registry.npmjs.com), \"Groceries\" (Visa 1111), \"Home\" (card), \"Home\" (identity). If the one you need isn't there, ask the person to share it: only they can sign in to their Bitwarden."
+}

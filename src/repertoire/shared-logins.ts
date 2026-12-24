@@ -1,5 +1,5 @@
 /**
- * Logins a person shares with an agent from their own Bitwarden: they move a login into a
+ * Logins, cards and identities a person shares with an agent from their own Bitwarden: they move one into a
  * collection of an organization the agent's own Bitwarden account belongs to, and the agent reads
  * it here. The other way, {@link shareSecret} copies an item of the agent's own vault there, so a
  * secret the agent holds has a second copy its people can reach. The one edit this makes to a login
@@ -34,14 +34,17 @@ export class SharedLoginsNotSetUpError extends Error {
 
 export interface SharedLoginSummary {
   name: string
-  hosts: string[]
+  kind: "login" | "card" | "identity"
+  /** A login's sites. */
+  hosts?: string[]
   username?: string
+  /** A card's brand and the end of its number, the most a list may show of it. */
+  brand?: string
+  last4?: string
 }
 
-export interface SharedLogin extends SharedLoginSummary {
-  password?: string
-  notes?: string
-}
+/** One item with its secrets: a login's password, or every field a card or identity has. */
+export type SharedLogin = SharedLoginSummary & { password?: string; notes?: string } & Record<string, unknown>
 
 const readers = new Map<string, NativeVaultReader>()
 
@@ -73,11 +76,17 @@ function hostOf(value: string): string | undefined {
   }
 }
 
-/** A login item's name, hosts and username; decryptSyncItems gives every login item a uri list. */
+/** What a list may show of an item: no secrets. decryptSyncItems gives every login item a uri list. */
 function summary(item: NativeVaultItem): SharedLoginSummary {
-  const login = item.login!
+  const { login } = item
+  if (!login) {
+    const { kind, fields: { brand, number = "" } } = item.details!
+    const digits = number.replace(/[^0-9]/g, "")
+    // A card number has at least 12 digits. In a shorter one, four could be most of it.
+    return { name: item.name, kind, ...(brand ? { brand } : {}), ...(digits.length >= 12 ? { last4: digits.slice(-4) } : {}) }
+  }
   const hosts = [...new Set(login.uris!.map((entry) => hostOf(entry.uri)).filter((host): host is string => host !== undefined))]
-  return { name: item.name, hosts, ...(login.username ? { username: login.username } : {}) }
+  return { name: item.name, kind: "login", hosts, ...(login.username ? { username: login.username } : {}) }
 }
 
 /** An organization the agent's account belongs to, and its members, or why they can't be read. */
@@ -86,43 +95,54 @@ export interface SharingOrganization {
   people: NativeMember[] | string
 }
 
-/** The name that tells two logins called the same apart: "GitHub (octo-person)". */
-export function loginLabel(login: SharedLoginSummary): string {
-  return login.username ? `${login.name} (${login.username})` : login.name
+/** What tells two items called the same apart: a login's username, a card's brand and last 4 digits, or else the kind. */
+export function aboutShared({ kind, username, brand, last4 }: SharedLoginSummary): string {
+  return kind === "login" ? username ?? "" : [brand, last4].filter(Boolean).join(" ") || kind
 }
 
-/** Every login shared with the agent (names, hosts and usernames, never passwords) and who shares them. */
-export async function listSharedLogins(agentName: string, deps?: NativeVaultReaderDeps): Promise<{ account: string; organizations: SharingOrganization[]; logins: SharedLoginSummary[] }> {
+/** "GitHub (octo-person)", "Groceries (Visa 1111)", "Home (identity)". */
+export function sharedLabel(item: SharedLoginSummary): string {
+  const about = aboutShared(item)
+  return about ? `${item.name} (${about})` : item.name
+}
+
+/** Every login, card and identity shared with the agent, without their secrets, and who shares them. */
+export async function listSharedLogins(agentName: string, deps?: NativeVaultReaderDeps): Promise<{ account: string; organizations: SharingOrganization[]; items: SharedLoginSummary[] }> {
   const { reader, email } = await sharedLoginsReader(agentName, deps)
-  const items = await reader.items()
+  const items = (await reader.items()).filter(isShared).map(summary)
   const organizations = await Promise.all((await reader.organizations()).map(async ({ id, name }) => ({
     name,
     people: await reader.members(id).catch((error: Error) => `couldn't be read: ${error.message}`),
   })))
   emitNervesEvent({ component: "repertoire", event: "repertoire.shared_logins_listed", message: "listed shared logins", meta: { agentName, count: items.length } })
-  return { account: email, organizations, logins: items.filter((item) => item.login).map(summary) }
+  return { account: email, organizations, items }
+}
+
+/** The kinds an agent reads; a secure note or an SSH key is neither. */
+function isShared(item: NativeVaultItem): boolean {
+  return Boolean(item.login ?? item.details)
 }
 
 /**
- * The shared login whose name or label is `query` (any case), or else whose URI host is `query`'s host or
+ * The shared item whose name or label is `query` (any case), or else the login whose URI host is `query`'s host or
  * a subdomain of it ("github.com" finds https://github.com/login). `candidates` holds every match
  * when there is not exactly one.
  */
 export async function findSharedLogin(agentName: string, query: string, deps?: NativeVaultReaderDeps): Promise<{ account: string; login?: SharedLogin; candidates: SharedLoginSummary[] }> {
   const { reader, email } = await sharedLoginsReader(agentName, deps)
-  const logins = (await reader.items()).filter((item) => item.login)
+  const shared = (await reader.items()).filter(isShared)
   const wanted = query.trim().toLowerCase()
-  const byName = logins.filter((item) => [item.name.trim(), loginLabel(summary(item))].some((name) => name.toLowerCase() === wanted))
+  const byName = shared.filter((item) => [item.name.trim(), sharedLabel(summary(item))].some((name) => name.toLowerCase() === wanted))
   const host = hostOf(wanted)
   const matches = byName.length > 0
     ? byName
-    : host ? logins.filter((item) => summary(item).hosts.some((candidate) => candidate === host || candidate.endsWith(`.${host}`))) : []
+    : host ? shared.filter((item) => summary(item).hosts?.some((candidate) => candidate === host || candidate.endsWith(`.${host}`))) : []
   emitNervesEvent({ component: "repertoire", event: "repertoire.shared_login_lookup", message: "looked up a shared login", meta: { agentName, matches: matches.length } })
   if (matches.length !== 1) return { account: email, candidates: matches.map(summary) }
   const item = matches[0]!
   return {
     account: email,
-    login: { ...summary(item), ...(item.login!.password ? { password: item.login!.password } : {}), ...(item.notes ? { notes: item.notes } : {}) },
+    login: { ...summary(item), ...item.details?.fields, ...(item.login?.password ? { password: item.login.password } : {}), ...(item.notes ? { notes: item.notes } : {}) },
     candidates: [],
   }
 }

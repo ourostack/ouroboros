@@ -192,8 +192,8 @@ export const COMMAND_REGISTRY: Record<string, CommandHelp & { category: CommandC
   },
   event: {
     category: "Tasks",
-    description: "Submit an external event or apply a reviewed receipt-repair manifest through the owning daemon",
-    usage: "ouro event submit --agent <agent> --source <source> --type <event-type> --id <provider-id> [--summary <text>] [--evidence <path>] [--payload <path>] [--priority high|normal|low] [--no-wake] | ouro event repair --manifest <path>",
+    description: "Tell an agent about something that happened elsewhere, or apply a reviewed receipt-repair manifest",
+    usage: "ouro event submit [--agent <agent>] --source <source> --type <event-type> --id <provider-id> [--summary <text>] [--evidence <path>] [--payload <path>] [--priority <high|normal|low>] [--no-wake] | ouro event repair --manifest <path>",
     example: "ouro event submit --agent my-agent --source app-store-connect --type feedback.created --id evt_123 --evidence /tmp/feedback",
     subcommands: ["submit", "repair"],
   },
@@ -284,7 +284,7 @@ export const COMMAND_REGISTRY: Record<string, CommandHelp & { category: CommandC
   },
   auth: {
     category: "Auth",
-    description: "Set up or verify agent credentials. For Anthropic API-key mode (for example through a credit gateway), pass --api-key-file <path> (use /dev/stdin to pipe it) and optionally --base-url <url>; the key is never taken from the command line.",
+    description: "Set up or verify agent credentials. To give an API key, pass --api-key-file <path> (use /dev/stdin to pipe it); the key is never taken from the command line. An agent on v1 takes one that way for Anthropic only, with an optional --base-url <url> (for example a credit gateway).",
     usage: "ouro auth [verify] [--agent <name>] [--provider <provider>] [--api-key-file <path> [--base-url <url>]]",
     example: "ouro auth",
     subcommands: ["verify"],
@@ -825,7 +825,7 @@ const SUBCOMMAND_HELP: Record<string, CommandHelp> = {
     example: "ouro vault share --agent <agent> --item ops/porkbun/you@example.com",
   },
   "vault shared-login": {
-    description: "Read the logins people share with the agent in Bitwarden. Alone it lists them without passwords, with the organization and its members; --item gives one login as JSON with its password. To use a password without anyone reading it, pipe it on: ouro vault shared-login --item <name> | jq -r .password | <command>.",
+    description: "Read the logins, payment cards and identities people share with the agent in Bitwarden. Alone it lists them without secrets (a card shows its brand and last 4 digits), with the organization and its members; --item gives one as JSON: a login with its password, a card or identity with its fields. To use a password without anyone reading it, pipe it on: ouro vault shared-login --item <name> | jq -r .password | <command>.",
     usage: "ouro vault shared-login [--agent <name>] [--item <name or host>]",
     example: "ouro vault shared-login --agent <agent>",
   },

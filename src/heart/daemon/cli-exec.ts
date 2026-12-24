@@ -250,7 +250,7 @@ import {
   vaultItemTemplateSecretFields,
 } from "./vault-items"
 import { buildMcpBridgeRepairGuidance, buildMcpDoctorNextSteps, formatMcpStatusCanaryResult, formatMcpStatusDoctorResult, runMcpStatusCanary, SETUP_CANARY_TIMEOUT_MS, shellArg } from "./mcp-canary"
-import { agentsOnV2OnlyMachine, findLiveV2Daemon, isV2Bundle, listChoosableAgents, runsOnOuroV2, runV2Command, startV2Chat } from "./v2-daemon"
+import { agentsOnV2OnlyMachine, findLiveV2Daemon, isV2Bundle, listChoosableAgents, runsOnOuroV2, runV2Command, startV2Chat, v2AuthArgs } from "./v2-daemon"
 import { activatePortableGit } from "./portable-git"
 import { productTopLevelConfigKeys } from "../product/active"
 import {
@@ -742,6 +742,7 @@ type MissingAgentResolvableKind =
   | "mcp.doctor"
   | "mcp-serve"
   | "acp-serve"
+  | "external.event.submit"
   | "sync"
 
 type ResolvedAgentCommand<T extends { agent?: string }> = Omit<T, "agent"> & { agent: string }
@@ -879,6 +880,7 @@ function agentResolutionFailureMode(command: OuroCliCommand): AgentResolutionFai
     case "mcp.doctor":
     case "mcp-serve":
     case "acp-serve":
+    case "external.event.submit":
     case "sync":
       return "throw"
     default:
@@ -1068,7 +1070,7 @@ const askInstead = (agent: string): string => `msg --to ${agent} "<message>" --w
  * looks like "no conversations" or "nothing promised", and a poke would wait in a v1 queue nobody reads.
  */
 function refuseV1Only(command: ResolvedOuroCliCommand, deps: OuroCliDeps): void {
-  const has = V1_ONLY[command.kind]
+  const has = command.kind === "mailbox.action" ? LETTERS[command.action] : V1_ONLY[command.kind]
   if (!has || !("agent" in command) || typeof command.agent !== "string" || !runsOnV2(command.agent, deps)) return
   const agent = shellArg(command.agent)
   const item = command.kind === "attention.show" ? ` ${shellArg(command.id)}` : ""
@@ -1086,6 +1088,17 @@ const NO_SHEPHERD = { why: "which keeps no Shepherd composer, mandates or pauses
 
 const HABIT_RUNS = { why: "whose habit runs this command can't read. Ask it instead." }
 const WAKES = { why: "which runs its own habits and can't be woken from here. Ask it instead." }
+
+const NO_LETTERS = { why: "which files no letters: its person answers it in a chat. Ask it where the question stands." }
+/** ouro-v2 asks its person in a chat and keeps no letters, so each letter command names what does its job there. */
+const LETTERS: Record<import("../letters/doors").MailboxActionId, { why: string; run?: string }> = {
+  mailbox_send: { why: "which asks its person in a chat instead of a letter. Give it the question to pass on." },
+  mailbox_list: { why: "which files no letters: it asks its person in a chat. Approvals are what waits for them here.", run: "approvals" },
+  mailbox_read: NO_LETTERS,
+  mailbox_wait: NO_LETTERS,
+  mailbox_withdraw: NO_LETTERS,
+  mailbox_deliver: NO_LETTERS,
+}
 
 /** Why each command is no use for an ouro-v2 agent, and the command to run instead; without one, a message to the agent. */
 const V1_ONLY: Partial<Record<OuroCliCommand["kind"], { why: string; run?: string }>> = {
@@ -1111,6 +1124,7 @@ const V1_ONLY: Partial<Record<OuroCliCommand["kind"], { why: string; run?: strin
   "presence.status": NO_ROSTER,
   "presence.failover": NO_ROSTER,
   "agent.move": NO_ROSTER,
+  "mailbox.handle.set": { why: "which takes a person's answer in any chat linked to their friend record. Find the record, then add the handle with ouro friend link.", run: "friend list" },
   "voice.join": NO_LOCAL_AUDIO,
   "voice.leave": NO_LOCAL_AUDIO,
   "voice.status": NO_LOCAL_AUDIO,
@@ -1123,6 +1137,21 @@ const V1_ONLY: Partial<Record<OuroCliCommand["kind"], { why: string; run?: strin
   "shepherd.mandate.revoke": NO_SHEPHERD,
   "shepherd.reconcile": NO_SHEPHERD,
   "shepherd.maintenance": NO_SHEPHERD,
+}
+
+/** Hands an event to an ouro-v2 agent. There an event wakes the agent only when a watch it set matches, so the answer says so. */
+async function submitEventOnV2(command: Extract<ResolvedOuroCliCommand, { kind: "external.event.submit" }>, deps: OuroCliDeps): Promise<string> {
+  const { agent } = command
+  if (command.wake === false) {
+    throw Object.assign(new Error(`${agent} runs on ouro-v2, where its own watches decide which events wake it, so --no-wake can't be promised. Nothing was submitted. Run this again without --no-wake.`), { code: "v1-only-flag" })
+  }
+  const { addV2Event } = await import("../external-events/v2-events-log")
+  const { line, added } = addV2Event(agentBundleRoot(agent, deps), command)
+  const text = added
+    ? `Added to ${agent}'s events: ${line}\nIt wakes ${agent} if a watch ${agent} set matches it. To be sure ${agent} hears of it, run: ouro ${askInstead(shellArg(agent))}`
+    : `${agent} already has this event, so nothing was added: ${line}`
+  deps.writeStdout(text)
+  return text
 }
 
 /** Sends an `ouro msg` to an ouro-v2 agent and prints its reply; null when the agent's messages go through the v1 daemon. */
@@ -1188,14 +1217,17 @@ async function serveFromV2(command: Extract<ResolvedOuroCliCommand, { kind: "mcp
 }
 
 /** Runs an ouro-v2 command on an agent that runs there, and leaves the output and exit code to ouro-v2. */
-async function runOnV2(agent: string, name: string, args: string[], withoutIt: string, deps: OuroCliDeps): Promise<string> {
+async function runOnV2(agent: string, name: string, args: string[], withoutIt: string, deps: OuroCliDeps, input?: string): Promise<string> {
   const line = [name, ...args, "--bundle", agentBundleRoot(agent, deps)]
   /* v8 ignore next -- production default: tests stand in for ouro-v2 @preserve */
-  const exitCode = await (deps.runV2Command ?? runV2Command)(name, line)
+  const exitCode = await (deps.runV2Command ?? runV2Command)(name, line, ...(input === undefined ? [] : [{ input }]))
   if (exitCode === null) throw v2Missing(`${agent} runs on ouro-v2`, withoutIt, line.map(shellArg).join(" "))
   if (exitCode !== 0) deps.setExitCode?.(exitCode)
   return ""
 }
+
+const noSuchAgent = (named: string, here: string[]): Error =>
+  Object.assign(new Error(`There is no agent named ${named} here. Agents here: ${here.join(", ")}.`), { code: "no-agent" })
 
 type McpCommand = Extract<OuroCliCommand, { kind: "mcp.list" | "mcp.call" | "desk" }>
 
@@ -1210,7 +1242,7 @@ async function v2AgentForMcp(command: McpCommand, deps: OuroCliDeps): Promise<st
   if (onV2.length === 0) return null
   // v1's daemon answers for an agent on v1 that it doesn't count as its own yet, such as one with no vault.
   if (named && fs.existsSync(agentBundleRoot(named, deps))) return null
-  if (named) throw Object.assign(new Error(`There is no agent named ${named} here. Agents here: ${onV2.join(", ")}.`), { code: "no-agent" })
+  if (named) throw noSuchAgent(named, onV2)
   const picked = await resolveMissingAgentName(deps, "throw", onV2)
   if (!picked.ok) throw Object.assign(new Error(picked.message), { code: picked.code })
   return picked.agent
@@ -2432,7 +2464,7 @@ async function installPortableGitForCli(deps: OuroCliDeps, force: boolean): Prom
 
 // ── toDaemonCommand ──
 
-function toDaemonCommand(command: Exclude<OuroCliCommand, import("../shepherd/operations").ShepherdOperation | { kind: "shepherd.chat" }
+function toDaemonCommand(command: Exclude<ResolvedOuroCliCommand, import("../shepherd/operations").ShepherdOperation | { kind: "shepherd.chat" }
  | { kind: "daemon.up" } | { kind: "daemon.dev" } | { kind: "daemon.logs.prune" } | { kind: "hatch.start" } | AuthCliCommand | AuthVerifyCliCommand | ProviderCliCommand | RepairCliCommand | VaultCliCommand | DnsCliCommand | FriendCliCommand | A2ACliCommand | GatewayServeCliCommand | A2AClientCliCommand | WhoamiCliCommand | VoiceCliCommand | SessionCliCommand | ThoughtsCliCommand | ChangelogCliCommand | RollbackCliCommand | VersionCliCommand | SelfUpdateCliCommand | { kind: "update" } | AttentionCliCommand | PrivateDecisionsCliCommand | PrivateStatusCliCommand | WorkCardCliCommand | WorkSentinelCliCommand | NervesReviewCliCommand | McpServeCliCommand | AcpServeCliCommand | McpCanaryCliCommand | McpDoctorCliCommand | SetupCliCommand | HookCliCommand | HabitLocalCliCommand | DeskCliCommand | DeskAdminCliCommand | MigrateToDeskCliCommand | DoctorCliCommand | RsvpCliCommand | CloneCliCommand | SyncCliCommand | HelpCliCommand | { kind: "bluebubbles.replay" } | { kind: "bluebubbles.context-smoke" } | { kind: "bluebubbles.host" } | { kind: "bluebubbles.host.collect" } | { kind: "connect" } | { kind: "account.ensure" } | { kind: "mail.backfill-indexes" } | { kind: "mail.sync-cache" } | { kind: "mail.sweep-orphans" } | { kind: "plugin.install" } | { kind: "plugin.list" } | { kind: "plugin.remove" } | { kind: "agent.move" } | { kind: "presence.join" } | { kind: "presence.handoff" } | { kind: "presence.status" } | { kind: "presence.failover" } | { kind: "presence.location" } | { kind: "sanctuary.git-exclude" } | { kind: "service.install" } | { kind: "service.uninstall" } | { kind: "self-update.enable" } | { kind: "self-update.disable" } | { kind: "self-update.status" } | { kind: "git.install" } | { kind: "git.status" } | { kind: "v2.run" | "v2.read" } | { kind: "mailbox.action" } | { kind: "mailbox.handle.set" }>): DaemonCommand {
   if (command.kind === "habit.probe") {
     return {
@@ -6379,24 +6411,25 @@ async function executeMailBackfillIndexes(
 }
 
 async function executeConnectProviders(agent: string, deps: OuroCliDeps): Promise<string> {
+  const choices = runsOnV2(agent, deps) ? V2_PROVIDERS : CONNECT_PROVIDER_CHOICES
   const promptInput = deps.promptInput
   if (!promptInput) {
     const message = [
       `Provider auth for ${agent}`,
       "Run one of:",
-      ...CONNECT_PROVIDER_CHOICES.map((provider) => `  ouro auth --agent ${agent} --provider ${provider}`),
+      ...choices.map((provider) => `  ouro auth --agent ${agent} --provider ${provider}`),
     ].join("\n")
     deps.writeStdout(message)
     return message
   }
   const choice = (await promptInput([
     `Which provider should ${agent} use credentials for?`,
-    ...CONNECT_PROVIDER_CHOICES.map((provider) => `  - ${provider}`),
+    ...choices.map((provider) => `  - ${provider}`),
     "",
     "Provider: ",
   ].join("\n"))).trim().toLowerCase()
   if (!isAgentProvider(choice)) {
-    throw new Error(`Unknown provider '${choice}'. Use ${CONNECT_PROVIDER_CHOICES.join("|")}.`)
+    throw new Error(`Unknown provider '${choice}'. Use ${choices.join("|")}.`)
   }
   return executeAuthRun({ kind: "auth.run", agent, provider: choice }, deps)
 }
@@ -6741,14 +6774,16 @@ async function appendBundleSyncSummary(message: string, agent: string, deps: Our
 /** The providers this CLI and ouro-v2 share (provider_settings in engine/crates/ouro-daemon/src/providers.rs). */
 const V2_PROVIDERS: AgentProvider[] = ["anthropic", "openai-codex", "github-copilot", "minimax"]
 
+function notOnV2(agent: string, provider: AgentProvider): Error {
+  return Object.assign(new Error(`${agent} runs on ouro-v2, which has no ${provider} provider. Pick one of: ${V2_PROVIDERS.join(", ")}. Nothing was changed.`), { code: "provider-not-on-v2" })
+}
+
 /** `ouro use` for an agent on ouro-v2, which tests the model, says what it did and picks the change up from its next turn. */
 async function useOnV2(
   { agent, lane, provider, model, force }: Extract<ResolvedOuroCliCommand, { kind: "provider.use" }>,
   deps: OuroCliDeps,
 ): Promise<string> {
-  if (!V2_PROVIDERS.includes(provider)) {
-    throw Object.assign(new Error(`${agent} runs on ouro-v2, which has no ${provider} provider. Pick one of: ${V2_PROVIDERS.join(", ")}. Nothing was changed.`), { code: "provider-not-on-v2" })
-  }
+  if (!V2_PROVIDERS.includes(provider)) throw notOnV2(agent, provider)
   if (force) {
     throw Object.assign(new Error(`--force works only for agents on v1. ${agent} runs on ouro-v2, which moves a lane only to a model that answers a test request. Nothing was changed. Without it, run: ouro use --agent ${shellArg(agent)} --lane ${lane} --provider ${provider} --model ${shellArg(model)}`), { code: "v1-only-flag" })
   }
@@ -7012,6 +7047,8 @@ async function executeProviderRefresh(
     return message
   }
 
+  if (runsOnV2(command.agent, deps)) return refreshOnV2(command.agent, deps)
+
   const progress = createHumanCommandProgress(deps, "provider refresh")
   progress.startPhase("refreshing provider credentials")
   let pool: Awaited<ReturnType<typeof refreshProviderCredentialPool>>
@@ -7072,11 +7109,112 @@ function readSecretValueFile(flag: string, filePath: string): string {
 }
 function readApiKeyFile(filePath: string): string { return readSecretValueFile("--api-key-file", filePath) }
 
+/** The key ouro-v2 uses for each provider it doesn't sign in to. */
+const V2_API_KEYS: Partial<Record<AgentProvider, string>> = {
+  anthropic: "Anthropic API key",
+  "openai-codex": "OpenAI API key",
+  minimax: "MiniMax API key",
+}
+
+/** Gets a provider's credential, saves it in the agent's vault and has ouro-v2 keep it on this machine and tell the running agent. */
+async function authOnV2(
+  { agent, provider, apiKeyFile, baseUrl }: { agent: string; provider: AgentProvider; apiKeyFile?: string; baseUrl?: string },
+  deps: OuroCliDeps,
+): Promise<string> {
+  if (!V2_PROVIDERS.includes(provider)) throw notOnV2(agent, provider)
+  if (baseUrl) {
+    throw Object.assign(new Error(`--base-url works only for agents on v1. ${agent} runs on ouro-v2, which talks to Anthropic itself. Nothing was changed. Without it, run: ouro auth --agent ${shellArg(agent)} --provider ${provider} --api-key-file ${shellArg(apiKeyFile!)}`), { code: "v1-only-flag" })
+  }
+  const keyName = V2_API_KEYS[provider]
+  let credentials: HatchCredentialsInput
+  let given: string
+  if (keyName) {
+    const fromFile = `ouro auth --agent ${shellArg(agent)} --provider ${provider} --api-key-file <path, or /dev/stdin>`
+    if (!apiKeyFile && (!deps.promptSecret || !canAskPerson(deps))) {
+      throw needsTerminal(`${agent} runs on ouro-v2, which uses your ${keyName}, and there is no terminal to type it in unseen. Put it in a file or pipe it in, and run: ${fromFile}`)
+    }
+    given = apiKeyFile ? readApiKeyFile(apiKeyFile) : (await deps.promptSecret!(`${keyName}: `)).trim()
+    if (!given) throw new Error("No key was typed, so nothing was changed.")
+    if (provider === "anthropic" && given.startsWith("sk-ant-oat")) {
+      throw Object.assign(new Error(`That is a Claude sign-in token, which works only for agents on v1. ${agent} runs on ouro-v2, which uses an API key from console.anthropic.com. Nothing was changed. With the key, run: ${fromFile}`), { code: "usage" })
+    }
+    credentials = { apiKey: given }
+  } else {
+    /* v8 ignore next -- production default: tests stand in for the sign-in @preserve */
+    const signIn = deps.collectAuthCredentials ?? (async (input) => (await import("../auth/auth-flow")).collectRuntimeAuthCredentials(input, {}))
+    const progress = createHumanCommandProgress(deps, "auth")
+    progress.startPhase(`signing in to ${provider}`)
+    try {
+      credentials = await signIn({
+        agentName: agent,
+        provider,
+        promptInput: deps.promptInput,
+        promptSecret: deps.promptSecret,
+        onProgress: (message) => progress.updateDetail(message),
+      })
+      given = JSON.stringify({ githubToken: credentials.githubToken, baseUrl: credentials.baseUrl })
+      progress.completePhase(`signing in to ${provider}`, "signed in")
+    } finally {
+      // ouro-v2 prints next, on the lines this view redraws.
+      progress.end()
+    }
+  }
+  // The vault first: it is where a credential lasts, and what ouro-v2 reads where this machine's keychain can't be written.
+  let vault: "saved" | "none" | Error = "none"
+  if (readAgentConfigForAgent(agent, deps.bundlesRoot, "unchecked").config.vault) {
+    try {
+      /* v8 ignore next -- production default: tests stand in for the vault @preserve */
+      await (deps.storeAuthCredentials ?? (await import("../auth/auth-flow")).storeProviderCredentials)(agent, provider, credentials)
+      vault = "saved"
+    } catch (error) {
+      // Saved, though this process couldn't read it back, is still saved.
+      vault = (error as { stored?: boolean }).stored ? "saved" : error as Error
+    }
+  }
+  // Copilot's is the only one ouro-v2 reads from the vault itself. Read from there, its record isn't written a second time.
+  let refused = false
+  const watched: OuroCliDeps = { ...deps, setExitCode: (code) => { refused = true; deps.setExitCode?.(code) } }
+  const answer = vault === "saved" && provider === "github-copilot"
+    ? await runOnV2(agent, "auth", v2AuthArgs(provider, "vault"), `the credential is saved in ${agent}'s vault, and this machine still uses the one it had before`, watched)
+    : await runOnV2(agent, "auth", v2AuthArgs(provider, "stdin"), vault === "saved" ? "the credential is only in the agent's vault" : "the credential wasn't saved", watched, given)
+  if (vault instanceof Error) {
+    // ouro-v2 tries the vault itself for Copilot, and says above how that went.
+    const unless = provider === "github-copilot" && !refused ? "Unless ouro-v2 saved a copy there just now, once" : "Once"
+    deps.writeStdout(`ouro couldn't save this credential in ${agent}'s vault: ${vault.message}\n${unless} the vault opens (ouro vault unlock --agent ${shellArg(agent)}), run this again to save it there.`)
+  } else if (refused && vault === "saved") {
+    deps.writeStdout(`The credential is saved in ${agent}'s vault, but ouro-v2 couldn't keep it on this machine. Once that is fixed, run: ouro auth --agent ${shellArg(agent)} --provider ${provider}`)
+  }
+  return answer
+}
+
+/** ouro-v2 reads this machine's own copy of a credential, so only one kept in the vault as well can be newer elsewhere. */
+async function refreshOnV2(agent: string, deps: OuroCliDeps): Promise<string> {
+  const { config } = readAgentConfigForAgent(agent, deps.bundlesRoot, "checked")
+  const providers = [...new Set([config.humanFacing.provider, config.agentFacing.provider])]
+  // ouro-v2 has its fallbacks by lane, a shape v1's type doesn't know; any mention of Copilot makes its credential worth refreshing.
+  if (providers.includes("github-copilot") || JSON.stringify(config.providerFallback ?? null).includes('"provider":"github-copilot"')) {
+    return runOnV2(agent, "auth", v2AuthArgs("github-copilot", "vault"), "its credentials weren't refreshed", deps)
+  }
+  const message = [
+    `Nothing to refresh: ${agent} runs on ouro-v2, which uses this machine's own copy of the ${providers.join(" and ")} credential.`,
+    ...providers.map((provider) => `To replace it, run: ouro auth --agent ${shellArg(agent)} --provider ${provider}`),
+  ].join("\n")
+  deps.writeStdout(message)
+  return message
+}
+
 async function executeAuthRun(
   command: Extract<ResolvedOuroCliCommand, { kind: "auth.run" }>,
   deps: OuroCliDeps,
 ): Promise<string> {
   const provider = command.provider ?? readAgentConfigForAgent(command.agent, deps.bundlesRoot, "checked").config.humanFacing.provider
+  if (command.apiKeyFile && provider === "github-copilot") {
+    throw Object.assign(new Error(`github-copilot has no API key: it uses a GitHub sign-in. Nothing was changed. Run: ouro auth --agent ${shellArg(command.agent)} --provider github-copilot`), { code: "usage" })
+  }
+  if (runsOnV2(command.agent, deps)) return authOnV2({ ...command, provider }, deps)
+  if (command.apiKeyFile && provider !== "anthropic") {
+    throw Object.assign(new Error(`${command.agent} runs on v1, where --api-key-file is only for --provider anthropic. Nothing was changed. Without it, run: ouro auth --agent ${shellArg(command.agent)} --provider ${provider}`), { code: "usage" })
+  }
   const apiKey = command.apiKeyFile ? readApiKeyFile(command.apiKeyFile) : undefined
   /* v8 ignore next -- tests always inject runAuthFlow; default is for production @preserve */
   const authRunner = deps.runAuthFlow ?? (await import("../auth/auth-flow")).runRuntimeAuthFlow
@@ -9046,6 +9184,10 @@ export async function runOuroCli(args: string[], deps: OuroCliDeps = createDefau
     return executeHostSelfUpdate(command, deps)
   }
 
+  if (command.kind === "external.event.repair" && agentsOnV2OnlyMachine(deps.bundlesRoot ?? getAgentBundlesRoot()).length > 0) {
+    throw Object.assign(new Error("No agent on this machine is run by v1's daemon, whose event receipts this repairs. ouro-v2 keeps none, so there is nothing to repair. Doctor says what is wrong and how to fix it. Run: ouro doctor"), { code: "runs-on-v2" })
+  }
+
   if (command.kind === "daemon.logs" && agentsOnV2OnlyMachine(deps.bundlesRoot ?? getAgentBundlesRoot()).length > 0) {
     throw Object.assign(new Error("No agent on this machine is run by v1's daemon, and ouro-v2 writes no daemon log. Doctor says what is wrong and how to fix it. Run: ouro doctor"), { code: "runs-on-v2" })
   }
@@ -10730,6 +10872,11 @@ export async function runOuroCli(args: string[], deps: OuroCliDeps = createDefau
     return `clone complete: ${agentName}`
   }
 
+  if (command.kind === "external.event.submit") {
+    if (runsOnV2(command.agent, deps)) return submitEventOnV2(command, deps)
+    const onV2 = agentsOnV2OnlyMachine(deps.bundlesRoot ?? getAgentBundlesRoot())
+    if (onV2.length > 0 && !fs.existsSync(agentBundleRoot(command.agent, deps))) throw noSuchAgent(command.agent, onV2)
+  }
   if (command.kind === "message.send") {
     const reply = await messageV2Agent(command, deps)
     if (reply !== null) return reply

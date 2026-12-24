@@ -243,6 +243,30 @@ describe("commands ouro-v2 does", () => {
     expect(deps.sendCommand).not.toHaveBeenCalled()
   })
 
+  it.each([
+    [["mailbox", "send", "--kind", "know", "--subject", "s"]],
+    [["mailbox", "read", "L7"]],
+    [["mailbox", "wait", "L7"]],
+    [["mailbox", "withdraw", "L7", "--reason", "moot"]],
+    [["mailbox", "deliver", "L7"]],
+  ])("says to ask a v2 agent instead of `ouro %s`, without a name when it is the only one", async (words) => {
+    const { deps, run } = cli(home({ slugger: "v2" }))
+    const failed = await run(...words).catch((error: Error) => error)
+    expect(failed).toMatchObject({ code: "runs-on-v2", message: expect.stringContaining("slugger runs on ouro-v2, ") })
+    expectMessageThatGoesOut((failed as Error).message)
+    expect(deps.sendCommand).not.toHaveBeenCalled()
+  })
+
+  it.each([
+    [["mailbox", "list"], "approvals --agent slugger"],
+    [["mailbox", "handle", "set", "friend-ari", "+15551234567"], "friend list --agent slugger"],
+  ])("names what does the job of `ouro %s` for a v2 agent, and still answers for v1", async (words, next) => {
+    const { deps, run } = cli(home({ ada: "v1", slugger: "v2" }))
+    await expect(run(...words, "--agent", "slugger")).rejects.toMatchObject({ code: "runs-on-v2", message: expect.stringMatching(new RegExp(`Run: ouro ${next}$`)) })
+    expect(deps.sendCommand).not.toHaveBeenCalled()
+    await expect(run(...words, "--agent", "ada")).rejects.not.toMatchObject({ code: "runs-on-v2" })
+  })
+
   const down = vi.fn(async () => { throw Object.assign(new Error("connect ENOENT /tmp/ouro-test.sock"), { code: "ENOENT" }) })
 
   it("still sends v1 agents to `ouro up`, and leaves other failures as they are", async () => {
@@ -298,6 +322,16 @@ describe("commands ouro-v2 does", () => {
     expect(await runV2Command("memory search", ["memory", "search", "a b"], { searchPath: homeDir, homeDir })).toBe(3)
     expect(fs.readFileSync(seen, "utf-8")).toBe("memory\nsearch\na b\n")
     expect(await runV2Command("sessions", ["sessions"], { searchPath: "", homeDir })).toBeNull()
+  })
+
+  it("gives the program its input on stdin, and takes its exit code when it ends without reading", async () => {
+    const homeDir = path.dirname(home({}))
+    const seen = path.join(homeDir, "seen")
+    fs.writeFileSync(path.join(homeDir, "ouro-v2"), `#!/bin/sh\n[ "$1" = refuse ] && exit 2\nprintf '%s ' "$@" > '${seen}'; cat >> '${seen}'\n`, { mode: 0o755 })
+    expect(await runV2Command("auth", ["auth", "--credential-stdin"], { searchPath: homeDir, homeDir, input: "a secret" })).toBe(0)
+    expect(fs.readFileSync(seen, "utf-8")).toBe("auth --credential-stdin a secret")
+    // Longer than a pipe holds, so the write is still under way when the program ends.
+    expect(await runV2Command("auth", ["refuse"], { searchPath: homeDir, homeDir, input: "x".repeat(1_000_000) })).toBe(2)
   })
 
   it.each([

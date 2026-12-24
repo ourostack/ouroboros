@@ -128,9 +128,9 @@ describe("the mailbox group's CLI commands, dispatched from the generated comman
 
   it("fails with a code for each refusal the commands' cards give, and only those", async () => {
     const { MAILBOX_CLI_REFUSAL_CODES } = await import("../../../heart/daemon/cli-exec")
-    // which-agent, unknown-input, unknown-flag and usage are raised before the action runs; no-agent is raised both
+    // which-agent, unknown-input, unknown-flag, usage and runs-on-v2 are raised before the action runs; no-agent is raised both
     // before (no bundles at all) and by the daemon (an --agent it has no bundle for).
-    const before = new Set(["which-agent", "unknown-input", "unknown-flag", "usage"])
+    const before = new Set(["which-agent", "unknown-input", "unknown-flag", "usage", "runs-on-v2"])
     const carded = new Set(mailboxCliDeclarations().filter((d) => d.name !== "mailbox").flatMap((d) => d.ax!.errors.map((e) => e.code)).filter((code) => !before.has(code)))
     expect([...MAILBOX_CLI_REFUSAL_CODES].sort()).toEqual([...carded].sort())
   })
@@ -176,7 +176,7 @@ describe("ouro mailbox handle set", () => {
   it("has a CLI door only: no MCP tool and no in-turn tool", async () => {
     const { HANDLE_SET_REFUSAL_CODES } = await import("../../../heart/daemon/cli-exec")
     const card = CLI_COMMANDS.find((command) => command.name === "mailbox handle set")
-    expect(card!.ax!.errors.map((error) => error.code)).toEqual(["usage", "bad-handle", "no-person", "which-person", "not-recipient", "answering-unreadable", "unknown-flag", "no-agent", "which-agent"])
+    expect(card!.ax!.errors.map((error) => error.code)).toEqual(["usage", "bad-handle", "no-person", "which-person", "not-recipient", "answering-unreadable", "unknown-flag", "no-agent", "which-agent", "runs-on-v2"])
     expect([...HANDLE_SET_REFUSAL_CODES]).toEqual(["bad-handle", "no-person", "which-person", "not-recipient", "answering-unreadable"])
     expect(CLI_COMMANDS.find((command) => command.name === "mailbox handle")!.ax!.errors.map((error) => error.code)).toEqual(["usage", "unknown-flag"])
     expect(mailboxMcpSchemas().map((tool) => tool.name)).not.toContain("mailbox_handle_set")

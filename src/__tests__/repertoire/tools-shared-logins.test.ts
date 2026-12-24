@@ -22,8 +22,8 @@ const tool = sharedLoginToolDefinitions[0]!
 const ACCOUNT = "agent-bw@example.test"
 const ORGANIZATIONS = [{ name: "Home", people: [{ email: "person@example.test", membership: "confirmed" }] }]
 const LOGINS = [
-  { name: "GitHub", hosts: ["github.com"], username: "octo-person" },
-  { name: "notes only", hosts: [] },
+  { name: "GitHub", kind: "login", hosts: ["github.com"], username: "octo-person" },
+  { name: "notes only", kind: "login", hosts: [] },
 ]
 
 beforeEach(() => {
@@ -40,34 +40,34 @@ describe("shared_login", () => {
   })
 
   it("lists shared logins without passwords, and says how to get one", async () => {
-    listSharedLogins.mockResolvedValue({ account: ACCOUNT, organizations: ORGANIZATIONS, logins: LOGINS })
+    listSharedLogins.mockResolvedValue({ account: ACCOUNT, organizations: ORGANIZATIONS, items: LOGINS })
     const result = await tool.handler({})
-    expect(JSON.parse(result)).toEqual({ account: ACCOUNT, organizations: ORGANIZATIONS, logins: LOGINS, next: "Ask again with a login's name or host to get its password." })
-    expect(listSharedLogins).toHaveBeenCalledWith("slugger")
+    expect(JSON.parse(result)).toEqual({ account: ACCOUNT, organizations: ORGANIZATIONS, items: LOGINS, next: "Ask again with an item's name, or a login's host, to get its password or fields." })
+    expect(listSharedLogins).toHaveBeenCalledWith("slugger", undefined)
   })
 
   it("explains how sharing works when nothing is shared", async () => {
-    listSharedLogins.mockResolvedValue({ account: ACCOUNT, organizations: ORGANIZATIONS, logins: [] })
-    expect(JSON.parse(await tool.handler({ login: " " }))).toEqual({ account: ACCOUNT, organizations: ORGANIZATIONS, logins: [], next: `Nothing is shared with ${ACCOUNT} yet. A person shares a login by moving it from their Bitwarden into a collection of an organization ${ACCOUNT} belongs to.` })
+    listSharedLogins.mockResolvedValue({ account: ACCOUNT, organizations: ORGANIZATIONS, items: [] })
+    expect(JSON.parse(await tool.handler({ login: " " }))).toEqual({ account: ACCOUNT, organizations: ORGANIZATIONS, items: [], next: `Nothing is shared with ${ACCOUNT} yet. A person shares a login, card or identity by moving it from their Bitwarden into a collection of an organization ${ACCOUNT} belongs to.` })
   })
 
   it("returns the one login a name or host finds", async () => {
     findSharedLogin.mockResolvedValue({ account: ACCOUNT, login: { ...LOGINS[0], password: "gh-secret" }, candidates: [] })
     expect(JSON.parse(await tool.handler({ login: "github.com" }))).toEqual({ ...LOGINS[0], password: "gh-secret" })
-    expect(findSharedLogin).toHaveBeenCalledWith("slugger", "github.com")
+    expect(findSharedLogin).toHaveBeenCalledWith("slugger", "github.com", undefined)
   })
 
   it("names the candidates when several match", async () => {
     findSharedLogin.mockResolvedValue({ account: ACCOUNT, candidates: LOGINS })
-    expect(await tool.handler({ login: "github.com" })).toBe('2 shared logins match "github.com": "GitHub (octo-person)", "notes only". Ask again with one exact name. (code: shared-login-ambiguous)')
+    expect(await tool.handler({ login: "github.com" })).toBe('2 shared items match "github.com": "GitHub (octo-person)", "notes only". Ask again with one exact name; if two are the same, ask the person to rename one, since only they can sign in to their Bitwarden. (code: shared-login-ambiguous)')
   })
 
   it("lists what is shared when nothing matches", async () => {
     findSharedLogin.mockResolvedValue({ account: ACCOUNT, candidates: [] })
-    listSharedLogins.mockResolvedValue({ account: ACCOUNT, organizations: ORGANIZATIONS, logins: LOGINS })
-    expect(await tool.handler({ login: "npmjs.com" })).toBe(`No shared login matches "npmjs.com". Shared with ${ACCOUNT}: "GitHub" (github.com), "notes only". If the one you need isn't there, ask the person to share it. (code: shared-login-not-found)`)
-    listSharedLogins.mockResolvedValue({ account: ACCOUNT, organizations: ORGANIZATIONS, logins: [] })
-    expect(await tool.handler({ login: "npmjs.com" })).toMatch(/^No shared login matches "npmjs.com". Nothing is shared with .*\(code: shared-login-not-found\)$/)
+    listSharedLogins.mockResolvedValue({ account: ACCOUNT, organizations: ORGANIZATIONS, items: LOGINS })
+    expect(await tool.handler({ login: "npmjs.com" })).toBe(`No shared item matches "npmjs.com". Shared with ${ACCOUNT}: "GitHub" (github.com), "notes only". If the one you need isn't there, ask the person to share it: only they can sign in to their Bitwarden. (code: shared-login-not-found)`)
+    listSharedLogins.mockResolvedValue({ account: ACCOUNT, organizations: ORGANIZATIONS, items: [] })
+    expect(await tool.handler({ login: "npmjs.com" })).toMatch(/^No shared item matches "npmjs.com". Nothing is shared with .*\(code: shared-login-not-found\)$/)
   })
 
   it("passes on the setup instructions and read failures with their codes", async () => {

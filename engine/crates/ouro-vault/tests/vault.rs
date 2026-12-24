@@ -293,10 +293,10 @@ fn shared_logins_are_listed_without_passwords_and_found_by_name_or_host() {
         ])
     );
     assert_eq!(
-        said["logins"][0],
-        json!({"name": "GitHub", "hosts": ["github.com"], "username": "octo"})
+        said["items"][0],
+        json!({"name": "GitHub", "kind": "login", "hosts": ["github.com"], "username": "octo"})
     );
-    assert_eq!(said["logins"].as_array().unwrap().len(), 3, "not its own");
+    assert_eq!(said["items"].as_array().unwrap().len(), 6, "not its own");
 
     for asked in ["NPM", "npmjs.com", "https://registry.npmjs.com/login"] {
         let said: Value = serde_json::from_str(&vault.shared_login(asked).unwrap()).unwrap();
@@ -311,10 +311,29 @@ fn shared_logins_are_listed_without_passwords_and_found_by_name_or_host() {
     let said = vault.shared_login("github.com").unwrap_err().to_string();
     assert_eq!(
         said,
-        r#"2 shared logins match "github.com": "GitHub (octo)", "GitHub (work)". Ask again with one exact name."#
+        r#"2 shared items match "github.com": "GitHub (octo)", "GitHub (work)". Ask again with one exact name; if two are the same, ask the person to rename one, since only they can sign in to their Bitwarden."#
     );
     let said = vault.shared_login("nothing").unwrap_err().to_string();
-    assert!(said.contains(r#"No shared login matches "nothing". Shared with Ada@Example.com: "GitHub" (github.com)"#), "{said}");
+    assert!(said.contains(r#"No shared item matches "nothing". Shared with Ada@Example.com: "GitHub" (github.com)"#), "{said}");
+}
+
+/// `ouro vault shared-login` is held to the same answers in `src/__tests__/repertoire/shared-logins.test.ts`.
+#[test]
+fn shared_cards_and_identities_are_answered_as_ouros_own_door_answers() {
+    let home = home();
+    let (_own, _bitwarden, vault) = sharing(home.path());
+    let answers: Value =
+        serde_json::from_str(include_str!("fixtures/shared-answers.json")).unwrap();
+    for (asked, answer) in answers.as_object().unwrap() {
+        match vault.shared_login(asked) {
+            Ok(said) => {
+                let mut said: Value = serde_json::from_str(&said).unwrap();
+                said.as_object_mut().unwrap().remove("organizations");
+                assert_eq!(&said, answer, "{asked}");
+            }
+            Err(said) => assert_eq!(&json!(said.to_string()), answer, "{asked}"),
+        }
+    }
 }
 
 #[test]

@@ -27,6 +27,8 @@ export interface NativeVaultItem {
   id: string
   name: string
   login?: { username?: string; password?: string; uris?: Array<{ uri: string }> }
+  /** A card's or identity's kind, and the fields it has; set only on organization items. */
+  details?: { kind: "card" | "identity"; fields: Record<string, string> }
   notes?: string | null
   revisionDate?: string
   /** Set only on organization items, which only an `organizations` read returns. */
@@ -237,6 +239,7 @@ export function decryptSyncItems(sync: unknown, userKey: Buffer, options: { orga
               },
             }
           : {}),
+        ...(orgKeys ? decryptDetails(cipher, key) : {}),
         notes: decryptText(field(cipher, "notes"), key) ?? null,
         revisionDate: stringField(cipher, "revisionDate"),
         ...(orgKeys ? { organizationId } : {}),
@@ -247,6 +250,22 @@ export function decryptSyncItems(sync: unknown, userKey: Buffer, options: { orga
     }
   }
   return { items, skipped, unreadable, raw }
+}
+
+/** The kinds of item read besides logins, and the fields Bitwarden keeps in each. */
+const DETAIL_FIELDS = {
+  card: ["cardholderName", "brand", "number", "expMonth", "expYear", "code"],
+  identity: ["title", "firstName", "middleName", "lastName", "address1", "address2", "address3", "city", "state", "postalCode", "country", "company", "email", "phone", "ssn", "username", "passportNumber", "licenseNumber"],
+}
+
+function decryptDetails(cipher: unknown, key: Buffer): Pick<NativeVaultItem, "details"> {
+  for (const kind of ["card", "identity"] as const) {
+    const held = field(cipher, kind)
+    if (!held) continue
+    const fields = DETAIL_FIELDS[kind].map((name) => [name, decryptText(field(held, name), key)]).filter(([, value]) => value !== undefined)
+    return { details: { kind, fields: Object.fromEntries(fields) as Record<string, string> } }
+  }
+  return {}
 }
 
 /** The collections in a sync whose organization key is known. */

@@ -137,6 +137,7 @@ impl SenseHandler for Outbox {
         Ok(DeliveryReceipt {
             external_message_id: "tap-1".into(),
             delivered_at: 1_000,
+            other_message_ids: vec![],
         })
     }
 
@@ -148,6 +149,7 @@ impl SenseHandler for Outbox {
         Ok(DeliveryReceipt {
             external_message_id,
             delivered_at: 1_000,
+            other_message_ids: vec![],
         })
     }
 }
@@ -386,7 +388,6 @@ struct World {
     root: PathBuf,
     daemon: Arc<Daemon>,
     model: Arc<SeeingModel>,
-    server: ControlServer,
     plugin: Option<SenseClient>,
     outbox: Arc<Outbox>,
     keys: AtomicUsize,
@@ -413,20 +414,9 @@ impl World {
             vec![],
         )
         .unwrap();
-        let server = ControlServer::start(
-            Arc::clone(&daemon),
-            executor,
-            Some(host.clone()),
-            ControlConfig {
-                bind_addr: "127.0.0.1:0".into(),
-                bearer_token: None,
-                write_descriptor: false,
-                default_lane: LaneName::Outward,
-                sense_socket: None,
-                sense_socket_id: None,
-            },
-        )
-        .unwrap();
+        // A control server would attach it too, and start a scheduler that takes the due tasks a
+        // test means to run with its own.
+        daemon.attach_sense_host(host.clone());
         let (_, token) = ensure_sense_token(&root, "imessage").unwrap();
         let outbox = Arc::new(Outbox::default());
         let plugin = connect(&host, "imessage", &token, Arc::clone(&outbox));
@@ -435,7 +425,6 @@ impl World {
             root,
             daemon,
             model,
-            server,
             plugin: Some(plugin),
             outbox,
             keys: AtomicUsize::new(0),
@@ -558,8 +547,6 @@ impl Drop for World {
             step("shutting down the plugin");
             plugin.shutdown();
         }
-        step("shutting down the control server");
-        self.server.shutdown();
     }
 }
 
@@ -635,7 +622,18 @@ fn a_delivered_send_message_whose_history_cannot_be_saved_says_so() {
 #[test]
 fn a_control_api_send_is_recorded_once_even_when_the_request_is_retried() {
     let world = World::new();
-    let client = world.server.client();
+    let server = ControlServer::start(
+        Arc::clone(&world.daemon),
+        world.model.clone(),
+        world.daemon.sense_host(),
+        ControlConfig {
+            bind_addr: "127.0.0.1:0".into(),
+            write_descriptor: false,
+            ..ControlConfig::default()
+        },
+    )
+    .unwrap();
+    let client = server.client();
     let body = json!({
         "conversation_id": "chat-2",
         "text": "Running ten minutes late.",

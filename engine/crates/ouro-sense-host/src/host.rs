@@ -3703,7 +3703,7 @@ impl Host {
     }
 
     /// Finds a replied-to message among what this host handled in the same conversation:
-    /// first the agent's own sends (by the id on their receipt), then inbound messages.
+    /// first the agent's own sends (by the ids on their receipt), then inbound messages.
     fn recall_quote(&self, p: &InboundParams, id: &str) -> Option<Quote> {
         let bind = [&*p.transport, &*p.conversation_id, id];
         if (bind.iter()).any(|v| v.chars().count() > MAX_QUOTED_ID_CHARS) {
@@ -3713,7 +3713,8 @@ impl Host {
             "SELECT p.payload FROM side_effect_journal j \
              JOIN side_effect_payloads p ON p.idempotency_key = j.idempotency_key \
              WHERE j.action = {action} AND j.receipt IS NOT NULL \
-             AND json_extract(j.receipt, '$.external_message_id') = ?3 \
+             AND (json_extract(j.receipt, '$.external_message_id') = ?3 OR EXISTS \
+             (SELECT 1 FROM json_each(j.receipt, '$.other_message_ids') WHERE value = ?3)) \
              AND json_extract(p.payload, '$.transport') = ?1 \
              AND json_extract(p.payload, '$.conversation_id') = ?2 \
              ORDER BY j.rowid DESC LIMIT 1",

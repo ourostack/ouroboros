@@ -450,14 +450,13 @@ fn code_and_fix(error: &SwitchError, root: &Path, asked: &Switch) -> (&'static s
             format!("pick one it lists: `{TOOL_NAME} models --bundle {bundle}`"),
         ),
         SwitchError::NoCredential { provider } => {
-            // `ouro auth` saves to the agent's vault, and only Copilot's credential is read from it.
-            let sign_in = if provider == "github-copilot" {
-                format!(
+            // The providers `ouro auth` takes for an agent on ouro-v2 (V2_PROVIDERS in cli-exec.ts).
+            let sign_in = match provider.as_str() {
+                "anthropic" | "openai-codex" | "github-copilot" | "minimax" => format!(
                     "sign in with `ouro auth --agent {} --provider {provider}`, or ",
                     shell_word(&root.file_stem().unwrap_or_default().to_string_lossy())
-                )
-            } else {
-                String::new()
+                ),
+                _ => String::new(),
             };
             (
                 "credential_required",
@@ -568,12 +567,12 @@ mod tests {
             };
             code_and_fix(&error, Path::new("/x.ouro"), &asked).1
         };
-        assert!(
-            fix("github-copilot").contains("`ouro auth --agent x --provider github-copilot`, or")
-        );
-        let minimax = fix("minimax");
-        assert!(!minimax.contains("ouro auth"), "{minimax}");
-        assert!(minimax.contains("--provider minimax --credential-stdin`"));
+        for provider in ["github-copilot", "minimax"] {
+            let fix = fix(provider);
+            assert!(fix.contains(&format!("`ouro auth --agent x --provider {provider}`, or")));
+            assert!(fix.contains(&format!("--provider {provider} --credential-stdin`")));
+        }
+        assert!(fix("openai").starts_with("pipe its credential into"));
     }
 
     #[test]

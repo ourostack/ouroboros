@@ -1171,6 +1171,7 @@ fn sense_socket_proactive_send_message_tool_and_control_api_work_end_to_end() {
             Ok(DeliveryReceipt {
                 external_message_id: format!("ext-msg-{idx}"),
                 delivered_at: 1000,
+                other_message_ids: vec![],
             })
         }
     }

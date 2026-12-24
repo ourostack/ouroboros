@@ -641,9 +641,9 @@ describe("provider credentials vault store", () => {
         config: {},
         provenance: { source: "auth-flow" },
         now: new Date("2026-04-13T12:00:00.000Z"),
-      })).rejects.toThrow(
+      })).rejects.toMatchObject({ stored: true, message:
         "credential stored in vault, but the in-memory provider credential pool could not be refreshed: vault unavailable: session expired during refresh. Run 'ouro provider refresh --agent slugger' after fixing vault access, then run 'ouro auth verify --agent slugger'.",
-      )
+      })
 
       expect(mockCredentialStore.items.has(providerCredentialItemName("openai-codex"))).toBe(true)
     } finally {

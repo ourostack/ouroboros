@@ -1,4 +1,5 @@
 import * as crypto from "node:crypto"
+import { readFileSync } from "node:fs"
 
 import { beforeEach, describe, expect, it, vi } from "vitest"
 
@@ -15,6 +16,8 @@ vi.mock("../../repertoire/credential-access", () => ({
 
 import { decryptCipherString, type VaultHttpRequest } from "../../repertoire/bitwarden-native"
 import { SHARED_LOGINS_SERVER_URL, SharedLoginsNotSetUpError, findSharedLogin, listSharedLogins, shareSecret, sharedPasskeySignIn } from "../../repertoire/shared-logins"
+import "../../repertoire/tools-base" // assembles every tool module, so it loads first, as at runtime
+import { readSharedLogin } from "../../repertoire/tools-shared-logins"
 import { ACCOUNT_EMAIL, CLIENT_ID, CLIENT_SECRET, MASTER_PASSWORD, ORG_ID, encrypt, fakeBitwarden, syntheticAccount } from "./fixtures/shared-logins-account"
 
 let agentSeq = 0
@@ -38,9 +41,9 @@ describe("shared logins", () => {
         { name: "", people: "couldn't be read: HTTP 403" },
         { name: "", people: "couldn't be read: HTTP 404" },
       ],
-      logins: [
-        { name: "GitHub", hosts: ["github.com"], username: "octo-person" },
-        { name: "npm", hosts: ["npmjs.com"], username: "npm-person" },
+      items: [
+        { name: "GitHub", kind: "login", hosts: ["github.com"], username: "octo-person" },
+        { name: "npm", kind: "login", hosts: ["npmjs.com"], username: "npm-person" },
       ],
     })
     expect(JSON.stringify(result)).not.toContain("secret")
@@ -73,7 +76,7 @@ describe("shared logins", () => {
     const account = await syntheticAccount()
     const server = fakeBitwarden(account)
     const agent = configuredAgent()
-    expect((await findSharedLogin(agent, "github.com", server.deps)).login).toEqual({ name: "GitHub", hosts: ["github.com"], username: "octo-person", password: "gh-secret", notes: "recovery in drawer" })
+    expect((await findSharedLogin(agent, "github.com", server.deps)).login).toEqual({ name: "GitHub", kind: "login", hosts: ["github.com"], username: "octo-person", password: "gh-secret", notes: "recovery in drawer" })
     expect((await findSharedLogin(agent, "https://www.npmjs.com/settings", server.deps)).login).toMatchObject({ name: "npm", password: "npm-secret" })
     expect((await findSharedLogin(agent, "NPM", server.deps)).login).toMatchObject({ name: "npm" })
   })
@@ -92,8 +95,8 @@ describe("shared logins", () => {
     const server = fakeBitwarden(account)
     const agent = configuredAgent()
     expect((await findSharedLogin(agent, "ops/bitwarden/agent", server.deps)).login).toBeUndefined()
-    const { logins } = await listSharedLogins(agent, server.deps)
-    expect(logins.map((login) => login.username)).not.toContain("personal-user")
+    const { items } = await listSharedLogins(agent, server.deps)
+    expect(items.map((login) => login.username)).not.toContain("personal-user")
   })
 
   it("returns every candidate when a host matches several logins, and none when nothing matches", async () => {
@@ -108,13 +111,27 @@ describe("shared logins", () => {
     const ambiguous = await findSharedLogin(agent, "github.com", server.deps)
     expect(ambiguous.login).toBeUndefined()
     expect(ambiguous.candidates).toEqual([
-      { name: "GitHub", hosts: ["github.com"], username: "octo-person" },
-      { name: "GitHub (work)", hosts: ["gist.github.com"] },
+      { name: "GitHub", kind: "login", hosts: ["github.com"], username: "octo-person" },
+      { name: "GitHub (work)", kind: "login", hosts: ["gist.github.com"] },
     ])
-    expect((await findSharedLogin(agent, "GitHub (work)", server.deps)).login).toEqual({ name: "GitHub (work)", hosts: ["gist.github.com"] })
+    expect((await findSharedLogin(agent, "GitHub (work)", server.deps)).login).toEqual({ name: "GitHub (work)", kind: "login", hosts: ["gist.github.com"] })
     expect(await findSharedLogin(agent, "example.org", server.deps)).toEqual({ account: ACCOUNT_EMAIL, candidates: [] })
     expect(await findSharedLogin(agent, "a b", server.deps)).toEqual({ account: ACCOUNT_EMAIL, candidates: [] })
-    expect((await listSharedLogins(agent, server.deps)).logins.map((login) => login.name)).toEqual(["GitHub", "npm", "GitHub (work)"])
+    expect((await listSharedLogins(agent, server.deps)).items.map((login) => login.name)).toEqual(["GitHub", "npm", "GitHub (work)"])
+  })
+
+  // v2's reader is held to the same answers in engine/crates/ouro-vault/tests/vault.rs.
+  it("answers for cards and identities as v2's shared_login does, with secrets only in the one asked for", async () => {
+    const fixture = (name: string) => JSON.parse(readFileSync(`engine/crates/ouro-vault/tests/fixtures/${name}.json`, "utf8"))
+    const written = fixture("written-by-ouro")
+    const agent = configuredAgent()
+    vaultItems.set(`ops/bitwarden/${agent}`, { username: written.email, password: written.password })
+    const { deps } = fakeBitwarden(await syntheticAccount(), { sync: written.sync, tokenKey: written.protectedKey })
+    for (const [asked, answer] of Object.entries(fixture("shared-answers"))) {
+      const { text, code } = await readSharedLogin(agent, asked, deps)
+      const { organizations: _, ...said } = code ? { organizations: [] } : JSON.parse(text)
+      expect(code ? text : said, asked).toEqual(answer)
+    }
   })
 
   it("says exactly which vault items to add when the account isn't configured", async () => {
@@ -149,7 +166,7 @@ describe("sharing a secret", () => {
     expect(JSON.parse(created!.init.body!)).toMatchObject({ collectionIds: ["c1"], cipher: { organizationId: ORG_ID } })
     expect(created!.init.body).not.toContain("first-value")
     // A person's app opens it with the organization's key.
-    expect((await findSharedLogin(agent, place.name, server.deps)).login).toEqual({ name: place.name, hosts: [], username: "box-user", password: "first-value", notes: "the box in the closet" })
+    expect((await findSharedLogin(agent, place.name, server.deps)).login).toEqual({ name: place.name, kind: "login", hosts: [], username: "box-user", password: "first-value", notes: "the box in the closet" })
 
     expect(await shareSecret(agent, ITEM, server.deps)).toEqual({ ...place, outcome: "unchanged" })
     expect(writes(server)).toHaveLength(1)
@@ -180,12 +197,12 @@ describe("sharing a secret", () => {
     const server = fakeBitwarden(account)
     const read = async () => (await findSharedLogin(agent, `${agent}/${ITEM}`, server.deps)).login
     expect((await shareSecret(agent, ITEM, server.deps)).outcome).toBe("updated")
-    expect((await findSharedLogin(agent, "box.example.test", server.deps)).login).toEqual({ name: `${agent}/${ITEM}`, hosts: ["box.example.test"], username: "me", password: "real-value", notes: "the box in the closet\nplan: pro" })
+    expect((await findSharedLogin(agent, "box.example.test", server.deps)).login).toEqual({ name: `${agent}/${ITEM}`, kind: "login", hosts: ["box.example.test"], username: "me", password: "real-value", notes: "the box in the closet\nplan: pro" })
     expect((await shareSecret(agent, ITEM, server.deps)).outcome).toBe("unchanged")
 
     vaultItems.set(ITEM, { password: record({ url: "https://other.example.test" }, { password: "next-value" }) })
     await shareSecret(agent, ITEM, server.deps)
-    expect(await read()).toEqual({ name: `${agent}/${ITEM}`, hosts: ["box.example.test"], password: "next-value" })
+    expect(await read()).toEqual({ name: `${agent}/${ITEM}`, kind: "login", hosts: ["box.example.test"], password: "next-value" })
 
     // None of these has one secret that is the password, so they are copied as they are.
     for (const whole of [record(undefined, { a: "1", b: "2" }), record(undefined, {}), JSON.stringify({ secretFields: { a: "1" } }), "null"]) {

@@ -6,6 +6,7 @@ use std::io::{Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::{Mutex, PoisonError};
+use std::time::Duration;
 
 /// Where downloads go: outside every bundle, for all the agents on this computer.
 pub(crate) fn folder() -> Option<PathBuf> {
@@ -29,6 +30,14 @@ fn node() -> Download {
         url: format!("https://nodejs.org/dist/v24.24.0/node-v24.24.0-darwin-{arch}.tar.gz"),
         sha256: sha256.into(),
     }
+}
+
+fn why_file(to: &Path) -> PathBuf {
+    to.with_extension("why")
+}
+
+fn archive(to: &Path) -> PathBuf {
+    to.with_extension("tar.gz")
 }
 
 /// The programs on this computer, and those it can get.
@@ -87,6 +96,13 @@ impl Tools {
         self.find(name).is_err() && self.builds.iter().any(|(built, _)| *built == name)
     }
 
+    /// How the download of `name` is going, if it is missing and [`Self::get`] can change that.
+    pub fn waiting(&self, name: &str) -> Option<Waiting> {
+        let (_, build) = (self.builds.iter()).find(|(built, _)| *built == name)?;
+        let to = self.dirs.last()?.join(name);
+        self.can_get(name).then(|| build.waiting(&to))
+    }
+
     /// Downloads `name` if this computer lacks it.
     pub fn get(&self, name: &str) -> Result<(), String> {
         match (self.builds.iter().find(|(built, _)| *built == name)).zip(self.dirs.last()) {
@@ -106,6 +122,16 @@ impl Tools {
     }
 }
 
+/// Where the download of a missing file stands.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Waiting {
+    /// Its bytes are coming in; this many are here.
+    Coming(u64),
+    /// The last try failed, and this is why.
+    Failed(String),
+    NotStarted,
+}
+
 /// A file to download, known by its content.
 #[derive(Debug, Clone)]
 pub struct Download {
@@ -117,6 +143,44 @@ impl Download {
     /// Puts the file at `to`. Its bytes collect in a `.part` file beside it, so a download that was
     /// cut off goes on from where it stopped. They come through this process, so `curl` ends when it does.
     pub fn fetch(&self, to: &Path) -> Result<(), String> {
+        Self::note(to, self.download(to))
+    }
+
+    /// Keeps why the last try for `to` failed beside it, for doctor, which is another process.
+    fn note(to: &Path, got: Result<(), String>) -> Result<(), String> {
+        let _ = match &got {
+            Ok(()) => std::fs::remove_file(why_file(to)),
+            Err(why) => std::fs::write(why_file(to), why),
+        };
+        got
+    }
+
+    /// How getting the missing file at `to` is going.
+    pub fn waiting(&self, to: &Path) -> Waiting {
+        /// Several tries' worth, so a slow or flaky connection that gets on isn't called stuck.
+        /// Claude 2026-12-23; guess, not measured.
+        const LATELY: Duration = Duration::from_secs(300);
+        let why = (std::fs::read_to_string(why_file(to)).ok()).filter(|why| !why.is_empty());
+        // An archive has its own name while it is unpacked.
+        let here = [self.part(to), archive(to)]
+            .iter()
+            .find_map(|file| std::fs::metadata(file).ok())
+            .filter(|file| file.len() > 0 || why.is_none())
+            .filter(|file| {
+                file.modified()
+                    .is_ok_and(|at| at.elapsed().is_ok_and(|ago| ago < LATELY))
+            });
+        match here {
+            Some(file) => Waiting::Coming(file.len()),
+            None => why.map_or(Waiting::NotStarted, Waiting::Failed),
+        }
+    }
+
+    fn part(&self, to: &Path) -> PathBuf {
+        to.with_file_name(format!("{}.part", self.sha256))
+    }
+
+    fn download(&self, to: &Path) -> Result<(), String> {
         /// Held while downloading, so whoever comes next finds the file there.
         static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
         let _one = (ONE_AT_A_TIME.lock()).unwrap_or_else(PoisonError::into_inner);
@@ -125,7 +189,7 @@ impl Download {
         }
         let name = to.file_name().unwrap_or_default().to_string_lossy();
         let fail = |why: String| format!("could not download {name}: {why}");
-        let part = to.with_file_name(format!("{}.part", self.sha256));
+        let part = self.part(to);
         if !self.is(&part) {
             let io = |e: std::io::Error| fail(e.to_string());
             std::fs::create_dir_all(to.parent().unwrap_or(to)).map_err(io)?;
@@ -175,8 +239,12 @@ impl Download {
 
     /// Downloads an archive and puts the one folder in it at `to`, whole or not at all.
     fn unpack(&self, to: &Path) -> Result<(), String> {
-        let archive = to.with_extension("tar.gz");
-        self.fetch(&archive)?;
+        Self::note(to, self.download_and_unpack(to))
+    }
+
+    fn download_and_unpack(&self, to: &Path) -> Result<(), String> {
+        let archive = archive(to);
+        self.download(&archive)?;
         let scratch = to.with_extension(std::process::id().to_string());
         let unpacked = std::fs::create_dir_all(&scratch)
             .and_then(|()| {
@@ -248,12 +316,21 @@ mod tests {
         std::fs::write(&broken, "not an archive").unwrap();
         let why = tools(&broken).get("node").unwrap_err();
         assert!(why.contains("could not unpack"), "{why}");
-        assert_eq!(left(), [""; 0]);
+        assert_eq!(left(), ["node.why"]);
+        assert_eq!(tools(&broken).waiting("node"), Some(Waiting::Failed(why)));
 
         let tools = tools(&archive);
-        assert!(tools.can_get("node"));
+        let part = home
+            .join("tools")
+            .join(format!("{}.part", tools.builds[0].1.sha256));
+        // After a failed try, an empty file only says that another one began.
+        std::fs::write(&part, "").unwrap();
+        assert!(matches!(tools.waiting("node"), Some(Waiting::Failed(_))));
+        std::fs::write(&part, "some").unwrap();
+        assert_eq!(tools.waiting("node"), Some(Waiting::Coming(4)));
+        std::fs::remove_file(&part).unwrap();
         tools.get("node").unwrap();
-        assert!(!tools.can_get("node"));
+        assert_eq!(tools.waiting("node"), None);
         assert_eq!(left(), ["node"]);
         // `npm` is a link inside the folder, and still leads to its program.
         let npm = tools.find("npm").unwrap();

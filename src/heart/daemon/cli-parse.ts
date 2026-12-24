@@ -319,7 +319,7 @@ export function usage(): string {
     "  ouro changelog [--from <version>]",
     "  ouro -v|--version",
     "  ouro auth [--agent <name>] [--provider <provider>]",
-    "  ouro auth --agent <name> --provider anthropic --api-key-file <path> [--base-url <url>]",
+    "  ouro auth --agent <name> --provider <provider> --api-key-file <path> [--base-url <url>]",
     "  ouro account ensure [--agent <name>] [--rotate-missing-mail-keys]",
     "  ouro connect [providers|perplexity|embeddings|teams|bluebubbles|mail|voice|a2a|telegram|workbench] [--agent <name>] [--rotate-missing-mail-keys]",
     "  ouro mail backfill-indexes [--agent <name>] [--foreground]",
@@ -347,7 +347,7 @@ export function usage(): string {
     "  ouro dns backup|plan|apply|verify|rollback|certificate [--agent <name>] --binding <path> [--output <path>] [--backup <path>] [--yes]",
     "  ouro chat <agent>",
     "  ouro msg --to <agent> [--session <id>] [--task <ref>] <message>",
-    "  ouro event submit --agent <agent> --source <source> --type <event-type> --id <provider-id> [--summary <text>] [--evidence <path>] [--payload <path>] [--priority high|normal|low] [--no-wake]",
+    "  ouro event submit [--agent <agent>] --source <source> --type <event-type> --id <provider-id> [--summary <text>] [--evidence <path>] [--payload <path>] [--priority <high|normal|low>] [--no-wake]",
     "  ouro event repair --manifest <path>",
     "  ouro poke <agent> --task <task-id>",
     "  ouro poke <agent> --habit <name> [--trigger poke|launchd|cron|overdue|manual]",
@@ -523,13 +523,18 @@ function parseMessageCommand(args: string[]): OuroCliCommand {
   }
 }
 
+/** The usage of one group's commands, for when its subcommand or a required flag is missing. */
+function groupUsage(group: string): string {
+  return ["Usage", ...usage().split("\n").filter((line) => line.startsWith(`  ouro ${group} `))].join("\n")
+}
+
 function parseEventCommand(args: string[]): OuroCliCommand {
   const sub = args[0]
   if (sub === "repair") {
-    if (args.length !== 3 || args[1] !== "--manifest" || !args[2]) throw new Error(`Usage\n${usage()}`)
+    if (args.length !== 3 || args[1] !== "--manifest" || !args[2]) throw new Error(groupUsage("event"))
     return { kind: "external.event.repair", manifestPath: args[2] }
   }
-  if (sub !== "submit") throw new Error(`Usage\n${usage()}`)
+  if (sub !== "submit") throw new Error(groupUsage("event"))
 
   let agent: string | undefined
   let source: string | undefined
@@ -557,15 +562,15 @@ function parseEventCommand(args: string[]): OuroCliCommand {
     if (token === "--session" && value) { sessionId = value; i += 1; continue }
     if (token === "--task" && value) { taskRef = value; i += 1; continue }
     if (token === "--no-wake") { wake = false; continue }
-    throw new Error(`Usage\n${usage()}`)
+    throw new Error(groupUsage("event"))
   }
 
-  if (!agent || !source || !eventType || !eventId) throw new Error(`Usage\n${usage()}`)
+  if (!source || !eventType || !eventId) throw new Error(groupUsage("event"))
   if (priority && !["high", "normal", "low"].includes(priority)) throw new Error("--priority must be high, normal, or low")
 
   return {
     kind: "external.event.submit",
-    agent,
+    ...(agent ? { agent } : {}),
     source,
     eventType,
     eventId,
@@ -1039,9 +1044,8 @@ function parseAuthCommand(args: string[]): OuroCliCommand {
       continue
     }
   }
-  if ((apiKeyFile || baseUrl) && provider !== "anthropic") {
-    throw new Error("--api-key-file and --base-url are only for --provider anthropic (API-key mode).")
-  }
+  if (baseUrl && provider !== "anthropic") throw new Error("--base-url is only for --provider anthropic (API-key mode).")
+  if (apiKeyFile && !provider) throw new Error("--api-key-file needs --provider, which says whose key it is.")
   if (baseUrl && !apiKeyFile) throw new Error("--base-url requires --api-key-file.")
   if (baseUrl && !/^https?:\/\//.test(baseUrl)) throw new Error("--base-url must be an http(s) URL.")
   return {
@@ -1758,13 +1762,13 @@ function parseThoughtsCommand(args: string[]): OuroCliCommand {
 function parseFriendCommand(args: string[]): OuroCliCommand {
   const { agent, rest: cleaned } = extractAgentFlag(args)
   const [sub, ...rest] = cleaned
-  if (!sub) throw new Error(`Usage\n${usage()}`)
+  if (!sub) throw new Error(groupUsage("friend"))
 
   if (sub === "list") return { kind: "friend.list", ...(agent ? { agent } : {}) }
 
   if (sub === "show") {
     const friendId = rest[0]
-    if (!friendId) throw new Error(`Usage\n${usage()}`)
+    if (!friendId) throw new Error(groupUsage("friend"))
     return { kind: "friend.show", friendId, ...(agent ? { agent } : {}) }
   }
 
@@ -1780,7 +1784,7 @@ function parseFriendCommand(args: string[]): OuroCliCommand {
         i += 1
       }
     }
-    if (!name) throw new Error(`Usage\n${usage()}`)
+    if (!name) throw new Error(groupUsage("friend"))
     return {
       kind: "friend.create",
       name,
@@ -1853,7 +1857,7 @@ function parseFriendCommand(args: string[]): OuroCliCommand {
     return { kind: "friend.dedupe", apply: rest.includes("--apply"), ...(agent ? { agent } : {}) }
   }
 
-  throw new Error(`Usage\n${usage()}`)
+  throw new Error(groupUsage("friend"))
 }
 
 const FRIEND_LINK_CODE_USAGE = "Usage: ouro friend link --agent <name> [--channel <teams|bluebubbles|telegram|mail|voice|mcp|cli>] [--friend <friend-id>] [--ttl-minutes <n>]"

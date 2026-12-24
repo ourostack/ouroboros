@@ -1,7 +1,7 @@
 //! Voice-note transcription with stand-in `ffmpeg`, `afconvert` and `whisper-cli` scripts: the
 //! real tools' arguments go in, and every way they fail comes back as a reason, never a panic.
 #![cfg(unix)]
-use ouro_core::tools::Download;
+use ouro_core::tools::{Download, Waiting};
 use ouro_sense_host::transcribe::{
     Missing, Transcriber, VOICE_NOTE_PREFIX, Whisper, WhisperCpp, voice_note_line,
 };
@@ -314,7 +314,11 @@ fn a_computer_with_none_of_the_pieces_gets_them_and_hears() {
         err.ends_with("what came is not the file it should be"),
         "{err}"
     );
-    assert_eq!(std::fs::read_dir(&models).unwrap().count(), 0);
+    // Only why it failed is left, for doctor.
+    let why = models.join("ggml-large-v3-turbo-q5_0.why");
+    assert_eq!(std::fs::read_to_string(why).unwrap(), err);
+    assert_eq!(std::fs::read_dir(&models).unwrap().count(), 1);
+    assert_eq!(w.waiting_for_model(), Some(Waiting::Failed(err)));
 
     // Tools someone installs by hand while the daemon runs are found by the next voice note.
     std::fs::write(&kept, "a model").unwrap();

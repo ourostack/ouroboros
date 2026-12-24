@@ -1,5 +1,5 @@
-//! The logins an agent's people share with it. They move a login into a collection of an
-//! organization the agent's own Bitwarden account belongs to. Two items of the agent's vault name
+//! The logins, cards and identities an agent's people share with it. They move an item into a
+//! collection of an organization the agent's own Bitwarden account belongs to. Two items of the agent's vault name
 //! that account; only what an organization shares is read, never the account's own items.
 
 use crate::AgentVault;
@@ -10,9 +10,12 @@ use crate::items::item_in;
 use serde_json::{Value, json};
 use std::sync::{Arc, Mutex};
 
+const ASK_AGAIN: &str =
+    "Ask again with an item's name, or a login's host, to get its password or fields.";
+
 impl AgentVault {
-    /// With an empty `login`, every shared login without its password, and who shares them. Else
-    /// the one login of that name, or for that site, with its password. As JSON.
+    /// With an empty `login`, every shared item without its secrets, and who shares them. Else the
+    /// one item of that name, or login for that site, with all its fields. As JSON.
     pub fn shared_login(&self, login: &str) -> Result<String, VaultError> {
         let login = login.trim();
         let couldnt = |e: VaultError| match e.kind {
@@ -40,17 +43,17 @@ impl AgentVault {
             };
             organizations.push(json!({"name": name, "people": people}));
         }
-        let logins: Vec<_> = logins(items).map(|(i, l)| summary(i, l)).collect();
+        let items: Vec<_> = shared(items).into_iter().map(|(_, said)| said).collect();
         let client = lock(client);
         let account = client.email();
-        let next = match logins.is_empty() {
+        let next = match items.is_empty() {
             true => nothing_shared(account),
-            false => "Ask again with a login's name or host to get its password.".into(),
+            false => ASK_AGAIN.into(),
         };
         Ok(pretty(&json!({
             "account": account,
             "organizations": organizations,
-            "logins": logins,
+            "items": items,
             "next": next,
         })))
     }
@@ -125,31 +128,65 @@ fn hosts(login: &Login) -> Vec<String> {
     hosts
 }
 
-fn logins(items: &Items) -> impl Iterator<Item = (&Item, &Login)> {
+/// The logins, cards and identities, each with what [`summary`] shows of it.
+fn shared(items: &Items) -> Vec<(&Item, Value)> {
     let all = items.all.iter();
-    all.filter_map(|item| Some((item, item.login.as_ref()?)))
+    all.filter_map(|item| Some((item, summary(item)?)))
+        .collect()
 }
 
-/// A login as shown without its secrets.
-fn summary(item: &Item, login: &Login) -> Value {
-    let mut said = json!({"name": item.name, "hosts": hosts(login)});
-    if let Some(username) = &login.username {
-        said["username"] = json!(username);
+/// An item as shown without its secrets, or `None` for a kind that isn't read.
+fn summary(item: &Item) -> Option<Value> {
+    if let Some(login) = &item.login {
+        let mut said = json!({"name": item.name, "kind": "login", "hosts": hosts(login)});
+        if let Some(username) = &login.username {
+            said["username"] = json!(username);
+        }
+        return Some(said);
     }
-    said
+    let (kind, fields) = item.details.as_ref()?;
+    let mut said = json!({"name": item.name, "kind": kind});
+    for (name, value) in fields {
+        match *name {
+            "brand" => said["brand"] = json!(**value),
+            "number" => {
+                let digits: String = value.chars().filter(char::is_ascii_digit).collect();
+                // A card number has at least 12 digits. In a shorter one, four could be most of it.
+                if digits.len() >= 12 {
+                    said["last4"] = json!(digits[digits.len() - 4..]);
+                }
+            }
+            _ => {}
+        }
+    }
+    Some(said)
 }
 
-/// What tells two logins called the same apart: `GitHub (octo-person)`.
-fn label(item: &Item, login: &Login) -> String {
-    match &login.username {
-        Some(username) => format!("{} ({username})", item.name),
-        None => item.name.clone(),
+/// What tells two items called the same apart: a login's username, a card's brand and last 4
+/// digits, or else the kind.
+fn about(said: &Value) -> String {
+    let part = |name: &str| said[name].as_str();
+    if said["kind"] == "login" {
+        return part("username").unwrap_or_default().into();
+    }
+    let card: Vec<_> = ["brand", "last4"].into_iter().filter_map(part).collect();
+    match card.is_empty() {
+        true => part("kind").unwrap_or_default().into(),
+        false => card.join(" "),
+    }
+}
+
+/// `GitHub (octo-person)`, `Groceries (Visa 1111)`, `Home (identity)`.
+fn label(item: &Item, said: &Value) -> String {
+    match about(said).as_str() {
+        "" => item.name.clone(),
+        about => format!("{} ({about})", item.name),
     }
 }
 
 fn nothing_shared(account: &str) -> String {
     format!(
-        "Nothing is shared with {account} yet. A person shares a login by moving it from their Bitwarden into a collection of an organization {account} belongs to."
+        "Nothing is shared with {account} yet. A person shares a login, card or identity by moving it from their Bitwarden into a collection of an organization {account} belongs to."
     )
 }
 
@@ -159,9 +196,11 @@ fn pretty(said: &Value) -> String {
 
 fn find(items: &Items, asked: &str, account: &str) -> Result<String, VaultError> {
     let wanted = asked.to_lowercase();
-    let mut found: Vec<_> = logins(items)
-        .filter(|(item, login)| {
-            let names = [item.name.trim().to_owned(), label(item, login)];
+    let shared = shared(items);
+    let mut found: Vec<_> = shared
+        .iter()
+        .filter(|(item, said)| {
+            let names = [item.name.trim().to_owned(), label(item, said)];
             names.iter().any(|name| name.to_lowercase() == wanted)
         })
         .collect();
@@ -170,44 +209,51 @@ fn find(items: &Items, asked: &str, account: &str) -> Result<String, VaultError>
     {
         let under = format!(".{host}");
         let here = |h: &String| *h == host || h.ends_with(&under);
-        found = logins(items)
-            .filter(|(_, login)| hosts(login).iter().any(here))
-            .collect();
+        let at = |item: &Item| {
+            item.login
+                .as_ref()
+                .is_some_and(|l| hosts(l).iter().any(here))
+        };
+        found = shared.iter().filter(|(item, _)| at(item)).collect();
     }
-    if let [(item, login)] = found[..] {
-        let mut said = summary(item, login);
-        for (name, secret) in [("password", &login.password), ("notes", &item.notes)] {
-            if let Some(secret) = secret {
-                said[name] = json!(**secret);
-            }
+    if let [(item, said)] = found[..] {
+        let mut said = said.clone();
+        let password = item.login.as_ref().and_then(|l| l.password.as_ref());
+        let fields = item.details.iter().flat_map(|(_, fields)| fields);
+        let secrets = [("password", password), ("notes", item.notes.as_ref())];
+        let secrets = secrets.into_iter().filter_map(|(n, s)| Some((n, s?)));
+        for (name, secret) in fields.map(|(n, s)| (*n, s)).chain(secrets) {
+            said[name] = json!(**secret);
         }
         return Ok(pretty(&said));
     }
     if !found.is_empty() {
-        let names = found.iter().map(|(i, l)| json!(label(i, l)).to_string());
+        let names = found.iter().map(|(i, s)| json!(label(i, s)).to_string());
         return Err(VaultError::failed(format!(
-            "{} shared logins match \"{asked}\": {}. Ask again with one exact name.",
+            "{} shared items match \"{asked}\": {}. Ask again with one exact name; if two are the same, ask the person to rename one, since only they can sign in to their Bitwarden.",
             found.len(),
             names.collect::<Vec<_>>().join(", ")
         )));
     }
-    let shared: Vec<_> = logins(items)
-        .map(|(item, login)| {
+    let names: Vec<_> = shared
+        .iter()
+        .map(|(item, said)| {
             let name = json!(item.name);
-            match hosts(login).join(", ").as_str() {
-                "" => name.to_string(),
-                hosts => format!("{name} ({hosts})"),
+            let hosts = item.login.as_ref().map(|l| hosts(l).join(", "));
+            match hosts.filter(|h| !h.is_empty()).unwrap_or(about(said)) {
+                about if about.is_empty() => name.to_string(),
+                about => format!("{name} ({about})"),
             }
         })
         .collect();
-    let hint = match shared.is_empty() {
+    let hint = match names.is_empty() {
         true => nothing_shared(account),
         false => format!(
-            "Shared with {account}: {}. If the one you need isn't there, ask the person to share that password.",
-            shared.join(", ")
+            "Shared with {account}: {}. If the one you need isn't there, ask the person to share it: only they can sign in to their Bitwarden.",
+            names.join(", ")
         ),
     };
     Err(VaultError::failed(format!(
-        "No shared login matches \"{asked}\". {hint}"
+        "No shared item matches \"{asked}\". {hint}"
     )))
 }

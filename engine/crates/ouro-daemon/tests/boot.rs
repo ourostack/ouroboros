@@ -129,6 +129,69 @@ fn this_machine_takes_the_vaults_copy_and_leaves_the_vault_alone() {
         assert!(manager.store_from_provider_vault("github-copilot").is_err());
         assert!(kept().contains("gho_synthetic_new"));
     }
+
+    // The vault's record has no place for an integration id, so this machine's stays.
+    #[cfg(not(windows))]
+    {
+        manager
+            .store(
+                "github-copilot",
+                r#"{"token":"gho_synthetic_new","integration_id":"mine"}"#,
+            )
+            .unwrap();
+        *held.lock().unwrap() = Ok(Some("gho_synthetic_newest"));
+        manager.store_from_provider_vault("github-copilot").unwrap();
+        assert!(kept().contains("gho_synthetic_newest"));
+        assert!(kept().contains(r#""integration_id":"mine""#));
+    }
+}
+
+/// A keychain that can't be written, as on a Linux host with no Secret Service.
+struct ReadOnlyKeychain(Result<Option<&'static str>, &'static str>);
+
+impl ouro_daemon::KeychainBackend for ReadOnlyKeychain {
+    fn get(&self, _: &str, _: &str) -> Result<Option<String>, String> {
+        self.0.map(|held| held.map(Into::into)).map_err(Into::into)
+    }
+    fn set(&self, _: &str, _: &str, _: &str) -> Result<(), String> {
+        Err("no keychain here".into())
+    }
+    fn delete(&self, _: &str, _: &str) -> Result<(), String> {
+        Ok(())
+    }
+    fn backend_name(&self) -> &'static str {
+        "test"
+    }
+}
+
+#[test]
+fn the_vaults_copy_is_used_where_the_keychain_cannot_be_written() {
+    let manager = |keychain| {
+        CredentialManager::new("no-keychain", Arc::new(SecretRedactor::new()))
+            .with_keychain(Arc::new(ReadOnlyKeychain(keychain)))
+            .with_provider_vault(Arc::new(|| {
+                Ok(Some(
+                    r#"{"token":"gho_synthetic_vault"}"#.to_string().into(),
+                ))
+            }))
+    };
+    assert!(matches!(
+        manager(Ok(None)).store_from_provider_vault("github-copilot"),
+        Ok(CredentialSource::Vault)
+    ));
+    // The daemon, a process of its own, finds the same one.
+    let found = manager(Ok(None)).resolve("github-copilot", &CredentialLookup::default());
+    assert!(found.unwrap().secret.contains("gho_synthetic_vault"));
+    // An older one would win over the vault, now or once a locked keychain opens, so this must not
+    // answer that the new one is used.
+    #[cfg(not(windows))]
+    for older in [Ok(Some("gho_synthetic_old")), Err("the keychain is locked")] {
+        assert!(
+            manager(older)
+                .store_from_provider_vault("github-copilot")
+                .is_err()
+        );
+    }
 }
 
 /// A keychain whose credential is replaced, and the daemon told, while its first read is running.

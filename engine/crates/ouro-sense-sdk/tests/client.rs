@@ -21,6 +21,7 @@ impl SenseHandler for Recorder {
         Ok(DeliveryReceipt {
             external_message_id: "m1".into(),
             delivered_at: 1,
+            other_message_ids: vec![],
         })
     }
     fn pause(&self, paused: bool) {

@@ -112,10 +112,10 @@ export function keychainRefused(name: string): CliErrorCard {
   }
 }
 
-/** What can go wrong reading a shared login, for the cards of both doors to it. */
+/** What can go wrong reading a shared login, card or identity, for the cards of both doors to it. */
 export const SHARED_LOGIN_ERRORS = [
   { code: "shared-logins-not-set-up", means: "The agent's vault lacks the items that name its own Bitwarden account; the text names which.", fix: "Save the items the text names with credential_store if you hold their values and have that tool; otherwise ask the person to add them to your vault." },
-  { code: "shared-login-not-found", means: "No shared login has that name or host; the text lists what is shared.", fix: "Retry with a name or host from the list, or ask the person to share the login you need." },
-  { code: "shared-login-ambiguous", means: "Several shared logins match that host; the text names them.", fix: "Ask again with one exact name from the text." },
+  { code: "shared-login-not-found", means: "No shared login, card or identity has that name, and no login that host; the text lists what is shared.", fix: "Retry with a name or host from the list, or ask the person to share the one you need." },
+  { code: "shared-login-ambiguous", means: "Several shared items match that name or host; the text names them.", fix: "Ask again with one exact name from the text; if two are the same, ask the person to rename one." },
   { code: "shared-logins-read-failed", means: "Bitwarden refused the agent's account or didn't answer; the text gives its answer, such as a rejected API key or master password.", fix: "Retry once if it was a network error; if a saved secret was rejected, ask the person for the current value of the ops/bitwarden item it names." },
 ]

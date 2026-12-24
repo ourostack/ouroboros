@@ -1,7 +1,7 @@
 //! The daemon's built-in toolset: durable memory (`desk_record_write`, `friend_note_write`,
 //! `desk_search`, `arc_query`), runtime introspection (`sense_status`), structured
 //! friction reporting and closing (`report_friction`, `resolve_friction`), proactive sense messaging (`send_message`), phone calls (`voice_call`), where people are (`whereabouts`), who may reach you by mail (`mail_sender`),
-//! logins people share with the agent (`shared_login`), progressive-disclosure
+//! logins, cards and identities people share with the agent (`shared_login`), progressive-disclosure
 //! skills (`list_skills`, `load_skill`), sandboxed workspace shell + persistent `ouro-arc`
 //! background jobs (`ouro_hands::ShellTools`), confined filesystem tools (`ouro_hands::FsTools`),
 //! SSRF-hardened web reading (`ouro_hands::WebTools`), configured `agent.json` MCP client tools
@@ -1877,7 +1877,7 @@ impl ToolExecutor for DaemonTools {
             .with_effect(Effect::Write, false),
             ToolDescriptor::new(
                 "whereabouts",
-                "Where someone is now, when they share their location with you in Find My. No need to ask them for a pin; takes up to 30 seconds: it opens and quits Find My. Returns `place` as Find My words it, `status` (`Live`, or how old it is), `source` and `read_at`. When Find My can't say, it returns the last location they sent in a message, with its age and why the live one failed. The place is read off the screen, so an accented letter can be wrong, more so when `spelling` is `rough`. `matched_by: name only` means Find My showed a name, not their number, so it could be a namesake. Family trust.",
+                "Where someone is now, when they share their location with you in Find My. No need to ask them for a pin; takes up to 30 seconds: it opens and quits Find My. Returns `place` as Find My words it, `status` (`Live`, or how old it is), `source` and `read_at`. When Find My can't say, it returns the last location they sent in a message, with its age and why the live one failed. `matched_by: name only` means Find My showed a name, not their number, so it could be a namesake. Family trust.",
                 json!({
                     "type": "object",
                     "properties": {

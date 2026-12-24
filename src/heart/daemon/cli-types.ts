@@ -83,7 +83,7 @@ export type OuroCliCommand =
   | { kind: "shepherd.chat"; agent: string; session?: string; web?: boolean }
   | import("../shepherd/operations").ShepherdOperation
   | { kind: "message.send"; from: string; to: string; content: string; sessionId?: string; taskRef?: string }
-  | { kind: "external.event.submit"; agent: string; source: string; eventType: string; eventId: string; summary?: string; evidence?: string[]; payloadPath?: string; priority?: string; sessionId?: string; taskRef?: string; wake?: boolean; observationRevision?: string; transition?: import("../external-events/router").ExternalEventTransition }
+  | { kind: "external.event.submit"; agent?: string; source: string; eventType: string; eventId: string; summary?: string; evidence?: string[]; payloadPath?: string; priority?: string; sessionId?: string; taskRef?: string; wake?: boolean; observationRevision?: string; transition?: import("../external-events/router").ExternalEventTransition }
   | { kind: "external.event.repair"; manifestPath: string }
   | { kind: "task.poke"; agent: string; taskId: string }
   | { kind: "whoami"; agent?: string }
@@ -229,7 +229,11 @@ export interface OuroCliDeps {
   /** Opens an ouro-v2 agent's chat and resolves with its exit code, or null when ouro-v2 isn't installed; the real one is startV2Chat in v2-daemon.ts. */
   startV2Chat?: (agentName: string, bundleRoot: string) => Promise<number | null>
   /** Runs a command ouro-v2 does and resolves with its exit code, or null when ouro-v2 isn't installed; the real one is runV2Command in v2-daemon.ts. */
-  runV2Command?: (name: string, args: string[]) => Promise<number | null>
+  runV2Command?: (name: string, args: string[], options?: { input?: string }) => Promise<number | null>
+  /** Signs in to a model provider and resolves with the credential, stored nowhere; the real one is collectRuntimeAuthCredentials in auth-flow.ts. */
+  collectAuthCredentials?: (input: import("../auth/auth-flow").RuntimeAuthInput) => Promise<import("../hatch/hatch-flow").HatchCredentialsInput>
+  /** Saves a provider's credential in the agent's vault; the real one is storeProviderCredentials in auth-flow.ts. */
+  storeAuthCredentials?: (agent: string, provider: import("../identity").AgentProvider, credentials: import("../hatch/hatch-flow").HatchCredentialsInput) => Promise<unknown>
   /** Runs an ouro-v2 command and resolves with what it printed, or null when ouro-v2 isn't installed; the real one is captureV2Command in v2-daemon.ts. */
   captureV2Command?: (args: string[], patience?: import("./v2-daemon").V2Patience) => Promise<import("./v2-daemon").V2Answer | null>
   /** Opens a URL in the person's browser; `ouro desk` admin sign-in uses it. */

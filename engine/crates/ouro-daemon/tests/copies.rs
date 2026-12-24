@@ -131,6 +131,7 @@ impl SenseHandler for Phone {
         Ok(DeliveryReceipt {
             external_message_id: "sent".into(),
             delivered_at: 1,
+            other_message_ids: vec![],
         })
     }
     fn answered(&self, _: &str, after_ms: u64) -> Result<bool, RpcError> {

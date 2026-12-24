@@ -1,4 +1,4 @@
-//! `shared_login`: the logins the agent's people share with it in Bitwarden, read with the
+//! `shared_login`: the logins, cards and identities the agent's people share with it in Bitwarden, read with the
 //! account in the agent's own vault.
 
 use ouro_core::{CancelToken, Effect, ToolContext, ToolDescriptor, Trust};
@@ -8,11 +8,11 @@ use std::path::Path;
 pub(super) fn descriptor() -> ToolDescriptor {
     ToolDescriptor::new(
         "shared_login",
-        "Read the logins your people share with you in Bitwarden. Leave `login` out to list them, without passwords, with the organization they are in and its members. Give `login` to get that one with its password, to sign in yourself; never repeat the password in a message, note or file. When a command needs it, keep it out of this conversation: pipe `~/.ouro-cli/bin/ouro vault shared-login --agent <you> --item <name> | jq -r .password` into the command (a token this tool hides as `[REDACTED]` gets through that way too). Read-only. Family trust.",
+        "Read the logins, payment cards and identities (such as an address) your people share with you in Bitwarden. Leave `login` out to list them, without secrets, with who shares them. Give `login` to get one with its password or fields. Pay only for what the card's person asked you to buy. Never repeat a secret in a message, note or file. When a command needs one, keep it out of this chat: pipe `~/.ouro-cli/bin/ouro vault shared-login --agent <you> --item <name> | jq -r .password` (or `.number`, `.code`, `.address1`) into it; a token shown as `[REDACTED]` gets through too. Read-only. Family trust.",
         json!({
             "type": "object",
             "properties": {
-                "login": {"type": "string", "description": "A login's name, or its site's host or URL (`github.com`)."}
+                "login": {"type": "string", "description": "The name of a login, card or identity, or a login's site as a host or URL (`github.com`)."}
             }
         }),
     )

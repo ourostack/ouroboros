@@ -187,6 +187,7 @@ impl SenseHandler for OrderedIdempotentTarget {
         Ok(DeliveryReceipt {
             external_message_id: format!("ext-{call}"),
             delivered_at: 1,
+            other_message_ids: vec![],
         })
     }
 }

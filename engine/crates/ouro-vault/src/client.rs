@@ -29,10 +29,21 @@ pub struct ApiKey {
     pub secret: Secret,
 }
 
+/// The kinds of item read besides logins, and the fields Bitwarden keeps in each.
+const KINDS: [(&str, &str); 2] = [
+    ("card", "cardholderName brand number expMonth expYear code"),
+    (
+        "identity",
+        "title firstName middleName lastName address1 address2 address3 city state postalCode country company email phone ssn username passportNumber licenseNumber",
+    ),
+];
+
 /// One readable item. Items that aren't logins have no `login`.
 pub struct Item {
     pub name: String,
     pub login: Option<Login>,
+    /// A card's or identity's kind, and the fields it has.
+    pub details: Option<(&'static str, Vec<(&'static str, Secret)>)>,
     pub notes: Option<Secret>,
     raw: Value,
 }
@@ -597,7 +608,7 @@ fn read_items(sync: &Value, user_key: &Key, shared: bool) -> Result<Items, Vault
         let Some(key) = key.filter(|_| field(cipher, "deletedDate").is_null()) else {
             continue;
         };
-        match read_item(cipher, key) {
+        match read_item(cipher, key, shared) {
             Ok(item) => items.all.push(item),
             Err(e) if e.kind == VaultErrorKind::Unsupported => return Err(e),
             Err(_) => items.unreadable += 1,
@@ -635,7 +646,8 @@ fn item_key(cipher: &Value, above: &Key) -> Result<Key, VaultError> {
     }
 }
 
-fn read_item(cipher: &Value, above: &Key) -> Result<Item, VaultError> {
+/// Cards and identities are opened only when `shared`: an agent's own vault has no use for them.
+fn read_item(cipher: &Value, above: &Key, shared: bool) -> Result<Item, VaultError> {
     let key = item_key(cipher, above)?;
     let login = field(cipher, "login");
     let login = if login.is_object() {
@@ -651,9 +663,21 @@ fn read_item(cipher: &Value, above: &Key) -> Result<Item, VaultError> {
     } else {
         None
     };
+    let mut details = None;
+    for (kind, names) in KINDS {
+        let held = field(cipher, kind);
+        if shared && held.is_object() {
+            let mut fields = Vec::new();
+            for name in names.split(' ') {
+                fields.extend(opened(held, name, &key)?.map(|value| (name, value)));
+            }
+            details = Some((kind, fields));
+        }
+    }
     Ok(Item {
         name: opened(cipher, "name", &key)?.map_or(String::new(), |name| name.to_string()),
         login,
+        details,
         notes: opened(cipher, "notes", &key)?,
         raw: cipher.clone(),
     })

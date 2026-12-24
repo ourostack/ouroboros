@@ -1,10 +1,10 @@
 #!/bin/sh
 # Installs the Find My reader for the account whose Apple ID friends share with.
-# That account must be logged in, off the display.
+# That account must be logged in, and off the display unless the agent runs in it.
 #   install.sh <account>, run as the account the agent runs in: the reader answers no other.
-# macOS ties the reader's Screen Recording and Accessibility grants to its signature, so it is
+# macOS ties the reader's Accessibility grant to its signature, so it is
 # signed with one self-signed identity, made on the first install and kept root-only in
-# /var/root/ouro: a rebuild keeps the grants. Lose that identity and both must be granted again.
+# /var/root/ouro: a rebuild keeps the grant. Lose that identity and it must be granted again.
 set -eu
 account=${1:?usage: install.sh <account>}
 here=$(cd "$(dirname "$0")" && pwd)
@@ -16,7 +16,7 @@ socket=/Users/Shared/$label.sock # READER_SOCKET in src/find_my.rs
 # In the account's own folder: /Library/LaunchAgents would load it in every session.
 plist=$(dscl . -read "/Users/$account" NFSHomeDirectory | cut -d" " -f2)/Library/LaunchAgents/$label.plist
 
-sudo -n mkdir -p "$dir"
+sudo -n install -d -m 755 /usr/local/libexec "$dir"
 if ! cmp -s "$here/ouro-find-my.swift" "$dir/ouro-find-my.swift"; then
   build=$(mktemp -d)
   swiftc -O "$here/ouro-find-my.swift" -o "$build/ouro-find-my"
@@ -48,7 +48,7 @@ SIGN
   sudo -n install -o root -g wheel -m 755 "$build/ouro-find-my" "$bin"
   sudo -n install -o root -g wheel -m 644 "$here/ouro-find-my.swift" "$dir/ouro-find-my.swift"
   rm -r "$build"
-  echo "built the reader; on a first install, turn on Screen Recording and Accessibility for ouro-find-my in $account's System Settings"
+  echo "built the reader; on a first install, add ouro-find-my for Find My, Always, in $account's System Settings > Privacy & Security > System & App Protection Override (Accessibility before macOS 27)"
 fi
 
 sudo -n -u "$account" mkdir -p "$(dirname "$plist")"

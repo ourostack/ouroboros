@@ -473,6 +473,9 @@ pub struct OutboundParams {
 pub struct DeliveryReceipt {
     pub external_message_id: String,
     pub delivered_at: u64,
+    /// The ids of its other files and parts, when it went out as several messages.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub other_message_ids: Vec<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

@@ -168,6 +168,7 @@ impl SenseHandler for CrashableTarget {
         Ok(DeliveryReceipt {
             external_message_id: format!("ext-{n}"),
             delivered_at: 2,
+            other_message_ids: vec![],
         })
     }
 }
