@@ -1810,6 +1810,73 @@ impl sense_imessage::InboundSink for Forwarded {
 }
 
 #[test]
+fn the_agents_own_group_text_is_not_a_message_to_it_even_when_marked_as_someone_elses() {
+    use sense_imessage::{BlueBubblesApi, BlueBubblesConfig};
+    use sense_imessage::{Webhook, WebhookConfig};
+
+    let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+    let addr = server.server_addr().to_ip().unwrap();
+    std::thread::spawn(move || {
+        for req in server.incoming_requests() {
+            let data = if req.url().starts_with("/api/v1/icloud/account?") {
+                json!({
+                    "apple_id": "Ada@Example.com", "active_alias": "+15550100000",
+                    "vetted_aliases": [{"Alias": "ada@work.example", "Status": 3}],
+                })
+            } else {
+                json!({"participants": []})
+            };
+            let body = json!({"status": 200, "data": data}).to_string();
+            let _ = req.respond(tiny_http::Response::from_string(body));
+        }
+    });
+    let api = BlueBubblesApi::new(BlueBubblesConfig {
+        base_url: format!("http://{addr}"),
+        password: "bb-pass".into(),
+        allow_loopback_http: true,
+        timeout: Duration::from_secs(5),
+    });
+    let sink = Arc::new(Forwarded::default());
+    let staging = tempfile::tempdir().unwrap();
+    let webhook = Webhook::new(
+        WebhookConfig {
+            secret: "s".into(),
+            staging_dir: staging.path().to_path_buf(),
+            max_attachment_bytes: 1024,
+        },
+        Arc::new(api.unwrap()),
+        Arc::clone(&sink) as Arc<dyn sense_imessage::InboundSink>,
+        Arc::new(ouro_sense_sdk::MemorySink::default()),
+    );
+    let group = "iMessage;+;trip";
+    let own = ["ada@example.com", "+1 (555) 010-0000", "ada@work.example"];
+    let posts = own.map(|from| (from, group)).into_iter().chain([
+        ("+15550100289", group),
+        ("+15550100000", "iMessage;-;+15550100000"),
+    ]);
+    for (n, (from, chat)) in posts.enumerate() {
+        let body = json!({"type": "new-message", "data": {
+            "guid": format!("m{n}"), "text": from, "handle": {"address": from},
+            "chats": [{"guid": chat}],
+        }});
+        let reply = webhook.handle(Some("s"), body.to_string().as_bytes());
+        assert_eq!(reply.status, 200, "{from}: {}", reply.body);
+    }
+    let heard: Vec<String> = sink
+        .0
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|m| m.idempotency_key.clone())
+        .collect();
+    assert_eq!(heard.len(), 2, "{heard:?}");
+    assert!(
+        heard[0].contains("m3") && heard[1].contains("m4"),
+        "{heard:?}"
+    );
+}
+
+#[test]
 fn a_group_webhook_without_members_is_filled_in_from_bluebubbles_once_and_fails_open() {
     use sense_imessage::{BlueBubblesApi, BlueBubblesConfig};
     use sense_imessage::{Webhook, WebhookConfig};
@@ -1822,7 +1889,9 @@ fn a_group_webhook_without_members_is_filled_in_from_bluebubbles_once_and_fails_
     std::thread::spawn(move || {
         for req in server.incoming_requests() {
             let url = req.url().to_string();
-            seen.lock().unwrap().push(url.clone());
+            if url.starts_with("/api/v1/chat/") {
+                seen.lock().unwrap().push(url.clone());
+            }
             let (status, body) = if url.starts_with("/api/v1/chat/any%3B%2B%3Btrip?") {
                 let data = json!({"displayName": "Trip", "participants": [
                     {"address": "+1 (555) 010-0289"}, {"address": "+15550102204"}, {}

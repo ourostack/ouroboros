@@ -25,7 +25,7 @@ impl InboundSink for SenseClient {
     }
 }
 
-/// How long a chat's looked-up members are reused, and how many chats are remembered.
+/// How long a chat's looked-up members (and the own addresses) are reused, and how many chats are remembered.
 const CHAT_INFO_TTL_MS: u64 = 5 * 60 * 1000;
 const CHAT_INFO_CAP: usize = 256;
 
@@ -105,6 +105,8 @@ pub struct Webhook {
     pub(crate) telemetry: Arc<dyn TelemetrySink>,
     seen: Mutex<DedupeRing>,
     chats: Mutex<HashMap<String, (u64, ChatInfo)>>,
+    /// The account's own addresses, and when they were last asked for.
+    own_handles: Mutex<(u64, Vec<String>)>,
 }
 
 impl Webhook {
@@ -121,6 +123,7 @@ impl Webhook {
             telemetry,
             seen: Mutex::new(DedupeRing::new(4096)),
             chats: Mutex::default(),
+            own_handles: Mutex::default(),
         }
     }
 
@@ -185,6 +188,9 @@ impl Webhook {
         };
         if lock(&self.seen).contains(&params.idempotency_key) {
             return Err(Reply::text(200, "duplicate"));
+        }
+        if self.is_own_group_echo(&params) {
+            return Err(Reply::text(200, "ignored"));
         }
         self.hydrate_group(&mut params);
         Ok(Message {
@@ -348,6 +354,31 @@ impl Webhook {
                 .attr("error", e.message),
             );
         }
+    }
+
+    /// Whether a group message is the agent's own, posted back with `isFromMe` missing or false,
+    /// as BlueBubbles sometimes does. Only in groups: someone may text the account from the same
+    /// address, and that is a message to answer. Fails open.
+    fn is_own_group_echo(&self, params: &InboundParams) -> bool {
+        if params.transport_meta["is_group"] != true {
+            return false;
+        }
+        let now = now_ms();
+        let mut own = lock(&self.own_handles);
+        if now.saturating_sub(own.0) >= CHAT_INFO_TTL_MS {
+            own.0 = now;
+            if let Ok(handles) = self.api.own_handles() {
+                own.1 = handles;
+            }
+        }
+        let echo = own.1.contains(&params.sender_external_id);
+        if echo {
+            self.telemetry.emit(
+                TelemetryEvent::new("sense_imessage", "own_group_echo", Level::Warn, now)
+                    .attr("message_id", params.transport_meta["message_id"].clone()),
+            );
+        }
+        echo
     }
 
     /// Fills in a group's members (and name) from BlueBubbles when the webhook left them out.

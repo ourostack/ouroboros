@@ -1,0 +1,1 @@
+An agent in an iMessage group no longer answers its own message when BlueBubbles posts that message back marked as someone else's. BlueBubbles needs its Private API on for this, because only then can it name the account's own addresses.
