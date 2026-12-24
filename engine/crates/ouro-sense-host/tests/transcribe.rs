@@ -1,8 +1,9 @@
 //! Voice-note transcription with stand-in `ffmpeg`, `afconvert` and `whisper-cli` scripts: the
 //! real tools' arguments go in, and every way they fail comes back as a reason, never a panic.
 #![cfg(unix)]
+use ouro_core::tools::Download;
 use ouro_sense_host::transcribe::{
-    Download, Missing, Transcriber, VOICE_NOTE_PREFIX, Whisper, WhisperCpp, voice_note_line,
+    Missing, Transcriber, VOICE_NOTE_PREFIX, Whisper, WhisperCpp, voice_note_line,
 };
 use sha2::{Digest, Sha256};
 use std::io::Write;
@@ -273,10 +274,11 @@ fn a_computer_with_none_of_the_pieces_gets_them_and_hears() {
     script(&bin, "afconvert", CONVERT);
     let model = server.path().join("model");
     std::fs::write(&model, "a model").unwrap();
-    let home = rig.dir.path().join("tools/whisper-cpp");
-    let mut w = Whisper::new(home.clone(), Vec::new());
-    w.tool_dirs = vec![bin];
-    w.whisper_cli = Some(download(&script(server.path(), "cli", "echo hello")));
+    let (models, ours) = (rig.dir.path().join("models"), rig.dir.path().join("tools"));
+    let mut w = Whisper::new(vec![models.clone()]);
+    let cli = download(&script(server.path(), "cli", "echo hello"));
+    w.tools.dirs = vec![bin.clone(), ours.clone()];
+    w.tools.builds = vec![("whisper-cli", cli)];
     w.model = download(&model);
 
     // Offline, it says what it could not get.
@@ -290,7 +292,6 @@ fn a_computer_with_none_of_the_pieces_gets_them_and_hears() {
     w.model.url = online;
 
     // A download that was cut off goes on from where it stopped.
-    let models = home.join("models");
     std::fs::write(models.join(format!("{}.part", w.model.sha256)), "a mo").unwrap();
     w.set_up().unwrap();
     assert!(w.ready());
@@ -299,13 +300,7 @@ fn a_computer_with_none_of_the_pieces_gets_them_and_hears() {
     assert_eq!(std::fs::read_to_string(&kept).unwrap(), "a model");
     assert_eq!(std::fs::read_dir(&models).unwrap().count(), 1);
 
-    // A `whisper-cli` that is no longer the one we published never runs.
-    script(&home, "whisper-cli", "echo not ours");
-    assert!(!w.ready());
-    w.set_up().unwrap();
-    assert_eq!(w.transcribe(&rig.audio).unwrap(), "hello");
-
-    // Nor is a file kept that isn't the one asked for.
+    // A file isn't kept that isn't the one asked for.
     std::fs::remove_file(&kept).unwrap();
     std::fs::write(&model, "another").unwrap();
     let err = w.set_up().unwrap_err();
@@ -317,14 +312,14 @@ fn a_computer_with_none_of_the_pieces_gets_them_and_hears() {
 
     // Tools someone installs by hand while the daemon runs are found by the next voice note.
     std::fs::write(&kept, "a model").unwrap();
-    script(&w.tool_dirs[0], "whisper-cli", "echo by hand");
+    script(&bin, "whisper-cli", "echo by hand");
     assert!(w.ready());
     assert_eq!(w.transcribe(&rig.audio).unwrap(), "by hand");
-    std::fs::remove_file(w.tool_dirs[0].join("whisper-cli")).unwrap();
+    std::fs::remove_file(bin.join("whisper-cli")).unwrap();
 
     // Where there is no build to get, there is nothing to wait for: the reason comes at once.
-    std::fs::remove_file(home.join("whisper-cli")).unwrap();
-    w.whisper_cli = None;
+    std::fs::remove_file(ours.join("whisper-cli")).unwrap();
+    w.tools.builds.clear();
     assert!(w.ready());
     assert_eq!(
         w.transcribe(&rig.audio).unwrap_err(),

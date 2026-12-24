@@ -16,6 +16,7 @@ pub mod policy;
 pub mod redact;
 pub mod subagent;
 pub mod telemetry;
+pub mod tools;
 pub mod turn;
 pub mod waiting;
 
