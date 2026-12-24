@@ -207,7 +207,7 @@ describe("commands ouro-v2 does", () => {
   it.each([
     [["habit", "runs", "--agent", "slugger"]],
     [["habit", "inspect", "run-1", "--agent", "slugger"]],
-    [["habit", "summary", "run-1", "--agent", "slugger"]],
+    [["habit", "summary", "--run-id", "run-1", "--agent", "slugger"]],
     [["habit", "probe", "--agent", "slugger", "--habit", "h", "--no-send"]],
     [["poke", "slugger", "--habit", "h"]],
     [["poke", "slugger", "--task", "t"]],
