@@ -1,3 +1,3 @@
-- When an agent on v2 changes its A2A key, a trusted peer that writes to it first now gets through. The refusal tells the peer about the new key, and the peer checks it and sends the message once more. Peers that reach the agent only through a relay still have to hear from it first.
+- When an agent on v2 changes its A2A key, a trusted peer that writes to it first now gets through. The refusal tells the peer about the new key, and the peer checks it and sends the message once more. Peers that reach the agent only through a relay still need its new DID put in their peers file and friend record by hand.
 - After a peer changed its key, tasks, watches and messages aimed at its old DID reach it at the new one, and your chat with it goes on where it was instead of starting empty.
 - If the answer to a message is lost just before either agent changes its key, the agent that already took the message recognises it when it is sent again, so it isn't acted on twice.
