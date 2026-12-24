@@ -1823,6 +1823,7 @@ impl SenseHandler for GatedOutbound {
         Ok(DeliveryReceipt {
             external_message_id: "ext-retry".into(),
             delivered_at: 2,
+            other_message_ids: vec![],
         })
     }
 }

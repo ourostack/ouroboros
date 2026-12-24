@@ -2181,8 +2181,12 @@ impl McpClientTools {
     }
 
     pub fn with_timeout(mut self, timeout: Duration) -> Self {
-        self.timeout = timeout;
+        self.set_timeout(timeout);
         self
+    }
+
+    pub fn set_timeout(&mut self, timeout: Duration) {
+        self.timeout = timeout;
     }
 
     /// How long a call may go without a sign of progress ([`ClientOptions::call_timeout`]).

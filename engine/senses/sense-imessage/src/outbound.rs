@@ -139,7 +139,9 @@ struct Stream {
     session: StreamSession,
     on_screen: String,
     latest: String,
-    extra_sent: usize,
+    /// The parts sent after the first.
+    extra: Vec<String>,
+    files: Vec<String>,
     settled: bool,
     touched_ms: u64,
     /// A mid-stream edit failed: later updates stop editing (each failure can cost a full
@@ -307,9 +309,15 @@ impl IMessageHandler {
     }
 
     fn record_receipt(&self, key: &str, guid: &str) -> DeliveryReceipt {
+        self.record_receipts(key, guid, &[])
+    }
+
+    /// The receipt of a message that also went out as `all`, which may hold `guid` too.
+    fn record_receipts(&self, key: &str, guid: &str, all: &[String]) -> DeliveryReceipt {
         let r = DeliveryReceipt {
             external_message_id: guid.into(),
             delivered_at: now_ms(),
+            other_message_ids: all.iter().filter(|id| *id != guid).cloned().collect(),
         };
         lock(&self.receipts).insert(key, r.clone());
         r
@@ -326,7 +334,7 @@ impl IMessageHandler {
         chat_guid: &str,
         idempotency_key: &str,
         attachments: &[AttachmentRef],
-    ) -> Result<(Option<String>, Vec<String>), RpcError> {
+    ) -> Result<(Vec<String>, Vec<String>), RpcError> {
         for (idx, att) in attachments.iter().enumerate() {
             let Some(path) = attachment_path(att) else {
                 continue;
@@ -344,7 +352,7 @@ impl IMessageHandler {
                 ));
             }
         }
-        let mut first_guid = None;
+        let mut guids = Vec::new();
         let mut undelivered = Vec::new();
         for (idx, att) in attachments.iter().enumerate() {
             let label = attachment_label(att, idx);
@@ -377,11 +385,9 @@ impl IMessageHandler {
                     guid
                 }
             };
-            if first_guid.is_none() {
-                first_guid = Some(guid);
-            }
+            guids.push(guid);
         }
-        Ok((first_guid, undelivered))
+        Ok((guids, undelivered))
     }
 
     fn send_message(&self, p: &OutboundParams) -> Result<DeliveryReceipt, RpcError> {
@@ -390,7 +396,7 @@ impl IMessageHandler {
         if let Some(ui) = &p.composed_ui {
             text = format_composed_ui(ui);
         }
-        let (att_guid, undelivered) =
+        let (mut guids, undelivered) =
             self.send_attachments(&p.conversation_id, &p.idempotency_key, &p.attachments)?;
         if !undelivered.is_empty() {
             let note = format!(
@@ -407,11 +413,11 @@ impl IMessageHandler {
         }
         let parts = self.render(&text);
         let has_text = parts.iter().any(|b| !b.text.trim().is_empty());
-        if !has_text && att_guid.is_none() {
+        if !has_text && guids.is_empty() {
             return Err(RpcError::new(code::TERMINAL, "message has no text"));
         }
         let reply_to = p.in_reply_to.clone();
-        let mut first_guid = att_guid.unwrap_or_default();
+        let mut first_guid = guids.first().cloned().unwrap_or_default();
         if has_text {
             for (idx, part) in parts.iter().enumerate() {
                 // A long reply goes out in parts. Each one sent is remembered under the
@@ -435,12 +441,13 @@ impl IMessageHandler {
                     }
                 };
                 if idx == 0 {
-                    first_guid = guid;
+                    first_guid.clone_from(&guid);
                 }
+                guids.push(guid);
             }
         }
         self.check_none_failed(p, parts.len(), started)?;
-        Ok(self.record_receipt(&p.idempotency_key, &first_guid))
+        Ok(self.record_receipts(&p.idempotency_key, &first_guid, &guids))
     }
 
     /// BlueBubbles accepts a text before Messages has sent it, and seldom posts that one failed,
@@ -552,7 +559,8 @@ impl IMessageHandler {
             session,
             on_screen: first.text,
             latest: p.text.clone(),
-            extra_sent: 0,
+            extra: vec![],
+            files: vec![],
             settled: false,
             touched_ms: now,
             live_edits_failed: false,
@@ -601,9 +609,10 @@ impl IMessageHandler {
             // Never opened here, or dropped after its edits kept failing: send it whole.
             return self.send_message(p);
         };
-        let (_, undelivered) =
+        let (files, undelivered) =
             self.send_attachments(&p.conversation_id, &p.idempotency_key, &p.attachments)?;
         let mut s = lock(&stream);
+        s.files = files;
         let now = now_ms();
         s.touched_ms = now;
         if let Some(ui) = &p.composed_ui {
@@ -637,10 +646,14 @@ impl IMessageHandler {
             return Err(e);
         }
         s.settled = true;
-        let guid = s.message_guid.clone();
+        let receipt = self.stream_receipt(&p.idempotency_key, &s);
         drop(s);
         self.forget_stream(sid, &stream);
-        Ok(self.record_receipt(&p.idempotency_key, &guid))
+        Ok(receipt)
+    }
+
+    fn stream_receipt(&self, key: &str, s: &Stream) -> DeliveryReceipt {
+        self.record_receipts(key, &s.message_guid, &[&s.files[..], &s.extra[..]].concat())
     }
 
     /// Counts a failed attempt at a stream's final text and schedules the next one. Returns
@@ -676,13 +689,13 @@ impl IMessageHandler {
             self.api.edit_message(&s.message_guid, first)?;
             s.on_screen = first.clone();
         }
-        while s.extra_sent + 1 < parts.len() {
-            let idx = s.extra_sent + 1;
+        while s.extra.len() + 1 < parts.len() {
+            let idx = s.extra.len() + 1;
             let temp = format!("ouro:overflow:{}:{idx}", s.message_guid);
-            let _ = self
-                .api
-                .send_text(&s.chat_guid, &parts[idx], s.reply_to.as_deref(), &temp)?;
-            s.extra_sent += 1;
+            let guid =
+                self.api
+                    .send_text(&s.chat_guid, &parts[idx], s.reply_to.as_deref(), &temp)?;
+            s.extra.push(guid);
         }
         Ok(())
     }
@@ -707,7 +720,7 @@ impl IMessageHandler {
                     Ok(()) => {
                         s.settled = true;
                         if let Some(key) = s.final_key.clone() {
-                            self.record_receipt(&key, &s.message_guid);
+                            self.stream_receipt(&key, &s);
                         }
                     }
                     Err(e) => exhausted = self.flush_failed(&mut s, now, &e),
@@ -898,7 +911,9 @@ impl SenseHandler for IMessageHandler {
                 let found = match handles[..] {
                     [] => Err("missing handles".to_string()),
                     _ => {
-                        find_my::locate(&self.api, find_my::READER_SOCKET.as_ref(), &handles, name)
+                        let app = find_my::this_macs();
+                        let app = app.as_ref().map(AsRef::as_ref).map_err(Clone::clone);
+                        find_my::locate(&self.api, app, &handles, name)
                     }
                 };
                 match found {

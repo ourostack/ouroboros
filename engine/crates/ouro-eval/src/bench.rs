@@ -322,6 +322,7 @@ impl SenseHandler for QuietHandler {
         Ok(DeliveryReceipt {
             external_message_id: "bench-1".into(),
             delivered_at: 1,
+            other_message_ids: vec![],
         })
     }
 }

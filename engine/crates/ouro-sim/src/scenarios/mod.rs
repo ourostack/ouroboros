@@ -182,6 +182,7 @@ impl SenseHandler for SignalRecorder {
         Ok(DeliveryReceipt {
             external_message_id: id,
             delivered_at: 1,
+            other_message_ids: vec![],
         })
     }
 

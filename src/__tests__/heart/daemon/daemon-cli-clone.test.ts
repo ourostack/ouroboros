@@ -110,7 +110,7 @@ describe("ouro clone execution", () => {
     })
     mockReadFileSync.mockImplementation((p: unknown) => {
       const s = String(p)
-      if (s.includes("agent.json")) return JSON.stringify({ name: "agent", sync: { enabled: true, remote: "origin" } })
+      if (s.includes("agent.json")) return JSON.stringify({ name: "agent", sync: { enabled: mockWriteFileSync.mock.calls.some((c) => String(c[0]).includes("agent.json")), remote: "origin", branch: "trunk" } })
       if (s.includes("package.json")) return JSON.stringify({ version: "0.1.0" })
       return ""
     })
@@ -130,8 +130,7 @@ describe("ouro clone execution", () => {
     )
     expect(agentJsonWrites.length).toBe(1)
     const written = JSON.parse(agentJsonWrites[0][1] as string)
-    expect(written.sync.enabled).toBe(true)
-    expect(written.sync.remote).toBe("origin")
+    expect(written.sync).toEqual({ enabled: true, remote: "origin", branch: "trunk" })
 
     // Verify success message was output (non-interactive: shows next steps)
     const output = (deps.writeStdout as ReturnType<typeof vi.fn>).mock.calls
@@ -150,6 +149,8 @@ describe("ouro clone execution", () => {
     const deps = createDefaultOuroCliDeps()
     deps.writeStdout = vi.fn()
     deps.bundlesRoot = "/mock/bundles"
+
+    deps.canAskPerson = () => true
 
     // Track which CLI sub-commands get chained
     const chainedCommands: string[][] = []

@@ -261,6 +261,7 @@ impl SenseHandler for Outbox {
         Ok(DeliveryReceipt {
             external_message_id,
             delivered_at: 1_000,
+            other_message_ids: vec![],
         })
     }
 }

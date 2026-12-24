@@ -1,11 +1,15 @@
 use ouro_sense_sdk::testing::MockHost;
 use ouro_sense_sdk::{
-    ActionAuthorize, ActionName, ActionRequest, ComposedUi, ContentBlock, Decision, Frame, Limits,
-    NullSink, OffsetFile, OutboundKind, OutboundParams, UiAction, UiStyle, method,
+    ActionAuthorize, ActionName, ActionRequest, ComposedUi, ContentBlock, Decision, Frame,
+    HostMeta, Limits, NullSink, OffsetFile, OutboundKind, OutboundParams, SenseHandler, UiAction,
+    UiStyle, method,
 };
 use sense_telegram::update::{ParsedUpdate, encode_approval_callback, parse_update};
 use sense_telegram::webhook::Offset;
-use sense_telegram::{TelegramConfig, TelegramSense};
+use sense_telegram::{
+    OutboundConfig, ShutdownSignal, TelegramApi, TelegramApiConfig, TelegramConfig,
+    TelegramHandler, TelegramSense,
+};
 use serde_json::{Value, json};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -21,6 +25,7 @@ fn start_mock_tg() -> std::io::Result<(std::net::SocketAddr, CallLog)> {
     let calls: CallLog = Arc::new(Mutex::new(Vec::new()));
     let calls_c = Arc::clone(&calls);
     std::thread::spawn(move || {
+        let mut ids = 777..;
         for mut req in server.incoming_requests() {
             let url = req.url().to_string();
             let mut body = String::new();
@@ -31,7 +36,7 @@ fn start_mock_tg() -> std::io::Result<(std::net::SocketAddr, CallLog)> {
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .push((url.clone(), parsed));
             let resp = if url.ends_with("/sendMessage") {
-                json!({"ok": true, "result": {"message_id": 777}}).to_string()
+                json!({"ok": true, "result": {"message_id": ids.next()}}).to_string()
             } else {
                 json!({"ok": true, "result": true}).to_string()
             };
@@ -406,4 +411,54 @@ fn telegram_sense_webhook_auth_inline_keyboard_streaming_and_authorized_delete()
     assert_eq!(cbp["content_blocks"][0]["digest"], full_sha);
 
     sense.stop();
+}
+
+/// A person can answer any part of a long message, so its receipt names them all.
+#[test]
+fn a_long_message_names_every_part_it_went_out_as() {
+    let (addr, _calls) = start_mock_tg().unwrap();
+    let api = TelegramApi::new(TelegramApiConfig {
+        bot_token: "123:abc".into(),
+        api_root: format!("http://{addr}"),
+        allow_loopback_http: true,
+        timeout: Duration::from_secs(5),
+    });
+    let cfg = OutboundConfig {
+        max_chars: 40,
+        ..OutboundConfig::default()
+    };
+    let handler = TelegramHandler::new(
+        Arc::new(api.unwrap()),
+        cfg,
+        Arc::new(NullSink),
+        Arc::new(ShutdownSignal::default()),
+    );
+    let send = |kind, key: &str, text: &str| {
+        let sent = handler.outbound(OutboundParams {
+            meta: HostMeta {
+                nonce: "n".into(),
+                seq: 1,
+            },
+            idempotency_key: key.into(),
+            transport: "telegram".into(),
+            conversation_id: "8888".into(),
+            thread_id: None,
+            in_reply_to: None,
+            kind,
+            stream_id: (kind != OutboundKind::Message).then(|| "s1".into()),
+            text: text.into(),
+            composed_ui: None,
+            attachments: vec![],
+        });
+        let sent = sent.unwrap();
+        (sent.external_message_id, sent.other_message_ids)
+    };
+    let long = "First part of the reply is here.\n\nSecond part of the reply follows.";
+    let named = |first: &str, rest: &str| (first.to_string(), vec![rest.to_string()]);
+    assert_eq!(send(OutboundKind::Message, "k1", long), named("777", "778"));
+    send(OutboundKind::StreamStart, "k2", "First");
+    assert_eq!(
+        send(OutboundKind::StreamFinal, "k3", long),
+        named("779", "780")
+    );
 }

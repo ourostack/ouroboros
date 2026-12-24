@@ -263,6 +263,7 @@ impl SenseHandler for CaptureHandler {
         Ok(DeliveryReceipt {
             external_message_id: format!("teams-msg-{}", sent.len()),
             delivered_at: 1_000,
+            other_message_ids: vec![],
         })
     }
 }

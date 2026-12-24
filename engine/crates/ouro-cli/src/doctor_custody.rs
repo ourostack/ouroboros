@@ -196,7 +196,7 @@ fn check_with_readable(
                         ),
                         RepairActor::AgentRunnable,
                         format!(
-                            "confirm the vault's copy still works with `ouro auth verify --agent {name} --provider {p}`; this clears once ouro-v2 reads it (ourostack/ouroboros#3017)"
+                            "check that this machine's copy works with `ouro auth verify --agent {name} --provider {p}`; if it doesn't, `ouro auth --agent {name} --provider {p}` puts one back. This clears once ouro-v2 reads `{p}` from the vault (ourostack/ouroboros#3017)"
                         ),
                     ),
                     Ok((name, Ok(false))) => (

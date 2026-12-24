@@ -696,6 +696,8 @@ pub struct Daemon {
     custom_tools: Option<Arc<dyn ToolExecutor>>,
     /// Extra tool executors (such as MCP client tools) composed alongside built-in tools.
     extra_tools: Vec<Arc<dyn ToolExecutor>>,
+    /// The home folder of the person whose Messages this Mac may have; `None` off a Mac.
+    messages_home: Option<PathBuf>,
     policy: PolicyEngine,
     /// Lazily opened so pure read operations (`inspect`, `status`, `doctor`) never create `state/`.
     state: OnceLock<Arc<SharedState>>,
@@ -1914,6 +1916,7 @@ impl Daemon {
             mcp_tools,
             custom_tools: None,
             extra_tools: Vec::new(),
+            messages_home: ouro_mind::user_home_dir().filter(|_| cfg!(target_os = "macos")),
             policy: PolicyEngine::default(),
             state: OnceLock::new(),
             machine: None,
@@ -2046,6 +2049,12 @@ impl Daemon {
         self
     }
 
+    /// Reads the Messages of the person whose home folder this is, wherever it runs.
+    pub fn with_messages_home(mut self, home: &Path) -> Self {
+        self.messages_home = Some(home.into());
+        self
+    }
+
     /// Runs as machine `id` rather than the one `~/.ouro-cli/machine.json` names.
     pub fn with_machine(mut self, id: &str) -> Self {
         self.machine = Some(id.into());
@@ -2143,6 +2152,11 @@ impl Daemon {
             ))),
         );
         self
+    }
+
+    /// The MCP servers' settings, until something else holds them.
+    pub fn mcp_tools_mut(&mut self) -> Option<&mut McpClientTools> {
+        Arc::get_mut(&mut self.mcp_tools)
     }
 
     pub fn mcp_tools(&self) -> &Arc<McpClientTools> {
@@ -2308,6 +2322,7 @@ impl Daemon {
                 steering: Some(Arc::clone(&self.steering)),
                 copies: Arc::clone(&self.copies),
                 extra: self.extra_tools.clone(),
+                messages_home: self.messages_home.clone(),
             },
             Some(Arc::clone(&self.credentials)),
         );
@@ -2924,9 +2939,13 @@ impl Daemon {
         )
     }
 
-    /// Asks each model in each lane's chain, live ([`providers::probe_lane_models`]): what
-    /// `doctor --probe` runs. Short timeouts keep a provider that hangs from holding it up.
-    pub fn probe_lane_models(&self) -> Vec<providers::LaneProbe> {
+    /// Asks each `wanted` model in each lane's chain, live ([`providers::probe_lane_models`]):
+    /// what `doctor --probe` and `models --test` run. Short timeouts keep a provider that hangs
+    /// from holding it up.
+    pub fn probe_lane_models(
+        &self,
+        wanted: &dyn Fn(LaneName, &str) -> bool,
+    ) -> Vec<providers::LaneProbe> {
         let transport = Arc::new(UreqTransport::new(&TransportConfig {
             connect_timeout_ms: 5_000,
             read_timeout_ms: 30_000,
@@ -2934,6 +2953,7 @@ impl Daemon {
         }));
         providers::probe_lane_models(
             &self.bundle().agent,
+            wanted,
             &self.credentials,
             transport,
             self.clock(),
@@ -2943,22 +2963,13 @@ impl Daemon {
     }
 
     /// What each provider the lanes use lists for this agent's own credential
-    /// ([`providers::provider_offer`]), in lane order. The synthetic provider lists nothing.
+    /// ([`Self::provider_offer`]), in lane order. The synthetic provider lists nothing.
     pub fn provider_offers(
         &self,
     ) -> Vec<(
         String,
         std::result::Result<providers::ProviderOffer, String>,
     )> {
-        let ctx = ouro_providers::BuildContext {
-            transport: Arc::new(UreqTransport::new(&TransportConfig {
-                connect_timeout_ms: 5_000,
-                read_timeout_ms: 30_000,
-                ..TransportConfig::default()
-            })),
-            clock: self.clock(),
-            sink: Arc::new(ouro_core::telemetry::NullSink),
-        };
         let agent = &self.bundle().agent;
         let mut out: Vec<(
             String,
@@ -2971,11 +2982,27 @@ impl Daemon {
             if provider == SYNTHETIC_PROVIDER || out.iter().any(|(p, _)| *p == provider) {
                 continue;
             }
-            let offer =
-                providers::provider_offer(&provider, &self.credentials, &ctx, &self.redactor());
+            let offer = self.provider_offer(&provider);
             out.push((provider, offer));
         }
         out
+    }
+
+    /// What `provider` lists for this agent's own credential, live ([`providers::provider_offer`]).
+    pub fn provider_offer(
+        &self,
+        provider: &str,
+    ) -> std::result::Result<providers::ProviderOffer, String> {
+        let ctx = ouro_providers::BuildContext {
+            transport: Arc::new(UreqTransport::new(&TransportConfig {
+                connect_timeout_ms: 5_000,
+                read_timeout_ms: 30_000,
+                ..TransportConfig::default()
+            })),
+            clock: self.clock(),
+            sink: Arc::new(ouro_core::telemetry::NullSink),
+        };
+        providers::provider_offer(provider, &self.credentials, &ctx, &self.redactor())
     }
 
     /// Moves lanes onto a new model once it answers a test request on each

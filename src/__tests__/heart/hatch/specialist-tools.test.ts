@@ -399,6 +399,31 @@ describe("complete_adoption via createSpecialistExecTool", () => {
     expect(result).not.toContain("Human-chosen-hatch-secret1!")
   }, 20000)
 
+  it("makes the bundle ouro-v2's when that is where the agent will run", async () => {
+    const tmpDir = setupTempDir()
+    const bundlesRoot = makeTempDir("spec-tools-adopt-v2")
+    cleanup.push(bundlesRoot)
+    const lane = { provider: "minimax", model: "m" }
+    fs.writeFileSync(path.join(tmpDir, "agent.json"), JSON.stringify({ version: 2, provider: "minimax", humanFacing: lane, agentFacing: lane, enabled: false }), "utf-8")
+    const { createSpecialistExecTool } = await import("../../../heart/hatch/specialist-tools")
+    const execTool = createSpecialistExecTool({
+      tempDir: tmpDir,
+      credentials: { apiKey: "k" },
+      provider: "minimax",
+      bundlesRoot,
+      animationWriter: () => {},
+      promptSecret: async () => "Human-chosen-hatch-secret1!",
+      engine: "v2",
+    })
+    expect(await execTool("complete_adoption", { name: "TestAgent", handoff_message: "Hi" })).toContain("success")
+
+    const bundle = path.join(bundlesRoot, "TestAgent.ouro")
+    const agent = JSON.parse(fs.readFileSync(path.join(bundle, "agent.json"), "utf-8")) as Record<string, unknown>
+    expect(agent).toMatchObject({ enabled: true, outward: lane, inner: lane })
+    expect(agent).not.toHaveProperty("humanFacing")
+    expect(JSON.parse(fs.readFileSync(path.join(bundle, "bundle-meta.json"), "utf-8"))).toMatchObject({ engine: "rust-v2" })
+  }, 20000)
+
   it("refuses adoption before moving the bundle when no hidden vault secret prompt is available", async () => {
     const tmpDir = setupTempDir()
     const bundlesRoot = makeTempDir("spec-tools-adopt-no-secret-prompt")

@@ -77,6 +77,10 @@ describe("hatch flow", () => {
     vaultMocks.createVaultAccount.mockResolvedValueOnce({ success: false, error: "account exists" })
     await expect(runHatchFlow({ ...input, agentName: "Vaulted2" }, deps)).rejects.toThrow("failed to create the vault for Vaulted2: account exists")
 
+    vaultMocks.createVaultAccount.mockResolvedValueOnce({ success: true })
+    vaultMocks.storeVaultUnlockSecret.mockImplementationOnce(() => { throw new Error("keychain is locked") })
+    await expect(runHatchFlow({ ...input, agentName: "Vaulted4" }, deps)).rejects.toThrow("keychain is locked")
+
     vaultMocks.createVaultAccount.mockClear()
     vaultMocks.resolveVaultUnlockStore.mockImplementationOnce(() => {
       throw new Error("No supported secure local secret store was found on this machine for Vaulted3.")

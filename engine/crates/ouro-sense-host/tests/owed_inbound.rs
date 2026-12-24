@@ -7,9 +7,8 @@
 //! - any later turn in the chat is shown them first;
 //! - the owner's turns are told of a chat that has owed for more than ten minutes.
 //!
-//! The first test replays the Consciousness TBD incident (2026-12-20): a group whose stored
-//! history made every turn fail from 15:00, a fix installed at 17:00, and the owed messages
-//! answered by the new build without any new message from the group.
+//! The first test has a group whose stored history makes every turn fail from 15:00, a fix installed
+//! at 17:00, and the owed messages answered by the new build without any new message from the group.
 
 use crate::common::*;
 use ouro_arc::ArcStore;
@@ -27,7 +26,7 @@ use std::sync::{Arc, Mutex};
 const T15: u64 = 1_797_778_800_000;
 const HOUR: u64 = 60 * 60 * 1000;
 const OWNER_CHAT: &str = "dm;-;owner";
-const GROUP: &str = "group;+;consciousness-tbd";
+const GROUP: &str = "group;+;book-club";
 
 /// The refusal a poisoned stored history earned every turn in the group.
 const POISONED: &str = "turn failed: provider refused the request: [stored history item 41] \
@@ -55,7 +54,9 @@ fn poisoned_build() -> (Arc<FnRunner>, Seen) {
 fn fixed_build() -> (Arc<FnRunner>, Seen) {
     model(|req| {
         if req.text.contains("[harness: owed]") {
-            TurnReply::Text("Sorry Ephy, I'm here: yes, Thursday works for the deck.".into())
+            TurnReply::Text(
+                "Sorry Juno, I'm here: yes, Thursday works for the reading list.".into(),
+            )
         } else {
             TurnReply::Text(format!("echo: {}", req.text))
         }
@@ -109,7 +110,7 @@ fn start_with(
     let clock = Arc::new(ManualClock::new(now_ms));
     let sink = Arc::new(MemorySink::default());
     let mut people = friends();
-    people.push(friend("ephy", Trust::Friend, "chat-dm", "ephy-ext"));
+    people.push(friend("juno", Trust::Friend, "chat-dm", "juno-ext"));
     let host = Host::new(HostParts {
         config: cfg,
         store: store.clone(),
@@ -146,8 +147,8 @@ fn in_group(key: &str, from: &str, text: &str) -> InboundParams {
     let mut p = inbound("chat-dm", GROUP, from, key, text);
     p.transport_meta = json!({
         "is_group": true,
-        "chat_name": "Consciousness TBD",
-        "participants": ["alice-ext", "ephy-ext"],
+        "chat_name": "Book club",
+        "participants": ["alice-ext", "juno-ext"],
         "message_id": key,
     });
     p
@@ -189,8 +190,8 @@ fn owed_turns(seen: &Seen) -> Vec<String> {
 }
 
 #[test]
-fn the_consciousness_tbd_incident_answers_itself_once_the_fix_is_installed() {
-    // 15:00: the group's history is poisoned; Ephy writes twice and nothing gets through.
+fn a_group_left_unanswered_answers_itself_once_the_fix_is_installed() {
+    // 15:00: the group's history is poisoned; Juno writes twice and nothing gets through.
     let (runner, _) = poisoned_build();
     let d = start(None, "v1+broken", runner, T15);
     let (client, rec) = connected(&d);
@@ -204,12 +205,12 @@ fn the_consciousness_tbd_incident_answers_itself_once_the_fix_is_installed() {
         &client,
         &in_group(
             "e1",
-            "ephy-ext",
-            "Can you look at the deck before Thursday?",
+            "juno-ext",
+            "Can you look at the reading list before Thursday?",
         ),
     );
     d.clock.advance(10 * 60 * 1000);
-    send(&d, &client, &in_group("e2", "ephy-ext", "Slugger?"));
+    send(&d, &client, &in_group("e2", "juno-ext", "Slugger?"));
     assert!(sent_to(&rec, GROUP).is_empty(), "nothing reached the group");
     assert_eq!(owed(&d), [(GROUP.to_string(), 2)], "both messages are owed");
 
@@ -232,7 +233,7 @@ fn the_consciousness_tbd_incident_answers_itself_once_the_fix_is_installed() {
 
     assert_eq!(
         sent_to(&rec, GROUP),
-        ["Sorry Ephy, I'm here: yes, Thursday works for the deck."],
+        ["Sorry Juno, I'm here: yes, Thursday works for the reading list."],
         "one answer, in the agent's own words, with no new message from the group"
     );
     let turns = owed_turns(&seen);
@@ -240,8 +241,8 @@ fn the_consciousness_tbd_incident_answers_itself_once_the_fix_is_installed() {
     for part in [
         "never got an answer",
         "build v2+fixed",
-        "- 2 h ago, ephy:\n  > Can you look at the deck before Thursday?",
-        "- 110 min ago, ephy:\n  > Slugger?",
+        "- 2 h ago, juno:\n  > Can you look at the reading list before Thursday?",
+        "- 110 min ago, juno:\n  > Slugger?",
         "Answering is the default.",
     ] {
         assert!(
@@ -287,7 +288,7 @@ fn a_recovery_turn_that_answered_with_send_message_settles_the_chat() {
     });
     let d = start(None, "v1", runner, T15);
     let (client, rec) = connected(&d);
-    send(&d, &client, &in_group("s1", "ephy-ext", "A question"));
+    send(&d, &client, &in_group("s1", "juno-ext", "A question"));
     assert!(sent_to(&rec, GROUP).is_empty(), "its own send said it");
     assert!(owed(&d).is_empty());
     stop(d, client);
@@ -322,10 +323,10 @@ fn a_recovery_turn_quotes_the_chats_other_owed_messages_and_answers_by_default()
     });
     let d = start(None, "v1", runner, T15);
     let (client, rec) = connected(&d);
-    send(&d, &client, &in_group("e1", "ephy-ext", "First question"));
+    send(&d, &client, &in_group("e1", "juno-ext", "First question"));
     assert_eq!(owed(&d), [(GROUP.to_string(), 1)]);
     d.clock.advance(60_000);
-    send(&d, &client, &in_group("e2", "ephy-ext", "Second question"));
+    send(&d, &client, &in_group("e2", "juno-ext", "Second question"));
 
     assert_eq!(sent_to(&rec, GROUP), ["Both answered."]);
     let brief = seen
@@ -339,7 +340,7 @@ fn a_recovery_turn_quotes_the_chats_other_owed_messages_and_answers_by_default()
     for part in [
         "> Second question",
         "Earlier messages in this chat that also went unanswered because turns failed, oldest \
-         first:\n- 1 min ago, ephy:\n  > First question",
+         first:\n- 1 min ago, juno:\n  > First question",
         "answering is the default, in a group too",
         "the person still needs their answer",
     ] {
@@ -364,17 +365,17 @@ fn a_later_turn_in_the_chat_is_shown_its_owed_messages_and_answers_them() {
     });
     let d = start(None, "v1", runner, T15);
     let (client, rec) = connected(&d);
-    send(&d, &client, &in_group("e1", "ephy-ext", "please break"));
+    send(&d, &client, &in_group("e1", "juno-ext", "please break"));
     assert_eq!(owed(&d), [(GROUP.to_string(), 1)]);
     d.clock.advance(5 * 60_000);
-    send(&d, &client, &in_group("e2", "ephy-ext", "hello again"));
+    send(&d, &client, &in_group("e2", "juno-ext", "hello again"));
 
     assert_eq!(sent_to(&rec, GROUP), ["answered"]);
     let last = seen.lock().unwrap().last().unwrap().text.clone();
     assert!(
         last.starts_with(
             "[harness: owed] Before the message below, these earlier messages in this chat never \
-             got an answer that is known to have arrived:\n- 5 min ago, ephy:\n  > please break\n"
+             got an answer that is known to have arrived:\n- 5 min ago, juno:\n  > please break\n"
         ),
         "{last}"
     );
@@ -394,7 +395,7 @@ fn a_stale_owed_message_is_left_to_the_agents_judgment() {
     let (runner, _) = poisoned_build();
     let d = start(None, "v1", runner, T15);
     let (client, _) = connected(&d);
-    send(&d, &client, &in_group("e1", "ephy-ext", "Lunch today?"));
+    send(&d, &client, &in_group("e1", "juno-ext", "Lunch today?"));
     let dir = stop(d, client);
 
     let (runner, seen) = model(|_| TurnReply::Silent);
@@ -412,7 +413,7 @@ fn a_stale_owed_message_is_left_to_the_agents_judgment() {
     );
     assert!(sent_to(&rec, GROUP).is_empty(), "it chose to stay quiet");
     assert_eq!(owed(&d).len(), 1, "choosing silence is not an answer");
-    send(&d, &client, &in_group("e2", "ephy-ext", "Still there?"));
+    send(&d, &client, &in_group("e2", "juno-ext", "Still there?"));
     assert!(
         seen.lock()
             .unwrap()
@@ -430,7 +431,7 @@ fn a_failure_older_than_the_window_is_not_owed() {
     let (runner, _) = poisoned_build();
     let d = start(None, "v1", runner, T15);
     let (client, _) = connected(&d);
-    send(&d, &client, &in_group("e1", "ephy-ext", "Old news"));
+    send(&d, &client, &in_group("e1", "juno-ext", "Old news"));
     let later = T15 + OWED_WINDOW_MS + HOUR;
     let store = &d.rig.store;
     for (key, at) in [("old", T15), ("new", later)] {
@@ -464,7 +465,7 @@ fn a_pause_holds_the_owed_turn_until_resume() {
     let (runner, _) = poisoned_build();
     let d = start(None, "v1", runner, T15);
     let (client, _) = connected(&d);
-    send(&d, &client, &in_group("e1", "ephy-ext", "Still there?"));
+    send(&d, &client, &in_group("e1", "juno-ext", "Still there?"));
     d.rig.store.set_flag("paused", true, T15).unwrap();
     let dir = stop(d, client);
 
@@ -486,7 +487,7 @@ fn an_owed_turn_that_fails_again_gets_a_recovery_turn_and_waits_for_the_next_bui
     let (runner, _) = poisoned_build();
     let d = start(None, "v1", runner, T15);
     let (client, _) = connected(&d);
-    send(&d, &client, &in_group("e1", "ephy-ext", "Are you ok?"));
+    send(&d, &client, &in_group("e1", "juno-ext", "Are you ok?"));
     let dir = stop(d, client);
 
     // The new build still fails on the history, but its recovery turn answers.
@@ -544,7 +545,7 @@ fn messages_a_failed_turn_took_in_stay_owed_with_it() {
     let d = start(None, "v1", runner, T15);
     let (client, _) = connected(&d);
     client
-        .send_inbound(&in_group("e1", "ephy-ext", "first"))
+        .send_inbound(&in_group("e1", "juno-ext", "first"))
         .unwrap();
     wait_for("the first turn runs", || {
         d.rig
@@ -553,7 +554,7 @@ fn messages_a_failed_turn_took_in_stay_owed_with_it() {
             .iter()
             .any(|t| t.steerable)
     });
-    send(&d, &client, &in_group("e2", "ephy-ext", "second"));
+    send(&d, &client, &in_group("e2", "juno-ext", "second"));
     assert_eq!(owed(&d), [(GROUP.to_string(), 2)], "both stay owed");
     stop(d, client);
 }
@@ -563,7 +564,7 @@ fn the_owner_is_oriented_about_a_chat_owed_for_more_than_ten_minutes() {
     let (runner, _) = poisoned_build();
     let d = start(None, "v1", runner, T15);
     let (client, _) = connected(&d);
-    send(&d, &client, &in_group("e1", "ephy-ext", "hello"));
+    send(&d, &client, &in_group("e1", "juno-ext", "hello"));
     let chats = d.rig.store.owed_inbound(0).unwrap();
 
     assert_eq!(owed_orientation(&chats, T15 + 9 * 60_000), None, "not yet");
@@ -571,8 +572,8 @@ fn the_owner_is_oriented_about_a_chat_owed_for_more_than_ten_minutes() {
     assert_eq!(
         note,
         "owed answers (chats whose turns failed or whose replies may not have arrived; the host \
-         replays them when a new build starts, or you can answer them yourself):\n- \"Consciousness \
-         TBD\" (chat-dm): 1 unanswered message(s), the oldest 2 h ago; last error: turn failed: provider refused the request: [stored history item 41] \
+         replays them when a new build starts, or you can answer them yourself):\n- \"Book \
+         club\" (chat-dm): 1 unanswered message(s), the oldest 2 h ago; last error: turn failed: provider refused the request: [stored history item 41] \
          HTTP 400: messages.41.content.0: text content blocks must be non-empty"
     );
     stop(d, client);
@@ -597,7 +598,7 @@ fn a_message_given_up_in_an_outage_is_answered_at_the_next_connect_on_the_same_b
     });
     let d = start_with(None, "v1", runner.clone(), T15, |c| c.max_turn_attempts = 1);
     let (client, _) = connected(&d);
-    send(&d, &client, &in_group("e1", "ephy-ext", "Coming tonight?"));
+    send(&d, &client, &in_group("e1", "juno-ext", "Coming tonight?"));
     assert_eq!(owed(&d), [(GROUP.to_string(), 1)], "given up, and owed");
 
     *down.lock().unwrap() = false;
@@ -615,7 +616,7 @@ fn a_reconnect_on_the_build_a_turn_failed_on_does_not_retry_it() {
     let (runner, seen) = poisoned_build();
     let d = start(None, "v1", runner, T15);
     let (client, _) = connected(&d);
-    send(&d, &client, &in_group("e1", "ephy-ext", "hello"));
+    send(&d, &client, &in_group("e1", "juno-ext", "hello"));
     let before = seen.lock().unwrap().len();
     client.shutdown();
     let (client, _) = connected(&d);
@@ -637,7 +638,7 @@ fn an_owed_turn_is_shown_what_the_agent_already_sent_the_chat_since() {
     send(
         &d,
         &client,
-        &in_group("e1", "ephy-ext", "Are we on for Thursday?"),
+        &in_group("e1", "juno-ext", "Are we on for Thursday?"),
     );
     // The agent answered by hand, outside any turn.
     d.clock.advance(HOUR);
@@ -679,7 +680,7 @@ fn resting_on_a_reply_that_may_have_arrived_settles_it_for_every_build() {
     });
     let (client, rec) = connected(&d);
     *rec.refusal.lock().unwrap() = Some(RpcError::new(code::INTERNAL_ERROR, "closed"));
-    send(&d, &client, &in_group("e1", "ephy-ext", "Thursday?"));
+    send(&d, &client, &in_group("e1", "juno-ext", "Thursday?"));
     let mut dir = stop(d, client);
 
     for (build, woken) in [("v1", 1), ("v2", 0)] {

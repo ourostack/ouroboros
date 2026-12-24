@@ -238,6 +238,7 @@ impl IMessageSense {
         if let Some(server) = self.server.take() {
             server.stop();
         }
+        find_my::stop();
         self.handler.stop_all_typing();
         self.handler.flush_all();
         self.shutdown.trigger();

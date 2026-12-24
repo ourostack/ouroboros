@@ -112,7 +112,8 @@ fn delivered(d: &Daemon, key: &str, conv: &str, text: &str) {
         now,
     )
     .unwrap();
-    let receipt = json!({"delivered_at": now, "external_message_id": key});
+    let receipt = json!({"delivered_at": now, "external_message_id": key,
+        "other_message_ids": [format!("{key}-photo"), format!("{key}-part2")]});
     arc.record_receipt(key, &receipt, now).unwrap();
 }
 
@@ -612,6 +613,11 @@ fn a_sent_message_says_what_is_known_since() {
     assert_eq!(line("M1"), "; Sam replied to it <1m ago");
     send("M2", "chat-sam");
     assert_eq!(line("M2"), unseen);
+    // So is one to a photo in it, or to a later part of it.
+    heard("photo", "chat-sam", react("M2-photo"));
+    assert_eq!(line("M2"), "; Sam reacted \"heart\" to it <1m ago");
+    heard("part", "chat-sam", reply("M2-part2"));
+    assert_eq!(line("M2"), "; Sam replied to it <1m ago");
 
     // One "ok" after two messages marks neither as answered.
     send("M3", "chat-sam");
@@ -1584,7 +1590,7 @@ fn a_session_answers_to_its_board_name_and_a_wrong_name_gets_the_closest() {
     }
     let vague = peek("imessage").to_string();
     assert!(
-        vague.contains("no session is called `imessage`; the closest")
+        vague.contains("`imessage` is part of several sessions' ids; give the whole id")
             && vague.contains(&format!("- imessage chat with Pat ({id})"))
             && vague.contains(&format!("Book club\\\" (imessage:{GROUP})")),
         "{vague}"
@@ -1721,7 +1727,9 @@ fn one_part_of_an_id_is_enough_when_only_one_session_has_it() {
     let shared = peek("local");
     let shared = shared.as_str().unwrap();
     assert!(
-        shared.contains("- mcp:local:doctor") && shared.contains("- mcp:local:other"),
+        shared.contains("`local` is part of several sessions' ids; give the whole id")
+            && shared.contains("- mcp:local:doctor")
+            && shared.contains("- mcp:local:other"),
         "{shared}"
     );
     assert!(

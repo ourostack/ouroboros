@@ -15,7 +15,7 @@ use serde_json::{Value, json};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
-/// A sense that numbers what it sends: `sent-1`, `sent-2`, ...
+/// A sense that numbers what it sends, `sent-1`, `sent-2`, ..., each with a second bubble, `sent-1b`.
 #[derive(Default)]
 struct Numbered {
     sent: AtomicUsize,
@@ -29,6 +29,7 @@ impl SenseHandler for Numbered {
         Ok(DeliveryReceipt {
             external_message_id: format!("sent-{n}"),
             delivered_at: 1,
+            other_message_ids: vec![format!("sent-{n}b")],
         })
     }
 }
@@ -129,6 +130,12 @@ fn a_reply_to_the_agents_message_quotes_it() {
     assert_eq!(
         chat.last(),
         "[replying to you: \"Pasta at 7, or tacos?\" (message sent-1)]\ntacos!"
+    );
+    // To a photo in it, or a later part of it.
+    chat.reply(DM, "dana-ext", "in-3", "tacos!", "sent-1b");
+    assert_eq!(
+        chat.last(),
+        "[replying to you: \"Pasta at 7, or tacos?\" (message sent-1b)]\ntacos!"
     );
     chat.client.shutdown();
 }

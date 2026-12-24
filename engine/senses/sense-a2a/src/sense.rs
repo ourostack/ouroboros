@@ -445,6 +445,7 @@ impl A2AHandler {
         let receipt = DeliveryReceipt {
             external_message_id,
             delivered_at: now,
+            other_message_ids: vec![],
         };
         lock(&self.receipts).insert(key, receipt.clone());
         receipt
@@ -533,6 +534,7 @@ impl SenseHandler for A2AHandler {
             return Ok(DeliveryReceipt {
                 external_message_id: format!("a2a-{skip}:{}", p.idempotency_key),
                 delivered_at: now_ms(),
+                other_message_ids: vec![],
             });
         }
         let delivered = self.deliver(&p, &to, true);

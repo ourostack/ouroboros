@@ -170,6 +170,7 @@ impl SenseHandler for MailHandler {
             return Ok(DeliveryReceipt {
                 external_message_id: format!("withheld:owner-private:{}", p.idempotency_key),
                 delivered_at: now_ms(),
+                other_message_ids: vec![],
             });
         }
         if self.paused.load(Ordering::SeqCst) {
@@ -179,6 +180,7 @@ impl SenseHandler for MailHandler {
             return Ok(DeliveryReceipt {
                 external_message_id: format!("mail-stream-skip:{}", p.idempotency_key),
                 delivered_at: now_ms(),
+                other_message_ids: vec![],
             });
         }
         let Ok(recipient) = normalize_mail_address(&p.conversation_id) else {
@@ -253,6 +255,7 @@ impl SenseHandler for MailHandler {
         let receipt = DeliveryReceipt {
             external_message_id: id,
             delivered_at: now,
+            other_message_ids: vec![],
         };
         lock(&self.receipts).insert(p.idempotency_key, receipt.clone());
         Ok(receipt)

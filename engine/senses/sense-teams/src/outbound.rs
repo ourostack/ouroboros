@@ -221,10 +221,11 @@ impl TeamsHandler {
         chunk_teams_markdown(text, usize::MAX, self.cfg.max_bytes)
     }
 
-    fn receipt(id: &str) -> DeliveryReceipt {
+    fn receipt(ids: &[String]) -> DeliveryReceipt {
         DeliveryReceipt {
-            external_message_id: id.into(),
+            external_message_id: ids.first().cloned().unwrap_or_default(),
             delivered_at: now_ms(),
+            other_message_ids: ids.iter().skip(1).cloned().collect(),
         }
     }
 
@@ -246,8 +247,8 @@ impl TeamsHandler {
         lock(&self.ledger).record(key, d);
     }
 
-    fn done(&self, key: &str, message_id: &str) -> DeliveryReceipt {
-        let r = Self::receipt(message_id);
+    fn done(&self, key: &str, message_ids: &[String]) -> DeliveryReceipt {
+        let r = Self::receipt(message_ids);
         self.store(key, Delivery::Done(r.clone()));
         r
     }
@@ -320,7 +321,7 @@ impl TeamsHandler {
             }
             sent?;
         }
-        Ok(self.done(key, ids.first().map_or("", String::as_str)))
+        Ok(self.done(key, &ids))
     }
 
     /// Takes the text so far. The first words go out at once; the rest from [`Self::tick`], so a
@@ -347,7 +348,7 @@ impl TeamsHandler {
         if s.message_id.is_none() {
             self.show(&mut s, now);
         }
-        Ok(Self::receipt(s.message_id.as_deref().unwrap_or_default()))
+        Ok(Self::receipt(s.message_id.as_slice()))
     }
 
     /// The stream `sid`, taken up again if this sense restarted since it opened. What is on screen
@@ -484,7 +485,7 @@ impl TeamsHandler {
             drop(s);
             self.forget_stream(sid);
             if p.composed_ui.is_none() && p.text.trim().is_empty() {
-                return Ok(self.done(&p.idempotency_key, ""));
+                return Ok(self.done(&p.idempotency_key, &[]));
             }
             return self.send_message(p, conv);
         };
