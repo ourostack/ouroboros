@@ -424,6 +424,11 @@ impl Copies {
         watch
     }
 
+    /// Whether another machine's note can't be read here.
+    pub fn misses_a_note(&self) -> bool {
+        !lock(&self.state).unread.is_empty()
+    }
+
     /// Every watch the other machines last listed, each with its id and what it is for.
     pub fn watches_elsewhere(&self) -> Vec<(String, String, Watch)> {
         let (state, now) = (lock(&self.state), self.clock.now_ms());
@@ -456,7 +461,6 @@ impl Copies {
             peers
                 .map(|p| Watch {
                     known: p.keeps(id),
-                    runs: Some(true).filter(|_| p.keeps(id) && p.alive(now)),
                     ..Watch::on(p, id, now)
                 })
                 .collect()
@@ -466,13 +470,19 @@ impl Copies {
         }
         let mut why = Vec::new();
         for watch in &asked {
+            if cancel.is_cancelled() {
+                break;
+            }
             match self.cancel_watch(watch, id, session, trust, cancel) {
                 Ok(done) => return Ok(done),
                 Err(e) => why.push(e),
             }
         }
         if !lock(&self.state).unread.is_empty() {
-            why.push(format!("Not cancelled. {COPY_UNREADABLE}"));
+            why.push(format!(
+                "Not cancelled. What another of your machines says can't be read here, so \
+                 whether it has `{id}` isn't known."
+            ));
         }
         if why.is_empty() {
             why.push(format!("scheduled_tasks/{id} not found"));
@@ -496,7 +506,11 @@ impl Copies {
         } else {
             format!("`{id}` isn't on this machine, and {on}")
         };
-        let maybe = "so its job may still be running there";
+        let maybe = if watch.known {
+            "so its job may still be running there"
+        } else {
+            "so it may be there"
+        };
         let again = "To try again, cancel it again.";
         if watch.too_old {
             return Err(format!(
@@ -519,13 +533,13 @@ impl Copies {
                     watches.retain(|w| w != id);
                 }
                 let mut said: Value = serde_json::from_str(&said).unwrap_or_else(|_| json!({}));
-                let job = match said["job"].as_str() {
-                    Some(job) => job,
-                    // A build that doesn't say.
-                    None if watch.runs == Some(true) => "stopped",
-                    None => "is over",
-                };
-                said["job"] = json!(format!("{job} on {on}"));
+                // An older build doesn't say how a watch's job ended.
+                let job = said["job"].as_str().or(watch.known.then_some("is over"));
+                if let Some(job) = job {
+                    said["job"] = json!(format!("{job} on {on}"));
+                } else {
+                    said["machine"] = json!(on);
+                }
                 Ok(said)
             }
             End::Said(Err(e)) => Err(format!("Not cancelled. {whose} said: {}", e.why)),
