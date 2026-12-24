@@ -1,1 +1,1 @@
-- The mail and Teams senses use rsa 0.10, whose private-key operations are built to take the same time whatever the key. This closes a published timing weakness (GHSA-c38w-74pg-36hr). Existing mail keys and sealed mail keep working.
+- The mail sense decrypts with rsa 0.10, which fixes a published weakness that could leak a private key through timing (GHSA-c38w-74pg-36hr). The Teams sense moves to it too.

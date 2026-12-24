@@ -58,13 +58,14 @@ impl Jwk {
         if self.kty != "RSA" {
             return None;
         }
-        let n = URL_SAFE_NO_PAD.decode(self.n.trim_end_matches('=')).ok()?;
-        let e = URL_SAFE_NO_PAD.decode(self.e.trim_end_matches('=')).ok()?;
-        PublicKey::new(
-            BoxedUint::from_be_slice_vartime(&n),
-            BoxedUint::from_be_slice_vartime(&e),
-        )
-        .ok()
+        // Without leading zero bytes: the number takes as much room as the bytes it is read from, and rsa's size limit
+        // counts only the bits that matter.
+        let number = |part: &str| {
+            let bytes = URL_SAFE_NO_PAD.decode(part.trim_end_matches('=')).ok()?;
+            let start = bytes.iter().position(|b| *b != 0)?;
+            Some(BoxedUint::from_be_slice_vartime(&bytes[start..]))
+        };
+        PublicKey::new(number(&self.n)?, number(&self.e)?).ok()
     }
 }
 

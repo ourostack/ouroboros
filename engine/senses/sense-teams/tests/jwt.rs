@@ -92,6 +92,24 @@ fn rejects_bad_signature_unknown_kid_and_other_algorithms() {
 }
 
 #[test]
+fn a_key_is_read_without_its_leading_zero_bytes_and_an_empty_one_is_no_key() {
+    let with_modulus = |n: String| {
+        let mut jwk = key().jwk.clone();
+        jwk.n = n;
+        JwtValidator::new(Arc::new(StaticKeySet::new(vec![jwk])), APP_ID).verify(
+            &sign_with(key(), "k1", &claims(SVC)),
+            SVC,
+            now_secs(),
+        )
+    };
+    // "AAAA" is three zero bytes.
+    let padded = format!("{}{}", "AAAA".repeat(20_000), key().jwk.n);
+    assert!(with_modulus(padded).is_ok());
+    assert_eq!(with_modulus(String::new()), Err(AuthError::UnknownKey));
+    assert_eq!(with_modulus("AAAA".into()), Err(AuthError::UnknownKey));
+}
+
+#[test]
 fn rejects_missing_or_malformed_header() {
     let v = validator();
     assert_eq!(
