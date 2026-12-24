@@ -456,6 +456,12 @@ ouro hatch --answers ./hatch.json --secret-file /dev/fd/3 --no-chat 3< ./unlock-
 
 `hatch.json` holds `{"agentName", "humanName", "provider", "credentials": {...}}` (the same credential fields as the hatch flags). The secret file is read once and must meet the `ouro vault create` strength rules. The hatch creates the hatchling's vault and saves its local unlock before storing credentials, then starts the daemon. With `--answers`, nothing is prompted: anything missing is a usage error. `--no-chat` skips the first chat. `ouro vault unlock|create|replace|recover --secret-file <path>` work the same way.
 
+On a machine with ouro-v2 installed and no agent on v1, the same commands hatch an agent for ouro-v2, with these differences:
+
+- Its providers are `anthropic`, `openai-codex` and `minimax`, each with `{"apiKey"}`, and `github-copilot` with `{"githubToken"}`. A Claude or ChatGPT sign-in token is refused before anything is written. The guide's own chat can't use an OpenAI API key, so interactive hatch offers the other three.
+- ouro-v2 keeps the credential on this machine, so a direct hatch creates a vault only with `--secret-file`. `ouro vault create --agent <name>` adds one later.
+- It starts the agent on ouro-v2 and never starts v1's daemon.
+
 ### Vault account registration
 
 Hatch and `ouro vault create` register the vault account with the current Bitwarden/Vaultwarden flow: `POST /identity/accounts/register/send-verification-email` with `{ email, name, receiveMarketingEmails: false }` returns a verification token, and `POST /identity/accounts/register/finish` creates the account with that `emailVerificationToken`. Vaultwarden 2026.x removed the old single-step `POST /identity/accounts/register`; Ouro uses it only when a server returns 404 for the verification step.

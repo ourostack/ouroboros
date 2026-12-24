@@ -41,6 +41,8 @@ export interface HatchFlowInput {
   migrationPath?: string
   /** When set (an unattended hatch), create the agent's vault with this unlock secret before storing credentials. */
   vaultUnlockSecret?: string
+  /** `v2` makes a bundle ouro-v2 runs. Its caller hands the credentials to ouro-v2, so none are checked or stored here. */
+  engine?: "v2"
 }
 
 export interface HatchFlowDeps {
@@ -49,11 +51,11 @@ export interface HatchFlowDeps {
   specialistIdentityTargetDir?: string
   now?: () => Date
   random?: () => number
-  /** Creates the hatchling's vault and saves its local unlock material. Defaults to the real vault server. */
-  createVault?: (agentName: string, unlockSecret: string) => Promise<void>
+  /** Creates the hatchling's vault and saves its local unlock material; returns why, when the vault exists but the unlock material wasn't saved. Defaults to the real vault server. */
+  createVault?: (agentName: string, unlockSecret: string) => Promise<Error | void>
 }
 
-async function createHatchlingVault(agentName: string, unlockSecret: string): Promise<void> {
+async function createHatchlingVault(agentName: string, unlockSecret: string): Promise<Error | void> {
   const vault = resolveVaultConfig(agentName)
   const { createVaultAccount } = await import("../../repertoire/vault-setup")
   const { resolveVaultUnlockStore, storeVaultUnlockSecret } = await import("../../repertoire/vault-unlock")
@@ -61,13 +63,20 @@ async function createHatchlingVault(agentName: string, unlockSecret: string): Pr
   resolveVaultUnlockStore({ agentName, email: vault.email, serverUrl: vault.serverUrl })
   const created = await createVaultAccount(agentName, vault.serverUrl, vault.email, unlockSecret)
   if (!created.success) throw new Error(`failed to create the vault for ${agentName}: ${created.error}`)
-  storeVaultUnlockSecret({ agentName, email: vault.email, serverUrl: vault.serverUrl }, unlockSecret)
+  try {
+    storeVaultUnlockSecret({ agentName, email: vault.email, serverUrl: vault.serverUrl }, unlockSecret)
+  } catch (error) {
+    return error as Error
+  }
 }
 
 export interface HatchFlowResult {
   bundleRoot: string
   selectedIdentity: string
-  credentialPath: string
+  /** Null when the caller stores the credentials. */
+  credentialPath: string | null
+  /** Why this machine can't open the vault it just made for an ouro-v2 agent. */
+  vaultLocked?: string
 }
 
 function requiredCredentialKeys(provider: AgentProvider): string[] {
@@ -173,7 +182,8 @@ function writeHatchlingAgentConfig(bundleRoot: string, input: HatchFlowInput): v
   template.provider = input.provider
   template.humanFacing = { provider: input.provider, model }
   template.agentFacing = { provider: input.provider, model }
-  template.vault = resolveVaultConfig(input.agentName)
+  // ouro-v2 keeps credentials on this machine without a vault, so its agent has one only when it was asked for.
+  if (input.engine !== "v2" || input.vaultUnlockSecret) template.vault = resolveVaultConfig(input.agentName)
   template.enabled = false
   fs.writeFileSync(path.join(bundleRoot, "agent.json"), `${JSON.stringify(template, null, 2)}\n`, "utf-8")
 }
@@ -193,7 +203,8 @@ export async function runHatchFlow(input: HatchFlowInput, deps: HatchFlowDeps = 
     meta: { agentName: input.agentName, provider: input.provider },
   })
 
-  validateCredentials(input.provider, input.credentials)
+  const onV2 = input.engine === "v2"
+  if (!onV2) validateCredentials(input.provider, input.credentials)
 
   const bundlesRoot = deps.bundlesRoot ?? path.join(os.homedir(), "AgentBundles")
   const sourceIdentities = deps.specialistIdentitySourceDir ?? getSpecialistIdentitySourceDir()
@@ -211,6 +222,12 @@ export async function runHatchFlow(input: HatchFlowInput, deps: HatchFlowDeps = 
   })
 
   const bundleRoot = path.join(bundlesRoot, `${input.agentName}.ouro`)
+  const createVault = async (): Promise<Error | void> => {
+    if (input.vaultUnlockSecret) return (deps.createVault ?? createHatchlingVault)(input.agentName, input.vaultUnlockSecret)
+  }
+  // Before any file: a vault that can't be made leaves no half-made agent, so the same command works once it can. Once the vault
+  // exists that command can't make it again, so the agent is finished with its vault still locked here.
+  const vaultLocked = onV2 ? await createVault() : undefined
   fs.mkdirSync(bundleRoot, { recursive: true })
 
   writeReadme(bundleRoot, "Root of this agent bundle.")
@@ -229,11 +246,15 @@ export async function runHatchFlow(input: HatchFlowInput, deps: HatchFlowDeps = 
 
   writeHatchlingAgentConfig(bundleRoot, input)
   fs.writeFileSync(path.join(bundleRoot, "bundle-meta.json"), `${JSON.stringify(createBundleMeta(), null, 2)}\n`, "utf-8")
-  if (input.vaultUnlockSecret) await (deps.createVault ?? createHatchlingVault)(input.agentName, input.vaultUnlockSecret)
-  const credentialPath = await storeHatchlingProviderCredentials(input.agentName, input.provider, input.credentials)
+  if (!onV2) {
+    const unsaved = await createVault()
+    if (unsaved) throw unsaved
+  }
+  const credentialPath = onV2 ? null : await storeHatchlingProviderCredentials(input.agentName, input.provider, input.credentials)
   writeRecordScaffold(bundleRoot)
   writeFriendImprint(bundleRoot, input.humanName, now)
   writeHeartbeatHabit(bundleRoot, now)
+  if (onV2) (await import("./v2-bundle")).makeV2Bundle(bundleRoot)
   setHatchlingEnabled(bundleRoot, true)
 
   emitNervesEvent({
@@ -247,5 +268,6 @@ export async function runHatchFlow(input: HatchFlowInput, deps: HatchFlowDeps = 
     bundleRoot,
     selectedIdentity: selected.fileName,
     credentialPath,
+    ...(vaultLocked ? { vaultLocked: vaultLocked.message } : {}),
   }
 }

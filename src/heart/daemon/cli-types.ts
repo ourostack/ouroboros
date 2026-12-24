@@ -188,6 +188,11 @@ export type OuroCliCommand =
   | { kind: "sync"; agent?: string }
   | { kind: "help"; command?: string }
 
+/** Has the guide hatch an agent ouro-v2 runs. `keep` hands ouro-v2 the credential the guide got from the person. */
+export interface GuideForV2 {
+  keep: (agent: string, provider: AgentProvider, credentials: HatchCredentialsInput) => Promise<void>
+}
+
 export interface OuroCliDeps {
   socketPath: string
   sendCommand: (socketPath: string, command: DaemonCommand) => Promise<DaemonResponse>
@@ -210,7 +215,11 @@ export interface OuroCliDeps {
   /** Agents this machine's daemon runs (homed here); see agent-home.ts. */
   listHomeAgents?: () => Promise<string[]> | string[]
   runHatchFlow?: (input: HatchFlowInput) => Promise<HatchFlowResult>
-  runSerpentGuide?: () => Promise<string | null>
+  runSerpentGuide?: (forV2?: GuideForV2) => Promise<string | null>
+  /** Where ouro-v2 is installed, or null. */
+  findOuroV2?: () => string | null
+  /** The Copilot address GitHub gives a token's account. */
+  discoverCopilotBaseUrl?: (token: string) => Promise<string>
   runAuthFlow?: (input: RuntimeAuthInput) => Promise<RuntimeAuthResult>
   promptInput?: (question: string) => Promise<string>
   /** Whether someone at a terminal can see a question and answer it; `promptInput` alone waits on any open stdin. Unset means yes. */

@@ -76,13 +76,15 @@ Or explicitly:
 ouro hatch --agent Hatchling --human <your-name> --provider anthropic --setup-token <token>
 ```
 
+Where the agents run on ouro-v2, give an API key with `--api-key <key>` instead of `--setup-token`.
+
 Expected:
 
 - system setup happens first
 - Adoption Specialist runs
 - a canonical bundle is created under `~/AgentBundles/Hatchling.ouro/`
 - the hatchling vault unlock secret is typed and confirmed by the human in hidden terminal prompts, not generated or printed
-- selected provider credentials are stored in the hatchling's vault
+- selected provider credentials are stored in the hatchling's vault; on ouro-v2 they are also kept on the machine, and a hatch from flags has a vault only with `--secret-file`
 - interactive hatch does not create, mutate, or persist a SerpentGuide vault
 
 Verify:

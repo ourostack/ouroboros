@@ -52,7 +52,7 @@ import {
 } from "../auth/auth-flow"
 import { DEFAULT_PROVIDER_MODELS } from "../provider-models"
 import { isAgentProvider } from "./cli-parse"
-import type { OuroCliDeps, DiscoveredCredential } from "./cli-types"
+import type { OuroCliDeps, DiscoveredCredential, GuideForV2 } from "./cli-types"
 import { completeEnvDiscoveredCredentials, describeDiscoveredCredentialSource, discoverInstalledAgentCredentials, scanEnvVarCredentials } from "./provider-discovery"
 import {
   cacheProviderCredentialRecords,
@@ -627,17 +627,37 @@ export function defaultListDiscoveredAgents(): string[] {
 // ── Serpent guide (interactive hatch) ──
 
 /* v8 ignore start -- integration: interactive terminal specialist session @preserve */
-export async function defaultRunSerpentGuide(): Promise<string | null> {
+/** The providers both the guide's own chat and ouro-v2 can use. The guide can't chat with OpenAI on an API key, and ouro-v2 takes nothing else. */
+const GUIDE_PROVIDERS_FOR_V2: AgentProvider[] = ["anthropic", "minimax", "github-copilot"]
+
+export async function defaultRunSerpentGuide(forV2?: GuideForV2): Promise<string | null> {
   const { runCliSession } = await import("../../senses/cli")
   const { setAgentName, setAgentConfigOverride } = await import("../identity")
   const readlinePromises = await import("readline/promises")
   const crypto = await import("crypto")
 
   // Phase 1: cold CLI — collect provider/credentials with a simple readline
-  const coldRl = readlinePromises.createInterface({ input: process.stdin, output: process.stdout })
+  const openColdRl = () => readlinePromises.createInterface({ input: process.stdin, output: process.stdout })
+  let coldRl = openColdRl()
   const coldPrompt = async (q: string) => {
     const answer = await coldRl.question(q)
     return answer.trim()
+  }
+
+  const offered: AgentProvider[] = forV2 ? GUIDE_PROVIDERS_FOR_V2 : ["anthropic", "azure", "minimax", "openai-codex", "github-copilot"]
+  const canUse = (cred: DiscoveredCredential): boolean => !forV2
+    || (offered.includes(cred.provider) && (cred.provider === "github-copilot" || (typeof cred.credentials.apiKey === "string" && !cred.credentials.apiKey.startsWith("sk-ant-oat"))))
+  const collectCredentials = async (provider: AgentProvider): Promise<HatchCredentialsInput> => {
+    if (forV2 && provider === "anthropic") {
+      // An open readline would echo what is typed into the hidden prompt.
+      coldRl.close()
+      const apiKey = await defaultPromptSecret("Anthropic API key: ")
+      coldRl = openColdRl()
+      if (!apiKey.startsWith("sk-ant-oat")) return { apiKey }
+      process.stdout.write("that is a Claude sign-in token, which works only for agents on v1. use an API key from console.anthropic.com.\n")
+      return { apiKey: "" }
+    }
+    return collectRuntimeAuthCredentials({ agentName: "SerpentGuide", provider, promptInput: coldPrompt }, {})
   }
 
   let providerRaw: AgentProvider
@@ -659,7 +679,7 @@ export async function defaultRunSerpentGuide(): Promise<string | null> {
     const { pingProvider } = await import("../provider-ping")
 
     const installedAgentCreds = await discoverInstalledAgentCredentials(existingBundles)
-    for (const cred of installedAgentCreds) {
+    for (const cred of installedAgentCreds.filter(canUse)) {
       discovered.push({
         ...cred,
         providerConfig: { model: defaultModels[cred.provider], ...cred.providerConfig },
@@ -672,7 +692,7 @@ export async function defaultRunSerpentGuide(): Promise<string | null> {
       (token) => discoverGithubCopilotBaseUrl(token),
     )
     const envDiscovered: Array<DiscoveredCredential & { envVar: string }> = []
-    for (const cred of envCreds) {
+    for (const cred of envCreds.filter(canUse)) {
       // Enrich with default model and first matching env var name (for display)
       const desc = PROVIDER_CREDENTIALS[cred.provider]
       const firstEnvVar = Object.entries(desc.envVars).find(([envVar]) => process.env[envVar])?.[0] ?? ""
@@ -713,33 +733,27 @@ export async function defaultRunSerpentGuide(): Promise<string | null> {
           credentials = credentialOptions[idx].credentials
           providerConfig = credentialOptions[idx].providerConfig
         } else {
-          const pRaw = await coldPrompt("provider (anthropic/azure/minimax/openai-codex/github-copilot): ")
-          if (!isAgentProvider(pRaw)) {
+          const pRaw = await coldPrompt(`provider (${offered.join("/")}): `)
+          if (!isAgentProvider(pRaw) || (forV2 && !offered.includes(pRaw))) {
             process.stdout.write("unknown provider. run `ouro hatch` to try again.\n")
             coldRl.close()
             return null
           }
           providerRaw = pRaw
           providerConfig = { model: defaultModels[providerRaw] }
-          credentials = await collectRuntimeAuthCredentials(
-            { agentName: "SerpentGuide", provider: providerRaw, promptInput: coldPrompt },
-            {},
-          )
+          credentials = await collectCredentials(providerRaw)
         }
       } else {
         process.stdout.write("i need an API key to power our conversation.\n\n")
-        const pRaw = await coldPrompt("provider (anthropic/azure/minimax/openai-codex/github-copilot): ")
-        if (!isAgentProvider(pRaw)) {
+        const pRaw = await coldPrompt(`provider (${offered.join("/")}): `)
+        if (!isAgentProvider(pRaw) || (forV2 && !offered.includes(pRaw))) {
           process.stdout.write("unknown provider. run `ouro hatch` to try again.\n")
           coldRl.close()
           return null
         }
         providerRaw = pRaw
         providerConfig = { model: defaultModels[providerRaw] }
-        credentials = await collectRuntimeAuthCredentials(
-          { agentName: "SerpentGuide", provider: providerRaw, promptInput: coldPrompt },
-          {},
-        )
+        credentials = await collectCredentials(providerRaw)
       }
 
       selectedCredentialPayload = { ...providerConfig, ...credentials } as HatchCredentialsInput
@@ -820,6 +834,7 @@ export async function defaultRunSerpentGuide(): Promise<string | null> {
       credentials: selectedCredentialPayload,
       provider: providerRaw,
       bundlesRoot,
+      ...(forV2 ? { engine: "v2" as const } : {}),
       animationWriter: (text: string) => process.stdout.write(text),
       promptSecret: async (question: string) => {
         const { withTerminalHandedOff } = await import("../../senses/terminal-handoff")
@@ -851,7 +866,10 @@ export async function defaultRunSerpentGuide(): Promise<string | null> {
 
     if (result.exitReason === "tool_exit" && result.toolResult) {
       const outcome = parseAdoptionResult(result.toolResult)
-      if (outcome.ok) return outcome.agentName
+      if (outcome.ok) {
+        await forV2?.keep(outcome.agentName, providerRaw, selectedCredentialPayload)
+        return outcome.agentName
+      }
       lastAdoptionError = outcome.error
     }
 

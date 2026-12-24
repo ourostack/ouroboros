@@ -103,6 +103,8 @@ export interface SpecialistExecToolDeps {
   animationWriter?: (text: string) => void
   humanName?: string
   promptSecret?: (question: string) => Promise<string>
+  /** `v2` hatches an agent ouro-v2 runs. */
+  engine?: "v2"
 }
 
 const PSYCHE_FILES = ["SOUL.md", "IDENTITY.md", "LORE.md", "TACIT.md", "ASPIRATIONS.md"]
@@ -284,6 +286,7 @@ async function execCompleteAdoption(
     fs.writeFileSync(friendPath, JSON.stringify(friendRecord, null, 2), "utf-8")
   }
 
+  if (deps.engine === "v2") (await import("./v2-bundle")).makeV2Bundle(targetBundle)
   updateAgentConfig(targetBundle, { enabled: true })
 
   // Play hatch animation
