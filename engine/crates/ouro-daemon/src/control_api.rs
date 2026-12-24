@@ -976,13 +976,16 @@ fn dispatch_http(state: &Arc<ServerState>, req: &HttpReq, client: &TcpStream) ->
             let turn = listed(state, &turn_req, client);
             let model = turn_model(&turn, state.lanes.executor(lane), None);
             let ran = state.daemon.run_turn_arc(&turn_req, model);
-            turn.ended(&state.daemon, completed(&ran));
+            let gone = turn.ended(&state.daemon, completed(&ran));
             match ran {
                 Ok(report) => {
                     let payload = finished_turn(state, &report, &session);
                     HttpResp::json(200, "OK", &payload)
                 }
                 Err(e) => {
+                    if gone {
+                        let _ = state.daemon.unheard_turn_failed(&turn_req, &e);
+                    }
                     let status = match e {
                         DaemonError::BundleNotReady(_) | DaemonError::LaneIncomplete(_) => 409,
                         _ => 500,
@@ -1647,7 +1650,7 @@ fn resume_turns(state: &Arc<ServerState>, turns: Vec<TurnRequest>) {
                     }
                     // A failure is saved with the turn, where `doctor` reads it.
                     Err(error) => {
-                        let _ = state.daemon.resumed_turn_failed(&req, &error);
+                        let _ = state.daemon.unheard_turn_failed(&req, &error);
                     }
                 }
             }
@@ -1755,7 +1758,7 @@ fn stream_turn(state: &Arc<ServerState>, req: &HttpReq, mut stream: TcpStream) {
         asked: Mutex::new(Asked::default()),
     };
     let model = turn_model(&turn, state.lanes.executor(lane), Some(Arc::new(narration)));
-    let delivered = std::thread::scope(|scope| {
+    let (delivered, ran) = std::thread::scope(|scope| {
         let writer = scope.spawn(move || write_frames(stream, &unsent));
         let last = LastFrame(Some(frames.clone()));
         let mut on_delta = |text: &str| {
@@ -1766,14 +1769,17 @@ fn stream_turn(state: &Arc<ServerState>, req: &HttpReq, mut stream: TcpStream) {
             .run_turn_arc_streaming(&turn_req, model, &mut on_delta);
         // Off the list before the last event goes out, so a client that has it finds nothing
         // left to stop.
-        turn.ended(&state.daemon, completed(&ran));
-        last.send(match ran {
-            Ok(report) => sse("done", &finished_turn(state, &report, &session)),
-            Err(e) => sse("error", &turn_error(&e)),
+        let gone = turn.ended(&state.daemon, completed(&ran)) && !unattended;
+        last.send(match &ran {
+            Ok(report) => sse("done", &finished_turn(state, report, &session)),
+            Err(e) => sse("error", &turn_error(e)),
         });
-        writer.join().unwrap_or(false)
+        (writer.join().unwrap_or(false) && !gone, ran)
     });
     if !delivered {
+        if let Err(e) = &ran {
+            let _ = state.daemon.unheard_turn_failed(&turn_req, e);
+        }
         state.daemon.telemetry_sink().emit(
             TelemetryEvent::new(
                 "control_api",
@@ -3358,11 +3364,12 @@ mod tests {
         );
     }
 
-    /// Asks for one tool, then stands still until the turn is stopped, or finishes once `go` is
-    /// set.
+    /// Asks for one tool, then stands still until the turn is stopped, finishes once `go` is set
+    /// or is rate limited once `limited` is.
     #[derive(Default)]
     struct Stalls {
         go: AtomicBool,
+        limited: AtomicBool,
     }
 
     impl ModelExecutor for Stalls {
@@ -3389,6 +3396,11 @@ mod tests {
                 if cancel.is_cancelled() {
                     return Err(ModelError::Cancelled);
                 }
+                if self.limited.load(Ordering::SeqCst) {
+                    return Err(ModelError::RateLimited {
+                        retry_after_ms: Some(1),
+                    });
+                }
                 std::thread::sleep(Duration::from_millis(2));
             }
             SyntheticModel.complete(request, cancel)
@@ -3407,6 +3419,20 @@ mod tests {
     /// connection waiting for its reply.
     fn stalled(
         dir: &Path,
+    ) -> (
+        Arc<Stalls>,
+        Arc<ManualClock>,
+        Arc<Daemon>,
+        ControlServer,
+        TcpStream,
+    ) {
+        stalled_on(dir, "conversations/desk/messages")
+    }
+
+    /// [`stalled`], with the turn asked for at `path`.
+    fn stalled_on(
+        dir: &Path,
+        path: &str,
     ) -> (
         Arc<Stalls>,
         Arc<ManualClock>,
@@ -3435,12 +3461,13 @@ mod tests {
             },
         )
         .unwrap();
-        let body = json!({"message": "tidy up", "inbound_key": "k-1"}).to_string();
+        let body =
+            json!({"session": "desk", "message": "tidy up", "inbound_key": "k-1"}).to_string();
         step("connecting and sending the turn");
         let mut client = TcpStream::connect(server.local_addr()).unwrap();
         write!(
             client,
-            "POST /v1/conversations/desk/messages HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {}\r\nContent-Length: {}\r\n\r\n{body}",
+            "POST /v1/{path} HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {}\r\nContent-Length: {}\r\n\r\n{body}",
             server.bearer_token(),
             body.len()
         )
@@ -3582,6 +3609,52 @@ mod tests {
         step("removing the detached turn fixture");
         drop(dir);
         step("detached turn finished");
+    }
+
+    /// On 2026-12-24 a turn failed after its MCP client had stopped waiting, and nobody heard of it.
+    #[test]
+    fn the_agent_is_told_at_once_of_a_failed_turn_only_when_its_client_has_gone() {
+        for (path, leaves) in [
+            ("conversations/desk/messages", true),
+            ("conversations/desk/messages", false),
+            ("turns/stream", true),
+            ("turns/stream", false),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let (model, _clock, daemon, server, mut client) = stalled_on(dir.path(), path);
+            if leaves {
+                drop(client);
+                until("the client gone", || {
+                    server.client().status().unwrap()["detached_turns"][0]["session"] == "desk"
+                });
+                model.limited.store(true, Ordering::SeqCst);
+            } else {
+                model.limited.store(true, Ordering::SeqCst);
+                let mut reply = String::new();
+                client.read_to_string(&mut reply).unwrap();
+                assert!(reply.contains("rate limited"), "{reply}");
+            }
+            let told = || {
+                let tasks = daemon.arc_store().unwrap().list_scheduled_tasks().unwrap();
+                let told = tasks
+                    .iter()
+                    .filter(|t| t.title == "Messages were left unanswered");
+                told.map(|t| t.prompt.clone()).collect::<Vec<_>>()
+            };
+            if leaves {
+                until("the agent told", || !told().is_empty());
+                let told = told();
+                assert_eq!(told.len(), 1, "{path}: {told:?}");
+                assert!(
+                    told[0].contains("`k-1`: turn failed: rate limited"),
+                    "{told:?}"
+                );
+            }
+            // Shutting down waits for the task that tells the agent, on this same model.
+            model.go.store(true, Ordering::SeqCst);
+            drop(server);
+            assert_eq!(told().len(), usize::from(leaves), "{path}");
+        }
     }
 
     #[test]

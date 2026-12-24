@@ -1,6 +1,6 @@
 //! Retries for a lane whose models are all rate limited (429) or unavailable (5xx, 529, a
 //! dropped stream): wait as long as the provider asked (`Retry-After`) or a capped, jittered
-//! exponential backoff, whichever is longer, until the time budget is spent. A refused
+//! exponential backoff, whichever is longer, until the waits add up to the budget. A refused
 //! credential, a request too large for the context window or a spent quota is returned at
 //! once. Time, sleep and randomness are injected: tests never sleep.
 
@@ -94,8 +94,9 @@ pub struct RetryPolicy {
     pub base_delay_ms: u64,
     /// The longest backoff.
     pub max_delay_ms: u64,
-    /// The most time one request may spend, attempts and waits together, before giving up.
-    pub max_elapsed_ms: u64,
+    /// The most time one request may spend waiting between attempts before giving up. The
+    /// attempts' own time doesn't count: a provider slow to refuse has given no time to recover.
+    pub max_wait_ms: u64,
 }
 
 impl Default for RetryPolicy {
@@ -105,7 +106,7 @@ impl Default for RetryPolicy {
             // 8 s: Claude 12-14, the Anthropic and OpenAI SDKs' longest backoff; documented
             max_delay_ms: 8_000,
             // 2 min: Claude 12-22, outlasts a per-minute rate limit's full reset; guess, not measured
-            max_elapsed_ms: 120_000,
+            max_wait_ms: 120_000,
         }
     }
 }
@@ -135,18 +136,17 @@ impl RetryPolicy {
     /// How long to wait before trying again after `error`: as long as the provider asked, or
     /// the backoff when that is longer, so a provider that keeps asking for one second is not
     /// asked every second. `None` gives up: no wait fixes the error, or the wait would pass
-    /// `max_elapsed_ms`.
+    /// `max_wait_ms`, of which `waited_ms` is spent.
     pub fn wait_ms(
         &self,
         error: &ModelError,
         retries_done: u32,
-        elapsed_ms: u64,
+        waited_ms: u64,
         jitter: u64,
     ) -> Option<u64> {
         let backoff = self.backoff_ms(retries_done.saturating_add(1), jitter);
         let wait = retry_after_hint_ms(error).unwrap_or(0).max(backoff);
-        (is_retryable(error) && elapsed_ms.saturating_add(wait) <= self.max_elapsed_ms)
-            .then_some(wait)
+        (is_retryable(error) && waited_ms.saturating_add(wait) <= self.max_wait_ms).then_some(wait)
     }
 }
 
@@ -184,7 +184,7 @@ fn gave_up(error: ModelError, retries: u32, elapsed_ms: u64) -> ModelError {
 /// `overloaded_error` event, a connection dropped before the first token) is retried like an
 /// HTTP error. Once output has flowed, an error is returned to the caller; failing over
 /// mid-stream is [`crate::FailoverChain`]'s job. It goes around a chain, not inside one: a
-/// fallback that can answer does so at once, and all the lane's models share one time budget.
+/// fallback that can answer does so at once, and all the lane's models share one waiting budget.
 /// Every retry and every give-up on a retryable error is reported to the telemetry sink
 /// (`provider_retry`, `provider_retry_gave_up`).
 pub struct RetryingExecutor {
@@ -237,7 +237,7 @@ impl ModelExecutor for RetryingExecutor {
         cancel: &CancelToken,
     ) -> Result<ModelStream, ModelError> {
         let started = self.clock.now_ms();
-        let mut retries = 0u32;
+        let (mut retries, mut waited) = (0u32, 0u64);
         loop {
             if cancel.is_cancelled() {
                 return Err(ModelError::Cancelled);
@@ -247,11 +247,11 @@ impl ModelExecutor for RetryingExecutor {
                 Err(e) => e,
             };
             let now = self.clock.now_ms();
-            let elapsed = now.saturating_sub(started);
-            let Some(wait_ms) = self.policy.wait_ms(&error, retries, elapsed, self.jitter()) else {
+            let Some(wait_ms) = self.policy.wait_ms(&error, retries, waited, self.jitter()) else {
                 if !is_retryable(&error) {
                     return Err(error);
                 }
+                let elapsed = now.saturating_sub(started);
                 self.sink.emit(
                     TelemetryEvent::new("providers", "provider_retry_gave_up", Level::Warn, now)
                         .attr("model", request.model.as_str())
@@ -262,6 +262,7 @@ impl ModelExecutor for RetryingExecutor {
                 return Err(gave_up(error, retries, elapsed));
             };
             retries += 1;
+            waited += wait_ms;
             self.sink.emit(
                 TelemetryEvent::new("providers", "provider_retry", Level::Warn, now)
                     .attr("model", request.model.as_str())

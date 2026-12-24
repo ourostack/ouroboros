@@ -30,7 +30,7 @@ const REMOTE_SECONDS: u64 = 90;
 
 /// [`REMOTE_SECONDS`], and with `probe` as long again as a model may spend waiting out a limit.
 fn time_to_answer(mode: Mode) -> Duration {
-    let waits = ouro_providers::RetryPolicy::default().max_elapsed_ms;
+    let waits = ouro_providers::RetryPolicy::default().max_wait_ms;
     Duration::from_secs(REMOTE_SECONDS) + Duration::from_millis(if mode.probe { waits } else { 0 })
 }
 const DEFAULT_REMOTE_BINARY: &str = "~/.local/bin/ouro-v2";

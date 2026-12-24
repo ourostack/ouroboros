@@ -3281,10 +3281,10 @@ impl Daemon {
         Ok(turns)
     }
 
-    /// Settles a turn gone on with after a restart that then failed. Nobody waits for its reply any
-    /// more, so the agent is told, unless someone stopped the turn. One that failed before it
-    /// started is left for the next start.
-    pub(crate) fn resumed_turn_failed(&self, req: &TurnRequest, error: &DaemonError) -> Result<()> {
+    /// Settles a failed turn that nobody waits for any more: its client has gone, or it went on
+    /// after a restart. The agent is told, unless someone stopped the turn. One that failed before
+    /// it started is left for the next start.
+    pub(crate) fn unheard_turn_failed(&self, req: &TurnRequest, error: &DaemonError) -> Result<()> {
         let Some(key) = &req.inbound_key else {
             return Ok(());
         };
