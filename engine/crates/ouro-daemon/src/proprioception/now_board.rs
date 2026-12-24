@@ -10,6 +10,7 @@
 //! a session already read is in its history, so it is not shown again, except the last thing each
 //! chat was sent. The current session's own chat and sends are left off: its history holds them.
 
+use crate::hands::outbound_record::note_read;
 use crate::heart::copies::{Copies, same_chat};
 use crate::heart::monitors;
 use crate::heart::obligations::{ASKED, DUE_SOON_MS, PROMISE_KINDS, due_ms, title, unkept};
@@ -106,6 +107,7 @@ impl View<'_> {
             work,
             unnamed,
             due: self.promises(now_ms),
+            waiting: self.waiting(&labels, now_ms),
             people: people_times(
                 arc,
                 bundle_root,
@@ -116,6 +118,37 @@ impl View<'_> {
             ),
             ..said
         }
+    }
+
+    /// The notes waiting in people's chats, where only Family reads. An agent's chat has none here:
+    /// what waits there is not news a person is owed.
+    fn waiting(&self, labels: &Labels<'_>, now_ms: u64) -> Vec<ouro_mind::now::Waiting> {
+        if !self.whole {
+            return Vec::new();
+        }
+        let mut chats: BTreeMap<String, Vec<Moment>> = BTreeMap::new();
+        for steer in self.arc.steers().unwrap_or_default() {
+            chats.entry(steer.session.clone()).or_default().push(steer);
+        }
+        chats.retain(|chat, _| chat != self.session && labels.with_people(chat));
+        let mut waiting = Vec::new();
+        for (chat, notes) in chats {
+            // Newest first, and a chat reads all it has at once, so the rest were read too.
+            let unread = notes.iter().take_while(|note| {
+                let from = labels.sender(&note.key, &chat).id;
+                note_read(self.bundle_root, self.arc, &from, note) == Ok(false)
+            });
+            let unread: Vec<&Moment> = unread.collect();
+            if let Some(oldest) = unread.last() {
+                waiting.push(ouro_mind::now::Waiting {
+                    chat: labels.session(&chat),
+                    count: unread.len(),
+                    oldest_ms: now_ms.saturating_sub(oldest.at_ms),
+                    oldest: oldest.key.clone(),
+                });
+            }
+        }
+        waiting
     }
 
     /// What people asked for that is still open, oldest first: everyone's where only Family reads,
@@ -639,6 +672,20 @@ impl<'a> Labels<'a> {
                 },
             ),
             (None, None, _) => None,
+        })
+    }
+
+    /// Whether `session` is a group, or a chat with a friend who is a person.
+    fn with_people(&self, session: &str) -> bool {
+        // Agents speak for people over MCP.
+        let chat = session.split_once(':').filter(|(t, _)| *t != "mcp");
+        let with = chat.and_then(|(transport, conv)| self.chat(transport, conv).ok()?);
+        with.is_some_and(|with| {
+            let mut friends = self.friends.records().into_iter();
+            with.group
+                || friends.any(|f| {
+                    with.friend_id.as_ref() == Some(&f.id) && f.kind.as_deref() != Some("agent")
+                })
         })
     }
 
