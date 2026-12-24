@@ -124,7 +124,8 @@ pub(crate) trait Host {
     fn put_back(&self) -> Result<(), String>;
     /// Restarts `agent`'s daemon and senses, and returns once a new daemon answers.
     fn restart(&self, agent: &Agent) -> Result<(), String>;
-    /// Whether someone stopped `agent` with `ouro-v2 down`, so it is to stay stopped.
+    /// Whether launchd is to leave `agent` stopped, as after `ouro-v2 down`. Someone may still have
+    /// started it by hand since.
     fn stopped(&self, agent: &Agent) -> bool;
     /// Whether `agent`'s daemon and its senses all run `commit`.
     fn runs(&self, agent: &Agent, commit: &str) -> bool;
@@ -202,6 +203,8 @@ fn restart_onto(
     agents: &[(Agent, BTreeSet<String>)],
     commit: &str,
 ) -> Result<(), Halt> {
+    // One started by hand runs the old build, so it is restarted and checked like any other.
+    let stopped = |agent: &Agent| host.stopped(agent) && matches!(host.live(agent), Live::Down);
     for (done, (agent, before)) in agents.iter().enumerate() {
         let mut idle = false;
         for _ in 0..LOOKS {
@@ -222,11 +225,11 @@ fn restart_onto(
                 busy: true,
             });
         }
-        if host.stopped(agent) {
+        if stopped(agent) {
             continue;
         }
         if let Err(e) = host.restart(agent) {
-            if host.stopped(agent) {
+            if stopped(agent) {
                 continue;
             }
             // A failed restart may have stopped the daemon, so it counts as restarted.
@@ -262,7 +265,7 @@ fn restart_onto(
                 agent.name
             );
         }
-        if !why.is_empty() && !host.stopped(agent) {
+        if !why.is_empty() && !stopped(agent) {
             return Err(Halt {
                 restarted: done + 1,
                 why,
@@ -842,7 +845,8 @@ mod tests {
         installed: RefCell<&'static str>,
         /// Whether the new build comes up running and green.
         good: bool,
-        /// When someone runs `ouro-v2 down`: before the restart, or during it.
+        /// When someone runs `ouro-v2 down`: before the restart, or during it; or "by hand", before
+        /// it and then `up --foreground`.
         down: Option<&'static str>,
         stopped: Cell<bool>,
         state: RefCell<State>,
@@ -896,6 +900,9 @@ mod tests {
             vec![self.agent()]
         }
         fn live(&self, _: &Agent) -> Live {
+            if self.stopped.get() && self.down != Some("by hand") {
+                return Live::Down;
+            }
             let mut status = json!({"active_turns": vec![json!({}); self.turns.borrow()[0]]});
             status["last_inbound_ms"] = json!(self.last_inbound.get());
             Live::Up(status)
@@ -915,7 +922,8 @@ mod tests {
             assert_eq!(self.turns.borrow()[0], 0, "installed during a running turn");
             self.step(&format!("install {tag}"));
             *self.installed.borrow_mut() = NEW;
-            self.stopped.set(self.down == Some("before"));
+            self.stopped
+                .set(matches!(self.down, Some("before" | "by hand")));
             Ok(())
         }
         fn put_back(&self) -> Result<(), String> {
@@ -931,6 +939,7 @@ mod tests {
                 self.stopped.set(true);
                 return Err("no new daemon answered".into());
             }
+            self.stopped.set(false);
             Ok(())
         }
         fn stopped(&self, _: &Agent) -> bool {
@@ -1011,6 +1020,19 @@ mod tests {
         *world.turns.borrow_mut() = vec![2, 1, 0];
         assert_eq!(run(&world), Done::Installed(NEW.into()));
         assert_eq!(world.steps.borrow()[1], "install v2-alpha.48");
+    }
+
+    #[test]
+    fn an_agent_started_by_hand_after_down_is_still_restarted_and_checked() {
+        for (good, steps) in [(true, 1), (false, 2)] {
+            let mut world = World::new(good);
+            world.down = Some("by hand");
+            let done = run(&world);
+            assert_eq!(matches!(done, Done::Installed(_)), good, "{done:?}");
+            let restarts = world.steps.borrow();
+            let restarts = restarts.iter().filter(|s| s.starts_with("restart"));
+            assert_eq!(restarts.count(), steps);
+        }
     }
 
     #[test]

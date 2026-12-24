@@ -318,26 +318,42 @@ pub fn stop(
     let Some((service, was_loaded, _)) = defined(run, agents_dir, agent, bundle)? else {
         return Ok(None);
     };
-    if end_restarts(run, agent, pause)? {
-        // It may have ended between taking a sense away and bringing it back.
+    let mut had_it = was_loaded;
+    end_restarts_whole(run, agents_dir, agent, bundle, pause)?;
+    loop {
+        // A restart that just ended may have loaded it only now.
+        had_it |= service.loaded(run);
+        if had_it && !service.unload(run, pause) {
+            return Err(format!(
+                "launchd still has {} loaded, so it would start the daemon again; `launchctl bootout {}` says why",
+                service.label,
+                service.target()
+            ));
+        }
+        // The hourly update may have asked for a restart just before the unload.
+        if !end_restarts_whole(run, agents_dir, agent, bundle, pause)? {
+            return Ok(had_it.then_some(service.label));
+        }
+    }
+}
+
+/// [`end_restarts`], bringing back a sense that one had taken away and not yet brought back.
+fn end_restarts_whole(
+    run: Runner<'_>,
+    agents_dir: &Path,
+    agent: &str,
+    bundle: &Path,
+    pause: Duration,
+) -> Result<bool, String> {
+    let any = end_restarts(run, agent, pause)?;
+    if any {
         for (_, sense) in defined_senses(run, agents_dir, bundle) {
             if !sense.loaded(run) && sense.loadable(run).is_ok() {
                 let _ = sense.load(run, pause, true);
             }
         }
     }
-    // The same goes for the daemon's job, so it may be here only now.
-    if !was_loaded && !service.loaded(run) {
-        return Ok(None);
-    }
-    if service.unload(run, pause) {
-        return Ok(Some(service.label));
-    }
-    Err(format!(
-        "launchd still has {} loaded, so it would start the daemon again; `launchctl bootout {}` says why",
-        service.label,
-        service.target()
-    ))
+    Ok(any)
 }
 
 /// Whether [`stop`] stopped `agent`: its LaunchAgent is there and not loaded, and no restart is
@@ -725,6 +741,7 @@ mod tests {
         let job = "bot.ouro.v2.slugger.restart.100";
         let (restarting, loaded) = (std::cell::Cell::new(true), std::cell::Cell::new(false));
         let calls: RefCell<Vec<String>> = RefCell::default();
+        let asked_late = std::cell::Cell::new(false);
         let mac = mac(&plists, &[], &calls);
         let stop = |lets_go: bool| {
             let run = |program: &str, args: &[&str]| {
@@ -743,7 +760,10 @@ mod tests {
                             loaded.set(true);
                         }
                     }
-                    ["bootout", _] => loaded.set(false),
+                    ["bootout", _] => {
+                        loaded.set(false);
+                        restarting.set(asked_late.replace(false));
+                    }
                     ["print", target] if target.contains("slugger") && !loaded.get() => {
                         return Err("not loaded".into());
                     }
@@ -757,6 +777,13 @@ mod tests {
         assert!(stop(false).unwrap_err().contains(job));
         assert_eq!(stop(true), Ok(Some("bot.ouro.v2.slugger".into())));
         assert!(!loaded.get() && !restarting.get());
+        loaded.set(true);
+        asked_late.set(true);
+        assert_eq!(stop(true), Ok(Some("bot.ouro.v2.slugger".into())));
+        assert!(
+            !loaded.get() && !restarting.get(),
+            "one asked for during it"
+        );
     }
 
     #[test]
