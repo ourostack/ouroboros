@@ -14,7 +14,7 @@ use ouro_sense_host::friends::StaticFriends;
 use ouro_sense_host::host::{Host, HostParts};
 use ouro_sense_host::notice::Notice;
 use ouro_sense_host::runner::{TurnReply, TurnRunner};
-use ouro_sense_host::steer::STEER_MODE;
+use ouro_sense_host::steer::{QUEUE_MODE, STEER_MODE};
 use ouro_sense_sdk::*;
 use serde_json::json;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -63,8 +63,8 @@ impl Provider {
 /// Parks a turn until the test lets it go, so the test can act while it runs.
 #[derive(Default)]
 struct Gate {
-    /// Arrivals so far, and whether the test let them go.
-    state: Mutex<(usize, bool)>,
+    /// Arrivals so far, and how many the test has let go.
+    state: Mutex<(usize, usize)>,
     cv: Condvar,
 }
 
@@ -72,8 +72,12 @@ impl Gate {
     fn pass(&self) {
         let mut state = self.state.lock().unwrap();
         state.0 += 1;
+        let arrival = state.0;
         self.cv.notify_all();
-        let (_state, wait) = self.cv.wait_timeout_while(state, T, |s| !s.1).unwrap();
+        let (_state, wait) = self
+            .cv
+            .wait_timeout_while(state, T, |s| s.1 < arrival)
+            .unwrap();
         assert!(!wait.timed_out(), "the turn was never let go");
     }
 
@@ -84,7 +88,7 @@ impl Gate {
     }
 
     fn release(&self) {
-        self.state.lock().unwrap().1 = true;
+        self.state.lock().unwrap().1 += 1;
         self.cv.notify_all();
     }
 }
@@ -558,27 +562,118 @@ fn a_follow_up_is_given_up_with_the_turn_it_steered() {
     client.shutdown();
 }
 
-#[test]
-fn a_burst_the_model_was_down_for_is_still_one_turn_when_it_is_back() {
-    let provider = Arc::new(Provider::default());
-    let (rig, clock) = rig(provider.runner(), |c| c.settle_ms = 300);
+fn burst_rig(provider: &Arc<Provider>, gate: &Arc<Gate>) -> (Rig, Arc<ManualClock>) {
+    let (p, g) = (provider.clone(), gate.clone());
+    let runner = FnRunner::new(move |req, _| {
+        if req.session_id == "chat-dm:c1#hold" {
+            g.pass();
+            return TurnReply::Silent;
+        }
+        p.reply(&req.text)
+    });
+    rig(runner, |c| c.settle_ms = 300)
+}
+
+fn typing_chat(rig: &Rig) -> (SenseClient, Arc<Recorder>) {
     let caps = Capabilities {
         typing: true,
         ..text_caps()
     };
-    let (client, rec) = connected(&rig, caps);
-    provider.set_down(true);
-    client.send_inbound(&dm("m1", "flight is 1")).unwrap();
-    client.send_inbound(&dm("m2", "**4")).unwrap();
+    connected(rig, caps)
+}
+
+// Another thread shares this conversation's worker but can't take its messages as
+// steering. Hold it until both jobs are queued: the manual clock doesn't stop gather.
+fn queue_pair(rig: &Rig, client: &SenseClient, gate: &Gate, n: usize, queue: impl FnOnce()) {
+    let mut hold = dm(&format!("hold-{n}"), "hold");
+    hold.thread_id = Some("hold".into());
+    hold.transport_meta = json!({"mode": QUEUE_MODE});
+    client.send_inbound(&hold).unwrap();
+    gate.wait_reached(n);
+    queue();
+    let turns = rig.host.active_turns_snapshot();
+    gate.release();
+    assert!(
+        matches!(turns.as_slice(), [t] if t.queued_count == 2),
+        "{turns:?}"
+    );
     assert!(rig.host.wait_idle(T));
+}
+
+#[test]
+fn a_burst_the_model_was_down_for_is_still_one_turn_when_it_is_back() {
+    let (gate, provider) = (Arc::new(Gate::default()), Arc::new(Provider::default()));
+    let (rig, clock) = burst_rig(&provider, &gate);
+    let (client, rec) = typing_chat(&rig);
+    provider.set_down(true);
+    queue_pair(&rig, &client, &gate, 1, || {
+        client.send_inbound(&dm("m1", "flight is 1")).unwrap();
+        client.send_inbound(&dm("m2", "**4")).unwrap();
+    });
+    assert_eq!(keys(&rec), [format!("notice:{KEY}:1:1")]);
+    assert!(rec.texts()[0].contains("I'll retry when it's back"));
     assert_eq!(provider.runs(), 1);
+    assert_eq!(rig.store.joined_turn(KEY2).unwrap().as_deref(), Some(KEY));
+    assert_eq!(turn(&rig, KEY), (TurnStatus::Pending, 1));
+    assert_eq!(turn(&rig, KEY2), (TurnStatus::Pending, 0));
 
     provider.set_down(false);
     clock.advance(15_000);
-    assert_eq!(rig.host.poll_outage_replays(), 2);
-    assert!(rig.host.wait_idle(T));
+    queue_pair(&rig, &client, &gate, 2, || {
+        assert_eq!(rig.host.poll_outage_replays(), 2);
+    });
     assert_eq!(rec.texts()[1..], ["answer: flight is 1\n**4"]);
     assert_eq!(turn(&rig, KEY).0, TurnStatus::Completed);
     assert_eq!(turn(&rig, KEY2).0, TurnStatus::Completed);
+    clock.advance(DAY_MS);
+    assert_eq!(rig.host.poll_outage_replays(), 0);
+    assert!(rig.host.wait_idle(T));
+    assert_eq!(provider.runs(), 2);
+    assert_eq!(
+        keys(&rec),
+        [format!("notice:{KEY}:1:1"), format!("out:{KEY}:1")]
+    );
+    assert!(rec.outbound.lock().unwrap().iter().all(|o| {
+        o.transport == "chat-dm" && o.conversation_id == "c1" && o.thread_id.is_none()
+    }));
+    client.shutdown();
+}
+
+#[test]
+fn separate_bursts_during_an_outage_get_separate_answers() {
+    let (gate, provider) = (Arc::new(Gate::default()), Arc::new(Provider::default()));
+    let (rig, clock) = burst_rig(&provider, &gate);
+    let (client, rec) = typing_chat(&rig);
+    provider.set_down(true);
+    client.send_inbound(&dm("m1", "first question")).unwrap();
+    assert!(rig.host.wait_idle(T));
+    assert_eq!(turn(&rig, KEY), (TurnStatus::Pending, 1));
+    client.send_inbound(&dm("m2", "second question")).unwrap();
+    assert!(rig.host.wait_idle(T));
+    assert_eq!(turn(&rig, KEY2), (TurnStatus::Pending, 1));
+    assert_eq!(rig.store.joined_turn(KEY2).unwrap(), None);
+    assert_eq!(provider.runs(), 2);
+    assert_eq!(keys(&rec), [format!("notice:{KEY}:1:1")]);
+
+    provider.set_down(false);
+    clock.advance(15_000);
+    queue_pair(&rig, &client, &gate, 1, || {
+        assert_eq!(rig.host.poll_outage_replays(), 2);
+    });
+    assert_eq!(
+        rec.texts()[1..],
+        ["answer: first question", "answer: second question"]
+    );
+    assert_eq!(turn(&rig, KEY), (TurnStatus::Completed, 2));
+    assert_eq!(turn(&rig, KEY2), (TurnStatus::Completed, 2));
+    assert_eq!(provider.runs(), 4);
+    assert_eq!(
+        keys(&rec),
+        [
+            format!("notice:{KEY}:1:1"),
+            format!("out:{KEY}:1"),
+            format!("out:{KEY2}:1")
+        ]
+    );
     client.shutdown();
 }
