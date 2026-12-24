@@ -924,13 +924,24 @@ fn all_four_schedule_tools_trust_validation_cancel_and_run_habit_now_work_end_to
     let after_json: Value = serde_json::from_str(&after_raw).unwrap();
     // Only the active cron task appears when include_completed=false (cancelled task filtered out).
     assert_eq!(after_json["scheduled_tasks"].as_array().unwrap().len(), 1);
-    let brief = after_json["habits"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|h| h["id"] == "daily-brief")
+    let habits = after_json["habits"].as_array().unwrap();
+    let brief = habits.iter().find(|h| h["id"] == "daily-brief").unwrap();
+    assert!(brief["last_outcome"].is_string(), "{brief}");
+    assert!(brief.get("last_receipt").is_none(), "{brief}");
+    clock.advance(10);
+    let whole = r#"/tool list_scheduled_tasks {"id":"daily-brief"}"#;
+    daemon
+        .run_turn_arc(
+            &TurnRequest::new("friend-sess", whole),
+            Arc::clone(&model) as Arc<dyn ModelExecutor>,
+        )
         .unwrap();
-    assert_eq!(brief["last_receipt"]["habit_id"], "daily-brief");
+    let (whole, _) = last_tool_result_for_session(&root, "friend-sess");
+    let whole: Value = serde_json::from_str(&whole).unwrap();
+    assert_eq!(
+        whole["habits"][0]["last_receipt"]["habit_id"],
+        "daily-brief"
+    );
 
     // Unknown habit id returns clean error.
     clock.advance(10);
@@ -1696,7 +1707,7 @@ fn hundreds_of_finished_tasks_are_counted_and_each_is_found_by_its_id() {
     let listed: Value = serde_json::from_str(&raw).unwrap();
     assert_eq!(listed["scheduled_tasks"].as_array().unwrap().len(), 601);
     assert!(listed.get("left_out").is_none());
-    assert_eq!(raw.matches("pppp").count(), 350, "only one task is whole");
+    assert_eq!(raw.matches("pppp").count(), 30, "one prompt, cut to 120");
 
     let (raw, _) = list(json!({"id": "over-3"}));
     let listed: Value = serde_json::from_str(&raw).unwrap();
@@ -1706,7 +1717,108 @@ fn hundreds_of_finished_tasks_are_counted_and_each_is_found_by_its_id() {
         (&json!("cancelled"), &json!(task.prompt))
     );
     let (raw, err) = list(json!({"id": "nowhere"}));
-    assert!(err && raw.contains("nowhere not found"), "{raw}");
+    assert!(err && raw.contains("`nowhere` found"), "{raw}");
+}
+
+#[test]
+fn ninety_unfinished_tasks_are_all_listed_in_brief_and_each_is_whole_by_its_id() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = make_bundle(dir.path(), "busy", json!({}));
+    let now = 1_800_000_000_000_u64;
+    let clock = Arc::new(ManualClock::new(now));
+    let daemon = Arc::new(Daemon::open(&root).unwrap().with_clock(clock.clone()));
+    let store = daemon.arc_store().unwrap();
+    // The secret sits across the cut, where half of it wouldn't be recognized.
+    let secret = format!("ghp_{}", "a1B2c3D4e5F6".repeat(3));
+    let prompt = |n: usize| {
+        format!(
+            "Look at oven {n} {} {secret} é{}",
+            "x".repeat(90),
+            "p".repeat(1_400)
+        )
+    };
+    for n in 0..90 {
+        let watch = n % 2 == 0;
+        let task: ouro_arc::ScheduledTask = serde_json::from_value(json!({
+            "id": format!("task-{n}"), "title": "Oven", "prompt": prompt(n),
+            "schedule": "every 1h", "last_run_ms": null, "enabled": n != 1, "one_shot": false,
+            "next_run_ms": (!watch).then_some(now + 3_600_000),
+            "status": if watch { "watching" } else { "active" },
+        }))
+        .unwrap();
+        store.create_scheduled_task(&task).unwrap();
+        if watch {
+            let monitor: ouro_arc::JobMonitor = serde_json::from_value(json!({
+                "job_id": format!("job-{n}"), "cwd": "/", "wake_on": "line", "pattern": "^hot",
+                "command": format!("check {n} {}", "c".repeat(2_000)),
+                "expires_at_ms": now + 60_000, "max_wakes": 5, "wakes": 2,
+            }))
+            .unwrap();
+            let body = serde_json::to_value(monitor).unwrap();
+            store.put_record("job_monitors", &task.id, &body).unwrap();
+        }
+    }
+    let list = |input: Value| {
+        clock.advance(1);
+        let mut req = TurnRequest::new("owner", &format!("/tool list_scheduled_tasks {input}"));
+        req.trust = Trust::Family;
+        let model: Arc<dyn ModelExecutor> = Arc::new(SyntheticModel);
+        daemon.run_turn_arc(&req, model).unwrap();
+        last_tool_result_for_session(&root, "owner").0
+    };
+
+    let raw = list(json!({}));
+    let listed: Value = serde_json::from_str(&raw).unwrap();
+    let tasks = listed["scheduled_tasks"].as_array().unwrap();
+    assert_eq!(tasks.len(), 90);
+    assert!(raw.len() < 60_000, "{}", raw.len());
+    assert!(!raw.contains("ghp_"), "part of a secret was shown");
+    let find = |id: &str| tasks.iter().find(|t| t["id"] == id).unwrap();
+    let watch = find("task-4");
+    let start = watch["prompt"].as_str().unwrap();
+    assert!(
+        start.starts_with("Look at oven 4 ") && start.ends_with('…'),
+        "{start}"
+    );
+    let command = watch["watch"]["command"].as_str().unwrap();
+    assert!(command.starts_with("check 4 ") && command.ends_with('…'));
+    assert_eq!(
+        (
+            &watch["status"],
+            &watch["watch"]["pattern"],
+            &watch["watch"]["wakes_left"]
+        ),
+        (&json!("watching"), &json!("^hot"), &json!(3))
+    );
+    assert_eq!(
+        watch["watch"]["expires_utc"],
+        ouro_arc::format_iso8601_utc(now + 60_000)
+    );
+    assert_eq!(find("task-1")["enabled"], false);
+    let task = find("task-3");
+    assert!(
+        task.get("enabled").is_none() && task.get("watch").is_none(),
+        "{task}"
+    );
+    assert_eq!(
+        task["next_run_utc"],
+        ouro_arc::format_iso8601_utc(now + 3_600_000)
+    );
+
+    let whole: Value = serde_json::from_str(&list(json!({"id": "task-4"}))).unwrap();
+    let whole = &whole["scheduled_tasks"][0];
+    assert!(
+        whole["prompt"]
+            .as_str()
+            .unwrap()
+            .ends_with(&"p".repeat(1_400))
+    );
+    assert!(
+        whole["watch"]["command"]
+            .as_str()
+            .unwrap()
+            .ends_with(&"c".repeat(2_000))
+    );
 }
 
 #[test]

@@ -23,6 +23,10 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 const MAX_MINUTES_SCHEDULE: u64 = 525_600 * 10; // 10 years
 const MS_PER_MINUTE: u64 = 60_000;
+/// How much of a prompt, command or title a list of tasks shows. Slugger chose about 120 on
+/// 2026-12-24 (ourostack/ouroboros#3509): enough to tell two tasks with similar titles apart, a
+/// guess to be changed if it isn't. `id` shows the whole.
+const BRIEF_CHARS: usize = 120;
 
 /// Outcome returned by [`HabitRunner::run_habit_now`] and surfaced by the `run_habit_now` tool.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -91,6 +95,14 @@ fn trust_str(trust: Trust) -> String {
 }
 
 /// `input[key]` as trimmed text, `None` when missing or blank.
+/// `fields` without those that say nothing.
+fn said(mut fields: Value) -> Value {
+    if let Some(fields) = fields.as_object_mut() {
+        fields.retain(|_, value| !value.is_null());
+    }
+    fields
+}
+
 fn text<'a>(input: &'a Value, key: &str) -> Option<&'a str> {
     input
         .get(key)
@@ -159,6 +171,50 @@ impl ScheduleTools {
     fn scrub(&self, payload: &Value) -> String {
         let scrubbed = self.redactor.redact_value(payload);
         self.redactor.redact(&scrubbed.to_string())
+    }
+
+    /// The start of `text` on one line, ending in `…` when cut. Secrets are hidden first, since
+    /// half of one isn't recognized.
+    fn brief(&self, text: &str) -> String {
+        let clean = self.redactor.redact(text);
+        let line = clean.split_whitespace().collect::<Vec<_>>().join(" ");
+        match line.char_indices().nth(BRIEF_CHARS) {
+            Some((cut, _)) => format!("{}…", &line[..cut]),
+            None => line,
+        }
+    }
+
+    /// `task` as a list shows it: what it is, when it runs next and how it last went.
+    fn brief_task(
+        &self,
+        task: &ScheduledTask,
+        status: &str,
+        machine: Option<&str>,
+        watch: Option<&JobMonitor>,
+    ) -> Value {
+        let (title, prompt) = (self.brief(&task.title), self.brief(&task.prompt));
+        let last = self.store.latest_habit_receipt(&task.id).ok().flatten();
+        said(json!({
+            "id": task.id,
+            "prompt": (prompt != title).then_some(prompt),
+            "title": title,
+            "status": status,
+            "enabled": (!task.enabled).then_some(false),
+            "schedule": self.brief(&task.schedule),
+            "next_run_utc": task.next_run_ms.map(format_iso8601_utc),
+            "last_run_utc": task.last_run_ms.map(format_iso8601_utc),
+            "last_outcome": last.map(|r| r.outcome),
+            "target_sense": task.target_sense,
+            "target_conversation_id": task.target_conversation_id,
+            "machine": machine,
+            "watch": watch.map(|m| said(json!({
+                "wake_on": m.wake_on,
+                "command": (m.wake_on != WakeOn::Event).then(|| self.brief(&m.command)),
+                "pattern": m.pattern.as_deref().map(|p| self.brief(p)),
+                "wakes_left": m.max_wakes.saturating_sub(m.wakes),
+                "expires_utc": format_iso8601_utc(m.expires_at_ms),
+            }))),
+        }))
     }
 
     /// `schedule_task` with `on_event`: an event monitor, which reads the events log from its
@@ -396,7 +452,7 @@ impl ScheduleTools {
                 if include_completed {
                     scheduled_tasks.push(json!({
                         "id": task.id,
-                        "title": task.title,
+                        "title": self.brief(&task.title),
                         "status": status,
                         "last_run_utc": task.last_run_ms.map(format_iso8601_utc),
                         "machine": machine,
@@ -404,6 +460,11 @@ impl ScheduleTools {
                 } else {
                     *left_out.entry(status.to_string()).or_default() += 1;
                 }
+                continue;
+            }
+            if asked.is_none() {
+                let (machine, watch) = (machine.as_deref(), monitor.as_ref());
+                scheduled_tasks.push(self.brief_task(&task, status, machine, watch));
                 continue;
             }
             let last_receipt = self.store.latest_habit_receipt(&task.id).ok().flatten();
@@ -441,22 +502,24 @@ impl ScheduleTools {
             let runs = watch.runs == Some(true);
             scheduled_tasks.push(json!({
                 "id": id,
-                "title": title,
+                "title": if asked.is_some() { title } else { self.brief(&title) },
                 "status": if runs { "watching" } else { "unknown" },
                 "machine": watch.on,
             }));
         }
 
-        if let Some(id) = asked {
-            let task = scheduled_tasks
-                .pop()
-                .ok_or_else(|| format!("scheduled_tasks/{id} not found"))?;
+        if asked.is_some()
+            && let Some(task) = scheduled_tasks.pop()
+        {
             return Ok(self.scrub(&json!({"now_ms": now_ms, "scheduled_tasks": [task]})));
         }
 
         let habit_records = self.store.list(KIND_HABITS).map_err(|e| e.to_string())?;
         let mut habits = Vec::new();
         for rec in habit_records {
+            if asked.is_some_and(|id| id != rec.id) {
+                continue;
+            }
             let title = rec
                 .body
                 .get("title")
@@ -467,19 +530,44 @@ impl ScheduleTools {
             let last_receipt = self.store.latest_habit_receipt(&rec.id).ok().flatten();
             let due = self.store.habit_due(&rec, now_ms);
             let (cadence, effective_last, next_run_ms) = (due.cadence, due.last_ms, due.next_ms);
+            let last_run_utc = effective_last.map(format_iso8601_utc);
+            let next_run_utc = next_run_ms.map(format_iso8601_utc);
+            let machine = rec.body["frontmatter"]["machine"].as_str().map(machine);
+            let after_activity_minutes = due.after_activity_ms.map(|ms| ms / 60_000);
+            if asked.is_none() {
+                habits.push(said(json!({
+                    "id": rec.id,
+                    "title": self.brief(&title),
+                    "status": status,
+                    "cadence": cadence,
+                    "machine": machine,
+                    "after_activity_minutes": after_activity_minutes,
+                    "last_run_utc": last_run_utc,
+                    "last_outcome": last_receipt.map(|r| r.outcome),
+                    "next_run_utc": next_run_utc,
+                })));
+                continue;
+            }
             habits.push(json!({
                 "id": rec.id,
                 "title": title,
                 "status": status,
                 "cadence": cadence,
-                "machine": rec.body["frontmatter"]["machine"].as_str().map(machine),
-                "after_activity_minutes": due.after_activity_ms.map(|ms| ms / 60_000),
+                "machine": machine,
+                "after_activity_minutes": after_activity_minutes,
                 "last_run_ms": effective_last,
-                "last_run_utc": effective_last.map(format_iso8601_utc),
+                "last_run_utc": last_run_utc,
                 "next_run_ms": next_run_ms,
-                "next_run_utc": next_run_ms.map(format_iso8601_utc),
+                "next_run_utc": next_run_utc,
                 "last_receipt": last_receipt,
             }));
+        }
+
+        if let Some(id) = asked {
+            let habit = habits
+                .pop()
+                .ok_or_else(|| format!("no scheduled task or habit `{id}` found"))?;
+            return Ok(self.scrub(&json!({"now_ms": now_ms, "habits": [habit]})));
         }
 
         let mut payload = json!({
@@ -783,12 +871,12 @@ impl ToolExecutor for ScheduleTools {
             .with_effect(Effect::Write, false),
             ToolDescriptor::new(
                 "list_scheduled_tasks",
-                "List scheduled tasks that aren't over, and habits, with each one's next run, latest receipt and the `machine` it belongs to, and the pause flag. Watches (`shell` with wake_on, or on_event) are tasks with status `watching` and a `watch` saying what they wait for. One another machine runs says `ended` once it is over there, or `unknown` while that machine can't be heard. `left_out` counts the tasks that are over.",
+                "List scheduled tasks that aren't over, and habits, in brief: each one's next run, how it last went and the `machine` it belongs to, and the pause flag. Text ending in `…` is cut; `id` shows one whole. Watches (`shell` with wake_on, or on_event) are tasks with status `watching` and a `watch` saying what they wait for. One another machine runs says `ended` once it is over there, or `unknown` while that machine can't be heard. `left_out` counts the tasks that are over.",
                 json!({
                     "type": "object",
                     "properties": {
                         "include_completed": {"type": "boolean", "description": "Also list tasks that are over (completed, cancelled, failed, interrupted, ended), in brief: id, title, status, last run and machine. Default `false`."},
-                        "id": {"type": "string", "description": "Show only this task, whole, whether or not it is over."}
+                        "id": {"type": "string", "description": "Show only this task or habit, whole, with its latest receipt, whether or not it is over."}
                     }
                 }),
             )
