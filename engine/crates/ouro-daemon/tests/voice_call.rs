@@ -362,7 +362,17 @@ fn a_family_turn_places_a_call_and_hears_whether_they_picked_up() {
     )));
     let (error, refused) = w.call(Trust::Family, json!({"to": "555-0142"}));
     assert!(error);
-    assert!(refused.contains("E.164"), "{refused}");
+    assert!(
+        refused.contains("E.164") && !refused.contains("rung"),
+        "{refused}"
+    );
+    // When it can't say whether it dialed, the agent hears what that means.
+    w.answers(Err(RpcError::new(
+        code::UNCONFIRMED,
+        "could not reach Twilio",
+    )));
+    let (_, unsure) = w.call(Trust::Family, json!({"to": "+15550145"}));
+    assert!(unsure.contains("may have rung"), "{unsure}");
 }
 
 #[test]

@@ -124,7 +124,7 @@ struct Note {
     /// Those with files too.
     #[serde(default)]
     takes_files: bool,
-    /// And phones for one.
+    /// It can phone someone now, and its build does so for another machine.
     #[serde(default)]
     takes_phone_calls: bool,
     /// The watches it keeps that aren't over. A build that doesn't say takes no call to end one.
@@ -146,6 +146,8 @@ struct GivenUp {
 pub struct Here {
     /// The connected senses.
     pub senses: Vec<String>,
+    /// Whether it can phone someone.
+    pub phones: bool,
     /// The session of each chat turn under way and how far it is, by its key.
     pub sessions: HashMap<String, (String, Progress)>,
     /// How far each other turn is, by its session.
@@ -160,6 +162,7 @@ impl Here {
     pub fn of(daemon: &Daemon, host: Option<&Host>) -> Self {
         Self {
             senses: Vec::new(),
+            phones: host.is_some_and(crate::hands::tools::phones),
             sessions: host.map(Host::running_sessions).unwrap_or_default(),
             others: daemon.steering.progress(),
             asking: host.map(Host::chats_asking).unwrap_or_default(),
@@ -798,7 +801,7 @@ impl Copies {
             teams: here.teams,
             takes_calls: self.calls.made_here(),
             takes_files: self.calls.made_here(),
-            takes_phone_calls: self.calls.made_here(),
+            takes_phone_calls: self.calls.made_here() && here.phones,
             watches: self.calls.made_here().then_some(watches),
         })
     }
