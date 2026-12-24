@@ -143,7 +143,9 @@ pub(crate) fn tell(
     let mut doubted: Vec<Member> = was_red.iter().map(|(m, _)| m.clone()).collect();
     doubted.dedup();
     if !doubted.is_empty() {
-        for (m, lines) in again(&doubted) {
+        // A second look that got no report says nothing about what the first one read.
+        let reported = |(_, lines): &(Member, Vec<Line>)| !lines.iter().any(|l| l.area == "doctor");
+        for (m, lines) in again(&doubted).into_iter().filter(reported) {
             if let Some(read) = results.iter_mut().find(|(r, _)| *r == m) {
                 read.1 = lines;
             }
@@ -151,11 +153,11 @@ pub(crate) fn tell(
     }
     let results = &*results;
     let (mut fresh, cleared) = news(results, &told);
-    // Red both times, though a fault may word itself anew. A look that got no report (`doctor`)
-    // can't tell which of its lines the other saw.
+    // Red both times, though a fault may word itself anew. A first look that got no report
+    // (`doctor`) can't say which of these it would have seen.
     fresh.retain(|(_, m, l)| {
         let mut seen = was_red.iter().filter(|(was, _)| was == *m);
-        seen.any(|(_, area)| *area == l.area || area == "doctor" || l.area == "doctor")
+        seen.any(|(_, area)| *area == l.area || area == "doctor")
     });
     let last_run = std::fs::metadata(&path).and_then(|m| m.modified()).ok();
     let restarted = booted_ms.filter(|&at| last_run.is_some_and(|last| at > ms(last)));
@@ -663,17 +665,19 @@ mod tests {
     #[test]
     fn a_red_that_words_itself_anew_or_that_only_one_look_could_read_is_still_sent() {
         let of = |area: &str, says: &str| vec![(member("slugger"), vec![line(area, false, says)])];
-        for (first, second) in [
-            (of("lanes", "timed out"), of("lanes", "connection refused")),
-            (of("doctor", "no answer in 90 s"), of("mail", "mail is off")),
-            (of("mail", "mail is off"), of("doctor", "no answer in 90 s")),
+        let silent = of("doctor", "no answer in 90 s");
+        for (first, second, sent) in [
+            (of("lanes", "timed out"), of("lanes", "refused"), "refused"),
+            (silent.clone(), of("mail", "mail is off"), "mail is off"),
+            (of("mail", "mail is off"), silent.clone(), "mail is off"),
+            (silent.clone(), silent, "no answer in 90 s"),
         ] {
             let runs = Runs {
                 home: tempfile::tempdir().unwrap(),
                 sent: Default::default(),
             };
             assert_eq!(runs.run(None, &first, &second)["new_red"], 1);
-            assert!(runs.sent.borrow()[0].contains(&second[0].1[0].says));
+            assert!(runs.sent.borrow()[0].contains(sent));
         }
         // Two entries of one name are two agents: each keeps its own lines.
         let there = Member {

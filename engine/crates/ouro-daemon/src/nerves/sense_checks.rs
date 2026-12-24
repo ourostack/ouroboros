@@ -174,10 +174,11 @@ pub fn check(
         .map(|(id, _)| {
             let activity = read_activity(db, id, now_ms);
             let found = verdict(id, live, &restart, activity, now_ms, redactor);
-            let off_here = live.is_some_and(|live| live["paused"] != true)
-                && found.problem.as_ref().is_some_and(|p| {
-                    matches!(p.code, codes::SENSE_DISCONNECTED | codes::SENSE_PAUSED)
-                });
+            // One connected here gets the messages that come here, even paused.
+            let off_here = live.is_some_and(|live| {
+                let entry = live_entry(live, id).unwrap_or(&Value::Null);
+                live["paused"] != true && entry["connected"] != true
+            });
             match off_here.then(|| copy_with(&copies, id)).flatten() {
                 None => found,
                 Some((machine, true)) => SenseVerdict {
@@ -881,17 +882,15 @@ mod tests {
             assert_eq!(nobody.problem.unwrap().code, codes::SENSE_DISCONNECTED);
             assert_eq!(nobody.runs_on, None);
         }
-        // Turned off by pausing it here is off here too; pausing the whole agent is something else.
-        let held = json!([{"id": "imessage", "connected": true, "paused": true}]);
-        let one = run(
-            Some(&live(held.clone(), false)),
-            false,
-            true,
-            json!(["imessage"]),
-        );
-        assert!(one.ok());
-        let all = run(Some(&live(held, true)), false, true, json!(["imessage"]));
-        assert_eq!(all.problem.unwrap().code, codes::SENSE_PAUSED);
+        // Paused, it is off here too, unless it is still connected: messages may come only here.
+        let held = |connected: bool, all: bool| {
+            let sense = json!([{"id": "imessage", "connected": connected, "paused": true}]);
+            run(Some(&live(sense, all)), false, true, json!(["imessage"]))
+        };
+        assert!(held(false, false).ok());
+        for red in [held(true, false), held(false, true)] {
+            assert_eq!(red.problem.unwrap().code, codes::SENSE_PAUSED);
+        }
 
         // Unheard of, it is red, and still not this machine's to start.
         let copies = json!([{"name": "new-mac", "here": false, "alive": false, "stopped": false,
