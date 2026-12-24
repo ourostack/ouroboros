@@ -146,7 +146,7 @@ pub(crate) fn last_failure(bundle: &Path) -> Option<Diagnostic> {
 }
 
 /// Polls `done` until it answers true or `limit` passes; whether it did.
-pub(crate) fn wait(limit: Duration, pause: Duration, done: impl Fn() -> bool) -> bool {
+pub(crate) fn wait(limit: Duration, pause: Duration, mut done: impl FnMut() -> bool) -> bool {
     let give_up = Instant::now() + limit;
     loop {
         if done() {

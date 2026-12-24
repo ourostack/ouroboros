@@ -4,12 +4,20 @@ use serde_json::{Deserializer, Value};
 use std::ops::Range;
 use std::path::Path;
 
-/// Turns `sense` on in the `agent.json` of the bundle at `root`; whether that changed the file.
-pub fn enable_sense(root: &Path, sense: &str) -> Result<bool, String> {
+/// Turns `sense` on in the `agent.json` of the bundle at `root`, with one text setting of its own
+/// when there is one; whether that changed the file.
+pub fn enable_sense(
+    root: &Path,
+    sense: &str,
+    setting: Option<(&str, &str)>,
+) -> Result<bool, String> {
     let path = root.join("agent.json");
     let text = std::fs::read_to_string(&path)
         .map_err(|e| format!("could not read {}: {e}", path.display()))?;
-    let new = with_sense_on(&text, sense)?;
+    let mut new = with_sense_on(&text, sense)?;
+    if let Some((key, value)) = setting {
+        new = with_setting(&new, sense, key, value);
+    }
     if new == text {
         return Ok(false);
     }
@@ -45,6 +53,24 @@ fn with_sense_on(text: &str, sense: &str) -> Result<String, String> {
         },
     };
     Ok(format!("{bom}{edited}"))
+}
+
+/// `text`, an `agent.json` where `sense` is on, with that sense's setting `key` as `value`.
+fn with_setting(text: &str, sense: &str, key: &str, value: &str) -> String {
+    let value = Value::String(value.into()).to_string();
+    let named = format!("{}: {value}", Value::String(key.into()));
+    let top = text.find('{').unwrap_or_default();
+    let entry = member(text, top, "senses").and_then(|all| member(text, all.start, sense));
+    match entry {
+        None => text.into(),
+        Some(entry) if !text[entry.clone()].starts_with('{') => {
+            replace(text, entry, &format!(r#"{{"enabled": true, {named}}}"#))
+        }
+        Some(entry) => match member(text, entry.start, key) {
+            Some(old) => replace(text, old, &value),
+            None => insert(text, entry.start, &named),
+        },
+    }
 }
 
 fn replace(text: &str, at: Range<usize>, with: &str) -> String {
@@ -131,6 +157,22 @@ mod tests {
             let edited = with_sense_on(before, "telegram").unwrap();
             assert_eq!(edited, after);
             assert_eq!(with_sense_on(&edited, "telegram").unwrap(), edited);
+        }
+        for (before, after) in [
+            (
+                "\u{feff}{\"senses\": {\"a2a\": true}}",
+                "\u{feff}{\"senses\": {\"a2a\": {\"enabled\": true, \"listen\": \"[::1]:9\"}}}",
+            ),
+            (
+                r#"{"senses":{"a2a":{"listen":1,"enabled":true}}}"#,
+                r#"{"senses":{"a2a":{"listen":"[::1]:9","enabled":true}}}"#,
+            ),
+            (
+                r#"{"senses":{"a2a":{"enabled":true}}}"#,
+                r#"{"senses":{"a2a":{"listen": "[::1]:9", "enabled":true}}}"#,
+            ),
+        ] {
+            assert_eq!(with_setting(before, "a2a", "listen", "[::1]:9"), after);
         }
         assert!(with_sense_on("[]", "telegram").is_err());
         assert!(with_sense_on("{", "telegram").is_err());

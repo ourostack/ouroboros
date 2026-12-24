@@ -425,6 +425,39 @@ function rootOwnedIdentity(sodium: Sodium, filePath: string, file: IdentityFile 
 }
 
 /**
+ * Sees to it that ouro-v2 answers as the agent others already know, before its A2A sense first runs: that sense uses whatever
+ * key is in this machine's store, and makes one when none is known. The v1 key is copied there when it is the one others
+ * know. `v1Config` reads this machine's v1 config, and is asked only when the key in the store doesn't settle it.
+ * A key that would change who the agent is throws, with nothing changed.
+ * One kept off the keychain (`sense-a2a identity --keep-off-keychain`) is ouro-v2's own affair: its sense uses that and no other.
+ */
+export async function keepA2AIdentityForV2(
+  agentName: string,
+  agentRoot: string,
+  homeDir: string,
+  v1Config: () => Promise<RuntimeCredentialConfig>,
+): Promise<{ copiedTo?: string; v1Config?: RuntimeCredentialConfig }> {
+  if (fs.existsSync(path.join(homeDir, ".ouro-cli", "a2a", "identities", `${agentName}.identity`))) return {}
+  const sodium = await ready()
+  const slot = a2aKeySlot(agentName)
+  const kept = slot.read()
+  const keptDid = kept === null ? null : deriveIdentity(sodium, decodeSeed(kept)).did
+  const published = readPublishedA2ADid(agentRoot)
+  if (keptDid && published) {
+    if (keptDid === published) return {}
+    throw new Error(`${agentName} publishes ${published}, but ${slot.describe} keeps the key of ${keptDid}, so other agents would no longer know it. Nothing was changed. If ${published} is the one they know, delete that key; its own comes back from its vault.`)
+  }
+  const config = await v1Config()
+  const seed = readStoredA2ASeed(config)
+  if (!seed) return { v1Config: config }
+  const own = deriveIdentity(sodium, decodeSeed(seed))
+  // The key was changed since on ouro-v2, which finds the newer one in the vault itself.
+  if (published && published !== own.did) return { v1Config: config }
+  const copiedTo = await copyA2AIdentityForV2(agentName, own)
+  return { v1Config: config, ...(keptDid ? {} : { copiedTo }) }
+}
+
+/**
  * Copies this agent's key from its vault to where v2's `sense-a2a --agent-name <agent>` looks, so the agent keeps its DID
  * when it moves to v2. The vault keeps its copy.
  */

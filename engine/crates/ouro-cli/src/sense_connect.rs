@@ -1,11 +1,12 @@
-//! `ouro-v2 senses --connect telegram`: gives an agent a Telegram bot of its own, with the job
-//! that listens for it. Running it again with a new token replaces the old one.
+//! `ouro-v2 senses --connect <channel>`: sets a channel up with the job that listens for it.
+//! Telegram gets a bot of its own, and running it again with a new token replaces the old one.
+//! A2A gets an address other agents can write to, and running it again can change that address.
 
 use crate::ax::{AxRef, OutcomeBuilder, OutcomeState, Postcondition};
 use crate::backup_cli::reply;
 use crate::restart_cli::{self, COMES_BACK, answering_since, turns_running, wait};
 use crate::{ExecResult, failure, live_client_for, next_step};
-use ouro_core::ouro_cli::agent_word;
+use ouro_core::ouro_cli::{agent_word, shell_word};
 use ouro_daemon::Daemon;
 use ouro_daemon::control_api::read_descriptor;
 use ouro_daemon::credentials::{KeychainBackend, OsKeychain};
@@ -14,6 +15,7 @@ use ouro_daemon::heart::launchd::{self, Runner, Service};
 use ouro_daemon::nerves::sense_checks::copy_with;
 use ouro_daemon::sense_bridge::ensure_sense_token;
 use serde_json::{Value, json};
+use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -27,14 +29,75 @@ const HEARS: Duration = Duration::from_secs(240);
 /// 20 min: Claude 12-24, a copy on its own writes a note every 15 minutes; a guess.
 const LATELY_S: u64 = 20 * 60;
 
+/// Where an agent's card is on the address it is reached at.
+const CARD: &str = "/.well-known/agent-card.json";
+
 /// What stopped it, and what to do.
 type Stop = (String, String);
 
+/// A channel this sets up.
+struct Channel {
+    /// What its sense is called; its program is `sense-<id>`.
+    id: &'static str,
+    /// What people call it.
+    name: &'static str,
+    /// The options its job is written with. A job at its place with any other was set up by hand.
+    options: &'static [&'static str],
+    /// How to change a job set up by hand.
+    by_hand: &'static str,
+    /// What to try when it is set up and does not work.
+    stuck: &'static str,
+}
+
+const TELEGRAM_BOT: Channel = Channel {
+    id: "telegram",
+    name: "Telegram",
+    options: &["--bot-token-keychain", "--offset-file"],
+    by_hand: "to change its bot, put the new token in the file that job names",
+    stuck: "stop any other program that uses this bot",
+};
+
+const AGENTS: Channel = Channel {
+    id: "a2a",
+    name: "A2A",
+    options: &["--agent-name", "--listen", "--public-url", "--seen-dir"],
+    by_hand: "to change its address, edit that job",
+    stuck: "unlock the login keychain, where its key is",
+};
+
+/// Gives the agent the Telegram bot `token` belongs to.
 pub(crate) fn telegram(daemon: &Daemon, token: Result<impl AsRef<str>, String>) -> ExecResult {
+    set_up(daemon, &TELEGRAM_BOT, String::new(), |here| match token {
+        Ok(token) => here.telegram(token.as_ref().trim()),
+        Err(problem) => Err((problem, here.again())),
+    })
+}
+
+/// Lets other agents write to this one, on `listen` here and at `public` from where they are.
+pub(crate) fn a2a(daemon: &Daemon, listen: &str, public: Option<&str>) -> ExecResult {
+    let mut asked = String::new();
+    if let Ok(at) = listen.parse::<SocketAddr>() {
+        asked = format!(" --host {} --port {}", at.ip(), at.port());
+    }
+    if let Some(public) = public {
+        asked = format!("{asked} --public-url {}", shell_word(public));
+    }
+    set_up(daemon, &AGENTS, asked, |here| here.a2a(listen, public))
+}
+
+fn set_up(
+    daemon: &Daemon,
+    channel: &Channel,
+    asked: String,
+    how: impl FnOnce(&Connect) -> Result<ExecResult, Stop>,
+) -> ExecResult {
     let bundle = daemon.bundle().root();
     let agent = daemon.bundle().agent.name.as_str();
     let bin = crate::updater::default_install_dir().unwrap_or_default();
     let here = Connect {
+        channel,
+        asked,
+        card: &|url| card(url),
         run: &launchd::system,
         keychain: &OsKeychain,
         api: TELEGRAM,
@@ -65,18 +128,22 @@ pub(crate) fn telegram(daemon: &Daemon, token: Result<impl AsRef<str>, String>) 
     if !cfg!(target_os = "macos") {
         return here.failed((
             "this sets up a launchd job, so it only works on a Mac".into(),
-            "run `sense-telegram` under this system's own service manager; \
-             docs/migrations/v1-to-v2-cutover.md in ourostack/ouroboros has its options"
-                .into(),
+            format!(
+                "run `{}` under this system's own service manager; \
+                 docs/migrations/v1-to-v2-cutover.md in ourostack/ouroboros has its options",
+                here.program()
+            ),
         ));
     }
-    match token {
-        Ok(token) => here.telegram(token.as_ref().trim()),
-        Err(problem) => here.failed((problem, here.again())),
-    }
+    how(&here).unwrap_or_else(|stop| here.failed(stop))
 }
 
 struct Connect<'a> {
+    channel: &'a Channel,
+    /// The options of `ouro connect` that ask for this again, each after a space.
+    asked: String,
+    /// The agent card at an address, when one is there.
+    card: &'a dyn Fn(&str) -> Option<Value>,
     run: Runner<'a>,
     keychain: &'a dyn KeychainBackend,
     api: &'a str,
@@ -100,16 +167,181 @@ struct Connect<'a> {
     holds: Duration,
 }
 
+/// What holds once nothing stands in the way of setting a channel up.
+struct Ready {
+    /// The daemon has this sense already, so it needs no restart.
+    bound: bool,
+    by_launchd: bool,
+    busy: bool,
+}
+
 impl Connect<'_> {
-    fn telegram(&self, token: &str) -> ExecResult {
-        match self.connect(token) {
-            Ok(out) => out,
-            Err(stop) => self.failed(stop),
+    fn telegram(&self, token: &str) -> Result<ExecResult, Stop> {
+        let ready = self.ready()?;
+        let bot = self.bot(token)?;
+        let service = format!("ouroboros-v2.{}", self.agent);
+        self.keychain.set(&service, ACCOUNT, token).map_err(|e| {
+            (
+                format!("the token was not saved in the keychain: {e}"),
+                "unlock the login keychain, then run this again; nothing was changed".into(),
+            )
+        })?;
+        let half = |problem: String| {
+            (
+                format!("the bot's token is saved, and the rest is not done: {problem}"),
+                self.again(),
+            )
+        };
+        ouro_daemon::agent_json::enable_sense(self.bundle, "telegram", None).map_err(half)?;
+        // Each bot numbers its own messages, so another bot's place would skip some of this one's.
+        let id = token.split(':').next().unwrap_or_default();
+        let offset = self.own().join(format!("offset-{id}"));
+        let offset = offset.to_string_lossy();
+        self.start_job(&["--bot-token-keychain", &service, "--offset-file", &offset])
+            .map_err(half)?;
+        let data = json!({
+            "sense": "telegram",
+            "bot": format!("@{bot}"),
+            "url": format!("https://t.me/{bot}"),
+        });
+        if self.taken(&ready).map_err(half)? {
+            return Ok(self.queued(&format!("@{bot}"), data));
         }
+        self.listens()?;
+        let agent = agent_word(self.bundle);
+        let text = format!(
+            "`{}` is on Telegram as @{bot}. It holds messages from people it doesn't know: send it one, then tell it in `ouro chat {agent}` that it was you.",
+            self.agent
+        );
+        Ok(self.outcome(OutcomeState::Done, data, text))
     }
 
-    fn connect(&self, token: &str) -> Result<ExecResult, Stop> {
-        let program = self.bin.join("sense-telegram");
+    fn a2a(&self, listen: &str, public: Option<&str>) -> Result<ExecResult, Stop> {
+        let at: SocketAddr = listen.parse().map_err(|_| {
+            (
+                format!(
+                    "`{listen}` is not an IP address and a port to listen on; nothing was changed"
+                ),
+                "give `--host` an address of this Mac, such as 127.0.0.1".into(),
+            )
+        })?;
+        let here = match at.ip() {
+            ip if ip.is_unspecified() => SocketAddr::new(IpAddr::from([127, 0, 0, 1]), at.port()),
+            _ => at,
+        };
+        if let Some(public) = public
+            && !reachable(public)
+        {
+            return Err((
+                format!(
+                    "other agents only write to an https address, so not to {public}; nothing was changed"
+                ),
+                "give `--public-url` the https address that leads here, such as your tunnel's"
+                    .into(),
+            ));
+        }
+        let ready = self.ready()?;
+        let job = self.job_options();
+        let before = |option: &str| {
+            let at = job.iter().position(|a| a == option)?;
+            job.get(at + 1).cloned()
+        };
+        // The address of this Mac alone follows the port, so only one from outside is kept.
+        let kept = before("--public-url").filter(|url| !on_this_mac(url));
+        let relay = self.relay();
+        let public = public.map(str::to_string).or(kept);
+        if public.is_none() && relay.is_none() && !here.ip().is_loopback() {
+            return Err((
+                format!(
+                    "agents elsewhere can't write to http://{here}, which is not https; nothing was changed"
+                ),
+                "add `--public-url` with the https address that leads there".into(),
+            ));
+        }
+        let url = public.or_else(|| relay.is_none().then(|| format!("http://{here}")));
+        let now = before("--listen").and_then(|now| now.parse::<SocketAddr>().ok());
+        // The job this replaces has the port until it stops.
+        let own_port = now.is_some_and(|now| now.port() == at.port());
+        if !(own_port && self.job()?.loaded(self.run)) {
+            free_to_listen(at, here)?;
+        }
+
+        let half = |problem: String| (format!("it is half set up: {problem}"), self.again());
+        ouro_daemon::agent_json::enable_sense(self.bundle, "a2a", Some(("listen", listen)))
+            .map_err(half)?;
+        let seen = self.own().join("seen");
+        let seen = seen.to_string_lossy();
+        let mut options = vec!["--agent-name", self.agent, "--listen", listen];
+        options.extend(["--seen-dir", &seen]);
+        if let Some(url) = &url {
+            options.extend(["--public-url", url]);
+        }
+        self.start_job(&options).map_err(half)?;
+        let mut data = json!({
+            "sense": "a2a",
+            "url": url,
+            "card": url.as_deref().map(card_at),
+            "relay": relay,
+        });
+        if self.taken(&ready).map_err(half)? {
+            return Ok(self.queued("A2A", data));
+        }
+        self.listens()?;
+        // The job before this one may still answer for a moment, with its own address.
+        let local = format!("http://{here}");
+        let mut mine = None;
+        let answers = wait(self.limit, self.pause, || {
+            mine = (self.card)(&local).filter(|card| card["url"] == json!(url));
+            mine.is_some()
+        });
+        if !answers {
+            return Err(self.stuck(&format!("nothing gives its card at {local}")));
+        }
+        data["did"] = mine.unwrap_or_default()["did"].take();
+        let did = data["did"].as_str().unwrap_or_default();
+        let agent = self.agent;
+        let text = match (&url, &relay) {
+            (None, Some(relay)) => format!(
+                "Other agents can write to `{agent}` through the relay {relay}. Give them that address and its DID, {did}."
+            ),
+            (Some(url), _) if on_this_mac(url) => format!(
+                "Agents on this Mac can write to `{agent}`. Give them its card, {}. For agents on other machines, run `{} --public-url <https address that leads to {here}>`.",
+                card_at(url),
+                self.command()
+            ),
+            (url, _) => {
+                let card = card_at(url.as_deref().unwrap_or_default());
+                match (self.card)(&card).is_some_and(|seen| seen["did"] == data["did"]) {
+                    true => {
+                        format!("Other agents can write to `{agent}`. Give them its card, {card}.")
+                    }
+                    false => format!(
+                        "`{agent}` listens on {here}, and its card did not come back from {card} when asked from this Mac. Check that the address leads to {here}; then give other agents that card."
+                    ),
+                }
+            }
+        };
+        Ok(self.outcome(OutcomeState::Done, data, text))
+    }
+
+    /// The relay the agent collects its messages from, when it has one.
+    fn relay(&self) -> Option<String> {
+        let peers = std::fs::read(self.own().join("peers.json")).ok()?;
+        let peers: Value = serde_json::from_slice(&peers).ok()?;
+        peers["relay"].as_str().map(str::to_string)
+    }
+
+    fn program(&self) -> String {
+        format!("sense-{}", self.channel.id)
+    }
+
+    /// Where the sense keeps its own files.
+    fn own(&self) -> PathBuf {
+        self.bundle.join("state/senses").join(self.channel.id)
+    }
+
+    fn ready(&self) -> Result<Ready, Stop> {
+        let program = self.bin.join(self.program());
         if !program.is_file() {
             return Err((
                 format!("{} is not installed", program.display()),
@@ -122,10 +354,13 @@ impl Connect<'_> {
         if bound && !self.job()?.loaded(self.run) {
             return Err((
                 format!(
-                    "Telegram already runs for `{}`, started by hand; nothing was changed",
-                    self.agent
+                    "{} already runs for `{}`, started by hand; nothing was changed",
+                    self.channel.name, self.agent
                 ),
-                "to have it set up here, stop that `sense-telegram`, then run this again".into(),
+                format!(
+                    "to have it set up here, stop that `{}`, then run this again",
+                    self.program()
+                ),
             ));
         }
         if !bound {
@@ -146,56 +381,45 @@ impl Connect<'_> {
         if !bound {
             self.would_come_back(by_launchd)?;
         }
-        let bot = self.bot(token)?;
+        Ok(Ready {
+            bound,
+            by_launchd,
+            busy,
+        })
+    }
 
-        let service = format!("ouroboros-v2.{}", self.agent);
-        self.keychain.set(&service, ACCOUNT, token).map_err(|e| {
-            (
-                format!("the token was not saved in the keychain: {e}"),
-                "unlock the login keychain, then run this again; nothing was changed".into(),
+    /// Has the daemon take the sense, with a restart when it needs one; whether that is still to
+    /// come, because the agent was busy.
+    fn taken(&self, ready: &Ready) -> Result<bool, String> {
+        if ready.bound {
+            return Ok(false);
+        }
+        let old = (self.started)();
+        (self.restart)(ready.by_launchd).map_err(|e| {
+            format!(
+                "`{}` has to restart to take it, and did not: {e}",
+                self.agent
             )
         })?;
-        let half = |problem: String| {
-            (
-                format!("the bot's token is saved, and the rest is not done: {problem}"),
-                self.again(),
-            )
-        };
-        ouro_daemon::agent_json::enable_sense(self.bundle, "telegram").map_err(half)?;
-        // Each bot numbers its own messages, so another bot's place would skip some of this one's.
-        let id = token.split(':').next().unwrap_or_default();
-        self.start_job(&program, &service, &format!("offset-{id}"))
-            .map_err(half)?;
-        if !bound {
-            let old = (self.started)();
-            (self.restart)(by_launchd).map_err(|e| {
-                half(format!(
-                    "`{}` has to restart to take it, and did not: {e}",
-                    self.agent
-                ))
-            })?;
-            if busy {
-                let text = format!(
-                    "@{bot} is set up. `{}` is restarting to take it, which cuts off the turns it is running, yours too if this is one; it goes on with each from its last saved step.",
-                    self.agent
-                );
-                return Ok(self.outcome(OutcomeState::Queued, &bot, text));
-            }
-            if !wait(self.limit, self.pause, || (self.started)() > old) {
-                return Err(half(format!(
-                    "`{}` was restarted and has not answered in {} seconds",
-                    self.agent,
-                    self.limit.as_secs()
-                )));
-            }
+        if ready.busy {
+            return Ok(true);
         }
-        self.listens()?;
-        let agent = agent_word(self.bundle);
+        if wait(self.limit, self.pause, || (self.started)() > old) {
+            return Ok(false);
+        }
+        Err(format!(
+            "`{}` was restarted and has not answered in {} seconds",
+            self.agent,
+            self.limit.as_secs()
+        ))
+    }
+
+    fn queued(&self, what: &str, data: Value) -> ExecResult {
         let text = format!(
-            "`{}` is on Telegram as @{bot}. It holds messages from people it doesn't know: send it one, then tell it in `ouro chat {agent}` that it was you.",
+            "{what} is set up. `{}` is restarting to take it, which cuts off the turns it is running, yours too if this is one; it goes on with each from its last saved step.",
             self.agent
         );
-        Ok(self.outcome(OutcomeState::Done, &bot, text))
+        self.outcome(OutcomeState::Queued, data, text)
     }
 
     /// Two copies could answer the same person, so another machine that has it keeps it.
@@ -207,8 +431,8 @@ impl Connect<'_> {
         let unknown = |why: &str, fix: String| {
             Err((
                 format!(
-                    "`{}` {why}, so another machine may have it on Telegram; nothing was changed",
-                    self.agent
+                    "`{}` {why}, so another machine may have it on {}; nothing was changed",
+                    self.agent, self.channel.name
                 ),
                 fix,
             ))
@@ -224,7 +448,7 @@ impl Connect<'_> {
             all.retain(|c| c["seen_s_ago"].as_u64().is_some_and(|s| s < LATELY_S));
             all
         };
-        let other = || copy_with(&json!(lately()), "telegram").map(|(machine, _)| machine);
+        let other = || copy_with(&json!(lately()), self.channel.id).map(|(machine, _)| machine);
         // One that stopped just now may only be restarting, and then has it again.
         let may_return = || {
             lately().iter().any(|c| {
@@ -237,8 +461,8 @@ impl Connect<'_> {
         let mut heard = hears();
         if !heard && other().is_none() {
             eprintln!(
-                "Checking whether another machine has `{}` on Telegram; this can take a few minutes.",
-                self.agent
+                "Checking whether another machine has `{}` on {}; this can take a few minutes.",
+                self.agent, self.channel.name
             );
             wait(self.hears_limit, self.pause, || {
                 hears() || other().is_some()
@@ -248,10 +472,10 @@ impl Connect<'_> {
         if let Some(machine) = other() {
             return Err((
                 format!(
-                    "`{}` is on Telegram from {machine}; nothing was changed",
-                    self.agent
+                    "`{}` is on {} from {machine}; nothing was changed",
+                    self.agent, self.channel.name
                 ),
-                format!("leave it off here, or run this on {machine} to change its bot"),
+                format!("leave it off here, or run this on {machine} to change it"),
             ));
         }
         let doctor = format!(
@@ -324,33 +548,46 @@ impl Connect<'_> {
     }
 
     fn label(&self) -> String {
-        format!("{}.telegram", launchd::label_for(self.agent))
+        format!("{}.{}", launchd::label_for(self.agent), self.channel.id)
     }
 
-    /// Telegram gives a bot's messages to one program, so a job someone else set up stays as it is.
+    /// The command line of the job at this channel's own place, when there is one.
+    fn job_options(&self) -> Vec<String> {
+        let plist = self.plist();
+        let args = ["-convert", "json", "-o", "-", &plist.to_string_lossy()];
+        let text = (self.run)("plutil", &args).unwrap_or_default();
+        launchd::plist_arguments(&text).unwrap_or_default()
+    }
+
+    /// Only one program can have the channel, so a job someone else set up stays as it is.
     fn nothing_else_listens(&self) -> Result<(), Stop> {
         let mine = self.plist();
-        let ours = |plist: &Path| {
-            let args = ["-convert", "json", "-o", "-", &plist.to_string_lossy()];
-            let args = (self.run)("plutil", &args).ok();
-            let args = args.and_then(|text| launchd::plist_arguments(&text));
-            args.is_some_and(|args| args.iter().any(|a| a == "--bot-token-keychain"))
+        let ours = || {
+            let args = self.job_options();
+            let mut options = args.iter().filter(|a| a.starts_with("--"));
+            let common = ["--sense-socket", "--token-file"];
+            let known = |a: &str| common.contains(&a) || self.channel.options.contains(&a);
+            !args.is_empty() && options.all(|a| known(a))
         };
         let jobs = launchd::defined_senses(self.run, self.agents_dir, self.bundle);
         let mut found = jobs
             .into_iter()
-            .filter(|(id, _)| id == "telegram")
+            .filter(|(id, _)| id == self.channel.id)
             .map(|(_, service)| service.plist)
             .chain(mine.exists().then(|| mine.clone()));
-        match found.find(|plist| *plist != mine || !ours(plist)) {
+        match found.find(|plist| *plist != mine || !ours()) {
             None => Ok(()),
             Some(plist) => Err((
                 format!(
-                    "{} already runs Telegram for `{}`, set up by hand; nothing was changed",
+                    "{} already runs {} for `{}`, set up by hand; nothing was changed",
                     plist.display(),
+                    self.channel.name,
                     self.agent
                 ),
-                "to change its bot, put the new token in the file that job names; to have it set up here, unload that job and move its file away, then run this again".into(),
+                format!(
+                    "{}; to have it set up here, unload that job and move its file away, then run this again",
+                    self.channel.by_hand
+                ),
             )),
         }
     }
@@ -399,24 +636,27 @@ impl Connect<'_> {
         Ok(bot)
     }
 
-    /// Writes the job that listens for the bot and has launchd run it, in place of an earlier one.
-    fn start_job(&self, program: &Path, service: &str, offset: &str) -> Result<(), String> {
-        let (token, _) = ensure_sense_token(self.bundle, "telegram").map_err(|e| e.to_string())?;
-        let state = self.bundle.join("state");
-        let own = state.join("senses/telegram");
+    /// Writes the job that runs the sense with `options` and has launchd run it, in place of an
+    /// earlier one.
+    fn start_job(&self, options: &[&str]) -> Result<(), String> {
+        let (token, _) =
+            ensure_sense_token(self.bundle, self.channel.id).map_err(|e| e.to_string())?;
+        let own = self.own();
         let (plist, source) = (self.plist(), own.join("job.json"));
         let io = |e: std::io::Error| format!("can't write {}: {e}", plist.display());
         std::fs::create_dir_all(&own).map_err(io)?;
         std::fs::create_dir_all(self.agents_dir).map_err(io)?;
+        let mut command = vec![
+            json!(self.bin.join(self.program())),
+            json!("--sense-socket"),
+            json!(self.bundle.join("state/sense.sock")),
+            json!("--token-file"),
+            json!(token),
+        ];
+        command.extend(options.iter().map(|option| json!(option)));
         let job = json!({
             "Label": self.label(),
-            "ProgramArguments": [
-                program,
-                "--sense-socket", state.join("sense.sock"),
-                "--token-file", token,
-                "--bot-token-keychain", service,
-                "--offset-file", own.join(offset),
-            ],
+            "ProgramArguments": command,
             "RunAtLoad": true,
             "KeepAlive": true,
             "ThrottleInterval": 5,
@@ -434,14 +674,14 @@ impl Connect<'_> {
             .reload(self.run, Duration::from_millis(200).min(self.pause))
     }
 
-    /// What the daemon says of its Telegram sense.
+    /// What the daemon says of this sense.
     fn sense(&self) -> Option<Value> {
         let snapshot = (self.senses)().ok()?;
         let all = snapshot["senses"].as_array()?;
-        all.iter().find(|s| s["id"] == "telegram").cloned()
+        all.iter().find(|s| s["id"] == self.channel.id).cloned()
     }
 
-    /// Waits until the sense is connected and Telegram hands it messages, and stays so.
+    /// Waits until the sense is connected and says it works, and stays so.
     fn listens(&self) -> Result<(), Stop> {
         let give_up = Instant::now() + self.limit;
         let mut good_since = None;
@@ -459,36 +699,48 @@ impl Connect<'_> {
             match wrong {
                 None if now >= *good_since.get_or_insert(now) + self.holds => return Ok(()),
                 None => {}
-                Some(problem) if now >= give_up => {
-                    let log = self.bundle.join("state/senses/telegram/log");
-                    return Err((
-                        format!("everything is set up, and messages do not get in: {problem}"),
-                        format!(
-                            "stop any other program that uses this bot, read {} for what it says, then run this again",
-                            log.display()
-                        ),
-                    ));
-                }
+                Some(problem) if now >= give_up => return Err(self.stuck(&problem)),
                 Some(_) => good_since = None,
             }
             std::thread::sleep(self.pause);
         }
     }
 
+    fn stuck(&self, problem: &str) -> Stop {
+        (
+            format!("everything is set up, and messages do not get in: {problem}"),
+            format!(
+                "{}, read {} for what it says, then run this again",
+                self.channel.stuck,
+                self.own().join("log").display()
+            ),
+        )
+    }
+
     fn again(&self) -> String {
         format!(
-            "run `ouro connect telegram --agent {}` again; it goes on from here",
+            "run `{}{}` again; it goes on from here",
+            self.command(),
+            self.asked
+        )
+    }
+
+    fn command(&self) -> String {
+        format!(
+            "ouro connect {} --agent {}",
+            self.channel.id,
             agent_word(self.bundle)
         )
     }
 
     fn failed(&self, (problem, fix): Stop) -> ExecResult {
         let mut out = failure("senses", "sense_connect_failed", problem, fix);
-        out.postcondition.how = "asked Telegram, launchd and the daemon".into();
+        out.postcondition.how =
+            "asked launchd, the daemon and what the channel answers with".into();
         reply(out, String::new())
     }
 
-    fn outcome(&self, state: OutcomeState, bot: &str, text: String) -> ExecResult {
+    fn outcome(&self, state: OutcomeState, data: Value, text: String) -> ExecResult {
         let mut out = OutcomeBuilder::done("senses", &text);
         out.target = Some(AxRef {
             kind: "agent".into(),
@@ -498,18 +750,74 @@ impl Connect<'_> {
         out.postcondition = Postcondition {
             checked: state == OutcomeState::Done,
             holds: (state == OutcomeState::Done).then_some(true),
-            how: "watched the sense stay connected with Telegram handing it messages".into(),
+            how: "watched the sense stay connected and say it works".into(),
         };
         out.state = state;
-        out.data = Some(json!({
-            "sense": "telegram",
-            "bot": format!("@{bot}"),
-            "url": format!("https://t.me/{bot}"),
-        }));
-        let check = format!("ouro connect telegram --agent {}", agent_word(self.bundle));
-        out.next = vec![next_step(check, "see whether it works")];
+        out.data = Some(data);
+        out.next = vec![next_step(self.command(), "see whether it works")];
         reply(out, text)
     }
+}
+
+/// `here` is how this Mac itself reaches `at`.
+fn free_to_listen(at: SocketAddr, here: SocketAddr) -> Result<(), Stop> {
+    let another_port = || "choose another port with `--port`, or stop what uses that one".into();
+    let cant = |why: String| format!("this can't listen on {at}: {why}; nothing was changed");
+    // macOS lets two programs share a port when one listens on every address.
+    // 1 s: Claude 12-24, for this Mac answering itself; guess, not measured.
+    if std::net::TcpStream::connect_timeout(&here, Duration::from_secs(1)).is_ok() {
+        return Err((
+            cant("another program already uses that port".into()),
+            another_port(),
+        ));
+    }
+    std::net::TcpListener::bind(at)
+        .map(drop)
+        .map_err(|e| match e.kind() {
+            std::io::ErrorKind::AddrNotAvailable => (
+                format!(
+                    "this Mac doesn't have the address {}; nothing was changed",
+                    at.ip()
+                ),
+                "give `--host` an address of this Mac, such as 127.0.0.1".into(),
+            ),
+            _ => (cant(e.to_string()), another_port()),
+        })
+}
+
+/// The scheme of an address, and its host with the port.
+fn parts(url: &str) -> (&str, &str) {
+    let (scheme, rest) = url.split_once("://").unwrap_or(("", url));
+    let host = rest.split(['/', '?', '#']).next().unwrap_or_default();
+    (scheme, host)
+}
+
+/// Whether `url` leads to the machine that asks, so only to agents on this Mac.
+fn on_this_mac(url: &str) -> bool {
+    let host = parts(url).1;
+    ["127.0.0.1", "localhost", "[::1]"].iter().any(|own| {
+        let port = host.strip_prefix(own);
+        port.is_some_and(|port| port.is_empty() || port.starts_with(':'))
+    })
+}
+
+/// Whether other agents write to `url` at all: https, or this Mac itself.
+fn reachable(url: &str) -> bool {
+    let (scheme, host) = parts(url);
+    let named = !host.is_empty() && !host.starts_with(':') && !host.contains('@');
+    named && (scheme == "https" || scheme == "http" && on_this_mac(url))
+}
+
+/// The card's address, on the same machine as `url`.
+fn card_at(url: &str) -> String {
+    let (scheme, host) = parts(url);
+    format!("{scheme}://{host}{CARD}")
+}
+
+fn card(url: &str) -> Option<Value> {
+    // 10 s: Claude 12-24, a tunnel answers in one or two; a guess.
+    let request = ureq::get(&card_at(url)).timeout(Duration::from_secs(10));
+    serde_json::from_str(&request.call().ok()?.into_string().ok()?).ok()
 }
 
 /// Telegram's answer to `method`, or the HTTP status (0 for none) and what went wrong. The address
@@ -538,7 +846,7 @@ mod tests {
 
     const TOKEN: &str = "123456:ABC-def_1";
 
-    /// A Mac with one agent, `ada`, and Telegram.
+    /// A Mac with one agent, `ada`, Telegram, and the web.
     struct Mac {
         dir: tempfile::TempDir,
         keychain: MemoryKeychain,
@@ -561,6 +869,8 @@ mod tests {
         fails: Cell<Option<&'static str>>,
         /// The command line of the daemon that runs.
         daemon: Cell<&'static str>,
+        /// Whether an address on the web leads to the agent.
+        tunnel: bool,
     }
 
     fn working() -> Value {
@@ -597,7 +907,9 @@ mod tests {
             for folder in ["bin", "ada.ouro", "agents"] {
                 std::fs::create_dir(dir.path().join(folder)).unwrap();
             }
-            std::fs::write(dir.path().join("bin/sense-telegram"), "").unwrap();
+            for program in ["bin/sense-telegram", "bin/sense-a2a"] {
+                std::fs::write(dir.path().join(program), "").unwrap();
+            }
             std::fs::write(
                 dir.path().join("ada.ouro/agent.json"),
                 "{\"name\": \"ada\"}",
@@ -619,6 +931,7 @@ mod tests {
                 is_the_job: true,
                 fails: Cell::default(),
                 daemon: Cell::new(" --lane outward"),
+                tunnel: true,
             }
         }
 
@@ -667,7 +980,41 @@ mod tests {
         }
 
         fn connect(&self, token: &str) -> (&'static str, String) {
-            let out = Connect {
+            let (state, said) = self.set_up(&TELEGRAM_BOT, |here| here.telegram(token));
+            assert!(!said.contains("ABC-def"), "the token is in {said}");
+            (state, said)
+        }
+
+        fn a2a(&self, listen: &str, public: Option<&str>) -> (&'static str, String) {
+            self.set_up(&AGENTS, |here| here.a2a(listen, public))
+        }
+
+        /// The options after `sense-a2a`'s token file.
+        fn a2a_job(&self) -> Vec<String> {
+            let job = self.dir.path().join("agents/bot.ouro.v2.ada.a2a.plist");
+            let job = std::fs::read_to_string(job).unwrap_or_default();
+            let options = launchd::plist_arguments(&job).unwrap_or_default();
+            options.into_iter().skip(5).collect()
+        }
+
+        fn card(&self, url: &str) -> Option<Value> {
+            if !on_this_mac(url) && !self.tunnel {
+                return None;
+            }
+            let job = self.a2a_job();
+            let own = job.iter().position(|o| o == "--public-url");
+            Some(json!({"did": "did:key:zAda", "url": own.map(|at| &job[at + 1])}))
+        }
+
+        fn set_up(
+            &self,
+            channel: &Channel,
+            how: impl FnOnce(&Connect) -> Result<ExecResult, Stop>,
+        ) -> (&'static str, String) {
+            let here = Connect {
+                channel,
+                asked: String::new(),
+                card: &|url| self.card(url),
                 run: &|program, args| self.run(program, args),
                 keychain: &self.keychain,
                 api: &self.api,
@@ -689,23 +1036,23 @@ mod tests {
                 copies: &|| self.copies.clone(),
                 senses: &|| {
                     let mut says = self.says.borrow_mut();
-                    let now = if says.len() > 1 {
+                    let mut now = if says.len() > 1 {
                         says.remove(0)
                     } else {
                         says[0].clone()
                     };
+                    now["id"] = json!(channel.id);
                     Ok(json!({"senses": [now]}))
                 },
                 pause: Duration::from_millis(1),
                 limit: Duration::from_millis(60),
                 holds: Duration::from_millis(5),
-            }
-            .telegram(token);
+            };
+            let out = how(&here).unwrap_or_else(|stop| here.failed(stop));
             let ExecResult::Outcome { outcome, .. } = out else {
                 panic!("it answers an outcome")
             };
             let said = outcome.to_json().to_string();
-            assert!(!said.contains("ABC-def"), "the token is in {said}");
             (outcome.state.as_str(), said)
         }
 
@@ -954,6 +1301,132 @@ mod tests {
         std::fs::remove_file(mac.dir.path().join("bin/sense-telegram")).unwrap();
         let (_, said) = mac.connect(TOKEN);
         assert!(said.contains("ouro update"), "{said}");
+        mac.untouched();
+    }
+
+    /// An address on this Mac that nothing listens on.
+    fn free() -> String {
+        let at = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        at.local_addr().unwrap().to_string()
+    }
+
+    #[test]
+    fn other_agents_get_a_card_that_works_where_they_are() {
+        let mac = Mac::new();
+        let at = free();
+        let (state, said) = mac.a2a(&at, None);
+        assert_eq!(state, "done", "{said}");
+        let card = format!("http://{at}/.well-known/agent-card.json");
+        for word in ["Agents on this Mac", &card, "did:key:zAda", "--public-url"] {
+            assert!(said.contains(word), "{word}: {said}");
+        }
+        let agent = std::fs::read_to_string(mac.bundle().join("agent.json")).unwrap();
+        let agent: Value = serde_json::from_str(&agent).unwrap();
+        assert_eq!(
+            agent["senses"]["a2a"],
+            json!({"enabled": true, "listen": at})
+        );
+        let local = format!("http://{at}");
+        let job = mac.a2a_job();
+        assert!(
+            job.ends_with(&["--public-url".into(), local.clone()]),
+            "{job:?}"
+        );
+        assert_eq!(*mac.restarts.borrow(), [false]);
+
+        // Its address from outside is kept when only the port changes, and needs no restart.
+        *mac.says.borrow_mut() = vec![working()];
+        let _its_own = std::net::TcpListener::bind(&at).unwrap();
+        let everywhere = at.replace("127.0.0.1", "0.0.0.0");
+        let (state, said) = mac.a2a(&everywhere, Some("https://ada.example/x"));
+        assert_eq!(state, "done", "{said}");
+        assert!(
+            said.contains("https://ada.example/.well-known/agent-card.json"),
+            "{said}"
+        );
+        let (_, said) = mac.a2a(&free(), None);
+        assert!(!said.contains("Agents on this Mac"), "{said}");
+        let job = mac.a2a_job();
+        assert!(
+            job.ends_with(&["--public-url".into(), "https://ada.example/x".into()]),
+            "{job:?}"
+        );
+        assert_eq!(mac.restarts.borrow().len(), 1);
+    }
+
+    #[test]
+    fn an_address_that_leads_nowhere_is_said() {
+        let mut mac = Mac::new();
+        mac.tunnel = false;
+        let (state, said) = mac.a2a(&free(), Some("https://ada.example"));
+        assert_eq!(state, "done");
+        assert!(
+            said.contains("did not come back from https://ada.example"),
+            "{said}"
+        );
+    }
+
+    #[test]
+    fn with_a_relay_it_needs_no_address() {
+        let mac = Mac::new();
+        let own = mac.bundle().join("state/senses/a2a");
+        std::fs::create_dir_all(&own).unwrap();
+        let peers = r#"{"relay": "https://relay.example", "peers": []}"#;
+        std::fs::write(own.join("peers.json"), peers).unwrap();
+        let (state, said) = mac.a2a(&free(), None);
+        assert_eq!(state, "done", "{said}");
+        assert!(
+            said.contains("through the relay https://relay.example"),
+            "{said}"
+        );
+        assert!(!mac.a2a_job().contains(&"--public-url".to_string()));
+    }
+
+    #[test]
+    fn an_address_no_agent_could_use_changes_nothing() {
+        let taken = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let taken = taken.local_addr().unwrap().to_string();
+        let open = std::net::TcpListener::bind("0.0.0.0:0").unwrap();
+        let everywhere = format!("127.0.0.1:{}", open.local_addr().unwrap().port());
+        let free = free();
+        for (listen, public, why) in [
+            ("my-mac:80", None, "is not an IP address"),
+            (free.as_str(), Some("http://ada.example"), "only write to"),
+            (&free, Some("https://"), "only write to"),
+            (
+                &free,
+                Some("http://localhost:1@ada.example"),
+                "only write to",
+            ),
+            ("192.0.2.1:18920", None, "can't write to"),
+            (
+                "192.0.2.1:18920",
+                Some("https://ada.example"),
+                "doesn't have the address",
+            ),
+            (&taken, None, "can't listen on"),
+            (&everywhere, None, "can't listen on"),
+        ] {
+            let mac = Mac::new();
+            let (state, said) = mac.a2a(listen, public);
+            assert_eq!(state, "failed", "{said}");
+            assert!(said.contains(why), "{said}");
+            mac.untouched();
+        }
+    }
+
+    #[test]
+    fn an_a2a_job_with_options_of_its_own_is_left_alone() {
+        let mac = Mac::new();
+        std::fs::write(
+            mac.dir.path().join("agents/bot.ouro.v2.ada.a2a.plist"),
+            json!({"Label": "bot.ouro.v2.ada.a2a", "ProgramArguments": ["/x/sense-a2a",
+                "--sense-socket", mac.bundle().join("state/sense.sock"), "--identity-id", "old"]})
+            .to_string(),
+        )
+        .unwrap();
+        let (_, said) = mac.a2a(&free(), None);
+        assert!(said.contains("set up by hand"), "{said}");
         mac.untouched();
     }
 }

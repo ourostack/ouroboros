@@ -1,0 +1,1 @@
+`ouro connect a2a` lets other agents write to an agent that runs on ouro-v2 on a Mac. It keeps the identity and address the agent had on v1, starts listening and prints the card to give other agents. Without `--public-url` that is agents on the same Mac; with an https address that leads to it, agents anywhere. Run it again to change the address.
