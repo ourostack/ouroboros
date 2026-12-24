@@ -8817,7 +8817,7 @@ describe("provider CLI command execution", () => {
         senses: { imessage: { enabled: true } },
       })
       if (live) writeJson(path.join(bundleRoot, "state", "daemon.json"), { pid: process.pid })
-      return { bundlesRoot, homeDir: makeTempDir("provider-cli-connect-v2-home"), next: `ouro-v2 ${live ? "restart" : "up"} --bundle ${bundleRoot}` }
+      return { bundlesRoot, homeDir: makeTempDir("provider-cli-connect-v2-home"), next: live ? `ouro-v2 restart --bundle ${bundleRoot}` : "ouro up --agent Slugger" }
     }
 
     it.each([true, false])("turns Telegram on and names the ouro-v2 command (ouro-v2 running: %s)", async (live) => {

@@ -53,7 +53,8 @@ ouro status
 `ouro.bot` is the `npx` bootstrap wrapper (`packages/ouro.bot/`): it installs `@ouro.bot/cli` into `~/.ouro-cli/` and wires the day-to-day `ouro` command. To keep the daemon running on Linux or WSL2, or to continue an agent on another machine, see [`docs/cross-machine-setup.md`](docs/cross-machine-setup.md). Ouro Butler looks after an Unraid 7.2+ server with you over Telegram (alpha): start at [`deploy/unraid/INSTALL.md`](deploy/unraid/INSTALL.md).
 
 ```bash
-ouro up | ouro status | ouro logs | ouro stop | ouro versions
+ouro up | ouro status | ouro doctor | ouro stop   # every agent here; add --agent <name> for one
+ouro logs | ouro versions
 ouro hatch | ouro clone <remote> [--agent <name>]
 ouro chat <agent> | ouro msg --to <agent> <message>
 ouro auth --agent <name> [--provider <provider>] | ouro provider refresh --agent <name>

@@ -45,14 +45,14 @@ export type RsvpSmokeMode = "preflight" | "live"
 export type RsvpSmokeSurface = "bluebubbles"
 
 export type OuroCliCommand =
-  | { kind: "daemon.up"; noRepair?: boolean; latest?: boolean }
-  | { kind: "daemon.stop" }
+  | { kind: "daemon.up"; noRepair?: boolean; latest?: boolean; agent?: string }
+  | { kind: "daemon.stop"; agent?: string; all?: true; v1?: true }
   | { kind: "daemon.status"; json?: boolean }
   | { kind: "daemon.logs" }
   | { kind: "daemon.logs.prune"; agent?: string }
   | { kind: "provider.use"; agent?: string; lane: ProviderLane; provider: AgentProvider; model: string; force?: boolean; legacyFacing?: Facing }
   | { kind: "provider.check"; agent?: string; lane: ProviderLane; legacyFacing?: Facing }
-  | { kind: "provider.status"; agent?: string }
+  | { kind: "provider.status"; agent?: string; json?: boolean }
   | { kind: "provider.refresh"; agent?: string }
   | { kind: "repair"; agent?: string }
   | { kind: "vault.create"; agent?: string; email?: string; serverUrl?: string; store?: VaultUnlockStoreKind; generateUnlockSecret?: boolean; secretFile?: string }
@@ -171,7 +171,7 @@ export type OuroCliCommand =
   | { kind: "desk.admin"; action: "access"; accountId: string; on: boolean; gateway?: string; trustGateway?: true }
   | { kind: "desk.admin"; action: "delete-account"; accountId: string; gateway?: string; trustGateway?: true }
   | { kind: "migrate-to-desk"; agent: string; root?: string; force?: boolean; dryRun?: boolean }
-  | { kind: "doctor"; json?: boolean; category?: string; strict?: boolean }
+  | { kind: "doctor"; json?: boolean; category?: string; strict?: boolean; agent?: string }
   | { kind: "bluebubbles.replay"; agent?: string; messageGuid: string; eventType: "new-message" | "updated-message"; json?: boolean }
   | { kind: "bluebubbles.context-smoke"; agent?: string; messageGuid: string; persist?: boolean; json?: boolean }
   | { kind: "bluebubbles.host"; action: "install" | "status" | "repair" | "remove"; target?: { username: string; uid: number; homeDir: string }; json?: boolean }
@@ -233,6 +233,8 @@ export interface OuroCliDeps {
   startV2Chat?: (agentName: string, bundleRoot: string) => Promise<number | null>
   /** Runs a command ouro-v2 does and resolves with its exit code, or null when ouro-v2 isn't installed; the real one is runV2Command in v2-daemon.ts. */
   runV2Command?: (name: string, args: string[]) => Promise<number | null>
+  /** Runs an ouro-v2 command and resolves with what it printed, or null when ouro-v2 isn't installed; the real one is captureV2Command in v2-daemon.ts. */
+  captureV2Command?: (args: string[]) => Promise<import("./v2-daemon").V2Answer | null>
   /** Opens a URL in the person's browser; `ouro desk` admin sign-in uses it. */
   openUrl?: (url: string) => Promise<void> | void
   startShepherdChat?: (options: { agent: string; session?: string; socketPath: string; web?: boolean }) => Promise<void>

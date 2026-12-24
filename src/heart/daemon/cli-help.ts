@@ -35,26 +35,26 @@ export const COMMAND_REGISTRY: Record<string, CommandHelp & { category: CommandC
   mailbox: { category: "Agents", ...mailboxHelp().group },
   up: {
     category: "Lifecycle",
-    description: "Start and check Ouro: bring up the background runtime, refresh what this machine needs, and show anything that still needs attention. A pinned rollback stays pinned during ordinary starts; use `--latest` to preflight and explicitly return to the latest release. In a human TTY, bare `ouro` opens the home screen instead; noninteractive shells still route bare `ouro` to `ouro up`.",
-    usage: "ouro [up] [--no-repair] [--latest]",
+    description: "Start and check Ouro: start the agents that belong on this machine, refresh what it needs, and show anything that still needs attention. `--agent` starts one agent, even one that hasn't run here yet. A pinned rollback stays pinned during ordinary starts; use `--latest` to preflight and explicitly return to the latest release. In a human TTY, bare `ouro` opens the home screen instead; noninteractive shells still route bare `ouro` to `ouro up`.",
+    usage: "ouro [up] [--agent <name>] [--no-repair] [--latest]",
     example: "ouro up --no-repair",
   },
   stop: {
     category: "Lifecycle",
-    description: "Stop the running daemon",
-    usage: "ouro stop",
-    example: "ouro stop",
+    description: "Stop the agent running here until ouro up. When several run, it asks which, or takes --agent, --v1 (every agent on v1, which share one daemon) or --all",
+    usage: "ouro stop [--agent <name> | --v1 | --all]",
+    example: "ouro stop --agent slugger",
   },
   down: {
     category: "Lifecycle",
-    description: "Stop the running daemon (alias for stop)",
-    usage: "ouro down",
+    description: "Stop the agent running here (alias for stop)",
+    usage: "ouro down [--agent <name> | --v1 | --all]",
     example: "ouro down",
   },
   status: {
     category: "Lifecycle",
-    description: "Show Ouro status for this machine",
-    usage: "ouro status",
+    description: "Show which agents run on this machine and how they are, or one agent with --agent",
+    usage: "ouro status [--agent <name>] [--json]",
     example: "ouro status",
   },
   logs: {
@@ -123,8 +123,8 @@ export const COMMAND_REGISTRY: Record<string, CommandHelp & { category: CommandC
   },
   doctor: {
     category: "Lifecycle",
-    description: "Run diagnostic checks on the ouro installation",
-    usage: "ouro doctor",
+    description: "Check this machine's Ouro and its agents, with the fix for each problem; --agent checks one ouro-v2 agent",
+    usage: "ouro doctor [--agent <name>] [--category <name>] [--strict] [--json]",
     example: "ouro doctor",
   },
   help: {

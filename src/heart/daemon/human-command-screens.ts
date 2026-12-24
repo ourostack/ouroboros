@@ -113,7 +113,7 @@ export function buildOuroHomeActions(agents: string[]): HomeScreenAction[] {
 
   return [
     ...actions,
-    { key: String(actions.length + 1), label: "Start or check Ouro", kind: "up", command: "ouro up" },
+    { key: String(actions.length + 1), label: "Start Ouro", kind: "up", command: "ouro up" },
     { key: String(actions.length + 2), label: "Set up connections", kind: "connect", command: "ouro connect --agent <agent>" },
     { key: String(actions.length + 3), label: "Fix setup issues", kind: "repair", command: "ouro repair --agent <agent>" },
     { key: String(actions.length + 4), label: "Show help", kind: "help", command: "ouro --help" },

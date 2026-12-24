@@ -558,7 +558,7 @@ describe("terminal ui", () => {
       ],
       actions: [
         {
-          label: "Start or check Ouro",
+          label: "Start Ouro",
           actor: "agent-runnable",
           command: "ouro up",
           recommended: true,
@@ -568,7 +568,7 @@ describe("terminal ui", () => {
     })
 
     expect(output).toContain("Ouro home")
-    expect(output).toContain("Start or check Ouro")
+    expect(output).toContain("Start Ouro")
     expect(output).not.toContain("\x1b[")
   })
 

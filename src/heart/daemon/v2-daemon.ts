@@ -91,6 +91,33 @@ export function listChoosableAgents(options: AgentDiscoveryOptions & { bundlesRo
     .map((row) => row.name)
 }
 
+/** An ouro-v2 agent whose bundle is on this machine. */
+export interface V2Agent {
+  name: string
+  bundleRoot: string
+  enabled: boolean
+  /** Whether it has run on this machine, or launchd is meant to run it here. A bundle that was only cloned may belong to an agent running on another machine. */
+  here: boolean
+}
+
+/** Every ouro-v2 agent under `bundlesRoot`, with one whose agent.json doesn't parse counted as enabled. */
+export function listV2Agents(bundlesRoot: string, homeDir: string = os.homedir()): V2Agent[] {
+  const rows = new Map(listAllBundleAgents({ bundlesRoot }).map((row) => [row.name, row]))
+  return bundleNames(bundlesRoot)
+    .map((name) => ({ name, row: rows.get(name), bundleRoot: path.join(bundlesRoot, `${name}.ouro`) }))
+    .filter(({ row, bundleRoot }) => !(row && isLibraryKind(row.kind)) && runsOnOuroV2(bundleRoot))
+    .map(({ name, row, bundleRoot }) => ({
+      name,
+      bundleRoot,
+      enabled: row?.enabled ?? true,
+      here: [
+        path.join(bundleRoot, "state", "ouro.db"),
+        path.join(bundleRoot, "state", "daemon.json"),
+        path.join(homeDir, "Library", "LaunchAgents", `bot.ouro.v2.${name}.plist`),
+      ].some((file) => fs.existsSync(file)),
+    }))
+}
+
 function bundleNames(bundlesRoot: string): string[] {
   try {
     return fs.readdirSync(bundlesRoot).filter((name) => name.endsWith(".ouro")).map((name) => name.slice(0, -".ouro".length)).sort()
@@ -156,6 +183,73 @@ export async function runV2Command(name: string, args: string[], lookup: OuroV2L
     meta: { command: name, binary },
   })
   return await runInTerminal(binary, args)
+}
+
+/** How a captured `ouro-v2` command ended. */
+export interface V2Answer {
+  /** Null when it was stopped for taking too long, so what it did is unknown. */
+  exitCode: number | null
+  stdout: string
+  stderr: string
+}
+
+// Origin: the agent session building #3238 chose 2 minutes on 2026-12-24, so that one stuck agent can't hide the others
+// from `ouro status`, `up`, `stop` and `doctor`. A guess with room to spare: ouro-v2's own longest wait for a start is
+// 25 seconds (UP_ANSWERS in engine/crates/ouro-cli/src/lib.rs). Raise it if a healthy command ever needs longer.
+const V2_ANSWERS_WITHIN_MS = 2 * 60_000
+
+/** Runs one `ouro-v2` command line and resolves with what it printed, or null when ouro-v2 isn't installed. */
+export async function captureV2Command(args: string[], lookup: OuroV2Lookup & { withinMs?: number } = {}): Promise<V2Answer | null> {
+  const binary = findOuroV2Binary(lookup)
+  if (!binary) return null
+  emitNervesEvent({
+    component: "daemon",
+    event: "daemon.v2_command_captured",
+    message: "asked ouro-v2 and kept its answer",
+    meta: { command: args[0], binary },
+  })
+  // Files, because a daemon that `ouro-v2 up` leaves running could hold a pipe open and keep this waiting.
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "ouro-v2-answer-"))
+  const out = path.join(dir, "out")
+  const err = path.join(dir, "err")
+  const outFd = fs.openSync(out, "w", 0o600)
+  const errFd = fs.openSync(err, "w", 0o600)
+  try {
+    const exitCode = await new Promise<number | null>((resolve, reject) => {
+      const child = spawn(binary, args, { stdio: ["ignore", outFd, errFd] })
+      const timer = setTimeout(() => {
+        child.kill("SIGKILL")
+        resolve(null)
+      }, lookup.withinMs ?? V2_ANSWERS_WITHIN_MS)
+      child.once("error", (error) => {
+        clearTimeout(timer)
+        reject(error)
+      })
+      child.once("exit", (code, signal) => {
+        clearTimeout(timer)
+        resolve(code ?? 128 + os.constants.signals[signal!])
+      })
+    })
+    return { exitCode, stdout: fs.readFileSync(out, "utf-8"), stderr: fs.readFileSync(err, "utf-8") }
+  } catch (error) {
+    return { exitCode: 126, stdout: "", stderr: `${binary} can't start: ${String(error)}` }
+  } finally {
+    fs.closeSync(outFd)
+    fs.closeSync(errFd)
+    fs.rmSync(out)
+    fs.rmSync(err)
+    fs.rmdirSync(dir)
+  }
+}
+
+/** The error for a command that needs ouro-v2 where it isn't installed. */
+export function v2Missing(why: string, effect: string, run: string): Error {
+  const message = [
+    `${why}, and ouro-v2 isn't on this terminal's PATH or in ~/.local/bin, so ${effect}.`,
+    `If it is installed somewhere else, run it from there: <path to ouro-v2> ${run}`,
+    "If it isn't installed, install it, then run this again: https://github.com/ourostack/ouroboros/blob/main/engine/README.md#install-a-shared-binary",
+  ].join("\n")
+  return Object.assign(new Error(message), { code: "v2-missing" })
 }
 
 async function runInTerminal(binary: string, args: string[]): Promise<number> {

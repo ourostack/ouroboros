@@ -1689,7 +1689,7 @@ describe("daemon CLI default dependency branches", () => {
       getAgentDaemonLoggingConfigPath: () => "/tmp/AgentBundles/slugger.ouro/state/daemon/logging.json",
     }))
     vi.doMock("../../../nerves/runtime", () => ({ emitNervesEvent: vi.fn() }))
-    vi.doMock("fs", () => ({ existsSync: vi.fn(() => false), unlinkSync: vi.fn() }))
+    vi.doMock("fs", () => ({ readdirSync: vi.fn(() => []), existsSync: vi.fn(() => false), unlinkSync: vi.fn() }))
 
     const { runOuroCli } = await import("../../../heart/daemon/daemon-cli")
 
@@ -1894,7 +1894,7 @@ describe("daemon CLI default dependency branches", () => {
       getAgentDaemonLoggingConfigPath: () => "/tmp/AgentBundles/slugger.ouro/state/daemon/logging.json",
     }))
     vi.doMock("../../../nerves/runtime", () => ({ emitNervesEvent: vi.fn() }))
-    vi.doMock("fs", () => ({ existsSync: vi.fn(() => false), unlinkSync: vi.fn() }))
+    vi.doMock("fs", () => ({ readdirSync: vi.fn(() => []), existsSync: vi.fn(() => false), unlinkSync: vi.fn() }))
 
     const { createDefaultOuroCliDeps, runOuroCli } = await import("../../../heart/daemon/daemon-cli")
     const deps = createDefaultOuroCliDeps("/tmp/daemon.sock")
@@ -1945,6 +1945,7 @@ describe("daemon CLI default dependency branches", () => {
     }))
     vi.doMock("../../../nerves/runtime", () => ({ emitNervesEvent: vi.fn() }))
     vi.doMock("fs", () => ({
+      readdirSync: vi.fn(() => []),
       existsSync: vi.fn(() => false),
       unlinkSync: vi.fn(),
       readFileSync: vi.fn(() => JSON.stringify({ version: "9.9.9" })),
