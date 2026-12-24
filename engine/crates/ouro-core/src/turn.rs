@@ -42,6 +42,10 @@ pub const CONTINUE_PROMPT: &str = "[harness: cut off] Your reply was cut off at 
 /// prompt goes on with the last words of the reply so far.
 pub const THOUGHT_ONLY_PROMPT: &str = "[harness: cut off] Your last step used its whole output token limit on thinking, so it said nothing and called nothing. That thinking is gone. Go on with a smaller piece of the work: thinking, text and calls share one limit per step.";
 
+/// Sent beside the results of a step whose call was cut. Told only in the call's own result, a
+/// model often gave up there (15 of 16 replays with gpt-oss-20b; none with this).
+pub const CUT_CALL_PROMPT: &str = "[harness: cut off] Your last call was cut off at the output token limit and did not run. Go on with the task from there, in smaller parts.";
+
 /// Opens the message that has a turn go on after the daemon restarted or the model failed.
 pub const GO_ON: &str = "[You were cut off before you finished. The steps you completed are saved above. Go on from there without repeating them, until they have the reply you owe.]";
 
@@ -5952,6 +5956,7 @@ fn drive(
                 &mut results,
                 "call rest alone to end the turn, or omit it to keep working",
             );
+            results.extend(go_on(&calls));
             history.push(Message::user(results));
             commit_step(
                 history,
@@ -6013,6 +6018,7 @@ fn drive(
                     }
                     results.extend(w.line(now, last_word_ms, wrote).map(ContentBlock::text));
                 }
+                results.extend(go_on(&calls));
                 history.push(Message::user(results));
                 commit_step(
                     history,
@@ -6174,6 +6180,12 @@ enum Step {
     Broken(BreakReason, Vec<ContentBlock>),
     Cancelled(Vec<ContentBlock>),
     OwnershipLost(TurnError),
+}
+
+/// [`CUT_CALL_PROMPT`], when one of `calls` was cut.
+fn go_on(calls: &[ToolCall]) -> Option<ContentBlock> {
+    let cut = calls.iter().any(|c| cut_off_call(&c.input).is_some());
+    cut.then(|| ContentBlock::text(CUT_CALL_PROMPT))
 }
 
 fn skip(call: &ToolCall, why: &str) -> ContentBlock {
