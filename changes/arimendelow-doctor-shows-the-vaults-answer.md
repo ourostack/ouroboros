@@ -1,0 +1,1 @@
+- When an agent's vault refuses a read or a save, `ouro-v2 doctor` and the errors say what the vault answered, such as "HTTP 429 (too many requests)", instead of only "vault-read-failed".

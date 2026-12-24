@@ -1,0 +1,130 @@
+//! `ouro-v2 run-turn` whose answer gets lost on the way waits for the turn itself, and says how it
+//! ended without starting it again.
+
+use ouro_cli::run;
+use ouro_core::{CancelToken, ModelError, ModelEvent, ModelExecutor, ModelRequest, ModelStream};
+use ouro_daemon::{ControlClient, ControlConfig, ControlServer, Daemon, read_descriptor};
+use serde_json::{Value, json};
+use std::io::{BufRead, BufReader, Cursor, Read, Write};
+use std::net::TcpListener;
+use std::path::{Path, PathBuf};
+use std::sync::mpsc::{Receiver, Sender, channel};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+/// Longer than any wait here should take.
+const PATIENCE: Duration = Duration::from_secs(60);
+
+/// Says that it was asked, then ends the way the test tells it to.
+struct Told(
+    Mutex<Sender<()>>,
+    Mutex<Receiver<Result<String, ModelError>>>,
+);
+
+impl ModelExecutor for Told {
+    fn complete(&self, _: &ModelRequest, _: &CancelToken) -> Result<ModelStream, ModelError> {
+        self.0.lock().unwrap().send(()).unwrap();
+        let end = self.1.lock().unwrap().recv_timeout(PATIENCE).unwrap()?;
+        Ok(Box::new(std::iter::once(Ok(ModelEvent::TextDelta(end)))))
+    }
+}
+
+fn bundle(dir: &Path) -> PathBuf {
+    let root = dir.join("long.ouro");
+    std::fs::create_dir_all(root.join("psyche")).unwrap();
+    let lane = json!({"provider": "synthetic", "model": "synthetic-1"});
+    let agent = json!({"name": "long", "outward": lane, "inner": lane});
+    std::fs::write(root.join("agent.json"), agent.to_string()).unwrap();
+    std::fs::write(root.join("psyche/SOUL.md"), "Stay sharp.").unwrap();
+    root
+}
+
+/// Stands between the bundle's daemon and its clients. It hands each message on and hangs up
+/// before the answer, once the turn runs.
+fn hang_up_on_messages(root: &Path, running: Receiver<()>) {
+    let real = read_descriptor(root).unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let mut between = real.clone();
+    between.addr = listener.local_addr().unwrap().to_string();
+    ouro_daemon::control_api::write_descriptor(root, &between).unwrap();
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let mut stream = stream.unwrap();
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let (mut first, mut length) = (String::new(), 0);
+            reader.read_line(&mut first).unwrap();
+            loop {
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                if line.trim().is_empty() {
+                    break;
+                }
+                if let Some(n) = line.to_lowercase().strip_prefix("content-length:") {
+                    length = n.trim().parse().unwrap();
+                }
+            }
+            let mut body = vec![0; length];
+            reader.read_exact(&mut body).unwrap();
+            if first.contains("/turns/stream") {
+                let client = ControlClient::from_descriptor(&real);
+                let body: Value = serde_json::from_slice(&body).unwrap();
+                std::thread::spawn(move || client.post_message("desk", &body));
+                running.recv_timeout(PATIENCE).unwrap();
+                continue;
+            }
+            let ok = r#"{"ok":true}"#;
+            let len = ok.len();
+            write!(
+                stream,
+                "HTTP/1.1 200 X\r\nContent-Length: {len}\r\nConnection: close\r\n\r\n{ok}"
+            )
+            .unwrap();
+        }
+    });
+}
+
+/// What `run-turn` says of a turn whose answer was lost and that then ends with `end`, and its exit.
+fn after_the_line_dropped(end: Result<String, ModelError>) -> (i32, Value) {
+    let dir = tempfile::tempdir().unwrap();
+    let root = bundle(dir.path());
+    let ((asked, was_asked), (tell, told)) = (channel(), channel());
+    let model = Arc::new(Told(Mutex::new(asked), Mutex::new(told)));
+    let daemon = Arc::new(Daemon::open(&root).unwrap());
+    let _server = ControlServer::start(daemon, model, None, ControlConfig::default()).unwrap();
+    let (runs, running) = channel();
+    hang_up_on_messages(&root, running);
+
+    let bundle = root.to_str().unwrap().to_string();
+    let args = ["run-turn", "--bundle", &bundle, "--session", "desk"];
+    let args = [&args[..], &["--message", "plan the year", "--json"]].concat();
+    let args: Vec<String> = args.into_iter().map(String::from).collect();
+    let (done, said) = channel();
+    std::thread::spawn(move || done.send(run(&args, &mut Cursor::new(Vec::new()))));
+    was_asked.recv_timeout(PATIENCE).unwrap();
+    runs.send(()).unwrap();
+    // Longer than it waits between two looks.
+    let early = said.recv_timeout(Duration::from_secs(5));
+    assert!(early.is_err(), "it gave up while the turn ran");
+    tell.send(end).unwrap();
+    let out = said.recv_timeout(PATIENCE).unwrap();
+    assert!(was_asked.try_recv().is_err(), "the turn ran twice");
+    let text = format!("{}{}", out.stdout, out.stderr);
+    (out.exit, serde_json::from_str(text.trim()).unwrap())
+}
+
+#[test]
+fn a_turn_whose_answer_was_lost_is_waited_for_and_its_reply_printed() {
+    let (exit, v) = after_the_line_dropped(Ok("The year is planned.".into()));
+    assert_eq!(exit, 0, "{v}");
+    assert_eq!(v["data"]["status"], "completed", "{v}");
+    assert_eq!(v["data"]["text"], "The year is planned.", "{v}");
+}
+
+#[test]
+fn a_turn_whose_answer_was_lost_and_that_fails_says_why() {
+    let why = "the plan has no year";
+    let (exit, v) = after_the_line_dropped(Err(ModelError::Invalid(why.into())));
+    assert_ne!(exit, 0, "{v}");
+    assert_eq!(v["error"]["code"], "turn_failed", "{v}");
+    assert!(v["error"]["problem"].as_str().unwrap().contains(why), "{v}");
+}

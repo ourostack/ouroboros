@@ -57,6 +57,13 @@ impl Member {
                     .join(format!("{}.ouro", self.agent))
             })
     }
+
+    /// Its bundle on the machine it lives on, as that machine's shell reads it.
+    fn remote_bundle(&self) -> String {
+        self.bundle
+            .clone()
+            .unwrap_or_else(|| format!("~/AgentBundles/{}.ouro", self.agent))
+    }
 }
 
 /// The fleet's `infra` entries ([`crate::doctor_infra`]), none when the file has none.
@@ -148,10 +155,7 @@ impl Mode {
 }
 
 pub(crate) fn remote_command(m: &Member, mode: Mode) -> String {
-    let bundle = m
-        .bundle
-        .clone()
-        .unwrap_or_else(|| format!("~/AgentBundles/{}.ouro", m.agent));
+    let bundle = m.remote_bundle();
     let binary = m.binary.as_deref().unwrap_or(DEFAULT_REMOTE_BINARY);
     let mut command = format!(
         "{} doctor --bundle {} --json",
@@ -188,7 +192,7 @@ pub(crate) fn lines_of_outcome(m: &Member, outcome: &Value) -> Vec<Line> {
         return vec![red(
             "doctor",
             format!("doctor couldn't check {}: {why}", m.agent),
-            "run `ouro-v2 doctor` on its machine and repair what it names".into(),
+            "run `ouro-v2 doctor` and repair what it names".into(),
         )];
     }
     let mut lines = doctor_report::lines(data);
@@ -257,11 +261,56 @@ fn run_with_limit(program: &str, args: &[String], limit: Duration) -> Result<Str
     ))
 }
 
-/// One member's lines: from this machine's bundle, over ssh, or the v1 line.
+/// One member's lines, with every command in them naming the member: the lines of several agents
+/// are read together, and one for another machine says which.
+fn check_member(m: &Member, home: Option<&Path>, mode: Mode) -> Vec<Line> {
+    let mut lines = read_member(m, home, mode);
+    name_member(m, home, &mut lines);
+    lines
+}
+
+fn name_member(m: &Member, home: Option<&Path>, lines: &mut [Line]) {
+    let who = match m.ssh {
+        None => crate::shortest_name(&crate::absolute(&m.local_root(home))),
+        Some(_) => {
+            let bundle = m.remote_bundle();
+            let path = match bundle.strip_prefix("~/") {
+                Some(rest) => format!("~/{}", crate::memory_cli::shell_word(rest)),
+                None => crate::memory_cli::shell_word(&bundle),
+            };
+            format!("--bundle {path}")
+        }
+    };
+    let name = |text: &str| {
+        let named = crate::name_agent_in_commands(text, &who);
+        match &m.ssh {
+            Some(host) if runs_on_host(&named, host) => format!("{named} (on {host})"),
+            _ => named,
+        }
+    };
+    for line in lines {
+        line.says = name(&line.says);
+        line.fix = line.fix.as_deref().map(name);
+    }
+}
+
+/// Whether `text` has a command to run on `host` that doesn't say so itself.
+fn runs_on_host(text: &str, host: &str) -> bool {
+    let parts: Vec<&str> = text.split('`').collect();
+    !text.contains(&format!("`ssh {host} "))
+        && parts.iter().enumerate().any(|(i, part)| {
+            i % 2 == 1
+                && (part.starts_with("ouro-v2 ") || part.starts_with("ouro "))
+                && !parts
+                    .get(i + 1)
+                    .is_some_and(|next| next.starts_with(" there"))
+        })
+}
+
 /// One member's lines: read in this process when it lives here, or from its own
 /// `ouro-v2 doctor --json` over ssh. `--fix` here runs this binary's own doctor on the bundle,
 /// as it would run there, so a local and a remote agent get the same repairs.
-fn check_member(m: &Member, home: Option<&Path>, mode: Mode) -> Vec<Line> {
+fn read_member(m: &Member, home: Option<&Path>, mode: Mode) -> Vec<Line> {
     if m.v1 {
         let host = m.ssh.as_deref().unwrap_or("this machine");
         return vec![red(
@@ -591,6 +640,45 @@ mod tests {
         assert!(read_fleet(&path).unwrap_err().contains("no `agents` list"));
         std::fs::write(&path, "nope").unwrap();
         assert!(read_fleet(&path).unwrap_err().contains("isn't JSON"));
+    }
+
+    #[test]
+    fn each_members_fix_names_it_and_where_to_run_it() {
+        let fix = |m: &Member, fix: &str| {
+            let mut lines = vec![red("mcp", "`ouro-v2 status` shows it".into(), fix.into())];
+            name_member(m, Some(Path::new("/nowhere")), &mut lines);
+            let line = lines.remove(0);
+            (line.says, line.fix.unwrap())
+        };
+        let here = std::path::absolute("/nowhere/AgentBundles/o.ouro").unwrap();
+        let here = crate::memory_cli::shell_word(&here.display().to_string());
+        assert_eq!(
+            fix(&member("o", None), "run `ouro-v2 restart`"),
+            (
+                format!("`ouro-v2 status --bundle {here}` shows it"),
+                format!("run `ouro-v2 restart --bundle {here}`")
+            )
+        );
+        let far = member("o", Some("mini"));
+        assert_eq!(
+            fix(&far, "run `ouro-v2 restart`").1,
+            "run `ouro-v2 restart --bundle ~/AgentBundles/o.ouro` (on mini)"
+        );
+        assert_eq!(
+            fix(&far, "run `ouro-v2 restart --agent o`").1,
+            "run `ouro-v2 restart --agent o` (on mini)"
+        );
+        assert_eq!(
+            fix(&far, "`ouro-v2 status --bundle /Users/o/o.ouro` says why"),
+            (
+                "`ouro-v2 status --bundle ~/AgentBundles/o.ouro` shows it (on mini)".into(),
+                "`ouro-v2 status --bundle /Users/o/o.ouro` says why (on mini)".into()
+            )
+        );
+        let ssh = "run `ssh mini ouro-v2 doctor`, then `ouro-v2 up --agent o`";
+        assert_eq!(fix(&far, ssh).1, ssh);
+        let elsewhere = "start the copy on attic with `ouro-v2 up` there";
+        assert_eq!(fix(&far, elsewhere).1, elsewhere);
     }
 
     #[test]

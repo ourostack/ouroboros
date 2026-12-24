@@ -112,6 +112,8 @@ On a Mac where every agent runs on `ouro-v2`, the job first updates `ouro`, thro
 
 ### Everyday `ouro-v2` commands
 
+With no `--bundle` or `--agent`, a command is about the agent whose folder you're in, or else the only agent on `ouro-v2` in `~/AgentBundles`. With several there it names them and asks for `--agent <agent>`. It never picks an agent that runs on v1.
+
 ```bash
 ouro-v2 doctor --bundle ~/AgentBundles/<agent>.ouro --json
 ouro-v2 bundle inspect --bundle ~/AgentBundles/<agent>.ouro --json
@@ -122,6 +124,7 @@ ouro-v2 status --bundle ~/AgentBundles/<agent>.ouro --json
 ouro-v2 run-turn --bundle ~/AgentBundles/<agent>.ouro --synthetic --message "status check" --json
 ouro-v2 restart --agent <agent> --json   # restart the daemon and its senses
 ouro-v2 cancel --agent <agent> --session <session> --json   # stop one running turn
+ouro-v2 flight AS342 2026-12-24 --agent <agent>   # where a flight stands, and the call that watches it
 ouro-v2 models --agent <agent> --json   # models the agent's credential can use, and which are newer than its lanes
 ouro-v2 models --agent <agent> --use <model> --json   # test a model on each lane it moves, then switch; nothing changes if the test fails
 ```

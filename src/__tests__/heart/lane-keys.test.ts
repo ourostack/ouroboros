@@ -3,7 +3,7 @@ import * as os from "os"
 import * as path from "path"
 import { afterEach, describe, expect, it } from "vitest"
 
-import { readAgentConfigForAgent, writeAgentModel, writeAgentProviderSelection } from "../../heart/auth/auth-flow"
+import { readAgentConfigForAgent } from "../../heart/auth/auth-flow"
 import { writeAgentConfigFile } from "../../heart/lane-keys"
 
 const roots: string[] = []
@@ -56,17 +56,17 @@ describe("agent.json lanes under ouro-v2's names", () => {
 
   it("keeps senses and settings only ouro-v2 knows when a lane changes", () => {
     const senses = { imessage: { enabled: true }, voice: { enabled: true, port: 4100 } }
-    const { bundlesRoot, read } = bundle({ version: 2, humanFacing: lane("o"), agentFacing: lane("i"), senses })
-    writeAgentProviderSelection("slugger", "agent", "minimax", bundlesRoot)
-    writeAgentModel("slugger", "human", "new", { bundlesRoot })
-    expect(read()).toMatchObject({ humanFacing: lane("new"), agentFacing: { provider: "minimax" } })
+    const { bundlesRoot, configPath, read } = bundle({ version: 2, humanFacing: lane("o"), agentFacing: lane("i"), senses })
+    const { config } = readAgentConfigForAgent("slugger", bundlesRoot, "checked")
+    writeAgentConfigFile(configPath, { ...config, humanFacing: lane("new") })
+    expect(read()).toMatchObject({ humanFacing: lane("new"), agentFacing: lane("i") })
     expect((read() as { senses: unknown }).senses).toEqual(senses)
   })
 
   it("drops a disabled Workbench entry and keeps an enabled one", () => {
     for (const enabled of [true, false]) {
-      const { bundlesRoot, read } = bundle({ version: 2, outward: lane("o"), inner: lane("i"), senses: { workbench: { enabled } } })
-      writeAgentModel("slugger", "human", "new", { bundlesRoot })
+      const { bundlesRoot, configPath, read } = bundle({ version: 2, outward: lane("o"), inner: lane("i"), senses: { workbench: { enabled } } })
+      writeAgentConfigFile(configPath, readAgentConfigForAgent("slugger", bundlesRoot, "checked").config)
       expect((read() as { senses: unknown }).senses).toEqual(enabled ? { workbench: { enabled } } : {})
     }
   })

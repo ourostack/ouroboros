@@ -23,7 +23,7 @@ describe("buildAwaitTurnMessage", () => {
     expect(result).toContain("history: never checked")
     expect(result).toContain("call resolve_await")
     expect(result.split("\n").filter((line) => line.includes("'yes'") && line.includes("'no'") && line.includes("'ask_owner'"))).toHaveLength(1)
-    expect(result).toContain("confirmed dead download")
+    expect(result).toContain("cannot be met without my owner deciding")
   })
 
   it("includes the body when present (what would count as ready)", () => {
@@ -148,8 +148,11 @@ describe("buildAwaitTurnMessage", () => {
       expect(base({ ownerAsk: { at: "2026-05-10T18:00:00.000Z", question: null } })).toContain("owner asked: 2026-05-10T18:00:00.000Z\n")
     })
 
-    it("treats an owner_decision_needed stall as a reason to ask", () => {
-      expect(base({}).split("\n").find((l) => l.includes("'ask_owner'"))).toContain("owner_decision_needed")
+    it("sends a stuck download to the tool that fixes it, and keeps asking for what needs the owner", () => {
+      const line = base({}).split("\n").find((l) => l.includes("'ask_owner'"))
+      expect(line).toContain("a stuck download needs nobody's decision")
+      expect(line).toContain("media_diagnose_and_fix")
+      expect(line).toContain("fix_with")
     })
   })
 })

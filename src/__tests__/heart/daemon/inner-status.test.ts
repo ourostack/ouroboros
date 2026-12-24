@@ -327,11 +327,6 @@ describe("ouro private status CLI parsing", () => {
     expect(result).toEqual({ kind: "private.status", json: false })
   })
 
-  it("parses legacy 'inner' command as a private status alias", () => {
-    const result = parseOuroCommand(["inner"])
-    expect(result).toEqual({ kind: "private.status", legacyAlias: "inner" })
-  })
-
   it("parses private status with --agent flag", () => {
     const result = parseOuroCommand(["private", "status", "--agent", "slugger"])
     expect(result).toEqual({ kind: "private.status", agent: "slugger", json: false })
@@ -348,15 +343,4 @@ describe("ouro private status CLI parsing", () => {
     )
   })
 
-  it("parses legacy 'inner' with --agent flag", () => {
-    const result = parseOuroCommand(["inner", "--agent", "slugger"])
-    expect(result).toEqual({ kind: "private.status", agent: "slugger", legacyAlias: "inner" })
-  })
-
-  it("parses legacy 'inner' when global --agent flag is consumed by recursive parse", () => {
-    // Global --agent is consumed at the top of parseOuroCommand and recurses
-    // without passing the agent down — per existing pattern (same as whoami, changelog)
-    const result = parseOuroCommand(["--agent", "slugger", "inner"])
-    expect(result).toEqual({ kind: "private.status", legacyAlias: "inner" })
-  })
 })

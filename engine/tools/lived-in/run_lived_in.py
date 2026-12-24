@@ -5031,7 +5031,10 @@ def scenario_z(ctx: Context) -> ScenarioResult:
         started = time.monotonic()
         status = w.deliver_teams("lz-1", ask)
         # The words before the tool call are a finished message while the tool's result is read.
-        said = wait_until(lambda: w.teams.on_screen()[1:] == [("agent", "".join(note), False)], 30)
+        # They finish before the model is asked again: a second message sent then would join that
+        # step, and the model would answer it instead of the result.
+        said = wait_until(lambda: w.teams.on_screen()[1:] == [("agent", "".join(note), False)]
+                          and w.model.requests_where(when_tool_returned()), 30)
         at_tool = w.teams.on_screen()
         w.deliver_teams("lz-2", second)
         above = w.teams.on_screen()

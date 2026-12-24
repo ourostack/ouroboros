@@ -7,10 +7,8 @@ import { emitNervesEvent } from "../../nerves/runtime"
 import { getAgentBundlesRoot, normalizeSenses, PROVIDER_CREDENTIALS, type AgentConfig, type AgentProvider, type AgentSensesConfig } from "../identity"
 import { migrateAgentConfigV1ToV2 } from "../migrate-config"
 import { isV2Bundle } from "../daemon/v2-daemon"
-import { hasV2LaneKeys, withV1LaneKeys, writeAgentConfigFile } from "../lane-keys"
-import { resolveModelForProviderSelection } from "../provider-models"
+import { hasV2LaneKeys, withV1LaneKeys } from "../lane-keys"
 import { validateAgentDisplayName } from "../../senses/shepherd/agent-presentation"
-import type { Facing } from "@ouro.bot/friends"
 import type { HatchCredentialsInput } from "../hatch/hatch-flow"
 import { accountKey, discoverAccountPool, serializeAccountPool, type AccountPoolSettings } from "../providers/account-pool"
 import {
@@ -145,39 +143,6 @@ export function readAgentConfigForAgent(
   }
 }
 
-export function writeAgentProviderSelection(
-  agentName: string,
-  facing: Facing,
-  provider: AgentProvider,
-  bundlesRoot = getAgentBundlesRoot(),
-): string {
-  const { configPath, config } = readAgentConfigForAgent(agentName, bundlesRoot, "checked")
-  const facingKey = facing === "human" ? "humanFacing" : "agentFacing"
-  const previousFacing = config[facingKey]
-  const resolved = resolveModelForProviderSelection(provider, previousFacing.model)
-  const nextConfig = {
-    ...config,
-    [facingKey]: { ...previousFacing, provider, model: resolved.model },
-  }
-  writeAgentConfigFile(configPath, nextConfig)
-  emitNervesEvent({
-    component: "daemon",
-    event: "daemon.auth_provider_selected",
-    message: "updated agent provider selection after auth flow",
-    meta: {
-      agentName,
-      facing,
-      provider,
-      previousProvider: previousFacing.provider,
-      previousModel: previousFacing.model,
-      model: resolved.model,
-      preservedModel: resolved.preserved,
-      configPath,
-    },
-  })
-  return configPath
-}
-
 export async function storeProviderCredentials(
   agentName: string,
   provider: AgentProvider,
@@ -196,31 +161,6 @@ export async function storeProviderCredentials(
     onProgress: deps.onProgress,
   })
   return { credentialPath: providerCredentialItemName(provider) }
-}
-
-export function writeAgentModel(
-  agentName: string,
-  facing: Facing,
-  modelName: string,
-  deps: { bundlesRoot?: string } = {},
-): { configPath: string; provider: AgentProvider; previousModel: string } {
-  const { configPath, config } = readAgentConfigForAgent(agentName, deps.bundlesRoot, "checked")
-  const facingKey = facing === "human" ? "humanFacing" : "agentFacing"
-  const facingBlock = config[facingKey]
-  const previousModel = facingBlock.model
-  const provider = facingBlock.provider
-  const nextConfig = {
-    ...config,
-    [facingKey]: { ...facingBlock, model: modelName },
-  }
-  writeAgentConfigFile(configPath, nextConfig)
-  emitNervesEvent({
-    component: "daemon",
-    event: "daemon.config_model_updated",
-    message: "updated agent model in agent.json",
-    meta: { agentName, facing, provider, modelName, previousModel, configPath },
-  })
-  return { configPath, provider, previousModel }
 }
 
 function decodeJwtPayload(token: string): Record<string, unknown> | null {

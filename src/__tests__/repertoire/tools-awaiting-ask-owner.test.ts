@@ -101,7 +101,7 @@ describe("resolve_await ask_owner", () => {
     expect(props.choices).toMatchObject({ type: "array", items: { type: "string" }, minItems: 2, maxItems: 4 })
     expect((fn.parameters as any).required).toEqual(["name", "verdict", "observation"])
     expect(fn.description).toMatch(/ask_owner/u)
-    expect(fn.description).toMatch(/confirmed dead download/u)
+    expect(fn.description).toMatch(/only when the condition cannot be met without their decision/u)
     expect(fn.description).toMatch(/including not yet/u)
   })
 

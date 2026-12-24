@@ -130,6 +130,7 @@ fn help_json_conforms_to_ouro_ax_catalog_schema() {
         "down",
         "restart",
         "cancel",
+        "flight",
         "doctor",
         "auth",
         "bundle inspect",

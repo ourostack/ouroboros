@@ -44,12 +44,10 @@ export async function sendToV2Agent(command: Extract<OuroCliCommand, { kind: "me
   })
 
   if (answer.exitCode === null) {
-    // ouro-v2 itself stops waiting for a running agent after five minutes, and a stop for approval prints no words, so
-    // both endings are named here: whoever reads them later must neither send the message twice nor leave it waiting.
+    // A stop for approval prints no words, so it is named here: whoever reads it later must not leave it waiting.
     return {
       text: [
         `Sent. ${agent.name} is still working on it, so don't send it again. This prints how it ended: cat ${shellArg(answer.outputDir!)}/*`,
-        `If that says it timed out, ${agent.name} is still going. Its reply will be here: ouro sessions --agent ${name} --show ${shellArg(session)}`,
         `If it says awaiting_approval, a person has to decide first: ouro approvals --agent ${name}`,
       ].join("\n"),
       failed: false,

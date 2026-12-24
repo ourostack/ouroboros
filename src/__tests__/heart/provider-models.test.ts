@@ -7,7 +7,6 @@ import {
   getProviderModelMismatchMessage,
   isModelClearlyIncompatibleWithProvider,
   resolveModelForProviderDisplay,
-  resolveModelForProviderSelection,
 } from "../../heart/provider-models"
 
 function emitTestEvent(testName: string): void {
@@ -56,32 +55,6 @@ describe("provider model helpers", () => {
 
     expect(isModelClearlyIncompatibleWithProvider("github-copilot", "claude-sonnet-5.5")).toBe(false)
     expect(isModelClearlyIncompatibleWithProvider("github-copilot", "gpt-5.5")).toBe(false)
-  })
-
-  it("preserves compatible models during provider selection", () => {
-    emitTestEvent("provider selection preserves compatible models")
-
-    expect(resolveModelForProviderSelection("openai-codex", "  gpt-5.5  ")).toEqual({
-      model: "gpt-5.5",
-      preserved: true,
-    })
-    expect(resolveModelForProviderSelection("github-copilot", "claude-sonnet-5.5")).toEqual({
-      model: "claude-sonnet-5.5",
-      preserved: true,
-    })
-  })
-
-  it("defaults incompatible models during provider selection", () => {
-    emitTestEvent("provider selection defaults incompatible models")
-
-    expect(resolveModelForProviderSelection("openai-codex", "claude-sonnet-5.5")).toEqual({
-      model: "gpt-5.5",
-      preserved: false,
-    })
-    expect(resolveModelForProviderSelection("minimax", "")).toEqual({
-      model: "MiniMax-M3",
-      preserved: false,
-    })
   })
 
   it("resolves display models from hints with safe fallbacks", () => {
