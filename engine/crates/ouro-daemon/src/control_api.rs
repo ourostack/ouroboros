@@ -3655,8 +3655,9 @@ mod tests {
             } else {
                 model.limited.store(true, Ordering::SeqCst);
                 let mut reply = String::new();
-                client.read_to_string(&mut reply).unwrap();
-                assert!(reply.contains("rate limited"), "{reply}");
+                // Windows at times resets the connection once the whole reply has arrived.
+                let read = client.read_to_string(&mut reply);
+                assert!(reply.contains("rate limited"), "{read:?}: {reply}");
             }
             let told = || {
                 let tasks = daemon.arc_store().unwrap().list_scheduled_tasks().unwrap();
