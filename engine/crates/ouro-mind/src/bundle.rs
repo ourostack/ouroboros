@@ -132,6 +132,8 @@ pub struct AgentConfig {
     /// Whether the agent has the built-in Desk: on unless `"desk": false`.
     pub desk: bool,
     pub desks: BTreeMap<String, Value>,
+    /// Other plugins of Desk's repository whose skills the agent wants, by name.
+    pub plugins: Vec<String>,
     /// How long a turn nobody waits on may stand still (`scheduler` in `agent.json`).
     pub scheduler: SchedulerSettings,
     /// Whether the daemon installs a newer `v2-*` release by itself at a lull: on unless
@@ -450,6 +452,7 @@ const READ_KEYS: &[&str] = &[
     "vault",
     "desk",
     "desks",
+    "plugins",
     "autoUpdate",
     "presence",
     "scheduler",
@@ -849,6 +852,14 @@ impl Bundle {
                 .get("desks")
                 .and_then(Value::as_object)
                 .map(|m| m.iter().map(|(k, v)| (k.clone(), v.clone())).collect())
+                .unwrap_or_default(),
+            plugins: obj
+                .get("plugins")
+                .and_then(Value::as_array)
+                .map(|names| {
+                    let names = names.iter().filter_map(Value::as_str);
+                    names.map(str::to_string).collect()
+                })
                 .unwrap_or_default(),
             scheduler: parse_scheduler(&obj, &mut diagnostics),
             auto_update: parse_auto_update(&obj, &mut diagnostics),

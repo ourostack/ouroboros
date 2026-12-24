@@ -161,7 +161,7 @@ pub struct Plugin {
     pub contract: Option<String>,
 }
 
-pub(crate) fn is_kebab_name(name: &str) -> bool {
+pub fn is_kebab_name(name: &str) -> bool {
     !name.is_empty()
         && name.len() <= MAX_NAME_LEN
         && !name.starts_with('-')

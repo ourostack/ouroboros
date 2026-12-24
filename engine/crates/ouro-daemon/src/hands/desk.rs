@@ -4,12 +4,16 @@
 //! An agent works at its own desk, `<bundle>/desk`, through the `desk` server, and at each other
 //! desk `desks` names in agent.json through `desk-<name>`. `"desk": false` turns it off.
 //!
+//! `"plugins"` in agent.json names other plugins of that repository, such as `people-skills`, whose
+//! skills the agent also wants. They come from the same pinned commit, so what moves Desk moves
+//! them, at `~/.cache/ouroboros/desk/<commit>/<name>`.
+//!
 //! [`fetch`] puts the release at `~/.cache/ouroboros/desk/<tree>`, which v1 shares, when a daemon
 //! starts. Everything else only reads that copy, so no other command touches the network.
 
 use crate::STATIC_INSTRUCTIONS;
 use crate::hands::mcp_client::{McpEntryTransport, McpServerEntry};
-use ouro_hands::plugins::{Plugin, fetch_pinned_git, git};
+use ouro_hands::plugins::{Plugin, fetch_pinned_git, git, is_kebab_name};
 use ouro_hands::skills::{Source, load_skills_dir};
 use ouro_mind::bundle::desk_roots;
 use serde::Deserialize;
@@ -93,6 +97,73 @@ fn fetch_into(url: &str, lock: &Lock, scratch: &Path, target: &Path) -> Result<(
         Err(e) if !holds(target, &lock.tree) => Err(format!("{}: {e}", target.display())),
         _ => Ok(()),
     }
+}
+
+/// Fetches the plugins an agent names from the pinned commit, unless this machine has them.
+pub fn fetch_plugins(home: &Path, names: &[String]) -> Result<(), String> {
+    let lock = lock();
+    let url = format!("https://github.com/{}.git", lock.repository);
+    fetch_plugins_from(&url, &lock, &cache(home), names)
+}
+
+fn fetch_plugins_from(
+    url: &str,
+    lock: &Lock,
+    cache: &Path,
+    names: &[String],
+) -> Result<(), String> {
+    let kept = cache.join(&lock.commit);
+    let missing = |name: &&String| is_kebab_name(name) && !kept.join(name).is_dir();
+    if !names.iter().any(|name| missing(&name)) {
+        return Ok(());
+    }
+    std::fs::create_dir_all(&kept).map_err(|e| format!("{}: {e}", kept.display()))?;
+    let scratch = cache.join(format!(".fetch-plugins-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&scratch);
+    let fetched = fetch_pinned_git(url, &lock.commit, &scratch).map_err(|e| e.to_string());
+    let moved = fetched.and_then(|()| {
+        // One the repository lacks doesn't keep the agent from the rest.
+        let mut result = Ok(());
+        for name in names.iter().filter(missing) {
+            let from = scratch.join("plugins").join(name);
+            let to = kept.join(name);
+            if !from.is_dir() {
+                result = Err(format!("{} has no plugin `{name}`", lock.repository));
+            } else if let Err(e) = std::fs::rename(&from, &to)
+                && !to.is_dir()
+            {
+                // Another daemon may have put its own copy there first.
+                result = Err(format!("{}: {e}", to.display()));
+            }
+        }
+        result
+    });
+    let _ = std::fs::remove_dir_all(&scratch);
+    moved
+}
+
+/// A plugin the agent names, from the pinned commit, or why it has none.
+pub fn load_named(home: &Path, name: &str) -> Result<Plugin, String> {
+    let lock = lock();
+    let root = cache(home).join(&lock.commit).join(name);
+    if !is_kebab_name(name) || !root.is_dir() {
+        return Err(format!(
+            "plugin `{name}` is not on this machine: check that {} has it at Desk {}, then run `ouro-v2 restart`",
+            lock.repository, lock.version
+        ));
+    }
+    let skills = load_skills_dir(&root.join("skills"), &Source::Plugin(name.into()))
+        .map_err(|e| format!("plugin `{name}`: {e}"))?;
+    Ok(Plugin {
+        name: name.into(),
+        version: lock.version,
+        description: format!("From {}, at Desk's release", lock.repository),
+        root,
+        skills,
+        mcp_servers: Vec::new(),
+        hooks: None,
+        contract: None,
+    })
 }
 
 /// The pinned Desk as a plugin, or why this machine has none.
@@ -262,6 +333,8 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let repo = dir.path().join("desk-repo");
         skill(&repo.join("plugins/desk/skills"), "start-task", "from Desk");
+        let beside = repo.join("plugins/people-skills/skills");
+        skill(&beside, "listen", "from the plugin");
         let run = |args: &[&str]| git(&repo, args).unwrap().trim().to_string();
         run(&["init", "-q"]);
         run(&["add", "."]);
@@ -301,6 +374,40 @@ mod tests {
         );
         assert_eq!(left(), 1);
         fetch_from("/no/such/repo", &pin, &cache).unwrap();
+
+        // A plugin beside Desk comes from the same commit, once.
+        let names = ["people-skills".to_string()];
+        fetch_plugins_from(&url, &pin, &cache, &names).unwrap();
+        let kept = cache.join(&pin.commit).join("people-skills");
+        assert!(kept.join("skills/listen/SKILL.md").is_file());
+        assert_eq!(left(), 2);
+        fetch_plugins_from("/no/such/repo", &pin, &cache, &names).unwrap();
+        let why = fetch_plugins_from(&url, &pin, &cache, &["no-such".into()]).unwrap_err();
+        assert_eq!(why, "ourostack/desk has no plugin `no-such`");
+        assert_eq!(left(), 2);
+    }
+
+    #[test]
+    fn a_named_plugin_comes_from_desks_commit_and_a_missing_one_says_why() {
+        let home = home_with_desk();
+        let at = cache(home.path()).join(lock().commit).join("people-skills");
+        skill(&at.join("skills"), "listen", "from the plugin");
+        skill(&at.join("skills"), "mine", "from the plugin");
+        let open = |config| {
+            let bundle = agent(config);
+            let daemon = Daemon::open(bundle.path()).unwrap();
+            (daemon.with_desk(Some(home.path().into())), bundle)
+        };
+        let (daemon, _bundle) = open(json!({"name": "a"}));
+        assert!(daemon.extensions().skills.get("listen").is_none());
+        // It needs no Desk, and the agent's own skill still wins.
+        let named = json!(["people-skills", "no-such", "../desk"]);
+        let (daemon, _bundle) = open(json!({"name": "a", "desk": false, "plugins": named}));
+        let had = daemon.extensions();
+        assert!(had.skills.get("listen").is_some());
+        assert_eq!(had.skills.get("mine").unwrap().description, "my own");
+        assert_eq!(had.plugin_diagnostics.len(), 2);
+        assert!(had.plugin_diagnostics[0].contains("`no-such` is not on this machine"));
     }
 
     #[test]
