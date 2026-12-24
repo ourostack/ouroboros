@@ -270,6 +270,8 @@ impl RelayClient {
         let mut request = message_send_request(id, "message/send", sealed, peer);
         let mut message = request["params"]["message"].take();
         message["messageId"] = json!(id);
+        // The relay takes A2A's older spelling; a direct peer takes the newer one.
+        message["role"] = json!("agent");
         self.ask("POST", &format!("a2a/{peer}"), Some(&credential), Some(message))
             // Only the relay's own receipt counts as delivered.
             .and_then(|answer| answered(&answer["taskId"]))

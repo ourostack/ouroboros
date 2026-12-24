@@ -85,8 +85,19 @@ fn serve(
             {
                 return no(403, "bad_send_credential");
             }
-            assert_eq!(body["parts"][0]["data"]["recipientDid"], *did);
-            assert!(body["messageId"].is_string());
+            // What the relay itself checks (friends-relay, src/message.ts).
+            let data = &body["parts"][0]["data"];
+            if !(body["messageId"].is_string()
+                && body["role"] == "agent"
+                && body["parts"].as_array().is_some_and(|p| p.len() == 1)
+                && body["parts"][0]["kind"] == "data"
+                && data["recipientDid"] == *did
+                && data["v"].is_number()
+                && data["sealed"]["v"].is_number()
+                && ["ePk", "n", "ct"].iter().all(|k| data["sealed"][k].is_string()))
+            {
+                return no(400, "malformed_message");
+            }
             state.next += 1;
             let id = format!("q{}", state.next);
             mailbox.queue.push(json!({"queueId": id, "message": body}));
