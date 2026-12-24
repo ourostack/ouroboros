@@ -480,6 +480,8 @@ export const OURO_CLI_TRUST_MANIFEST: Record<string, TrustLevel> = {
   obligations: "friend",
   "memory search": "friend",
   "ax usage": "friend",
+  flight: "friend",
+  "peer-board": "friend",
   "bundle inspect": "friend",
   "backup list": "friend",
   "backup verify": "friend",
