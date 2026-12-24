@@ -6648,11 +6648,11 @@ async function appendBundleSyncSummary(message: string, agent: string, deps: Our
 /** The providers this CLI and ouro-v2 share (provider_settings in engine/crates/ouro-daemon/src/providers.rs). */
 const V2_PROVIDERS: AgentProvider[] = ["anthropic", "openai-codex", "github-copilot", "minimax"]
 
-/** `ouro use` for an agent on ouro-v2, which tests the model, says what it did and picks the change up from its next turn. */
 function notOnV2(agent: string, provider: AgentProvider): Error {
   return Object.assign(new Error(`${agent} runs on ouro-v2, which has no ${provider} provider. Pick one of: ${V2_PROVIDERS.join(", ")}. Nothing was changed.`), { code: "provider-not-on-v2" })
 }
 
+/** `ouro use` for an agent on ouro-v2, which tests the model, says what it did and picks the change up from its next turn. */
 async function useOnV2(
   { agent, lane, provider, model, force }: Extract<ResolvedOuroCliCommand, { kind: "provider.use" }>,
   deps: OuroCliDeps,
@@ -7046,11 +7046,17 @@ async function authOnV2(
     }
   }
   // Copilot's is the only one ouro-v2 reads from the vault itself. Read from there, its record isn't written a second time.
+  let refused = false
+  const watched: OuroCliDeps = { ...deps, setExitCode: (code) => { refused = true; deps.setExitCode?.(code) } }
   const answer = vault === "saved" && provider === "github-copilot"
-    ? await runOnV2(agent, "auth", v2AuthArgs(provider, "vault"), "this machine still has the credential it had before", deps)
-    : await runOnV2(agent, "auth", v2AuthArgs(provider, "stdin"), vault === "saved" ? "the credential is only in the agent's vault" : "the credential wasn't saved", deps, given)
+    ? await runOnV2(agent, "auth", v2AuthArgs(provider, "vault"), "this machine still has the credential it had before", watched)
+    : await runOnV2(agent, "auth", v2AuthArgs(provider, "stdin"), vault === "saved" ? "the credential is only in the agent's vault" : "the credential wasn't saved", watched, given)
   if (vault instanceof Error) {
-    deps.writeStdout(`ouro couldn't save this credential in ${agent}'s vault: ${vault.message}\nOnce the vault opens (ouro vault unlock --agent ${shellArg(agent)}), run this again to save it there.`)
+    // ouro-v2 tries the vault itself for Copilot, and says above how that went.
+    const unless = provider === "github-copilot" && !refused ? "Unless ouro-v2 saved a copy there just now, once" : "Once"
+    deps.writeStdout(`ouro couldn't save this credential in ${agent}'s vault: ${vault.message}\n${unless} the vault opens (ouro vault unlock --agent ${shellArg(agent)}), run this again to save it there.`)
+  } else if (refused && vault === "saved") {
+    deps.writeStdout(`The credential is saved in ${agent}'s vault, but ouro-v2 couldn't keep it on this machine. Once that is fixed, run: ouro auth --agent ${shellArg(agent)} --provider ${provider}`)
   }
   return answer
 }

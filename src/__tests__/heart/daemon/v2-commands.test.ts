@@ -546,7 +546,20 @@ describe("signing an ouro-v2 agent in", () => {
     })
     await run("auth", "--agent", "slugger")
     expect(deps.runV2Command.mock.calls).toEqual([stored("github-copilot", bundlesRoot, JSON.stringify({ githubToken: "gho_synthetic" }))])
-    expect(deps.writeStdout).toHaveBeenLastCalledWith(expect.stringMatching(/couldn't save this credential in slugger's vault: the vault is locked\nOnce the vault opens \(ouro vault unlock --agent slugger\)/))
+    expect(deps.writeStdout).toHaveBeenLastCalledWith(expect.stringMatching(/couldn't save this credential in slugger's vault: the vault is locked\nUnless ouro-v2 saved a copy there just now, once the vault opens \(ouro vault unlock --agent slugger\)/))
+  })
+
+  it.each([
+    ["is only in the vault", async () => undefined, /^The credential is saved in slugger's vault, but ouro-v2 couldn't keep it on this machine\. Once that is fixed, run: ouro auth --agent slugger --provider minimax$/],
+    ["was saved nowhere", async () => { throw new Error("the vault is locked") }, /couldn't save this credential in slugger's vault: the vault is locked\nOnce the vault opens/],
+  ])("says so when ouro-v2 fails and the credential %s", async (_where, storeAuthCredentials, said) => {
+    const bundlesRoot = home({ slugger: "v2" })
+    setLanes(bundlesRoot, "minimax", "minimax", VAULT)
+    const setExitCode = vi.fn()
+    const { deps, run } = cli(bundlesRoot, { storeAuthCredentials, setExitCode, promptSecret: async () => "k", canAskPerson: () => true, runV2Command: vi.fn(async () => 1) })
+    await run("auth", "--agent", "slugger")
+    expect(setExitCode).toHaveBeenCalledWith(1)
+    expect(deps.writeStdout).toHaveBeenLastCalledWith(expect.stringMatching(said))
   })
 
   it("counts a credential the vault took but couldn't read back as saved", async () => {
