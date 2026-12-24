@@ -356,13 +356,15 @@ type InstallDeps = Pick<ReleaseSourceDeps, "execFile" | "githubOnly" | "download
 const PACKAGE_IN_PREFIX = path.join("node_modules", ...CLI_PACKAGE.split("/"))
 
 /** What a package's shrinkwrap makes npm install, leaving out the release number and development packages; null without one. */
-function lockedDependencies(packageRoot: string): { key: string; optional: string[] } | null {
+function lockedDependencies(packageRoot: string): { key: string; required: string[]; optional: string[] } | null {
   const text = readOptionalUtf8File(path.join(packageRoot, "npm-shrinkwrap.json"))
   if (text === null) return null
   const { "": root, ...packages } = (JSON.parse(text) as { packages: Record<string, Record<string, unknown>> }).packages
+  const installs = Object.entries(packages).filter(([, entry]) => !entry.dev)
   return {
-    key: JSON.stringify([{ ...root, version: undefined, devDependencies: undefined }, Object.entries(packages).filter(([, entry]) => !entry.dev)]),
-    optional: Object.keys(root!.optionalDependencies ?? {}),
+    key: JSON.stringify([{ ...root, version: undefined, devDependencies: undefined }, installs]),
+    required: installs.filter(([, entry]) => !entry.optional && !entry.devOptional).map(([folder]) => folder),
+    optional: Object.keys(root!.optionalDependencies ?? {}).map((name) => `node_modules/${name}`),
   }
 }
 
@@ -408,8 +410,9 @@ async function buildFromInstalled(version: string, lookup: ReleaseLookup, cliHom
   const donor = fs.readdirSync(versions).filter((name) => name !== version).map((name) => path.join(versions, name)).find((prefix) => {
     const installed = path.join(prefix, PACKAGE_IN_PREFIX)
     return wanted !== null && lockedDependencies(installed)?.key === wanted.key
-      // A lean install left the optional packages out, so only a lean machine can use its dependencies.
-      && (lean || wanted.optional.every((name) => fs.existsSync(path.join(installed, "node_modules", name))))
+      // It has to hold them all: npm puts them elsewhere when it installs from a downloaded tarball, and a lean install
+      // left the optional ones out, which only a lean machine can do without.
+      && [...wanted.required, ...(lean ? [] : wanted.optional)].every((folder) => fs.existsSync(path.join(installed, folder)))
   })
   if (!donor) throw new Error("no installed version has the same dependencies")
   linkMissing(path.join(donor, PACKAGE_IN_PREFIX, "node_modules"), path.join(packageRoot, "node_modules"))

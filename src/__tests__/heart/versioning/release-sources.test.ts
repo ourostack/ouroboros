@@ -569,7 +569,7 @@ describe("installRelease beside a version with the same dependencies", () => {
     ["drops its optional packages", { lock: JSON.stringify({ packages: { "": {} } }) }, () => undefined],
     ["has no shrinkwrap", { lock: "" }, () => undefined],
     ["does not match its digest", {}, (m: ReturnType<typeof machine>) => m.deps.download.mockImplementation(async (_url, file) => fs.writeFileSync(file, "tampered"))],
-    ["meets an installed version without its dependencies", {}, (m: ReturnType<typeof machine>) => fs.rmSync(path.join(root(m.cliHome, INSTALLED), "node_modules"), { recursive: true })],
+    ["meets an installed version with its dependencies elsewhere", {}, (m: ReturnType<typeof machine>) => fs.renameSync(path.join(root(m.cliHome, INSTALLED), "node_modules", "sqlite"), path.join(m.cliHome, "versions", INSTALLED, "node_modules", "sqlite"))],
   ])("leaves the release to npm when it %s", async (_label, options, change) => {
     const m = machine(options)
     writeHostSelfUpdateConfig(m.cliHome, LEAN)

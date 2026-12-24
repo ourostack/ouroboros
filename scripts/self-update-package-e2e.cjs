@@ -107,8 +107,10 @@ async function main() {
 
     update("with npm")
     // The same machine one release on: its installed version has the dependencies the release needs.
+    // npm installs a release from the registry as its shrinkwrap says, inside the package; from a tarball it doesn't.
     fs.rmSync(versionDir(OLD_VERSION), { recursive: true })
     fs.renameSync(versionDir(version), versionDir(OLD_VERSION))
+    childProcess.execFileSync("npm", ["ci", "--omit=dev", "--ignore-scripts", "--no-audit", "--no-fund"], { cwd: packageIn(OLD_VERSION), stdio: ["ignore", "pipe", "pipe"] })
     fs.unlinkSync(path.join(cliHome, "CurrentVersion"))
     fs.symlinkSync(versionDir(OLD_VERSION), path.join(cliHome, "CurrentVersion"))
     update("from the installed dependencies")
