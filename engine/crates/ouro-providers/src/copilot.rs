@@ -585,7 +585,7 @@ impl CopilotProvider {
         if has_media(&request.messages) {
             // A discovered "no vision" is authoritative; an unknown (static) guess is not.
             if !info.vision.value && info.vision.source == FieldSource::Discovered {
-                return Err(ModelError::Invalid(format!(
+                return Err(ModelError::InvalidRequest(format!(
                     "model `{}` does not support image input",
                     request.model
                 )));

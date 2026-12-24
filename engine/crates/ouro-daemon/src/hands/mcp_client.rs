@@ -2821,7 +2821,7 @@ impl McpClientTools {
         ToolOutcome {
             content: text,
             is_error: result.is_error,
-            media: Vec::new(),
+            media: result.images(),
         }
     }
 }

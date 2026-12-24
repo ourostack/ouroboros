@@ -5,12 +5,17 @@
 
 use ouro_core::redact::SecretRedactor;
 use ouro_core::telemetry::MemorySink;
-use ouro_core::{ToolCall, ToolContext, ToolExecutor, ToolOutcome, Trust};
+use ouro_core::{
+    CancelToken, ContentBlock, ModelError, ModelEvent, ModelExecutor, ModelRequest, ModelStream,
+    StopReason, ToolCall, ToolContext, ToolExecutor, ToolOutcome, Trust,
+};
 use ouro_daemon::credentials::{CredentialManager, MemoryKeychain, VaultSecretBackend};
 use ouro_daemon::hands::mcp_client::{
     McpClientTools, McpEntryTransport, McpServerEntry, RestartPolicy,
 };
 use ouro_daemon::{Daemon, SyntheticModel, TurnRequest};
+use ouro_providers::chat::ChatOptions;
+use ouro_providers::{MaxTokensField, anthropic, chat, responses};
 use serde_json::{Value, json};
 use std::io::{BufRead, Write};
 use std::path::{Path, PathBuf};
@@ -29,6 +34,9 @@ const DIE_MID_CALL: &str = "die_mid_call";
 /// The first four processes crash at startup like `CRASH_AT_STARTUP`, as a package that isn't
 /// published yet would; the fifth serves.
 const CRASH_UNTIL_FIFTH: &str = "crash_until_fifth";
+/// Every tool answers with a picture, [`PNG`], after its text.
+const SCREENSHOT: &str = "screenshot";
+const PNG: &str = "iVBORw0KGgo=";
 
 /// Re-entered by these tests: a stdio MCP server that answers `initialize`, `tools/list` and
 /// `tools/call`, and fails as `MOCK_MODE` says.
@@ -122,8 +130,13 @@ fn mock_mcp_server() {
                 let text = message["params"]["arguments"]["text"]
                     .as_str()
                     .unwrap_or_default();
+                let mut content =
+                    vec![json!({"type": "text", "text": format!("{tool} #{start}: {text}")})];
+                if mode == SCREENSHOT {
+                    content.push(json!({"type": "image", "data": PNG, "mimeType": "image/png"}));
+                }
                 json!({
-                    "content": [{"type": "text", "text": format!("{tool} #{start}: {text}")}],
+                    "content": content,
                     "isError": false,
                 })
             }
@@ -447,6 +460,79 @@ fn a_turn_and_status_can_run_while_all_mcp_servers_wait_for_credentials() {
         && e.attrs["server"] == "slow"
         && &e.attrs["error"] == error));
     assert!(!format!("{} {events:?}", status["mcp_servers"]).contains("private-"));
+}
+
+/// Asks for a screenshot, then refuses the first request that carries one, as a model that
+/// takes no pictures does. Keeps every request.
+struct Refuses(Mutex<Vec<ModelRequest>>);
+
+impl ModelExecutor for Refuses {
+    fn complete(&self, request: &ModelRequest, _: &CancelToken) -> Result<ModelStream, ModelError> {
+        let mut seen = self.0.lock().unwrap();
+        seen.push(request.clone());
+        let events = match seen.len() {
+            1 => vec![
+                ModelEvent::Block(ContentBlock::tool_use("shot", "mcp__mock__peek", json!({}))),
+                ModelEvent::Stop(StopReason::ToolUse),
+            ],
+            2 => return Err(ModelError::InvalidRequest("no image input".into())),
+            _ => vec![
+                ModelEvent::TextDelta("I can't see it.".into()),
+                ModelEvent::Stop(StopReason::EndTurn),
+            ],
+        };
+        Ok(Box::new(events.into_iter().map(Ok)))
+    }
+}
+
+#[test]
+fn a_picture_from_an_mcp_tool_reaches_the_model_and_a_model_that_refuses_it_is_told() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("mock.ouro");
+    std::fs::create_dir_all(root.join("psyche")).unwrap();
+    std::fs::write(root.join("psyche/SOUL.md"), "Helpful.").unwrap();
+    let lane = json!({"provider": "synthetic", "model": "synthetic-1"});
+    let agent = json!({"name": "mock", "outward": lane, "inner": lane});
+    std::fs::write(root.join("agent.json"), agent.to_string()).unwrap();
+    let entries = vec![mock_entry("mock", dir.path(), SCREENSHOT)];
+    let daemon = Daemon::open(&root).unwrap().with_tools(Box::new(mcp_tools(
+        dir.path(),
+        entries,
+        quick_policy(),
+    )));
+    let model = Refuses(Mutex::new(Vec::new()));
+
+    let mut turn = TurnRequest::new("cli", "What's on the screen?");
+    turn.trust = Trust::Family;
+    let report = daemon.run_turn(&turn, &model).unwrap();
+
+    assert_eq!(report.text, "I can't see it.");
+    let seen = model.0.lock().unwrap();
+    let options = ChatOptions {
+        max_tokens_field: MaxTokensField::MaxTokens,
+        reasoning_effort: None,
+        max_output_tokens_limit: None,
+    };
+    let wires = |request: &ModelRequest| {
+        [
+            anthropic::build_body(request).unwrap(),
+            chat::build_body(request, &options).unwrap(),
+            responses::build_body(request, None).unwrap(),
+        ]
+        .map(|body| body.to_string())
+    };
+    let url = format!("data:image/png;base64,{PNG}");
+    let [messages, chat, responses] = wires(&seen[1]);
+    assert!(
+        messages.contains(&format!(r#""data":"{PNG}""#)),
+        "{messages}"
+    );
+    assert!(chat.contains(&url), "{chat}");
+    assert!(responses.contains(&url), "{responses}");
+    for body in wires(&seen[2]) {
+        assert!(!body.contains(PNG), "{body}");
+        assert!(body.contains("this model may not take pictures"), "{body}");
+    }
 }
 
 #[test]

@@ -12344,7 +12344,9 @@ fn a_refused_request_is_sent_once_more_repaired() {
     }));
     assert_eq!(
         repaired.messages[2].content[0],
-        ContentBlock::text("[image/png left out, the provider refused the request with it: a cat]")
+        ContentBlock::text(
+            "[image/png left out, the request was refused with it; this model may not take pictures: a cat]"
+        )
     );
     assert!(
         rig.sink
