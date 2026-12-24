@@ -255,7 +255,6 @@ import {
 } from "./vault-items"
 import { buildMcpBridgeRepairGuidance, buildMcpDoctorNextSteps, formatMcpStatusCanaryResult, formatMcpStatusDoctorResult, runMcpStatusCanary, SETUP_CANARY_TIMEOUT_MS, shellArg } from "./mcp-canary"
 import { findLiveV2Daemon, isV2Bundle, listChoosableAgents, runsOnOuroV2, runV2Command, startV2Chat, v2Missing } from "./v2-daemon"
-import { addV2AgentStatus, startV2Agents, stopV2Agents, v2AgentStatus, v2DoctorScope, v2OnlyMachineStatus } from "./v2-lifecycle"
 import { activatePortableGit } from "./portable-git"
 import { productTopLevelConfigKeys } from "../product/active"
 import {
@@ -267,6 +266,14 @@ import {
 
 // Provider pings load the model SDKs, so they load when a command pings.
 type ProviderPingModule = typeof import("../provider-ping")
+// Loaded on use, so `ouro --version` stays under its module cap.
+type V2LifecycleModule = typeof import("./v2-lifecycle")
+const addV2AgentStatus: V2LifecycleModule["addV2AgentStatus"] = async (...args) => (await import("./v2-lifecycle")).addV2AgentStatus(...args)
+const startV2Agents: V2LifecycleModule["startV2Agents"] = async (...args) => (await import("./v2-lifecycle")).startV2Agents(...args)
+const stopV2Agents: V2LifecycleModule["stopV2Agents"] = async (...args) => (await import("./v2-lifecycle")).stopV2Agents(...args)
+const v2AgentStatus: V2LifecycleModule["v2AgentStatus"] = async (...args) => (await import("./v2-lifecycle")).v2AgentStatus(...args)
+const v2DoctorScope: V2LifecycleModule["v2DoctorScope"] = async (...args) => (await import("./v2-lifecycle")).v2DoctorScope(...args)
+const v2OnlyMachineStatus: V2LifecycleModule["v2OnlyMachineStatus"] = async (...args) => (await import("./v2-lifecycle")).v2OnlyMachineStatus(...args)
 const pingProvider: ProviderPingModule["pingProvider"] = async (...args) => (await import("../provider-ping")).pingProvider(...args)
 /** Loads the provider SDKs only when a model is actually pinged. */
 export const pingGithubCopilotModel: ProviderPingModule["pingGithubCopilotModel"] = async (...args) => (await import("../provider-ping")).pingGithubCopilotModel(...args)
@@ -10624,9 +10631,9 @@ export async function runOuroCli(args: string[], deps: OuroCliDeps = createDefau
     if (command.category && command.agent && runsOnV2(command.agent, deps)) {
       throw new Error(`${command.agent} runs on ouro-v2, whose checks have no categories. Run: ouro doctor --agent ${shellArg(command.agent)}`)
     }
-    const v2Doctor = command.category ? null : await v2DoctorScope(command.agent, deps)
+    const v2Doctor = await v2DoctorScope(command.agent, command.category, deps)
     const doctorResult = v2Doctor
-      ? await runDoctorChecks(doctorDeps, { v2: v2Doctor })
+      ? await runDoctorChecks(doctorDeps, { v2: v2Doctor, ...(command.category ? { category: command.category } : {}) })
       : command.category
         ? await runDoctorChecks(doctorDeps, { category: command.category })
         : await runDoctorChecks(doctorDeps)
