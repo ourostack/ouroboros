@@ -371,6 +371,14 @@ describe("ouro stop", () => {
     await expect(run(["--agent", "butler"])).rejects.toMatchObject({ code: "which-agent", message: "butler shares the v1 daemon with aide, so it can't stop alone. Stop them all: ouro stop --v1" })
   })
 
+  it("leaves the v1 daemon out of the choices when it isn't running", async () => {
+    v2Agent("ada", "live")
+    v2Agent("bea", "live")
+    const { code, message } = await runOuroCli(["stop"], cli().deps).catch((error) => error)
+    expect(code).toBe("which-agent")
+    expect(message).not.toContain("--v1")
+  })
+
   it("offers a leftover v1 daemon by itself when it runs no agent", async () => {
     v2Agent("ada", "live")
     await expect(runOuroCli(["stop"], cli({}, true).deps)).rejects.toMatchObject({ code: "which-agent", message: expect.stringContaining("ouro stop --v1   stops the v1 daemon\n") })
