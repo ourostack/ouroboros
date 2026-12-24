@@ -19,6 +19,7 @@ use ouro_sense_host::runner::{
 use ouro_sense_host::steer::{self, ActiveTurn, QUEUE_MODE, STEER_MODE, SteerError, SteerReceipt};
 use ouro_sense_sdk::*;
 use serde_json::{Value, json};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 
 /// Parks each caller until the test lets it go, in arrival order, so a test can act while a
@@ -1075,6 +1076,98 @@ fn files_join_the_running_turn_with_their_content_and_the_text_after_them() {
         let key = format!("chat:chat-dm:{key}");
         assert_eq!(status(&rig, &key), Some(TurnStatus::Completed), "{key}");
     }
+    client.shutdown();
+}
+
+/// Hears "call me back", once the test puts it online. Until then setting it up fails.
+#[derive(Debug, Default)]
+struct NewEar(AtomicBool);
+
+impl ouro_sense_host::transcribe::Transcriber for NewEar {
+    fn transcribe(&self, _: &std::path::Path) -> Result<String, String> {
+        self.set_up()?;
+        Ok("call me back".into())
+    }
+
+    fn ready(&self) -> bool {
+        self.0.load(Ordering::SeqCst)
+    }
+
+    fn set_up(&self) -> Result<(), String> {
+        self.ready().then_some(()).ok_or("no network".into())
+    }
+}
+
+#[test]
+fn a_voice_note_sent_during_set_up_is_answered_at_once_and_its_transcript_follows() {
+    let (ear, texts) = (
+        Arc::new(NewEar::default()),
+        Arc::new(Mutex::new(Vec::<String>::new())),
+    );
+    let (t, hears) = (texts.clone(), ear.clone());
+    let runner = FnRunner::new(move |req, _| {
+        t.lock().unwrap().push(req.text.clone());
+        TurnReply::Text("ok".into())
+    });
+    let rig = rig_with(runner, |c| {
+        c.media.transcriber = Some(hears);
+        c.media.hear_retry = std::time::Duration::from_millis(20);
+    });
+    let (client, _rec) = connected(&rig, text_caps());
+    rig.host.get_ready_to_hear();
+    wait_for("the first try to fail", || {
+        !host_events(&rig, "voice_notes_not_ready").is_empty()
+    });
+
+    // Neither the voice note nor what is sent after it waits.
+    let mut v1 = voice_note(&rig, "v1");
+    v1.transport_meta = json!({"message_guid": "guid-v1"});
+    client.send_inbound(&v1).unwrap();
+    wait_for("the voice note's turn", || texts.lock().unwrap().len() == 1);
+    assert!(rig.host.wait_idle(T));
+    client.send_inbound(&dm("t1", "you there?")).unwrap();
+    wait_for("the text's turn", || texts.lock().unwrap().len() == 2);
+    assert!(rig.host.wait_idle(T));
+    let first = texts.lock().unwrap()[0].clone();
+    assert!(first.contains("v1.m4a"), "{first}");
+    assert!(
+        first.contains("hear it (no network; trying again); its transcript will follow by itself]"),
+        "{first}"
+    );
+
+    // However many tries it takes, the transcript comes once.
+    ear.0.store(true, Ordering::SeqCst);
+    wait_for("the transcript's turn", || texts.lock().unwrap().len() == 3);
+    assert!(rig.host.wait_idle(T));
+    let late = texts.lock().unwrap()[2].clone();
+    assert!(
+        late.contains("[the transcript of the voice note they sent earlier]")
+            && late.contains("call me back"),
+        "{late}"
+    );
+    wait_for("word that it is set up", || {
+        !host_events(&rig, "voice_notes_ready").is_empty()
+    });
+
+    // From now on a voice note is heard in its own turn.
+    client.send_inbound(&voice_note(&rig, "v2")).unwrap();
+    assert!(rig.host.wait_idle(T));
+
+    // A reply to the first one quotes it, not its transcript's message; run again, it is not
+    // heard a second time.
+    let mut reply = dm("t2", "this one");
+    reply.transport_meta = json!({"reply_to": {"message_id": "guid-v1"}});
+    v1.idempotency_key = "v1-again".into();
+    for p in [reply, v1] {
+        client.send_inbound(&p).unwrap();
+        assert!(rig.host.wait_idle(T));
+    }
+    let texts = texts.lock().unwrap();
+    assert_eq!(texts.len(), 6, "{texts:?}");
+    assert!(texts[3].contains("call me back"), "{texts:?}");
+    assert!(texts[4].contains("[replying to "), "{texts:?}");
+    assert!(!texts[4].contains("they sent earlier"), "{texts:?}");
+    assert!(!texts[5].contains("call me back"), "{texts:?}");
     client.shutdown();
 }
 

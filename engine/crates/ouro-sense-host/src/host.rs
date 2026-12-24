@@ -98,6 +98,9 @@ pub const QUOTE_SNIPPET_CHARS: usize = 240;
 /// Longest message id the host looks up when quoting a reply; longer ones are not ids.
 const MAX_QUOTED_ID_CHARS: usize = 512;
 
+/// The `transport_meta` key marking the inbound that brings a voice note's late transcript.
+const TRANSCRIPT_META: &str = "late_transcript";
+
 /// Something a person should look at: surfaced, never acted on automatically.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Alert {
@@ -179,6 +182,11 @@ impl Job {
     /// Whether another of the agent's sessions handed it over (see [`relay`]).
     fn is_handed(&self) -> bool {
         relay::is_relay(&self.params.transport_meta)
+    }
+
+    /// Whether it only brings the transcript of a voice note sent before (see [`Host::hear`]).
+    fn is_transcript(&self) -> bool {
+        self.params.transport_meta.get(TRANSCRIPT_META).is_some()
     }
 
     /// Whether it only asks the host for something, such as a pause, which needs no model.
@@ -501,6 +509,10 @@ struct Inner {
     copies: OnceLock<Arc<dyn Copies>>,
     /// Messages waiting until this copy knows it is the one to answer, with when each came.
     held: Mutex<Vec<Job>>,
+    /// Late transcripts being read, by key.
+    unheard: Mutex<HashSet<String>>,
+    /// Why the last try to get what hearing voice notes needs failed.
+    cannot_hear: Mutex<String>,
     closed: AtomicBool,
     recovering: AtomicUsize,
     idle: (Mutex<()>, Condvar),
@@ -725,6 +737,8 @@ impl Host {
                 queued: AtomicUsize::new(0),
                 copies: OnceLock::new(),
                 held: Mutex::new(Vec::new()),
+                unheard: Mutex::new(HashSet::new()),
+                cannot_hear: Mutex::new(String::new()),
                 closed: AtomicBool::new(false),
                 recovering: AtomicUsize::new(0),
                 idle: (Mutex::new(()), Condvar::new()),
@@ -1149,12 +1163,12 @@ impl Host {
     /// it may join share what was read.
     fn read_files(&self, job: &Job) {
         for (att, file) in job.params.attachments.iter().zip(&job.files) {
-            file.get_or_init(|| self.read_file(&job.params.transport, att));
+            file.get_or_init(|| self.read_file(job, att));
         }
     }
 
-    fn read_file(&self, transport: &str, att: &AttachmentRef) -> FileRead {
-        let m = match media::validate(&self.inner.config.media, transport, att) {
+    fn read_file(&self, job: &Job, att: &AttachmentRef) -> FileRead {
+        let m = match media::validate(&self.inner.config.media, &job.params.transport, att) {
             Ok(m) => m,
             Err(e) => {
                 let error = json!(e.to_string());
@@ -1166,7 +1180,7 @@ impl Host {
             }
         };
         let mut notes = vec![m.describe()];
-        notes.extend(self.hear(&m));
+        notes.extend(self.hear(job, att, &m));
         let picture = self.look(&m).and_then(|picture| {
             let Some(picture) = picture else {
                 return Ok(None);
@@ -1198,13 +1212,45 @@ impl Host {
     }
 
     /// The transcript line for an audio attachment, when the host has a transcriber.
-    fn hear(&self, m: &StagedMedia) -> Option<String> {
+    /// While what hears it is still being set up, the message goes ahead without it and the
+    /// transcript follows as an inbound of its own, journaled so that a restart loses nothing.
+    fn hear(&self, job: &Job, att: &AttachmentRef, m: &StagedMedia) -> Option<String> {
         let what = match m.mime.split('/').next() {
             Some("audio") => "voice note",
             Some("video") => "video's sound",
             _ => return None,
         };
         let transcriber = self.inner.config.media.transcriber.as_ref()?;
+        // One transcript per file, however often the message it came with is run again.
+        let key = format!("heard:{}", att.handle);
+        let follows = || {
+            let row = format!("{}:{}:{key}", job.sense_id, job.params.transport);
+            let sql = "SELECT payload FROM inbound_journal WHERE idempotency_key = ?1";
+            self.recall_payload(sql, &[&row]).is_some()
+        };
+        if !job.is_transcript() && (!transcriber.ready() || follows()) {
+            let mut p = job.params.clone();
+            p.idempotency_key = key;
+            p.content_blocks = vec![ContentBlock::Text {
+                text: format!("[the transcript of the {what} they sent earlier]"),
+            }];
+            p.attachments = vec![att.clone()];
+            let mut meta = p.transport_meta.as_object().cloned().unwrap_or_default();
+            meta.remove("attachment_errors");
+            meta.insert(TRANSCRIPT_META.into(), json!(true));
+            p.transport_meta = Value::Object(meta);
+            let so_far = match lock(&self.inner.cannot_hear).as_str() {
+                "" => String::new(),
+                why => format!(" ({why}; trying again)"),
+            };
+            return Some(match self.admit(&job.sense_id, p, None) {
+                Ok(_) => format!(
+                    "[{what}: this computer is still getting what it needs to hear it{so_far}; \
+                     its transcript will follow by itself]"
+                ),
+                Err(why) => transcribe::transcript_line(what, &Err(why)),
+            });
+        }
         let started = std::time::Instant::now();
         let heard = transcriber.transcribe(&m.original);
         let ms = json!(started.elapsed().as_millis() as u64);
@@ -1223,6 +1269,45 @@ impl Host {
         Some(transcribe::transcript_line(what, &heard))
     }
 
+    /// Gets what hearing voice notes needs before the first one comes.
+    pub fn get_ready_to_hear(&self) {
+        let ready = (self.inner.config.media.transcriber.as_ref()).is_none_or(|t| t.ready());
+        if ready || self.inner.config.senses.is_empty() {
+            return;
+        }
+        let host = self.clone();
+        std::thread::spawn(move || {
+            if host.wait_to_hear() {
+                host.emit("voice_notes_ready", Level::Info, &[]);
+            }
+        });
+    }
+
+    /// Returns once voice notes can be heard, getting what that needs and trying again when it
+    /// can't (a Mac that just started may have no network yet). False when the host closed first.
+    pub(super) fn wait_to_hear(&self) -> bool {
+        let media = &self.inner.config.media;
+        let closed = || self.inner.closed.load(Ordering::SeqCst);
+        while let Some(transcriber) = media.transcriber.as_ref().filter(|t| !t.ready())
+            && !closed()
+        {
+            let why = transcriber.set_up().err().unwrap_or_default();
+            let said = std::mem::replace(&mut *lock(&self.inner.cannot_hear), why.clone());
+            if why.is_empty() {
+                continue;
+            }
+            if why != said {
+                self.emit(
+                    "voice_notes_not_ready",
+                    Level::Warn,
+                    &[("error", json!(why))],
+                );
+            }
+            std::thread::sleep(media.hear_retry);
+        }
+        !closed()
+    }
+
     /// The picture the model sees for an attachment: an image as it is when a vision model takes
     /// it, else a JPEG of it, or for a video a contact sheet of its frames. `Err` is the line
     /// saying why there is none.
@@ -1237,10 +1322,7 @@ impl Host {
         let policy = &self.inner.config.media;
         let what = if video { "video" } else { "image" };
         let no_picture = |why: String| self.no_picture(what, &why);
-        let ffmpeg = policy
-            .ffmpeg
-            .as_ref()
-            .map_err(|why| no_picture(why.clone()))?;
+        let ffmpeg = (policy.ffmpeg)().map_err(no_picture)?;
         let (name, made) = if video {
             let seconds = ffmpeg.seconds(&m.original).map_err(no_picture)?;
             let name = format!("a contact sheet of 9 frames across this {seconds:.1} s video");
@@ -3539,6 +3621,7 @@ impl Host {
              AND json_extract(payload, '$.params.conversation_id') = ?2 \
              AND (json_extract(payload, '$.params.transport_meta.message_guid') = ?3 \
              OR CAST(json_extract(payload, '$.params.transport_meta.message_id') AS TEXT) = ?3) \
+             AND json_extract(payload, '$.params.transport_meta.late_transcript') IS NULL \
              ORDER BY seq DESC LIMIT 1";
         let payload = self.recall_payload(heard, &bind)?;
         let inbound: InboundParams = serde_json::from_value(payload.get("params")?.clone()).ok()?;

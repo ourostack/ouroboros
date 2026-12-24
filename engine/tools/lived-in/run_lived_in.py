@@ -1563,6 +1563,13 @@ class World:
         self.keychain: Optional[Path] = None
         self.a2a_key_dir = self.root / "a2a-keys"
         self.env = isolated_env(self.home)
+        # Hears nothing, so no world downloads the real whisper-cli and its 574 MB model.
+        whisper = self.home / ".local" / "bin" / "whisper-cli"
+        model = self.state / "tools" / "whisper-cpp" / "models" / "ggml-base.en.bin"
+        for path, text in ((whisper, "#!/bin/sh\n"), (model, "")):
+            path.parent.mkdir(parents=True)
+            path.write_text(text)
+            path.chmod(0o755)
         self.webhooks: Dict[str, Dict[str, Any]] = {}
 
     # -- lifecycle ---------------------------------------------------------------------------

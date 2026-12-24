@@ -2,8 +2,9 @@
 //! real tools' arguments go in, and every way they fail comes back as a reason, never a panic.
 #![cfg(unix)]
 use ouro_sense_host::transcribe::{
-    Transcriber, Unavailable, VOICE_NOTE_PREFIX, WhisperCpp, voice_note_line,
+    Download, Missing, Transcriber, VOICE_NOTE_PREFIX, Whisper, WhisperCpp, voice_note_line,
 };
+use sha2::{Digest, Sha256};
 use std::io::Write;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
@@ -227,15 +228,19 @@ fn discovery_finds_tools_and_the_best_model_or_says_what_is_missing() {
     let both = [empty.clone(), models.clone()];
 
     let err = WhisperCpp::discover_in(&both, tools).unwrap_err();
-    assert_eq!(err, "whisper-cli is not installed");
+    assert_eq!(err, Missing::WhisperCli);
     script(&bin, "whisper-cli", "true");
     let err = WhisperCpp::discover_in(&both, tools).unwrap_err();
-    assert_eq!(err, "neither ffmpeg nor afconvert is installed");
+    assert_eq!(err, Missing::Converter);
     script(&bin, "afconvert", "true");
     let err = WhisperCpp::discover_in(&both, tools).unwrap_err();
-    assert!(
-        err.starts_with("no whisper model in ") && err.contains(" or "),
-        "{err}"
+    assert_eq!(
+        err.to_string(),
+        format!(
+            "no whisper model in {} or {}",
+            empty.display(),
+            models.display()
+        )
     );
 
     std::fs::write(models.join("ggml-base.en.bin"), b"").unwrap();
@@ -250,10 +255,81 @@ fn discovery_finds_tools_and_the_best_model_or_says_what_is_missing() {
     assert!(w.converter.ends_with("ffmpeg"));
     assert_eq!(w.whisper_cli, bin.join("whisper-cli"));
     assert_eq!(w.timeout, Duration::from_secs(180));
+}
 
-    // The real lookup also searches PATH and the usual tool folders; with no model it says so.
-    let err = WhisperCpp::discover(std::slice::from_ref(&empty)).map(drop);
-    assert!(err.is_err());
+/// `file` as a download: its address and its content's hash.
+fn download(file: &Path) -> Download {
+    Download {
+        url: format!("file://{}", file.display()),
+        sha256: format!("{:x}", Sha256::digest(std::fs::read(file).unwrap())),
+    }
+}
+
+#[test]
+fn a_computer_with_none_of_the_pieces_gets_them_and_hears() {
+    let (rig, server) = (Rig::new(), tempfile::tempdir().unwrap());
+    let bin = rig.dir.path().join("bin");
+    std::fs::create_dir(&bin).unwrap();
+    script(&bin, "afconvert", CONVERT);
+    let model = server.path().join("model");
+    std::fs::write(&model, "a model").unwrap();
+    let home = rig.dir.path().join("tools/whisper-cpp");
+    let mut w = Whisper::new(home.clone(), Vec::new());
+    w.tool_dirs = vec![bin];
+    w.whisper_cli = Some(download(&script(server.path(), "cli", "echo hello")));
+    w.model = download(&model);
+
+    // Offline, it says what it could not get.
+    let online = std::mem::replace(&mut w.model.url, "file:///nowhere/model".into());
+    assert!(!w.ready());
+    let err = w.set_up().unwrap_err();
+    assert!(
+        err.starts_with("could not download ggml-large-v3-turbo-q5_0.bin: curl: "),
+        "{err}"
+    );
+    w.model.url = online;
+
+    // A download that was cut off goes on from where it stopped.
+    let models = home.join("models");
+    std::fs::write(models.join(format!("{}.part", w.model.sha256)), "a mo").unwrap();
+    w.set_up().unwrap();
+    assert!(w.ready());
+    assert_eq!(w.transcribe(&rig.audio).unwrap(), "hello");
+    let kept = models.join("ggml-large-v3-turbo-q5_0.bin");
+    assert_eq!(std::fs::read_to_string(&kept).unwrap(), "a model");
+    assert_eq!(std::fs::read_dir(&models).unwrap().count(), 1);
+
+    // A `whisper-cli` that is no longer the one we published never runs.
+    script(&home, "whisper-cli", "echo not ours");
+    assert!(!w.ready());
+    w.set_up().unwrap();
+    assert_eq!(w.transcribe(&rig.audio).unwrap(), "hello");
+
+    // Nor is a file kept that isn't the one asked for.
+    std::fs::remove_file(&kept).unwrap();
+    std::fs::write(&model, "another").unwrap();
+    let err = w.set_up().unwrap_err();
+    assert!(
+        err.ends_with("what came is not the file it should be"),
+        "{err}"
+    );
+    assert_eq!(std::fs::read_dir(&models).unwrap().count(), 0);
+
+    // Tools someone installs by hand while the daemon runs are found by the next voice note.
+    std::fs::write(&kept, "a model").unwrap();
+    script(&w.tool_dirs[0], "whisper-cli", "echo by hand");
+    assert!(w.ready());
+    assert_eq!(w.transcribe(&rig.audio).unwrap(), "by hand");
+    std::fs::remove_file(w.tool_dirs[0].join("whisper-cli")).unwrap();
+
+    // Where there is no build to get, there is nothing to wait for: the reason comes at once.
+    std::fs::remove_file(home.join("whisper-cli")).unwrap();
+    w.whisper_cli = None;
+    assert!(w.ready());
+    assert_eq!(
+        w.transcribe(&rig.audio).unwrap_err(),
+        "whisper-cli is not installed"
+    );
 }
 
 #[test]
@@ -266,9 +342,8 @@ fn the_turn_line_says_what_was_heard_or_why_not() {
         voice_note_line(&Ok("  ".into())),
         "[voice note: no speech heard]"
     );
-    let missing = Unavailable("whisper-cli is not installed".into());
     assert_eq!(
-        voice_note_line(&missing.transcribe(Path::new("/x.m4a"))),
+        voice_note_line(&Err("whisper-cli is not installed".into())),
         "[voice note: no transcript, whisper-cli is not installed]"
     );
 }

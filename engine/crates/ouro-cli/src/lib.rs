@@ -1946,6 +1946,11 @@ fn run_up(p: &Parsed, daemon: Daemon, lane: LaneName, stdin: &mut dyn Read) -> E
         let sense_host = build_sense_host(Arc::clone(&daemon), Arc::clone(&model), lane, vec![])
             .ok()
             .map(Arc::new);
+        if let Some(host) = &sense_host
+            && !has(p, "synthetic")
+        {
+            host.get_ready_to_hear();
+        }
         // Before anything can arrive or fall due.
         let beating = ouro_daemon::heart::copies::meet(&daemon, sense_host.as_ref());
         let custom_sock = flag(p, "sense-socket");
