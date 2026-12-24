@@ -252,7 +252,11 @@ export async function captureV2Command(args: string[], lookup: OuroV2Lookup & V2
   } finally {
     fs.closeSync(outFd)
     fs.closeSync(errFd)
-    if (!leftRunning) fs.rmSync(dir, { recursive: true })
+    if (!leftRunning) {
+      fs.rmSync(out)
+      fs.rmSync(err)
+      fs.rmdirSync(dir)
+    }
   }
 }
 
