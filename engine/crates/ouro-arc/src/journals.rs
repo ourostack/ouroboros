@@ -94,6 +94,15 @@ pub struct ReplayTurn {
     pub machine_id: Option<String>,
 }
 
+impl ReplayTurn {
+    /// [`TurnAttempt::fruitless`].
+    pub fn fruitless(&self) -> u32 {
+        let stepped = self.payload["stepped"].as_u64().unwrap_or(0);
+        self.attempts
+            .saturating_sub(u32::try_from(stepped).unwrap_or(u32::MAX))
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct TurnRecovery {
     /// Incomplete turns still under the attempt bound, in arrival order.
@@ -107,6 +116,9 @@ pub struct TurnAttempt {
     pub inbound_key: String,
     pub status: TurnStatus,
     pub attempts: u32,
+    /// Its starts since it last finished a step ([`ArcStore::note_turn_step`]), which are what
+    /// `max_attempts` bounds.
+    pub fruitless: u32,
     pub last_error: Option<String>,
 }
 
@@ -502,7 +514,8 @@ impl ArcStore {
         self.transaction(|tx| load_turn(tx, inbound_key))
     }
 
-    /// Starts an attempt, enforcing the bound: at `max_attempts` the turn is abandoned instead.
+    /// Starts an attempt, enforcing the bound: after `max_attempts` in a row that finished no step,
+    /// the turn is abandoned instead.
     pub fn begin_turn(
         &self,
         inbound_key: &str,
@@ -520,7 +533,7 @@ impl ArcStore {
                 TurnStatus::Abandoned => Ok(TurnStart::Exhausted {
                     attempts: turn.attempts,
                 }),
-                TurnStatus::Pending if turn.attempts >= max_attempts => {
+                TurnStatus::Pending if turn.fruitless >= max_attempts => {
                     set_turn(
                         tx,
                         inbound_key,
@@ -589,7 +602,7 @@ impl ArcStore {
                 kind: "turn_attempts".into(),
                 id: inbound_key.into(),
             })?;
-            let next = if turn.attempts >= max_attempts {
+            let next = if turn.fruitless >= max_attempts {
                 TurnStatus::Abandoned
             } else {
                 TurnStatus::Pending
@@ -645,6 +658,19 @@ impl ArcStore {
                 "UPDATE inbound_journal SET payload = json_set(payload, '$.alive_ms', ?1) \
                  WHERE idempotency_key = ?2",
                 params![to_i64(now_ms, "now_ms")?, inbound_key],
+            )?;
+            Ok(())
+        })
+    }
+
+    /// Notes that a turn's running attempt finished a step, as `stepped` in its inbound payload.
+    pub fn note_turn_step(&self, inbound_key: &str) -> Result<()> {
+        self.transaction(|tx| {
+            tx.conn().execute(
+                "UPDATE inbound_journal SET payload = json_set(payload, '$.stepped', t.attempts) \
+                 FROM turn_attempts t WHERE t.inbound_key = ?1 AND idempotency_key = ?1 \
+                 AND json_extract(payload, '$.stepped') IS NOT t.attempts",
+                params![inbound_key],
             )?;
             Ok(())
         })
@@ -719,7 +745,7 @@ impl ArcStore {
                 if !claim(&turn) {
                     continue;
                 }
-                if attempts >= max_attempts {
+                if turn.fruitless() >= max_attempts {
                     set_turn(
                         tx,
                         &turn.inbound_key,
@@ -1289,23 +1315,28 @@ fn load_turn(tx: &Tx<'_>, key: &str) -> Result<Option<TurnAttempt>> {
     let raw = tx
         .conn()
         .query_row(
-            "SELECT attempts, status, last_error FROM turn_attempts WHERE inbound_key = ?1",
+            "SELECT t.attempts, t.status, t.last_error, \
+             max(0, t.attempts - coalesce(json_extract(i.payload, '$.stepped'), 0)) \
+             FROM turn_attempts t JOIN inbound_journal i ON i.idempotency_key = t.inbound_key \
+             WHERE t.inbound_key = ?1",
             params![key],
             |r| {
                 Ok((
                     r.get::<_, i64>(0)?,
                     r.get::<_, String>(1)?,
                     r.get::<_, Option<String>>(2)?,
+                    r.get::<_, u32>(3)?,
                 ))
             },
         )
         .optional()?;
-    raw.map(|(attempts, status, last_error)| {
+    raw.map(|(attempts, status, last_error, fruitless)| {
         Ok(TurnAttempt {
             inbound_key: key.to_string(),
             status: TurnStatus::parse(&status, key)?,
             attempts: u32::try_from(from_i64(attempts, "turn_attempts", key, "attempts")?)
                 .map_err(|_| corrupt("turn_attempts", key, "attempts out of range".into()))?,
+            fruitless,
             last_error,
         })
     })

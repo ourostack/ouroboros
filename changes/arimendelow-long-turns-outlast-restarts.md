@@ -1,0 +1,1 @@
+A long turn now goes on after every daemon restart as long as it finished a step since the last one. Before, the third restart that cut it off dropped it, however far it had come. A turn that stops the daemon three times in a row without finishing a step is still given up, and the agent is told.

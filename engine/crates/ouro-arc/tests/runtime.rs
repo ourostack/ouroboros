@@ -183,6 +183,29 @@ fn recover_incomplete_replays_under_bound_and_abandons_at_bound() {
 }
 
 #[test]
+fn only_starts_since_the_last_finished_step_count_toward_the_bound() {
+    let b = bundle();
+    let s = store_in(b.path());
+    s.record_inbound(&inbound("k", &json!({"k": "k"})), 1)
+        .unwrap();
+    for start in 1..=5 {
+        let started = TurnStart::Started { attempt: start };
+        assert_eq!(s.begin_turn("k", 2, 10).unwrap(), started);
+        s.note_turn_step("k").unwrap();
+        assert_eq!(s.recover_incomplete(2).unwrap().replay.len(), 1);
+    }
+    for start in 6..=7 {
+        let started = TurnStart::Started { attempt: start };
+        assert_eq!(s.begin_turn("k", 2, 10).unwrap(), started);
+        let turn = s.turn_attempt("k").unwrap().unwrap();
+        assert_eq!((turn.attempts, turn.fruitless), (start, start - 5));
+        let status = s.fail_turn("k", "down", 2).unwrap();
+        let last = start == 7;
+        assert_eq!(status == TurnStatus::Abandoned, last, "{status:?}");
+    }
+}
+
+#[test]
 fn recovery_says_which_turns_failed_and_which_process_ran_them() {
     let b = bundle();
     let s = store_in(b.path());
