@@ -153,6 +153,8 @@ struct Job {
     params: InboundParams,
     /// The words it steers a running turn with, when it asked to and its content can.
     steer: Option<String>,
+    /// How long ago it was sent, when a restart or an outage kept it waiting.
+    waited: Option<String>,
     /// What its attachments hold, once read (see [`Host::read_files`]), in the same order.
     files: Vec<Arc<OnceLock<FileRead>>>,
     /// The quick burst it can be part of: any (empty) for what can steer; for a replay, the turn
@@ -291,6 +293,8 @@ struct Turn {
 struct Mailbox {
     token: CancelToken,
     steers: Vec<Option<Job>>,
+    /// How many of `steers`, from the first, the turn's saved steps are known to hold.
+    saved: usize,
 }
 
 /// Guidance a turn never saw when its mailbox closed.
@@ -425,6 +429,7 @@ impl Conv {
         self.turn.mailbox = Some(Mailbox {
             token,
             steers: Vec::new(),
+            saved: 0,
         });
         self.join(ck)
     }
@@ -1065,6 +1070,7 @@ impl Host {
             sense_id: sense_id.to_string(),
             key: key.clone(),
             steer: self.steer_guidance(&params),
+            waited: None,
             files: unread_files(&params),
             burst: None,
             at: Instant::now(),
@@ -1118,11 +1124,34 @@ impl Host {
             return;
         };
         let read = (mailbox.steers.len()).saturating_sub(mailbox.token.steering_len());
+        mailbox.saved = mailbox.saved.saturating_sub(read);
         for job in mailbox.steers.drain(..read).flatten() {
             if job.is_handed() {
                 let _ = self.inner.store.complete_turn(&job.key);
             }
             conv.turn.absorbed.push(job);
+        }
+    }
+
+    /// Notes that the turn answering `turn_key` saved its steps, with every message it had taken
+    /// in by then: after a restart it goes on from them, and isn't given those messages again.
+    pub fn turn_saved(&self, turn_key: &str) {
+        let read: Vec<String> = {
+            let mut convs = lock(&self.inner.convs);
+            let mut turns = convs.values_mut().map(|conv| &mut conv.turn);
+            let turn = turns.find(|turn| turn.key == turn_key);
+            let Some(mailbox) = turn.and_then(|turn| turn.mailbox.as_mut()) else {
+                return;
+            };
+            let read = (mailbox.steers.len()).saturating_sub(mailbox.token.steering_len());
+            let new = mailbox.steers.iter().take(read).skip(mailbox.saved);
+            let new = new.flatten().filter(|job| !job.is_handed());
+            let new = new.map(|job| job.key.clone()).collect();
+            mailbox.saved = read;
+            new
+        };
+        for key in read {
+            let _ = self.inner.store.join_turn(turn_key, &key, self.now());
         }
     }
 
@@ -1735,6 +1764,7 @@ impl Host {
             at: Instant::now(),
             params: p,
             steer,
+            waited: None,
             bound_approval: match bound_approval {
                 Some(binding) => IngressApprovalContext::Open(binding),
                 None => IngressApprovalContext::NoneOpen,
@@ -1828,7 +1858,9 @@ impl Host {
     fn gather(&self, job: &mut Job, ck: &str) {
         let types = (lock(&self.inner.links).get(&job.sense_id))
             .is_some_and(|link| link.capabilities.typing);
-        if job.burst.is_none() || !types {
+        // A replayed message goes with the turn that had read it, wherever it was typed.
+        let replayed = job.burst.as_ref().is_some_and(|turn| !turn.is_empty());
+        if job.burst.is_none() || !(types || replayed) {
             return;
         }
         let settle = Duration::from_millis(self.inner.config.settle_ms);
@@ -1853,6 +1885,8 @@ impl Host {
             let heading = self.heading(&from, true);
             let heading = heading.map(|text| ContentBlock::Text { text });
             into.content_blocks.extend(heading);
+            let waited = next.waited.map(|text| ContentBlock::Text { text });
+            into.content_blocks.extend(waited);
             into.content_blocks.extend(from.content_blocks);
             into.attachments.extend(from.attachments);
             job.files.extend(next.files);
@@ -2335,6 +2369,9 @@ impl Host {
             } else {
                 format!("{heading}\n{text}")
             };
+        }
+        if let Some(waited) = &ctx.job.waited {
+            text = format!("{waited}\n{text}");
         }
         for note in &media_notes {
             text.push('\n');
@@ -3639,6 +3676,9 @@ impl Host {
             // Everything it took in before it last wrote here with `send_message`.
             let said = if heard { conv.turn.absorbed.len() } else { 0 };
             let unseen = conv.close();
+            let own = Some(conv.turn.key.clone());
+            let read = conv.turn.absorbed.iter().filter(|job| job.burst != own);
+            let read: Vec<_> = read.map(|job| job.key.clone()).collect();
             // A handed message it never said goes out next, as written. Nothing answers what a
             // turn took in if nobody approves, so each runs next, as a message sent while the
             // card waits does. The burst it opened with is part of what it asks about.
@@ -3648,10 +3688,14 @@ impl Host {
                 false => !asks || job.burst == burst,
             });
             let joined = conv.turn.absorbed.iter().map(|job| job.key.clone());
-            (unseen, joined.collect::<Vec<_>>())
+            (unseen, read, joined.collect::<Vec<_>>())
         });
-        if let Some((unseen, joined)) = closed {
+        if let Some((unseen, read, joined)) = closed {
             let failed = matches!(reply, TurnReply::Failed { .. });
+            // `turn_saved` joined them while the turn ran.
+            for key in read.iter().filter(|key| failed || !joined.contains(key)) {
+                let _ = self.inner.store.leave_turn(&unseen.turn_key, key);
+            }
             for key in joined.into_iter().filter(|_| !failed) {
                 let _ = self
                     .inner
@@ -5118,10 +5162,19 @@ impl Host {
         let joins = t.attempts == 0
             && !relay::is_relay(&params.transport_meta)
             && matches!(bound_approval, IngressApprovalContext::NoneOpen);
+        let (sent, now) = (params.sent_at, self.now());
+        let waited = (sent > 0 && !relay::is_relay(&params.transport_meta))
+            .then(|| format!("[Sent {}]", owed::ago(now, sent)));
+        let steer = joins.then(|| self.steer_guidance(&params)).flatten();
+        let steer = steer.map(|words| match &waited {
+            Some(waited) => format!("{waited}\n{words}"),
+            None => words,
+        });
         Some(Job {
             sense_id: sense_id.to_string(),
             key: t.inbound_key,
-            steer: joins.then(|| self.steer_guidance(&params)).flatten(),
+            steer,
+            waited,
             files: unread_files(&params),
             params,
             burst: None,
