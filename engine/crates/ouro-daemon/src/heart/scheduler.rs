@@ -961,8 +961,24 @@ impl BackgroundScheduler {
         } else {
             1
         };
-        let recent = task_target_session(&claimed.task)
-            .map(|chat| recent_exchange(&self.daemon, &chat, now_ms));
+        let recent = task_target_session(&claimed.task).map(|chat| {
+            let mut recent = recent_exchange(&self.daemon, &chat, now_ms);
+            let sense = claimed.task.target_sense.as_deref().unwrap_or_default();
+            let host = self.daemon.sense_host();
+            let copies = self.daemon.copies();
+            if copies.is_some_and(|c| c.is_elsewhere(host.as_ref(), sense)) {
+                recent.push_str(
+                    "\nThat is only what this machine has. The chat is on another of your \
+                         machines, so newer messages may be missing.",
+                );
+                if resolve_task_trust(&claimed.task) == Trust::Family {
+                    recent.push_str(&format!(
+                        " Read it with `peek_session` on `{chat}` before you write."
+                    ));
+                }
+            }
+            recent
+        });
         let monitor = monitor
             .as_ref()
             .and_then(|m| {

@@ -1,0 +1,1 @@
+An agent on two machines can read a chat from either one: `peek_session` reads it on the machine that has iMessage or whichever sense the chat is in, and names that machine. When it can't be asked, the agent sees its own record and is told that newer messages may be missing. A reminder for such a chat is told the same, so it reads the chat before it writes.
