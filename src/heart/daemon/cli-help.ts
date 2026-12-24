@@ -148,7 +148,7 @@ export const COMMAND_REGISTRY: Record<string, CommandHelp & { category: CommandC
   presence: {
     category: "Agents",
     description: "Run one agent on several machines at once: join this machine to its roster, hand a shared sense (Teams, habits, …) to another machine, or see who owns what",
-    usage: "ouro presence join --agent <name> [--role <role>] [--name <machine name>] | ouro presence handoff <sense> <machine> --agent <name> | ouro presence status --agent <name> [--json] | ouro presence failover take|release <sense> --agent <name> [--reason <why>] | ouro presence location <home|office|…>",
+    usage: "ouro presence join [--agent <name>] [--role <role>] [--name <machine name>] | ouro presence handoff <sense> <machine> [--agent <name>] | ouro presence status [--agent <name>] [--json] | ouro presence failover take|release <sense> [--agent <name>] [--reason <why>] | ouro presence location <home|office|…>",
     example: "ouro presence handoff teams aris-mac-mini --agent my-agent",
     subcommands: ["join", "handoff", "status", "location"],
   },
@@ -161,7 +161,7 @@ export const COMMAND_REGISTRY: Record<string, CommandHelp & { category: CommandC
   voice: {
     category: "Agents",
     description: "Join a call on this Mac through the BlackHole audio devices, or leave it",
-    usage: "ouro voice join --agent <name> [--friend <id>] [--participants <text>] [--occasion <text>] [--mode conversation] | ouro voice leave --agent <name> | ouro voice status --agent <name>",
+    usage: "ouro voice join [--agent <name>] [--friend <id>] [--participants <text>] [--occasion <text>] [--mode <conversation>] | ouro voice leave [--agent <name>] | ouro voice status [--agent <name>]",
     example: "ouro voice join --agent my-agent --participants \"Ari and Sam\" --occasion \"podcast prep\"",
     subcommands: ["join", "leave", "status"],
   },
@@ -508,13 +508,13 @@ export const COMMAND_REGISTRY: Record<string, CommandHelp & { category: CommandC
   "mcp-serve": {
     category: "System",
     description: "Start an MCP server for dev tool integration",
-    usage: "ouro mcp-serve --agent <name> [--friend <id>]",
+    usage: "ouro mcp-serve [--agent <name>] [--friend <id>]",
     example: "ouro mcp-serve --agent ouroboros",
   },
   "acp-serve": {
     category: "System",
     description: "Start the ACP frontend adapter for an Ouro agent",
-    usage: "ouro acp-serve --agent <name> [--friend-id <id>] [--workbench-mcp [path]] [--observe-only] (an agent on ouro-v2 takes only --agent)",
+    usage: "ouro acp-serve [--agent <name>] [--friend-id <id>] [--workbench-mcp [path]] [--observe-only] (an agent on ouro-v2 takes only --agent)",
     example: "ouro acp-serve --agent ouroboros",
   },
   setup: {
@@ -646,7 +646,7 @@ const SUBCOMMAND_HELP: Record<string, CommandHelp> = {
   },
   "mcp doctor": {
     description: "Run a bounded direct MCP bridge check. Use `--host-stall-observed` only when the host app was independently observed stalled; `host-stall-unexplained` preserves that evidence but does not prove a host-app cause.",
-    usage: "ouro mcp doctor --agent <name> [--socket <path>] [--host-stall-observed] [--json]",
+    usage: "ouro mcp doctor [--agent <name>] [--socket <path>] [--host-stall-observed] [--json]",
     example: "ouro mcp doctor --agent my-agent --json",
   },
   "connect mail": {

@@ -18,7 +18,7 @@ import * as path from "path"
 import gt from "semver/functions/gt"
 import valid from "semver/functions/valid"
 const semver = { gt, valid }
-import { defaultStableVaultEmail, getAgentBundlesRoot, hasStaleWorkbenchBundleEntry, getAgentRoot, getRepoRoot, resolveVaultConfig, getAgentDaemonLogsDir, type AgentConfig, type AgentProvider } from "../identity"
+import { defaultStableVaultEmail, getAgentBundlesRoot, hasStaleWorkbenchBundleEntry, getAgentRoot, getRepoRoot, resolveVaultConfig, getAgentDaemonLogsDir, setAgentName, type AgentConfig, type AgentProvider } from "../identity"
 import { emitNervesEvent } from "../../nerves/runtime"
 import { FileFriendStore, FriendResolver, isLocalMachineOwnerIdentity, machineOwnerUsername, setFriendTrust, linkExternalId, unlinkExternalId } from "@ouro.bot/friends"
 import type { ExternalId, FriendRecord, FriendStore, TrustLevel } from "@ouro.bot/friends"
@@ -731,6 +731,17 @@ type MissingAgentResolvableKind =
   | "a2a.serve"
   | "a2a.escalation"
   | "a2a.delegatedCommands"
+  | "voice.join"
+  | "voice.leave"
+  | "voice.status"
+  | "presence.join"
+  | "presence.handoff"
+  | "presence.status"
+  | "presence.failover"
+  | "mcp.canary"
+  | "mcp.doctor"
+  | "mcp-serve"
+  | "acp-serve"
   | "sync"
 
 type ResolvedAgentCommand<T extends { agent?: string }> = Omit<T, "agent"> & { agent: string }
@@ -857,6 +868,17 @@ function agentResolutionFailureMode(command: OuroCliCommand): AgentResolutionFai
     case "setup":
     case "bluebubbles.replay":
     case "bluebubbles.context-smoke":
+    case "voice.join":
+    case "voice.leave":
+    case "voice.status":
+    case "presence.join":
+    case "presence.handoff":
+    case "presence.status":
+    case "presence.failover":
+    case "mcp.canary":
+    case "mcp.doctor":
+    case "mcp-serve":
+    case "acp-serve":
     case "sync":
       return "throw"
     default:
@@ -912,7 +934,8 @@ async function resolveCommandAgent(
   }
 
   const resolvedAgent = await resolveMissingAgentName(
-    deps,
+    // Standard input carries the protocol for these two, so a question would eat the host's first message.
+    command.kind === "mcp-serve" || command.kind === "acp-serve" ? { ...deps, promptInput: undefined } : deps,
     failureMode,
     command.kind === "daemon.logs.prune"
       ? listPrunableAgentBundles({ bundlesRoot: deps.bundlesRoot ?? getAgentBundlesRoot() })
@@ -1057,6 +1080,10 @@ const PROMISES = { why: "which keeps the promises an agent made instead of an at
 const NO_PRIVATE_RUNTIME = { why: "which has no private runtime. Its conversations show what it has been doing.", run: "sessions" }
 const NO_WORK_RECORDS = { why: "which keeps no work card or sentinel. Its open promises show what it still has to do.", run: "obligations" }
 
+const NO_ROSTER = { why: "whose copies on several machines need no roster, home or handoff. Doctor lists the copies and how each is.", run: "doctor" }
+const NO_LOCAL_AUDIO = { why: "whose voice is phone calls, so it can't join a call through this Mac's audio. Ask it instead." }
+const NO_SHEPHERD = { why: "which keeps no Shepherd composer, mandates or pauses here. Ask it about the coding sessions instead." }
+
 const HABIT_RUNS = { why: "whose habit runs this command can't read. Ask it instead." }
 const WAKES = { why: "which runs its own habits and can't be woken from here. Ask it instead." }
 
@@ -1074,10 +1101,28 @@ const V1_ONLY: Partial<Record<OuroCliCommand["kind"], { why: string; run?: strin
   "habit.runs": HABIT_RUNS,
   "habit.inspect": HABIT_RUNS,
   "habit.summary": HABIT_RUNS,
+  "habit.cancel": HABIT_RUNS,
   "habit.probe": WAKES,
   "habit.poke": WAKES,
   "task.poke": WAKES,
   "await.poke": WAKES,
+  "presence.join": NO_ROSTER,
+  "presence.handoff": NO_ROSTER,
+  "presence.status": NO_ROSTER,
+  "presence.failover": NO_ROSTER,
+  "agent.move": NO_ROSTER,
+  "voice.join": NO_LOCAL_AUDIO,
+  "voice.leave": NO_LOCAL_AUDIO,
+  "voice.status": NO_LOCAL_AUDIO,
+  "shepherd.chat": NO_SHEPHERD,
+  "shepherd.status": NO_SHEPHERD,
+  "shepherd.inspect": NO_SHEPHERD,
+  "shepherd.pause": NO_SHEPHERD,
+  "shepherd.resume": NO_SHEPHERD,
+  "shepherd.mandate.grant": NO_SHEPHERD,
+  "shepherd.mandate.revoke": NO_SHEPHERD,
+  "shepherd.reconcile": NO_SHEPHERD,
+  "shepherd.maintenance": NO_SHEPHERD,
 }
 
 /** Sends an `ouro msg` to an ouro-v2 agent and prints its reply; null when the agent's messages go through the v1 daemon. */
@@ -1124,7 +1169,7 @@ async function openV2Chat(agent: string, deps: OuroCliDeps): Promise<boolean> {
 }
 
 /** Serves an ouro-v2 agent to a coding tool with ouro-v2; its stdin and stdout are the tool's. */
-async function serveFromV2(command: Extract<OuroCliCommand, { kind: "mcp-serve" | "acp-serve" }>, deps: OuroCliDeps): Promise<string> {
+async function serveFromV2(command: Extract<ResolvedOuroCliCommand, { kind: "mcp-serve" | "acp-serve" }>, deps: OuroCliDeps): Promise<string> {
   const { kind, agent } = command
   const bundleRoot = agentBundleRoot(agent, deps)
   // Dropping one of these quietly would change who the tool speaks as, or which tools the session gets.
@@ -3374,7 +3419,7 @@ function currentMachineId(deps: OuroCliDeps): string {
   }).machineId
 }
 
-type PresenceCliCommand = Extract<OuroCliCommand, { kind: "presence.join" | "presence.handoff" | "presence.status" | "presence.failover" | "presence.location" }>
+type PresenceCliCommand = Extract<ResolvedOuroCliCommand, { kind: "presence.join" | "presence.handoff" | "presence.status" | "presence.failover" | "presence.location" }>
 
 async function executePresence(command: PresenceCliCommand, deps: OuroCliDeps): Promise<string> {
   const homeDir = providerCliHomeDir(deps)
@@ -9001,6 +9046,10 @@ export async function runOuroCli(args: string[], deps: OuroCliDeps = createDefau
     return executeHostSelfUpdate(command, deps)
   }
 
+  if (command.kind === "daemon.logs" && agentsOnV2OnlyMachine(deps.bundlesRoot ?? getAgentBundlesRoot()).length > 0) {
+    throw Object.assign(new Error("No agent on this machine is run by v1's daemon, and ouro-v2 writes no daemon log. Doctor says what is wrong and how to fix it. Run: ouro doctor"), { code: "runs-on-v2" })
+  }
+
   if (command.kind === "daemon.logs" && deps.tailLogs) {
     deps.tailLogs()
     return ""
@@ -9943,7 +9992,9 @@ export async function runOuroCli(args: string[], deps: OuroCliDeps = createDefau
     const voiceDeps = voice.defaultLocalAudioJoinDeps()
     let message: string
     if (command.kind === "voice.join") {
-      const summary = await voice.runLocalAudioJoin(command.request, voiceDeps)
+      // A notice sent before the voice session starts reads the process's own agent.
+      setAgentName(command.agent)
+      const summary = await voice.runLocalAudioJoin({ ...command.request, agentName: command.agent }, voiceDeps)
       message = `Local audio session ${summary.callSid} ended (${summary.reason}) after ${Math.round(summary.durationMs / 1000)}s.`
     } else if (command.kind === "voice.leave") {
       message = await voice.runLocalAudioLeave(command.agent, voiceDeps)

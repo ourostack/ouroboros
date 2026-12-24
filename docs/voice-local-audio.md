@@ -18,12 +18,14 @@ The agent's reply audio goes through a paced playback queue (20 ms frames, a sma
 ## Join, leave, status
 
 ```
-ouro voice join --agent <name> [--friend <id>] [--participants <text>] [--occasion <text>] [--mode conversation]
-ouro voice leave --agent <name>
-ouro voice status --agent <name>
+ouro voice join [--agent <name>] [--friend <id>] [--participants <text>] [--occasion <text>] [--mode <conversation>]
+ouro voice leave [--agent <name>]
+ouro voice status [--agent <name>]
 ```
 
 Optional join flags: `--owner-alone`, `--owner-name <name>`, `--silent-consent <statement>`, `--notify-session <friend:channel:key>`, `--idle-silence-ms <n>`, `--max-duration-ms <n>`, and the file-driven pair `--input-file <wav>` with `--output-file <wav>`.
+
+`--agent` can be left out on a machine with one agent. An agent on ouro-v2 has no local audio: these commands refuse and say so.
 
 `ouro voice join` runs in the foreground and holds the session. `ouro voice leave` and `ouro voice status` talk to it over a unix socket at `<agent bundle>/state/voice/local-audio/control.sock` (directory mode 0700, socket mode 0600). There is no TCP listener, no HTTP route and no daemon involvement. When that path would be too long for a unix socket (about 100 bytes), the socket moves to `<tmpdir>/ouro-la-<hash>.sock` (a short hash of the state directory, mode 0600). A pid file and a `status.json` sit next to the control socket.
 
