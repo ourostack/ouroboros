@@ -648,6 +648,20 @@ pub fn who_sessions_are_with(
     sessions.iter().map(with).collect()
 }
 
+/// What [`Labels::resolve`] says of a part that several ids share, here or on another machine.
+pub(crate) const SEVERAL: &str = "is part of several sessions' ids";
+
+fn flat(s: &str) -> String {
+    let words: Vec<&str> = s.split_whitespace().collect();
+    words.join(" ").to_lowercase()
+}
+
+/// Whether `asked` is only part of `id`: `doctor` of `mcp:local:doctor`.
+pub(crate) fn is_part(asked: &str, id: &str) -> bool {
+    let part = |id: &str| format!(":{}:", flat(id).replace(['#', '/', ';'], ":"));
+    flat(asked) != flat(id) && part(id).contains(&part(asked))
+}
+
 /// Names sessions, people and senders as people know them.
 pub(crate) struct Labels<'a> {
     arc: &'a ArcStore,
@@ -740,8 +754,7 @@ impl<'a> Labels<'a> {
             self.friends
                 .lookup_in_tenant(transport, ext, tenant.as_deref())
         };
-        let id = sent.message_id.as_deref();
-        if let Some(a) = id.and_then(|id| self.arc.answer_to(transport, chat, id).ok()?) {
+        if let Some(a) = self.arc.answer_to(transport, chat, &sent.key).ok()? {
             return Some(Since::Answered {
                 who: friend(&a.sender).map_or_else(|| "someone".into(), |f| f.name),
                 reaction: a.reaction,
@@ -821,10 +834,6 @@ impl<'a> Labels<'a> {
         {
             return Ok((id.clone(), Vec::new()));
         }
-        let flat = |s: &str| {
-            let words: Vec<&str> = s.split_whitespace().collect();
-            words.join(" ").to_lowercase()
-        };
         let wanted = flat(asked);
         let mut all: Vec<Named> = ids.iter().map(|id| self.session(id)).collect();
         let mut fit: Vec<&Named> = all
@@ -840,14 +849,17 @@ impl<'a> Labels<'a> {
             return Ok((asked.to_string(), Vec::new()));
         }
         if fit.is_empty() && wanted.contains(char::is_alphanumeric) {
-            let part = |id: &str| format!(":{}:", flat(id).replace(['#', '/', ';'], ":"));
-            fit = all
-                .iter()
-                .filter(|n| part(&n.id).contains(&part(asked)))
-                .collect();
-            // A part that several ids share says nothing about which.
+            fit = all.iter().filter(|n| is_part(asked, &n.id)).collect();
             if fit.len() > 1 {
-                fit.clear();
+                let mut lines: Vec<String> =
+                    fit.iter().take(CLOSEST).map(|n| format!("- {n}")).collect();
+                if fit.len() > CLOSEST {
+                    lines.push(format!("- and {} more", fit.len() - CLOSEST));
+                }
+                return Err(format!(
+                    "`{asked}` {SEVERAL}; give the whole id:\n{}",
+                    lines.join("\n")
+                ));
             }
         }
         if let [first, rest @ ..] = &fit[..] {

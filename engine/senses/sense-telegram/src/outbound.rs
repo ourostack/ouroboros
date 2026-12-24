@@ -109,7 +109,8 @@ struct Stream {
     session: StreamSession,
     on_screen: String,
     latest: String,
-    extra_sent: usize,
+    /// The parts sent after the first.
+    extra: Vec<String>,
     /// The final text landed.
     settled: bool,
     touched_ms: u64,
@@ -164,9 +165,15 @@ impl TelegramHandler {
     }
 
     fn record_receipt(&self, key: &str, msg_id: &str) -> DeliveryReceipt {
+        self.record_receipts(key, msg_id, vec![])
+    }
+
+    /// The receipt of a message whose later parts are `others`.
+    fn record_receipts(&self, key: &str, msg_id: &str, others: Vec<String>) -> DeliveryReceipt {
         let r = DeliveryReceipt {
             external_message_id: msg_id.into(),
             delivered_at: now_ms(),
+            other_message_ids: others,
         };
         lock(&self.receipts).insert(key, r.clone());
         r
@@ -181,14 +188,14 @@ impl TelegramHandler {
         if parts.iter().all(|s| s.trim().is_empty()) {
             return Err(RpcError::new(code::TERMINAL, "message has no text"));
         }
-        let mut first_id = String::new();
+        let mut ids = Vec::new();
         for (idx, part) in parts.iter().enumerate() {
             let kb = if idx + 1 == parts.len() {
                 keyboard.clone()
             } else {
                 None
             };
-            let id = self.api.send_message(
+            ids.push(self.api.send_message(
                 &p.conversation_id,
                 p.thread_id.as_deref(),
                 part,
@@ -198,12 +205,10 @@ impl TelegramHandler {
                     None
                 },
                 kb,
-            )?;
-            if idx == 0 {
-                first_id = id;
-            }
+            )?);
         }
-        Ok(self.record_receipt(&p.idempotency_key, &first_id))
+        let first = ids.remove(0);
+        Ok(self.record_receipts(&p.idempotency_key, &first, ids))
     }
 
     fn stream_start(&self, p: &OutboundParams) -> Result<DeliveryReceipt, RpcError> {
@@ -239,7 +244,7 @@ impl TelegramHandler {
             session,
             on_screen: first,
             latest: p.text.clone(),
-            extra_sent: 0,
+            extra: vec![],
             settled: false,
             touched_ms: now,
         };
@@ -299,10 +304,10 @@ impl TelegramHandler {
             s.settled = true;
             return Err(e);
         }
-        let id = s.message_id.clone();
+        let (id, others) = (s.message_id.clone(), s.extra.clone());
         drop(s);
         lock(&self.streams).remove(sid);
-        Ok(self.record_receipt(&p.idempotency_key, &id))
+        Ok(self.record_receipts(&p.idempotency_key, &id, others))
     }
 
     /// One attempt to make a finished stream's final text land. A failure goes back to the
@@ -336,16 +341,16 @@ impl TelegramHandler {
             }
             s.on_screen = first.clone();
         }
-        while s.extra_sent + 1 < parts.len() {
-            let idx = s.extra_sent + 1;
-            let _ = self.api.send_message(
+        while s.extra.len() + 1 < parts.len() {
+            let idx = s.extra.len() + 1;
+            let id = self.api.send_message(
                 &s.chat_id,
                 s.thread_id.as_deref(),
                 &parts[idx],
                 None,
                 None,
             )?;
-            s.extra_sent += 1;
+            s.extra.push(id);
         }
         Ok(())
     }

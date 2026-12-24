@@ -131,6 +131,7 @@ impl SenseHandler for Phone {
         Ok(DeliveryReceipt {
             external_message_id: "sent".into(),
             delivered_at: 1,
+            other_message_ids: vec![],
         })
     }
     fn answered(&self, _: &str, after_ms: u64) -> Result<bool, RpcError> {
@@ -4618,6 +4619,93 @@ mod reading {
         assert!(texts(&out).contains("newest on the studio"), "{out}");
         let old = out["out_of_date"].as_str().unwrap();
         assert!(old.contains("may be missing: mini can't be asked"), "{old}");
+    }
+
+    #[test]
+    fn a_part_of_an_id_that_fits_two_sessions_steers_neither() {
+        let w = World::new();
+        w.bundle("attic");
+        let (first, second) = (w.start("mini"), w.start("studio"));
+        let up = [&first, &second];
+        works_in(&first, "scheduled:stock", "one");
+        works_in(&second, "mcp:lab:stock", "two");
+        w.pass(2 * MINUTE, &up);
+        let note = |session: &str| json!({"session": session, "guidance": "skip it"});
+        let steer = |from: &Copy, up: &[&Copy], session: &str| {
+            until_sent(&w, up, steer_in(from, note(session)))
+        };
+        let notes = |copy: &Copy, session: &str| {
+            let input = json!({"session": session, "on": copy.machine});
+            let read = tool_on(copy, "peek_session", input).unwrap();
+            texts(&read).matches("skip it").count()
+        };
+        let both = || {
+            (
+                notes(&first, "scheduled:stock"),
+                notes(&second, "mcp:lab:stock"),
+            )
+        };
+        for from in up {
+            let why = steer(from, &up, "stock").unwrap_err();
+            assert!(
+                why.contains("Not steered: `stock` fits")
+                    && why.contains("`scheduled:stock` on mini")
+                    && why.contains("`mcp:lab:stock` on studio"),
+                "{why}"
+            );
+        }
+        assert_eq!(both(), (0, 0));
+        // A whole id reaches its own session alone, from either machine.
+        for (n, from) in up.into_iter().enumerate() {
+            steer(from, &up, "scheduled:stock").unwrap();
+            steer(from, &up, "mcp:lab:stock").unwrap();
+            assert_eq!(both(), (n + 1, n + 1));
+        }
+        // A part that fits only one, here or there, is enough.
+        works_in(&first, "mcp:lab:oven", "three");
+        for from in up {
+            let out = steer(from, &up, "oven").unwrap();
+            assert_eq!(out["steered"], "mcp:lab:oven", "{out}");
+        }
+
+        // One that fits several on the other machine doesn't pass for one it lacks.
+        works_in(&second, "mcp:lab:shelf", "four");
+        works_in(&first, "mcp:lab:shelf:top", "five");
+        works_in(&first, "mcp:lab:shelf:low", "six");
+        let why = steer(&second, &up, "shelf").unwrap_err();
+        assert!(
+            why.contains("`mcp:lab:shelf` on studio") && why.contains("- mcp:lab:shelf:top"),
+            "{why}"
+        );
+        let why = steer(&first, &up, "shelf").unwrap_err();
+        assert!(why.contains("is part of several sessions' ids"), "{why}");
+        assert_eq!(notes(&second, "mcp:lab:shelf"), 0);
+
+        // From a third machine, which has none of them.
+        let third = w.start("attic");
+        let all = [&first, &second, &third];
+        w.pass(2 * MINUTE, &all);
+        let why = steer(&third, &all, "stock").unwrap_err();
+        assert!(
+            why.contains("`scheduled:stock` on mini") && why.contains("`mcp:lab:stock` on studio"),
+            "{why}"
+        );
+
+        // A machine that can't be asked may have another.
+        w.pass(5 * MINUTE, &[&second, &third]);
+        let left = [&second, &third];
+        for from in left {
+            let why = steer(from, &left, "stock").unwrap_err();
+            assert!(
+                why.contains("`mcp:lab:stock` on studio, and whether it fits another")
+                    && why.contains("mini can't be asked")
+                    && why.contains("Give the whole id"),
+                "{why}"
+            );
+        }
+        assert_eq!(notes(&second, "mcp:lab:stock"), 2);
+        steer(&second, &left, "mcp:lab:stock").unwrap();
+        assert_eq!(notes(&second, "mcp:lab:stock"), 3);
     }
 
     /// The rows a copied database brought say nothing of where a session went on.

@@ -333,6 +333,7 @@ impl SenseHandler for Outbox {
         Ok(DeliveryReceipt {
             external_message_id: "sent-1".into(),
             delivered_at: 1,
+            other_message_ids: vec![],
         })
     }
 }

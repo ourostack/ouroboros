@@ -3,7 +3,8 @@
 //!
 //! FlightByte has the times, gates and which plane it is, for any airline. adsb.lol says where that
 //! plane is, so we can see it can't be there in time before the airline says so. The FAA lists
-//! ground stops and delays at US airports. The watch is an ordinary program run by `shell` with
+//! ground stops and delays at US airports. adsb.lol is free, so near departure and arrival it is
+//! asked every minute and the watch says at once that the plane took off or landed. The watch is an ordinary program run by `shell` with
 //! `wake_on: line`, which does the waking, listing, cancelling and restarting.
 
 use crate::ax::{AxRef, OutcomeBuilder};
@@ -44,6 +45,23 @@ const BELT_WAIT: u64 = 45 * MIN;
 /// A flight not over this long after it was due has been lost by the data, and the watch ends (lane
 /// flights-tell-us-themselves, 2026-12-23; a guess, above the longest diversion).
 const LOST_AFTER: u64 = 12 * HOUR;
+/// When the plane is looked at every minute: from this long before it leaves, then from this long
+/// before it arrives, each until `PLANE_UNTIL` after. Planes leave a little early and land up to
+/// half an hour early. The end keeps a flight the data lost from using up the 500 looks a day
+/// adsb.lol gives each internet address (lane flights-tell-us-themselves, 2026-12-24; guesses, as
+/// are the four below).
+const BEFORE_LEAVING: u64 = 10 * MIN;
+const BEFORE_ARRIVING: u64 = 45 * MIN;
+const PLANE_UNTIL: u64 = 2 * HOUR;
+/// Until the plane has just been seen taxiing here it's looked at this often instead: from the gate,
+/// or from another flight, to the air takes longer. A long delay then stays far from the 500 a day.
+const NOT_TAXIING: u64 = 4 * MIN;
+/// In the air counts as taking off only this soon after being seen on the ground, and this close by
+/// in nautical miles; otherwise it may be back from another trip.
+const JUST: u64 = 10 * MIN;
+const NEARBY: f64 = 40.0;
+/// How long to leave adsb.lol alone when it refuses without saying how long.
+const REFUSED: u64 = 15 * MIN;
 
 /// Where each answer comes from; tests put a local server here.
 struct Sources {
@@ -88,6 +106,8 @@ struct Flight {
     from: End,
     to: End,
     tail: Option<String>,
+    /// What its pilots call it on the radio if they use the flight's number: `BAW` and `1446`.
+    callsign: (String, String),
     diverted: Option<String>,
     legs: Vec<String>,
 }
@@ -100,6 +120,8 @@ struct Told {
     arrives: Option<When>,
     gate: Option<String>,
     left: bool,
+    /// When that was seen or said.
+    left_at: u64,
     landed_ms: Option<u64>,
     diverted: Option<String>,
     /// The plane last said to be late and by how much; said again when that grows by an hour.
@@ -108,8 +130,51 @@ struct Told {
     unpublished: bool,
     blind: bool,
     low: bool,
-    /// The departure airport, which doesn't move.
+    /// The airports, which don't move.
     origin: Option<(f64, f64)>,
+    destination: Option<(f64, f64)>,
+    /// The plane (`reg/N123`) seen on the ground where the flight leaves from, and when.
+    on_ground: Option<(String, u64)>,
+    /// When it was last seen taxiing there.
+    taxied: u64,
+    /// The plane seen in the air on this flight.
+    up: Option<String>,
+    /// adsb.lol asked to be left alone until then.
+    planes_after: u64,
+}
+
+/// Where a plane is, as adsb.lol hears it.
+struct Plane {
+    at: (f64, f64),
+    /// `None` when it doesn't say.
+    on_ground: Option<bool>,
+    parked: bool,
+    callsign: String,
+}
+
+impl Plane {
+    fn read(found: &Value) -> Option<Self> {
+        let plane = &found["ac"][0];
+        let ground = plane["alt_baro"] == "ground";
+        let knots = plane["gs"].as_f64();
+        // A parked jet was heard "in the air" at 0 knots (Oakland, 2026-12-24); airliners fly at
+        // over 100.
+        let flying = plane["alt_baro"].is_number() && knots.is_some_and(|knots| knots > 80.0);
+        Some(Self {
+            at: (plane["lat"].as_f64()?, plane["lon"].as_f64()?),
+            on_ground: (ground || flying).then_some(ground),
+            parked: ground && knots.is_some_and(|knots| knots < 1.0),
+            callsign: plane["flight"].as_str().unwrap_or_default().trim().into(),
+        })
+    }
+
+    /// Whether it says it flies `number`, or `None` when it can't be told. The airline in front may
+    /// be one flying it for the airline on the ticket. Letters in the number say nothing: BA flies
+    /// `BAW858V`.
+    fn flies(&self, number: &str) -> Option<bool> {
+        let said = self.callsign.get(3..).unwrap_or_default();
+        (said == number || said.parse::<u32>().is_ok()).then(|| said == number)
+    }
 }
 
 /// Why a look failed.
@@ -317,6 +382,10 @@ impl Flight {
             from: End::read(&v["departure"], date),
             to: End::read(&v["arrival"], date),
             tail: text(&v["equipment"]["tailNumber"]),
+            callsign: (
+                text(&v["carrier"]["icao"]).unwrap_or_default(),
+                text(&v["flightNumber"]).unwrap_or_default(),
+            ),
             diverted: text(&v["diverted"]["airport"]["iata"])
                 .or_else(|| text(&v["diverted"]["airport"]["code"])),
             legs: legs.collect(),
@@ -413,14 +482,20 @@ impl Sources {
         Some((found[0]["lat"].as_f64()?, found[0]["lon"].as_f64()?))
     }
 
-    /// How many nautical miles the plane is from `origin`, if anyone hears it.
-    fn plane_away(&self, tail: &str, origin: (f64, f64)) -> Option<f64> {
-        let found = get(&format!("{}/v2/reg/{tail}", self.planes), None).ok()?;
-        let plane = &found["ac"][0];
-        Some(miles(
-            origin,
-            (plane["lat"].as_f64()?, plane["lon"].as_f64()?),
-        ))
+    /// The plane under `reg/N123` or `callsign/ABC12`, if anyone hears it and adsb.lol hasn't
+    /// asked to be left alone.
+    fn plane(&self, under: &str, told: &mut Told, now: u64) -> Option<Plane> {
+        if now < told.planes_after {
+            return None;
+        }
+        match get(&format!("{}/v2/{under}", self.planes), None) {
+            Ok(found) => Plane::read(&found),
+            Err(miss) => {
+                let refused = (miss.status == 429).then_some(REFUSED);
+                told.planes_after = now + miss.retry_ms.or(refused).unwrap_or(0);
+                None
+            }
+        }
     }
 
     /// The FAA's stops and delays at this flight's airports, each with whether it covers the time
@@ -513,7 +588,8 @@ fn news(
         ));
         told.diverted.clone_from(&f.diverted);
     }
-    if f.landed() {
+    // Its plane may be seen landing before the airline says so.
+    if f.landed() || told.landed_ms.is_some() {
         if told.landed_ms.is_none() {
             told.landed_ms = Some(now);
             lines.push(format!("Landed: at {} {}.", f.to.airport, f.to.says()));
@@ -533,15 +609,21 @@ fn news(
         let w = w.as_ref().filter(|w| w.says != now);
         w.map_or(String::new(), |w| format!(" (was {})", w.says))
     };
+    // It came back, or that was another trip after all: it now leaves well after it was seen to.
+    let best = f.from.best.as_ref();
+    let later = best.is_some_and(|w| w.ms > told.left_at + MOVED);
+    if !f.left() && later {
+        (told.up, told.left) = (None, false);
+    }
     if f.left() {
         if !told.left {
             lines.push(format!(
                 "Left {} at {leaving}, arrives {arrives}.",
                 f.from.airport
             ));
-            (told.left, told.arrives) = (true, f.to.best.clone());
+            (told.left, told.left_at, told.arrives) = (true, now, f.to.best.clone());
         }
-    } else if moved(told.leaves.as_ref(), f.from.best.as_ref()) {
+    } else if told.up.is_none() && moved(told.leaves.as_ref(), f.from.best.as_ref()) {
         lines.push(format!(
             "Now leaves {leaving}{}, arrives {arrives}{}.",
             was(&told.leaves, leaving),
@@ -559,7 +641,7 @@ fn news(
     // A time first known after the watch began.
     told.leaves = told.leaves.take().or_else(|| f.from.best.clone());
     told.arrives = told.arrives.take().or_else(|| f.to.best.clone());
-    if f.left() {
+    if f.left() || told.up.is_some() {
         return lines;
     }
     let near = f
@@ -620,12 +702,110 @@ fn news(
 }
 
 /// Where the flight's plane is, in miles from its departure airport.
-fn plane_away(src: &Sources, told: &mut Told, f: &Flight) -> Option<f64> {
+fn plane_away(src: &Sources, told: &mut Told, f: &Flight, now: u64) -> Option<f64> {
     let tail = f.tail.as_deref().filter(|_| !f.left() && !f.cancelled())?;
     if told.origin.is_none() {
         told.origin = src.airport(&f.from.icao);
     }
-    src.plane_away(tail, told.origin?)
+    let plane = src.plane(&format!("reg/{tail}"), told, now)?;
+    Some(miles(told.origin?, plane.at))
+}
+
+/// When to start looking at the plane every minute, if there is anything left to see it do.
+fn plane_from(told: &Told, f: &Flight, now: u64) -> Option<u64> {
+    if f.cancelled() || f.diverted.is_some() || f.landed() || told.landed_ms.is_some() {
+        return None;
+    }
+    let (end, before) = if airborne(told, f, now) {
+        (&f.to, BEFORE_ARRIVING)
+    } else {
+        (&f.from, BEFORE_LEAVING)
+    };
+    let due = end.best.as_ref()?.ms;
+    let from = due.saturating_sub(before).max(told.planes_after);
+    (now < due + PLANE_UNTIL).then_some(from)
+}
+
+/// Seen to take off, or gone for an hour, when a takeoff nobody heard is long past.
+fn airborne(told: &Told, f: &Flight, now: u64) -> bool {
+    let gone = f.from.best.as_ref().is_some_and(|w| now >= w.ms + HOUR);
+    told.up.is_some() || f.left() && gone
+}
+
+/// Says that the flight took off or landed, the minute its plane does. Its times and gates come
+/// from the airline, up to 15 minutes later.
+fn plane_news(
+    told: &mut Told,
+    f: &Flight,
+    plane: &Plane,
+    src: &Sources,
+    now: u64,
+) -> Option<String> {
+    let this = plane.flies(&f.callsign.1);
+    // Another flight's number, or none at all.
+    if this == Some(false) {
+        told.on_ground = None;
+    }
+    if this == Some(false) || plane.callsign.is_empty() {
+        return None;
+    }
+    let on_ground = plane.on_ground?;
+    let under = plane_under(f);
+    let up = airborne(told, f, now);
+    let (end, spot) = if up {
+        (&f.to, &mut told.destination)
+    } else {
+        (&f.from, &mut told.origin)
+    };
+    *spot = spot.or_else(|| src.airport(&end.icao));
+    let away = miles((*spot)?, plane.at);
+    let which = f.tail.as_ref().map_or(String::new(), |t| format!(" ({t})"));
+    if up {
+        if !on_ground && this == Some(true) {
+            told.up = under;
+        } else if on_ground && told.up == under && away <= 5.0 {
+            // Heard flying it, so it isn't another plane parked there.
+            told.landed_ms = Some(now);
+            return Some(format!("Its plane{which} just landed at {}.", end.airport));
+        }
+        return None;
+    }
+    if on_ground {
+        if away <= 5.0 && !plane.parked {
+            told.taxied = now;
+        }
+        told.on_ground = under.filter(|_| away <= 5.0).map(|under| (under, now));
+        return None;
+    }
+    // On the ground here just before: a plane in the air may be the one still coming in.
+    let (was, when) = told.on_ground.take()?;
+    if Some(&was) != under.as_ref() || now > when + JUST || away > NEARBY {
+        return None;
+    }
+    (told.up, told.left, told.left_at) = (under, true, now);
+    told.arrives = f.to.best.clone().or(told.arrives.take());
+    let arrives = told.arrives.as_ref();
+    let arrives = arrives.map_or(String::new(), |w| format!(", arrives {}", w.says));
+    Some(format!(
+        "Its plane{which} just took off from {}{arrives}.",
+        end.airport
+    ))
+}
+
+/// What to ask adsb.lol for: the plane, or else what its pilots call the flight.
+fn plane_under(f: &Flight) -> Option<String> {
+    let (airline, number) = &f.callsign;
+    let named = (!airline.is_empty()).then(|| format!("callsign/{airline}{number}"));
+    f.tail.as_ref().map(|t| format!("reg/{t}")).or(named)
+}
+
+/// Writes down what was said, so a restarted watch goes on from there.
+fn keep(memory: &Path, told: &Told) -> Result<(), String> {
+    let bytes = serde_json::to_vec(told).unwrap_or_default();
+    let folder = memory.parent().unwrap_or(memory);
+    std::fs::create_dir_all(folder)
+        .and_then(|()| std::fs::write(memory, bytes))
+        .map_err(|e| format!("can't write {}: {e}", memory.display()))
 }
 
 /// Looks until the flight is over, saying each change on `out`. `wait` sleeps that many
@@ -641,6 +821,7 @@ fn watch(
     let kept = std::fs::read(memory).ok();
     let mut told: Option<Told> = kept.and_then(|kept| serde_json::from_slice(&kept).ok());
     let mut misses = 0;
+    let mut seen: Option<Flight> = None;
     let mut due = ask.day_ms() + 24 * HOUR;
     loop {
         let now = clock();
@@ -666,7 +847,7 @@ fn watch(
                 if std::mem::take(&mut t.blind) {
                     lines.push(format!("Seeing it again. {}", f.says()));
                 }
-                let away = plane_away(src, &mut t, &f);
+                let away = plane_away(src, &mut t, &f, now);
                 let faa = if f.left() { None } else { src.faa(&f, now) };
                 lines.extend(news(&mut t, &f, away, faa, now));
                 due = f.due().unwrap_or(due);
@@ -679,7 +860,7 @@ fn watch(
                         "Only {left} FlightByte lookups are left this month, so looking half as often."
                     ));
                 }
-                told = Some(t);
+                (told, seen) = (Some(t), Some(f));
             }
             // Airlines' flights appear about two days ahead.
             Err(miss) if miss.unpublished() && now < ask.day_ms() => {
@@ -720,13 +901,38 @@ fn watch(
             return Ok(());
         }
         if let Some(told) = &told {
-            let bytes = serde_json::to_vec(told).unwrap_or_default();
-            let folder = memory.parent().unwrap_or(memory);
-            std::fs::create_dir_all(folder)
-                .and_then(|()| std::fs::write(memory, bytes))
-                .map_err(|e| format!("can't write {}: {e}", memory.display()))?;
+            keep(memory, told)?;
         }
-        wait(pause);
+        let until = now + pause;
+        loop {
+            let now = clock();
+            let rest = until.saturating_sub(now);
+            if rest == 0 {
+                break;
+            }
+            let plane = told.as_mut().zip(seen.as_ref());
+            let next =
+                plane.and_then(|(t, f)| Some((plane_from(t, f, now)?, plane_under(f)?, t, f)));
+            let Some((from, under, t, f)) = next else {
+                wait(rest);
+                break;
+            };
+            if from > now {
+                wait(rest.min(from - now));
+                continue;
+            }
+            let before = t.clone();
+            let plane = src.plane(&under, t, now);
+            if let Some(line) = plane.and_then(|p| plane_news(t, f, &p, src, now)) {
+                writeln!(out, "{}: {line}", ask.name()).map_err(|e| e.to_string())?;
+                out.flush().map_err(|e| e.to_string())?;
+            }
+            if *t != before {
+                keep(memory, t)?;
+            }
+            let slow = !airborne(t, f, now) && now >= t.taxied + JUST;
+            wait(rest.min(if slow { NOT_TAXIING } else { MIN }));
+        }
     }
 }
 
@@ -833,7 +1039,7 @@ fn answer(
         }
         Ok((f, _)) => {
             let mut says = f.says();
-            let away = plane_away(src, &mut Told::default(), &f);
+            let away = plane_away(src, &mut Told::default(), &f, now);
             if let Some((.., warning)) = plane_warning(&f, away, now) {
                 let _ = write!(says, " {warning}");
             } else if let (Some(tail), Some(away)) = (&f.tail, away) {
@@ -1084,6 +1290,281 @@ mod tests {
             ]
         );
         assert!(w.looks() <= 30, "{} lookups", w.looks());
+    }
+
+    /// The lines, and when each plane line came, for a flight FlightByte is slow about.
+    fn plane_flight(
+        tail: Option<&'static str>,
+        callsign: &'static str,
+        up: &'static str,
+        down: &'static str,
+    ) -> (Vec<String>, World) {
+        let w = World::new(at("11:00"), move |url, now| {
+            let tampa = json!({"lat": TAMPA.0, "lon": TAMPA.1});
+            let seattle = json!({"lat": 47.45, "lon": -122.31});
+            if url.starts_with("/api/data/airport") {
+                let here = if url.contains("KTPA") { tampa } else { seattle };
+                return (200, json!([here]));
+            }
+            if url.starts_with("/v2/") {
+                let mut plane = if now < at("15:00") { tampa } else { seattle };
+                let flying = now >= at(up) && now < at(down);
+                plane["alt_baro"] = if flying { json!(900) } else { json!("ground") };
+                plane["gs"] = json!(if flying { 140.0 } else { 9.0 });
+                plane["flight"] = json!(format!("{callsign} "));
+                return (200, json!({"ac": [plane]}));
+            }
+            only(url, || {
+                let phase = match now {
+                    n if n >= at(down) + 14 * MIN => "landed",
+                    n if n >= at(up) + 14 * MIN => "en_route",
+                    _ => "scheduled",
+                };
+                let mut f = flight(phase, "12:00", "18:00");
+                f["carrier"] = json!({"icao": "ZZZ"});
+                f["equipment"]["tailNumber"] = json!(tail);
+                f
+            })
+        });
+        let (lines, ended) = w.watch();
+        ended.unwrap();
+        (lines, w)
+    }
+
+    #[test]
+    fn taking_off_and_landing_are_said_as_the_plane_does_them_and_only_once() {
+        let took = "Its plane (N00ZZ) just took off from TPA, arrives 18:00 UTC.";
+        let landed = "Its plane (N00ZZ) just landed at SEA.";
+        // Its own number, the same flown by another airline, or letters that say nothing.
+        for callsign in ["ZZZ12", "YYY12", "ZZZ85V"] {
+            let (lines, w) = plane_flight(Some("N00ZZ"), callsign, "12:16", "17:41");
+            assert_eq!(lines, [took, landed], "{callsign}");
+            assert!(w.looks() <= 26, "{} lookups", w.looks());
+        }
+        // Without a tail its callsign finds it.
+        let (lines, w) = plane_flight(None, "ZZZ12", "12:16", "17:41");
+        let bare = [took, landed].map(|l| l.replace(" (N00ZZ)", ""));
+        assert_eq!(lines, bare);
+        let asked = w.asked.lock().unwrap();
+        assert!(asked.iter().any(|url| url == "/v2/callsign/ZZZ12"));
+        let planes = asked.iter().filter(|url| url.starts_with("/v2/")).count();
+        assert!(planes < 120, "{planes} looks at the plane");
+    }
+
+    #[test]
+    fn a_plane_on_another_flight_says_nothing() {
+        for callsign in ["ZZZ77", "YYY77"] {
+            let (lines, _) = plane_flight(Some("N00ZZ"), callsign, "12:16", "17:41");
+            assert!(lines[0].starts_with("Left TPA"), "{lines:?}");
+            assert!(lines[1].starts_with("Landed: at SEA"), "{lines:?}");
+            assert_eq!(lines.len(), 2);
+        }
+    }
+
+    #[test]
+    fn a_plane_source_that_says_wait_is_left_alone_that_long() {
+        let w = World::new(at("11:00"), |url, now| {
+            if url.starts_with("/v2/reg") && now >= at("11:50") {
+                return (429, json!({"retryAfterSeconds": 10 * 3600}));
+            }
+            only(url, || {
+                let phase = match now {
+                    n if n >= at("17:41") => "landed",
+                    n if n >= at("12:16") => "en_route",
+                    _ => "scheduled",
+                };
+                flight(phase, "12:00", "18:00")
+            })
+        });
+        let (lines, ended) = w.watch();
+        ended.unwrap();
+        assert!(lines[1].starts_with("Landed: at SEA"), "{lines:?}");
+        let asked = w.asked.lock().unwrap();
+        let planes = asked.iter().filter(|url| url.starts_with("/v2/")).count();
+        // One a look until it leaves, and the one that was refused.
+        assert!(planes < 10, "{planes} looks at the plane");
+    }
+
+    #[test]
+    fn a_delayed_flight_is_looked_at_from_its_new_time() {
+        let mut delayed = Flight::read(&flight("scheduled", "16:00", "22:00"), DATE);
+        let told = Told::default();
+        assert_eq!(plane_from(&told, &delayed, at("12:00")), Some(at("15:50")));
+        delayed.phase = "cancelled".into();
+        assert_eq!(plane_from(&told, &delayed, at("12:00")), None);
+    }
+
+    #[test]
+    fn a_plane_still_coming_in_has_not_taken_off() {
+        let mut told = Told {
+            origin: Some(TAMPA),
+            ..Told::default()
+        };
+        let f = Flight::read(&flight("scheduled", "12:00", "18:00"), DATE);
+        let w = World::new(at("11:55"), |_, _| (404, json!({})));
+        let mut look = |height: Value| {
+            let ac = json!({"lat": TAMPA.0, "lon": TAMPA.1, "alt_baro": height, "gs": 140.0, "flight": "ZZZ12"});
+            let plane = Plane::read(&json!({"ac": [ac]})).unwrap();
+            plane_news(&mut told, &f, &plane, &w.src, at("11:55"))
+        };
+        assert_eq!(look(json!(700)), None);
+        assert_eq!(look(Value::Null), None);
+        assert_eq!(look(json!("ground")), None);
+        assert!(look(json!(700)).unwrap().contains("just took off from TPA"));
+        // Swapped for one still in the air, after the first was seen on the ground.
+        let f = Flight {
+            tail: Some("N11ZZ".into()),
+            ..f
+        };
+        (told.up, told.left) = (None, false);
+        told.on_ground = Some(("reg/N00ZZ".into(), at("11:55")));
+        let ac = json!({"lat": TAMPA.0, "lon": TAMPA.1, "alt_baro": 700, "gs": 140.0, "flight": "ZZZ12"});
+        let coming_in = Plane::read(&json!({"ac": [ac]})).unwrap();
+        assert_eq!(
+            plane_news(&mut told, &f, &coming_in, &w.src, at("11:56")),
+            None
+        );
+    }
+
+    #[test]
+    fn a_plane_counts_only_seen_just_before_nearby_and_saying_a_flight() {
+        let mut f = Flight::read(&flight("scheduled", "12:00", "18:00"), DATE);
+        f.callsign = ("ZZZ".into(), "12".into());
+        let w = World::new(at("12:00"), |_, _| (404, json!({})));
+        let see = |told: &mut Told, f: &Flight, flight: &str, height: Value, lat: f64, now| {
+            let ac = json!({"lat": lat, "lon": TAMPA.1, "alt_baro": height, "gs": 140.0, "flight": flight});
+            let plane = Plane::read(&json!({"ac": [ac]})).unwrap();
+            plane_news(told, f, &plane, &w.src, at(now))
+        };
+        let parked = || Told {
+            origin: Some(TAMPA),
+            destination: Some(TAMPA),
+            on_ground: Some(("reg/N00ZZ".into(), at("12:00"))),
+            ..Told::default()
+        };
+        let blip = json!({"ac": [{"lat": TAMPA.0, "lon": TAMPA.1, "alt_baro": -325, "gs": 0.0}]});
+        assert_eq!(Plane::read(&blip).unwrap().on_ground, None);
+        // (callsign, latitude, when): said nothing, back from another trip, or far off already.
+        let mut told = parked();
+        assert_eq!(
+            see(&mut told, &f, "", json!("ground"), TAMPA.0, "12:01"),
+            None
+        );
+        assert!(see(&mut told, &f, "ZZZ12", json!(900), TAMPA.0, "12:02").is_some());
+        for (flight, lat, now) in [
+            ("", TAMPA.0, "12:02"),
+            ("ZZZ85V", TAMPA.0, "12:30"),
+            ("ZZZ12", 30.0, "12:02"),
+        ] {
+            assert_eq!(see(&mut parked(), &f, flight, json!(900), lat, now), None);
+        }
+        let mut told = parked();
+        assert_eq!(
+            see(&mut told, &f, "ZZZ77", json!("ground"), TAMPA.0, "12:01"),
+            None
+        );
+        assert_eq!(
+            see(&mut told, &f, "ZZZ85V", json!(900), TAMPA.0, "12:02"),
+            None
+        );
+        let mut told = parked();
+        assert!(see(&mut told, &f, "ZZZ85V", json!(900), TAMPA.0, "12:02").is_some());
+        // Another plane named halfway, parked at the destination.
+        f.tail = Some("N11ZZ".into());
+        assert_eq!(
+            see(&mut told, &f, "ZZZ12", json!("ground"), TAMPA.0, "17:30"),
+            None
+        );
+    }
+
+    #[test]
+    fn after_a_return_to_the_gate_the_new_time_and_gate_are_news() {
+        // Said to have left by the airline, or seen taking off.
+        for up in [None, Some("reg/N00ZZ".to_string())] {
+            let mut told = Told::default();
+            let say = |told: &mut Told, phase, leaves, gate: &str, now| {
+                let mut f = flight(phase, leaves, "18:00");
+                f["departure"]["gate"] = json!(gate);
+                news(told, &Flight::read(&f, DATE), None, None, at(now))
+            };
+            say(&mut told, "scheduled", "12:00", "C4", "11:45");
+            (told.left, told.left_at, told.up) = (true, at("12:02"), up);
+            // FlightByte is slow to say so: nothing yet.
+            let none: [String; 0] = [];
+            assert_eq!(say(&mut told, "scheduled", "12:00", "C4", "12:05"), none);
+            // A delay that grows in small steps is never far ahead of the look that finds it.
+            assert_eq!(say(&mut told, "scheduled", "12:10", "C4", "12:06"), none);
+            let lines = say(&mut told, "scheduled", "12:25", "D2", "12:20");
+            assert!(lines[0].starts_with("Now leaves 12:25 UTC"), "{lines:?}");
+            assert!(lines[1].starts_with("Gate D2"), "{lines:?}");
+            let lines = say(&mut told, "departed", "12:25", "D2", "12:35");
+            assert!(lines[0].starts_with("Left TPA"), "{lines:?}");
+        }
+    }
+
+    #[test]
+    fn bags_are_said_after_a_landing_seen_before_the_airline_says_so() {
+        let mut told = Told {
+            left: true,
+            landed_ms: Some(at("17:41")),
+            ..Told::default()
+        };
+        let mut f = flight("en_route", "12:00", "18:00");
+        f["arrival"]["baggage"] = json!("7");
+        let lines = news(&mut told, &Flight::read(&f, DATE), None, None, at("17:50"));
+        assert_eq!(lines, ["Bags at 7."]);
+    }
+
+    #[test]
+    fn a_delay_that_keeps_growing_leaves_most_looks_at_the_plane_unspent() {
+        // Parked here, or flying other trips.
+        for height in [json!("ground"), json!(30_000)] {
+            let w = World::new(at("11:00"), move |url, now| {
+                if url.starts_with("/v2/") {
+                    let ac = json!({"lat": TAMPA.0, "lon": TAMPA.1, "alt_baro": height, "gs": if height == "ground" { 0.0 } else { 450.0 }, "flight": "ZZZ12"});
+                    return (200, json!({"ac": [ac]}));
+                }
+                if url.starts_with("/api/data/airport") {
+                    return (200, json!([{"lat": TAMPA.0, "lon": TAMPA.1}]));
+                }
+                only(url, || {
+                    if now >= at("20:00") {
+                        return flight("cancelled", "12:00", "18:00");
+                    }
+                    let mut f = flight("scheduled", "12:00", "18:00");
+                    let ms = now + 5 * MIN;
+                    f["departure"]["times"]["estimatedGate"]["utc"] = json!(format_iso8601_utc(ms));
+                    f
+                })
+            });
+            w.watch().1.unwrap();
+            let asked = w.asked.lock().unwrap();
+            let planes = asked.iter().filter(|url| url.starts_with("/v2/")).count();
+            assert!(planes < 200, "{planes} looks at the plane");
+        }
+    }
+
+    #[test]
+    fn a_plane_only_heard_parked_at_the_destination_has_not_landed() {
+        let f = Flight::read(&flight("en_route", "12:00", "18:00"), DATE);
+        let w = World::new(at("17:30"), |_, _| (404, json!({})));
+        let mut told = Told {
+            destination: Some(TAMPA),
+            left: true,
+            ..Told::default()
+        };
+        let mut look = |height: Value| {
+            let ac = json!({"lat": TAMPA.0, "lon": TAMPA.1, "alt_baro": height, "gs": 140.0, "flight": "ZZZ12"});
+            let plane = Plane::read(&json!({"ac": [ac]})).unwrap();
+            plane_news(&mut told, &f, &plane, &w.src, at("17:30"))
+        };
+        assert_eq!(look(json!("ground")), None);
+        // Its takeoff was missed, but it's heard coming down.
+        assert_eq!(look(json!(900)), None);
+        assert_eq!(
+            look(json!("ground")).unwrap(),
+            "Its plane (N00ZZ) just landed at SEA."
+        );
     }
 
     #[test]

@@ -481,6 +481,7 @@ fn retry_after_partial_delivery_sends_only_the_missing_chunks() {
     );
     let receipt = r.handler.outbound(msg("multi", &text)).unwrap();
     assert_eq!(receipt.external_message_id, "m1");
+    assert_eq!(receipt.other_message_ids[0], "m2");
     let ok: Vec<String> = r
         .fake
         .posts()

@@ -1573,6 +1573,7 @@ fn start_edit_bb(edit_codes: Vec<u16>) -> std::io::Result<(std::net::SocketAddr,
     let log = Arc::clone(&calls);
     let edits = Arc::new(Mutex::new(VecDeque::from(edit_codes)));
     std::thread::spawn(move || {
+        let mut ids = 1..;
         for mut req in server.incoming_requests() {
             let url = req.url().to_string();
             let mut body = String::new();
@@ -1592,7 +1593,8 @@ fn start_edit_bb(edit_codes: Vec<u16>) -> std::io::Result<(std::net::SocketAddr,
                     .unwrap_or(200);
                 (status, json!({"status": status, "message": "edit refused"}))
             } else {
-                (200, json!({"status": 200, "data": {"guid": "bb-stream-1"}}))
+                let guid = ids.next().map(|n| format!("bb-stream-{n}"));
+                (200, json!({"status": 200, "data": {"guid": guid}}))
             };
             let _ = req.respond(
                 tiny_http::Response::from_string(reply.to_string())
@@ -2191,4 +2193,19 @@ fn text_after_a_slow_or_failed_photo_reaches_the_host_while_it_downloads() {
     assert_eq!(slow.join().unwrap(), "ok");
     assert_eq!(again.join().unwrap(), "duplicate");
     assert_eq!(failed.join().unwrap(), "ok");
+}
+
+/// A person can answer any part of a long streamed message, so its receipt names them all.
+#[test]
+fn a_streamed_message_that_ends_in_parts_names_each() {
+    use ouro_sense_sdk::SenseHandler;
+    let (addr, calls) = start_edit_bb(vec![]).unwrap();
+    let handler = stream_handler(addr).unwrap();
+    let send = |kind, key: &str, text: &str| handler.outbound(stream_frame(kind, key, text));
+    send(OutboundKind::StreamStart, "stream:1", "Here is").unwrap();
+    let long = "Here is a sentence of it. ".repeat(400);
+    let receipt = send(OutboundKind::StreamFinal, "out:1", &long).unwrap();
+    let texts = count_calls(&calls, "/message/text");
+    assert!(texts > 1);
+    assert_eq!(receipt.other_message_ids.len(), texts - 1);
 }
