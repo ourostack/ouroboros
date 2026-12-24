@@ -202,6 +202,8 @@ pub struct A2AConfig {
     pub public_url: Option<String>,
     pub rate_limit: RateLimitConfig,
     pub peers: HashMap<String, PeerEndpoint>,
+    /// The file `peers` came from, read again when it changes. It needn't exist yet.
+    pub peers_file: Option<std::path::PathBuf>,
     /// The daemon's board file (see [`crate::peers::board_for`]).
     pub board_file: Option<std::path::PathBuf>,
     /// The files to move when a trusted peer changes its key; without them no key change is followed.
@@ -222,6 +224,7 @@ impl A2AConfig {
             public_url: Some(public_url.into()),
             rate_limit: RateLimitConfig::default(),
             peers: HashMap::new(),
+            peers_file: None,
             board_file: None,
             peer_files: None,
             own_handoffs: Vec::new(),
@@ -234,6 +237,9 @@ impl A2AConfig {
 pub struct A2AHandler {
     identity: A2AIdentity,
     peers: Mutex<HashMap<String, PeerEndpoint>>,
+    /// The peers file, and what it looked like when it was last read.
+    peers_file: std::sync::OnceLock<std::path::PathBuf>,
+    peers_read: Mutex<Option<(std::time::SystemTime, u64)>>,
     relay: Option<Arc<RelayClient>>,
     agent: ureq::Agent,
     shutdown: Arc<ShutdownSignal>,
@@ -271,6 +277,8 @@ impl A2AHandler {
         Self {
             identity,
             peers: Mutex::new(peers),
+            peers_file: std::sync::OnceLock::new(),
+            peers_read: Mutex::new(None),
             relay,
             agent,
             shutdown,
@@ -283,6 +291,39 @@ impl A2AHandler {
             peer_files: std::sync::OnceLock::new(),
             own_handoffs: std::sync::OnceLock::new(),
         }
+    }
+
+    /// The peers, as the file lists them now: an agent added while this runs is reached without
+    /// a restart. A file that no longer loads leaves the peers as they were.
+    fn peers(&self) -> std::sync::MutexGuard<'_, HashMap<String, PeerEndpoint>> {
+        let mut peers = lock(&self.peers);
+        let Some(file) = self.peers_file.get() else {
+            return peers;
+        };
+        let looks = std::fs::metadata(file)
+            .and_then(|m| Ok((m.modified()?, m.len())))
+            .ok();
+        let mut read = lock(&self.peers_read);
+        if looks.is_none() || *read == looks {
+            return peers;
+        }
+        *read = looks;
+        match crate::peers::load_peers_file(file) {
+            Ok(now) => {
+                self.health.set_registered_peers(now.len());
+                *peers = now;
+            }
+            Err(why) => self.telemetry.emit(
+                event("peers_file_unreadable", Level::Warn)
+                    .attr("detail", format!("{why}; the peers stay as they were")),
+            ),
+        }
+        peers
+    }
+
+    /// The file the peers are listed in; set once at start.
+    pub fn set_peers_file(&self, file: std::path::PathBuf) {
+        let _ = self.peers_file.set(file);
     }
 
     /// The address peers reach this sense at; set once at start.
@@ -311,7 +352,7 @@ impl A2AHandler {
         let Some(files) = self.peer_files.get() else {
             return true;
         };
-        let mut peers = lock(&self.peers);
+        let mut peers = self.peers();
         let followed = handoff::follow(files, did, carried);
         let saved = !matches!(followed, Err(NotFollowed::Unsaved(_)));
         match followed {
@@ -354,24 +395,24 @@ impl A2AHandler {
     }
 
     pub fn register_peer(&self, peer: PeerEndpoint) {
-        let mut peers = lock(&self.peers);
+        let mut peers = self.peers();
         peers.insert(peer.peer_did.clone(), peer);
         self.health.set_registered_peers(peers.len());
     }
 
     /// Whether `did` is in the peers file.
     pub fn knows(&self, did: &str) -> bool {
-        lock(&self.peers).contains_key(did)
+        self.peers().contains_key(did)
     }
 
     /// Who the relay should take messages from: the peers, by the digests of their credentials.
     pub(crate) fn relay_senders(&self, relay: &RelayClient) -> BTreeSet<String> {
-        relay.sender_digests(lock(&self.peers).keys())
+        relay.sender_digests(self.peers().keys())
     }
 
     /// `did`'s name in the peers file, or its DID.
     fn name_of(&self, did: &str) -> String {
-        let named = lock(&self.peers).get(did).and_then(|p| p.name.clone());
+        let named = self.peers().get(did).and_then(|p| p.name.clone());
         named.unwrap_or_else(|| did.to_owned())
     }
 
@@ -526,7 +567,7 @@ impl SenseHandler for A2AHandler {
         let answer =
             p.idempotency_key.starts_with("out:") || p.idempotency_key.starts_with("notice:");
         let skip = match p.kind {
-            _ if answer && !lock(&self.peers).contains_key(&to) => "no-reply",
+            _ if answer && !self.peers().contains_key(&to) => "no-reply",
             OutboundKind::Message | OutboundKind::StreamFinal => "",
             _ => "stream-skip",
         };
@@ -559,7 +600,7 @@ impl A2AHandler {
     /// so nobody has to remember who has heard. It carries no text, so no turn starts at the peer.
     /// An older version refuses that without reading on, so a refusal is no answer.
     fn tell_peers(&self, mut wait: Duration) {
-        let mut untold: Vec<String> = lock(&self.peers).keys().cloned().collect();
+        let mut untold: Vec<String> = self.peers().keys().cloned().collect();
         loop {
             untold.retain(|did| {
                 if self.paused.load(Ordering::SeqCst) || self.shutdown.wait(Duration::ZERO) {
@@ -604,8 +645,8 @@ impl A2AHandler {
         to: &str,
         once: bool,
     ) -> Result<DeliveryReceipt, RpcError> {
-        let peer = lock(&self.peers).get(to).cloned().ok_or_else(|| {
-            let file = "the peers file (--peers-file, or <state>/senses/a2a/peers.json)";
+        let peer = self.peers().get(to).cloned().ok_or_else(|| {
+            let file = "the peers file (ouro a2a onboard does it from the agent's card)";
             let why = format!("A2A peer `{to}` is unknown here: add it to {file}");
             RpcError::new(code::TERMINAL, why)
         })?;
@@ -772,8 +813,8 @@ fn report_peers(
     if peers.is_empty() {
         telemetry.emit(event("no_peers", Level::Warn).attr(
             "detail",
-            "no peers are configured, so replies to other agents cannot be sent; pass \
-             --peers-file or add <state>/senses/a2a/peers.json",
+            "no peers are configured, so replies to other agents cannot be sent; add one \
+             with `ouro a2a onboard`",
         ));
     }
 }
@@ -810,6 +851,9 @@ impl A2ASense {
         ));
         if let Some(url) = &cfg.public_url {
             handler.set_public_url(url);
+        }
+        if let Some(file) = cfg.peers_file {
+            handler.set_peers_file(file);
         }
         if let Some(file) = cfg.board_file {
             handler.set_board_file(file);

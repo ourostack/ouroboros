@@ -258,7 +258,7 @@ pub fn follow(
     }
     let old = chain.last().map_or(did, |h| h.old_did.as_str());
     // The record goes last: until it moves, the peer's next message tries both again.
-    if let Some(peers) = &files.peers_file {
+    if let Some(peers) = files.peers_file.as_deref().filter(|f| f.exists()) {
         edit(peers, did, |value| {
             let list = if value.is_array() {
                 &mut *value

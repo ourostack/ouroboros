@@ -1006,6 +1006,9 @@ fn run() -> Result<(), String> {
     let mut cfg = A2AConfig::new(&agent_name, &listen, "");
     cfg.public_url = a.public_url;
     cfg.peers = peers;
+    // Named even before it exists: `ouro a2a onboard` may write it while this runs.
+    let peers_file = peers_file.or_else(|| state_dir.as_deref().map(peers_file_in));
+    cfg.peers_file = peers_file.clone();
     cfg.board_file = peers_file.as_deref().map(board_file_in);
     if let Some(bundle) = &bundle {
         cfg.own_handoffs = own_handoffs(bundle).unwrap_or_else(|e| {

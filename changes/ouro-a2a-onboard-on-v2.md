@@ -1,0 +1,1 @@
+`ouro a2a onboard` gives an agent that runs on ouro-v2 a way to answer the agent it adds, and to write to it first. The change works at once, without a restart. When the other agent can't be reached back, it says so and names what to do.

@@ -5,6 +5,7 @@ import { FileFriendStore, upsertAgentPeer } from "@ouro.bot/friends"
 import type { FriendStore, FriendRecord, TrustLevel } from "@ouro.bot/friends"
 import { parseDidKey, verifyCardDidBinding } from "@ouro.bot/friends/a2a-client"
 import { cardDid, endpointForCard, fetchA2AAgentCard } from "./client"
+import { openV2Peers, type V2Target } from "./v2-peers"
 
 export interface OnboardA2APeerOptions {
   agentName: string
@@ -14,6 +15,8 @@ export interface OnboardA2APeerOptions {
   bundlesRoot?: string
   store?: FriendStore
   fetchImpl?: typeof fetch
+  /** Set for an agent on ouro-v2, which also lists whom it can answer in its bundle. */
+  v2?: V2Target
 }
 
 function storeFor(options: { agentName: string; bundlesRoot?: string; store?: FriendStore }): FriendStore {
@@ -33,7 +36,10 @@ export async function onboardA2APeer(options: OnboardA2APeerOptions): Promise<Fr
   // HTTP/URL glue stays harness-side: fetch the agent card, resolve its JSON-RPC
   // endpoint, and derive the stable agentId. The record-shaping (mint/update the
   // agent-peer friend) is delegated to @ouro.bot/friends' upsertAgentPeer.
-  const card = await fetchA2AAgentCard(options.cardUrl, options.fetchImpl)
+  const card = await fetchA2AAgentCard(options.cardUrl, options.fetchImpl).catch((error: unknown) => {
+    const { message, cause } = error as Error & { cause?: { code?: string } }
+    throw new Error(`Got no agent card from ${options.cardUrl}: ${cause?.code ?? message}. Nothing was saved.\nNext: check that the other agent is running and that this is its card's address, then run it again.`, { cause: error })
+  })
   const store = storeFor(options)
   /* v8 ignore next -- fetchA2AAgentCard validates a usable endpoint or legacy url before returning a card @preserve */
   const endpointUrl = endpointForCard(card) ?? options.cardUrl
@@ -51,6 +57,8 @@ export async function onboardA2APeer(options: OnboardA2APeerOptions): Promise<Fr
   // card whose DID is unparseable or fails the binding is REFUSED (no record
   // written) — never TOFU-trust a mis-bound or malformed card.
   const did = cardDid(card)
+  const v2Peers = options.v2 && openV2Peers(options.v2)
+  v2Peers?.check(did, endpointUrl)
   if (did) {
     const parsed = parseDidKey(did)
     const bound = parsed !== null && verifyCardDidBinding({ card: { did, url: options.cardUrl }, did, didDoc: null })
@@ -79,6 +87,7 @@ export async function onboardA2APeer(options: OnboardA2APeerOptions): Promise<Fr
       ...(did ? { did } : {}),
     },
   })
+  v2Peers?.add({ did: did!, name: record.name, url: endpointUrl })
 
   emitNervesEvent({
     component: "friends",
@@ -96,26 +105,31 @@ export interface OnboardA2AClientOptions {
   trustLevel?: TrustLevel
   bundlesRoot?: string
   store?: FriendStore
+  v2?: V2Target
 }
 
 /**
  * Onboard a client that serves no agent card (for example a coding harness with a
  * file-backed identity) by its did:key alone. The record is keyed on the DID, so its
  * signed, sealed messages resolve to this friend; the key must parse, or nothing is written.
+ * `canAnswer` is false when the agent is on ouro-v2 and has no way back to it.
  */
-export async function onboardA2AClientByDid(options: OnboardA2AClientOptions): Promise<FriendRecord> {
+export async function onboardA2AClientByDid(options: OnboardA2AClientOptions): Promise<{ record: FriendRecord; canAnswer: boolean }> {
   if (parseDidKey(options.did) === null) throw new Error(`not a valid did:key: ${options.did}`)
+  const v2Peers = options.v2 && openV2Peers(options.v2)
+  v2Peers?.check(options.did)
   const record = await upsertAgentPeer(storeFor(options), {
     name: options.name,
     agentId: options.did,
     ...(options.trustLevel ? { trustLevel: options.trustLevel } : {}),
     a2a: { did: options.did, agentId: options.did },
   })
+  const canAnswer = v2Peers?.add({ did: options.did, name: record.name }) ?? true
   emitNervesEvent({
     component: "friends",
     event: "friends.a2a_client_onboarded",
     message: "onboarded card-less A2A client into friend model",
     meta: { agentName: options.agentName, friendId: record.id, peerName: record.name, trustLevel: record.trustLevel, did: options.did },
   })
-  return record
+  return { record, canAnswer }
 }
