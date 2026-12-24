@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from "vitest"
 import type { A2AMessage as FriendsA2AMessage } from "@ouro.bot/friends/a2a-client"
-import { makeA2ATransport } from "../../a2a/transport"
+import { A2AUnreachableError, makeA2ATransport } from "../../a2a/transport"
 
 /** A minimal wrapped friends DataPart message (the shape sendShare/wrapInDataPart produces). */
 function dataPartMessage(): FriendsA2AMessage {
@@ -34,16 +34,16 @@ describe("A2ATransport (direct rung)", () => {
     expect(body.params.message.parts[0].data.recipientDid).toBe("did:key:zRecipient")
   })
 
-  it("relay rung throws a typed not-wired error (the stubbed seam)", async () => {
+  it("relay rung throws a typed not-wired error", async () => {
     const transport = makeA2ATransport({ fetchImpl: (async () => new Response("{}")) as typeof fetch })
     await expect(transport.send({ rung: "relay", address: "relay-handle" }, dataPartMessage()))
-      .rejects.toThrow(/not wired.*friends-relay/i)
+      .rejects.toThrow(/not wired.*only delivers direct/i)
   })
 
   it("mailbox rung throws the same typed not-wired error", async () => {
     const transport = makeA2ATransport({ fetchImpl: (async () => new Response("{}")) as typeof fetch })
     await expect(transport.send({ rung: "mailbox", address: "mailbox-handle" }, dataPartMessage()))
-      .rejects.toThrow(/not wired.*friends-relay/i)
+      .rejects.toThrow(/not wired.*only delivers direct/i)
   })
 
   it("retries with SendMessage when the server replies method-not-found to message/send", async () => {
@@ -79,10 +79,10 @@ describe("A2ATransport (direct rung)", () => {
   })
 })
 
-describe("A2ATransport (relay fallback, real fetch)", () => {
-  // These use Node's real fetch so the fallback rule is proven against real failure shapes, not a mock's.
+describe("A2ATransport (unreachable peers, real fetch)", () => {
+  // These use Node's real fetch so what counts as delivered is proven against real failure shapes, not a mock's.
   const http = require("node:http") as typeof import("node:http")
-  const relayMessage = (): FriendsA2AMessage => ({
+  const sealedMessage = (): FriendsA2AMessage => ({
     messageId: "m-r",
     role: "agent",
     parts: [{ kind: "data", data: { v: 1, sealed: { v: 1, ePk: "e", n: "n", ct: "c" } as never, recipientDid: "did:key:zPeer" } }],
@@ -113,162 +113,64 @@ describe("A2ATransport (relay fallback, real fetch)", () => {
     return s.url
   }
 
-  it("queues the same message at the relay when the peer's port is closed", async () => {
-    const { startFakeRelay } = await import("../test-helpers/fake-relay")
-    const relay = await startFakeRelay()
-    try {
-      relay.registrations.set("h1", { did: "did:key:zPeer", inboxAuth: "ia", sendCredential: "sc", agentCard: {} })
-      relay.inbox.set("h1", [])
-      const rungs: string[] = []
-      const transport = makeA2ATransport({ relayContact: { url: relay.url, handle: "h1", sendCredential: "sc" }, onDelivered: (rung) => rungs.push(rung) })
-      const message = relayMessage()
-      await transport.send({ rung: "direct", address: await closedPortUrl() }, message)
-      expect(rungs).toEqual(["relay"])
-      expect(relay.inbox.get("h1")!.map((m) => m.message)).toEqual([message])
-    } finally {
-      await relay.close()
-    }
+  /** How a send to `address` failed, as an `A2AUnreachableError`. */
+  async function unreachable(address: string): Promise<A2AUnreachableError> {
+    const error = await makeA2ATransport().send({ rung: "direct", address }, sealedMessage()).then(() => null, (reason: unknown) => reason)
+    expect(error).toBeInstanceOf(A2AUnreachableError)
+    return error as A2AUnreachableError
+  }
+
+  it("says the message was not delivered when the connection is refused", async () => {
+    const refused = await unreachable(await closedPortUrl())
+    expect(refused.message).toBe("fetch failed (ECONNREFUSED); it was not delivered")
+    expect(refused.certainlyNotDelivered).toBe(true)
+    // "localhost" resolves to two addresses, so the refusal arrives as an AggregateError with inner codes.
+    const both = await unreachable((await closedPortUrl()).replace("127.0.0.1", "localhost"))
+    expect(both.message).toMatch(/; it was not delivered$/)
+    expect(both.certainlyNotDelivered).toBe(true)
   })
 
-  it("does not fall back when the peer answers 413 with a JSON-RPC body", async () => {
-    const { startFakeRelay } = await import("../test-helpers/fake-relay")
-    const relay = await startFakeRelay()
-    const peer = await serve((_req, res) => { res.writeHead(413, { "content-type": "application/json" }); res.end(JSON.stringify({ jsonrpc: "2.0", id: null, error: { code: -32600, message: "request body too large" } })) })
-    try {
-      const transport = makeA2ATransport({ relayContact: { url: relay.url, handle: "h1", sendCredential: "sc" } })
-      await expect(transport.send({ rung: "direct", address: peer.url }, relayMessage())).rejects.toThrow(/request body too large/)
-      expect(relay.requests).toHaveLength(0)
-    } finally {
-      await Promise.all([relay.close(), peer.close()])
-    }
-  })
-
-  it("says the direct copy may have arrived after a reset or a gateway timeout", async () => {
-    const { startFakeRelay } = await import("../test-helpers/fake-relay")
-    const relay = await startFakeRelay()
+  it("says the message may have arrived after a reset or a gateway answer that can follow a delivery", async () => {
     const reset = await serve((req) => req.socket.destroy())
     const gateway = await serve((_req, res) => { res.writeHead(504, { "content-type": "text/html" }); res.end("gateway timeout") })
     const originTimeout = await serve((_req, res) => { res.writeHead(524, { "content-type": "text/html" }); res.end("a timeout occurred") })
-    const parked = await serve((_req, res) => { res.writeHead(200, { "content-type": "text/html" }); res.end("<html>parked</html>") })
     try {
-      relay.registrations.set("h1", { did: "did:key:zPeer", inboxAuth: "ia", sendCredential: "sc", agentCard: {} })
-      relay.inbox.set("h1", [])
-      const details: unknown[] = []
-      const transport = makeA2ATransport({ relayContact: { url: relay.url, handle: "h1", sendCredential: "sc" }, onDelivered: (_rung, detail) => details.push(detail) })
-      await transport.send({ rung: "direct", address: reset.url }, relayMessage())
-      await transport.send({ rung: "direct", address: gateway.url }, relayMessage())
-      await transport.send({ rung: "direct", address: originTimeout.url }, relayMessage())
-      await transport.send({ rung: "direct", address: await closedPortUrl() }, relayMessage())
-      await transport.send({ rung: "direct", address: parked.url }, relayMessage())
-      expect(details).toEqual([{ directMayHaveArrived: true }, { directMayHaveArrived: true }, { directMayHaveArrived: true }, { directMayHaveArrived: false }, { directMayHaveArrived: false }])
-      relay.failNext("send", 503, "busy")
-      await expect(transport.send({ rung: "direct", address: gateway.url }, relayMessage())).rejects.toThrow(/relay 503 busy\); the message may not have been delivered/)
-      await expect(makeA2ATransport().send({ rung: "direct", address: reset.url }, relayMessage())).rejects.toThrow(/; it may not have been delivered, and the peer has shared no relay contact/)
+      for (const peer of [reset, gateway, originTimeout]) {
+        const error = await unreachable(peer.url)
+        expect(error.message).toMatch(/; it may not have been delivered$/)
+        expect(error.certainlyNotDelivered).toBe(false)
+      }
     } finally {
-      await Promise.all([relay.close(), reset.close(), gateway.close(), parked.close()])
+      await Promise.all([reset.close(), gateway.close(), originTimeout.close()])
     }
   })
 
-  it("marks nothing when the relay refuses and no callback was given", async () => {
-    const { startFakeRelay } = await import("../test-helpers/fake-relay")
-    const relay = await startFakeRelay()
-    try {
-      await expect(makeA2ATransport({ relayContact: { url: relay.url, handle: "gone", sendCredential: "sc" } }).send({ rung: "direct", address: await closedPortUrl() }, relayMessage()))
-        .rejects.toThrow(/relay 404 unknown_handle/)
-    } finally {
-      await relay.close()
-    }
-  })
-
-  it("falls back when the connection is reset and when a tunnel answers with a non-JSON-RPC page", async () => {
-    const { startFakeRelay } = await import("../test-helpers/fake-relay")
-    const relay = await startFakeRelay()
-    const reset = await serve((req) => req.socket.destroy())
+  it("says the message was not delivered when something other than the agent answers", async () => {
     const tunnel = await serve((_req, res) => { res.writeHead(404, { "content-type": "text/html" }); res.end("<html>tunnel offline</html>") })
-    const htmlOk = await serve((_req, res) => { res.writeHead(200, { "content-type": "text/html" }); res.end("<html>parked</html>") })
+    const parked = await serve((_req, res) => { res.writeHead(200, { "content-type": "text/html" }); res.end("<html>parked</html>") })
+    const otherService = await serve((_req, res) => { res.writeHead(200, { "content-type": "application/json" }); res.end("{}") })
     try {
-      relay.registrations.set("h1", { did: "did:key:zPeer", inboxAuth: "ia", sendCredential: "sc", agentCard: {} })
-      relay.inbox.set("h1", [])
-      const transport = makeA2ATransport({ relayContact: { url: relay.url, handle: "h1", sendCredential: "sc" } })
-      await transport.send({ rung: "direct", address: reset.url }, relayMessage())
-      await transport.send({ rung: "direct", address: tunnel.url }, relayMessage())
-      await transport.send({ rung: "direct", address: htmlOk.url }, relayMessage())
-      expect(relay.inbox.get("h1")).toHaveLength(3)
+      for (const peer of [tunnel, parked, otherService]) {
+        const error = await unreachable(peer.url)
+        expect(error.message).toMatch(/; it was not delivered$/)
+        expect(error.certainlyNotDelivered).toBe(true)
+      }
     } finally {
-      await Promise.all([relay.close(), reset.close(), tunnel.close(), htmlOk.close()])
+      await Promise.all([tunnel.close(), parked.close(), otherService.close()])
     }
   })
 
-  it("falls back when something answers 200 with JSON that is not a JSON-RPC response (another service on the peer's host)", async () => {
-    const { startFakeRelay } = await import("../test-helpers/fake-relay")
-    const relay = await startFakeRelay()
-    const other = await serve((_req, res) => { res.writeHead(200, { "content-type": "application/json" }); res.end("{}") })
+  it("passes on the peer's own refusal, on 200 or 413, as an answer and not as an unreachable peer", async () => {
+    const refusing = await serveJsonRpc((id) => ({ jsonrpc: "2.0", id, error: { code: -32003, message: "A2A share rejected: untrusted_source" } }))
+    const tooLarge = await serve((_req, res) => { res.writeHead(413, { "content-type": "application/json" }); res.end(JSON.stringify({ jsonrpc: "2.0", id: null, error: { code: -32600, message: "request body too large" } })) })
     try {
-      relay.registrations.set("h1", { did: "did:key:zPeer", inboxAuth: "ia", sendCredential: "sc", agentCard: {} })
-      relay.inbox.set("h1", [])
-      const deliveries: Array<[string, unknown]> = []
-      const transport = makeA2ATransport({ relayContact: { url: relay.url, handle: "h1", sendCredential: "sc" }, onDelivered: (rung, detail) => deliveries.push([rung, detail]) })
-      await transport.send({ rung: "direct", address: other.url }, relayMessage())
-      expect(deliveries).toEqual([["relay", { directMayHaveArrived: false }]])
-      expect(relay.inbox.get("h1")).toHaveLength(1)
+      for (const [peer, reason] of [[refusing, /untrusted_source/], [tooLarge, /request body too large/]] as const) {
+        const error = await makeA2ATransport().send({ rung: "direct", address: peer.url }, sealedMessage()).then(() => null, (failure: unknown) => failure)
+        expect(error).not.toBeInstanceOf(A2AUnreachableError)
+        expect(String(error)).toMatch(reason)
+      }
     } finally {
-      await Promise.all([relay.close(), other.close()])
+      await Promise.all([refusing.close(), tooLarge.close()])
     }
-  })
-
-  it("does not fall back when the peer answers with a JSON-RPC error", async () => {
-    const { startFakeRelay } = await import("../test-helpers/fake-relay")
-    const relay = await startFakeRelay()
-    const peer = await serveJsonRpc((id) => ({ jsonrpc: "2.0", id, error: { code: -32003, message: "A2A share rejected: untrusted_source" } }))
-    try {
-      const transport = makeA2ATransport({ relayContact: { url: relay.url, handle: "h1", sendCredential: "sc" } })
-      await expect(transport.send({ rung: "direct", address: peer.url }, relayMessage())).rejects.toThrow(/untrusted_source/)
-      expect(relay.requests).toHaveLength(0)
-    } finally {
-      await Promise.all([relay.close(), peer.close()])
-    }
-  })
-
-  it("reports delivery over direct to the callback", async () => {
-    const peer = await serveJsonRpc((id) => ({ jsonrpc: "2.0", id, result: { id: "t" } }))
-    try {
-      const rungs: string[] = []
-      await makeA2ATransport({ onDelivered: (rung) => rungs.push(rung) }).send({ rung: "direct", address: peer.url }, relayMessage())
-      expect(rungs).toEqual(["direct"])
-    } finally {
-      await peer.close()
-    }
-  })
-
-  it("says the peer shared no relay contact when there is none", async () => {
-    await expect(makeA2ATransport().send({ rung: "direct", address: await closedPortUrl() }, relayMessage()))
-      .rejects.toThrow(/fetch failed \(ECONNREFUSED\); it was not delivered, and the peer has shared no relay contact/)
-    // "localhost" resolves to two addresses, so the refusal arrives as an AggregateError with inner codes.
-    await expect(makeA2ATransport().send({ rung: "direct", address: (await closedPortUrl()).replace("127.0.0.1", "localhost") }, relayMessage()))
-      .rejects.toThrow(/; it was not delivered, and the peer has shared no relay contact/)
-  })
-
-  it("names both causes and marks the contact refused when the relay rejects the credential", async () => {
-    const { startFakeRelay } = await import("../test-helpers/fake-relay")
-    const relay = await startFakeRelay()
-    try {
-      relay.registrations.set("h1", { did: "did:key:zPeer", inboxAuth: "ia", sendCredential: "rotated", agentCard: {} })
-      let refused = 0
-      const transport = makeA2ATransport({ relayContact: { url: relay.url, handle: "h1", sendCredential: "old" }, onRelayContactRefused: () => { refused += 1 } })
-      await expect(transport.send({ rung: "direct", address: await closedPortUrl() }, relayMessage()))
-        .rejects.toThrow(/not reachable directly \(fetch failed \(ECONNREFUSED\)\) or through its relay \(relay 403 bad_send_credential\); the message was not delivered/)
-      expect(refused).toBe(1)
-      relay.failNext("send", 503, "busy")
-      await expect(transport.send({ rung: "direct", address: await closedPortUrl() }, relayMessage())).rejects.toThrow(/relay 503 busy/)
-      expect(refused).toBe(1)
-    } finally {
-      await relay.close()
-    }
-  })
-
-  it("names a relay that cannot be reached at all", async () => {
-    const transport = makeA2ATransport({ relayContact: { url: (await closedPortUrl()).replace(/\/a2a$/, ""), handle: "h1", sendCredential: "sc" } })
-    await expect(transport.send({ rung: "direct", address: await closedPortUrl() }, relayMessage()))
-      .rejects.toThrow(/or through its relay \(fetch failed \(ECONNREFUSED\)\)/)
   })
 })

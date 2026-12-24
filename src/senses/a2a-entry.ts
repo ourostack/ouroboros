@@ -34,7 +34,6 @@ Promise.all([
   import("../heart/machine-identity"),
   import("@ouro.bot/friends/a2a-client"),
   import("../a2a/escalation-wiring"),
-  import("../a2a/relay-config-vault"),
   import("./sense-shutdown"),
 ])
   .then(async ([
@@ -44,7 +43,6 @@ Promise.all([
     { loadOrCreateMachineIdentity },
     { ready },
     { delegationOptionsFor, escalationOptionsFor, sendOwnerNoticeViaTelegram },
-    { relayConfigFrom, vaultRelayConfigStore },
     { installSenseShutdown },
   ]) => {
     const os = await import("node:os")
@@ -81,7 +79,6 @@ Promise.all([
 
     publishOwnA2ADid(getAgentRoot(agentName), identity.did)
 
-    const relaySettings = relayConfigFrom(machineConfig)
     const rawPort = argValue("--port")
     const port = rawPort ? Number.parseInt(rawPort, 10) : undefined
     const handle = await startA2AServer({
@@ -91,17 +88,12 @@ Promise.all([
       ...delegationOptionsFor(agentName),
       ...escalationOptionsFor(agentName, (notice) => sendOwnerNoticeViaTelegram(agentName, notice)),
       notifyOwner: (notice: { noticeId: string; text: string }) => sendOwnerNoticeViaTelegram(agentName, notice),
-      // A friends-relay inbox for messages sent while this agent is offline, when the operator set a2a.relay.url
-      // (or registrations on relays it moved away from still have to be drained and removed).
-      ...(relaySettings.url || relaySettings.previousRegistrations?.length
-        ? { relay: { config: vaultRelayConfigStore(agentName, machineId), notifyOwner: (notice: { noticeId: string; text: string }) => sendOwnerNoticeViaTelegram(agentName, notice) } }
-        : {}),
       ...(argValue("--host") ? { host: argValue("--host") } : {}),
       ...(Number.isInteger(port) ? { port } : {}),
       ...(argValue("--base-url") ? { baseUrl: argValue("--base-url") } : {}),
       ...(argValue("--path") ? { path: argValue("--path") } : {}),
     })
-    // Bounded shutdown: in-flight turns stop (a relayed message stays pending for the next process) and the
+    // Bounded shutdown: in-flight turns stop (an accepted message stays pending for the next process) and the
     // process exits within the grace period even if one of them does not.
     installSenseShutdown({ sense: "a2a", stop: () => handle.close() })
   })
