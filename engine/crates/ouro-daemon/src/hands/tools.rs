@@ -146,6 +146,19 @@ fn required_str<'v>(input: &'v Value, key: &str) -> Result<&'v str, String> {
 /// Most files one `send_message` call attaches.
 const MAX_ATTACHMENTS: usize = 10;
 
+const ALREADY_HANDED: &str = "already handed over by this same call; don't resend it";
+
+/// What `send_message` says of a message the turn running in that chat was given to say.
+fn handed_over(sense: &str, conversation_id: &str, note: &str) -> String {
+    json!({
+        "handed": true,
+        "sense": sense,
+        "conversation_id": conversation_id,
+        "note": note,
+    })
+    .to_string()
+}
+
 fn trust_label(trust: Trust) -> &'static str {
     match trust {
         Trust::Stranger => "stranger",
@@ -726,7 +739,13 @@ impl DaemonTools {
         if let Some(copies) = self.copies.get().filter(|_| made_here) {
             let key =
                 self.send_message_key(&ctx.session_id, action_id(ctx, call_id), &to, text, &[]);
-            let here = self.host().is_some_and(|h| h.is_connected(sense));
+            // One a turn here was given to say is said here, though a restart starts the call over.
+            let host = self.host();
+            let handed = host.as_ref().map(|h| h.was_handed(sense, &key));
+            if handed.transpose().map_err(|e| e.to_string())? == Some(true) {
+                return Ok(handed_over(sense, conversation_id, ALREADY_HANDED));
+            }
+            let here = host.is_some_and(|h| h.is_connected(sense));
             if copies.carries(here, &ctx.session_id, &key, input) {
                 if !files.is_empty() {
                     return Err(harness_gap(format!(
@@ -774,18 +793,10 @@ impl DaemonTools {
                 Relayed::Handed => Some(
                     "the turn running in this chat says it, or it goes out as written right after; don't resend it",
                 ),
-                Relayed::AlreadyHanded => {
-                    Some("already handed over by this same call; don't resend it")
-                }
+                Relayed::AlreadyHanded => Some(ALREADY_HANDED),
             };
             if let Some(note) = note {
-                return Ok(json!({
-                    "handed": true,
-                    "sense": sense,
-                    "conversation_id": conversation_id,
-                    "note": note,
-                })
-                .to_string());
+                return Ok(handed_over(sense, conversation_id, note));
             }
         }
         let sent = self

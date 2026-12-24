@@ -142,7 +142,7 @@ impl Copies {
             !state.peers.is_empty() || !state.unread.is_empty()
         };
         let tried = self.store.get_side_effect(key).ok().flatten();
-        self.unanswered(session, input).is_some()
+        self.unanswered(session, key, input).is_some()
             || tried.as_ref().is_some_and(|t| t.action == SENT_ELSEWHERE)
             || others && !connected && tried.is_none_or(|t| t.receipt.is_some())
     }
@@ -163,25 +163,24 @@ impl Copies {
             return Ok(receipt.to_string());
         }
         let sense = input["sense"].as_str().unwrap_or_default().trim();
-        let waiting = self.unanswered(session, input);
-        let asked = waiting.is_some();
-        for flag in ["paused", &format!("paused:{sense}")] {
-            if self.store.flag(flag).unwrap_or(true) {
-                let why = "outbound messaging is paused";
-                return Err(if asked {
-                    NoReceipt::unknown(format!("{why}, and an earlier try has no receipt"))
-                } else {
-                    NoReceipt::unsent(why)
-                });
-            }
+        let waiting = self.unanswered(session, key, input);
+        let mut asked = waiting.is_some();
+        if self.paused(sense) {
+            let why = "outbound messaging is paused";
+            return Err(if asked {
+                NoReceipt::unknown(format!("{why}, and an earlier try has no receipt"))
+            } else {
+                NoReceipt::unsent(why)
+            });
         }
         let now = self.clock.now_ms();
         let mut call = match waiting {
             Some(call) => call,
             None => {
-                let call = self
+                let (call, left_before) = self
                     .new_call(sense, session, trust, key, input, now)
                     .map_err(NoReceipt::unsent)?;
+                asked = left_before;
                 let body = serde_json::to_value(&call).map_err(NoReceipt::unsent)?;
                 self.store
                     .put_record(KIND_CALLS, &call.id, &body)
@@ -193,6 +192,7 @@ impl Copies {
         call.left_ms = now;
         let at = format!("{CALLS}{}/{}", call.to, call.id);
         let mut left = Err(String::new());
+        let began = std::time::Instant::now();
         loop {
             if left.is_err() {
                 left = self.leave(&at, &call);
@@ -205,8 +205,11 @@ impl Copies {
                 Some(Err(e)) => return Err(e),
                 None => {}
             }
-            let late = self.clock.now_ms().saturating_sub(call.left_ms) >= WAIT;
-            if late || cancel.is_cancelled() || self.calls.stop.load(Ordering::SeqCst) {
+            let waited = self.clock.now_ms().saturating_sub(call.left_ms) >= WAIT;
+            // The clock may be set back meanwhile.
+            let late = waited || began.elapsed() >= Duration::from_millis(WAIT);
+            let ends = cancel.is_cancelled() || self.calls.stop.load(Ordering::SeqCst);
+            if late || ends || self.paused(sense) {
                 // Only this machine takes a call off, so one that isn't there never was.
                 let seen = self.calls_git(&["ls-remote", &self.place.remote, &at]);
                 let never = seen.is_ok_and(|refs| refs.is_empty());
@@ -254,13 +257,21 @@ impl Copies {
         gone
     }
 
-    /// The call with the same words this session still has no receipt for.
-    fn unanswered(&self, session: &str, input: &Value) -> Option<Call> {
+    /// Whether nothing goes out through `sense` now, or that can't be read.
+    fn paused(&self, sense: &str) -> bool {
+        ["paused", &format!("paused:{sense}")]
+            .iter()
+            .any(|flag| self.store.flag(flag).unwrap_or(true))
+    }
+
+    /// The call made under `key`, or with the same words, that this session still has no receipt
+    /// for.
+    fn unanswered(&self, session: &str, key: &str, input: &Value) -> Option<Call> {
         let (session, now) = (abroad(session), self.clock.now_ms());
         let calls = self.store.list(KIND_CALLS).unwrap_or_default().into_iter();
         let mut calls = calls.filter_map(|r| serde_json::from_value::<Call>(r.body).ok());
         calls.find(|call| {
-            let old = now.saturating_sub(call.at_ms) >= SAME_CALL;
+            let old = call.key != key && now.saturating_sub(call.at_ms) >= SAME_CALL;
             if old {
                 self.forget(call);
             }
@@ -268,6 +279,20 @@ impl Copies {
         })
     }
 
+    /// The machine a call with this `id` was left for before, by a machine whose turn this one
+    /// has taken over.
+    fn left_before(&self, id: &str) -> Option<(String, String)> {
+        let any = format!("{CALLS}*/{id}");
+        let seen = self
+            .calls_git(&["ls-remote", &self.place.remote, &any])
+            .ok()?;
+        let machine = seen.split(CALLS).nth(1)?.split('/').next()?.to_string();
+        let peers = &lock(&self.state).peers;
+        let name = peers.get(&machine).map_or(&machine, |p| &p.note.name);
+        Some((machine.clone(), name.clone()))
+    }
+
+    /// The call to leave, and whether another machine had left it before.
     fn new_call(
         &self,
         sense: &str,
@@ -276,12 +301,15 @@ impl Copies {
         key: &str,
         input: &Value,
         now: u64,
-    ) -> Result<Call, String> {
-        let (to, to_name) = self.who_has(sense, now)?;
+    ) -> Result<(Call, bool), String> {
         // The same whichever machine asks, for one that takes over another's turn.
         let id = Sha256::digest(format!("{session}\n{key}"));
-        Ok(Call {
-            id: id[..16].iter().map(|b| format!("{b:02x}")).collect(),
+        let id: String = id[..16].iter().map(|b| format!("{b:02x}")).collect();
+        let before = self.left_before(&id);
+        let left_before = before.is_some();
+        let (to, to_name) = before.map_or_else(|| self.who_has(sense, now), Ok)?;
+        let call = Call {
+            id,
             to,
             to_name,
             from: self.place.machine.clone(),
@@ -291,7 +319,8 @@ impl Copies {
             key: key.into(),
             at_ms: now,
             left_ms: now,
-        })
+        };
+        Ok((call, left_before))
     }
 
     /// The machine to send through, or why there is none.
