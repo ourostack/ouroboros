@@ -51,7 +51,7 @@ Start at the [repository README](../README.md) or visit [ouroboros.bot](https://
 | [`sense-development.md`](sense-development.md) | Sense vs transport contract and private-runtime boundary |
 | [`voice-architecture.md`](voice-architecture.md) | Voice sense architecture across Twilio SIP, OpenAI Realtime, browser meetings, and local audio |
 | [`voice-local-audio.md`](voice-local-audio.md) | Joining macOS call apps over virtual audio devices with OpenAI Realtime |
-| [`a2a-relay.md`](a2a-relay.md) | Signed, sealed agent-to-agent messaging and offline queueing via `friends-relay` |
+| [`a2a-relay.md`](a2a-relay.md) | How two agents talk through a relay when they have no direct route, or one is off |
 | [`external-events.md`](external-events.md) | Submitting verified external webhook/provider events via `ouro event submit` |
 
 ## Extracted Verticals & Transitional v1 References

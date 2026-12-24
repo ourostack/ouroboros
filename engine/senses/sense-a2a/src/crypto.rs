@@ -347,7 +347,7 @@ fn seal_aad(recipient_did: &str, v: u32) -> Vec<u8> {
     jcs_bytes(&json!({ "recipientDid": recipient_did, "v": v }))
 }
 
-fn scalarmult(secret: &[u8; 32], public: &[u8; 32]) -> Option<[u8; 32]> {
+pub(crate) fn scalarmult(secret: &[u8; 32], public: &[u8; 32]) -> Option<[u8; 32]> {
     let shared = StaticSecret::from(*secret).diffie_hellman(&PublicKey::from(*public));
     shared.was_contributory().then(|| shared.to_bytes())
 }

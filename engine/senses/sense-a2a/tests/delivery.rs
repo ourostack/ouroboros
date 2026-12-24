@@ -10,9 +10,9 @@ use ouro_sense_sdk::{
 use sense_a2a::crypto::message_id;
 use sense_a2a::seen::MemorySeenLedger;
 use sense_a2a::{
-    A2AConfig, A2AHandler, A2AIdentity, A2ASense, PeerEndpoint, RelayClient, RelayConfig,
-    ShutdownSignal, board_file_in, bundle_state_dir, load_peers_file, peers_file_in,
-    publish_own_did, published_own_did, resolve_peers_file,
+    A2AConfig, A2AHandler, A2AIdentity, A2ASense, PeerEndpoint, RelayClient, ShutdownSignal,
+    board_file_in, bundle_state_dir, load_peers_file, peers_file_in, publish_own_did,
+    published_own_did, relay_in, resolve_peers_file,
 };
 use serde_json::{Value, json};
 use std::collections::{HashMap, VecDeque};
@@ -74,14 +74,8 @@ fn relay(status: u16) -> (Arc<RelayClient>, Log) {
             let _ = req.respond(response);
         }
     });
-    let client = RelayClient::new(RelayConfig {
-        base_url: format!("http://{addr}"),
-        handle: "me".into(),
-        inbox_token: "inbox-token".into(),
-        allow_loopback_http: true,
-        timeout: Duration::from_secs(5),
-    })
-    .unwrap();
+    let me = A2AIdentity::generate().unwrap();
+    let client = RelayClient::new(&format!("http://{addr}"), &me).unwrap();
     (Arc::new(client), log)
 }
 
@@ -89,12 +83,11 @@ fn did() -> String {
     A2AIdentity::generate().unwrap().did
 }
 
-fn endpoint(did: &str, url: Option<&str>, relay_contact: bool) -> PeerEndpoint {
+pub(crate) fn endpoint(did: &str, url: Option<&str>) -> PeerEndpoint {
     PeerEndpoint {
         peer_did: did.into(),
+        name: None,
         direct_url: url.map(str::to_string),
-        relay_handle: relay_contact.then(|| "peer-handle".to_string()),
-        relay_send_credential: relay_contact.then(|| "send-credential".to_string()),
     }
 }
 
@@ -130,12 +123,12 @@ struct Rig {
 }
 
 impl Rig {
-    fn new(url: Option<&str>, relay_contact: bool, relay: Option<Arc<RelayClient>>) -> Self {
+    fn new(url: Option<&str>, relay: Option<Arc<RelayClient>>) -> Self {
         let peer_did = did();
         let telemetry = Arc::new(MemorySink::default());
         let handler = A2AHandler::new(
             A2AIdentity::generate().unwrap(),
-            HashMap::from([(peer_did.clone(), endpoint(&peer_did, url, relay_contact))]),
+            HashMap::from([(peer_did.clone(), endpoint(&peer_did, url))]),
             relay,
             Arc::new(ShutdownSignal::default()),
             telemetry.clone(),
@@ -168,7 +161,7 @@ fn a_direct_send_carries_our_card_address_and_a_refusal_names_the_peers() {
         200,
         r#"{"jsonrpc":"2.0","id":$ID,"error":{"code":-32003,"message":"untrusted_source"}}"#,
     )]);
-    let rig = Rig::new(Some(&url), false, None);
+    let rig = Rig::new(Some(&url), None);
     rig.handler.set_public_url("https://me.example:18921/a2a");
 
     let err = rig.send("out-1").unwrap_err();
@@ -192,7 +185,7 @@ fn json_rpc_error_on_http_200_is_a_refusal_and_never_relayed() {
         r#"{"jsonrpc":"2.0","id":$ID,"error":{"code":-32001,"message":"signature did not verify"}}"#,
     )]);
     let (relay, queued) = relay(200);
-    let rig = Rig::new(Some(&url), true, Some(relay));
+    let rig = Rig::new(Some(&url), Some(relay));
 
     let err = rig.send("out-1").unwrap_err();
     assert_eq!(err.code, code::TERMINAL);
@@ -240,7 +233,7 @@ fn a_task_the_peer_turned_down_is_refused_and_a_taken_one_is_delivered() {
         ),
     ]);
     let (relay, queued) = relay(200);
-    let rig = Rig::new(Some(&url), true, Some(relay));
+    let rig = Rig::new(Some(&url), Some(relay));
 
     for (key, said) in [
         (
@@ -293,7 +286,7 @@ fn a_peer_that_only_knows_send_message_gets_the_same_sealed_message_again() {
         (400, unknown),
         (400, unknown),
     ]);
-    let rig = Rig::new(Some(&url), false, None);
+    let rig = Rig::new(Some(&url), None);
 
     assert_eq!(rig.send("k-1").unwrap(), "direct:k-1");
     // A peer that knows neither name refuses: it is asked twice, not forever.
@@ -340,7 +333,7 @@ fn a_v1_peer_that_says_replayed_may_have_refused_it_before_so_it_is_not_delivere
         400,
         r#"{"jsonrpc":"2.0","id":$ID,"error":{"code":-32003,"message":"A2A share rejected: replayed. this message was already received. Next: Nothing to do if it was delivered; otherwise send it again as a new message"}}"#,
     )]);
-    let err = Rig::new(Some(&url), false, None).send("k-1").unwrap_err();
+    let err = Rig::new(Some(&url), None).send("k-1").unwrap_err();
     assert_eq!(err.code, code::TERMINAL);
     assert!(err.message.contains("already received"), "{}", err.message);
 }
@@ -360,7 +353,7 @@ fn a_peer_that_was_not_reached_gets_the_same_sealed_bytes_through_its_relay() {
         ),
     ]);
     let (relay, queued) = relay(200);
-    let rig = Rig::new(Some(&url), true, Some(relay));
+    let rig = Rig::new(Some(&url), Some(relay));
 
     for key in ["k-page", "k-gateway", "k-other-id", "k-null-id"] {
         assert_eq!(rig.send(key).unwrap(), format!("relay:{key}"));
@@ -369,12 +362,8 @@ fn a_peer_that_was_not_reached_gets_the_same_sealed_bytes_through_its_relay() {
     let queued = queued.lock().unwrap();
     assert_eq!(queued.len(), 4);
     for (direct, relayed) in asked.iter().zip(queued.iter()) {
-        assert_eq!(relayed["path"], "/a2a/peer-handle");
-        assert_eq!(relayed["body"]["recipientDid"], rig.peer_did.as_str());
-        assert_eq!(
-            relayed["body"]["sealed"]["sealed"],
-            sealed_in(direct)["sealed"]
-        );
+        assert_eq!(relayed["path"], format!("/a2a/{}", rig.peer_did));
+        assert_eq!(&relayed["body"]["parts"][0]["data"], sealed_in(direct));
     }
     let arrived: Vec<Value> = rig
         .events("a2a_delivered")
@@ -394,12 +383,12 @@ fn an_unreached_peer_without_a_relay_is_retryable_and_says_whether_it_may_have_a
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         format!("http://{}/", listener.local_addr().unwrap())
     };
-    let rig = Rig::new(Some(&closed), false, None);
+    let rig = Rig::new(Some(&closed), None);
     let err = rig.send("k-closed").unwrap_err();
     assert_eq!(err.code, code::RETRYABLE);
     assert!(
         err.message
-            .contains("it was not delivered, and the peer has shared no relay contact"),
+            .contains("and this sense uses no relay; it was not delivered"),
         "{}",
         err.message
     );
@@ -410,12 +399,12 @@ fn an_unreached_peer_without_a_relay_is_retryable_and_says_whether_it_may_have_a
 
     // A gateway timeout may come after the peer took it.
     let (url, _) = peer(vec![(504, "gateway timeout")]);
-    let rig = Rig::new(Some(&url), true, None);
+    let rig = Rig::new(Some(&url), None);
     let err = rig.send("k-timeout").unwrap_err();
     assert_eq!(err.code, code::RETRYABLE);
     for said in [
         "HTTP 504 that is not a JSON-RPC answer",
-        "it may have been delivered, and this sense has no relay configured",
+        "and this sense uses no relay; it may have been delivered",
     ] {
         assert!(err.message.contains(said), "{}", err.message);
     }
@@ -425,11 +414,11 @@ fn an_unreached_peer_without_a_relay_is_retryable_and_says_whether_it_may_have_a
     );
 
     // A registered peer with no way in at all (the peers file refuses one).
-    let rig = Rig::new(None, false, None);
+    let rig = Rig::new(None, None);
     let err = rig.send("k-nowhere").unwrap_err();
     assert!(
         err.message
-            .contains("not reachable directly (it has no url); it was not delivered"),
+            .contains("not reachable directly (it has no url), and this sense uses no relay"),
         "{}",
         err.message
     );
@@ -448,7 +437,7 @@ fn a_busy_peer_is_retryable_and_never_relayed() {
         ),
     ]);
     let (relay, queued) = relay(200);
-    let rig = Rig::new(Some(&url), true, Some(relay));
+    let rig = Rig::new(Some(&url), Some(relay));
 
     let err = rig.send("k-busy").unwrap_err();
     assert_eq!(err.code, code::RETRYABLE);
@@ -472,15 +461,16 @@ fn a_busy_peer_is_retryable_and_never_relayed() {
 fn a_relay_that_fails_too_is_reported_with_both_rungs() {
     let (url, _) = peer(vec![(200, "not json")]);
     let (relay, queued) = relay(503);
-    let rig = Rig::new(Some(&url), true, Some(relay));
+    let rig = Rig::new(Some(&url), Some(relay));
 
     let err = rig.send("k").unwrap_err();
     assert_eq!(err.code, code::RETRYABLE);
     assert!(
         err.message.contains(
-            "not reachable directly (HTTP 200 that is not a JSON-RPC answer) or through its \
-             relay (relay send HTTP 503); it was not delivered"
-        ),
+            "not reachable directly (HTTP 200 that is not a JSON-RPC answer) or through the relay"
+        ) && err
+            .message
+            .ends_with("(it answered HTTP 503); it was not delivered"),
         "{}",
         err.message
     );
@@ -543,7 +533,7 @@ impl Agent {
 
     fn contact(&self) -> PeerEndpoint {
         let url = format!("http://{}/", self.sense.local_addr().unwrap());
-        endpoint(&self.did(), Some(&url), false)
+        endpoint(&self.did(), Some(&url))
     }
 
     /// Has this agent's host send `text`, and returns the receipt's message id.
@@ -700,7 +690,7 @@ fn a_contactless_sender_gets_no_reply_attempt_and_no_lost_reply() {
     assert_eq!(err.code, code::TERMINAL);
     assert!(
         err.message
-            .contains("no url or relay contact: add it to the peers file")
+            .contains("is unknown here: add it to the peers file")
     );
     watchdog.sense.stop();
     bob.sense.stop();
@@ -721,29 +711,27 @@ fn write(dir: &Path, name: &str, body: &str) -> PathBuf {
 fn the_peers_file_takes_either_shape_and_names_each_peer_by_did() {
     let dir = tempfile::tempdir().unwrap();
     let (a, b, c) = (did(), did(), did());
-    let wrapped = json!({"peers": [
+    let wrapped = json!({"relay": "https://relay.example", "peers": [
         {"name": "Research assistant", "did": a, "url": "https://a.example/a2a"},
-        {"peerDid": b, "relayHandle": "b-handle", "relaySendCredential": "b-credential"},
+        {"peerDid": b},
         {
             "peer_did": format!("  {c}  "),
-            "direct_url": "http://127.0.0.1:4100/",
-            "relay_handle": "c-handle",
-            "relay_send_credential": "c-credential"
+            "direct_url": "http://127.0.0.1:4100/"
         },
     ]});
-    let peers = load_peers_file(&write(dir.path(), "wrapped.json", &wrapped.to_string())).unwrap();
+    let file = write(dir.path(), "wrapped.json", &wrapped.to_string());
+    let peers = load_peers_file(&file).unwrap();
+    assert_eq!(
+        relay_in(&file).unwrap().as_deref(),
+        Some("https://relay.example")
+    );
     assert_eq!(peers.len(), 3);
     assert_eq!(
         peers[&a].direct_url.as_deref(),
         Some("https://a.example/a2a")
     );
-    assert_eq!(peers[&a].relay_handle, None);
+    assert_eq!(peers[&a].name.as_deref(), Some("Research assistant"));
     assert_eq!(peers[&b].direct_url, None);
-    assert_eq!(peers[&b].relay_handle.as_deref(), Some("b-handle"));
-    assert_eq!(
-        peers[&b].relay_send_credential.as_deref(),
-        Some("b-credential")
-    );
     assert_eq!(peers[&c].peer_did, c);
     assert_eq!(
         peers[&c].direct_url.as_deref(),
@@ -752,14 +740,10 @@ fn the_peers_file_takes_either_shape_and_names_each_peer_by_did() {
 
     let bare = json!([
         {"did": a, "directUrl": "http://localhost:4100/a2a"},
-        {"did": b, "url": "http://[::1]:4100/", "relayHandle": " ", "relaySendCredential": ""},
+        {"did": b, "url": "http://[::1]:4100/"},
     ]);
     let peers = load_peers_file(&write(dir.path(), "bare.json", &bare.to_string())).unwrap();
     assert_eq!(peers.len(), 2);
-    assert_eq!(
-        peers[&b].relay_handle, None,
-        "a blank relay contact is none"
-    );
     assert!(
         load_peers_file(&write(dir.path(), "empty.json", "[]"))
             .unwrap()
@@ -799,12 +783,12 @@ fn the_peers_file_refuses_anything_that_would_leave_a_peer_silently_unreachable(
             "url `not a url` is not valid",
         ),
         (
-            json!([{"did": a, "relayHandle": "a-handle"}]).to_string(),
-            "needs both relayHandle and relaySendCredential, or neither",
+            json!({"relay": ["https://a.example"], "peers": []}).to_string(),
+            "`relay` must be the relay's URL",
         ),
         (
             json!([{"did": a, "name": "lonely"}]).to_string(),
-            "has no url and no relay contact, so nothing can reach it",
+            "has no url and the file names no relay, so nothing can reach it",
         ),
         (
             json!([{"did": a, "url": "https://a.example"}, {"did": a, "url": "https://b.example"}])
@@ -823,25 +807,6 @@ fn the_peers_file_refuses_anything_that_would_leave_a_peer_silently_unreachable(
     }
     let err = load_peers_file(&dir.path().join("missing.json")).unwrap_err();
     assert!(err.contains("cannot read peers file"), "{err}");
-}
-
-#[cfg(unix)]
-#[test]
-fn relay_credentials_in_a_peers_file_others_can_read_are_refused() {
-    use std::os::unix::fs::PermissionsExt;
-    let dir = tempfile::tempdir().unwrap();
-    let body = json!([{"did": did(), "relayHandle": "h", "relaySendCredential": "secret"}]);
-    let path = write(dir.path(), "peers.json", &body.to_string());
-    assert_eq!(load_peers_file(&path).unwrap().len(), 1);
-
-    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
-    let err = load_peers_file(&path).unwrap_err();
-    assert!(err.contains("run `chmod 600`"), "{err}");
-
-    // Without a credential there is nothing to keep private.
-    let body = json!([{"did": did(), "url": "https://a.example"}]);
-    std::fs::write(&path, body.to_string()).unwrap();
-    assert_eq!(load_peers_file(&path).unwrap().len(), 1);
 }
 
 #[test]
@@ -926,26 +891,19 @@ fn startup_says_who_can_be_messaged() {
         "{warned:?}"
     );
 
-    let (a, b, c) = (did(), did(), did());
+    let (a, b) = (did(), did());
     let peers = HashMap::from([
-        (
-            a.clone(),
-            endpoint(&a, Some("https://a.example/a2a"), false),
-        ),
-        (b.clone(), endpoint(&b, None, true)),
-        (c.clone(), endpoint(&c, Some("https://c.example/a2a"), true)),
+        (a.clone(), endpoint(&a, Some("https://a.example/a2a"))),
+        (b.clone(), endpoint(&b, None)),
     ]);
-    let events = started(peers.clone(), None);
-    let loaded = &named(&events, "peers_loaded")[0];
-    assert_eq!(loaded.attrs["count"], 3);
-    assert_eq!(loaded.attrs["direct"], 2);
-    assert_eq!(loaded.attrs["relay"], 2);
-    assert!(named(&events, "no_peers").is_empty());
-    assert_eq!(named(&events, "relay_not_configured")[0].attrs["peers"], 2);
-
     let (relay, _) = relay(200);
+    let url = relay.url().to_string();
     let events = started(peers, Some(relay));
-    assert!(named(&events, "relay_not_configured").is_empty());
+    let loaded = &named(&events, "peers_loaded")[0];
+    assert_eq!(loaded.attrs["count"], 2);
+    assert_eq!(loaded.attrs["direct"], 1);
+    assert_eq!(loaded.attrs["relay"], url);
+    assert!(named(&events, "no_peers").is_empty());
 }
 
 #[test]

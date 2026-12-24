@@ -289,15 +289,13 @@ fn a_message_sent_after_a_key_change_brings_the_handoff() {
     let (their_host, theirs) = start(cfg, &them);
 
     let mut cfg = A2AConfig::new("me", "127.0.0.1:0", "http://127.0.0.1:1");
-    cfg.allow_loopback_http = true;
     cfg.own_handoffs = vec![KeyHandoff::sign(&old, &new, &at(0))];
     cfg.peers.insert(
         them.did.clone(),
         PeerEndpoint {
             peer_did: them.did.clone(),
             direct_url: Some(format!("http://{}/", theirs.local_addr().unwrap())),
-            relay_handle: None,
-            relay_send_credential: None,
+            name: None,
         },
     );
     let (_my_host, mine) = start(cfg, &new);

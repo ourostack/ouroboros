@@ -349,7 +349,8 @@ pub fn recovery(host: &str, tailnet: Option<bool>, kvm: &dyn Fn(&str) -> bool) -
     };
     format!(
         "{state} If ssh doesn't answer, {next} If {host} and its agent are both up, check that \
-         {url} still reaches them."
+         {url} still reaches them. If it won't again, and both agents use a relay, take the \
+         `url` out: messages then go straight to the relay."
     )
 }
 

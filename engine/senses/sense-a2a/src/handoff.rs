@@ -269,7 +269,7 @@ fn move_in_file(file: &Path, fields: &[&str], old: &str, new: &str) -> Result<()
     let text = serde_json::to_string_pretty(&value).map_err(|e| failed(e.to_string()))?;
     let mode = std::fs::metadata(file).map_err(|e| failed(e.to_string()))?;
     let tmp = file.with_extension("json.tmp");
-    // The peers file can hold relay credentials, so the copy is as private before it is filled.
+    // The copy is as private as the file before it is filled.
     std::fs::write(&tmp, "")
         .and_then(|()| std::fs::set_permissions(&tmp, mode.permissions()))
         .and_then(|()| std::fs::write(&tmp, text + "\n"))

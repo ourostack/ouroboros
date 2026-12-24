@@ -1914,8 +1914,7 @@ impl World {
             let contact = PeerEndpoint {
                 peer_did: peer.key.did.clone(),
                 direct_url: Some(peer.server.url.clone()),
-                relay_handle: None,
-                relay_send_credential: None,
+                name: None,
             };
             cfg.peers.insert(peer.key.did.clone(), contact);
             let (_, token) = ensure_sense_token(&self.root(copy.machine), "a2a").unwrap();

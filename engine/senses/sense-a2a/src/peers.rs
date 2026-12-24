@@ -4,13 +4,14 @@
 //! Loaded from `--peers-file`, or from `<state>/senses/a2a/peers.json` when that file exists:
 //!
 //! ```json
-//! {"peers": [
-//!   {"name": "Ari's assistant", "did": "did:key:z6Mk...", "url": "https://peer.example/a2a"},
-//!   {"did": "did:key:z6Mk...", "relayHandle": "peer", "relaySendCredential": "..."}
+//! {"relay": "https://relay.example", "peers": [
+//!   {"name": "Research assistant", "did": "did:key:z6Mk...", "url": "https://peer.example/a2a"},
+//!   {"name": "Travel assistant", "did": "did:key:z6Mk..."}
 //! ]}
 //! ```
 //!
-//! A bare list works too, and snake_case keys are accepted. `name` is a label for people.
+//! `relay` is written by `sense-a2a join-relay`; a peer without a `url` is reached through it. A
+//! bare list of peers works too, and snake_case keys are accepted. `name` is a label for people.
 
 use crate::crypto::decode_did_key;
 use crate::sense::PeerEndpoint;
@@ -24,15 +25,11 @@ use std::path::{Path, PathBuf};
 struct PeerRecord {
     #[serde(alias = "peerDid", alias = "peer_did")]
     did: String,
-    /// A label for people reading the file; delivery never uses it.
-    #[serde(default, rename = "name")]
-    _name: Option<String>,
+    /// A label for people; delivery never uses it.
+    #[serde(default)]
+    name: Option<String>,
     #[serde(default, alias = "directUrl", alias = "direct_url")]
     url: Option<String>,
-    #[serde(default, alias = "relay_handle")]
-    relay_handle: Option<String>,
-    #[serde(default, alias = "relay_send_credential")]
-    relay_send_credential: Option<String>,
 }
 
 fn non_empty(value: Option<String>) -> Option<String> {
@@ -41,8 +38,8 @@ fn non_empty(value: Option<String>) -> Option<String> {
         .filter(|s| !s.is_empty())
 }
 
-/// A peer's direct URL: https, or plain http to a peer on this machine.
-fn check_url(raw: &str) -> Result<(), String> {
+/// Accepts https, and plain http to this machine.
+pub(crate) fn check_url(raw: &str) -> Result<(), String> {
     let url = url::Url::parse(raw).map_err(|e| format!("url `{raw}` is not valid: {e}"))?;
     let loopback = matches!(url.host_str(), Some("127.0.0.1" | "localhost" | "[::1]"));
     match url.scheme() {
@@ -57,15 +54,11 @@ fn check_url(raw: &str) -> Result<(), String> {
 
 /// Loads the peer directory, keyed by DID. Fails on anything that would make a peer
 /// unreachable without saying so: a DID that is not an Ed25519 `did:key`, a duplicate, a bad
-/// URL, half a relay contact, a peer with no way to reach it, or relay credentials that other
-/// users can read.
+/// URL, or a peer with no URL when there is no relay.
 pub fn load_peers_file(path: &Path) -> Result<HashMap<String, PeerEndpoint>, String> {
     let at = path.display();
-    let text = std::fs::read_to_string(path)
-        .map_err(|e| format!("cannot read peers file `{at}`: {}", e.kind()))?;
-    let value: Value = serde_json::from_str(&text)
-        .map_err(|e| format!("peers file `{at}` is not valid JSON: {e}"))?;
-    let list = match value {
+    let has_relay = relay_in(path)?.is_some();
+    let list = match read(path)? {
         Value::Object(mut map) => map.remove("peers").ok_or_else(|| {
             format!("peers file `{at}` needs a list of peers, or {{\"peers\": [...]}}")
         })?,
@@ -74,7 +67,6 @@ pub fn load_peers_file(path: &Path) -> Result<HashMap<String, PeerEndpoint>, Str
     let records: Vec<PeerRecord> =
         serde_json::from_value(list).map_err(|e| format!("peers file `{at}`: {e}"))?;
     let mut peers = HashMap::new();
-    let mut has_credentials = false;
     for record in records {
         let did = record.did.trim().to_string();
         let bad = |why: String| format!("peers file `{at}`: peer `{did}` {why}");
@@ -85,55 +77,64 @@ pub fn load_peers_file(path: &Path) -> Result<HashMap<String, PeerEndpoint>, Str
         if let Some(url) = &direct_url {
             check_url(url).map_err(bad)?;
         }
-        let relay_handle = non_empty(record.relay_handle);
-        let relay_send_credential = non_empty(record.relay_send_credential);
-        if relay_handle.is_some() != relay_send_credential.is_some() {
+        if direct_url.is_none() && !has_relay {
             return Err(bad(
-                "needs both relayHandle and relaySendCredential, or neither".into(),
+                "has no url and the file names no relay, so nothing can reach it".into(),
             ));
         }
-        if direct_url.is_none() && relay_handle.is_none() {
-            return Err(bad(
-                "has no url and no relay contact, so nothing can reach it".into(),
-            ));
-        }
-        has_credentials |= relay_send_credential.is_some();
         let peer = PeerEndpoint {
             peer_did: did.clone(),
+            name: non_empty(record.name),
             direct_url,
-            relay_handle,
-            relay_send_credential,
         };
         if peers.insert(did.clone(), peer).is_some() {
             return Err(bad("is listed twice".into()));
         }
     }
-    if has_credentials {
-        check_private(path)?;
-    }
     Ok(peers)
 }
 
-#[cfg(unix)]
-fn check_private(path: &Path) -> Result<(), String> {
-    use std::os::unix::fs::PermissionsExt;
-    let mode = std::fs::metadata(path)
-        .map_err(|e| format!("cannot read peers file `{}`: {}", path.display(), e.kind()))?
-        .permissions()
-        .mode();
-    if mode & 0o077 != 0 {
-        return Err(format!(
-            "peers file `{}` holds relay send credentials and other users can read it; \
-             run `chmod 600` on it",
-            path.display()
-        ));
-    }
-    Ok(())
+fn read(path: &Path) -> Result<Value, String> {
+    let at = path.display();
+    let text = std::fs::read_to_string(path)
+        .map_err(|e| format!("cannot read peers file `{at}`: {}", e.kind()))?;
+    serde_json::from_str(&text).map_err(|e| format!("peers file `{at}` is not valid JSON: {e}"))
 }
 
-#[cfg(not(unix))]
-fn check_private(_path: &Path) -> Result<(), String> {
-    Ok(())
+/// The relay the peers file names.
+pub fn relay_in(path: &Path) -> Result<Option<String>, String> {
+    match read(path)?.get("relay") {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(url)) => Ok(non_empty(Some(url.clone()))),
+        Some(_) => Err(format!(
+            "peers file `{}`: `relay` must be the relay's URL",
+            path.display()
+        )),
+    }
+}
+
+/// Names `relay` in the peers file, made if there is none, leaving the peers as they are.
+pub fn set_relay(path: &Path, relay: &str) -> Result<(), String> {
+    let mut file = if path.exists() {
+        read(path)?
+    } else {
+        Value::Array(Vec::new())
+    };
+    if file.is_array() {
+        file = serde_json::json!({ "peers": file });
+    }
+    if !file.is_object() {
+        return Err(format!("peers file `{}` holds no peers", path.display()));
+    }
+    file["relay"] = relay.into();
+    let failed = |e: std::io::Error| format!("cannot write `{}`: {e}", path.display());
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir).map_err(failed)?;
+    }
+    let tmp = path.with_extension("json.tmp");
+    std::fs::write(&tmp, format!("{file:#}\n"))
+        .and_then(|()| std::fs::rename(&tmp, path))
+        .map_err(failed)
 }
 
 /// Where the peer directory lives in a bundle's state directory.

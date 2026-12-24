@@ -57,7 +57,7 @@ fn two_peers() -> serde_json::Value {
     json!({"peers": [
         {"name": "Ouroboros", "did": "did:key:z6MkA", "url": MINI},
         {"name": "The Butler", "did": "did:key:z6MkB", "url": "https://sanctuary.tail.ts.net:18941/a2a"},
-        {"did": "did:key:z6MkC", "relayHandle": "c", "relaySendCredential": "secret"},
+        {"did": "did:key:z6MkC", "name": "relay only"},
         {"did": "did:key:z6MkD", "url": "not a url"},
     ]})
 }
