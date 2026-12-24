@@ -254,9 +254,27 @@ describe("ouro update", () => {
     expect(exitCodes).toEqual([])
   })
 
+  it.each([
+    ["0.1.0-alpha.1836", false],
+    ["0.1.0-alpha.2884", true],
+  ] as const)("--check can't confirm the installed version is current when only the npm mirror reports %s", async (latestVersion, available) => {
+    const { deps, printed, exitCodes } = machine({
+      getCurrentCliVersion: () => "0.1.0-alpha.2884",
+      checkForCliUpdate: async () => ({ available, latestVersion, unanswered: ["npmjs", "github"] }),
+    })
+    await runOuroCli(["update", "--check"], deps)
+    expect({ printed, exitCodes }).toEqual({
+      printed: ["ouro: couldn't check the latest release on npmjs or GitHub. The npm mirror may be out of date. Retry: ouro update --check", "ouro-v2 update --check"],
+      exitCodes: [1],
+    })
+  })
+
   it.each<[string, Partial<OuroCliDeps>, string, number[]]>([
     ["current", { checkForCliUpdate: async () => ({ available: false, latestVersion: "old" }) }, "ouro: up to date (latest old)", []],
     ["newer than the build that asks", { getCurrentCliVersion: () => "0.1.0-alpha.2", checkForCliUpdate: async () => ({ available: true, latestVersion: "0.1.0-alpha.2" }) }, "ouro: up to date (latest 0.1.0-alpha.2)", []],
+    ["current according to npmjs alone", { checkForCliUpdate: async () => ({ available: false, latestVersion: "0.1.0-alpha.2", unanswered: ["github"] }) }, "ouro: up to date (latest 0.1.0-alpha.2)", []],
+    ["current according to GitHub alone", { checkForCliUpdate: async () => ({ available: false, latestVersion: "0.1.0-alpha.2", unanswered: ["npmjs"] }) }, "ouro: up to date (latest 0.1.0-alpha.2)", []],
+    ["behind the mirror despite running a newer build", { getCurrentCliVersion: () => "0.1.0-alpha.1", checkForCliUpdate: async () => ({ available: false, latestVersion: "0.1.0-alpha.2", unanswered: ["npmjs", "github"] }) }, "ouro: update available: 0.1.0-alpha.1 -> 0.1.0-alpha.2", []],
     ["behind", { getCurrentCliVersion: () => "0.1.0-alpha.1", checkForCliUpdate: async () => ({ available: true, latestVersion: "0.1.0-alpha.2" }) }, "ouro: update available: 0.1.0-alpha.1 -> 0.1.0-alpha.2", []],
     ["pinned", { readVersionIntent: () => ({ schemaVersion: 1, mode: "pinned", targetVersion: "older", pinnedAt: "2999-01-01T00:00:00.000Z" }) }, "ouro: update available: new, but ouro stays on older until 2999-01-08T00:00:00.000Z because of a rollback: ouro update ends the wait", []],
     ["past its pin", { readVersionIntent: () => ({ schemaVersion: 1, mode: "pinned", targetVersion: "older", pinnedAt: "2020-01-01T00:00:00.000Z" }) }, "ouro: update available: new", []],
