@@ -923,7 +923,7 @@ impl ToolExecutor for MemoryTools {
             .with_effect(Effect::Read, false),
             ToolDescriptor::new(
                 "track_promise",
-                "Track a promise I made to a friend: `open` it with `friend`, `promise` and `due`. For a person's ask that will outlast this turn, `open` it with their exact `words` and its `steps`; it closes once each `step` is done. `kept_by`, or `link` later, names the card or task that keeps it. A task closes it once delivered; when a card is done, tell them, then `close` it with `told`, the message that told them. One nothing is keeping is on every turn's now board. `close` needs the true `outcome` and, unless `kept`, a `note` on why; closing again corrects it. To move a date, close as `moot` and open again. Needs Friend or Family trust.",
+                "Track a promise I made to a friend: `open` it with `friend`, `promise` and `due`. For a person's ask that will outlast this turn, `open` it with their exact `words` and its `steps`; it closes once each `step` is done. `kept_by`, or `link` later, names the card or task that keeps it. A task closes it once delivered; when a card is done, tell them, then `close` it. One nothing is keeping is on every turn's now board. `close` needs the true `outcome` and, unless `kept`, a `note` on why; closing again corrects it. To move a date, close as `moot` and open again. Needs Friend or Family trust.",
                 json!({
                     "type": "object",
                     "required": ["action"],
