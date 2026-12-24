@@ -17,7 +17,7 @@ use ouro_daemon::heart::copies::{
 };
 use ouro_daemon::{
     BackgroundScheduler, ControlConfig, ControlServer, Daemon, SchedulerConfig, SyntheticModel,
-    build_sense_host, ensure_sense_token,
+    TurnRequest, build_sense_host, ensure_sense_token,
 };
 use ouro_mind::LaneName;
 use ouro_sense_host::host::{Copies as _, Host};
@@ -2632,6 +2632,132 @@ fn a_message_handed_to_a_running_turn_elsewhere_is_never_said_to_be_unsent() {
     let said = until_sent(&w, &up, again).unwrap_err();
     assert!(!said.never_sent && said.why.contains("paused"), "{said:?}");
     hangs.store(false, SeqCst);
+}
+
+/// A restart starts a call over whose words a turn here was given to say, and by then its sense is
+/// on the other machine.
+#[test]
+fn a_message_handed_to_a_running_turn_here_goes_through_no_other_copy() {
+    let (w, first, second, teams) = teams_on_the_first();
+    let up = [&first, &second];
+    let hangs = w.hang_next();
+    assert!(teams.sense.send_inbound(&w.in_teams()).unwrap().accepted);
+    let until = std::time::Instant::now() + Duration::from_secs(30);
+    while first.asked("question one") == 0 {
+        assert!(std::time::Instant::now() < until, "the turn never began");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let input = json!({"sense": "teams", "conversation_id": "a:chat", "text": "ready"});
+    let call = || {
+        *w.tool.lock().unwrap() = Some(("send_message", input.clone()));
+        let mut req = TurnRequest::new("cli", "tell him");
+        req.trust = Trust::Family;
+        req.inbound_key = Some("tell".into());
+        first
+            .daemon
+            .run_turn_arc(&req, first.model.clone())
+            .unwrap();
+        let session = first.daemon.canonical_session("cli");
+        let said = first.store.session_history_blob(&session).unwrap().unwrap();
+        assert!(said.contains("handed"), "{said}");
+        // As when the turn died before it saved this.
+        first.store.delete_session_history_blob(&session).unwrap();
+        let sessions = w.root("mini").join("state/sessions");
+        let _ = std::fs::remove_file(sessions.join(format!("{session}.history.json")));
+        rusqlite::Connection::open(ouro_arc::bundle_db_path(&w.root("mini")))
+            .unwrap()
+            .execute(
+                "UPDATE turn_attempts SET status = 'pending', attempts = 0
+                 WHERE inbound_key = 'tell'",
+                [],
+            )
+            .unwrap();
+    };
+    call();
+    teams.sense.shutdown();
+    until_teams_is_gone(&first);
+    let there = w.teams_on(&second);
+    w.pass(MINUTE, &up);
+    assert_eq!(first.copies.senses_elsewhere()["teams"], ["studio"]);
+    call();
+    second.copies.make_calls();
+    assert_eq!(sent_by(&there), 0);
+    hangs.store(false, SeqCst);
+}
+
+/// What the remote has of calls left for other machines.
+fn calls_left(w: &World) -> String {
+    let left = Command::new("git")
+        .args(["for-each-ref", "--format=%(objectname) %(refname)"])
+        .arg("refs/ouro/calls")
+        .current_dir(w.dir.path().join("remote.git"))
+        .output()
+        .unwrap();
+    String::from_utf8(left.stdout).unwrap().trim().to_string()
+}
+
+fn until_left(w: &World) -> String {
+    let until = std::time::Instant::now() + Duration::from_secs(60);
+    loop {
+        let left = calls_left(w);
+        if !left.is_empty() {
+            return left;
+        }
+        assert!(std::time::Instant::now() < until, "the call was never left");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+#[test]
+fn a_message_that_waits_for_another_copy_is_taken_back_when_its_sender_is_paused() {
+    let (w, first, second, teams) = teams_on_the_first();
+    let send = sending(&second, "ready", "call-1");
+    until_left(&w);
+    let store = &second.store;
+    store.set_flag("paused", true, w.clock.now_ms()).unwrap();
+    let said = until_sent(&w, &[&second], send).unwrap_err();
+    assert!(!said.never_sent, "{said:?}");
+    assert_eq!(calls_left(&w), "");
+    first.copies.make_calls();
+    assert_eq!(sent_by(&teams), 0);
+}
+
+/// A machine dies with a call left for one that made it, and a third takes its turn over once
+/// the sense has moved on.
+#[test]
+fn a_call_that_a_machine_left_before_it_died_is_not_made_by_a_third_one() {
+    let (w, first, second, teams) = teams_on_the_first();
+    let hook = refusing(&w, "answers");
+    let send = sending(&second, "ready", "call-1");
+    let left = until_left(&w);
+    let until = std::time::Instant::now() + Duration::from_secs(60);
+    while sent_by(&teams) == 0 {
+        assert!(std::time::Instant::now() < until, "it never went out");
+        first.copies.make_calls();
+    }
+    until_sent(&w, &[&second], send).unwrap_err();
+    drop(second);
+    std::fs::remove_file(&hook).unwrap();
+    // It never got to take its call back.
+    let (commit, at) = left.split_once(' ').unwrap();
+    let put_back = Command::new("git")
+        .args(["update-ref", at, commit])
+        .current_dir(w.dir.path().join("remote.git"))
+        .status();
+    assert!(put_back.unwrap().success());
+    teams.sense.shutdown();
+    until_teams_is_gone(&first);
+    for machine in ["air", "pro"] {
+        w.bundle(machine);
+    }
+    let (third, fourth) = (w.start("air"), w.start("pro"));
+    let there = w.teams_on(&fourth);
+    let up = [&first, &third, &fourth];
+    w.pass(MINUTE, &up);
+    assert_eq!(third.copies.senses_elsewhere()["teams"], ["pro"]);
+    let said = until_sent(&w, &up, sending(&third, "ready", "call-1")).unwrap_err();
+    assert!(!said.never_sent, "{said:?}");
+    assert_eq!(sent_by(&there), 0);
 }
 
 /// The text goes out, and word of it can't get back before that machine goes quiet.

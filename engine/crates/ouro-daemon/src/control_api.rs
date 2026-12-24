@@ -1246,7 +1246,7 @@ fn dispatch_http(state: &Arc<ServerState>, req: &HttpReq, client: &TcpStream) ->
                         receipt["idempotency_key"] = json!(idempotency_key);
                         HttpResp::json(200, "OK", &receipt)
                     }
-                    Err(e) if e.never_sent && e.why.contains("paused") => {
+                    Err(e) if e.why.contains("paused") => {
                         HttpResp::err(409, "Conflict", "sense_paused", &e.why)
                     }
                     Err(e) if e.never_sent => {
