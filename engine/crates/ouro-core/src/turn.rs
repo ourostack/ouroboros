@@ -714,7 +714,7 @@ pub fn turn_end(
 }
 
 /// `content` with context from tool hooks after it, marked as the hooks'.
-fn with_hook_context(content: String, context: &[String]) -> String {
+pub fn with_hook_context(content: String, context: &[String]) -> String {
     if context.is_empty() {
         return content;
     }

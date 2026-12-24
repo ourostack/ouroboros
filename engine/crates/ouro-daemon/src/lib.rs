@@ -2044,6 +2044,27 @@ impl Daemon {
         (entries, diagnostics)
     }
 
+    /// A client for `entries` that isn't the running daemon's: it starts servers of its own, asks
+    /// the agent's own model when one of them samples, and leaves the daemon's notes about its
+    /// servers alone.
+    pub fn own_mcp_client(
+        &self,
+        entries: Vec<McpServerEntry>,
+        diagnostics: Vec<String>,
+    ) -> McpClientTools {
+        let inner = self.make_deferred_executor(LaneName::Inner, &CredentialLookup::default());
+        let lanes = Arc::new(Mutex::new(Some(LaneExecutorRegistry::new(inner))));
+        McpClientTools::from_entries(
+            self.bundle().root(),
+            entries,
+            diagnostics,
+            Arc::clone(&self.credentials),
+            Arc::clone(&self.redactor),
+        )
+        .with_sampler(lane_sampler(self.bundle(), &lanes))
+        .without_stderr_files()
+    }
+
     /// Desk's servers, without any whose name one of the `configured` servers has.
     fn desk_servers(&self, configured: &[McpServerEntry]) -> Vec<McpServerEntry> {
         let Some(Ok(desk)) = self.desk() else {
@@ -4583,7 +4604,7 @@ impl Daemon {
     /// The hooks a turn runs: `<bundle>/hooks.json`, then each plugin's hooks file. A broken
     /// `hooks.json` stops the turn; a plugin hooks file that does not load is skipped with a
     /// `plugin_hooks_skipped` warning.
-    fn hooks(&self) -> Result<Hooks> {
+    pub fn hooks(&self) -> Result<Hooks> {
         let (hooks, skipped) = self.load_hooks()?;
         for (plugin, error) in skipped {
             self.sink.emit(

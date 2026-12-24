@@ -13,7 +13,7 @@
  *   ouro desk task new <track>/<slug> [--title <t>]     → task_create
  *   ouro desk task done <track>/<slug> --pr|--commit    → task_update {status: "done", evidence}
  *   ouro desk task archive <track>/<slug> [--cancelled] → task_archive
- *   ouro desk task show <track>/<slug>                  → desk_search {query: slug, filters: {kind: "task", track}}
+ *   ouro desk task show <track>/<slug>                  → desk_context {track, slug}
  *   ouro desk track show <slug>                         → desk_search {filters: {kind: "task", track}}
  *     (Desk 3 does not index track.md, so a track is seen through its tasks; task list shows each task's track.)
  *   ouro desk track new <slug> --title --scope          → track_create
@@ -213,8 +213,7 @@ function parseTaskSubverb(args: string[], target: DeskTarget): DeskCliCommand {
 
   if (sub === "show") {
     const { words } = splitFlags("task show", rest)
-    const { track, slug } = taskRef("show", words)
-    return desk(target, "desk_search", { query: slug, filters: { kind: "task", track } })
+    return desk(target, "desk_context", taskRef("show", words))
   }
 
   throw usageError()
@@ -307,18 +306,22 @@ export function parseDeskCommand(args: string[]): OuroCliCommand {
 
 // ── Executor ──
 
+/** The MCP server that keeps the desk a command names: `desk`, or `desk-<name>` for `--desk <name>`. */
+export function deskServer(command: DeskCliCommand): string {
+  return command.desk ? `desk-${command.desk}` : "desk"
+}
+
 /**
  * Route a parsed desk command through the daemon socket as `mcp.call(server,
- * tool, args)` and render the response. The server is `desk`, or
- * `desk-<name>` for `--desk <name>`: the daemon runs one Desk MCP server per
- * desk the agent has.
+ * tool, args)` and render the response. The daemon runs one Desk MCP server
+ * per desk the agent has. ouro-v2 does this for its own agents.
  */
 export async function executeDeskCommand(
   command: DeskCliCommand,
   deps: OuroCliDeps,
   daemonDown: () => never,
 ): Promise<string> {
-  const server = command.desk ? `desk-${command.desk}` : "desk"
+  const server = deskServer(command)
   emitNervesEvent({
     component: "daemon",
     event: "daemon.desk_cli_dispatch",

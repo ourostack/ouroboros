@@ -142,9 +142,9 @@ describe("ouro desk CLI parsing — task subverbs", () => {
     expect(() => parseOuroCommand(["desk", "task", "archive"])).toThrow(/usage/i)
   })
 
-  it("'desk task show <track>/<slug>' searches for the slug in its track", () => {
+  it("'desk task show <track>/<slug>' reads the task's card, track and log", () => {
     expect(parseOuroCommand(["desk", "task", "show", "harness/fix-bug"])).toEqual(
-      desk("desk_search", { query: "fix-bug", filters: { kind: "task", track: "harness" } }),
+      desk("desk_context", { track: "harness", slug: "fix-bug" }),
     )
   })
 

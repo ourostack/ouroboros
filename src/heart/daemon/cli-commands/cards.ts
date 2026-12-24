@@ -48,7 +48,7 @@ export function daemonDown(name: string): CliErrorCard {
   return {
     code: "daemon-down",
     means: `ouro ${name} asks the daemon, and the daemon isn't running on this machine.`,
-    fix: `Start it with ouro up, then run ouro ${name} again. For an agent on ouro-v2, ask it with ouro msg instead.`,
+    fix: `Start it with ouro up, then run ouro ${name} again.`,
   }
 }
 
@@ -64,6 +64,11 @@ export function runsOnV2(name: string, run?: string): CliErrorCard {
 /** ouro-v2 does this for the agent, and isn't installed. */
 export function v2Missing(name: string): CliErrorCard {
   return { code: "v2-missing", means: `ouro ${name} is done by the ouro-v2 program, which isn't on PATH or in ~/.local/bin.`, fix: "Install ouro-v2 from the address in the text, then run the command again." }
+}
+
+/** Reaching an agent's MCP servers: which agent wasn't clear, or it is on ouro-v2 and that isn't installed. */
+export function agentOrV2Errors(name: string): CliErrorCard[] {
+  return [...agentErrors(name), v2Missing(name)]
 }
 
 /** A flag ouro-v2 has no match for, given for an agent that runs there. */

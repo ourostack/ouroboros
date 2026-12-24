@@ -2,13 +2,13 @@
 // Ouro AX card (see cli-manifest.ts). Each desk verb calls one of the agent's Desk MCP tools through the daemon, and
 // --desk <name> sends it to another desk the agent's agent.json names. The Hosted Desk admin verbs reach the gateway.
 import type { CliCommandDeclaration, CliErrorCard } from "../cli-manifest"
-import { daemonDown, needsSubcommand, unknownFlag, usageError } from "./cards"
+import { agentOrV2Errors, daemonDown, needsSubcommand, unknownFlag, usageError } from "./cards"
 
 const FIND_TASK = "Find it with ouro desk task list, then pass it as <track>/<slug>."
 
-/** A desk verb's errors: the words it was given are wrong, a flag it doesn't take, or the daemon isn't up. */
+/** A desk verb's errors: the words it was given are wrong, a flag it doesn't take, or the agent can't be reached. */
 function deskErrors(name: string, needs: string, fix: string): CliErrorCard[] {
-  return [usageError(name, needs, fix), unknownFlag(name), daemonDown(name)]
+  return [usageError(name, needs, fix), unknownFlag(name), daemonDown(name), ...agentOrV2Errors(name)]
 }
 
 const TASK_COMMANDS: readonly CliCommandDeclaration[] = [

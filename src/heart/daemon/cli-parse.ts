@@ -2118,7 +2118,9 @@ function parseMcpCommand(args: string[]): OuroCliCommand {
   const [sub, ...rest] = cleaned
   if (!sub) throw new Error(`Usage\n${usage()}`)
 
-  if (sub === "list") return { kind: "mcp.list", ...(agent ? { agent } : {}) }
+  // Only ouro-v2 has a machine-readable answer; an agent on v1 gets the text.
+  const json = rest.some((word, at) => word === "--json" && rest[at - 1] !== "--args") ? { json: true } : {}
+  if (sub === "list") return { kind: "mcp.list", ...(agent ? { agent } : {}), ...json }
 
   if (sub === "call") {
     const server = rest[0]
@@ -2128,7 +2130,7 @@ function parseMcpCommand(args: string[]): OuroCliCommand {
     const argsIdx = rest.indexOf("--args")
     const mcpArgs = argsIdx !== -1 && rest[argsIdx + 1] ? rest[argsIdx + 1] : undefined
 
-    return { kind: "mcp.call", server, tool, ...(mcpArgs ? { args: mcpArgs } : {}), ...(agent ? { agent } : {}) }
+    return { kind: "mcp.call", server, tool, ...(mcpArgs ? { args: mcpArgs } : {}), ...(agent ? { agent } : {}), ...json }
   }
 
   if (sub === "canary") {

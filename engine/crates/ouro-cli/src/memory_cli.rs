@@ -46,7 +46,7 @@ const QUOTE_CHARS: usize = 80;
 /// Session ids a `session_not_found` refusal lists as valid.
 const VALID_SESSIONS: usize = 10;
 /// The session the CLI's recall runs under, as each of the agent's tool calls runs under one.
-const CLI_SESSION: &str = "ouro-v2-cli";
+pub(crate) const CLI_SESSION: &str = "ouro-v2-cli";
 
 /// `--limit`, which the parser has already held to its range, or `default`.
 fn limit(p: &Parsed, default: usize) -> usize {
@@ -115,11 +115,11 @@ fn cut(text: &str, max: usize) -> (String, bool) {
 }
 
 /// `1 episode`, `2 episodes`.
-fn count(n: usize, one: &str, many: &str) -> String {
+pub(crate) fn count(n: usize, one: &str, many: &str) -> String {
     format!("{n} {}", if n == 1 { one } else { many })
 }
 
-fn agent_ref(agent: &str) -> AxRef {
+pub(crate) fn agent_ref(agent: &str) -> AxRef {
     AxRef {
         kind: "agent".into(),
         id: agent.to_string(),
@@ -136,7 +136,7 @@ fn conversation_ref(session: &str) -> AxRef {
 }
 
 /// The reply, every string in it redacted: the one way out of these commands.
-fn finish(mut out: OutcomeBuilder, text: &str, redactor: &SecretRedactor) -> ExecResult {
+pub(crate) fn finish(mut out: OutcomeBuilder, text: &str, redactor: &SecretRedactor) -> ExecResult {
     out.summary = redactor.redact(&out.summary);
     out.postcondition.how = redactor.redact(&out.postcondition.how);
     if let Some(target) = out.target.as_mut() {
