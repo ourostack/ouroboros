@@ -989,14 +989,18 @@ fn anthropic_tool_block_closed_but_message_unfinished_is_held_back() {
 }
 
 #[test]
-fn anthropic_max_tokens_leaves_the_cut_call_no_input_and_refusal_drops_all() {
-    let cut = |name: &str| (name.to_string(), Value::Null);
-    // Cut mid-JSON: it has no input, and the truncation is still reported.
+fn anthropic_max_tokens_gives_the_cut_call_as_text_and_refusal_drops_all() {
+    let cut = |name: &str, got: &str| (name.to_string(), json!(got));
+    // Cut mid-JSON: its input is what had arrived, and the truncation is still reported.
     for parts in [&[r#"{"path": "a"#][..], &[r#"{"path": "a"}"#][..]] {
         let t = Arc::new(FakeTransport::new());
         t.push(FakeResponse::sse(&sse(&tool_stream(parts, "max_tokens"))));
         let got = events(&anthropic(&t), &req("claude-opus-4-7"));
-        assert_eq!(tool_calls(&got), [cut("shell")], "{parts:?}: {got:?}");
+        assert_eq!(
+            tool_calls(&got),
+            [cut("shell", parts[0])],
+            "{parts:?}: {got:?}"
+        );
         assert_eq!(got.last(), Some(&ModelEvent::Stop(StopReason::MaxTokens)));
     }
     // Two calls, the second cut: the first, whole, still runs.
@@ -1013,7 +1017,10 @@ fn anthropic_max_tokens_leaves_the_cut_call_no_input_and_refusal_drops_all() {
         let got = events(&anthropic(&t), &req("claude-opus-4-7"));
         assert_eq!(
             tool_calls(&got),
-            [("read".to_string(), json!({"path":"a.txt"})), cut("read")]
+            [
+                ("read".to_string(), json!({"path":"a.txt"})),
+                cut("read", r#"{"path":"b."#)
+            ]
         );
         assert_eq!(got.last(), Some(&ModelEvent::Stop(StopReason::MaxTokens)));
     }
@@ -1124,7 +1131,7 @@ fn responses_release_only_whole_calls() {
     // Completed but not JSON: the provider's error.
     let (_, error) = run(&[r_call("c1", "{nope", Some("completed")), r_completed()]);
     assert!(matches!(error, Some(ModelError::Invalid(m)) if m.contains("tool `shell`")));
-    // Cut by max_output_tokens: only calls marked completed with whole arguments keep their input.
+    // Cut by max_output_tokens: only calls marked completed with whole arguments run.
     let begun = |id: &str| {
         let mut ev = r_call(id, "", Some("in_progress"));
         ev["type"] = json!("response.output_item.added");
@@ -1137,11 +1144,14 @@ fn responses_release_only_whole_calls() {
         r_call("c3", r#"{"cmd":"ls"}"#, None),
         r_call("c4", r#"{"cmd":"l"#, Some("incomplete")),
         begun("c5"),
+        json!({"type":"response.function_call_arguments.delta","delta":"{\"cm"}),
+        json!({"type":"response.function_call_arguments.delta","delta":"d"}),
         r_incomplete("max_output_tokens"),
     ]);
     assert!(error.is_none());
     let mut expected = vec![("shell".to_string(), json!({"cmd":"ls"}))];
-    expected.extend(vec![("shell".to_string(), Value::Null); 4]);
+    let cut = ["{nope", r#"{"cmd":"ls"}"#, r#"{"cmd":"l"#, r#"{"cmd"#];
+    expected.extend(cut.map(|got| ("shell".to_string(), json!(got))));
     assert_eq!(tool_calls(&got), expected);
     assert_eq!(got.last(), Some(&ModelEvent::Stop(StopReason::MaxTokens)));
     // Stopped by a content filter: nothing runs.

@@ -303,7 +303,7 @@ impl ResponsesDecoder {
     /// followed them. A call the response itself marks `incomplete` never runs. In a completed
     /// response every other call runs, and arguments that are not JSON fail it; in an
     /// incomplete one (`max_output_tokens`) only calls marked `completed` whose arguments parse
-    /// run and the others have a null input, and an incomplete response stopped for any other
+    /// run and the others are given as cut, and an incomplete response stopped for any other
     /// reason runs none.
     fn release_calls(
         &mut self,
@@ -320,11 +320,11 @@ impl ResponsesDecoder {
             };
             let status = call.status.as_deref();
             let input = match incomplete {
-                None if status != Some("incomplete") => call_input(&call.name, &call.args, false)?,
+                None if status != Some("incomplete") => call_input(&call.name, call.args, false)?,
                 Some(StopReason::MaxTokens) if status == Some("completed") => {
-                    call_input(&call.name, &call.args, true)?
+                    call_input(&call.name, call.args, true)?
                 }
-                Some(StopReason::MaxTokens) => Value::Null,
+                Some(StopReason::MaxTokens) => Value::String(call.args),
                 _ => continue,
             };
             out.push(ModelEvent::Block(ContentBlock::ToolUse {
@@ -382,6 +382,13 @@ impl Decoder for ResponsesDecoder {
                     out.push(ModelEvent::ThinkingDelta(d.to_string()));
                 }
             }
+            "response.function_call_arguments.delta" => {
+                if let (Some(Held::Call(call)), Some(d)) =
+                    (self.held.last_mut(), v["delta"].as_str())
+                {
+                    call.args.push_str(d);
+                }
+            }
             // Held from its start: a call the limit cuts may never be `done`.
             "response.output_item.added" | "response.output_item.done" => {
                 let item = &v["item"];
@@ -402,7 +409,11 @@ impl Decoder for ResponsesDecoder {
                             .map(str::to_string),
                     };
                     let begun = self.held.iter_mut().rev().find_map(|held| match held {
-                        Held::Call(c) if c.id == call.id && c.args.is_empty() => Some(c),
+                        Held::Call(c)
+                            if c.id == call.id && c.status.as_deref() == Some("incomplete") =>
+                        {
+                            Some(c)
+                        }
                         _ => None,
                     });
                     match begun {

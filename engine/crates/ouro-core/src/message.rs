@@ -42,8 +42,8 @@ pub enum ContentBlock {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         cache_control: Option<CacheControl>,
     },
-    /// `input` is null for a call the output token limit cut: it never runs, and its result
-    /// says why.
+    /// `input` is an object, or the text that had arrived of a call the output token limit cut:
+    /// that call never runs, and [`cut_off_call`] is its result.
     ToolUse {
         id: String,
         name: String,
@@ -157,8 +157,15 @@ pub fn is_blank(text: &str) -> bool {
     text.trim().is_empty()
 }
 
-/// The result of a call the output token limit cut (its input is null).
-pub const CUT_OFF_CALL: &str = "not run: your step reached its output token limit before this call's arguments were complete, so nothing was run or changed. Send it again in smaller parts, one part per step: write the first part of a long file now, say, and add the rest with later calls. Thinking, text and every call in a step share the one limit.";
+/// What the agent is told about a call the output token limit cut, or `None` for a whole call.
+pub fn cut_off_call(input: &Value) -> Option<String> {
+    let got = input.as_str()?;
+    let sent = got.chars().count();
+    let end: String = got.chars().skip(sent.saturating_sub(60)).collect();
+    Some(format!(
+        "not run: your step reached its output token limit before this call's arguments were complete, so nothing was run or changed. They were cut at {sent} characters, ending `{end}`. Send it again in parts of half that size or less, one part per step: for a long file, write only its start now, then add each next part with write_file and `append` true. Thinking, text and every call in a step share the one limit."
+    ))
+}
 
 /// What a provider is sent as the result of a stored tool call that never got one (a call
 /// left waiting on an approval when the person moved on, say): providers refuse a call
@@ -309,7 +316,7 @@ fn sendable_block(block: &ContentBlock, max_px: u32) -> Option<ContentBlock> {
                 id,
                 name,
                 match input {
-                    Value::Null => serde_json::json!({}),
+                    Value::Null | Value::String(_) => serde_json::json!({}),
                     other => serde_json::json!({ "value": other }),
                 },
             ))
@@ -388,7 +395,7 @@ pub fn sendable_with_sources(messages: &[Message]) -> Vec<(Option<usize>, Messag
     let mut seen = HashSet::new();
     // The latest assistant message's calls still waiting for results: (stored id, sent id, what
     // to answer without one).
-    type Waiting = Vec<(String, String, &'static str)>;
+    type Waiting = Vec<(String, String, String)>;
     let mut waiting = Waiting::new();
     let unanswered = |waiting: &mut Waiting| -> (Option<usize>, Message) {
         let results = waiting
@@ -424,14 +431,9 @@ pub fn sendable_with_sources(messages: &[Message]) -> Vec<(Option<usize>, Messag
                 }
                 for block in &mut content {
                     if let ContentBlock::ToolUse { id, .. } = block {
-                        let cut = |(stored, _, input): &(&str, &str, &Value)| {
-                            stored == id && input.is_null()
-                        };
-                        let why = if m.tool_uses().iter().any(cut) {
-                            CUT_OFF_CALL
-                        } else {
-                            UNANSWERED_TOOL_CALL
-                        };
+                        let call = m.tool_uses().into_iter().find(|call| call.0 == id);
+                        let why = call.and_then(|(_, _, input)| cut_off_call(input));
+                        let why = why.unwrap_or_else(|| UNANSWERED_TOOL_CALL.into());
                         let sent = sendable_id(id, &mut seen);
                         waiting.push((std::mem::replace(id, sent.clone()), sent, why));
                     }

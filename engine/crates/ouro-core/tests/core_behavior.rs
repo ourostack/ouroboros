@@ -12212,10 +12212,18 @@ fn a_stored_call_without_its_result_is_answered_before_the_next_message() {
         )]
     );
     let mut cut = ending.to_vec();
-    cut[1] = Message::assistant(vec![ContentBlock::tool_use("c", "send_money", Value::Null)]);
+    cut[1] = Message::assistant(vec![ContentBlock::tool_use(
+        "c",
+        "send_money",
+        json!("{\"am"),
+    )]);
     assert_eq!(
         sendable_messages(&cut)[2].content,
-        vec![ContentBlock::tool_result("c", CUT_OFF_CALL, true)]
+        vec![ContentBlock::tool_result(
+            "c",
+            cut_off_call(&json!("{\"am")).unwrap(),
+            true
+        )]
     );
     let back_to_back = vec![ending[1].clone(), Message::assistant_text("done")];
     let sent = sendable_messages(&back_to_back);
@@ -12278,7 +12286,7 @@ fn tool_call_input_is_always_an_object() {
         other => panic!("{other:?}"),
     };
     assert_eq!(sent(Value::Null), json!({}));
-    assert_eq!(sent(json!("{\"a\":1}")), json!({"value": "{\"a\":1}"}));
+    assert_eq!(sent(json!("{\"a\":")), json!({}), "a call that was cut");
     assert_eq!(sent(json!([1])), json!({"value": [1]}));
     assert_eq!(sent(json!({"a": 1})), json!({"a": 1}));
 }
