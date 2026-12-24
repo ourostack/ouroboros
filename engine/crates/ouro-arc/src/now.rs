@@ -136,6 +136,12 @@ FROM turn_attempts t JOIN inbound_journal i ON i.idempotency_key = t.inbound_key
 WHERE t.status = 'running' AND t.last_started_ms >= ?1
 ORDER BY t.last_started_ms DESC";
 
+const NAMED_SESSIONS_SQL: &str = "\
+SELECT json_extract(i.payload, '$.session') AS session, max(t.last_started_ms)
+FROM turn_attempts t JOIN inbound_journal i ON i.idempotency_key = t.inbound_key
+WHERE t.last_started_ms >= ?1 AND i.transport = 'cli' AND session NOT LIKE '%:%'
+GROUP BY session ORDER BY session";
+
 const CHAT_SQL: &str = "\
 SELECT json_extract(payload, '$.params.transport_meta.chat_name'),
        CASE WHEN json_extract(payload, '$.params.transport_meta.is_group') THEN NULL
@@ -324,6 +330,19 @@ impl ArcStore {
                     started_ms: u64::try_from(at).unwrap_or(0),
                 })
                 .collect())
+        })
+    }
+
+    /// The sessions someone started by a name of their own (`film-look`, not a chat, a habit or a
+    /// task) that took a turn since `since_ms`, and when each last started one.
+    pub fn named_sessions(&self, since_ms: u64) -> Result<Vec<(String, u64)>> {
+        let since = to_i64(since_ms, "since_ms")?;
+        self.read_transaction(|tx| {
+            let mut stmt = tx.conn().prepare(NAMED_SESSIONS_SQL)?;
+            let rows = stmt.query_map(params![since], |r| {
+                Ok((r.get(0)?, u64::try_from(r.get::<_, i64>(1)?).unwrap_or(0)))
+            })?;
+            Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
         })
     }
 
