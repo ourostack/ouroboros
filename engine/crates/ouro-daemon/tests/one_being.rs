@@ -1559,6 +1559,51 @@ fn guidance_for_an_idle_session_is_there_when_its_next_turn_starts() {
     }
 }
 
+#[test]
+fn notes_left_during_a_call_a_restart_cut_off_reach_the_turn_once_when_it_goes_on() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = bundle(dir.path());
+    let mut asked = Message::user_text("write the reply");
+    asked.id = Some("turn:k".into());
+    let cut_off = [
+        asked,
+        Message::assistant(vec![ContentBlock::tool_use("c", "shell", json!({}))]),
+    ];
+    let d = Daemon::open(&root).unwrap();
+    d.arc_store()
+        .unwrap()
+        .put_session_history_blob_cas_if_no_active_approval(
+            "a2a:peer",
+            &serde_json::to_string(&cut_off).unwrap(),
+            0,
+        )
+        .unwrap();
+    for guidance in ["say it is paid", "and thank them"] {
+        let note = json!({"session": "a2a:peer", "guidance": guidance});
+        call(&d, "cli", "steer_session", note);
+    }
+    let mut req = TurnRequest::new("a2a:peer", "write the reply");
+    req.inbound_key = Some("k".into());
+    let read_once = |sent: &[ModelRequest]| {
+        let sent = serde_json::to_string(&sent[0].messages).unwrap();
+        let at = |note| Vec::from_iter(sent.match_indices(note).map(|(at, _)| at));
+        let (first, second) = (at("say it is paid"), at("and thank them"));
+        assert_eq!((first.len(), second.len()), (1, 1), "{sent}");
+        assert!(first < second, "oldest first: {sent}");
+    };
+    // Cut off again before the model answers: the next attempt still reads each once.
+    let down = Down(Mutex::new(Vec::new()));
+    d.run_turn_unjournaled(&req, &down, CancelToken::new())
+        .unwrap_err();
+    read_once(&down.0.lock().unwrap());
+    let model = Recording(Mutex::new(Vec::new()));
+    d.run_turn_unjournaled(&req, &model, CancelToken::new())
+        .unwrap();
+    read_once(&model.0.lock().unwrap());
+    let seen = call(&d, "cli", "peek_session", json!({"session": "a2a:peer"})).to_string();
+    assert_eq!(seen.matches("steer_delivered").count(), 2, "{seen}");
+}
+
 /// Sends from another session while its own turn is on its first step.
 struct Crossing<'a> {
     d: &'a Daemon,

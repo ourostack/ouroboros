@@ -1,0 +1,1 @@
+A note left with `steer_session` while a turn is in the middle of a call now reaches that turn even if the daemon restarts before the call ends. Before, the resumed turn went on without it and got it only after replying.

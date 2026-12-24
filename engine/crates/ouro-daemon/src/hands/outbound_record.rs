@@ -532,19 +532,21 @@ fn load_pending(
     Ok(pending)
 }
 
-/// Guidance waiting for `session` that `history` doesn't hold, for a turn that goes on from an
-/// approval: the history takes no record until that approval is settled.
+/// Gives a turn's first step the guidance waiting for `session` that its history doesn't hold, and
+/// later steps nothing. For a turn that goes on from an open call: the history takes no record
+/// while that call has no result. It is news, because steering would skip a call just approved.
 pub(crate) fn waiting_guidance(
     bundle_root: &Path,
     session: &str,
-    history: &[Message],
-) -> Vec<String> {
-    load_pending(bundle_root, session)
-        .unwrap_or_default()
-        .into_iter()
-        .filter_map(|(_, record)| record.guidance)
-        .filter(|guidance| !holds_guidance(history, guidance))
-        .collect()
+) -> impl FnMut(&[Message]) -> Vec<String> {
+    let mut waiting = Some(bundle_root);
+    move |history| {
+        let root = waiting.take();
+        let pending = root.and_then(|root| load_pending(root, session).ok());
+        let guidance = pending.into_iter().flatten().map(|(_, r)| r.guidance);
+        let guidance = guidance.flatten().filter(|g| !holds_guidance(history, g));
+        guidance.collect()
+    }
 }
 
 /// Appends every record waiting for `session` to its authoritative SQLite history, oldest first,
@@ -662,7 +664,7 @@ mod tests {
             write_pending(dir.path(), &pending).unwrap();
         }
         let history = [Message::user_text("taken")];
-        let waiting = waiting_guidance(dir.path(), "s", &history);
+        let waiting = waiting_guidance(dir.path(), "s")(&history);
         assert_eq!(waiting, ["still waiting"]);
     }
 
