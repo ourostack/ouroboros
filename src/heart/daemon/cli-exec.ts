@@ -2214,6 +2214,7 @@ function toDaemonCommand(command: Exclude<OuroCliCommand, import("../shepherd/op
     }
   }
   if (command.kind === "habit.poke") return createSchedulerFireCommand(command) ?? command
+  if (command.kind === "daemon.stop") return { kind: "daemon.stop" }
   return command
 }
 
