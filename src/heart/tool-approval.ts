@@ -68,6 +68,20 @@ export interface CommittedApprovalProposal {
   decisionToken: string
 }
 
+/** Use the tool's question only when every blank can be filled with one short line from this call. */
+export function formatApprovalPrompt(toolName: string, args: Record<string, unknown>, declaredConfirm?: string): string {
+  let unfilled = declaredConfirm === undefined
+  const question = declaredConfirm?.replace(/<([^<>]+)>/gu, (blank, name: string) => {
+    const value = args[name]
+    // 128: the bound the container question had here from the start, kept when the rule became every tool's (2026-12-23).
+    // Unsure it's the best number; a value over it is still shown, among the exact arguments.
+    if (typeof value === "string" && value.length > 0 && value.length <= 128 && !value.includes("\n")) return value
+    unfilled = true
+    return blank
+  })
+  return question === undefined || unfilled ? `Approve ${toolName} with exact arguments ${JSON.stringify(args)}?` : question
+}
+
 export class ApprovalExecutionIndeterminateError extends Error {
   constructor(message: string) {
     super(message)

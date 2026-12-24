@@ -7,6 +7,7 @@ import { openApprovalStore, type ApprovalStore } from "./approval-store"
 import {
   commitApprovalProposal,
   executeApprovalDecision,
+  formatApprovalPrompt,
   type ApprovalSuspensionCheckpointStore,
   type ApprovalTokenStore,
 } from "./tool-approval"
@@ -20,12 +21,12 @@ import {
 } from "./core"
 import { getAgentRoot, setAgentName } from "./identity"
 import type {
+  FrontendApprovalPublisher,
   FrontendAuthorityRuntime,
   FrontendPermissionRequest,
   FrontendSessionRef,
   FrontendTurnRequest,
 } from "./frontend-session-service"
-import type { FrontendJournalEventType } from "./frontend-journal"
 import type { FrontendTurnEventSink, RunSenseTurnResult } from "../senses/shared-turn"
 import { withTurnExecutionLease } from "./turn-execution-lease"
 import { loadSession, postTurnPersist, postTurnTrim } from "../mind/context"
@@ -50,7 +51,7 @@ interface PendingApproval {
   request: FrontendTurnRequest
   approvalRequest: ApprovalProposalRequest
   expiresAt: number
-  publish(type: string, data: Record<string, unknown>, journalType?: FrontendJournalEventType): void
+  publish: FrontendApprovalPublisher
   decision: Promise<PermissionOptionId>
   resolve(optionId: PermissionOptionId): void
   settled: boolean
@@ -63,7 +64,7 @@ export interface SettleFrontendApprovalInput {
   optionId: PermissionOptionId
   signal: AbortSignal
   frontendEventSink: FrontendTurnEventSink
-  publish(type: string, data: Record<string, unknown>, journalType?: FrontendJournalEventType): void
+  publish: FrontendApprovalPublisher
   agentRoot: string
   approvalStore: ApprovalStore
   checkpointStore: ApprovalSuspensionCheckpointStore
@@ -432,6 +433,9 @@ export function createFrontendApprovalRuntime(options: {
         propose: async (request) => {
           if (closed) throw new Error("frontend approval runtime is closed")
           if (request.toolCall.type !== "function") throw new Error("frontend approval requires a function tool call")
+          const toolName = request.toolCall.function.name
+          const definition = resolveToolDefinition(toolName, request.liveToolContext?.toolSelection)
+          const title = formatApprovalPrompt(toolName, request.arguments, definition?.ax?.confirm)
           const state = stateFor(input.request.agent)
           const committed = commitApprovalProposal({
             approvalStore: state.approvalStore,
@@ -439,7 +443,7 @@ export function createFrontendApprovalRuntime(options: {
             tokenStore: state.tokenStore,
             proposal: {
               toolCallId: request.toolCall.id,
-              toolName: request.toolCall.function.name,
+              toolName,
               arguments: request.arguments,
               schemaDigest: request.schemaDigest,
               toolDigest: request.toolDigest,
@@ -468,7 +472,7 @@ export function createFrontendApprovalRuntime(options: {
           const item: PendingApproval = {
             requestId: committed.record.approvalId,
             toolCallId: request.toolCall.id,
-            title: `Approve ${request.toolCall.function.name}`,
+            title,
             request: input.request,
             approvalRequest: request,
             expiresAt: Date.parse(committed.record.expiresAt),
@@ -478,12 +482,9 @@ export function createFrontendApprovalRuntime(options: {
             settled: false,
           }
           pending.set(committed.record.approvalId, item)
-          input.publish("permission_requested", {
-            requestId: committed.record.approvalId,
-            toolCallId: request.toolCall.id,
-            title: `Approve ${request.toolCall.function.name}`,
-            options: PERMISSION_OPTIONS,
-          }, "permission_requested")
+          // Exact arguments can exceed the journal's event limit. Reload gets the full question from pendingPermissions.
+          const permission = { requestId: item.requestId, toolCallId: item.toolCallId, options: PERMISSION_OPTIONS }
+          input.publish("permission_requested", { ...permission, title }, "permission_requested", { ...permission, title: `Approve ${toolName}` })
           return {
             approvalId: committed.record.approvalId,
             checkpointDigest: committed.record.checkpointDigest,

@@ -1,0 +1,1 @@
+Permission requests in the app now show what the agent wants to do, even when you return to a pending request. If the tool can't supply a complete question, you see the tool name and its exact arguments.

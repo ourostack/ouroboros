@@ -22,7 +22,7 @@ import { loadSession, postTurnPersist } from "../../mind/context"
 import { withTurnExecutionLease } from "../../heart/turn-execution-lease"
 import { digestJson, validateAdvertisedToolArguments } from "../../repertoire/tool-arguments"
 import { createMinimaxProviderRuntime } from "../../heart/providers/minimax"
-import { ownerRestartTools, useSampleProduct } from "../test-helpers/sample-product"
+import { ownerRestartTool, ownerRestartTools, useSampleProduct } from "../test-helpers/sample-product"
 
 /** A change with no arguments, which the owner approves: the simplest call to carry through the real store and dispatcher. */
 const resumeDownloads = {
@@ -50,23 +50,16 @@ function turn(): FrontendTurnRequest {
   }
 }
 
-function proposal(): ApprovalProposalRequest {
+function proposal(name = "house_restart", args: JsonObject = { container: "calibre-web" }): ApprovalProposalRequest {
+  const toolCall = { id: "call-1", type: "function" as const, function: { name, arguments: JSON.stringify(args) } }
   return {
-    toolCall: {
-      id: "call-1",
-      type: "function",
-      function: { name: "house_restart", arguments: '{"container":"calibre-web"}' },
-    },
-    arguments: { container: "calibre-web" },
+    toolCall,
+    arguments: args,
     preCallMessages: [{ role: "user", content: "restart it" }],
     frozenAssistantMessage: {
       role: "assistant",
       content: null,
-      tool_calls: [{
-        id: "call-1",
-        type: "function",
-        function: { name: "house_restart", arguments: '{"container":"calibre-web"}' },
-      }],
+      tool_calls: [toolCall],
     },
     schemaDigest: "a".repeat(64),
     toolDigest: "b".repeat(64),
@@ -116,7 +109,10 @@ describe("frontend approval runtime", () => {
       baseSessionRevision: "d".repeat(64),
     })
 
-    const suspension = await coordinator.propose(proposal())
+    const suspension = await coordinator.propose({
+      ...proposal("house_restart", { container: "photo-backup" }),
+      liveToolContext: { signin: async () => undefined, toolSelection: { ordinary: [ownerRestartTool], engine: [] } },
+    })
 
     expect(runtime.pendingPermissions({
       agent: request.agent,
@@ -126,7 +122,7 @@ describe("frontend approval runtime", () => {
       requestId: suspension.approvalId,
       turnId: request.turnId,
       toolCallId: "call-1",
-      title: "Approve house_restart",
+      title: "Restart photo-backup?",
       options: [
         { optionId: "allow-once", name: "Allow once", kind: "allow_once" },
         { optionId: "reject-once", name: "Reject", kind: "reject_once" },
@@ -143,7 +139,7 @@ describe("frontend approval runtime", () => {
       data: {
         requestId: suspension.approvalId,
         toolCallId: "call-1",
-        title: "Approve house_restart",
+        title: "Restart photo-backup?",
         options: [
           { optionId: "allow-once", name: "Allow once", kind: "allow_once" },
           { optionId: "reject-once", name: "Reject", kind: "reject_once" },
@@ -174,6 +170,76 @@ describe("frontend approval runtime", () => {
       data: { requestId: suspension.approvalId, optionId: "allow-once" },
     })
     runtime.close()
+  })
+
+  it.each([
+    ["house_restart", { container: "photo-backup" }, undefined, 'Approve house_restart with exact arguments {"container":"photo-backup"}?'],
+    ["shell", { command: "docker restart photo-backup\n", background: false }, "Run <command>?", 'Approve shell with exact arguments {"command":"docker restart photo-backup\\n","background":false}?'],
+  ] as const)("shows the exact %s arguments now and on reload when the selected tool has no usable question", async (name, args, confirm, title) => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "frontend-approval-"))
+    roots.push(root)
+    const { createFrontendApprovalRuntime } = await import("../../heart/frontend-approval-runtime")
+    const runtime = createFrontendApprovalRuntime({ agentRoot: () => root, settleApproval: async () => settled() })
+    const request = turn()
+    const definition = resolveToolDefinition(name)!
+    const selected = { ...definition, ax: { ...definition.ax, confirm } }
+    const published: unknown[] = []
+    try {
+      const suspension = await runtime.approvalCoordinatorFactory({
+        request,
+        publish: (type, data) => { if (type === "permission_requested") published.push(data.title) },
+      })({ sessionPath: path.join(root, "session.json"), baseSessionRevision: "d".repeat(64) }).propose({
+        ...proposal(name, args),
+        liveToolContext: { signin: async () => undefined, toolSelection: { ordinary: [selected], engine: [] } },
+      })
+      const pending = runtime.pendingPermissions(request).map((item) => item.title)
+      runtime.cancelTurn(request.turnId)
+      await runtime.resumeApproval({ request, suspension, signal: new AbortController().signal, frontendEventSink: { onEvent: vi.fn() } })
+      expect({ published, pending }).toEqual({ published: [title], pending: [title] })
+    } finally {
+      runtime.close()
+    }
+  })
+
+  it.each([
+    ["short", ""],
+    ["over the journal byte limit once escaped", '\u96ea"\n'.repeat(32 * 1024)],
+  ])("keeps the full question live and pending, but only the tool name in history (%s)", async (_label, suffix) => {
+    const { createFrontendApprovalRuntime } = await import("../../heart/frontend-approval-runtime")
+    const { FrontendSessionService } = await import("../../heart/frontend-session-service")
+    const { FrontendJournalStore } = await import("../../heart/frontend-journal")
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "frontend-approval-journal-"))
+    roots.push(root)
+    const request = turn()
+    const args = { command: `docker restart photo-backup${suffix}` }
+    const title = `Approve shell with exact arguments ${JSON.stringify(args)}?`
+    const service = new FrontendSessionService({
+      journal: new FrontendJournalStore({ agentRoot: () => root }),
+      authority: createFrontendApprovalRuntime({ agentRoot: () => root, settleApproval: async ({ optionId }) => settled(optionId) }),
+      runner: async ({ approvalCoordinatorFactory }) => {
+        const coordinator = approvalCoordinatorFactory!({ sessionPath: path.join(root, "session.json"), baseSessionRevision: "d".repeat(64) })
+        const suspension = await coordinator.propose(proposal("shell", args))
+        return { ...settled(), turnOutcome: "suspended", suspension: { ...suspension, toolCallId: "call-1" } }
+      },
+    })
+    const questions: unknown[] = []
+    service.subscribe(({ type, data }) => {
+      if (type !== "permission_requested") return
+      questions.push(data.title, service.loadSession(request).pendingPermissions[0]?.title)
+      service.resolvePermission(String(data.requestId), "reject-once")
+    })
+    try {
+      const result = await service.runTurn(request)
+      expect(result.response).toBe("reject-once")
+      expect(questions).toEqual([title, title])
+      const history = service.loadSession(request)
+      expect(history.pendingPermissions).toEqual([])
+      expect(history.events.find((event) => event.type === "permission_requested")?.data.title).toBe("Approve shell")
+      expect(history.events.find((event) => event.type === "permission_resolved")?.data.optionId).toBe("reject-once")
+      expect(JSON.stringify(history.events)).not.toContain("photo-backup")
+    } finally {
+      service.close()
+    }
   })
 
   it("settles cancellation, abort, and expiry without accepting a late answer", async () => {
