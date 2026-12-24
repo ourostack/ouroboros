@@ -195,6 +195,8 @@ export interface V2Answer {
   exitCode: number | null
   stdout: string
   stderr: string
+  /** The folder where one left running goes on writing its output. The system clears old temporary folders. */
+  outputDir?: string
 }
 
 // Origin: the agent session building #3238 chose 2 minutes on 2026-12-24, so that one stuck agent can't hide the others
@@ -225,11 +227,13 @@ export async function captureV2Command(args: string[], lookup: OuroV2Lookup & V2
   const err = path.join(dir, "err")
   const outFd = fs.openSync(out, "w", 0o600)
   const errFd = fs.openSync(err, "w", 0o600)
+  let leftRunning = false
   try {
     const exitCode = await new Promise<number | null>((resolve, reject) => {
       const child = spawn(binary, args, { stdio: ["ignore", outFd, errFd], detached: lookup.leaveRunning === true })
       const timer = setTimeout(() => {
-        if (lookup.leaveRunning) child.unref()
+        leftRunning = lookup.leaveRunning === true
+        if (leftRunning) child.unref()
         else child.kill("SIGKILL")
         resolve(null)
       }, lookup.withinMs ?? V2_ANSWERS_WITHIN_MS)
@@ -242,15 +246,13 @@ export async function captureV2Command(args: string[], lookup: OuroV2Lookup & V2
         resolve(code ?? 128 + os.constants.signals[signal!])
       })
     })
-    return { exitCode, stdout: fs.readFileSync(out, "utf-8"), stderr: fs.readFileSync(err, "utf-8") }
+    return { exitCode, stdout: fs.readFileSync(out, "utf-8"), stderr: fs.readFileSync(err, "utf-8"), ...(leftRunning ? { outputDir: dir } : {}) }
   } catch (error) {
     return { exitCode: 126, stdout: "", stderr: `${binary} can't start: ${String(error)}` }
   } finally {
     fs.closeSync(outFd)
     fs.closeSync(errFd)
-    fs.rmSync(out)
-    fs.rmSync(err)
-    fs.rmdirSync(dir)
+    if (!leftRunning) fs.rmSync(dir, { recursive: true })
   }
 }
 

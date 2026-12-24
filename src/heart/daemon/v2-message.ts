@@ -10,12 +10,6 @@ import { findV2Agent, hasBundle, noAgent, v1AgentsHere, v2AgentsHere, v2Runner }
 // second command and never an answer.
 const REPLY_WAIT_MS = 45_000
 
-interface TurnResult {
-  status?: string
-  text?: string
-  approval?: { tool?: string; checkpoint_id?: string; digest?: string } | null
-}
-
 /** Sends the message to the ouro-v2 agent it names and says what came back; null when its messages go through the v1 daemon. */
 export async function sendToV2Agent(command: Extract<OuroCliCommand, { kind: "message.send" }>, deps: OuroCliDeps): Promise<{ text: string; failed: boolean } | null> {
   const v2Agents = v2AgentsHere(deps)
@@ -37,7 +31,7 @@ export async function sendToV2Agent(command: Extract<OuroCliCommand, { kind: "me
   const session = command.sessionId ?? "cli"
   const message = command.taskRef ? `${command.content}\n\nTask: ${command.taskRef}` : command.content
   // `--message=` because ouro-v2 would read a message that starts with `--` as a flag of its own.
-  const args = ["run-turn", "--json", "--bundle", agent.bundleRoot, "--session", session, `--message=${message}`]
+  const args = ["run-turn", "--bundle", agent.bundleRoot, "--session", session, `--message=${message}`]
   const answer = await v2Runner(deps)(args, { withinMs: REPLY_WAIT_MS, leaveRunning: true })
   if (!answer) {
     throw v2Missing(`${agent.name} runs on ouro-v2`, "nothing was sent", `run-turn --bundle ${shellArg(agent.bundleRoot)} --message "<message>"`)
@@ -51,34 +45,26 @@ export async function sendToV2Agent(command: Extract<OuroCliCommand, { kind: "me
 
   if (answer.exitCode === null) {
     return {
-      text: `Sent. ${agent.name} is still working on it. Read the reply when it's done: ouro sessions --agent ${name} --show ${shellArg(session)}`,
+      text: `Sent. ${agent.name} is still working on it. This prints the reply once there is one, or why there won't be: cat ${shellArg(answer.outputDir!)}/*`,
       failed: false,
     }
   }
-  const outcome = parsed(answer.stdout)
   if (answer.exitCode !== 0) {
-    const { problem, fix } = outcome?.error ?? {}
-    const why = problem ? [problem, fix && `Fix: ${fix}`].filter(Boolean).join("\n") : [answer.stdout, answer.stderr].map((part) => part.trim()).filter(Boolean).join("\n")
-    return { text: `${agent.name} got the message, but its turn failed.\n${why || `ouro-v2 stopped with exit code ${answer.exitCode} and said nothing.`}`, failed: true }
+    const why = [answer.stdout, answer.stderr].map((part) => part.trim()).filter(Boolean).join("\n")
+    return { text: `No answer from ${agent.name}.\n${why || `ouro-v2 stopped with exit code ${answer.exitCode} and said nothing.`}`, failed: true }
   }
-  return { text: outcome?.data ? replyText(agent.name, outcome.data) : answer.stdout.trim(), failed: false }
+  return { text: replyText(agent.name, session, answer.stdout), failed: false }
 }
 
-function parsed(stdout: string): { data?: TurnResult; error?: { problem?: string; fix?: string } } | null {
-  try {
-    return JSON.parse(stdout) as { data?: TurnResult; error?: { problem?: string; fix?: string } }
-  } catch {
-    return null
+/** What ouro-v2's `<status>: <reply>` means for the sender. */
+function replyText(agent: string, session: string, printed: string): string {
+  const [, status, reply] = /^(\w+): ?(.*)$/s.exec(printed.trimEnd()) ?? [undefined, "completed", printed.trimEnd()]
+  if (status === "completed") return reply || `${agent} finished and had nothing to say.`
+  if (status === "awaiting_approval") {
+    return `${agent} stopped to ask its person before it goes on. See what it wants to do, and how to decide: ouro approvals --agent ${shellArg(agent)}`
   }
-}
-
-function replyText(agent: string, turn: TurnResult): string {
-  if (turn.approval) {
-    return [
-      `${agent} stopped to ask before it runs ${turn.approval.tool}. See what it would do: ouro approvals --agent ${shellArg(agent)}`,
-      "Its person decides; the list gives the checkpoint and digest that `ouro approvals decide` needs.",
-    ].join("\n")
+  if (status === "in_progress") {
+    return `${agent} has the message and will still answer it, so don't send it again. Read the conversation later: ouro sessions --agent ${shellArg(agent)} --show ${shellArg(session)}`
   }
-  if (turn.status === "completed") return turn.text || `${agent} finished and had nothing to say.`
-  return [`${agent}'s turn ended early (${turn.status}).`, turn.text].filter(Boolean).join("\n")
+  return [`${agent}'s turn ended early (${status}).`, reply].filter(Boolean).join("\n")
 }

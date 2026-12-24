@@ -88,7 +88,7 @@ Orca mail can't reach an Ouro agent. Orca delivers only to its own terminals, Ru
 ouro msg --to <agent> --session <your-name> --why "<reason>" "<message>"
 ```
 
-`--session` keeps your conversation apart from other callers', who otherwise share the `cli` session. When the answer takes over 45 seconds, `ouro msg` stops waiting and the agent goes on; read the reply later with `ouro sessions --agent <agent> --show <your-name>`. An agent on v1 is woken with the message and answers in its own time, so `ouro msg` prints only that it was queued. An Ouro agent that sends Orca mail should end the mail with this command, filled in with its own name, so the recipient can reply.
+`--session` keeps your conversation apart from other callers', who otherwise share the `cli` session. When the answer takes over 45 seconds, `ouro msg` stops waiting, the agent goes on, and the command it prints reads the reply later. An agent on v1 is woken with the message and answers in its own time, so `ouro msg` prints only that it was queued. An Ouro agent that sends Orca mail should end the mail with this command, filled in with its own name, so the recipient can reply.
 
 ## Work on the harness
 

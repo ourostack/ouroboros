@@ -145,18 +145,18 @@ describe("ouro msg for an ouro-v2 agent", () => {
     const result = await runOuroCli(["msg", ...args], deps).catch((error: Error & { code?: string }) => error)
     return { deps, result }
   }
-  const turn = (data: unknown): V2Answer => ({ exitCode: 0, stdout: JSON.stringify({ ok: true, data }), stderr: "" })
+  const turn = (stdout: string): V2Answer => ({ exitCode: 0, stdout, stderr: "" })
 
   it("runs one turn whether its daemon runs or not, prints only the reply and queues nothing", async () => {
     const bundlesRoot = tempRoot()
     const bundleRoot = v2Agent(bundlesRoot)
     for (const live of [false, true]) {
       if (live) writeDescriptor(bundleRoot, descriptor(process.pid))
-      const { deps, result } = await msg(bundlesRoot, turn({ status: "completed", text: "all quiet", approval: null }), "--to", "slugger", "hi")
+      const { deps, result } = await msg(bundlesRoot, turn("completed: all quiet\n"), "--to", "slugger", "hi")
       expect(result).toBe("all quiet")
       expect(deps.writeStdout).toHaveBeenCalledExactlyOnceWith("all quiet")
       expect(deps.captureV2Command.mock.calls).toEqual([[
-        ["run-turn", "--json", "--bundle", bundleRoot, "--session", "cli", "--message=hi"],
+        ["run-turn", "--bundle", bundleRoot, "--session", "cli", "--message=hi"],
         { withinMs: 45_000, leaveRunning: true },
       ]])
       expect(deps.sendCommand).not.toHaveBeenCalled()
@@ -167,26 +167,28 @@ describe("ouro msg for an ouro-v2 agent", () => {
   it("passes on the session and the task, and finds the agent whatever case its name was typed in", async () => {
     const bundlesRoot = tempRoot()
     v2Agent(bundlesRoot)
-    const { deps } = await msg(bundlesRoot, turn({ status: "completed", text: "ok" }), "--to", "Slugger", "--session", "housesitter", "--task", "t-1", "status?")
-    expect(deps.captureV2Command.mock.calls[0]![0].slice(4)).toEqual(["--session", "housesitter", "--message=status?\n\nTask: t-1"])
+    const { deps } = await msg(bundlesRoot, turn("completed: ok\n"), "--to", "Slugger", "--session", "housesitter", "--task", "t-1", "status?")
+    expect(deps.captureV2Command.mock.calls[0]![0].slice(3)).toEqual(["--session", "housesitter", "--message=status?\n\nTask: t-1"])
   })
 
   it("says where the reply will be when the turn outlasts the wait", async () => {
     const bundlesRoot = tempRoot()
     v2Agent(bundlesRoot)
-    const { result } = await msg(bundlesRoot, { exitCode: null, stdout: "", stderr: "" }, "--to", "slugger", "--session", "my job", "hi")
-    expect(result).toBe("Sent. slugger is still working on it. Read the reply when it's done: ouro sessions --agent slugger --show 'my job'")
+    const { result } = await msg(bundlesRoot, { exitCode: null, stdout: "", stderr: "", outputDir: "/tmp/my answers" }, "--to", "slugger", "hi")
+    expect(result).toBe("Sent. slugger is still working on it. This prints the reply once there is one, or why there won't be: cat '/tmp/my answers'/*")
   })
 
-  it("says so when the turn stopped without an ordinary reply", async () => {
+  it("prints a reply as it is, and says so when the turn stopped without one", async () => {
     const bundlesRoot = tempRoot()
     v2Agent(bundlesRoot)
-    const say = async (answer: V2Answer) => (await msg(bundlesRoot, answer, "--to", "slugger", "hi")).result
-    expect(await say(turn({ status: "completed", text: "" }))).toBe("slugger finished and had nothing to say.")
-    expect(await say(turn({ status: "loop_broken", text: "same call five times" }))).toBe("slugger's turn ended early (loop_broken).\nsame call five times")
-    expect(await say(turn({ status: "timed_out", text: "" }))).toBe("slugger's turn ended early (timed_out).")
-    expect(await say(turn({ status: "awaiting_approval", text: "", approval: { tool: "shell" } }))).toContain("before it runs shell. See what it would do: ouro approvals --agent slugger")
-    expect(await say({ exitCode: 0, stdout: "completed: hello\n", stderr: "" })).toBe("completed: hello")
+    const say = async (printed: string) => (await msg(bundlesRoot, turn(printed), "--to", "slugger", "hi")).result
+    expect(await say("completed: one\ntwo: three\n")).toBe("one\ntwo: three")
+    expect(await say("completed: \n")).toBe("slugger finished and had nothing to say.")
+    expect(await say("loop_broken: same call five times\n")).toBe("slugger's turn ended early (loop_broken).\nsame call five times")
+    expect(await say("timed_out: \n")).toBe("slugger's turn ended early (timed_out).")
+    expect(await say("awaiting_approval: \n")).toContain("ouro approvals --agent slugger")
+    expect(await say("in_progress: \n")).toContain("don't send it again. Read the conversation later: ouro sessions --agent slugger --show cli")
+    expect(await say("no status at all\n")).toBe("no status at all")
   })
 
   it("fails with ouro-v2's reason, in words Housesitter doesn't take for a message to send again", async () => {
@@ -197,8 +199,6 @@ describe("ouro msg for an ouro-v2 agent", () => {
       expect(result).toMatchObject({ code: "turn-failed", message: expect.not.stringContaining("runs on ouro-v2") })
       return (result as Error).message.split("\n").slice(1).join("\n")
     }
-    expect(await say(JSON.stringify({ error: { problem: "no credential", fix: "run auth" } }), "")).toBe("no credential\nFix: run auth")
-    expect(await say(JSON.stringify({ error: { problem: "no credential" } }), "")).toBe("no credential")
     expect(await say("", "panicked\n")).toBe("panicked")
     expect(await say("", "")).toBe("ouro-v2 stopped with exit code 1 and said nothing.")
   })
