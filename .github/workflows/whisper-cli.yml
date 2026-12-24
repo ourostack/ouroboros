@@ -50,7 +50,7 @@ jobs:
         run: |
           for arch in arm64 x86_64; do
             otool -arch "$arch" -L whisper-cli
-            ! otool -arch "$arch" -L whisper-cli | tail -n +2 | grep -vE '^[[:space:]]+(/usr/lib/|/System/Library/)'
+            if otool -arch "$arch" -L whisper-cli | tail -n +2 | grep -vE '^[[:space:]]+(/usr/lib/|/System/Library/)'; then exit 1; fi
           done
 
       - name: Hears speech
