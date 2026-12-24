@@ -46,6 +46,9 @@ fn spawn_type(print: &str) -> Option<&str> {
     named.split_whitespace().next()
 }
 
+/// The code of the finding that macOS runs a job behind builds; doctor gives it its own line.
+pub(crate) const BEHIND_BUILDS: &str = "launchd_behind_builds";
+
 /// The finding for loaded jobs that run behind builds. `jobs` holds what each is to a person,
 /// its plist, and its `launchctl print`.
 fn behind_builds(bundle: &Path, jobs: &[(String, PathBuf, String)]) -> Option<Diagnostic> {
@@ -61,7 +64,7 @@ fn behind_builds(bundle: &Path, jobs: &[(String, PathBuf, String)]) -> Option<Di
     }
     Some(Diagnostic::new(
         Severity::Warning,
-        "launchd_behind_builds",
+        BEHIND_BUILDS,
         format!(
             "macOS runs {} behind ordinary apps and builds, so people wait for an answer whenever this Mac is busy: launchd did not start them with ProcessType {wanted}.",
             names.join(", ")
@@ -214,7 +217,11 @@ pub(crate) fn extend_doctor(agent: &str, bundle: &Path, report: &mut Value) {
             .as_ref()
             .is_some_and(|a| runs_this_agent(a, bundle))
     });
-    let mut found = findings(agent, bundle, &jobs, uid, &agents_dir);
+    merge(
+        report,
+        ran,
+        &findings(agent, bundle, &jobs, uid, &agents_dir),
+    );
     let print = |label: &str| run("launchctl", &["print", &format!("gui/{uid}/{label}")]);
     let daemon = jobs.iter().filter(|j| {
         let loaded = j.loaded.as_ref();
@@ -239,8 +246,11 @@ pub(crate) fn extend_doctor(agent: &str, bundle: &Path, report: &mut Value) {
         .into_iter()
         .filter_map(|(name, label, plist)| Some((name, plist, print(&label)?)))
         .collect();
-    found.extend(behind_builds(bundle, &running));
-    merge(report, ran, &found);
+    // Not part of the `launchd_job` check: an update that turns that red is put back, and going
+    // back to the old build wouldn't change how macOS runs the job.
+    if let Some(behind) = behind_builds(bundle, &running) {
+        crate::doctor_fix::add_findings(report, &[behind]);
+    }
 }
 
 /// launchd is macOS only.

@@ -1818,6 +1818,7 @@ pub(crate) fn lines(data: &Value) -> Vec<Line> {
         }
     }));
 
+    let behind_builds = |d: &Value| d["code"] == crate::launchd_check::BEHIND_BUILDS;
     let is_other = |d: &&Value| {
         let code = text(&d["code"]);
         !sense_codes.contains(&code.as_str())
@@ -1826,6 +1827,7 @@ pub(crate) fn lines(data: &Value) -> Vec<Line> {
             && !RUNTIME_CODES.contains(&code.as_str())
             && code != "outbound_send_unresolved"
             && !lane_red.iter().any(|l| l["code"] == d["code"])
+            && !behind_builds(d)
     };
     let errors: Vec<&Value> = diagnostics
         .iter()
@@ -1879,6 +1881,8 @@ pub(crate) fn lines(data: &Value) -> Vec<Line> {
             ..Line::default()
         });
     }
+    let behind = diagnostics.iter().filter(|d| behind_builds(d));
+    out.extend(behind.map(|d| Line::red("priority", d)));
     if data["memory"].is_object() {
         out.push(crate::memory::line(&data["memory"]));
     }
@@ -2383,6 +2387,21 @@ mod tests {
             ]
         );
         assert_eq!(lines[1].to_json()["ok"], false);
+    }
+
+    #[test]
+    fn a_job_behind_builds_has_its_own_line_and_leaves_the_bundle_green() {
+        let mut data = data();
+        let before = lines(&data);
+        let found = json!({"severity": "warning", "code": "launchd_behind_builds", "message": "macOS runs the daemon behind builds", "actor": "agent-runnable", "repair": "add the key"});
+        data["diagnostics"].as_array_mut().unwrap().push(found);
+        let mut after = lines(&data);
+        let at = after.iter().position(|l| l.area == "priority").unwrap();
+        let line = after.remove(at);
+        assert!(!line.ok);
+        assert_eq!(line.says, "macOS runs the daemon behind builds");
+        assert_eq!(line.fix.as_deref(), Some("add the key"));
+        assert_eq!(after, before, "no other line changes");
     }
 
     #[test]
