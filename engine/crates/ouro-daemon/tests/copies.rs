@@ -2527,6 +2527,9 @@ fn a_call_to_a_copy_that_goes_quiet_is_taken_back_and_not_made_hours_later() {
 fn the_send_tool_and_the_control_api_reach_a_sense_on_another_machine() {
     let (w, first, second, teams) = teams_on_the_first();
     let up = [&first, &second];
+    // The hourly habit goes first: the model gives the call below to whichever turn asks next.
+    w.pass(5 * MINUTE, &up);
+    assert!(total(&up, "Take the pulse") >= 1);
     let input = json!({"sense": "teams", "conversation_id": "chat-ari", "text": "from the tool"});
     *w.tool.lock().unwrap() = Some(("send_message", input));
     second.remind_in(Some(("teams", "chat-ari")), "tell", w.clock.now_ms());
