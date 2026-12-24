@@ -5391,6 +5391,51 @@ describe("provider CLI command execution", () => {
     expect(mockVaultDeps.getVaultUnlockStatus).not.toHaveBeenCalled()
   })
 
+  it("vault commands don't send an agent on ouro-v2 to runtime credentials it never reads", async () => {
+    emitTestEvent("provider cli vault runtime credentials on v2")
+    const bundlesRoot = makeTempDir("provider-cli-vault-v2-bundles")
+    const homeDir = makeTempDir("provider-cli-vault-v2-home")
+    writeAgentConfig(bundlesRoot, "Slugger")
+    fs.writeFileSync(path.join(bundlesRoot, "Slugger.ouro", "bundle-meta.json"), JSON.stringify({ engine: "rust-v2" }))
+    const run = (...args: string[]) => runOuroCli(["vault", ...args, "--agent", "Slugger"], makeCliDeps(homeDir, bundlesRoot, {
+      now: () => Date.parse(NOW),
+      isTTY: true,
+      promptSecret: async () => "Chosen-replacement-secret1!",
+    }))
+
+    const noVault = await run("status")
+    expect(noVault).toContain("ouro auth --agent Slugger --provider <provider>")
+    expect(noVault).not.toContain("ouro provider refresh")
+
+    const replaced = await run("replace", "--server", "https://vault.example.com")
+    expect(replaced).toContain("Re-enter provider credentials")
+    expect(replaced.replace(/[^\w']+/g, " ")).toContain("Only ouro's mail account rsvp and a2a identity commands need them")
+
+    mockVaultDeps.rawSecrets.clear()
+    resetRuntimeCredentialConfigCache()
+    mockVaultDeps.getVaultUnlockStatus.mockReturnValueOnce({
+      configured: true,
+      stored: true,
+      store: { kind: "macos-keychain", secure: true, location: "macOS Keychain" },
+      fix: "available",
+    })
+    const status = await run("status")
+    expect(status).toContain("runtime credentials: none stored (only ouro's mail, account, rsvp and a2a identity commands need them)")
+    expect(status).not.toContain("ouro vault config set")
+
+    const empty = await run("config", "status", "--scope", "all")
+    expect(empty.match(/status: none stored/g)).toHaveLength(2)
+    expect(empty).not.toContain("fix:")
+    expect(empty.match(/ouro-v2 and its senses don't read this/g)).toHaveLength(1)
+
+    const set = await run("config", "set", "--key", "voice.twilioAuthToken", "--value", "super-secret")
+    expect(set).toContain("stored voice.twilioAuthToken for Slugger")
+    expect(set).toContain("ouro-v2 and its senses don't read this; ouro's mail, account, rsvp and a2a identity commands do")
+    expect(set).toContain("v1-to-v2-cutover.md#phase-3-starting-the-v2-daemon--native-senses")
+    expect(set).not.toContain("super-secret")
+    expect(mockVaultDeps.rawSecrets.get("Slugger:runtime/config")).toContain("super-secret")
+  })
+
   it("vault config set and status manage runtime credentials without printing values", async () => {
     emitTestEvent("provider cli vault config")
     const bundlesRoot = makeTempDir("provider-cli-vault-config-bundles")
