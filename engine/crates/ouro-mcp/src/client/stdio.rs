@@ -40,14 +40,14 @@ impl StdioTransport {
         cwd: Option<&Path>,
     ) -> Result<Self> {
         let mut cmd = Command::new(command);
-        cmd.args(args)
-            .envs(env.iter().map(|(k, v)| (k, v)))
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
+        cmd.args(args).envs(env.iter().map(|(k, v)| (k, v)));
         if let Some(cwd) = cwd {
             cmd.current_dir(cwd);
         }
+        ouro_core::exec::find_program(&mut cmd);
+        cmd.stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
         ouro_core::hooks::own_process_group(&mut cmd);
         let mut child = cmd
             .spawn()

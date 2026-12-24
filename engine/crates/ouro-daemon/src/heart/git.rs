@@ -36,6 +36,7 @@ pub fn run_until(
 ) -> Result<String, String> {
     let name = command.get_program().to_string_lossy().into_owned();
     let io = |e: std::io::Error| format!("{name}: {e}");
+    ouro_core::exec::find_program(&mut command);
     let (mut out, mut err) = (
         tempfile::tempfile().map_err(io)?,
         tempfile::tempfile().map_err(io)?,

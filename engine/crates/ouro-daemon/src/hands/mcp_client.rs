@@ -375,7 +375,14 @@ impl ServerSlot {
         self.tools.is_empty()
             && matches!(self.state, ServerState::Down)
             && self.boot_retry_at.is_some_and(|at| now >= at)
-            && self.previous_start.upgrade().is_none()
+            && !self.start_hangs()
+    }
+
+    /// Whether the start of a server that never ran was given up and still hasn't ended.
+    fn start_hangs(&self) -> bool {
+        matches!(self.state, ServerState::Down)
+            && self.tools.is_empty()
+            && self.previous_start.strong_count() > 0
     }
 
     fn transport_kind(&self) -> &'static str {
@@ -413,7 +420,12 @@ impl ServerSlot {
     /// Reads the server's state without changing it. Checking a stdio process reaps it if it
     /// has exited, so an exited server reads as down and never lingers as a zombie.
     fn view(&self, now: Instant, policy: &RestartPolicy) -> ServerView {
-        let down = |error: String, stderr: Option<String>| {
+        let down = |mut error: String, stderr: Option<String>| {
+            if self.start_hangs() {
+                error.push_str(
+                    ", and that start still hangs; it can't be tried again until it ends",
+                );
+            }
             // Only a server that has run has tools, and calling one is what restarts it.
             let gate =
                 (!self.tools.is_empty()).then(|| restart_gate(&self.recent_restarts, now, policy));
@@ -423,7 +435,7 @@ impl ServerSlot {
             };
             let retry_after = self
                 .boot_retry_at
-                .filter(|_| self.tools.is_empty())
+                .filter(|_| self.tools.is_empty() && !self.start_hangs())
                 .map(|at| at.saturating_duration_since(now));
             ServerView {
                 status,
@@ -2203,6 +2215,7 @@ impl McpClientTools {
                     } else {
                         self.retry_boot(&entry, &startup)
                     };
+                    drop(startup);
                     self.publish_start(idx, outcome);
                 });
             }
@@ -2296,12 +2309,16 @@ impl McpClientTools {
                 handler,
                 &mut notes,
             );
+            // Whoever hears of the end finds this start over.
+            drop(budget);
             let _ = tx.send(ConnectOutcome { result, notes });
         });
         let outcome = match rx.recv_timeout(startup.remaining()) {
             Ok(outcome) => outcome,
             Err(error) => {
                 startup.abort();
+                // One that only waited for its server ends now, and isn't told as hanging.
+                let _ = rx.recv_timeout(STDERR_GRACE);
                 let failure = match error {
                     mpsc::RecvTimeoutError::Timeout => startup.timeout_error(),
                     mpsc::RecvTimeoutError::Disconnected => {
@@ -2602,6 +2619,7 @@ impl McpClientTools {
                 human_duration(wait),
                 human_duration(self.restart_policy.boot_retry_max)
             ),
+            None if slot.start_hangs() && slot.boot_retry_at.is_some() => String::new(),
             None => {
                 ". Automatic restarts are off for it, so it stays down until the daemon restarts"
                     .to_string()

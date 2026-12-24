@@ -38,6 +38,7 @@ pub fn output_fed_until(
         return Err(ErrorKind::TimedOut.into());
     }
     cmd.env("PATH", crate::exec::tool_path());
+    crate::exec::find_program(cmd);
     crate::hooks::own_process_group(cmd);
     let mut child = cmd
         .stdin(if input.is_some() {

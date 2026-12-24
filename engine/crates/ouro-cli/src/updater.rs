@@ -632,6 +632,7 @@ impl HttpsReleaseTransport {
             .env_remove("GH_TOKEN")
             .env("GH_PROMPT_DISABLED", "1")
             .env("GH_NO_UPDATE_NOTIFIER", "1");
+        ouro_core::exec::find_program(&mut gh);
         Self::gh_json(gh, Duration::from_secs(10))
     }
 
