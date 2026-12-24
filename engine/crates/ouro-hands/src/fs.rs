@@ -576,13 +576,13 @@ impl FsTools {
         let said = if a.get("append").and_then(Value::as_bool) == Some(true) {
             let mut file = std::fs::OpenOptions::new();
             let file = file.create(true).read(true).append(true).open(&path);
-            let mut last = [b'\n'];
+            let mut last = *b"\n";
             file.and_then(|mut f| {
                 if had > 0 {
                     f.seek(SeekFrom::End(-1))?;
                     f.read_exact(&mut last)?;
                 }
-                if last != [b'\n'] && !content.starts_with('\n') {
+                if &last != b"\n" && !content.starts_with('\n') {
                     f.write_all(b"\n")?;
                 }
                 f.write_all(content.as_bytes())
