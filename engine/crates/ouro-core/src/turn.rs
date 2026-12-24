@@ -14,8 +14,8 @@ use crate::exec::{
 };
 use crate::hooks::{HookEvent, HookOutcome, Hooks};
 use crate::message::{
-    ContentBlock, Effect, Message, Role, ToolDescriptor, apply_conversation_cache_checkpoint,
-    sort_tool_descriptors,
+    CUT_OFF_CALL, ContentBlock, Effect, Message, Role, ToolDescriptor,
+    apply_conversation_cache_checkpoint, sort_tool_descriptors,
 };
 pub use crate::policy::ApprovalDisposition;
 use crate::policy::{
@@ -36,13 +36,13 @@ use std::time::Duration;
 pub const DEFAULT_MAX_PARALLEL_READS: usize = 8;
 
 /// Sent as the user's next message when a step hit the output token limit in its text.
-const CONTINUE_PROMPT: &str = "[harness: cut off] Your reply was cut off at the output token limit. Continue exactly where it stopped, without repeating anything.";
+pub const CONTINUE_PROMPT: &str = "[harness: cut off] Your reply was cut off at the output token limit. Continue exactly where it stopped, without repeating anything.";
 
 /// Sent instead when the step had only thought: no text and no call came out of it.
-const THOUGHT_ONLY_PROMPT: &str = "[harness: cut off] Your last step used its whole output token limit on thinking, so it said nothing and called nothing. That thinking is gone. Go on with a smaller piece of the work: thinking, text and calls share one limit per step.";
+pub const THOUGHT_ONLY_PROMPT: &str = "[harness: cut off] Your last step used its whole output token limit on thinking, so it said nothing and called nothing. That thinking is gone. Go on with a smaller piece of the work: thinking, text and calls share one limit per step.";
 
-/// The result of a call the output token limit cut (its input is null).
-const CUT_OFF_CALL: &str = "not run: your step reached its output token limit before this call's arguments were complete, so nothing was run or changed. Send it again in smaller parts, one part per step: write the first part of a long file now, say, and add the rest with later calls. Thinking, text and every call in a step share the one limit.";
+/// Opens the message that has a turn go on after the daemon restarted or the model failed.
+pub const GO_ON: &str = "[You were cut off before you finished. The steps you completed are saved above. Go on from there without repeating them, until they have the reply you owe.]";
 
 /// Result text for calls skipped because guidance arrived before a consequential call ran.
 const STEERED_SKIP: &str = "new guidance from the user arrived before this ran; re-plan with it";
@@ -181,8 +181,7 @@ type News<'a> = &'a mut dyn FnMut(&[Message]) -> Vec<String>;
 /// Optional callbacks into a running turn; all default to none.
 #[derive(Default)]
 pub struct TurnObserver<'a> {
-    /// Receives assistant text as it streams, with [`STEP_END`] and [`TRUNCATION_MARKER`] as
-    /// pieces of their own.
+    /// Receives assistant text as it streams, with [`STEP_END`] as a piece of its own.
     pub on_delta: Option<OnDelta<'a>>,
     /// Receives the whole history each time the turn adds to it: tool calls about to run, their
     /// results, delivered guidance, a continuation request, or the final reply. A host that saves
@@ -5663,13 +5662,18 @@ fn drive(
     let mut ran_tool = dctx.prior_tool_effect;
     let mut empty_retried = false;
     let mut emitted_prior_step = false;
-    // A reply cut off by `max_tokens`: the text so far, and whether this step continues it.
-    let mut continued = String::new();
-    let mut continuing = false;
     // When the agent last wrote to the person this turn answers (`cfg.waiting`).
     let mut last_word_ms: Option<u64> = None;
     // Whether it wrote there with `send_message`: from then on its text goes nowhere.
     let mut wrote = (cfg.waiting.as_ref()).is_some_and(|w| w.wrote || just_spoke_to(w, history));
+    // A resumed reply is streamed again from its start.
+    if let (false, Some(so_far), Some(cb)) = (
+        wrote,
+        mid_reply(history).0,
+        dctx.observer.on_delta.as_deref_mut(),
+    ) {
+        cb(&so_far);
+    }
     loop {
         if wrote {
             dctx.observer.on_delta = None;
@@ -5701,6 +5705,9 @@ fn drive(
                 dctx.ownership_fence,
             )?;
         }
+        // The reply this step goes on with, when the output token limit cut it.
+        let so_far = mid_reply(history).0;
+        let continuing = so_far.is_some();
         let mut req_messages = history.clone();
         // A provider needs all of the running turn's thinking to go on with it. An earlier turn's
         // may be signed for another route, which refuses the request.
@@ -5751,14 +5758,13 @@ fn drive(
             }
         };
         // A continuation streams straight on from the cut-off text, with no step separator.
-        let joins_previous = continuing;
         let response_res = match dctx.observer.on_delta.as_deref_mut() {
             Some(cb) => {
                 let mut emitted_this_step = false;
                 let mut pending = String::new();
                 let mut emit = |chunk: &str| {
                     if !emitted_this_step {
-                        if emitted_prior_step && !joins_previous {
+                        if emitted_prior_step && !continuing {
                             cb("\n\n");
                         }
                         emitted_this_step = true;
@@ -5766,7 +5772,7 @@ fn drive(
                     cb(chunk);
                 };
                 // Every step may be silent, even after the chat has seen a progress update.
-                let mut checking = cfg.rest_enabled && !joins_previous;
+                let mut checking = cfg.rest_enabled && !continuing;
                 let resp = collect_response_streaming(stream, |chunk| {
                     if checking {
                         pending.push_str(chunk);
@@ -5867,8 +5873,6 @@ fn drive(
                     // Thinking with nothing after it can't be sent back, so it isn't kept.
                     THOUGHT_ONLY_PROMPT
                 } else {
-                    continuing = true;
-                    continued.push_str(&text);
                     history.push(message);
                     CONTINUE_PROMPT
                 };
@@ -5890,10 +5894,9 @@ fn drive(
                 continue;
             }
             // Hand an unsent answer back, unless that is what it was just answering.
-            let handed_back = history.last().is_some_and(|m| m.text() == NOT_SENT);
+            let answered = mid_reply(history).1.last();
+            let handed_back = answered.is_some_and(|m| m.text() == NOT_SENT);
             if wrote && !handed_back && steps_left && !crate::is_silent_reply(&text) {
-                continuing = false;
-                continued.clear();
                 history.extend([message, Message::user_text(NOT_SENT)]);
                 deps.telemetry
                     .emit(event(deps, cfg, "final_text_handed_back", Level::Info));
@@ -5905,8 +5908,6 @@ fn drive(
                 )?;
                 continue;
             }
-            let mut reply = std::mem::take(&mut continued);
-            reply.push_str(&text);
             history.push(message);
             commit_step(
                 history,
@@ -5915,14 +5916,12 @@ fn drive(
                 dctx.ownership_fence,
             )?;
             return Ok(TurnOutcome::Completed {
-                text: reply,
+                text: so_far.unwrap_or_default() + &text,
                 steps: breaker.steps(),
                 usage: *usage,
             });
         }
         let said = continuing || !silent && !text.trim().is_empty();
-        continuing = false;
-        continued.clear();
         history.push(message);
         if can_rest && calls.len() > 1 && calls.iter().any(|c| c.name == "rest") {
             let mut results = vec![];
@@ -6066,23 +6065,30 @@ pub fn finished_reply(turn: &[Message]) -> Option<String> {
     if last.has_tool_use() {
         return None;
     }
-    let mut reply = last.text();
-    loop {
-        let before = said.next().map(Message::text);
-        match before.as_deref() {
-            Some(CONTINUE_PROMPT) => reply.insert_str(0, &said.next()?.text()),
-            Some(THOUGHT_ONLY_PROMPT) => {}
-            _ => break,
-        }
-    }
-    Some(reply)
+    let before = turn.iter().rposition(|m| !m.proactive_outbound)?;
+    let so_far = mid_reply(&turn[..before]).0.unwrap_or_default();
+    Some(so_far + &last.text())
 }
 
-/// The reply `turn` was in the middle of when it stopped at the output token limit, if it was.
-pub(crate) fn cut_off_reply(turn: &[Message]) -> Option<String> {
-    let cut = turn.iter().rposition(|m| m.role == Role::Assistant)?;
-    let went_on = turn.get(cut + 1)?.text() == CONTINUE_PROMPT;
-    went_on.then(|| finished_reply(&turn[..=cut]))?
+/// The reply `history` ends in the middle of, if the output token limit cut one, and the
+/// messages before it. Guidance and news may share a message with the harness's prompt.
+pub(crate) fn mid_reply(mut history: &[Message]) -> (Option<String>, &[Message]) {
+    let mut reply: Option<String> = None;
+    while let Some((last, before)) = history.split_last() {
+        let asks = |prompt: &str| {
+            let says = |b: &ContentBlock| matches!(b, ContentBlock::Text { text, .. } if text.starts_with(prompt));
+            last.role == Role::User && last.content.iter().any(says)
+        };
+        history = match before.split_last() {
+            Some((cut, before)) if asks(CONTINUE_PROMPT) => {
+                reply = Some(cut.text() + &reply.unwrap_or_default());
+                before
+            }
+            _ if last.proactive_outbound || asks(THOUGHT_ONLY_PROMPT) || asks(GO_ON) => before,
+            _ => break,
+        };
+    }
+    (reply, history)
 }
 
 /// Whether a call in this batch delivered a message to the waiting person.

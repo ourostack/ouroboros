@@ -1046,6 +1046,39 @@ fn a_cut_off_reply_goes_on_until_it_is_whole_and_reaches_its_reader_once() {
     }
 }
 
+#[test]
+fn a_cut_off_reply_is_whole_after_a_restart_and_with_guidance_in_it() {
+    let mut steered = Message::user_text(CONTINUE_PROMPT);
+    steered
+        .content
+        .push(ContentBlock::text("In capitals, please."));
+    let mut history = vec![
+        Message::user_text("go"),
+        Message::assistant_text("One, "),
+        steered,
+        Message::assistant_text("two, "),
+        Message::user_text(CONTINUE_PROMPT),
+    ];
+    let rig = Rig::new(Scripted::new(vec![cut(""), say("three.")]));
+    let mut streamed = String::new();
+    let mut on_delta = |d: &str| streamed.push_str(d);
+    let observer = TurnObserver {
+        on_delta: Some(&mut on_delta),
+        ..TurnObserver::default()
+    };
+    let ask = Message::user_text(format!("{GO_ON}\n\nThe message you were answering:\ngo"));
+    let out = run_turn_observed(&rig.deps(), &cfg(), &mut history, ask, observer).unwrap();
+    assert!(
+        matches!(&out, TurnOutcome::Completed { text, .. } if text == "One, two, three."),
+        "{out:?}"
+    );
+    assert_eq!(streamed, "One, two, three.");
+    assert_eq!(
+        finished_reply(&history[1..]).as_deref(),
+        Some("One, two, three.")
+    );
+}
+
 /// A step the output limit ended, whose last call was cut.
 fn cut_calls(text: &str, list: &[(&str, &str, Value)]) -> Vec<ModelEvent> {
     let mut events = calls(list);

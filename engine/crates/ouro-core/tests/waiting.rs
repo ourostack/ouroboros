@@ -303,6 +303,19 @@ fn a_text_that_is_all_there_is_or_repeats_after_the_note_ends_the_turn() {
     let stubborn = vec![(1_000, says("4.")), (2_000, says("As I said."))];
     let (history, _) = run(Some(resumed), false, stubborn);
     assert_eq!(handed(&history), ["4.", NOT_SENT, "As I said."]);
+    // Also when that answer itself was cut.
+    let resumed = Waiting {
+        who: None,
+        wrote: true,
+        ..ari(false)
+    };
+    let cut = vec![
+        ModelEvent::TextDelta("As I ".into()),
+        ModelEvent::Stop(StopReason::MaxTokens),
+    ];
+    let steps = vec![(1_000, says("4.")), (2_000, cut), (3_000, says("said."))];
+    let (history, _) = run(Some(resumed), false, steps);
+    assert_eq!(handed(&history).last().unwrap(), "said.");
 }
 
 #[test]

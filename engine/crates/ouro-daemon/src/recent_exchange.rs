@@ -9,6 +9,7 @@
 
 use crate::{Daemon, read_session_history, session_history_path};
 use ouro_arc::ArcStore;
+use ouro_core::turn::{CONTINUE_PROMPT, GO_ON, THOUGHT_ONLY_PROMPT};
 use ouro_core::{ContentBlock, Message, Role};
 use ouro_mind::prompt::{neutralize_turn_context_tags, turn_context_of};
 use ouro_sense_host::identity::GroupChat;
@@ -113,6 +114,7 @@ fn plain_messages(
 ) -> Vec<Said> {
     let mut out = Vec::new();
     let mut turn_at: Option<u64> = None;
+    let mut mid_reply = false;
     for (index, m) in messages.iter().enumerate() {
         if m.removed.is_some() {
             continue;
@@ -157,7 +159,11 @@ fn plain_messages(
                 _ => None,
             })
             .filter(|text| {
-                !text.starts_with(ouro_mind::now::NEWS_PREFIX)
+                mid_reply |= text.starts_with(CONTINUE_PROMPT);
+                ![CONTINUE_PROMPT, THOUGHT_ONLY_PROMPT, GO_ON]
+                    .iter()
+                    .any(|prompt| text.starts_with(prompt))
+                    && !text.starts_with(ouro_mind::now::NEWS_PREFIX)
                     && !text.starts_with(crate::outbound_record::NOTE_PREFIX)
             })
             .collect();
@@ -184,6 +190,13 @@ fn plain_messages(
                 }
             }
             Role::Assistant if !is_silent_reply(&words) => {
+                // The output token limit cut one reply into several messages.
+                if std::mem::take(&mut mid_reply)
+                    && let Some(cut) = out.last_mut().filter(|said| said.from_agent)
+                {
+                    cut.text.push_str(&words);
+                    continue;
+                }
                 let (who, at_ms) = if m.proactive_outbound {
                     // Recorded as `[you sent this via <how>] <text>`, outside any turn here.
                     ("you (sent on your own)".to_string(), None)
@@ -208,11 +221,11 @@ fn plain_messages(
 /// Owed messages arrive quoted before the new message. They are listed separately from
 /// the journal and must never be attributed to the person who just spoke.
 fn spoken(text: &str) -> &str {
+    if text.starts_with("[harness: recovery]") {
+        return "";
+    }
     if text.starts_with("[harness: owed]") {
         return text.split_once("\n\n").map_or("", |(_, body)| body);
-    }
-    if text.starts_with("[harness") {
-        return "";
     }
     text
 }
@@ -522,17 +535,42 @@ mod tests {
     }
 
     #[test]
+    fn a_reply_the_output_limit_cut_is_one_reply_and_what_they_said_during_it_is_theirs() {
+        let mut steered = Message::user_text(CONTINUE_PROMPT);
+        steered.content.push(ContentBlock::text("At noon?"));
+        let mut history = vec![
+            inbound("Ari", t0(), "When is it?"),
+            Message::assistant_text("At fo"),
+            Message::user_text(CONTINUE_PROMPT),
+            Message::assistant_text("ur."),
+        ];
+        let text = render_recent_exchange("teams:c", &history, t0());
+        assert!(
+            text.contains("At four.") && !text.contains("cut off"),
+            "{text}"
+        );
+        history[2] = steered;
+        let text = render_recent_exchange("teams:c", &history, t0());
+        assert!(
+            text.contains("At noon?") && !text.contains("cut off"),
+            "{text}"
+        );
+    }
+
+    #[test]
     fn a_text_handed_back_unsent_was_never_said() {
         let history = vec![
             inbound("Ari", t0(), "When is it?"),
-            Message::assistant_text("At 4."),
+            Message::assistant_text("At "),
+            Message::user_text(CONTINUE_PROMPT),
+            Message::assistant_text("4."),
             Message::user_text(ouro_core::waiting::NOT_SENT),
-            Message::user_text("[harness: cut off] Your last step"),
+            Message::user_text(THOUGHT_ONLY_PROMPT),
             Message::assistant_text("NO_REPLY"),
         ];
         let text = render_recent_exchange("teams:c", &history, t0());
         assert!(
-            text.contains("When is it?") && !text.contains("At 4"),
+            text.contains("When is it?") && !text.contains("At") && !text.contains("4."),
             "{text}"
         );
         assert!(

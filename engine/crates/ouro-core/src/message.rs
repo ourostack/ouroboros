@@ -157,6 +157,9 @@ pub fn is_blank(text: &str) -> bool {
     text.trim().is_empty()
 }
 
+/// The result of a call the output token limit cut (its input is null).
+pub const CUT_OFF_CALL: &str = "not run: your step reached its output token limit before this call's arguments were complete, so nothing was run or changed. Send it again in smaller parts, one part per step: write the first part of a long file now, say, and add the rest with later calls. Thinking, text and every call in a step share the one limit.";
+
 /// What a provider is sent as the result of a stored tool call that never got one (a call
 /// left waiting on an approval when the person moved on, say): providers refuse a call
 /// without its result.
@@ -383,12 +386,14 @@ pub fn sendable_messages(messages: &[Message]) -> Vec<Message> {
 pub fn sendable_with_sources(messages: &[Message]) -> Vec<(Option<usize>, Message)> {
     let mut out = Vec::new();
     let mut seen = HashSet::new();
-    // The latest assistant message's calls still waiting for results: (stored id, sent id).
-    let mut waiting: Vec<(String, String)> = Vec::new();
-    let unanswered = |waiting: &mut Vec<(String, String)>| -> (Option<usize>, Message) {
+    // The latest assistant message's calls still waiting for results: (stored id, sent id, what
+    // to answer without one).
+    type Waiting = Vec<(String, String, &'static str)>;
+    let mut waiting = Waiting::new();
+    let unanswered = |waiting: &mut Waiting| -> (Option<usize>, Message) {
         let results = waiting
             .drain(..)
-            .map(|(_, sent)| ContentBlock::tool_result(sent, UNANSWERED_TOOL_CALL, true))
+            .map(|(_, sent, why)| ContentBlock::tool_result(sent, why, true))
             .collect();
         (None, Message::user(results))
     };
@@ -419,8 +424,16 @@ pub fn sendable_with_sources(messages: &[Message]) -> Vec<(Option<usize>, Messag
                 }
                 for block in &mut content {
                     if let ContentBlock::ToolUse { id, .. } = block {
+                        let cut = |(stored, _, input): &(&str, &str, &Value)| {
+                            stored == id && input.is_null()
+                        };
+                        let why = if m.tool_uses().iter().any(cut) {
+                            CUT_OFF_CALL
+                        } else {
+                            UNANSWERED_TOOL_CALL
+                        };
                         let sent = sendable_id(id, &mut seen);
-                        waiting.push((std::mem::replace(id, sent.clone()), sent));
+                        waiting.push((std::mem::replace(id, sent.clone()), sent, why));
                     }
                 }
             }
@@ -436,7 +449,10 @@ pub fn sendable_with_sources(messages: &[Message]) -> Vec<(Option<usize>, Messag
                         rest.push(block);
                         continue;
                     };
-                    match waiting.iter().position(|(stored, _)| stored == tool_use_id) {
+                    match waiting
+                        .iter()
+                        .position(|(stored, ..)| stored == tool_use_id)
+                    {
                         Some(i) => {
                             *tool_use_id = waiting.remove(i).1;
                             results.push(block);

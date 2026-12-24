@@ -12211,6 +12211,12 @@ fn a_stored_call_without_its_result_is_answered_before_the_next_message() {
             true
         )]
     );
+    let mut cut = ending.to_vec();
+    cut[1] = Message::assistant(vec![ContentBlock::tool_use("c", "send_money", Value::Null)]);
+    assert_eq!(
+        sendable_messages(&cut)[2].content,
+        vec![ContentBlock::tool_result("c", CUT_OFF_CALL, true)]
+    );
     let back_to_back = vec![ending[1].clone(), Message::assistant_text("done")];
     let sent = sendable_messages(&back_to_back);
     assert_eq!(sent.len(), 3);
