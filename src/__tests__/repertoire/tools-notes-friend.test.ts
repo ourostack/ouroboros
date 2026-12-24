@@ -620,6 +620,21 @@ describe("notes/friend tools", () => {
       expect(friendStore.put).toHaveBeenCalledOnce()
     })
 
+    it.each([
+      ["their preference in someone else's chat", { type: "tool_preference", key: "timing", source: "stated", content: "late" }, "someone-else"],
+      ["a preference of another kind", { type: "tool_preference", key: "role", source: "stated", content: "runs the house" }, undefined],
+      ["a plain note about themselves", { type: "note", key: "role", content: "runs the house" }, undefined],
+    ])("a friend-trust speaker may not save %s", async (_what, args, speakerId) => {
+      const { execTool } = await import("../../repertoire/tools")
+      const friend = makeFriend()
+      const friendStore = storeFor(friend)
+      const result = await execTool("save_friend_note", args as Record<string, string>, {
+        signin: async () => undefined, context: { friend, channel }, agentName: "testagent", agentRoot, relationshipAuthorization: actor(speakerId ? makeFriend({ id: speakerId }) : friend, "friend"), friendStore,
+      })
+      expect(result).toBe("household members may only save their own communication or timing preferences; preferences never grant authority (code: preference-not-allowed)")
+      expect(friendStore.put).not.toHaveBeenCalled()
+    })
+
     it("a Sanctuary friend may save reachChannel", async () => {
       const { execTool } = await import("../../repertoire/tools")
       const friend = makeFriend({ capabilityProfileId: "sanctuary-household" } as Partial<FriendRecord>)

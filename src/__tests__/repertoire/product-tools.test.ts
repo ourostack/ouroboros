@@ -159,3 +159,23 @@ describe("a product's additions to a scoped turn", () => {
     expect(names(select("inner"))).toContain("helper_probe")
   })
 })
+
+describe("a product tool with a standing permission", () => {
+  const denied = { agentName: "helper", routineActionSelection: { kind: "denied", reason: "the permission expired" } } as unknown as ToolContext
+
+  it("never runs once the permission is denied, and says why", async () => {
+    const { definition, handler } = probe("helper_restart")
+    useProduct({ definitions: [{ ...definition, standingGrant: async () => null }] })
+    const result = await executeTool("helper_restart", { value: "calendar" }, denied)
+    expect(result).toMatchObject({ kind: "rejected_before_handler" })
+    expect(JSON.parse((result as { text: string }).text)).toEqual({ ok: false, error: { code: "routine_action_denied", message: "the permission expired", degraded: true } })
+    expect(handler).not.toHaveBeenCalled()
+  })
+
+  it("is the only kind a denial stops", async () => {
+    const { definition, handler } = probe("helper_read")
+    useProduct({ definitions: [definition] })
+    await executeTool("helper_read", { value: "calendar" }, denied)
+    expect(handler).toHaveBeenCalledOnce()
+  })
+})
