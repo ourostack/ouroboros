@@ -1,0 +1,95 @@
+name: ffmpeg
+
+# The programs that make pictures of videos on a Mac that has none. FFmpeg publishes
+# no Mac build, and Homebrew's needs Homebrew, so this builds two files that need only macOS, for
+# Apple silicon and Intel, under the LGPL. A pull request that touches this file builds and tries
+# them; main publishes them, once per TAG. The engine downloads them by their SHA-256, so a new
+# build is a new TAG here first, then those constants.
+
+on:
+  pull_request:
+    paths: [".github/workflows/ffmpeg.yml"]
+  push:
+    branches: [main]
+    paths: [".github/workflows/ffmpeg.yml"]
+
+permissions:
+  contents: read
+
+env:
+  TAG: ffmpeg-9.1
+  # FFmpeg n9.1
+  COMMIT: 74e4393595cf2b5857f0da925c4e0dd74ea306e5
+
+jobs:
+  build:
+    runs-on: macos-15
+    timeout-minutes: 30
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          repository: FFmpeg/FFmpeg
+          ref: ${{ env.COMMIT }}
+
+      - name: Build for both kinds of Mac
+        run: |
+          brew install nasm
+          for arch in arm64 x86_64; do
+            mkdir "build-$arch"
+            (cd "build-$arch" && ../configure --enable-cross-compile --target-os=darwin --arch="$arch" \
+              --cc="clang -arch $arch" --extra-cflags=-mmacosx-version-min=13.3 \
+              --extra-ldflags=-mmacosx-version-min=13.3 --disable-autodetect --enable-zlib \
+              --disable-network --disable-ffplay --disable-doc --disable-debug
+            make -j 4 ffmpeg ffprobe)
+          done
+          for tool in ffmpeg ffprobe; do
+            lipo -create -output "$tool" "build-arm64/$tool" "build-x86_64/$tool"
+            codesign --force --sign - "$tool"
+          done
+
+      - name: Needs nothing but macOS
+        run: |
+          for tool in ffmpeg ffprobe; do
+            for arch in arm64 x86_64; do
+              otool -arch "$arch" -L "$tool"
+              ! otool -arch "$arch" -L "$tool" | tail -n +2 | grep -vE '^[[:space:]]+(/usr/lib/|/System/Library/)'
+            done
+          done
+
+      # macOS writes the videos, as an iPhone does: H.264 and HEVC.
+      - name: Makes pictures of videos
+        run: |
+          ./ffmpeg -loglevel error -f lavfi -i testsrc2=size=1920x1080:duration=5 -q:v 3 plain.mov
+          avconvert --preset Preset1920x1080 --source plain.mov --output h264.mov
+          avconvert --preset PresetHEVC1920x1080 --source plain.mov --output hevc.mov
+          for arch in arm64 x86_64; do
+            for codec in h264 hevc; do
+              arch "-$arch" ./ffprobe -v error -show_entries stream=codec_name:format=duration -of default=nw=1 "$codec.mov" | tee probed.txt
+              grep -q "codec_name=$codec" probed.txt && grep -q "duration=5" probed.txt
+              arch "-$arch" ./ffmpeg -nostdin -y -loglevel error -i "$codec.mov" -vf "fps=1.8,scale=480:-2,tile=3x3" \
+                -frames:v 1 -q:v 5 "$codec-$arch.jpg"
+              test -s "$codec-$arch.jpg"
+            done
+          done
+          ls -l ffmpeg ffprobe
+          shasum -a 256 ffmpeg ffprobe
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: ffmpeg
+          path: |
+            ffmpeg
+            ffprobe
+            *.jpg
+
+      - name: Publish
+        if: github.ref == 'refs/heads/main'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release view "$TAG" -R "$GITHUB_REPOSITORY" && exit 0
+          gh release create "$TAG" ffmpeg ffprobe COPYING.LGPLv2.1 -R "$GITHUB_REPOSITORY" --latest=false \
+            --target "$GITHUB_SHA" --title "$TAG" \
+            --notes "FFmpeg's ffmpeg and ffprobe (https://github.com/FFmpeg/FFmpeg/tree/$COMMIT, LGPL 2.1 or later) as files for any Mac. Ouroboros downloads them to see videos."
