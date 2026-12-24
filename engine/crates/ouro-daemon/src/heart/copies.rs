@@ -131,9 +131,9 @@ struct Note {
     /// It can phone someone now, and its build does so for another machine.
     #[serde(default)]
     takes_phone_calls: bool,
-    /// Its build reads a session for another machine.
+    /// Its build reads and steers a session for another machine.
     #[serde(default)]
-    takes_peeks: bool,
+    takes_session_calls: bool,
     /// The watches it keeps that aren't over. A build that doesn't say takes no call to end one.
     #[serde(default)]
     watches: Option<Vec<String>>,
@@ -855,7 +855,7 @@ impl Copies {
             takes_calls: self.calls.made_here(),
             takes_files: self.calls.made_here(),
             takes_phone_calls: self.calls.made_here() && here.phones,
-            takes_peeks: self.calls.made_here(),
+            takes_session_calls: self.calls.made_here(),
             watches: self.calls.made_here().then_some(watches),
         })
     }

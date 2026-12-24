@@ -73,6 +73,7 @@ pub enum For {
     VoiceCall,
     CancelScheduledTask,
     PeekSession,
+    SteerSession,
 }
 
 impl For {
@@ -82,12 +83,13 @@ impl For {
             Self::VoiceCall => "voice_call",
             Self::CancelScheduledTask => "cancel_scheduled_task",
             Self::PeekSession => "peek_session",
+            Self::SteerSession => "steer_session",
         }
     }
 
-    /// Whether making it twice does no more than making it once, whatever senses are up.
+    /// Whether making the same call twice does no more than making it once, whatever senses are up.
     fn is_safe_again(self) -> bool {
-        matches!(self, Self::CancelScheduledTask | Self::PeekSession)
+        !matches!(self, Self::SendMessage | Self::VoiceCall)
     }
 
     /// That it certainly didn't happen, and why.
@@ -242,17 +244,17 @@ impl Copies {
         self.has_company() && host.is_none_or(|h| !h.is_connected(sense))
     }
 
-    /// `peek_session` with `input`, on the machine that has `sense`, or why it couldn't be read
-    /// there.
-    pub fn peek_there(
+    /// `peek_session` or `steer_session` with `input`, on the machine that has `sense`, or why
+    /// there is no word of it.
+    pub fn in_session_there(
         &self,
+        tool: For,
         sense: &str,
         session: &str,
         trust: Trust,
         input: &Value,
         cancel: &CancelToken,
     ) -> Result<String, String> {
-        let tool = For::PeekSession;
         let (to, on) = self.who_has(tool, sense, false, self.clock.now_ms())?;
         match self.ask_once(tool, (&to, &on), session, trust, input, cancel) {
             End::Said(Ok(said)) => {
@@ -262,6 +264,11 @@ impl Copies {
             }
             End::Said(Err(e)) => Err(format!("{on} has `{sense}`, and said: {}", e.why)),
             End::Never(why) => Err(format!("{on} has `{sense}` and couldn't be asked ({why})")),
+            End::Paused | End::Silent if tool == For::SteerSession => Err(format!(
+                "{on} has `{sense}` and hasn't said whether it passed this on, so it may have. Look \
+                 with `peek_session` before you steer again: once {on} answers, it lists the note \
+                 if it got there"
+            )),
             End::Paused | End::Silent => Err(format!("{on} has `{sense}` and didn't answer")),
         }
     }
@@ -655,8 +662,8 @@ impl Copies {
         let has = |p: &&Peer| p.note.senses.iter().any(|s| s == sense);
         let up = state.peers.values().filter(has).filter(|p| p.alive(now));
         let (able, old): (Vec<_>, Vec<_>) = up.partition(|p| {
-            if tool == For::PeekSession {
-                p.note.takes_peeks
+            if matches!(tool, For::PeekSession | For::SteerSession) {
+                p.note.takes_session_calls
             } else if tool == For::VoiceCall {
                 p.note.takes_phone_calls
             } else if files {
@@ -682,9 +689,9 @@ impl Copies {
                     "{here}. {name} has the voice sense, but it isn't set up to place calls, or its \
                      Ouro is too old to phone for another machine"
                 ),
-                For::PeekSession => format!(
-                    "{here}. {name} has it, but its Ouro is too old to read a session for another \
-                     machine; update it"
+                For::PeekSession | For::SteerSession => format!(
+                    "{here}. {name} has it, but its Ouro is too old to read or steer a session for \
+                     another machine; update it"
                 ),
                 _ => format!(
                     "{here}. {name} has it, but its Ouro is too old to send {}for another machine; \

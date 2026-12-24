@@ -320,7 +320,8 @@ impl OutboundRecorder {
         })
     }
 
-    /// Leaves `guidance` from the agent's session `from` for `session`, and returns its id, the
+    /// Leaves `guidance` from the agent's session `from` for `session`, as its note `nth`, and
+    /// returns its id, the
     /// words its turn reads and how they were kept: `Recorded` in its history for its next turn, or
     /// `Deferred` while a turn holds the session, which the caller then hands them to. Words that
     /// turn never takes are appended when it ends.
@@ -328,11 +329,12 @@ impl OutboundRecorder {
         &self,
         session: &str,
         from: &str,
+        nth: &str,
         guidance: &str,
         sent_at_ms: u64,
     ) -> (String, String, SessionRecord) {
         let text = note_text(from, sent_at_ms, guidance);
-        let id = format!("note:{from}:{}", random_hex(&OsRng, 8));
+        let id = format!("note:{from}:{nth}");
         let record = self.keep(PendingRecord {
             session: session.to_string(),
             delivery_id: id.clone(),
