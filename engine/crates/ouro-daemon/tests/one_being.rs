@@ -907,7 +907,7 @@ fn an_ask_says_what_is_live_on_its_card_and_what_nothing_will_wake() {
         d.run_turn(&req, &model).unwrap();
         turn_context(&model.0.lock().unwrap().pop().unwrap())
     };
-    let idle = "- on this machine, nothing is set to wake me for these and no session or task on them is running: ";
+    let idle = "- on this machine, nothing is set to wake me for these and no session or task on them is running (a lane elsewhere shows only once a watch names its card, so look before starting one): ";
 
     // A card's name inside a longer one, and a watch that is over, are not work on it.
     task(
