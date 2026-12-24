@@ -509,6 +509,10 @@ struct ToolContract {
 /// counts as `true`, so the field can only ask for more trust than Ouro does, never less.
 const NEEDS_FAMILY: &str = "ouro.bot/needs-family";
 
+/// The read-only tool a server lists when it can say whether it is signed in. It answers JSON
+/// whose `authenticated` is true or false.
+const SIGN_IN_CHECK: &str = "auth_status";
+
 impl ToolContract {
     fn of(tool: &Tool, require_approval: bool) -> Self {
         Self {
@@ -2888,6 +2892,39 @@ impl McpClientTools {
             (false, Ok(value)) => Ok(value),
             (false, Err(_)) => Ok(Value::String(outcome.content)),
             (true, _) => Err(outcome.content),
+        })
+    }
+}
+
+impl McpClientTools {
+    /// Asks every connected server that lists [`SIGN_IN_CHECK`] whether it is signed in. By
+    /// server: `{authenticated}`, or `{error}` when it couldn't say.
+    pub fn sign_ins(&self) -> Value {
+        let checks = |tool: &Tool| tool.name == SIGN_IN_CHECK && tool.read_only_hint();
+        let servers: Vec<String> = {
+            let inner = self.lock_inner();
+            let up = inner.slots.iter().filter(|slot| {
+                matches!(slot.state, ServerState::Connected { .. }) && slot.tools.iter().any(checks)
+            });
+            up.map(|slot| slot.entry.name.clone()).collect()
+        };
+        let ask = |server: &str| match self.call(server, SIGN_IN_CHECK, json!({}))? {
+            Ok(said) => Some(match said["authenticated"].as_bool() {
+                Some(yes) => json!({"authenticated": yes}),
+                None => json!({"error": format!("`{SIGN_IN_CHECK}` didn't say")}),
+            }),
+            Err(why) => Some(json!({"error": why})),
+        };
+        std::thread::scope(|scope| {
+            let asked: Vec<_> = servers
+                .iter()
+                .map(|server| (server, scope.spawn(|| ask(server))))
+                .collect();
+            asked
+                .into_iter()
+                .filter_map(|(server, said)| Some((server.clone(), said.join().ok()??)))
+                .collect::<serde_json::Map<_, _>>()
+                .into()
         })
     }
 }

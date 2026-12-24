@@ -13,7 +13,7 @@
 //! in one line, and the next run sends the ones still red. A restart is one since that file was
 //! last written, which every run that told what it had does.
 
-use crate::doctor_fleet::{INFRA, Member, Owner};
+use crate::doctor_fleet::{INFRA, Member, Owner, REPAIRED};
 use crate::doctor_report::{Line, PEER_DARK};
 use ouro_daemon::senses::peers;
 use serde_json::{Value, json};
@@ -62,9 +62,10 @@ fn unread(key: &str, results: &[(Member, Vec<Line>)]) -> bool {
         };
         let reported = m.agent == INFRA || lines.iter().any(|l| l.area == "lanes");
         !reported
-            || lines
-                .iter()
-                .any(|l| l.unread && line.starts_with(&format!("{}:", l.area)))
+            || lines.iter().filter(|l| l.unread).any(|l| match &l.problem {
+                Some(p) if l.ok => line == peers::problem(&l.area, Some(p), ""),
+                _ => line.starts_with(&format!("{}:", l.area)),
+            })
     })
 }
 
@@ -129,10 +130,12 @@ fn to_say<'a>(
 /// Members with the lines read from each.
 type Read = Vec<(Member, Vec<Line>)>;
 
-/// The message the agent gets: each newly red line with its fix, then what cleared.
+/// The message the agent gets: each newly red line with its fix, what cleared, then what doctor
+/// `repaired`, since a repair can change the agent's own files.
 pub(crate) fn message(
     fresh: &[(String, &Member, &Line)],
     cleared: &[String],
+    repaired: &[String],
     told: &BTreeMap<String, String>,
     restart: Option<(u64, Vec<String>)>,
     whole: &str,
@@ -184,6 +187,10 @@ pub(crate) fn message(
             out.push(format!("- {was}"));
         }
     }
+    if !repaired.is_empty() {
+        out.push("Doctor repaired this by itself:".into());
+        out.extend(repaired.iter().map(|r| format!("- {r}")));
+    }
     out.push(format!("The whole picture: {whole}."));
     out.join("\n")
 }
@@ -229,6 +236,13 @@ pub(crate) fn tell(
     let mut told: BTreeMap<String, String> = kept
         .iter()
         .filter_map(|(k, v)| Some((k.clone(), v["says"].as_str().or(v.as_str())?.to_string())))
+        .collect();
+    // Only the first look repairs. An agent elsewhere hears of its own.
+    let repaired: Vec<String> = results
+        .iter()
+        .filter(|(m, _)| m.agent == target)
+        .flat_map(|(_, lines)| lines.iter().filter(|l| l.area == REPAIRED))
+        .map(|l| l.says.clone())
         .collect();
     // The agent's daemon woke it for a dark peer itself, so that line is only said again later.
     for (k, _, l) in news(results, &told).0 {
@@ -305,7 +319,7 @@ pub(crate) fn tell(
         return json!({"agent": target, "sent": false, "new_red": fresh.len(),
             "cleared": cleared.len(), "told_meanwhile": true});
     }
-    if fresh.is_empty() && cleared.is_empty() && starting.is_empty() {
+    if fresh.is_empty() && cleared.is_empty() && starting.is_empty() && repaired.is_empty() {
         heard();
         let recorded = record(&told, &at, &probed);
         return json!({"agent": target, "sent": false, "new_red": 0, "cleared": 0,
@@ -317,7 +331,7 @@ pub(crate) fn tell(
         [(m, _)] => format!("`ouro-v2 doctor --agent {}`", m.agent),
         _ => "`ouro-v2 doctor --all`".into(),
     };
-    let text = message(&fresh, &cleared, &told, restart, &whole);
+    let text = message(&fresh, &cleared, &repaired, &told, restart, &whole);
     let before = std::fs::read(&path).ok();
     let mut next = told;
     for k in &cleared {
@@ -448,7 +462,7 @@ mod tests {
         assert_eq!(fresh.len(), 1);
         assert!(cleared.is_empty());
         assert_eq!(
-            message(&fresh, &cleared, &told, None, "`ouro-v2 doctor --all`"),
+            message(&fresh, &cleared, &[], &told, None, "`ouro-v2 doctor --all`"),
             "Doctor: 1 red line(s) for you. Reminders after 6 hours skip fixes that need a person or have an open owner. You'll hear when a line clears.\n\
              - slugger imessage: latest message 12 min ago, no reply. Fix (agent-runnable): answer the person\n\
              The whole picture: `ouro-v2 doctor --all`."
@@ -473,7 +487,7 @@ mod tests {
         let (fresh, cleared) = news(&green, &told);
         assert!(fresh.is_empty());
         assert_eq!(
-            message(&fresh, &cleared, &told, None, "`ouro-v2 doctor --all`"),
+            message(&fresh, &cleared, &[], &told, None, "`ouro-v2 doctor --all`"),
             "Doctor: cleared, now green:\n\
              - slugger imessage: latest message 12 min ago, no reply\n\
              The whole picture: `ouro-v2 doctor --all`."
@@ -953,6 +967,49 @@ mod tests {
                 red.reverse();
             }
         }
+    }
+
+    #[test]
+    fn a_signed_out_server_clears_only_when_it_says_it_is_signed_in() {
+        let key = |server: &str| {
+            let says = String::from("signed out");
+            (format!("slugger mcp: mcp_signed_out:{server}"), says)
+        };
+        let told = BTreeMap::from([key("odd"), key("web")]);
+        let cleared = |status: &str, sign_ins: Value| {
+            let servers = json!([{"name": "odd", "status": status},
+                                 {"name": "web", "status": status}]);
+            let data = json!({"lanes": {}, "mcp": {"servers": servers, "sign_ins": sign_ins}});
+            let lines = crate::doctor_report::lines(&data);
+            news(&[(member("slugger"), lines)], &told).1
+        };
+        // Not started since a restart, and a daemon that didn't answer.
+        assert!(cleared("pending", json!({})).is_empty());
+        assert!(cleared("connected", Value::Null).is_empty());
+        // One that can't say holds back only itself.
+        let said = json!({"odd": {"error": "timed out"}, "web": {"authenticated": true}});
+        assert_eq!(cleared("connected", said), [key("web").0]);
+    }
+
+    #[test]
+    fn the_agent_hears_what_doctor_repaired_though_nothing_is_red() {
+        let runs = Runs {
+            home: tempfile::tempdir().unwrap(),
+            sent: Default::default(),
+            probe: Default::default(),
+        };
+        let habit = "added frontmatter to habits/x.md (title \"X\", status: paused)";
+        let green = vec![(member("slugger"), vec![line("lanes", true, "ok")])];
+        let mut mended = green.clone();
+        mended[0].1.push(line(REPAIRED, true, habit));
+        assert_eq!(runs.run(None, &mended, &green)["sent"], true);
+        assert_eq!(runs.run(None, &green, &green)["sent"], false);
+        assert_eq!(
+            runs.sent.borrow().as_slice(),
+            [format!(
+                "Doctor repaired this by itself:\n- {habit}\nThe whole picture: `ouro-v2 doctor --agent slugger`."
+            )]
+        );
     }
 
     #[test]

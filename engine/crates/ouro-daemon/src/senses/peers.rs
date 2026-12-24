@@ -50,9 +50,10 @@ pub const SAY_AGAIN: Duration = Duration::from_secs(6 * 60 * 60);
 /// or an update, senses have connected and a scheduled `doctor --tell`, which runs at those
 /// moments too, has spoken. A guess, not measured.
 const STAND_BACK: u32 = 10;
-/// How long the own doctor's run gets: two looks of [`READ_TIMEOUT`] and the agent's turn. Lane
-/// harness-small-fixes chose it on 2026-12-24 as room above those, not from a measurement.
-const TELL_TIMEOUT: Duration = Duration::from_secs(10 * 60);
+/// How long the own doctor's run gets: two looks, each up to 3.5 minutes with `--probe`, and the
+/// agent's turn of up to 5. Lane new-mac-installs-its-own-tools chose it on 2026-12-24 as room
+/// above those, not from a measurement.
+const TELL_TIMEOUT: Duration = Duration::from_secs(15 * 60);
 /// How long a peer's doctor gets to answer, as `ouro-v2 doctor --all` gives one.
 const READ_TIMEOUT: Duration = Duration::from_secs(90);
 /// When this machine's `ouro-v2 doctor --all --tell` last told the agent about each peer, by name.
@@ -512,12 +513,14 @@ pub fn watch_own(
     }
 }
 
-/// Runs this program's `doctor --tell` for the agent at `root`: it tells the agent what is red.
+/// Runs this program's `doctor --probe --fix --tell` for the agent at `root`: it asks each sense,
+/// model and tool server live, makes the safe repairs, and tells the agent what is still red.
 fn tell_own(root: &Path) -> Result<(), String> {
     let me = std::env::current_exe().map_err(|e| e.to_string())?;
     let agent = root.file_stem().unwrap_or_default();
     let mut cmd = Command::new(me);
-    cmd.args(["doctor", "--json", "--bundle"]).arg(root);
+    cmd.args(["doctor", "--probe", "--fix", "--json", "--bundle"])
+        .arg(root);
     cmd.arg("--tell").arg(agent);
     let out = crate::credentials::output_by(&mut cmd, Some(Instant::now() + TELL_TIMEOUT))
         .map_err(|e| e.to_string())?;

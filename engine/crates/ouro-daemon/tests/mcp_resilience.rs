@@ -95,6 +95,15 @@ fn mock_mcp_server() {
                 "capabilities": {"tools": {}},
                 "serverInfo": {"name": "mock", "version": "1.0.0"},
             }),
+            "tools/list" if mode.starts_with("auth:") => json!({"tools": [{
+                "name": "auth_status",
+                "inputSchema": {"type": "object"},
+                "annotations": {"readOnlyHint": mode != "auth:writes"},
+            }]}),
+            "tools/call" if mode.starts_with("auth:") => json!({
+                "content": [{"type": "text", "text": &mode["auth:".len()..]}],
+                "isError": mode == "auth:401",
+            }),
             "tools/list" => json!({"tools": [
                 {
                     "name": "echo",
@@ -920,4 +929,36 @@ fn a_call_the_server_died_during_runs_again_only_when_it_is_safe_to_repeat() {
     let again = call(&mcp, "mcp__writer__poke", "change");
     assert_eq!(again.content, "poke #2: change");
     assert_eq!(calls(writer.path()), ["1 poke", "2 poke"]);
+}
+
+/// Each connected server that can say whether it is signed in is asked. One that can't answer is
+/// not called signed out, and a tool of that name that isn't read-only is never called.
+#[test]
+fn servers_that_can_say_whether_they_are_signed_in_are_asked() {
+    let dir = tempfile::tempdir().unwrap();
+    let entries = [
+        ("in", r#"auth:{"authenticated": true}"#),
+        ("out", r#"auth:{"authenticated": false}"#),
+        ("odd", "auth:hello"),
+        ("refused", "auth:401"),
+        ("writes", "auth:writes"),
+        ("plain", ""),
+    ]
+    .map(|(name, mode)| {
+        let home = dir.path().join(name);
+        std::fs::create_dir_all(&home).unwrap();
+        mock_entry(name, &home, mode)
+    });
+    let mcp = mcp_tools(dir.path(), entries.to_vec(), quick_policy());
+    assert_eq!(mcp.sign_ins(), json!({}), "nothing is started to be asked");
+    mcp.ensure_connected();
+    assert_eq!(
+        mcp.sign_ins(),
+        json!({
+            "in": {"authenticated": true},
+            "out": {"authenticated": false},
+            "odd": {"error": "`auth_status` didn't say"},
+            "refused": {"error": "401"},
+        })
+    );
 }

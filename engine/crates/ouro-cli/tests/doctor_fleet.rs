@@ -95,6 +95,7 @@ fn all_checks_each_agent_where_it_lives() {
         "{text}"
     );
     assert!(root.join("state/media").is_dir(), "the local fix ran");
+    assert!(text.contains("created state/media"), "and says so: {text}");
 }
 
 #[test]

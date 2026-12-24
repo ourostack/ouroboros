@@ -1,0 +1,2 @@
+- An agent on `ouro-v2` now finds and repairs its own faults with nothing to set up. About every 40 minutes its daemon asks each sense, model and tool server live, makes the safe repairs, and tells the agent what it repaired and what is still red. A scheduled doctor job someone added still works, and the daemon stays quiet while it does.
+- `ouro-v2 doctor --probe` now says when a tool server is running but signed out, for servers that have a read-only `auth_status` tool. A check that fails says it couldn't check.

@@ -33,6 +33,8 @@ fn time_to_answer(mode: Mode) -> Duration {
     let waits = ouro_providers::RetryPolicy::default().max_wait_ms;
     Duration::from_secs(REMOTE_SECONDS) + Duration::from_millis(if mode.probe { waits } else { 0 })
 }
+/// The area of a line that says what `--fix` repaired.
+pub(crate) const REPAIRED: &str = "fixed";
 const DEFAULT_REMOTE_BINARY: &str = "~/.local/bin/ouro-v2";
 
 /// One agent in `fleet.json`.
@@ -380,6 +382,8 @@ pub(crate) fn lines_of_outcome(m: &Member, outcome: &Value) -> Vec<Line> {
         )];
     }
     let mut lines = doctor_report::lines(data);
+    let did = data["fix"]["did"].as_array().into_iter().flatten();
+    lines.extend(did.filter_map(|d| Some(Line::green(REPAIRED, d.as_str()?))));
     if data.get("senses").is_none() {
         let host = m.ssh.as_deref().unwrap_or("this machine");
         lines.insert(
