@@ -116,6 +116,7 @@ pub use mcp_bridge::{
 #[cfg(windows)]
 pub use ouro_sandbox::observe_foreground_exit;
 pub use ouro_sandbox::{booted_at, holds_lock, stop_foreground, stop_if_told, watch_for_stop};
+pub use proprioception::now_board::{SessionWith, who_sessions_are_with};
 pub use providers::{
     DeferredLaneExecutor, LaneExecutorRegistry, build_lane_executor, lanes_share_executor,
     model_offer_diagnostics, parse_lane_fallbacks, provider_settings,
@@ -674,8 +675,6 @@ pub struct Daemon {
     instructions: Arc<str>,
     clock: Arc<dyn Clock>,
     redactor: Arc<SecretRedactor>,
-    /// The board last left for this agent's Family peers.
-    board_left: Mutex<peer_board::Left>,
     sink: Arc<surface_usage::LedgerSink>,
     /// Probed lazily on first tool/doctor use so cold daemon boot stays fast.
     sandbox: OnceLock<Arc<Sandbox>>,
@@ -709,7 +708,9 @@ pub struct Daemon {
     live_lanes: Mutex<Arc<providers::LiveLanes>>,
     /// How the daemon's own lane looked up its credential (`--allow-env`), so a lane built later
     /// looks its credential up the same way. It never keeps an inline secret.
-    lane_lookup: Mutex<CredentialLookup>,
+    lane_lookup: Mutex<Option<CredentialLookup>>,
+    /// The lanes that started on an executor this daemon was handed.
+    handed_lanes: std::sync::OnceLock<Vec<LaneName>>,
     /// Shared runner slot populated once `SharedState` initializes (uses `Weak` to avoid cycles).
     habit_runner_slot: HabitRunnerSlot,
     /// Whether this process is the agent's daemon. A command that runs one turn itself isn't.
@@ -1867,7 +1868,6 @@ impl Daemon {
             instructions: STATIC_INSTRUCTIONS.into(),
             clock,
             redactor,
-            board_left: Mutex::default(),
             sink: Arc::clone(&sink),
             sandbox: OnceLock::new(),
             credentials,
@@ -1883,7 +1883,8 @@ impl Daemon {
             session_locks: Arc::new(Mutex::new(HashMap::new())),
             steering: Arc::new(Steering::new(sense_host, sink)),
             lanes,
-            lane_lookup: Mutex::new(CredentialLookup::default()),
+            lane_lookup: Mutex::new(None),
+            handed_lanes: std::sync::OnceLock::new(),
             habit_runner_slot: HabitRunnerSlot::new(),
             serves: AtomicBool::new(false),
             stopping: CancelToken::new(),
@@ -1931,12 +1932,16 @@ impl Daemon {
         } else if lanes_share_executor(agent) {
             Some(Arc::clone(&executor))
         } else {
-            let lookup = self
-                .lane_lookup
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
+            let lookup = self.stored_lookup().unwrap_or_default();
             Some(self.make_deferred_executor(other, &lookup))
         };
+        self.handed_lanes.get_or_init(|| {
+            if lanes_share_executor(agent) {
+                vec![lane, other]
+            } else {
+                vec![lane]
+            }
+        });
         match (lane, other_executor) {
             (LaneName::Outward, Some(inner)) => {
                 LaneExecutorRegistry::new(executor).with_inner(inner)
@@ -1965,6 +1970,16 @@ impl Daemon {
             .sense_host
             .lock()
             .unwrap_or_else(PoisonError::into_inner) = Some(host);
+    }
+
+    /// What a message sent now carries to each Family agent beside its words, under `boards` by
+    /// DID, with the agents' `names` and what `senses.a2a.keepOffBoard` keeps off (`kept_off`).
+    pub fn peer_board(&self) -> Value {
+        let bundle = self.bundle();
+        let hours = bundle.agent.context.now_board_hours;
+        let arc = self.arc_store().ok();
+        let now = self.clock.now_ms();
+        peer_board::made(bundle.root(), arc.as_ref(), hours, now, &self.redactor)
     }
 
     pub fn detach_sense_host(&self) {
@@ -2252,6 +2267,7 @@ impl Daemon {
             base_tools: Arc::downgrade(&base_tools),
             exporter: Arc::downgrade(&exporter),
             steering: Arc::clone(&self.steering),
+            copies: Arc::clone(&self.copies),
         });
         self.habit_runner_slot.set(runner);
         let shared = Arc::new(SharedState {
@@ -2497,7 +2513,8 @@ impl Daemon {
         *self
             .lane_lookup
             .lock()
-            .unwrap_or_else(PoisonError::into_inner) = providers::lookup_without_inline(lookup);
+            .unwrap_or_else(PoisonError::into_inner) =
+            Some(providers::lookup_without_inline(lookup));
         let transport: Arc<dyn HttpTransport> =
             Arc::new(UreqTransport::new(&TransportConfig::default()));
         build_lane_executor(
@@ -2522,8 +2539,18 @@ impl Daemon {
         *self
             .lane_lookup
             .lock()
-            .unwrap_or_else(PoisonError::into_inner) = providers::lookup_without_inline(lookup);
+            .unwrap_or_else(PoisonError::into_inner) =
+            Some(providers::lookup_without_inline(lookup));
         self.make_deferred_executor(lane, lookup)
+    }
+
+    /// How this daemon's lanes look up stored credentials; `None` when none of them does, as with
+    /// `--synthetic`.
+    fn stored_lookup(&self) -> Option<CredentialLookup> {
+        self.lane_lookup
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
     }
 
     fn make_deferred_executor(
@@ -3281,10 +3308,10 @@ impl Daemon {
         Ok(turns)
     }
 
-    /// Settles a turn gone on with after a restart that then failed. Nobody waits for its reply any
-    /// more, so the agent is told, unless someone stopped the turn. One that failed before it
-    /// started is left for the next start.
-    pub(crate) fn resumed_turn_failed(&self, req: &TurnRequest, error: &DaemonError) -> Result<()> {
+    /// Settles a failed turn that nobody waits for any more: its client has gone, or it went on
+    /// after a restart. The agent is told, unless someone stopped the turn. One that failed before
+    /// it started is left for the next start.
+    pub(crate) fn unheard_turn_failed(&self, req: &TurnRequest, error: &DaemonError) -> Result<()> {
         let Some(key) = &req.inbound_key else {
             return Ok(());
         };
@@ -4674,15 +4701,70 @@ impl Daemon {
         configured: &ouro_mind::AgentConfig,
         now: u64,
     ) {
-        let lookup = providers::lookup_without_inline(
-            &self
-                .lane_lookup
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner),
-        );
-        let next = Arc::new(live.edited(configured, |lane| {
+        let lookup = self.stored_lookup().unwrap_or_default();
+        self.install_lanes(live.edited(configured, |lane| {
             self.deferred_executor_for(lane, configured, &lookup)
         }));
+        let named = |lane: LaneName| {
+            let l = configured.lane(lane);
+            format!(
+                "{}/{}",
+                l.provider.as_deref().unwrap_or("-"),
+                l.model.as_deref().unwrap_or("-")
+            )
+        };
+        self.sink.emit(
+            TelemetryEvent::new("daemon", "lanes_reloaded", Level::Info, now)
+                .attr("outward", named(LaneName::Outward))
+                .attr("inner", named(LaneName::Inner)),
+        );
+    }
+
+    /// Makes the next turns read `provider`'s stored credential again, because it was replaced or
+    /// removed, and names the lanes that use it. A turn running now finishes on the one it started
+    /// with. A lane given its credential at `up` gives that one up for the stored one.
+    pub fn reload_credential(&self, provider: &str) -> Vec<&'static str> {
+        // `refresh_bundle` holds this while it replaces the lanes.
+        let _watcher = self.watcher.lock().unwrap_or_else(PoisonError::into_inner);
+        self.credentials.forget(provider);
+        let live = self.live_lanes();
+        let lookup = self.stored_lookup();
+        // A lane still on a model that reads no stored credential, as with `--synthetic`, keeps it.
+        let reads_stored = |lane: LaneName| {
+            lookup.is_some()
+                || live.executor(lane).is_some()
+                || self
+                    .handed_lanes
+                    .get()
+                    .is_some_and(|handed| !handed.contains(&lane))
+        };
+        self.install_lanes(live.rebuilt_for(provider, |lane| {
+            reads_stored(lane).then(|| {
+                let lookup = lookup.clone().unwrap_or_default();
+                self.deferred_executor_for(lane, &live.agent, &lookup)
+            })
+        }));
+        let lanes: Vec<&str> = [LaneName::Outward, LaneName::Inner]
+            .into_iter()
+            .filter(|lane| live.uses(*lane, provider) && reads_stored(*lane))
+            .map(LaneName::as_str)
+            .collect();
+        self.sink.emit(
+            TelemetryEvent::new(
+                "daemon",
+                "credential_reloaded",
+                Level::Info,
+                self.clock.now_ms(),
+            )
+            .attr("provider", provider)
+            .attr("lanes", lanes.join(",")),
+        );
+        lanes
+    }
+
+    /// Makes `next` the lanes of the turns that start from now on.
+    fn install_lanes(&self, next: providers::LiveLanes) {
+        let next = Arc::new(next);
         *self
             .live_lanes
             .lock()
@@ -4697,7 +4779,7 @@ impl Daemon {
                 .executor(LaneName::Outward)
                 .unwrap_or_else(|| lanes.executor(LaneName::Outward));
             let mut updated = LaneExecutorRegistry::new(Arc::clone(&outward));
-            if configured.inner.is_complete() {
+            if next.agent.lane(LaneName::Inner).is_complete() {
                 updated = updated.with_inner(
                     next.executor(LaneName::Inner)
                         .unwrap_or_else(|| lanes.executor(LaneName::Inner)),
@@ -4705,19 +4787,6 @@ impl Daemon {
             }
             *lanes = updated;
         }
-        let named = |lane: LaneName| {
-            let l = configured.lane(lane);
-            format!(
-                "{}/{}",
-                l.provider.as_deref().unwrap_or("-"),
-                l.model.as_deref().unwrap_or("-")
-            )
-        };
-        self.sink.emit(
-            TelemetryEvent::new("daemon", "lanes_reloaded", Level::Info, now)
-                .attr("outward", named(LaneName::Outward))
-                .attr("inner", named(LaneName::Inner)),
-        );
     }
 
     /// The lanes a turn starts on now.
@@ -4926,6 +4995,7 @@ impl Daemon {
     ) -> proprioception::now_board::View<'a> {
         proprioception::now_board::View {
             arc,
+            copies: self.copies(),
             bundle_root: self.bundle().root(),
             steering: &self.steering,
             session,
@@ -5363,16 +5433,15 @@ impl Daemon {
         let req = self.canonical_request(req);
         let key = req.inbound_key.as_deref().unwrap_or_default();
         let arc = self.arc_store()?;
-        let Some(turn) = arc.turn_attempt(key)? else {
+        let Some(turn) = arc.poll_turn_attempt(key)? else {
             return Ok(Some(report(key, "not_recorded", "")));
         };
-        match (turn.status, turn.last_error) {
-            (ouro_arc::TurnStatus::Running, _) | (ouro_arc::TurnStatus::Pending, None) => {
-                return Ok(None);
-            }
-            // One that was stopped is completed, with why.
-            (_, Some(why)) => return Ok(Some(report(key, "abandoned", &why))),
-            _ => {}
+        if turn.is_in_progress() {
+            return Ok(None);
+        }
+        // One that was stopped is completed, with why.
+        if let Some(why) = turn.last_error {
+            return Ok(Some(report(key, "abandoned", &why)));
         }
         let mut history = self.load_history(&req.session)?;
         let mut ended = match resume::find(&arc, &req, key, &mut history)? {
@@ -5698,16 +5767,8 @@ impl Daemon {
         let mut checkpoint = |history: &[Message]| {
             note_ran(history);
             if self.checkpoint_history(&req.session, &stored(looped.saved(history)), &history_gen) {
-                let view = self.view(req, &shared.arc, &req.session);
-                view.saved(self.clock.now_ms());
-                let serves = desk.as_ref().map(|desk| &desk.serves);
-                peer_board::publish(
-                    &view,
-                    self.clock.now_ms(),
-                    &self.redactor,
-                    serves,
-                    &self.board_left,
-                );
+                self.view(req, &shared.arc, &req.session)
+                    .saved(self.clock.now_ms());
             }
         };
         let own_jobs = OwnJobs::of_turn(

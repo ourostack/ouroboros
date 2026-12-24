@@ -57,7 +57,7 @@ fn two_peers() -> serde_json::Value {
     json!({"peers": [
         {"name": "Ouroboros", "did": "did:key:z6MkA", "url": MINI},
         {"name": "The Butler", "did": "did:key:z6MkB", "url": "https://sanctuary.tail.ts.net:18941/a2a"},
-        {"did": "did:key:z6MkC", "relayHandle": "c", "relaySendCredential": "secret"},
+        {"did": "did:key:z6MkC", "name": "relay only"},
         {"did": "did:key:z6MkD", "url": "not a url"},
     ]})
 }
@@ -614,14 +614,21 @@ fn a_peers_red_doctor_line_wakes_the_agent_once_and_doctor_says_when_it_was_read
     assert!(both[1].prompt.contains("- sync: not pushed"));
     assert!(!both[1].prompt.contains("- teams"));
     assert_eq!(round(Ok(vec![green])).len(), 2);
-    assert_eq!(round(Ok(vec![older.clone()])).len(), 3);
+    let required = json!({"area":"custody","ok":false,"says":"login unverified",
+        "actor":"human-required","fix":"check before unattended login"});
+    let mixed = vec![older, required];
+    let returned = round(Ok(mixed.clone()));
+    assert_eq!(returned.len(), 3);
+    assert!(returned[2].prompt.contains("- custody: login unverified"));
+    assert!(returned[2].prompt.contains("need a person"));
 
-    // Hours on, what is still red is said again, once.
+    // The persisted peer record remembers both, but only the actionable line wakes it again.
     clock.advance((SAY_AGAIN - READ_EVERY).as_millis() as u64);
-    let again = round(Ok(vec![older.clone()]));
+    let again = round(Ok(mixed.clone()));
     assert_eq!(again.len(), 4);
     assert!(again[3].prompt.contains("- teams: still red, latest"));
-    assert_eq!(round(Ok(vec![older.clone()])).len(), 4);
+    assert!(!again[3].prompt.contains("- custody:"));
+    assert_eq!(round(Ok(mixed)).len(), 4);
 
     // This machine's fleet doctor just told the agent about it, so it isn't read again.
     let before = asked.borrow().len();

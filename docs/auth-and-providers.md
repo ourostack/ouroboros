@@ -105,7 +105,7 @@ Inbound attachment descriptions (including Teams screenshots) and `describe_imag
 
 When the selected provider is MiniMax and its chat model lacks native vision, its existing VLM endpoint uses that same agent's MiniMax credential. Other non-vision models return an explicit unsupported-model error with **human-choice** guidance to select a vision-capable outward model. Authentication, provider and incomplete-response failures remain visible; image understanding never silently switches providers.
 
-`ouro use` changes the provider/model choice in `agent.json`. It does not create or update credentials.
+`ouro use` changes the provider/model choice in `agent.json`. It does not create or update credentials. For an agent on ouro-v2 it runs `ouro-v2 models --use`, which always tests the model first, so `--force` works only for agents on v1. ouro-v2 syncs its own agents' bundles, so `ouro use` runs no bundle sync for them.
 
 ### Automatic provider fallback
 
@@ -519,7 +519,7 @@ This read-only path is for an agent in `%USERPROFILE%\AgentBundles\<agent>.ouro`
 2. Under the **same Windows account and loaded profile** that will run v2, run `ouro vault unlock --agent <agent> --store windows-dpapi` using the `ouro.cmd` in `%ProgramFiles%\Ouro\node_modules\.bin`. Enter the vault unlock at the hidden prompt. Provision once per Windows profile; copying a DPAPI file from another host or user does not unlock it.
 3. Run `ouro-v2 doctor --bundle <bundle> --probe`. A green custody line means v2 read a compatible token from the vault. The separate lane probe says whether the provider answered. If the read fails, check the installed reader and the DPAPI unlock under the daemon's account before replacing provider credentials.
 
-The daemon passes the unlock to the installed reader over a private pipe and keeps the returned token in memory. Restart v2 after rotating the provider token. If the vault rejects the saved unlock, v2 honors the same rejection record as v1; rerun `ouro vault unlock` to verify and save the correct unlock. The reader does not store a provider token in the Windows profile or re-seed the keychain. DPAPI protects the unlock from other accounts, not arbitrary software running as the same user; run the copy as its own non-admin account, and do not give its tools access to the profile outside the bundle. This is not a Windows sandbox or unattended service installer.
+The daemon passes the unlock to the installed reader over a private pipe and keeps the returned token in memory. After rotating the provider token, run `ouro-v2 auth --bundle <bundle> --provider github-copilot --from-vault`: the daemon reads the new one from its next turn, with no restart. If the vault rejects the saved unlock, v2 honors the same rejection record as v1; rerun `ouro vault unlock` to verify and save the correct unlock. The reader does not store a provider token in the Windows profile or re-seed the keychain. DPAPI protects the unlock from other accounts, not arbitrary software running as the same user; run the copy as its own non-admin account, and do not give its tools access to the profile outside the bundle. This is not a Windows sandbox or unattended service installer.
 
 ### GitHub Copilot on Mac and Linux v2, when the keychain loses it
 
@@ -528,6 +528,12 @@ The daemon passes the unlock to the installed reader over a private pipe and kee
 If the read fails, `ouro-v2 doctor --probe` turns the custody line red with the reason. Run `ouro vault provider-credential --agent <agent> | wc -c` under the account running the copy: it says why on stderr without showing the credential. A missing unlock is fixed with `ouro vault unlock --agent <agent>`; a missing item, with `ouro auth --agent <agent> --provider github-copilot`. Other providers aren't read this way yet.
 
 The other way works too: `ouro-v2 auth --provider github-copilot --credential-stdin` stores the credential in the keychain, then saves a copy in the vault through `ouro vault provider-credential --agent <agent> --save-from /dev/stdin`, so a later reset finds it there. Its answer says whether the copy was saved; when it wasn't, the keychain still has the credential, and running the same `ouro-v2 auth` again once the vault can be unlocked saves the copy. The vault's Copilot record keeps a token and a base URL only, so a credential with another field, such as an integration id, is kept in the keychain and not saved to the vault. Windows doesn't save to the vault this way yet.
+
+### Replacing a v2 agent's credential while it runs
+
+`ouro-v2 auth --provider <provider> --credential-stdin` stores the new credential and tells the agent's running daemon, which uses it from the next turn. A turn already running finishes on the old one. `--delete` tells the daemon too. The answer's `daemon` field says `reloaded`, `not-running` (the next start reads the new one) or `needs-restart` with the restart command, for a daemon too old to be told or one that didn't answer.
+
+When the new GitHub Copilot credential is already in the vault, say because someone signed in with `ouro auth` or on another Mac, `ouro-v2 auth --provider github-copilot --from-vault` replaces this machine's copy with the vault's and tells the daemon the same way. It only reads the vault. If the vault can't be read or has no item, this machine's copy stays as it was. v2 can't read other providers from the vault yet.
 
 ### A v2 agent's A2A key, when its machine loses it
 

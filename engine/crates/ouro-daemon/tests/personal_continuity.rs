@@ -214,7 +214,7 @@ fn friend_context_leaves_promises_to_the_board_and_never_injects_notes() {
 }
 
 #[test]
-fn a_promise_is_linked_to_the_work_that_keeps_it_and_closes_when_that_is_done() {
+fn a_promise_linked_to_a_card_stays_open_when_the_card_is_done_until_they_are_told() {
     let dir = tempfile::tempdir().unwrap();
     let h = Harness::new(dir.path());
     let card = |status: &str| {
@@ -259,15 +259,18 @@ fn a_promise_is_linked_to_the_work_that_keeps_it_and_closes_when_that_is_done() 
     assert_eq!(stored(id)["keptBy"], "site/launch");
     assert_eq!(stored(id)["status"], "pending");
 
-    // Linking to work already done closes the promise there and then, with that as its evidence.
+    // A done card shows the work is finished, not that Jordan knows.
     card("done");
-    assert_eq!(stored(id)["status"], "pending");
-    h.ok("track_promise", link(id));
-    assert_eq!(stored(id)["status"], "kept");
     assert_eq!(
-        stored(id)["latestNote"],
-        "card site/launch done, updated 2026-12-10"
+        h.ok("track_promise", link(id))["next"],
+        "card site/launch done, updated 2026-12-10: tell them, then `close` it"
     );
+    assert_eq!(stored(id)["status"], "pending");
+    h.ok(
+        "track_promise",
+        json!({"action": "close", "id": id, "outcome": "kept"}),
+    );
+    assert_eq!(stored(id)["status"], "kept");
     let closed = h.call("track_promise", link(id)).unwrap_err();
     assert!(
         closed.contains("is closed, and `link` is for open ones"),

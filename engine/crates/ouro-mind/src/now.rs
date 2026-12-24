@@ -62,7 +62,7 @@ pub struct Due {
     /// The day it is due, `YYYY-MM-DD`, when it has one.
     pub day: Option<String>,
     pub overdue: bool,
-    /// Why nothing is keeping it, or `None` while something is.
+    /// Why it is mine to act on now, or `None` while something is keeping it.
     pub unkept: Option<String>,
 }
 
@@ -127,6 +127,8 @@ pub struct NowBoard {
     pub asked: Vec<Asked>,
     /// Each card and task in `asked`, where only Family reads.
     pub work: Vec<Work>,
+    /// The standing watches that name no card, so may cover any in `work`.
+    pub unnamed: Vec<String>,
     pub due: Vec<Due>,
     /// The people the board mentions, in their own time: `Sam: Sun 20 Dec 6:30am, morning, ...`.
     pub people: Vec<String>,
@@ -198,7 +200,19 @@ impl NowBoard {
         out.extend(live.iter().map(|w| format!("- on {}", w.line())));
         if !idle.is_empty() {
             let idle: Vec<String> = idle.iter().map(|w| w.line()).collect();
-            out.push(format!("{IDLE}{}", idle.join("; ")));
+            let watches: Vec<String> = self
+                .unnamed
+                .iter()
+                .map(|w| format!("\"{}\"", gist(w)))
+                .collect();
+            let idle = idle.join("; ");
+            out.push(match watches.is_empty() {
+                true => format!("{IDLE}{idle}"),
+                false => format!(
+                    "{UNSURE}{}. Look before starting one: {idle}",
+                    watches.join(", ")
+                ),
+            });
         }
         for d in &self.due {
             let when = match &d.day {
@@ -310,8 +324,12 @@ impl Work {
                 format!("{} {} ago{said}", clean(&e.session), ago(e.ago_ms))
             })
             .collect();
-        let ended = (!ended.is_empty())
-            .then(|| format!("ended, with nothing set to wake them: {}", ended.join(", ")));
+        let ended = (!ended.is_empty()).then(|| {
+            format!(
+                "ended, and no watch or task names them: {}",
+                ended.join(", ")
+            )
+        });
         let parts: Vec<String> = running.chain(wakes).chain(ended).collect();
         match parts.is_empty() {
             true => clean(&self.id),
@@ -322,12 +340,16 @@ impl Work {
 
 /// Before the cards and tasks that have nothing live on them. It names what it can't see, so that
 /// a lane working elsewhere isn't started twice.
-const IDLE: &str = "- on this machine, nothing is set to wake me for these and no session or task \
-     on them is running (a lane elsewhere shows only once a watch names its card, so look before \
-     starting one): ";
+const IDLE: &str = "- nothing I can see is set to wake me for these, and no session or task on this \
+     machine is running on them (a lane elsewhere shows only once a watch names its card, so look \
+     before starting one): ";
+
+/// Before them when a watch that names no card may cover some.
+const UNSURE: &str = "- I can't tell whether these are covered: no session or task on this machine \
+     is running on them and no watch names them, but these watches name no card and may cover some: ";
 
 /// `s` on one line, cut to [`GIST_CHARS`].
-fn gist(s: &str) -> String {
+pub fn gist(s: &str) -> String {
     let flat = clean(s);
     if flat.chars().count() <= GIST_CHARS {
         return flat;
@@ -338,8 +360,8 @@ fn gist(s: &str) -> String {
 }
 
 /// What to do about the promises nothing is keeping.
-const UNKEPT_NEXT: &str = "- a promise nothing is set to keep stays here until I `link` it to the \
-     card or one-time task that keeps it, or `close` it with how it ended (track_promise)";
+const UNKEPT_NEXT: &str = "- a promise stays here until I `link` it to the card or one-time task \
+     that will keep it, or `close` it with how it ended (track_promise)";
 
 /// How the news a running turn gets between steps starts.
 pub const NEWS_PREFIX: &str = "[harness: now]";
@@ -426,12 +448,20 @@ mod tests {
             lines,
             [
                 "- Pat asked: \"book it\"; due 2026-12-24; on trips/boat [a1]",
-                "- on site/film (script is running; \"the job exits\" wakes me; \"Ring Sam\" wakes me in 7h; ended, with nothing set to wake them: art 1m ago, ink 2m ago)",
+                "- on site/film (script is running; \"the job exits\" wakes me; \"Ring Sam\" wakes me in 7h; ended, and no watch or task names them: art 1m ago, ink 2m ago)",
                 &format!(
-                    "{IDLE}trips/boat (ended, with nothing set to wake them: looks 3h ago, without a word); site/launch"
+                    "{IDLE}trips/boat (ended, and no watch or task names them: looks 3h ago, without a word); site/launch"
                 ),
             ]
         );
+        let board = NowBoard {
+            unnamed: vec!["on mini: a lane needs a move".into()],
+            ..board
+        };
+        let text = board.render().unwrap();
+        assert!(text.ends_with(&format!(
+            "{UNSURE}\"on mini: a lane needs a move\". Look before starting one: trips/boat (ended, and no watch or task names them: looks 3h ago, without a word); site/launch"
+        )), "{text}");
     }
 
     #[test]

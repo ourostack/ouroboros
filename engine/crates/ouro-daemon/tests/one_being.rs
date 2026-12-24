@@ -671,6 +671,14 @@ fn an_intention_from_april_is_on_every_turn_until_it_is_kept_or_said_to_have_end
         "{seen}"
     );
 
+    // Nor does a finished card end it.
+    card("done");
+    let seen = board();
+    assert!(
+        seen.contains("card site/article done") && seen.contains("`close` it with how it ended"),
+        "{seen}"
+    );
+
     // Ending it takes a reason, and the record keeps both.
     let silent = track(json!({"action": "close", "id": "int-article", "outcome": "moot"}));
     assert!(
@@ -907,7 +915,7 @@ fn an_ask_says_what_is_live_on_its_card_and_what_nothing_will_wake() {
         d.run_turn(&req, &model).unwrap();
         turn_context(&model.0.lock().unwrap().pop().unwrap())
     };
-    let idle = "- on this machine, nothing is set to wake me for these and no session or task on them is running (a lane elsewhere shows only once a watch names its card, so look before starting one): ";
+    let idle = "- nothing I can see is set to wake me for these, and no session or task on this machine is running on them (a lane elsewhere shows only once a watch names its card, so look before starting one): ";
 
     // A card's name inside a longer one, and a watch that is over, are not work on it.
     task(
@@ -923,7 +931,7 @@ fn an_ask_says_what_is_live_on_its_card_and_what_nothing_will_wake() {
         "{seen}"
     );
     let line = format!(
-        "{idle}site/film (ended, with nothing set to wake them: look 1h ago, without a word); site/launch (ended, with nothing set to wake them: posters 1h ago, without a word)"
+        "{idle}site/film (ended, and no watch or task names them: look 1h ago, without a word); site/launch (ended, and no watch or task names them: posters 1h ago, without a word)"
     );
     assert!(seen.contains(&line), "{seen}");
 
@@ -942,8 +950,8 @@ fn an_ask_says_what_is_live_on_its_card_and_what_nothing_will_wake() {
     );
     let seen = board(Trust::Family);
     for line in [
-        "- on site/film (\"The script session ended. Read card site/film.\" wakes me; ended, with nothing set to wake them: look 2h ago, without a word)",
-        "- on site/launch (\"Ring the venue\" wakes me in 3h; ended, with nothing set to wake them: posters 2h ago, without a word)",
+        "- on site/film (\"The script session ended. Read card site/film.\" wakes me; ended, and no watch or task names them: look 2h ago, without a word)",
+        "- on site/launch (\"Ring the venue\" wakes me in 3h; ended, and no watch or task names them: posters 2h ago, without a word)",
     ] {
         assert!(seen.contains(line), "{seen}");
     }
@@ -998,7 +1006,7 @@ fn an_ask_says_what_is_live_on_its_card_and_what_nothing_will_wake() {
             {"type": "tool_use", "id": "2", "name": "rest", "input": {"reason": "sent it"}}]},
     ]);
     write(&root, "state/sessions/look.history.json", &sent.to_string());
-    assert!(board(Trust::Family).contains("wake them: look 7h ago)"));
+    assert!(board(Trust::Family).contains("names them: look 7h ago)"));
 
     // One that runs shows from its first step, though it began before the ask and has no history.
     let (model, started, release) = drafting();
@@ -2411,7 +2419,6 @@ fn know_peer_as(root: &Path, trust: &str, dids: &[&str]) {
 fn a_family_agent_gets_the_cards_i_am_working_on_with_what_people_said_there() {
     let dir = tempfile::tempdir().unwrap();
     let root = bundle(dir.path());
-    let file = root.join("state/senses/a2a/board.json");
     let d = Daemon::open(&root).unwrap();
     let body = "**Next step:** Book the boat.\n\nPat: \"no boats before noon please\".\n\n\
                 | Step | State |\n|---|---|\n| pay | blocked |\n| pick | delivered |\n";
@@ -2430,14 +2437,11 @@ fn a_family_agent_gets_the_cards_i_am_working_on_with_what_people_said_there() {
     old.set_modified(long_ago).unwrap();
 
     // Nobody to show it to, then a peer that is only a friend, then one in Family.
-    asked(&d, OWNER_CHAT, Trust::Family, "hi");
+    assert_eq!(d.peer_board()["boards"], json!({}));
     know_peer(&root, "friend");
-    asked(&d, OWNER_CHAT, Trust::Family, "hi");
-    assert!(!file.exists());
+    assert_eq!(d.peer_board()["boards"], json!({}));
     know_peer(&root, "family");
-    asked(&d, OWNER_CHAT, Trust::Family, "hi");
-    let left: serde_json::Value =
-        serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
+    let left = d.peer_board();
     let mut cards = left["boards"][PEER]["cards"].as_array().unwrap().clone();
     cards.sort_by_key(|c| c["id"].to_string());
     assert_eq!(cards.len(), 2, "{left}");
@@ -2452,8 +2456,7 @@ fn a_family_agent_gets_the_cards_i_am_working_on_with_what_people_said_there() {
 
     // No longer Family: the next message carries nothing.
     know_peer(&root, "friend");
-    asked(&d, OWNER_CHAT, Trust::Family, "hi");
-    assert!(!file.exists());
+    assert_eq!(d.peer_board()["boards"], json!({}));
 }
 
 #[test]
@@ -2529,7 +2532,7 @@ fn a_peers_board_shows_in_its_chat_and_its_cards_come_up_where_they_matter() {
 
 /// Only the words of people both agents serve cross, and nothing else on the line they are on.
 #[test]
-fn a_board_quotes_only_people_the_peer_serves_too_and_is_written_only_when_something_changed() {
+fn a_board_quotes_only_people_the_peer_serves_too() {
     let dir = tempfile::tempdir().unwrap();
     let root = bundle(dir.path());
     let person = |name: &str, trust: &str, id: &str| {
@@ -2582,12 +2585,7 @@ fn a_board_quotes_only_people_the_peer_serves_too_and_is_written_only_when_somet
         PEER,
         json!({"cards": [], "serves": [mark("noor@example.com"), mark("kit1@example.com")]}),
     );
-    let file = root.join("state/senses/a2a/board.json");
-    let left = || -> serde_json::Value {
-        serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap()
-    };
-    asked(&d, OWNER_CHAT, Trust::Family, "hi");
-    let board = left()["boards"][PEER].clone();
+    let board = d.peer_board()["boards"][PEER].clone();
     assert_eq!(
         board["cards"][0]["said"],
         json!(["Noor: \"no boats before noon\"", "Noor: \"yes to that\""])
@@ -2602,14 +2600,6 @@ fn a_board_quotes_only_people_the_peer_serves_too_and_is_written_only_when_somet
     let serves = board["serves"].as_array().unwrap();
     assert!(serves.contains(&json!(mark("ines@example.com"))));
     assert!(!serves.contains(&json!(mark("kit2@example.com"))));
-
-    // Nothing changed, so nothing is written, until a card does.
-    write(&root, "state/senses/a2a/board.json", "{}");
-    asked(&d, OWNER_CHAT, Trust::Family, "hi");
-    assert_eq!(left(), json!({}));
-    write(&root, "desk/home/boat/log.md", "Paid.\n");
-    asked(&d, OWNER_CHAT, Trust::Family, "hi");
-    assert_eq!(left()["boards"][PEER]["cards"][0]["id"], "home/boat");
 }
 
 /// A friend has one board however many DIDs it signs as, and a DID it no longer has shows none.
@@ -2891,17 +2881,12 @@ fn a_limit_reaches_the_family_agents_who_serve_the_same_person() {
     assert!(!seen.contains("no one the peer serves"), "{seen}");
 
     // Its own go out with its board; a peer's never do.
-    let file = root.join("state/senses/a2a/board.json");
-    let left = || -> serde_json::Value {
-        let left = std::fs::read_to_string(&file).unwrap();
-        serde_json::from_str::<serde_json::Value>(&left).unwrap()["boards"][PEER]["limits"].clone()
-    };
+    let left = || d.peer_board()["boards"][PEER]["limits"].clone();
     assert_eq!(
         left(),
         json!([{"about": "Pat", "text": DEFERRED}, {"about": "Pat", "text": "not on Sundays"}])
     );
     impressions(&root, "a", json!([pat("not on Sundays")]));
-    context();
     assert_eq!(left(), json!([{"about": "Pat", "text": "not on Sundays"}]));
 
     // Its date passes without another word from the peer; or its next board has it no more.

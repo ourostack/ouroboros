@@ -1064,7 +1064,6 @@ const WAKES = { why: "which runs its own habits and can't be woken from here. As
 
 /** Why each command is no use for an ouro-v2 agent, and the command to run instead; without one, a message to the agent. */
 const V1_ONLY: Partial<Record<OuroCliCommand["kind"], { why: string; run?: string }>> = {
-  "session.list": { why: "whose conversations this command can't list.", run: "sessions" },
   "attention.list": PROMISES,
   "attention.show": PROMISES,
   "attention.history": { ...PROMISES, run: "obligations --status all" },
@@ -1141,6 +1140,16 @@ async function serveFromV2(command: Extract<OuroCliCommand, { kind: "mcp-serve" 
   /* v8 ignore next -- production default: tests stand in for ouro-v2 @preserve */
   const exitCode = await (deps.runV2Command ?? runV2Command)(kind, [kind, "--bundle", bundleRoot, ...friend])
   if (exitCode === null) throw v2Missing(`${agent} runs on ouro-v2`, "it can't be served", `${kind} --bundle ${shellArg(bundleRoot)}`)
+  if (exitCode !== 0) deps.setExitCode?.(exitCode)
+  return ""
+}
+
+/** Runs an ouro-v2 command on an agent that runs there, and leaves the output and exit code to ouro-v2. */
+async function runOnV2(agent: string, name: string, args: string[], withoutIt: string, deps: OuroCliDeps): Promise<string> {
+  const line = [name, ...args, "--bundle", agentBundleRoot(agent, deps)]
+  /* v8 ignore next -- production default: tests stand in for ouro-v2 @preserve */
+  const exitCode = await (deps.runV2Command ?? runV2Command)(name, line)
+  if (exitCode === null) throw v2Missing(`${agent} runs on ouro-v2`, withoutIt, line.map(shellArg).join(" "))
   if (exitCode !== 0) deps.setExitCode?.(exitCode)
   return ""
 }
@@ -6638,18 +6647,36 @@ async function appendBundleSyncSummary(message: string, agent: string, deps: Our
 /** The providers this CLI and ouro-v2 share (provider_settings in engine/crates/ouro-daemon/src/providers.rs). */
 const V2_PROVIDERS: AgentProvider[] = ["anthropic", "openai-codex", "github-copilot", "minimax"]
 
+/** `ouro use` for an agent on ouro-v2, which tests the model, says what it did and picks the change up from its next turn. */
+async function useOnV2(
+  { agent, lane, provider, model, force }: Extract<ResolvedOuroCliCommand, { kind: "provider.use" }>,
+  deps: OuroCliDeps,
+): Promise<string> {
+  if (!V2_PROVIDERS.includes(provider)) {
+    throw Object.assign(new Error(`${agent} runs on ouro-v2, which has no ${provider} provider. Pick one of: ${V2_PROVIDERS.join(", ")}. Nothing was changed.`), { code: "provider-not-on-v2" })
+  }
+  if (force) {
+    throw Object.assign(new Error(`--force works only for agents on v1. ${agent} runs on ouro-v2, which moves a lane only to a model that answers a test request. Nothing was changed. Without it, run: ouro use --agent ${shellArg(agent)} --lane ${lane} --provider ${provider} --model ${shellArg(model)}`), { code: "v1-only-flag" })
+  }
+  const bundleRoot = agentBundleRoot(agent, deps)
+  const args = ["models", "--use", model, "--lane", lane, "--provider", provider, "--bundle"]
+  /* v8 ignore next -- production default: tests stand in for ouro-v2 @preserve */
+  const exitCode = await (deps.runV2Command ?? runV2Command)("models", [...args, bundleRoot])
+  if (exitCode === null) throw v2Missing(`${agent} runs on ouro-v2`, "its model wasn't changed", [...args, bundleRoot].map(shellArg).join(" "))
+  if (exitCode !== 0) deps.setExitCode?.(exitCode)
+  return ""
+}
+
 async function executeProviderUse(
   command: Extract<ResolvedOuroCliCommand, { kind: "provider.use" }>,
   deps: OuroCliDeps,
 ): Promise<string> {
+  if (runsOnV2(command.agent, deps)) return useOnV2(command, deps)
   const progress = createHumanCommandProgress(deps, "provider use")
   const writeMessage = (message: string): string => {
     progress.end()
     deps.writeStdout(message)
     return message
-  }
-  if (!V2_PROVIDERS.includes(command.provider) && runsOnV2(command.agent, deps)) {
-    return writeMessage(`${command.agent} runs on ouro-v2, which has no ${command.provider} provider. Pick one of: ${V2_PROVIDERS.join(", ")}. Nothing was changed.`)
   }
   const mismatch = getProviderModelMismatchMessage(command.provider, command.model)
   if (mismatch) {
@@ -10357,6 +10384,7 @@ export async function runOuroCli(args: string[], deps: OuroCliDeps = createDefau
 
   // ── session list (local, no daemon socket needed) ──
   if (command.kind === "session.list") {
+    if (runsOnV2(command.agent, deps)) return await runOnV2(command.agent, "sessions", command.json ? ["--json"] : [], "its conversations can't be listed", deps)
     /* v8 ignore start -- production default: requires full identity setup @preserve */
     const scanner = deps.scanSessions ?? (async () => [] as SessionEntry[])
     /* v8 ignore stop */

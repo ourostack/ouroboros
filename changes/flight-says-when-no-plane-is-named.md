@@ -1,0 +1,1 @@
+When you ask your agent to follow a flight, `ouro-v2 flight` now says when it can't see where the incoming plane is. Some flights don't have their plane named ahead of time, so a late one may only show once the airline moves the departure time.

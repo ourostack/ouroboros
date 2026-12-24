@@ -21,7 +21,6 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 const SENSE_TOKEN: &str = "sense-token-SECRET-a2a-0451";
-const RELAY_CREDENTIAL: &str = "relay-send-credential-SECRET-0451";
 
 struct Rig {
     host: MockHost,
@@ -38,7 +37,7 @@ fn start(max_requests: u32, peer_url: Option<String>) -> Rig {
     rig
 }
 
-/// A running sense with one peer that has a relay contact.
+/// A running sense with one peer.
 fn start_with(
     max_requests: u32,
     peer_url: Option<String>,
@@ -57,8 +56,7 @@ fn start_with(
         PeerEndpoint {
             peer_did: peer.did.clone(),
             direct_url: peer_url,
-            relay_handle: Some("peer-handle".into()),
-            relay_send_credential: Some(RELAY_CREDENTIAL.into()),
+            name: None,
         },
     );
     let sense = A2ASense::start(
@@ -212,7 +210,7 @@ fn accepting_peer() -> String {
 
 fn assert_no_secrets(rig: &Rig, text: &str) {
     let seed = URL_SAFE_NO_PAD.encode(rig.me.ed25519_seed());
-    for secret in [SENSE_TOKEN, RELAY_CREDENTIAL, seed.as_str(), "QUERY-SECRET"] {
+    for secret in [SENSE_TOKEN, seed.as_str(), "QUERY-SECRET"] {
         assert!(!text.contains(secret), "{secret} leaked: {text}");
     }
 }
@@ -245,6 +243,8 @@ fn a_local_health_check_reports_the_link_and_peers_and_no_secrets() {
             "rejected_requests": 0,
             "last_rejection": null,
             "last_peer_failure": null,
+            "relay": null,
+            "routes": {},
         })
     );
     let served: A2AHealthReport = serde_json::from_str(&answer.body).unwrap();
@@ -308,7 +308,7 @@ fn refused_deliveries_are_counted_with_scrubbed_paths_and_a_verified_one_is_seen
     assert_eq!(
         post(
             &rig,
-            &format!("/a2a/{RELAY_CREDENTIAL}?token=QUERY-SECRET"),
+            &format!("/a2a/{SENSE_TOKEN}?token=QUERY-SECRET"),
             "{not json"
         ),
         400

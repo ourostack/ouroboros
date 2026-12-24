@@ -55,10 +55,6 @@ const PROTECTED_PATH_SEGMENTS = [
   "state/policy/",
   // The pre-trust-directory home of the escalation grants; the file is no longer read, and a model must not recreate it.
   "state/a2a/escalation-grants.json",
-  // Where to queue mail for offline peers; a model that rewrote a contact could send a peer's mail to its own relay.
-  "state/a2a/relay-contacts/",
-  // Relay retirements awaiting their vault write; a forged marker would skip draining an old relay inbox.
-  "state/a2a/relay-retired/",
   // Each sense's inbound journal: a forged pending entry would be replayed as a message from a verified sender.
   "state/senses/",
   "state/outbox/",
@@ -463,7 +459,8 @@ function checkStructuralGuardrails(toolName: string, args: Record<string, string
 export const OURO_CLI_TRUST_MANIFEST: Record<string, TrustLevel> = {
   whoami: "acquaintance",
   changelog: "acquaintance",
-  "session list": "acquaintance",
+  // For an agent on ouro-v2 it prints the last message of each conversation, as `sessions` does.
+  "session list": "friend",
   "friend list": "friend",
   "friend show": "friend",
   "friend create": "friend",

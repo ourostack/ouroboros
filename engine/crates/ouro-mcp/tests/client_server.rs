@@ -140,7 +140,11 @@ fn a_call_that_shows_no_progress_times_out() {
     assert!(matches!(err, McpError::Timeout { .. }), "{err:?}");
 }
 
-/// Answers a server's question only after five times the call's limit.
+/// How long a call may go without progress in the test below. Its server shows some every 100 ms,
+/// so a busy machine has room to pause.
+const CALL_LIMIT: Duration = Duration::from_secs(2);
+
+/// Answers a server's question only after the call's limit.
 struct SlowThinker;
 
 impl ClientHandler for SlowThinker {
@@ -149,7 +153,7 @@ impl ClientHandler for SlowThinker {
     }
 
     fn create_message(&self, _: &Value) -> Result<Value, ouro_mcp::RpcError> {
-        std::thread::sleep(Duration::from_millis(1_500));
+        std::thread::sleep(CALL_LIMIT + Duration::from_millis(500));
         Ok(json!({"role": "assistant"}))
     }
 }
@@ -163,7 +167,7 @@ fn a_call_outlives_its_limit_while_it_gets_on_or_waits_for_our_answer_and_no_lon
             if asked["method"] == "initialize" {
                 tell(crate::common::init_result(&asked["id"]));
             } else if asked["method"] == "tools/call" {
-                for step in 0..10 {
+                for step in 0..25 {
                     std::thread::sleep(Duration::from_millis(100));
                     tell(
                         json!({"jsonrpc": "2.0", "method": "notifications/progress", "params":
@@ -194,7 +198,7 @@ fn a_call_outlives_its_limit_while_it_gets_on_or_waits_for_our_answer_and_no_lon
         }
     });
     let options = ClientOptions {
-        call_timeout: Duration::from_millis(300),
+        call_timeout: CALL_LIMIT,
         ..ClientOptions::default()
     };
     let client = Client::connect(Box::new(transport), Arc::new(SlowThinker), options).unwrap();

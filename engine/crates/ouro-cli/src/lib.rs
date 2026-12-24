@@ -28,6 +28,7 @@ mod memory;
 mod memory_cli;
 mod models_cli;
 mod ouro_update;
+mod peer_board_cli;
 mod previous;
 mod restart_cli;
 mod serve;
@@ -43,7 +44,9 @@ use ouro_arc::{ArcStore, ExportOptions, bundle_db_path};
 use ouro_core::policy::ApprovalAnswer;
 use ouro_core::{ModelExecutor, OsRng, Trust, random_hex};
 use ouro_daemon::control_api::TurnStream;
-use ouro_daemon::credentials::{CredentialLookup, CredentialSource};
+use ouro_daemon::credentials::{
+    CredentialError, CredentialLookup, CredentialManager, CredentialSource,
+};
 use ouro_daemon::heart::launchd;
 use ouro_daemon::nerves::surface_usage::{
     Surface, ledger_since, usage_from_counters, usage_report,
@@ -369,7 +372,7 @@ const COMMANDS: &[Command] = &[
         args: &[
             Arg {
                 name: "flight",
-                description: "The flight number, as AS342",
+                description: "The flight number, as XY123",
                 required: true,
                 rest: false,
                 listed_by: None,
@@ -400,7 +403,19 @@ const COMMANDS: &[Command] = &[
             "which_leg",
             "watch_ended",
         ],
-        example: "ouro-v2 flight AS342 2026-12-24 --from TPA --agent me",
+        example: "ouro-v2 flight XY123 2027-03-04 --from JFK --agent me",
+    },
+    Command {
+        name: "peer-board",
+        aliases: &[],
+        summary: "Show what each message to an agent in Family carries beside its words (cards, lessons, limits) and what `senses.a2a.keepOffBoard` in agent.json keeps off",
+        effect: AxEffect::Private,
+        read_only: true,
+        protocol: false,
+        args: &[],
+        flags: &[BUNDLE, AGENT],
+        refusals: &["bundle_unreadable"],
+        example: "ouro-v2 peer-board --agent me --json",
     },
     Command {
         name: "doctor",
@@ -423,7 +438,7 @@ const COMMANDS: &[Command] = &[
             ),
             Flag::str_opt(
                 "tell",
-                "Send this agent (a v2 agent on this machine) each line of its own doctor that is red, or with --all of the whole fleet's: when it turns red, again after 6 hours unless a person decides on it, and when it clears; what was told is kept in its bundle's state/doctor-said.json",
+                "Tell this local v2 agent when its own lines turn red or clear, or the fleet's with --all. Reminders after 6 hours skip fixes that need a person or have an open owner in fleet.json. Its bundle keeps state/doctor-said.json",
             ),
             Flag::bool_opt(
                 "fix",
@@ -456,6 +471,10 @@ const COMMANDS: &[Command] = &[
                 "Check whether a credential is configured without exposing it",
             ),
             Flag::bool_opt("delete", "Remove the stored credential for this provider"),
+            Flag::bool_opt(
+                "from-vault",
+                "Replace this machine's github-copilot credential with the one in the agent's vault",
+            ),
             CRED_STDIN,
             CRED_FILE,
             ALLOW_ENV,
@@ -495,6 +514,7 @@ const COMMANDS: &[Command] = &[
             "lane_ambiguous",
             "provider_missing",
             "model_not_offered",
+            "credential_required",
             "model_test_failed",
             "agent_json_changed",
             "agent_json_write_failed",
@@ -806,7 +826,7 @@ const COMMANDS: &[Command] = &[
     Command {
         name: "sessions",
         aliases: &[],
-        summary: "List saved sessions with message counts and when each changed, or show one's recent messages or one whole message, redacted",
+        summary: "List saved sessions with who each is with, message counts and when each changed, or show one's recent messages or one whole message, redacted",
         effect: AxEffect::Private,
         read_only: true,
         protocol: false,
@@ -1789,13 +1809,12 @@ fn doctor_for_fleet(p: &Parsed) -> Option<std::result::Result<ExecResult, Usage>
         }
     } else if let Some(agent) = flag(p, "tell") {
         // Its own doctor, where it lives here.
-        vec![doctor_fleet::Member {
-            agent: agent.to_string(),
-            ssh: None,
-            bundle: flag(p, "bundle").map(str::to_string),
-            binary: None,
-            v1: false,
-        }]
+        vec![doctor_fleet::Member::for_self(
+            agent,
+            flag(p, "bundle"),
+            home.as_deref(),
+            fleet.as_deref().unwrap_or_default(),
+        )]
     } else {
         let name = flag(p, "agent")?;
         let member = fleet
@@ -2756,16 +2775,215 @@ fn run_down(daemon: &Daemon) -> ExecResult {
     }
 }
 
-fn run_auth(p: &Parsed, daemon: &Daemon, stdin: &mut dyn Read) -> ExecResult {
+/// What a running daemon does about a provider credential that was just stored or removed.
+struct ToldDaemon {
+    /// `reloaded`, `not-running` or `needs-restart`.
+    state: &'static str,
+    /// A sentence for the end of the answer, or nothing when no daemon runs.
+    said: String,
+    /// The commands that restart it, in order, when it has to be.
+    restart: Vec<String>,
+}
+
+impl ToldDaemon {
+    fn tell(root: &Path, provider: &str) -> Self {
+        let not_running = Self {
+            state: "not-running",
+            said: String::new(),
+            restart: Vec::new(),
+        };
+        let Some(desc) = read_descriptor(root) else {
+            return not_running;
+        };
+        match ControlClient::from_descriptor(&desc).reload_credential(provider) {
+            Ok(answer) => Self {
+                state: "reloaded",
+                said: if answer["lanes"].as_array().is_some_and(|l| !l.is_empty()) {
+                    " The running daemon picks this up from its next turn.".into()
+                } else {
+                    " The running daemon was told; none of its lanes reads this credential.".into()
+                },
+                restart: Vec::new(),
+            },
+            Err(e) if restart_cli::nobody_there(&e) => not_running,
+            // A daemon from before this action answers 404.
+            Err(e) => {
+                let restart = Self::how_to_restart(&desc.agent, root);
+                Self {
+                    state: "needs-restart",
+                    said: format!(
+                        " The running daemon still uses the one from before ({e}); restart it with `{}`.",
+                        restart.join("`, then `")
+                    ),
+                    restart,
+                }
+            }
+        }
+    }
+
+    /// `restart` needs a LaunchAgent that runs this agent.
+    fn how_to_restart(agent: &str, root: &Path) -> Vec<String> {
+        use ouro_daemon::heart::launchd;
+        let bundle = memory_cli::shell_word(&root.display().to_string());
+        let steps: &[&str] = if cfg!(target_os = "macos")
+            && launchd::find(&launchd::system, &launchd::agents_dir(), agent, root).is_ok()
+        {
+            &["restart"]
+        } else {
+            &["down", "up"]
+        };
+        steps
+            .iter()
+            .map(|step| format!("{TOOL_NAME} {step} --bundle {bundle}"))
+            .collect()
+    }
+
+    /// Adds this to an answer about `root`'s credentials.
+    fn on(&self, out: &mut OutcomeBuilder) {
+        if let Some(data) = out.data.as_mut().and_then(Value::as_object_mut) {
+            data.insert("daemon".into(), json!(self.state));
+        }
+        let steps = self
+            .restart
+            .iter()
+            .map(|step| next_step(step.clone(), "make the running daemon use it"));
+        out.next.splice(0..0, steps);
+    }
+}
+
+fn auth_refused(problem: String, fix: String, actor: &str) -> ExecResult {
+    let o = OutcomeBuilder::failed(
+        "auth",
+        AxErrorShape {
+            code: "credential_error".into(),
+            exit: EXIT_ERROR,
+            thing: "auth".into(),
+            problem,
+            fix: Some(fix),
+            actor: Some(actor.into()),
+            valid: None,
+            detail: None,
+        },
+    );
+    let text = o
+        .error
+        .as_ref()
+        .map(|s| error_line(TOOL_NAME, s))
+        .unwrap_or_default();
+    ExecResult::Outcome {
+        outcome: Box::new(o),
+        text,
+    }
+}
+
+/// `auth --from-vault`: this machine takes the credential the agent's vault holds now, after a
+/// sign-in through `ouro auth` or on another machine changed it there.
+fn auth_from_vault(
+    provider: &str,
+    creds: &CredentialManager,
+    root: &Path,
+    agent: &str,
+) -> ExecResult {
+    if !creds.vault_reads_provider(provider) {
+        let store = format!(
+            "pipe the credential into `{TOOL_NAME} auth --provider {provider} --credential-stdin --bundle {}`",
+            memory_cli::shell_word(&root.display().to_string())
+        );
+        return if provider == "github-copilot" {
+            auth_refused(
+                "this agent has no vault to read: `agent.json` names none, or its folder isn't in `~/AgentBundles`".into(),
+                store,
+                "agent-runnable",
+            )
+        } else {
+            auth_refused(
+                format!(
+                    "`--from-vault` reads only github-copilot's credential, not `{provider}`'s"
+                ),
+                store,
+                "agent-runnable",
+            )
+        };
+    }
+    let source = match creds.store_from_provider_vault(provider) {
+        Ok(source) => source,
+        Err(CredentialError::Missing { .. }) => {
+            return auth_refused(
+                format!("the agent's vault holds no `{provider}` credential"),
+                format!("sign in with `ouro auth --agent {agent} --provider {provider}`"),
+                "human-required",
+            );
+        }
+        Err(e) => {
+            return auth_refused(
+                format!("this machine's `{provider}` credential is unchanged: {e}"),
+                format!(
+                    "fix what that says (a locked vault opens with `ouro vault unlock --agent {agent}`), then run this again"
+                ),
+                "human-required",
+            );
+        }
+    };
+    let told = ToldDaemon::tell(root, provider);
+    let took = match source {
+        CredentialSource::Vault => "is read from the agent's vault on this machine".to_string(),
+        kept => format!(
+            "came from the agent's vault and is kept in {}",
+            kept.as_str()
+        ),
+    };
+    let mut out = OutcomeBuilder::done(
+        "auth",
+        format!("The `{provider}` credential {took}.{}", told.said),
+    );
+    out.target = Some(AxRef {
+        kind: "provider".into(),
+        id: provider.into(),
+        name: None,
+    });
+    out.data = Some(json!({
+        "provider": provider,
+        "stored": true,
+        "source": source.as_str(),
+        "from": "vault",
+    }));
+    told.on(&mut out);
+    ExecResult::Outcome {
+        text: format!("auth {provider}: {took}{}", after(&told.said)),
+        outcome: Box::new(out),
+    }
+}
+
+fn run_auth(
+    p: &Parsed,
+    creds: &CredentialManager,
+    root: &Path,
+    agent: &str,
+    stdin: &mut dyn Read,
+) -> ExecResult {
     let provider = flag(p, "provider").unwrap_or_default();
-    let creds = daemon.credentials();
     let allow_env = has(p, "allow-env");
+
+    if has(p, "from-vault") {
+        if let Some(other) = ["check", "delete", "credential-stdin", "credential-file"]
+            .into_iter()
+            .find(|other| has(p, other) || flag(p, other).is_some())
+        {
+            return auth_refused(
+                format!("`--from-vault` and `--{other}` each say what to do with the credential"),
+                "pass one of them".into(),
+                "agent-runnable",
+            );
+        }
+        return auth_from_vault(provider, creds, root, agent);
+    }
 
     if has(p, "delete") {
         let _ = creds.delete(provider);
+        let told = ToldDaemon::tell(root, provider);
         let mut out = OutcomeBuilder::done(
             "auth",
-            format!("Removed stored credential for `{provider}`."),
+            format!("Removed stored credential for `{provider}`.{}", told.said),
         );
         out.target = Some(AxRef {
             kind: "provider".into(),
@@ -2777,8 +2995,9 @@ fn run_auth(p: &Parsed, daemon: &Daemon, stdin: &mut dyn Read) -> ExecResult {
             format!("{TOOL_NAME} auth --provider {provider} --check --json"),
             "confirm credential status",
         )];
+        told.on(&mut out);
         return ExecResult::Outcome {
-            text: format!("auth {provider}: deleted"),
+            text: format!("auth {provider}: deleted{}", after(&told.said)),
             outcome: Box::new(out),
         };
     }
@@ -2844,11 +3063,13 @@ fn run_auth(p: &Parsed, daemon: &Daemon, stdin: &mut dyn Read) -> ExecResult {
                         json!("not-saved"),
                     ),
                 };
+                let told = ToldDaemon::tell(root, provider);
                 let mut out = OutcomeBuilder::done(
                     "auth",
                     format!(
-                        "Stored credential for `{provider}` in {}{said}.",
-                        source.as_str()
+                        "Stored credential for `{provider}` in {}{said}.{}",
+                        source.as_str(),
+                        told.said
                     ),
                 );
                 out.target = Some(AxRef {
@@ -2872,8 +3093,13 @@ fn run_auth(p: &Parsed, daemon: &Daemon, stdin: &mut dyn Read) -> ExecResult {
                         "see why the vault couldn't take the copy; run this auth again once it can",
                     ));
                 }
+                told.on(&mut out);
                 ExecResult::Outcome {
-                    text: format!("auth {provider}: stored in {}{said}", source.as_str()),
+                    text: format!(
+                        "auth {provider}: stored in {}{said}{}",
+                        source.as_str(),
+                        after(&told.said)
+                    ),
                     outcome: Box::new(out),
                 }
             }
@@ -4019,6 +4245,7 @@ fn execute(
         "restart" => restart_cli::run(p, &daemon),
         "cancel" => cancel_cli::run(p, &daemon),
         "flight" => flight_cli::run(p, &daemon, stdout),
+        "peer-board" => peer_board_cli::run(&daemon, agent),
         "doctor" if has(p, "fix") => {
             doctor_fix::run(&daemon, agent, has(p, "dry-run"), has(p, "probe"))
         }
@@ -4075,7 +4302,16 @@ fn execute(
                 text,
             }
         }
-        "auth" => run_auth(p, &daemon, stdin),
+        "auth" => {
+            let bundle = daemon.bundle();
+            run_auth(
+                p,
+                daemon.credentials(),
+                bundle.root(),
+                &bundle.agent.name,
+                stdin,
+            )
+        }
         "models" => models_cli::run(p, &daemon),
         "bundle inspect" => {
             let data = daemon.inspect();
@@ -5446,6 +5682,116 @@ fn record_cli_use(p: &Parsed, exit: i32) {
 mod tests {
     use super::*;
     use std::io::Cursor;
+
+    /// `ouro-v2 auth <args>` for an agent whose keychain is only in memory.
+    fn auth(creds: &CredentialManager, root: &Path, args: &[&str], stdin: &str) -> Value {
+        let raw: Vec<String> = ["auth", "--provider"]
+            .iter()
+            .chain(args)
+            .map(ToString::to_string)
+            .collect();
+        let Ok(parsed) = parse(&raw) else {
+            panic!("{raw:?} parses")
+        };
+        let mut stdin = Cursor::new(stdin.to_string());
+        let ExecResult::Outcome { outcome, .. } = run_auth(&parsed, creds, root, "ada", &mut stdin)
+        else {
+            panic!("auth answers with an outcome")
+        };
+        json!({"data": outcome.data, "error": outcome.error, "next": outcome.next})
+    }
+
+    fn keychain_only() -> CredentialManager {
+        CredentialManager::new("ada", Arc::new(ouro_core::redact::SecretRedactor::new()))
+            .with_keychain(Arc::new(ouro_daemon::MemoryKeychain::new()))
+    }
+
+    const COPILOT: &str = r#"{"token":"gho_synthetic_0123456789"}"#;
+
+    #[test]
+    fn auth_takes_the_vaults_copy_and_says_why_when_it_cannot() {
+        let dir = tempfile::tempdir().unwrap();
+        let take = ["github-copilot", "--from-vault"];
+        let reads = |answer: Result<Option<&'static str>, String>| {
+            keychain_only().with_provider_vault(Arc::new(move || {
+                Ok(answer.clone()?.map(|held| held.to_string().into()))
+            }))
+        };
+        let creds = reads(Ok(Some(COPILOT)));
+        let out = auth(&creds, dir.path(), &take, "");
+        assert_eq!(out["data"]["from"], "vault");
+        assert_eq!(out["data"]["daemon"], "not-running");
+        assert!(creds.status("github-copilot", false).configured);
+
+        let refused = |creds: &CredentialManager, args: &[&str]| {
+            let out = auth(creds, dir.path(), args, "");
+            assert!(!out.to_string().contains("gho_"), "{out}");
+            format!("{} {}", out["error"]["problem"], out["error"]["fix"])
+        };
+        let empty = refused(&reads(Ok(None)), &take);
+        assert!(
+            empty.contains("ouro auth --agent ada --provider github-copilot"),
+            "{empty}"
+        );
+        let locked = refused(&reads(Err("the vault is locked".into())), &take);
+        assert!(locked.contains("the vault is locked"), "{locked}");
+        let none = refused(&keychain_only(), &take);
+        assert!(none.contains("no vault to read"), "{none}");
+        let other = refused(&creds, &["anthropic", "--from-vault"]);
+        assert!(other.contains("only github-copilot"), "{other}");
+        let both = refused(&creds, &["github-copilot", "--from-vault", "--delete"]);
+        assert!(both.contains("--delete"), "{both}");
+        assert!(creds.status("github-copilot", false).configured);
+    }
+
+    #[test]
+    fn auth_tells_the_running_daemon_and_says_when_it_must_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("ada.ouro");
+        std::fs::create_dir_all(&root).unwrap();
+        let lane = json!({"provider": "synthetic", "model": "synthetic-1"});
+        let agent = json!({"name": "ada", "outward": lane, "inner": lane});
+        std::fs::write(root.join("agent.json"), agent.to_string()).unwrap();
+        let creds = keychain_only();
+        let store = ["github-copilot", "--credential-stdin"];
+        let told = |args: &[&str]| {
+            let out = auth(&creds, &root, args, COPILOT);
+            assert!(out["error"].is_null(), "{out}");
+            out
+        };
+        {
+            let daemon = Arc::new(Daemon::open(&root).unwrap());
+            let config = ControlConfig::default();
+            let _server =
+                ControlServer::start(daemon, Arc::new(SyntheticModel), None, config).unwrap();
+            assert_eq!(told(&store)["data"]["daemon"], "reloaded");
+            let removed = told(&["github-copilot", "--delete"]);
+            assert_eq!(removed["data"]["daemon"], "reloaded");
+        }
+        assert_eq!(told(&store)["data"]["daemon"], "not-running");
+
+        // A daemon from before it could be told.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        std::thread::spawn(move || {
+            let (mut client, _) = listener.accept().unwrap();
+            let _ = client.read(&mut [0; 4096]);
+            let _ = client.write_all(
+                b"HTTP/1.1 404 Not Found\r\ncontent-length: 2\r\nconnection: close\r\n\r\n{}",
+            );
+        });
+        let descriptor =
+            json!({"pid": 1, "addr": addr, "token": "t", "agent": "ada", "started_at_ms": 1});
+        std::fs::create_dir_all(root.join("state")).unwrap();
+        std::fs::write(root.join("state/daemon.json"), descriptor.to_string()).unwrap();
+        let old = told(&store);
+        assert_eq!(old["data"]["daemon"], "needs-restart", "{old}");
+        let next = old["next"][0]["command"].as_str().unwrap_or_default();
+        // No LaunchAgent runs this one, so `restart` could not.
+        assert!(next.starts_with("ouro-v2 down --bundle "), "{old}");
+        let then = old["next"][1]["command"].as_str().unwrap_or_default();
+        assert!(then.starts_with("ouro-v2 up --bundle "), "{old}");
+    }
 
     #[test]
     fn every_command_the_engine_suggests_exists() {

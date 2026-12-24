@@ -1,0 +1,1 @@
+- After a daemon restart, `ouro-v2 run-turn` can check that a turn is still running while another turn saves its work. It still waits for pending writes before reporting that the turn ended or was never recorded.

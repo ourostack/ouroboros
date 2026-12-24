@@ -13,8 +13,8 @@ use std::sync::{Arc, Mutex, OnceLock, PoisonError, Weak};
 #[derive(Debug, Default)]
 pub struct HealthPublisher {
     client: OnceLock<Weak<SenseClient>>,
-    /// Whether this publisher last told the daemon the sense is in `error`.
-    erroring: Mutex<bool>,
+    /// What this publisher last told the daemon.
+    told: Mutex<Option<(HealthStatus, Option<String>)>>,
 }
 
 impl HealthPublisher {
@@ -31,16 +31,25 @@ impl HealthPublisher {
     /// `problem` runs under this publisher's lock, so two updates can't land out of order; it
     /// must not call back into this publisher.
     pub fn publish(&self, problem: impl FnOnce() -> Option<String>) {
+        self.publish_health(|| match problem() {
+            Some(detail) => (HealthStatus::Error, Some(detail)),
+            None => (HealthStatus::Running, None),
+        });
+    }
+
+    /// [`Self::publish`] for a sense that has something to say while it works, too: keep that
+    /// free of times and counts, so it is sent only when it changes.
+    pub fn publish_health(&self, health: impl FnOnce() -> (HealthStatus, Option<String>)) {
         let Some(client) = self.client.get().and_then(Weak::upgrade) else {
             return;
         };
-        let mut erroring = self.erroring.lock().unwrap_or_else(PoisonError::into_inner);
-        let problem = problem();
-        let was = std::mem::replace(&mut *erroring, problem.is_some());
-        match problem {
-            Some(detail) => client.set_health(HealthStatus::Error, Some(&detail)),
-            None if was => client.set_health(HealthStatus::Running, None),
-            None => {}
+        let mut told = self.told.lock().unwrap_or_else(PoisonError::into_inner);
+        let (status, detail) = health();
+        let healthy = (HealthStatus::Running, None);
+        let news = told.as_ref().unwrap_or(&healthy) != &(status, detail.clone());
+        if news || status == HealthStatus::Error {
+            client.set_health(status, detail.as_deref());
         }
+        *told = Some((status, detail));
     }
 }

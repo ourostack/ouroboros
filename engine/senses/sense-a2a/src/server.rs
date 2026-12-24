@@ -104,16 +104,75 @@ impl RateLimiter {
     }
 }
 
-pub struct ServerContext {
-    pub agent_name: String,
-    pub public_url: String,
+/// Checks a sealed message and hands it to the daemon, whichever way it came.
+pub struct Intake {
     pub identity: A2AIdentity,
     pub seen: Arc<dyn SeenLedger>,
-    pub binding_opts: BindingOptions,
     pub client: Arc<SenseClient>,
     pub telemetry: Arc<dyn TelemetrySink>,
     /// Knows the peers file and keeps the counters `GET /health` reports.
     pub handler: Arc<A2AHandler>,
+}
+
+impl Intake {
+    /// Hands `sealed` to the daemon and returns the id it goes by there, or the status and
+    /// reason it was refused with. `origin` is the route it came by, `direct` or `relay`.
+    pub fn take(
+        &self,
+        sealed: &SealedEnvelope,
+        origin: &'static str,
+    ) -> Result<String, (u16, &'static str)> {
+        let now = now_ms();
+        let (mut inbound, seen_key) = verify_and_build_inbound(
+            sealed,
+            &self.identity,
+            self.seen.as_ref(),
+            &BindingOptions::default(),
+            now,
+            origin,
+        )
+        .inspect_err(|(_, reason)| {
+            self.telemetry.emit(
+                TelemetryEvent::new("sense_a2a", "envelope_rejected", Level::Warn, now)
+                    .attr("reason", *reason)
+                    .attr("origin", origin),
+            );
+        })?;
+
+        // A peer that changed its key is moved to it first, so this message is judged as that peer's.
+        if let Some(meta) = inbound.transport_meta.as_object_mut()
+            && let Some(carried) = meta.remove(KEY_HANDOFFS_FIELD)
+        {
+            self.handler
+                .follow_key_change(&inbound.sender_external_id, &carried);
+        }
+
+        // Only a peer in the peers file may be trusted above Friend.
+        if self.handler.knows(&inbound.sender_external_id) {
+            inbound.transport_meta["peer"] = json!(true);
+        } else {
+            inbound.transport_meta["board"] = Value::Null;
+        }
+        match self.client.send_inbound(&inbound) {
+            // Not marked seen, so the same message sent again hears this and not "replayed".
+            Ok(ack) if !ack.accepted => Err((403, UNKNOWN_SENDER)),
+            Ok(_) => {
+                // Mark seen ONLY after cryptographic verification & host intake acceptance.
+                self.seen.mark_seen(&seen_key, now);
+                self.handler
+                    .record_inbound(&inbound.sender_external_id, origin);
+                Ok(inbound.idempotency_key)
+            }
+            Err(ClientError::Backpressure) => Err((429, "host_backpressure")),
+            Err(_) => Err((503, "host_unavailable")),
+        }
+    }
+}
+
+pub struct ServerContext {
+    pub agent_name: String,
+    pub public_url: Option<String>,
+    pub intake: Arc<Intake>,
     limiter: Mutex<RateLimiter>,
 }
 
@@ -126,14 +185,9 @@ pub struct A2AHttpServer {
 pub struct ServerStartParams {
     pub listen: String,
     pub agent_name: String,
-    pub public_url: String,
-    pub identity: A2AIdentity,
-    pub seen: Arc<dyn SeenLedger>,
+    pub public_url: Option<String>,
     pub rate_limit: RateLimitConfig,
-    pub client: Arc<SenseClient>,
-    pub telemetry: Arc<dyn TelemetrySink>,
-    /// Knows the peers file and keeps the counters `GET /health` reports.
-    pub handler: Arc<A2AHandler>,
+    pub intake: Arc<Intake>,
 }
 
 impl A2AHttpServer {
@@ -147,12 +201,7 @@ impl A2AHttpServer {
         let ctx = Arc::new(ServerContext {
             agent_name: params.agent_name,
             public_url: params.public_url,
-            identity: params.identity,
-            seen: params.seen,
-            binding_opts: BindingOptions::default(),
-            client: params.client,
-            telemetry: params.telemetry,
-            handler: params.handler,
+            intake: params.intake,
             limiter: Mutex::new(RateLimiter::new(params.rate_limit)),
         });
         let stop = Arc::new(AtomicBool::new(false));
@@ -220,6 +269,9 @@ pub fn verify_and_build_inbound(
             } => (binding_id, seen_key),
             BindingOutcome::Rejected(crate::crypto::BindingRejection::Replayed) => {
                 return Err((409, REPLAYED));
+            }
+            BindingOutcome::Rejected(crate::crypto::BindingRejection::FromTheFuture) => {
+                return Err((401, FROM_THE_FUTURE));
             }
             BindingOutcome::Rejected(_) => return Err((401, "binding_or_freshness_rejected")),
         };
@@ -294,8 +346,13 @@ pub fn verify_and_build_inbound(
     Ok((params, seen_key))
 }
 
+/// The refusal of a message issued later than now: one of the two clocks is wrong, and it can be
+/// taken once they agree.
+pub(crate) const FROM_THE_FUTURE: &str = "issued_in_the_future";
+
 /// What a peer that already has a message answers when it arrives again.
 pub(crate) const REPLAYED: &str = "replayed_envelope";
+const UNKNOWN_SENDER: &str = "unknown_sender";
 
 fn serve_one(mut req: tiny_http::Request, ctx: &ServerContext) {
     let path = req.url().split(['?', '#']).next().unwrap_or("").to_string();
@@ -314,7 +371,8 @@ fn serve_one(mut req: tiny_http::Request, ctx: &ServerContext) {
     // else knocking, such as a scanner, and is refused without being counted.
     let refuse = |req: tiny_http::Request, status: u16, reason: &'static str, body: &Value| {
         if method == Method::Post {
-            ctx.handler
+            ctx.intake
+                .handler
                 .health()
                 .record_rejection(now_ms(), status, &path, reason);
         }
@@ -335,13 +393,13 @@ fn serve_one(mut req: tiny_http::Request, ctx: &ServerContext) {
                 "name": ctx.agent_name,
                 "description": "Ouroboros v2 signed A2A agent",
                 "version": "2.0.0",
-                "did": ctx.identity.did,
+                "did": ctx.intake.identity.did,
                 "url": ctx.public_url,
-                "supportedInterfaces": [{
-                    "url": ctx.public_url,
+                "supportedInterfaces": ctx.public_url.iter().map(|url| json!({
+                    "url": url,
                     "protocolBinding": "JSONRPC",
                     "protocolVersion": "1.0"
-                }],
+                })).collect::<Vec<_>>(),
                 "capabilities": {"streaming": false, "pushNotifications": false},
                 "defaultInputModes": ["application/json"],
                 "defaultOutputModes": ["application/json"],
@@ -351,7 +409,7 @@ fn serve_one(mut req: tiny_http::Request, ctx: &ServerContext) {
                     "machineId": ouro_sense_sdk::read_local_machine_id(),
                     "machine": ouro_sense_sdk::read_local_machine_name(),
                     // This sense outlives its daemon, and peers watch the agent by this card.
-                    "daemonAnswers": ctx.client.wait_connected(Duration::ZERO),
+                    "daemonAnswers": ctx.intake.client.wait_connected(Duration::ZERO),
                 }}
             });
             respond_json(req, 200, &card);
@@ -398,8 +456,8 @@ fn serve_one(mut req: tiny_http::Request, ctx: &ServerContext) {
 
     // Extract sealed `ouro-friends` DataPart. Unsigned plain-text messages are REJECTED at the
     // HTTP edge (no unauthenticated fallthrough!).
-    let Some(sealed) = extract_sealed_envelope(&rpc) else {
-        ctx.telemetry.emit(
+    let Some(sealed) = extract_sealed_envelope(&rpc["params"]["message"]) else {
+        ctx.intake.telemetry.emit(
             TelemetryEvent::new("sense_a2a", "unsigned_rejected", Level::Warn, now_ms())
                 .attr("remote", remote.as_str()),
         );
@@ -412,86 +470,31 @@ fn serve_one(mut req: tiny_http::Request, ctx: &ServerContext) {
         return;
     };
 
-    let now = now_ms();
-    let (mut inbound, seen_key) = match verify_and_build_inbound(
-        &sealed,
-        &ctx.identity,
-        ctx.seen.as_ref(),
-        &ctx.binding_opts,
-        now,
-        "direct",
-    ) {
-        Ok(ok) => ok,
+    match ctx.intake.take(&sealed, "direct") {
+        Ok(message) => respond_json(
+            req,
+            200,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "result": {"status": {"state": "TASK_STATE_SUBMITTED"}, "id": message}
+            }),
+        ),
         Err((status, reason)) => {
-            ctx.telemetry.emit(
-                TelemetryEvent::new("sense_a2a", "envelope_rejected", Level::Warn, now)
-                    .attr("reason", reason),
-            );
+            let (code, said) = match reason {
+                UNKNOWN_SENDER => (
+                    -32001,
+                    "this agent doesn't know you: your key is in neither its peers file nor its friend records, so nothing will answer this message",
+                ),
+                "host_backpressure" => (-32012, "host backpressure"),
+                "host_unavailable" => (-32010, "host unavailable"),
+                other => (-32001, other),
+            };
             refuse(
                 req,
                 status,
                 reason,
-                &json!({"jsonrpc": "2.0", "id": id, "error": {"code": -32001, "message": reason}}),
-            );
-            return;
-        }
-    };
-
-    // A peer that changed its key is moved to it first, so this message is judged as that peer's.
-    if let Some(meta) = inbound.transport_meta.as_object_mut()
-        && let Some(carried) = meta.remove(KEY_HANDOFFS_FIELD)
-    {
-        ctx.handler
-            .follow_key_change(&inbound.sender_external_id, &carried);
-    }
-
-    // Only a peer in the peers file may be trusted above Friend.
-    if ctx.handler.knows(&inbound.sender_external_id) {
-        inbound.transport_meta["peer"] = json!(true);
-    } else {
-        inbound.transport_meta["board"] = Value::Null;
-    }
-    match ctx.client.send_inbound(&inbound) {
-        Ok(ack) if !ack.accepted => {
-            // Not marked seen, so the same message sent again hears this and not "replayed".
-            refuse(
-                req,
-                403,
-                "unknown_sender",
-                &json!({"jsonrpc": "2.0", "id": id, "error": {"code": -32001, "message": "this agent doesn't know you: your key is in neither its peers file nor its friend records, so nothing will answer this message"}}),
-            );
-        }
-        Ok(_) => {
-            // Mark seen ONLY after cryptographic verification & host intake acceptance.
-            ctx.seen.mark_seen(&seen_key, now);
-            ctx.handler.health().record_inbound(now_ms());
-            respond_json(
-                req,
-                200,
-                &json!({
-                    "jsonrpc": "2.0",
-                    "id": id,
-                    "result": {
-                        "status": {"state": "TASK_STATE_SUBMITTED"},
-                        "id": inbound.idempotency_key
-                    }
-                }),
-            );
-        }
-        Err(ClientError::Backpressure) => {
-            refuse(
-                req,
-                429,
-                "host_backpressure",
-                &json!({"jsonrpc": "2.0", "id": id, "error": {"code": -32012, "message": "host backpressure"}}),
-            );
-        }
-        Err(_) => {
-            refuse(
-                req,
-                503,
-                "host_unavailable",
-                &json!({"jsonrpc": "2.0", "id": id, "error": {"code": -32010, "message": "host unavailable"}}),
+                &json!({"jsonrpc": "2.0", "id": id, "error": {"code": code, "message": said}}),
             );
         }
     }
@@ -501,9 +504,10 @@ fn serve_one(mut req: tiny_http::Request, ctx: &ServerContext) {
 /// not, never cached.
 fn respond_health(req: tiny_http::Request, ctx: &ServerContext) {
     let report = ctx
+        .intake
         .handler
         .health()
-        .report(ctx.client.wait_connected(Duration::ZERO));
+        .report(ctx.intake.client.wait_connected(Duration::ZERO));
     // The fallback keeps every count `ouro-v2 doctor` reads, should the report not serialize.
     let body = serde_json::to_string(&report).unwrap_or_else(|_| {
         format!(
@@ -575,12 +579,9 @@ fn origin_is_loopback(origin: &str) -> bool {
         })
 }
 
-fn extract_sealed_envelope(rpc: &Value) -> Option<SealedEnvelope> {
-    let parts = rpc
-        .get("params")?
-        .get("message")?
-        .get("parts")?
-        .as_array()?;
+/// The sealed envelope an A2A message carries.
+pub(crate) fn extract_sealed_envelope(message: &Value) -> Option<SealedEnvelope> {
+    let parts = message.get("parts")?.as_array()?;
     for part in parts {
         if part.get("kind").and_then(Value::as_str) != Some("data") {
             continue;

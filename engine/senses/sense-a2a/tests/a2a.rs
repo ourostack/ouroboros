@@ -8,7 +8,6 @@ use sense_a2a::crypto::{
 use sense_a2a::keystore::{
     KeyStoreError, MemoryKeyStore, load_or_mint_seed, reject_plaintext_key_path,
 };
-use sense_a2a::relay::{RelayClient, RelayConfig, RelayPullOutcome};
 use sense_a2a::seen::{FileSeenLedger, MemorySeenLedger, SEEN_RETENTION_MS, SeenLedger};
 use sense_a2a::server::RateLimitConfig;
 use sense_a2a::{A2AConfig, A2ASense, MAX_A2A_REQUEST_BYTES, PeerEndpoint};
@@ -118,39 +117,12 @@ fn a2a_sense_http_edge_hardening_signed_roundtrip_and_relay_fallback() {
     let peer_id = A2AIdentity::generate().unwrap();
     let (host, connector) = MockHost::new("tok-a2a", Limits::default(), true);
 
-    // Mock offline friends-relay for outbound fallback + inbox pull test.
-    let relay_srv = tiny_http::Server::http("127.0.0.1:0").unwrap();
-    let relay_addr = relay_srv.server_addr().to_ip().unwrap();
-    let relay_received = Arc::new(Mutex::new(Vec::<Value>::new()));
-    let relay_rec_c = Arc::clone(&relay_received);
-    std::thread::spawn(move || {
-        for mut req in relay_srv.incoming_requests() {
-            let url = req.url().to_string();
-            let mut body = String::new();
-            let _ = req.as_reader().read_to_string(&mut body);
-            if url.starts_with("/a2a/") {
-                let v: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
-                relay_rec_c.lock().unwrap().push(v);
-                let _ = req.respond(tiny_http::Response::from_string(r#"{"ok":true}"#));
-            } else if url.starts_with("/inbox/") {
-                let _ = req.respond(tiny_http::Response::from_string(r#"{"messages":[]}"#));
-            }
-        }
-    });
-    let relay = Arc::new(
-        RelayClient::new(RelayConfig {
-            base_url: format!("http://{relay_addr}"),
-            handle: "self-handle".into(),
-            inbox_token: "inbox-tok".into(),
-            allow_loopback_http: true,
-            timeout: Duration::from_secs(5),
-        })
-        .unwrap(),
-    );
-    assert_eq!(
-        relay.pull_inbox().unwrap(),
-        RelayPullOutcome::Messages(vec![])
-    );
+    let relay = crate::relay::FakeRelay::start();
+    let peer_client = relay.join(&peer_id);
+    let us = relay.join(&server_id);
+    peer_client
+        .set_senders(&peer_client.sender_digests([server_id.did.clone()].iter()))
+        .unwrap();
 
     let mut cfg = A2AConfig::new("assistant", "127.0.0.1:0", "http://127.0.0.1");
     cfg.rate_limit = RateLimitConfig {
@@ -162,8 +134,7 @@ fn a2a_sense_http_edge_hardening_signed_roundtrip_and_relay_fallback() {
         PeerEndpoint {
             peer_did: peer_id.did.clone(),
             direct_url: None,
-            relay_handle: Some("peer-handle".into()),
-            relay_send_credential: Some("send-cred".into()),
+            name: None,
         },
     );
 
@@ -172,7 +143,7 @@ fn a2a_sense_http_edge_hardening_signed_roundtrip_and_relay_fallback() {
         "tok-a2a",
         server_id.clone(),
         seen,
-        Some(relay),
+        Some(us),
         Arc::new(connector),
         Arc::new(NullSink),
     )
@@ -285,7 +256,7 @@ fn a2a_sense_http_edge_hardening_signed_roundtrip_and_relay_fallback() {
             outcome: Ok(_)
         })
     ));
-    assert_eq!(relay_received.lock().unwrap().len(), 1);
+    assert_eq!(peer_client.waiting().unwrap().len(), 1);
 
     // 7. Sealed ApprovalAnswer envelope maps cleanly to ContentBlock::ApprovalAnswer.
     let ans_env = json!({

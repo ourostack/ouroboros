@@ -131,6 +131,7 @@ fn help_json_conforms_to_ouro_ax_catalog_schema() {
         "restart",
         "cancel",
         "flight",
+        "peer-board",
         "doctor",
         "auth",
         "bundle inspect",

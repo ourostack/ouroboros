@@ -16,7 +16,10 @@ use ouro_daemon::{
 };
 use ouro_mind::prompt::turn_context_of;
 use ouro_mind::{Bundle, LaneName};
-use ouro_providers::{FakeResponse, FakeTransport, ProviderSettings, RecordingSleeper};
+use ouro_providers::{
+    FakeResponse, FakeTransport, HttpRequest, HttpResponse, HttpTransport, ProviderSettings,
+    RecordingSleeper, TransportError,
+};
 use ouro_sense_host::identity::{BoundSender, GroupChat, Participant};
 use ouro_sense_host::runner::{
     FrictionNote, ReplyTo, SILENT_REPLY, TurnReply, TurnRequest as SenseTurnRequest, TurnRunner,
@@ -93,6 +96,103 @@ fn a_lost_keychain_copy_comes_back_from_the_vault_and_is_put_back() {
         .unwrap();
     assert!(matches!(found.source, CredentialSource::Keychain));
     assert_eq!(reads.load(Ordering::Relaxed), 1);
+}
+
+#[test]
+fn this_machine_takes_the_vaults_copy_and_leaves_the_vault_alone() {
+    let held = Arc::new(Mutex::new(Ok(Some("gho_synthetic_old"))));
+    let read = held.clone();
+    let keychain = Arc::new(MemoryKeychain::new());
+    let manager = CredentialManager::new("taker", Arc::new(SecretRedactor::new()))
+        .with_keychain(keychain.clone())
+        .with_provider_vault(Arc::new(move || {
+            let answer: Result<Option<&str>, String> = read.lock().unwrap().clone();
+            Ok(answer?.map(|token| json!({"token": token}).to_string().into()))
+        }))
+        .with_provider_vault_save(Arc::new(|_: &str| panic!("the vault is only read")));
+    let kept = || {
+        let found = manager.resolve("github-copilot", &CredentialLookup::default());
+        found.unwrap().secret.to_string()
+    };
+    assert!(kept().contains("gho_synthetic_old"));
+
+    // Signed in again elsewhere: the copy here and the vault answer from a moment ago are old.
+    *held.lock().unwrap() = Ok(Some("gho_synthetic_new"));
+    assert!(kept().contains("gho_synthetic_old"));
+    manager.store_from_provider_vault("github-copilot").unwrap();
+    assert!(kept().contains("gho_synthetic_new"));
+
+    // Nothing to take leaves this machine's copy as it was. Windows keeps none beside the vault's.
+    #[cfg(not(windows))]
+    for nothing in [Ok(None), Err("the vault is locked".to_string())] {
+        *held.lock().unwrap() = nothing;
+        assert!(manager.store_from_provider_vault("github-copilot").is_err());
+        assert!(kept().contains("gho_synthetic_new"));
+    }
+}
+
+/// A keychain whose credential is replaced, and the daemon told, while its first read is running.
+#[derive(Default)]
+struct ReplacedMidRead {
+    manager: std::sync::OnceLock<std::sync::Weak<CredentialManager>>,
+    reads: std::sync::atomic::AtomicUsize,
+}
+
+impl ouro_daemon::KeychainBackend for ReplacedMidRead {
+    fn get(&self, _: &str, _: &str) -> Result<Option<String>, String> {
+        if self.reads.fetch_add(1, Ordering::SeqCst) > 0 {
+            return Ok(Some("sk-synthetic-new".into()));
+        }
+        let manager = self.manager.get().unwrap().upgrade().unwrap();
+        manager.forget("anthropic");
+        Ok(Some("sk-synthetic-old".into()))
+    }
+    fn set(&self, _: &str, _: &str, _: &str) -> Result<(), String> {
+        Ok(())
+    }
+    fn delete(&self, _: &str, _: &str) -> Result<(), String> {
+        Ok(())
+    }
+    fn backend_name(&self) -> &'static str {
+        "test"
+    }
+}
+
+#[test]
+fn a_credential_replaced_while_it_is_being_read_is_read_again() {
+    let keychain = Arc::new(ReplacedMidRead::default());
+    let manager = Arc::new(
+        CredentialManager::new("reader", Arc::new(SecretRedactor::new()))
+            .with_keychain(keychain.clone()),
+    );
+    keychain.manager.set(Arc::downgrade(&manager)).unwrap();
+    for _ in 0..2 {
+        let found = manager.resolve("anthropic", &CredentialLookup::default());
+        assert_eq!(found.unwrap().secret.as_str(), "sk-synthetic-new");
+    }
+}
+
+#[test]
+fn a_slow_vault_read_does_not_undo_a_credential_stored_meanwhile() {
+    let keychain = Arc::new(MemoryKeychain::new());
+    let stored = keychain.clone();
+    let manager = CredentialManager::new("slow-vault", Arc::new(SecretRedactor::new()))
+        .with_keychain(keychain.clone())
+        .with_provider_vault(Arc::new(move || {
+            stored
+                .set("ouroboros-v2.slow-vault", "providers/github-copilot", "new")
+                .unwrap();
+            Ok(Some("old".to_string().into()))
+        }));
+    let found = manager.resolve("github-copilot", &CredentialLookup::default());
+    assert_eq!(found.unwrap().secret.as_str(), "new");
+    assert_eq!(
+        keychain
+            .get("ouroboros-v2.slow-vault", "providers/github-copilot")
+            .unwrap()
+            .as_deref(),
+        Some("new")
+    );
 }
 
 #[test]
@@ -1775,8 +1875,18 @@ fn sense_bridge_writes_the_hosts_friction_where_report_friction_does() {
     assert_eq!(record["evidence"][0], note.evidence.as_str());
 }
 
-/// The 2026-12-22 incident: every model of the lane answered 429 asking for a one-second wait,
-/// and the turn was abandoned without waiting.
+/// A provider that takes 126 s over every answer, on `clock`.
+struct Slow(Arc<FakeTransport>, Arc<ManualClock>);
+
+impl HttpTransport for Slow {
+    fn send(&self, req: HttpRequest) -> Result<HttpResponse, TransportError> {
+        self.1.advance(126_000);
+        self.0.send(req)
+    }
+}
+
+/// The 2026-12-22 and 2026-12-24 incidents: every model of the lane answered 429 asking for a
+/// one-second wait, the second time after 126 s, and the turn was abandoned without waiting.
 #[test]
 fn a_turn_whose_every_model_is_rate_limited_midway_waits_and_completes() {
     let dir = tempfile::tempdir().unwrap();
@@ -1820,13 +1930,14 @@ fn a_turn_whose_every_model_is_rate_limited_midway_waits_and_completes() {
         json!({"type":"text_delta","text":"finished"}),
         "end_turn",
     ));
+    let clock = Arc::new(ManualClock::new(0));
     let model = build_lane_executor(
         &Bundle::load(&root).unwrap().agent,
         LaneName::Outward,
         &creds,
         &CredentialLookup::default(),
-        transport.clone(),
-        Arc::new(ouro_core::SystemClock),
+        Arc::new(Slow(transport.clone(), clock.clone())),
+        clock,
         Arc::new(MemorySink::default()),
     )
     .unwrap();

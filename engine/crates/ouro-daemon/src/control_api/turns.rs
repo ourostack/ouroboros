@@ -310,12 +310,13 @@ impl ApiTurn<'_> {
 
     /// Takes the turn off the list. One that was stopped keeps the reason in its journal, and
     /// the agent is told unless whoever stopped it knows. A sub-agent may outlive the turn, so the stop
-    /// stays in force and the client's connection is let go.
-    pub(super) fn ended(self, daemon: &Daemon, completed: bool) {
+    /// stays in force and the client's connection is let go. Whether the client had already gone.
+    pub(super) fn ended(self, daemon: &Daemon, completed: bool) -> bool {
+        let gone = self.run.detached();
         let mut state = lock(&self.run.state);
         state.client = None;
         let Some(Stopped { why, note, .. }) = state.stopped.as_ref().filter(|_| !completed) else {
-            return;
+            return gone;
         };
         if let (Some(key), Ok(arc)) = (&self.run.key, daemon.arc_store()) {
             let _ = arc.note_turn_error(key, why);
@@ -324,6 +325,7 @@ impl ApiTurn<'_> {
             let title = format!("The turn in {} was stopped", self.run.session);
             let _ = daemon.wake_agent(title, note.clone());
         }
+        gone
     }
 }
 

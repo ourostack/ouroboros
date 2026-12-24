@@ -18,11 +18,10 @@ import { endpointForCard, fetchA2AAgentCard, getA2ATask, sendA2AMessage } from "
 import { onboardA2APeer } from "../a2a/onboarding"
 import { loadSelfA2AIdentity } from "../a2a/identity"
 import { withKeyHandoffs } from "../a2a/key-handoff"
-import { A2AUnreachableError, makeA2ATransport, type DeliveredRung } from "../a2a/transport"
+import { A2AUnreachableError, makeA2ATransport } from "../a2a/transport"
 import { A2A_DEFAULT_CONTEXT, a2aPeerSessionId } from "../a2a/config"
 import { pushTarget } from "../a2a/outbox-push"
 import { FileOutboxStore, OUTBOX_MAX_BODY_CHARS, OUTBOX_PUSH_INTERVAL_MS } from "../a2a/outbox-store"
-import { markRelayContactStale, readRelayContact, refreshRelayContact, relayContactNeedsRefresh } from "../a2a/relay-contacts"
 import { delegationStoresFor } from "../a2a/delegation-stores"
 import { wrapMissionResultDataPart } from "../a2a/mission-result-wire"
 import type { A2ATask } from "../a2a/types"
@@ -171,7 +170,7 @@ async function sealEnvelopeToPeer(input: {
   did: string
   envelope: Record<string, unknown>
   friendsKind: "message" | "coordination" | "profile_share" | "mission_share"
-}): Promise<Delivery> {
+}): Promise<void> {
   const parsed = parseDidKey(input.did)
   if (!parsed) throw new Error(`cannot seal: peer DID is not a parseable did:key (${input.did})`)
   const reachability = resolveReachability(input.peer.agentMeta?.a2a, input.peer.agentMeta?.mailbox)
@@ -184,10 +183,9 @@ async function sealEnvelopeToPeer(input: {
     message: "sealing outbound A2A envelope to a DID-keyed peer",
     meta: { selfDid: input.self.did, peerDid: input.did, rung: reachability.rung, friendsKind: input.friendsKind },
   })
-  const relay = relayTransportFor(input)
   const result = await sendShare({
     sodium: input.sodium,
-    transport: relay.transport,
+    transport: makeA2ATransport({ senderCardUrl: localA2ACardUrl(input.agentRoot) }),
     fromIdentity: input.self,
     toPeer: { a2a: input.peer.agentMeta?.a2a },
     recipientDid: input.did,
@@ -199,44 +197,6 @@ async function sealEnvelopeToPeer(input: {
   if (!result.ok) {
     throw new Error(`sealed send failed (${result.reason})`)
   }
-  return relay.delivered()
-}
-
-/** Which rung carried a message, and whether a failed direct attempt may still have reached the peer. */
-interface Delivery {
-  rung: DeliveredRung
-  directMayHaveArrived: boolean
-}
-
-/**
- * The transport for one send to a DID-keyed peer: direct first, then the relay contact the peer shared (if cached). A
- * relay that refuses the contact marks it stale. After a direct delivery, the peer is online, so its contact is
- * refreshed in the background when it is missing, stale or a day old.
- */
-function relayTransportFor(input: { agentRoot: string; self: DidKeyIdentity; peer: FriendRecord; did: string }) {
-  const cached = readRelayContact(input.agentRoot, input.did)
-  let delivery: Delivery = { rung: "direct", directMayHaveArrived: false }
-  const senderCardUrl = localA2ACardUrl(input.agentRoot)
-  const transport = makeA2ATransport({
-    ...(senderCardUrl ? { senderCardUrl } : {}),
-    ...(cached?.contact ? { relayContact: cached.contact } : {}),
-    onRelayContactRefused: () => markRelayContactStale(input.agentRoot, input.did),
-    onDelivered: (rung, detail) => {
-      delivery = { rung, directMayHaveArrived: detail?.directMayHaveArrived ?? false }
-      const endpointUrl = input.peer.agentMeta?.a2a?.endpointUrl
-      if (rung !== "direct" || !endpointUrl || !relayContactNeedsRefresh(cached, Date.now())) return
-      const cardUrl = input.peer.agentMeta?.a2a?.cardUrl ?? new URL("/.well-known/agent-card.json", endpointUrl).toString()
-      void refreshRelayContact({ agentRoot: input.agentRoot, peerDid: input.did, cardUrl, identity: input.self })
-    },
-  })
-  return { transport, delivered: () => delivery }
-}
-
-/** The tool wording for a sealed delivery. */
-function deliveryText(peerName: string, did: string, delivery: Delivery, what = "sealed message"): string {
-  if (delivery.rung === "direct") return `${what} delivered to ${peerName} (${did}) over the direct rung.`
-  const head = delivery.directMayHaveArrived ? `direct delivery to ${peerName} (${did}) failed and the ${what} may have arrived; a copy` : `${peerName} (${did}) is not reachable directly; the ${what}`
-  return `${head} is queued at ${peerName}'s relay and is delivered when ${peerName} comes back online.`
 }
 
 /**
@@ -249,12 +209,12 @@ async function sealAndSendToPeer(input: {
   peer: FriendRecord
   did: string
   message: string
-}): Promise<Delivery> {
+}): Promise<void> {
   const sodium = await ready()
   const self = await loadSelfA2AIdentity({ agentName: input.agentName, sodium })
   const prepared = prepareMessage({ fromAgentId: self.did, text: input.message })
   if (!prepared.ok) throw new Error(`cannot send this message: ${prepared.status}`)
-  return await sealEnvelopeToPeer({
+  await sealEnvelopeToPeer({
     agentRoot: input.agentRoot, self,
     sodium, peer: input.peer, did: input.did, envelope: prepared.envelope as unknown as Record<string, unknown>, friendsKind: "message",
   })
@@ -287,9 +247,9 @@ export async function deliverToAgentPeer(input: { agentName: string; agentRoot: 
   if (!peer || !did || resolveReachability(peer.agentMeta?.a2a, peer.agentMeta?.mailbox).rung === "unreachable") return { status: "unavailable", detail: "" }
   if (!isTrustedLevel(peer.trustLevel)) return { status: "blocked", detail: `${peer.name} is below friend trust, so nothing was sent` }
   try {
-    const delivery = await sealAndSendToPeer({ ...input, peer, did, message: input.content })
+    await sealAndSendToPeer({ ...input, peer, did, message: input.content })
     recordSentToPeer(input.agentRoot, did, input.content)
-    return { status: delivery.rung === "direct" ? "delivered_now" : "forwarded", detail: deliveryText(peer.name, did, delivery, "message") }
+    return { status: "delivered_now", detail: `message delivered to ${peer.name} (${did}) over the direct rung.` }
   } catch (error) {
     const failure = sendFailure(peer, error)
     // The outbox shortens a longer body, so a message over its limit fails here instead of arriving cut off.
@@ -482,7 +442,7 @@ export const a2aToolDefinitions: ToolDefinition[] = [
           const agentName = agentNameFromRoot(ctx?.agentRoot) ?? "ouro-agent"
           /* v8 ignore next -- same defensive ambient fallback as agentName @preserve */
           const agentRoot = ctx?.agentRoot ?? getAgentRoot(agentName)
-          const delivery = await sealAndSendToPeer({
+          await sealAndSendToPeer({
             agentName,
             agentRoot,
             peer,
@@ -490,7 +450,7 @@ export const a2aToolDefinitions: ToolDefinition[] = [
             message: args.message,
           })
           recordSentToPeer(agentRoot, did, args.message)
-          return deliveryText(peer.name, did, delivery)
+          return `sealed message delivered to ${peer.name} (${did}) over the direct rung.`
         } catch (error) {
           return withCode(sendFailure(peer, error), "send-failed")
         }
@@ -635,7 +595,7 @@ export const a2aToolDefinitions: ToolDefinition[] = [
         }
         const requestId = prepared.envelope.task?.requestId
         // Seal + send the coordination envelope to the peer over direct.
-        const delivery = await sealEnvelopeToPeer({
+        await sealEnvelopeToPeer({
           /* v8 ignore next -- in-turn coordinate always carries a bundle agentRoot; the ambient fallback is defensive @preserve */
           agentRoot: ctx?.agentRoot ?? getAgentRoot(agentName),
           self,
@@ -649,8 +609,7 @@ export const a2aToolDefinitions: ToolDefinition[] = [
           message: "coordination delegated + sealed to peer",
           meta: { tool: "coordinate", peerDid: did, missionKey: args.mission_key, requestId },
         })
-        const queued = delivery.rung === "relay" ? ` ${deliveryText(peer.name, did, delivery, "delegation")}` : ""
-        return `coordinated: delegated "${args.task_summary}" to ${peer.name} on mission ${args.mission_key} (requestId ${requestId}).${queued}`
+        return `coordinated: delegated "${args.task_summary}" to ${peer.name} on mission ${args.mission_key} (requestId ${requestId}).`
       } catch (error) {
         return withCode(`coordinate error: ${error instanceof Error ? error.message : /* v8 ignore next -- defensive non-Error failures @preserve */ String(error)}`, "coordinate-failed")
       }
@@ -799,12 +758,9 @@ export const a2aToolDefinitions: ToolDefinition[] = [
           meta: { selfDid: self.did, toDid: delegatorDid, requestId: args.request_id },
         })
         /* v8 ignore next -- in-turn send_result always carries a bundle agentRoot; the ambient fallback is defensive @preserve */
-        const relay = relayTransportFor({ agentRoot: ctx?.agentRoot ?? getAgentRoot(agentName), self, peer: delegator, did: delegatorDid })
-        await relay.transport.send({ rung: "direct", address: endpointUrl }, message as unknown as Parameters<typeof relay.transport.send>[1])
-        const delivery = relay.delivered()
-        return delivery.rung === "direct"
-          ? `result sent to ${delegator.name} (${delegatorDid}) for requestId ${args.request_id}.`
-          : `${deliveryText(delegator.name, delegatorDid, delivery, "result")} (requestId ${args.request_id})`
+        const transport = makeA2ATransport({ senderCardUrl: localA2ACardUrl(ctx?.agentRoot ?? getAgentRoot(agentName)) })
+        await transport.send({ rung: "direct", address: endpointUrl }, message as unknown as Parameters<typeof transport.send>[1])
+        return `result sent to ${delegator.name} (${delegatorDid}) for requestId ${args.request_id}.`
       } catch (error) {
         return withCode(`send_result error: ${error instanceof Error ? error.message : /* v8 ignore next -- defensive non-Error failures @preserve */ String(error)}`, "send-result-failed")
       }
