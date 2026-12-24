@@ -5,10 +5,12 @@
 
 use crate::backoff::{
     StoredSideEffectPayload, insert_side_effect_payload_with_approval,
-    load_side_effect_payload_with_approval, payload_kind_matches, validate_approval_identity,
+    load_side_effect_payload_with_approval, payload_kind_matches, set_flag,
+    validate_approval_identity,
 };
 use crate::error::{ArcError, Result};
 use crate::machine::remembered;
+use crate::owed::joined_flag;
 use crate::store::{ArcStore, Tx};
 use crate::util::{day_from_ms, from_i64, to_i64};
 use rusqlite::{OptionalExtension, params, params_from_iter};
@@ -575,6 +577,64 @@ impl ArcStore {
                     )?;
                     Ok(TurnStart::Started { attempt })
                 }
+            }
+        })
+    }
+
+    /// Has the pending turn `reader` read the pending messages `behind` it as well, oldest first.
+    /// In one step their words move into its journal entry and they are over, each recorded as
+    /// joined to it, so its end is theirs whatever happens next. Stops at one that was taken up or
+    /// failed meanwhile, and answers with those it took in: none when `reader` itself runs already.
+    pub fn wait_together(&self, reader: &str, behind: &[&str], now_ms: u64) -> Result<Vec<String>> {
+        self.transaction(|tx| {
+            let pending = |key: &str| -> Result<Option<TurnAttempt>> {
+                let waits = |t: &TurnAttempt| {
+                    t.status == TurnStatus::Pending && t.last_error.is_none()
+                };
+                Ok(load_turn(tx, key)?.filter(waits))
+            };
+            if pending(reader)?.is_none() {
+                return Ok(Vec::new());
+            }
+            let mut waited = waited(tx, reader)?;
+            let mut read = Vec::new();
+            for key in behind {
+                let Some(turn) = pending(key)? else { break };
+                waited.extend(self::waited(tx, key)?);
+                set_turn(tx, key, TurnStatus::Completed, turn.attempts, None, None)?;
+                set_flag(tx, &joined_flag(reader, key), true, now_ms)?;
+                // Those it had taken in itself go along.
+                tx.conn().execute(
+                    "UPDATE control_flags SET name = substr(name, 1, length(name) - length(?1)) || ?2 \
+                     WHERE name >= 'joined:' AND name < 'joined;' \
+                     AND substr(name, -length(?1) - 1) = char(10) || ?1",
+                    [key, &reader],
+                )?;
+                read.push((*key).to_string());
+            }
+            tx.conn().execute(
+                "UPDATE inbound_journal SET payload = json_set(payload, '$.waited', json(?1)) \
+                 WHERE idempotency_key = ?2",
+                params![serde_json::to_string(&waited)?, reader],
+            )?;
+            Ok(read)
+        })
+    }
+
+    /// The messages turn `key` reads when a restart kept it waiting, each with when it came in.
+    /// Empty for any other turn.
+    pub fn waited_together(&self, key: &str) -> Result<Vec<(String, u64)>> {
+        self.transaction(|tx| {
+            let is_set: bool = tx.conn().query_row(
+                "SELECT EXISTS (SELECT 1 FROM inbound_journal WHERE idempotency_key = ?1 \
+                 AND json_type(payload, '$.waited') IS NOT NULL)",
+                [key],
+                |r| r.get(0),
+            )?;
+            if is_set {
+                waited(tx, key)
+            } else {
+                Ok(Vec::new())
             }
         })
     }
@@ -1358,6 +1418,18 @@ fn load_turn(tx: &Tx<'_>, key: &str) -> Result<Option<TurnAttempt>> {
         })
     })
     .transpose()
+}
+
+/// The messages turn `key` reads, each with when it came in: its own when it took in no other.
+fn waited(tx: &Tx<'_>, key: &str) -> Result<Vec<(String, u64)>> {
+    let list: String = tx.conn().query_row(
+        "SELECT COALESCE(json_extract(payload, '$.waited'), \
+         json_array(json_array(json_extract(payload, '$.message'), received_at_ms))) \
+         FROM inbound_journal WHERE idempotency_key = ?1",
+        [key],
+        |r| r.get(0),
+    )?;
+    Ok(serde_json::from_str(&list)?)
 }
 
 /// `last_error` says why the latest attempt failed, so starting an attempt (`started_ms`) clears

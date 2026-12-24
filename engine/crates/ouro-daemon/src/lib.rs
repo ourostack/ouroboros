@@ -24,6 +24,7 @@ pub mod sampling;
 pub mod sense_bridge;
 pub mod senses;
 pub mod synthetic;
+mod waiting;
 
 use hands::{chat_history, outbound_record};
 use heart::monitors::OwnJobs;
@@ -3397,10 +3398,14 @@ impl Daemon {
         if turns.is_empty() {
             return Ok(());
         }
-        let list: Vec<String> = turns
-            .iter()
-            .map(|(key, why)| format!("- `{key}`: {why}"))
-            .collect();
+        let arc = self.arc_store()?;
+        let mut list = Vec::new();
+        for (key, why) in turns {
+            list.push(format!("- `{key}`: {why}"));
+            for with in arc.joined_to(key)? {
+                list.push(format!("- `{with}`: it was read together with `{key}`"));
+            }
+        }
         self.wake_agent(
             "Messages were left unanswered".into(),
             self.redactor.redact(&format!(
@@ -5441,6 +5446,10 @@ impl Daemon {
             TurnStart::Started { attempt } => attempt,
             TurnStart::AlreadyRunning => return Ok(report(&key, "in_progress", "")),
             TurnStart::AlreadyCompleted => {
+                if arc.joined_turn(&key)?.is_some() {
+                    let end = self.turn_end(req)?;
+                    return Ok(end.unwrap_or_else(|| report(&key, "in_progress", "")));
+                }
                 return ended(
                     "duplicate",
                     "already handled; the model was not called again",
@@ -5460,6 +5469,8 @@ impl Daemon {
         let session_lock = self.session_lock(&req.session);
         let _guard =
             held.unwrap_or_else(|| session_lock.lock().unwrap_or_else(PoisonError::into_inner));
+        let with_them = self.with_those_that_waited(&key)?;
+        let req = with_them.as_ref().unwrap_or(req);
         let ran = alone(|| {
             self.attempt(
                 req,
@@ -5491,12 +5502,21 @@ impl Daemon {
     /// How the turn `req` asked for under its key ended, read from what the daemon saved and
     /// without running anything: its reply or approval, `abandoned` with why when it left neither,
     /// or `None` while it runs or waits to go on after a restart. A turn nobody recorded is
-    /// `not_recorded`.
+    /// `not_recorded`. A message another turn read ended as that turn did.
     pub fn turn_end(&self, req: &TurnRequest) -> Result<Option<TurnReport>> {
         let req = self.canonical_request(req);
         let key = req.inbound_key.as_deref().unwrap_or_default();
         let arc = self.arc_store()?;
-        let Some(turn) = arc.poll_turn_attempt(key)? else {
+        // Its own turn first: the write that ends a joined message also says which turn read it.
+        let mut by = key.to_string();
+        let mut turn = arc.poll_turn_attempt(key)?;
+        if turn.as_ref().is_some_and(|turn| !turn.is_in_progress())
+            && let Some(reader) = arc.joined_turn(key)?
+        {
+            turn = arc.poll_turn_attempt(&reader)?;
+            by = reader;
+        }
+        let Some(turn) = turn else {
             return Ok(Some(report(key, "not_recorded", "")));
         };
         if turn.is_in_progress() {
@@ -5507,12 +5527,12 @@ impl Daemon {
             return Ok(Some(report(key, "abandoned", &why)));
         }
         let mut history = self.load_history(&req.session)?;
-        let mut ended = match resume::find(&arc, &req, key, &mut history)? {
+        let mut ended = match resume::find(&arc, &req, &by, &mut history)? {
             Found::Approval(cp) => self.render(key, TurnOutcome::AwaitingApproval(cp), 0),
             Found::Reply(text) => report(key, "completed", &text),
             _ => report(key, "abandoned", "the turn ended without a saved reply"),
         };
-        ended.delivered = resume::delivered(&history, key);
+        ended.delivered = resume::delivered(&history, &by);
         Ok(Some(ended))
     }
 

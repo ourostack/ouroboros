@@ -44,6 +44,16 @@ pub enum BackoffDecision {
     Suppressed { next_allowed_ms: u64 },
 }
 
+pub(crate) fn set_flag(tx: &Tx<'_>, name: &str, value: bool, now_ms: u64) -> Result<()> {
+    tx.conn().execute(
+        "INSERT INTO control_flags (name, value, changed_at_ms) VALUES (?1, ?2, ?3) \
+         ON CONFLICT(name) DO UPDATE SET value = excluded.value, \
+         changed_at_ms = excluded.changed_at_ms",
+        params![name, i64::from(value), to_i64(now_ms, "now_ms")?],
+    )?;
+    Ok(())
+}
+
 impl ArcStore {
     pub fn admit_backoff_notice(
         &self,
@@ -103,16 +113,7 @@ impl ArcStore {
     }
 
     pub fn set_flag(&self, name: &str, value: bool, now_ms: u64) -> Result<()> {
-        let now = to_i64(now_ms, "now_ms")?;
-        self.transaction(|tx| {
-            tx.conn().execute(
-                "INSERT INTO control_flags (name, value, changed_at_ms) VALUES (?1, ?2, ?3) \
-                 ON CONFLICT(name) DO UPDATE SET value = excluded.value, \
-                 changed_at_ms = excluded.changed_at_ms",
-                params![name, i64::from(value), now],
-            )?;
-            Ok(())
-        })
+        self.transaction(|tx| set_flag(tx, name, value, now_ms))
     }
 
     pub fn flag(&self, name: &str) -> Result<bool> {
