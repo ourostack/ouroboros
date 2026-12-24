@@ -421,8 +421,8 @@ describe("ouro CLI parsing", () => {
       provider: "anthropic",
       apiKeyFile: "/dev/stdin",
     })
-    expect(() => parseOuroCommand(["auth", "--agent", "butler", "--provider", "minimax", "--api-key-file", "/k"])).toThrow("only for --provider anthropic")
-    expect(() => parseOuroCommand(["auth", "--agent", "butler", "--api-key-file", "/k"])).toThrow("only for --provider anthropic")
+    expect(() => parseOuroCommand(["auth", "--agent", "butler", "--provider", "minimax", "--api-key-file", "/k", "--base-url", "http://x"])).toThrow("only for --provider anthropic")
+    expect(() => parseOuroCommand(["auth", "--agent", "butler", "--api-key-file", "/k"])).toThrow("needs --provider")
     expect(() => parseOuroCommand(["auth", "--agent", "butler", "--provider", "anthropic", "--base-url", "http://x"])).toThrow("--base-url requires --api-key-file")
     expect(() => parseOuroCommand(["auth", "--agent", "butler", "--provider", "anthropic", "--api-key-file", "/k", "--base-url", "ftp://x"])).toThrow("http(s) URL")
     expect(() => parseOuroCommand(["auth", "--agent", "butler", "--provider", "anthropic", "--api-key-file"])).toThrow("--api-key-file requires a value")

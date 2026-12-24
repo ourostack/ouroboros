@@ -51,6 +51,7 @@ const mockUpsertProviderCredential = vi.hoisted(() => vi.fn(async (input: {
     provenance: { source: "auth-flow", updatedAt: "2026-04-13T00:00:00.000Z" },
   }
 }))
+const mockReadProviderCredentialRecord = vi.hoisted(() => vi.fn())
 const mockRefreshAnthropicToken = vi.hoisted(() => vi.fn(async () => null))
 
 vi.mock("../../../heart/provider-credentials", async () => {
@@ -59,6 +60,7 @@ vi.mock("../../../heart/provider-credentials", async () => {
     ...actual,
     refreshProviderCredentialPool: mockRefreshProviderCredentialPool,
     upsertProviderCredential: mockUpsertProviderCredential,
+    readProviderCredentialRecord: mockReadProviderCredentialRecord,
   }
 })
 
@@ -745,6 +747,23 @@ describe("runtime auth flow", () => {
 
     expect(result.credentialPath).toBe("providers/minimax")
     expect(expectProviderCredentialWrite(agentName, "minimax").credentials.apiKey).toBe("direct-minimax-key")
+  })
+
+  it("puts an OpenAI API key beside the ChatGPT sign-in v1 uses, and replaces nothing it couldn't read", async () => {
+    emitTestEvent("openai key beside a ChatGPT sign-in")
+    const signIn = { oauthAccessToken: "jwt", refreshToken: "r", expiresAt: 5 }
+    mockReadProviderCredentialRecord.mockResolvedValueOnce({ ok: true, poolPath: "p", record: { credentials: { ...signIn, apiKey: "old" } } })
+    await storeProviderCredentials("KeyBot", "openai-codex", { apiKey: "new" })
+    expect(expectProviderCredentialWrite("KeyBot", "openai-codex").credentials).toEqual({ ...signIn, apiKey: "new" })
+
+    mockReadProviderCredentialRecord.mockResolvedValueOnce({ ok: false, reason: "missing", poolPath: "p", error: "none" })
+    await storeProviderCredentials("FirstKeyBot", "openai-codex", { apiKey: "new" })
+    expect(expectProviderCredentialWrite("FirstKeyBot", "openai-codex").credentials).toEqual({ apiKey: "new" })
+
+    const writes = providerCredentialWrites.length
+    mockReadProviderCredentialRecord.mockResolvedValueOnce({ ok: false, reason: "unavailable", poolPath: "p", error: "the vault is locked" })
+    await expect(storeProviderCredentials("LockedBot", "openai-codex", { apiKey: "new" })).rejects.toThrow("the vault is locked")
+    expect(providerCredentialWrites).toHaveLength(writes)
   })
 
   it("uses shared runtime auth to resolve missing anthropic hatch credentials", async () => {

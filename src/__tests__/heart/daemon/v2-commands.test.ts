@@ -300,6 +300,16 @@ describe("commands ouro-v2 does", () => {
     expect(await runV2Command("sessions", ["sessions"], { searchPath: "", homeDir })).toBeNull()
   })
 
+  it("gives the program its input on stdin, and takes its exit code when it ends without reading", async () => {
+    const homeDir = path.dirname(home({}))
+    const seen = path.join(homeDir, "seen")
+    fs.writeFileSync(path.join(homeDir, "ouro-v2"), `#!/bin/sh\n[ "$1" = refuse ] && exit 2\nprintf '%s ' "$@" > '${seen}'; cat >> '${seen}'\n`, { mode: 0o755 })
+    expect(await runV2Command("auth", ["auth", "--credential-stdin"], { searchPath: homeDir, homeDir, input: "a secret" })).toBe(0)
+    expect(fs.readFileSync(seen, "utf-8")).toBe("auth --credential-stdin a secret")
+    // Longer than a pipe holds, so the write is still under way when the program ends.
+    expect(await runV2Command("auth", ["refuse"], { searchPath: homeDir, homeDir, input: "x".repeat(1_000_000) })).toBe(2)
+  })
+
   it.each([
     [["backup", "--agent", "slugger", "list"]],
     [["backup", "--agent=slugger", "list"]],
