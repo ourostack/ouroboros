@@ -205,7 +205,7 @@ fn an_event_monitor_wakes_on_a_matching_event_and_not_on_older_ones() {
                "on_event": "^github ourostack/ouroboros#2857 check_suite completed", "max_wakes": 2}),
     );
     assert!(!is_error, "{body}");
-    let id = body["monitor_id"].as_str().unwrap().to_string();
+    let id = body["watch_id"].as_str().unwrap().to_string();
     assert!(
         body["note"].as_str().unwrap().contains("up to 2 times"),
         "{body}"
@@ -257,7 +257,7 @@ fn an_event_monitor_says_when_nothing_matched_before_it_expired() {
     );
     assert!(!is_error, "{body}");
     assert!(body["note"].as_str().unwrap().contains("(once)"), "{body}");
-    let id = body["monitor_id"].as_str().unwrap().to_string();
+    let id = body["watch_id"].as_str().unwrap().to_string();
     w.clock.advance(61_000);
     let now = w.daemon.clock().now_ms();
     assert_eq!(scan(&w.daemon, now).fired, vec![id.clone()]);
@@ -293,7 +293,7 @@ fn an_event_monitor_says_when_nothing_matched_before_it_expired() {
         prompt.contains("no event matched `^tailscale aris-mac-mini online` before it expired"),
         "{prompt}"
     );
-    assert!(prompt.contains("The monitor is finished."), "{prompt}");
+    assert!(prompt.contains("The watch is finished."), "{prompt}");
 }
 
 #[test]
@@ -303,7 +303,7 @@ fn a_matching_event_reads_as_an_event_in_the_wake() {
         "schedule_task",
         json!({"title": "Review", "prompt": "Ship it.", "on_event": "READY_FOR_DISTRIBUTION"}),
     );
-    let id = body["monitor_id"].as_str().unwrap().to_string();
+    let id = body["watch_id"].as_str().unwrap().to_string();
     // A rotated log is read again from its start.
     let log = events_log_path(&w.root);
     w.hear(&["older"]);
@@ -485,7 +485,7 @@ fn a_late_event_wakes_only_monitors_set_before_the_relay_got_it() {
     let watch = |title: &str| {
         let input =
             json!({"title": title, "prompt": "p", "on_event": "^github ourostack/ouroboros ping$"});
-        w.call("schedule_task", input).0["monitor_id"]
+        w.call("schedule_task", input).0["watch_id"]
             .as_str()
             .unwrap()
             .to_string()
@@ -528,7 +528,7 @@ fn a_monitor_that_expired_while_the_machine_slept_still_hears_its_event() {
     let watch = |pattern: &str| {
         let input =
             json!({"title": "t", "prompt": "p", "on_event": pattern, "expires_in_minutes": 60});
-        w.call("schedule_task", input).0["monitor_id"]
+        w.call("schedule_task", input).0["watch_id"]
             .as_str()
             .unwrap()
             .to_string()
@@ -556,7 +556,7 @@ fn a_monitor_reads_a_log_moved_aside_to_its_end() {
         "schedule_task",
         json!({"title": "t", "prompt": "p", "on_event": "^(last|first)$"}),
     );
-    let id = body["monitor_id"].as_str().unwrap().to_string();
+    let id = body["watch_id"].as_str().unwrap().to_string();
     w.hear(&["last"]);
     let log = events_log_path(&w.root);
     std::fs::rename(&log, log.with_extension("log.1")).unwrap();
@@ -693,7 +693,7 @@ fn doctor_turns_red_when_pulls_keep_failing_and_not_over_a_sleep() {
     set(3 * hour, 2 * hour, "event relay: x");
     assert!(scan().is_empty());
     set(hour, 60_000, "event relay: status code 401");
-    assert_eq!(scan(), [watch["monitor_id"].as_str().unwrap()]);
+    assert_eq!(scan(), [watch["watch_id"].as_str().unwrap()]);
 
     let red = set(hour, 60_000, "event relay: status code 500");
     assert_eq!(red["ok"], false);

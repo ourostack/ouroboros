@@ -168,7 +168,7 @@ impl Request {
         cwd: &str,
         offset: u64,
     ) -> Result<Value, String> {
-        let id = format!("monitor-{now_ms}-{}", random_hex(&OsRng, 4));
+        let id = format!("watch-{now_ms}-{}", random_hex(&OsRng, 4));
         let expires_at_ms = now_ms.saturating_add(self.expires_ms);
         let until = match (&self.wake_on, &self.pattern) {
             (WakeOn::Line, Some(p)) => format!("a line matches `{p}`"),
@@ -179,7 +179,7 @@ impl Request {
         let title = match (&self.title, event) {
             (Some(title), _) => title.clone(),
             (None, true) => format!("Wake when {until}"),
-            (None, false) => format!("Monitor {job_id}: wake when {until}"),
+            (None, false) => format!("Watch {job_id}: wake when {until}"),
         };
         let (target_sense, target_conversation_id) = self.target.clone().unzip();
         let task = ScheduledTask {
@@ -243,7 +243,7 @@ impl Request {
         let expires = format_iso8601_utc(expires_at_ms);
         if event {
             return Ok(json!({
-                "monitor_id": id,
+                "watch_id": id,
                 "note": format!(
                     "watching events with no model turn; wakes you when {until} ({times}), \
                      until {expires}. list_scheduled_tasks shows it; cancel_scheduled_task \
@@ -253,7 +253,7 @@ impl Request {
         }
         Ok(json!({
             "job_id": job_id,
-            "monitor_id": id,
+            "watch_id": id,
             "note": format!(
                 "running in the background with no model turn; wakes you when {until} ({times}), \
                  or at {expires} when it expires. list_scheduled_tasks shows it; \

@@ -3103,7 +3103,7 @@ fn listed(copy: &Copy, id: &str) -> (Value, Value, Value) {
         .unwrap_or_else(|| panic!("{list}"));
     let task = tasks.iter().find(|t| t["id"] == id);
     let task = task.unwrap_or_else(|| panic!("no {id} in {list}"));
-    let done = task["monitor"]["done"].clone();
+    let done = task["watch"]["done"].clone();
     (task["status"].clone(), task["machine"].clone(), done)
 }
 
@@ -3117,7 +3117,7 @@ fn a_watch_is_listed_as_it_is_where_it_runs_and_cancelled_there_from_either_copy
         let input = json!({"command": command, "wake_on": "exit"});
         let made = tool_on(&first, "shell", input).unwrap();
         let text = |key: &str| made[key].as_str().unwrap().to_string();
-        (text("monitor_id"), text("job_id"))
+        (text("watch_id"), text("job_id"))
     };
     let (kept, kept_job) = watch("sleep 600");
     let (ends, _) = watch("while [ ! -f ended ]; do sleep 0.1; done");
@@ -3240,7 +3240,7 @@ fn a_watch_is_not_said_to_have_ended_because_a_machine_that_never_ran_it_does_no
     w.pass(MINUTE, &[&first]);
     let input = json!({"command": "sleep 600", "wake_on": "exit"});
     let made = tool_on(&first, "shell", input).unwrap();
-    let id = made["monitor_id"].as_str().unwrap();
+    let id = made["watch_id"].as_str().unwrap();
     w.bundle("air");
     let to = w.root("air").join("state/ouro.db");
     rusqlite::Connection::open(ouro_arc::bundle_db_path(&w.root("mini")))

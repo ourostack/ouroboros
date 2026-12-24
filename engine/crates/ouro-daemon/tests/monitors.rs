@@ -136,7 +136,7 @@ impl World {
         }
         let (body, is_error) = self.call("shell", input);
         assert!(!is_error, "{body}");
-        Some(body["monitor_id"].as_str().unwrap().to_string())
+        Some(body["watch_id"].as_str().unwrap().to_string())
     }
 
     fn record(&self, id: &str) -> JobMonitor {
@@ -203,7 +203,7 @@ fn an_exit_monitor_wakes_once_when_its_command_exits_and_spends_no_turn_while_wa
     let (list, _) = w.call("list_scheduled_tasks", json!({"include_completed": false}));
     let listed = &list["scheduled_tasks"][0];
     assert_eq!(listed["status"], "watching");
-    assert_eq!(listed["monitor"]["wake_on"], "exit");
+    assert_eq!(listed["watch"]["wake_on"], "exit");
 
     let calls = w.model.all().len();
     for _ in 0..3 {
@@ -225,7 +225,7 @@ fn an_exit_monitor_wakes_once_when_its_command_exits_and_spends_no_turn_while_wa
         "Tell Ari the Mac is back.",
         "it exited with code 4",
         "the mac is up",
-        "The monitor is finished",
+        "The watch is finished",
         "Prompt written at (UTC): 2026-12-21T17:00:01Z. If a person or a card has said otherwise since, follow that",
     ] {
         assert!(prompt.contains(part), "{part}: {prompt}");
@@ -288,7 +288,7 @@ fn a_line_monitor_queues_a_match_that_lands_during_a_wake_and_stops_after_max_wa
     assert_eq!(second.tasks_ran, vec![id.clone()]);
     let prompt = w.model.all().pop().unwrap();
     assert!(prompt.contains("READY 2"), "{prompt}");
-    assert!(prompt.contains("The monitor is finished"), "{prompt}");
+    assert!(prompt.contains("The watch is finished"), "{prompt}");
     assert!(wait_for(|| w.job(&id).status == JobStatus::Killed));
 
     w.touch("s3");
@@ -502,9 +502,7 @@ fn a_monitor_whose_task_or_record_is_gone_is_retired_or_reported() {
         .unwrap();
     let tick = w.scheduler.tick();
     assert!(
-        tick.errors
-            .iter()
-            .any(|e| e.contains("job monitor `broken`")),
+        tick.errors.iter().any(|e| e.contains("job watch `broken`")),
         "{tick:?}"
     );
 }

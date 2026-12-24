@@ -2592,7 +2592,7 @@ fn a_limit_a_person_set_is_in_every_family_turn_until_its_date_or_until_it_is_li
     };
 
     // Whatever started it: a wake, another agent passing on an ask, the person themselves.
-    for chat in ["scheduled:monitor-1", "a2a:did:key:z6MkPeer", OWNER_CHAT] {
+    for chat in ["scheduled:watch-1", "a2a:did:key:z6MkPeer", OWNER_CHAT] {
         let seen = context(chat, Trust::Family);
         let line = format!("- About Pat, until 2026-12-20T15:00:00Z: \"{DEFERRED}\"");
         assert!(seen.contains(&line), "{chat}: {seen}");
