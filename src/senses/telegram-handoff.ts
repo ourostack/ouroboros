@@ -15,16 +15,27 @@ export const OWNER_CHAT_HANDOFF_MS = 2 * 60 * 60 * 1000
 
 const HANDOFF_CUE = /\b(?:hand(?:ing)?|pass(?:ing)?)\s+you\s+(?:(?:over|off)\s+)?to\b|\bsay\s+(?:hi|hello)\s+to\s+(?:her|him|them)\b/i
 
-/** True when the owner's chat was handed to someone else and has had a message from them within the window. */
-export function ownerChatHandedOff(events: readonly SessionEvent[], now: number): boolean {
+/** The words the owner handed the chat over with, while the chat is still that person's; null when it isn't handed over. */
+export function ownerHandoffWords(events: readonly SessionEvent[], now: number): string | null {
   let lastMessageAt: number | null = null
   for (let index = events.length - 1; index >= 0; index -= 1) {
     const event = events[index]!
     if (event.role !== "user") continue
     lastMessageAt ??= Date.parse(event.time.observedAt ?? event.time.recordedAt)
-    if (HANDOFF_CUE.test(extractEventText(event))) return Number.isFinite(lastMessageAt) && now - lastMessageAt < OWNER_CHAT_HANDOFF_MS
+    const words = extractEventText(event)
+    if (HANDOFF_CUE.test(words)) return Number.isFinite(lastMessageAt) && now - lastMessageAt < OWNER_CHAT_HANDOFF_MS ? words : null
   }
-  return false
+  return null
+}
+
+/** True when the owner's chat was handed to someone else and has had a message from them within the window. */
+export function ownerChatHandedOff(events: readonly SessionEvent[], now: number): boolean {
+  return ownerHandoffWords(events, now) !== null
+}
+
+/** The same, for a turn about to answer `message`: it may be the handoff itself, or the next thing the other person says. */
+export function handoffWordsForMessage(message: string, events: readonly SessionEvent[], now: number): string | null {
+  return HANDOFF_CUE.test(message) ? message : ownerHandoffWords(events, now)
 }
 
 export interface HeldNotice { key: string; text: string }

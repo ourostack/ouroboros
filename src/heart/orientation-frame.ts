@@ -52,6 +52,9 @@ export interface OrientationSourceTarget {
   authorship: "agent" | "non_agent_unknown" | "unknown"
 }
 
+/** Who handed the chat over and what they said, which names the person and says what was asked for them. */
+export interface ChatHandedOver { by: string; words: string }
+
 export type ReplyingToAuthor = "agent" | "person" | "other"
 
 export interface OrientationSource {
@@ -69,6 +72,8 @@ export interface OrientationSource {
   replyingToText?: string
   /** Who wrote the replied-to message, when the sense knows: the agent, the person replying, or someone else. */
   replyingToAuthor?: ReplyingToAuthor
+  /** The owner handed this chat to someone, in these words: that person is likely the one writing. */
+  handedOver?: ChatHandedOver
   repairNotice?: string
   routingHint?: string
   recentLanes?: Array<{ key: string; label: string; snippet: string }>
@@ -349,6 +354,15 @@ function replyingToOf(message: OpenAI.ChatCompletionMessageParam): { text: strin
   return author === "agent" || author === "person" || author === "other" ? { text: text.trim(), author } : { text: text.trim() }
 }
 
+/** Like a reply's quote, a handoff travels on the user message, so whichever builder makes the frame shows it. */
+export function stampHandedOver(message: OpenAI.ChatCompletionMessageParam, handedOver: ChatHandedOver): void {
+  (message as unknown as Record<string, unknown>)._handedOver = handedOver
+}
+
+function handedOverOf(message: OpenAI.ChatCompletionMessageParam | undefined): ChatHandedOver | undefined {
+  return (message as unknown as { _handedOver?: ChatHandedOver } | undefined)?._handedOver
+}
+
 const REPLYING_TO_LABEL: Record<ReplyingToAuthor, string> = {
   agent: " (your message)",
   person: " (their own earlier message)",
@@ -368,9 +382,11 @@ export function buildOrientationFrame(input: BuildOrientationFrameInput): Orient
   // Only the agent's own message holds the list a "the second one" points into.
   const replyListText = replyingTo && (replyingTo.author ?? "agent") === "agent" ? replyingTo.text : undefined
   const priorAssistantReferents = extractOrderedListReferents(replyListText ?? extractMessageText(previousAssistant))
-  const source = replyingTo && !input.source?.replyingToText
+  const quotedSource = replyingTo && !input.source?.replyingToText
     ? { kind: input.channel, ...input.source, replyingToText: replyingTo.text, ...(replyingTo.author ? { replyingToAuthor: replyingTo.author } : {}) }
     : input.source
+  const handedOver = handedOverOf(newestCurrent)
+  const source = handedOver ? { kind: input.channel, ...quotedSource, handedOver } : quotedSource
   const candidateStructuredOutput = latestStructuredOutputFrom(input.structuredOutputs)
   const speechKind = input.speechKind ?? "utterance"
   const signals = deriveSignals(currentUserSpeech, priorAssistantReferents, candidateStructuredOutput, speechKind)
@@ -503,6 +519,10 @@ export function renderOrientationFrame(frame: OrientationFrame): string {
     if (frame.source.replyingToText) {
       const label = frame.source.replyingToAuthor ? REPLYING_TO_LABEL[frame.source.replyingToAuthor] : ""
       lines.push(`- replying to${label}: ${frame.source.replyingToText}`)
+    }
+    if (frame.source.handedOver) {
+      const { by, words } = frame.source.handedOver
+      lines.push(`- who is reading: ${by} handed this chat to someone else, who is here now unless ${by} says they are back. ${by}'s words: ${JSON.stringify(words)}`)
     }
     if (frame.source.repairNotice) lines.push(`- repair notice: ${frame.source.repairNotice}`)
     if (frame.source.routingHint) lines.push(`- routing hint: ${frame.source.routingHint}`)

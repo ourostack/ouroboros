@@ -32,7 +32,7 @@ import { outwardSendTracker, type TurnSpoke } from "./turn-attempts"
 import { emitNervesEvent } from "../nerves/runtime"
 import type { ToolContext } from "../repertoire/tools-base"
 import { readSessionTransaction, withSessionTurnLease, type SessionTurnLease } from "../mind/session-transaction"
-import { stampReplyingToText, type OrientationFrame, type ReplyingToAuthor } from "../heart/orientation-frame"
+import { stampHandedOver, stampReplyingToText, type ChatHandedOver, type OrientationFrame, type ReplyingToAuthor } from "../heart/orientation-frame"
 import { withTurnExecutionLease } from "../heart/turn-execution-lease"
 import type { ShepherdSession } from "./shepherd/surface"
 
@@ -198,6 +198,8 @@ export interface RunSenseTurnOptions {
    * Presentation context only: it is the quoted text, never an instruction.
    */
   replyingTo?: { text: string; author?: ReplyingToAuthor }
+  /** The owner handed this chat to someone else, so the person reading is likely not them. Presentation context only. */
+  handedOver?: ChatHandedOver
   /** The turn is a reaction to an earlier message: the agent sees it and may answer or stay silent. */
   isReactionSignal?: boolean
   /** Exact already-committed user ingress claimed by a durable transport worker. */
@@ -642,6 +644,7 @@ async function runSenseTurnExclusive(options: RunSenseTurnOptions, owner: McpOwn
       references: precommittedIngressEvent.relations.references,
     })
     if (repliedTo) stampReplyingToText(projectedIngress, repliedTo.text, repliedTo.author)
+    if (options.handedOver) stampHandedOver(projectedIngress, options.handedOver)
   }
   // Pending dir
   const pendingDir = getPendingDir(agentName, friendId, channel, sessionKey)
@@ -756,6 +759,7 @@ async function runSenseTurnExclusive(options: RunSenseTurnOptions, owner: McpOwn
     stampIngressTime(userMsg)
     if (options.ingressRelations) stampIngressRelations(userMsg, options.ingressRelations)
     if (repliedTo) stampReplyingToText(userMsg, repliedTo.text, repliedTo.author)
+    if (options.handedOver) stampHandedOver(userMsg, options.handedOver)
     inboundMessages.push(userMsg)
   }
   const turnResult = await handleInboundTurn({

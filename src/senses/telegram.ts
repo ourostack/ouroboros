@@ -52,7 +52,7 @@ import { createTelegramApprovalRuntime, type TelegramApprovalRuntime } from "./t
 import { createTelegramAuditLedger, type TelegramAuditLedger } from "./telegram-audit-ledger"
 import { extractEventText, loadSessionEnvelopeFile, selectEffectiveSessionEvents } from "../heart/session-events"
 import { OWNER_ROUTE_WATCH_FAILURES, OWNER_ROUTE_WATCH_INTERVAL_MS, ownerRouteBackText, ownerRouteDownText, ownerRouteFallbackPrefix, ownerRouteForAgent, ownerRouteItem, ownerRouteRetry, ownerRouteWords, type OwnerRoute, type OwnerRouteWords } from "./telegram-owner-route"
-import { foldHeldNotices, isCriticalNoticeKey, ownerChatHandedOff, readHeldNotices, readReleasedHeldKeys, recordReleasedHeldKeys, writeHeldNotices } from "./telegram-handoff"
+import { foldHeldNotices, handoffWordsForMessage, isCriticalNoticeKey, ownerChatHandedOff, readHeldNotices, readReleasedHeldKeys, recordReleasedHeldKeys, writeHeldNotices } from "./telegram-handoff"
 import type { ToolContext } from "../repertoire/tools-base"
 import { ExternalEventScanCache, getExternalEventRoot, type PrivilegedProtectiveAction } from "../heart/external-events/router"
 import { withSessionTurnLease } from "../mind/session-transaction"
@@ -1615,6 +1615,8 @@ export function createTelegramSenseApp(options: CreateTelegramSenseAppOptions): 
       await recoverEffectOutbox()
       await releaseHeldNoticesQuietly()
     })
+    // Read before this message is recorded: once it is, a chat quiet since yesterday would look handed over again.
+    const handoffWords = handoffWordsForMessage(message.text, loadSessionEnvelopeFile(currentSessionPath)?.events ?? [], Date.now())
     let ingressRelations: NonNullable<RunSenseTurnOptions["ingressRelations"]> = { replyToEventId: null, threadRootEventId: null, references: [inboundReference] }
     if (message.replyToMessageId && /^[1-9][0-9]*$/u.test(message.replyToMessageId)) {
       const replyMessageId = Number(message.replyToMessageId)
@@ -1653,6 +1655,7 @@ export function createTelegramSenseApp(options: CreateTelegramSenseAppOptions): 
         ingressRelations,
         ...(message.interaction?.kind === "reaction" ? { isReactionSignal: true } : {}),
         ...(message.replyToText ? { replyingTo: { text: message.replyToText, ...(message.replyToAuthor ? { author: message.replyToAuthor } : {}) } } : {}),
+        ...(handoffWords ? { handedOver: { by: ownerDisplayName(options.agentName), words: handoffWords.trim().slice(0, 1200) } } : {}),
         ...(ingressReceipt ? { precommittedIngress: ingressReceipt } : {}),
         turnMetricsObserver,
         emptyResponseFallback: fullVisibility.emptyResponseFallback,

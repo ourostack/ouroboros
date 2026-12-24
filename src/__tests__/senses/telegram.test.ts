@@ -1185,6 +1185,7 @@ describe("Telegram sense", () => {
     expect(f.runTurn).toHaveBeenLastCalledWith(expect.objectContaining({ ingressRelations: expect.objectContaining({ replyToEventId: null }) }))
 
     expect(f.runTurn.mock.lastCall![0]).not.toHaveProperty("replyingTo")
+    expect(f.runTurn.mock.lastCall![0]).not.toHaveProperty("handedOver")
 
     // A reply to a message the journal never mapped (a notice, older history) still carries Telegram's quote (2026-10-29).
     await f.getOnMessage()({ updateId: 101, messageId: "102", userId: "42", chatId: "42", text: "keep waiting", replyToMessageId: "998", replyToText: "three episodes are stuck", replyToAuthor: "agent" })
@@ -1856,6 +1857,8 @@ describe("Telegram sense", () => {
       // Sam's next message gets its reply, and the notices keep waiting.
       await f.getOnMessage()({ updateId: 90, messageId: "91", userId: "42", chatId: "42", text: "something silly please" })
       expect(sends()).toEqual(["All systems nominal."])
+      // Her turn is told the chat was handed to her, in the owner's words.
+      expect(f.runTurn.mock.lastCall![0].handedOver).toEqual({ by: expect.any(String), words: "hello pal! I’m going to hand you to my wife, Sam. say hi to her!" })
       expect(JSON.parse(fs.readFileSync(path.join(f.agentRoot, "state", "telegram", "held-owner-notices.json"), "utf8"))).toHaveLength(3)
 
       vi.setSystemTime(Date.now() + 2 * 60 * 60 * 1000 + 1)
