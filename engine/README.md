@@ -175,6 +175,8 @@ A copy that can't reach the bundle's git remote, or can't read a note because it
 
 A background job, a watch and an unfinished turn stay with the machine that started them for good, because their processes are there. Another copy never restarts or stops one: `job_kill` there says which machine it runs on. If that machine is lost, its jobs and watches are lost with it.
 
+Commands started by `shell` get `OURO_SESSION_ID` so shared tools can group log entries by session without recording a chat ID or contact details. Foreground commands, background jobs and `wake_on` watches from the same session share one opaque value. It stays the same across restarts and agent renames as long as the agent keeps its local database. A relaunched watch keeps its starter's ID even if it wakes a different chat. Any command can change its environment, so never use this value to grant access.
+
 A task switched off (`enabled: false`) on one copy is off on that copy only. Cancelling it ends it on all of them.
 
 **A copied database.** You can set a new machine up from a copy of another's `state/ouro.db`. The database remembers the machine it was on, so the daemon that opens the copy leaves the old tasks, jobs, watches and unfinished turns to that machine. On iMessage and mail the copies settle who answers what is still owed. Elsewhere, a message the old machine was in the middle of answering, or had failed to answer, follows its sense: once that sense has been off there for 3 minutes, or that machine has been silent as long, the new machine answers, unless an answer may already have gone out. The old machine drops an answer it could not send once the new one has given one. For this to work:
