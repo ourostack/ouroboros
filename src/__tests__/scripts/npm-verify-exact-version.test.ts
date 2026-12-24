@@ -93,7 +93,7 @@ describe("npm-verify-exact-version", () => {
     const result = run({ deadline: 3600, fakeClock: { appearsAfter: 20 * 60 } })
     expect(result.status).toBe(0)
     expect(result.stdout).toContain("verified at 0.1.0-alpha.9 after 1200s")
-  })
+  }, FAKE_CLOCK_HOUR_TIMEOUT_MS)
 
   it("succeeds for a version readable at about 55 minutes, as observed for 1519", () => {
     const result = run({ deadline: 3600, fakeClock: { appearsAfter: 55 * 60 } })
