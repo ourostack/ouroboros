@@ -115,8 +115,8 @@ export type OuroCliCommand =
   | { kind: "a2a.serve"; agent?: string; host?: string; port?: number; baseUrl?: string; path?: string }
   | { kind: "gateway.serve"; keysDir: string; host?: string; port?: number; statePath?: string; upstream?: string; cooldownMinutes?: number }
   | { kind: "changelog"; from?: string; agent?: string }
-  | { kind: "mcp.list"; agent?: string }
-  | { kind: "mcp.call"; agent?: string; server: string; tool: string; args?: string }
+  | { kind: "mcp.list"; agent?: string; json?: boolean }
+  | { kind: "mcp.call"; agent?: string; server: string; tool: string; args?: string; json?: boolean }
   | { kind: "mcp.canary"; agent: string; socketOverride?: string; requiredSenses?: string[]; json?: boolean }
   | { kind: "mcp.doctor"; agent: string; socketOverride?: string; json?: boolean; hostStallObserved?: boolean }
   | { kind: "hatch.start"; agentName?: string; humanName?: string; provider?: AgentProvider; credentials?: HatchCredentialsInput; migrationPath?: string; answersFile?: string; secretFile?: string; noChat?: boolean }

@@ -24,6 +24,7 @@ mod doctor_report;
 mod doctor_tell;
 mod flight_cli;
 mod launchd_check;
+mod mcp_cli;
 mod memory;
 mod memory_cli;
 mod models_cli;
@@ -860,6 +861,61 @@ const COMMANDS: &[Command] = &[
             "arc_store_error",
         ],
         example: "ouro-v2 sessions --limit 5 --json",
+    },
+    Command {
+        name: "mcp list",
+        aliases: &[],
+        summary: "Show the agent's MCP servers, Desk's among them, and the tools and arguments each offers",
+        effect: AxEffect::Private,
+        read_only: true,
+        protocol: false,
+        args: &[],
+        flags: &[BUNDLE, AGENT],
+        refusals: &["agent_not_found", "bundle_unreadable"],
+        example: "ouro-v2 mcp list --agent me",
+    },
+    Command {
+        name: "mcp call",
+        aliases: &[],
+        summary: "Run one tool on one of the agent's MCP servers and print its answer; a tool that needs the person's approval is refused",
+        effect: AxEffect::Others,
+        read_only: false,
+        protocol: false,
+        args: &[
+            Arg {
+                name: "server",
+                description: "The server's name, as `ouro-v2 mcp list` shows it",
+                required: true,
+                rest: false,
+                listed_by: Some("mcp list"),
+            },
+            Arg {
+                name: "tool",
+                description: "The tool's name on that server",
+                required: true,
+                rest: false,
+                listed_by: Some("mcp list"),
+            },
+        ],
+        flags: &[
+            BUNDLE,
+            AGENT,
+            Flag::str_opt(
+                "args",
+                "The tool's arguments as one JSON object (default: none)",
+            ),
+        ],
+        refusals: &[
+            "agent_not_found",
+            "bundle_unreadable",
+            "mcp_arguments_invalid",
+            "mcp_server_unknown",
+            "mcp_server_failed",
+            "mcp_tool_unknown",
+            "approval_needed",
+            "mcp_call_failed",
+        ],
+        example: "ouro-v2 mcp call desk desk_status --agent me",
     },
     Command {
         name: "friction add",
@@ -5024,6 +5080,8 @@ fn execute(
         "memory search" => memory_cli::search(p, &daemon, &agent),
         "obligations" => memory_cli::obligations(p, &daemon, &agent),
         "sessions" => memory_cli::sessions(p, &daemon, &agent),
+        "mcp list" => mcp_cli::list(&daemon, &agent),
+        "mcp call" => mcp_cli::call(p, &daemon),
         "friction add" => memory_cli::friction_add(p, &daemon, &agent),
         "backup" => backup_cli::backup(p, &daemon, &agent)?,
         "backup list" => backup_cli::list(p, &daemon, &agent),
