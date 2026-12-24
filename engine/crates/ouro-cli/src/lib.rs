@@ -619,8 +619,16 @@ const COMMANDS: &[Command] = &[
             Flag::bool_opt("resume", "Resume outbound notices across senses"),
             Flag::enum_opt(
                 "connect",
-                &["telegram"],
-                "Set up a channel, with its secret (Telegram: the bot's token) on stdin, and restart the agent to take it",
+                &["telegram", "a2a"],
+                "Set up a channel and restart the agent to take it (telegram: the bot's token on stdin; a2a: with --listen)",
+            ),
+            Flag::str_opt(
+                "listen",
+                "With --connect a2a: the address and port on this Mac to listen on",
+            ),
+            Flag::str_opt(
+                "public-url",
+                "With --connect a2a: the https address that leads there from other machines (default: the one it has, or this Mac only)",
             ),
         ],
         refusals: &["bundle_unreadable", "arc_store_error", "sense_connect_failed"],
@@ -5007,14 +5015,35 @@ fn execute(
                     valid: vec!["--pause".into(), "--resume".into()],
                 });
             }
+            if flag(p, "connect") != Some("a2a") && (has(p, "listen") || has(p, "public-url")) {
+                return Err(Usage {
+                    thing: "senses".into(),
+                    problem: "--listen and --public-url say where other agents write to".into(),
+                    fix: "run `ouro connect a2a`, which takes them as `--port` and `--public-url`"
+                        .into(),
+                    valid: vec!["--connect a2a".into()],
+                });
+            }
             if has(p, "connect") {
                 if has(p, "pause") || has(p, "resume") {
                     return Err(Usage {
                         thing: "senses".into(),
                         problem: "--connect sets a channel up, so it goes alone".into(),
-                        fix: format!("run `{TOOL_NAME} senses --connect telegram` by itself"),
+                        fix: "run `ouro connect` for the channel by itself".into(),
                         valid: vec!["--connect".into()],
                     });
+                }
+                if flag(p, "connect") == Some("a2a") {
+                    let Some(listen) = flag(p, "listen") else {
+                        return Err(Usage {
+                            thing: "--listen".into(),
+                            problem: "a2a needs the address on this Mac to listen on".into(),
+                            fix: "run `ouro connect a2a`, which chooses one".into(),
+                            valid: vec![],
+                        });
+                    };
+                    let public = flag(p, "public-url");
+                    return Ok(sense_connect::a2a(&daemon, listen, public));
                 }
                 return Ok(sense_connect::telegram(&daemon, read_bounded_stdin(stdin)));
             }

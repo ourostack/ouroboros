@@ -3625,7 +3625,7 @@ function isSensitiveRuntimeConfigKey(key: string): boolean {
   return /(password|secret|token|api[-_]?key|key)$/i.test(lastSegment)
 }
 
-function currentMachineId(deps: OuroCliDeps): string {
+export function currentMachineId(deps: OuroCliDeps): string {
   return loadOrCreateMachineIdentity({
     homeDir: providerCliHomeDir(deps),
     now: () => providerCliNow(deps),
@@ -6802,7 +6802,7 @@ async function executeConnectWorkbench(agent: string, deps: OuroCliDeps): Promis
 }
 
 /** Why `ouro connect` changed nothing for an agent on ouro-v2. */
-export function connectRefusal(code: "runs-on-v2" | "v1-only-flag" | "search-key-refused" | "sense-not-set-up" | "sense-not-working", message: string): Error {
+export function connectRefusal(code: "runs-on-v2" | "v1-only-flag" | "a2a-key-unsettled" | "search-key-refused" | "sense-not-set-up" | "sense-not-working", message: string): Error {
   return Object.assign(new Error(message), { code })
 }
 

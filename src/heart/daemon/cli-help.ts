@@ -660,7 +660,7 @@ const SUBCOMMAND_HELP: Record<string, CommandHelp> = {
     example: "ouro connect mail --agent <agent>",
   },
   "connect a2a": {
-    description: "Enable the agent-to-agent A2A sense",
+    description: "Let other agents write to an agent; on ouro-v2 it starts listening and gives the card to hand them, for agents elsewhere too with --public-url",
     usage: "ouro connect a2a [--agent <name>] [--host <address>] [--port <port>] [--public-url <url>]",
     example: "ouro connect a2a --agent <agent>",
   },

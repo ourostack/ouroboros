@@ -491,6 +491,9 @@ fn errors_follow_deterministic_exit_codes_and_one_line_fix_format() {
     let conflict = call(&["senses", "--bundle", b, "--pause", "--resume"]);
     assert_eq!(conflict.exit, EXIT_USAGE);
     assert_one_line_error_with_fix(&conflict);
+    let stray = call(&["senses", "--bundle", b, "--listen", "127.0.0.1:1"]);
+    assert_eq!(stray.exit, EXIT_USAGE);
+    assert_one_line_error_with_fix(&stray);
 
     // Missing bundle -> exit 1, one-line Fix text and valid outcome/1 in JSON.
     let missing = dir.path().join("nope.ouro");

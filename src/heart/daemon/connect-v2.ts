@@ -1,11 +1,15 @@
 // `ouro connect` for an agent that runs on ouro-v2. What is connected comes from ouro-v2 itself: v1's vault items and
 // runtime config, which the v1 menu reads, say nothing about it.
+import * as os from "os"
+import * as path from "path"
 import { emitNervesEvent } from "../../nerves/runtime"
-import { agentBundleRoot, askForKey, canAskPerson, connectRefusal, createHumanCommandProgress, executeConnectProviders, runCommandProgressPhase, runOnV2, V2_PROVIDERS, v2Missing } from "./cli-exec"
+import { refreshMachineRuntimeCredentialConfig } from "../runtime-credentials"
+import { agentBundleRoot, askForKey, canAskPerson, connectRefusal, createHumanCommandProgress, currentMachineId, executeConnectProviders, runCommandProgressPhase, runOnV2, V2_PROVIDERS, v2Missing } from "./cli-exec"
 import { normalizeConnectTarget } from "./cli-parse"
 import type { ConnectTarget, OuroCliCommand, OuroCliDeps } from "./cli-types"
 import { shellArg } from "./mcp-canary"
 import { renderTerminalWizard, type TerminalWizardItem, type TerminalWizardNextStep } from "./terminal-ui"
+import { readJsonObject } from "./v2-bundle"
 import { v2AuthArgs } from "./v2-daemon"
 import { v2Runner } from "./v2-lifecycle"
 
@@ -29,9 +33,52 @@ const CHANNELS: Channel[] = [
   { target: "a2a", label: "Other agents (A2A)", senses: ["a2a"], guide: `${GUIDE}#35-agent-to-agent-sense-sense-a2a--moving-the-v1-key` },
 ]
 
-/** ouro-v2 sets Telegram up itself where launchd runs its programs; every other channel is still set up by hand. */
-function setsUpHere(channel: Channel): boolean {
-  return channel.target === "telegram" && process.platform === "darwin"
+type ConnectCommand = Extract<OuroCliCommand, { kind: "connect" }>
+
+/** How a channel is set up that ouro-v2 sets up itself. */
+interface Installer {
+  /** The menu's words for it while it is off. */
+  off: string
+  /** What `ouro connect <channel>` needs besides to set it up again while it is on. */
+  again: string
+  /** What another run is for once it works, before the command. */
+  toChange: string
+  /** What setting it up again needs, before the command. */
+  withIt: string
+  /** Whether setting it up needs an answer from someone. */
+  asks: boolean
+  /** Whether this command brings what that needs. */
+  given: (command: ConnectCommand) => boolean
+  run: (agent: string, command: ConnectCommand, deps: OuroCliDeps) => Promise<string>
+  /** What to say of it once it works. */
+  about?: (agent: string, deps: OuroCliDeps) => Promise<string>
+}
+
+const INSTALLERS: Partial<Record<ConnectTarget, Installer>> = {
+  telegram: {
+    off: "Off. It needs a bot of its own, which @BotFather in Telegram makes.",
+    again: "--api-key-file <path, or /dev/stdin>",
+    toChange: "To give it another bot, run",
+    withIt: "To set it up again with its bot's token",
+    asks: true,
+    given: (command) => command.apiKeyFile !== undefined,
+    run: connectTelegram,
+  },
+  a2a: {
+    off: "Off. It lets other agents write to this one.",
+    again: "--public-url <https address that leads here>",
+    toChange: "For agents on other machines, or when that address changes, run",
+    withIt: "To set it up again",
+    asks: false,
+    given: (command) => a2aFlag(command) !== undefined,
+    run: connectA2A,
+    about: a2aCard,
+  },
+}
+
+/** Where launchd runs its programs, ouro-v2 sets these channels up itself; every other one is still set up by hand. */
+function installerFor(channel: Channel): Installer | undefined {
+  return process.platform === "darwin" ? INSTALLERS[channel.target] : undefined
 }
 
 /** The menu's numbered rows, in order. The numbers, the typed names and the printed commands all come from this list. */
@@ -185,8 +232,9 @@ async function readMenu(agent: string, deps: OuroCliDeps): Promise<{ items: Term
       ...CHANNELS.map((channel, index) => {
         const { works: _works, ...row } = channelRow(agent, channel.senses, senses)
         const setUp = !senses.unread && !isOn(channel.senses, senses.on)
-        const how = setsUpHere(channel)
-          ? { summary: "Off. It needs a bot of its own, which @BotFather in Telegram makes.", command: `ouro connect ${channel.target} --agent ${shellArg(agent)}` }
+        const installer = installerFor(channel)
+        const how = installer
+          ? { summary: installer.off, command: `ouro connect ${channel.target} --agent ${shellArg(agent)}` }
           : { summary: `Off. Set up by hand: ${channel.guide}` }
         return { key: String(index + 3), label: channel.label, ...row, ...(setUp ? how : {}) }
       }),
@@ -240,7 +288,7 @@ async function menu(agent: string, deps: OuroCliDeps): Promise<string> {
   }
   const answer = (await promptInput(screen)).trim().toLowerCase()
   const chosen = ROWS[Number(answer) - 1]?.target ?? named(answer)
-  if (chosen) return connect(agent, chosen, undefined, deps)
+  if (chosen) return connect(agent, chosen, { kind: "connect" }, deps)
   const message = answer ? `There is no connection called "${answer}", so nothing was changed.` : "Nothing was changed."
   deps.writeStdout(message)
   return message
@@ -255,7 +303,7 @@ function named(answer: string): ConnectTarget | undefined {
 }
 
 /** Hands ouro-v2 the bot's token, which it tests, keeps and starts listening with. It says how that went. */
-async function connectTelegram(agent: string, keyFile: string | undefined, deps: OuroCliDeps): Promise<string> {
+async function connectTelegram(agent: string, { apiKeyFile: keyFile }: ConnectCommand, deps: OuroCliDeps): Promise<string> {
   const token = await askForKey({
     question: `Bot token for ${agent}, from @BotFather in Telegram (send it /newbot): `,
     noTerminal: `${agent} needs the token of a Telegram bot, which @BotFather in Telegram gives, and there is no terminal to type it in unseen. Put it in a file or pipe it in, and run: ouro connect telegram --agent ${shellArg(agent)} --api-key-file <path, or /dev/stdin>`,
@@ -264,31 +312,97 @@ async function connectTelegram(agent: string, keyFile: string | undefined, deps:
   return runOnV2(agent, "senses", ["--connect", "telegram"], "nothing was changed", deps, token)
 }
 
-async function connectChannel(agent: string, channel: Channel, keyFile: string | undefined, deps: OuroCliDeps): Promise<string> {
-  const here = setsUpHere(channel)
-  if (here && keyFile) return connectTelegram(agent, keyFile, deps)
-  const again = `ouro connect telegram --agent ${shellArg(agent)} --api-key-file <path, or /dev/stdin>`
+function a2aFlag(command: ConnectCommand): string | undefined {
+  return command.a2aHost !== undefined ? "--host" : command.a2aPort !== undefined ? "--port" : command.a2aPublicUrl !== undefined ? "--public-url" : undefined
+}
+
+/** Where the agent listens for other agents now, as its agent.json says. */
+function a2aListen(agent: string, deps: OuroCliDeps): string | undefined {
+  const senses = readJsonObject(path.join(agentBundleRoot(agent, deps), "agent.json")).senses as { a2a?: { listen?: unknown } } | undefined
+  return typeof senses?.a2a?.listen === "string" ? senses.a2a.listen : undefined
+}
+
+/** The card to give other agents, from the program that serves it. Nothing when it doesn't answer here. */
+async function a2aCard(agent: string, deps: OuroCliDeps): Promise<string> {
+  /* v8 ignore next -- production default: tests stand in for the agent's own server @preserve */
+  const get = deps.fetchImpl ?? fetch
+  const listen = a2aListen(agent, deps)?.replace(/^(0\.0\.0\.0|\[::\]):/, "127.0.0.1:")
+  try {
+    // Origin: 5 seconds, Claude 2026-12-24, for a program on this machine that answers from memory; a guess.
+    const response = await get(`http://${listen}/.well-known/agent-card.json`, { signal: AbortSignal.timeout(5_000) })
+    const card = await response.json() as { did?: string; url?: string | null }
+    if (!card.did) return ""
+    return card.url
+      ? ` Other agents need its card: ${new URL("/.well-known/agent-card.json", card.url).href}`
+      : ` Other agents reach it through its relay, as ${card.did}.`
+  } catch {
+    return ""
+  }
+}
+
+/** What the agent's v1 vault says of A2A on this machine: its key, and where it listened. Nothing when it has no vault. */
+async function v1A2AConfig(agent: string, deps: OuroCliDeps): Promise<Record<string, unknown>> {
+  if (!readJsonObject(path.join(agentBundleRoot(agent, deps), "agent.json")).vault) return {}
+  const read = await refreshMachineRuntimeCredentialConfig(agent, currentMachineId(deps))
+  if (read.ok) return read.config
+  if (read.reason === "missing") return {}
+  throw new Error(`The key other agents know ${agent} by may be in its vault, which can't be read: ${read.error} Nothing was changed. Run: ouro vault unlock --agent ${shellArg(agent)}`)
+}
+
+/**
+ * Has ouro-v2 listen for other agents, under the key they already know this one by. What isn't asked for stays as it is:
+ * its address on ouro-v2, or else the one it had on v1.
+ */
+async function connectA2A(agent: string, command: ConnectCommand, deps: OuroCliDeps): Promise<string> {
+  const { keepA2AIdentityForV2 } = await import("../../a2a/identity")
+  const { A2A_DEFAULT_HOST, defaultA2APort } = await import("../../a2a/config")
+  /* v8 ignore next -- production default: tests give their own home @preserve */
+  const home = deps.homeDir ?? os.homedir()
+  const { copiedTo, v1Config } = await keepA2AIdentityForV2(agent, agentBundleRoot(agent, deps), home, () => v1A2AConfig(agent, deps))
+    .catch((error: Error) => { throw connectRefusal("a2a-key-unsettled", error.message) })
+  if (copiedTo) deps.writeStdout(`Copied ${agent}'s A2A key from its vault to ${copiedTo}, so other agents still know it. It stays there whatever comes next.`)
+  const listen = a2aListen(agent, deps)
+  const now = listen
+    ? { host: listen.slice(0, listen.lastIndexOf(":")), port: listen.slice(listen.lastIndexOf(":") + 1), publicUrl: undefined }
+    : ((v1Config ?? await v1A2AConfig(agent, deps).catch(() => ({} as Record<string, unknown>))).a2a ?? {}) as { host?: string; port?: number; publicUrl?: string }
+  const host = command.a2aHost ?? now.host ?? A2A_DEFAULT_HOST
+  const port = command.a2aPort ?? now.port ?? defaultA2APort(agent)
+  const publicUrl = command.a2aPublicUrl ?? now.publicUrl
+  const at = host.includes(":") && !host.startsWith("[") ? `[${host}]` : host
+  return runOnV2(agent, "senses", ["--connect", "a2a", "--listen", `${at}:${port}`, ...(publicUrl ? ["--public-url", publicUrl] : [])], copiedTo ? "nothing else was changed" : "nothing was changed", deps)
+}
+
+async function connectChannel(agent: string, channel: Channel, command: ConnectCommand, deps: OuroCliDeps): Promise<string> {
+  const installer = installerFor(channel)
+  if (installer?.given(command)) return installer.run(agent, command, deps)
   const senses = await readSenses(v2Asker(agent, deps))
   const row = channelRow(agent, channel.senses, senses)
+  const again = `ouro connect ${channel.target} --agent ${shellArg(agent)} ${installer?.again}`
   if (row.works) {
-    const message = `${channel.label} is set up. ${row.summary}${here && !row.elsewhere ? ` To give it another bot, run: ${again}` : ""}`
+    const about = installer && !row.elsewhere ? `${await installer.about?.(agent, deps) ?? ""} ${installer.toChange}: ${again}` : ""
+    const message = `${channel.label} is set up. ${row.summary}${about}`
     deps.writeStdout(message)
     return message
   }
   if (senses.unread) throw connectRefusal("sense-not-working", `${channel.label} ${row.summary!.replace(/^C/, "c")} Nothing was changed. Run: ${row.command}`)
   if (!isOn(channel.senses, senses.on)) {
-    if (here) return connectTelegram(agent, undefined, deps)
+    if (installer) return installer.run(agent, command, deps)
     throw connectRefusal("sense-not-set-up", `${channel.label} is off for ${agent}, which runs on ouro-v2. Setting it up is still done by hand, and nothing was changed. The steps: ${channel.guide}`)
   }
-  if (here && canAskPerson(deps) && !row.command!.startsWith("ouro up")) {
+  const down = row.command!.startsWith("ouro up")
+  if (installer && !installer.asks && !row.elsewhere && !down) {
+    deps.writeStdout(`${channel.label} is on for ${agent} but doesn't work: ${row.summary} Setting it up again.`)
+    return installer.run(agent, command, deps)
+  }
+  if (installer?.asks && canAskPerson(deps) && !down) {
     deps.writeStdout(`${channel.label} is on for ${agent} but doesn't work: ${row.summary} ${row.elsewhere ? `Set it up here only if it is gone from ${row.elsewhere}, or two copies could answer the same person.` : "Setting it up again usually fixes that."} To leave it as it is, press Return and run: ${row.command}`)
-    return connectTelegram(agent, undefined, deps)
+    return installer.run(agent, command, deps)
   }
   const lines = [`${channel.label} is on for ${agent} but doesn't work: ${row.summary} Nothing was changed.`, `Run: ${row.command}`]
   if (row.command!.startsWith("ouro repair")) {
     lines.push(`If ${agent} has it on another machine, leave it off here. If it was never set up on this one, the steps: ${channel.guide}`)
   }
-  if (here) lines.push(row.elsewhere ? `To set it up here, only if it is gone from ${row.elsewhere}: ${again}` : `To set it up again with its bot's token: ${again}`)
+  if (installer) lines.push(row.elsewhere ? `To set it up here, only if it is gone from ${row.elsewhere}: ${again}` : `${installer.withIt}: ${again}`)
   throw connectRefusal("sense-not-working", lines.join("\n"))
 }
 
@@ -369,20 +483,20 @@ const NOT_HERE: Partial<Record<ConnectTarget, (agent: string) => string>> = {
   workbench: (agent) => `which Ouro Workbench doesn't connect to. What it can connect: ouro connect --agent ${agent}`,
 }
 
-async function connect(agent: string, target: ConnectTarget, keyFile: string | undefined, deps: OuroCliDeps): Promise<string> {
+async function connect(agent: string, target: ConnectTarget, command: ConnectCommand, deps: OuroCliDeps): Promise<string> {
   const elsewhere = NOT_HERE[target]
   if (elsewhere) throw connectRefusal("runs-on-v2", `${agent} runs on ouro-v2, ${elsewhere(shellArg(agent))}`)
   if (target === "providers") return executeConnectProviders(agent, deps)
-  if (target === "search") return connectSearch(agent, keyFile, deps)
-  return connectChannel(agent, CHANNELS.find((channel) => channel.target === target)!, keyFile, deps)
+  if (target === "search") return connectSearch(agent, command.apiKeyFile, deps)
+  return connectChannel(agent, CHANNELS.find((channel) => channel.target === target)!, command, deps)
 }
 
 /** `ouro connect` for an agent on ouro-v2: the menu, or the one connection named. */
-export async function connectOnV2(command: Extract<OuroCliCommand, { kind: "connect" }> & { agent: string }, deps: OuroCliDeps): Promise<string> {
+export async function connectOnV2(command: ConnectCommand & { agent: string }, deps: OuroCliDeps): Promise<string> {
   const { agent, target } = command
   emitNervesEvent({ component: "daemon", event: "daemon.v2_connect", message: "opened connections for an ouro-v2 agent", meta: { agent, target: target ?? "menu" } })
-  const flag = command.rotateMissingMailKeys ? "--rotate-missing-mail-keys"
-    : command.a2aHost !== undefined ? "--host" : command.a2aPort !== undefined ? "--port" : command.a2aPublicUrl !== undefined ? "--public-url" : undefined
+  // Where a channel is set up by hand, its address is part of that.
+  const flag = command.rotateMissingMailKeys ? "--rotate-missing-mail-keys" : process.platform === "darwin" ? undefined : a2aFlag(command)
   if (flag) throw connectRefusal("v1-only-flag", `${flag} works only for agents on v1. ${agent} runs on ouro-v2. Nothing was changed. Without it, run: ouro connect ${target} --agent ${shellArg(agent)}`)
-  return target ? connect(agent, target, command.apiKeyFile, deps) : menu(agent, deps)
+  return target ? connect(agent, target, command, deps) : menu(agent, deps)
 }
