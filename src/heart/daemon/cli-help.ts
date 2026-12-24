@@ -284,7 +284,7 @@ export const COMMAND_REGISTRY: Record<string, CommandHelp & { category: CommandC
   },
   auth: {
     category: "Auth",
-    description: "Set up or verify agent credentials. For Anthropic API-key mode (for example through a credit gateway), pass --api-key-file <path> (use /dev/stdin to pipe it) and optionally --base-url <url>; the key is never taken from the command line.",
+    description: "Set up or verify agent credentials. To give an API key, pass --api-key-file <path> (use /dev/stdin to pipe it); the key is never taken from the command line. An agent on v1 takes one that way for Anthropic only, with an optional --base-url <url> (for example a credit gateway).",
     usage: "ouro auth [verify] [--agent <name>] [--provider <provider>] [--api-key-file <path> [--base-url <url>]]",
     example: "ouro auth",
     subcommands: ["verify"],

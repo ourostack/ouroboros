@@ -95,7 +95,8 @@ const PROVIDER_FIELD_SPLITS: Record<AgentProvider, { credentials: string[]; conf
     config: ["baseUrl"],
   },
   "openai-codex": {
-    credentials: ["oauthAccessToken", "refreshToken", "expiresAt"],
+    // v1 signs in to ChatGPT; ouro-v2 uses an API key. One record keeps both.
+    credentials: ["oauthAccessToken", "refreshToken", "expiresAt", "apiKey"],
     config: [],
   },
   azure: {
@@ -469,10 +470,10 @@ export async function upsertProviderCredential(input: ProviderCredentialUpsertIn
     onProgress: input.onProgress,
   })
   if (!refreshResult.ok) {
-    throw new Error(
+    throw Object.assign(new Error(
       `credential stored in vault, but the in-memory provider credential pool could not be refreshed: ${refreshResult.error}. ` +
       `Run 'ouro provider refresh --agent ${input.agentName}' after fixing vault access, then run 'ouro auth verify --agent ${input.agentName}'.`,
-    )
+    ), { stored: true })
   }
   emitNervesEvent({
     component: "config/identity",
