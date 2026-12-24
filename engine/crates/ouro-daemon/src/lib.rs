@@ -2252,6 +2252,7 @@ impl Daemon {
             base_tools: Arc::downgrade(&base_tools),
             exporter: Arc::downgrade(&exporter),
             steering: Arc::clone(&self.steering),
+            copies: Arc::clone(&self.copies),
         });
         self.habit_runner_slot.set(runner);
         let shared = Arc::new(SharedState {
@@ -4926,6 +4927,7 @@ impl Daemon {
     ) -> proprioception::now_board::View<'a> {
         proprioception::now_board::View {
             arc,
+            copies: self.copies(),
             bundle_root: self.bundle().root(),
             steering: &self.steering,
             session,
