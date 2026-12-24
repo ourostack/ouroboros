@@ -3927,6 +3927,16 @@ fn a_watch_made_after_both_copies_exist_is_listed_and_cancelled_from_either() {
         assert!(!runs(from, &job));
     }
 
+    // It is listed by what it is for.
+    let watch = json!({"command": "sleep 600", "wake_on": "exit", "prompt": "The film is cut."});
+    let made = tool_on(&first, "shell", watch).unwrap();
+    w.pass(MINUTE, &up);
+    let list = tool_on(&second, "list_scheduled_tasks", json!({})).unwrap();
+    let listed_as = list["scheduled_tasks"].as_array().unwrap().iter();
+    let mut listed_as = listed_as.filter(|t| t["id"] == made["watch_id"]);
+    assert_eq!(listed_as.next().unwrap()["title"], "The film is cut.");
+    cancelled_on(&w, &up, &second, made["watch_id"].as_str().unwrap()).unwrap();
+
     // An ordinary task no note has yet has no job to speak of.
     let input = json!({"title": "Oven", "prompt": "Look at it", "in_minutes": 90});
     let made = tool_on(&first, "schedule_task", input).unwrap();
