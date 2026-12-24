@@ -24,6 +24,7 @@
 
 use crate::Daemon;
 use crate::canonical_session;
+use crate::hands::messages;
 use crate::heart::git::{address, git_in, run_until};
 use crate::heart::monitors::{self, Watched};
 use crate::senses::teams_endpoint::{self, Word};
@@ -139,6 +140,10 @@ struct Note {
     /// Its build reads and steers a session for another machine.
     #[serde(default)]
     takes_session_calls: bool,
+    /// The tools that read what only some machines have ([`Here::answers`]). Missing from a build
+    /// that can't be asked.
+    #[serde(default)]
+    answers: Option<Vec<String>>,
     /// The watches it keeps that aren't over. A build that doesn't say takes no call to end one.
     #[serde(default)]
     watches: Option<Vec<String>>,
@@ -163,6 +168,8 @@ pub struct Here {
     pub senses: Vec<String>,
     /// Whether it can phone someone.
     pub phones: bool,
+    /// The tools whose source it has: `whereabouts` its Find My, `read_chat` its person's Messages.
+    pub answers: Vec<String>,
     /// The session of each chat turn under way and how far it is, by its key.
     pub sessions: HashMap<String, (String, Progress)>,
     /// How far each other turn is, by its session.
@@ -175,9 +182,17 @@ pub struct Here {
 
 impl Here {
     pub fn of(daemon: &Daemon, host: Option<&Host>) -> Self {
+        let mut answers = Vec::new();
+        if host.is_some_and(crate::hands::tools::finds_people) {
+            answers.push(For::Whereabouts.tool().into());
+        }
+        if (daemon.messages_home.as_deref()).is_some_and(messages::is_set_up) {
+            answers.push(For::ReadChat.tool().into());
+        }
         Self {
             senses: Vec::new(),
             phones: host.is_some_and(crate::hands::tools::phones),
+            answers,
             sessions: host.map(Host::running_sessions).unwrap_or_default(),
             others: daemon.steering.progress(),
             asking: host.map(Host::chats_asking).unwrap_or_default(),
@@ -252,6 +267,12 @@ impl Peer {
         !self.note.stopped && now.saturating_sub(self.moved_ms) < SILENT
     }
 
+    /// Why it can't be asked now.
+    fn quiet(&self, now: u64) -> Option<String> {
+        let ago = now.saturating_sub(self.moved_ms) / MINUTE;
+        (!self.alive(now)).then(|| format!("it was last heard {ago} minutes ago"))
+    }
+
     /// Whether `sense` is connected there. A note without it may only mean that it restarts, so
     /// it counts as gone once the notes have been without it for [`SILENT`].
     fn has_sense(&self, sense: &str) -> bool {
@@ -293,6 +314,14 @@ impl State {
             let mut turns = p.note.turns.iter();
             turns.any(|t| answers(&t.key) == answers(key) && what(t))
         })
+    }
+
+    /// Why this copy may know less than the other machines' notes say.
+    fn cant_tell(&self, now: u64) -> Option<&'static str> {
+        if now.saturating_sub(self.read_ms) >= SILENT {
+            return Some(NOTES_OUT_OF_REACH);
+        }
+        (!self.unread.is_empty()).then_some(COPY_UNREADABLE)
     }
 
     /// Why this copy can't tell whether the machine `home` is up, when it can't: not hearing it
@@ -916,6 +945,7 @@ impl Copies {
             takes_files: self.calls.made_here(),
             takes_phone_calls: self.calls.made_here() && here.phones,
             takes_session_calls: self.calls.made_here(),
+            answers: self.calls.made_here().then_some(here.answers),
             watches: self.calls.made_here().then_some(watches),
             watching,
         })

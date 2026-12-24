@@ -163,7 +163,7 @@ fn a_live_place_comes_from_find_my_and_an_old_pin_only_when_it_cannot() {
     let (error, text) = w.call(Trust::Family, json!({"friend_id": "sam"}));
     assert!(error);
     assert!(text.contains("Find My has no window open"), "{text}");
-    assert!(text.contains("sent no location"), "{text}");
+    assert!(text.contains("has a location from them"), "{text}");
 
     // Their newest pin stands in, said to be one. Someone else's never does.
     w.receives("m1", "+15550142", "[shared location: 1.0000,2.0000]");

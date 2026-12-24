@@ -1,0 +1,2 @@
+- `whereabouts` and `read_chat` work from a turn on any of the agent's Macs: when this one can't answer, the one with Find My or the person's own Messages is asked, and the answer says which it was. If that Mac can't be asked, the error says so.
+- `read_chat` no longer points to `sqlite3` on the Mac it runs on, where the messages may be the agent's own instead of the person's.

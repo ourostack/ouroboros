@@ -91,6 +91,17 @@ pub struct RuntimeIntrospection {
 /// The agent's other machines, filled once the daemon knows of them.
 pub type CopiesSlot = Arc<std::sync::OnceLock<Arc<Copies>>>;
 
+/// The agent's other machines, for a call that may be passed on: one made for another machine goes
+/// no further.
+pub(crate) fn others<'c>(
+    copies: &'c CopiesSlot,
+    call_id: &str,
+    ctx: &ToolContext,
+) -> Option<&'c Arc<crate::heart::copies::Copies>> {
+    let made_here = ctx.action_key.as_deref() != Some(call_id);
+    copies.get().filter(|_| made_here)
+}
+
 pub struct DaemonTools {
     desk: DeskRecord,
     bundle_root: PathBuf,
@@ -380,9 +391,7 @@ impl DaemonTools {
                 out_of_date,
             })
         };
-        // One made for another machine goes no further.
-        let made_here = ctx.action_key.as_deref() != Some(call_id);
-        let Some(copies) = self.copies.get().filter(|_| made_here) else {
+        let Some(copies) = others(&self.copies, call_id, ctx) else {
             return here(found?, None);
         };
         let host = self.host();
@@ -710,25 +719,58 @@ impl DaemonTools {
     }
 
     /// `whereabouts`: where someone is, from the freshest source that knows.
-    fn whereabouts(&self, input: &Value, ctx: &ToolContext) -> Result<String, String> {
+    fn whereabouts(
+        &self,
+        call: &ToolCall,
+        ctx: &ToolContext,
+        cancel: &CancelToken,
+    ) -> Result<String, String> {
         if ctx.trust < Trust::Family {
             return Err(format!(
                 "`whereabouts` tells where someone is, which needs Family trust; effective trust is {:?}",
                 ctx.trust
             ));
         }
-        let (person, _) = self.person(input, ctx)?;
-        let missed = match self.find_my(&person) {
+        let (person, _) = self.person(&call.input, ctx)?;
+        let mut missed = match self.find_my(&person) {
             Ok(mut found) => {
                 found["person"] = json!(person.name);
                 return Ok(found.to_string());
             }
             Err(why) => why,
         };
-        let pin = self.last_pin(&person)?.ok_or_else(|| {
+        let mut there = None;
+        if let Some(copies) = others(&self.copies, &call.id, ctx) {
+            // That machine doesn't know whose chat this is.
+            let input = json!({"friend_id": person.id});
+            let (tool, from) = (For::Whereabouts, &ctx.session_id);
+            match copies.ask_elsewhere(tool, from, ctx.trust, &input, cancel) {
+                Ok((on, said)) => {
+                    let mut said: Value = serde_json::from_str(&said).map_err(|e| e.to_string())?;
+                    said["on"] = json!(on);
+                    if said["live_failed"].is_null() {
+                        return Ok(said.to_string());
+                    }
+                    there = Some(said);
+                }
+                Err(why) if why.is_empty() => {}
+                Err(why) => missed = format!("{missed}\n{why}"),
+            }
+        }
+        let here = self.last_pin(&person)?;
+        // The newer of the two last known places.
+        if let Some(there) = there
+            && here
+                .as_ref()
+                .is_none_or(|pin| there["read_at"].as_str() > Some(&format_iso8601_utc(pin.at_ms)))
+        {
+            return Ok(there.to_string());
+        }
+        let pin = here.ok_or_else(|| {
             format!(
-                "no place for {0}: {missed}\nThey have sent no location in a message either. If \
-                 {0} doesn't share with you in Find My yet, ask them to, or to send their location.",
+                "no place for {0}: {missed}\nNo message on this machine has a location from \
+                 them either. If {0} doesn't share with you in Find My yet, ask them to, or to send \
+                 their location.",
                 person.name
             )
         })?;
@@ -758,7 +800,7 @@ impl DaemonTools {
             return Err("their friend record has no iMessage number or email".into());
         }
         let host = self.connected_host(IMESSAGE_SENSE)?;
-        if !host.offers(IMESSAGE_SENSE, ActionName::PersonLocate) {
+        if !finds_people(&host) {
             return Err(harness_gap(
                 "the iMessage sense is disconnected or too old to look in Find My (`sense_status` says which)",
             ));
@@ -1976,7 +2018,7 @@ impl ToolExecutor for DaemonTools {
             .with_effect(Effect::Write, false),
             ToolDescriptor::new(
                 "whereabouts",
-                "Where someone is now, when they share their location with you in Find My. No need to ask them for a pin; takes up to 30 seconds: it opens and quits Find My. Returns `place` as Find My words it, `status` (`Live`, or how old it is), `source` and `read_at`. When Find My can't say, it returns the last location they sent in a message, with its age and why the live one failed. `matched_by: name only` means Find My showed a name, not their number, so it could be a namesake. Family trust.",
+                "Where someone is now, when they share their location with you in Find My. No need to ask them for a pin; it opens and quits Find My, here or on the one of your machines that can (`on`), in 10 seconds to a few minutes. Returns `place` as Find My words it, `status` (`Live`, or how old it is), `source` and `read_at`. When Find My can't say, it returns the last location they sent in a message, with its age and why the live one failed. `matched_by: name only` means Find My showed a name, not their number, so it could be a namesake. Family trust.",
                 json!({
                     "type": "object",
                     "properties": {
@@ -2068,7 +2110,7 @@ impl ToolExecutor for DaemonTools {
             "voice_call" => self.voice_call(&call.input, &call.id, ctx, cancel),
             "steer_session" => self.steer_session(&call.input, &call.id, ctx, cancel),
             "peek_session" => self.peek_session(&call.input, &call.id, ctx, cancel),
-            "whereabouts" => self.whereabouts(&call.input, ctx),
+            "whereabouts" => self.whereabouts(call, ctx, cancel),
             "mail_sender" => self.mail_sender(&call.input, ctx),
             "set_time_zone" => self.set_time_zone(&call.input, ctx),
             "shared_login" => super::shared_login::run(&self.bundle_root, &call.input, ctx, cancel),
@@ -2195,6 +2237,11 @@ fn sent_content(to: &Destination<'_>, text: &str) -> String {
 /// A file of a message, as the same key digests it.
 fn sent_file(sha256: &str, name: &str) -> String {
     format!("\0{sha256}\0{name}")
+}
+
+/// Whether this machine's iMessage sense can look in Find My.
+pub(crate) fn finds_people(host: &Host) -> bool {
+    host.offers(IMESSAGE_SENSE, ActionName::PersonLocate)
 }
 
 /// Whether this machine can phone someone now.
@@ -2370,6 +2417,8 @@ pub struct BaseToolsSpec<'a> {
     pub steering: Option<Arc<Steering>>,
     /// The agent's other machines, for a sense that isn't connected here.
     pub copies: CopiesSlot,
+    /// Whose Messages `read_chat` reads here; `None` leaves the tool out.
+    pub messages_home: Option<PathBuf>,
     pub extra: Vec<Arc<dyn ToolExecutor>>,
 }
 
@@ -2509,7 +2558,7 @@ pub fn build_base_tools_with_credentials(
     let mut schedule_tools = ScheduleTools::new(Arc::clone(&spec.store), Arc::clone(&spec.clock))
         .with_redactor(Arc::clone(&spec.redactor))
         .with_runner_slot(habit_runner)
-        .with_copies(spec.copies)
+        .with_copies(Arc::clone(&spec.copies))
         .with_bundle_root(spec.bundle_root.to_path_buf());
     if let Some(hook) = spec.on_arc_write {
         daemon_tools = daemon_tools.with_arc_write_hook(Arc::clone(&hook));
@@ -2565,9 +2614,10 @@ pub fn build_base_tools_with_credentials(
         Arc::new(web_search),
         spec.mcp_tools,
     ];
-    if let Some(home) = ouro_mind::user_home_dir().filter(|_| cfg!(target_os = "macos")) {
+    if let Some(home) = spec.messages_home {
         members.push(Arc::new(MessagesTools {
             home,
+            copies: spec.copies,
             kvm: crate::senses::peers::this_kvm,
             clock: spec.clock,
         }));
