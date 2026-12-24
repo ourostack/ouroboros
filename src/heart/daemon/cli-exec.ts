@@ -1037,12 +1037,11 @@ function formatDaemonStatusJsonOutput(response: DaemonResponse): string {
  */
 function daemonDown(command: OuroCliCommand, deps: OuroCliDeps): never {
   const agent = "agent" in command && typeof command.agent === "string" ? command.agent : undefined
-  const ask = "Ask the agent instead: ouro msg --to"
   let message = "daemon unavailable — start with `ouro up` first"
   if (agent) {
-    if (runsOnV2(agent, deps)) message = `This works only for agents on v1's daemon, and ${agent} runs on ouro-v2. ${ask} ${shellArg(agent)} "<message>"`
+    if (runsOnV2(agent, deps)) message = `This works only for agents on v1's daemon, and ${agent} runs on ouro-v2. Ask it instead. Run: ouro ${askInstead(shellArg(agent))}`
   } else if (agentsOnV2OnlyMachine(deps.bundlesRoot ?? getAgentBundlesRoot()).length > 0) {
-    message = `This works only for agents on v1's daemon, and every agent on this machine runs on ouro-v2. ${ask} <agent> "<message>"`
+    message = `This works only for agents on v1's daemon, and every agent on this machine runs on ouro-v2. Ask the agent instead. Run: ouro ${askInstead("<agent>")}`
   }
   emitNervesEvent({
     level: "warn",
@@ -1054,22 +1053,29 @@ function daemonDown(command: OuroCliCommand, deps: OuroCliDeps): never {
   throw Object.assign(new Error(message), { code: "daemon-down" })
 }
 
+const askInstead = (agent: string): string => `msg --to ${agent} "<message>" --why "<who asked you, and what they said>"`
+
 /**
- * Refuses the commands that read only what v1 keeps. For an ouro-v2 agent they would find nothing and say so, which
- * reads as "no conversations" or "nothing promised" when there are some.
+ * Refuses the commands that use only what v1 keeps. For an ouro-v2 agent the reads would find nothing and say so, which
+ * looks like "no conversations" or "nothing promised", and a poke would wait in a v1 queue nobody reads.
  */
-function refuseV1OnlyRead(command: ResolvedOuroCliCommand, deps: OuroCliDeps): void {
-  const has = V1_ONLY_READS[command.kind]
+function refuseV1Only(command: ResolvedOuroCliCommand, deps: OuroCliDeps): void {
+  const has = V1_ONLY[command.kind]
   if (!has || !("agent" in command) || typeof command.agent !== "string" || !runsOnV2(command.agent, deps)) return
-  const { why, run } = has
-  throw Object.assign(new Error(`${command.agent} runs on ouro-v2, ${why} Run: ouro ${run} --agent ${shellArg(command.agent)}`), { code: "runs-on-v2" })
+  const agent = shellArg(command.agent)
+  const next = has.run ? `${has.run} --agent ${agent}` : askInstead(agent)
+  throw Object.assign(new Error(`${command.agent} runs on ouro-v2, ${has.why} Run: ouro ${next}`), { code: "runs-on-v2" })
 }
 
 const PROMISES = { why: "which keeps the promises an agent made instead of an attention queue.", run: "obligations" }
 const NO_PRIVATE_RUNTIME = { why: "which has no private runtime. Its conversations show what it has been doing.", run: "sessions" }
 const NO_WORK_RECORDS = { why: "which keeps no work card, gauntlet or sentinel. Its open promises show what it still has to do.", run: "obligations" }
 
-const V1_ONLY_READS: Partial<Record<OuroCliCommand["kind"], { why: string; run: string }>> = {
+const HABIT_RUNS = { why: "whose habit runs this command can't read. Ask it instead." }
+const WAKES = { why: "which runs its own habits and can't be woken from here. Ask it instead." }
+
+/** Why each command is no use for an ouro-v2 agent, and the command to run instead; without one, a message to the agent. */
+const V1_ONLY: Partial<Record<OuroCliCommand["kind"], { why: string; run?: string }>> = {
   "session.list": { why: "whose conversations this command can't list.", run: "sessions" },
   "attention.list": PROMISES,
   "attention.show": PROMISES,
@@ -1081,6 +1087,12 @@ const V1_ONLY_READS: Partial<Record<OuroCliCommand["kind"], { why: string; run: 
   "work.gauntlet": NO_WORK_RECORDS,
   "work.sentinel": NO_WORK_RECORDS,
   "work.sentinel.refresh": NO_WORK_RECORDS,
+  "habit.runs": HABIT_RUNS,
+  "habit.inspect": HABIT_RUNS,
+  "habit.summary": HABIT_RUNS,
+  "habit.probe": WAKES,
+  "habit.poke": WAKES,
+  "task.poke": WAKES,
 }
 
 /** Sends an `ouro msg` to an ouro-v2 agent and prints its reply; null when the agent's messages go through the v1 daemon. */
@@ -7972,7 +7984,7 @@ export async function runOuroCli(args: string[], deps: OuroCliDeps = createDefau
   let command: ResolvedOuroCliCommand = resolvedCommand.command
 
   if (command.kind === "v2.run" || command.kind === "v2.read") return handToV2(command, deps)
-  refuseV1OnlyRead(command, deps)
+  refuseV1Only(command, deps)
 
   if (command.kind === "hook") {
     await refreshHookSentinel(command, deps)
@@ -10924,7 +10936,6 @@ export async function runOuroCli(args: string[], deps: OuroCliDeps = createDefau
       deps.writeStdout(message)
       return message
     }
-    if (isDaemonUnavailableError(error) && "agent" in command && command.agent && runsOnV2(command.agent, deps)) daemonDown(command, deps)
     throw error
   }
   const fallbackMessage = response.summary ?? response.message ?? (response.ok ? "ok" : `error: ${response.error ?? "unknown error"}`)

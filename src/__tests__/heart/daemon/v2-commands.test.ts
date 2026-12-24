@@ -197,18 +197,39 @@ describe("commands ouro-v2 does", () => {
     expect(deps.writeStdout.mock.calls.flat()).toEqual(["no active sessions", expect.stringContaining("no private-runtime activity")])
   })
 
+  /** `ouro msg` refuses a message without --why, so what an error suggests has to carry it. */
+  function expectMessageThatGoesOut(error: string): void {
+    const words = [...error.slice(error.indexOf("Run: ouro ") + 10).matchAll(/"([^"]*)"|(\S+)/g)].map((match) => match[1] ?? match[2]!)
+    expect(words.slice(0, 2)).toEqual(["msg", "--to"])
+    expect(gateCommandArgs(words)).toMatchObject({ kind: "pass" })
+  }
+
+  it.each([
+    [["habit", "runs", "--agent", "slugger"]],
+    [["habit", "inspect", "run-1", "--agent", "slugger"]],
+    [["habit", "summary", "run-1", "--agent", "slugger"]],
+    [["habit", "probe", "--agent", "slugger", "--habit", "h", "--no-send"]],
+    [["poke", "slugger", "--habit", "h"]],
+    [["poke", "slugger", "--task", "t"]],
+  ])("says to ask a v2 agent instead of `ouro %s`, even with v1's daemon up", async (words) => {
+    const { deps, run } = cli(home({ ada: "v1", slugger: "v2" }))
+    const failed = await run(...words).catch((error: Error) => error)
+    expect(failed).toMatchObject({ code: "runs-on-v2", message: expect.stringContaining("slugger runs on ouro-v2, ") })
+    expectMessageThatGoesOut((failed as Error).message)
+    expect(deps.sendCommand).not.toHaveBeenCalled()
+  })
+
   const down = vi.fn(async () => { throw Object.assign(new Error("connect ENOENT /tmp/ouro-test.sock"), { code: "ENOENT" }) })
 
   it.each([
     [["task", "list", "--agent", "slugger"], "slugger runs on ouro-v2"],
-    [["poke", "slugger", "--task", "t"], "slugger runs on ouro-v2"],
     [["mcp", "list"], "every agent on this machine runs on ouro-v2"],
   ])("doesn't send `ouro %s` to `ouro up` for v2 agents", async (words, why) => {
     const { run } = cli(home({ slugger: "v2" }), { sendCommand: down })
     const failed = await run(...words).catch((error: Error) => error)
     expect(failed).toMatchObject({ code: "daemon-down", message: expect.stringContaining(why) })
-    expect((failed as Error).message).toContain("ouro msg --to")
     expect((failed as Error).message).not.toContain("ouro up")
+    expectMessageThatGoesOut((failed as Error).message)
   })
 
   it("still sends v1 agents to `ouro up`, and leaves other failures as they are", async () => {
