@@ -19,7 +19,7 @@ use ouro_sense_sdk::*;
 use serde_json::json;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 const START_MS: u64 = 1_000_000;
 const KEY: &str = "chat:chat-dm:m1";
@@ -558,20 +558,77 @@ fn a_follow_up_is_given_up_with_the_turn_it_steered() {
     client.shutdown();
 }
 
-#[test]
-fn a_burst_the_model_was_down_for_is_still_one_turn_when_it_is_back() {
-    let provider = Arc::new(Provider::default());
-    let (rig, clock) = rig(provider.runner(), |c| c.settle_ms = 300);
+fn typing_chat(rig: &Rig) -> (SenseClient, Arc<Recorder>) {
     let caps = Capabilities {
         typing: true,
         ..text_caps()
     };
-    let (client, rec) = connected(&rig, caps);
+    connected(rig, caps)
+}
+
+#[test]
+fn a_burst_the_model_was_down_for_is_still_one_turn_when_it_is_back() {
+    check_outage_burst(false);
+}
+
+// Temporary red probe: keep the same assertions and change only the sender's schedule.
+#[test]
+fn outage_burst_probe_when_the_first_turn_finishes_before_the_correction() {
+    check_outage_burst(true);
+}
+
+fn check_outage_burst(wait_for_first: bool) {
+    let start = Instant::now();
+    let provider = Arc::new(Provider::default());
+    let p = provider.clone();
+    let runner = FnRunner::new(move |req, _| {
+        eprintln!(
+            "{:?} provider: {:?} attempt {} received {:?}",
+            start.elapsed(),
+            req.inbound_key,
+            req.attempt,
+            req.text
+        );
+        p.reply(&req.text)
+    });
+    let (rig, clock) = rig(runner, |c| c.settle_ms = 300);
+    let (client, rec) = typing_chat(&rig);
     provider.set_down(true);
-    client.send_inbound(&dm("m1", "flight is 1")).unwrap();
-    client.send_inbound(&dm("m2", "**4")).unwrap();
+    let first = client.send_inbound(&dm("m1", "flight is 1")).unwrap();
+    let acknowledged = start.elapsed();
+    if wait_for_first {
+        assert!(rig.host.wait_idle(T));
+        assert_eq!(turn(&rig, KEY), (TurnStatus::Pending, 1));
+        assert_eq!(provider.runs(), 1);
+    }
+    let submitted = start.elapsed();
+    let second = client.send_inbound(&dm("m2", "**4")).unwrap();
+    eprintln!(
+        "{acknowledged:?} m1 ack {first:?}; {submitted:?} m2 submitted; {:?} m2 ack {second:?}",
+        start.elapsed()
+    );
     assert!(rig.host.wait_idle(T));
+    eprintln!(
+        "{:?} before restore: m1={:?}, m2={:?}, joined={:?}, failed={:?}, requeued={}, booked={}, replayed={}, delivered={:?}",
+        start.elapsed(),
+        turn(&rig, KEY),
+        turn(&rig, KEY2),
+        rig.store.joined_turn(KEY2).unwrap(),
+        host_events(&rig, "turn_failed")
+            .iter()
+            .map(|e| &e.attrs["key"])
+            .collect::<Vec<_>>(),
+        host_events(&rig, "steer_requeued").len(),
+        host_events(&rig, "outage_replay_booked").len(),
+        host_events(&rig, "outage_replay").len(),
+        keys(&rec)
+    );
+    assert_eq!(keys(&rec), [format!("notice:{KEY}:1:1")]);
+    assert!(rec.texts()[0].contains("I'll retry when it's back"));
     assert_eq!(provider.runs(), 1);
+    assert_eq!(rig.store.joined_turn(KEY2).unwrap().as_deref(), Some(KEY));
+    assert_eq!(turn(&rig, KEY), (TurnStatus::Pending, 1));
+    assert_eq!(turn(&rig, KEY2), (TurnStatus::Pending, 0));
 
     provider.set_down(false);
     clock.advance(15_000);
@@ -580,5 +637,54 @@ fn a_burst_the_model_was_down_for_is_still_one_turn_when_it_is_back() {
     assert_eq!(rec.texts()[1..], ["answer: flight is 1\n**4"]);
     assert_eq!(turn(&rig, KEY).0, TurnStatus::Completed);
     assert_eq!(turn(&rig, KEY2).0, TurnStatus::Completed);
+    clock.advance(DAY_MS);
+    assert_eq!(rig.host.poll_outage_replays(), 0);
+    assert!(rig.host.wait_idle(T));
+    assert_eq!(provider.runs(), 2);
+    assert_eq!(
+        keys(&rec),
+        [format!("notice:{KEY}:1:1"), format!("out:{KEY}:1")]
+    );
+    assert!(rec.outbound.lock().unwrap().iter().all(|o| {
+        o.transport == "chat-dm" && o.conversation_id == "c1" && o.thread_id.is_none()
+    }));
+    client.shutdown();
+}
+
+#[test]
+fn separate_bursts_during_an_outage_get_separate_answers() {
+    let provider = Arc::new(Provider::default());
+    let (rig, clock) = rig(provider.runner(), |c| c.settle_ms = 300);
+    let (client, rec) = typing_chat(&rig);
+    provider.set_down(true);
+    client.send_inbound(&dm("m1", "first question")).unwrap();
+    assert!(rig.host.wait_idle(T));
+    assert_eq!(turn(&rig, KEY), (TurnStatus::Pending, 1));
+    client.send_inbound(&dm("m2", "second question")).unwrap();
+    assert!(rig.host.wait_idle(T));
+    assert_eq!(turn(&rig, KEY2), (TurnStatus::Pending, 1));
+    assert_eq!(rig.store.joined_turn(KEY2).unwrap(), None);
+    assert_eq!(provider.runs(), 2);
+    assert_eq!(keys(&rec), [format!("notice:{KEY}:1:1")]);
+
+    provider.set_down(false);
+    clock.advance(15_000);
+    assert_eq!(rig.host.poll_outage_replays(), 2);
+    assert!(rig.host.wait_idle(T));
+    assert_eq!(
+        rec.texts()[1..],
+        ["answer: first question", "answer: second question"]
+    );
+    assert_eq!(turn(&rig, KEY), (TurnStatus::Completed, 2));
+    assert_eq!(turn(&rig, KEY2), (TurnStatus::Completed, 2));
+    assert_eq!(provider.runs(), 4);
+    assert_eq!(
+        keys(&rec),
+        [
+            format!("notice:{KEY}:1:1"),
+            format!("out:{KEY}:1"),
+            format!("out:{KEY2}:1")
+        ]
+    );
     client.shutdown();
 }
