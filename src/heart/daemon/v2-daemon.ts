@@ -28,6 +28,12 @@ export function agentsOnV2OnlyMachine(bundlesRoot: string): string[] {
   return v2Agents
 }
 
+/** Whether any agent is under `bundlesRoot`, counting one that is off, not set up yet or whose agent.json doesn't parse. */
+export function anyAgentIn(bundlesRoot: string): boolean {
+  const libraries = new Set(listAllBundleAgents({ bundlesRoot }).filter((row) => isLibraryKind(row.kind)).map((row) => row.name))
+  return bundleNames(bundlesRoot).some((name) => !libraries.has(name) && fs.existsSync(path.join(bundlesRoot, `${name}.ouro`, "agent.json")))
+}
+
 /**
  * The agents a person can pick for a command: the ones v1 can run, and every enabled ouro-v2 agent, which needs no vault,
  * sync or v1 sense. The v1 daemon starts from listHomeBundleAgents, which leaves those ouro-v2 agents out.

@@ -585,7 +585,7 @@ pub fn model_offer_diagnostics(
     out
 }
 
-/// One model in a lane's chain, called live by `doctor --probe`.
+/// One model in a lane's chain, called live by `doctor --probe` and `models --test`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LaneProbe {
     pub lane: &'static str,
@@ -601,16 +601,60 @@ pub struct LaneProbe {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Unanswered {
     pub why: String,
+    pub cause: Silence,
+}
+
+/// What kept a probed model from answering, as far as it decides whether a turn goes on to the
+/// lane's next model ([`LaneProbe::turn_goes_on`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Silence {
+    /// It was never asked: its credential is missing, unreadable or malformed.
+    NotBuilt,
     /// It was still rate limited or unavailable after the waits a turn makes.
-    pub busy: bool,
+    Busy,
+    /// Its account has no quota or credit left.
+    OutOfQuota,
+    /// The provider doesn't offer the model.
+    NotOffered,
+    /// Anything else, such as a refused credential.
+    Refused,
+}
+
+impl From<&ModelError> for Silence {
+    fn from(error: &ModelError) -> Self {
+        match error {
+            e if is_retryable(e) => Self::Busy,
+            ModelError::QuotaExhausted(_) => Self::OutOfQuota,
+            ModelError::UnsupportedModel(_) => Self::NotOffered,
+            _ => Self::Refused,
+        }
+    }
+}
+
+impl LaneProbe {
+    /// Whether a turn that finds this model silent asks the lane's next one, as
+    /// [`build_lane_executor`]'s chain does: a fallback that can't be built is left out of it,
+    /// while a lane whose own model can't be built has no chain.
+    pub fn turn_goes_on(&self) -> bool {
+        match &self.answered {
+            Ok(_) => false,
+            Err(e) => match e.cause {
+                Silence::NotBuilt => self.fallback,
+                Silence::Busy | Silence::OutOfQuota | Silence::NotOffered => true,
+                Silence::Refused => false,
+            },
+        }
+    }
 }
 
 /// Asks every model in each lane's chain (its own, then each `providerFallback` entry) one line
 /// with a tiny token limit, so a chain that can't answer shows before a person needs it. Each
 /// waits out a rate limit as a turn does, all at once, so the slowest sets how long this takes.
-/// A model both lanes use is asked once. The synthetic provider is skipped.
+/// A model both lanes use is asked once. The synthetic provider is skipped, and so is a model
+/// `wanted` turns down by its lane and provider.
 pub fn probe_lane_models(
     agent: &AgentConfig,
+    wanted: &dyn Fn(LaneName, &str) -> bool,
     creds: &CredentialManager,
     transport: Arc<dyn HttpTransport>,
     clock: Arc<dyn Clock>,
@@ -632,7 +676,9 @@ pub fn probe_lane_models(
         let models = primary.into_iter().chain(fallbacks).enumerate();
         chain.extend(
             models
-                .filter(|(_, (provider, _))| provider != SYNTHETIC_PROVIDER)
+                .filter(|(_, (provider, _))| {
+                    provider != SYNTHETIC_PROVIDER && wanted(lane, provider)
+                })
                 .map(|(i, model)| (lane.as_str(), i > 0, model)),
         );
     }
@@ -641,7 +687,7 @@ pub fn probe_lane_models(
             build_one(provider, creds, &CredentialLookup::default(), &ctx).map_err(|e| {
                 Unanswered {
                     why: redactor.redact(&e.to_string()),
-                    busy: false,
+                    cause: Silence::NotBuilt,
                 }
             })?;
         let executor = waiting(
@@ -658,7 +704,7 @@ pub fn probe_lane_models(
         request.max_tokens = 16;
         ask_once(&executor, &request, clock.as_ref()).map_err(|e| Unanswered {
             why: redactor.redact(&e.to_string()),
-            busy: is_retryable(&e),
+            cause: Silence::from(&e),
         })
     };
     let models: BTreeSet<_> = chain.iter().map(|(_, _, model)| model).collect();
@@ -795,10 +841,14 @@ pub fn lane_probe_diagnostics(probes: &[LaneProbe]) -> Vec<Diagnostic> {
             None => silent.push((p, why, vec![used])),
         }
     }
-    let finding = |(p, Unanswered { why, busy }, lanes): (&LaneProbe, &Unanswered, Vec<String>)| {
+    let finding = |(p, Unanswered { why, cause }, lanes): (
+        &LaneProbe,
+        &Unanswered,
+        Vec<String>,
+    )| {
         let provider = &p.provider;
         let which = format!("{} `{provider}/{}`", lanes.join(" and "), p.model);
-        let (code, says, fix) = if *busy {
+        let (code, says, fix) = if *cause == Silence::Busy {
             (
                 "lane_model_busy",
                 format!(

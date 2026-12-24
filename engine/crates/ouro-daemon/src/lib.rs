@@ -2939,9 +2939,13 @@ impl Daemon {
         )
     }
 
-    /// Asks each model in each lane's chain, live ([`providers::probe_lane_models`]): what
-    /// `doctor --probe` runs. Short timeouts keep a provider that hangs from holding it up.
-    pub fn probe_lane_models(&self) -> Vec<providers::LaneProbe> {
+    /// Asks each `wanted` model in each lane's chain, live ([`providers::probe_lane_models`]):
+    /// what `doctor --probe` and `models --test` run. Short timeouts keep a provider that hangs
+    /// from holding it up.
+    pub fn probe_lane_models(
+        &self,
+        wanted: &dyn Fn(LaneName, &str) -> bool,
+    ) -> Vec<providers::LaneProbe> {
         let transport = Arc::new(UreqTransport::new(&TransportConfig {
             connect_timeout_ms: 5_000,
             read_timeout_ms: 30_000,
@@ -2949,6 +2953,7 @@ impl Daemon {
         }));
         providers::probe_lane_models(
             &self.bundle().agent,
+            wanted,
             &self.credentials,
             transport,
             self.clock(),
@@ -2958,22 +2963,13 @@ impl Daemon {
     }
 
     /// What each provider the lanes use lists for this agent's own credential
-    /// ([`providers::provider_offer`]), in lane order. The synthetic provider lists nothing.
+    /// ([`Self::provider_offer`]), in lane order. The synthetic provider lists nothing.
     pub fn provider_offers(
         &self,
     ) -> Vec<(
         String,
         std::result::Result<providers::ProviderOffer, String>,
     )> {
-        let ctx = ouro_providers::BuildContext {
-            transport: Arc::new(UreqTransport::new(&TransportConfig {
-                connect_timeout_ms: 5_000,
-                read_timeout_ms: 30_000,
-                ..TransportConfig::default()
-            })),
-            clock: self.clock(),
-            sink: Arc::new(ouro_core::telemetry::NullSink),
-        };
         let agent = &self.bundle().agent;
         let mut out: Vec<(
             String,
@@ -2986,11 +2982,27 @@ impl Daemon {
             if provider == SYNTHETIC_PROVIDER || out.iter().any(|(p, _)| *p == provider) {
                 continue;
             }
-            let offer =
-                providers::provider_offer(&provider, &self.credentials, &ctx, &self.redactor());
+            let offer = self.provider_offer(&provider);
             out.push((provider, offer));
         }
         out
+    }
+
+    /// What `provider` lists for this agent's own credential, live ([`providers::provider_offer`]).
+    pub fn provider_offer(
+        &self,
+        provider: &str,
+    ) -> std::result::Result<providers::ProviderOffer, String> {
+        let ctx = ouro_providers::BuildContext {
+            transport: Arc::new(UreqTransport::new(&TransportConfig {
+                connect_timeout_ms: 5_000,
+                read_timeout_ms: 30_000,
+                ..TransportConfig::default()
+            })),
+            clock: self.clock(),
+            sink: Arc::new(ouro_core::telemetry::NullSink),
+        };
+        providers::provider_offer(provider, &self.credentials, &ctx, &self.redactor())
     }
 
     /// Moves lanes onto a new model once it answers a test request on each

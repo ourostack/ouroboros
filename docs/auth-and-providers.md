@@ -145,6 +145,8 @@ ouro auth --agent <agent> --provider <provider>
 
 For an agent on ouro-v2, `ouro auth` gets the credential, saves it in the agent's vault when `agent.json` names one, and has `ouro-v2 auth` keep it on this machine and tell the running agent. If the vault can't be opened, the sign-in still works on this machine and the answer says it isn't saved in the vault. An OpenAI API key goes beside a ChatGPT sign-in in the vault's record, which v1 still uses. `github-copilot` uses the same GitHub sign-in as v1. `anthropic`, `openai-codex` and `minimax` each take an API key, typed unseen or read with `--api-key-file`: ouro-v2 can't use a Claude or ChatGPT sign-in, a custom base URL or an account pool. `ouro provider refresh` replaces this machine's Copilot credential with the vault's, after a sign-in elsewhere.
 
+For an agent on ouro-v2, `ouro auth verify` and `ouro check` run `ouro-v2 models --test`, which sends each model in the lanes' chains one short request with the credential the agent uses. A provider no lane uses is asked for its model list instead. The exit code is 0 when everything answered, 3 when each lane still answers but one of its models doesn't, and 1 when a lane or the provider you named can't answer. The vault's copy isn't tested.
+
 `github-copilot` takes its GitHub token from `GH_TOKEN` or `GITHUB_TOKEN`, then from `gh auth token`, and otherwise logs in with `gh auth login`. On a host without `gh` (an appliance, a container), it runs GitHub's device flow itself: it shows a code to enter at `https://github.com/login/device` on any device, waits for approval, and stores the token in the vault. The flow uses the GitHub CLI's public OAuth app and default scopes, so the token is the same kind `gh auth login` would have produced.
 
 The two generic Chat Completions identities are deliberately separate vault items and provider identities:
@@ -453,6 +455,12 @@ ouro hatch --answers ./hatch.json --secret-file /dev/fd/3 --no-chat 3< ./unlock-
 ```
 
 `hatch.json` holds `{"agentName", "humanName", "provider", "credentials": {...}}` (the same credential fields as the hatch flags). The secret file is read once and must meet the `ouro vault create` strength rules. The hatch creates the hatchling's vault and saves its local unlock before storing credentials, then starts the daemon. With `--answers`, nothing is prompted: anything missing is a usage error. `--no-chat` skips the first chat. `ouro vault unlock|create|replace|recover --secret-file <path>` work the same way.
+
+On a machine with ouro-v2 installed and no agent on v1, the same commands hatch an agent for ouro-v2, with these differences:
+
+- Its providers are `anthropic`, `openai-codex` and `minimax`, each with `{"apiKey"}`, and `github-copilot` with `{"githubToken"}`. A Claude or ChatGPT sign-in token is refused before anything is written. The guide's own chat can't use an OpenAI API key, so interactive hatch offers the other three.
+- ouro-v2 keeps the credential on this machine, so a direct hatch creates a vault only with `--secret-file`. `ouro vault create --agent <name>` adds one later.
+- It starts the agent on ouro-v2 and never starts v1's daemon.
 
 ### Vault account registration
 

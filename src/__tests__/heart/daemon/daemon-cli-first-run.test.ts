@@ -82,6 +82,7 @@ describe("first-run hatch-or-clone choice", () => {
   it("when promptInput returns 'hatch', proceeds to runSerpentGuide flow", async () => {
     const { runOuroCli, createDefaultOuroCliDeps } = await import("../../../heart/daemon/daemon-cli")
     const deps = createDefaultOuroCliDeps()
+    deps.canAskPerson = () => true
     deps.writeStdout = vi.fn()
     deps.listDiscoveredAgents = vi.fn().mockReturnValue([])
     deps.promptInput = vi.fn().mockResolvedValue("hatch")
@@ -99,6 +100,7 @@ describe("first-run hatch-or-clone choice", () => {
   it("when promptInput returns 'clone', prompts for remote URL and runs clone", async () => {
     const { runOuroCli, createDefaultOuroCliDeps } = await import("../../../heart/daemon/daemon-cli")
     const deps = createDefaultOuroCliDeps()
+    deps.canAskPerson = () => true
     deps.writeStdout = vi.fn()
     deps.bundlesRoot = "/mock/bundles"
     deps.listDiscoveredAgents = vi.fn().mockReturnValue([])
@@ -143,6 +145,7 @@ describe("first-run hatch-or-clone choice", () => {
   it("when clone is chosen but remote URL is empty, falls through to hatch", async () => {
     const { runOuroCli, createDefaultOuroCliDeps } = await import("../../../heart/daemon/daemon-cli")
     const deps = createDefaultOuroCliDeps()
+    deps.canAskPerson = () => true
     deps.writeStdout = vi.fn()
     deps.listDiscoveredAgents = vi.fn().mockReturnValue([])
     // First prompt: "clone", second prompt: empty string (no URL)
@@ -166,6 +169,7 @@ describe("first-run hatch-or-clone choice", () => {
   it("when promptInput returns unexpected input, defaults to hatch", async () => {
     const { runOuroCli, createDefaultOuroCliDeps } = await import("../../../heart/daemon/daemon-cli")
     const deps = createDefaultOuroCliDeps()
+    deps.canAskPerson = () => true
     deps.writeStdout = vi.fn()
     deps.listDiscoveredAgents = vi.fn().mockReturnValue([])
     deps.promptInput = vi.fn().mockResolvedValue("foo")
@@ -181,6 +185,7 @@ describe("first-run hatch-or-clone choice", () => {
   it("when promptInput is undefined but runSerpentGuide available, skips choice and goes to serpent guide", async () => {
     const { runOuroCli, createDefaultOuroCliDeps } = await import("../../../heart/daemon/daemon-cli")
     const deps = createDefaultOuroCliDeps()
+    deps.canAskPerson = () => true
     deps.writeStdout = vi.fn()
     deps.listDiscoveredAgents = vi.fn().mockReturnValue([])
     deps.promptInput = undefined
@@ -196,6 +201,7 @@ describe("first-run hatch-or-clone choice", () => {
   it("when neither promptInput nor runSerpentGuide available, falls through to hatch.start", async () => {
     const { runOuroCli, createDefaultOuroCliDeps } = await import("../../../heart/daemon/daemon-cli")
     const deps = createDefaultOuroCliDeps()
+    deps.canAskPerson = () => true
     deps.writeStdout = vi.fn()
     deps.listDiscoveredAgents = vi.fn().mockReturnValue([])
     deps.promptInput = undefined
@@ -217,6 +223,7 @@ describe("first-run hatch-or-clone choice", () => {
   it("when promptInput returns empty string, defaults to hatch", async () => {
     const { runOuroCli, createDefaultOuroCliDeps } = await import("../../../heart/daemon/daemon-cli")
     const deps = createDefaultOuroCliDeps()
+    deps.canAskPerson = () => true
     deps.writeStdout = vi.fn()
     deps.listDiscoveredAgents = vi.fn().mockReturnValue([])
     deps.promptInput = vi.fn().mockResolvedValue("")
@@ -231,6 +238,7 @@ describe("first-run hatch-or-clone choice", () => {
   it("when promptInput returns whitespace-only, defaults to hatch", async () => {
     const { runOuroCli, createDefaultOuroCliDeps } = await import("../../../heart/daemon/daemon-cli")
     const deps = createDefaultOuroCliDeps()
+    deps.canAskPerson = () => true
     deps.writeStdout = vi.fn()
     deps.listDiscoveredAgents = vi.fn().mockReturnValue([])
     deps.promptInput = vi.fn().mockResolvedValue("   ")
