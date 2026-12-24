@@ -196,10 +196,11 @@ describe("Telegram admission integration", () => {
   })
 
   it("keeps unknown content pre-model, sends typed admission effects, then runs it once after owner approval", async () => {
-    const root = fs.mkdtempSync(path.join(os.tmpdir(), "telegram-admission-app-")); roots.push(root)
+    const root = createAdmissionAppRoot(); roots.push(root)
     let pollOptions!: TelegramLongPollOptions
     let nextMessageId = 100
     const requests: Array<{ method: string; body: Record<string, unknown> }> = []
+    const sent = (method: string) => requests.filter((request) => request.method === method).map((request) => request.body)
     let displayCode = 0
     let approvedFriend = false
     let relationshipActive = true
@@ -271,6 +272,8 @@ describe("Telegram admission integration", () => {
     const callbackData = ((requests[1]!.body.reply_markup as { inline_keyboard: Array<Array<{ callback_data: string }>> }).inline_keyboard[0]![0]!.callback_data)
     await expect(pollOptions.onUpdate!({ update_id: 12, callback_query: { id: "hostile", from: { id: 888 }, data: callbackData, message: { message_id: 101, chat: { id: 42 } } } })).rejects.toThrow(/owner callback identity/iu)
     expect(claimFriend).not.toHaveBeenCalled()
+    expect(runTurn).not.toHaveBeenCalled()
+    expect(sent("sendMessage")).toHaveLength(2)
     const callback = { update_id: 12, callback_query: { id: "callback-1", from: { id: 42 }, data: callbackData, message: { message_id: 101, chat: { id: 42 } } } }
     await expect(Promise.all([pollOptions.onUpdate!(callback), pollOptions.onUpdate!(callback)])).resolves.toEqual([true, true])
     expect(claimFriend).toHaveBeenCalledTimes(1)
@@ -295,7 +298,9 @@ describe("Telegram admission integration", () => {
       }),
     }))
     expect(JSON.stringify(runTurn.mock.calls[0])).not.toContain("<Unknown>")
-    expect(requests).toContainEqual({ method: "answerCallbackQuery", body: { callback_query_id: "callback-1" } })
+    expect(sent("sendMessage").slice(2)).toMatchObject([{ chat_id: "888", text: "Household response" }])
+    expect(sent("editMessageText")).toMatchObject([{ chat_id: "42", message_id: 101, text: "Allowed", reply_markup: { inline_keyboard: [] } }])
+    expect(sent("answerCallbackQuery")).toEqual([{ callback_query_id: "callback-1" }])
 
     await pollOptions.onUnknownMessage!({ updateId: 13, messageId: 23, botId: "777", userId: "888", chatId: "888", text: "known household follow-up", displayLabel: "Known", hasAttachments: true, attachments: [{ fileId: "approved-doc", kind: "document", displayName: "notes.pdf", mimeType: "application/pdf", byteCount: 4 }] })
     expect(runTurn).toHaveBeenCalledTimes(2)
@@ -905,6 +910,19 @@ describe("a product's Telegram gateway and its host approvals", () => {
     } finally { await f.app.stop() }
   })
 })
+
+function createAdmissionAppRoot(): string {
+  const prefix = "telegram-admission-app-"
+  // Keep actual flushes and SQLite leases on the coverage runner's tmpfs. Ordinary runs still exercise disk storage.
+  if (process.platform === "linux" && process.env.COVERAGE_SHARD_LIST) {
+    try {
+      return fs.mkdtempSync(path.join("/dev/shm", prefix))
+    } catch (error) {
+      if (!["ENOENT", "ENOTDIR", "EACCES", "EPERM", "EROFS", "ENOSPC", "EDQUOT"].includes((error as NodeJS.ErrnoException).code ?? "")) throw error
+    }
+  }
+  return fs.mkdtempSync(path.join(os.tmpdir(), prefix))
+}
 
 function callbackDataAdmissionId(requests: Array<{ method: string; body: Record<string, unknown> }>): string {
   const keyboard = (requests[1]!.body.reply_markup as { inline_keyboard: Array<Array<{ callback_data: string }>> }).inline_keyboard
