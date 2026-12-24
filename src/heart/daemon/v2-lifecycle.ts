@@ -12,7 +12,7 @@ import { agentsOnV2OnlyMachine, captureV2Command, findLiveV2Daemon, listChoosabl
 
 type V2Verb = "up" | "down" | "status" | "doctor"
 
-function bundlesRootOf(deps: OuroCliDeps): string {
+export function bundlesRootOf(deps: OuroCliDeps): string {
   return deps.bundlesRoot ?? getAgentBundlesRoot()
 }
 
