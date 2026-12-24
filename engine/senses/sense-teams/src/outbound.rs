@@ -372,7 +372,6 @@ impl TeamsHandler {
         conv: &ConversationRef,
         message_id: Option<String>,
     ) -> Arc<Mutex<Stream>> {
-        let now = now_ms();
         let stream = Arc::new(Mutex::new(Stream {
             sid: sid.into(),
             conv_id: p.conversation_id.clone(),
@@ -385,8 +384,9 @@ impl TeamsHandler {
             latest: String::new(),
             closed: false,
             finished: false,
-            fed_ms: now,
-            next_ms: now,
+            fed_ms: now_ms(),
+            // Its first words may go at once, whenever its caller read the clock.
+            next_ms: 0,
         }));
         lock(&self.streams).insert(sid.into(), Arc::clone(&stream));
         stream
@@ -944,6 +944,22 @@ mod tests {
             composed_ui: ui,
             attachments: vec![],
         }
+    }
+
+    #[test]
+    fn a_streams_first_words_go_out_though_the_clock_ticked_while_it_opened() {
+        let (url, requests) = connector();
+        let h = handler(&url);
+        let conv = h.hub.conversation(CONV).unwrap();
+        let first = params(OutboundKind::StreamStart, "k0", None);
+        let arrived = now_ms();
+        std::thread::sleep(Duration::from_millis(5));
+        let stream = h.add_stream("s1", &first, &conv, None);
+        let mut s = lock(&stream);
+        s.latest = "First words".into();
+        h.show(&mut s, arrived);
+        assert_eq!(s.message_id.as_deref(), Some("m1"));
+        assert_eq!(lock(&requests).len(), 1);
     }
 
     fn approval() -> ComposedUi {
