@@ -61,6 +61,16 @@ export function runsOnV2(name: string, run?: string): CliErrorCard {
   }
 }
 
+/** ouro-v2 does this for the agent, and isn't installed. */
+export function v2Missing(name: string): CliErrorCard {
+  return { code: "v2-missing", means: `ouro ${name} is done by the ouro-v2 program, which isn't on PATH or in ~/.local/bin.`, fix: "Install ouro-v2 from the address in the text, then run the command again." }
+}
+
+/** A flag ouro-v2 has no match for, given for an agent that runs there. */
+export function v1OnlyFlag(name: string): CliErrorCard {
+  return { code: "v1-only-flag", means: `The agent runs on ouro-v2, whose ${name} can't do what the flag named in the text asks.`, fix: `Run ouro ${name} --agent <name> without that flag.` }
+}
+
 /** A group's own words, which only print its usage: the subcommand is missing or unknown. */
 export function needsSubcommand(name: string, subcommands: string): CliErrorCard {
   return {

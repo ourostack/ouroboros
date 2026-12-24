@@ -429,7 +429,7 @@ describe("ouro CLI parsing", () => {
     expect(() => parseOuroCommand(["auth", "--agent", "butler", "--provider", "anthropic", "--api-key-file", "--base-url"])).toThrow("--api-key-file requires a value")
   })
 
-  it("parses auth verify and auth switch subcommands", () => {
+  it("parses auth verify", () => {
     expect(parseOuroCommand(["auth", "verify"])).toEqual({
       kind: "auth.verify",
     })
@@ -442,23 +442,6 @@ describe("ouro CLI parsing", () => {
       agent: "foo",
       provider: "azure",
     })
-    expect(parseOuroCommand(["auth", "switch", "--agent", "foo", "--provider", "github-copilot"])).toEqual({
-      kind: "auth.switch",
-      agent: "foo",
-      provider: "github-copilot",
-    })
-    expect(parseOuroCommand(["auth", "switch", "--provider", "github-copilot"])).toEqual({
-      kind: "auth.switch",
-      provider: "github-copilot",
-    })
-    expect(() => parseOuroCommand(["auth", "switch", "--agent", "foo"])).toThrow()
-
-    // --switch and --verify flag forms (Bug 1: user typed --switch instead of switch)
-    expect(parseOuroCommand(["auth", "--switch", "--agent", "foo", "--provider", "github-copilot"])).toEqual({
-      kind: "auth.switch",
-      agent: "foo",
-      provider: "github-copilot",
-    })
     expect(parseOuroCommand(["auth", "--verify", "--agent", "foo"])).toEqual({
       kind: "auth.verify",
       agent: "foo",
@@ -468,7 +451,6 @@ describe("ouro CLI parsing", () => {
       agent: "foo",
       provider: "azure",
     })
-    expect(() => parseOuroCommand(["auth", "--switch", "--agent", "foo"])).toThrow("auth switch requires --provider")
   })
 
   it("parses chat, message, and poke commands", () => {
@@ -584,21 +566,6 @@ describe("ouro CLI parsing", () => {
     })
   })
 
-  // Legacy `task.*` verbs (board/create/fix) and `reminder` were removed in
-  // W6 Unit 8b. W6 Unit 10 then restored `task` as an alias surface that
-  // routes the *new* desk subverbs (list/new/done/archive/show) through the
-  // desk MCP server. Legacy subverb names must still be rejected — the
-  // alias only honours the new shape — but they now fail with a desk usage
-  // hint rather than a "Unknown command" top-level error. `task poke`
-  // survives as a poke-routing convenience and is covered by the
-  // poke-subcommand tests above.
-
-  it("rejects legacy task subverbs (board/create/fix) under the new alias", () => {
-    expect(() => parseOuroCommand(["task", "board"])).toThrow(/usage/i)
-    expect(() => parseOuroCommand(["task", "create", "title"])).toThrow(/usage/i)
-    expect(() => parseOuroCommand(["task", "fix"])).toThrow(/usage/i)
-  })
-
   it("still rejects the retired top-level `reminder` verb", () => {
     expect(() => parseOuroCommand(["reminder", "create", "title", "--body", "x", "--at", "2026-03-10T17:00:00.000Z"])).toThrow("Unknown command")
   })
@@ -645,7 +612,7 @@ describe("ouro CLI parsing", () => {
     })
   })
 
-  it("parses canonical private status and legacy inner status as an alias", () => {
+  it("parses private status", () => {
     expect(parseOuroCommand(["private", "status", "--agent", "slugger"])).toEqual({
       kind: "private.status",
       agent: "slugger",
@@ -655,11 +622,6 @@ describe("ouro CLI parsing", () => {
       kind: "private.status",
       agent: "slugger",
       json: true,
-    })
-    expect(parseOuroCommand(["inner", "--agent", "slugger"])).toEqual({
-      kind: "private.status",
-      agent: "slugger",
-      legacyAlias: "inner",
     })
   })
 
@@ -1740,80 +1702,6 @@ describe("ouro CLI execution", () => {
       expect(result).toContain("failed (token expired)")
       expect(result).toContain("ouro auth --agent auth-verify-board --provider openai-codex")
       expect(result).toContain("[human required]")
-    } finally {
-      tmp.cleanup()
-    }
-  })
-
-  it("ouro auth switch updates agent.json provider lanes", async () => {
-    const tmp = createTmpBundle({
-      agentName: "auth-switch-new",
-      agentJson: {
-        version: 2, enabled: true, provider: "anthropic",
-        humanFacing: { provider: "anthropic", model: "claude-opus-4-6" },
-        agentFacing: { provider: "anthropic", model: "claude-opus-4-6" },
-        phrases: { thinking: ["working"], tool: ["running tool"], followup: ["processing"] },
-      },
-    })
-    const deps: OuroCliDeps = {
-      socketPath: "/tmp/ouro-test.sock",
-      sendCommand: vi.fn(async () => ({ ok: true, message: "ok" })),
-      startDaemonProcess: vi.fn(async () => ({ pid: 1 })),
-      writeStdout: vi.fn(),
-      checkSocketAlive: vi.fn(async () => true),
-      cleanupStaleSocket: vi.fn(),
-      fallbackPendingMessage: vi.fn(() => "/tmp/pending.jsonl"),
-      bundlesRoot: tmp.bundlesRoot,
-    }
-    try {
-      const result = await runOuroCli(["auth", "switch", "--agent", tmp.agentName, "--provider", "github-copilot"], deps)
-      expect(result).toContain("switched")
-      expect(result).toContain("github-copilot")
-      const updated = JSON.parse(fs.readFileSync(tmp.agentConfigPath, "utf-8")) as any
-      expect(updated.humanFacing.provider).toBe("github-copilot")
-      expect(updated.agentFacing.provider).toBe("github-copilot")
-      const stateResult = readAgentProviderSelectionFixture(tmp.agentRoot)
-      expect(stateResult.ok).toBe(true)
-      if (!stateResult.ok) throw new Error(stateResult.error)
-      expect(stateResult.state.lanes.outward.provider).toBe("github-copilot")
-      expect(stateResult.state.lanes.inner.provider).toBe("github-copilot")
-    } finally {
-      tmp.cleanup()
-    }
-  })
-
-  it("ouro auth --switch flag form updates agent.json provider lanes", async () => {
-    const tmp = createTmpBundle({
-      agentName: "auth-flag-switch",
-      agentJson: {
-        version: 2, enabled: true, provider: "openai-codex",
-        humanFacing: { provider: "openai-codex", model: "gpt-5.4" },
-        agentFacing: { provider: "openai-codex", model: "gpt-5.4" },
-        phrases: { thinking: ["working"], tool: ["running tool"], followup: ["processing"] },
-      },
-    })
-    const deps: OuroCliDeps = {
-      socketPath: "/tmp/ouro-test.sock",
-      sendCommand: vi.fn(async () => ({ ok: true, message: "ok" })),
-      startDaemonProcess: vi.fn(async () => ({ pid: 1 })),
-      writeStdout: vi.fn(),
-      checkSocketAlive: vi.fn(async () => true),
-      cleanupStaleSocket: vi.fn(),
-      fallbackPendingMessage: vi.fn(() => "/tmp/pending.jsonl"),
-      bundlesRoot: tmp.bundlesRoot,
-    }
-    try {
-      const result = await runOuroCli(["auth", "--switch", "--agent", tmp.agentName, "--provider", "github-copilot"], deps)
-      expect(result).toContain("switched")
-      expect(result).toContain("github-copilot")
-      const updated = JSON.parse(fs.readFileSync(tmp.agentConfigPath, "utf-8")) as any
-      expect(updated.humanFacing.provider).toBe("github-copilot")
-      expect(updated.agentFacing.provider).toBe("github-copilot")
-      const stateResult = readAgentProviderSelectionFixture(tmp.agentRoot)
-      expect(stateResult.ok).toBe(true)
-      if (!stateResult.ok) throw new Error(stateResult.error)
-      expect(stateResult.state.lanes.outward.provider).toBe("github-copilot")
-      expect(stateResult.state.lanes.inner.provider).toBe("github-copilot")
     } finally {
       tmp.cleanup()
     }
@@ -8199,27 +8087,6 @@ describe("ouro private status CLI execution", () => {
     })
     expect(result).not.toContain(["inner", "dialog"].join(" "))
   })
-
-  it("keeps the compatibility alias pointing to private status", async () => {
-    const tempBundle = fs.mkdtempSync(path.join(os.tmpdir(), "inner-status-bundle-"))
-    cleanup.push(tempBundle)
-
-    fs.mkdirSync(path.join(tempBundle, "state", "sessions", "self", "inner"), { recursive: true })
-    fs.mkdirSync(path.join(tempBundle, "habits"), { recursive: true })
-    fs.mkdirSync(path.join(tempBundle, "desk", "_record", "notes"), { recursive: true })
-    fs.writeFileSync(
-      path.join(tempBundle, "state", "sessions", "self", "inner", "runtime.json"),
-      JSON.stringify({ status: "idle" }, null, 2),
-      "utf-8",
-    )
-
-    const deps = makeDeps({ agentBundleRoot: tempBundle })
-    const result = await runOuroCli(["inner", "--agent", "test"], deps)
-
-    expect(result).toContain("legacy alias: use `ouro private status --agent test`")
-    expect(result).toContain("private runtime status: test")
-    expect(result).not.toContain(["inner", "dialog"].join(" "))
-  })
 })
 
 describe("ouro up startup progress", () => {
@@ -8620,254 +8487,6 @@ describe("ouro friend update", () => {
     }
     const result = await runOuroCli(["friend", "update", "no-such-id", "--trust", "friend", "--agent", "slugger"], deps)
     expect(result).toContain("friend not found")
-  })
-})
-
-describe("ouro config model", () => {
-  it("parses config model command", () => {
-    expect(parseOuroCommand(["config", "model", "--agent", "slugger", "gpt-5"])).toEqual({
-      kind: "config.model",
-      agent: "slugger",
-      modelName: "gpt-5",
-    })
-  })
-
-  it("parses config model without --agent so execution can resolve it", () => {
-    expect(parseOuroCommand(["config", "model", "gpt-5"])).toEqual({
-      kind: "config.model",
-      modelName: "gpt-5",
-    })
-  })
-
-  it("rejects config model without model name", () => {
-    expect(() => parseOuroCommand(["config", "model", "--agent", "slugger"])).toThrow("Usage")
-  })
-
-  it("rejects config model flag-like tokens as model names", () => {
-    expect(() => parseOuroCommand(["config", "model", "--agent", "slugger", "--model"])).toThrow("model name")
-    expect(() => parseOuroCommand(["config", "model", "--agent", "slugger", "--list"])).toThrow("model name")
-  })
-
-  it("rejects config without subcommand", () => {
-    expect(() => parseOuroCommand(["config"])).toThrow("Usage")
-  })
-
-  it("rejects config with unknown subcommand", () => {
-    expect(() => parseOuroCommand(["config", "unknown"])).toThrow("Usage")
-  })
-
-  it("parses config model with model name after --agent flag", () => {
-    expect(parseOuroCommand(["config", "model", "--agent", "ouro", "claude-sonnet-4.6"])).toEqual({
-      kind: "config.model",
-      agent: "ouro",
-      modelName: "claude-sonnet-4.6",
-    })
-  })
-
-  it("parses config models command", () => {
-    expect(parseOuroCommand(["config", "models", "--agent", "slugger"])).toEqual({
-      kind: "config.models",
-      agent: "slugger",
-    })
-  })
-
-  it("parses config models without --agent so execution can resolve it", () => {
-    expect(parseOuroCommand(["config", "models"])).toEqual({
-      kind: "config.models",
-    })
-  })
-
-  it("parses config model with --facing human", () => {
-    expect(parseOuroCommand(["config", "model", "--agent", "slugger", "--facing", "human", "gpt-5"])).toEqual({
-      kind: "config.model",
-      agent: "slugger",
-      modelName: "gpt-5",
-      facing: "human",
-    })
-  })
-
-  it("parses config model with --facing agent", () => {
-    expect(parseOuroCommand(["config", "model", "--agent", "slugger", "--facing", "agent", "claude-opus-4-6"])).toEqual({
-      kind: "config.model",
-      agent: "slugger",
-      modelName: "claude-opus-4-6",
-      facing: "agent",
-    })
-  })
-
-  it("defaults config model facing to 'human' when --facing not specified", () => {
-    const result = parseOuroCommand(["config", "model", "--agent", "slugger", "gpt-5"])
-    expect(result).toEqual({
-      kind: "config.model",
-      agent: "slugger",
-      modelName: "gpt-5",
-    })
-  })
-
-  it("rejects config model with invalid --facing value", () => {
-    expect(() => parseOuroCommand(["config", "model", "--agent", "slugger", "--facing", "both", "gpt-5"])).toThrow("--facing must be 'human' or 'agent'")
-  })
-
-  it("config.model updates the selected agent.json provider lane", async () => {
-    const tmp = createTmpBundle({
-      agentName: "config-model-facing",
-      agentJson: {
-        version: 2, enabled: true, provider: "anthropic",
-        humanFacing: { provider: "anthropic", model: "claude-opus-4-6" },
-        agentFacing: { provider: "anthropic", model: "claude-opus-4-6" },
-        phrases: { thinking: ["working"], tool: ["running tool"], followup: ["processing"] },
-      },
-    })
-    const deps: OuroCliDeps = {
-      socketPath: "/tmp/ouro-test.sock",
-      sendCommand: vi.fn(async () => ({ ok: true, message: "ok" })),
-      startDaemonProcess: vi.fn(async () => ({ pid: 1 })),
-      writeStdout: vi.fn(),
-      checkSocketAlive: vi.fn(async () => true),
-      cleanupStaleSocket: vi.fn(),
-      fallbackPendingMessage: vi.fn(() => "/tmp/pending.jsonl"),
-      bundlesRoot: tmp.bundlesRoot,
-    }
-    try {
-      const result = await runOuroCli(["config", "model", "--agent", tmp.agentName, "--facing", "human", "claude-sonnet-4.6"], deps)
-      expect(result).toContain("claude-sonnet-4.6")
-      expect(result).toContain("deprecated")
-      const updated = JSON.parse(fs.readFileSync(tmp.agentConfigPath, "utf-8")) as any
-      expect(updated.humanFacing.model).toBe("claude-sonnet-4.6")
-      expect(updated.agentFacing.model).toBe("claude-opus-4-6")
-      const stateResult = readAgentProviderSelectionFixture(tmp.agentRoot)
-      expect(stateResult.ok).toBe(true)
-      if (!stateResult.ok) throw new Error(stateResult.error)
-      expect(stateResult.state.lanes.outward.model).toBe("claude-sonnet-4.6")
-      expect(stateResult.state.lanes.inner.model).toBe("claude-opus-4-6")
-    } finally {
-      tmp.cleanup()
-    }
-  })
-
-  it("resolves config model to the only discovered agent when --agent is omitted", async () => {
-    const tmp = createTmpBundle({
-      agentName: "config-single",
-      agentJson: {
-        version: 2,
-        enabled: true,
-        provider: "anthropic",
-        humanFacing: { provider: "anthropic", model: "claude-opus-4-6" },
-        agentFacing: { provider: "anthropic", model: "claude-opus-4-6" },
-        phrases: { thinking: ["working"], tool: ["running tool"], followup: ["processing"] },
-      },
-    })
-    const deps: OuroCliDeps = {
-      socketPath: "/tmp/ouro-test.sock",
-      sendCommand: vi.fn(async () => ({ ok: true, message: "ok" })),
-      startDaemonProcess: vi.fn(async () => ({ pid: 1 })),
-      writeStdout: vi.fn(),
-      checkSocketAlive: vi.fn(async () => true),
-      cleanupStaleSocket: vi.fn(),
-      fallbackPendingMessage: vi.fn(() => "/tmp/pending.jsonl"),
-      bundlesRoot: tmp.bundlesRoot,
-      listDiscoveredAgents: vi.fn(async () => [tmp.agentName]),
-    }
-    try {
-      const result = await runOuroCli(["config", "model", "claude-sonnet-4.6"], deps)
-      expect(result).toContain("claude-sonnet-4.6")
-      const stateResult = readAgentProviderSelectionFixture(tmp.agentRoot)
-      expect(stateResult.ok).toBe(true)
-      if (!stateResult.ok) throw new Error(stateResult.error)
-      expect(stateResult.state.lanes.outward.model).toBe("claude-sonnet-4.6")
-    } finally {
-      tmp.cleanup()
-    }
-  })
-})
-
-describe("auth.switch with facing", () => {
-  it("auth switch updates the specified agent.json provider lane only", async () => {
-    const tmp = createTmpBundle({
-      agentName: "auth-switch-facing",
-      agentJson: {
-        version: 2, enabled: true, provider: "anthropic",
-        humanFacing: { provider: "anthropic", model: "claude-opus-4-6" },
-        agentFacing: { provider: "anthropic", model: "claude-opus-4-6" },
-        phrases: { thinking: ["working"], tool: ["running tool"], followup: ["processing"] },
-      },
-    })
-    const deps: OuroCliDeps = {
-      socketPath: "/tmp/ouro-test.sock",
-      sendCommand: vi.fn(async () => ({ ok: true, message: "ok" })),
-      startDaemonProcess: vi.fn(async () => ({ pid: 1 })),
-      writeStdout: vi.fn(),
-      checkSocketAlive: vi.fn(async () => true),
-      cleanupStaleSocket: vi.fn(),
-      fallbackPendingMessage: vi.fn(() => "/tmp/pending.jsonl"),
-      bundlesRoot: tmp.bundlesRoot,
-    }
-    try {
-      const result = await runOuroCli(["auth", "switch", "--agent", tmp.agentName, "--provider", "github-copilot", "--facing", "human"], deps)
-      expect(result).toContain("switched")
-      expect(result).toContain("github-copilot")
-      const updated = JSON.parse(fs.readFileSync(tmp.agentConfigPath, "utf-8")) as any
-      expect(updated.humanFacing.provider).toBe("github-copilot")
-      expect(updated.agentFacing.provider).toBe("anthropic")
-      const stateResult = readAgentProviderSelectionFixture(tmp.agentRoot)
-      expect(stateResult.ok).toBe(true)
-      if (!stateResult.ok) throw new Error(stateResult.error)
-      expect(stateResult.state.lanes.outward.provider).toBe("github-copilot")
-      expect(stateResult.state.lanes.inner.provider).toBe("anthropic")
-    } finally {
-      tmp.cleanup()
-    }
-  })
-
-  it("auth switch updates both agent.json provider lanes when --facing is not specified", async () => {
-    const tmp = createTmpBundle({
-      agentName: "auth-switch-both",
-      agentJson: {
-        version: 2, enabled: true, provider: "anthropic",
-        humanFacing: { provider: "anthropic", model: "claude-opus-4-6" },
-        agentFacing: { provider: "anthropic", model: "claude-opus-4-6" },
-        phrases: { thinking: ["working"], tool: ["running tool"], followup: ["processing"] },
-      },
-    })
-    const deps: OuroCliDeps = {
-      socketPath: "/tmp/ouro-test.sock",
-      sendCommand: vi.fn(async () => ({ ok: true, message: "ok" })),
-      startDaemonProcess: vi.fn(async () => ({ pid: 1 })),
-      writeStdout: vi.fn(),
-      checkSocketAlive: vi.fn(async () => true),
-      cleanupStaleSocket: vi.fn(),
-      fallbackPendingMessage: vi.fn(() => "/tmp/pending.jsonl"),
-      bundlesRoot: tmp.bundlesRoot,
-    }
-    try {
-      const result = await runOuroCli(["auth", "switch", "--agent", tmp.agentName, "--provider", "minimax"], deps)
-      expect(result).toContain("switched")
-      const updated = JSON.parse(fs.readFileSync(tmp.agentConfigPath, "utf-8")) as any
-      expect(updated.humanFacing.provider).toBe("minimax")
-      expect(updated.agentFacing.provider).toBe("minimax")
-      const stateResult = readAgentProviderSelectionFixture(tmp.agentRoot)
-      expect(stateResult.ok).toBe(true)
-      if (!stateResult.ok) throw new Error(stateResult.error)
-      expect(stateResult.state.lanes.outward.provider).toBe("minimax")
-      expect(stateResult.state.lanes.inner.provider).toBe("minimax")
-    } finally {
-      tmp.cleanup()
-    }
-  })
-
-  it("parses auth switch with --facing flag", () => {
-    expect(parseOuroCommand(["auth", "switch", "--agent", "foo", "--provider", "github-copilot", "--facing", "human"])).toEqual({
-      kind: "auth.switch",
-      agent: "foo",
-      provider: "github-copilot",
-      facing: "human",
-    })
-    expect(parseOuroCommand(["auth", "switch", "--agent", "foo", "--provider", "azure", "--facing", "agent"])).toEqual({
-      kind: "auth.switch",
-      agent: "foo",
-      provider: "azure",
-      facing: "agent",
-    })
   })
 })
 
@@ -9477,8 +9096,6 @@ describe("OURO_CLI_TRUST_MANIFEST", () => {
     expect(OURO_CLI_TRUST_MANIFEST["task fix"]).toBeUndefined()
     expect(OURO_CLI_TRUST_MANIFEST["friend list"]).toBe("friend")
     expect(OURO_CLI_TRUST_MANIFEST["session list"]).toBe("acquaintance")
-    expect(OURO_CLI_TRUST_MANIFEST["config model"]).toBe("friend")
-    expect(OURO_CLI_TRUST_MANIFEST["config models"]).toBe("friend")
     expect(OURO_CLI_TRUST_MANIFEST["friend update"]).toBe("family")
   })
 })

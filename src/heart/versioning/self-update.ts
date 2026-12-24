@@ -39,10 +39,13 @@ export interface SelfUpdateDeps {
   lookupLatest: () => Promise<ReleaseLookup>
   /** An earlier pass can install a version and then wait to switch to it. */
   isInstalled?: (version: string) => boolean
-  install: (version: string, lookup: ReleaseLookup) => Promise<ReleaseSourceName>
+  /** Calls `beforeNpm`, which throws when there is no room, only when it has to start npm. */
+  install: (version: string, lookup: ReleaseLookup, beforeNpm: () => void) => Promise<ReleaseSourceName>
   validate: (version: string) => { ok: boolean; message?: string }
   smokeTest: (version: string) => Promise<{ ok: boolean; detail?: string }>
   activate: (version: string) => void
+  /** Removes versions beyond the ones to keep while `version` is installed and waits for its switch. */
+  pruneWaiting?: (version: string) => void
   isDaemonRunning: () => Promise<boolean>
   /** The version a running daemon reports, or null when none answers. */
   runningDaemonVersion: () => Promise<string | null>
@@ -61,11 +64,11 @@ export interface SelfUpdateDeps {
   isDevMode: () => boolean
   acquireLock: () => (() => void) | null
   /**
-   * Free disk where versions are installed and roughly what one more version needs, or null when unknown. A pass
-   * that would fill the disk stops before installing; on a small device a half-written install can leave no room
-   * for anything else.
+   * Free disk where versions are installed and roughly what one more version needs (with npm, its dependencies too),
+   * or null when unknown. A pass that would fill the disk stops before installing; on a small device a half-written
+   * install can leave no room for anything else.
    */
-  diskSpace?: () => { freeBytes: number; neededBytes: number } | null
+  diskSpace?: (withNpm: boolean) => { freeBytes: number; neededBytes: number } | null
   /**
    * Frees disk by removing installed versions other than the current and previous ones. Called when an install would
    * not fit, before giving up: otherwise old versions on a small disk would stop every later update for good.
@@ -291,30 +294,33 @@ async function runLocked(deps: SelfUpdateDeps): Promise<SelfUpdateResult> {
   }
 
   // 3. Install (when there is room), validate, smoke test.
+  const mb = (bytes: number) => Math.round(bytes / (1024 * 1024))
+  /** Why another version doesn't fit now, or null. npm needs room for the dependencies too, so this is asked again before it runs. */
+  const shortage = (withNpm: boolean): string | null => {
+    let space = deps.diskSpace?.(withNpm) ?? null
+    if (space && space.freeBytes < space.neededBytes && deps.reclaimDisk) {
+      deps.reclaimDisk()
+      space = deps.diskSpace!(withNpm)
+    }
+    if (space && space.freeBytes < space.neededBytes) {
+      return `not enough free disk to install ${latest}: ${mb(space.freeBytes)} MiB free, about ${mb(space.neededBytes)} MiB needed; staying on ${currentVersion}`
+    }
+    const memory = deps.memory?.() ?? null
+    return memory && memory.availableBytes < memory.floorBytes
+      ? `not enough free memory to install ${latest}: MemAvailable ${mb(memory.availableBytes)} MB, below the ${mb(memory.floorBytes)} MB floor; staying on ${currentVersion}`
+      : null
+  }
   const kept = deps.isInstalled?.(latest) === true
-  let space = kept ? null : deps.diskSpace?.() ?? null
-  if (space && space.freeBytes < space.neededBytes && deps.reclaimDisk) {
-    deps.reclaimDisk()
-    space = deps.diskSpace?.() ?? null
-  }
-  if (space && space.freeBytes < space.neededBytes) {
-    const mib = (bytes: number) => Math.round(bytes / (1024 * 1024))
-    return finish("install-failed", {
-      summary: `not enough free disk to install ${latest}: ${mib(space.freeBytes)} MiB free, about ${mib(space.neededBytes)} MiB needed; staying on ${currentVersion}`,
-      latestVersion: latest,
-    })
-  }
-  const memory = kept ? null : deps.memory?.() ?? null
-  if (memory && memory.availableBytes < memory.floorBytes) {
-    const mb = (bytes: number) => Math.round(bytes / (1024 * 1024))
-    return finish("install-failed", {
-      summary: `not enough free memory to install ${latest}: MemAvailable ${mb(memory.availableBytes)} MB, below the ${mb(memory.floorBytes)} MB floor; staying on ${currentVersion}`,
-      latestVersion: latest,
-    })
-  }
+  const short = kept ? null : shortage(false)
+  if (short) return finish("install-failed", { summary: short, latestVersion: latest })
   let installSource = lookupSource
   try {
-    if (!kept) installSource = await deps.install(latest, lookup)
+    if (!kept) {
+      installSource = await deps.install(latest, lookup, () => {
+        const short = shortage(true)
+        if (short) throw new Error(short)
+      })
+    }
   } catch (error) {
     const said = errorText(error)
     // Wait quietly only when every source said "not served yet"; one mirror's ETARGET must not hide another source's real failure.
@@ -342,6 +348,7 @@ async function runLocked(deps: SelfUpdateDeps): Promise<SelfUpdateResult> {
   // 4. Activate, then restart a running daemon on the new version.
   const daemonWasRunning = !deps.isDevMode() && await deps.isDaemonRunning()
   if (daemonWasRunning && deps.memory) {
+    deps.pruneWaiting?.(latest)
     const sleep = deps.sleep ?? ((ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms)))
     let memory = deps.memory()
     for (let polls = 0; memory && memory.availableBytes < memory.floorBytes + RESTART_MEMORY_HEADROOM_BYTES && polls < RESTART_MEMORY_WAIT_MS / RESTART_MEMORY_POLL_MS; polls += 1) {
@@ -349,7 +356,6 @@ async function runLocked(deps: SelfUpdateDeps): Promise<SelfUpdateResult> {
       memory = deps.memory()
     }
     if (memory && memory.availableBytes < memory.floorBytes + RESTART_MEMORY_HEADROOM_BYTES) {
-      const mb = (bytes: number) => Math.round(bytes / (1024 * 1024))
       return finish("deferred", {
         summary: `${latest} is installed, but MemAvailable stayed at ${mb(memory.availableBytes)} MB, under the ${mb(memory.floorBytes)} MB floor plus ${mb(RESTART_MEMORY_HEADROOM_BYTES)} MB for the restart; staying on ${currentVersion} and trying again next pass`,
         latestVersion: latest,

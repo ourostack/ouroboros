@@ -31,8 +31,8 @@ use base64::engine::general_purpose::STANDARD as BASE64;
 use chacha20poly1305::aead::{Aead, KeyInit};
 use chacha20poly1305::{XChaCha20Poly1305, XNonce};
 use ouro_arc::{
-    ArcStore, HabitReceipt, KIND_SCHEDULED_TASKS, RecentTurn, ScheduledTask, answers,
-    format_iso8601_utc,
+    ArcStore, HEARD_BY_EVERY_COPY, HabitReceipt, KIND_SCHEDULED_TASKS, RecentTurn, ScheduledTask,
+    answers, format_iso8601_utc,
 };
 use ouro_core::exec::{Clock, Progress};
 use ouro_core::telemetry::{EchoSink, Level, TelemetryEvent, TelemetrySink};
@@ -47,7 +47,7 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 mod calls;
-pub use calls::{Call, NoReceipt};
+pub use calls::{Call, For, NoReceipt};
 
 const REFS: &str = "refs/ouro/copies/";
 const MINUTE: u64 = 60_000;
@@ -101,6 +101,10 @@ struct Note {
     stopped: bool,
     #[serde(default)]
     senses: Vec<String>,
+    /// How long each sense every copy hears ([`HEARD_BY_EVERY_COPY`]) has not been connected
+    /// there, in ms. Missing from a build before notes said.
+    #[serde(default)]
+    without: HashMap<String, u64>,
     #[serde(default)]
     turns: Vec<RecentTurn>,
     #[serde(default)]
@@ -124,6 +128,9 @@ struct Note {
     /// Those with files too.
     #[serde(default)]
     takes_files: bool,
+    /// It can phone someone now, and its build does so for another machine.
+    #[serde(default)]
+    takes_phone_calls: bool,
     /// The watches it keeps that aren't over. A build that doesn't say takes no call to end one.
     #[serde(default)]
     watches: Option<Vec<String>>,
@@ -143,6 +150,8 @@ struct GivenUp {
 pub struct Here {
     /// The connected senses.
     pub senses: Vec<String>,
+    /// Whether it can phone someone.
+    pub phones: bool,
     /// The session of each chat turn under way and how far it is, by its key.
     pub sessions: HashMap<String, (String, Progress)>,
     /// How far each other turn is, by its session.
@@ -157,6 +166,7 @@ impl Here {
     pub fn of(daemon: &Daemon, host: Option<&Host>) -> Self {
         Self {
             senses: Vec::new(),
+            phones: host.is_some_and(crate::hands::tools::phones),
             sessions: host.map(Host::running_sessions).unwrap_or_default(),
             others: daemon.steering.progress(),
             asking: host.map(Host::chats_asking).unwrap_or_default(),
@@ -238,6 +248,15 @@ impl Peer {
         self.moved_ms.saturating_sub(listed) < SILENT
     }
 
+    /// Whether it wrote just now that it has long been without `sense`. A copy that connects it
+    /// again says so at once. An older note, or one from a clock that runs ahead, proves nothing.
+    fn hears_nothing(&self, sense: &str, now: u64) -> bool {
+        let without = self.note.without.get(sense);
+        without.is_some_and(|ms| *ms >= SILENT)
+            && self.note.at_ms <= now
+            && now - self.note.at_ms < 2 * BEAT
+    }
+
     /// How long the run it has under way in `chat` has stood still, if it has one.
     fn still(&self, chat: &str, now: u64) -> Option<u64> {
         let turns = self.note.turns.iter();
@@ -282,6 +301,24 @@ impl State {
                     .is_none_or(|since| now.saturating_sub(since) < SETTLE)
     }
 
+    /// Whether no other copy can be on a message of `sense`: there are others, and each says it
+    /// doesn't hear it. A copy that starts needn't settle for that message first, once it has
+    /// [`Self::told_and_read`] too.
+    fn alone_hears(&self, sense: &str, now: u64) -> bool {
+        let mut peers = self.peers.values();
+        self.unread.is_empty()
+            && self.heard_within(now, FORGOTTEN)
+            && peers
+                .all(|p| p.hears_nothing(sense, now) || now.saturating_sub(p.moved_ms) >= FORGOTTEN)
+    }
+
+    /// Whether the notes were read after this copy's own said it has `sense`, and after `heard_ms`.
+    /// Of two copies that connect it at once, the one that speaks last then reads of the other.
+    fn told_and_read(&self, sense: &str, heard_ms: u64) -> bool {
+        let told = self.told_ms.get(sense);
+        told.is_some_and(|told| self.read_ms >= heard_ms.max(*told))
+    }
+
     /// Whether there are others, and what they did lately isn't known here.
     fn misses_word(&self, now: u64) -> bool {
         self.heard_within(now, FORGOTTEN) && now.saturating_sub(self.read_ms) >= SILENT
@@ -297,6 +334,10 @@ struct State {
     noted_ms: u64,
     notes: u32,
     settle_until: u64,
+    /// Since when each sense every copy hears has not been connected here.
+    without_since: HashMap<String, u64>,
+    /// Since when this copy's note on the remote says it has each sense.
+    told_ms: HashMap<String, u64>,
     /// When the vault was last asked for the key, and whether it gave it.
     vault: Option<(u64, bool)>,
     /// The other machines whose note can't be read with the key here.
@@ -307,8 +348,9 @@ struct State {
     acts_blind: bool,
     /// Work this copy is on, with its chat and when it began.
     acting: HashMap<String, (String, u64)>,
-    /// When each piece of shared work was first and last asked about here.
-    asked: HashMap<String, (u64, u64)>,
+    /// Since when each piece of shared work waits its turn, when it was last asked about here, and
+    /// when it was first.
+    asked: HashMap<String, (u64, u64, u64)>,
 }
 
 /// Where the notes go.
@@ -765,8 +807,20 @@ impl Copies {
                 run.state = "running".into();
             }
         }
-        {
+        let without = {
             let mut state = lock(&self.state);
+            let since = &mut state.without_since;
+            since.retain(|sense, _| !here.senses.contains(sense));
+            // A daemon that stops has closed its senses, which says nothing of them.
+            for sense in HEARD_BY_EVERY_COPY.into_iter().filter(|_| !stopped) {
+                if !here.senses.iter().any(|s| s == sense) {
+                    since.entry(sense.into()).or_insert(now);
+                }
+            }
+            let without = since.iter();
+            let without = without
+                .map(|(sense, since)| (sense.clone(), now.saturating_sub(*since)))
+                .collect();
             // One that ended or was cancelled is told while another copy still has it open.
             tasks.retain(|t| {
                 let mut theirs = state.peers.values().flat_map(|p| &p.note.tasks);
@@ -777,7 +831,8 @@ impl Copies {
             for key in ended {
                 state.acting.remove(&key);
             }
-        }
+            without
+        };
         Ok(Note {
             machine: self.place.machine.clone(),
             name: self.place.name.clone(),
@@ -786,6 +841,7 @@ impl Copies {
             acted_ms,
             stopped,
             senses: here.senses,
+            without,
             asking: here.asking,
             turns,
             receipts,
@@ -795,6 +851,7 @@ impl Copies {
             teams: here.teams,
             takes_calls: self.calls.made_here(),
             takes_files: self.calls.made_here(),
+            takes_phone_calls: self.calls.made_here() && here.phones,
             watches: self.calls.made_here().then_some(watches),
         })
     }
@@ -806,6 +863,7 @@ impl Copies {
         let note = self.note(now, stopped)?;
         let key = key(&self.place.bundle).ok_or("state/copies.key can't be read")?;
         let text = seal(&note, &key).ok_or("the note can't be encrypted")?;
+        let senses = note.senses;
         let tree = self.git(&["mktree"], Some(""))?;
         let commit = self.git(&["commit-tree", &tree, "-F", "-"], Some(&text))?;
         let to = format!("+{commit}:{REFS}{}", self.place.machine);
@@ -813,6 +871,11 @@ impl Copies {
         let tidy = {
             let mut state = lock(&self.state);
             state.noted_ms = now;
+            let told = self.clock.now_ms();
+            state.told_ms.retain(|sense, _| senses.contains(sense));
+            for sense in senses {
+                state.told_ms.entry(sense).or_insert(told);
+            }
             state.notes += 1;
             state.notes % TIDY_EVERY == 1
         };
@@ -853,6 +916,13 @@ impl Copies {
         let known_here = notes.iter().any(|n| n.machine == self.place.machine);
         for note in notes {
             if note.machine == self.place.machine {
+                if state.noted_ms == 0 {
+                    // What it was without before it restarted, it still is until that connects.
+                    for (sense, ms) in &note.without {
+                        let since = note.at_ms.min(now).saturating_sub(*ms);
+                        state.without_since.entry(sense.clone()).or_insert(since);
+                    }
+                }
                 continue;
             }
             receipts.extend(note.receipts.iter().cloned());
@@ -882,7 +952,8 @@ impl Copies {
             state.read_ms = from;
             state.blind_since = None;
             state.acts_blind = false;
-        } else {
+        } else if !self.stop.load(Ordering::SeqCst) {
+            // A read cut off because this copy stops says nothing of the remote.
             state.blind_since = state.blind_since.or(Some(now));
         }
         let blind = state.misses_word(now) && !state.unsure(now) && !state.acts_blind;
@@ -1095,19 +1166,28 @@ impl Copies {
         // Work asked about long ago is asked about afresh.
         state
             .asked
-            .retain(|_, (_, last)| now.saturating_sub(*last) < 2 * MINUTE);
-        let first = {
-            let asked = state.asked.entry(key.into()).or_insert((now, now));
+            .retain(|_, (_, last, _)| now.saturating_sub(*last) < 2 * MINUTE);
+        let (first, heard) = {
+            let asked = state.asked.entry(key.into()).or_insert((now, now, now));
             asked.1 = now;
-            asked.0
+            (asked.0, asked.2)
         };
         let own = place_in_line(&self.place.machine, chat);
         let at_home = |id: &str, name: &str| home.is_some_and(|home| is_home(home, id, name));
         let home_here = at_home(&self.place.machine, &self.place.name);
         let away = home.filter(|_| !home_here);
-        if state.unsure(now) || away.is_some_and(|home| state.cant_hear(home, now).is_some()) {
+        // A person's message that only this copy seems to hear.
+        let alone = sense.filter(|s| home.is_none() && state.alone_hears(s, now));
+        let ours = alone.is_some_and(|s| state.told_and_read(s, heard));
+        if state.unsure(now) && !ours
+            || away.is_some_and(|home| state.cant_hear(home, now).is_some())
+        {
             // Its turn to act is counted from when it can tell.
-            state.asked.insert(key.into(), (now, now));
+            state.asked.insert(key.into(), (now, now, heard));
+            drop(state);
+            if alone.is_some() {
+                self.kick();
+            }
             return Say::Wait;
         }
         let (mut ahead, mut on_it) = (0, false);
@@ -1143,7 +1223,7 @@ impl Copies {
         }
         if on_it {
             // Should it stop before it is done, the wait begins there.
-            state.asked.insert(key.into(), (now, now));
+            state.asked.insert(key.into(), (now, now, heard));
             return Say::Wait;
         }
         if now.saturating_sub(first) < ahead * TURN_TO_ACT {
@@ -1276,8 +1356,14 @@ impl Copies {
         } else {
             let _ = self.have_key();
         }
-        let noted = lock(&self.state).noted_ms;
-        if first || !self.alone() || self.clock.now_ms().saturating_sub(noted) >= LONE_NOTE {
+        let connected = (self.here)().senses;
+        let (noted, hears_more) = {
+            let state = lock(&self.state);
+            let more = connected.iter().any(|s| !state.told_ms.contains_key(s));
+            (state.noted_ms, more)
+        };
+        let due = self.clock.now_ms().saturating_sub(noted) >= LONE_NOTE;
+        if first || hears_more || due || !self.alone() {
             let _ = self.publish(false);
         }
         let alone = self.alone();
@@ -1386,6 +1472,10 @@ impl OtherCopies for Copies {
         now >= state.settle_until
             && now.saturating_sub(state.read_ms) < SILENT
             && !state.heard_within(now, GONE)
+    }
+
+    fn connected(&self) {
+        self.kick();
     }
 
     fn done(&self, key: &str) -> bool {

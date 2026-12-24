@@ -378,12 +378,17 @@ fn startup_deadline_includes_secret_lookup_and_publishes_healthy_tools_first() {
     let failure = server(&mcp, "slow");
     assert_eq!(failure["status"], "failed");
     assert!(text(&failure["error"]).contains("timed out"), "{failure}");
+    assert!(text(&failure["error"]).contains("still hangs"), "{failure}");
+    assert_eq!(failure["retry_after_secs"], Value::Null, "{failure}");
     let report = format!("{} {:?}", mcp.status_snapshot(), log.events());
     assert!(!report.contains("PRIVATE_KEY") && !report.contains("private-"));
     release.send(()).unwrap();
     eventually("late startup to return", || {
         Arc::strong_count(&credentials) == 2
     });
+    let ended = server(&mcp, "slow");
+    assert!(!text(&ended["error"]).contains("hangs"), "{ended}");
+    assert!(ended["retry_after_secs"].is_u64(), "{ended}");
     assert!(started_pids(slow.path()).is_empty());
     assert_eq!(
         call(&mcp, "mcp__healthy__echo", "two").content,

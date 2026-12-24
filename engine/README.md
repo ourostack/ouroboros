@@ -112,6 +112,8 @@ On a Mac where every agent runs on `ouro-v2`, the job first updates `ouro`, thro
 
 ### Everyday `ouro-v2` commands
 
+With no `--bundle` or `--agent`, a command is about the agent whose folder you're in, or else the only agent on `ouro-v2` in `~/AgentBundles`. With several there it names them and asks for `--agent <agent>`. It never picks an agent that runs on v1.
+
 ```bash
 ouro-v2 doctor --bundle ~/AgentBundles/<agent>.ouro --json
 ouro-v2 bundle inspect --bundle ~/AgentBundles/<agent>.ouro --json
@@ -122,6 +124,7 @@ ouro-v2 status --bundle ~/AgentBundles/<agent>.ouro --json
 ouro-v2 run-turn --bundle ~/AgentBundles/<agent>.ouro --synthetic --message "status check" --json
 ouro-v2 restart --agent <agent> --json   # restart the daemon and its senses
 ouro-v2 cancel --agent <agent> --session <session> --json   # stop one running turn
+ouro-v2 flight AS342 2026-12-24 --agent <agent>   # where a flight stands, and the call that watches it
 ouro-v2 models --agent <agent> --json   # models the agent's credential can use, and which are newer than its lanes
 ouro-v2 models --agent <agent> --use <model> --json   # test a model on each lane it moves, then switch; nothing changes if the test fails
 ```
@@ -170,11 +173,11 @@ The other copies leave that work alone while the machine's note is less than 3 m
 
 A copy that can't reach the bundle's git remote, or can't read a note because it lacks the key, can't tell whether that machine is up. It leaves the machine's work alone until it has read the notes and seen the machine go quiet, so the work runs late if the machine died meanwhile. `ouro-v2 doctor` then has a `waiting` line with the work and the reason. Work that names no machine, and messages from people, don't wait for this. With `sync` off or no remote in the bundle's git, the copy counts as the only one and runs everything.
 
-A background job, a monitor and an unfinished turn stay with the machine that started them for good, because their processes are there. Another copy never restarts or stops one: `job_kill` there says which machine it runs on. If that machine is lost, its jobs and monitors are lost with it.
+A background job, a watch and an unfinished turn stay with the machine that started them for good, because their processes are there. Another copy never restarts or stops one: `job_kill` there says which machine it runs on. If that machine is lost, its jobs and watches are lost with it.
 
 A task switched off (`enabled: false`) on one copy is off on that copy only. Cancelling it ends it on all of them.
 
-**A copied database.** You can set a new machine up from a copy of another's `state/ouro.db`. The database remembers the machine it was on, so the daemon that opens the copy leaves the old tasks, jobs, monitors and unfinished turns to that machine. On iMessage and mail the copies settle who answers what is still owed. Elsewhere, a message the old machine was in the middle of answering, or had failed to answer, follows its sense: once that sense has been off there for 3 minutes, or that machine has been silent as long, the new machine answers, unless an answer may already have gone out. The old machine drops an answer it could not send once the new one has given one. For this to work:
+**A copied database.** You can set a new machine up from a copy of another's `state/ouro.db`. The database remembers the machine it was on, so the daemon that opens the copy leaves the old tasks, jobs, watches and unfinished turns to that machine. On iMessage and mail the copies settle who answers what is still owed. Elsewhere, a message the old machine was in the middle of answering, or had failed to answer, follows its sense: once that sense has been off there for 3 minutes, or that machine has been silent as long, the new machine answers, unless an answer may already have gone out. The old machine drops an answer it could not send once the new one has given one. For this to work:
 
 - Update the first machine, and let its daemon start once, before you copy the database. An older build doesn't write down which machine it is.
 - Open the copy first with a build that writes down whose jobs and turns they are, which v2-alpha.74 doesn't. Otherwise the copied jobs and turns count as the new machine's own.
@@ -188,6 +191,8 @@ A task switched off (`enabled: false`) on one copy is off on that copy only. Can
 `send_message` and the Control API's send work on every copy, wherever the sense is connected. When it isn't connected here, this copy leaves the message for a machine that has it, sealed on the bundle's git remote under `refs/ouro/calls/`, and waits for the receipt, which comes back under `refs/ouro/answers/` with `via` naming that machine. It usually takes 10 to 20 seconds, because each machine looks for messages every 10 seconds. `sense_status` shows where each sense is connected. Files go up first, sealed too, under `refs/ouro/files/`, and may take 3 minutes more. Every ref is removed once the message has its receipt.
 
 The answer says "Nothing was sent" only when that is certain. If the other machine hasn't answered after 3 and a half minutes, the message is taken back and the answer says it may have gone out. The same message from the same session within 20 hours, with the same files if it had any, asks about that one again, and brings its receipt or sends it once; anything else is a new message. A machine refuses a message left more than 3 minutes ago, so one that wakes up hours later sends nothing old. This needs the machines' clocks to agree to within a minute or so.
+
+`voice_call` goes the same way: the machine with the voice sense phones, and the call's session is there. It writes each call down before it dials, so a repeat of one brings its result and never rings twice, even after a restart. The answer says "Nobody was called" only when that is certain. A pause stops messages, not phone calls, on every machine.
 
 `cancel_scheduled_task` goes the same way for a watch another machine runs: that machine stops the job, and the answer says so. When it can't be reached, the watch isn't cancelled and the answer says which machine it may still be running on. `list_scheduled_tasks` shows such a watch as `watching`, or `ended` once that machine's notes no longer list it, or `unknown` while its notes can't be read.
 
@@ -216,7 +221,7 @@ The copies tell each other what they did in small encrypted notes on the bundle'
 
 **Don't start a second copy whose iMessage or mail sense is on** until someone has checked, on two real Macs, that both give one message the same id. The copies tell a message by its id, so if the ids differ, both answer it.
 
-**If the key leaks**, treat every note pushed so far as read by others: they hold chat names, scheduled-task prompts, when each turn ran and the text and files of messages sent through another machine. Whoever has the key and can push to the remote can also have the agent send a message. Then run this on one machine:
+**If the key leaks**, treat every note pushed so far as read by others: they hold chat names, scheduled-task prompts, when each turn ran and the text and files of messages sent through another machine. Whoever has the key and can push to the remote can also have the agent send a message or phone someone. Then run this on one machine:
 
 ```bash
 ouro vault copies-key --agent <agent> --new

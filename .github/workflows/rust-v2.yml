@@ -256,8 +256,6 @@ jobs:
       # deletes its line here.
       # RUSTSEC-2026-0459: libsqlite3-sys 0.35 bundles SQLite before 3.54.0. Fixed in 0.39, which
       #   comes with rusqlite 0.41 (the workspace `rusqlite` in engine/Cargo.toml).
-      # RUSTSEC-2023-0071: rsa 0.9 has no fixed release; the fix is rsa 0.10. sense-mail decrypts
-      #   with it; sense-teams only verifies signatures.
       # RUSTSEC-2026-0620: curve25519-dalek 4.1 builds its AVX-512 backend only on nightly, and
       #   engine/rust-toolchain.toml pins stable. Fixed in 5.1, which needs new ed25519-dalek and
       #   x25519-dalek majors (sense-a2a).
@@ -265,7 +263,6 @@ jobs:
         run: >-
           cargo-audit audit --file engine/Cargo.lock
           --ignore RUSTSEC-2026-0459
-          --ignore RUSTSEC-2023-0071
           --ignore RUSTSEC-2026-0620
 
   # Always-reporting summary gate for required branch/merge-queue status checks.

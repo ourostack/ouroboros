@@ -177,7 +177,6 @@ describe("ouro msg for an ouro-v2 agent", () => {
     const { result } = await msg(bundlesRoot, { exitCode: null, stdout: "", stderr: "", outputDir: "/tmp/my answers" }, "--to", "slugger", "hi")
     expect(result).toBe([
       "Sent. slugger is still working on it, so don't send it again. This prints how it ended: cat '/tmp/my answers'/*",
-      "If that says it timed out, slugger is still going. Its reply will be here: ouro sessions --agent slugger --show cli",
       "If it says awaiting_approval, a person has to decide first: ouro approvals --agent slugger",
     ].join("\n"))
   })
@@ -512,10 +511,7 @@ describe("startV2Chat", () => {
     expect(fs.readFileSync(seen, "utf-8")).toBe(`chat\n--bundle\n${bundleRoot}\n`)
 
     installOuroV2(homeDir, "#!/bin/sh\nkill -TERM $$\n")
-    const chat = startV2Chat("slugger", bundleRoot, { searchPath, homeDir })
-    // Ctrl-C while the chat is open is left to ouro-v2.
-    process.listeners("SIGINT").at(-1)!("SIGINT")
-    expect(await chat).toBe(143)
+    expect(await startV2Chat("slugger", bundleRoot, { searchPath, homeDir })).toBe(143)
     expect(process.listenerCount("SIGINT")).toBe(listeners)
   })
 

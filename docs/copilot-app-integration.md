@@ -99,10 +99,10 @@ The status is 200 when `ok` is true and 503 when it is false. A non-loopback `Ho
 Point the client at this command:
 
 ```bash
-ouro-v2 acp-serve --bundle ~/AgentBundles/<agent>.ouro --trust family
+ouro acp-serve --agent <agent>
 ```
 
-`--trust` sets the trust level the client's prompts run at (default `friend`), and `--lane` picks the provider lane (default `outward`).
+The client's prompts run at trust level `friend` on the `outward` provider lane. To choose others, point the client at `ouro-v2 acp-serve --bundle ~/AgentBundles/<agent>.ouro` with `--trust` and `--lane`.
 
 - **Each session works in the folder its client opened.** `session/new` resolves `cwd` to the real folder it names, and the session's file and shell tools work there, never in the agent's bundle. It refuses a `cwd` that is missing or not a folder, the root of the filesystem, or inside the bundle's `state/` folder, and its reply's `_meta.ouro` names the folder and the MCP servers the session took.
 - **The client's MCP servers join the session.** Each server the client declares in `mcpServers` starts in the session's folder, and its tools join as `mcp__<name>__<tool>`; its destructive tools ask the client first. A server whose name one of the agent's own MCP servers already uses, or whose `env` or `headers` name the agent's vault, is refused. Sessions share only the bundle: each has its own tools, MCP servers and conversation, and their turns can run at once.

@@ -4,6 +4,7 @@ import * as fs from "fs"
 import * as os from "os"
 import * as path from "path"
 import { emitNervesEvent } from "../../nerves/runtime"
+import { readHostSelfUpdateConfig } from "./host-self-update"
 import { compareCliVersions } from "./ouro-version-manager"
 
 /**
@@ -37,8 +38,8 @@ export interface ReleaseSourceDeps {
   github?: GithubReleaseSource
   /** Ask and install from GitHub only (the package end-to-end test). */
   githubOnly?: boolean
-  /** Delete npm's and node-gyp's downloads after an install: they came to 137 MB on a KVM with 973 MB of storage. */
-  discardDownloads?: boolean
+  /** Runs before npm is started, when the release can't share an installed version's dependencies; throws to stop there. */
+  beforeNpm?: () => void
   /** Per-source lookup time limit; defaults to 15 s. `ouro up` passes a short one. */
   lookupTimeoutMs?: number
   /**
@@ -53,8 +54,8 @@ export interface ReleaseSourceDeps {
    * gets HTTP 403 and loses the GitHub source. Sent only to api.github.com.
    */
   githubToken?: () => string | null
-  /** Downloads a GitHub release asset, so its bytes can be checked against the release's digest before npm sees them. */
-  fetchBytes?: (url: string, timeoutMs: number) => Promise<Buffer>
+  /** Streams a release tarball to a file, so it can be checked against its published digest before anything reads it. */
+  download?: (url: string, file: string, timeoutMs: number) => Promise<void>
 }
 
 export interface CustomNpmRegistryConfigOptions {
@@ -332,29 +333,103 @@ export async function lookupLatestRelease(deps: ReleaseSourceDeps): Promise<Rele
   return { latestVersion, answers }
 }
 
-/** Download a release tarball and check it against the digest GitHub published; returns the local file. */
-async function downloadVerified(url: string, sha256: string, deps: Pick<ReleaseSourceDeps, "fetchBytes">): Promise<string> {
-  if (!deps.fetchBytes) throw new Error("cannot download the release to check its digest")
-  const bytes = await deps.fetchBytes(url, INSTALL_TIMEOUT_MS)
-  const actual = createHash("sha256").update(bytes).digest("hex")
-  if (actual !== sha256) throw new Error(`downloaded tarball sha256 ${actual} does not match the release digest ${sha256}`)
-  const file = path.join(fs.mkdtempSync(path.join(os.tmpdir(), "ouro-release-")), path.basename(new URL(url).pathname))
-  fs.writeFileSync(file, bytes)
+/** Download a release tarball into `folder` and check it against its published digest (hex); returns the local file. */
+async function downloadVerified(url: string, algorithm: "sha256" | "sha512", digest: string, folder: string, deps: Pick<ReleaseSourceDeps, "download">): Promise<string> {
+  if (!deps.download) throw new Error("cannot download the release to check its digest")
+  const file = path.join(folder, path.basename(new URL(url).pathname))
+  await deps.download(url, file, INSTALL_TIMEOUT_MS)
+  const hash = createHash(algorithm)
+  for await (const chunk of fs.createReadStream(file)) hash.update(chunk as Buffer)
+  const actual = hash.digest("hex")
+  if (actual !== digest) throw new Error(`downloaded tarball ${algorithm} ${actual} does not match the release digest ${digest}`)
   emitNervesEvent({
     component: "daemon",
     event: "daemon.self_update_tarball_verified",
-    message: "downloaded a GitHub release tarball and matched its published sha256",
-    meta: { url, sha256 },
+    message: "downloaded a release tarball and matched its published digest",
+    meta: { url, algorithm, digest },
   })
   return file
 }
 
+type InstallDeps = Pick<ReleaseSourceDeps, "execFile" | "githubOnly" | "download" | "beforeNpm"> & Partial<Pick<ReleaseSourceDeps, "fetchJson">>
+
+const PACKAGE_IN_PREFIX = path.join("node_modules", ...CLI_PACKAGE.split("/"))
+
+/** What a package's shrinkwrap makes npm install, leaving out the release number and development packages; null without one. */
+function lockedDependencies(packageRoot: string): { key: string; required: string[]; optional: string[] } | null {
+  const text = readOptionalUtf8File(path.join(packageRoot, "npm-shrinkwrap.json"))
+  if (text === null) return null
+  const { "": root, ...packages } = (JSON.parse(text) as { packages: Record<string, Record<string, unknown>> }).packages
+  const installs = Object.entries(packages).filter(([, entry]) => !entry.dev)
+  return {
+    key: JSON.stringify([{ ...root, version: undefined, devDependencies: undefined }, installs]),
+    required: installs.filter(([, entry]) => !entry.optional && !entry.devOptional).map(([folder]) => folder),
+    optional: Object.keys(root!.optionalDependencies ?? {}).map((name) => `node_modules/${name}`),
+  }
+}
+
+/** Hard-link every file of `from` that `to` doesn't have. Symlinks are made again: macOS would link what they point at. */
+function linkMissing(from: string, to: string): void {
+  fs.mkdirSync(to, { recursive: true })
+  for (const entry of fs.readdirSync(from, { withFileTypes: true })) {
+    const [source, target] = [path.join(from, entry.name), path.join(to, entry.name)]
+    if (entry.isDirectory()) linkMissing(source, target)
+    else if (fs.existsSync(target)) continue
+    else if (entry.isSymbolicLink()) fs.symlinkSync(fs.readlinkSync(source), target)
+    else fs.linkSync(source, target)
+  }
+}
+
 /**
- * Install `version` into `~/.ouro-cli/versions/<version>`, trying each source
- * that can serve it. Returns the source that worked.
+ * Build `version` in `folder` without npm: unpack its tarball and hard-link the dependencies of an installed version
+ * whose shrinkwrap locks the same ones, as neighbouring releases do. Deleting either version leaves the other's files.
+ * Throws when it can't, and npm then installs the release.
+ */
+async function buildFromInstalled(version: string, lookup: ReleaseLookup, cliHome: string, folder: string, deps: InstallDeps): Promise<ReleaseSourceName> {
+  const github = lookup.answers.find((answer) => answer.source === "github" && answer.version === version && answer.sha256)
+  let tarball: string
+  let source: ReleaseSourceName = "github"
+  if (github) {
+    tarball = await downloadVerified(github.tarballUrl as string, "sha256", github.sha256 as string, folder, deps)
+  } else {
+    if (deps.githubOnly || !deps.fetchJson) throw new Error("no source gives this release's digest")
+    source = "npmjs"
+    const { dist } = await deps.fetchJson(`${NPMJS_REGISTRY}${CLI_PACKAGE.replace("/", "%2f")}/${version}`, LOOKUP_TIMEOUT_MS) as { dist: { tarball: string; integrity: string } }
+    tarball = await downloadVerified(dist.tarball, "sha512", Buffer.from(dist.integrity.replace(/^sha512-/, ""), "base64").toString("hex"), folder, deps)
+  }
+  await deps.execFile("tar", ["-xzof", tarball, "-C", folder], { timeoutMs: INSTALL_TIMEOUT_MS })
+  fs.rmSync(tarball)
+  const packageRoot = path.join(folder, PACKAGE_IN_PREFIX)
+  fs.mkdirSync(path.dirname(packageRoot), { recursive: true })
+  fs.renameSync(path.join(folder, "package"), packageRoot)
+
+  const wanted = lockedDependencies(packageRoot)
+  const lean = readHostSelfUpdateConfig(cliHome)?.lean === true
+  const versions = path.join(cliHome, "versions")
+  // Not from `version` itself: an install over it is there to repair it.
+  const donor = fs.readdirSync(versions).filter((name) => name !== version).map((name) => path.join(versions, name)).find((prefix) => {
+    const installed = path.join(prefix, PACKAGE_IN_PREFIX)
+    return wanted !== null && lockedDependencies(installed)?.key === wanted.key
+      // It has to hold them all: npm puts them elsewhere when it installs from a downloaded tarball, and a lean install
+      // left the optional ones out, which only a lean machine can do without.
+      && [...wanted.required, ...(lean ? [] : wanted.optional)].every((folder) => fs.existsSync(path.join(installed, folder)))
+  })
+  if (!donor) throw new Error("no installed version has the same dependencies")
+  linkMissing(path.join(donor, PACKAGE_IN_PREFIX, "node_modules"), path.join(packageRoot, "node_modules"))
+  linkMissing(path.join(donor, "node_modules", ".bin"), path.join(folder, "node_modules", ".bin"))
+  // npm makes a package's commands executable when it installs them; the tarball doesn't.
+  const { bin } = JSON.parse(fs.readFileSync(path.join(packageRoot, "package.json"), "utf8")) as { bin: Record<string, string> }
+  for (const command of Object.values(bin)) fs.chmodSync(path.join(packageRoot, command), 0o755)
+  return source
+}
+
+/**
+ * Install `version` into `~/.ouro-cli/versions/<version>`: from an installed
+ * version's dependencies when they are the same, else with npm, trying each
+ * source that can serve it. Returns the source that worked.
  *
- * npm writes into a new, empty folder under `staging/`, and the folder becomes
- * `versions/<version>` only once npm succeeds. So npm never installs over a
+ * Each attempt writes into a new, empty folder under `staging/`, and the folder becomes
+ * `versions/<version>` only once it is complete. So npm never installs over a
  * half-written tree that an earlier failed or killed attempt left behind, and
  * two installers never write into the same folder (2026-12-20: three
  * sources in a row failed on npm EEXIST in one shared folder, and the update
@@ -364,7 +439,7 @@ export async function installRelease(
   version: string,
   lookup: ReleaseLookup,
   cliHome: string,
-  deps: Pick<ReleaseSourceDeps, "execFile" | "githubOnly" | "fetchBytes" | "discardDownloads">,
+  deps: InstallDeps,
 ): Promise<ReleaseSourceName> {
   const prefix = path.join(cliHome, "versions", version)
   const staging = path.join(cliHome, "staging")
@@ -375,6 +450,32 @@ export async function installRelease(
     const ageMs = Date.now() - (fs.statSync(folder, { throwIfNoEntry: false })?.mtimeMs ?? Date.now())
     if (ageMs > 2 * INSTALL_TIMEOUT_MS) fs.rmSync(folder, { recursive: true, force: true })
   }
+  const finish = (folder: string, source: ReleaseSourceName, sharedDependencies: boolean): ReleaseSourceName => {
+    fs.rmSync(prefix, { recursive: true, force: true })
+    fs.renameSync(folder, prefix)
+    emitNervesEvent({
+      component: "daemon",
+      event: "daemon.self_update_installed",
+      message: "installed CLI release for self-update",
+      meta: { version, source, sharedDependencies },
+    })
+    return source
+  }
+  const shared = fs.mkdtempSync(path.join(staging, `${version}-`))
+  try {
+    return finish(shared, await buildFromInstalled(version, lookup, cliHome, shared, deps), true)
+  } catch (error) {
+    emitNervesEvent({
+      component: "daemon",
+      event: "daemon.self_update_needs_npm",
+      message: "npm installs this release, since its dependencies could not be taken from an installed version",
+      meta: { version, reason: message(error) },
+    })
+  } finally {
+    fs.rmSync(shared, { recursive: true, force: true })
+  }
+  deps.beforeNpm?.()
+
   const github = lookup.answers.find((answer) => answer.source === "github" && answer.version === version && answer.tarballUrl)
   const attempts: Array<[ReleaseSourceName, string[]]> = [
     ["npm-registry", [`${CLI_PACKAGE}@${version}`]],
@@ -384,32 +485,26 @@ export async function installRelease(
   const failures: string[] = []
   for (const [source, spec] of attempts.filter(([source]) => !deps.githubOnly || source === "github")) {
     const folder = fs.mkdtempSync(path.join(staging, `${version}-`))
-    const downloads = deps.discardDownloads ? fs.mkdtempSync(path.join(staging, "downloads-")) : null
-    let verified: string | null = null
+    // A small machine keeps none of npm's downloads: they came to 137 MB on a KVM with 973 MB of storage.
+    const downloads = fs.mkdtempSync(path.join(staging, "downloads-"))
+    const discard = readHostSelfUpdateConfig(cliHome)?.lean === true
     try {
       if (source === "github" && github?.sha256) {
-        verified = await downloadVerified(github.tarballUrl as string, github.sha256, deps)
-        spec[0] = verified
+        spec[0] = await downloadVerified(github.tarballUrl as string, "sha256", github.sha256, downloads, deps)
       }
-      await deps.execFile("npm", ["install", "--prefix", folder, ...spec], {
+      // No install scripts: better-sqlite3 ships its native modules, yet npm runs node-gyp for it, which compiles
+      // nothing and cost 110 MB of memory and 110 MB of writes on arm64 Linux (measured 2026-12-23). The self-update
+      // package test opens a database on the result.
+      await deps.execFile("npm", ["install", "--prefix", folder, "--ignore-scripts", "--no-audit", "--no-fund", ...spec], {
         timeoutMs: INSTALL_TIMEOUT_MS,
-        ...(downloads ? { env: { npm_config_cache: path.join(downloads, "npm"), npm_config_devdir: path.join(downloads, "node-gyp") } } : {}),
+        ...(discard ? { env: { npm_config_cache: path.join(downloads, "npm") } } : {}),
       })
-      fs.rmSync(prefix, { recursive: true, force: true })
-      fs.renameSync(folder, prefix)
-      emitNervesEvent({
-        component: "daemon",
-        event: "daemon.self_update_installed",
-        message: "installed CLI release for self-update",
-        meta: { version, source },
-      })
-      return source
+      return finish(folder, source, false)
     } catch (error) {
       failures.push(`${source}: ${failureTail(message(error))}`)
     } finally {
       fs.rmSync(folder, { recursive: true, force: true })
-      if (downloads) fs.rmSync(downloads, { recursive: true, force: true })
-      if (verified) fs.rmSync(path.dirname(verified), { recursive: true, force: true })
+      fs.rmSync(downloads, { recursive: true, force: true })
     }
   }
   throw Object.assign(new Error(`could not install ${version} from any source (${failures.join("; ")})`), { failures })

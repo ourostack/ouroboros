@@ -2290,7 +2290,7 @@ describe("context-loss Sentinel core", () => {
 
     expect(blocked.verdict).toBe("blocked")
     expect(blocked.latestReadyLocator).toBe("arc/flight-recorder/context-loss-sentinel/latest-ready.json")
-    expect(formatContextLossSentinelText(blocked)).toContain("repair: ouro provider check --agent slugger --lane outward")
+    expect(formatContextLossSentinelText(blocked)).toContain("repair: ouro check --agent slugger --lane outward")
     expect(signal(blocked.signals, "provider:outward")).toMatchObject({
       kind: "provider_lane",
       status: "fail",
@@ -2299,7 +2299,7 @@ describe("context-loss Sentinel core", () => {
       repair: {
         actor: "agent-runnable",
         kind: "provider-live-check",
-        command: "ouro provider check --agent slugger --lane outward",
+        command: "ouro check --agent slugger --lane outward",
       },
     })
 
@@ -2372,7 +2372,7 @@ describe("context-loss Sentinel core", () => {
         verdict: "blocked",
         signalId: "provider:outward",
         signal: { status: "fail", severity: "critical", verdictImpact: "blocked" },
-        repair: { actor: "agent-runnable", kind: "provider-live-check", command: "ouro provider check --agent slugger --lane outward" },
+        repair: { actor: "agent-runnable", kind: "provider-live-check", command: "ouro check --agent slugger --lane outward" },
         summary: "outward live check failed",
       },
       {
@@ -2394,7 +2394,7 @@ describe("context-loss Sentinel core", () => {
         verdict: "watch",
         signalId: "provider:outward",
         signal: { status: "warn", severity: "warn", verdictImpact: "watch" },
-        repair: { actor: "agent-runnable", kind: "provider-live-check", command: "ouro provider check --agent slugger --lane outward" },
+        repair: { actor: "agent-runnable", kind: "provider-live-check", command: "ouro check --agent slugger --lane outward" },
         summary: "outward readiness unknown",
       },
       {
@@ -2405,7 +2405,7 @@ describe("context-loss Sentinel core", () => {
         verdict: "watch",
         signalId: "provider:outward",
         signal: { status: "warn", severity: "warn", verdictImpact: "watch" },
-        repair: { actor: "agent-runnable", kind: "provider-live-check", command: "ouro provider check --agent slugger --lane outward" },
+        repair: { actor: "agent-runnable", kind: "provider-live-check", command: "ouro check --agent slugger --lane outward" },
         summary: "outward readiness stale",
       },
       {
@@ -2416,7 +2416,7 @@ describe("context-loss Sentinel core", () => {
         verdict: "watch",
         signalId: "provider:outward",
         signal: { status: "warn", severity: "warn", verdictImpact: "watch" },
-        repair: { actor: "agent-runnable", kind: "provider-live-check", command: "ouro provider check --agent slugger --lane outward" },
+        repair: { actor: "agent-runnable", kind: "provider-live-check", command: "ouro check --agent slugger --lane outward" },
         summary: "outward readiness unknown",
       },
     ]
@@ -2590,7 +2590,7 @@ describe("context-loss Sentinel core", () => {
         expectedRepair: (lane) => ({
           actor: "agent-runnable",
           kind: "provider-live-check",
-          command: `ouro provider check --agent slugger --lane ${lane}`,
+          command: `ouro check --agent slugger --lane ${lane}`,
         }),
         expectedSummary: (lane) => `${lane} readiness unknown`,
       },
@@ -2608,7 +2608,7 @@ describe("context-loss Sentinel core", () => {
         expectedRepair: (lane) => ({
           actor: "agent-runnable",
           kind: "provider-live-check",
-          command: `ouro provider check --agent slugger --lane ${lane}`,
+          command: `ouro check --agent slugger --lane ${lane}`,
         }),
         expectedSummary: (lane) => `${lane} live check failed`,
       },
@@ -2625,7 +2625,7 @@ describe("context-loss Sentinel core", () => {
         expectedRepair: (lane) => ({
           actor: "agent-runnable",
           kind: "provider-live-check",
-          command: `ouro provider check --agent slugger --lane ${lane}`,
+          command: `ouro check --agent slugger --lane ${lane}`,
         }),
         expectedSummary: (lane) => `${lane} readiness stale`,
       },
@@ -2638,7 +2638,7 @@ describe("context-loss Sentinel core", () => {
         expectedRepair: (lane) => ({
           actor: "agent-runnable",
           kind: "provider-live-check",
-          command: `ouro provider check --agent slugger --lane ${lane}`,
+          command: `ouro check --agent slugger --lane ${lane}`,
         }),
         expectedSummary: (lane) => `${lane} readiness unknown`,
       },

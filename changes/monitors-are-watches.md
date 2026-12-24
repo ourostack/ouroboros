@@ -1,0 +1,1 @@
+What an agent sets to be woken by a job or an event is now called a watch everywhere it reads about one: the reply that starts it has a `watch_id`, `list_scheduled_tasks` shows what it waits for under `watch`, and a wake says "Watch:". Watches already running, whose ids start with `monitor-`, carry on and are cancelled the same way.

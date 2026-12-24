@@ -143,6 +143,7 @@ describe("ouro setup command", () => {
 
     it.each([
       ["leaves the agent's server alone when it has another name", { slugger: { args: ["mcp-serve", "--agent", "slugger", "--friend", "f-1"] } }, false],
+      ["leaves a server that opens the agent's ouro-v2 bundle alone", { slugger: { args: ["mcp-serve", "--bundle", "/x/AgentBundles/slugger.ouro"] } }, false],
       ["adds a server when only other agents and tools have one", { aria: { args: ["mcp-serve", "--agent", "aria"] }, web: { url: "https://example.com" } }, true],
       ["replaces a server that already has the name it would use", { "ouro-slugger": { args: ["mcp-serve", "--agent", "slugger"] } }, true],
       ["adds a server when there are none", undefined, true],
@@ -277,6 +278,26 @@ describe("ouro setup command", () => {
       expect(mockExecSync).toHaveBeenCalled()
       const calls = mockExecSync.mock.calls.map((c: any[]) => c[0])
       expect(calls.some((c: string) => c.includes("test-agent"))).toBe(true)
+    })
+
+    it("claude-code setup adds no hooks for an agent on ouro-v2, and says so", async () => {
+      mockReadFileSync.mockImplementation((file: string) => {
+        if (file === "/mock/bundles/slugger.ouro/bundle-meta.json") return JSON.stringify({ engine: "rust-v2" })
+        throw new Error(`no ${file}`)
+      })
+      const { runOuroCli, createDefaultOuroCliDeps } = await import("../../../heart/daemon/daemon-cli")
+      const deps = createDefaultOuroCliDeps()
+      deps.writeStdout = vi.fn()
+
+      const result = await runOuroCli(["setup", "--tool", "claude-code", "--agent", "slugger"], deps)
+      mockReadFileSync.mockReset()
+
+      expect(mockExecSync.mock.calls.map((c: any[]) => c[0])).toContainEqual(expect.stringMatching(/claude mcp add ouro-slugger .*mcp-serve --agent slugger/))
+      expect(result).toContain("no hooks added: slugger runs on ouro-v2")
+      expect(result).not.toContain("hooks configured")
+      expect(mockMkdirSync).toHaveBeenCalledWith(expect.stringMatching(/\.claude$/), { recursive: true })
+      expect(mockWriteFileSync.mock.calls.map((c: any[]) => c[0]).filter((file: string) => /settings\.json|CLAUDE\.md/.test(file)))
+        .toEqual([expect.stringContaining("CLAUDE.md")])
     })
 
     it("claude-code setup writes hooks config", async () => {

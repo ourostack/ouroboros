@@ -3,6 +3,9 @@ import { execFile as execFileCb, execFileSync, spawn } from "child_process"
 import * as fs from "fs"
 import * as os from "os"
 import * as path from "path"
+import { Readable } from "stream"
+import { pipeline } from "stream/promises"
+import type { ReadableStream } from "stream/web"
 import { emitNervesEvent } from "../../nerves/runtime"
 import { parseStatusPayload } from "../daemon/cli-render"
 import { DEFAULT_DAEMON_SOCKET_PATH, checkDaemonSocketAlive, sendDaemonCommand } from "../daemon/socket-client"
@@ -56,10 +59,10 @@ async function fetchJson(url: string, timeoutMs: number, headers: Record<string,
   }
 }
 
-async function fetchBytes(url: string, timeoutMs: number): Promise<Buffer> {
+async function download(url: string, file: string, timeoutMs: number): Promise<void> {
   const response = await fetch(url, { signal: AbortSignal.timeout(timeoutMs), headers: { "user-agent": "ouro-self-update" } })
   if (!response.ok) throw new Error(`HTTP ${response.status} from ${new URL(url).host}`)
-  return Buffer.from(await response.arrayBuffer())
+  await pipeline(Readable.fromWeb(response.body as ReadableStream), fs.createWriteStream(file))
 }
 
 /**
@@ -107,7 +110,7 @@ async function daemonHandoffSnapshot(socketPath: string): Promise<HandoffSnapsho
 
 const EMPTY_HANDOFF_SNAPSHOT: HandoffSnapshot = { blockers: [], workers: [], healthCheckCount: 0 }
 
-export const releaseSourceDeps: ReleaseSourceDeps = { fetchJson, execFile: execFileText, fetchBytes, githubToken: () => readGhToken(), ...selfUpdateE2eOverrides(process.env) }
+export const releaseSourceDeps: ReleaseSourceDeps = { fetchJson, execFile: execFileText, download, githubToken: () => readGhToken(), ...selfUpdateE2eOverrides(process.env) }
 
 export { isSelfUpdateLockHeld }
 
@@ -141,7 +144,7 @@ export function createDefaultSelfUpdateDeps(options: { homeDir?: string; socketP
     writeState: (state) => writeUpdateState(state, { homeDir }),
     lookupLatest: () => lookupLatestRelease(releaseSourceDeps),
     isInstalled: (version) => fs.existsSync(versionEntry(cliHome, version)) && validateInstalledVersionForActivation(version, { homeDir }).ok,
-    install: (version, lookup) => installRelease(version, lookup, cliHome, { ...releaseSourceDeps, discardDownloads: readHostSelfUpdateConfig(cliHome)?.lean === true }),
+    install: (version, lookup, beforeNpm) => installRelease(version, lookup, cliHome, { ...releaseSourceDeps, beforeNpm }),
     validate: (version) => validateInstalledVersionForActivation(version, { homeDir }),
     smokeTest: async (version) => {
       try {
@@ -155,6 +158,7 @@ export function createDefaultSelfUpdateDeps(options: { homeDir?: string; socketP
       activateVersion(version, { homeDir })
       pruneOldVersions(readHostSelfUpdateConfig(cliHome)?.keepVersions, { homeDir })
     },
+    pruneWaiting: (waiting) => { pruneOldVersions(readHostSelfUpdateConfig(cliHome)?.keepVersions, { homeDir, waiting }) },
     isDaemonRunning: () => checkDaemonSocketAlive(socketPath),
     runningDaemonVersion: async () => (await checkDaemonSocketAlive(socketPath)) ? runningDaemonVersion(socketPath) : null,
     restartDaemon: async (expectedVersion) => {
@@ -217,11 +221,15 @@ export function createDefaultSelfUpdateDeps(options: { homeDir?: string; socketP
       })
     },
     acquireLock: () => acquireSelfUpdateLock(cliHome),
-    diskSpace: () => {
+    diskSpace: (withNpm) => {
       try {
         const stats = fs.statfsSync(cliHome)
         const current = getCurrentVersion({ homeDir })
-        const currentBytes = current ? directoryBytes(path.join(cliHome, "versions", current)) : 0
+        const versionDir = current ? path.join(cliHome, "versions", current) : null
+        // Without npm, a release is only its own files: the dependencies are hard links to an installed version's.
+        const currentBytes = !versionDir ? 0
+          : withNpm ? directoryBytes(versionDir)
+            : directoryBytes(path.join(versionDir, "node_modules", "@ouro.bot", "cli"), "node_modules")
         const reserveBytes = (readHostSelfUpdateConfig(cliHome)?.reserveMb ?? 0) * 1024 * 1024
         // Another version is about the size of this one; without one to measure, assume a full install.
         return { freeBytes: stats.bavail * stats.bsize, neededBytes: (currentBytes || 256 * 1024 * 1024) + INSTALL_HEADROOM_BYTES + reserveBytes }
@@ -264,8 +272,8 @@ function whichCommand(command: string): string | null {
 /** Room left after an install, for logs, sessions and the next update's download. */
 const INSTALL_HEADROOM_BYTES = 64 * 1024 * 1024
 
-/** Disk used by a directory tree (allocated blocks, symlinks not followed). */
-function directoryBytes(dir: string): number {
+/** Disk used by a directory tree (allocated blocks, symlinks not followed), leaving out directories named `except`. */
+function directoryBytes(dir: string, except?: string): number {
   let total = 0
   const pending = [dir]
   while (pending.length > 0) {
@@ -279,7 +287,7 @@ function directoryBytes(dir: string): number {
     for (const entry of entries) {
       const entryPath = path.join(current, entry.name)
       if (entry.isDirectory()) {
-        pending.push(entryPath)
+        if (entry.name !== except) pending.push(entryPath)
         continue
       }
       try {

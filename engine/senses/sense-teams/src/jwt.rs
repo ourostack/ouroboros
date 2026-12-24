@@ -3,10 +3,10 @@
 use crate::connector::json_of;
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-use rsa::{BigUint, Pkcs1v15Sign, RsaPublicKey};
+use rsa::sha2::Sha256;
+use rsa::{BoxedUint, PublicKey};
 use serde::Deserialize;
 use serde_json::Value;
-use sha2::{Digest, Sha256};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -54,13 +54,18 @@ pub struct Jwk {
 }
 
 impl Jwk {
-    fn public_key(&self) -> Option<RsaPublicKey> {
+    fn public_key(&self) -> Option<PublicKey> {
         if self.kty != "RSA" {
             return None;
         }
-        let n = URL_SAFE_NO_PAD.decode(self.n.trim_end_matches('=')).ok()?;
-        let e = URL_SAFE_NO_PAD.decode(self.e.trim_end_matches('=')).ok()?;
-        RsaPublicKey::new(BigUint::from_bytes_be(&n), BigUint::from_bytes_be(&e)).ok()
+        // Without leading zero bytes: the number takes as much room as the bytes it is read from, and rsa's size limit
+        // counts only the bits that matter.
+        let number = |part: &str| {
+            let bytes = URL_SAFE_NO_PAD.decode(part.trim_end_matches('=')).ok()?;
+            let start = bytes.iter().position(|b| *b != 0)?;
+            Some(BoxedUint::from_be_slice_vartime(&bytes[start..]))
+        };
+        PublicKey::new(number(&self.n)?, number(&self.e)?).ok()
     }
 }
 
@@ -257,8 +262,7 @@ impl JwtValidator {
         let jwk = self.keys.key(kid)?.ok_or(AuthError::UnknownKey)?;
         let key = jwk.public_key().ok_or(AuthError::UnknownKey)?;
         let signed = format!("{h}.{p}");
-        let digest = Sha256::digest(signed.as_bytes());
-        key.verify(Pkcs1v15Sign::new::<Sha256>(), &digest, &decode(s)?)
+        key.pkcs1v15_verify::<Sha256>(signed.as_bytes(), &decode(s)?)
             .map_err(|_| AuthError::Signature)?;
 
         let claims: Value =

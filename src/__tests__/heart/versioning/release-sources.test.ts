@@ -1,3 +1,4 @@
+import { execFileSync } from "child_process"
 import { createHash } from "crypto"
 import * as fs from "fs"
 import * as os from "os"
@@ -20,6 +21,9 @@ import {
   selfUpdateE2eOverrides,
   type ReleaseSourceDeps,
 } from "../../../heart/versioning/release-sources"
+import { writeHostSelfUpdateConfig } from "../../../heart/versioning/host-self-update"
+
+const LEAN = { schemaVersion: 1 as const, enabled: true, lean: true, minMemAvailableMb: 0, reserveMb: 0 }
 
 const BOT = { login: "github-actions[bot]" }
 
@@ -308,6 +312,9 @@ describe("lookupLatestRelease", () => {
   })
 })
 
+/** npm runs no install script: better-sqlite3 brings its native modules. */
+const NPM_FLAGS = ["--ignore-scripts", "--no-audit", "--no-fund"]
+
 describe("installRelease", () => {
   const lookup = {
     latestVersion: "0.1.0-alpha.896",
@@ -321,7 +328,7 @@ describe("installRelease", () => {
     const failure = failures.shift()
     fs.mkdirSync(path.join(prefix, "node_modules"), { recursive: true })
     if (failure) throw failure
-    fs.writeFileSync(path.join(prefix, "node_modules", "installed-from"), args[3]!)
+    fs.writeFileSync(path.join(prefix, "node_modules", "installed-from"), args[3 + NPM_FLAGS.length]!)
     return ""
   })
   const installedFrom = (cliHome: string) => fs.readFileSync(path.join(cliHome, "versions", "0.1.0-alpha.896", "node_modules", "installed-from"), "utf8")
@@ -330,25 +337,25 @@ describe("installRelease", () => {
     const cliHome = home()
     const execFile = npm()
     await expect(installRelease("0.1.0-alpha.896", lookup, cliHome, { execFile })).resolves.toBe("npm-registry")
-    expect(execFile).toHaveBeenCalledWith("npm", ["install", "--prefix", expect.stringContaining(path.join(cliHome, "staging", "0.1.0-alpha.896-")), "@ouro.bot/cli@0.1.0-alpha.896"], { timeoutMs: 600_000 })
+    expect(execFile).toHaveBeenCalledWith("npm", ["install", "--prefix", expect.stringContaining(path.join(cliHome, "staging", "0.1.0-alpha.896-")), ...NPM_FLAGS, "@ouro.bot/cli@0.1.0-alpha.896"], { timeoutMs: 600_000 })
     expect(installedFrom(cliHome)).toBe("@ouro.bot/cli@0.1.0-alpha.896")
     expect(fs.readdirSync(path.join(cliHome, "staging"))).toEqual([])
   })
 
-  it("where storage is small, gives npm and node-gyp a cache of their own and deletes it after each attempt", async () => {
+  it("on a lean machine, gives npm a cache of its own and deletes it after each attempt", async () => {
     const cliHome = home()
+    writeHostSelfUpdateConfig(cliHome, LEAN)
     const write = npm([new Error("npm install failed")])
     const caches: string[] = []
     const execFile: ReleaseSourceDeps["execFile"] = async (command, args, options) => {
-      for (const folder of [options.env!.npm_config_cache!, options.env!.npm_config_devdir!]) {
-        expect(folder.startsWith(path.join(cliHome, "staging", "downloads-"))).toBe(true)
-        fs.mkdirSync(folder, { recursive: true })
-        caches.push(folder)
-      }
+      const folder = options.env!.npm_config_cache!
+      expect(folder.startsWith(path.join(cliHome, "staging", "downloads-"))).toBe(true)
+      fs.mkdirSync(folder, { recursive: true })
+      caches.push(folder)
       return write(command, args)
     }
-    await expect(installRelease("0.1.0-alpha.896", lookup, cliHome, { execFile, discardDownloads: true })).resolves.toBe("github")
-    expect(new Set(caches).size).toBe(4)
+    await expect(installRelease("0.1.0-alpha.896", lookup, cliHome, { execFile })).resolves.toBe("github")
+    expect(new Set(caches).size).toBe(2)
     expect(fs.readdirSync(path.join(cliHome, "staging"))).toEqual([])
   })
 
@@ -365,7 +372,7 @@ describe("installRelease", () => {
     const cliHome = home()
     const execFile = npm([new Error("npm install failed: No matching version found\nmore")])
     await expect(installRelease("0.1.0-alpha.896", lookup, cliHome, { execFile })).resolves.toBe("github")
-    expect(execFile).toHaveBeenLastCalledWith("npm", ["install", "--prefix", expect.any(String), "https://github.example/896.tgz"], { timeoutMs: 600_000 })
+    expect(execFile).toHaveBeenLastCalledWith("npm", ["install", "--prefix", expect.any(String), ...NPM_FLAGS, "https://github.example/896.tgz"], { timeoutMs: 600_000 })
     expect(installedFrom(cliHome)).toBe("https://github.example/896.tgz")
     expect(fs.readdirSync(path.join(cliHome, "staging"))).toEqual([])
   })
@@ -400,14 +407,15 @@ describe("installRelease", () => {
     const sha256 = createHash("sha256").update(bytes).digest("hex")
     const verifiedLookup = { ...lookup, answers: [{ ...lookup.answers[0]!, sha256 }] }
     let tarball = ""
-    const execFile = vi.fn(async (_command: string, args: string[]) => {
+    const execFile = vi.fn(async (command: string, args: string[]) => {
+      if (command === "tar") throw new Error("tar: not a tarball")
       tarball = args[args.length - 1]!
       expect(fs.readFileSync(tarball)).toEqual(bytes)
       return ""
     })
-    const fetchBytes = vi.fn(async () => bytes)
-    await expect(installRelease("0.1.0-alpha.896", verifiedLookup, home(), { execFile, fetchBytes, githubOnly: true })).resolves.toBe("github")
-    expect(fetchBytes).toHaveBeenCalledWith("https://github.example/896.tgz", 600_000)
+    const download = vi.fn(async (_url: string, file: string) => fs.writeFileSync(file, bytes))
+    await expect(installRelease("0.1.0-alpha.896", verifiedLookup, home(), { execFile, download, githubOnly: true })).resolves.toBe("github")
+    expect(download).toHaveBeenCalledWith("https://github.example/896.tgz", expect.any(String), 600_000)
     expect(path.basename(tarball)).toBe("896.tgz")
     expect(fs.existsSync(tarball)).toBe(false)
   })
@@ -415,7 +423,7 @@ describe("installRelease", () => {
   it("refuses a GitHub tarball whose bytes do not match the release's sha256", async () => {
     const verifiedLookup = { ...lookup, answers: [{ ...lookup.answers[0]!, sha256: "0".repeat(64) }] }
     const execFile = vi.fn(async () => "")
-    await expect(installRelease("0.1.0-alpha.896", verifiedLookup, home(), { execFile, fetchBytes: async () => Buffer.from("tampered"), githubOnly: true }))
+    await expect(installRelease("0.1.0-alpha.896", verifiedLookup, home(), { execFile, download: async (_url, file) => fs.writeFileSync(file, "tampered"), githubOnly: true }))
       .rejects.toThrow(`does not match the release digest ${"0".repeat(64)}`)
     await expect(installRelease("0.1.0-alpha.896", verifiedLookup, home(), { execFile, githubOnly: true }))
       .rejects.toThrow("github: cannot download the release to check its digest")
@@ -464,7 +472,126 @@ describe("installRelease", () => {
     const execFile = vi.fn().mockRejectedValue(new Error("E404"))
     await expect(installRelease("0.1.0-alpha.896", { latestVersion: "0.1.0-alpha.896", answers: [] }, home(), { execFile }))
       .rejects.toThrow("could not install 0.1.0-alpha.896 from any source (npm-registry: E404; npmjs: E404)")
-    expect(execFile).toHaveBeenLastCalledWith("npm", ["install", "--prefix", expect.any(String), "@ouro.bot/cli@0.1.0-alpha.896", "--registry", NPMJS_REGISTRY], { timeoutMs: 600_000 })
+    expect(execFile).toHaveBeenLastCalledWith("npm", ["install", "--prefix", expect.any(String), ...NPM_FLAGS, "@ouro.bot/cli@0.1.0-alpha.896", "--registry", NPMJS_REGISTRY], { timeoutMs: 600_000 })
+  })
+})
+
+describe("installRelease beside a version with the same dependencies", () => {
+  const VERSION = "0.1.0-alpha.896"
+  const INSTALLED = "0.1.0-alpha.895"
+  const root = (cliHome: string, version: string) => path.join(cliHome, "versions", version, "node_modules", "@ouro.bot", "cli")
+  const write = (file: string, text: string) => { fs.mkdirSync(path.dirname(file), { recursive: true }); fs.writeFileSync(file, text) }
+  const lock = (version: string, sqlite = "13.0.2", devTool = "1") => JSON.stringify({
+    version,
+    packages: {
+      "": { version, dependencies: { sqlite }, devDependencies: { tool: devTool }, optionalDependencies: { ink: "3" } },
+      "node_modules/sqlite": { version: sqlite },
+      "node_modules/tool": { version: devTool, dev: true },
+    },
+  })
+  const pkg = (version: string) => JSON.stringify({ version, bin: { ouro: "dist/ouro.js" } })
+
+  /** A machine with 895 as npm installs it, and 896 as published: its own files, and the copy of one dependency it brings. */
+  function machine(options: { lock?: string; ink?: boolean } = {}) {
+    const cliHome = fs.mkdtempSync(path.join(os.tmpdir(), "ouro-shared-"))
+    const installed = root(cliHome, INSTALLED)
+    write(path.join(installed, "npm-shrinkwrap.json"), lock(INSTALLED))
+    write(path.join(installed, "package.json"), pkg(INSTALLED))
+    write(path.join(installed, "dist", "ouro.js"), "old")
+    write(path.join(installed, "node_modules", "sqlite", "prebuilds", "arm64.node"), "native")
+    write(path.join(installed, "node_modules", "brought", "index.js"), "installed copy")
+    if (options.ink) write(path.join(installed, "node_modules", "ink", "index.js"), "ink")
+    const bin = path.join(cliHome, "versions", INSTALLED, "node_modules", ".bin")
+    fs.mkdirSync(bin)
+    fs.symlinkSync("../@ouro.bot/cli/dist/ouro.js", path.join(bin, "ouro"))
+    write(path.join(cliHome, "versions", ".DS_Store"), "")
+
+    const published = path.join(cliHome, "published")
+    if (options.lock !== "") write(path.join(published, "package", "npm-shrinkwrap.json"), options.lock ?? lock(VERSION, "13.0.2", "2"))
+    write(path.join(published, "package", "package.json"), pkg(VERSION))
+    write(path.join(published, "package", "dist", "ouro.js"), "new")
+    write(path.join(published, "package", "node_modules", "brought", "index.js"), "published copy")
+    const tarball = path.join(cliHome, "896.tgz")
+    execFileSync("tar", ["-czf", tarball, "-C", published, "package"])
+    const digest = (algorithm: string, encoding: "hex" | "base64") => createHash(algorithm).update(fs.readFileSync(tarball)).digest(encoding)
+    const npm = vi.fn(async () => "")
+    const deps = {
+      execFile: vi.fn(async (command: string, args: string[]) => command === "npm" ? npm() : String(execFileSync(command, args))),
+      download: vi.fn(async (_url: string, file: string) => fs.copyFileSync(tarball, file)),
+      fetchJson: vi.fn(async () => ({ dist: { tarball: "https://registry.example/896.tgz", integrity: `sha512-${digest("sha512", "base64")}` } })),
+      beforeNpm: vi.fn(),
+    }
+    const github = { latestVersion: VERSION, answers: [{ source: "github" as const, version: VERSION, tarballUrl: "https://github.example/896.tgz", sha256: digest("sha256", "hex") }] }
+    return { cliHome, deps, npm, github, npmjs: { latestVersion: VERSION, answers: [] } }
+  }
+
+  it("unpacks the release and hard-links the dependencies, without npm, and survives the other version's removal", async () => {
+    const m = machine({ ink: true })
+    await expect(installRelease(VERSION, m.github, m.cliHome, m.deps)).resolves.toBe("github")
+    expect(m.npm).not.toHaveBeenCalled()
+    expect(m.deps.beforeNpm).not.toHaveBeenCalled()
+    expect(fs.readdirSync(path.join(m.cliHome, "staging"))).toEqual([])
+    expect(fs.readdirSync(path.join(m.cliHome, "versions", VERSION))).toEqual(["node_modules"])
+
+    const [before, after] = [root(m.cliHome, INSTALLED), root(m.cliHome, VERSION)]
+    const native = path.join("node_modules", "sqlite", "prebuilds", "arm64.node")
+    expect(fs.statSync(path.join(after, native)).ino).toBe(fs.statSync(path.join(before, native)).ino)
+    expect(fs.readFileSync(path.join(after, "node_modules", "brought", "index.js"), "utf8")).toBe("published copy")
+    expect(fs.readFileSync(path.join(before, "node_modules", "brought", "index.js"), "utf8")).toBe("installed copy")
+
+    fs.rmSync(path.join(m.cliHome, "versions", INSTALLED), { recursive: true })
+    expect(fs.readFileSync(path.join(after, native), "utf8")).toBe("native")
+    const command = path.join(m.cliHome, "versions", VERSION, "node_modules", ".bin", "ouro")
+    expect(fs.readFileSync(command, "utf8")).toBe("new")
+    expect(fs.statSync(command).mode & 0o111).toBe(0o111)
+  })
+
+  it("takes the tarball and its digest from npmjs when GitHub gave none", async () => {
+    const m = machine({ ink: true })
+    await expect(installRelease(VERSION, m.npmjs, m.cliHome, m.deps)).resolves.toBe("npmjs")
+    expect(m.deps.fetchJson).toHaveBeenCalledWith("https://registry.npmjs.org/@ouro.bot%2fcli/0.1.0-alpha.896", 15_000)
+    expect(m.npm).not.toHaveBeenCalled()
+  })
+
+  it("shares a lean install's dependencies only on a lean machine", async () => {
+    const full = machine()
+    await installRelease(VERSION, full.github, full.cliHome, full.deps)
+    expect(full.npm).toHaveBeenCalledTimes(1)
+
+    const lean = machine()
+    writeHostSelfUpdateConfig(lean.cliHome, LEAN)
+    await installRelease(VERSION, lean.github, lean.cliHome, lean.deps)
+    expect(lean.npm).not.toHaveBeenCalled()
+  })
+
+  it.each([
+    ["locks another dependency", { lock: lock(VERSION, "14.0.0") }, () => undefined],
+    ["drops its optional packages", { lock: JSON.stringify({ packages: { "": {} } }) }, () => undefined],
+    ["has no shrinkwrap", { lock: "" }, () => undefined],
+    ["does not match its digest", {}, (m: ReturnType<typeof machine>) => m.deps.download.mockImplementation(async (_url, file) => fs.writeFileSync(file, "tampered"))],
+    ["meets an installed version with its dependencies elsewhere", {}, (m: ReturnType<typeof machine>) => fs.renameSync(path.join(root(m.cliHome, INSTALLED), "node_modules", "sqlite"), path.join(m.cliHome, "versions", INSTALLED, "node_modules", "sqlite"))],
+  ])("leaves the release to npm when it %s", async (_label, options, change) => {
+    const m = machine(options)
+    writeHostSelfUpdateConfig(m.cliHome, LEAN)
+    change(m)
+    await installRelease(VERSION, m.npmjs, m.cliHome, m.deps)
+    expect(m.deps.beforeNpm).toHaveBeenCalledTimes(1)
+    expect(m.npm).toHaveBeenCalledTimes(1)
+  })
+
+  it("does not repair a version from its own dependencies", async () => {
+    const m = machine({ ink: true })
+    fs.renameSync(path.join(m.cliHome, "versions", INSTALLED), path.join(m.cliHome, "versions", VERSION))
+    await installRelease(VERSION, m.github, m.cliHome, m.deps)
+    expect(m.npm).toHaveBeenCalledTimes(1)
+  })
+
+  it("does not start npm when there is no room for it", async () => {
+    const m = machine({ lock: lock(VERSION, "14.0.0") })
+    m.deps.beforeNpm.mockImplementation(() => { throw new Error("not enough free disk") })
+    await expect(installRelease(VERSION, m.github, m.cliHome, m.deps)).rejects.toThrow("not enough free disk")
+    expect(m.npm).not.toHaveBeenCalled()
+    expect(fs.readdirSync(path.join(m.cliHome, "staging"))).toEqual([])
   })
 })
 

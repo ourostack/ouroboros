@@ -340,7 +340,9 @@ impl CallControlSink for TwilioRealtimeBridge {
         status_url: &str,
     ) -> Result<PlacedCall, RpcError> {
         let cfg = &self.inner.cfg;
-        let from = caller_id(cfg, answer_url)?;
+        // Nothing was dialed yet, whatever went wrong.
+        let from =
+            caller_id(cfg, answer_url).map_err(|e| RpcError::new(code::TERMINAL, e.message))?;
         let ring = RING_SECONDS.to_string();
         let form = [
             ("To", to),
@@ -352,10 +354,14 @@ impl CallControlSink for TwilioRealtimeBridge {
             ("Timeout", ring.as_str()),
         ];
         let req = ureq::post(&twilio_url(cfg, "/Calls.json"));
-        let call = twilio(cfg, req, Some(&form), "the call")?;
+        // Without its word, Twilio may have dialed all the same.
+        let call = twilio(cfg, req, Some(&form), "the call").map_err(|e| match e.code {
+            code::RETRYABLE => RpcError::new(code::UNCONFIRMED, e.message),
+            _ => e,
+        })?;
         let call_sid = call["sid"].as_str().ok_or_else(|| {
             RpcError::new(
-                code::TERMINAL,
+                code::UNCONFIRMED,
                 "Twilio placed the call but named no call SID",
             )
         })?;

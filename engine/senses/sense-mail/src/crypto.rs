@@ -9,12 +9,13 @@ use aes_gcm::aead::generic_array::GenericArray;
 use aes_gcm::aead::{AeadInPlace, KeyInit};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
-use rand::RngCore;
+use rand::TryRng;
+use rand::rngs::SysRng;
 use rsa::pkcs8::{
     DecodePrivateKey, DecodePublicKey, EncodePrivateKey, EncodePublicKey, LineEnding,
 };
-use rsa::{Oaep, RsaPrivateKey, RsaPublicKey};
-use sha2::{Digest, Sha256};
+use rsa::sha2::{Digest, Sha256};
+use rsa::{PrivateKey, PublicKey};
 
 const TAG_LEN: usize = 16;
 const NONCE_LEN: usize = 12;
@@ -43,10 +44,9 @@ fn decode(field: &'static str, value: &str) -> Result<Vec<u8>, CryptoError> {
 
 /// Generates a 2048-bit RSA keypair encoded as SPKI / PKCS#8 PEM with deterministic `mail_*` id.
 pub fn generate_rsa_keypair(label: &str) -> Result<(String, String, String), CryptoError> {
-    let mut rng = rand::rngs::OsRng;
     let priv_key =
-        RsaPrivateKey::new(&mut rng, 2048).map_err(|e| CryptoError::Key(e.to_string()))?;
-    let pub_key = RsaPublicKey::from(&priv_key);
+        PrivateKey::new(&mut SysRng, 2048).map_err(|e| CryptoError::Key(e.to_string()))?;
+    let pub_key = PublicKey::from(&priv_key);
     let pub_pem = pub_key
         .to_public_key_pem(LineEnding::LF)
         .map_err(|e| CryptoError::Key(e.to_string()))?;
@@ -75,13 +75,14 @@ pub fn encrypt_for_mail_key(
     public_key_pem: &str,
     key_id: &str,
 ) -> Result<EncryptedPayload, CryptoError> {
-    let public_key = RsaPublicKey::from_public_key_pem(public_key_pem)
+    let public_key = PublicKey::from_public_key_pem(public_key_pem)
         .map_err(|e| CryptoError::Key(e.to_string()))?;
-    let mut rng = rand::rngs::OsRng;
     let mut content_key = [0u8; 32];
     let mut nonce = [0u8; NONCE_LEN];
-    rng.fill_bytes(&mut content_key);
-    rng.fill_bytes(&mut nonce);
+    SysRng
+        .try_fill_bytes(&mut content_key)
+        .and_then(|()| SysRng.try_fill_bytes(&mut nonce))
+        .map_err(|e| CryptoError::Key(e.to_string()))?;
 
     let cipher = Aes256Gcm::new(GenericArray::from_slice(&content_key));
     let mut buffer = plaintext.to_vec();
@@ -89,7 +90,7 @@ pub fn encrypt_for_mail_key(
         .encrypt_in_place_detached(GenericArray::from_slice(&nonce), b"", &mut buffer)
         .map_err(|_| CryptoError::Authentication)?;
     let wrapped = public_key
-        .encrypt(&mut rng, Oaep::new::<Sha256>(), &content_key)
+        .oaep_encrypt::<Sha256>(&content_key)
         .map_err(|e| CryptoError::Wrap(e.to_string()))?;
 
     Ok(EncryptedPayload {
@@ -108,13 +109,10 @@ pub fn decrypt_mail_payload(
     payload: &EncryptedPayload,
     private_key_pem: &str,
 ) -> Result<Vec<u8>, CryptoError> {
-    let private_key = RsaPrivateKey::from_pkcs8_pem(private_key_pem)
-        .map_err(|e| CryptoError::Key(e.to_string()))?;
+    let private_key =
+        PrivateKey::from_pkcs8_pem(private_key_pem).map_err(|e| CryptoError::Key(e.to_string()))?;
     let content_key = private_key
-        .decrypt(
-            Oaep::new::<Sha256>(),
-            &decode("wrappedKey", &payload.wrapped_key)?,
-        )
+        .oaep_decrypt::<Sha256>(&decode("wrappedKey", &payload.wrapped_key)?)
         .map_err(|e| CryptoError::Unwrap(e.to_string()))?;
     if content_key.len() != 32 {
         return Err(CryptoError::BadLength("contentKey"));

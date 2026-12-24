@@ -794,7 +794,8 @@ fn what_a_person_asked_for_stays_on_every_turn_until_each_step_is_done() {
     clock.advance(40 * 86_400_000);
     ouro_daemon::heart::obligations::sweep(&arc, &root, clock.now_ms());
     let seen = board(OWNER_CHAT, "friend-owner");
-    let whole = format!("{line}; 0 done, left: book the boat; tell Sam [");
+    let whole =
+        format!("{line}; 0 done, left: book the boat; tell Sam; nothing is set to keep it [");
     assert!(seen.contains(&whole), "{seen}");
     assert_eq!(seen.matches("tell Sam").count(), 2, "{seen}");
     assert!(!board("chat-sam", "friend-sam").contains(line));
@@ -810,7 +811,9 @@ fn what_a_person_asked_for_stays_on_every_turn_until_each_step_is_done() {
     assert_eq!(step(&id, "book the boat").unwrap()["left"], 1);
     let seen = board(OWNER_CHAT, "friend-owner");
     assert!(
-        seen.contains(&format!("{line}; 1 done, left: tell Sam [")),
+        seen.contains(&format!(
+            "{line}; 1 done, left: tell Sam; nothing is set to keep it ["
+        )),
         "{seen}"
     );
     let last = step(&id, "tell Sam").unwrap();
@@ -821,6 +824,200 @@ fn what_a_person_asked_for_stays_on_every_turn_until_each_step_is_done() {
     assert!(!board(OWNER_CHAT, "friend-owner").contains(line));
     let refused = step(&id, "tell Sam").unwrap_err();
     assert!(refused.contains("has no steps"), "{refused}");
+}
+
+/// A film's pictures were stopped and nothing was going to start them again. The board said the
+/// film's card "is doing it", because one session of three was still being watched, and the person
+/// had to ask. A card now says what is live on it, and which sessions ended with nobody waiting.
+#[test]
+fn an_ask_says_what_is_live_on_its_card_and_what_nothing_will_wake() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = bundle(dir.path());
+    let clock = Arc::new(ManualClock::new(T1430));
+    let d = Daemon::open(&root)
+        .unwrap()
+        .with_clock(Arc::clone(&clock) as Arc<dyn Clock>);
+    let arc = d.arc_store().unwrap();
+    for (id, card) in [("film", "site/film"), ("launch", "site/launch")] {
+        write(
+            &root,
+            &format!("desk/{card}/task.md"),
+            "---\nstatus: processing\n---\n",
+        );
+        let ask = json!({"status": "asked", "words": format!("do the {id}"), "keptBy": card,
+            "steps": [{"step": "finish", "done": null}], "createdAt": "2026-12-20T10:00:00Z",
+            "origin": {"friendId": "friend-owner"}});
+        arc.put_record(ouro_arc::KIND_OBLIGATIONS, id, &ask)
+            .unwrap();
+    }
+    // Two sessions worked on a card their lookups found, and one on the card its brief named.
+    let lookup =
+        |card: &str| format!("[harness: now] your open card {card} (Film) already says this");
+    for (session, shown) in [
+        ("look", lookup("site/film")),
+        ("other", lookup("site/elsewhere")),
+        (
+            "posters",
+            "You are the lane for card site/launch.".to_string(),
+        ),
+    ] {
+        let key = format!("{session}-1");
+        let payload = json!({"session": session, "message": "carry on"});
+        let event = InboundEvent {
+            transport: "cli",
+            idempotency_key: &key,
+            payload: &payload,
+        };
+        arc.record_inbound(&event, clock.now_ms()).unwrap();
+        arc.begin_turn(&key, 3, clock.now_ms()).unwrap();
+        arc.complete_turn(&key).unwrap();
+        write(
+            &root,
+            &format!("state/sessions/{session}.history.json"),
+            &json!([
+                {"role": "user", "content": [{"type": "text", "text": shown}]},
+                {"role": "assistant", "content": [{"type": "text", "text": "NO_REPLY"}]},
+            ])
+            .to_string(),
+        );
+    }
+    let put = |kind: &str, id: &str, body: serde_json::Value| match arc.get_record(kind, id) {
+        Ok(Some(was)) => drop(arc.cas_update(kind, id, was.generation, &body).unwrap()),
+        _ => drop(arc.put_record(kind, id, &body).unwrap()),
+    };
+    let task = |id: &str, title: &str, prompt: &str, status: &str, next: Option<u64>| {
+        let task = json!({"id": id, "title": title, "prompt": prompt, "schedule": "once",
+            "next_run_ms": next, "last_run_ms": null, "enabled": true, "one_shot": true,
+            "status": status});
+        put("scheduled_tasks", id, task);
+    };
+    let watch = |id: &str, prompt: &str, done: bool| {
+        task(id, "Monitor job-1", prompt, ouro_arc::TASK_WATCHING, None);
+        let monitor = json!({"job_id": "job-1", "command": "wait", "cwd": "/", "wake_on": "exit",
+            "expires_at_ms": u64::MAX / 4, "max_wakes": 1, "done": done});
+        put(ouro_arc::KIND_JOB_MONITORS, id, monitor);
+    };
+    let model = Recording(Mutex::new(Vec::new()));
+    let board = |trust: Trust| {
+        clock.advance(60 * MIN);
+        let mut req = TurnRequest::new(&format!("imessage:{OWNER_CHAT}"), "hi");
+        req.transport = Some("imessage".into());
+        req.friend_id = Some("friend-owner".into());
+        req.trust = trust;
+        d.run_turn(&req, &model).unwrap();
+        turn_context(&model.0.lock().unwrap().pop().unwrap())
+    };
+    let idle = "- on this machine, nothing is set to wake me for these and no session or task on them is running (a lane elsewhere shows only once a watch names its card, so look before starting one): ";
+
+    // A card's name inside a longer one, and a watch that is over, are not work on it.
+    task(
+        "t-2",
+        "Later",
+        "Card site/film-2.",
+        "active",
+        Some(T1430 + 600 * MIN),
+    );
+    let seen = board(Trust::Family);
+    assert!(
+        seen.contains("0 done, left: finish; on site/film [film]"),
+        "{seen}"
+    );
+    let line = format!(
+        "{idle}site/film (ended, with nothing set to wake them: look 1h ago, without a word); site/launch (ended, with nothing set to wake them: posters 1h ago, without a word)"
+    );
+    assert!(seen.contains(&line), "{seen}");
+
+    // The script is watched, and the pictures still wait on nobody.
+    watch(
+        "w-1",
+        "The script session ended. Read card site/film.",
+        false,
+    );
+    task(
+        "t-1",
+        "Ring the venue",
+        "Card site/launch.",
+        "active",
+        Some(T1430 + 300 * MIN),
+    );
+    let seen = board(Trust::Family);
+    for line in [
+        "- on site/film (\"The script session ended. Read card site/film.\" wakes me; ended, with nothing set to wake them: look 2h ago, without a word)",
+        "- on site/launch (\"Ring the venue\" wakes me in 3h; ended, with nothing set to wake them: posters 2h ago, without a word)",
+    ] {
+        assert!(seen.contains(line), "{seen}");
+    }
+    assert!(!seen.contains(idle), "{seen}");
+
+    // Once something waits on them, only that shows; what runs, runs.
+    watch("w-1", "Session look ended. Read card site/film.", false);
+    task(
+        "t-1",
+        "Ring the venue",
+        "Card site/launch.",
+        "running",
+        None,
+    );
+    let seen = board(Trust::Family);
+    assert!(!seen.contains("look 3h ago"), "{seen}");
+    assert!(
+        seen.contains("- on site/launch (Ring the venue is running; ended"),
+        "{seen}"
+    );
+
+    // Someone below Family hears what they asked, not what the other sessions are.
+    let seen = board(Trust::Friend);
+    assert!(
+        seen.contains("on site/film [film]") && !seen.contains("- on site/"),
+        "{seen}"
+    );
+    watch("w-1", "Session look ended. Read card site/film.", true);
+    assert!(board(Trust::Family).contains(&format!("{idle}site/film (ended")));
+
+    // A session's own watch counts for its card though it names neither.
+    let mut own = json!({"id": "t-1", "title": "Check the render", "prompt": "Is it done?",
+        "schedule": "once", "next_run_ms": u64::MAX / 4, "last_run_ms": null, "enabled": true,
+        "one_shot": true, "status": "active", "created_by_session": "look"});
+    put("scheduled_tasks", "t-1", own.clone());
+    let seen = board(Trust::Family);
+    assert!(
+        seen.contains("- on site/film (\"Check the render\" wakes me in "),
+        "{seen}"
+    );
+    assert!(!seen.contains("them: look"), "{seen}");
+    own["enabled"] = json!(false);
+    put("scheduled_tasks", "t-1", own);
+
+    // One that sent its answer and rested did say something.
+    let sent = json!([
+        {"role": "user", "content": [{"type": "text", "text": lookup("site/film")}]},
+        {"role": "user", "content": [{"type": "text", "text": "carry on"}]},
+        {"role": "assistant", "content": [
+            {"type": "tool_use", "id": "1", "name": "send_message", "input": {"text": "Done"}}]},
+        {"role": "assistant", "content": [
+            {"type": "tool_use", "id": "2", "name": "rest", "input": {"reason": "sent it"}}]},
+    ]);
+    write(&root, "state/sessions/look.history.json", &sent.to_string());
+    assert!(board(Trust::Family).contains("wake them: look 7h ago)"));
+
+    // One that runs shows from its first step, though it began before the ask and has no history.
+    let (model, started, release) = drafting();
+    std::thread::scope(|s| {
+        let turn = s.spawn(|| {
+            d.run_turn(
+                &TurnRequest::new("props", "Card site/launch: make the props."),
+                &model,
+            )
+        });
+        started.recv().unwrap();
+        let seen = board(Trust::Family);
+        release.send(()).unwrap();
+        turn.join().unwrap().unwrap();
+        assert!(
+            seen.contains("- on site/launch (props is running"),
+            "{seen}"
+        );
+    });
 }
 
 /// The group's model: says when the turn has started, then drafts (calls a tool) only once
@@ -2592,7 +2789,7 @@ fn a_limit_a_person_set_is_in_every_family_turn_until_its_date_or_until_it_is_li
     };
 
     // Whatever started it: a wake, another agent passing on an ask, the person themselves.
-    for chat in ["scheduled:monitor-1", "a2a:did:key:z6MkPeer", OWNER_CHAT] {
+    for chat in ["scheduled:watch-1", "a2a:did:key:z6MkPeer", OWNER_CHAT] {
         let seen = context(chat, Trust::Family);
         let line = format!("- About Pat, until 2026-12-20T15:00:00Z: \"{DEFERRED}\"");
         assert!(seen.contains(&line), "{chat}: {seen}");

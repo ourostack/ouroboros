@@ -21,6 +21,7 @@ use crate::hands::mcp_client::McpClientTools;
 use crate::hands::memory_tools::MemoryTools;
 use crate::hands::messages::MessagesTools;
 use crate::hands::outbound_record::{OutboundRecorder, Sent, SessionRecord, note_read, sent_text};
+use crate::heart::copies::For;
 use crate::heart::monitors::OwnJobs;
 use crate::heart::schedule_tools::{HabitRunnerSlot, ScheduleTools};
 use crate::proprioception::now_board::Labels;
@@ -28,11 +29,11 @@ use crate::proprioception::receipts;
 use crate::proprioception::steering::Steering;
 use child_registry::{ChildRegistry, ended};
 use ouro_arc::{
-    ArcStore, DEFAULT_QUERY_MAX_BYTES, DEFAULT_QUERY_MAX_ROWS, KIND_CARES, KIND_EPISODES,
-    KIND_OBLIGATIONS, KIND_OBLIGATIONS_INNER, MAX_QUERY_BYTES_CAP, MAX_QUERY_ROWS_CAP, Mark,
-    Moment, MomentKind, QUERYABLE_TABLES, QueryOptions, Span, TableLookupFilter, dated_lines,
-    day_from_ms, format_iso8601_utc, inspect_db_stats, query_readonly_sql, query_readonly_table,
-    record_file_ms, record_time_ms,
+    ArcStore, AttemptOutcome, DEFAULT_QUERY_MAX_BYTES, DEFAULT_QUERY_MAX_ROWS, KIND_CARES,
+    KIND_EPISODES, KIND_OBLIGATIONS, KIND_OBLIGATIONS_INNER, MAX_QUERY_BYTES_CAP,
+    MAX_QUERY_ROWS_CAP, Mark, Moment, MomentKind, QUERYABLE_TABLES, QueryOptions,
+    SideEffectAttempt, Span, TableLookupFilter, dated_lines, day_from_ms, format_iso8601_utc,
+    inspect_db_stats, query_readonly_sql, query_readonly_table, record_file_ms, record_time_ms,
 };
 use ouro_core::hooks::Hooks;
 use ouro_core::policy::{MemoryApprovalStore, PolicyEngine};
@@ -62,7 +63,7 @@ use ouro_sense_host::host::Host;
 use ouro_sense_host::media::{OutboundFile, OutboundMedia};
 use ouro_sense_host::relay::{Handed, Relayed};
 use ouro_sense_host::steer::ActiveTurn;
-use ouro_sense_sdk::{ActionName, ActionStatus};
+use ouro_sense_sdk::{ActionName, ActionStatus, code};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashMap};
@@ -771,6 +772,7 @@ impl DaemonTools {
             if copies.carries(here, &ctx.session_id, &idempotency_key, &input) {
                 return copies
                     .send_through_another(
+                        For::SendMessage,
                         &ctx.session_id,
                         ctx.trust,
                         &idempotency_key,
@@ -894,6 +896,7 @@ impl DaemonTools {
         input: &Value,
         call_id: &str,
         ctx: &ToolContext,
+        cancel: &CancelToken,
     ) -> Result<String, String> {
         if ctx.trust < Trust::Family {
             return Err(format!(
@@ -903,27 +906,82 @@ impl DaemonTools {
         }
         let to = required_str(input, "to")?.trim();
         let purpose = input["purpose"].as_str().map(str::trim).unwrap_or("");
-        let host = self.connected_host(VOICE_SENSE)?;
-        if !host.offers(VOICE_SENSE, ActionName::VoicePlaceCall) {
-            return Err(harness_gap(
-                "the voice sense can't place calls right now: it isn't connected, its Twilio or OpenAI credentials are missing (`sense_status` shows its health), or it predates outbound calls",
-            ));
-        }
+        let content = phoned(to, purpose);
         let key = self.call_key(
             "voice_call",
             &ctx.session_id,
             action_id(ctx, call_id),
-            &format!("{to}\0{purpose}"),
+            &content,
         );
+        // One made for another machine goes no further, as with a message.
+        let made_here = ctx.action_key.as_deref() != Some(call_id);
+        if let Some(copies) = self.copies.get().filter(|_| made_here) {
+            let here = self.host().is_some_and(|h| phones(&h));
+            let input = json!({"sense": VOICE_SENSE, "to": to, "purpose": purpose});
+            if copies.carries(here, &ctx.session_id, &key, &input) {
+                return copies
+                    .send_through_another(
+                        For::VoiceCall,
+                        &ctx.session_id,
+                        ctx.trust,
+                        &key,
+                        &input,
+                        &[],
+                        cancel,
+                    )
+                    .map_err(|e| e.why);
+            }
+        }
+        let host = self.connected_host(VOICE_SENSE)?;
+        if !phones(&host) {
+            return Err(harness_gap(
+                "the voice sense can't place calls right now: it isn't connected, its Twilio or OpenAI credentials are missing (`sense_status` shows its health), or it predates outbound calls",
+            ));
+        }
+        // Written down first: the sense forgets the calls it placed when it restarts.
+        let store = host.store();
+        let digest = Sha256::digest(content.as_bytes());
+        let digest: String = digest.iter().map(|b| format!("{b:02x}")).collect();
+        let attempt = SideEffectAttempt {
+            idempotency_key: &key,
+            action: "voice_call",
+            digest: &digest,
+            supports_idempotency: false,
+            can_reconcile: false,
+        };
+        let began = store.begin_side_effect(&attempt, self.clock.now_ms());
+        if let AttemptOutcome::Existing(earlier) = began.map_err(|e| e.to_string())? {
+            let mut receipt = earlier.receipt.ok_or(
+                "this call was tried before and nothing says how it ended; the phone may have rung",
+            )?;
+            receipt["replayed"] = json!(true);
+            return Ok(receipt.to_string());
+        }
         let request = host
             .request_action(
                 VOICE_SENSE,
                 ActionName::VoicePlaceCall,
                 json!({"to": to, "purpose": purpose, "key": key}),
             )
-            .map_err(|e| e.to_string())?;
-        let result = host
-            .wait_action_result(&request, VOICE_CALL_WAIT)
+            .map_err(|e| {
+                let _ = store.clear_side_effect(&key, self.clock.now_ms());
+                e.to_string()
+            })?;
+        let result = host.wait_action_result(&request, VOICE_CALL_WAIT);
+        let now = self.clock.now_ms();
+        let rang = match &result {
+            Some(r) if r.status == ActionStatus::Ok => true,
+            // A voice sense older than this daemon calls a dial that timed out retryable.
+            Some(r) => (r.error.as_ref())
+                .is_none_or(|e| [code::UNCONFIRMED, code::RETRYABLE].contains(&e.code)),
+            None => true,
+        };
+        let _ = if rang {
+            store.quarantine_side_effect(&key, now)
+        } else {
+            store.clear_side_effect(&key, now)
+        };
+        let result = result
             .ok_or("the voice sense didn't say within a minute whether the call went through; it may still be ringing, so don't call again: if they pick up, the call starts its own session")?;
         match (result.status, result.result) {
             (ActionStatus::Ok, Some(mut call)) => {
@@ -935,11 +993,16 @@ impl DaemonTools {
                     "hung-up" => "they picked up but hung up before anything was said".into(),
                     _ => "they didn't pick up; nothing was said".into(),
                 });
+                let _ = store.record_receipt(&key, &call, now);
                 Ok(call.to_string())
             }
             (_, _) => Err(result
                 .error
                 .map(|e| e.message)
+                .map(|why| match rang && made_here {
+                    true => format!("{why}. The phone may have rung, so don't call again."),
+                    false => why,
+                })
                 .unwrap_or_else(|| "the voice sense refused the call without a reason".into())),
         }
     }
@@ -1333,7 +1396,7 @@ impl DaemonTools {
 
 /// What tells a repeat of this call: the key from what caused the turn, which another copy of
 /// the agent on the same message gets too, else the call's own id.
-fn action_id<'a>(ctx: &'a ToolContext, call_id: &'a str) -> &'a str {
+pub(crate) fn action_id<'a>(ctx: &'a ToolContext, call_id: &'a str) -> &'a str {
     ctx.action_key.as_deref().unwrap_or(call_id)
 }
 
@@ -1468,7 +1531,7 @@ impl ToolExecutor for DaemonTools {
             .with_effect(Effect::Write, false),
             ToolDescriptor::new(
                 "voice_call",
-                "Phone someone through the voice sense, in your own voice, from your own number. Waits up to about a minute to learn whether they picked up and returns `outcome`: `answered` (voicemail counts), `no-answer`, `busy`, `failed`, `canceled`, `hung-up`, or `ringing` if it still was; calling the same number again while it rings reuses that call. When they answer, the call is its own session (named in the receipt): its first turn says who you called and why, and you speak first, so say who you are. Family trust.",
+                "Phone someone through the voice sense, in your own voice, from your own number. Waits up to about a minute and returns `outcome`: `answered` (voicemail counts), `no-answer`, `busy`, `failed`, `canceled`, `hung-up`, or `ringing` if it still was; calling a number again while it rings reuses that call. When they answer, the call is its own session (named in the receipt): its first turn says who you called and why, and you speak first, so say who you are. If only another of your machines can phone, it does (`via` names it, and the session is there), in up to 4 minutes. Family trust.",
                 json!({
                     "type": "object",
                     "required": ["to"],
@@ -1596,7 +1659,7 @@ impl ToolExecutor for DaemonTools {
             "report_friction" => self.report_friction(&call.input, ctx),
             "resolve_friction" => self.resolve_friction(&call.input, ctx),
             "send_message" => self.send_message(&call.input, &call.id, ctx, cancel),
-            "voice_call" => self.voice_call(&call.input, &call.id, ctx),
+            "voice_call" => self.voice_call(&call.input, &call.id, ctx, cancel),
             "steer_session" => self.steer_session(&call.input, ctx),
             "peek_session" => self.peek_session(&call.input, ctx),
             "whereabouts" => self.whereabouts(&call.input, ctx),
@@ -1699,10 +1762,10 @@ const IN_REPLY_TO: &str = "Optional id of one message in that conversation to an
 
 /// Where a send goes: its non-empty `sense` and `conversation_id`, trimmed, and the message it
 /// answers inline, if `in_reply_to` names one.
-struct Destination<'a> {
-    sense: &'a str,
-    conversation_id: &'a str,
-    in_reply_to: Option<&'a str>,
+pub(crate) struct Destination<'a> {
+    pub(crate) sense: &'a str,
+    pub(crate) conversation_id: &'a str,
+    pub(crate) in_reply_to: Option<&'a str>,
 }
 
 /// The key every retry of call `call_id` of `tool` shares (see [`DaemonTools::call_key`]).
@@ -1726,6 +1789,23 @@ fn sent_content(to: &Destination<'_>, text: &str) -> String {
 /// A file of a message, as the same key digests it.
 fn sent_file(sha256: &str, name: &str) -> String {
     format!("\0{sha256}\0{name}")
+}
+
+/// Whether this machine can phone someone now.
+pub(crate) fn phones(host: &Host) -> bool {
+    host.offers(VOICE_SENSE, ActionName::VoicePlaceCall)
+}
+
+/// What a `voice_call` does, as its key digests it.
+fn phoned(to: &str, purpose: &str) -> String {
+    format!("{to}\0{purpose}")
+}
+
+/// The key a `voice_call` made for another machine is journaled under.
+pub(crate) fn phone_key(session_id: &str, call_id: &str, input: &Value) -> String {
+    let word = |name: &str| input[name].as_str().unwrap_or_default().trim();
+    let content = phoned(word("to"), word("purpose"));
+    retry_key("voice_call", session_id, call_id.trim(), &content)
 }
 
 /// The key `send_message` call `call_id` sends under, its files being those `input` names by what
@@ -1761,19 +1841,22 @@ pub(crate) fn sent_receipt(
         return Ok(None);
     };
     let receipt = store.get_side_effect(&key)?.and_then(|row| row.receipt);
-    Ok(receipt.map(|receipt| {
-        json!({
-            "delivered": true,
-            "sense": input["sense"],
-            "conversation_id": input["conversation_id"],
-            "message_id": receipt["external_message_id"],
-            "replayed": true,
-        })
-        .to_string()
-    }))
+    Ok(receipt.map(|receipt| said_receipt(input, &receipt)))
 }
 
-fn destination(input: &Value) -> Result<Destination<'_>, String> {
+/// What a `send_message` with `input` says when it went out before, with `receipt`.
+pub(crate) fn said_receipt(input: &Value, receipt: &Value) -> String {
+    json!({
+        "delivered": true,
+        "sense": input["sense"],
+        "conversation_id": input["conversation_id"],
+        "message_id": receipt["external_message_id"],
+        "replayed": true,
+    })
+    .to_string()
+}
+
+pub(crate) fn destination(input: &Value) -> Result<Destination<'_>, String> {
     let sense = input["sense"]
         .as_str()
         .map(str::trim)

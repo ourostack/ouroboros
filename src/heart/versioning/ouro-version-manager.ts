@@ -324,26 +324,26 @@ export function compareCliVersions(a: string, b: string): number {
  * retention policy. Pure: takes the full version list and the protected
  * (current/previous) versions, returns the versions to delete.
  *
- * Retention rules:
- *   - Always keep the N most recent versions (default 5).
- *   - Always keep the currently-active version (CurrentVersion symlink target).
- *   - Always keep the previous version (previous symlink target) so rollback
- *     stays one command away.
- *   - Delete everything else.
+ * Keeps `retain` versions in all, in this order:
+ *   - the active version (CurrentVersion symlink target), always;
+ *   - a version that is installed and waits for its switch, always;
+ *   - the previous version (previous symlink target). It goes only when a
+ *     version waits and `retain` leaves no third place; `ouro rollback` then
+ *     downloads it again;
+ *   - the most recent others.
  *
  * Exported so tests can pin the policy without shelling out to a real fs.
  */
 export function selectVersionsToPrune(
   installedVersions: string[],
-  protectedVersions: { current: string | null; previous: string | null },
+  protectedVersions: { current: string | null; previous: string | null; waiting?: string | null },
   retain: number = DEFAULT_RETAIN_VERSIONS,
 ): string[] {
-  if (installedVersions.length <= retain) return []
-
-  const sorted = [...installedVersions].sort(compareCliVersions).reverse()
-  const keepers = new Set<string>(sorted.slice(0, retain))
-  if (protectedVersions.current) keepers.add(protectedVersions.current)
-  if (protectedVersions.previous) keepers.add(protectedVersions.previous)
+  const { current, waiting, previous } = protectedVersions
+  const installed = (versions: Array<string | null | undefined>) => [...new Set(versions)].filter((v) => v && installedVersions.includes(v))
+  const always = installed([current, waiting ?? previous]).length
+  const ranked = installed([current, waiting, previous, ...[...installedVersions].sort(compareCliVersions).reverse()])
+  const keepers = new Set(ranked.slice(0, Math.max(retain, always)))
 
   return installedVersions.filter((v) => !keepers.has(v))
 }
@@ -361,7 +361,7 @@ export function selectVersionsToPrune(
  */
 export function pruneOldVersions(
   retain: number = DEFAULT_RETAIN_VERSIONS,
-  deps: Pick<OuroVersionManagerDeps, "homeDir" | "readdirSync" | "readlinkSync" | "rmSync"> = {},
+  deps: Pick<OuroVersionManagerDeps, "homeDir" | "readdirSync" | "readlinkSync" | "rmSync"> & { waiting?: string } = {},
 ): { kept: string[]; deleted: string[]; failed: Array<{ version: string; error: string }> } {
   const cliHome = getOuroCliHome(deps.homeDir)
   /* v8 ignore start -- dep defaults: tests always inject @preserve */
@@ -387,7 +387,7 @@ export function pruneOldVersions(
     try { return path.basename(readlinkSync(path.join(cliHome, "previous"))) } catch { return null }
   })()
 
-  const toDelete = selectVersionsToPrune(installed, { current, previous }, retain)
+  const toDelete = selectVersionsToPrune(installed, { current, previous, waiting: deps.waiting }, retain)
   const deleted: string[] = []
   const failed: Array<{ version: string; error: string }> = []
 
@@ -406,7 +406,7 @@ export function pruneOldVersions(
 
   // Node files compiled code by script path, which holds the version, and never removes it (compile-cache.ts). The next
   // command rebuilds what it needs. A command writing there now can make this fail; the next prune gets it.
-  try { rmSync(path.join(cliHome, "cache", "node-compile"), { recursive: true, force: true }) } catch { /* next prune */ }
+  if (deleted.length > 0) try { rmSync(path.join(cliHome, "cache", "node-compile"), { recursive: true, force: true }) } catch { /* next prune */ }
 
   emitNervesEvent({
     component: "daemon",

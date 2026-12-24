@@ -404,7 +404,7 @@ impl ScheduleTools {
                     |(on, _)| Some(machine(on)),
                 ),
                 "last_receipt": last_receipt,
-                "monitor": monitor.map(|m| {
+                "watch": monitor.map(|m| {
                     let mut monitor = json!(m);
                     if let Some((_, runs)) = theirs {
                         monitor["done"] = json!(runs.map(|runs| !runs));
@@ -713,7 +713,7 @@ impl ToolExecutor for ScheduleTools {
             .with_effect(Effect::Write, false),
             ToolDescriptor::new(
                 "list_scheduled_tasks",
-                "List scheduled tasks and habits with each one's next run, latest receipt and the `machine` it belongs to, and the pause flag. Monitors (`shell` with wake_on) are tasks with status `watching` and a `monitor` saying what they wait for. One another machine runs says `ended` once it is over there, or `unknown` while that machine can't be heard. include_completed defaults to true.",
+                "List scheduled tasks and habits with each one's next run, latest receipt and the `machine` it belongs to, and the pause flag. Watches (`shell` with wake_on, or on_event) are tasks with status `watching` and a `watch` saying what they wait for. One another machine runs says `ended` once it is over there, or `unknown` while that machine can't be heard. include_completed defaults to true.",
                 json!({
                     "type": "object",
                     "properties": {

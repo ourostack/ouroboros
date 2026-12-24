@@ -83,7 +83,7 @@ import {
   requestCrossUserBlueBubblesHostAction,
   runBlueBubblesHostAction,
 } from "./bluebubbles-host"
-import { getDefaultModelForProvider, getProviderModelMismatchMessage, resolveModelForProviderSelection } from "../provider-models"
+import { getDefaultModelForProvider, getProviderModelMismatchMessage } from "../provider-models"
 import { getOuroCliHome, buildChangelogCommand, compareCliVersions } from "../versioning/ouro-version-manager"
 import type { VersionIntent } from "../versioning/version-intent"
 import { isTarballNotServedYet } from "../versioning/self-update"
@@ -116,14 +116,11 @@ import type {
   FriendCliCommand,
   AuthCliCommand,
   AuthVerifyCliCommand,
-  AuthSwitchCliCommand,
   ProviderCliCommand,
   RepairCliCommand,
   VaultCliCommand,
   DnsCliCommand,
   ChangelogCliCommand,
-  ConfigModelCliCommand,
-  ConfigModelsCliCommand,
   RollbackCliCommand,
   VersionsCliCommand,
   SelfUpdateCliCommand,
@@ -131,7 +128,6 @@ import type {
   PrivateDecisionsCliCommand,
   PrivateStatusCliCommand,
   WorkCardCliCommand,
-  WorkGauntletCliCommand,
   WorkSentinelCliCommand,
   NervesReviewCliCommand,
   McpServeCliCommand,
@@ -275,8 +271,6 @@ const v2AgentStatus: V2LifecycleModule["v2AgentStatus"] = async (...args) => (aw
 const v2DoctorScope: V2LifecycleModule["v2DoctorScope"] = async (...args) => (await import("./v2-lifecycle")).v2DoctorScope(...args)
 const v2OnlyMachineStatus: V2LifecycleModule["v2OnlyMachineStatus"] = async (...args) => (await import("./v2-lifecycle")).v2OnlyMachineStatus(...args)
 const pingProvider: ProviderPingModule["pingProvider"] = async (...args) => (await import("../provider-ping")).pingProvider(...args)
-/** Loads the provider SDKs only when a model is actually pinged. */
-export const pingGithubCopilotModel: ProviderPingModule["pingGithubCopilotModel"] = async (...args) => (await import("../provider-ping")).pingGithubCopilotModel(...args)
 
 // ── ensureDaemonRunning ──
 
@@ -346,7 +340,8 @@ function otherClaudeServerName(configPath: string, agent: string): string | unde
     return undefined // no config yet, or one `claude mcp add` will report on itself
   }
   return Object.entries(servers ?? {}).find(([name, { args = [] }]) =>
-    name !== `ouro-${agent}` && args.includes("mcp-serve") && args[args.indexOf("--agent") + 1] === agent)?.[0]
+    name !== `ouro-${agent}` && args.includes("mcp-serve")
+    && (args[args.indexOf("--agent") + 1] === agent || path.basename(args[args.indexOf("--bundle") + 1]) === `${agent}.ouro`))?.[0]
 }
 
 function registerMcpServer(addCommand: string, removeCommand: string): "registered" | "replaced" {
@@ -721,9 +716,6 @@ type MissingAgentResolvableKind =
   | "mail.sweep-orphans"
   | "auth.run"
   | "auth.verify"
-  | "auth.switch"
-  | "config.model"
-  | "config.models"
   | "setup"
   | "bluebubbles.replay"
   | "bluebubbles.context-smoke"
@@ -823,7 +815,6 @@ function agentResolutionFailureMode(command: OuroCliCommand): AgentResolutionFai
     case "private.decisions":
     case "private.status":
     case "work.card":
-    case "work.gauntlet":
     case "work.sentinel":
     case "work.sentinel.refresh":
     case "session.list":
@@ -863,9 +854,6 @@ function agentResolutionFailureMode(command: OuroCliCommand): AgentResolutionFai
     case "mail.sweep-orphans":
     case "auth.run":
     case "auth.verify":
-    case "auth.switch":
-    case "config.model":
-    case "config.models":
     case "setup":
     case "bluebubbles.replay":
     case "bluebubbles.context-smoke":
@@ -1041,7 +1029,7 @@ function daemonDown(command: OuroCliCommand, deps: OuroCliDeps): never {
   if (agent) {
     if (runsOnV2(agent, deps)) message = `This works only for agents on v1's daemon, and ${agent} runs on ouro-v2. Ask it instead. Run: ouro ${askInstead(shellArg(agent))}`
   } else if (agentsOnV2OnlyMachine(deps.bundlesRoot ?? getAgentBundlesRoot()).length > 0) {
-    message = `This works only for agents on v1's daemon, and every agent on this machine runs on ouro-v2. Ask the agent instead. Run: ouro ${askInstead("<agent>")}`
+    message = `This works only for agents on v1's daemon, and no agent on this machine uses it. Ask the agent instead. Run: ouro ${askInstead("<agent>")}`
   }
   emitNervesEvent({
     level: "warn",
@@ -1069,7 +1057,7 @@ function refuseV1Only(command: ResolvedOuroCliCommand, deps: OuroCliDeps): void 
 
 const PROMISES = { why: "which keeps the promises an agent made instead of an attention queue.", run: "obligations" }
 const NO_PRIVATE_RUNTIME = { why: "which has no private runtime. Its conversations show what it has been doing.", run: "sessions" }
-const NO_WORK_RECORDS = { why: "which keeps no work card, gauntlet or sentinel. Its open promises show what it still has to do.", run: "obligations" }
+const NO_WORK_RECORDS = { why: "which keeps no work card or sentinel. Its open promises show what it still has to do.", run: "obligations" }
 
 const HABIT_RUNS = { why: "whose habit runs this command can't read. Ask it instead." }
 const WAKES = { why: "which runs its own habits and can't be woken from here. Ask it instead." }
@@ -1084,7 +1072,6 @@ const V1_ONLY: Partial<Record<OuroCliCommand["kind"], { why: string; run?: strin
   "private.status": NO_PRIVATE_RUNTIME,
   "private.decisions": NO_PRIVATE_RUNTIME,
   "work.card": NO_WORK_RECORDS,
-  "work.gauntlet": NO_WORK_RECORDS,
   "work.sentinel": NO_WORK_RECORDS,
   "work.sentinel.refresh": NO_WORK_RECORDS,
   "habit.runs": HABIT_RUNS,
@@ -1139,12 +1126,94 @@ async function openV2Chat(agent: string, deps: OuroCliDeps): Promise<boolean> {
   return true
 }
 
+/** Serves an ouro-v2 agent to a coding tool with ouro-v2; its stdin and stdout are the tool's. */
+async function serveFromV2(command: Extract<OuroCliCommand, { kind: "mcp-serve" | "acp-serve" }>, deps: OuroCliDeps): Promise<string> {
+  const { kind, agent } = command
+  const bundleRoot = agentBundleRoot(agent, deps)
+  // Dropping one of these quietly would change who the tool speaks as, or which tools the session gets.
+  const v1Flag = command.workbenchMcp !== undefined ? "--workbench-mcp"
+    : command.kind === "mcp-serve" ? undefined
+      : command.observeOnly ? "--observe-only" : command.friendId ? "--friend-id" : undefined
+  if (v1Flag) {
+    throw Object.assign(new Error(`${v1Flag} works only for agents on v1, and ${agent} runs on ouro-v2. Without it, run: ouro ${kind} --agent ${shellArg(agent)}`), { code: "v1-only-flag" })
+  }
+  const friend = command.kind === "mcp-serve" && command.friendId ? ["--friend", command.friendId] : []
+  /* v8 ignore next -- production default: tests stand in for ouro-v2 @preserve */
+  const exitCode = await (deps.runV2Command ?? runV2Command)(kind, [kind, "--bundle", bundleRoot, ...friend])
+  if (exitCode === null) throw v2Missing(`${agent} runs on ouro-v2`, "it can't be served", `${kind} --bundle ${shellArg(bundleRoot)}`)
+  if (exitCode !== 0) deps.setExitCode?.(exitCode)
+  return ""
+}
+
+/** The server a coding tool starts for the agent, as this Node process runs it. An ouro-v2 agent has no v1 socket. */
+function mcpServeArgs(agent: string, socketPath: string, deps: OuroCliDeps): string[] {
+  const args = [path.join(__dirname, "ouro-bot-entry.js"), "mcp-serve", "--agent", agent]
+  return runsOnV2(agent, deps) ? args : [...args, "--socket", socketPath]
+}
+
 /** What does the same job for an agent on v1, by the ouro-v2 command's name; the agent's name goes last. */
 const V1_INSTEAD: Readonly<Record<string, string>> = {
   "sessions": "session list --agent",
-  "models": "config models --agent",
   "run-turn": 'msg "<message>" --why "<who asked you, and what they said>" --to',
   "friction add": 'desk friction add "<what got in the way>" --agent',
+}
+
+/** Lists the models a v1 agent can use. ouro-v2 answers for its own agents. */
+async function listV1Models(agent: string, args: string[], deps: OuroCliDeps): Promise<string> {
+  const json = args.includes("--json")
+  const extra = args.filter((word) => word !== "--json")
+  if (extra.length > 0) {
+    throw Object.assign(new Error(`${agent} runs on v1, where \`ouro models\` only lists models and takes no ${extra[0]}. To move it to a model, run: ouro use --agent ${shellArg(agent)} --lane <outward|inner> --provider <provider> --model <model>`), { code: "needs-v2" })
+  }
+  const { config } = readAgentConfigForAgent(agent, deps.bundlesRoot, "checked")
+  const provider = config.humanFacing.provider
+  if (provider !== "github-copilot") {
+    throw Object.assign(new Error(`ouro can't list ${provider}'s models for an agent on v1; ${provider}'s own documentation lists them. To move ${agent} to one, run: ouro use --agent ${shellArg(agent)} --lane <outward|inner> --provider ${provider} --model <model>`), { code: "models-unavailable" })
+  }
+  const silent = (): void => {}
+  const progress = createHumanCommandProgress(json ? { ...deps, writeStdout: silent, writeRaw: silent } : deps, "models")
+  const writeMessage = (message: string): string => {
+    progress.end()
+    deps.writeStdout(message)
+    return message
+  }
+  try {
+    progress.startPhase("reading github-copilot credentials")
+    const credential = await readProviderCredentialRecord(agent, "github-copilot", deps, {
+      onProgress: (message) => progress.updateDetail(message),
+    })
+    const ghConfig: Record<string, string | number> = credential.ok
+      ? { ...credential.record.config, ...credential.record.credentials }
+      : {}
+    if (!credential.ok || typeof ghConfig.githubToken !== "string" || typeof ghConfig.baseUrl !== "string") {
+      progress.completePhase("reading github-copilot credentials", credential.ok ? "missing fields" : credential.reason)
+      throw new Error(`github-copilot credentials not configured. Run \`ouro auth --agent ${agent} --provider github-copilot\` first.`)
+    }
+    progress.completePhase("reading github-copilot credentials", "found")
+    const fetchFn = deps.fetchImpl ?? fetch
+    progress.startPhase("listing github-copilot models")
+    const models = await listGithubCopilotModels(ghConfig.baseUrl, ghConfig.githubToken, fetchFn)
+    progress.completePhase("listing github-copilot models", `${models.length} model${models.length === 1 ? "" : "s"}`)
+    if (json) {
+      // Where `ouro-v2 models --json` puts them, so a script finds the model ids in one place for any agent.
+      const lanes = { outward: config.humanFacing, inner: config.agentFacing }
+      const data = { lanes, newer: [], providers: [{ provider, url: ghConfig.baseUrl, models }], unavailable: [] }
+      return writeMessage(JSON.stringify({ ok: true, command: "models", data }))
+    }
+    if (models.length === 0) {
+      return writeMessage("no models found")
+    }
+    const lines = ["available models:"]
+    for (const m of models) {
+      const caps = m.capabilities?.length ? ` (${m.capabilities.join(", ")})` : ""
+      lines.push(`  ${m.id}${caps}`)
+    }
+    const message = lines.join("\n")
+    return writeMessage(message)
+  } catch (error) {
+    progress.end()
+    throw error
+  }
 }
 
 /** Runs a command ouro-v2 does, on the agent named or picked, and leaves the output and exit code to ouro-v2. */
@@ -1153,6 +1222,7 @@ async function handToV2(command: Extract<OuroCliCommand, { kind: "v2.run" | "v2.
   const namesBundle = command.args.some((word) => word === "--bundle" || word.startsWith("--bundle="))
   const forMachine = CLI_COMMANDS.find((declared) => declared.name === name)?.v2 === "machine"
   const agent = namesBundle || forMachine ? undefined : await agentForV2Command(command, deps)
+  if (agent && !runsOnV2(agent, deps)) return listV1Models(agent, command.args.slice(1), deps)
   const args = agent ? [...command.args, "--bundle", agentBundleRoot(agent, deps)] : command.args
   /* v8 ignore next -- production default: tests stand in for ouro-v2 @preserve */
   const exitCode = await (deps.runV2Command ?? runV2Command)(name, args)
@@ -1166,7 +1236,11 @@ async function handToV2(command: Extract<OuroCliCommand, { kind: "v2.run" | "v2.
 }
 
 async function agentForV2Command({ name, args, agent: named }: Extract<OuroCliCommand, { kind: "v2.run" | "v2.read" }>, deps: OuroCliDeps): Promise<string | undefined> {
-  const onV2 = (await listCliAgents(deps)).filter((agent) => runsOnV2(agent, deps))
+  const here = await listCliAgents(deps)
+  const onV2 = here.filter((agent) => runsOnV2(agent, deps))
+  // `models` lists for agents on v1 too, and changes the model only for those on ouro-v2.
+  const changesModel = args.some((word) => word === "--use" || word.startsWith("--use="))
+  const usable = name === "models" && (!changesModel || onV2.length === 0) ? here : onV2
   const choices = onV2.length > 0 ? `Agents here that run on ouro-v2: ${onV2.join(", ")}.` : "No agent here runs on ouro-v2."
   let agent = named
   if (!agent) {
@@ -1175,13 +1249,15 @@ async function agentForV2Command({ name, args, agent: named }: Extract<OuroCliCo
       && args.slice(name.split(" ").length).some((word) => !word.startsWith("-") && (word.includes("/") || fs.existsSync(word)))
     if (file) return onV2.length === 1 ? onV2[0] : undefined
     const onV1 = V1_INSTEAD[name] ? ` For an agent on v1, run: ouro ${V1_INSTEAD[name]} <name>` : ""
-    if (onV2.length === 0) throw Object.assign(new Error(`\`ouro ${name}\` works for agents that run on ouro-v2. ${choices}${onV1}`), { code: "no-agent" })
-    const picked = await resolveMissingAgentName(deps, "throw", onV2)
+    if (usable.length === 0 && name === "models") throw Object.assign(new Error(noAgentsFoundMessage()), { code: "no-agent" })
+    if (usable.length === 0) throw Object.assign(new Error(`\`ouro ${name}\` works for agents that run on ouro-v2. ${choices}${onV1}`), { code: "no-agent" })
+    const picked = await resolveMissingAgentName(deps, "throw", usable)
     if (!picked.ok) throw Object.assign(new Error(picked.message), { code: picked.code })
     agent = picked.agent
   }
-  if (runsOnV2(agent, deps)) return agent
+  if (usable.includes(agent) || runsOnV2(agent, deps)) return agent
   if (!fs.existsSync(agentBundleRoot(agent, deps))) throw Object.assign(new Error(`There is no agent named ${agent} here. ${choices}`), { code: "no-agent" })
+  if (name === "models") return agent
   const instead = V1_INSTEAD[name] ? ` For ${agent}, run: ouro ${V1_INSTEAD[name]} ${shellArg(agent)}` : ""
   throw Object.assign(new Error(`\`ouro ${name}\` works for agents that run on ouro-v2, and ${agent} runs on v1. ${choices}${instead}`), { code: "needs-v2" })
 }
@@ -2267,7 +2343,7 @@ async function installPortableGitForCli(deps: OuroCliDeps, force: boolean): Prom
 // ── toDaemonCommand ──
 
 function toDaemonCommand(command: Exclude<OuroCliCommand, import("../shepherd/operations").ShepherdOperation | { kind: "shepherd.chat" }
- | { kind: "daemon.up" } | { kind: "daemon.dev" } | { kind: "daemon.logs.prune" } | { kind: "hatch.start" } | AuthCliCommand | AuthVerifyCliCommand | AuthSwitchCliCommand | ProviderCliCommand | RepairCliCommand | VaultCliCommand | DnsCliCommand | FriendCliCommand | A2ACliCommand | GatewayServeCliCommand | A2AClientCliCommand | WhoamiCliCommand | VoiceCliCommand | SessionCliCommand | ThoughtsCliCommand | ChangelogCliCommand | ConfigModelCliCommand | ConfigModelsCliCommand | RollbackCliCommand | VersionsCliCommand | SelfUpdateCliCommand | AttentionCliCommand | PrivateDecisionsCliCommand | PrivateStatusCliCommand | WorkCardCliCommand | WorkGauntletCliCommand | WorkSentinelCliCommand | NervesReviewCliCommand | McpServeCliCommand | AcpServeCliCommand | McpCanaryCliCommand | McpDoctorCliCommand | SetupCliCommand | HookCliCommand | HabitLocalCliCommand | DeskCliCommand | DeskAdminCliCommand | MigrateToDeskCliCommand | DoctorCliCommand | RsvpCliCommand | CloneCliCommand | SyncCliCommand | HelpCliCommand | { kind: "bluebubbles.replay" } | { kind: "bluebubbles.context-smoke" } | { kind: "bluebubbles.host" } | { kind: "bluebubbles.host.collect" } | { kind: "connect" } | { kind: "account.ensure" } | { kind: "mail.backfill-indexes" } | { kind: "mail.sync-cache" } | { kind: "mail.sweep-orphans" } | { kind: "plugin.install" } | { kind: "plugin.list" } | { kind: "plugin.remove" } | { kind: "agent.move" } | { kind: "presence.join" } | { kind: "presence.handoff" } | { kind: "presence.status" } | { kind: "presence.failover" } | { kind: "presence.location" } | { kind: "sanctuary.git-exclude" } | { kind: "service.install" } | { kind: "service.uninstall" } | { kind: "self-update.enable" } | { kind: "self-update.disable" } | { kind: "self-update.status" } | { kind: "git.install" } | { kind: "git.status" } | { kind: "v2.run" | "v2.read" } | { kind: "mailbox.action" } | { kind: "mailbox.handle.set" }>): DaemonCommand {
+ | { kind: "daemon.up" } | { kind: "daemon.dev" } | { kind: "daemon.logs.prune" } | { kind: "hatch.start" } | AuthCliCommand | AuthVerifyCliCommand | ProviderCliCommand | RepairCliCommand | VaultCliCommand | DnsCliCommand | FriendCliCommand | A2ACliCommand | GatewayServeCliCommand | A2AClientCliCommand | WhoamiCliCommand | VoiceCliCommand | SessionCliCommand | ThoughtsCliCommand | ChangelogCliCommand | RollbackCliCommand | VersionsCliCommand | SelfUpdateCliCommand | AttentionCliCommand | PrivateDecisionsCliCommand | PrivateStatusCliCommand | WorkCardCliCommand | WorkSentinelCliCommand | NervesReviewCliCommand | McpServeCliCommand | AcpServeCliCommand | McpCanaryCliCommand | McpDoctorCliCommand | SetupCliCommand | HookCliCommand | HabitLocalCliCommand | DeskCliCommand | DeskAdminCliCommand | MigrateToDeskCliCommand | DoctorCliCommand | RsvpCliCommand | CloneCliCommand | SyncCliCommand | HelpCliCommand | { kind: "bluebubbles.replay" } | { kind: "bluebubbles.context-smoke" } | { kind: "bluebubbles.host" } | { kind: "bluebubbles.host.collect" } | { kind: "connect" } | { kind: "account.ensure" } | { kind: "mail.backfill-indexes" } | { kind: "mail.sync-cache" } | { kind: "mail.sweep-orphans" } | { kind: "plugin.install" } | { kind: "plugin.list" } | { kind: "plugin.remove" } | { kind: "agent.move" } | { kind: "presence.join" } | { kind: "presence.handoff" } | { kind: "presence.status" } | { kind: "presence.failover" } | { kind: "presence.location" } | { kind: "sanctuary.git-exclude" } | { kind: "service.install" } | { kind: "service.uninstall" } | { kind: "self-update.enable" } | { kind: "self-update.disable" } | { kind: "self-update.status" } | { kind: "git.install" } | { kind: "git.status" } | { kind: "v2.run" | "v2.read" } | { kind: "mailbox.action" } | { kind: "mailbox.handle.set" }>): DaemonCommand {
   if (command.kind === "habit.probe") {
     return {
       kind: "habit.probe",
@@ -6565,12 +6641,11 @@ const V2_PROVIDERS: AgentProvider[] = ["anthropic", "openai-codex", "github-copi
 async function executeProviderUse(
   command: Extract<ResolvedOuroCliCommand, { kind: "provider.use" }>,
   deps: OuroCliDeps,
-  options: { writeStdout?: boolean } = {},
 ): Promise<string> {
-  const progress = options.writeStdout === false ? null : createHumanCommandProgress(deps, "provider use")
+  const progress = createHumanCommandProgress(deps, "provider use")
   const writeMessage = (message: string): string => {
-    progress?.end()
-    if (options.writeStdout !== false) deps.writeStdout(message)
+    progress.end()
+    deps.writeStdout(message)
     return message
   }
   if (!V2_PROVIDERS.includes(command.provider) && runsOnV2(command.agent, deps)) {
@@ -6585,12 +6660,12 @@ async function executeProviderUse(
     ].join("\n"))
   }
   try {
-    progress?.startPhase(`reading ${command.provider} credentials`)
+    progress.startPhase(`reading ${command.provider} credentials`)
     const credential = await readProviderCredentialRecord(command.agent, command.provider, deps, {
-      onProgress: (message) => progress?.updateDetail(message),
+      onProgress: (message) => progress.updateDetail(message),
     })
     if (!credential.ok) {
-      progress?.completePhase(`reading ${command.provider} credentials`, credential.reason)
+      progress.completePhase(`reading ${command.provider} credentials`, credential.reason)
       if (!command.force) {
         const message = [
           `no credentials stored for ${command.provider}.`,
@@ -6613,19 +6688,19 @@ async function executeProviderUse(
       return writeMessage(message)
     }
 
-    progress?.completePhase(`reading ${command.provider} credentials`, "found")
-    progress?.startPhase(`checking ${command.provider} / ${command.model}`)
+    progress.completePhase(`reading ${command.provider} credentials`, "found")
+    progress.startPhase(`checking ${command.provider} / ${command.model}`)
     const pingResult = await pingProvider(command.provider, credentialPingConfig(credential.record), {
       model: command.model,
       attemptPolicy: { baseDelayMs: 0 },
       sleep: deps.sleep,
       ...createProviderPingProgressReporter(
         { provider: command.provider, model: command.model },
-        (message) => progress?.updateDetail(message),
+        (message) => progress.updateDetail(message),
       ),
     })
     const status = pingResult.ok ? "ready" : `failed (${pingResult.message})`
-    progress?.completePhase(`checking ${command.provider} / ${command.model}`, status)
+    progress.completePhase(`checking ${command.provider} / ${command.model}`, status)
     if (!pingResult.ok && !command.force) {
       const message = [
         `${command.agent} ${command.lane} ${command.provider} / ${command.model}: failed (${pingResult.message})`,
@@ -6654,7 +6729,7 @@ async function executeProviderUse(
     })
     return writeMessage(message)
   } catch (error) {
-    progress?.end()
+    progress.end()
     throw error
   }
 }
@@ -7137,126 +7212,6 @@ async function runReadinessRepairForDegraded(
   }
 
   return { repairsAttempted, remainingDegraded: current }
-}
-
-async function executeLegacyAuthSwitch(
-  command: Extract<ResolvedOuroCliCommand, { kind: "auth.switch" }>,
-  deps: OuroCliDeps,
-): Promise<string> {
-  const { config } = readAgentConfigForAgent(command.agent, deps.bundlesRoot, "checked")
-  const lanes: ProviderLane[] = command.facing
-    ? [command.facing === "human" ? "outward" : "inner"]
-    : ["outward", "inner"]
-  const messages: string[] = []
-  for (const lane of lanes) {
-    const model = providerConfigBinding(config, lane).model
-    const selection = resolveModelForProviderSelection(command.provider, model)
-    messages.push(await executeProviderUse({
-      kind: "provider.use",
-      agent: command.agent,
-      lane,
-      provider: command.provider,
-      model: selection.model,
-      force: true,
-      legacyFacing: command.facing,
-    }, deps, { writeStdout: false }))
-  }
-  const message = [
-    `deprecated: switched provider selection in agent.json.`,
-    ...messages,
-    `Use \`ouro use --agent ${command.agent} --lane <outward|inner> --provider ${command.provider} --model <model>\` for explicit provider/model selection.`,
-  ].join("\n")
-  deps.writeStdout(message)
-  return message
-}
-
-async function executeLegacyConfigModel(
-  command: Extract<ResolvedOuroCliCommand, { kind: "config.model" }>,
-  deps: OuroCliDeps,
-): Promise<string> {
-  const lane: ProviderLane = command.facing === "agent" ? "inner" : "outward"
-  const { configPath, config } = readAgentConfigForAgent(command.agent, deps.bundlesRoot, "checked")
-  const binding = providerConfigBinding(config, lane)
-  const mismatch = getProviderModelMismatchMessage(binding.provider, command.modelName)
-  if (mismatch) {
-    const defaultModel = getDefaultModelForProvider(binding.provider)
-    const message = [
-      mismatch,
-      `Run \`ouro use --agent ${command.agent} --lane ${lane} --provider ${binding.provider} --model ${defaultModel}\`.`,
-    ].join("\n")
-    deps.writeStdout(message)
-    return message
-  }
-  const progress = binding.provider === "github-copilot" ? createHumanCommandProgress(deps, "config model") : null
-  const writeMessage = (message: string): string => {
-    progress?.end()
-    deps.writeStdout(message)
-    return message
-  }
-  if (binding.provider === "github-copilot") {
-    try {
-      progress?.startPhase("reading github-copilot credentials")
-      const credential = await readProviderCredentialRecord(command.agent, "github-copilot", deps, {
-        onProgress: (message) => progress?.updateDetail(message),
-      })
-      if (credential.ok) {
-        const ghConfig: Record<string, string | number> = {
-          ...credential.record.config,
-          ...credential.record.credentials,
-        }
-        const githubToken = ghConfig.githubToken
-        const baseUrl = ghConfig.baseUrl
-        if (typeof githubToken === "string" && typeof baseUrl === "string") {
-          progress?.completePhase("reading github-copilot credentials", "found")
-          const fetchFn = deps.fetchImpl ?? fetch
-          try {
-            progress?.startPhase("listing github-copilot models")
-            const models = await listGithubCopilotModels(baseUrl, githubToken, fetchFn)
-            const available = models.map((m) => m.id)
-            progress?.completePhase("listing github-copilot models", `${available.length} model${available.length === 1 ? "" : "s"}`)
-            if (available.length > 0 && !available.includes(command.modelName)) {
-              const message = `model '${command.modelName}' not found. available models:\n${available.map((id) => `  ${id}`).join("\n")}`
-              return writeMessage(message)
-            }
-          } catch {
-            progress?.completePhase("listing github-copilot models", "skipped")
-            // Catalog validation failed; the live ping below gives the actionable result.
-          }
-
-          progress?.startPhase(`checking ${command.modelName}`)
-          const pingResult = await pingGithubCopilotModel(baseUrl, githubToken, command.modelName, fetchFn)
-          progress?.completePhase(`checking ${command.modelName}`, pingResult.ok ? "ok" : "failed")
-          if (!pingResult.ok) {
-            const message = `model '${command.modelName}' ping failed: ${pingResult.error}\nrun \`ouro config models --agent ${command.agent}\` to see available models.`
-            return writeMessage(message)
-          }
-        } else {
-          progress?.completePhase("reading github-copilot credentials", "missing fields")
-        }
-      } else {
-        progress?.completePhase("reading github-copilot credentials", credential.reason)
-      }
-    } catch (error) {
-      progress?.end()
-      throw error
-    }
-  }
-
-  const facingKey = providerFacingKeyForLane(lane)
-  const nextConfig: AgentConfig = {
-    ...config,
-    [facingKey]: {
-      ...config[facingKey],
-      model: command.modelName,
-    },
-  }
-  writeAgentConfigFile(configPath, nextConfig)
-  const message = await appendBundleSyncSummary(
-    `deprecated: updated ${command.agent} model in agent.json on ${lane}/${binding.provider}: ${binding.model} -> ${command.modelName}\nUse \`ouro use --agent ${command.agent} --lane ${lane} --provider ${binding.provider} --model ${command.modelName}\` next time.`,
-    command.agent,
-    deps,
-  )
-  return writeMessage(message)
 }
 
 // ── System setup ──
@@ -7987,7 +7942,15 @@ export async function runOuroCli(args: string[], deps: OuroCliDeps = createDefau
   if (command.kind === "v2.run" || command.kind === "v2.read") return handToV2(command, deps)
   refuseV1Only(command, deps)
 
+  if ((command.kind === "mcp-serve" || command.kind === "acp-serve") && runsOnV2(command.agent, deps)) return serveFromV2(command, deps)
+
   if (command.kind === "hook") {
+    // Settings from when the agent was on v1 still call this. ouro-v2 has no place for these notes but a model turn each.
+    if (runsOnV2(command.agent, deps)) {
+      const answer = JSON.stringify({ continue: true })
+      deps.writeStdout(answer)
+      return answer
+    }
     await refreshHookSentinel(command, deps)
   }
 
@@ -8940,40 +8903,26 @@ export async function runOuroCli(args: string[], deps: OuroCliDeps = createDefau
   /* v8 ignore start -- rollback/versions: tested via daemon-cli-rollback/versions tests @preserve */
   if (command.kind === "rollback") {
     const currentVersion = deps.getCurrentCliVersion?.() ?? "unknown"
-    let targetVersion: string
-
-    if (command.version) {
-      targetVersion = command.version
-      // Rollback to a specific version
-      const installed = deps.listCliVersions?.() ?? []
-      if (!installed.includes(command.version)) {
-        try {
-          await deps.installCliVersion!(command.version)
-        } catch (error) {
-          const message = `failed to install version ${command.version}: ${error instanceof Error ? error.message : /* v8 ignore next -- defensive: non-Error catch branch @preserve */ String(error)}`
-          deps.writeStdout(message)
-          return message
-        }
-      }
-      const validation = deps.validateCliVersionForActivation?.(command.version)
-      if (validation && !validation.ok) {
-        const message = `refusing to roll back to ${command.version}: ${validation.message}`
-        return returnCliFailure(deps, message)
-      }
-    } else {
-      // Rollback to previous version
-      const previousVersion = deps.getPreviousCliVersion?.()
-      if (!previousVersion) {
-        const message = "no previous version to roll back to"
+    const targetVersion = command.version ?? deps.getPreviousCliVersion?.()
+    if (!targetVersion) {
+      const message = "no previous version to roll back to"
+      deps.writeStdout(message)
+      return message
+    }
+    // The previous version can be gone too: an update that waits for its switch takes its place on a small disk.
+    if (deps.listCliVersions && !deps.listCliVersions().includes(targetVersion)) {
+      try {
+        await deps.installCliVersion!(targetVersion)
+      } catch (error) {
+        const message = `failed to install version ${targetVersion}: ${error instanceof Error ? error.message : /* v8 ignore next -- defensive: non-Error catch branch @preserve */ String(error)}`
         deps.writeStdout(message)
         return message
       }
-      const validation = deps.validateCliVersionForActivation?.(previousVersion)
-      if (validation && !validation.ok) {
-        const message = `refusing to roll back to ${previousVersion}: ${validation.message}`
-        return returnCliFailure(deps, message)
-      }
-      targetVersion = previousVersion
+    }
+    const validation = deps.validateCliVersionForActivation?.(targetVersion)
+    if (validation && !validation.ok) {
+      const message = `refusing to roll back to ${targetVersion}: ${validation.message}`
+      return returnCliFailure(deps, message)
     }
 
     // A daemon below presence knows only `home`: leave every roster first and publish it, so peers
@@ -9258,24 +9207,27 @@ export async function runOuroCli(args: string[], deps: OuroCliDeps = createDefau
       const otherName = otherClaudeServerName(`${claudeConfigDir}.json`, setupAgent)
       const mcpRegistration = otherName ? `already registered as ${otherName}, left as it is` : registerMcpServer(mcpAddCmd, mcpRemoveCmd)
 
-      // 2. Write hooks config
-      const settingsPath = path.join(claudeConfigDir, "settings.json")
-      let settings: Record<string, unknown> = {}
-      if (fs.existsSync(settingsPath)) {
-        try {
-          settings = JSON.parse(fs.readFileSync(settingsPath, "utf-8"))
-        } catch { /* start fresh */ }
-      }
+      // 2. Write hooks config. An ouro-v2 agent takes no notes from them.
+      const hooks = !runsOnV2(setupAgent, deps)
+      fs.mkdirSync(claudeConfigDir, { recursive: true })
+      if (hooks) {
+        const settingsPath = path.join(claudeConfigDir, "settings.json")
+        let settings: Record<string, unknown> = {}
+        if (fs.existsSync(settingsPath)) {
+          try {
+            settings = JSON.parse(fs.readFileSync(settingsPath, "utf-8"))
+          } catch { /* start fresh */ }
+        }
 
-      settings.hooks = {
-        ...(settings.hooks as Record<string, unknown> ?? {}),
-        SessionStart: [{ hooks: [{ type: "command", command: `${hookPrefix}ouro hook session-start --agent ${setupAgent}`, timeout: 5 }] }],
-        Stop: [{ hooks: [{ type: "command", command: `${hookPrefix}ouro hook stop --agent ${setupAgent}`, timeout: 5 }] }],
-        PostToolUse: [{ matcher: "Bash|Edit|Write", hooks: [{ type: "command", command: `${hookPrefix}ouro hook post-tool-use --agent ${setupAgent}`, timeout: 5 }] }],
-      }
+        settings.hooks = {
+          ...(settings.hooks as Record<string, unknown> ?? {}),
+          SessionStart: [{ hooks: [{ type: "command", command: `${hookPrefix}ouro hook session-start --agent ${setupAgent}`, timeout: 5 }] }],
+          Stop: [{ hooks: [{ type: "command", command: `${hookPrefix}ouro hook stop --agent ${setupAgent}`, timeout: 5 }] }],
+          PostToolUse: [{ matcher: "Bash|Edit|Write", hooks: [{ type: "command", command: `${hookPrefix}ouro hook post-tool-use --agent ${setupAgent}`, timeout: 5 }] }],
+        }
 
-      fs.mkdirSync(path.dirname(settingsPath), { recursive: true })
-      fs.writeFileSync(settingsPath, JSON.stringify(settings, null, 2))
+        fs.writeFileSync(settingsPath, JSON.stringify(settings, null, 2))
+      }
 
       emitNervesEvent({
         component: "daemon",
@@ -9295,7 +9247,7 @@ export async function runOuroCli(args: string[], deps: OuroCliDeps = createDefau
         fs.writeFileSync(claudeMdPath, existingClaudeMd + agentInstructions)
       }
 
-      const message = `setup complete: claude-code + ${setupAgent}\n  MCP server ${mcpRegistration}\n  hooks configured\n  conversation formatting instructions added\n${setupReloadNotice("claude-code")}`
+      const message = `setup complete: claude-code + ${setupAgent}\n  MCP server ${mcpRegistration}\n  ${hooks ? "hooks configured" : `no hooks added: ${setupAgent} runs on ouro-v2, which doesn't use them`}\n  conversation formatting instructions added\n${setupReloadNotice("claude-code")}`
       deps.writeStdout(message)
       return message
     } else {
@@ -9307,14 +9259,7 @@ export async function runOuroCli(args: string[], deps: OuroCliDeps = createDefau
         agent: setupAgent,
         socketPath: deps.socketPath,
         command: process.execPath,
-        commandArgs: [
-          path.join(__dirname, "ouro-bot-entry.js"),
-          "mcp-serve",
-          "--agent",
-          setupAgent,
-          "--socket",
-          deps.socketPath,
-        ],
+        commandArgs: mcpServeArgs(setupAgent, deps.socketPath, deps),
         timeoutMs: SETUP_CANARY_TIMEOUT_MS,
       })
       if (!canary.ok) deps.setExitCode?.(1)
@@ -9341,14 +9286,7 @@ export async function runOuroCli(args: string[], deps: OuroCliDeps = createDefau
       agent: command.agent,
       socketPath: canarySocketPath,
       command: process.execPath,
-      commandArgs: [
-        path.join(__dirname, "ouro-bot-entry.js"),
-        "mcp-serve",
-        "--agent",
-        command.agent,
-        "--socket",
-        canarySocketPath,
-      ],
+      commandArgs: mcpServeArgs(command.agent, canarySocketPath, deps),
       requiredSenses: command.requiredSenses ?? [],
     })
     if (!result.ok) deps.setExitCode?.(1)
@@ -9366,22 +9304,15 @@ export async function runOuroCli(args: string[], deps: OuroCliDeps = createDefau
       ignoreOverviewHealth: true,
       ignoreSenseHealth: true,
       hostStallObserved: command.hostStallObserved === true,
-      commandArgs: [
-        path.join(__dirname, "ouro-bot-entry.js"),
-        "mcp-serve",
-        "--agent",
-        command.agent,
-        "--socket",
-        canarySocketPath,
-      ],
+      commandArgs: mcpServeArgs(command.agent, canarySocketPath, deps),
     })
     if (!result.ok) deps.setExitCode?.(1)
     const jsonPayload = result.ok || result.repair
       ? { ...result, repair: result.repair ?? buildMcpBridgeRepairGuidance(command.agent) }
-      : { ...result, nextSteps: buildMcpDoctorNextSteps(result, command.agent) }
+      : { ...result, nextSteps: buildMcpDoctorNextSteps(result, command.agent, runsOnV2(command.agent, deps)) }
     const message = command.json
       ? JSON.stringify(jsonPayload, null, 2)
-      : formatMcpStatusDoctorResult(result, command.agent)
+      : formatMcpStatusDoctorResult(result, command.agent, runsOnV2(command.agent, deps))
     deps.writeStdout(message)
     return message
   }
@@ -10045,67 +9976,6 @@ export async function runOuroCli(args: string[], deps: OuroCliDeps = createDefau
     }
   }
 
-  // ── auth switch (local, no daemon socket needed) ──
-  if (command.kind === "auth.switch") {
-    return executeLegacyAuthSwitch(command, deps)
-  }
-  /* v8 ignore stop */
-
-  // ── config models (local, no daemon socket needed) ──
-  /* v8 ignore start -- config models: tested via daemon-cli.test.ts @preserve */
-  if (command.kind === "config.models") {
-    const { config } = readAgentConfigForAgent(command.agent, deps.bundlesRoot, "checked")
-    const provider = config.humanFacing.provider
-    if (provider !== "github-copilot") {
-      const message = `model listing not available for ${provider} — check provider documentation.`
-      deps.writeStdout(message)
-      return message
-    }
-    const progress = createHumanCommandProgress(deps, "config models")
-    const writeMessage = (message: string): string => {
-      progress.end()
-      deps.writeStdout(message)
-      return message
-    }
-    try {
-      progress.startPhase("reading github-copilot credentials")
-      const credential = await readProviderCredentialRecord(command.agent, "github-copilot", deps, {
-        onProgress: (message) => progress.updateDetail(message),
-      })
-      const ghConfig: Record<string, string | number> = credential.ok
-        ? { ...credential.record.config, ...credential.record.credentials }
-        : {}
-      if (!credential.ok || typeof ghConfig.githubToken !== "string" || typeof ghConfig.baseUrl !== "string") {
-        progress.completePhase("reading github-copilot credentials", credential.ok ? "missing fields" : credential.reason)
-        throw new Error(`github-copilot credentials not configured. Run \`ouro auth --agent ${command.agent} --provider github-copilot\` first.`)
-      }
-      progress.completePhase("reading github-copilot credentials", "found")
-      const fetchFn = deps.fetchImpl ?? fetch
-      progress.startPhase("listing github-copilot models")
-      const models = await listGithubCopilotModels(ghConfig.baseUrl, ghConfig.githubToken, fetchFn)
-      progress.completePhase("listing github-copilot models", `${models.length} model${models.length === 1 ? "" : "s"}`)
-      if (models.length === 0) {
-        return writeMessage("no models found")
-      }
-      const lines = ["available models:"]
-      for (const m of models) {
-        const caps = m.capabilities?.length ? ` (${m.capabilities.join(", ")})` : ""
-        lines.push(`  ${m.id}${caps}`)
-      }
-      const message = lines.join("\n")
-      return writeMessage(message)
-    } catch (error) {
-      progress.end()
-      throw error
-    }
-  }
-  /* v8 ignore stop */
-
-  // ── config model (local, no daemon socket needed) ──
-  /* v8 ignore start -- config model: tested via daemon-cli.test.ts @preserve */
-  if (command.kind === "config.model") {
-    return executeLegacyConfigModel(command, deps)
-  }
   /* v8 ignore stop */
 
   // ── voice join / leave / status (local audio lane; no daemon socket, control is a local unix socket) ──
@@ -10377,18 +10247,6 @@ export async function runOuroCli(args: string[], deps: OuroCliDeps = createDefau
     return message
   }
 
-  // ── context-loss gauntlet (local, no daemon socket needed) ──
-  if (command.kind === "work.gauntlet") {
-    const { runContextLossGauntlet, formatContextLossGauntletText } = await import("../context-loss-gauntlet")
-    if (!command.agent) throw new Error("work gauntlet requires --agent <name>")
-    const bundlesRoot = deps.bundlesRoot ?? getAgentBundlesRoot()
-    const agentRoot = deps.agentBundleRoot ?? path.join(bundlesRoot, `${command.agent}.ouro`)
-    const report = runContextLossGauntlet(command.agent, agentRoot, { homeDir: deps.homeDir })
-    const message = command.format === "json" ? JSON.stringify(report, null, 2) : formatContextLossGauntletText(report)
-    deps.writeStdout(message)
-    return message
-  }
-
   // ── context-loss Sentinel (local, no daemon socket needed) ──
   if (command.kind === "work.sentinel" || command.kind === "work.sentinel.refresh") {
     const {
@@ -10487,11 +10345,8 @@ export async function runOuroCli(args: string[], deps: OuroCliDeps = createDefau
       const statusOutput = command.json
         ? `${JSON.stringify(statusPayload, null, 2)}\n`
         : buildInnerStatusOutput(statusPayload)
-      const message = command.legacyAlias === "inner"
-        ? [`legacy alias: use \`ouro private status --agent ${command.agent}\``, statusOutput].join("\n")
-        : statusOutput
-      deps.writeStdout(message)
-      return message
+      deps.writeStdout(statusOutput)
+      return statusOutput
     } catch {
       const message = "error: no agent context — use --agent <name> to specify"
       deps.writeStdout(message)

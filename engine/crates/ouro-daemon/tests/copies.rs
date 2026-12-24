@@ -13,7 +13,7 @@ use ouro_core::{
 use ouro_daemon::credentials::CredentialManager;
 use ouro_daemon::hands::mcp_client::{McpClientTools, McpEntryTransport, McpServerEntry};
 use ouro_daemon::heart::copies::{
-    COPIES_ONE_MACHINE, COPIES_TOO_FEW, Copies, Here, Place, health, report, report_at,
+    COPIES_ONE_MACHINE, COPIES_TOO_FEW, Copies, For, Here, Place, health, report, report_at,
 };
 use ouro_daemon::{
     BackgroundScheduler, ControlConfig, ControlServer, Daemon, SchedulerConfig, SyntheticModel,
@@ -214,6 +214,7 @@ impl World {
                 "imessage": {"enabled": true},
                 "teams": {"enabled": true},
                 "a2a": {"enabled": true},
+                "voice": {"enabled": true},
             },
             "sync": {"enabled": true},
         });
@@ -291,7 +292,9 @@ impl World {
             clock,
             Box::new(move || {
                 let mut here = Here::of(&asked.upgrade().unwrap(), Some(&seen));
-                here.senses = ["imessage", "teams", "a2a"].map(String::from).into();
+                here.senses = ["imessage", "teams", "a2a", "voice"]
+                    .map(String::from)
+                    .into();
                 here.senses.retain(|sense| seen.is_connected(sense));
                 here
             }),
@@ -302,19 +305,7 @@ impl World {
         daemon.attach_sense_host(host.clone());
         host.set_copies(copies.clone());
         let sent = Arc::default();
-        let (_, token) = ensure_sense_token(&root, "imessage").unwrap();
-        let sense = SenseClient::start(
-            ClientConfig::new("imessage", &token, Capabilities::default()),
-            Arc::new(Wire(host.clone())),
-            Arc::new(Phone {
-                sent: Arc::clone(&sent),
-                chat: Arc::clone(&self.chat),
-                clock: self.clock.clone(),
-                unconfirmed: false,
-            }),
-            Arc::new(NullSink),
-        );
-        assert!(sense.wait_connected(Duration::from_secs(30)));
+        let sense = self.phone(machine, &host, &sent);
         Copy {
             machine,
             copies,
@@ -330,6 +321,24 @@ impl World {
             sent,
             daemon,
         }
+    }
+
+    /// Connects iMessage to `host`, the copy on `machine`.
+    fn phone(&self, machine: &str, host: &Host, sent: &Arc<Mutex<Vec<String>>>) -> SenseClient {
+        let (_, token) = ensure_sense_token(&self.root(machine), "imessage").unwrap();
+        let sense = SenseClient::start(
+            ClientConfig::new("imessage", &token, Capabilities::default()),
+            Arc::new(Wire(host.clone())),
+            Arc::new(Phone {
+                sent: Arc::clone(sent),
+                chat: Arc::clone(&self.chat),
+                clock: self.clock.clone(),
+                unconfirmed: false,
+            }),
+            Arc::new(NullSink),
+        );
+        assert!(sense.wait_connected(Duration::from_secs(30)));
+        sense
     }
 
     /// Lets time pass for the copies that are up, each on a thread of its own as on its own
@@ -1298,6 +1307,30 @@ fn doctor_hears_of_the_copies_and_a_clean_stop() {
     assert_eq!(studio["senses"], json!(["imessage"]));
 }
 
+/// The read it cuts off itself doesn't mean that its last note can't get through.
+#[test]
+fn a_copy_stopped_while_it_reads_the_notes_still_says_that_it_stopped() {
+    let w = World::new();
+    let (a, b) = (w.start("mini"), w.start("studio"));
+    b.copies.beat();
+    let reading = w.dir.path().join("reading");
+    let slow = format!("touch '{}'; sleep 5; git-upload-pack", reading.display());
+    let config = ["config", "remote.origin.uploadpack", &slow];
+    git(&w.root("studio"), &config);
+    let beating = b.copies.start();
+    let until = std::time::Instant::now() + Duration::from_secs(30);
+    while !reading.exists() {
+        assert!(std::time::Instant::now() < until, "it never read");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    drop(beating);
+    a.copies.beat();
+    let said = report(&w.root("mini"), w.clock.now_ms());
+    let mut studio = said.as_array().unwrap().iter();
+    let studio = studio.find(|c| c["name"] == "studio").unwrap();
+    assert_eq!(studio["stopped"], true, "{studio}");
+}
+
 /// Copies on one machine go down together, and two that share a machine id share one note, so
 /// neither pair is the two machines doctor wants.
 #[test]
@@ -1952,9 +1985,19 @@ impl World {
         capabilities: Capabilities,
         handler: Arc<dyn SenseHandler>,
     ) -> SenseClient {
-        let (_, token) = ensure_sense_token(&self.root(copy.machine), "teams").unwrap();
+        self.connect_as("teams", copy, capabilities, handler)
+    }
+
+    fn connect_as(
+        &self,
+        sense: &str,
+        copy: &Copy,
+        capabilities: Capabilities,
+        handler: Arc<dyn SenseHandler>,
+    ) -> SenseClient {
+        let (_, token) = ensure_sense_token(&self.root(copy.machine), sense).unwrap();
         let sense = SenseClient::start(
-            ClientConfig::new("teams", &token, capabilities),
+            ClientConfig::new(sense, &token, capabilities),
             Arc::new(Wire(copy.host.clone())),
             handler,
             Arc::new(NullSink),
@@ -2248,6 +2291,12 @@ impl World {
         let sense = self.connect(copy, capabilities, Arc::new(phone));
         Chatting { sense, sent }
     }
+
+    /// Leaves `copy` with Teams and no iMessage.
+    fn takes_teams_for_imessage(&self, copy: &mut Copy) {
+        copy.sense = self.teams_on(copy).sense;
+        until_gone(copy, "imessage");
+    }
 }
 
 /// The first machine is answering a Teams message when its database is copied. Its Teams then
@@ -2260,9 +2309,13 @@ fn copied_while_answering() -> (World, Copy, Arc<AtomicBool>) {
 }
 
 fn until_teams_is_gone(copy: &Copy) {
+    until_gone(copy, "teams");
+}
+
+fn until_gone(copy: &Copy, sense: &str) {
     let until = std::time::Instant::now() + Duration::from_secs(30);
-    while copy.host.is_connected("teams") {
-        assert!(std::time::Instant::now() < until, "Teams never went away");
+    while copy.host.is_connected(sense) {
+        assert!(std::time::Instant::now() < until, "{sense} never went away");
         std::thread::sleep(Duration::from_millis(20));
     }
 }
@@ -2305,6 +2358,136 @@ fn copied_after_failing() -> (World, Copy, Chatting) {
         .unwrap();
     w.copy_database();
     (w, first, teams)
+}
+
+/// The daemon on `mini` restarts in the middle of answering a text, 20 minutes after both copies
+/// started; `studio` never had iMessage unless `both`, and restarts too if `also`. How long the
+/// answer took, and how many answers both copies gave in the end.
+fn restarted_while_answering_a_text(both: bool, also: bool) -> (u64, usize) {
+    let w = World::new();
+    let (first, mut other) = (w.start("mini"), w.start("studio"));
+    if !both {
+        w.takes_teams_for_imessage(&mut other);
+    }
+    w.pass(20 * MINUTE, &[&first, &other]);
+    let hangs = w.hang_next();
+    first.hear(w.message("one"));
+    if both {
+        other.hear(w.message("one"));
+    }
+    while total(&[&first, &other], "question one") == 0 {
+        w.pass_for_chats_while_busy(30 * SECOND, &[&first, &other]);
+    }
+    assert_eq!(first.asked("question one"), 1, "it is the first in line");
+    drop(first);
+    if also {
+        drop(other);
+        other = w.start("studio");
+        w.takes_teams_for_imessage(&mut other);
+        other.copies.beat();
+    }
+
+    let mut back = w.start("mini");
+    let cut_off = w.clock.now_ms();
+    // The old sense reconnects, and then the restarted one.
+    back.sense = w.phone(back.machine, &back.host, &back.sent);
+    let answers = || back.sent() + other.sent();
+    while answers() == 0 && w.clock.now_ms() < cut_off + 10 * MINUTE {
+        back.copies.beat();
+        other.copies.beat();
+        std::thread::sleep(Duration::from_millis(2_500));
+        if answers() == 0 {
+            w.clock.advance(5 * SECOND);
+        }
+    }
+    let took = w.clock.now_ms() - cut_off;
+    w.pass_for_chats(5 * MINUTE, &[&back, &other]);
+    hangs.store(false, SeqCst);
+    (took, answers())
+}
+
+/// `studio` has long been alone and without iMessage, so its last note is old. It connects
+/// iMessage, `mini` starts beside it, and both hear a text at once. How many runs that made.
+fn connected_since_its_last_note(told: bool) -> usize {
+    let w = World::new();
+    let (first, mut other) = (w.start("mini"), w.start("studio"));
+    w.takes_teams_for_imessage(&mut other);
+    w.pass(5 * MINUTE, &[&first, &other]);
+    drop(first);
+    w.pass(100 * MINUTE, &[&other]);
+    assert!(other.copies.alone());
+    other.sense = w.phone(other.machine, &other.host, &other.sent);
+    if told {
+        // What connecting has the running daemon do.
+        other.copies.beat();
+    }
+    let back = w.start("mini");
+    back.copies.beat();
+    back.hear(w.message("one"));
+    other.hear(w.message("one"));
+    w.pass_for_chats(5 * MINUTE, &[&back, &other]);
+    assert!(back.sent() + other.sent() >= 1);
+    total(&[&back, &other], "question one")
+}
+
+#[test]
+fn a_copy_that_just_connected_imessage_and_one_that_starts_answer_a_text_once() {
+    assert_eq!(connected_since_its_last_note(true), 1);
+}
+
+#[test]
+fn two_copies_that_start_together_after_a_night_off_answer_a_text_once() {
+    let w = World::new();
+    let mut both = [w.start("mini"), w.start("studio")];
+    w.pass(5 * MINUTE, &[&both[0], &both[1]]);
+    // Each closes iMessage and writes a last note before it ends.
+    for copy in &mut both {
+        w.takes_teams_for_imessage(copy);
+        copy.copies.beat();
+    }
+    drop(both);
+    w.clock.advance(8 * 60 * MINUTE);
+    let mut both = [w.start("mini"), w.start("studio")];
+    for copy in &mut both {
+        w.takes_teams_for_imessage(copy);
+    }
+    for _ in 0..2 {
+        both.iter().for_each(|copy| copy.copies.beat());
+    }
+    for copy in &mut both {
+        copy.sense = w.phone(copy.machine, &copy.host, &copy.sent);
+        copy.hear(w.message("one"));
+    }
+    // Both are asked before either has told the other.
+    std::thread::sleep(Duration::from_secs(5));
+    let [a, b] = &both;
+    w.pass_for_chats(5 * MINUTE, &[a, b]);
+    assert_eq!(a.sent() + b.sent(), 1);
+    assert_eq!(total(&[a, b], "question one"), 1);
+}
+
+#[test]
+fn an_old_note_without_imessage_lets_nobody_answer_early() {
+    assert_eq!(connected_since_its_last_note(false), 1);
+}
+
+#[test]
+fn a_text_cut_off_when_both_copies_restart_is_answered_within_seconds() {
+    let (took, answers) = restarted_while_answering_a_text(false, true);
+    assert_eq!(answers, 1);
+    assert!(took <= 10 * SECOND, "it took {took} ms");
+}
+
+#[test]
+fn a_text_cut_off_by_a_restart_is_answered_within_seconds_when_no_other_copy_has_imessage() {
+    let (took, answers) = restarted_while_answering_a_text(false, false);
+    assert_eq!(answers, 1);
+    assert!(took <= 10 * SECOND, "it took {took} ms");
+}
+
+#[test]
+fn a_text_cut_off_by_a_restart_is_answered_once_when_the_other_copy_has_imessage_too() {
+    assert_eq!(restarted_while_answering_a_text(true, false).1, 1);
 }
 
 fn sent_by(teams: &Chatting) -> usize {
@@ -2432,7 +2615,15 @@ fn sending_until(
     let (copies, cancel) = (Arc::clone(&from.copies), cancel.clone());
     let input = json!({"sense": "teams", "conversation_id": chat, "text": text});
     std::thread::spawn(move || {
-        copies.send_through_another("cli:here", Trust::Family, key, &input, &[], &cancel)
+        copies.send_through_another(
+            For::SendMessage,
+            "cli:here",
+            Trust::Family,
+            key,
+            &input,
+            &[],
+            &cancel,
+        )
     })
 }
 
@@ -2764,6 +2955,32 @@ fn a_message_handed_to_a_running_turn_here_goes_through_no_other_copy() {
     hangs.store(false, SeqCst);
 }
 
+/// A turn's message has the same key whichever machine runs it. The first machine sent it, then
+/// went quiet before it answered; the second took the turn over and makes the call again.
+#[test]
+fn a_message_the_other_copy_sent_for_the_same_turn_is_not_sent_again() {
+    let (w, first, second, teams) = teams_on_the_first();
+    first
+        .host
+        .send_proactive("teams", "chat-ari", "ready", "call-1")
+        .unwrap();
+    assert_eq!(sent_by(&teams), 1);
+    let up = [&first, &second];
+    // Past the ten minutes in which the same text to the same chat is refused.
+    w.pass(11 * MINUTE, &up);
+    let receipt = until_sent(&w, &up, sending(&second, "ready", "call-1")).unwrap();
+    let receipt: Value = serde_json::from_str(&receipt).unwrap();
+    assert_eq!(
+        (
+            &receipt["delivered"],
+            &receipt["message_id"],
+            &receipt["via"]
+        ),
+        (&json!(true), &json!("sent"), &json!("mini"))
+    );
+    assert_eq!(sent_by(&teams), 1);
+}
+
 /// Windows moves no folder while a file in it is open, and the copies' git may have one open.
 fn move_dir(from: &std::path::Path, to: &std::path::Path) {
     let until = std::time::Instant::now() + Duration::from_secs(30);
@@ -3082,7 +3299,7 @@ fn listed(copy: &Copy, id: &str) -> (Value, Value, Value) {
         .unwrap_or_else(|| panic!("{list}"));
     let task = tasks.iter().find(|t| t["id"] == id);
     let task = task.unwrap_or_else(|| panic!("no {id} in {list}"));
-    let done = task["monitor"]["done"].clone();
+    let done = task["watch"]["done"].clone();
     (task["status"].clone(), task["machine"].clone(), done)
 }
 
@@ -3096,7 +3313,7 @@ fn a_watch_is_listed_as_it_is_where_it_runs_and_cancelled_there_from_either_copy
         let input = json!({"command": command, "wake_on": "exit"});
         let made = tool_on(&first, "shell", input).unwrap();
         let text = |key: &str| made[key].as_str().unwrap().to_string();
-        (text("monitor_id"), text("job_id"))
+        (text("watch_id"), text("job_id"))
     };
     let (kept, kept_job) = watch("sleep 600");
     let (ends, _) = watch("while [ ! -f ended ]; do sleep 0.1; done");
@@ -3219,7 +3436,7 @@ fn a_watch_is_not_said_to_have_ended_because_a_machine_that_never_ran_it_does_no
     w.pass(MINUTE, &[&first]);
     let input = json!({"command": "sleep 600", "wake_on": "exit"});
     let made = tool_on(&first, "shell", input).unwrap();
-    let id = made["monitor_id"].as_str().unwrap();
+    let id = made["watch_id"].as_str().unwrap();
     w.bundle("air");
     let to = w.root("air").join("state/ouro.db");
     rusqlite::Connection::open(ouro_arc::bundle_db_path(&w.root("mini")))
@@ -3345,4 +3562,255 @@ fn files_go_nowhere_when_messaging_is_paused_while_they_go_up() {
         "{said}"
     );
     assert_eq!((sent_by(&teams), left_of_calls(&w)), (0, String::new()));
+}
+
+#[cfg(unix)]
+mod phone {
+    use super::*;
+    use ouro_sense_sdk::{ActionName, ActionRequest, ActionResult};
+
+    /// A phone line: every call it was asked to place, how each ends, and whether they ring on.
+    struct Line {
+        rung: Arc<Mutex<Vec<Value>>>,
+        ends: Arc<Mutex<Result<Value, RpcError>>>,
+        rings: Arc<AtomicBool>,
+    }
+
+    impl SenseHandler for Line {
+        fn outbound(&self, _: OutboundParams) -> Result<DeliveryReceipt, RpcError> {
+            Err(RpcError::new(code::UNSUPPORTED, "not in this test"))
+        }
+        fn execute_action(&self, req: &ActionRequest) -> ActionResult {
+            self.rung.lock().unwrap().push(req.args.clone());
+            while self.rings.load(SeqCst) {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            match self.ends.lock().unwrap().clone() {
+                Ok(call) => ActionResult::ok(&req.request_id, call),
+                Err(e) => ActionResult::error(&req.request_id, e),
+            }
+        }
+    }
+
+    struct Phoning {
+        sense: SenseClient,
+        rung: Arc<Mutex<Vec<Value>>>,
+        ends: Arc<Mutex<Result<Value, RpcError>>>,
+        rings: Arc<AtomicBool>,
+    }
+
+    fn phone_on(w: &World, copy: &Copy) -> Phoning {
+        let answered = json!({"call_id": "CA1", "to": "+15550142", "outcome": "answered"});
+        let (rung, ends) = (Arc::default(), Arc::new(Mutex::new(Ok(answered))));
+        let rings = Arc::new(AtomicBool::new(false));
+        let line = Line {
+            rung: Arc::clone(&rung),
+            ends: Arc::clone(&ends),
+            rings: Arc::clone(&rings),
+        };
+        let capabilities = Capabilities {
+            voice_realtime: true,
+            actions: vec![ActionName::VoicePlaceCall.as_str().into()],
+            ..Capabilities::default()
+        };
+        let sense = w.connect_as("voice", copy, capabilities, Arc::new(line));
+        Phoning {
+            sense,
+            rung,
+            ends,
+            rings,
+        }
+    }
+
+    fn phone_on_the_first() -> (World, Copy, Copy, Phoning) {
+        let w = World::new();
+        let (first, second) = (w.start("mini"), w.start("studio"));
+        let phone = phone_on(&w, &first);
+        w.pass(MINUTE, &[&first, &second]);
+        (w, first, second, phone)
+    }
+
+    fn phoning(from: &Copy) -> JoinHandle<Result<Value, String>> {
+        let daemon = Arc::clone(&from.daemon);
+        let input = json!({"to": "+15550142", "purpose": "to say it's ready"});
+        std::thread::spawn(move || tool_by(&daemon, "voice_call", &input))
+    }
+
+    #[test]
+    fn a_phone_call_is_made_once_by_the_copy_that_has_the_voice_sense() {
+        let (w, first, second, phone) = phone_on_the_first();
+        let up = [&first, &second];
+        let receipt = until_sent(&w, &up, phoning(&second)).unwrap();
+        assert_eq!(
+            (&receipt["outcome"], &receipt["via"]),
+            (&json!("answered"), &json!("mini"))
+        );
+        let rung = phone.rung.lock().unwrap().clone();
+        assert_eq!(rung.len(), 1);
+        assert_eq!(rung[0]["purpose"], "to say it's ready");
+        assert_eq!(calls_left(&w), "");
+    }
+
+    #[test]
+    fn a_phone_call_whose_answer_was_lost_rings_once_though_the_other_copy_restarts() {
+        let (w, first, second, phone) = phone_on_the_first();
+        let hook = refusing(&w, "answers");
+        let said = until_sent(&w, &[&first, &second], phoning(&second)).unwrap_err();
+        assert!(said.contains("may have rung"), "{said}");
+        std::fs::remove_file(&hook).unwrap();
+        let Phoning { sense, rung, .. } = phone;
+        drop((sense, first));
+        let first = w.start("mini");
+        let again = phone_on(&w, &first);
+        w.pass(MINUTE, &[&first, &second]);
+        let receipt = until_sent(&w, &[&first, &second], phoning(&second)).unwrap();
+        assert_eq!(
+            (&receipt["outcome"], &receipt["via"]),
+            (&json!("answered"), &json!("mini"))
+        );
+        let rings = (rung.lock().unwrap().len(), again.rung.lock().unwrap().len());
+        assert_eq!(rings, (1, 0));
+    }
+
+    #[test]
+    fn a_phone_call_nobody_got_is_said_to_have_rung_only_when_it_may_have() {
+        let (w, first, second, phone) = phone_on_the_first();
+        let up = [&first, &second];
+        let ends = |code, why: &str| *phone.ends.lock().unwrap() = Err(RpcError::new(code, why));
+        ends(code::TERMINAL, "no such number");
+        let said = until_sent(&w, &up, phoning(&second)).unwrap_err();
+        assert!(
+            said.contains("no such number") && said.contains("Nobody was called"),
+            "{said}"
+        );
+        ends(code::UNCONFIRMED, "could not reach Twilio");
+        let said = until_sent(&w, &up, phoning(&second)).unwrap_err();
+        assert!(said.contains("may have rung"), "{said}");
+        // Asking again rings nobody.
+        until_sent(&w, &up, phoning(&second)).unwrap_err();
+        assert_eq!(phone.rung.lock().unwrap().len(), 2);
+
+        // The one with the phone is gone.
+        let (w, first, second, phone) = phone_on_the_first();
+        drop((phone.sense, first));
+        w.pass(5 * MINUTE, &[&second]);
+        let said = until_sent(&w, &[&second], phoning(&second)).unwrap_err();
+        assert!(
+            said.contains("last heard") && said.contains("Nobody was called"),
+            "{said}"
+        );
+        assert_eq!(phone.rung.lock().unwrap().len(), 0);
+    }
+
+    #[test]
+    fn a_message_goes_out_while_a_phone_call_rings() {
+        let (w, first, second, phone) = phone_on_the_first();
+        let teams = w.teams_on(&first);
+        let up = [&first, &second];
+        w.pass(MINUTE, &up);
+        phone.rings.store(true, SeqCst);
+        let call = phoning(&second);
+        let until = std::time::Instant::now() + Duration::from_secs(60);
+        while phone.rung.lock().unwrap().is_empty() {
+            assert!(std::time::Instant::now() < until, "it never rang");
+            first.copies.make_calls();
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let sent = sending(&second, "ready", "call-1");
+        while !sent.is_finished() {
+            assert!(
+                std::time::Instant::now() < until,
+                "the message waits for the phone"
+            );
+            first.copies.make_calls();
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert!(sent.join().unwrap().is_ok());
+        assert_eq!(sent_by(&teams), 1);
+        phone.rings.store(false, SeqCst);
+        assert_eq!(until_sent(&w, &up, call).unwrap()["outcome"], "answered");
+        assert_eq!(phone.rung.lock().unwrap().len(), 1);
+    }
+
+    /// A turn's phone call is journaled under the same key whichever machine runs it, so one that
+    /// `first` made itself is there when the machine that took the turn over asks for it.
+    #[test]
+    fn a_phone_call_the_other_copy_made_for_the_same_turn_is_not_made_again() {
+        let (w, first, second, phone) = phone_on_the_first();
+        let up = [&first, &second];
+        let input = json!({"sense": "voice", "to": "+15550142", "purpose": ""});
+        let ask = |key: &'static str| {
+            let (copies, input) = (Arc::clone(&second.copies), input.clone());
+            std::thread::spawn(move || {
+                let cancel = CancelToken::new();
+                let trust = Trust::Family;
+                copies.send_through_another(
+                    For::VoiceCall,
+                    "cli:here",
+                    trust,
+                    key,
+                    &input,
+                    &[],
+                    &cancel,
+                )
+            })
+        };
+        let began = |key| {
+            let attempt = ouro_arc::SideEffectAttempt {
+                idempotency_key: key,
+                action: "voice_call",
+                digest: "d",
+                supports_idempotency: false,
+                can_reconcile: false,
+            };
+            first
+                .store
+                .begin_side_effect(&attempt, w.clock.now_ms())
+                .unwrap();
+        };
+        began("answered");
+        let ended = json!({"outcome": "no-answer"});
+        first
+            .store
+            .record_receipt("answered", &ended, w.clock.now_ms())
+            .unwrap();
+        let said = until_sent(&w, &up, ask("answered")).unwrap();
+        assert!(said.contains("no-answer"), "{said}");
+
+        began("cut off");
+        // It stays unknown however long ago it was.
+        first
+            .store
+            .quarantine_side_effect("cut off", w.clock.now_ms())
+            .unwrap();
+        let later = w.clock.now_ms() + 1;
+        assert_eq!(first.store.give_up_unknown(later, later).unwrap(), 0);
+        let said = until_sent(&w, &up, ask("cut off")).unwrap_err();
+        assert!(
+            !said.never_sent && said.why.contains("may have rung"),
+            "{said:?}"
+        );
+        assert_eq!(phone.rung.lock().unwrap().len(), 0);
+    }
+
+    #[test]
+    fn a_copy_whose_voice_sense_cannot_phone_uses_the_one_that_can() {
+        let (w, first, second, phone) = phone_on_the_first();
+        let listens = Capabilities {
+            voice_realtime: true,
+            ..Capabilities::default()
+        };
+        let line = Line {
+            rung: Arc::default(),
+            ends: Arc::clone(&phone.ends),
+            rings: Arc::default(),
+        };
+        let _deaf = w.connect_as("voice", &second, listens, Arc::new(line));
+        let up = [&first, &second];
+        w.pass(MINUTE, &up);
+        assert_eq!(
+            until_sent(&w, &up, phoning(&second)).unwrap()["via"],
+            "mini"
+        );
+    }
 }

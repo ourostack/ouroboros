@@ -29,24 +29,19 @@ describe("COMMAND_REGISTRY", () => {
   })
 
   it("contains all top-level commands from parseOuroCommand", () => {
-    // W6 Unit 8b retired the legacy `task` and `reminder` umbrella verbs
-    // alongside the built-in task module; W6 Unit 10 restored `task` as
-    // an alias that routes through the desk MCP server (verb-and-router
-    // layer — no business logic in the harness).
     const expectedCommands = [
       "up", "stop", "down", "status", "logs", "dev", "hatch", "rollback", "versions",
-      "doctor", "whoami", "config", "changelog", "chat", "msg",
-      "habit", "poke", "friend", "link", "auth", "thoughts", "private", "inner",
+      "doctor", "whoami", "changelog", "chat", "msg",
+      "habit", "poke", "friend", "link", "auth", "thoughts", "private",
       "attention", "session", "mcp", "mcp-serve", "acp-serve", "setup", "hook", "connect", "bluebubbles",
-      // desk umbrella CLI + task alias
-      "desk", "task",
+      "desk",
       // legacy-tasks-to-desk migrator
       "migrate-to-desk",
     ]
     for (const cmd of expectedCommands) {
       expect(COMMAND_REGISTRY).toHaveProperty(cmd)
     }
-    expect(COMMAND_REGISTRY).not.toHaveProperty("reminder")
+    for (const gone of ["reminder", "task", "config", "inner"]) expect(COMMAND_REGISTRY).not.toHaveProperty(gone)
   })
 
   it("each entry has required fields", () => {
@@ -68,9 +63,7 @@ describe("COMMAND_REGISTRY", () => {
   })
 
   it("entries with subcommands have a non-empty array", () => {
-    // friend, habit, auth, attention, mcp, desk, task should have subcommands
-    // (legacy task umbrella retired in W6 Unit 8b; restored as alias in W6 Unit 10)
-    const commandsWithSubcommands = ["friend", "habit", "auth", "attention", "mcp", "desk", "task"]
+    const commandsWithSubcommands = ["friend", "habit", "auth", "attention", "mcp", "desk"]
     for (const cmd of commandsWithSubcommands) {
       const entry = COMMAND_REGISTRY[cmd]
       expect(entry.subcommands).toBeDefined()
@@ -125,18 +118,6 @@ describe("getGroupedHelp()", () => {
     expect(result).toMatch(/\n {4}mailbox +See the letters an agent has filed for you\n/)
   })
 
-  it("keeps deprecated aliases out of grouped help", () => {
-    const result = getGroupedHelp()
-    expect(COMMAND_REGISTRY["inner"].hidden).toBe(true)
-    expect(result).not.toContain("inner")
-  })
-
-  it("documents the inner command only as a private-status legacy alias", () => {
-    const result = getCommandHelp("inner")!
-    expect(result).toContain("Legacy alias for `ouro private status`")
-    expect(result).toContain("ouro inner [--agent <name>]")
-  })
-
   it("includes a Usage header line", () => {
     const result = getGroupedHelp()
     expect(result).toMatch(/usage:/i)
@@ -181,7 +162,7 @@ describe("getCommandHelp()", () => {
   it("includes Sentinel read and refresh help under work commands", () => {
     const workHelp = getCommandHelp("work")!
     const sentinelHelp = getCommandHelp("work sentinel")!
-    expect(workHelp).toContain("card|gauntlet|sentinel")
+    expect(workHelp).toContain("card|sentinel")
     expect(workHelp).toContain("sentinel")
     expect(sentinelHelp).toContain("ouro work sentinel [refresh]")
     expect(sentinelHelp).toContain("--agent <name>")
@@ -434,16 +415,8 @@ describe("parseOuroCommand help handling", () => {
     expect(parseOuroCommand(["help", "chat"])).toEqual({ kind: "help", command: "chat" })
   })
 
-  it("parses 'help task' as { kind: 'help', command: 'task' }", () => {
-    expect(parseOuroCommand(["help", "task"])).toEqual({ kind: "help", command: "task" })
-  })
-
   it("parses 'chat --help' as { kind: 'help', command: 'chat' }", () => {
     expect(parseOuroCommand(["chat", "--help"])).toEqual({ kind: "help", command: "chat" })
-  })
-
-  it("parses 'task --help' as { kind: 'help', command: 'task' }", () => {
-    expect(parseOuroCommand(["task", "--help"])).toEqual({ kind: "help", command: "task" })
   })
 
   it("parses 'status --help' as { kind: 'help', command: 'status' }", () => {
@@ -464,7 +437,6 @@ describe("parseOuroCommand help handling", () => {
       .toEqual({ kind: "help", command: "vault recover" })
     expect(parseOuroCommand(["help", "vault", "recover"])).toEqual({ kind: "help", command: "vault recover" })
     expect(parseOuroCommand(["help", "auth", "verify"])).toEqual({ kind: "help", command: "auth verify" })
-    expect(parseOuroCommand(["auth", "switch", "--help"])).toEqual({ kind: "help", command: "auth switch" })
     expect(parseOuroCommand(["provider", "refresh", "--help"])).toEqual({ kind: "help", command: "provider refresh" })
     expect(parseOuroCommand(["use", "--help"])).toEqual({ kind: "help", command: "use" })
     expect(parseOuroCommand(["a2a", "card", "--help"])).toEqual({ kind: "help", command: "a2a card" })
@@ -575,11 +547,9 @@ describe("runOuroCli help execution", () => {
     expect(JSON.parse(result)).toMatchObject({ tool: "ouro" })
   })
 
-  it("every declared command is one the usage text lists, except a hidden legacy spelling", () => {
+  it("every declared command is one the usage text lists", () => {
     const lines = usage().split("\n")
-    expect(CLI_COMMANDS.filter((command) => command.hidden).map((command) => command.name)).toEqual(["inner"])
-    expect(helpEntry(CLI_COMMANDS.find((command) => command.hidden)!)).toMatchObject({ hidden: true })
-    for (const command of CLI_COMMANDS.filter((declared) => !declared.hidden)) {
+    for (const command of CLI_COMMANDS) {
       const words = command.name.split(" ")
       const last = words.pop()!
       const prefix = `  ouro ${[...words, ""].join(" ")}`
@@ -644,7 +614,6 @@ describe("runOuroCli help execution", () => {
     const deps = makeDeps()
 
     await expect(runOuroCli(["help", "auth", "verify"], deps)).resolves.toContain("ouro auth verify [--agent <name>]")
-    await expect(runOuroCli(["help", "auth", "switch"], deps)).resolves.toContain("ouro auth switch [--agent <name>]")
     await expect(runOuroCli(["help", "provider", "refresh"], deps)).resolves.toContain("ouro provider refresh [--agent <name>]")
     await expect(runOuroCli(["help", "use"], deps)).resolves.toContain("ouro use [--agent <name>]")
   })

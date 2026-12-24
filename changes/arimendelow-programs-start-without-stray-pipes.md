@@ -1,0 +1,2 @@
+- On a Mac, an MCP server could stay down after a restart: when several programs started at the same moment, reading its secret could wait for a program that never exits, and the server was never tried again. Starting the programs it needs no longer waits for another one, and a start that ran out of time is tried again.
+- `ouro-v2 doctor` says when an MCP server's start still hangs, instead of promising a retry that couldn't happen.

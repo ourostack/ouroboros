@@ -1,0 +1,2 @@
+- A correction such as "actually, get Alien instead" from family no longer blocks the agent's tools on Telegram and other relationship-scoped turns. It already didn't elsewhere. A turn someone else relayed is still held.
+- A watch no longer gives a dead or stalled download as its example of something to ask the owner about.

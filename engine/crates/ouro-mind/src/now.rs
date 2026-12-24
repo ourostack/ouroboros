@@ -75,10 +75,32 @@ pub struct Asked {
     /// How many of its steps are done, and the ones that are not.
     pub done: usize,
     pub left: Vec<String>,
-    /// The card or task doing it.
-    pub kept_by: Option<String>,
+    /// The card or task it is on, or why nothing keeps it. What is live there is [`Work`].
+    pub kept_by: Result<String, String>,
     /// The day it is due, `YYYY-MM-DD`, when it has one.
     pub due: Option<String>,
+}
+
+/// What is live on a card or task that people's asks are on: a link to a card says where work
+/// would be done, not that any is.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Work {
+    pub id: String,
+    /// The sessions and tasks running on it now.
+    pub running: Vec<String>,
+    /// What will wake the agent for it, and in how long, where that has a time.
+    pub wakes: Vec<(String, Option<u64>)>,
+    /// The sessions that worked on it and ended with nothing set to wake them, and how long ago
+    /// each last started a turn.
+    pub ended: Vec<Ended>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Ended {
+    pub session: String,
+    pub ago_ms: u64,
+    /// Whether its last turn said nothing, which also completes: it may have left its job undone.
+    pub silent: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -103,6 +125,8 @@ pub struct NowBoard {
     pub sent: Vec<Sent>,
     pub rested: Vec<Rested>,
     pub asked: Vec<Asked>,
+    /// Each card and task in `asked`, where only Family reads.
+    pub work: Vec<Work>,
     pub due: Vec<Due>,
     /// The people the board mentions, in their own time: `Sam: Sun 20 Dec 6:30am, morning, ...`.
     pub people: Vec<String>,
@@ -161,10 +185,20 @@ impl NowBoard {
             if let Some(due) = &a.due {
                 line.push_str(&format!("; due {due}"));
             }
-            if let Some(by) = &a.kept_by {
-                line.push_str(&format!("; {} is doing it", clean(by)));
+            match &a.kept_by {
+                Ok(on) => line.push_str(&format!("; on {}", clean(on))),
+                Err(why) => line.push_str(&format!("; {}", clean(why))),
             }
             out.push(format!("{line} [{}]", clean(&a.id)));
+        }
+        let (idle, live): (Vec<&Work>, Vec<&Work>) = self
+            .work
+            .iter()
+            .partition(|w| w.running.is_empty() && w.wakes.is_empty());
+        out.extend(live.iter().map(|w| format!("- on {}", w.line())));
+        if !idle.is_empty() {
+            let idle: Vec<String> = idle.iter().map(|w| w.line()).collect();
+            out.push(format!("{IDLE}{}", idle.join("; ")));
         }
         for d in &self.due {
             let when = match &d.day {
@@ -195,8 +229,9 @@ impl NowBoard {
         let said = self.said();
         (!said.is_empty()).then(|| {
             format!(
-                "{NEWS_PREFIX} your other sessions did this since your last step; keep what they \
-                 promised and don't repeat or contradict them:\n{}",
+                "{NEWS_PREFIX} background, not a message to answer: go on with this turn's own job. \
+                 Your other sessions did this since your last step; keep what they promised and \
+                 don't repeat or contradict them:\n{}",
                 said.join("\n")
             )
         })
@@ -257,6 +292,40 @@ impl NowBoard {
     }
 }
 
+impl Work {
+    fn line(&self) -> String {
+        let running = self
+            .running
+            .iter()
+            .map(|r| format!("{} is running", gist(r)));
+        let wakes = self.wakes.iter().map(|(what, when)| {
+            let when = when.map(|ms| format!(" in {}", ago(ms)));
+            format!("\"{}\" wakes me{}", gist(what), when.unwrap_or_default())
+        });
+        let ended: Vec<String> = self
+            .ended
+            .iter()
+            .map(|e| {
+                let said = if e.silent { ", without a word" } else { "" };
+                format!("{} {} ago{said}", clean(&e.session), ago(e.ago_ms))
+            })
+            .collect();
+        let ended = (!ended.is_empty())
+            .then(|| format!("ended, with nothing set to wake them: {}", ended.join(", ")));
+        let parts: Vec<String> = running.chain(wakes).chain(ended).collect();
+        match parts.is_empty() {
+            true => clean(&self.id),
+            false => format!("{} ({})", clean(&self.id), parts.join("; ")),
+        }
+    }
+}
+
+/// Before the cards and tasks that have nothing live on them. It names what it can't see, so that
+/// a lane working elsewhere isn't started twice.
+const IDLE: &str = "- on this machine, nothing is set to wake me for these and no session or task \
+     on them is running (a lane elsewhere shows only once a watch names its card, so look before \
+     starting one): ";
+
 /// `s` on one line, cut to [`GIST_CHARS`].
 fn gist(s: &str) -> String {
     let flat = clean(s);
@@ -313,7 +382,16 @@ mod tests {
     }
 
     #[test]
-    fn what_someone_asked_shows_its_words_date_and_the_work_doing_it() {
+    fn what_someone_asked_shows_its_words_date_and_what_is_live_on_it() {
+        let ended = |session: &str, ago_ms, silent| Ended {
+            session: session.into(),
+            ago_ms,
+            silent,
+        };
+        let work = |id: &str| Work {
+            id: id.into(),
+            ..Default::default()
+        };
         let board = NowBoard {
             asked: vec![Asked {
                 id: "a1".into(),
@@ -321,14 +399,39 @@ mod tests {
                 words: "book\nit".into(),
                 done: 0,
                 left: Vec::new(),
-                kept_by: Some("trips/boat".into()),
+                kept_by: Ok("trips/boat".into()),
                 due: Some("2026-12-24".into()),
             }],
+            work: vec![
+                Work {
+                    ended: vec![ended("looks", 3 * 3_600_000, true)],
+                    ..work("trips/boat")
+                },
+                Work {
+                    running: vec!["script".into()],
+                    wakes: vec![
+                        ("the job exits".into(), None),
+                        ("Ring Sam".into(), Some(7 * 3_600_000)),
+                    ],
+                    ended: vec![ended("art", 60_000, false), ended("ink", 120_000, false)],
+                    ..work("site/film")
+                },
+                work("site/launch"),
+            ],
             ..Default::default()
         };
-        let line = "- Pat asked: \"book it\"; due 2026-12-24; trips/boat is doing it [a1]";
         let text = board.render().unwrap();
-        assert!(text.contains(line), "{text}");
+        let lines: Vec<&str> = text.lines().skip(1).collect();
+        assert_eq!(
+            lines,
+            [
+                "- Pat asked: \"book it\"; due 2026-12-24; on trips/boat [a1]",
+                "- on site/film (script is running; \"the job exits\" wakes me; \"Ring Sam\" wakes me in 7h; ended, with nothing set to wake them: art 1m ago, ink 2m ago)",
+                &format!(
+                    "{IDLE}trips/boat (ended, with nothing set to wake them: looks 3h ago, without a word); site/launch"
+                ),
+            ]
+        );
     }
 
     #[test]

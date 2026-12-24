@@ -500,8 +500,8 @@ export async function preflightToolCall(name: string, args: Record<string, strin
 
     const risk = riskProfileForTool(def, name, args)
     const orientationPolicy = ctx?.orientationFrame?.actionPolicy
-    // A family speaker's hold is advice; a relationship-scoped turn always enforces it.
-    if (orientationPolicy?.mode === "correction_hold" && (!orientationPolicy.advisory || ctx?.relationshipAuthorization)
+    // A family speaker's hold is advice, on every door they speak through; a turn someone else relayed still enforces it.
+    if (orientationPolicy?.mode === "correction_hold" && (!orientationPolicy.advisory || ctx?.relationshipAuthorization?.relayed)
       && orientationPolicyBlocks(risk, orientationPolicy.blockedMutationKinds)) {
       emitNervesEvent({
         level: "warn", event: "tool.orientation_hold_block", component: "tools",

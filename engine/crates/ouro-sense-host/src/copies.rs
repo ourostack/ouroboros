@@ -32,6 +32,8 @@ pub enum Say {
 
 /// What a copy of the agent knows of its other copies.
 pub trait Copies: Send + Sync {
+    /// A sense connected here: the other copies are told at once.
+    fn connected(&self) {}
     /// Whether no other copy is around, so there is nothing to ask.
     fn alone(&self) -> bool;
     /// Whether another copy did the work `key`.

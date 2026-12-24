@@ -34,8 +34,6 @@ export {
   summarizeDaemonStartupFailure,
 } from "./cli-exec"
 
-export { pingGithubCopilotModel } from "./cli-exec"
-
 // ── Defaults ──
 export {
   createDefaultOuroCliDeps,

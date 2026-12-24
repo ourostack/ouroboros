@@ -22,6 +22,10 @@ const GO_ON: &str = "[You were cut off before you finished. The steps you comple
 
 const MARK: &str = "turn:";
 
+pub(crate) fn turn_key(message: &Message) -> Option<&str> {
+    message.id.as_deref()?.strip_prefix(MARK)
+}
+
 /// `message` as the opening message of turn `key`.
 pub(crate) fn mark(message: Message, key: &str) -> Message {
     Message {
@@ -33,7 +37,7 @@ pub(crate) fn mark(message: Message, key: &str) -> Message {
 /// Where turn `key`'s messages start in `history`, where its latest attempt starts, and where
 /// they end.
 fn span(history: &[Message], key: &str) -> Option<(usize, usize, usize)> {
-    let marked = |m: &Message| Some(m.id.as_deref()?.strip_prefix(MARK)? == key);
+    let marked = |m: &Message| Some(turn_key(m)? == key);
     let start = history.iter().position(|m| marked(m) == Some(true))?;
     let latest = history.iter().rposition(|m| marked(m) == Some(true))?;
     let later = history
@@ -51,7 +55,7 @@ pub(crate) fn delivered(history: &[Message], key: &str) -> Vec<Delivered> {
 
 /// Where the turn that `history` ends in opened.
 pub(crate) fn opened(history: &[Message]) -> usize {
-    let opening = |m: &Message| m.id.as_deref().is_some_and(|id| id.starts_with(MARK));
+    let opening = |m: &Message| turn_key(m).is_some();
     history.iter().rposition(opening).unwrap_or(history.len())
 }
 

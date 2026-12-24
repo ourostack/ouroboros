@@ -64,7 +64,7 @@ export function buildAwaitTurnMessage(options: AwaitTurnMessageOptions): string 
   const ask = options.ownerAsk ?? null
   lines.push(ask ? `owner asked: ${ask.at}${ask.question ? ` ("${ask.question}")` : ""}` : "owner asked: never")
   if (!ask && options.lastObservation && WAITING_ON_OWNER.test(options.lastObservation)) {
-    lines.push("my owner has not been asked about this await, so \"awaiting a decision\" is not true. if the download is confirmed stalled, or media_queue marks it owner_decision_needed, ask now with verdict 'ask_owner', unless family or a family-trust agent already said to clear it: then that is the decision, so clear it with media_blocklist_stalled and go_ahead.")
+    lines.push("my owner has not been asked about this await, so \"awaiting a decision\" is not true. a stuck download needs nobody's decision: media_diagnose_and_fix, or the tool media_queue names in fix_with, gets another copy, and if family or a family-trust agent already said to clear it, media_blocklist_stalled with go_ahead does so at once. when something else does need the owner, ask now with verdict 'ask_owner'.")
   }
 
   if (options.checkpoint) {
@@ -74,7 +74,7 @@ export function buildAwaitTurnMessage(options: AwaitTurnMessageOptions): string 
 
   lines.push("")
   lines.push("look around and decide. if the condition is met, call resolve_await with verdict='yes', a one-line observation, and a message: what i tell whoever asked, in plain words to them, saying what i just checked. otherwise call resolve_await with verdict='no' and a one-line observation of what i saw this tick.")
-  lines.push("verdicts: 'yes' (condition met), 'no' (not yet or unsure), 'ask_owner' (only when the condition cannot be met without my owner deciding, e.g. a confirmed dead download, or a stall the tool marks owner_decision_needed; give a plain question and 2-4 choices).")
+  lines.push("verdicts: 'yes' (condition met), 'no' (not yet or unsure), 'ask_owner' (only when the condition cannot be met without my owner deciding; give a plain question and 2-4 choices).")
 
   return lines.join("\n")
 }

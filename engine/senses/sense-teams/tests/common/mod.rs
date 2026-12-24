@@ -1,10 +1,10 @@
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use rsa::PrivateKey;
+use rsa::sha2::Sha256;
 use rsa::traits::PublicKeyParts;
-use rsa::{Pkcs1v15Sign, RsaPrivateKey};
 use sense_teams::jwt::Jwk;
 use serde_json::{Value, json};
-use sha2::{Digest, Sha256};
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -14,7 +14,7 @@ use tiny_http::{Header, Response, Server};
 pub const APP_ID: &str = "00000000-0000-0000-0000-00000000a001";
 
 pub struct TestKey {
-    pub private: RsaPrivateKey,
+    pub private: PrivateKey,
     pub jwk: Jwk,
 }
 
@@ -25,12 +25,12 @@ impl TestKey {
 }
 
 fn make_key(kid: &str) -> TestKey {
-    let private = RsaPrivateKey::new(&mut rand_core::OsRng, 1024).unwrap();
+    let private = PrivateKey::new(&mut rand::rngs::SysRng, 1024).unwrap();
     let jwk = Jwk {
         kty: "RSA".into(),
         kid: kid.into(),
-        n: URL_SAFE_NO_PAD.encode(private.n().to_bytes_be()),
-        e: URL_SAFE_NO_PAD.encode(private.e().to_bytes_be()),
+        n: URL_SAFE_NO_PAD.encode(private.n_bytes()),
+        e: URL_SAFE_NO_PAD.encode(private.e_bytes()),
     };
     TestKey { private, jwk }
 }
@@ -70,10 +70,7 @@ pub fn sign_with(k: &TestKey, kid: &str, claims: &Value) -> String {
     let signed = format!("{header}.{payload}");
     let sig = k
         .private
-        .sign(
-            Pkcs1v15Sign::new::<Sha256>(),
-            &Sha256::digest(signed.as_bytes()),
-        )
+        .pkcs1v15_sign::<Sha256>(signed.as_bytes())
         .unwrap();
     format!("{signed}.{}", URL_SAFE_NO_PAD.encode(sig))
 }

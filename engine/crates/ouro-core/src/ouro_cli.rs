@@ -38,6 +38,7 @@ pub fn output_fed_until(
         return Err(ErrorKind::TimedOut.into());
     }
     cmd.env("PATH", crate::exec::tool_path());
+    crate::exec::find_program(cmd);
     crate::hooks::own_process_group(cmd);
     let mut child = cmd
         .stdin(if input.is_some() {
@@ -103,6 +104,34 @@ pub fn no_node(stderr: &[u8]) -> Option<&'static str> {
         .then_some("`ouro` can't start: it needs Node 22 or newer, and none was found")
 }
 
+/// The answers `ouro` words itself.
+const VAULT_ANSWERS: [&str; 3] = [
+    "the vault server's login limit is used up",
+    "username or password is incorrect",
+    "the saved API key (client_id and client_secret) was rejected",
+];
+
+/// What the vault answered, such as `HTTP 429`, or that it is locked. `ouro` writes an answer as
+/// `vault login for <account> failed: <answer>`. The server's own words after a status could repeat
+/// what was sent to it, so they are not passed on, and neither is any other line.
+fn vault_said(stderr: &[u8]) -> Option<String> {
+    let said = String::from_utf8_lossy(stderr);
+    said.lines().find_map(|line| {
+        if line.starts_with("Ouro credential vault is locked") {
+            return Some("the vault is locked on this machine".into());
+        }
+        let (_, answer) = line.strip_prefix("vault ")?.split_once(" failed: ")?;
+        if VAULT_ANSWERS.iter().any(|known| answer.starts_with(known)) {
+            return Some(answer.trim().into());
+        }
+        let status = answer.strip_prefix("HTTP ")?.get(..3)?;
+        match status.parse::<u16>().ok()? {
+            429 => Some("HTTP 429 (too many requests)".into()),
+            status => Some(format!("HTTP {status}")),
+        }
+    })
+}
+
 /// Why `asked` could not do `what`.
 pub fn refusal(stderr: &[u8], asked: &str, what: &str) -> String {
     if let Some(why) = no_node(stderr) {
@@ -114,7 +143,10 @@ pub fn refusal(stderr: &[u8], asked: &str, what: &str) -> String {
         Some("unknown-door" | "usage") => {
             format!("the installed `ouro` is too old to {what}; update it with `ouro self-update`")
         }
-        Some(code) => format!("{asked} could not {what} ({code})"),
+        Some(code) => match vault_said(stderr) {
+            Some(answer) => format!("{asked} could not {what} ({code}): {answer}"),
+            None => format!("{asked} could not {what} ({code})"),
+        },
         None => format!("{asked} could not {what}"),
     }
 }
