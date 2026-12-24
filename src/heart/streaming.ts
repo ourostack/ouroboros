@@ -589,6 +589,22 @@ function toResponsesUserContent(
   return parts.length > 0 ? parts : ""
 }
 
+/**
+ * A tool call as every provider takes it. The history keeps a refused call exactly as the model made it, broken arguments and
+ * all, but one such call 400s each later request: Claude on Copilot wants arguments that are a JSON object, and GPT-4.1 a name
+ * of letters, digits, _ and - (tried 2026-12-24). The refusal beside the call says what was wrong with it.
+ */
+export function sendableToolCall(call: OpenAI.ChatCompletionMessageToolCall): OpenAI.ChatCompletionMessageToolCall {
+  if (call.type !== "function") return call
+  const name = call.function.name.replace(/[^a-zA-Z0-9_-]/g, "_") || "unnamed"
+  let args = "{}"
+  try {
+    const parsed: unknown = JSON.parse(call.function.arguments)
+    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) args = call.function.arguments
+  } catch { /* unparseable arguments go out as {} */ }
+  return name === call.function.name && args === call.function.arguments ? call : { ...call, function: { ...call.function, name, arguments: args } }
+}
+
 export function toResponsesInput(
   messages: OpenAI.ChatCompletionMessageParam[],
 ): { instructions: string; input: ResponseItem[] } {
@@ -623,7 +639,7 @@ export function toResponsesInput(
         input.push(assistantItem as ResponseItem);
       }
       if (a.tool_calls) {
-        for (const tc of a.tool_calls) {
+        for (const tc of a.tool_calls.map(sendableToolCall)) {
           /* v8 ignore next -- type narrowing: OpenAI SDK only emits function tool_calls @preserve */
           if (tc.type !== "function") continue;
           input.push({
