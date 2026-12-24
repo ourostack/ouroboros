@@ -93,7 +93,9 @@ describe("ouro up", () => {
     v2Agent("dee", "stopped", { enabled: false })
     const { deps, asked } = cli({ "up ada": { exitCode: 1, stdout: "", stderr: "launchd said no\n" } })
 
-    expect(await runOuroCli(["up"], deps)).toBe([
+    const progress = vi.fn()
+
+    expect(await runOuroCli(["up"], { ...deps, writeRaw: progress, isTTY: false })).toBe([
       "ada: couldn't start.",
       "  launchd said no",
       "up bea: done",
@@ -102,6 +104,9 @@ describe("ouro up", () => {
       "If something seems off: ouro doctor",
     ].join("\n"))
     expect(asked).toEqual(["up ada", "up bea"])
+    const marks = progress.mock.calls.join("")
+    expect(marks).toContain("✗ starting ada")
+    expect(marks).toContain("✓ starting bea")
     expect(deps.setExitCode).toHaveBeenCalledWith(1)
     expect(deps.startDaemonProcess).not.toHaveBeenCalled()
   })

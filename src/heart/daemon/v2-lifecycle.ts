@@ -73,6 +73,8 @@ function notExpected(agent: V2Agent): string | null {
   return null
 }
 
+type StartProgress = Record<"startPhase" | "completePhase" | "failPhase", (label: string) => void>
+
 /**
  * Starts the ouro-v2 agents `ouro up` means and says how each went; null when there are none. `leaveV1Alone` is set when
  * no v1 agent needs `ouro up` to go on: the v1 daemon would run no agent, and its launchd job can replace ouro-v2's.
@@ -80,12 +82,12 @@ function notExpected(agent: V2Agent): string | null {
 export async function startV2Agents(
   named: string | undefined,
   deps: OuroCliDeps,
-  onStart: (label: string) => void,
+  progress: StartProgress,
 ): Promise<{ text: string; leaveV1Alone: boolean } | null> {
   const all = v2AgentsHere(deps)
   if (named !== undefined) {
     const agent = namedV2Agent(named, all, deps)
-    if (agent) return { text: await startOne(agent, deps, onStart), leaveV1Alone: true }
+    if (agent) return { text: await startOne(agent, deps, progress), leaveV1Alone: true }
     const sharing = v1AgentsHere(deps, all).filter((name) => name !== named)
     return sharing.length > 0
       ? { text: `${named} runs on v1, which starts every v1 agent here together: ${[named, ...sharing].sort().join(", ")}.`, leaveV1Alone: false }
@@ -111,23 +113,28 @@ export async function startV2Agents(
     // ouro-v2 updates and restarts its own agents. One that was stopped on purpose stays stopped.
     lines.push(`Left as they were, because this is an unattended update: ${all.map(({ name }) => name).join(", ")}.`)
   } else {
-    for (const agent of all) lines.push(notExpected(agent) ?? await startOne(agent, deps, onStart))
+    for (const agent of all) lines.push(notExpected(agent) ?? await startOne(agent, deps, progress))
     if (v2Only) lines.push("If something seems off: ouro doctor")
   }
   if (v1DaemonAlive) lines.push("Ouro's v1 daemon is still running here, and no agent on this machine uses it. Stop it: ouro stop --v1")
   return { text: lines.join("\n"), leaveV1Alone: v2Only }
 }
 
-async function startOne(agent: V2Agent, deps: OuroCliDeps, onStart: (label: string) => void): Promise<string> {
-  onStart(`starting ${agent.name}`)
+async function startOne(agent: V2Agent, deps: OuroCliDeps, progress: StartProgress): Promise<string> {
+  const label = `starting ${agent.name}`
+  progress.startPhase(label)
   let why: string
   try {
     const answer = await askV2("up", agent, deps)
-    if (answer.exitCode === 0) return printed(answer) || `${agent.name}: started`
+    if (answer.exitCode === 0) {
+      progress.completePhase(label)
+      return printed(answer) || `${agent.name}: started`
+    }
     why = failure("up", agent, answer)
   } catch (error) {
     why = (error as Error).message
   }
+  progress.failPhase(label)
   deps.setExitCode?.(1)
   return `${agent.name}: couldn't start.\n${indent(why)}`
 }
