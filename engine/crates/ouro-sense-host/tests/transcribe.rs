@@ -86,6 +86,12 @@ impl Rig {
     }
 }
 
+/// Compares whole arguments: the audio's folder is `ouro-voice-` and random letters, so its path
+/// can hold `-ng` too.
+fn has_flag(args: &str, flag: &str) -> bool {
+    args.split_whitespace().any(|arg| arg == flag)
+}
+
 #[test]
 fn a_voice_note_is_heard_on_the_gpu_with_beam_search() {
     let rig = Rig::new();
@@ -106,7 +112,7 @@ fn a_voice_note_is_heard_on_the_gpu_with_beam_search() {
         args.contains("-l auto") && args.contains("-bs 5 -bo 5"),
         "{args}"
     );
-    assert!(!args.contains("-ng"), "{args}");
+    assert!(!has_flag(&args, "-ng"), "{args}");
 }
 
 #[test]
@@ -121,10 +127,10 @@ fn a_gpu_crash_falls_back_to_the_cpu() {
     let runs: Vec<&str> = args.lines().collect();
     assert_eq!(runs.len(), 2, "{args}");
     assert!(
-        runs[1].contains("-ng") && runs[1].contains("-l en"),
+        has_flag(runs[1], "-ng") && runs[1].contains("-l en"),
         "{args}"
     );
-    assert!(!runs[1].contains("-bs"), "{args}");
+    assert!(!has_flag(runs[1], "-bs"), "{args}");
 }
 
 #[test]
