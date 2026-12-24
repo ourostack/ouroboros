@@ -60,9 +60,9 @@ If you run a relay, set `RELAY_DIRECTORY_CREDENTIAL`, so strangers can't look up
 
 The old key signs a handoff to the new one, and v2 peers that hold the agent at Friend or Family follow it: their friend record and peers file move to the new DID.
 
-- **The agent writes first:** its message brings the handoff, directly or through the relay.
+- **The agent writes first:** its message brings the handoff, when it reaches the peer directly.
 - **A peer writes first, directly:** the agent can't open the message, so its refusal carries the handoff. The peer follows it and sends the message once more, sealed to the new key. The agent can't tell whom it is refusing, so anyone who reaches its address can see which old DIDs became the new one.
-- **A peer writes first, through the relay only:** the message is still lost, and the send fails. The peer follows once the agent has written to it, or once someone puts the new DID in its peers file and friend record.
+- **Only the relay connects them:** neither gets through. The peer's message is lost and its send fails, and the relay turns away the agent's messages, because the peer lists only the old DID. Someone has to put the new DID in the peer's peers file and friend record.
 
 Afterwards the old DID still works as an address: a task, a watch or a message aimed at it goes to the new DID, and the chat goes on with its history. It never says who a message is from, so the old key is a stranger's.
 
