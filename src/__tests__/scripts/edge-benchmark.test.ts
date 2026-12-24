@@ -267,24 +267,24 @@ describe("edge-benchmark same-runner baseline", () => {
   const os = require("os") as typeof import("os")
   const linuxArm = { platform: "linux", arch: "arm64" }
 
-  it("only considers engine changes with optional docs and change notes for skipping measurement", () => {
+  it("skips measurement only for changes to nothing the package is made from", () => {
     const engine = "engine/crates/core/src/lib.rs\0engine/tests/fixture.json\0"
     const note = "changes/fix.md\0"
-    expect(bench.engineOnlyChange(2, engine)).toBe(true)
-    expect(bench.engineOnlyChange(3, note + engine)).toBe(true)
-    expect(bench.engineOnlyChange(4, `${note}${engine}docs/architecture/rust-v2-architecture.md\0`)).toBe(true)
-    expect(bench.engineOnlyChange(1, note)).toBe(false)
-    expect(bench.engineOnlyChange(1, "docs/testing-guide.md\0")).toBe(false)
-    for (const other of ["src/heart/daemon/ouro-entry.ts", ".github/scripts/edge-benchmark.cjs", "changes/README.md", "changes/sub/file.md"]) {
-      expect(bench.engineOnlyChange(4, `${note}${engine}${other}\0`)).toBe(false)
+    expect(bench.nothingPacked(2, engine)).toBe(true)
+    expect(bench.nothingPacked(3, note + engine)).toBe(true)
+    expect(bench.nothingPacked(4, `${note}${engine}docs/architecture/rust-v2-architecture.md\0`)).toBe(true)
+    expect(bench.nothingPacked(1, note)).toBe(true)
+    expect(bench.nothingPacked(2, `${note}.github/workflows/ffmpeg.yml\0`)).toBe(true)
+    for (const other of ["src/heart/daemon/ouro-entry.ts", ".github/scripts/edge-benchmark.cjs", ".github/workflows/edge-benchmark.yml", "changes/README.md", "changes/sub/file.md"]) {
+      expect(bench.nothingPacked(4, `${note}${engine}${other}\0`)).toBe(false)
     }
   })
 
   it("keeps measurement on missing or partial diffs, even if all visible paths are under engine", () => {
-    expect(bench.engineOnlyChange(0, "")).toBe(false)
-    expect(bench.engineOnlyChange(undefined, "engine/lib.rs\0")).toBe(false)
-    expect(bench.engineOnlyChange(2, "engine/lib.rs\0")).toBe(false)
-    expect(bench.engineOnlyChange(1, "engine/lib")).toBe(false)
+    expect(bench.nothingPacked(0, "")).toBe(false)
+    expect(bench.nothingPacked(undefined, "engine/lib.rs\0")).toBe(false)
+    expect(bench.nothingPacked(2, "engine/lib.rs\0")).toBe(false)
+    expect(bench.nothingPacked(1, "engine/lib")).toBe(false)
   })
 
   /** A package root whose `ouro --version` busy-waits `delayMs`, then logs its name, standing in for a built harness. */

@@ -38,21 +38,21 @@ esac
           CONTENTS: contents, STATUS: String(status), CHANGED_FILES: String(count) },
       })
       const lines = existsSync(output) ? readFileSync(output, "utf8").trim().split("\n") : []
-      return { status: result.status, digest: lines.find((line) => line.startsWith(`${side}=`)) ?? "", engine: lines.includes("engine=true") }
+      return { status: result.status, digest: lines.find((line) => line.startsWith(`${side}=`)) ?? "", same: lines.includes("same=true") }
     }
     const packed = run('npm() { printf "%s" "$CONTENTS" > "$3/cli.tgz"; return "$STATUS"; }\n' + script("Pack"))
     if (packed.status !== 0) return packed
-    const paths = "Check for an engine-only pull request"
-    const eligible = enabled(step(paths), { "matrix.side": side, "github.event_name": "pull_request" }) && run(script(paths)).engine
+    const paths = "Check whether the pull request changes anything packed"
+    const eligible = enabled(step(paths), { "matrix.side": side, "github.event_name": "pull_request" }) && run(script(paths)).same
     const digest = "Fingerprint the packed CLI"
-    return enabled(step(digest), { "matrix.side": side, "steps.paths.outputs.engine": String(eligible) }) ? run(script(digest)) : packed
+    return enabled(step(digest), { "matrix.side": side, "steps.paths.outputs.same": String(eligible) }) ? run(script(digest)) : packed
   } finally {
     rmSync(dir, { recursive: true, force: true })
   }
 }
 
 describe("edge benchmark workflow", () => {
-  it("only skips for matching engine-only PR packages with both outputs", () => {
+  it("only skips for matching packages of a pull request that changes nothing packed with both outputs", () => {
     expect(bench).toMatch(/^    needs: pack$/m)
     expect(pack).not.toContain("continue-on-error:")
     expect(pack).toContain("CHANGED_FILES: ${{ github.event.pull_request.changed_files }}")

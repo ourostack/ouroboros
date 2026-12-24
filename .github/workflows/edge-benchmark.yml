@@ -72,19 +72,19 @@ jobs:
           test -s "$RUNNER_TEMP/pack/${{ matrix.side }}/"*.tgz
           git rev-parse --short HEAD > "$RUNNER_TEMP/pack/${{ matrix.side }}/commit"
 
-      - name: Check for an engine-only pull request
+      - name: Check whether the pull request changes anything packed
         id: paths
         if: github.event_name == 'pull_request' && matrix.side == 'change'
         env:
           CHANGED_FILES: ${{ github.event.pull_request.changed_files }}
         run: |
-          engine=$(node -p 'require("./.github/scripts/edge-benchmark.cjs").engineOnlyChange(Number(process.env.CHANGED_FILES))')
-          echo "engine=$engine" >> "$GITHUB_OUTPUT"
+          same=$(node -p 'require("./.github/scripts/edge-benchmark.cjs").nothingPacked(Number(process.env.CHANGED_FILES))')
+          echo "same=$same" >> "$GITHUB_OUTPUT"
 
-      # Each matrix leg owns one output. Only an engine-only change can match the base.
+      # Each matrix leg owns one output. Only a change to nothing packed can match the base.
       - name: Fingerprint the packed CLI
         id: digest
-        if: matrix.side == 'base' || steps.paths.outputs.engine == 'true'
+        if: matrix.side == 'base' || steps.paths.outputs.same == 'true'
         run: |
           digest=$(sha256sum < "$RUNNER_TEMP/pack/${{ matrix.side }}/"*.tgz)
           echo "${{ matrix.side }}=${digest%% *}" >> "$GITHUB_OUTPUT"
