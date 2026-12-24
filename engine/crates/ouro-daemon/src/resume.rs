@@ -8,7 +8,7 @@
 
 use crate::{Delivered, TurnRequest, deliveries, hands::tools};
 use ouro_arc::ArcStore;
-use ouro_core::message::CUT_OFF_CALL;
+use ouro_core::message::cut_off_call;
 use ouro_core::policy::ApprovalCheckpoint;
 use ouro_core::turn::GO_ON;
 use ouro_core::{ContentBlock, Message, Role};
@@ -105,8 +105,10 @@ pub(crate) fn find(
             };
             results.push(match receipt {
                 Some(receipt) => ContentBlock::tool_result(id, receipt, false),
-                None if input.is_null() => ContentBlock::tool_result(id, CUT_OFF_CALL, true),
-                None => ContentBlock::tool_result(id, OUTCOME_UNKNOWN, true),
+                None => {
+                    let why = cut_off_call(input).unwrap_or_else(|| OUTCOME_UNKNOWN.into());
+                    ContentBlock::tool_result(id, why, true)
+                }
             });
         }
         history.insert(at + 1, Message::user(results));
@@ -244,11 +246,18 @@ mod tests {
             found(&store, &mut history),
             Found::Reply(text) if text == "Booked."
         ));
-        let mut history = vec![opening("book it", "k"), call("call_0", "note", Value::Null)];
+        let mut history = vec![
+            opening("book it", "k"),
+            call("call_0", "note", json!("{\"to\": \"a")),
+        ];
         assert!(matches!(found(&store, &mut history), Found::Steps { .. }));
         assert_eq!(
             history[2].content,
-            [ContentBlock::tool_result("call_0", CUT_OFF_CALL, true)]
+            [ContentBlock::tool_result(
+                "call_0",
+                cut_off_call(&json!("{\"to\": \"a")).unwrap(),
+                true
+            )]
         );
     }
 

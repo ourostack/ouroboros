@@ -438,9 +438,9 @@ impl ChatDecoder {
                 )));
             }
             let input = if cut {
-                Value::Null
+                Value::String(call.args)
             } else {
-                call_input(&call.name, &call.args, truncated)?
+                call_input(&call.name, call.args, truncated)?
             };
             let id = if call.id.is_empty() {
                 format!("call_{index}")

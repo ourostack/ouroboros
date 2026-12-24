@@ -14,8 +14,8 @@ use crate::exec::{
 };
 use crate::hooks::{HookEvent, HookOutcome, Hooks};
 use crate::message::{
-    CUT_OFF_CALL, ContentBlock, Effect, Message, Role, ToolDescriptor,
-    apply_conversation_cache_checkpoint, sort_tool_descriptors,
+    ContentBlock, Effect, Message, Role, ToolDescriptor, apply_conversation_cache_checkpoint,
+    cut_off_call, sort_tool_descriptors,
 };
 pub use crate::policy::ApprovalDisposition;
 use crate::policy::{
@@ -6130,11 +6130,7 @@ enum Step {
 }
 
 fn skip(call: &ToolCall, why: &str) -> ContentBlock {
-    let why = if call.input.is_null() {
-        CUT_OFF_CALL.into()
-    } else {
-        format!("skipped: {why}")
-    };
+    let why = cut_off_call(&call.input).unwrap_or_else(|| format!("skipped: {why}"));
     ContentBlock::tool_result(&call.id, why, true)
 }
 
@@ -6164,10 +6160,10 @@ fn preflight(
     descriptors: &[ToolDescriptor],
     original: &ToolCall,
 ) -> Gate {
-    if original.input.is_null() {
+    if let Some(why) = cut_off_call(&original.input) {
         return Gate::Ready(Prepared {
             call: original.clone(),
-            action: Err(CUT_OFF_CALL.into()),
+            action: Err(why),
             context: Vec::new(),
         });
     }
@@ -6555,7 +6551,15 @@ fn process_calls(
             }
             // Calls in the same group already ran; their real results still land in history.
             if broken.is_none() {
-                broken = breaker.record(&member.call.name, &member.call.input, &content);
+                // One cut call after another is no progress, wherever each was cut.
+                let call = &member.call;
+                let cut = cut_off_call(&call.input).is_some();
+                let input = if cut {
+                    &serde_json::Value::Null
+                } else {
+                    &call.input
+                };
+                broken = breaker.record(&call.name, input, &content);
             }
         }
         i += group.len();

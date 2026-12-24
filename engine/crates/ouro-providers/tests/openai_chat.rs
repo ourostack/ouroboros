@@ -57,7 +57,7 @@ data: [DONE]\n\n";
 }
 
 #[test]
-fn a_call_cut_under_length_has_no_input_and_complete_ones_are_kept() {
+fn a_call_cut_under_length_is_given_as_text_and_complete_ones_are_kept() {
     let sse = "data: {\"choices\":[{\"delta\":{\"tool_calls\":[\
 {\"index\":0,\"id\":\"c0\",\"function\":{\"name\":\"ok\",\"arguments\":\"{}\"}},\
 {\"index\":1,\"id\":\"c1\",\"function\":{\"name\":\"cut\",\"arguments\":\"{\\\"a\\\":\"}}]}}]}\n\n\
@@ -70,14 +70,14 @@ data: [DONE]\n\n";
         ev[..2],
         [
             ModelEvent::Block(ContentBlock::tool_use("c0", "ok", json!({}))),
-            ModelEvent::Block(ContentBlock::tool_use("c1", "cut", json!(null))),
+            ModelEvent::Block(ContentBlock::tool_use("c1", "cut", json!("{\"a\":"))),
         ]
     );
     assert_eq!(ev.last(), Some(&ModelEvent::Stop(StopReason::MaxTokens)));
 }
 
 #[test]
-fn a_call_cut_before_its_first_argument_has_no_input() {
+fn a_call_cut_before_its_first_argument_is_still_cut() {
     let sse = "data: {\"choices\":[{\"delta\":{\"tool_calls\":[\
 {\"index\":0,\"id\":\"c0\",\"function\":{\"name\":\"cut\",\"arguments\":\"\"}}]}}]}\n\n\
 data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"length\"}]}\n\n";
@@ -85,7 +85,7 @@ data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"length\"}]}\n\n";
     t.push(FakeResponse::sse(sse));
     assert_eq!(
         events(&provider(&t), &req("m"))[0],
-        ModelEvent::Block(ContentBlock::tool_use("c0", "cut", json!(null)))
+        ModelEvent::Block(ContentBlock::tool_use("c0", "cut", json!("")))
     );
 }
 

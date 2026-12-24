@@ -549,3 +549,22 @@ fn view_image_validates_formats_magic_bytes_confinement_and_size_cap() {
         assert!(dang.is_error && dang.media.is_empty(), "{}", dang.content);
     }
 }
+
+#[test]
+fn a_long_file_is_written_in_parts_and_a_write_says_what_it_replaced() {
+    let dir = tempfile::tempdir().unwrap();
+    let fs = FsTools::new(dir.path());
+    let write = |input: Value| run(&fs, "write_file", input).content;
+    let first = write(json!({"path": "a.md", "content": "1\n"}));
+    assert_eq!(first, "wrote 2 bytes to a.md");
+    let next = write(json!({"path": "a.md", "content": "2\n", "append": true}));
+    assert_eq!(next, "added 2 bytes to the end of a.md, after the 2 it had");
+    let file = || std::fs::read_to_string(dir.path().join("a.md")).unwrap();
+    assert_eq!(file(), "1\n2\n");
+    let over = write(json!({"path": "a.md", "content": "3\n"}));
+    assert!(
+        over.starts_with("wrote 2 bytes to a.md, replacing the 4 it had, which are gone"),
+        "{over}"
+    );
+    assert_eq!(file(), "3\n");
+}

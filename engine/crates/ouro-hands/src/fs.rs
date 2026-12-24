@@ -8,6 +8,7 @@ use ouro_core::{Effect, ToolCall, ToolContext, ToolDescriptor, ToolExecutor, Too
 use regex::Regex;
 use serde_json::{Value, json};
 use std::borrow::Cow;
+use std::io::Write;
 use std::path::{Component, Path, PathBuf};
 
 /// The largest file `edit_file` loads to change.
@@ -570,12 +571,24 @@ impl FsTools {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
         }
-        std::fs::write(&path, content).map_err(|e| e.to_string())?;
-        let said = format!(
-            "wrote {} bytes to {}",
-            content.len(),
-            rel(&self.root()?, &path)
-        );
+        let had = std::fs::metadata(&path).map_or(0, |m| m.len());
+        let (bytes, shown) = (content.len(), rel(&self.root()?, &path));
+        let said = if a.get("append").and_then(Value::as_bool) == Some(true) {
+            let mut file = std::fs::OpenOptions::new();
+            let file = file.create(true).append(true).open(&path);
+            file.and_then(|mut f| f.write_all(content.as_bytes()))
+                .map_err(|e| e.to_string())?;
+            format!("added {bytes} bytes to the end of {shown}, after the {had} it had")
+        } else {
+            std::fs::write(&path, content).map_err(|e| e.to_string())?;
+            let over = match had {
+                0 => String::new(),
+                had => format!(
+                    ", replacing the {had} it had, which are gone (set `append` true to add to a file instead)"
+                ),
+            };
+            format!("wrote {bytes} bytes to {shown}{over}")
+        };
         Ok(ask_if_every_agent(said, [path.as_path()]))
     }
 
@@ -703,12 +716,13 @@ impl ToolExecutor for FsTools {
             ),
             ToolDescriptor::new(
                 "write_file",
-                "Create or overwrite a UTF-8 text file, creating parent directories. Returns the bytes written.",
+                "Create or overwrite a UTF-8 text file, or add to its end with append, creating parent directories. Returns the bytes written and replaced.",
                 schema(
                     &["path", "content"],
                     json!({
                         "path": {"type": "string", "description": "Destination file: workspace-relative, `~/...` or absolute. Outside the workspace needs Family trust."},
-                        "content": {"type": "string", "description": "Complete UTF-8 text to write to the file."}
+                        "content": {"type": "string", "description": "UTF-8 text to write: the whole file, or with append the next part of it."},
+                        "append": {"type": "boolean", "description": "Set true to add content to the end of the file, for one too long for a single call (default false: replace the file)."}
                     }),
                 ),
             )

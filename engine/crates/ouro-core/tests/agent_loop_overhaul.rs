@@ -1079,6 +1079,11 @@ fn a_cut_off_reply_is_whole_after_a_restart_and_with_guidance_in_it() {
     );
 }
 
+/// What had arrived of a cut call's arguments.
+fn got() -> Value {
+    json!(r#"{"text": "1. Baste"#)
+}
+
 /// A step the output limit ended, whose last call was cut.
 fn cut_calls(text: &str, list: &[(&str, &str, Value)]) -> Vec<ModelEvent> {
     let mut events = calls(list);
@@ -1108,22 +1113,22 @@ fn answer(history: &[Message], id: &str) -> (String, bool) {
 fn a_cut_call_never_runs_and_the_agent_is_told_why_and_goes_on() {
     // On its own, after a whole call, beside `rest`, and for a tool that needs approval.
     for (list, ran) in [
-        (vec![("c", "write_note", Value::Null)], vec![]),
+        (vec![("c", "write_note", got())], vec![]),
         (
             vec![
                 ("a", "read", json!({"tag": "a"})),
-                ("c", "write_note", Value::Null),
+                ("c", "write_note", got()),
             ],
             vec!["a"],
         ),
         (
             vec![
                 ("r", "rest", json!({"reason": "done"})),
-                ("c", "write_note", Value::Null),
+                ("c", "write_note", got()),
             ],
             vec![],
         ),
-        (vec![("c", "send_money", Value::Null)], vec![]),
+        (vec![("c", "send_money", got())], vec![]),
     ] {
         let rig = Rig::new(Scripted::new(vec![
             cut_calls("Now the main file.", &list),
@@ -1148,6 +1153,10 @@ fn a_cut_call_never_runs_and_the_agent_is_told_why_and_goes_on() {
         let (why, is_error) = answer(&history, "c");
         assert!(is_error && why.contains("output token limit"), "{why}");
         assert!(why.contains("smaller parts"), "{why}");
+        assert!(
+            why.contains("at 18 characters, ending `{\"text\": \"1. Baste`"),
+            "{why}"
+        );
         assert_eq!(finished_reply(&history[1..]).as_deref(), Some("Written."));
     }
 }
@@ -1156,7 +1165,7 @@ fn a_cut_call_never_runs_and_the_agent_is_told_why_and_goes_on() {
 fn a_call_cut_beside_one_that_waits_for_approval_never_runs_after_it() {
     let list = [
         ("pay", "send_money", json!({"to": "a"})),
-        ("c", "write_note", Value::Null),
+        ("c", "write_note", got()),
     ];
     let rig = Rig::new(Scripted::new(vec![cut_calls("", &list), say("Paid.")]));
     let mut history = Vec::new();
@@ -1177,7 +1186,7 @@ fn a_call_cut_beside_one_that_waits_for_approval_never_runs_after_it() {
 #[test]
 fn being_cut_the_same_way_again_and_again_is_the_loop_breakers() {
     let thought = || cut("");
-    let same_call = || cut_calls("", &[("c", "write_note", Value::Null)]);
+    let same_call = || cut_calls("", &[("c", "write_note", got())]);
     for step in [&thought as &dyn Fn() -> _, &same_call] {
         let rig = Rig::new(Scripted::new((0..9).map(|_| step()).collect()));
         let out = rig.run(&cfg(), &mut Vec::new());
