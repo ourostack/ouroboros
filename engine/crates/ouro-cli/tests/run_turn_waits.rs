@@ -65,7 +65,7 @@ fn hang_up_on_messages(root: &Path, running: Receiver<()>) {
             }
             let mut body = vec![0; length];
             reader.read_exact(&mut body).unwrap();
-            if first.contains("/messages") {
+            if first.contains("/turns/stream") {
                 let client = ControlClient::from_descriptor(&real);
                 let body: Value = serde_json::from_slice(&body).unwrap();
                 std::thread::spawn(move || client.post_message("desk", &body));

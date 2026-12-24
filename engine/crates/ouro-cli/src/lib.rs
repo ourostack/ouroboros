@@ -40,6 +40,7 @@ use ax::{
 use ouro_arc::{ArcStore, ExportOptions, bundle_db_path};
 use ouro_core::policy::ApprovalAnswer;
 use ouro_core::{ModelExecutor, OsRng, Trust, random_hex};
+use ouro_daemon::control_api::TurnStream;
 use ouro_daemon::credentials::{CredentialLookup, CredentialSource};
 use ouro_daemon::heart::launchd;
 use ouro_daemon::nerves::surface_usage::{
@@ -1775,38 +1776,57 @@ pub(crate) fn live_status_for(bundle_root: &Path) -> Option<Value> {
         .ok()
 }
 
-/// How often a turn whose answer didn't come is looked at again. Lane harness-small-fixes chose two
+/// How often a turn whose stream broke is looked at again. Lane harness-small-fixes chose two
 /// seconds on 2026-12-24, a guess: one small read, and nobody waits long for a turn that ended.
 const LOOK_AGAIN: Duration = Duration::from_secs(2);
 
-/// How the turn `req` ended, given what its daemon `answered`. The answer to a long turn can be lost
-/// while the turn goes on, here or in the daemon that replaces this one, so this then waits for what
-/// is saved of it. It never sends the message again: a turn that had failed would run twice.
-fn turn_end(
+/// Runs the turn `req` in the live daemon and answers how it ended. The stream stays open for as
+/// long as the turn runs. Should it break, as when the daemon restarts, this waits for what is saved
+/// of the turn, and never sends the message again: a turn that had failed would run twice.
+fn live_turn(
+    client: &ControlClient,
     daemon: &Daemon,
     req: &TurnRequest,
-    answered: Result<Value, String>,
+    mut body: Value,
 ) -> Result<Value, String> {
-    let settled = |v: &Value| v["status"].as_str().is_some_and(|s| s != "in_progress");
-    if answered.as_ref().is_ok_and(settled) {
-        return answered;
-    }
-    let mut unread = String::new();
+    body["session"] = json!(req.session);
+    body["inbound_key"] = json!(req.inbound_key);
+    let answered = match client.stream_turn(&body) {
+        Ok(TurnStream::Events(mut events)) => loop {
+            match events.next() {
+                Some(Ok(e)) if e.event == "done" => break Ok(e.data),
+                Some(Ok(e)) if e.event == "error" => {
+                    let why = e.data.pointer("/error/message").and_then(Value::as_str);
+                    return Err(why.unwrap_or("the turn failed").to_string());
+                }
+                Some(Ok(_)) => {}
+                Some(Err(broke)) => break Err(broke),
+                None => break Err("the daemon's stream ended before the turn did".into()),
+            }
+        },
+        Ok(TurnStream::Unsupported) => client.post_message(&req.session, &body),
+        Err(e) => Err(e),
+    };
+    let lost = match answered {
+        Ok(end) if end["status"] != "in_progress" => return Ok(end),
+        Ok(_) => "the turn already runs".to_string(),
+        Err(refused) if refused.starts_with("HTTP ") => return Err(refused),
+        Err(lost) => lost,
+    };
+    let mut told = false;
     loop {
         match daemon.turn_end(req) {
-            Ok(Some(end)) if end.status == "not_recorded" => return answered,
-            Ok(Some(end)) if end.status == "abandoned" => {
-                let said = answered.err().filter(|e| e.starts_with("HTTP "));
-                return Err(said.unwrap_or(end.text));
-            }
+            Ok(Some(end)) if end.status == "not_recorded" => return Err(lost),
+            Ok(Some(end)) if end.status == "abandoned" => return Err(end.text),
             Ok(Some(end)) => return Ok(end.to_json()),
-            Ok(None) => {}
-            // It may be readable at the next look, and says nothing of how the turn ended.
-            Err(error) if error.to_string() != unread => {
-                unread = error.to_string();
-                eprintln!("run-turn: still waiting, though the turn can't be read now: {unread}");
+            Ok(None) if told => {}
+            Ok(None) => {
+                eprintln!(
+                    "run-turn: {lost}. Waiting for the turn to end, here or in the next daemon."
+                );
+                told = true;
             }
-            Err(_) => {}
+            Err(e) => return Err(format!("{lost}, and how the turn ended can't be read: {e}")),
         }
         std::thread::sleep(LOOK_AGAIN);
     }
@@ -4478,7 +4498,7 @@ fn execute(
                 live_client_for(daemon.bundle().root())
             };
             if let Some((_, client)) = live {
-                let mut body = json!({
+                let body = json!({
                     "message": message,
                     "lane": lane.as_str(),
                     "trust": match trust {
@@ -4489,12 +4509,13 @@ fn execute(
                     }
                 });
                 let mut req = TurnRequest::new(session, message);
-                req.inbound_key = Some(flag(p, "inbound-key").map_or_else(
+                // As the daemon reads it.
+                let key = flag(p, "inbound-key").map(str::trim);
+                req.inbound_key = Some(key.filter(|k| !k.is_empty()).map_or_else(
                     || format!("cli:{session}:{}", random_hex(&OsRng, 6)),
                     str::to_string,
                 ));
-                body["inbound_key"] = json!(req.inbound_key);
-                match turn_end(&daemon, &req, client.post_message(session, &body)) {
+                match live_turn(&client, &daemon, &req, body) {
                     Ok(v) => {
                         let text = format!(
                             "{}: {}",
