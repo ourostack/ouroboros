@@ -121,8 +121,8 @@ pub struct DaemonTools {
 const IMESSAGE_SENSE: &str = "imessage";
 /// How the iMessage sense writes a location someone sent in a message.
 const PIN: &str = "[shared location: ";
-/// How long `whereabouts` waits: the sense's own wait for the Find My reader (60 seconds) and
-/// for BlueBubbles after it.
+/// How long `whereabouts` waits: the sense looks in Find My for up to 50 seconds, one look at a
+/// time, and then asks BlueBubbles.
 const LOCATE_WAIT: Duration = Duration::from_secs(80);
 /// The sense that reads and sends the agent's mail.
 const MAIL_SENSE: &str = "mail";

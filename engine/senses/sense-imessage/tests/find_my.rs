@@ -1,13 +1,11 @@
-//! `person.locate`: the Find My app's reader first, then BlueBubbles, and what each said when
-//! neither knows.
-#![cfg(unix)]
+//! `person.locate`: the Find My app first, then BlueBubbles, and what each said when neither knows.
 
 use sense_imessage::api::{BlueBubblesApi, BlueBubblesConfig};
-use sense_imessage::find_my::locate;
+use sense_imessage::find_my::{App, Shown, locate};
 use serde_json::{Value, json};
-use std::io::{BufRead, BufReader, Write};
-use std::os::unix::net::UnixListener;
-use std::time::Duration;
+use std::cell::{Cell, RefCell};
+use std::sync::mpsc;
+use std::time::{Duration, Instant};
 
 /// A BlueBubbles server that lists `friends`; `None` refuses.
 fn bridge(friends: Option<Value>) -> BlueBubblesApi {
@@ -32,42 +30,251 @@ fn bridge(friends: Option<Value>) -> BlueBubblesApi {
     .unwrap()
 }
 
-/// A reader that answers one request with `reply`, handing back the request.
-fn reader(dir: &std::path::Path, reply: &'static str) -> std::thread::JoinHandle<String> {
-    let listener = UnixListener::bind(dir.join("reader.sock")).unwrap();
-    std::thread::spawn(move || {
-        let (mut stream, _) = listener.accept().unwrap();
-        let mut line = String::new();
-        BufReader::new(stream.try_clone().unwrap())
-            .read_line(&mut line)
-            .unwrap();
-        stream.write_all(reply.as_bytes()).unwrap();
-        line
-    })
+/// A Find My on a clock of its own, that shows `sheets` first and then its list of `rows`, each a
+/// person as shown, and who they share as.
+#[derive(Default)]
+struct FindMy {
+    rows: Vec<(&'static str, &'static str)>,
+    sheets: RefCell<Vec<&'static str>>,
+    /// How many looks at the list show only its first person.
+    loading: Cell<usize>,
+    /// The place in each look at someone's details, the last one for good.
+    places: Vec<&'static str>,
+    looks: Cell<usize>,
+    /// The person picked, and whose details are open.
+    picked: RefCell<String>,
+    open: RefCell<Option<&'static str>>,
+    did: RefCell<Vec<String>>,
+    clock: Cell<Duration>,
+    quit: Cell<bool>,
+}
+
+fn thing(id: &str, words: &str, depth: usize) -> Shown {
+    let (id, words) = (id.into(), words.into());
+    Shown {
+        id,
+        words,
+        depth,
+        ..Shown::default()
+    }
+}
+
+const OPEN_DETAILS: &str = "Name:Open Details\nTarget:0x0";
+
+impl App for FindMy {
+    fn open(&self, link: Option<&str>) -> Result<(), String> {
+        let Some(link) = link else { return Ok(()) };
+        self.did.borrow_mut().push(link.into());
+        *self.picked.borrow_mut() = link.replace("findmyfriends://friend/", "");
+        Ok(())
+    }
+
+    fn shown(&self) -> Result<Vec<Shown>, String> {
+        let button = |words| Shown {
+            button: true,
+            ..thing("", words, 1)
+        };
+        let mut all = vec![thing("window", "Find My", 0)];
+        if let Some(sheet) = self.sheets.borrow().first() {
+            all.extend([thing("", "What's New", 1), button(sheet)]);
+        } else if let Some(who) = *self.open.borrow() {
+            let look = self.looks.replace(self.looks.get() + 1);
+            let place = self.places.get(look).or(self.places.last()).unwrap_or(&"");
+            all.extend([
+                thing("PrimaryLabel", "", 1),
+                thing("", who, 2),
+                thing("SecondaryLabel", place, 1),
+                thing("TertiaryLabel", "Live", 1),
+                button("Share"),
+                button("Remove"),
+                Shown {
+                    button: true,
+                    ..thing("Close", "Close", 1)
+                },
+            ]);
+        } else {
+            let loading = self.loading.get();
+            self.loading.set(loading.saturating_sub(1));
+            let drawn = if loading > 0 { 1 } else { self.rows.len() };
+            for (shown, shares_as) in &self.rows[..drawn] {
+                let mut row = thing("ListEntityRow", &format!("{shown}\u{a0}· 16 mi"), 1);
+                if *self.picked.borrow() == *shares_as {
+                    row.actions = vec!["AXPress".into(), OPEN_DETAILS.into()];
+                }
+                all.push(row);
+            }
+        }
+        Ok(all)
+    }
+
+    fn act(&self, at: usize, action: &str) {
+        let on = self.shown().unwrap().remove(at);
+        self.did
+            .borrow_mut()
+            .push(format!("{action} {}{}", on.id, on.words));
+        if on.id == "Close" {
+            *self.open.borrow_mut() = None;
+        } else if on.button {
+            self.sheets.borrow_mut().remove(0);
+        } else {
+            let who = on.words.split('\u{a0}').next().unwrap();
+            *self.open.borrow_mut() = self.rows.iter().map(|r| r.0).find(|r| *r == who);
+        }
+    }
+
+    fn quit(&self) {
+        self.quit.set(true);
+    }
+
+    fn wait(&self, time: Duration) {
+        self.clock.set(self.clock.get() + time);
+    }
+
+    /// Two looks at a real clock never agree.
+    fn now(&self) -> Duration {
+        self.wait(Duration::from_micros(1));
+        self.clock.get()
+    }
 }
 
 fn sam() -> Vec<String> {
-    vec!["+15550142".into(), "sam@example.com".into()]
+    vec!["+15550100142".into(), "sam@example.com".into()]
+}
+
+/// What a read of Sam in `app` found, when BlueBubbles knows nothing.
+fn sam_in(app: &FindMy) -> Result<Value, String> {
+    let found = locate(&bridge(Some(json!([]))), Ok(app), &sam(), "Sam R");
+    assert!(app.quit.get(), "Find My was left open");
+    let did = app.did.borrow().join("\n");
+    assert!(!did.contains("Share") && !did.contains("Remove"), "{did}");
+    found
 }
 
 #[test]
-fn the_app_answers_first_and_is_asked_by_every_handle_and_name() {
-    let dir = tempfile::tempdir().unwrap();
-    let asked = reader(
-        dir.path(),
-        "{\"place\":\"Springfield, Illinois\",\"status\":\"Live\"}\n",
-    );
-    let api = bridge(None);
-    let found = locate(&api, &dir.path().join("reader.sock"), &sam(), "Sam\tR").unwrap();
-    assert_eq!(found["place"], "Springfield, Illinois");
+fn the_app_answers_first_once_the_place_has_settled() {
+    let app = FindMy {
+        // They share from their email, so the link by number picks nobody.
+        rows: vec![
+            ("Pat", "+15550100177"),
+            ("(555) 010-0142", "sam@example.com"),
+        ],
+        places: vec!["", "Springfield", "1 Main St, Springfield"],
+        ..FindMy::default()
+    };
+    let found = sam_in(&app).unwrap();
+    assert_eq!(found["place"], "1 Main St, Springfield");
+    assert_eq!(found["status"], "Live");
     assert_eq!(found["source"], "Find My app");
-    assert_eq!(asked.join().unwrap(), "Sam R\t+15550142\tsam@example.com\n");
+    assert_eq!(found["matched_by"], "number or email");
+    assert!(found["read_at"].as_str().unwrap().ends_with('Z'));
+}
+
+#[test]
+fn a_number_in_a_list_still_loading_is_waited_for_and_beats_a_shared_name() {
+    let app = FindMy {
+        rows: vec![
+            ("Sam R", "a"),
+            ("sam r", "b"),
+            ("(555) 010-0142", "+15550100142"),
+        ],
+        places: vec!["Springfield"],
+        ..FindMy::default()
+    };
+    assert_eq!(sam_in(&app).unwrap()["who"], "(555) 010-0142");
+    let app = FindMy {
+        rows: vec![("Pat", ""), ("Sam R", "+15550100142")],
+        loading: Cell::new(4),
+        places: vec!["Springfield"],
+        ..FindMy::default()
+    };
+    assert_eq!(sam_in(&app).unwrap()["who"], "Sam R");
+}
+
+/// A Find My that is stuck opening, on a clock that runs this many times too fast.
+struct Stuck(Instant, mpsc::Sender<()>, u32);
+
+impl App for Stuck {
+    fn open(&self, _: Option<&str>) -> Result<(), String> {
+        self.1.send(()).unwrap();
+        std::thread::sleep(Duration::from_millis(200));
+        Err("it is stuck".into())
+    }
+    fn shown(&self) -> Result<Vec<Shown>, String> {
+        Ok(vec![])
+    }
+    fn act(&self, _: usize, _: &str) {}
+    fn quit(&self) {}
+    fn wait(&self, _: Duration) {}
+    fn now(&self) -> Duration {
+        self.0.elapsed() * self.2
+    }
+}
+
+#[test]
+fn a_read_that_waited_too_long_for_another_says_so_and_opens_nothing() {
+    let (opens, opened) = mpsc::channel();
+    let read = move |speed| {
+        let app = Stuck(Instant::now(), opens.clone(), speed);
+        locate(&bridge(None), Ok(&app), &sam(), "Sam").unwrap_err()
+    };
+    let slow = read.clone();
+    let first = std::thread::spawn(move || slow(1));
+    opened.recv().unwrap();
+    assert!(read(1000).contains("busy with another request"));
+    assert!(first.join().unwrap().contains("it is stuck"));
+    assert!(opened.try_recv().is_err());
+}
+
+#[test]
+fn someone_elses_open_details_are_closed_and_never_taken_for_theirs() {
+    let app = FindMy {
+        rows: vec![("Pat", "+15550100177"), ("Sam R", "+15550100142")],
+        places: vec!["Springfield"],
+        open: RefCell::new(Some("Pat")),
+        ..FindMy::default()
+    };
+    let found = sam_in(&app).unwrap();
+    assert_eq!(found["who"], "Sam R");
+    assert_eq!(found["matched_by"], "name only");
+    assert_eq!(app.did.borrow()[0], "AXPress CloseClose");
+}
+
+#[test]
+fn the_sheets_after_an_update_are_answered() {
+    let app = FindMy {
+        rows: vec![("+1 (555) 010-0142", "+15550100142")],
+        sheets: RefCell::new(vec!["Continue", "Not Now"]),
+        places: vec!["Springfield"],
+        ..FindMy::default()
+    };
+    assert_eq!(sam_in(&app).unwrap()["place"], "Springfield");
+    assert_eq!(
+        app.did.borrow()[..2],
+        ["AXPress Continue", "AXPress Not Now"]
+    );
+}
+
+#[test]
+fn each_way_the_app_can_fail_is_said_without_what_it_shows() {
+    let why = |rows: Vec<(&'static str, &'static str)>| {
+        let why = sam_in(&FindMy {
+            rows,
+            ..FindMy::default()
+        })
+        .unwrap_err();
+        assert!(!why.contains("Pat"), "{why}");
+        why
+    };
+    assert!(why(vec![]).contains("did not load"));
+    assert!(why(vec![("Pat", "")]).contains("not in its list"));
+    assert!(why(vec![("Sam R", "a"), ("sam r", "b")]).contains("more than one person"));
+    assert!(why(vec![("Sam R", "elsewhere")]).contains("details did not open"));
+    assert!(why(vec![("Sam R", "+15550100142")]).contains("showed no place"));
 }
 
 #[test]
 fn bluebubbles_stands_in_with_the_time_it_last_heard() {
-    let dir = tempfile::tempdir().unwrap();
-    let missing = dir.path().join("reader.sock");
+    let blind = || Err("macOS doesn't allow it".to_string());
     let friend = |handle: &str, at: Value, address: Value| {
         json!({"handle": handle, "coordinates": at, "long_address": address,
                "last_updated": 1_798_000_000_000_i64, "status": "live"})
@@ -77,38 +284,28 @@ fn bluebubbles_stands_in_with_the_time_it_last_heard() {
     let api = bridge(Some(json!([
         someone,
         silent,
-        friend("+1 (555) 0142", json!([39.5, -89.25]), json!("1 Main St"))
+        friend(
+            "+1 (555) 010-0142",
+            json!([39.5, -89.25]),
+            json!("1 Main St")
+        )
     ])));
-    let found = locate(&api, &missing, &sam(), "Sam").unwrap();
+    let found = locate(&api, blind(), &sam(), "Sam").unwrap();
     assert_eq!(found["place"], "1 Main St (39.5000,-89.2500)");
     assert_eq!(found["source"], "BlueBubbles");
     assert!(found["read_at"].as_str().unwrap().starts_with("2026-12-"));
 
-    let bare = friend("+15550142", json!([39.5, -89.25]), json!(" "));
-    let found = locate(&bridge(Some(json!([bare]))), &missing, &sam(), "Sam").unwrap();
+    let bare = friend("+15550100142", json!([39.5, -89.25]), json!(" "));
+    let found = locate(&bridge(Some(json!([bare]))), blind(), &sam(), "Sam").unwrap();
     assert_eq!(found["place"], "39.5000,-89.2500");
 }
 
 #[test]
 fn when_neither_knows_the_error_says_what_each_answered() {
-    let dir = tempfile::tempdir().unwrap();
-    let socket = dir.path().join("reader.sock");
-    let why = locate(&bridge(Some(json!([]))), &socket, &sam(), "Sam").unwrap_err();
-    assert!(why.contains("isn't installed"), "{why}");
-    assert!(why.contains("BlueBubbles: has no location"), "{why}");
-
-    let asked = reader(dir.path(), "{\"error\":\"Find My has no window open\"}\n");
-    let why = locate(&bridge(None), &socket, &sam(), "Sam").unwrap_err();
-    asked.join().unwrap();
-    assert!(why.contains("Find My has no window open"), "{why}");
-
-    std::fs::remove_file(&socket).unwrap();
-    let asked = reader(dir.path(), "");
-    let why = locate(&bridge(Some(Value::Null)), &socket, &sam(), "Sam").unwrap_err();
-    asked.join().unwrap();
-    assert!(why.contains("stopped early"), "{why}");
-
-    // The socket is there and nobody listens.
-    let why = locate(&bridge(Some(Value::Null)), &socket, &sam(), "Sam").unwrap_err();
-    assert!(why.contains("didn't answer"), "{why}");
+    let blind = Err("macOS doesn't allow it".into());
+    let why = locate(&bridge(Some(json!([]))), blind, &sam(), "Sam").unwrap_err();
+    assert_eq!(
+        why,
+        "Find My app: macOS doesn't allow it; BlueBubbles: has no location for them"
+    );
 }
