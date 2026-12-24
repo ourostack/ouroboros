@@ -40,6 +40,20 @@ const PASSAGE: f64 = 0.45;
 const HERE: &str = "cards named in this chat, as they read now (each next step's first sentence; its \
                     task.md has the rest); if you told anyone something else, tell them:";
 
+/// How [`Desk::related`] names the card a turn is about.
+const OPEN_CARD: &str = " open card ";
+
+/// The card a session's saved `history` was about: the one its lookups found most often.
+pub(super) fn about(history: &str) -> Option<&str> {
+    let mut found: BTreeMap<&str, usize> = BTreeMap::new();
+    for rest in history.split(OPEN_CARD).skip(1) {
+        if let Some((id, _)) = rest.split_once(" (").filter(|(id, _)| id.contains('/')) {
+            *found.entry(id).or_default() += 1;
+        }
+    }
+    found.into_iter().max_by_key(|(_, n)| *n).map(|(id, _)| id)
+}
+
 /// What a card says of itself: its fields and its body.
 pub(super) struct Page {
     front: String,
@@ -497,7 +511,7 @@ impl Desk {
             .collect();
         (!lines.is_empty()).then(|| {
             format!(
-                "{} open card {} ({}) already says this about it; what a person said there \
+                "{}{OPEN_CARD}{} ({}) already says this about it; what a person said there \
                  stands until they change it:\n{}",
                 clean(&card.whose),
                 card.id,
