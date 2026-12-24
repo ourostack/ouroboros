@@ -26,6 +26,7 @@ pub mod senses;
 pub mod synthetic;
 
 use hands::{chat_history, outbound_record};
+use heart::monitors::OwnJobs;
 use nerves::{experiments, imessage_health, surface_usage};
 
 use crate::composed_ui::{ViewSnapshot, build_view};
@@ -450,8 +451,6 @@ fn deliveries(turn: &[Message]) -> Vec<Delivered> {
 struct SharedState {
     arc: Arc<ArcStore>,
     jobs: Arc<JobManager>,
-    /// Held while job monitors are scanned, so two scans never act on one monitor at once.
-    monitor_scan: Mutex<()>,
     exporter: Arc<DebouncedSnapshotExporter>,
     base_tools: Arc<dyn ToolExecutor>,
 }
@@ -1001,6 +1000,14 @@ fn push_line(text: &mut String, line: &str) {
         text.push('\n');
     }
     text.push_str(line);
+}
+
+/// Whether a turn that ended so has done its work, or goes on once its approval is decided.
+fn answered_or_waits(outcome: &TurnOutcome) -> bool {
+    matches!(
+        outcome,
+        TurnOutcome::Completed { .. } | TurnOutcome::AwaitingApproval(_)
+    )
 }
 
 /// What a message says, without the `<turn_context>` evidence and the news the harness put in a
@@ -2243,7 +2250,6 @@ impl Daemon {
         let shared = Arc::new(SharedState {
             arc,
             jobs,
-            monitor_scan: Mutex::new(()),
             exporter,
             base_tools,
         });
@@ -5639,9 +5645,15 @@ impl Daemon {
                 );
             }
         };
+        let own_jobs = OwnJobs::of_turn(
+            &shared.arc,
+            &self.redactor,
+            &req.session,
+            self.clock.now_ms(),
+        );
         let mut news = |history: &[Message]| {
             let related = desk.as_ref().map(|desk| desk.news(history, &self.redactor));
-            let related = related.into_iter().flatten();
+            let related = related.into_iter().flatten().chain(own_jobs.news(history));
             Vec::from_iter(self.news(req, &shared.arc).into_iter().chain(related))
         };
         let observer = TurnObserver {
@@ -5651,6 +5663,7 @@ impl Daemon {
             news: Some(&mut news),
         };
         let outcome = run_turn_observed(&deps, &cfg, &mut history, user_message, observer);
+        own_jobs.end(&history, outcome.as_ref().is_ok_and(answered_or_waits));
         ouro_core::turn::turn_end(&deps, &cfg, sense, &outcome);
         let undelivered = listing.as_mut().map_or(0, OwnTurnListing::settle);
         let before = kept.len() + trim.messages_dropped;
@@ -6141,8 +6154,15 @@ impl Daemon {
         let mut waiting =
             outbound_record::waiting_guidance(self.bundle().root(), &req.session, &history);
         let desk = Desk::seen_by(&view, self.clock.now_ms());
+        let own_jobs = OwnJobs::of_turn(
+            &shared.arc,
+            &self.redactor,
+            &req.session,
+            self.clock.now_ms(),
+        );
         let mut news = |history: &[Message]| {
             let mut news = std::mem::take(&mut waiting);
+            news.extend(own_jobs.news(history));
             let said = view.news(self.clock.now_ms());
             news.extend(said.map(|text| self.redactor.redact(&text)));
             news.extend(
@@ -6170,6 +6190,8 @@ impl Daemon {
             observer,
             Some(&mut commit_history),
         );
+        let finished = resume.result.as_ref().is_ok_and(answered_or_waits);
+        own_jobs.end(&history, finished);
         ouro_core::turn::turn_end(&deps, &cfg, turn_sense(req), &resume.result);
         let undelivered = listing.as_mut().map_or(0, OwnTurnListing::settle);
         let disposition = resume.disposition;

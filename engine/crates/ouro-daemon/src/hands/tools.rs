@@ -21,6 +21,7 @@ use crate::hands::mcp_client::McpClientTools;
 use crate::hands::memory_tools::MemoryTools;
 use crate::hands::messages::MessagesTools;
 use crate::hands::outbound_record::{OutboundRecorder, Sent, SessionRecord, note_read, sent_text};
+use crate::heart::monitors::OwnJobs;
 use crate::heart::schedule_tools::{HabitRunnerSlot, ScheduleTools};
 use crate::proprioception::now_board::Labels;
 use crate::proprioception::receipts;
@@ -38,7 +39,7 @@ use ouro_core::policy::{MemoryApprovalStore, PolicyEngine};
 use ouro_core::redact::SecretRedactor;
 use ouro_core::subagent::NarrowedTools;
 use ouro_core::telemetry::{Level, TelemetryEvent, TelemetrySink};
-use ouro_core::turn::{TurnConfig, TurnDeps, TurnOutcome, run_turn};
+use ouro_core::turn::{TurnConfig, TurnDeps, TurnObserver, TurnOutcome, run_turn_observed};
 use ouro_core::{
     CancelToken, Clock, ContentBlock, Effect, Message, ModelExecutor, OsRng, Rng, SpawnError,
     SubagentHandle, SubagentResult, SubagentSpawner, SubagentSpec, SubagentState, SubagentStatus,
@@ -2123,12 +2124,20 @@ fn run_child(
         cancel,
     };
     let mut history: Vec<Message> = spec.context_slice.clone();
-    let result = run_turn(
+    let own_jobs = OwnJobs::of_turn(&rt.store, &rt.redactor, &cfg.session_id, rt.clock.now_ms());
+    let result = run_turn_observed(
         &deps,
         &cfg,
         &mut history,
         Message::user_text(spec.task.clone()),
+        TurnObserver {
+            news: Some(&mut |history| own_jobs.news(history)),
+            ..TurnObserver::default()
+        },
     );
+    // A sub-agent can't wait for an approval: only a finished one has dealt with its jobs.
+    let finished = matches!(result, Ok(TurnOutcome::Completed { .. }));
+    own_jobs.end(&history, finished);
     let evidence_refs = successful_tool_ids(&history);
     let (status, summary, usage) = match result {
         Ok(TurnOutcome::Completed { text, usage, .. }) => (SubagentStatus::Completed, text, usage),

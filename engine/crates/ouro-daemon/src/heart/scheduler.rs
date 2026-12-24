@@ -23,6 +23,7 @@
 use crate::LaneExecutorRegistry;
 use crate::control_api::EventBus;
 use crate::credentials::CredentialWait;
+use crate::heart::monitors::OwnJobs;
 use crate::heart::schedule_tools::{HabitRunOutcome, HabitRunner};
 use crate::recent_exchange::recent_exchange;
 use crate::{
@@ -967,11 +968,11 @@ impl BackgroundScheduler {
             .as_ref()
             .and_then(|m| {
                 let wake = m.wake.as_ref()?;
-                Some(crate::heart::monitors::wake_lines(
-                    m,
-                    wake,
-                    &claimed.task.id,
-                ))
+                let mut said = crate::heart::monitors::wake_lines(m, wake, &claimed.task.id);
+                if let Some(session) = &claimed.task.created_by_session {
+                    said.push_str(&format!("It was started in session `{session}`.\n"));
+                }
+                Some(said)
             })
             .unwrap_or_default();
         let prompt = build_scheduled_task_prompt(
@@ -1836,9 +1837,12 @@ impl HabitRunner for LiveHabitRunner {
                 );
             }
         };
-        let mut news = |_: &[Message]| {
+        let own_jobs = OwnJobs::of_turn(&self.store, &self.redactor, &session, self.clock.now_ms());
+        let mut news = |history: &[Message]| {
             let news = view.news(self.clock.now_ms());
-            Vec::from_iter(news.map(|text| self.redactor.redact(&text)))
+            let mut news = Vec::from_iter(news.map(|text| self.redactor.redact(&text)));
+            news.extend(own_jobs.news(history));
+            news
         };
         let observer = TurnObserver {
             on_delta: None,
@@ -1851,8 +1855,12 @@ impl HabitRunner for LiveHabitRunner {
             &mut history,
             ouro_mind::prompt::attach_turn_context(&Message::user_text(prompt), &evidence),
             observer,
-        )
-        .map_err(|e| e.to_string())?;
+        );
+        own_jobs.end(
+            &history,
+            outcome.as_ref().is_ok_and(crate::answered_or_waits),
+        );
+        let outcome = outcome.map_err(|e| e.to_string())?;
         let new_gen = persist_session_history_cas(
             &self.store,
             self.bundle.root(),
