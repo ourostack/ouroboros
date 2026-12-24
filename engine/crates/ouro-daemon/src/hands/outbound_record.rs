@@ -763,7 +763,7 @@ mod tests {
         let cancel = CancelToken::new();
         let mut waiting = waiting_guidance(root, &arc, session, &cancel);
         assert_eq!(waiting(&history).unwrap(), [words]);
-        assert_eq!(cancel.steer_notes().read, [id.clone()]);
+        assert_eq!(cancel.steer_notes().read, [id.as_str()]);
 
         // A resumed approval can add a new ID to the old opening before drain.
         let mut resumed = history.clone();

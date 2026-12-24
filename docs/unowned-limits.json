@@ -244,7 +244,6 @@
   },
   "engine/crates/ouro-providers/src/anthropic.rs": {
     "MAX_BREAKPOINTS": 1,
-    "ERROR_BODY_LIMIT": 1,
     "MIN_THINKING_BUDGET": 1,
     "fallback effective_max_tokens / 2": 1
   },

@@ -13,8 +13,8 @@ use std::collections::VecDeque;
 use std::io::{self, Read};
 
 const ERROR_BODY_LIMIT: u64 = 64 * 1024;
-// Refused-turn worker, 2026-12-24: a synthetic JSON success or error can have its
-// decision after 64 KiB of output. Use Copilot search's 1 MiB JSON budget as an estimate.
+// 1 MiB: Refusal worker 2026-12-24, a policy decision can follow more than 64 KiB
+// of JSON; guess based on Copilot search's SEARCH_BODY_LIMIT, not measured.
 const JSON_RESPONSE_LIMIT: u64 = 1024 * 1024;
 const MESSAGE_LIMIT: usize = 300;
 const RETRY_MARKER: &str = " [retry_after_ms=";

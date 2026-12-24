@@ -435,7 +435,7 @@ fn check_mcp_refusal(response: ouro_providers::FakeResponse) {
     assert_eq!(backup.call_count(), 0);
     restarted.set_paused(false).unwrap();
     let scheduler = BackgroundScheduler::with_lanes(restarted, lanes, Default::default());
-    assert_eq!(scheduler.tick().tasks_ran, [task.id.clone()]);
+    assert_eq!(scheduler.tick().tasks_ran, [task.id.as_str()]);
     let calls = notices.requests();
     assert_eq!(calls.len(), 1);
     let notice = serde_json::to_string(&calls[0]).unwrap();
