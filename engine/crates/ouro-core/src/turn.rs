@@ -5468,7 +5468,7 @@ fn completed_assistant_reply_for(
     if !is_completed_assistant_reply_for(last, checkpoint) {
         return None;
     }
-    let text = last.text();
+    let text = finished_reply(history)?;
     if !text.is_empty()
         && let Some(cb) = observer.on_delta.as_deref_mut()
     {
