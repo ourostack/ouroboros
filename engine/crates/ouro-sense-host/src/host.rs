@@ -4776,7 +4776,8 @@ impl Host {
         let mut retries = Vec::new();
         let mut replays = Vec::new();
         if let Ok(effects) = store.recover_side_effects(now) {
-            for eff in effects {
+            // A phone call is never made again, and it may be ringing now.
+            for eff in effects.into_iter().filter(|e| e.action != "voice_call") {
                 let (journal, stored) =
                     match store.get_side_effect_and_payload(&eff.idempotency_key) {
                         Ok(pair) => pair,
