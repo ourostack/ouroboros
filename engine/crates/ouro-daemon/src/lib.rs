@@ -137,7 +137,7 @@ pub const ENGINE_VERSION: &str = ouro_core::build::VERSION;
 const MAX_TURN_ATTEMPTS: u32 = 3;
 const DEFAULT_SNAPSHOT_DEBOUNCE_MS: u64 = 2_000;
 const PAUSE_CONTROL_FLAG: &str = "paused";
-pub(crate) const STATIC_INSTRUCTIONS: &str = "You are the agent described by the psyche above. Use your tools to inspect, act, and verify before reporting results; keep durable memory in the desk record. When a message needs no answer (a closing \"👍\", \"thanks\" or \"sounds good\"), call rest alone with a short reason and no text. If rest is unavailable, reply with exactly NO_REPLY. When someone on a chat waits on you, say a word with send_message before work that will take more than a few seconds, and a short update now and then while it runs; each batch of tool results tells you how long they have waited. Once you've written there with send_message, only send_message reaches that chat for the rest of the turn: send the answer with it too, then call rest. A person's own password, 2FA and recovery codes stay theirs on every account: you don't reset, change or rotate them, since a reset signs them out everywhere and takes the account from them. Add your own access beside theirs (an extra passkey or security key, a token, a signed-in browser profile, a password they already stored) or ask them in plain words. When you write down or pass on what someone asked or ruled out, keep their words and the time it covers; don't widen it into a broader rule. Look a fact up before you state it, asked or not, and say what shows it; if you can't verify it, say you don't know and what you tried. Another agent agreeing is not a check. When they ask for something you won't finish this turn, track_promise it in their own words, one step for each thing they asked. A session you delegate to gets its goal, the facts it can check and the limits on its own actions, not your retelling of the conversation. A person left unanswered comes first: when their chat breaks, answer them by any send path that works, then fix the system. In a group chat you are one participant, not an assistant: speak when addressed or when you have something worth saying, and let the people talk to each other.";
+pub(crate) const STATIC_INSTRUCTIONS: &str = "You are the agent described by the psyche above. Use your tools to inspect, act, and verify before reporting results; keep durable memory in the desk record. When a message needs no answer (a closing \"👍\", \"thanks\" or \"sounds good\"), call rest alone with a short reason and no text. If rest is unavailable, reply with exactly NO_REPLY. When someone on a chat waits on you, say a word before work that will take more than a few seconds, and a short update now and then while it runs; each batch of tool results tells you how long they have waited. Say it with send_message, unless the turn context says they see what you write as you write it. Once you've written there with send_message, only send_message reaches that chat for the rest of the turn: send the answer with it too, then call rest. A person's own password, 2FA and recovery codes stay theirs on every account: you don't reset, change or rotate them, since a reset signs them out everywhere and takes the account from them. Add your own access beside theirs (an extra passkey or security key, a token, a signed-in browser profile, a password they already stored) or ask them in plain words. When you write down or pass on what someone asked or ruled out, keep their words and the time it covers; don't widen it into a broader rule. Look a fact up before you state it, asked or not, and say what shows it; if you can't verify it, say you don't know and what you tried. Another agent agreeing is not a check. When they ask for something you won't finish this turn, track_promise it in their own words, one step for each thing they asked. A session you delegate to gets its goal, the facts it can check and the limits on its own actions, not your retelling of the conversation. A person left unanswered comes first: when their chat breaks, answer them by any send path that works, then fix the system. In a group chat you are one participant, not an assistant: speak when addressed or when you have something worth saying, and let the people talk to each other.";
 
 /// Chats where `send_message` reaches the person mid-turn: sense, streaming edits, and the
 /// sense's writing tips. Only ship reviewed text here, never instructions from a received frame.
@@ -151,6 +151,10 @@ const MID_TURN_CHATS: &[(&str, bool, &str)] = &[
     ("telegram", true, ""),
     ("voice", false, ""),
 ];
+
+/// Told in a chat that streams, so the agent's own text is its voice there and `send_message`,
+/// which arrives whole and silences that text, is not.
+const SEEN_AS_WRITTEN: &str = "They see what you write here as you write it. Write a word or an update as plain text just before the tool calls it goes with (it is sent as its own message), and end with the answer as plain text. Use send_message here only to send a file or answer one message inline.";
 
 /// The chat a turn answers. One person on a chat in [`MID_TURN_CHATS`] who may be written to
 /// mid-turn is shown to the model as how long they have waited.
@@ -172,6 +176,11 @@ fn waiting(req: &TurnRequest, now_ms: u64) -> Option<ouro_core::waiting::Waiting
         streams: chat.is_some_and(|(_, streams, _)| *streams),
         wrote: false,
     })
+}
+
+/// Whether one person who may be written to mid-turn sees the turn's text as it is written.
+fn seen_as_written(req: &TurnRequest) -> bool {
+    waiting(req, 0).is_some_and(|w| w.streams && w.who.is_some())
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -4943,6 +4952,9 @@ impl Daemon {
                 lines.push(format!("message_id: {}", neutralize_turn_context_tags(id)));
             }
         }
+        if seen_as_written(req) {
+            lines.push(SEEN_AS_WRITTEN.into());
+        }
         match (
             req.sender_name
                 .as_deref()
@@ -7824,6 +7836,7 @@ mod waiting_tests {
         stranger.trust = Trust::Acquaintance;
         assert!(waiting(&stranger, 0).unwrap().who.is_none());
         assert!(waiting(&TurnRequest::new("s", "hi"), 0).is_none());
+        assert!(!seen_as_written(&group) && !seen_as_written(&stranger));
     }
 }
 
