@@ -1,0 +1,2 @@
+- `ouro-v2 rollback` goes back to the build the last update replaced and restarts your agents onto it. Run it again to undo it.
+- After you go back to an older `ouro-v2`, with `rollback` or `update --version`, automatic updates wait 7 days instead of installing the newer release again within the hour. `ouro-v2 update` ends the wait, and `ouro-v2 doctor` gives its end date.
