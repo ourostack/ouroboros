@@ -9,19 +9,29 @@ import { readJsonObject, runsOnOuroV2 } from "./v2-bundle"
 
 export { findLiveV2Daemon, isV2Bundle, runsOnOuroV2, type LiveV2Daemon } from "./v2-bundle"
 
+export function hasStartupOwnerFile(bundleRoot: string): boolean {
+  return fs.existsSync(path.join(bundleRoot, "state", "daemon.starting.owner"))
+}
+
+// During a first start the bundle can still look like an inactive scaffold.
+// Only status may ask ouro-v2 to check it. Keep managed v1 agents on their usual route.
+function includeV2(bundleRoot: string, inactive: boolean, purpose?: "status"): boolean {
+  return runsOnOuroV2(bundleRoot) || (purpose === "status" && inactive && hasStartupOwnerFile(bundleRoot))
+}
+
 /**
  * The agents under `bundlesRoot` when all of them run on ouro-v2, so this machine has no use for the v1 daemon; empty
  * when any runs on v1, or there are none. It reads the folders itself: the v1 lists leave out an ouro-v2 agent that is
  * disabled, has no vault, sync or v1 sense, or has an agent.json that doesn't parse, and none of those makes it v1's.
  */
-export function agentsOnV2OnlyMachine(bundlesRoot: string): string[] {
+export function agentsOnV2OnlyMachine(bundlesRoot: string, purpose?: "status"): string[] {
   const rows = new Map(listAllBundleAgents({ bundlesRoot }).map((row) => [row.name, row]))
   const v2Agents: string[] = []
   for (const agent of bundleNames(bundlesRoot)) {
     const bundleRoot = path.join(bundlesRoot, `${agent}.ouro`)
     const row = rows.get(agent)
     if (row && isLibraryKind(row.kind)) continue
-    if (runsOnOuroV2(bundleRoot)) v2Agents.push(agent)
+    if (includeV2(bundleRoot, row?.managementBlockedReason !== undefined, purpose)) v2Agents.push(agent)
     // No row with an agent.json there means it doesn't parse: it may be a v1 agent.
     else if (row ? row.enabled && row.managementBlockedReason === undefined : fs.existsSync(path.join(bundleRoot, "agent.json"))) return []
   }
@@ -55,7 +65,7 @@ export interface V2Agent {
 }
 
 /** Every ouro-v2 agent under `bundlesRoot`, with one whose agent.json doesn't parse counted as enabled. */
-export function listV2Agents(bundlesRoot: string, homeDir: string = os.homedir()): V2Agent[] {
+export function listV2Agents(bundlesRoot: string, homeDir: string = os.homedir(), purpose?: "status"): V2Agent[] {
   const rows = new Map(listAllBundleAgents({ bundlesRoot }).map((row) => [row.name, row]))
   return bundleNames(bundlesRoot)
     .map((name) => {
@@ -63,7 +73,7 @@ export function listV2Agents(bundlesRoot: string, homeDir: string = os.homedir()
       // listAllBundleAgents leaves out a bundle that is a link to one kept elsewhere.
       return { name, bundleRoot, row: rows.get(name) ?? readJsonObject(path.join(bundleRoot, "agent.json")) }
     })
-    .filter(({ row, bundleRoot }) => !isLibraryKind(row.kind) && runsOnOuroV2(bundleRoot))
+    .filter(({ name, row, bundleRoot }) => !isLibraryKind(row.kind) && includeV2(bundleRoot, rows.get(name)?.managementBlockedReason !== undefined, purpose))
     .map(({ name, row, bundleRoot }) => ({
       name,
       bundleRoot,
