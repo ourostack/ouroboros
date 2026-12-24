@@ -579,7 +579,7 @@ describe("signing an ouro-v2 agent in", () => {
 
   it.each([
     ["anthropic", { apiKey: "k" }],
-    ["openai-codex", { oauthAccessToken: "k" }],
+    ["openai-codex", { apiKey: "k" }],
     ["minimax", { apiKey: "k" }],
   ])("saves the %s key in the vault and hands it to ouro-v2, which can't read it there", async (provider, saved) => {
     const bundlesRoot = home({ slugger: "v2" })
@@ -601,7 +601,19 @@ describe("signing an ouro-v2 agent in", () => {
     })
     await run("auth", "--agent", "slugger")
     expect(deps.runV2Command.mock.calls).toEqual([stored("github-copilot", bundlesRoot, JSON.stringify({ githubToken: "gho_synthetic" }))])
-    expect(deps.writeStdout).toHaveBeenLastCalledWith(expect.stringMatching(/vault didn't get this credential: the vault is locked\nOnce the vault opens \(ouro vault unlock --agent slugger\)/))
+    expect(deps.writeStdout).toHaveBeenLastCalledWith(expect.stringMatching(/couldn't save this credential in slugger's vault: the vault is locked\nOnce the vault opens \(ouro vault unlock --agent slugger\)/))
+  })
+
+  it("counts a credential the vault took but couldn't read back as saved", async () => {
+    const bundlesRoot = home({ slugger: "v2" })
+    setLanes(bundlesRoot, "github-copilot", "github-copilot", VAULT)
+    const { deps, run } = cli(bundlesRoot, {
+      collectAuthCredentials: vi.fn(async () => ({ githubToken: "gho_synthetic" })),
+      storeAuthCredentials: async () => { throw Object.assign(new Error("credential stored in vault, but"), { stored: true }) },
+    })
+    await run("auth", "--agent", "slugger")
+    expect(deps.runV2Command.mock.calls).toEqual([fromVault(bundlesRoot)])
+    expect(deps.writeStdout).not.toHaveBeenCalledWith(expect.stringContaining("couldn't save"))
   })
 
   it("says where the credential is when ouro-v2 is missing after the vault took it", async () => {
