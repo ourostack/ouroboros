@@ -145,11 +145,15 @@ pub(crate) fn put_back(install_dir: &Path, swap: bool) -> Result<(), String> {
     updater::install_binaries_atomically(install_dir, &staged, swap).map(drop)
 }
 
-/// What `--version --json` says of the kept build and the hold.
+/// What `--version --json` says of the hold and of the build `rollback` would return to.
 pub(crate) fn info(install_dir: &Path, now_ms: u64) -> (Value, Value) {
     let hold = hold(install_dir, now_ms);
+    let installed = Record::read(&install_dir.join(main_binary()));
+    // After the hourly job put a failed release back, the kept build is the installed one.
+    let earlier =
+        kept(install_dir).filter(|build| !installed.as_ref().is_some_and(|i| same_build(i, build)));
     (
-        kept(install_dir).map_or(Value::Null, |build| build.info()),
+        earlier.map_or(Value::Null, |build| build.info()),
         hold.map_or(
             Value::Null,
             |h| json!({"from": h.from, "until": ouro_arc::format_iso8601_utc(h.until_ms)}),
@@ -365,6 +369,7 @@ mod tests {
         put_back(dir, false).unwrap();
         assert_eq!(installed(dir).0, "v2-alpha.47");
         refused("v2-alpha.47 is already installed");
+        assert_eq!(info(dir, NOW).0, Value::Null);
         assert_eq!(installed(dir).0, "v2-alpha.47");
     }
 
