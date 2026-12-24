@@ -173,7 +173,18 @@ describe("ouro up", () => {
       await expect(runOuroCli(["stop", "--agent", name], deps)).rejects.toMatchObject({ code: "no-agent" })
     }
     await expect(runOuroCli(["status", "--agent", "zed"], deps)).rejects.toMatchObject({ code: "no-agent" })
+    await expect(runOuroCli(["status", "--agent", "butler", "--json"], deps)).rejects.toThrow("only for an agent that runs on ouro-v2")
     expect(deps.sendCommand).not.toHaveBeenCalled()
+  })
+
+  it("never stops v1's daemon for a disabled v1 agent, and still lets v1's up help it", async () => {
+    bundle("butler", V1)
+    bundle("old", { ...V1, enabled: false })
+    const { deps } = cli({}, true)
+    await expect(runOuroCli(["stop", "--agent", "old"], deps)).rejects.toMatchObject({ code: "no-agent" })
+    expect(deps.sendCommand).not.toHaveBeenCalled()
+    await expect(runOuroCli(["up", "--agent", "old"], deps)).rejects.toThrow("went on to v1")
+    expect(deps.writeStdout).not.toHaveBeenCalledWith(expect.stringContaining("old runs on v1"))
   })
 
   it("refuses a word it doesn't know instead of acting on every agent", async () => {
@@ -232,12 +243,14 @@ describe("ouro status", () => {
     v2Agent("ada", "live")
     v2Agent("bea", "live")
     v2Agent("cy", "live")
-    const { deps } = cli({ "status ada": TIMED_OUT, "status bea": ok("not json"), "status cy": { exitCode: 2, stdout: "", stderr: "" } })
+    v2Agent("dee", "live")
+    const { deps } = cli({ "status ada": TIMED_OUT, "status bea": ok("not json"), "status dee": ok(JSON.stringify({ data: "odd" })), "status cy": { exitCode: 2, stdout: "", stderr: "" } })
     const answer = JSON.parse(await runOuroCli(["status", "--json"], deps)) as { ok: boolean; v2Agents: Array<{ running: unknown; error: string }> }
     expect(answer.ok).toBe(false)
-    expect(answer.v2Agents.map(({ running }) => running)).toEqual([null, true, true])
+    expect(answer.v2Agents.map(({ running }) => running)).toEqual([null, true, true, true])
     expect(answer.v2Agents[0]!.error).toContain("whether ada runs is unknown")
     expect(answer.v2Agents[1]!.error).toContain("See it: ouro-v2 status --json --bundle")
+    expect(answer.v2Agents[3]!.error).toContain("made no sense")
     expect(answer.v2Agents[2]!.error).toContain("exit code 2 and said nothing")
     expect(deps.setExitCode).toHaveBeenCalledWith(1)
   })

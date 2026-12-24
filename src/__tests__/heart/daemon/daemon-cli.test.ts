@@ -365,10 +365,13 @@ describe("ouro CLI parsing", () => {
     expect(() => parseOuroCommand(["hook", "stop"])).toThrow("hook requires --agent")
   })
 
-  it("strips leading --agent flag and parses underlying command", () => {
-    expect(parseOuroCommand(["--agent", "ouroboros", "status"])).toEqual({
-      kind: "daemon.status",
-    })
+  it("reads a leading --agent: kept where it picks the agent, dropped where the command takes none", () => {
+    expect(parseOuroCommand(["--agent", "bea", "status", "--json"])).toEqual(parseOuroCommand(["status", "--agent", "bea", "--json"]))
+    for (const verb of ["up", "stop", "down", "doctor"]) {
+      expect(parseOuroCommand(["--agent", "bea", verb])).toMatchObject({ agent: "bea" })
+    }
+    expect(parseOuroCommand(["--agent", "bea", "stop", "--agent", "ada"])).toMatchObject({ agent: "ada" })
+    expect(() => parseOuroCommand(["--agent", "bea", "stop", "--all"])).toThrow("Usage: ouro stop")
     expect(parseOuroCommand(["--agent", "ouroboros", "mcp", "list"])).toEqual({
       kind: "mcp.list",
     })
@@ -377,6 +380,7 @@ describe("ouro CLI parsing", () => {
     })
     expect(parseOuroCommand(["--agent", "ouroboros"])).toEqual({
       kind: "daemon.up",
+      agent: "ouroboros",
     })
   })
 

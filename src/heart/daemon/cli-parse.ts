@@ -3050,6 +3050,11 @@ export function parseOuroCommand(args: string[]): OuroCliCommand {
   }
 
   if (head === "--agent" && second) {
+    const [verb = "up", ...rest] = args.slice(2)
+    // Dropping the name here would start, stop or check every agent.
+    if (["up", "stop", "down", "status", "doctor"].includes(verb) && !rest.some((token) => token.startsWith("--agent"))) {
+      return parseOuroCommand([verb, "--agent", second, ...rest])
+    }
     const command = parseOuroCommand(args.slice(2))
     return command.kind === "v2.run" || command.kind === "v2.read" ? { ...command, agent: command.agent ?? second } : command
   }
