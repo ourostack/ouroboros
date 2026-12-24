@@ -1248,10 +1248,10 @@ describe("handleInboundTurn", () => {
                 recordedAt: "2026-05-19T16:12:41.000Z",
                 heading: "Gaps:",
                 items: [
-                  { label: "1", text: "Zurich to Basel" },
-                  { label: "2", text: "Basel to Lugano" },
-                  { label: "3", text: "Lugano to Milan" },
-                  { label: "4", text: "La Villa to MXP" },
+                  { label: "1", text: "Norwick to Elmford" },
+                  { label: "2", text: "Elmford to Lakeside" },
+                  { label: "3", text: "Lakeside to Southgate" },
+                  { label: "4", text: "Old Mill to QQS" },
                 ],
               },
             ],
@@ -1270,7 +1270,7 @@ describe("handleInboundTurn", () => {
         actionPolicy: { mode: "correction_hold" },
         latestStructuredOutput: expect.objectContaining({
           id: "structured-evt-000010-1",
-          items: expect.arrayContaining([{ label: "4", text: "La Villa to MXP" }]),
+          items: expect.arrayContaining([{ label: "4", text: "Old Mill to QQS" }]),
         }),
       })
       expect(options.toolContext?.orientationFrame).toBe(options.orientationFrame)
@@ -1365,11 +1365,11 @@ describe("handleInboundTurn", () => {
     })
 
     it("makes a sense-supplied correction hold advisory for a family speaker", async () => {
-      // 2026-11-22: BlueBubbles builds its own frame, so Ari's "452841 - go!" got a blocking hold and his code was never typed.
+      // BlueBubbles builds its own frame, so a family speaker's "123456 - go!" used to get a blocking hold.
       const suppliedFrame: RunAgentOptions["orientationFrame"] = {
         schemaVersion: 1,
         channel: "bluebubbles",
-        currentUserSpeech: ["452841 - go!"],
+        currentUserSpeech: ["123456 - go!"],
         priorAssistantReferents: [],
         signals: ["structured_referent"],
         actionPolicy: {
@@ -1389,7 +1389,7 @@ describe("handleInboundTurn", () => {
 
       const options = (input.runAgent as ReturnType<typeof vi.fn>).mock.calls[0][4] as RunAgentOptions
       expect(options.orientationFrame?.actionPolicy).toMatchObject({ mode: "correction_hold", advisory: true })
-      expect(options.orientationFrame?.currentUserSpeech).toEqual(["452841 - go!"])
+      expect(options.orientationFrame?.currentUserSpeech).toEqual(["123456 - go!"])
       expect(options.toolContext?.orientationFrame).toBe(options.orientationFrame)
     })
 

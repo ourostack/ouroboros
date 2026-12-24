@@ -613,7 +613,7 @@ describe("runSenseTurn", () => {
     const { runSenseTurn } = await import("../../senses/shared-turn")
     const { buildOrientationFrame } = await import("../../heart/orientation-frame")
     const handedOver = { by: "Alex", words: "say hi to Sam!" }
-    await runSenseTurn({ agentName: "test-agent", channel: "telegram", sessionKey: "session-123", friendId: "friend-1", userMessage: "something silly", handedOver })
+    await runSenseTurn({ agentName: "test-agent", channel: "telegram", sessionKey: "session-123", friendId: "friend-1", userMessage: "a soup recipe", handedOver })
     expect(buildOrientationFrame({ channel: "telegram", messages: mockHandleInboundTurn.mock.calls[0]![0].messages }).source).toEqual({ kind: "telegram", handedOver })
   })
 
@@ -2255,6 +2255,23 @@ describe("runSenseTurn", () => {
     const input = mockHandleInboundTurn.mock.calls[0][0]
     expect(input.latencyMode).toBe("live")
     expect(input.runAgentOptions.skipKeptNotes).toBe(true)
+  })
+
+  it("gives the running turn what the person says while it works", async () => {
+    const followUps = { waiting: vi.fn(() => true), take: vi.fn(() => [{ text: "stop" }]) }
+    const { runSenseTurn } = await import("../../senses/shared-turn")
+    await runSenseTurn({
+      agentName: "test-agent",
+      channel: "mcp",
+      sessionKey: "session-123",
+      friendId: "friend-1",
+      userMessage: "hello",
+      followUps,
+    })
+
+    const { runAgentOptions } = mockHandleInboundTurn.mock.calls[0][0]
+    expect(runAgentOptions.isFollowUpWaiting()).toBe(true)
+    expect(runAgentOptions.drainSteeringFollowUps()).toEqual([{ text: "stop" }])
   })
 
   it("builds an approval coordinator from the leased session checkpoint", async () => {

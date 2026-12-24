@@ -1817,9 +1817,9 @@ describe("Telegram sense", () => {
     expect(f.api.request).not.toHaveBeenCalled()
   })
 
-  // 2026-10-11: Ari handed his chat to Sam, and two Jellyfin outage notes landed in her movie chat.
-  it("holds house notices while Ari's chat is handed to someone else, then sends them after the window", async () => {
-    const handedAt = Date.parse("2026-10-11T04:27:28.812Z")
+  // When the owner hands the chat to Sam, outage notes must not land in Sam's conversation.
+  it("holds house notices while the owner's chat is handed to someone else, then sends them after the window", async () => {
+    const handedAt = Date.parse("2026-03-04T10:00:00.000Z")
     vi.useFakeTimers({ toFake: ["Date"] })
     vi.setSystemTime(handedAt + 64 * 60 * 1000)
     try {
@@ -1830,7 +1830,7 @@ describe("Telegram sense", () => {
       fs.writeFileSync(sessionPath, JSON.stringify({
         version: 2,
         events: [{
-          id: "evt-000001", sequence: 1, role: "user", content: "hello pal! I’m going to hand you to my wife, Sam. say hi to her!", name: null, toolCallId: null, toolCalls: [], attachments: [],
+          id: "evt-000001", sequence: 1, role: "user", content: "hi there! I’m going to hand you to my neighbor, Sam. say hi to them!", name: null, toolCallId: null, toolCalls: [], attachments: [],
           time: { authoredAt: null, authoredAtSource: "unknown", observedAt: new Date(handedAt).toISOString(), observedAtSource: "ingest", recordedAt: new Date(handedAt).toISOString(), recordedAtSource: "save" },
           relations: { replyToEventId: null, threadRootEventId: null, references: [], toolCallId: null, supersedesEventId: null, redactsEventId: null },
           provenance: { captureKind: "live", legacyVersion: null, sourceMessageIndex: null },
@@ -1855,10 +1855,10 @@ describe("Telegram sense", () => {
       await expect(f.app.sendOwnerNotice({ noticeId: "delegated:task-9", text: "Delegated command ran." })).rejects.toThrow("handed to someone else")
       expect(sends()).toEqual([])
       // Sam's next message gets its reply, and the notices keep waiting.
-      await f.getOnMessage()({ updateId: 90, messageId: "91", userId: "42", chatId: "42", text: "something silly please" })
+      await f.getOnMessage()({ updateId: 90, messageId: "91", userId: "42", chatId: "42", text: "what goes with lentils?" })
       expect(sends()).toEqual(["All systems nominal."])
-      // Her turn is told the chat was handed to her, in the owner's words.
-      expect(f.runTurn.mock.lastCall![0].handedOver).toEqual({ by: expect.any(String), words: "hello pal! I’m going to hand you to my wife, Sam. say hi to her!" })
+      // Sam's turn is told the chat was handed over, in the owner's words.
+      expect(f.runTurn.mock.lastCall![0].handedOver).toEqual({ by: expect.any(String), words: "hi there! I’m going to hand you to my neighbor, Sam. say hi to them!" })
       expect(JSON.parse(fs.readFileSync(path.join(f.agentRoot, "state", "telegram", "held-owner-notices.json"), "utf8"))).toHaveLength(3)
 
       vi.setSystemTime(Date.now() + 2 * 60 * 60 * 1000 + 1)

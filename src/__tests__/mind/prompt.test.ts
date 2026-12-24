@@ -5552,7 +5552,7 @@ describe("pre-implementation scrutiny", () => {
 
   describe("trip ledger truth", () => {
     const tripRecord = {
-      tripId: "trip_summer-2026-europe-trip_82bdea2a9d088cbe",
+      tripId: "trip_example-trip_0000000000000001",
       agentId: "testagent",
       ownerEmail: "ari@example.com",
       name: "Summer 2026 Europe Trip",
@@ -5601,7 +5601,7 @@ describe("pre-implementation scrutiny", () => {
       expect(result).toContain("trip_get")
       expect(result).toContain("trip_calendar")
       expect(result).toContain("friend notes, old handoffs, and prior conversation context")
-      expect(result).toContain("trip_summer-2026-europe-trip_82bdea2a9d088cbe")
+      expect(result).toContain("trip_example-trip_0000000000000001")
       expect(result).toContain("Summer 2026 Europe Trip")
       expect(result).toContain("legs: 1")
     })

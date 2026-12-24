@@ -250,6 +250,38 @@ describe("frontend socket", () => {
     socket.destroy()
   })
 
+  it("takes another message for a running turn from any client, and refuses one for a turn that has ended", async () => {
+    const heard = Promise.withResolvers<string>()
+    const runner = vi.fn(async (input: any) => {
+      while (!input.followUps.waiting()) await new Promise((resolve) => setImmediate(resolve))
+      heard.resolve(input.followUps.take()[0].text)
+      return settledResult("stopped")
+    })
+    const { FrontendSessionService } = await import("../../heart/frontend-session-service")
+    const { startFrontendSocketServer } = await import("../../heart/frontend-socket")
+    const target = socketPath("frontend-say")
+    const server = await startFrontendSocketServer({ socketPath: target, service: new FrontendSessionService({ runner }) })
+    cleanup.push(() => server.stop())
+    const socket = await connect(target)
+    const frames = collectFrames(socket)
+    socket.write('{"protocolVersion":1,"id":"sub","method":"session.subscribe","params":{"sessionKey":"session-1"}}\n')
+    socket.write('{"protocolVersion":1,"id":"start","method":"turn.start","params":{"turnId":"turn-1","agent":"boss","friendId":"friend-1","channel":"mcp","sessionKey":"session-1","message":"hello"}}\n')
+    await waitForFrame(frames, (frame) => frame.id === "start")
+
+    const other = await connect(target)
+    const replies = collectFrames(other)
+    const say = '"method":"turn.say","params":{"turnId":"turn-1","messageId":"m1","message":"stop"}}\n'
+    other.write(`{"protocolVersion":1,"id":"say",${say}`)
+    expect(await waitForFrame(replies, (frame) => frame.id === "say")).toMatchObject({ ok: true, result: { accepted: true } })
+    expect(await heard.promise).toBe("stop")
+    expect(await waitForFrame(frames, (frame) => frame.messageId === "m1")).toMatchObject({ event: "user.message", turnId: "turn-1", text: "stop" })
+    expect(await waitForFrame(frames, (frame) => frame.event === "turn.completed")).not.toHaveProperty("unread")
+    other.write(`{"protocolVersion":1,"id":"late",${say}`)
+    expect(await waitForFrame(replies, (frame) => frame.id === "late")).toMatchObject({ ok: true, result: { accepted: false } })
+    socket.destroy()
+    other.destroy()
+  })
+
   it("survives an abrupt frontend disconnect while the owned turn unwinds", async () => {
     const release = Promise.withResolvers<void>()
     const runner = vi.fn(async () => {

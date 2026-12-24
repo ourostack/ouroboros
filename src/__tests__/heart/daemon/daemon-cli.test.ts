@@ -6147,11 +6147,11 @@ describe("ensureDaemonRunning", () => {
 
   it.each([
     ["missing value", ["logs", "prune", "--agent"]],
-    ["duplicate flag", ["logs", "prune", "--agent", "Slugger", "--agent", "Rach"]],
+    ["duplicate flag", ["logs", "prune", "--agent", "Slugger", "--agent", "Juniper"]],
     ["leftover flag", ["logs", "prune", "--agent", "Slugger", "--json"]],
     ["leftover positional", ["logs", "prune", "Slugger"]],
     ["traversal", ["logs", "prune", "--agent", "../Slugger"]],
-    ["separator", ["logs", "prune", "--agent", "Slugger/Rach"]],
+    ["separator", ["logs", "prune", "--agent", "Slugger/Juniper"]],
     ["shell syntax", ["logs", "prune", "--agent", "Slugger$(id)"]],
   ])("rejects %s for ouro logs prune", (_label, argv) => {
     expect(() => parseOuroCommand(argv)).toThrow("Usage: ouro logs prune [--agent <name>]")

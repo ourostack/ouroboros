@@ -2,7 +2,7 @@ import type { Channel } from "@ouro.bot/friends"
 
 import type { RuntimeMcpServers } from "../repertoire/mcp-manager"
 import type { ApprovalSuspensionResult } from "./core"
-import type { FrontendTurnEvent, RunSenseTurnOptions, RunSenseTurnResult } from "../senses/shared-turn"
+import type { FrontendTurnEvent, RunSenseTurnOptions, RunSenseTurnResult, TurnFollowUps } from "../senses/shared-turn"
 import {
   FrontendJournalStore,
   type FrontendJournalEventType,
@@ -74,6 +74,7 @@ export interface FrontendAuthorityRuntime {
     request: FrontendTurnRequest
     suspension: ApprovalSuspensionResult
     signal: AbortSignal
+    followUps?: TurnFollowUps
     frontendEventSink: NonNullable<RunSenseTurnOptions["frontendEventSink"]>
   }): Promise<RunSenseTurnResult>
   resolvePermission(requestId: string, optionId: string): boolean
@@ -136,6 +137,8 @@ function required(value: string, field: string): string {
 export class FrontendSessionService {
   private readonly activeTurns = new Map<string, AbortController>()
   private readonly activeSessions = new Map<string, string>()
+  /** What the person said to each running turn since it started, in order. */
+  private readonly followUps = new Map<string, Array<{ messageId: string; text: string; taken: boolean }>>()
   private readonly turnRefs = new Map<string, FrontendSessionRef>()
   private readonly listeners = new Set<FrontendServiceListener>()
   private readonly runner: FrontendTurnRunner
@@ -200,6 +203,20 @@ export class FrontendSessionService {
     if (!controller || controller.signal.aborted) return false
     controller.abort()
     this.authority?.cancelTurn(turnId)
+    return true
+  }
+
+  /**
+   * Say something more to a running turn. False means the turn has ended, so the caller starts a new one. True means the
+   * turn holds it: a `user_message` event with this `messageId` says when the turn has read it, and a turn that ends
+   * first names it in `unread`. Repeating a `messageId` adds nothing.
+   */
+  sayToTurn(turnId: string, messageId: string, message: string): boolean {
+    const id = required(messageId, "messageId")
+    required(message, "message")
+    const said = this.followUps.get(turnId)
+    if (!said || this.activeTurns.get(turnId)!.signal.aborted) return false
+    if (!said.some((one) => one.messageId === id)) said.push({ messageId: id, text: message, taken: false })
     return true
   }
 
@@ -268,6 +285,7 @@ export class FrontendSessionService {
     this.activeTurns.set(turnId, controller)
     this.turnRefs.set(turnId, normalized)
     this.activeSessions.set(sessionIdentity, turnId)
+    if (!normalized.ephemeral) this.followUps.set(turnId, [])
     return { request: normalized, sessionIdentity, controller, started: false }
   }
 
@@ -282,6 +300,22 @@ export class FrontendSessionService {
     const turnId = normalized.turnId
     const sessionIdentity = prepared.sessionIdentity
     const controller = prepared.controller
+    const said = this.followUps.get(turnId) ?? [] // an observe-only turn takes nothing
+    const waiting = () => said.filter((one) => !one.taken)
+    const followUps: TurnFollowUps = {
+      waiting: () => waiting().length > 0,
+      take: () => waiting().map((one) => {
+        one.taken = true
+        this.publish(normalized, "user_message", { text: one.text, messageId: one.messageId }, "user_message")
+        return { text: one.text }
+      }),
+    }
+    // Nothing more can be said once the turn is ending: the caller hears false, or its message is named here.
+    const unread = () => {
+      this.followUps.delete(turnId)
+      const messageIds = waiting().map((one) => one.messageId)
+      return messageIds.length ? { unread: messageIds } : {}
+    }
     try {
       this.publish(normalized, "user_message", { text: normalized.message }, "user_message")
       this.publish(normalized, "turn_started", {}, "turn_started")
@@ -306,6 +340,7 @@ export class FrontendSessionService {
         // The frontend socket's caller names the friend and channel, as agent.senseTurn's does, so it is a socket turn.
         toolContext: { turnOrigin: "socket" },
         frontendEventSink,
+        followUps,
         ...(normalized.disableTools ? { disableTools: true } : {}),
         ...(normalized.ephemeral ? { disablePersistence: true } : {}),
         ...(approvalCoordinatorFactory ? { approvalCoordinatorFactory } : {}),
@@ -321,6 +356,7 @@ export class FrontendSessionService {
           request: normalized,
           suspension: result.suspension,
           signal: controller.signal,
+          followUps,
           frontendEventSink,
         })
       }
@@ -336,16 +372,18 @@ export class FrontendSessionService {
         : result.turnOutcome === "errored"
           ? "turn_failed"
           : "turn_completed"
-      this.publish(normalized, terminalType, { result: frontendResult }, terminalType)
+      this.publish(normalized, terminalType, { result: frontendResult, ...unread() }, terminalType)
       return frontendResult
     } catch (error) {
       this.publish(normalized, "turn_failed", {
         error: error instanceof Error ? error.message : String(error),
+        ...unread(),
       }, "turn_failed")
       throw error
     } finally {
       this.activeTurns.delete(turnId)
       this.turnRefs.delete(turnId)
+      this.followUps.delete(turnId)
       this.activeSessions.delete(sessionIdentity)
     }
   }

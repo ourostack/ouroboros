@@ -50,12 +50,12 @@ function flightBookingMime(): Buffer {
   return Buffer.from([
     "From: Acme Air <noreply@acme-air.example>",
     "To: owner@example.test",
-    "Subject: Confirmation — flight LX 38 ZRH -> JFK",
-    "Message-ID: <flight-zrh-jfk@acme-air.example>",
+    "Subject: Confirmation — flight EX 38 QQN -> JFK",
+    "Message-ID: <flight-qqn-jfk@acme-air.example>",
     "Date: Wed, 01 Apr 2026 09:00:00 -0700",
     "",
     "Your booking is confirmed.",
-    "Flight LX 38 from ZRH to JFK.",
+    "Flight EX 38 from QQN to JFK.",
     "Departure: 2026-08-05 10:30 CET",
     "Confirmation Code: ABC-123",
   ].join("\r\n"))
@@ -63,13 +63,13 @@ function flightBookingMime(): Buffer {
 
 function lodgingBookingMime(): Buffer {
   return Buffer.from([
-    "From: Hotel Marthof <reservations@marthof.example>",
+    "From: Hotel Linden <reservations@linden.example>",
     "To: owner@example.test",
     "Subject: Hotel booking confirmation",
-    "Message-ID: <lodging-marthof@marthof.example>",
+    "Message-ID: <lodging-linden@linden.example>",
     "Date: Wed, 01 Apr 2026 09:30:00 -0700",
     "",
-    "Hotel: Hotel Marthof Basel",
+    "Hotel: Hotel Linden Elmford",
     "Check-in: 2026-08-02",
     "Check-out: 2026-08-05",
     "Confirmation code: ZZZZ-77",
@@ -85,7 +85,7 @@ async function ingestBoth(resolved: ResolvedMailAddress) {
   })
   const lodging = await buildPlaintextStoredMailMessage({
     resolved,
-    envelope: { mailFrom: "reservations@marthof.example", rcptTo: ["slugger@ouro.bot"] },
+    envelope: { mailFrom: "reservations@linden.example", rcptTo: ["slugger@ouro.bot"] },
     rawMime: lodgingBookingMime(),
     receivedAt: new Date("2026-04-01T16:30:00.000Z"),
   })
@@ -109,10 +109,10 @@ describe("mail booking → trip ledger end-to-end roundtrip", () => {
     const facts = extractTravelFactsFromMail([flightDecrypted, lodgingDecrypted])
     const flightFact = facts.find((fact) => fact.kind === "flight")
     const lodgingFact = facts.find((fact) => fact.kind === "lodging")
-    expect(flightFact?.fields.flightNumber).toBe("LX 38")
-    expect(flightFact?.fields.route).toBe("ZRH -> JFK")
+    expect(flightFact?.fields.flightNumber).toBe("EX 38")
+    expect(flightFact?.fields.route).toBe("QQN -> JFK")
     expect(flightFact?.fields.confirmationCode).toBe("ABC-123")
-    expect(lodgingFact?.fields.hotel).toContain("Hotel Marthof")
+    expect(lodgingFact?.fields.hotel).toContain("Hotel Linden")
     expect(lodgingFact?.fields.checkIn).toBe("2026-08-02")
     expect(lodgingFact?.fields.checkOut).toBe("2026-08-05")
 
@@ -123,7 +123,7 @@ describe("mail booking → trip ledger end-to-end roundtrip", () => {
       tripId: "trip_basel_aaaaaaaaaaaaaaaa",
       agentId: "slugger",
       ownerEmail: "owner@example.test",
-      name: "Basel weekend",
+      name: "Elmford weekend",
       status: "tentative",
       travellers: [{ name: "Ari" }],
       legs: [
@@ -132,7 +132,7 @@ describe("mail booking → trip ledger end-to-end roundtrip", () => {
           kind: "lodging",
           status: "tentative",
           vendor: lodgingFact?.fields.hotel ?? "(unknown)",
-          city: "Basel",
+          city: "Elmford",
           checkInDate: lodgingFact?.fields.checkIn,
           checkOutDate: lodgingFact?.fields.checkOut,
           confirmationCode: lodgingFact?.fields.confirmationCode,
@@ -157,7 +157,7 @@ describe("mail booking → trip ledger end-to-end roundtrip", () => {
       kind: "flight" as const,
       status: "tentative" as const,
       vendor: "Acme Air",
-      origin: "ZRH",
+      origin: "QQN",
       destination: "JFK",
       flightNumber: flightFact?.fields.flightNumber,
       confirmationCode: flightFact?.fields.confirmationCode,
@@ -214,7 +214,7 @@ describe("mail booking → trip ledger end-to-end roundtrip", () => {
     expect(updateLegResult).toMatch(/leg leg_flight_aaaaaaaaaaaaaaaa updated/)
 
     const got = await tool("trip_get").handler({ tripId: seeded.tripId }, familyCtx) as string
-    expect(got).toContain("Basel weekend")
+    expect(got).toContain("Elmford weekend")
     expect(got).toContain("legs: 2")
     expect(got).toContain(lodgingDecrypted.id)
     expect(got).toContain(flightDecrypted.id)

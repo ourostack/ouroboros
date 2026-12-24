@@ -36,8 +36,8 @@ function cookieResponse(cookie: string): Response {
 function baseInput(fetchFn: typeof fetch) {
   return {
     agent: "slugger",
-    weddingId: "484532",
-    eventId: "2081539",
+    weddingId: "100001",
+    eventId: "2000002",
     credentials: {
       username: "ari@example.com",
       password: "super-secret",
@@ -126,7 +126,7 @@ describe("AislePlanner RSVP read adapter", () => {
     })
 
     const guests = fetchCall(fetchFn, 2)
-    expect(guests.url.toString()).toBe("https://www.aisleplanner.com/api/wedding/484532/guests")
+    expect(guests.url.toString()).toBe("https://www.aisleplanner.com/api/wedding/100001/guests")
     expect(guests.init).toMatchObject({
       method: "GET",
       headers: expect.objectContaining({
@@ -137,13 +137,13 @@ describe("AislePlanner RSVP read adapter", () => {
     })
 
     const eventGuests = fetchCall(fetchFn, 3)
-    expect(eventGuests.url.toString()).toBe("https://www.aisleplanner.com/api/wedding/484532/events/2081539/guests")
+    expect(eventGuests.url.toString()).toBe("https://www.aisleplanner.com/api/wedding/100001/events/2000002/guests")
     expect(eventGuests.init.method).toBe("GET")
 
     expect(nervesEvents).toContainEqual(expect.objectContaining({
       component: "rsvp",
       event: "rsvp.aisleplanner_fetch_start",
-      meta: expect.objectContaining({ agent: "slugger", weddingId: "484532", eventId: "2081539" }),
+      meta: expect.objectContaining({ agent: "slugger", weddingId: "100001", eventId: "2000002" }),
     }))
     expect(nervesEvents).toContainEqual(expect.objectContaining({
       component: "rsvp",
@@ -287,8 +287,8 @@ describe("AislePlanner RSVP read adapter", () => {
 
     const result = await fetchAislePlannerRsvps({
       agent: "slugger",
-      weddingId: "484532",
-      eventId: "2081539",
+      weddingId: "100001",
+      eventId: "2000002",
       baseUrl: "https://ap.test/",
       credentials: {
         username: "ari@example.com",

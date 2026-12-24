@@ -496,6 +496,8 @@ export interface RunAgentOptions {
   activeWorkFrame?: ActiveWorkFrame;
   delegationDecision?: DelegationDecision;
   drainSteeringFollowUps?: () => Array<{ text: string; effect?: SteeringFollowUpEffect }>;
+  /** Whether a message is waiting for `drainSteeringFollowUps`. Asked before each tool call, so "stop" reaches the agent before its next action even when it asked for several at once. */
+  isFollowUpWaiting?: () => boolean;
   setMustResolveBeforeHandoff?: (value: boolean) => void;
   tools?: OpenAI.ChatCompletionFunctionTool[];
   /** Hard provider and execution boundary for turns that may not use any tool, including terminal helpers. */
@@ -1394,7 +1396,7 @@ function joinUserContent(left: UserContent, right: UserContent): UserContent {
 
 // Each message a person sends stays its own line. Two user messages in a row (a burst that arrived while a turn ran,
 // a steering follow-up, a turn that ended without a reply) would otherwise reach the model run together: Claude's API
-// merges adjacent same-role turns with no separator, which is how Slugger read "small size^from rach" on 2026-11-29.
+// merges adjacent same-role turns with no separator, so two texts would read as "the paperback^from a friend".
 // This builds the request for providers that read `messages` (Anthropic, chat completions); Responses-API providers
 // build their input from the unjoined messages, where each stays a separate item. The session keeps every message as it was.
 // A system message between two user messages (a sense's context note before the newest one) doesn't keep them apart:
@@ -3403,7 +3405,8 @@ async function runCountedTurn(
           })
           continue
         }
-        if (protectedCall && protectedCall.policy.kind === "required") {
+        // With a message waiting, nobody is asked to approve: the loop below holds the call and the agent reads first.
+        if (protectedCall && protectedCall.policy.kind === "required" && !options?.isFollowUpWaiting?.()) {
           if (!options?.approvalCoordinator) {
             streamCallbackBuffer?.discard()
             const rejection = APPROVAL_UNAVAILABLE_REJECTION
@@ -3466,6 +3469,12 @@ async function runCountedTurn(
         const isLastCall = (tc: object): boolean => tc === result.toolCalls[result.toolCalls.length - 1]
         for (const tc of result.toolCalls) {
           if (signal?.aborted) break;
+          if (options?.isFollowUpWaiting?.()) {
+            pushGenerated({ role: "tool", tool_call_id: tc.id, content: FLOW_TOOL_REFUSALS.newerMessageFirst })
+            providerRuntime.appendToolOutput(tc.id, FLOW_TOOL_REFUSALS.newerMessageFirst)
+            emitNervesEvent({ component: "engine", event: "engine.tool_call_held_for_message", message: "a tool call was not run because a newer message arrived first", meta: { name: tc.name } })
+            continue
+          }
           const args = validatedCallArguments.get(tc)!
           const currentEffectFingerprint = effectFingerprint(tc.name, tc.arguments, toolSelection)
           if (tc.name === "send_message" && args.friendId === "self") {

@@ -50,9 +50,9 @@ describe("trips core", () => {
           legId: "leg_lodging_0000000000000000",
           kind: "lodging",
           status: "confirmed",
-          vendor: "Hotel Marthof",
-          confirmationCode: "BSL47291",
-          city: "Basel",
+          vendor: "Hotel Linden",
+          confirmationCode: "ABC47291",
+          city: "Elmford",
           checkInDate: "2026-08-02",
           checkOutDate: "2026-08-05",
           amount: { value: 420, currency: "USD" },
@@ -61,7 +61,7 @@ describe("trips core", () => {
             reason: "booking confirmation",
             recordedAt: "2026-04-01T08:00:00.000Z",
             discoveryMethod: "extracted",
-            excerpt: "Confirmation: BSL47291",
+            excerpt: "Confirmation: ABC47291",
           }],
           createdAt: "2026-04-01T08:00:00.000Z",
           updatedAt: "2026-04-01T08:00:00.000Z",
@@ -81,7 +81,7 @@ describe("trips core", () => {
           legId: "leg_event_0000000000000000",
           kind: "event",
           status: "tentative",
-          city: "Basel",
+          city: "Elmford",
           venue: "Münster",
           evidence: [
             { messageId: "m1", reason: "extracted from confirmation", recordedAt: "2026-04-01T08:00:00.000Z", discoveryMethod: "extracted" },
@@ -123,7 +123,7 @@ describe("trips core", () => {
       const input = {
         tripId: "trip_test_0000000000000000",
         kind: "lodging" as const,
-        vendor: "Hotel Marthof",
+        vendor: "Hotel Linden",
         createdAt: "2026-04-01T08:00:00.000Z",
       }
       expect(newLegId(input)).toBe(newLegId(input))

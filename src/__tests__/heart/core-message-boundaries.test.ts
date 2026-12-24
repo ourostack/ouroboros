@@ -52,10 +52,10 @@ vi.mock("../../mind/note-search", () => ({
 
 import type { ChannelCallbacks } from "../../heart/core"
 
-// Slugger on iMessage, 2026-11-28: the model wrote a line to Ari, called a tool, then answered. The line and the answer
-// reached Ari as one message with no space between them: "...as promised.Quarantine retry is the big one".
-const NARRATION = "Pulling the actual error emails now, as promised."
-const ANSWER = "Quarantine retry is the big one: three of the four errors are the same bounce."
+// The model writes a line to the person, calls a tool, then answers. The line and the answer used to reach the person as
+// one message with no space between them: "...as you asked.The loose wire is the cause".
+const NARRATION = "Reading the workshop notes now, as you asked."
+const ANSWER = "The loose wire is the cause: three of the four notes describe the same fault."
 
 function chunk(content?: string, toolCalls?: any[]) {
   const delta: any = {}
@@ -144,13 +144,13 @@ describe("a turn's messages never run together", () => {
   })
 })
 
-// Slugger on iMessage, 2026-11-29: three texts from Ari waited as three user messages, and Claude's API merged the
-// adjacent user turns with no separator, so the model read "small size^from rach". Every sense's turn goes through here.
+// Three texts from one person wait as three user messages, and Claude's API merges adjacent user turns with no
+// separator, so the model used to read "the paperback^from a friend". Every sense's turn goes through here.
 describe("the messages a person sends never run together", () => {
   const BURST = [
-    "next piece of jewelry on my wishlist: small size",
-    "https://izakov.diamonds/collections/chai/products/14k-gold-hebrew-chai-baguette-diamond-necklace-charm\n[link preview attached]",
-    "^from rach :) have a good spot to note this?",
+    "one for the reading list: the paperback",
+    "https://books.example.test/catalog/paper-lanterns\n[link preview attached]",
+    "^from a friend :) where should this go?",
   ]
 
   beforeEach(async () => {

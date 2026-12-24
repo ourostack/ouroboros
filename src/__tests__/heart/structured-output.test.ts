@@ -9,7 +9,7 @@ import {
 describe("structured output registry", () => {
   it("extracts an assistant numbered list as ordered structured output", () => {
     const outputs = extractStructuredOutputsFromText(
-      "I see four things:\n1. Zurich to Basel\n2) Basel to Lugano\n3. Lugano to Milan\n4. La Villa to MXP",
+      "I see four things:\n1. Norwick to Elmford\n2) Elmford to Lakeside\n3. Lakeside to Southgate\n4. Old Mill to QQS",
       {
         eventId: "evt-000010",
         recordedAt: "2026-05-19T16:12:41.000Z",
@@ -25,10 +25,10 @@ describe("structured output registry", () => {
         recordedAt: "2026-05-19T16:12:41.000Z",
         heading: "I see four things:",
         items: [
-          { label: "1", text: "Zurich to Basel" },
-          { label: "2", text: "Basel to Lugano" },
-          { label: "3", text: "Lugano to Milan" },
-          { label: "4", text: "La Villa to MXP" },
+          { label: "1", text: "Norwick to Elmford" },
+          { label: "2", text: "Elmford to Lakeside" },
+          { label: "3", text: "Lakeside to Southgate" },
+          { label: "4", text: "Old Mill to QQS" },
         ],
       },
     ])
@@ -88,7 +88,7 @@ describe("structured output registry", () => {
             function: {
               name: "settle",
               arguments: JSON.stringify({
-                answer: "I have four gaps:\n1. Zurich to Basel\n2. Basel to Lugano\n3. Lugano to Milan\n4. La Villa to MXP",
+                answer: "I have four gaps:\n1. Norwick to Elmford\n2. Elmford to Lakeside\n3. Lakeside to Southgate\n4. Old Mill to QQS",
                 intent: "complete",
               }),
             },
@@ -103,10 +103,10 @@ describe("structured output registry", () => {
         id: "structured-evt-settle-1",
         heading: "I have four gaps:",
         items: [
-          { label: "1", text: "Zurich to Basel" },
-          { label: "2", text: "Basel to Lugano" },
-          { label: "3", text: "Lugano to Milan" },
-          { label: "4", text: "La Villa to MXP" },
+          { label: "1", text: "Norwick to Elmford" },
+          { label: "2", text: "Elmford to Lakeside" },
+          { label: "3", text: "Lakeside to Southgate" },
+          { label: "4", text: "Old Mill to QQS" },
         ],
       }),
     ])

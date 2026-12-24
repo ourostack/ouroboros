@@ -360,7 +360,7 @@ describe("BlueBubbles client", () => {
       chat: {
         chatGuid: "any;+;group-guid",
         chatIdentifier: "group-guid",
-        displayName: "Consciousness TBD",
+        displayName: "Book club",
         isGroup: true,
         sessionKey: "chat:any;+;group-guid",
         sendTarget: { kind: "chat_guid", value: "any;+;group-guid" },

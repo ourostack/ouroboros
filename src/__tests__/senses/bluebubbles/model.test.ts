@@ -179,7 +179,7 @@ const groupThreadPayload = {
         guid: "any;+;35820e69c97c459992d29a334f412979",
         style: 43,
         chatIdentifier: "35820e69c97c459992d29a334f412979",
-        displayName: "Consciousness TBD",
+        displayName: "Book club",
       },
     ],
   },
@@ -648,7 +648,7 @@ describe("normalizeBlueBubblesEvent", () => {
 
     expect(result.kind).toBe("message")
     expect(result.chat.isGroup).toBe(true)
-    expect(result.chat.displayName).toBe("Consciousness TBD")
+    expect(result.chat.displayName).toBe("Book club")
     expect(result.chat.sessionKey).toBe("chat:any;+;35820e69c97c459992d29a334f412979")
   })
 

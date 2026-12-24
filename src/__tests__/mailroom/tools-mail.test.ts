@@ -1227,9 +1227,9 @@ describe("mail tools", () => {
       rawMime: Buffer.from([
         "From: Hotel <hotel@example.com>",
         "To: Slugger <slugger@ouro.bot>",
-        "Subject: Basel cached note",
+        "Subject: Elmford cached note",
         "",
-        "Basel logistics cached from an earlier lookup.",
+        "Elmford logistics cached from an earlier lookup.",
       ].join("\r\n")),
       receivedAt: new Date("2026-04-21T10:00:00.000Z"),
     })
@@ -1245,7 +1245,7 @@ describe("mail tools", () => {
         "To: Slugger <slugger@ouro.bot>",
         "Subject: Replacement outbound confirmation",
         "",
-        "Confirmation code REBOOK42. SEA to BSL arrives before Basel check-in.",
+        "Confirmation code REBOOK42. QQA to QQE arrives before Elmford check-in.",
       ].join("\r\n")),
       receivedAt: new Date("2026-04-22T10:00:00.000Z"),
     })
@@ -1269,11 +1269,11 @@ describe("mail tools", () => {
     })
 
     const search = await tool("mail_search").handler({
-      query: "Basel OR REBOOK42",
+      query: "Elmford OR REBOOK42",
       reason: "fill travel plan from mail evidence",
     }, trustedContext())
 
-    expect(search).toContain("Basel cached note")
+    expect(search).toContain("Elmford cached note")
     expect(search).toContain("Replacement outbound confirmation")
   })
 
@@ -1463,7 +1463,7 @@ describe("mail tools", () => {
       "Subject: Trip plans",
       "Message-ID: <root@example.com>",
       "",
-      "want to go to Basel",
+      "want to go to Elmford",
     ].join("\r\n"))
     const replyMime = Buffer.from([
       "From: Friend <friend@example.com>",

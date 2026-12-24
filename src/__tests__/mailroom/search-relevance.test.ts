@@ -38,8 +38,8 @@ describe("scoreMailSearchDocument", () => {
   })
 
   it("scores subject hits higher than body hits", () => {
-    const subjectHit = scoreMailSearchDocument(doc({ subject: "Basel weekend", textExcerpt: "unrelated text" }), ["basel"])
-    const bodyHit = scoreMailSearchDocument(doc({ subject: "weekend plans", textExcerpt: "going to basel maybe" }), ["basel"])
+    const subjectHit = scoreMailSearchDocument(doc({ subject: "Elmford weekend", textExcerpt: "unrelated text" }), ["elmford"])
+    const bodyHit = scoreMailSearchDocument(doc({ subject: "weekend plans", textExcerpt: "going to elmford maybe" }), ["elmford"])
     expect(subjectHit.score).toBeGreaterThan(bodyHit.score)
     expect(subjectHit.matchedFields).toContain("subject")
     expect(bodyHit.matchedFields).toContain("body")
@@ -47,21 +47,21 @@ describe("scoreMailSearchDocument", () => {
 
   it("scores from-only matches with the from-field weight", () => {
     const signal = scoreMailSearchDocument(doc({
-      from: ["bookings@basel-trip.example"],
+      from: ["bookings@elmford-trip.example"],
       subject: "Subject without the term",
       textExcerpt: "Body without the term",
-    }), ["basel-trip"])
+    }), ["elmford-trip"])
     expect(signal.matchedFields).toEqual(["from"])
     expect(signal.score).toBe(4)
   })
 
   it("rewards decisive booking-intent tokens in the subject", () => {
     const decisive = scoreMailSearchDocument(doc({
-      subject: "Booking Confirmation - Hotel Marthof",
+      subject: "Booking Confirmation - Hotel Linden",
       textExcerpt: "Your stay is confirmed.",
     }), [])
     const noisy = scoreMailSearchDocument(doc({
-      subject: "Top Hotels in Basel",
+      subject: "Top Hotels in Elmford",
       textExcerpt: "Curated picks for your next trip.",
     }), [])
     expect(decisive.score).toBeGreaterThan(noisy.score)
@@ -70,17 +70,17 @@ describe("scoreMailSearchDocument", () => {
 
   it("extracts confirmation-shaped tokens from subject and body", () => {
     const signal = scoreMailSearchDocument(doc({
-      subject: "Confirmation BSL47291",
+      subject: "Confirmation ABC47291",
       textExcerpt: "Your reference code is 8829110472.",
     }), [])
-    // BSL47291 (alphanumeric, 8 chars, has letter+digit) and 8829110472 (10 digits) both extracted.
+    // ABC47291 (alphanumeric, 8 chars, has letter+digit) and 8829110472 (10 digits) both extracted.
     expect(signal.confirmationTokens.length).toBeGreaterThanOrEqual(2)
     expect(signal.score).toBeGreaterThan(0)
   })
 
   it("does not flag plain alphabetic words as confirmation tokens", () => {
     const signal = scoreMailSearchDocument(doc({
-      subject: "RANDOMWORDS HELLO BASEL",
+      subject: "RANDOMWORDS HELLO ELMFORD",
       textExcerpt: "no codes here just shouty letters",
     }), [])
     expect(signal.confirmationTokens).toEqual([])
@@ -141,14 +141,14 @@ describe("scoreMailSearchDocument", () => {
   it("composes signals additively for a strong booking confirmation", () => {
     const strong = scoreMailSearchDocument(doc({
       from: ["noreply@booking.com"],
-      subject: "Booking Confirmation - Hotel Marthof, Basel",
-      textExcerpt: "Confirmation: BSL47291. Total $420.00. Check-in: August 2.",
-    }), ["basel"])
+      subject: "Booking Confirmation - Hotel Linden, Elmford",
+      textExcerpt: "Confirmation: ABC47291. Total $420.00. Check-in: August 2.",
+    }), ["elmford"])
     const weak = scoreMailSearchDocument(doc({
       from: ["alex@friend.example"],
-      subject: "thinking about basel",
-      textExcerpt: "what do you think about basel for a weekend",
-    }), ["basel"])
+      subject: "thinking about elmford",
+      textExcerpt: "what do you think about elmford for a weekend",
+    }), ["elmford"])
     expect(strong.score).toBeGreaterThan(weak.score)
     expect(strong.matchedFields).toContain("subject")
     expect(strong.bookingTokens.length).toBeGreaterThan(0)
@@ -214,7 +214,7 @@ describe("formatRelevanceHint", () => {
       matchedFields: ["subject", "from"],
       bookingTokens: ["confirmation", "your stay"],
       statusTokens: ["confirmed"],
-      confirmationTokens: ["BSL47291"],
+      confirmationTokens: ["ABC47291"],
       currencyTokens: ["$420.00"],
       dateTokens: ["2026-08-02", "August 2, 2026"],
       travelSenderHint: "booking.com",
@@ -222,7 +222,7 @@ describe("formatRelevanceHint", () => {
     expect(hint).toContain("fields: subject+from")
     expect(hint).toContain("booking signals: confirmation, your stay")
     expect(hint).toContain("status: confirmed")
-    expect(hint).toContain("conf token: BSL47291")
+    expect(hint).toContain("conf token: ABC47291")
     expect(hint).toContain("amount: $420.00")
     expect(hint).toContain("dates: 2026-08-02, August 2, 2026")
     expect(hint).toContain("sender: booking.com")

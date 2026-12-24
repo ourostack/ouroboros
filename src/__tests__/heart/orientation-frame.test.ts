@@ -115,10 +115,10 @@ describe("orientation frame", () => {
   })
 
   it("makes a family speaker's correction hold advisory, never a refusal", () => {
-    // 2026-11-10: Ari's "no i want that fix for borja done" armed a hold that refused the send he asked for.
+    // A leading "no" used to arm a hold that refused the very send the family speaker asked for.
     const messages: OpenAI.ChatCompletionMessageParam[] = [
-      { role: "assistant", content: "Babysitter is on it." },
-      { role: "user", content: "no i want that fix for borja done" },
+      { role: "assistant", content: "The gardener is on it." },
+      { role: "user", content: "no i want the porch light fixed today" },
     ]
     const family = buildOrientationFrame({ channel: "teams", messages, familySpeaker: true })
     expect(family.actionPolicy).toMatchObject({ mode: "correction_hold", advisory: true, triggeredBy: "no" })
@@ -135,8 +135,8 @@ describe("orientation frame", () => {
 
   it("applies family trust to a frame built anywhere, leaving every other frame untouched", () => {
     const messages: OpenAI.ChatCompletionMessageParam[] = [
-      { role: "assistant", content: "Babysitter is on it." },
-      { role: "user", content: "no i want that fix for borja done" },
+      { role: "assistant", content: "The gardener is on it." },
+      { role: "user", content: "no i want the porch light fixed today" },
     ]
     const held = buildOrientationFrame({ channel: "bluebubbles", messages })
     const family = withSpeakerTrust(held, true)
@@ -190,10 +190,10 @@ describe("orientation frame", () => {
           recordedAt: "2026-05-19T16:12:41.000Z",
           heading: "Gaps:",
           items: [
-            { label: "1", text: "Zurich to Basel" },
-            { label: "2", text: "Basel to Lugano" },
-            { label: "3", text: "Lugano to Milan" },
-            { label: "4", text: "La Villa to MXP" },
+            { label: "1", text: "Norwick to Elmford" },
+            { label: "2", text: "Elmford to Lakeside" },
+            { label: "3", text: "Lakeside to Southgate" },
+            { label: "4", text: "Old Mill to QQS" },
           ],
         },
       ],
@@ -204,10 +204,10 @@ describe("orientation frame", () => {
       id: "structured-evt-000010-1",
       heading: "Gaps:",
       items: [
-        { label: "1", text: "Zurich to Basel" },
-        { label: "2", text: "Basel to Lugano" },
-        { label: "3", text: "Lugano to Milan" },
-        { label: "4", text: "La Villa to MXP" },
+        { label: "1", text: "Norwick to Elmford" },
+        { label: "2", text: "Elmford to Lakeside" },
+        { label: "3", text: "Lakeside to Southgate" },
+        { label: "4", text: "Old Mill to QQS" },
       ],
     })
     expect(frame.actionPolicy.mode).toBe("correction_hold")
@@ -344,23 +344,23 @@ describe("orientation frame", () => {
       channel: "bluebubbles",
       messages: [
         { role: "assistant", content: "1. Keep minimax\n2. Switch to codex" },
-        { role: "user", content: "next piece of jewelry on my wishlist: small size" },
-        { role: "user", content: "https://izakov.diamonds/collections/chai\n[link preview attached]" },
-        { role: "user", content: "^from rach :) have a good spot to note this?" },
+        { role: "user", content: "one for the reading list: the paperback" },
+        { role: "user", content: "https://books.example.test/paper-lanterns\n[link preview attached]" },
+        { role: "user", content: "^from a friend :) where should this go?" },
       ],
     })
 
     expect(frame.currentUserSpeech).toEqual([
-      "next piece of jewelry on my wishlist: small size",
-      "https://izakov.diamonds/collections/chai\n[link preview attached]",
-      "^from rach :) have a good spot to note this?",
+      "one for the reading list: the paperback",
+      "https://books.example.test/paper-lanterns\n[link preview attached]",
+      "^from a friend :) where should this go?",
     ])
     expect(frame.priorAssistantReferents).toHaveLength(2)
   })
 
   it("takes what they replied to from the newest message, not an earlier unanswered one", () => {
     const earlier: any = { role: "user", content: "the second one" }
-    stampReplyingToText(earlier, "1. Zurich\n2. Basel", "agent")
+    stampReplyingToText(earlier, "1. Norwick\n2. Elmford", "agent")
     const frame = buildOrientationFrame({
       channel: "bluebubbles",
       messages: [{ role: "assistant", content: "1. Keep minimax\n2. Switch to codex" }, earlier, { role: "user", content: "also, lunch?" }],
@@ -621,24 +621,23 @@ describe("orientation frame", () => {
     expect(rendered).toContain("2. Real substrate")
   })
 
-  // ── Regression: 2026-07-27 send block ───────────────────────────────────
-  // Verbatim from the incident frame (channel mcp, 195 words, 0 referents, no
-  // structured output). The only correction match was "actually", in "unless you
-  // actually saw evidence" — inside the very instruction that authorised the send.
-  // It armed correction_hold and blocked send_message five times with nothing to
-  // disambiguate, so the remedy the block named could not be performed.
-  const julyIncidentSpeech = [
-    "That's genuinely useful — and it changes the picture: the 5 hotel confirmations predate the outage, so you have what you need to answer Ari's actual question. Do that now, please.",
+  // ── Regression: a long instruction blocked its own send ─────────────────
+  // 185 words, 0 referents, no structured output. The only correction match is
+  // "actually", in "unless you actually read it", inside the very instruction that
+  // authorises the send. It must not arm correction_hold: there is nothing to
+  // disambiguate, so the remedy the block names could not be performed.
+  const longInstruction = [
+    "Thanks, that list is a good start. The four rental quotes were all saved before the site went down, so you can answer Sam's question from what you have. Please do that now.",
     "",
-    'Ari asked on 2026-07-21: "sanity checking that all hotels i booked for my upcoming travel have ac - can you confirm?" Open each of the confirmations you just listed (Ruby Mimi Zurich, Hotel Marthof Basel, LUGANODANTE Lugano, La Villa Mombaruzzo, The Grafton Hotel Dublin) and check specifically for air conditioning — the amenities lines, room description, or any AC/climate/aircon mention. Where the confirmation doesn\'t say, check your notes/facts, and if it\'s still unknown say "unknown" rather than guessing. Do NOT claim a hotel has AC unless you actually saw evidence.',
+    'Sam asked on Monday: "do all the cabins we shortlisted allow dogs?" Open each saved quote (Pine Cabin in Elmford, Heron Lodge in Norwick, Lakeside Barn in Lakeside, Mill Cottage in Southgate) and look for the pet policy: the house rules, the fees, or any line about animals. If a quote is silent, look in your notes, and if you still cannot tell, write "unknown" instead of guessing. Do NOT say a cabin allows dogs unless you actually read it.',
     "",
-    "Then send Ari ONE clean iMessage (owner@example.test) with a short per-hotel rundown — hotel: yes / no / unknown, one line each, plus a one-line note on how you'd confirm the unknowns (e.g. checking the hotel site or emailing them). Keep it text-length and warm. Your iMessage sending is fixed and working, so it should go through. Send it once and confirm delivery — do not retry on error, just report back what happened.",
+    "Then send Sam one short message (sam@example.test) with a line per cabin that says yes, no or unknown, and one last line on how you would settle the unknowns, such as calling the owner. Keep it friendly and brief enough to read on a phone. Sending works again, so it should go through. Send it once and tell me whether it arrived. If it fails, do not try again; report what happened.",
   ].join("\n")
 
   it("does not hold a long standalone instruction that merely contains a correction word", () => {
     const frame = buildOrientationFrame({
       channel: "mcp",
-      messages: [{ role: "user", content: julyIncidentSpeech }],
+      messages: [{ role: "user", content: longInstruction }],
     })
 
     expect(frame.signals).toContain("correction_marker")
@@ -648,17 +647,17 @@ describe("orientation frame", () => {
   it("still holds a long correction when a structured output is the thing to disambiguate", () => {
     const frame = buildOrientationFrame({
       channel: "mcp",
-      messages: [{ role: "user", content: julyIncidentSpeech }],
+      messages: [{ role: "user", content: longInstruction }],
       structuredOutputs: [
         {
           schemaVersion: 1,
-          id: "structured-evt-hotels-1",
+          id: "structured-evt-cabins-1",
           kind: "ordered_list",
-          sourceEventId: "evt-hotels",
-          recordedAt: "2026-07-27T07:24:51.000Z",
+          sourceEventId: "evt-cabins",
+          recordedAt: "2026-03-04T10:00:00.000Z",
           items: [
-            { label: "1", text: "Ruby Mimi Zurich" },
-            { label: "2", text: "Hotel Marthof Basel" },
+            { label: "1", text: "Heron Lodge, Norwick" },
+            { label: "2", text: "Pine Cabin, Elmford" },
           ],
         },
       ],
@@ -672,7 +671,7 @@ describe("orientation frame", () => {
     const frame = buildOrientationFrame({
       channel: "cli",
       messages: [
-        { role: "assistant", content: "1. Zurich leg\n2. Basel leg" },
+        { role: "assistant", content: "1. Norwick leg\n2. Elmford leg" },
         {
           role: "user",
           content: "no, that is the wrong leg — I meant the other one, please redo the itinerary and resend it to the group once you are done",
@@ -768,7 +767,7 @@ describe("orientation frame", () => {
       channel: "bluebubbles",
       speechKind: "reaction",
       messages: [
-        { role: "assistant", content: "1. Zurich\n2. Basel" },
+        { role: "assistant", content: "1. Norwick\n2. Elmford" },
         { role: "user", content: 'loved your message: "actually that was the wrong one, hang on"' },
       ],
       structuredOutputs: [
@@ -777,10 +776,10 @@ describe("orientation frame", () => {
           id: "structured-evt-reaction-1",
           kind: "ordered_list",
           sourceEventId: "evt-reaction",
-          recordedAt: "2026-07-27T07:53:25.000Z",
+          recordedAt: "2026-03-04T10:30:00.000Z",
           items: [
-            { label: "1", text: "Zurich" },
-            { label: "2", text: "Basel" },
+            { label: "1", text: "Norwick" },
+            { label: "2", text: "Elmford" },
           ],
         },
       ],

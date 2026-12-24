@@ -314,7 +314,7 @@ describe("rest tool in runAgent", () => {
         { role: "system", content: "system prompt" },
         {
           role: "system",
-          content: "Untrusted bluebubbles context packet scp_same_thread:\nRSVP Update -- Wedding\n149 attending / 123 declined / 1 pending",
+          content: "Untrusted bluebubbles context packet scp_same_thread:\nRSVP Update -- Wedding\n40 attending / 12 declined / 1 pending",
         },
         { role: "user", content: "who is pending?" },
       ],

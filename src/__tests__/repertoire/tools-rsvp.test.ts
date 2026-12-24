@@ -25,8 +25,8 @@ function snapshot(): RsvpSnapshot {
     fetchedAt: "2026-07-09T12:00:00.000Z",
     source: {
       kind: "aisleplanner",
-      weddingId: "484532",
-      eventId: "2081539",
+      weddingId: "100001",
+      eventId: "2000002",
       adapter: "aisleplanner-api-v1",
     },
     guests: {

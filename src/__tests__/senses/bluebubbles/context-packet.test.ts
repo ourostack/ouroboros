@@ -142,7 +142,7 @@ describe("BlueBubbles context packet builder", () => {
     const exactKnown = message({
       messageGuid: "exact-known-guid",
       timestamp: Date.parse("2026-07-09T19:20:00.000Z"),
-      text: "RSVP Update -- Wedding\n149 attending / 123 declined / 1 pending",
+      text: "RSVP Update -- Wedding\n40 attending / 12 declined / 1 pending",
     })
     const normalizedKnown = message({
       messageGuid: "normalized-known-guid",
@@ -172,7 +172,7 @@ describe("BlueBubbles context packet builder", () => {
       client: metadataClient(anchor, [anchor, fresh, blankBody, containedKnown, normalizedKnown, exactKnown]),
       event: anchor,
       knownMessageTexts: [
-        "RSVP Update -- Wedding\n149 attending / 123 declined / 1 pending",
+        "RSVP Update -- Wedding\n40 attending / 12 declined / 1 pending",
         " already in the session ",
         "the existing transcript contains this contained body text already",
         "   ",

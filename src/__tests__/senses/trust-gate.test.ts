@@ -461,10 +461,10 @@ describe("trust gate", () => {
       const friendId = "friend-auto-group-1"
       const friend = makeFriend({
         id: friendId,
-        name: "Consciousness TBD",
+        name: "Book club",
         trustLevel: "stranger",
         notes: {
-          name: { value: "Consciousness TBD", savedAt: "2026-03-14T23:12:21.302Z" },
+          name: { value: "Book club", savedAt: "2026-03-14T23:12:21.302Z" },
           autoCreatedGroup: { value: "true", savedAt: "2026-03-14T23:12:21.302Z" },
         },
       })
@@ -487,7 +487,7 @@ describe("trust gate", () => {
       expect(noticeFiles).toHaveLength(1)
       const notice = JSON.parse(fs.readFileSync(path.join(innerPendingDir, noticeFiles[0]!), "utf-8"))
       expect(notice.from).toBe("instinct")
-      expect(notice.content).toContain("Consciousness TBD")
+      expect(notice.content).toContain("Book club")
       expect(notice.content).toContain("group:any;+;abc123")
       expect(notice.content).toContain(friendId)
       // Acknowledgment state was persisted to prevent re-surfacing
@@ -500,7 +500,7 @@ describe("trust gate", () => {
       const friendId = "friend-auto-group-2"
       const friend = makeFriend({
         id: friendId,
-        name: "Consciousness TBD",
+        name: "Book club",
         trustLevel: "stranger",
         notes: { autoCreatedGroup: { value: "true", savedAt: "2026-03-14T23:12:21.302Z" } },
       })

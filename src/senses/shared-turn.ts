@@ -170,6 +170,8 @@ export function extractOutwardSenseDeliveryText(messages: ChatCompletionMessageP
     : assistantContentText(assistant.content)
 }
 
+export interface TurnFollowUps { waiting(): boolean; take(): Array<{ text: string }> }
+
 export interface RunSenseTurnOptions {
   /** Agent name (bundle name). */
   agentName: string
@@ -228,6 +230,8 @@ export interface RunSenseTurnOptions {
   runtimeMcpServers?: RuntimeMcpServers
   /** Hard turn-local tool exclusion for observe-only frontend passes. */
   disableTools?: boolean
+  /** Messages the person sent while this turn runs. Each is read before the turn's next step or tool call. */
+  followUps?: TurnFollowUps
   /** Ephemeral frontend pass that may not read or write normal session history. */
   disablePersistence?: boolean
   /** Test seam for the same production whole-turn lease wrapper. */
@@ -802,6 +806,7 @@ async function runSenseTurnExclusive(options: RunSenseTurnOptions, owner: McpOwn
       ...(options.disableTools ? { tools: [], hardDisableTools: true } : {}),
       ...(options.approvalCoordinatorFactory && !options.disablePersistence ? { approvalCoordinator: options.approvalCoordinatorFactory({ sessionPath: sessPath, baseSessionRevision }) } : {}),
       ...(options.latencyMode === "live" ? { skipKeptNotes: true } : {}),
+      ...(options.followUps ? { isFollowUpWaiting: options.followUps.waiting, drainSteeringFollowUps: options.followUps.take } : {}),
       ...(options.orientationFrame ? { orientationFrame: options.orientationFrame } : {}),
       ...(options.isReactionSignal ? { isReactionSignal: true } : {}),
       toolContext: {

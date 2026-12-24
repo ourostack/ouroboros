@@ -21,13 +21,13 @@ import type { BlueBubblesNormalizedMessage } from "../../senses/bluebubbles/mode
 const CHAT_GUID = "iMessage;-;alex@synthetic.test"
 const CHAT_IDENTIFIER = "alex@synthetic.test"
 const REQUEST_AT = Date.parse("2026-08-12T18:05:00.000Z")
-const REQUEST_TEXT = "hey slugger wedding has happened, we can end this report :) thanks my dude"
+const REQUEST_TEXT = "hey slugger the garden party is over, you can stop this report now. thanks!"
 const RSVP_TEXT = [
   "RSVP Update — Alex & Sam",
   "No changes since last check.",
-  "147 attending / 126 declined / 0 pending",
+  "41 attending / 12 declined / 0 pending",
 ].join("\n")
-const GROUNDED_REPLY = "got it — wedding happened, ending the daily RSVP report. congrats to you both 💜"
+const GROUNDED_REPLY = "got it — the garden party is over, so i am ending the daily RSVP report. hope it was lovely"
 
 function message(input: {
   guid: string
