@@ -153,11 +153,15 @@ struct Plane {
 impl Plane {
     fn read(found: &Value) -> Option<Self> {
         let plane = &found["ac"][0];
-        let height = &plane["alt_baro"];
+        let ground = plane["alt_baro"] == "ground";
+        let knots = plane["gs"].as_f64();
+        // A parked jet was heard "in the air" at 0 knots (Oakland, 2026-12-24); airliners fly at
+        // over 100.
+        let flying = plane["alt_baro"].is_number() && knots.is_some_and(|knots| knots > 80.0);
         Some(Self {
             at: (plane["lat"].as_f64()?, plane["lon"].as_f64()?),
-            on_ground: (!height.is_null()).then(|| height == "ground"),
-            parked: height == "ground" && plane["gs"].as_f64().is_some_and(|knots| knots < 1.0),
+            on_ground: (ground || flying).then_some(ground),
+            parked: ground && knots.is_some_and(|knots| knots < 1.0),
             callsign: plane["flight"].as_str().unwrap_or_default().trim().into(),
         })
     }
@@ -1303,6 +1307,7 @@ mod tests {
                 let mut plane = if now < at("15:00") { tampa } else { seattle };
                 let flying = now >= at(up) && now < at(down);
                 plane["alt_baro"] = if flying { json!(900) } else { json!("ground") };
+                plane["gs"] = json!(if flying { 140.0 } else { 9.0 });
                 plane["flight"] = json!(format!("{callsign} "));
                 return (200, json!({"ac": [plane]}));
             }
@@ -1395,7 +1400,7 @@ mod tests {
         let f = Flight::read(&flight("scheduled", "12:00", "18:00"), DATE);
         let w = World::new(at("11:55"), |_, _| (404, json!({})));
         let mut look = |height: Value| {
-            let ac = json!({"lat": TAMPA.0, "lon": TAMPA.1, "alt_baro": height, "flight": "ZZZ12"});
+            let ac = json!({"lat": TAMPA.0, "lon": TAMPA.1, "alt_baro": height, "gs": 140.0, "flight": "ZZZ12"});
             let plane = Plane::read(&json!({"ac": [ac]})).unwrap();
             plane_news(&mut told, &f, &plane, &w.src, at("11:55"))
         };
@@ -1410,7 +1415,7 @@ mod tests {
         };
         (told.up, told.left) = (None, false);
         told.on_ground = Some(("reg/N00ZZ".into(), at("11:55")));
-        let ac = json!({"lat": TAMPA.0, "lon": TAMPA.1, "alt_baro": 700, "flight": "ZZZ12"});
+        let ac = json!({"lat": TAMPA.0, "lon": TAMPA.1, "alt_baro": 700, "gs": 140.0, "flight": "ZZZ12"});
         let coming_in = Plane::read(&json!({"ac": [ac]})).unwrap();
         assert_eq!(
             plane_news(&mut told, &f, &coming_in, &w.src, at("11:56")),
@@ -1424,7 +1429,7 @@ mod tests {
         f.callsign = ("ZZZ".into(), "12".into());
         let w = World::new(at("12:00"), |_, _| (404, json!({})));
         let see = |told: &mut Told, f: &Flight, flight: &str, height: Value, lat: f64, now| {
-            let ac = json!({"lat": lat, "lon": TAMPA.1, "alt_baro": height, "flight": flight});
+            let ac = json!({"lat": lat, "lon": TAMPA.1, "alt_baro": height, "gs": 140.0, "flight": flight});
             let plane = Plane::read(&json!({"ac": [ac]})).unwrap();
             plane_news(told, f, &plane, &w.src, at(now))
         };
@@ -1434,6 +1439,8 @@ mod tests {
             on_ground: Some(("reg/N00ZZ".into(), at("12:00"))),
             ..Told::default()
         };
+        let blip = json!({"ac": [{"lat": TAMPA.0, "lon": TAMPA.1, "alt_baro": -325, "gs": 0.0}]});
+        assert_eq!(Plane::read(&blip).unwrap().on_ground, None);
         // (callsign, latitude, when): said nothing, back from another trip, or far off already.
         let mut told = parked();
         assert_eq!(
@@ -1509,7 +1516,7 @@ mod tests {
         for height in [json!("ground"), json!(30_000)] {
             let w = World::new(at("11:00"), move |url, now| {
                 if url.starts_with("/v2/") {
-                    let ac = json!({"lat": TAMPA.0, "lon": TAMPA.1, "alt_baro": height, "gs": 0.0, "flight": "ZZZ12"});
+                    let ac = json!({"lat": TAMPA.0, "lon": TAMPA.1, "alt_baro": height, "gs": if height == "ground" { 0.0 } else { 450.0 }, "flight": "ZZZ12"});
                     return (200, json!({"ac": [ac]}));
                 }
                 if url.starts_with("/api/data/airport") {
@@ -1542,7 +1549,7 @@ mod tests {
             ..Told::default()
         };
         let mut look = |height: Value| {
-            let ac = json!({"lat": TAMPA.0, "lon": TAMPA.1, "alt_baro": height, "flight": "ZZZ12"});
+            let ac = json!({"lat": TAMPA.0, "lon": TAMPA.1, "alt_baro": height, "gs": 140.0, "flight": "ZZZ12"});
             let plane = Plane::read(&json!({"ac": [ac]})).unwrap();
             plane_news(&mut told, &f, &plane, &w.src, at("17:30"))
         };
