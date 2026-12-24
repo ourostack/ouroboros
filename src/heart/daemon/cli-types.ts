@@ -90,7 +90,7 @@ export type OuroCliCommand =
   | { kind: "voice.join"; request: LocalAudioJoinRequest }
   | { kind: "voice.leave"; agent: string }
   | { kind: "voice.status"; agent: string }
-  | { kind: "session.list"; agent?: string }
+  | { kind: "session.list"; agent?: string; json?: boolean }
   | { kind: "v2.run"; name: string; args: string[]; agent?: string }
   | { kind: "v2.read"; name: string; args: string[]; agent?: string }
   | { kind: "mailbox.action"; action: import("../letters/doors").MailboxActionId; input: Record<string, unknown>; agent?: string; json?: true; dryRun?: true }

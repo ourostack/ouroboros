@@ -9,12 +9,12 @@
 //!   a plaintext key file only by explicit choice on a machine with no keychain, flagged
 //!   wherever its custody is reported. Old key files are moved in once.
 //! - Hardened HTTP-edge A2A server (128 KiB cap, per-IP rate limit, unsigned messages rejected
-//!   at edge) + offline `friends-relay` client.
+//!   at edge), and a relay for peers it has no direct route to ([`relay`]).
 //! - A loopback-only `GET /health` ([`health`]): the link to the daemon, peers it can reply to,
 //!   sends failing in a row, the last message in, and refused requests with secrets scrubbed.
 //! - A peer directory (`peers::load_peers_file`) naming who can be messaged and how, and
 //!   outbound delivery judged by the peer's own JSON-RPC answer: a refusal is an error, never
-//!   a receipt, and only an unreached peer falls back to its relay.
+//!   a receipt, and only an unreached peer's message goes to the relay.
 
 pub mod crypto;
 pub mod handoff;
@@ -39,9 +39,9 @@ pub use keystore::{
 };
 pub use peers::{
     board_file_in, board_for, bundle_of, bundle_state_dir, load_peers_file, peers_file_in,
-    publish_own_did, published_own_did, resolve_peers_file,
+    publish_own_did, published_own_did, relay_in, resolve_peers_file, set_relay,
 };
-pub use relay::{RelayClient, RelayConfig, RelayMessage};
+pub use relay::{RelayClient, RelayError};
 pub use seen::{FileSeenLedger, MemorySeenLedger, SEEN_RETENTION_MS, SeenLedger};
 pub use sense::{A2AConfig, A2AHandler, A2ASense, PeerEndpoint, ShutdownSignal, capabilities};
 pub use server::{A2AHttpServer, DirectSendOptions, send_direct};

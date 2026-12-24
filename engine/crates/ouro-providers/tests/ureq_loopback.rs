@@ -174,3 +174,31 @@ fn refused_connection_and_silent_server_are_transport_errors() {
     release_tx.send(()).unwrap();
     server.join().unwrap();
 }
+
+/// A reused connection had no read timeout, so on 2026-12-24 a provider could stay silent for
+/// 126 s, and one that never answered would have held its turn for good.
+#[test]
+fn a_silent_server_times_out_on_every_request_not_only_the_first() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/", listener.local_addr().unwrap());
+    let (release_tx, release_rx) = mpsc::channel::<()>();
+    let server = thread::spawn(move || {
+        let (mut first, _) = listener.accept().unwrap();
+        read_request(&mut first);
+        first
+            .write_all(b"HTTP/1.1 429 Too Many Requests\r\ncontent-length: 4\r\n\r\nbusy")
+            .unwrap();
+        // Silent from here on, whichever connection the next request comes on.
+        let _ = release_rx.recv_timeout(Duration::from_secs(2));
+    });
+    let t = UreqTransport::new(&TransportConfig {
+        read_timeout_ms: 150,
+        ..TransportConfig::default()
+    });
+    let send = || t.send(HttpRequest::get(&url, vec![]));
+    assert_eq!(send().unwrap().read_body_capped(64), "busy");
+    let err = send().err();
+    assert!(matches!(err, Some(TransportError::Timeout(_))), "{err:?}");
+    release_tx.send(()).unwrap();
+    server.join().unwrap();
+}

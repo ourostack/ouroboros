@@ -165,7 +165,8 @@ fn a_failed_move_is_finished_by_the_next_message() {
     let carried = json!([KeyHandoff::sign(&old, &new, &at(0))]);
     let bundle = Bundle::new(&old.did, "friend");
     // A folder in the way of the record's temporary copy stops the second write.
-    let blocker = bundle.friend_file("peer").with_extension("json.tmp");
+    let tmp = format!("{}.tmp", std::process::id());
+    let blocker = bundle.friend_file("peer").with_extension(tmp);
     std::fs::create_dir(&blocker).unwrap();
     assert!(follow(&bundle.files, &new.did, &carried).is_err());
     assert!(bundle.holds(&old.did));
@@ -289,15 +290,13 @@ fn a_message_sent_after_a_key_change_brings_the_handoff() {
     let (their_host, theirs) = start(cfg, &them);
 
     let mut cfg = A2AConfig::new("me", "127.0.0.1:0", "http://127.0.0.1:1");
-    cfg.allow_loopback_http = true;
     cfg.own_handoffs = vec![KeyHandoff::sign(&old, &new, &at(0))];
     cfg.peers.insert(
         them.did.clone(),
         PeerEndpoint {
             peer_did: them.did.clone(),
             direct_url: Some(format!("http://{}/", theirs.local_addr().unwrap())),
-            relay_handle: None,
-            relay_send_credential: None,
+            name: None,
         },
     );
     let (_my_host, mine) = start(cfg, &new);

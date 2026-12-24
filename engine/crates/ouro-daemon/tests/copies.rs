@@ -29,7 +29,7 @@ use ouro_sense_sdk::{
 };
 use sense_a2a::crypto::{
     A2AIdentity, BindingOptions, FriendsKind, SealedEnvelope, message_envelope, message_id,
-    message_send_request, seal_envelope_as,
+    message_send_request, open_sealed_envelope, seal_envelope_as,
 };
 use sense_a2a::server::verify_and_build_inbound;
 use sense_a2a::{A2AConfig, A2ASense, MemorySeenLedger, PeerEndpoint, SeenLedger};
@@ -433,6 +433,11 @@ impl World {
         for _ in 0..ms.div_ceil(30 * SECOND) {
             self.pass(30 * SECOND, up);
             std::thread::sleep(Duration::from_millis(2_200));
+            // A daemon says at once what it began. Twice, so that each hears the other.
+            self.clock.advance(1);
+            for _ in 0..2 {
+                up.iter().for_each(|copy| copy.copies.beat());
+            }
         }
     }
 
@@ -464,7 +469,10 @@ impl World {
 impl Copy {
     fn asked(&self, what: &str) -> usize {
         let asked = self.model.asked.lock().unwrap();
-        asked.iter().filter(|a| a.contains(what)).count()
+        // A later prompt may quote the reply, which repeats the question.
+        let reply = format!("synthetic reply: {what}");
+        let asks = asked.iter().map(|a| a.replace(&reply, ""));
+        asks.filter(|a| a.contains(what)).count()
     }
 
     /// A reminder made on this copy.
@@ -1848,13 +1856,17 @@ struct Peer {
     took: Arc<Mutex<Vec<Reply>>>,
     /// Why it refused each answer it refused.
     refused: Arc<Mutex<Vec<String>>>,
+    /// All that each message sent to it says, decrypted.
+    opened: Arc<Mutex<Vec<Value>>>,
 }
 
 impl Peer {
     fn start(key: A2AIdentity, clock: Arc<ManualClock>, overlap: Arc<Overlap>) -> Self {
         let took: Arc<Mutex<Vec<Reply>>> = Arc::default();
         let refused: Arc<Mutex<Vec<String>>> = Arc::default();
+        let opened: Arc<Mutex<Vec<Value>>> = Arc::default();
         let (me, kept, turned) = (key.clone(), Arc::clone(&took), Arc::clone(&refused));
+        let read = Arc::clone(&opened);
         let seen = MemorySeenLedger::default();
         let server = serve(Arc::new(move |_: &str, _: &str, rpc: Value| {
             let id = rpc["id"].clone();
@@ -1863,6 +1875,9 @@ impl Peer {
                 let no = json!({"code": -32001, "message": "no sealed envelope"});
                 return json!({"jsonrpc": "2.0", "id": id, "error": no});
             };
+            if let Ok(open) = open_sealed_envelope(&sealed, &me) {
+                read.lock().unwrap().push(open.envelope);
+            }
             overlap.hold();
             let (now, opts) = (now_ms(), BindingOptions::default());
             match verify_and_build_inbound(&sealed, &me, &seen, &opts, now, "direct") {
@@ -1891,6 +1906,7 @@ impl Peer {
             server,
             took,
             refused,
+            opened,
         }
     }
 }
@@ -1941,11 +1957,11 @@ impl World {
             );
             let teams = self.connect(copy, sense_teams::capabilities(), Arc::new(adapter));
             let mut cfg = A2AConfig::new("twin", "127.0.0.1:0", ORIGIN);
+            cfg.board_file = Some(self.root(copy.machine).join("state/senses/a2a/board.json"));
             let contact = PeerEndpoint {
                 peer_did: peer.key.did.clone(),
                 direct_url: Some(peer.server.url.clone()),
-                relay_handle: None,
-                relay_send_credential: None,
+                name: None,
             };
             cfg.peers.insert(peer.key.did.clone(), contact);
             let (_, token) = ensure_sense_token(&self.root(copy.machine), "a2a").unwrap();
@@ -2041,9 +2057,17 @@ impl Reach {
 
     /// The peer's message `text`, sealed to the agent now as the peer's sense-a2a seals one.
     fn peer_message(&self, text: &str) -> SealedEnvelope {
+        self.peer_message_with(text, None)
+    }
+
+    /// [`Self::peer_message`], with the peer's `board`.
+    fn peer_message_with(&self, text: &str, board: Option<Value>) -> SealedEnvelope {
         let (peer, to) = (&self.peer.key, &self.agent);
         let id = message_id(&peer.did, &to.did, text, text);
-        let plain = message_envelope(&peer.did, text, now_ms());
+        let mut plain = message_envelope(&peer.did, text, now_ms());
+        if let Some(board) = board {
+            plain["board"] = board;
+        }
         let kind = FriendsKind::Message;
         seal_envelope_as(&plain, kind, peer, &to.did, &to.x25519_public, &id).unwrap()
     }
@@ -2085,6 +2109,121 @@ fn turn_for(copy: &Copy, id: &str) -> Option<String> {
         .into_iter()
         .map(|t| t.key)
         .find(|key| key.ends_with(id))
+}
+
+/// Said once for a kind of work, it holds for a card made later, and for a lesson or a limit about
+/// the same thing; the message itself always goes.
+#[test]
+fn what_an_agent_keeps_off_its_board_is_not_in_the_message_its_peer_opens() {
+    let w = World::new();
+    let a = w.start("mini");
+    let reach = w.reach(&[&a]);
+    let root = w.root("mini");
+    let write = |rel: &str, text: &str| {
+        let path = root.join(rel);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, text).unwrap();
+        // Touched now, by the copies' clock.
+        let file = std::fs::File::options().write(true).open(&path).unwrap();
+        file.set_modified(std::time::UNIX_EPOCH + Duration::from_millis(T0))
+            .unwrap();
+    };
+    let card = |id: &str, title: &str| {
+        let text = format!("---\ntitle: {title}\nstatus: processing\n---\n\nSoon.\n");
+        write(&format!("desk/{id}/task.md"), &text);
+    };
+    const PHONE: &str = "+15550100100";
+    let person = json!({"id": "pat", "name": "Pat", "kind": "human", "trustLevel": "family",
+        "externalIds": [{"provider": "imessage", "externalId": PHONE}]});
+    write("friends/pat.json", &person.to_string());
+    let peer = json!({"id": "biscuit", "name": "Biscuit", "kind": "agent", "trustLevel": "family",
+        "externalIds": [{"provider": "a2a", "externalId": reach.peer.key.did}]});
+    write("friends/biscuit.json", &peer.to_string());
+    let limit = |text: &str| {
+        json!({"id": text, "about": {"person": "pat"}, "saidBy": "pat", "kind": "limit",
+            "basis": "stated", "text": text})
+    };
+    let limits = json!([
+        limit("no calls about Blue Harbor"),
+        limit("no calls on Sundays")
+    ]);
+    write("friends/_impressions/pat.json", &limits.to_string());
+    let weather = "- Never sail before the crew has checked the weather twice.";
+    let deploys = "- At Blue-Harbor's office, ask before any deploy goes out.";
+    write("psyche/TACIT.md", &format!("{weather}\n{deploys}\n"));
+    card("home/boat", "Paint the boat");
+    card("home/desk", ">-\n  Take the desk back to Blue\n  Harbor");
+    card("job/review", "Write the review");
+
+    let serves = {
+        use sha2::Digest as _;
+        format!("{:x}", sha2::Sha256::digest(PHONE))
+    };
+    // What the peer reads in the answer to `text`.
+    let answer = |text: &str| {
+        let board = json!({"cards": [], "serves": [serves]});
+        reach.a2a_to(&a, &reach.peer_message_with(text, Some(board)));
+        assert!(a.host.wait_idle(Duration::from_secs(30)));
+        let opened = reach.peer.opened.lock().unwrap();
+        assert!(opened.last().unwrap().to_string().contains(text));
+        opened.last().unwrap().clone()
+    };
+    let ids = |message: &Value| {
+        let cards = message["board"]["cards"].as_array().unwrap().iter();
+        let mut ids: Vec<String> = cards.map(|c| c["id"].as_str().unwrap().into()).collect();
+        ids.sort();
+        ids
+    };
+    let all = answer("first");
+    assert_eq!(ids(&all), ["home/boat", "home/desk", "job/review"]);
+    assert_eq!(all["board"]["lessons"], json!([weather, deploys]));
+    assert_eq!(all["board"]["limits"].as_array().unwrap().len(), 2);
+
+    let keep_off = |what: Value| {
+        let agent = std::fs::read_to_string(root.join("agent.json")).unwrap();
+        let mut agent: Value = serde_json::from_str(&agent).unwrap();
+        agent["senses"]["a2a"]["keepOffBoard"] = what;
+        write("agent.json", &agent.to_string());
+    };
+    keep_off(json!(["Job/", "blue harbor"]));
+    card("job/offer", "Read the offer");
+    let some = answer("third");
+    assert_eq!(ids(&some), ["home/boat"]);
+    assert_eq!(some["board"]["cards"][0], {
+        let cards = all["board"]["cards"].as_array().unwrap();
+        cards
+            .iter()
+            .find(|c| c["id"] == "home/boat")
+            .unwrap()
+            .clone()
+    });
+    assert_eq!(some["board"]["lessons"], json!([weather]));
+    let sundays = json!([{"about": "Pat", "text": "no calls on Sundays"}]);
+    assert_eq!(some["board"]["limits"], sundays);
+    assert_eq!(some["board"]["serves"], all["board"]["serves"]);
+    let whole = some.to_string().to_lowercase();
+    for kept in ["job/", "blue", "harbor", "kept_off", "offer", "review"] {
+        assert!(!whole.contains(kept), "{kept} in {whole}");
+    }
+    let off = a.daemon.peer_board()["kept_off"].clone();
+    assert_eq!(off["cards"].as_array().unwrap().len(), 3);
+    assert_eq!((&off["lessons"], &off["limits"]), (&json!(1), &json!(1)));
+
+    // An edit and a send with nothing between them: no turn has run since.
+    keep_off(json!(["home/", "job/", "Blue Harbor"]));
+    let host = a.daemon.sense_host().unwrap();
+    host.send_proactive_with_attachments("a2a", &reach.peer.key.did, None, "by hand", &[], "k-1")
+        .unwrap();
+    let sent = reach.peer.opened.lock().unwrap().last().unwrap().clone();
+    assert!(sent.to_string().contains("by hand"));
+    assert_eq!(sent["board"]["cards"], json!([]));
+
+    // A list that can't be read may name anything, so nothing goes but the message.
+    keep_off(json!("job/"));
+    let none = answer("fourth");
+    for part in ["cards", "lessons", "limits"] {
+        assert_eq!(none["board"][part], json!([]));
+    }
 }
 
 #[test]

@@ -116,6 +116,7 @@ pub use mcp_bridge::{
 #[cfg(windows)]
 pub use ouro_sandbox::observe_foreground_exit;
 pub use ouro_sandbox::{booted_at, holds_lock, stop_foreground, stop_if_told, watch_for_stop};
+pub use proprioception::now_board::{SessionWith, who_sessions_are_with};
 pub use providers::{
     DeferredLaneExecutor, LaneExecutorRegistry, build_lane_executor, lanes_share_executor,
     model_offer_diagnostics, parse_lane_fallbacks, provider_settings,
@@ -674,8 +675,6 @@ pub struct Daemon {
     instructions: Arc<str>,
     clock: Arc<dyn Clock>,
     redactor: Arc<SecretRedactor>,
-    /// The board last left for this agent's Family peers.
-    board_left: Mutex<peer_board::Left>,
     sink: Arc<surface_usage::LedgerSink>,
     /// Probed lazily on first tool/doctor use so cold daemon boot stays fast.
     sandbox: OnceLock<Arc<Sandbox>>,
@@ -1869,7 +1868,6 @@ impl Daemon {
             instructions: STATIC_INSTRUCTIONS.into(),
             clock,
             redactor,
-            board_left: Mutex::default(),
             sink: Arc::clone(&sink),
             sandbox: OnceLock::new(),
             credentials,
@@ -1972,6 +1970,16 @@ impl Daemon {
             .sense_host
             .lock()
             .unwrap_or_else(PoisonError::into_inner) = Some(host);
+    }
+
+    /// What a message sent now carries to each Family agent beside its words, under `boards` by
+    /// DID, with the agents' `names` and what `senses.a2a.keepOffBoard` keeps off (`kept_off`).
+    pub fn peer_board(&self) -> Value {
+        let bundle = self.bundle();
+        let hours = bundle.agent.context.now_board_hours;
+        let arc = self.arc_store().ok();
+        let now = self.clock.now_ms();
+        peer_board::made(bundle.root(), arc.as_ref(), hours, now, &self.redactor)
     }
 
     pub fn detach_sense_host(&self) {
@@ -3300,10 +3308,10 @@ impl Daemon {
         Ok(turns)
     }
 
-    /// Settles a turn gone on with after a restart that then failed. Nobody waits for its reply any
-    /// more, so the agent is told, unless someone stopped the turn. One that failed before it
-    /// started is left for the next start.
-    pub(crate) fn resumed_turn_failed(&self, req: &TurnRequest, error: &DaemonError) -> Result<()> {
+    /// Settles a failed turn that nobody waits for any more: its client has gone, or it went on
+    /// after a restart. The agent is told, unless someone stopped the turn. One that failed before
+    /// it started is left for the next start.
+    pub(crate) fn unheard_turn_failed(&self, req: &TurnRequest, error: &DaemonError) -> Result<()> {
         let Some(key) = &req.inbound_key else {
             return Ok(());
         };
@@ -5425,16 +5433,15 @@ impl Daemon {
         let req = self.canonical_request(req);
         let key = req.inbound_key.as_deref().unwrap_or_default();
         let arc = self.arc_store()?;
-        let Some(turn) = arc.turn_attempt(key)? else {
+        let Some(turn) = arc.poll_turn_attempt(key)? else {
             return Ok(Some(report(key, "not_recorded", "")));
         };
-        match (turn.status, turn.last_error) {
-            (ouro_arc::TurnStatus::Running, _) | (ouro_arc::TurnStatus::Pending, None) => {
-                return Ok(None);
-            }
-            // One that was stopped is completed, with why.
-            (_, Some(why)) => return Ok(Some(report(key, "abandoned", &why))),
-            _ => {}
+        if turn.is_in_progress() {
+            return Ok(None);
+        }
+        // One that was stopped is completed, with why.
+        if let Some(why) = turn.last_error {
+            return Ok(Some(report(key, "abandoned", &why)));
         }
         let mut history = self.load_history(&req.session)?;
         let mut ended = match resume::find(&arc, &req, key, &mut history)? {
@@ -5760,16 +5767,8 @@ impl Daemon {
         let mut checkpoint = |history: &[Message]| {
             note_ran(history);
             if self.checkpoint_history(&req.session, &stored(looped.saved(history)), &history_gen) {
-                let view = self.view(req, &shared.arc, &req.session);
-                view.saved(self.clock.now_ms());
-                let serves = desk.as_ref().map(|desk| &desk.serves);
-                peer_board::publish(
-                    &view,
-                    self.clock.now_ms(),
-                    &self.redactor,
-                    serves,
-                    &self.board_left,
-                );
+                self.view(req, &shared.arc, &req.session)
+                    .saved(self.clock.now_ms());
             }
         };
         let own_jobs = OwnJobs::of_turn(

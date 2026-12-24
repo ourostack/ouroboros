@@ -1,16 +1,16 @@
 //! `A2ASense` and `A2AHandler`: wires Sense Protocol v1, sealed direct-first outbound delivery
-//! with optional `friends-relay` fallback, and clean shutdown.
+//! with a relay for the peers it can't reach that way ([`crate::relay`]), and clean shutdown.
 //!
 //! A direct send is judged by the peer's JSON-RPC answer, on any HTTP status. A `result` means
 //! the peer took the message (unless its task was rejected, failed or canceled); an `error`
 //! means it refused, and a refusal is never relayed. Anything else (no connection, a timeout,
-//! a tunnel or proxy page) means the peer was not reached, and the same sealed bytes go to its
-//! relay inbox when it has one, so a copy that did arrive is dropped by the peer's seen ledger.
+//! a tunnel or proxy page) means the peer was not reached, and the same sealed bytes go to the
+//! relay when this sense uses one, so a copy that did arrive is dropped by the peer's seen ledger.
 //! A message's id is built from its idempotency key and its text, so the same holds for a later
 //! retry. A peer that answers `replayed_envelope` took the message before.
 //!
 //! Every message the sense tries to deliver is counted for `GET /health` ([`crate::health`]):
-//! one its peer or the peer's relay inbox took clears the run of failures, and one neither
+//! one its peer or the relay took clears the run of failures, and one neither
 //! took (a refusal, no answer and no relay) extends it. An answer to a sender with no way back
 //! is not tried, so it counts as neither.
 
@@ -21,10 +21,10 @@ use crate::crypto::{
 };
 use crate::handoff::{self, KEY_HANDOFFS_FIELD, KeyHandoff, PeerFiles};
 use crate::health::{A2AHealth, A2AHealthReport};
-use crate::relay::RelayClient;
+use crate::relay::{self, RelayClient};
 use crate::seen::SeenLedger;
 use crate::server::{
-    A2AHttpServer, REPLAYED, RateLimitConfig, ServerStartParams, valid_conversation_id,
+    A2AHttpServer, Intake, REPLAYED, RateLimitConfig, ServerStartParams, valid_conversation_id,
 };
 use ouro_sense_sdk::telemetry::{Level, TelemetryEvent, TelemetrySink};
 use ouro_sense_sdk::transport::Connector;
@@ -33,10 +33,11 @@ use ouro_sense_sdk::{
     SenseClient, SenseHandler, code, now_ms,
 };
 use serde_json::{Value, json};
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
+use std::thread::JoinHandle;
 use std::time::Duration;
 
 /// Gateway answers that can come after the request reached the peer: a bad gateway after the
@@ -162,19 +163,25 @@ impl ShutdownSignal {
     }
 }
 
+/// How long a direct try may take when there is a relay to turn to. The daemon waits 15 s for a
+/// send, so a peer that hangs has to leave the relay its share. Lane
+/// messages-without-a-direct-route chose 8 s on 2026-12-24 for that sum; it is not measured.
+pub(crate) const DIRECT_BEFORE_RELAY: Duration = Duration::from_secs(8);
+
 #[derive(Debug, Clone)]
 pub struct PeerEndpoint {
     pub peer_did: String,
+    /// What people call it.
+    pub name: Option<String>,
     pub direct_url: Option<String>,
-    pub relay_handle: Option<String>,
-    pub relay_send_credential: Option<String>,
 }
 
 #[derive(Debug, Clone)]
 pub struct A2AConfig {
     pub agent_name: String,
     pub listen: String,
-    pub public_url: String,
+    /// The address peers reach this sense at; `None` when they reach it only through a relay.
+    pub public_url: Option<String>,
     pub rate_limit: RateLimitConfig,
     pub peers: HashMap<String, PeerEndpoint>,
     /// The daemon's board file (see [`crate::peers::board_for`]).
@@ -183,7 +190,8 @@ pub struct A2AConfig {
     pub peer_files: Option<PeerFiles>,
     /// The handoffs between this agent's own keys, sent with every message so peers follow.
     pub own_handoffs: Vec<KeyHandoff>,
-    pub allow_loopback_http: bool,
+    /// How often the relay is read.
+    pub collect_every: Duration,
 }
 
 impl A2AConfig {
@@ -191,13 +199,13 @@ impl A2AConfig {
         Self {
             agent_name: agent_name.into(),
             listen: listen.into(),
-            public_url: public_url.into(),
+            public_url: Some(public_url.into()),
             rate_limit: RateLimitConfig::default(),
             peers: HashMap::new(),
             board_file: None,
             peer_files: None,
             own_handoffs: Vec::new(),
-            allow_loopback_http: false,
+            collect_every: relay::COLLECT_EVERY,
         }
     }
 }
@@ -227,17 +235,18 @@ impl A2AHandler {
         shutdown: Arc<ShutdownSignal>,
         telemetry: Arc<dyn TelemetrySink>,
     ) -> Self {
+        let within = match relay {
+            Some(_) => DIRECT_BEFORE_RELAY,
+            None => Duration::from_secs(15),
+        };
         let agent = ureq::AgentBuilder::new()
-            .timeout_connect(Duration::from_secs(10))
-            .timeout_read(Duration::from_secs(15))
-            .timeout(Duration::from_secs(15))
+            .timeout_connect(within.min(Duration::from_secs(10)))
+            .timeout_read(within)
+            .timeout(within)
             .redirects(0)
             .build();
         let health = Arc::new(A2AHealth::new());
         health.set_registered_peers(peers.len());
-        for peer in peers.values() {
-            register_credential(&health, peer);
-        }
         Self {
             identity,
             peers: Mutex::new(peers),
@@ -303,7 +312,6 @@ impl A2AHandler {
     }
 
     pub fn register_peer(&self, peer: PeerEndpoint) {
-        register_credential(&self.health, &peer);
         let mut peers = lock(&self.peers);
         peers.insert(peer.peer_did.clone(), peer);
         self.health.set_registered_peers(peers.len());
@@ -312,6 +320,23 @@ impl A2AHandler {
     /// Whether `did` is in the peers file.
     pub fn knows(&self, did: &str) -> bool {
         lock(&self.peers).contains_key(did)
+    }
+
+    /// Who the relay should take messages from: the peers, by the digests of their credentials.
+    pub(crate) fn relay_senders(&self, relay: &RelayClient) -> BTreeSet<String> {
+        relay.sender_digests(lock(&self.peers).keys())
+    }
+
+    /// `did`'s name in the peers file, or its DID.
+    fn name_of(&self, did: &str) -> String {
+        let named = lock(&self.peers).get(did).and_then(|p| p.name.clone());
+        named.unwrap_or_else(|| did.to_owned())
+    }
+
+    /// A message from `did` reached the daemon by `route`.
+    pub(crate) fn record_inbound(&self, did: &str, route: &'static str) {
+        self.health
+            .record_inbound(now_ms(), &self.name_of(did), route);
     }
 
     /// The counters `GET /health` reports: this handler's sends and peer count.
@@ -378,19 +403,30 @@ impl A2AHandler {
     }
 }
 
-/// A peer's relay send credential is a secret: a refused request's path never repeats it.
-fn register_credential(health: &A2AHealth, peer: &PeerEndpoint) {
-    if let Some(credential) = &peer.relay_send_credential {
-        health.register_secret(credential);
-    }
-}
-
 impl SenseHandler for A2AHandler {
     /// Fetches this sense's own agent card from its public address, the way a peer does, and
-    /// checks it names this sense's `did`.
+    /// checks it names this sense's `did`. Without a working address, checks the relay instead.
     fn probe(&self) -> Result<String, RpcError> {
+        let by_relay = |no_address: String| {
+            let relay = self.relay.as_ref()?;
+            Some(match relay.waiting() {
+                Ok(_) => Ok(format!(
+                    "{no_address}, so peers' messages come through the relay at {}, which answers",
+                    relay.url()
+                )),
+                Err(e) => Err(RpcError::new(
+                    code::RETRYABLE,
+                    format!(
+                        "{no_address}, and the relay at {} doesn't work: {}",
+                        relay.url(),
+                        e.why
+                    ),
+                )),
+            })
+        };
         let Some(public) = self.public_url.get() else {
-            return Err(RpcError::new(code::UNSUPPORTED, "not serving yet"));
+            return by_relay("this sense has no address of its own".into())
+                .unwrap_or_else(|| Err(RpcError::new(code::UNSUPPORTED, "not serving yet")));
         };
         let url = url::Url::parse(public).map_err(|e| {
             RpcError::new(code::TERMINAL, format!("bad public URL `{public}`: {e}"))
@@ -404,12 +440,14 @@ impl SenseHandler for A2AHandler {
                 "peers' view unchecked: this machine can't resolve {host}, so it can't fetch its own card the way a peer does"
             ));
         }
-        let (did, _) = crate::server::discover_peer_card(&self.agent, &url).map_err(|e| {
-            RpcError::new(
-                code::RETRYABLE,
-                format!("peers can't reach this sense: {e}"),
-            )
-        })?;
+        let did = match crate::server::discover_peer_card(&self.agent, &url) {
+            Ok((did, _)) => did,
+            Err(e) => {
+                let why = format!("peers can't reach this sense: {e}");
+                return by_relay(format!("peers can't reach {public} ({e})"))
+                    .unwrap_or_else(|| Err(RpcError::new(code::RETRYABLE, why)));
+            }
+        };
         if did == self.identity.did {
             Ok(format!(
                 "peers reach this sense: its agent card at {public} answers"
@@ -465,7 +503,7 @@ impl SenseHandler for A2AHandler {
 }
 
 impl A2AHandler {
-    /// Seals a message for its peer and delivers it directly, else through the peer's relay.
+    /// Seals a message for its peer and delivers it directly, else through the relay.
     fn deliver(&self, p: OutboundParams) -> Result<DeliveryReceipt, RpcError> {
         let peer = lock(&self.peers)
             .get(&p.conversation_id)
@@ -473,7 +511,7 @@ impl A2AHandler {
             .ok_or_else(|| {
                 let who = &p.conversation_id;
                 let to = "the peers file (--peers-file, or <state>/senses/a2a/peers.json)";
-                let why = format!("A2A peer `{who}` has no url or relay contact: add it to {to}");
+                let why = format!("A2A peer `{who}` is unknown here: add it to {to}");
                 RpcError::new(code::TERMINAL, why)
             })?;
         let ed_pub = decode_did_key(&peer.peer_did).ok_or_else(|| {
@@ -503,18 +541,19 @@ impl A2AHandler {
         if let (Some(handoffs), Some(fields)) = (handoffs, plain.as_object_mut()) {
             fields.insert(KEY_HANDOFFS_FIELD.into(), json!(handoffs));
         }
+        let id = message_id(
+            &self.identity.did,
+            &peer.peer_did,
+            &p.idempotency_key,
+            &p.text,
+        );
         let sealed = seal_envelope_as(
             &plain,
             FriendsKind::Message,
             &self.identity,
             &peer.peer_did,
             &x_pub,
-            &message_id(
-                &self.identity.did,
-                &peer.peer_did,
-                &p.idempotency_key,
-                &p.text,
-            ),
+            &id,
         )
         .map_err(|e| RpcError::new(code::INTERNAL_ERROR, e))?;
 
@@ -525,6 +564,7 @@ impl A2AHandler {
         if let Some(url) = &peer.direct_url {
             match self.post_direct(url, did, &key, &sealed) {
                 Direct::Accepted { state } => {
+                    self.health.record_route(&self.name_of(did), "direct");
                     self.telemetry.emit(
                         event("a2a_delivered", Level::Info)
                             .attr("rung", "direct")
@@ -573,32 +613,31 @@ impl A2AHandler {
             "it was not delivered"
         };
 
-        let contact = peer
-            .relay_handle
-            .as_deref()
-            .zip(peer.relay_send_credential.as_deref());
-        let (Some(relay), Some((handle, credential))) = (&self.relay, contact) else {
-            let why = if contact.is_some() {
-                "this sense has no relay configured to queue it at the peer's relay inbox"
-            } else {
-                "the peer has shared no relay contact to queue it for later"
-            };
+        let unsent = |code, why: String| {
             let mut err = RpcError::new(
-                code::RETRYABLE,
-                format!("peer `{did}` not reachable directly ({detail}); {fate}, and {why}"),
+                code,
+                format!("peer `{did}` not reachable directly ({detail}){why}; {fate}"),
             );
             err.data = Some(json!({"verdict": "unreached", "may_have_arrived": may_have_arrived}));
-            return Err(err);
+            err
+        };
+        let Some(relay) = &self.relay else {
+            let why = ", and this sense uses no relay".into();
+            return Err(unsent(code::RETRYABLE, why));
         };
         // The same sealed bytes: if the direct copy did arrive, the peer drops this one.
-        if let Err(mut err) = relay.enqueue_for_peer(handle, credential, did, &sealed) {
-            err.message = format!(
-                "peer `{did}` not reachable directly ({detail}) or through its relay ({}); {fate}",
-                err.message
-            );
-            err.data = Some(json!({"verdict": "unreached", "may_have_arrived": may_have_arrived}));
-            return Err(err);
+        if let Err(e) = relay.send(did, &id, &sealed) {
+            // Only a peer with no address of its own has nothing better to wait for.
+            let turned_away = matches!(e.status, Some(400..=428 | 430..=499));
+            let code = if turned_away && peer.direct_url.is_none() {
+                code::TERMINAL
+            } else {
+                code::RETRYABLE
+            };
+            let why = format!(" or through the relay at {} ({})", relay.url(), e.why);
+            return Err(unsent(code, why));
         }
+        self.health.record_route(&self.name_of(did), "relay");
         self.telemetry.emit(
             event("a2a_delivered", Level::Info)
                 .attr("rung", "relay")
@@ -612,16 +651,15 @@ impl A2AHandler {
 /// first reply fails.
 fn report_peers(
     peers: &HashMap<String, PeerEndpoint>,
-    has_relay: bool,
+    relay: Option<&str>,
     telemetry: &dyn TelemetrySink,
 ) {
     let direct = peers.values().filter(|p| p.direct_url.is_some()).count();
-    let relayed = peers.values().filter(|p| p.relay_handle.is_some()).count();
     telemetry.emit(
         event("peers_loaded", Level::Info)
             .attr("count", peers.len())
             .attr("direct", direct)
-            .attr("relay", relayed),
+            .attr("relay", relay),
     );
     if peers.is_empty() {
         telemetry.emit(event("no_peers", Level::Warn).attr(
@@ -630,23 +668,14 @@ fn report_peers(
              --peers-file or add <state>/senses/a2a/peers.json",
         ));
     }
-    if relayed > 0 && !has_relay {
-        telemetry.emit(
-            event("relay_not_configured", Level::Warn)
-                .attr("peers", relayed)
-                .attr(
-                    "detail",
-                    "some peers have a relay contact, but this sense has no relay configured, \
-                     so they are reached directly or not at all",
-                ),
-        );
-    }
 }
 
 pub struct A2ASense {
     client: Arc<SenseClient>,
     handler: Arc<A2AHandler>,
     server: Option<A2AHttpServer>,
+    /// Reads the relay, when there is one.
+    collector: Option<JoinHandle<()>>,
     identity: A2AIdentity,
     shutdown: Arc<ShutdownSignal>,
 }
@@ -661,16 +690,19 @@ impl A2ASense {
         host: Arc<dyn Connector>,
         telemetry: Arc<dyn TelemetrySink>,
     ) -> std::io::Result<Self> {
-        report_peers(&cfg.peers, relay.is_some(), telemetry.as_ref());
+        let url = relay.as_ref().map(|r| r.url());
+        report_peers(&cfg.peers, url, telemetry.as_ref());
         let shutdown = Arc::new(ShutdownSignal::default());
         let handler = Arc::new(A2AHandler::new(
             identity.clone(),
             cfg.peers.clone(),
-            relay,
+            relay.clone(),
             Arc::clone(&shutdown),
             Arc::clone(&telemetry),
         ));
-        handler.set_public_url(&cfg.public_url);
+        if let Some(url) = &cfg.public_url {
+            handler.set_public_url(url);
+        }
         if let Some(file) = cfg.board_file {
             handler.set_board_file(file);
         }
@@ -687,21 +719,31 @@ impl A2ASense {
             Arc::clone(&telemetry),
         ));
         health.publish_to(&client);
+        let intake = Arc::new(Intake {
+            identity: identity.clone(),
+            seen,
+            client: Arc::clone(&client),
+            telemetry,
+            handler: Arc::clone(&handler),
+        });
         let server = A2AHttpServer::start(ServerStartParams {
             listen: cfg.listen,
             agent_name: cfg.agent_name,
             public_url: cfg.public_url,
-            identity: identity.clone(),
-            seen,
             rate_limit: cfg.rate_limit,
-            client: Arc::clone(&client),
-            telemetry,
-            handler: Arc::clone(&handler),
+            intake: Arc::clone(&intake),
         })?;
+        let collector = relay.map(|relay| {
+            let shutdown = Arc::clone(&shutdown);
+            std::thread::spawn(move || {
+                relay::collect(&relay, &intake, &shutdown, cfg.collect_every)
+            })
+        });
         Ok(Self {
             client,
             handler,
             server: Some(server),
+            collector,
             identity,
             shutdown,
         })
@@ -739,6 +781,9 @@ impl A2ASense {
             s.stop();
         }
         self.shutdown.trigger();
+        if let Some(t) = self.collector.take() {
+            let _ = t.join();
+        }
         if let Ok(client) = Arc::try_unwrap(self.client) {
             client.shutdown();
         }

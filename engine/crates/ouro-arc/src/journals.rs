@@ -110,6 +110,14 @@ pub struct TurnAttempt {
     pub last_error: Option<String>,
 }
 
+impl TurnAttempt {
+    /// Whether a caller waiting for the result should keep waiting.
+    pub fn is_in_progress(&self) -> bool {
+        self.status == TurnStatus::Running
+            || (self.status == TurnStatus::Pending && self.last_error.is_none())
+    }
+}
+
 /// A turn as the agent's other copies see it ([`ArcStore::recent_turns`]).
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct RecentTurn {
@@ -496,6 +504,15 @@ impl ArcStore {
             )?;
             Ok(last.and_then(|ms| u64::try_from(ms).ok()))
         })
+    }
+
+    /// A snapshot may prolong a wait, never end it. A writer could be recording the turn,
+    /// clearing an error on retry, or adding the reason it stopped.
+    pub fn poll_turn_attempt(&self, inbound_key: &str) -> Result<Option<TurnAttempt>> {
+        match self.read_transaction(|tx| load_turn(tx, inbound_key))? {
+            Some(turn) if turn.is_in_progress() => Ok(Some(turn)),
+            _ => self.turn_attempt(inbound_key),
+        }
     }
 
     pub fn turn_attempt(&self, inbound_key: &str) -> Result<Option<TurnAttempt>> {
@@ -1338,4 +1355,110 @@ fn set_turn(
         ],
     )?;
     Ok(())
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+
+    fn waiter(writer: &ArcStore) -> ArcStore {
+        let reader = ArcStore::open(writer.path()).unwrap();
+        // Detect a blocked lookup without sleeping through the busy timeout.
+        reader
+            .lock_conn()
+            .busy_timeout(std::time::Duration::ZERO)
+            .unwrap();
+        reader
+    }
+
+    #[test]
+    fn polling_a_turn_does_not_report_an_uncommitted_first_insert_as_missing() {
+        let dir = tempfile::tempdir().unwrap();
+        let writer = ArcStore::open_bundle(dir.path()).unwrap();
+        let reader = waiter(&writer);
+        writer
+            .transaction(|tx| {
+                tx.conn().execute_batch(
+                    "INSERT INTO inbound_journal (idempotency_key, transport, payload, received_at_ms)
+                     VALUES ('new', 'test', '{}', 1);
+                     INSERT INTO turn_attempts (inbound_key, attempts, status, generation)
+                     VALUES ('new', 0, 'pending', 1);",
+                )?;
+                assert!(reader.poll_turn_attempt("new").unwrap_err().is_busy());
+                Ok(())
+            })
+            .unwrap();
+        writer
+            .transaction(|_| {
+                assert_eq!(
+                    reader.poll_turn_attempt("new")?.unwrap().status,
+                    TurnStatus::Pending
+                );
+                Ok(())
+            })
+            .unwrap();
+        assert!(reader.poll_turn_attempt("missing").unwrap().is_none());
+    }
+
+    #[test]
+    fn polling_a_turn_does_not_end_the_wait_on_a_failure_being_retried() {
+        let dir = tempfile::tempdir().unwrap();
+        let writer = ArcStore::open_bundle(dir.path()).unwrap();
+        let reader = waiter(&writer);
+        let event = InboundEvent {
+            transport: "test",
+            idempotency_key: "retry",
+            payload: &Value::Null,
+        };
+        writer.record_inbound(&event, 1).unwrap();
+        writer.begin_turn("retry", 3, 2).unwrap();
+        writer.fail_turn("retry", "interrupted", 3).unwrap();
+        let poll = || reader.poll_turn_attempt("retry");
+        let failed = poll().unwrap().unwrap();
+        assert_eq!(failed.status, TurnStatus::Pending);
+        assert_eq!(failed.last_error.as_deref(), Some("interrupted"));
+        writer
+            .transaction(|tx| {
+                // Hold begin_turn's update open after it clears the previous error.
+                set_turn(tx, "retry", TurnStatus::Running, 2, Some(3), None)?;
+                assert!(poll().unwrap_err().is_busy());
+                Ok(())
+            })
+            .unwrap();
+        let retried = poll().unwrap().unwrap();
+        assert_eq!(retried.status, TurnStatus::Running);
+        assert_eq!((retried.attempts, retried.last_error), (2, None));
+    }
+
+    #[test]
+    fn polling_a_turn_waits_for_the_reason_it_stopped() {
+        let dir = tempfile::tempdir().unwrap();
+        let writer = ArcStore::open_bundle(dir.path()).unwrap();
+        let reader = waiter(&writer);
+        for status in [TurnStatus::Completed, TurnStatus::Abandoned] {
+            let key = status.as_str();
+            let event = InboundEvent {
+                transport: "test",
+                idempotency_key: key,
+                payload: &Value::Null,
+            };
+            writer.record_inbound(&event, 1).unwrap();
+            writer.begin_turn(key, 1, 2).unwrap();
+            if status == TurnStatus::Completed {
+                writer.complete_turn(key).unwrap();
+            } else {
+                writer.fail_turn(key, "interrupted", 1).unwrap();
+            }
+            writer
+                .transaction(|tx| {
+                    set_turn(tx, key, status, 1, None, Some("stopped"))?;
+                    assert!(reader.poll_turn_attempt(key).unwrap_err().is_busy());
+                    Ok(())
+                })
+                .unwrap();
+            let turn = reader.poll_turn_attempt(key).unwrap().unwrap();
+            assert_eq!(turn.last_error.as_deref(), Some("stopped"));
+        }
+    }
 }

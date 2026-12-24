@@ -1,0 +1,1 @@
+When your agent follows a flight and the airline swaps the plane, a warning about the old plane being late is taken back at once, even when the new plane can't be seen. The warning also says to ignore it if the airline already shows another plane, and a plane that is already at the airport no longer counts as late.

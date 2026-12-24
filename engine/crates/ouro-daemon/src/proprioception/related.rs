@@ -88,8 +88,6 @@ pub(crate) struct Desk {
     folders: BTreeMap<String, PathBuf>,
     /// The peers' cards that are not on these desks, as they were when each last wrote.
     peers: Vec<Theirs>,
-    /// The people each peer serves, by the peer's friend id.
-    pub(crate) serves: BTreeMap<String, Vec<String>>,
     /// Each peer's name and the lessons it keeps.
     pub(super) taught: Vec<(String, Vec<String>)>,
     pub(super) bundle_root: PathBuf,
@@ -289,7 +287,7 @@ fn closed(status: &str) -> bool {
 }
 
 /// `text` as its bare words, so that a quote is found however it was wrapped or escaped.
-fn plain(text: &str) -> String {
+pub(super) fn plain(text: &str) -> String {
     let mut out = String::from(" ");
     for word in text.split(|c: char| !c.is_alphanumeric()) {
         if !word.is_empty() {
@@ -362,7 +360,6 @@ impl Desk {
             let people = people(&BundleFriends::new(view.bundle_root).records());
             let folders = cards_in(view.bundle_root);
             let mut peers = Vec::new();
-            let mut serves = BTreeMap::new();
             let mut taught = Vec::new();
             for board in boards(view) {
                 taught.push((board.who.clone(), board.lessons));
@@ -374,7 +371,6 @@ impl Desk {
                     ago(board.at_ms),
                     ago(board.heard_ms)
                 );
-                serves.insert(board.friend_id, board.serves);
                 let new = board.rows.into_iter();
                 peers.extend(
                     new.filter(|row| !folders.contains_key(&row.id))
@@ -387,7 +383,6 @@ impl Desk {
                 );
             }
             Self {
-                serves,
                 taught,
                 bundle_root: view.bundle_root.to_path_buf(),
                 ..Self::of(folders, peers, &people)
@@ -410,7 +405,6 @@ impl Desk {
             cards,
             folders,
             peers,
-            serves: BTreeMap::new(),
             taught: Vec::new(),
             bundle_root: PathBuf::new(),
             used_by,

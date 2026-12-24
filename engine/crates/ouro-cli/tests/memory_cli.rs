@@ -8,6 +8,7 @@ use ouro_cli::{EXIT_DONE, EXIT_ERROR, EXIT_USAGE, Output, run};
 use ouro_core::{ContentBlock, Message};
 use ouro_mind::prompt::attach_turn_context;
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use std::io::Cursor;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -127,8 +128,16 @@ fn seed_memory(root: &Path) {
 }
 
 /// Saves `messages` as session `id`'s history, last changed `secs` after the Unix epoch.
+/// Saved as the daemon does it: an id that isn't a plain file name gets a stand-in and a record.
 fn save_session(root: &Path, id: &str, messages: &[Message], secs: u64) {
-    let rel = format!("state/sessions/{id}.history.json");
+    let mut name = id.replace(':', "_");
+    if name != id {
+        let hash = format!("{:x}", Sha256::digest(id.as_bytes()));
+        name = format!("{name}-{}", &hash[..8]);
+        let record = json!({"session_id": id}).to_string();
+        write(root, &format!("state/session-ids/{name}.json"), &record);
+    }
+    let rel = format!("state/sessions/{name}.history.json");
     write(root, &rel, &serde_json::to_string(messages).unwrap());
     let file = std::fs::File::options()
         .write(true)
@@ -820,6 +829,117 @@ fn sessions_lists_canonical_ids_newest_first_and_shows_redacted_turns() {
     call(&["sessions", "--show", ANTHROPIC_KEY, "--bundle", b]);
 }
 
+#[test]
+fn sessions_says_who_each_conversation_is_with() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = bundle(dir.path());
+    let b = root.to_str().unwrap();
+    write(
+        &root,
+        "friends/pat.json",
+        &json!({"id": "pat", "name": "Pat", "trustLevel": "friend",
+            "externalIds": [{"provider": "imessage-handle", "externalId": "+15550100"},
+                {"provider": "aad", "externalId": "aad-pat", "tenantId": "contoso"}]})
+        .to_string(),
+    );
+    let ids = [
+        "imessage:pat-chat",
+        "imessage:book-club",
+        "imessage:stranger",
+        "teams:pat-dm",
+        "teams:team-chat",
+        "telegram:club",
+        "mcp:pat:claude",
+        "mcp:local:doctor",
+        "cli",
+    ];
+    for (n, id) in ids.iter().enumerate() {
+        let reply = [Message::assistant_text("ok")];
+        save_session(&root, id, &reply, JUN_2026 - n as u64);
+    }
+    let store = ArcStore::open_bundle(&root).unwrap();
+    for (sense, chat, sender, meta) in [
+        ("imessage", "pat-chat", "+15550100", json!({})),
+        (
+            "imessage",
+            "book-club",
+            "+15550100",
+            json!({"is_group": true, "chat_name": "Book club"}),
+        ),
+        ("imessage", "stranger", "+15550199", json!({})),
+        (
+            "teams",
+            "pat-dm",
+            "aad-pat",
+            json!({"tenant_id": "contoso", "conversation_type": "personal"}),
+        ),
+        (
+            "teams",
+            "team-chat",
+            "aad-pat",
+            json!({"tenant_id": "contoso", "conversation_type": "groupChat"}),
+        ),
+        ("telegram", "club", "77", json!({"chat_type": "supergroup"})),
+    ] {
+        let payload = json!({"params": {"transport": sense, "conversation_id": chat,
+            "sender_external_id": sender, "transport_meta": meta}});
+        let event = InboundEvent {
+            idempotency_key: chat,
+            transport: sense,
+            payload: &payload,
+        };
+        store.record_inbound(&event, JAN_2026 * 1000).unwrap();
+    }
+    drop(store);
+
+    let (_, v) = call_json(&["sessions", "--bundle", b]);
+    let listed = v["data"]["sessions"].as_array().unwrap();
+    let who: Vec<Value> = listed
+        .iter()
+        .map(|s| json!([s["id"], s["channel"], s["with"]]))
+        .collect();
+    let pat = json!({"name": "Pat", "friend_id": "pat", "group": false});
+    assert_eq!(
+        who,
+        [
+            json!([ids[0], "imessage", pat]),
+            json!([ids[1], "imessage", {"name": "Book club", "friend_id": null, "group": true}]),
+            json!([ids[2], "imessage", {"name": "+15550199", "friend_id": null, "group": false}]),
+            json!([ids[3], "teams", pat]),
+            json!([ids[4], "teams", null]),
+            json!([ids[5], "telegram", null]),
+            json!([ids[6], "mcp", pat]),
+            json!([ids[7], "mcp", null]),
+            json!([ids[8], null, null]),
+        ]
+    );
+    let text = call(&["sessions", "--bundle", b]).stdout;
+    for line in [
+        "  imessage:pat-chat   with Pat, 1 message, last changed 2026-06-01T00:00:00Z; assistant: ok\n",
+        "  imessage:book-club  group \"Book club\", 1 message, ",
+        "  imessage:stranger   with +15550199, 1 message, ",
+        "  mcp:local:doctor    1 message, ",
+    ] {
+        assert!(text.contains(line), "{line}: {text}");
+    }
+
+    // A store that can't be read costs the names, and the reply says so.
+    std::fs::write(root.join("state/ouro.db"), "not a database").unwrap();
+    for wal in ["state/ouro.db-wal", "state/ouro.db-shm"] {
+        let _ = std::fs::remove_file(root.join(wal));
+    }
+    let (out, v) = call_json(&["sessions", "--bundle", b]);
+    assert_eq!(out.exit, EXIT_DONE);
+    assert_eq!(v["data"]["session_count"], 9);
+    assert_eq!(v["data"]["sessions"][0]["with"], Value::Null);
+    assert!(v["data"]["with_error"].is_string(), "{v}");
+    let text = call(&["sessions", "--bundle", b]).stdout;
+    assert!(
+        text.contains("who each one is with couldn't be read: "),
+        "{text}"
+    );
+}
+
 /// Sam's long message arrives over A2A while its opening is quoted in the turn context, as a
 /// message in flight is on the now board.
 #[test]
@@ -1155,4 +1275,49 @@ fn friction_add_refuses_a_missing_or_unknown_severity_and_says_when_it_cannot_wr
         v["error"]["fix"].as_str().unwrap().contains("_friction"),
         "{v}"
     );
+}
+
+#[test]
+fn peer_board_says_what_each_agent_gets_and_what_stays_off() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = bundle(dir.path());
+    let args = ["peer-board", "--bundle", root.to_str().unwrap()];
+    let shown = || {
+        let out = call(&args);
+        assert_eq!(out.exit, EXIT_DONE, "{out:?}");
+        out.stdout
+    };
+    assert!(shown().contains("no agent in Family gets a board"));
+
+    let peer = json!({"id": "biscuit", "name": "Biscuit", "kind": "agent", "trustLevel": "family",
+        "externalIds": [{"provider": "a2a", "externalId": "did:key:z6MkPeer"}]});
+    write(&root, "friends/biscuit.json", &peer.to_string());
+    for id in ["home/boat", "job/offer"] {
+        let card = "---\ntitle: Card\nstatus: processing\n---\n\nSoon.\n";
+        write(&root, &format!("desk/{id}/task.md"), card);
+    }
+    let lesson = "- At Blue Harbor, ask before any deploy goes out.\n";
+    write(&root, "psyche/TACIT.md", lesson);
+    assert!(shown().contains("nothing is kept off; list a track"));
+
+    let agent = std::fs::read_to_string(root.join("agent.json")).unwrap();
+    let keep_off = |what: Value| {
+        let mut agent: Value = serde_json::from_str(&agent).unwrap();
+        agent["senses"]["a2a"] = json!({"keepOffBoard": what});
+        write(&root, "agent.json", &agent.to_string());
+    };
+    keep_off(json!(["job/", "Blue Harbor", "Quill"]));
+    assert_eq!(
+        shown(),
+        "Biscuit gets 1 card (home/boat), 0 lessons, 0 limits with each message\n\
+         kept off by `senses.a2a.keepOffBoard` (job/, Blue Harbor, Quill): 1 card (job/offer), \
+         1 lesson, 0 limits; nothing says Quill now\n"
+    );
+    let data = &call_json(&args).1["data"];
+    assert_eq!(
+        data["boards"]["did:key:z6MkPeer"]["cards"][0]["id"],
+        "home/boat"
+    );
+    keep_off(json!("job/"));
+    assert!(shown().contains("everything is kept off"));
 }
