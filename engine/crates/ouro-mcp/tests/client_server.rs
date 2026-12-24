@@ -130,14 +130,82 @@ fn cancellation_sends_notification_and_stops_the_call() {
 }
 
 #[test]
-fn request_timeout_is_reported() {
+fn a_call_that_shows_no_progress_times_out() {
     let options = ClientOptions {
-        request_timeout: Duration::from_millis(150),
+        call_timeout: Duration::from_millis(150),
         ..ClientOptions::default()
     };
     let (client, _b) = connect(options);
     let err = client.call_tool("slow", json!({})).unwrap_err();
     assert!(matches!(err, McpError::Timeout { .. }), "{err:?}");
+}
+
+/// Answers a server's question only after five times the call's limit.
+struct SlowThinker;
+
+impl ClientHandler for SlowThinker {
+    fn supports_sampling(&self) -> bool {
+        true
+    }
+
+    fn create_message(&self, _: &Value) -> Result<Value, ouro_mcp::RpcError> {
+        std::thread::sleep(Duration::from_millis(1_500));
+        Ok(json!({"role": "assistant"}))
+    }
+}
+
+#[test]
+fn a_call_outlives_its_limit_while_it_gets_on_or_waits_for_our_answer_and_no_longer() {
+    let (transport, peer) = ChannelTransport::pair();
+    std::thread::spawn(move || {
+        let tell = |message: Value| peer.to_client.send(message).unwrap();
+        while let Ok(asked) = peer.from_client.recv() {
+            if asked["method"] == "initialize" {
+                tell(crate::common::init_result(&asked["id"]));
+            } else if asked["method"] == "tools/call" {
+                for step in 0..10 {
+                    std::thread::sleep(Duration::from_millis(100));
+                    tell(
+                        json!({"jsonrpc": "2.0", "method": "notifications/progress", "params":
+                        {"progressToken": asked["params"]["_meta"]["progressToken"], "progress": step}}),
+                    );
+                }
+                tell(
+                    json!({"jsonrpc": "2.0", "id": "s", "method": "sampling/createMessage",
+                    "params": {}}),
+                );
+                let answer = peer.from_client.recv().unwrap();
+                assert_eq!(answer["id"], "s", "the call was given up: {answer}");
+                if asked["params"]["name"] == "reflect" {
+                    tell(json!({"jsonrpc": "2.0", "id": asked["id"], "result": {"content": []}}));
+                    continue;
+                }
+                // What it asks for other calls pauses this one's clock and doesn't wind it back.
+                for id in 0.. {
+                    std::thread::sleep(Duration::from_millis(100));
+                    tell(
+                        json!({"jsonrpc": "2.0", "id": id, "method": "elicitation/create", "params": {}}),
+                    );
+                    if peer.from_client.recv().unwrap()["method"] == "notifications/cancelled" {
+                        break;
+                    }
+                }
+            }
+        }
+    });
+    let options = ClientOptions {
+        call_timeout: Duration::from_millis(300),
+        ..ClientOptions::default()
+    };
+    let client = Client::connect(Box::new(transport), Arc::new(SlowThinker), options).unwrap();
+    client
+        .call_tool_cancellable("reflect", json!({}), &CancelToken::new())
+        .unwrap();
+    let hung = client.call_tool_cancellable("hang", json!({}), &CancelToken::new());
+    assert!(matches!(hung, Err(McpError::Timeout { .. })), "{hung:?}");
+    let fixed = Some(Duration::from_millis(500));
+    let ended = client.call_tool_keyed("reflect", json!({}), None, None, fixed);
+    assert!(matches!(ended, Err(McpError::Timeout { .. })), "{ended:?}");
 }
 
 struct Scripted {
@@ -323,7 +391,7 @@ fn a_keyed_call_tells_the_server_its_key() {
     let (client, seen, tx, _init) = manual_server(vec![], Arc::new(DefaultHandler));
     let calling = std::thread::spawn(move || {
         client
-            .call_tool_keyed("book", json!({"for": 2}), Some("k1"), None)
+            .call_tool_keyed("book", json!({"for": 2}), Some("k1"), None, None)
             .unwrap();
     });
     let asked = next_non_notification(&seen);
@@ -351,7 +419,7 @@ fn a_call_names_its_limit_once_and_grows_only_with_its_own_progress() {
     let asked = next_non_notification(&seen);
     let token = asked["params"]["_meta"]["progressToken"].clone();
     let started = turn.progress();
-    assert_eq!(started.limit, ClientOptions::default().request_timeout);
+    assert_eq!(started.limit, ClientOptions::default().call_timeout);
     let progress = |token: Value| {
         let params = json!({"progressToken": token, "progress": 1});
         tx.send(json!({"jsonrpc": "2.0", "method": "notifications/progress", "params": params}))

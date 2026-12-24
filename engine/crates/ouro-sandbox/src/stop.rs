@@ -309,12 +309,13 @@ pub fn watch_for_stop() {
     }
 }
 
-/// Once SIGTERM or SIGINT came: stops the foreground commands, then ends the process by that
-/// signal, so whoever sent it sees what it asked for.
-pub fn stop_if_told() {
+/// Once SIGTERM or SIGINT came: stops the foreground commands, does `last`, then ends the process
+/// by that signal, so whoever sent it sees what it asked for.
+pub fn stop_if_told(last: impl FnOnce()) {
     let signal = TOLD.load(Ordering::SeqCst);
     if signal != 0 {
         let _stopped = stop_foreground();
+        last();
         #[cfg(unix)]
         // SAFETY: `raise` takes a plain integer. The handler is gone, so this ends the process.
         #[allow(unsafe_code)]

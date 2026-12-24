@@ -27,7 +27,7 @@ use crate::jsonrpc::{
 };
 use crate::util::lock;
 use crate::{PROTOCOL_VERSION, SUPPORTED_VERSIONS};
-use ouro_core::CancelToken;
+use ouro_core::{CancelToken, exec::MAX_SHELL_TIMEOUT_MS};
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 use std::collections::HashMap;
@@ -42,7 +42,12 @@ const MAX_PAGES: usize = 1000;
 pub struct ClientOptions {
     pub client_name: String,
     pub client_version: String,
+    /// How long a request other than a tool call may take.
     pub request_timeout: Duration,
+    /// How long a tool call may go without a sign of progress: a progress notification, or a
+    /// question to the agent's model or its person, which stops the clock until it is answered.
+    /// As long as a silent shell command may run, unless set.
+    pub call_timeout: Duration,
     pub roots: Vec<Root>,
 }
 
@@ -52,6 +57,7 @@ impl Default for ClientOptions {
             client_name: "ouroboros".into(),
             client_version: env!("CARGO_PKG_VERSION").into(),
             request_timeout: Duration::from_secs(30),
+            call_timeout: Duration::from_millis(MAX_SHELL_TIMEOUT_MS),
             roots: Vec::new(),
         }
     }
@@ -84,9 +90,56 @@ struct ServerState {
 }
 
 struct Pending {
-    answer: Sender<std::result::Result<Value, RpcError>>,
-    /// The turn that waits for it, which gets on when the server says the request does.
+    answer: Sender<Result<Value>>,
+    /// The turn that waits for it, which gets on when the request does.
     turn: Option<CancelToken>,
+    /// When it was sent, or last got on.
+    heard: Instant,
+}
+
+impl Pending {
+    fn gets_on(&mut self) {
+        self.heard = Instant::now();
+        self.turn.iter().for_each(CancelToken::beat);
+    }
+}
+
+/// The server's questions we are working out answers to, and since when there has been one.
+/// Meanwhile the clocks of the calls to it stand still. MCP doesn't say which call a question is
+/// for, so they are paused, not reset: another call's questions can't keep a hung one going.
+#[derive(Default)]
+struct Asked {
+    open: usize,
+    since: Option<Instant>,
+}
+
+struct Answering(Arc<Inner>);
+
+impl Answering {
+    fn new(inner: &Arc<Inner>) -> Self {
+        let mut asked = lock(&inner.asked);
+        asked.open += 1;
+        asked.since.get_or_insert_with(Instant::now);
+        Self(Arc::clone(inner))
+    }
+}
+
+impl Drop for Answering {
+    fn drop(&mut self) {
+        let mut asked = lock(&self.0.asked);
+        asked.open -= 1;
+        let paused = if asked.open == 0 {
+            asked.since.take()
+        } else {
+            None
+        };
+        for call in lock(&self.0.pending).values_mut() {
+            if let Some(since) = paused {
+                call.heard += since.max(call.heard).elapsed();
+            }
+            call.turn.iter().for_each(CancelToken::beat);
+        }
+    }
 }
 
 struct Inner {
@@ -95,6 +148,7 @@ struct Inner {
     options: ClientOptions,
     next_id: AtomicU64,
     pending: Mutex<HashMap<u64, Pending>>,
+    asked: Mutex<Asked>,
     server: Mutex<ServerState>,
     roots: Mutex<Vec<Root>>,
     subscribers: Mutex<Vec<Sender<ClientEvent>>>,
@@ -127,6 +181,7 @@ impl Client {
             options,
             next_id: AtomicU64::new(1),
             pending: Mutex::new(HashMap::new()),
+            asked: Mutex::default(),
             server: Mutex::new(ServerState::default()),
             subscribers: Mutex::new(Vec::new()),
             tools: Mutex::new(Cache::default()),
@@ -178,7 +233,7 @@ impl Client {
 
     /// A raw request with automatic session recovery.
     pub fn request(&self, method: &str, params: Value) -> Result<Value> {
-        self.inner.request(method, params, None)
+        self.inner.request(method, params, None, None)
     }
 
     pub fn request_cancellable(
@@ -187,7 +242,7 @@ impl Client {
         params: Value,
         cancel: &CancelToken,
     ) -> Result<Value> {
-        self.inner.request(method, params, Some(cancel))
+        self.inner.request(method, params, Some(cancel), None)
     }
 
     pub fn notify(&self, method: &str, params: Value) -> Result<()> {
@@ -214,7 +269,7 @@ impl Client {
     }
 
     pub fn call_tool(&self, name: &str, arguments: Value) -> Result<ToolResult> {
-        self.call_tool_keyed(name, arguments, None, None)
+        self.call_tool_keyed(name, arguments, None, None, None)
     }
 
     pub fn call_tool_cancellable(
@@ -223,24 +278,26 @@ impl Client {
         arguments: Value,
         cancel: &CancelToken,
     ) -> Result<ToolResult> {
-        self.call_tool_keyed(name, arguments, None, Some(cancel))
+        self.call_tool_keyed(name, arguments, None, Some(cancel), None)
     }
 
     /// [`Self::call_tool`] with a key that is the same when the same action is asked for again,
     /// so a server that keeps track can do it once. `cancel` is the turn's: the call stops with
-    /// it, and what the server says of its progress counts as the turn's.
+    /// it, and what the server says of its progress counts as the turn's. `limit` ends it that
+    /// long after it starts, progress or not, in place of [`ClientOptions::call_timeout`].
     pub fn call_tool_keyed(
         &self,
         name: &str,
         arguments: Value,
         key: Option<&str>,
         cancel: Option<&CancelToken>,
+        limit: Option<Duration>,
     ) -> Result<ToolResult> {
         let mut params = json!({"name": name, "arguments": arguments});
         if let Some(key) = key {
             params["_meta"] = json!({"bot.ouroboros/idempotency-key": key});
         }
-        decode(self.inner.request("tools/call", params, cancel)?)
+        decode(self.inner.request("tools/call", params, cancel, limit)?)
     }
 
     pub fn list_resources(&self) -> Result<Vec<Resource>> {
@@ -360,13 +417,18 @@ impl Inner {
             Ok(Incoming::Response { id, outcome }) => {
                 let waiter = id.as_u64().and_then(|n| lock(&self.pending).remove(&n));
                 if let Some(waiter) = waiter {
-                    let _ = waiter.answer.send(outcome);
+                    let _ = waiter.answer.send(outcome.map_err(McpError::Rpc));
                 }
             }
             Ok(Incoming::Request { id, method, params }) => {
                 let me = Arc::clone(self);
+                let asks = ["sampling/createMessage", "elicitation/create"];
+                let answering = asks.contains(&&*method).then(|| Answering::new(self));
                 std::thread::spawn(move || {
-                    let reply = match me.answer(&method, &params) {
+                    let answer = me.answer(&method, &params);
+                    // Before the reply goes out: a server that hangs may never read it.
+                    drop(answering);
+                    let reply = match answer {
                         Ok(r) => response_ok(id, r),
                         Err(e) => response_err(id, &e),
                     };
@@ -427,10 +489,9 @@ impl Inner {
             self.emit(ClientEvent::ResourceUpdated(uri.to_string()));
         } else if method == "notifications/progress" {
             let id = params.get("progressToken").and_then(Value::as_u64);
-            let pending = lock(&self.pending);
-            let turn = id.and_then(|id| pending.get(&id)?.turn.as_ref());
-            turn.inspect(|turn| turn.beat());
-            drop(pending);
+            if let Some(id) = id {
+                lock(&self.pending).get_mut(&id).map(Pending::gets_on);
+            }
             self.emit(ClientEvent::Progress(params.clone()));
         } else if method == "notifications/message" {
             self.emit(ClientEvent::Log(params.clone()));
@@ -451,7 +512,7 @@ impl Inner {
         }
     }
 
-    fn refresh(&self, kind: ListKind) {
+    fn refresh(self: &Arc<Self>, kind: ListKind) {
         let _ = match kind {
             ListKind::Tools => self
                 .cached_list(&self.tools, "tools/list", "tools")
@@ -466,7 +527,7 @@ impl Inner {
     }
 
     fn cached_list<T: DeserializeOwned + Clone>(
-        &self,
+        self: &Arc<Self>,
         cache: &Mutex<Cache<T>>,
         method: &str,
         key: &str,
@@ -488,7 +549,7 @@ impl Inner {
     }
 
     /// Follows `nextCursor` pagination to the end.
-    fn list<T: DeserializeOwned>(&self, method: &str, key: &str) -> Result<Vec<T>> {
+    fn list<T: DeserializeOwned>(self: &Arc<Self>, method: &str, key: &str) -> Result<Vec<T>> {
         let mut out = Vec::new();
         let mut cursor: Option<String> = None;
         for _ in 0..MAX_PAGES {
@@ -496,7 +557,7 @@ impl Inner {
                 Some(c) => json!({"cursor": c}),
                 None => Value::Null,
             };
-            let page = self.request(method, params, None)?;
+            let page = self.request(method, params, None, None)?;
             out.extend(decode_field::<T>(&page, key)?);
             match page.get("nextCursor").and_then(Value::as_str) {
                 Some(next) if !next.is_empty() => cursor = Some(next.to_string()),
@@ -509,8 +570,14 @@ impl Inner {
     }
 
     /// Sends a request; on an expired HTTP session re-initializes and retries once.
-    fn request(&self, method: &str, params: Value, cancel: Option<&CancelToken>) -> Result<Value> {
-        match self.request_once(method, &params, cancel) {
+    fn request(
+        self: &Arc<Self>,
+        method: &str,
+        params: Value,
+        cancel: Option<&CancelToken>,
+        limit: Option<Duration>,
+    ) -> Result<Value> {
+        match self.request_once(method, &params, cancel, limit) {
             Err(McpError::SessionExpired) => {
                 {
                     let _guard = lock(&self.reinit);
@@ -520,73 +587,86 @@ impl Inner {
                 for kind in [ListKind::Tools, ListKind::Resources, ListKind::Prompts] {
                     self.mark_stale(kind);
                 }
-                self.request_once(method, &params, cancel)
+                self.request_once(method, &params, cancel, limit)
             }
             other => other,
         }
     }
 
     fn request_once(
-        &self,
+        self: &Arc<Self>,
         method: &str,
         params: &Value,
         cancel: Option<&CancelToken>,
+        limit: Option<Duration>,
     ) -> Result<Value> {
+        let id = self.next_id.fetch_add(1, Ordering::SeqCst);
+        let started = Instant::now();
+        // Only a tool call may go on for as long as it gets on.
+        let fixed = limit.or((method != "tools/call").then_some(self.options.request_timeout));
+        let limit = fixed.unwrap_or(self.options.call_timeout);
+        let (answer, rx) = channel();
+        let waiting = Pending {
+            answer,
+            turn: cancel.cloned(),
+            heard: started,
+        };
+        lock(&self.pending).insert(id, waiting);
+        // Asked once it is listed, so a connection that closes meanwhile still ends the wait.
         if self.closed.load(Ordering::SeqCst) {
+            lock(&self.pending).remove(&id);
             return Err(McpError::Closed);
         }
-        let id = self.next_id.fetch_add(1, Ordering::SeqCst);
-        let (answer, rx) = channel();
-        let turn = cancel.cloned();
-        lock(&self.pending).insert(id, Pending { answer, turn });
         let mut params = params.clone();
-        // From here on the turn may be silent for as long as the request may take, and no longer.
+        // From here on the turn may be silent for as long as the request may, and no longer.
         let _within = cancel.map(|turn| {
             params["_meta"]["progressToken"] = json!(id);
-            turn.within(self.options.request_timeout)
+            turn.within(limit)
         });
-        if let Err(e) = self.transport.send(&request(id, method, params)) {
-            lock(&self.pending).remove(&id);
-            return Err(e);
-        }
-        let deadline = Instant::now() + self.options.request_timeout;
-        loop {
-            let remaining = deadline.saturating_duration_since(Instant::now());
-            let slice = if cancel.is_some() {
-                remaining.min(Duration::from_millis(25))
-            } else {
-                remaining
-            };
-            match rx.recv_timeout(slice) {
-                Ok(Ok(v)) => return Ok(v),
-                Ok(Err(e)) => return Err(McpError::Rpc(e)),
-                Err(RecvTimeoutError::Disconnected) => return Err(McpError::Closed),
-                Err(RecvTimeoutError::Timeout) => {
-                    let cancelled = cancel.is_some_and(CancelToken::is_cancelled);
-                    if cancelled || Instant::now() >= deadline {
-                        lock(&self.pending).remove(&id);
-                        // `initialize` must never be cancelled (spec).
-                        if method != "initialize" {
-                            let reason = if cancelled {
-                                "cancelled by caller"
-                            } else {
-                                "timed out"
-                            };
-                            let _ = self.transport.send(&notification(
-                                "notifications/cancelled",
-                                json!({"requestId": id, "reason": reason}),
-                            ));
-                        }
-                        return Err(if cancelled {
-                            McpError::Cancelled
-                        } else {
-                            McpError::Timeout {
-                                method: method.to_string(),
-                            }
-                        });
-                    }
-                }
+        // Over HTTP a send can last as long as the call, so it must not hold up a cancel.
+        let (me, message) = (Arc::clone(self), request(id, method, params));
+        std::thread::spawn(move || {
+            if let Err(e) = me.transport.send(&message)
+                && let Some(waiter) = lock(&me.pending).remove(&id)
+            {
+                let _ = waiter.answer.send(Err(e));
             }
+        });
+        loop {
+            let left = if fixed.is_some() {
+                limit.saturating_sub(started.elapsed())
+            } else if lock(&self.asked).open > 0 {
+                limit
+            } else {
+                let pending = lock(&self.pending);
+                let silent = pending.get(&id).map(|p| p.heard.elapsed());
+                limit.saturating_sub(silent.unwrap_or_default())
+            };
+            let slice = cancel.map_or(left, |_| left.min(Duration::from_millis(25)));
+            match rx.recv_timeout(slice) {
+                Ok(answer) => return answer,
+                Err(RecvTimeoutError::Disconnected) => return Err(McpError::Closed),
+                Err(RecvTimeoutError::Timeout) => {}
+            }
+            let (reason, error) = if cancel.is_some_and(CancelToken::is_cancelled) {
+                ("cancelled by caller", McpError::Cancelled)
+            } else if left.is_zero() {
+                let method = method.to_string();
+                ("timed out", McpError::Timeout { method })
+            } else {
+                continue;
+            };
+            lock(&self.pending).remove(&id);
+            // `initialize` must never be cancelled (spec).
+            if method != "initialize" {
+                let params = json!({"requestId": id, "reason": reason});
+                let (me, told) = (
+                    Arc::clone(self),
+                    notification("notifications/cancelled", params),
+                );
+                std::thread::spawn(move || me.transport.send(&told));
+            }
+            return Err(error);
         }
     }
 
@@ -601,7 +681,7 @@ impl Inner {
         caps
     }
 
-    fn handshake(&self) -> Result<()> {
+    fn handshake(self: &Arc<Self>) -> Result<()> {
         let params = json!({
             "protocolVersion": PROTOCOL_VERSION,
             "capabilities": self.capabilities(),
@@ -610,7 +690,7 @@ impl Inner {
                 "version": self.options.client_version,
             },
         });
-        let result = self.request_once("initialize", &params, None)?;
+        let result = self.request_once("initialize", &params, None, None)?;
         let version = result
             .get("protocolVersion")
             .and_then(Value::as_str)

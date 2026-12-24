@@ -1440,3 +1440,63 @@ fn models_says_why_it_cannot_list_and_which_lane_to_name() {
     let unchanged = std::fs::read_to_string(Path::new(root).join("agent.json")).unwrap();
     assert!(unchanged.contains("\"m1\""));
 }
+
+/// `launchctl` and `plutil` here are stand-ins, first on PATH, so no job of this machine is touched.
+#[cfg(unix)]
+#[test]
+fn down_unloads_the_agents_launchd_job_and_up_loads_it_again() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path();
+    let exe = env!("CARGO_BIN_EXE_ouro-v2");
+    let root = bundle(home, "synthetic");
+    let b = root.to_str().unwrap();
+    let args = json!({"ProgramArguments": [exe, "up", "--foreground", "--bundle", b]});
+    let script = |name: &str, text: String| {
+        let rel = format!("bin/{name}");
+        write(home, &rel, &format!("#!/bin/sh\n{text}\n"));
+        let mode = std::fs::Permissions::from_mode(0o755);
+        std::fs::set_permissions(home.join(rel), mode).unwrap();
+    };
+    script(
+        "plutil",
+        format!("case \"$*\" in *bot.ouro.v2.synthetic.plist) echo '{args}';; *) exit 1;; esac"),
+    );
+    let at = home.display();
+    script(
+        "launchctl",
+        format!(
+            "case \"$1 $2\" in\n\
+             print\\ */bot.*) [ -f '{at}/loaded' ];;\n\
+             bootout*) kill \"$(cat '{at}/loaded')\"; rm '{at}/loaded';;\n\
+             bootstrap*) '{exe}' up --foreground --bundle '{b}' >/dev/null 2>&1 & echo $! > '{at}/loaded';;\n\
+             esac"
+        ),
+    );
+    let path = format!("{at}/bin:{}", std::env::var("PATH").unwrap());
+    let ouro = |command: &str| -> Value {
+        let out = Command::new(exe)
+            .args([command, "--bundle", b, "--json"])
+            .env("HOME", home)
+            .env("PATH", &path)
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        let text = if out.stdout.is_empty() {
+            out.stderr
+        } else {
+            out.stdout
+        };
+        serde_json::from_slice(&text).unwrap()
+    };
+    let running = || ouro("status")["data"]["daemon_running"] == true;
+    let label = "bot.ouro.v2.synthetic";
+
+    assert_eq!(ouro("up")["data"]["launch_agent"], label);
+    assert!(home.join("loaded").exists() && running());
+
+    let down = ouro("down");
+    assert_eq!(down["data"]["was_running"], true, "{down}");
+    assert_eq!(down["data"]["launch_agent"], label);
+    assert!(!home.join("loaded").exists() && !running());
+}

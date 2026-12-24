@@ -573,6 +573,7 @@ pub struct McpClientTools {
     credentials: Arc<CredentialManager>,
     redactor: Arc<SecretRedactor>,
     timeout: Duration,
+    call_timeout: Duration,
     restart_policy: RestartPolicy,
     startup_log: Arc<dyn TelemetrySink>,
     /// One per server, held while checking and restarting it, so calls that find it down at
@@ -1670,6 +1671,8 @@ struct BootOutcome {
 struct Startup {
     deadline: Instant,
     timeout: Duration,
+    /// For the connection it opens: [`ClientOptions::call_timeout`].
+    call_timeout: Duration,
     // The supervisor owns the transport until handoff, even if the RPC worker exits first.
     child: Mutex<StartupChild>,
 }
@@ -1681,10 +1684,11 @@ enum StartupChild {
 }
 
 impl Startup {
-    fn new(timeout: Duration) -> Self {
+    fn new(timeout: Duration, call_timeout: Duration) -> Self {
         Self {
             deadline: Instant::now() + timeout,
             timeout,
+            call_timeout,
             child: Mutex::new(StartupChild::Pending),
         }
     }
@@ -1744,7 +1748,7 @@ fn open_connection(
     notes: &mut Vec<String>,
 ) -> Result<Connection, StartFailure> {
     startup.check()?;
-    let timeout = startup.timeout;
+    let call_timeout = startup.call_timeout;
     let mut starting_http = None;
     let (transport, stdio): (Box<dyn Transport>, Option<Arc<StdioTransport>>) = match &entry
         .transport
@@ -1780,7 +1784,8 @@ fn open_connection(
                     url,
                     HttpTransportOptions {
                         headers,
-                        read_timeout: timeout,
+                        read_timeout: call_timeout,
+                        message_timeout: startup.timeout,
                         ..HttpTransportOptions::default()
                     },
                 )
@@ -1794,7 +1799,8 @@ fn open_connection(
     let options = ClientOptions {
         client_name: "ouroboros-v2".into(),
         client_version: ENGINE_VERSION.into(),
-        request_timeout: timeout,
+        request_timeout: startup.timeout,
+        call_timeout,
         roots: Vec::new(),
     };
     let client = Client::connect(transport, handler, options)
@@ -2106,6 +2112,7 @@ impl McpClientTools {
             credentials,
             redactor,
             timeout: DEFAULT_CONNECT_TIMEOUT,
+            call_timeout: ClientOptions::default().call_timeout,
             restart_policy: RestartPolicy::default(),
             startup_log: Arc::new(NullSink),
             restart_locks,
@@ -2129,6 +2136,12 @@ impl McpClientTools {
 
     pub fn with_timeout(mut self, timeout: Duration) -> Self {
         self.timeout = timeout;
+        self
+    }
+
+    /// How long a call may go without a sign of progress ([`ClientOptions::call_timeout`]).
+    pub fn with_call_timeout(mut self, timeout: Duration) -> Self {
+        self.call_timeout = timeout;
         self
     }
 
@@ -2171,7 +2184,7 @@ impl McpClientTools {
                 .enumerate()
                 .filter(|(_, slot)| first || slot.boot_retry_due(now))
                 .map(|(idx, slot)| {
-                    let startup = Arc::new(Startup::new(self.timeout));
+                    let startup = Arc::new(Startup::new(self.timeout, self.call_timeout));
                     slot.previous_start = Arc::downgrade(&startup);
                     slot.state = ServerState::Starting(Arc::clone(&startup));
                     (idx, slot.entry.clone(), startup, first)
@@ -2447,7 +2460,7 @@ impl McpClientTools {
                         });
                     }
                     slot.spend_restart(now, self.restart_policy.window);
-                    let startup = Arc::new(Startup::new(self.timeout));
+                    let startup = Arc::new(Startup::new(self.timeout, self.call_timeout));
                     slot.previous_start = Arc::downgrade(&startup);
                     slot.state = ServerState::Starting(Arc::clone(&startup));
                     break (slot.entry.clone(), down, startup);
@@ -2776,11 +2789,12 @@ impl McpClientTools {
     /// Calls one tool on one configured server from the daemon itself, outside any model turn,
     /// with the owner's trust. `None` when no server by that name is configured; otherwise the
     /// tool's JSON result, or why the call failed (including a result the tool marked an error).
+    /// Turns wait for these calls, so one has only as long as a server's start, busy or not.
     pub fn call(&self, server: &str, tool: &str, args: Value) -> Option<Result<Value, String>> {
         if !self.has_server(server) {
             return None;
         }
-        let outcome = self.execute(
+        let outcome = self.run(
             &ToolCall {
                 id: format!("daemon-{server}-{tool}"),
                 name: exposed_name(server, tool),
@@ -2794,6 +2808,8 @@ impl McpClientTools {
                 subagent_depth: 0,
                 action_key: None,
             },
+            &CancelToken::new(),
+            Some(self.timeout),
         );
         let parsed = serde_json::from_str::<Value>(&outcome.content);
         Some(match (outcome.is_error, parsed) {
@@ -2836,6 +2852,19 @@ impl ToolExecutor for McpClientTools {
         call: &ToolCall,
         ctx: &ToolContext,
         cancel: &CancelToken,
+    ) -> ToolOutcome {
+        self.run(call, ctx, cancel, None)
+    }
+}
+
+impl McpClientTools {
+    /// [`ToolExecutor::execute_cancellable`], ended after `limit` when there is one.
+    fn run(
+        &self,
+        call: &ToolCall,
+        ctx: &ToolContext,
+        cancel: &CancelToken,
+        limit: Option<Duration>,
     ) -> ToolOutcome {
         if ctx.trust < Trust::Friend {
             return ToolOutcome::error(format!(
@@ -2905,6 +2934,7 @@ impl ToolExecutor for McpClientTools {
             args.clone(),
             ctx.action_key.as_deref(),
             Some(cancel),
+            limit,
         ) {
             Ok(result) => {
                 let note = first.restarted_because.map(|why| {
@@ -2917,6 +2947,25 @@ impl ToolExecutor for McpClientTools {
             }
             Err(e) => match lost_connection(&first.client, &e) {
                 Some(reason) => reason,
+                None if matches!(&e, McpError::Timeout { method } if method == "initialize") => {
+                    return self.failure(&format!(
+                        "`{}` did not run: the `{server}` MCP server had ended its session and did not start a new one in time.",
+                        call.name
+                    ));
+                }
+                None if matches!(e, McpError::Timeout { .. }) => {
+                    let how = match limit {
+                        Some(limit) => format!("did not finish within {}", human_duration(limit)),
+                        None => {
+                            let silent = human_duration(self.call_timeout);
+                            format!("showed no progress for {silent}")
+                        }
+                    };
+                    return self.failure(&format!(
+                        "`{}` {how}, so Ouro stopped waiting. Whether it took effect is unknown: check before you call it again.",
+                        call.name
+                    ));
+                }
                 None => return self.failure(&format!("MCP call failed: {e}")),
             },
         };
@@ -2968,7 +3017,7 @@ impl ToolExecutor for McpClientTools {
         if let Some(why) = again.below_family(&call.name, &args, ctx.trust) {
             return self.failure(&format!("{head} {why}"));
         }
-        match second.client.call_tool_keyed(&again.name, args, ctx.action_key.as_deref(), Some(cancel)) {
+        match second.client.call_tool_keyed(&again.name, args, ctx.action_key.as_deref(), Some(cancel), limit) {
             Ok(result) => self.outcome(
                 &result,
                 Some(format!(

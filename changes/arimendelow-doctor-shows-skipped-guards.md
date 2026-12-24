@@ -1,0 +1,1 @@
+- `ouro-v2 doctor` now goes red when a plugin's hooks did not load, and names the plugin. Turns carry on without those hooks, so a guard could be off while doctor said everything was fine.

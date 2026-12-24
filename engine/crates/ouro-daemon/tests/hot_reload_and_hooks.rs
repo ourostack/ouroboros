@@ -304,11 +304,27 @@ fn a_plugin_hooks_file_that_does_not_load_is_skipped_and_reported() {
         .unwrap();
     assert!(r.text.contains("hello"), "{}", r.text);
     assert!(events(&d).contains(&"plugin_hooks_skipped".to_string()));
-    let hooks = &d.doctor()["hooks"];
+    let doctor = d.doctor();
+    let hooks = &doctor["hooks"];
     assert_eq!(hooks["count"], 0);
     let skipped = hooks["skipped_plugins"].as_array().unwrap();
     assert_eq!(skipped.len(), 1, "{skipped:?}");
     assert_eq!(skipped[0]["plugin"], "broken");
+    // The turn goes on without the plugin's hooks, so doctor has to be the one to say so.
+    assert_eq!(doctor["ok"], false);
+    let checks = doctor["checks"].as_array().unwrap();
+    let check = checks.iter().find(|c| c["check"] == "hooks_load").unwrap();
+    assert_eq!(check["ok"], false);
+    let found = doctor["diagnostics"].as_array().unwrap();
+    let named = found
+        .iter()
+        .find(|x| x["code"] == "plugin_hooks_skipped")
+        .unwrap();
+    assert_eq!(named["severity"], "error");
+    assert!(
+        named["message"].as_str().unwrap().contains("`broken`"),
+        "{named}"
+    );
 }
 
 #[test]

@@ -7,7 +7,7 @@ use serde_json::{Value, json};
 use std::io::{Read, Write};
 use std::net::TcpStream;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 
 fn connect(url: &str, options: HttpTransportOptions) -> Result<Client, McpError> {
@@ -101,6 +101,170 @@ fn expired_session_reinitializes_once_and_retries() {
     let tools = client.list_tools().unwrap();
     assert_eq!(tools[0].name, "fresh");
     assert_eq!(inits.load(Ordering::SeqCst), 2);
+}
+
+#[test]
+fn a_reply_stream_that_ends_without_its_answer_fails_the_call() {
+    let script = Script::start(|req| {
+        let body = req.json();
+        match body["method"].as_str() {
+            Some("initialize") => Response::json(200, &init_result(&body["id"])),
+            // An id on another stream says nothing about the one that ends.
+            Some("tools/list") => {
+                let listed = json!({"jsonrpc":"2.0","id":body["id"],"result":{"tools":[]}});
+                Response::sse(&[&format!("id: 7\ndata: {listed}\n\n")])
+            }
+            Some("tools/call") => Response::sse(&[": working\n\n"]),
+            _ => Response::empty(202),
+        }
+    });
+    let client = connect(&script.url("/mcp"), quiet()).unwrap();
+    client.list_tools().unwrap();
+    let error = client.call_tool("build", json!({})).unwrap_err();
+    assert!(
+        matches!(&error, McpError::Transport(why) if why.contains("without an answer")),
+        "{error}"
+    );
+}
+
+/// `Content-Length` ends the stream with its last byte, as fast as a server can.
+fn at_once(events: &str) -> Response {
+    Response::sse(&[events]).header("Content-Length", &events.len().to_string())
+}
+
+#[test]
+fn a_reply_stream_that_ends_right_after_its_answer_delivers_it() {
+    let script = Script::start(|req| {
+        let body = req.json();
+        let answer = match body["method"].as_str() {
+            Some("initialize") => init_result(&body["id"]),
+            Some("tools/call") => json!({"jsonrpc":"2.0","id":body["id"],"result":{"content":[]}}),
+            _ => return Response::empty(202),
+        };
+        at_once(&format!("data: {answer}\n\n"))
+    });
+    let client = connect(&script.url("/mcp"), quiet()).unwrap();
+    for _ in 0..50 {
+        client.call_tool("build", json!({})).unwrap();
+    }
+}
+
+#[test]
+fn a_reply_stream_that_ends_early_is_asked_for_the_rest_or_fails_the_call() {
+    let script = Script::start(|req| {
+        let body = req.json();
+        match body["method"].as_str() {
+            Some("initialize") => Response::json(200, &init_result(&body["id"])),
+            Some("tools/call") => {
+                let from = &body["params"]["name"];
+                at_once(&format!(
+                    "id: {}-{}\nretry: 10\ndata:\n\n",
+                    from.as_str().unwrap(),
+                    body["id"]
+                ))
+            }
+            None if req.method == "GET" => {
+                match req.header("last-event-id").unwrap().split_once('-') {
+                    Some(("resumed", id)) => at_once(&format!(
+                        "data: {}\n\n",
+                        json!({"jsonrpc":"2.0","id":id.parse::<u64>().unwrap(),"result":{"content":[]}})
+                    )),
+                    _ => Response::empty(405),
+                }
+            }
+            _ => Response::empty(202),
+        }
+    });
+    let client = connect(&script.url("/mcp"), quiet()).unwrap();
+    client.call_tool("resumed", json!({})).unwrap();
+    let error = client.call_tool("gone", json!({})).unwrap_err();
+    assert!(matches!(&error, McpError::Transport(_)), "{error}");
+}
+
+/// Servers number their questions from 0 or 1, as we number our requests.
+#[test]
+fn answering_a_question_with_the_calls_own_id_does_not_end_the_call() {
+    let answered = Arc::new(AtomicBool::new(false));
+    let seen = Arc::clone(&answered);
+    let script = Script::start(move |req| {
+        let body = req.json();
+        match body["method"].as_str() {
+            Some("initialize") => Response::json(200, &init_result(&body["id"])),
+            Some("tools/call") => {
+                let ask = json!({"jsonrpc":"2.0","id":body["id"],"method":"ping"});
+                at_once(&format!("id: 1\nretry: 10\ndata: {ask}\n\n"))
+            }
+            None if req.method == "GET" => {
+                if seen.swap(false, Ordering::SeqCst) {
+                    return Response::empty(405);
+                }
+                // Not before our answer has gone out and been taken.
+                while !seen.load(Ordering::SeqCst) {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                std::thread::sleep(Duration::from_millis(100));
+                at_once("id: 2\ndata:\n\n")
+            }
+            None => {
+                seen.store(true, Ordering::SeqCst);
+                Response::empty(202)
+            }
+            _ => Response::empty(202),
+        }
+    });
+    let client = connect(&script.url("/mcp"), quiet()).unwrap();
+    let limit = Some(Duration::from_secs(5));
+    let error = client
+        .call_tool_keyed("build", json!({}), None, None, limit)
+        .unwrap_err();
+    assert!(matches!(&error, McpError::Transport(_)), "{error}");
+}
+
+#[test]
+fn a_reply_too_large_to_read_fails_the_call_and_is_not_asked_for_again() {
+    let gets = Arc::new(AtomicUsize::new(0));
+    let seen = Arc::clone(&gets);
+    let script = Script::start(move |req| {
+        let body = req.json();
+        match body["method"].as_str() {
+            Some("initialize") => Response::json(200, &init_result(&body["id"])),
+            Some("tools/call") => at_once(&format!(
+                "id: 1\nretry: 10\ndata:\n\ndata: {}\n\n",
+                "x".repeat(9 * 1024 * 1024)
+            )),
+            None if req.method == "GET" => {
+                seen.fetch_add(1, Ordering::SeqCst);
+                Response::empty(405)
+            }
+            _ => Response::empty(202),
+        }
+    });
+    let client = connect(&script.url("/mcp"), quiet()).unwrap();
+    let error = client.call_tool("build", json!({})).unwrap_err();
+    assert!(matches!(&error, McpError::Protocol(_)), "{error}");
+    assert_eq!(gets.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+fn a_reply_that_stays_silent_times_out_and_is_not_a_lost_server() {
+    let script = Script::start(|req| {
+        let body = req.json();
+        match body["method"].as_str() {
+            Some("initialize") => Response::json(200, &init_result(&body["id"])),
+            Some("tools/call") => {
+                std::thread::sleep(Duration::from_secs(2));
+                Response::empty(202)
+            }
+            _ => Response::empty(202),
+        }
+    });
+    let options = HttpTransportOptions {
+        read_timeout: Duration::from_millis(300),
+        ..quiet()
+    };
+    let client = connect(&script.url("/mcp"), options).unwrap();
+    let error = client.call_tool("build", json!({})).unwrap_err();
+    assert!(matches!(&error, McpError::Timeout { .. }), "{error}");
 }
 
 #[test]

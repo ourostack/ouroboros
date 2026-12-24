@@ -86,25 +86,27 @@ impl SseParser {
     }
 }
 
-/// Reads events until EOF, an I/O error, an oversized event, or `on_event` returns false.
-pub fn read_events<R: BufRead>(mut reader: R, mut on_event: impl FnMut(SseEvent) -> bool) {
+/// Reads events until EOF or `on_event` returns false. An oversized event is `InvalidData`.
+pub fn read_events<R: BufRead>(
+    mut reader: R,
+    mut on_event: impl FnMut(SseEvent) -> bool,
+) -> std::io::Result<()> {
     let mut parser = SseParser::new();
     let mut buf = Vec::new();
     loop {
         buf.clear();
-        match reader.read_until(b'\n', &mut buf) {
-            Ok(0) | Err(_) => return,
-            Ok(_) => {}
+        if reader.read_until(b'\n', &mut buf)? == 0 {
+            return Ok(());
         }
         let line = String::from_utf8_lossy(&buf);
         let line = line.trim_end_matches(['\n', '\r']);
         if let Some(ev) = parser.feed_line(line)
             && !on_event(ev)
         {
-            return;
+            return Ok(());
         }
         if parser.size > MAX_EVENT_BYTES {
-            return;
+            return Err(std::io::ErrorKind::InvalidData.into());
         }
     }
 }
@@ -118,7 +120,8 @@ mod tests {
         read_events(text.as_bytes(), |e| {
             out.push(e);
             true
-        });
+        })
+        .unwrap();
         out
     }
 
@@ -151,7 +154,8 @@ mod tests {
         read_events("data: 1\n\ndata: 2\n\n".as_bytes(), |_| {
             n += 1;
             false
-        });
+        })
+        .unwrap();
         assert_eq!(n, 1);
     }
 
