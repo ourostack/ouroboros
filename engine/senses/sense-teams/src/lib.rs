@@ -17,12 +17,14 @@
 //!   conversation: a quoted or in-thread reply stays in it and carries the message it answers
 //!   as `transport_meta.reply_to` (id, and for a quote its text and author), so quoting never
 //!   starts a new session.
-//! * **Outbound.** Messages are Markdown-chunked for Teams, streamed replies are one message
-//!   edited with throttling and a guaranteed final edit, Composed UI becomes an Adaptive Card
-//!   1.5 sent on its own (numbered plain-text options as its `fallbackText`, a one-line
-//!   `summary`, and typing a number still answers), and HTTP 429/5xx map
-//!   to retryable errors while other 4xx are terminal. Replays of an idempotency key return
-//!   the original receipt. A final edit that fails goes back to the host, which retries it
+//! * **Outbound.** Messages are Markdown-chunked for Teams. A reply is streamed the way
+//!   Teams streams: `streaminfo` activities that each repeat what is on screen and add to it,
+//!   about one a second, then the finished message. Words on screen never change; if Teams
+//!   refuses or ends a stream, the final text still arrives whole. Composed UI becomes an
+//!   Adaptive Card 1.5 sent on its own (numbered plain-text options as its `fallbackText`, a
+//!   one-line `summary`, and typing a number still answers), and HTTP 429/5xx map to
+//!   retryable errors while other 4xx are terminal. Replays of an idempotency key return
+//!   the original receipt. A final that fails goes back to the host, which retries it
 //!   and, if it never lands, sends the text whole as a new message.
 //! * **Backpressure.** A saturated host answers Teams with 429 and `Retry-After`; work that
 //!   already got its 200 (attachment downloads) retries with backoff and logs loudly if it

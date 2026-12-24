@@ -161,6 +161,11 @@ impl Webhook {
     }
 
     fn dispatch(&self, act: Activity) -> Reply {
+        if act.kind == "message"
+            && let Some(id) = act.id.as_deref().filter(|id| !id.is_empty())
+        {
+            self.hub.heard(&act.conversation.id, id);
+        }
         if !act.conversation.id.is_empty()
             && let Err(e) = self.hub.remember_verified(
                 &act.conversation.id,

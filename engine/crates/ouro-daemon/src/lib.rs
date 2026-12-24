@@ -5739,7 +5739,7 @@ impl Daemon {
     }
 
     /// Runs a journaled turn with an `Arc<dyn ModelExecutor>` while forwarding live assistant
-    /// text deltas to `on_delta`.
+    /// text deltas to `on_delta`, as one running text: without the marks between its messages.
     pub fn run_turn_arc_streaming(
         &self,
         req: &TurnRequest,
@@ -5747,7 +5747,12 @@ impl Daemon {
         on_delta: &mut dyn FnMut(&str),
     ) -> Result<TurnReport> {
         let m_ref = Arc::clone(&model);
-        self.run_turn_journaled_inner(req, m_ref.as_ref(), Some(model), Some(on_delta))
+        let mut text_only = |piece: &str| {
+            if piece != ouro_core::turn::STEP_END {
+                on_delta(piece);
+            }
+        };
+        self.run_turn_journaled_inner(req, m_ref.as_ref(), Some(model), Some(&mut text_only))
     }
 
     fn deps<'a>(

@@ -659,7 +659,7 @@ fn a_long_summary_is_cut_to_one_short_line() {
 }
 
 #[test]
-fn a_streamed_answer_that_ends_in_an_approval_becomes_the_card() {
+fn an_approval_after_a_streamed_answer_is_a_card_under_it() {
     let c = chat();
     c.hear(&message(&c.fake.url, "m1", "ready to ship?"));
     let sid = Some("st-1");
@@ -675,12 +675,11 @@ fn a_streamed_answer_that_ends_in_an_approval_becomes_the_card() {
     fin.composed_ui = Some(approval());
     c.handler.outbound(fin).unwrap();
     let posts = c.fake.posts();
-    assert_eq!(posts.len(), 2, "the streamed message, then its edit");
-    let last = &posts[1];
-    assert_eq!(
-        last.method, "PUT",
-        "the streamed message turns into the card"
-    );
+    let last = posts.last().unwrap();
+    assert_eq!(last.method, "POST");
+    let chat = c.fake.chat();
+    assert_eq!(chat.len(), 2, "the words stay, the card comes under them");
+    assert!(chat[0].text == "Checking the release" && !chat[0].open);
     assert_eq!(last.body["text"], "");
     assert_eq!(last.body["summary"], summary(&approval()));
     assert_eq!(

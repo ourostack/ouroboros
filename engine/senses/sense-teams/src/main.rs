@@ -2,6 +2,7 @@
 
 use ouro_sense_sdk::telemetry::{TelemetryEvent, TelemetrySink};
 use ouro_sense_sdk::transport::{Connector, stdio_connector};
+use sense_teams::jwt::BOT_FRAMEWORK_OPENID_URL;
 use sense_teams::token::{BOT_FRAMEWORK_SCOPE, BOT_FRAMEWORK_TOKEN_URL};
 use sense_teams::{
     ClientCredentials, HttpKeySource, TeamsConfig, TeamsSense, resolve_conversations_file,
@@ -13,12 +14,14 @@ use std::sync::Arc;
 const USAGE: &str = "usage: sense-teams (--sense-socket <path> | --stdio) --token-file <path> \\
 --listen <addr:port> --app-id <id> --app-secret-file <path> --staging-dir <path> \\
 [--state-dir <path>] [--conversations-file <path>] [--allowed-tenant <id>]... \\
-[--token-url <url>]
+[--token-url <url>] [--openid-url <url>] [--allow-loopback-http]
 
 Conversation references persist to --conversations-file, else to
 <state>/senses/teams/conversations.json under --state-dir or under the bundle state
 directory of a daemon-canonical --token-file (<state>/sense-tokens/teams.token) or
---sense-socket (<state>/sense.sock).";
+--sense-socket (<state>/sense.sock).
+
+--openid-url and --allow-loopback-http let a test stand in for Microsoft on this machine.";
 
 /// Telemetry as JSON lines on stderr (stdout may carry protocol frames in `--stdio` mode).
 struct StderrSink;
@@ -44,6 +47,8 @@ struct Args {
     conversations_file: Option<PathBuf>,
     tenants: Vec<String>,
     token_url: Option<String>,
+    openid_url: Option<String>,
+    allow_loopback_http: bool,
 }
 
 fn parse(mut it: impl Iterator<Item = String>) -> Result<Args, String> {
@@ -64,6 +69,8 @@ fn parse(mut it: impl Iterator<Item = String>) -> Result<Args, String> {
             }
             "--allowed-tenant" => a.tenants.push(value("--allowed-tenant")?),
             "--token-url" => a.token_url = Some(value("--token-url")?),
+            "--openid-url" => a.openid_url = Some(value("--openid-url")?),
+            "--allow-loopback-http" => a.allow_loopback_http = true,
             other => return Err(format!("unknown argument {other}")),
         }
     }
@@ -111,8 +118,10 @@ fn run() -> Result<(), String> {
     let sense_token = read_secret(&token_file, "token")?;
     let app_secret = read_secret(&secret_file, "app secret")?;
     let token_url = a.token_url.as_deref().unwrap_or(BOT_FRAMEWORK_TOKEN_URL);
+    let openid_url = a.openid_url.as_deref().unwrap_or(BOT_FRAMEWORK_OPENID_URL);
     let mut cfg = TeamsConfig::new(&app_id, &listen, staging);
     cfg.allowed_tenants = a.tenants.clone();
+    cfg.allow_loopback_http = a.allow_loopback_http;
     cfg.conversations_file = resolve_conversations_file(
         a.conversations_file.as_deref(),
         a.state_dir.as_deref(),
@@ -124,7 +133,7 @@ fn run() -> Result<(), String> {
         cfg,
         &sense_token,
         connector,
-        Arc::new(HttpKeySource::bot_framework()),
+        Arc::new(HttpKeySource::new(openid_url)),
         Arc::new(ClientCredentials::with_endpoint(
             &app_id,
             &app_secret,

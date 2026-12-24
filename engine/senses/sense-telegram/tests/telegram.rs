@@ -267,6 +267,32 @@ fn telegram_sense_webhook_auth_inline_keyboard_streaming_and_authorized_delete()
             outcome: Ok(_)
         })
     ));
+    // A few more words, too few to edit at once, still show while the writer pauses.
+    let more = OutboundParams {
+        idempotency_key: "tg-st-1b".into(),
+        kind: OutboundKind::StreamUpdate,
+        text: "Drafting it.".into(),
+        ..s1.clone()
+    };
+    assert!(host.push(method::OUTBOUND, &more, Some(610)));
+    assert!(matches!(
+        host.recv(Duration::from_secs(2)),
+        Some(Frame::Response {
+            id: 610,
+            outcome: Ok(_)
+        })
+    ));
+    let shown = |text: &str| {
+        let calls = tg_calls.lock().unwrap();
+        calls
+            .iter()
+            .any(|(u, b)| u.ends_with("/editMessageText") && b["text"] == text)
+    };
+    let start = std::time::Instant::now();
+    while !shown("Drafting it.") && start.elapsed() < Duration::from_secs(10) {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(shown("Drafting it."), "the rest shows without a final");
     let s2 = OutboundParams {
         meta: host.meta(),
         idempotency_key: "tg-st-2".into(),

@@ -7,6 +7,7 @@ use ouro_arc::{SideEffectAttempt, SideEffectStatus, TurnStatus};
 use ouro_sense_host::runner::TurnReply;
 use ouro_sense_sdk::transport::{Connection, duplex};
 use ouro_sense_sdk::*;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 const ANSWER: &str = "Here is the whole long answer, every word of it.";
@@ -584,4 +585,159 @@ fn a_held_reply_is_offered_to_voice_again_on_reconnect() {
         status("live") == SideEffectStatus::Receipt && status("ended") == SideEffectStatus::Cleared
     });
     client.shutdown();
+}
+
+/// What a sense that draws typing and edits a message as it is written shows, as Teams does.
+fn chat_caps() -> Capabilities {
+    Capabilities {
+        streaming_edits: true,
+        typing: true,
+        ..Capabilities::default()
+    }
+}
+
+/// Each stream's kind, id and text, in the order the sense was given them.
+fn streamed(rec: &Recorder) -> Vec<(OutboundKind, String, String)> {
+    let sent = rec.outbound.lock().unwrap();
+    sent.iter()
+        .map(|p| {
+            (
+                p.kind,
+                p.stream_id.clone().unwrap_or_default(),
+                p.text.clone(),
+            )
+        })
+        .collect()
+}
+
+/// Waits for another thread to make `done` true.
+fn eventually(done: impl Fn() -> bool) -> bool {
+    let start = std::time::Instant::now();
+    while !done() && start.elapsed() < T {
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    done()
+}
+
+/// A turn that says something, calls a tool, then answers.
+fn two_step_runner() -> Arc<FnRunner> {
+    FnRunner::new(|_, on_delta| {
+        on_delta("I'll check ");
+        on_delta("the calendar.");
+        on_delta(ouro_core::turn::STEP_END);
+        on_delta("\n\n");
+        on_delta("You're free ");
+        on_delta("at noon.");
+        TurnReply::Text("You're free at noon.".into())
+    })
+}
+
+#[test]
+fn words_before_a_tool_call_are_a_finished_message_and_the_answer_is_a_new_one() {
+    let rig = rig_with(two_step_runner(), |_| {});
+    let (client, rec) = connect(&rig.host, "chat", "tok-chat", chat_caps());
+    assert!(client.wait_connected(T));
+    client.send_inbound(&dm("k1", "am I free?")).unwrap();
+    assert!(rig.host.wait_idle(T));
+    let sent = streamed(&rec);
+    let shown: Vec<_> = sent.iter().map(|(k, _, t)| (*k, t.as_str())).collect();
+    assert_eq!(
+        shown,
+        vec![
+            (OutboundKind::StreamStart, "I'll check "),
+            (OutboundKind::StreamUpdate, "I'll check the calendar."),
+            (OutboundKind::StreamFinal, "I'll check the calendar."),
+            (OutboundKind::StreamStart, "You're free "),
+            (OutboundKind::StreamUpdate, "You're free at noon."),
+            (OutboundKind::StreamFinal, "You're free at noon."),
+        ]
+    );
+    assert!(sent[..3].iter().all(|s| s.1 == sent[0].1));
+    assert!(sent[3..].iter().all(|s| s.1 == sent[3].1));
+    assert_ne!(sent[0].1, sent[3].1, "the answer is a message of its own");
+    client.shutdown();
+}
+
+#[test]
+fn someone_who_writes_twice_in_one_turn_gets_the_answer_below_what_they_wrote() {
+    let (reached, wrote) = (
+        Arc::new(AtomicBool::new(false)),
+        Arc::new(AtomicBool::new(false)),
+    );
+    let (at, go) = (reached.clone(), wrote.clone());
+    let rig = rig_with(
+        FnRunner::new(move |req, on_delta| {
+            if req.text != "am I free?" {
+                return TurnReply::Text("Noted.".into());
+            }
+            on_delta("I'll check the calendar.");
+            on_delta(ouro_core::turn::STEP_END);
+            at.store(true, Ordering::SeqCst);
+            assert!(eventually(|| go.load(Ordering::SeqCst)));
+            on_delta("You're free at noon.");
+            TurnReply::Text("You're free at noon.".into())
+        }),
+        |_| {},
+    );
+    let (client, rec) = connect(&rig.host, "chat", "tok-chat", chat_caps());
+    assert!(client.wait_connected(T));
+    client.send_inbound(&dm("k1", "am I free?")).unwrap();
+    assert!(eventually(|| reached.load(Ordering::SeqCst)));
+    client.send_inbound(&dm("k2", "for lunch, I mean")).unwrap();
+    let before = streamed(&rec);
+    wrote.store(true, Ordering::SeqCst);
+    assert!(rig.host.wait_idle(T));
+    assert_eq!(before.last().unwrap().0, OutboundKind::StreamFinal);
+    let after = streamed(&rec)[before.len()..].to_vec();
+    assert_eq!(after[0].0, OutboundKind::StreamStart);
+    assert_eq!(after[0].2, "You're free at noon.");
+    let written_before: Vec<_> = before.iter().map(|s| &s.1).collect();
+    assert!(
+        after.iter().all(|s| !written_before.contains(&&s.1)),
+        "nothing above the second message is written to again: {after:?}"
+    );
+    client.shutdown();
+}
+
+#[test]
+fn a_sense_that_shows_the_turn_itself_keeps_one_reply_through_a_tool_call() {
+    let rig = rig_with(two_step_runner(), |_| {});
+    let caps = Capabilities {
+        typing: false,
+        ..chat_caps()
+    };
+    let (client, rec) = connect(&rig.host, "chat", "tok-chat", caps);
+    assert!(client.wait_connected(T));
+    client.send_inbound(&dm("k1", "am I free?")).unwrap();
+    assert!(rig.host.wait_idle(T));
+    let sent = streamed(&rec);
+    assert!(sent.iter().all(|s| s.1 == sent[0].1), "{sent:?}");
+    let finals = sent.iter().filter(|s| s.0 == OutboundKind::StreamFinal);
+    assert_eq!(finals.count(), 1);
+    client.shutdown();
+}
+
+#[test]
+fn a_short_note_before_a_tool_call_is_shown_and_a_silent_one_is_not() {
+    for (note, shown) in [("NO", 1), ("NO_REPLY", 0)] {
+        let rig = rig_with(
+            FnRunner::new(move |_, on_delta| {
+                on_delta(note);
+                on_delta(ouro_core::turn::STEP_END);
+                TurnReply::Silent
+            }),
+            |_| {},
+        );
+        let (client, rec) = connect(&rig.host, "chat", "tok-chat", chat_caps());
+        assert!(client.wait_connected(T));
+        client.send_inbound(&dm("k1", "hi")).unwrap();
+        assert!(rig.host.wait_idle(T));
+        let sent = streamed(&rec);
+        assert_eq!(sent.len(), shown, "{note}: {sent:?}");
+        assert!(
+            sent.iter()
+                .all(|s| s.0 == OutboundKind::StreamFinal && s.2 == note)
+        );
+        client.shutdown();
+    }
 }

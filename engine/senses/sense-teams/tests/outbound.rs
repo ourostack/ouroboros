@@ -1,6 +1,5 @@
 use crate::common::*;
-use ouro_chat_sense::stream::StreamThrottle;
-use ouro_sense_sdk::telemetry::{Level, NullSink, TelemetryEvent};
+use ouro_sense_sdk::telemetry::{Level, TelemetryEvent};
 use ouro_sense_sdk::{
     AttachmentRef, ComposedUi, HostMeta, MemorySink, OutboundKind, OutboundParams, RpcError,
     SenseHandler, TypingParams, TypingState, UiAction, UiFact, UiStyle, code, now_ms,
@@ -32,6 +31,19 @@ impl Rig {
             .collect()
     }
 
+    /// Feeds the sense one frame of a stream.
+    fn feed(&self, kind: OutboundKind, key: &str, sid: &str, text: &str) {
+        self.handler
+            .outbound(params(kind, key, Some(sid), text))
+            .unwrap();
+    }
+
+    /// The chat as the person sees it: each message, and whether it is still being written.
+    fn chat(&self) -> Vec<(String, bool)> {
+        let chat = self.fake.chat().into_iter();
+        chat.map(|m| (m.text, m.open)).collect()
+    }
+
     fn puts(&self) -> usize {
         self.fake
             .posts()
@@ -42,6 +54,13 @@ impl Rig {
 }
 
 fn rig(max_chars: usize) -> Rig {
+    rig_with(OutboundConfig {
+        max_chars,
+        ..OutboundConfig::default()
+    })
+}
+
+fn rig_with(cfg: OutboundConfig) -> Rig {
     let fake = Fake::start();
     let hub = Arc::new(Hub::new());
     hub.remember(
@@ -60,16 +79,6 @@ fn rig(max_chars: usize) -> Rig {
             },
         },
     );
-    let cfg = OutboundConfig {
-        max_chars,
-        // One early edit, then nothing until the final: makes throttling observable.
-        throttle: StreamThrottle {
-            min_interval_ms: 3_600_000,
-            min_delta_chars: 1,
-            stall_ms: 15_000,
-        },
-        ..OutboundConfig::default()
-    };
     let telemetry = Arc::new(MemorySink::default());
     let handler = TeamsHandler::new(
         Arc::clone(&hub),
@@ -94,26 +103,6 @@ fn attachment(handle: &str, name: Option<&str>, mime: &str, bytes: u64) -> Attac
         name: name.map(Into::into),
         path: None,
     }
-}
-
-/// Starts a stream and leaves it unfinished, as a host that stopped feeding it would.
-fn stalled_stream(r: &Rig, sid: &str) {
-    r.handler
-        .outbound(params(
-            OutboundKind::StreamStart,
-            "st-0",
-            Some(sid),
-            "Start",
-        ))
-        .unwrap();
-    r.handler
-        .outbound(params(
-            OutboundKind::StreamUpdate,
-            "st-1",
-            Some(sid),
-            "Start of a long answer",
-        ))
-        .unwrap();
 }
 
 fn params(kind: OutboundKind, key: &str, stream: Option<&str>, text: &str) -> OutboundParams {
@@ -191,26 +180,18 @@ const SMILE: &str = r#"<span itemscope itemtype="http://schema.skype.com/Emoji" 
 fn native_emoji_reach_the_connector_on_posts_and_edits() {
     let r = rig(4000);
     r.handler.outbound(msg("one", "Thanks 🙂")).unwrap();
-    for (kind, key, text) in [
-        (OutboundKind::StreamStart, "start", ""),
-        (OutboundKind::StreamUpdate, "edit", "Hi 🙂"),
-        (OutboundKind::StreamFinal, "final", "Hi 🙂!"),
-    ] {
-        r.handler
-            .outbound(params(kind, key, Some("s"), text))
-            .unwrap();
-    }
-    let posts = r.fake.posts();
-    assert_eq!(posts.len(), 4);
-    for (post, method, expected) in [
-        (&posts[0], "POST", format!("Thanks {SMILE}")),
-        (&posts[2], "PUT", format!("Hi {SMILE}")),
-        (&posts[3], "PUT", format!("Hi {SMILE}!")),
-    ] {
-        assert_eq!(post.method, method);
+    r.feed(OutboundKind::StreamStart, "start", "s", "Hi 🙂 the");
+    r.feed(OutboundKind::StreamFinal, "final", "s", "Hi 🙂 there");
+    for post in r.fake.posts() {
         assert_eq!(post.body["textFormat"], "markdown");
-        assert_eq!(post.body["text"], expected);
     }
+    assert_eq!(
+        r.chat(),
+        [
+            (format!("Thanks {SMILE}"), false),
+            (format!("Hi {SMILE} there"), false)
+        ]
+    );
 }
 
 #[test]
@@ -331,68 +312,21 @@ fn native_emoji_count_towards_both_budgets_and_never_split_a_tag() {
     );
 }
 
+/// Its pictures would split it at `max_chars`, taking back rows already on screen.
 #[test]
-fn a_streamed_checklist_edits_then_posts_every_row_with_one_complete_picture() {
+fn a_streamed_checklist_stays_one_message_with_every_picture_whole() {
     let r = rig(4000);
-    let sid = Some("checklist");
-    r.handler
-        .outbound(params(OutboundKind::StreamStart, "start", sid, "Checking"))
-        .unwrap();
     let rows = (1..=15)
         .map(|i| format!("- ✅ Task {i}"))
-        .collect::<Vec<_>>();
-    r.handler
-        .outbound(params(
-            OutboundKind::StreamFinal,
-            "end",
-            sid,
-            &rows.join("\n"),
-        ))
-        .unwrap();
-    let posts = r.fake.posts();
-    assert_eq!(posts[1].method, "PUT");
-    assert_eq!(posts[2].method, "POST");
-    let mut expected = rows.iter();
-    for post in &posts[1..] {
-        let text = post.body["text"].as_str().unwrap();
-        assert!(text.chars().count() <= 4000);
-        for row in text.lines() {
-            let (before, picture) = row.split_once("<span ").unwrap();
-            let (picture, after) = picture.split_once("</span>").unwrap();
-            assert!(picture.contains("alt=\"✅\""));
-            assert_eq!(&format!("{before}✅{after}"), expected.next().unwrap());
-        }
-    }
-    assert!(expected.next().is_none());
-}
-
-#[test]
-fn a_late_final_updates_the_overflow_of_a_stalled_emoji_reply() {
-    let r = rig(4000);
-    let sid = Some("stalled");
-    let partial = "🙂".repeat(15);
-    r.handler
-        .outbound(params(OutboundKind::StreamStart, "start", sid, &partial))
-        .unwrap();
-    r.handler.tick(now_ms() + 60_000);
-    let stalled = r.fake.posts();
-    assert_eq!(stalled.len(), 2);
-    r.handler
-        .outbound(params(
-            OutboundKind::StreamFinal,
-            "final",
-            sid,
-            &format!("{partial} Finished."),
-        ))
-        .unwrap();
-    let posts = r.fake.posts();
-    assert_eq!(posts.len(), 3);
-    assert_eq!(posts[2].method, "PUT");
-    assert_eq!(posts[2].path, format!("{CONV_PATH}/m2"));
-    assert_eq!(
-        posts[2].body["text"],
-        format!("{} Finished.", stalled[1].body["text"].as_str().unwrap())
-    );
+        .collect::<Vec<_>>()
+        .join("\n");
+    r.feed(OutboundKind::StreamStart, "start", "list", "- ✅ Task 1");
+    r.feed(OutboundKind::StreamFinal, "end", "list", &rows);
+    let chat = r.chat();
+    assert_eq!(chat.len(), 1);
+    assert_eq!(chat[0].0.matches("alt=\"✅\"").count(), 15);
+    assert_eq!(chat[0].0.matches("</span> Task").count(), 15);
+    assert_eq!(r.puts(), 0);
 }
 
 #[test]
@@ -638,266 +572,329 @@ fn attachment_note_stands_alone_counts_the_overflow_and_trims_long_labels() {
 }
 
 #[test]
-fn stream_attachments_are_listed_once_under_the_streamed_text() {
+fn stream_attachments_are_listed_under_the_final_text() {
     let r = rig(4000);
-    let sid = Some("s-att");
-    let mut start = params(OutboundKind::StreamStart, "sa-0", sid, "Partial");
-    start.attachments = vec![attachment(
+    r.feed(OutboundKind::StreamStart, "sa-0", "s-att", "Partial");
+    let mut fin = params(
+        OutboundKind::StreamFinal,
+        "sa-f",
+        Some("s-att"),
+        "Partial answer",
+    );
+    fin.attachments = vec![attachment(
         "attachment:s:1",
         Some("one.png"),
         "image/png",
         10,
     )];
-    r.handler.outbound(start).unwrap();
-    r.handler
-        .outbound(params(
-            OutboundKind::StreamUpdate,
-            "sa-1",
-            sid,
-            "Partial answer, streamed",
-        ))
-        .unwrap();
-    // An empty final keeps the streamed text; its attachments join the earlier one.
-    let mut fin = params(OutboundKind::StreamFinal, "sa-f", sid, "");
-    fin.attachments = vec![
-        attachment("attachment:s:1", Some("one.png"), "image/png", 10),
-        attachment("attachment:s:2", Some("two.png"), "image/png", 20),
-    ];
     r.handler.outbound(fin).unwrap();
-    let last = r.fake.posts().last().unwrap().clone();
-    assert_eq!(last.method, "PUT");
-    let text = last.body["text"].as_str().unwrap();
+    let text = &r.chat()[0].0;
     assert!(
-        text.starts_with("Partial answer, streamed\n\n(2 attachments not delivered:"),
+        text.starts_with("Partial answer\n\n(1 attachment not delivered:"),
         "{text}"
     );
-    assert!(text.contains("- `one.png` (image/png, 10 B)\n- `two.png` (image/png, 20 B)"));
-    let counts: Vec<_> = r
-        .events("attachments_not_delivered")
-        .iter()
-        .map(|e| e.attrs["count"].clone())
-        .collect();
-    assert_eq!(counts, vec![json!(1), json!(1)]);
+    assert!(text.contains("- `one.png` (image/png, 10 B)"), "{text}");
+    assert_eq!(r.events("attachments_not_delivered").len(), 1);
 }
 
+/// The wire shape of Teams' own streaming: the first piece opens it, each later one holds the
+/// whole text so far at most once a second, and a message under the same stream ends it.
 #[test]
-fn stream_edits_are_throttled_and_the_final_always_lands() {
+fn a_reply_streams_the_way_teams_does_and_no_message_is_edited() {
     let r = rig(4000);
-    let sid = Some("s1");
-    let start = r
-        .handler
-        .outbound(params(OutboundKind::StreamStart, "s1-0", sid, "Hel"))
-        .unwrap();
-    assert_eq!(start.external_message_id, "m1");
-    for (i, t) in ["Hello", "Hello wor", "Hello world"].iter().enumerate() {
-        let u = r
-            .handler
-            .outbound(params(
-                OutboundKind::StreamUpdate,
-                &format!("s1-{}", i + 1),
-                sid,
-                t,
-            ))
-            .unwrap();
-        assert_eq!(u.external_message_id, "m1");
-    }
-    assert!(
-        r.fake.posts().iter().all(|p| p.method == "POST"),
-        "updates were throttled away"
-    );
+    r.hub.heard(CONV, "asked-1");
+    let sid = "s1";
+    r.feed(OutboundKind::StreamStart, "s1-0", sid, "Hel");
+    r.feed(OutboundKind::StreamUpdate, "s1-1", sid, "Hello wor");
+    r.feed(OutboundKind::StreamUpdate, "s1-2", sid, "Hello world");
+    let t = now_ms();
+    r.handler.tick(t);
+    assert_eq!(r.chat(), [("Hel".into(), true)], "a second hasn't passed");
+    r.handler.tick(t + 1_000);
+    assert_eq!(r.chat(), [("Hello world".into(), true)]);
+    r.handler.tick(t + 3_000);
+    assert_eq!(r.fake.posts().len(), 2, "nothing new to show");
     let fin = r
         .handler
         .outbound(params(
             OutboundKind::StreamFinal,
             "s1-9",
-            sid,
+            Some(sid),
             "Hello world!",
         ))
         .unwrap();
     assert_eq!(fin.external_message_id, "m1");
+    assert_eq!(r.chat(), [("Hello world!".into(), false)]);
+
     let posts = r.fake.posts();
-    assert_eq!(posts.len(), 2);
-    assert_eq!(posts[1].method, "PUT");
-    assert_eq!(posts[1].path, format!("{CONV_PATH}/m1"));
-    assert_eq!(posts[1].body["text"], "Hello world!");
-    assert_eq!(posts[1].body["id"], "m1");
+    assert_eq!(posts.len(), 3);
+    for post in &posts {
+        assert_eq!(
+            (post.method.as_str(), post.path.as_str()),
+            ("POST", CONV_PATH)
+        );
+        // Named so Teams draws it the new way; the plain address keeps it out of a thread.
+        assert_eq!(post.body["replyToId"], "asked-1");
+    }
+    let info = |i: usize| {
+        (
+            posts[i].body["type"].clone(),
+            posts[i].body["entities"][0].clone(),
+        )
+    };
+    let piece =
+        |n: u64| json!({"type": "streaminfo", "streamType": "streaming", "streamSequence": n});
+    assert_eq!(info(0), (json!("typing"), piece(1)));
+    let mut second = piece(2);
+    second["streamId"] = json!("m1");
+    assert_eq!(info(1), (json!("typing"), second));
+    assert_eq!(
+        info(2),
+        (
+            json!("message"),
+            json!({"type": "streaminfo", "streamType": "final", "streamId": "m1"})
+        )
+    );
+}
+
+/// Whatever a message is made of, each piece goes on from the last, so Teams takes them all and
+/// nobody sees words change.
+#[test]
+fn text_already_on_screen_never_changes_while_the_rest_is_written() {
+    let text = "# Plan for today\n\nTwo things 👍🏽 first\n**Bold start** and *more*\n\
+        2024 was fine\n1. one\n2. two\n\n| a | b |\n|---|---|\n| 1 | 2 |\n| 3 | 4 |\n\n\
+        ```rs\n# not a heading\nlet x = 1;\n```\n> quoted\n> more\n- item 🙂\n- last [link](https://example.test/a)";
+    let r = rig_with(OutboundConfig {
+        stream_every_ms: 0,
+        ..OutboundConfig::default()
+    });
+    let mut so_far = String::new();
+    for (i, c) in text.chars().enumerate() {
+        so_far.push(c);
+        r.feed(OutboundKind::StreamUpdate, &format!("c{i}"), "s", &so_far);
+        r.handler.tick(now_ms());
+    }
+    r.feed(OutboundKind::StreamFinal, "end", "s", text);
+    assert!(r.events("stream_piece_failed").is_empty());
+    assert_eq!(r.puts(), 0);
+    assert_eq!(
+        r.chat(),
+        [(
+            sense_teams::chunk_teams_markdown(text, 4000, 24_000).remove(0),
+            false
+        )]
+    );
+}
+
+#[test]
+fn a_channel_reply_streams_in_its_thread() {
+    let r = rig(4000);
+    for (kind, key, text) in [
+        (OutboundKind::StreamStart, "t0", "On"),
+        (OutboundKind::StreamFinal, "t1", "On it"),
+    ] {
+        let mut p = params(kind, key, Some("s"), text);
+        p.thread_id = Some("root-7".into());
+        r.handler.outbound(p).unwrap();
+    }
+    let posts = r.fake.posts();
+    assert_eq!(posts[0].path, format!("{CONV_PATH}/root-7"));
+    assert_eq!(posts[1].path, CONV_PATH, "the stream id places the rest");
+    assert!(posts.iter().all(|p| p.body["replyToId"] == "root-7"));
+}
+
+/// An organization can switch streaming off, and only some chats take it.
+#[test]
+fn a_reply_teams_will_not_stream_arrives_once_and_whole() {
+    let r = rig(4000);
+    r.fake.fail_next(403, None);
+    r.feed(OutboundKind::StreamStart, "n0", "s", "The first words");
+    r.feed(
+        OutboundKind::StreamUpdate,
+        "n1",
+        "s",
+        "The first words and more",
+    );
+    r.handler.tick(now_ms() + 5_000);
+    assert_eq!(r.fake.posts().len(), 1, "refused once, not asked again");
+    assert_eq!(r.events("stream_piece_failed")[0].attrs["http_status"], 403);
+    r.feed(
+        OutboundKind::StreamFinal,
+        "n2",
+        "s",
+        "The first words and the rest.",
+    );
+    assert_eq!(r.chat(), [("The first words and the rest.".into(), false)]);
+    assert_eq!(r.puts(), 0);
+}
+
+/// Teams ends a stream after ten minutes, and can refuse one piece of it at any time.
+#[test]
+fn a_stream_teams_cuts_off_is_finished_in_the_same_message() {
+    // Whether a piece is refused, whether the close is, and the edits it then takes.
+    for (piece, close, edits) in [(true, false, 0), (true, true, 1), (false, true, 1)] {
+        let r = rig(4000);
+        r.feed(OutboundKind::StreamStart, "c0", "s", "Half of");
+        r.feed(OutboundKind::StreamUpdate, "c1", "s", "Half of the ans");
+        for _ in 0..usize::from(piece) + usize::from(close) {
+            r.fake.fail_next_with_body(
+                403,
+                None,
+                r#"{"error":{"message":"Content stream finished due to exceeded streaming time."}}"#,
+            );
+        }
+        if piece {
+            r.handler.tick(now_ms() + 2_000);
+        }
+        let fin = params(
+            OutboundKind::StreamFinal,
+            "c2",
+            Some("s"),
+            "Half of the answer.",
+        );
+        assert_eq!(r.handler.outbound(fin).unwrap().external_message_id, "m1");
+        assert_eq!(r.chat(), [("Half of the answer.".into(), false)]);
+        assert_eq!(r.puts(), edits);
+    }
+}
+
+#[test]
+fn a_final_that_does_not_go_on_from_the_stream_still_ends_it_whole() {
+    let r = rig(4000);
+    r.feed(OutboundKind::StreamStart, "d0", "s", "One thing");
+    r.feed(OutboundKind::StreamFinal, "d1", "s", "Another thing");
+    assert_eq!(r.chat(), [("Another thing".into(), false)]);
 }
 
 #[test]
 fn stream_final_failure_is_retryable_and_a_retry_lands() {
     let r = rig(4000);
-    let sid = Some("s2");
-    r.handler
-        .outbound(params(OutboundKind::StreamStart, "s2-0", sid, "Hi"))
-        .unwrap();
+    r.feed(OutboundKind::StreamStart, "s2-0", "s2", "Hi");
     r.fake.fail_next(502, None);
-    let fin = params(OutboundKind::StreamFinal, "s2-f", sid, "Hi there");
-    assert_eq!(
-        err_of(r.handler.outbound(fin.clone())).code,
-        code::RETRYABLE
-    );
-    r.handler.outbound(fin).unwrap();
-    let posts = r.fake.posts();
-    assert_eq!(posts.last().unwrap().body["text"], "Hi there");
-    assert_eq!(posts.last().unwrap().method, "PUT");
-}
-
-#[test]
-fn stalled_stream_is_flushed_and_a_late_final_does_not_repeat_it() {
-    let r = rig(4000);
-    let sid = Some("s3");
-    r.handler
-        .outbound(params(OutboundKind::StreamStart, "s3-0", sid, "Start"))
-        .unwrap();
-    r.handler
-        .outbound(params(
-            OutboundKind::StreamUpdate,
-            "s3-1",
-            sid,
-            "Start of a long answer",
-        ))
-        .unwrap();
-    r.handler.tick(ouro_sense_sdk::now_ms() + 60_000);
-    let posts = r.fake.posts();
-    assert_eq!(posts.len(), 2, "flush edit landed");
-    assert_eq!(posts[1].body["text"], "Start of a long answer");
-    r.handler
-        .outbound(params(
-            OutboundKind::StreamFinal,
-            "s3-f",
-            sid,
-            "Start of a long answer",
-        ))
-        .unwrap();
-    assert_eq!(r.fake.posts().len(), 2, "text already on screen");
-}
-
-#[test]
-fn a_failed_final_edit_goes_back_to_the_host_and_upkeep_never_retries_it() {
-    let r = rig(4000);
-    stalled_stream(&r, "s-net");
-    // The stall flush fails once and is not tried again by upkeep.
-    r.fake.fail_next(502, None);
-    let t = now_ms() + 60_000;
-    for later in [0, 1_000, 30_000, 120_000] {
-        r.handler.tick(t + later);
-    }
-    assert_eq!(r.puts(), 1);
-    let failed = r.events("stream_flush_failed");
-    assert_eq!(failed.len(), 1);
-    assert_eq!(failed[0].attrs["http_status"], 502);
-
-    // The host's final fails as retryable, back to the host, which owns the retry...
-    r.fake.fail_next(503, None);
-    let fin = params(
-        OutboundKind::StreamFinal,
-        "net-f",
-        Some("s-net"),
-        "Start of a long answer, finished",
-    );
-    assert_eq!(
-        err_of(r.handler.outbound(fin.clone())).code,
-        code::RETRYABLE
-    );
-    r.handler.tick(t + 200_000);
-    assert_eq!(r.puts(), 2, "upkeep leaves the failed final to the host");
-    // A shutdown now must not edit it either: the host may already have sent it whole.
+    let fin = params(OutboundKind::StreamFinal, "s2-f", Some("s2"), "Hi there");
+    let err = err_of(r.handler.outbound(fin.clone()));
+    assert_eq!(err.code, code::RETRYABLE);
+    assert_eq!(r.events("stream_flush_failed")[0].attrs["http_status"], 502);
+    // The host has it now: neither upkeep nor a shutdown may finish it as well.
+    r.handler.tick(now_ms() + 60_000);
     r.handler.flush_all();
-    assert_eq!(r.puts(), 2, "shutdown leaves the failed final to the host");
-    // ...and its retry under the same key lands the whole text in the streamed message.
+    assert_eq!(r.fake.posts().len(), 2);
     r.handler.outbound(fin).unwrap();
-    let last = r.fake.posts().last().unwrap().clone();
-    assert_eq!(last.method, "PUT");
-    assert_eq!(last.body["text"], "Start of a long answer, finished");
-    assert_eq!(r.puts(), 3);
+    assert_eq!(r.chat(), [("Hi there".into(), false)]);
 }
 
 #[test]
-fn settled_streams_are_forgotten_after_ten_minutes() {
+fn a_stream_the_host_stops_feeding_is_closed_whole_and_a_late_final_goes_in_it() {
     let r = rig(4000);
-    stalled_stream(&r, "s-old");
+    r.feed(OutboundKind::StreamStart, "s3-0", "s3", "Start");
+    r.feed(
+        OutboundKind::StreamUpdate,
+        "s3-1",
+        "s3",
+        "Start of an answer",
+    );
+    let t = now_ms() + 60_000;
+    // Tried again until it lands, but no faster than Teams takes it.
+    r.fake.fail_next(429, Some(5));
+    r.handler.tick(t);
+    r.handler.tick(t + 1_000);
+    assert_eq!(r.fake.posts().len(), 2);
+    r.handler.tick(t + 5_000);
+    assert_eq!(r.chat(), [("Start of an answer".into(), false)]);
+    r.handler.tick(t + 10_000);
+    let same = params(
+        OutboundKind::StreamFinal,
+        "s3-f",
+        Some("s3"),
+        "Start of an answer",
+    );
+    r.handler.outbound(same).unwrap();
+    assert_eq!(r.fake.posts().len(), 3, "it already says so");
+}
+
+#[test]
+fn a_stream_closed_early_takes_the_rest_of_its_answer() {
+    let r = rig(4000);
+    r.feed(OutboundKind::StreamStart, "e0", "s", "Start");
+    r.handler.tick(now_ms() + 20_000);
+    r.feed(OutboundKind::StreamFinal, "e1", "s", "Start and end");
+    assert_eq!(r.chat(), [("Start and end".into(), false)]);
+}
+
+#[test]
+fn old_streams_are_forgotten_after_ten_minutes() {
+    let r = rig(4000);
+    r.feed(
+        OutboundKind::StreamStart,
+        "o0",
+        "s-old",
+        "Start of an answer",
+    );
     let t = now_ms() + 60_000;
     r.handler.tick(t);
-    assert_eq!(r.puts(), 1);
     r.handler.tick(t + 600_001);
-    // The stream is gone, so a very late final is posted as a fresh message.
-    r.handler
-        .outbound(params(
-            OutboundKind::StreamFinal,
-            "st-late",
-            Some("s-old"),
-            "Start of a long answer",
-        ))
-        .unwrap();
-    let posts = r.fake.posts();
-    assert_eq!(posts.len(), 3);
-    assert_eq!(posts[2].method, "POST");
-}
-
-#[test]
-fn shutdown_settles_open_streams() {
-    let r = rig(4000);
-    let sid = Some("s4");
-    r.handler
-        .outbound(params(OutboundKind::StreamStart, "s4-0", sid, "Half"))
-        .unwrap();
-    r.handler
-        .outbound(params(
-            OutboundKind::StreamUpdate,
-            "s4-1",
-            sid,
-            "Half a thought, finished",
-        ))
-        .unwrap();
-    r.handler.shutdown("test");
-    assert_eq!(
-        r.fake.posts().last().unwrap().body["text"],
-        "Half a thought, finished"
+    // A very late final is posted as a fresh message.
+    r.feed(
+        OutboundKind::StreamFinal,
+        "o1",
+        "s-old",
+        "Start of an answer",
     );
+    assert_eq!(r.chat().len(), 2);
 }
 
 #[test]
-fn oversized_final_edits_the_first_chunk_and_posts_the_rest() {
-    let r = rig(100);
-    let sid = Some("s5");
-    r.handler
-        .outbound(params(OutboundKind::StreamStart, "s5-0", sid, "short"))
-        .unwrap();
+fn shutdown_closes_open_streams() {
+    let r = rig(4000);
+    r.feed(OutboundKind::StreamStart, "s4-0", "s4", "Half");
+    r.feed(
+        OutboundKind::StreamUpdate,
+        "s4-1",
+        "s4",
+        "Half a thought, finished",
+    );
+    r.handler.shutdown("test");
+    assert_eq!(r.chat(), [("Half a thought, finished".into(), false)]);
+}
+
+#[test]
+fn a_reply_past_teams_size_limit_ends_its_stream_and_goes_on_below() {
+    let r = rig_with(OutboundConfig {
+        max_bytes: 100,
+        ..OutboundConfig::default()
+    });
     let long = (0..60)
         .map(|i| format!("w{i:02}"))
         .collect::<Vec<_>>()
         .join(" ");
-    r.handler
-        .outbound(params(OutboundKind::StreamFinal, "s5-f", sid, &long))
-        .unwrap();
-    let posts = r.fake.posts();
-    assert_eq!(posts[1].method, "PUT");
-    assert!(posts[2..].iter().all(|p| p.method == "POST"));
-    assert!(posts.len() >= 4);
+    r.feed(OutboundKind::StreamStart, "s5-0", "s5", "w00 w01");
+    // The second part fails once; the retry repeats nothing.
+    let fin = params(OutboundKind::StreamFinal, "s5-f", Some("s5"), &long);
+    r.fake.fail_next_after(1, 503);
+    err_of(r.handler.outbound(fin.clone()));
+    assert_eq!(r.handler.outbound(fin).unwrap().external_message_id, "m1");
+    let chat = r.chat();
+    assert!(chat.len() >= 3 && chat.iter().all(|(_, open)| !open));
+    let texts: Vec<_> = chat.into_iter().map(|(text, _)| text).collect();
+    assert_eq!(texts.join(" "), long);
 }
 
 #[test]
 fn final_without_a_known_stream_still_delivers() {
     let r = rig(4000);
-    r.handler
-        .outbound(params(
-            OutboundKind::StreamFinal,
-            "orphan",
-            Some("gone"),
-            "the answer",
-        ))
-        .unwrap();
-    let p = &r.fake.posts()[0];
-    assert_eq!(p.method, "POST");
-    assert_eq!(p.body["text"], "the answer");
-    assert_eq!(
-        err_of(
-            r.handler
-                .outbound(params(OutboundKind::StreamUpdate, "u", Some("gone"), "x"))
-        )
-        .code,
-        code::TERMINAL
-    );
+    r.feed(OutboundKind::StreamFinal, "orphan", "gone", "the answer");
+    assert_eq!(r.chat(), [("the answer".into(), false)]);
+}
+
+#[test]
+fn a_stream_needs_its_id_and_waits_while_paused() {
+    let r = rig(4000);
+    let nameless = params(OutboundKind::StreamStart, "x0", None, "hi");
+    assert_eq!(err_of(r.handler.outbound(nameless)).code, code::TERMINAL);
+    r.handler.pause(true);
+    let paused = params(OutboundKind::StreamStart, "x1", Some("s"), "hi");
+    assert_eq!(err_of(r.handler.outbound(paused)).code, code::RETRYABLE);
+    assert!(r.chat().is_empty());
 }
 
 #[test]
@@ -972,12 +969,21 @@ fn typing_keepalive_stops_on_outbound_send_and_max_duration() {
         .unwrap();
     let after_stream = r.fake.posts().len();
     assert_eq!(after_stream, before_stream + 1);
-    r.handler.tick(now + 20_000);
+    r.handler.tick(now + 8_000);
     assert_eq!(
         r.fake.posts().len(),
         after_stream,
         "stream start must stop typing keepalives"
     );
+
+    r.handler
+        .outbound(params(
+            OutboundKind::StreamFinal,
+            "ss-2",
+            Some("st-t"),
+            "Starting",
+        ))
+        .unwrap();
 
     // 3. Max duration (~120s) bounds keepalive even without TypingState::Stop.
     r.handler.typing(typing(TypingState::Start));
@@ -1195,96 +1201,32 @@ fn markdown_chunking_preserves_code_fences_links_and_byte_budget() {
 }
 
 #[test]
-fn stream_429_retry_after_backs_off_updates_and_final_still_lands() {
-    let fake = Fake::start();
-    let hub = Arc::new(Hub::new());
-    hub.remember(
-        CONV,
-        ConversationRef {
-            service_url: fake.url.clone(),
-            bot: Account {
-                id: "28:bot-1".into(),
-                name: Some("Bot".into()),
-                aad_object_id: None,
-            },
-            user: Account::default(),
-        },
-    );
-    let cfg = OutboundConfig {
-        max_chars: 4000,
-        // Allow immediate updates so we can observe 429 backoff behavior directly.
-        throttle: StreamThrottle {
-            min_interval_ms: 0,
-            min_delta_chars: 1,
-            stall_ms: 15_000,
-        },
-        ..OutboundConfig::default()
-    };
-    let handler = TeamsHandler::new(
-        Arc::clone(&hub),
-        Arc::new(BotApi::new(Arc::new(StaticToken("bot-token".into())), true)),
-        cfg,
-        Arc::new(NullSink),
-        Arc::new(ShutdownSignal::default()),
-    );
-
-    let sid = Some("s-429");
-    handler
-        .outbound(params(OutboundKind::StreamStart, "s429-0", sid, "Start"))
-        .unwrap();
-
-    // Update hits 429 with Retry-After: 5 -> returns RETRYABLE and arms backoff.
-    fake.fail_next(429, Some(5));
-    let err = err_of(handler.outbound(params(
-        OutboundKind::StreamUpdate,
-        "s429-1",
-        sid,
-        "Start plus more text",
-    )));
-    assert_eq!(err.code, code::RETRYABLE);
-    assert_eq!(err.data.unwrap()["retry_after_ms"], 5000);
-    let posts_after_429 = fake.posts().len();
-
-    // Subsequent update during backoff window does not hammer Teams.
-    handler
-        .outbound(params(
-            OutboundKind::StreamUpdate,
-            "s429-2",
-            sid,
-            "Start plus more text and even more",
-        ))
-        .unwrap();
-    assert_eq!(fake.posts().len(), posts_after_429);
-
-    // Final flush ALWAYS delivers the complete final text via PUT.
-    handler
-        .outbound(params(
-            OutboundKind::StreamFinal,
-            "s429-f",
-            sid,
-            "Final complete answer!",
-        ))
-        .unwrap();
-    let posts = fake.posts();
-    assert_eq!(posts.last().unwrap().method, "PUT");
-    assert_eq!(posts.last().unwrap().body["text"], "Final complete answer!");
+fn a_rate_limited_piece_waits_as_told_and_the_final_still_lands() {
+    let r = rig(4000);
+    r.feed(OutboundKind::StreamStart, "r0", "s", "Start");
+    r.feed(OutboundKind::StreamUpdate, "r1", "s", "Start plus more");
+    let t = now_ms() + 1_000;
+    r.fake.fail_next(429, Some(5));
+    for wait in [0, 1_000, 4_000] {
+        r.handler.tick(t + wait);
+    }
+    assert_eq!(r.fake.posts().len(), 2, "Teams is not hammered");
+    r.handler.tick(t + 5_000);
+    assert_eq!(r.chat(), [("Start plus more".into(), true)]);
+    r.feed(OutboundKind::StreamFinal, "r2", "s", "Start plus more.");
+    assert_eq!(r.chat(), [("Start plus more.".into(), false)]);
 }
 
 #[test]
-fn stream_final_supports_composed_ui_and_empty_cancel_frame() {
+fn a_card_goes_under_what_was_streamed_and_an_empty_final_ends_it_as_it_is() {
     let r = rig(4000);
-
-    // 1. StreamFinal with composed_ui edits the message with an Adaptive Card and offers options.
-    let sid = Some("s-card");
-    r.handler
-        .outbound(params(
-            OutboundKind::StreamStart,
-            "sc-0",
-            sid,
-            "Checking...",
-        ))
-        .unwrap();
-    let mut fin = params(OutboundKind::StreamFinal, "sc-f", sid, "");
+    r.feed(
+        OutboundKind::StreamStart,
+        "sc-0",
+        "s-card",
+        "Checking first",
+    );
+    let mut fin = params(OutboundKind::StreamFinal, "sc-f", Some("s-card"), "");
     fin.composed_ui = Some(ComposedUi {
         title: "Approve action?".into(),
         body: "Needs confirmation.".into(),
@@ -1297,34 +1239,26 @@ fn stream_final_supports_composed_ui_and_empty_cancel_frame() {
         }],
     });
     r.handler.outbound(fin).unwrap();
-    let posts = r.fake.posts();
-    assert_eq!(posts[1].method, "PUT");
+    assert_eq!(r.chat()[0], ("Checking first".into(), false));
+    let card = r.fake.posts().pop().unwrap();
     assert_eq!(
-        posts[1].body["attachments"][0]["contentType"],
+        card.body["attachments"][0]["contentType"],
         "application/vnd.microsoft.card.adaptive"
     );
     assert_eq!(r.hub.take_option(CONV, 1).unwrap().digest, "dg-stream");
 
-    // 2. StreamFinal with empty text (cancel/silent) flushes already-streamed latest text cleanly.
-    let sid2 = Some("s-cancel");
-    r.handler
-        .outbound(params(OutboundKind::StreamStart, "sx-0", sid2, "Partial"))
-        .unwrap();
-    r.handler
-        .outbound(params(
-            OutboundKind::StreamUpdate,
-            "sx-1",
-            sid2,
-            "Partial answer before cancel",
-        ))
-        .unwrap();
-    r.handler
-        .outbound(params(OutboundKind::StreamFinal, "sx-f", sid2, ""))
-        .unwrap();
-    let posts = r.fake.posts();
-    assert_eq!(posts.last().unwrap().method, "PUT");
-    assert_eq!(
-        posts.last().unwrap().body["text"],
-        "Partial answer before cancel"
+    r.feed(OutboundKind::StreamStart, "sx-0", "s-end", "Partial");
+    r.feed(
+        OutboundKind::StreamUpdate,
+        "sx-1",
+        "s-end",
+        "Partial answer",
     );
+    r.feed(OutboundKind::StreamFinal, "sx-f", "s-end", "");
+    assert_eq!(r.chat()[2], ("Partial answer".into(), false));
+
+    // Nothing was ever shown, so there is nothing to end.
+    r.feed(OutboundKind::StreamStart, "sy-0", "s-none", "**");
+    r.feed(OutboundKind::StreamFinal, "sy-f", "s-none", "");
+    assert_eq!(r.chat().len(), 3);
 }

@@ -1,0 +1,3 @@
+- Replies in Teams now stream the way Teams does it: the words appear as they're written and never change once they're on screen. Before, a reply was one message edited over and over, so half a sentence could sit there for a minute.
+- When your agent says something, uses a tool and then answers, Teams and Telegram now show two finished messages. Before, the first one turned into the answer, sometimes above things you had written since.
+- Telegram no longer leaves the end of a sentence out while your agent pauses.
