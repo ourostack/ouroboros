@@ -44,7 +44,7 @@ pub const THOUGHT_ONLY_PROMPT: &str = "[harness: cut off] Your last step used it
 
 /// Sent beside the results of a step whose call was cut. Told only in the call's own result, a
 /// model often gave up there (15 of 16 replays with gpt-oss-20b; none with this).
-pub const CUT_CALL_PROMPT: &str = "[harness: cut off] Your last call was cut off at the output token limit and did not run. Go on with the task from there, in smaller parts.";
+pub const CUT_CALL_PROMPT: &str = "[harness: cut off] Your last call was cut off at the output token limit and did not run, so nothing in it was saved. Go on with the task now: make that call again from its start, in smaller parts.";
 
 /// Opens the message that has a turn go on after the daemon restarted or the model failed.
 pub const GO_ON: &str = "[You were cut off before you finished. The steps you completed are saved above. Go on from there without repeating them, until they have the reply you owe.]";
