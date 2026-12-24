@@ -22,6 +22,7 @@ mod doctor_fleet;
 mod doctor_infra;
 mod doctor_report;
 mod doctor_tell;
+mod flight_cli;
 mod launchd_check;
 mod memory;
 mod memory_cli;
@@ -355,6 +356,49 @@ const COMMANDS: &[Command] = &[
         ],
         refusals: &["bundle_unreadable", "turn_not_stopped", "control_api_error"],
         example: "ouro-v2 cancel --agent me --session cli --json",
+    },
+    Command {
+        name: "flight",
+        aliases: &[],
+        summary: "Say where a flight stands on any airline (times, gates, delays, its incoming plane) and give the call that watches it until it is over",
+        effect: AxEffect::Private,
+        read_only: true,
+        protocol: false,
+        args: &[
+            Arg {
+                name: "flight",
+                description: "The flight number, as AS342",
+                required: true,
+                rest: false,
+                listed_by: None,
+            },
+            Arg {
+                name: "date",
+                description: "The day it leaves, by the departure airport's calendar, as 2026-12-24",
+                required: true,
+                rest: false,
+                listed_by: None,
+            },
+        ],
+        flags: &[
+            BUNDLE,
+            AGENT,
+            Flag::str_opt("from", "Departure airport, as TPA, for a number that flies several legs"),
+            Flag::str_opt("to", "Arrival airport, for a number with several legs from one airport"),
+            Flag::str_opt(
+                "watch",
+                "Keep looking, and print a line only when plans change, until it lands or is cancelled. Takes a name to remember what it said by; the look without this flag gives the whole call to make",
+            ),
+        ],
+        refusals: &[
+            "bundle_unreadable",
+            "not_a_flight",
+            "no_flightbyte_key",
+            "flight_not_found",
+            "which_leg",
+            "watch_ended",
+        ],
+        example: "ouro-v2 flight AS342 2026-12-24 --from TPA --agent me",
     },
     Command {
         name: "doctor",
@@ -3747,6 +3791,7 @@ fn execute(
         "down" => run_down(&daemon),
         "restart" => restart_cli::run(p, &daemon),
         "cancel" => cancel_cli::run(p, &daemon),
+        "flight" => flight_cli::run(p, &daemon, stdout),
         "doctor" if has(p, "fix") => {
             doctor_fix::run(&daemon, agent, has(p, "dry-run"), has(p, "probe"))
         }
