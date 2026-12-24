@@ -1692,7 +1692,7 @@ function parseSessionCommand(args: string[]): OuroCliCommand {
   const [sub] = cleaned
   if (!sub) throw new Error(`Usage\n${usage()}`)
 
-  if (sub === "list") return { kind: "session.list", ...(agent ? { agent } : {}) }
+  if (sub === "list") return { kind: "session.list", ...(agent ? { agent } : {}), ...(cleaned.includes("--json") ? { json: true } : {}) }
 
   throw new Error(`Usage\n${usage()}`)
 }

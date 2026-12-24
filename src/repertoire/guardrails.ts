@@ -463,7 +463,8 @@ function checkStructuralGuardrails(toolName: string, args: Record<string, string
 export const OURO_CLI_TRUST_MANIFEST: Record<string, TrustLevel> = {
   whoami: "acquaintance",
   changelog: "acquaintance",
-  "session list": "acquaintance",
+  // For an agent on ouro-v2 it prints the last message of each conversation, as `sessions` does.
+  "session list": "friend",
   "friend list": "friend",
   "friend show": "friend",
   "friend create": "friend",

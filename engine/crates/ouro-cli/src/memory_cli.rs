@@ -28,7 +28,7 @@ use ouro_arc::{
 };
 use ouro_core::redact::SecretRedactor;
 use ouro_core::{ToolCall, ToolContext, ToolExecutor, Trust};
-use ouro_daemon::{Daemon, DaemonError, DaemonTools, MemoryTools};
+use ouro_daemon::{Daemon, DaemonError, DaemonTools, MemoryTools, who_sessions_are_with};
 use ouro_mind::prompt::neutralize_turn_context_tags;
 use serde_json::{Value, json};
 use std::sync::Arc;
@@ -747,6 +747,31 @@ fn show_message(p: &Parsed, daemon: &Daemon, id: &str) -> ExecResult {
     }
 }
 
+/// Adds the channel each session is on and who it is with. The list is still worth having when
+/// the store can't say, so the caller shows the error beside it.
+fn add_who(sessions: &mut [Value], daemon: &Daemon) -> Result<(), String> {
+    let ids: Vec<String> = sessions
+        .iter()
+        .map(|s| s["id"].as_str().unwrap_or_default().to_string())
+        .collect();
+    let refs: Vec<&str> = ids.iter().map(String::as_str).collect();
+    let with = open_store(daemon).and_then(|store| match store {
+        Some(store) => {
+            who_sessions_are_with(&store, daemon.bundle().root(), &refs).map_err(|e| e.to_string())
+        }
+        None => Ok(vec![None; refs.len()]),
+    });
+    let (with, problem) = match with {
+        Ok(with) => (with, Ok(())),
+        Err(problem) => (vec![None; refs.len()], Err(problem)),
+    };
+    for ((session, id), with) in sessions.iter_mut().zip(&ids).zip(with) {
+        session["channel"] = json!(id.split_once(':').map(|(channel, _)| channel));
+        session["with"] = json!(with);
+    }
+    problem
+}
+
 fn list_sessions(p: &Parsed, daemon: &Daemon, agent: &str) -> ExecResult {
     let redactor = daemon.redactor();
     let limit = limit(p, SESSIONS_DEFAULT_LIMIT);
@@ -757,6 +782,7 @@ fn list_sessions(p: &Parsed, daemon: &Daemon, agent: &str) -> ExecResult {
     };
     let total = sessions.len();
     sessions.truncate(limit);
+    let unnamed = add_who(&mut sessions, daemon).err();
     let summary = match total {
         0 => "no saved sessions yet".to_string(),
         n => count(n, "saved session", "saved sessions"),
@@ -786,13 +812,23 @@ fn list_sessions(p: &Parsed, daemon: &Daemon, agent: &str) -> ExecResult {
                 }
                 _ => String::new(),
             };
-            lines.push(format!("  {id:<width$}  {messages}{when}{last}"));
+            let with = match (s["with"]["name"].as_str(), s["with"]["group"].as_bool()) {
+                (Some(name), Some(true)) => format!("group \"{name}\", "),
+                (Some(name), _) => format!("with {name}, "),
+                _ => String::new(),
+            };
+            lines.push(format!("  {id:<width$}  {with}{messages}{when}{last}"));
         }
         if total > sessions.len() {
             lines.push(format!(
                 "  … {} more; `--limit {}` lists them",
                 total - sessions.len(),
                 total.min(SESSIONS_MAX_LIMIT)
+            ));
+        }
+        if let Some(problem) = &unnamed {
+            lines.push(format!(
+                "  who each one is with couldn't be read: {problem}"
             ));
         }
     }
@@ -813,6 +849,7 @@ fn list_sessions(p: &Parsed, daemon: &Daemon, agent: &str) -> ExecResult {
         "limit": limit,
         "more": total > sessions.len(),
         "sessions": sessions,
+        "with_error": unnamed,
     }));
     out.next = match newest {
         Some(id) => vec![next_step(
