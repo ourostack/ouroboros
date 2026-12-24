@@ -21,14 +21,15 @@ use crate::ax::{
     AxErrorShape, AxRef, EXIT_ERROR, OutcomeBuilder, Postcondition, TOOL_NAME, did_you_mean,
     error_line, next_step, one_line,
 };
-use crate::{ExecResult, Parsed, arg, daemon_error_outcome, failure, flag};
+use crate::{ExecResult, Parsed, Usage, arg, daemon_error_outcome, failure, flag};
 use ouro_arc::{
     ArcStore, DEFAULT_MEMORY_LIMIT, KIND_OBLIGATIONS, KIND_OBLIGATIONS_INNER, MAX_MEMORY_LIMIT,
     MomentKind, Span, bundle_db_path, format_iso8601_utc,
 };
 use ouro_core::redact::SecretRedactor;
 use ouro_core::{ToolCall, ToolContext, ToolExecutor, Trust};
-use ouro_daemon::{Daemon, DaemonError, DaemonTools, MemoryTools};
+use ouro_daemon::heart::obligations::{PROMISE_KINDS, PRUNE_CLOSED_AFTER_MS};
+use ouro_daemon::{Daemon, DaemonError, DaemonTools, MemoryTools, parse_promise_ref};
 use ouro_mind::prompt::neutralize_turn_context_tags;
 use serde_json::{Value, json};
 use std::sync::Arc;
@@ -227,15 +228,19 @@ fn no_store(
     finish(out, &text, redactor)
 }
 
-/// Runs the agent's own `recall_memory` tool over `store` at family trust (this CLI is run by the
-/// bundle's owner) and returns its reply, which the tool has already redacted.
-fn recall(daemon: &Daemon, agent: &str, store: ArcStore, input: Value) -> Result<Value, String> {
-    let tools = MemoryTools::new(
+fn memory_tools(daemon: &Daemon, store: ArcStore) -> MemoryTools {
+    MemoryTools::new(
         daemon.bundle().root().to_path_buf(),
         Arc::new(store),
         daemon.clock(),
         daemon.redactor(),
-    );
+    )
+}
+
+/// Runs the agent's own `recall_memory` tool over `store` at family trust (this CLI is run by the
+/// bundle's owner) and returns its reply, which the tool has already redacted.
+fn recall(daemon: &Daemon, agent: &str, store: ArcStore, input: Value) -> Result<Value, String> {
+    let tools = memory_tools(daemon, store);
     let call = ToolCall {
         id: CLI_SESSION.into(),
         name: "recall_memory".into(),
@@ -430,8 +435,227 @@ fn as_count(value: &Value) -> usize {
         .unwrap_or(0)
 }
 
-/// `ouro-v2 obligations [--status pending|closed|all] [--friend <friend>] [--limit N]`.
-pub(crate) fn obligations(p: &Parsed, daemon: &Daemon, agent: &str) -> ExecResult {
+/// `ouro-v2 obligations [--show <id> | --status pending|closed|all --friend <friend> --limit N]`.
+pub(crate) fn obligations(p: &Parsed, daemon: &Daemon, agent: &str) -> Result<ExecResult, Usage> {
+    let Some(id) = flag(p, "show") else {
+        return Ok(list_promises(p, daemon, agent));
+    };
+    if let Some(narrows) = ["status", "friend", "limit"]
+        .into_iter()
+        .find(|name| flag(p, name).is_some())
+    {
+        return Err(Usage {
+            thing: format!("--{narrows}"),
+            problem: format!("--{narrows} narrows the list, and --show shows one promise"),
+            fix: format!("drop --{narrows} to show the promise, or drop --show to list promises"),
+            valid: vec!["--show <promise-id>".into(), format!("--{narrows} <value>")],
+        });
+    }
+    Ok(show_promise(p, daemon, id))
+}
+
+/// A record's time as text: ISO text as it is, epoch milliseconds (which v1 wrote) as ISO.
+fn when(value: &Value) -> Option<String> {
+    match value {
+        Value::String(at) if !at.trim().is_empty() => Some(one_line(at)),
+        Value::Number(ms) => ms.as_u64().map(format_iso8601_utc),
+        _ => None,
+    }
+}
+
+/// `label: text`, every line after the first indented under it.
+fn labelled(label: &str, text: &str) -> String {
+    let lines: Vec<String> = text
+        .lines()
+        .map(one_line)
+        .filter(|line| !line.is_empty())
+        .collect();
+    format!("  {label}: {}", lines.join("\n    "))
+}
+
+/// What a promise's record says, one labelled line for each thing it has.
+fn promise_lines(shown: &Value) -> Vec<String> {
+    let record = &shown["record"];
+    let mut lines = vec![format!("{}:", shown["cite"].as_str().unwrap_or_default())];
+    let mut say = |label: &str, text: Option<String>| {
+        if let Some(text) = text.filter(|text| !text.trim().is_empty()) {
+            lines.push(labelled(label, &text));
+        }
+    };
+    let text = |value: &Value| value.as_str().map(str::to_string);
+    let promise = text(&shown["promise"]);
+    let words = text(&record["words"]).filter(|words| Some(words) != promise.as_ref());
+    say("Promise", promise);
+    say("Asked for, in their words", words);
+    let to = match shown["friend"]["id"].as_str() {
+        Some("self") => Some("itself".to_string()),
+        id => shown["friend"]["name"].as_str().or(id).map(str::to_string),
+    };
+    say("To", to);
+    for step in record["steps"].as_array().into_iter().flatten() {
+        let step_text = step["step"].as_str().unwrap_or_default();
+        match step["done"].as_str() {
+            Some(done) => say("Step done", Some(format!("{step_text} ({done})"))),
+            None => say("Step left", Some(step_text.to_string())),
+        }
+    }
+    say("Made", when(&record["createdAt"]));
+    let channel = text(&record["origin"]["channel"]).filter(|channel| channel != "session");
+    say(
+        "In conversation",
+        text(&record["origin"]["key"]).map(|key| match channel {
+            Some(channel) if !key.starts_with(&channel) => format!("{key}, on {channel}"),
+            _ => key,
+        }),
+    );
+    say("Due", when(&record["dueAt"]));
+    let open = shown["open"] != json!(false);
+    say(
+        "Kept by",
+        match shown["kept_by"]["how"].as_str() {
+            Some(how) if open && shown["kept_by"]["state"] == "gone" => {
+                Some(format!("nothing now: {how}"))
+            }
+            Some(how) => Some(how.to_string()),
+            None => open.then(|| "nothing is set to keep it".to_string()),
+        },
+    );
+    say(
+        "Answer goes to",
+        text(&record["returnTarget"]).map(|target| target.replace('-', " ")),
+    );
+    say("Next", text(&record["nextAction"]));
+    say(
+        "Latest note",
+        text(&record["latestNote"]).or_else(|| text(&record["note"])),
+    );
+    say("Delivered", when(&record["returnedAt"]));
+    say("Evidence", text(&record["returnEvidenceRef"]));
+    say(
+        "Closed",
+        ["closedAt", "fulfilledAt", "cancelledAt"]
+            .iter()
+            .find_map(|at| when(&record[*at]))
+            .filter(|_| !open),
+    );
+    lines
+}
+
+/// One promise in full.
+fn show_promise(p: &Parsed, daemon: &Daemon, requested: &str) -> ExecResult {
+    let redactor = daemon.redactor();
+    let scope = bundle_scope(p, daemon);
+    let list = format!("{TOOL_NAME} obligations --status all{scope}");
+    let not_found = |problem: String, fix: String, valid: Vec<String>| {
+        let mut out = failure("obligations", "obligation_not_found", problem, fix);
+        if let Some(error) = out.error.as_mut() {
+            error.thing = format!("--show {requested}");
+            error.valid = Some(valid);
+        }
+        finish(out, "", &redactor)
+    };
+    let id = match parse_promise_ref(requested) {
+        Ok(id) => id,
+        Err(problem) => {
+            return not_found(
+                problem,
+                format!("run `{list}` and pass one of the promise ids it lists"),
+                Vec::new(),
+            );
+        }
+    };
+    let store = match open_store(daemon) {
+        Ok(Some(store)) => store,
+        Ok(None) => {
+            return not_found(
+                format!(
+                    "no promise has the id `{id}`: there is no memory store yet (no state/ouro.db)"
+                ),
+                format!(
+                    "run `{TOOL_NAME} migrate-arc{scope}` to create it with any v1 records, then `{list}`"
+                ),
+                Vec::new(),
+            );
+        }
+        Err(problem) => {
+            return finish(store_failure("obligations", problem, daemon), "", &redactor);
+        }
+    };
+    let ids: Result<Vec<String>, String> = PROMISE_KINDS
+        .iter()
+        .map(|kind| store.list(kind).map_err(|e| e.to_string()))
+        .collect::<Result<Vec<_>, _>>()
+        .map(|lanes| lanes.into_iter().flatten().map(|r| r.id).collect());
+    let shown = match memory_tools(daemon, store).promise(&id) {
+        Ok(shown) => shown,
+        Err(problem) => {
+            return finish(store_failure("obligations", problem, daemon), "", &redactor);
+        }
+    };
+    let Some(shown) = shown else {
+        let ids = match ids {
+            Ok(ids) => ids,
+            Err(problem) => {
+                return finish(store_failure("obligations", problem, daemon), "", &redactor);
+            }
+        };
+        let known: Vec<&str> = ids.iter().map(String::as_str).collect();
+        let fix = match did_you_mean(&id, &known) {
+            Some(close) => format!(
+                "run `{TOOL_NAME} obligations --show {}{scope}` for the closest id, or `{list}` to list them",
+                shell_word(&close)
+            ),
+            None if ids.is_empty() => "this agent has no promises, open or closed".into(),
+            None => format!("run `{list}` and pass one of the promise ids it lists"),
+        };
+        let days = PRUNE_CLOSED_AFTER_MS / 86_400_000;
+        let problem =
+            format!("no promise has the id `{id}`; one is deleted {days} days after it closes");
+        let valid = ids.into_iter().take(VALID_SESSIONS).collect();
+        return not_found(problem, fix, valid);
+    };
+    let state = match shown["open"].as_bool() {
+        Some(false) => "closed",
+        _ => "open",
+    };
+    let mut out = OutcomeBuilder::done("obligations", format!("promise `{id}`, {state}"));
+    out.target = Some(AxRef {
+        kind: "obligation".into(),
+        id: id.clone(),
+        name: shown["promise"]
+            .as_str()
+            .map(|text| clip(text, QUOTE_CHARS)),
+    });
+    out.postcondition = Postcondition {
+        checked: true,
+        holds: Some(true),
+        how: "read the promise's record in state/ouro.db, and the card or scheduled task that keeps it; secrets redacted".into(),
+    };
+    let session = shown["record"]["origin"]["key"]
+        .as_str()
+        .map(|key| daemon.canonical_session(key).into_owned())
+        .filter(|session| {
+            let saved = saved_sessions(daemon).unwrap_or_default();
+            saved.iter().any(|s| s["id"] == session.as_str())
+        });
+    let text = promise_lines(&shown).join("\n");
+    out.data = Some(shown);
+    out.next = session
+        .map(|session| {
+            next_step(
+                format!(
+                    "{TOOL_NAME} sessions --show {}{scope} --json",
+                    shell_word(&session)
+                ),
+                "read the conversation it was made in",
+            )
+        })
+        .into_iter()
+        .collect();
+    finish(out, &text, &redactor)
+}
+
+fn list_promises(p: &Parsed, daemon: &Daemon, agent: &str) -> ExecResult {
     let redactor = daemon.redactor();
     let status = flag(p, "status").unwrap_or("pending");
     let friend = flag(p, "friend").map(str::trim);
@@ -572,7 +796,7 @@ pub(crate) fn obligations(p: &Parsed, daemon: &Daemon, agent: &str) -> ExecResul
         "count": n,
         "more": more,
         "db_present": true,
-        "obligations": promises,
+        "obligations": &promises,
     }));
     out.next = Vec::new();
     match more {
@@ -585,6 +809,15 @@ pub(crate) fn obligations(p: &Parsed, daemon: &Daemon, agent: &str) -> ExecResul
             "narrow the list to one friend's promises",
         )),
         _ => {}
+    }
+    if let Some(id) = promises.first().and_then(|promise| promise["id"].as_str()) {
+        out.next.push(next_step(
+            format!(
+                "{TOOL_NAME} obligations --show {}{scope} --json",
+                shell_word(id)
+            ),
+            "see the newest one in full",
+        ));
     }
     if n == 0 && status == "pending" {
         let friend_flag = friend

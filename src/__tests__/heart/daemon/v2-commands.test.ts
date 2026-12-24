@@ -189,7 +189,7 @@ describe("commands ouro-v2 does", () => {
   it.each([
     [["session", "list"], "ouro sessions --agent slugger"],
     [["attention"], "ouro obligations --agent slugger"],
-    [["attention", "show", "ro-1"], "ouro obligations --agent slugger"],
+    [["attention", "show", "ro-1"], "ouro obligations --show ro-1 --agent slugger"],
     [["attention", "history"], "ouro obligations --status all --agent slugger"],
     [["thoughts"], "ouro sessions --agent slugger"],
     [["thoughts", "--json"], "ouro sessions --agent slugger"],

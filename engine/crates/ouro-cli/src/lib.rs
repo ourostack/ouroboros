@@ -769,7 +769,7 @@ const COMMANDS: &[Command] = &[
     Command {
         name: "obligations",
         aliases: &["promises"],
-        summary: "List the promises the agent made, open ones by default, newest first, optionally to one friend",
+        summary: "List the promises the agent made, open ones by default, newest first, optionally to one friend, or show one in full",
         effect: AxEffect::Private,
         read_only: true,
         protocol: false,
@@ -777,6 +777,11 @@ const COMMANDS: &[Command] = &[
         flags: &[
             BUNDLE,
             AGENT,
+            Flag::str_opt(
+                "show",
+                "Show this promise in full instead of the list: the id the list gives, or its whole `[obligation:…]` tag",
+            )
+            .shown_as("promise-id"),
             Flag::enum_opt(
                 "status",
                 &["pending", "closed", "all"],
@@ -799,6 +804,7 @@ const COMMANDS: &[Command] = &[
             "arc_store_error",
             "friend_not_found",
             "friend_ambiguous",
+            "obligation_not_found",
         ],
         example: "ouro-v2 obligations --friend jordan --json",
     },
@@ -4786,7 +4792,7 @@ fn execute(
             }
         }
         "memory search" => memory_cli::search(p, &daemon, &agent),
-        "obligations" => memory_cli::obligations(p, &daemon, &agent),
+        "obligations" => memory_cli::obligations(p, &daemon, &agent)?,
         "sessions" => memory_cli::sessions(p, &daemon, &agent),
         "friction add" => memory_cli::friction_add(p, &daemon, &agent),
         "backup" => backup_cli::backup(p, &daemon, &agent)?,
