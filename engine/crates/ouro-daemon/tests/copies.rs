@@ -203,6 +203,11 @@ impl World {
         self.dir.path().join(machine).join("twin.ouro")
     }
 
+    /// The home folder of the person whose Messages `machine` may have.
+    fn home(&self, machine: &str) -> PathBuf {
+        self.dir.path().join(format!("{machine}-h"))
+    }
+
     fn bundle(&self, machine: &str) {
         let root = self.root(machine);
         std::fs::create_dir_all(root.join("habits")).unwrap();
@@ -271,7 +276,8 @@ impl World {
         let mut daemon = Daemon::open(&root)
             .unwrap()
             .with_clock(clock.clone())
-            .with_machine(id);
+            .with_machine(id)
+            .with_messages_home(&self.home(machine));
         if let Some(limit) = self.mcp_limit {
             daemon = daemon.with_tools(Box::new(slow_mcp(&root, limit)));
         }
@@ -3715,7 +3721,7 @@ fn tool_by(daemon: &Arc<Daemon>, tool: &str, input: &Value) -> Result<Value, Str
     if result["is_error"] == true {
         return Err(text.into());
     }
-    Ok(serde_json::from_str(text).unwrap())
+    Ok(serde_json::from_str(text).unwrap_or_else(|_| text.into()))
 }
 
 #[cfg(unix)]
@@ -4787,5 +4793,146 @@ mod reading {
         let _teams = w.teams_on(&first);
         until_sent(&w, &[&first, &second], asked).unwrap();
         assert_eq!(notes(&first), 1);
+    }
+}
+
+/// What only one of the machines has: a Find My that shows people, and a person's own Messages.
+#[cfg(unix)]
+mod only_one_has {
+    use super::*;
+    use ouro_sense_sdk::{ActionName, ActionRequest, ActionResult};
+    use std::io::BufRead;
+
+    /// A Find My: what it was asked, and what it answers.
+    #[derive(Clone)]
+    struct FindMy(Arc<Mutex<Vec<Value>>>, Arc<Mutex<Result<Value, RpcError>>>);
+
+    impl SenseHandler for FindMy {
+        fn outbound(&self, _: OutboundParams) -> Result<DeliveryReceipt, RpcError> {
+            Err(RpcError::new(code::UNSUPPORTED, "not in this test"))
+        }
+        fn execute_action(&self, req: &ActionRequest) -> ActionResult {
+            self.0.lock().unwrap().push(req.args.clone());
+            match self.1.lock().unwrap().clone() {
+                Ok(found) => ActionResult::ok(&req.request_id, found),
+                Err(e) => ActionResult::error(&req.request_id, e),
+            }
+        }
+    }
+
+    /// Asks `from` for `tool`, in a turn.
+    fn asks(from: &Copy, tool: &'static str, input: Value) -> JoinHandle<Result<Value, String>> {
+        let daemon = Arc::clone(&from.daemon);
+        std::thread::spawn(move || tool_by(&daemon, tool, &input))
+    }
+
+    #[test]
+    fn a_person_is_found_from_either_machine_by_the_one_that_can_look() {
+        let w = World::new();
+        let (mut first, second) = (w.start("mini"), w.start("studio"));
+        let live = json!({"place": "the park", "status": "Now", "source": "Find My app"});
+        let find_my = FindMy(Arc::default(), Arc::new(Mutex::new(Ok(live))));
+        let can = Capabilities {
+            actions: vec![ActionName::PersonLocate.as_str().into()],
+            ..Capabilities::default()
+        };
+        let sense = w.connect_as("imessage", &first, can, Arc::new(find_my.clone()));
+        std::mem::replace(&mut first.sense, sense).shutdown();
+        while !first.host.offers("imessage", ActionName::PersonLocate) {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let up = [&first, &second];
+        w.pass(MINUTE, &up);
+        let who = json!({"friend_id": "asker"});
+
+        let out = until_sent(&w, &up, asks(&second, "whereabouts", who.clone())).unwrap();
+        assert_eq!(
+            (&out["place"], &out["on"]),
+            (&json!("the park"), &json!("mini"))
+        );
+        assert_eq!(out["person"], "Asker", "{out}");
+        assert_eq!(find_my.0.lock().unwrap().len(), 1);
+        // The one that can look asks nobody else.
+        let out = tool_on(&first, "whereabouts", who.clone()).unwrap();
+        assert!(out["on"].is_null() && out["place"] == "the park", "{out}");
+
+        // Its reason comes back, and it doesn't ask in turn.
+        *find_my.1.lock().unwrap() = Err(RpcError::new(code::TERMINAL, "it lists nobody"));
+        let asked = asks(&second, "whereabouts", who.clone());
+        let why = until_sent(&w, &up, asked).unwrap_err();
+        assert!(
+            why.contains("mini said: no place for Asker: it lists nobody"),
+            "{why}"
+        );
+        assert_eq!(left_of_calls(&w), "");
+
+        // One that is away may still have it, so that is said.
+        w.pass(5 * MINUTE, &[&second]);
+        let why = tool_on(&second, "whereabouts", who.clone()).unwrap_err();
+        assert!(
+            why.contains("mini can't be asked: it was last heard"),
+            "{why}"
+        );
+
+        // A machine whose sense is only down isn't passed over in silence.
+        w.pass(MINUTE, &up);
+        first.sense.shutdown();
+        while first.host.is_connected("imessage") {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        w.clock.advance(MINUTE);
+        first.copies.beat();
+        second.copies.beat();
+        let why = tool_on(&second, "whereabouts", who).unwrap_err();
+        assert!(why.contains("mini's iMessage sense can't look"), "{why}");
+    }
+
+    #[test]
+    fn a_persons_chats_are_read_from_either_machine_on_the_one_that_has_them() {
+        let w = World::new();
+        let folder = w.home("mini").join(".ouro-cli/imsg");
+        std::fs::create_dir_all(&folder).unwrap();
+        let imsg = std::os::unix::net::UnixListener::bind(folder.join("imsg.sock")).unwrap();
+        std::thread::spawn(move || {
+            for stream in imsg.incoming() {
+                let mut stream = stream.unwrap();
+                let mut line = String::new();
+                BufReader::new(&stream).read_line(&mut line).unwrap();
+                let chat = json!({"id": 7, "display_name": "Ski trip", "participants": ["Pat"]});
+                writeln!(stream, "{}", json!({"result": {"chats": [chat]}})).unwrap();
+            }
+        });
+        // The other's Messages are the agent's own.
+        let own = w.home("studio").join("Library/Messages");
+        std::fs::create_dir_all(&own).unwrap();
+        std::fs::write(own.join("chat.db"), "").unwrap();
+        let (first, second) = (w.start("mini"), w.start("studio"));
+        let up = [&first, &second];
+        w.pass(MINUTE, &up);
+
+        let out = until_sent(&w, &up, asks(&second, "read_chat", json!({}))).unwrap();
+        let out = out.as_str().unwrap();
+        assert!(
+            out.starts_with("Read on mini") && out.contains("chat 7: \"Ski trip\""),
+            "{out}"
+        );
+        let here = tool_on(&first, "read_chat", json!({})).unwrap();
+        assert!(!here.as_str().unwrap().contains("Read on"), "{here}");
+        // What the reader says of a chat it doesn't have is about that machine.
+        let asked = asks(&second, "read_chat", json!({"chat": "book club"}));
+        let why = until_sent(&w, &up, asked).unwrap_err();
+        assert!(
+            why.starts_with("mini said: no chat on this Mac is called"),
+            "{why}"
+        );
+        assert!(!why.contains("sqlite3"), "{why}");
+        assert_eq!(left_of_calls(&w), "");
+
+        w.pass(5 * MINUTE, &[&second]);
+        let why = tool_on(&second, "read_chat", json!({})).unwrap_err();
+        assert!(
+            why.starts_with("mini can't be asked: it was last heard"),
+            "{why}"
+        );
     }
 }

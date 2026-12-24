@@ -74,6 +74,8 @@ pub enum For {
     CancelScheduledTask,
     PeekSession,
     SteerSession,
+    Whereabouts,
+    ReadChat,
 }
 
 impl For {
@@ -84,12 +86,20 @@ impl For {
             Self::CancelScheduledTask => "cancel_scheduled_task",
             Self::PeekSession => "peek_session",
             Self::SteerSession => "steer_session",
+            Self::Whereabouts => "whereabouts",
+            Self::ReadChat => "read_chat",
         }
     }
 
     /// Whether making the same call twice does no more than making it once, whatever senses are up.
     fn is_safe_again(self) -> bool {
         !matches!(self, Self::SendMessage | Self::VoiceCall)
+    }
+
+    /// Whether it can take a minute (a phone rings, Find My opens, a chat is long), which no other
+    /// call waits for.
+    fn is_slow(self) -> bool {
+        matches!(self, Self::VoiceCall | Self::Whereabouts | Self::ReadChat)
     }
 
     /// That it certainly didn't happen, and why.
@@ -184,7 +194,7 @@ pub struct SessionMachine {
     pub cant: Option<String>,
 }
 
-/// Why another machine didn't read or steer a session.
+/// Why another machine didn't do what it was asked.
 pub struct NotThere {
     pub why: String,
     /// It answered, and that is what it said.
@@ -232,9 +242,9 @@ pub(super) struct Calls {
     answers: Mutex<HashMap<(String, u64), (Answer, bool)>>,
     /// The files of the calls to make, by the call's id: `None` while they come down.
     files: Mutex<HashMap<String, Option<Files>>>,
-    /// The calls being phoned now, by id.
-    phoning: Mutex<HashSet<String>>,
-    /// Some files came down, or a phone call has its answer, since the last look.
+    /// The slow calls being made now, by id.
+    slow: Mutex<HashSet<String>>,
+    /// Some files came down, or a slow call has its answer, since the last look.
     look_now: AtomicBool,
 }
 
@@ -313,16 +323,36 @@ impl Copies {
         input: &Value,
         cancel: &CancelToken,
     ) -> Result<Value, NotThere> {
+        let said = self.ask_there(tool, to, has, session, trust, input, cancel)?;
+        let mut said: Value = serde_json::from_str(&said).map_err(|e| NotThere {
+            why: e.to_string(),
+            said: true,
+        })?;
+        said["on"] = json!(to.1);
+        Ok(said)
+    }
+
+    /// What `tool` says on the machine `to`.
+    #[allow(clippy::too_many_arguments)]
+    fn ask_there(
+        &self,
+        tool: For,
+        to: (&str, &str),
+        has: &str,
+        session: &str,
+        trust: Trust,
+        input: &Value,
+        cancel: &CancelToken,
+    ) -> Result<String, NotThere> {
         let on = to.1;
-        let answered = |why: String| NotThere { why, said: true };
         let why = match self.ask_once(tool, to, session, trust, input, cancel) {
-            End::Said(Ok(said)) => {
-                let said = serde_json::from_str(&said);
-                let mut said: Value = said.map_err(|e| answered(e.to_string()))?;
-                said["on"] = json!(on);
-                return Ok(said);
+            End::Said(Ok(said)) => return Ok(said),
+            End::Said(Err(e)) => {
+                return Err(NotThere {
+                    why: format!("{on}{has} said: {}", e.why),
+                    said: true,
+                });
             }
-            End::Said(Err(e)) => return Err(answered(format!("{on}{has} said: {}", e.why))),
             End::Never(why) => format!("{on}{has} couldn't be asked ({why})"),
             End::Paused | End::Silent if tool == For::SteerSession => format!(
                 "{on}{has} hasn't said whether it passed this on, so it may have. Look with \
@@ -334,6 +364,54 @@ impl Copies {
         Err(NotThere { why, said: false })
     }
 
+    /// What `tool` says on another machine that has what it reads, and that machine's name; or
+    /// why none did, which is empty when none has it.
+    pub fn ask_elsewhere(
+        &self,
+        tool: For,
+        session: &str,
+        trust: Trust,
+        input: &Value,
+        cancel: &CancelToken,
+    ) -> Result<(String, String), String> {
+        let (mut able, mut why) = (Vec::new(), Vec::new());
+        let now = self.clock.now_ms();
+        let state = lock(&self.state);
+        let recent = |p: &&Peer| now.saturating_sub(p.moved_ms) < FORGOTTEN;
+        for p in state.peers.values().filter(recent) {
+            let name = &p.note.name;
+            let has = p.note.answers.as_ref();
+            if has.is_some_and(|tools| !tools.iter().any(|t| t == tool.tool())) {
+                // Its iMessage sense is what looks in Find My.
+                if tool == For::Whereabouts && p.senses.contains_key("imessage") {
+                    why.push(format!("{name}'s iMessage sense can't look in Find My now"));
+                }
+            } else if let Some(quiet) = p.quiet(now) {
+                why.push(format!("{name} can't be asked: {quiet}"));
+            } else if has.is_none() {
+                why.push(format!(
+                    "{name}'s Ouro is too old to say whether it can answer; update it there"
+                ));
+            } else {
+                able.push((p.note.machine.clone(), name.clone()));
+            }
+        }
+        why.extend(state.cant_tell(now).map(|unread| {
+            format!("what another of your machines says can't be read here ({unread})")
+        }));
+        drop(state);
+        for (id, name) in able {
+            if cancel.is_cancelled() {
+                break;
+            }
+            match self.ask_there(tool, (&id, &name), "", session, trust, input, cancel) {
+                Ok(said) => return Ok((name, said)),
+                Err(e) => why.push(e.why),
+            }
+        }
+        Err(why.join("; "))
+    }
+
     /// The agent's other machines, and whether each can be asked about its sessions.
     pub fn session_machines(&self) -> Vec<SessionMachine> {
         let (state, now) = (lock(&self.state), self.clock.now_ms());
@@ -343,16 +421,10 @@ impl Copies {
             .map(|p| SessionMachine {
                 machine: p.note.machine.clone(),
                 name: p.note.name.clone(),
-                cant: if !p.alive(now) {
-                    let ago = now.saturating_sub(p.moved_ms) / MINUTE;
-                    Some(format!("it was last heard {ago} minutes ago"))
-                } else if !p.note.takes_session_calls {
-                    Some(
-                        "its Ouro is too old to read or steer a session for another machine".into(),
-                    )
-                } else {
-                    None
-                },
+                cant: p.quiet(now).or_else(|| {
+                    let old = "its Ouro is too old to read or steer a session for another machine";
+                    (!p.note.takes_session_calls).then(|| old.into())
+                }),
             })
             .collect()
     }
@@ -861,11 +933,7 @@ impl Copies {
         now: u64,
     ) -> Result<(String, String), String> {
         let state = lock(&self.state);
-        let cant_tell = if now.saturating_sub(state.read_ms) >= SILENT {
-            Some(NOTES_OUT_OF_REACH)
-        } else {
-            (!state.unread.is_empty()).then_some(COPY_UNREADABLE)
-        };
+        let cant_tell = state.cant_tell(now);
         let has = |p: &&Peer| p.note.senses.iter().any(|s| s == sense);
         let up = state.peers.values().filter(has).filter(|p| p.alive(now));
         let (able, old): (Vec<_>, Vec<_>) = up.partition(|p| {
@@ -935,12 +1003,11 @@ impl Copies {
             let answer = match given {
                 Some((_, true)) => continue,
                 Some((answer, false)) => answer,
-                // It rings for most of a minute, and no other call waits for that.
-                None if call.tool == For::VoiceCall => {
-                    let begun = lock(&self.calls.phoning).insert(call.id.clone());
+                None if call.tool.is_slow() => {
+                    let begun = lock(&self.calls.slow).insert(call.id.clone());
                     // One may have ended since the look above, and said nobody was called.
                     if begun && lock(&self.calls.answers).contains_key(&this) {
-                        lock(&self.calls.phoning).remove(&this.0);
+                        lock(&self.calls.slow).remove(&this.0);
                     } else if begun {
                         let daemon = Arc::clone(&daemon);
                         std::thread::spawn(move || {
@@ -951,7 +1018,7 @@ impl Copies {
                                 lock(&copies.calls.answers).insert(this.clone(), (answer, false));
                                 copies.calls.look_now.store(true, Ordering::SeqCst);
                             }
-                            lock(&copies.calls.phoning).remove(&this.0);
+                            lock(&copies.calls.slow).remove(&this.0);
                         });
                     }
                     continue;
