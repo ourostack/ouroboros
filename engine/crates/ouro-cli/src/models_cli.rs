@@ -449,23 +449,13 @@ fn code_and_fix(error: &SwitchError, root: &Path, asked: &Switch) -> (&'static s
             "model_not_offered",
             format!("pick one it lists: `{TOOL_NAME} models --bundle {bundle}`"),
         ),
-        SwitchError::NoCredential { provider } => {
-            // `ouro auth` saves to the agent's vault, and only Copilot's credential is read from it.
-            let sign_in = if provider == "github-copilot" {
-                format!(
-                    "sign in with `ouro auth --agent {} --provider {provider}`, or ",
-                    shell_word(&root.file_stem().unwrap_or_default().to_string_lossy())
-                )
-            } else {
-                String::new()
-            };
-            (
-                "credential_required",
-                format!(
-                    "{sign_in}pipe its credential into `{TOOL_NAME} auth --bundle {bundle} --provider {provider} --credential-stdin`, then run the same command again"
-                ),
-            )
-        }
+        SwitchError::NoCredential { provider } => (
+            "credential_required",
+            format!(
+                "sign in with `ouro auth --agent {} --provider {provider}`, or pipe a key into `{TOOL_NAME} auth --bundle {bundle} --provider {provider} --credential-stdin`, then run the same command again",
+                shell_word(&root.file_stem().unwrap_or_default().to_string_lossy())
+            ),
+        ),
         SwitchError::TestFailed { .. } => (
             "model_test_failed",
             format!(
@@ -568,12 +558,11 @@ mod tests {
             };
             code_and_fix(&error, Path::new("/x.ouro"), &asked).1
         };
-        assert!(
-            fix("github-copilot").contains("`ouro auth --agent x --provider github-copilot`, or")
-        );
-        let minimax = fix("minimax");
-        assert!(!minimax.contains("ouro auth"), "{minimax}");
-        assert!(minimax.contains("--provider minimax --credential-stdin`"));
+        for provider in ["github-copilot", "minimax"] {
+            let fix = fix(provider);
+            assert!(fix.contains(&format!("`ouro auth --agent x --provider {provider}`, or")));
+            assert!(fix.contains(&format!("--provider {provider} --credential-stdin`")));
+        }
     }
 
     #[test]
