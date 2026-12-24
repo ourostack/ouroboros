@@ -261,7 +261,7 @@ describe("ouro doctor", () => {
 
   it("keeps v1's checks for v1 agents and off the ouro-v2 agent", async () => {
     v2Agent("ada", "live")
-    bundle("butler", V1)
+    fs.mkdirSync(path.join(bundle("butler", V1), "habits"))
     const result = await doctor([], cli({ "doctor ada": null }).deps)
     const v1Parts = result.categories.filter(({ name }) => name !== "ada")
     expect(v1Parts.length).toBeGreaterThan(3)
@@ -277,6 +277,7 @@ describe("ouro doctor", () => {
     const v1 = cli()
     expect((await doctor(["--agent", "butler"], v1.deps)).categories.map(({ name }) => name)).not.toContain("ada")
     expect(await runOuroCli(["doctor", "--category", "CLI"], v1.deps)).not.toContain("ada")
+    expect(await runOuroCli(["doctor", "--category", "Agents"], v1.deps)).not.toContain("ada")
     await expect(runOuroCli(["doctor", "--category", "CLI", "--agent", "ada"], v1.deps)).rejects.toThrow("Run: ouro doctor --agent ada")
     expect(v1.asked).toEqual([])
     await expect(doctor(["--agent", "zed"], v1.deps)).rejects.toMatchObject({ code: "no-agent" })
@@ -370,10 +371,20 @@ describe("ouro stop", () => {
     await expect(run(["--agent", "butler"])).rejects.toMatchObject({ code: "which-agent", message: "butler shares the v1 daemon with aide, so it can't stop alone. Stop them all: ouro stop --v1" })
   })
 
-  it("reports ouro-v2 missing without a stand-in, so a test can't reach a real agent", async () => {
+  it("asks the installed ouro-v2, and reports it missing where a test gave no stand-in", async () => {
     v2Agent("ada", "live")
     const { deps } = cli()
     expect(await runOuroCli(["stop"], { ...deps, captureV2Command: undefined })).toContain("isn't on this terminal's PATH")
+
+    const guard = Symbol.for("ouro.test.noRealOuroV2")
+    fs.writeFileSync(path.join(home, "ouro-v2"), "#!/bin/sh\nexit 0\n", { mode: 0o755 })
+    vi.stubEnv("PATH", home)
+    Reflect.deleteProperty(globalThis, guard)
+    try {
+      expect(await runOuroCli(["stop"], { ...deps, captureV2Command: undefined })).toBe("ada: stopped\n  Start it again: ouro up --agent ada")
+    } finally {
+      Reflect.set(globalThis, guard, true)
+    }
   })
 })
 

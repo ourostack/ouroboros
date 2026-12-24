@@ -62,10 +62,6 @@ function indent(text: string): string {
   return text.split("\n").map((line) => `  ${line}`).join("\n")
 }
 
-function errorText(error: unknown): string {
-  return error instanceof Error ? error.message : String(error)
-}
-
 function startIt(agent: V2Agent): string {
   return `ouro up --agent ${shellArg(agent.name)}`
 }
@@ -130,7 +126,7 @@ async function startOne(agent: V2Agent, deps: OuroCliDeps, onStart: (label: stri
     if (answer.exitCode === 0) return printed(answer) || `${agent.name}: started`
     why = failure("up", agent, answer)
   } catch (error) {
-    why = errorText(error)
+    why = (error as Error).message
   }
   deps.setExitCode?.(1)
   return `${agent.name}: couldn't start.\n${indent(why)}`
@@ -167,7 +163,7 @@ async function statusOf(agent: V2Agent, deps: OuroCliDeps, json: boolean): Promi
     const first = running ? headline! : `${agent.name}: stopped. Start it: ${startIt(agent)}`
     return { text: [first, ...details].join("\n"), json: {}, expected: true }
   } catch (error) {
-    return failed(errorText(error), true)
+    return failed((error as Error).message, true)
   }
 }
 
@@ -211,6 +207,7 @@ export async function addV2AgentStatus(v1Status: string, json: boolean, deps: Ou
 /** What the ouro-v2 agents here add to `ouro doctor`, and which v1 checks still say something; null when only v1's do. */
 export async function v2DoctorScope(
   named: string | undefined,
+  category: string | undefined,
   deps: OuroCliDeps,
 ): Promise<{ checks: "all" | "cli" | "none"; agents: string[]; categories: DoctorCategory[] } | null> {
   const all = v2AgentsHere(deps)
@@ -220,6 +217,8 @@ export async function v2DoctorScope(
     return agent ? { checks: "none", agents, categories: [await doctorCategory(agent, deps)] } : all.length > 0 ? { checks: "all", agents, categories: [] } : null
   }
   if (all.length === 0) return null
+  // Every category is one of v1's checks.
+  if (category) return { checks: "all", agents, categories: [] }
   const v2Only = agentsOnV2OnlyMachine(bundlesRootOf(deps)).length > 0
   const categories = await Promise.all(all.map(async (agent): Promise<DoctorCategory> => {
     const absent = findLiveV2Daemon(agent.bundleRoot) ? null : notExpected(agent)
@@ -238,7 +237,7 @@ async function doctorCategory(agent: V2Agent, deps: OuroCliDeps): Promise<Doctor
     if (lines) return { name: agent.name, checks: lines }
     why = failure("doctor", agent, answer)
   } catch (error) {
-    why = errorText(error)
+    why = (error as Error).message
   }
   return { name: agent.name, checks: [{ label: "ouro-v2 doctor", status: "fail", detail: why }] }
 }
@@ -318,7 +317,7 @@ async function stopOne(agent: V2Agent, deps: OuroCliDeps): Promise<string> {
     if (answer.exitCode === 0) return `${printed(answer) || `${agent.name}: stopped`}\n  Start it again: ${startIt(agent)}`
     why = failure("down", agent, answer)
   } catch (error) {
-    why = errorText(error)
+    why = (error as Error).message
   }
   deps.setExitCode?.(1)
   return `${agent.name}: couldn't stop.\n${indent(why)}`
