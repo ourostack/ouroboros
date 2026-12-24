@@ -3332,22 +3332,27 @@ impl Daemon {
         for turn in found.replay {
             let command = turn.payload["command"] == true;
             let theirs = elsewhere(turn.machine_id.as_deref());
-            if turn.fruitless() >= MAX_TURN_ATTEMPTS && !theirs {
-                let why = format!(
-                    "the daemon stopped this turn {MAX_TURN_ATTEMPTS} times in a row before it \
-                     finished another step; it won't be tried again"
-                );
-                if !command && !heart::scheduler::is_occurrence(&turn.inbound_key) {
-                    untold.push((turn.inbound_key.clone(), why.clone()));
-                }
-                lost.push((turn.inbound_key, why));
-                continue;
-            }
             let scheduled = if turn.payload["owner"].is_null() {
                 None
             } else {
                 heart::scheduler::still_scheduled(&arc, &turn.inbound_key)?
             };
+            // Turning a task off means it doesn't wake again. A turn it woke that has done some of
+            // its work goes on, as any other turn does.
+            let scheduled = scheduled.filter(|on| *on || turn.payload["stepped"].is_null());
+            let schedulers =
+                scheduled.is_some() && heart::scheduler::is_occurrence(&turn.inbound_key);
+            if turn.fruitless() >= MAX_TURN_ATTEMPTS && !theirs {
+                let why = format!(
+                    "the daemon stopped this turn {MAX_TURN_ATTEMPTS} times in a row before it \
+                     finished another step; it won't be tried again"
+                );
+                if !command && !schedulers {
+                    untold.push((turn.inbound_key.clone(), why.clone()));
+                }
+                lost.push((turn.inbound_key, why));
+                continue;
+            }
             let why = match (scheduled, serde_json::from_value(turn.payload.clone())) {
                 (Some(true), _) => continue,
                 (Some(false), _) => {
@@ -3371,7 +3376,7 @@ impl Daemon {
                 }
             };
             // The scheduler looks after its own, and so does another machine.
-            if !command && !theirs && !heart::scheduler::is_occurrence(&turn.inbound_key) {
+            if !command && !theirs && !schedulers {
                 untold.push((turn.inbound_key.clone(), why.into()));
             }
             lost.push((turn.inbound_key, why.into()));

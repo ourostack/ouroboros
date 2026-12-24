@@ -894,6 +894,63 @@ fn only_a_turn_still_wanted_goes_on_after_a_restart() {
     }
 }
 
+/// A turn gives its watch a new script by cancelling the watch and starting another. Cut off in
+/// between, it went unfinished and nobody was told (ouroboros#3553).
+#[test]
+fn a_turn_that_cancelled_its_own_task_goes_on_from_its_steps_after_a_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = bundle(dir.path());
+    std::fs::create_dir_all(root.join("habits")).unwrap();
+    let habit = "---\ntitle: Walk\nschedule: 1h\nstatus: paused\n---\nnote it\n";
+    std::fs::write(root.join("habits/walk.md"), habit).unwrap();
+    let (daemon, _, store) = quiet(&root);
+    let task: ScheduledTask = serde_json::from_value(json!({
+        "id": "watch", "title": "Watch", "prompt": "note it", "schedule": "1m",
+        "next_run_ms": 1000, "last_run_ms": null, "enabled": true, "one_shot": false,
+        "status": "active",
+    }))
+    .unwrap();
+    store.create_scheduled_task(&task).unwrap();
+    store.cancel_scheduled_task("watch").unwrap();
+    let keys = ["habit:walk:5", "scheduled:watch:1000"];
+    for key in keys {
+        let session = key.rsplit_once(':').unwrap().0;
+        let done = Message::user(vec![ContentBlock::tool_result("call_0", "noted", false)]);
+        save(
+            &store,
+            session,
+            &[asked(key), call("note", json!({})), done],
+        );
+        cut_off(&store, session, key, 1, false);
+        store.note_turn_step(key).unwrap();
+    }
+    // One that keeps being cut off without another step is over. No task looks after it, so the
+    // agent is told.
+    let stuck = "scheduled:watch:500";
+    cut_off(&store, "scheduled:watch", stuck, 1, false);
+    store.note_turn_step(stuck).unwrap();
+    for _ in 0..3 {
+        store.recover_incomplete(9).unwrap();
+        store.begin_turn(stuck, 9, 1).unwrap();
+    }
+    drop(daemon);
+
+    let (_daemon, model, _server) = start(&root, Arc::new(Stuck(None)));
+    until_over(&store, &keys);
+    for key in keys {
+        let turn = store.turn_attempt(key).unwrap().unwrap();
+        assert_eq!(turn.status, TurnStatus::Completed, "{key}: {turn:?}");
+    }
+    assert!(!root.join("notes.txt").exists(), "no call is repeated");
+    let asked = model.1.lock().unwrap();
+    assert!(asked.iter().all(|messages| messages.len() > 3), "{asked:?}");
+    let told = told(&store);
+    assert!(
+        matches!(&told[..], [one] if one.contains(stuck)),
+        "{told:?}"
+    );
+}
+
 #[test]
 fn a_turn_another_machine_was_running_when_the_database_was_copied_is_left_to_it() {
     let dir = tempfile::tempdir().unwrap();
