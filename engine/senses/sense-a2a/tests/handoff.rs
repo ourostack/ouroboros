@@ -165,7 +165,8 @@ fn a_failed_move_is_finished_by_the_next_message() {
     let carried = json!([KeyHandoff::sign(&old, &new, &at(0))]);
     let bundle = Bundle::new(&old.did, "friend");
     // A folder in the way of the record's temporary copy stops the second write.
-    let blocker = bundle.friend_file("peer").with_extension("json.tmp");
+    let tmp = format!("{}.tmp", std::process::id());
+    let blocker = bundle.friend_file("peer").with_extension(tmp);
     std::fs::create_dir(&blocker).unwrap();
     assert!(follow(&bundle.files, &new.did, &carried).is_err());
     assert!(bundle.holds(&old.did));

@@ -569,6 +569,8 @@ pub enum BindingRejection {
     SignedKindMismatch,
     StaleEnvelope,
     StaleDelegation,
+    /// Issued later than this machine's clock says it is now.
+    FromTheFuture,
     UnboundEnvelope,
     Replayed,
 }
@@ -638,7 +640,10 @@ pub fn check_envelope_binding(
         opts.max_age_ms.min(DEFAULT_MAX_AGE_MS)
     };
     let max_skew = opts.max_future_skew_ms.min(DEFAULT_MAX_FUTURE_SKEW_MS);
-    if now_ms.saturating_sub(issued_ms) > max_age || issued_ms.saturating_sub(now_ms) > max_skew {
+    if issued_ms.saturating_sub(now_ms) > max_skew {
+        return BindingOutcome::Rejected(BindingRejection::FromTheFuture);
+    }
+    if now_ms.saturating_sub(issued_ms) > max_age {
         return BindingOutcome::Rejected(if is_elevated {
             BindingRejection::StaleDelegation
         } else {

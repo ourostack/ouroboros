@@ -30,6 +30,15 @@ struct PeerRecord {
     name: Option<String>,
     #[serde(default, alias = "directUrl", alias = "direct_url")]
     url: Option<String>,
+    /// Read by earlier builds, which never used them: a file that has them still loads.
+    #[serde(default, rename = "relayHandle", alias = "relay_handle")]
+    _relay_handle: serde::de::IgnoredAny,
+    #[serde(
+        default,
+        rename = "relaySendCredential",
+        alias = "relay_send_credential"
+    )]
+    _relay_send_credential: serde::de::IgnoredAny,
 }
 
 fn non_empty(value: Option<String>) -> Option<String> {
@@ -113,8 +122,9 @@ pub fn relay_in(path: &Path) -> Result<Option<String>, String> {
     }
 }
 
-/// Names `relay` in the peers file, made if there is none, leaving the peers as they are.
-pub fn set_relay(path: &Path, relay: &str) -> Result<(), String> {
+/// Names `relay` in the peers file, made if there is none, or takes the relay out of it. The
+/// peers stay as they are.
+pub fn set_relay(path: &Path, relay: Option<&str>) -> Result<(), String> {
     let mut file = if path.exists() {
         read(path)?
     } else {
@@ -131,10 +141,7 @@ pub fn set_relay(path: &Path, relay: &str) -> Result<(), String> {
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir).map_err(failed)?;
     }
-    let tmp = path.with_extension("json.tmp");
-    std::fs::write(&tmp, format!("{file:#}\n"))
-        .and_then(|()| std::fs::rename(&tmp, path))
-        .map_err(failed)
+    crate::handoff::replace_file(path, &format!("{file:#}\n")).map_err(failed)
 }
 
 /// Where the peer directory lives in a bundle's state directory.

@@ -23,8 +23,9 @@ pub const UNHEALTHY_CONSECUTIVE_FAILURES: u32 = 2;
 /// Refusals a real peer met: a signed message sealed to this agent that failed its binding or
 /// freshness check, or one the daemon couldn't take. Junk, bad signatures and rate limits can come
 /// from anyone, so they are counted for `/health` but don't put the sense in `error`.
-const PEER_FAILURES: [&str; 3] = [
+const PEER_FAILURES: [&str; 4] = [
     "binding_or_freshness_rejected",
+    crate::server::FROM_THE_FUTURE,
     "host_backpressure",
     "host_unavailable",
 ];

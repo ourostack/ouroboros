@@ -69,8 +69,9 @@ fn relay(status: u16) -> (Arc<RelayClient>, Log) {
                 "path": req.url(),
                 "body": serde_json::from_str::<Value>(&body).unwrap_or(Value::Null),
             }));
-            let response = tiny_http::Response::from_string(r#"{"ok":true}"#)
-                .with_status_code(tiny_http::StatusCode(status));
+            let response =
+                tiny_http::Response::from_string(r#"{"taskId":"q1","state":"submitted"}"#)
+                    .with_status_code(tiny_http::StatusCode(status));
             let _ = req.respond(response);
         }
     });
@@ -713,7 +714,7 @@ fn the_peers_file_takes_either_shape_and_names_each_peer_by_did() {
     let (a, b, c) = (did(), did(), did());
     let wrapped = json!({"relay": "https://relay.example", "peers": [
         {"name": "Research assistant", "did": a, "url": "https://a.example/a2a"},
-        {"peerDid": b},
+        {"peerDid": b, "relayHandle": "old", "relaySendCredential": "old"},
         {
             "peer_did": format!("  {c}  "),
             "direct_url": "http://127.0.0.1:4100/"

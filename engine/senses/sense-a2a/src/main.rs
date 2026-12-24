@@ -26,7 +26,6 @@ use sense_a2a::{
     resolve_peers_file, send_direct, set_relay,
 };
 use serde_json::json;
-use std::io::IsTerminal;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
@@ -41,6 +40,7 @@ const USAGE: &str = "usage:
     [--to-did <did>] [--conversation-id <id>] [--ephemeral]
   sense-a2a join-relay <url> --bundle <path> [--identity-id <id>] \\
     [--keychain-service <svc>] [--plaintext-key-dir <dir>]
+  sense-a2a leave-relay --bundle <path> [same key options]
   sense-a2a identity [--agent-name <name>] [--identity-id <id>] [--keychain-service <svc>] \\
     [--plaintext-key-dir <dir>] [--move-key-file <path> | --keep-off-keychain <expected-did>] \\
     [--change-key <bundle>] [--copy-key-to <path>] [--json]
@@ -50,6 +50,8 @@ const USAGE: &str = "usage:
                 relay's invite from standard input; an agent that is registered already needs none.
                 Each agent lists the other's DID in its peers file; a peer reached only through
                 the relay has no url there
+  leave-relay   take the agent in this bundle off its relay, so peers hear that it is gone
+                instead of leaving it messages nobody collects
   --public-url  the address peers reach this agent at; leave it out when only a relay does
   --peers-file  the agents this one can message: {\"peers\": [{\"did\": \"did:key:...\",
                 \"url\": \"https://...\"}]}; defaults to <state>/senses/a2a/peers.json when that
@@ -397,51 +399,30 @@ fn parse_join(mut it: impl Iterator<Item = String>) -> Result<JoinArgs, String> 
     Ok(a)
 }
 
-fn run_join_relay(args: Vec<String>) -> Result<(), String> {
-    let a = parse_join(args.into_iter())?;
-    let relay = a.relay.ok_or("join-relay needs the relay's URL")?;
-    let bundle = a.bundle.ok_or("--bundle is required")?;
-    let bundle = std::fs::canonicalize(&bundle)
-        .map_err(|e| format!("cannot open `{}`: {e}", bundle.display()))?;
-    let name = bundle
-        .file_name()
-        .and_then(|n| n.to_str())
-        .map(|n| n.strip_suffix(".ouro").unwrap_or(n).to_owned())
-        .ok_or("--bundle must name the agent's folder")?;
-    let id = a.identity_id.unwrap_or_else(|| name.clone());
-    let store = key_store(a.keychain_service, a.plaintext_key_dir.as_deref(), &id)?;
-    if std::io::stdin().is_terminal() {
-        eprintln!(
-            "sense-a2a: paste the relay's invite, or just press Return if this agent is registered there already"
-        );
-    }
-    let mut invite = String::new();
-    std::io::stdin()
-        .read_line(&mut invite)
-        .map_err(|e| format!("cannot read the invite: {e}"))?;
-    println!(
-        "{}",
-        join_relay(store.as_ref(), &id, &name, &bundle, &relay, invite.trim())?
-    );
-    Ok(())
+/// The agent in a bundle, with the key it signs with.
+struct BundleAgent {
+    me: A2AIdentity,
+    bundle: PathBuf,
+    peers_file: PathBuf,
 }
 
-/// Registers the agent in `bundle` with `relay` and names the relay in its peers file. Returns
-/// what the operator should know.
-fn join_relay(
-    store: &dyn A2AKeyStore,
-    id: &str,
-    name: &str,
+/// Opens the key of the agent in `bundle`, named `id` or after the bundle.
+fn bundle_agent(
     bundle: &Path,
-    relay: &str,
-    invite: &str,
-) -> Result<String, String> {
-    let state = bundle.join("state");
+    id: Option<String>,
+    store: impl FnOnce(&str) -> Result<Box<dyn A2AKeyStore>, String>,
+) -> Result<BundleAgent, String> {
+    let bundle = std::fs::canonicalize(bundle)
+        .map_err(|e| format!("cannot open `{}`: {e}", bundle.display()))?;
+    let name = bundle.file_name().and_then(|n| n.to_str());
+    let name = name.map(|n| n.strip_suffix(".ouro").unwrap_or(n).to_owned());
+    let id = id.or(name).ok_or("--bundle must name the agent's folder")?;
     // A key made here would be one the agent doesn't use.
-    let seed = store.load_seed(id).map_err(|e| e.to_string())?;
+    let seed = store(&id)?.load_seed(&id).map_err(|e| e.to_string())?;
     let me = seed.map(A2AIdentity::from_seed).ok_or_else(|| {
         format!("no key for `{id}`: name the key this agent uses with --identity-id, or make its first one with sense-a2a identity --identity-id {id}")
     })?;
+    let state = bundle.join("state");
     if let Some(did) = published_own_did(&state).filter(|did| *did != me.did) {
         return Err(format!(
             "the key for `{id}` is {}, but the agent in `{}` uses {did}: name its key with --identity-id",
@@ -449,29 +430,112 @@ fn join_relay(
             bundle.display()
         ));
     }
-    let client = RelayClient::new(relay, &me)?;
-    let peers_file = peers_file_in(&state);
-    if peers_file.exists() {
-        // One that can't take the relay is named here, before an invite is spent.
-        relay_in(&peers_file)?;
+    Ok(BundleAgent {
+        me,
+        peers_file: peers_file_in(&state),
+        bundle,
+    })
+}
+
+fn run_join_relay(args: Vec<String>) -> Result<String, String> {
+    let a = parse_join(args.into_iter())?;
+    let relay = a
+        .relay
+        .ok_or("name the relay: sense-a2a join-relay <url> --bundle <path>")?;
+    let bundle = a.bundle.ok_or("--bundle is required")?;
+    let (service, dir) = (a.keychain_service, a.plaintext_key_dir);
+    let agent = bundle_agent(&bundle, a.identity_id, |id| {
+        key_store(service, dir.as_deref(), id)
+    })?;
+    eprintln!(
+        "sense-a2a: reading the relay's invite from standard input. Paste it and press Return; an agent that is registered there already needs none, so just press Return"
+    );
+    let mut invite = String::new();
+    std::io::stdin()
+        .read_line(&mut invite)
+        .map_err(|e| format!("cannot read the invite: {e}"))?;
+    join_relay(&agent, &relay, invite.trim())
+}
+
+/// Registers `agent` with `relay` and names the relay in its peers file. Returns what the
+/// operator should know.
+fn join_relay(agent: &BundleAgent, relay: &str, invite: &str) -> Result<String, String> {
+    let BundleAgent {
+        me,
+        bundle,
+        peers_file,
+    } = agent;
+    let client = RelayClient::new(relay, me)?;
+    if peers_file.exists()
+        && let Some(old) = relay_in(peers_file)?
+        && RelayClient::new(&old, me).is_ok_and(|old| old.url() != client.url())
+    {
+        return Err(format!(
+            "this agent uses the relay at {old}, where peers would go on leaving it messages. Leave it first: sense-a2a leave-relay --bundle {}",
+            bundle.display()
+        ));
     }
     client
-        .register(name, Some(invite).filter(|i| !i.is_empty()))
+        .register(Some(invite).filter(|i| !i.is_empty()))
         .map_err(|e| {
             let next = match e.status {
-                Some(403) => ". Get an invite from whoever runs the relay",
-                Some(409) => ": another key holds this agent's DID there. Whoever runs the relay can remove it",
+                Some(403) if invite.is_empty() => ". It wants an invite, which whoever runs the relay makes. Pipe it in: ... | sense-a2a join-relay",
+                Some(403) => ". Get a new invite from whoever runs the relay",
+                Some(409) => ": this agent registered there under another address of the same relay. Join with that address",
                 _ => "",
             };
             format!("the relay at {} did not register {}: {}{next}", client.url(), me.did, e.why)
         })?;
-    set_relay(&peers_file, client.url())?;
+    set_relay(peers_file, Some(client.url()))?;
     Ok(format!(
-        "{} is registered with the relay at {}, named in {}. Restart the agent's A2A sense to use it. A peer on the same relay needs this DID in its peers file, and this agent needs the peer's",
+        "{} is registered with the relay at {}, named in {}. A peer on the same relay needs this DID in its peers file, and this agent needs the peer's. Then restart the agent: ouro-v2 restart --bundle {}",
         me.did,
         client.url(),
-        peers_file.display()
+        peers_file.display(),
+        bundle.display()
     ))
+}
+
+fn run_leave_relay(args: Vec<String>) -> Result<String, String> {
+    let a = parse_join(args.into_iter())?;
+    if a.relay.is_some() {
+        return Err("leave-relay takes no URL: it leaves the relay in the peers file".into());
+    }
+    let bundle = a.bundle.ok_or("--bundle is required")?;
+    let (service, dir) = (a.keychain_service, a.plaintext_key_dir);
+    leave_relay(&bundle_agent(&bundle, a.identity_id, |id| {
+        key_store(service, dir.as_deref(), id)
+    })?)
+}
+
+fn leave_relay(agent: &BundleAgent) -> Result<String, String> {
+    let file = &agent.peers_file;
+    let relay = if file.exists() { relay_in(file)? } else { None };
+    let relay = relay.ok_or_else(|| format!("`{}` names no relay", file.display()))?;
+    leave(&agent.me, &relay, file)?;
+    set_relay(file, None)?;
+    let next = match load_peers_file(file) {
+        Ok(_) => String::new(),
+        Err(e) => format!(". Before that, give each peer a `url` or take it out: {e}"),
+    };
+    Ok(format!(
+        "{} is off the relay at {relay}. Restart the agent: ouro-v2 restart --bundle {}{next}",
+        agent.me.did,
+        agent.bundle.display()
+    ))
+}
+
+/// Takes `me` off `relay`, given the peers in `file`.
+fn leave(me: &A2AIdentity, relay: &str, file: &Path) -> Result<(), String> {
+    let client = RelayClient::new(relay, me)?;
+    let peers = client.sender_digests(load_peers_file(file)?.keys());
+    client.leave(&peers).map_err(|e| {
+        format!(
+            "{} is still on the relay at {relay}: {e}. If that relay is gone for good, delete `relay` from {}",
+            me.did,
+            file.display()
+        )
+    })
 }
 
 /// Gives the agent in `bundle` a new key, keeping the handoff that leads its peers to it. Returns
@@ -499,6 +563,12 @@ fn change_key(home: &Path, id: &str, bundle: &Path) -> Result<String, String> {
                     ));
                 }
             }
+            // The relay keeps taking messages for the old key, which nothing would open.
+            let peers_file = peers_file_in(&state);
+            if let Ok(Some(relay)) = relay_in(&peers_file) {
+                leave(old, &relay, &peers_file)
+                    .map_err(|e| format!("the key was not changed: {e}"))?;
+            }
             keep_own_handoff(bundle, old, new, ouro_sense_sdk::now_ms())
         })
         .map_err(|e| e.to_string())?;
@@ -518,7 +588,7 @@ fn change_key(home: &Path, id: &str, bundle: &Path) -> Result<String, String> {
     );
     if let Ok(Some(relay)) = relay_in(&peers_file_in(&state)) {
         lines.push(format!(
-            "the relay at {relay} knows the old key only: get an invite and run sense-a2a join-relay {relay} --bundle {} --identity-id {id}. A peer you reach only through it needs {} in its peers file before it hears you again",
+            "the old key is off the relay at {relay}. Before you restart the agent, register the new one with a new invite: sense-a2a join-relay {relay} --bundle {} --identity-id {id}. A peer you reach only through it needs {} in its peers file before it hears you again",
             bundle.display(),
             new.did
         ));
@@ -621,7 +691,6 @@ fn run() -> Result<(), String> {
     match raw.first().map(String::as_str) {
         Some("send") => return run_send(raw.split_off(1)),
         Some("identity") => return run_identity(raw.split_off(1)),
-        Some("join-relay") => return run_join_relay(raw.split_off(1)),
         _ => {}
     }
     let a = parse(raw.into_iter())?;
@@ -748,6 +817,25 @@ fn main() -> ExitCode {
     if ouro_sense_sdk::sense_version_asked!() {
         return ExitCode::SUCCESS;
     }
+    let mut raw: Vec<String> = std::env::args().skip(1).collect();
+    let on_a_relay = match raw.first().map(String::as_str) {
+        Some("join-relay") => Some(run_join_relay(raw.split_off(1))),
+        Some("leave-relay") => Some(run_leave_relay(raw.split_off(1))),
+        _ => None,
+    };
+    if let Some(done) = on_a_relay {
+        // Without the usage text: each of its errors says what to do.
+        return match done {
+            Ok(said) => {
+                println!("{said}");
+                ExitCode::SUCCESS
+            }
+            Err(e) => {
+                eprintln!("sense-a2a: {e}");
+                ExitCode::from(2)
+            }
+        };
+    }
     match run() {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
@@ -828,7 +916,7 @@ mod tests {
                 let known = body["inviteToken"] == "good";
                 seen.lock().unwrap().push(body);
                 let (status, said) = if known {
-                    (200, "{}")
+                    (200, r#"{"handle":"x"}"#)
                 } else {
                     (403, r#"{"error":"invite_invalid"}"#)
                 };
@@ -836,10 +924,20 @@ mod tests {
                     req.respond(tiny_http::Response::from_string(said).with_status_code(status));
             }
         });
-        let store = MemoryKeyStore::new();
-        let join = |invite: &str| join_relay(&store, "ada", "ada", &bundle, &url, invite);
+        std::fs::create_dir_all(&state).unwrap();
+        let seeded = Mutex::new(false);
+        let agent = || {
+            bundle_agent(&bundle, None, |id| {
+                let store = MemoryKeyStore::new();
+                if *seeded.lock().unwrap() {
+                    store.store_seed(id, &[7; 32]).unwrap();
+                }
+                Ok(Box::new(store))
+            })
+        };
+        let join = |invite: &str| join_relay(&agent()?, &url, invite);
         assert!(join("good").unwrap_err().contains("no key for `ada`"));
-        store.store_seed("ada", &[7; 32]).unwrap();
+        *seeded.lock().unwrap() = true;
         let did = A2AIdentity::from_seed([7; 32].into()).did;
         publish_own_did(&state, "did:key:zSomeoneElse").unwrap();
         assert!(join("good").unwrap_err().contains("did:key:zSomeoneElse"));
@@ -848,7 +946,7 @@ mod tests {
 
         let file = peers_file_in(&state);
         let why = join("stale").unwrap_err();
-        assert!(why.contains("invite_invalid. Get an invite"), "{why}");
+        assert!(why.contains("invite_invalid. Get a new invite"), "{why}");
         assert!(!file.exists(), "a failed join leaves the agent as it was");
 
         std::fs::create_dir_all(file.parent().unwrap()).unwrap();
@@ -860,7 +958,9 @@ mod tests {
         assert!(load_peers_file(&file).unwrap().contains_key(&peer));
         let asked = asked.lock().unwrap();
         assert_eq!(asked[1]["handle"], did.as_str());
-        assert_eq!(asked[1]["agentCard"]["name"], "ada");
+        assert_eq!(asked[1]["agentCard"], json!({}), "the relay learns no name");
+        let elsewhere = join_relay(&agent().unwrap(), "https://other.example", "good");
+        assert!(elsewhere.unwrap_err().contains("Leave it first"));
     }
 
     #[cfg(unix)]

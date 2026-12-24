@@ -270,6 +270,9 @@ pub fn verify_and_build_inbound(
             BindingOutcome::Rejected(crate::crypto::BindingRejection::Replayed) => {
                 return Err((409, REPLAYED));
             }
+            BindingOutcome::Rejected(crate::crypto::BindingRejection::FromTheFuture) => {
+                return Err((401, FROM_THE_FUTURE));
+            }
             BindingOutcome::Rejected(_) => return Err((401, "binding_or_freshness_rejected")),
         };
 
@@ -342,6 +345,10 @@ pub fn verify_and_build_inbound(
     };
     Ok((params, seen_key))
 }
+
+/// The refusal of a message issued later than now: one of the two clocks is wrong, and it can be
+/// taken once they agree.
+pub(crate) const FROM_THE_FUTURE: &str = "issued_in_the_future";
 
 /// What a peer that already has a message answers when it arrives again.
 pub(crate) const REPLAYED: &str = "replayed_envelope";

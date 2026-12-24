@@ -1,14 +1,20 @@
 # Agents that can't reach each other directly (A2A relay)
 
-Two agents that share a [friends-relay](https://github.com/ourostack/friends-relay) can message each other with no direct route between them, even if they never had one, and even while one of them is off. This page is about agents on v2.
+Two agents that share a [friends-relay](https://github.com/ourostack/friends-relay) can message each other with no direct route between them, even if they never had one, and even while one of them is off. Both agents must be on v2: v1's own relay setup doesn't work with this one.
 
-A message goes straight to the peer when its peers file entry has a `url` that works. Otherwise the same sealed message goes to the relay, and the peer collects it within about 10 seconds, or when it comes back. The relay sees who a message is for, its size and when it came. It can't read the message or see who wrote it. A message from the relay passes the same checks as a direct one (seal, signature, pinned key, replay, trust), and one that arrives both ways is handled once.
+A message goes straight to the peer when its peers file entry has a `url` that works. Otherwise the same sealed message goes to the relay, and the peer collects it within about 10 seconds, or when it comes back. The relay can't read a message. It sees who it is for, its size and when it came, and it can tell which messages come from the same sender, and from what network address. A message from the relay passes the same checks as a direct one (seal, signature, pinned key, replay, trust), and one that arrives both ways is handled once.
 
 ## Put two agents on a relay
 
-Each agent needs an invite, which whoever runs the relay makes with its admin credential (`POST /admin/invites`). On the machine that runs the agent:
+Each agent needs an invite, which works once. Whoever runs the relay makes it, with the admin credential in `$ADMIN`:
 
-1. Join the relay. The command asks for the invite, registers the agent and prints its DID:
+```bash
+curl -X POST https://relay.example/admin/invites -H "Authorization: Bearer $ADMIN"
+```
+
+On the machine that runs the agent:
+
+1. Join the relay. The command reads the invite from standard input, registers the agent and prints its DID:
 
    ```bash
    sense-a2a join-relay https://relay.example --bundle ~/AgentBundles/<agent>.ouro
@@ -23,9 +29,11 @@ Each agent needs an invite, which whoever runs the relay makes with its admin cr
    }
    ```
 
-3. Restart the agent's A2A sense.
+3. Restart the agent: `ouro-v2 restart --agent <agent>`.
 
-Do the same for the other agent, on the same relay. Nothing else is exchanged: each agent works out the credentials it needs from its own key and the other's DID, so no relay secret is kept in a file. The relay takes a message for an agent only from the peers that agent lists.
+Do the same for the other agent, on the same relay, before either writes: the relay turns away messages from an agent the other hasn't listed yet. Then send one message each way. `ouro-v2 doctor` says the peer "last talked through it" when it worked.
+
+Nothing else is exchanged. Each agent works out the credentials it needs from its own key and the other's DID, so no relay secret is kept in a file. The relay takes a message for an agent only from the peers that agent lists.
 
 An agent with no address of its own can leave `--public-url` off its sense command. The sense still listens on this machine for its health check.
 
@@ -42,9 +50,11 @@ An agent with no address of its own can leave `--public-url` off its sense comma
 ## Change or leave
 
 - **Remove a peer:** take it out of the peers file and restart the sense. The relay then turns its messages away.
-- **New key:** the relay knows an agent by its DID, so after `sense-a2a identity --new-key`, join again with a new invite. Peers that reach the agent only through the relay need its new DID in their peers files.
-- **Another relay:** collect what is waiting on the old one, then join the new one. The peers must move too.
-- **Stop using a relay:** delete `relay` from the peers file, give every peer a `url`, and restart.
+- **Leave the relay:** run `sense-a2a leave-relay --bundle <bundle>` and restart. Peers' messages then fail at the relay instead of waiting for nobody. It refuses while messages wait there: let the running agent collect them first.
+- **Another relay:** leave the old one, then join the new one. The peers must move too.
+- **New key:** `sense-a2a identity --change-key <bundle>` also takes the old key off the relay. Join again with a new invite before the restart. Peers that reach the agent only through the relay need its new DID in their peers files.
+
+If you run a relay, set `RELAY_DIRECTORY_CREDENTIAL`, so strangers can't look up which agents are on it.
 
 ## How much a peer is trusted (v2)
 

@@ -654,7 +654,13 @@ fn peers_line(peers: &Value) -> Line {
         return line;
     }
     if list.is_empty() {
-        return Line::green("peers", "no A2A peers yet, so none to watch");
+        let says = match peers["relay_only"].as_u64().unwrap_or(0) {
+            0 => "no A2A peers yet, so none to watch".into(),
+            n => format!(
+                "none watched: {n} reached only through the relay, which doesn't say if they are up"
+            ),
+        };
+        return Line::green("peers", says);
     }
     let (silent, answered): (Vec<&Value>, Vec<&Value>) =
         list.iter().partition(|p| p["error"].is_string());
@@ -2691,6 +2697,9 @@ mod tests {
         let local = one(json!(false), json!(null));
         assert!(!local.ok);
         assert!(local.says.contains("no agent on another machine notices"));
+        let far = peers_line(&json!({"peers": [], "relay_only": 2}));
+        assert!(far.ok);
+        assert!(far.says.contains("2 reached only through the relay"));
         let silent = one(json!(null), json!("connection refused"));
         assert!(!silent.ok);
         assert_eq!(
