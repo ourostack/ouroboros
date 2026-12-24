@@ -124,6 +124,20 @@ describe("manual-clone detection (checkManualCloneBundles)", () => {
     expect(written.sync.remote).toBe("origin")
   })
 
+  it("leaves an ouro-v2 agent's bundle alone", async () => {
+    const { checkManualCloneBundles } = await import("../../../heart/daemon/cli-exec")
+    const promptInput = vi.fn().mockResolvedValue("y")
+    mockReaddirSync.mockReturnValue(["ada.ouro"])
+    mockExistsSync.mockReturnValue(true)
+    mockExecFileSync.mockReturnValue(Buffer.from("origin\thttps://github.com/user/ada.ouro.git (fetch)\n"))
+    mockReadFileSync.mockImplementation((p: unknown) => JSON.stringify(String(p).endsWith("bundle-meta.json") ? { engine: "rust-v2" } : {}))
+
+    await checkManualCloneBundles({ bundlesRoot: "/mock/bundles", promptInput })
+
+    expect(promptInput).not.toHaveBeenCalled()
+    expect(mockWriteFileSync).not.toHaveBeenCalled()
+  })
+
   it("user responds n -- no changes to agent.json", async () => {
     const { checkManualCloneBundles } = await import("../../../heart/daemon/cli-exec")
     const mockPrompt = vi.fn().mockResolvedValue("n")
