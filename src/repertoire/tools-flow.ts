@@ -148,6 +148,7 @@ export const FLOW_TOOL_REFUSALS = {
   restFreshWork: withCode("fresh work arrived for me this turn — inspect the pending messages above and take the next concrete action before you rest.", "fresh-work-pending"),
   restActUnanswered: (lines: string): string => withCode(`a tool this turn printed work for me to act on and tell someone about, and nobody has been told:\n${lines}\ndo it and send_message the person now, then rest.`, "act-unanswered"),
   restSurfaceNotSent: (surfaceResult: string): string => withCode(`your surface this turn did not reach them: ${surfaceResult.replace(/ \(code: [a-z0-9-]+\)$/u, "").replace(/\.$/u, "")}. reach them another way now if the result names one, or rest again and it waits for their next message.`, "surface-not-sent"),
+  newerMessageFirst: withCode("not run: they sent you a newer message after you asked for this, and it comes next. read it, then make this call again only if it still fits what they want.", "newer-message-first"),
   speakEmpty: withCode("speak requires a non-empty `message` string.", "empty-message"),
   speakNotDelivered: (detail: string): string => withCode(`speak delivery failed: ${detail}. the message did not reach your friend; do not assume they saw it.`, "speak-not-delivered"),
   speakFirstAck: (quietSeconds: number): string => withCode(`held: they've had nothing from you for ${quietSeconds}s, so nothing in this batch ran. before more work, speak: a short note in your own voice that shows you got what they asked and says what you're doing first. no stock "on it", no times you can't keep. then make these calls again: after the speak in one batch, or on their own next if one must be the only call.`, "speak-first"),
@@ -168,6 +169,7 @@ export const toolCards: ToolDoorCard[] = [
   { id: "tool:speak", group: "turn-flow", when: "Pick this to tell the person something now, like progress on long work, while you keep working; settle gives the final answer.", effect: "write", errors: [
     { code: "empty-message", means: "The message was empty, so nothing was sent.", fix: "Call speak again with the words you mean to send." },
     { code: "speak-not-delivered", means: "The channel failed to deliver the message, so the person has not seen it.", fix: "Say it again in your settle answer, or retry speak once if the failure looks brief." },
+    { code: "newer-message-first", means: "The person sent another message after you asked for this call, so it and the calls after it didn't run.", fix: "Read the message, which comes next. Make the call again only if it still fits what they want." },
     { code: "speak-first", means: "In a one-to-one chat the person waited past the bound (15 s for a first word, 5 min since the last; voice 5 s and 45 s) with no word, so nothing in the batch ran.", fix: "Speak first: an ack that shows you understood, or real progress. Then repeat the held calls after it, or alone next if one must be the only call." },
   ] },
   { id: "tool:observe", group: "turn-flow", when: "Pick this in a group chat or passing moment where a reply would add nothing, to end the turn and stay quiet.", effect: "write", errors: [

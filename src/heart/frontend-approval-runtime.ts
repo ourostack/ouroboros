@@ -27,7 +27,7 @@ import type {
   FrontendSessionRef,
   FrontendTurnRequest,
 } from "./frontend-session-service"
-import type { FrontendTurnEventSink, RunSenseTurnResult } from "../senses/shared-turn"
+import type { FrontendTurnEventSink, RunSenseTurnResult, TurnFollowUps } from "../senses/shared-turn"
 import { withTurnExecutionLease } from "./turn-execution-lease"
 import { loadSession, postTurnPersist, postTurnTrim } from "../mind/context"
 import { readSessionTransaction, withSessionTurnLease } from "../mind/session-transaction"
@@ -63,6 +63,7 @@ export interface SettleFrontendApprovalInput {
   suspension: NonNullable<RunSenseTurnResult["suspension"]>
   optionId: PermissionOptionId
   signal: AbortSignal
+  followUps?: TurnFollowUps
   frontendEventSink: FrontendTurnEventSink
   publish: FrontendApprovalPublisher
   agentRoot: string
@@ -195,6 +196,7 @@ export async function settleFrontendApproval(
           return {
             providerRuntimeOverride: providerRuntime, mcpManager,
             ...(toolsDisabled ? { tools: [], hardDisableTools: true } : {}),
+            ...(input.followUps ? { isFollowUpWaiting: input.followUps.waiting, drainSteeringFollowUps: input.followUps.take } : {}),
             toolContext: { ...context, toolSelection: selectCurrentTools(), selectCurrentTools },
           }
         } catch (error) {

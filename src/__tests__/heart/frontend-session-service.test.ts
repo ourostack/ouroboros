@@ -153,6 +153,54 @@ describe("frontend session service", () => {
     expect(service.cancelTurn("turn-1")).toBe(false)
   })
 
+  it("gives a running turn what the person says next, once each, and says when it was read", async () => {
+    const { FrontendSessionService } = await import("../../heart/frontend-session-service")
+    let turn!: { waiting(): boolean; take(): Array<{ text: string }> }
+    const end = Promise.withResolvers<void>()
+    const service = new FrontendSessionService({ runner: async (options) => { turn = options.followUps!; await end.promise; return settledResult() } })
+    const events: Array<{ type: string; data: Record<string, unknown> }> = []
+    service.subscribe(({ type, data }) => events.push({ type, data }))
+    expect(service.sayToTurn("turn-1", "a", "stop")).toBe(false)
+    const running = service.runTurn(request())
+
+    expect(turn.waiting()).toBe(false)
+    expect(service.sayToTurn("turn-1", "a", "stop")).toBe(true)
+    expect(service.sayToTurn("turn-1", "a", "stop")).toBe(true)
+    expect(turn.waiting()).toBe(true)
+    expect(events.map((event) => event.type)).toEqual(["user_message", "turn_started"])
+    expect(turn.take()).toEqual([{ text: "stop" }])
+    expect(events.at(-1)).toEqual({ type: "user_message", data: { text: "stop", messageId: "a" } })
+    expect(service.sayToTurn("turn-1", "a", "stop")).toBe(true)
+    expect(turn.waiting()).toBe(false)
+    expect(turn.take()).toEqual([])
+
+    expect(service.sayToTurn("turn-1", "b", "and thanks")).toBe(true)
+    end.resolve()
+    await running
+    expect(events.at(-1)).toMatchObject({ type: "turn_completed", data: { unread: ["b"] } })
+    expect(service.sayToTurn("turn-1", "c", "hello?")).toBe(false)
+  })
+
+  it("names what a failed turn never read, and takes nothing for a cancelled or observe-only one", async () => {
+    const { FrontendSessionService } = await import("../../heart/frontend-session-service")
+    const end = Promise.withResolvers<void>()
+    const runner = vi.fn(async () => { await end.promise; throw new Error("provider down") })
+    const service = new FrontendSessionService({ runner })
+    const ended: Array<Record<string, unknown>> = []
+    service.subscribe(({ type, data }) => { if (type === "turn_failed") ended.push(data) })
+    const first = service.runTurn(request()).catch(() => undefined)
+    const quiet = service.runTurn({ ...request("quiet"), sessionKey: "quiet", ephemeral: true }).catch(() => undefined)
+    expect(service.sayToTurn("turn-1", "a", "stop")).toBe(true)
+    expect(service.sayToTurn("quiet", "a", "stop")).toBe(false)
+    expect(runner).toHaveBeenLastCalledWith(expect.not.objectContaining({ followUps: expect.anything() }))
+    service.cancelTurn("turn-1")
+    expect(service.sayToTurn("turn-1", "b", "wait")).toBe(false)
+    end.resolve()
+    await Promise.all([first, quiet])
+    expect(ended).toContainEqual({ error: "provider down", unread: ["a"] })
+    expect(ended).toContainEqual({ error: "provider down" })
+  })
+
   it("rejects duplicate and invalid turn IDs without replacing the owner", async () => {
     const release = Promise.withResolvers<void>()
     const runner = vi.fn(async () => {
@@ -227,6 +275,7 @@ describe("frontend session service", () => {
     expect(authority.resumeApproval).toHaveBeenCalledWith(expect.objectContaining({
       request: expect.objectContaining({ turnId: "turn-1", sessionKey: "session-1" }),
       suspension,
+      followUps: runner.mock.calls[0]![0].followUps,
     }))
     expect(events.at(-1)?.type).toBe("turn_completed")
   })

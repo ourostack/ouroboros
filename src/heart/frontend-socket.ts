@@ -302,6 +302,16 @@ export async function startFrontendSocketServer(options: {
       return
     }
 
+    if (method === "turn.say") {
+      const accepted = options.service.sayToTurn(
+        requiredString(params.turnId, "turnId"),
+        requiredString(params.messageId, "messageId"),
+        (requiredString(params.message, "message"), params.message as string),
+      )
+      client.writer.send(response(id, { accepted }))
+      return
+    }
+
     if (method === "permission.resolve") {
       const requestId = requiredString(params.requestId, "requestId")
       const optionId = requiredString(params.optionId, "optionId")

@@ -496,6 +496,8 @@ export interface RunAgentOptions {
   activeWorkFrame?: ActiveWorkFrame;
   delegationDecision?: DelegationDecision;
   drainSteeringFollowUps?: () => Array<{ text: string; effect?: SteeringFollowUpEffect }>;
+  /** Whether a message is waiting for `drainSteeringFollowUps`. Asked before each tool call, so "stop" reaches the agent before its next action even when it asked for several at once. */
+  isFollowUpWaiting?: () => boolean;
   setMustResolveBeforeHandoff?: (value: boolean) => void;
   tools?: OpenAI.ChatCompletionFunctionTool[];
   /** Hard provider and execution boundary for turns that may not use any tool, including terminal helpers. */
@@ -3403,7 +3405,8 @@ async function runCountedTurn(
           })
           continue
         }
-        if (protectedCall && protectedCall.policy.kind === "required") {
+        // With a message waiting, nobody is asked to approve: the loop below holds the call and the agent reads first.
+        if (protectedCall && protectedCall.policy.kind === "required" && !options?.isFollowUpWaiting?.()) {
           if (!options?.approvalCoordinator) {
             streamCallbackBuffer?.discard()
             const rejection = APPROVAL_UNAVAILABLE_REJECTION
@@ -3466,6 +3469,12 @@ async function runCountedTurn(
         const isLastCall = (tc: object): boolean => tc === result.toolCalls[result.toolCalls.length - 1]
         for (const tc of result.toolCalls) {
           if (signal?.aborted) break;
+          if (options?.isFollowUpWaiting?.()) {
+            pushGenerated({ role: "tool", tool_call_id: tc.id, content: FLOW_TOOL_REFUSALS.newerMessageFirst })
+            providerRuntime.appendToolOutput(tc.id, FLOW_TOOL_REFUSALS.newerMessageFirst)
+            emitNervesEvent({ component: "engine", event: "engine.tool_call_held_for_message", message: "a tool call was not run because a newer message arrived first", meta: { name: tc.name } })
+            continue
+          }
           const args = validatedCallArguments.get(tc)!
           const currentEffectFingerprint = effectFingerprint(tc.name, tc.arguments, toolSelection)
           if (tc.name === "send_message" && args.friendId === "self") {

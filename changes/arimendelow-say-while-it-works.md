@@ -1,0 +1,1 @@
+- An app that talks to an agent through its frontend socket can send another message while the agent is working. The agent reads it before its next action, so "stop" or "not that one" counts at once, even when it had already asked for several actions. The app is told when the message has been read, or that the turn ended first.
