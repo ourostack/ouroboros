@@ -1248,41 +1248,59 @@ fn messages_that_waited_behind_a_cut_off_turn_are_read_together_once_and_say_how
 }
 
 #[test]
-fn a_message_read_by_a_turn_ends_as_that_turn_did() {
+fn messages_read_together_stay_so_through_restarts_and_resends() {
     let dir = tempfile::tempdir().unwrap();
     let root = bundle(dir.path());
     let store = ArcStore::open_bundle(&root).unwrap();
-    waiting(&store, "one", "first news", Trust::Friend, 5);
-    waiting(&store, "two", "second news", Trust::Friend, 3);
-    waiting(&store, "three", "third news", Trust::Friend, 2);
-    // Stopped after the turn that read them both was settled, and before the second was.
-    store.join_turn("one", "two", 1).unwrap();
-    store.complete_turn("one").unwrap();
-    let (_daemon, model, server) = start(&root, Arc::new(Stuck(None)));
+    for (key, text) in [("one", "first news"), ("two", "second news")] {
+        waiting(&store, key, text, Trust::Friend, 5);
+    }
+    waiting(&store, "three", "third news", Trust::Friend, 3);
+    // A turn that runs takes in nothing, and one that runs is not taken in.
+    assert!(store.wait_together("one", &["two"], 1).unwrap().is_empty());
+    let only = |key: &'static str| move |t: &ouro_arc::ReplayTurn| t.inbound_key == key;
+    store.recover_incomplete_where(9, only("one")).unwrap();
+    assert!(store.wait_together("one", &["two"], 1).unwrap().is_empty());
+    store.recover_incomplete_where(9, only("two")).unwrap();
+    assert_eq!(store.wait_together("one", &["two"], 1).unwrap(), ["two"]);
+
+    // The daemon stopped there. The next one adds what else waits, and says each age once.
+    let (daemon, model, server) = start(&root, Arc::new(Stuck(None)));
     until_over(&store, &["one", "two", "three"]);
     drop(server);
-    assert!(!format!("{:?}", asks(&model)).contains("second news"));
-
-    // Cut off in the turn that reads them: it goes on, and neither is read by another.
-    let dir = tempfile::tempdir().unwrap();
-    let root = bundle(dir.path());
-    let store = ArcStore::open_bundle(&root).unwrap();
-    waiting(&store, "one", "first news", Trust::Friend, 5);
-    waiting(&store, "two", "second news", Trust::Friend, 3);
-    for _ in 0..4 {
-        store.recover_incomplete(9).unwrap();
-        store.begin_turn("two", 9, 1).unwrap();
+    let asks = asks(&model);
+    assert_eq!(asks.len(), 2, "a call and the reply: {asks:#?}");
+    for text in [
+        "A restart kept",
+        "first news",
+        "second news",
+        "[Sent 3h ago]",
+    ] {
+        assert_eq!(asks[0].matches(text).count(), 1, "{text}: {}", asks[0]);
     }
-    store.join_turn("one", "two", 1).unwrap();
-    let done = Message::user(vec![ContentBlock::tool_result("call_0", "noted", false)]);
-    save(
-        &store,
-        "desk",
-        &[asked("one"), call("note", json!({})), done],
-    );
-    let (_daemon, model, server) = start(&root, Arc::new(Stuck(None)));
-    until_over(&store, &["one", "two"]);
-    drop(server);
-    assert_eq!(asks(&model).len(), 1);
     assert!(told(&store).is_empty());
+
+    // Whoever sends one of them again hears what became of the turn that read it.
+    let again = |key: &str| {
+        let mut req = TurnRequest::new("desk", "second news");
+        req.inbound_key = Some(key.into());
+        daemon.run_turn_arc(&req, model.clone()).unwrap().status
+    };
+    assert_eq!(again("two"), "duplicate");
+    waiting(&store, "four", "fourth news", Trust::Friend, 2);
+    waiting(&store, "five", "fifth news", Trust::Friend, 2);
+    store
+        .recover_incomplete_where(9, |t| t.inbound_key.starts_with('f'))
+        .unwrap();
+    store.wait_together("four", &["five"], 1).unwrap();
+    assert_eq!(again("five"), "in_progress");
+    // The first one's sender runs the turn: it reads both.
+    assert_eq!(again("four"), "completed");
+    let asks = self::asks(&model);
+    let read = asks.last().unwrap();
+    assert!(
+        read.contains("fourth news") && read.contains("fifth news"),
+        "{read}"
+    );
+    assert_eq!(again("five"), "duplicate");
 }

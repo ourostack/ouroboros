@@ -3207,22 +3207,7 @@ impl Daemon {
         for turn in found.replay {
             let command = turn.payload["command"] == true;
             let theirs = elsewhere(turn.machine_id.as_deref());
-            // Another turn reads this message, so it ends as that one does.
-            let joined = arc.joined_turn(&turn.inbound_key)?;
-            if let Some(reader) = &joined {
-                if let Some((_, why)) = lost.iter().find(|(key, _)| key == reader) {
-                    let why = why.clone();
-                    untold.push((turn.inbound_key.clone(), why.clone()));
-                    lost.push((turn.inbound_key, why));
-                    continue;
-                }
-                let reader = arc.turn_attempt(reader)?;
-                if reader.is_some_and(|t| t.status == ouro_arc::TurnStatus::Completed) {
-                    arc.complete_turn(&turn.inbound_key)?;
-                    continue;
-                }
-            }
-            if joined.is_none() && turn.fruitless() >= MAX_TURN_ATTEMPTS && !theirs {
+            if turn.fruitless() >= MAX_TURN_ATTEMPTS && !theirs {
                 let why = format!(
                     "the daemon stopped this turn {MAX_TURN_ATTEMPTS} times in a row before it \
                      finished another step; it won't be tried again"
@@ -3301,36 +3286,25 @@ impl Daemon {
 
     /// Settles a turn gone on with after a restart that then failed. Nobody waits for its reply any
     /// more, so the agent is told, unless someone stopped the turn. One that failed before it
-    /// started is left for the next start, and the answer is then `false`. `read` are the other
-    /// messages the turn read.
-    pub(crate) fn resumed_turn_failed(
-        &self,
-        req: &TurnRequest,
-        read: &[&str],
-        error: &DaemonError,
-    ) -> Result<bool> {
+    /// started is left for the next start.
+    pub(crate) fn resumed_turn_failed(&self, req: &TurnRequest, error: &DaemonError) -> Result<()> {
         let Some(key) = &req.inbound_key else {
-            return Ok(false);
+            return Ok(());
         };
         let (arc, why) = (self.arc_store()?, error.to_string());
         let turn = arc.turn_attempt(key)?;
         if turn.is_none_or(|t| t.last_error.as_ref() != Some(&why)) {
-            return Ok(false);
+            return Ok(());
         }
         let stopped = matches!(
             error,
             DaemonError::Turn(TurnError::Model(ModelError::Cancelled))
         );
         if !stopped {
-            let keys = std::iter::once(key.as_str()).chain(read.iter().copied());
-            let lost: Vec<_> = keys.map(|key| (key.to_string(), why.clone())).collect();
-            self.tell_unanswered(&lost)?;
-        }
-        for key in read {
-            arc.fail_turn(key, &why, 0)?;
+            self.tell_unanswered(&[(key.clone(), why)])?;
         }
         arc.recover_incomplete_where(0, |t| t.inbound_key == *key && t.last_error.is_some())?;
-        Ok(true)
+        Ok(())
     }
 
     /// Wakes the agent once about messages that failed and won't run again, each with why, so that
@@ -5324,20 +5298,32 @@ impl Daemon {
         let now = self.clock.now_ms();
         // A turn that won't run again: what it left says whether it waits on a person, and what it
         // sent before it was cut off.
-        let ended = |status: &str, text: &str| {
+        let ended = |by: &str, status: &str, text: &str| {
             let mut history = self.load_history(&req.session)?;
-            if let Found::Approval(cp) = resume::find(arc, req, &key, &mut history)? {
+            if let Found::Approval(cp) = resume::find(arc, req, by, &mut history)? {
                 return Ok(self.render(&key, TurnOutcome::AwaitingApproval(cp), 0));
             }
             let mut ended = report(&key, status, text);
-            ended.delivered = resume::delivered(&history, &key);
+            ended.delivered = resume::delivered(&history, by);
             Ok(ended)
         };
         let attempt = match arc.begin_turn(&key, MAX_TURN_ATTEMPTS, now)? {
             TurnStart::Started { attempt } => attempt,
             TurnStart::AlreadyRunning => return Ok(report(&key, "in_progress", "")),
             TurnStart::AlreadyCompleted => {
+                let by = arc.joined_turn(&key)?.unwrap_or_else(|| key.clone());
+                let reader = arc.turn_attempt(&by)?;
+                match reader.map(|t| (t.status, t.last_error)) {
+                    Some((ouro_arc::TurnStatus::Pending | ouro_arc::TurnStatus::Running, _)) => {
+                        return Ok(report(&key, "in_progress", ""));
+                    }
+                    Some((ouro_arc::TurnStatus::Abandoned, why)) => {
+                        return ended(&by, "abandoned", &why.unwrap_or_default());
+                    }
+                    _ => {}
+                }
                 return ended(
+                    &by,
                     "duplicate",
                     "already handled; the model was not called again",
                 );
@@ -5346,11 +5332,19 @@ impl Daemon {
                 let why = arc.turn_attempt(&key)?.and_then(|t| t.last_error);
                 let why = why.map(|why| format!(": {why}")).unwrap_or_default();
                 return ended(
+                    &key,
                     "abandoned",
                     &format!("gave up after {attempts} attempts{why}"),
                 );
             }
         };
+        // Whoever runs it, it reads the messages that waited with it.
+        let waited = arc.waited_together(&key)?;
+        let with_them = (!waited.is_empty()).then(|| TurnRequest {
+            message: waiting::together(&waited, now),
+            ..req.clone()
+        });
+        let req = with_them.as_ref().unwrap_or(req);
         // Another process may have recorded it first.
         arc.set_turn_owner(&key, &owner)?;
         let session_lock = self.session_lock(&req.session);

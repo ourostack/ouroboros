@@ -50,7 +50,7 @@ pub fn answered_sql(key: &str) -> String {
 }
 
 /// The flag that says `inbound_key` joined the running turn `turn_key`. No key holds a newline.
-fn joined_flag(turn_key: &str, inbound_key: &str) -> String {
+pub(crate) fn joined_flag(turn_key: &str, inbound_key: &str) -> String {
     format!("joined:{inbound_key}\n{turn_key}")
 }
 
@@ -235,11 +235,6 @@ impl ArcStore {
         self.set_flag(&joined_flag(turn_key, inbound_key), true, now_ms)
     }
 
-    /// Takes back [`Self::join_turn`]: that turn never ran.
-    pub fn leave_turn(&self, turn_key: &str, inbound_key: &str, now_ms: u64) -> Result<()> {
-        self.set_flag(&joined_flag(turn_key, inbound_key), false, now_ms)
-    }
-
     /// The turn a message joined.
     pub fn joined_turn(&self, inbound_key: &str) -> Result<Option<String>> {
         let prefix = joined_flag("", inbound_key);
@@ -247,7 +242,7 @@ impl ArcStore {
         self.transaction(|tx| {
             let mut stmt = tx.conn().prepare(
                 "SELECT substr(name, length(?1) + 1) FROM control_flags \
-                 WHERE name >= ?1 AND name < ?2 AND value = 1 ORDER BY name LIMIT 1",
+                 WHERE name >= ?1 AND name < ?2 ORDER BY name LIMIT 1",
             )?;
             let mut rows = stmt.query_map([&prefix, &end], |r| r.get(0))?;
             Ok(rows.next().transpose()?)
