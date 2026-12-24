@@ -428,7 +428,7 @@ export function usage(): string {
     "  ouro shepherd maintenance --agent <name> --expected-revision <n> --request-id <id> --destination <path> [--json]",
     "  ouro session list [--agent <name>]",
     "  ouro sessions [--agent <name>] [--show <session-id>] [--message <message-id>] [--limit <n>] [--json]",
-    "  ouro obligations [--agent <name>] [--status pending|closed|all] [--friend <id or name>] [--limit <n>] [--json]",
+    "  ouro obligations [--agent <name>] [--show <promise-id>] [--status pending|closed|all] [--friend <id or name>] [--limit <n>] [--json]",
     "  ouro memory search [--agent <name>] <words> [--kind <kind>] [--limit <n>] [--json]",
     "  ouro ax usage [--agent <name>] [--days <n>] [--json]",
     "  ouro bundle inspect [--agent <name>] [--json]",
