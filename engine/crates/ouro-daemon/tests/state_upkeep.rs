@@ -1,9 +1,14 @@
 //! `state/` stays bounded with no archive: week-old shell overflow logs are deleted, and a log
 //! file past 5 MB is cut to its newest whole lines, in place.
 
+use ouro_arc::KIND_OBLIGATIONS;
+use ouro_core::{Clock, ManualClock};
 use ouro_daemon::heart::upkeep::{LOG_KEEP_BYTES, LOG_MAX_BYTES, OVERFLOW_MAX_AGE, Swept, sweep};
+use ouro_daemon::{Daemon, SyntheticModel, TurnRequest};
+use serde_json::json;
 use std::fs::{self, File};
 use std::io::Write;
+use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
 fn aged(path: &std::path::Path, age: Duration, now: SystemTime) {
@@ -89,4 +94,44 @@ fn a_log_past_its_limit_keeps_its_newest_whole_lines_and_its_writer() {
 fn a_bundle_with_nothing_to_sweep_is_left_alone() {
     let dir = tempfile::tempdir().unwrap();
     assert_eq!(sweep(dir.path(), SystemTime::now()), Swept::default());
+}
+
+/// The export reads every record, and a turn that ran it kept its session busy meanwhile
+/// (ouroboros#3530). A command that runs one turn itself has no loop to leave it to.
+#[test]
+fn a_turn_leaves_the_export_to_the_daemons_loop() {
+    for served in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("synthetic.ouro");
+        fs::create_dir_all(root.join("psyche")).unwrap();
+        fs::write(
+            root.join("agent.json"),
+            r#"{"name":"synthetic","humanFacing":{"provider":"synthetic","model":"synthetic-1"},"agentFacing":{"provider":"synthetic","model":"synthetic-1"}}"#,
+        )
+        .unwrap();
+        let clock = Arc::new(ManualClock::new(1_800_000_000_000));
+        let daemon = Daemon::open(&root)
+            .unwrap()
+            .with_clock(Arc::clone(&clock) as Arc<dyn Clock>);
+        if served {
+            daemon.interrupted_turns().unwrap();
+        }
+        let body = json!({"id": "tidy", "status": "active"});
+        daemon
+            .arc_store()
+            .unwrap()
+            .put_record(KIND_OBLIGATIONS, "tidy", &body)
+            .unwrap();
+        daemon.mark_snapshots_dirty();
+        clock.advance(60_000);
+        let file = root.join("arc/obligations/tidy.json");
+
+        daemon
+            .run_turn(&TurnRequest::new("s1", "hello"), &SyntheticModel)
+            .unwrap();
+        assert_eq!(file.exists(), !served, "served: {served}");
+
+        daemon.flush_snapshots_if_due().unwrap();
+        assert!(file.exists(), "served: {served}");
+    }
 }
