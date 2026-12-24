@@ -100,7 +100,7 @@ fn scan_all(daemon: &Daemon, now_ms: u64) -> crate::Result<Scan> {
             Err(e) => Err(e.to_string()),
         };
         if let Err(e) = stepped {
-            scan.errors.push(format!("job monitor `{}`: {e}", rec.id));
+            scan.errors.push(format!("job watch `{}`: {e}", rec.id));
         }
     }
     Ok(scan)
@@ -576,7 +576,7 @@ impl<'a> OwnJobs<'a> {
 /// How the news of a monitor's current wake begins, which is how the history is seen to hold it.
 fn wake_head(id: &str, monitor: &JobMonitor) -> String {
     format!(
-        "{NEWS_PREFIX} a job this turn started woke you (monitor `{id}`, wake {}).",
+        "{NEWS_PREFIX} a job this turn started woke you (watch `{id}`, wake {}).",
         monitor.wakes
     )
 }
@@ -689,7 +689,7 @@ pub(crate) fn wake_lines(monitor: &JobMonitor, wake: &MonitorWake, task_id: &str
         ),
     };
     let mut text = format!(
-        "Monitor: background job `{}` running `{}` woke you: {why}.\n",
+        "Watch: background job `{}` running `{}` woke you: {why}.\n",
         monitor.job_id, monitor.command
     );
     if !wake.lines.is_empty() {
@@ -702,7 +702,7 @@ pub(crate) fn wake_lines(monitor: &JobMonitor, wake: &MonitorWake, task_id: &str
         monitor,
         wake,
         task_id,
-        "The monitor is finished and its job stopped.",
+        "The watch is finished and its job stopped.",
     ));
     text
 }
@@ -712,7 +712,7 @@ fn event_lines(monitor: &JobMonitor, wake: &MonitorWake, task_id: &str) -> Strin
     let pattern = monitor.pattern.as_deref().unwrap_or_default();
     let mut text = if wake.lines.is_empty() {
         format!(
-            "Event monitor: no event matched `{pattern}` before it expired at {}.\n",
+            "Watch: no event matched `{pattern}` before it expired at {}.\n",
             format_iso8601_utc(monitor.expires_at_ms)
         )
     } else {
@@ -725,7 +725,7 @@ fn event_lines(monitor: &JobMonitor, wake: &MonitorWake, task_id: &str) -> Strin
         monitor,
         wake,
         task_id,
-        "The monitor is finished.",
+        "The watch is finished.",
     ));
     text
 }
