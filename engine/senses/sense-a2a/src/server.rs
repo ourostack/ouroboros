@@ -142,9 +142,11 @@ impl Intake {
         // A peer that changed its key is moved to it first, so this message is judged as that peer's.
         if let Some(meta) = inbound.transport_meta.as_object_mut()
             && let Some(carried) = meta.remove(KEY_HANDOFFS_FIELD)
+            && !self
+                .handler
+                .follow_key_change(&inbound.sender_external_id, &carried)
         {
-            self.handler
-                .follow_key_change(&inbound.sender_external_id, &carried);
+            return Err((503, KEY_CHANGE_UNSAVED));
         }
         if inbound.content_blocks.is_empty() {
             // Heard, whoever it is. The daemon has nothing to answer.
@@ -363,6 +365,10 @@ pub fn verify_and_build_inbound(
 /// taken once they agree.
 pub(crate) const FROM_THE_FUTURE: &str = "issued_in_the_future";
 
+/// Why a message was refused whose sender's key change couldn't be written down. It can be sent
+/// again, and the relay keeps it.
+pub(crate) const KEY_CHANGE_UNSAVED: &str = "key_change_unsaved";
+
 /// What a peer that already has a message answers when it arrives again.
 pub(crate) const REPLAYED: &str = "replayed_envelope";
 const UNSEAL_FAILED: &str = "unseal_failed";
@@ -502,6 +508,7 @@ fn serve_one(mut req: tiny_http::Request, ctx: &ServerContext) {
                 ),
                 "host_backpressure" => (-32012, "host backpressure"),
                 "host_unavailable" => (-32010, "host unavailable"),
+                KEY_CHANGE_UNSAVED => (-32010, "couldn't save your new key"),
                 other => (-32001, other),
             };
             let mut error = json!({"code": code, "message": said});

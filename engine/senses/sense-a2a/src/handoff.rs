@@ -155,14 +155,14 @@ pub fn keep_own_handoff(
 
 /// Leaves the agent's handoffs at the relay for each of `peers`, sealed by its `new` key. A peer's
 /// inbox takes messages only from DIDs the peer lists, so it is the `old` key that is let in, and
-/// this is the last moment there is one. Returns why, for each peer it couldn't leave them for.
+/// this is the last moment there is one. Returns each peer it couldn't leave them for, and why.
 pub fn tell_through_relay<'a>(
     relay: &str,
     old: &A2AIdentity,
     new: &A2AIdentity,
     handoffs: &[KeyHandoff],
     peers: impl Iterator<Item = &'a String>,
-) -> Result<HashMap<String, String>, String> {
+) -> Result<Vec<(String, String)>, String> {
     let relay = RelayClient::new(relay, old)?;
     let mut news = message_envelope(&new.did, "", ouro_sense_sdk::now_ms());
     news[KEY_HANDOFFS_FIELD] = json!(handoffs);
@@ -185,10 +185,25 @@ pub struct PeerFiles {
     pub peers_file: Option<PathBuf>,
 }
 
+/// Why a handoff from a known peer was not followed.
+#[derive(Debug, PartialEq, Eq, thiserror::Error)]
+pub enum NotFollowed {
+    #[error("{0}")]
+    Refused(String),
+    /// It is good, and following it later may work.
+    #[error("{0}")]
+    Unsaved(String),
+}
+
 /// Moves the peer that signs as `did` to that DID when the handoffs it `carried` lead there from
 /// a DID a trusted friend record holds. Returns the DID it moved from; `None` when there is
-/// nothing to follow. `Err` says why a handoff from a known peer was not followed.
-pub fn follow(files: &PeerFiles, did: &str, carried: &Value) -> Result<Option<String>, String> {
+/// nothing to follow.
+pub fn follow(
+    files: &PeerFiles,
+    did: &str,
+    carried: &Value,
+) -> Result<Option<String>, NotFollowed> {
+    let refused = |why: &str| Err(NotFollowed::Refused(why.into()));
     // By the DID each leads to: anyone may have sent these, in any number.
     let handoffs: HashMap<String, KeyHandoff> = carried
         .as_array()
@@ -227,18 +242,16 @@ pub fn follow(files: &PeerFiles, did: &str, carried: &Value) -> Result<Option<St
         return if trusted(own) {
             Ok(None)
         } else {
-            Err(format!(
-                "friend record `{}` already holds the new DID",
-                own["id"].as_str().unwrap_or_default()
-            ))
+            let id = own["id"].as_str().unwrap_or_default();
+            refused(&format!("friend record `{id}` already holds the new DID"))
         };
     }
     let mut last = 0;
     for step in chain.iter().rev() {
         match step.verified_at() {
-            None => return Err("a handoff signature does not check out".into()),
+            None => return refused("a handoff signature does not check out"),
             Some(at) if at <= last => {
-                return Err("a handoff is dated out of order".into());
+                return refused("a handoff is dated out of order");
             }
             Some(at) => last = at,
         }
@@ -307,8 +320,10 @@ fn trusted(record: &Value) -> bool {
 }
 
 /// Makes `change` to the JSON in `file`, on the way to the DID `new`.
-fn edit(file: &Path, new: &str, change: impl FnOnce(&mut Value)) -> Result<(), String> {
-    let failed = |e: String| format!("cannot move `{}` to `{new}`: {e}", file.display());
+fn edit(file: &Path, new: &str, change: impl FnOnce(&mut Value)) -> Result<(), NotFollowed> {
+    let failed = |e: String| {
+        NotFollowed::Unsaved(format!("cannot move `{}` to `{new}`: {e}", file.display()))
+    };
     let text = std::fs::read_to_string(file).map_err(|e| failed(e.to_string()))?;
     let mut value: Value = serde_json::from_str(&text).map_err(|e| failed(e.to_string()))?;
     let was = value.clone();

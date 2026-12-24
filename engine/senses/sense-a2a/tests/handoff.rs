@@ -51,6 +51,14 @@ impl Bundle {
         std::fs::write(self.friend_file(id), record.to_string()).unwrap();
     }
 
+    /// A folder in the way of the record's temporary copy, so the record can't be written.
+    pub(crate) fn block(&self) -> PathBuf {
+        let tmp = format!("{}.tmp", std::process::id());
+        let blocker = self.friend_file("peer").with_extension(tmp);
+        std::fs::create_dir(&blocker).unwrap();
+        blocker
+    }
+
     fn record(&self) -> Value {
         serde_json::from_str(&std::fs::read_to_string(self.friend_file("peer")).unwrap()).unwrap()
     }
@@ -160,6 +168,7 @@ fn keeps_untrusted_and_hand_linked_peers_apart() {
     assert_eq!(follow(&linked.files, &new.did, &carried), Ok(None));
     linked.friend("again", &new.did, "stranger");
     let why = follow(&linked.files, &new.did, &carried).unwrap_err();
+    let why = why.to_string();
     assert!(why.contains("`again` already holds the new DID"), "{why}");
     assert!(linked.holds(&old.did));
 }
@@ -169,10 +178,7 @@ fn a_failed_move_is_finished_by_the_next_message() {
     let [old, new] = ids();
     let carried = json!([KeyHandoff::sign(&old, &new, &at(0))]);
     let bundle = Bundle::new(&old.did, "friend");
-    // A folder in the way of the record's temporary copy stops the second write.
-    let tmp = format!("{}.tmp", std::process::id());
-    let blocker = bundle.friend_file("peer").with_extension(tmp);
-    std::fs::create_dir(&blocker).unwrap();
+    let blocker = bundle.block();
     assert!(follow(&bundle.files, &new.did, &carried).is_err());
     assert!(bundle.holds(&old.did));
     std::fs::remove_dir(&blocker).unwrap();
@@ -386,26 +392,58 @@ fn a_peer_that_was_off_hears_of_the_change_when_it_is_back() {
     peer.stop();
 }
 
-/// Any answer but "busy" ends the telling, so a peer that doesn't know the agent isn't asked again.
+/// A peer on an older version refuses what it can't read. It is told again, less and less often,
+/// until it takes it.
 #[test]
-fn a_busy_peer_is_told_again_and_one_that_refuses_is_not() {
+fn a_peer_is_told_again_less_and_less_often_until_it_takes_it() {
     let [them, old, new] = ids();
-    let no = |code: i64| {
-        let error = json!({"code": code, "message": "no"});
-        json!({"jsonrpc": "2.0", "id": "$ID", "error": error})
-            .to_string()
-            .replace(r#""$ID""#, "$ID")
-    };
-    let (busy, refused) = (no(code::BACKPRESSURE), no(-32003));
-    let script = vec![(200, &*busy), (200, &*refused), (200, &*refused)];
+    let error = json!({"code": -32001, "message": "empty_message"});
+    let no = json!({"jsonrpc": "2.0", "id": "$ID", "error": error}).to_string();
+    let no = no.replace(r#""$ID""#, "$ID");
+    let yes = r#"{"jsonrpc":"2.0","id":$ID,"result":{"status":{"state":"submitted"}}}"#;
+    let script = vec![
+        (400, &*no),
+        (400, &*no),
+        (400, &*no),
+        (200, yes),
+        (200, yes),
+    ];
     let (url, asked) = crate::delivery::peer(script);
     let mut cfg = knowing(&Bundle::new(&them.did, "family"), &them.did, &url);
     cfg.own_handoffs = vec![KeyHandoff::sign(&old, &new, &at(0))];
-    cfg.tell_again = Duration::from_millis(20);
+    cfg.tell_again = Duration::from_millis(100);
+    let started = std::time::Instant::now();
     let (_host, changed) = start(cfg, &new, &Arc::default());
-    crate::relay::until("told again", || asked.lock().unwrap().len() == 2);
-    std::thread::sleep(Duration::from_millis(300));
-    assert_eq!(asked.lock().unwrap().len(), 2);
+    crate::relay::until("taken", || asked.lock().unwrap().len() == 4);
+    // 100, 200 and 400 ms between the four.
+    assert!(started.elapsed() >= Duration::from_millis(700));
+    std::thread::sleep(Duration::from_millis(900));
+    let asked = asked.lock().unwrap();
+    assert_eq!(asked.len(), 4);
+    assert_ne!(
+        asked[0]["id"], asked[1]["id"],
+        "a relay could check a guess"
+    );
+    changed.stop();
+}
+
+/// A paused agent tells nobody until it is resumed.
+#[test]
+fn a_paused_agent_waits_to_tell_its_peers() {
+    let [them, old, new] = ids();
+    let (url, asked) = crate::delivery::peer(vec![]);
+    let mut cfg = knowing(&Bundle::new(&them.did, "family"), &them.did, &url);
+    cfg.own_handoffs = vec![KeyHandoff::sign(&old, &new, &at(0))];
+    cfg.tell_again = Duration::from_millis(100);
+    let (_host, changed) = start(cfg, &new, &Arc::default());
+    changed.handler().pause(true);
+    // One may have been on its way.
+    std::thread::sleep(Duration::from_millis(50));
+    let before = asked.lock().unwrap().len();
+    std::thread::sleep(Duration::from_millis(800));
+    assert_eq!(asked.lock().unwrap().len(), before);
+    changed.handler().pause(false);
+    crate::relay::until("told", || asked.lock().unwrap().len() > before);
     changed.stop();
 }
 

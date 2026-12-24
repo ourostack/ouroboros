@@ -16,7 +16,9 @@ use crate::crypto::{
 };
 use crate::peers::check_url;
 use crate::sense::ShutdownSignal;
-use crate::server::{FROM_THE_FUTURE, Intake, REPLAYED, extract_sealed_envelope};
+use crate::server::{
+    FROM_THE_FUTURE, Intake, KEY_CHANGE_UNSAVED, REPLAYED, extract_sealed_envelope,
+};
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use blake2::digest::consts::U32;
@@ -338,11 +340,11 @@ fn collect_once(
         {
             let health = intake.handler.health();
             health.record_rejection(now_ms(), status, "/relay", reason);
+            if matches!(reason, FROM_THE_FUTURE | KEY_CHANGE_UNSAVED) {
+                continue;
+            }
             if matches!(status, 429 | 503) {
                 return Ok(());
-            }
-            if reason == FROM_THE_FUTURE {
-                continue;
             }
         }
         relay.remove(&message.queue_id)?;

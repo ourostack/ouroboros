@@ -489,10 +489,21 @@ fn a_peer_only_the_relay_reaches_follows_a_key_change() {
         &format_iso8601_utc_ms(now_ms()),
     )];
     let peers = [b.did.clone(), stranger.did.clone(), "not a DID".into()];
-    let untold = tell_through_relay(&relay.url, &old, &new, &handoffs, peers.iter()).unwrap();
+    let tell = || tell_through_relay(&relay.url, &old, &new, &handoffs, peers.iter()).unwrap();
+    let untold = tell();
     assert_eq!(untold.len(), 2);
-    assert!(untold[&stranger.did].contains("isn't registered there"));
-    assert!(untold["not a DID"].contains("did:key"));
+    assert!(untold[0].0 == stranger.did && untold[0].1.contains("isn't registered there"));
+    assert!(untold[1].0 == "not a DID" && untold[1].1.contains("did:key"));
+    // The id is new each time: from one made of the DIDs, the relay could check a guess.
+    tell();
+    let ids: HashSet<_> = {
+        let state = relay.state.lock().unwrap();
+        let queue = state.boxes[&b.did].queue.iter();
+        queue
+            .map(|m| m["message"]["messageId"].to_string())
+            .collect()
+    };
+    assert_eq!(ids.len(), 2);
     let seen = relay.state.lock().unwrap().seen.clone();
     assert!(!seen.contains(&old.did) && !seen.contains(&new.did));
 
@@ -506,7 +517,12 @@ fn a_peer_only_the_relay_reaches_follows_a_key_change() {
         },
     );
     assert!(changed.say(&b, "k-1", "too soon").is_err());
+    // What Bob can't save stays at the relay until he can.
+    let block = bundle.block();
     let bob = bob();
+    until("bob tries", || bob.sense.health().rejected_requests > 0);
+    assert!(bundle.holds(&old.did) && relay.waiting_for(&b.did) == 2);
+    std::fs::remove_dir(block).unwrap();
     until("bob follows", || bundle.holds(&new.did));
     until("bob takes alice's messages from the new key", || {
         changed.say(&b, "k-2", "still me").is_ok()
