@@ -23,7 +23,7 @@ import { digestApprovalToolDefinition } from "./tool-approval";
 import type { ApprovalSuspensionCheckpoint } from "./tool-approval";
 import { getChannelCapabilities, channelToFacing, type Facing } from "@ouro.bot/friends"
 import type { AssistantMessageWithReasoning, ResponseItem } from "./streaming";
-import { SettleFinalizationCallbackError } from "./streaming";
+import { sendableToolCall, SettleFinalizationCallbackError } from "./streaming";
 import { emitNervesEvent } from "../nerves/runtime";
 import type { TurnResult } from "./streaming";
 import type { UsageData } from "../mind/context";
@@ -2167,7 +2167,11 @@ async function runCountedTurn(
     const settles = calls.some((call) => call.type === "function" && call.function.name === "settle")
     if (settles || new Set(calls.map((call) => call.id)).size < calls.length) rejectToolBatch(assistant, reasons)
     // Text written beside the call was held back with it, so only the call is kept.
-    else pushGenerated({ ...assistant, content: null }, ...refusalResults(assistant, reasons))
+    else {
+      pushGenerated({ ...assistant, content: null }, ...refusalResults(assistant, reasons))
+      // A provider that keeps its own copy of the turn has the call but not its answer, and would refuse the next request.
+      providerRuntime.resetTurnState(messages)
+    }
   }
   const pendingRequiredToolCalls = (): { missing: string[]; message: string } | null => {
     const missing = requiredToolCallNames.filter((name) => !dispatchedRequiredToolCalls.has(name));
@@ -2405,6 +2409,9 @@ async function runCountedTurn(
       // Whatever path built this request, every tool call reaches the provider with a result: a gap the runtime left must
       // never 400 the turn and leave the agent unable to answer.
       repairOrphanedToolCalls(attemptMessages)
+      attemptMessages = attemptMessages.map((message) => message.role === "assistant" && message.tool_calls
+        ? { ...message, tool_calls: message.tool_calls.map(sendableToolCall) }
+        : message)
       const currentTurnStart = (): number => currentUserMessage ? Math.max(0, attemptMessages.indexOf(currentUserMessage)) : 0
       if (replayedReasoningDropped) attemptMessages = dropReplayedReasoning(attemptMessages, currentTurnStart())
       if (rejectedAttempt.length > 0 || canonicalBudget.status !== "within_budget" || replayedReasoningDropped) providerRuntime.resetTurnState(attemptMessages)

@@ -3301,6 +3301,60 @@ describe("runAgent tool loop guard", () => {
       expectRefusalKept(messages, "refused", "malformed JSON")
     })
 
+    it("sends a kept refused call in a form every provider takes, and saves it exactly as it was made", async () => {
+      const messages: ChatCompletionMessageParam[] = [{ role: "user", content: "make the card" }]
+      const { runtime, views } = runtimeFor([
+        response("", [{ name: "probe", id: "broken", arguments: "{" }]),
+        response("", [{ name: "probe", id: "list", arguments: "[1]" }]),
+        response("", [{ name: "functions.probe", id: "dotted", arguments: "{}" }]),
+        response("", [call("probe", "fine")]),
+        response("done"),
+      ], messages)
+      const { runAgent } = await import("../../heart/core")
+      await runAgent(messages, makeCallbacks(), undefined, undefined, { tools: [probeTool], execTool: vi.fn(async () => "receipt"), providerRuntimeOverride: runtime })
+      const calls = (history: ChatCompletionMessageParam[]) => history.flatMap((message) => message.role === "assistant" ? message.tool_calls ?? [] : [])
+        .map((entry) => entry.type === "function" ? [entry.id, entry.function.name, entry.function.arguments] : [])
+      expect(views).toHaveLength(5)
+      const fine = calls(messages).find(([id]) => id === "fine")!
+      expect(calls(views[4] as ChatCompletionMessageParam[])).toEqual([["broken", "probe", "{}"], ["list", "probe", "{}"], ["dotted", "functions_probe", "{}"], fine])
+      expect(calls(messages)).toEqual([["broken", "probe", "{"], ["list", "probe", "[1]"], ["dotted", "functions.probe", "{}"], fine])
+    })
+
+    it("leaves a sound tool call alone when it goes out, and names one that has no name", async () => {
+      const { sendableToolCall } = await import("../../heart/streaming")
+      const sound = { id: "a", type: "function" as const, function: { name: "probe", arguments: "{\"value\":\"safe\"}" } }
+      expect(sendableToolCall(sound)).toBe(sound)
+      const custom = { id: "b", type: "custom" as const, custom: { name: "x.y", input: "" } }
+      expect(sendableToolCall(custom)).toBe(custom)
+      expect(sendableToolCall({ id: "c", type: "function", function: { name: "", arguments: "" } })).toEqual({ id: "c", type: "function", function: { name: "unnamed", arguments: "{}" } })
+    })
+
+    it("gives a provider that keeps its own copy of the turn the refusal too, so no call is left unanswered", async () => {
+      const { toResponsesInput } = await import("../../heart/streaming")
+      const messages: ChatCompletionMessageParam[] = [{ role: "user", content: "make the card" }]
+      const { runtime } = runtimeFor([], messages)
+      const turns = [[{ name: "probe", id: "refused", arguments: "{" }], [call("probe", "later")], []]
+      const sent: Array<Array<Record<string, unknown>>> = []
+      let native: Array<Record<string, unknown>> = []
+      // The same bookkeeping as azure.ts, openai-codex.ts and github-copilot.ts on the Responses API.
+      runtime.resetTurnState = (history) => { native = toResponsesInput(history).input as unknown as Array<Record<string, unknown>> }
+      runtime.appendToolOutput = (callId, output) => { native.push({ type: "function_call_output", call_id: callId, output }) }
+      runtime.streamTurn = vi.fn(async () => {
+        sent.push(structuredClone(native))
+        const toolCalls = turns[sent.length - 1]!
+        for (const made of toolCalls) native.push({ type: "function_call", call_id: made.id, name: made.name, arguments: made.arguments })
+        return { content: toolCalls.length > 0 ? "" : "the card was refused", toolCalls, outputItems: [] }
+      })
+      const { runAgent } = await import("../../heart/core")
+      await runAgent(messages, makeCallbacks(), undefined, undefined, { tools: [probeTool], execTool: vi.fn(async () => "receipt"), providerRuntimeOverride: runtime })
+      expect(sent).toHaveLength(3)
+      for (const request of sent) {
+        const ids = (type: string) => request.filter((item) => item.type === type).map((item) => item.call_id)
+        expect(ids("function_call_output")).toEqual(ids("function_call"))
+      }
+      expect(sent[2]!.find((item) => item.type === "function_call_output" && item.call_id === "refused")?.output).toContain("malformed JSON")
+    })
+
     it("keeps a refused settle out of the history, since its draft reached nobody", async () => {
       const messages: ChatCompletionMessageParam[] = [{ role: "user", content: "hi" }]
       const { runtime, views } = runtimeFor([response("", [{ name: "settle", id: "refused-draft", arguments: "{" }]), response("hello")], messages)
