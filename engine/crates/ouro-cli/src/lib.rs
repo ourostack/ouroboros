@@ -4473,7 +4473,7 @@ fn execute(
                                 thing: "run-turn".into(),
                                 problem: msg,
                                 fix: Some(format!(
-                                    "run `{TOOL_NAME} doctor --json`: if it lists the turn as still running, let it finish or stop it with `{TOOL_NAME} cancel --bundle {} --session {session}`; otherwise retry",
+                                    "run `{TOOL_NAME} doctor --json`: if it lists the turn as still running, let it finish or stop it with `{TOOL_NAME} cancel --bundle {0} --session {session}`; otherwise look for the reply with `{TOOL_NAME} sessions --bundle {0} --show {session}` before you send it again",
                                     daemon.bundle().root().display()
                                 )),
                                 actor: Some("agent-runnable".into()),

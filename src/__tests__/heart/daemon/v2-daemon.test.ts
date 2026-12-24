@@ -175,7 +175,11 @@ describe("ouro msg for an ouro-v2 agent", () => {
     const bundlesRoot = tempRoot()
     v2Agent(bundlesRoot)
     const { result } = await msg(bundlesRoot, { exitCode: null, stdout: "", stderr: "", outputDir: "/tmp/my answers" }, "--to", "slugger", "hi")
-    expect(result).toBe("Sent. slugger is still working on it. This prints the reply once there is one, or why there won't be: cat '/tmp/my answers'/*")
+    expect(result).toBe([
+      "Sent. slugger is still working on it, so don't send it again. This prints how it ended: cat '/tmp/my answers'/*",
+      "If that says it timed out, slugger is still going. Its reply will be here: ouro sessions --agent slugger --show cli",
+      "If it says awaiting_approval, a person has to decide first: ouro approvals --agent slugger",
+    ].join("\n"))
   })
 
   it("prints a reply as it is, and says so when the turn stopped without one", async () => {
