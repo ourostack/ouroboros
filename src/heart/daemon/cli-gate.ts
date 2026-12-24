@@ -13,7 +13,7 @@ const GLOBAL_VALUE_FLAGS = ["--why", "--why-file", "--agent"];
 // cli-defaults.ts. cli-gate-flags.test.ts fails when a literal is added or removed, so the gate never refuses a flag
 // the CLI reads.
 export const PARSER_FLAGS: readonly string[] = [
-  "--account", "--action", "--admission", "--agent", "--alert-file", "--allow-send", "--answers", "--api-key",
+  "--account", "--action", "--admission", "--agent", "--alert-file", "--all", "--allow-send", "--answers", "--api-key",
   "--api-key-file", "--apply", "--args", "--await", "--backup", "--base-url", "--binding", "--bundle", "--cadence", "--cancelled", "--card-url",
   "--category", "--change-key", "--channel", "--clone", "--clone-path", "--commit", "--component", "--context", "--cooldown-minutes", "--copy-for-v2",
   "--credential-item", "--delegated", "--deployment", "--desk", "--did", "--dry-run", "--email", "--endpoint",
@@ -34,7 +34,7 @@ export const PARSER_FLAGS: readonly string[] = [
   "--silent-consent", "--since", "--socket", "--source", "--state", "--status", "--store", "--strict", "--summary",
   "--surface", "--switch", "--task", "--template", "--text", "--title", "--to", "--tool", "--topic", "--track", "--trigger",
   "--trust", "--trust-gateway", "--ttl-minutes", "--type", "--uid", "--unattended", "--upstream", "--username",
-  "--value", "--value-file", "--verify", "--version", "--web", "--which", "--workbench-mcp", "--worker-idle-minutes", "--yes"
+  "--v1", "--value", "--value-file", "--verify", "--version", "--web", "--which", "--workbench-mcp", "--worker-idle-minutes", "--yes"
 ];
 
 /** The error codes the gate raises, as the commands' Ouro AX cards name them. */

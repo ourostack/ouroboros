@@ -2097,6 +2097,8 @@ const CATEGORY_CHECKERS: Array<{ name: string; fn: CategoryChecker }> = [
 export interface RunDoctorOptions {
   /** Run only the named category (case-insensitive). When unset, runs all categories. */
   category?: string
+  /** What the ouro-v2 agents here change: which of the categories below still say something, and ouro-v2's own answers. */
+  v2?: { checks: "all" | "cli" | "none"; agents: readonly string[]; categories: DoctorCategory[] }
 }
 
 export const KNOWN_DOCTOR_CATEGORIES: readonly string[] = CATEGORY_CHECKERS.map((c) => c.name)
@@ -2108,11 +2110,17 @@ export async function runDoctorChecks(deps: DoctorDeps, options: RunDoctorOption
   /* v8 ignore next -- branch: filter present vs absent — covered separately by --category and plain doctor tests but the filter-array generation isn't double-counted by both code paths in the same suite @preserve */
   const checkers = filter
     ? CATEGORY_CHECKERS.filter((c) => c.name.toLowerCase() === filter)
-    : CATEGORY_CHECKERS
+    : CATEGORY_CHECKERS.filter((c) => !options.v2 || options.v2.checks === "all" || (options.v2.checks === "cli" && c.name === "CLI"))
+  // These checks read a bundle as v1 does, so they would call a healthy ouro-v2 agent broken.
+  const v2Bundles = new Set(options.v2?.agents.map((agent) => `${agent}.ouro`))
+  const checkerDeps = v2Bundles.size === 0 ? deps : {
+    ...deps,
+    readdirSync: (dir: string) => dir === deps.bundlesRoot ? deps.readdirSync(dir).filter((name) => !v2Bundles.has(name)) : deps.readdirSync(dir),
+  }
 
   for (const checker of checkers) {
     try {
-      const category = await Promise.resolve(checker.fn(deps))
+      const category = await Promise.resolve(checker.fn(checkerDeps))
       categories.push(category)
     } catch (error) {
       emitNervesEvent({
@@ -2133,5 +2141,6 @@ export async function runDoctorChecks(deps: DoctorDeps, options: RunDoctorOption
     }
   }
 
+  categories.push(...options.v2?.categories ?? [])
   return { categories, summary: computeSummary(categories) }
 }

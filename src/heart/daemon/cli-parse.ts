@@ -3119,8 +3119,10 @@ export function parseOuroCommand(args: string[]): OuroCliCommand {
   if (head === "up") {
     const noRepair = args.includes("--no-repair")
     const latest = args.includes("--latest")
+    const { agent } = extractAgentFlag(args.slice(1))
     return {
       kind: "daemon.up",
+      ...(agent ? { agent } : {}),
       ...(noRepair ? { noRepair: true } : {}),
       ...(latest ? { latest: true } : {}),
     }
@@ -3188,16 +3190,22 @@ export function parseOuroCommand(args: string[]): OuroCliCommand {
     if (unknown.length > 0) throw new Error(SELF_UPDATE_USAGE)
     return { kind: "self-update", ...(rest.includes("--unattended") ? { unattended: true } : {}) }
   }
-  if (head === "stop" || head === "down") return { kind: "daemon.stop" }
+  if (head === "stop" || head === "down") {
+    const { agent, rest } = extractAgentFlag(args.slice(1))
+    const all = rest.includes("--all")
+    const v1 = rest.includes("--v1")
+    if (Number(agent !== undefined) + Number(all) + Number(v1) > 1) throw new Error("Usage: ouro stop [--agent <name> | --v1 | --all]")
+    return { kind: "daemon.stop", ...(agent ? { agent } : {}), ...(all ? { all: true as const } : {}), ...(v1 ? { v1: true as const } : {}) }
+  }
   if (head === "status") {
     const { agent, rest } = extractAgentFlag(args.slice(1))
     const json = rest.includes("--json")
     const unknown = rest.filter((token) => token !== "--json")
     if (agent) {
-      if (unknown.length > 0 || json) throw new Error("Usage: ouro status [--json] OR ouro status --agent <name>")
-      return { kind: "provider.status", agent }
+      if (unknown.length > 0) throw new Error("Usage: ouro status [--agent <name>] [--json]")
+      return { kind: "provider.status", agent, ...(json ? { json: true } : {}) }
     }
-    if (unknown.length > 0) throw new Error("Usage: ouro status [--json] OR ouro status --agent <name>")
+    if (unknown.length > 0) throw new Error("Usage: ouro status [--agent <name>] [--json]")
     return { kind: "daemon.status", ...(json ? { json: true } : {}) }
   }
   if (head === "use") return parseProviderUseCommand(args.slice(1))
@@ -3299,6 +3307,8 @@ export function parseOuroCommand(args: string[]): OuroCliCommand {
       }
     }
     const command: Extract<OuroCliCommand, { kind: "doctor" }> = { kind: "doctor" }
+    const { agent } = extractAgentFlag(tail)
+    if (agent) command.agent = agent
     if (category !== undefined) command.category = category
     if (strict) command.strict = true
     // --json default is only emitted for "plain" doctor invocations.

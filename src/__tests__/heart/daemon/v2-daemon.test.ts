@@ -267,46 +267,27 @@ describe("chat with an agent that runs on ouro-v2", () => {
 })
 
 describe("the home menu's other entries for an agent that runs on ouro-v2", () => {
-  it("names the ouro-v2 commands instead of starting the v1 daemon", async () => {
+  it("starts the agent from Start Ouro", async () => {
     const bundlesRoot = tempRoot()
     const bundleRoot = writeBundle(bundlesRoot, "slugger", { agentJson: V2_AGENT_JSON })
-    const deps = chatDeps(bundlesRoot, ["slugger"], ["2"])
+    writeDescriptor(bundleRoot, descriptor(EXITED_PID))
+    const captureV2Command = vi.fn(async () => ({ exitCode: 0, stdout: "daemon slugger up", stderr: "" }))
+    const deps = { ...chatDeps(bundlesRoot, ["slugger"], ["2"]), checkSocketAlive: vi.fn(async () => false), captureV2Command }
 
-    const text = await runOuroCli([], deps)
+    expect(await runOuroCli([], deps)).toBe("daemon slugger up\nIf something seems off: ouro doctor")
 
-    expect(text).toBe([
-      "slugger runs on ouro-v2, which `ouro up` can't start or check.",
-      `  Check slugger: ouro-v2 doctor --bundle ${bundleRoot}`,
-      `  Start slugger: ouro-v2 up --bundle ${bundleRoot}`,
-    ].join("\n"))
-    expect(deps.writeStdout).toHaveBeenCalledWith(text)
-    expect(deps.checkSocketAlive).not.toHaveBeenCalled()
+    expect(captureV2Command.mock.calls).toEqual([[["up", "--bundle", bundleRoot]]])
     expect(deps.startDaemonProcess).not.toHaveBeenCalled()
-  })
-
-  it("still runs `ouro up` when a v1 agent is there too", async () => {
-    const bundlesRoot = tempRoot()
-    writeBundle(bundlesRoot, "slugger", { agentJson: V2_AGENT_JSON })
-    writeBundle(bundlesRoot, "other", { agentJson: { version: 2 } })
-    const deps = {
-      ...chatDeps(bundlesRoot, ["other", "slugger"], ["up"]),
-      checkSocketAlive: vi.fn(async () => { throw new Error("ouro up reached the v1 daemon") }),
-    }
-
-    await expect(runOuroCli([], deps)).rejects.toThrow("ouro up reached the v1 daemon")
-
-    expect(deps.writeStdout).toHaveBeenCalledWith(expect.stringContaining("Start slugger: ouro-v2 up --bundle"))
-    expect(deps.writeStdout).not.toHaveBeenCalledWith(expect.stringContaining("Start other"))
   })
 
   it("repair sends an enabled agent to ouro-v2's own check instead of calling its agent.json broken", async () => {
     const bundlesRoot = tempRoot()
-    const bundleRoot = writeBundle(bundlesRoot, "slugger", { agentJson: V2_AGENT_JSON })
+    writeBundle(bundlesRoot, "slugger", { agentJson: V2_AGENT_JSON })
     const deps = chatDeps(bundlesRoot, ["slugger"], ["4"])
 
     expect(await runOuroCli([], deps)).toBe([
       "slugger runs on ouro-v2, which checks itself and names the fix for each problem.",
-      `  Run: ouro-v2 doctor --bundle ${bundleRoot}`,
+      "  Run: ouro doctor --agent slugger",
     ].join("\n"))
     expect(deps.promptInput).toHaveBeenCalledOnce()
   })
@@ -325,6 +306,8 @@ describe("ouro up when every agent on the machine runs on ouro-v2", () => {
       ensureUpdaterAgent: vi.fn(() => "installed" as const),
       checkForCliUpdate: vi.fn(async () => ({ available: false, latestVersion: "0.1.0-alpha.1" })),
       setExitCode: vi.fn(),
+      homeDir: path.dirname(bundlesRoot),
+      captureV2Command: vi.fn(async (args: string[]) => ({ exitCode: 0, stdout: `ouro-v2 ${args.join(" ")}\n`, stderr: "" })),
     }
   }
 
@@ -339,7 +322,9 @@ describe("ouro up when every agent on the machine runs on ouro-v2", () => {
   it("starts no v1 daemon and writes no launchd job, counting an agent the v1 lists leave out", async () => {
     const bundlesRoot = tempRoot()
     const slugger = writeBundle(bundlesRoot, "slugger", { agentJson: { ...V2_AGENT_JSON, sync: { enabled: true } } })
-    const plain = writeBundle(bundlesRoot, "plain", { agentJson: { version: 2 }, meta: { engine: "rust-v2" } })
+    writeBundle(bundlesRoot, "plain", { agentJson: { version: 2 }, meta: { engine: "rust-v2" } })
+    fs.mkdirSync(path.join(slugger, "state"))
+    fs.writeFileSync(path.join(slugger, "state", "ouro.db"), "")
     writeBundle(bundlesRoot, "scaffold", { agentJson: { version: 2 } })
     writeBundle(bundlesRoot, "off", { agentJson: { ...V1_AGENT_JSON, enabled: false } })
     writeBundle(bundlesRoot, "guide", { agentJson: { ...V1_AGENT_JSON, kind: "library" } })
@@ -348,12 +333,9 @@ describe("ouro up when every agent on the machine runs on ouro-v2", () => {
     const text = await runOuroCli(["up"], deps)
 
     expect(text).toBe([
-      "plain runs on ouro-v2, which `ouro up` can't start or check.",
-      `  Check plain: ouro-v2 doctor --bundle ${plain}`,
-      `  Start plain: ouro-v2 up --bundle ${plain}`,
-      "slugger runs on ouro-v2, which `ouro up` can't start or check.",
-      `  Check slugger: ouro-v2 doctor --bundle ${slugger}`,
-      `  Start slugger: ouro-v2 up --bundle ${slugger}`,
+      "plain: hasn't run on this machine. Start it here: ouro up --agent plain",
+      `ouro-v2 up --bundle ${slugger}`,
+      "If something seems off: ouro doctor",
     ].join("\n"))
     expect(deps.writeStdout).toHaveBeenCalledWith(text)
     expect(deps.startDaemonProcess).not.toHaveBeenCalled()
@@ -364,15 +346,15 @@ describe("ouro up when every agent on the machine runs on ouro-v2", () => {
   })
 
   it.each([
-    ["is disabled", JSON.stringify({ ...V2_AGENT_JSON, enabled: false })],
-    ["has an agent.json that doesn't parse", "<<<<<<< HEAD"],
-  ])("counts an ouro-v2 agent that %s", async (_label, agentJson) => {
+    ["is disabled", JSON.stringify({ ...V2_AGENT_JSON, enabled: false }), "slugger: disabled"],
+    ["has an agent.json that doesn't parse", "<<<<<<< HEAD", "slugger: hasn't run on this machine."],
+  ])("counts an ouro-v2 agent that %s", async (_label, agentJson, expected) => {
     const bundlesRoot = tempRoot()
     const slugger = writeBundle(bundlesRoot, "slugger", { meta: { engine: "rust-v2" } })
     fs.writeFileSync(path.join(slugger, "agent.json"), agentJson)
     fs.mkdirSync(path.join(bundlesRoot, "leftover.ouro"))
 
-    expect(await runOuroCli(["up"], upDeps(bundlesRoot))).toContain(`Start slugger: ouro-v2 up --bundle ${slugger}`)
+    expect(await runOuroCli(["up"], upDeps(bundlesRoot))).toContain(expected)
 
     // One that may be a v1 agent keeps the v1 daemon.
     fs.writeFileSync(path.join(bundlesRoot, "leftover.ouro", "agent.json"), "<<<<<<< HEAD")
@@ -384,7 +366,7 @@ describe("ouro up when every agent on the machine runs on ouro-v2", () => {
     writeBundle(bundlesRoot, "slugger", { agentJson: V2_AGENT_JSON })
     const deps = upDeps(bundlesRoot, true)
 
-    expect(await runOuroCli(["up"], deps)).toContain("Ouro's older daemon is still running here, and `ouro up` left it as it was.")
+    expect(await runOuroCli(["up"], deps)).toContain("Ouro's v1 daemon is still running here, and no agent on this machine uses it. Stop it: ouro stop --v1")
     expect(deps.sendCommand).not.toHaveBeenCalled()
     expect(deps.startDaemonProcess).not.toHaveBeenCalled()
   })
@@ -395,7 +377,7 @@ describe("ouro up when every agent on the machine runs on ouro-v2", () => {
     vi.stubEnv("OURO_UNATTENDED", "1")
 
     await expect(runOuroCli(["up"], upDeps(bundlesRoot, true))).rejects.toThrow(PAST_THE_GUARD)
-    expect(await runOuroCli(["up"], upDeps(bundlesRoot, false))).toContain("Start slugger: ouro-v2 up")
+    expect(await runOuroCli(["up"], upDeps(bundlesRoot, false))).toBe("Left as they were, because this is an unattended update: slugger.")
   })
 
   it.each<[string, Record<string, unknown>]>([

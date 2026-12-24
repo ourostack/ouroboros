@@ -29,6 +29,15 @@ export function agentErrors(name: string): CliErrorCard[] {
   ]
 }
 
+/** `ouro <name> --agent` named an agent that isn't on this machine. */
+export function unknownAgent(name: string): CliErrorCard {
+  return {
+    code: "no-agent",
+    means: `No agent on this machine has the name given to ouro ${name}; the text lists the ones that are here.`,
+    fix: "Run it again with one of the names in the text.",
+  }
+}
+
 /** The parser refused the words: a required flag or value is missing or malformed. */
 export function usageError(name: string, needs: string, fix: string): CliErrorCard {
   return { code: "usage", means: `ouro ${name} ${needs}`, fix }

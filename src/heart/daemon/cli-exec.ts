@@ -254,7 +254,8 @@ import {
   vaultItemTemplateSecretFields,
 } from "./vault-items"
 import { buildMcpBridgeRepairGuidance, buildMcpDoctorNextSteps, formatMcpStatusCanaryResult, formatMcpStatusDoctorResult, runMcpStatusCanary, SETUP_CANARY_TIMEOUT_MS, shellArg } from "./mcp-canary"
-import { agentsOnV2OnlyMachine, findLiveV2Daemon, isV2Bundle, listChoosableAgents, runsOnOuroV2, runV2Command, startV2Chat } from "./v2-daemon"
+import { findLiveV2Daemon, isV2Bundle, listChoosableAgents, runsOnOuroV2, runV2Command, startV2Chat, v2Missing } from "./v2-daemon"
+import { addV2AgentStatus, startV2Agents, stopV2Agents, v2AgentStatus, v2DoctorScope, v2OnlyMachineStatus } from "./v2-lifecycle"
 import { activatePortableGit } from "./portable-git"
 import { productTopLevelConfigKeys } from "../product/active"
 import {
@@ -1076,15 +1077,6 @@ async function openV2Chat(agent: string, deps: OuroCliDeps): Promise<boolean> {
   return true
 }
 
-function v2Missing(why: string, effect: string, run: string): Error {
-  const message = [
-    `${why}, and ouro-v2 isn't on this terminal's PATH or in ~/.local/bin, so ${effect}.`,
-    `If it is installed somewhere else, run it from there: <path to ouro-v2> ${run}`,
-    "If it isn't installed, install it, then run this again: https://github.com/ourostack/ouroboros/blob/main/engine/README.md#install-a-shared-binary",
-  ].join("\n")
-  return Object.assign(new Error(message), { code: "v2-missing" })
-}
-
 /** What does the same job for an agent on v1, by the ouro-v2 command's name; the agent's name goes last. */
 const V1_INSTEAD: Readonly<Record<string, string>> = {
   "sessions": "session list --agent",
@@ -1136,16 +1128,7 @@ async function agentForV2Command({ name, args, agent: named }: Extract<OuroCliCo
 function startCommand(agent: string, deps: OuroCliDeps): string {
   const bundleRoot = agentBundleRoot(agent, deps)
   if (findLiveV2Daemon(bundleRoot)) return `ouro-v2 restart --bundle ${shellArg(bundleRoot)}`
-  return isV2Bundle(bundleRoot) ? `ouro-v2 up --bundle ${shellArg(bundleRoot)}` : "ouro up"
-}
-
-function v2AgentCheckLines(agent: string, deps: OuroCliDeps): string[] {
-  const bundle = shellArg(agentBundleRoot(agent, deps))
-  return [
-    `${agent} runs on ouro-v2, which \`ouro up\` can't start or check.`,
-    `  Check ${agent}: ouro-v2 doctor --bundle ${bundle}`,
-    `  Start ${agent}: ouro-v2 up --bundle ${bundle}`,
-  ]
+  return isV2Bundle(bundleRoot) ? `ouro up --agent ${shellArg(agent)}` : "ouro up"
 }
 
 const V2_MESSAGES_SETUP = "https://github.com/ourostack/ouroboros/blob/main/docs/migrations/v1-to-v2-cutover.md#32-imessage-sense-sense-imessage"
@@ -1153,38 +1136,6 @@ const V2_MESSAGES_SETUP = "https://github.com/ourostack/ouroboros/blob/main/docs
 /** The command that says whether an ouro-v2 agent's iMessage works. */
 function v2MessagesCheck(agent: string, deps: OuroCliDeps): string {
   return `ouro-v2 doctor --bundle ${shellArg(agentBundleRoot(agent, deps))}`
-}
-
-/**
- * What `ouro up` says instead of starting the v1 daemon when every agent on this machine runs on ouro-v2; null when it
- * should go on. The v1 daemon would run no agent there, and its launchd job can replace ouro-v2's.
- */
-async function v2OnlyUpText(deps: OuroCliDeps): Promise<string | null> {
-  const agents = agentsOnV2OnlyMachine(deps.bundlesRoot ?? getAgentBundlesRoot())
-  if (agents.length === 0) return null
-  const v1DaemonAlive = await deps.checkSocketAlive(deps.socketPath)
-  // An update pass restarts the v1 daemon it found running through this command, and waits for it to answer on the new
-  // version. Leaving it on the old one would make the pass roll the release back, and every later one too.
-  const updatePass = v1DaemonAlive && process.env.OURO_UNATTENDED === "1"
-  emitNervesEvent({
-    component: "daemon",
-    event: "daemon.up_v2_only_machine",
-    message: updatePass ? "every agent runs on ouro-v2, but an update restarts the v1 daemon it found running" : "every agent runs on ouro-v2, so ouro up left the v1 daemon alone",
-    meta: { agents, v1DaemonAlive, updatePass },
-  })
-  if (updatePass) return null
-  const lines = agents.flatMap((agent) => v2AgentCheckLines(agent, deps))
-  if (v1DaemonAlive) lines.push("Ouro's older daemon is still running here, and `ouro up` left it as it was. No agent on this machine uses it.")
-  return lines.join("\n")
-}
-
-/** The home menu's "Start or check Ouro": `ouro up` for v1 agents, and the ouro-v2 commands for the rest. */
-async function startOrCheckFromHome(agents: string[], deps: OuroCliDeps): Promise<string> {
-  const v2Agents = agents.filter((agent) => runsOnV2(agent, deps))
-  const v2Text = v2Agents.flatMap((agent) => v2AgentCheckLines(agent, deps)).join("\n")
-  if (v2Agents.length > 0) deps.writeStdout(v2Text)
-  if (v2Agents.length > 0 && v2Agents.length === agents.length) return v2Text
-  return runOuroCli(["up"], deps)
 }
 
 function daemonUnavailableStatusJsonOutput(socketPath: string, healthFilePath?: string): string {
@@ -7023,7 +6974,7 @@ async function executeRepair(
     for (const agent of v2Agents) {
       repairDeps.writeStdout([
         `${agent} runs on ouro-v2, which checks itself and names the fix for each problem.`,
-        `  Run: ouro-v2 doctor --bundle ${shellArg(agentBundleRoot(agent, deps))}`,
+        `  Run: ouro doctor --agent ${shellArg(agent)}`,
       ].join("\n"))
     }
     const v1Agents = uniqueAgents.filter((agent) => !v2Agents.includes(agent))
@@ -8047,7 +7998,7 @@ export async function runOuroCli(args: string[], deps: OuroCliDeps = createDefau
         command = { kind: "chat.connect", agent: homeAction.agent }
       /* v8 ignore start -- human home menu routing is exercised by dedicated CLI tests; V8 miscounts this chained dispatch block around recursive handoffs @preserve */
       } else if (homeAction.kind === "up") {
-        return startOrCheckFromHome(discovered, deps)
+        return runOuroCli(["up"], deps)
       } else if (homeAction.kind === "connect") {
         const targetAgent = discovered.length === 1
           ? discovered[0]
@@ -8506,11 +8457,11 @@ export async function runOuroCli(args: string[], deps: OuroCliDeps = createDefau
       printedUpdateMessage = true
     }
 
-    const v2OnlyText = await v2OnlyUpText(deps)
-    if (v2OnlyText !== null) {
-      progress.end()
-      deps.writeStdout(v2OnlyText)
-      return v2OnlyText
+    const v2Start = await startV2Agents(command.agent, deps, (label) => progress.startPhase(label))
+    if (v2Start) {
+      if (v2Start.leaveV1Alone) progress.end()
+      deps.writeStdout(v2Start.text)
+      if (v2Start.leaveV1Alone) return v2Start.text
     }
 
     // Run update hooks before starting daemon so user sees the output
@@ -9792,6 +9743,9 @@ export async function runOuroCli(args: string[], deps: OuroCliDeps = createDefau
   }
 
   if (command.kind === "provider.status") {
+    const v2Text = await v2AgentStatus(command.agent, command.json === true, deps)
+    if (v2Text !== null) return v2Text
+    if (command.json) throw new Error("ouro status --agent takes --json only for an agent that runs on ouro-v2. For this one: ouro status --agent <name>, or ouro status --json")
     return executeProviderStatus(command, deps)
   }
 
@@ -10666,9 +10620,15 @@ export async function runOuroCli(args: string[], deps: OuroCliDeps = createDefau
         }
       },
     }
-    const doctorResult = command.category
-      ? await runDoctorChecks(doctorDeps, { category: command.category })
-      : await runDoctorChecks(doctorDeps)
+    if (command.category && command.agent && runsOnV2(command.agent, deps)) {
+      throw new Error(`${command.agent} runs on ouro-v2, whose checks have no categories. Run: ouro doctor --agent ${shellArg(command.agent)}`)
+    }
+    const v2Doctor = command.category ? null : await v2DoctorScope(command.agent, deps)
+    const doctorResult = v2Doctor
+      ? await runDoctorChecks(doctorDeps, { v2: v2Doctor })
+      : command.category
+        ? await runDoctorChecks(doctorDeps, { category: command.category })
+        : await runDoctorChecks(doctorDeps)
     if (command.category && doctorResult.categories.length === 0) {
       const message = `unknown doctor category '${command.category}'. known categories: CLI, Daemon, Agents, Senses, Habits, Security, Trips, Mailroom, Friends, Disk.\n`
       deps.writeStdout(message)
@@ -10843,6 +10803,20 @@ export async function runOuroCli(args: string[], deps: OuroCliDeps = createDefau
   }
 
   if (command.kind === "message.send") refuseMessageForV2Agent(command.to, deps)
+  if (command.kind === "daemon.stop") {
+    const stopped = await stopV2Agents(command, deps)
+    if (stopped) {
+      deps.writeStdout(stopped.text)
+      if (!stopped.stopV1) return stopped.text
+    }
+  }
+  if (command.kind === "daemon.status") {
+    const text = await v2OnlyMachineStatus(command.json === true, deps, (message) => withUpdateStatusLine(message, deps))
+    if (text !== null) {
+      deps.writeStdout(text)
+      return text
+    }
+  }
   const daemonCommand = toDaemonCommand(command)
   let response: DaemonResponse
   try {
@@ -10881,15 +10855,17 @@ export async function runOuroCli(args: string[], deps: OuroCliDeps = createDefau
       const message = command.json
         ? daemonTimeoutStatusJsonOutput(deps.socketPath, error)
         : `daemon status timed out: ${detail}`
-      deps.writeStdout(message)
-      return message
+      const withV2 = await addV2AgentStatus(message, command.json === true, deps)
+      deps.writeStdout(withV2)
+      return withV2
     }
     if (command.kind === "daemon.status" && isDaemonUnavailableError(error)) {
       const message = command.json
         ? daemonUnavailableStatusJsonOutput(deps.socketPath, deps.healthFilePath)
         : withUpdateStatusLine(daemonUnavailableStatusOutput(deps.socketPath, deps.healthFilePath), deps)
-      deps.writeStdout(message)
-      return message
+      const withV2 = await addV2AgentStatus(message, command.json === true, deps)
+      deps.writeStdout(withV2)
+      return withV2
     }
     if (command.kind === "daemon.stop" && isDaemonUnavailableError(error)) {
       const message = "daemon not running"
@@ -10901,8 +10877,8 @@ export async function runOuroCli(args: string[], deps: OuroCliDeps = createDefau
   const fallbackMessage = response.summary ?? response.message ?? (response.ok ? "ok" : `error: ${response.error ?? "unknown error"}`)
   const message = command.kind === "daemon.status"
     ? command.json
-      ? formatDaemonStatusJsonOutput(response)
-      : withUpdateStatusLine(formatDaemonStatusOutput(response, fallbackMessage), deps)
+      ? await addV2AgentStatus(formatDaemonStatusJsonOutput(response), true, deps)
+      : await addV2AgentStatus(withUpdateStatusLine(formatDaemonStatusOutput(response, fallbackMessage), deps), false, deps)
     : command.kind === "habit.probe" && command.json
       ? habitProbeJsonResponse(response)
     : fallbackMessage

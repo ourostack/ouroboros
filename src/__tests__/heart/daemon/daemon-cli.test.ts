@@ -343,10 +343,8 @@ describe("ouro CLI parsing", () => {
   })
 
   it("rejects unsupported status flag combinations", () => {
-    expect(() => parseOuroCommand(["status", "--bogus"])).toThrow("Usage: ouro status [--json] OR ouro status --agent <name>")
-    expect(() => parseOuroCommand(["status", "--agent", "slugger", "--json"])).toThrow(
-      "Usage: ouro status [--json] OR ouro status --agent <name>",
-    )
+    expect(() => parseOuroCommand(["status", "--bogus"])).toThrow("Usage: ouro status [--agent <name>] [--json]")
+    expect(() => parseOuroCommand(["status", "--agent", "slugger", "--bogus"])).toThrow("Usage: ouro status [--agent <name>] [--json]")
   })
 
   it("rejects unsupported logs subcommands", () => {
@@ -4182,7 +4180,7 @@ describe("multi-agent prompt, agent-name shortcut, and help", () => {
       expect(prompt).toContain("___    _   _")
       expect(prompt).toContain("Talk to ouroboros")
       expect(prompt).toContain("Talk to slugger")
-      expect(prompt).toContain("Start or check Ouro")
+      expect(prompt).toContain("Start Ouro")
       return "2"
     })
     const deps = {
