@@ -377,7 +377,7 @@ const COMMANDS: &[Command] = &[
             ),
             Flag::str_opt(
                 "tell",
-                "With --all: send this agent (a v2 agent on this machine) each line that turned red, once, and say when it clears; what was told is kept in ~/.ouro-cli/doctor-told.json",
+                "Send this agent (a v2 agent on this machine) each line of its own doctor that is red, or with --all of the whole fleet's: when it turns red, again after 6 hours unless a person decides on it, and when it clears; what was told is kept in its bundle's state/doctor-said.json",
             ),
             Flag::bool_opt(
                 "fix",
@@ -1702,20 +1702,12 @@ fn live_status(client: &ControlClient) -> Result<Value, String> {
     Ok(status)
 }
 
-/// `doctor --all`, or `doctor --agent <name>` for an agent `fleet.json` says lives elsewhere (or
-/// on v1). `None` hands the command back to the ordinary one-bundle doctor.
+/// `doctor --all`, `doctor --tell <agent>`, or `doctor --agent <name>` for an agent `fleet.json`
+/// says lives elsewhere (or on v1). `None` hands the command back to the ordinary one-bundle doctor.
 fn doctor_for_fleet(p: &Parsed) -> Option<std::result::Result<ExecResult, Usage>> {
     let home = user_home_dir();
     let path = doctor_fleet::fleet_path(home.as_deref().unwrap_or(Path::new("~")));
     let fleet = doctor_fleet::read_fleet(&path);
-    if flag(p, "tell").is_some() && !has(p, "all") {
-        return Some(Err(Usage {
-            thing: "--tell".into(),
-            problem: "--tell reports on the whole fleet, so it needs --all".into(),
-            fix: "run `ouro-v2 doctor --all --tell <agent>`".into(),
-            valid: vec!["--all --tell <agent>".into()],
-        }));
-    }
     let members = if has(p, "all") {
         match fleet {
             Ok(members) => members,
@@ -1731,6 +1723,15 @@ fn doctor_for_fleet(p: &Parsed) -> Option<std::result::Result<ExecResult, Usage>
                 }));
             }
         }
+    } else if let Some(agent) = flag(p, "tell") {
+        // Its own doctor, where it lives here.
+        vec![doctor_fleet::Member {
+            agent: agent.to_string(),
+            ssh: None,
+            bundle: flag(p, "bundle").map(str::to_string),
+            binary: None,
+            v1: false,
+        }]
     } else {
         let name = flag(p, "agent")?;
         let member = fleet
@@ -1751,7 +1752,7 @@ fn doctor_for_fleet(p: &Parsed) -> Option<std::result::Result<ExecResult, Usage>
         doctor_fleet::Mode {
             probe: has(p, "probe"),
             fix: has(p, "fix"),
-            apart: false,
+            apart: !has(p, "all"),
         },
         flag(p, "tell"),
     );
@@ -3525,7 +3526,7 @@ fn execute(
 
     if p.command == "doctor"
         && !has(p, "dry-run")
-        && flag(p, "bundle").is_none()
+        && (flag(p, "bundle").is_none() || flag(p, "tell").is_some())
         && let Some(result) = doctor_for_fleet(p)
     {
         return result;

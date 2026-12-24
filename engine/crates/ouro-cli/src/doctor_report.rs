@@ -591,6 +591,10 @@ fn detached_line(turn: &Value) -> Line {
     }
 }
 
+/// The `peers` line's problem when a peer is dark, however many and whichever they are: the peer
+/// watch wakes the agent for each.
+pub(crate) const PEER_DARK: &str = "peer_dark";
+
 /// The `peers` line: the A2A peers this agent watches on other machines. Red when one is dark,
 /// or when none is known to be on another machine, since then nobody elsewhere may notice this
 /// one go dark. A peer's card says which machine it is on; its URL can be a local proxy.
@@ -633,13 +637,15 @@ fn peers_line(peers: &Value) -> Line {
     };
     let dark: Vec<&Value> = list.iter().filter(|p| p["dark"] == json!(true)).collect();
     if let Some(first) = dark.first() {
-        return red(
+        let mut line = red(
             format!(
                 "dark: {}; its agent card hasn't answered for 3 minutes or more",
                 join(dark.iter().map(|p| named(p)).collect())
             ),
             text(&first["fix"]),
         );
+        line.problem = Some(PEER_DARK.into());
+        return line;
     }
     if list.is_empty() {
         return Line::green("peers", "no A2A peers yet, so none to watch");
