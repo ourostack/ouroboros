@@ -1843,16 +1843,19 @@ pub(crate) fn sent_receipt(
         return Ok(None);
     };
     let receipt = store.get_side_effect(&key)?.and_then(|row| row.receipt);
-    Ok(receipt.map(|receipt| {
-        json!({
-            "delivered": true,
-            "sense": input["sense"],
-            "conversation_id": input["conversation_id"],
-            "message_id": receipt["external_message_id"],
-            "replayed": true,
-        })
-        .to_string()
-    }))
+    Ok(receipt.map(|receipt| said_receipt(input, &receipt)))
+}
+
+/// What a `send_message` with `input` says when it went out before, with `receipt`.
+pub(crate) fn said_receipt(input: &Value, receipt: &Value) -> String {
+    json!({
+        "delivered": true,
+        "sense": input["sense"],
+        "conversation_id": input["conversation_id"],
+        "message_id": receipt["external_message_id"],
+        "replayed": true,
+    })
+    .to_string()
 }
 
 pub(crate) fn destination(input: &Value) -> Result<Destination<'_>, String> {

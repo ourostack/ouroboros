@@ -793,7 +793,7 @@ fn copies_line(copies: &Value) -> Line {
     }
     let says = says.join("; ");
     let health = of::health(copies);
-    let add = "add a copy on another machine: clone the bundle there, update `ouro`, unlock the agent's vault and run `ouro-v2 up` (the engine README's \"One agent on several machines\")";
+    let add = "add a copy on another machine: clone the bundle there, update `ouro`, unlock the agent's vault and run `ouro-v2 up` there (the engine README's \"One agent on several machines\")";
     let Some(problem) = health.problem else {
         let (live, hosts) = (health.live.len(), health.hosts.len());
         return Line::green(
@@ -979,7 +979,7 @@ fn teams_bot_line(copies: &Value) -> Option<Line> {
     let Some(view) = here.or(latest) else {
         return Some(red(
             "no live copy set up for Teams has looked at the bot lately".into(),
-            "start a copy set up for Teams (`ouro-v2 up`) and check again in a minute".into(),
+            "start a copy set up for Teams (`ouro-v2 up` there) and check again in a minute".into(),
             agent,
         ));
     };
@@ -1211,7 +1211,7 @@ fn desk_line(desk: &Value) -> Option<Line> {
         return Some(Line::green("desk", says));
     };
     if let Some(why) = error {
-        return Some(red(why.into(), "ouro-v2 restart"));
+        return Some(red(why.into(), "run `ouro-v2 restart`"));
     }
     let name = |s: &Value| text(&s["name"]);
     let desks: Vec<&Value> = servers
@@ -1220,7 +1220,7 @@ fn desk_line(desk: &Value) -> Option<Line> {
         .collect();
     if desks.is_empty() {
         let says = format!("{has}, but the running daemon started without it");
-        return Some(red(says, "ouro-v2 restart"));
+        return Some(red(says, "run `ouro-v2 restart`"));
     }
     // A server starts with the first turn that offers its tools, so one not started yet is fine.
     if let Some(broken) = desks
@@ -1234,7 +1234,7 @@ fn desk_line(desk: &Value) -> Option<Line> {
         );
         return Some(red(
             says,
-            "ouro-v2 status --json shows what the server printed",
+            "`ouro-v2 status --json` shows what the server printed",
         ));
     }
     let names: Vec<String> = desks.iter().map(|s| name(s)).collect();
@@ -1305,10 +1305,10 @@ fn mcp_lines(mcp: &Value) -> Vec<Line> {
             }
             let fix = match s["stderr_file"].as_str() {
                 Some(file) => format!(
-                    "read all it printed in {file}, fix the cause or `mcpServers.{name}` in agent.json, then run ouro-v2 restart to try it at once"
+                    "read all it printed in {file}, fix the cause or `mcpServers.{name}` in agent.json, then run `ouro-v2 restart` to try it at once"
                 ),
                 None => format!(
-                    "run the `mcpServers.{name}` command from agent.json by hand to see why it fails, fix it, then run ouro-v2 restart"
+                    "run the `mcpServers.{name}` command from agent.json by hand to see why it fails, fix it, then run `ouro-v2 restart`"
                 ),
             };
             Line {
@@ -2007,7 +2007,7 @@ mod tests {
         assert_eq!(line(desk(served)), Some((true, says, String::new())));
 
         let (ok, says, fix) = line(desk(json!([{"name": "gh"}]))).unwrap();
-        assert_eq!((ok, fix.as_str()), (false, "ouro-v2 restart"));
+        assert_eq!((ok, fix.as_str()), (false, "run `ouro-v2 restart`"));
         assert!(
             says.ends_with("the running daemon started without it"),
             "{says}"
@@ -2024,7 +2024,7 @@ mod tests {
         assert!(missing(Value::Null).0, "the daemon fetches it as it starts");
         assert_eq!(
             missing(json!([])),
-            (false, "not here yet".into(), "ouro-v2 restart".into())
+            (false, "not here yet".into(), "run `ouro-v2 restart`".into())
         );
     }
 

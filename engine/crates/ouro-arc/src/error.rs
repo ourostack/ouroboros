@@ -47,6 +47,20 @@ pub enum ArcError {
     DigestMismatch { key: String },
 }
 
+impl ArcError {
+    /// Another process held the database for too long; the next try may find it free.
+    pub fn is_busy(&self) -> bool {
+        matches!(
+            self,
+            Self::Sqlite(rusqlite::Error::SqliteFailure(inner, _))
+                if matches!(
+                    inner.code,
+                    rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked
+                )
+        )
+    }
+}
+
 pub type Result<T> = std::result::Result<T, ArcError>;
 
 pub(crate) fn io_err(path: &std::path::Path, source: std::io::Error) -> ArcError {

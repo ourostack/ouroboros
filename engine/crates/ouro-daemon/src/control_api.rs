@@ -1694,7 +1694,9 @@ fn turn_error(e: &DaemonError) -> Value {
 /// The last event is `done`, the reply `POST /v1/conversations/{id}/messages` answers, or
 /// `error` (`{"ok":false,"error":{"code","message"}}`). A `:` comment line comes when there has
 /// been nothing to say for a while. A client that goes away does not stop the turn, and its
-/// reply is saved to the session as always; `POST /v1/turns/{session}/cancel` stops it.
+/// reply is saved to the session as always; `POST /v1/turns/{session}/cancel` stops it. A client
+/// that waits with nobody watching sends `"unattended": true`, so a turn that stands still is
+/// stopped as if the client had gone.
 fn stream_turn(state: &Arc<ServerState>, req: &HttpReq, mut stream: TcpStream) {
     let asked = parse_json_body(&req.body).and_then(|body| {
         let Some(session) = body
@@ -1709,9 +1711,13 @@ fn stream_turn(state: &Arc<ServerState>, req: &HttpReq, mut stream: TcpStream) {
                 "`session` (non-empty string) is required: the conversation the turn runs in",
             ));
         };
-        turn_request(state, session, &body)
+        let unattended = body.get("unattended").and_then(Value::as_bool);
+        Ok((
+            turn_request(state, session, &body)?,
+            unattended == Some(true),
+        ))
     });
-    let turn_req = match asked {
+    let (turn_req, unattended) = match asked {
         Ok(r) => r,
         Err(resp) => {
             let _ = write_http(&mut stream, &resp);
@@ -1722,6 +1728,10 @@ fn stream_turn(state: &Arc<ServerState>, req: &HttpReq, mut stream: TcpStream) {
     let lane = turn_req.lane;
     // Listed before the stream opens, so a client that sees it open can always stop the turn.
     let turn = listed(state, &turn_req, &stream);
+    if unattended {
+        // The same as when a client closes its sending half: the turn counts as detached.
+        let _ = stream.shutdown(std::net::Shutdown::Read);
+    }
     let head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\n\
                 Connection: close\r\n\r\n";
     // Each event goes out as it is written, not held back to share a packet with the next.
@@ -3572,6 +3582,36 @@ mod tests {
         step("removing the detached turn fixture");
         drop(dir);
         step("detached turn finished");
+    }
+
+    #[test]
+    fn an_unattended_turn_that_stands_still_is_stopped_and_its_client_told() {
+        let dir = tempfile::tempdir().unwrap();
+        let (model, clock, _daemon, server, _client) = stalled(dir.path());
+        let api = server.client();
+        let told = std::thread::spawn(move || {
+            let body = json!({"session": "script", "message": "tidy up", "unattended": true});
+            let TurnStream::Events(events) = api.stream_turn(&body).unwrap() else {
+                panic!("the daemon streams turns");
+            };
+            events.last().unwrap().unwrap()
+        });
+        until("the script's two model steps", || {
+            server.state.turns.steps("script") == Some(2)
+        });
+        let status = server.client().status().unwrap();
+        let detached = status["detached_turns"].as_array().unwrap();
+        assert_eq!(detached.len(), 1, "someone waits for the other: {status}");
+        assert_eq!(detached[0]["session"], "script");
+        pass_minutes(&clock, &server, 16);
+        let last = told.join().unwrap();
+        assert_eq!(last.event, "error");
+        assert_eq!(last.data["error"]["code"], "cancelled");
+        assert_eq!(server.state.turns.steps("desk"), Some(2));
+        model.go.store(true, Ordering::SeqCst);
+        until("the other turn done", || {
+            server.state.turns.steps("desk").is_none()
+        });
     }
 
     #[test]

@@ -17,5 +17,6 @@ mod doctor_self_healing;
 mod ends_on_panic;
 mod memory_cli;
 mod relative_bundle;
+mod run_turn_waits;
 mod stop_ends_commands;
 mod two_machines;
