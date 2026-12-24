@@ -1,0 +1,2 @@
+- Commands that read an agent's vault now share one login on each machine, instead of each one logging in. A burst of short commands no longer uses up the vault server's login limit, which every machine on the same network shares.
+- When the vault server does refuse a login because its limit is used up, the error says so and gives the time to try again. Until then Ouro doesn't ask again.

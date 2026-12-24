@@ -386,6 +386,8 @@ The daemon may read the vault at these boundaries:
 
 The daemon should keep provider and runtime credentials only in process memory after loading them. There is no local provider-key or runtime-secret cache on disk. The vault remains the credential source of truth.
 
+Processes on one machine share a vault login. The first one to log in leaves its access token and the still-encrypted user key in the store that holds the unlock secret, and the others use them until the token expires (two hours on Vaultwarden). The saved login never holds the master password or a readable user key, and `sharedVaultLogin` in `src/repertoire/vault-unlock.ts` is the only door to it. This matters because the vault server limits logins per network address, so a burst of short commands on one machine could lock out every machine in the house. When the server does answer that its login limit is used up, the client says when to try again and doesn't ask before then.
+
 The daemon reads the vault once at startup (`runtime/config`, this machine's `runtime/machines/<machine-id>/config` and the selected providers, all from one vault listing) and hands its managed agent workers and senses a bootstrap over IPC: the items it loaded, plus `absent` for the items the vault said don't exist. A child asks the vault itself only for an item the bootstrap didn't settle (never read, or the vault was unreachable). Each vault ask spawns the vault CLI, which costs seconds and over 100 MB on a small machine, so a child normally starts without one.
 
 ## Failure And Repair

@@ -19,6 +19,7 @@ import * as http from "node:http"
 import * as https from "node:https"
 import * as os from "node:os"
 import { emitNervesEvent } from "../nerves/runtime"
+import { sharedVaultLogin } from "./vault-unlock"
 import { deriveMasterKey, deriveMasterPasswordHash, deriveStretchedMasterKey } from "./vault-setup"
 
 /** A decrypted vault item, in the shape `bw list items` prints. */
@@ -65,6 +66,8 @@ export interface NativeVaultReaderDeps {
   now: () => number
   hostname: () => string
   platform: NodeJS.Platform
+  /** Where this machine's processes share a login; left out, each reader logs in for itself. */
+  sharedLogin?: (serverUrl: string, email: string, mode: "password" | "api-key") => ReturnType<typeof sharedVaultLogin>
 }
 
 const REQUEST_TIMEOUT_MS = 30_000
@@ -90,6 +93,7 @@ const defaultDeps: NativeVaultReaderDeps = {
   now: () => Date.now(),
   hostname: () => os.hostname(),
   platform: process.platform,
+  sharedLogin: (serverUrl, email, mode) => sharedVaultLogin({ serverUrl, email }, mode),
 }
 
 const KDF_PBKDF2 = 0
@@ -97,6 +101,8 @@ const KDF_PBKDF2 = 0
 export const NATIVE_VAULT_ITEMS_FRESH_MS = 30_000
 /** A rejected secret is not retried against the server for this long, as the bw path does. */
 export const NATIVE_VAULT_LOGIN_FAILURE_RETRY_MS = 5 * 60_000
+/** After "too many logins" (429), no login is tried for this long: Vaultwarden gives one login back a minute (LOGIN_RATELIMIT_SECONDS). */
+export const NATIVE_VAULT_LOGIN_LIMIT_RETRY_MS = 60_000
 const TOKEN_EXPIRY_MARGIN_MS = 60_000
 /** Bitwarden's cloud refuses a login that does not name its client and version; Vaultwarden ignores them. */
 const CLIENT_HEADERS = { "bitwarden-client-name": "cli", "bitwarden-client-version": "2026.3.0" }
@@ -275,6 +281,14 @@ export interface NativeMember {
 /** Bitwarden's OrganizationUserStatusType. */
 const MEMBERSHIP: Record<string, string> = { "-1": "revoked", "0": "invited", "1": "accepted, waiting to be confirmed", "2": "confirmed" }
 
+/** What a login leaves for the next process. The user key stays encrypted, so it opens nothing without the master password. */
+interface SharedLogin {
+  accessToken: string
+  expiresAt: number
+  protectedKey: string
+  kdfIterations: number
+}
+
 interface NativeSession {
   accessToken: string
   expiresAt: number
@@ -357,10 +371,13 @@ export interface NativeVaultReaderOptions {
 
 export class NativeVaultReader {
   private readonly serverUrl: string
-  private keys: { hash: string; stretched: Buffer } | null = null
+  private keys: { hash: string; stretched: Buffer; kdfIterations: number } | null = null
   private session: NativeSession | null = null
+  private signingIn: Promise<NativeSession> | null = null
+  /** Off once the server refuses a token, until a login replaces it. */
+  private trustSharedLogin = true
   private cache: { items: NativeVaultItem[]; raw: Map<string, Json>; orgKeys: Map<string, Buffer>; collections: NativeCollection[]; organizations: Array<{ id: string; name: string }>; at: number } | null = null
-  private loginFailure: { error: Error; at: number } | null = null
+  private loginFailure: { error: Error; until: number } | null = null
 
   constructor(
     serverUrl: string,
@@ -389,7 +406,7 @@ export class NativeVaultReader {
     let sync = await this.requestSync(session)
     if (sync === null) {
       // The token was revoked or expired early: one fresh login, then give up.
-      this.session = null
+      this.refuse(session)
       session = await this.ensureSession()
       sync = await this.requestSync(session)
       if (sync === null) throw new Error("vault sync rejected a fresh access token (HTTP 401)")
@@ -607,17 +624,77 @@ export class NativeVaultReader {
 
   /** Run one request with a session, logging in once more if the server rejects the access token. */
   private async withSession(send: (session: NativeSession) => Promise<VaultHttpResponse>): Promise<VaultHttpResponse> {
-    const answer = await send(await this.ensureSession())
+    const session = await this.ensureSession()
+    const answer = await send(session)
     if (answer.status !== 401) return answer
-    this.session = null
+    this.refuse(session)
     return send(await this.ensureSession())
   }
 
+  /** The server refused this session's token, so neither it, the shared login it came from nor its key settings are used again. */
+  private refuse(session: NativeSession): void {
+    if (this.session !== session) return
+    this.session = null
+    this.keys = null
+    this.trustSharedLogin = false
+  }
+
   private async ensureSession(): Promise<NativeSession> {
-    if (this.session && this.deps.now() < this.session.expiresAt - TOKEN_EXPIRY_MARGIN_MS) return this.session
-    if (this.loginFailure && this.deps.now() - this.loginFailure.at < NATIVE_VAULT_LOGIN_FAILURE_RETRY_MS) throw this.loginFailure.error
+    if (this.session && this.fresh(this.session)) return this.session
+    this.signingIn ??= this.signIn().finally(() => { this.signingIn = null })
+    return this.signingIn
+  }
+
+  private fresh(login: { expiresAt: number }): boolean {
+    return this.deps.now() < login.expiresAt - TOKEN_EXPIRY_MARGIN_MS
+  }
+
+  /** Another process's login when there is a usable one, otherwise a new login, left for the next process. */
+  private async signIn(): Promise<NativeSession> {
+    const shared = this.trustSharedLogin ? await this.readSharedLogin() : null
+    if (shared) return (this.session = shared)
+    if (this.loginFailure && this.deps.now() < this.loginFailure.until) throw this.loginFailure.error
     this.loginFailure = null
-    const keys = this.keys ?? (this.keys = await this.deriveKeys())
+    const { login, userKey } = await this.logIn()
+    this.trustSharedLogin = true
+    this.useSharedLogin("write", (store) => store.write(JSON.stringify(login)))
+    return (this.session = { accessToken: login.accessToken, expiresAt: login.expiresAt, userKey, userId: tokenUserId(login.accessToken) })
+  }
+
+  private async readSharedLogin(): Promise<NativeSession | null> {
+    const saved = this.useSharedLogin("read", (store) => store.read())
+    if (!saved) return null
+    try {
+      const { accessToken, expiresAt, protectedKey, kdfIterations } = JSON.parse(saved) as SharedLogin
+      if (!this.fresh({ expiresAt })) return null
+      // A login made with another master password fails here, so a wrong or changed one still goes to the server.
+      if (this.keys?.kdfIterations !== kdfIterations) this.keys = await this.deriveKeys(kdfIterations)
+      return { accessToken, expiresAt, userKey: decryptKey(protectedKey, this.keys.stretched, "user key"), userId: tokenUserId(accessToken) }
+    } catch {
+      this.keys = null
+      return null
+    }
+  }
+
+  /** Sharing a login saves logins; a store that is closed to this process only means it makes its own. */
+  private useSharedLogin<T>(doing: "read" | "write", use: (store: ReturnType<typeof sharedVaultLogin>) => T): T | null {
+    if (!this.deps.sharedLogin) return null
+    try {
+      return use(this.deps.sharedLogin(this.serverUrl, this.email, this.options.apiKey ? "api-key" : "password"))
+    } catch (error) {
+      emitNervesEvent({
+        level: "warn",
+        component: "repertoire",
+        event: "repertoire.vault_login_not_shared",
+        message: "could not share a vault login with this machine's other processes",
+        meta: { email: this.email, doing, reason: String(error) },
+      })
+      return null
+    }
+  }
+
+  private async logIn(): Promise<{ login: SharedLogin; userKey: Buffer }> {
+    const keys = this.keys ?? (this.keys = await this.deriveKeys(await this.kdfIterations()))
     const apiKey = this.options.apiKey
     const device = {
       deviceType: deviceType(this.deps.platform),
@@ -644,8 +721,11 @@ export class NativeVaultReader {
         ? new Error(`vault login for ${this.email} failed: the saved API key (client_id and client_secret) was rejected`)
         : response.status === 400 && (stringField(token, "error") === "invalid_grant" || /username or password is incorrect/i.test(message))
         ? new Error(`vault login for ${this.email} failed: username or password is incorrect (the saved vault unlock secret was rejected)`)
+        : response.status === 429
+        ? new Error(`vault login for ${this.email} failed: the vault server's login limit is used up (HTTP 429), and every machine on this network shares it. Try again after ${new Date(this.deps.now() + NATIVE_VAULT_LOGIN_LIMIT_RETRY_MS).toISOString()}`)
         : new Error(`vault login for ${this.email} failed: HTTP ${response.status}${message ? ` ${message}` : ""}`)
-      if (response.status === 400) this.loginFailure = { error, at: this.deps.now() }
+      if (response.status === 400) this.loginFailure = { error, until: this.deps.now() + NATIVE_VAULT_LOGIN_FAILURE_RETRY_MS }
+      if (response.status === 429) this.loginFailure = { error, until: this.deps.now() + NATIVE_VAULT_LOGIN_LIMIT_RETRY_MS }
       throw error
     }
     const accessToken = stringField(token, "access_token")
@@ -660,12 +740,11 @@ export class NativeVaultReader {
       if (!apiKey || error instanceof NativeVaultUnsupportedError) throw error
       throw new Error(`vault login for ${this.email} succeeded with the API key, but the saved master password does not decrypt the account's key`)
     }
-    const userId = tokenUserId(accessToken)
-    this.session = { accessToken, expiresAt: this.deps.now() + (Number.isFinite(expiresIn) && expiresIn > 0 ? expiresIn : 3600) * 1000, userKey, userId }
-    return this.session
+    const expiresAt = this.deps.now() + (Number.isFinite(expiresIn) && expiresIn > 0 ? expiresIn : 3600) * 1000
+    return { login: { accessToken, expiresAt, protectedKey, kdfIterations: keys.kdfIterations }, userKey }
   }
 
-  private async deriveKeys(): Promise<{ hash: string; stretched: Buffer }> {
+  private async kdfIterations(): Promise<number> {
     const response = await this.request("/identity/accounts/prelogin", {
       method: "POST",
       headers: { "content-type": "application/json" },
@@ -677,8 +756,12 @@ export class NativeVaultReader {
     const iterations = Number(field(prelogin, "kdfIterations"))
     if (kdf !== KDF_PBKDF2) throw new NativeVaultUnsupportedError(`KDF ${Number.isFinite(kdf) ? kdf : "unknown"} (only PBKDF2-SHA256)`)
     if (!Number.isInteger(iterations) || iterations < 1) throw new Error("vault prelogin returned no KDF iteration count")
-    const masterKey = await deriveMasterKey(this.masterPassword, this.email, iterations)
-    return { hash: await deriveMasterPasswordHash(masterKey, this.masterPassword), stretched: deriveStretchedMasterKey(masterKey) }
+    return iterations
+  }
+
+  private async deriveKeys(kdfIterations: number): Promise<NonNullable<NativeVaultReader["keys"]>> {
+    const masterKey = await deriveMasterKey(this.masterPassword, this.email, kdfIterations)
+    return { hash: await deriveMasterPasswordHash(masterKey, this.masterPassword), stretched: deriveStretchedMasterKey(masterKey), kdfIterations }
   }
 
   /** The sync body, or null when the server rejected the access token. */
