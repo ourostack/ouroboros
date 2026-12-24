@@ -1,7 +1,7 @@
 //! The daemon's built-in toolset: durable memory (`desk_record_write`, `friend_note_write`,
 //! `desk_search`, `arc_query`), runtime introspection (`sense_status`), structured
 //! friction reporting and closing (`report_friction`, `resolve_friction`), proactive sense messaging (`send_message`), phone calls (`voice_call`), where people are (`whereabouts`), who may reach you by mail (`mail_sender`),
-//! logins people share with the agent (`shared_login`), progressive-disclosure
+//! logins, cards and identities people share with the agent (`shared_login`), progressive-disclosure
 //! skills (`list_skills`, `load_skill`), sandboxed workspace shell + persistent `ouro-arc`
 //! background jobs (`ouro_hands::ShellTools`), confined filesystem tools (`ouro_hands::FsTools`),
 //! SSRF-hardened web reading (`ouro_hands::WebTools`), configured `agent.json` MCP client tools
