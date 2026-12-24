@@ -807,14 +807,15 @@ fn the_relay_thread_pulls_until_stopped_and_backs_off_after_a_failure() {
     spawn_relay(world(None).daemon, Arc::clone(&stop));
     let log = events_log_path(&w.root);
     let end = Instant::now() + Duration::from_secs(20);
-    while !log.exists() && Instant::now() < end {
+    // The file is there a moment before its line is.
+    let heard = || {
+        let lines = std::fs::read_to_string(&log).unwrap_or_default();
+        lines.contains("github ourostack/ouroboros ping")
+    };
+    while !heard() && Instant::now() < end {
         std::thread::sleep(Duration::from_millis(50));
     }
-    assert!(
-        std::fs::read_to_string(&log)
-            .unwrap()
-            .contains("github ourostack/ouroboros ping")
-    );
+    assert!(heard());
     assert_eq!(seen.lock().unwrap().len(), 2);
     let (lock, cvar) = &*stop;
     *lock.lock().unwrap() = true;
