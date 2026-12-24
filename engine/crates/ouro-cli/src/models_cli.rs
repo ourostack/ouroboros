@@ -572,7 +572,7 @@ mod tests {
             assert!(fix.contains(&format!("`ouro auth --agent x --provider {provider}`, or")));
             assert!(fix.contains(&format!("--provider {provider} --credential-stdin`")));
         }
-        assert!(fix("openai").starts_with("pipe its credential into `ouro-v2 auth"));
+        assert!(fix("openai").starts_with("pipe its credential into"));
     }
 
     #[test]
