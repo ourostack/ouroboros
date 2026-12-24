@@ -3,7 +3,8 @@
 
 use crate::delivery::{endpoint, message};
 use ouro_sense_sdk::testing::MockHost;
-use ouro_sense_sdk::{Frame, HealthStatus, Limits, NullSink, SenseHandler, code, method};
+use ouro_sense_sdk::{Frame, HealthStatus, Limits, NullSink, SenseHandler, code, method, now_ms};
+use sense_a2a::crypto::{FriendsKind, seal_envelope};
 use sense_a2a::seen::MemorySeenLedger;
 use sense_a2a::{A2AConfig, A2AIdentity, A2ASense, PeerEndpoint, RelayClient};
 use serde_json::{Value, json};
@@ -64,7 +65,7 @@ fn serve(
                     state.boxes.insert(did, made);
                 }
             }
-            (200, json!({"inboxAuth": "x"}))
+            (200, json!({"handle": body["handle"], "inboxAuth": "x"}))
         }
         ("PUT", ["inbox", did, "senders"]) if owner(state, did) => {
             let list = body["senders"].as_array().unwrap();
@@ -90,7 +91,7 @@ fn serve(
             let id = format!("q{}", state.next);
             mailbox.queue.push(json!({"queueId": id, "message": body}));
             state.seen += &body.to_string();
-            (202, json!({"kind": "task"}))
+            (202, json!({"taskId": id, "state": "submitted"}))
         }
         ("GET", ["inbox", did]) if owner(state, did) => {
             (200, json!({"messages": state.boxes[*did].queue}))
@@ -99,6 +100,10 @@ fn serve(
             let queue = &mut state.boxes.get_mut(*did).unwrap().queue;
             queue.retain(|m| m["queueId"] != *id);
             (200, json!({"acked": true}))
+        }
+        ("DELETE", ["register", did]) if owner(state, did) => {
+            state.boxes.remove(*did);
+            (200, json!({"ok": true}))
         }
         _ => no(401, "unauthorized"),
     }
@@ -138,7 +143,7 @@ impl FakeRelay {
     /// `me` registered here.
     pub(crate) fn join(&self, me: &A2AIdentity) -> Arc<RelayClient> {
         let client = RelayClient::new(&self.url, me).unwrap();
-        client.register("agent", Some(INVITE)).unwrap();
+        client.register(Some(INVITE)).unwrap();
         Arc::new(client)
     }
 
@@ -334,7 +339,8 @@ fn health_and_the_probe_say_when_the_relay_does_not_know_the_agent() {
     let relay = FakeRelay::start();
     let me = A2AIdentity::generate().unwrap();
     let stranger = Arc::new(RelayClient::new(&relay.url, &me).unwrap());
-    let lost = agent(&me, vec![], Some(stranger));
+    let friend = A2AIdentity::generate().unwrap();
+    let lost = agent(&me, vec![named(&friend, "bob")], Some(stranger));
     until("health says so", || {
         let (status, detail) = lost.sense.health().protocol_health();
         status == HealthStatus::Error
@@ -348,6 +354,15 @@ fn health_and_the_probe_say_when_the_relay_does_not_know_the_agent() {
     until("it recovers once registered", || {
         lost.sense.health().protocol_health().0 == HealthStatus::Running
     });
+    // The relay that forgot the agent forgot its peers too, so it is told them again.
+    let told = || relay.state.lock().unwrap().boxes[&me.did].senders.len() == 1;
+    until("it takes the peer's messages again", told);
+    relay.state.lock().unwrap().boxes.remove(&me.did);
+    until("it is lost again", || {
+        lost.sense.health().protocol_health().0 == HealthStatus::Error
+    });
+    relay.join(&me);
+    until("and told again", told);
     let said = lost.sense.handler().probe().unwrap();
     assert!(
         said.starts_with("this sense has no address of its own"),
@@ -365,13 +380,60 @@ fn only_the_agent_that_holds_a_did_can_register_it() {
     let relay = FakeRelay::start();
     let me = A2AIdentity::generate().unwrap();
     let client = RelayClient::new(&relay.url, &me).unwrap();
-    assert_eq!(client.register("me", None).unwrap_err().status, Some(403));
-    client.register("me", Some(INVITE)).unwrap();
-    client.register("me", None).unwrap();
+    assert_eq!(client.register(None).unwrap_err().status, Some(403));
+    client.register(Some(INVITE)).unwrap();
+    client.register(None).unwrap();
     // One relay can't read the agent's mail on another: what it is shown differs.
     let elsewhere = FakeRelay::start();
     elsewhere.join(&me);
     let auth = |r: &FakeRelay| r.state.lock().unwrap().boxes[&me.did].auth.clone();
     assert_ne!(auth(&relay), auth(&elsewhere));
     assert!(RelayClient::new("http://relay.example", &me).is_err());
+}
+
+#[test]
+fn an_agent_leaves_a_relay_only_when_nothing_waits_there() {
+    let relay = FakeRelay::start();
+    let [a, b] = [(); 2].map(|()| A2AIdentity::generate().unwrap());
+    let (alice, bob) = (relay.join(&a), relay.join(&b));
+    let peers = bob.sender_digests([a.did.clone()].iter());
+    bob.set_senders(&peers).unwrap();
+    let plain = json!({"fromAgentId": a.did, "text": "hi", "issuedAtMs": now_ms()});
+    let sealed = seal_envelope(&plain, FriendsKind::Message, &a, &b.did, &b.x25519_public);
+    let sealed = sealed.unwrap();
+    alice.send(&b.did, "m", &sealed).unwrap();
+    assert!(
+        bob.leave(&peers)
+            .unwrap_err()
+            .contains("messages wait at the relay (1)")
+    );
+    alice.send(&b.did, "m", &sealed).unwrap();
+    for message in bob.waiting().unwrap() {
+        bob.remove(&message.queue_id).unwrap();
+    }
+    bob.leave(&peers).unwrap();
+    let gone = alice.send(&b.did, "m", &sealed).unwrap_err();
+    assert_eq!(gone.status, Some(404));
+    bob.leave(&peers).unwrap();
+}
+
+#[test]
+fn a_message_from_ahead_of_this_clock_waits_and_holds_up_no_other() {
+    let relay = FakeRelay::start();
+    let [a, b] = [(); 2].map(|()| A2AIdentity::generate().unwrap());
+    let (alice, client) = (relay.join(&a), relay.join(&b));
+    client
+        .set_senders(&client.sender_digests([a.did.clone()].iter()))
+        .unwrap();
+    for (text, at) in [("early", now_ms() + 600_000), ("now", now_ms())] {
+        let plain = json!({"fromAgentId": a.did, "text": text, "issuedAtMs": at});
+        let sealed = seal_envelope(&plain, FriendsKind::Message, &a, &b.did, &b.x25519_public);
+        alice.send(&b.did, text, &sealed.unwrap()).unwrap();
+    }
+    let bob = agent(&b, vec![named(&a, "alice")], Some(client));
+    assert_eq!(bob.heard()["content_blocks"][0]["text"], "now");
+    until("only the early one is left", || {
+        relay.waiting_for(&b.did) == 1
+    });
+    bob.sense.stop();
 }

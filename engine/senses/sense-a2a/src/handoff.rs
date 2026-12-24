@@ -267,14 +267,19 @@ fn move_in_file(file: &Path, fields: &[&str], old: &str, new: &str) -> Result<()
         }
     }
     let text = serde_json::to_string_pretty(&value).map_err(|e| failed(e.to_string()))?;
-    let mode = std::fs::metadata(file).map_err(|e| failed(e.to_string()))?;
-    let tmp = file.with_extension("json.tmp");
-    // The copy is as private as the file before it is filled.
+    replace_file(file, &(text + "\n")).map_err(|e| failed(e.to_string()))
+}
+
+/// Puts `text` in `file` in one step, as private as the file was.
+pub(crate) fn replace_file(file: &Path, text: &str) -> std::io::Result<()> {
+    let tmp = file.with_extension(format!("{}.tmp", std::process::id()));
     std::fs::write(&tmp, "")
-        .and_then(|()| std::fs::set_permissions(&tmp, mode.permissions()))
-        .and_then(|()| std::fs::write(&tmp, text + "\n"))
+        .and_then(|()| match std::fs::metadata(file) {
+            Ok(was) => std::fs::set_permissions(&tmp, was.permissions()),
+            Err(_) => Ok(()),
+        })
+        .and_then(|()| std::fs::write(&tmp, text))
         .and_then(|()| std::fs::rename(&tmp, file))
-        .map_err(|e| failed(e.to_string()))
 }
 
 fn replace(value: &mut Value, old: &str, new: &str) {

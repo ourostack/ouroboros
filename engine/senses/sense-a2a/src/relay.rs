@@ -16,7 +16,7 @@ use crate::crypto::{
 };
 use crate::peers::check_url;
 use crate::sense::ShutdownSignal;
-use crate::server::{Intake, REPLAYED, extract_sealed_envelope};
+use crate::server::{FROM_THE_FUTURE, Intake, REPLAYED, extract_sealed_envelope};
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use blake2::digest::consts::U32;
@@ -25,7 +25,6 @@ use ouro_sense_sdk::now_ms;
 use serde_json::{Value, json};
 use sha2::Sha256;
 use std::collections::BTreeSet;
-use std::io::Read;
 use std::time::Duration;
 use url::Url;
 use zeroize::Zeroizing;
@@ -34,6 +33,13 @@ use zeroize::Zeroizing;
 /// quick enough for a conversation between agents, and 8,640 requests a day for each agent, well
 /// inside the 100,000 a day a relay gets on Cloudflare's free plan. The wait is not measured.
 pub const COLLECT_EVERY: Duration = Duration::from_secs(10);
+
+/// How long leaving a message may take. With the direct try before it
+/// ([`crate::sense::DIRECT_BEFORE_RELAY`]) it has to fit the 15 s the daemon waits for a send. Lane
+/// messages-without-a-direct-route chose it on 2026-12-24 for that sum, not from measured times.
+const SEND_TIMEOUT: Duration = Duration::from_secs(6);
+
+const NOT_A_RELAY: &str = "what answered at its address isn't a relay";
 
 /// Why the relay didn't do what it was asked: its HTTP status, or none when it wasn't reached or
 /// something else answered.
@@ -65,6 +71,17 @@ fn secret(label: &str, parts: [&[u8]; 2]) -> Zeroizing<String> {
     Zeroizing::new(URL_SAFE_NO_PAD.encode(*hash))
 }
 
+/// Checks that the relay's answer carries the field only a relay would send.
+fn answered(field: &Value) -> Result<(), RelayError> {
+    match field.is_string() {
+        true => Ok(()),
+        false => Err(RelayError {
+            status: None,
+            why: NOT_A_RELAY.into(),
+        }),
+    }
+}
+
 impl RelayClient {
     /// `me` on the relay at `url`: https, or plain http on this machine.
     pub fn new(url: &str, me: &A2AIdentity) -> Result<Self, String> {
@@ -86,7 +103,9 @@ impl RelayClient {
             me: me.clone(),
             inbox_auth,
             agent: ureq::AgentBuilder::new()
-                .timeout(Duration::from_secs(15))
+                // No limit on the whole answer: a full inbox takes a while on a slow line.
+                .timeout_connect(Duration::from_secs(5))
+                .timeout_read(Duration::from_secs(15))
                 .redirects(0)
                 .build(),
         })
@@ -119,6 +138,9 @@ impl RelayClient {
             .join(path)
             .map_err(|e| fault(None, e.to_string()))?;
         let mut request = self.agent.request_url(method, &url);
+        if path.starts_with("a2a/") {
+            request = request.timeout(SEND_TIMEOUT);
+        }
         if let Some(bearer) = bearer {
             request = request.set("Authorization", &format!("Bearer {bearer}"));
         }
@@ -128,16 +150,17 @@ impl RelayClient {
                 .send_string(&body.to_string()),
             None => request.call(),
         };
-        let read = |response: ureq::Response| -> Option<Value> {
-            let mut text = String::new();
-            response.into_reader().read_to_string(&mut text).ok()?;
-            serde_json::from_str(&text).ok()
-        };
         match sent {
-            Ok(r) => read(r)
-                .ok_or_else(|| fault(None, "what answered at its address isn't a relay".into())),
+            Ok(r) => {
+                let text = r
+                    .into_string()
+                    .map_err(|e| fault(None, format!("its answer broke off: {e}")))?;
+                serde_json::from_str(&text).map_err(|_| fault(None, NOT_A_RELAY.into()))
+            }
             Err(ureq::Error::Status(status, r)) => {
-                let said = read(r).and_then(|v| Some(v.get("error")?.as_str()?.to_owned()));
+                let said = r.into_string().ok();
+                let said = said.and_then(|t| serde_json::from_str::<Value>(&t).ok());
+                let said = said.and_then(|v| Some(v.get("error")?.as_str()?.to_owned()));
                 Err(match said {
                     Some(said) => fault(Some(status), format!("it answered {status} {said}")),
                     None => fault(None, format!("it answered HTTP {status}")),
@@ -148,15 +171,55 @@ impl RelayClient {
     }
 
     /// Registers this agent under its DID. Only the first time takes an `invite`.
-    pub fn register(&self, name: &str, invite: Option<&str>) -> Result<(), RelayError> {
+    pub fn register(&self, invite: Option<&str>) -> Result<(), RelayError> {
         let body = json!({
             "handle": self.me.did,
             "did": self.me.did,
-            "agentCard": {"name": name},
+            // The relay shows it to others, and needs to know nothing about the agent.
+            "agentCard": {},
             "inboxAuth": *self.inbox_auth,
             "inviteToken": invite,
         });
-        self.ask("POST", "register", None, Some(body)).map(|_| ())
+        let answer = self.ask("POST", "register", None, Some(body))?;
+        answered(&answer["handle"])
+    }
+
+    /// Takes this agent off the relay, so a peer's next message fails there instead of waiting
+    /// for nobody. Refuses while messages wait, as they would be lost.
+    pub fn leave(&self, peers: &BTreeSet<String>) -> Result<(), String> {
+        let gone = |e: &RelayError| e.status == Some(401);
+        let count = || match self.waiting() {
+            Err(e) if gone(&e) => Ok(None),
+            other => other.map(|w| Some(w.len())).map_err(|e| e.why),
+        };
+        let held = |n| {
+            format!(
+                "messages wait at the relay ({n}) and would be lost. Let the running sense collect them, a few seconds, then try again"
+            )
+        };
+        match count()? {
+            None => return Ok(()),
+            Some(0) => {}
+            Some(n) => return Err(held(n)),
+        }
+        // Closed first, then looked at again: nothing can arrive between that look and the end.
+        self.set_senders(&BTreeSet::new()).map_err(|e| e.why)?;
+        let left = count().and_then(|n| match n {
+            Some(n) if n > 0 => Err(held(n)),
+            _ => Ok(()),
+        });
+        let path = format!("register/{}", self.me.did);
+        let left =
+            left.and_then(
+                |()| match self.ask("DELETE", &path, Some(&self.inbox_auth), None) {
+                    Err(e) if !gone(&e) => Err(e.why),
+                    _ => Ok(()),
+                },
+            );
+        if left.is_err() {
+            let _ = self.set_senders(peers);
+        }
+        left
     }
 
     /// The digests of what each of `peers` shows the relay to send here.
@@ -180,7 +243,7 @@ impl RelayClient {
         let path = format!("inbox/{}", self.me.did);
         let answer = self.ask("GET", &path, Some(&self.inbox_auth), None)?;
         let Some(messages) = answer["messages"].as_array() else {
-            let why = "what answered at its address isn't a relay".into();
+            let why = NOT_A_RELAY.into();
             return Err(RelayError { status: None, why });
         };
         let waiting = messages.iter().filter_map(|m| {
@@ -208,7 +271,8 @@ impl RelayClient {
         let mut message = request["params"]["message"].take();
         message["messageId"] = json!(id);
         self.ask("POST", &format!("a2a/{peer}"), Some(&credential), Some(message))
-            .map(|_| ())
+            // Only the relay's own receipt counts as delivered.
+            .and_then(|answer| answered(&answer["taskId"]))
             .map_err(|mut e| {
                 match e.status {
                     Some(404) => e.why = "the peer isn't registered there".into(),
@@ -234,7 +298,11 @@ pub(crate) fn collect(
     loop {
         // With no daemon to hand them to, messages are safest where they are.
         if intake.client.wait_connected(Duration::from_secs(1)) {
-            let collected = collect_once(relay, intake, &mut told);
+            let collected = collect_once(relay, intake, shutdown, &mut told);
+            if collected.is_err() {
+                // It may have forgotten them along with the agent.
+                told = None;
+            }
             let health = intake.handler.health();
             health.record_relay(relay.url(), now_ms(), collected.err());
         }
@@ -247,6 +315,7 @@ pub(crate) fn collect(
 fn collect_once(
     relay: &RelayClient,
     intake: &Intake,
+    shutdown: &ShutdownSignal,
     told: &mut Option<BTreeSet<String>>,
 ) -> Result<(), RelayError> {
     let senders = intake.handler.relay_senders(relay);
@@ -255,6 +324,9 @@ fn collect_once(
         *told = Some(senders);
     }
     for message in relay.waiting()? {
+        if shutdown.wait(Duration::ZERO) {
+            return Ok(());
+        }
         // Kept until the daemon has it: a copy that arrives twice is dropped, a lost one isn't.
         let taken = message
             .sealed
@@ -266,6 +338,9 @@ fn collect_once(
             health.record_rejection(now_ms(), status, "/relay", reason);
             if matches!(status, 429 | 503) {
                 return Ok(());
+            }
+            if reason == FROM_THE_FUTURE {
+                continue;
             }
         }
         relay.remove(&message.queue_id)?;

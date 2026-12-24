@@ -229,25 +229,29 @@ fn machine_name(host: &str) -> Option<String> {
     (!name.is_empty() && !name.starts_with('-') && name.chars().all(plain)).then_some(name)
 }
 
+/// The entries of `<state>/senses/a2a/peers.json`.
+fn listed(bundle_root: &Path) -> Vec<Value> {
+    let path = bundle_root.join("state/senses/a2a/peers.json");
+    let text = std::fs::read_to_string(path).unwrap_or_default();
+    let value: Value = serde_json::from_str(&text).unwrap_or_default();
+    let list = value.get("peers").unwrap_or(&value).as_array();
+    list.cloned().unwrap_or_default()
+}
+
+fn url_of(peer: &Value) -> Option<&str> {
+    ["url", "directUrl", "direct_url"]
+        .iter()
+        .find_map(|k| peer.get(*k).and_then(Value::as_str))
+}
+
 /// The peers in `<state>/senses/a2a/peers.json` that have a direct `url`. A peer reached only
 /// through a relay has no machine of its own to check.
 pub fn peers(bundle_root: &Path) -> Vec<Peer> {
-    let path = bundle_root.join("state/senses/a2a/peers.json");
-    let Some(value) = std::fs::read_to_string(path)
-        .ok()
-        .and_then(|text| serde_json::from_str::<Value>(&text).ok())
-    else {
-        return Vec::new();
-    };
-    let list = value.get("peers").unwrap_or(&value);
     let mut known: BTreeMap<String, Seen> = remembered(bundle_root, A2A);
-    list.as_array()
-        .into_iter()
-        .flatten()
+    listed(bundle_root)
+        .iter()
         .filter_map(|p| {
-            let raw = ["url", "directUrl", "direct_url"]
-                .iter()
-                .find_map(|k| p.get(*k).and_then(Value::as_str))?;
+            let raw = url_of(p)?;
             let (scheme, rest) = raw.trim().split_once("://")?;
             let authority = rest.split(['/', '?', '#']).next()?;
             let host = authority.rsplit_once(':').map_or(authority, |(h, _)| h);
@@ -350,7 +354,8 @@ pub fn recovery(host: &str, tailnet: Option<bool>, kvm: &dyn Fn(&str) -> bool) -
     format!(
         "{state} If ssh doesn't answer, {next} If {host} and its agent are both up, check that \
          {url} still reaches them. If it won't again, and both agents use a relay, take the \
-         `url` out: messages then go straight to the relay."
+         `url` out and restart this agent: messages then go straight to the relay, and nothing \
+         watches whether that peer is up."
     )
 }
 
@@ -585,7 +590,8 @@ pub fn spawn(daemon: Arc<Daemon>, stop: Arc<(Mutex<bool>, Condvar)>) {
 /// fetched now, whether its machine is another than `here` (this machine's id). `elsewhere` is
 /// null when the card can't settle that, `error` says why a peer didn't answer, `fix` how to
 /// bring back a dark one ([`recovery`]), `doctor_read_ago_ms` how long ago its doctor was last read and
-/// `doctor_error` why the last try to failed. `None` when the A2A sense is off, since then there are no
+/// `doctor_error` why the last try to failed. `relay_only` counts the peers with no `url`, which
+/// nothing watches. `None` when the A2A sense is off, since then there are no
 /// peers to watch.
 pub fn report(
     daemon: &Daemon,
@@ -623,7 +629,8 @@ pub fn report(
             })
         })
         .collect();
-    Some(serde_json::json!({ "peers": list }))
+    let relay_only = listed(root).iter().filter(|p| url_of(p).is_none()).count();
+    Some(serde_json::json!({ "peers": list, "relay_only": relay_only }))
 }
 
 #[cfg(test)]

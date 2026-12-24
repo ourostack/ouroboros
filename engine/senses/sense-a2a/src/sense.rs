@@ -163,6 +163,11 @@ impl ShutdownSignal {
     }
 }
 
+/// How long a direct try may take when there is a relay to turn to. The daemon waits 15 s for a
+/// send, so a peer that hangs has to leave the relay its share. Lane
+/// messages-without-a-direct-route chose 8 s on 2026-12-24 for that sum; it is not measured.
+pub(crate) const DIRECT_BEFORE_RELAY: Duration = Duration::from_secs(8);
+
 #[derive(Debug, Clone)]
 pub struct PeerEndpoint {
     pub peer_did: String,
@@ -230,10 +235,14 @@ impl A2AHandler {
         shutdown: Arc<ShutdownSignal>,
         telemetry: Arc<dyn TelemetrySink>,
     ) -> Self {
+        let within = match relay {
+            Some(_) => DIRECT_BEFORE_RELAY,
+            None => Duration::from_secs(15),
+        };
         let agent = ureq::AgentBuilder::new()
-            .timeout_connect(Duration::from_secs(10))
-            .timeout_read(Duration::from_secs(15))
-            .timeout(Duration::from_secs(15))
+            .timeout_connect(within.min(Duration::from_secs(10)))
+            .timeout_read(within)
+            .timeout(within)
             .redirects(0)
             .build();
         let health = Arc::new(A2AHealth::new());
