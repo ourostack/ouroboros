@@ -2,8 +2,9 @@
 """Lived-in release gate: a synthetic week in an agent's life, run against the real binaries.
 
 Launches the compiled `ouro-v2` daemon, `sense-imessage`, `sense-ahp` (for the cross-sense
-scenario) and `sense-a2a` (for the agent-to-agent health scenario) against a throwaway synthetic
-bundle (`synthetic-slugger.ouro`, zero real data) with its real SQLite WAL store, a loopback
+scenario), `sense-a2a` (for the agent-to-agent health scenario) and `sense-teams` (against a
+loopback stand-in for Teams that keeps its streaming rules) against a throwaway synthetic bundle
+(`synthetic-slugger.ouro`, zero real data) with its real SQLite WAL store, a loopback
 BlueBubbles server that records every call the sense makes and can inject faults, a loopback
 OpenAI-compatible model server that streams scripted replies (or rate-limits, or drops a stream
 mid-tool-call) and records every prompt, byte for byte, and a synthetic stdio MCP server that
@@ -12,7 +13,7 @@ model was actually shown, and what the owner's own `ouro-v2` commands report abo
 remember from it, copy of it and repair in it.
 
 Usage:
-  run_lived_in.py [--scenario all|A|B|...|Y[,...]] [--mode audit|strict]
+  run_lived_in.py [--scenario all|A|B|...|Z[,...]] [--mode audit|strict]
                   [--bin-dir DIR] [--output PATH] [--summary PATH] [--keep-artifacts]
                   [--artifacts-dir DIR] [--edit-stall-seconds N]
 
@@ -54,7 +55,7 @@ ENGINE_DIR = Path(__file__).resolve().parents[2]
 REPO_DIR = ENGINE_DIR.parent
 # A two-second QuickTime clip with sound, as an iPhone sends video.
 MOV = (ENGINE_DIR / "crates/ouro-sense-host/tests/fixtures/IMG_0524.mov").read_bytes()
-BINARIES = ("ouro-v2", "sense-imessage", "sense-ahp", "sense-a2a")
+BINARIES = ("ouro-v2", "sense-imessage", "sense-ahp", "sense-a2a", "sense-teams")
 BUILD_COMMAND = ("cargo build --manifest-path engine/Cargo.toml "
                  + " ".join(f"--bin {name}" for name in BINARIES))
 
@@ -68,7 +69,7 @@ CHAT_GUID = f"iMessage;-;{FRIEND_HANDLE}"
 # The second sense of the cross-sense scenario: a real sense that needs nothing but a loopback port.
 SECOND_SENSE = "ahp"
 SCENARIO_IDS = ("A", "B", "C", "D", "E", "F", "G", "H", "I", "J", "K", "L", "M", "O", "P",
-                "R", "S", "T", "U", "V", "W", "X", "Y")
+                "R", "S", "T", "U", "V", "W", "X", "Y", "Z")
 # Scenarios that spend minutes waiting on the agent's own clocks run on a thread of their own,
 # beside the others, each in worlds of its own (`run`): V waits for one copy to take over another.
 ALONGSIDE = frozenset({"V"})
@@ -197,6 +198,12 @@ CANCEL_STOP_SECONDS = 5.0
 # (`ouro_cli::backup_cli`), and the habit the owner keeps paused, so it is stored but never runs.
 CORE_TABLES = ("episodes", "obligations", "cares", "intentions", "habits")
 BACKUP_HABIT = "weekly-review"
+# Scenario Z: the friend's chat in Teams, and the made-up app the sense serves there.
+TEAMS_SENSE = "teams"
+TEAMS_APP_ID = "00000000-0000-0000-0000-0000000011ed"
+TEAMS_TENANT = "lived-in-tenant"
+TEAMS_USER = "lived-in-alex"
+TEAMS_CHAT = "a:lived-in-chat"
 
 
 class HarnessError(Exception):
@@ -721,7 +728,8 @@ class BlueBubblesMock:
 
 @dataclass
 class Reply:
-    """A scripted model turn: streamed text (`chunks`, `chunk_delay_s` apart) or one tool call.
+    """A scripted model turn: streamed text (`chunks`, `chunk_delay_s` apart), one tool call, or
+    the text and then the call.
     With `hold`, the model records the request at once but answers only once `hold` is set (at
     most `HOLD_LIMIT_SECONDS` later), keeping the turn mid-flight while the world changes.
 
@@ -912,6 +920,13 @@ def completion_events(reply: Reply, request_id: str) -> List[Dict[str, Any]]:
     """The `chat.completion.chunk` events for a reply, ending with usage (before `[DONE]`)."""
     base = {"id": request_id, "object": "chat.completion.chunk", "model": MODEL_ID}
     events: List[Dict[str, Any]] = []
+    finish = "stop"
+    if reply.full_text() or not reply.tool_name:
+        for i, piece in enumerate(reply.pieces()):
+            delta = {"content": piece}
+            if i == 0:
+                delta["role"] = "assistant"
+            events.append({**base, "choices": [{"index": 0, "delta": delta, "finish_reason": None}]})
     if reply.tool_name:
         call = {
             "index": 0,
@@ -922,13 +937,6 @@ def completion_events(reply: Reply, request_id: str) -> List[Dict[str, Any]]:
         events.append({**base, "choices": [{"index": 0, "delta": {
             "role": "assistant", "tool_calls": [call]}, "finish_reason": None}]})
         finish = "tool_calls"
-    else:
-        for i, piece in enumerate(reply.pieces()):
-            delta = {"content": piece}
-            if i == 0:
-                delta["role"] = "assistant"
-            events.append({**base, "choices": [{"index": 0, "delta": delta, "finish_reason": None}]})
-        finish = "stop"
     events.append({**base, "choices": [{"index": 0, "delta": {}, "finish_reason": finish}]})
     events.append({**base, "choices": [], "usage": {
         "prompt_tokens": 1000, "completion_tokens": 20, "total_tokens": 1020}})
@@ -1084,13 +1092,183 @@ class ModelMock:
         message: Dict[str, Any] = {"role": "assistant", "content": reply.full_text()}
         finish = "stop"
         if reply.tool_name:
-            message = {"role": "assistant", "content": None, "tool_calls": [{
+            message = {"role": "assistant", "content": reply.full_text() or None, "tool_calls": [{
                 "id": f"call_{request_id}", "type": "function",
                 "function": {"name": reply.tool_name, "arguments": json.dumps(reply.tool_args or {})}}]}
             finish = "tool_calls"
         return {"id": request_id, "object": "chat.completion", "model": MODEL_ID,
                 "choices": [{"index": 0, "message": message, "finish_reason": finish}],
                 "usage": {"prompt_tokens": 1000, "completion_tokens": 20, "total_tokens": 1020}}
+
+
+# --------------------------------------------------------------------------------------------
+# Fake Teams: signs what it sends like the Bot Framework, and streams only by Teams' rules
+# --------------------------------------------------------------------------------------------
+
+
+def _b64url(data: bytes) -> str:
+    return base64.urlsafe_b64encode(data).rstrip(b"=").decode()
+
+
+def _prime(bits: int) -> int:
+    """A random prime of `bits` bits (Miller-Rabin), for a signing key no one keeps."""
+    while True:
+        n = int.from_bytes(os.urandom(bits // 8), "big") | (3 << (bits - 2)) | 1
+        if any(n % p == 0 for p in (3, 5, 7, 11, 13, 17, 19, 23, 29, 31, 37)) or n % 65537 == 1:
+            continue
+        s = ((n - 1) & -(n - 1)).bit_length() - 1
+        for _ in range(16):
+            x = pow(int.from_bytes(os.urandom(16), "big") + 2, (n - 1) >> s, n)
+            if x not in (1, n - 1) and not any((x := x * x % n) == n - 1 for _ in range(s - 1)):
+                break
+        else:
+            return n
+
+
+@dataclass
+class TeamsMessage:
+    """A message in the Teams chat. `seen` holds every text it has shown, oldest first."""
+
+    id: str
+    author: str
+    seen: List[str]
+    open: bool = False
+    pieces: int = 0
+
+    @property
+    def text(self) -> str:
+        return self.seen[-1]
+
+
+class TeamsMock:
+    """Loopback Bot Framework: the OpenID metadata and keys its tokens are checked with, the token
+    endpoint, and the connector, which shows the chat as the person sees it. A streamed message
+    follows Microsoft's "Stream agent messages" page: each piece names its stream, carries the next
+    number and holds all the text so far, and nothing follows the final. A piece that breaks a rule
+    is refused with 403 and kept in `refused`."""
+
+    def __init__(self) -> None:
+        self.server = LoopbackServer(self)
+        self.lock = threading.Lock()
+        self.chat: List[TeamsMessage] = []
+        self.calls: List[Dict[str, Any]] = []
+        self.refused: List[str] = []
+        self.ids = 0
+        p, q = _prime(512), _prime(512)
+        self.n, self.d = p * q, pow(65537, -1, (p - 1) * (q - 1))
+
+    @property
+    def url(self) -> str:
+        return self.server.url
+
+    def start(self) -> None:
+        self.server.start()
+
+    def stop(self) -> None:
+        self.server.stop()
+
+    def bearer(self) -> str:
+        """The Authorization header Teams puts on an activity it posts to the bot."""
+        now = int(time.time())
+        claims = {"iss": "https://api.botframework.com", "aud": TEAMS_APP_ID, "nbf": now - 60,
+                  "exp": now + 3600, "serviceurl": self.url}
+        signed = ".".join(_b64url(json.dumps(part).encode())
+                          for part in ({"alg": "RS256", "typ": "JWT", "kid": "k1"}, claims))
+        size = (self.n.bit_length() + 7) // 8
+        digest = bytes.fromhex("3031300d060960864801650304020105000420") \
+            + hashlib.sha256(signed.encode()).digest()
+        padded = b"\x00\x01" + b"\xff" * (size - len(digest) - 3) + b"\x00" + digest
+        signature = pow(int.from_bytes(padded, "big"), self.d, self.n).to_bytes(size, "big")
+        return f"Bearer {signed}.{_b64url(signature)}"
+
+    def activity(self, message_id: str, text: str) -> Dict[str, Any]:
+        """The friend's message as Teams posts it, which also puts it in the chat."""
+        with self.lock:
+            self.chat.append(TeamsMessage(message_id, "person", [text]))
+        return {
+            "type": "message", "id": message_id, "text": text, "channelId": "msteams",
+            "timestamp": time.strftime("%Y-%m-%dT%H:%M:%S.000Z", time.gmtime()),
+            "serviceUrl": self.url,
+            "from": {"id": f"29:{TEAMS_USER}", "name": FRIEND_NAME, "aadObjectId": TEAMS_USER},
+            "recipient": {"id": f"28:{TEAMS_APP_ID}", "name": AGENT_NAME},
+            "conversation": {"id": TEAMS_CHAT, "conversationType": "personal",
+                             "tenantId": TEAMS_TENANT},
+            "channelData": {"tenant": {"id": TEAMS_TENANT}},
+        }
+
+    def on_screen(self) -> List[Tuple[str, str, bool]]:
+        """The chat now, top to bottom: who wrote each message, its text, and whether it is still
+        being written."""
+        with self.lock:
+            return [(m.author, m.text, m.open) for m in self.chat]
+
+    def handle(self, h: _Handler, method: str) -> None:
+        path = urllib.parse.unquote(urllib.parse.urlsplit(h.path).path)
+        raw = read_request_body(h)
+        if path == "/openid":
+            return h.send_json(200, {"jwks_uri": f"{self.url}/keys"})
+        if path == "/keys":
+            return h.send_json(200, {"keys": [{
+                "kty": "RSA", "kid": "k1", "e": "AQAB",
+                "n": _b64url(self.n.to_bytes((self.n.bit_length() + 7) // 8, "big"))}]})
+        if path == "/token":
+            return h.send_json(200, {"access_token": "teams-token", "token_type": "Bearer",
+                                     "expires_in": 3600})
+        activities = f"/v3/conversations/{TEAMS_CHAT}/activities"
+        if method not in ("POST", "PUT") or not path.startswith(activities):
+            return h.send_json(404, {"error": {"message": f"no route {method} {path}"}})
+        activity = json.loads(raw)
+        with self.lock:
+            self.ids += 1
+            self.calls.append({"method": method, "path": path, "body": activity,
+                               "at": time.monotonic()})
+            try:
+                if method == "PUT":
+                    message = self._message(path.rsplit("/", 1)[1])
+                    message.seen.append(activity.get("text", ""))
+                    message.open = False
+                    answer = message.id
+                else:
+                    answer = self._take(activity, f"teams-{self.ids}")
+            except ValueError as refusal:
+                self.refused.append(str(refusal))
+                return h.send_json(403, {"error": {"code": "ContentStreamNotAllowed",
+                                                   "message": str(refusal)}})
+        return h.send_json(201, {"id": answer})
+
+    def _message(self, message_id: str) -> TeamsMessage:
+        found = next((m for m in self.chat if m.id == message_id), None)
+        if found is None:
+            raise ValueError(f"no message {message_id}")
+        return found
+
+    def _take(self, activity: Dict[str, Any], new_id: str) -> str:
+        text = activity.get("text", "")
+        info = next((e for e in activity.get("entities") or []
+                     if e.get("type") == "streaminfo"), None)
+        if info is None:
+            if activity.get("type") == "message":
+                self.chat.append(TeamsMessage(new_id, "agent", [text]))
+            return new_id
+        final, number = info.get("streamType") == "final", info.get("streamSequence")
+        if (activity.get("type") == "message") != final or (number is None) != final:
+            raise ValueError("a piece is a numbered typing activity, the final a message")
+        if "streamId" not in info:
+            if number != 1:
+                raise ValueError("a stream starts with piece 1")
+            self.chat.append(TeamsMessage(new_id, "agent", [text], True, 1))
+            return new_id
+        message = self._message(info["streamId"])
+        if not message.open:
+            raise ValueError("the stream was already completed")
+        if not text.startswith(message.text):
+            raise ValueError(f"{text!r} does not go on from {message.text!r}")
+        if not final and number != message.pieces + 1:
+            raise ValueError(f"piece {number} follows piece {message.pieces}")
+        message.pieces += 1
+        message.open = not final
+        message.seen.append(text)
+        return message.id
 
 
 # --------------------------------------------------------------------------------------------
@@ -1133,7 +1311,8 @@ def write_synthetic_bundle(parent: Path, webhook_port: int,
         "id": FRIEND_ID,
         "name": FRIEND_NAME,
         "trustLevel": "family",
-        "externalIds": [{"provider": "imessage", "externalId": FRIEND_HANDLE}],
+        "externalIds": [{"provider": "imessage", "externalId": FRIEND_HANDLE},
+                        {"provider": "aad", "externalId": TEAMS_USER}],
     }
     files = {
         ".gitignore": "state/\n",
@@ -1558,6 +1737,10 @@ class World:
         self.sense: Optional[subprocess.Popen] = None
         self.second: Optional[subprocess.Popen] = None
         self.a2a: Optional[subprocess.Popen] = None
+        # Teams and `sense-teams`, once `start_teams_sense` has started them.
+        self.teams = TeamsMock()
+        self.teams_sense: Optional[subprocess.Popen] = None
+        self.teams_port = free_port()
         # sense-a2a's key store in this world: the throwaway keychain (macOS), once made, or
         # the key folder (elsewhere). See `a2a_key_store`.
         self.keychain: Optional[Path] = None
@@ -1570,11 +1753,14 @@ class World:
     def __enter__(self) -> "World":
         self.bb.start()
         self.model.start()
+        self.teams.start()
         self.credential_file.write_text(json.dumps(
             {"token": PROVIDER_TOKEN, "base_url": self.model.url}) + "\n")
         return self
 
     def __exit__(self, *exc: Any) -> None:
+        if self.teams_sense is not None:
+            _terminate(self.teams_sense, 5)
         self.stop_a2a_sense(wait=False)
         self.stop_second_sense(wait=False)
         self.stop_sense(wait=False)
@@ -1582,9 +1768,11 @@ class World:
         self.delete_keychain()
         self.bb.stop()
         self.model.stop()
+        self.teams.stop()
         if self.ctx.keep_artifacts or self.ctx.artifacts_dir:
             (self.root / "artifacts.json").write_text(json.dumps({
                 "bluebubbles": self.bb.snapshot(),
+                "teams": self.teams.calls,
                 "model_requests": [{"seq": r.seq, "rule": r.rule, "headers": r.headers,
                                     "body": r.body, "status": r.status, "cut": r.cut}
                                    for r in self.model.requests],
@@ -1730,6 +1918,35 @@ class World:
         if wait and self.daemon is not None and self.daemon.poll() is None:
             if not wait_until(lambda: self.sense_connected(A2A_SENSE) is False, 15):
                 raise HarnessError("ouro-v2 still counts sense-a2a connected after it exited")
+
+    def start_teams_sense(self, timeout: float = START_SECONDS) -> None:
+        """Starts `sense-teams` on the daemon's socket, with this world's stand-in for Teams, and
+        waits until the daemon counts it connected."""
+        token = self.state / "sense-tokens" / f"{TEAMS_SENSE}.token"
+        if not token.exists():
+            raise HarnessError(f"ouro-v2 did not mint the {TEAMS_SENSE} sense token")
+        secret = self.root / "secrets" / "teams-app-secret"
+        secret.write_text(f"teams-{os.urandom(6).hex()}\n")
+        self.teams_sense = self._spawn("sense-teams", [
+            "--sense-socket", str(self.state / "sense.sock"),
+            "--token-file", str(token),
+            "--listen", f"127.0.0.1:{self.teams_port}",
+            "--app-id", TEAMS_APP_ID,
+            "--app-secret-file", str(secret),
+            "--staging-dir", str(self.state / "senses" / "teams-staging"),
+            "--token-url", f"{self.teams.url}/token",
+            "--openid-url", f"{self.teams.url}/openid",
+            "--allow-loopback-http",
+        ])
+        if not wait_until(lambda: self._alive_and_connected(self.teams_sense, "sense-teams",
+                                                            TEAMS_SENSE), timeout):
+            raise HarnessError(f"sense-teams never connected:\n{self.log_tail('sense-teams')}")
+
+    def deliver_teams(self, message_id: str, text: str) -> int:
+        """The friend writes in their Teams chat. Returns the HTTP status the sense answered."""
+        return http_request("POST", f"http://127.0.0.1:{self.teams_port}/api/messages",
+                            self.teams.activity(message_id, text),
+                            {"Authorization": self.teams.bearer()}, timeout=30)[0]
 
     def a2a_key_store(self) -> Tuple[List[str], Dict[str, str]]:
         """sense-a2a's key-store flags and environment in this world. On macOS, a throwaway
@@ -4786,6 +5003,70 @@ def scenario_y(ctx: Context) -> ScenarioResult:
     return r
 
 
+def scenario_z(ctx: Context) -> ScenarioResult:
+    r = ScenarioResult("Z", TITLES["Z"])
+    ask, second = "Am I free on Friday?", "For lunch, I mean."
+    # The first message pauses in the middle of its sentence.
+    note = ["I'll look at your week ", "and tell you ", "what is free."]
+    answer = ["Friday is open ", "until two, ", "so lunch works."]
+    reply = "Noted: lunch it is."
+    listed = "notes/week.md"
+    with World("Z", ctx, extra_senses=(TEAMS_SENSE,)) as w:
+        looked = threading.Event()
+        w.model.add_rule("ask", when_user_ends_with(ask), Reply(
+            chunks=note, chunk_delay_s=1.5, tool_name="write_file",
+            tool_args={"path": listed, "content": "- Friday: free until 14:00\n"}))
+        w.model.add_rule("looked", when_tool_returned(), Reply(
+            chunks=answer, chunk_delay_s=1.5, hold=looked))
+        w.model.add_rule("second", when_user_ends_with(second), Reply(text=reply))
+        w.start_daemon()
+        w.start_teams_sense()
+        started = time.monotonic()
+        status = w.deliver_teams("lz-1", ask)
+        # The words before the tool call are a finished message while the tool's result is read.
+        said = wait_until(lambda: w.teams.on_screen()[1:] == [("agent", "".join(note), False)], 30)
+        at_tool = w.teams.on_screen()
+        w.deliver_teams("lz-2", second)
+        above = w.teams.on_screen()
+        looked.set()
+        whole = "".join(answer)
+        done = wait_until(lambda: [m[1:] for m in w.teams.on_screen()[3:]]
+                          == [(whole, False), (reply, False)], 45)
+        seconds = round(time.monotonic() - started, 1) if done else None
+        time.sleep(GRACE_SECONDS)
+        chat = w.teams.on_screen()
+        with w.teams.lock:
+            messages = [m for m in w.teams.chat if m.author == "agent"]
+            swapped = [m.seen for m in messages if not all(
+                after.startswith(before) for before, after in zip(m.seen, m.seen[1:]))]
+            steps = [m.seen for m in messages]
+            calls = list(w.teams.calls)
+            refused = list(w.teams.refused)
+        edits = [c for c in calls if c["method"] == "PUT"]
+        threaded = [c["path"] for c in calls if not c["path"].endswith("/activities")]
+        r.metrics.update({
+            "webhook_status": status, "seconds_to_last_word": seconds,
+            "person_sees": chat, "each_message_as_it_was_written": steps,
+            "refused": refused, "calls": len(calls),
+        })
+        r.check("words_before_the_tool_are_finished", said,
+                "the words before the tool call were a whole, closed message while it ran" if said
+                else f"while the tool ran the chat was {at_tool!r}")
+        r.check("answer_lands_below_what_the_person_wrote_since",
+                done and len(above) == 3 and chat[:3] == above,
+                f"the chat ended as {chat!r}; when the second message went out it was {above!r}")
+        r.check("written_live", len(steps) >= 2 and all(len(set(s)) >= 3 for s in steps[:2]),
+                f"each message as it was written: {steps!r}")
+        r.check("nothing_on_screen_changes", not swapped and not edits,
+                "every message only ever grew, with no edits" if not swapped and not edits
+                else f"rewritten: {swapped!r}; edits: {len(edits)}")
+        r.check("nothing_left_half_written", not any(m[2] for m in chat),
+                f"messages still open: {[m[1] for m in chat if m[2]]!r}")
+        r.check("teams_refused_nothing", not refused, f"refusals: {refused!r}")
+        r.check("answers_stay_in_the_chat", not threaded, f"posts outside the chat: {threaded!r}")
+    return r
+
+
 def _tool_result(text: str) -> Dict[str, Any]:
     try:
         value = json.loads(text)
@@ -4824,6 +5105,7 @@ SCENARIOS: Dict[str, Callable[[Context], ScenarioResult]] = {
     "W": scenario_w,
     "X": scenario_x,
     "Y": scenario_y,
+    "Z": scenario_z,
 }
 TITLES = {
     "A": "A stalled edit never leaves the recipient a cut-off reply",
@@ -4849,6 +5131,7 @@ TITLES = {
     "W": "A habit paused in its file skips the next tick, and a deleted one retires, with no chat",
     "X": "A streamed turn sends its reply as it is written, and a cancel stops a slow one at once",
     "Y": "The owner's backup, list and verify agree on one checked copy, with exact record counts",
+    "Z": "A Teams reply streams in whole messages around a tool call, below what was written since",
 }
 
 
@@ -4956,7 +5239,7 @@ def describe_build(bin_dir: Path) -> Dict[str, Any]:
 
 
 def warm_up(ctx: Context) -> Dict[str, Any]:
-    """Starts the daemon and the three senses once, before any scenario, and returns how long
+    """Starts the daemon and the four senses once, before any scenario, and returns how long
     each first start took. A fresh machine can make a first start slow: on a macOS CI runner the first
     world once took 35s to come up, and every later one about a second. Measuring that here, with
     time to spare, keeps it out of the first scenario's start limits. A start that fails here is
@@ -4967,9 +5250,11 @@ def warm_up(ctx: Context) -> Dict[str, Any]:
         ("sense-imessage", lambda w: w.start_sense(FIRST_START_SECONDS)),
         (f"sense-{SECOND_SENSE}", lambda w: w.start_second_sense(FIRST_START_SECONDS)),
         (f"sense-{A2A_SENSE}", lambda w: w.start_a2a_sense(FIRST_START_SECONDS)),
+        (f"sense-{TEAMS_SENSE}", lambda w: w.start_teams_sense(FIRST_START_SECONDS)),
     )
     try:
-        with World("warm-up", ctx, extra_senses=(SECOND_SENSE,), a2a=True) as w:
+        with World("warm-up", ctx, extra_senses=(SECOND_SENSE, TEAMS_SENSE),
+                   a2a=True) as w:
             for name, start in starts:
                 began = time.monotonic()
                 start(w)
