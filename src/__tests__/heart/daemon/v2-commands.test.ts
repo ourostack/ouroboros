@@ -187,7 +187,6 @@ describe("commands ouro-v2 does", () => {
   })
 
   it.each([
-    [["session", "list"], "ouro sessions --agent slugger"],
     [["attention"], "ouro obligations --agent slugger"],
     [["attention", "show", "ro-1"], "ouro obligations --agent slugger"],
     [["attention", "history"], "ouro obligations --status all --agent slugger"],
@@ -456,5 +455,32 @@ describe("coding tools and an agent on ouro-v2", () => {
       if (isTTY) Object.defineProperty(process.stdin, "isTTY", isTTY)
       else Reflect.deleteProperty(process.stdin, "isTTY")
     }
+  })
+})
+
+describe("ouro session list", () => {
+  it.each([[[], 0], [["--json"], 1]] as const)("lists an ouro-v2 agent's conversations with ouro-v2: %j", async (flags, exitCode) => {
+    const bundlesRoot = home({ slugger: "v2", butler: "v1" })
+    const scanSessions = vi.fn(async () => [])
+    const { deps, run } = cli(bundlesRoot, { scanSessions, runV2Command: vi.fn(async () => exitCode) })
+
+    expect(await run("session", "list", "--agent", "slugger", ...flags)).toBe("")
+
+    expect(deps.runV2Command).toHaveBeenCalledWith("sessions", ["sessions", ...flags, "--bundle", path.join(bundlesRoot, "slugger.ouro")])
+    expect(vi.mocked(deps.setExitCode).mock.calls).toEqual(exitCode ? [[exitCode]] : [])
+    expect(scanSessions).not.toHaveBeenCalled()
+
+    expect(await run("session", "list", "--agent", "butler", ...flags)).toBe("no active sessions")
+    expect(deps.runV2Command).toHaveBeenCalledTimes(1)
+  })
+
+  it("says how to go on when ouro-v2 isn't installed", async () => {
+    const bundlesRoot = home({ slugger: "v2" })
+    const { run } = cli(bundlesRoot, { runV2Command: vi.fn(async () => null) })
+
+    const said = await run("session", "list", "--agent", "slugger").then(() => null, (error: Error & { code?: string }) => error)
+
+    expect(said?.code).toBe("v2-missing")
+    expect(said?.message).toContain(`<path to ouro-v2> sessions --bundle ${path.join(bundlesRoot, "slugger.ouro")}`)
   })
 })

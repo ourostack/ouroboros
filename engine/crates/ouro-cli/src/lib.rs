@@ -812,7 +812,7 @@ const COMMANDS: &[Command] = &[
     Command {
         name: "sessions",
         aliases: &[],
-        summary: "List saved sessions with message counts and when each changed, or show one's recent messages or one whole message, redacted",
+        summary: "List saved sessions with who each is with, message counts and when each changed, or show one's recent messages or one whole message, redacted",
         effect: AxEffect::Private,
         read_only: true,
         protocol: false,

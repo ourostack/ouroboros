@@ -328,7 +328,9 @@ impl DaemonTools {
             .split_once(':')
             .and_then(
                 |(transport, conv)| match store.chat_identity(transport, conv).ok()? {
-                    (None, Some(ext)) => friends.lookup(transport, &ext),
+                    (None, Some(ext), tenant) => {
+                        friends.lookup_in_tenant(transport, &ext, tenant.as_deref())
+                    }
                     _ => None,
                 },
             );

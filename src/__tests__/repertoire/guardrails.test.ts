@@ -793,10 +793,11 @@ describe("guardInvocation — trust-level guardrails", () => {
 
   // --- ouro CLI with --agent flag ---
 
-  it("acquaintance: ouro session list allowed", async () => {
+  it("acquaintance: ouro session list blocked (it shows messages, so needs friend trust)", async () => {
     const { guardInvocation } = await import("../../repertoire/guardrails")
-    const result = guardInvocation("shell", { command: "ouro session list" }, { readPaths: new Set(), trustLevel: "acquaintance" })
-    expect(result.allowed).toBe(true)
+    for (const [trustLevel, allowed] of [["acquaintance", false], ["friend", true]] as const) {
+      expect(guardInvocation("shell", { command: "ouro session list" }, { readPaths: new Set(), trustLevel }).allowed).toBe(allowed)
+    }
   })
 
   it("acquaintance: ouro friend list blocked (needs friend trust)", async () => {
@@ -829,7 +830,7 @@ describe("guardInvocation — trust-level guardrails", () => {
     const { OURO_CLI_TRUST_MANIFEST } = await import("../../repertoire/guardrails")
     expect(OURO_CLI_TRUST_MANIFEST.whoami).toBe("acquaintance")
     expect(OURO_CLI_TRUST_MANIFEST.changelog).toBe("acquaintance")
-    expect(OURO_CLI_TRUST_MANIFEST["session list"]).toBe("acquaintance")
+    expect(OURO_CLI_TRUST_MANIFEST["session list"]).toBe("friend")
     expect(OURO_CLI_TRUST_MANIFEST["friend list"]).toBe("friend")
     expect(OURO_CLI_TRUST_MANIFEST["task board"]).toBeUndefined()
     expect(OURO_CLI_TRUST_MANIFEST["reminder create"]).toBeUndefined()
