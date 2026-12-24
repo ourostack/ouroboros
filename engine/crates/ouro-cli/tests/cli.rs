@@ -185,6 +185,289 @@ fn status_doctor_inspect_and_migrate_work_against_a_synthetic_bundle() {
     assert!(text.stdout.starts_with("agent synthetic: ready"));
 }
 
+fn status_process(root: &Path, json: bool) -> (i32, String) {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_ouro-v2"));
+    cmd.args(["status", "--bundle"])
+        .arg(root)
+        .env("HOME", root)
+        .env("USERPROFILE", root)
+        .env_remove("OURO_AGENT_HOME");
+    if json {
+        cmd.arg("--json");
+    }
+    let start = std::time::Instant::now();
+    let out = cmd.output().unwrap();
+    let text = String::from_utf8([out.stdout, out.stderr].concat()).unwrap();
+    // Allow a slow CI process launch, but never one SQLite busy timeout (5 s).
+    assert!(
+        start.elapsed().as_secs() < 4,
+        "{:?}: {text}",
+        start.elapsed()
+    );
+    (out.status.code().unwrap(), text)
+}
+
+#[test]
+fn status_does_not_mistake_a_foreign_lock_for_a_daemon() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = bundle(dir.path(), "synthetic");
+    std::fs::create_dir(root.join("state")).unwrap();
+    let foreign = std::fs::File::create(root.join("state/daemon.starting")).unwrap();
+    foreign.lock().unwrap();
+    let (_, text) = status_process(&root, true);
+    let data = &serde_json::from_str::<Value>(&text).unwrap()["data"];
+    assert_ne!(data["status"], "starting");
+    assert_eq!(data["daemon_running"], false);
+    let up = Command::new(env!("CARGO_BIN_EXE_ouro-v2"))
+        .args(["up", "--foreground", "--synthetic", "--bundle"])
+        .arg(&root)
+        .args(["--addr", "invalid"])
+        .env("HOME", dir.path())
+        .env("USERPROFILE", dir.path())
+        .output()
+        .unwrap();
+    assert!(!up.status.success());
+    assert!(String::from_utf8_lossy(&up.stderr).contains("startup lock"));
+    assert!(!ouro_arc::bundle_db_path(&root).exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn status_is_starting_while_preparing_the_desk() {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+    let home = tempfile::tempdir().unwrap();
+    let home = home.path();
+    let root = bundle(home, "stand-in");
+    // The stand-in for Desk's git fetch asks status before preparation can finish.
+    symlink(env!("CARGO_BIN_EXE_ouro-v2"), home.join("ouro-v2")).unwrap();
+    symlink("/bin/ps", home.join("ps")).unwrap();
+    write(home, "node", "");
+    write(
+        home,
+        "git",
+        "#!/bin/sh\nouro-v2 status --bundle \"$HOME/synthetic.ouro\" --json > \"$HOME/reply\"\nexit 1\n",
+    );
+    std::fs::set_permissions(home.join("git"), std::fs::Permissions::from_mode(0o755)).unwrap();
+    let up = Command::new(env!("CARGO_BIN_EXE_ouro-v2"))
+        .args(["up", "--foreground", "--bundle"])
+        .arg(&root)
+        .arg("--credential-file")
+        .arg(home.join("missing"))
+        .env("HOME", home)
+        .env("PATH", home)
+        .output()
+        .unwrap();
+    assert!(!up.status.success());
+    let reply: Value = serde_json::from_slice(&std::fs::read(home.join("reply")).unwrap()).unwrap();
+    assert_eq!(reply["data"]["status"], "starting");
+    assert!(!root.join("state/daemon.starting.owner").exists());
+    assert!(!ouro_arc::bundle_db_path(&root).exists());
+}
+
+#[test]
+fn status_during_startup_uses_the_live_startup_lock_not_a_leftover_file() {
+    struct Startup(std::process::Child);
+    impl Drop for Startup {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = bundle(dir.path(), "synthetic");
+    std::fs::create_dir(root.join("state")).unwrap();
+    let writer = rusqlite::Connection::open(ouro_arc::bundle_db_path(&root)).unwrap();
+    writer
+        .execute_batch("BEGIN EXCLUSIVE; CREATE TABLE boot(x);")
+        .unwrap();
+    // An unrelated listener now owns the dead daemon's old port.
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    write(
+        &root,
+        "state/daemon.json",
+        &json!({"pid": 0, "addr": listener.local_addr().unwrap().to_string(),
+                "token": "test", "agent": "synthetic", "started_at_ms": 1})
+        .to_string(),
+    );
+    // Hold a real synthetic startup before the control API can answer.
+    let mut startup = Startup(
+        Command::new(env!("CARGO_BIN_EXE_ouro-v2"))
+            .args(["up", "--foreground", "--synthetic", "--bundle"])
+            .arg(&root)
+            .env("HOME", dir.path())
+            .env("USERPROFILE", dir.path())
+            .stdin(Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+    let start = std::time::Instant::now();
+    while !root.join("state/daemon.starting.owner").exists() {
+        assert!(startup.0.try_wait().unwrap().is_none());
+        assert!(start.elapsed().as_secs() < 4);
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    let (exit, text) = status_process(&root, false);
+    assert_eq!(exit, EXIT_DONE, "{text}");
+    assert!(text.contains("daemon is starting"), "{text}");
+    let (exit, text) = status_process(&root, true);
+    assert_eq!(exit, EXIT_DONE, "{text}");
+    let v: Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(v["data"]["status"], "starting");
+    assert_eq!(v["data"]["ready"], false);
+    assert_ne!(v["data"]["daemon_running"], true);
+    assert!(v["data"].get("running_jobs").is_none());
+    assert!(
+        v["next"][0]["command"]
+            .as_str()
+            .unwrap()
+            .starts_with("ouro-v2 status --bundle ")
+    );
+    drop(startup);
+    // The dead process left a well-formed stamp. Another lock holder is still not it.
+    let foreign = std::fs::File::create(root.join("state/daemon.starting")).unwrap();
+    foreign.lock().unwrap();
+    assert_eq!(
+        listener.accept().unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+
+    for json in [false, true] {
+        let (exit, text) = status_process(&root, json);
+        assert_eq!(exit, EXIT_REFUSED, "{text}");
+        assert!(
+            text.contains("locked") && text.contains("ouro-v2 status --bundle "),
+            "{text}"
+        );
+        assert!(
+            !text.contains("starting") && !text.contains("migrate-arc"),
+            "{text}"
+        );
+        if json {
+            let v: Value = serde_json::from_str(&text).unwrap();
+            assert_eq!(v["error"]["code"], "arc_store_error");
+        }
+    }
+}
+
+#[test]
+fn status_reads_committed_work_beside_a_writer_without_upgrading_the_store() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = bundle(dir.path(), "synthetic");
+    let store = ouro_arc::ArcStore::open_bundle(&root).unwrap();
+    store.put_record("cares", "first", &json!({})).unwrap();
+    store.set_flag("paused:cli", true, 1).unwrap();
+    let db = ouro_arc::bundle_db_path(&root);
+    let writer = rusqlite::Connection::open(&db).unwrap();
+    writer
+        .execute_batch("BEGIN IMMEDIATE; DELETE FROM cares;")
+        .unwrap();
+    let (exit, text) = status_process(&root, true);
+    assert_eq!(exit, EXIT_DONE, "{text}");
+    let v: Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(v["data"]["state"]["records"]["cares"], 1);
+    assert_eq!(v["data"]["senses"]["senses"][0]["paused"], true);
+    assert!(db.with_extension("db-wal").metadata().unwrap().len() > 0);
+    assert_eq!(v["data"]["daemon_running"], false);
+    assert!(!root.join("state/daemon.starting").exists());
+    drop(store);
+    writer
+        .execute_batch("ROLLBACK; PRAGMA journal_mode=DELETE; PRAGMA user_version=6;")
+        .unwrap();
+    let before = std::fs::read(&db).unwrap();
+    let (exit, text) = status_process(&root, true);
+    assert_eq!(exit, EXIT_REFUSED, "{text}");
+    assert!(
+        text.contains("schema") && text.contains("migrate-arc"),
+        "{text}"
+    );
+    assert_eq!(std::fs::read(&db).unwrap(), before);
+    assert!(!db.with_extension("db-wal").exists());
+    writer.execute_batch("PRAGMA user_version=999;").unwrap();
+    let (exit, text) = status_process(&root, false);
+    assert_eq!(exit, EXIT_REFUSED, "{text}");
+    assert!(
+        text.contains("newer") && !text.contains("migrate-arc"),
+        "{text}"
+    );
+    drop(writer);
+    std::fs::write(&db, b"not a database").unwrap();
+    let (exit, text) = status_process(&root, true);
+    assert_eq!(exit, EXIT_REFUSED, "{text}");
+    assert!(
+        text.contains("not a database") && !text.contains("migrate-arc"),
+        "{text}"
+    );
+}
+
+#[test]
+fn status_counts_jobs_on_v7_without_adding_a_machine_column() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = bundle(dir.path(), "synthetic");
+    drop(ouro_arc::ArcStore::open_bundle(&root).unwrap());
+    let db = ouro_arc::bundle_db_path(&root);
+    let old = rusqlite::Connection::open(&db).unwrap();
+    old.execute_batch(
+        "PRAGMA journal_mode=DELETE;
+         ALTER TABLE jobs DROP COLUMN machine_id;
+         INSERT INTO jobs(job_id,pid,start_time_ns,command,sandbox_profile,status,log_path,generation)
+         VALUES('example',1,1,'work','example','running','log',1);",
+    ).unwrap();
+    let before = std::fs::read(&db).unwrap();
+    let (exit, text) = status_process(&root, true);
+    assert_eq!(exit, EXIT_DONE, "{text}");
+    let v: Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(v["data"]["running_jobs"], 1);
+    assert_eq!(std::fs::read(&db).unwrap(), before);
+}
+
+#[test]
+fn status_of_live_daemon_does_not_wait_for_another_writer() {
+    use ouro_daemon::heart::copies::{Copies, Here, Place};
+    use ouro_daemon::{ControlConfig, ControlServer, Daemon, SyntheticModel};
+    use std::sync::Arc;
+    let dir = tempfile::tempdir().unwrap();
+    let root = bundle(dir.path(), "synthetic");
+    let daemon = Arc::new(Daemon::open(&root).unwrap().with_machine("synthetic"));
+    let store = daemon.arc_store().unwrap();
+    // Exercise the synced bundle's waiting_for_home reads without starting sync or calling git.
+    daemon.set_copies(Arc::new(Copies::new(
+        Place {
+            bundle: root.clone(),
+            remote: "unused".into(),
+            machine: "synthetic".into(),
+            name: "synthetic".into(),
+            host: String::new(),
+            vault: None,
+        },
+        store.clone(),
+        daemon.clock(),
+        Box::new(Here::default),
+        daemon.telemetry_sink(),
+    )));
+    let _server = ControlServer::start(
+        Arc::clone(&daemon),
+        Arc::new(SyntheticModel),
+        None,
+        ControlConfig::default(),
+    )
+    .unwrap();
+    store.set_flag("paused", true, 1).unwrap();
+    store.put_record("cares", "first", &json!({})).unwrap();
+    let writer = rusqlite::Connection::open(ouro_arc::bundle_db_path(&root)).unwrap();
+    writer
+        .execute_batch("BEGIN IMMEDIATE; DELETE FROM cares;")
+        .unwrap();
+    let (exit, text) = status_process(&root, true);
+    assert_eq!(exit, EXIT_DONE, "{text}");
+    let v: Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(v["data"]["daemon_running"], true);
+    assert_eq!(v["data"]["waiting_for_home"], json!([]));
+    assert_eq!(v["data"]["paused"], true);
+    assert_eq!(v["data"]["state"]["records"]["cares"], 1);
+}
+
 #[test]
 fn doctor_exits_with_findings_when_the_bundle_has_a_blocking_problem() {
     let dir = tempfile::tempdir().unwrap();

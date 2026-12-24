@@ -110,6 +110,60 @@ pub fn read_descriptor(bundle_root: &Path) -> Option<DaemonDescriptor> {
     serde_json::from_str(&text).ok()
 }
 
+/// The foreground process holds this from preparation until the control API accepts requests.
+/// A lock alone could belong to another program. Its owner's identity lives beside it because
+/// Windows doesn't allow a second process to read an exclusively locked file.
+pub struct Startup {
+    _lock: std::fs::File,
+    owner: PathBuf,
+}
+
+impl Startup {
+    const LOCK: &str = "state/daemon.starting";
+    const OWNER: &str = "state/daemon.starting.owner";
+
+    pub fn begin(root: &Path) -> std::io::Result<Self> {
+        let state = root.join("state");
+        std::fs::create_dir_all(&state)?;
+        let lock = std::fs::File::options()
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(root.join(Self::LOCK))?;
+        lock.try_lock()?;
+        let pid = std::process::id();
+        let info = ouro_sandbox::inspect_process(pid)
+            .ok_or_else(|| std::io::Error::other("cannot identify the starting process"))?;
+        let owner = root.join(Self::OWNER);
+        let mut stamp = tempfile::NamedTempFile::new_in(state)?;
+        serde_json::to_writer(&mut stamp, &(pid, info.start_token))?;
+        stamp.persist(&owner)?;
+        Ok(Self { _lock: lock, owner })
+    }
+
+    pub fn in_progress(root: &Path) -> bool {
+        let Ok(bytes) = std::fs::read(root.join(Self::OWNER)) else {
+            return false;
+        };
+        let Ok((pid, started)) = serde_json::from_slice::<(u32, u64)>(&bytes) else {
+            return false;
+        };
+        ouro_sandbox::inspect_process(pid).is_some_and(|p| !p.zombie && p.start_token == started)
+            && std::fs::File::open(root.join(Self::LOCK)).is_ok_and(|file| {
+                matches!(
+                    file.try_lock_shared(),
+                    Err(std::fs::TryLockError::WouldBlock)
+                )
+            })
+    }
+}
+
+impl Drop for Startup {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.owner);
+    }
+}
+
 /// Removes the descriptor the daemon at `pid` wrote; another daemon's stays, or nothing could
 /// find that daemon any more.
 pub fn remove_descriptor(bundle_root: &Path, pid: u32) {
