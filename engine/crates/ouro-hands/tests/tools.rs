@@ -555,9 +555,10 @@ fn a_long_file_is_written_in_parts_and_a_write_says_what_it_replaced() {
     let dir = tempfile::tempdir().unwrap();
     let fs = FsTools::new(dir.path());
     let write = |input: Value| run(&fs, "write_file", input).content;
+    let append = |input: Value| run(&fs, "append_file", input).content;
     let first = write(json!({"path": "a.md", "content": "1\n"}));
     assert_eq!(first, "wrote 2 bytes to a.md");
-    let next = write(json!({"path": "a.md", "content": "2\n", "append": true}));
+    let next = append(json!({"path": "a.md", "content": "2\n"}));
     assert_eq!(
         next,
         "added 2 bytes on a new line at the end of a.md, after the 2 it had"
@@ -566,7 +567,7 @@ fn a_long_file_is_written_in_parts_and_a_write_says_what_it_replaced() {
     assert_eq!(file(), "1\n2\n");
     write(json!({"path": "b.md", "content": "1"}));
     for next in ["2", "\n3\n"] {
-        write(json!({"path": "b.md", "content": next, "append": true}));
+        append(json!({"path": "b.md", "content": next}));
     }
     let b = std::fs::read_to_string(dir.path().join("b.md")).unwrap();
     assert_eq!(b, "1\n2\n3\n");

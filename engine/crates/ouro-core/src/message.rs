@@ -168,7 +168,7 @@ pub fn cut_off_call(input: &Value) -> Option<String> {
     let got = input.as_str()?;
     let (sent, end) = (got.chars().count(), tail(got));
     Some(format!(
-        "not run: your step reached its output token limit before this call's arguments were complete, so nothing was run or changed. They were cut at {sent} characters, ending `{end}`. Send it again in parts of half that size or less, one part per step: for a long file, write only its start now, then add each next part with write_file and `append` true. Thinking, text and every call in a step share the one limit."
+        "not run: your step reached its output token limit before this call's arguments were complete, so nothing was run or changed. They were cut at {sent} characters, ending `{end}`. Send it again in parts of half that size or less, one part per step: for a long file, write only its start now, then add each next part with append_file. Thinking, text and every call in a step share the one limit."
     ))
 }
 

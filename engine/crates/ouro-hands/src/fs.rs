@@ -565,7 +565,9 @@ impl FsTools {
         Ok(format!("{}\n{footer}", shown.join("\n")))
     }
 
-    fn write_file(&self, a: &Value, trust: Trust) -> Result<String, String> {
+    /// `write_file`, or `append_file` when `append`. They are two tools because a model that had to
+    /// add a flag after a long `content` often left it out, and lost the file.
+    fn write_file(&self, a: &Value, trust: Trust, append: bool) -> Result<String, String> {
         let path = reach(&self.place, str_arg(a, "path")?, trust, Access::Write)?;
         let content = str_arg(a, "content")?;
         if let Some(parent) = path.parent() {
@@ -573,7 +575,7 @@ impl FsTools {
         }
         let had = std::fs::metadata(&path).map_or(0, |m| m.len());
         let (bytes, shown) = (content.len(), rel(&self.root()?, &path));
-        let said = if a.get("append").and_then(Value::as_bool) == Some(true) {
+        let said = if append {
             let mut file = std::fs::OpenOptions::new();
             let file = file.create(true).read(true).append(true).open(&path);
             let mut last = *b"\n";
@@ -596,7 +598,7 @@ impl FsTools {
             match had {
                 0 => format!("wrote {bytes} bytes to {shown}"),
                 had => format!(
-                    "overwritten: the {had} bytes this file had are gone, and it now holds only the {bytes} you just sent. If you meant to add to it, write the lost part again, then send each next part with `append` true. ({shown})"
+                    "overwritten: the {had} bytes this file had are gone, and it now holds only the {bytes} you just sent. If you meant to add to it, write the lost part again, then send each next part with append_file. ({shown})"
                 ),
             }
         };
@@ -727,13 +729,24 @@ impl ToolExecutor for FsTools {
             ),
             ToolDescriptor::new(
                 "write_file",
-                "Create or overwrite a UTF-8 text file, or add to its end with append, creating parent directories. Returns the bytes written and replaced.",
+                "Create or overwrite a UTF-8 text file, creating parent directories. Returns the bytes written and replaced. To add to a file, use append_file.",
                 schema(
                     &["path", "content"],
                     json!({
                         "path": {"type": "string", "description": "Destination file: workspace-relative, `~/...` or absolute. Outside the workspace needs Family trust."},
-                        "content": {"type": "string", "description": "UTF-8 text to write: the whole file, or with append the next part of it, which starts on a new line."},
-                        "append": {"type": "boolean", "description": "Set true to add content to the end of the file, for one too long for a single call (default false: replace the file)."}
+                        "content": {"type": "string", "description": "Complete UTF-8 text to write to the file."}
+                    }),
+                ),
+            )
+            .with_effect(Effect::Write, false),
+            ToolDescriptor::new(
+                "append_file",
+                "Add UTF-8 text to the end of a file, on a new line, creating it if missing. For a file too long for one call: write_file its start, then append_file each next part. Returns the bytes added.",
+                schema(
+                    &["path", "content"],
+                    json!({
+                        "path": {"type": "string", "description": "The file to add to: workspace-relative, `~/...` or absolute. Outside the workspace needs Family trust."},
+                        "content": {"type": "string", "description": "The next part of the file."}
                     }),
                 ),
             )
@@ -785,7 +798,8 @@ impl ToolExecutor for FsTools {
     fn execute(&self, call: &ToolCall, ctx: &ToolContext) -> ToolOutcome {
         let result = match call.name.as_str() {
             "read_file" => self.read_file(&call.input, ctx.trust),
-            "write_file" => self.write_file(&call.input, ctx.trust),
+            "write_file" => self.write_file(&call.input, ctx.trust, false),
+            "append_file" => self.write_file(&call.input, ctx.trust, true),
             "edit_file" => self.edit_file(&call.input, ctx.trust),
             "glob" => self.glob(&call.input),
             "grep" => grep::grep(&self.place, &call.input, ctx.trust),

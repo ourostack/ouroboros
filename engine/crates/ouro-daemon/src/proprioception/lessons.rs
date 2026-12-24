@@ -94,7 +94,7 @@ fn written<'a>(name: &str, input: &'a Value) -> Vec<&'a str> {
         .iter()
         .any(|file| text("path").ends_with(file));
     match name {
-        "write_file" if shelf => lines(text("content")).collect(),
+        "write_file" | "append_file" if shelf => lines(text("content")).collect(),
         "edit_file" if shelf => lines(text("new")).collect(),
         "desk_record_write" => lines(text("text")).filter(|l| corrects(l)).collect(),
         _ => Vec::new(),
