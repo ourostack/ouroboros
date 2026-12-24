@@ -7097,7 +7097,7 @@ async function authOnV2(
   let refused = false
   const watched: OuroCliDeps = { ...deps, setExitCode: (code) => { refused = true; deps.setExitCode?.(code) } }
   const answer = vault === "saved" && provider === "github-copilot"
-    ? await runOnV2(agent, "auth", v2AuthArgs(provider, "vault"), "this machine still has the credential it had before", watched)
+    ? await runOnV2(agent, "auth", v2AuthArgs(provider, "vault"), `the credential is saved in ${agent}'s vault, and this machine still uses the one it had before`, watched)
     : await runOnV2(agent, "auth", v2AuthArgs(provider, "stdin"), vault === "saved" ? "the credential is only in the agent's vault" : "the credential wasn't saved", watched, given)
   if (vault instanceof Error) {
     // ouro-v2 tries the vault itself for Copilot, and says above how that went.
