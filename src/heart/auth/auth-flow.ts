@@ -14,6 +14,7 @@ import { accountKey, discoverAccountPool, serializeAccountPool, type AccountPool
 import {
   providerCredentialItemName,
   refreshProviderCredentialPool,
+  readProviderCredentialRecord,
   splitProviderCredentialFields,
   upsertProviderCredential,
 } from "../provider-credentials"
@@ -151,10 +152,17 @@ export async function storeProviderCredentials(
 ): Promise<{ credentialPath: string }> {
   assertPersistentProviderCredentialsAllowed(agentName)
   const split = splitProviderCredentialFields(provider, credentials as Record<string, unknown>)
+  // An OpenAI API key is what ouro-v2 uses; the ChatGPT sign-in beside it is v1's, and stays.
+  let kept: typeof split.credentials = {}
+  if (provider === "openai-codex" && credentials.apiKey) {
+    const existing = await readProviderCredentialRecord(agentName, provider)
+    if (existing.ok) kept = existing.record.credentials
+    else if (existing.reason !== "missing") throw new Error(existing.error)
+  }
   await upsertProviderCredential({
     agentName,
     provider,
-    credentials: split.credentials,
+    credentials: { ...kept, ...split.credentials },
     config: split.config,
     provenance: { source: "auth-flow" },
     now: deps.now,

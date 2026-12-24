@@ -1559,17 +1559,18 @@ impl CredentialManager {
             return Ok(CredentialSource::Vault);
         }
         self.store(provider, &secret).or_else(|refused| {
-            // A keychain that can't be written costs nothing while lookups go on to the vault, which
-            // they do unless it still holds an older credential.
+            // Lookups go on to the vault when the keychain is known to hold nothing. An older
+            // credential there would win, and one that can't be read now may be readable later.
             let item = Self::item_path(provider);
-            match self.keychain.get(&self.service_name(), &item) {
-                Ok(Some(old)) if !old.trim().is_empty() => Err(refused),
-                _ if matches!(refused, CredentialError::Backend { .. }) => {
-                    self.cache_secret(provider, &secret, None);
-                    Ok(CredentialSource::Vault)
-                }
-                _ => Err(refused),
+            let nothing_older = matches!(
+                self.keychain.get(&self.service_name(), &item),
+                Ok(old) if old.as_deref().is_none_or(|old| old.trim().is_empty())
+            );
+            if nothing_older && matches!(refused, CredentialError::Backend { .. }) {
+                self.cache_secret(provider, &secret, None);
+                return Ok(CredentialSource::Vault);
             }
+            Err(refused)
         })
     }
 

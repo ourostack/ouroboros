@@ -6984,11 +6984,10 @@ function readSecretValueFile(flag: string, filePath: string): string {
 function readApiKeyFile(filePath: string): string { return readSecretValueFile("--api-key-file", filePath) }
 
 /** The key ouro-v2 uses for each provider it doesn't sign in to. */
-const V2_API_KEYS: Partial<Record<AgentProvider, { name: string; field: "apiKey" | "oauthAccessToken" }>> = {
-  anthropic: { name: "Anthropic API key", field: "apiKey" },
-  // The vault's record for this provider has one place for what is sent to OpenAI, whatever kind of key it is.
-  "openai-codex": { name: "OpenAI API key", field: "oauthAccessToken" },
-  minimax: { name: "MiniMax API key", field: "apiKey" },
+const V2_API_KEYS: Partial<Record<AgentProvider, string>> = {
+  anthropic: "Anthropic API key",
+  "openai-codex": "OpenAI API key",
+  minimax: "MiniMax API key",
 }
 
 /** Gets a provider's credential, saves it in the agent's vault and has ouro-v2 keep it on this machine and tell the running agent. */
@@ -7000,20 +6999,20 @@ async function authOnV2(
   if (baseUrl) {
     throw Object.assign(new Error(`--base-url works only for agents on v1. ${agent} runs on ouro-v2, which talks to Anthropic itself. Nothing was changed. Without it, run: ouro auth --agent ${shellArg(agent)} --provider ${provider} --api-key-file ${shellArg(apiKeyFile!)}`), { code: "v1-only-flag" })
   }
-  const key = V2_API_KEYS[provider]
+  const keyName = V2_API_KEYS[provider]
   let credentials: HatchCredentialsInput
   let given: string
-  if (key) {
+  if (keyName) {
     const fromFile = `ouro auth --agent ${shellArg(agent)} --provider ${provider} --api-key-file <path, or /dev/stdin>`
     if (!apiKeyFile && (!deps.promptSecret || !canAskPerson(deps))) {
-      throw needsTerminal(`${agent} runs on ouro-v2, which uses your ${key.name}, and there is no terminal to type it in unseen. Put it in a file or pipe it in, and run: ${fromFile}`)
+      throw needsTerminal(`${agent} runs on ouro-v2, which uses your ${keyName}, and there is no terminal to type it in unseen. Put it in a file or pipe it in, and run: ${fromFile}`)
     }
-    given = apiKeyFile ? readApiKeyFile(apiKeyFile) : (await deps.promptSecret!(`${key.name}: `)).trim()
+    given = apiKeyFile ? readApiKeyFile(apiKeyFile) : (await deps.promptSecret!(`${keyName}: `)).trim()
     if (!given) throw new Error("No key was typed, so nothing was changed.")
     if (provider === "anthropic" && given.startsWith("sk-ant-oat")) {
       throw Object.assign(new Error(`That is a Claude sign-in token, which works only for agents on v1. ${agent} runs on ouro-v2, which uses an API key from console.anthropic.com. Nothing was changed. With the key, run: ${fromFile}`), { code: "usage" })
     }
-    credentials = { [key.field]: given }
+    credentials = { apiKey: given }
   } else {
     /* v8 ignore next -- production default: tests stand in for the sign-in @preserve */
     const signIn = deps.collectAuthCredentials ?? (async (input) => (await import("../auth/auth-flow")).collectRuntimeAuthCredentials(input, {}))
@@ -7042,7 +7041,8 @@ async function authOnV2(
       await (deps.storeAuthCredentials ?? (await import("../auth/auth-flow")).storeProviderCredentials)(agent, provider, credentials)
       vault = "saved"
     } catch (error) {
-      vault = error as Error
+      // Saved, though this process couldn't read it back, is still saved.
+      vault = (error as { stored?: boolean }).stored ? "saved" : error as Error
     }
   }
   // Copilot's is the only one ouro-v2 reads from the vault itself. Read from there, its record isn't written a second time.
@@ -7050,7 +7050,7 @@ async function authOnV2(
     ? await runOnV2(agent, "auth", v2AuthArgs(provider, "vault"), "this machine still has the credential it had before", deps)
     : await runOnV2(agent, "auth", v2AuthArgs(provider, "stdin"), vault === "saved" ? "the credential is only in the agent's vault" : "the credential wasn't saved", deps, given)
   if (vault instanceof Error) {
-    deps.writeStdout(`${agent}'s vault didn't get this credential: ${vault.message}\nOnce the vault opens (ouro vault unlock --agent ${shellArg(agent)}), run this again to save one.`)
+    deps.writeStdout(`ouro couldn't save this credential in ${agent}'s vault: ${vault.message}\nOnce the vault opens (ouro vault unlock --agent ${shellArg(agent)}), run this again to save it there.`)
   }
   return answer
 }

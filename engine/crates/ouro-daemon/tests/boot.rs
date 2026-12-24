@@ -157,22 +157,23 @@ fn the_vaults_copy_is_used_where_the_keychain_cannot_be_written() {
                 ))
             }))
     };
-    for no_copy in [Ok(None), Err("no keychain here")] {
-        assert!(matches!(
-            manager(no_copy).store_from_provider_vault("github-copilot"),
-            Ok(CredentialSource::Vault)
-        ));
-        // The daemon, a process of its own, finds the same one.
-        let found = manager(no_copy).resolve("github-copilot", &CredentialLookup::default());
-        assert!(found.unwrap().secret.contains("gho_synthetic_vault"));
-    }
-    // One it still holds would win over the vault, so this must not answer that the new one is used.
+    assert!(matches!(
+        manager(Ok(None)).store_from_provider_vault("github-copilot"),
+        Ok(CredentialSource::Vault)
+    ));
+    // The daemon, a process of its own, finds the same one.
+    let found = manager(Ok(None)).resolve("github-copilot", &CredentialLookup::default());
+    assert!(found.unwrap().secret.contains("gho_synthetic_vault"));
+    // An older one would win over the vault, now or once a locked keychain opens, so this must not
+    // answer that the new one is used.
     #[cfg(not(windows))]
-    assert!(
-        manager(Ok(Some("gho_synthetic_old")))
-            .store_from_provider_vault("github-copilot")
-            .is_err()
-    );
+    for older in [Ok(Some("gho_synthetic_old")), Err("the keychain is locked")] {
+        assert!(
+            manager(older)
+                .store_from_provider_vault("github-copilot")
+                .is_err()
+        );
+    }
 }
 
 /// A keychain whose credential is replaced, and the daemon told, while its first read is running.
