@@ -770,9 +770,31 @@ fn obligations_show_gives_one_promise_whole() {
     let old = call(&["obligations", "--show", "1764-old", "--bundle", b]);
     assert_eq!(
         old.stdout,
-        "[inner-obligation:1764-old status=returned]:\n  Promise: Compare two roasters\n  To: Jordan\n  Made: 2026-01-01T00:00:00Z\n  In conversation: chat-9, on teams\n  Answer goes to: direct originator\n  Delivered: 2026-01-01T00:01:00Z\n  Evidence: message 7\n"
+        "[inner-obligation:1764-old status=returned]:\n  Promise: Compare two roasters\n  To: Jordan\n  Made: 2026-01-01T00:00:00Z\n  In conversation: chat-9, on teams\n  Answer goes to: direct originator\n  Return recorded: 2026-01-01T00:01:00Z\n  Evidence: message 7\n"
     );
     assert_eq!(show("1764-old").1["data"]["open"], false);
+    put(
+        "obligations/inner",
+        json!({
+            "id": "1765-later",
+            "origin": {"friendId": "jordan", "channel": "teams", "key": "chat-9"},
+            "delegatedContent": format!("{}:{GITHUB_TOKEN}", "a".repeat(70)),
+            "status": "deferred",
+            "createdAt": 1_767_225_600_000_u64,
+            "returnedAt": 1_767_225_660_000_u64,
+            "returnTarget": "deferred",
+        }),
+    );
+    let later = call(&["obligations", "--show", "1765-later", "--bundle", b]);
+    assert!(
+        later
+            .stdout
+            .contains("Answer goes to: no one yet: v1 put off returning it\n"),
+        "{later:?}"
+    );
+    // The name is cut inside the token, which `call` checks is not in the reply.
+    let (_, v) = show("1765-later");
+    assert_eq!(v["target"]["name"], format!("{}:…", "a".repeat(70)));
 
     // One that isn't there names the closest, and another kind of record is not a promise.
     let (out, v) = show("obl-cofee");
@@ -783,7 +805,7 @@ fn obligations_show_gives_one_promise_whole() {
     assert!(fix.contains("--show obl-coffee --bundle "), "{fix}");
     let (_, v) = show("nothing-like-it");
     let valid = v["error"]["valid"].as_array().unwrap();
-    assert_eq!(valid.len(), 6, "{valid:?}");
+    assert_eq!(valid.len(), 7, "{valid:?}");
     let (_, v) = show("[episode:ep-coffee 2026-12-01]");
     let problem = v["error"]["problem"].as_str().unwrap();
     assert!(problem.contains("record, not a promise"), "{problem}");

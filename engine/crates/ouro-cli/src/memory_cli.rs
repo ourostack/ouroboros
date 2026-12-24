@@ -522,14 +522,18 @@ fn promise_lines(shown: &Value) -> Vec<String> {
     );
     say(
         "Answer goes to",
-        text(&record["returnTarget"]).map(|target| target.replace('-', " ")),
+        text(&record["returnTarget"]).map(|target| match target.as_str() {
+            "deferred" => "no one yet: v1 put off returning it".into(),
+            _ => target.replace('-', " "),
+        }),
     );
     say("Next", text(&record["nextAction"]));
     say(
         "Latest note",
         text(&record["latestNote"]).or_else(|| text(&record["note"])),
     );
-    say("Delivered", when(&record["returnedAt"]));
+    // v1 stamped this when it queued the answer, so it doesn't prove anyone got it.
+    say("Return recorded", when(&record["returnedAt"]));
     say("Evidence", text(&record["returnEvidenceRef"]));
     say(
         "Closed",
@@ -587,7 +591,8 @@ fn show_promise(p: &Parsed, daemon: &Daemon, requested: &str) -> ExecResult {
         .collect::<Result<Vec<_>, _>>()
         .map(|lanes| lanes.into_iter().flatten().map(|r| r.id).collect());
     let shown = match memory_tools(daemon, store).promise(&id) {
-        Ok(shown) => shown,
+        // Before anything is clipped: a secret cut short no longer looks like one.
+        Ok(shown) => shown.map(|shown| redactor.redact_value(&shown)),
         Err(problem) => {
             return finish(store_failure("obligations", problem, daemon), "", &redactor);
         }
