@@ -14,7 +14,8 @@
 use crate::ax::{AxRef, OutcomeBuilder, Postcondition, TOOL_NAME, error_line, next_step};
 use crate::memory_cli::shell_word;
 use crate::{
-    ExecResult, Parsed, Usage, absolute, arg, failure, flag, live_client_for, resolve_bundle_dir,
+    ControlClient, ExecResult, Parsed, Reached, Usage, absolute, arg, failure, flag,
+    resolve_bundle_dir,
 };
 use ouro_arc::{
     ArcError, ArcStore, BACKUPS_DIR, BackupReceipt, DEFAULT_BACKUP_KEEP, DEFAULT_QUERY_MAX_BYTES,
@@ -94,6 +95,8 @@ impl Receipt {
 enum Via<'a> {
     Daemon(&'a str),
     Here,
+    /// Here, because the daemon runs and didn't answer.
+    Silent,
 }
 
 /// `ouro-v2 backup [--out <path>] [--keep <N>]`.
@@ -135,7 +138,13 @@ pub(crate) fn backup(p: &Parsed, daemon: &Daemon, agent: &str) -> Result<ExecRes
         });
     }
 
-    if let Some((descriptor, client)) = live_client_for(root) {
+    let reached = Reached::look(root, ControlClient::DEFAULT_READ_TIMEOUT);
+    let here = if matches!(reached, Reached::Silent(..)) {
+        Via::Silent
+    } else {
+        Via::Here
+    };
+    if let Reached::Live(descriptor, client) = reached {
         let made = client.backup(keep).and_then(|reply| {
             serde_json::from_value::<Receipt>(reply)
                 .map_err(|e| format!("its reply is not a backup receipt ({e})"))
@@ -169,7 +178,7 @@ pub(crate) fn backup(p: &Parsed, daemon: &Daemon, agent: &str) -> Result<ExecRes
             .map_err(|e| backup_failure(&e, &folder))
     });
     Ok(match made {
-        Ok(online) => backed_up(root, agent, Receipt::kept(online), &Via::Here),
+        Ok(online) => backed_up(root, agent, Receipt::kept(online), &here),
         Err(failed) => reply(*failed, String::new()),
     })
 }
@@ -222,6 +231,10 @@ fn backed_up(root: &Path, agent: &str, receipt: Receipt, via: &Via) -> ExecResul
             "no daemon was running, so this process {copied}, keeping the newest {}",
             keeping(keep)
         ),
+        (Via::Silent, keep) => format!(
+            "the daemon was running but didn't answer, so this process {copied}, keeping the newest {}",
+            keeping(keep.unwrap_or(DEFAULT_BACKUP_KEEP))
+        ),
         (Via::Here, None) => {
             format!("this process {copied} at the path --out names; no backup was removed")
         }
@@ -238,7 +251,7 @@ fn backed_up(root: &Path, agent: &str, receipt: Receipt, via: &Via) -> ExecResul
         "pruned": receipt.pruned.iter().map(|p| p.display().to_string()).collect::<Vec<_>>(),
         "via": match via {
             Via::Daemon(_) => "daemon",
-            Via::Here => "local",
+            Via::Here | Via::Silent => "local",
         },
     });
     if !receipt.prune_errors.is_empty() {

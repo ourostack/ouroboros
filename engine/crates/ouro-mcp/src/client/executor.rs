@@ -147,7 +147,7 @@ impl ToolExecutor for McpToolExecutor {
             Ok(result) => ToolOutcome {
                 content: result.text(),
                 is_error: result.is_error,
-                media: Vec::new(),
+                media: result.images(),
             },
             Err(e) => ToolOutcome::error(format!("MCP call failed: {e}")),
         }

@@ -116,6 +116,11 @@ pub trait SenseHandler: Send + Sync + 'static {
 
     fn cancel_action(&self, _request_id: &str) {}
 
+    /// [`HealthReport::cannot`], asked at each heartbeat.
+    fn cannot(&self) -> Vec<String> {
+        Vec::new()
+    }
+
     /// A live round trip to the plugin's service that messages no person (`doctor --probe`),
     /// answering in plain words what it proved. Senses without one keep this default.
     fn probe(&self) -> Result<String, RpcError> {
@@ -604,6 +609,7 @@ fn heartbeat_loop(shared: &Shared, conn: &Conn, stop: &(Mutex<bool>, Condvar), i
             (conn.closer)();
             return;
         }
+        let cannot = shared.handler.cannot();
         let report = {
             let st = lock(&shared.state);
             HealthReport {
@@ -611,6 +617,7 @@ fn heartbeat_loop(shared: &Shared, conn: &Conn, stop: &(Mutex<bool>, Condvar), i
                 detail: st.detail.clone(),
                 inflight: st.inflight,
                 counters: lock(&shared.counters).clone(),
+                cannot,
                 commit: ouro_core::build::commit().into(),
             }
         };

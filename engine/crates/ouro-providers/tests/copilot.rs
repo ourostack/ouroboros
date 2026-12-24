@@ -357,7 +357,7 @@ fn vision_header_only_with_media_and_supported_model() {
     let before = t.request_count();
     assert!(matches!(
         fail(&p, &media("grok-code-fast-1")),
-        ModelError::Invalid(_)
+        ModelError::InvalidRequest(_)
     ));
     assert_eq!(t.request_count(), before);
 
@@ -1030,7 +1030,7 @@ fn tool_result_media_sets_vision_header_and_routes_across_all_three_families() {
     let before = t.request_count();
     let err = fail(&p, &make_req("grok-code-fast-1"));
     assert!(
-        matches!(err, ModelError::Invalid(ref m) if m.contains("does not support image input"))
+        matches!(err, ModelError::InvalidRequest(ref m) if m.contains("does not support image input"))
     );
     assert_eq!(t.request_count(), before);
 }

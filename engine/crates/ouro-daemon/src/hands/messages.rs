@@ -15,7 +15,7 @@ use crate::heart::copies::For;
 use crate::heart::launchd::{Runner, Service};
 use crate::installation::NO_KVM;
 #[cfg(unix)]
-use crate::installation::give_full_disk_access;
+use crate::installation::give_access;
 use crate::local_time::ago;
 use ouro_arc::parse_iso8601_utc_ms;
 use ouro_core::{CancelToken, Clock, Effect, ToolCall, ToolContext, ToolDescriptor};
@@ -97,7 +97,7 @@ fn ask(home: &Path, kvm: Kvm, method: &str, params: Value) -> Result<Value, Stri
         return Err(format!(
             "`imsg` can't open this Mac's Messages ({}). If Messages is set up here, macOS hasn't {ACCESS} yet. {} Then `read_chat` works, and updates keep it.",
             text(&answer["error"]["data"], "detail").unwrap_or("it gave no reason"),
-            give_full_disk_access(&change, kvm().as_deref()),
+            give_access("Full Disk Access", &change, kvm().as_deref()),
         ));
     }
     match answer["error"].is_null() {

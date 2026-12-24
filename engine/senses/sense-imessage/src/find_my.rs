@@ -71,6 +71,20 @@ pub fn locate(
     Err(format!("Find My app: {app}; BlueBubbles: {bridge}"))
 }
 
+/// Whether macOS lets this program read Find My, or what gives it that.
+pub fn allowed() -> Result<(), String> {
+    #[cfg(target_os = "macos")]
+    if !macos_accessibility_client::accessibility::application_is_trusted() {
+        return Err(
+            "macOS doesn't let `sense-imessage` read Find My. Add it for Find My, Always, in \
+             System Settings > Privacy & Security > System & App Protection Override \
+             (Accessibility before macOS 27)"
+                .into(),
+        );
+    }
+    Ok(())
+}
+
 /// This Mac's Find My app, or why it can't be read.
 pub fn this_macs() -> Result<Box<dyn App>, String> {
     #[cfg(target_os = "macos")]

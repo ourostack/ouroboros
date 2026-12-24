@@ -867,6 +867,7 @@ pub fn senses_snapshot(daemon: &Daemon, host: Option<&Host>) -> Value {
                 "status": h.status,
                 "detail": h.detail,
                 "commit": h.commit,
+                "cannot": h.cannot,
             })
         });
         let status = if let Some(h) = &health_report {

@@ -316,6 +316,9 @@ pub struct HealthReport {
     pub inflight: u32,
     #[serde(default)]
     pub counters: std::collections::BTreeMap<String, u64>,
+    /// The actions it offers that macOS withholds from it now.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub cannot: Vec<String>,
     /// The git commit the sense binary was built from; empty from a sense built before this.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub commit: String,

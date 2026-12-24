@@ -3,7 +3,14 @@
 
 use crate::doctor_report::Line;
 use ouro_core::tools::{Tools, Waiting};
+use ouro_daemon::ActionName;
+use ouro_daemon::hands::messages;
+use ouro_daemon::heart::copies::For;
+use ouro_daemon::installation::give_access;
+use ouro_daemon::senses::peers::this_kvm;
 use ouro_daemon::{Daemon, sense_bridge::voice_note_transcriber};
+use serde_json::{Value, json};
+use std::path::Path;
 
 pub(crate) struct Missing {
     name: &'static str,
@@ -61,6 +68,150 @@ pub(crate) fn missing(daemon: &Daemon) -> Vec<Missing> {
     found
 }
 
+/// A tool that needs something only one of the agent's Macs may have.
+pub(crate) struct OneMac {
+    pub line: Line,
+    /// Whether it is known not to work, from here or through another of the agent's machines.
+    lacking: bool,
+}
+
+/// `copies` is what the report says of the agent's machines.
+pub(crate) fn one_mac(
+    daemon: &Daemon,
+    status: Option<&Value>,
+    copies: &Value,
+    probe: bool,
+) -> Vec<OneMac> {
+    let senses = &daemon.bundle().agent.senses;
+    let texts = senses.get("imessage").is_some_and(|s| s.enabled);
+    let people = texts.then(|| whereabouts(status, copies)).flatten();
+    let chats = crate::user_home_dir().and_then(|home| read_chat(&home, copies, probe, texts));
+    people.into_iter().chain(chats).collect()
+}
+
+fn works(tool: For, says: impl Into<String>) -> OneMac {
+    let line = Line::green(tool.tool(), says);
+    OneMac {
+        line,
+        lacking: false,
+    }
+}
+
+fn unknown(tool: For, says: &str) -> OneMac {
+    let mut found = works(tool, says);
+    found.line.unread = true;
+    found
+}
+
+fn broken(tool: For, says: &str, fix: String, person: bool) -> OneMac {
+    let mut found = works(tool, says);
+    found.line.ok = false;
+    found.line.fix = Some(fix);
+    let actor = if person {
+        "human-required"
+    } else {
+        "agent-runnable"
+    };
+    found.line.actor = Some(actor.into());
+    found.lacking = true;
+    found
+}
+
+/// `whereabouts`, for an agent people text. `None` when its sense isn't here and no other machine
+/// says it can: the sense's own line covers that.
+fn whereabouts(status: Option<&Value>, copies: &Value) -> Option<OneMac> {
+    let tool = For::Whereabouts;
+    let Some(status) = status else {
+        return Some(unknown(tool, "not known while the daemon doesn't answer"));
+    };
+    let mut senses = status["senses"]["senses"].as_array()?.iter();
+    let sense = senses.find(|s| s["id"] == "imessage")?;
+    let elsewhere = elsewhere(copies, tool);
+    if sense["connected"] != true {
+        return elsewhere;
+    }
+    let Some(cannot) = sense["health"]["cannot"].as_array() else {
+        return Some(unknown(
+            tool,
+            "the iMessage sense hasn't said yet whether it can look in Find My",
+        ));
+    };
+    if !cannot
+        .iter()
+        .any(|a| a == ActionName::PersonLocate.as_str())
+    {
+        return Some(works(tool, "this Mac can look in Find My"));
+    }
+    let up = elsewhere.filter(|there| there.line.ok && !there.line.unread);
+    Some(up.unwrap_or_else(|| {
+        let kvm = this_kvm();
+        let fix = give_access(
+            "System & App Protection Override (Accessibility before macOS 27)",
+            "add ~/.local/bin/sense-imessage (Cmd-Shift-G takes a path) for the Find My app only, Always",
+            kvm.as_deref(),
+        );
+        broken(tool, "macOS doesn't permit the iMessage sense to look in Find My", fix, kvm.is_none())
+    }))
+}
+
+/// `read_chat`. A Mac set up for it that fails is red whatever the others say, since what they say
+/// is only that they are set up. `None` when no machine is and nobody texts the agent.
+fn read_chat(home: &Path, copies: &Value, probe: bool, texts: bool) -> Option<OneMac> {
+    let tool = For::ReadChat;
+    if !messages::is_set_up(home) {
+        return elsewhere(copies, tool).or_else(|| {
+            let how = "no machine says it can read your person's own chats; `ouro-v2 connect-messages` does that on the Mac where they, not you, are signed in to Messages";
+            let mut found = works(tool, how);
+            found.lacking = true;
+            texts.then_some(found)
+        });
+    }
+    if !probe {
+        return Some(unknown(
+            tool,
+            "set up here; `ouro-v2 doctor --probe` tries it",
+        ));
+    }
+    Some(match messages::blocked(home, this_kvm) {
+        None => works(tool, "this Mac reads your person's own chats"),
+        Some(why) => {
+            let says = if messages::needs_access(&why) {
+                "set up here, but macOS doesn't permit it to read Messages"
+            } else {
+                "set up here, but not answering"
+            };
+            let person = messages::needs_person(&why);
+            broken(tool, says, why, person)
+        }
+    })
+}
+
+/// What the agent's other machines say of `tool`: one does it, one that did has gone quiet, or one
+/// is too old to say. `None` when none of them has it.
+fn elsewhere(copies: &Value, tool: For) -> Option<OneMac> {
+    let others = || {
+        let all = copies.as_array().into_iter().flatten();
+        all.filter(|c| c["here"] != true && c["unreadable"] != true)
+    };
+    let does = |c: &&Value| {
+        let answers = c["answers"].as_array();
+        answers.is_some_and(|all| all.iter().any(|t| t == tool.tool()))
+    };
+    let name = |c: &Value| c["name"].as_str().unwrap_or("another machine").to_string();
+    if let Some(up) = others().find(|c| c["alive"] == true && does(c)) {
+        return Some(works(tool, format!("{} does it", name(up))));
+    }
+    if let Some(quiet) = others().find(does) {
+        let name = name(quiet);
+        let says = format!("only {name} can do it, and it isn't answering");
+        let fix = format!("bring {name} back: it has to be on, online and running `ouro-v2`");
+        return Some(broken(tool, &says, fix, false));
+    }
+    let old = others().find(|c| c["alive"] == true && c["answers"].is_null())?;
+    let says = format!("{}'s Ouro is too old to say whether it can", name(old));
+    Some(unknown(tool, &says))
+}
+
 /// Every Mac has a `/usr/bin/git`, which only offers to install the real one until
 /// `xcode-select` has a folder for it.
 fn has_git(tools: &Tools) -> bool {
@@ -72,17 +223,10 @@ fn has_git(tools: &Tools) -> bool {
             .is_ok_and(|out| out.status.success())
 }
 
-/// Red when something `ouro-v2` can't do its work without is missing and isn't on its way.
-pub(crate) fn line(missing: &[Missing]) -> Line {
-    if missing.is_empty() {
-        return Line::green("tools", "this Mac has every program the agent needs");
-    }
-    // One thing is downloaded after another, so an earlier failure waits for its turn.
-    let coming = (missing.iter()).any(|m| matches!(m.state, State::Downloads(Waiting::Coming(_))));
-    let mut says = Vec::new();
-    let mut fixes = Vec::new();
-    for m in missing {
-        let (state, fix) = match &m.state {
+impl Missing {
+    /// How it stands, and what fixes that. `coming` is whether a download is under way.
+    fn reads(&self, coming: bool) -> (String, Option<&'static str>) {
+        match &self.state {
             State::Downloads(Waiting::Coming(bytes)) => {
                 let so_far = format!("downloading, {} MB so far", bytes / 1_000_000);
                 (so_far, None)
@@ -98,7 +242,32 @@ pub(crate) fn line(missing: &[Missing]) -> Line {
             ),
             State::Install(how) => ("not installed".into(), Some(*how)),
             State::Optional(how) => (format!("not installed; {how}"), None),
-        };
+        }
+    }
+}
+
+/// Every tool that doesn't work here or through another machine, for a move to compare two Macs by.
+pub(crate) fn to_json(missing: &[Missing], one_mac: &[OneMac]) -> Value {
+    let programs = missing.iter().map(|m| {
+        let (problem, fix) = m.reads(false);
+        json!({"name": m.name, "problem": format!("{} for {}", problem, m.without), "fix": fix})
+    });
+    let lacking = one_mac.iter().filter(|t| t.lacking).map(|t| &t.line);
+    let tools = lacking.map(|l| json!({"name": l.area, "problem": l.says, "fix": l.fix}));
+    programs.chain(tools).collect()
+}
+
+/// Red when something `ouro-v2` can't do its work without is missing and isn't on its way.
+pub(crate) fn line(missing: &[Missing]) -> Line {
+    if missing.is_empty() {
+        return Line::green("tools", "this Mac has every program the agent needs");
+    }
+    // One thing is downloaded after another, so an earlier failure waits for its turn.
+    let coming = (missing.iter()).any(|m| matches!(m.state, State::Downloads(Waiting::Coming(_))));
+    let mut says = Vec::new();
+    let mut fixes = Vec::new();
+    for m in missing {
+        let (state, fix) = m.reads(coming);
         says.push(format!("{} for {} ({state})", m.name, m.without));
         fixes.extend(fix.filter(|fix| !fixes.contains(fix)));
     }
@@ -157,6 +326,59 @@ mod tests {
         }
         assert!(!fix.contains("get gh"), "{fix}");
         assert!(lacking(vec![("gh", State::Optional("get gh"))]).ok);
+    }
+
+    #[test]
+    fn finding_people_is_red_only_when_no_machine_can() {
+        let sense = |connected: bool, health: Value| json!({"senses": {"senses": [{"id": "imessage", "connected": connected, "health": health}]}});
+        let copies = |alive: bool| {
+            json!([
+                {"name": "here", "here": true, "alive": true, "answers": ["whereabouts"]},
+                {"name": "old", "here": false, "alive": true, "answers": null},
+                {"name": "studio", "here": false, "alive": alive, "answers": ["whereabouts"]},
+            ])
+        };
+        let look = |status: &Value, alive| whereabouts(Some(status), &copies(alive));
+        let can = look(&sense(true, json!({"cannot": []})), false).unwrap();
+        assert!(can.line.ok && !can.line.unread && !can.lacking);
+
+        // Its own line covers a sense that is down, or runs on another machine.
+        let away = sense(false, json!(null));
+        assert!(whereabouts(Some(&away), &json!([])).is_none());
+        assert_eq!(look(&away, true).unwrap().line.says, "studio does it");
+
+        // Not known proves nothing, so it clears nothing.
+        let fresh = look(&sense(true, json!(null)), false).unwrap();
+        assert!(fresh.line.ok && fresh.line.unread);
+        assert!(whereabouts(None, &copies(true)).unwrap().line.unread);
+
+        let withheld = sense(true, json!({"cannot": ["person.locate"]}));
+        assert!(look(&withheld, true).unwrap().line.ok);
+        let red = look(&withheld, false).unwrap();
+        assert!(!red.line.ok && red.line.says.contains("permit"));
+        assert!(red.line.fix.as_ref().unwrap().contains("sense-imessage"));
+        let listed = to_json(&[], &[red, can]);
+        assert_eq!(listed.as_array().unwrap().len(), 1, "{listed}");
+        assert_eq!(listed[0]["name"], "whereabouts");
+    }
+
+    #[test]
+    fn a_mac_that_never_read_chats_is_not_red_and_names_the_one_that_does() {
+        let home = tempfile::tempdir().unwrap();
+        let read = |copies: Value, texts| read_chat(home.path(), &copies, true, texts);
+        let none = read(json!([]), true).unwrap();
+        assert!(none.line.ok && none.lacking);
+        assert!(read(json!([]), false).is_none(), "nobody texts this agent");
+        let studio = json!([{"name": "studio", "alive": true, "answers": ["read_chat"]}]);
+        let there = read(studio, true).unwrap();
+        assert!(there.line.says == "studio does it" && !there.lacking);
+
+        // The one that has them went quiet, or can't say yet.
+        let quiet = json!([{"name": "studio", "alive": false, "answers": ["read_chat"]}]);
+        let gone = read(quiet, true).unwrap();
+        assert!(!gone.line.ok && gone.lacking && gone.line.says.contains("only studio"));
+        let old = json!([{"name": "studio", "alive": true, "answers": null}]);
+        assert!(read(old, true).unwrap().line.unread);
     }
 
     #[test]

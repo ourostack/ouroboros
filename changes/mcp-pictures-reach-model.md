@@ -1,0 +1,2 @@
+- An Ouro v2 agent now sees the pictures its MCP tools return, such as a browser's or Housesitter's screenshot. Before, it got only the words `[image: image/png]`.
+- When a model can't take a picture, the agent gets a note in its place that says so. Before, a picture from a tool disappeared without one, and on GitHub Copilot the turn failed.

@@ -1835,13 +1835,60 @@ fn model_for(
     }
 }
 
-pub(crate) fn live_client_for(
-    bundle_root: &Path,
-) -> Option<(ouro_daemon::DaemonDescriptor, ControlClient)> {
-    let desc = read_descriptor(bundle_root)?;
-    let client = ControlClient::from_descriptor(&desc);
-    client.health().ok().map(|_| (desc, client))
+type Reach = (ouro_daemon::DaemonDescriptor, ControlClient);
+
+/// The daemon a bundle's `state/daemon.json` names.
+pub(crate) enum Reached {
+    Live(ouro_daemon::DaemonDescriptor, ControlClient),
+    /// It runs and didn't answer in time, and why.
+    Silent(ouro_daemon::DaemonDescriptor, String),
+    /// None runs.
+    Gone,
 }
+
+impl Reached {
+    /// The daemon of the bundle at `root`, given `wait` to answer.
+    pub(crate) fn look(root: &Path, wait: Duration) -> Self {
+        let Some(desc) = read_descriptor(root) else {
+            return Self::Gone;
+        };
+        let client = ControlClient::from_descriptor(&desc);
+        match client.clone().with_read_timeout(wait).health() {
+            Ok(_) => Self::Live(desc, client),
+            Err(_) if !still_runs(&desc) => Self::Gone,
+            Err(why) => {
+                let pid = desc.pid;
+                Self::Silent(
+                    desc,
+                    format!("the daemon is running (pid {pid}) but didn't answer: {why}"),
+                )
+            }
+        }
+    }
+
+    fn live(self) -> Option<Reach> {
+        match self {
+            Self::Live(desc, client) => Some((desc, client)),
+            _ => None,
+        }
+    }
+}
+
+/// Whether the daemon `desc` names is still there. One that is only slow doesn't refuse a
+/// connection; where one is refused, its process id may be another program's by now.
+fn still_runs(desc: &ouro_daemon::DaemonDescriptor) -> bool {
+    ouro_core::turn::is_os_pid_alive(desc.pid) && !nobody_listens(&desc.addr)
+}
+
+pub(crate) fn live_client_for(root: &Path) -> Option<Reach> {
+    Reached::look(root, ControlClient::DEFAULT_READ_TIMEOUT).live()
+}
+
+/// How long a command that only shows how things are gives the daemon before it says it isn't
+/// answering. Lane work-stays-on-its-mac chose 2 seconds on 2026-12-24
+/// (ourostack/ouroboros#3540), a guess: Slugger asked for an answer straight away, and a health
+/// check takes milliseconds.
+pub(crate) const SOON: Duration = Duration::from_secs(2);
 
 /// How long a daemon that runs and doesn't answer is waited for. Lane work-stays-on-its-mac chose a
 /// minute on 2026-12-24 (ourostack/ouroboros#3529), a guess: a Mac with load averages above 100 took
@@ -1856,7 +1903,7 @@ pub(crate) fn daemon_for(
 ) -> std::result::Result<Option<(ouro_daemon::DaemonDescriptor, ControlClient)>, Box<ExecResult>> {
     wait_for_daemon(root, ANSWERS_WITHIN).map_err(|problem| {
         let fix = format!(
-            "nothing was started; try again once `{TOOL_NAME} status --bundle {}` answers",
+            "nothing was done; try again once `{TOOL_NAME} status --bundle {}` answers",
             root.display()
         );
         let failed = failure(&p.command, "daemon_not_answering", problem, fix);
@@ -1871,21 +1918,12 @@ fn wait_for_daemon(
     let give_up = Instant::now() + wait;
     let mut told = false;
     loop {
-        // Read each time: a restart puts another daemon in its place.
-        let Some(desc) = read_descriptor(root) else {
-            return Ok(None);
+        let left = give_up.saturating_duration_since(Instant::now());
+        // Looked for each time: a restart puts another daemon in its place.
+        let silent = match Reached::look(root, left.max(Duration::from_secs(1))) {
+            Reached::Silent(_, why) => why,
+            reached => return Ok(reached.live()),
         };
-        let client = ControlClient::from_descriptor(&desc);
-        let Err(why) = client.health() else {
-            return Ok(Some((desc, client)));
-        };
-        if !ouro_core::turn::is_os_pid_alive(desc.pid) || nobody_listens(&desc.addr) {
-            return Ok(None);
-        }
-        let silent = format!(
-            "the daemon is running (pid {}) but didn't answer: {why}",
-            desc.pid
-        );
         if Instant::now() >= give_up {
             return Err(silent);
         }
@@ -2183,7 +2221,12 @@ fn run_up(p: &Parsed, daemon: Daemon, lane: LaneName, stdin: &mut dyn Read) -> E
             outcome: Box::new(out),
         };
     }
-    if let Some((desc, _)) = live_client_for(&root) {
+    // Never a second daemon beside one that is only slow.
+    let running = match daemon_for(p, &root) {
+        Ok(running) => running,
+        Err(silent) => return *silent,
+    };
+    if let Some((desc, _)) = running {
         let mut out = OutcomeBuilder::done(
             "up",
             format!(
@@ -2816,7 +2859,7 @@ fn after(sentence: &str) -> String {
 fn run_down(daemon: &Daemon) -> ExecResult {
     let root = daemon.bundle().root();
     let agent = &daemon.bundle().agent.name;
-    let answered = live_client_for(root).is_some();
+    let answered = !matches!(Reached::look(root, SOON), Reached::Gone);
     // First, because launchd starts a daemon that only stops again within seconds.
     let unloaded = launchd::stop(
         &launchd::system,
@@ -2864,6 +2907,16 @@ fn run_down(daemon: &Daemon) -> ExecResult {
     let deadline = Instant::now() + Duration::from_secs(3);
     while (shut_ok || !by_launchd) && Instant::now() < deadline && read_descriptor(root).is_some() {
         std::thread::sleep(Duration::from_millis(25));
+    }
+    // Without its record, nothing could find a daemon that still runs.
+    if read_descriptor(root).is_some_and(|now| now.pid == desc.pid) && still_runs(&desc) {
+        let pid = desc.pid;
+        let fix = format!(
+            "it was asked to stop and may do so once it catches up; check with `{TOOL_NAME} status --bundle {}`. If it never does, end process {pid}",
+            root.display()
+        );
+        let problem = format!("the daemon for `{agent}` is still running (pid {pid}).{stays}");
+        return refused(Box::new(failure("down", "still_running", problem, fix)));
     }
     remove_descriptor(root, desc.pid);
     let mut out = OutcomeBuilder::done(
@@ -3336,20 +3389,42 @@ fn suggested_install(p: &Parsed, current: &str, latest: &str) -> String {
 /// Restarts each agent here that would start from the build in `dir` but still runs another one,
 /// once per agent for its daemon and senses together, and says so in `out` and `text`.
 fn restart_onto(dir: &Path, out: &mut OutcomeBuilder, text: &mut String) {
+    let home = env_agent_home().or_else(|| user_home_dir().map(|h| h.join("AgentBundles")));
+    restart_in(home, dir, out, text);
+}
+
+fn restart_in(home: Option<PathBuf>, dir: &Path, out: &mut OutcomeBuilder, text: &mut String) {
     let engine = dir.join(format!("{TOOL_NAME}{}", std::env::consts::EXE_SUFFIX));
     let build = ouro_daemon::installation::Record::read(&engine).map(|r| r.commit);
     let Some(commit) = build.filter(|c| !c.is_empty()) else {
         return;
     };
-    let home = env_agent_home().or_else(|| user_home_dir().map(|h| h.join("AgentBundles")));
     let bundles = home.and_then(|h| std::fs::read_dir(h).ok());
     let mut receipts = Vec::new();
     for root in bundles.into_iter().flatten().flatten().map(|e| e.path()) {
-        let Some((_, client)) = live_client_for(&root) else {
-            continue;
+        let answer = match Reached::look(&root, ControlClient::DEFAULT_READ_TIMEOUT) {
+            Reached::Gone => continue,
+            Reached::Silent(desc, why) => Err((desc.agent, why)),
+            Reached::Live(desc, client) => {
+                live_status(&client).map_err(|e| (desc.agent, format!("its daemon said: {e}")))
+            }
         };
-        let Ok(status) = live_status(&client) else {
-            continue;
+        let status = match answer {
+            Ok(status) => status,
+            Err((agent, why)) => {
+                text.push_str(&format!(
+                    ". {agent} wasn't restarted and may still run an older build: {why}"
+                ));
+                out.next.push(next_step(
+                    format!(
+                        "{TOOL_NAME} restart --agent {}",
+                        memory_cli::shell_word(&agent)
+                    ),
+                    "put it on this build",
+                ));
+                receipts.push(json!({"agent": agent, "restart_submitted": false, "error": why}));
+                continue;
+            }
         };
         let behind = doctor_build::behind(&status, &commit);
         if behind.is_empty() {
@@ -4252,9 +4327,24 @@ fn execute(
 
     Ok(match p.command.as_str() {
         "status" => {
-            let live = live_client_for(daemon.bundle().root());
-            let fetched = match &live {
-                Some((_, client)) => live_status(client).map(|v| (v, true)),
+            let mut reached = Reached::look(daemon.bundle().root(), SOON);
+            let mut answer = None;
+            if let Reached::Live(desc, client) = &reached {
+                match live_status(client) {
+                    Ok(status) => answer = Some(status),
+                    Err(why) if still_runs(desc) => {
+                        reached = Reached::Silent(desc.clone(), why);
+                    }
+                    Err(_) => reached = Reached::Gone,
+                }
+            }
+            let silent = match &reached {
+                Reached::Silent(desc, why) => Some((desc.pid, why.clone())),
+                _ => None,
+            };
+            let live = reached.live();
+            let fetched = match answer {
+                Some(status) => Ok((status, true)),
                 None => daemon
                     .status()
                     .map(|v| (v, false))
@@ -4271,7 +4361,13 @@ fn execute(
                         daemon_running.then_some(&data),
                     );
                     if let Some(obj) = data.as_object_mut() {
-                        obj.insert("daemon_running".into(), json!(daemon_running));
+                        let running = daemon_running || silent.is_some();
+                        obj.insert("daemon_running".into(), json!(running));
+                        if let Some((pid, why)) = &silent {
+                            obj.insert("ready".into(), json!(false));
+                            obj.insert("status".into(), json!("not_answering"));
+                            obj.insert("daemon_silent".into(), json!({"pid": pid, "why": why}));
+                        }
                         obj.insert("self_healing".into(), healing.to_json());
                         obj.insert(
                             "lanes".into(),
@@ -4290,9 +4386,11 @@ fn execute(
                         "agent {}: {}{}",
                         data["agent"].as_str().unwrap_or(&agent),
                         if ready { "ready" } else { "not ready" },
-                        match &live {
-                            Some((desc, _)) => format!(" (daemon up at {})", desc.addr),
-                            None => String::new(),
+                        match (&live, &silent) {
+                            (Some((desc, _)), _) => format!(" (daemon up at {})", desc.addr),
+                            (None, Some((pid, _))) =>
+                                format!(" (daemon running, pid {pid}, not answering)"),
+                            (None, None) => String::new(),
                         }
                     );
                     let mut lines = vec![headline.clone()];
@@ -4841,7 +4939,9 @@ fn execute(
                     valid: vec!["--pause".into(), "--resume".into()],
                 });
             }
-            let live = live_client_for(daemon.bundle().root());
+            let reached = Reached::look(daemon.bundle().root(), SOON);
+            let silent = matches!(reached, Reached::Silent(..));
+            let live = reached.live();
             if has(p, "pause") || has(p, "resume") {
                 let want_pause = has(p, "pause");
                 let op_res = match &live {
@@ -4886,7 +4986,12 @@ fn execute(
             };
             let paused = data["paused"] == json!(true);
             let n = data["senses"].as_array().map_or(0, Vec::len);
-            let text = format!("{n} sense(s); paused={paused}");
+            let mut text = format!("{n} sense(s); paused={paused}");
+            if silent {
+                text.push_str(
+                    "; the daemon is running but not answering, so which are connected isn't known",
+                );
+            }
             let mut out = OutcomeBuilder::done("senses", &text);
             out.target = Some(AxRef {
                 kind: "agent".into(),
@@ -5045,7 +5150,7 @@ fn execute(
                     }
                 }
             } else {
-                let live = live_client_for(daemon.bundle().root());
+                let live = Reached::look(daemon.bundle().root(), SOON).live();
                 let res = match &live {
                     Some((_, client)) => client.approvals(),
                     None => daemon.approvals_snapshot().map_err(|e| e.to_string()),
@@ -5847,7 +5952,9 @@ fn record_cli_use(p: &Parsed, exit: i32) {
     let Some(desc) = p.bundle.get().and_then(|dir| read_descriptor(dir)) else {
         return;
     };
-    let _ = ControlClient::from_descriptor(&desc).record_use(
+    // A slow daemon counts it later; the person has their answer and shouldn't wait for that.
+    let client = ControlClient::from_descriptor(&desc).with_read_timeout(SOON);
+    let _ = client.record_use(
         "cli",
         &p.command,
         matches!(exit, EXIT_DONE | EXIT_FINDINGS),
@@ -5859,6 +5966,43 @@ fn record_cli_use(p: &Parsed, exit: i32) {
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_update_names_an_agent_whose_daemon_did_not_answer() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = dir
+            .path()
+            .join(format!("{TOOL_NAME}{}", std::env::consts::EXE_SUFFIX));
+        let commit = "a".repeat(40);
+        let record = format!("\x1eouro-v2-build:{commit}|{commit}|true|false||||\x1e");
+        std::fs::write(&engine, record).unwrap();
+        // Takes connections and says nothing, as a daemon on an overloaded machine does.
+        let silent = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let desc = json!({"pid": std::process::id(), "token": "t", "agent": "slow",
+            "addr": silent.local_addr().unwrap().to_string(), "started_at_ms": 1});
+        let state = dir.path().join("agents/slow.ouro/state");
+        std::fs::create_dir_all(&state).unwrap();
+        std::fs::write(state.join("daemon.json"), desc.to_string()).unwrap();
+
+        let mut out = OutcomeBuilder::done("update", "Updated");
+        out.data = Some(json!({}));
+        let mut text = "Updated".to_string();
+        restart_in(
+            Some(dir.path().join("agents")),
+            dir.path(),
+            &mut out,
+            &mut text,
+        );
+        assert!(
+            text.contains(
+                "slow wasn't restarted and may still run an older build: the daemon is running (pid"
+            ),
+            "{text}"
+        );
+        let receipt = &out.data.as_ref().unwrap()["restarts"][0];
+        assert_eq!(receipt["restart_submitted"], false, "{receipt}");
+        assert!(out.next[0].command.contains("restart --agent slow"));
+    }
     use std::io::Cursor;
 
     /// `ouro-v2 auth <args>` for an agent whose keychain is only in memory.
