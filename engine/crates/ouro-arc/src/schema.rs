@@ -240,12 +240,19 @@ const INBOUND_CHAT: &str = "\
 CREATE INDEX IF NOT EXISTS inbound_chat ON inbound_journal
 (transport, json_extract(payload, '$.params.conversation_id'), seq);";
 
+/// Finds when someone last messaged the agent without opening every message
+/// ([`crate::ArcStore::last_activity_ms`]). It came without a new schema version too.
+const INBOUND_ACTIVITY: &str = "\
+CREATE INDEX IF NOT EXISTS inbound_activity ON inbound_journal (received_at_ms)
+WHERE json_type(payload, '$.sense_id') IS NOT NULL;";
+
 /// Whether the database has what came without a new schema version.
 fn has_unversioned(conn: &Connection) -> Result<bool> {
     let found: usize = conn.query_row(
         "SELECT count(*) FROM pragma_table_info('jobs') j, pragma_table_info('turn_attempts') t \
          WHERE j.name = 'machine_id' AND t.name = 'machine_id' \
-         AND EXISTS (SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = 'inbound_chat')",
+         AND 2 = (SELECT count(*) FROM sqlite_master \
+                  WHERE type = 'index' AND name IN ('inbound_chat', 'inbound_activity'))",
         [],
         |r| r.get(0),
     )?;
@@ -351,6 +358,7 @@ pub(crate) fn migrate(conn: &mut Connection, phase: &mut OpenPhase) -> Result<()
         ensure_column(&tx, phase, version, table, "machine_id", "TEXT")?;
     }
     tx.execute_batch(INBOUND_CHAT)?;
+    tx.execute_batch(INBOUND_ACTIVITY)?;
     *phase = OpenPhase::Commit(SCHEMA_VERSION);
     tx.commit()?;
     Ok(())

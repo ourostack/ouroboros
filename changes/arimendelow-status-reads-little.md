@@ -1,0 +1,1 @@
+- `ouro-v2 status` stays quick when the agent's database isn't in memory. It counted records by reading all of them, and read every message received to work out when habits are due. It now reads a small part of that.

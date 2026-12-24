@@ -184,6 +184,10 @@ fn typed_layers_round_trip_each_kind() {
     }
     // Same id across kinds stays separate.
     assert_eq!(s.list("cares").unwrap().len(), 1);
+    for kind in TYPED_KINDS {
+        let read = s.list(kind).unwrap().len() as u64;
+        assert_eq!(s.count(kind).unwrap(), read, "{kind}");
+    }
     assert_eq!(s.list("habits").unwrap().len(), 1);
     assert!(TYPED_KINDS.contains(&"obligations/inner"));
 }

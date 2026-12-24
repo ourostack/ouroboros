@@ -325,6 +325,12 @@ impl State {
         (!self.unread.is_empty()).then_some(COPY_UNREADABLE)
     }
 
+    /// Whether this copy has lately read every machine's note, so [`Self::cant_hear`] says nothing
+    /// of any.
+    fn hears_all(&self, now: u64) -> bool {
+        self.unread.is_empty() && now.saturating_sub(self.read_ms) < SILENT
+    }
+
     /// Why this copy can't tell whether the machine `home` is up, when it can't: not hearing it
     /// says something about this machine, not about that one.
     fn cant_hear(&self, home: &str, now: u64) -> Option<&'static str> {
@@ -1452,32 +1458,44 @@ impl Copies {
     /// `{what, title, home, why}` for doctor.
     pub fn waiting(&self) -> ouro_arc::Result<Vec<Value>> {
         let now = self.clock.now_ms();
-        let mut due = Vec::new();
+        let why = |home: &str| lock(&self.state).cant_hear(home, now);
+        {
+            // Mostly it hears them all, and then this reads nothing from the store.
+            let state = lock(&self.state);
+            let settling = state.read_ms == 0 && now < state.settle_until;
+            if settling || state.hears_all(now) {
+                return Ok(Vec::new());
+            }
+        }
+        // Another machine's, while this copy can't hear it.
+        let elsewhere = |home: Option<&str>| {
+            let home = home.filter(|h| !is_home(h, &self.place.machine, &self.place.name))?;
+            Some((home.to_string(), why(home)?))
+        };
+        let mut waits = Vec::new();
         for task in self.store.list_scheduled_tasks()? {
             let on = task.enabled && task.status == "active";
             if on
                 && task.next_run_ms.is_some_and(|at| at <= now)
                 && crate::heart::monitors::of(&self.store, &task.id).is_none()
             {
-                due.push(("task", task.title, task.machine_id));
+                let from = elsewhere(task.machine_id.as_deref());
+                waits.extend(from.map(|(home, why)| ("task", task.title, home, why)));
             }
         }
         for rec in self.store.list(ouro_arc::KIND_HABITS)? {
             let home = rec.body["frontmatter"]["machine"].as_str();
+            let Some((home, why)) = elsewhere(home) else {
+                continue;
+            };
             let next = self.store.habit_due(&rec, now).next_ms;
             if next.is_some_and(|at| at <= now) {
-                due.push(("habit", rec.id, home.map(str::to_string)));
+                waits.push(("habit", rec.id, home, why));
             }
         }
-        let state = lock(&self.state);
-        if state.read_ms == 0 && now < state.settle_until {
-            // It has only just started.
-            return Ok(Vec::new());
-        }
-        let waits = due.into_iter().filter_map(|(what, title, home)| {
-            let home = home.filter(|h| !is_home(h, &self.place.machine, &self.place.name))?;
-            let why = state.cant_hear(&home, now)?;
-            Some(json!({"what": what, "title": title, "home": home, "why": why}))
+        let waits = waits.into_iter();
+        let waits = waits.map(|(what, title, home, why)| {
+            json!({"what": what, "title": title, "home": home, "why": why})
         });
         Ok(waits.collect())
     }

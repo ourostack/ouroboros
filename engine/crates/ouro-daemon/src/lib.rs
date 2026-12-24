@@ -2795,7 +2795,7 @@ impl Daemon {
         let mut last_inbound = Some(Value::Null);
         if let Some(arc) = self.open_arc_readonly()? {
             for kind in TYPED_KINDS {
-                records.insert((*kind).into(), json!(arc.list(kind)?.len()));
+                records.insert((*kind).into(), json!(arc.count(kind)?));
             }
             pending_approvals = arc.list_approvals(Some(self.clock.now_ms()))?.len();
             running_jobs = arc.list_jobs(Some(ouro_arc::JobStatus::Running))?.len();

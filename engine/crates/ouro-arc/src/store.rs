@@ -731,6 +731,22 @@ impl ArcStore {
         self.read_transaction(|tx| tx.list_records(kind))
     }
 
+    /// How many records of `kind` there are, without reading them.
+    pub fn count(&self, kind: &str) -> Result<u64> {
+        let t = Target::resolve(kind)?;
+        let scope = (t.scope.as_ref()).map(|(c, _)| format!(" WHERE {c} = ?1"));
+        let sql = format!(
+            "SELECT count(*) FROM {}{}",
+            t.table,
+            scope.unwrap_or_default()
+        );
+        self.read_transaction(|tx| {
+            let args = params_from_iter(t.scope_param());
+            let count: i64 = tx.conn().query_row(&sql, args, |r| r.get(0))?;
+            Ok(u64::try_from(count).unwrap_or(0))
+        })
+    }
+
     pub fn obligations(&self, lane: Lane) -> Records<'_> {
         Records {
             store: self,
@@ -929,7 +945,7 @@ mod tests {
                  INSERT INTO runtime_blobs VALUES ('session_history:legacy', '[]', 1);
                  CREATE TABLE jobs (job_id TEXT PRIMARY KEY);
                  CREATE TABLE turn_attempts (inbound_key TEXT PRIMARY KEY);
-                 CREATE TABLE inbound_journal (seq INTEGER PRIMARY KEY, transport, payload);
+                 CREATE TABLE inbound_journal (seq INTEGER PRIMARY KEY, transport, payload, received_at_ms);
                  PRAGMA user_version = 6;
                  BEGIN IMMEDIATE;",
             )
