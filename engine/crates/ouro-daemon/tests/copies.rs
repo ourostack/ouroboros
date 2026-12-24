@@ -43,7 +43,7 @@ use std::io::{BufReader, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
+use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
 use std::time::Duration;
@@ -3038,6 +3038,8 @@ fn a_second_task_begun_here_does_not_hide_the_first_from_the_other_copy() {
 fn tool_by(daemon: &Arc<Daemon>, tool: &str, input: &Value) -> Result<Value, String> {
     let mut req = TurnRequest::new("cli", &format!("/tool {tool} {input}"));
     req.trust = Trust::Family;
+    // Named here, for Windows builds none of this.
+    use std::sync::atomic::AtomicUsize;
     static CALLS: AtomicUsize = AtomicUsize::new(0);
     req.inbound_key = Some(format!("call-{}", CALLS.fetch_add(1, SeqCst)));
     daemon.run_turn_arc(&req, Arc::new(SyntheticModel)).unwrap();
