@@ -91,7 +91,7 @@ pub(crate) fn report(daemon: &Daemon, agent: &str, probe: bool) -> Value {
     let lane = |l: &ouro_mind::Lane| json!({"provider": l.provider, "model": l.model, "complete": l.is_complete()});
     let agent_cfg = &daemon.bundle().agent;
     data["lanes"] = json!({"outward": lane(&agent_cfg.outward), "inner": lane(&agent_cfg.inner)});
-    let (mut custody, readable) = if probe {
+    let (custody, readable) = if probe {
         let (mut found, readable) = crate::doctor_custody::probe(daemon);
         found.extend(vault_unlock_custody(
             &agent_cfg.name,
@@ -100,16 +100,14 @@ pub(crate) fn report(daemon: &Daemon, agent: &str, probe: bool) -> Value {
             daemon.bundle().root(),
             &keychain_has_vault_unlock,
         ));
+        #[cfg(target_os = "macos")]
+        found.extend(login_custody());
         (found, readable)
     } else {
         (Vec::new(), Vec::new())
     };
     if !readable.is_empty() {
         data["vault_provider_copies"] = json!(readable);
-    }
-    #[cfg(target_os = "macos")]
-    if probe && let Some(finding) = login_custody() {
-        custody.push(finding);
     }
     use ouro_daemon::senses::peers::this_kvm;
     if !custody.is_empty() {
