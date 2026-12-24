@@ -1,0 +1,1 @@
+Bundle sync no longer stops for good when an agent saves cards while sync is making its own commit. It starts that commit again from the files as they are, in the same pass or the next, and it also clears the mark an earlier version left behind.

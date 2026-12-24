@@ -249,33 +249,26 @@ impl Repo<'_> {
             .map_err(|e| format!("could not clear the pending bundle update: {e}"))
     }
 
-    /// A failed commit can reuse the inspected index, but must not stage new
-    /// files. A failed checkout needs a clean working tree before any staging.
-    fn resume(&self, parent: Option<&str>) -> Result<Option<String>, String> {
+    /// A failed checkout needs a clean working tree before any staging. A failed commit doesn't:
+    /// it changed no file, so the next one starts from the files as they are.
+    fn settled(&self) -> Result<(), String> {
         let pending = match fs::read_to_string(self.root.join(INTERRUPTED)) {
             Ok(text) => text,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
             Err(e) => return Err(format!("could not read the pending bundle update: {e}")),
         };
-        if let Some(parent) = parent
-            && pending.starts_with("commit ")
-        {
-            let tree = self.git(&["write-tree"])?;
-            if pending == format!("commit {parent} {tree}") {
-                return Ok(Some(tree));
-            }
-        }
-        if !self
-            .long(&["status", "--porcelain", "--untracked-files=normal"])?
-            .is_empty()
+        // Versions before 2026-12-24 marked commits too.
+        if !pending.starts_with("commit ")
+            && !self
+                .long(&["status", "--porcelain", "--untracked-files=normal"])?
+                .is_empty()
         {
             if pending == "merge" {
                 return Err(self.manual_merge());
             }
             return Err("a bundle update was interrupted. Check `git status` and settle the changes before sync stages files again".into());
         }
-        self.clear()?;
-        Ok(None)
+        self.clear()
     }
 
     /// Commits what changed. Returns what it left out, each with why.
@@ -284,7 +277,6 @@ impl Repo<'_> {
         let mut left_out = Vec::from_iter(self.new_limits());
         let unowned = !left_out.is_empty();
         let mut add = vec!["add".to_string(), "-A".into(), "--".into(), ".".into()];
-        let mut eligible = false;
         for path in self.list(&["ls-files", "-z", "-m", "-o", "--exclude-standard"])? {
             // Listed as a folder: a git repository of its own, of which git would keep a link.
             let nested = path.ends_with('/');
@@ -293,22 +285,15 @@ impl Repo<'_> {
             } else if nested || fs::metadata(self.root.join(&path)).is_ok_and(|m| big(m.len())) {
                 add.push(format!(":(exclude,literal){}", path.trim_end_matches('/')));
                 left_out.push(why_out(&path, nested));
-            } else {
-                eligible = true;
             }
         }
         self.ready()?;
         let branch = format!("refs/heads/{}", self.to.branch);
         // An unborn branch has no revision yet, but can still take its first commit.
         let before = self.git(&["rev-parse", "--revs-only", &branch])?;
-        let pending = self.resume((!eligible).then_some(before.as_str()))?;
-        let resuming = pending.is_some();
-        let mut tree = if let Some(tree) = pending {
-            tree
-        } else {
-            self.whole(&add.iter().map(String::as_str).collect::<Vec<_>>())?;
-            self.git(&["write-tree"])?
-        };
+        self.settled()?;
+        self.whole(&add.iter().map(String::as_str).collect::<Vec<_>>())?;
+        let mut tree = self.git(&["write-tree"])?;
 
         // What is staged now is what counts: a file can grow, or have been staged before.
         let base = if before.is_empty() {
@@ -352,7 +337,9 @@ impl Repo<'_> {
         let paths = unstage.len();
         for ((mode, _, path), size) in staged.iter().zip(sizes.lines()) {
             let nested = *mode == "160000";
-            if unowned && *path == "agent.json" {
+            // Left out above, and still in the index as it was before someone else's commit.
+            let kept_out = add.contains(&format!(":(exclude,literal){path}"));
+            if kept_out || (unowned && *path == "agent.json") {
                 unstage.push(path);
             } else if nested || size.parse().is_ok_and(big) {
                 unstage.push(path);
@@ -364,13 +351,9 @@ impl Repo<'_> {
         }
         let unstaged = unstage.len() - paths;
         if self.git(&["write-tree"])? != tree {
-            self.mark(&before)?;
             return Err("the staged files changed during sync; check `git status`".into());
         }
         if unstaged > 0 {
-            if resuming {
-                return Err("a staged file is now excluded from sync. Compare `git diff --cached` with `git diff` and settle the changes before retrying".into());
-            }
             self.ready()?;
             self.git(&unstage)?;
             let kept = self.git(&["write-tree"])?;
@@ -383,62 +366,30 @@ impl Repo<'_> {
                 .filter(|[_, path]| !unstage[paths..].contains(&path.as_str()))
                 .flatten();
             if !changes(&kept)?.iter().eq(expected) {
-                self.mark(&before)?;
                 return Err("the staged files changed during sync; check `git status`".into());
             }
             tree = kept;
         }
-        if staged.len() > unstaged {
-            self.commit_staged(&branch, before, tree, again)?;
+        if staged.len() == unstaged {
+            return Ok(left_out);
         }
-        Ok(left_out)
-    }
-
-    /// Bind the staged tree to the parent we inspected. `git commit` would choose
-    /// its own parent, possibly after a commit made through a separate index.
-    fn commit_staged(
-        &self,
-        branch: &str,
-        mut parent: String,
-        mut tree: String,
-        again: &mut u8,
-    ) -> Result<(), String> {
+        // Bind the tree to the parent we inspected. `git commit` would choose its own, possibly
+        // after a commit made through a separate index.
         let message = format!("{} sync: update", self.to.agent);
-        loop {
-            self.mark(&format!("commit {parent} {tree}"))?;
-            let mut args = vec!["commit-tree", &tree, "-m", &message];
-            if !parent.is_empty() {
-                args.extend(["-p", &parent]);
-            }
-            let commit = self.git(&args)?;
-            self.ready()?;
-            let Err(why) = self.git(&["update-ref", branch, &commit, &parent]) else {
-                return self.clear();
-            };
-            let Some(now) = self.moved_head(&parent)? else {
-                return Err(why);
-            };
-            if *again == 0 || self.git(&["write-tree"])? != tree {
-                return Err(why);
-            }
-            // Reapply only the original staged change. Never add the working files again.
-            let (next, clashes) = self.merged_tree(&now, &commit, "-Xfind-renames")?;
-            if !clashes.is_empty() {
-                return Err("a local commit conflicts with the staged files. Compare `git diff --cached` with `git diff`, settle the changes, then stage and commit the resolution".into());
-            }
-            self.still_at(&now)?;
-            self.whole(&["read-tree", "-m", "-i", &parent, &now])?;
-            if self.git(&["write-tree"])? != next
-                || !self
-                    .list(&["diff", "--name-only", "-z", "--no-ext-diff"])?
-                    .is_empty()
-            {
-                return Err(why);
-            }
-            *again -= 1;
-            tree = next;
-            parent = now;
+        let mut args = vec!["commit-tree", &tree, "-m", &message];
+        if !before.is_empty() {
+            args.extend(["-p", &before]);
         }
+        let commit = self.git(&args)?;
+        self.ready()?;
+        let Err(why) = self.git(&["update-ref", &branch, &commit, &before]) else {
+            return Ok(left_out);
+        };
+        if self.moved_head(&before)?.is_none() || *again == 0 {
+            return Err(why);
+        }
+        *again -= 1;
+        self.commit(again)
     }
 
     /// The merge of two commits, made beside the files, and every path the two sides clash on.
@@ -629,7 +580,7 @@ impl Repo<'_> {
         if refused {
             return self.clear();
         }
-        self.resume(None).map(drop)
+        self.settled()
     }
 
     /// A scratch merge can leave a cleanly merged file in the index only.
@@ -1447,7 +1398,7 @@ exec git "$@"
         }
 
         #[test]
-        fn a_new_exclusion_cannot_unstage_an_interrupted_commit() {
+        fn a_new_exclusion_stays_out_after_an_interrupted_commit() {
             if !with_git(
                 "commit-tree",
                 "test -f state/failed || { touch state/failed; echo refused >&2; exit 1; }",
@@ -1456,7 +1407,7 @@ exec git "$@"
             }
             let w = World::new();
             let file = w.bundle().join("agent.json");
-            let original = w.sh("git -C remote.git rev-parse main");
+            let original = w.sh("git -C remote.git show main:agent.json");
             let staged = r#"{"sync":{"enabled":true},"phrases":{}}"#;
             let later = r#"{"sync":{"enabled":true},"habitPaidTurnsPerDay":48}"#;
             fs::write(&file, staged).unwrap();
@@ -1466,26 +1417,12 @@ exec git "$@"
                 "{:?}",
                 w.line()
             );
-            let tree = w.sh("git -C twin.ouro write-tree");
-            assert_eq!(w.sh("git -C twin.ouro show :agent.json"), staged);
             fs::write(&file, later).unwrap();
-            let attempts = [1, 2].map(|pass| {
-                let ok = w.sync();
-                let index = w.sh("git -C twin.ouro show :agent.json");
-                let work = fs::read_to_string(&file).unwrap();
-                let remote = w.sh("git -C remote.git rev-parse main");
-                println!(
-                    "pass={pass} ok={ok} index={index} working={work} remote_unchanged={}",
-                    remote == original
-                );
-                !ok && !w.line().0
-                    && index == staged
-                    && work == later
-                    && remote == original
-                    && w.sh("git -C twin.ouro rev-parse HEAD") == original
-                    && w.sh("git -C twin.ouro write-tree") == tree
-            });
-            assert_eq!(attempts, [true, true]);
+            assert!(w.sync(), "{:?}", w.line());
+            assert!(w.line().1.contains("agent.json"), "{:?}", w.line());
+            assert_eq!(fs::read_to_string(&file).unwrap(), later);
+            assert_eq!(w.sh("git -C remote.git show main:diary.md"), "eligible");
+            assert_eq!(w.sh("git -C remote.git show main:agent.json"), original);
         }
 
         #[test]
@@ -1518,10 +1455,9 @@ exec git "$@"
             w.sh("echo eligible > twin.ouro/diary.md");
             assert!(!w.sync());
             w.sh("echo later > twin.ouro/big.bin");
-            assert!(!w.sync(), "{:?}", w.line());
-            assert_eq!(w.sh("git -C twin.ouro show :diary.md"), "eligible");
-            assert_eq!(w.sh("cat twin.ouro/big.bin"), "later");
-            assert_eq!(w.sh("git -C remote.git ls-tree main diary.md big.bin"), "");
+            assert!(w.sync(), "{:?}", w.line());
+            assert_eq!(w.sh("git -C remote.git show main:diary.md"), "eligible");
+            assert_eq!(w.sh("git -C remote.git show main:big.bin"), "later");
         }
 
         #[test]
@@ -1546,14 +1482,12 @@ exec git "$@"
             w.sh("echo eligible > twin.ouro/diary.md");
             assert!(!w.sync());
             w.sh("echo later > twin.ouro/diary.md");
-            assert!(!w.sync(), "{:?}", w.line());
-            assert_eq!(w.sh("git -C twin.ouro show :diary.md"), "eligible");
-            assert_eq!(w.sh("cat twin.ouro/diary.md"), "later");
-            assert_eq!(w.sh("git -C remote.git ls-tree main diary.md"), "");
+            assert!(w.sync(), "{:?}", w.line());
+            assert_eq!(w.sh("git -C remote.git show main:diary.md"), "later");
         }
 
         #[test]
-        fn a_local_replay_conflict_explains_how_to_resolve_it() {
+        fn a_save_over_a_staged_file_is_what_syncs() {
             if !with_git(
                 "update-ref refs/heads/main",
                 r#"test ! -e state/writer || exit 0
@@ -1566,24 +1500,8 @@ exec git "$@"
             }
             let w = World::new();
             w.sh("echo staged > twin.ouro/diary.md");
-            assert!(!w.sync());
-            let (ok, said, _) = w.line();
-            assert!(
-                !ok && said.contains("conflict") && said.contains("git diff --cached"),
-                "{said}"
-            );
-            assert_eq!(w.sh("git -C twin.ouro show :diary.md"), "staged");
-            assert_eq!(w.sh("git -C twin.ouro show HEAD:diary.md"), "writer");
-            w.sh(
-                "cd twin.ouro && echo resolved > diary.md && git add diary.md
-                  git -c user.name=w -c user.email=w@x commit -qm resolved",
-            );
-            assert!(w.sync() && w.line().0);
-            assert_eq!(w.sh("git -C remote.git show main:diary.md"), "resolved");
-            assert_eq!(
-                w.sh("git -C remote.git rev-parse main^"),
-                w.sh("cat twin.ouro/state/writer")
-            );
+            assert!(w.sync(), "{:?}", w.line());
+            assert_eq!(w.sh("git -C remote.git show main:diary.md"), "writer");
         }
 
         #[test]
@@ -1641,8 +1559,86 @@ exec git "$@"
             assert_eq!(w.sh("git -C remote.git show main:diary.md"), "local");
         }
 
+        /// Card saves land at the first `times` steps where sync is about to move the branch, or
+        /// to make its commit again on top of one.
+        fn saved_during_the_commit(times: u8) -> Option<World> {
+            let action =
+                format!("test $(($(wc -l < state/tries))) -le {times} || exit 0\n{WRITER}");
+            if !with_git(
+                r#"update-ref refs/heads/main "*|*" merge-tree"#,
+                &format!("file=desk.md\n{action}"),
+            ) {
+                return None;
+            }
+            let w = World::new();
+            w.sh("echo local > twin.ouro/diary.md");
+            Some(w)
+        }
+
+        fn assert_saves_synced(w: &World, saves: &str) {
+            assert!(!w.bundle().join(INTERRUPTED).exists());
+            assert_eq!(w.sh("git -C remote.git show main:desk.md"), saves);
+            assert_eq!(w.sh("git -C remote.git show main:diary.md"), "local");
+            assert_eq!(w.sh("git -C remote.git show main:arc.md"), "daemon");
+            assert_eq!(w.sh("git -C twin.ouro status --porcelain"), "");
+        }
+
         #[test]
-        fn a_commit_retry_does_not_sweep_in_new_staged_or_unstaged_edits() {
+        fn two_saves_during_the_commit_do_not_stop_sync() {
+            let Some(w) = saved_during_the_commit(2) else {
+                return;
+            };
+            w.sync();
+            // The daemon never leaves the bundle clean for long.
+            w.sh("echo daemon > twin.ouro/arc.md");
+            assert!(w.sync(), "{:?}", w.line());
+            assert_saves_synced(&w, "writer\nwriter");
+        }
+
+        #[test]
+        fn a_save_at_every_try_of_the_commit_syncs_in_a_later_pass() {
+            let Some(w) = saved_during_the_commit(4) else {
+                return;
+            };
+            w.sh("echo mine > twin.ouro/desk.md");
+            assert!(!w.sync());
+            w.sh("echo daemon > twin.ouro/arc.md");
+            assert!(w.sync(), "{:?}", w.line());
+            assert_saves_synced(&w, "mine\nwriter\nwriter\nwriter\nwriter");
+        }
+
+        #[test]
+        fn a_big_file_someone_commits_during_the_commit_is_not_taken_away() {
+            if !with_git(
+                "update-ref refs/heads/main",
+                &format!(
+                    "test ! -e state/writer || exit 0\nfile=big.bin\ndd if=/dev/zero of=big.bin bs=1 count=0 seek={}\n{WRITER}",
+                    FILE_LIMIT + 1
+                ),
+            ) {
+                return;
+            }
+            let w = World::new();
+            w.sh("echo local > twin.ouro/diary.md");
+            assert!(w.sync(), "{:?}", w.line());
+            assert_eq!(
+                w.sh("git -C remote.git ls-tree --name-only main big.bin diary.md"),
+                "big.bin\ndiary.md"
+            );
+        }
+
+        #[test]
+        fn a_mark_an_older_version_left_on_a_commit_does_not_stop_sync() {
+            let w = World::new();
+            fs::write(w.bundle().join(INTERRUPTED), "commit 1 2").unwrap();
+            w.sh("echo local > twin.ouro/diary.md");
+            assert!(w.sync(), "{:?}", w.line());
+            assert_eq!(w.sh("git -C remote.git show main:diary.md"), "local");
+            assert!(!w.bundle().join(INTERRUPTED).exists());
+        }
+
+        #[test]
+        fn a_commit_tried_again_takes_the_files_as_they_are() {
             if !with_git(
                 "update-ref refs/heads/main",
                 &format!(
@@ -1653,19 +1649,10 @@ exec git "$@"
             }
             let w = World::new();
             w.sh("echo local > twin.ouro/diary.md");
-            for _ in 0..2 {
-                assert!(!w.sync(), "{:?}", w.line());
-                assert_eq!(w.sh("git -C twin.ouro show :diary.md"), "local");
-                assert_eq!(w.sh("git -C twin.ouro show :note.md"), "staged");
-                assert_eq!(
-                    w.sh("cat twin.ouro/note.md twin.ouro/diary.md"),
-                    "later\nlater"
-                );
-                assert_eq!(
-                    w.sh("git -C twin.ouro rev-parse HEAD"),
-                    w.sh("cat twin.ouro/state/writer")
-                );
-            }
+            assert!(w.sync(), "{:?}", w.line());
+            assert_eq!(w.sh("git -C remote.git show main:note.md"), "later");
+            assert_eq!(w.sh("git -C remote.git show main:diary.md"), "later");
+            assert_eq!(w.sh("git -C remote.git show main:desk.md"), "writer");
         }
 
         #[test]
@@ -1681,15 +1668,11 @@ exec git "$@"
             let w = World::new();
             let remote = w.sh("git -C remote.git rev-parse main");
             w.sh("echo local > twin.ouro/diary.md");
-            for _ in 0..2 {
-                assert!(!w.sync(), "{:?}", w.line());
-                assert_eq!(w.sh("git -C twin.ouro show :note.md"), "staged");
-                assert_eq!(
-                    w.sh("git -C twin.ouro rev-parse HEAD"),
-                    w.sh("cat twin.ouro/state/writer")
-                );
-                assert_eq!(w.sh("git -C remote.git rev-parse main"), remote);
-            }
+            assert!(!w.sync());
+            assert_eq!(w.sh("git -C remote.git rev-parse main"), remote);
+            assert!(w.sync(), "{:?}", w.line());
+            assert_eq!(w.sh("git -C remote.git show main:note.md"), "staged");
+            assert_eq!(w.sh("git -C remote.git show main:desk.md"), "writer");
         }
 
         #[test]
