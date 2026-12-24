@@ -49,9 +49,9 @@ function agentBundle(bundlesRoot: string, agent = "slugger"): string {
 describe("A2A provisioning CLI parsing", () => {
   it("parses the machine bind flags only for connect a2a", () => {
     expect(parseOuroCommand(["connect", "a2a", "--agent", "sanctuary", "--host", "100.64.0.7", "--port", "18940", "--public-url", "http://100.64.0.7:18940/"])).toEqual({
-      kind: "connect", agent: "sanctuary", target: "a2a", a2aHost: "100.64.0.7", a2aPort: 18940, a2aPublicUrl: "http://100.64.0.7:18940",
+      kind: "connect", agent: "sanctuary", target: "a2a", a2aHost: "100.64.0.7", port: 18940, a2aPublicUrl: "http://100.64.0.7:18940",
     })
-    expect(() => parseOuroCommand(["connect", "a2a", "--port", "0"])).toThrow("A2A port")
+    expect(() => parseOuroCommand(["connect", "a2a", "--port", "0"])).toThrow("--port must be 1-65535")
     expect(() => parseOuroCommand(["connect", "a2a", "--public-url", "ftp://peer.example"])).toThrow("http(s)")
     expect(() => parseOuroCommand(["connect", "mail", "--host", "100.64.0.7"])).toThrow("require `ouro connect a2a`")
   })

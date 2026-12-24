@@ -322,7 +322,7 @@ export function usage(): string {
     "  ouro auth [--agent <name>] [--provider <provider>]",
     "  ouro auth --agent <name> --provider <provider> --api-key-file <path> [--base-url <url>]",
     "  ouro account ensure [--agent <name>] [--rotate-missing-mail-keys]",
-    "  ouro connect [providers|search|perplexity|embeddings|teams|bluebubbles|mail|voice|a2a|telegram|workbench] [--agent <name>] [--rotate-missing-mail-keys]",
+    "  ouro connect [providers|search|perplexity|embeddings|teams|imessage|mail|voice|a2a|telegram|workbench] [--agent <name>] [--rotate-missing-mail-keys]",
     "  ouro connect search|telegram [--agent <name>] [--api-key-file <path>]",
     "  ouro mail backfill-indexes [--agent <name>] [--foreground]",
     "  ouro mail sweep-orphans [--agent <name>] [--live]",
@@ -1496,7 +1496,7 @@ export function normalizeConnectTarget(value: string | undefined): ConnectTarget
   if (value === "a2a" || value === "agent2agent" || value === "agent-to-agent") return "a2a"
   if (value === "telegram") return "telegram"
   if (value === "workbench" || value === "ouro-workbench" || value === "terminal-workbench") return "workbench"
-  throw new Error("Usage: ouro connect [providers|search|perplexity|embeddings|teams|bluebubbles|mail|voice|a2a|telegram|workbench] [--agent <name>]")
+  throw new Error("Usage: ouro connect [providers|search|perplexity|embeddings|teams|imessage|mail|voice|a2a|telegram|workbench] [--agent <name>]")
 }
 
 function extractRotateMissingMailKeysFlag(args: string[]): { rest: string[]; rotateMissingMailKeys: boolean } {
@@ -1504,13 +1504,14 @@ function extractRotateMissingMailKeysFlag(args: string[]): { rest: string[]; rot
   return { rest, rotateMissingMailKeys: rest.length !== args.length }
 }
 
-// `ouro connect a2a` bind flags: where the listener binds and the URL its card advertises (D-038).
-function extractA2AConnectFlags(args: string[]): { rest: string[]; host?: string; port?: number; publicUrl?: string } {
+// Where `ouro connect a2a` or `ouro connect imessage` listens, the URL an A2A card advertises (D-038), and where BlueBubbles answers.
+function extractAddressFlags(args: string[]): { rest: string[]; host?: string; port?: number; publicUrl?: string; serverUrl?: string } {
   const rest: string[] = []
-  const flags: { host?: string; port?: number; publicUrl?: string } = {}
+  const flags: { host?: string; port?: number; publicUrl?: string; serverUrl?: string } = {}
   for (let i = 0; i < args.length; i += 1) {
     const value = args[i + 1]
     if (args[i] === "--host" && value) { flags.host = value; i += 1; continue }
+    if (args[i] === "--server-url" && value) { flags.serverUrl = value; i += 1; continue }
     if (args[i] === "--public-url" && value) {
       const url = new URL(value)
       if (url.protocol !== "http:" && url.protocol !== "https:") throw new Error("A2A public URL must be http(s)")
@@ -1520,7 +1521,7 @@ function extractA2AConnectFlags(args: string[]): { rest: string[]; host?: string
     }
     if (args[i] === "--port" && value) {
       const port = Number(value)
-      if (!Number.isInteger(port) || port < 1 || port > 65535) throw new Error("A2A port must be 1-65535")
+      if (!Number.isInteger(port) || port < 1 || port > 65535) throw new Error("--port must be 1-65535")
       flags.port = port
       i += 1
       continue
@@ -1539,27 +1540,29 @@ function extractApiKeyFileFlag(args: string[]): { rest: string[]; apiKeyFile?: s
 }
 
 function parseConnectCommand(args: string[]): OuroCliCommand {
-  const usageText = "Usage: ouro connect [providers|search|perplexity|embeddings|teams|bluebubbles|mail|voice|a2a|telegram|workbench] [--agent <name>] [--rotate-missing-mail-keys] [search|telegram: --api-key-file <path>] [a2a: --host <address> --port <port> --public-url <url>]"
+  const usageText = "Usage: ouro connect [providers|search|perplexity|embeddings|teams|imessage|mail|voice|a2a|telegram|workbench] [--agent <name>] [--rotate-missing-mail-keys] [search|telegram|imessage: --api-key-file <path>] [imessage: --server-url <url> --port <port>] [a2a: --host <address> --port <port> --public-url <url>]"
   const { agent, rest: afterAgent } = extractAgentFlag(args)
-  const a2aFlags = extractA2AConnectFlags(afterAgent)
-  const keyFlag = extractApiKeyFileFlag(a2aFlags.rest)
+  const address = extractAddressFlags(afterAgent)
+  const keyFlag = extractApiKeyFileFlag(address.rest)
   const mailFlags = extractRotateMissingMailKeysFlag(keyFlag.rest)
   if (mailFlags.rest.length > 1) throw new Error(usageText)
   const target = normalizeConnectTarget(mailFlags.rest[0])
   if (mailFlags.rotateMissingMailKeys && target !== "mail") {
     throw new Error("--rotate-missing-mail-keys requires `ouro connect mail`.")
   }
-  const hasA2AFlags = a2aFlags.host !== undefined || a2aFlags.port !== undefined || a2aFlags.publicUrl !== undefined
-  if (hasA2AFlags && target !== "a2a") throw new Error("--host, --port and --public-url require `ouro connect a2a`.")
-  if (keyFlag.apiKeyFile !== undefined && target !== "search" && target !== "telegram") throw new Error("--api-key-file requires `ouro connect search` or `ouro connect telegram`.")
+  if ((address.host !== undefined || address.publicUrl !== undefined) && target !== "a2a") throw new Error("--host and --public-url require `ouro connect a2a`.")
+  if (address.port !== undefined && target !== "a2a" && target !== "bluebubbles") throw new Error("--port requires `ouro connect a2a` or `ouro connect imessage`.")
+  if (address.serverUrl !== undefined && target !== "bluebubbles") throw new Error("--server-url requires `ouro connect imessage`.")
+  if (keyFlag.apiKeyFile !== undefined && target !== "search" && target !== "telegram" && target !== "bluebubbles") throw new Error("--api-key-file requires `ouro connect search`, `ouro connect telegram` or `ouro connect imessage`.")
   return {
     kind: "connect",
     ...(keyFlag.apiKeyFile !== undefined ? { apiKeyFile: keyFlag.apiKeyFile } : {}),
     ...(agent ? { agent } : {}),
     ...(target ? { target } : {}),
-    ...(a2aFlags.host !== undefined ? { a2aHost: a2aFlags.host } : {}),
-    ...(a2aFlags.port !== undefined ? { a2aPort: a2aFlags.port } : {}),
-    ...(a2aFlags.publicUrl !== undefined ? { a2aPublicUrl: a2aFlags.publicUrl } : {}),
+    ...(address.host !== undefined ? { a2aHost: address.host } : {}),
+    ...(address.port !== undefined ? { port: address.port } : {}),
+    ...(address.publicUrl !== undefined ? { a2aPublicUrl: address.publicUrl } : {}),
+    ...(address.serverUrl !== undefined ? { serverUrl: address.serverUrl } : {}),
     ...(mailFlags.rotateMissingMailKeys ? { rotateMissingMailKeys: true } : {}),
   }
 }

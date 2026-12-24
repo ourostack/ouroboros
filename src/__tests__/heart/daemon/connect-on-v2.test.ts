@@ -301,8 +301,8 @@ describe("ouro connect search", () => {
     expect(here.deps.setExitCode).toHaveBeenCalledWith(4)
   })
 
-  it("reads --api-key-file only for search, and only on ouro-v2", async () => {
-    await expect(connect().connect("mail", "--api-key-file", "/dev/stdin")).rejects.toThrow("--api-key-file requires `ouro connect search` or `ouro connect telegram`.")
+  it("reads --api-key-file only where a key goes, and only on ouro-v2", async () => {
+    await expect(connect().connect("mail", "--api-key-file", "/dev/stdin")).rejects.toThrow("--api-key-file requires `ouro connect search`, `ouro connect telegram` or `ouro connect imessage`.")
     const { run } = cli(home({ ada: "v1" }), { promptSecret: async () => "" })
     await expect(run("connect", "search", "--agent", "ada", "--api-key-file", "/dev/stdin")).rejects.toMatchObject({ code: "usage", message: expect.stringContaining("run: ouro connect search --agent ada") })
     // On v1 the agent searches with Perplexity, so that is what `search` sets up.

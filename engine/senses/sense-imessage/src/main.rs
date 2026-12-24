@@ -1,5 +1,6 @@
 //! `sense-imessage`: BlueBubbles iMessage sense binary. Configured by CLI arguments and files only.
 
+use ouro_sense_sdk::keychain::keychain_secret;
 use ouro_sense_sdk::telemetry::{TelemetryEvent, TelemetrySink};
 use ouro_sense_sdk::transport::{Connector, stdio_connector};
 use sense_imessage::{IMessageConfig, IMessageSense};
@@ -8,8 +9,11 @@ use std::process::ExitCode;
 use std::sync::Arc;
 
 const USAGE: &str = "usage: sense-imessage (--sense-socket <path> | --stdio) --token-file <path> \\
---listen <addr:port> --server-url <url> --password-file <path> --webhook-secret-file <path> \\
---staging-dir <path> [--allow-loopback-http]";
+--listen <addr:port> --server-url <url> --staging-dir <path> [--allow-loopback-http] \\
+(--password-file <path> --webhook-secret-file <path> | --keychain <service>)";
+/// The keychain accounts BlueBubbles' password and the webhook secret are saved under.
+const PASSWORD_ACCOUNT: &str = "senses/imessage";
+const WEBHOOK_ACCOUNT: &str = "senses/imessage-webhook";
 
 struct StderrSink;
 
@@ -30,6 +34,7 @@ struct Args {
     server_url: Option<String>,
     password_file: Option<PathBuf>,
     webhook_secret_file: Option<PathBuf>,
+    keychain: Option<String>,
     staging_dir: Option<PathBuf>,
     allow_loopback_http: bool,
 }
@@ -48,6 +53,7 @@ fn parse(mut it: impl Iterator<Item = String>) -> Result<Args, String> {
             "--webhook-secret-file" => {
                 a.webhook_secret_file = Some(val("--webhook-secret-file")?.into())
             }
+            "--keychain" => a.keychain = Some(val("--keychain")?),
             "--staging-dir" => a.staging_dir = Some(val("--staging-dir")?.into()),
             "--allow-loopback-http" => a.allow_loopback_http = true,
             other => return Err(format!("unknown argument {other}")),
@@ -64,6 +70,12 @@ fn read_secret(path: &PathBuf, what: &str) -> Result<String, String> {
         return Err(format!("{what} file is empty"));
     }
     Ok(trimmed)
+}
+
+fn saved_secret(service: &str, account: &str, what: &str) -> Result<String, String> {
+    keychain_secret(service, account)
+        .map_err(|e| format!("the {what} in the keychain: {e}"))?
+        .ok_or_else(|| format!("the keychain has no {what} under {service}, {account}"))
 }
 
 fn host_connector(a: &Args) -> Result<Arc<dyn Connector>, String> {
@@ -88,15 +100,21 @@ fn run() -> Result<(), String> {
     let listen = a.listen.ok_or("--listen is required")?;
     let server_url = a.server_url.ok_or("--server-url is required")?;
     let token = read_secret(&a.token_file.ok_or("--token-file is required")?, "token")?;
-    let password = read_secret(
-        &a.password_file.ok_or("--password-file is required")?,
-        "password",
-    )?;
-    let webhook_secret = read_secret(
-        &a.webhook_secret_file
-            .ok_or("--webhook-secret-file is required")?,
-        "webhook secret",
-    )?;
+    let (password, webhook_secret) = match (&a.password_file, &a.webhook_secret_file, &a.keychain) {
+        (Some(password), Some(webhook), None) => (
+            read_secret(password, "password")?,
+            read_secret(webhook, "webhook secret")?,
+        ),
+        (None, None, Some(service)) => (
+            saved_secret(service, PASSWORD_ACCOUNT, "password")?,
+            saved_secret(service, WEBHOOK_ACCOUNT, "webhook secret")?,
+        ),
+        _ => {
+            return Err(
+                "give either --password-file and --webhook-secret-file, or --keychain".into(),
+            );
+        }
+    };
     let staging = a.staging_dir.ok_or("--staging-dir is required")?;
     let mut cfg = IMessageConfig::new(&listen, &server_url, &password, &webhook_secret, staging);
     cfg.allow_loopback_http =

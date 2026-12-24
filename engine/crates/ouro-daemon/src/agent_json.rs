@@ -18,6 +18,10 @@ pub fn enable_sense(
     if let Some((key, value)) = setting {
         new = with_setting(&new, sense, key, value);
     }
+    // v1's name for iMessage. Both on would have doctor look for a sense ouro-v2 doesn't have.
+    if sense == "imessage" {
+        new = with_sense_off(&new, "bluebubbles");
+    }
     if new == text {
         return Ok(false);
     }
@@ -53,6 +57,24 @@ fn with_sense_on(text: &str, sense: &str) -> Result<String, String> {
         },
     };
     Ok(format!("{bom}{edited}"))
+}
+
+/// `text`, a valid `agent.json`, with `sense` off if it was on, and its settings kept.
+fn with_sense_off(text: &str, sense: &str) -> String {
+    let top = text.find('{').unwrap_or_default();
+    let entry = member(text, top, "senses")
+        .filter(|all| text[all.clone()].starts_with('{'))
+        .and_then(|all| member(text, all.start, sense));
+    match entry {
+        Some(entry) if &text[entry.clone()] == "true" => replace(text, entry, "false"),
+        Some(entry) if text[entry.clone()].starts_with('{') => {
+            match member(text, entry.start, "enabled") {
+                Some(enabled) => replace(text, enabled, "false"),
+                None => insert(text, entry.start, r#""enabled": false"#),
+            }
+        }
+        _ => text.into(),
+    }
 }
 
 /// `text`, an `agent.json` where `sense` is on, with that sense's setting `key` as `value`.
@@ -173,6 +195,22 @@ mod tests {
             ),
         ] {
             assert_eq!(with_setting(before, "a2a", "listen", "[::1]:9"), after);
+        }
+        for (before, after) in [
+            (r#"{"senses":{"old":true}}"#, r#"{"senses":{"old":false}}"#),
+            (
+                r#"{"senses":{"old":{"port":1,"enabled":true}}}"#,
+                r#"{"senses":{"old":{"port":1,"enabled":false}}}"#,
+            ),
+            (
+                r#"{"senses":{"old":{"port":1}}}"#,
+                r#"{"senses":{"old":{"enabled": false, "port":1}}}"#,
+            ),
+            (r#"{"senses":{"old":false}}"#, r#"{"senses":{"old":false}}"#),
+            (r#"{"senses":{"a2a":true}}"#, r#"{"senses":{"a2a":true}}"#),
+            (r#"{"name":"ada"}"#, r#"{"name":"ada"}"#),
+        ] {
+            assert_eq!(with_sense_off(before, "old"), after);
         }
         assert!(with_sense_on("[]", "telegram").is_err());
         assert!(with_sense_on("{", "telegram").is_err());

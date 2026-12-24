@@ -6811,8 +6811,9 @@ async function executeConnect(
   deps: OuroCliDeps,
 ): Promise<string> {
   if (runsOnV2(command.agent, deps)) return (await import("./connect-v2")).connectOnV2(command, deps)
-  if (command.apiKeyFile !== undefined) {
-    throw Object.assign(new Error(`--api-key-file works only for agents that run on ouro-v2, and ${command.agent} runs on v1. Without it, run: ouro connect ${command.target} --agent ${shellArg(command.agent)}`), { code: "usage" })
+  const onlyV2 = command.apiKeyFile !== undefined ? "--api-key-file" : command.serverUrl !== undefined ? "--server-url" : command.port !== undefined && command.target !== "a2a" ? "--port" : undefined
+  if (onlyV2) {
+    throw Object.assign(new Error(`${onlyV2} works only for agents that run on ouro-v2, and ${command.agent} runs on v1. Without it, run: ouro connect ${command.target} --agent ${shellArg(command.agent)}`), { code: "usage" })
   }
   if (command.target === "providers") return executeConnectProviders(command.agent, deps)
   if (command.target === "perplexity" || command.target === "search") return executeConnectPerplexity(command.agent, deps)
@@ -6821,7 +6822,7 @@ async function executeConnect(
   if (command.target === "bluebubbles") return executeConnectBlueBubbles(command.agent, deps)
   if (command.target === "mail") return executeConnectMail(command.agent, deps, command)
   if (command.target === "voice") return executeConnectVoice(command.agent, deps)
-  if (command.target === "a2a") return executeConnectA2A(command.agent, deps, { host: command.a2aHost, port: command.a2aPort, publicUrl: command.a2aPublicUrl })
+  if (command.target === "a2a") return executeConnectA2A(command.agent, deps, { host: command.a2aHost, port: command.port, publicUrl: command.a2aPublicUrl })
   if (command.target === "telegram") return executeConnectTelegram(command.agent, deps)
   if (command.target === "workbench") return executeConnectWorkbench(command.agent, deps)
 

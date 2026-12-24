@@ -1315,8 +1315,8 @@ describe("provider CLI command parsing", () => {
     expect(parseOuroCommand(["account", "ensure"])).toEqual({
       kind: "account.ensure",
     })
-    expect(() => parseOuroCommand(["connect", "perplexity", "bluebubbles", "--agent", "Slugger"])).toThrow("providers|search|perplexity|embeddings|teams|bluebubbles|mail|voice|a2a|telegram|workbench")
-    expect(() => parseOuroCommand(["connect", "unknown", "--agent", "Slugger"])).toThrow("providers|search|perplexity|embeddings|teams|bluebubbles|mail|voice|a2a|telegram|workbench")
+    expect(() => parseOuroCommand(["connect", "perplexity", "bluebubbles", "--agent", "Slugger"])).toThrow("providers|search|perplexity|embeddings|teams|imessage|mail|voice|a2a|telegram|workbench")
+    expect(() => parseOuroCommand(["connect", "unknown", "--agent", "Slugger"])).toThrow("providers|search|perplexity|embeddings|teams|imessage|mail|voice|a2a|telegram|workbench")
     expect(() => parseOuroCommand(["connect", "teams", "--agent", "Slugger", "--rotate-missing-mail-keys"])).toThrow("--rotate-missing-mail-keys requires `ouro connect mail`.")
     expect(() => parseOuroCommand(["connect", "mail", "--agent", "Slugger", "--owner-email", "owner@example.test"])).toThrow("ouro connect")
     expect(() => parseOuroCommand(["account", "ensure", "--agent", "Slugger", "--owner-email", "owner@example.test"])).toThrow("ouro account ensure")

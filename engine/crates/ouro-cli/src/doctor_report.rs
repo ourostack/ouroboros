@@ -577,6 +577,16 @@ fn login_custody() -> Option<Diagnostic> {
     ))
 }
 
+/// [`probe_senses`] for one sense alone.
+pub(crate) fn probe_sense(data: &mut Value, bundle_root: &std::path::Path, sense: &str) {
+    if let Some((_, client)) = crate::live_client_for(bundle_root) {
+        probe_senses(data, |id| match id == sense {
+            true => client.ask_sense(id, "probe"),
+            false => Err("not asked for".into()),
+        });
+    }
+}
+
 /// Asks each green sense for its live round trip (`sense.probe`; a Teams bot credential
 /// refresh, for one) and adds the answer to its line; one that fails turns it red. A sense with
 /// no round trip keeps its line as it was.

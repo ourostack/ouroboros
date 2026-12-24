@@ -952,7 +952,16 @@ impl SenseHandler for IMessageHandler {
                 ),
             ));
         }
-        match self.webhook_registered()? {
+        let registered = self.webhook_registered().map_err(|e| {
+            RpcError::new(
+                e.code,
+                format!(
+                    "{}, so nothing goes out or comes in. Fix: open BlueBubbles on this agent's Mac, and if its password changed, run `ouro connect imessage`",
+                    e.message
+                ),
+            )
+        })?;
+        match registered {
             Some(false) => Err(RpcError::new(
                 code::TERMINAL,
                 "BlueBubbles answers but doesn't post to this sense's webhook, so no message arrives; `ouro-v2 doctor --fix` registers it again",
@@ -1135,6 +1144,11 @@ mod tests {
         );
         assert_eq!(h.repair().unwrap(), None, "already registered");
         assert_eq!(lock(&hooks).iter().filter(|u| *u == ours).count(), 1);
+
+        let closed = handler("http://127.0.0.1:1");
+        closed.set_webhook_url(ours.into());
+        let why = closed.probe().unwrap_err().message;
+        assert!(why.contains("Fix: open BlueBubbles"), "{why}");
     }
 
     #[test]
