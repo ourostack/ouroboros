@@ -120,6 +120,8 @@ struct Told {
     arrives: Option<When>,
     gate: Option<String>,
     left: bool,
+    /// When that was seen or said.
+    left_at: u64,
     landed_ms: Option<u64>,
     diverted: Option<String>,
     /// The plane last said to be late and by how much; said again when that grows by an hour.
@@ -607,8 +609,9 @@ fn news(
         let w = w.as_ref().filter(|w| w.says != now);
         w.map_or(String::new(), |w| format!(" (was {})", w.says))
     };
-    // It came back, or that was another trip after all. FlightByte can be this slow to say it left.
-    let later = f.from.best.as_ref().is_some_and(|w| w.ms > now + 2 * MOVED);
+    // It came back, or that was another trip after all: it now leaves well after it was seen to.
+    let best = f.from.best.as_ref();
+    let later = best.is_some_and(|w| w.ms > told.left_at + MOVED);
     if !f.left() && later {
         (told.up, told.left) = (None, false);
     }
@@ -618,7 +621,7 @@ fn news(
                 "Left {} at {leaving}, arrives {arrives}.",
                 f.from.airport
             ));
-            (told.left, told.arrives) = (true, f.to.best.clone());
+            (told.left, told.left_at, told.arrives) = (true, now, f.to.best.clone());
         }
     } else if told.up.is_none() && moved(told.leaves.as_ref(), f.from.best.as_ref()) {
         lines.push(format!(
@@ -779,7 +782,7 @@ fn plane_news(
     if Some(&was) != under.as_ref() || now > when + JUST || away > NEARBY {
         return None;
     }
-    (told.up, told.left) = (under, true);
+    (told.up, told.left, told.left_at) = (under, true, now);
     told.arrives = f.to.best.clone().or(told.arrives.take());
     let arrives = told.arrives.as_ref();
     let arrives = arrives.map_or(String::new(), |w| format!(", arrives {}", w.says));
@@ -1485,14 +1488,16 @@ mod tests {
                 news(told, &Flight::read(&f, DATE), None, None, at(now))
             };
             say(&mut told, "scheduled", "12:00", "C4", "11:45");
-            (told.left, told.up) = (true, up);
+            (told.left, told.left_at, told.up) = (true, at("12:02"), up);
             // FlightByte is slow to say so: nothing yet.
             let none: [String; 0] = [];
             assert_eq!(say(&mut told, "scheduled", "12:00", "C4", "12:05"), none);
-            let lines = say(&mut told, "scheduled", "14:00", "D2", "12:20");
-            assert!(lines[0].starts_with("Now leaves 14:00 UTC"), "{lines:?}");
+            // A delay that grows in small steps is never far ahead of the look that finds it.
+            assert_eq!(say(&mut told, "scheduled", "12:10", "C4", "12:06"), none);
+            let lines = say(&mut told, "scheduled", "12:25", "D2", "12:20");
+            assert!(lines[0].starts_with("Now leaves 12:25 UTC"), "{lines:?}");
             assert!(lines[1].starts_with("Gate D2"), "{lines:?}");
-            let lines = say(&mut told, "departed", "14:00", "D2", "14:05");
+            let lines = say(&mut told, "departed", "12:25", "D2", "12:35");
             assert!(lines[0].starts_with("Left TPA"), "{lines:?}");
         }
     }
