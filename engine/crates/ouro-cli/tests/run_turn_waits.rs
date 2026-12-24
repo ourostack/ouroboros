@@ -128,3 +128,78 @@ fn a_turn_whose_answer_was_lost_and_that_fails_says_why() {
     assert_eq!(v["error"]["code"], "turn_failed", "{v}");
     assert!(v["error"]["problem"].as_str().unwrap().contains(why), "{v}");
 }
+
+/// Runs one turn against a daemon that hangs up on the first `silent` health checks, and says how
+/// many turns the daemon's own model was asked for.
+fn with_a_slow_daemon(silent: usize) -> (i32, Value, usize) {
+    let dir = tempfile::tempdir().unwrap();
+    let root = bundle(dir.path());
+    let ((asked, was_asked), (tell, told)) = (channel(), channel());
+    let model = Arc::new(Told(Mutex::new(asked), Mutex::new(told)));
+    let daemon = Arc::new(Daemon::open(&root).unwrap());
+    let _server = ControlServer::start(daemon, model, None, ControlConfig::default()).unwrap();
+    let real = read_descriptor(&root).unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let mut slow = real.clone();
+    slow.addr = listener.local_addr().unwrap().to_string();
+    ouro_daemon::control_api::write_descriptor(&root, &slow).unwrap();
+    let bundle = root.clone();
+    std::thread::spawn(move || {
+        let mut checks = 0;
+        for stream in listener.incoming() {
+            let mut first = String::new();
+            let mut reader = BufReader::new(stream.unwrap());
+            // One that connects and says nothing only looks whether anybody listens.
+            if reader.read_line(&mut first).is_ok() && first.contains("/v1/health") {
+                checks += 1;
+            }
+            if checks == silent {
+                ouro_daemon::control_api::write_descriptor(&bundle, &real).unwrap();
+            }
+        }
+    });
+    tell.send(Ok("From the daemon.".into())).unwrap();
+    let bundle = root.to_str().unwrap();
+    let args = ["run-turn", "--bundle", bundle, "--message", "hi", "--json"].map(String::from);
+    let out = run(&args, &mut Cursor::new(Vec::new()));
+    let text = format!("{}{}", out.stdout, out.stderr);
+    let v = serde_json::from_str(text.trim()).unwrap();
+    (out.exit, v, was_asked.try_iter().count())
+}
+
+#[test]
+fn a_daemon_that_is_slow_to_answer_still_runs_the_turn() {
+    let (exit, v, turns) = with_a_slow_daemon(2);
+    assert_eq!((exit, turns), (0, 1), "{v}");
+    assert_eq!(v["data"]["text"], "From the daemon.", "{v}");
+}
+
+#[test]
+fn a_daemon_that_never_answers_is_named_and_no_turn_is_started() {
+    let (exit, v, turns) = with_a_slow_daemon(usize::MAX);
+    assert_eq!(turns, 0, "{v}");
+    assert_ne!(exit, 0, "{v}");
+    assert_eq!(v["error"]["code"], "daemon_not_answering", "{v}");
+    let problem = v["error"]["problem"].as_str().unwrap();
+    assert!(problem.contains("is running (pid"), "{v}");
+}
+
+#[test]
+fn a_daemon_that_is_gone_is_not_waited_for() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = bundle(dir.path());
+    let gone = TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap();
+    let left = json!({"pid": std::process::id(), "addr": gone.to_string(), "token": "t",
+        "agent": "long", "started_at_ms": 1});
+    std::fs::create_dir_all(root.join("state")).unwrap();
+    std::fs::write(root.join("state/daemon.json"), left.to_string()).unwrap();
+    let bundle = root.to_str().unwrap();
+    let args = ["run-turn", "--bundle", bundle, "--message", "hi", "--json"].map(String::from);
+    let began = std::time::Instant::now();
+    let out = run(&args, &mut Cursor::new(Vec::new()));
+    assert!(began.elapsed() < Duration::from_secs(30));
+    assert_eq!(out.exit, 0, "{}{}", out.stdout, out.stderr);
+}
