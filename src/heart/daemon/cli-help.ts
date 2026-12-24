@@ -665,8 +665,8 @@ const SUBCOMMAND_HELP: Record<string, CommandHelp> = {
     example: "ouro connect a2a --agent <agent>",
   },
   "connect telegram": {
-    description: "Connect a private Telegram bot and enable the Telegram sense",
-    usage: "ouro connect telegram [--agent <name>]",
+    description: "Put an agent on Telegram with a bot of its own, whose token @BotFather in Telegram gives; on ouro-v2 it tests the token, keeps it in the keychain and starts listening",
+    usage: "ouro connect telegram [--agent <name>] [--api-key-file <path>]",
     example: "ouro connect telegram --agent <agent>",
   },
   "connect workbench": {

@@ -290,7 +290,7 @@ pub fn switch_lanes(
         text =
             set_lane(&text, lane, &switch.provider, &switch.model).map_err(SwitchError::Write)?;
     }
-    write_atomically(&path, &text)?;
+    write_atomically(&path, &text).map_err(SwitchError::Write)?;
     let reloaded = Bundle::load(root)
         .map_err(|e| SwitchError::Write(format!("agent.json no longer loads: {e}")))?;
     for &lane in &switch.lanes {
@@ -322,13 +322,13 @@ pub fn switch_lanes(
     Ok(moved)
 }
 
-fn write_atomically(path: &Path, text: &str) -> Result<(), SwitchError> {
+pub(crate) fn write_atomically(path: &Path, text: &str) -> Result<(), String> {
     let tmp = path.with_extension(format!("json.{}.tmp", std::process::id()));
     std::fs::write(&tmp, text)
         .and_then(|()| std::fs::rename(&tmp, path))
         .map_err(|e| {
             let _ = std::fs::remove_file(&tmp);
-            SwitchError::Write(format!("could not write {}: {e}", path.display()))
+            format!("could not write {}: {e}", path.display())
         })
 }
 

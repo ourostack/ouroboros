@@ -323,7 +323,7 @@ export function usage(): string {
     "  ouro auth --agent <name> --provider <provider> --api-key-file <path> [--base-url <url>]",
     "  ouro account ensure [--agent <name>] [--rotate-missing-mail-keys]",
     "  ouro connect [providers|search|perplexity|embeddings|teams|bluebubbles|mail|voice|a2a|telegram|workbench] [--agent <name>] [--rotate-missing-mail-keys]",
-    "  ouro connect search [--agent <name>] [--api-key-file <path>]",
+    "  ouro connect search|telegram [--agent <name>] [--api-key-file <path>]",
     "  ouro mail backfill-indexes [--agent <name>] [--foreground]",
     "  ouro mail sweep-orphans [--agent <name>] [--live]",
     "  ouro mail sync-cache [--agent <name>]",
@@ -888,7 +888,7 @@ function parseLinkCommand(args: string[], kind: "friend.link" | "friend.unlink" 
     throw new Error(`Usage\n${usage()}`)
   }
   if (!isIdentityProvider(providerRaw)) {
-    throw new Error(`Unknown identity provider '${providerRaw}'. Use aad|local|teams-conversation|imessage-handle|email-address|a2a-agent.`)
+    throw new Error(`Unknown identity provider '${providerRaw}'. Use aad|local|teams-conversation|imessage-handle|email-address|telegram-user|a2a-agent.`)
   }
 
   return {
@@ -1539,7 +1539,7 @@ function extractApiKeyFileFlag(args: string[]): { rest: string[]; apiKeyFile?: s
 }
 
 function parseConnectCommand(args: string[]): OuroCliCommand {
-  const usageText = "Usage: ouro connect [providers|search|perplexity|embeddings|teams|bluebubbles|mail|voice|a2a|telegram|workbench] [--agent <name>] [--rotate-missing-mail-keys] [search: --api-key-file <path>] [a2a: --host <address> --port <port> --public-url <url>]"
+  const usageText = "Usage: ouro connect [providers|search|perplexity|embeddings|teams|bluebubbles|mail|voice|a2a|telegram|workbench] [--agent <name>] [--rotate-missing-mail-keys] [search|telegram: --api-key-file <path>] [a2a: --host <address> --port <port> --public-url <url>]"
   const { agent, rest: afterAgent } = extractAgentFlag(args)
   const a2aFlags = extractA2AConnectFlags(afterAgent)
   const keyFlag = extractApiKeyFileFlag(a2aFlags.rest)
@@ -1551,7 +1551,7 @@ function parseConnectCommand(args: string[]): OuroCliCommand {
   }
   const hasA2AFlags = a2aFlags.host !== undefined || a2aFlags.port !== undefined || a2aFlags.publicUrl !== undefined
   if (hasA2AFlags && target !== "a2a") throw new Error("--host, --port and --public-url require `ouro connect a2a`.")
-  if (keyFlag.apiKeyFile !== undefined && target !== "search") throw new Error("--api-key-file requires `ouro connect search`.")
+  if (keyFlag.apiKeyFile !== undefined && target !== "search" && target !== "telegram") throw new Error("--api-key-file requires `ouro connect search` or `ouro connect telegram`.")
   return {
     kind: "connect",
     ...(keyFlag.apiKeyFile !== undefined ? { apiKeyFile: keyFlag.apiKeyFile } : {}),

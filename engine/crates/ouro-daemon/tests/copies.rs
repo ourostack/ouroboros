@@ -556,9 +556,14 @@ fn a_copy_that_dies_loses_nothing_and_repeats_nothing_when_it_returns() {
 fn copies_that_slept_and_wake_together_run_what_fell_due_once() {
     let w = World::new();
     let (a, b) = (w.start("mini"), w.start("studio"));
+    let hears = || a.daemon.senses_snapshot(None)["hears_copies"].clone();
+    assert_eq!(hears(), false);
     w.pass(5 * MINUTE, &[&a, &b]);
+    assert_eq!(hears(), true);
     w.clock.advance(8 * 60 * MINUTE);
+    assert_eq!(hears(), false);
     w.pass(6 * MINUTE, &[&a, &b]);
+    assert_eq!(hears(), true);
     assert_eq!(total(&[&a, &b], "Take the pulse"), 2);
 }
 

@@ -13,8 +13,8 @@ import { guardInvocation } from "../../../repertoire/guardrails"
 
 const V2_COMMANDS = DECLARED.filter((command) => command.v2)
 
-/** What a launchd job, a test or a one-off credential passes: ouro leaves these to `ouro-v2` itself. */
-const ONLY_OURO_V2 = ["replacing", "synthetic", "credential-stdin", "credential-file", "allow-env"]
+/** What a launchd job, a test, a one-off credential or `ouro connect` passes: ouro leaves these to `ouro-v2` itself. */
+const ONLY_OURO_V2 = ["connect", "replacing", "synthetic", "credential-stdin", "credential-file", "allow-env"]
 
 const roots: string[] = []
 const LANES = { version: 2, enabled: true, outward: { provider: "anthropic", model: "m" }, inner: { provider: "anthropic", model: "m" } }

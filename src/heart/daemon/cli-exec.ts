@@ -6807,7 +6807,7 @@ async function executeConnect(
 ): Promise<string> {
   if (runsOnV2(command.agent, deps)) return (await import("./connect-v2")).connectOnV2(command, deps)
   if (command.apiKeyFile !== undefined) {
-    throw Object.assign(new Error(`--api-key-file works only for agents that run on ouro-v2, and ${command.agent} runs on v1. Without it, run: ouro connect search --agent ${shellArg(command.agent)}`), { code: "usage" })
+    throw Object.assign(new Error(`--api-key-file works only for agents that run on ouro-v2, and ${command.agent} runs on v1. Without it, run: ouro connect ${command.target} --agent ${shellArg(command.agent)}`), { code: "usage" })
   }
   if (command.target === "providers") return executeConnectProviders(command.agent, deps)
   if (command.target === "perplexity" || command.target === "search") return executeConnectPerplexity(command.agent, deps)

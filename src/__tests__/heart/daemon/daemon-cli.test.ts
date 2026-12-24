@@ -767,7 +767,7 @@ describe("ouro CLI parsing", () => {
         "--external-id",
         "ext-1",
       ]),
-    ).toThrow("Unknown identity provider")
+    ).toThrow("Unknown identity provider 'unknown-provider'. Use aad|local|teams-conversation|imessage-handle|email-address|telegram-user|a2a-agent.")
     expect(parseOuroCommand([
       "link",
       "slugger",

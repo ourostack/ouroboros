@@ -4,7 +4,9 @@ use crate::api::TelegramApi;
 use crate::outbound::{TelegramHandler, lock};
 use crate::update::{ParsedUpdate, parse_update};
 use ouro_sense_sdk::telemetry::{Level, TelemetryEvent, TelemetrySink};
-use ouro_sense_sdk::{ClientError, InboundAck, InboundParams, OffsetFile, SenseClient, now_ms};
+use ouro_sense_sdk::{
+    ClientError, InboundAck, InboundParams, OffsetFile, SenseClient, code, now_ms,
+};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::collections::{HashSet, VecDeque};
@@ -255,6 +257,9 @@ pub struct Offset {
 }
 
 /// Long-polling worker: advances offset atomically only after host acknowledges each update.
+/// `health` hears what each answer from Telegram means for messages getting in: the problem, or
+/// `None` when they do.
+#[allow(clippy::too_many_arguments)]
 pub fn run_poll_loop(
     stop: &AtomicBool,
     store: &OffsetFile<Offset>,
@@ -263,6 +268,7 @@ pub fn run_poll_loop(
     sink: &Arc<dyn InboundSink>,
     telemetry: &Arc<dyn TelemetrySink>,
     timeout_secs: u64,
+    health: &dyn Fn(Option<String>),
 ) {
     let mut offset = match store.load() {
         Ok(o) => o.map_or(0, |o| o.next_update_id),
@@ -276,12 +282,16 @@ pub fn run_poll_loop(
                 )
                 .attr("error", e.to_string()),
             );
+            health(Some(format!(
+                "It can't read how far it got in Telegram's messages, so it takes none: {e}"
+            )));
             return;
         }
     };
     while !stop.load(Ordering::SeqCst) {
         match api.get_updates(offset, timeout_secs) {
             Ok(updates) => {
+                health(None);
                 for u in updates {
                     if stop.load(Ordering::SeqCst) {
                         return;
@@ -318,7 +328,17 @@ pub fn run_poll_loop(
                     }
                 }
             }
-            Err(_) => std::thread::sleep(Duration::from_millis(500)),
+            Err(e) => {
+                // A lost connection comes back by itself; a refused token or a second program
+                // on the same bot doesn't.
+                if e.code == code::TERMINAL {
+                    health(Some(format!(
+                        "Telegram refuses to hand over this bot's messages: {}",
+                        e.message
+                    )));
+                }
+                std::thread::sleep(Duration::from_millis(500));
+            }
         }
     }
 }

@@ -33,6 +33,7 @@ mod ouro_update;
 mod peer_board_cli;
 mod previous;
 mod restart_cli;
+mod sense_connect;
 mod serve;
 mod serve_v1;
 mod sync;
@@ -616,8 +617,13 @@ const COMMANDS: &[Command] = &[
                 "Pause outbound notices immediately without calling a model",
             ),
             Flag::bool_opt("resume", "Resume outbound notices across senses"),
+            Flag::enum_opt(
+                "connect",
+                &["telegram"],
+                "Set up a channel, with its secret (Telegram: the bot's token) on stdin, and restart the agent to take it",
+            ),
         ],
-        refusals: &["bundle_unreadable", "arc_store_error"],
+        refusals: &["bundle_unreadable", "arc_store_error", "sense_connect_failed"],
         example: "ouro-v2 senses --json",
     },
     Command {
@@ -5000,6 +5006,17 @@ fn execute(
                     ),
                     valid: vec!["--pause".into(), "--resume".into()],
                 });
+            }
+            if has(p, "connect") {
+                if has(p, "pause") || has(p, "resume") {
+                    return Err(Usage {
+                        thing: "senses".into(),
+                        problem: "--connect sets a channel up, so it goes alone".into(),
+                        fix: format!("run `{TOOL_NAME} senses --connect telegram` by itself"),
+                        valid: vec!["--connect".into()],
+                    });
+                }
+                return Ok(sense_connect::telegram(&daemon, read_bounded_stdin(stdin)));
             }
             let reached = Reached::look(daemon.bundle().root(), SOON);
             let silent = matches!(reached, Reached::Silent(..));

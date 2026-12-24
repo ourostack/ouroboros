@@ -935,6 +935,8 @@ pub(crate) fn senses_with_pauses(
     json!({
         "paused": paused,
         "senses": entries,
+        // Null when no other copy could hear of this one.
+        "hears_copies": daemon.copies().map(|c| c.observing()),
     })
 }
 

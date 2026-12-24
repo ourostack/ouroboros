@@ -1,5 +1,6 @@
 //! `sense-telegram`: Telegram Bot API sense binary. Configured by CLI arguments and files only.
 
+use ouro_sense_sdk::keychain::keychain_secret;
 use ouro_sense_sdk::telemetry::{TelemetryEvent, TelemetrySink};
 use ouro_sense_sdk::transport::{Connector, stdio_connector};
 use sense_telegram::{DEFAULT_API_ROOT, IngressMode, TelegramConfig, TelegramSense};
@@ -8,8 +9,12 @@ use std::process::ExitCode;
 use std::sync::Arc;
 
 const USAGE: &str = "usage: sense-telegram (--sense-socket <path> | --stdio) --token-file <path> \\
---bot-token-file <path> (--listen <addr:port> --webhook-secret-file <path> | --offset-file <path>) \\
+(--bot-token-file <path> | --bot-token-keychain <service>) \
+(--listen <addr:port> --webhook-secret-file <path> | --offset-file <path>) \\
 [--api-root <url>]";
+
+/// The keychain account the bot token is saved under.
+const KEYCHAIN_ACCOUNT: &str = "senses/telegram";
 
 struct StderrSink;
 
@@ -27,6 +32,7 @@ struct Args {
     stdio: bool,
     token_file: Option<PathBuf>,
     bot_token_file: Option<PathBuf>,
+    bot_token_keychain: Option<String>,
     listen: Option<String>,
     webhook_secret_file: Option<PathBuf>,
     offset_file: Option<PathBuf>,
@@ -42,6 +48,7 @@ fn parse(mut it: impl Iterator<Item = String>) -> Result<Args, String> {
             "--stdio" => a.stdio = true,
             "--token-file" => a.token_file = Some(val("--token-file")?.into()),
             "--bot-token-file" => a.bot_token_file = Some(val("--bot-token-file")?.into()),
+            "--bot-token-keychain" => a.bot_token_keychain = Some(val("--bot-token-keychain")?),
             "--listen" => a.listen = Some(val("--listen")?),
             "--webhook-secret-file" => {
                 a.webhook_secret_file = Some(val("--webhook-secret-file")?.into())
@@ -84,10 +91,15 @@ fn run() -> Result<(), String> {
     let a = parse(std::env::args().skip(1))?;
     let connector = host_connector(&a)?;
     let sense_token = read_secret(&a.token_file.ok_or("--token-file is required")?, "token")?;
-    let bot_token = read_secret(
-        &a.bot_token_file.ok_or("--bot-token-file is required")?,
-        "bot token",
-    )?;
+    let bot_token = match (&a.bot_token_file, &a.bot_token_keychain) {
+        (Some(file), None) => read_secret(file, "bot token")?,
+        (None, Some(service)) => keychain_secret(service, KEYCHAIN_ACCOUNT)
+            .map_err(|e| format!("the bot token in the keychain: {e}"))?
+            .ok_or_else(|| {
+                format!("the keychain has no bot token under {service}, {KEYCHAIN_ACCOUNT}")
+            })?,
+        _ => return Err("choose either --bot-token-file or --bot-token-keychain".into()),
+    };
     let mode = match (a.listen, a.webhook_secret_file, a.offset_file) {
         (Some(listen), Some(sec_file), None) => IngressMode::Webhook {
             listen,

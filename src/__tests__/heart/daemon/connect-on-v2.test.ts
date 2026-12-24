@@ -2,7 +2,7 @@
 import * as fs from "fs"
 import * as os from "os"
 import * as path from "path"
-import { afterEach, describe, expect, it, vi } from "vitest"
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 import { gateCommandArgs } from "../../../heart/daemon/cli-gate"
 import { runOuroCli, type OuroCliDeps } from "../../../heart/daemon/daemon-cli"
 
@@ -47,7 +47,12 @@ function cli(bundlesRoot: string, over: Partial<OuroCliDeps> = {}) {
   return { deps, run }
 }
 
+// Where ouro-v2 sets no channel up itself; connect-telegram-on-v2.test.ts has the Mac.
+const platform = Object.getOwnPropertyDescriptor(process, "platform")!
+beforeEach(() => { Object.defineProperty(process, "platform", { ...platform, value: "linux" }) })
+
 afterEach(() => {
+  Object.defineProperty(process, "platform", platform)
   for (const root of roots.splice(0)) fs.rmSync(root, { recursive: true, force: true })})
 
 const working = (sense: string, over: object = {}) => ({ sense, ok: true, code: "sense_ok", says: "last heard 2m ago", runs_on: null, ...over })
@@ -297,7 +302,7 @@ describe("ouro connect search", () => {
   })
 
   it("reads --api-key-file only for search, and only on ouro-v2", async () => {
-    await expect(connect().connect("mail", "--api-key-file", "/dev/stdin")).rejects.toThrow("--api-key-file requires `ouro connect search`.")
+    await expect(connect().connect("mail", "--api-key-file", "/dev/stdin")).rejects.toThrow("--api-key-file requires `ouro connect search` or `ouro connect telegram`.")
     const { run } = cli(home({ ada: "v1" }), { promptSecret: async () => "" })
     await expect(run("connect", "search", "--agent", "ada", "--api-key-file", "/dev/stdin")).rejects.toMatchObject({ code: "usage", message: expect.stringContaining("run: ouro connect search --agent ada") })
     // On v1 the agent searches with Perplexity, so that is what `search` sets up.

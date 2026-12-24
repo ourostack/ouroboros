@@ -21,7 +21,7 @@ use std::path::Path;
 use std::time::{Duration, Instant};
 
 /// How long the new daemon has to answer.
-const COMES_BACK: Duration = Duration::from_secs(60);
+pub(crate) const COMES_BACK: Duration = Duration::from_secs(60);
 /// Rounds of tries at the senses that will not load.
 const SENSE_ROUNDS: u32 = 10;
 
@@ -47,7 +47,7 @@ pub(crate) fn nobody_there(error: &str) -> bool {
 }
 
 /// How many turns the daemon at `bundle` is running, or `None` when it is up and won't say.
-fn turns_running(bundle: &Path) -> Option<usize> {
+pub(crate) fn turns_running(bundle: &Path) -> Option<usize> {
     let Some(desc) = read_descriptor(bundle) else {
         return Some(0);
     };
@@ -58,12 +58,12 @@ fn turns_running(bundle: &Path) -> Option<usize> {
 }
 
 /// How long a daemon asked to stop has before it is stopped harder.
-const STOPS: Duration = Duration::from_secs(20);
+pub(crate) const STOPS: Duration = Duration::from_secs(20);
 
 /// Stops every daemon of `bundle` that outlived its LaunchAgent's `bootout`: someone ran them by
 /// hand, and one would hold the socket the new daemon needs. The one `daemon.json` names is asked
 /// first, so it ends well.
-fn stop_leftover(run: Runner<'_>, bundle: &Path, limit: Duration, pause: Duration) {
+pub(crate) fn stop_leftover(run: Runner<'_>, bundle: &Path, limit: Duration, pause: Duration) {
     let desc = read_descriptor(bundle);
     let left = || launchd::daemons(run, bundle, desc.as_ref().map(|desc| desc.pid));
     let found = left();
@@ -146,7 +146,7 @@ pub(crate) fn last_failure(bundle: &Path) -> Option<Diagnostic> {
 }
 
 /// Polls `done` until it answers true or `limit` passes; whether it did.
-fn wait(limit: Duration, pause: Duration, done: impl Fn() -> bool) -> bool {
+pub(crate) fn wait(limit: Duration, pause: Duration, done: impl Fn() -> bool) -> bool {
     let give_up = Instant::now() + limit;
     loop {
         if done() {
@@ -232,6 +232,12 @@ struct Restart<'a> {
     bundle: &'a Path,
     pause: Duration,
     comes_back: Duration,
+}
+
+/// Stops the daemon someone started without launchd, and starts it again.
+pub(crate) fn start_again(bundle: &Path) -> Result<(), String> {
+    stop_leftover(&launchd::system, bundle, STOPS, Duration::from_millis(500));
+    up(bundle)
 }
 
 /// Starts the daemon of `bundle` with this program, as `up` does for a person.
