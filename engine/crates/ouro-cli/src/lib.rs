@@ -28,6 +28,7 @@ mod memory;
 mod memory_cli;
 mod models_cli;
 mod ouro_update;
+mod previous;
 mod restart_cli;
 mod serve;
 mod serve_v1;
@@ -984,6 +985,18 @@ const COMMANDS: &[Command] = &[
         ],
         refusals: &["unsupported_target", "checksum_mismatch", "update_failed"],
         example: "ouro-v2 update --check --json",
+    },
+    Command {
+        name: "rollback",
+        aliases: &[],
+        summary: "Go back to the build the last update replaced, then restart each agent onto it; automatic updates wait 7 days, or until you run `ouro-v2 update`. For another release, run `ouro-v2 update --version <tag>`",
+        effect: AxEffect::Private,
+        read_only: false,
+        protocol: false,
+        args: &[],
+        flags: &[],
+        refusals: &["no_previous_build", "rollback_failed"],
+        example: "ouro-v2 rollback --json",
     },
     Command {
         name: "help",
@@ -3507,11 +3520,23 @@ fn execute(
         };
         let mut info = ouro_daemon::installation::current();
         info["tool"] = json!(TOOL_NAME);
+        if p.json
+            && let Ok(dir) = updater::default_install_dir()
+        {
+            let (kept, hold) =
+                previous::info(&dir, ouro_core::Clock::now_ms(&ouro_core::SystemClock));
+            info["previous"] = kept;
+            info["hold"] = hold;
+        }
         out.data = Some(info);
         return Ok(ExecResult::Outcome {
             outcome: Box::new(out),
             text,
         });
+    }
+
+    if p.command == "rollback" {
+        return Ok(previous::command());
     }
 
     if p.command == "update" {
@@ -3694,6 +3719,7 @@ fn execute(
                     ins.installed_binaries.len(),
                     ins.sha256
                 );
+                text.push_str(&previous::hold_says(&ins.held));
                 let mut out = OutcomeBuilder::done("update", &text);
                 out.target = Some(AxRef {
                     kind: "release".into(),

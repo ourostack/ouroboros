@@ -1065,6 +1065,14 @@ fn version_flag_reports_version_in_text_and_json_without_bundle() {
     assert_eq!(v["data"]["version"], cli_version());
     assert_eq!(v["data"]["commit"], commit);
     assert!(v["data"].get("on_main").is_some());
+    // What `rollback` would go back to: nothing here.
+    assert_eq!(v["data"]["previous"], Value::Null);
+    assert_eq!(v["data"]["hold"], Value::Null);
+    let back = call(&["rollback", "--json"]);
+    assert_eq!(back.exit, 1);
+    let error = &json_of(&back)["error"];
+    assert_eq!(error["code"], "no_previous_build");
+    assert!(error["fix"].as_str().unwrap().contains("update --version"));
 }
 
 #[test]

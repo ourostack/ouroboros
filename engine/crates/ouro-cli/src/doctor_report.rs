@@ -55,6 +55,10 @@ pub(crate) fn report(daemon: &Daemon, agent: &str, probe: bool) -> Value {
         daemon.bundle().agent.auto_update,
         installed.as_deref(),
         &crate::auto_update::read_state(),
+        crate::updater::default_install_dir()
+            .ok()
+            .and_then(|dir| crate::previous::hold(&dir, daemon.clock().now_ms()))
+            .as_ref(),
     );
     if !update.ok {
         data["ok"] = json!(false);
