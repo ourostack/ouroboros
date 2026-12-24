@@ -373,6 +373,25 @@ pub struct Delivered {
 }
 
 impl Delivered {
+    fn from_receipt(input: &Value, receipt: &Value) -> Option<Self> {
+        if receipt["delivered"] != true {
+            return None;
+        }
+        let field = |key: &str| {
+            receipt
+                .get(key)
+                .and_then(Value::as_str)
+                .or_else(|| input.get(key).and_then(Value::as_str))
+                .map(|v| v.trim().to_string())
+                .filter(|v| !v.is_empty())
+        };
+        Some(Self {
+            sense: field("sense")?,
+            conversation_id: field("conversation_id")?,
+            message_id: receipt["message_id"].as_str().map(str::to_string),
+        })
+    }
+
     /// Whether this delivery went to `sense`'s conversation `conversation_id`.
     pub fn is_to(&self, sense: &str, conversation_id: &str) -> bool {
         self.sense == sense.trim() && self.conversation_id == conversation_id.trim()
@@ -398,54 +417,41 @@ fn wrote_already(cfg: &mut TurnConfig, sent: &[Delivered]) {
 /// call whose result is a receipt saying `"delivered": true`. A failed send returns an error
 /// result, so it never counts.
 fn deliveries(turn: &[Message]) -> Vec<Delivered> {
+    send_results(turn)
+        .filter(|(_, _, error)| !error)
+        .filter_map(|(input, content, _)| {
+            Delivered::from_receipt(input, &serde_json::from_str(content).ok()?)
+        })
+        .collect()
+}
+
+/// A saved send's input (including its inline target), result and error flag.
+fn send_results(turn: &[Message]) -> impl Iterator<Item = (&Value, &str, bool)> {
     let mut calls: HashMap<&str, &Value> = HashMap::new();
-    let mut delivered = Vec::new();
-    for block in turn.iter().flat_map(|m| &m.content) {
-        match block {
-            ContentBlock::ToolUse { id, name, input } if name == "send_message" => {
-                calls.insert(id.as_str(), input);
+    turn.iter()
+        .flat_map(|m| &m.content)
+        .filter_map(move |block| match block {
+            ContentBlock::ToolUse { id, name, input } => {
+                // Providers can reuse an id on a later step, even for a different tool.
+                if name == "send_message" {
+                    calls.insert(id.as_str(), input);
+                } else {
+                    calls.remove(id.as_str());
+                }
+                None
             }
             ContentBlock::ToolResult {
                 tool_use_id,
                 content,
-                is_error: false,
+                is_error,
                 ..
-            } => {
-                let Some(input) = calls.get(tool_use_id.as_str()) else {
-                    continue;
-                };
-                let Ok(receipt) = serde_json::from_str::<Value>(content) else {
-                    continue;
-                };
-                if receipt.get("delivered").and_then(Value::as_bool) != Some(true) {
-                    continue;
-                }
-                let field = |key: &str| {
-                    receipt
-                        .get(key)
-                        .and_then(Value::as_str)
-                        .or_else(|| input.get(key).and_then(Value::as_str))
-                        .map(|v| v.trim().to_string())
-                        .filter(|v| !v.is_empty())
-                };
-                let (Some(sense), Some(conversation_id)) =
-                    (field("sense"), field("conversation_id"))
-                else {
-                    continue;
-                };
-                delivered.push(Delivered {
-                    sense,
-                    conversation_id,
-                    message_id: receipt
-                        .get("message_id")
-                        .and_then(Value::as_str)
-                        .map(str::to_string),
-                });
-            }
-            _ => {}
-        }
-    }
-    delivered
+            } => Some((
+                calls.remove(tool_use_id.as_str())?,
+                content.as_str(),
+                *is_error,
+            )),
+            _ => None,
+        })
 }
 
 struct SharedState {
@@ -5490,6 +5496,7 @@ impl Daemon {
             req,
             key,
             &history,
+            cut_off.as_ref().map(|(start, _)| *start),
             &mut evidence,
         ));
         let chat_history = Arc::new(chat_history::ChatHistory::new(
@@ -5516,12 +5523,12 @@ impl Daemon {
             &req.session,
             Arc::new(CompositeTools::new(vec![
                 rest.clone(),
-                self.tools_with_subagents(
+                rest.watch(self.tools_with_subagents(
                     shared,
                     &hooks,
                     self.subagent_turn_config(req, model_name, &evidence),
                     child_model,
-                ),
+                )),
                 Arc::clone(&chat_history) as Arc<dyn ToolExecutor>,
             ])),
         );
@@ -6096,12 +6103,14 @@ impl Daemon {
         };
         // The turn goes on under the board it started with; what came since is its news.
         let mut evidence = self.turn_evidence(req, false);
+        let opened = resume::opened(&history);
         let rest = Arc::new(rest::Rest::new(
             self,
             shared.arc.clone(),
             req,
             &answer.checkpoint_id,
             &history,
+            Some(opened),
             &mut evidence,
         ));
         let active_tools = self.with_experiments(
@@ -6109,17 +6118,16 @@ impl Daemon {
             &req.session,
             Arc::new(CompositeTools::new(vec![
                 rest.clone(),
-                self.tools_with_subagents(
+                rest.watch(self.tools_with_subagents(
                     shared,
                     &hooks,
                     self.subagent_turn_config(req, &model_name, &evidence),
                     child_model,
-                ),
+                )),
             ])),
         );
         // The resumed turn goes on under the evidence its own user message already carries.
         let mut cfg = self.conversation_turn_config(req, &model_name);
-        let opened = resume::opened(&history);
         wrote_already(&mut cfg, &deliveries(&history[opened..]));
         let log = self.log_sink();
         let model = SessionMediaExecutor::new(

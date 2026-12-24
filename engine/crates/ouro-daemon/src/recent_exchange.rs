@@ -11,6 +11,7 @@ use crate::{Daemon, read_session_history, session_history_path};
 use ouro_arc::ArcStore;
 use ouro_core::{ContentBlock, Message, Role};
 use ouro_mind::prompt::{neutralize_turn_context_tags, turn_context_of};
+use ouro_sense_host::identity::GroupChat;
 use ouro_sense_host::runner::is_silent_reply;
 use std::path::Path;
 
@@ -32,6 +33,8 @@ struct Said {
     from_agent: bool,
     who: String,
     at_ms: Option<u64>,
+    message_id: Option<String>,
+    inbound_key: Option<String>,
     text: String,
 }
 
@@ -92,7 +95,7 @@ pub fn render_recent_exchange(session: &str, messages: &[Message], now_ms: u64) 
             ),
             None => "time not recorded".to_string(),
         };
-        out.push_str(&format!("\n- {when}, {}: {}", s.who, s.text));
+        out.push_str(&format!("\n- {when}, {}: {}", s.who, one_line(&s.text)));
     }
     out
 }
@@ -125,6 +128,8 @@ fn plain_messages(
                     from_agent: true,
                     who: "you".into(),
                     at_ms: turn_at,
+                    message_id: None,
+                    inbound_key: None,
                     text: String::new(),
                 });
             }
@@ -156,25 +161,23 @@ fn plain_messages(
             out.pop();
             words = steer.trim().into();
         }
-        let text = one_line(if m.role == Role::User {
-            spoken(&words)
-        } else {
-            &words
-        });
         match m.role {
             Role::User => {
                 let evidence = context.map(evidence_of).unwrap_or_default();
                 turn_at = evidence.0;
-                if !text.is_empty() {
+                let text = spoken(&words);
+                if !text.trim().is_empty() {
                     out.push(Said {
                         from_agent: false,
                         who: evidence.1.unwrap_or_else(|| "them".to_string()),
                         at_ms: turn_at,
-                        text,
+                        message_id: evidence.2,
+                        inbound_key: crate::resume::turn_key(m).map(str::to_string),
+                        text: text.to_string(),
                     });
                 }
             }
-            Role::Assistant if !is_silent_reply(&text) => {
+            Role::Assistant if !is_silent_reply(&words) => {
                 let (who, at_ms) = if m.proactive_outbound {
                     // Recorded as `[you sent this via <how>] <text>`, outside any turn here.
                     ("you (sent on your own)".to_string(), None)
@@ -185,7 +188,9 @@ fn plain_messages(
                     from_agent: true,
                     who,
                     at_ms,
-                    text,
+                    message_id: None,
+                    inbound_key: None,
+                    text: words,
                 });
             }
             _ => {}
@@ -213,7 +218,7 @@ pub(crate) fn turn_taking(
     req: &crate::TurnRequest,
     agent: &str,
     now: u64,
-) -> (String, Vec<String>) {
+) -> (String, Vec<crate::rest::Owed>) {
     let mut said = plain_messages(history, req.reply_to.as_ref());
     let current = spoken(&req.message);
     if !req.clean_context && !current.trim().is_empty() {
@@ -221,9 +226,42 @@ pub(crate) fn turn_taking(
             from_agent: false,
             who: one_line(req.sender_name.as_deref().unwrap_or("someone")),
             at_ms: Some(now),
-            text: one_line(current),
+            message_id: req.reply_to.as_ref().and_then(|to| to.message_id.clone()),
+            inbound_key: req.inbound_key.clone(),
+            text: current.to_string(),
         });
     }
+    questions_in(&said, req.group.as_ref(), agent, now)
+}
+
+/// A continuation must start with the questions from before this turn's own sends.
+pub(crate) fn at_opening(
+    history: &[Message],
+    req: &crate::TurnRequest,
+    agent: &str,
+    now: u64,
+) -> Vec<crate::rest::Owed> {
+    let said = plain_messages(history, req.reply_to.as_ref());
+    // An approval carries a reply address but no roster. The saved opening still tells us
+    // whether this was a group, where only questions addressed to the agent are its own.
+    let without_roster = GroupChat::default();
+    let group = req.group.as_ref().or_else(|| {
+        let context = turn_context_of(history.last()?)?;
+        let is_group = context
+            .lines()
+            .take_while(|line| !line.starts_with("trust: "))
+            .any(|line| line == "chat: group" || line.starts_with("chat: group ("));
+        is_group.then_some(&without_roster)
+    });
+    questions_in(&said, group, agent, now).1
+}
+
+fn questions_in(
+    said: &[Said],
+    group: Option<&GroupChat>,
+    agent: &str,
+    now: u64,
+) -> (String, Vec<crate::rest::Owed>) {
     let mut questions = Vec::new();
     let recent_start = said.len().saturating_sub(20);
     let mut unanswered: usize = 0;
@@ -237,9 +275,10 @@ pub(crate) fn turn_taking(
         questions.retain(|(ask, target)| {
             !target.eq_ignore_ascii_case(&s.who) && (*target != "the room" || ask.who == s.who)
         });
+        let text = one_line(&s.text);
         let addressed = |name: &str| {
             let name = name.trim().to_lowercase();
-            let text = s.text.to_lowercase();
+            let text = text.to_lowercase();
             !name.is_empty()
                 && text.match_indices(&name).any(|(i, _)| {
                     let before = text[..i].trim();
@@ -251,12 +290,12 @@ pub(crate) fn turn_taking(
                         && !after.starts_with(char::is_alphanumeric)
                 })
         };
-        let target = if req.group.is_none() || addressed(agent) {
-            "you"
-        } else {
-            req.group
+        let target = if let Some(group) = group
+            && !addressed(agent)
+        {
+            group
+                .participants
                 .iter()
-                .flat_map(|g| &g.participants)
                 .map(|p| {
                     p.friend
                         .as_ref()
@@ -264,24 +303,28 @@ pub(crate) fn turn_taking(
                 })
                 .find(|name| addressed(name))
                 .unwrap_or("the room")
+        } else {
+            "you"
         };
         if target == "you" {
             unanswered = 0;
-        } else if target == "the room" && !s.text.contains(['?', '？']) {
+        } else if target == "the room" && !text.contains(['?', '？']) {
             unanswered = unanswered.saturating_sub(1);
         }
-        if !s.text.contains(['?', '？']) {
+        if !text.contains(['?', '？']) {
             continue;
         }
         questions.push((s, target));
     }
-    let owed: Vec<String> = questions
+    let owed: Vec<_> = questions
         .iter()
         .filter(|(_, target)| *target == "you")
-        .map(|(s, _)| format!("{}: {}", s.who, s.text))
+        .map(|(s, _)| {
+            crate::rest::Owed::new(s.message_id.clone(), s.inbound_key.clone(), &s.who, &s.text)
+        })
         .collect();
-    if req.group.is_none() {
-        return (alive(&said, now).unwrap_or_default(), owed);
+    if group.is_none() {
+        return (alive(said, now).unwrap_or_default(), owed);
     }
     let whose = questions.last().map_or_else(
         || "no open question".to_string(),
@@ -341,8 +384,8 @@ fn alive(said: &[Said], now: u64) -> Option<String> {
     ))
 }
 
-/// The `time_utc:` and `sender:` lines of a `<turn_context>` block.
-fn evidence_of(block: &str) -> (Option<u64>, Option<String>) {
+/// The time, sender and inline reply target from the harness's `<turn_context>` block.
+fn evidence_of(block: &str) -> (Option<u64>, Option<String>, Option<String>) {
     let line = |key: &str| {
         block
             .lines()
@@ -354,7 +397,10 @@ fn evidence_of(block: &str) -> (Option<u64>, Option<String>) {
         .map(|s| s.split(" (friend_id:").next().unwrap_or(s).trim())
         .filter(|s| !s.is_empty() && *s != "unknown" && !s.starts_with("friend_id:"))
         .map(str::to_string);
-    (at, who)
+    let id = line("message_id:")
+        .filter(|id| !id.is_empty())
+        .map(str::to_string);
+    (at, who, id)
 }
 
 /// `text` on one line, whitespace collapsed, look-alike harness tags made inert, and cut to
