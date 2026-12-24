@@ -10,7 +10,7 @@
 //! a session already read is in its history, so it is not shown again, except the last thing each
 //! chat was sent. The current session's own chat and sends are left off: its history holds them.
 
-use crate::heart::copies::Copies;
+use crate::heart::copies::{Copies, same_chat};
 use crate::heart::monitors;
 use crate::heart::obligations::{ASKED, DUE_SOON_MS, PROMISE_KINDS, due_ms, title, unkept};
 use crate::local_time;
@@ -632,6 +632,17 @@ impl<'a> Labels<'a> {
         }
         if ids.iter().any(|id| id == asked) {
             return Ok((asked.to_string(), Vec::new()));
+        }
+        // Another machine may write the same chat's id its own way.
+        let chat = |id: &str| {
+            let (transport, conv) = id.split_once(':').filter(|(_, c)| c.contains(';'))?;
+            Some((transport.to_string(), same_chat(conv).to_string()))
+        };
+        if let Some(id) = ids
+            .iter()
+            .find(|id| chat(asked).is_some_and(|c| chat(id) == Some(c)))
+        {
+            return Ok((id.clone(), Vec::new()));
         }
         let flat = |s: &str| {
             let words: Vec<&str> = s.split_whitespace().collect();
