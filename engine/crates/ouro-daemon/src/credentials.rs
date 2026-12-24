@@ -982,7 +982,9 @@ $blob = [Security.Cryptography.ProtectedData]::Protect($payload, $null, [Securit
     let fixture = b"synthetic vault unlock";
     let sealed = output_before(
         &mut protect,
-        Instant::now() + std::time::Duration::from_secs(30),
+        // Not what is tested: on a busy runner PowerShell once took over 30 seconds to start. Lane
+        // new-mac-installs-its-own-tools chose five minutes on 2026-12-24, only to end a hang.
+        Instant::now() + std::time::Duration::from_secs(300),
         64 * 1024,
         Zeroizing::new(fixture.to_vec()),
     )
