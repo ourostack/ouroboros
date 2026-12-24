@@ -487,12 +487,16 @@ describe("captureV2Command", () => {
     expect(await captureV2Command(["status"], { ...lookup, withinMs: 200 })).toMatchObject({ exitCode: null })
   })
 
-  it("lets a slow one finish by itself when asked to", async () => {
-    const lookup = install("#!/bin/sh\nsleep 1\nps -o pgid= -p $$ > \"$(dirname \"$0\")/group\"\necho $$ > \"$(dirname \"$0\")/done\"\n")
-    expect(await captureV2Command(["run-turn"], { ...lookup, withinMs: 200, leaveRunning: true })).toMatchObject({ exitCode: null })
-    await vi.waitFor(() => expect(fs.readFileSync(path.join(home, "done"), "utf-8").trim()).not.toBe(""), { timeout: 15_000 })
+  it("lets a slow one finish by itself when asked to, and keeps what it goes on to print", async () => {
+    const lookup = install("#!/bin/sh\nsleep 1\necho \"$$ $(ps -o pgid= -p $$)\"\necho late >&2\n")
+    const answer = await captureV2Command(["run-turn"], { ...lookup, withinMs: 200, leaveRunning: true })
+    expect(answer).toMatchObject({ exitCode: null })
+    const dir = answer!.outputDir!
+    homes.push(dir)
+    await vi.waitFor(() => expect(fs.readFileSync(path.join(dir, "err"), "utf-8")).toBe("late\n"), { timeout: 15_000 })
     // Its own process group, so ending the caller's launchd job doesn't end the turn.
-    expect(fs.readFileSync(path.join(home, "group"), "utf-8").trim()).toBe(fs.readFileSync(path.join(home, "done"), "utf-8").trim())
+    const [pid, group] = fs.readFileSync(path.join(dir, "out"), "utf-8").trim().split(/\s+/)
+    expect(group).toBe(pid)
   })
 
   it("reads a signal as a failure, and says when it can't start or isn't there", async () => {

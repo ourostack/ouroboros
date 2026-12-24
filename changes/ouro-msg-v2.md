@@ -1,1 +1,1 @@
-`ouro msg` reaches agents that run on ouro-v2 and prints their reply, whether the agent is running or stopped. It used to refuse, or leave the message in a queue nobody reads. An answer that takes over 45 seconds goes on by itself, and `ouro msg` says where to read it.
+`ouro msg` reaches agents that run on ouro-v2 and prints their reply, whether the agent is running or stopped. It used to refuse, or leave the message in a queue nobody reads. An answer that takes over 45 seconds goes on by itself, and `ouro msg` prints the command that reads it.
