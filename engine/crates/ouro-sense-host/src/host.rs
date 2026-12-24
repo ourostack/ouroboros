@@ -973,6 +973,7 @@ impl Host {
     ) -> Result<Relayed, String> {
         self.check_unprompted(sense_id)?;
         let transport = self.unprompted_transport(sense_id);
+        let conversation_id = &self.address_now(&transport, conversation_id);
         let ck = conv_key(&transport, conversation_id);
         let key = format!("{sense_id}:{transport}:{}", handed.journal_key());
         let unread = |e| format!("could not read the hand-off journal: {e}");
@@ -4400,11 +4401,24 @@ impl Host {
             return Err("idempotency_key must not be empty".into());
         }
         self.check_unprompted(sense_id)?;
+        let transport = self.unprompted_transport(sense_id);
+        // A send tried before keeps the address it was journaled with, so its key still matches.
+        let kept = self
+            .inner
+            .store
+            .get_side_effect_and_payload(idempotency_key);
+        let kept = kept.ok().and_then(|(_, sent)| sent);
+        let conversation_id = match kept {
+            Some(sent) if sent.payload["conversation_id"] == conversation_id => {
+                conversation_id.into()
+            }
+            _ => self.address_now(&transport, conversation_id),
+        };
         let link = self.link_for(sense_id).map_err(|e| e.to_string())?;
         if attachments.is_empty()
             && let Some((message_id, ago_ms)) = self.sent_recently(
-                &self.unprompted_transport(sense_id),
-                conversation_id,
+                &transport,
+                &conversation_id,
                 in_reply_to,
                 text,
                 idempotency_key,
@@ -4433,8 +4447,8 @@ impl Host {
         let params = OutboundParams {
             meta: SenseLink::blank_meta(),
             idempotency_key: idempotency_key.into(),
-            transport: self.unprompted_transport(sense_id),
-            conversation_id: conversation_id.into(),
+            transport,
+            conversation_id,
             thread_id: None,
             in_reply_to: in_reply_to.map(str::to_string),
             kind: OutboundKind::Message,
@@ -4469,6 +4483,12 @@ impl Host {
             return None;
         }
         let now = self.now();
+        let mut conversations = vec![sql_text(conversation_id)];
+        if transport == "a2a" {
+            // The same chat, from before the peer changed its key.
+            let past = self.inner.friends.past_dids(conversation_id);
+            conversations.extend(past.iter().map(|did| sql_text(did)));
+        }
         let sql = format!(
             "SELECT json_extract(j.receipt, '$.external_message_id') AS message_id, \
              j.attempted_at_ms AS at FROM side_effect_journal j \
@@ -4476,7 +4496,7 @@ impl Host {
              WHERE j.action = {action} AND j.receipt IS NOT NULL \
              AND j.idempotency_key <> {key} AND j.attempted_at_ms >= {since} \
              AND json_extract(p.payload, '$.transport') = {transport} \
-             AND json_extract(p.payload, '$.conversation_id') = {conversation} \
+             AND json_extract(p.payload, '$.conversation_id') IN ({conversations}) \
              AND coalesce(json_extract(p.payload, '$.in_reply_to'), '') = {answers} \
              AND (trim(json_extract(p.payload, '$.text'), ' ' || char(9, 10, 13)) = {text} \
              OR instr(json_extract(p.payload, '$.text'), {marked}) = 1) \
@@ -4485,7 +4505,7 @@ impl Host {
             key = sql_text(idempotency_key),
             since = now.saturating_sub(REPEAT_WINDOW_MS),
             transport = sql_text(transport),
-            conversation = sql_text(conversation_id),
+            conversations = conversations.join(", "),
             answers = sql_text(answers),
             text = sql_text(text),
             marked = sql_text(&format!("{text}{RAN_MARK}")),
@@ -4574,6 +4594,15 @@ impl Host {
             return Err(format!("sense `{sense_id}` is paused"));
         }
         Ok(())
+    }
+
+    /// Where a message for `conversation_id` goes: a peer's chat is its DID, so one kept from
+    /// before the peer changed its key (a reminder's target, an old session) leads to its chat now.
+    fn address_now(&self, transport: &str, conversation_id: &str) -> String {
+        (transport == "a2a")
+            .then(|| self.inner.friends.current_did(conversation_id))
+            .flatten()
+            .unwrap_or_else(|| conversation_id.into())
     }
 
     /// The transport a message the agent sends unprompted through `sense_id` goes out on: the

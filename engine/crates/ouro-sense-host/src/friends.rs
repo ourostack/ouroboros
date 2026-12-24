@@ -166,6 +166,29 @@ pub trait FriendDirectory: Send + Sync {
         self.lookup_in_tenant(transport, external_id, None)
     }
 
+    /// The DID an agent signs with now, when `external_id` is one it signed with before: where to
+    /// write to it, and whose old chat that is. Never who a message is from, which is
+    /// [`Self::lookup`]'s to say.
+    fn current_did(&self, _external_id: &str) -> Option<String> {
+        None
+    }
+
+    /// The DIDs the agent `external_id` signed with before.
+    fn past_dids(&self, _external_id: &str) -> Vec<String> {
+        Vec::new()
+    }
+
+    /// Whom a chat or a message of the past was with, also under a DID they have since retired.
+    fn lookup_past(
+        &self,
+        transport: &str,
+        external_id: &str,
+        tenant: Option<&str>,
+    ) -> Option<FriendRecord> {
+        self.lookup_in_tenant(transport, external_id, tenant)
+            .or_else(|| self.lookup(transport, &self.current_did(external_id)?))
+    }
+
     /// Every record the directory holds.
     fn records(&self) -> Vec<FriendRecord>;
 
@@ -245,6 +268,14 @@ impl FriendDirectory for BundleFriends {
                 .iter()
                 .any(|e| e.matches(transport, external_id, tenant))
         })
+    }
+
+    fn current_did(&self, external_id: &str) -> Option<String> {
+        ouro_sense_sdk::current_did(&self.dir, external_id)
+    }
+
+    fn past_dids(&self, external_id: &str) -> Vec<String> {
+        ouro_sense_sdk::past_dids(&self.dir, external_id)
     }
 
     fn records(&self) -> Vec<FriendRecord> {

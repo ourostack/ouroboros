@@ -612,7 +612,8 @@ impl<'a> Labels<'a> {
     }
 
     pub(crate) fn person(&self, transport: &str, external_id: &str) -> Option<String> {
-        self.friends.lookup(transport, external_id).map(|f| f.name)
+        let friend = self.friends.lookup_past(transport, external_id, None);
+        friend.map(|f| f.name)
     }
 
     /// Who the chat `conv` on `transport` is with; `None` for a group without a name, and when
@@ -625,10 +626,7 @@ impl<'a> Labels<'a> {
                 group: true,
             }),
             (None, Some(ext), tenant) => Some(
-                match self
-                    .friends
-                    .lookup_in_tenant(transport, &ext, tenant.as_deref())
-                {
+                match self.friends.lookup_past(transport, &ext, tenant.as_deref()) {
                     Some(friend) => SessionWith::friend(friend),
                     None => SessionWith {
                         name: ext,

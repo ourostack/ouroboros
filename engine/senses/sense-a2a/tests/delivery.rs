@@ -24,11 +24,11 @@ use std::time::{Duration, Instant};
 use zeroize::Zeroizing;
 
 /// What a mock server was sent, as JSON.
-type Log = Arc<Mutex<Vec<Value>>>;
+pub(crate) type Log = Arc<Mutex<Vec<Value>>>;
 
 /// A peer that answers requests in order from `script`. `$ID` in an answer becomes the
 /// request's JSON-RPC id, so the answer is the peer's reply to that very request.
-fn peer(script: Vec<(u16, &str)>) -> (String, Log) {
+pub(crate) fn peer(script: Vec<(u16, &str)>) -> (String, Log) {
     let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
     let addr = server.server_addr().to_ip().unwrap();
     let mut script: VecDeque<(u16, String)> = script
@@ -112,7 +112,7 @@ pub(crate) fn message(conversation_id: &str, key: &str) -> OutboundParams {
 }
 
 /// The sealed envelope a direct request carried.
-fn sealed_in(request: &Value) -> &Value {
+pub(crate) fn sealed_in(request: &Value) -> &Value {
     &request["params"]["message"]["parts"][0]["data"]
 }
 

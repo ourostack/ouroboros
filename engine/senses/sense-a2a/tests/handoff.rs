@@ -1,9 +1,14 @@
 use ouro_sense_sdk::testing::MockHost;
-use ouro_sense_sdk::{Frame, Limits, NullSink, SenseHandler, method, now_ms};
-use sense_a2a::crypto::{A2AIdentity, FriendsKind, format_iso8601_utc_ms, seal_envelope};
+use ouro_sense_sdk::{
+    Frame, Limits, NullSink, RpcError, SenseHandler, code, current_did, method, now_ms, past_dids,
+};
+use sense_a2a::crypto::{
+    A2AIdentity, FriendsKind, SealedEnvelope, format_iso8601_utc_ms, open_sealed_envelope,
+    seal_envelope,
+};
 use sense_a2a::handoff::{KeyHandoff, PeerFiles, follow, keep_own_handoff, own_handoffs};
 use sense_a2a::seen::MemorySeenLedger;
-use sense_a2a::{A2AConfig, A2ASense, PeerEndpoint, load_peers_file};
+use sense_a2a::{A2AConfig, A2ASense, load_peers_file};
 use serde_json::{Value, json};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -175,6 +180,20 @@ fn a_failed_move_is_finished_by_the_next_message() {
     assert!(bundle.holds(&new.did));
 }
 
+#[test]
+fn an_old_did_listed_beside_the_new_one_is_dropped() {
+    let [old, new] = ids();
+    let bundle = Bundle::new(&old.did, "family");
+    let file = bundle.files.peers_file.clone().unwrap();
+    let peer = |did: &str| json!({"did": did, "url": "http://127.0.0.1:1"});
+    let both = json!({"peers": [peer(&old.did), peer(&new.did)]});
+    std::fs::write(&file, both.to_string()).unwrap();
+    let carried = json!([KeyHandoff::sign(&old, &new, &at(0))]);
+    follow(&bundle.files, &new.did, &carried).unwrap();
+    let listed = load_peers_file(&file).unwrap();
+    assert_eq!(listed.keys().collect::<Vec<_>>(), [&new.did]);
+}
+
 #[cfg(unix)]
 #[test]
 fn a_private_peers_file_stays_private() {
@@ -264,52 +283,329 @@ fn an_agents_own_handoffs_stay_in_order_when_its_clock_goes_back() {
     assert_eq!(std::fs::read_to_string(&file).unwrap(), "{");
 }
 
+/// A running agent with the key `id` and the replay ledger `seen`, and the daemon it talks to.
+fn start(cfg: A2AConfig, id: &A2AIdentity, seen: &Arc<MemorySeenLedger>) -> (MockHost, A2ASense) {
+    let (host, connector) = MockHost::new("token", Limits::default(), true);
+    let sense = A2ASense::start(
+        cfg,
+        "token",
+        id.clone(),
+        Arc::clone(seen) as _,
+        None,
+        Arc::new(connector),
+        Arc::new(NullSink),
+    )
+    .unwrap();
+    assert!(sense.client().wait_connected(Duration::from_secs(5)));
+    (host, sense)
+}
+
+fn config() -> A2AConfig {
+    A2AConfig::new("agent", "127.0.0.1:0", "http://127.0.0.1:1")
+}
+
+/// An agent that knows a trusted peer as `did` at `url`, by the records in `bundle`.
+fn knowing(bundle: &Bundle, did: &str, url: &str) -> A2AConfig {
+    let mut cfg = config();
+    cfg.peer_files = Some(bundle.files.clone());
+    let peer = crate::delivery::endpoint(did, Some(url));
+    cfg.peers.insert(did.into(), peer);
+    cfg
+}
+
+fn url_of(sense: &A2ASense) -> String {
+    format!("http://{}/", sense.local_addr().unwrap())
+}
+
+fn send(from: &A2ASense, did: &str, key: &str) -> Result<(), RpcError> {
+    let sent = from.handler().outbound(crate::delivery::message(did, key));
+    sent.map(|_| ())
+}
+
+/// The senders of the messages that reached the daemon, `count` of them and no more.
+fn arrived(host: &MockHost, count: usize) -> Vec<String> {
+    let next = |wait| host.recv_method(method::INBOUND, wait);
+    let senders = (0..count).map(|_| match next(Duration::from_secs(5)) {
+        Some(Frame::Request { params, .. }) => params["sender_external_id"].to_string(),
+        other => panic!("the message should reach the host, not {other:?}"),
+    });
+    let senders = senders.collect();
+    assert!(next(Duration::from_millis(300)).is_none(), "one too many");
+    senders
+}
+
 /// Two v2 agents over HTTP: one changed its key, and its next message reaches the other as itself.
 #[test]
 fn a_message_sent_after_a_key_change_brings_the_handoff() {
     let [them, old, new] = ids();
     let bundle = Bundle::new(&old.did, "family");
-    let start = |cfg: A2AConfig, id: &A2AIdentity| {
-        let (host, connector) = MockHost::new("token", Limits::default(), true);
-        let seen = Arc::new(MemorySeenLedger::default());
-        let sense = A2ASense::start(
-            cfg,
-            "token",
-            id.clone(),
-            seen,
-            None,
-            Arc::new(connector),
-            Arc::new(NullSink),
-        )
-        .unwrap();
-        assert!(sense.client().wait_connected(Duration::from_secs(5)));
-        (host, sense)
-    };
-    let mut cfg = A2AConfig::new("them", "127.0.0.1:0", "http://127.0.0.1:1");
+    let mut cfg = config();
     cfg.peer_files = Some(bundle.files.clone());
-    let (their_host, theirs) = start(cfg, &them);
+    let (their_host, theirs) = start(cfg, &them, &Arc::default());
 
-    let mut cfg = A2AConfig::new("me", "127.0.0.1:0", "http://127.0.0.1:1");
-    cfg.own_handoffs = vec![KeyHandoff::sign(&old, &new, &at(0))];
-    cfg.peers.insert(
-        them.did.clone(),
-        PeerEndpoint {
-            peer_did: them.did.clone(),
-            direct_url: Some(format!("http://{}/", theirs.local_addr().unwrap())),
-            name: None,
-        },
+    let mut cfg = knowing(
+        &Bundle::new(&them.did, "family"),
+        &them.did,
+        &url_of(&theirs),
     );
-    let (_my_host, mine) = start(cfg, &new);
-    mine.handler()
-        .outbound(crate::delivery::message(&them.did, "k1"))
-        .unwrap();
-    let Some(Frame::Request { params, .. }) =
-        their_host.recv_method(method::INBOUND, Duration::from_secs(5))
-    else {
-        panic!("the message should reach the host");
-    };
-    assert_eq!(params["sender_external_id"], new.did);
+    cfg.own_handoffs = vec![KeyHandoff::sign(&old, &new, &at(0))];
+    let (_my_host, mine) = start(cfg, &new, &Arc::default());
+    send(&mine, &them.did, "k1").unwrap();
+    assert_eq!(arrived(&their_host, 1), [json!(new.did).to_string()]);
     assert!(bundle.holds(&new.did));
     mine.stop();
     theirs.stop();
+}
+
+/// The peer speaks first, two changes behind, and then goes on using the DID it knew.
+#[test]
+fn a_peer_that_speaks_first_or_uses_the_old_did_is_heard() {
+    let [me, first, second, third] = ids();
+    let mut cfg = config();
+    cfg.own_handoffs = vec![
+        KeyHandoff::sign(&first, &second, &at(0)),
+        KeyHandoff::sign(&second, &third, &at(1)),
+    ];
+    // Only the newest key is left, so what arrives was sealed to it.
+    let (their_host, changed) = start(cfg, &third, &Arc::default());
+    let bundle = Bundle::new(&first.did, "family");
+    let cfg = knowing(&bundle, &first.did, &url_of(&changed));
+    let (_host, mine) = start(cfg, &me, &Arc::default());
+
+    send(&mine, &first.did, "k1").unwrap();
+    arrived(&their_host, 1);
+    assert!(bundle.holds(&third.did));
+    assert!(mine.handler().knows(&third.did) && !mine.handler().knows(&first.did));
+    let peers = load_peers_file(bundle.files.peers_file.as_ref().unwrap()).unwrap();
+    assert_eq!(peers.keys().collect::<Vec<_>>(), [&third.did]);
+
+    // A message, and the answer to a turn that began before the change.
+    send(&mine, &first.did, "k2").unwrap();
+    send(&mine, &first.did, "out:k3").unwrap();
+    arrived(&their_host, 2);
+    mine.stop();
+    changed.stop();
+}
+
+/// The changed agent took the message under its old key and its answer was lost. The sender starts
+/// again and tries again, which leads it to the new key.
+#[test]
+fn a_message_taken_before_the_change_is_not_taken_again_after_it() {
+    let [me, old, new] = ids();
+    let bundle = Bundle::new(&old.did, "family");
+    let seen = Arc::default();
+    let (their_host, before) = start(config(), &old, &seen);
+    let (_host, mine) = start(
+        knowing(&bundle, &old.did, &url_of(&before)),
+        &me,
+        &Arc::default(),
+    );
+    send(&mine, &old.did, "k1").unwrap();
+    arrived(&their_host, 1);
+    mine.stop();
+    before.stop();
+
+    let mut cfg = config();
+    cfg.own_handoffs = vec![KeyHandoff::sign(&old, &new, &at(0))];
+    let (their_host, after) = start(cfg, &new, &seen);
+    let (_host, mine) = start(
+        knowing(&bundle, &old.did, &url_of(&after)),
+        &me,
+        &Arc::default(),
+    );
+    send(&mine, &old.did, "k1").unwrap();
+    assert!(bundle.holds(&new.did));
+    arrived(&their_host, 0);
+    send(&mine, &old.did, "k2").unwrap();
+    arrived(&their_host, 1);
+    mine.stop();
+    after.stop();
+}
+
+/// The other way round: the changed agent sent it under its old key, and tries again under the new.
+#[test]
+fn a_message_sent_before_the_change_is_not_taken_again_after_it() {
+    let [them, old, new] = ids();
+    let bundle = Bundle::new(&old.did, "family");
+    let (their_host, theirs) = {
+        let cfg = knowing(&bundle, &old.did, "http://127.0.0.1:1");
+        start(cfg, &them, &Arc::default())
+    };
+    let mine = Bundle::new(&them.did, "family");
+    let cfg = || knowing(&mine, &them.did, &url_of(&theirs));
+    let (_host, before) = start(cfg(), &old, &Arc::default());
+    send(&before, &them.did, "k1").unwrap();
+    arrived(&their_host, 1);
+    before.stop();
+
+    let mut changed = cfg();
+    changed.own_handoffs = vec![KeyHandoff::sign(&old, &new, &at(0))];
+    let (_host, after) = start(changed, &new, &Arc::default());
+    send(&after, &them.did, "k1").unwrap();
+    assert!(bundle.holds(&new.did));
+    arrived(&their_host, 0);
+    send(&after, &them.did, "k2").unwrap();
+    arrived(&their_host, 1);
+    after.stop();
+    theirs.stop();
+}
+
+/// Someone else answers at the peer's address, with a refusal of its own making.
+#[test]
+fn an_impostors_refusal_moves_nothing_and_is_sent_nothing_more() {
+    let [me, old, new, thief, friend, friend_now] = ids();
+    let mut forged = KeyHandoff::sign(&thief, &new, &at(0));
+    forged.old_did = old.did.clone();
+    let mut renamed = KeyHandoff::sign(&old, &new, &at(0));
+    renamed.new_did = thief.did.clone();
+    let others = KeyHandoff::sign(&friend, &friend_now, &at(0));
+    let own = KeyHandoff::sign(&friend, &thief, &at(0));
+    let nothing = json!("no list");
+    let said = [
+        json!([forged]),
+        json!([renamed]),
+        json!([own]),
+        json!([others]),
+        nothing,
+    ];
+    for (n, handoffs) in said.into_iter().enumerate() {
+        let refusal = refusal(&handoffs);
+        let (url, asked) = crate::delivery::peer(vec![(401, &refusal), (401, &refusal)]);
+        let bundle = Bundle::new(&old.did, "family");
+        // Another trusted peer, whose real change the impostor passes on.
+        if n == 3 {
+            bundle.friend("other", &friend.did, "family");
+        }
+        let (_host, mine) = start(knowing(&bundle, &old.did, &url), &me, &Arc::default());
+        let why = send(&mine, &old.did, "k1").unwrap_err();
+        assert_eq!(why.code, code::TERMINAL, "{handoffs}: {}", why.message);
+        assert!(bundle.holds(&old.did), "{handoffs}");
+        assert!(mine.handler().knows(&old.did));
+        assert_eq!(asked.lock().unwrap().len(), 1, "{handoffs}");
+        mine.stop();
+    }
+    // A peer below Friend is not followed either, whatever it signed.
+    let signed = refusal(&json!([KeyHandoff::sign(&old, &new, &at(0))]));
+    let (url, asked) = crate::delivery::peer(vec![(401, &signed)]);
+    let bundle = Bundle::new(&old.did, "acquaintance");
+    let (_host, mine) = start(knowing(&bundle, &old.did, &url), &me, &Arc::default());
+    assert!(send(&mine, &old.did, "k1").is_err());
+    assert!(bundle.holds(&old.did));
+    assert_eq!(asked.lock().unwrap().len(), 1);
+    mine.stop();
+}
+
+/// What a changed agent answers a message it can't open.
+fn refusal(handoffs: &Value) -> String {
+    let error = json!({"code": -32001, "message": "unseal_failed",
+        "data": {"keyHandoffs": handoffs}});
+    let id = json!({"jsonrpc": "2.0", "id": "$ID", "error": error}).to_string();
+    id.replace(r#""$ID""#, "$ID")
+}
+
+/// Refused again under the new key, the sender stops, and only the new key could open the second.
+#[test]
+fn a_message_is_sent_to_the_new_key_only_once_and_never_again_to_the_old() {
+    let [me, old, new, newer] = ids();
+    let one = KeyHandoff::sign(&old, &new, &at(0));
+    let two = KeyHandoff::sign(&new, &newer, &at(1));
+    let first = refusal(&json!([one]));
+    let second = refusal(&json!([one, two]));
+    let (url, asked) = crate::delivery::peer(vec![(401, &first), (401, &second)]);
+    let bundle = Bundle::new(&old.did, "friend");
+    let (_host, mine) = start(knowing(&bundle, &old.did, &url), &me, &Arc::default());
+    assert!(send(&mine, &old.did, "k1").is_err());
+    let asked = asked.lock().unwrap();
+    let opens = |n: usize, id: &A2AIdentity| {
+        let sealed = crate::delivery::sealed_in(&asked[n]).clone();
+        let sealed: SealedEnvelope = serde_json::from_value(sealed).unwrap();
+        open_sealed_envelope(&sealed, id).is_ok()
+    };
+    assert_eq!(asked.len(), 2);
+    assert!(opens(0, &old) && opens(1, &new) && !opens(1, &old));
+    mine.stop();
+}
+
+/// Someone has the peer's old key. Once the real change was followed, that key counts for nothing.
+#[test]
+fn a_stolen_old_key_moves_nothing_after_the_real_change_was_followed() {
+    let [me, old, new, thief] = ids();
+    let bundle = Bundle::new(&old.did, "family");
+    let real = KeyHandoff::sign(&old, &new, &at(0));
+    let theirs = KeyHandoff::sign(&old, &thief, &at(1));
+    follow(&bundle.files, &new.did, &json!([real])).unwrap();
+    for carried in [json!([theirs]), json!([real, theirs])] {
+        assert_eq!(follow(&bundle.files, &thief.did, &carried), Ok(None));
+        assert!(bundle.holds(&new.did));
+    }
+    let friends = bundle.files.bundle.join("friends");
+    assert_eq!(current_did(&friends, &old.did), Some(new.did.clone()));
+    assert_eq!(past_dids(&friends, &new.did), vec![old.did.clone()]);
+
+    // Nor does the sense vouch for a message the old key signs.
+    let mut cfg = knowing(&bundle, &new.did, "http://127.0.0.1:1");
+    cfg.own_handoffs = vec![];
+    let (host, mine) = start(cfg, &me, &Arc::default());
+    let to_me = knowing(&Bundle::new(&me.did, "family"), &me.did, &url_of(&mine));
+    let (_thiefs_host, stolen) = start(to_me, &old, &Arc::default());
+    send(&stolen, &me.did, "k1").unwrap();
+    let Some(Frame::Request { params, .. }) =
+        host.recv_method(method::INBOUND, Duration::from_secs(5))
+    else {
+        panic!("the daemon judges it");
+    };
+    assert_eq!(params["sender_external_id"], old.did);
+    assert!(params["transport_meta"].get("peer").is_none());
+    stolen.stop();
+    mine.stop();
+}
+
+/// Signatures can't tell which of two changes is real, so the first one heard wins. The way back
+/// is the one in docs/a2a-relay.md: put the real DID in place of the thief's in both files.
+#[test]
+fn a_thief_heard_first_is_followed_until_the_owner_puts_the_real_did_back() {
+    let [old, new, thief] = ids();
+    let bundle = Bundle::new(&old.did, "family");
+    let real = json!([KeyHandoff::sign(&old, &new, &at(0))]);
+    let theirs = json!([KeyHandoff::sign(&old, &thief, &at(1))]);
+    assert!(
+        follow(&bundle.files, &thief.did, &theirs)
+            .unwrap()
+            .is_some()
+    );
+    assert_eq!(follow(&bundle.files, &new.did, &real), Ok(None));
+    assert!(bundle.holds(&thief.did));
+
+    let peers = bundle.files.peers_file.clone().unwrap();
+    for file in [bundle.friend_file("peer"), peers.clone()] {
+        let text = std::fs::read_to_string(&file).unwrap();
+        std::fs::write(&file, text.replace(&thief.did, &new.did)).unwrap();
+    }
+    assert_eq!(follow(&bundle.files, &thief.did, &theirs), Ok(None));
+    assert!(bundle.holds(&new.did));
+    assert!(load_peers_file(&peers).unwrap().contains_key(&new.did));
+    let friends = bundle.files.bundle.join("friends");
+    assert_eq!(current_did(&friends, &old.did), Some(new.did.clone()));
+}
+
+/// A record someone edited by hand still answers, and never with a DID nobody is known by.
+#[test]
+fn a_retired_did_leads_only_to_one_a_record_holds() {
+    let dir = tempfile::tempdir().unwrap();
+    let write = |record: Value| {
+        std::fs::write(dir.path().join("peer.json"), record.to_string()).unwrap();
+    };
+    std::fs::write(dir.path().join("notes.txt"), "not a record").unwrap();
+    std::fs::write(dir.path().join("broken.json"), "{").unwrap();
+    let ids = json!([{"provider": "a2a", "externalId": "c"}]);
+    write(json!({"externalIds": ids, "retiredDids": {"a": "b", "b": "c"}}));
+    assert_eq!(current_did(dir.path(), "a").as_deref(), Some("c"));
+    assert_eq!(past_dids(dir.path(), "c"), ["b", "a"]);
+    assert_eq!(current_did(dir.path(), "c"), None);
+    // Round in a circle, to a DID no record holds, and from one in use.
+    write(json!({"externalIds": ids, "retiredDids": {"a": "b", "b": "a", "x": "y", "c": "x"}}));
+    for did in ["a", "b", "x", "c"] {
+        assert_eq!(current_did(dir.path(), did), None, "{did}");
+    }
+    assert_eq!(past_dids(dir.path(), "a"), ["b", "a"]);
 }

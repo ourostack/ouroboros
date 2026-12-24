@@ -1118,3 +1118,154 @@ fn a_message_to_another_agent_says_what_its_turn_ran() {
     // A person gets the words alone.
     assert!(!world.inbound("dm", "hi").contains("[harness: before"));
 }
+
+/// Sends one message, about the mast to its first address and about the boat to its second, then
+/// ends its turn.
+struct Reports(&'static str, &'static str);
+
+impl ModelExecutor for Reports {
+    fn complete(&self, r: &ModelRequest, _: &CancelToken) -> Result<ModelStream, ModelError> {
+        let sent = r.messages.last().is_some_and(|m| {
+            m.role == Role::User
+                && m.content
+                    .iter()
+                    .any(|b| matches!(b, ouro_core::ContentBlock::ToolResult { .. }))
+        });
+        let (block, stop) = if sent {
+            let done = ouro_core::ContentBlock::text("Reported.");
+            (done, ouro_core::StopReason::EndTurn)
+        } else {
+            let mast = |m: &ouro_core::Message| m.text().contains("how the mast is");
+            let mast = r.messages.iter().any(mast);
+            let text = format!("The {} is painted.", if mast { "mast" } else { "boat" });
+            let to = if mast { self.0 } else { self.1 };
+            let call = json!({"sense": "a2a", "conversation_id": to, "text": text});
+            let call = ouro_core::ContentBlock::tool_use("report-1", "send_message", call);
+            (call, ouro_core::StopReason::ToolUse)
+        };
+        let events = [
+            ouro_core::ModelEvent::Block(block),
+            ouro_core::ModelEvent::Stop(stop),
+        ];
+        Ok(Box::new(events.into_iter().map(Ok)))
+    }
+}
+
+/// A peer that changed its key is the same chat: what was said before is there, and what was
+/// addressed to the old DID goes to the new one. The old key itself is nobody's.
+#[test]
+fn a_peer_that_changed_its_key_keeps_its_chat_and_its_old_address() {
+    const NOW: &str = "did:key:z6MkBiscuitNow";
+    let world = World::new();
+    let host = world.daemon.sense_host().unwrap();
+    let (_, token) = ensure_sense_token(&world.root, "a2a").unwrap();
+    let outbox = Arc::new(Outbox::default());
+    let plugin = connect(&host, "a2a", &token, Arc::clone(&outbox));
+    let says = |did: &str, text: &str, listed: bool| {
+        let inbound = InboundParams {
+            idempotency_key: world.next_key("a2a"),
+            transport: "a2a".into(),
+            conversation_id: did.into(),
+            thread_id: None,
+            sender_external_id: did.into(),
+            sent_at: 1_000,
+            content_blocks: vec![ContentBlock::Text { text: text.into() }],
+            attachments: vec![],
+            transport_meta: json!({"peer": listed}),
+        };
+        let accepted = plugin.send_inbound(&inbound).unwrap().accepted;
+        assert!(host.wait_idle(WAIT));
+        accepted
+    };
+    assert!(says(PEER, "The gate code is plum.", true));
+    outbox.wait_for(1);
+    let hello = |did: &str, key: &str| host.send_proactive("a2a", did, "Hello.", key);
+    let first = hello(PEER, "hello-1");
+    assert!(first.is_ok(), "{first:?}");
+
+    // As sense-a2a leaves the record once it followed the change.
+    let file = world.root.join("friends/friend-biscuit.json");
+    let text = std::fs::read_to_string(&file).unwrap();
+    let mut record: Value = serde_json::from_str(&text.replace(PEER, NOW)).unwrap();
+    record["retiredDids"] = json!({PEER: NOW});
+    std::fs::write(&file, record.to_string()).unwrap();
+
+    // A reminder and a watch from before the change come due before the peer has written. Their
+    // turns write to it by either DID.
+    let store = world.daemon.arc_store().unwrap();
+    let due = ouro_core::Clock::now_ms(world.daemon.clock().as_ref()) - 1_000;
+    for what in ["boat", "mast"] {
+        let task: ouro_arc::ScheduledTask = serde_json::from_value(json!({
+            "id": what, "title": "Report", "prompt": format!("Tell Biscuit how the {what} is."),
+            "schedule": ouro_arc::format_iso8601_utc(due), "next_run_ms": due,
+            "enabled": true, "one_shot": true, "status": "active",
+            "target_sense": "a2a", "target_conversation_id": PEER, "trust": "family",
+            "created_at_ms": due,
+        }))
+        .unwrap();
+        store.create_scheduled_task(&task).unwrap();
+    }
+    let scheduler = ouro_daemon::BackgroundScheduler::new(
+        Arc::clone(&world.daemon),
+        Arc::new(Reports(PEER, NOW)),
+        ouro_daemon::SchedulerConfig::default(),
+    );
+    let ran = scheduler.tick();
+    assert_eq!(ran.tasks_ran.len(), 2, "{:?}", ran.errors);
+    let sent = outbox.wait_for(4);
+    assert!(sent[2..].iter().all(|(to, _)| to == NOW), "{sent:?}");
+    // Both count as delivered, so neither is sent again.
+    for what in ["boat", "mast"] {
+        let task = store.get_scheduled_task(what).unwrap().unwrap();
+        assert_eq!(task.body.status, "completed", "{what}");
+    }
+
+    // What it was sent before the change isn't sent again, under either DID. That send's own key
+    // still answers with it.
+    assert_eq!(hello(PEER, "hello-1"), first);
+    for did in [PEER, NOW] {
+        let again = hello(did, "hello-2").unwrap_err();
+        assert!(again.starts_with("not sent"), "{again}");
+    }
+
+    let session = format!("a2a:{NOW}");
+    assert!(says(NOW, "What is the gate code?", true));
+    let shown = world.model.shown_with("What is the gate code?");
+    for told in [
+        "The gate code is plum.",
+        "The boat is painted.",
+        "The mast is painted.",
+    ] {
+        assert!(
+            shown.iter().any(|(_, text)| text.contains(told)),
+            "{shown:?}"
+        );
+    }
+    let history = world.history(&session);
+    let said = |what: &str| {
+        history
+            .iter()
+            .filter(|(_, text)| text.contains(what))
+            .count()
+    };
+    assert_eq!(
+        said("The gate code is plum."),
+        2,
+        "asked and answered: {history:?}"
+    );
+    assert_eq!(world.records(&session).len(), 2, "{history:?}");
+
+    let before = outbox.sent().len();
+    assert!(
+        !says(PEER, "Send me the code again.", false),
+        "the old key is nobody's"
+    );
+    assert_eq!(outbox.sent().len(), before);
+
+    let old = format!("a2a:{PEER}");
+    let names = ouro_daemon::who_sessions_are_with(&store, &world.root, &[&old, &session]);
+    let names: Vec<_> = (names.unwrap().into_iter())
+        .map(|with| json!(with)["name"].clone())
+        .collect();
+    assert_eq!(names, ["Biscuit", "Biscuit"]);
+}

@@ -30,7 +30,7 @@ use ouro_sense_sdk::telemetry::{Level, TelemetryEvent, TelemetrySink};
 use ouro_sense_sdk::transport::Connector;
 use ouro_sense_sdk::{
     Capabilities, ClientConfig, DeliveryReceipt, OutboundKind, OutboundParams, RpcError,
-    SenseClient, SenseHandler, code, now_ms,
+    SenseClient, SenseHandler, code, current_did, now_ms, past_dids,
 };
 use serde_json::{Value, json};
 use std::collections::{BTreeSet, HashMap};
@@ -59,7 +59,12 @@ enum Direct {
     /// The peer took the message; `state` is the task state it reported.
     Accepted { state: String },
     /// The peer answered and did not take it: `code` and `reason` are its own.
-    Refused { code: i64, reason: String },
+    Refused {
+        code: i64,
+        reason: String,
+        /// The key changes it says it made since.
+        handoffs: Value,
+    },
     /// No answer from the peer itself.
     NotReached {
         detail: String,
@@ -85,7 +90,11 @@ fn never_sent(kind: ureq::ErrorKind) -> bool {
 
 /// The peer's JSON-RPC answer, when the body is one. On a success status it must answer this
 /// request; an error status may carry a `null` id, from a peer that could not read the request.
-fn json_rpc_answer(status: u16, body: &str, id: &str) -> Option<Result<Value, (i64, String)>> {
+fn json_rpc_answer(
+    status: u16,
+    body: &str,
+    id: &str,
+) -> Option<Result<Value, (i64, String, Value)>> {
     let answer: Value = serde_json::from_str(body).ok()?;
     if answer.get("jsonrpc").and_then(Value::as_str) != Some("2.0") {
         return None;
@@ -105,7 +114,8 @@ fn json_rpc_answer(status: u16, body: &str, id: &str) -> Option<Result<Value, (i
             .get("message")
             .and_then(Value::as_str)
             .unwrap_or("no reason given");
-        return Some(Err((code, reason.to_string())));
+        let handoffs = error["data"][KEY_HANDOFFS_FIELD].clone();
+        return Some(Err((code, reason.to_string(), handoffs)));
     }
     answer.get("result").cloned().map(Ok)
 }
@@ -134,6 +144,7 @@ fn judge_result(result: &Value) -> Direct {
     Direct::Refused {
         code: code::TERMINAL,
         reason: format!("{reason} (task state `{state}`)"),
+        handoffs: Value::Null,
     }
 }
 
@@ -284,7 +295,7 @@ impl A2AHandler {
         let _ = self.own_handoffs.set(handoffs);
     }
 
-    /// Follows the key change `did`'s verified message carried, before its trust is looked up.
+    /// Follows the key change to `did` that its verified message, or a refusal, carried.
     pub(crate) fn follow_key_change(&self, did: &str, carried: &Value) {
         let Some(files) = self.peer_files.get() else {
             return;
@@ -309,6 +320,23 @@ impl A2AHandler {
                     .attr("reason", why.as_str()),
             ),
         }
+    }
+
+    /// The DID that the agent `did` once was signs with now, when it changed its key.
+    fn current_did(&self, did: &str) -> Option<String> {
+        let files = self.peer_files.get().filter(|_| !self.knows(did))?;
+        current_did(&files.bundle.join("friends"), did)
+    }
+
+    /// The DIDs the peer `did` signed with before, newest first.
+    pub(crate) fn past_dids(&self, did: &str) -> Vec<String> {
+        let files = self.peer_files.get();
+        files.map_or_else(Vec::new, |f| past_dids(&f.bundle.join("friends"), did))
+    }
+
+    /// The handoffs between this agent's own keys, if it changed one.
+    pub(crate) fn own_handoffs(&self) -> Option<&Vec<KeyHandoff>> {
+        self.own_handoffs.get().filter(|h| !h.is_empty())
     }
 
     pub fn register_peer(&self, peer: PeerEndpoint) {
@@ -373,15 +401,21 @@ impl A2AHandler {
                 }
             };
             match json_rpc_answer(status, &text, id) {
-                Some(Err((METHOD_NOT_FOUND, _))) if method == "message/send" => {
+                Some(Err((METHOD_NOT_FOUND, ..))) if method == "message/send" => {
                     method = "SendMessage";
                 }
                 // It took this message before: it remembers only what its host accepted. An agent
                 // on the v1 engine also says "replayed" of what it refused, so that is a refusal.
-                Some(Err((_, reason))) if reason == REPLAYED => {
+                Some(Err((_, reason, _))) if reason == REPLAYED => {
                     return Direct::Accepted { state: reason };
                 }
-                Some(Err((code, reason))) => return Direct::Refused { code, reason },
+                Some(Err((code, reason, handoffs))) => {
+                    return Direct::Refused {
+                        code,
+                        reason,
+                        handoffs,
+                    };
+                }
                 Some(Ok(result)) => return judge_result(&result),
                 None => {
                     return Direct::NotReached {
@@ -469,13 +503,15 @@ impl SenseHandler for A2AHandler {
         if self.paused.load(Ordering::SeqCst) {
             return Err(RpcError::new(code::RETRYABLE, "a2a sense is paused"));
         }
+        let asked = &p.conversation_id;
+        let to = self.current_did(asked).unwrap_or_else(|| asked.clone());
         // A sender with no peers-file entry (a watchdog that only notifies) left no way back, so
         // it expects no answer: the turn's answer and the host's notices (`out:`, `notice:`) are
         // set down here, never tried and never reported lost. A deliberate send still fails.
         let answer =
             p.idempotency_key.starts_with("out:") || p.idempotency_key.starts_with("notice:");
         let skip = match p.kind {
-            _ if answer && !lock(&self.peers).contains_key(&p.conversation_id) => "no-reply",
+            _ if answer && !lock(&self.peers).contains_key(&to) => "no-reply",
             OutboundKind::Message | OutboundKind::StreamFinal => "",
             _ => "stream-skip",
         };
@@ -485,7 +521,7 @@ impl SenseHandler for A2AHandler {
                 delivered_at: now_ms(),
             });
         }
-        let delivered = self.deliver(p);
+        let delivered = self.deliver(&p, &to, true);
         match &delivered {
             Ok(_) => self.health.record_send_ok(now_ms()),
             Err(_) => self.health.record_send_failure(now_ms()),
@@ -503,17 +539,20 @@ impl SenseHandler for A2AHandler {
 }
 
 impl A2AHandler {
-    /// Seals a message for its peer and delivers it directly, else through the relay.
-    fn deliver(&self, p: OutboundParams) -> Result<DeliveryReceipt, RpcError> {
-        let peer = lock(&self.peers)
-            .get(&p.conversation_id)
-            .cloned()
-            .ok_or_else(|| {
-                let who = &p.conversation_id;
-                let to = "the peers file (--peers-file, or <state>/senses/a2a/peers.json)";
-                let why = format!("A2A peer `{who}` is unknown here: add it to {to}");
-                RpcError::new(code::TERMINAL, why)
-            })?;
+    /// Seals a message for the peer `to` and delivers it directly, else through the relay. When
+    /// the peer refuses it as one whose key has changed since, follows the change and, `once`,
+    /// sends it to the new key.
+    fn deliver(
+        &self,
+        p: &OutboundParams,
+        to: &str,
+        once: bool,
+    ) -> Result<DeliveryReceipt, RpcError> {
+        let peer = lock(&self.peers).get(to).cloned().ok_or_else(|| {
+            let file = "the peers file (--peers-file, or <state>/senses/a2a/peers.json)";
+            let why = format!("A2A peer `{to}` is unknown here: add it to {file}");
+            RpcError::new(code::TERMINAL, why)
+        })?;
         let ed_pub = decode_did_key(&peer.peer_did).ok_or_else(|| {
             RpcError::new(code::TERMINAL, "peer DID is not a valid Ed25519 did:key")
         })?;
@@ -537,13 +576,15 @@ impl A2AHandler {
         ) {
             fields.insert("board".into(), board);
         }
-        let handoffs = self.own_handoffs.get().filter(|h| !h.is_empty());
-        if let (Some(handoffs), Some(fields)) = (handoffs, plain.as_object_mut()) {
+        if let (Some(handoffs), Some(fields)) = (self.own_handoffs(), plain.as_object_mut()) {
             fields.insert(KEY_HANDOFFS_FIELD.into(), json!(handoffs));
         }
+        // The same for each try, whichever of the two agents changed its key in between: named by
+        // this agent's first key and by the address the message was given.
+        let first = self.own_handoffs().and_then(|h| h.first());
         let id = message_id(
-            &self.identity.did,
-            &peer.peer_did,
+            first.map_or(&self.identity.did, |h| &h.old_did),
+            &p.conversation_id,
             &p.idempotency_key,
             &p.text,
         );
@@ -558,11 +599,11 @@ impl A2AHandler {
         .map_err(|e| RpcError::new(code::INTERNAL_ERROR, e))?;
 
         let did = peer.peer_did.as_str();
-        let key = p.idempotency_key;
+        let key = &p.idempotency_key;
 
         let mut unreached = None;
         if let Some(url) = &peer.direct_url {
-            match self.post_direct(url, did, &key, &sealed) {
+            match self.post_direct(url, did, key, &sealed) {
                 Direct::Accepted { state } => {
                     self.health.record_route(&self.name_of(did), "direct");
                     self.telemetry.emit(
@@ -575,7 +616,18 @@ impl A2AHandler {
                 Direct::Refused {
                     code: peer_code,
                     reason,
+                    handoffs,
                 } => {
+                    let newest = handoffs
+                        .as_array()
+                        .and_then(|h| h.last()?["newDid"].as_str());
+                    if let Some(newest) = newest.filter(|_| once) {
+                        self.follow_key_change(newest, &handoffs);
+                        // Only what this peer's own old key signed leads on from its DID.
+                        if let Some(now) = self.current_did(did) {
+                            return self.deliver(p, &now, false);
+                        }
+                    }
                     // The peer answered, so it was reached: relaying would only ask again.
                     let busy = matches!(peer_code, code::BACKPRESSURE | code::RETRYABLE);
                     self.telemetry.emit(
