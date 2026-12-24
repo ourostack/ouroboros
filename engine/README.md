@@ -199,7 +199,7 @@ The answer says "Nothing was sent" only when that is certain. If the other machi
 
 `voice_call` goes the same way: the machine with the voice sense phones, and the call's session is there. It writes each call down before it dials, so a repeat of one brings its result and never rings twice, even after a restart. The answer says "Nobody was called" only when that is certain. A pause stops messages, not phone calls, on every machine.
 
-`cancel_scheduled_task` goes the same way for a watch another machine runs: that machine stops the job, and the answer says so. When it can't be reached, the watch isn't cancelled and the answer says which machine it may still be running on. `list_scheduled_tasks` shows such a watch as `watching`, or `ended` once that machine's notes no longer list it, or `unknown` while its notes can't be read.
+`cancel_scheduled_task` goes the same way for a watch another machine runs: that machine stops the job, and the answer says so. When it can't be reached, the watch isn't cancelled and the answer says which machine it may still be running on. A watch this machine has no record of is found through the other machines' notes, or by asking them. `list_scheduled_tasks` lists the other machines' watches too, as `watching`, or `ended` once that machine's notes no longer list one that was copied here, or `unknown` while that can't be told.
 
 #### One answer per message
 

@@ -3742,12 +3742,7 @@ fn a_watch_is_listed_as_it_is_where_it_runs_and_cancelled_there_from_either_copy
     let w = World::new();
     let first = w.start("mini");
     w.pass(MINUTE, &[&first]);
-    let watch = |command: &str| {
-        let input = json!({"command": command, "wake_on": "exit"});
-        let made = tool_on(&first, "shell", input).unwrap();
-        let text = |key: &str| made[key].as_str().unwrap().to_string();
-        (text("watch_id"), text("job_id"))
-    };
+    let watch = |command: &str| watch_on(&first, command);
     let (kept, kept_job) = watch("sleep 600");
     let (ends, _) = watch("while [ ! -f ended ]; do sleep 0.1; done");
     let (here, here_job) = watch("sleep 601");
@@ -3845,7 +3840,7 @@ fn a_watch_is_listed_as_it_is_where_it_runs_and_cancelled_there_from_either_copy
     // Its machine can't answer, and then goes quiet: the watch isn't said to be cancelled.
     let hook = refusing(&w, "calls");
     let said = until_sent(&w, &up, cancel(&second, &here)).unwrap_err();
-    assert!(said.contains("still running on mini"), "{said}");
+    assert!(said.contains("belongs to mini") && said.contains("may still be running"));
     std::fs::remove_file(&hook).unwrap();
     w.pass(5 * MINUTE, &[&second]);
     assert_eq!(
@@ -3853,11 +3848,105 @@ fn a_watch_is_listed_as_it_is_where_it_runs_and_cancelled_there_from_either_copy
         (json!("unknown"), mini, json!(null))
     );
     let said = tool_on(&second, "cancel_scheduled_task", json!({"id": here})).unwrap_err();
-    assert!(said.contains("mini, which can't be reached now"), "{said}");
+    assert!(said.contains("belongs to mini") && said.contains("can't be reached now"));
     assert!(runs(&here_job));
     tool_on(&first, "cancel_scheduled_task", json!({"id": here})).unwrap();
     w.pass(15 * SECOND, &[&first]);
     assert!(!runs(&here_job));
+}
+
+/// A watch that `copy` made, by its task's id and its job's.
+#[cfg(unix)]
+fn watch_on(copy: &Copy, command: &str) -> (String, String) {
+    let input = json!({"command": command, "wake_on": "exit"});
+    let made = tool_on(copy, "shell", input).unwrap();
+    let text = |key: &str| made[key].as_str().unwrap().to_string();
+    (text("watch_id"), text("job_id"))
+}
+
+/// Cancels task `id` on `copy` while `up` go on.
+#[cfg(unix)]
+fn cancelled_on(w: &World, up: &[&Copy], copy: &Copy, id: &str) -> Result<Value, String> {
+    let (daemon, input) = (Arc::clone(&copy.daemon), json!({"id": id}));
+    let send = std::thread::spawn(move || tool_by(&daemon, "cancel_scheduled_task", &input));
+    until_sent(w, up, send)
+}
+
+#[cfg(unix)]
+#[test]
+fn a_copied_watch_newer_than_its_machines_note_is_not_said_to_have_ended() {
+    let w = World::new();
+    let (first, second) = (w.start("mini"), w.start("studio"));
+    let up = [&first, &second];
+    w.pass(2 * MINUTE, &up);
+    let (id, job) = watch_on(&first, "sleep 600");
+    for kind in ["scheduled_tasks", "job_monitors"] {
+        let row = first.store.get_record(kind, &id).unwrap().unwrap();
+        second.store.put_record(kind, &id, &row.body).unwrap();
+    }
+    // The first machine's last note is from before the watch.
+    assert_eq!(listed(&second, &id).0, "unknown");
+    let done = cancelled_on(&w, &up, &second, &id).unwrap();
+    assert_eq!(done["job"], "stopped on mini");
+    w.pass(15 * SECOND, &up);
+    let job = tool_on(&first, "job_status", json!({"job_id": job})).unwrap();
+    assert_ne!(job["status"], "running", "{job}");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_watch_made_after_both_copies_exist_is_listed_and_cancelled_from_either() {
+    let w = World::new();
+    let (first, second) = (w.start("mini"), w.start("studio"));
+    let up = [&first, &second];
+    w.pass(2 * MINUTE, &up);
+    let runs = |copy: &Copy, job: &str| {
+        let job = tool_on(copy, "job_status", json!({"job_id": job})).unwrap();
+        job["status"] == "running"
+    };
+    // Seconds old, so no note has it yet, and then one the notes list.
+    for (from, to, wait) in [
+        (&first, &second, 0),
+        (&first, &second, MINUTE),
+        (&second, &first, MINUTE),
+    ] {
+        let (id, job) = watch_on(from, "sleep 600");
+        if wait > 0 {
+            w.pass(wait, &up);
+            let (status, machine, _) = listed(to, &id);
+            assert_eq!(
+                (status, machine),
+                (json!("watching"), json!(from.machine)),
+                "{id}"
+            );
+        }
+        let done = cancelled_on(&w, &up, to, &id).unwrap();
+        assert_eq!(done["job"], format!("stopped on {}", from.machine));
+        assert_eq!(done["task"]["id"], id.as_str());
+        w.pass(15 * SECOND, &up);
+        assert!(!runs(from, &job));
+    }
+
+    // One that is nowhere is refused, by both.
+    let said = cancelled_on(&w, &up, &second, "no-such-task").unwrap_err();
+    assert!(
+        said.contains("isn't on this machine, and mini said") && said.contains("not found"),
+        "{said}"
+    );
+
+    // Its machine goes quiet.
+    let (id, job) = watch_on(&first, "sleep 600");
+    w.pass(MINUTE, &up);
+    w.pass(5 * MINUTE, &[&second]);
+    assert_eq!(listed(&second, &id).0, "unknown");
+    let said = tool_on(&second, "cancel_scheduled_task", json!({"id": id})).unwrap_err();
+    assert!(
+        said.contains("belongs to mini") && said.contains("can't be reached now"),
+        "{said}"
+    );
+    assert!(runs(&first, &job));
+    tool_on(&first, "cancel_scheduled_task", json!({"id": id})).unwrap();
+    w.pass(15 * SECOND, &[&first]);
 }
 
 /// The machine that runs a watch can't be heard, and another that can be doesn't list it.

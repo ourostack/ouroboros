@@ -353,6 +353,12 @@ impl ScheduleTools {
         // One no copy goes by is shown as it was given.
         let machine = |home: &str| home_name(home, &machines).unwrap_or(home).to_string();
         let mut scheduled_tasks = Vec::new();
+        // A watch another machine made since is known only from its notes.
+        let mut unknown_here = self
+            .copies
+            .get()
+            .map_or_else(Vec::new, |c| c.watches_elsewhere());
+        unknown_here.retain(|(id, ..)| all_tasks.iter().all(|t| t.id != *id));
         for task in all_tasks {
             let monitor = monitors.remove(&task.id);
             // A watch's record here says how it is only when this machine keeps it.
@@ -361,7 +367,7 @@ impl ScheduleTools {
                 .and_then(|m| monitors::kept_by(&self.store, &task, m));
             let theirs = kept_by.map(|by| {
                 self.copies.get().map_or((by.clone(), None), |copies| {
-                    let watch = copies.watch(&by, &task.id);
+                    let watch = copies.watch(&by, &task.id, task.created_at_ms);
                     (watch.on, watch.runs)
                 })
             });
@@ -414,6 +420,16 @@ impl ScheduleTools {
             }));
         }
 
+        for (id, title, watch) in unknown_here {
+            let runs = watch.runs == Some(true);
+            scheduled_tasks.push(json!({
+                "id": id,
+                "title": title,
+                "status": if runs { "watching" } else { "unknown" },
+                "machine": watch.on,
+            }));
+        }
+
         let habit_records = self.store.list(KIND_HABITS).map_err(|e| e.to_string())?;
         let mut habits = Vec::new();
         for rec in habit_records {
@@ -454,11 +470,13 @@ impl ScheduleTools {
 
     fn cancel_scheduled_task(
         &self,
-        input: &Value,
+        call: &ToolCall,
         ctx: &ToolContext,
         cancel: &CancelToken,
     ) -> Result<String, String> {
         need_friend("cancel_scheduled_task", ctx)?;
+        let input = &call.input;
+        let made_for_another = ctx.action_key.as_deref() == Some(call.id.as_str());
         let id =
             text(input, "id").ok_or_else(|| "`id` (non-empty string) is required".to_string())?;
         // Read before the task: one that ends meanwhile isn't taken for another machine's.
@@ -467,23 +485,41 @@ impl ScheduleTools {
             .store
             .get_scheduled_task(id)
             .map_err(|e| e.to_string())?;
-        let cancelled = task.as_ref().is_some_and(|t| t.body.status == "cancelled");
-        let kept_by = task.and_then(|t| monitors::kept_by(&self.store, &t.body, &monitor?));
+        // A call made for another machine goes no further.
+        let copies = self.copies.get().filter(|_| !made_for_another);
+        let Some(task) = task else {
+            let Some(copies) = copies else {
+                return Err(format!("scheduled_tasks/{id} not found"));
+            };
+            let done = copies.cancel_unknown(id, &ctx.session_id, ctx.trust, cancel)?;
+            return Ok(self.scrub(&done));
+        };
         let mut job = None;
-        if let Some(by) = kept_by {
-            let copies = self.copies.get().ok_or_else(|| {
-                "Not cancelled. This watch belongs to another of your machines, and this one \
-                 isn't in touch with it, so its job may still be running there. Cancel it there."
-                    .to_string()
-            })?;
-            let watch = copies.watch(&by, id);
-            if watch.runs == Some(false) {
-                job = Some(format!("had already ended on {}", watch.on));
-            } else if !cancelled || watch.runs == Some(true) {
-                copies.cancel_watch(&watch, id, &ctx.session_id, ctx.trust, cancel)?;
-                job = Some(format!("stopped on {}", watch.on));
-            } else {
-                job = Some(format!("may still be running on {}", watch.on));
+        if let Some(monitor) = monitor {
+            job = Some(
+                if monitor.done {
+                    "had already ended"
+                } else {
+                    "stopped"
+                }
+                .to_string(),
+            );
+            if let Some(by) = monitors::kept_by(&self.store, &task.body, &monitor) {
+                let copies = copies.ok_or_else(|| {
+                    "Not cancelled. This watch belongs to another of your machines, and this one \
+                     isn't in touch with it, so its job may still be running there. Cancel it there."
+                        .to_string()
+                })?;
+                let watch = copies.watch(&by, id, task.body.created_at_ms);
+                job = Some(if watch.runs == Some(false) {
+                    format!("had already ended on {}", watch.on)
+                } else if task.body.status == "cancelled" && watch.runs.is_none() {
+                    format!("may still be running on {}", watch.on)
+                } else {
+                    let done =
+                        copies.cancel_watch(&watch, id, &ctx.session_id, ctx.trust, cancel)?;
+                    done["job"].as_str().unwrap_or_default().to_string()
+                });
             }
         }
         let task = self
@@ -778,7 +814,7 @@ impl ToolExecutor for ScheduleTools {
         let result = match call.name.as_str() {
             "schedule_task" => self.schedule_task(&call.input, ctx),
             "list_scheduled_tasks" => self.list_scheduled_tasks(&call.input),
-            "cancel_scheduled_task" => self.cancel_scheduled_task(&call.input, ctx, cancel),
+            "cancel_scheduled_task" => self.cancel_scheduled_task(call, ctx, cancel),
             "run_habit_now" => self.run_habit_now(&call.input, ctx),
             "tune_habit" => self.tune_habit(&call.input, ctx),
             other => Err(format!(
