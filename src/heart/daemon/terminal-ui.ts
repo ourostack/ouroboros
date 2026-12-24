@@ -51,7 +51,6 @@ export type TerminalWizardStatus =
   | "locked"
   | "attached"
   | "not attached"
-  | "run by ouro-v2"
 
 export interface TerminalWizardItem {
   key?: string
@@ -273,7 +272,7 @@ function formatWizardStatusLabel(status: TerminalWizardStatus): string {
 }
 
 function isQuietWizardStatus(status: TerminalWizardStatus): boolean {
-  return status === "ready" || status === "attached" || status === "not attached" || status === "run by ouro-v2"
+  return status === "ready" || status === "attached" || status === "not attached"
 }
 
 function renderWizardStatusBadge(status: TerminalWizardStatus, isTTY: boolean): string {

@@ -214,6 +214,23 @@ Off until the person turns them on:
 - **Reflection** is gone from v2: nothing writes episodes, promises or psyche proposals from conversations for the agent. `ouro-v2` ignores, with a warning, the old `reflection` block and `scheduler.autoReflectIdleMinutes`.
 - **Hooks** in `<bundle>/hooks.json` run at turn start, around tools, before compaction and at turn end, from the next turn after an edit, and an existing Claude Code or Copilot CLI hooks file loads too. A `hooks.json` that does not load stops every turn, so run `ouro-v2 doctor` after writing one and check `hooks_load`. The events and contract are in [the architecture doc](../architecture/rust-v2-architecture.md#hot-reload--lifecycle-hooks).
 
+### 3.9 Telegram (`sense-telegram`)
+
+1. Get a bot token from Telegram's @BotFather and save it in a file only this OS user can read (mode 600) (`human-required`).
+2. Set `"telegram": { "enabled": true }` under `senses` in `agent.json`, then run `ouro restart --agent <agent>`, which writes the sense's token (`agent-runnable`).
+3. Start the sense (`agent-runnable`):
+
+   ```bash
+   sense-telegram \
+     --sense-socket ~/AgentBundles/<agent>.ouro/state/sense.sock \
+     --token-file ~/AgentBundles/<agent>.ouro/state/sense-tokens/telegram.token \
+     --bot-token-file <file-with-the-bot-token> \
+     --offset-file ~/AgentBundles/<agent>.ouro/state/senses/telegram/offset
+   ```
+
+   With `--offset-file` it asks Telegram for new messages, so nothing on the internet has to reach this machine. To have Telegram call a webhook instead, pass `--listen <addr:port> --webhook-secret-file <path>`. One bot token works in one place at a time: stop v1's Telegram sense, or a copy on another machine, first.
+4. Message the bot, then run `ouro doctor --agent <agent>` (`agent-runnable`).
+
 ---
 
 ## Phase 4: Migrating Product Verticals to Extracted Agent Plugins 1.0

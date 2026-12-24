@@ -304,7 +304,7 @@ describe("getCommandHelp()", () => {
     const result = getCommandHelp("connect")
 
     expect(result).not.toBeNull()
-    expect(result).toContain("ouro connect [providers|perplexity|embeddings|teams|bluebubbles|mail|voice|a2a|workbench] [--agent <name>]")
+    expect(result).toContain("ouro connect [providers|search|perplexity|embeddings|teams|bluebubbles|mail|voice|a2a|telegram|workbench] [--agent <name>]")
     expect(result).toContain("providers")
     expect(result).toContain("perplexity")
     expect(result).toContain("embeddings")

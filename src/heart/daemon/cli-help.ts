@@ -299,9 +299,9 @@ export const COMMAND_REGISTRY: Record<string, CommandHelp & { category: CommandC
   connect: {
     category: "Auth",
     description: "Set up providers, portable integrations, and local senses from one guided screen",
-    usage: "ouro connect [providers|perplexity|embeddings|teams|bluebubbles|mail|voice|a2a|workbench] [--agent <name>]",
+    usage: "ouro connect [providers|search|perplexity|embeddings|teams|bluebubbles|mail|voice|a2a|telegram|workbench] [--agent <name>]",
     example: "ouro connect",
-    subcommands: ["providers", "perplexity", "embeddings", "teams", "bluebubbles", "mail", "voice", "a2a", "workbench"],
+    subcommands: ["providers", "search", "perplexity", "embeddings", "teams", "bluebubbles", "mail", "voice", "a2a", "telegram", "workbench"],
   },
   a2a: {
     category: "Friends",
@@ -613,6 +613,11 @@ const SUBCOMMAND_HELP: Record<string, CommandHelp> = {
     description: "Verify agent provider credentials without changing provider/model lanes",
     usage: "ouro auth verify [--agent <name>] [--provider <provider>]",
     example: "ouro auth verify --provider openai-codex",
+  },
+  "connect search": {
+    description: "Give an agent on ouro-v2 web search with a Tavily or Brave Search key, tested before it is saved; an agent on v1 uses Perplexity",
+    usage: "ouro connect search [--agent <name>] [--api-key-file <path>]",
+    example: "ouro connect search --agent <agent>",
   },
   "connect perplexity": {
     description: "Connect portable Perplexity search that travels with this agent",

@@ -1,0 +1,359 @@
+// `ouro connect` for an agent that runs on ouro-v2. What is connected comes from ouro-v2 itself: v1's vault items and
+// runtime config, which the v1 menu reads, say nothing about it.
+import { emitNervesEvent } from "../../nerves/runtime"
+import { agentBundleRoot, askForKey, canAskPerson, connectRefusal, createHumanCommandProgress, executeConnectProviders, runCommandProgressPhase, runOnV2, V2_PROVIDERS, v2Missing } from "./cli-exec"
+import { normalizeConnectTarget } from "./cli-parse"
+import type { ConnectTarget, OuroCliCommand, OuroCliDeps } from "./cli-types"
+import { shellArg } from "./mcp-canary"
+import { renderTerminalWizard, type TerminalWizardItem, type TerminalWizardNextStep } from "./terminal-ui"
+import { v2AuthArgs } from "./v2-daemon"
+import { v2Runner } from "./v2-lifecycle"
+
+const GUIDE = "https://github.com/ourostack/ouroboros/blob/main/docs/migrations/v1-to-v2-cutover.md"
+
+/** A channel ouro-v2 talks through: a program of its own, which the guide says how to set up. */
+interface Channel {
+  target: ConnectTarget
+  label: string
+  /** What ouro-v2 calls it; iMessage goes by either name. */
+  senses: string[]
+  guide: string
+}
+
+const CHANNELS: Channel[] = [
+  { target: "bluebubbles", label: "iMessage", senses: ["imessage", "bluebubbles"], guide: `${GUIDE}#32-imessage-sense-sense-imessage` },
+  { target: "teams", label: "Teams", senses: ["teams"], guide: `${GUIDE}#33-thin-teams-sense-sense-teams` },
+  { target: "mail", label: "Mail", senses: ["mail"], guide: `${GUIDE}#34-hosted-mail-sense-sense-mail--retiring-embedded-smtp` },
+  { target: "telegram", label: "Telegram", senses: ["telegram"], guide: `${GUIDE}#39-telegram-sense-telegram` },
+  { target: "voice", label: "Voice", senses: ["voice"], guide: `${GUIDE}#36-voice-sense-voice` },
+  { target: "a2a", label: "Other agents (A2A)", senses: ["a2a"], guide: `${GUIDE}#35-agent-to-agent-sense-sense-a2a--moving-the-v1-key` },
+]
+
+/** The menu's numbered rows, in order. The numbers, the typed names and the printed commands all come from this list. */
+const ROWS: Array<{ target: ConnectTarget; word: string }> = [
+  { target: "providers", word: "providers" },
+  { target: "search", word: "search" },
+  ...CHANNELS.map(({ target }) => ({ target, word: target === "bluebubbles" ? "imessage" : target })),
+]
+
+type Row = Pick<TerminalWizardItem, "status" | "summary" | "command">
+
+interface V2Data {
+  lanes?: Array<{ lane: string; provider: string; model: string; answered_ms: number | null; error: string | null; fallback?: boolean; busy?: boolean }>
+  unset?: string[]
+  /** Each tested provider, with why it wouldn't list its models when it wouldn't. */
+  providers?: Array<{ provider: string; error: string | null }>
+  diagnostics?: Array<{ severity?: string; code?: string; message?: string }>
+  self_healing?: { imessage_probe?: { reachable?: boolean; unproven_for_ms?: number | null } | null }
+  senses?: Array<{ id?: string; enabled?: boolean; sense?: string; ok?: boolean; code?: string; says?: string; runs_on?: string | null }>
+  configured?: boolean
+}
+
+type AskV2 = (...args: string[]) => Promise<{ data: V2Data; problem: string }>
+
+function v2Asker(agent: string, deps: OuroCliDeps): AskV2 {
+  const bundleRoot = agentBundleRoot(agent, deps)
+  return async (...args) => {
+    const line = [...args, "--json", "--bundle", bundleRoot]
+    const answer = await v2Runner(deps)(line)
+    if (!answer) throw v2Missing(`${agent} runs on ouro-v2`, "its connections can't be read and nothing was changed", line.map(shellArg).join(" "))
+    try {
+      const said = JSON.parse(answer.stdout) as { data?: V2Data | null; error?: { problem?: string; message?: string } | null }
+      return { data: said.data ?? {}, problem: said.error?.problem ?? said.error?.message ?? "" }
+    } catch {
+      return { data: {}, problem: (answer.stderr || answer.stdout).trim() || `ouro-v2 stopped with exit code ${answer.exitCode} and said nothing` }
+    }
+  }
+}
+
+/** The part of a provider's error that says what is wrong, short enough for a menu row. */
+function short(text: string): string {
+  const line = text.replace(/\s+/g, " ").replace(/^invalid request or response: /, "").trim()
+  return line.length > 110 ? `${line.slice(0, 107)}...` : line
+}
+
+/** What doctor says of a channel, as a sentence of its own. */
+function sentence(says: string): string {
+  return /[.!?]$/.test(says) ? says : `${says}.`
+}
+
+async function providersRow(agent: string, ask: AskV2): Promise<Row> {
+  const { data, problem } = await ask("models", "--test")
+  const lanes = (data.lanes ?? []).filter((lane) => !lane.fallback)
+  const name = shellArg(agent)
+  if (lanes.length === 0) {
+    const old = problem.includes("does not accept --test")
+    return old
+      ? { status: "needs attention", summary: "Not tested: the ouro-v2 here is too old to test a model.", command: "ouro update" }
+      : { status: "needs attention", summary: `Not tested: ${short(problem) || "no lane has a model"}`, command: `ouro auth verify --agent ${name}` }
+  }
+  const failing = lanes.find((lane) => lane.answered_ms === null)
+  if (failing) {
+    // A busy provider may turn the listing away too.
+    const refused = !failing.busy && data.providers?.some((one) => one.provider === failing.provider && one.error)
+    return {
+      status: "needs attention",
+      summary: `${failing.lane}: ${failing.provider} / ${failing.model} didn't answer: ${short(failing.error ?? "no reason given")}`,
+      // A provider that lists its models took the credential, so signing in again wouldn't help. The test names the fix:
+      // another model, more credit, or a provider ouro-v2 has.
+      command: refused && (V2_PROVIDERS as readonly string[]).includes(failing.provider)
+        ? `ouro auth --agent ${name} --provider ${failing.provider}`
+        : `ouro models --test --agent ${name} --lane ${failing.lane}`,
+    }
+  }
+  const unset = data.unset?.[0]
+  if (unset) return { status: "needs attention", summary: `The ${unset} lane has no model.`, command: `ouro use --agent ${name} --lane ${unset} --provider <provider> --model <model>` }
+  return { status: "ready", summary: lanes.map((lane) => `${lane.lane}: ${lane.provider} / ${lane.model} answered just now`).join("; ") }
+}
+
+/** Which credentials a web search could use, in the order ouro-v2 tries them (engine/crates/ouro-hands/src/search.rs). */
+async function searchSources(ask: AskV2): Promise<string[]> {
+  const sources: Array<[string, string]> = [["github-copilot", "its GitHub Copilot sign-in"], ["brave-search", "a Brave Search key"], ["tavily", "a Tavily key"]]
+  const kept = await Promise.all(sources.map(async ([provider]) => (await ask("auth", "--provider", provider, "--check")).data.configured === true))
+  return sources.filter((_, index) => kept[index]).map(([, label]) => label)
+}
+
+async function searchRow(agent: string, ask: AskV2): Promise<Row> {
+  const [first, ...rest] = await searchSources(ask)
+  if (first) return { status: "attached", summary: `Searches with ${[first, ...rest].join(", then ")}. Not tested just now.` }
+  return { status: "not attached", summary: "Finds encyclopedia articles only. A Tavily or Brave Search key adds the whole web.", command: `ouro connect search --agent ${shellArg(agent)}` }
+}
+
+/** What ouro-v2 says about each of its channels: whether it is on, and how it is when it is. */
+interface Senses {
+  on: Set<string>
+  checked: Checked[]
+  /** Why there is nothing to tell from, when there isn't. */
+  unread: string
+}
+
+type Checked = NonNullable<V2Data["senses"]>[number] & { unproven?: boolean }
+
+/** iMessage can be connected while BlueBubbles refuses every text, which doctor says outside its list of senses. */
+function iMessage(sense: Checked, { diagnostics, self_healing }: V2Data): Checked {
+  if (!sense.ok) return sense
+  const fault = diagnostics?.find(({ code, severity }) => code?.startsWith("imessage_") && (severity === "warning" || severity === "error"))
+  if (fault) return { ...sense, ok: false, runs_on: null, code: fault.code, says: fault.message }
+  const probe = self_healing?.imessage_probe
+  if (probe?.reachable === false) return { ...sense, unproven: true, says: `${sentence(sense.says!)} Not proven: its health check gave no answer, as while it restarts.` }
+  if (typeof probe?.unproven_for_ms === "number") return { ...sense, unproven: true, says: `${sentence(sense.says!)} Not proven yet: no text has come in since it last failed or started.` }
+  return sense
+}
+
+async function readSenses(ask: AskV2): Promise<Senses> {
+  const [senses, doctor] = await Promise.all([ask("senses"), ask("doctor")])
+  return {
+    on: new Set((senses.data.senses ?? []).filter((sense) => sense.enabled).map((sense) => sense.id!)),
+    checked: (doctor.data.senses ?? []).map((sense) => (CHANNELS[0]!.senses.includes(sense.sense!) ? iMessage(sense, doctor.data) : sense)),
+    unread: !senses.data.senses ? senses.problem : !doctor.data.senses ? doctor.problem : "",
+  }
+}
+
+function isOn(names: string[], on: Set<string>): boolean {
+  return names.some((name) => on.has(name))
+}
+
+/** A channel's state, and whether it needs someone to do something about it. */
+function channelRow(agent: string, names: string[], { on, checked, unread }: Senses): Row & { works: boolean } {
+  const name = shellArg(agent)
+  const doctor = `ouro doctor --agent ${name}`
+  if (unread) return { works: false, status: "needs attention", summary: `Couldn't be checked: ${short(unread)}`, command: doctor }
+  if (!isOn(names, on)) return { works: false, status: "not attached", summary: "Off." }
+  const found = checked.find((sense) => names.includes(sense.sense!))
+  if (!found) return { works: false, status: "needs attention", summary: "On, and doctor says nothing about it.", command: doctor }
+  if (found.ok && found.runs_on) return { works: true, status: "ready", summary: `Runs on ${found.runs_on}, so leave it off here.` }
+  if (found.ok) return { works: true, status: found.unproven ? "attached" : "ready", summary: sentence(found.says!) }
+  if (found.code === "daemon_not_running") return { works: false, status: "needs attention", summary: `On, but ${agent} isn't running here.`, command: `ouro up --agent ${name}` }
+  // Repair restarts the channel's own job where it has one; doctor alone would only name that repair.
+  return { works: false, status: "needs attention", summary: sentence(found.says!), command: found.code === "sense_disconnected" ? `ouro repair --agent ${name}` : doctor }
+}
+
+async function readMenu(agent: string, deps: OuroCliDeps): Promise<{ items: TerminalWizardItem[]; others: TerminalWizardItem[] }> {
+  const ask = v2Asker(agent, deps)
+  const [providers, search, senses] = await Promise.all([providersRow(agent, ask), searchRow(agent, ask), readSenses(ask)])
+  const known = new Set(CHANNELS.flatMap((channel) => channel.senses))
+  return {
+    items: [
+      { key: "1", label: "Providers", ...providers },
+      { key: "2", label: "Web search", ...search },
+      ...CHANNELS.map((channel, index) => {
+        const { works: _works, ...row } = channelRow(agent, channel.senses, senses)
+        const setUp = !senses.unread && !isOn(channel.senses, senses.on)
+        return { key: String(index + 3), label: channel.label, ...row, ...(setUp ? { summary: `Off. Set up by hand: ${channel.guide}` } : {}) }
+      }),
+    ],
+    others: senses.checked.filter((sense) => !known.has(sense.sense!)).map((sense) => {
+      const { works: _works, ...row } = channelRow(agent, [sense.sense!], { ...senses, on: new Set([sense.sense!]) })
+      return { label: sense.sense!, ...row }
+    }),
+  }
+}
+
+function nextStep(agent: string, items: TerminalWizardItem[]): TerminalWizardNextStep {
+  // A stopped agent first, since nothing else can work until it runs; then the rows in order, with search last.
+  const wanting = items.filter((item) => item.status === "needs attention")
+  const first = wanting.find((item) => item.command?.startsWith("ouro up")) ?? wanting[0] ?? items.find((item) => item.status === "not attached" && item.command)
+  if (!first) return { label: "Nothing needs doing", detail: `Nothing ${agent} has turned on is known to be broken.` }
+  return { label: first.label, detail: first.summary, command: first.command }
+}
+
+const PROMPT = `Choose [1-${ROWS.length}] or type a name: `
+
+async function menu(agent: string, deps: OuroCliDeps): Promise<string> {
+  const progress = createHumanCommandProgress(deps, "connect")
+  let read: Awaited<ReturnType<typeof readMenu>>
+  try {
+    read = await runCommandProgressPhase(progress, "checking current connections", () => readMenu(agent, deps), () => "checked")
+  } finally {
+    progress.end()
+  }
+  const promptInput = canAskPerson(deps) ? deps.promptInput : undefined
+  const { items, others } = read
+  const name = shellArg(agent)
+  const screen = renderTerminalWizard({
+    isTTY: deps.isTTY ?? process.stdout.isTTY === true,
+    columns: deps.stdoutColumns ?? process.stdout.columns,
+    masthead: { subtitle: "Bring one capability online at a time." },
+    title: `Connect ${agent}`,
+    nextStep: nextStep(agent, [...items, ...others]),
+    sections: [
+      { title: "Models and search", items: items.slice(0, 2) },
+      { title: "Where people reach it", items: [...items.slice(2), ...others] },
+    ],
+    footerLines: [`To let ${agent} read this Mac's own Messages: ouro connect-messages --agent ${name}`, ...(promptInput ? ["Press Return to leave."] : [])],
+    ...(promptInput ? { prompt: PROMPT } : {}),
+  })
+  if (!promptInput) {
+    const message = [screen, ...ROWS.map(({ word }) => `Run: ouro connect ${word} --agent ${name}`)].join("\n")
+    deps.writeStdout(message)
+    return message
+  }
+  const answer = (await promptInput(screen)).trim().toLowerCase()
+  const chosen = ROWS[Number(answer) - 1]?.target ?? named(answer)
+  if (chosen) return connect(agent, chosen, undefined, deps)
+  const message = answer ? `There is no connection called "${answer}", so nothing was changed.` : "Nothing was changed."
+  deps.writeStdout(message)
+  return message
+}
+
+function named(answer: string): ConnectTarget | undefined {
+  try {
+    return normalizeConnectTarget(answer)
+  } catch {
+    return undefined
+  }
+}
+
+async function connectChannel(agent: string, channel: Channel, deps: OuroCliDeps): Promise<string> {
+  const senses = await readSenses(v2Asker(agent, deps))
+  const row = channelRow(agent, channel.senses, senses)
+  if (row.works) {
+    const message = `${channel.label} is set up. ${row.summary}`
+    deps.writeStdout(message)
+    return message
+  }
+  if (senses.unread) throw connectRefusal("sense-not-working", `${channel.label} ${row.summary!.replace(/^C/, "c")} Nothing was changed. Run: ${row.command}`)
+  if (!isOn(channel.senses, senses.on)) {
+    throw connectRefusal("sense-not-set-up", `${channel.label} is off for ${agent}, which runs on ouro-v2. Setting it up is still done by hand, and nothing was changed. The steps: ${channel.guide}`)
+  }
+  const lines = [`${channel.label} is on for ${agent} but doesn't work: ${row.summary} Nothing was changed.`, `Run: ${row.command}`]
+  if (row.command!.startsWith("ouro repair")) {
+    lines.push(`If ${agent} has it on another machine, leave it off here. If it was never set up on this one, the steps: ${channel.guide}`)
+  }
+  throw connectRefusal("sense-not-working", lines.join("\n"))
+}
+
+/** Who gave out a key that isn't for web search, so it is never sent to a search service. */
+const OTHER_KEYS: Array<[RegExp, string]> = [
+  [/^pplx-/, "a Perplexity key, which only agents on v1 use"],
+  [/^sk-/, "a model provider's key"],
+  [/^(gh[a-z]_|github_pat_)/, "a GitHub token"],
+]
+
+// Origin: 20 seconds, the wait ouro-v2 gives the same request (DEFAULT_SEARCH_TIMEOUT in engine/crates/ouro-hands/src/search.rs).
+const SEARCH_TEST_MS = 20_000
+
+/** Sends one search with the key. A key the service turns down throws; a service that can't be reached is only said. */
+async function testSearchKey(tavily: boolean, key: string, service: string, deps: OuroCliDeps): Promise<string> {
+  const query = "ouroboros"
+  const signal = AbortSignal.timeout(SEARCH_TEST_MS)
+  /* v8 ignore next -- production default: tests stand in for the search service @preserve */
+  const send = deps.fetchImpl ?? fetch
+  let status: number
+  try {
+    const response = tavily
+      ? await send("https://api.tavily.com/search", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ api_key: key, query, max_results: 1, search_depth: "basic" }),
+        signal,
+      })
+      : await send(`https://api.search.brave.com/res/v1/web/search?q=${query}&count=1`, {
+        headers: { accept: "application/json", "x-subscription-token": key },
+        signal,
+      })
+    status = response.status
+  } catch {
+    return `${service} couldn't be reached, so the key is saved without a test.`
+  }
+  if (status >= 200 && status < 300) return `${service} answered a test search with this key.`
+  // Brave answers 422 to a key it can't read.
+  if (status === 401 || status === 403 || (!tavily && status === 422)) {
+    throw connectRefusal("search-key-refused", `${service} turned this key down (HTTP ${status}), so nothing was saved. Copy it again from the service's own site, then run this again.`)
+  }
+  return `${service} answered HTTP ${status}, which doesn't say whether the key is good, so it is saved without a test.`
+}
+
+async function connectSearch(agent: string, keyFile: string | undefined, deps: OuroCliDeps): Promise<string> {
+  const name = shellArg(agent)
+  const key = await askForKey({
+    question: `Tavily key (tavily.com) or Brave Search key (brave.com/search/api) for ${agent}: `,
+    noTerminal: `${agent} searches the web with a Tavily or Brave Search key, and there is no terminal to type it in unseen. Put it in a file or pipe it in, and run: ouro connect search --agent ${name} --api-key-file <path, or /dev/stdin>`,
+    keyFile,
+  }, deps)
+  const other = OTHER_KEYS.find(([shape]) => shape.test(key))
+  if (other) throw connectRefusal("search-key-refused", `That looks like ${other[1]}. ${agent} searches with a Tavily key (it starts with tvly-) or a Brave Search key. Nothing was sent or saved.`)
+  if (/[^\x21-\x7e]/.test(key)) throw connectRefusal("search-key-refused", "That isn't one key: it has a space, a line break or a character no key has. Copy only the key, then run this again. Nothing was sent or saved.")
+  const tavily = key.startsWith("tvly-")
+  const service = tavily ? "Tavily" : "Brave Search"
+  const tested = await testSearchKey(tavily, key, service, deps)
+  let saved = true
+  await runOnV2(agent, "auth", v2AuthArgs(tavily ? "tavily" : "brave-search", "stdin"), "the key wasn't saved", {
+    ...deps,
+    setExitCode: (code) => { saved = false; deps.setExitCode?.(code) },
+  }, key)
+  if (!saved) {
+    const message = `The key wasn't saved; the reason is above. Once that is fixed, run: ouro connect search --agent ${name}`
+    deps.writeStdout(message)
+    return message
+  }
+  const sources = await searchSources(v2Asker(agent, deps))
+  const order = sources.length > 1 ? ` It searches with ${sources.join(", then ")}, each when the one before fails.` : ""
+  const message = `${tested} ${agent} uses it from its next search, on this machine only.${order}`
+  deps.writeStdout(message)
+  return message
+}
+
+const NOT_HERE: Partial<Record<ConnectTarget, (agent: string) => string>> = {
+  perplexity: (agent) => `which searches with a Tavily or Brave Search key instead of Perplexity. Run: ouro connect search --agent ${agent}`,
+  embeddings: (agent) => `which finds its notes without an embeddings key, so there is nothing to connect. To search them: ouro memory search "<words>" --agent ${agent}`,
+  workbench: (agent) => `which Ouro Workbench doesn't connect to. What it can connect: ouro connect --agent ${agent}`,
+}
+
+async function connect(agent: string, target: ConnectTarget, keyFile: string | undefined, deps: OuroCliDeps): Promise<string> {
+  const elsewhere = NOT_HERE[target]
+  if (elsewhere) throw connectRefusal("runs-on-v2", `${agent} runs on ouro-v2, ${elsewhere(shellArg(agent))}`)
+  if (target === "providers") return executeConnectProviders(agent, deps)
+  if (target === "search") return connectSearch(agent, keyFile, deps)
+  return connectChannel(agent, CHANNELS.find((channel) => channel.target === target)!, deps)
+}
+
+/** `ouro connect` for an agent on ouro-v2: the menu, or the one connection named. */
+export async function connectOnV2(command: Extract<OuroCliCommand, { kind: "connect" }> & { agent: string }, deps: OuroCliDeps): Promise<string> {
+  const { agent, target } = command
+  emitNervesEvent({ component: "daemon", event: "daemon.v2_connect", message: "opened connections for an ouro-v2 agent", meta: { agent, target: target ?? "menu" } })
+  const flag = command.rotateMissingMailKeys ? "--rotate-missing-mail-keys"
+    : command.a2aHost !== undefined ? "--host" : command.a2aPort !== undefined ? "--port" : command.a2aPublicUrl !== undefined ? "--public-url" : undefined
+  if (flag) throw connectRefusal("v1-only-flag", `${flag} works only for agents on v1. ${agent} runs on ouro-v2. Nothing was changed. Without it, run: ouro connect ${target} --agent ${shellArg(agent)}`)
+  return target ? connect(agent, target, command.apiKeyFile, deps) : menu(agent, deps)
+}

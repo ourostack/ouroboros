@@ -14,7 +14,7 @@ import type { VaultUnlockStoreKind } from "../../repertoire/vault-unlock"
 import { isIdentityProvider } from "@ouro.bot/friends"
 import type { Facing, TrustLevel } from "@ouro.bot/friends"
 import type { HatchCredentialsInput } from "../hatch/hatch-flow"
-import type { DnsWorkflowAction, OuroCliCommand, RsvpCliMode, RsvpCutoverAction, RsvpSmokeMode, RsvpSmokeSurface } from "./cli-types"
+import type { ConnectTarget, DnsWorkflowAction, OuroCliCommand, RsvpCliMode, RsvpCutoverAction, RsvpSmokeMode, RsvpSmokeSurface } from "./cli-types"
 import type { VaultItemTemplate } from "./vault-items"
 import { getCommandHelp, suggestCommand } from "./cli-help"
 import { parseShepherdOperation, SHEPHERD_UUID } from "../shepherd/operations"
@@ -322,7 +322,8 @@ export function usage(): string {
     "  ouro auth [--agent <name>] [--provider <provider>]",
     "  ouro auth --agent <name> --provider <provider> --api-key-file <path> [--base-url <url>]",
     "  ouro account ensure [--agent <name>] [--rotate-missing-mail-keys]",
-    "  ouro connect [providers|perplexity|embeddings|teams|bluebubbles|mail|voice|a2a|telegram|workbench] [--agent <name>] [--rotate-missing-mail-keys]",
+    "  ouro connect [providers|search|perplexity|embeddings|teams|bluebubbles|mail|voice|a2a|telegram|workbench] [--agent <name>] [--rotate-missing-mail-keys]",
+    "  ouro connect search [--agent <name>] [--api-key-file <path>]",
     "  ouro mail backfill-indexes [--agent <name>] [--foreground]",
     "  ouro mail sweep-orphans [--agent <name>] [--live]",
     "  ouro mail sync-cache [--agent <name>]",
@@ -1482,9 +1483,10 @@ function parseVaultConfigCommand(args: string[]): OuroCliCommand {
   return { kind: "vault.config.set", ...(agent ? { agent } : {}), key, ...(value !== undefined ? { value } : {}), ...(valueFile !== undefined ? { valueFile } : {}), ...(scope ? { scope } : {}) }
 }
 
-function normalizeConnectTarget(value: string | undefined): "providers" | "perplexity" | "embeddings" | "teams" | "bluebubbles" | "mail" | "voice" | "a2a" | "telegram" | "workbench" | undefined {
+export function normalizeConnectTarget(value: string | undefined): ConnectTarget | undefined {
   if (!value) return undefined
   if (value === "providers" || value === "provider" || value === "auth") return "providers"
+  if (value === "search" || value === "web-search") return "search"
   if (value === "perplexity" || value === "perplexity-search") return "perplexity"
   if (value === "embeddings" || value === "embedding" || value === "memory" || value === "note-search" || value === "notes") return "embeddings"
   if (value === "teams" || value === "msteams" || value === "microsoft-teams") return "teams"
@@ -1494,7 +1496,7 @@ function normalizeConnectTarget(value: string | undefined): "providers" | "perpl
   if (value === "a2a" || value === "agent2agent" || value === "agent-to-agent") return "a2a"
   if (value === "telegram") return "telegram"
   if (value === "workbench" || value === "ouro-workbench" || value === "terminal-workbench") return "workbench"
-  throw new Error("Usage: ouro connect [providers|perplexity|embeddings|teams|bluebubbles|mail|voice|a2a|telegram|workbench] [--agent <name>]")
+  throw new Error("Usage: ouro connect [providers|search|perplexity|embeddings|teams|bluebubbles|mail|voice|a2a|telegram|workbench] [--agent <name>]")
 }
 
 function extractRotateMissingMailKeysFlag(args: string[]): { rest: string[]; rotateMissingMailKeys: boolean } {
@@ -1528,11 +1530,20 @@ function extractA2AConnectFlags(args: string[]): { rest: string[]; host?: string
   return { rest, ...flags }
 }
 
+function extractApiKeyFileFlag(args: string[]): { rest: string[]; apiKeyFile?: string } {
+  const at = args.indexOf("--api-key-file")
+  if (at < 0) return { rest: args }
+  const apiKeyFile = args[at + 1]
+  if (!apiKeyFile || apiKeyFile.startsWith("--")) throw new Error("--api-key-file needs a path (use /dev/stdin to pipe the key)")
+  return { rest: [...args.slice(0, at), ...args.slice(at + 2)], apiKeyFile }
+}
+
 function parseConnectCommand(args: string[]): OuroCliCommand {
-  const usageText = "Usage: ouro connect [providers|perplexity|embeddings|teams|bluebubbles|mail|voice|a2a|telegram|workbench] [--agent <name>] [--rotate-missing-mail-keys] [a2a: --host <address> --port <port> --public-url <url>]"
+  const usageText = "Usage: ouro connect [providers|search|perplexity|embeddings|teams|bluebubbles|mail|voice|a2a|telegram|workbench] [--agent <name>] [--rotate-missing-mail-keys] [search: --api-key-file <path>] [a2a: --host <address> --port <port> --public-url <url>]"
   const { agent, rest: afterAgent } = extractAgentFlag(args)
   const a2aFlags = extractA2AConnectFlags(afterAgent)
-  const mailFlags = extractRotateMissingMailKeysFlag(a2aFlags.rest)
+  const keyFlag = extractApiKeyFileFlag(a2aFlags.rest)
+  const mailFlags = extractRotateMissingMailKeysFlag(keyFlag.rest)
   if (mailFlags.rest.length > 1) throw new Error(usageText)
   const target = normalizeConnectTarget(mailFlags.rest[0])
   if (mailFlags.rotateMissingMailKeys && target !== "mail") {
@@ -1540,8 +1551,10 @@ function parseConnectCommand(args: string[]): OuroCliCommand {
   }
   const hasA2AFlags = a2aFlags.host !== undefined || a2aFlags.port !== undefined || a2aFlags.publicUrl !== undefined
   if (hasA2AFlags && target !== "a2a") throw new Error("--host, --port and --public-url require `ouro connect a2a`.")
+  if (keyFlag.apiKeyFile !== undefined && target !== "search") throw new Error("--api-key-file requires `ouro connect search`.")
   return {
     kind: "connect",
+    ...(keyFlag.apiKeyFile !== undefined ? { apiKeyFile: keyFlag.apiKeyFile } : {}),
     ...(agent ? { agent } : {}),
     ...(target ? { target } : {}),
     ...(a2aFlags.host !== undefined ? { a2aHost: a2aFlags.host } : {}),

@@ -1315,8 +1315,8 @@ describe("provider CLI command parsing", () => {
     expect(parseOuroCommand(["account", "ensure"])).toEqual({
       kind: "account.ensure",
     })
-    expect(() => parseOuroCommand(["connect", "perplexity", "bluebubbles", "--agent", "Slugger"])).toThrow("providers|perplexity|embeddings|teams|bluebubbles|mail|voice|a2a|telegram|workbench")
-    expect(() => parseOuroCommand(["connect", "unknown", "--agent", "Slugger"])).toThrow("providers|perplexity|embeddings|teams|bluebubbles|mail|voice|a2a|telegram|workbench")
+    expect(() => parseOuroCommand(["connect", "perplexity", "bluebubbles", "--agent", "Slugger"])).toThrow("providers|search|perplexity|embeddings|teams|bluebubbles|mail|voice|a2a|telegram|workbench")
+    expect(() => parseOuroCommand(["connect", "unknown", "--agent", "Slugger"])).toThrow("providers|search|perplexity|embeddings|teams|bluebubbles|mail|voice|a2a|telegram|workbench")
     expect(() => parseOuroCommand(["connect", "teams", "--agent", "Slugger", "--rotate-missing-mail-keys"])).toThrow("--rotate-missing-mail-keys requires `ouro connect mail`.")
     expect(() => parseOuroCommand(["connect", "mail", "--agent", "Slugger", "--owner-email", "owner@example.test"])).toThrow("ouro connect")
     expect(() => parseOuroCommand(["account", "ensure", "--agent", "Slugger", "--owner-email", "owner@example.test"])).toThrow("ouro account ensure")
@@ -5410,6 +5410,10 @@ describe("provider CLI command execution", () => {
     const replaced = await run("replace", "--server", "https://vault.example.com")
     expect(replaced).toContain("Re-enter provider credentials")
     expect(replaced.replace(/[^\w']+/g, " ")).toContain("Only ouro's mail account rsvp and a2a identity commands need them")
+    const words = (text: string) => text.replace(/[^\w'-]+/g, " ")
+    expect(words(replaced)).toContain("ouro up --agent Slugger")
+    writeJson(path.join(bundlesRoot, "Slugger.ouro", "state", "daemon.json"), { pid: process.pid })
+    expect(words(await run("replace", "--server", "https://vault.example.com"))).toContain("ouro restart --agent Slugger")
 
     mockVaultDeps.rawSecrets.clear()
     resetRuntimeCredentialConfigCache()
@@ -8852,7 +8856,7 @@ describe("provider CLI command execution", () => {
   describe("for an agent that runs on ouro-v2", () => {
     const lane = { provider: "anthropic", model: "claude-opus-4-6" }
 
-    function v2Agent(live: boolean): { bundlesRoot: string; homeDir: string; next: string } {
+    function v2Agent(): { bundlesRoot: string; homeDir: string } {
       const bundlesRoot = makeTempDir("provider-cli-connect-v2-bundles")
       const bundleRoot = agentRoot(bundlesRoot, "Slugger")
       writeJson(path.join(bundleRoot, "agent.json"), {
@@ -8860,27 +8864,12 @@ describe("provider CLI command execution", () => {
         providerFallback: { outward: [{ provider: "minimax", model: "m" }], inner: [] },
         senses: { imessage: { enabled: true } },
       })
-      if (live) writeJson(path.join(bundleRoot, "state", "daemon.json"), { pid: process.pid })
-      return { bundlesRoot, homeDir: makeTempDir("provider-cli-connect-v2-home"), next: live ? `ouro-v2 restart --bundle ${bundleRoot}` : "ouro up --agent Slugger" }
+      writeJson(path.join(bundleRoot, "state", "daemon.json"), { pid: process.pid })
+      return { bundlesRoot, homeDir: makeTempDir("provider-cli-connect-v2-home") }
     }
 
-    it.each([true, false])("turns Telegram on and names the ouro-v2 command (ouro-v2 running: %s)", async (live) => {
-      const { bundlesRoot, homeDir, next } = v2Agent(live)
-      const deps = makeCliDeps(homeDir, bundlesRoot, {
-        promptInput: async () => "424242",
-        promptSecret: async () => "123456:private-bot-token",
-      })
-
-      const result = await runOuroCli(["connect", "telegram", "--agent", "Slugger"], deps)
-
-      expect(result).toContain(`Next: run \`${next}\` so the daemon starts the Telegram long poll.`)
-      const written = readAgentConfig(bundlesRoot, "Slugger")
-      expect(written).toMatchObject({ outward: lane, inner: lane, senses: { imessage: { enabled: true }, telegram: { enabled: true } } })
-      expect(written).not.toHaveProperty("humanFacing")
-    })
-
     it("`ouro use` leaves the test and the change to ouro-v2, and passes its exit code on", async () => {
-      const { bundlesRoot, homeDir } = v2Agent(true)
+      const { bundlesRoot, homeDir } = v2Agent()
       // ouro-v2 syncs its own agents, so `ouro` runs no sync here and prints no sync line.
       writeJson(path.join(agentRoot(bundlesRoot, "Slugger"), "agent.json"), { ...readAgentConfig(bundlesRoot, "Slugger"), sync: { enabled: true, remote: "origin" } })
       const runV2Command = vi.fn<NonNullable<OuroCliDeps["runV2Command"]>>(async () => 0)
@@ -8912,7 +8901,7 @@ describe("provider CLI command execution", () => {
       { typed: ["auth", "verify", "--agent", "Slugger", "--provider", "minimax"], args: ["--test", "--provider", "minimax"] },
       { typed: ["check", "--agent", "Slugger", "--lane", "inner"], args: ["--test", "--lane", "inner"] },
     ])("ouro $typed.0 leaves the live test to ouro-v2 with $args, and passes its exit code on", async ({ typed, args }) => {
-      const { bundlesRoot, homeDir } = v2Agent(true)
+      const { bundlesRoot, homeDir } = v2Agent()
       const runV2Command = vi.fn<NonNullable<OuroCliDeps["runV2Command"]>>(async () => 3)
       const setExitCode = vi.fn()
       const deps = makeCliDeps(homeDir, bundlesRoot, { runV2Command, setExitCode })
@@ -8926,7 +8915,7 @@ describe("provider CLI command execution", () => {
     })
 
     it("`ouro auth verify` refuses a provider ouro-v2 doesn't have", async () => {
-      const { bundlesRoot, homeDir } = v2Agent(true)
+      const { bundlesRoot, homeDir } = v2Agent()
       const runV2Command = vi.fn(async () => 0)
 
       await expect(runOuroCli(["auth", "verify", "--agent", "Slugger", "--provider", "azure"], makeCliDeps(homeDir, bundlesRoot, { runV2Command })))
@@ -8935,7 +8924,7 @@ describe("provider CLI command execution", () => {
     })
 
     it("`ouro use` refuses a provider ouro-v2 doesn't have", async () => {
-      const { bundlesRoot, homeDir } = v2Agent(true)
+      const { bundlesRoot, homeDir } = v2Agent()
       const runV2Command = vi.fn(async () => 0)
 
       await expect(runOuroCli(["use", "--agent", "Slugger", "--lane", "outward", "--provider", "azure", "--model", "gpt-5"], makeCliDeps(homeDir, bundlesRoot, { runV2Command })))
@@ -8943,95 +8932,10 @@ describe("provider CLI command execution", () => {
       expect(runV2Command).not.toHaveBeenCalled()
     })
 
-    it("turns Telegram on for an agent whose provider only ouro-v2 has, and asks which provider `ouro auth` means", async () => {
-      const { bundlesRoot, homeDir } = v2Agent(true)
-      const lanes = { outward: { provider: "openai", model: "m" }, inner: lane }
-      writeJson(path.join(agentRoot(bundlesRoot, "Slugger"), "agent.json"), { version: 2, ...lanes })
-      const deps = makeCliDeps(homeDir, bundlesRoot, {
-        promptInput: async () => "424242",
-        promptSecret: async () => "123456:private-bot-token",
-      })
-
-      await runOuroCli(["connect", "telegram", "--agent", "Slugger"], deps)
-
-      expect(readAgentConfig(bundlesRoot, "Slugger")).toMatchObject({ ...lanes, senses: { telegram: { enabled: true } } })
-      await expect(runOuroCli(["auth", "--agent", "Slugger"], deps)).rejects.toThrow("unsupported provider 'openai'")
-    })
-
-    it("says ouro-v2 runs iMessage instead of offering BlueBubbles setup", async () => {
-      const { bundlesRoot, homeDir } = v2Agent(true)
-      writeMachineIdentity(homeDir, "machine_v2")
-      const before = readAgentConfig(bundlesRoot, "Slugger")
-      const check = `ouro-v2 doctor --bundle ${agentRoot(bundlesRoot, "Slugger")}`
-      const promptSecret = vi.fn(async () => "secret")
-      const deps = makeCliDeps(homeDir, bundlesRoot, { promptSecret })
-
-      const listed = await runOuroCli(["connect", "--agent", "Slugger"], { ...deps, promptInput: undefined })
-      expect(listed).toMatch(/BlueBubbles iMessage.*run by ouro-v2/)
-      expect(listed).toContain(`Run: ${check}`)
-      expect(listed).not.toContain("connect bluebubbles")
-
-      await expect(runOuroCli(["connect", "--agent", "Slugger"], { ...deps, promptInput: async () => "5" })).rejects.toThrow(check)
-      await expect(runOuroCli(["connect", "bluebubbles", "--agent", "Slugger"], { ...deps, promptInput: async () => "" })).rejects.toThrow("Slugger runs on ouro-v2")
-      expect(promptSecret).not.toHaveBeenCalled()
-      expect(readAgentConfig(bundlesRoot, "Slugger")).toEqual(before)
-    })
-
-    it.each([
-      [{ imessage: { enabled: false } }, /BlueBubbles iMessage.*not attached/],
-      [{ bluebubbles: true }, /BlueBubbles iMessage.*run by ouro-v2/],
-    ])("reads whether ouro-v2 has iMessage on from %o", async (senses, row) => {
-      const { bundlesRoot, homeDir } = v2Agent(true)
-      writeMachineIdentity(homeDir, "machine_v2")
-      writeJson(path.join(agentRoot(bundlesRoot, "Slugger"), "agent.json"), { version: 2, outward: lane, inner: lane, senses })
-
-      let menu = ""
-      await runOuroCli(["connect", "--agent", "Slugger"], makeCliDeps(homeDir, bundlesRoot, {
-        isTTY: true, stdoutColumns: 240, promptInput: async (text) => { menu = text; return "" },
-      }))
-
-      // eslint-disable-next-line no-control-regex -- the menu is colored
-      const plain = menu.replace(/\x1b\[[0-9;]*m/g, "")
-      expect(plain).toMatch(row)
-      expect(plain.includes("Off. Set it up for ouro-v2:")).toBe(senses.bluebubbles === undefined)
-    })
-
-    it("keeps BlueBubbles on when agent.json says it with a plain true", async () => {
-      const { bundlesRoot, homeDir } = v2Agent(false)
-      writeMachineIdentity(homeDir, "machine_v2")
-      writeJson(path.join(agentRoot(bundlesRoot, "Slugger"), "agent.json"), { version: 2, outward: lane, inner: lane, senses: { bluebubbles: true } })
-      const answers = ["http://127.0.0.1:1234", "", "", "", "", "clawdbot"]
-      const deps = makeCliDeps(homeDir, bundlesRoot, {
-        promptInput: async () => answers.shift() ?? "",
-        promptSecret: async () => "secret",
-        setupBlueBubblesHost: async () => { throw new Error("host setup stopped") },
-      })
-
-      await expect(runOuroCli(["connect", "bluebubbles", "--agent", "Slugger"], deps)).rejects.toThrow("host setup stopped")
-
-      expect(readAgentConfig(bundlesRoot, "Slugger").senses).toEqual({ bluebubbles: { enabled: true, hostUsername: "clawdbot" } })
-    })
-
-    it.each([
-      ["perplexity", []],
-    ])("connects %s without restarting the v1 daemon other agents use", async (target, answers) => {
-      const { bundlesRoot, homeDir, next } = v2Agent(true)
-      writeMachineIdentity(homeDir, "machine_v2")
-      const sendCommand = vi.fn(async () => ({ ok: true, summary: "" }))
-      const startDaemonProcess = vi.fn(async () => ({ pid: 1 }))
-      const deps = makeCliDeps(homeDir, bundlesRoot, {
-        checkSocketAlive: async () => true,
-        sendCommand,
-        startDaemonProcess,
-        promptInput: async () => answers.shift() ?? "",
-        promptSecret: async () => "secret",
-      })
-
-      const result = await runOuroCli(["connect", target, "--agent", "Slugger"], deps)
-
-      expect(result).toContain(`Slugger runs on ouro-v2; run \`${next}\` to load the change`)
-      expect(sendCommand).not.toHaveBeenCalled()
-      expect(startDaemonProcess).not.toHaveBeenCalled()
+    it("asks which provider `ouro auth` means when the agent's own is one only ouro-v2 has", async () => {
+      const { bundlesRoot, homeDir } = v2Agent()
+      writeJson(path.join(agentRoot(bundlesRoot, "Slugger"), "agent.json"), { version: 2, outward: { provider: "openai", model: "m" }, inner: lane })
+      await expect(runOuroCli(["auth", "--agent", "Slugger"], makeCliDeps(homeDir, bundlesRoot))).rejects.toThrow("unsupported provider 'openai'")
     })
   })
 
