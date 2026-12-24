@@ -17,8 +17,9 @@ function git(cwd: string, ...args: string[]) {
 }
 
 // A clone whose origin is a local folder, a `gh` that answers as GitHub would, and a `rustup` that
-// says it was the one called.
-function setUp({ workflowOnMain = true, code = 0, finishes = true, answers = [] as string[] } = {}) {
+// says it was the one called. gh 2.97 and later refuse to print a log, which holds colour codes,
+// without --allow-escape-sequences, and older ones don't know that flag.
+function setUp({ workflowOnMain = true, code = 0, finishes = true, answers = [] as string[], ghLogs = "refuses colours" } = {}) {
   const base = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "cargo-off-host-")))
   tempDirs.push(base)
   const bare = path.join(base, "origin.git")
@@ -55,7 +56,13 @@ function setUp({ workflowOnMain = true, code = 0, finishes = true, answers = [] 
     `#!/bin/bash
 case "$*" in
   *dispatches*) cat > "${base}/request"; git -C "${bare}" for-each-ref --format='%(refname)' refs/run > "${base}/refs"; echo 7 ;;
-  *jobs/9/logs*) cat "${base}/log" ;;
+  *jobs/9/logs*)
+    case "${ghLogs}, $*" in
+      "refuses colours, "*--allow-escape-sequences*) ;;
+      "refuses colours, "*) echo "the response contains terminal escape sequences" >&2; exit 1 ;;
+      *--allow-escape-sequences*) echo "unknown flag: --allow-escape-sequences" >&2; exit 1 ;;
+    esac
+    cat "${base}/log" ;;
   *runs/7/jobs*) echo 9 ;;
   *runs/7*) next=$(head -1 "${base}/answers"); sed -i.bak 1d "${base}/answers"; echo "\${next:-completed}" ;;
 esac
@@ -147,6 +154,12 @@ describe("engine/tools/cargo", { timeout: 60_000 }, () => {
     const gone = setUp({ answers: ["queued", missing] }).cargo(["test"])
     expect(gone.status).toBe(1)
     expect(gone.stderr).toContain("can't follow")
+  })
+
+  it.each(["refuses colours", "is older"])("reads the runner's output with a gh that %s", (ghLogs) => {
+    const run = setUp({ code: 101, ghLogs }).cargo(["test"])
+    expect(run.status).toBe(101)
+    expect(run.stdout).toContain("error at ")
   })
 
   it("says so, and how to run it here, when the runner stops early", () => {

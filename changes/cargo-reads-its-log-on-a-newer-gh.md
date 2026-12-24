@@ -1,0 +1,1 @@
+`cargo test`, `check` and `clippy` run on GitHub's machines from a Mac with `gh` 2.97 or later show their output again. Before, each run ended with "cargo's output couldn't be read", even one that passed. Install the new `engine/tools/cargo` as its first lines say.
