@@ -8,6 +8,7 @@ use ouro_cli::{EXIT_DONE, EXIT_ERROR, EXIT_USAGE, Output, run};
 use ouro_core::{ContentBlock, Message};
 use ouro_mind::prompt::attach_turn_context;
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use std::io::Cursor;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -127,8 +128,16 @@ fn seed_memory(root: &Path) {
 }
 
 /// Saves `messages` as session `id`'s history, last changed `secs` after the Unix epoch.
+/// Saved as the daemon does it: an id that isn't a plain file name gets a stand-in and a record.
 fn save_session(root: &Path, id: &str, messages: &[Message], secs: u64) {
-    let rel = format!("state/sessions/{id}.history.json");
+    let mut name = id.replace(':', "_");
+    if name != id {
+        let hash = format!("{:x}", Sha256::digest(id.as_bytes()));
+        name = format!("{name}-{}", &hash[..8]);
+        let record = json!({"session_id": id}).to_string();
+        write(root, &format!("state/session-ids/{name}.json"), &record);
+    }
+    let rel = format!("state/sessions/{name}.history.json");
     write(root, &rel, &serde_json::to_string(messages).unwrap());
     let file = std::fs::File::options()
         .write(true)
