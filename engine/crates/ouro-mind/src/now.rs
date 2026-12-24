@@ -52,6 +52,51 @@ pub struct Sent {
     pub by: Named,
     pub text: String,
     pub ago_ms: u64,
+    pub since: Option<Since>,
+}
+
+/// What is known about a sent message since. Only an answer to it shows that they saw it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Since {
+    /// They have sent no message since.
+    Nothing { who: String },
+    /// They have sent one since, which may be about something else.
+    Wrote { who: String, ago_ms: u64 },
+    /// They replied to that very message, or reacted to it.
+    Answered {
+        who: String,
+        reaction: Option<String>,
+        ago_ms: u64,
+    },
+}
+
+impl std::fmt::Display for Since {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Nothing { who } => write!(
+                f,
+                "no message from {} since, so not known to be seen",
+                clean(who)
+            ),
+            Self::Wrote { who, ago_ms } => write!(
+                f,
+                "{} has written since, {} ago, maybe about something else",
+                clean(who),
+                ago(*ago_ms)
+            ),
+            Self::Answered {
+                who,
+                reaction,
+                ago_ms,
+            } => {
+                let how = match reaction {
+                    Some(name) => format!("reacted \"{}\"", clean(name)),
+                    None => "replied".into(),
+                };
+                write!(f, "{} {how} to it {} ago", clean(who), ago(*ago_ms))
+            }
+        }
+    }
 }
 
 /// An open promise that is coming due, or that nothing is keeping.
@@ -259,11 +304,13 @@ impl NowBoard {
             } else {
                 format!(" by {}", self.named(&s.by))
             };
+            let since = s.since.iter().map(|since| format!("; {since}"));
             format!(
-                "- sent {} ago to {}{by}: \"{}\"",
+                "- sent {} ago to {}{by}: \"{}\"{}",
                 ago(s.ago_ms),
                 self.named(&s.chat),
-                self.quote(&s.text)
+                self.quote(&s.text),
+                since.collect::<String>()
             )
         });
         let rested = self.rested.iter().map(|r| {
@@ -478,6 +525,7 @@ mod tests {
                 by: named("imessage:pat", Some("imessage chat with Pat")),
                 text: "x".repeat(300),
                 ago_ms: 47 * 60_000,
+                since: None,
             }],
             due: vec![
                 Due {
@@ -524,6 +572,7 @@ mod tests {
             by,
             text: "hi".into(),
             ago_ms: 0,
+            since: None,
         };
         let worker = named("mcp:w", None);
         let board = NowBoard {
@@ -562,6 +611,7 @@ mod tests {
             by: named("s", None),
             text: promise.clone(),
             ago_ms: i,
+            since: None,
         };
         let board = NowBoard {
             sent: (0..10).map(sent).collect(),

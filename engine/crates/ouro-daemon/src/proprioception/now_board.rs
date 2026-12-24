@@ -21,7 +21,9 @@ use ouro_arc::{
     TASK_WATCHING, day_from_ms, lifecycle_open, record_due_ms, record_time_ms,
 };
 use ouro_core::{Message, Role};
-use ouro_mind::now::{Asked, Due, Earlier, Ended, Named, NowBoard, Rested, Sent, Work, Working};
+use ouro_mind::now::{
+    Asked, Due, Earlier, Ended, Named, NowBoard, Rested, Sent, Since, Work, Working,
+};
 use ouro_sense_host::friends::{BundleFriends, FriendDirectory};
 use ouro_sense_host::steer::ActiveTurn;
 use serde_json::Value;
@@ -381,6 +383,7 @@ impl View<'_> {
                 board.sent.push(Sent {
                     chat: labels.session(&m.session),
                     by: labels.sender(&m.key, &m.session),
+                    since: labels.since(&m, now_ms),
                     text: m.text,
                     ago_ms,
                 });
@@ -591,6 +594,42 @@ impl<'a> Labels<'a> {
             id: session.to_string(),
             name,
         }
+    }
+
+    /// What is known since `sent` was sent. A group shows only an answer to it: who else has seen
+    /// it there isn't known.
+    fn since(&self, sent: &Moment, now_ms: u64) -> Option<Since> {
+        let ago = |at: u64| now_ms.saturating_sub(at);
+        let (transport, conv) = sent.session.split_once(':')?;
+        // A thread is its own session, in the chat it is part of.
+        let chat = conv.rsplit_once('#').map_or(conv, |(chat, _)| chat);
+        let id = sent.message_id.as_deref();
+        if let Some(a) = id.and_then(|id| self.arc.answer_to(transport, chat, id).ok()?) {
+            return Some(Since::Answered {
+                who: self
+                    .person(transport, &a.sender)
+                    .unwrap_or_else(|| "someone".into()),
+                reaction: a.reaction,
+                ago_ms: ago(a.at_ms),
+            });
+        }
+        let (None, Some(ext)) = self.arc.chat_identity(transport, conv).ok()? else {
+            return None;
+        };
+        let person = self.friends.lookup(transport, &ext)?;
+        // This is about what a person has seen.
+        if person.kind.as_deref() == Some("agent") {
+            return None;
+        }
+        let wrote = local_time::last_wrote(self.arc, &person, None).ok()?;
+        let who = person.name;
+        Some(match wrote.filter(|at| *at > sent.at_ms) {
+            Some(at) => Since::Wrote {
+                who,
+                ago_ms: ago(at),
+            },
+            None => Since::Nothing { who },
+        })
     }
 
     /// Who sent a message to `session`, or steered it, from the key it is recorded under.

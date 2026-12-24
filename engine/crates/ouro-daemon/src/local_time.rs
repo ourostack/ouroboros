@@ -359,18 +359,25 @@ pub(crate) fn sender_lines(
     lines
 }
 
-/// When `person` last wrote, in any chat, before `before_key`.
+/// When `person` last wrote, in any chat, before `before_key`: when they sent it, which can be long
+/// before it arrived. Another agent speaking for them over MCP isn't them.
 pub(crate) fn last_wrote(
     arc: &ArcStore,
     person: &ouro_sense_host::friends::FriendRecord,
     before_key: Option<&str>,
 ) -> ouro_arc::Result<Option<u64>> {
-    arc.previous_message_ms(&person.id, before_key, |transport, sender, tenant| {
-        person
-            .external_ids
-            .iter()
-            .any(|e| e.matches(transport, sender, tenant))
-    })
+    arc.find_message(
+        &person.id,
+        before_key,
+        |transport, sender, tenant| {
+            let mut ids = person.external_ids.iter();
+            ids.any(|e| e.matches(transport, sender, tenant))
+        },
+        |at, payload| {
+            let sent = payload["params"]["sent_at"].as_u64();
+            (payload["transport"] != "mcp").then(|| sent.map_or(at, |sent| sent.min(at)))
+        },
+    )
 }
 
 /// `3h ago`, `12m ago`, `2d ago`.
