@@ -133,10 +133,6 @@ impl HttpKeySource {
         }
     }
 
-    pub fn bot_framework() -> Self {
-        Self::new(BOT_FRAMEWORK_OPENID_URL)
-    }
-
     pub fn with_min_refetch(mut self, d: Duration) -> Self {
         self.min_refetch = d;
         self

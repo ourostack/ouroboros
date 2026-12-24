@@ -275,7 +275,7 @@ fn a_silent_final_step_never_streams_the_marker_after_progress() {
         )
         .unwrap();
     assert!(ouro_core::is_silent_reply(&report.text));
-    assert_eq!(visible, "Checking.");
+    assert_eq!(visible, format!("Checking.{}", ouro_core::turn::STEP_END));
 }
 
 /// Ouroboros's inbound #909 and #910: a peer asked, the model's reply had nothing in it, and the

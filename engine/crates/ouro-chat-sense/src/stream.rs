@@ -1,7 +1,7 @@
 //! Streaming-edit throttling. Platforms rate-limit message edits, so partial text is sent at
-//! most every `min_interval_ms` and only when it grew enough to matter; the final text is
-//! always delivered, and a stream that stalls without a final is flushed rather than left
-//! showing an unfinished sentence.
+//! most every `min_interval_ms`: at once when it grew enough to matter, otherwise on the next
+//! [`StreamSession::held_back`]. The final text is always delivered, and a stream that stalls
+//! without a final is closed.
 
 #[derive(Debug, Clone)]
 pub struct StreamThrottle {
@@ -73,6 +73,21 @@ impl StreamSession {
         }
         self.shown = Some(full_text.to_string());
         Some(full_text.to_string())
+    }
+
+    /// Text [`Self::update`] held back that is due now, so a pause in the writing never leaves
+    /// half a sentence on screen.
+    pub fn held_back(&mut self, now_ms: u64) -> Option<String> {
+        if self.finalized
+            || now_ms.saturating_sub(self.last_edit_ms) < self.throttle.min_interval_ms
+            || self.latest.trim().is_empty()
+            || self.shown.as_ref() == Some(&self.latest)
+        {
+            return None;
+        }
+        self.last_edit_ms = now_ms;
+        self.shown = Some(self.latest.clone());
+        self.shown.clone()
     }
 
     /// For a stream the host stopped finishing: flush the latest text once it has been idle

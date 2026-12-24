@@ -1305,6 +1305,37 @@ fn a_sub_agent_has_only_the_limits_its_parent_sets() {
 }
 
 #[test]
+fn a_step_that_speaks_before_its_tool_call_streams_its_end() {
+    let rig = Rig::new(vec![
+        vec![
+            ModelEvent::TextDelta("Checking.".into()),
+            ModelEvent::Block(ContentBlock::tool_use(
+                "c1",
+                "read_file",
+                json!({"path": "a.txt"}),
+            )),
+            ModelEvent::Stop(StopReason::ToolUse),
+        ],
+        call("c2", "read_file", json!({"path": "b.txt"})),
+        say("Found it."),
+    ]);
+    let mut deltas = Vec::new();
+    run_turn_streaming(
+        &rig.deps(),
+        &cfg(),
+        &mut Vec::new(),
+        Message::user_text("look"),
+        &mut |chunk| deltas.push(chunk.to_string()),
+    )
+    .unwrap();
+    // The second step called a tool without a word, so it has no message to end.
+    assert_eq!(
+        deltas,
+        vec!["Checking.", ouro_core::turn::STEP_END, "\n\n", "Found it."]
+    );
+}
+
+#[test]
 fn run_turn_streaming_forwards_live_deltas_handles_tools_and_skips_blank_retry() {
     // 1. Multi-step tool turn: ThinkingDelta + ToolUse on step 1 emit nothing; step 2 streams live.
     let rig = Rig::new(vec![

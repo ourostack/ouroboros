@@ -172,6 +172,10 @@ pub struct TurnDeps<'a> {
     pub cancel: &'a CancelToken,
 }
 
+/// Streamed as its own piece when a step that said something goes on to call tools: what streams
+/// after it is a new message, not more of this one.
+pub const STEP_END: &str = "\u{1e}";
+
 type OnDelta<'a> = &'a mut dyn FnMut(&str);
 type OnStep<'a> = &'a mut dyn FnMut(&[Message]);
 type News<'a> = &'a mut dyn FnMut(&[Message]) -> Vec<String>;
@@ -179,7 +183,8 @@ type News<'a> = &'a mut dyn FnMut(&[Message]) -> Vec<String>;
 /// Optional callbacks into a running turn; all default to none.
 #[derive(Default)]
 pub struct TurnObserver<'a> {
-    /// Receives assistant text as it streams.
+    /// Receives assistant text as it streams, with [`STEP_END`] and [`TRUNCATION_MARKER`] as
+    /// pieces of their own.
     pub on_delta: Option<OnDelta<'a>>,
     /// Receives the whole history each time the turn adds to it: tool calls about to run, their
     /// results, delivered guidance, a continuation request, or the final reply. A host that saves
@@ -191,6 +196,13 @@ pub struct TurnObserver<'a> {
 }
 
 impl TurnObserver<'_> {
+    /// Marks the end of a step that calls tools, if it `said` anything.
+    fn step_end(&mut self, said: bool) {
+        if said && let Some(cb) = self.on_delta.as_deref_mut() {
+            cb(STEP_END);
+        }
+    }
+
     fn step_complete(&mut self, history: &[Message]) {
         if let Some(cb) = self.on_step_complete.as_deref_mut() {
             cb(history);
@@ -5931,6 +5943,7 @@ fn drive(
                 truncated,
             });
         }
+        let said = continuing || !silent && !text.trim().is_empty();
         continuing = false;
         continued.clear();
         history.push(message);
@@ -5949,6 +5962,7 @@ fn drive(
                 dctx.commit_history,
                 dctx.ownership_fence,
             )?;
+            dctx.observer.step_end(said);
             continue;
         }
         if let Some(w) = &cfg.waiting
@@ -5962,6 +5976,7 @@ fn drive(
         if dctx.ownership_fence.is_none() {
             commit_step(history, dctx.observer, dctx.commit_history, None)?;
         }
+        dctx.observer.step_end(said);
         let assistant_message_index = history.len() - 1;
         let assistant_message_id = history.last().and_then(|m| m.id.as_deref());
         let batch = CallBatch {

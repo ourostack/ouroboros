@@ -5,7 +5,6 @@ use crate::connector::{BotApi, ConversationRef, retry_after_ms};
 use crate::health::SendHealth;
 use crate::hub::{Bounded, Hub, emit, lock};
 use crate::markdown::{DEFAULT_TEAMS_MAX_BYTES, chunk_teams_markdown};
-use ouro_chat_sense::stream::{StreamSession, StreamThrottle};
 use ouro_chat_sense::typing::TypingKeepalive;
 use ouro_sense_sdk::telemetry::{Level, TelemetrySink};
 use ouro_sense_sdk::{
@@ -18,7 +17,7 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
 const MAX_STREAM_RETRY_BACKOFF_MS: u64 = 30_000;
-/// How long a settled stream is remembered, so a late final for it edits instead of reposting.
+/// How long a closed stream is remembered, so a late final for it edits instead of reposting.
 const SETTLED_STREAM_RETENTION_MS: u64 = 600_000;
 /// Attachments named one by one in a "not delivered" note; the rest are counted.
 const MAX_LISTED_ATTACHMENTS: usize = 10;
@@ -30,7 +29,10 @@ pub struct OutboundConfig {
     pub max_chars: usize,
     /// UTF-8 bytes per Teams message; keeps payloads safely under Teams' ~28 KB activity limit.
     pub max_bytes: usize,
-    pub throttle: StreamThrottle,
+    /// The least time between two pieces of one streamed message.
+    pub stream_every_ms: u64,
+    /// A streamed message nobody has written to for this long is closed with what it says.
+    pub stream_stall_ms: u64,
     pub typing_refresh_ms: u64,
     /// A typing indicator never outlives this, even if the host forgets to stop it.
     pub typing_max_ms: u64,
@@ -41,7 +43,9 @@ impl Default for OutboundConfig {
         Self {
             max_chars: 4000,
             max_bytes: DEFAULT_TEAMS_MAX_BYTES,
-            throttle: StreamThrottle::default(),
+            // Teams takes one request a second per stream (its "Stream agent messages" page).
+            stream_every_ms: 1_000,
+            stream_stall_ms: 15_000,
             typing_refresh_ms: 3_500,
             typing_max_ms: 120_000,
         }
@@ -81,24 +85,26 @@ enum Delivery {
     Done(DeliveryReceipt),
 }
 
+/// One message shown as it is written. Teams opens it on the first piece, takes the whole text so
+/// far with each later one, and closes it with an ordinary message under the same id.
 struct Stream {
     conv_id: String,
     conv: ConversationRef,
-    reply_to: Option<String>,
-    message_id: String,
-    session: StreamSession,
+    thread_id: Option<String>,
+    /// What Teams calls the stream and then the message; `None` until the first piece lands.
+    message_id: Option<String>,
+    /// Pieces Teams took.
+    pieces: u64,
     on_screen: String,
     latest: String,
-    composed_ui: Option<ComposedUi>,
-    card_sent: bool,
-    /// Overflow activity IDs and their text. A stall flush can precede a longer final edit.
-    overflow: Vec<(String, String)>,
-    /// The final text landed.
-    settled: bool,
-    touched_ms: u64,
-    retry_not_before_ms: u64,
-    /// Attachments sent with this stream, listed in a note under the final text.
-    undelivered: Vec<AttachmentRef>,
+    /// Teams ended the stream, so only an edit changes the message now.
+    closed: bool,
+    /// Teams refused a piece, so it is sent no more of them, only the final.
+    refused: bool,
+    /// The host has sent the final, and owns what becomes of it.
+    finished: bool,
+    fed_ms: u64,
+    next_ms: u64,
 }
 
 struct Typing {
@@ -204,6 +210,12 @@ impl TeamsHandler {
         chunk_teams_markdown(text, self.cfg.max_chars, self.cfg.max_bytes)
     }
 
+    /// A streamed message is split only where Teams' size limit is, never at `max_chars`: a split
+    /// would take back words already on screen.
+    fn render_streamed(&self, text: &str) -> Vec<String> {
+        chunk_teams_markdown(text, usize::MAX, self.cfg.max_bytes)
+    }
+
     fn receipt(id: &str) -> DeliveryReceipt {
         DeliveryReceipt {
             external_message_id: id.into(),
@@ -250,6 +262,25 @@ impl TeamsHandler {
         if ui.is_none() && parts.iter().all(|t| t.trim().is_empty()) {
             return Err(RpcError::new(code::TERMINAL, "message has no text"));
         }
+        let receipt = self.post_parts(p, conv, &parts, ui)?;
+        self.stop_typing(&p.conversation_id);
+        if let Some(ui) = &p.composed_ui {
+            let options = choices(ui);
+            if options.iter().any(Option::is_some) {
+                self.hub.offer_options(&p.conversation_id, options);
+            }
+        }
+        Ok(receipt)
+    }
+
+    /// Posts the parts of a message that are not out yet, `ui` on the last.
+    fn post_parts(
+        &self,
+        p: &OutboundParams,
+        conv: &ConversationRef,
+        parts: &[String],
+        ui: Option<&ComposedUi>,
+    ) -> Result<DeliveryReceipt, RpcError> {
         let reply_to = reply_target(p);
         let mut ids = self.posted(&p.idempotency_key);
         for (i, part) in parts.iter().enumerate().skip(ids.len()) {
@@ -269,107 +300,118 @@ impl TeamsHandler {
             );
             self.store(&p.idempotency_key, Delivery::Partial(ids.clone()));
         }
-        self.stop_typing(&p.conversation_id);
-        if let Some(ui) = &p.composed_ui {
-            let options = choices(ui);
-            if options.iter().any(Option::is_some) {
-                self.hub.offer_options(&p.conversation_id, options);
-            }
-        }
         Ok(self.done(&p.idempotency_key, ids.first().map_or("", String::as_str)))
     }
 
-    fn stream_start(
+    /// Takes the text so far. The first words go out at once; the rest from [`Self::tick`], so a
+    /// slow answer from Teams never holds up the turn that is writing.
+    fn stream_text(
         &self,
         p: &OutboundParams,
         conv: &ConversationRef,
     ) -> Result<DeliveryReceipt, RpcError> {
-        let sid = p
-            .stream_id
-            .clone()
-            .ok_or_else(|| RpcError::new(code::TERMINAL, "stream_start needs a stream_id"))?;
-        // Release the stream map before locking a stream: upkeep locks them in that order too.
-        let existing = lock(&self.streams).get(&sid).cloned();
-        if let Some(existing) = existing {
-            let id = lock(&existing).message_id.clone();
-            return Ok(self.done(&p.idempotency_key, &id));
-        }
+        let sid = (p.stream_id.as_ref())
+            .ok_or_else(|| RpcError::new(code::TERMINAL, "a stream needs a stream_id"))?;
         let now = now_ms();
-        let mut session = StreamSession::new(self.cfg.throttle.clone(), now);
-        let shown = session.update(&p.text, now);
-        let first = shown
-            .as_deref()
-            .map(|t| self.render(t).swap_remove(0))
-            .filter(|t| !t.trim().is_empty())
-            .unwrap_or_else(|| "\u{2026}".into());
-        let reply_to = reply_target(p);
-        let activity = BotApi::message_activity(
-            &p.conversation_id,
-            conv,
-            &first,
-            reply_to.as_deref(),
-            vec![],
-        );
-        let id = self
-            .api
-            .send(&p.conversation_id, conv, reply_to.as_deref(), &activity)?;
-        self.stop_typing(&p.conversation_id);
-        let mut stream = Stream {
-            conv_id: p.conversation_id.clone(),
-            conv: conv.clone(),
-            reply_to,
-            message_id: id.clone(),
-            session,
-            on_screen: first,
-            latest: p.text.clone(),
-            composed_ui: None,
-            card_sent: false,
-            overflow: Vec::new(),
-            settled: false,
-            touched_ms: now,
-            retry_not_before_ms: 0,
-            undelivered: Vec::new(),
+        // Release the stream map before locking a stream: upkeep locks them in that order too.
+        let known = lock(&self.streams).get(sid).cloned();
+        let stream = match known {
+            Some(stream) => stream,
+            None if self.hub.is_paused() => {
+                return Err(RpcError::new(code::RETRYABLE, "sense is paused"));
+            }
+            None => {
+                let stream = Arc::new(Mutex::new(Stream {
+                    conv_id: p.conversation_id.clone(),
+                    conv: conv.clone(),
+                    thread_id: p.thread_id.clone(),
+                    message_id: None,
+                    pieces: 0,
+                    on_screen: String::new(),
+                    latest: String::new(),
+                    closed: false,
+                    refused: false,
+                    finished: false,
+                    fed_ms: now,
+                    next_ms: now,
+                }));
+                lock(&self.streams).insert(sid.clone(), Arc::clone(&stream));
+                stream
+            }
         };
-        self.keep_undelivered(&mut stream, &p.attachments);
-        lock(&self.streams).insert(sid, Arc::new(Mutex::new(stream)));
+        let mut s = lock(&stream);
+        s.fed_ms = now;
+        s.latest.clone_from(&p.text);
+        if s.message_id.is_none() {
+            self.show(&mut s, now);
+        }
+        let id = s.message_id.clone().unwrap_or_default();
+        drop(s);
         Ok(self.done(&p.idempotency_key, &id))
     }
 
-    fn stream_update(&self, p: &OutboundParams) -> Result<DeliveryReceipt, RpcError> {
-        let stream = self
-            .stream_for(p)
-            .ok_or_else(|| RpcError::new(code::TERMINAL, "unknown stream"))?;
-        let mut s = lock(&stream);
-        let now = now_ms();
-        s.touched_ms = now;
-        s.latest = p.text.clone();
-        self.keep_undelivered(&mut s, &p.attachments);
-        if now >= s.retry_not_before_ms
-            && let Some(text) = s.session.update(&p.text, now)
-        {
-            let first = self.render(&text).swap_remove(0);
-            if !first.trim().is_empty() && first != s.on_screen {
-                match self
-                    .api
-                    .update_text(&s.conv_id, &s.conv, &s.message_id, &first)
-                {
-                    Ok(()) => {
-                        s.on_screen = first;
-                        s.retry_not_before_ms = 0;
-                    }
-                    Err(e) => {
-                        if let Some(ms) = retry_after_ms(&e) {
-                            s.retry_not_before_ms =
-                                now.saturating_add(ms.min(MAX_STREAM_RETRY_BACKOFF_MS));
-                        }
-                        return Err(e);
-                    }
+    /// Streams what there is to add, if Teams can take it now.
+    fn show(&self, s: &mut Stream, now: u64) {
+        if s.closed || s.refused || now < s.next_ms {
+            return;
+        }
+        let text = self.render_streamed(steady(&s.latest)).swap_remove(0);
+        // Teams refuses a piece that does not go on from the last; the close puts it right.
+        if text.trim().is_empty() || text == s.on_screen || !text.starts_with(&s.on_screen) {
+            return;
+        }
+        let mut info = json!({"streamType": "streaming", "streamSequence": s.pieces + 1});
+        if let Some(id) = &s.message_id {
+            info["streamId"] = Value::from(id.as_str());
+        }
+        match self.post_streamed(s, "typing", &text, info) {
+            Ok(id) => {
+                if s.message_id.is_none() {
+                    s.message_id = Some(id);
+                    self.stop_typing(&s.conv_id);
                 }
+                s.pieces += 1;
+                s.on_screen = text;
+                s.next_ms = now.saturating_add(self.cfg.stream_every_ms);
+            }
+            Err(e) => {
+                self.report_stream_failure("stream_piece_failed", &e);
+                self.back_off(s, &e, now);
+                // Teams takes no more pieces: the final brings the rest.
+                s.refused = e.code == code::TERMINAL;
             }
         }
-        let id = s.message_id.clone();
-        drop(s);
-        Ok(self.done(&p.idempotency_key, &id))
+    }
+
+    fn back_off(&self, s: &mut Stream, e: &RpcError, now: u64) {
+        let wait = retry_after_ms(e).unwrap_or(0);
+        let wait = wait.clamp(self.cfg.stream_every_ms, MAX_STREAM_RETRY_BACKOFF_MS);
+        s.next_ms = now.saturating_add(wait);
+    }
+
+    /// Posts one request of a stream, `info` being its `streaminfo`.
+    fn post_streamed(
+        &self,
+        s: &Stream,
+        kind: &str,
+        text: &str,
+        mut info: Value,
+    ) -> Result<String, RpcError> {
+        // A thread takes the request that opens the stream; the stream id places the rest.
+        let thread = s.thread_id.as_deref().filter(|_| s.message_id.is_none());
+        let mut activity = BotApi::message_activity(&s.conv_id, &s.conv, text, thread, vec![]);
+        activity["type"] = Value::from(kind);
+        // Names the message being answered, without which Teams draws the stream its old way.
+        // Only the reply-chain address puts a reply in a thread, so in a chat this stays level.
+        if let Some(answered) = s.thread_id.clone().or(self.hub.last_heard(&s.conv_id)) {
+            activity["replyToId"] = Value::from(answered);
+        }
+        info["type"] = Value::from("streaminfo");
+        activity["entities"] = json!([info]);
+        if let Some(id) = &s.message_id {
+            activity["id"] = Value::from(id.as_str());
+        }
+        self.api.send(&s.conv_id, &s.conv, thread, &activity)
     }
 
     fn stream_final(
@@ -377,62 +419,95 @@ impl TeamsHandler {
         p: &OutboundParams,
         conv: &ConversationRef,
     ) -> Result<DeliveryReceipt, RpcError> {
-        let Some(stream) = self.stream_for(p) else {
+        let sid = p.stream_id.as_deref().unwrap_or_default();
+        let known = lock(&self.streams).get(sid).cloned();
+        let Some(stream) = known else {
             // The stream is gone (restart); the final text still has to land.
             return self.send_message(p, conv);
         };
         let mut s = lock(&stream);
-        let now = now_ms();
-        s.touched_ms = now;
-        self.keep_undelivered(&mut s, &p.attachments);
-        if let Some(ui) = &p.composed_ui {
-            // The card replaces what was streamed and carries its own words.
-            s.latest.clear();
-            s.composed_ui = Some(ui.clone());
-        } else if !p.text.trim().is_empty() {
-            s.latest = p.text.clone();
+        s.fed_ms = now_ms();
+        s.finished = true;
+        // An empty final, or a card, which carries its own words, ends what was streamed as it is.
+        let ends_as_is = p.composed_ui.is_some() || p.text.trim().is_empty();
+        if !ends_as_is {
+            s.latest.clone_from(&p.text);
         }
-        let latest = s.latest.clone();
-        let _ = s.session.finalize(&latest);
-        // Always tried, even inside a backoff window: the host owns the retry budget, and sends
-        // the text whole as a new message if this edit never lands.
-        if let Err(e) = self.settle(&mut s) {
-            // The host has it now: it retries, or sends the text whole as a new message, so
-            // no later flush (at shutdown) may edit this stream to the full text as well.
-            s.settled = true;
-            return Err(e);
-        }
-        let id = s.message_id.clone();
-        let ui = s.composed_ui.clone();
-        drop(s);
-        self.stop_typing(&p.conversation_id);
-        if let Some(ui) = &ui {
-            let options = choices(ui);
-            if options.iter().any(Option::is_some) {
-                self.hub.offer_options(&p.conversation_id, options);
-            }
-        }
-        if let Some(sid) = &p.stream_id {
+        let Some(id) = s.message_id.clone() else {
+            drop(s);
             lock(&self.streams).remove(sid);
-        }
-        Ok(self.done(&p.idempotency_key, &id))
-    }
-
-    fn stream_for(&self, p: &OutboundParams) -> Option<Arc<Mutex<Stream>>> {
-        let sid = p.stream_id.as_ref()?;
-        lock(&self.streams).get(sid).cloned()
-    }
-
-    /// Records attachments that arrived with a stream frame; they are listed under the final
-    /// text, since this sense cannot upload them.
-    fn keep_undelivered(&self, s: &mut Stream, attachments: &[AttachmentRef]) {
-        let before = s.undelivered.len();
-        for a in attachments {
-            if !s.undelivered.iter().any(|known| known.handle == a.handle) {
-                s.undelivered.push(a.clone());
+            if p.composed_ui.is_none() && p.text.trim().is_empty() {
+                return Ok(self.done(&p.idempotency_key, ""));
             }
+            return self.send_message(p, conv);
+        };
+        let text = if ends_as_is {
+            s.latest.clone()
+        } else {
+            self.report_undelivered(p.attachments.len());
+            with_attachment_note(&s.latest, &p.attachments)
+        };
+        let parts = self.render_streamed(&text);
+        self.finish(&mut s, &parts[0])?;
+        drop(s);
+        let receipt = if p.composed_ui.is_some() {
+            self.send_message(p, conv)?
+        } else {
+            if self.posted(&p.idempotency_key).is_empty() {
+                self.store(&p.idempotency_key, Delivery::Partial(vec![id]));
+            }
+            self.post_parts(p, conv, &parts, None)?
+        };
+        lock(&self.streams).remove(sid);
+        Ok(receipt)
+    }
+
+    /// Ends the streamed message saying exactly `text`. The final request does it when `text`
+    /// goes on from what is on screen; otherwise, or when Teams has already ended the stream (it
+    /// allows ten minutes), an ordinary edit of the same message does.
+    fn finish(&self, s: &mut Stream, text: &str) -> Result<(), RpcError> {
+        let Some(id) = s.message_id.clone() else {
+            return Ok(());
+        };
+        let result = (|| {
+            if !s.closed {
+                let goes_on = text.starts_with(&s.on_screen);
+                let last = if goes_on { text } else { &s.on_screen }.to_string();
+                let info = json!({"streamId": id, "streamType": "final"});
+                match self.post_streamed(s, "message", &last, info) {
+                    Ok(_) => s.on_screen = last,
+                    Err(e) if e.code == code::TERMINAL => {
+                        self.report_stream_failure("stream_close_refused", &e);
+                        s.on_screen.clear();
+                    }
+                    Err(e) => return Err(e),
+                }
+                s.closed = true;
+            }
+            if s.on_screen != text {
+                self.api.update_text(&s.conv_id, &s.conv, &id, text)?;
+                s.on_screen = text.into();
+            }
+            Ok(())
+        })();
+        if let Err(e) = &result {
+            self.report_stream_failure("stream_flush_failed", e);
         }
-        self.report_undelivered(s.undelivered.len() - before);
+        result
+    }
+
+    fn report_stream_failure(&self, event: &'static str, e: &RpcError) {
+        let status = e.data.as_ref().and_then(|d| d.get("http_status")).cloned();
+        emit(
+            self.telemetry.as_ref(),
+            event,
+            Level::Warn,
+            &[
+                ("code", e.code.into()),
+                ("http_status", status.unwrap_or(Value::Null)),
+                ("error", e.message.clone().into()),
+            ],
+        );
     }
 
     fn report_undelivered(&self, count: usize) {
@@ -446,85 +521,9 @@ impl TeamsHandler {
         }
     }
 
-    /// One attempt to make a finished stream's final text land. A failure goes back to the
-    /// caller; the host retries it.
-    fn settle(&self, s: &mut Stream) -> Result<(), RpcError> {
-        let result = self.reconcile(s);
-        match &result {
-            Ok(()) => {
-                s.settled = true;
-                s.retry_not_before_ms = 0;
-            }
-            Err(e) => emit(
-                self.telemetry.as_ref(),
-                "stream_flush_failed",
-                Level::Warn,
-                &[
-                    ("code", e.code.into()),
-                    (
-                        "http_status",
-                        e.data
-                            .as_ref()
-                            .and_then(|d| d.get("http_status"))
-                            .cloned()
-                            .unwrap_or(Value::Null),
-                    ),
-                ],
-            ),
-        }
-        result
-    }
-
-    /// Makes the screen match the stream's latest text: the first chunk is an edit of the
-    /// streamed message, any overflow follows as new messages. Only for finished streams, so
-    /// the attachments note goes under the text here.
-    fn reconcile(&self, s: &mut Stream) -> Result<(), RpcError> {
-        let parts = self.render(&with_attachment_note(&s.latest, &s.undelivered));
-        let Some(first) = parts.first() else {
-            return Ok(());
-        };
-        let ui = s.composed_ui.clone();
-        let card_on_first = ui.is_some() && parts.len() == 1 && !s.card_sent;
-        if (!first.trim().is_empty() && *first != s.on_screen) || card_on_first {
-            let activity = with_card(
-                BotApi::message_activity(&s.conv_id, &s.conv, first, None, vec![]),
-                ui.as_ref().filter(|_| card_on_first),
-            );
-            self.api
-                .update_activity(&s.conv_id, &s.conv, &s.message_id, activity)?;
-            s.on_screen = first.clone();
-            if card_on_first {
-                s.card_sent = true;
-            }
-        }
-        for (idx, part) in parts.iter().enumerate().skip(1) {
-            let attach_card = ui.is_some() && !s.card_sent && idx + 1 == parts.len();
-            let existing = s.overflow.get_mut(idx - 1);
-            if !attach_card && existing.as_ref().is_some_and(|(_, shown)| shown == part) {
-                continue;
-            }
-            let activity = with_card(
-                BotApi::message_activity(&s.conv_id, &s.conv, part, s.reply_to.as_deref(), vec![]),
-                ui.as_ref().filter(|_| attach_card),
-            );
-            if let Some((id, shown)) = existing {
-                self.api
-                    .update_activity(&s.conv_id, &s.conv, id, activity)?;
-                shown.clone_from(part);
-            } else {
-                let id = self
-                    .api
-                    .send(&s.conv_id, &s.conv, s.reply_to.as_deref(), &activity)?;
-                s.overflow.push((id, part.clone()));
-            }
-            s.card_sent |= attach_card;
-        }
-        Ok(())
-    }
-
-    /// Background upkeep: flushes streams the host stopped feeding (once; the host's final
-    /// still comes), refreshes typing indicators and drops old finished streams. Safe to call
-    /// as often as every second.
+    /// Background upkeep: streams what was written since the last piece, closes streams the host
+    /// stopped feeding (its final still comes), refreshes typing indicators and drops old
+    /// finished streams. Safe to call as often as every second.
     pub fn tick(&self, now: u64) {
         let streams: Vec<(String, Arc<Mutex<Stream>>)> = lock(&self.streams)
             .iter()
@@ -533,20 +532,22 @@ impl TeamsHandler {
         let mut expired = Vec::new();
         for (sid, stream) in streams {
             let mut s = lock(&stream);
-            if !s.session.is_finalized() {
-                let _ = s.session.flush_stalled(now);
-                if s.session.is_finalized() {
-                    let _ = self.settle(&mut s);
+            if !s.finished && now.saturating_sub(s.fed_ms) >= self.cfg.stream_stall_ms {
+                if now >= s.next_ms {
+                    let text = self.render_streamed(&s.latest).swap_remove(0);
+                    if let Err(e) = self.finish(&mut s, &text) {
+                        self.back_off(&mut s, &e, now);
+                    }
                 }
+            } else if !s.finished {
+                self.show(&mut s, now);
             }
-            if s.session.is_finalized()
-                && now.saturating_sub(s.touched_ms) > SETTLED_STREAM_RETENTION_MS
-            {
+            if now.saturating_sub(s.fed_ms) > SETTLED_STREAM_RETENTION_MS {
                 expired.push((sid, Arc::clone(&stream)));
             }
         }
         if !expired.is_empty() {
-            // Only after every stream lock is released: `stream_start` takes the map first.
+            // Only after every stream lock is released: `stream_text` takes the map first.
             let mut map = lock(&self.streams);
             for (sid, stream) in expired {
                 if map.get(&sid).is_some_and(|live| Arc::ptr_eq(live, &stream)) {
@@ -579,19 +580,32 @@ impl TeamsHandler {
         }
     }
 
-    /// Settles every open stream with its latest text; used at shutdown so nothing is left
+    /// Closes every open stream with its latest text; used at shutdown so nothing is left
     /// showing a half-written reply.
     pub fn flush_all(&self) {
         let streams: Vec<Arc<Mutex<Stream>>> = lock(&self.streams).values().cloned().collect();
         for stream in streams {
             let mut s = lock(&stream);
-            let latest = s.latest.clone();
-            let _ = s.session.finalize(&latest);
-            if !s.settled {
-                let _ = self.settle(&mut s);
+            if !s.finished {
+                let text = self.render_streamed(&s.latest).swap_remove(0);
+                let _ = self.finish(&mut s, &text);
             }
         }
     }
+}
+
+/// The part of a text still being written that will read the same once more of it is there. A
+/// heading or a table row is drawn whole, a line that is only marks may yet turn out to be a list
+/// item or bold, and a trailing emoji may yet take a skin tone.
+fn steady(text: &str) -> &str {
+    let text = text.trim_end_matches(|c: char| !c.is_ascii() && !c.is_alphanumeric());
+    let start = text.rfind('\n').map_or(0, |i| i + 1);
+    let line = text[start..].trim_start_matches(['>', ' ', '\t']);
+    let undecided = line.starts_with(['#', '|'])
+        || line
+            .chars()
+            .all(|c| c.is_ascii_digit() || c.is_ascii_punctuation() || c == ' ');
+    if undecided { &text[..start] } else { text }
 }
 
 /// `activity` carrying `ui` as its Adaptive Card, with a one-line `summary` of it.
@@ -713,14 +727,12 @@ impl SenseHandler for TeamsHandler {
                 "no known service url for this conversation; the user must message first",
             )
         })?;
-        let opens_new = matches!(p.kind, OutboundKind::Message | OutboundKind::StreamStart);
-        if opens_new && self.hub.is_paused() {
+        if p.kind == OutboundKind::Message && self.hub.is_paused() {
             return Err(RpcError::new(code::RETRYABLE, "sense is paused"));
         }
         match p.kind {
             OutboundKind::Message => self.send_message(&p, &conv),
-            OutboundKind::StreamStart => self.stream_start(&p, &conv),
-            OutboundKind::StreamUpdate => self.stream_update(&p),
+            OutboundKind::StreamStart | OutboundKind::StreamUpdate => self.stream_text(&p, &conv),
             OutboundKind::StreamFinal => self.stream_final(&p, &conv),
         }
     }

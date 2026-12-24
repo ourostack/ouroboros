@@ -486,7 +486,8 @@ impl AgentDriver for AcpDriver {
             Arc::clone(&self.model),
             cancel.clone(),
             &mut |delta: &str| {
-                if !cancel.is_cancelled() && !delta.is_empty() {
+                let step_end = delta == ouro_core::turn::STEP_END;
+                if !cancel.is_cancelled() && !delta.is_empty() && !step_end {
                     streamed.push_str(delta);
                     emit(DriverEvent::Text(delta.to_string()));
                 }
@@ -688,7 +689,7 @@ mod tests {
 
     /// Replies "Hel", "lo ", "there." in pieces. Told to `wait`, it writes "Working on it" and
     /// then waits until the turn is cancelled. Told to `fail`, it rejects the request. Told to
-    /// `look`, it calls `read_balance`, then finds the provider down.
+    /// `look`, it says so and calls `read_balance`, then finds the provider down.
     struct Pieces;
 
     impl ModelExecutor for Pieces {
@@ -726,6 +727,7 @@ mod tests {
                 };
                 return Ok(Box::new(
                     [
+                        Ok(ModelEvent::TextDelta("Looking.".into())),
                         Ok(ModelEvent::Block(call)),
                         Ok(ModelEvent::Usage(Usage::default())),
                         Ok(ModelEvent::Stop(StopReason::ToolUse)),
@@ -1179,7 +1181,8 @@ mod tests {
             let (done, updates) = editor.until(id);
             assert_eq!(done["result"]["stopReason"], "end_turn", "{done}");
             let said = texts(&updates).concat();
-            assert!(said.starts_with("The turn stopped partway: "), "{said}");
+            let whole = "Looking.\n\nThe turn stopped partway: ";
+            assert!(said.starts_with(whole), "no mark between them: {said:?}");
             assert!(said.contains("synthetic outage"), "{said}");
             assert!(
                 saved_messages(&driver, editor) > 0,

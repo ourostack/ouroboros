@@ -112,6 +112,7 @@ pub struct StoredConversationRef {
 pub struct Hub {
     conversations: Mutex<Bounded<ConversationRef>>,
     options: Mutex<Bounded<Vec<Option<ApprovalChoice>>>>,
+    heard: Mutex<Bounded<String>>,
     paused: AtomicBool,
     conversations_file: Option<PathBuf>,
     persisted: Mutex<Bounded<StoredConversationRef>>,
@@ -129,6 +130,7 @@ impl Hub {
         Self {
             conversations: Mutex::new(Bounded::new(MAX_CONVERSATIONS)),
             options: Mutex::new(Bounded::new(1024)),
+            heard: Mutex::new(Bounded::new(MAX_CONVERSATIONS)),
             paused: AtomicBool::new(false),
             conversations_file: None,
             persisted: Mutex::new(Bounded::new(MAX_CONVERSATIONS)),
@@ -272,6 +274,15 @@ impl Hub {
 
     pub fn conversation(&self, conv_id: &str) -> Option<ConversationRef> {
         lock(&self.conversations).get(conv_id).cloned()
+    }
+
+    /// Notes the newest message a person sent in a conversation.
+    pub fn heard(&self, conv_id: &str, message_id: &str) {
+        lock(&self.heard).insert(conv_id, message_id.to_string());
+    }
+
+    pub fn last_heard(&self, conv_id: &str) -> Option<String> {
+        lock(&self.heard).get(conv_id).cloned()
     }
 
     pub fn offer_options(&self, conv_id: &str, options: Vec<Option<ApprovalChoice>>) {

@@ -261,16 +261,22 @@ impl TelegramHandler {
         s.touched_ms = now;
         s.latest = p.text.clone();
         if let Some(text) = s.session.update(&p.text, now) {
-            let first = self.render(&text).swap_remove(0);
-            if !first.trim().is_empty() && first != s.on_screen {
-                self.api
-                    .edit_message_text(&s.chat_id, &s.message_id, &first)?;
-                s.on_screen = first;
-            }
+            self.show(&mut s, &text)?;
         }
         let id = s.message_id.clone();
         drop(s);
         Ok(self.record_receipt(&p.idempotency_key, &id))
+    }
+
+    /// Edits a stream's message to its text so far.
+    fn show(&self, s: &mut Stream, text: &str) -> Result<(), RpcError> {
+        let first = self.render(text).swap_remove(0);
+        if !first.trim().is_empty() && first != s.on_screen {
+            self.api
+                .edit_message_text(&s.chat_id, &s.message_id, &first)?;
+            s.on_screen = first;
+        }
+        Ok(())
     }
 
     fn stream_final(&self, p: &OutboundParams) -> Result<DeliveryReceipt, RpcError> {
@@ -344,8 +350,9 @@ impl TelegramHandler {
         Ok(())
     }
 
-    /// Background upkeep: flushes streams the host stopped feeding (once; the host's final
-    /// still comes), refreshes typing indicators and drops old finished streams.
+    /// Background upkeep: shows text held back by the throttle, flushes streams the host stopped
+    /// feeding (once; the host's final still comes), refreshes typing indicators and drops old
+    /// finished streams.
     pub fn tick(&self, now: u64) {
         let streams: Vec<(String, Arc<Mutex<Stream>>)> = lock(&self.streams)
             .iter()
@@ -358,6 +365,8 @@ impl TelegramHandler {
                 let _ = s.session.flush_stalled(now);
                 if s.session.is_finalized() {
                     let _ = self.settle(&mut s, now);
+                } else if let Some(text) = s.session.held_back(now) {
+                    let _ = self.show(&mut s, &text);
                 }
             }
             if s.session.is_finalized()

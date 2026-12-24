@@ -117,3 +117,18 @@ fn stalled_stream_is_flushed_exactly_once() {
     );
     assert_eq!(s.flush_stalled(40_000), None);
 }
+
+#[test]
+fn text_held_back_is_shown_once_the_interval_passes() {
+    let mut s = StreamSession::new(StreamThrottle::default(), 0);
+    assert_eq!(s.held_back(2_000), None, "nothing written yet");
+    s.update("On it: I'll", 0);
+    assert_eq!(s.held_back(2_000), None, "all of it is on screen");
+    s.update("On it: I'll look.", 100);
+    assert_eq!(s.held_back(200), None, "too soon after the last edit");
+    assert_eq!(s.held_back(2_000).as_deref(), Some("On it: I'll look."));
+    assert_eq!(s.held_back(4_000), None);
+    s.update("On it: I'll look. Done.", 4_001);
+    s.finalize("On it: I'll look. Done.");
+    assert_eq!(s.held_back(9_000), None, "a finished message is left alone");
+}

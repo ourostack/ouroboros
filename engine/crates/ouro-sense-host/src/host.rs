@@ -2267,11 +2267,21 @@ impl Host {
         }
     }
 
-    fn on_delta(&self, ctx: &Ctx<'_>, stream: &mut StreamState, delta: &str) {
+    fn on_delta(&self, ctx: &mut Ctx<'_>, stream: &mut StreamState, delta: &str) {
+        if delta == ouro_core::turn::STEP_END {
+            self.end_step(ctx, stream);
+            return;
+        }
         // Core streams the cut-off marker as its own piece; it is for agents, not people.
         if delta.trim_start() == ouro_core::turn::TRUNCATION_MARKER {
             return;
         }
+        // A new message starts with its words, not the break before them.
+        let delta = if stream.buffer.is_empty() {
+            delta.trim_start()
+        } else {
+            delta
+        };
         stream.buffer.push_str(delta);
         // Hold back what may yet be the silence sentinel, so it is never shown as it is typed.
         if !ctx.link.capabilities.streaming_edits
@@ -2280,13 +2290,30 @@ impl Host {
             return;
         }
         let kind = if stream.id.is_none() {
-            stream.id = Some(format!("s-{}", ctx.job.key));
+            stream.id = Some(stream_id(ctx));
             OutboundKind::StreamStart
         } else {
             OutboundKind::StreamUpdate
         };
         // Streamed pieces are display only: the journaled final carries the whole text.
         let _ = self.send_outbound_unjournaled(ctx, kind, stream.id.clone(), &stream.buffer);
+    }
+
+    /// What the agent wrote before calling tools is a finished message in a chat: it is closed
+    /// now, and the next words open a new one below anything the person sent meanwhile. Where
+    /// the turn itself is on show (the app draws no typing), it stays one reply.
+    fn end_step(&self, ctx: &mut Ctx<'_>, stream: &mut StreamState) {
+        let shows = &ctx.link.capabilities;
+        if !shows.typing || !shows.streaming_edits {
+            return;
+        }
+        let said = std::mem::take(stream);
+        if !said.buffer.trim().is_empty() && !ouro_core::is_silent_reply(&said.buffer) {
+            let id = said.id.unwrap_or_else(|| stream_id(ctx));
+            // Not the turn's answer, so not one of the keys that say it was answered.
+            self.deliver_notice(ctx, OutboundKind::StreamFinal, Some(id), &said.buffer);
+            self.typing(ctx.link, &ctx.job.params, TypingState::Start);
+        }
     }
 
     fn finish_reply(
@@ -5330,6 +5357,12 @@ struct Ctx<'a> {
 struct StreamState {
     id: Option<String>,
     buffer: String,
+}
+
+/// The stream a turn's next message is written in. Each one closed before the turn's last took a
+/// notice key, so their count tells them apart.
+fn stream_id(ctx: &Ctx<'_>) -> String {
+    format!("s-{}:{}:{}", ctx.job.key, ctx.attempt, ctx.notices)
 }
 
 /// The idempotency key of a turn's `n`th answer message.

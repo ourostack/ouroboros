@@ -98,10 +98,81 @@ struct Scripted {
 
 type ServedFiles = Arc<Mutex<HashMap<String, Vec<u8>>>>;
 
+/// A message in the chat, as the person sees it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Shown {
+    pub id: String,
+    pub text: String,
+    /// Still being streamed.
+    pub open: bool,
+    pieces: u64,
+}
+
+/// Does to the chat what Teams does with one request, by the rules on its "Stream agent
+/// messages" page: a piece holds the whole text so far, carries the next number and names its
+/// stream, and nothing follows the final. Gives back the answer, or the refusal.
+fn teams_takes(chat: &mut Vec<Shown>, new_id: String, req: &Req) -> Result<Value, String> {
+    let text = req.body["text"].as_str().unwrap_or_default().to_string();
+    let info = req.body["entities"]
+        .as_array()
+        .and_then(|e| e.iter().find(|e| e["type"] == "streaminfo"));
+    if req.method == "PUT" {
+        let id = req.path.rsplit('/').next().unwrap_or_default();
+        let shown = chat.iter_mut().find(|m| m.id == id).ok_or("no message")?;
+        shown.text = text;
+        shown.open = false;
+        return Ok(json!({"id": id}));
+    }
+    let Some(info) = info else {
+        if req.body["type"] == "message" {
+            chat.push(Shown {
+                id: new_id.clone(),
+                text,
+                open: false,
+                pieces: 0,
+            });
+        }
+        return Ok(json!({"id": new_id}));
+    };
+    let last = info["streamType"] == "final";
+    if (req.body["type"] == "message") != last {
+        return Err("Bad stream activity type".into());
+    }
+    let Some(id) = info["streamId"].as_str() else {
+        if last || info["streamSequence"] != 1 {
+            return Err("A stream starts with piece 1".into());
+        }
+        chat.push(Shown {
+            id: new_id.clone(),
+            text,
+            open: true,
+            pieces: 1,
+        });
+        return Ok(json!({"id": new_id}));
+    };
+    let shown = chat.iter_mut().find(|m| m.id == id).ok_or("no stream")?;
+    if !shown.open {
+        return Err("Content stream was already completed streamed message".into());
+    }
+    if !text.starts_with(&shown.text) {
+        return Err("Content stream is not allowed".into());
+    }
+    if last == info.get("streamSequence").is_some()
+        || !last && info["streamSequence"] != shown.pieces + 1
+    {
+        return Err("Bad stream sequence".into());
+    }
+    shown.pieces += 1;
+    shown.text = text;
+    shown.open = !last;
+    Ok(json!({}))
+}
+
 /// Fake Bot Framework connector plus static file host, on a loopback port.
 pub struct Fake {
     pub url: String,
     pub requests: Arc<Mutex<Vec<Req>>>,
+    chat: Arc<Mutex<Vec<Shown>>>,
     script: Arc<Mutex<VecDeque<Scripted>>>,
     get_script: Arc<Mutex<VecDeque<u16>>>,
     files: ServedFiles,
@@ -113,6 +184,7 @@ impl Fake {
         let server = Server::http("127.0.0.1:0").unwrap();
         let url = format!("http://{}", server.server_addr().to_ip().unwrap());
         let requests = Arc::new(Mutex::new(Vec::new()));
+        let chat = Arc::new(Mutex::new(Vec::new()));
         let script: Arc<Mutex<VecDeque<Scripted>>> = Arc::new(Mutex::new(VecDeque::new()));
         let get_script: Arc<Mutex<VecDeque<u16>>> = Arc::new(Mutex::new(VecDeque::new()));
         let files = Arc::new(Mutex::new(HashMap::new()));
@@ -125,6 +197,7 @@ impl Fake {
             Arc::clone(&stop),
         );
         let ids = AtomicU64::new(1);
+        let shown = Arc::clone(&chat);
         std::thread::spawn(move || {
             while !st.load(Ordering::SeqCst) {
                 let Ok(Some(mut req)) = server.recv_timeout(std::time::Duration::from_millis(50))
@@ -160,12 +233,13 @@ impl Fake {
                     };
                     continue;
                 }
-                r.lock().unwrap().push(Req {
+                let request = Req {
                     method,
                     path,
                     auth,
                     body: serde_json::from_str(&body).unwrap_or(Value::Null),
-                });
+                };
+                r.lock().unwrap().push(request.clone());
                 let scripted = s.lock().unwrap().pop_front();
                 let response = match scripted {
                     Some(sc) if sc.status >= 400 => {
@@ -179,10 +253,17 @@ impl Fake {
                         }
                         resp
                     }
-                    _ => Response::from_string(
-                        json!({"id": format!("m{}", ids.fetch_add(1, Ordering::SeqCst))})
-                            .to_string(),
-                    ),
+                    _ => {
+                        let id = format!("m{}", ids.fetch_add(1, Ordering::SeqCst));
+                        match teams_takes(&mut shown.lock().unwrap(), id, &request) {
+                            Ok(answer) => Response::from_string(answer.to_string()),
+                            Err(why) => Response::from_string(
+                                json!({"error": {"code": "ContentStreamNotAllowed", "message": why}})
+                                    .to_string(),
+                            )
+                            .with_status_code(403),
+                        }
+                    }
                 };
                 let _ = req.respond(response);
             }
@@ -190,6 +271,7 @@ impl Fake {
         Fake {
             url,
             requests,
+            chat,
             script,
             get_script,
             files,
@@ -215,6 +297,14 @@ impl Fake {
         });
     }
 
+    /// `ok` POST/PUTs succeed, then one answers with this status.
+    pub fn fail_next_after(&self, ok: usize, status: u16) {
+        for _ in 0..ok {
+            self.fail_next(200, None);
+        }
+        self.fail_next(status, None);
+    }
+
     /// The next GET answers with this status instead of serving the file.
     pub fn fail_next_get(&self, status: u16) {
         self.get_script.lock().unwrap().push_back(status);
@@ -225,6 +315,11 @@ impl Fake {
             .lock()
             .unwrap()
             .insert(path.into(), bytes.to_vec());
+    }
+
+    /// The chat as the person sees it now, oldest first.
+    pub fn chat(&self) -> Vec<Shown> {
+        self.chat.lock().unwrap().clone()
     }
 
     pub fn posts(&self) -> Vec<Req> {
