@@ -5363,16 +5363,15 @@ impl Daemon {
         let req = self.canonical_request(req);
         let key = req.inbound_key.as_deref().unwrap_or_default();
         let arc = self.arc_store()?;
-        let Some(turn) = arc.turn_attempt(key)? else {
+        let Some(turn) = arc.poll_turn_attempt(key)? else {
             return Ok(Some(report(key, "not_recorded", "")));
         };
-        match (turn.status, turn.last_error) {
-            (ouro_arc::TurnStatus::Running, _) | (ouro_arc::TurnStatus::Pending, None) => {
-                return Ok(None);
-            }
-            // One that was stopped is completed, with why.
-            (_, Some(why)) => return Ok(Some(report(key, "abandoned", &why))),
-            _ => {}
+        if turn.is_in_progress() {
+            return Ok(None);
+        }
+        // One that was stopped is completed, with why.
+        if let Some(why) = turn.last_error {
+            return Ok(Some(report(key, "abandoned", &why)));
         }
         let mut history = self.load_history(&req.session)?;
         let mut ended = match resume::find(&arc, &req, key, &mut history)? {

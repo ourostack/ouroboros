@@ -163,18 +163,68 @@ fn daemon_that_dies() {
     });
 }
 
-#[test]
-fn a_daemon_killed_mid_turn_loses_no_turn_and_repeats_no_side_effect() {
-    let dir = tempfile::tempdir().unwrap();
-    let root = bundle(dir.path());
-    let reminder: ScheduledTask = serde_json::from_value(json!({
+fn reminder() -> ScheduledTask {
+    serde_json::from_value(json!({
         "id": "rem-1", "title": "Note it", "prompt": "note it",
         "schedule": "1970-01-01T00:00:01Z", "next_run_ms": 1000, "last_run_ms": null,
         "enabled": true, "one_shot": true, "status": "active",
     }))
-    .unwrap();
+    .unwrap()
+}
+
+// Only the test polls this snapshot. The scheduler checks ownership under a write lock.
+fn observed_task(store: &ArcStore, id: &str) -> ScheduledTask {
+    let sql = "SELECT body FROM scheduled_tasks WHERE id = ?1";
+    let body = store.find_payload(sql, &[id]).unwrap().unwrap();
+    serde_json::from_value(body).unwrap()
+}
+
+#[test]
+fn a_waiter_and_a_task_observer_see_committed_progress_during_cancellation() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = bundle(dir.path());
+    let (waiter, _, reader) = quiet(&root);
+    let writer = ArcStore::open_bundle(&root).unwrap();
+    cut_off(&writer, "desk", AFTER_CALL, 1, false);
+    let mut req = TurnRequest::new("desk", "note it");
+    req.inbound_key = Some(AFTER_CALL.into());
+    writer.create_scheduled_task(&reminder()).unwrap();
+    let claimed = writer
+        .claim_due_scheduled_task(1000, "first", true, &[])
+        .unwrap()
+        .unwrap();
+    writer
+        .transaction(|tx| {
+            let kind = ouro_arc::KIND_SCHEDULED_TASKS;
+            let task = tx.get_record(kind, "rem-1")?.unwrap();
+            let cancelled = ScheduledTask {
+                status: "cancelled".into(),
+                enabled: false,
+                next_run_ms: None,
+                claim_token: None,
+                claimed_at_ms: None,
+                ..claimed.task
+            };
+            tx.cas_update(kind, "rem-1", task.generation, &json!(cancelled))?;
+            assert!(waiter.turn_end(&req).unwrap().is_none());
+            assert_eq!(observed_task(&reader, "rem-1").status, "running");
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(observed_task(&reader, "rem-1").status, "cancelled");
+    assert!(
+        !reader
+            .retry_scheduled_task("rem-1", &claimed.claim_token, 2000)
+            .unwrap()
+    );
+}
+
+#[test]
+fn a_daemon_killed_mid_turn_loses_no_turn_and_repeats_no_side_effect() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = bundle(dir.path());
     let store = ArcStore::open_bundle(&root).unwrap();
-    store.create_scheduled_task(&reminder).unwrap();
+    store.create_scheduled_task(&reminder()).unwrap();
 
     let mut dying = Command::new(std::env::current_exe().unwrap())
         .args([
@@ -193,7 +243,7 @@ fn a_daemon_killed_mid_turn_loses_no_turn_and_repeats_no_side_effect() {
     dying.kill().unwrap();
     dying.wait().unwrap();
     for key in TURNS {
-        let turn = store.turn_attempt(key).unwrap().unwrap();
+        let turn = store.poll_turn_attempt(key).unwrap().unwrap();
         assert_eq!(turn.status, TurnStatus::Running, "{key}");
     }
 
@@ -205,15 +255,21 @@ fn a_daemon_killed_mid_turn_loses_no_turn_and_repeats_no_side_effect() {
 
     let (daemon, model, server) = start(&root, Arc::new(Stuck(None)));
     let give_up = Instant::now() + PATIENCE;
+    // A finished turn must not compete for the writer while the others are still saving.
+    let sql = "SELECT json_quote(status) FROM turn_attempts WHERE inbound_key = ?1";
     for key in TURNS {
-        let turn = loop {
-            let turn = store.turn_attempt(key).unwrap().unwrap();
-            if turn.status == TurnStatus::Completed {
-                break turn;
+        loop {
+            let status = store.find_payload(sql, &[key]).unwrap().unwrap();
+            if status == "completed" {
+                break;
             }
-            assert!(Instant::now() < give_up, "{key} never finished: {turn:?}");
+            assert!(Instant::now() < give_up, "{key} never finished: {status}");
             std::thread::sleep(Duration::from_millis(20));
-        };
+        }
+    }
+    for key in TURNS {
+        let turn = store.turn_attempt(key).unwrap().unwrap();
+        assert_eq!(turn.status, TurnStatus::Completed, "{key}");
         assert_eq!((turn.attempts, turn.last_error), (2, None), "{key}");
     }
 
@@ -254,7 +310,7 @@ fn a_daemon_killed_mid_turn_loses_no_turn_and_repeats_no_side_effect() {
         (&*end.status, &*end.text),
         ("abandoned", "stopped on request")
     );
-    let task = || store.get_scheduled_task("rem-1").unwrap().unwrap().body;
+    let task = || observed_task(&store, "rem-1");
     while task().status != "completed" {
         assert!(Instant::now() < give_up, "{:?}", task());
         std::thread::sleep(Duration::from_millis(20));
@@ -1034,7 +1090,7 @@ fn a_daemon_killed_in_several_tasks_goes_on_with_each_once() {
     assert!(lines.any(|line| line.unwrap().contains(STUCK)));
     dying.kill().unwrap();
     dying.wait().unwrap();
-    let status = |id: &str| store.get_scheduled_task(id).unwrap().unwrap().body.status;
+    let status = |id: &str| observed_task(&store, id).status;
     assert_eq!(ids.map(status), ["running", "running", "running"]);
     let (_daemon, _model, server) = start(&root, Arc::new(Stuck(None)));
     let give_up = Instant::now() + PATIENCE;
@@ -1053,6 +1109,13 @@ fn a_daemon_killed_in_several_tasks_goes_on_with_each_once() {
             (TurnStatus::Completed, 2),
             "{id}"
         );
+        let saved = store
+            .session_history_blob(&format!("scheduled:{id}"))
+            .unwrap()
+            .unwrap();
+        let history: Vec<Message> = serde_json::from_str(&saved).unwrap();
+        let replies = history.iter().filter(|m| m.text() == REPLY).count();
+        assert_eq!(replies, 1, "{id}");
     }
     let notes = std::fs::read_to_string(root.join("notes.txt")).unwrap();
     let mut noted: Vec<&str> = notes.lines().collect();
