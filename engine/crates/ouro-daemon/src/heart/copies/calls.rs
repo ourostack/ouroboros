@@ -9,6 +9,7 @@
 
 use super::*;
 use crate::hands::tools::sent_key;
+use ouro_arc::SENT_ELSEWHERE;
 use ouro_core::{CancelToken, Trust};
 use std::collections::HashMap;
 
@@ -37,13 +38,20 @@ pub struct Call {
     to: String,
     to_name: String,
     from: String,
-    /// The session that sends and its machine's name, so it's never taken for one here.
+    /// The session that sends, as [`abroad`] names it.
     pub session: String,
     pub trust: Trust,
     pub input: Value,
+    /// What its first try was sent under here.
+    key: String,
     at_ms: u64,
     /// When it was last left for the other machine.
     left_ms: u64,
+}
+
+/// `session` as another machine knows it, never taken for one of its own.
+fn abroad(session: &str) -> String {
+    format!("{session} on another machine")
 }
 
 /// Why there is no receipt.
@@ -133,9 +141,10 @@ impl Copies {
             let state = lock(&self.state);
             !state.peers.is_empty() || !state.unread.is_empty()
         };
-        let tried = || self.store.get_side_effect(key).ok().flatten();
+        let tried = self.store.get_side_effect(key).ok().flatten();
         self.unanswered(session, input).is_some()
-            || others && !connected && tried().is_none_or(|t| t.receipt.is_some())
+            || tried.as_ref().is_some_and(|t| t.action == SENT_ELSEWHERE)
+            || others && !connected && tried.is_none_or(|t| t.receipt.is_some())
     }
 
     /// Sends `input`, a `send_message` call, through the machine that has its sense, and returns
@@ -191,7 +200,7 @@ impl Copies {
             match self.answer_to(&call) {
                 Some(Ok(receipt)) => return Ok(self.keep_receipt(&call, key, &receipt)),
                 // Only once that machine can't find it again.
-                Some(Err(e)) if e.never_sent && self.forget(&call) => return Err(e),
+                Some(Err(e)) if e.never_sent && self.withdraw(&call) => return Err(e),
                 Some(Err(e)) if e.never_sent => return Err(NoReceipt::unknown(e.why)),
                 Some(Err(e)) => return Err(e),
                 None => {}
@@ -204,7 +213,7 @@ impl Copies {
                 self.take_back(&at);
                 return Err(match left {
                     // One still on its way would be refused by now.
-                    Err(why) if late && never && !asked && self.forget(&call) => {
+                    Err(why) if late && never && !asked && self.withdraw(&call) => {
                         NoReceipt::unsent(format!(
                             "{} has `{sense}`, but the message couldn't be handed to it ({why})",
                             call.to_name
@@ -220,7 +229,8 @@ impl Copies {
         }
     }
 
-    /// Keeps the receipt of `call` as this machine's own send under `key`, so a restart finds it.
+    /// Keeps the receipt of `call` as this machine's own send under `key`, and under the first
+    /// try's, so a turn that a restart starts over finds it.
     fn keep_receipt(&self, call: &Call, key: &str, receipt: &str) -> String {
         let mut receipt: Value = serde_json::from_str(receipt).unwrap_or_else(|_| json!({}));
         receipt["via"] = json!(call.to_name);
@@ -228,20 +238,25 @@ impl Copies {
         // As a sense's own receipt names it.
         kept["external_message_id"] = receipt["message_id"].clone();
         let now = self.clock.now_ms();
-        if self.store.record_sent_elsewhere(key, &kept, now).is_ok() {
+        let keep = |key: &str| self.store.record_sent_elsewhere(key, &kept, now).is_ok();
+        if keep(key) && keep(&call.key) {
             self.forget(call);
         }
         receipt.to_string()
     }
 
-    /// `session` as another machine knows it, never taken for one of its own.
-    fn abroad(&self, session: &str) -> String {
-        format!("{session} on {}", self.place.name)
+    /// Forgets `call` once the other machine can't find it any more. Whether it can't.
+    fn withdraw(&self, call: &Call) -> bool {
+        let gone = self.take_back(&format!("{CALLS}{}/{}", call.to, call.id));
+        if gone {
+            self.forget(call);
+        }
+        gone
     }
 
     /// The call with the same words this session still has no receipt for.
     fn unanswered(&self, session: &str, input: &Value) -> Option<Call> {
-        let (session, now) = (self.abroad(session), self.clock.now_ms());
+        let (session, now) = (abroad(session), self.clock.now_ms());
         let calls = self.store.list(KIND_CALLS).unwrap_or_default().into_iter();
         let mut calls = calls.filter_map(|r| serde_json::from_value::<Call>(r.body).ok());
         calls.find(|call| {
@@ -263,15 +278,17 @@ impl Copies {
         now: u64,
     ) -> Result<Call, String> {
         let (to, to_name) = self.who_has(sense, now)?;
-        let id = Sha256::digest(format!("{}\n{session}\n{key}", self.place.machine));
+        // The same whichever machine asks, for one that takes over another's turn.
+        let id = Sha256::digest(format!("{session}\n{key}"));
         Ok(Call {
             id: id[..16].iter().map(|b| format!("{b:02x}")).collect(),
             to,
             to_name,
             from: self.place.machine.clone(),
-            session: self.abroad(session),
+            session: abroad(session),
             trust,
             input: input.clone(),
+            key: key.into(),
             at_ms: now,
             left_ms: now,
         })
@@ -334,18 +351,27 @@ impl Copies {
                     let old = self.clock.now_ms().saturating_sub(call.left_ms);
                     let said = if old >= SILENT {
                         Err(format!("{} couldn't send this in time", self.place.name))
-                    } else if host.is_some_and(|h| h.is_connected(sense)) {
+                    } else if host.as_ref().is_some_and(|h| h.is_connected(sense)) {
                         daemon.send_for_another(&call)
                     } else {
                         // It may only be connecting again.
                         continue;
                     };
-                    // The journal outlives a restart, so it knows of every try.
-                    let key = sent_key(&call.session, &call.id, &call.input);
-                    let tried = key.map(|key| self.store.get_side_effect(&key));
-                    let said = said.map_err(|why| match tried {
-                        Some(Ok(None)) => NoReceipt::unsent(why.trim_end_matches('.')),
-                        _ => NoReceipt::unknown(why.trim_end_matches('.')),
+                    // The journal outlives a restart, so it knows of every try, and of every
+                    // hand-over to a turn running in that chat.
+                    let untried = || {
+                        let key = sent_key(&call.session, &call.id, &call.input)?;
+                        let was_handed = host.as_ref()?.was_handed(sense, &key).ok()?;
+                        let row = self.store.get_side_effect(&key).ok()?;
+                        Some(!was_handed && row.is_none())
+                    };
+                    let said = said.map_err(|why| {
+                        let why = why.trim_end_matches('.');
+                        if untried() == Some(true) {
+                            NoReceipt::unsent(why)
+                        } else {
+                            NoReceipt::unknown(why)
+                        }
                     });
                     Answer {
                         id: call.id.clone(),
@@ -367,15 +393,15 @@ impl Copies {
         answers.find(ours).map(|a| a.said)
     }
 
-    /// Drops a call that is over, and its answer. Whether the other machine can't find it again.
-    fn forget(&self, call: &Call) -> bool {
+    /// Drops a call that is over, and its answer.
+    fn forget(&self, call: &Call) {
         if let Ok(Some(kept)) = self.store.get_record(KIND_CALLS, &call.id) {
             let _ = self
                 .store
                 .delete_record(KIND_CALLS, &call.id, kept.generation);
         }
         self.take_back(&format!("{ANSWERS}{}/{}", call.from, call.id));
-        self.take_back(&format!("{CALLS}{}/{}", call.to, call.id))
+        self.take_back(&format!("{CALLS}{}/{}", call.to, call.id));
     }
 
     /// Takes the ref `at` off the remote. Whether it is off.
@@ -408,7 +434,9 @@ impl Copies {
             None,
             &self.calls.stop,
         )?;
-        let _ = self.git_at(&repo, &["gc", "--auto", "-q"], None, &self.calls.stop);
+        // At git's own default, which is off for the bundle's repositories.
+        let tidy = ["-c", "gc.auto=6700", "gc", "--auto", "--prune=now", "-q"];
+        let _ = self.git_at(&repo, &tidy, None, &self.calls.stop);
         Ok(())
     }
 
