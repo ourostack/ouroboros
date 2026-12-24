@@ -834,6 +834,133 @@ fn what_a_person_asked_for_stays_on_every_turn_until_each_step_is_done() {
     assert!(refused.contains("has no steps"), "{refused}");
 }
 
+/// Finished work was closed as kept while the person had never heard. A close names the message that
+/// told them; without one it still closes, and the board says so.
+#[test]
+fn a_promise_closed_without_the_message_that_told_them_shows_as_not_told() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = bundle(dir.path());
+    let clock = Arc::new(ManualClock::new(T1430));
+    let d = Daemon::open(&root)
+        .unwrap()
+        .with_clock(Arc::clone(&clock) as Arc<dyn Clock>);
+    inbound(&d, "E1", OWNER_CHAT, OWNER, None, "look into gateways too");
+    inbound(&d, "E2", "chat-sam", SAM, None, "hi");
+    let arc = Arc::new(d.arc_store().unwrap());
+    let tools = ouro_daemon::MemoryTools::new(
+        root.clone(),
+        Arc::clone(&arc),
+        Arc::clone(&clock) as Arc<dyn Clock>,
+        Arc::new(ouro_core::redact::SecretRedactor::new()),
+    );
+    let track = |input: serde_json::Value| {
+        let call = ouro_core::ToolCall {
+            id: "c".into(),
+            name: "track_promise".into(),
+            input,
+        };
+        let ctx = ouro_core::ToolContext {
+            bundle_id: "agent".into(),
+            session_id: "imessage:x".into(),
+            trust: ouro_core::Trust::Family,
+            approved: false,
+            subagent_depth: 0,
+            action_key: None,
+        };
+        let out = ouro_core::ToolExecutor::execute(&tools, &call, &ctx);
+        assert!(!out.is_error, "{}", out.content);
+        serde_json::from_str::<serde_json::Value>(&out.content).unwrap()
+    };
+    let model = Recording(Mutex::new(Vec::new()));
+    let board = |chat: &str, friend: &str| {
+        clock.advance(60_000);
+        let mut req = TurnRequest::new(&format!("imessage:{chat}"), "hi");
+        req.transport = Some("imessage".into());
+        req.friend_id = Some(friend.into());
+        d.run_turn(&req, &model).unwrap();
+        turn_context(&model.0.lock().unwrap().pop().unwrap())
+    };
+    let send = |key: &str, chat: &str, text: &str| {
+        clock.advance(60_000);
+        delivered(&d, key, chat, text);
+    };
+    send("early", OWNER_CHAT, "on it");
+    clock.advance(60_000);
+    let open = || {
+        track(
+            json!({"action": "open", "friend": "Pat", "words": "look into gateways too",
+                     "steps": ["research gateways"]}),
+        )["id"]
+            .clone()
+    };
+    let close = |id: &serde_json::Value, told: serde_json::Value| {
+        track(json!({"action": "close", "id": id, "outcome": "kept", "told": told}))["told"].clone()
+    };
+    let id = open();
+    let nothing = close(&id, json!(null));
+    assert!(
+        nothing["next"]
+            .as_str()
+            .unwrap()
+            .contains("nothing was sent to Pat since"),
+        "{nothing}"
+    );
+    let line = format!(
+        "- done, not told: Pat, \"look into gateways too\"; closed with steps left: research \
+         gateways; tell them, then `close` it with `told` [{}]",
+        id.as_str().unwrap()
+    );
+    let seen = board(OWNER_CHAT, "friend-owner");
+    assert_eq!(seen.matches(&line).count(), 1, "{seen}");
+    assert!(!board("chat-sam", "friend-sam").contains("not told"));
+
+    // Too early, to someone else, or nothing at all: it stays closed, and says why.
+    send("film", OWNER_CHAT, "here's the film");
+    send("sams", "chat-sam", "gateways are done");
+    for key in ["early", "sams", "nope"] {
+        let refused = close(&id, json!(key));
+        assert!(
+            refused["next"].as_str().unwrap().starts_with(&format!(
+                "`{key}` is not a message sent to Pat since this promise"
+            )),
+            "{refused}"
+        );
+        assert_eq!(
+            refused["last_sent"],
+            json!({"id": "film", "text": "here's the film"})
+        );
+    }
+    assert!(board(OWNER_CHAT, "friend-owner").contains(&line));
+
+    // Naming one puts it beside their words, and takes it off the board for good.
+    let named = close(&id, json!("film"));
+    assert_eq!(
+        (
+            &named["they_asked"],
+            &named["you_sent"],
+            &named["steps_left"]
+        ),
+        (
+            &json!("look into gateways too"),
+            &json!("here's the film"),
+            &json!(["research gateways"])
+        )
+    );
+    assert_eq!(close(&id, json!(null)), json!(null));
+    assert!(!board(OWNER_CHAT, "friend-owner").contains("not told"));
+
+    // The last step closes the same way, and none may be needed.
+    let id = open();
+    let last = track(
+        json!({"action": "step", "id": id, "step": "research gateways",
+                            "note": "read four"}),
+    );
+    assert_eq!(last["status"], "kept", "{last}");
+    assert!(board(OWNER_CHAT, "friend-owner").contains("not told"));
+    close(&id, json!("not needed"));
+    assert!(!board(OWNER_CHAT, "friend-owner").contains("not told"));
+}
+
 /// A film's pictures were stopped and nothing was going to start them again. The board said the
 /// film's card "is doing it", because one session of three was still being watched, and the person
 /// had to ask. A card now says what is live on it, and which sessions ended with nobody waiting.

@@ -56,6 +56,14 @@ pub(crate) fn close_obligation(
     }
 }
 
+/// The steps of a promise that are not done.
+pub(crate) fn steps_left(body: &Value) -> Vec<String> {
+    let steps = body["steps"].as_array().map_or(&[][..], Vec::as_slice);
+    let left = steps.iter().filter(|s| s["done"].is_null());
+    left.filter_map(|s| s["step"].as_str().map(str::to_string))
+        .collect()
+}
+
 /// How the work a promise names in `keptBy` stands.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Keeper {

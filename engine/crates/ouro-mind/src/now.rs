@@ -103,6 +103,16 @@ pub struct Ended {
     pub silent: bool,
 }
 
+/// Something a person asked for or was promised that is done, with nothing to show they were told.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Untold {
+    pub id: String,
+    pub who: String,
+    pub words: String,
+    /// The steps it was closed with still to do.
+    pub left: Vec<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Rested {
     pub chat: Named,
@@ -125,6 +135,7 @@ pub struct NowBoard {
     pub sent: Vec<Sent>,
     pub rested: Vec<Rested>,
     pub asked: Vec<Asked>,
+    pub untold: Vec<Untold>,
     /// Each card and task in `asked`, where only Family reads.
     pub work: Vec<Work>,
     /// The standing watches that name no card, so may cover any in `work`.
@@ -145,6 +156,7 @@ impl NowBoard {
             && self.sent.is_empty()
             && self.rested.is_empty()
             && self.asked.is_empty()
+            && self.untold.is_empty()
             && self.due.is_empty()
     }
 
@@ -192,6 +204,21 @@ impl NowBoard {
                 Err(why) => line.push_str(&format!("; {}", clean(why))),
             }
             out.push(format!("{line} [{}]", clean(&a.id)));
+        }
+        for u in &self.untold {
+            let mut line = format!(
+                "- done, not told: {}, \"{}\"",
+                clean(&u.who),
+                self.quote(&u.words)
+            );
+            if !u.left.is_empty() {
+                let left: Vec<String> = u.left.iter().map(|s| self.quote(s)).collect();
+                line.push_str(&format!("; closed with steps left: {}", left.join("; ")));
+            }
+            out.push(format!(
+                "{line}; tell them, then `close` it with `told` [{}]",
+                clean(&u.id)
+            ));
         }
         let (idle, live): (Vec<&Work>, Vec<&Work>) = self
             .work
