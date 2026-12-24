@@ -314,9 +314,16 @@ const callbacks = { onModelStart() {}, onModelStreamStart() {}, onTextChunk() {}
       if (result.suspension) throw new Error("rejected origin unexpectedly suspended")
       const isRejection = message => message.role === "tool" && typeof message.content === "string" && (message.content.includes("rejected:") || message.content.includes("invalid tool arguments"))
       if (!providerRequest.messages.some(isRejection)) throw new Error("provider retry did not receive the pre-handler rejection")
-      if (messages.some(isRejection) || generated.some(isRejection) || persisted.length) throw new Error("rejected batch entered canonical/generated/persisted history")
-      const callIds = messages.flatMap(message => message.role === "assistant" ? (message.tool_calls || []).map(call => call.id) : message.role === "tool" ? [message.tool_call_id] : [])
-      if (callIds.some(id => id !== "call_settle")) throw new Error("rejected call entered canonical history")
+      if (persisted.length) throw new Error("rejected call was persisted as a tool result")
+      // A call refused before any proposal stays in the history exactly as it was made, with the reason. A refused protected batch doesn't.
+      const callIds = history => history.flatMap(message => message.role === "assistant" ? (message.tool_calls || []).map(call => call.id) : message.role === "tool" ? [message.tool_call_id] : []).filter(id => id !== "call_settle")
+      const kept = fixture.batch ? [] : ["call_restart", "call_restart"]
+      for (const history of [messages, generated]) {
+        if (JSON.stringify(callIds(history)) !== JSON.stringify(kept)) throw new Error("history holds the wrong calls: " + JSON.stringify(callIds(history)))
+        if (history.filter(isRejection).length !== kept.length / 2) throw new Error("history holds the wrong refusals")
+        const call = history.flatMap(message => message.tool_calls || []).find(entry => entry.id === "call_restart")
+        if (!fixture.batch && call.function.arguments !== fixture.argumentsJson) throw new Error("the refused call was not kept as it was made")
+      }
       if (JSON.stringify(messages.filter(message => message.role === "user")) !== JSON.stringify([{ role: "user", content: "restart calibre-web" }])) throw new Error("engine control entered user history")
       process.stdout.write(JSON.stringify({ pid: process.pid, rejected: true }) + "\n")
       return
