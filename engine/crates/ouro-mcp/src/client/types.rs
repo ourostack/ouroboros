@@ -1,5 +1,6 @@
 //! Typed views of MCP result payloads.
 
+use ouro_core::ContentBlock;
 use serde::Deserialize;
 use serde_json::Value;
 
@@ -66,6 +67,21 @@ impl ToolResult {
             return s.to_string();
         }
         parts.join("\n")
+    }
+
+    /// The images in it, for the model to see. A failed result has none: Anthropic refuses a
+    /// request with anything but text in one.
+    pub fn images(&self) -> Vec<ContentBlock> {
+        let images = self.content.iter().filter(|b| b["type"] == "image");
+        images
+            .filter(|_| !self.is_error)
+            .map(|b| {
+                let field = |k: &str| b[k].as_str().unwrap_or_default();
+                let mime = field("mimeType");
+                let url = format!("data:{mime};base64,{}", field("data"));
+                ContentBlock::media(url, mime, None)
+            })
+            .collect()
     }
 }
 
@@ -190,6 +206,7 @@ mod tests {
         }))
         .unwrap();
         assert!(r.is_error);
+        assert!(r.images().is_empty());
         assert_eq!(
             r.text(),
             "hi\n[image: image/png]\n[audio: audio/wav]\n[resource: file:///a]\nbody\n[resource: file:///c]\n[weird]"
