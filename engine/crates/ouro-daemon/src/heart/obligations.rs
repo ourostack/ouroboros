@@ -134,6 +134,7 @@ pub(crate) fn keeper(arc: &ArcStore, bundle_root: &Path, kept_by: &str) -> Keepe
             "scheduled task {kept_by} delivered, run {}",
             task.last_run_ms.map(format_iso8601_utc).unwrap_or_default()
         )),
+        "rested" => gone("ran and chose to send nothing"),
         "active" | "running" if task.one_shot => Keeper::Working,
         "active" | "running" => gone("repeats, so it never completes"),
         other => gone(&format!("ended {other}")),
@@ -147,7 +148,17 @@ pub(crate) fn unkept(arc: &ArcStore, bundle_root: &Path, body: &Value) -> Option
         None => Some("nothing is set to keep it".into()),
         Some(by) => match keeper(arc, bundle_root, by) {
             Keeper::Gone(why) => Some(format!("nothing is set to keep it now: {why}")),
-            Keeper::Done(work) => Some(format!("{work}: tell them, then `close` it")),
+            Keeper::Done(work) => {
+                let steps = body["steps"].as_array().map_or(&[][..], Vec::as_slice);
+                let next = if steps.iter().any(|s| s["done"].is_null()) {
+                    "finish each step left and mark it with `step`"
+                } else if body["origin"]["friendId"].is_string() {
+                    "tell them, then `close` it"
+                } else {
+                    "`close` it with how it ended"
+                };
+                Some(format!("{work}: {next}"))
+            }
             Keeper::Told(_) | Keeper::Working => None,
         },
     }
@@ -194,10 +205,10 @@ fn closed_ms(body: &Value) -> Option<u64> {
     .max()
 }
 
-/// Closes the promises in `arc` whose [`Keeper`] has told them, with a diary line under `bundle_root` for
-/// each, and deletes the ones closed more than 30 days ago, as of `now_ms`. Intentions and
-/// commitments from older builds become promises first. A record that changed meanwhile, or a kind
-/// that cannot be read, is left for the next sweep.
+/// Closes the promises in `arc` whose [`Keeper`] has told them, with a diary line under
+/// `bundle_root` for each, and deletes the ones closed more than 30 days ago, as of `now_ms`.
+/// Intentions and commitments from older builds become promises first. A record that changed
+/// meanwhile, or a kind that cannot be read, is left for the next sweep.
 pub fn sweep(arc: &ArcStore, bundle_root: &Path, now_ms: u64) -> Swept {
     let now = format_iso8601_utc(now_ms);
     let mut swept = Swept::default();
@@ -428,6 +439,7 @@ mod tests {
         arc.put_record(KIND_JOB_MONITORS, "task-watch", &json!({}))
             .unwrap();
         task("task-dead", "failed", true);
+        task("task-rested", "rested", true);
         task("task-poll", "active", false);
         for (id, by) in [
             ("p1", "site/launch"),
@@ -437,6 +449,7 @@ mod tests {
             ("waiting", "task-waiting"),
             ("cancelled", "old/gone"),
             ("dead", "task-dead"),
+            ("rested", "task-rested"),
             ("poll", "task-poll"),
             ("quiet", "task-quiet"),
             ("watch", "task-watch"),
@@ -467,13 +480,28 @@ mod tests {
             let why = format!(
                 "card {card} done, updated 2026-12-18T09:00:00Z: tell them, then `close` it"
             );
-            assert_eq!(unkept(&arc, &root, &body(id)), Some(why), "{id}");
+            let mut body = body(id);
+            assert!(
+                unkept(&arc, &root, &body)
+                    .unwrap()
+                    .ends_with("how it ended")
+            );
+            body["origin"] = json!({"friendId": "friend-sam"});
+            assert_eq!(unkept(&arc, &root, &body), Some(why), "{id}");
+            // An ask's steps come first: the card's work was not all of it.
+            body["steps"] = json!([{"step": "a", "done": "did"}, {"step": "b", "done": null}]);
+            assert!(
+                unkept(&arc, &root, &body)
+                    .unwrap()
+                    .contains("each step left")
+            );
         }
         for (id, why) in [
             ("busy", None),
             ("waiting", None),
             ("cancelled", Some("old/gone was cancelled")),
             ("dead", Some("task-dead ended failed")),
+            ("rested", Some("task-rested ran and chose to send nothing")),
             ("poll", Some("task-poll repeats, so it never completes")),
             (
                 "quiet",

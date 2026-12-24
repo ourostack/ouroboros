@@ -717,7 +717,7 @@ fn a_reminder_whose_turn_rests_is_over_and_says_why() {
         ("rested", "Not sent: they already know")
     );
     let task = store.get_scheduled_task("rem-rest").unwrap().unwrap().body;
-    assert_eq!((task.status.as_str(), task.enabled), ("completed", false));
+    assert_eq!((task.status.as_str(), task.enabled), ("rested", false));
     let told = events(&daemon, "scheduler", "scheduled_task_ran");
     assert_eq!(told[0].attrs["delivered"], false);
     clock.advance(24 * 3_600_000);

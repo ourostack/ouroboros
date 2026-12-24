@@ -671,11 +671,11 @@ fn an_intention_from_april_is_on_every_turn_until_it_is_kept_or_said_to_have_end
         "{seen}"
     );
 
-    // Nor does a finished card end it: whoever it was made to may not know.
+    // Nor does a finished card end it.
     card("done");
     let seen = board();
     assert!(
-        seen.contains("card site/article done") && seen.contains("tell them, then `close` it"),
+        seen.contains("card site/article done") && seen.contains("`close` it with how it ended"),
         "{seen}"
     );
 

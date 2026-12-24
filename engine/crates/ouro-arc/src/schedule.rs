@@ -932,7 +932,8 @@ pub struct ScheduledTask {
     pub target_conversation_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub created_by_session: Option<String>,
-    /// `"active"`, `"running"`, `"completed"`, `"cancelled"`, `"failed"`, or `"interrupted"`.
+    /// `"active"`, `"running"`, `"completed"`, `"cancelled"`, `"failed"`, `"interrupted"`, or
+    /// `"rested"` (a reminder whose turn chose to send nothing).
     pub status: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub claim_token: Option<String>,
@@ -1217,11 +1218,12 @@ impl ArcStore {
             if task.one_shot {
                 task.enabled = false;
                 task.next_run_ms = None;
-                task.status = if matches!(outcome, "completed" | "completed_truncated") {
-                    "completed".into()
-                } else {
-                    "failed".into()
-                };
+                task.status = match outcome {
+                    "completed" | "completed_truncated" => "completed",
+                    "rested" => "rested",
+                    _ => "failed",
+                }
+                .into();
             } else {
                 task.next_run_ms = ScheduleExpr::parse(&task.schedule)
                     .ok()
