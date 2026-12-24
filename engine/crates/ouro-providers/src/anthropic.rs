@@ -517,8 +517,8 @@ impl AnthropicDecoder {
     /// Ends the message: releases what was held, in order (the tool calls that are safe to run
     /// and the output that followed them), then usage and the stop reason. On a `max_tokens` stop
     /// the call that was cut (the last block) and any call whose arguments do not parse have a
-    /// null input; a refusal drops every call. Otherwise a tool block left open, or arguments that are not
-    /// JSON, fail the response instead of running a partial call.
+    /// null input; a refusal drops every call. Otherwise a tool block left open, or arguments that
+    /// are not JSON, fail the response instead of running a partial call.
     fn finish_events(&mut self) -> Result<Vec<ModelEvent>, ModelError> {
         self.done = true;
         let stop = self.stop.take().unwrap_or(StopReason::EndTurn);
