@@ -739,8 +739,8 @@ fn repair_senses(daemon: &Daemon) -> Vec<Value> {
 
 /// One that has dropped off the daemon has its launchd job restarted (`restart`) and is given
 /// time to reconnect (`back`); each connected one is asked to put right its own wiring (`ask`,
-/// `sense.repair`: a BlueBubbles webhook for iMessage). One receipt per sense that said or did
-/// something.
+/// `sense.repair`: a BlueBubbles webhook for iMessage). One that runs on another machine is left
+/// alone. One receipt per sense that said or did something.
 fn repairs(
     verdicts: &[ouro_daemon::nerves::sense_checks::SenseVerdict],
     ask: impl Fn(&str) -> Result<Value, String>,
@@ -751,7 +751,7 @@ fn repairs(
     let receipt =
         |sense: &str, ok: bool, did: String| json!({"sense": sense, "ok": ok, "did": did});
     let mut out = Vec::new();
-    for v in verdicts {
+    for v in verdicts.iter().filter(|v| v.runs_on.is_none()) {
         let code = v.problem.as_ref().map(|p| p.code);
         if code == Some(codes::SENSE_DISCONNECTED) {
             out.push(match restart(&v.sense) {
@@ -1015,7 +1015,8 @@ mod tests {
     use super::{first_heading, loader_reads_frontmatter, quote};
 
     /// A sense off the daemon is restarted; a connected one is asked to repair itself, and
-    /// says what it did, says nothing, or fails; a paused one, and an older daemon, are left be.
+    /// says what it did, says nothing, or fails; a paused one, one that moved to another machine, and an
+    /// older daemon, are left be.
     #[test]
     fn each_sense_gets_its_repair_and_a_receipt() {
         use ouro_daemon::nerves::sense_checks::{Problem, SenseVerdict, codes};
@@ -1029,6 +1030,11 @@ mod tests {
                 actor: ouro_mind::RepairActor::AgentRunnable,
             }),
             activity: Default::default(),
+            runs_on: None,
+        };
+        let moved = SenseVerdict {
+            runs_on: Some("new-mac".into()),
+            ..v("moved", Some(codes::SENSE_DISCONNECTED))
         };
         let verdicts = [
             v("imessage", None),
@@ -1039,6 +1045,7 @@ mod tests {
             v("cli", None),
             v("old", None),
             v("quiet", Some(codes::SENSE_PAUSED)),
+            moved,
         ];
         let got = super::repairs(
             &verdicts,

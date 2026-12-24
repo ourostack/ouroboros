@@ -134,6 +134,8 @@ fn remote_path(path: &str) -> String {
 pub(crate) struct Mode {
     pub probe: bool,
     pub fix: bool,
+    /// Read one that lives here as `--fix` does, in a process with a time limit.
+    pub apart: bool,
 }
 
 impl Mode {
@@ -273,7 +275,7 @@ fn check_member(m: &Member, home: Option<&Path>, mode: Mode) -> Vec<Line> {
     }
     let Some(host) = &m.ssh else {
         let root = m.local_root(home);
-        if mode.fix {
+        if mode.fix || mode.apart {
             let mut args = vec!["doctor".to_string(), "--bundle".into()];
             args.push(root.to_string_lossy().into_owned());
             args.push("--json".into());
@@ -286,7 +288,7 @@ fn check_member(m: &Member, home: Option<&Path>, mode: Mode) -> Vec<Line> {
                 Ok(outcome) => lines_of_outcome(m, &outcome),
                 Err(why) => vec![red(
                     "doctor",
-                    format!("doctor --fix couldn't run for {}: {why}", m.agent),
+                    format!("doctor couldn't run for {}: {why}", m.agent),
                     format!(
                         "run `ouro-v2 doctor --bundle {} --fix` and read what it prints",
                         root.display()
@@ -438,11 +440,11 @@ pub(crate) fn outcome(
     tell: Option<&str>,
 ) -> (OutcomeBuilder, String) {
     let mut results = check_all(members, home, mode);
+    let check_infra = || -> Vec<Line> {
+        let checked = infra.iter().map(|e| crate::doctor_infra::check(e, home));
+        checked.collect()
+    };
     if !infra.is_empty() {
-        let lines = infra
-            .iter()
-            .map(|e| crate::doctor_infra::check(e, home))
-            .collect();
         results.push((
             Member {
                 agent: INFRA.into(),
@@ -451,11 +453,27 @@ pub(crate) fn outcome(
                 binary: None,
                 v1: false,
             },
-            lines,
+            check_infra(),
         ));
     }
-    let told = tell
-        .map(|t| crate::doctor_tell::tell(t, members, &results, home.unwrap_or(Path::new("~"))));
+    let again = |doubted: &[Member]| {
+        let (services, agents): (Vec<_>, Vec<_>) =
+            doubted.iter().cloned().partition(|m| m.agent == INFRA);
+        let look = Mode {
+            fix: false,
+            apart: true,
+            ..mode
+        };
+        let mut read = check_all(&agents, home, look);
+        read.extend(services.into_iter().map(|m| (m, check_infra())));
+        read
+    };
+    let told = tell.map(|t| {
+        let home = home.unwrap_or(Path::new("~"));
+        let booted = ouro_daemon::booted_at().map(crate::doctor_tell::ms);
+        let send = |text: &str| crate::doctor_tell::send(t, members, home, text);
+        crate::doctor_tell::tell(t, members, &mut results, home, booted, &again, &send)
+    });
     let red = results
         .iter()
         .filter(|(_, l)| l.iter().any(|l| !l.ok))
@@ -549,7 +567,8 @@ mod tests {
                 &fleet[1],
                 Mode {
                     probe: true,
-                    fix: true
+                    fix: true,
+                    apart: false,
                 }
             ),
             "'/opt/o v2' doctor --bundle ~/'AgentBundles/ouroboros.ouro' --json --probe --fix"
