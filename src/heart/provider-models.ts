@@ -62,28 +62,19 @@ export function isModelClearlyIncompatibleWithProvider(provider: AgentProvider, 
   }
 }
 
-export function resolveModelForProviderSelection(
-  provider: AgentProvider,
-  currentModel: string,
-): { model: string; preserved: boolean } {
-  const trimmed = currentModel.trim()
-  if (trimmed && !isModelClearlyIncompatibleWithProvider(provider, trimmed)) {
-    return { model: trimmed, preserved: true }
-  }
-  const model = getDefaultModelForProvider(provider)
-  emitNervesEvent({
-    component: "config/identity",
-    event: "config_identity.provider_model_defaulted",
-    message: "defaulted provider model during provider selection",
-    meta: { provider, previousModel: currentModel, model },
-  })
-  return { model, preserved: false }
-}
-
 export function resolveModelForProviderDisplay(provider: AgentProvider, modelHint?: string): string {
   const hint = modelHint?.trim() ?? ""
   if (hint && !isModelClearlyIncompatibleWithProvider(provider, hint)) return hint
-  return getDefaultModelForProvider(provider)
+  const model = getDefaultModelForProvider(provider)
+  if (hint) {
+    emitNervesEvent({
+      component: "config/identity",
+      event: "config_identity.provider_model_defaulted",
+      message: "showed the provider's default model in place of one it does not have",
+      meta: { provider, previousModel: hint, model },
+    })
+  }
+  return model
 }
 
 export function getProviderModelMismatchMessage(provider: AgentProvider, model: string): string | null {

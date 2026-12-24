@@ -20,7 +20,7 @@ import { getCommandHelp, suggestCommand } from "./cli-help"
 import { parseShepherdOperation, SHEPHERD_UUID } from "../shepherd/operations"
 import { parseNotifySession } from "../../senses/voice/local-audio-control"
 import type { LocalAudioJoinRequest } from "../../senses/voice/local-audio-transport"
-import { deskUsage, parseDeskCommand, parseTaskAliasCommand } from "./cli-desk"
+import { deskUsage, parseDeskCommand } from "./cli-desk"
 import { isHabitRunTrigger } from "../../arc/flight-recorder"
 import type { HabitRunTrigger } from "../../arc/flight-recorder"
 import type { HabitSummaryWhich } from "../habits/habit-session-summary"
@@ -311,12 +311,9 @@ export function usage(): string {
     "  ouro stop|down|status|logs|hatch",
     "  ouro status --agent <name>",
     "  ouro use [--agent <name>] --lane outward|inner --provider <provider> --model <model> [--force]",
-    "  ouro config model [--agent <name>] <model-name>",
-    "  ouro config models [--agent <name>]",
     "  ouro check [--agent <name>] --lane outward|inner",
     "  ouro repair [--agent <name>]",
     "  ouro provider refresh [--agent <name>]",
-    "  ouro provider check [--agent <name>] --lane outward|inner",
     "  ouro help [<command>] [--json]",
     "  ouro changelog [--from <version>]",
     "  ouro -v|--version",
@@ -328,7 +325,6 @@ export function usage(): string {
     "  ouro mail sweep-orphans [--agent <name>] [--live]",
     "  ouro mail sync-cache [--agent <name>]",
     "  ouro auth verify [--agent <name>] [--provider <provider>]",
-    "  ouro auth switch [--agent <name>] --provider <provider> [--facing human|agent]",
     "  ouro vault create [--agent <name>] --email <email> [--server <url>] [--store <store>]",
     "  ouro vault replace [--agent <name>] [--email <email>] [--server <url>] [--store <store>]",
     "  ouro vault recover [--agent <name>] --from <json> [--from <json>] [--email <email>] [--server <url>] [--store <store>]",
@@ -385,7 +381,7 @@ export function usage(): string {
     "  ouro thoughts [--last <n>] [--json] [--follow] [--agent <name>]",
     "  ouro private decisions [--agent <name>] [--limit <n>] [--json]",
     "  ouro private status [--agent <name>] [--json]",
-    "  ouro work card|gauntlet|sentinel [refresh] [--agent <name>] [--format text|json|--json]",
+    "  ouro work card|sentinel [refresh] [--agent <name>] [--format text|json|--json]",
     "  ouro work sentinel refresh [--agent <name>] [--format text|json|--json]",
     "  ouro attention [--agent <name>]",
     "  ouro attention show <id> [--agent <name>]",
@@ -995,11 +991,9 @@ function parseHatchCommand(args: string[]): OuroCliCommand {
 
 function parseAuthCommand(args: string[]): OuroCliCommand {
   const first = args[0]
-  // Support both positional (`auth switch`) and flag (`auth --switch`) forms
-  if (first === "verify" || first === "switch" || first === "--verify" || first === "--switch") {
-    const subcommand = first.replace(/^--/, "")
-    const { agent, rest: afterAgent } = extractAgentFlag(args.slice(1))
-    const { facing, rest } = extractFacingFlag(afterAgent)
+  // Support both positional (`auth verify`) and flag (`auth --verify`) forms
+  if (first === "verify" || first === "--verify") {
+    const { agent, rest } = extractAgentFlag(args.slice(1))
     let provider: AgentProvider | undefined
     /* v8 ignore start -- provider flag parsing: branches tested via CLI parsing tests @preserve */
     for (let i = 0; i < rest.length; i += 1) {
@@ -1012,15 +1006,6 @@ function parseAuthCommand(args: string[]): OuroCliCommand {
       }
     }
     /* v8 ignore stop */
-    if (subcommand === "switch") {
-      if (!provider) throw new Error(`auth switch requires --provider.\n${usage()}`)
-      return {
-        kind: "auth.switch",
-        ...(agent ? { agent } : {}),
-        provider,
-        ...(facing ? { facing } : {}),
-      }
-    }
     return {
       kind: "auth.verify",
       ...(agent ? { agent } : {}),
@@ -1679,12 +1664,11 @@ function parseProviderCheckCommand(args: string[]): OuroCliCommand {
 
 function parseProviderCommand(args: string[]): OuroCliCommand {
   const sub = args[0]
-  if (sub === "check") return parseProviderCheckCommand(args.slice(1))
   const { agent, rest } = extractAgentFlag(args.slice(1))
   if (sub === "refresh" && rest.length === 0) {
     return { kind: "provider.refresh", ...(agent ? { agent } : {}) }
   }
-  throw new Error("Usage: ouro provider refresh [--agent <name>] OR ouro provider check [--agent <name>] --lane outward|inner")
+  throw new Error("Usage: ouro provider refresh [--agent <name>]")
 }
 
 function parseSessionCommand(args: string[]): OuroCliCommand {
@@ -1743,12 +1727,12 @@ function parseWorkCommand(args: string[]): OuroCliCommand {
     }
   }
 
-  if (sub !== "card" && sub !== "gauntlet") {
-    throw new Error("Usage: ouro work card|gauntlet|sentinel [refresh] [--agent <name>] [--format text|json|--json]")
+  if (sub !== "card") {
+    throw new Error("Usage: ouro work card|sentinel [refresh] [--agent <name>] [--format text|json|--json]")
   }
 
   const format = parseWorkFormat(cleaned.slice(1), `Usage: ouro work ${sub} [--agent <name>] [--format text|json|--json]`)
-  return { kind: sub === "card" ? "work.card" : "work.gauntlet", ...(agent ? { agent } : {}), ...(format !== "text" ? { format } : {}) }
+  return { kind: "work.card", ...(agent ? { agent } : {}), ...(format !== "text" ? { format } : {}) }
 }
 
 function parseThoughtsCommand(args: string[]): OuroCliCommand {
@@ -2127,31 +2111,6 @@ function parseGatewayCommand(args: string[]): OuroCliCommand {
     ...(upstream ? { upstream } : {}),
     ...(cooldownMinutes !== undefined ? { cooldownMinutes } : {}),
   }
-}
-
-function parseConfigCommand(args: string[]): OuroCliCommand {
-  const { agent, rest: afterAgent } = extractAgentFlag(args)
-  const { facing, rest: cleaned } = extractFacingFlag(afterAgent)
-  const [sub, ...rest] = cleaned
-  if (!sub) throw new Error(`Usage\n${usage()}`)
-
-  if (sub === "model") {
-    const modelName = rest[0]
-    if (!modelName) throw new Error("Usage: ouro config model [--agent <name>] <model-name>")
-    if (modelName.startsWith("-")) throw new Error("config model requires a model name, not another flag.")
-    return {
-      kind: "config.model",
-      ...(agent ? { agent } : {}),
-      modelName,
-      ...(facing ? { facing } : {}),
-    }
-  }
-
-  if (sub === "models") {
-    return { kind: "config.models", ...(agent ? { agent } : {}) }
-  }
-
-  throw new Error(`Usage\n${usage()}`)
 }
 
 function parseMcpCommand(args: string[]): OuroCliCommand {
@@ -3031,11 +2990,41 @@ function parsePrivateCommand(args: string[]): OuroCliCommand {
   }
 }
 
+// ── Removed commands ──
+
+/** Commands that are gone and what does each job now; `%` is where the agent's name goes. The first match wins. */
+const REMOVED_COMMANDS: readonly { was: string; run: string }[] = [
+  { was: "auth switch", run: "use% --lane <outward|inner> --provider <provider> --model <model>" },
+  { was: "config models", run: "models%" },
+  { was: "config model", run: "use% --lane <outward|inner> --provider <provider> --model <model>" },
+  { was: "config", run: "use% --lane <outward|inner> --provider <provider> --model <model>" },
+  { was: "inner", run: "private status%" },
+  { was: "provider check", run: "check% --lane <outward|inner>" },
+  { was: "work gauntlet", run: "work sentinel%" },
+  { was: "task new", run: "desk task new <track>/<slug>%" },
+  { was: "task done", run: "desk task done <track>/<slug> --pr <url>%" },
+  { was: "task archive", run: "desk task archive <track>/<slug>%" },
+  { was: "task show", run: "desk task show <track>/<slug>%" },
+  { was: "task", run: "desk task list%" },
+]
+
+function refuseRemovedCommand(args: string[]): void {
+  const { agent, rest } = extractAgentFlag(args)
+  const words = rest.filter((token) => token !== "--help" && token !== "-h")
+  if (words[0] === "help") words.shift()
+  const typed = `${words.map((word) => (word === "--switch" ? "switch" : word)).join(" ")} `
+  const removed = REMOVED_COMMANDS.find(({ was }) => typed.startsWith(`${was} `))
+  if (!removed) return
+  const run = removed.run.replace("%", agent ? ` --agent ${agent}` : "")
+  throw Object.assign(new Error(`\`ouro ${removed.was}\` was removed. Run this instead: ouro ${run}`), { code: "unknown-door" })
+}
+
 // ── Main dispatch ──
 
 export function parseOuroCommand(args: string[]): OuroCliCommand {
   const [head, second] = args
   if (!head) return { kind: "daemon.up" }
+  refuseRemovedCommand(args)
 
   // ── help command ──
   if (head === "help") {
@@ -3236,12 +3225,10 @@ export function parseOuroCommand(args: string[]): OuroCliCommand {
   if (head === "habit") return parseHabitCommand(args.slice(1))
   if (head === "mailbox") return parseMailboxCommand(args.slice(1))
   if (head === "desk") return parseDeskCommand(args.slice(1))
-  if (head === "task") return parseTaskAliasCommand(args.slice(1))
   if (head === "migrate-to-desk") return parseMigrateToDeskCommand(args.slice(1))
   if (head === "friend") return parseFriendCommand(args.slice(1))
   if (head === "a2a") return parseA2ACommand(args.slice(1))
   if (head === "gateway") return parseGatewayCommand(args.slice(1))
-  if (head === "config") return parseConfigCommand(args.slice(1))
   if (head === "mcp") return parseMcpCommand(args.slice(1))
   if (head === "shepherd") {
     const usage = "Usage: ouro shepherd chat --agent <name> [--session <UUID>] [--web]"
@@ -3280,10 +3267,6 @@ export function parseOuroCommand(args: string[]): OuroCliCommand {
   if (head === "private") return parsePrivateCommand(args.slice(1))
   if (head === "attention") return parseAttentionCommand(args.slice(1))
   if (head === "work") return parseWorkCommand(args.slice(1))
-  if (head === "inner") {
-    const { agent } = extractAgentFlag(args.slice(1))
-    return { kind: "private.status", ...(agent ? { agent } : {}), legacyAlias: "inner" }
-  }
   if (head === "chat") {
     if (!second) return { kind: "chat.connect", agent: "" }
     return { kind: "chat.connect", agent: second }

@@ -8,7 +8,6 @@ import { emitNervesEvent } from "../../../nerves/runtime"
 
 vi.mock("../../../heart/provider-ping", () => ({
   pingProvider: vi.fn(),
-  pingGithubCopilotModel: vi.fn(async () => ({ ok: true })),
 }))
 
 const mockProviderCredentials = vi.hoisted(() => ({
@@ -130,7 +129,7 @@ import {
 } from "../../../heart/daemon/daemon-cli"
 import * as agentConfigCheck from "../../../heart/daemon/agent-config-check"
 import * as sessionActivity from "../../../heart/session-activity"
-import { pingGithubCopilotModel, pingProvider } from "../../../heart/provider-ping"
+import { pingProvider } from "../../../heart/provider-ping"
 import { buildAgentProviderVisibility } from "../../../heart/provider-visibility"
 import type {
   ProviderCredentialPool,
@@ -149,7 +148,6 @@ import type { MailroomRegistry } from "../../../mailroom/core"
 
 const NOW = "2026-04-12T20:10:00.000Z"
 const mockPingProvider = vi.mocked(pingProvider)
-const mockPingGithubCopilotModel = vi.mocked(pingGithubCopilotModel)
 const cleanup: string[] = []
 
 mockPingProvider.mockResolvedValue({ ok: true, message: "ok", attempts: [1] })
@@ -653,8 +651,6 @@ afterEach(() => {
   installDefaultCapabilityFetchMock()
   mockPingProvider.mockReset()
   mockPingProvider.mockResolvedValue({ ok: true, message: "ok", attempts: [1] })
-  mockPingGithubCopilotModel.mockReset()
-  mockPingGithubCopilotModel.mockResolvedValue({ ok: true })
   mockProviderCredentials.pools.clear()
   mockProviderCredentials.refreshProviderCredentialPool.mockClear()
   mockProviderCredentials.readProviderCredentialPool.mockClear()
@@ -781,7 +777,7 @@ describe("provider CLI command parsing", () => {
     })
   })
 
-  it("parses provider check and provider status commands without breaking daemon status", () => {
+  it("parses check and provider status commands without breaking daemon status", () => {
     emitTestEvent("provider cli parse check status")
 
     expect(parseOuroCommand(["status"])).toEqual({ kind: "daemon.status" })
@@ -809,11 +805,6 @@ describe("provider CLI command parsing", () => {
     expect(parseOuroCommand(["check", "--lane", "inner"])).toEqual({
       kind: "provider.check",
       lane: "inner",
-    })
-    expect(parseOuroCommand(["provider", "check", "--agent", "Slugger", "--lane", "outward"])).toEqual({
-      kind: "provider.check",
-      agent: "Slugger",
-      lane: "outward",
     })
   })
 
@@ -3813,7 +3804,7 @@ describe("provider CLI command execution", () => {
     expect(stateResult.state.lanes.inner.provider).toBe("anthropic")
   })
 
-  it("ouro provider check records readiness for Sentinel repair commands", async () => {
+  it("ouro check records readiness for Sentinel repair commands", async () => {
     emitTestEvent("provider cli check records sentinel readiness")
     const bundlesRoot = makeTempDir("provider-cli-check-readiness-bundles")
     const homeDir = makeTempDir("provider-cli-check-readiness-home")
@@ -3822,7 +3813,7 @@ describe("provider CLI command execution", () => {
     writeProviderCredentialPool(homeDir, credentialPool())
     mockPingProvider.mockResolvedValue({ ok: true, message: "ok", attempts: [1, 2] })
 
-    const exactRepairCommand = ["provider", "check", "--agent", "Slugger", "--lane", "outward"]
+    const exactRepairCommand = ["check", "--agent", "Slugger", "--lane", "outward"]
     expect(parseOuroCommand(exactRepairCommand)).toEqual({
       kind: "provider.check",
       agent: "Slugger",
@@ -10024,88 +10015,6 @@ describe("provider CLI command execution", () => {
     }
   })
 
-  it("legacy auth switch with --facing agent updates only the inner local lane", async () => {
-    emitTestEvent("provider cli legacy auth switch agent lane")
-    const bundlesRoot = makeTempDir("provider-cli-auth-switch-bundles")
-    const homeDir = makeTempDir("provider-cli-auth-switch-home")
-    writeAgentConfig(bundlesRoot, "Slugger")
-    writeAgentProviderSelectionFixture(agentRoot(bundlesRoot, "Slugger"), agentProviderSelection())
-    writeProviderCredentialPool(homeDir, credentialPool())
-    mockPingProvider.mockResolvedValue({ ok: true, message: "ok", attempts: 1 })
-
-    const result = await runOuroCli([
-      "auth",
-      "switch",
-      "--agent",
-      "Slugger",
-      "--provider",
-      "minimax",
-      "--facing",
-      "agent",
-    ], makeCliDeps(homeDir, bundlesRoot))
-
-    expect(result).toContain("deprecated")
-    expect(result).toContain("minimax")
-    const stateResult = readAgentProviderSelectionFixture(agentRoot(bundlesRoot, "Slugger"))
-    expect(stateResult.ok).toBe(true)
-    if (!stateResult.ok) throw new Error(stateResult.error)
-    expect(stateResult.state.lanes.outward.provider).toBe("anthropic")
-    expect(stateResult.state.lanes.inner.provider).toBe("minimax")
-  })
-
-  it("legacy auth switch defaults incompatible current models instead of writing invalid provider pairs", async () => {
-    emitTestEvent("provider cli legacy auth switch defaults incompatible model")
-    const bundlesRoot = makeTempDir("provider-cli-auth-switch-default-model-bundles")
-    const homeDir = makeTempDir("provider-cli-auth-switch-default-model-home")
-    writeAgentConfig(bundlesRoot, "Slugger")
-    updateAgentConfig(bundlesRoot, "Slugger", (config) => {
-      config.agentFacing = { provider: "openai-codex", model: "gpt-5.5" }
-    })
-    writeAgentProviderSelectionFixture(agentRoot(bundlesRoot, "Slugger"), agentProviderSelection({
-      lanes: {
-        outward: {
-          provider: "anthropic",
-          model: "claude-opus-4-6",
-          source: "bootstrap",
-          updatedAt: NOW,
-        },
-        inner: {
-          provider: "openai-codex",
-          model: "gpt-5.5",
-          source: "agent.json",
-          updatedAt: NOW,
-        },
-      },
-    }))
-    writeProviderCredentialPool(homeDir, credentialPool())
-    mockPingProvider.mockResolvedValue({ ok: true, message: "ok", attempts: 1 })
-
-    const result = await runOuroCli([
-      "auth",
-      "switch",
-      "--agent",
-      "Slugger",
-      "--provider",
-      "minimax",
-      "--facing",
-      "agent",
-    ], makeCliDeps(homeDir, bundlesRoot))
-
-    expect(result).toContain("MiniMax-M3")
-    const config = readAgentConfig(bundlesRoot, "Slugger")
-    expect(config.agentFacing).toMatchObject({
-      provider: "minimax",
-      model: "MiniMax-M3",
-    })
-    const stateResult = readAgentProviderSelectionFixture(agentRoot(bundlesRoot, "Slugger"))
-    expect(stateResult.ok).toBe(true)
-    if (!stateResult.ok) throw new Error(stateResult.error)
-    expect(stateResult.state.lanes.inner).toMatchObject({
-      provider: "minimax",
-      model: "MiniMax-M3",
-    })
-  })
-
   it("ouro status --agent renders agent.json provider selection without raw secrets", async () => {
     emitTestEvent("provider cli status cached state")
     const bundlesRoot = makeTempDir("provider-cli-status-bundles")
@@ -10171,64 +10080,6 @@ describe("provider CLI command execution", () => {
     expect(result).toContain("outward: anthropic / claude-opus-4-6 (agent.json)")
     expect(result).toContain("inner: anthropic / claude-opus-4-6 (agent.json)")
     expect(result).toContain("readiness: unknown")
-  })
-
-  it("config models and config model show progress while reading GitHub Copilot credentials and checking models", async () => {
-    emitTestEvent("provider cli config model progress")
-    const bundlesRoot = makeTempDir("provider-cli-config-model-progress-bundles")
-    const homeDir = makeTempDir("provider-cli-config-model-progress-home")
-    writeAgentConfig(bundlesRoot, "Slugger")
-    updateAgentConfig(bundlesRoot, "Slugger", (config) => {
-      config["humanFacing"] = { provider: "github-copilot", model: "gpt-5.4" }
-      config["agentFacing"] = { provider: "github-copilot", model: "gpt-5.4" }
-    })
-    writeProviderCredentialPool(homeDir, credentialPool({
-      providers: {
-        "github-copilot": {
-          provider: "github-copilot",
-          revision: "cred_github_1",
-          updatedAt: NOW,
-          credentials: { githubToken: "gh-secret" },
-          config: { baseUrl: "https://api.githubcopilot.com" },
-          provenance: { source: "auth-flow", updatedAt: NOW },
-        },
-      },
-    }))
-    const fetchImpl = vi.fn(async () => ({
-      ok: true,
-      status: 200,
-      json: async () => ({ data: [{ id: "gpt-5.4", capabilities: ["chat"] }] }),
-    })) as unknown as typeof fetch
-
-    const modelListDeps = makeCliDeps(homeDir, bundlesRoot, { fetchImpl })
-    const models = await runOuroCli(["config", "models", "--agent", "Slugger"], modelListDeps)
-    const modelListOutput = (modelListDeps as OuroCliDeps & { _output: string[] })._output.join("")
-    expect(models).toContain("available models:")
-    expect(models).toContain("gpt-5.4")
-    expect(models).not.toContain("gh-secret")
-    expect(modelListOutput).toContain("... reading github-copilot credentials")
-    expect(modelListOutput).toContain("✓ reading github-copilot credentials")
-    expect(modelListOutput).toContain("... listing github-copilot models")
-    expect(modelListOutput).toContain("✓ listing github-copilot models")
-
-    const modelSetDeps = makeCliDeps(homeDir, bundlesRoot, { fetchImpl })
-    const updated = await runOuroCli(["config", "model", "--agent", "Slugger", "gpt-5.4"], modelSetDeps)
-    const modelSetOutput = (modelSetDeps as OuroCliDeps & { _output: string[] })._output.join("")
-    expect(updated).toContain("updated Slugger model")
-    expect(updated).not.toContain("gh-secret")
-    expect(modelSetOutput).toContain("... reading github-copilot credentials")
-    expect(modelSetOutput).toContain("✓ reading github-copilot credentials")
-    expect(modelSetOutput).toContain("... listing github-copilot models")
-    expect(modelSetOutput).toContain("✓ listing github-copilot models")
-    expect(modelSetOutput).toContain("... checking gpt-5.4")
-    expect(modelSetOutput).toContain("✓ checking gpt-5.4")
-
-    mockPingGithubCopilotModel.mockRejectedValueOnce(new Error("github ping exploded"))
-    const thrownDeps = makeCliDeps(homeDir, bundlesRoot, { fetchImpl })
-    await expect(runOuroCli(["config", "model", "--agent", "Slugger", "gpt-5.4"], thrownDeps))
-      .rejects.toThrow("github ping exploded")
-    const thrownOutput = (thrownDeps as OuroCliDeps & { _output: string[] })._output.join("")
-    expect(thrownOutput).toContain("... checking gpt-5.4")
   })
 
   it("ouro status --agent renders credential warnings without exposing secret values", async () => {
@@ -10576,322 +10427,4 @@ describe("provider CLI command execution", () => {
     expect(mockPingProvider).not.toHaveBeenCalled()
   })
 
-  it("legacy config model validates github-copilot models with agent-vault credentials", async () => {
-    emitTestEvent("provider cli config model github copilot validation")
-    const bundlesRoot = makeTempDir("provider-cli-config-ghc-bundles")
-    const homeDir = makeTempDir("provider-cli-config-ghc-home")
-    writeAgentConfig(bundlesRoot, "Slugger")
-    writeAgentProviderSelectionFixture(agentRoot(bundlesRoot, "Slugger"), agentProviderSelection({
-      lanes: {
-        outward: {
-          provider: "github-copilot",
-          model: "old-model",
-          source: "agent.json",
-          updatedAt: NOW,
-        },
-        inner: {
-          provider: "anthropic",
-          model: "claude-opus-4-6",
-          source: "bootstrap",
-          updatedAt: NOW,
-        },
-      },
-      readiness: {},
-    }))
-    writeProviderCredentialPool(homeDir, credentialPool({
-      providers: {
-        "github-copilot": {
-          provider: "github-copilot",
-          revision: "cred_ghc_1",
-          updatedAt: NOW,
-          credentials: { githubToken: "ghp-test" },
-          config: { baseUrl: "https://api.copilot.example.com" },
-          provenance: {
-            source: "auth-flow",
-            updatedAt: NOW,
-          },
-        },
-      },
-    }))
-    const fetchImpl = vi.fn(async () => ({
-      ok: true,
-      status: 200,
-      json: async () => [{ id: "gpt-4o", name: "GPT-4o" }],
-    })) as unknown as typeof fetch
-
-    const result = await runOuroCli([
-      "config",
-      "model",
-      "--agent",
-      "Slugger",
-      "--facing",
-      "human",
-      "gpt-4o",
-    ], makeCliDeps(homeDir, bundlesRoot, { fetchImpl }))
-
-    expect(result).toContain("deprecated")
-    expect(result).toContain("old-model -> gpt-4o")
-    expect(fetchImpl).toHaveBeenCalled()
-    const stateResult = readAgentProviderSelectionFixture(agentRoot(bundlesRoot, "Slugger"))
-    expect(stateResult.ok).toBe(true)
-    if (!stateResult.ok) throw new Error(stateResult.error)
-    expect(stateResult.state.lanes.outward).toMatchObject({
-      provider: "github-copilot",
-      model: "gpt-4o",
-      source: "agent.json",
-    })
-  })
-
-  it("legacy config model can use global fetch for github-copilot validation", async () => {
-    emitTestEvent("provider cli config model github copilot global fetch")
-    const bundlesRoot = makeTempDir("provider-cli-config-ghc-global-bundles")
-    const homeDir = makeTempDir("provider-cli-config-ghc-global-home")
-    writeAgentConfig(bundlesRoot, "Slugger")
-    writeAgentProviderSelectionFixture(agentRoot(bundlesRoot, "Slugger"), agentProviderSelection({
-      lanes: {
-        outward: {
-          provider: "github-copilot",
-          model: "old-model",
-          source: "agent.json",
-          updatedAt: NOW,
-        },
-        inner: {
-          provider: "anthropic",
-          model: "claude-opus-4-6",
-          source: "bootstrap",
-          updatedAt: NOW,
-        },
-      },
-      readiness: {},
-    }))
-    writeProviderCredentialPool(homeDir, credentialPool({
-      providers: {
-        "github-copilot": {
-          provider: "github-copilot",
-          revision: "cred_ghc_global",
-          updatedAt: NOW,
-          credentials: { githubToken: "ghp-test" },
-          config: { baseUrl: "https://api.copilot.example.com" },
-          provenance: {
-            source: "auth-flow",
-            updatedAt: NOW,
-          },
-        },
-      },
-    }))
-    const fetchImpl = vi.fn(async () => ({
-      ok: true,
-      status: 200,
-      json: async () => [{ id: "gpt-4o", name: "GPT-4o" }],
-    })) as unknown as typeof fetch
-    const originalFetch = globalThis.fetch
-    vi.stubGlobal("fetch", fetchImpl)
-
-    try {
-      const result = await runOuroCli([
-        "config",
-        "model",
-        "--agent",
-        "Slugger",
-        "gpt-4o",
-      ], makeCliDeps(homeDir, bundlesRoot))
-
-      expect(result).toContain("old-model -> gpt-4o")
-      expect(fetchImpl).toHaveBeenCalled()
-    } finally {
-      vi.stubGlobal("fetch", originalFetch)
-    }
-  })
-
-  it("legacy config model skips github-copilot validation when endpoint details are incomplete", async () => {
-    emitTestEvent("provider cli config model github copilot incomplete credentials")
-    const bundlesRoot = makeTempDir("provider-cli-config-ghc-incomplete-bundles")
-    const homeDir = makeTempDir("provider-cli-config-ghc-incomplete-home")
-    writeAgentConfig(bundlesRoot, "Slugger")
-    writeAgentProviderSelectionFixture(agentRoot(bundlesRoot, "Slugger"), agentProviderSelection({
-      lanes: {
-        outward: {
-          provider: "github-copilot",
-          model: "old-model",
-          source: "agent.json",
-          updatedAt: NOW,
-        },
-        inner: {
-          provider: "anthropic",
-          model: "claude-opus-4-6",
-          source: "bootstrap",
-          updatedAt: NOW,
-        },
-      },
-      readiness: {},
-    }))
-    writeProviderCredentialPool(homeDir, credentialPool({
-      providers: {
-        "github-copilot": {
-          provider: "github-copilot",
-          revision: "cred_ghc_incomplete",
-          updatedAt: NOW,
-          credentials: { githubToken: "ghp-test" },
-          config: {},
-          provenance: {
-            source: "auth-flow",
-            updatedAt: NOW,
-          },
-        },
-      },
-    }))
-    const fetchImpl = vi.fn(async () => ({
-      ok: true,
-      status: 200,
-      json: async () => [{ id: "gpt-4o", name: "GPT-4o" }],
-    })) as unknown as typeof fetch
-
-    const result = await runOuroCli([
-      "config",
-      "model",
-      "--agent",
-      "Slugger",
-      "gpt-4o",
-    ], makeCliDeps(homeDir, bundlesRoot, { fetchImpl }))
-
-    expect(result).toContain("old-model -> gpt-4o")
-    expect(fetchImpl).not.toHaveBeenCalled()
-  })
-
-  it("legacy config model skips github-copilot validation when credentials are missing", async () => {
-    emitTestEvent("provider cli config model github copilot missing credentials")
-    const bundlesRoot = makeTempDir("provider-cli-config-ghc-missing-bundles")
-    const homeDir = makeTempDir("provider-cli-config-ghc-missing-home")
-    writeAgentConfig(bundlesRoot, "Slugger")
-    writeAgentProviderSelectionFixture(agentRoot(bundlesRoot, "Slugger"), agentProviderSelection({
-      lanes: {
-        outward: {
-          provider: "github-copilot",
-          model: "old-model",
-          source: "agent.json",
-          updatedAt: NOW,
-        },
-        inner: {
-          provider: "anthropic",
-          model: "claude-opus-4-6",
-          source: "bootstrap",
-          updatedAt: NOW,
-        },
-      },
-      readiness: {},
-    }))
-    writeProviderCredentialPool(homeDir, credentialPool({ providers: {} }))
-    const fetchImpl = vi.fn(async () => ({
-      ok: true,
-      status: 200,
-      json: async () => [{ id: "gpt-4o", name: "GPT-4o" }],
-    })) as unknown as typeof fetch
-
-    const result = await runOuroCli([
-      "config",
-      "model",
-      "--agent",
-      "Slugger",
-      "gpt-4o",
-    ], makeCliDeps(homeDir, bundlesRoot, { fetchImpl }))
-
-    expect(result).toContain("old-model -> gpt-4o")
-    expect(fetchImpl).not.toHaveBeenCalled()
-  })
-
-  it("legacy config model updates the selected agent.json provider lane", async () => {
-    emitTestEvent("provider cli config model compatibility")
-    const bundlesRoot = makeTempDir("provider-cli-config-model-bundles")
-    const homeDir = makeTempDir("provider-cli-config-model-home")
-    writeAgentConfig(bundlesRoot, "Slugger")
-    writeAgentProviderSelectionFixture(agentRoot(bundlesRoot, "Slugger"), agentProviderSelection({
-      lanes: {
-        outward: {
-          provider: "anthropic",
-          model: "claude-opus-4-6",
-          source: "bootstrap",
-          updatedAt: NOW,
-        },
-        inner: {
-          provider: "minimax",
-          model: "old-minimax-model",
-          source: "agent.json",
-          updatedAt: NOW,
-        },
-      },
-      readiness: {},
-    }))
-    writeProviderCredentialPool(homeDir, credentialPool())
-
-    const result = await runOuroCli([
-      "config",
-      "model",
-      "--agent",
-      "Slugger",
-      "--facing",
-      "agent",
-      "MiniMax-M2.5",
-    ], makeCliDeps(homeDir, bundlesRoot))
-
-    expect(result).toContain("deprecated")
-    expect(result).toContain("ouro use")
-    const stateResult = readAgentProviderSelectionFixture(agentRoot(bundlesRoot, "Slugger"))
-    expect(stateResult.ok).toBe(true)
-    if (!stateResult.ok) throw new Error(stateResult.error)
-    expect(stateResult.state.lanes.inner).toMatchObject({
-      provider: "minimax",
-      model: "MiniMax-M2.5",
-      source: "agent.json",
-    })
-
-    const agentConfig = readAgentConfig(bundlesRoot, "Slugger")
-    expect(agentConfig.agentFacing).toEqual({ provider: "minimax", model: "MiniMax-M2.5" })
-  })
-
-  it("legacy config model refuses incompatible model names for the selected provider", async () => {
-    emitTestEvent("provider cli config model rejects incompatible model")
-    const bundlesRoot = makeTempDir("provider-cli-config-model-incompatible-bundles")
-    const homeDir = makeTempDir("provider-cli-config-model-incompatible-home")
-    writeAgentConfig(bundlesRoot, "Slugger")
-    writeAgentProviderSelectionFixture(agentRoot(bundlesRoot, "Slugger"), agentProviderSelection({
-      lanes: {
-        outward: {
-          provider: "minimax",
-          model: "MiniMax-M2.5",
-          source: "agent.json",
-          updatedAt: NOW,
-        },
-        inner: {
-          provider: "anthropic",
-          model: "claude-opus-4-6",
-          source: "bootstrap",
-          updatedAt: NOW,
-        },
-      },
-      readiness: {},
-    }))
-    updateAgentConfig(bundlesRoot, "Slugger", (config) => {
-      config.humanFacing = { provider: "minimax", model: "MiniMax-M2.5" }
-    })
-    writeProviderCredentialPool(homeDir, credentialPool())
-
-    const result = await runOuroCli([
-      "config",
-      "model",
-      "--agent",
-      "Slugger",
-      "gpt-5.5",
-    ], makeCliDeps(homeDir, bundlesRoot))
-
-    expect(result).toContain("MiniMax is currently paired with gpt-5.5")
-    expect(result).toContain("ouro use --agent Slugger --lane outward --provider minimax --model MiniMax-M3")
-    const stateResult = readAgentProviderSelectionFixture(agentRoot(bundlesRoot, "Slugger"))
-    expect(stateResult.ok).toBe(true)
-    if (!stateResult.ok) throw new Error(stateResult.error)
-    expect(stateResult.state.lanes.outward).toMatchObject({
-      provider: "minimax",
-      model: "MiniMax-M2.5",
-      source: "agent.json",
-    })
-  })
 })

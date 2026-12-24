@@ -79,7 +79,6 @@ export type OuroCliCommand =
   | { kind: "mail.sync-cache"; agent?: string }
   | { kind: "auth.run"; agent?: string; provider?: AgentProvider; apiKeyFile?: string; baseUrl?: string }
   | { kind: "auth.verify"; agent?: string; provider?: AgentProvider }
-  | { kind: "auth.switch"; agent?: string; provider: AgentProvider; facing?: Facing }
   | { kind: "chat.connect"; agent: string }
   | { kind: "shepherd.chat"; agent: string; session?: string; web?: boolean }
   | import("../shepherd/operations").ShepherdOperation
@@ -120,8 +119,6 @@ export type OuroCliCommand =
   | { kind: "mcp.call"; agent?: string; server: string; tool: string; args?: string }
   | { kind: "mcp.canary"; agent: string; socketOverride?: string; requiredSenses?: string[]; json?: boolean }
   | { kind: "mcp.doctor"; agent: string; socketOverride?: string; json?: boolean; hostStallObserved?: boolean }
-  | { kind: "config.model"; agent?: string; modelName: string; facing?: Facing }
-  | { kind: "config.models"; agent?: string }
   | { kind: "hatch.start"; agentName?: string; humanName?: string; provider?: AgentProvider; credentials?: HatchCredentialsInput; migrationPath?: string; answersFile?: string; secretFile?: string; noChat?: boolean }
   | { kind: "rollback"; version?: string; force?: boolean }
   | { kind: "versions" }
@@ -140,9 +137,8 @@ export type OuroCliCommand =
   | { kind: "attention.show"; id: string; agent?: string }
   | { kind: "attention.history"; agent?: string }
   | { kind: "private.decisions"; agent?: string; limit: number; json: boolean }
-  | { kind: "private.status"; agent?: string; json?: boolean; legacyAlias?: "inner" }
+  | { kind: "private.status"; agent?: string; json?: boolean }
   | { kind: "work.card"; agent?: string; format?: "text" | "json" }
-  | { kind: "work.gauntlet"; agent?: string; format?: "text" | "json" }
   | { kind: "work.sentinel"; agent?: string; format?: "text" | "json" }
   | { kind: "work.sentinel.refresh"; agent?: string; format?: "text" | "json" }
   | { kind: "nerves-review"; agent?: string; process: string; component?: string; event?: string; level?: string; since?: string; limit?: number; json: boolean }
@@ -423,14 +419,11 @@ export type SessionCliCommand = Extract<OuroCliCommand, { kind: "session.list" }
 export type ThoughtsCliCommand = Extract<OuroCliCommand, { kind: "thoughts" }>
 export type AuthCliCommand = Extract<OuroCliCommand, { kind: "auth.run" }>
 export type AuthVerifyCliCommand = Extract<OuroCliCommand, { kind: "auth.verify" }>
-export type AuthSwitchCliCommand = Extract<OuroCliCommand, { kind: "auth.switch" }>
 export type ProviderCliCommand = Extract<OuroCliCommand, { kind: "provider.use" } | { kind: "provider.check" } | { kind: "provider.status" } | { kind: "provider.refresh" }>
 export type RepairCliCommand = Extract<OuroCliCommand, { kind: "repair" }>
 export type VaultCliCommand = Extract<OuroCliCommand, { kind: "vault.create" } | { kind: "vault.replace" } | { kind: "vault.recover" } | { kind: "vault.unlock" } | { kind: "vault.escrow" } | { kind: "vault.status" } | { kind: "vault.config.set" } | { kind: "vault.config.status" } | { kind: "vault.copies-key" } | { kind: "vault.share" } | { kind: "vault.shared-login" } | { kind: "vault.provider-credential" } | { kind: "vault.a2a-key" } | { kind: "vault.item.set" } | { kind: "vault.item.status" } | { kind: "vault.item.list" }>
 export type DnsCliCommand = Extract<OuroCliCommand, { kind: "dns.workflow" }>
 export type ChangelogCliCommand = Extract<OuroCliCommand, { kind: "changelog" }>
-export type ConfigModelCliCommand = Extract<OuroCliCommand, { kind: "config.model" }>
-export type ConfigModelsCliCommand = Extract<OuroCliCommand, { kind: "config.models" }>
 export type RollbackCliCommand = Extract<OuroCliCommand, { kind: "rollback" }>
 export type VersionsCliCommand = Extract<OuroCliCommand, { kind: "versions" }>
 export type SelfUpdateCliCommand = Extract<OuroCliCommand, { kind: "self-update" }>
@@ -438,7 +431,6 @@ export type AttentionCliCommand = Extract<OuroCliCommand, { kind: "attention.lis
 export type PrivateDecisionsCliCommand = Extract<OuroCliCommand, { kind: "private.decisions" }>
 export type PrivateStatusCliCommand = Extract<OuroCliCommand, { kind: "private.status" }>
 export type WorkCardCliCommand = Extract<OuroCliCommand, { kind: "work.card" }>
-export type WorkGauntletCliCommand = Extract<OuroCliCommand, { kind: "work.gauntlet" }>
 export type WorkSentinelCliCommand = Extract<OuroCliCommand, { kind: "work.sentinel" } | { kind: "work.sentinel.refresh" }>
 export type NervesReviewCliCommand = Extract<OuroCliCommand, { kind: "nerves-review" }>
 export type McpServeCliCommand = Extract<OuroCliCommand, { kind: "mcp-serve" }>

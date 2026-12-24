@@ -56,8 +56,6 @@ export interface CliCommandDeclaration {
   effect: CliEffect;
   readOnly?: true;
   summary: string;
-  /** A legacy spelling kept for old scripts: help JSON marks it, and the usage text and overview leave it out. */
-  hidden?: true;
   /** One command line, after `ouro`, that the parser accepts: shown in help, and how the census reaches its kind. */
   example?: string;
   /**
@@ -119,7 +117,6 @@ export function helpEntry(command: CliCommandDeclaration, usage: string = `ouro 
     summary: command.summary,
     usage: [usage],
     ...(command.readOnly ? { readOnly: true } : {}),
-    ...(command.hidden ? { hidden: true } : {}),
     ...(command.example ? { example: `ouro ${command.example}` } : {}),
     ...(command.ax
       ? {

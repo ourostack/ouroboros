@@ -283,7 +283,7 @@ describe("CLI mutations sync through syncNow", () => {
     const until = pause(agent)
     const { deps } = makeDeps(bundlesRoot)
 
-    const result = await runOuroCli(["config", "model", "--agent", AGENT, "claude-sonnet-4-6"], deps)
+    const result = await runOuroCli(["use", "--agent", AGENT, "--lane", "outward", "--provider", "anthropic", "--model", "claude-sonnet-4-6", "--force"], deps)
 
     expect(result).toContain(`bundle sync: paused until ${until}; nothing pushed`)
     expect(remoteHead(remote)).toBe(before)
@@ -293,7 +293,7 @@ describe("CLI mutations sync through syncNow", () => {
     const { bundlesRoot, agent, remote } = setup()
     const { deps } = makeDeps(bundlesRoot)
 
-    const result = await runOuroCli(["config", "model", "--agent", AGENT, "claude-sonnet-4-6"], deps)
+    const result = await runOuroCli(["use", "--agent", AGENT, "--lane", "outward", "--provider", "anthropic", "--model", "claude-sonnet-4-6", "--force"], deps)
 
     expect(result).toContain("bundle sync: ran post-change sync (remote: origin)")
     // The push finished before the command returned.

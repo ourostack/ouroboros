@@ -5,9 +5,6 @@
  * `{ kind: "desk", tool, toolArgs }` shape, with tool names and arguments Desk
  * 3's MCP tools accept, and that the executor routes it through the daemon
  * socket as `mcp.call` with `server: "desk"` (or `desk-<name>` for --desk).
- *
- * Also covers the `ouro task ...` alias surface — must route identically to
- * `ouro desk task ...`.
  */
 
 import { describe, it, expect, vi, beforeEach } from "vitest"
@@ -331,53 +328,9 @@ describe("ouro desk CLI parsing — --desk and --agent", () => {
     expect(() => parseOuroCommand(["desk", "access", "acct", "on", "--desk", "work"])).toThrow()
     expect(() => parseOuroCommand(["desk", "--desk", "work", "access", "acct", "on"])).toThrow(/usage/i)
   })
-
-  it("'task' alias takes --desk too", () => {
-    expect(parseOuroCommand(["task", "show", "harness/fix-bug", "--desk", "work"])).toEqual(
-      desk("desk_search", { query: "fix-bug", filters: { kind: "task", track: "harness" } }, { desk: "work" }),
-    )
-  })
 })
 
 // ── Task alias router ──
-
-describe("ouro task alias — must route through desk_*", () => {
-  it("'task list' routes through desk_search with kind=task", () => {
-    expect(parseOuroCommand(["task", "list"])).toEqual(desk("desk_search", { filters: { kind: "task" } }))
-  })
-
-  it("'task new <slug> --track <t>' routes through task_create", () => {
-    expect(parseOuroCommand(["task", "new", "fix-bug", "--track", "harness"])).toEqual(
-      desk("task_create", { track: "harness", slug: "fix-bug", title: "fix-bug" }),
-    )
-  })
-
-  it("'task done <track>/<slug> --pr <url>' routes through task_update", () => {
-    expect(parseOuroCommand(["task", "done", "harness/fix-bug", "--pr", "https://x/pull/1"])).toEqual(
-      desk("task_update", { track: "harness", slug: "fix-bug", status: "done", evidence: { kind: "pr", ref: "https://x/pull/1" } }),
-    )
-  })
-
-  it("'task archive <track>/<slug>' routes through task_archive", () => {
-    expect(parseOuroCommand(["task", "archive", "harness/fix-bug"])).toEqual(
-      desk("task_archive", { track: "harness", slug: "fix-bug" }),
-    )
-  })
-
-  it("'task show <track>/<slug>' routes through desk_search", () => {
-    expect(parseOuroCommand(["task", "show", "harness/fix-bug"])).toEqual(
-      desk("desk_search", { query: "fix-bug", filters: { kind: "task", track: "harness" } }),
-    )
-  })
-
-  it("'task' with no subverb throws", () => {
-    expect(() => parseOuroCommand(["task"])).toThrow(/usage/i)
-  })
-
-  it("'task frobnicate' throws", () => {
-    expect(() => parseOuroCommand(["task", "frobnicate"])).toThrow(/usage/i)
-  })
-})
 
 // ── Execution tests (daemon-routed) ──
 
@@ -437,23 +390,6 @@ describe("ouro desk CLI execution (daemon-routed)", () => {
       server: "desk",
       tool: "desk_search",
       args: JSON.stringify({ query: "build errors" }),
-    })
-  })
-
-  it("'task list' alias routes through the same desk_search call", async () => {
-    sendCommand.mockResolvedValue({
-      ok: true,
-      data: { content: [{ type: "text", text: "list result" }] },
-    })
-    const deps = createMockDeps({ sendCommand })
-
-    await runOuroCli(["task", "list"], deps)
-
-    expect(sendCommand).toHaveBeenCalledWith("/tmp/ouro-test.sock", {
-      kind: "mcp.call",
-      server: "desk",
-      tool: "desk_search",
-      args: JSON.stringify({ filters: { kind: "task" } }),
     })
   })
 
@@ -588,7 +524,7 @@ describe("deskUsage()", () => {
     const usage = deskUsage()
     expect(usage).toContain("ouro desk task list")
     expect(usage).toContain("ouro desk friction add")
-    expect(usage).toContain("ouro task list|new|done|archive|show ...")
+    expect(usage).not.toContain("ouro task")
     expect(usage).toContain("--desk <name>")
     expect(usage).not.toContain("thread")
   })
