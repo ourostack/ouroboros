@@ -220,7 +220,7 @@ impl ToolExecutor for Rest {
         let reason = self
             .redactor
             .redact(&reason.split_whitespace().collect::<Vec<_>>().join(" "));
-        let mut result = format!("rested: {reason}");
+        let mut result = format!("rested: {}", reason.trim_end_matches('.'));
         let mut receipt = json!({"session":ctx.session_id, "reason":reason});
         if let Some(value) = call.input.get("react") {
             let Some(name) = value

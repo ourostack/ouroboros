@@ -597,23 +597,18 @@ impl VoiceHandler {
             }
             e
         })?;
-        self.finish_call(call_id);
-        self.telemetry.emit(
-            TelemetryEvent::new("sense_voice", "call_ended", Level::Info, now_ms())
-                .attr("call_id", call_id)
-                .attr("reason", why),
-        );
+        self.finish_call(call_id, why);
         Ok(json!({"ended": true}))
     }
 
     pub fn end_call(&self, call_id: &str) {
         if let Ok(turn) = self.speech_turn(call_id) {
             let _dispatch = lock(&turn);
-            self.finish_call(call_id);
+            self.finish_call(call_id, "stream_closed");
         }
     }
 
-    fn finish_call(&self, call_id: &str) {
+    fn finish_call(&self, call_id: &str, why: &str) {
         let mut call = {
             // Publish the hangup before a waiting reply can see the call disappear.
             let mut calls = lock(&self.calls);
@@ -631,6 +626,11 @@ impl VoiceHandler {
         }
         call.floor.on_call_ended();
         call.link.close();
+        self.telemetry.emit(
+            TelemetryEvent::new("sense_voice", "call_ended", Level::Info, now_ms())
+                .attr("call_id", call_id)
+                .attr("reason", why),
+        );
     }
 
     fn act(&self, req: &ActionRequest) -> Result<Value, RpcError> {

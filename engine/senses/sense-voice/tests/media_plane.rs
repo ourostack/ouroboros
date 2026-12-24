@@ -903,6 +903,10 @@ fn a_call_is_heard_answered_interrupted_and_ended_through_twilio_and_realtime() 
         .load(Ordering::SeqCst)
         == 1));
     assert_eq!(sense.handler().active_calls(), 0);
+    let mut ends = telemetry.events();
+    ends.retain(|e| e.name == "call_ended");
+    assert_eq!(ends.len(), 1, "one call ends once");
+    assert_eq!(ends[0].attrs["reason"], "caller_done");
 
     // Twilio asks what to do next only when the stream closed with the caller still on the
     // line, which means the sense lost the call: the caller hears why, then the line drops.
