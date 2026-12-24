@@ -93,7 +93,7 @@ pub fn inbound(transport: &str, conv: &str, sender: &str, key: &str, text: &str)
         conversation_id: conv.into(),
         thread_id: None,
         sender_external_id: sender.into(),
-        sent_at: 1,
+        sent_at: 0,
         content_blocks: vec![ContentBlock::Text { text: text.into() }],
         attachments: Vec::new(),
         transport_meta: serde_json::Value::Null,
