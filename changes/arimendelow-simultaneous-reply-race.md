@@ -1,0 +1,1 @@
+When iMessage or mail reconnects after a long absence, the returning copy checks whether another machine has taken the message before answering. If it finds no other listener, it can answer right away.

@@ -41,7 +41,7 @@ use ouro_sense_host::host::{Copies as OtherCopies, Host, Say};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
@@ -54,6 +54,9 @@ const REFS: &str = "refs/ouro/copies/";
 const MINUTE: u64 = 60_000;
 /// How often a copy with company publishes its note and reads the others'.
 const BEAT: u64 = 30_000;
+/// Two beats: #3380 2026-12-24, how long another copy can trust an absence; the return
+/// window is derived from that same rule.
+const FRESH_ABSENCE: u64 = 2 * BEAT;
 /// How often a copy on its own looks for company.
 const LONE_LOOK: u64 = MINUTE;
 /// How often a copy on its own publishes, so a new one finds it.
@@ -258,7 +261,7 @@ impl Peer {
         let without = self.note.without.get(sense);
         without.is_some_and(|ms| *ms >= SILENT)
             && self.note.at_ms <= now
-            && now - self.note.at_ms < 2 * BEAT
+            && now - self.note.at_ms < FRESH_ABSENCE
     }
 
     /// How long the run it has under way in `chat` has stood still, if it has one.
@@ -273,6 +276,21 @@ impl Peer {
 }
 
 impl State {
+    fn alone(&self, now: u64) -> bool {
+        // A machine that slept, or can't read the others, doesn't know.
+        now >= self.settle_until
+            && now.saturating_sub(self.read_ms) < SILENT
+            && !self.heard_within(now, GONE)
+    }
+
+    /// Whether `what` holds for a turn in another copy's note that answers the message `key` does.
+    fn any_says(&self, key: &str, what: impl Fn(&RecentTurn) -> bool) -> bool {
+        self.peers.values().any(|p| {
+            let mut turns = p.note.turns.iter();
+            turns.any(|t| answers(&t.key) == answers(key) && what(t))
+        })
+    }
+
     /// Why this copy can't tell whether the machine `home` is up, when it can't: not hearing it
     /// says something about this machine, not about that one.
     fn cant_hear(&self, home: &str, now: u64) -> Option<&'static str> {
@@ -329,6 +347,13 @@ impl State {
     }
 }
 
+enum Absence {
+    /// Until when a peer can rely on the note, including a push still in flight.
+    Pending(u64),
+    /// What other listeners had queued at the first read after that boundary.
+    Checked { at: u64, queued: HashSet<String> },
+}
+
 #[derive(Default)]
 struct State {
     peers: BTreeMap<String, Peer>,
@@ -342,6 +367,7 @@ struct State {
     without_since: HashMap<String, u64>,
     /// Since when this copy's note on the remote says it has each sense.
     told_ms: HashMap<String, u64>,
+    absences: HashMap<String, Absence>,
     /// When the vault was last asked for the key, and whether it gave it.
     vault: Option<(u64, bool)>,
     /// The other machines whose note can't be read with the key here.
@@ -870,6 +896,15 @@ impl Copies {
         let key = key(&self.place.bundle).ok_or("state/copies.key can't be read")?;
         let text = seal(&note, &key).ok_or("the note can't be encrypted")?;
         let senses = note.senses;
+        // The remote can show the note before push returns, even if the reply is lost.
+        for (sense, ms) in note.without {
+            if ms >= SILENT {
+                let mut state = lock(&self.state);
+                state.told_ms.remove(&sense);
+                let until = now.saturating_add(FRESH_ABSENCE);
+                state.absences.insert(sense, Absence::Pending(until));
+            }
+        }
         let tree = self.git(&["mktree"], Some(""))?;
         let commit = self.git(&["commit-tree", &tree, "-F", "-"], Some(&text))?;
         let to = format!("+{commit}:{REFS}{}", self.place.machine);
@@ -892,7 +927,7 @@ impl Copies {
     }
 
     /// Reads the other copies' notes, and takes in the runs they tell of.
-    fn read(&self) -> Result<(), String> {
+    fn read(&self, connected: &[String]) -> Result<(), String> {
         let _git = lock(&self.git);
         let from = self.clock.now_ms();
         let refs = format!("+{REFS}*:{REFS}*");
@@ -961,6 +996,39 @@ impl Copies {
         } else if !self.stop.load(Ordering::SeqCst) {
             // A read cut off because this copy stops says nothing of the remote.
             state.blind_since = state.blind_since.or(Some(now));
+        }
+        // Only a read started with the sense back can release it. Time asleep alone
+        // isn't an outage, and a failed push mustn't strand a returning listener.
+        for sense in connected {
+            let Some(absence) = state.absences.get(sense) else {
+                continue;
+            };
+            if fetched.is_ok() {
+                let alone = state.told_ms.contains_key(sense)
+                    && state.unread.is_empty()
+                    && (state.alone(now) || state.alone_hears(sense, now));
+                let silent = matches!(absence, Absence::Checked { at, .. } if from.saturating_sub(*at) >= SILENT);
+                if alone || silent {
+                    state.absences.remove(sense);
+                } else if matches!(absence, Absence::Pending(until) if from >= *until) {
+                    // A text can arrive before this read but be judged only afterwards.
+                    let queued = state
+                        .peers
+                        .values()
+                        .filter(|p| p.alive(now) && p.note.senses.contains(sense))
+                        .flat_map(|p| &p.note.turns)
+                        .filter(|t| t.state == "queued")
+                        .map(|t| answers(&t.key).to_owned())
+                        .collect();
+                    state
+                        .absences
+                        .insert(sense.clone(), Absence::Checked { at: now, queued });
+                }
+            } else if !self.stop.load(Ordering::SeqCst)
+                && now.saturating_sub(state.read_ms) >= SILENT
+            {
+                state.absences.remove(sense);
+            }
         }
         let blind = state.misses_word(now) && !state.unsure(now) && !state.acts_blind;
         state.acts_blind |= blind;
@@ -1153,14 +1221,6 @@ impl Copies {
         Ok(())
     }
 
-    /// Whether `what` holds for a turn in another copy's note that answers the message `key` does.
-    fn any_says(&self, key: &str, what: impl Fn(&RecentTurn) -> bool) -> bool {
-        lock(&self.state).peers.values().any(|p| {
-            let mut turns = p.note.turns.iter();
-            turns.any(|t| answers(&t.key) == answers(key) && what(t))
-        })
-    }
-
     /// Whether this copy does the work `key` of `chat` now. Work with a `home` is that machine's
     /// for as long as its note is fresh and `sense` is connected there, and any copy's once this
     /// one has read the notes and seen it go quiet.
@@ -1171,15 +1231,16 @@ impl Copies {
             Some(went_out) => went_out,
             None => t.state == "done",
         };
-        if self.any_says(key, over) {
-            return Say::Done;
-        }
-        let now = self.clock.now_ms();
         let asking = sense.is_some() && {
             let here = (self.here)().asking;
             here.iter().any(|c| same_chat(c) == same_chat(chat))
         };
         let mut state = lock(&self.state);
+        // Decide completion and priority from the same read of the notes.
+        if state.any_says(key, over) {
+            return Say::Done;
+        }
+        let now = self.clock.now_ms();
         if state.acting.contains_key(key) {
             return Say::Act;
         }
@@ -1197,19 +1258,25 @@ impl Copies {
         let home_here = at_home(&self.place.machine, &self.place.name);
         let away = home.filter(|_| !home_here);
         // A person's message that only this copy seems to hear.
-        let alone = sense.filter(|s| home.is_none() && state.alone_hears(s, now));
+        let shared = sense.filter(|_| home.is_none());
+        let alone = shared.filter(|s| state.alone_hears(s, now));
         let ours = alone.is_some_and(|s| state.told_and_read(s, heard));
-        if state.unsure(now) && !ours
+        let returning = shared.and_then(|s| state.absences.get(s));
+        if matches!(returning, Some(Absence::Pending(_)))
+            || state.unsure(now) && !ours
             || away.is_some_and(|home| state.cant_hear(home, now).is_some())
         {
+            let refresh = matches!(returning, Some(Absence::Pending(until)) if now >= *until)
+                && state.blind_since.is_none();
             // Its turn to act is counted from when it can tell.
             state.asked.insert(key.into(), (now, now, heard));
             drop(state);
-            if alone.is_some() {
+            if refresh || alone.is_some() {
                 self.kick();
             }
             return Say::Wait;
         }
+        let queued_on_return = matches!(returning, Some(Absence::Checked { queued, .. }) if queued.contains(answers(key)));
         let (mut ahead, mut on_it) = (0, false);
         for peer in state.peers.values() {
             let home_there = at_home(&peer.note.machine, &peer.note.name)
@@ -1239,6 +1306,18 @@ impl Copies {
                         && sense.is_none_or(|s| peer.note.senses.iter().any(|has| has == s))
                 }
             };
+            // A later listener can take over on our first fresh read. Yield only an
+            // overlapping, queued text to that listener, never in both directions.
+            if !before
+                && queued_on_return
+                && sense.is_some_and(|s| peer.note.senses.iter().any(|has| has == s))
+            {
+                on_it |= peer
+                    .note
+                    .turns
+                    .iter()
+                    .any(|t| t.state == "queued" && answers(&t.key) == answers(key));
+            }
             ahead += u64::from(before);
         }
         if on_it {
@@ -1368,11 +1447,11 @@ impl Copies {
         if first {
             if self.open().and_then(|()| self.have_key()).is_err() {
                 // So that doctor can say another copy is there.
-                let _ = self.read();
+                let _ = self.read(&[]);
                 return;
             }
             // Whether this machine was here before shows only until its first note.
-            let _ = self.read();
+            let _ = self.read(&[]);
         } else {
             let _ = self.have_key();
         }
@@ -1387,7 +1466,7 @@ impl Copies {
             let _ = self.publish(false);
         }
         let alone = self.alone();
-        let _ = self.read();
+        let _ = self.read(&connected);
         if alone && !self.alone() {
             // Company, new or back: it must hear what happened before it starts to act.
             let _ = self.publish(false);
@@ -1486,26 +1565,28 @@ impl Drop for Beating {
 
 impl OtherCopies for Copies {
     fn alone(&self) -> bool {
-        let now = self.clock.now_ms();
-        let state = lock(&self.state);
-        // A machine that slept, or can't read the others, doesn't know.
-        now >= state.settle_until
-            && now.saturating_sub(state.read_ms) < SILENT
-            && !state.heard_within(now, GONE)
+        lock(&self.state).alone(self.clock.now_ms())
     }
 
     fn connected(&self) {
         self.kick();
     }
 
+    fn alone_for(&self, sense: &str) -> bool {
+        let state = lock(&self.state);
+        let now = self.clock.now_ms();
+        state.alone(now) && !state.absences.contains_key(sense)
+    }
+
     fn done(&self, key: &str) -> bool {
-        self.any_says(key, |t| t.state == "done")
+        lock(&self.state).any_says(key, |t| t.state == "done")
     }
 
     fn given(&self, key: &str) -> Say {
-        if self.any_says(key, |t| t.went_out == Some(true)) {
+        let state = lock(&self.state);
+        if state.any_says(key, |t| t.went_out == Some(true)) {
             Say::Done
-        } else if lock(&self.state).unsure(self.clock.now_ms()) {
+        } else if state.unsure(self.clock.now_ms()) {
             Say::Wait
         } else {
             Say::Act

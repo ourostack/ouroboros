@@ -36,6 +36,10 @@ pub trait Copies: Send + Sync {
     fn connected(&self) {}
     /// Whether no other copy is around, so there is nothing to ask.
     fn alone(&self) -> bool;
+    /// A returning sense may still have told another copy to answer without it.
+    fn alone_for(&self, _sense: &str) -> bool {
+        self.alone()
+    }
     /// Whether another copy did the work `key`.
     fn done(&self, key: &str) -> bool;
     /// Whether another copy gave an answer to the message `key`: `Done` when it did, `Wait` while
@@ -79,7 +83,7 @@ impl Host {
             job.came_from.is_some()
                 || (HEARD_BY_EVERY_COPY.contains(&job.sense_id.as_str())
                     || owed::is_owed_replay(&job.key))
-                    && (!copies.alone() || !lock(&self.inner.held).is_empty())
+                    && (!copies.alone_for(&job.sense_id) || !lock(&self.inner.held).is_empty())
         });
         let Some(copies) = held else {
             return self.start(job);
