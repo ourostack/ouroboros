@@ -27,6 +27,7 @@ use serde_json::{Value, json};
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
@@ -536,6 +537,110 @@ fn a_turn_every_restart_cut_off_is_given_up_and_told() {
     let status = daemon.status().unwrap();
     assert_eq!(status["recent_turn_failures"]["count"], 1, "{status}");
     assert_eq!(told(&store).len(), 1);
+}
+
+/// Finishes one call each time its daemon starts, then is cut off. With nothing to cut it off, it
+/// replies.
+struct StepModel(Arc<Stuck>, AtomicUsize);
+
+impl ModelExecutor for StepModel {
+    fn complete(&self, req: &ModelRequest, _: &CancelToken) -> Result<ModelStream, ModelError> {
+        let result = |b: &ContentBlock| matches!(b, ContentBlock::ToolResult { .. });
+        let first = !req.messages.last().unwrap().content.iter().any(result);
+        let events = if self.0.0.is_some() && first {
+            let id = format!("call_{}", self.1.fetch_add(1, Ordering::SeqCst));
+            vec![
+                ModelEvent::Block(ContentBlock::tool_use(id, "note", json!({}))),
+                ModelEvent::Stop(StopReason::ToolUse),
+            ]
+        } else {
+            self.0.stay();
+            vec![
+                ModelEvent::TextDelta(REPLY.into()),
+                ModelEvent::Stop(StopReason::EndTurn),
+            ]
+        };
+        Ok(Box::new(events.into_iter().map(Ok)))
+    }
+}
+
+fn stepping(root: &Path, stuck: Arc<Stuck>) -> ControlServer {
+    let tool = NoteTool(root.join("notes.txt"), Arc::clone(&stuck));
+    let daemon = Arc::new(Daemon::open(root).unwrap().with_tools(Box::new(tool)));
+    let model = Arc::new(StepModel(stuck, AtomicUsize::default()));
+    ControlServer::start(daemon, model, None, ControlConfig::default()).unwrap()
+}
+
+/// Re-entered by the test below, until its two turns are stuck.
+#[test]
+#[ignore = "child-process helper; run by the test below"]
+fn daemon_that_dies_between_steps() {
+    let mut line = String::new();
+    std::io::stdin().read_line(&mut line).unwrap_or_default();
+    if line.trim().is_empty() {
+        return;
+    }
+    let root = Path::new(line.trim());
+    let stuck = Arc::new(Stuck(Some(Default::default())));
+    let store = ArcStore::open_bundle(root).unwrap();
+    let new = store.turn_attempt(AFTER_CALL).unwrap().is_none();
+    let server = stepping(root, Arc::clone(&stuck));
+    std::thread::scope(|s| {
+        for key in [AFTER_CALL, IN_CALL].iter().filter(|_| new) {
+            let server = &server;
+            s.spawn(move || ask(server, key));
+        }
+        stuck.wait_for(2);
+        println!("{STUCK}");
+    });
+    std::thread::sleep(PATIENCE);
+}
+
+#[test]
+fn a_turn_that_gets_further_each_time_outlasts_any_number_of_restarts() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = bundle(dir.path());
+    let store = ArcStore::open_bundle(&root).unwrap();
+    let turn = |key: &str| store.turn_attempt(key).unwrap().unwrap();
+    // The kitchen's turn is cut off in its call every time, so it is given up at the fourth start,
+    // and the turn that tells the agent gets stuck in its place.
+    for starts in 1..=4 {
+        let mut dying = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--ignored",
+                "--exact",
+                "restart_resumes_turns::daemon_that_dies_between_steps",
+                "--nocapture",
+            ])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        writeln!(dying.stdin.as_mut().unwrap(), "{}", root.display()).unwrap();
+        let mut lines = BufReader::new(dying.stdout.take().unwrap()).lines();
+        assert!(lines.any(|line| line.unwrap().contains(STUCK)));
+        dying.kill().unwrap();
+        dying.wait().unwrap();
+        let desk = turn(AFTER_CALL);
+        assert_eq!((desk.status, desk.attempts), (TurnStatus::Running, starts));
+    }
+    let kitchen = turn(IN_CALL);
+    let given_up = (TurnStatus::Abandoned, 3);
+    assert_eq!((kitchen.status, kitchen.attempts), given_up);
+    assert!(kitchen.last_error.unwrap().contains("3 times"));
+    assert_eq!(told(&store).len(), 1);
+
+    let _server = stepping(&root, Arc::new(Stuck(None)));
+    let give_up = Instant::now() + PATIENCE;
+    while turn(AFTER_CALL).status != TurnStatus::Completed {
+        assert!(Instant::now() < give_up, "{:?}", turn(AFTER_CALL));
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let notes = std::fs::read_to_string(root.join("notes.txt")).unwrap();
+    let ran = notes.lines().filter(|line| *line == "desk").count();
+    assert_eq!(ran, 4, "each finished call ran once");
+    let saved = store.session_history_blob("desk").unwrap().unwrap();
+    assert_eq!(saved.matches(REPLY).count(), 1, "{saved}");
 }
 
 fn lives_until_its_input_closes() -> std::process::Child {

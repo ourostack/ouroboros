@@ -132,6 +132,8 @@ pub use synthetic::{SYNTHETIC_PROVIDER, SyntheticModel};
 pub const ENGINE_NAME: &str = "ouroboros-v2";
 pub const ENGINE_VERSION: &str = ouro_core::build::VERSION;
 
+/// How many starts in a row a turn may have without finishing a step. A guess from the first
+/// build of the engine, never measured.
 const MAX_TURN_ATTEMPTS: u32 = 3;
 const DEFAULT_SNAPSHOT_DEBOUNCE_MS: u64 = 2_000;
 const PAUSE_CONTROL_FLAG: &str = "paused";
@@ -3231,10 +3233,10 @@ impl Daemon {
         for turn in found.replay {
             let command = turn.payload["command"] == true;
             let theirs = elsewhere(turn.machine_id.as_deref());
-            if turn.attempts >= MAX_TURN_ATTEMPTS && !theirs {
+            if turn.fruitless() >= MAX_TURN_ATTEMPTS && !theirs {
                 let why = format!(
-                    "the daemon stopped each of the {MAX_TURN_ATTEMPTS} times this turn ran; it \
-                     won't be tried again"
+                    "the daemon stopped this turn {MAX_TURN_ATTEMPTS} times in a row before it \
+                     finished another step; it won't be tried again"
                 );
                 if !command && !heart::scheduler::is_occurrence(&turn.inbound_key) {
                     untold.push((turn.inbound_key.clone(), why.clone()));
@@ -5767,6 +5769,23 @@ impl Daemon {
         let mut checkpoint = |history: &[Message]| {
             note_ran(history);
             if self.checkpoint_history(&req.session, &stored(looped.saved(history)), &history_gen) {
+                // Calls saved before they run are no step yet: one may be what stops the daemon.
+                let since = history.get(turn_start..).unwrap_or_default();
+                if since.iter().any(|m| m.role == Role::Assistant)
+                    && !since.last().is_some_and(Message::has_tool_use)
+                    && let Err(error) = shared.arc.note_turn_step(key)
+                {
+                    self.sink.emit(
+                        TelemetryEvent::new(
+                            "daemon",
+                            "turn_step_not_noted",
+                            Level::Warn,
+                            self.clock.now_ms(),
+                        )
+                        .attr("inbound_key", key)
+                        .attr("error", error.to_string()),
+                    );
+                }
                 self.view(req, &shared.arc, &req.session)
                     .saved(self.clock.now_ms());
             }

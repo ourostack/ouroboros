@@ -25,7 +25,8 @@ use std::time::Duration;
 pub struct OutageReplayPolicy {
     /// How long a turn waits before each replay, counted from the attempt that failed: the
     /// first replay waits `backoff_ms[0]`, the second `backoff_ms[1]`, and the last wait
-    /// repeats. `HostConfig::max_turn_attempts` bounds the attempts. An empty list turns
+    /// repeats. `HostConfig::max_turn_attempts` bounds the attempts in a
+    /// row that finish no step. An empty list turns
     /// these replays off: such turns wait for their sense to reconnect.
     pub backoff_ms: Vec<u64>,
     /// How often the host's own thread looks for replays that are due, while any turn waits.
