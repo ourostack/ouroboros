@@ -28,13 +28,27 @@ function codedError(code: string, message: string): Error {
   return Object.assign(new Error(message), { code })
 }
 
-/** The ouro-v2 agent `name`, or null when it runs on v1; fails when there is no such agent here. */
+/** The ouro-v2 agent `name`. A Mac's disk finds `ada.ouro` for "Ada", so v1 would take that name for one of its own. */
+function findV2Agent(name: string, v2Agents: V2Agent[]): V2Agent | undefined {
+  return v2Agents.find((agent) => agent.name === name) ?? v2Agents.find((agent) => agent.name.toLowerCase() === name.toLowerCase())
+}
+
+function hasBundle(name: string, deps: OuroCliDeps): boolean {
+  return fs.existsSync(path.join(bundlesRootOf(deps), `${name}.ouro`))
+}
+
+function noAgent(name: string, v2Agents: V2Agent[], v1Agents: string[]): Error {
+  const names = [...v2Agents.map((agent) => agent.name), ...v1Agents].sort()
+  return codedError("no-agent", `There is no agent named ${name} to run here. ${names.length > 0 ? `Agents here: ${names.join(", ")}.` : "There are no agents here."}`)
+}
+
+/** The ouro-v2 agent `name`, or null when it runs on v1; fails when no agent of that name can run here. */
 function namedV2Agent(name: string, v2Agents: V2Agent[], deps: OuroCliDeps): V2Agent | null {
-  const found = v2Agents.find((agent) => agent.name === name)
+  const found = findV2Agent(name, v2Agents)
   if (found) return found
-  if (fs.existsSync(path.join(bundlesRootOf(deps), `${name}.ouro`))) return null
-  const names = [...v2Agents.map((agent) => agent.name), ...v1AgentsHere(deps, v2Agents)].sort()
-  throw codedError("no-agent", `There is no agent named ${name} here. ${names.length > 0 ? `Agents here: ${names.join(", ")}.` : "There are no agents here."}`)
+  const v1Agents = v1AgentsHere(deps, v2Agents)
+  if (v1Agents.includes(name) || (v2Agents.length === 0 && hasBundle(name, deps))) return null
+  throw noAgent(name, v2Agents, v1Agents)
 }
 
 /** Asks ouro-v2 about one agent, and fails when ouro-v2 isn't installed. */
@@ -162,7 +176,8 @@ async function statusOf(agent: V2Agent, deps: OuroCliDeps, json: boolean): Promi
     const answer = await askV2("status", agent, deps, json)
     if (answer.exitCode !== 0) return failed(failure("status", agent, answer), answer.exitCode !== null)
     if (json) {
-      const data = (JSON.parse(answer.stdout) as { data: Record<string, unknown> }).data
+      const data = jsonData(answer.stdout)
+      if (!data) return failed(`ouro-v2's answer made no sense. See it: ouro-v2 status --json --bundle ${shellArg(agent.bundleRoot)}`, true)
       return { text: "", json: { ...data, agent: agent.name, running, enabled: agent.enabled, here: agent.here }, expected: true }
     }
     // Its first line says "ready" for an agent whose daemon is stopped, because its settings are.
@@ -174,14 +189,28 @@ async function statusOf(agent: V2Agent, deps: OuroCliDeps, json: boolean): Promi
   }
 }
 
+/** The `data` of ouro-v2's JSON answer, or null when it isn't one. */
+function jsonData(stdout: string): Record<string, unknown> | null {
+  try {
+    const { data } = JSON.parse(stdout) as { data?: unknown }
+    return typeof data === "object" ? data as Record<string, unknown> | null : null
+  } catch {
+    return null
+  }
+}
+
 async function statusOfAll(agents: V2Agent[], deps: OuroCliDeps, json: boolean): Promise<AgentStatus[]> {
   return await Promise.all(agents.map((agent) => statusOf(agent, deps, json)))
 }
 
 /** `ouro status --agent <name>` for an ouro-v2 agent, printed; null for any other. */
 export async function v2AgentStatus(name: string, json: boolean, deps: OuroCliDeps): Promise<string | null> {
-  const agent = v2AgentsHere(deps).find((candidate) => candidate.name === name)
-  if (!agent) return null
+  const all = v2AgentsHere(deps)
+  const agent = findV2Agent(name, all)
+  if (!agent) {
+    if (all.length === 0 || hasBundle(name, deps)) return null
+    throw noAgent(name, all, v1AgentsHere(deps, all))
+  }
   const status = await statusOf(agent, deps, json)
   const text = json ? JSON.stringify(status.json, null, 2) : status.text
   deps.writeStdout(text)
@@ -241,21 +270,24 @@ async function doctorCategory(agent: V2Agent, deps: OuroCliDeps): Promise<Doctor
     // It exits 3 when something is wrong, and still answers in full.
     const answer = await askV2("doctor", agent, deps, true)
     const lines = doctorLines(answer.stdout)
-    if (lines) return { name: agent.name, checks: lines }
+    if (lines) {
+      // ouro-v2 checks a stopped agent's settings and says nothing of it being stopped.
+      const stopped: DoctorCheck[] = findLiveV2Daemon(agent.bundleRoot) ? [] : [{ label: "stopped", status: "warn", detail: `Start it: ${startIt(agent)}` }]
+      return { name: agent.name, checks: [...stopped, ...lines] }
+    }
     why = failure("doctor", agent, answer)
   } catch (error) {
     why = (error as Error).message
   }
+  deps.setExitCode?.(1)
   return { name: agent.name, checks: [{ label: "ouro-v2 doctor", status: "fail", detail: why }] }
 }
 
 function doctorLines(stdout: string): DoctorCheck[] | null {
-  try {
-    const { lines } = (JSON.parse(stdout) as { data: { lines: Array<{ area: string; ok: boolean; says: string; fix?: string | null }> } }).data
-    return lines.map(({ area, ok, says, fix }) => ({ label: area, status: ok ? "pass" : "fail", detail: fix && !ok ? `${says.replace(/\.?$/, ".")} Fix: ${fix}` : says }))
-  } catch {
-    return null
-  }
+  const lines = jsonData(stdout)?.lines
+  if (!Array.isArray(lines)) return null
+  return (lines as Array<{ area: string; ok: boolean; says: string; fix?: string | null }>)
+    .map(({ area, ok, says, fix }) => ({ label: area, status: ok ? "pass" : "fail", detail: fix && !ok ? `${says.replace(/\.?$/, ".")} Fix: ${fix}` : says }))
 }
 
 const V1_SHARED = "the v1 daemon"
@@ -273,7 +305,7 @@ export async function stopV2Agents(
   const v1Agents = v1AgentsHere(deps, all)
   if (command.agent !== undefined) {
     const agent = namedV2Agent(command.agent, all, deps)
-    if (agent) return { text: await stopOne(agent, deps), stopV1: false }
+    if (agent) return { text: await stopAll([agent], deps), stopV1: false }
     if (v1Agents.some((name) => name !== command.agent)) {
       throw codedError("which-agent", `${command.agent} shares the v1 daemon with ${v1Agents.filter((name) => name !== command.agent).join(", ")}, so it can't stop alone. Stop them all: ouro stop --v1`)
     }
@@ -293,9 +325,20 @@ export async function stopV2Agents(
   else if (live.length + Number(v1Alive) === 1) chosen = { agents: live, v1: v1Alive }
   else chosen = await askWhich(live, v1Alive, v1Agents, deps)
   if (chosen.agents.length === 0) return null
+  return { text: await stopAll(chosen.agents, deps), stopV1: chosen.v1 }
+}
+
+async function stopAll(agents: V2Agent[], deps: OuroCliDeps): Promise<string> {
   const lines: string[] = []
-  for (const agent of chosen.agents) lines.push(await stopOne(agent, deps))
-  return { text: lines.join("\n"), stopV1: chosen.v1 }
+  const stopped: V2Agent[] = []
+  for (const agent of agents) {
+    const { text, ok } = await stopOne(agent, deps)
+    lines.push(text)
+    if (ok) stopped.push(agent)
+  }
+  if (stopped.length === 1) lines.push(`Start ${stopped[0]!.name} again: ${startIt(stopped[0]!)}`)
+  if (stopped.length > 1) lines.push("Start them again: ouro up")
+  return lines.join("\n")
 }
 
 async function askWhich(live: V2Agent[], v1Alive: boolean, v1Agents: string[], deps: OuroCliDeps): Promise<{ agents: V2Agent[]; v1: boolean }> {
@@ -317,15 +360,15 @@ async function askWhich(live: V2Agent[], v1Alive: boolean, v1Agents: string[], d
   return chosen
 }
 
-async function stopOne(agent: V2Agent, deps: OuroCliDeps): Promise<string> {
+async function stopOne(agent: V2Agent, deps: OuroCliDeps): Promise<{ text: string; ok: boolean }> {
   let why: string
   try {
     const answer = await askV2("down", agent, deps)
-    if (answer.exitCode === 0) return `${printed(answer) || `${agent.name}: stopped`}\n  Start it again: ${startIt(agent)}`
+    if (answer.exitCode === 0) return { text: printed(answer) || `${agent.name}: stopped`, ok: true }
     why = failure("down", agent, answer)
   } catch (error) {
     why = (error as Error).message
   }
   deps.setExitCode?.(1)
-  return `${agent.name}: couldn't stop.\n${indent(why)}`
+  return { text: `${agent.name}: couldn't stop.\n${indent(why)}`, ok: false }
 }

@@ -153,10 +153,45 @@ describe("ouro up", () => {
   })
 
   it("refuses a name no agent here has", async () => {
-    await expect(runOuroCli(["up", "--agent", "zed"], cli().deps)).rejects.toMatchObject({ code: "no-agent", message: "There is no agent named zed here. There are no agents here." })
+    await expect(runOuroCli(["up", "--agent", "zed"], cli().deps)).rejects.toMatchObject({ code: "no-agent", message: "There is no agent named zed to run here. There are no agents here." })
     v2Agent("bea", "stopped")
     bundle("ada", V1)
-    await expect(runOuroCli(["up", "--agent", "zed"], cli().deps)).rejects.toMatchObject({ code: "no-agent", message: "There is no agent named zed here. Agents here: ada, bea." })
+    await expect(runOuroCli(["up", "--agent", "zed"], cli().deps)).rejects.toMatchObject({ code: "no-agent", message: "There is no agent named zed to run here. Agents here: ada, bea." })
+  })
+
+  it("never takes a name for one of v1's because the disk finds a folder for it", async () => {
+    v2Agent("ada", "stopped")
+    bundle("SerpentGuide", { ...V1, kind: "library" })
+    bundle("butler", { ...V1, enabled: false })
+    const { deps, asked } = cli({}, true)
+    await runOuroCli(["up", "--agent", "Ada"], deps)
+    await runOuroCli(["stop", "--agent", "ADA"], deps)
+    await runOuroCli(["status", "--agent", "Ada"], deps)
+    expect(asked).toEqual(["up ada", "down ada", "status ada"])
+    for (const name of ["SerpentGuide", "butler"]) {
+      await expect(runOuroCli(["up", "--agent", name], deps)).rejects.toMatchObject({ code: "no-agent" })
+      await expect(runOuroCli(["stop", "--agent", name], deps)).rejects.toMatchObject({ code: "no-agent" })
+    }
+    await expect(runOuroCli(["status", "--agent", "zed"], deps)).rejects.toMatchObject({ code: "no-agent" })
+    expect(deps.sendCommand).not.toHaveBeenCalled()
+  })
+
+  it("refuses a word it doesn't know instead of acting on every agent", async () => {
+    v2Agent("ada", "live")
+    const { deps, asked } = cli()
+    for (const args of [["up", "ada"], ["up", "--agent"], ["up", "--agent", ""], ["stop", "bea"], ["stop", "--agent"], ["down", "--agent", ""]]) {
+      await expect(runOuroCli(args, deps), args.join(" ")).rejects.toThrow("Usage: ouro")
+    }
+    expect(asked).toEqual([])
+  })
+
+  it("doesn't start a disabled agent whose bundle is a link", async () => {
+    const root = v2Agent("ada", "stopped", { enabled: false })
+    fs.renameSync(root, path.join(home, "kept"))
+    fs.symlinkSync(path.join(home, "kept"), root)
+    const { deps, asked } = cli()
+    expect(await runOuroCli(["up"], deps)).toContain("ada: disabled")
+    expect(asked).toEqual([])
   })
 })
 
@@ -202,6 +237,7 @@ describe("ouro status", () => {
     expect(answer.ok).toBe(false)
     expect(answer.v2Agents.map(({ running }) => running)).toEqual([null, true, true])
     expect(answer.v2Agents[0]!.error).toContain("whether ada runs is unknown")
+    expect(answer.v2Agents[1]!.error).toContain("See it: ouro-v2 status --json --bundle")
     expect(answer.v2Agents[2]!.error).toContain("exit code 2 and said nothing")
     expect(deps.setExitCode).toHaveBeenCalledWith(1)
   })
@@ -253,8 +289,12 @@ describe("ouro doctor", () => {
     v2Agent("ada", "live")
     v2Agent("bea", "live")
     v2Agent("cy", "cloned")
-    const result = await doctor([], cli({ "doctor ada": red, "doctor bea": TIMED_OUT }).deps)
-    expect(result.categories.map(({ name }) => name)).toEqual(["CLI", "ada", "bea", "cy"])
+    v2Agent("dee", "stopped")
+    const { deps } = cli({ "doctor ada": red, "doctor bea": TIMED_OUT, "doctor dee": red })
+    const result = await doctor([], deps)
+    expect(deps.setExitCode).toHaveBeenCalledWith(1)
+    expect(result.categories.map(({ name }) => name)).toEqual(["CLI", "ada", "bea", "cy", "dee"])
+    expect(result.categories[4]!.checks[0]).toEqual({ label: "stopped", status: "warn", detail: "Start it: ouro up --agent dee" })
     expect(result.categories[1]!.checks).toEqual([
       { label: "lanes", status: "pass", detail: "both answer" },
       { label: "vault", status: "fail", detail: "locked. Fix: ouro vault unlock" },
@@ -296,7 +336,7 @@ describe("ouro stop", () => {
     v2Agent("ada", "stopped")
     bundle("butler", V1)
     const { deps, asked } = cli()
-    expect(await runOuroCli(["stop"], deps)).toBe("down ada: done\n  Start it again: ouro up --agent ada")
+    expect(await runOuroCli(["stop"], deps)).toBe("down ada: done\nStart ada again: ouro up --agent ada")
     expect(asked).toEqual(["down ada"])
     expect(deps.sendCommand).not.toHaveBeenCalled()
   })
@@ -369,7 +409,7 @@ describe("ouro stop", () => {
     }
     expect(await run(["--all"])).toMatchObject({ asked: ["down ada", "down bea"], v1: 1 })
     expect(await run(["--v1"])).toMatchObject({ asked: [], v1: 1 })
-    expect(await run(["--agent", "ada"])).toEqual({ text: "ada: stopped\n  Start it again: ouro up --agent ada", asked: ["down ada"], v1: 0 })
+    expect(await run(["--agent", "ada"])).toEqual({ text: "ada: stopped\nStart ada again: ouro up --agent ada", asked: ["down ada"], v1: 0 })
     expect(await run(["--agent", "butler"])).toMatchObject({ asked: [], v1: 1 })
     await expect(run(["--v1", "--all"])).rejects.toThrow("Usage: ouro stop [--agent <name> | --v1 | --all]")
     bundle("aide", V1)
@@ -399,7 +439,7 @@ describe("ouro stop", () => {
     vi.stubEnv("PATH", home)
     Reflect.deleteProperty(globalThis, guard)
     try {
-      expect(await runOuroCli(["stop"], { ...deps, captureV2Command: undefined })).toBe("ada: stopped\n  Start it again: ouro up --agent ada")
+      expect(await runOuroCli(["stop"], { ...deps, captureV2Command: undefined })).toBe("ada: stopped\nStart ada again: ouro up --agent ada")
     } finally {
       Reflect.set(globalThis, guard, true)
     }

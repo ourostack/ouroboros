@@ -985,6 +985,33 @@ describe("ouro CLI execution", () => {
     expect(writeStdout).toHaveBeenCalledWith(expect.stringContaining("daemon status did not answer cleanly"))
   })
 
+  it("syncs v1's agents before boot and leaves ouro-v2's to ouro-v2", async () => {
+    const bundlesRoot = fs.mkdtempSync(path.join(os.tmpdir(), "boot-sync-"))
+    for (const [name, meta] of [["ada", { engine: "rust-v2" }], ["butler", {}]] as const) {
+      const root = path.join(bundlesRoot, `${name}.ouro`)
+      fs.mkdirSync(path.join(root, ".git"), { recursive: true })
+      fs.writeFileSync(path.join(root, "agent.json"), JSON.stringify({ version: 2, enabled: true, sync: { enabled: true, remote: "origin" } }))
+      fs.writeFileSync(path.join(root, "bundle-meta.json"), JSON.stringify(meta))
+    }
+    const probe = vi.fn(async (_rows: Array<{ agent: string }>) => ({ findings: [], durationMs: 0 }))
+    try {
+      await runOuroCli(["up"], {
+        socketPath: "/tmp/ouro-test.sock",
+        sendCommand: sendCommandWithRunningStatus(),
+        startDaemonProcess: vi.fn(async () => ({ pid: 12345 })),
+        writeStdout: vi.fn(),
+        checkSocketAlive: vi.fn().mockResolvedValueOnce(false).mockResolvedValueOnce(false).mockResolvedValue(true),
+        cleanupStaleSocket: vi.fn(),
+        fallbackPendingMessage: vi.fn(() => "/tmp/pending.jsonl"),
+        bundlesRoot,
+        runBootSyncProbeImpl: probe,
+      } as unknown as OuroCliDeps)
+      expect(probe.mock.calls.map(([rows]) => rows.map(({ agent }) => agent))).toEqual([["butler"]])
+    } finally {
+      fs.rmSync(bundlesRoot, { recursive: true, force: true })
+    }
+  })
+
   it("drives default startup and final handoff polling timers deterministically when no clock is injected", async () => {
     vi.useFakeTimers()
     try {

@@ -104,12 +104,16 @@ export interface V2Agent {
 export function listV2Agents(bundlesRoot: string, homeDir: string = os.homedir()): V2Agent[] {
   const rows = new Map(listAllBundleAgents({ bundlesRoot }).map((row) => [row.name, row]))
   return bundleNames(bundlesRoot)
-    .map((name) => ({ name, row: rows.get(name), bundleRoot: path.join(bundlesRoot, `${name}.ouro`) }))
-    .filter(({ row, bundleRoot }) => !(row && isLibraryKind(row.kind)) && runsOnOuroV2(bundleRoot))
+    .map((name) => {
+      const bundleRoot = path.join(bundlesRoot, `${name}.ouro`)
+      // listAllBundleAgents leaves out a bundle that is a link to one kept elsewhere.
+      return { name, bundleRoot, row: rows.get(name) ?? readJsonObject(path.join(bundleRoot, "agent.json")) }
+    })
+    .filter(({ row, bundleRoot }) => !isLibraryKind(row.kind) && runsOnOuroV2(bundleRoot))
     .map(({ name, row, bundleRoot }) => ({
       name,
       bundleRoot,
-      enabled: row?.enabled ?? true,
+      enabled: row.enabled !== false,
       here: [
         path.join(bundleRoot, "state", "ouro.db"),
         path.join(bundleRoot, "state", "daemon.json"),

@@ -2123,7 +2123,8 @@ export async function checkManualCloneBundles(deps: ManualCloneCheckDeps): Promi
     const bundlePath = path.join(deps.bundlesRoot, agentDir)
     const gitDir = path.join(bundlePath, ".git")
 
-    if (!fs.existsSync(gitDir)) continue
+    // ouro-v2 syncs its own agents.
+    if (!fs.existsSync(gitDir) || runsOnOuroV2(bundlePath)) continue
 
     // Check for remotes
     let remoteOutput: string
@@ -8547,7 +8548,7 @@ export async function runOuroCli(args: string[], deps: OuroCliDeps = createDefau
     progress.startPhase("sync probe")
     try {
       const syncProbeImpl = deps.runBootSyncProbeImpl ?? runBootSyncProbe
-      const syncRows = listBundleSyncRows({ bundlesRoot: deps.bundlesRoot ?? bundlesRoot })
+      const syncRows = listBundleSyncRows({ bundlesRoot: deps.bundlesRoot ?? bundlesRoot }).filter((row) => !runsOnV2(row.agent, deps))
       const syncProbeResult = await syncProbeImpl(syncRows, {
         bundlesRoot: deps.bundlesRoot ?? bundlesRoot,
       })

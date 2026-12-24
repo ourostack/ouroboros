@@ -3119,7 +3119,9 @@ export function parseOuroCommand(args: string[]): OuroCliCommand {
   if (head === "up") {
     const noRepair = args.includes("--no-repair")
     const latest = args.includes("--latest")
-    const { agent } = extractAgentFlag(args.slice(1))
+    const { agent, rest } = extractAgentFlag(args.slice(1))
+    // A dropped word would start more than was asked: `ouro up ada` would start every agent.
+    if (agent === "" || rest.some((token) => token !== "--no-repair" && token !== "--latest")) throw new Error("Usage: ouro up [--agent <name>] [--no-repair] [--latest]")
     return {
       kind: "daemon.up",
       ...(agent ? { agent } : {}),
@@ -3194,7 +3196,9 @@ export function parseOuroCommand(args: string[]): OuroCliCommand {
     const { agent, rest } = extractAgentFlag(args.slice(1))
     const all = rest.includes("--all")
     const v1 = rest.includes("--v1")
-    if (Number(agent !== undefined) + Number(all) + Number(v1) > 1) throw new Error("Usage: ouro stop [--agent <name> | --v1 | --all]")
+    // A dropped word would stop another agent: `ouro stop bea` would stop ada when only ada runs.
+    const unknown = rest.some((token) => token !== "--all" && token !== "--v1")
+    if (agent === "" || unknown || Number(agent !== undefined) + Number(all) + Number(v1) > 1) throw new Error("Usage: ouro stop [--agent <name> | --v1 | --all]")
     return { kind: "daemon.stop", ...(agent ? { agent } : {}), ...(all ? { all: true as const } : {}), ...(v1 ? { v1: true as const } : {}) }
   }
   if (head === "status") {

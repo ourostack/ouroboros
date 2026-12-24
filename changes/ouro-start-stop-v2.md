@@ -1,4 +1,6 @@
 - `ouro up` now starts the agents that run on ouro-v2 too, and says how each one went. `ouro up --agent <name>` starts one, even an agent that hasn't run on this machine yet.
-- `ouro status` and `ouro doctor` cover ouro-v2 agents as well as v1's: `--agent <name>` shows one, and `--json` lists them.
+- `ouro status` and `ouro doctor` cover ouro-v2 agents as well as v1's: `--agent <name>` shows one ouro-v2 agent, and `--json` lists them. `ouro doctor` exits 1 when ouro-v2 can't answer.
 - `ouro stop` stops an ouro-v2 agent and keeps it stopped until `ouro up`. When several run, it asks which, or takes `--agent <name>`, `--v1` or `--all`.
+- `ouro up` and `ouro stop` now refuse a word they don't know. Before, `ouro stop bea` ignored the name and stopped whatever was running.
+- On a machine with both kinds of agent, v1's start no longer syncs or edits an ouro-v2 agent's files.
 - The `ouro` menu's "Start or check Ouro" is now "Start Ouro".
