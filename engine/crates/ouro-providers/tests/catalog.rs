@@ -185,7 +185,8 @@ fn failed_fetch_backs_off_then_retries_and_keeps_last_good_listing() {
     t.push(listing(json!({"data":[{"id":"m","context_window":4242}]})));
     assert_eq!(c.info("m").context_window.value, 4242);
     clock.advance(1000);
-    t.push(FakeResponse::new(503, "down"));
+    // A metadata-only catalog keeps its ordinary backoff, independent of Copilot routing.
+    t.push(FakeResponse::new(503, "down").with_header("retry-after", "90"));
     let info = c.info("m");
     assert_eq!(info.context_window.source, FieldSource::Discovered);
     assert_eq!(t.request_count(), 2);

@@ -1,7 +1,7 @@
 //! Live `/models` discovery with a bounded TTL cache and per-field static fallback.
 
 use crate::transport::{HttpRequest, HttpTransport};
-use crate::wire::send_checked;
+use crate::wire::{retry_after_hint_ms, send_checked, with_remaining_wait};
 use ouro_core::exec::{Clock, Effort, ModelError};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -361,7 +361,7 @@ fn parse_listing(body: &Value, preference: &[EndpointFamily]) -> HashMap<String,
 struct State {
     models: HashMap<String, Discovered>,
     fetched_at: Option<u64>,
-    last_failure: Option<(u64, String)>,
+    last_failure: Option<(u64, ModelError)>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -382,6 +382,7 @@ pub struct ModelCatalog {
     transport: Arc<dyn HttpTransport>,
     clock: Arc<dyn Clock>,
     ttl_ms: u64,
+    routes_requests: bool,
     preference: Vec<EndpointFamily>,
     state: Mutex<State>,
 }
@@ -401,6 +402,7 @@ impl ModelCatalog {
             transport,
             clock,
             ttl_ms: DEFAULT_TTL_MS,
+            routes_requests: false,
             preference: vec![
                 EndpointFamily::Messages,
                 EndpointFamily::Responses,
@@ -417,6 +419,12 @@ impl ModelCatalog {
 
     pub fn with_ttl_ms(mut self, ttl_ms: u64) -> Self {
         self.ttl_ms = ttl_ms;
+        self
+    }
+
+    /// Metadata reads share the same discovery deadline as requests routed by this catalog.
+    pub(crate) fn for_routing(mut self) -> Self {
+        self.routes_requests = true;
         self
     }
 
@@ -443,7 +451,7 @@ impl ModelCatalog {
                 Ok(n)
             }
             Err(e) => {
-                state.last_failure = Some((now, e.to_string()));
+                state.last_failure = Some((self.clock.now_ms(), e.clone()));
                 Err(e)
             }
         }
@@ -491,23 +499,29 @@ impl ModelCatalog {
         Ok((url, ids))
     }
 
-    fn ensure_fresh(&self, state: &mut State) {
-        if self
-            .discovery
+    fn has_discovery(&self) -> bool {
+        self.discovery
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .is_none()
-        {
+            .is_some()
+    }
+
+    fn ensure_fresh(&self, state: &mut State) {
+        if !self.has_discovery() {
             return;
         }
         let now = self.clock.now_ms();
         let fresh = state
             .fetched_at
             .is_some_and(|t| now.saturating_sub(t) < self.ttl_ms);
-        let backing_off = state
-            .last_failure
-            .as_ref()
-            .is_some_and(|(t, _)| now.saturating_sub(*t) < FAILURE_BACKOFF_MS);
+        let backing_off = state.last_failure.as_ref().is_some_and(|(at, error)| {
+            let requested = if self.routes_requests {
+                retry_after_hint_ms(error).unwrap_or(0)
+            } else {
+                0
+            };
+            now.saturating_sub(*at) < FAILURE_BACKOFF_MS.max(requested)
+        });
         if !fresh && !backing_off {
             let _ = self.fetch(state);
         }
@@ -516,11 +530,43 @@ impl ModelCatalog {
     /// Metadata for `model`: every field the provider reported is `Discovered`; omitted fields,
     /// unlisted models and failed fetches fall back to the static table per field.
     pub fn info(&self, model: &str) -> ModelInfo {
-        let discovered = {
-            let mut state = self.state();
+        let mut state = self.state();
+        self.ensure_fresh(&mut state);
+        self.resolve(model, &state)
+    }
+
+    /// A failed listing must not turn the provider default into a guessed route.
+    pub(crate) fn routing_info(&self, model: &str) -> Result<ModelInfo, ModelError> {
+        let mut state = self.state();
+        let missing_route = state.models.get(model).is_none_or(|d| d.endpoint.is_none())
+            && static_lookup(model).endpoint.is_none();
+        if missing_route && let Some((at, error)) = &state.last_failure {
+            if !self.has_discovery() {
+                return Ok(self.resolve(model, &state));
+            }
+            let elapsed = self.clock.now_ms().saturating_sub(*at);
+            // The caller already backs off. A positive Retry-After sets one shared
+            // deadline, so a short wait can recover and a long wait isn't restarted.
+            if let Some(wait) = retry_after_hint_ms(error).filter(|ms| *ms > 0) {
+                if elapsed < wait {
+                    return Err(with_remaining_wait(error, wait - elapsed));
+                }
+            } else if elapsed < FAILURE_BACKOFF_MS {
+                return Err(error.clone());
+            }
+            // A forced refresh can fail while the old listing is fresh but lacks this route.
+            self.fetch(&mut state)?;
+        } else {
             self.ensure_fresh(&mut state);
-            state.models.get(model).cloned().unwrap_or_default()
-        };
+            if missing_route && let Some((_, error)) = &state.last_failure {
+                return Err(error.clone());
+            }
+        }
+        Ok(self.resolve(model, &state))
+    }
+
+    fn resolve(&self, model: &str, state: &State) -> ModelInfo {
+        let discovered = state.models.get(model).cloned().unwrap_or_default();
         let fallback = static_lookup(model);
         fn pick<T: Copy>(found: Option<T>, fallback: T) -> Field<T> {
             match found {
@@ -563,17 +609,12 @@ impl ModelCatalog {
     pub fn status(&self) -> CatalogStatus {
         let state = self.state();
         let now = self.clock.now_ms();
-        let has_discovery = self
-            .discovery
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .is_some();
         CatalogStatus {
             provider: self.provider.clone(),
-            has_discovery,
+            has_discovery: self.has_discovery(),
             discovered_models: state.models.len(),
             fetched_at_ms: state.fetched_at,
-            last_error: state.last_failure.as_ref().map(|(_, e)| e.clone()),
+            last_error: state.last_failure.as_ref().map(|(_, e)| e.to_string()),
             expired: state
                 .fetched_at
                 .is_none_or(|t| now.saturating_sub(t) >= self.ttl_ms),

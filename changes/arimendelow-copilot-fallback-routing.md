@@ -1,0 +1,1 @@
+When GitHub Copilot rate limits a model lookup and `ouro-v2` has no known endpoint for that model, the turn can now try the next configured model or wait and retry. If the limit persists, `doctor --probe` reports it instead of suggesting a credential change.

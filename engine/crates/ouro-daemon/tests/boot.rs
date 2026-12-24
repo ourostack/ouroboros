@@ -1601,7 +1601,13 @@ fn limited() -> FakeResponse {
 #[test]
 fn a_live_lane_probe_asks_each_model_and_names_the_one_that_does_not_answer() {
     let transport = Arc::new(FakeTransport::new());
-    transport.route("/models", FakeResponse::new(404, "no listing"));
+    transport.route(
+        "/models",
+        FakeResponse::json(
+            200,
+            &json!({"data":[{"id":"m1","supported_endpoints":["/chat/completions"]}]}),
+        ),
+    );
     // A one-second rate limit is waited out, as a turn would, and is no finding.
     transport.push(limited()).push(FakeResponse::sse(
         "data: {\"choices\":[{\"delta\":{\"content\":\"OK\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n",
@@ -1636,11 +1642,29 @@ fn a_live_lane_probe_asks_each_model_and_names_the_one_that_does_not_answer() {
 }
 
 #[test]
-fn a_model_limited_past_a_turns_own_wait_is_one_finding_that_blames_no_credential() {
+fn a_copilot_listing_limited_past_a_turns_wait_is_one_finding_that_blames_no_credential() {
     let transport = Arc::new(FakeTransport::new());
-    transport.route("copilot.example", limited());
+    transport
+        .route(
+            "/models",
+            FakeResponse::new(429, "busy").with_header("retry-after", "90"),
+        )
+        .route(
+            "/chat/completions",
+            FakeResponse::new(
+                400,
+                "model is not accessible via the /chat/completions endpoint",
+            ),
+        );
     let (_, found, waited) = lane_probe(&transport);
-    assert!((60_000..=120_000).contains(&waited), "{waited}");
+    assert_eq!(waited, 90_000);
+    assert_eq!(transport.request_count(), 2);
+    assert!(
+        transport
+            .requests()
+            .iter()
+            .all(|r| r.url.ends_with("/models"))
+    );
     let busy: Vec<_> = found
         .iter()
         .filter(|d| d.code == "lane_model_busy")
@@ -1651,12 +1675,39 @@ fn a_model_limited_past_a_turns_own_wait_is_one_finding_that_blames_no_credentia
     assert!(
         d.message.starts_with(
             "the `outward` lane's model and the `inner` lane's model `github-copilot/m1` turned"
-        ) && d.message.contains("rate limited"),
+        ) && d.message.contains("rate limited")
+            && d.message.contains("90 s wait"),
         "{}",
         d.message
     );
-    assert!(!d.repair.contains("refresh"), "{}", d.repair);
+    assert!(
+        d.repair.contains("next model")
+            && !d.repair.contains("credential")
+            && !d.repair.contains("auth"),
+        "{}",
+        d.repair
+    );
     assert!(!d.message.contains("gho_probe_bearer"), "{}", d.message);
+}
+
+#[test]
+fn a_copilot_listing_rejected_with_401_still_calls_for_a_credential_check() {
+    let transport = Arc::new(FakeTransport::new());
+    transport.route("/models", FakeResponse::new(401, "unauthorized"));
+    let (_, found, waited) = lane_probe(&transport);
+    assert_eq!(waited, 0);
+    assert_eq!(transport.request_count(), 1);
+    let d = found
+        .iter()
+        .find(|d| d.message.contains("github-copilot/m1"))
+        .unwrap();
+    assert_eq!(d.code, "lane_model_unanswered");
+    assert!(d.message.contains("HTTP 401"), "{}", d.message);
+    assert!(
+        d.repair.contains("auth --provider github-copilot --check"),
+        "{}",
+        d.repair
+    );
 }
 
 #[test]
