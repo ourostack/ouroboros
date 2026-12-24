@@ -105,7 +105,7 @@ Inbound attachment descriptions (including Teams screenshots) and `describe_imag
 
 When the selected provider is MiniMax and its chat model lacks native vision, its existing VLM endpoint uses that same agent's MiniMax credential. Other non-vision models return an explicit unsupported-model error with **human-choice** guidance to select a vision-capable outward model. Authentication, provider and incomplete-response failures remain visible; image understanding never silently switches providers.
 
-`ouro use` changes the provider/model choice in `agent.json`. It does not create or update credentials.
+`ouro use` changes the provider/model choice in `agent.json`. It does not create or update credentials. For an agent on ouro-v2 it runs `ouro-v2 models --use`, which always tests the model first, so `--force` works only for agents on v1. ouro-v2 syncs its own agents' bundles, so `ouro use` runs no bundle sync for them.
 
 ### Automatic provider fallback
 
