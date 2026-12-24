@@ -114,7 +114,7 @@ pub use mcp_bridge::{
 };
 #[cfg(windows)]
 pub use ouro_sandbox::observe_foreground_exit;
-pub use ouro_sandbox::{holds_lock, stop_foreground, stop_if_told, watch_for_stop};
+pub use ouro_sandbox::{booted_at, holds_lock, stop_foreground, stop_if_told, watch_for_stop};
 pub use providers::{
     DeferredLaneExecutor, LaneExecutorRegistry, build_lane_executor, lanes_share_executor,
     model_offer_diagnostics, parse_lane_fallbacks, provider_settings,

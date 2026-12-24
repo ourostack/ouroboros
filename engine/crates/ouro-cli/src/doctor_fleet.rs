@@ -470,7 +470,7 @@ pub(crate) fn outcome(
     };
     let told = tell.map(|t| {
         let home = home.unwrap_or(Path::new("~"));
-        let booted = ouro_sandbox::booted_at().map(crate::doctor_tell::ms);
+        let booted = ouro_daemon::booted_at().map(crate::doctor_tell::ms);
         let send = |text: &str| crate::doctor_tell::send(t, members, home, text);
         crate::doctor_tell::tell(t, members, &mut results, home, booted, &again, &send)
     });
