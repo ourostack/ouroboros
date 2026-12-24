@@ -1,0 +1,1 @@
+A promise to tell someone no longer closes as kept when the desk card doing the work is done. It goes back on the now board, with any steps left, saying to tell them and then close it. One kept by a scheduled task still closes by itself once that task has delivered its message.
