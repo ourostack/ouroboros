@@ -164,12 +164,15 @@ jobs:
       fail-fast: false
       matrix:
         # ouro-daemon's tests run git thousands of times. On macOS and Windows, where starting a
-        # process is slow, they take about 20 minutes, so they get a job of their own there.
+        # process is slow, they take 25 to 29 minutes, so they get two jobs of their own there. The
+        # tests named `copies::a_...` take half that time.
         include:
           - { os: ubuntu-latest, tests: --workspace }
-          - { os: macos-latest, part: daemon, tests: -p ouro-daemon }
+          - { os: macos-latest, part: daemon-copies, tests: '-p ouro-daemon', only: '-- copies::a_' }
+          - { os: macos-latest, part: daemon, tests: '-p ouro-daemon', only: '-- --skip copies::a_' }
           - { os: macos-latest, part: rest, tests: --workspace --exclude ouro-daemon }
-          - { os: windows-latest, part: daemon, tests: -p ouro-daemon }
+          - { os: windows-latest, part: daemon-copies, tests: '-p ouro-daemon', only: '-- copies::a_' }
+          - { os: windows-latest, part: daemon, tests: '-p ouro-daemon', only: '-- --skip copies::a_' }
           - { os: windows-latest, part: rest, tests: --workspace --exclude ouro-daemon }
     steps:
       - name: Checkout
@@ -191,15 +194,15 @@ jobs:
           restore-keys: rust-v2-${{ matrix.os }}-
 
       - name: Format
-        if: matrix.part != 'daemon'
+        if: ${{ !startsWith(matrix.part, 'daemon') }}
         run: cargo fmt --all --check
 
       - name: Clippy
-        if: matrix.part != 'daemon'
+        if: ${{ !startsWith(matrix.part, 'daemon') }}
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
 
       - name: Test
-        run: cargo test ${{ matrix.tests }} --locked
+        run: cargo test ${{ matrix.tests }} --locked ${{ matrix.only }}
 
       - name: Check a local install and a running daemon across builds
         if: matrix.os == 'ubuntu-latest'
