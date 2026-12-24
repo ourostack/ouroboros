@@ -9,7 +9,7 @@
 use crate::friend_context::{
     FriendIdentity, FriendRoster, cite, cite_tag, kind_from_label, kind_label,
 };
-use crate::heart::obligations::{ASKED, Keeper, OUTCOMES, close_obligation, keeper};
+use crate::heart::obligations::{ASKED, Keeper, OUTCOMES, close_obligation, keeper, unkept};
 use ouro_arc::{
     ArcError, ArcStore, DEFAULT_MEMORY_LIMIT, KIND_OBLIGATIONS, KIND_OBLIGATIONS_INNER,
     MAX_MEMORY_LIMIT, MEMORY_KINDS, MemoryHit, MemorySearchOptions, Record, day_from_ms,
@@ -424,7 +424,8 @@ impl MemoryTools {
         let status = words.map_or("pending", |_| ASKED);
         let kept_by = self.kept_by(input)?;
         if let Some(by) = &kept_by
-            && let Keeper::Done(evidence) = keeper(&self.store, &self.bundle_root, by)
+            && let Keeper::Done(evidence) | Keeper::Told(evidence) =
+                keeper(&self.store, &self.bundle_root, by)
         {
             return Err(format!(
                 "`kept_by`: {evidence}, before this promise was made; name the work still to do"
@@ -578,7 +579,7 @@ impl MemoryTools {
         }
     }
 
-    /// Names what keeps an open promise, and closes it at once when that is already done.
+    /// Names what keeps an open promise, and closes it at once when that has already told them.
     fn link_promise(&self, input: &Value) -> Result<String, String> {
         required_str(input, "kept_by", "the desk card or scheduled task doing it")?;
         let kept_by = self.kept_by(input)?.unwrap_or_default();
@@ -589,7 +590,7 @@ impl MemoryTools {
                 "promise `{id}` is closed, and `link` is for open ones; `close` corrects its outcome"
             ));
         }
-        if let Keeper::Done(evidence) = keeper(&self.store, &self.bundle_root, &kept_by) {
+        if let Keeper::Told(evidence) = keeper(&self.store, &self.bundle_root, &kept_by) {
             return self.close_promise(&json!({"id": id, "outcome": "kept", "note": evidence}));
         }
         let mut body = record.body;
@@ -599,7 +600,8 @@ impl MemoryTools {
             .cas_update(kind, &id, record.generation, &body)
             .map_err(|e| e.to_string())?;
         self.after_write();
-        Ok(self.redacted_json(&json!({"linked": id, "kept_by": kept_by})))
+        let next = unkept(&self.store, &self.bundle_root, &body);
+        Ok(self.redacted_json(&json!({"linked": id, "kept_by": kept_by, "next": next})))
     }
 
     /// The promise `id` names. Outward and inner promises close the same way; an id names one in
@@ -773,7 +775,7 @@ impl ToolExecutor for MemoryTools {
             .with_effect(Effect::Read, false),
             ToolDescriptor::new(
                 "track_promise",
-                "Track a promise I made to a friend: `open` it with `friend`, `promise` and `due`. For a person's ask that will outlast this turn, `open` it with their exact `words` and its `steps`; it closes once each `step` is done. `kept_by`, or `link` later, names the card or task that keeps it and closes it once that is done or delivered. A promise nothing keeps stays on every turn's now board until I link or close it. `close` needs the true `outcome` and, unless `kept`, a `note` on why; closing again corrects it. To move a date, close as `moot` and open again. Needs Friend or Family trust.",
+                "Track a promise I made to a friend: `open` it with `friend`, `promise` and `due`. For a person's ask that will outlast this turn, `open` it with their exact `words` and its `steps`; it closes once each `step` is done. `kept_by`, or `link` later, names the card or task that keeps it. A task closes it once delivered; when a card is done, tell them, then `close` it. Until then, one nothing keeps is on every turn's now board. `close` needs the true `outcome` and, unless `kept`, a `note` on why; closing again corrects it. To move a date, close as `moot` and open again. Needs Friend or Family trust.",
                 json!({
                     "type": "object",
                     "required": ["action"],
