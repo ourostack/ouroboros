@@ -12,5 +12,8 @@
     "esbuild": "0.25.12",
     "jsdom": "26.1.0",
     "typescript": "5.9.3"
+  },
+  "overrides": {
+    "parse5": "^8.1.1"
   }
 }
