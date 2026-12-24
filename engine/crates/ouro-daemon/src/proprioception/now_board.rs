@@ -740,8 +740,7 @@ impl<'a> Labels<'a> {
             self.friends
                 .lookup_in_tenant(transport, ext, tenant.as_deref())
         };
-        let id = sent.message_id.as_deref();
-        if let Some(a) = id.and_then(|id| self.arc.answer_to(transport, chat, id).ok()?) {
+        if let Some(a) = self.arc.answer_to(transport, chat, &sent.key).ok()? {
             return Some(Since::Answered {
                 who: friend(&a.sender).map_or_else(|| "someone".into(), |f| f.name),
                 reaction: a.reaction,

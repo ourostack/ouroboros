@@ -851,6 +851,7 @@ impl SenseHandler for VoiceHandler {
                 let receipt = DeliveryReceipt {
                     external_message_id: response_id,
                     delivered_at: now_ms(),
+                    other_message_ids: vec![],
                 };
                 receipts.push_front(receipt.clone());
                 receipts.truncate(512);

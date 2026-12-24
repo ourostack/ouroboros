@@ -1116,6 +1116,7 @@ impl State {
             return Ok(DeliveryReceipt {
                 external_message_id: id.clone(),
                 delivered_at: now_ms(),
+                other_message_ids: vec![],
             });
         }
         let approval = p.composed_ui.as_ref().filter(|ui| {
@@ -1148,6 +1149,7 @@ impl State {
             return Ok(DeliveryReceipt {
                 external_message_id: part_id,
                 delivered_at: now_ms(),
+                other_message_ids: vec![],
             });
         }
         let external = if let Some(ui) = approval {
@@ -1194,6 +1196,7 @@ impl State {
         Ok(DeliveryReceipt {
             external_message_id: external,
             delivered_at: now_ms(),
+            other_message_ids: vec![],
         })
     }
 

@@ -325,6 +325,7 @@ fn one_shot_reminder_fires_once_disables_and_delivers_proactively_via_send_messa
             Ok(DeliveryReceipt {
                 external_message_id: format!("teams-msg-{}", g.len()),
                 delivered_at: 1_000,
+                other_message_ids: vec![],
             })
         }
     }

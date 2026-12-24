@@ -152,6 +152,7 @@ impl SenseHandler for Outbox {
         Ok(DeliveryReceipt {
             external_message_id: format!("imsg-{}", sent.len()),
             delivered_at: 1_000,
+            other_message_ids: vec![],
         })
     }
 }
