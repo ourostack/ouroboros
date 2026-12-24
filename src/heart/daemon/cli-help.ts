@@ -192,8 +192,8 @@ export const COMMAND_REGISTRY: Record<string, CommandHelp & { category: CommandC
   },
   event: {
     category: "Tasks",
-    description: "Submit an external event or apply a reviewed receipt-repair manifest through the owning daemon",
-    usage: "ouro event submit --agent <agent> --source <source> --type <event-type> --id <provider-id> [--summary <text>] [--evidence <path>] [--payload <path>] [--priority high|normal|low] [--no-wake] | ouro event repair --manifest <path>",
+    description: "Tell an agent about something that happened elsewhere, or apply a reviewed receipt-repair manifest",
+    usage: "ouro event submit [--agent <agent>] --source <source> --type <event-type> --id <provider-id> [--summary <text>] [--evidence <path>] [--payload <path>] [--priority <high|normal|low>] [--no-wake] | ouro event repair --manifest <path>",
     example: "ouro event submit --agent my-agent --source app-store-connect --type feedback.created --id evt_123 --evidence /tmp/feedback",
     subcommands: ["submit", "repair"],
   },

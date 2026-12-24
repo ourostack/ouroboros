@@ -742,6 +742,7 @@ type MissingAgentResolvableKind =
   | "mcp.doctor"
   | "mcp-serve"
   | "acp-serve"
+  | "external.event.submit"
   | "sync"
 
 type ResolvedAgentCommand<T extends { agent?: string }> = Omit<T, "agent"> & { agent: string }
@@ -879,6 +880,7 @@ function agentResolutionFailureMode(command: OuroCliCommand): AgentResolutionFai
     case "mcp.doctor":
     case "mcp-serve":
     case "acp-serve":
+    case "external.event.submit":
     case "sync":
       return "throw"
     default:
@@ -1137,6 +1139,21 @@ const V1_ONLY: Partial<Record<OuroCliCommand["kind"], { why: string; run?: strin
   "shepherd.maintenance": NO_SHEPHERD,
 }
 
+/** Hands an event to an ouro-v2 agent. There an event wakes the agent only when a watch it set matches, so the answer says so. */
+async function submitEventOnV2(command: Extract<ResolvedOuroCliCommand, { kind: "external.event.submit" }>, deps: OuroCliDeps): Promise<string> {
+  const { agent } = command
+  if (command.wake === false) {
+    throw Object.assign(new Error(`${agent} runs on ouro-v2, where its own watches decide which events wake it, so --no-wake can't be promised. Nothing was submitted. Run this again without --no-wake.`), { code: "v1-only-flag" })
+  }
+  const { addV2Event } = await import("../external-events/v2-events-log")
+  const { line, added } = addV2Event(agentBundleRoot(agent, deps), command)
+  const text = added
+    ? `Added to ${agent}'s events: ${line}\nIt wakes ${agent} if a watch ${agent} set matches it. To be sure ${agent} hears of it, run: ouro ${askInstead(shellArg(agent))}`
+    : `${agent} already has this event, so nothing was added: ${line}`
+  deps.writeStdout(text)
+  return text
+}
+
 /** Sends an `ouro msg` to an ouro-v2 agent and prints its reply; null when the agent's messages go through the v1 daemon. */
 async function messageV2Agent(command: Extract<OuroCliCommand, { kind: "message.send" }>, deps: OuroCliDeps): Promise<string | null> {
   const { sendToV2Agent } = await import("./v2-message")
@@ -1209,6 +1226,9 @@ async function runOnV2(agent: string, name: string, args: string[], withoutIt: s
   return ""
 }
 
+const noSuchAgent = (named: string, here: string[]): Error =>
+  Object.assign(new Error(`There is no agent named ${named} here. Agents here: ${here.join(", ")}.`), { code: "no-agent" })
+
 type McpCommand = Extract<OuroCliCommand, { kind: "mcp.list" | "mcp.call" | "desk" }>
 
 /**
@@ -1222,7 +1242,7 @@ async function v2AgentForMcp(command: McpCommand, deps: OuroCliDeps): Promise<st
   if (onV2.length === 0) return null
   // v1's daemon answers for an agent on v1 that it doesn't count as its own yet, such as one with no vault.
   if (named && fs.existsSync(agentBundleRoot(named, deps))) return null
-  if (named) throw Object.assign(new Error(`There is no agent named ${named} here. Agents here: ${onV2.join(", ")}.`), { code: "no-agent" })
+  if (named) throw noSuchAgent(named, onV2)
   const picked = await resolveMissingAgentName(deps, "throw", onV2)
   if (!picked.ok) throw Object.assign(new Error(picked.message), { code: picked.code })
   return picked.agent
@@ -2444,7 +2464,7 @@ async function installPortableGitForCli(deps: OuroCliDeps, force: boolean): Prom
 
 // ── toDaemonCommand ──
 
-function toDaemonCommand(command: Exclude<OuroCliCommand, import("../shepherd/operations").ShepherdOperation | { kind: "shepherd.chat" }
+function toDaemonCommand(command: Exclude<ResolvedOuroCliCommand, import("../shepherd/operations").ShepherdOperation | { kind: "shepherd.chat" }
  | { kind: "daemon.up" } | { kind: "daemon.dev" } | { kind: "daemon.logs.prune" } | { kind: "hatch.start" } | AuthCliCommand | AuthVerifyCliCommand | ProviderCliCommand | RepairCliCommand | VaultCliCommand | DnsCliCommand | FriendCliCommand | A2ACliCommand | GatewayServeCliCommand | A2AClientCliCommand | WhoamiCliCommand | VoiceCliCommand | SessionCliCommand | ThoughtsCliCommand | ChangelogCliCommand | RollbackCliCommand | VersionCliCommand | SelfUpdateCliCommand | { kind: "update" } | AttentionCliCommand | PrivateDecisionsCliCommand | PrivateStatusCliCommand | WorkCardCliCommand | WorkSentinelCliCommand | NervesReviewCliCommand | McpServeCliCommand | AcpServeCliCommand | McpCanaryCliCommand | McpDoctorCliCommand | SetupCliCommand | HookCliCommand | HabitLocalCliCommand | DeskCliCommand | DeskAdminCliCommand | MigrateToDeskCliCommand | DoctorCliCommand | RsvpCliCommand | CloneCliCommand | SyncCliCommand | HelpCliCommand | { kind: "bluebubbles.replay" } | { kind: "bluebubbles.context-smoke" } | { kind: "bluebubbles.host" } | { kind: "bluebubbles.host.collect" } | { kind: "connect" } | { kind: "account.ensure" } | { kind: "mail.backfill-indexes" } | { kind: "mail.sync-cache" } | { kind: "mail.sweep-orphans" } | { kind: "plugin.install" } | { kind: "plugin.list" } | { kind: "plugin.remove" } | { kind: "agent.move" } | { kind: "presence.join" } | { kind: "presence.handoff" } | { kind: "presence.status" } | { kind: "presence.failover" } | { kind: "presence.location" } | { kind: "sanctuary.git-exclude" } | { kind: "service.install" } | { kind: "service.uninstall" } | { kind: "self-update.enable" } | { kind: "self-update.disable" } | { kind: "self-update.status" } | { kind: "git.install" } | { kind: "git.status" } | { kind: "v2.run" | "v2.read" } | { kind: "mailbox.action" } | { kind: "mailbox.handle.set" }>): DaemonCommand {
   if (command.kind === "habit.probe") {
     return {
@@ -9164,6 +9184,10 @@ export async function runOuroCli(args: string[], deps: OuroCliDeps = createDefau
     return executeHostSelfUpdate(command, deps)
   }
 
+  if (command.kind === "external.event.repair" && agentsOnV2OnlyMachine(deps.bundlesRoot ?? getAgentBundlesRoot()).length > 0) {
+    throw Object.assign(new Error("No agent on this machine is run by v1's daemon, whose event receipts this repairs. ouro-v2 keeps none, so there is nothing to repair. Doctor says what is wrong and how to fix it. Run: ouro doctor"), { code: "runs-on-v2" })
+  }
+
   if (command.kind === "daemon.logs" && agentsOnV2OnlyMachine(deps.bundlesRoot ?? getAgentBundlesRoot()).length > 0) {
     throw Object.assign(new Error("No agent on this machine is run by v1's daemon, and ouro-v2 writes no daemon log. Doctor says what is wrong and how to fix it. Run: ouro doctor"), { code: "runs-on-v2" })
   }
@@ -10848,6 +10872,11 @@ export async function runOuroCli(args: string[], deps: OuroCliDeps = createDefau
     return `clone complete: ${agentName}`
   }
 
+  if (command.kind === "external.event.submit") {
+    if (runsOnV2(command.agent, deps)) return submitEventOnV2(command, deps)
+    const onV2 = agentsOnV2OnlyMachine(deps.bundlesRoot ?? getAgentBundlesRoot())
+    if (onV2.length > 0 && !fs.existsSync(agentBundleRoot(command.agent, deps))) throw noSuchAgent(command.agent, onV2)
+  }
   if (command.kind === "message.send") {
     const reply = await messageV2Agent(command, deps)
     if (reply !== null) return reply
