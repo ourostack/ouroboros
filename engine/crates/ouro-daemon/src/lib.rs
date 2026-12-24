@@ -2659,7 +2659,7 @@ impl Daemon {
         let mut records = serde_json::Map::new();
         let mut pending_approvals = 0usize;
         let mut running_jobs = 0usize;
-        // When someone last messaged the agent (null: nobody has), left out when unreadable.
+        // When a person last messaged the agent (null: nobody has), left out when unreadable.
         let mut last_inbound = Some(Value::Null);
         if let Some(arc) = self.open_arc_readonly()? {
             for kind in TYPED_KINDS {
@@ -2667,7 +2667,7 @@ impl Daemon {
             }
             pending_approvals = arc.list_approvals(Some(self.clock.now_ms()))?.len();
             running_jobs = arc.list_jobs(Some(ouro_arc::JobStatus::Running))?.len();
-            last_inbound = arc.last_external_inbound_ms().ok().map(|at| json!(at));
+            last_inbound = arc.last_person_inbound_ms().ok().map(|at| json!(at));
         }
         let snapshot_dirty = self.state.get().is_some_and(|s| s.exporter.is_dirty());
         let ready = !self.bundle().has_errors();

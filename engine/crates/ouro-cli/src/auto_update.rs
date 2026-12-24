@@ -1,7 +1,7 @@
 //! `ouro-v2 update --at-lull`: the launchd job a daemon starts once an hour while its agent's
 //! `autoUpdate` is on ([`ouro_daemon::heart::launchd::submit_update`]). It installs a newer
 //! `v2-*` release through the same [`updater::run_update`] as `ouro-v2 update`, and only at a
-//! lull: no turn running in any agent this install starts and nobody messaging them for
+//! lull: no turn running in any agent this install starts and no person messaging them for
 //! [`QUIET_MS`], or, after waiting [`FALLBACK_MS`] for a lull, the next moment with no turn
 //! running. Then it restarts each agent the old build ran, checks the new build answers and that
 //! every doctor line that was green still is, and puts the old binaries back when not.
@@ -144,20 +144,26 @@ fn turns(status: &Value) -> Option<usize> {
     status["active_turns"].as_array().map(Vec::len)
 }
 
-/// Whether all agents can update now, given how long we've waited since `seen_ms`.
+/// Whether all agents can update now, given how long we've waited since `seen_ms`, or everything
+/// that holds them.
 fn at_lull(host: &dyn Host, agents: &[Agent], seen_ms: u64) -> Result<(), String> {
     let now = host.now_ms();
     let waited = now.saturating_sub(seen_ms) >= FALLBACK_MS;
+    let mut holds = Vec::new();
     for agent in agents {
+        let name = &agent.name;
         let status = match host.live(agent) {
             Live::Down => continue,
             Live::Up(status) => status,
-            Live::Unsure(why) => return Err(format!("{} did not answer: {why}", agent.name)),
+            Live::Unsure(why) => {
+                holds.push(format!("{name} did not answer: {why}"));
+                continue;
+            }
         };
         match turns(&status) {
             Some(0) => {}
-            Some(n) => return Err(format!("{} is running {n} turn(s)", agent.name)),
-            None => return Err(format!("{} does not say what it runs", agent.name)),
+            Some(n) => holds.push(format!("{name} is running {n} turn(s)")),
+            None => holds.push(format!("{name} does not say what it runs")),
         }
         if waited {
             continue;
@@ -167,17 +173,18 @@ fn at_lull(host: &dyn Host, agents: &[Agent], seen_ms: u64) -> Result<(), String
             Some(Some(at)) if now.saturating_sub(at) >= QUIET_MS => {}
             Some(Some(at)) => {
                 let ago = now.saturating_sub(at) / 60_000;
-                return Err(format!("{} was messaged {ago} min ago", agent.name));
+                holds.push(format!("a person messaged {name} {ago} min ago"));
             }
-            None => {
-                return Err(format!(
-                    "{} does not say when it was last messaged",
-                    agent.name
-                ));
-            }
+            None => holds.push(format!(
+                "{name} does not say when a person last messaged it"
+            )),
         }
     }
-    Ok(())
+    if holds.is_empty() {
+        Ok(())
+    } else {
+        Err(holds.join("; "))
+    }
 }
 
 /// The areas of `lines` that are green, each with no red line.
@@ -997,6 +1004,40 @@ mod tests {
         assert_eq!(world.state(), State::default());
     }
 
+    /// What a daemon says of the traffic in its own journal, with a message every two minutes.
+    #[test]
+    fn agents_and_coding_sessions_never_hold_a_release_and_a_person_does() {
+        for (person_ago, waits) in [(None, 0), (Some(20), 0), (Some(5), 10)] {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path().join("slugger.ouro");
+            std::fs::create_dir_all(&root).unwrap();
+            let lane = json!({"provider": "synthetic", "model": "synthetic-1"});
+            let agent = json!({"name": "slugger", "outward": lane, "inner": lane});
+            std::fs::write(root.join("agent.json"), agent.to_string()).unwrap();
+            let world = World::new(true);
+            let now = world.now.get();
+            let store = ouro_arc::ArcStore::open_bundle(&root).unwrap();
+            let said = |transport, ago: u64| {
+                let event = ouro_arc::InboundEvent {
+                    transport,
+                    idempotency_key: &format!("{transport}:{ago}"),
+                    payload: &json!({}),
+                };
+                store.record_inbound(&event, now - ago * MIN).unwrap();
+            };
+            for ago in (0..15).rev() {
+                if let Some(at) = person_ago.filter(|at| at / 2 == ago) {
+                    said("imessage", at);
+                }
+                said(["a2a", "mcp", "cli"][ago as usize % 3], 2 * ago);
+            }
+            let status = ouro_daemon::Daemon::open(&root).unwrap().status().unwrap();
+            world.last_inbound.set(status["last_inbound_ms"].as_u64());
+            assert_eq!(run(&world), Done::Installed(NEW.into()));
+            assert_eq!(world.now.get(), now + waits * MIN, "{person_ago:?}");
+        }
+    }
+
     #[test]
     fn an_agent_stopped_during_the_update_stays_stopped_and_the_release_stays() {
         for (down, steps) in [("before", 2), ("during", 3)] {
@@ -1016,16 +1057,18 @@ mod tests {
         let Done::Waiting(why) = run(&world) else {
             panic!("a busy agent holds the update")
         };
-        assert!(why.contains("was messaged"), "{why}");
+        assert!(why.contains("a person messaged slugger"), "{why}");
         assert!(world.steps.borrow().is_empty());
         assert_eq!(world.state().candidate.as_deref(), Some(NEW));
 
         let world = World::new(true);
         *world.turns.borrow_mut() = vec![1];
+        world.last_inbound.set(Some(world.now.get() + 57 * MIN));
         let Done::Waiting(why) = run(&world) else {
             panic!("a running turn holds the update")
         };
-        assert!(why.contains("running 1 turn"), "{why}");
+        let both = "slugger is running 1 turn(s); a person messaged slugger 2 min ago";
+        assert!(why.ends_with(both), "{why}");
         assert!(world.steps.borrow().is_empty());
     }
 
