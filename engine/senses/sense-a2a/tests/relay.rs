@@ -1,0 +1,377 @@
+//! Agents with no direct route talk through a relay: each needs only the other's DID and the
+//! same relay, and what they send passes the same checks as a direct message.
+
+use crate::delivery::{endpoint, message};
+use ouro_sense_sdk::testing::MockHost;
+use ouro_sense_sdk::{Frame, HealthStatus, Limits, NullSink, SenseHandler, code, method};
+use sense_a2a::seen::MemorySeenLedger;
+use sense_a2a::{A2AConfig, A2AIdentity, A2ASense, PeerEndpoint, RelayClient};
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+#[derive(Default)]
+struct Mailbox {
+    auth: String,
+    senders: HashSet<String>,
+    queue: Vec<Value>,
+}
+
+#[derive(Default)]
+struct Relayed {
+    boxes: HashMap<String, Mailbox>,
+    /// Every body a sender left, as the relay saw it.
+    seen: String,
+    next: u64,
+}
+
+/// `friends-relay`, as far as these tests go: it checks each credential the way that one does.
+pub(crate) struct FakeRelay {
+    url: String,
+    state: Arc<Mutex<Relayed>>,
+}
+
+pub(crate) const INVITE: &str = "an-invite";
+
+fn serve(
+    state: &mut Relayed,
+    method: &str,
+    path: &[&str],
+    bearer: &str,
+    body: &Value,
+) -> (u16, Value) {
+    let owner = |state: &Relayed, did: &str| {
+        !bearer.is_empty() && state.boxes.get(did).is_some_and(|b| b.auth == bearer)
+    };
+    let no = |status, error: &str| (status, json!({"error": error}));
+    match (method, path) {
+        ("POST", ["register"]) => {
+            let did = body["handle"].as_str().unwrap().to_owned();
+            let auth = body["inboxAuth"].as_str().unwrap().to_owned();
+            assert_eq!(body["did"], did.as_str());
+            assert!(auth.len() >= 32);
+            match state.boxes.get(&did) {
+                Some(b) if b.auth == auth => {}
+                Some(_) => return no(409, "handle_taken"),
+                None if body["inviteToken"] != INVITE => return no(403, "invite_required"),
+                None => {
+                    let made = Mailbox {
+                        auth,
+                        ..Default::default()
+                    };
+                    state.boxes.insert(did, made);
+                }
+            }
+            (200, json!({"inboxAuth": "x"}))
+        }
+        ("PUT", ["inbox", did, "senders"]) if owner(state, did) => {
+            let list = body["senders"].as_array().unwrap();
+            state.boxes.get_mut(*did).unwrap().senders = list
+                .iter()
+                .map(|d| d.as_str().unwrap().to_owned())
+                .collect();
+            (200, json!({"ok": true}))
+        }
+        ("POST", ["a2a", did]) => {
+            let Some(mailbox) = state.boxes.get_mut(*did) else {
+                return no(404, "unknown_handle");
+            };
+            if !mailbox
+                .senders
+                .contains(&format!("{:x}", Sha256::digest(bearer)))
+            {
+                return no(403, "bad_send_credential");
+            }
+            assert_eq!(body["parts"][0]["data"]["recipientDid"], *did);
+            assert!(body["messageId"].is_string());
+            state.next += 1;
+            let id = format!("q{}", state.next);
+            mailbox.queue.push(json!({"queueId": id, "message": body}));
+            state.seen += &body.to_string();
+            (202, json!({"kind": "task"}))
+        }
+        ("GET", ["inbox", did]) if owner(state, did) => {
+            (200, json!({"messages": state.boxes[*did].queue}))
+        }
+        ("POST", ["inbox", did, "ack", id]) if owner(state, did) => {
+            let queue = &mut state.boxes.get_mut(*did).unwrap().queue;
+            queue.retain(|m| m["queueId"] != *id);
+            (200, json!({"acked": true}))
+        }
+        _ => no(401, "unauthorized"),
+    }
+}
+
+impl FakeRelay {
+    pub(crate) fn start() -> Self {
+        let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", server.server_addr().to_ip().unwrap());
+        let state: Arc<Mutex<Relayed>> = Arc::default();
+        let theirs = Arc::clone(&state);
+        std::thread::spawn(move || {
+            for mut req in server.incoming_requests() {
+                let mut body = String::new();
+                let _ = req.as_reader().read_to_string(&mut body);
+                let body = serde_json::from_str(&body).unwrap_or(Value::Null);
+                let auth = req
+                    .headers()
+                    .iter()
+                    .find(|h| h.field.equiv("Authorization"));
+                let auth = auth.map_or("", |h| h.value.as_str());
+                let bearer = auth.strip_prefix("Bearer ").unwrap_or("").to_owned();
+                let path = req.url().to_owned();
+                let path: Vec<&str> = path.trim_start_matches('/').split('/').collect();
+                let method = req.method().to_string();
+                let (status, answer) =
+                    serve(&mut theirs.lock().unwrap(), &method, &path, &bearer, &body);
+                let _ = req.respond(
+                    tiny_http::Response::from_string(answer.to_string())
+                        .with_status_code(tiny_http::StatusCode(status)),
+                );
+            }
+        });
+        Self { url, state }
+    }
+
+    /// `me` registered here.
+    pub(crate) fn join(&self, me: &A2AIdentity) -> Arc<RelayClient> {
+        let client = RelayClient::new(&self.url, me).unwrap();
+        client.register("agent", Some(INVITE)).unwrap();
+        Arc::new(client)
+    }
+
+    fn waiting_for(&self, did: &str) -> usize {
+        self.state.lock().unwrap().boxes[did].queue.len()
+    }
+}
+
+fn until(what: &str, done: impl Fn() -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !done() {
+        assert!(Instant::now() < deadline, "never happened: {what}");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+struct Agent {
+    host: MockHost,
+    sense: A2ASense,
+}
+
+/// A sense that listens but tells nobody where, with `peers` and maybe a relay.
+fn agent(me: &A2AIdentity, peers: Vec<PeerEndpoint>, relay: Option<Arc<RelayClient>>) -> Agent {
+    let (host, connector) = MockHost::new("tok", Limits::default(), true);
+    let mut cfg = A2AConfig::new("agent", "127.0.0.1:0", "");
+    cfg.public_url = None;
+    cfg.collect_every = Duration::from_millis(20);
+    cfg.peers = peers.into_iter().map(|p| (p.peer_did.clone(), p)).collect();
+    let sense = A2ASense::start(
+        cfg,
+        "tok",
+        me.clone(),
+        Arc::new(MemorySeenLedger::default()),
+        relay,
+        Arc::new(connector),
+        Arc::new(NullSink),
+    )
+    .unwrap();
+    assert!(sense.client().wait_connected(Duration::from_secs(3)));
+    Agent { host, sense }
+}
+
+impl Agent {
+    fn say(&self, to: &A2AIdentity, key: &str, text: &str) -> Result<String, String> {
+        let mut out = message(&to.did, key);
+        out.text = text.into();
+        let sent = self.sense.handler().outbound(out);
+        sent.map(|r| r.external_message_id).map_err(|e| e.message)
+    }
+
+    fn heard(&self) -> Value {
+        match self
+            .host
+            .recv_method(method::INBOUND, Duration::from_secs(5))
+        {
+            Some(Frame::Request { params, .. }) => params,
+            other => panic!("expected an inbound message, got {other:?}"),
+        }
+    }
+
+    fn hears_nothing(&self) {
+        let more = self
+            .host
+            .recv_method(method::INBOUND, Duration::from_millis(200));
+        assert!(more.is_none(), "{more:?}");
+    }
+}
+
+fn named(who: &A2AIdentity, name: &str) -> PeerEndpoint {
+    let mut peer = endpoint(&who.did, None);
+    peer.name = Some(name.into());
+    peer
+}
+
+#[test]
+fn two_agents_that_never_had_a_direct_route_talk_even_while_one_is_off() {
+    let relay = FakeRelay::start();
+    let (a, b) = (
+        A2AIdentity::generate().unwrap(),
+        A2AIdentity::generate().unwrap(),
+    );
+    let alice = agent(&a, vec![named(&b, "bob")], Some(relay.join(&a)));
+    let bob = agent(&b, vec![named(&a, "alice")], Some(relay.join(&b)));
+    let listed = |did: &str| relay.state.lock().unwrap().boxes[did].senders.len() == 1;
+    until("both say who may send", || listed(&a.did) && listed(&b.did));
+
+    assert_eq!(
+        alice.say(&b, "a-1", "the plan is ready").unwrap(),
+        "relay:a-1"
+    );
+    // The relay learns who a message is for, never who wrote it or what it says.
+    let seen = relay.state.lock().unwrap().seen.clone();
+    assert!(seen.contains(&b.did));
+    assert!(!seen.contains("the plan is ready") && !seen.contains(&a.did));
+    let heard = bob.heard();
+    assert_eq!(heard["conversation_id"], a.did.as_str());
+    assert_eq!(heard["content_blocks"][0]["text"], "the plan is ready");
+    assert_eq!(heard["transport_meta"]["origin"], "relay");
+    assert_eq!(heard["transport_meta"]["peer"], true);
+    assert_eq!(bob.say(&a, "b-1", "send it over").unwrap(), "relay:b-1");
+    assert_eq!(alice.heard()["content_blocks"][0]["text"], "send it over");
+
+    until("health names the route", || {
+        alice.sense.health().protocol_health()
+            == (
+                HealthStatus::Running,
+                Some(format!(
+                    "collecting from the relay at {}; bob last talked through it",
+                    relay.url
+                )),
+            )
+    });
+    until("it is gone from the relay once handled", || {
+        relay.waiting_for(&b.did) == 0
+    });
+
+    // Sent while Bob is off, it waits for him.
+    bob.sense.stop();
+    alice.say(&b, "a-2", "one more thing").unwrap();
+    assert_eq!(relay.waiting_for(&b.did), 1);
+    let bob = agent(&b, vec![named(&a, "alice")], Some(relay.join(&b)));
+    assert_eq!(bob.heard()["content_blocks"][0]["text"], "one more thing");
+    bob.hears_nothing();
+
+    alice.sense.stop();
+    bob.sense.stop();
+}
+
+#[test]
+fn a_message_that_comes_both_ways_is_handled_once_and_a_direct_route_is_used_when_there_is_one() {
+    let relay = FakeRelay::start();
+    let (a, b) = (
+        A2AIdentity::generate().unwrap(),
+        A2AIdentity::generate().unwrap(),
+    );
+    let bob = agent(&b, vec![named(&a, "alice")], Some(relay.join(&b)));
+    let bobs = format!("http://{}/", bob.sense.local_addr().unwrap());
+    let alice = |url: &str| {
+        let mut peer = named(&b, "bob");
+        peer.direct_url = Some(url.into());
+        agent(&a, vec![peer], Some(relay.join(&a)))
+    };
+    let direct = alice(&bobs);
+    assert_eq!(direct.say(&b, "k", "hello").unwrap(), "direct:k");
+    assert_eq!(bob.heard()["transport_meta"]["origin"], "direct");
+    assert_eq!(direct.sense.health().routes["bob"], "direct");
+
+    // The same message again, as a retry that no longer gets through directly.
+    until("bob takes alice's messages", || {
+        relay.state.lock().unwrap().boxes[&b.did].senders.len() == 1
+    });
+    let cut_off = alice("http://127.0.0.1:9/");
+    assert_eq!(cut_off.say(&b, "k", "hello").unwrap(), "relay:k");
+    until("the repeat is taken off the relay", || {
+        relay.waiting_for(&b.did) == 0
+    });
+    bob.hears_nothing();
+    for agent in [bob, direct, cut_off] {
+        agent.sense.stop();
+    }
+}
+
+#[test]
+fn the_relay_turns_away_a_stranger_and_the_sender_is_told_what_to_fix() {
+    let relay = FakeRelay::start();
+    let [a, b, off] = [(); 3].map(|()| A2AIdentity::generate().unwrap());
+    let bob = agent(&b, vec![], Some(relay.join(&b)));
+    let peers = vec![named(&b, "bob"), named(&off, "nobody")];
+    let alice = agent(&a, peers, Some(relay.join(&a)));
+    let why = alice.say(&b, "k-1", "hello").unwrap_err();
+    assert!(
+        why.contains("it needs that DID in its own peers file"),
+        "{why}"
+    );
+    let why = alice.say(&off, "k-2", "hello").unwrap_err();
+    assert!(why.contains("the peer isn't registered there"), "{why}");
+    let refused = alice.sense.handler().outbound(message(&b.did, "k-3"));
+    assert_eq!(refused.unwrap_err().code, code::TERMINAL);
+
+    // Once Bob adds her, she gets through without either of them restarting.
+    bob.sense.handler().register_peer(named(&a, "alice"));
+    until("bob takes alice's messages", || {
+        relay.state.lock().unwrap().boxes[&b.did].senders.len() == 1
+    });
+    alice.say(&b, "k-4", "hello").unwrap();
+    assert_eq!(bob.heard()["content_blocks"][0]["text"], "hello");
+    alice.sense.stop();
+    bob.sense.stop();
+}
+
+#[test]
+fn health_and_the_probe_say_when_the_relay_does_not_know_the_agent() {
+    let relay = FakeRelay::start();
+    let me = A2AIdentity::generate().unwrap();
+    let stranger = Arc::new(RelayClient::new(&relay.url, &me).unwrap());
+    let lost = agent(&me, vec![], Some(stranger));
+    until("health says so", || {
+        let (status, detail) = lost.sense.health().protocol_health();
+        status == HealthStatus::Error
+            && detail
+                .is_some_and(|d| d.contains("doesn't know this agent") && d.contains("join-relay"))
+    });
+    let said = lost.sense.handler().probe().unwrap_err().message;
+    assert!(said.contains("doesn't work: it answered 401"), "{said}");
+
+    relay.join(&me);
+    until("it recovers once registered", || {
+        lost.sense.health().protocol_health().0 == HealthStatus::Running
+    });
+    let said = lost.sense.handler().probe().unwrap();
+    assert!(
+        said.starts_with("this sense has no address of its own"),
+        "{said}"
+    );
+    // An address that doesn't work is no failure while the relay does.
+    lost.sense.handler().set_public_url("http://127.0.0.1:9");
+    let said = lost.sense.handler().probe().unwrap();
+    assert!(said.contains("come through the relay"), "{said}");
+    lost.sense.stop();
+}
+
+#[test]
+fn only_the_agent_that_holds_a_did_can_register_it() {
+    let relay = FakeRelay::start();
+    let me = A2AIdentity::generate().unwrap();
+    let client = RelayClient::new(&relay.url, &me).unwrap();
+    assert_eq!(client.register("me", None).unwrap_err().status, Some(403));
+    client.register("me", Some(INVITE)).unwrap();
+    client.register("me", None).unwrap();
+    // One relay can't read the agent's mail on another: what it is shown differs.
+    let elsewhere = FakeRelay::start();
+    elsewhere.join(&me);
+    let auth = |r: &FakeRelay| r.state.lock().unwrap().boxes[&me.did].auth.clone();
+    assert_ne!(auth(&relay), auth(&elsewhere));
+    assert!(RelayClient::new("http://relay.example", &me).is_err());
+}

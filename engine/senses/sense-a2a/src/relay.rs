@@ -1,169 +1,274 @@
-//! Offline `friends-relay` inbox poller & outbox enqueue client.
+//! Messages between agents with no direct route, through a `friends-relay`.
 //!
-//! The relay sees only ciphertext (`SealedEnvelope`). Every message pulled from the relay
-//! passes the exact same unseal, Ed25519 signature, binding, freshness, and replay checks as a
-//! direct HTTP `message/send`.
+//! An agent's address on the relay is its own DID, so its peers know it already. Each credential
+//! is worked out from the agents' keys, so none is stored or handed over: to send, an agent
+//! shows a hash of the X25519 secret only it and the recipient can compute, and the recipient
+//! tells the relay which ones to take (as digests, one for each peer in its peers file). Two
+//! agents that have never reached each other can therefore start here, given each other's DID
+//! and the same relay.
+//!
+//! The relay holds sealed envelopes only. One collected from it goes through the same intake as
+//! one posted here ([`Intake::take`]), and is removed from the relay once the daemon has it.
 
-use crate::crypto::SealedEnvelope;
-use ouro_sense_sdk::{RpcError, code};
-use serde::{Deserialize, Serialize};
+use crate::crypto::{
+    A2AIdentity, SealedEnvelope, decode_did_key, message_send_request, scalarmult,
+    x25519_public_from_ed25519,
+};
+use crate::peers::check_url;
+use crate::sense::ShutdownSignal;
+use crate::server::{Intake, REPLAYED, extract_sealed_envelope};
+use base64::Engine;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use blake2::digest::consts::U32;
+use blake2::{Blake2b, Digest};
+use ouro_sense_sdk::now_ms;
 use serde_json::{Value, json};
+use sha2::Sha256;
+use std::collections::BTreeSet;
+use std::io::Read;
 use std::time::Duration;
 use url::Url;
+use zeroize::Zeroizing;
 
-#[derive(Debug, Clone)]
-pub struct RelayConfig {
-    pub base_url: String,
-    pub handle: String,
-    pub inbox_token: String,
-    pub allow_loopback_http: bool,
-    pub timeout: Duration,
-}
+/// How often the inbox is read. Lane messages-without-a-direct-route chose 10 s on 2026-12-24:
+/// quick enough for a conversation between agents, and 8,640 requests a day for each agent, well
+/// inside the 100,000 a day a relay gets on Cloudflare's free plan. The wait is not measured.
+pub const COLLECT_EVERY: Duration = Duration::from_secs(10);
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct RelayMessage {
-    pub id: String,
-    pub recipient_did: String,
-    pub sealed: SealedEnvelope,
-}
-
+/// Why the relay didn't do what it was asked: its HTTP status, or none when it wasn't reached or
+/// something else answered.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum RelayPullOutcome {
-    Messages(Vec<RelayMessage>),
-    /// Relay returned 401 or 404 — registration is gone and should be retired cleanly.
-    RegistrationForgotten,
+pub struct RelayError {
+    pub status: Option<u16>,
+    pub why: String,
+}
+
+/// A sealed envelope waiting at the relay (`None` when what waits isn't one).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Waiting {
+    pub queue_id: String,
+    pub sealed: Option<SealedEnvelope>,
 }
 
 pub struct RelayClient {
     base: Url,
-    handle: String,
-    inbox_token: String,
+    me: A2AIdentity,
+    inbox_auth: Zeroizing<String>,
     agent: ureq::Agent,
 }
 
+fn secret(label: &str, parts: [&[u8]; 2]) -> Zeroizing<String> {
+    let mut hasher = Blake2b::<U32>::new();
+    hasher.update(label.as_bytes());
+    parts.iter().for_each(|part| hasher.update(part));
+    let hash: Zeroizing<[u8; 32]> = Zeroizing::new(hasher.finalize().into());
+    Zeroizing::new(URL_SAFE_NO_PAD.encode(*hash))
+}
+
 impl RelayClient {
-    pub fn new(cfg: RelayConfig) -> Result<Self, String> {
-        let mut base =
-            Url::parse(cfg.base_url.trim()).map_err(|e| format!("bad relay url: {e}"))?;
-        if cfg.handle.trim().is_empty() || cfg.inbox_token.trim().is_empty() {
-            return Err("relay handle and inbox_token are required".into());
-        }
-        match base.scheme() {
-            "https" => {}
-            "http" if cfg.allow_loopback_http => {
-                let host = base.host_str().unwrap_or("");
-                if host != "127.0.0.1" && host != "localhost" && host != "[::1]" {
-                    return Err("plain http is allowed only on loopback".into());
-                }
-            }
-            other => return Err(format!("unsupported scheme `{other}`")),
-        }
+    /// `me` on the relay at `url`: https, or plain http on this machine.
+    pub fn new(url: &str, me: &A2AIdentity) -> Result<Self, String> {
+        check_url(url.trim()).map_err(|e| format!("relay {e}"))?;
+        let mut base = Url::parse(url.trim()).map_err(|e| format!("relay url: {e}"))?;
+        base.set_query(None);
+        base.set_fragment(None);
         if !base.path().ends_with('/') {
-            let p = format!("{}/", base.path());
-            base.set_path(&p);
+            base.set_path(&format!("{}/", base.path()));
         }
-        let agent = ureq::AgentBuilder::new()
-            .timeout_connect(cfg.timeout)
-            .timeout_read(cfg.timeout)
-            .timeout(cfg.timeout)
-            .redirects(0)
-            .build();
+        // Bound to the relay, so one relay can't use it to read the agent's mail on another.
+        let origin = base.origin().ascii_serialization();
+        let inbox_auth = secret(
+            "ouro-relay-inbox-v1",
+            [me.ed25519_seed(), origin.as_bytes()],
+        );
         Ok(Self {
             base,
-            handle: cfg.handle,
-            inbox_token: cfg.inbox_token,
-            agent,
+            me: me.clone(),
+            inbox_auth,
+            agent: ureq::AgentBuilder::new()
+                .timeout(Duration::from_secs(15))
+                .redirects(0)
+                .build(),
         })
     }
 
-    pub fn pull_inbox(&self) -> Result<RelayPullOutcome, RpcError> {
-        let url = self
-            .base
-            .join(&format!("inbox/{}", self.handle))
-            .map_err(|e| RpcError::new(code::TERMINAL, e.to_string()))?;
-        let resp = self
-            .agent
-            .get(url.as_str())
-            .set("Authorization", &format!("Bearer {}", self.inbox_token))
-            .call();
-        match resp {
-            Ok(r) => {
-                let val: Value = serde_json::from_str(&r.into_string().unwrap_or_default())
-                    .map_err(|_| RpcError::new(code::RETRYABLE, "invalid relay json"))?;
-                let list = val.get("messages").cloned().unwrap_or(val);
-                let msgs: Vec<RelayMessage> = serde_json::from_value(list)
-                    .map_err(|e| RpcError::new(code::TERMINAL, format!("bad relay schema: {e}")))?;
-                Ok(RelayPullOutcome::Messages(msgs))
-            }
-            Err(ureq::Error::Status(401 | 404, _)) => Ok(RelayPullOutcome::RegistrationForgotten),
-            Err(ureq::Error::Status(s, _)) if s == 429 || s >= 500 => {
-                Err(RpcError::new(code::RETRYABLE, format!("relay HTTP {s}")))
-            }
-            Err(ureq::Error::Status(s, _)) => {
-                Err(RpcError::new(code::TERMINAL, format!("relay HTTP {s}")))
-            }
-            Err(_) => Err(RpcError::new(code::RETRYABLE, "relay unreachable")),
-        }
+    pub fn url(&self) -> &str {
+        self.base.as_str().trim_end_matches('/')
     }
 
-    pub fn ack_message(&self, message_id: &str) -> Result<(), RpcError> {
-        let url = self
-            .base
-            .join(&format!("inbox/{}/ack", self.handle))
-            .map_err(|e| RpcError::new(code::TERMINAL, e.to_string()))?;
-        let resp = self
-            .agent
-            .post(url.as_str())
-            .set("Authorization", &format!("Bearer {}", self.inbox_token))
-            .set("Content-Type", "application/json")
-            .send_string(&json!({"id": message_id}).to_string());
-        match resp {
-            Ok(_) => Ok(()),
-            Err(ureq::Error::Status(s, _)) if s == 429 || s >= 500 => Err(RpcError::new(
-                code::RETRYABLE,
-                format!("relay ack HTTP {s}"),
-            )),
-            Err(ureq::Error::Status(s, _)) => {
-                Err(RpcError::new(code::TERMINAL, format!("relay ack HTTP {s}")))
-            }
-            Err(_) => Err(RpcError::new(code::RETRYABLE, "relay ack failed")),
-        }
+    /// What `peer` and this agent show the relay to send to `recipient`, one of the two.
+    fn send_credential(&self, peer: &str, recipient: &str) -> Option<Zeroizing<String>> {
+        let theirs = x25519_public_from_ed25519(&decode_did_key(peer)?)?;
+        let shared = Zeroizing::new(scalarmult(self.me.x25519_secret(), &theirs)?);
+        Some(secret(
+            "ouro-relay-send-v1",
+            [shared.as_slice(), recipient.as_bytes()],
+        ))
     }
 
-    /// Enqueues a sealed envelope onto a peer's relay inbox when direct delivery fails.
-    pub fn enqueue_for_peer(
+    fn ask(
         &self,
-        peer_handle: &str,
-        send_credential: &str,
-        recipient_did: &str,
-        sealed: &SealedEnvelope,
-    ) -> Result<(), RpcError> {
+        method: &str,
+        path: &str,
+        bearer: Option<&str>,
+        body: Option<Value>,
+    ) -> Result<Value, RelayError> {
+        let fault = |status, why: String| RelayError { status, why };
         let url = self
             .base
-            .join(&format!("a2a/{peer_handle}"))
-            .map_err(|e| RpcError::new(code::TERMINAL, e.to_string()))?;
-        let body = json!({
-            "recipientDid": recipient_did,
-            "sealed": sealed,
-        });
-        let resp = self
-            .agent
-            .post(url.as_str())
-            .set("Authorization", &format!("Bearer {send_credential}"))
-            .set("Content-Type", "application/json")
-            .send_string(&body.to_string());
-        match resp {
-            Ok(_) => Ok(()),
-            Err(ureq::Error::Status(s, _)) if s == 429 || s >= 500 => Err(RpcError::new(
-                code::RETRYABLE,
-                format!("relay send HTTP {s}"),
-            )),
-            Err(ureq::Error::Status(s, _)) => Err(RpcError::new(
-                code::TERMINAL,
-                format!("relay send HTTP {s}"),
-            )),
-            Err(_) => Err(RpcError::new(code::RETRYABLE, "relay send failed")),
+            .join(path)
+            .map_err(|e| fault(None, e.to_string()))?;
+        let mut request = self.agent.request_url(method, &url);
+        if let Some(bearer) = bearer {
+            request = request.set("Authorization", &format!("Bearer {bearer}"));
+        }
+        let sent = match body {
+            Some(body) => request
+                .set("Content-Type", "application/json")
+                .send_string(&body.to_string()),
+            None => request.call(),
+        };
+        let read = |response: ureq::Response| -> Option<Value> {
+            let mut text = String::new();
+            response.into_reader().read_to_string(&mut text).ok()?;
+            serde_json::from_str(&text).ok()
+        };
+        match sent {
+            Ok(r) => read(r)
+                .ok_or_else(|| fault(None, "what answered at its address isn't a relay".into())),
+            Err(ureq::Error::Status(status, r)) => {
+                let said = read(r).and_then(|v| Some(v.get("error")?.as_str()?.to_owned()));
+                Err(match said {
+                    Some(said) => fault(Some(status), format!("it answered {status} {said}")),
+                    None => fault(None, format!("it answered HTTP {status}")),
+                })
+            }
+            Err(ureq::Error::Transport(t)) => Err(fault(None, t.to_string())),
         }
     }
+
+    /// Registers this agent under its DID. Only the first time takes an `invite`.
+    pub fn register(&self, name: &str, invite: Option<&str>) -> Result<(), RelayError> {
+        let body = json!({
+            "handle": self.me.did,
+            "did": self.me.did,
+            "agentCard": {"name": name},
+            "inboxAuth": *self.inbox_auth,
+            "inviteToken": invite,
+        });
+        self.ask("POST", "register", None, Some(body)).map(|_| ())
+    }
+
+    /// The digests of what each of `peers` shows the relay to send here.
+    pub fn sender_digests<'a>(&self, peers: impl Iterator<Item = &'a String>) -> BTreeSet<String> {
+        peers
+            .filter_map(|peer| self.send_credential(peer, &self.me.did))
+            .map(|credential| format!("{:x}", Sha256::digest(credential.as_bytes())))
+            .collect()
+    }
+
+    /// Has the relay take messages from exactly the senders with these digests.
+    pub fn set_senders(&self, digests: &BTreeSet<String>) -> Result<(), RelayError> {
+        let path = format!("inbox/{}/senders", self.me.did);
+        let body = json!({"senders": digests});
+        self.ask("PUT", &path, Some(&self.inbox_auth), Some(body))
+            .map(|_| ())
+    }
+
+    /// Everything waiting for this agent, which stays there until [`Self::remove`].
+    pub fn waiting(&self) -> Result<Vec<Waiting>, RelayError> {
+        let path = format!("inbox/{}", self.me.did);
+        let answer = self.ask("GET", &path, Some(&self.inbox_auth), None)?;
+        let Some(messages) = answer["messages"].as_array() else {
+            let why = "what answered at its address isn't a relay".into();
+            return Err(RelayError { status: None, why });
+        };
+        let waiting = messages.iter().filter_map(|m| {
+            Some(Waiting {
+                queue_id: m["queueId"].as_str()?.to_owned(),
+                sealed: extract_sealed_envelope(&m["message"]),
+            })
+        });
+        Ok(waiting.collect())
+    }
+
+    pub fn remove(&self, queue_id: &str) -> Result<(), RelayError> {
+        let path = format!("inbox/{}/ack/{queue_id}", self.me.did);
+        self.ask("POST", &path, Some(&self.inbox_auth), None)
+            .map(|_| ())
+    }
+
+    /// Leaves `sealed` at the relay for `peer` to collect.
+    pub fn send(&self, peer: &str, id: &str, sealed: &SealedEnvelope) -> Result<(), RelayError> {
+        let Some(credential) = self.send_credential(peer, peer) else {
+            let why = "the peer's DID is not a valid Ed25519 did:key".into();
+            return Err(RelayError { status: None, why });
+        };
+        let mut request = message_send_request(id, "message/send", sealed, peer);
+        let mut message = request["params"]["message"].take();
+        message["messageId"] = json!(id);
+        self.ask("POST", &format!("a2a/{peer}"), Some(&credential), Some(message))
+            .map(|_| ())
+            .map_err(|mut e| {
+                match e.status {
+                    Some(404) => e.why = "the peer isn't registered there".into(),
+                    Some(403) => {
+                        e.why = "the peer doesn't take messages from this agent's DID there; it needs that DID in its own peers file".into();
+                    }
+                    _ => {}
+                }
+                e
+            })
+    }
+}
+
+/// Collects this agent's messages from the relay until `shutdown`, telling it first who may send
+/// here, and again whenever the peers change.
+pub(crate) fn collect(
+    relay: &RelayClient,
+    intake: &Intake,
+    shutdown: &ShutdownSignal,
+    every: Duration,
+) {
+    let mut told = None;
+    loop {
+        // With no daemon to hand them to, messages are safest where they are.
+        if intake.client.wait_connected(Duration::from_secs(1)) {
+            let collected = collect_once(relay, intake, &mut told);
+            let health = intake.handler.health();
+            health.record_relay(relay.url(), now_ms(), collected.err());
+        }
+        if shutdown.wait(every) {
+            return;
+        }
+    }
+}
+
+fn collect_once(
+    relay: &RelayClient,
+    intake: &Intake,
+    told: &mut Option<BTreeSet<String>>,
+) -> Result<(), RelayError> {
+    let senders = intake.handler.relay_senders(relay);
+    if told.as_ref() != Some(&senders) {
+        relay.set_senders(&senders)?;
+        *told = Some(senders);
+    }
+    for message in relay.waiting()? {
+        // Kept until the daemon has it: a copy that arrives twice is dropped, a lost one isn't.
+        let taken = message
+            .sealed
+            .map_or(Err((400, "not_sealed")), |s| intake.take(&s, "relay"));
+        if let Err((status, reason)) = taken
+            && reason != REPLAYED
+        {
+            let health = intake.handler.health();
+            health.record_rejection(now_ms(), status, "/relay", reason);
+            if matches!(status, 429 | 503) {
+                return Ok(());
+            }
+        }
+        relay.remove(&message.queue_id)?;
+    }
+    Ok(())
 }

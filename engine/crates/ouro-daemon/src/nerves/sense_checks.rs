@@ -324,9 +324,13 @@ fn verdict(
             RepairActor::AgentRunnable,
         );
     }
+    let mut says = green_says(&activity, now_ms);
+    if let Some(detail) = entry["health"]["detail"].as_str() {
+        says += &format!("; {}", redactor.redact(detail));
+    }
     SenseVerdict {
         sense: id.to_string(),
-        says: green_says(&activity, now_ms),
+        says,
         problem: None,
         activity,
         runs_on: None,
@@ -588,6 +592,24 @@ mod tests {
         assert_eq!(
             answered.says,
             "connected; last message 11 min ago, last reply 10 min ago"
+        );
+    }
+
+    #[test]
+    fn a_working_sense_adds_what_it_says_about_itself() {
+        let dir = tempfile::tempdir().unwrap();
+        let b = bundle(dir.path(), json!({"a2a": {"enabled": true}}));
+        let (_arc, db) = store(&b);
+        let mut entry = connected("a2a");
+        entry["health"]["detail"] = json!("collecting from the relay at https://r.example");
+        let verdict = &run(&b, &db, Some(&live(json!([entry]), false)))[0];
+        assert!(verdict.ok(), "{}", verdict.says);
+        assert!(
+            verdict
+                .says
+                .ends_with("; collecting from the relay at https://r.example"),
+            "{}",
+            verdict.says
         );
     }
 

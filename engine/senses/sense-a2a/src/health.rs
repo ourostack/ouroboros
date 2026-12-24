@@ -10,8 +10,10 @@
 //! ([`A2AHealthReport::protocol_health`]), so `sense_status` and the agent's next turn show when
 //! other agents can't reach it or aren't hearing from it.
 
+use crate::relay::RelayError;
 use ouro_sense_sdk::{HealthPublisher, HealthStatus, SenseClient};
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 /// Failed sends in a row before `GET /health` answers `503`: one blip stays `200`, a run of
@@ -26,6 +28,11 @@ const PEER_FAILURES: [&str; 3] = [
     "host_backpressure",
     "host_unavailable",
 ];
+
+/// Tries of the relay in a row that must fail before it isn't answering. Lane
+/// messages-without-a-direct-route chose three, so about 30 s, on 2026-12-24: one lost request is
+/// a blip. A guess, not measured.
+const RELAY_SILENT_AFTER: u32 = 3;
 
 /// The longest path a rejection keeps; a longer one is cut short with `...`.
 const MAX_PATH_CHARS: usize = 128;
@@ -45,6 +52,18 @@ pub struct RequestRejection {
     pub path: String,
     pub reason: String,
     pub at_ms: u64,
+}
+
+/// The relay this sense collects its messages from.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RelayReport {
+    pub url: String,
+    pub last_ok_ms: Option<u64>,
+    /// Tries since then that failed, and why the latest did.
+    pub failures: u32,
+    pub problem: Option<String>,
+    /// The relay answered that it doesn't know this agent.
+    pub unregistered: bool,
 }
 
 /// The `GET /health` body. `ok` holds only when the sense is linked to the daemon and its
@@ -67,12 +86,17 @@ pub struct A2AHealthReport {
     /// The latest refusal a real peer met ([`PEER_FAILURES`]).
     #[serde(default)]
     pub last_peer_failure: Option<RequestRejection>,
+    #[serde(default)]
+    pub relay: Option<RelayReport>,
+    /// How the latest message to or from each peer went, `direct` or `relay`, by its name.
+    #[serde(default)]
+    pub routes: BTreeMap<String, String>,
 }
 
 impl A2AHealthReport {
     /// What the daemon is told: `error`, saying why, while sends to other agents fail in a row
-    /// or a real peer's delivery was refused after the last one that got through; `running`
-    /// otherwise.
+    /// or a real peer's delivery was refused after the last one that got through, or the relay
+    /// doesn't work; `running` otherwise, naming the relay and the peers' routes when there is one.
     pub fn protocol_health(&self) -> (HealthStatus, Option<String>) {
         if self.consecutive_send_failures >= UNHEALTHY_CONSECUTIVE_FAILURES {
             return (
@@ -95,7 +119,41 @@ impl A2AHealthReport {
                 )),
             );
         }
-        (HealthStatus::Running, None)
+        let Some(relay) = &self.relay else {
+            return (HealthStatus::Running, None);
+        };
+        let url = &relay.url;
+        if relay.unregistered {
+            return (
+                HealthStatus::Error,
+                Some(format!(
+                    "the relay at {url} doesn't know this agent, so agents with no direct route \
+                     can't reach you. Register with a new invite: sense-a2a join-relay {url} \
+                     --bundle <this agent's bundle>"
+                )),
+            );
+        }
+        if relay.failures >= RELAY_SILENT_AFTER {
+            return (
+                HealthStatus::Error,
+                Some(format!(
+                    "the relay at {url} isn't answering ({}), so agents with no direct route \
+                     can't reach you",
+                    relay.problem.as_deref().unwrap_or("no reason given")
+                )),
+            );
+        }
+        let by = |route: &str| {
+            let on_it = self.routes.iter().filter(|(_, r)| *r == route);
+            on_it.map(|(name, _)| name.as_str()).collect::<Vec<_>>()
+        };
+        let mut said = format!("collecting from the relay at {url}");
+        for (names, how) in [(by("relay"), "through it"), (by("direct"), "directly")] {
+            if !names.is_empty() {
+                said += &format!("; {} last talked {how}", names.join(", "));
+            }
+        }
+        (HealthStatus::Running, Some(said))
     }
 }
 
@@ -109,6 +167,8 @@ struct State {
     rejected_requests: u64,
     last_rejection: Option<RequestRejection>,
     last_peer_failure: Option<RequestRejection>,
+    relay: Option<RelayReport>,
+    routes: BTreeMap<String, String>,
     secrets: Vec<String>,
 }
 
@@ -124,8 +184,7 @@ impl A2AHealth {
         Self::default()
     }
 
-    /// Registers a secret (the sense token, a peer's relay send credential) so a rejected
-    /// request's path never repeats it.
+    /// Registers a secret (the sense token) so a rejected request's path never repeats it.
     pub fn register_secret(&self, secret: &str) {
         let secret = secret.trim();
         if secret.is_empty() {
@@ -145,14 +204,44 @@ impl A2AHealth {
 
     fn publish(&self) {
         self.publisher
-            .publish(|| report_of(&lock(&self.state), true).protocol_health().1);
+            .publish_health(|| report_of(&lock(&self.state), true).protocol_health());
     }
 
     pub fn set_registered_peers(&self, count: usize) {
         lock(&self.state).registered_peers = count;
     }
 
-    /// A message reached its peer, directly or through the peer's relay.
+    /// The relay at `url` was read, or failed with `problem`.
+    pub fn record_relay(&self, url: &str, now_ms: u64, problem: Option<RelayError>) {
+        {
+            let mut s = lock(&self.state);
+            let before = s.relay.take();
+            s.relay = Some(match problem {
+                None => RelayReport {
+                    url: url.into(),
+                    last_ok_ms: Some(now_ms),
+                    failures: 0,
+                    problem: None,
+                    unregistered: false,
+                },
+                Some(e) => RelayReport {
+                    url: url.into(),
+                    last_ok_ms: before.as_ref().and_then(|b| b.last_ok_ms),
+                    failures: before.map_or(0, |b| b.failures).saturating_add(1),
+                    unregistered: e.status == Some(401),
+                    problem: Some(e.why),
+                },
+            });
+        }
+        self.publish();
+    }
+
+    /// The latest message to or from the peer `name` went by `route`.
+    pub fn record_route(&self, name: &str, route: &'static str) {
+        lock(&self.state).routes.insert(name.into(), route.into());
+    }
+
+    /// A message reached its peer, directly or through the relay.
     pub fn record_send_ok(&self, now_ms: u64) {
         {
             let mut s = lock(&self.state);
@@ -172,8 +261,9 @@ impl A2AHealth {
         self.publish();
     }
 
-    /// A peer's verified message was handed to the daemon.
-    pub fn record_inbound(&self, now_ms: u64) {
+    /// A verified message from `peer` was handed to the daemon, having come by `route`.
+    pub fn record_inbound(&self, now_ms: u64, peer: &str, route: &'static str) {
+        self.record_route(peer, route);
         lock(&self.state).last_inbound_ms = Some(now_ms);
         self.publish();
     }
@@ -224,6 +314,8 @@ fn report_of(s: &State, connected: bool) -> A2AHealthReport {
         rejected_requests: s.rejected_requests,
         last_rejection: s.last_rejection.clone(),
         last_peer_failure: s.last_peer_failure.clone(),
+        relay: s.relay.clone(),
+        routes: s.routes.clone(),
     }
 }
 
@@ -297,7 +389,7 @@ mod tests {
         assert_eq!(recovered.last_success_ms, Some(30));
         assert_eq!(recovered.last_failure_ms, Some(20));
 
-        health.record_inbound(40);
+        health.record_inbound(40, "bob", "direct");
         assert_eq!(health.report(true).last_inbound_ms, Some(40));
     }
 
@@ -324,7 +416,7 @@ mod tests {
             "a stranger's later junk doesn't hide a peer's failure"
         );
         // A message taken in the same millisecond counts as getting through.
-        health.record_inbound(10);
+        health.record_inbound(10, "bob", "direct");
         assert_eq!(
             health.report(true).protocol_health(),
             (HealthStatus::Running, None)
@@ -338,6 +430,30 @@ mod tests {
                 .unwrap()
                 .starts_with("2 sends to other agents failed")
         );
+    }
+
+    #[test]
+    fn a_relay_that_stops_answering_is_an_error_and_a_blip_is_not() {
+        let health = A2AHealth::new();
+        let lost = || {
+            Some(RelayError {
+                status: None,
+                why: "timed out".into(),
+            })
+        };
+        let status = || health.report(true).protocol_health();
+        health.record_relay("https://r.example", 1, None);
+        for at in [2, 3] {
+            health.record_relay("https://r.example", at, lost());
+        }
+        assert_eq!(status().0, HealthStatus::Running);
+        health.record_relay("https://r.example", 4, lost());
+        let (said, detail) = status();
+        assert_eq!(said, HealthStatus::Error);
+        assert!(detail.unwrap().contains("isn't answering (timed out)"));
+        assert_eq!(health.report(true).relay.unwrap().last_ok_ms, Some(1));
+        health.record_relay("https://r.example", 5, None);
+        assert_eq!(status().0, HealthStatus::Running);
     }
 
     #[test]
