@@ -106,7 +106,7 @@ function runPackedWrapperCase(input, deps = defaultDeps()) {
 
     const ouroHome = path.join(homeDir, ".ouro-cli")
     const intent = JSON.parse(deps.readFileSync(path.join(ouroHome, "version-intent.json"), "utf8"))
-    if (intent.mode !== "pinned" || intent.targetVersion !== input.version) {
+    if (intent.mode !== "latest" || intent.targetVersion !== input.version) {
       throw new Error(`packed wrapper wrote unexpected intent: ${JSON.stringify(intent)}`)
     }
     const currentTarget = path.basename(deps.readlinkSync(path.join(ouroHome, "CurrentVersion")))
@@ -120,7 +120,7 @@ function runPackedWrapperCase(input, deps = defaultDeps()) {
     return {
       ok: true,
       installedVersion: input.installedVersion,
-      message: `packed wrapper replaced ${input.installedVersion ?? "fresh"} state with exact ${input.version} intent`,
+      message: `packed wrapper replaced ${input.installedVersion ?? "fresh"} state with ${input.version}, updates on`,
     }
   } finally {
     deps.rmSync(root, { recursive: true, force: true })

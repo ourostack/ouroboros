@@ -232,7 +232,8 @@ try {
   console.error(`could not install ouro ${bundledVersion}: ${npmFailure(error)}.${kept} To try again, run: npx ouro.bot@latest`);
   process.exit(1);
 }
-const nextIntent = { schemaVersion: 1, mode: "pinned", targetVersion: version };
+// "latest", not "pinned": a pin holds unattended updates back for a week, and only `ouro rollback` asks for that.
+const nextIntent = { schemaVersion: 1, mode: "latest", targetVersion: version };
 const intentTemp = `${INTENT_PATH}.${process.pid}.tmp`;
 fs.writeFileSync(intentTemp, JSON.stringify(nextIntent, null, 2) + "\n", { mode: 0o600 });
 fs.renameSync(intentTemp, INTENT_PATH);
