@@ -2150,11 +2150,24 @@ async function runCountedTurn(
   }
   // The tools this step offered, so a whole-batch rejection can carry the step-budget note too.
   let budgetNoteToolNames: ReadonlySet<string> = new Set()
-  const rejectToolBatch = (assistant: OpenAI.ChatCompletionAssistantMessageParam, reasons: string[]): void => {
+  const refusalResults = (assistant: OpenAI.ChatCompletionAssistantMessageParam, reasons: string[]): OpenAI.ChatCompletionToolMessageParam[] => {
     const calls = assistant.tool_calls!
-    rejectAttempt(assistant, calls.map((call, index) => ({
+    return calls.map((call, index) => ({
       role: "tool", tool_call_id: call.id, content: withBudgetNote(reasons[index]!, index === calls.length - 1, budgetNoteToolNames),
-    })))
+    }))
+  }
+  const rejectToolBatch = (assistant: OpenAI.ChatCompletionAssistantMessageParam, reasons: string[]): void =>
+    rejectAttempt(assistant, refusalResults(assistant, reasons))
+  // A refused call stays in the history with its answer. Dropped after one step, the agent that reported the refusal finds no
+  // call when it looks back and decides it made it up (2026-12-24: Housesitter confessed six times to calls it had really made).
+  // Two stay out. A refused settle's draft reached nobody, and kept, it would read as something the agent had said. Calls that
+  // share an id would make a provider refuse every later request.
+  const keepRefusedToolBatch = (assistant: OpenAI.ChatCompletionAssistantMessageParam, reasons: string[]): void => {
+    const calls = assistant.tool_calls!
+    const settles = calls.some((call) => call.type === "function" && call.function.name === "settle")
+    if (settles || new Set(calls.map((call) => call.id)).size < calls.length) rejectToolBatch(assistant, reasons)
+    // Text written beside the call was held back with it, so only the call is kept.
+    else pushGenerated({ ...assistant, content: null }, ...refusalResults(assistant, reasons))
   }
   const pendingRequiredToolCalls = (): { missing: string[]; message: string } | null => {
     const missing = requiredToolCallNames.filter((name) => !dispatchedRequiredToolCalls.has(name));
@@ -2874,7 +2887,7 @@ async function runCountedTurn(
               sideEffect: false,
             })
           }
-          rejectToolBatch(msg, rejections)
+          keepRefusedToolBatch(msg, rejections)
           if (unadvertisedCall) {
             emitNervesEvent({
               level: "warn",
@@ -2912,7 +2925,7 @@ async function runCountedTurn(
         }
         if (preflightRejections.size > 0) {
           streamCallbackBuffer?.discard()
-          rejectToolBatch(msg, result.toolCalls.map((call) => preflightRejections.get(call.id)
+          keepRefusedToolBatch(msg, result.toolCalls.map((call) => preflightRejections.get(call.id)
             ?? "rejected: another call in this batch failed current authorization; no handler was executed."))
           continue
         }
@@ -2925,7 +2938,7 @@ async function runCountedTurn(
           streamCallbackBuffer?.discard();
           recordBlockedHabitSurfaceAttempts(habitSession, result.toolCalls, habitBlockReason)
           const blockedOutput = `blocked: ${habitBlockReason}. No tool side effects from this assistant message were executed.`
-          rejectToolBatch(msg, result.toolCalls.map(() => blockedOutput))
+          keepRefusedToolBatch(msg, result.toolCalls.map(() => blockedOutput))
           emitNervesEvent({
             level: "warn",
             component: "engine",

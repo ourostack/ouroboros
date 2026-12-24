@@ -224,7 +224,7 @@ describe("speak interception in runAgent", () => {
     expect(callbacks.flushNow).not.toHaveBeenCalled()
     expect(callbacks.onTextChunk).not.toHaveBeenCalledWith("stale mid-turn reply")
     expect(callbacks.onTextChunk).toHaveBeenCalledWith("current final reply")
-    expect(JSON.stringify(messages)).not.toContain("call_speak_1")
+    expect(JSON.stringify(messages)).toContain("call_speak_1")
     expect(JSON.stringify(mockCreate.mock.calls[1][0].messages)).toContain("call_speak_1")
     expect(JSON.stringify(mockCreate.mock.calls[1][0].messages)).toContain("was not advertised for this channel; no handler was executed. (code: unknown-tool)")
     expect(mockEmitNervesEvent).toHaveBeenCalledWith(expect.objectContaining({
@@ -335,7 +335,7 @@ describe("speak interception in runAgent", () => {
     })
 
     expect(callbacks.flushNow).not.toHaveBeenCalled()
-    expect(JSON.stringify(messages)).not.toContain("invalid tool arguments")
+    expect(JSON.stringify(messages)).toContain("invalid tool arguments")
     expect(JSON.stringify(mockCreate.mock.calls[1][0].messages)).toContain("invalid tool arguments")
     expect(JSON.stringify(mockCreate.mock.calls[1][0].messages)).toContain("message")
     expect(callbacks.onToolStart).not.toHaveBeenCalledWith("speak", expect.anything())
@@ -352,7 +352,7 @@ describe("speak interception in runAgent", () => {
     })
 
     expect(callbacks.flushNow).not.toHaveBeenCalled()
-    expect(JSON.stringify(messages)).not.toContain("invalid tool arguments")
+    expect(JSON.stringify(messages)).toContain("invalid tool arguments")
     expect(JSON.stringify(mockCreate.mock.calls[1][0].messages)).toContain("invalid tool arguments: malformed JSON")
     expect(callbacks.onToolStart).not.toHaveBeenCalledWith("speak", expect.anything())
   })

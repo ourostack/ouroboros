@@ -163,6 +163,11 @@ import * as identity from "../../heart/identity"
 import "../../heart/core"
 import type { ChannelCallbacks } from "../../heart/core"
 
+function expectRefusalKept(messages: any[], callId: string, reason: string): void {
+  expect(messages.some((message) => message.tool_calls?.some((call: any) => call.id === callId))).toBe(true)
+  expect(messages.filter((message) => message.tool_call_id === callId).map((message) => message.content).join("\n")).toContain(reason)
+}
+
 function expectProviderOnlyControl(messages: any[], callId: string, reason: string): void {
   expect(JSON.stringify(messages)).not.toContain(callId)
   const requests = JSON.stringify(mockCreate.mock.calls.slice(1).map(([params]) => params.messages))
@@ -1195,8 +1200,8 @@ describe("runAgent", () => {
     expect(recordError).toHaveBeenCalledWith(expect.stringContaining("habit tool 'send_message' is denied"))
     expect(toolStarts).toEqual(["rest"])
     expect(textChunks).toEqual([])
-    expectProviderOnlyControl(messages, "tc_read", "blocked")
-    expectProviderOnlyControl(messages, "tc_send", "blocked")
+    expectRefusalKept(messages, "tc_read", "blocked")
+    expectRefusalKept(messages, "tc_send", "blocked")
   })
 
   it("habit mode with no return routes does not advertise send_message or surface", async () => {
@@ -1333,7 +1338,7 @@ describe("runAgent", () => {
     expect(callbacks.flushNow).not.toHaveBeenCalled()
     expect(callbacks.onToolStart).toHaveBeenCalledTimes(1)
     expect(callbacks.onToolStart).toHaveBeenCalledWith("rest", { status: "blocked" })
-    expectProviderOnlyControl(messages, "tc_send", "blocked")
+    expectRefusalKept(messages, "tc_send", "blocked")
   })
 
   it("habit mode blocks non-object tool arguments before execution", async () => {
@@ -1386,8 +1391,8 @@ describe("runAgent", () => {
     })
 
     expect(execTool).not.toHaveBeenCalled()
-    expectProviderOnlyControl(messages, "tc_array", "arguments must be a JSON object")
-    expectProviderOnlyControl(messages, "tc_bad_json", "malformed JSON")
+    expectRefusalKept(messages, "tc_array", "arguments must be a JSON object")
+    expectRefusalKept(messages, "tc_bad_json", "malformed JSON")
   })
 
   it("habit mode blocks malformed JSON tool arguments before execution", async () => {
@@ -1439,7 +1444,7 @@ describe("runAgent", () => {
     })
 
     expect(execTool).not.toHaveBeenCalled()
-    expectProviderOnlyControl(messages, "tc_bad_json", "malformed JSON")
+    expectRefusalKept(messages, "tc_bad_json", "malformed JSON")
   })
 
   it("habit mode runs a shell call that changes things outside, as a normal turn would", async () => {
@@ -1839,7 +1844,7 @@ describe("runAgent", () => {
 
     expect(execTool).not.toHaveBeenCalled()
     expect(callbacks.onToolStart).not.toHaveBeenCalledWith("read_file", { path: "safe.txt" })
-    expectProviderOnlyControl(messages, "tc_read", "not advertised")
+    expectRefusalKept(messages, "tc_read", "not advertised")
   })
 
   it("habit mode route-checks allowed send_message before handler execution", async () => {
@@ -1920,8 +1925,8 @@ describe("runAgent", () => {
     expect(execTool).not.toHaveBeenCalled()
     expect(callbacks.onToolStart).toHaveBeenCalledTimes(1)
     expect(callbacks.onToolStart).toHaveBeenCalledWith("rest", { status: "blocked" })
-    expectProviderOnlyControl(messages, "tc_send", "family")
-    expectProviderOnlyControl(messages, "tc_read_companion", "blocked")
+    expectRefusalKept(messages, "tc_send", "family")
+    expectRefusalKept(messages, "tc_read_companion", "blocked")
     expect(recordSurfaceAttempt).toHaveBeenCalledWith(expect.objectContaining({
       recipient: "casey",
       channel: "bluebubbles",
@@ -3809,9 +3814,7 @@ describe("runAgent", () => {
     const hasToolMsg = messages.some((m: any) => m.role === "tool")
     // After trim+stripLastToolCalls, tool messages should be cleaned
     expect(errors.some(e => e.message.includes("trimm"))).toBe(true)
-    expect(captureGeneratedMessages).toHaveBeenCalledWith([
-      expect.objectContaining({ role: "assistant", content: "recovered after tool overflow" }),
-    ])
+    expect(captureGeneratedMessages.mock.calls[0]?.[0].at(-1)).toMatchObject({ role: "assistant", content: "recovered after tool overflow" })
     expect(captureGeneratedMessages.mock.calls[0]?.[0]).not.toContainEqual({ role: "assistant" })
   })
 
