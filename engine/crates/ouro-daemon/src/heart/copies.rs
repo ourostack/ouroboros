@@ -50,7 +50,7 @@ use std::time::{Duration, Instant};
 use zeroize::Zeroizing;
 
 mod calls;
-pub use calls::{Call, For, NoReceipt, SessionMachine};
+pub use calls::{Call, For, NoReceipt, SessionMachine, Watch};
 
 const REFS: &str = "refs/ouro/copies/";
 const MINUTE: u64 = 60_000;
@@ -168,7 +168,8 @@ pub struct Here {
     pub senses: Vec<String>,
     /// Whether it can phone someone.
     pub phones: bool,
-    /// The tools whose source it has: `whereabouts` its Find My, `read_chat` its person's Messages.
+    /// The tools whose source it has: `whereabouts` its Find My, `read_chat` its person's Messages,
+    /// `list_scheduled_tasks` always its own tasks.
     pub answers: Vec<String>,
     /// The session of each chat turn under way and how far it is, by its key.
     pub sessions: HashMap<String, (String, Progress)>,
@@ -182,7 +183,7 @@ pub struct Here {
 
 impl Here {
     pub fn of(daemon: &Daemon, host: Option<&Host>) -> Self {
-        let mut answers = Vec::new();
+        let mut answers = vec![For::ListScheduledTasks.tool().into()];
         if host.is_some_and(crate::hands::tools::finds_people) {
             answers.push(For::Whereabouts.tool().into());
         }

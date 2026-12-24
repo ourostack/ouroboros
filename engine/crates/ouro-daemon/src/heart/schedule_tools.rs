@@ -3,8 +3,8 @@
 //! triggering a synced habit (`schedule_task`, `list_scheduled_tasks`, `cancel_scheduled_task`,
 //! `run_habit_now`).
 
-use crate::hands::tools::CopiesSlot;
-use crate::heart::copies::{Place, home_name, machines};
+use crate::hands::tools::{CopiesSlot, others};
+use crate::heart::copies::{For, Place, Watch, home_name, machines};
 use crate::heart::monitors;
 use crate::heart::scheduler::resolve_habit_trust;
 use ouro_arc::{
@@ -392,7 +392,13 @@ impl ScheduleTools {
         Ok(self.scrub(&payload))
     }
 
-    fn list_scheduled_tasks(&self, input: &Value) -> Result<String, String> {
+    fn list_scheduled_tasks(
+        &self,
+        call: &ToolCall,
+        ctx: &ToolContext,
+        cancel: &CancelToken,
+    ) -> Result<String, String> {
+        let input = &call.input;
         let include_completed = input["include_completed"].as_bool().unwrap_or(false);
         let asked = text(input, "id");
         let mut left_out = std::collections::BTreeMap::<String, usize>::new();
@@ -495,17 +501,19 @@ impl ScheduleTools {
             }));
         }
 
-        for (id, title, watch) in unknown_here {
-            if asked.is_some_and(|asked| asked != id) {
-                continue;
-            }
+        let noted = |id: &str, title: &str, watch: &Watch| {
             let runs = watch.runs == Some(true);
-            scheduled_tasks.push(json!({
+            json!({
                 "id": id,
-                "title": if asked.is_some() { title } else { self.brief(&title) },
+                "title": title,
                 "status": if runs { "watching" } else { "unknown" },
                 "machine": watch.on,
-            }));
+            })
+        };
+        if asked.is_none() {
+            for (id, title, watch) in &unknown_here {
+                scheduled_tasks.push(noted(id, &self.brief(title), watch));
+            }
         }
 
         if asked.is_some()
@@ -564,10 +572,33 @@ impl ScheduleTools {
         }
 
         if let Some(id) = asked {
-            let habit = habits
-                .pop()
-                .ok_or_else(|| format!("no scheduled task or habit `{id}` found"))?;
-            return Ok(self.scrub(&json!({"now_ms": now_ms, "habits": [habit]})));
+            if let Some(habit) = habits.pop() {
+                return Ok(self.scrub(&json!({"now_ms": now_ms, "habits": [habit]})));
+            }
+            let none = format!("no scheduled task or habit `{id}` found");
+            let Some(copies) = others(&self.copies, &call.id, ctx) else {
+                return Err(none);
+            };
+            let (tool, from, whole) = (For::ListScheduledTasks, &ctx.session_id, json!({"id": id}));
+            let why = match copies.ask_elsewhere(tool, from, ctx.trust, &whole, cancel) {
+                Ok((on, said)) => {
+                    let mut said: Value = serde_json::from_str(&said).map_err(|e| e.to_string())?;
+                    said["on"] = json!(on);
+                    return Ok(self.scrub(&said));
+                }
+                Err(why) => why,
+            };
+            let Some((id, title, watch)) = unknown_here.iter().find(|(known, ..)| known == id)
+            else {
+                return Err(if why.is_empty() {
+                    none
+                } else {
+                    format!("{none} on this machine; {why}")
+                });
+            };
+            let mut task = noted(id, title, watch);
+            task["not_whole"] = json!(why);
+            return Ok(self.scrub(&json!({"now_ms": now_ms, "scheduled_tasks": [task]})));
         }
 
         let mut payload = json!({
@@ -580,6 +611,11 @@ impl ScheduleTools {
         if self.copies.get().is_some_and(|c| c.misses_a_note()) {
             payload["incomplete"] = json!(
                 "what another of your machines says can't be read here, so its watches may be missing"
+            );
+        }
+        if !unknown_here.is_empty() {
+            payload["elsewhere_note"] = json!(
+                "a watch with no `watch` here is on another machine: `id` asks it and shows the watch whole"
             );
         }
         if !left_out.is_empty() {
@@ -884,7 +920,7 @@ impl ToolExecutor for ScheduleTools {
                     "type": "object",
                     "properties": {
                         "include_completed": {"type": "boolean", "description": "Also list tasks that are over (completed, cancelled, failed, interrupted, ended), in brief: id, title, status, last run and machine. Default `false`."},
-                        "id": {"type": "string", "description": "Show only this task or habit, whole, with its latest receipt, whether or not it is over."}
+                        "id": {"type": "string", "description": "Show only this task or habit, whole, with its latest receipt, whether or not it is over. One that only another machine has is asked for there (`on`), which can take a few minutes; `not_whole` says why it couldn't be."}
                     }
                 }),
             )
@@ -944,7 +980,7 @@ impl ToolExecutor for ScheduleTools {
     ) -> ToolOutcome {
         let result = match call.name.as_str() {
             "schedule_task" => self.schedule_task(&call.input, ctx),
-            "list_scheduled_tasks" => self.list_scheduled_tasks(&call.input),
+            "list_scheduled_tasks" => self.list_scheduled_tasks(call, ctx, cancel),
             "cancel_scheduled_task" => self.cancel_scheduled_task(call, ctx, cancel),
             "run_habit_now" => self.run_habit_now(&call.input, ctx),
             "tune_habit" => self.tune_habit(&call.input, ctx),
