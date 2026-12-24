@@ -129,6 +129,21 @@ fn this_machine_takes_the_vaults_copy_and_leaves_the_vault_alone() {
         assert!(manager.store_from_provider_vault("github-copilot").is_err());
         assert!(kept().contains("gho_synthetic_new"));
     }
+
+    // The vault's record has no place for an integration id, so this machine's stays.
+    #[cfg(not(windows))]
+    {
+        manager
+            .store(
+                "github-copilot",
+                r#"{"token":"gho_synthetic_new","integration_id":"mine"}"#,
+            )
+            .unwrap();
+        *held.lock().unwrap() = Ok(Some("gho_synthetic_newest"));
+        manager.store_from_provider_vault("github-copilot").unwrap();
+        assert!(kept().contains("gho_synthetic_newest"));
+        assert!(kept().contains(r#""integration_id":"mine""#));
+    }
 }
 
 /// A keychain that can't be written, as on a Linux host with no Secret Service.

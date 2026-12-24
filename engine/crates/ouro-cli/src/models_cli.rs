@@ -449,13 +449,22 @@ fn code_and_fix(error: &SwitchError, root: &Path, asked: &Switch) -> (&'static s
             "model_not_offered",
             format!("pick one it lists: `{TOOL_NAME} models --bundle {bundle}`"),
         ),
-        SwitchError::NoCredential { provider } => (
-            "credential_required",
-            format!(
-                "sign in with `ouro auth --agent {} --provider {provider}`, or pipe a key into `{TOOL_NAME} auth --bundle {bundle} --provider {provider} --credential-stdin`, then run the same command again",
-                shell_word(&root.file_stem().unwrap_or_default().to_string_lossy())
-            ),
-        ),
+        SwitchError::NoCredential { provider } => {
+            // The providers `ouro auth` takes for an agent on ouro-v2 (V2_PROVIDERS in cli-exec.ts).
+            let sign_in = match provider.as_str() {
+                "anthropic" | "openai-codex" | "github-copilot" | "minimax" => format!(
+                    "sign in with `ouro auth --agent {} --provider {provider}`, or ",
+                    shell_word(&root.file_stem().unwrap_or_default().to_string_lossy())
+                ),
+                _ => String::new(),
+            };
+            (
+                "credential_required",
+                format!(
+                    "{sign_in}pipe its credential into `{TOOL_NAME} auth --bundle {bundle} --provider {provider} --credential-stdin`, then run the same command again"
+                ),
+            )
+        }
         SwitchError::TestFailed { .. } => (
             "model_test_failed",
             format!(
@@ -563,6 +572,7 @@ mod tests {
             assert!(fix.contains(&format!("`ouro auth --agent x --provider {provider}`, or")));
             assert!(fix.contains(&format!("--provider {provider} --credential-stdin`")));
         }
+        assert!(fix("openai").starts_with("pipe its credential into `ouro-v2 auth"));
     }
 
     #[test]

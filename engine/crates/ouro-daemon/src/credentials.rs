@@ -1064,6 +1064,7 @@ impl CredentialManager {
             self.cache_secret(provider, &secret, None);
             return Ok(CredentialSource::Vault);
         }
+        let secret = self.with_kept_integration(provider, secret);
         self.store(provider, &secret).or_else(|refused| {
             // Lookups go on to the vault when the keychain is known to hold nothing. An older
             // credential there would win, and one that can't be read now may be readable later.
@@ -1078,6 +1079,32 @@ impl CredentialManager {
             }
             Err(refused)
         })
+    }
+
+    /// The vault's Copilot record has no place for an integration id, so the one this machine keeps
+    /// goes on with the new token.
+    fn with_kept_integration(
+        &self,
+        provider: &str,
+        secret: Zeroizing<String>,
+    ) -> Zeroizing<String> {
+        let object = |text: &str| serde_json::from_str::<serde_json::Map<String, Value>>(text).ok();
+        let names = ["integration_id", "integrationId"];
+        let kept = self
+            .keychain
+            .get(&self.service_name(), &Self::item_path(provider))
+            .ok()
+            .flatten()
+            .map(Zeroizing::new)
+            .and_then(|old| object(&old))
+            .and_then(|old| names.iter().find_map(|name| old.get(*name).cloned()));
+        match (kept, object(&secret)) {
+            (Some(id), Some(mut new)) if !names.iter().any(|name| new.contains_key(*name)) => {
+                new.insert(names[0].into(), id);
+                Zeroizing::new(Value::Object(new).to_string())
+            }
+            _ => secret,
+        }
     }
 
     /// Drops what this process remembers of `provider`'s credential, so the next
