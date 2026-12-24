@@ -1043,6 +1043,60 @@ fn a_cut_off_reply_goes_on_until_it_is_whole_and_reaches_its_reader_once() {
     for (i, told) in told.iter().enumerate() {
         assert_eq!(told.contains("on thinking"), i == 2, "{told}");
         assert_eq!(told.contains("exactly where it stopped"), i != 2, "{told}");
+        assert_eq!(
+            told.contains("last words are \"One, two, \"."),
+            i == 1 || i == 2,
+            "{told}"
+        );
+    }
+}
+
+#[test]
+fn a_line_started_again_after_the_cut_reaches_the_reader_once() {
+    let pieces = |list: &[&str], stop| {
+        let text = list.iter().map(|t| ModelEvent::TextDelta((*t).into()));
+        text.chain([ModelEvent::Stop(stop)]).collect::<Vec<_>>()
+    };
+    for (first, again, whole) in [
+        // The line again, and the sentence again.
+        (
+            "1. Bake.\n2. Sear: Brown",
+            ["2. Sear: ", "Brown it."],
+            "1. Bake.\n2. Sear: Brown it.",
+        ),
+        (
+            "Bake it. Then sear",
+            ["Then sear", " it."],
+            "Bake it. Then sear it.",
+        ),
+        // Only the start is the same, a single word, and a whole step that says no more.
+        (
+            "2. Sear: Brown",
+            ["2. Sear: ", "Cook."],
+            "2. Sear: Brown2. Sear: Cook.",
+        ),
+        ("10", ["10", "0"], "10100"),
+        ("2. Sear: Brown", ["2. Sear: ", "Brown"], "2. Sear: Brown"),
+    ] {
+        let rig = Rig::new(Scripted::new(vec![
+            cut(first),
+            pieces(&again, StopReason::EndTurn),
+        ]));
+        let mut streamed = String::new();
+        let mut on_delta = |d: &str| streamed.push_str(d);
+        let observer = TurnObserver {
+            on_delta: Some(&mut on_delta),
+            ..TurnObserver::default()
+        };
+        let mut history = Vec::new();
+        let ask = Message::user_text("go");
+        let out = run_turn_observed(&rig.deps(), &cfg(), &mut history, ask, observer).unwrap();
+        assert!(
+            matches!(&out, TurnOutcome::Completed { text, .. } if text == whole),
+            "{out:?}"
+        );
+        assert_eq!(streamed, whole);
+        assert_eq!(finished_reply(&history[1..]).as_deref(), Some(whole));
     }
 }
 
@@ -1152,7 +1206,7 @@ fn a_cut_call_never_runs_and_the_agent_is_told_why_and_goes_on() {
         }
         let (why, is_error) = answer(&history, "c");
         assert!(is_error && why.contains("output token limit"), "{why}");
-        assert!(why.contains("smaller parts"), "{why}");
+        assert!(why.contains("in parts of half that size"), "{why}");
         assert!(
             why.contains("at 18 characters, ending `{\"text\": \"1. Baste`"),
             "{why}"

@@ -157,11 +157,16 @@ pub fn is_blank(text: &str) -> bool {
     text.trim().is_empty()
 }
 
+/// The last words of a text that was cut, enough to go on from.
+pub(crate) fn tail(text: &str) -> String {
+    let skipped = text.chars().count().saturating_sub(60);
+    text.chars().skip(skipped).collect()
+}
+
 /// What the agent is told about a call the output token limit cut, or `None` for a whole call.
 pub fn cut_off_call(input: &Value) -> Option<String> {
     let got = input.as_str()?;
-    let sent = got.chars().count();
-    let end: String = got.chars().skip(sent.saturating_sub(60)).collect();
+    let (sent, end) = (got.chars().count(), tail(got));
     Some(format!(
         "not run: your step reached its output token limit before this call's arguments were complete, so nothing was run or changed. They were cut at {sent} characters, ending `{end}`. Send it again in parts of half that size or less, one part per step: for a long file, write only its start now, then add each next part with write_file and `append` true. Thinking, text and every call in a step share the one limit."
     ))
