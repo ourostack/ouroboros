@@ -100,7 +100,7 @@ pub use credentials::{
 };
 pub use friend_context::{MAX_FRIEND_CONTEXT_CHARS, build_friend_context};
 pub use hands::mcp_client::{McpClientTools, McpServerEntry, load_bundle_mcp_entries};
-pub use hands::memory_tools::MemoryTools;
+pub use hands::memory_tools::{MemoryTools, parse_promise_ref};
 pub use hands::tools::{DaemonTools, RuntimeIntrospection};
 pub use heart::schedule_tools::{
     HabitRunOutcome as ScheduledHabitRunOutcome, HabitRunner as DaemonHabitRunnerTrait,

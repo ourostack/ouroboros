@@ -9,7 +9,9 @@
 use crate::friend_context::{
     FriendIdentity, FriendRoster, cite, cite_tag, kind_from_label, kind_label,
 };
-use crate::heart::obligations::{ASKED, Keeper, OUTCOMES, close_obligation, keeper};
+use crate::heart::obligations::{
+    ASKED, Keeper, OUTCOMES, PROMISE_KINDS, close_obligation, keeper, title,
+};
 use ouro_arc::{
     ArcError, ArcStore, DEFAULT_MEMORY_LIMIT, KIND_OBLIGATIONS, KIND_OBLIGATIONS_INNER,
     MAX_MEMORY_LIMIT, MEMORY_KINDS, MemoryHit, MemorySearchOptions, Record, day_from_ms,
@@ -162,7 +164,7 @@ fn parse_limit(input: &Value) -> Result<usize, String> {
 }
 
 /// A promise id from a bare id, `obligation:<id>` or a pasted `[obligation:<id> ...]` citation.
-fn parse_promise_ref(raw: &str) -> Result<String, String> {
+pub fn parse_promise_ref(raw: &str) -> Result<String, String> {
     let token = raw
         .trim()
         .trim_start_matches('[')
@@ -175,7 +177,7 @@ fn parse_promise_ref(raw: &str) -> Result<String, String> {
             Some(KIND_OBLIGATIONS | KIND_OBLIGATIONS_INNER) => rest,
             Some(kind) => {
                 return Err(format!(
-                    "`{raw}` cites a {} record, not a promise; track_promise closes obligations only",
+                    "`{raw}` cites a {} record, not a promise",
                     kind_label(kind)
                 ));
             }
@@ -610,19 +612,57 @@ impl MemoryTools {
             "id",
             "the promise id or its `[obligation:<id> ...]` citation",
         )?)?;
-        for kind in crate::heart::obligations::PROMISE_KINDS {
-            if let Some(record) = self
-                .store
-                .get_record(kind, &id)
-                .map_err(|e| e.to_string())?
-            {
-                return Ok((kind, record));
+        self.promise_record(&id)?.ok_or_else(|| {
+            format!(
+                "no promise has id `{id}`; recall_memory with status `open` lists open promises \
+                 and their ids"
+            )
+        })
+    }
+
+    /// The promise `id` names in either lane, and the lane's kind.
+    fn promise_record(&self, id: &str) -> Result<Option<(&'static str, Record)>, String> {
+        for kind in PROMISE_KINDS {
+            if let Some(record) = self.store.get_record(kind, id).map_err(|e| e.to_string())? {
+                return Ok(Some((kind, record)));
             }
         }
-        Err(format!(
-            "no promise has id `{id}`; recall_memory with status `open` lists open promises \
-             and their ids"
-        ))
+        Ok(None)
+    }
+
+    /// One promise whole: its record, what it says, who it is to and how the work that keeps it
+    /// stands. `None` when no promise has `id`. Not redacted: the caller does that.
+    pub fn promise(&self, id: &str) -> Result<Option<Value>, String> {
+        let Some((kind, record)) = self.promise_record(id)? else {
+            return Ok(None);
+        };
+        let body = record.body;
+        let open = ouro_arc::lifecycle_open(kind, &body);
+        let status = body["status"].as_str();
+        let friend = ["owedTo", "origin"]
+            .iter()
+            .find_map(|by| body[*by]["friendId"].as_str())
+            .map(|id| friend_json(&FriendRoster::load(&self.bundle_root).identity_for_turn(id)));
+        let keeping = body["keptBy"].as_str().map(|by| {
+            let (state, how) = match keeper(&self.store, &self.bundle_root, by) {
+                Keeper::Done(evidence) => ("done", evidence),
+                Keeper::Working => ("working", format!("{by}, still under way")),
+                Keeper::Gone(why) => ("gone", why),
+            };
+            json!({"by": by, "state": state, "how": how})
+        });
+        Ok(Some(json!({
+            "id": record.id,
+            "lane": if kind == KIND_OBLIGATIONS_INNER { "inner" } else { "outward" },
+            "kind": kind,
+            "cite": cite_tag(kind, &record.id, status, open, 0),
+            "open": open,
+            "status": status,
+            "promise": title(&body),
+            "friend": friend,
+            "kept_by": keeping,
+            "record": body,
+        })))
     }
 
     /// Closes a promise with its outcome. Closing a closed one corrects its outcome.

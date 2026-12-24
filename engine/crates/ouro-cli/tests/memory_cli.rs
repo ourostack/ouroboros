@@ -249,12 +249,17 @@ fn help_lists_the_three_commands_with_their_words_flags_and_ranges() {
     let obligations = command("obligations");
     assert_eq!(
         obligations["usage"],
-        "ouro-v2 obligations [--bundle <bundle>] [--agent <agent>] [--status pending|closed|all] [--friend <friend>] [--limit <N>]"
+        "ouro-v2 obligations [--bundle <bundle>] [--agent <agent>] [--show <promise-id>] [--status pending|closed|all] [--friend <friend>] [--limit <N>]"
     );
     assert_eq!(obligations["aliases"], json!(["promises"]));
     assert_eq!(obligations["readOnly"], true);
     assert_eq!(obligations["args"], json!([]));
-    for code in ["friend_not_found", "friend_ambiguous", "arc_store_error"] {
+    for code in [
+        "friend_not_found",
+        "friend_ambiguous",
+        "obligation_not_found",
+        "arc_store_error",
+    ] {
         assert!(
             obligations["refusals"]
                 .as_array()
@@ -666,6 +671,141 @@ fn obligations_lists_open_promises_by_default_and_filters_by_status_and_friend()
         next.starts_with("ouro-v2 obligations --status all --limit 25 --bundle "),
         "{next}"
     );
+}
+
+#[test]
+fn obligations_show_gives_one_promise_whole() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = bundle(dir.path());
+    let b = root.to_str().unwrap();
+    let show = |id: &str| call_json(&["obligations", "--show", id, "--bundle", b]);
+
+    let (out, v) = show("obl-coffee");
+    assert_eq!(out.exit, EXIT_ERROR);
+    assert_eq!(v["error"]["code"], "obligation_not_found");
+    let fix = v["error"]["fix"].as_str().unwrap();
+    assert!(fix.contains("ouro-v2 migrate-arc"), "{fix}");
+
+    seed_memory(&root);
+    save_session(&root, "cli", &coffee_chat(), JUN_2026);
+    write(
+        &root,
+        "desk/coffee/order/task.md",
+        "---\nstatus: processing\nupdated: 2026-12-03\n---\n",
+    );
+    let put = |kind: &str, body: Value| {
+        let store = ArcStore::open_bundle(&root).unwrap();
+        store
+            .put_record(kind, body["id"].as_str().unwrap(), &body)
+            .unwrap();
+    };
+
+    // The list leads to it, and it leads to the conversation it was made in.
+    let (_, v) = call_json(&["obligations", "--friend", "jordan", "--bundle", b]);
+    let next = v["next"][0]["command"].as_str().unwrap();
+    assert!(
+        next.starts_with("ouro-v2 obligations --show obl-coffee --bundle "),
+        "{next}"
+    );
+    let text = call(&["obligations", "--show", "obl-coffee", "--bundle", b]);
+    assert_eq!(
+        text.stdout,
+        "[obligation:obl-coffee status=pending]:\n  Promise: Send Jordan the coffee order summary\n  To: Jordan\n  Made: 2026-12-02T09:00:00Z\n  In conversation: cli\n  Due: 2026-12-05T17:00:00Z\n  Kept by: nothing is set to keep it\n  Latest note: sign in with [REDACTED:github]\n"
+    );
+    for id in [
+        "obl-coffee",
+        "obligation:obl-coffee",
+        "[obligation:obl-coffee status=pending]",
+    ] {
+        let (out, v) = show(id);
+        assert_eq!(out.exit, EXIT_DONE);
+        assert_eq!(v["summary"], "promise `obl-coffee`, open");
+        assert_eq!(v["target"]["id"], "obl-coffee");
+        assert_eq!(v["data"]["open"], true);
+        assert_eq!(v["data"]["friend"]["name"], "Jordan");
+        assert_eq!(v["data"]["kept_by"], Value::Null);
+        assert_eq!(v["data"]["record"]["dueAt"], "2026-12-05T17:00:00Z");
+        let next = v["next"][0]["command"].as_str().unwrap();
+        assert!(
+            next.starts_with("ouro-v2 sessions --show cli --bundle "),
+            "{next}"
+        );
+    }
+
+    // What a person asked for: their words, what is left, and how the work stands.
+    let asked = |id: &str, by: &str| {
+        put(
+            "obligations",
+            json!({
+                "id": id,
+                "origin": {"friendId": "sam", "channel": "session", "key": "gone-chat"},
+                "content": "Order coffee",
+                "words": "can you order the coffee\nand cups?",
+                "steps": [{"step": "coffee", "done": "order 12"}, {"step": "cups", "done": null}],
+                "status": "asked",
+                "createdAt": "2026-12-03T09:00:00Z",
+                "keptBy": by,
+            }),
+        );
+        call(&["obligations", "--show", id, "--bundle", b]).stdout
+    };
+    assert_eq!(
+        asked("obl-asked", "coffee/order"),
+        "[obligation:obl-asked status=asked]:\n  Promise: Order coffee\n  Asked for, in their words: can you order the coffee\n    and cups?\n  To: Sam\n  Step done: coffee (order 12)\n  Step left: cups\n  Made: 2026-12-03T09:00:00Z\n  In conversation: gone-chat\n  Kept by: coffee/order, still under way\n"
+    );
+    let gone = asked("obl-lost", "coffee/none");
+    assert!(
+        gone.contains("Kept by: nothing now: coffee/none is not a card on any of my desks\n"),
+        "{gone}"
+    );
+    let (_, v) = show("obl-lost");
+    assert_eq!(v["data"]["kept_by"]["state"], "gone");
+    assert_eq!(v["next"], json!([]), "its conversation is not here");
+
+    // A record brought over from v1 says where the answer went and what proves it.
+    put(
+        "obligations/inner",
+        json!({
+            "id": "1764-old",
+            "origin": {"friendId": "jordan", "channel": "teams", "key": "chat-9"},
+            "delegatedContent": "Compare two roasters",
+            "status": "returned",
+            "createdAt": 1_767_225_600_000_u64,
+            "returnedAt": 1_767_225_660_000_u64,
+            "returnTarget": "direct-originator",
+            "returnEvidenceRef": "message 7",
+        }),
+    );
+    let old = call(&["obligations", "--show", "1764-old", "--bundle", b]);
+    assert_eq!(
+        old.stdout,
+        "[inner-obligation:1764-old status=returned]:\n  Promise: Compare two roasters\n  To: Jordan\n  Made: 2026-01-01T00:00:00Z\n  In conversation: chat-9, on teams\n  Answer goes to: direct originator\n  Delivered: 2026-01-01T00:01:00Z\n  Evidence: message 7\n"
+    );
+    assert_eq!(show("1764-old").1["data"]["open"], false);
+
+    // One that isn't there names the closest, and another kind of record is not a promise.
+    let (out, v) = show("obl-cofee");
+    assert_eq!(out.exit, EXIT_ERROR);
+    assert_eq!(v["error"]["code"], "obligation_not_found");
+    assert_eq!(v["error"]["thing"], "--show obl-cofee");
+    let fix = v["error"]["fix"].as_str().unwrap();
+    assert!(fix.contains("--show obl-coffee --bundle "), "{fix}");
+    let (_, v) = show("nothing-like-it");
+    let valid = v["error"]["valid"].as_array().unwrap();
+    assert_eq!(valid.len(), 6, "{valid:?}");
+    let (_, v) = show("[episode:ep-coffee 2026-12-01]");
+    let problem = v["error"]["problem"].as_str().unwrap();
+    assert!(problem.contains("record, not a promise"), "{problem}");
+    assert_one_line_refusal(
+        &call(&["obligations", "--show", "obl-cofee", "--bundle", b]),
+        EXIT_ERROR,
+    );
+
+    for narrows in [["--status", "all"], ["--friend", "sam"], ["--limit", "2"]] {
+        let mut args = vec!["obligations", "--show", "obl-coffee", "--bundle", b];
+        args.extend(narrows);
+        assert_one_line_refusal(&call(&args), EXIT_USAGE);
+    }
 }
 
 #[test]
