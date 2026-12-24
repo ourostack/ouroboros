@@ -846,6 +846,10 @@ fn answer(
                     " Its plane {tail} is {away:.0} nautical miles from {}.",
                     f.from.airport
                 );
+            } else if !f.left() && !f.cancelled() {
+                says.push_str(
+                    " Where its plane is can't be seen now, so a late one may only show once the airline moves the time.",
+                );
             }
             let held = if f.left() { None } else { src.faa(&f, now) };
             for (event, _) in held.into_iter().flatten().filter(|(_, covers)| *covers) {
@@ -1427,7 +1431,7 @@ mod tests {
             only(url, || flight("scheduled", "12:40", "18:40"))
         });
         let (text, data) = look(&w, &["--from", "TPA"]);
-        assert!(text.starts_with("ZZ12 TPA to SEA: leaves 12:40 UTC (scheduled 12:00 UTC), gate C4; arrives 18:40 UTC (scheduled 18:00 UTC).\n"), "{text}");
+        assert!(text.starts_with("ZZ12 TPA to SEA: leaves 12:40 UTC (scheduled 12:00 UTC), gate C4; arrives 18:40 UTC (scheduled 18:00 UTC). Where its plane is can't be seen now, so"), "{text}");
         let command = data["watch"]["command"].as_str().unwrap();
         assert!(
             command.starts_with("ouro-v2 flight ZZ12 2027-03-04 --from TPA --bundle "),
