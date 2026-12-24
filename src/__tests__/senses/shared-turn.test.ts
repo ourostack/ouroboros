@@ -608,6 +608,15 @@ describe("runSenseTurn", () => {
     expect({ replyingToText: source?.replyingToText, replyingToAuthor: source?.replyingToAuthor }).toEqual({ replyingToText: undefined, replyingToAuthor: undefined, ...want })
   })
 
+  it("tells the model the owner handed this chat to someone, in the owner's words", async () => {
+    mockLoadSession.mockReturnValue({ messages: [], events: [], usage: { inputTokens: 0, outputTokens: 0, reasoningTokens: 0, totalTokens: 0 }, state: {} })
+    const { runSenseTurn } = await import("../../senses/shared-turn")
+    const { buildOrientationFrame } = await import("../../heart/orientation-frame")
+    const handedOver = { by: "Alex", words: "say hi to Sam!" }
+    await runSenseTurn({ agentName: "test-agent", channel: "telegram", sessionKey: "session-123", friendId: "friend-1", userMessage: "something silly", handedOver })
+    expect(buildOrientationFrame({ channel: "telegram", messages: mockHandleInboundTurn.mock.calls[0]![0].messages }).source).toEqual({ kind: "telegram", handedOver })
+  })
+
   it("behaviorally holds the session lease before load through persistence and accepted delivery", async () => {
     const entered = Promise.withResolvers<void>()
     const release = Promise.withResolvers<void>()
@@ -1418,9 +1427,9 @@ describe("runSenseTurn", () => {
     })
     const { runSenseTurn } = await import("../../senses/shared-turn")
     await runSenseTurn({ agentName: "test-agent", channel: "telegram", sessionKey: "telegram:approved", friendId: "friend-1",
-      userMessage: "keep waiting", precommittedIngress: { eventId: ingress.id, reference }, replyingTo: { text: "three cheerleaders episodes are stuck", author: "agent" } })
+      userMessage: "keep waiting", precommittedIngress: { eventId: ingress.id, reference }, handedOver: { by: "Alex", words: "say hi to Sam!" }, replyingTo: { text: "three cheerleaders episodes are stuck", author: "agent" } })
 
-    expect(source).toMatchObject({ replyingToText: "three cheerleaders episodes are stuck", replyingToAuthor: "agent" })
+    expect(source).toMatchObject({ replyingToText: "three cheerleaders episodes are stuck", replyingToAuthor: "agent", handedOver: { by: "Alex", words: "say hi to Sam!" } })
   })
 
   it("refuses precommitted ingress when the session itself is missing", async () => {

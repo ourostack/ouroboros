@@ -873,6 +873,16 @@ describe("orientation frame", () => {
 })
 
 describe("a reply to an earlier message (2026-10-28: \"yes please\" to the book question was taken as a yes to the newer download question)", () => {
+  it("says someone else is reading once the owner hands the chat over, from the newest message only", async () => {
+    const { buildOrientationFrame, renderOrientationFrame, stampHandedOver } = await import("../../heart/orientation-frame")
+    const message = { role: "user" as const, content: "something silly" }
+    stampHandedOver(message, { by: "Alex", words: "say hi to Sam!\nAsk what she wants." })
+    const frame = buildOrientationFrame({ channel: "telegram", messages: [message] })
+    expect(renderOrientationFrame(frame)).toContain(`- who is reading: Alex handed this chat to someone else, who is here now unless Alex says they are back. Alex's words: "say hi to Sam!\\nAsk what she wants."`)
+    expect(frame.actionPolicy.mode).toBe("normal")
+    expect(buildOrientationFrame({ channel: "telegram", messages: [message, { role: "user", content: "back now" }] }).source).toBeUndefined()
+  })
+
   it("frames the replied-to message and reads its options, not the latest message's", async () => {
     const { buildOrientationFrame, renderOrientationFrame, stampReplyingToText } = await import("../../heart/orientation-frame")
     const reply = { role: "user" as const, content: "yes please!!!" }

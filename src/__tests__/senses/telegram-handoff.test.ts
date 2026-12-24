@@ -2,7 +2,7 @@ import * as fs from "node:fs"
 import * as os from "node:os"
 import * as path from "node:path"
 import { describe, expect, it } from "vitest"
-import { foldHeldNotices, isCriticalNoticeKey, OWNER_CHAT_HANDOFF_MS, ownerChatHandedOff, readHeldNotices, readReleasedHeldKeys, recordReleasedHeldKeys, writeHeldNotices } from "../../senses/telegram-handoff"
+import { foldHeldNotices, handoffWordsForMessage, isCriticalNoticeKey, OWNER_CHAT_HANDOFF_MS, ownerChatHandedOff, readHeldNotices, readReleasedHeldKeys, recordReleasedHeldKeys, writeHeldNotices } from "../../senses/telegram-handoff"
 
 const at = Date.parse("2026-10-11T04:27:28.812Z")
 const event = (role: string, content: string, observedAt: string | null = new Date(at).toISOString(), recordedAt = new Date(at).toISOString()) => ({
@@ -33,6 +33,19 @@ describe("ownerChatHandedOff", () => {
   it("is off with no handoff, or when only the Butler said the words", () => {
     expect(ownerChatHandedOff([], at)).toBe(false)
     expect(ownerChatHandedOff([event("user", "what's up?"), event("assistant", "I'll hand you to Ari")], at)).toBe(false)
+  })
+})
+
+describe("handoffWordsForMessage", () => {
+  const words = "I'm passing you over to my wife, Sam. Ask what she's in the mood for."
+  it("gives the owner's own words for the handoff message itself and for what the other person says next", () => {
+    expect(handoffWordsForMessage(words, [], at)).toBe(words)
+    expect(handoffWordsForMessage("something silly", [event("user", words), event("assistant", "Hi Sam!")], at + 60_000)).toBe(words)
+  })
+
+  it("gives nothing once the handoff has lapsed, or when there was none", () => {
+    expect(handoffWordsForMessage("morning", [event("user", words)], at + OWNER_CHAT_HANDOFF_MS)).toBeNull()
+    expect(handoffWordsForMessage("morning", [event("user", "what's up?")], at)).toBeNull()
   })
 })
 
