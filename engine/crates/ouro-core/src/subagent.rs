@@ -271,7 +271,7 @@ fn run_child(
 
 /// `why` a child's own bounds stopped it, with the reply it was in the middle of, if any.
 pub fn stopped_short(why: &str, history: &[Message]) -> String {
-    match crate::turn::cut_off_reply(history) {
+    match crate::turn::mid_reply(history).0 {
         Some(said) => format!("{why}, in the middle of this reply:\n\n{said}"),
         None => why.into(),
     }

@@ -8,7 +8,9 @@
 
 use crate::{Delivered, TurnRequest, deliveries, hands::tools};
 use ouro_arc::ArcStore;
+use ouro_core::message::CUT_OFF_CALL;
 use ouro_core::policy::ApprovalCheckpoint;
+use ouro_core::turn::GO_ON;
 use ouro_core::{ContentBlock, Message, Role};
 
 /// The result of a call that was running when its turn was cut off, with no receipt to say how
@@ -16,9 +18,6 @@ use ouro_core::{ContentBlock, Message, Role};
 const OUTCOME_UNKNOWN: &str = "interrupted: this call was running when the turn was cut off, so \
      it may or may not have finished. If it changes anything, check whether it did before you call \
      it again.";
-
-const GO_ON: &str = "[You were cut off before you finished. The steps you completed are saved \
-     above. Go on from there without repeating them, until they have the reply you owe.]";
 
 const MARK: &str = "turn:";
 
@@ -106,13 +105,14 @@ pub(crate) fn find(
             };
             results.push(match receipt {
                 Some(receipt) => ContentBlock::tool_result(id, receipt, false),
+                None if input.is_null() => ContentBlock::tool_result(id, CUT_OFF_CALL, true),
                 None => ContentBlock::tool_result(id, OUTCOME_UNKNOWN, true),
             });
         }
         history.insert(at + 1, Message::user(results));
         end += 1;
     }
-    if let Some(reply) = ouro_core::turn::finished_reply(&history[latest + 1..end]) {
+    if let Some(reply) = ouro_core::turn::finished_reply(&history[start + 1..end]) {
         return Ok(Found::Reply(reply));
     }
     // Other turns ran in this conversation since: say which message this is about.
@@ -228,6 +228,28 @@ mod tests {
         ));
         assert_eq!(history[3].content.len(), 1, "its call is answered in place");
         assert_eq!(history.len(), 6);
+    }
+
+    #[test]
+    fn a_turn_resumed_in_a_cut_reply_answers_with_all_of_it_and_a_cut_call_did_not_run() {
+        let (_dir, store) = store();
+        let mut history = vec![
+            opening("book it", "k"),
+            Message::assistant_text("Book"),
+            Message::user_text(ouro_core::turn::CONTINUE_PROMPT),
+            opening(GO_ON, "k"),
+            Message::assistant_text("ed."),
+        ];
+        assert!(matches!(
+            found(&store, &mut history),
+            Found::Reply(text) if text == "Booked."
+        ));
+        let mut history = vec![opening("book it", "k"), call("call_0", "note", Value::Null)];
+        assert!(matches!(found(&store, &mut history), Found::Steps { .. }));
+        assert_eq!(
+            history[2].content,
+            [ContentBlock::tool_result("call_0", CUT_OFF_CALL, true)]
+        );
     }
 
     #[test]
