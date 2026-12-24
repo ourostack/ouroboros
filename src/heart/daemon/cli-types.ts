@@ -64,7 +64,7 @@ export type OuroCliCommand =
   | { kind: "vault.config.set"; agent?: string; key: string; value?: string; valueFile?: string; scope?: RuntimeConfigScope }
   | { kind: "vault.config.status"; agent?: string; scope?: RuntimeConfigStatusScope }
   | { kind: "vault.copies-key"; agent?: string; fresh?: boolean }
-  | { kind: "vault.share"; agent?: string; item: string }
+  | { kind: "vault.share"; agent?: string; item: string; website?: string; name?: string }
   | { kind: "vault.shared-login"; agent?: string; item?: string }
   | { kind: "vault.provider-credential"; agent?: string; saveFrom?: string }
   | { kind: "vault.a2a-key"; agent?: string; did?: string; saveFrom?: string }

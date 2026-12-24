@@ -25,10 +25,30 @@ import {
   storeVaultUnlockSecret,
 } from "./vault-unlock"
 
+/** The full address of a website, or undefined when `value` isn't one. */
+export function websiteUrl(value: string): string | undefined {
+  try {
+    const url = new URL(value.includes("://") ? value : `https://${value}`)
+    return /^https?:$/.test(url.protocol) && url.hostname.includes(".") ? url.href : undefined
+  } catch {
+    return undefined
+  }
+}
+
+/** {@link websiteUrl} of a website someone gave, refused when it isn't one. */
+export function givenWebsite(value: string | undefined): string | undefined {
+  if (value === undefined) return undefined
+  const url = websiteUrl(value)
+  if (!url) throw new Error(`"${value}" is not a website. Give the sign-in page or site, such as https://www.starlink.com. Nothing was saved.`)
+  return url
+}
+
 export interface CredentialMeta {
   domain: string
   username?: string
   notes?: string
+  /** The site it signs in to, when one was saved. */
+  website?: string
   createdAt: string
 }
 
@@ -36,7 +56,8 @@ export interface CredentialStore {
   get(domain: string): Promise<CredentialMeta | null>
   /** INTERNAL ONLY — used by credential gateways to inject secrets into requests. */
   getRawSecret(domain: string, field: string): Promise<string>
-  store(domain: string, data: { username?: string; password: string; notes?: string }): Promise<void>
+  /** Without a `website`, an item already there keeps its own. */
+  store(domain: string, data: { username?: string; password: string; notes?: string; website?: string }): Promise<void>
   list(): Promise<CredentialMeta[]>
   delete(domain: string): Promise<boolean>
   isReady(): boolean

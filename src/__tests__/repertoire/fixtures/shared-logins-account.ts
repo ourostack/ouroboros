@@ -102,8 +102,9 @@ export function fakeBitwarden(account: SyntheticAccount, options: { sync?: unkno
         }
         const body = init.body ? JSON.parse(init.body) as Record<string, unknown> : {}
         if (init.method === "POST" && pathname === "/api/ciphers/create") {
-          save("created-1", body.cipher as object)
-          return json(200, { id: "created-1" })
+          const id = `created-${account.sync.ciphers.length}`
+          save(id, body.cipher as object)
+          return json(200, { id })
         }
         if (init.method === "PUT" && pathname.startsWith("/api/ciphers/")) {
           const id = pathname.slice("/api/ciphers/".length)

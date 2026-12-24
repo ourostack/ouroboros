@@ -13,6 +13,10 @@ use std::sync::{Arc, Mutex};
 const ASK_AGAIN: &str =
     "Ask again with an item's name, or a login's host, to get its password or fields.";
 
+/// The custom field on an agent's copy that says which agent and item it came from, so a person may
+/// rename the copy. `ouro vault share` writes it.
+const SOURCE_FIELD: &str = "Shared from";
+
 impl AgentVault {
     /// With an empty `login`, every shared item without its secrets, and who shares them. Else the
     /// one item of that name, or login for that site, with all its fields. As JSON.
@@ -201,7 +205,12 @@ fn find(items: &Items, asked: &str, account: &str) -> Result<String, VaultError>
         .iter()
         .filter(|(item, said)| {
             let names = [item.name.trim().to_owned(), label(item, said)];
-            names.iter().any(|name| name.to_lowercase() == wanted)
+            let source = item.fields.iter().find(|(name, _)| name == SOURCE_FIELD);
+            let source = source.map(|(_, value)| value.to_string());
+            names
+                .into_iter()
+                .chain(source)
+                .any(|name| name.to_lowercase() == wanted)
         })
         .collect();
     if found.is_empty()
@@ -224,6 +233,11 @@ fn find(items: &Items, asked: &str, account: &str) -> Result<String, VaultError>
         let secrets = secrets.into_iter().filter_map(|(n, s)| Some((n, s?)));
         for (name, secret) in fields.map(|(n, s)| (*n, s)).chain(secrets) {
             said[name] = json!(**secret);
+        }
+        for (name, value) in &item.fields {
+            if name != SOURCE_FIELD {
+                said["fields"][name] = json!(**value);
+            }
         }
         return Ok(pretty(&said));
     }

@@ -29,6 +29,8 @@ export interface NativeVaultItem {
   login?: { username?: string; password?: string; uris?: Array<{ uri: string }> }
   /** A card's or identity's kind, and the fields it has; set only on organization items. */
   details?: { kind: "card" | "identity"; fields: Record<string, string> }
+  /** The custom fields a person sees under the login, hidden ones included; set only on organization items. */
+  fields?: Array<{ name: string; value: string }>
   notes?: string | null
   revisionDate?: string
   /** Set only on organization items, which only an `organizations` read returns. */
@@ -239,7 +241,7 @@ export function decryptSyncItems(sync: unknown, userKey: Buffer, options: { orga
               },
             }
           : {}),
-        ...(orgKeys ? decryptDetails(cipher, key) : {}),
+        ...(orgKeys ? { ...decryptDetails(cipher, key), fields: decryptFields(cipher, key) } : {}),
         notes: decryptText(field(cipher, "notes"), key) ?? null,
         revisionDate: stringField(cipher, "revisionDate"),
         ...(orgKeys ? { organizationId } : {}),
@@ -266,6 +268,14 @@ function decryptDetails(cipher: unknown, key: Buffer): Pick<NativeVaultItem, "de
     return { details: { kind, fields: Object.fromEntries(fields) as Record<string, string> } }
   }
   return {}
+}
+
+function decryptFields(cipher: unknown, key: Buffer): Array<{ name: string; value: string }> {
+  const fields = field(cipher, "fields")
+  return (Array.isArray(fields) ? fields : []).flatMap((entry) => {
+    const name = decryptText(field(entry, "name"), key)
+    return name === undefined ? [] : [{ name, value: decryptText(field(entry, "value"), key) ?? "" }]
+  })
 }
 
 /** The collections in a sync whose organization key is known. */
@@ -324,6 +334,8 @@ export interface NativeLoginWrite {
   notes: string | null
   /** Left out, an update keeps the item's own addresses. */
   uri?: string
+  /** Custom fields to set by name; an update keeps the item's others. */
+  fields?: Array<{ name: string; value: string; hidden: boolean }>
 }
 
 /** The user id (`sub`) in a JWT access token, or null when the token is not a JWT. */
@@ -498,8 +510,16 @@ export class NativeVaultReader {
       const baseKey = orgKey ?? session.userKey
       const key = itemKeyString ? decryptKey(itemKeyString, baseKey, "item key") : baseKey
       const login = field(existing, "login")
+      const kept = field(existing, "fields")
+      const isKept = (entry: unknown) => !write.fields!.some(({ name }) => name === decryptText(field(entry, "name"), key))
       const body: Json = {
         ...(existing ? Object.fromEntries(PRESERVED_CIPHER_FIELDS.map((name) => [name, field(existing, name) ?? null])) : { folderId: null, favorite: false, reprompt: 0, fields: null, passwordHistory: null }),
+        ...(write.fields ? {
+          fields: [
+            ...(Array.isArray(kept) ? kept.filter(isKept) : []),
+            ...write.fields.map(({ name, value, hidden }) => ({ type: hidden ? 1 : 0, name: encryptCipherString(name, key), value: encryptCipherString(value, key), linkedId: null })),
+          ],
+        } : {}),
         type: 1,
         organizationId: organizationId ?? null,
         key: itemKeyString ?? null,
@@ -509,7 +529,8 @@ export class NativeVaultReader {
           ...(login && typeof login === "object" ? (login as Json) : {}),
           username: encryptCipherString(write.username, key),
           password: encryptCipherString(write.password, key),
-          ...(write.uri === undefined ? {} : { uris: [{ uri: encryptCipherString(write.uri, key), match: null }] }),
+          // Bitwarden's apps drop an address without its checksum from an item that has its own key.
+          ...(write.uri === undefined ? {} : { uris: [{ uri: encryptCipherString(write.uri, key), uriChecksum: encryptCipherString(crypto.createHash("sha256").update(write.uri).digest("base64"), key), match: null }] }),
         },
         encryptedFor: session.userId,
         lastKnownRevisionDate: existing ? stringField(existing, "revisionDate") ?? null : null,

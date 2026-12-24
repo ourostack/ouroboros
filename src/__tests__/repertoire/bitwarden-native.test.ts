@@ -395,6 +395,7 @@ describe("NativeVaultReader writes", () => {
     expect(decrypt(body.login.username, keys.userKey)).toBe("github-copilot")
     expect(decrypt(body.login.password, keys.userKey)).toBe("{\"pool\":1}")
     expect(decrypt(body.login.uris[0].uri, keys.userKey)).toBe("https://providers/github-copilot")
+    expect(decrypt(body.login.uris[0].uriChecksum, keys.userKey)).toBe(crypto.createHash("sha256").update("https://providers/github-copilot").digest("base64"))
     expect(server.calls.filter((call) => call.startsWith("/api/sync"))).toHaveLength(0)
   })
 

@@ -34,7 +34,7 @@ export const PARSER_FLAGS: readonly string[] = [
   "--silent-consent", "--since", "--socket", "--source", "--state", "--status", "--store", "--strict", "--summary",
   "--surface", "--switch", "--task", "--template", "--test", "--text", "--title", "--to", "--tool", "--topic", "--track", "--trigger",
   "--trust", "--trust-gateway", "--ttl-minutes", "--type", "--uid", "--unattended", "--upstream", "--use", "--username",
-  "--v1", "--value", "--value-file", "--verify", "--version", "--web", "--which", "--workbench-mcp", "--worker-idle-minutes", "--yes"
+  "--v1", "--value", "--value-file", "--verify", "--version", "--web", "--website", "--which", "--workbench-mcp", "--worker-idle-minutes", "--yes"
 ];
 
 /** The error codes the gate raises, as the commands' Ouro AX cards name them. */

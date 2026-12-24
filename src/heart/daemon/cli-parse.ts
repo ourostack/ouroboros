@@ -335,7 +335,7 @@ export function usage(): string {
     "  ouro vault config set [--agent <name>] --key <path> [--value <value> | --value-file <path>] [--scope agent|machine]",
     "  ouro vault config status [--agent <name>] [--scope agent|machine|all]",
     "  ouro vault copies-key [--agent <name>] [--new]",
-    "  ouro vault share [--agent <name>] --item <path>",
+    "  ouro vault share [--agent <name>] --item <path> [--website <url>] [--name <name>]",
     "  ouro vault shared-login [--agent <name>] [--item <name or host>]",
     "  ouro vault provider-credential [--agent <name>] [--save-from <file>]",
     "  ouro vault a2a-key [--agent <name>] (--did <did> | --save-from <file>)",
@@ -1204,9 +1204,11 @@ function parseVaultEscrowCommand(args: string[]): OuroCliCommand {
 
 function parseVaultShareCommand(args: string[]): OuroCliCommand {
   const { agent, rest } = extractAgentFlag(args)
-  const item = rest[0] === "--item" ? rest[1]?.trim() : undefined
-  if (!item || rest.length > 2) throw new Error("Usage: ouro vault share [--agent <name>] --item <path>")
-  return { kind: "vault.share", ...(agent ? { agent } : {}), item }
+  const given: Record<string, string> = {}
+  for (let i = 0; i < rest.length; i += 2) given[rest[i]!] = rest[i + 1]?.trim() ?? ""
+  const { "--item": item, "--website": website, "--name": name, ...unknown } = given
+  if (!item || website === "" || name === "" || Object.keys(unknown).length > 0) throw new Error("Usage: ouro vault share [--agent <name>] --item <path> [--website <url>] [--name <name>]")
+  return { kind: "vault.share", ...(agent ? { agent } : {}), item, ...(website ? { website } : {}), ...(name ? { name } : {}) }
 }
 
 function parseVaultProviderCredentialCommand(args: string[]): OuroCliCommand {
