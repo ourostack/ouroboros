@@ -103,14 +103,9 @@ pub(crate) fn report(daemon: &Daemon, agent: &str, probe: bool) -> Value {
     if !readable.is_empty() {
         data["vault_provider_copies"] = json!(readable);
     }
-    if probe && login_password_unverified() {
-        custody.push(Diagnostic::new(
-            Severity::Error,
-            "custody_login_password_unverified",
-            "macOS auto-login is configured, but this session does not prove that its password unlocks the login keychain",
-            RepairActor::HumanRequired,
-            "verify the current login password against the login keychain using macOS before relying on unattended login; do not change either password to run this check",
-        ));
+    #[cfg(target_os = "macos")]
+    if probe && let Some(finding) = login_custody() {
+        custody.push(finding);
     }
     use ouro_daemon::senses::peers::this_kvm;
     let unread = crate::user_home_dir()
@@ -401,16 +396,159 @@ fn keychain_has_vault_unlock(account: &str) -> bool {
             .is_ok_and(|out| out.status.success())
 }
 
-fn login_password_unverified() -> bool {
-    cfg!(target_os = "macos")
-        && std::process::Command::new("/usr/bin/defaults")
-            .args([
-                "read",
-                "/Library/Preferences/com.apple.loginwindow",
-                "autoLoginUser",
-            ])
+const LOGIN_UNVERIFIED: &str = "custody_login_password_unverified";
+// Earlier doctors keyed this finding by its exact words. The dates are evidence about it.
+const LOGIN_WARNING: &str = "macOS auto-login is configured, but this session does not prove that its password unlocks the login keychain";
+
+#[cfg(any(test, target_os = "macos"))]
+struct LoginDates {
+    created: u64,
+    /// Birth and last metadata change in Unix seconds. Neither dates a rename.
+    renamed: Vec<(u64, u64)>,
+}
+
+#[cfg(any(test, target_os = "macos"))]
+fn login_finding(
+    auto: &[u8],
+    account: Option<&[u8]>,
+    boot: Option<u64>,
+    now: u64,
+    dates: impl FnOnce() -> Option<LoginDates>,
+) -> Diagnostic {
+    let history = || {
+        let boot = boot.filter(|&t| t > 0 && t < now && account == Some(auto))?;
+        let LoginDates { created, renamed } = dates()?;
+        // Boot is only known to the second. A tie cannot establish the order.
+        if created == 0 || created == boot || created > now {
+            return None;
+        }
+        let mut changed = false;
+        for (birth, change) in renamed {
+            if birth == 0
+                || birth >= boot
+                || change < birth
+                || change == boot
+                || change > now
+                || (created > boot && change > created)
+            {
+                return None;
+            }
+            changed |= change > boot;
+        }
+        Some(if created < boot {
+            "The current login keychain file predates the last restart"
+        } else if changed {
+            "The login keychain may have been replaced. Since restart, the current file was created and an older renamed file's metadata changed"
+        } else {
+            "No restart since the current login keychain file was created"
+        })
+    };
+    let evidence = history().unwrap_or("The login keychain's restart history is unknown");
+    Diagnostic::new(
+        Severity::Error,
+        LOGIN_UNVERIFIED,
+        format!("{LOGIN_WARNING}. {evidence}"),
+        RepairActor::HumanRequired,
+        "verify the current login password against the login keychain using macOS before relying on unattended login; do not change either password to run this check",
+    )
+}
+
+#[cfg(any(test, target_os = "macos"))]
+fn renamed_login(name: &str) -> bool {
+    let Some(stem) = name
+        .strip_suffix(".keychain-db")
+        .or_else(|| name.strip_suffix(".keychain"))
+    else {
+        return false;
+    };
+    stem.strip_prefix("login_renamed_")
+        .or_else(|| stem.strip_prefix("login_renamed"))
+        .is_some_and(|n| {
+            !n.is_empty() && !n.starts_with('0') && n.bytes().all(|b| b.is_ascii_digit())
+        })
+}
+
+#[cfg(target_os = "macos")]
+fn login_dates(account: &[u8]) -> Option<LoginDates> {
+    use std::os::unix::fs::MetadataExt;
+    let home = crate::user_home_dir()?;
+    if home.parent()? != std::path::Path::new("/Users")
+        || home.file_name()?.as_encoded_bytes() != account
+    {
+        return None;
+    }
+    let library = home.join("Library");
+    let dir = library.join("Keychains");
+    for path in [&home, &library, &dir] {
+        if !path.symlink_metadata().ok()?.is_dir() {
+            return None;
+        }
+    }
+    let mut current = None;
+    let mut renamed = Vec::new();
+    for item in std::fs::read_dir(dir).ok()? {
+        let item = item.ok()?;
+        let name = item.file_name();
+        let Some(name) = name.to_str() else { continue };
+        let login = matches!(name, "login.keychain-db" | "login.keychain");
+        if !login && !renamed_login(name) {
+            continue;
+        }
+        let meta = item.path().symlink_metadata().ok()?;
+        if !meta.is_file() {
+            return None;
+        }
+        let birth = meta
+            .created()
+            .ok()?
+            .duration_since(std::time::UNIX_EPOCH)
+            .ok()?
+            .as_secs();
+        if login {
+            if current.replace(birth).is_some() {
+                return None;
+            }
+        } else {
+            renamed.push((birth, u64::try_from(meta.ctime()).ok()?));
+        }
+    }
+    Some(LoginDates {
+        created: current?,
+        renamed,
+    })
+}
+
+#[cfg(target_os = "macos")]
+fn login_custody() -> Option<Diagnostic> {
+    let read = |program: &str, args: &[&str]| {
+        let out = std::process::Command::new(program)
+            .args(args)
             .output()
-            .is_ok_and(|out| out.status.success() && !out.stdout.trim_ascii().is_empty())
+            .ok()?;
+        out.status.success().then_some(out.stdout)
+    };
+    let configured = read(
+        "/usr/bin/defaults",
+        &[
+            "read",
+            "/Library/Preferences/com.apple.loginwindow",
+            "autoLoginUser",
+        ],
+    )?;
+    let auto = configured.trim_ascii();
+    if auto.is_empty() {
+        return None;
+    }
+    let user = read("/usr/bin/id", &["-un"]);
+    let boot =
+        ouro_daemon::booted_at().and_then(|at| at.duration_since(std::time::UNIX_EPOCH).ok());
+    Some(login_finding(
+        auto,
+        user.as_deref().map(|name| name.trim_ascii()),
+        boot.map(|d| d.as_secs()),
+        crate::doctor_tell::now_ms() / 1000,
+        || login_dates(auto),
+    ))
 }
 
 /// Asks each green sense for its live round trip (`sense.probe`; a Teams bot credential
@@ -480,6 +618,7 @@ pub(crate) struct Line {
     /// Part of this area couldn't be read or proven, so a problem missing from it may still be
     /// there. Such a line that is `ok` prints as `unproven`, not `green`.
     pub unread: bool,
+    pub owner: Option<crate::doctor_fleet::Owner>,
 }
 
 impl Line {
@@ -506,8 +645,18 @@ impl Line {
         }
     }
 
+    pub(crate) fn owner_note(&self) -> String {
+        self.owner
+            .as_ref()
+            .map_or_else(String::new, crate::doctor_fleet::Owner::note)
+    }
+
     pub fn to_json(&self) -> Value {
-        json!({"area": self.area, "ok": self.ok, "says": self.says, "fix": self.fix, "actor": self.actor, "problem": self.problem, "unread": self.unread})
+        let mut line = json!({"area": self.area, "ok": self.ok, "says": self.says, "fix": self.fix, "actor": self.actor, "problem": self.problem, "unread": self.unread});
+        if let Some(owner) = &self.owner {
+            line["owner"] = json!(owner);
+        }
+        line
     }
 }
 
@@ -1535,7 +1684,10 @@ pub(crate) fn lines(data: &Value) -> Vec<Line> {
             .iter()
             .filter(finding)
             .filter(|d| custody(d))
-            .map(|d| Line::red("custody", d)),
+            .map(|d| Line {
+                problem: (d["code"] == LOGIN_UNVERIFIED).then(|| LOGIN_WARNING.into()),
+                ..Line::red("custody", d)
+            }),
     );
     if let Some(providers) = data["vault_provider_copies"].as_array() {
         out.push(Line::green(
@@ -1690,6 +1842,7 @@ pub(crate) fn lines(data: &Value) -> Vec<Line> {
                 actor: update["actor"].as_str().map(str::to_string),
                 problem: update["problem"].as_str().map(str::to_string),
                 unread: update["unread"] == true,
+                owner: None,
             });
         }
     }
@@ -1733,6 +1886,7 @@ pub(crate) fn row(l: &Line, width: usize) -> String {
         let actor = l.actor.as_deref().unwrap_or("agent-runnable");
         row.push_str(&format!(". Fix ({actor}): {fix}"));
     }
+    row.push_str(&l.owner_note());
     row
 }
 
@@ -2032,6 +2186,70 @@ mod tests {
             missing(json!([])),
             (false, "not here yet".into(), "run `ouro-v2 restart`".into())
         );
+    }
+
+    #[test]
+    fn login_dates_distinguish_restart_evidence_without_clearing_or_repeating_the_old_warning() {
+        use crate::doctor_fleet::Member;
+        let member = Member::for_self("one", Some("/unused"), None, &[]);
+        let old = "one custody: macOS auto-login is configured, but this session does not prove that its password unlocks the login keychain";
+        let told = std::collections::BTreeMap::from([(old.to_string(), old.to_string())]);
+        for (created, renamed, expected) in [
+            (10, vec![], "predates the last restart"),
+            (30, vec![(10, 22)], "may have been replaced"),
+            (30, vec![], "No restart since"),
+            (30, vec![(10, 15)], "No restart since"),
+            (30, vec![(10, 20)], "unknown"),
+            (30, vec![(10, 35)], "unknown"),
+            (30, vec![(10, 55)], "unknown"),
+            (20, vec![], "unknown"),
+            (55, vec![], "unknown"),
+        ] {
+            let finding = login_finding(b"local", Some(b"local"), Some(20), 40, || {
+                Some(LoginDates { created, renamed })
+            });
+            let data = json!({"lanes": {}, "diagnostics": [finding]});
+            let result = vec![(member.clone(), lines(&data))];
+            let line = result[0].1.iter().find(|l| l.area == "custody").unwrap();
+            assert!(!line.ok);
+            assert_eq!(line.actor.as_deref(), Some("human-required"));
+            assert!(line.says.contains(expected), "{}", line.says);
+            assert!(line.says.contains("does not prove"));
+            assert!(line.fix.as_deref().unwrap().contains("do not change"));
+            let (new, cleared) = crate::doctor_tell::news(&result, &told);
+            assert!(new.is_empty() && cleared.is_empty(), "{new:?} {cleared:?}");
+        }
+    }
+
+    #[test]
+    fn login_history_does_not_guess_the_account_boot_or_file() {
+        for (local, boot) in [
+            (None, Some(20)),
+            (Some(b"other".as_slice()), Some(20)),
+            (Some(b"local".as_slice()), None),
+            (Some(b"local".as_slice()), Some(0)),
+            (Some(b"local".as_slice()), Some(45)),
+        ] {
+            let finding = login_finding(b"local", local, boot, 40, || unreachable!());
+            assert!(finding.message.contains("unknown"));
+            assert!(!finding.message.contains("other"));
+        }
+        assert!(
+            login_finding(b"local", Some(b"local"), Some(20), 40, || None)
+                .message
+                .contains("unknown")
+        );
+        for name in ["login_renamed_1.keychain-db", "login_renamed2.keychain"] {
+            assert!(renamed_login(name));
+        }
+        for name in [
+            "login.keychain-db",
+            "login_renamed_.keychain",
+            "login_renamed_1.keychain-db.bak",
+            "other_renamed_1.keychain",
+        ] {
+            assert!(!renamed_login(name));
+        }
     }
 
     #[test]
