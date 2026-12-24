@@ -353,7 +353,7 @@ fn a_recovery_turn_quotes_the_chats_other_owed_messages_and_answers_by_default()
 #[test]
 fn a_later_turn_in_the_chat_is_shown_its_owed_messages_and_answers_them() {
     let (runner, seen) = model(|req| {
-        if req.text.starts_with("please break") || req.clean_context {
+        if !req.text.starts_with("[harness: owed]") || req.clean_context {
             TurnReply::Failed {
                 retryable: false,
                 outage: false,
@@ -365,7 +365,11 @@ fn a_later_turn_in_the_chat_is_shown_its_owed_messages_and_answers_them() {
     });
     let d = start(None, "v1", runner, T15);
     let (client, rec) = connected(&d);
-    send(&d, &client, &in_group("e1", "juno-ext", "please break"));
+    // Written in a thread, which its answer goes back to.
+    let mut first = in_group("e1", "juno-ext", "please break");
+    first.transport_meta["message_id"] = json!("m1");
+    first.transport_meta["reply_to"] = json!({"message_id": "m0"});
+    send(&d, &client, &first);
     assert_eq!(owed(&d), [(GROUP.to_string(), 1)]);
     d.clock.advance(5 * 60_000);
     send(&d, &client, &in_group("e2", "juno-ext", "hello again"));
@@ -375,7 +379,8 @@ fn a_later_turn_in_the_chat_is_shown_its_owed_messages_and_answers_them() {
     assert!(
         last.starts_with(
             "[harness: owed] Before the message below, these earlier messages in this chat never \
-             got an answer that is known to have arrived:\n- 5 min ago, juno:\n  > please break\n"
+             got an answer that is known to have arrived:\n- 5 min ago, juno:\n  > [message m1, replying to message m0]\n  \
+             > please break\n"
         ),
         "{last}"
     );

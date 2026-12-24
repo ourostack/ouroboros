@@ -10,7 +10,7 @@ use ouro_core::{
     ToolOutcome, Trust,
 };
 use ouro_mind::prompt::neutralize_turn_context_tags;
-use ouro_sense_host::host::{Host, OWED_WINDOW_MS};
+use ouro_sense_host::host::{Host, OWED_WINDOW_MS, split_headings};
 use ouro_sense_host::runner::ReplyTo;
 use ouro_sense_sdk::ActionName;
 use serde_json::{Value, json};
@@ -43,6 +43,8 @@ pub(crate) struct Rest {
 /// A reminder for this turn only. Nothing here settles the host's recovery journal.
 pub(crate) struct Owed {
     message_id: Option<String>,
+    /// Every message a burst joined, by the headings the host gave them.
+    joined: Vec<String>,
     inbound_key: Option<String>,
     text: String,
     ambiguous: bool,
@@ -63,11 +65,13 @@ impl Owed {
         who: &str,
         text: &str,
     ) -> Self {
+        let (joined, text) = split_headings(text);
         Self {
             message_id,
+            joined,
             inbound_key,
             text: format!("{who}: {text}"),
-            // The host joins a burst with newlines and gives it only the newest message's id.
+            // The host joins a burst with newlines.
             ambiguous: text.trim().contains('\n') || text.matches(['?', '？']).nth(1).is_some(),
             reply: Reply::None,
         }
@@ -225,7 +229,10 @@ impl Rest {
         };
         let mut owed = self.owed.lock().unwrap_or_else(PoisonError::into_inner);
         owed.retain_mut(|m| {
-            if to.in_reply_to.is_some() && to.in_reply_to != m.message_id.as_deref() {
+            if let Some(id) = to.in_reply_to
+                && m.message_id.as_deref() != Some(id)
+                && !m.joined.iter().any(|joined| joined == id)
+            {
                 return true;
             }
             // A top-level message may be a progress note. Even a linked reply identifies

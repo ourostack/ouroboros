@@ -731,6 +731,19 @@ fn rest_after_an_inline_reply_to_the_last_message_of_a_burst_keeps_the_question(
 }
 
 #[test]
+fn rest_after_answering_a_message_in_its_thread_owes_it_no_more() {
+    let send =
+        json!({"sense":"imessage","conversation_id":CHAT,"text":"At six.","in_reply_to":"m1"});
+    let asked = "[message m1, replying to you: \"Dinner? Lunch?\" (message a1)]\nWhen is dinner?";
+    let alone = rest_after(&World::new(), "m1", asked, vec![send.clone()]);
+    assert!(!alone.contains("When is dinner"), "{alone}");
+    // With a second message in the same turn, whose id is the turn's.
+    let both = format!("{asked}\n[message m2]\nthanks!");
+    let both = rest_after(&World::new(), "m2", &both, vec![send]);
+    assert!(!both.contains("still owed"), "{both}");
+}
+
+#[test]
 fn rest_after_a_question_redacts_the_whole_value_before_cutting_the_excerpt() {
     let w = World::new();
     let value = "sensitive-placeholder-for-testing";

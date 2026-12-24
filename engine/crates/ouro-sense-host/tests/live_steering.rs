@@ -238,6 +238,7 @@ fn a_follow_up_reaches_the_running_turn_before_its_next_step() {
     // The turn is in its first step: the lookup is running and the booking is next.
     gate.wait_reached(1);
     let mut follow_up = steering(dm("k2", "just compare prices, don't book"));
+    follow_up.transport_meta["message_id"] = json!("m8");
     follow_up.transport_meta["reply_to"] = json!({"message_id": "m7", "text": "the 7pm slot"});
     client.send_inbound(&follow_up).unwrap();
 
@@ -253,8 +254,8 @@ fn a_follow_up_reaches_the_running_turn_before_its_next_step() {
     assert!(rig.host.wait_idle(T));
     // The model saw the guidance, framed like the person's own message, in its next step;
     // the booking it had planned never ran.
-    let heard =
-        "[replying to a message: \"the 7pm slot\" (message m7)]\njust compare prices, don't book";
+    let heard = "[message m8, replying to a message: \"the 7pm slot\" (message m7)]\n\
+                 just compare prices, don't book";
     assert_eq!(model.call_count(), 2);
     assert_eq!(rec.texts(), vec![format!("re-planned with: {heard}")]);
     assert_eq!(*tools.ran.lock().unwrap(), vec!["lookup".to_string()]);
@@ -1320,7 +1321,8 @@ fn a_quick_correction_is_part_of_the_message_it_corrects() {
     let texts = rec.texts();
     assert_eq!(texts.len(), 1, "one turn, one reply: {texts:?}");
     let at = |what: &str| texts[0].find(what).unwrap_or_else(|| panic!("{texts:?}"));
-    assert!(at("flight is 1") < at("**4"));
+    // Each keeps its own id, so each can be answered where it was written.
+    assert!(at("[message m1]\nalso") < at("[message m2]\n**4"));
     assert!(texts[0].contains("a.heic") && texts[0].contains("b.heic"));
     for key in ["b1", "b2"] {
         let key = format!("chat:chat-dm:{key}");

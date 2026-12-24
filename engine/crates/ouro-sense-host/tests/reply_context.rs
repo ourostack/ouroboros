@@ -126,11 +126,14 @@ const DM: &str = "iMessage;-;dana";
 fn a_reply_to_the_agents_message_quotes_it() {
     let chat = Chat::open("Pasta at 7, or tacos?");
     chat.say(DM, "dana-ext", "in-1", "what's for dinner?", json!({}));
-    chat.reply(DM, "dana-ext", "in-2", "tacos!", "sent-1");
-    assert_eq!(
-        chat.last(),
-        "[replying to you: \"Pasta at 7, or tacos?\" (message sent-1)]\ntacos!"
-    );
+    // With its own id, which answers it in the same thread, and whether it is an edit.
+    let mut meta = json!({"message_id": "in-2", "reply_to": {"message_id": "sent-1"}});
+    chat.say(DM, "dana-ext", "in-2", "tacos!", meta.clone());
+    let quoted = "replying to you: \"Pasta at 7, or tacos?\" (message sent-1)]\ntacos!";
+    assert_eq!(chat.last(), format!("[message in-2, {quoted}"));
+    meta["edited"] = json!(true);
+    chat.say(DM, "dana-ext", "in-2-edit", "tacos!", meta);
+    assert_eq!(chat.last(), format!("[message in-2, edited, {quoted}"));
     // To a photo in it, or a later part of it.
     chat.reply(DM, "dana-ext", "in-3", "tacos!", "sent-1b");
     assert_eq!(
