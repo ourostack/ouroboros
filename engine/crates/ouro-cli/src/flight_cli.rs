@@ -739,7 +739,7 @@ fn watch_call(command: String, look: &str, name: &str, minutes: u64) -> Value {
         "match": ".",
         "max_wakes": 100,
         "expires_in_minutes": minutes,
-        "prompt": format!("Your watch on {name} has news. Tell whoever asked what it changes for them. If its job exited with code 0 and there is no news, say nothing: the flight is over. If it ended any other way, it stopped early: tell them nobody is watching now, and run `{look}` to start again."),
+        "prompt": format!("Your watch on {name} has news. Its lines are current, so there's no need to look again: lookups are few. Tell whoever asked what it changes for them. If its job exited with code 0 and there is no news, say nothing: the flight is over. If it ended any other way, it stopped early: tell them nobody is watching now, and run `{look}` to start again."),
     })
 }
 
@@ -839,7 +839,7 @@ fn answer(
             } else if let (Some(tail), Some(away)) = (&f.tail, away) {
                 let _ = write!(
                     says,
-                    " Its plane {tail} is {away:.0} nautical miles from {}.",
+                    " Its plane {tail} is {away:.0} nautical miles from {}. Trips it has to fly first can't be seen, so check the airline's page for those.",
                     f.from.airport
                 );
             } else if !f.left() && !f.cancelled() {
@@ -1467,6 +1467,22 @@ mod tests {
         assert_eq!(data["watch"]["wake_on"], "line");
         assert_eq!(data["watch"]["max_wakes"], 100);
         assert!(text.contains(&data["watch"].to_string()), "{text}");
+    }
+
+    #[test]
+    fn a_look_says_a_plane_nearby_may_have_other_trips_first() {
+        let w = World::new(at("08:00"), |url, _| {
+            let tampa = json!({"lat": TAMPA.0, "lon": TAMPA.1});
+            if url.starts_with("/v2/reg/") {
+                return (200, json!({"ac": [tampa]}));
+            }
+            if url.starts_with("/api/data/airport") {
+                return (200, json!([tampa]));
+            }
+            only(url, || flight("scheduled", "12:00", "18:00"))
+        });
+        let (text, _) = look(&w, &[]);
+        assert!(text.contains(" Its plane N00ZZ is 0 nautical miles from TPA. Trips it has to fly first can't be seen"), "{text}");
     }
 
     #[test]

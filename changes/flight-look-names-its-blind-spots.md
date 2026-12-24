@@ -1,0 +1,1 @@
+When your agent looks up a flight, it's now told that trips the same plane has to fly first can't be seen, so a plane that's already at the airport isn't taken as proof of leaving on time. It also stops spending a lookup to check news it was just given.
