@@ -64,12 +64,12 @@ describe("restarting the app through housesitter", () => {
       process.env[HOUSESITTER_ENV] = bin
       expect(findHousesitter()).toEqual({ file: process.execPath, args: [bin] })
       delete process.env[HOUSESITTER_ENV]
+      process.env.PATH = path.dirname(bin) // not this machine's, which may have Housesitter
       expect(findHousesitter({ homeDir: home, housesitterPaths: undefined })).toBeNull()
       fs.mkdirSync(path.join(home, "code", "housesitter", "bin"), { recursive: true })
       fs.writeFileSync(path.join(home, "code", "housesitter", "bin", "housesitter.mjs"), "")
       expect(findHousesitter({ homeDir: home })).toEqual({ file: process.execPath, args: [path.join(home, "code", "housesitter", "bin", "housesitter.mjs")] })
       fs.rmSync(path.join(home, "code"), { recursive: true })
-      process.env.PATH = path.dirname(bin)
       fs.writeFileSync(exe, "")
       expect(findHousesitter({ homeDir: home })).toEqual({ file: exe, args: [] })
       fs.rmSync(exe)
