@@ -9095,7 +9095,7 @@ describe("OURO_CLI_TRUST_MANIFEST", () => {
     expect(OURO_CLI_TRUST_MANIFEST["task board"]).toBeUndefined()
     expect(OURO_CLI_TRUST_MANIFEST["task fix"]).toBeUndefined()
     expect(OURO_CLI_TRUST_MANIFEST["friend list"]).toBe("friend")
-    expect(OURO_CLI_TRUST_MANIFEST["session list"]).toBe("acquaintance")
+    expect(OURO_CLI_TRUST_MANIFEST["session list"]).toBe("friend")
     expect(OURO_CLI_TRUST_MANIFEST["friend update"]).toBe("family")
   })
 })

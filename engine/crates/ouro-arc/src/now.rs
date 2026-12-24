@@ -142,10 +142,18 @@ FROM turn_attempts t JOIN inbound_journal i ON i.idempotency_key = t.inbound_key
 WHERE t.last_started_ms >= ?1 AND i.transport = 'cli' AND session NOT LIKE '%:%'
 GROUP BY session ORDER BY session";
 
+/// What counts as a group is `group_chat`'s rule in ouro-sense-host.
 const CHAT_SQL: &str = "\
 SELECT json_extract(payload, '$.params.transport_meta.chat_name'),
-       CASE WHEN json_extract(payload, '$.params.transport_meta.is_group') THEN NULL
-            ELSE json_extract(payload, '$.params.sender_external_id') END
+       CASE WHEN coalesce(json_extract(payload, '$.params.transport_meta.is_group'),
+                CASE transport
+                WHEN 'telegram' THEN json_extract(payload, '$.params.transport_meta.chat_type')
+                     IN ('group', 'supergroup')
+                WHEN 'teams' THEN json_extract(payload, '$.params.transport_meta.conversation_type')
+                     IN ('groupChat', 'channel') END) THEN NULL
+            ELSE json_extract(payload, '$.params.sender_external_id') END,
+       coalesce(json_extract(payload, '$.params.transport_meta.tenant_id'),
+                json_extract(payload, '$.params.transport_meta.tenantId'))
 FROM inbound_journal
 WHERE transport = ?1 AND json_extract(payload, '$.params.conversation_id') IN (?2, ?3)
 ORDER BY seq DESC LIMIT 1";
@@ -363,14 +371,14 @@ impl ArcStore {
         })
     }
 
-    /// What the chat's newest inbound message says of it: a group's name, and in
-    /// a 1:1 chat the sender's id on the transport. Both `None` for a group without a name, and
-    /// when nothing has arrived there.
+    /// What the chat's newest inbound message says of it: a group's name, in a 1:1 chat the
+    /// sender's id on the transport, and the tenant it came from. The first two are `None` for a
+    /// group without a name, and when nothing has arrived there.
     pub fn chat_identity(
         &self,
         transport: &str,
         conversation_id: &str,
-    ) -> Result<(Option<String>, Option<String>)> {
+    ) -> Result<(Option<String>, Option<String>, Option<String>)> {
         self.transaction(|tx| {
             let mut stmt = tx.conn().prepare(CHAT_SQL)?;
             // A thread is its own session, in the chat it is part of.
@@ -379,8 +387,8 @@ impl ArcStore {
                 .map_or(conversation_id, |(chat, _)| chat);
             let mut rows = stmt.query(params![transport, conversation_id, chat])?;
             Ok(match rows.next()? {
-                Some(row) => (row.get(0)?, row.get(1)?),
-                None => (None, None),
+                Some(row) => (row.get(0)?, row.get(1)?, row.get(2)?),
+                None => (None, None, None),
             })
         })
     }

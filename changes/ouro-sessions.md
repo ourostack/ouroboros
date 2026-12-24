@@ -1,0 +1,3 @@
+- `ouro session list` now works for an agent on ouro-v2. It shows each conversation's channel, who it is with, when it last changed and its last message, so an agent runs it only for someone it trusts as a friend; before, an acquaintance was enough.
+- `ouro-v2 sessions` now says who each conversation is with: a friend by name, a group by its name, or the sender's address when no friend has it. With `--json`, each session also has `channel` and `with`.
+- On ouro-v2, a Teams friend saved with their organization is now shown by name on the agent's board of recent conversations.

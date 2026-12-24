@@ -21,7 +21,7 @@ use ouro_arc::{
 };
 use ouro_core::{Message, Role};
 use ouro_mind::now::{Asked, Due, Earlier, Ended, Named, NowBoard, Rested, Sent, Work, Working};
-use ouro_sense_host::friends::{BundleFriends, FriendDirectory};
+use ouro_sense_host::friends::{BundleFriends, FriendDirectory, FriendRecord};
 use ouro_sense_host::steer::ActiveTurn;
 use serde_json::Value;
 use std::collections::BTreeMap;
@@ -455,16 +455,16 @@ fn people_times(
     let mut lines = Vec::new();
     let named = working
         .iter()
-        .filter_map(|(transport, ext)| Some((transport.clone(), ext.clone()?)));
+        .filter_map(|(transport, ext)| Some((transport.clone(), ext.clone()?, None)));
     let partners = sent_sessions.iter().filter_map(|session| {
         let (transport, conv) = session.split_once(':')?;
         match arc.chat_identity(transport, conv).ok()? {
-            (None, Some(ext)) => Some((transport.to_string(), ext)),
+            (None, Some(ext), tenant) => Some((transport.to_string(), ext, tenant)),
             _ => None,
         }
     });
-    for (transport, ext) in named.chain(partners) {
-        let Some(f) = friends.lookup(&transport, &ext) else {
+    for (transport, ext, tenant) in named.chain(partners) {
+        let Some(f) = friends.lookup_in_tenant(&transport, &ext, tenant.as_deref()) else {
             continue;
         };
         if Some(f.id.as_str()) == friend_id || seen.contains(&f.id) {
@@ -524,6 +524,46 @@ fn asked_text(payload: &Value) -> Option<String> {
     (!text.trim().is_empty()).then_some(text)
 }
 
+/// Who a session is with.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct SessionWith {
+    /// The friend's name, the group's, or the sender's id on the channel when no friend has it.
+    pub name: String,
+    pub friend_id: Option<String>,
+    pub group: bool,
+}
+
+impl SessionWith {
+    fn friend(friend: FriendRecord) -> Self {
+        Self {
+            name: friend.name,
+            friend_id: Some(friend.id),
+            group: false,
+        }
+    }
+}
+
+/// Who each of `sessions` is with, in their order; `None` where nothing recorded says.
+pub fn who_sessions_are_with(
+    arc: &ArcStore,
+    bundle_root: &Path,
+    sessions: &[&str],
+) -> ouro_arc::Result<Vec<Option<SessionWith>>> {
+    let labels = Labels::new(arc, bundle_root);
+    let friends = labels.friends.records();
+    let with = |session: &&str| match session.split_once(':') {
+        // A coding tool's session is `mcp:<friend id>:<key>`.
+        Some(("mcp", rest)) => {
+            let id = rest.split(':').next().unwrap_or(rest);
+            let friend = friends.iter().find(|f| f.id == id).cloned();
+            Ok(friend.map(SessionWith::friend))
+        }
+        Some((transport, conv)) => labels.chat(transport, conv),
+        None => Ok(None),
+    };
+    sessions.iter().map(with).collect()
+}
+
 /// Names sessions, people and senders as people know them.
 pub(crate) struct Labels<'a> {
     arc: &'a ArcStore,
@@ -549,17 +589,42 @@ impl<'a> Labels<'a> {
         self.friends.lookup(transport, external_id).map(|f| f.name)
     }
 
+    /// Who the chat `conv` on `transport` is with; `None` for a group without a name, and when
+    /// nothing has arrived there.
+    fn chat(&self, transport: &str, conv: &str) -> ouro_arc::Result<Option<SessionWith>> {
+        Ok(match self.arc.chat_identity(transport, conv)? {
+            (Some(name), ..) => Some(SessionWith {
+                name,
+                friend_id: None,
+                group: true,
+            }),
+            (None, Some(ext), tenant) => Some(
+                match self
+                    .friends
+                    .lookup_in_tenant(transport, &ext, tenant.as_deref())
+                {
+                    Some(friend) => SessionWith::friend(friend),
+                    None => SessionWith {
+                        name: ext,
+                        friend_id: None,
+                        group: false,
+                    },
+                },
+            ),
+            (None, None, _) => None,
+        })
+    }
+
     /// A session as people know it: `imessage group "Book club"`, `imessage chat with Pat`, or
     /// no name for sessions that are not chats (`habit:heartbeat`).
     pub(crate) fn session(&self, session: &str) -> Named {
         let name = session.split_once(':').and_then(|(transport, conv)| {
-            match self.arc.chat_identity(transport, conv).ok()? {
-                (Some(name), _) => Some(format!("{transport} group \"{name}\"")),
-                (None, ext) => Some(format!(
-                    "{transport} chat with {}",
-                    self.person(transport, &ext?)?
-                )),
+            let with = self.chat(transport, conv).ok()??;
+            if with.group {
+                return Some(format!("{transport} group \"{}\"", with.name));
             }
+            with.friend_id?;
+            Some(format!("{transport} chat with {}", with.name))
         });
         Named {
             id: session.to_string(),

@@ -820,6 +820,117 @@ fn sessions_lists_canonical_ids_newest_first_and_shows_redacted_turns() {
     call(&["sessions", "--show", ANTHROPIC_KEY, "--bundle", b]);
 }
 
+#[test]
+fn sessions_says_who_each_conversation_is_with() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = bundle(dir.path());
+    let b = root.to_str().unwrap();
+    write(
+        &root,
+        "friends/pat.json",
+        &json!({"id": "pat", "name": "Pat", "trustLevel": "friend",
+            "externalIds": [{"provider": "imessage-handle", "externalId": "+15550100"},
+                {"provider": "aad", "externalId": "aad-pat", "tenantId": "contoso"}]})
+        .to_string(),
+    );
+    let ids = [
+        "imessage:pat-chat",
+        "imessage:book-club",
+        "imessage:stranger",
+        "teams:pat-dm",
+        "teams:team-chat",
+        "telegram:club",
+        "mcp:pat:claude",
+        "mcp:local:doctor",
+        "cli",
+    ];
+    for (n, id) in ids.iter().enumerate() {
+        let reply = [Message::assistant_text("ok")];
+        save_session(&root, id, &reply, JUN_2026 - n as u64);
+    }
+    let store = ArcStore::open_bundle(&root).unwrap();
+    for (sense, chat, sender, meta) in [
+        ("imessage", "pat-chat", "+15550100", json!({})),
+        (
+            "imessage",
+            "book-club",
+            "+15550100",
+            json!({"is_group": true, "chat_name": "Book club"}),
+        ),
+        ("imessage", "stranger", "+15550199", json!({})),
+        (
+            "teams",
+            "pat-dm",
+            "aad-pat",
+            json!({"tenant_id": "contoso", "conversation_type": "personal"}),
+        ),
+        (
+            "teams",
+            "team-chat",
+            "aad-pat",
+            json!({"tenant_id": "contoso", "conversation_type": "groupChat"}),
+        ),
+        ("telegram", "club", "77", json!({"chat_type": "supergroup"})),
+    ] {
+        let payload = json!({"params": {"transport": sense, "conversation_id": chat,
+            "sender_external_id": sender, "transport_meta": meta}});
+        let event = InboundEvent {
+            idempotency_key: chat,
+            transport: sense,
+            payload: &payload,
+        };
+        store.record_inbound(&event, JAN_2026 * 1000).unwrap();
+    }
+    drop(store);
+
+    let (_, v) = call_json(&["sessions", "--bundle", b]);
+    let listed = v["data"]["sessions"].as_array().unwrap();
+    let who: Vec<Value> = listed
+        .iter()
+        .map(|s| json!([s["id"], s["channel"], s["with"]]))
+        .collect();
+    let pat = json!({"name": "Pat", "friend_id": "pat", "group": false});
+    assert_eq!(
+        who,
+        [
+            json!([ids[0], "imessage", pat]),
+            json!([ids[1], "imessage", {"name": "Book club", "friend_id": null, "group": true}]),
+            json!([ids[2], "imessage", {"name": "+15550199", "friend_id": null, "group": false}]),
+            json!([ids[3], "teams", pat]),
+            json!([ids[4], "teams", null]),
+            json!([ids[5], "telegram", null]),
+            json!([ids[6], "mcp", pat]),
+            json!([ids[7], "mcp", null]),
+            json!([ids[8], null, null]),
+        ]
+    );
+    let text = call(&["sessions", "--bundle", b]).stdout;
+    for line in [
+        "  imessage:pat-chat   with Pat, 1 message, last changed 2026-06-01T00:00:00Z; assistant: ok\n",
+        "  imessage:book-club  group \"Book club\", 1 message, ",
+        "  imessage:stranger   with +15550199, 1 message, ",
+        "  mcp:local:doctor    1 message, ",
+    ] {
+        assert!(text.contains(line), "{line}: {text}");
+    }
+
+    // A store that can't be read costs the names, and the reply says so.
+    std::fs::write(root.join("state/ouro.db"), "not a database").unwrap();
+    for wal in ["state/ouro.db-wal", "state/ouro.db-shm"] {
+        let _ = std::fs::remove_file(root.join(wal));
+    }
+    let (out, v) = call_json(&["sessions", "--bundle", b]);
+    assert_eq!(out.exit, EXIT_DONE);
+    assert_eq!(v["data"]["session_count"], 9);
+    assert_eq!(v["data"]["sessions"][0]["with"], Value::Null);
+    assert!(v["data"]["with_error"].is_string(), "{v}");
+    let text = call(&["sessions", "--bundle", b]).stdout;
+    assert!(
+        text.contains("who each one is with couldn't be read: "),
+        "{text}"
+    );
+}
+
 /// Sam's long message arrives over A2A while its opening is quoted in the turn context, as a
 /// message in flight is on the now board.
 #[test]
