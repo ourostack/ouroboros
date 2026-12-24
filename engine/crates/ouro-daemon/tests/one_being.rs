@@ -1590,7 +1590,7 @@ fn a_session_answers_to_its_board_name_and_a_wrong_name_gets_the_closest() {
     }
     let vague = peek("imessage").to_string();
     assert!(
-        vague.contains("no session is called `imessage`; the closest")
+        vague.contains("`imessage` is part of several sessions' ids; give the whole id")
             && vague.contains(&format!("- imessage chat with Pat ({id})"))
             && vague.contains(&format!("Book club\\\" (imessage:{GROUP})")),
         "{vague}"
@@ -1727,7 +1727,9 @@ fn one_part_of_an_id_is_enough_when_only_one_session_has_it() {
     let shared = peek("local");
     let shared = shared.as_str().unwrap();
     assert!(
-        shared.contains("- mcp:local:doctor") && shared.contains("- mcp:local:other"),
+        shared.contains("`local` is part of several sessions' ids; give the whole id")
+            && shared.contains("- mcp:local:doctor")
+            && shared.contains("- mcp:local:other"),
         "{shared}"
     );
     assert!(

@@ -1,0 +1,1 @@
+On `ouro-v2`, `steer_session` no longer leaves a note by part of a session's id when that part fits another session on any of the agent's machines, or when a machine can't be asked. The answer names the sessions it fits and asks for the whole id.
