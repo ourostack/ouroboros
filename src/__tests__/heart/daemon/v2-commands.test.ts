@@ -67,6 +67,8 @@ describe("commands ouro-v2 does", () => {
     [["obligations", "--status", "all", "--friend", "Ari"], "obligations"],
     [["memory", "search", "coffee", "order", "--kind", "note"], "memory search"],
     [["ax", "usage", "--days=7"], "ax usage"],
+    [["flight", "XY123", "2027-03-04", "--from", "JFK", "--watch", "trip"], "flight"],
+    [["peer-board", "--json"], "peer-board"],
     [["bundle", "inspect"], "bundle inspect"],
     [["backup", "list", "--json"], "backup list"],
     [["backup", "verify", "a b.db"], "backup verify"],
@@ -377,6 +379,10 @@ describe("commands ouro-v2 does", () => {
     }
     expect(V2_COMMANDS.filter(({ name }) => parseOuroCommand([...name.split(" "), "x"]).kind === "v2.read").map(({ name }) => name)).toEqual(V2_COMMANDS.filter(({ readOnly }) => readOnly).map(({ name }) => name))
     expect(DECLARED.every((command) => CLI_COMMANDS.includes(command))).toBe(true)
+    // A command added to ouro-v2 is one people type as `ouro`.
+    const names = [...table.matchAll(/^ {8}name: "([^"]+)",$/gmu)].map(([, name]) => name)
+    expect(names).toContain("run-turn")
+    expect(names.filter((name) => !CLI_COMMANDS.some((command) => command.name === name))).toEqual([])
   })
 })
 

@@ -429,6 +429,8 @@ export function usage(): string {
     "  ouro session list [--agent <name>]",
     "  ouro sessions [--agent <name>] [--show <session-id>] [--message <message-id>] [--limit <n>] [--json]",
     "  ouro obligations [--agent <name>] [--show <promise-id>] [--status pending|closed|all] [--friend <id or name>] [--limit <n>] [--json]",
+    "  ouro flight <number> <date> [--from <airport>] [--to <airport>] [--watch <name>] [--agent <name>] [--json]",
+    "  ouro peer-board [--agent <name>] [--json]",
     "  ouro memory search [--agent <name>] <words> [--kind <kind>] [--limit <n>] [--json]",
     "  ouro ax usage [--agent <name>] [--days <n>] [--json]",
     "  ouro bundle inspect [--agent <name>] [--json]",
@@ -3061,6 +3063,8 @@ export function parseOuroCommand(args: string[]): OuroCliCommand {
 
   if (head === "sessions") return parseV2Read("sessions", args)
   if (head === "obligations") return parseV2Read("obligations", args)
+  if (head === "flight") return parseV2Read("flight", args)
+  if (head === "peer-board") return parseV2Read("peer-board", args)
   if (head === "memory") {
     if (second === "search") return parseV2Read("memory search", args)
     throw new Error("Usage: ouro memory search <words> --agent <name>")

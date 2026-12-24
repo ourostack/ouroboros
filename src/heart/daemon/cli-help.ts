@@ -395,6 +395,18 @@ export const COMMAND_REGISTRY: Record<string, CommandHelp & { category: CommandC
     example: "ouro memory search coffee order",
     subcommands: ["search"],
   },
+  flight: {
+    category: "Agents",
+    description: "Say where a flight stands on any airline, with an ouro-v2 agent's flight key",
+    usage: "ouro flight <number> <date> [--from <airport>] [--to <airport>] [--watch <name>] [--agent <name>] [--json]",
+    example: "ouro flight XY123 2027-03-04 --from JFK",
+  },
+  "peer-board": {
+    category: "Agents",
+    description: "Show what an ouro-v2 agent's messages to agents in Family carry beside their words",
+    usage: "ouro peer-board [--agent <name>] [--json]",
+    example: "ouro peer-board",
+  },
   backup: {
     category: "Agents",
     description: "Back up an ouro-v2 agent's database while it runs, or list and check its backups",
