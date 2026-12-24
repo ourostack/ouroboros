@@ -123,7 +123,7 @@ export function canonicalTarget(p: string, agentRoot: string): readonly string[]
 }
 
 /** True when any form of `p` is the agent's `folder` (in either its lexical or its canonical form) or under it. */
-export function insideAgentFolder(p: string, agentRoot: string, folder: "psyche" | "friends" | "product"): boolean {
+export function insideAgentFolder(p: string, agentRoot: string, folder: "psyche" | "friends"): boolean {
   const lexicalFolder = path.resolve(agentRoot, folder)
   const folders = [lexicalFolder, canonicalize(lexicalFolder)]
   return canonicalTarget(p, agentRoot).some((target) => folders.some((dir) => target === dir || target.startsWith(`${dir}${path.sep}`)))
@@ -191,10 +191,9 @@ export function psycheWriteAllowed(fileClass: "tacit" | "identity", _filePath: s
 // that may not write a psyche file may still read it from the shell: a command that names the psyche runs only when every part
 // of it is a plain read. Commands that never name the psyche are untouched.
 const PSYCHE_SHELL_FILE = /^(?:SOUL|IDENTITY|LORE|ASPIRATIONS|TACIT)\.md$/i
-const SHELL_FOLDER_PATHLIKE: Record<"psyche" | "friends" | "product", RegExp> = {
+const SHELL_FOLDER_PATHLIKE: Record<"psyche" | "friends", RegExp> = {
   psyche: /[\w.~/-]*(?:\/psyche(?:\/[\w.*-]*|(?![\w.-]))|psyche\/[\w.*-]*)/g,
   friends: /[\w.~/-]*(?:\/friends(?:\/[\w.*-]*|(?![\w.-]))|friends\/[\w.*-]*)/g,
-  product: /[\w.~/-]*(?:\/product(?:\/[\w.*-]*|(?![\w.-]))|product\/[\w.*-]*)/g,
 }
 const PSYCHE_SHELL_READERS = new Set(["cat", "head", "tail", "grep", "egrep", "fgrep", "rg", "wc", "ls", "stat", "file", "diff", "cmp", "sha256sum", "shasum", "md5sum", "cd", "pwd", "echo", "printf", "true", "jq", "uniq", "cut", "tr", "nl", "column", "tree", "basename", "dirname", "realpath", "readlink", "od", "xxd", "less", "more"])
 /** find reads unless it runs, deletes or prints into a file. */
@@ -225,7 +224,7 @@ function shellWordsLoosely(command: string): string[] {
 }
 
 /** The words in one shell word that could name the agent's `folder`: the bare folder name, or a path through it. */
-function shellFolderCandidates(word: string, folder: "psyche" | "friends" | "product"): Set<string> {
+function shellFolderCandidates(word: string, folder: "psyche" | "friends"): Set<string> {
   const candidates = new Set<string>(word === folder || word === `./${folder}` ? [word] : [])
   for (const match of word.matchAll(SHELL_FOLDER_PATHLIKE[folder])) candidates.add(match[0])
   return candidates
@@ -287,11 +286,9 @@ function shellCommandOnlyReads(command: string): boolean {
   return !writesOut && !SUBSHELL_PATTERN.test(command) && streams.split(PSYCHE_SHELL_SEPARATORS).filter(Boolean).every(shellSegmentOnlyReads)
 }
 
-// The harness writes the friends store (each friend's trust) and the product rules; the file tools refuse a model's write there
+// The harness writes the friends store (each friend's trust); the file tools refuse a model's write there
 // for everyone. The shell had no such check, so an A2A peer could ask for `sed -i s/friend/family/ friends/<it>.json` (#1949).
-// A command that names either folder, resolved against the agent's own root, runs only when every part of it plainly reads.
-const SHELL_STORE_FOLDERS = ["friends", "product"] as const
-
+// A command that names that folder, resolved against the agent's own root, runs only when every part of it plainly reads.
 /** A word's `~/`, `$HOME/` or `${HOME}/` start, written out as the shell would. */
 function shellHomeExpanded(word: string): string {
   return word.replace(/^(?:~|\$HOME|\$\{HOME\})(?=\/|$)/, os.homedir())
@@ -315,12 +312,13 @@ function holdsAgentFolder(dir: string, agentRoot: string): boolean {
 }
 
 /**
- * Whether the command names the agent's own `folder`: as a path through it, as a glob that could land in it, or as the home
+ * Whether the command names the agent's own friends store: as a path through it, as a glob that could land in it, or as the home
  * that holds it given to a program that changes whole folders (`find . -delete`, `xargs sed -i`). A path whose landing place
  * can't be read counts as naming it. The bare word is also an English one ("my friends are kind"), so echo and printf's words
  * and a git message name it only as a path.
  */
-function shellNamesAgentFolder(command: string, agentRoot: string, folder: "friends" | "product"): boolean {
+function shellNamesFriendsStore(command: string, agentRoot: string): boolean {
+  const folder = "friends"
   const segments = command.split(PSYCHE_SHELL_SEPARATORS).map(shellWordsLoosely)
   const piped = segments.some((words) => programOf(words) === "xargs")
   // Relative words start where the command is: the agent's home, then wherever a cd moved it.
@@ -360,9 +358,8 @@ function programOf(words: readonly string[]): string {
 function shellStoreRefusal(command: string, context: GuardContext): string | null {
   const agentRoot = context.agentRoot
   if (!agentRoot) return null
-  const folder = SHELL_STORE_FOLDERS.find((name) => fs.existsSync(path.join(agentRoot, name)) && shellNamesAgentFolder(command, agentRoot, name))
-  if (!folder || shellCommandOnlyReads(command)) return null
-  emitNervesEvent({ component: "repertoire", event: "repertoire.store_shell_refused", message: "refused a shell command that could write the friends store or the product rules", meta: { folder, channel: context.channel ?? null } })
+  if (!fs.existsSync(path.join(agentRoot, "friends")) || !shellNamesFriendsStore(command, agentRoot) || shellCommandOnlyReads(command)) return null
+  emitNervesEvent({ component: "repertoire", event: "repertoire.store_shell_refused", message: "refused a shell command that could write the friends store", meta: { channel: context.channel ?? null } })
   return REASONS.protectedPath
 }
 
@@ -429,7 +426,6 @@ function checkProtectedPaths(toolName: string, args: Record<string, string>, con
         const psycheClass = psycheFileClass(filePath, agentRoot)
         if (psycheClass && !psycheWriteAllowed(psycheClass, filePath, context)) return deny(psycheClass === "tacit" && isFriendTurn(context) ? TACIT_REFUSAL : PSYCHE_REFUSAL)
         if (insideAgentFolder(filePath, agentRoot, "friends")) return deny(REASONS.protectedPath)
-        if (insideAgentFolder(filePath, agentRoot, "product")) return deny(REASONS.protectedPath)
         // A link can carry a write that reads as harmless to a protected file (state/policy, agent.json).
         if (canonicalTarget(filePath, agentRoot).some(isProtectedPath)) return deny(REASONS.protectedPath)
       } catch {

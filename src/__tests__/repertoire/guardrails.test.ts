@@ -1316,13 +1316,12 @@ describe("OURO_CLI_TRUST_MANIFEST — rollback and versions", () => {
     })
   })
 
-  describe("the shell can't write the friends store or the product rules either (#1949)", () => {
+  describe("the shell can't write the friends store either (#1949)", () => {
     const made: string[] = []
     const bundle = () => {
       const root = fs.mkdtempSync(path.join(os.tmpdir(), "store-shell-"))
       made.push(root)
       fs.mkdirSync(path.join(root, "friends"))
-      fs.mkdirSync(path.join(root, "product"))
       fs.writeFileSync(path.join(root, "friends", "p.json"), "{}")
       return root
     }
@@ -1332,7 +1331,7 @@ describe("OURO_CLI_TRUST_MANIFEST — rollback and versions", () => {
       "cp /tmp/f.json R/friends/p.json", "sed -i s/friend/family/ R/friends/p.json", "cd R/ && sed -i s/a/b/ friends/p.json",
       "python3 -c \"open('R/friends/p.json','w').write('x')\"", "echo x > R/friends/p.json", "cd R/friends && rm p.json", "rm -rf R/friends",
       "mv /tmp/x R/friends/p.json", "node -e \"require('fs').writeFileSync('friends/p.json','x')\"", "cat R/friends/p.json | tee R/friends/q.json",
-      "cp /tmp/rules.md R/product/RULES.md", "ls R/friends $(rm R/friends/p.json)", "cd R/ && rm -rf friends", "cd R/; echo ok && mv friends /tmp/f",
+      "ls R/friends $(rm R/friends/p.json)", "cd R/ && rm -rf friends", "cd R/; echo ok && mv friends /tmp/f",
     ]
     it.each(writes)("refuses %s from an A2A peer, as the file tools do", async (command) => {
       const { guardInvocation } = await import("../../repertoire/guardrails")
@@ -1408,7 +1407,7 @@ describe("OURO_CLI_TRUST_MANIFEST — rollback and versions", () => {
       vi.mocked(fs.existsSync).mockReturnValue(true)
       expect(guardInvocation("shell", { command: `cp a friends/loop/x` }, peer(root))).toMatchObject({ allowed: false })
     })
-    it.each(["cat R/friends/p.json", "ls -la R/friends", "grep -rn family R/friends", "cd R/friends && cat p.json | head -3", "cat R/product/RULES.md", "git -C R log -- friends"])("allows the read %s", async (command) => {
+    it.each(["cat R/friends/p.json", "ls -la R/friends", "grep -rn family R/friends", "cd R/friends && cat p.json | head -3", "git -C R log -- friends"])("allows the read %s", async (command) => {
       const { guardInvocation } = await import("../../repertoire/guardrails")
       const root = bundle()
       vi.mocked(fs.existsSync).mockReturnValue(true)
@@ -1548,7 +1547,7 @@ describe("OURO_CLI_TRUST_MANIFEST — rollback and versions", () => {
       }
     })
 
-    it("refuses a write into product/ or one a link carries into policy, and allows an ordinary home file", async () => {
+    it("refuses a write a link carries into policy, and allows an ordinary home file", async () => {
       const agentRoot = tempBundle()
       fs.mkdirSync(path.join(agentRoot, "state", "policy"), { recursive: true })
       const policy = path.join(agentRoot, "state", "policy", "steward.json")
@@ -1557,7 +1556,6 @@ describe("OURO_CLI_TRUST_MANIFEST — rollback and versions", () => {
       fs.symlinkSync(policy, target)
       const { guardInvocation } = await import("../../repertoire/guardrails")
       expect(guardInvocation("write_file", { path: target }, { readPaths: new Set(), agentRoot, ...family("telegram") })).toMatchObject({ allowed: false, reason: expect.stringContaining("protected") })
-      expect(guardInvocation("write_file", { path: path.join(agentRoot, "product", "PRODUCT.md") }, { readPaths: new Set(), agentRoot, ...family("telegram") })).toMatchObject({ allowed: false, reason: expect.stringContaining("protected") })
       expect(guardInvocation("write_file", { path: path.join(agentRoot, "plain.md") }, { readPaths: new Set(), agentRoot, ...family("telegram") })).toEqual({ allowed: true })
     }, 30_000)
 
@@ -1694,23 +1692,6 @@ describe("OURO_CLI_TRUST_MANIFEST — rollback and versions", () => {
       expect(guardInvocation("read_file", { path: "/bundle/psyche/SOUL.md" }, ctx())).toEqual({ allowed: true })
       expect(guardInvocation("shell", { command: "cat /bundle/psyche/SOUL.md" }, ctx())).toEqual({ allowed: true })
     })
-  })
-})
-
-describe("the product rules change only by release", () => {
-  const PROTECTED = "that path is protected — i can read it but not modify it."
-  beforeEach(() => {
-    vi.resetModules()
-    vi.mocked(fs.existsSync).mockReturnValue(false)
-  })
-
-  it("leaves other projects' product folders and reads of the rules alone", async () => {
-    const { guardInvocation } = await import("../../repertoire/guardrails")
-    const ctx = { readPaths: new Set(["/home/x/code/app/product/notes.md"]), agentRoot: "/bundle", trustLevel: "family" as const }
-    expect(guardInvocation("write_file", { path: "/home/x/code/app/product/notes.md" }, ctx)).toEqual({ allowed: true })
-    for (const command of ["sed -i s/a/b/ ~/code/app/product/x.md", "git -C /tmp/elsewhere add /tmp/elsewhere/product/", "cat /bundle/product/PRODUCT.md"]) {
-      expect(guardInvocation("shell", { command }, ctx), command).toEqual({ allowed: true })
-    }
   })
 })
 
@@ -1901,11 +1882,11 @@ describe("protected folders resolve paths the way the file tools do", () => {
   describe("insideAgentFolder", () => {
     it("matches the folder itself and anything under it, and nothing beside it", async () => {
       const { insideAgentFolder } = await import("../../repertoire/guardrails")
-      expect(insideAgentFolder(`${root}/product`, root, "product")).toBe(true)
-      expect(insideAgentFolder(`${root}/product/PRODUCT.md`, root, "product")).toBe(true)
-      expect(insideAgentFolder(`${root}/product-old/PRODUCT.md`, root, "product")).toBe(false)
-      expect(insideAgentFolder("product/PRODUCT.md", root, "product")).toBe(true)
-      expect(insideAgentFolder("/home/ari/code/app/product/x.md", root, "product")).toBe(false)
+      expect(insideAgentFolder(`${root}/friends`, root, "friends")).toBe(true)
+      expect(insideAgentFolder(`${root}/friends/p.json`, root, "friends")).toBe(true)
+      expect(insideAgentFolder(`${root}/friends-old/p.json`, root, "friends")).toBe(false)
+      expect(insideAgentFolder("friends/p.json", root, "friends")).toBe(true)
+      expect(insideAgentFolder("/home/ari/code/app/friends/x.md", root, "friends")).toBe(false)
     })
   })
 })
