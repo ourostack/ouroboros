@@ -82,9 +82,12 @@ until answer=$(gh api "repos/$repo/actions/runs/$run" --jq .status 2>&1); [ "$an
 done
 id=$run run=
 
+# From 2.97 gh prints a log, which has colour codes in it, only when told to. An older one doesn't
+# know the flag.
 log=
 for _ in 1 2 3 4 5 6; do
-  log=$(gh api "repos/$repo/actions/jobs/$(gh api "repos/$repo/actions/runs/$id/jobs" --jq '.jobs[0].id')/logs" 2>/dev/null) && break
+  job=repos/$repo/actions/jobs/$(gh api "repos/$repo/actions/runs/$id/jobs" --jq '.jobs[0].id')/logs
+  log=$(gh api --allow-escape-sequences "$job" 2>/dev/null || gh api "$job" 2>/dev/null) && break
   log=
   sleep 5
 done
