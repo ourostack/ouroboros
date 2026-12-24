@@ -1,0 +1,1 @@
+For an agent on ouro-v2, `ouro vault config set`, `ouro vault config status`, `ouro vault status` and `ouro vault replace` say which commands use the saved runtime credentials (`ouro`'s mail, account, rsvp and a2a identity commands; ouro-v2 and its senses don't) and where a sense gets its settings.
