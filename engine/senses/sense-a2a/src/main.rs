@@ -589,23 +589,16 @@ fn change_key(home: &Path, id: &str, bundle: &Path) -> Result<String, String> {
     let peers_file = peers_file_in(&state);
     if let Ok(Some(relay)) = relay_in(&peers_file) {
         lines.push(format!(
-            "the old key is off the relay at {relay}. Now register the new one with a new invite, then restart the agent: sense-a2a join-relay {relay} --bundle {} --identity-id {id}",
+            "the old key is off the relay at {relay}, and peers there move to the new one within seconds. They and the agent don't hear each other until you register the new key with a new invite and restart the agent: sense-a2a join-relay {relay} --bundle {} --identity-id {id}",
             bundle.display()
         ));
         // The key has changed whatever happens here, so a failure is said and not returned.
-        let untold = load_peers_file(&peers_file).and_then(|mut peers| {
-            let untold =
-                tell_through_relay(&relay, &old, &new, &own_handoffs(bundle)?, peers.keys())?;
-            // One with a url is told again directly, at the restart.
-            peers.retain(|did, peer| peer.direct_url.is_none() && untold.contains_key(did));
-            Ok(peers
-                .into_keys()
-                .map(|did| (untold[&did].clone(), did))
-                .collect::<Vec<_>>())
+        let untold = load_peers_file(&peers_file).and_then(|peers| {
+            tell_through_relay(&relay, &old, &new, &own_handoffs(bundle)?, peers.keys())
         });
-        for (why, peer) in untold.unwrap_or_else(|why| vec![(why, "the peers on it".into())]) {
+        for (peer, why) in untold.unwrap_or_else(|why| vec![("the peers on it".into(), why)]) {
             lines.push(format!(
-                "{peer} couldn't be told of the new key through the relay: {why}. Until {} is in its peers file and friend record, it doesn't hear this agent",
+                "{peer} couldn't be told of the new key through the relay: {why}. If it has a `url`, the agent tells it there after the restart. If not, it doesn't hear this agent until {} is in its peers file and friend record",
                 new.did
             ));
         }
@@ -1054,9 +1047,11 @@ mod tests {
 
         let said = change_key(&home, "ada", &bundle).unwrap();
         assert_eq!(*told.lock().unwrap(), 1);
-        assert!(said.contains(&format!("{away} couldn't be told")), "{said}");
+        for did in [away, direct] {
+            assert!(said.contains(&format!("{did} couldn't be told")), "{said}");
+        }
         assert!(said.contains("isn't registered there"), "{said}");
-        assert!(!said.contains(&there) && !said.contains(&direct), "{said}");
+        assert!(!said.contains(&there), "{said}");
     }
 
     #[test]

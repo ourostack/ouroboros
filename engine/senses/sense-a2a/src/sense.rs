@@ -18,7 +18,7 @@ use crate::crypto::{
     A2AIdentity, FriendsKind, SealedEnvelope, decode_did_key, message_envelope, message_id,
     message_send_request, random_id, seal_envelope_as, x25519_public_from_ed25519,
 };
-use crate::handoff::{self, KEY_HANDOFFS_FIELD, KeyHandoff, PeerFiles};
+use crate::handoff::{self, KEY_HANDOFFS_FIELD, KeyHandoff, NotFollowed, PeerFiles};
 use crate::health::{A2AHealth, A2AHealthReport};
 use crate::relay::{self, RelayClient};
 use crate::seen::SeenLedger;
@@ -305,13 +305,16 @@ impl A2AHandler {
         let _ = self.own_handoffs.set(handoffs);
     }
 
-    /// Follows the key change to `did` that its verified message, or a refusal, carried.
-    pub(crate) fn follow_key_change(&self, did: &str, carried: &Value) {
+    /// Follows the key change to `did` that its verified message, or a refusal, carried. `false`
+    /// when it couldn't be saved, so the same handoffs are needed again.
+    pub(crate) fn follow_key_change(&self, did: &str, carried: &Value) -> bool {
         let Some(files) = self.peer_files.get() else {
-            return;
+            return true;
         };
         let mut peers = lock(&self.peers);
-        match handoff::follow(files, did, carried) {
+        let followed = handoff::follow(files, did, carried);
+        let saved = !matches!(followed, Err(NotFollowed::Unsaved(_)));
+        match followed {
             Ok(None) => {}
             Ok(Some(old)) => {
                 if let Some(mut peer) = peers.remove(&old) {
@@ -327,9 +330,10 @@ impl A2AHandler {
             Err(why) => self.telemetry.emit(
                 event("a2a_key_change_refused", Level::Warn)
                     .attr("new_did", did)
-                    .attr("reason", why.as_str()),
+                    .attr("reason", why.to_string()),
             ),
         }
+        saved
     }
 
     /// The DID that the agent `did` once was signs with now, when it changed its key.
@@ -550,35 +554,37 @@ impl SenseHandler for A2AHandler {
 
 impl A2AHandler {
     /// Tells every peer of this agent's key changes, until each has answered. Runs at every start,
-    /// so nobody has to remember who has heard. It carries no text, so no turn starts at the peer,
-    /// and `key` is random because the relay could guess the rest of what its id is made from.
-    fn tell_peers(&self, key: &str, mut wait: Duration) {
+    /// so nobody has to remember who has heard. It carries no text, so no turn starts at the peer.
+    /// An older version refuses that without reading on, so a refusal is no answer.
+    fn tell_peers(&self, mut wait: Duration) {
         let mut untold: Vec<String> = lock(&self.peers).keys().cloned().collect();
         loop {
             untold.retain(|did| {
+                if self.paused.load(Ordering::SeqCst) || self.shutdown.wait(Duration::ZERO) {
+                    return true;
+                }
                 let to = self.current_did(did).unwrap_or_else(|| did.clone());
-                let news = OutboundParams {
-                    meta: HostMeta {
-                        nonce: String::new(),
-                        seq: 0,
-                    },
-                    idempotency_key: key.into(),
-                    transport: TRANSPORT.into(),
-                    conversation_id: to.clone(),
-                    thread_id: None,
-                    in_reply_to: None,
-                    kind: OutboundKind::Message,
-                    stream_id: None,
-                    text: String::new(),
-                    composed_ui: None,
-                    attachments: vec![],
-                };
-                !self.shutdown.wait(Duration::ZERO)
-                    && self.deliver(&news, &to, true).is_err_and(|e| {
-                        // A refusal is an answer too, unless the peer was only busy.
-                        let refused = e.data.is_some_and(|d| d["verdict"] == "refused");
-                        !refused || e.code == code::RETRYABLE
-                    })
+                // Random, because the relay could guess the rest of what the id is made from.
+                let told = random_id().is_ok_and(|key| {
+                    let news = OutboundParams {
+                        meta: HostMeta {
+                            nonce: String::new(),
+                            seq: 0,
+                        },
+                        idempotency_key: key,
+                        transport: TRANSPORT.into(),
+                        conversation_id: to.clone(),
+                        thread_id: None,
+                        in_reply_to: None,
+                        kind: OutboundKind::Message,
+                        stream_id: None,
+                        text: String::new(),
+                        composed_ui: None,
+                        attachments: vec![],
+                    };
+                    self.deliver(&news, &to, true).is_ok()
+                });
+                !told
             });
             if untold.is_empty() || self.shutdown.wait(wait) {
                 return;
@@ -835,8 +841,7 @@ impl A2ASense {
         })?;
         if handler.own_handoffs().is_some() {
             let handler = Arc::clone(&handler);
-            let key = random_id().map_err(std::io::Error::other)?;
-            std::thread::spawn(move || handler.tell_peers(&key, cfg.tell_again));
+            std::thread::spawn(move || handler.tell_peers(cfg.tell_again));
         }
         let collector = relay.map(|relay| {
             let shutdown = Arc::clone(&shutdown);
