@@ -4,7 +4,7 @@ import { getChannelCapabilities } from "@ouro.bot/friends"
 
 import { FileApprovalCheckpointStore, FileApprovalTokenStore } from "../heart/approval-files"
 import { openApprovalStore, type ApprovalOwnerBinding, type ApprovalRecord } from "../heart/approval-store"
-import { ApprovalExecutionFailedError, commitApprovalProposal, executeApprovalDecision, recoverAttemptedApproval, recoverClaimedApproval } from "../heart/tool-approval"
+import { ApprovalExecutionFailedError, commitApprovalProposal, executeApprovalDecision, formatApprovalPrompt, recoverAttemptedApproval, recoverClaimedApproval } from "../heart/tool-approval"
 import { getProviderRuntime, resumeApprovalContinuation, runAgent, type ApprovalCoordinator, type RunAgentOptions } from "../heart/core"
 import { getAgentRoot } from "../heart/identity"
 import { loadSessionEnvelopeFile, selectEffectiveSessionEvents } from "../heart/session-events"
@@ -71,22 +71,7 @@ export function approvalContinuationRunAgentOptions(
   return { toolContext: toolContext as ToolContext, approvalCoordinator }
 }
 
-/**
- * The question the person is asked: the tool's declared `confirm`, with each `<argument>` in it filled in from the call.
- * A tool that declares none, or one with a blank this call can't fill in one short line, asks with the exact arguments.
- */
-export function formatTelegramApprovalPrompt(toolName: string, args: Record<string, unknown>, declaredConfirm?: string): string {
-  let unfilled = declaredConfirm === undefined
-  const question = declaredConfirm?.replace(/<([^<>]+)>/gu, (blank, name: string) => {
-    const value = args[name]
-    // 128: the bound the container question had here from the start, kept when the rule became every tool's (2026-12-23).
-    // Unsure it's the best number; a value over it is still shown, among the exact arguments.
-    if (typeof value === "string" && value.length > 0 && value.length <= 128 && !value.includes("\n")) return value
-    unfilled = true
-    return blank
-  })
-  return question === undefined || unfilled ? `Approve ${toolName} with exact arguments ${JSON.stringify(args)}?` : question
-}
+export { formatApprovalPrompt as formatTelegramApprovalPrompt }
 
 export async function executeApprovedTelegramTool(
   name: string,
@@ -343,7 +328,7 @@ export function createTelegramApprovalRuntime(options: {
         preCallMessages: request.preCallMessages,
         hooks: telegramApprovalCommitBarrierHooks(effectBarrier),
       })
-      const prompt = formatTelegramApprovalPrompt(request.toolCall.function.name, request.arguments, resolveTool(request.toolCall.function.name, request.liveToolContext?.toolSelection)?.ax?.confirm)
+      const prompt = formatApprovalPrompt(request.toolCall.function.name, request.arguments, resolveTool(request.toolCall.function.name, request.liveToolContext?.toolSelection)?.ax?.confirm)
       effectBarrier()
       const actionDigest = createHash("sha256").update(JSON.stringify({ toolName: committed.record.toolName, argumentDigest: committed.record.argumentDigest })).digest("hex")
       const targetDigest = createHash("sha256").update(JSON.stringify({ container: committed.record.arguments.container })).digest("hex")

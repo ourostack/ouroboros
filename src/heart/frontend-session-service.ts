@@ -58,10 +58,17 @@ export interface PreparedFrontendTurn {
 type FrontendTurnRunner = (options: RunSenseTurnOptions) => Promise<RunSenseTurnResult>
 type FrontendServiceListener = (event: FrontendServiceEvent) => void
 
+export type FrontendApprovalPublisher = (
+  type: string,
+  data: Record<string, unknown>,
+  journalType?: FrontendJournalEventType,
+  journalData?: Record<string, unknown>,
+) => void
+
 export interface FrontendAuthorityRuntime {
   approvalCoordinatorFactory(input: {
     request: FrontendTurnRequest
-    publish(type: string, data: Record<string, unknown>, journalType?: FrontendJournalEventType): void
+    publish: FrontendApprovalPublisher
   }): NonNullable<RunSenseTurnOptions["approvalCoordinatorFactory"]>
   resumeApproval(input: {
     request: FrontendTurnRequest
@@ -285,7 +292,7 @@ export class FrontendSessionService {
         ? undefined
         : this.authority?.approvalCoordinatorFactory({
           request: normalized,
-          publish: (type, data, journalType) => this.publish(normalized, type, data, journalType),
+          publish: (...event) => this.publish(normalized, ...event),
         })
       let result = await this.runner({
         agentName: normalized.agent,
@@ -355,6 +362,7 @@ export class FrontendSessionService {
     type: string,
     data: Record<string, unknown>,
     journalType?: FrontendJournalEventType,
+    journalData = data,
   ): void {
     const journalRef: FrontendJournalRef = {
       agent: request.agent,
@@ -362,7 +370,7 @@ export class FrontendSessionService {
       sessionId: request.sessionKey,
     }
     const journalSequence = !request.ephemeral && this.journal && journalType
-      ? this.journal.append(journalRef, { turnId: request.turnId, type: journalType, data }).sequence
+      ? this.journal.append(journalRef, { turnId: request.turnId, type: journalType, data: journalData }).sequence
       : null
     const event: FrontendServiceEvent = {
       ...journalRef,
