@@ -207,6 +207,44 @@ describe("ouro up", () => {
 })
 
 describe("ouro status", () => {
+  it.each(["synced", "linked"])("verifies a %s first start before choosing v1 or v2", async (kind) => {
+    const lane = { provider: "stand-in", model: "m1" }
+    const root = bundle("first", { name: "first", humanFacing: lane, agentFacing: lane, sync: { enabled: kind === "synced" } })
+    fs.mkdirSync(path.join(root, "state"))
+    fs.writeFileSync(path.join(root, "state", "daemon.starting.owner"), "[1,1]")
+    if (kind === "linked") {
+      const kept = path.join(home, "kept")
+      fs.renameSync(root, kept)
+      fs.symlinkSync(kept, root)
+    }
+
+    const starting = ok("agent first: daemon is starting\n")
+    const only = cli({ "status first": starting })
+    expect(await runOuroCli(["status"], only.deps)).toContain("agent first: daemon is starting")
+    expect(only.deps.sendCommand).not.toHaveBeenCalled()
+    expect(only.asked).toEqual(["status first"])
+    const card = ok(JSON.stringify({ data: { status: "starting", ready: false, daemon_running: false } }))
+    const named = cli({ "status first": card })
+    expect(JSON.parse(await runOuroCli(["status", "--agent", "first", "--json"], named.deps))).toMatchObject({ status: "starting", here: true, running: false })
+    expect(named.asked).toEqual(["status first --json"])
+
+    const stale = cli({ "status first": ok("agent first: ready\n") }, true)
+    expect(await runOuroCli(["status"], stale.deps)).toContain("v1 answered daemon.status")
+    expect(stale.deps.writeStdout).not.toHaveBeenCalledWith(expect.stringContaining("agent first"))
+    expect(stale.asked).toEqual(["status first"])
+    const inactive = cli({ "status first": ok(JSON.stringify({ data: { status: "ready", daemon_running: false } })) }, true)
+    await expect(runOuroCli(["status", "--agent", "first", "--json"], inactive.deps)).rejects.toThrow("only for an agent that runs on ouro-v2")
+
+    bundle("other", V1)
+    const mixed = cli({ "status first": card }, true)
+    expect(JSON.parse(await runOuroCli(["status", "--json"], mixed.deps))).toMatchObject({ v2Agents: [{ agent: "first", status: "starting" }] })
+    expect(mixed.deps.sendCommand).toHaveBeenCalledOnce()
+    expect(mixed.asked).toEqual(["status first --json"])
+    const missing = cli({ "status first": null }, true)
+    expect(await runOuroCli(["status"], missing.deps)).toContain("v1 answered daemon.status")
+    expect(missing.deps.setExitCode).not.toHaveBeenCalled()
+  })
+
   it("checks a first startup before any v2 bundle metadata, database or daemon descriptor exists", async () => {
     const lane = { provider: "stand-in", model: "m1" }
     const root = bundle("synthetic", { name: "synthetic", humanFacing: lane, agentFacing: lane, senses: { cli: { enabled: true } } })
@@ -237,7 +275,7 @@ describe("ouro status", () => {
     fs.writeFileSync(path.join(v1, "state", "daemon.starting.owner"), "[1,1]")
     const mixed = cli({ "status synthetic": ok("agent synthetic: daemon is starting\n") }, true)
     expect(await runOuroCli(["status"], mixed.deps)).toMatch(/v1 answered daemon\.status[^]*agent synthetic: daemon is starting/)
-    expect(mixed.asked).toEqual(["status synthetic"])
+    expect(mixed.asked).toEqual(["status other", "status synthetic"])
   })
 
   it("asks ouro-v2 to verify a first startup and leaves a stale marker or a disabled agent alone", async () => {

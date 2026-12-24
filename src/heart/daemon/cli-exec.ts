@@ -264,12 +264,11 @@ import {
 type ProviderPingModule = typeof import("../provider-ping")
 // Loaded on use, so `ouro --version` stays under its module cap.
 type V2LifecycleModule = typeof import("./v2-lifecycle")
-const addV2AgentStatus: V2LifecycleModule["addV2AgentStatus"] = async (...args) => (await import("./v2-lifecycle")).addV2AgentStatus(...args)
 const startV2Agents: V2LifecycleModule["startV2Agents"] = async (...args) => (await import("./v2-lifecycle")).startV2Agents(...args)
 const stopV2Agents: V2LifecycleModule["stopV2Agents"] = async (...args) => (await import("./v2-lifecycle")).stopV2Agents(...args)
 const v2AgentStatus: V2LifecycleModule["v2AgentStatus"] = async (...args) => (await import("./v2-lifecycle")).v2AgentStatus(...args)
 const v2DoctorScope: V2LifecycleModule["v2DoctorScope"] = async (...args) => (await import("./v2-lifecycle")).v2DoctorScope(...args)
-const v2OnlyMachineStatus: V2LifecycleModule["v2OnlyMachineStatus"] = async (...args) => (await import("./v2-lifecycle")).v2OnlyMachineStatus(...args)
+const v2MachineStatus: V2LifecycleModule["v2MachineStatus"] = async (...args) => (await import("./v2-lifecycle")).v2MachineStatus(...args)
 const pingProvider: ProviderPingModule["pingProvider"] = async (...args) => (await import("../provider-ping")).pingProvider(...args)
 
 // ── ensureDaemonRunning ──
@@ -11114,12 +11113,11 @@ export async function runOuroCli(args: string[], deps: OuroCliDeps = createDefau
       if (!stopped.stopV1) return stopped.text
     }
   }
-  if (command.kind === "daemon.status") {
-    const text = await v2OnlyMachineStatus(command.json === true, deps, (message) => withUpdateStatusLine(message, deps))
-    if (text !== null) {
-      deps.writeStdout(text)
-      return text
-    }
+  const statusJson = command.kind === "daemon.status" && command.json === true
+  const status = command.kind === "daemon.status" ? await v2MachineStatus(statusJson, deps, (message) => withUpdateStatusLine(message, deps)) : null
+  if (typeof status === "string") {
+    deps.writeStdout(status)
+    return status
   }
   const daemonCommand = toDaemonCommand(command)
   let response: DaemonResponse
@@ -11154,20 +11152,20 @@ export async function runOuroCli(args: string[], deps: OuroCliDeps = createDefau
       deps.writeStdout(message)
       return message
     }
-    if (command.kind === "daemon.status" && isDaemonTimeoutError(error)) {
+    if (status && isDaemonTimeoutError(error)) {
       const detail = error instanceof Error ? error.message : String(error)
-      const message = command.json
+      const message = statusJson
         ? daemonTimeoutStatusJsonOutput(deps.socketPath, error)
         : `daemon status timed out: ${detail}`
-      const withV2 = await addV2AgentStatus(message, command.json === true, deps)
+      const withV2 = status(message)
       deps.writeStdout(withV2)
       return withV2
     }
-    if (command.kind === "daemon.status" && isDaemonUnavailableError(error)) {
-      const message = command.json
+    if (status && isDaemonUnavailableError(error)) {
+      const message = statusJson
         ? daemonUnavailableStatusJsonOutput(deps.socketPath, deps.healthFilePath)
         : withUpdateStatusLine(daemonUnavailableStatusOutput(deps.socketPath, deps.healthFilePath), deps)
-      const withV2 = await addV2AgentStatus(message, command.json === true, deps)
+      const withV2 = status(message)
       deps.writeStdout(withV2)
       return withV2
     }
@@ -11179,10 +11177,8 @@ export async function runOuroCli(args: string[], deps: OuroCliDeps = createDefau
     throw error
   }
   const fallbackMessage = response.summary ?? response.message ?? (response.ok ? "ok" : `error: ${response.error ?? "unknown error"}`)
-  const message = command.kind === "daemon.status"
-    ? command.json
-      ? await addV2AgentStatus(formatDaemonStatusJsonOutput(response), true, deps)
-      : await addV2AgentStatus(withUpdateStatusLine(formatDaemonStatusOutput(response, fallbackMessage), deps), false, deps)
+  const message = status
+    ? status(statusJson ? formatDaemonStatusJsonOutput(response) : withUpdateStatusLine(formatDaemonStatusOutput(response, fallbackMessage), deps))
     : command.kind === "habit.probe" && command.json
       ? habitProbeJsonResponse(response)
     : fallbackMessage
