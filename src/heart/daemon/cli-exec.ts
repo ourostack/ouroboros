@@ -1068,7 +1068,7 @@ const askInstead = (agent: string): string => `msg --to ${agent} "<message>" --w
  * looks like "no conversations" or "nothing promised", and a poke would wait in a v1 queue nobody reads.
  */
 function refuseV1Only(command: ResolvedOuroCliCommand, deps: OuroCliDeps): void {
-  const has = V1_ONLY[command.kind]
+  const has = command.kind === "mailbox.action" ? LETTERS[command.action] : V1_ONLY[command.kind]
   if (!has || !("agent" in command) || typeof command.agent !== "string" || !runsOnV2(command.agent, deps)) return
   const agent = shellArg(command.agent)
   const item = command.kind === "attention.show" ? ` ${shellArg(command.id)}` : ""
@@ -1086,6 +1086,17 @@ const NO_SHEPHERD = { why: "which keeps no Shepherd composer, mandates or pauses
 
 const HABIT_RUNS = { why: "whose habit runs this command can't read. Ask it instead." }
 const WAKES = { why: "which runs its own habits and can't be woken from here. Ask it instead." }
+
+const NO_LETTERS = { why: "which files no letters: its person answers it in a chat. Ask it where the question stands." }
+/** ouro-v2 asks its person in a chat and keeps no letters, so each letter command names what does its job there. */
+const LETTERS: Record<import("../letters/doors").MailboxActionId, { why: string; run?: string }> = {
+  mailbox_send: { why: "which asks its person in a chat instead of a letter. Give it the question to pass on." },
+  mailbox_list: { why: "which files no letters: it asks its person in a chat. Approvals are what waits for them here.", run: "approvals" },
+  mailbox_read: NO_LETTERS,
+  mailbox_wait: NO_LETTERS,
+  mailbox_withdraw: NO_LETTERS,
+  mailbox_deliver: NO_LETTERS,
+}
 
 /** Why each command is no use for an ouro-v2 agent, and the command to run instead; without one, a message to the agent. */
 const V1_ONLY: Partial<Record<OuroCliCommand["kind"], { why: string; run?: string }>> = {
@@ -1111,6 +1122,7 @@ const V1_ONLY: Partial<Record<OuroCliCommand["kind"], { why: string; run?: strin
   "presence.status": NO_ROSTER,
   "presence.failover": NO_ROSTER,
   "agent.move": NO_ROSTER,
+  "mailbox.handle.set": { why: "which takes a person's answer in any chat linked to their friend record. Find the record, then add the handle with ouro friend link.", run: "friend list" },
   "voice.join": NO_LOCAL_AUDIO,
   "voice.leave": NO_LOCAL_AUDIO,
   "voice.status": NO_LOCAL_AUDIO,

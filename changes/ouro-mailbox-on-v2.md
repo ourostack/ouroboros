@@ -1,0 +1,1 @@
+`ouro mailbox` no longer says to start v1's daemon for an agent that runs on ouro-v2. Those agents file no letters: they ask their person in a chat. `mailbox list` now names `ouro approvals`, `mailbox handle set` names `ouro friend list` and `ouro friend link`, and the others say how to ask the agent.

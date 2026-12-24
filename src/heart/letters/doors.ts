@@ -9,7 +9,7 @@ import * as path from "path"
 import { emitNervesEvent } from "../../nerves/runtime"
 import type { CliCommandDeclaration, CliDoorCard } from "../daemon/cli-manifest"
 import type { CommandHelp } from "../daemon/cli-help"
-import { agentErrors, needsSubcommand, unknownFlag, usageError } from "../daemon/cli-commands/cards"
+import { agentErrors, needsSubcommand, runsOnV2, unknownFlag, usageError } from "../daemon/cli-commands/cards"
 import type { DaemonCommand, DaemonResponse } from "../daemon/daemon"
 import type { McpToolSchema } from "../mcp/mcp-server"
 import { parseDeclaredTools, type DeclaredTool } from "../../repertoire/mcp-declared-tools"
@@ -393,7 +393,7 @@ export function mailboxCliDeclarations(): CliCommandDeclaration[] {
     // flag gate answers first as unknown-flag.
     const own = card.errors.filter((error) => error.code !== "no-agent" && error.code !== "unknown-input")
     const errors = [
-      ...own, ...agentErrors(command.name), unknownFlag(command.name),
+      ...own, ...agentErrors(command.name), unknownFlag(command.name), runsOnV2(command.name, action.id === "mailbox_list" ? "approvals" : undefined),
       usageError(command.name, "is missing a word or flag it needs, or got a value it can't read; the error names it.", `Read ouro ${command.name} --help, then run it again.`),
     ]
     const ax: CliDoorCard = {
