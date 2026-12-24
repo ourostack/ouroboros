@@ -50,7 +50,7 @@ pub fn answered_sql(key: &str) -> String {
 }
 
 /// The flag that says `inbound_key` joined the running turn `turn_key`. No key holds a newline.
-fn joined_flag(turn_key: &str, inbound_key: &str) -> String {
+pub(crate) fn joined_flag(turn_key: &str, inbound_key: &str) -> String {
     format!("joined:{inbound_key}\n{turn_key}")
 }
 

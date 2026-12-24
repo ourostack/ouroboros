@@ -24,6 +24,7 @@ pub mod sampling;
 pub mod sense_bridge;
 pub mod senses;
 pub mod synthetic;
+mod waiting;
 
 use hands::{chat_history, outbound_record};
 use heart::monitors::OwnJobs;
@@ -5310,6 +5311,10 @@ impl Daemon {
             TurnStart::Started { attempt } => attempt,
             TurnStart::AlreadyRunning => return Ok(report(&key, "in_progress", "")),
             TurnStart::AlreadyCompleted => {
+                if arc.joined_turn(&key)?.is_some() {
+                    let end = self.turn_end(req)?;
+                    return Ok(end.unwrap_or_else(|| report(&key, "in_progress", "")));
+                }
                 return ended(
                     "duplicate",
                     "already handled; the model was not called again",
@@ -5324,6 +5329,13 @@ impl Daemon {
                 );
             }
         };
+        // Whoever runs it, it reads the messages that waited with it.
+        let waited = arc.waited_together(&key)?;
+        let with_them = (!waited.is_empty()).then(|| TurnRequest {
+            message: waiting::together(&waited, now),
+            ..req.clone()
+        });
+        let req = with_them.as_ref().unwrap_or(req);
         // Another process may have recorded it first.
         arc.set_turn_owner(&key, &owner)?;
         let session_lock = self.session_lock(&req.session);
@@ -5360,12 +5372,14 @@ impl Daemon {
     /// How the turn `req` asked for under its key ended, read from what the daemon saved and
     /// without running anything: its reply or approval, `abandoned` with why when it left neither,
     /// or `None` while it runs or waits to go on after a restart. A turn nobody recorded is
-    /// `not_recorded`.
+    /// `not_recorded`. A message another turn read ended as that turn did.
     pub fn turn_end(&self, req: &TurnRequest) -> Result<Option<TurnReport>> {
         let req = self.canonical_request(req);
         let key = req.inbound_key.as_deref().unwrap_or_default();
         let arc = self.arc_store()?;
-        let Some(turn) = arc.turn_attempt(key)? else {
+        let joined = arc.joined_turn(key)?;
+        let by = joined.as_deref().unwrap_or(key);
+        let Some(turn) = arc.turn_attempt(by)? else {
             return Ok(Some(report(key, "not_recorded", "")));
         };
         match (turn.status, turn.last_error) {
@@ -5377,12 +5391,12 @@ impl Daemon {
             _ => {}
         }
         let mut history = self.load_history(&req.session)?;
-        let mut ended = match resume::find(&arc, &req, key, &mut history)? {
+        let mut ended = match resume::find(&arc, &req, by, &mut history)? {
             Found::Approval(cp) => self.render(key, TurnOutcome::AwaitingApproval(cp), 0),
             Found::Reply(text) => report(key, "completed", &text),
             _ => report(key, "abandoned", "the turn ended without a saved reply"),
         };
-        ended.delivered = resume::delivered(&history, key);
+        ended.delivered = resume::delivered(&history, by);
         Ok(Some(ended))
     }
 

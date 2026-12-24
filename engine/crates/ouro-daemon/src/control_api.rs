@@ -1636,10 +1636,14 @@ fn resume_turns(state: &Arc<ServerState>, turns: Vec<TurnRequest>) {
             .or_default()
             .push(turn);
     }
-    for turns in by_session.into_values() {
+    for mut turns in by_session.into_values() {
         let state = Arc::clone(state);
         std::thread::spawn(move || {
-            for req in turns {
+            while !turns.is_empty() {
+                let req = turns.remove(0);
+                // When they can't be read together, each runs by itself.
+                let read = state.daemon.read_together(&req, &turns).unwrap_or_default();
+                turns.retain(|t| !t.inbound_key.as_ref().is_some_and(|key| read.contains(key)));
                 let model = state.lanes.executor(req.lane);
                 match state.daemon.run_turn_arc(&req, model) {
                     Ok(report) => {
