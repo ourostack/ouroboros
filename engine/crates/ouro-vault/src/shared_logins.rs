@@ -203,7 +203,7 @@ fn find(items: &Items, asked: &str, account: &str) -> Result<String, VaultError>
     let hint = match shared.is_empty() {
         true => nothing_shared(account),
         false => format!(
-            "Shared with {account}: {}. If the one you need isn't there, ask the person to share it.",
+            "Shared with {account}: {}. If the one you need isn't there, ask the person to share that password.",
             shared.join(", ")
         ),
     };

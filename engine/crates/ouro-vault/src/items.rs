@@ -40,7 +40,7 @@ impl AgentVault {
         };
         if items.all.iter().filter(|item| item.name == COPILOT).count() > 1 {
             return Err(VaultError::failed(format!(
-                "the vault holds more than one {COPILOT}; a person needs to delete the wrong one"
+                "the vault holds more than one {COPILOT}; a person needs to sign in to it and delete the wrong one"
             )));
         }
         let invalid = || VaultError::failed(format!("the vault's {COPILOT} is not one ouro wrote"));
