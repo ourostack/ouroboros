@@ -1,0 +1,77 @@
+name: whisper-cli
+
+# The program that hears voice notes on a Mac that has none. whisper.cpp publishes no Mac build, and
+# Homebrew's needs Homebrew, llama.cpp and SDL, so this builds one file that needs only macOS, for
+# Apple silicon and Intel. A pull request that touches this file builds and tries it; main publishes
+# it, once per TAG. engine/crates/ouro-sense-host/src/transcribe.rs downloads it by its SHA-256, so
+# a new build is a new TAG here first, then that constant.
+
+on:
+  pull_request:
+    paths: [".github/workflows/whisper-cli.yml"]
+  push:
+    branches: [main]
+    paths: [".github/workflows/whisper-cli.yml"]
+
+permissions:
+  contents: read
+
+env:
+  TAG: whisper-cli-1.9.6
+  # whisper.cpp v1.9.6
+  COMMIT: 96ec4d9823e9d0211944172da35f9f29134af990
+
+jobs:
+  build:
+    runs-on: macos-15
+    timeout-minutes: 20
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          repository: ggml-org/whisper.cpp
+          ref: ${{ env.COMMIT }}
+
+      - name: Build for both kinds of Mac
+        run: |
+          for arch in arm64 x86_64; do
+            cmake -B "build-$arch" -DCMAKE_BUILD_TYPE=Release \
+              -DCMAKE_OSX_ARCHITECTURES="$arch" -DCMAKE_SYSTEM_PROCESSOR="$arch" -DCMAKE_SYSTEM_NAME=Darwin \
+              -DCMAKE_OSX_DEPLOYMENT_TARGET=13.3 -DBUILD_SHARED_LIBS=OFF -DGGML_NATIVE=OFF \
+              -DGGML_OPENMP=OFF -DGGML_METAL_EMBED_LIBRARY=ON -DWHISPER_BUILD_TESTS=OFF
+            cmake --build "build-$arch" --target whisper-cli -j 4
+            strip "build-$arch/bin/whisper-cli"
+          done
+          lipo -create -output whisper-cli build-arm64/bin/whisper-cli build-x86_64/bin/whisper-cli
+          codesign --force --sign - whisper-cli
+
+      - name: Needs nothing but macOS
+        run: |
+          for arch in arm64 x86_64; do
+            otool -arch "$arch" -L whisper-cli
+            ! otool -arch "$arch" -L whisper-cli | tail -n +2 | grep -vE '^[[:space:]]+(/usr/lib/|/System/Library/)'
+          done
+
+      - name: Hears speech
+        run: |
+          curl -fsSL -o model.bin https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-base.en.bin
+          ./whisper-cli -m model.bin -f samples/jfk.wav -nt -np -ng | tee heard.txt
+          grep -q "ask not what your country can do for you" heard.txt
+          ls -l whisper-cli
+          shasum -a 256 whisper-cli
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: whisper-cli
+          path: whisper-cli
+
+      - name: Publish
+        if: github.event_name == 'push'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release view "$TAG" -R "$GITHUB_REPOSITORY" && exit 0
+          gh release create "$TAG" whisper-cli LICENSE -R "$GITHUB_REPOSITORY" --latest=false \
+            --target "$GITHUB_SHA" --title "$TAG" \
+            --notes "whisper.cpp's whisper-cli ($COMMIT) as one file for any Mac. Ouroboros downloads it to hear voice notes."
