@@ -1,4 +1,4 @@
 - When one step of an ouro-v2 agent's work hits the output token limit, the agent now carries on instead of ending its turn there. If the limit cut a tool call, that call never runs, and the agent is told why, and how far the call got, so it can send it again in smaller parts. This holds for every provider and for chats, scheduled tasks and child agents.
 - A long reply that hits the limit now reaches its reader whole, as one reply, however many steps it takes and with nothing repeated, also when a restart or a new message comes in the middle. It no longer ends in "[reply cut off]", and no turn ends as `completed_truncated`.
 - A child agent stopped by its own step, token or time limit in the middle of a reply now hands back what it had said so far.
-- `write_file` can add to the end of a file (`append`), so a long file can be written in parts, and it says when it replaced what a file had.
+- `write_file` can add to the end of a file, on a new line (`append`), so a long file can be written in parts, and it says when it replaced what a file had.

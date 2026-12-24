@@ -558,17 +558,18 @@ fn a_long_file_is_written_in_parts_and_a_write_says_what_it_replaced() {
     let first = write(json!({"path": "a.md", "content": "1\n"}));
     assert_eq!(first, "wrote 2 bytes to a.md");
     let next = write(json!({"path": "a.md", "content": "2\n", "append": true}));
-    assert_eq!(next, "added 2 bytes to the end of a.md, after the 2 it had");
+    assert_eq!(
+        next,
+        "added 2 bytes on a new line at the end of a.md, after the 2 it had"
+    );
     let file = || std::fs::read_to_string(dir.path().join("a.md")).unwrap();
     assert_eq!(file(), "1\n2\n");
     write(json!({"path": "b.md", "content": "1"}));
-    let joined = write(json!({"path": "b.md", "content": "2", "append": true}));
-    assert!(
-        joined.ends_with("so this went on in their last line"),
-        "{joined}"
-    );
-    let whole = write(json!({"path": "b.md", "content": "\n3", "append": true}));
-    assert!(whole.ends_with("after the 2 it had"), "{whole}");
+    for next in ["2", "\n3\n"] {
+        write(json!({"path": "b.md", "content": next, "append": true}));
+    }
+    let b = std::fs::read_to_string(dir.path().join("b.md")).unwrap();
+    assert_eq!(b, "1\n2\n3\n");
     let over = write(json!({"path": "a.md", "content": "3\n"}));
     assert!(
         over.starts_with("wrote 2 bytes to a.md, replacing the 4 it had, which are gone"),
