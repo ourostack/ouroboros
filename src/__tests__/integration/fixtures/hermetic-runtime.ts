@@ -293,7 +293,10 @@ process.exit(1)
   )
 }
 
-async function startFakeProviderServer(mode: HermeticProviderMode): Promise<{ server: http.Server; baseUrl: string }> {
+/** What the pretend model does next in a streamed turn, given the conversation so far. */
+export type HermeticReply = (messages: Array<Record<string, any>>) => { text?: string; calls?: Array<{ name: string; args: Record<string, unknown> }> }
+
+async function startFakeProviderServer(mode: HermeticProviderMode, reply?: HermeticReply): Promise<{ server: http.Server; baseUrl: string }> {
   const server = http.createServer((req, res) => {
     if (req.method !== "POST" || req.url !== "/chat/completions") {
       res.writeHead(404, { "content-type": "application/json" })
@@ -307,8 +310,9 @@ async function startFakeProviderServer(mode: HermeticProviderMode): Promise<{ se
       body += chunk
     })
     req.on("end", () => {
+      let request: any
       try {
-        JSON.parse(body)
+        request = JSON.parse(body)
       } catch {
         res.writeHead(400, { "content-type": "application/json" })
         res.end(JSON.stringify({ error: { message: "invalid json" } }))
@@ -318,6 +322,16 @@ async function startFakeProviderServer(mode: HermeticProviderMode): Promise<{ se
       if (mode === "fail-live-check") {
         res.writeHead(401, { "content-type": "application/json" })
         res.end(JSON.stringify({ error: { message: "integration test rejected this credential" } }))
+        return
+      }
+
+      if (request.stream && reply) {
+        const { text, calls } = reply(request.messages)
+        const at = request.messages.length
+        const delta = { role: "assistant", ...(text ? { content: text } : {}), ...(calls ? { tool_calls: calls.map((call, index) => ({ index, id: `call_${at}_${index}`, type: "function", function: { name: call.name, arguments: JSON.stringify(call.args) } })) } : {}) }
+        const chunk = (choice: object) => `data: ${JSON.stringify({ id: "chatcmpl-test", object: "chat.completion.chunk", created: 1, model: PROVIDER_MODEL, choices: [{ index: 0, ...choice }] })}\n\n`
+        res.writeHead(200, { "content-type": "text/event-stream" })
+        res.end(`${chunk({ delta, finish_reason: null })}${chunk({ delta: {}, finish_reason: calls ? "tool_calls" : "stop" })}data: [DONE]\n\n`)
         return
       }
 
@@ -418,7 +432,7 @@ function runSpawnedProcess(command: string, args: string[], options: { env: Node
 }
 
 export async function createHermeticRuntimeHarness(
-  options: { providerMode?: HermeticProviderMode } = {},
+  options: { providerMode?: HermeticProviderMode; reply?: HermeticReply } = {},
 ): Promise<HermeticRuntimeHarness> {
   ensureBuildExists()
   const providerMode = options.providerMode ?? "ok"
@@ -440,7 +454,7 @@ export async function createHermeticRuntimeHarness(
   fs.mkdirSync(path.join(agentRoot, "tasks"), { recursive: true })
   fs.writeFileSync(path.join(agentRoot, "agent.json"), `${JSON.stringify(createAgentJson(), null, 2)}\n`, "utf8")
 
-  const providerServer = await startFakeProviderServer(providerMode)
+  const providerServer = await startFakeProviderServer(providerMode, options.reply)
   const updatedAt = new Date().toISOString()
 
   const unlockKey = `ouro.vault:${VAULT_SERVER_URL}:${VAULT_EMAIL}`
