@@ -25,6 +25,7 @@ afterAll(() => { fs.rmSync(fixtureDir, { recursive: true, force: true }) })
 import { runOuroCli } from "../../../heart/daemon/cli-exec"
 import { COMMAND_REGISTRY } from "../../../heart/daemon/cli-help"
 import { parseOuroCommand } from "../../../heart/daemon/cli-parse"
+import { getAgentName, resetIdentity } from "../../../heart/identity"
 import type { OuroCliDeps } from "../../../heart/daemon/cli-types"
 
 function makeDeps(): OuroCliDeps {
@@ -49,8 +50,9 @@ describe("ouro voice parse", () => {
       "--idle-silence-ms", "5000", "--max-duration-ms", "60000",
     ])).toEqual({
       kind: "voice.join",
+      agent: "slugger",
       request: {
-        agentName: "slugger", friendId: "ari", participants: "Ari, Sam", occasion: "podcast prep", mode: "conversation",
+        agentName: "", friendId: "ari", participants: "Ari, Sam", occasion: "podcast prep", mode: "conversation",
         ownerAlone: true, ownerName: "Ari", silentConsent: "everyone agreed", notify: { friendId: "ari", channel: "cli", key: "session" },
         files: { inputPath: inFile, outputPath: outFile }, idleSilenceMs: 5000, maxDurationMs: 60000,
       },
@@ -58,7 +60,7 @@ describe("ouro voice parse", () => {
   })
 
   it("parses a minimal join, leave and status", () => {
-    expect(parseOuroCommand(["voice", "join", "--agent", "slugger"])).toEqual({ kind: "voice.join", request: { agentName: "slugger" } })
+    expect(parseOuroCommand(["voice", "join", "--agent", "slugger"])).toEqual({ kind: "voice.join", agent: "slugger", request: { agentName: "" } })
     expect(parseOuroCommand(["voice", "leave", "--agent", "slugger"])).toEqual({ kind: "voice.leave", agent: "slugger" })
     expect(parseOuroCommand(["voice", "status", "--agent", "slugger"])).toEqual({ kind: "voice.status", agent: "slugger" })
   })
@@ -67,8 +69,7 @@ describe("ouro voice parse", () => {
     const bad: string[][] = [
       ["voice"],
       ["voice", "dance", "--agent", "slugger"],
-      ["voice", "join"],
-      ["voice", "leave"],
+      ["voice", "join", "--agent"],
       ["voice", "join", "--agent", "slugger", "--mode", "listen"],
       ["voice", "join", "--agent", "slugger", "--input-file", inFile],
       ["voice", "join", "--agent", "slugger", "--output-file", outFile],
@@ -87,7 +88,7 @@ describe("ouro voice parse", () => {
 
 describe("ouro voice help", () => {
   it("is registered", () => {
-    expect(COMMAND_REGISTRY.voice.usage).toContain("ouro voice join --agent <name>")
+    expect(COMMAND_REGISTRY.voice.usage).toContain("ouro voice join [--agent <name>]")
     expect(COMMAND_REGISTRY.voice.subcommands).toEqual(["join", "leave", "status"])
   })
 })
@@ -102,6 +103,16 @@ describe("ouro voice execution", () => {
     expect(result).toContain("local-audio-abc")
     expect(result).toContain("left")
     expect(deps.sendCommand).not.toHaveBeenCalled()
+  })
+
+  it("joins as the only agent when none is named, for the notices a failed join sends too", async () => {
+    join.runLocalAudioJoin.mockImplementationOnce(async () => ({ reason: getAgentName(), callSid: "local-audio-abc", durationMs: 1 }))
+    try {
+      expect(await runOuroCli(["voice", "join"], makeDeps())).toContain("(slugger)")
+      expect(join.runLocalAudioJoin).toHaveBeenCalledWith({ agentName: "slugger" }, { marker: "deps" })
+    } finally {
+      resetIdentity()
+    }
   })
 
   it("leaves and reports status", async () => {

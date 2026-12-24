@@ -63,7 +63,7 @@ describe("ouro mcp-serve CLI command", () => {
       meta: {},
     })
 
-    expect(() => parseOuroCommand(["mcp-serve"])).toThrow("--agent")
+    expect(() => parseOuroCommand(["mcp-serve", "--agent"])).toThrow("--agent")
 
     emitNervesEvent({
       component: "daemon",

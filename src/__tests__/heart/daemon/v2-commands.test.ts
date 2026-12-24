@@ -539,3 +539,48 @@ describe("MCP servers and the desk of an agent on ouro-v2", () => {
     await expect(run("mcp", "list")).rejects.toMatchObject({ message: expect.stringContaining("> mcp list --bundle ") })
   })
 })
+
+describe("commands that find the agent, and v1's own ones asked of an agent on ouro-v2", () => {
+  it.each([
+    [["voice", "join", "--mode", "conversation", "--why", "Ari asked me to"], null],
+    [["voice", "leave", "--why", "Ari asked me to"], null],
+    [["voice", "status"], null],
+    [["presence", "join"], "ouro doctor --agent slugger"],
+    [["presence", "handoff", "teams", "mini"], "ouro doctor --agent slugger"],
+    [["presence", "status"], "ouro doctor --agent slugger"],
+    [["presence", "failover", "take", "teams"], "ouro doctor --agent slugger"],
+    [["presence", "failover", "release", "teams"], "ouro doctor --agent slugger"],
+    [["move", "slugger", "here"], "ouro doctor --agent slugger"],
+    [["habit", "cancel", "--agent", "slugger", "--habit", "h", "--evidence", "e"], null],
+    [["shepherd", "chat", "--agent", "slugger"], null],
+    [["shepherd", "status", "--agent", "slugger"], null],
+  ])("says why %j has nothing to do there, and starts nothing", async (args, next) => {
+    const { deps, run } = cli(home({ slugger: "v2" }), { runShepherdOperation: vi.fn(), startShepherdChat: vi.fn() })
+    const error = await run(...args).then(() => null, (thrown: Error & { code?: string }) => thrown)
+    expect(error).toMatchObject({ code: "runs-on-v2", message: expect.stringContaining("slugger runs on ouro-v2") })
+    expect(error!.message).toContain(next ?? "Run: ouro msg --to slugger")
+    for (const touched of [deps.sendCommand, deps.startDaemonProcess, deps.runV2Command, deps.runShepherdOperation, deps.startShepherdChat]) expect(touched).not.toHaveBeenCalled()
+  })
+
+  it("serves the only agent's tools without its name, and never asks which on standard input", async () => {
+    const only = home({ slugger: "v2" })
+    const one = cli(only)
+    for (const name of ["mcp-serve", "acp-serve"]) {
+      await one.run(name)
+      expect(one.deps.runV2Command).toHaveBeenLastCalledWith(name, expect.arrayContaining([path.join(only, "slugger.ouro")]))
+    }
+    const promptInput = vi.fn(async () => "1")
+    const two = cli(home({ slugger: "v2", other: "v2" }), { canAskPerson: () => true, promptInput })
+    for (const name of ["mcp-serve", "acp-serve"]) await expect(two.run(name)).rejects.toMatchObject({ code: "which-agent" })
+    expect(promptInput).not.toHaveBeenCalled()
+    expect(two.deps.runV2Command).not.toHaveBeenCalled()
+  })
+
+  it("sends `ouro logs` to doctor where every agent runs on ouro-v2, and shows v1's log anywhere else", async () => {
+    const tailLogs = vi.fn()
+    await expect(cli(home({ slugger: "v2" }), { tailLogs }).run("logs")).rejects.toMatchObject({ code: "runs-on-v2", message: expect.stringContaining("Run: ouro doctor") })
+    expect(tailLogs).not.toHaveBeenCalled()
+    await cli(home({ slugger: "v2", butler: "v1" }), { tailLogs }).run("logs")
+    expect(tailLogs).toHaveBeenCalledTimes(1)
+  })
+})

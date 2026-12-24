@@ -1,0 +1,4 @@
+- `ouro mcp doctor`, `ouro mcp canary`, `ouro mcp-serve`, `ouro acp-serve`, `ouro voice` and `ouro presence` no longer need `--agent` on a machine with one agent. With several, `mcp-serve` and `acp-serve` fail and name them; the others ask in a terminal.
+- For an agent on ouro-v2, `ouro presence`, `ouro move`, `ouro voice`, `ouro habit cancel` and `ouro shepherd` now say why they have nothing to do there and what to run instead. They used to start or change things only v1 reads.
+- `ouro logs` on a machine where v1's daemon runs no agent now sends you to `ouro doctor` instead of printing nothing.
+- `ouro voice join --mode conversation` works again; it was refused as an extra word.

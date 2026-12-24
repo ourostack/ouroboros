@@ -102,8 +102,9 @@ describe("ouro mcp canary", () => {
     })
   })
 
-  it("requires an agent", () => {
-    expect(() => parseOuroCommand(["mcp", "canary"])).toThrow("mcp canary requires --agent")
+  it("takes no agent, but not --agent without a name", () => {
+    expect(parseOuroCommand(["mcp", "canary"])).toEqual({ kind: "mcp.canary" })
+    expect(() => parseOuroCommand(["mcp", "canary", "--agent"])).toThrow("requires a name after --agent")
   })
 
   it("parses mcp doctor for an agent", () => {
@@ -168,8 +169,8 @@ describe("ouro mcp canary", () => {
     })
   })
 
-  it("requires an agent for mcp doctor", () => {
-    expect(() => parseOuroCommand(["mcp", "doctor"])).toThrow("mcp doctor requires --agent")
+  it("takes no agent for mcp doctor", () => {
+    expect(parseOuroCommand(["mcp", "doctor"])).toEqual({ kind: "mcp.doctor" })
   })
 
   it("rejects unknown mcp doctor flags", () => {
