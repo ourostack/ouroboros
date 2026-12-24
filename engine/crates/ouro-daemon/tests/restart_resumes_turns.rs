@@ -9,7 +9,7 @@ use ouro_core::telemetry::MemorySink;
 use ouro_core::{
     CancelToken, Clock, ContentBlock, Effect, ManualClock, Message, ModelError, ModelEvent,
     ModelExecutor, ModelRequest, ModelStream, Role, StopReason, ToolCall, ToolContext,
-    ToolDescriptor, ToolExecutor, ToolOutcome,
+    ToolDescriptor, ToolExecutor, ToolOutcome, Trust,
 };
 use ouro_daemon::{
     BackgroundScheduler, ControlConfig, ControlServer, Daemon, DaemonTurnRunner, SchedulerConfig,
@@ -1173,4 +1173,116 @@ fn a_task_an_old_daemon_may_still_run_does_not_use_up_the_start_of_the_next() {
     assert_eq!(status("rem-1"), "active");
     let held = store.turn_attempt(REMINDER).unwrap().unwrap();
     assert_eq!((held.status, held.attempts), (TurnStatus::Running, 1));
+}
+
+/// Leaves message `key` waiting in `desk` as a daemon that is gone left it, sent `hours` ago.
+fn waiting(store: &ArcStore, key: &str, text: &str, trust: Trust, hours: u64) {
+    let mut req = TurnRequest::new("desk", text);
+    req.trust = trust;
+    let mut payload = serde_json::to_value(req).unwrap();
+    payload["inbound_key"] = json!(key);
+    payload["owner"] = json!({"boot": "gone", "owner_pid": 999_999_999, "owner_start": 0});
+    let event = InboundEvent {
+        transport: "test",
+        idempotency_key: key,
+        payload: &payload,
+    };
+    let now = ouro_core::SystemClock.now_ms();
+    store
+        .record_inbound(&event, now - hours * 3_600_000)
+        .unwrap();
+    store.begin_turn(key, 9, now).unwrap();
+}
+
+fn until_over(store: &ArcStore, keys: &[&str]) {
+    let give_up = Instant::now() + PATIENCE;
+    let over = |key: &&str| {
+        let turn = store.turn_attempt(key).unwrap().unwrap();
+        turn.status == TurnStatus::Completed
+    };
+    while !keys.iter().all(over) {
+        assert!(Instant::now() < give_up, "never over: {keys:?}");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// What each model call was asked last.
+fn asks(model: &NoteModel) -> Vec<String> {
+    let calls = model.1.lock().unwrap();
+    let last = calls.iter().map(|messages| messages.last().unwrap());
+    last.map(|m| serde_json::to_string(m).unwrap()).collect()
+}
+
+#[test]
+fn messages_that_waited_behind_a_cut_off_turn_are_read_together_once_and_say_how_old_they_are() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = bundle(dir.path());
+    let store = ArcStore::open_bundle(&root).unwrap();
+    waiting(&store, "film", "make the film", Trust::Friend, 6);
+    waiting(&store, "one", "first news", Trust::Friend, 5);
+    waiting(&store, "two", "second news", Trust::Friend, 3);
+    waiting(&store, "other", "from someone else", Trust::Family, 2);
+    let done = Message::user(vec![ContentBlock::tool_result("call_0", "noted", false)]);
+    save(
+        &store,
+        "desk",
+        &[asked("film"), call("note", json!({})), done],
+    );
+
+    let (_daemon, model, server) = start(&root, Arc::new(Stuck(None)));
+    until_over(&store, &["film", "one", "two", "other"]);
+    drop(server);
+    let asks = asks(&model);
+    assert_eq!(asks.len(), 3, "one turn reads both: {asks:#?}");
+    assert!(asks[0].contains("You were cut off"), "{}", asks[0]);
+    let read = |text: &str| {
+        asks[1]
+            .find(text)
+            .unwrap_or_else(|| panic!("{text}: {}", asks[1]))
+    };
+    assert!(read("5h ago") < read("first news"));
+    assert!(read("first news") < read("3h ago") && read("3h ago") < read("second news"));
+    assert!(!asks[1].contains("from someone else"), "{}", asks[1]);
+    assert!(asks[2].contains("from someone else") && asks[2].contains("2h ago"));
+    assert!(!asks[2].contains("news"), "{}", asks[2]);
+}
+
+#[test]
+fn a_message_read_by_a_turn_ends_as_that_turn_did() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = bundle(dir.path());
+    let store = ArcStore::open_bundle(&root).unwrap();
+    waiting(&store, "one", "first news", Trust::Friend, 5);
+    waiting(&store, "two", "second news", Trust::Friend, 3);
+    waiting(&store, "three", "third news", Trust::Friend, 2);
+    // Stopped after the turn that read them both was settled, and before the second was.
+    store.join_turn("one", "two", 1).unwrap();
+    store.complete_turn("one").unwrap();
+    let (_daemon, model, server) = start(&root, Arc::new(Stuck(None)));
+    until_over(&store, &["one", "two", "three"]);
+    drop(server);
+    assert!(!format!("{:?}", asks(&model)).contains("second news"));
+
+    // Cut off in the turn that reads them: it goes on, and neither is read by another.
+    let dir = tempfile::tempdir().unwrap();
+    let root = bundle(dir.path());
+    let store = ArcStore::open_bundle(&root).unwrap();
+    waiting(&store, "one", "first news", Trust::Friend, 5);
+    waiting(&store, "two", "second news", Trust::Friend, 3);
+    for _ in 0..4 {
+        store.recover_incomplete(9).unwrap();
+        store.begin_turn("two", 9, 1).unwrap();
+    }
+    store.join_turn("one", "two", 1).unwrap();
+    let done = Message::user(vec![ContentBlock::tool_result("call_0", "noted", false)]);
+    save(
+        &store,
+        "desk",
+        &[asked("one"), call("note", json!({})), done],
+    );
+    let (_daemon, model, server) = start(&root, Arc::new(Stuck(None)));
+    until_over(&store, &["one", "two"]);
+    drop(server);
+    assert_eq!(asks(&model).len(), 1);
+    assert!(told(&store).is_empty());
 }

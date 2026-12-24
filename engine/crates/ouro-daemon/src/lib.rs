@@ -24,6 +24,7 @@ pub mod sampling;
 pub mod sense_bridge;
 pub mod senses;
 pub mod synthetic;
+mod waiting;
 
 use hands::{chat_history, outbound_record};
 use heart::monitors::OwnJobs;
@@ -3206,7 +3207,22 @@ impl Daemon {
         for turn in found.replay {
             let command = turn.payload["command"] == true;
             let theirs = elsewhere(turn.machine_id.as_deref());
-            if turn.fruitless() >= MAX_TURN_ATTEMPTS && !theirs {
+            // Another turn reads this message, so it ends as that one does.
+            let joined = arc.joined_turn(&turn.inbound_key)?;
+            if let Some(reader) = &joined {
+                if let Some((_, why)) = lost.iter().find(|(key, _)| key == reader) {
+                    let why = why.clone();
+                    untold.push((turn.inbound_key.clone(), why.clone()));
+                    lost.push((turn.inbound_key, why));
+                    continue;
+                }
+                let reader = arc.turn_attempt(reader)?;
+                if reader.is_some_and(|t| t.status == ouro_arc::TurnStatus::Completed) {
+                    arc.complete_turn(&turn.inbound_key)?;
+                    continue;
+                }
+            }
+            if joined.is_none() && turn.fruitless() >= MAX_TURN_ATTEMPTS && !theirs {
                 let why = format!(
                     "the daemon stopped this turn {MAX_TURN_ATTEMPTS} times in a row before it \
                      finished another step; it won't be tried again"
@@ -3285,25 +3301,36 @@ impl Daemon {
 
     /// Settles a turn gone on with after a restart that then failed. Nobody waits for its reply any
     /// more, so the agent is told, unless someone stopped the turn. One that failed before it
-    /// started is left for the next start.
-    pub(crate) fn resumed_turn_failed(&self, req: &TurnRequest, error: &DaemonError) -> Result<()> {
+    /// started is left for the next start, and the answer is then `false`. `read` are the other
+    /// messages the turn read.
+    pub(crate) fn resumed_turn_failed(
+        &self,
+        req: &TurnRequest,
+        read: &[&str],
+        error: &DaemonError,
+    ) -> Result<bool> {
         let Some(key) = &req.inbound_key else {
-            return Ok(());
+            return Ok(false);
         };
         let (arc, why) = (self.arc_store()?, error.to_string());
         let turn = arc.turn_attempt(key)?;
         if turn.is_none_or(|t| t.last_error.as_ref() != Some(&why)) {
-            return Ok(());
+            return Ok(false);
         }
         let stopped = matches!(
             error,
             DaemonError::Turn(TurnError::Model(ModelError::Cancelled))
         );
         if !stopped {
-            self.tell_unanswered(&[(key.clone(), why)])?;
+            let keys = std::iter::once(key.as_str()).chain(read.iter().copied());
+            let lost: Vec<_> = keys.map(|key| (key.to_string(), why.clone())).collect();
+            self.tell_unanswered(&lost)?;
+        }
+        for key in read {
+            arc.fail_turn(key, &why, 0)?;
         }
         arc.recover_incomplete_where(0, |t| t.inbound_key == *key && t.last_error.is_some())?;
-        Ok(())
+        Ok(true)
     }
 
     /// Wakes the agent once about messages that failed and won't run again, each with why, so that

@@ -1,0 +1,1 @@
+Messages that waited behind a turn when the daemon restarted are now read together. Before, each ran later as a turn of its own, hours late and with nothing saying how old it was. Now those that came one after another from the same sender are one turn, oldest first and each with its age, so the agent can tell what is out of date and answer once.

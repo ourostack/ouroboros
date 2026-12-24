@@ -562,6 +562,21 @@ impl ArcStore {
         })
     }
 
+    /// When message `inbound_key` came in.
+    pub fn inbound_received_ms(&self, inbound_key: &str) -> Result<Option<u64>> {
+        self.transaction(|tx| {
+            let at: Option<i64> = tx
+                .conn()
+                .query_row(
+                    "SELECT received_at_ms FROM inbound_journal WHERE idempotency_key = ?1",
+                    [inbound_key],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            Ok(at.and_then(|at| u64::try_from(at).ok()))
+        })
+    }
+
     /// Settles a turn: `running` once its attempt is done, or `pending` when recovery finds
     /// the turn already answered and it must not run again. Terminal turns stay as they are.
     pub fn complete_turn(&self, inbound_key: &str) -> Result<()> {

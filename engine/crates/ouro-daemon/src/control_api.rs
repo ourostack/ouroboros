@@ -27,7 +27,7 @@ use ouro_sense_host::steer::SteerError;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha1::{Digest, Sha1};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
@@ -1629,27 +1629,25 @@ fn finished_turn(state: &ServerState, report: &TurnReport, session: &str) -> Val
 /// Goes on with the turns the previous daemon was cut off in, each conversation's in order. A
 /// caller that sends one again meanwhile hears it is in progress.
 fn resume_turns(state: &Arc<ServerState>, turns: Vec<TurnRequest>) {
-    let mut by_session: BTreeMap<String, Vec<TurnRequest>> = BTreeMap::new();
+    let mut by_session: BTreeMap<String, VecDeque<TurnRequest>> = BTreeMap::new();
     for turn in turns {
         by_session
             .entry(turn.session.clone())
             .or_default()
-            .push(turn);
+            .push_back(turn);
     }
-    for turns in by_session.into_values() {
+    for mut turns in by_session.into_values() {
         let state = Arc::clone(state);
         std::thread::spawn(move || {
-            for req in turns {
-                let model = state.lanes.executor(req.lane);
-                match state.daemon.run_turn_arc(&req, model) {
-                    Ok(report) => {
-                        finished_turn(&state, &report, &req.session);
-                    }
-                    // A failure is saved with the turn, where `doctor` reads it.
-                    Err(error) => {
-                        let _ = state.daemon.resumed_turn_failed(&req, &error);
-                    }
+            // What can't be read or settled now is found by the next start.
+            while let Some(next) = state.daemon.next_waiting(&mut turns) {
+                let Ok(next) = next else { continue };
+                let model = state.lanes.executor(next.req.lane);
+                let ran = state.daemon.run_turn_arc(&next.req, model);
+                if let Ok(report) = &ran {
+                    finished_turn(&state, report, &next.req.session);
                 }
+                let _ = state.daemon.settle_waiting(next, &ran, &mut turns);
             }
         });
     }
