@@ -2,7 +2,7 @@
 
 use crate::ax::{AxRef, OutcomeBuilder, OutcomeState, Postcondition};
 use crate::backup_cli::reply;
-use crate::{ExecResult, Parsed, TOOL_NAME, failure, flag, live_client_for, next_step};
+use crate::{ExecResult, Parsed, TOOL_NAME, daemon_for, failure, flag, next_step};
 use ouro_daemon::{ControlClient, Daemon};
 use serde_json::json;
 use std::time::{Duration, Instant};
@@ -14,7 +14,11 @@ pub(crate) fn run(p: &Parsed, daemon: &Daemon) -> ExecResult {
     let root = daemon.bundle().root();
     let session = flag(p, "session").unwrap_or_default();
     let doctor = format!("{TOOL_NAME} doctor --bundle {} --json", root.display());
-    let Some((_, client)) = live_client_for(root) else {
+    let live = match daemon_for(p, root) {
+        Ok(live) => live,
+        Err(silent) => return *silent,
+    };
+    let Some((_, client)) = live else {
         let agent = &daemon.bundle().agent.name;
         let summary = format!("`{agent}` has no daemon running, so no turn is running in it.");
         return done(session, summary, false);

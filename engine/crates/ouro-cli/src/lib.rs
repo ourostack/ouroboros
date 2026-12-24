@@ -1838,6 +1838,69 @@ pub(crate) fn live_client_for(
     client.health().ok().map(|_| (desc, client))
 }
 
+/// How long a daemon that runs and doesn't answer is waited for. Lane work-stays-on-its-mac chose a
+/// minute on 2026-12-24 (ourostack/ouroboros#3529), a guess: a Mac with load averages above 100 took
+/// longer than one health check allows, and a person is told within a minute or so.
+const ANSWERS_WITHIN: Duration = Duration::from_secs(60);
+
+/// [`live_client_for`] for a command that would do the daemon's work itself: `None` only when no
+/// daemon runs. One that runs and is slow is waited for, and an error if it stays silent.
+pub(crate) fn daemon_for(
+    p: &Parsed,
+    root: &Path,
+) -> std::result::Result<Option<(ouro_daemon::DaemonDescriptor, ControlClient)>, Box<ExecResult>> {
+    wait_for_daemon(root, ANSWERS_WITHIN).map_err(|problem| {
+        let fix = format!(
+            "nothing was started; try again once `{TOOL_NAME} status --bundle {}` answers",
+            root.display()
+        );
+        let failed = failure(&p.command, "daemon_not_answering", problem, fix);
+        Box::new(backup_cli::reply(failed, String::new()))
+    })
+}
+
+fn wait_for_daemon(
+    root: &Path,
+    wait: Duration,
+) -> std::result::Result<Option<(ouro_daemon::DaemonDescriptor, ControlClient)>, String> {
+    let give_up = Instant::now() + wait;
+    let mut told = false;
+    loop {
+        // Read each time: a restart puts another daemon in its place.
+        let Some(desc) = read_descriptor(root) else {
+            return Ok(None);
+        };
+        let client = ControlClient::from_descriptor(&desc);
+        let Err(why) = client.health() else {
+            return Ok(Some((desc, client)));
+        };
+        if !ouro_core::turn::is_os_pid_alive(desc.pid) || nobody_listens(&desc.addr) {
+            return Ok(None);
+        }
+        let silent = format!(
+            "the daemon is running (pid {}) but didn't answer: {why}",
+            desc.pid
+        );
+        if Instant::now() >= give_up {
+            return Err(silent);
+        }
+        if !told {
+            eprintln!("{TOOL_NAME}: {silent}. Waiting for it.");
+            told = true;
+        }
+        std::thread::sleep(Duration::from_millis(500));
+    }
+}
+
+/// Whether `addr` refuses a connection. A daemon that is only slow doesn't.
+fn nobody_listens(addr: &str) -> bool {
+    let Ok(addr) = addr.parse() else {
+        return true;
+    };
+    std::net::TcpStream::connect_timeout(&addr, Duration::from_secs(3))
+        .is_err_and(|e| e.kind() == std::io::ErrorKind::ConnectionRefused)
+}
+
 fn live_status(client: &ControlClient) -> Result<Value, String> {
     let mut status = client.status()?;
     // Earlier daemons carried their commit only on /health.
@@ -4862,10 +4925,15 @@ fn execute(
             if let (Some(cp), Some(dg)) = (checkpoint, digest) {
                 let approved = !has(p, "deny");
                 let session_opt = flag(p, "session");
-                let live = live_client_for(daemon.bundle().root());
-                let decided = if let Some((_, client)) = &live
-                    && !has(p, "synthetic")
-                {
+                let live = if has(p, "synthetic") {
+                    None
+                } else {
+                    match daemon_for(p, daemon.bundle().root()) {
+                        Ok(live) => live,
+                        Err(silent) => return Ok(*silent),
+                    }
+                };
+                let decided = if let Some((_, client)) = &live {
                     let mut body = json!({
                         "digest": dg,
                         "approved": approved,
@@ -5026,7 +5094,10 @@ fn execute(
             let live = if has(p, "local") || has(p, "synthetic") {
                 None
             } else {
-                live_client_for(daemon.bundle().root())
+                match daemon_for(p, daemon.bundle().root()) {
+                    Ok(live) => live,
+                    Err(silent) => return Ok(*silent),
+                }
             };
             if let Some((_, client)) = live {
                 let body = json!({
@@ -5148,7 +5219,10 @@ fn execute(
             let live = if has(p, "local") || has(p, "synthetic") {
                 None
             } else {
-                live_client_for(daemon.bundle().root())
+                match daemon_for(p, daemon.bundle().root()) {
+                    Ok(live) => live,
+                    Err(silent) => return Ok(*silent),
+                }
             };
             let backend = match live {
                 Some((desc, client)) => chat::ChatBackend::Live {
@@ -5232,11 +5306,18 @@ fn execute(
         "mcp-serve" => {
             let daemon = Arc::new(daemon);
             let agent = daemon.bundle().agent.name.clone();
-            let live_client = live_client_for(daemon.bundle().root());
             // An in-process runtime only when asked for one (a synthetic model or a credential
             // given here) and no daemon runs; otherwise every turn goes to the daemon.
             let own_runtime =
                 has(p, "synthetic") || has(p, "credential-file") || has(p, "allow-env");
+            let live_client = if own_runtime {
+                match daemon_for(p, daemon.bundle().root()) {
+                    Ok(live) => live,
+                    Err(silent) => return Ok(*silent),
+                }
+            } else {
+                live_client_for(daemon.bundle().root())
+            };
             let driver = match live_client {
                 Some((desc, client)) => {
                     serve::make_live_mcp_driver(Arc::clone(&daemon), desc, client, lane, trust)

@@ -1823,6 +1823,28 @@ fn ninety_unfinished_tasks_are_all_listed_in_brief_and_each_is_whole_by_its_id()
 }
 
 #[test]
+fn a_task_a_turn_without_the_daemon_cannot_look_for_elsewhere_is_not_called_missing() {
+    let said = |agent: Value| {
+        let dir = tempfile::tempdir().unwrap();
+        let root = make_bundle(dir.path(), "apart", agent);
+        let daemon = Arc::new(Daemon::open(&root).unwrap());
+        let mut req = TurnRequest::new("cli", r#"/tool cancel_scheduled_task {"id":"watch-1"}"#);
+        req.trust = Trust::Family;
+        daemon.run_turn_arc(&req, Arc::new(SyntheticModel)).unwrap();
+        last_tool_result_for_session(&root, "cli")
+    };
+    let synced = json!({"sync": {"enabled": true, "remote": "/nowhere/apart.git"}});
+    let (raw, err) = said(synced);
+    assert!(
+        err && raw.contains("other machines can't be asked"),
+        "{raw}"
+    );
+    assert!(!raw.contains("not found"), "{raw}");
+    let (raw, _) = said(json!({}));
+    assert!(raw.contains("scheduled_tasks/watch-1 not found"), "{raw}");
+}
+
+#[test]
 fn a_bundle_that_runs_friends_reflects_after_conversations_and_dreams_daily() {
     let dir = tempfile::tempdir().unwrap();
     let friends = json!({"mcpServers": {"friends": {"command": "friends-mcp-not-installed"}}});

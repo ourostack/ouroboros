@@ -4,7 +4,7 @@
 //! `run_habit_now`).
 
 use crate::hands::tools::CopiesSlot;
-use crate::heart::copies::{home_name, machines};
+use crate::heart::copies::{Place, home_name, machines};
 use crate::heart::monitors;
 use crate::heart::scheduler::resolve_habit_trust;
 use ouro_arc::{
@@ -94,7 +94,6 @@ fn trust_str(trust: Trust) -> String {
     crate::format_trust(trust).to_ascii_lowercase()
 }
 
-/// `input[key]` as trimmed text, `None` when missing or blank.
 /// `fields` without those that say nothing.
 fn said(mut fields: Value) -> Value {
     if let Some(fields) = fields.as_object_mut() {
@@ -103,6 +102,7 @@ fn said(mut fields: Value) -> Value {
     fields
 }
 
+/// `input[key]` as trimmed text, `None` when missing or blank.
 fn text<'a>(input: &'a Value, key: &str) -> Option<&'a str> {
     input
         .get(key)
@@ -612,6 +612,14 @@ impl ScheduleTools {
         let copies = self.copies.get().filter(|_| !made_for_another);
         let Some(task) = task else {
             let Some(copies) = copies else {
+                let synced = |root: &std::path::PathBuf| Place::of(root).is_some();
+                // Only a daemon can ask the others, and this turn may run without one.
+                if !made_for_another && self.bundle_root.as_ref().is_some_and(synced) {
+                    return Err(format!(
+                        "Not cancelled. `{id}` isn't on this machine, and your other machines \
+                         can't be asked from here, because this turn runs without your daemon."
+                    ));
+                }
                 return Err(format!("scheduled_tasks/{id} not found"));
             };
             let done = copies.cancel_unknown(id, &ctx.session_id, ctx.trust, cancel)?;
