@@ -357,6 +357,9 @@ pub(crate) fn run(host: &dyn Host) -> Done {
             before.remove(crate::ouro_update::AREA);
             // So does a download this Mac waits for.
             before.remove("tools");
+            // And a permission or an app these two need.
+            before.remove("whereabouts");
+            before.remove("read_chat");
             (a, before)
         })
         .collect();

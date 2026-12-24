@@ -783,6 +783,11 @@ impl IMessageHandler {
 }
 
 impl SenseHandler for IMessageHandler {
+    fn cannot(&self) -> Vec<String> {
+        let locate = ActionName::PersonLocate.as_str().to_string();
+        Vec::from_iter(find_my::allowed().is_err().then_some(locate))
+    }
+
     fn outbound(&self, p: OutboundParams) -> Result<DeliveryReceipt, RpcError> {
         if let Some(r) = lock(&self.receipts).get(&p.idempotency_key).cloned() {
             return Ok(r);

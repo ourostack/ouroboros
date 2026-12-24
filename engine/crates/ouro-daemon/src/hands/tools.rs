@@ -63,6 +63,7 @@ use ouro_sense_host::host::Host;
 use ouro_sense_host::media::{OutboundFile, OutboundMedia};
 use ouro_sense_host::relay::{Handed, Relayed};
 use ouro_sense_host::steer::ActiveTurn;
+use ouro_sense_sdk::protocol::HealthReport;
 use ouro_sense_sdk::{ActionName, ActionStatus, code};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -800,7 +801,7 @@ impl DaemonTools {
             return Err("their friend record has no iMessage number or email".into());
         }
         let host = self.connected_host(IMESSAGE_SENSE)?;
-        if !finds_people(&host) {
+        if !host.offers(IMESSAGE_SENSE, ActionName::PersonLocate) {
             return Err(harness_gap(
                 "the iMessage sense is disconnected or too old to look in Find My (`sense_status` says which)",
             ));
@@ -2247,7 +2248,10 @@ fn sent_file(sha256: &str, name: &str) -> String {
 
 /// Whether this machine's iMessage sense can look in Find My.
 pub(crate) fn finds_people(host: &Host) -> bool {
+    let locate = ActionName::PersonLocate.as_str();
+    let withheld = |h: &HealthReport| h.cannot.iter().any(|a| a == locate);
     host.offers(IMESSAGE_SENSE, ActionName::PersonLocate)
+        && !host.health(IMESSAGE_SENSE).as_ref().is_some_and(withheld)
 }
 
 /// Whether this machine can phone someone now.
