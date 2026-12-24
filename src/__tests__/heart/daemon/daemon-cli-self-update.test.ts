@@ -257,7 +257,8 @@ describe("ouro update", () => {
     ["current", { checkForCliUpdate: async () => ({ available: false, latestVersion: "old" }) }, "ouro: up to date (latest old)", []],
     ["newer than the build that asks", { getCurrentCliVersion: () => "0.1.0-alpha.2", checkForCliUpdate: async () => ({ available: true, latestVersion: "0.1.0-alpha.2" }) }, "ouro: up to date (latest 0.1.0-alpha.2)", []],
     ["behind", { getCurrentCliVersion: () => "0.1.0-alpha.1", checkForCliUpdate: async () => ({ available: true, latestVersion: "0.1.0-alpha.2" }) }, "ouro: update available: 0.1.0-alpha.1 -> 0.1.0-alpha.2", []],
-    ["pinned", { readVersionIntent: () => ({ schemaVersion: 1, mode: "pinned", targetVersion: "older" }) }, "ouro: update available: new, but it is pinned to older: ouro up --latest ends the pin", []],
+    ["pinned", { readVersionIntent: () => ({ schemaVersion: 1, mode: "pinned", targetVersion: "older", pinnedAt: "2999-01-01T00:00:00.000Z" }) }, "ouro: update available: new, but ouro is pinned to older until 2999-01-08T00:00:00.000Z: ouro up --latest ends the pin", []],
+    ["past its pin", { readVersionIntent: () => ({ schemaVersion: 1, mode: "pinned", targetVersion: "older", pinnedAt: "2020-01-01T00:00:00.000Z" }) }, "ouro: update available: new", []],
     ["offline", { checkForCliUpdate: async () => ({ available: false, error: "fetch failed" }) }, "ouro: couldn't check: fetch failed", [1]],
     ["silent about why", { checkForCliUpdate: async () => ({ available: false }) }, "ouro: couldn't check: no release source answered", [1]],
     ["broken", { checkForCliUpdate: async () => { throw new Error("no npm") } }, "ouro: couldn't check: no npm", [1]],
@@ -267,5 +268,34 @@ describe("ouro update", () => {
     await runOuroCli(["update", "--check"], deps)
     expect(printed).toEqual([says, "ouro-v2 update --check"])
     expect(exitCodes).toEqual(codes)
+  })
+  it.each([[undefined, ""], ["0.1.0-alpha.1", " on 0.1.0-alpha.1"]])("--check says a release that failed here won't be installed (installed: %s)", async (installed, on) => {
+    fs.mkdirSync(path.join(home, ".ouro-cli"))
+    fs.writeFileSync(path.join(home, ".ouro-cli", "update-state.json"), JSON.stringify({ schemaVersion: 1, lastRunAt: "2026-12-24T00:00:00.000Z", outcome: "rolled-back", failedVersions: ["0.1.0-alpha.2"] }))
+    const { deps, printed } = machine({ getCurrentCliVersion: () => installed ?? null, checkForCliUpdate: async () => ({ available: true, latestVersion: "0.1.0-alpha.2" }) })
+    await runOuroCli(["update", "--check"], deps)
+    expect(printed[0]).toBe(`ouro: 0.1.0-alpha.2 is out, but it failed its checks on this machine, so ouro stays${on} until a newer release`)
+  })
+
+  it("--check counts a pin without a date from now, as the update does", async () => {
+    const { deps, printed } = machine({ readVersionIntent: () => ({ schemaVersion: 1, mode: "pinned", targetVersion: "older" }) })
+    await runOuroCli(["update", "--check"], deps)
+    expect(printed[0]).toContain("but ouro is pinned to older until ")
+  })
+
+  it("still updates ouro-v2 when ouro is pinned or busy, and counts neither as a failure", async () => {
+    for (const outcome of ["pinned", "busy"] as const) {
+      const { deps, versions, exitCodes } = machine({ runSelfUpdate: async () => ({ outcome, summary: outcome }) })
+      await runOuroCli(["update"], deps)
+      expect(versions.v2).toBe("new")
+      expect(exitCodes).toEqual([])
+    }
+  })
+
+  it("reports ouro's failure even when ouro-v2 is missing too", async () => {
+    v2Agent()
+    const { deps, printed } = machine({ runSelfUpdate: async () => ({ outcome: "unreachable", summary: "offline" }), runV2Command: async () => null })
+    await expect(runOuroCli(["update"], deps)).rejects.toMatchObject({ code: "v2-missing" })
+    expect(printed[1]).toBe("ouro: not updated: offline")
   })
 })

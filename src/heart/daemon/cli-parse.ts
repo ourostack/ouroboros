@@ -3181,8 +3181,10 @@ export function parseOuroCommand(args: string[]): OuroCliCommand {
     return { kind: "agent.move", agent: second }
   }
   if (head === "update") {
-    if (args.slice(1).some((token) => token !== "--check")) throw new Error("Usage: ouro update [--check]")
-    return { kind: "update", ...(args.includes("--check") ? { check: true as const } : {}) }
+    // Not a plain literal, which would put it in PARSER_FLAGS: `ouro dev --check` would then pass the gate and start a build.
+    const isCheck = (token: string) => /^--check$/.test(token)
+    if (!args.slice(1).every(isCheck)) throw new Error("Usage: ouro update [--check]")
+    return { kind: "update", ...(args.length > 1 ? { check: true as const } : {}) }
   }
   if (head === "self-update") {
     const rest = args.slice(1)
