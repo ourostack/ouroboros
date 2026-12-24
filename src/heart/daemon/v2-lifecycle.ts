@@ -245,7 +245,7 @@ async function doctorCategory(agent: V2Agent, deps: OuroCliDeps): Promise<Doctor
 function doctorLines(stdout: string): DoctorCheck[] | null {
   try {
     const { lines } = (JSON.parse(stdout) as { data: { lines: Array<{ area: string; ok: boolean; says: string; fix?: string | null }> } }).data
-    return lines.map(({ area, ok, says, fix }) => ({ label: area, status: ok ? "pass" : "fail", detail: fix && !ok ? `${says} Fix: ${fix}` : says }))
+    return lines.map(({ area, ok, says, fix }) => ({ label: area, status: ok ? "pass" : "fail", detail: fix && !ok ? `${says.replace(/\.?$/, ".")} Fix: ${fix}` : says }))
   } catch {
     return null
   }

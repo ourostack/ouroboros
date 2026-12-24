@@ -234,7 +234,7 @@ describe("ouro doctor", () => {
     exitCode: 3,
     stdout: JSON.stringify({ data: { lines: [
       { area: "lanes", ok: true, says: "both answer", fix: null },
-      { area: "vault", ok: false, says: "locked.", fix: "ouro vault unlock" },
+      { area: "vault", ok: false, says: "locked", fix: "ouro vault unlock" },
       { area: "disk", ok: false, says: "full" },
     ] } }),
     stderr: "",
@@ -369,6 +369,11 @@ describe("ouro stop", () => {
     await expect(run(["--v1", "--all"])).rejects.toThrow("Usage: ouro stop [--agent <name> | --v1 | --all]")
     bundle("aide", V1)
     await expect(run(["--agent", "butler"])).rejects.toMatchObject({ code: "which-agent", message: "butler shares the v1 daemon with aide, so it can't stop alone. Stop them all: ouro stop --v1" })
+  })
+
+  it("offers a leftover v1 daemon by itself when it runs no agent", async () => {
+    v2Agent("ada", "live")
+    await expect(runOuroCli(["stop"], cli({}, true).deps)).rejects.toMatchObject({ code: "which-agent", message: expect.stringContaining("ouro stop --v1   stops the v1 daemon\n") })
   })
 
   it("asks the installed ouro-v2, and reports it missing where a test gave no stand-in", async () => {
