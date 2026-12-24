@@ -250,7 +250,7 @@ import {
   vaultItemTemplateSecretFields,
 } from "./vault-items"
 import { buildMcpBridgeRepairGuidance, buildMcpDoctorNextSteps, formatMcpStatusCanaryResult, formatMcpStatusDoctorResult, runMcpStatusCanary, SETUP_CANARY_TIMEOUT_MS, shellArg } from "./mcp-canary"
-import { agentsOnV2OnlyMachine, findLiveV2Daemon, isV2Bundle, listChoosableAgents, runsOnOuroV2, runV2Command, startV2Chat } from "./v2-daemon"
+import { agentsOnV2OnlyMachine, findLiveV2Daemon, isV2Bundle, listChoosableAgents, runsOnOuroV2, runV2Command, startV2Chat, v2AuthArgs } from "./v2-daemon"
 import { activatePortableGit } from "./portable-git"
 import { productTopLevelConfigKeys } from "../product/active"
 import {
@@ -6984,13 +6984,14 @@ function readSecretValueFile(flag: string, filePath: string): string {
 function readApiKeyFile(filePath: string): string { return readSecretValueFile("--api-key-file", filePath) }
 
 /** The key ouro-v2 uses for each provider it doesn't sign in to. */
-const V2_API_KEYS: Partial<Record<AgentProvider, string>> = {
-  anthropic: "Anthropic API key",
-  "openai-codex": "OpenAI API key",
-  minimax: "MiniMax API key",
+const V2_API_KEYS: Partial<Record<AgentProvider, { name: string; field: "apiKey" | "oauthAccessToken" }>> = {
+  anthropic: { name: "Anthropic API key", field: "apiKey" },
+  // The vault's record for this provider has one place for what is sent to OpenAI, whatever kind of key it is.
+  "openai-codex": { name: "OpenAI API key", field: "oauthAccessToken" },
+  minimax: { name: "MiniMax API key", field: "apiKey" },
 }
 
-/** Gets a provider's credential and hands it to ouro-v2, which stores it, keeps a copy in the vault for Copilot and tells the running agent. */
+/** Gets a provider's credential, saves it in the agent's vault and has ouro-v2 keep it on this machine and tell the running agent. */
 async function authOnV2(
   { agent, provider, apiKeyFile, baseUrl }: { agent: string; provider: AgentProvider; apiKeyFile?: string; baseUrl?: string },
   deps: OuroCliDeps,
@@ -6999,47 +7000,68 @@ async function authOnV2(
   if (baseUrl) {
     throw Object.assign(new Error(`--base-url works only for agents on v1. ${agent} runs on ouro-v2, which talks to Anthropic itself. Nothing was changed. Without it, run: ouro auth --agent ${shellArg(agent)} --provider ${provider} --api-key-file ${shellArg(apiKeyFile!)}`), { code: "v1-only-flag" })
   }
-  const keyName = V2_API_KEYS[provider]
-  let credential: string
-  if (keyName) {
+  const key = V2_API_KEYS[provider]
+  let credentials: HatchCredentialsInput
+  let given: string
+  if (key) {
     const fromFile = `ouro auth --agent ${shellArg(agent)} --provider ${provider} --api-key-file <path, or /dev/stdin>`
     if (!apiKeyFile && (!deps.promptSecret || !canAskPerson(deps))) {
-      throw needsTerminal(`${agent} runs on ouro-v2, which uses your ${keyName}, and there is no terminal to type it in unseen. Put it in a file or pipe it in, and run: ${fromFile}`)
+      throw needsTerminal(`${agent} runs on ouro-v2, which uses your ${key.name}, and there is no terminal to type it in unseen. Put it in a file or pipe it in, and run: ${fromFile}`)
     }
-    credential = apiKeyFile ? readApiKeyFile(apiKeyFile) : (await deps.promptSecret!(`${keyName}: `)).trim()
-    if (!credential) throw new Error("No key was typed, so nothing was changed.")
-    if (provider === "anthropic" && credential.startsWith("sk-ant-oat")) {
+    given = apiKeyFile ? readApiKeyFile(apiKeyFile) : (await deps.promptSecret!(`${key.name}: `)).trim()
+    if (!given) throw new Error("No key was typed, so nothing was changed.")
+    if (provider === "anthropic" && given.startsWith("sk-ant-oat")) {
       throw Object.assign(new Error(`That is a Claude sign-in token, which works only for agents on v1. ${agent} runs on ouro-v2, which uses an API key from console.anthropic.com. Nothing was changed. With the key, run: ${fromFile}`), { code: "usage" })
     }
+    credentials = { [key.field]: given }
   } else {
     /* v8 ignore next -- production default: tests stand in for the sign-in @preserve */
     const signIn = deps.collectAuthCredentials ?? (async (input) => (await import("../auth/auth-flow")).collectRuntimeAuthCredentials(input, {}))
     const progress = createHumanCommandProgress(deps, "auth")
     progress.startPhase(`signing in to ${provider}`)
     try {
-      const { githubToken, baseUrl: server } = await signIn({
+      credentials = await signIn({
         agentName: agent,
         provider,
         promptInput: deps.promptInput,
         promptSecret: deps.promptSecret,
         onProgress: (message) => progress.updateDetail(message),
       })
-      credential = JSON.stringify({ githubToken, baseUrl: server })
+      given = JSON.stringify({ githubToken: credentials.githubToken, baseUrl: credentials.baseUrl })
       progress.completePhase(`signing in to ${provider}`, "signed in")
     } finally {
       // ouro-v2 prints next, on the lines this view redraws.
       progress.end()
     }
   }
-  return runOnV2(agent, "auth", ["--provider", provider, "--credential-stdin"], "the credential wasn't saved", deps, credential)
+  // The vault first: it is where a credential lasts, and what ouro-v2 reads where this machine's keychain can't be written.
+  let vault: "saved" | "none" | Error = "none"
+  if (readAgentConfigForAgent(agent, deps.bundlesRoot, "unchecked").config.vault) {
+    try {
+      /* v8 ignore next -- production default: tests stand in for the vault @preserve */
+      await (deps.storeAuthCredentials ?? (await import("../auth/auth-flow")).storeProviderCredentials)(agent, provider, credentials)
+      vault = "saved"
+    } catch (error) {
+      vault = error as Error
+    }
+  }
+  // Copilot's is the only one ouro-v2 reads from the vault itself. Read from there, its record isn't written a second time.
+  const answer = vault === "saved" && provider === "github-copilot"
+    ? await runOnV2(agent, "auth", v2AuthArgs(provider, "vault"), "this machine still has the credential it had before", deps)
+    : await runOnV2(agent, "auth", v2AuthArgs(provider, "stdin"), vault === "saved" ? "the credential is only in the agent's vault" : "the credential wasn't saved", deps, given)
+  if (vault instanceof Error) {
+    deps.writeStdout(`${agent}'s vault didn't get this credential: ${vault.message}\nOnce the vault opens (ouro vault unlock --agent ${shellArg(agent)}), run this again to save one.`)
+  }
+  return answer
 }
 
 /** ouro-v2 reads this machine's own copy of a credential, so only one kept in the vault as well can be newer elsewhere. */
 async function refreshOnV2(agent: string, deps: OuroCliDeps): Promise<string> {
   const { config } = readAgentConfigForAgent(agent, deps.bundlesRoot, "checked")
   const providers = [...new Set([config.humanFacing.provider, config.agentFacing.provider])]
-  if (providers.includes("github-copilot")) {
-    return runOnV2(agent, "auth", ["--provider", "github-copilot", "--from-vault"], "its credentials weren't refreshed", deps)
+  // ouro-v2 has its fallbacks by lane, a shape v1's type doesn't know; any mention of Copilot makes its credential worth refreshing.
+  if (providers.includes("github-copilot") || JSON.stringify(config.providerFallback ?? null).includes('"provider":"github-copilot"')) {
+    return runOnV2(agent, "auth", v2AuthArgs("github-copilot", "vault"), "its credentials weren't refreshed", deps)
   }
   const message = [
     `Nothing to refresh: ${agent} runs on ouro-v2, which uses this machine's own copy of the ${providers.join(" and ")} credential.`,

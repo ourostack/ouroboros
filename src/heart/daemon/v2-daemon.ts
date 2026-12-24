@@ -115,6 +115,11 @@ export async function startV2Chat(agent: string, bundleRoot: string, lookup: Our
   return await runInTerminal(binary, ["chat", "--bundle", bundleRoot])
 }
 
+/** `ouro-v2 auth` arguments: take the credential from stdin, or from the agent's vault. `ouro` itself takes neither flag. */
+export function v2AuthArgs(provider: string, from: "stdin" | "vault"): string[] {
+  return ["--provider", provider, from === "vault" ? "--from-vault" : "--credential-stdin"]
+}
+
 /**
  * Runs one `ouro-v2` command line in this terminal and resolves with its exit code, or null when ouro-v2 isn't installed.
  * `input` goes to its stdin in place of the terminal's, so a secret stays out of its arguments.
