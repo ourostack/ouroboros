@@ -3726,12 +3726,8 @@ fn tool_on(copy: &Copy, tool: &str, input: Value) -> Result<Value, String> {
 /// The status, machine and `done` that `copy` lists watch `id` with.
 #[cfg(unix)]
 fn listed(copy: &Copy, id: &str) -> (Value, Value, Value) {
-    let list = tool_on(copy, "list_scheduled_tasks", json!({})).unwrap();
-    let tasks = list["scheduled_tasks"]
-        .as_array()
-        .unwrap_or_else(|| panic!("{list}"));
-    let task = tasks.iter().find(|t| t["id"] == id);
-    let task = task.unwrap_or_else(|| panic!("no {id} in {list}"));
+    let list = tool_on(copy, "list_scheduled_tasks", json!({"id": id})).unwrap();
+    let task = &list["scheduled_tasks"][0];
     let done = task["watch"]["done"].clone();
     (task["status"].clone(), task["machine"].clone(), done)
 }
