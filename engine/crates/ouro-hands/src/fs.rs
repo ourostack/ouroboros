@@ -8,7 +8,7 @@ use ouro_core::{Effect, ToolCall, ToolContext, ToolDescriptor, ToolExecutor, Too
 use regex::Regex;
 use serde_json::{Value, json};
 use std::borrow::Cow;
-use std::io::Write;
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Component, Path, PathBuf};
 
 /// The largest file `edit_file` loads to change.
@@ -575,10 +575,22 @@ impl FsTools {
         let (bytes, shown) = (content.len(), rel(&self.root()?, &path));
         let said = if a.get("append").and_then(Value::as_bool) == Some(true) {
             let mut file = std::fs::OpenOptions::new();
-            let file = file.create(true).append(true).open(&path);
-            file.and_then(|mut f| f.write_all(content.as_bytes()))
-                .map_err(|e| e.to_string())?;
-            format!("added {bytes} bytes to the end of {shown}, after the {had} it had")
+            let file = file.create(true).read(true).append(true).open(&path);
+            let mut last = [b'\n'];
+            file.and_then(|mut f| {
+                if had > 0 {
+                    f.seek(SeekFrom::End(-1))?;
+                    f.read_exact(&mut last)?;
+                }
+                f.write_all(content.as_bytes())
+            })
+            .map_err(|e| e.to_string())?;
+            let joined = if last == [b'\n'] || content.starts_with('\n') {
+                ""
+            } else {
+                "; those did not end in a newline, so this went on in their last line"
+            };
+            format!("added {bytes} bytes to the end of {shown}, after the {had} it had{joined}")
         } else {
             std::fs::write(&path, content).map_err(|e| e.to_string())?;
             let over = match had {
@@ -721,7 +733,7 @@ impl ToolExecutor for FsTools {
                     &["path", "content"],
                     json!({
                         "path": {"type": "string", "description": "Destination file: workspace-relative, `~/...` or absolute. Outside the workspace needs Family trust."},
-                        "content": {"type": "string", "description": "UTF-8 text to write: the whole file, or with append the next part of it."},
+                        "content": {"type": "string", "description": "UTF-8 text to write: the whole file, or with append the next part of it, starting right after its last character."},
                         "append": {"type": "boolean", "description": "Set true to add content to the end of the file, for one too long for a single call (default false: replace the file)."}
                     }),
                 ),
