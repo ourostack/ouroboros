@@ -281,17 +281,30 @@ fn name_member(m: &Member, home: Option<&Path>, lines: &mut [Line]) {
             format!("--bundle {path}")
         }
     };
-    for line in lines {
-        line.says = crate::name_agent_in_commands(&line.says, &who);
-        let Some(fix) = &mut line.fix else { continue };
-        *fix = crate::name_agent_in_commands(fix, &who);
-        if let Some(host) = &m.ssh
-            && (fix.contains(&who) || fix.contains(&format!("--agent {}", m.agent)))
-            && !fix.contains(&format!("`ssh {host} "))
-        {
-            *fix += &format!(" (on {host})");
+    let name = |text: &str| {
+        let named = crate::name_agent_in_commands(text, &who);
+        match &m.ssh {
+            Some(host) if runs_on_host(&named, host) => format!("{named} (on {host})"),
+            _ => named,
         }
+    };
+    for line in lines {
+        line.says = name(&line.says);
+        line.fix = line.fix.as_deref().map(name);
     }
+}
+
+/// Whether `text` has a command to run on `host` that doesn't say so itself.
+fn runs_on_host(text: &str, host: &str) -> bool {
+    let parts: Vec<&str> = text.split('`').collect();
+    !text.contains(&format!("`ssh {host} "))
+        && parts.iter().enumerate().any(|(i, part)| {
+            i % 2 == 1
+                && (part.starts_with("ouro-v2 ") || part.starts_with("ouro "))
+                && !parts
+                    .get(i + 1)
+                    .is_some_and(|next| next.starts_with(" there"))
+        })
 }
 
 /// One member's lines: read in this process when it lives here, or from its own
@@ -653,6 +666,15 @@ mod tests {
             fix(&far, "run `ouro-v2 restart --agent o`").1,
             "run `ouro-v2 restart --agent o` (on mini)"
         );
+        assert_eq!(
+            fix(&far, "`ouro-v2 status --bundle /Users/o/o.ouro` says why"),
+            (
+                "`ouro-v2 status --bundle ~/AgentBundles/o.ouro` shows it (on mini)".into(),
+                "`ouro-v2 status --bundle /Users/o/o.ouro` says why (on mini)".into()
+            )
+        );
+        let ssh = "run `ssh mini ouro-v2 doctor`, then `ouro-v2 up --agent o`";
+        assert_eq!(fix(&far, ssh).1, ssh);
         let elsewhere = "start the copy on attic with `ouro-v2 up` there";
         assert_eq!(fix(&far, elsewhere).1, elsewhere);
     }

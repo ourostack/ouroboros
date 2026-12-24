@@ -5072,7 +5072,12 @@ pub fn run_with(args: &[String], stdin: &mut dyn Read, stdout: Stdout) -> Output
     let json_mode = args.iter().any(|a| a == "--json" || a == "--json=true");
     let parsed = match parse(args) {
         Ok(p) => p,
-        Err(u) => return usage_output(u, json_mode),
+        Err(mut u) => {
+            if let Some(who) = agent_for_follow_ups(&only_names_agent(args)) {
+                u.fix = name_agent_in_commands(&u.fix, &who);
+            }
+            return usage_output(u, json_mode);
+        }
     };
     let out = match execute(&parsed, stdin, stdout) {
         Ok(ExecResult::ProtocolDone) => Output {
@@ -5106,6 +5111,34 @@ pub fn run_with(args: &[String], stdin: &mut dyn Read, stdout: Stdout) -> Output
     };
     record_cli_use(&parsed, out.exit);
     out
+}
+
+/// What is known of a command that didn't parse: the agent it names.
+fn only_names_agent(args: &[String]) -> Parsed {
+    let mut flags = BTreeMap::new();
+    for (i, arg) in args.iter().enumerate() {
+        for name in ["bundle", "agent"] {
+            let Some(rest) = arg.strip_prefix("--").and_then(|a| a.strip_prefix(name)) else {
+                continue;
+            };
+            let value = match rest.strip_prefix('=') {
+                Some(value) => Some(value),
+                None if rest.is_empty() => args.get(i + 1).map(String::as_str),
+                None => None,
+            };
+            if let Some(value) = value.filter(|v| !v.is_empty() && !v.starts_with("--")) {
+                flags.insert(name.to_string(), Some(value.to_string()));
+            }
+        }
+    }
+    Parsed {
+        json: false,
+        command: String::new(),
+        invoked_as: String::new(),
+        args: BTreeMap::new(),
+        flags,
+        bundle: std::cell::OnceCell::new(),
+    }
 }
 
 fn runs_inside(bundle: &Path) -> bool {
@@ -5483,6 +5516,32 @@ mod follow_up_tests {
         ] {
             assert_eq!(named(kept), kept);
         }
+    }
+
+    #[test]
+    fn a_command_that_does_not_parse_still_names_the_agent_to_try_again_with() {
+        let args =
+            |given: &[&str]| -> Vec<String> { given.iter().map(|a| a.to_string()).collect() };
+        for given in [
+            &["backup", "verify", "--bundle", "/x/a.ouro"][..],
+            &["backup", "verify", "--bundle=/x/a.ouro"],
+        ] {
+            let said = super::run(&args(given), &mut std::io::empty()).stderr;
+            assert!(
+                said.contains("`ouro-v2 backup list --bundle /x/a.ouro`")
+                    && said.contains("`ouro-v2 backup verify --bundle /x/a.ouro <path>`"),
+                "{said}"
+            );
+        }
+        let said = super::run(
+            &args(&["backup", "restore", "--agent", "a"]),
+            &mut std::io::empty(),
+        );
+        assert!(
+            said.stderr.contains("`ouro-v2 backup --agent a --keep"),
+            "{}",
+            said.stderr
+        );
     }
 
     #[test]
