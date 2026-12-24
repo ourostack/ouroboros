@@ -229,7 +229,9 @@ export interface OuroCliDeps {
   /** Opens an ouro-v2 agent's chat and resolves with its exit code, or null when ouro-v2 isn't installed; the real one is startV2Chat in v2-daemon.ts. */
   startV2Chat?: (agentName: string, bundleRoot: string) => Promise<number | null>
   /** Runs a command ouro-v2 does and resolves with its exit code, or null when ouro-v2 isn't installed; the real one is runV2Command in v2-daemon.ts. */
-  runV2Command?: (name: string, args: string[]) => Promise<number | null>
+  runV2Command?: (name: string, args: string[], options?: { input?: string }) => Promise<number | null>
+  /** Signs in to a model provider and resolves with the credential, stored nowhere; the real one is collectRuntimeAuthCredentials in auth-flow.ts. */
+  collectAuthCredentials?: (input: import("../auth/auth-flow").RuntimeAuthInput) => Promise<import("../hatch/hatch-flow").HatchCredentialsInput>
   /** Runs an ouro-v2 command and resolves with what it printed, or null when ouro-v2 isn't installed; the real one is captureV2Command in v2-daemon.ts. */
   captureV2Command?: (args: string[], patience?: import("./v2-daemon").V2Patience) => Promise<import("./v2-daemon").V2Answer | null>
   /** Opens a URL in the person's browser; `ouro desk` admin sign-in uses it. */

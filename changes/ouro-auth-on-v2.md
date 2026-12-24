@@ -1,0 +1,3 @@
+- `ouro auth` now works for an agent on ouro-v2: it signs in to GitHub Copilot, or takes an Anthropic, OpenAI or MiniMax API key, and ouro-v2 uses it. Before, it saved the credential where ouro-v2 didn't look.
+- `ouro provider refresh` gives an ouro-v2 agent the GitHub Copilot credential in its vault, after a sign-in on another machine. `ouro connect providers` offers it only the providers ouro-v2 has.
+- `--api-key-file` works with every ouro-v2 provider that takes an API key.

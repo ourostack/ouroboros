@@ -298,6 +298,16 @@ describe("commands ouro-v2 does", () => {
     expect(await runV2Command("sessions", ["sessions"], { searchPath: "", homeDir })).toBeNull()
   })
 
+  it("gives the program its input on stdin, and takes its exit code when it ends without reading", async () => {
+    const homeDir = path.dirname(home({}))
+    const seen = path.join(homeDir, "seen")
+    fs.writeFileSync(path.join(homeDir, "ouro-v2"), `#!/bin/sh\n[ "$1" = refuse ] && exit 2\nprintf '%s ' "$@" > '${seen}'; cat >> '${seen}'\n`, { mode: 0o755 })
+    expect(await runV2Command("auth", ["auth", "--credential-stdin"], { searchPath: homeDir, homeDir, input: "a secret" })).toBe(0)
+    expect(fs.readFileSync(seen, "utf-8")).toBe("auth --credential-stdin a secret")
+    // Longer than a pipe holds, so the write is still under way when the program ends.
+    expect(await runV2Command("auth", ["refuse"], { searchPath: homeDir, homeDir, input: "x".repeat(1_000_000) })).toBe(2)
+  })
+
   it.each([
     [["backup", "--agent", "slugger", "list"]],
     [["backup", "--agent=slugger", "list"]],
@@ -537,5 +547,127 @@ describe("MCP servers and the desk of an agent on ouro-v2", () => {
     expect(failure).toMatchObject({ code: "v2-missing", message: expect.stringContaining("mcp call desk desk_recall --args '<json>' --bundle ") })
     expect((failure as Error).message).not.toContain("secret")
     await expect(run("mcp", "list")).rejects.toMatchObject({ message: expect.stringContaining("> mcp list --bundle ") })
+  })
+})
+
+describe("signing an ouro-v2 agent in", () => {
+  const bundle = (bundlesRoot: string, agent = "slugger") => ["--bundle", path.join(bundlesRoot, `${agent}.ouro`)]
+  const stored = (provider: string, bundlesRoot: string, input: string) =>
+    ["auth", ["auth", "--provider", provider, "--credential-stdin", ...bundle(bundlesRoot)], { input }]
+  function setLanes(bundlesRoot: string, outward: string, inner: string): void {
+    const lane = (provider: string) => ({ provider, model: "m" })
+    fs.writeFileSync(path.join(bundlesRoot, "slugger.ouro", "agent.json"), JSON.stringify({ ...LANES, outward: lane(outward), inner: lane(inner) }))
+  }
+
+  it("signs in to GitHub Copilot and hands the credential to ouro-v2 on its stdin", async () => {
+    const bundlesRoot = home({ slugger: "v2" })
+    const runAuthFlow = vi.fn()
+    const { deps, run } = cli(bundlesRoot, {
+      runAuthFlow,
+      collectAuthCredentials: vi.fn(async ({ onProgress }) => {
+        onProgress?.("checking GitHub CLI credentials...")
+        return { githubToken: "gho_synthetic", baseUrl: "https://copilot.example.test" }
+      }),
+    })
+
+    expect(await run("auth", "--agent", "slugger", "--provider", "github-copilot")).toBe("")
+
+    expect(deps.runV2Command.mock.calls).toEqual([stored("github-copilot", bundlesRoot, JSON.stringify({ githubToken: "gho_synthetic", baseUrl: "https://copilot.example.test" }))])
+    expect(JSON.stringify(deps.writeStdout.mock.calls)).not.toContain("gho_synthetic")
+    expect(runAuthFlow).not.toHaveBeenCalled()
+  })
+
+  it("stores nothing when the sign-in fails", async () => {
+    const { deps, run } = cli(home({ slugger: "v2" }), { collectAuthCredentials: vi.fn(async () => { throw new Error("no Copilot access") }) })
+    await expect(run("auth", "--agent", "slugger", "--provider", "github-copilot")).rejects.toThrow("no Copilot access")
+    expect(deps.runV2Command).not.toHaveBeenCalled()
+  })
+
+  it.each([
+    ["anthropic", "Anthropic API key: "],
+    ["openai-codex", "OpenAI API key: "],
+    ["minimax", "MiniMax API key: "],
+  ])("asks for the %s key unseen, or reads it from a file", async (provider, question) => {
+    const bundlesRoot = home({ slugger: "v2" })
+    const promptSecret = vi.fn(async () => " typed-key ")
+    const { deps, run } = cli(bundlesRoot, { promptSecret, canAskPerson: () => true })
+    const keyFile = path.join(path.dirname(bundlesRoot), "key")
+    fs.writeFileSync(keyFile, "filed-key\n")
+
+    await run("auth", "--agent", "slugger", "--provider", provider)
+    await run("auth", "--agent", "slugger", "--provider", provider, "--api-key-file", keyFile)
+
+    expect(promptSecret.mock.calls).toEqual([[question]])
+    expect(deps.runV2Command.mock.calls).toEqual([stored(provider, bundlesRoot, "typed-key"), stored(provider, bundlesRoot, "filed-key")])
+  })
+
+  it("signs in to the outward lane's provider when none is named", async () => {
+    const bundlesRoot = home({ slugger: "v2" })
+    setLanes(bundlesRoot, "minimax", "anthropic")
+    const { deps, run } = cli(bundlesRoot, { promptSecret: async () => "k", canAskPerson: () => true })
+    await run("auth", "--agent", "slugger")
+    expect(deps.runV2Command.mock.calls).toEqual([stored("minimax", bundlesRoot, "k")])
+  })
+
+  it("refuses what ouro-v2 can't use, names the next command and stores nothing", async () => {
+    const bundlesRoot = home({ slugger: "v2", butler: "v1" })
+    const promptSecret = vi.fn(async () => "sk-ant-oat01-synthetic")
+    const { deps, run } = cli(bundlesRoot, { promptSecret, canAskPerson: () => true })
+    const auth = (agent: string, provider: string, ...rest: string[]) => run("auth", "--agent", agent, "--provider", provider, ...rest)
+
+    await expect(auth("slugger", "azure")).rejects.toMatchObject({ code: "provider-not-on-v2" })
+    await expect(auth("slugger", "anthropic", "--api-key-file", "/k", "--base-url", "https://gateway.test")).rejects.toMatchObject({
+      code: "v1-only-flag", message: expect.stringMatching(/run: ouro auth --agent slugger --provider anthropic --api-key-file \/k$/),
+    })
+    await expect(auth("slugger", "anthropic")).rejects.toMatchObject({ code: "usage", message: expect.stringContaining("uses an API key") })
+    promptSecret.mockResolvedValue(" ")
+    await expect(auth("slugger", "anthropic")).rejects.toThrow("No key was typed")
+    await expect(auth("slugger", "github-copilot", "--api-key-file", "/k")).rejects.toMatchObject({ code: "usage", message: expect.stringMatching(/--provider github-copilot$/) })
+    await expect(auth("butler", "minimax", "--api-key-file", "/k")).rejects.toMatchObject({ code: "usage", message: expect.stringMatching(/run: ouro auth --agent butler --provider minimax$/) })
+    expect(deps.runV2Command).not.toHaveBeenCalled()
+  })
+
+  it.each([
+    ["no terminal", { promptSecret: async () => "k", canAskPerson: () => false }],
+    ["no way to hide what is typed", { canAskPerson: () => true }],
+  ])("says how to give the key with %s", async (_where, over) => {
+    const { run } = cli(home({ slugger: "v2" }), over)
+    await expect(run("auth", "--agent", "slugger", "--provider", "anthropic")).rejects.toMatchObject({
+      code: "needs-terminal", message: expect.stringContaining("run: ouro auth --agent slugger --provider anthropic --api-key-file <path, or /dev/stdin>"),
+    })
+  })
+
+  it("never says it is signed in when ouro-v2 is missing or refuses", async () => {
+    const over = { promptSecret: async () => "k", canAskPerson: () => true }
+    const missing = cli(home({ slugger: "v2" }), { ...over, runV2Command: vi.fn(async () => null) })
+    await expect(missing.run("auth", "--agent", "slugger", "--provider", "anthropic")).rejects.toMatchObject({ code: "v2-missing", message: expect.stringContaining("the credential wasn't saved") })
+    const refused = cli(home({ slugger: "v2" }), { ...over, runV2Command: vi.fn(async () => 1) })
+    expect(await refused.run("auth", "--agent", "slugger", "--provider", "anthropic")).toBe("")
+    expect(refused.deps.setExitCode).toHaveBeenCalledWith(1)
+  })
+
+  it("offers only the providers ouro-v2 has under connect", async () => {
+    const bundlesRoot = home({ slugger: "v2" })
+    const { deps, run } = cli(bundlesRoot)
+    const said = await run("connect", "providers", "--agent", "slugger")
+    expect(said).toContain("--provider github-copilot")
+    expect(said).not.toContain("--provider azure")
+    expect(deps.runV2Command).not.toHaveBeenCalled()
+  })
+
+  it("refreshes a Copilot lane from the vault once, and says there is nothing to refresh for the others", async () => {
+    const bundlesRoot = home({ slugger: "v2" })
+    const { deps, run } = cli(bundlesRoot)
+
+    expect(await run("provider", "refresh", "--agent", "slugger")).toBe([
+      "Nothing to refresh: slugger runs on ouro-v2, which uses this machine's own copy of the anthropic credential.",
+      "To replace it, run: ouro auth --agent slugger --provider anthropic",
+    ].join("\n"))
+    expect(deps.runV2Command).not.toHaveBeenCalled()
+
+    setLanes(bundlesRoot, "anthropic", "github-copilot")
+    expect(await run("provider", "refresh", "--agent", "slugger")).toBe("")
+    expect(deps.runV2Command.mock.calls).toEqual([["auth", ["auth", "--provider", "github-copilot", "--from-vault", ...bundle(bundlesRoot)]]])
+    expect(deps.sendCommand).not.toHaveBeenCalled()
   })
 })
