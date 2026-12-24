@@ -162,9 +162,61 @@ describe("commands ouro-v2 does", () => {
     expect(deps.runV2Command).toHaveBeenCalledWith("backup verify", ["backup", "verify", "/tmp/x.db", "--bundle", path.join(one, "a.ouro")])
   })
 
-  it("sends `ouro session list` for a v2 agent to `ouro sessions`", async () => {
-    const { run } = cli(home({ slugger: "v2" }))
-    await expect(run("session", "list", "--agent", "slugger")).rejects.toMatchObject({ code: "runs-on-v2", message: expect.stringContaining("Run: ouro sessions --agent slugger") })
+  it.each([
+    [["session", "list"], "ouro sessions --agent slugger"],
+    [["attention"], "ouro obligations --agent slugger"],
+    [["attention", "show", "ro-1"], "ouro obligations --agent slugger"],
+    [["attention", "history"], "ouro obligations --status all --agent slugger"],
+    [["thoughts"], "ouro sessions --agent slugger"],
+    [["thoughts", "--json"], "ouro sessions --agent slugger"],
+    [["inner"], "ouro sessions --agent slugger"],
+    [["private", "status"], "ouro sessions --agent slugger"],
+    [["private", "decisions"], "ouro sessions --agent slugger"],
+    [["work", "card"], "ouro obligations --agent slugger"],
+    [["work", "gauntlet"], "ouro obligations --agent slugger"],
+    [["work", "sentinel"], "ouro obligations --agent slugger"],
+    [["work", "sentinel", "refresh"], "ouro obligations --agent slugger"],
+  ])("never answers `ouro %s` from v1's empty records for a v2 agent", async (words, next) => {
+    // Named, or the only agent here.
+    for (const line of [[...words, "--agent", "slugger"], words]) {
+      const { deps, run } = cli(home({ slugger: "v2" }), { listDiscoveredAgents: () => ["slugger"] })
+      await expect(run(...line)).rejects.toMatchObject({ code: "runs-on-v2", message: expect.stringMatching(new RegExp(`^slugger runs on ouro-v2, .*Run: ${next}$`)) })
+      expect(deps.writeStdout).not.toHaveBeenCalled()
+      expect(deps.sendCommand).not.toHaveBeenCalled()
+    }
+    // What it names is a command ouro takes.
+    const handed = cli(home({ slugger: "v2" }))
+    await handed.run(...next.split(" ").slice(1))
+    expect(handed.deps.runV2Command).toHaveBeenCalledOnce()
+  })
+
+  it("still reads a v1 agent's own records", async () => {
+    const { deps, run } = cli(home({ ada: "v1", slugger: "v2" }), { scanSessions: async () => [] })
+    await run("session", "list", "--agent", "ada")
+    await run("thoughts", "--agent", "ada")
+    expect(deps.writeStdout.mock.calls.flat()).toEqual(["no active sessions", expect.stringContaining("no private-runtime activity")])
+  })
+
+  const down = vi.fn(async () => { throw Object.assign(new Error("connect ENOENT /tmp/ouro-test.sock"), { code: "ENOENT" }) })
+
+  it.each([
+    [["task", "list", "--agent", "slugger"], "slugger runs on ouro-v2"],
+    [["poke", "slugger", "--task", "t"], "slugger runs on ouro-v2"],
+    [["mcp", "list"], "every agent on this machine runs on ouro-v2"],
+  ])("doesn't send `ouro %s` to `ouro up` for v2 agents", async (words, why) => {
+    const { run } = cli(home({ slugger: "v2" }), { sendCommand: down })
+    const failed = await run(...words).catch((error: Error) => error)
+    expect(failed).toMatchObject({ code: "daemon-down", message: expect.stringContaining(why) })
+    expect((failed as Error).message).toContain("ouro msg --to")
+    expect((failed as Error).message).not.toContain("ouro up")
+  })
+
+  it("still sends v1 agents to `ouro up`, and leaves other failures as they are", async () => {
+    const { run } = cli(home({ ada: "v1", slugger: "v2" }), { sendCommand: down })
+    for (const words of [["task", "list", "--agent", "ada"], ["mcp", "list"]]) {
+      await expect(run(...words)).rejects.toMatchObject({ code: "daemon-down", message: expect.stringContaining("ouro up") })
+    }
+    await expect(run("poke", "ada", "--task", "t")).rejects.toMatchObject({ code: "ENOENT" })
   })
 
   it.each([

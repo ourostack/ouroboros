@@ -61,8 +61,8 @@ ouro auth --agent <name> [--provider <provider>] | ouro provider refresh --agent
 ouro use --agent <name> --lane <outward|inner> --provider <provider> --model <model>
 ouro vault unlock --agent <name> | ouro vault status --agent <name>
 ouro connect --agent <name>        # providers, mail, teams, bluebubbles, voice, perplexity, embeddings
-ouro private status --agent <agent>
-ouro private decisions --agent <agent>
+ouro sessions --agent <agent> | ouro obligations --agent <agent>   # an agent on ouro-v2
+ouro private status --agent <agent> | ouro private decisions --agent <agent>   # an agent on v1
 ```
 
 **Bounded repairs.** `ouro connect bluebubbles --agent <name>` saves the machine-scoped attachment, verifies the LaunchAgent and reconciles one Ouro-owned `[*]` webhook every 180 seconds. When upstream and that webhook are healthy but nothing has arrived lately, doctor reports `quiet/unverified`: quiet is not delivery-failure proof, and Ouro does not invent a test message. `ouro mail sync-cache --agent <name>` compares read-only hosted authority against the reconstructible local cache without changing hosted mail (capped at three authority passes, at most 20 concurrent body reads, a 30-second heartbeat while stalled, and durable per-message missing-key receipts for intentionally unavailable encrypted records). `ouro logs prune --agent <name>` rotates only a validated bundle's regular log streams. What the daemon compacts on its own is in [`docs/state-retention.md`](docs/state-retention.md).

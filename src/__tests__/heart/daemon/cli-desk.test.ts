@@ -548,6 +548,7 @@ describe("ouro desk CLI execution (daemon-routed)", () => {
     await executeDeskCommand(
       { kind: "desk", tool: "desk_search", toolArgs: { query: "x" }, agent: "slugger" },
       deps,
+      () => { throw new Error("daemon down") },
     )
 
     expect(sendCommand).toHaveBeenCalledWith("/tmp/ouro-test.sock", {

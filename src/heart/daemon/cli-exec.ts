@@ -254,7 +254,7 @@ import {
   vaultItemTemplateSecretFields,
 } from "./vault-items"
 import { buildMcpBridgeRepairGuidance, buildMcpDoctorNextSteps, formatMcpStatusCanaryResult, formatMcpStatusDoctorResult, runMcpStatusCanary, SETUP_CANARY_TIMEOUT_MS, shellArg } from "./mcp-canary"
-import { findLiveV2Daemon, isV2Bundle, listChoosableAgents, runsOnOuroV2, runV2Command, startV2Chat } from "./v2-daemon"
+import { agentsOnV2OnlyMachine, findLiveV2Daemon, isV2Bundle, listChoosableAgents, runsOnOuroV2, runV2Command, startV2Chat } from "./v2-daemon"
 import { activatePortableGit } from "./portable-git"
 import { productTopLevelConfigKeys } from "../product/active"
 import {
@@ -1032,19 +1032,55 @@ function formatDaemonStatusJsonOutput(response: DaemonResponse): string {
 }
 
 /**
- * The answer when a command needs the daemon and it isn't running: the `daemon-down` error its Ouro AX card names.
+ * The command needs v1's running daemon and it isn't up: a failure (exit 1) with the `daemon-down` code its card names.
+ * An ouro-v2 agent never has that daemon, so for one this says so instead of sending the reader to `ouro up`.
  */
-/** The command needs the running daemon and it isn't up: a failure (exit 1) with the `daemon-down` code its card names. */
-function daemonDown(kind: string): never {
-  const message = "daemon unavailable — start with `ouro up` first"
+function daemonDown(command: OuroCliCommand, deps: OuroCliDeps): never {
+  const agent = "agent" in command && typeof command.agent === "string" ? command.agent : undefined
+  const ask = "Ask the agent instead: ouro msg --to"
+  let message = "daemon unavailable — start with `ouro up` first"
+  if (agent) {
+    if (runsOnV2(agent, deps)) message = `This works only for agents on v1's daemon, and ${agent} runs on ouro-v2. ${ask} ${shellArg(agent)} "<message>"`
+  } else if (agentsOnV2OnlyMachine(deps.bundlesRoot ?? getAgentBundlesRoot()).length > 0) {
+    message = `This works only for agents on v1's daemon, and every agent on this machine runs on ouro-v2. ${ask} <agent> "<message>"`
+  }
   emitNervesEvent({
     level: "warn",
     component: "daemon",
     event: "daemon.cli_daemon_down",
     message: "a CLI command needed the daemon and it was not running",
-    meta: { command: kind, code: "daemon-down" },
+    meta: { command: command.kind, code: "daemon-down" },
   })
   throw Object.assign(new Error(message), { code: "daemon-down" })
+}
+
+/**
+ * Refuses the commands that read only what v1 keeps. For an ouro-v2 agent they would find nothing and say so, which
+ * reads as "no conversations" or "nothing promised" when there are some.
+ */
+function refuseV1OnlyRead(command: ResolvedOuroCliCommand, deps: OuroCliDeps): void {
+  const has = V1_ONLY_READS[command.kind]
+  if (!has || !("agent" in command) || typeof command.agent !== "string" || !runsOnV2(command.agent, deps)) return
+  const { why, run } = has
+  throw Object.assign(new Error(`${command.agent} runs on ouro-v2, ${why} Run: ouro ${run} --agent ${shellArg(command.agent)}`), { code: "runs-on-v2" })
+}
+
+const PROMISES = { why: "which keeps the promises an agent made instead of an attention queue.", run: "obligations" }
+const NO_PRIVATE_RUNTIME = { why: "which has no private runtime. Its conversations show what it has been doing.", run: "sessions" }
+const NO_WORK_RECORDS = { why: "which keeps no work card, gauntlet or sentinel. Its open promises show what it still has to do.", run: "obligations" }
+
+const V1_ONLY_READS: Partial<Record<OuroCliCommand["kind"], { why: string; run: string }>> = {
+  "session.list": { why: "whose conversations this command can't list.", run: "sessions" },
+  "attention.list": PROMISES,
+  "attention.show": PROMISES,
+  "attention.history": { ...PROMISES, run: "obligations --status all" },
+  "thoughts": NO_PRIVATE_RUNTIME,
+  "private.status": NO_PRIVATE_RUNTIME,
+  "private.decisions": NO_PRIVATE_RUNTIME,
+  "work.card": NO_WORK_RECORDS,
+  "work.gauntlet": NO_WORK_RECORDS,
+  "work.sentinel": NO_WORK_RECORDS,
+  "work.sentinel.refresh": NO_WORK_RECORDS,
 }
 
 /** Sends an `ouro msg` to an ouro-v2 agent and prints its reply; null when the agent's messages go through the v1 daemon. */
@@ -7936,6 +7972,7 @@ export async function runOuroCli(args: string[], deps: OuroCliDeps = createDefau
   let command: ResolvedOuroCliCommand = resolvedCommand.command
 
   if (command.kind === "v2.run" || command.kind === "v2.read") return handToV2(command, deps)
+  refuseV1OnlyRead(command, deps)
 
   if (command.kind === "hook") {
     await refreshHookSentinel(command, deps)
@@ -9477,7 +9514,7 @@ export async function runOuroCli(args: string[], deps: OuroCliDeps = createDefau
         limit: command.limit,
       } as DaemonCommand)
     } catch {
-      daemonDown(command.kind)
+      daemonDown(command, deps)
     }
     if (!response.ok) {
       const message = response.error ?? "unknown error"
@@ -9499,7 +9536,7 @@ export async function runOuroCli(args: string[], deps: OuroCliDeps = createDefau
     try {
       response = await deps.sendCommand(deps.socketPath, daemonCommand)
     } catch {
-      daemonDown(command.kind)
+      daemonDown(command, deps)
     }
     if (!response.ok) {
       const message = response.error ?? "unknown error"
@@ -9513,7 +9550,7 @@ export async function runOuroCli(args: string[], deps: OuroCliDeps = createDefau
 
   // ── desk umbrella (routed through daemon socket as mcp.call to "desk" server) ──
   if (command.kind === "desk") {
-    return executeDeskCommand(command, deps)
+    return executeDeskCommand(command, deps, () => daemonDown(command, deps))
   }
 
   // ── Hosted Desk admin (HTTPS to the gateway after an Ouro sign-in; no daemon needed) ──
@@ -10452,9 +10489,6 @@ export async function runOuroCli(args: string[], deps: OuroCliDeps = createDefau
 
   // ── session list (local, no daemon socket needed) ──
   if (command.kind === "session.list") {
-    if (command.agent && runsOnV2(command.agent, deps)) {
-      throw Object.assign(new Error(`${command.agent} runs on ouro-v2, whose conversations this command can't list. Run: ouro sessions --agent ${shellArg(command.agent)}`), { code: "runs-on-v2" })
-    }
     /* v8 ignore start -- production default: requires full identity setup @preserve */
     const scanner = deps.scanSessions ?? (async () => [] as SessionEntry[])
     /* v8 ignore stop */
@@ -10890,6 +10924,7 @@ export async function runOuroCli(args: string[], deps: OuroCliDeps = createDefau
       deps.writeStdout(message)
       return message
     }
+    if (isDaemonUnavailableError(error) && "agent" in command && command.agent && runsOnV2(command.agent, deps)) daemonDown(command, deps)
     throw error
   }
   const fallbackMessage = response.summary ?? response.message ?? (response.ok ? "ok" : `error: ${response.error ?? "unknown error"}`)
