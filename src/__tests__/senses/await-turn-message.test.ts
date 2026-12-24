@@ -148,8 +148,11 @@ describe("buildAwaitTurnMessage", () => {
       expect(base({ ownerAsk: { at: "2026-05-10T18:00:00.000Z", question: null } })).toContain("owner asked: 2026-05-10T18:00:00.000Z\n")
     })
 
-    it("treats an owner_decision_needed stall as a reason to ask", () => {
-      expect(base({}).split("\n").find((l) => l.includes("'ask_owner'"))).toContain("owner_decision_needed")
+    it("sends a stuck download to the tool that fixes it, and keeps asking for what needs the owner", () => {
+      const line = base({}).split("\n").find((l) => l.includes("'ask_owner'"))
+      expect(line).toContain("a stuck download needs nobody's decision")
+      expect(line).toContain("media_diagnose_and_fix")
+      expect(line).toContain("fix_with")
     })
   })
 })
