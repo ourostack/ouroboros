@@ -3318,3 +3318,31 @@ fn files_that_cannot_be_handed_over_are_said_to_be_unsent() {
     until_sent(&w, &up, sending_files(&w, &second)).unwrap();
     assert_eq!(*teams.sent.lock().unwrap(), BOTH);
 }
+
+#[cfg(unix)]
+#[test]
+fn files_go_nowhere_when_messaging_is_paused_while_they_go_up() {
+    let (w, first, second, teams) = teams_on_the_first();
+    let (began, go) = (w.dir.path().join("began"), w.dir.path().join("go"));
+    let script = format!(
+        "#!/bin/sh\ncase $1 in refs/ouro/files/*) touch {}; while [ ! -e {} ]; do sleep 0.1; done;; esac\n",
+        began.display(),
+        go.display()
+    );
+    std::fs::write(refusing(&w, "files"), script).unwrap();
+    let send = sending_files(&w, &second);
+    let until = std::time::Instant::now() + Duration::from_secs(30);
+    while !began.exists() {
+        assert!(std::time::Instant::now() < until, "the files never went up");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let now = w.clock.now_ms();
+    second.store.set_flag("paused", true, now).unwrap();
+    std::fs::write(&go, "").unwrap();
+    let said = until_sent(&w, &[&first, &second], send).unwrap_err();
+    assert!(
+        said.contains("paused") && said.contains("Nothing was sent"),
+        "{said}"
+    );
+    assert_eq!((sent_by(&teams), left_of_calls(&w)), (0, String::new()));
+}

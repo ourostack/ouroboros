@@ -132,8 +132,9 @@ impl NoReceipt {
     fn unknown(why: impl std::fmt::Display) -> Self {
         Self {
             why: format!(
-                "{why}, so it may have gone out. Sending the same text again from this session \
-                 asks about this one and doesn't send a second; other words send a new message."
+                "{why}, so it may have gone out. Sending the same message again from this session, \
+                 with the same files if it had any, asks about this one and doesn't send a second; \
+                 anything else is a new message."
             ),
             never_sent: false,
         }
@@ -159,7 +160,14 @@ pub(super) struct Calls {
     /// The answers given since this daemon started and whether they were left, by the call's id
     /// and when it was left: one left again after its answer was dropped is answered again.
     answers: Mutex<HashMap<(String, u64), (Answer, bool)>>,
+    /// The files of the calls to make, by the call's id: `None` while they come down.
+    files: Mutex<HashMap<String, Option<Files>>>,
+    /// Some came down since the last look.
+    files_came: AtomicBool,
 }
+
+/// A call's files, for as long as their folder is kept, and its input, which names them.
+type Files = (tempfile::TempDir, Value);
 
 impl Calls {
     /// Whether this copy makes other copies' calls.
@@ -249,13 +257,23 @@ impl Copies {
             }
         };
         call.trust = call.trust.min(trust);
-        if let Err(why) = self.leave_files(&call, files) {
-            let why = format!("the files couldn't be handed to {} ({why})", call.to_name);
-            return Err(if !asked && self.withdraw(&call) {
-                NoReceipt::unsent(why)
-            } else {
-                NoReceipt::unknown(format!("{why}, and an earlier try has no receipt"))
-            });
+        let left = self
+            .leave_files(&call, files)
+            .map_err(|why| format!("the files couldn't be handed to {} ({why})", call.to_name));
+        // It may have been stopped while they went up.
+        let left = left.and_then(|()| match files {
+            [_, ..] if self.paused(sense) => Err("outbound messaging is paused".into()),
+            [_, ..] if self.ends(cancel) => Err("it was stopped".into()),
+            _ => Ok(()),
+        });
+        if let Err(why) = left {
+            if asked {
+                let why = format!("{why}, and an earlier try has no receipt");
+                return Err(NoReceipt::unknown(why));
+            }
+            // The call itself was never left.
+            self.forget(&call);
+            return Err(NoReceipt::unsent(why));
         }
         match self.ask(&mut call, cancel) {
             End::Said(Ok(receipt)) => Ok(self.keep_receipt(&call, key, &receipt)),
@@ -588,6 +606,7 @@ impl Copies {
             return;
         };
         lock(&self.calls.answers).retain(|(id, _), _| calls.iter().any(|c| c.id == *id));
+        lock(&self.calls.files).retain(|id, _| calls.iter().any(|c| c.id == *id));
         for mut call in calls {
             let this = (call.id.clone(), call.left_ms);
             let given = lock(&self.calls.answers).get(&this).cloned();
@@ -604,10 +623,11 @@ impl Copies {
                     // Kept until the message has gone.
                     let mut files = None;
                     if connected && has_files(&call.input) && !too_old(&call) {
-                        files = self.bring_files(&mut call).ok();
-                        if files.is_none() && !too_old(&call) {
+                        let Some((folder, input)) = self.files_of(&daemon, &call) else {
                             continue;
-                        }
+                        };
+                        files = Some(folder);
+                        call.input = input;
                     }
                     let said = if too_old(&call) {
                         if call.tool == For::CancelScheduledTask {
@@ -741,8 +761,34 @@ impl Copies {
         Ok(())
     }
 
-    /// Fetches the files of `call` and names them in its input, for as long as the folder is kept.
-    fn bring_files(&self, call: &mut Call) -> Result<tempfile::TempDir, String> {
+    /// The files of `call` once they are here. They come down on a thread of their own, so no
+    /// other call waits for them; a failed try starts again at the next look.
+    fn files_of(&self, daemon: &Arc<Daemon>, call: &Call) -> Option<Files> {
+        let mut files = lock(&self.calls.files);
+        if let Some(here) = files.get_mut(&call.id) {
+            let here = here.take()?;
+            files.remove(&call.id);
+            return Some(here);
+        }
+        files.insert(call.id.clone(), None);
+        let (daemon, call) = (Arc::clone(daemon), call.clone());
+        std::thread::spawn(move || {
+            let Some(copies) = daemon.copies() else {
+                return;
+            };
+            let here = copies.bring_files(&call);
+            let mut files = lock(&copies.calls.files);
+            if let Ok(here) = here {
+                files.insert(call.id, Some(here));
+                copies.calls.files_came.store(true, Ordering::SeqCst);
+            } else {
+                files.remove(&call.id);
+            }
+        });
+        None
+    }
+
+    fn bring_files(&self, call: &Call) -> Result<Files, String> {
         let key = key(&self.place.bundle).ok_or("state/copies.key can't be read")?;
         let dir = tempfile::tempdir().map_err(|e| e.to_string())?;
         let git =
@@ -750,7 +796,8 @@ impl Copies {
         let at = format!("{FILES}{}/{}", call.to, call.id);
         git(&["init", "-q", "--bare"])?;
         git(&["fetch", "-q", "--no-tags", &self.place.remote, &at])?;
-        let files = call.input["attachments"].as_array_mut();
+        let mut input = call.input.clone();
+        let files = input["attachments"].as_array_mut();
         for (n, file) in files.into_iter().flatten().enumerate() {
             let sealed = git(&["cat-file", "blob", &format!("FETCH_HEAD:{n}")])?;
             let bytes = unseal_bytes(&sealed, &key).ok_or("a file can't be read")?;
@@ -758,7 +805,7 @@ impl Copies {
             std::fs::write(&path, bytes).map_err(|e| e.to_string())?;
             file["path"] = json!(path);
         }
-        Ok(dir)
+        Ok((dir, input))
     }
 
     /// What is on the remote under `prefix`, as far as it can be read.
@@ -797,7 +844,10 @@ impl Copies {
                 self.make_calls();
             }
             let looked = std::time::Instant::now();
-            while looked.elapsed() < LOOK_FOR_CALLS && !self.calls.stop.load(Ordering::SeqCst) {
+            while looked.elapsed() < LOOK_FOR_CALLS
+                && !self.calls.stop.load(Ordering::SeqCst)
+                && !self.calls.files_came.swap(false, Ordering::SeqCst)
+            {
                 std::thread::sleep(Duration::from_millis(200));
             }
         }
