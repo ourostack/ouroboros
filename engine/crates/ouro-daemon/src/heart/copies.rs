@@ -47,7 +47,7 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 mod calls;
-pub use calls::{Call, NoReceipt};
+pub use calls::{Call, For, NoReceipt};
 
 const REFS: &str = "refs/ouro/copies/";
 const MINUTE: u64 = 60_000;
@@ -124,6 +124,9 @@ struct Note {
     /// Those with files too.
     #[serde(default)]
     takes_files: bool,
+    /// And phones for one.
+    #[serde(default)]
+    takes_phone_calls: bool,
     /// The watches it keeps that aren't over. A build that doesn't say takes no call to end one.
     #[serde(default)]
     watches: Option<Vec<String>>,
@@ -795,6 +798,7 @@ impl Copies {
             teams: here.teams,
             takes_calls: self.calls.made_here(),
             takes_files: self.calls.made_here(),
+            takes_phone_calls: self.calls.made_here(),
             watches: self.calls.made_here().then_some(watches),
         })
     }
