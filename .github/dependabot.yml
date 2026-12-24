@@ -1,0 +1,25 @@
+# Security fixes only (a limit of 0 turns off routine version updates), all of an ecosystem's in one pull request, so a
+# batch of alerts publishes one release. ourostack/.github's rearm-merges job merges a Dependabot pull request with this
+# label once every check is green.
+version: 2
+updates:
+  - package-ecosystem: npm
+    directories: [/, /engine/actions, "/deploy/eval/u/**"]
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 0
+    labels: [merge-when-green]
+    groups:
+      security:
+        applies-to: security-updates
+        patterns: ["*"]
+  - package-ecosystem: cargo
+    directory: /engine
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 0
+    labels: [merge-when-green]
+    groups:
+      security:
+        applies-to: security-updates
+        patterns: ["*"]
