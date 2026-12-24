@@ -53,6 +53,7 @@ export interface VaultUnlockStatus {
 }
 
 const VAULT_UNLOCK_SERVICE = "ouro.vault"
+const VAULT_LOGIN_SERVICE = "ouro.vault.login"
 const CREDENTIAL_VAULT_NOT_CONFIGURED_PREFIX = "credential vault is not configured in "
 const SUPPORTED_STORES: VaultUnlockStoreKind[] = ["auto", "macos-keychain", "windows-dpapi", "linux-secret-service", "plaintext-file", "sealed-file"]
 const STORE_NAMES = SUPPORTED_STORES.join("|")
@@ -103,6 +104,31 @@ function unlockSlot(config: VaultUnlockConfig): LocalSecretSlot {
     resealFix: "run `ouro vault unlock --store sealed-file` on this machine",
     noIdentityFix: "use plaintext-file",
   }
+}
+
+/** The slot of the login that this machine's processes share; `mode` keeps an API-key login apart from a password login. */
+function loginSlot(config: VaultUnlockConfig, mode: "password" | "api-key"): LocalSecretSlot {
+  const account = `${vaultKey(exactVaultConfig(config))}:${mode}`
+  return {
+    service: VAULT_LOGIN_SERVICE,
+    account,
+    id: `${VAULT_LOGIN_SERVICE}:${account}`,
+    noun: "vault login",
+    label: `Ouro vault login ${vaultLabel(config)}`,
+    resealFix: "delete that file; the next vault read makes a new one",
+    noIdentityFix: "use plaintext-file",
+  }
+}
+
+/**
+ * Where one process leaves its vault login for the next: the store that holds the unlock secret, which could make a new
+ * login anyway. Without it, every short command logs in, and the vault server limits logins per network address.
+ */
+export function sharedVaultLogin(config: VaultUnlockConfig, mode: "password" | "api-key", deps: VaultUnlockDeps = {}): { read(): string | null; write(login: string): void } {
+  const { store } = locateVaultUnlock(canonicalizeVaultUnlockConfig(config), deps)
+  const local = openLocalSecretStore(store.kind, deps)
+  const slot = loginSlot(config, mode)
+  return { read: () => local.read(slot), write: (login) => local.write(slot, login) }
 }
 
 function missingSecureStoreMessage(config: VaultUnlockConfig): string {
@@ -344,6 +370,7 @@ export function clearVaultUnlockSecret(
     if (deletedAccounts.has(key)) continue
     deletedAccounts.add(key)
     deleted = local.remove(unlockSlot(exactCandidate)) || deleted
+    local.remove(loginSlot(exactCandidate, "password"))
   }
 
   emitNervesEvent({

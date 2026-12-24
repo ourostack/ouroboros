@@ -1,6 +1,9 @@
 import * as crypto from "node:crypto"
+import * as fs from "node:fs"
 import * as http from "node:http"
 import type { AddressInfo } from "node:net"
+import * as os from "node:os"
+import * as path from "node:path"
 import { describe, expect, it, vi } from "vitest"
 
 vi.mock("../../nerves/runtime", () => ({ emitNervesEvent: vi.fn() }))
@@ -296,11 +299,17 @@ describe("NativeVaultReader", () => {
       })
     })
     await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve))
+    const home = fs.mkdtempSync(path.join(os.tmpdir(), "vault-login-"))
     try {
       const url = `http://127.0.0.1:${(server.address() as AddressInfo).port}`
+      // The default reader leaves its login on this machine, so keep that out of the real home and keychain.
+      vi.stubEnv("HOME", home)
+      vi.stubEnv("OURO_VAULT_UNLOCK_STORE", "plaintext-file")
       await expect(new NativeVaultReader(url, EMAIL, PASSWORD).items()).resolves.toHaveLength(3)
       expect(fake.calls).toEqual(["/identity/accounts/prelogin", "/identity/connect/token", "/api/sync?excludeDomains=true"])
     } finally {
+      vi.unstubAllEnvs()
+      fs.rmSync(home, { recursive: true, force: true })
       await new Promise((resolve) => server.close(resolve))
     }
   })
