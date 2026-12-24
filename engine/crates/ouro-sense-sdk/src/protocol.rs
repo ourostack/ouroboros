@@ -57,6 +57,9 @@ pub mod code {
     pub const TERMINAL: i64 = -32011;
     /// The host has no credit left; retry after an ack frees one.
     pub const BACKPRESSURE: i64 = -32012;
+    /// An earlier try may have been delivered and the sense cannot find out, so sending again
+    /// could show the person the same message twice.
+    pub const UNCONFIRMED: i64 = -32013;
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

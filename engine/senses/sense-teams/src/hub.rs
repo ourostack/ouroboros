@@ -72,6 +72,15 @@ impl<T> Bounded<T> {
         v
     }
 
+    /// Every entry, oldest first.
+    pub fn entries(&self) -> Vec<(String, T)>
+    where
+        T: Clone,
+    {
+        let held = |key: &String| Some((key.clone(), self.items.get(key)?.clone()));
+        self.order.iter().filter_map(held).collect()
+    }
+
     pub fn contains(&self, key: &str) -> bool {
         self.items.contains_key(key)
     }

@@ -222,6 +222,33 @@ fn a_stream_that_cannot_be_finished_is_sent_whole_as_a_new_message_once() {
     client.shutdown();
 }
 
+/// A sense that restarted while sending cannot tell whether the answer landed.
+#[test]
+fn an_answer_that_may_already_be_there_is_not_sent_again_and_the_agent_hears_so() {
+    let (rig, turns) = rig_and_turns();
+    let sense = Scripted::new(|p, _| match p.kind {
+        OutboundKind::StreamFinal if p.idempotency_key.contains(":t1:") => {
+            Err(RpcError::new(code::UNCONFIRMED, "stopped while sending"))
+        }
+        _ => Ok(()),
+    });
+    let client = connect_scripted(&rig, sense.clone());
+    client.send_inbound(&dm("t1", "tell me")).unwrap();
+    assert!(rig.host.wait_idle(T));
+    let finals = sense.whole(OutboundKind::StreamFinal);
+    assert_eq!(sense.whole(OutboundKind::Message), 0, "{:?}", sense.kinds());
+    assert_eq!(attempted(&rig), 0);
+    client.send_inbound(&dm("t2", "thanks")).unwrap();
+    assert!(rig.host.wait_idle(T));
+    assert!(finals >= 1);
+    let turns = turns.lock().unwrap();
+    assert!(
+        turns[1..].iter().any(|t| t.contains("may not have")),
+        "{turns:#?}"
+    );
+    client.shutdown();
+}
+
 #[test]
 fn when_nothing_gets_through_the_agent_is_told_on_its_next_turn_there() {
     let (rig, turns) = rig_and_turns();

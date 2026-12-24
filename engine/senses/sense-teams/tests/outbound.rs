@@ -53,6 +53,16 @@ impl Rig {
     }
 }
 
+fn handler(hub: &Arc<Hub>, cfg: OutboundConfig, telemetry: &Arc<MemorySink>) -> TeamsHandler {
+    TeamsHandler::new(
+        Arc::clone(hub),
+        Arc::new(BotApi::new(Arc::new(StaticToken("bot-token".into())), true)),
+        cfg,
+        Arc::clone(telemetry) as Arc<dyn ouro_sense_sdk::TelemetrySink>,
+        Arc::new(ShutdownSignal::default()),
+    )
+}
+
 fn rig(max_chars: usize) -> Rig {
     rig_with(OutboundConfig {
         max_chars,
@@ -80,13 +90,7 @@ fn rig_with(cfg: OutboundConfig) -> Rig {
         },
     );
     let telemetry = Arc::new(MemorySink::default());
-    let handler = TeamsHandler::new(
-        Arc::clone(&hub),
-        Arc::new(BotApi::new(Arc::new(StaticToken("bot-token".into())), true)),
-        cfg,
-        Arc::clone(&telemetry) as Arc<dyn ouro_sense_sdk::TelemetrySink>,
-        Arc::new(ShutdownSignal::default()),
-    );
+    let handler = handler(&hub, cfg, &telemetry);
     Rig {
         fake,
         handler,
@@ -1261,4 +1265,179 @@ fn a_card_goes_under_what_was_streamed_and_an_empty_final_ends_it_as_it_is() {
     r.feed(OutboundKind::StreamStart, "sy-0", "s-none", "**");
     r.feed(OutboundKind::StreamFinal, "sy-f", "s-none", "");
     assert_eq!(r.chat().len(), 3);
+}
+
+/// A sense that keeps what it sent in a file, and the one that starts after it dies.
+struct Restarting {
+    rig: Rig,
+    dir: tempfile::TempDir,
+}
+
+impl Restarting {
+    fn new() -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let mut this = Self { rig: rig(40), dir };
+        this.restart_from("live.json");
+        this
+    }
+
+    /// A sense starts knowing only what `file` holds.
+    fn restart_from(&mut self, file: &str) {
+        let cfg = OutboundConfig {
+            max_chars: 40,
+            stream_every_ms: 0,
+            ..OutboundConfig::default()
+        };
+        self.rig.handler = handler(&self.rig.hub, cfg, &self.rig.telemetry)
+            .with_deliveries_file(Some(self.dir.path().join(file)));
+    }
+
+    /// The sense dies once Teams has taken its `n`th request from now, before it hears so: what
+    /// its file held then is all the next one knows.
+    fn dies_at(&self, n: usize) {
+        let (live, then) = (
+            self.dir.path().join("live.json"),
+            self.dir.path().join("then.json"),
+        );
+        self.rig.fake.lose_answer(n, move || {
+            let _ = std::fs::copy(live, then);
+        });
+    }
+
+    fn send(&self, p: &OutboundParams) -> Result<String, RpcError> {
+        let sent = self.rig.handler.outbound(p.clone());
+        sent.map(|r| r.external_message_id)
+    }
+}
+
+const SPLIT: &str = "The first part of a long answer.\n\nThe second part of a long answer.";
+const WHOLE: &str = "The tide turns at noon, so leave by ten.";
+
+/// Teams answered and the sense knows; the host died or lost the receipt, and asks again.
+#[test]
+fn an_answer_the_host_lost_the_receipt_of_is_not_sent_again_after_a_restart() {
+    let streamed = params(OutboundKind::StreamFinal, "k", Some("s1"), WHOLE);
+    for (p, messages) in [(msg("k", "Hello."), 1), (msg("k", SPLIT), 2), (streamed, 1)] {
+        let mut r = Restarting::new();
+        if p.kind == OutboundKind::StreamFinal {
+            r.rig
+                .feed(OutboundKind::StreamStart, "k0", "s1", "The tide turns");
+        }
+        let first = r.send(&p).unwrap();
+        let before = r.rig.fake.posts().len();
+        r.restart_from("live.json");
+        assert_eq!(r.send(&p).unwrap(), first);
+        assert_eq!(r.rig.fake.posts().len(), before, "nothing sent again");
+        assert_eq!(r.rig.chat().len(), messages);
+    }
+}
+
+/// Teams took a message and the sense died before it heard so.
+#[test]
+fn a_message_that_may_have_landed_is_not_posted_twice_and_the_host_hears_so() {
+    for (text, dies_at) in [("Hello.", 1), (SPLIT, 1), (SPLIT, 2)] {
+        let mut r = Restarting::new();
+        r.dies_at(dies_at);
+        r.send(&msg("k", text)).unwrap_err();
+        r.restart_from("then.json");
+        for _ in 0..2 {
+            assert_eq!(r.send(&msg("k", text)).unwrap_err().code, code::UNCONFIRMED);
+        }
+        assert_eq!(r.rig.chat().len(), dies_at, "{text}: no part twice");
+    }
+}
+
+#[test]
+fn a_split_message_teams_refused_part_of_goes_on_after_a_restart() {
+    let mut r = Restarting::new();
+    r.rig.fake.fail_next_after(1, 503);
+    r.send(&msg("k", SPLIT)).unwrap_err();
+    r.restart_from("live.json");
+    r.send(&msg("k", SPLIT)).unwrap();
+    let said: Vec<String> = r.rig.chat().into_iter().map(|(text, _)| text).collect();
+    assert_eq!(said.join("\n\n"), SPLIT);
+}
+
+/// Dying before the stream's id is known leaves the words shown so far, and the answer comes
+/// whole under them; after it, everything lands in the one message.
+#[test]
+fn a_streamed_answer_lands_once_when_the_sense_dies_while_writing_it() {
+    let last = params(OutboundKind::StreamFinal, "k", Some("s1"), WHOLE);
+    // The requests are the opening piece, the next one and the final.
+    for dies_at in 1..=3 {
+        let mut r = Restarting::new();
+        r.dies_at(dies_at);
+        r.rig
+            .feed(OutboundKind::StreamStart, "k0", "s1", "The tide");
+        if dies_at > 1 {
+            r.rig
+                .feed(OutboundKind::StreamUpdate, "k1", "s1", "The tide turns");
+            r.rig.handler.tick(now_ms());
+        }
+        if dies_at > 2 {
+            r.send(&last).unwrap_err();
+        }
+        assert!(r.dir.path().join("then.json").exists() || dies_at == 1);
+        r.restart_from("then.json");
+        r.send(&last).unwrap();
+        r.send(&last).unwrap();
+        let mut chat = r.rig.chat();
+        if dies_at == 1 {
+            assert_eq!(chat.remove(0), ("The tide".into(), true));
+        }
+        assert_eq!(chat, [(WHOLE.to_string(), false)], "died at {dies_at}");
+    }
+}
+
+/// The turn is still writing when the sense comes back.
+#[test]
+fn a_stream_goes_on_in_its_message_after_a_restart() {
+    let mut r = Restarting::new();
+    r.rig
+        .feed(OutboundKind::StreamStart, "k0", "s1", "The tide");
+    r.restart_from("live.json");
+    r.rig
+        .feed(OutboundKind::StreamUpdate, "k1", "s1", "The tide turns at");
+    assert_eq!(r.rig.chat(), [("The tide".to_string(), true)]);
+    r.send(&params(OutboundKind::StreamFinal, "k", Some("s1"), WHOLE))
+        .unwrap();
+    assert_eq!(r.rig.chat(), [(WHOLE.to_string(), false)]);
+
+    // An empty final has no words to close it with, so what is there stays.
+    r.rig
+        .feed(OutboundKind::StreamStart, "k2", "s2", "Checking");
+    r.restart_from("live.json");
+    r.send(&params(OutboundKind::StreamFinal, "k3", Some("s2"), ""))
+        .unwrap();
+    assert_eq!(r.rig.chat()[1].0, "Checking");
+}
+
+/// One shown twice still works; one that never came leaves nothing to answer.
+#[test]
+fn an_approval_card_that_may_not_have_landed_is_shown_again() {
+    let mut r = Restarting::new();
+    let mut card = msg("k", "");
+    card.composed_ui = Some(ComposedUi {
+        title: "Approval needed".into(),
+        body: "Run the deploy".into(),
+        facts: vec![],
+        actions: vec![],
+    });
+    r.dies_at(1);
+    r.send(&card).unwrap_err();
+    r.restart_from("then.json");
+    r.send(&card).unwrap();
+    assert_eq!(r.rig.chat().len(), 2);
+}
+
+#[test]
+fn a_record_that_cannot_be_read_or_kept_is_reported_and_messages_still_go_out() {
+    let mut r = Restarting::new();
+    std::fs::write(r.dir.path().join("broken.json"), "{").unwrap();
+    r.restart_from("broken.json");
+    assert_eq!(r.rig.events("deliveries_not_read").len(), 1);
+    r.restart_from("broken.json/under-a-file.json");
+    r.send(&msg("k", "Hello.")).unwrap();
+    assert!(!r.rig.events("deliveries_not_saved").is_empty());
+    assert_eq!(r.rig.chat().len(), 1);
 }

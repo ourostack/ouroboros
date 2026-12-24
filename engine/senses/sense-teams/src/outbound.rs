@@ -3,7 +3,8 @@
 use crate::card::{card_attachment, choices, summary};
 use crate::connector::{BotApi, ConversationRef, retry_after_ms};
 use crate::health::SendHealth;
-use crate::hub::{Bounded, Hub, emit, lock};
+use crate::hub::{Hub, emit, lock};
+use crate::ledger::{Delivery, Ledger};
 use crate::markdown::{DEFAULT_TEAMS_MAX_BYTES, chunk_teams_markdown};
 use ouro_chat_sense::typing::TypingKeepalive;
 use ouro_sense_sdk::telemetry::{Level, TelemetrySink};
@@ -13,6 +14,7 @@ use ouro_sense_sdk::{
 };
 use serde_json::{Value, json};
 use std::collections::HashMap;
+use std::path::PathBuf;
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
@@ -79,15 +81,11 @@ impl ShutdownSignal {
     }
 }
 
-enum Delivery {
-    /// Chunks already posted for a multi-part message, so a retry does not repeat them.
-    Partial(Vec<String>),
-    Done(DeliveryReceipt),
-}
-
 /// One message shown as it is written. Teams opens it on the first piece, takes the whole text so
 /// far with each later one, and closes it with an ordinary message under the same id.
 struct Stream {
+    /// The host's name for it.
+    sid: String,
     conv_id: String,
     conv: ConversationRef,
     thread_id: Option<String>,
@@ -118,7 +116,7 @@ pub struct TeamsHandler {
     cfg: OutboundConfig,
     telemetry: Arc<dyn TelemetrySink>,
     shutdown: Arc<ShutdownSignal>,
-    receipts: Mutex<Bounded<Delivery>>,
+    ledger: Mutex<Ledger>,
     streams: Mutex<HashMap<String, Arc<Mutex<Stream>>>>,
     typing: Mutex<HashMap<String, Typing>>,
     allowed_tenants: Vec<String>,
@@ -132,17 +130,24 @@ impl TeamsHandler {
         telemetry: Arc<dyn TelemetrySink>,
         shutdown: Arc<ShutdownSignal>,
     ) -> Self {
+        let ledger = Mutex::new(Ledger::open(None, Arc::clone(&telemetry)));
         Self {
             hub,
             api,
             cfg,
             telemetry,
             shutdown,
-            receipts: Mutex::new(Bounded::new(4096)),
+            ledger,
             streams: Mutex::new(HashMap::new()),
             typing: Mutex::new(HashMap::new()),
             allowed_tenants: vec![],
         }
+    }
+
+    /// Keeps what was sent in `path`, so a sense that restarts does not send it again.
+    pub fn with_deliveries_file(mut self, path: Option<PathBuf>) -> Self {
+        self.ledger = Mutex::new(Ledger::open(path, Arc::clone(&self.telemetry)));
+        self
     }
 
     /// The tenants whose people the agent works with; with none, Teams is an open channel.
@@ -224,21 +229,21 @@ impl TeamsHandler {
     }
 
     fn cached(&self, key: &str) -> Option<DeliveryReceipt> {
-        match lock(&self.receipts).get(key) {
+        match lock(&self.ledger).delivery(key) {
             Some(Delivery::Done(r)) => Some(r.clone()),
             _ => None,
         }
     }
 
     fn posted(&self, key: &str) -> Vec<String> {
-        match lock(&self.receipts).get(key) {
-            Some(Delivery::Partial(ids)) => ids.clone(),
+        match lock(&self.ledger).delivery(key) {
+            Some(Delivery::Partial(ids) | Delivery::Sending(ids)) => ids.clone(),
             _ => Vec::new(),
         }
     }
 
     fn store(&self, key: &str, d: Delivery) {
-        lock(&self.receipts).insert(key, d);
+        lock(&self.ledger).record(key, d);
     }
 
     fn done(&self, key: &str, message_id: &str) -> DeliveryReceipt {
@@ -273,7 +278,10 @@ impl TeamsHandler {
         Ok(receipt)
     }
 
-    /// Posts the parts of a message that are not out yet, `ui` on the last.
+    /// Posts the parts of a message that are not out yet, `ui` on the last. A part that was on its
+    /// way when the sense stopped may be in the chat, and Teams has no way to ask, so it is not
+    /// posted again: the host tells the agent, which decides. A card is, because one shown twice
+    /// still works and one that never came leaves nothing to answer.
     fn post_parts(
         &self,
         p: &OutboundParams,
@@ -282,7 +290,15 @@ impl TeamsHandler {
         ui: Option<&ComposedUi>,
     ) -> Result<DeliveryReceipt, RpcError> {
         let reply_to = reply_target(p);
-        let mut ids = self.posted(&p.idempotency_key);
+        let key = p.idempotency_key.as_str();
+        let in_doubt = matches!(lock(&self.ledger).delivery(key), Some(Delivery::Sending(_)));
+        if in_doubt && ui.is_none() {
+            return Err(RpcError::new(
+                code::UNCONFIRMED,
+                "the Teams sense stopped while sending this",
+            ));
+        }
+        let mut ids = self.posted(key);
         for (i, part) in parts.iter().enumerate().skip(ids.len()) {
             let activity = with_card(
                 BotApi::message_activity(
@@ -294,13 +310,17 @@ impl TeamsHandler {
                 ),
                 ui.filter(|_| i + 1 == parts.len()),
             );
-            ids.push(
-                self.api
-                    .send(&p.conversation_id, conv, reply_to.as_deref(), &activity)?,
-            );
-            self.store(&p.idempotency_key, Delivery::Partial(ids.clone()));
+            self.store(key, Delivery::Sending(ids.clone()));
+            let sent = self
+                .api
+                .send(&p.conversation_id, conv, reply_to.as_deref(), &activity);
+            ids.extend(sent.as_ref().ok().cloned());
+            if i + 1 < parts.len() || sent.is_err() {
+                self.store(key, Delivery::Partial(ids.clone()));
+            }
+            sent?;
         }
-        Ok(self.done(&p.idempotency_key, ids.first().map_or("", String::as_str)))
+        Ok(self.done(key, ids.first().map_or("", String::as_str)))
     }
 
     /// Takes the text so far. The first words go out at once; the rest from [`Self::tick`], so a
@@ -314,30 +334,12 @@ impl TeamsHandler {
             .ok_or_else(|| RpcError::new(code::TERMINAL, "a stream needs a stream_id"))?;
         let now = now_ms();
         // Release the stream map before locking a stream: upkeep locks them in that order too.
-        let known = lock(&self.streams).get(sid).cloned();
-        let stream = match known {
+        let stream = match self.known_stream(sid, p, conv) {
             Some(stream) => stream,
             None if self.hub.is_paused() => {
                 return Err(RpcError::new(code::RETRYABLE, "sense is paused"));
             }
-            None => {
-                let stream = Arc::new(Mutex::new(Stream {
-                    conv_id: p.conversation_id.clone(),
-                    conv: conv.clone(),
-                    thread_id: p.thread_id.clone(),
-                    message_id: None,
-                    pieces: 0,
-                    on_screen: String::new(),
-                    latest: String::new(),
-                    closed: false,
-                    refused: false,
-                    finished: false,
-                    fed_ms: now,
-                    next_ms: now,
-                }));
-                lock(&self.streams).insert(sid.clone(), Arc::clone(&stream));
-                stream
-            }
+            None => self.add_stream(sid, p, conv, None),
         };
         let mut s = lock(&stream);
         s.fed_ms = now;
@@ -345,9 +347,54 @@ impl TeamsHandler {
         if s.message_id.is_none() {
             self.show(&mut s, now);
         }
-        let id = s.message_id.clone().unwrap_or_default();
-        drop(s);
-        Ok(self.done(&p.idempotency_key, &id))
+        Ok(Self::receipt(s.message_id.as_deref().unwrap_or_default()))
+    }
+
+    /// The stream `sid`, taken up again if this sense restarted since it opened. What is on screen
+    /// is not known then, so it takes no more pieces and its close writes the whole text.
+    fn known_stream(
+        &self,
+        sid: &str,
+        p: &OutboundParams,
+        conv: &ConversationRef,
+    ) -> Option<Arc<Mutex<Stream>>> {
+        let known = lock(&self.streams).get(sid).cloned();
+        known.or_else(|| {
+            let id = lock(&self.ledger).stream(sid).cloned()?;
+            Some(self.add_stream(sid, p, conv, Some(id)))
+        })
+    }
+
+    fn add_stream(
+        &self,
+        sid: &str,
+        p: &OutboundParams,
+        conv: &ConversationRef,
+        message_id: Option<String>,
+    ) -> Arc<Mutex<Stream>> {
+        let now = now_ms();
+        let stream = Arc::new(Mutex::new(Stream {
+            sid: sid.into(),
+            conv_id: p.conversation_id.clone(),
+            conv: conv.clone(),
+            thread_id: p.thread_id.clone(),
+            refused: message_id.is_some(),
+            message_id,
+            pieces: 0,
+            on_screen: String::new(),
+            latest: String::new(),
+            closed: false,
+            finished: false,
+            fed_ms: now,
+            next_ms: now,
+        }));
+        lock(&self.streams).insert(sid.into(), Arc::clone(&stream));
+        stream
+    }
+
+    fn forget_stream(&self, sid: &str) {
+        lock(&self.streams).remove(sid);
+        lock(&self.ledger).stream_ended(sid);
     }
 
     /// Streams what there is to add, if Teams can take it now.
@@ -367,6 +414,7 @@ impl TeamsHandler {
         match self.post_streamed(s, "typing", &text, info) {
             Ok(id) => {
                 if s.message_id.is_none() {
+                    lock(&self.ledger).stream_opened(&s.sid, &id);
                     s.message_id = Some(id);
                     self.stop_typing(&s.conv_id);
                 }
@@ -420,9 +468,8 @@ impl TeamsHandler {
         conv: &ConversationRef,
     ) -> Result<DeliveryReceipt, RpcError> {
         let sid = p.stream_id.as_deref().unwrap_or_default();
-        let known = lock(&self.streams).get(sid).cloned();
-        let Some(stream) = known else {
-            // The stream is gone (restart); the final text still has to land.
+        let Some(stream) = self.known_stream(sid, p, conv) else {
+            // Nothing was streamed that this sense knows of; the final text still has to land.
             return self.send_message(p, conv);
         };
         let mut s = lock(&stream);
@@ -435,7 +482,7 @@ impl TeamsHandler {
         }
         let Some(id) = s.message_id.clone() else {
             drop(s);
-            lock(&self.streams).remove(sid);
+            self.forget_stream(sid);
             if p.composed_ui.is_none() && p.text.trim().is_empty() {
                 return Ok(self.done(&p.idempotency_key, ""));
             }
@@ -458,7 +505,7 @@ impl TeamsHandler {
             }
             self.post_parts(p, conv, &parts, None)?
         };
-        lock(&self.streams).remove(sid);
+        self.forget_stream(sid);
         Ok(receipt)
     }
 
@@ -466,7 +513,8 @@ impl TeamsHandler {
     /// goes on from what is on screen; otherwise, or when Teams has already ended the stream (it
     /// allows ten minutes), an ordinary edit of the same message does.
     fn finish(&self, s: &mut Stream, text: &str) -> Result<(), RpcError> {
-        let Some(id) = s.message_id.clone() else {
+        // No text: a restart took it, and what is on screen stays.
+        let Some(id) = s.message_id.clone().filter(|_| !text.is_empty()) else {
             return Ok(());
         };
         let result = (|| {
@@ -546,13 +594,11 @@ impl TeamsHandler {
                 expired.push((sid, Arc::clone(&stream)));
             }
         }
-        if !expired.is_empty() {
-            // Only after every stream lock is released: `stream_text` takes the map first.
-            let mut map = lock(&self.streams);
-            for (sid, stream) in expired {
-                if map.get(&sid).is_some_and(|live| Arc::ptr_eq(live, &stream)) {
-                    map.remove(&sid);
-                }
+        // Only after every stream lock is released: `stream_text` takes the map first.
+        for (sid, stream) in expired {
+            let live = lock(&self.streams).get(&sid).cloned();
+            if live.is_some_and(|live| Arc::ptr_eq(&live, &stream)) {
+                self.forget_stream(&sid);
             }
         }
         let mut typing = lock(&self.typing);
