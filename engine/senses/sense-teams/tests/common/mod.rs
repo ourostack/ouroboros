@@ -96,6 +96,8 @@ struct Scripted {
     body: Option<String>,
 }
 
+/// Run once Teams has taken the numbered request, whose answer is then lost.
+type LostAnswer = Arc<Mutex<Option<(usize, Box<dyn FnOnce() + Send>)>>>;
 type ServedFiles = Arc<Mutex<HashMap<String, Vec<u8>>>>;
 
 /// A message in the chat, as the person sees it.
@@ -176,6 +178,7 @@ pub struct Fake {
     script: Arc<Mutex<VecDeque<Scripted>>>,
     get_script: Arc<Mutex<VecDeque<u16>>>,
     files: ServedFiles,
+    lost: LostAnswer,
     stop: Arc<AtomicBool>,
 }
 
@@ -197,6 +200,8 @@ impl Fake {
             Arc::clone(&stop),
         );
         let ids = AtomicU64::new(1);
+        let lost: LostAnswer = Arc::default();
+        let losing = Arc::clone(&lost);
         let shown = Arc::clone(&chat);
         std::thread::spawn(move || {
             while !st.load(Ordering::SeqCst) {
@@ -265,6 +270,18 @@ impl Fake {
                         }
                     }
                 };
+                let next = losing.lock().unwrap().take();
+                let response = match next {
+                    Some((1, then)) => {
+                        then();
+                        Response::from_string("{}").with_status_code(500)
+                    }
+                    Some((n, then)) => {
+                        *losing.lock().unwrap() = Some((n - 1, then));
+                        response
+                    }
+                    None => response,
+                };
                 let _ = req.respond(response);
             }
         });
@@ -275,8 +292,14 @@ impl Fake {
             script,
             get_script,
             files,
+            lost,
             stop,
         }
+    }
+
+    /// Teams takes the `n`th POST/PUT from now, `then` runs, and the answer never says it did.
+    pub fn lose_answer(&self, n: usize, then: impl FnOnce() + Send + 'static) {
+        *self.lost.lock().unwrap() = Some((n, Box::new(then)));
     }
 
     /// The next POST/PUT answers with this status instead of success.

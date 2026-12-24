@@ -79,6 +79,7 @@ pub mod health;
 pub mod hub;
 pub mod inbound;
 pub mod jwt;
+mod ledger;
 pub mod markdown;
 pub mod outbound;
 pub mod server;
@@ -262,6 +263,9 @@ impl TeamsSense {
             Arc::clone(&send_health),
         ));
         let shutdown = Arc::new(ShutdownSignal::default());
+        // Beside the conversations: a sense that keeps those keeps what it sent in them.
+        let deliveries_file =
+            (cfg.conversations_file.as_deref()).map(|file| file.with_file_name("deliveries.json"));
         let handler = Arc::new(
             TeamsHandler::new(
                 Arc::clone(&hub),
@@ -270,7 +274,8 @@ impl TeamsSense {
                 Arc::clone(&telemetry),
                 Arc::clone(&shutdown),
             )
-            .with_allowed_tenants(cfg.allowed_tenants.clone()),
+            .with_allowed_tenants(cfg.allowed_tenants.clone())
+            .with_deliveries_file(deliveries_file),
         );
         let client = Arc::new(SenseClient::start(
             ClientConfig::new(SENSE_ID, sense_token, capabilities()),

@@ -3967,17 +3967,18 @@ impl Host {
                 Level::Warn,
                 &[("key", json!(key)), ("error", json!(error.to_string()))],
             );
-            // Only a refusal that settles it: terminal, or retryable with its retries spent.
+            // Only a refusal that settles it: terminal, unconfirmed for good, or retryable with
+            // its retries spent.
             // Anything else (no answer, an internal error) may have landed and waits for the
             // sweep, as does an approval card, or a row that might be one, whose identity is
             // bound to its key.
             return match refused {
                 Some(e)
-                    if (retryable || e.code == code::TERMINAL)
+                    if (retryable || matches!(e.code, code::TERMINAL | code::UNCONFIRMED))
                         && approval.is_none()
                         && self.plain_answer(key) =>
                 {
-                    self.give_up(link, params, &e.message)
+                    self.give_up(link, params, e)
                 }
                 _ => {
                     self.inner.replays.request_sweep();
@@ -4066,13 +4067,14 @@ impl Host {
     }
 
     /// Settles an answer that will not be sent again as `unknown`: it may have partly landed.
-    /// A streamed answer that could not be finished goes out whole as a new message, once;
-    /// anything else that said something is told to the agent on its next turn there.
-    fn give_up(&self, link: &SenseLink, params: &OutboundParams, reason: &str) -> bool {
+    /// A streamed answer that could not be finished goes out whole as a new message, once, unless
+    /// it may already be there whole; anything else that said something is told to the agent on its next turn there.
+    fn give_up(&self, link: &SenseLink, params: &OutboundParams, refusal: &RpcError) -> bool {
         let key = params.idempotency_key.as_str();
         let _ = self.inner.store.quarantine_side_effect(key, self.now());
         let says_something = !params.text.trim().is_empty() || params.composed_ui.is_some();
-        if params.kind == OutboundKind::StreamFinal && says_something {
+        let may_be_whole = refusal.code == code::UNCONFIRMED;
+        if params.kind == OutboundKind::StreamFinal && says_something && !may_be_whole {
             self.emit("outbound_sent_whole", Level::Warn, &[("key", json!(key))]);
             let whole = OutboundParams {
                 idempotency_key: format!("{key}:whole"),
@@ -4083,7 +4085,7 @@ impl Host {
             return self.deliver_params(link, &whole, None);
         }
         if says_something {
-            self.tell_agent(params, reason);
+            self.tell_agent(params, &refusal.message);
         }
         true
     }
