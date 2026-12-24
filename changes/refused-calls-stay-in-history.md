@@ -1,0 +1,1 @@
+An agent keeps a tool call the engine refused, and the reason, in its history. Before, both vanished after one step, so an agent that had reported a refusal could look back, find no call, and say it had made the whole thing up.

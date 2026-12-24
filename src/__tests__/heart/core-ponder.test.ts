@@ -393,7 +393,7 @@ describe("ponder packets in runAgent", () => {
     expect(mockCreatePonderPacket).not.toHaveBeenCalled()
     expect(mockRevisePonderPacket).not.toHaveBeenCalled()
     expectNoPonderWake()
-    expect(JSON.stringify(messages)).not.toContain("was not advertised")
+    expect(JSON.stringify(messages)).toContain("was not advertised")
     expect(JSON.stringify(mockCreate.mock.calls[1][0].messages)).toContain("was not advertised")
     expect(callbacks.onToolStart).not.toHaveBeenCalledWith("ponder", expect.anything())
     expect(callbacks.onToolEnd).not.toHaveBeenCalledWith("ponder", expect.any(String), expect.any(Boolean))
@@ -1291,7 +1291,7 @@ describe("ponder packets in runAgent", () => {
     )
 
     expect(mockCreatePonderPacket).not.toHaveBeenCalled()
-    expect(JSON.stringify(messages)).not.toContain("invalid tool arguments")
+    expect(JSON.stringify(messages)).toContain("invalid tool arguments")
     expect(JSON.stringify(mockCreate.mock.calls[1][0].messages)).toContain("invalid tool arguments")
   })
 
@@ -1584,7 +1584,7 @@ describe("ponder packets in runAgent", () => {
 
     expect(mockRevisePonderPacket).not.toHaveBeenCalled()
     expect(callbacks.onToolEnd).not.toHaveBeenCalledWith("ponder", expect.any(String), expect.any(Boolean))
-    expect(JSON.stringify(messages)).not.toContain("invalid tool arguments")
+    expect(JSON.stringify(messages)).toContain("invalid tool arguments")
     expect(JSON.stringify(mockCreate.mock.calls[1][0].messages)).toContain("invalid tool arguments")
   })
 
@@ -1606,7 +1606,7 @@ describe("ponder packets in runAgent", () => {
     const result = await runAgent(messages, callbacks, "cli")
 
     expect(result.outcome).toBe("settled")
-    expect(JSON.stringify(messages)).not.toContain("malformed JSON")
+    expect(JSON.stringify(messages)).toContain("malformed JSON")
     expect(JSON.stringify(mockCreate.mock.calls[1][0].messages)).toContain("malformed JSON")
     expect(messages).toContainEqual(expect.objectContaining({ tool_call_id: "call_ponder", content: expect.stringContaining("ponder revise requires packet_id") }))
     expect(callbacks.onToolEnd).toHaveBeenCalledWith("ponder", expect.any(String), false)
@@ -1623,7 +1623,7 @@ describe("ponder packets in runAgent", () => {
 
     expect(result.outcome).toBe("settled")
     expect(callbacks.onToolEnd).not.toHaveBeenCalledWith("ponder", expect.any(String), expect.any(Boolean))
-    expect(JSON.stringify(messages.filter((message) => message.role !== "system"))).not.toContain("JSON object")
+    expect(JSON.stringify(messages.filter((message) => message.role !== "system"))).toContain("JSON object")
     expect(JSON.stringify(mockCreate.mock.calls[1][0].messages)).toContain("JSON object")
   })
 
@@ -1674,7 +1674,7 @@ describe("ponder packets in runAgent", () => {
     const messages: any[] = [{ role: "user", content: "hi" }]
     await runAgent(messages, callbacks, "cli")
 
-    expect(JSON.stringify(messages)).not.toContain("invalid tool arguments")
+    expect(JSON.stringify(messages)).toContain("invalid tool arguments")
     expect(JSON.stringify(mockCreate.mock.calls[1][0].messages)).toContain("invalid tool arguments")
     expect(callbacks.onToolEnd).toHaveBeenCalledWith("ponder", expect.any(String), false)
   })

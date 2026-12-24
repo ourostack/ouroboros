@@ -741,7 +741,7 @@ describe("rest tool in runAgent", () => {
       },
     )
 
-    expect(JSON.stringify(messages)).not.toContain("malformed JSON")
+    expect(JSON.stringify(messages)).toContain("malformed JSON")
     expect(JSON.stringify(mockCreate.mock.calls[1][0].messages)).toContain("malformed JSON")
     expect(result.outcome).toBe("rested")
   })
