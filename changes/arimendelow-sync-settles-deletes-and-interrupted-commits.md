@@ -1,1 +1,3 @@
 - Bundle sync goes on by itself when one machine deleted a record's file under `arc/` that the other machine changed: it keeps the changed file. For any other clash, doctor names each file and says what each side did to it, such as "deleted here, changed there".
+- Bundle sync no longer stops for good when an agent saves cards while sync is making its own commit. It starts that commit again from the files as they are, in the same pass or the next.
+- When a merge really was cut off while replacing files, doctor says what to look at, which marker file to delete and when.
