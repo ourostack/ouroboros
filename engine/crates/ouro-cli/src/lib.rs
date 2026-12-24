@@ -2099,6 +2099,51 @@ fn refused(outcome: Box<OutcomeBuilder>) -> ExecResult {
     }
 }
 
+// A descriptor is published only after the store opens. The lock covers that gap and
+// goes away even if the process dies. The file alone says nothing.
+const STARTING: &str = "state/daemon.starting";
+
+fn mark_starting(root: &Path) -> std::io::Result<std::fs::File> {
+    std::fs::create_dir_all(root.join("state"))?;
+    let file = std::fs::File::options()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(root.join(STARTING))?;
+    file.try_lock()?;
+    Ok(file)
+}
+
+fn is_starting(root: &Path) -> bool {
+    std::fs::File::open(root.join(STARTING)).is_ok_and(|file| {
+        matches!(
+            file.try_lock_shared(),
+            Err(std::fs::TryLockError::WouldBlock)
+        )
+    })
+}
+
+fn starting_status(agent: String) -> ExecResult {
+    let text = format!("agent {agent}: daemon is starting");
+    let mut out = OutcomeBuilder::done("status", &text);
+    out.data = Some(json!({
+        "agent": agent, "status": "starting", "ready": false, "daemon_running": false,
+    }));
+    out.target = Some(AxRef {
+        kind: "agent".into(),
+        id: agent,
+        name: None,
+    });
+    out.next.push(next_step(
+        format!("{TOOL_NAME} status --json"),
+        "check whether the daemon is ready",
+    ));
+    ExecResult::Outcome {
+        outcome: Box::new(out),
+        text,
+    }
+}
+
 fn run_up(p: &Parsed, daemon: Daemon, lane: LaneName, stdin: &mut dyn Read) -> ExecResult {
     let root = daemon.bundle().root().to_path_buf();
     let agent = daemon.bundle().agent.name.clone();
@@ -2158,6 +2203,7 @@ fn run_up(p: &Parsed, daemon: Daemon, lane: LaneName, stdin: &mut dyn Read) -> E
     }
 
     if has(p, "foreground") {
+        let starting = mark_starting(&root).ok();
         #[cfg(windows)]
         if let Err(error) = daemon.observe_commands() {
             return refused(Box::new(daemon_error_outcome(
@@ -2284,6 +2330,7 @@ fn run_up(p: &Parsed, daemon: Daemon, lane: LaneName, stdin: &mut dyn Read) -> E
                 };
             }
         };
+        drop(starting);
         let syncing = sync::start(daemon.bundle().root());
         while !server.is_stopped() {
             std::thread::sleep(Duration::from_millis(50));
@@ -4165,6 +4212,9 @@ fn execute(
         }
     };
     let agent = daemon.bundle().agent.name.clone();
+    if p.command == "status" && is_starting(daemon.bundle().root()) {
+        return Ok(starting_status(agent));
+    }
     let offline = has(p, "synthetic")
         || daemon.bundle().agent.lane(lane).provider.as_deref() == Some(SYNTHETIC_PROVIDER);
     let daemon = if offline {
@@ -4180,11 +4230,10 @@ fn execute(
         "status" => {
             let live = live_client_for(daemon.bundle().root());
             let fetched = match &live {
-                Some((_, client)) => live_status(client).map(|v| (v, true)),
-                None => daemon
-                    .status()
-                    .map(|v| (v, false))
-                    .map_err(|e| e.to_string()),
+                Some((_, client)) => live_status(client)
+                    .map(|v| (v, true))
+                    .map_err(DaemonError::ControlApi),
+                None => daemon.status().map(|v| (v, false)),
             };
             match fetched {
                 Ok((mut data, daemon_running)) => {
@@ -4296,31 +4345,25 @@ fn execute(
                         text,
                     }
                 }
-                Err(msg) => {
-                    let o = OutcomeBuilder::failed(
+                Err(error) => {
+                    let fix = match &error {
+                        DaemonError::Arc(ouro_arc::ArcError::SchemaTooOld { .. }) => {
+                            format!("run `{TOOL_NAME} migrate-arc`")
+                        }
+                        DaemonError::Arc(e) if e.is_busy() => {
+                            format!("retry `{TOOL_NAME} status` when the database is free")
+                        }
+                        DaemonError::ControlApi(_) => {
+                            format!("retry `{TOOL_NAME} status` or run `{TOOL_NAME} doctor`")
+                        }
+                        _ => format!("run `{TOOL_NAME} doctor` and inspect state/ouro.db"),
+                    };
+                    refused(Box::new(failure(
                         "status",
-                        AxErrorShape {
-                            code: "arc_store_error".into(),
-                            exit: EXIT_ERROR,
-                            thing: "status".into(),
-                            problem: msg,
-                            fix: Some(format!(
-                                "run `{TOOL_NAME} migrate-arc` or inspect state/ouro.db"
-                            )),
-                            actor: Some("agent-runnable".into()),
-                            valid: None,
-                            detail: None,
-                        },
-                    );
-                    let text = o
-                        .error
-                        .as_ref()
-                        .map(|s| error_line(TOOL_NAME, s))
-                        .unwrap_or_default();
-                    ExecResult::Outcome {
-                        outcome: Box::new(o),
-                        text,
-                    }
+                        "arc_store_error",
+                        error.to_string(),
+                        fix,
+                    )))
                 }
             }
         }
@@ -5579,6 +5622,16 @@ pub fn run_with(args: &[String], stdin: &mut dyn Read, stdout: Stdout) -> Output
         },
         Ok(ExecResult::Outcome { mut outcome, text } | ExecResult::Exact { mut outcome, text }) => {
             let text = name_agent_in_follow_ups(&parsed, &mut outcome, text);
+            // A descriptor left by the previous daemon must not hold up the answer
+            // while the CLI tries to send it a usage record.
+            if parsed.command == "status"
+                && !outcome
+                    .data
+                    .as_ref()
+                    .is_some_and(|d| d["daemon_running"] == true)
+            {
+                return render_outcome(&outcome, text, parsed.json);
+            }
             render_outcome(&outcome, text, parsed.json)
         }
         Err(mut u) => {

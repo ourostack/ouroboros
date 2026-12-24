@@ -1,0 +1,1 @@
+`ouro-v2 status` tells you when the daemon is starting. It reads the last committed work without waiting for a writer. If the database is locked against reads, it tells you to retry instead of importing old records.

@@ -185,6 +185,162 @@ fn status_doctor_inspect_and_migrate_work_against_a_synthetic_bundle() {
     assert!(text.stdout.starts_with("agent synthetic: ready"));
 }
 
+fn status_process(root: &Path, json: bool) -> (i32, String) {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_ouro-v2"));
+    cmd.args(["status", "--bundle"])
+        .arg(root)
+        .env("HOME", root)
+        .env("USERPROFILE", root)
+        .env_remove("OURO_AGENT_HOME");
+    if json {
+        cmd.arg("--json");
+    }
+    let start = std::time::Instant::now();
+    let out = cmd.output().unwrap();
+    let text = String::from_utf8([out.stdout, out.stderr].concat()).unwrap();
+    // Allow a slow CI process launch, but never one SQLite busy timeout (5 s).
+    assert!(
+        start.elapsed().as_secs() < 4,
+        "{:?}: {text}",
+        start.elapsed()
+    );
+    (out.status.code().unwrap(), text)
+}
+
+#[test]
+fn status_during_startup_uses_the_live_startup_lock_not_a_leftover_file() {
+    struct Startup(std::process::Child);
+    impl Drop for Startup {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = bundle(dir.path(), "synthetic");
+    std::fs::create_dir(root.join("state")).unwrap();
+    let writer = rusqlite::Connection::open(ouro_arc::bundle_db_path(&root)).unwrap();
+    writer
+        .execute_batch("BEGIN EXCLUSIVE; CREATE TABLE boot(x);")
+        .unwrap();
+    // Hold a real synthetic startup before the control API can answer.
+    let mut startup = Startup(
+        Command::new(env!("CARGO_BIN_EXE_ouro-v2"))
+            .args(["up", "--foreground", "--synthetic", "--bundle"])
+            .arg(&root)
+            .env("HOME", dir.path())
+            .env("USERPROFILE", dir.path())
+            .stdin(Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+    let start = std::time::Instant::now();
+    while !root.join("state/daemon.starting").exists() {
+        assert!(startup.0.try_wait().unwrap().is_none());
+        assert!(start.elapsed().as_secs() < 4);
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    // The old daemon's address still accepts connections but gives no reply.
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    write(
+        &root,
+        "state/daemon.json",
+        &json!({"pid": 1, "addr": listener.local_addr().unwrap().to_string(),
+                "token": "test", "agent": "synthetic", "started_at_ms": 1})
+        .to_string(),
+    );
+    let (exit, text) = status_process(&root, false);
+    assert_eq!(exit, EXIT_DONE, "{text}");
+    assert!(text.contains("daemon is starting"), "{text}");
+    let (exit, text) = status_process(&root, true);
+    assert_eq!(exit, EXIT_DONE, "{text}");
+    let v: Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(v["data"]["status"], "starting");
+    assert_eq!(v["data"]["ready"], false);
+    assert_ne!(v["data"]["daemon_running"], true);
+    assert!(v["data"].get("running_jobs").is_none());
+    assert!(
+        v["next"][0]["command"]
+            .as_str()
+            .unwrap()
+            .starts_with("ouro-v2 status --bundle ")
+    );
+    drop(startup);
+    assert_eq!(
+        listener.accept().unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+    std::fs::remove_file(root.join("state/daemon.json")).unwrap();
+
+    for json in [false, true] {
+        let (exit, text) = status_process(&root, json);
+        assert_eq!(exit, EXIT_REFUSED, "{text}");
+        assert!(
+            text.contains("locked") && text.contains("ouro-v2 status --bundle "),
+            "{text}"
+        );
+        assert!(
+            !text.contains("starting") && !text.contains("migrate-arc"),
+            "{text}"
+        );
+        if json {
+            let v: Value = serde_json::from_str(&text).unwrap();
+            assert_eq!(v["error"]["code"], "arc_store_error");
+        }
+    }
+}
+
+#[test]
+fn status_reads_committed_work_beside_a_writer_without_upgrading_the_store() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = bundle(dir.path(), "synthetic");
+    let store = ouro_arc::ArcStore::open_bundle(&root).unwrap();
+    store.put_record("cares", "first", &json!({})).unwrap();
+    store.set_flag("paused:cli", true, 1).unwrap();
+    drop(store);
+    let db = ouro_arc::bundle_db_path(&root);
+    let writer = rusqlite::Connection::open(&db).unwrap();
+    writer
+        .execute_batch("BEGIN IMMEDIATE; DELETE FROM cares;")
+        .unwrap();
+    let (exit, text) = status_process(&root, true);
+    assert_eq!(exit, EXIT_DONE, "{text}");
+    let v: Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(v["data"]["state"]["records"]["cares"], 1);
+    assert_eq!(v["data"]["senses"]["senses"][0]["paused"], true);
+    assert_eq!(v["data"]["daemon_running"], false);
+    assert!(!root.join("state/daemon.starting").exists());
+    writer
+        .execute_batch("ROLLBACK; PRAGMA journal_mode=DELETE; PRAGMA user_version=6;")
+        .unwrap();
+    let before = std::fs::read(&db).unwrap();
+    let (exit, text) = status_process(&root, true);
+    assert_eq!(exit, EXIT_REFUSED, "{text}");
+    assert!(
+        text.contains("schema") && text.contains("migrate-arc"),
+        "{text}"
+    );
+    assert_eq!(std::fs::read(&db).unwrap(), before);
+    assert!(!db.with_extension("db-wal").exists());
+    writer.execute_batch("PRAGMA user_version=999;").unwrap();
+    let (exit, text) = status_process(&root, false);
+    assert_eq!(exit, EXIT_REFUSED, "{text}");
+    assert!(
+        text.contains("newer") && !text.contains("migrate-arc"),
+        "{text}"
+    );
+    drop(writer);
+    std::fs::write(&db, b"not a database").unwrap();
+    let (exit, text) = status_process(&root, true);
+    assert_eq!(exit, EXIT_REFUSED, "{text}");
+    assert!(
+        text.contains("not a database") && !text.contains("migrate-arc"),
+        "{text}"
+    );
+}
+
 #[test]
 fn doctor_exits_with_findings_when_the_bundle_has_a_blocking_problem() {
     let dir = tempfile::tempdir().unwrap();

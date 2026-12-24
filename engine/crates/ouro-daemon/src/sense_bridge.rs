@@ -857,7 +857,17 @@ pub fn build_sense_host(
 /// Renders the unified senses status payload combining `agent.json` declarations, live
 /// `ouro-sense-host` connections/health, and the durable non-LLM pause switch.
 pub fn senses_snapshot(daemon: &Daemon, host: Option<&Host>) -> Value {
-    let paused = daemon.is_paused();
+    senses_with_pauses(daemon, host, daemon.is_paused(), |name| {
+        daemon.is_sense_paused(name)
+    })
+}
+
+pub(crate) fn senses_with_pauses(
+    daemon: &Daemon,
+    host: Option<&Host>,
+    paused: bool,
+    is_sense_paused: impl Fn(&str) -> bool,
+) -> Value {
     let mut entries = Vec::new();
     for (name, sc) in &daemon.bundle().agent.senses {
         let connected = host.is_some_and(|h| h.is_connected(name));
@@ -881,7 +891,7 @@ pub fn senses_snapshot(daemon: &Daemon, host: Option<&Host>) -> Value {
         } else {
             "disabled".into()
         };
-        let sense_paused = paused || daemon.is_sense_paused(name);
+        let sense_paused = paused || is_sense_paused(name);
         entries.push(json!({
             "id": name,
             "name": name,

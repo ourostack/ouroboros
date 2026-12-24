@@ -2770,17 +2770,30 @@ impl Daemon {
         let mut running_jobs = 0usize;
         // When a person last messaged the agent (null: nobody has), left out when unreadable.
         let mut last_inbound = Some(Value::Null);
-        if let Some(arc) = self.open_arc_readonly()? {
+        let store = match self.state.get() {
+            Some(state) => Some((*state.arc).clone()),
+            None => ArcStore::open_for_status(&db)?,
+        };
+        let mut paused = false;
+        let mut paused_senses = BTreeSet::new();
+        if let Some(arc) = &store {
             for kind in TYPED_KINDS {
                 records.insert((*kind).into(), json!(arc.list(kind)?.len()));
             }
             pending_approvals = arc.list_approvals(Some(self.clock.now_ms()))?.len();
             running_jobs = arc.list_jobs(Some(ouro_arc::JobStatus::Running))?.len();
             last_inbound = arc.last_person_inbound_ms().ok().map(|at| json!(at));
+            paused = arc.flag(PAUSE_CONTROL_FLAG)?;
+            if !paused {
+                for name in self.bundle().agent.senses.keys() {
+                    if arc.flag(&format!("{PAUSE_CONTROL_FLAG}:{name}"))? {
+                        paused_senses.insert(name.as_str());
+                    }
+                }
+            }
         }
         let snapshot_dirty = self.state.get().is_some_and(|s| s.exporter.is_dirty());
         let ready = !self.bundle().has_errors();
-        let paused = self.is_paused();
         let status_label = if !ready {
             "needs_attention"
         } else if paused {
@@ -2813,7 +2826,7 @@ impl Daemon {
             "ready": ready,
             "paused": paused,
             "diagnostics": counts(self.bundle().diagnostics()),
-            "state": {"db_present": db.exists(), "records": records},
+            "state": {"db_present": store.is_some(), "records": records},
             "lanes_complete": {
                 "outward": self.bundle().agent.outward.is_complete(),
                 "inner": self.bundle().agent.inner.is_complete(),
@@ -2825,7 +2838,7 @@ impl Daemon {
             "pending_approvals": pending_approvals,
             "running_jobs": running_jobs,
             "snapshot_dirty": snapshot_dirty,
-            "senses": sense_bridge::senses_snapshot(self, effective_host),
+            "senses": sense_bridge::senses_with_pauses(self, effective_host, paused, |name| paused_senses.contains(name)),
             "mcp_servers": self.mcp_tools.status_snapshot(),
             "active_turns": self.active_turns(effective_host),
             "recent_turn_failures": imessage_health::recent_turn_failures(

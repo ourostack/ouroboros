@@ -638,7 +638,31 @@ impl ArcStore {
             .inspect_err(|err| wait.report_busy(err, &mut report))?;
         retry_on_busy(&mut conn, &mut wait, &mut report, configure_connection)?;
         retry_on_busy(&mut conn, &mut wait, report, schema::migrate)?;
-        conn.busy_timeout(SQLITE_BUSY_TIMEOUT)?;
+        conn.set_transaction_behavior(TransactionBehavior::Immediate);
+        Self::with_connection(path, conn, SQLITE_BUSY_TIMEOUT)
+    }
+
+    /// A separate `status` process must never set up the store or queue behind a writer.
+    /// Leave transactions deferred on this read-only connection, even for legacy readers
+    /// that use `transaction` to read.
+    pub fn open_for_status(path: &Path) -> Result<Option<Self>> {
+        if !path.try_exists().map_err(|e| io_err(path, e))? {
+            return Ok(None);
+        }
+        let conn = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        let store = Self::with_connection(path, conn, Duration::ZERO)?;
+        let found = schema::supported_version(&store.lock())?;
+        if found < schema::SCHEMA_VERSION {
+            return Err(ArcError::SchemaTooOld {
+                found,
+                supported: schema::SCHEMA_VERSION,
+            });
+        }
+        Ok(Some(store))
+    }
+
+    fn with_connection(path: &Path, conn: Connection, timeout: Duration) -> Result<Self> {
+        conn.busy_timeout(timeout)?;
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
             path: path.to_path_buf(),
@@ -678,10 +702,10 @@ impl ArcStore {
         self.lock()
     }
 
-    /// Runs `f` in one `IMMEDIATE` transaction: commit on `Ok`, roll back on `Err`.
+    /// Runs `f` in one transaction (`IMMEDIATE` for writers): commit on `Ok`, roll back on `Err`.
     pub fn transaction<T>(&self, f: impl FnOnce(&Tx<'_>) -> Result<T>) -> Result<T> {
         let mut guard = self.lock();
-        let tx = guard.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let tx = guard.transaction()?;
         let out = f(&Tx { conn: &tx })?;
         tx.commit()?;
         Ok(out)
