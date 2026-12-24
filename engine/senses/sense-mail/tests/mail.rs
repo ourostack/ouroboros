@@ -2,7 +2,6 @@ use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use ouro_sense_sdk::testing::MockHost;
 use ouro_sense_sdk::{Frame, Limits, MemorySink, NullSink, method};
-use rsa::Pkcs1v15Encrypt;
 use rsa::pkcs8::DecodePublicKey;
 use sense_mail::adapters::{
     HeyAdapter, ImapAdapter, ImapConfig, ImapStream, MailAdapter, WorkSubstrateAdapter,
@@ -56,11 +55,8 @@ fn rsa_oaep_sha256_roundtrip_and_pkcs1_v15_rejection() {
     );
 
     // PKCS#1 v1.5 wrapped key MUST be rejected (never silently accepted).
-    let pub_key = rsa::RsaPublicKey::from_public_key_pem(&pub_pem).unwrap();
-    let mut rng = rand::rngs::OsRng;
-    let pkcs1_wrapped = pub_key
-        .encrypt(&mut rng, Pkcs1v15Encrypt, &[7u8; 32])
-        .unwrap();
+    let pub_key = rsa::PublicKey::from_public_key_pem(&pub_pem).unwrap();
+    let pkcs1_wrapped = pub_key.pkcs1v15_encrypt(&[7u8; 32]).unwrap();
     let bad_pad = EncryptedPayload {
         algorithm: EnvelopeAlgorithm::RsaOaepSha256A256Gcm,
         key_id,
