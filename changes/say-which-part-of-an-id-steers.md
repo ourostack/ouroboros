@@ -1,0 +1,1 @@
+- `steer_session` now says which part of a session's id it takes: a whole piece between its colons, such as `stock` for `scheduled:stock`, but not `sto`.
