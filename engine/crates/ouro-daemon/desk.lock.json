@@ -2,7 +2,7 @@
   "repository": "ourostack/desk",
   "branch": "release",
   "path": "plugins/desk",
-  "version": "3.2.1464",
-  "commit": "b49a5dd9e6882a1003a32e11b6ca6fafd40c2b8f",
-  "tree": "39b295eccf2d3ea736973b4026fa506ff0066930"
+  "version": "3.2.1486",
+  "commit": "2a6c119aa0adfc5c342944a781426ce33f617b35",
+  "tree": "16db1d7a2b893403c305b98372ca59521a87479c"
 }
