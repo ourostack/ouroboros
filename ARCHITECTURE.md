@@ -137,7 +137,7 @@ Human-facing CLI commands share one terminal surface family instead of each comm
 - `src/heart/daemon/terminal-ui.ts` owns the shared Ouro masthead, board layout, wrapping, and action rendering.
 - `src/heart/daemon/human-readiness.ts` owns the canonical human-readable readiness snapshot and recommended next actions.
 - `src/heart/daemon/human-command-screens.ts` owns shared boards for the home deck, agent picker, and readiness screens.
-- `ouro`, `ouro up`, `ouro connect`, `ouro auth verify`, `ouro repair`, `ouro help`, `ouro whoami`, `ouro versions`, and the `ouro hatch` welcome shell should read like one CLI family in a TTY.
+- `ouro`, `ouro up`, `ouro connect`, `ouro auth verify`, `ouro repair`, `ouro help`, `ouro whoami`, and the `ouro hatch` welcome shell should read like one CLI family in a TTY.
 - Non-TTY and automation paths should stay compact and deterministic.
 - Long-running human flows keep visible progress on screen; replacing a daemon stays unresolved until the new background service is actually answering.
 

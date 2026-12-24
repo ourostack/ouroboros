@@ -98,9 +98,9 @@ export const COMMAND_REGISTRY: Record<string, CommandHelp & { category: CommandC
   },
   rollback: {
     category: "Lifecycle",
-    description: "Pin Ouro to an exact installed CLI version; ordinary `ouro up` preserves the pinned intent until `ouro up --latest` succeeds",
-    usage: "ouro rollback [<version>]",
-    example: "ouro rollback 0.1.0-alpha.250",
+    description: "Go back after an update broke something: `ouro` and ouro-v2 each return to the version they had before, or name a release to take back only the program it belongs to. What went back stays there for seven days, or until `ouro update`",
+    usage: "ouro rollback [<version>] [--force]",
+    example: "ouro rollback",
   },
   "self-update": {
     category: "Lifecycle",
@@ -109,11 +109,11 @@ export const COMMAND_REGISTRY: Record<string, CommandHelp & { category: CommandC
     example: "ouro self-update",
     subcommands: ["enable", "disable", "status"],
   },
-  versions: {
+  version: {
     category: "Lifecycle",
-    description: "List installed CLI versions and show the active version intent mode and target",
-    usage: "ouro versions",
-    example: "ouro versions",
+    description: "Show which `ouro` and ouro-v2 are installed, what `ouro rollback` returns each to, and until when one stays on its version after a rollback",
+    usage: "ouro version",
+    example: "ouro version",
   },
   clone: {
     category: "Lifecycle",

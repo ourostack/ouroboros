@@ -52,6 +52,11 @@ describe("ouro rollback: parsing", () => {
       kind: "rollback",
       version: "0.1.0-alpha.74",
     })
+    expect(parseOuroCommand(["rollback", "v2-alpha.70"])).toEqual({ kind: "rollback", version: "v2-alpha.70" })
+  })
+
+  it.each([[["latest"]], [["0.1.0-alpha.74", "v2-alpha.70"]], [["--froce"]]])("refuses %j", (words) => {
+    expect(() => parseOuroCommand(["rollback", ...words])).toThrow("Usage: ouro rollback [<version>] [--force]")
   })
 })
 
@@ -90,11 +95,13 @@ describe("ouro rollback: execution", () => {
       getPreviousCliVersion: vi.fn(() => null),
       getCurrentCliVersion: vi.fn(() => "0.1.0-alpha.80"),
       activateCliVersion: vi.fn(),
+      setExitCode: vi.fn(),
     })
 
     const result = await runOuroCli(["rollback"], deps)
 
     expect(deps.activateCliVersion).not.toHaveBeenCalled()
+    expect(deps.setExitCode).toHaveBeenCalledWith(1)
     expect(result).toContain("no previous version")
   })
 
@@ -198,11 +205,13 @@ describe("ouro rollback: execution", () => {
       getCurrentCliVersion: vi.fn(() => "0.1.0-alpha.80"),
       installCliVersion: vi.fn(async () => { throw new Error("npm install failed") }),
       activateCliVersion: vi.fn(),
+      setExitCode: vi.fn(),
     })
 
     const result = await runOuroCli(["rollback", "0.1.0-alpha.74"], deps)
 
     expect(deps.activateCliVersion).not.toHaveBeenCalled()
+    expect(deps.setExitCode).toHaveBeenCalledWith(1)
     expect(result).toContain("npm install failed")
   })
 
@@ -215,7 +224,7 @@ describe("ouro rollback: execution", () => {
       activateCliVersion: vi.fn(),
     })
 
-    await expect(runOuroCli(["rollback"], deps)).rejects.toThrow("intent disk full")
+    expect(await runOuroCli(["rollback"], deps)).toBe("ouro: not rolled back: intent disk full")
     expect(deps.activateCliVersion).not.toHaveBeenCalled()
   })
 
@@ -237,8 +246,8 @@ describe("ouro rollback: execution", () => {
       activateCliVersion,
     })
 
-    await expect(runOuroCli(["rollback"], deps)).rejects.toThrow(
-      "cannot change Ouro version intent without a verified recovery launcher: permission denied",
+    expect(await runOuroCli(["rollback"], deps)).toBe(
+      "ouro: not rolled back: cannot change Ouro version intent without a verified recovery launcher: permission denied",
     )
     expect(writeVersionIntent).not.toHaveBeenCalled()
     expect(activateCliVersion).not.toHaveBeenCalled()
@@ -270,8 +279,8 @@ describe("ouro rollback: execution", () => {
       activateCliVersion,
     })
 
-    await expect(runOuroCli(["rollback"], deps)).rejects.toThrow(
-      `cannot change Ouro version intent without a verified recovery launcher: ${detail}`,
+    expect(await runOuroCli(["rollback"], deps)).toBe(
+      `ouro: not rolled back: cannot change Ouro version intent without a verified recovery launcher: ${detail}`,
     )
     expect(writeVersionIntent).not.toHaveBeenCalled()
     expect(activateCliVersion).not.toHaveBeenCalled()

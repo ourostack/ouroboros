@@ -274,7 +274,7 @@ For human-facing CLI changes, especially auth, repair, startup, and connector fl
 - output should be a short checklist, not a repeated wall of repair text
 - TTY surfaces should render through the shared Ouro board family rather than each command inventing its own ad hoc transcript
 - `ouro`, `ouro up`, `ouro connect`, `ouro auth verify`, and `ouro repair` should agree on provider/vault truth for the same machine state
-- `ouro help`, `ouro whoami`, `ouro versions`, and the `ouro hatch` welcome shell should visually read like the same CLI family
+- `ouro help`, `ouro whoami`, and the `ouro hatch` welcome shell should visually read like the same CLI family
 - secret prompts must not echo or print the secret later
 - success output should include where the credential/config was stored and the next action
 - failure output should keep the last visible progress context and give one useful repair path

@@ -28,7 +28,8 @@ ouro                        # open the interactive home deck
 ouro hatch                  # create a new agent bundle and vault
 ouro chat <agent>           # chat with your agent in the terminal
 ouro status                 # inspect daemon health, agents, senses, and workers
-ouro rollback <version>     # pin normal starts to an exact installed version
+ouro version                # show the installed ouro and ouro-v2
+ouro rollback               # go back after an update broke something
 ```
 
 ## v1 (npm) and Rust v2 (`ouro-v2`)

@@ -30,7 +30,7 @@ describe("COMMAND_REGISTRY", () => {
 
   it("contains all top-level commands from parseOuroCommand", () => {
     const expectedCommands = [
-      "up", "stop", "down", "status", "logs", "dev", "hatch", "rollback", "versions",
+      "up", "stop", "down", "status", "logs", "dev", "hatch", "rollback", "version",
       "doctor", "whoami", "changelog", "chat", "msg",
       "habit", "poke", "friend", "link", "auth", "thoughts", "private",
       "attention", "session", "mcp", "mcp-serve", "acp-serve", "setup", "hook", "connect", "bluebubbles",
@@ -74,7 +74,7 @@ describe("COMMAND_REGISTRY", () => {
 
   it("entries without subcommands omit the field or have undefined", () => {
     // Simple commands like "up", "stop", "status" should not have subcommands
-    const simpleCommands = ["up", "stop", "status", "doctor", "versions"]
+    const simpleCommands = ["up", "stop", "status", "doctor", "version"]
     for (const cmd of simpleCommands) {
       const entry = COMMAND_REGISTRY[cmd]
       expect(entry.subcommands === undefined || entry.subcommands === undefined).toBe(true)
@@ -199,9 +199,7 @@ describe("getCommandHelp()", () => {
 
   it("documents exact version intent and its explicit latest escape hatch", () => {
     expect(getCommandHelp("up")).toContain("--latest")
-    expect(getCommandHelp("rollback")).toContain("pinned")
-    expect(getCommandHelp("rollback")).toContain("ouro up --latest")
-    expect(getCommandHelp("versions")).toContain("intent")
+    expect(getCommandHelp("rollback")).toContain("ouro update")
   })
 
   it("documents truthful MCP freeze diagnostics", () => {

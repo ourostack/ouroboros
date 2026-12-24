@@ -75,7 +75,7 @@ import {
 } from "../provider-visibility"
 import { refreshContextLossSentinel, type ContextLossSentinelGitStatus } from "../context-loss-sentinel"
 import type { ProviderLane } from "../provider-lanes"
-import { loadOrCreateMachineIdentity, readMachineIdentity } from "../machine-identity"
+import { loadOrCreateMachineIdentity } from "../machine-identity"
 import {
   collectCrossUserBlueBubblesHostAction,
   createDefaultBlueBubblesHostDeps,
@@ -122,7 +122,7 @@ import type {
   DnsCliCommand,
   ChangelogCliCommand,
   RollbackCliCommand,
-  VersionsCliCommand,
+  VersionCliCommand,
   SelfUpdateCliCommand,
   AttentionCliCommand,
   PrivateDecisionsCliCommand,
@@ -233,7 +233,7 @@ import { recordProviderLaneReadiness } from "../provider-readiness-cache"
 import { listAllBundleAgents, listBundleSyncRows, listHomeBundleAgents } from "./agent-discovery"
 import { machineDisplayName, moveAgentHomeHere } from "./agent-home"
 import { handoffPresenceSense, joinPresenceRoster, presenceFailover, presenceStatusJson, renderPresenceStatus } from "./presence-roster"
-import { PRESENCE_FIRST_VERSION, compareVersions, leavePresence, readFailoverLeases, readLocalPresenceSettings, readPeerRecords, readPresence, readPresenceForAgent, writeLocalPresenceSettings } from "./presence"
+import { readFailoverLeases, readLocalPresenceSettings, readPeerRecords, readPresence, readPresenceForAgent, writeLocalPresenceSettings } from "./presence"
 import { listPrunableAgentBundles } from "./prunable-bundle"
 import { runBootSyncProbe, type BootSyncProbeFinding, type BootSyncProbeStatus } from "./boot-sync-probe"
 import { connectEntryNeedsAttention, renderConnectBay, summarizeProvidersForConnect, type ConnectMenuEntry } from "./connect-bay"
@@ -2388,7 +2388,7 @@ async function installPortableGitForCli(deps: OuroCliDeps, force: boolean): Prom
 // ── toDaemonCommand ──
 
 function toDaemonCommand(command: Exclude<OuroCliCommand, import("../shepherd/operations").ShepherdOperation | { kind: "shepherd.chat" }
- | { kind: "daemon.up" } | { kind: "daemon.dev" } | { kind: "daemon.logs.prune" } | { kind: "hatch.start" } | AuthCliCommand | AuthVerifyCliCommand | ProviderCliCommand | RepairCliCommand | VaultCliCommand | DnsCliCommand | FriendCliCommand | A2ACliCommand | GatewayServeCliCommand | A2AClientCliCommand | WhoamiCliCommand | VoiceCliCommand | SessionCliCommand | ThoughtsCliCommand | ChangelogCliCommand | RollbackCliCommand | VersionsCliCommand | SelfUpdateCliCommand | { kind: "update" } | AttentionCliCommand | PrivateDecisionsCliCommand | PrivateStatusCliCommand | WorkCardCliCommand | WorkSentinelCliCommand | NervesReviewCliCommand | McpServeCliCommand | AcpServeCliCommand | McpCanaryCliCommand | McpDoctorCliCommand | SetupCliCommand | HookCliCommand | HabitLocalCliCommand | DeskCliCommand | DeskAdminCliCommand | MigrateToDeskCliCommand | DoctorCliCommand | RsvpCliCommand | CloneCliCommand | SyncCliCommand | HelpCliCommand | { kind: "bluebubbles.replay" } | { kind: "bluebubbles.context-smoke" } | { kind: "bluebubbles.host" } | { kind: "bluebubbles.host.collect" } | { kind: "connect" } | { kind: "account.ensure" } | { kind: "mail.backfill-indexes" } | { kind: "mail.sync-cache" } | { kind: "mail.sweep-orphans" } | { kind: "plugin.install" } | { kind: "plugin.list" } | { kind: "plugin.remove" } | { kind: "agent.move" } | { kind: "presence.join" } | { kind: "presence.handoff" } | { kind: "presence.status" } | { kind: "presence.failover" } | { kind: "presence.location" } | { kind: "sanctuary.git-exclude" } | { kind: "service.install" } | { kind: "service.uninstall" } | { kind: "self-update.enable" } | { kind: "self-update.disable" } | { kind: "self-update.status" } | { kind: "git.install" } | { kind: "git.status" } | { kind: "v2.run" | "v2.read" } | { kind: "mailbox.action" } | { kind: "mailbox.handle.set" }>): DaemonCommand {
+ | { kind: "daemon.up" } | { kind: "daemon.dev" } | { kind: "daemon.logs.prune" } | { kind: "hatch.start" } | AuthCliCommand | AuthVerifyCliCommand | ProviderCliCommand | RepairCliCommand | VaultCliCommand | DnsCliCommand | FriendCliCommand | A2ACliCommand | GatewayServeCliCommand | A2AClientCliCommand | WhoamiCliCommand | VoiceCliCommand | SessionCliCommand | ThoughtsCliCommand | ChangelogCliCommand | RollbackCliCommand | VersionCliCommand | SelfUpdateCliCommand | { kind: "update" } | AttentionCliCommand | PrivateDecisionsCliCommand | PrivateStatusCliCommand | WorkCardCliCommand | WorkSentinelCliCommand | NervesReviewCliCommand | McpServeCliCommand | AcpServeCliCommand | McpCanaryCliCommand | McpDoctorCliCommand | SetupCliCommand | HookCliCommand | HabitLocalCliCommand | DeskCliCommand | DeskAdminCliCommand | MigrateToDeskCliCommand | DoctorCliCommand | RsvpCliCommand | CloneCliCommand | SyncCliCommand | HelpCliCommand | { kind: "bluebubbles.replay" } | { kind: "bluebubbles.context-smoke" } | { kind: "bluebubbles.host" } | { kind: "bluebubbles.host.collect" } | { kind: "connect" } | { kind: "account.ensure" } | { kind: "mail.backfill-indexes" } | { kind: "mail.sync-cache" } | { kind: "mail.sweep-orphans" } | { kind: "plugin.install" } | { kind: "plugin.list" } | { kind: "plugin.remove" } | { kind: "agent.move" } | { kind: "presence.join" } | { kind: "presence.handoff" } | { kind: "presence.status" } | { kind: "presence.failover" } | { kind: "presence.location" } | { kind: "sanctuary.git-exclude" } | { kind: "service.install" } | { kind: "service.uninstall" } | { kind: "self-update.enable" } | { kind: "self-update.disable" } | { kind: "self-update.status" } | { kind: "git.install" } | { kind: "git.status" } | { kind: "v2.run" | "v2.read" } | { kind: "mailbox.action" } | { kind: "mailbox.handle.set" }>): DaemonCommand {
   if (command.kind === "habit.probe") {
     return {
       kind: "habit.probe",
@@ -2509,7 +2509,7 @@ async function resolveHatchInput(command: Extract<OuroCliCommand, { kind: "hatch
 
 // ── Provider selection CLI helpers ──
 
-function providerCliHomeDir(deps: OuroCliDeps): string {
+export function providerCliHomeDir(deps: OuroCliDeps): string {
   return providerCredentialMachineHomeDir(deps.homeDir)
 }
 
@@ -2521,7 +2521,7 @@ function providerCliNow(deps: OuroCliDeps): Date {
   return new Date((deps.now ?? Date.now)())
 }
 
-function readAgentSyncConfigForCliMutation(agent: string, deps: OuroCliDeps): SyncConfig {
+export function readAgentSyncConfigForCliMutation(agent: string, deps: OuroCliDeps): SyncConfig {
   try {
     const configPath = path.join(providerCliAgentRoot({ agent }, deps), "agent.json")
     const parsed = JSON.parse(fs.readFileSync(configPath, "utf-8")) as { sync?: { enabled?: unknown; remote?: unknown; branch?: unknown } }
@@ -2537,7 +2537,7 @@ function readAgentSyncConfigForCliMutation(agent: string, deps: OuroCliDeps): Sy
 }
 
 /** How long a CLI command waits for the bundle sync lock before reporting busy. */
-const CLI_SYNC_LOCK_WAIT_MS = 60_000
+export const CLI_SYNC_LOCK_WAIT_MS = 60_000
 
 /**
  * Sync the bundle after a CLI change and report what actually happened. The
@@ -7308,7 +7308,7 @@ async function registerOuroBundleTypeNonBlocking(deps: OuroCliDeps): Promise<voi
   }
 }
 
-function writeVersionIntentWithRecoveryLauncher(deps: OuroCliDeps, intent: VersionIntent): void {
+export function writeVersionIntentWithRecoveryLauncher(deps: OuroCliDeps, intent: VersionIntent): void {
   if (!deps.writeVersionIntent) return
   if (!deps.installOuroCommand) {
     throw new Error("cannot change Ouro version intent without a verified recovery launcher: installer unavailable")
@@ -8981,76 +8981,9 @@ export async function runOuroCli(args: string[], deps: OuroCliDeps = createDefau
     return message
   }
 
-  // ── rollback command (local, no daemon socket needed for symlinks) ──
-  /* v8 ignore start -- rollback/versions: tested via daemon-cli-rollback/versions tests @preserve */
-  if (command.kind === "rollback") {
-    const currentVersion = deps.getCurrentCliVersion?.() ?? "unknown"
-    const targetVersion = command.version ?? deps.getPreviousCliVersion?.()
-    if (!targetVersion) {
-      const message = "no previous version to roll back to"
-      deps.writeStdout(message)
-      return message
-    }
-    // The previous version can be gone too: an update that waits for its switch takes its place on a small disk.
-    if (deps.listCliVersions && !deps.listCliVersions().includes(targetVersion)) {
-      try {
-        await deps.installCliVersion!(targetVersion)
-      } catch (error) {
-        const message = `failed to install version ${targetVersion}: ${error instanceof Error ? error.message : /* v8 ignore next -- defensive: non-Error catch branch @preserve */ String(error)}`
-        deps.writeStdout(message)
-        return message
-      }
-    }
-    const validation = deps.validateCliVersionForActivation?.(targetVersion)
-    if (validation && !validation.ok) {
-      const message = `refusing to roll back to ${targetVersion}: ${validation.message}`
-      return returnCliFailure(deps, message)
-    }
+  if (command.kind === "rollback") return (await import("./versions-here")).rollBack(command, deps)
 
-    // A daemon below presence knows only `home`: leave every roster first and publish it, so peers
-    // fall back to home before this machine runs shared senses under the home lease.
-    let leftPresence: string[] = []
-    if (compareVersions(targetVersion, PRESENCE_FIRST_VERSION) < 0) {
-      const identity = readMachineIdentity(providerCliHomeDir(deps))
-      /* v8 ignore next -- production default: uses real bundles root @preserve */
-      const bundlesRoot = deps.bundlesRoot ?? getAgentBundlesRoot()
-      const unpublished: string[] = []
-      for (const agent of identity ? listAllBundleAgents({ bundlesRoot, machineId: identity.machineId }).map((row) => row.name) : []) {
-        const agentRoot = path.join(bundlesRoot, `${agent}.ouro`)
-        if (!fs.existsSync(path.join(agentRoot, "presence", `${identity!.machineId}.json`))) continue
-        const published = await leavePresence(agentRoot, identity!.machineId, async () => {
-          const sync = readAgentSyncConfigForCliMutation(agent, deps)
-          if (!sync.enabled) return true
-          return (await syncNow(agentRoot, sync, agent, deps.syncLockWaitMs ?? CLI_SYNC_LOCK_WAIT_MS)).ok
-        })
-        leftPresence.push(agent)
-        if (!published) unpublished.push(agent)
-      }
-      if (unpublished.length > 0 && !command.force) {
-        return returnCliFailure(deps, `could not publish that this machine left ${unpublished.join(", ")}'s presence roster, so nothing was rolled back: a daemon on ${targetVersion} would run their shared senses while a peer still does; fix bundle sync (\`ouro sync --agent <agent>\`) or rerun with --force`)
-      }
-    }
-
-    writeVersionIntentWithRecoveryLauncher(deps, {
-      schemaVersion: 1,
-      mode: "pinned",
-      targetVersion,
-      pinnedAt: new Date((deps.now ?? Date.now)()).toISOString(),
-      reason: "rollback",
-    })
-    deps.activateCliVersion!(targetVersion)
-
-    // Stop daemon (non-fatal if not running)
-    try {
-      await deps.sendCommand(deps.socketPath, { kind: "daemon.stop" })
-    } catch {
-      // Daemon may not be running — that's fine
-    }
-
-    const message = `rolled back to ${targetVersion} (was ${currentVersion})${leftPresence.length > 0 ? `; this machine left the presence roster of ${leftPresence.join(", ")}, so their shared senses stay with home` : ""}`
-    deps.writeStdout(message)
-    return message
-  }
+  if (command.kind === "version") return (await import("./versions-here")).showVersions(deps)
 
   // ── a2a client commands (this machine talks to an agent as a verified friend; no agent, no daemon) ──
   if (command.kind === "a2a.identity" || command.kind === "a2a.message" || command.kind === "a2a.outbox") {
@@ -9067,70 +9000,6 @@ export async function runOuroCli(args: string[], deps: OuroCliDeps = createDefau
   if (command.kind === "self-update.enable" || command.kind === "self-update.disable" || command.kind === "self-update.status") {
     return executeHostSelfUpdate(command, deps)
   }
-
-  // ── versions command (local install list + published update truth, no daemon socket needed) ──
-  if (command.kind === "versions") {
-    const versions = deps.listCliVersions?.() ?? []
-    const current = deps.getCurrentCliVersion?.()
-    const previous = deps.getPreviousCliVersion?.()
-    const localSection = versions.length === 0
-      ? "no versions installed"
-      : versions.map((v) => {
-          let line = v
-          if (v === current) line += " * current"
-          if (v === previous) line += " (previous)"
-          return line
-        }).join("\n")
-
-    const intent = deps.readVersionIntent?.() ?? null
-    const intentLine = intent
-      ? `version intent: ${intent.mode === "pinned" ? `pinned to ${intent.targetVersion}` : `latest (${intent.targetVersion})`}`
-      : "version intent: legacy (not yet recorded)"
-    const sections = [localSection, intentLine]
-    if (deps.checkForCliUpdate) {
-      try {
-        const { result: updateResult, timedOut } = await runCliUpdateCheckWithTimeout(
-          deps.checkForCliUpdate,
-          deps.updateCheckTimeoutMs ?? CLI_UPDATE_CHECK_TIMEOUT_MS,
-        )
-        if (updateResult.latestVersion) {
-          sections.push(`published latest: ${updateResult.latestVersion} (${updateResult.available ? "update available" : "up to date"})`)
-        } else if (updateResult.error) {
-          sections.push(`published latest: unavailable (${summarizeCliUpdateCheckStatus(updateResult.error, timedOut)})`)
-        }
-      } catch (err) {
-        const reason = summarizeCliUpdateCheckStatus(
-          err instanceof Error ? err.message : String(err),
-        )
-        sections.push(`published latest: unavailable (${reason})`)
-      }
-    }
-
-    const message = ttyBoardEnabled(deps)
-      ? renderCommandBoard(deps, {
-          title: "Versions",
-          subtitle: "Installed and published CLI runtime versions.",
-          summary: "This machine can keep a few runtimes around so upgrades and rollbacks stay legible.",
-          sections: [
-            {
-              title: "Installed versions",
-              lines: localSection.split("\n"),
-            },
-            {
-              title: "Version intent",
-              lines: [intentLine],
-            },
-            {
-              title: "Published latest",
-              lines: sections.slice(2).length > 0 ? sections.slice(2) : ["published latest: unavailable"],
-            },
-          ],
-        })
-      : sections.join("\n\n")
-    deps.writeStdout(message)
-    return message
-  }
-  /* v8 ignore stop */
 
   if (command.kind === "daemon.logs" && deps.tailLogs) {
     deps.tailLogs()

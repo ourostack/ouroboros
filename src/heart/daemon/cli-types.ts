@@ -121,7 +121,7 @@ export type OuroCliCommand =
   | { kind: "mcp.doctor"; agent: string; socketOverride?: string; json?: boolean; hostStallObserved?: boolean }
   | { kind: "hatch.start"; agentName?: string; humanName?: string; provider?: AgentProvider; credentials?: HatchCredentialsInput; migrationPath?: string; answersFile?: string; secretFile?: string; noChat?: boolean }
   | { kind: "rollback"; version?: string; force?: boolean }
-  | { kind: "versions" }
+  | { kind: "version" }
   | { kind: "agent.move"; agent: string }
   | { kind: "presence.join"; agent: string; role?: string; name?: string }
   | { kind: "presence.handoff"; agent: string; sense: string; machine: string }
@@ -426,7 +426,7 @@ export type VaultCliCommand = Extract<OuroCliCommand, { kind: "vault.create" } |
 export type DnsCliCommand = Extract<OuroCliCommand, { kind: "dns.workflow" }>
 export type ChangelogCliCommand = Extract<OuroCliCommand, { kind: "changelog" }>
 export type RollbackCliCommand = Extract<OuroCliCommand, { kind: "rollback" }>
-export type VersionsCliCommand = Extract<OuroCliCommand, { kind: "versions" }>
+export type VersionCliCommand = Extract<OuroCliCommand, { kind: "version" }>
 export type SelfUpdateCliCommand = Extract<OuroCliCommand, { kind: "self-update" }>
 export type AttentionCliCommand = Extract<OuroCliCommand, { kind: "attention.list" } | { kind: "attention.show" } | { kind: "attention.history" }>
 export type PrivateDecisionsCliCommand = Extract<OuroCliCommand, { kind: "private.decisions" }>

@@ -1091,7 +1091,7 @@ describe("OURO_CLI_TRUST_MANIFEST — auth entries", () => {
   })
 })
 
-describe("OURO_CLI_TRUST_MANIFEST — rollback and versions", () => {
+describe("OURO_CLI_TRUST_MANIFEST — rollback and version", () => {
   beforeEach(() => {
     vi.resetModules()
   })
@@ -1101,9 +1101,9 @@ describe("OURO_CLI_TRUST_MANIFEST — rollback and versions", () => {
     expect(OURO_CLI_TRUST_MANIFEST.rollback).toBe("family")
   })
 
-  it("versions is acquaintance trust", async () => {
+  it("version is acquaintance trust", async () => {
     const { OURO_CLI_TRUST_MANIFEST } = await import("../../repertoire/guardrails")
-    expect(OURO_CLI_TRUST_MANIFEST.versions).toBe("acquaintance")
+    expect(OURO_CLI_TRUST_MANIFEST.version).toBe("acquaintance")
   })
 
   it("family: ouro rollback allowed", async () => {
@@ -1124,18 +1124,18 @@ describe("OURO_CLI_TRUST_MANIFEST — rollback and versions", () => {
     expect(result.allowed).toBe(false)
   })
 
-  it("acquaintance: ouro versions allowed", async () => {
+  it("acquaintance: ouro version allowed", async () => {
     const { guardInvocation } = await import("../../repertoire/guardrails")
-    const result = guardInvocation("shell", { command: "ouro versions" }, {
+    const result = guardInvocation("shell", { command: "ouro version" }, {
       readPaths: new Set(),
       trustLevel: "acquaintance",
     })
     expect(result.allowed).toBe(true)
   })
 
-  it("stranger: ouro versions denied", async () => {
+  it("stranger: ouro version denied", async () => {
     const { guardInvocation } = await import("../../repertoire/guardrails")
-    const result = guardInvocation("shell", { command: "ouro versions" }, {
+    const result = guardInvocation("shell", { command: "ouro version" }, {
       readPaths: new Set(),
       trustLevel: "stranger",
     })

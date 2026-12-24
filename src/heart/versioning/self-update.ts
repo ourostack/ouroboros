@@ -227,7 +227,7 @@ async function runLocked(deps: SelfUpdateDeps): Promise<SelfUpdateResult> {
     if (holdsUntil !== null) {
       const until = new Date(holdsUntil).toISOString()
       return finish("pinned", {
-        summary: `pinned to ${intent.targetVersion} by ouro rollback; unattended updates resume after ${until} (run \`ouro up --latest\` to resume now)`,
+        summary: `pinned to ${intent.targetVersion} by ouro rollback; unattended updates resume after ${until} (run \`ouro update\` to resume now)`,
         detail: `pin honored until ${until}`,
       })
     }

@@ -5,7 +5,7 @@ import valid from "semver/functions/valid"
 import { emitNervesEvent } from "../../nerves/runtime"
 import { pinHoldsUntil } from "../versioning/self-update"
 import { readUpdateState } from "../versioning/update-state"
-import { runCliUpdateCheckWithTimeout, SELF_UPDATE_FAILURE_OUTCOMES, updaterAgentLine, v2Missing } from "./cli-exec"
+import { runCliUpdateCheckWithTimeout, SELF_UPDATE_FAILURE_OUTCOMES, updaterAgentLine, v2Missing, writeVersionIntentWithRecoveryLauncher } from "./cli-exec"
 import type { OuroCliCommand, OuroCliDeps } from "./cli-types"
 import { runV2Command } from "./v2-daemon"
 import { v2AgentsHere } from "./v2-lifecycle"
@@ -45,7 +45,19 @@ export async function updateEverything(command: UpdateCommand, deps: OuroCliDeps
 
 async function updateOuro(deps: OuroCliDeps): Promise<Part> {
   if (!deps.runSelfUpdate) return { ok: false, text: "ouro: not updated: it can't update itself in this runtime" }
-  const result = await deps.runSelfUpdate()
+  let result = await deps.runSelfUpdate()
+  // Typing `ouro update` ends the wait after a rollback, as it does for ouro-v2; an update that then couldn't run puts it back.
+  const pin = result.outcome === "pinned" ? deps.readVersionIntent?.() : null
+  if (pin) {
+    writeVersionIntentWithRecoveryLauncher(deps, { schemaVersion: 1, mode: "latest", targetVersion: pin.targetVersion })
+    let ran = false
+    try {
+      result = await deps.runSelfUpdate()
+      ran = !["unreachable", "install-failed", "busy"].includes(result.outcome)
+    } finally {
+      if (!ran) writeVersionIntentWithRecoveryLauncher(deps, pin)
+    }
+  }
   const ok = !SELF_UPDATE_FAILURE_OUTCOMES.has(result.outcome)
   const updater = updaterAgentLine(deps)
   return { ok, text: [`ouro: ${ok ? "" : "not updated: "}${result.summary}`, ...(updater ? [updater] : [])].join("\n") }
@@ -64,6 +76,6 @@ async function checkOuro(deps: OuroCliDeps): Promise<Part> {
   }
   const pin = deps.readVersionIntent?.() ?? null
   const until = pinHoldsUntil(pin, Date.now())
-  const pinned = pin && until ? `, but ouro is pinned to ${pin.targetVersion} until ${new Date(until).toISOString()}: ouro up --latest ends the pin` : ""
+  const pinned = pin && until ? `, but ouro stays on ${pin.targetVersion} until ${new Date(until).toISOString()} because of a rollback: ouro update ends the wait` : ""
   return { ok: true, text: `ouro: update available: ${installed ? `${installed} -> ` : ""}${latestVersion}${pinned}` }
 }
