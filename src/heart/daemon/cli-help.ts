@@ -129,7 +129,7 @@ export const COMMAND_REGISTRY: Record<string, CommandHelp & { category: CommandC
   },
   doctor: {
     category: "Lifecycle",
-    description: "Check this machine's Ouro and its agents, with the fix for each problem; --agent checks one ouro-v2 agent",
+    description: "Check this machine's Ouro and its agents, with the fix for each problem; --agent checks one ouro-v2 agent; ouro repair fixes what it can",
     usage: "ouro doctor [--agent <name>] [--category <name>] [--strict] [--json]",
     example: "ouro doctor",
   },
@@ -331,7 +331,7 @@ export const COMMAND_REGISTRY: Record<string, CommandHelp & { category: CommandC
   },
   repair: {
     category: "Auth",
-    description: "Guide vault and provider readiness repair without invoking AI diagnosis for known issues",
+    description: "Fix what can be fixed safely in an agent's setup, and show the command for each thing left",
     usage: "ouro repair [--agent <name>]",
     example: "ouro repair --agent ouroboros",
   },

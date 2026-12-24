@@ -14,7 +14,7 @@ vi.mock("child_process", async (original) => {
   return { ...real, execFileSync }
 })
 
-import { runOuroCli, type OuroCliDeps } from "../../../heart/daemon/daemon-cli"
+import { parseOuroCommand, runOuroCli, type OuroCliDeps } from "../../../heart/daemon/daemon-cli"
 import { findLiveV2Daemon, findOuroV2Binary, isV2Bundle, listChoosableAgents, startV2Chat, type V2Answer, type V2Patience } from "../../../heart/daemon/v2-daemon"
 import { listHomeBundleAgents } from "../../../heart/daemon/agent-discovery"
 import { runtimeReplacementMarkerPath } from "../../../heart/daemon/runtime-replacement-handoff"
@@ -347,16 +347,118 @@ describe("the home menu's other entries for an agent that runs on ouro-v2", () =
     expect(deps.startDaemonProcess).not.toHaveBeenCalled()
   })
 
-  it("repair sends an enabled agent to ouro-v2's own check instead of calling its agent.json broken", async () => {
+  it("has ouro-v2 repair the agent from Fix setup issues", async () => {
     const bundlesRoot = tempRoot()
-    writeBundle(bundlesRoot, "slugger", { agentJson: V2_AGENT_JSON })
-    const deps = chatDeps(bundlesRoot, ["slugger"], ["4"])
+    const bundleRoot = writeBundle(bundlesRoot, "slugger", { agentJson: V2_AGENT_JSON })
+    const runV2Command = vi.fn(async () => 0)
+    const deps = { ...chatDeps(bundlesRoot, ["slugger"], ["4"]), runV2Command, setExitCode: vi.fn() }
 
-    expect(await runOuroCli([], deps)).toBe([
-      "slugger runs on ouro-v2, which checks itself and names the fix for each problem.",
-      "  Run: ouro doctor --agent slugger",
-    ].join("\n"))
+    expect(await runOuroCli([], deps)).toBe("slugger is stopped. Start it: ouro up --agent slugger")
+
+    expect(runV2Command.mock.calls).toEqual([["doctor", repairLine(bundleRoot)]])
     expect(deps.promptInput).toHaveBeenCalledOnce()
+  })
+})
+
+function repairLine(bundleRoot: string): string[] {
+  return ["doctor", "--fix", "--probe", "--bundle", bundleRoot]
+}
+
+describe("ouro repair for agents on ouro-v2", () => {
+  function repairDeps(bundlesRoot: string, exitCodes: Record<string, number | null> = {}) {
+    return {
+      ...msgDeps(bundlesRoot),
+      homeDir: path.dirname(bundlesRoot),
+      setExitCode: vi.fn(),
+      runV2Command: vi.fn(async (_name: string, args: string[]) => exitCodes[path.basename(args.at(-1)!, ".ouro")] ?? (Object.values(exitCodes).includes(null) ? null : 0)),
+    }
+  }
+
+  function ran(bundlesRoot: string, name: string, agentJson: object = V2_AGENT_JSON, pid = process.pid): string {
+    const bundleRoot = writeBundle(bundlesRoot, name, { agentJson })
+    writeDescriptor(bundleRoot, descriptor(pid))
+    return bundleRoot
+  }
+
+  it("repairs each agent that belongs here, says why it left the others, and exits with the worst answer", async () => {
+    const bundlesRoot = tempRoot()
+    const ada = ran(bundlesRoot, "ada")
+    const bo = ran(bundlesRoot, "bo")
+    writeBundle(bundlesRoot, "cy", { agentJson: V2_AGENT_JSON })
+    ran(bundlesRoot, "di", { ...V2_AGENT_JSON, enabled: false }, EXITED_PID)
+    const deps = repairDeps(bundlesRoot, { ada: 1, bo: 3 })
+
+    expect(await runOuroCli(["repair"], deps)).toBe([
+      "cy: hasn't run on this machine. Start it here: ouro up --agent cy",
+      "di: disabled",
+      "ada:",
+      "bo:",
+    ].join("\n"))
+
+    expect(deps.runV2Command.mock.calls).toEqual([["doctor", repairLine(ada)], ["doctor", repairLine(bo)]])
+    expect(deps.setExitCode.mock.calls).toEqual([[1]])
+  })
+
+  it("repairs the one named, even when it is off, and passes on that something is left to do", async () => {
+    const bundlesRoot = tempRoot()
+    ran(bundlesRoot, "ada")
+    const di = ran(bundlesRoot, "di", { ...V2_AGENT_JSON, enabled: false }, EXITED_PID)
+    const deps = repairDeps(bundlesRoot, { di: 3 })
+
+    expect(await runOuroCli(["repair", "--agent", "di"], deps)).toBe("")
+
+    expect(deps.runV2Command.mock.calls).toEqual([["doctor", repairLine(di)]])
+    expect(deps.setExitCode.mock.calls).toEqual([[3]])
+  })
+
+  it("says that an agent is stopped, which ouro-v2 doesn't, and that starting it is left to do", async () => {
+    const bundlesRoot = tempRoot()
+    ran(bundlesRoot, "ada", V2_AGENT_JSON, EXITED_PID)
+    const deps = repairDeps(bundlesRoot)
+
+    expect(await runOuroCli(["repair"], deps)).toBe("ada is stopped. Start it: ouro up --agent ada")
+
+    expect(deps.setExitCode.mock.calls).toEqual([[3]])
+  })
+
+  it("still repairs the v1 agents when ouro-v2 isn't installed", async () => {
+    const bundlesRoot = tempRoot()
+    ran(bundlesRoot, "ada")
+    writeBundle(bundlesRoot, "eve", { agentJson: { version: 2, enabled: true, sync: { enabled: true } }, meta: {} })
+    const deps = repairDeps(bundlesRoot, { ada: null })
+
+    await expect(runOuroCli(["repair"], deps)).rejects.toMatchObject({ code: "v2-missing" })
+
+    expect(vi.mocked(deps.writeStdout).mock.calls.flat().join("\n")).toMatch(/eve/)
+  })
+
+  it("leaves a v1 agent that can't be read to v1's repair", async () => {
+    const bundlesRoot = tempRoot()
+    ran(bundlesRoot, "ada")
+    writeBundle(bundlesRoot, "eve", { agentJson: "broken", meta: {} })
+    const deps = repairDeps(bundlesRoot)
+
+    expect(await runOuroCli(["repair", "--agent", "eve"], deps)).toMatch(/eve/)
+    expect(deps.runV2Command).not.toHaveBeenCalled()
+  })
+
+  it("names the agents here when there is none of that name", async () => {
+    const bundlesRoot = tempRoot()
+    ran(bundlesRoot, "ada")
+    const deps = repairDeps(bundlesRoot)
+
+    await expect(runOuroCli(["repair", "--agent", "zed"], deps)).rejects.toMatchObject({ code: "no-agent" })
+    expect(deps.runV2Command).not.toHaveBeenCalled()
+  })
+
+  it("keeps a name given before the command", () => {
+    expect(parseOuroCommand(["--agent", "ada", "repair"])).toEqual({ kind: "repair", agent: "ada" })
+  })
+
+  it("is what ouro doctor --fix names, which changes nothing itself", async () => {
+    for (const [args, run] of [[["doctor", "--fix"], "ouro repair"], [["doctor", "--fix", "--dry-run", "--agent", "ada"], "ouro repair --agent ada"], [["doctor", "--fix", "--agent", "my ada"], "ouro repair --agent 'my ada'"]] as const) {
+      expect(() => parseOuroCommand([...args])).toThrow(`ouro doctor only checks, so nothing was changed. To fix what it finds, run: ${run}`)
+    }
   })
 })
 

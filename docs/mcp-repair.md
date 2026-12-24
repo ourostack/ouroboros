@@ -26,7 +26,7 @@ ouro status --agent <agent>
 ouro repair --agent <agent>
 ```
 
-For an agent on ouro-v2, use `ouro doctor --agent <agent>` in place of `ouro repair`.
+For an agent on ouro-v2, `ouro repair` makes the safe repairs, tries each model and sense, and prints the command for each thing left.
 
 For CI-style checks, use:
 

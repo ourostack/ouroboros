@@ -7,6 +7,8 @@
 //! one per piece of stuck work, one for the bundle and one for the build each binary runs. Each red line says what is broken and
 //! who fixes it.
 
+use ouro_core::ouro_cli::{agent_word, shell_word};
+use ouro_daemon::providers::{LaneProbe, Silence, lane_probe_diagnostics};
 use ouro_daemon::{Daemon, nerves::imessage_health};
 use ouro_mind::{Diagnostic, RepairActor, Severity};
 use serde_json::{Value, json};
@@ -116,7 +118,21 @@ pub(crate) fn report(daemon: &Daemon, agent: &str, probe: bool) -> Value {
     }
     if probe {
         let probes = daemon.probe_lane_models(&|_, _| true);
-        let failed = ouro_daemon::providers::lane_probe_diagnostics(&probes);
+        // A model never asked for want of a credential already has that credential's finding.
+        let said = |p: &LaneProbe| {
+            let credential = format!("`{}` credential", p.provider);
+            p.answered
+                .as_ref()
+                .is_err_and(|e| e.cause == Silence::NotBuilt)
+                && unoffered.iter().any(|d| {
+                    d.code.starts_with("lane_credential_") && d.message.contains(&credential)
+                })
+        };
+        let unsaid: Vec<_> = probes.iter().filter(|p| !said(p)).cloned().collect();
+        let failed = lane_probe_diagnostics(
+            &ouro_core::ouro_cli::agent_word(daemon.bundle().root()),
+            &unsaid,
+        );
         if !failed.is_empty() {
             data["ok"] = json!(false);
         }
@@ -227,10 +243,13 @@ pub(crate) fn report(daemon: &Daemon, agent: &str, probe: bool) -> Value {
     }
     let github: crate::doctor_build::Github = &crate::doctor_build::gh_api;
     data["build"] = crate::doctor_build::report(status.as_ref(), probe.then_some(github));
+    // As `--agent` takes it; agent.json may call the agent something else.
+    let root = daemon.bundle().root();
+    let folder = root.file_stem().unwrap_or_default().to_string_lossy();
     if let Some(turns) = status.as_ref().and_then(|s| s["detached_turns"].as_array()) {
         let mut turns = turns.clone();
         for turn in &mut turns {
-            turn["agent"] = json!(agent);
+            turn["agent"] = json!(folder);
         }
         if turns.iter().any(|t| !detached_line(t).ok) {
             data["ok"] = json!(false);
@@ -243,7 +262,7 @@ pub(crate) fn report(daemon: &Daemon, agent: &str, probe: bool) -> Value {
     {
         let mut waits = waits.clone();
         for wait in &mut waits {
-            wait["agent"] = json!(agent);
+            wait["agent"] = json!(folder);
         }
         if waits.iter().any(|w| !credential_wait_line(w).ok) {
             data["ok"] = json!(false);
@@ -345,8 +364,9 @@ fn vault_unlock_custody(
     if !(in_keychain || in_file) {
         return None;
     }
+    let word = agent_word(bundle);
     let escrow = format!(
-        "`ouro vault escrow --agent {agent}` seals it to a buddy agent's key, off this machine"
+        "`ouro vault escrow --agent {word}` seals it to a buddy agent's key, off this machine"
     );
     if let Some(sealed) = newest_escrow {
         // A copy sealed before the local unlock last changed may be a secret the vault no longer takes.
@@ -387,7 +407,7 @@ fn vault_unlock_custody(
             ),
             RepairActor::AgentRunnable,
             format!(
-                "`ouro vault unlock --agent {agent} --store sealed-file` keeps a copy that survives a keychain swap; then {escrow}"
+                "`ouro vault unlock --agent {word} --store sealed-file` keeps a copy that survives a keychain swap; then {escrow}"
             ),
         )
     })
@@ -692,7 +712,7 @@ fn credential_wait_line(wait: &Value) -> Line {
             text(&wait["why"])
         ),
         fix: (!ok).then(|| {
-            let agent = text(&wait["agent"]);
+            let agent = shell_word(&text(&wait["agent"]));
             format!(
                 "fix what it says (often `ouro vault unlock --agent {agent}`); `ouro vault status --agent {agent}` says whether the vault is open"
             )
@@ -708,7 +728,8 @@ fn credential_wait_line(wait: &Value) -> Line {
 fn detached_line(turn: &Value) -> Line {
     let ms = |key: &str| turn[key].as_u64().unwrap_or(0);
     let age = |key: &str| imessage_health::age_text(ms(key));
-    let (agent, session) = (text(&turn["agent"]), text(&turn["session"]));
+    let agent = shell_word(&text(&turn["agent"]));
+    let session = text(&turn["session"]);
     let tool = turn["last_tool"]
         .as_str()
         .map_or_else(String::new, |t| format!(", last calling `{t}`"));
@@ -738,7 +759,10 @@ fn detached_line(turn: &Value) -> Line {
         )
     } else {
         (
-            format!("{runs}. Stop it with `ouro-v2 cancel --agent {agent} --session {session}`"),
+            format!(
+                "{runs}. Stop it with `ouro-v2 cancel --agent {agent} --session {}`",
+                shell_word(&session)
+            ),
             None,
         )
     };
@@ -1813,7 +1837,7 @@ pub(crate) fn lines(data: &Value) -> Vec<Line> {
         .filter(|d| d["severity"] == "warning")
         .filter(is_other)
         .count();
-    let failing: Vec<String> = data["checks"]
+    let mut failing: Vec<String> = data["checks"]
         .as_array()
         .unwrap_or(&empty)
         .iter()
@@ -1830,7 +1854,12 @@ pub(crate) fn lines(data: &Value) -> Vec<Line> {
         })
         .map(str::to_string)
         .collect();
-    if errors.is_empty() && failing.is_empty() {
+    // A lane's own line already says what a lane error blocks.
+    let blocked = failing.iter().any(|c| c == "no_blocking_diagnostics");
+    if blocked && !lane_red.is_empty() {
+        failing.retain(|c| c != "no_blocking_diagnostics");
+    }
+    if errors.is_empty() && failing.is_empty() && !blocked {
         out.push(Line::green(
             "bundle",
             match notes {
@@ -1951,7 +1980,6 @@ mod tests {
     #[test]
     fn a_vault_unlock_kept_only_in_the_login_keychain_is_red_and_names_the_secret() {
         let home = tempfile::tempdir().unwrap();
-        let bundle = tempfile::tempdir().unwrap();
         let asked = std::cell::RefCell::new(Vec::new());
         let keychain = |account: &str| {
             asked.borrow_mut().push(account.to_string());
@@ -1961,7 +1989,7 @@ mod tests {
             "slugger",
             &slugger_vault(),
             Some(home.path()),
-            bundle.path(),
+            &home.path().join("my slugger.ouro"),
             &keychain,
         )
         .unwrap();
@@ -1977,7 +2005,7 @@ mod tests {
         assert!(
             found
                 .repair
-                .contains("ouro vault unlock --agent slugger --store sealed-file")
+                .contains("ouro vault unlock --agent 'my slugger' --store sealed-file")
         );
         assert_eq!(
             *asked.borrow(),
@@ -1988,7 +2016,7 @@ mod tests {
     #[test]
     fn a_vault_unlock_with_a_sealed_copy_is_still_red_until_a_copy_is_off_the_machine() {
         let home = tempfile::tempdir().unwrap();
-        let bundle = tempfile::tempdir().unwrap();
+        let bundle = home.path().join("slugger.ouro");
         // The name `ouro vault unlock` gives the sealed file: sha256("https://vault.ouro.bot:slugger@ouro.bot")[..24].
         let sealed = home.path().join(".ouro-cli/vault-unlock-sealed");
         std::fs::create_dir_all(&sealed).unwrap();
@@ -1997,14 +2025,14 @@ mod tests {
             "slugger",
             &slugger_vault(),
             Some(home.path()),
-            bundle.path(),
+            &bundle,
             &|_| true,
         )
         .unwrap();
         assert_eq!(found.code, "custody_vault_unlock_not_escrowed");
         assert!(found.repair.contains("ouro vault escrow --agent slugger"));
 
-        let escrow = bundle.path().join("vault/escrow");
+        let escrow = bundle.join("vault/escrow");
         std::fs::create_dir_all(&escrow).unwrap();
         std::fs::write(escrow.join("ouroboros.json"), "{}").unwrap();
         let earlier = std::time::SystemTime::now() - std::time::Duration::from_secs(3600);
@@ -2018,7 +2046,7 @@ mod tests {
             "slugger",
             &slugger_vault(),
             Some(home.path()),
-            bundle.path(),
+            &bundle,
             &|_| true,
         )
         .unwrap();
@@ -2031,7 +2059,7 @@ mod tests {
                 "slugger",
                 &slugger_vault(),
                 Some(home.path()),
-                bundle.path(),
+                &bundle,
                 &|_| true
             )
             .is_none()
