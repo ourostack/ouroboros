@@ -31,8 +31,8 @@ use base64::engine::general_purpose::STANDARD as BASE64;
 use chacha20poly1305::aead::{Aead, KeyInit};
 use chacha20poly1305::{XChaCha20Poly1305, XNonce};
 use ouro_arc::{
-    ArcStore, HabitReceipt, KIND_SCHEDULED_TASKS, RecentTurn, ScheduledTask, answers,
-    format_iso8601_utc,
+    ArcStore, HEARD_BY_EVERY_COPY, HabitReceipt, KIND_SCHEDULED_TASKS, RecentTurn, ScheduledTask,
+    answers, format_iso8601_utc,
 };
 use ouro_core::exec::{Clock, Progress};
 use ouro_core::telemetry::{EchoSink, Level, TelemetryEvent, TelemetrySink};
@@ -101,6 +101,10 @@ struct Note {
     stopped: bool,
     #[serde(default)]
     senses: Vec<String>,
+    /// How long each sense every copy hears ([`HEARD_BY_EVERY_COPY`]) has not been connected
+    /// there, in ms. Missing from a build before notes said.
+    #[serde(default)]
+    without: HashMap<String, u64>,
     #[serde(default)]
     turns: Vec<RecentTurn>,
     #[serde(default)]
@@ -235,6 +239,13 @@ impl Peer {
         self.moved_ms.saturating_sub(listed) < SILENT
     }
 
+    /// Whether it was long without `sense` when it last wrote, so it heard no message there that
+    /// this copy was cut off in. Whoever connects it again says so in a note.
+    fn hears_nothing(&self, sense: &str) -> bool {
+        let without = self.note.without.get(sense);
+        without.is_some_and(|ms| *ms >= SILENT)
+    }
+
     /// How long the run it has under way in `chat` has stood still, if it has one.
     fn still(&self, chat: &str, now: u64) -> Option<u64> {
         let turns = self.note.turns.iter();
@@ -279,6 +290,16 @@ impl State {
                     .is_none_or(|since| now.saturating_sub(since) < SETTLE)
     }
 
+    /// Whether no other copy can be on a message of `sense`: the notes were just read, and nobody
+    /// who wrote one lately hears it. A copy that starts needn't settle for that message first.
+    fn alone_hears(&self, sense: &str, now: u64) -> bool {
+        let mut peers = self.peers.values();
+        self.read_ms > 0
+            && now.saturating_sub(self.read_ms) < SILENT
+            && self.unread.is_empty()
+            && peers.all(|p| p.hears_nothing(sense) || now.saturating_sub(p.moved_ms) >= FORGOTTEN)
+    }
+
     /// Whether there are others, and what they did lately isn't known here.
     fn misses_word(&self, now: u64) -> bool {
         self.heard_within(now, FORGOTTEN) && now.saturating_sub(self.read_ms) >= SILENT
@@ -294,6 +315,8 @@ struct State {
     noted_ms: u64,
     notes: u32,
     settle_until: u64,
+    /// Since when each sense every copy hears has not been connected here.
+    without_since: HashMap<String, u64>,
     /// When the vault was last asked for the key, and whether it gave it.
     vault: Option<(u64, bool)>,
     /// The other machines whose note can't be read with the key here.
@@ -745,8 +768,19 @@ impl Copies {
                 run.state = "running".into();
             }
         }
-        {
+        let without = {
             let mut state = lock(&self.state);
+            let since = &mut state.without_since;
+            since.retain(|sense, _| !here.senses.contains(sense));
+            for sense in HEARD_BY_EVERY_COPY {
+                if !here.senses.iter().any(|s| s == sense) {
+                    since.entry(sense.into()).or_insert(now);
+                }
+            }
+            let without = since.iter();
+            let without = without
+                .map(|(sense, since)| (sense.clone(), now.saturating_sub(*since)))
+                .collect();
             // One that ended or was cancelled is told while another copy still has it open.
             tasks.retain(|t| {
                 let mut theirs = state.peers.values().flat_map(|p| &p.note.tasks);
@@ -757,7 +791,8 @@ impl Copies {
             for key in ended {
                 state.acting.remove(&key);
             }
-        }
+            without
+        };
         Ok(Note {
             machine: self.place.machine.clone(),
             name: self.place.name.clone(),
@@ -766,6 +801,7 @@ impl Copies {
             acted_ms,
             stopped,
             senses: here.senses,
+            without,
             asking: here.asking,
             turns,
             receipts,
@@ -1084,7 +1120,11 @@ impl Copies {
         let at_home = |id: &str, name: &str| home.is_some_and(|home| is_home(home, id, name));
         let home_here = at_home(&self.place.machine, &self.place.name);
         let away = home.filter(|_| !home_here);
-        if state.unsure(now) || away.is_some_and(|home| state.cant_hear(home, now).is_some()) {
+        // A person's message that only this copy hears.
+        let ours = home.is_none() && sense.is_some_and(|s| state.alone_hears(s, now));
+        if state.unsure(now) && !ours
+            || away.is_some_and(|home| state.cant_hear(home, now).is_some())
+        {
             // Its turn to act is counted from when it can tell.
             state.asked.insert(key.into(), (now, now));
             return Say::Wait;

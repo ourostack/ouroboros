@@ -297,19 +297,7 @@ impl World {
         daemon.attach_sense_host(host.clone());
         host.set_copies(copies.clone());
         let sent = Arc::default();
-        let (_, token) = ensure_sense_token(&root, "imessage").unwrap();
-        let sense = SenseClient::start(
-            ClientConfig::new("imessage", &token, Capabilities::default()),
-            Arc::new(Wire(host.clone())),
-            Arc::new(Phone {
-                sent: Arc::clone(&sent),
-                chat: Arc::clone(&self.chat),
-                clock: self.clock.clone(),
-                unconfirmed: false,
-            }),
-            Arc::new(NullSink),
-        );
-        assert!(sense.wait_connected(Duration::from_secs(30)));
+        let sense = self.phone(machine, &host, &sent);
         Copy {
             machine,
             copies,
@@ -325,6 +313,24 @@ impl World {
             sent,
             daemon,
         }
+    }
+
+    /// Connects iMessage to `host`, the copy on `machine`.
+    fn phone(&self, machine: &str, host: &Host, sent: &Arc<Mutex<Vec<String>>>) -> SenseClient {
+        let (_, token) = ensure_sense_token(&self.root(machine), "imessage").unwrap();
+        let sense = SenseClient::start(
+            ClientConfig::new("imessage", &token, Capabilities::default()),
+            Arc::new(Wire(host.clone())),
+            Arc::new(Phone {
+                sent: Arc::clone(sent),
+                chat: Arc::clone(&self.chat),
+                clock: self.clock.clone(),
+                unconfirmed: false,
+            }),
+            Arc::new(NullSink),
+        );
+        assert!(sense.wait_connected(Duration::from_secs(30)));
+        sense
     }
 
     /// Lets time pass for the copies that are up, each on a thread of its own as on its own
@@ -2296,6 +2302,58 @@ fn copied_after_failing() -> (World, Copy, Chatting) {
         .unwrap();
     w.copy_database();
     (w, first, teams)
+}
+
+/// The daemon on `mini` restarts in the middle of answering a text, 20 minutes after both copies
+/// started; `studio` never had iMessage unless `both`. How long the answer took, and how many
+/// answers both copies gave in the end.
+fn restarted_while_answering_a_text(both: bool) -> (u64, usize) {
+    let w = World::new();
+    let (first, mut other) = (w.start("mini"), w.start("studio"));
+    if !both {
+        other.sense = w.teams_on(&other).sense;
+    }
+    w.pass(20 * MINUTE, &[&first, &other]);
+    let hangs = w.hang_next();
+    first.hear(w.message("one"));
+    if both {
+        other.hear(w.message("one"));
+    }
+    while total(&[&first, &other], "question one") == 0 {
+        w.pass_for_chats_while_busy(30 * SECOND, &[&first, &other]);
+    }
+    assert_eq!(first.asked("question one"), 1, "it is the first in line");
+    drop(first);
+
+    let mut back = w.start("mini");
+    let cut_off = w.clock.now_ms();
+    // The old sense reconnects, and then the restarted one.
+    back.sense = w.phone(back.machine, &back.host, &back.sent);
+    let answers = || back.sent() + other.sent();
+    while answers() == 0 && w.clock.now_ms() < cut_off + 10 * MINUTE {
+        back.copies.beat();
+        other.copies.beat();
+        std::thread::sleep(Duration::from_millis(2_500));
+        if answers() == 0 {
+            w.clock.advance(5 * SECOND);
+        }
+    }
+    let took = w.clock.now_ms() - cut_off;
+    w.pass_for_chats(5 * MINUTE, &[&back, &other]);
+    hangs.store(false, SeqCst);
+    (took, answers())
+}
+
+#[test]
+fn a_text_cut_off_by_a_restart_is_answered_within_seconds_when_no_other_copy_has_imessage() {
+    let (took, answers) = restarted_while_answering_a_text(false);
+    assert_eq!(answers, 1);
+    assert!(took <= 10 * SECOND, "it took {took} ms");
+}
+
+#[test]
+fn a_text_cut_off_by_a_restart_is_answered_once_when_the_other_copy_has_imessage_too() {
+    assert_eq!(restarted_while_answering_a_text(true).1, 1);
 }
 
 fn sent_by(teams: &Chatting) -> usize {

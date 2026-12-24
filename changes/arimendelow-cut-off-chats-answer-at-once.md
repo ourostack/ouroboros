@@ -1,0 +1,1 @@
+- A text that a restart cut off is answered within seconds again when no other copy of the agent has iMessage connected. Before, the restarted copy first waited to hear from the other copies, which took about a minute and a half. Every copy needs this version for it to work.
