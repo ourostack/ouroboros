@@ -76,6 +76,7 @@ pub enum For {
     SteerSession,
     Whereabouts,
     ReadChat,
+    ListScheduledTasks,
 }
 
 impl For {
@@ -88,6 +89,7 @@ impl For {
             Self::SteerSession => "steer_session",
             Self::Whereabouts => "whereabouts",
             Self::ReadChat => "read_chat",
+            Self::ListScheduledTasks => "list_scheduled_tasks",
         }
     }
 
@@ -378,13 +380,21 @@ impl Copies {
         let now = self.clock.now_ms();
         let state = lock(&self.state);
         let recent = |p: &&Peer| now.saturating_sub(p.moved_ms) < FORGOTTEN;
-        for p in state.peers.values().filter(recent) {
+        // Only the one that lists it, when one does.
+        let keeps = |p: &Peer| input["id"].as_str().is_some_and(|id| p.keeps(id));
+        let kept = state.peers.values().filter(recent).any(keeps);
+        let peers = state.peers.values().filter(recent);
+        for p in peers.filter(|p| !kept || keeps(p)) {
             let name = &p.note.name;
             let has = p.note.answers.as_ref();
             if has.is_some_and(|tools| !tools.iter().any(|t| t == tool.tool())) {
                 // Its iMessage sense is what looks in Find My.
                 if tool == For::Whereabouts && p.senses.contains_key("imessage") {
                     why.push(format!("{name}'s iMessage sense can't look in Find My now"));
+                } else if tool == For::ListScheduledTasks {
+                    why.push(format!(
+                        "{name}'s Ouro is too old to show its tasks here; update it there"
+                    ));
                 }
             } else if let Some(quiet) = p.quiet(now) {
                 why.push(format!("{name} can't be asked: {quiet}"));

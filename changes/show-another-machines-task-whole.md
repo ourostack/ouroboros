@@ -1,0 +1,1 @@
+- `list_scheduled_tasks` with an `id` shows a task or watch that another of the agent's machines runs whole: what it waits for, when it expires and what it will do. That machine is asked for it, and when it can't be, the answer says why.
