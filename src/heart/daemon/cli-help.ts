@@ -825,7 +825,7 @@ const SUBCOMMAND_HELP: Record<string, CommandHelp> = {
     example: "ouro vault share --agent <agent> --item ops/porkbun/you@example.com",
   },
   "vault shared-login": {
-    description: "Read the logins people share with the agent in Bitwarden. Alone it lists them without passwords, with the organization and its members; --item gives one login as JSON with its password. To use a password without anyone reading it, pipe it on: ouro vault shared-login --item <name> | jq -r .password | <command>.",
+    description: "Read the logins, payment cards and identities people share with the agent in Bitwarden. Alone it lists them without secrets (a card shows its brand and last 4 digits), with the organization and its members; --item gives one as JSON: a login with its password, a card or identity with its fields. To use a password without anyone reading it, pipe it on: ouro vault shared-login --item <name> | jq -r .password | <command>.",
     usage: "ouro vault shared-login [--agent <name>] [--item <name or host>]",
     example: "ouro vault shared-login --agent <agent>",
   },
