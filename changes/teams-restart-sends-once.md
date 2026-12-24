@@ -1,1 +1,2 @@
 - If your agent's Teams connection restarts while a reply is going out, you no longer get the same reply twice. It remembers what it sent, carries on where it stopped, and if it can't tell whether a message reached you, it tells your agent instead of sending it again.
+- A reply being written when a chat connection restarts now goes out as soon as the connection is back, instead of half a minute or more later.
