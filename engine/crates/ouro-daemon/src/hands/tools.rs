@@ -1855,7 +1855,7 @@ impl ToolExecutor for DaemonTools {
                     "required": ["session", "guidance"],
                     "properties": {
                         "session": {"type": "string", "description": "The session to steer, by its name or its id on the now board (`imessage chat with Pat` or `imessage:any;+;421f…`). A name several share means the one newest on your board; the result lists the rest in `same_name`."},
-                        "guidance": {"type": "string", "description": "What it should know or do, in your own words."},
+                        "guidance": {"type": "string", "description": "What it should know or do. Give a person's exact words and what they were about; mark any idea of your own as yours."},
                         "on": {"type": "string", "description": "The machine whose session you mean, when several have one with this name. A chat is always steered where its sense is."}
                     }
                 }),
