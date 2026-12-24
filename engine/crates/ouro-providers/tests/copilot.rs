@@ -1,11 +1,15 @@
 use crate::common::*;
 use ouro_core::ModelExecutor;
-use ouro_core::exec::{Effort, ManualClock, ModelError, ModelEvent, StopReason, ThinkingConfig};
+use ouro_core::exec::{
+    Effort, ManualClock, ModelError, ModelEvent, SeqRng, StopReason, ThinkingConfig,
+};
 use ouro_core::message::{ContentBlock, Message};
 use ouro_core::telemetry::NullSink;
+use ouro_providers::catalog::{DEFAULT_TTL_MS, FAILURE_BACKOFF_MS};
 use ouro_providers::{
     BuildContext, CopilotConfig, CopilotProvider, EndpointFamily, FakeResponse, FakeTransport,
-    FieldSource, ProviderSettings, model_catalog,
+    FieldSource, ModelCatalog, ProviderSettings, RecordingSleeper, RetryPolicy, RetryingExecutor,
+    model_catalog, retry_after_hint_ms,
 };
 use serde_json::json;
 use std::sync::Arc;
@@ -97,23 +101,218 @@ fn routing_does_not_depend_on_model_name() {
 }
 
 #[test]
-fn unlisted_model_and_dead_models_endpoint_fall_back_to_static_routing() {
+fn unlisted_model_keeps_its_explicit_static_route() {
     let (_, _, p) = setup();
     let info = p.route("gpt-5-codex-preview");
     assert_eq!(info.endpoint.value, EndpointFamily::Responses);
     assert_eq!(info.endpoint.source, FieldSource::StaticFallback);
+}
 
+#[test]
+fn a_missing_discovery_configuration_is_distinct_from_a_failed_listing() {
     let t = Arc::new(FakeTransport::new());
-    t.route("/models", FakeResponse::new(503, "down"));
+    t.route("/models", FakeResponse::new(404, "no listing"));
+    t.route("/responses", FakeResponse::sse(RESP_SSE));
+    let clock = Arc::new(ManualClock::new(0));
+    let p = CopilotProvider::new(CopilotConfig::new("test-key"), t.clone(), clock.clone());
+    assert!(matches!(
+        fail(&p, &req("unlisted")),
+        ModelError::Invalid(message) if message.contains("HTTP 404")
+    ));
+    assert_eq!(t.request_count(), 1);
+
+    let catalog = ModelCatalog::new("test", None, EndpointFamily::Responses, t.clone(), clock);
+    let p = p.with_catalog(catalog);
+    assert!(p.catalog().refresh().is_err());
+    assert_eq!(text_of(&events(&p, &req("unlisted"))), "via responses");
+    assert_eq!(t.request_count(), 2);
+}
+
+#[test]
+fn copilot_retries_a_missing_route_after_a_failed_refresh_of_a_fresh_listing() {
+    let t = Arc::new(FakeTransport::new());
+    t.push(FakeResponse::new(200, MODELS));
+    t.push(FakeResponse::new(503, "down"));
+    t.push(FakeResponse::json(
+        200,
+        &json!({"data":[
+            {"id":"gpt-4.1","supported_endpoints":["/chat/completions"]},
+            {"id":"new-model","supported_endpoints":["/responses"]}
+        ]}),
+    ));
     t.route("/chat/completions", FakeResponse::sse(CHAT_SSE));
-    let p = CopilotProvider::new(
-        CopilotConfig::new("test-key"),
-        t.clone(),
-        Arc::new(ManualClock::new(0)),
+    t.route("/responses", FakeResponse::sse(RESP_SSE));
+    let clock = Arc::new(ManualClock::new(0));
+    let p = CopilotProvider::new(CopilotConfig::new("test-key"), t.clone(), clock.clone());
+    p.catalog().refresh().unwrap();
+    let down = p.catalog().refresh().unwrap_err();
+    assert!(!p.catalog().status().expired);
+    assert_eq!(fail(&p, &req("new-model")), down);
+    clock.advance(FAILURE_BACKOFF_MS - 1);
+    assert_eq!(fail(&p, &req("new-model")), down);
+    assert_eq!(t.request_count(), 2);
+    clock.advance(1);
+    assert_eq!(
+        p.route("new-model").endpoint.source,
+        FieldSource::StaticFallback
     );
-    let ev = events(&p, &req("claude-sonnet-4.5"));
-    assert_eq!(text_of(&ev), "via chat");
+    assert_eq!(
+        t.request_count(),
+        2,
+        "metadata still uses the fresh listing"
+    );
+    assert_eq!(text_of(&events(&p, &req("gpt-4.1"))), "via chat");
+    assert_eq!(t.request_count(), 3, "the cached route needs no refresh");
+    assert_eq!(text_of(&events(&p, &req("new-model"))), "via responses");
+    assert_eq!(text_of(&events(&p, &req("new-model"))), "via responses");
+    assert_eq!(t.request_count(), 6, "only one new listing");
+    assert!(p.catalog().status().last_error.is_none());
+}
+
+fn throttled_then_listed(
+    model: &str,
+    wait: &str,
+) -> (Arc<FakeTransport>, Arc<ManualClock>, CopilotProvider) {
+    let t = Arc::new(FakeTransport::new());
+    t.push(FakeResponse::new(429, "busy").with_header("retry-after", wait));
+    t.push(FakeResponse::json(
+        200,
+        &json!({"data":[{"id":model,"supported_endpoints":["/responses"]}]}),
+    ));
+    t.route("/responses", FakeResponse::sse(RESP_SSE));
+    let clock = Arc::new(ManualClock::new(0));
+    let p = CopilotProvider::new(CopilotConfig::new("test-key"), t.clone(), clock.clone());
+    (t, clock, p)
+}
+
+#[test]
+fn a_turn_without_a_backup_retries_the_listing_after_the_requested_second() {
+    let model = "gpt-6.1-sol";
+    let (t, clock, p) = throttled_then_listed(model, "1");
+    let sleeper = Arc::new(RecordingSleeper::advancing(clock.clone()));
+    let turn = RetryingExecutor::new(
+        Arc::new(p),
+        RetryPolicy::default(),
+        clock,
+        Arc::new(SeqRng::default()),
+        sleeper.clone(),
+        Arc::new(NullSink),
+    );
+    assert_eq!(text_of(&events(&turn, &req(model))), "via responses");
+    assert_eq!(sleeper.waits(), [1_000]);
+    let requests = t.requests();
+    assert_eq!(requests.len(), 3);
+    assert!(
+        requests[..2]
+            .iter()
+            .all(|r| r.method == "GET" && r.url.ends_with("/models"))
+    );
+    assert_eq!(requests[2].method, "POST");
+    assert!(requests[2].url.ends_with("/responses"));
+    assert_eq!(requests[2].body_json().unwrap()["model"], model);
+}
+
+#[test]
+fn copilot_waits_out_a_listing_retry_after_longer_than_the_catalog_backoff() {
+    let model = "gpt-6.1-sol";
+    let (t, clock, p) = throttled_then_listed(model, "90");
+    let limited = ModelError::RateLimited {
+        retry_after_ms: Some(90_000),
+    };
+    assert_eq!(fail(&p, &req(model)), limited);
+    assert_eq!(p.catalog().status().last_error, Some(limited.to_string()));
+    assert_eq!(
+        p.route(model).context_window.source,
+        FieldSource::StaticFallback
+    );
+    clock.advance(60_000);
+    assert_eq!(p.route(model).endpoint.source, FieldSource::StaticFallback);
+    assert!(p.catalog().list().is_empty());
+    assert_eq!(t.request_count(), 1, "metadata shares the listing deadline");
+    assert_eq!(
+        fail(&p, &req(model)),
+        ModelError::RateLimited {
+            retry_after_ms: Some(30_000)
+        }
+    );
+    clock.advance(29_999);
+    assert_eq!(
+        fail(&p, &req(model)),
+        ModelError::RateLimited {
+            retry_after_ms: Some(1)
+        }
+    );
+    assert_eq!(t.request_count(), 1);
+    clock.advance(1);
+    assert_eq!(text_of(&events(&p, &req(model))), "via responses");
+    assert!(p.catalog().status().last_error.is_none());
+    assert_eq!(
+        t.requests()
+            .iter()
+            .map(|r| r.url.as_str())
+            .collect::<Vec<_>>(),
+        [
+            "https://api.githubcopilot.com/models",
+            "https://api.githubcopilot.com/models",
+            "https://api.githubcopilot.com/responses",
+        ]
+    );
+}
+
+#[test]
+fn cached_listing_outages_and_quota_keep_their_cause_and_count_down() {
+    for status in [503, 402] {
+        let t = Arc::new(FakeTransport::new());
+        t.push(FakeResponse::new(200, MODELS));
+        t.push(FakeResponse::new(status, "listing paused").with_header("retry-after", "90"));
+        t.push(FakeResponse::json(
+            200,
+            &json!({"data":[{"id":"new-model","supported_endpoints":["/responses"]}]}),
+        ));
+        t.route("/chat/completions", FakeResponse::sse(CHAT_SSE));
+        t.route("/responses", FakeResponse::sse(RESP_SSE));
+        let clock = Arc::new(ManualClock::new(0));
+        let p = CopilotProvider::new(CopilotConfig::new("test-key"), t.clone(), clock.clone());
+        p.catalog().refresh().unwrap();
+        clock.advance(DEFAULT_TTL_MS);
+        let first = fail(&p, &req("new-model"));
+        assert_eq!(retry_after_hint_ms(&first), Some(90_000));
+        clock.advance(60_000);
+        assert_eq!(text_of(&events(&p, &req("gpt-4.1"))), "via chat");
+        assert_eq!(t.request_count(), 3, "a known route needs no early refresh");
+        let cached = fail(&p, &req("new-model"));
+        assert!(matches!(
+            (status, &cached),
+            (503, ModelError::Unavailable(_)) | (402, ModelError::QuotaExhausted(_))
+        ));
+        assert!(cached.to_string().contains("listing paused"));
+        assert_eq!(retry_after_hint_ms(&cached), Some(30_000));
+        assert_eq!(p.catalog().status().last_error, Some(first.to_string()));
+        clock.advance(30_000);
+        assert_eq!(text_of(&events(&p, &req("new-model"))), "via responses");
+        assert_eq!(t.request_count(), 5);
+    }
+}
+
+#[test]
+fn copilot_keeps_cached_routes_only_for_models_that_have_one() {
+    let t = Arc::new(FakeTransport::new());
+    t.push(FakeResponse::new(200, MODELS));
+    t.push(FakeResponse::new(503, "down"));
+    t.route("/chat/completions", FakeResponse::sse(CHAT_SSE));
+    t.route("/responses", FakeResponse::sse(RESP_SSE));
+    let clock = Arc::new(ManualClock::new(0));
+    let p = CopilotProvider::new(CopilotConfig::new("test-key"), t.clone(), clock.clone());
+    p.catalog().refresh().unwrap();
+    clock.advance(DEFAULT_TTL_MS);
+    assert_eq!(text_of(&events(&p, &req("gpt-5"))), "via responses");
+    assert_eq!(text_of(&events(&p, &req("gpt-4.1"))), "via chat");
     assert!(p.catalog().status().last_error.is_some());
+    // One model is in the listing without an endpoint; the other isn't listed.
+    for model in ["mai-code-2", "claude-sonnet-5.5"] {
+        assert!(matches!(fail(&p, &req(model)), ModelError::Unavailable(_)));
+    }
+    assert_eq!(t.request_count(), 4);
 }
 
 #[test]
@@ -383,6 +582,23 @@ fn github_token_exchange_caches_uses_discovered_endpoint_and_refreshes_on_expiry
         t.last_request().unwrap().header("authorization"),
         Some("Bearer tid=short-lived-2")
     );
+}
+
+#[test]
+fn a_rejected_listing_does_not_trigger_a_completion_token_refresh() {
+    let t = Arc::new(FakeTransport::new());
+    t.push(FakeResponse::json(200, &json!({"token":"test-bearer"})));
+    t.route("/models", FakeResponse::new(401, "unauthorized"));
+    let p = CopilotProvider::new(
+        CopilotConfig::from_github_token("test-key"),
+        t.clone(),
+        Arc::new(ManualClock::new(0)),
+    );
+    assert!(matches!(
+        fail(&p, &req("gpt-6.1-sol")),
+        ModelError::Invalid(message) if message.contains("HTTP 401")
+    ));
+    assert_eq!(t.request_count(), 2, "one exchange and one listing");
 }
 
 #[test]

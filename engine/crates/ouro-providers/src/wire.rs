@@ -245,10 +245,13 @@ fn forbidden_is_rate_limit(headers: &[(String, String)], lower_body: &str) -> bo
         || lower_body.contains("rate_limit")
 }
 
-fn marker_ms(msg: &str) -> Option<u64> {
+fn marker_range(msg: &str) -> Option<std::ops::Range<usize>> {
     let start = msg.rfind(RETRY_MARKER)? + RETRY_MARKER.len();
-    let rest = &msg[start..];
-    rest[..rest.find(']')?].parse().ok()
+    Some(start..start + msg[start..].find(']')?)
+}
+
+fn marker_ms(msg: &str) -> Option<u64> {
+    msg[marker_range(msg)?].parse().ok()
 }
 
 /// The Retry-After carried by a `QuotaExhausted` error (`ModelError` has no field for it).
@@ -268,6 +271,21 @@ pub fn retry_after_hint_ms(err: &ModelError) -> Option<u64> {
         ModelError::QuotaExhausted(msg) | ModelError::Unavailable(msg) => marker_ms(msg),
         _ => None,
     }
+}
+
+/// Update only the wait on a cached error, preserving the provider's cause and its type.
+pub(crate) fn with_remaining_wait(err: &ModelError, remaining_ms: u64) -> ModelError {
+    let mut cached = err.clone();
+    match &mut cached {
+        ModelError::RateLimited { retry_after_ms } => *retry_after_ms = Some(remaining_ms),
+        ModelError::QuotaExhausted(msg) | ModelError::Unavailable(msg) => {
+            if let Some(range) = marker_range(msg) {
+                msg.replace_range(range, &remaining_ms.to_string());
+            }
+        }
+        _ => {}
+    }
+    cached
 }
 
 fn message_from_body(body: &str) -> String {

@@ -1,5 +1,5 @@
-//! GitHub Copilot: one provider, three wire families. The family for each model comes from the
-//! live `/models` metadata (`supported_endpoints`), never from the model's name. Supports both
+//! GitHub Copilot: one provider, three wire families. Live `/models` metadata (`supported_endpoints`)
+//! takes priority. If discovery fails, use only a cached or explicit catalog route. Supports both
 //! direct Copilot API bearer tokens and automatic GitHub OAuth -> Copilot API token exchange
 //! with an in-memory TTL cache (never written to disk).
 
@@ -394,13 +394,13 @@ impl CopilotProvider {
             config,
             transport,
             clock,
-            catalog,
+            catalog: catalog.for_routing(),
             session: Mutex::new(None),
         }
     }
 
     pub fn with_catalog(mut self, catalog: ModelCatalog) -> Self {
-        self.catalog = catalog;
+        self.catalog = catalog.for_routing();
         self
     }
 
@@ -565,7 +565,7 @@ impl CopilotProvider {
         })
     }
 
-    /// The discovered metadata that decides routing for `model`.
+    /// Best-effort metadata for inspection, including defaults when discovery fails.
     pub fn route(&self, model: &str) -> ModelInfo {
         if matches!(self.config.auth, CopilotAuth::GitHubToken { .. }) {
             let _ = self.resolve_session(false);
@@ -579,8 +579,8 @@ impl CopilotProvider {
         cancel: &CancelToken,
         bearer: &str,
         base: &str,
+        info: &ModelInfo,
     ) -> Result<ModelStream, ModelError> {
-        let info = self.catalog.info(&request.model);
         let mut headers = base_headers(&self.config, bearer);
         if has_media(&request.messages) {
             // A discovered "no vision" is authoritative; an unknown (static) guess is not.
@@ -852,38 +852,37 @@ impl ModelExecutor for CopilotProvider {
         if cancel.is_cancelled() {
             return Err(ModelError::Cancelled);
         }
-        match self.resolve_session_internal(false)? {
-            ResolvedSession::Direct { bearer, base_url } => {
-                self.dispatch(request, cancel, &bearer, &base_url)
-            }
-            ResolvedSession::Exchanged { bearer, base_url } => {
-                match self.dispatch(request, cancel, &bearer, &base_url) {
-                    Ok(stream) => Ok(stream),
-                    Err(err) if is_auth_rejected(&err) => {
-                        match self.resolve_session_internal(true)? {
-                            ResolvedSession::Direct {
-                                bearer: fb,
-                                base_url: fu,
-                            }
-                            | ResolvedSession::Exchanged {
-                                bearer: fb,
-                                base_url: fu,
-                            } => self.dispatch(request, cancel, &fb, &fu),
-                            ResolvedSession::DirectFallback {
-                                bearer: fb,
-                                base_url: fu,
-                            } => {
-                                let stream = self.dispatch(request, cancel, &fb, &fu)?;
-                                self.cache_direct(&fb, &fu);
-                                Ok(stream)
-                            }
-                        }
+        let session = self.resolve_session_internal(false)?;
+        // A cached listing error is not a completion rejection that a fresh bearer can retry.
+        let info = self.catalog.routing_info(&request.model)?;
+        let dispatch =
+            |bearer: &str, base: &str| self.dispatch(request, cancel, bearer, base, &info);
+        match session {
+            ResolvedSession::Direct { bearer, base_url } => dispatch(&bearer, &base_url),
+            ResolvedSession::Exchanged { bearer, base_url } => match dispatch(&bearer, &base_url) {
+                Ok(stream) => Ok(stream),
+                Err(err) if is_auth_rejected(&err) => match self.resolve_session_internal(true)? {
+                    ResolvedSession::Direct {
+                        bearer: fb,
+                        base_url: fu,
                     }
-                    Err(err) => Err(err),
-                }
-            }
+                    | ResolvedSession::Exchanged {
+                        bearer: fb,
+                        base_url: fu,
+                    } => dispatch(&fb, &fu),
+                    ResolvedSession::DirectFallback {
+                        bearer: fb,
+                        base_url: fu,
+                    } => {
+                        let stream = dispatch(&fb, &fu)?;
+                        self.cache_direct(&fb, &fu);
+                        Ok(stream)
+                    }
+                },
+                Err(err) => Err(err),
+            },
             ResolvedSession::DirectFallback { bearer, base_url } => {
-                let stream = self.dispatch(request, cancel, &bearer, &base_url)?;
+                let stream = dispatch(&bearer, &base_url)?;
                 self.cache_direct(&bearer, &base_url);
                 Ok(stream)
             }

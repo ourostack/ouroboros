@@ -5,8 +5,9 @@ use ouro_core::exec::{
 };
 use ouro_core::telemetry::{Level, MemorySink};
 use ouro_providers::{
-    AccountPool, AnthropicConfig, AnthropicProvider, FailoverChain, FailoverEntry, FakeResponse,
-    FakeTransport, OpenAiCompatConfig, OpenAiCompatibleProvider, PooledExecutor,
+    AccountPool, AnthropicConfig, AnthropicProvider, CopilotConfig, CopilotProvider, FailoverChain,
+    FailoverEntry, FakeResponse, FakeTransport, OpenAiCompatConfig, OpenAiCompatibleProvider,
+    PooledExecutor, map_http_error,
 };
 use serde_json::json;
 use std::collections::VecDeque;
@@ -115,11 +116,67 @@ fn every_outage_class_triggers_failover() {
 }
 
 #[test]
+fn a_rate_limited_copilot_listing_lets_the_next_configured_model_answer() {
+    let limited = ModelError::RateLimited {
+        retry_after_ms: Some(1_000),
+    };
+    let primary = Scripted::new(vec![Err(limited.clone()), Err(limited.clone())]);
+    let transport = Arc::new(FakeTransport::new());
+    transport
+        .route(
+            "/models",
+            FakeResponse::new(429, "busy").with_header("retry-after", "7"),
+        )
+        .route(
+            "/chat/completions",
+            FakeResponse::new(400, ENDPOINT_REFUSAL),
+        );
+    let copilot = Arc::new(CopilotProvider::new(
+        CopilotConfig::new("test-key"),
+        transport.clone(),
+        Arc::new(ManualClock::new(0)),
+    ));
+    let backup = Scripted::new(vec![
+        Scripted::ok("from the next model"),
+        Err(limited.clone()),
+    ]);
+    let (c, _) = chain(vec![
+        entry("github-copilot", "claude-opus-5.6", &primary),
+        FailoverEntry::new("outward", "github-copilot", "gpt-6.1-sol", copilot),
+        entry("github-copilot", "claude-sonnet-5.5", &backup),
+    ]);
+    assert_eq!(
+        text_of(&events(&c, &req("claude-opus-5.6"))),
+        "from the next model"
+    );
+    assert_eq!(transport.request_count(), 1);
+    assert!(transport.requests()[0].url.ends_with("/models"));
+    let moved = c.transitions();
+    assert_eq!(moved.len(), 2);
+    assert_eq!(
+        moved[1].reason,
+        ModelError::RateLimited {
+            retry_after_ms: Some(7_000)
+        }
+        .to_string()
+    );
+    // When all three are busy, the caller gets the shortest wait, not a made-up answer.
+    assert_eq!(fail(&c, &req("claude-opus-5.6")), limited);
+    assert_eq!(backup.calls(), 2);
+    assert_eq!(transport.request_count(), 1);
+}
+
+const ENDPOINT_REFUSAL: &str =
+    r#"model "gpt-6.1-sol" is not accessible via the /chat/completions endpoint"#;
+
+#[test]
 fn non_outage_errors_never_fail_over() {
+    let refused = map_http_error(400, &[], ENDPOINT_REFUSAL);
+    assert!(matches!(&refused, ModelError::InvalidRequest(_)));
     for err in [
         ModelError::Invalid("bad".into()),
         ModelError::ContextOverflow("big".into()),
-        ModelError::InvalidRequest("HTTP 400: refused".into()),
+        refused,
         ModelError::Cancelled,
     ] {
         let a = Scripted::new(vec![Err(err.clone())]);
