@@ -3535,4 +3535,86 @@ mod phone {
         assert_eq!(until_sent(&w, &up, call).unwrap()["outcome"], "answered");
         assert_eq!(phone.rung.lock().unwrap().len(), 1);
     }
+
+    /// A turn's phone call is journaled under the same key whichever machine runs it, so one that
+    /// `first` made itself is there when the machine that took the turn over asks for it.
+    #[test]
+    fn a_phone_call_the_other_copy_made_for_the_same_turn_is_not_made_again() {
+        let (w, first, second, phone) = phone_on_the_first();
+        let up = [&first, &second];
+        let input = json!({"sense": "voice", "to": "+15550142", "purpose": ""});
+        let ask = |key: &'static str| {
+            let (copies, input) = (Arc::clone(&second.copies), input.clone());
+            std::thread::spawn(move || {
+                let cancel = CancelToken::new();
+                let trust = Trust::Family;
+                copies.send_through_another(
+                    For::VoiceCall,
+                    "cli:here",
+                    trust,
+                    key,
+                    &input,
+                    &[],
+                    &cancel,
+                )
+            })
+        };
+        let began = |key| {
+            let attempt = ouro_arc::SideEffectAttempt {
+                idempotency_key: key,
+                action: "voice_call",
+                digest: "d",
+                supports_idempotency: false,
+                can_reconcile: false,
+            };
+            first
+                .store
+                .begin_side_effect(&attempt, w.clock.now_ms())
+                .unwrap();
+        };
+        began("answered");
+        let ended = json!({"outcome": "no-answer"});
+        first
+            .store
+            .record_receipt("answered", &ended, w.clock.now_ms())
+            .unwrap();
+        let said = until_sent(&w, &up, ask("answered")).unwrap();
+        assert!(said.contains("no-answer"), "{said}");
+
+        began("cut off");
+        // It stays unknown however long ago it was.
+        first
+            .store
+            .quarantine_side_effect("cut off", w.clock.now_ms())
+            .unwrap();
+        let later = w.clock.now_ms() + 1;
+        assert_eq!(first.store.give_up_unknown(later, later).unwrap(), 0);
+        let said = until_sent(&w, &up, ask("cut off")).unwrap_err();
+        assert!(
+            !said.never_sent && said.why.contains("may have rung"),
+            "{said:?}"
+        );
+        assert_eq!(phone.rung.lock().unwrap().len(), 0);
+    }
+
+    #[test]
+    fn a_copy_whose_voice_sense_cannot_phone_uses_the_one_that_can() {
+        let (w, first, second, phone) = phone_on_the_first();
+        let listens = Capabilities {
+            voice_realtime: true,
+            ..Capabilities::default()
+        };
+        let line = Line {
+            rung: Arc::default(),
+            ends: Arc::clone(&phone.ends),
+            rings: Arc::default(),
+        };
+        let _deaf = w.connect_as("voice", &second, listens, Arc::new(line));
+        let up = [&first, &second];
+        w.pass(MINUTE, &up);
+        assert_eq!(
+            until_sent(&w, &up, phoning(&second)).unwrap()["via"],
+            "mini"
+        );
+    }
 }

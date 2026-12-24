@@ -615,17 +615,23 @@ impl Copies {
         {
             return Ok((peer.note.machine.clone(), peer.note.name.clone()));
         }
-        let here = format!("sense `{sense}` isn't connected on this machine");
+        let here = match tool {
+            For::VoiceCall => "this machine can't phone anyone".to_string(),
+            _ => format!("sense `{sense}` isn't connected on this machine"),
+        };
         Err(if let Some(peer) = old.first() {
-            format!(
-                "{here}. {} has it, but its Ouro is too old to {} for another machine; update it",
-                peer.note.name,
-                match tool {
-                    For::VoiceCall => "phone",
-                    _ if files => "send files",
-                    _ => "send",
-                }
-            )
+            let name = &peer.note.name;
+            match tool {
+                For::VoiceCall => format!(
+                    "{here}. {name} has the voice sense, but it isn't set up to place calls, or its \
+                     Ouro is too old to phone for another machine"
+                ),
+                _ => format!(
+                    "{here}. {name} has it, but its Ouro is too old to send {}for another machine; \
+                     update it",
+                    if files { "files " } else { "" }
+                ),
+            }
         } else if let Some(why) = cant_tell {
             format!("{here}, and whether another of your machines has it can't be told: {why}")
         } else if let Some(peer) = state.peers.values().filter(has).max_by_key(|p| p.moved_ms) {
@@ -657,7 +663,11 @@ impl Copies {
                 Some((answer, false)) => answer,
                 // It rings for most of a minute, and no other call waits for that.
                 None if call.tool == For::VoiceCall => {
-                    if lock(&self.calls.phoning).insert(call.id.clone()) {
+                    let begun = lock(&self.calls.phoning).insert(call.id.clone());
+                    // One may have ended since the look above, and said nobody was called.
+                    if begun && lock(&self.calls.answers).contains_key(&this) {
+                        lock(&self.calls.phoning).remove(&this.0);
+                    } else if begun {
                         let daemon = Arc::clone(&daemon);
                         std::thread::spawn(move || {
                             let Some(copies) = daemon.copies() else {
@@ -704,6 +714,8 @@ impl Copies {
                 return None;
             }
             Err(format!("{} didn't get to this in time", self.place.name))
+        } else if let Some(said) = self.phoned_here(&call) {
+            said
         } else if watch || connected {
             daemon.call_for_another(&call)
         } else {
@@ -714,6 +726,9 @@ impl Copies {
         // The journal outlives a restart, so it knows of every try, and of every hand-over to a
         // turn running in that chat.
         let untried = || {
+            if self.phoned_here(&call).is_some() {
+                return Some(false);
+            }
             if call.tool == For::VoiceCall {
                 let key = phone_key(&call.session, &call.id, &call.input);
                 let row = self.store.get_side_effect(&key).ok()?;
@@ -743,6 +758,20 @@ impl Copies {
             left_ms: call.left_ms,
             said,
         })
+    }
+
+    /// What came of phone call `call` when this machine made it for a turn of its own, which the
+    /// machine that asks has taken over since.
+    fn phoned_here(&self, call: &Call) -> Option<Result<String, String>> {
+        if call.tool != For::VoiceCall {
+            return None;
+        }
+        let row = match self.store.get_side_effect(&call.key) {
+            Ok(row) => row.filter(|row| row.status != SideEffectStatus::Cleared)?,
+            Err(e) => return Some(Err(e.to_string())),
+        };
+        let unsure = || "it was tried here before, and nothing says how it ended".to_string();
+        Some(row.receipt.map(|r| r.to_string()).ok_or_else(unsure))
     }
 
     fn answer_to(&self, call: &Call) -> Option<Result<String, NoReceipt>> {

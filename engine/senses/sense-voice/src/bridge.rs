@@ -340,7 +340,9 @@ impl CallControlSink for TwilioRealtimeBridge {
         status_url: &str,
     ) -> Result<PlacedCall, RpcError> {
         let cfg = &self.inner.cfg;
-        let from = caller_id(cfg, answer_url)?;
+        // Nothing was dialed yet, whatever went wrong.
+        let from =
+            caller_id(cfg, answer_url).map_err(|e| RpcError::new(code::TERMINAL, e.message))?;
         let ring = RING_SECONDS.to_string();
         let form = [
             ("To", to),

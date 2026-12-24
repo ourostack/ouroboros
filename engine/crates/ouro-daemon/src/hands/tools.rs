@@ -916,7 +916,7 @@ impl DaemonTools {
         // One made for another machine goes no further, as with a message.
         let made_here = ctx.action_key.as_deref() != Some(call_id);
         if let Some(copies) = self.copies.get().filter(|_| made_here) {
-            let here = self.host().is_some_and(|h| h.is_connected(VOICE_SENSE));
+            let here = self.host().is_some_and(|h| phones(&h));
             let input = json!({"sense": VOICE_SENSE, "to": to, "purpose": purpose});
             if copies.carries(here, &ctx.session_id, &key, &input) {
                 return copies
@@ -933,7 +933,7 @@ impl DaemonTools {
             }
         }
         let host = self.connected_host(VOICE_SENSE)?;
-        if !host.offers(VOICE_SENSE, ActionName::VoicePlaceCall) {
+        if !phones(&host) {
             return Err(harness_gap(
                 "the voice sense can't place calls right now: it isn't connected, its Twilio or OpenAI credentials are missing (`sense_status` shows its health), or it predates outbound calls",
             ));
@@ -971,7 +971,9 @@ impl DaemonTools {
         let now = self.clock.now_ms();
         let rang = match &result {
             Some(r) if r.status == ActionStatus::Ok => true,
-            Some(r) => r.error.as_ref().is_none_or(|e| e.code == code::UNCONFIRMED),
+            // A voice sense older than this daemon calls a dial that timed out retryable.
+            Some(r) => (r.error.as_ref())
+                .is_none_or(|e| [code::UNCONFIRMED, code::RETRYABLE].contains(&e.code)),
             None => true,
         };
         let _ = if rang {
@@ -997,6 +999,10 @@ impl DaemonTools {
             (_, _) => Err(result
                 .error
                 .map(|e| e.message)
+                .map(|why| match rang && made_here {
+                    true => format!("{why}. The phone may have rung, so don't call again."),
+                    false => why,
+                })
                 .unwrap_or_else(|| "the voice sense refused the call without a reason".into())),
         }
     }
@@ -1783,6 +1789,11 @@ fn sent_content(to: &Destination<'_>, text: &str) -> String {
 /// A file of a message, as the same key digests it.
 fn sent_file(sha256: &str, name: &str) -> String {
     format!("\0{sha256}\0{name}")
+}
+
+/// Whether this machine can phone someone now.
+pub(crate) fn phones(host: &Host) -> bool {
+    host.offers(VOICE_SENSE, ActionName::VoicePlaceCall)
 }
 
 /// What a `voice_call` does, as its key digests it.
