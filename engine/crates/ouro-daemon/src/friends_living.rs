@@ -1,12 +1,13 @@
 //! Living relationships through the bundle's `friends` MCP server (@ouro.bot/friends), when the
-//! bundle configures one. Each sense turn is observed: the person's message before the turn, and
-//! what the agent delivered after it. Before the agent speaks, friends' `perceive` adds the social
+//! bundle configures one. Each sense turn is observed: the person's message before the turn, each
+//! one the turn reads while it runs, and what the agent delivered after it. Before the agent speaks, friends' `perceive` adds the social
 //! picture of the room to the turn's context: who's here and their local time, whose turn it is,
 //! how the agent's last messages landed, the room's norms and the agent's impressions of each
 //! person. friends writes no friend record, so none of this touches trust. Without a `friends`
 //! server, nothing here runs.
 
 use crate::{Delivered, RestDecision, TurnRequest};
+use ouro_sense_host::host::Said;
 use ouro_sense_host::runner::TurnReply;
 use serde_json::{Value, json};
 
@@ -69,18 +70,33 @@ fn room_args(req: &TurnRequest, room: String, events: Vec<Value>) -> Value {
     args
 }
 
-/// `observe` arguments for the person's message that starts this turn.
-pub fn inbound_observation(req: &TurnRequest) -> Option<Value> {
+/// The message a turn starts with, for one whose host keeps no count of its messages.
+pub fn opening(req: &TurnRequest) -> Said {
+    let reply = req.reply_to.as_ref();
+    Said {
+        message_id: reply.and_then(|r| r.message_id.clone()),
+        text: req.message.clone(),
+    }
+}
+
+/// `observe` arguments for messages the turn's person sent, each under its own id: those the turn
+/// starts with, or those it read while it ran.
+pub fn inbound_observation(req: &TurnRequest, said: &[Said]) -> Option<Value> {
     let room = room_of(req)?;
     let from = speaker(req)?;
-    let mut event = json!({ "type": "message", "from": from, "text": req.message });
-    if let Some(id) = req.reply_to.as_ref().and_then(|r| r.message_id.as_deref()) {
-        event["messageId"] = json!(id);
-    }
-    if req.group.is_none() {
-        event["to"] = json!(["agent"]);
-    }
-    Some(room_args(req, room, vec![event]))
+    let events: Vec<Value> = (said.iter())
+        .map(|said| {
+            let mut event = json!({ "type": "message", "from": from, "text": said.text });
+            if let Some(id) = said.message_id.as_deref() {
+                event["messageId"] = json!(id);
+            }
+            if req.group.is_none() {
+                event["to"] = json!(["agent"]);
+            }
+            event
+        })
+        .collect();
+    (!events.is_empty()).then(|| room_args(req, room, events))
 }
 
 /// `observe` arguments for how the agent answered in this turn's room: each `send_message` it
@@ -174,7 +190,7 @@ mod tests {
 
     #[test]
     fn a_group_message_is_observed_in_its_room() {
-        let args = inbound_observation(&turn(true)).unwrap();
+        let args = inbound_observation(&turn(true), &[opening(&turn(true))]).unwrap();
         assert_eq!(
             args,
             json!({
@@ -190,7 +206,7 @@ mod tests {
     fn a_direct_message_is_to_the_agent_and_falls_back_to_the_sender_name() {
         let mut req = turn(false);
         req.friend_id = Some("  ".into());
-        let args = inbound_observation(&req).unwrap();
+        let args = inbound_observation(&req, &[opening(&req)]).unwrap();
         assert_eq!(args["roomKind"], "direct");
         assert_eq!(args["events"][0]["from"], "Theo");
         assert_eq!(args["events"][0]["to"], json!(["agent"]));
@@ -201,11 +217,11 @@ mod tests {
     fn turns_without_a_room_or_speaker_are_not_observed() {
         let mut req = turn(true);
         req.reply_to = None;
-        assert!(inbound_observation(&req).is_none());
+        assert!(inbound_observation(&req, &[opening(&req)]).is_none());
         let mut req = turn(true);
         req.friend_id = None;
         req.sender_name = None;
-        assert!(inbound_observation(&req).is_none());
+        assert!(inbound_observation(&req, &[opening(&req)]).is_none());
     }
 
     fn sent(conversation: &str, id: Option<&str>) -> Delivered {

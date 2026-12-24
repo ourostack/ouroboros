@@ -13,6 +13,7 @@ use ouro_core::{
     ToolOutcome,
 };
 use ouro_mind::testing::ScriptedModel;
+use ouro_sense_host::host::Said;
 use ouro_sense_host::runner::{
     ApprovalDecision, ApprovalPrompt, CoreTurnRunner, TurnReply, TurnRequest, TurnRunner,
 };
@@ -1448,4 +1449,49 @@ fn a_message_in_a_turns_saved_steps_is_its_own_until_it_ends_without_an_answer()
         }
         client.shutdown();
     }
+}
+
+/// Each message a turn is given is told of under its own id, a burst's too, once the turn's steps
+/// hold it, and a turn's listener ends with the turn (ouroboros#3570).
+#[test]
+fn a_turns_listener_hears_each_message_it_is_given_once() {
+    let gate = Arc::new(Gate::default());
+    let g = gate.clone();
+    let runner = Scripted::new(move |req, _| {
+        g.pass();
+        let _ = req.cancel.take_steering();
+        g.pass();
+        TurnReply::Text("ok".into())
+    });
+    let rig = rig_with(runner, |c| c.settle_ms = SETTLE_MS);
+    let (client, _rec) = connected(&rig, typing_caps());
+    let say = |id: &str, text: &str| {
+        let mut message = dm(id, text);
+        message.transport_meta = json!({"message_id": id});
+        client.send_inbound(&message).unwrap();
+    };
+    say("m1", "one");
+    say("m2", "two");
+    gate.wait_reached(1);
+    let turn = "chat:chat-dm:m1";
+    assert!(rig.host.said("chat:chat-dm:other").is_none());
+    let (opened, reads) = rig.host.said(turn).unwrap();
+    let said = |said: &Said| (said.message_id.clone().unwrap(), said.text.clone());
+    let one = |id: &str, text: &str| (id.to_string(), text.to_string());
+    let opened: Vec<_> = opened.iter().map(said).collect();
+    assert_eq!(opened, [one("m1", "one"), one("m2", "two")]);
+    say("m3", "three");
+    rig.host.turn_saved(turn);
+    let early = reads.try_recv().ok();
+    assert_eq!(early, None, "the turn hasn't read it yet");
+    gate.release();
+    gate.wait_reached(2);
+    rig.host.turn_saved(turn);
+    rig.host.turn_saved(turn);
+    rig.host.all_said(turn);
+    let read: Vec<_> = reads.iter().map(|m| said(&m)).collect();
+    assert_eq!(read, [one("m3", "three")]);
+    gate.release();
+    assert!(rig.host.wait_idle(T));
+    client.shutdown();
 }

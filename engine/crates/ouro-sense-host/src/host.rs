@@ -57,6 +57,7 @@ use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::RecvTimeoutError;
+use std::sync::mpsc::{Receiver, Sender};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -157,6 +158,8 @@ struct Job {
     waited: Option<String>,
     /// Whether the saved steps of the turn it joined are known to hold it.
     saved: bool,
+    /// Whether [`Host::said`] has given it, as a message the turn read.
+    told: bool,
     /// What its attachments hold, once read (see [`Host::read_files`]), in the same order.
     files: Vec<Arc<OnceLock<FileRead>>>,
     /// The quick burst it can be part of: any (empty) for what can steer; for a replay, the turn
@@ -247,6 +250,24 @@ impl Job {
         self.files.iter().filter_map(|file| file.get())
     }
 
+    /// What its sender said: its words and the lines about its files. `None` when it is no
+    /// message of theirs, or says nothing.
+    fn said(&self) -> Option<Said> {
+        if self.is_handed() || owed::is_owed_replay(&self.key) {
+            return None;
+        }
+        let words = self.params.content_blocks.iter().filter_map(|b| match b {
+            ContentBlock::Text { text } => Some(text.clone()),
+            _ => None,
+        });
+        let lines: Vec<String> = words.chain(self.file_notes()).collect();
+        let text = lines.join("\n").trim().to_string();
+        (!text.is_empty()).then(|| Said {
+            message_id: (self.params.transport_meta.get("message_id")).and_then(id_text),
+            text,
+        })
+    }
+
     /// The lines about its files, then about those its sense received but could not stage, so
     /// none is ever silently lost.
     fn file_notes(&self) -> Vec<String> {
@@ -288,6 +309,18 @@ struct Turn {
     /// Steering messages the turn took in. They settle with it: completed when it completes,
     /// otherwise left for replay like it.
     absorbed: Vec<Job>,
+    /// The message it opened with, without the rest of its quick burst (see [`Host::gather`]).
+    opening: Job,
+    /// Who hears each message it reads (see [`Host::said`]).
+    tell: Option<Sender<Said>>,
+}
+
+/// One message a turn was given, in its sender's own words.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Said {
+    /// Its platform id, when its sense gives one.
+    pub message_id: Option<String>,
+    pub text: String,
 }
 
 /// A running turn's control handle and the guidance queued on it, oldest first. `None` is
@@ -322,6 +355,30 @@ impl Turn {
             started_ms: now_ms,
             mailbox: None,
             absorbed: Vec::new(),
+            opening: job.clone(),
+            tell: None,
+        }
+    }
+
+    /// Every steering message the turn has read by now, oldest first.
+    fn read(&mut self) -> impl Iterator<Item = &mut Job> {
+        let steers = self.mailbox.iter_mut().flat_map(|mailbox| {
+            let read = (mailbox.steers.len()).saturating_sub(mailbox.token.steering_len());
+            mailbox.steers.iter_mut().take(read).flatten()
+        });
+        self.absorbed.iter_mut().chain(steers)
+    }
+
+    /// Tells whoever listens each message it has read and not told of yet.
+    fn tell_read(&mut self) {
+        let Some(tell) = self.tell.clone() else {
+            return;
+        };
+        for job in self.read().filter(|job| !job.told) {
+            job.told = true;
+            if let Some(said) = job.said() {
+                let _ = tell.send(said);
+            }
         }
     }
 
@@ -1071,6 +1128,7 @@ impl Host {
             steer: self.steer_guidance(&params),
             waited: None,
             saved: false,
+            told: false,
             files: unread_files(&params),
             burst: None,
             at: Instant::now(),
@@ -1135,28 +1193,45 @@ impl Host {
     /// Notes that the turn answering `turn_key` saved its steps, with every message it had taken
     /// in by then: after a restart it goes on from them, and isn't given those messages again.
     pub fn turn_saved(&self, turn_key: &str) {
-        let read: Vec<String> = {
-            let mut convs = lock(&self.inner.convs);
-            let mut turns = convs.values_mut().map(|conv| &mut conv.turn);
-            let turn = turns.find(|turn| turn.key == turn_key);
-            let Some(turn) = turn else {
-                return;
-            };
-            let steers = turn.mailbox.iter_mut().flat_map(|mailbox| {
-                let read = (mailbox.steers.len()).saturating_sub(mailbox.token.steering_len());
-                mailbox.steers.iter_mut().take(read).flatten()
-            });
-            let read = turn.absorbed.iter_mut().chain(steers);
-            let new = read.filter(|job| !job.saved && !job.is_handed());
-            new.map(|job| {
+        let read = self.on_turn(turn_key, |turn| {
+            let new = (turn.read()).filter(|job| !job.saved && !job.is_handed());
+            let new = new.map(|job| {
                 job.saved = true;
                 job.key.clone()
-            })
-            .collect()
-        };
-        for key in read {
+            });
+            new.collect::<Vec<String>>()
+        });
+        for key in read.into_iter().flatten() {
             let _ = self.inner.store.join_turn(turn_key, &key, self.now());
         }
+        self.on_turn(turn_key, Turn::tell_read);
+    }
+
+    /// The messages the turn answering `turn_key` opened with, and then each one it reads while
+    /// it runs, once its steps are saved, until [`Host::all_said`]. `None` when no such turn runs
+    /// here. Words another of the agent's sessions handed over are no message of theirs.
+    pub fn said(&self, turn_key: &str) -> Option<(Vec<Said>, Receiver<Said>)> {
+        self.on_turn(turn_key, |turn| {
+            let (tell, told) = std::sync::mpsc::channel();
+            turn.tell = Some(tell);
+            turn.tell_read();
+            let opened = turn.opening.said().into_iter().chain(told.try_iter());
+            (opened.collect(), told)
+        })
+    }
+
+    /// Gives [`Host::said`]'s listener what the turn has read since its last save, and ends it.
+    pub fn all_said(&self, turn_key: &str) {
+        self.on_turn(turn_key, |turn| {
+            turn.tell_read();
+            turn.tell = None;
+        });
+    }
+
+    fn on_turn<T>(&self, turn_key: &str, f: impl FnOnce(&mut Turn) -> T) -> Option<T> {
+        let mut convs = lock(&self.inner.convs);
+        let mut turns = convs.values_mut().map(|conv| &mut conv.turn);
+        turns.find(|turn| turn.key == turn_key).map(f)
     }
 
     /// Sends a handed message that no turn in its chat said, as written and once.
@@ -1770,6 +1845,7 @@ impl Host {
             steer,
             waited: None,
             saved: false,
+            told: false,
             bound_approval: match bound_approval {
                 Some(binding) => IngressApprovalContext::Open(binding),
                 None => IngressApprovalContext::NoneOpen,
@@ -5177,6 +5253,7 @@ impl Host {
             steer,
             waited,
             saved: false,
+            told: false,
             files: unread_files(&params),
             params,
             burst: None,
