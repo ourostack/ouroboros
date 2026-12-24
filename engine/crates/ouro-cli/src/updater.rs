@@ -1038,6 +1038,16 @@ fn clear(kept: &Path, install_dir: &Path) {
     }
 }
 
+/// Removes a folder on drop if it is empty, so an install that fails leaves none behind.
+struct EmptyDirGuard(PathBuf);
+
+impl Drop for EmptyDirGuard {
+    fn drop(&mut self) {
+        // Refuses a folder that holds a kept build.
+        let _ = std::fs::remove_dir(&self.0);
+    }
+}
+
 struct SwappedBinary {
     target: PathBuf,
     backup: PathBuf,
@@ -1088,6 +1098,8 @@ pub fn install_binaries_atomically(
     let again = matches!((&old, &new), (Some(old), Some(new)) if previous::same_build(old, new));
     let kept = previous::folder(install_dir);
     let keep = keep && !again && install_dir.join(&main).is_file();
+    // Only a folder this install makes: one that was already there stays.
+    let _made = (keep && !kept.exists()).then(|| EmptyDirGuard(kept.clone()));
     if keep {
         // Made before anything is swapped, so a folder that can't be made changes nothing.
         std::fs::create_dir_all(&kept).map_err(|e| format!("{}: {e}", kept.display()))?;
