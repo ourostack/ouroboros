@@ -342,10 +342,11 @@ impl SenseHandler for Outbox {
 fn chatting(
     root: &Path,
     stuck: Arc<Stuck>,
+    model: Arc<dyn ModelExecutor>,
     now: u64,
 ) -> (Host, SenseClient, Arc<Outbox>, Arc<ManualClock>) {
     let clock = Arc::new(ManualClock::new(now));
-    let tool = NoteTool(root.join("notes.txt"), Arc::clone(&stuck));
+    let tool = NoteTool(root.join("notes.txt"), stuck);
     let daemon = Daemon::open(root).unwrap().with_tools(Box::new(tool));
     let daemon = Arc::new(daemon.with_clock(Arc::clone(&clock) as Arc<dyn Clock>));
     let mut config = host_config_from_daemon(&daemon, vec![]);
@@ -356,12 +357,13 @@ fn chatting(
         friends: Arc::new(BundleFriends::new(root)),
         runner: Arc::new(DaemonTurnRunner::new(
             Arc::clone(&daemon),
-            Arc::new(NoteModel(stuck, Mutex::default())),
+            model,
             LaneName::Outward,
         )),
         clock: daemon.clock(),
         telemetry: Arc::new(MemorySink::default()),
     });
+    daemon.attach_sense_host(host.clone());
     let (_, token) = ensure_sense_token(root, "imessage").unwrap();
     let (outbox, serving) = (Arc::new(Outbox::default()), host.clone());
     let connector = move || -> std::io::Result<Connection> {
@@ -380,6 +382,44 @@ fn chatting(
     (host, sense, outbox, clock)
 }
 
+/// Sam sends `text` at `sent_at`.
+fn say(sense: &SenseClient, id: &str, text: &str, sent_at: u64) {
+    let message = json!({"idempotency_key": id, "transport": "imessage",
+        "conversation_id": "sam", "sender_external_id": "+15550100100", "sent_at": sent_at,
+        "content_blocks": [{"kind": "text", "text": text}], "attachments": []});
+    let message = serde_json::from_value(message).unwrap();
+    assert!(sense.send_inbound(&message).unwrap().accepted);
+}
+
+/// A bundle whose agent chats with Sam.
+fn chat_bundle(dir: &Path) -> PathBuf {
+    let root = bundle(dir);
+    let lane = json!({"provider": "synthetic", "model": "synthetic-1"});
+    let agent = json!({"name": "companion", "outward": lane, "inner": lane,
+        "senses": {"imessage": {"enabled": true}}});
+    std::fs::write(root.join("agent.json"), agent.to_string()).unwrap();
+    let sam = json!({"id": "sam", "name": "Sam", "kind": "human", "trustLevel": "family",
+        "externalIds": [{"provider": "imessage", "externalId": "+15550100100"}]});
+    std::fs::create_dir_all(root.join("friends")).unwrap();
+    std::fs::write(root.join("friends/sam.json"), sam.to_string()).unwrap();
+    root
+}
+
+/// Runs the helper `named` on `root` in a process of its own, and kills it once it is stuck.
+fn killed_once_stuck(named: &str, root: &Path) {
+    let mut dying = Command::new(std::env::current_exe().unwrap())
+        .args(["--ignored", "--exact", named, "--nocapture"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    writeln!(dying.stdin.as_mut().unwrap(), "{}", root.display()).unwrap();
+    let mut lines = BufReader::new(dying.stdout.take().unwrap()).lines();
+    assert!(lines.any(|line| line.unwrap().contains(STUCK)));
+    dying.kill().unwrap();
+    dying.wait().unwrap();
+}
+
 /// Re-entered by the test below: a daemon killed 43 minutes into a chat turn.
 #[test]
 #[ignore = "child-process helper; run by the test below"]
@@ -391,12 +431,9 @@ fn daemon_that_dies_in_a_long_chat_turn() {
     }
     let root = Path::new(line.trim());
     let stuck = Arc::new(Stuck(Some(Default::default())));
-    let (_host, sense, _outbox, clock) = chatting(root, Arc::clone(&stuck), NOON);
-    let message = json!({"idempotency_key": "m1", "transport": "imessage",
-        "conversation_id": "sam", "sender_external_id": "+15550100100", "sent_at": NOON,
-        "content_blocks": [{"kind": "text", "text": "note it"}], "attachments": []});
-    let message = serde_json::from_value(message).unwrap();
-    assert!(sense.send_inbound(&message).unwrap().accepted);
+    let model = Arc::new(NoteModel(Arc::clone(&stuck), Mutex::default()));
+    let (_host, sense, _outbox, clock) = chatting(root, Arc::clone(&stuck), model, NOON);
+    say(&sense, "m1", "note it", NOON);
     stuck.wait_for(1);
     clock.advance(43 * MIN);
     let store = ArcStore::open_bundle(root).unwrap();
@@ -418,38 +455,19 @@ fn a_long_chat_turn_goes_on_after_a_restart_unless_it_stopped_long_ago() {
         (31 * MIN, TurnStatus::Abandoned),
     ] {
         let dir = tempfile::tempdir().unwrap();
-        let root = bundle(dir.path());
-        let lane = json!({"provider": "synthetic", "model": "synthetic-1"});
-        let agent = json!({"name": "companion", "outward": lane, "inner": lane,
-            "senses": {"imessage": {"enabled": true}}});
-        std::fs::write(root.join("agent.json"), agent.to_string()).unwrap();
-        let sam = json!({"id": "sam", "name": "Sam", "kind": "human", "trustLevel": "family",
-            "externalIds": [{"provider": "imessage", "externalId": "+15550100100"}]});
-        std::fs::create_dir_all(root.join("friends")).unwrap();
-        std::fs::write(root.join("friends/sam.json"), sam.to_string()).unwrap();
-
-        let mut dying = Command::new(std::env::current_exe().unwrap())
-            .args([
-                "--ignored",
-                "--exact",
-                "restart_resumes_turns::daemon_that_dies_in_a_long_chat_turn",
-                "--nocapture",
-            ])
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .spawn()
-            .unwrap();
-        writeln!(dying.stdin.as_mut().unwrap(), "{}", root.display()).unwrap();
-        let mut lines = BufReader::new(dying.stdout.take().unwrap()).lines();
-        assert!(lines.any(|line| line.unwrap().contains(STUCK)));
-        dying.kill().unwrap();
-        dying.wait().unwrap();
+        let root = chat_bundle(dir.path());
+        killed_once_stuck(
+            "restart_resumes_turns::daemon_that_dies_in_a_long_chat_turn",
+            &root,
+        );
         let store = ArcStore::open_bundle(&root).unwrap();
         let turn = || store.turn_attempt(CHAT).unwrap().unwrap();
         assert_eq!(turn().status, TurnStatus::Running);
 
         let now = NOON + 43 * MIN + down;
-        let (host, sense, outbox, _) = chatting(&root, Arc::new(Stuck(None)), now);
+        let alive = Arc::new(Stuck(None));
+        let model = Arc::new(NoteModel(Arc::clone(&alive), Mutex::default()));
+        let (host, sense, outbox, _) = chatting(&root, alive, model, now);
         let give_up = Instant::now() + PATIENCE;
         while outbox.0.lock().unwrap().is_empty() {
             assert!(Instant::now() < give_up, "never answered: {:?}", turn());
@@ -463,6 +481,124 @@ fn a_long_chat_turn_goes_on_after_a_restart_unless_it_stopped_long_ago() {
         sense.shutdown();
         host.shutdown();
     }
+}
+
+/// Calls `note` twice, then replies. A stuck one holds its first call until `go`, and stays in
+/// the model after it.
+struct TwoStepModel {
+    stuck: Arc<Stuck>,
+    go: Mutex<bool>,
+    going: Condvar,
+    asked: Mutex<Vec<Vec<Message>>>,
+}
+
+impl TwoStepModel {
+    fn new(stuck: Arc<Stuck>) -> Arc<Self> {
+        Arc::new(Self {
+            stuck,
+            go: Mutex::new(false),
+            going: Condvar::new(),
+            asked: Mutex::default(),
+        })
+    }
+}
+
+impl ModelExecutor for TwoStepModel {
+    fn complete(&self, req: &ModelRequest, _: &CancelToken) -> Result<ModelStream, ModelError> {
+        self.asked.lock().unwrap().push(req.messages.clone());
+        let calls = req.messages.iter().filter(|m| m.has_tool_use()).count();
+        if self.stuck.0.is_some() {
+            if calls == 1 {
+                self.stuck.stay();
+            }
+            let going = self.go.lock().unwrap();
+            drop(self.going.wait_while(going, |go| !*go).unwrap());
+        }
+        let events = if calls == 2 {
+            vec![
+                ModelEvent::TextDelta(REPLY.into()),
+                ModelEvent::Stop(StopReason::EndTurn),
+            ]
+        } else {
+            let id = format!("call_{calls}");
+            vec![
+                ModelEvent::Block(ContentBlock::tool_use(id, "note", json!({}))),
+                ModelEvent::Stop(StopReason::ToolUse),
+            ]
+        };
+        Ok(Box::new(events.into_iter().map(Ok)))
+    }
+}
+
+const READ: [&str; 2] = ["and the red one too", "it is by the door"];
+const UNREAD: &str = "what about the blue one";
+
+/// Re-entered by the test below: a daemon killed in a chat turn that has read two more messages,
+/// and not yet a third.
+#[test]
+#[ignore = "child-process helper; run by the test below"]
+fn daemon_that_dies_after_reading_more_messages() {
+    let mut line = String::new();
+    std::io::stdin().read_line(&mut line).unwrap_or_default();
+    if line.trim().is_empty() {
+        return;
+    }
+    let root = Path::new(line.trim());
+    let stuck = Arc::new(Stuck(Some(Default::default())));
+    let model = TwoStepModel::new(Arc::clone(&stuck));
+    let brain = Arc::clone(&model) as Arc<dyn ModelExecutor>;
+    let (_host, sense, _outbox, _clock) = chatting(root, Arc::clone(&stuck), brain, NOON);
+    say(&sense, "m1", "note it", NOON);
+    let give_up = Instant::now() + PATIENCE;
+    while model.asked.lock().unwrap().is_empty() {
+        assert!(Instant::now() < give_up, "the turn never started");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    say(&sense, "m2", READ[0], NOON);
+    say(&sense, "m3", READ[1], NOON);
+    *model.go.lock().unwrap() = true;
+    model.going.notify_all();
+    stuck.wait_for(1);
+    say(&sense, "m4", UNREAD, NOON);
+    println!("{STUCK}");
+    std::thread::sleep(PATIENCE);
+}
+
+/// Every message a cut-off chat turn had read while it worked came to it again as if it were new,
+/// and none said when it was sent (ouroboros#3554).
+#[test]
+fn a_chat_turn_reads_no_message_twice_after_a_restart_and_hears_how_old_the_others_are() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = chat_bundle(dir.path());
+    killed_once_stuck(
+        "restart_resumes_turns::daemon_that_dies_after_reading_more_messages",
+        &root,
+    );
+    let alive = Arc::new(Stuck(None));
+    let model = TwoStepModel::new(Arc::clone(&alive));
+    let brain = Arc::clone(&model) as Arc<dyn ModelExecutor>;
+    let (host, sense, outbox, _) = chatting(&root, alive, brain, NOON + 6 * MIN);
+    let store = ArcStore::open_bundle(&root).unwrap();
+    let keys = ["m1", "m2", "m3", "m4"].map(|m| format!("imessage:imessage:{m}"));
+    until_over(&store, &keys.each_ref().map(String::as_str));
+    assert!(host.wait_idle(PATIENCE));
+    let asked = model.asked.lock().unwrap();
+    let last = serde_json::to_string(asked.last().unwrap()).unwrap();
+    for read in READ {
+        assert_eq!(last.matches(read).count(), 1, "{read}: {last}");
+    }
+    assert_eq!(last.matches(UNREAD).count(), 1, "{last}");
+    assert!(
+        last.contains(&format!("[Sent 6 min ago]\\n{UNREAD}")),
+        "{last}"
+    );
+    assert!(
+        last.contains("Sam has waited 6 min for your reply"),
+        "{last}"
+    );
+    assert_eq!(*outbox.0.lock().unwrap(), [REPLY]);
+    sense.shutdown();
+    host.shutdown();
 }
 
 /// `key`'s opening message, as its turn saved it.

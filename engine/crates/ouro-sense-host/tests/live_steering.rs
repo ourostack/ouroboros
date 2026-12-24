@@ -1393,3 +1393,48 @@ fn a_burst_that_needs_approval_asks_once_for_all_of_it() {
     assert_eq!(*runs.lock().unwrap(), ["book the 1 pm\n**4"]);
     client.shutdown();
 }
+
+/// What a turn's saved steps hold is recorded as its own while it runs, for a restart that cuts it
+/// off (ouroboros#3554), and taken back when the turn ends without an answer for it.
+#[test]
+fn a_message_in_a_turns_saved_steps_is_its_own_until_it_ends_without_an_answer() {
+    for answers in [true, false] {
+        let gate = Arc::new(Gate::default());
+        let g = gate.clone();
+        let rig = rig_with(
+            Scripted::new(move |req, _| {
+                // The turn that answers for a failed one fails too.
+                if req.text == "one" {
+                    g.pass();
+                    assert_eq!(req.cancel.take_steering(), ["two"]);
+                    g.pass();
+                }
+                match answers {
+                    true => TurnReply::Text("both".into()),
+                    false => TurnReply::Failed {
+                        retryable: false,
+                        outage: false,
+                        detail: "no".into(),
+                    },
+                }
+            }),
+            |_| {},
+        );
+        let (client, _rec) = connected(&rig, text_caps());
+        let (one, two) = ("chat:chat-dm:k1", "chat:chat-dm:k2");
+        let joined = || rig.store.joined_turn(two).unwrap();
+        client.send_inbound(&dm("k1", "one")).unwrap();
+        gate.wait_reached(1);
+        client.send_inbound(&dm("k2", "two")).unwrap();
+        rig.host.turn_saved(one);
+        assert_eq!(joined(), None, "the turn hasn't read it yet");
+        gate.release();
+        gate.wait_reached(2);
+        rig.host.turn_saved(one);
+        assert_eq!(joined().as_deref(), Some(one));
+        gate.release();
+        assert!(rig.host.wait_idle(T));
+        assert_eq!(joined().is_some(), answers);
+        client.shutdown();
+    }
+}

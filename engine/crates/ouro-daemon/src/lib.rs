@@ -159,8 +159,8 @@ const MID_TURN_CHATS: &[(&str, bool, &str)] = &[
 const SEEN_AS_WRITTEN: &str = "They see what you write here as you write it. It goes to the main chat, so a message headed `replying to` gets its answer from send_message with in_reply_to, in its thread. For any other, write a word or an update as plain text just before the tool calls it goes with (it is sent as its own message), end with the answer as plain text, and use send_message only to send a file. Once you use send_message here, plain text no longer reaches them this turn: send the rest with it too.";
 
 /// The chat a turn answers. One person on a chat in [`MID_TURN_CHATS`] who may be written to
-/// mid-turn is shown to the model as how long they have waited.
-fn waiting(req: &TurnRequest, now_ms: u64) -> Option<ouro_core::waiting::Waiting> {
+/// mid-turn is shown to the model as how long they have waited, since `since_ms`.
+fn waiting(req: &TurnRequest, since_ms: u64) -> Option<ouro_core::waiting::Waiting> {
     let to = req.reply_to.as_ref()?;
     let chat = MID_TURN_CHATS.iter().find(|(s, ..)| *s == to.sense);
     let waits = chat.is_some() && req.group.is_none() && req.trust >= Trust::Friend;
@@ -172,7 +172,7 @@ fn waiting(req: &TurnRequest, now_ms: u64) -> Option<ouro_core::waiting::Waiting
         .unwrap_or("The person");
     Some(ouro_core::waiting::Waiting {
         who: waits.then(|| who.into()),
-        since_ms: now_ms,
+        since_ms,
         sense: to.sense.clone(),
         conversation_id: to.conversation_id.clone(),
         streams: chat.is_some_and(|(_, streams, _)| *streams),
@@ -5222,6 +5222,24 @@ impl Daemon {
         ouro_sense_host::host::owed_orientation(&chats, now)
     }
 
+    /// When the message a turn answers was sent, or now for one no sense brought. A turn that goes
+    /// on after a restart, or that waited its turn, has kept its person waiting since then.
+    fn asked_at(&self, req: &TurnRequest) -> u64 {
+        let now = self.clock.now_ms();
+        let sql = "SELECT json_array(json_extract(payload, '$.params.sent_at'), received_at_ms) \
+                   FROM inbound_journal WHERE idempotency_key = ?1";
+        let asked = (req.inbound_key.as_deref()).and_then(|key| {
+            let arc = self.arc_store().ok()?;
+            arc.find_payload(sql, &[ouro_arc::answers(key)]).ok()?
+        });
+        let times = asked.as_ref().and_then(Value::as_array).into_iter();
+        let times = times.flatten().filter_map(Value::as_u64);
+        times
+            .filter(|at| *at > 0)
+            .min()
+            .map_or(now, |at| at.min(now))
+    }
+
     /// A turn config with the lane's settings and no system prompt yet.
     fn lane_turn_config(&self, req: &TurnRequest, model: &str) -> TurnConfig {
         let mut cfg = TurnConfig::new(
@@ -5258,7 +5276,7 @@ impl Daemon {
     fn conversation_turn_config(&self, req: &TurnRequest, model: &str) -> TurnConfig {
         let mut cfg = self.lane_turn_config(req, model);
         cfg.system = ouro_mind::prompt::assemble_cache_friendly(&self.prompt_input(&cfg)).system;
-        cfg.waiting = waiting(req, self.clock.now_ms());
+        cfg.waiting = waiting(req, self.asked_at(req));
         cfg.rest_enabled = true;
         cfg.chat = req.reply_to.as_ref().map(|to| json!({
             "sense": to.sense, "conversation_id": to.conversation_id, "message_id": to.message_id,
@@ -5937,6 +5955,9 @@ impl Daemon {
                         .attr("inbound_key", key)
                         .attr("error", error.to_string()),
                     );
+                }
+                if let Some(host) = self.sense_host() {
+                    host.turn_saved(key);
                 }
                 self.view(req, &shared.arc, &req.session)
                     .saved(self.clock.now_ms());

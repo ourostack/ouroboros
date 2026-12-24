@@ -236,6 +236,17 @@ impl ArcStore {
         self.set_flag(&joined_flag(turn_key, inbound_key), true, now_ms)
     }
 
+    /// Takes back [`Self::join_turn`]: the turn ended without an answer for it.
+    pub fn leave_turn(&self, turn_key: &str, inbound_key: &str) -> Result<()> {
+        self.transaction(|tx| {
+            tx.conn().execute(
+                "DELETE FROM control_flags WHERE name = ?1",
+                [joined_flag(turn_key, inbound_key)],
+            )?;
+            Ok(())
+        })
+    }
+
     /// The turn a message joined.
     pub fn joined_turn(&self, inbound_key: &str) -> Result<Option<String>> {
         let prefix = joined_flag("", inbound_key);

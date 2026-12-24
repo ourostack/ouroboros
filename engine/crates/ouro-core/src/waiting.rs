@@ -20,7 +20,7 @@ pub struct Waiting {
     /// How the line names the one person who waits: their display name, or "The person".
     /// `None` (a group, mail) shows no line.
     pub who: Option<String>,
-    /// When they started waiting (the turn's start, `Clock` ms).
+    /// When they started waiting: when they sent the message the turn answers (`Clock` ms).
     pub since_ms: u64,
     /// The `send_message` arguments that reach them.
     pub sense: String,
