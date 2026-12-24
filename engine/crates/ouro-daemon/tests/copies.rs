@@ -79,11 +79,7 @@ impl ModelExecutor for Model {
         request: &ModelRequest,
         cancel: &CancelToken,
     ) -> Result<ModelStream, ModelError> {
-        // Its own words come last. What stands before them may quote other chats.
-        let asked = request
-            .messages
-            .last()
-            .map(|m| format!("{:?}", m.content.last()));
+        let asked = request.messages.last().map(|m| format!("{:?}", m.content));
         self.asked.lock().unwrap().push(asked.unwrap_or_default());
         let hang = self.hang.lock().unwrap().take();
         while hang.as_ref().is_some_and(|h| h.load(SeqCst)) {
@@ -473,7 +469,10 @@ impl World {
 impl Copy {
     fn asked(&self, what: &str) -> usize {
         let asked = self.model.asked.lock().unwrap();
-        asked.iter().filter(|a| a.contains(what)).count()
+        // A later prompt may quote the reply, which repeats the question.
+        let reply = format!("synthetic reply: {what}");
+        let asks = asked.iter().map(|a| a.replace(&reply, ""));
+        asks.filter(|a| a.contains(what)).count()
     }
 
     /// A reminder made on this copy.
