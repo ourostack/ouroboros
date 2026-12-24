@@ -34,6 +34,47 @@ pub fn tool_path() -> std::ffi::OsString {
     std::env::join_paths(dirs).unwrap_or(path)
 }
 
+/// Has `cmd` name its program by path when it has a `PATH` of its own to find it on. Asked for by
+/// name, such a program is started by a fork that tells of its exec through a pipe, and `spawn`
+/// reads that pipe to its end. On macOS a child another thread starts at that moment can take the
+/// pipe along, and then `spawn` waits until that child exits, past any deadline. Call it before
+/// anything but the arguments, variables and folder is set: only those are kept.
+pub fn find_program(cmd: &mut std::process::Command) {
+    let program = std::path::Path::new(cmd.get_program());
+    let mut set = cmd.get_envs();
+    let path = set.find_map(|(name, value)| value.filter(|_| name == "PATH"));
+    let (Some(path), true) = (path, cfg!(unix) && program.components().count() == 1) else {
+        return;
+    };
+    let mut places = std::env::split_paths(path).map(|dir| dir.join(program));
+    let Some(found) = places.find(|p| p.is_absolute() && runs(p)) else {
+        return;
+    };
+    let mut by_path = std::process::Command::new(found);
+    by_path.args(cmd.get_args());
+    for (name, value) in cmd.get_envs() {
+        match value {
+            Some(value) => by_path.env(name, value),
+            None => by_path.env_remove(name),
+        };
+    }
+    if let Some(dir) = cmd.get_current_dir() {
+        by_path.current_dir(dir);
+    }
+    *cmd = by_path;
+}
+
+#[cfg(unix)]
+fn runs(program: &std::path::Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::metadata(program).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+}
+
+#[cfg(not(unix))]
+fn runs(program: &std::path::Path) -> bool {
+    program.is_file()
+}
+
 /// The folder of the newest Node that nvm keeps and `ouro` can run on (22.12, package.json's
 /// `engines`). Only an interactive shell puts it on `PATH`. One folder, so that `node` and `npm`
 /// come from the same Node.
@@ -53,6 +94,41 @@ fn nvm_bin(home: &std::path::Path) -> Option<std::path::PathBuf> {
 
 #[cfg(test)]
 mod tool_path_tests {
+    #[cfg(unix)]
+    #[test]
+    #[allow(clippy::unwrap_used)]
+    fn a_program_looked_up_on_a_path_of_its_own_is_started_by_path() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("ouro-find-{}", std::process::id()));
+        let (first, second) = (dir.join("first"), dir.join("second"));
+        for (place, mode) in [(&first, 0o644), (&second, 0o755)] {
+            std::fs::create_dir_all(place).unwrap();
+            let tool = place.join("ouro-tool");
+            std::fs::write(&tool, "#!/bin/sh\necho \"$1 $KEPT ${GONE-gone} $PWD\"\n").unwrap();
+            std::fs::set_permissions(&tool, std::fs::Permissions::from_mode(mode)).unwrap();
+        }
+        let start = |program: &str| {
+            let mut cmd = std::process::Command::new(program);
+            let path = std::env::join_paths([&first, &second]).unwrap();
+            cmd.arg("arg").env("PATH", path).env("KEPT", "kept");
+            cmd.env_remove("GONE").current_dir("/");
+            super::find_program(&mut cmd);
+            cmd
+        };
+        let mut found = start("ouro-tool");
+        assert_eq!(
+            found.get_program(),
+            second.join("ouro-tool"),
+            "the one that can run"
+        );
+        let said = found.output().unwrap().stdout;
+        assert_eq!(String::from_utf8(said).unwrap(), "arg kept gone /\n");
+        for left in ["ouro-no-such-tool", "/bin/sh", "./ouro-tool"] {
+            assert_eq!(start(left).get_program(), left);
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     #[test]
     #[allow(clippy::unwrap_used)]
     fn nvms_newest_node_that_runs_ouro_is_found() {
