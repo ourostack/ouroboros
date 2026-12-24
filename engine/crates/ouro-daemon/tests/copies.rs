@@ -2785,6 +2785,32 @@ fn a_message_handed_to_a_running_turn_here_goes_through_no_other_copy() {
     hangs.store(false, SeqCst);
 }
 
+/// A turn's message has the same key whichever machine runs it. The first machine sent it, then
+/// went quiet before it answered; the second took the turn over and makes the call again.
+#[test]
+fn a_message_the_other_copy_sent_for_the_same_turn_is_not_sent_again() {
+    let (w, first, second, teams) = teams_on_the_first();
+    first
+        .host
+        .send_proactive("teams", "chat-ari", "ready", "call-1")
+        .unwrap();
+    assert_eq!(sent_by(&teams), 1);
+    let up = [&first, &second];
+    // Past the ten minutes in which the same text to the same chat is refused.
+    w.pass(11 * MINUTE, &up);
+    let receipt = until_sent(&w, &up, sending(&second, "ready", "call-1")).unwrap();
+    let receipt: Value = serde_json::from_str(&receipt).unwrap();
+    assert_eq!(
+        (
+            &receipt["delivered"],
+            &receipt["message_id"],
+            &receipt["via"]
+        ),
+        (&json!(true), &json!("sent"), &json!("mini"))
+    );
+    assert_eq!(sent_by(&teams), 1);
+}
+
 /// Windows moves no folder while a file in it is open, and the copies' git may have one open.
 fn move_dir(from: &std::path::Path, to: &std::path::Path) {
     let until = std::time::Instant::now() + Duration::from_secs(30);
