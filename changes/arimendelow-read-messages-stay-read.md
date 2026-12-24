@@ -1,0 +1,2 @@
+- After a restart, a chat turn that goes on isn't given the messages it had already read a second time. Messages that waited for the restart say when they were sent.
+- "Sam has waited 6 min for your reply" now counts from when the person sent the message, not from when the agent took it up.
