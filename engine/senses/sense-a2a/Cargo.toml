@@ -19,6 +19,7 @@ path = "src/main.rs"
 [dependencies]
 ouro-core.workspace = true
 ouro-sense-sdk.workspace = true
+ouro-vault.workspace = true
 base64 = "0.22"
 blake2 = "0.10"
 chacha20poly1305 = "0.10"
@@ -39,6 +40,7 @@ zeroize.workspace = true
 libc.workspace = true
 
 [dev-dependencies]
+ouro-vault = { workspace = true, features = ["stand-in"] }
 tempfile.workspace = true
 
 [lints]

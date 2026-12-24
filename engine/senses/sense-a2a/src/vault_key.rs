@@ -1,73 +1,52 @@
 //! The copy of an agent's A2A key in its own vault, so a machine that lost the key gets it back
 //! without anyone and the agent keeps the DID its peers know.
 //!
-//! The vault is opened by the installed `ouro` (`ouro vault a2a-key`), with this machine's saved
-//! unlock. It keeps one item per DID, so saving a key never replaces another, and a key read back
-//! is used only when it makes the DID that was asked for.
+//! The vault is opened with this machine's saved unlock. It keeps one item per DID, so saving a
+//! key never replaces another, and a key read back is used only when it makes the DID that was
+//! asked for.
 
-use crate::keystore::{
-    A2AKeyStore, KeyStoreError, OpenedIdentity, key_file_text, open_known_identity, seed_for_did,
-};
-use ouro_core::ouro_cli::{output_by, output_fed_until, refusal, said_code, vault_cli};
-use std::path::{Path, PathBuf};
-use std::process::Command;
-use std::time::{Duration, Instant};
+use crate::crypto::A2AIdentity;
+use crate::keystore::{A2AKeyStore, KeyStoreError, OpenedIdentity, open_known_identity};
+use ouro_vault::AgentVault;
+use std::path::Path;
+use std::time::Duration;
 use zeroize::Zeroizing;
 
 /// 30 s, as the daemon's vault reads: a first vault sync takes seconds (Ari's agents, 2026-12-23).
 const WAIT: Duration = Duration::from_secs(30);
-const ASKED: &str = "`ouro vault a2a-key`";
 
-/// An agent's vault, reached through `ouro`.
+/// Where the vault keeps an agent's A2A keys.
 #[derive(Debug, Clone)]
-pub struct KeyVault {
-    ouro: PathBuf,
-    agent: String,
+pub struct KeyVault(AgentVault);
+
+impl From<AgentVault> for KeyVault {
+    fn from(vault: AgentVault) -> Self {
+        Self(vault)
+    }
 }
 
 impl KeyVault {
-    /// The vault of the agent in `bundle`, or `None` for an agent without one. Not on Windows yet:
-    /// the key is saved through `/dev/stdin`, which Windows lacks.
+    /// The vault of the agent in `bundle`, or `None` for an agent without one.
     pub fn of(bundle: &Path) -> Option<Self> {
-        if cfg!(windows) {
-            return None;
-        }
-        let (ouro, agent) = vault_cli(bundle)?;
-        Some(Self { ouro, agent })
-    }
-
-    /// [`KeyVault::of`] with the `ouro` to run, for tests.
-    pub fn through(ouro: impl Into<PathBuf>, agent: impl Into<String>) -> Self {
-        Self {
-            ouro: ouro.into(),
-            agent: agent.into(),
-        }
-    }
-
-    fn command(&self, rest: [&str; 2]) -> Command {
-        let mut cmd = Command::new(&self.ouro);
-        cmd.args(["vault", "a2a-key", "--agent", &self.agent])
-            .args(rest);
-        cmd
+        AgentVault::of(bundle).map(Self)
     }
 
     /// The key that makes `did`, or `None` when the vault has none.
     pub fn read(&self, did: &str) -> Result<Option<Zeroizing<[u8; 32]>>, String> {
-        let out = output_by(
-            &mut self.command(["--did", did]),
-            Some(Instant::now() + WAIT),
-        )
-        .map_err(|e| format!("{ASKED} did not complete ({})", e.kind()))?;
-        let bytes = Zeroizing::new(out.stdout);
-        if out.status.success() {
-            return seed_for_did(&bytes, did).map(Some).ok_or_else(|| {
-                format!("the vault's copy is not the key for {did}, so it was not used")
-            });
-        }
-        if said_code(&out.stderr).as_deref() == Some("a2a-key-missing") {
+        let asked = did.to_owned();
+        let Some(kept) = self.0.within(WAIT, move |v| v.a2a_seed(&asked))? else {
             return Ok(None);
+        };
+        let mut seed = Zeroizing::new([0; 32]);
+        if kept.len() == seed.len() {
+            seed.copy_from_slice(&kept);
+            if A2AIdentity::from_seed(seed.clone()).did == did {
+                return Ok(Some(seed));
+            }
         }
-        Err(refusal(&out.stderr, ASKED, "read this agent's vault"))
+        Err(format!(
+            "the vault's copy is not the key for {did}, so it was not used"
+        ))
     }
 
     /// Puts `identity_id`'s key in the vault, unless the vault already has it.
@@ -76,18 +55,8 @@ impl KeyVault {
             .load_seed(identity_id)
             .map_err(|e| e.to_string())?
             .ok_or("the key is no longer in its store")?;
-        let text = key_file_text(&seed).map_err(|e| e.to_string())?;
-        let until = Instant::now() + WAIT;
-        let out = output_fed_until(
-            &mut self.command(["--save-from", "/dev/stdin"]),
-            Some(text),
-            &|| Instant::now() >= until,
-        )
-        .map_err(|e| format!("{ASKED} did not complete ({})", e.kind()))?;
-        if out.status.success() {
-            return Ok(());
-        }
-        Err(refusal(&out.stderr, ASKED, "save the key to the vault"))
+        let did = A2AIdentity::from_seed(seed.clone()).did;
+        Ok(self.0.within(WAIT, move |v| v.save_a2a_seed(&did, &seed))?)
     }
 }
 

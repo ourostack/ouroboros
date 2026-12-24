@@ -6,16 +6,13 @@
 //! into logs, telemetry, errors, or HTTP responses.
 
 use ouro_core::NotYet;
-pub use ouro_core::ouro_cli::{no_node, output_by};
-#[cfg(unix)]
-use ouro_core::ouro_cli::{output_fed_until, refusal, said_code, vault_cli};
+pub(crate) use ouro_core::ouro_cli::output_by;
 use ouro_core::redact::SecretRedactor;
+use ouro_vault::AgentVault;
 use serde::Serialize;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap};
 use std::fmt;
-#[cfg(unix)]
-use std::path::Path;
 use std::process::Command;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock};
 use std::time::Instant;
@@ -194,275 +191,54 @@ impl KeychainBackend for MemoryKeychain {
 #[derive(Debug, Default, Clone, Copy)]
 pub struct OsKeychain;
 
-/// Runs `cmd` with `input` on its stdin, stopping it at `deadline` (`TimedOut`). It refuses more
-/// than `cap` bytes of output, and wipes the input and any refused output.
-#[cfg(windows)]
-fn output_before(
-    cmd: &mut Command,
-    deadline: Instant,
-    cap: u64,
-    input: Zeroizing<Vec<u8>>,
-) -> std::io::Result<std::process::Output> {
-    use std::io::{ErrorKind, Read, Write};
-    use std::process::{Output, Stdio};
-    use std::sync::mpsc::channel;
-    use std::time::Duration;
-
-    if Instant::now() >= deadline {
-        return Err(ErrorKind::TimedOut.into());
-    }
-    ouro_core::hooks::own_process_group(cmd);
-    let mut child = cmd
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()?;
-    let (input_tx, input_done) = channel();
-    if let Some(mut pipe) = child.stdin.take() {
-        std::thread::spawn(move || {
-            let result = pipe.write_all(&input);
-            drop(pipe);
-            let _ = input_tx.send(result);
-        });
-    }
-    let (tx, rx) = channel();
-    if let Some(pipe) = child.stdout.take() {
-        std::thread::spawn(move || {
-            let mut bytes = Zeroizing::new(Vec::new());
-            let result = pipe.take(cap + 1).read_to_end(&mut bytes).and_then(|_| {
-                if bytes.len() as u64 > cap {
-                    Err(ErrorKind::InvalidData.into())
-                } else {
-                    Ok(bytes)
-                }
-            });
-            let _ = tx.send(result);
-        });
-    }
-    let left = || deadline.saturating_duration_since(Instant::now());
-    loop {
-        match child.try_wait() {
-            Ok(Some(status)) => {
-                let stdout = rx.recv_timeout(left()).map_err(|_| ErrorKind::TimedOut)?;
-                input_done
-                    .recv_timeout(left())
-                    .map_err(|_| ErrorKind::TimedOut)??;
-                return Ok(Output {
-                    status,
-                    stdout: std::mem::take(&mut *stdout?),
-                    stderr: Vec::new(),
-                });
-            }
-            Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(5)),
-            result => {
-                // This protocol only launches leaf processes, never a shell with user code.
-                let _ = child.kill();
-                child.wait()?;
-                return Err(result.err().unwrap_or_else(|| ErrorKind::TimedOut.into()));
-            }
-        }
-    }
-}
-
-/// Reads the Copilot credential in the vault of the agent in `bundle` through `ouro vault
-/// provider-credential`, which opens the vault with this machine's saved unlock (the keychain,
-/// or the sealed file that outlives it). It is how a Mac or Linux copy whose keychain lost v2's
-/// copy gets it back. `None` for an agent without a vault.
-#[cfg(unix)]
-pub(crate) fn unix_provider_vault(bundle: &Path) -> Option<Arc<ProviderVaultReader>> {
-    let (ouro, agent) = vault_cli(bundle)?;
-    Some(Arc::new(move || {
-        let mut cmd = Command::new(&ouro);
-        cmd.args(["vault", "provider-credential", "--agent", &agent]);
-        // 30 s, as the Windows reader: a first vault sync takes seconds (Ari's agents, 2026-12-23).
-        read_with_ouro(
-            &mut cmd,
-            Instant::now() + std::time::Duration::from_secs(30),
-        )
-    }))
-}
-
-/// Saves a Copilot credential in the vault of the agent in `bundle` through `ouro vault
-/// provider-credential --save-from /dev/stdin`, which writes it with this machine's saved unlock.
-/// `None` for an agent without a vault.
-#[cfg(unix)]
-pub(crate) fn unix_provider_vault_save(bundle: &Path) -> Option<Arc<ProviderVaultSaver>> {
-    let (ouro, agent) = vault_cli(bundle)?;
-    Some(Arc::new(move |secret: &str| {
-        let mut cmd = Command::new(&ouro);
-        cmd.args([
-            "vault",
-            "provider-credential",
-            "--agent",
-            &agent,
-            "--save-from",
-            "/dev/stdin",
-        ]);
-        // 30 s, as the read: a first vault sync takes seconds (Ari's agents, 2026-12-23).
-        save_with_ouro(
-            &mut cmd,
-            secret,
-            Instant::now() + std::time::Duration::from_secs(30),
-        )
-    }))
-}
-
-/// Runs `ouro vault provider-credential --save-from` with `secret` on its stdin. Only its `code:`
-/// line and the vault's answer are kept from what it says on stderr.
-#[cfg(unix)]
-fn save_with_ouro(cmd: &mut Command, secret: &str, deadline: Instant) -> Result<(), String> {
-    let input = Zeroizing::new(secret.as_bytes().to_vec());
-    let out = output_fed_until(cmd, Some(input), &|| Instant::now() >= deadline).map_err(|e| {
-        format!(
-            "`ouro vault provider-credential --save-from` did not complete ({})",
-            e.kind()
-        )
-    })?;
-    if out.status.success() {
-        return Ok(());
-    }
-    Err(refusal(
-        &out.stderr,
-        "`ouro vault provider-credential --save-from`",
-        "save v2's credential to the vault",
-    ))
-}
-
-/// Runs `ouro vault provider-credential` and reads the Copilot credential it prints to the pipe.
-/// Only its `code:` line and the vault's answer are kept from what it says on stderr.
-#[cfg(unix)]
-fn read_with_ouro(cmd: &mut Command, deadline: Instant) -> ProviderVaultRead {
-    let out = output_by(cmd, Some(deadline)).map_err(|e| {
-        format!(
-            "`ouro vault provider-credential` did not complete ({})",
-            e.kind()
-        )
-    })?;
-    let bytes = Zeroizing::new(out.stdout);
-    if out.status.success() && bytes.first() == Some(&b'{') {
-        let raw = std::str::from_utf8(&bytes)
-            .map_err(|_| "`ouro vault provider-credential` returned invalid data")?
-            .trim();
-        ouro_providers::CopilotConfig::from_credential_str(raw)
+/// The Copilot credential in an agent's own vault, read and saved with this machine's saved
+/// unlock. It is how a machine whose keychain lost v2's copy gets it back.
+pub(crate) fn provider_vault(
+    vault: AgentVault,
+) -> (Arc<ProviderVaultReader>, Arc<ProviderVaultSaver>) {
+    // 30 s: a first vault sync takes seconds (Ari's agents, 2026-12-23).
+    const WAIT: std::time::Duration = std::time::Duration::from_secs(30);
+    let keep = vault.clone();
+    let read = move || {
+        let Some(text) = vault.within(WAIT, |v| v.copilot_credential())? else {
+            return Ok(None);
+        };
+        ouro_providers::CopilotConfig::from_credential_str(&text)
             .map_err(|_| "the vault holds an invalid Copilot credential")?;
-        return Ok(Some(Zeroizing::new(raw.into())));
-    }
-    if said_code(&out.stderr).as_deref() == Some("provider-item-missing") {
-        return Ok(None);
-    }
-    Err(refusal(
-        &out.stderr,
-        "`ouro vault provider-credential`",
-        "read this agent's vault",
-    ))
+        Ok(Some(text))
+    };
+    let save = move |secret: &str| {
+        let secret = Zeroizing::new(secret.to_owned());
+        Ok(keep.within(WAIT, move |v| v.save_copilot_credential(&secret))?)
+    };
+    (Arc::new(read), Arc::new(save))
 }
 
-#[cfg(all(test, unix))]
+#[cfg(test)]
 #[test]
 #[allow(clippy::unwrap_used)]
-fn ouro_saves_what_it_is_fed_or_says_why_it_could_not() {
-    let dir = tempfile::tempdir().unwrap();
-    let got = dir.path().join("got");
-    let save = |script: &str| {
-        let mut cmd = Command::new("sh");
-        cmd.args(["-c", script, "ouro", got.to_str().unwrap()]);
-        save_with_ouro(
-            &mut cmd,
-            r#"{"token":"gho_synthetic_saved"}"#,
-            Instant::now() + std::time::Duration::from_secs(10),
-        )
-    };
-    save(r#"cat > "$1""#).unwrap();
-    assert_eq!(
-        std::fs::read_to_string(&got).unwrap(),
-        r#"{"token":"gho_synthetic_saved"}"#
-    );
-    let refused =
-        save("echo 'gho_leaked' >&2; echo 'code: vault-write-failed' >&2; exit 1").unwrap_err();
-    assert!(refused.contains("(vault-write-failed)"));
-    assert!(!refused.contains("gho_leaked"), "only the code is kept");
-    assert!(
-        save("echo 'code: unknown-door' >&2; exit 1")
-            .unwrap_err()
-            .contains("ouro self-update")
-    );
-    assert!(save("exit 1").unwrap_err().contains("could not save"));
-}
+fn a_copilot_credential_goes_to_the_agents_vault_and_comes_back() {
+    let home = tempfile::tempdir().unwrap();
+    let server = ouro_vault::stand_in::StandIn::start("ada@ouro.bot", "open sesame");
+    let (read, save) = provider_vault(server.vault(home.path(), "ada"));
+    assert_eq!(read(), Ok(None));
+    save(r#"{"githubToken":"synthetic","baseUrl":"https://copilot.invalid"}"#).unwrap();
+    let kept = read().unwrap().unwrap();
+    let kept = ouro_providers::CopilotConfig::from_credential_str(&kept).unwrap();
+    assert_eq!(kept.base_url, "https://copilot.invalid");
+    assert!(save("{}").unwrap_err().contains("has no token"));
 
-#[cfg(all(test, unix))]
-#[test]
-#[allow(clippy::unwrap_used)]
-fn ouro_hands_on_the_vaults_copilot_credential_or_why_it_could_not() {
-    let read = |script: &str| {
-        let mut cmd = Command::new("sh");
-        cmd.args(["-c", script]);
-        read_with_ouro(
-            &mut cmd,
-            Instant::now() + std::time::Duration::from_secs(10),
-        )
-    };
-    let found = read(r#"printf '{"githubToken":"gho_synthetic"}'"#).unwrap();
-    assert_eq!(
-        found.as_deref().map(String::as_str),
-        Some(r#"{"githubToken":"gho_synthetic"}"#)
+    let locked = ouro_vault::AgentVault::at(
+        ouro_vault::Unlocks::in_one_store(home.path().into(), ouro_vault::StoreKind::PlaintextFile),
+        ouro_vault::Address::new("bob", Some(&server.url), "bob@ouro.bot"),
     );
-    assert_eq!(
-        read("echo 'no credentials stored' >&2; echo 'code: provider-item-missing' >&2; exit 1")
-            .unwrap(),
-        None
-    );
-    let refused =
-        read("echo 'gho_leaked in a message' >&2; echo 'code: vault-read-failed' >&2; exit 1")
-            .unwrap_err();
-    assert!(refused.contains("(vault-read-failed)"));
-    assert!(!refused.contains("gho_leaked"), "only the code is kept");
-    for (line, answer) in [
-        (
-            "vault login for a@b.c failed: HTTP 429 Too many login requests",
-            "HTTP 429 (too many requests)",
-        ),
-        (
-            "vault login for a@b.c failed: HTTP 502 you sent password=hunter2",
-            "HTTP 502",
-        ),
-        (
-            "vault login for a@b.c failed: username or password is incorrect (the saved one)",
-            "username or password is incorrect (the saved one)",
-        ),
-        (
-            "Ouro credential vault is locked on this machine for a.",
-            "the vault is locked on this machine",
-        ),
-    ] {
-        let refused = read(&format!(
-            "echo '{line}' >&2; echo 'code: vault-read-failed' >&2; exit 1"
-        ))
-        .unwrap_err();
-        assert!(
-            refused.ends_with(&format!("(vault-read-failed): {answer}")),
-            "{refused}"
-        );
-    }
-    // The second is what 0.1.0-alpha.2601 says.
-    for old in [
-        "code: unknown-door",
-        "Usage: ouro vault create|replace|recover|unlock|status [--agent <name>]\ncode: usage",
-    ] {
-        let said = read(&format!("echo '{old}' >&2; exit 1")).unwrap_err();
-        assert!(said.contains("update it with `ouro self-update`"), "{said}");
-    }
-    // Its launcher's words on a machine with no Node.
-    assert_eq!(
-        read("echo 'ouro needs Node 22 or newer, but found: no node on PATH.' >&2; exit 1")
-            .unwrap_err(),
-        "`ouro` can't start: it needs Node 22 or newer, and none was found"
-    );
-    assert!(read("exit 1").unwrap_err().contains("could not read"));
+    let (read, save) = provider_vault(locked);
     assert!(
-        read(r#"printf '{"other":1}'"#)
+        read()
             .unwrap_err()
-            .contains("invalid Copilot credential")
+            .contains("ouro vault unlock --agent bob")
     );
+    assert!(save("synthetic").is_err());
 }
 
 #[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
@@ -794,276 +570,6 @@ impl ReadOnlyProviderVault {
         *last = Some((Instant::now(), as_of, result.clone()));
         result
     }
-}
-
-#[cfg(windows)]
-const VAULT_ORIGIN: &str = "https://vault.ouro.bot";
-
-#[cfg(windows)]
-fn dpapi_unlock(
-    email: &str,
-    system: &std::path::Path,
-    deadline: Instant,
-) -> Result<Zeroizing<Vec<u8>>, String> {
-    use sha2::{Digest, Sha256};
-    use std::io::{ErrorKind, Read};
-
-    // Same CurrentUser slot written by `ouro vault unlock --store windows-dpapi`.
-    let digest = format!("{:x}", Sha256::digest(format!("{VAULT_ORIGIN}:{email}")));
-    let file = std::env::var_os("LOCALAPPDATA")
-        .map(std::path::PathBuf::from)
-        .filter(|path| path.is_absolute())
-        .ok_or("Windows user profile is not loaded")?
-        .join("Ouro/vault-unlock")
-        .join(format!("{}.dpapi", &digest[..24]));
-    let mut ciphertext = Zeroizing::new(Vec::new());
-    std::fs::File::open(file)
-        .and_then(|file| file.take(64 * 1024 + 1).read_to_end(&mut ciphertext))
-        .map_err(|e| {
-            if e.kind() == ErrorKind::NotFound {
-                "provision the agent's Windows vault unlock under the account running this copy"
-            } else {
-                "the Windows vault unlock file cannot be read"
-            }
-        })?;
-    if ciphertext.is_empty() || ciphertext.len() > 64 * 1024 {
-        return Err("invalid Windows vault unlock file".into());
-    }
-    dpapi_unprotect(system, ciphertext, deadline)
-}
-
-#[cfg(windows)]
-fn dpapi_unprotect(
-    system: &std::path::Path,
-    ciphertext: Zeroizing<Vec<u8>>,
-    deadline: Instant,
-) -> Result<Zeroizing<Vec<u8>>, String> {
-    use base64::Engine;
-    const SCRIPT: &str = r#"
-$ErrorActionPreference = 'Stop'
-Add-Type -AssemblyName System.Security
-$blob = [Convert]::FromBase64String([Console]::In.ReadToEnd())
-$secret = [Security.Cryptography.ProtectedData]::Unprotect($blob, $null, [Security.Cryptography.DataProtectionScope]::CurrentUser)
-try { [Console]::Out.Write([Convert]::ToBase64String($secret)) }
-finally { [Array]::Clear($secret, 0, $secret.Length) }
-"#;
-    // PowerShell keeps the daemon's environment: with it cleared, Windows CI saw it never finish.
-    let mut cmd = Command::new(system.join("System32/WindowsPowerShell/v1.0/powershell.exe"));
-    cmd.args(["-NoProfile", "-NonInteractive", "-Command", SCRIPT])
-        .current_dir(system);
-    let output = output_before(&mut cmd, deadline, 64 * 1024, ciphertext).map_err(|e| {
-        format!(
-            "Windows DPAPI could not read the vault unlock ({})",
-            e.kind()
-        )
-    })?;
-    let bytes = Zeroizing::new(output.stdout);
-    if !output.status.success() {
-        return Err("Windows DPAPI could not open the vault unlock for this user".into());
-    }
-    let mut decoded = Zeroizing::new(Vec::new());
-    base64::engine::general_purpose::STANDARD
-        .decode_vec(&*bytes, &mut decoded)
-        .map_err(|_| "Windows DPAPI returned an invalid unlock")?;
-    if decoded.is_empty() {
-        return Err("Windows DPAPI returned an empty unlock".into());
-    }
-    Ok(decoded)
-}
-
-#[cfg(windows)]
-pub(crate) fn windows_provider_vault(
-    bundle: &ouro_mind::Bundle,
-) -> Option<Arc<ProviderVaultReader>> {
-    let email = bundle.agent.vault.email.clone()?;
-    let home = ouro_mind::user_home_dir()?;
-    let agent = bundle
-        .root()
-        .file_name()?
-        .to_str()?
-        .strip_suffix(".ouro")?
-        .to_owned();
-    if !agent.starts_with(|c: char| c.is_ascii_lowercase() || c.is_ascii_digit())
-        || !agent.bytes().all(|c| {
-            c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, b'.' | b'_' | b'-')
-        })
-        || agent.ends_with('-')
-        || email != format!("{agent}@ouro.bot")
-        || bundle
-            .agent
-            .vault
-            .server_url
-            .as_deref()
-            .is_some_and(|url| url.trim_end_matches('/') != VAULT_ORIGIN)
-        || home
-            .join("AgentBundles")
-            .join(format!("{agent}.ouro"))
-            .canonicalize()
-            .ok()?
-            != bundle.root().canonicalize().ok()?
-    {
-        return None;
-    }
-
-    Some(Arc::new(move || {
-        let system = std::env::var_os("SystemRoot")
-            .map(std::path::PathBuf::from)
-            .filter(|path| path.is_absolute())
-            .ok_or("Windows SystemRoot is unavailable")?;
-        let program_files = std::env::var_os("ProgramFiles")
-            .map(std::path::PathBuf::from)
-            .filter(|path| path.is_absolute())
-            .ok_or("Windows Program Files is unavailable")?
-            .canonicalize()
-            .map_err(|_| "Windows Program Files is unavailable")?;
-        let installed = program_files
-            .join("Ouro")
-            .canonicalize()
-            .and_then(|path| {
-                if path.starts_with(&program_files) {
-                    Ok(path)
-                } else {
-                    Err(std::io::ErrorKind::PermissionDenied.into())
-                }
-            })
-            .map_err(|_| "install the Ouro provider vault reader in Program Files")?;
-        // Never start a bundle's program, or resolve one by the child's working directory or PATH.
-        let file = |path: std::path::PathBuf, under: &std::path::Path| {
-            path.canonicalize()
-                .ok()
-                .filter(|p| p.starts_with(under) && p.is_file())
-                .ok_or("installed Windows provider reader or Node.js could not be located")
-        };
-        let node = file(program_files.join("nodejs/node.exe"), &program_files)?;
-        let helper = file(
-            installed.join("node_modules/@ouro.bot/cli/dist/repertoire/v2-provider-vault.js"),
-            &installed,
-        )?;
-        let deadline = Instant::now() + std::time::Duration::from_secs(30);
-        let unlock = dpapi_unlock(&email, &system, deadline)?;
-        read_with_node(&node, &helper, &agent, &installed, &home, unlock, deadline)
-    }))
-}
-
-/// Starts the installed Node reader for `agent` with the vault unlock on stdin, and reads back
-/// the Copilot credential it prints. It keeps the daemon's environment, like the DPAPI
-/// PowerShell, without the variables that make Node load code before the reader runs.
-#[cfg(windows)]
-fn read_with_node(
-    node: &std::path::Path,
-    helper: &std::path::Path,
-    agent: &str,
-    installed: &std::path::Path,
-    home: &std::path::Path,
-    unlock: Zeroizing<Vec<u8>>,
-    deadline: Instant,
-) -> ProviderVaultRead {
-    let mut cmd = Command::new(node);
-    cmd.arg("--no-global-search-paths")
-        .arg(helper)
-        .arg(agent)
-        .current_dir(installed)
-        .env_remove("NODE_OPTIONS")
-        .env_remove("NODE_PATH")
-        .env("USERPROFILE", home);
-    let result = output_before(&mut cmd, deadline, 64 * 1024, unlock).map_err(|e| {
-        format!(
-            "Windows provider vault reader did not complete ({})",
-            e.kind()
-        )
-    })?;
-    let bytes = Zeroizing::new(result.stdout);
-    match result.status.code() {
-        Some(0) if bytes.first() == Some(&b'{') => {
-            let raw =
-                std::str::from_utf8(&bytes).map_err(|_| "vault reader returned invalid data")?;
-            ouro_providers::CopilotConfig::from_credential_str(raw)
-                .map_err(|_| "vault holds an invalid Copilot credential")?;
-            Ok(Some(Zeroizing::new(raw.into())))
-        }
-        Some(3) if bytes.is_empty() => Ok(None),
-        Some(4) if bytes.is_empty() => Err("the saved Windows vault unlock was rejected".into()),
-        Some(5) if bytes.is_empty() => {
-            Err("this vault login is not supported by the Windows reader".into())
-        }
-        _ => {
-            Err("Windows provider vault reader refused or could not read this agent's vault".into())
-        }
-    }
-}
-
-/// The daemon's whole Windows read, with a stand-in for the packaged reader: DPAPI opens the
-/// unlock, and the runner's own Node, at the same Program Files path, gets it over the pipes.
-/// A child that can't start or finish with the daemon's environment fails here, not on a box.
-#[cfg(all(test, windows))]
-#[test]
-#[allow(clippy::unwrap_used)]
-fn node_reads_the_dpapi_unlock_through_pipes_with_the_daemons_environment() {
-    let system = std::path::PathBuf::from(std::env::var_os("SystemRoot").unwrap());
-    let mut protect = Command::new(system.join("System32/WindowsPowerShell/v1.0/powershell.exe"));
-    protect.args([
-        "-NoProfile",
-        "-NonInteractive",
-        "-Command",
-        r#"
-$ErrorActionPreference = 'Stop'
-Add-Type -AssemblyName System.Security
-$payload = [Text.Encoding]::UTF8.GetBytes([Console]::In.ReadToEnd())
-$blob = [Security.Cryptography.ProtectedData]::Protect($payload, $null, [Security.Cryptography.DataProtectionScope]::CurrentUser)
-[Console]::Out.Write([Convert]::ToBase64String($blob))
-"#,
-    ]);
-    let fixture = b"synthetic vault unlock";
-    let sealed = output_before(
-        &mut protect,
-        // Not what is tested: on a busy runner PowerShell once took over 30 seconds to start. Lane
-        // new-mac-installs-its-own-tools chose five minutes on 2026-12-24, only to end a hang.
-        Instant::now() + std::time::Duration::from_secs(300),
-        64 * 1024,
-        Zeroizing::new(fixture.to_vec()),
-    )
-    .unwrap();
-    assert!(sealed.status.success());
-
-    let dir = tempfile::tempdir().unwrap();
-    let helper = dir.path().join("v2-provider-vault.js");
-    std::fs::write(
-        &helper,
-        r#"const parts = []
-process.stdin.on("data", d => parts.push(d)).on("end", () => {
-  if (Buffer.concat(parts).toString() !== "synthetic vault unlock" || process.argv[2] !== "fresh-copy") {
-    process.exitCode = 3
-    return
-  }
-  process.stdout.write(JSON.stringify({ githubToken: "gho_synthetic", baseUrl: "https://copilot-api.example.test" }))
-})
-"#,
-    )
-    .unwrap();
-    let program_files = std::path::PathBuf::from(std::env::var_os("ProgramFiles").unwrap());
-    let node = program_files.join("nodejs/node.exe");
-    assert!(
-        node.is_file(),
-        "the runner has no Node at {}",
-        node.display()
-    );
-
-    // The daemon gives one read 30 seconds for DPAPI and Node together.
-    let deadline = Instant::now() + std::time::Duration::from_secs(30);
-    let unlock = dpapi_unprotect(&system, Zeroizing::new(sealed.stdout), deadline).unwrap();
-    let home = std::path::PathBuf::from(std::env::var_os("USERPROFILE").unwrap());
-    let read = read_with_node(
-        &node,
-        &helper,
-        "fresh-copy",
-        dir.path(),
-        &home,
-        unlock,
-        deadline,
-    )
-    .unwrap()
-    .unwrap();
-    assert!(read.contains("gho_synthetic"));
 }
 
 impl CredentialManager {

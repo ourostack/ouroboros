@@ -4,6 +4,7 @@ members = [
     "crates/ouro-core",
     "crates/ouro-arc",
     "crates/ouro-mind",
+    "crates/ouro-vault",
     "crates/ouro-providers",
     "crates/ouro-sandbox",
     "crates/ouro-mcp",
@@ -53,6 +54,7 @@ windows-sys = "0.61"
 ouro-core = { path = "crates/ouro-core" }
 ouro-arc = { path = "crates/ouro-arc" }
 ouro-mind = { path = "crates/ouro-mind" }
+ouro-vault = { path = "crates/ouro-vault" }
 ouro-providers = { path = "crates/ouro-providers" }
 ouro-sandbox = { path = "crates/ouro-sandbox" }
 ouro-mcp = { path = "crates/ouro-mcp" }

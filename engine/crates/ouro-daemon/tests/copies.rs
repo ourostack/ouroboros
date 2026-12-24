@@ -13,7 +13,8 @@ use ouro_core::{
 use ouro_daemon::credentials::CredentialManager;
 use ouro_daemon::hands::mcp_client::{McpClientTools, McpEntryTransport, McpServerEntry};
 use ouro_daemon::heart::copies::{
-    COPIES_ONE_MACHINE, COPIES_TOO_FEW, Copies, For, Here, Place, health, report, report_at,
+    AskVault, COPIES_ONE_MACHINE, COPIES_TOO_FEW, Copies, For, Here, Place, health, report,
+    report_at,
 };
 use ouro_daemon::{
     BackgroundScheduler, ControlConfig, ControlServer, Daemon, SchedulerConfig, SyntheticModel,
@@ -159,7 +160,7 @@ struct World {
     mcp_limit: Option<Duration>,
     /// What the copies' schedulers still do.
     ticks: Mutex<Vec<JoinHandle<()>>>,
-    vault: Option<(PathBuf, Vec<String>)>,
+    vault: Option<AskVault>,
 }
 
 struct Copy {
@@ -958,7 +959,6 @@ fn waits_until_it_can_hear(
 }
 
 fn start_for(w: &mut World, machine: &'static str) -> Copy {
-    #[cfg(unix)]
     if w.dir.path().join("vault").exists() {
         return start_with_vault(w, machine);
     }
@@ -1031,7 +1031,6 @@ fn work_waits_for_its_machine_while_the_remote_is_out_of_reach() {
 
 /// The second machine starts for the first time with no key, and the vault refuses it one.
 #[test]
-#[cfg(unix)]
 fn work_waits_for_its_machine_while_the_vault_is_locked() {
     let locked = |w: &World| w.dir.path().join("vault/locked");
     waits_until_it_can_hear(
@@ -1393,31 +1392,32 @@ fn a_run_cut_off_here_and_finished_by_another_copy_is_not_gone_on_with() {
     assert!(cut_off().iter().all(|(key, _)| *key != ran.key));
 }
 
-/// A made-up agent's vault, and an `ouro` that treats it as `ouro vault copies-key` does.
-#[cfg(unix)]
-fn vault(w: &World) -> (PathBuf, Vec<String>) {
-    let script = r#"
-cd "$0" && [ ! -e locked ] || exit 1
-echo asked >> asked
-[ -e vault ] || cat "$1/state/copies.key" > vault 2>/dev/null || head -c 32 /dev/urandom | base64 > vault
-cat vault > "$1/state/copies.key""#;
+/// A made-up agent's vault: a folder with the key it holds, a line for each time it was asked,
+/// and `locked` while it answers nobody.
+fn vault(w: &World) -> AskVault {
     let dir = w.dir.path().join("vault");
     std::fs::create_dir_all(&dir).unwrap();
-    let dir = dir.to_str().unwrap().to_string();
-    ("sh".into(), vec!["-c".into(), script.into(), dir])
+    Arc::new(move |here, _| {
+        if dir.join("locked").exists() {
+            return Err("locked".into());
+        }
+        let asked = std::fs::read_to_string(dir.join("asked")).unwrap_or_default();
+        std::fs::write(dir.join("asked"), format!("{asked}asked\n")).unwrap();
+        let kept = dir.join("vault");
+        if !kept.exists() {
+            let fresh = format!("{}A=", "C".repeat(42));
+            std::fs::write(&kept, here.unwrap_or(&fresh)).unwrap();
+        }
+        Ok(std::fs::read_to_string(kept).unwrap().into())
+    })
 }
 
-/// Starts `machine` with its bundle as the vault command's last word.
-#[cfg(unix)]
 fn start_with_vault(w: &mut World, machine: &'static str) -> Copy {
-    let (sh, mut args) = vault(w);
-    args.push(w.root(machine).to_str().unwrap().into());
-    w.vault = Some((sh, args));
+    w.vault = Some(vault(w));
     w.start(machine)
 }
 
 #[test]
-#[cfg(unix)]
 fn a_new_copy_gets_the_key_from_the_vault_before_it_does_anything() {
     let mut w = World::new();
     for machine in ["mini", "studio"] {
@@ -1435,14 +1435,13 @@ fn a_new_copy_gets_the_key_from_the_vault_before_it_does_anything() {
 }
 
 #[test]
-#[cfg(unix)]
 fn a_vault_out_of_reach_at_first_is_asked_again_and_its_key_wins() {
     let mut w = World::new();
     // Notes are dated by git, so this test runs at the real time.
     w.clock = Arc::new(ManualClock::new(
         std::time::UNIX_EPOCH.elapsed().unwrap().as_millis() as u64,
     ));
-    let own = format!("{}=", "B".repeat(43));
+    let own = format!("{}A=", "B".repeat(42));
     std::fs::write(w.root("studio").join("state/copies.key"), own).unwrap();
     let a = start_with_vault(&mut w, "mini");
     w.pass(2 * MINUTE, &[&a]);

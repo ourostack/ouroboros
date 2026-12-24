@@ -128,10 +128,28 @@ dependencies = [
 ]
 
 [[package]]
+name = "block-padding"
+version = "0.3.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a8894febbff9f758034a5b8e12d87918f56dfc64a8e1fe757d65e29041538d93"
+dependencies = [
+ "generic-array",
+]
+
+[[package]]
 name = "bytes"
 version = "1.12.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "776dfebd015e2d8732c684a2c71003674ccb49457b539b9e82151ba38e96dd7c"
+
+[[package]]
+name = "cbc"
+version = "0.1.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "26b52a9543ae338f279b96b0b9fed9c8093744685043739079ce85cd58f289a6"
+dependencies = [
+ "cipher",
+]
 
 [[package]]
 name = "cc"
@@ -699,6 +717,7 @@ version = "0.1.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "879f10e63c20629ecabbb64a8010319738c66a5cd0c29b02d63d272b03751d01"
 dependencies = [
+ "block-padding",
  "generic-array",
 ]
 
@@ -869,6 +888,7 @@ dependencies = [
  "ouro-mcp",
  "ouro-mind",
  "ouro-providers",
+ "ouro-vault",
  "rusqlite",
  "serde",
  "serde_json",
@@ -911,13 +931,14 @@ dependencies = [
  "ouro-sandbox",
  "ouro-sense-host",
  "ouro-sense-sdk",
+ "ouro-vault",
  "regex",
  "rusqlite",
  "sense-a2a",
  "sense-teams",
  "serde",
  "serde_json",
- "sha1",
+ "sha1 0.10.7",
  "sha2 0.10.9",
  "tempfile",
  "thiserror",
@@ -1055,6 +1076,29 @@ dependencies = [
  "serde_json",
  "tempfile",
  "thiserror",
+]
+
+[[package]]
+name = "ouro-vault"
+version = "0.1.0"
+dependencies = [
+ "aes",
+ "base64",
+ "cbc",
+ "getrandom 0.3.4",
+ "jiff",
+ "ouro-core",
+ "ouro-vault",
+ "rand 0.10.5",
+ "ring",
+ "rsa",
+ "serde_json",
+ "sha1 0.11.0",
+ "tempfile",
+ "tiny_http",
+ "ureq",
+ "url",
+ "zeroize",
 ]
 
 [[package]]
@@ -1427,6 +1471,7 @@ dependencies = [
  "libc",
  "ouro-core",
  "ouro-sense-sdk",
+ "ouro-vault",
  "serde",
  "serde_json",
  "sha2 0.10.9",
@@ -1549,7 +1594,7 @@ dependencies = [
  "rustls",
  "serde",
  "serde_json",
- "sha1",
+ "sha1 0.10.7",
  "tempfile",
  "tungstenite",
  "ureq",
@@ -1630,6 +1675,17 @@ dependencies = [
  "cfg-if",
  "cpufeatures 0.2.17",
  "digest 0.10.7",
+]
+
+[[package]]
+name = "sha1"
+version = "0.11.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "aacc4cc499359472b4abe1bf11d0b12e688af9a805fa5e3016f9a386dc2d0214"
+dependencies = [
+ "cfg-if",
+ "cpufeatures 0.3.2",
+ "digest 0.11.3",
 ]
 
 [[package]]
@@ -1817,7 +1873,7 @@ dependencies = [
  "httparse",
  "log",
  "rand 0.9.5",
- "sha1",
+ "sha1 0.10.7",
  "thiserror",
 ]
 

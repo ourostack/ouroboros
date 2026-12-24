@@ -105,7 +105,7 @@ python3 engine/tools/check-dag.py
 node scripts/validate-v2-plugins.mjs && node scripts/validate-v2-plugins.mjs --self-test
 ```
 
-Repo map: `engine/` (v2: 15 crates in `engine/crates/`, 7 senses in `engine/senses/`, native companions in `engine/apps/`), `plugins/` (pinned Agent Plugins 1.0), `src/` (v1), `packages/ouro.bot/`, `actions/`, `skills/` and `docs/`. Which part does what, organ by organ, is in [`ARCHITECTURE.md`](ARCHITECTURE.md#anatomy). House rules are in [`AGENTS.md`](AGENTS.md).
+Repo map: `engine/` (v2: 16 crates in `engine/crates/`, 7 senses in `engine/senses/`, native companions in `engine/apps/`), `plugins/` (pinned Agent Plugins 1.0), `src/` (v1), `packages/ouro.bot/`, `actions/`, `skills/` and `docs/`. Which part does what, organ by organ, is in [`ARCHITECTURE.md`](ARCHITECTURE.md#anatomy). House rules are in [`AGENTS.md`](AGENTS.md).
 
 ## Read next
 

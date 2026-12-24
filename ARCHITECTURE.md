@@ -18,7 +18,7 @@ An Ouroboros agent is built like a creature, and the code is laid out the same w
 | **reflexes** | Checks that catch a problem before the mind has to think | While running: `LoopBreaker` (`ouro-core`), the policy and approval gate, the non-LLM `/pause` (`ouro-sense-host`). Before merge: `ouro-sim`, `ouro-eval`, `engine/tools/check-dag.py`, the `provider-contract.yml` and `trust-canary` canaries | the nerves audit, `npm test` |
 | **proprioception** | Its sense of its own body: which of its sessions are running and who is waiting | `ouro-daemon/src/proprioception/`: the now board every turn carries (its records in `ouro-arc` and `ouro-mind` `now.rs`), steering, which hands one session's guidance to another, and `inner`, the heartbeat's sense of what is waiting, failing or due | — |
 
-`ouro-daemon` is what is left once the organs are named: it opens a bundle, joins the organs, keeps credentials and serves the doors (the Control API, and MCP and ACP through `ouro-mcp`). `ouro-cli` is the `ouro-v2` command. `ouro-core` and `ouro-sandbox` are the bones every organ stands on: message types, the turn loop, policy and the sandbox. v1's `heart/` also holds its turn loop, providers, daemon, MCP server and terminal UI; v2 keeps the heart to the beat.
+`ouro-daemon` is what is left once the organs are named: it opens a bundle, joins the organs, keeps credentials and serves the doors (the Control API, and MCP and ACP through `ouro-mcp`). `ouro-cli` is the `ouro-v2` command. `ouro-vault` reads and writes the agent's own vault for the daemon, the command and the a2a sense. `ouro-core` and `ouro-sandbox` are the bones every organ stands on: message types, the turn loop, policy and the sandbox. v1's `heart/` also holds its turn loop, providers, daemon, MCP server and terminal UI; v2 keeps the heart to the beat.
 
 The names describe; they never gate. `check-dag.py` checks which crate may depend on which, never an organ's name.
 
@@ -411,7 +411,7 @@ The serpent guide:
 
 Top-level repo layout:
 
-- `engine/` — the Rust v2 multi-crate workspace (22 crates: 15 core/SDK/CLI/verification crates + 7 isolated senses, plus native Apple/Windows Ouro HX companions in `engine/apps/` and `Dockerfile.v2`)
+- `engine/` — the Rust v2 multi-crate workspace (23 crates: 16 core/SDK/CLI/verification crates + 7 isolated senses, plus native Apple/Windows Ouro HX companions in `engine/apps/` and `Dockerfile.v2`)
 - `plugins/` — pinned Agent Plugins 1.0 catalog (`marketplace.json`, `ouroboros-agent`, and extracted vertical packages)
 - `src/` — the shipping v1 TypeScript harness code (`arc`, `heart`, `mind`, `repertoire`, `senses`, `nerves`; see [Anatomy](#anatomy))
 - `actions/` — Ouro Actions single-source door declarations and generated manifests

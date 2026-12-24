@@ -18,6 +18,7 @@ regex.workspace = true
 ouro-mcp.workspace = true
 ouro-sense-host.workspace = true
 ouro-sense-sdk.workspace = true
+ouro-vault.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
@@ -35,6 +36,7 @@ zeroize.workspace = true
 uds_windows.workspace = true
 
 [dev-dependencies]
+ouro-vault = { workspace = true, features = ["stand-in"] }
 rusqlite.workspace = true
 # The copies' tests build each Teams and A2A message, and seal each A2A reply, with the senses'
 # own code, so what they count is what a person or a peer would see.

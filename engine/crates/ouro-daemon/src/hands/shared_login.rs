@@ -1,11 +1,9 @@
-//! `shared_login`: the logins the agent's people share with it in Bitwarden. `ouro vault
-//! shared-login` reads them, so v1's client is the only one; this runs it and hands on its words.
+//! `shared_login`: the logins the agent's people share with it in Bitwarden, read with the
+//! account in the agent's own vault.
 
-use ouro_core::ouro_cli::{output_until, vault_cli};
 use ouro_core::{CancelToken, Effect, ToolContext, ToolDescriptor, Trust};
 use serde_json::{Value, json};
 use std::path::Path;
-use std::process::Command;
 
 pub(super) fn descriptor() -> ToolDescriptor {
     ToolDescriptor::new(
@@ -33,68 +31,21 @@ pub(super) fn run(
             ctx.trust
         ));
     }
-    let (ouro, agent) = vault_cli(bundle).ok_or(
+    let vault = ouro_vault::AgentVault::of(bundle).ok_or(
         "this agent has no vault, so it has no Bitwarden account to read shared logins with",
     )?;
-    let mut command = Command::new(ouro);
-    command.args(["vault", "shared-login", "--agent", &agent]);
-    ask(command, input, cancel)
+    let login = input["login"]
+        .as_str()
+        .unwrap_or_default()
+        .trim()
+        .to_owned();
+    Ok(vault.until(&|| cancel.is_cancelled(), move |v| v.shared_login(&login))?)
 }
 
-fn ask(mut ouro: Command, input: &Value, cancel: &CancelToken) -> Result<String, String> {
-    let login = input["login"].as_str().unwrap_or_default().trim();
-    if !login.is_empty() {
-        ouro.args(["--item", login]);
-    }
-    let out = output_until(&mut ouro, &|| cancel.is_cancelled())
-        .map_err(|e| super::tools::harness_gap(format!("`ouro vault shared-login`: {e}")))?;
-    let said = |bytes: &[u8]| String::from_utf8_lossy(bytes).trim().to_string();
-    if out.status.success() {
-        Ok(said(&out.stdout))
-    } else {
-        Err(said(&out.stderr))
-    }
-}
-
-#[cfg(all(test, unix))]
+#[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
-
-    fn sh(script: &str) -> Command {
-        let mut command = Command::new("sh");
-        command.args(["-c", script, "ouro"]);
-        command
-    }
-
-    #[test]
-    fn it_hands_on_what_ouro_says_and_why_it_failed() {
-        let on = CancelToken::new();
-        let echo = || sh(r#"echo "asked:$*""#);
-        assert_eq!(ask(echo(), &json!({"login": " "}), &on).unwrap(), "asked:");
-        assert_eq!(
-            ask(echo(), &json!({"login": "my bank"}), &on).unwrap(),
-            "asked:--item my bank"
-        );
-        let failed = sh("echo part; echo 'No shared login matches' >&2; exit 1");
-        assert_eq!(
-            ask(failed, &json!({}), &on).unwrap_err(),
-            "No shared login matches"
-        );
-    }
-
-    #[test]
-    fn a_cancelled_turn_stops_it() {
-        let cancel = CancelToken::new();
-        let stop = cancel.clone();
-        std::thread::spawn(move || {
-            std::thread::sleep(std::time::Duration::from_millis(200));
-            stop.cancel();
-        });
-        let began = std::time::Instant::now();
-        assert!(ask(sh("sleep 60"), &json!({}), &cancel).is_err());
-        assert!(began.elapsed().as_secs() < 50);
-    }
 
     #[test]
     fn only_family_may_ask_and_an_agent_without_a_vault_is_told_so() {

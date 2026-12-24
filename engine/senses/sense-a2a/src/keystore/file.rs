@@ -99,14 +99,6 @@ fn parse_key_file(path: &Path, bytes: &[u8]) -> Result<KeyFileContent, KeyStoreE
     }
 }
 
-/// The seed in a key file's text, when it makes `did`.
-pub(crate) fn seed_for_did(text: &[u8], did: &str) -> Option<Zeroizing<[u8; 32]>> {
-    match parse_key_file(Path::new("the vault's copy"), text) {
-        Ok(KeyFileContent::Key { seed, did: made }) if made == did => Some(seed),
-        _ => None,
-    }
-}
-
 /// The outcome of [`move_key_file`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum KeyMove {
@@ -199,7 +191,7 @@ pub fn move_key_file(
 
 /// A key file's text for `seed`, in a buffer sized so it never reallocates and leaves a copy.
 /// What a key file holding `seed` says.
-pub(crate) fn key_file_text(seed: &[u8; 32]) -> Result<Zeroizing<Vec<u8>>, KeyStoreError> {
+fn key_file_text(seed: &[u8; 32]) -> Result<Zeroizing<Vec<u8>>, KeyStoreError> {
     let mut body = Zeroizing::new(Vec::with_capacity(512));
     serde_json::to_writer_pretty(
         &mut *body,

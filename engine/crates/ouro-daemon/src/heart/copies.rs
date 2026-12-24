@@ -45,7 +45,8 @@ use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
-use std::time::Duration;
+use std::time::{Duration, Instant};
+use zeroize::Zeroizing;
 
 mod calls;
 pub use calls::{Call, For, NoReceipt};
@@ -368,10 +369,14 @@ pub struct Place {
     pub name: String,
     /// The machine it runs on, as [`host_id`] tells it; empty when that can't be told.
     pub host: String,
-    /// With a vault, the command that puts its key for the notes in `state/copies.key`, making
-    /// the key first if the vault has none.
-    pub vault: Option<(PathBuf, Vec<String>)>,
+    /// With a vault, where the notes' key comes from.
+    pub vault: Option<AskVault>,
 }
+
+/// The vault's key for the notes, given the one this machine has, which the vault takes when it
+/// has none. It stops waiting for the vault once the last argument says so.
+pub type AskVault =
+    Arc<dyn Fn(Option<&str>, &dyn Fn() -> bool) -> Result<Zeroizing<String>, String> + Send + Sync>;
 
 /// `sync` is off in `agent.json` (or it can't be read), so this is the agent's only copy.
 pub const SYNC_OFF: &str = "sync_off";
@@ -402,9 +407,14 @@ impl Place {
             return Err(NO_REMOTE);
         }
         let machine = ouro_core::turn::local_machine_id().map_err(|_| NO_MACHINE_ID)?;
-        let vault = ouro_core::ouro_cli::vault_cli(bundle).map(|(ouro, name)| {
-            let args = ["vault", "copies-key", "--agent", &name].map(String::from);
-            (ouro, args.to_vec())
+        let vault = ouro_vault::AgentVault::of(bundle).map(|vault| -> AskVault {
+            Arc::new(move |here, stop| {
+                let here = here.map(|key| Zeroizing::new(key.to_owned()));
+                let ask = move |v: &ouro_vault::AgentVault| {
+                    v.copies_key(here.as_ref().map(|key| key.as_str()))
+                };
+                Ok(vault.until(stop, ask)?)
+            })
         });
         Ok(Self {
             bundle: bundle.to_path_buf(),
@@ -566,6 +576,25 @@ fn make_key(bundle: &Path) -> std::io::Result<()> {
     writeln!(file, "{}", BASE64.encode(bytes))
 }
 
+/// Puts the vault's key in place of the one here.
+fn take_key(bundle: &Path, vault: &AskVault, stop: &dyn Fn() -> bool) -> Result<(), String> {
+    use std::io::Write;
+    let path = bundle.join("state/copies.key");
+    let here = std::fs::read_to_string(&path).ok().map(Zeroizing::new);
+    let here = here.as_ref().map(|key| key.trim());
+    let key = vault(here, stop)?;
+    if here == Some(key.as_str()) {
+        return Ok(());
+    }
+    // A named temporary file is readable by its owner alone.
+    let write = || {
+        let mut file = tempfile::NamedTempFile::new_in(bundle.join("state"))?;
+        writeln!(file, "{}", *key)?;
+        file.persist(&path).map_err(|e| e.error)
+    };
+    write().map(drop).map_err(|e| e.to_string())
+}
+
 fn seal(note: &impl Serialize, key: &XChaCha20Poly1305) -> Option<String> {
     seal_bytes(&serde_json::to_vec(note).ok()?, key)
 }
@@ -701,7 +730,7 @@ impl Copies {
     /// a vault. The vault is asked at each start, and again while the key it gave is not the
     /// one another copy writes with.
     fn have_key(&self) -> Result<(), String> {
-        let Some((ouro, args)) = &self.place.vault else {
+        let Some(vault) = &self.place.vault else {
             return make_key(&self.place.bundle).map_err(|e| e.to_string());
         };
         let now = self.clock.now_ms();
@@ -719,9 +748,9 @@ impl Copies {
             ask
         };
         if ask {
-            let mut c = std::process::Command::new(ouro);
-            c.args(args);
-            let gave = run_until(c, None, VAULT_LIMIT, &self.stop).is_ok();
+            let end = Instant::now() + VAULT_LIMIT;
+            let stop = || self.stop.load(Ordering::SeqCst) || Instant::now() >= end;
+            let gave = take_key(&self.place.bundle, vault, &stop).is_ok();
             let now = self.clock.now_ms();
             let mut state = lock(&self.state);
             state.vault = Some((now, gave));

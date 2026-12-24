@@ -216,38 +216,30 @@ fn a_bundle_that_cannot_open_is_told_by_the_scheduled_fix() {
     assert_eq!(v["data"]["told"]["error"], "here's daemon isn't running");
 }
 
-/// An ssh or launchd run's `PATH` lacks the folder Node is in, which `ouro` needs to start.
+/// A Mac with only `ouro-v2` on it still learns whether the vault has a copy.
 #[cfg(unix)]
 #[test]
-fn the_vault_is_read_whatever_path_doctor_was_started_with() {
-    use std::os::unix::fs::PermissionsExt;
+fn the_vault_is_read_with_no_ouro_or_node_here() {
     let home = tempfile::tempdir().unwrap();
     let h = home.path();
+    let email = "here@synthetic.invalid";
+    let server = ouro_vault::stand_in::StandIn::start(email, "doctor fleet");
     let root = h.join("AgentBundles/here.ouro");
     let lane = json!({"provider": "github-copilot", "model": "m1"});
     write(
         &root.join("agent.json"),
         &json!({"name": "here", "outward": lane, "inner": lane,
-                "vault": {"email": "here@synthetic.invalid"}})
+                "vault": {"email": email, "serverUrl": server.url}})
         .to_string(),
     );
     write(&root.join("psyche/SOUL.md"), "I answer.");
-    let script = |path: &str, body: &str| {
-        let path = h.join(path);
-        write(&path, &format!("#!/bin/sh\n{body}\n"));
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
-    };
-    // The launcher's own words when it finds no Node; this Node says the vault has no copy.
-    script(
-        ".ouro-cli/bin/ouro",
-        "command -v synthetic-node >/dev/null || { echo 'ouro needs Node 22 or newer, but found: no node on PATH.' >&2; exit 1; }\nexec synthetic-node",
-    );
     let custody = || {
         let out = Command::new(env!("CARGO_BIN_EXE_ouro-v2"))
             .args(["doctor", "--probe", "--json", "--bundle"])
             .arg(&root)
             .env("HOME", h)
             .env("PATH", "/usr/bin:/bin")
+            .env("OURO_VAULT_UNLOCK_STORE", "plaintext-file")
             .env_remove("OURO_AGENT_HOME")
             .output()
             .unwrap();
@@ -259,17 +251,11 @@ fn the_vault_is_read_whatever_path_doctor_was_started_with() {
             .unwrap()
     };
 
-    let without = custody();
-    assert_eq!(
-        without["code"], "custody_provider_backup_unknown",
-        "{without}"
-    );
-    let message = without["message"].as_str().unwrap();
-    assert!(message.contains("needs Node 22 or newer"), "{message}");
+    let locked = custody();
+    assert_eq!(locked["code"], "custody_provider_backup_unknown");
+    let message = locked["message"].as_str().unwrap();
+    assert!(message.contains("vault unlock"), "{message}");
 
-    script(
-        ".local/bin/synthetic-node",
-        "echo 'code: provider-item-missing' >&2; exit 1",
-    );
+    server.vault(h, "here");
     assert_eq!(custody()["code"], "custody_provider_not_backed_up");
 }
