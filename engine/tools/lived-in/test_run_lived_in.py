@@ -59,6 +59,21 @@ def read_sse(url: str, body: Dict[str, Any]) -> Tuple[List[Dict[str, Any]], bool
     return events, done, time.monotonic() - started
 
 
+class FreePortTests(unittest.TestCase):
+    def test_a_port_is_never_one_an_outgoing_connection_could_take_and_a_taken_one_is_skipped(self) -> None:
+        taken, free = li.free_port(), li.free_port()
+        while free == taken:
+            free = li.free_port()
+        self.assertTrue(20000 <= taken < 32768 and 20000 <= free < 32768)
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as held:
+            held.bind(("127.0.0.1", taken))
+            with mock.patch.object(li.random, "sample", return_value=[taken, free]):
+                self.assertEqual(li.free_port(), free)
+            with mock.patch.object(li.random, "sample", return_value=[taken]):
+                with self.assertRaises(li.HarnessError):
+                    li.free_port()
+
+
 class BlueBubblesMockTests(unittest.TestCase):
     def start(self, **kwargs: Any) -> li.BlueBubblesMock:
         bb = li.BlueBubblesMock("pw-123", **kwargs).start()
