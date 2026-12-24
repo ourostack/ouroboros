@@ -1215,7 +1215,7 @@ fn a_copy_on_its_own_answers_at_once_and_knows_the_others_by_their_notes() {
     assert_eq!((a.asked("question one"), a.sent()), (1, 1));
 
     // Without its remote it still answers.
-    std::fs::rename(w.dir.path().join("remote.git"), w.dir.path().join("away")).unwrap();
+    move_dir(&w.dir.path().join("remote.git"), &w.dir.path().join("away"));
     w.pass(5 * MINUTE, &[&a]);
     a.hear(w.message("two"));
     w.pass_for_chats(MINUTE, &[&a]);
@@ -1536,7 +1536,7 @@ fn a_copy_that_acts_without_the_remote_logs_it_once_each_time() {
     w.pass(3 * MINUTE, &[&a, &b]);
     let (remote, away) = (w.dir.path().join("remote.git"), w.dir.path().join("away"));
     for times in 1..=2 {
-        std::fs::rename(&remote, &away).unwrap();
+        move_dir(&remote, &away);
         w.pass(6 * MINUTE, &[&a, &b]);
         for copy in [&a, &b] {
             let mut said = copy.daemon.telemetry();
@@ -1545,7 +1545,7 @@ fn a_copy_that_acts_without_the_remote_logs_it_once_each_time() {
             let age = said[times - 1].attrs["notes_age_s"].as_u64().unwrap();
             assert!((180..300).contains(&age), "{age}");
         }
-        std::fs::rename(&away, &remote).unwrap();
+        move_dir(&away, &remote);
         w.pass(3 * MINUTE, &[&a, &b]);
     }
 }
@@ -2107,7 +2107,7 @@ fn a_teams_or_a2a_message_that_reaches_both_copies_is_answered_by_both_whatever_
         let mut reach = w.reach(&[&a, &b]);
         w.pass(3 * MINUTE, &[&a, &b]);
         if notes == Notes::RemoteAway {
-            std::fs::rename(w.dir.path().join("remote.git"), w.dir.path().join("away")).unwrap();
+            move_dir(&w.dir.path().join("remote.git"), &w.dir.path().join("away"));
             w.pass(MINUTE, &[&a, &b]);
         }
         let (message, sealed) = (
@@ -2363,10 +2363,19 @@ fn sending_to(
     text: &str,
     key: &'static str,
 ) -> JoinHandle<Result<String, ouro_daemon::heart::copies::NoReceipt>> {
-    let copies = Arc::clone(&from.copies);
+    sending_until(from, chat, text, key, &CancelToken::new())
+}
+
+fn sending_until(
+    from: &Copy,
+    chat: &str,
+    text: &str,
+    key: &'static str,
+    cancel: &CancelToken,
+) -> JoinHandle<Result<String, ouro_daemon::heart::copies::NoReceipt>> {
+    let (copies, cancel) = (Arc::clone(&from.copies), cancel.clone());
     let input = json!({"sense": "teams", "conversation_id": chat, "text": text});
     std::thread::spawn(move || {
-        let cancel = CancelToken::new();
         copies.send_through_another("cli:here", Trust::Family, key, &input, &cancel)
     })
 }
@@ -2422,21 +2431,27 @@ fn a_message_goes_out_once_through_the_copy_that_has_the_sense() {
 #[test]
 fn a_sender_that_restarts_while_it_waits_gets_the_answer_to_the_call_it_left() {
     let (w, first, second, teams) = teams_on_the_first();
-    let waiting = sending(&second, "ready", "call-1");
-    let refs = w.dir.path().join("remote.git/refs/ouro/calls/mini");
-    let until = std::time::Instant::now() + Duration::from_secs(30);
-    while !refs.exists() {
-        assert!(std::time::Instant::now() < until, "the call never left");
-        std::thread::sleep(Duration::from_millis(50));
-    }
+    let cancel = CancelToken::new();
+    let waiting = sending_until(&second, "chat-ari", "ready", "call-1", &cancel);
+    let left = until_left(&w);
+    cancel.cancel();
+    assert!(!waiting.join().unwrap().unwrap_err().never_sent);
+    // It died, so it never took its call back.
+    let (commit, at) = left.split_once(' ').unwrap();
+    let put_back = Command::new("git")
+        .args(["update-ref", at, commit])
+        .current_dir(w.dir.path().join("remote.git"))
+        .status()
+        .unwrap();
+    assert!(put_back.success());
     first.copies.make_calls();
+    assert_eq!(sent_by(&teams), 1);
     // Another daemon on the same database sends the same words under another key.
     let again = w.start("studio");
     w.pass(MINUTE, &[&first, &again]);
     let said = until_sent(&w, &[&first, &again], sending(&again, "ready", "call-2"));
     assert!(said.is_ok(), "{said:?}");
     assert_eq!(sent_by(&teams), 1);
-    drop(waiting);
 }
 
 #[test]
@@ -2686,6 +2701,15 @@ fn a_message_handed_to_a_running_turn_here_goes_through_no_other_copy() {
 }
 
 /// What the remote has of calls left for other machines.
+/// Windows moves no folder while a file in it is open, and the copies' git may have one open.
+fn move_dir(from: &std::path::Path, to: &std::path::Path) {
+    let until = std::time::Instant::now() + Duration::from_secs(30);
+    while let Err(e) = std::fs::rename(from, to) {
+        assert!(std::time::Instant::now() < until, "{e}");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
 fn calls_left(w: &World) -> String {
     let left = Command::new("git")
         .args(["for-each-ref", "--format=%(objectname) %(refname)"])
@@ -2760,7 +2784,7 @@ fn a_call_that_a_machine_left_before_it_died_is_not_made_by_a_third_one() {
         w.dir.path().join("remote.git"),
         w.dir.path().join("away.git"),
     );
-    std::fs::rename(&remote, &away).unwrap();
+    move_dir(&remote, &away);
     let send = sending(&third, "ready", "call-1");
     let until = std::time::Instant::now() + Duration::from_secs(60);
     while !send.is_finished() {
@@ -2770,7 +2794,7 @@ fn a_call_that_a_machine_left_before_it_died_is_not_made_by_a_third_one() {
     }
     let said = send.join().unwrap().unwrap_err();
     assert!(!said.never_sent, "{said:?}");
-    std::fs::rename(&away, &remote).unwrap();
+    move_dir(&away, &remote);
     w.pass(MINUTE, &up);
     let said = until_sent(&w, &up, sending(&third, "ready", "call-1")).unwrap_err();
     assert!(!said.never_sent, "{said:?}");
@@ -2818,16 +2842,11 @@ fn a_message_whose_receipt_was_lost_is_not_known_and_asking_again_brings_the_rec
 fn a_call_its_sender_could_not_take_back_is_not_made_hours_later() {
     let (w, first, second, teams) = teams_on_the_first();
     let send = sending(&second, "dinner?", "call-1");
-    let refs = w.dir.path().join("remote.git/refs/ouro/calls/mini");
-    let until = std::time::Instant::now() + Duration::from_secs(30);
-    while !refs.exists() {
-        assert!(std::time::Instant::now() < until, "the call never left");
-        std::thread::sleep(Duration::from_millis(50));
-    }
+    until_left(&w);
     let (remote, away) = (w.dir.path().join("remote.git"), w.dir.path().join("away"));
-    std::fs::rename(&remote, &away).unwrap();
+    move_dir(&remote, &away);
     assert!(!until_sent(&w, &[&second], send).unwrap_err().never_sent);
-    std::fs::rename(&away, &remote).unwrap();
+    move_dir(&away, &remote);
     w.pass(60 * MINUTE, &[&second]);
     w.pass(MINUTE, &[&first, &second]);
     first.copies.make_calls();
@@ -2853,7 +2872,7 @@ fn a_message_no_copy_can_send_is_said_to_be_unsent_and_why() {
         "{said:?}"
     );
     // One whose notes can't be read lately may have it.
-    std::fs::rename(w.dir.path().join("remote.git"), w.dir.path().join("away")).unwrap();
+    move_dir(&w.dir.path().join("remote.git"), &w.dir.path().join("away"));
     w.pass(6 * MINUTE, &[&second]);
     let said = sending(&second, "ready", "c").join().unwrap().unwrap_err();
     assert!(
@@ -2883,7 +2902,7 @@ fn with_the_remote_out_of_reach_a_message_both_copies_hear_is_answered_by_both()
     let w = World::new();
     let (a, b) = (w.start("mini"), w.start("studio"));
     w.pass(3 * MINUTE, &[&a, &b]);
-    std::fs::rename(w.dir.path().join("remote.git"), w.dir.path().join("away")).unwrap();
+    move_dir(&w.dir.path().join("remote.git"), &w.dir.path().join("away"));
     let lost = w.clock.now_ms();
     w.pass(MINUTE, &[&a, &b]);
     for c in [&a, &b] {
