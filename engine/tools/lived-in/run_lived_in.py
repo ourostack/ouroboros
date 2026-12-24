@@ -3955,6 +3955,7 @@ def scenario_r(ctx: Context) -> ScenarioResult:
         })
         # The agent is stopped, so every doctor run before it starts also names that, as red,
         # and exits with findings: no bundle repair can make a stopped agent answer.
+        # `--fix` leaves that, and its one copy, as it does on any agent on one machine.
         stopped = DOCTOR_FINDINGS_EXIT
         before = runs["doctor"]
         named = before["exit"] == stopped and all(codes["doctor"].count(c) == 1 for c in FIX_CODES) \
@@ -3985,7 +3986,7 @@ def scenario_r(ctx: Context) -> ScenarioResult:
             and done.get("dry_run") is False and is_count(done.get("writes"), 3) \
             and same_repairs(done.get("applied"), want) and done.get("planned") == [] \
             and done.get("failed") == [] \
-            and [m.get("code") for m in dicts(done.get("skipped_manual"))] == [STOPPED_CODE] \
+            and [m.get("code") for m in dicts(done.get("skipped_manual"))] == [STOPPED_CODE, "copies"] \
             and changed[2] == sorted([media, token_path, note]) \
             and after.get(media) == ("dir", 0o700, None) \
             and after.get(token_path) == ("file", 0o600, token_digest)
