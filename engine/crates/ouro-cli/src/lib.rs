@@ -41,6 +41,7 @@ use ax::{
 use ouro_arc::{ArcStore, ExportOptions, bundle_db_path};
 use ouro_core::policy::ApprovalAnswer;
 use ouro_core::{ModelExecutor, OsRng, Trust, random_hex};
+use ouro_daemon::control_api::TurnStream;
 use ouro_daemon::credentials::{CredentialLookup, CredentialSource};
 use ouro_daemon::heart::launchd;
 use ouro_daemon::nerves::surface_usage::{
@@ -190,7 +191,7 @@ struct Command {
 
 const BUNDLE: Flag = Flag::str_opt(
     "bundle",
-    "Path to the .ouro bundle (default: the current directory; overrides --agent)",
+    "Path to the .ouro bundle (default: the current folder when it is an agent, otherwise the one agent on ouro-v2 in ~/AgentBundles; overrides --agent)",
 );
 const AGENT: Flag = Flag::str_opt(
     "agent",
@@ -242,7 +243,7 @@ const SERVE_MCP_FLAGS: &[Flag] = &[
     ),
 ];
 
-const SERVE_ACP_FLAGS: &[Flag] = &[BUNDLE, LANE, TRUST, SYNTHETIC, CRED_FILE, ALLOW_ENV];
+const SERVE_ACP_FLAGS: &[Flag] = &[BUNDLE, AGENT, LANE, TRUST, SYNTHETIC, CRED_FILE, ALLOW_ENV];
 
 const COMMANDS: &[Command] = &[
     Command {
@@ -253,7 +254,7 @@ const COMMANDS: &[Command] = &[
         read_only: true,
         protocol: false,
         args: &[],
-        flags: &[BUNDLE],
+        flags: &[BUNDLE, AGENT],
         refusals: &["bundle_unreadable", "arc_store_error"],
         example: "ouro-v2 status --bundle ~/AgentBundles/me.ouro --json",
     },
@@ -266,7 +267,7 @@ const COMMANDS: &[Command] = &[
         protocol: false,
         args: &[],
         flags: &[
-            BUNDLE,
+            BUNDLE, AGENT,
             Flag::str_opt("addr", "Loopback bind address (default: 127.0.0.1:0)"),
             Flag::str_opt(
                 "sense-socket",
@@ -303,7 +304,7 @@ const COMMANDS: &[Command] = &[
         read_only: false,
         protocol: false,
         args: &[],
-        flags: &[BUNDLE],
+        flags: &[BUNDLE, AGENT],
         refusals: &["bundle_unreadable", "control_api_error", "stop_failed"],
         example: "ouro-v2 down --bundle ~/AgentBundles/me.ouro --json",
     },
@@ -444,7 +445,7 @@ const COMMANDS: &[Command] = &[
         protocol: false,
         args: &[],
         flags: &[
-            BUNDLE,
+            BUNDLE, AGENT,
             Flag::str_req(
                 "provider",
                 "Provider name (e.g. anthropic, openai, github-copilot)",
@@ -507,7 +508,7 @@ const COMMANDS: &[Command] = &[
         read_only: true,
         protocol: false,
         args: &[],
-        flags: &[BUNDLE],
+        flags: &[BUNDLE, AGENT],
         refusals: &["bundle_unreadable"],
         example: "ouro-v2 bundle inspect --json",
     },
@@ -520,7 +521,7 @@ const COMMANDS: &[Command] = &[
         protocol: false,
         args: &[],
         flags: &[
-            BUNDLE,
+            BUNDLE, AGENT,
             Flag::bool_opt(
                 "export",
                 "Export deterministic arc/ git-sync snapshots after import",
@@ -581,7 +582,7 @@ const COMMANDS: &[Command] = &[
         protocol: false,
         args: &[],
         flags: &[
-            BUNDLE,
+            BUNDLE, AGENT,
             Flag::bool_opt(
                 "pause",
                 "Pause outbound notices immediately without calling a model",
@@ -600,7 +601,7 @@ const COMMANDS: &[Command] = &[
         protocol: false,
         args: &[],
         flags: &[
-            BUNDLE,
+            BUNDLE, AGENT,
             Flag::str_opt(
                 "session",
                 "Session id of the waiting turn (resolved from checkpoint if omitted)",
@@ -660,7 +661,7 @@ const COMMANDS: &[Command] = &[
     Command {
         name: "run-turn",
         aliases: &[],
-        summary: "Run one journaled turn for a session with built-in tools, sub-agents, and context trimming",
+        summary: "Run one journaled turn for a session with built-in tools, sub-agents, and context trimming, and wait until it ends, however long it takes and through a restart of the daemon",
         effect: AxEffect::Private,
         read_only: false,
         protocol: false,
@@ -1169,6 +1170,8 @@ struct Parsed {
     /// The words after the command's name, by the name of the [`Arg`] each one is.
     args: BTreeMap<String, String>,
     flags: BTreeMap<String, Option<String>>,
+    /// The agent the command turned out to be about, for the usage ledger.
+    bundle: std::cell::OnceCell<PathBuf>,
 }
 
 struct Usage {
@@ -1244,6 +1247,7 @@ fn parse(args: &[String]) -> std::result::Result<Parsed, Usage> {
 
     if help_flag {
         return Ok(Parsed {
+            bundle: std::cell::OnceCell::new(),
             json,
             command: "help".into(),
             invoked_as: "help".into(),
@@ -1254,6 +1258,7 @@ fn parse(args: &[String]) -> std::result::Result<Parsed, Usage> {
 
     if version_flag && words.is_empty() && raw_flags.is_empty() {
         return Ok(Parsed {
+            bundle: std::cell::OnceCell::new(),
             json,
             command: "version".into(),
             invoked_as: "version".into(),
@@ -1264,6 +1269,7 @@ fn parse(args: &[String]) -> std::result::Result<Parsed, Usage> {
 
     if words.is_empty() {
         return Ok(Parsed {
+            bundle: std::cell::OnceCell::new(),
             json,
             command: "help".into(),
             invoked_as: "help".into(),
@@ -1438,6 +1444,7 @@ fn parse(args: &[String]) -> std::result::Result<Parsed, Usage> {
     }
 
     Ok(Parsed {
+        bundle: std::cell::OnceCell::new(),
         json,
         command: command.name.to_string(),
         invoked_as,
@@ -1819,10 +1826,107 @@ pub(crate) fn live_status_for(bundle_root: &Path) -> Option<Value> {
         .ok()
 }
 
-/// A turn's outcome. Its follow-up commands name the bundle, so running one reaches the same agent.
+/// How often a turn whose stream broke is looked at again. Lane harness-small-fixes chose two
+/// seconds on 2026-12-24, a guess: one small read, and nobody waits long for a turn that ended.
+const LOOK_AGAIN: Duration = Duration::from_secs(2);
+
+/// Runs the turn `req` in the live daemon and answers how it ended. The stream stays open for as
+/// long as the turn runs. Should it break, as when the daemon restarts, this waits for what is saved
+/// of the turn, and never sends the message again: a turn that had failed would run twice.
+fn live_turn(
+    client: &ControlClient,
+    daemon: &Daemon,
+    req: &TurnRequest,
+    mut body: Value,
+) -> Result<Value, String> {
+    body["session"] = json!(req.session);
+    body["inbound_key"] = json!(req.inbound_key);
+    body["unattended"] = json!(true);
+    let answered = match client.stream_turn(&body) {
+        Ok(TurnStream::Events(mut events)) => loop {
+            match events.next() {
+                Some(Ok(e)) if e.event == "done" => break Ok(e.data),
+                Some(Ok(e)) if e.event == "error" => {
+                    let why = e.data.pointer("/error/message").and_then(Value::as_str);
+                    return Err(why.unwrap_or("the turn failed").to_string());
+                }
+                Some(Ok(_)) => {}
+                Some(Err(broke)) => break Err(broke),
+                None => break Err("the daemon's stream ended before the turn did".into()),
+            }
+        },
+        Ok(TurnStream::Unsupported) => client.post_message(&req.session, &body),
+        Err(e) => Err(e),
+    };
+    let lost = match answered {
+        Ok(end) if end["status"] != "in_progress" => return Ok(end),
+        Ok(_) => "the turn already runs".to_string(),
+        Err(refused) if refused.starts_with("HTTP ") => return Err(refused),
+        Err(lost) => lost,
+    };
+    let mut told = false;
+    loop {
+        match daemon.turn_end(req) {
+            Ok(Some(end)) if end.status == "not_recorded" => return Err(lost),
+            Ok(Some(end)) if end.status == "abandoned" => return Err(end.text),
+            Ok(Some(end)) => return Ok(end.to_json()),
+            Ok(None) if told => {}
+            Ok(None) => {
+                eprintln!(
+                    "run-turn: {lost}. Waiting for the turn to end, here or in the next daemon."
+                );
+                told = true;
+            }
+            Err(DaemonError::Arc(e)) if e.is_busy() => {}
+            Err(e) => return Err(format!("{lost}, and how the turn ended can't be read: {e}")),
+        }
+        std::thread::sleep(LOOK_AGAIN);
+    }
+}
+
+/// What a turn's outcome prints: its status and reply, or why it ended early.
+fn turn_text(out: &OutcomeBuilder, r: &Value) -> String {
+    let status = r["status"].as_str().unwrap_or("completed");
+    let reply = || format!("{status}: {}", r["text"].as_str().unwrap_or(""));
+    out.error
+        .as_ref()
+        .map_or_else(reply, |e| error_line(TOOL_NAME, e))
+}
+
+/// A turn's outcome, a failure when it ended early. Its follow-up commands name the bundle, so
+/// running one reaches the same agent.
 fn turn_outcome(action: &str, root: &Path, session: &str, r: &Value) -> OutcomeBuilder {
     let status = r["status"].as_str().unwrap_or("completed");
     let text = r["text"].as_str().unwrap_or("");
+    let early = match status {
+        "cancelled" => "the turn was stopped before it finished",
+        "loop_broken" => "the turn repeated itself and was stopped",
+        "budget_exceeded" => "the turn reached its token budget",
+        "timed_out" => "the turn ran out of time",
+        "abandoned" => "the turn was given up",
+        _ => "",
+    };
+    if !early.is_empty() {
+        let why = if text.is_empty() { "" } else { ": " };
+        let mut out = OutcomeBuilder::failed(
+            action,
+            AxErrorShape {
+                code: format!("turn_{status}"),
+                exit: EXIT_ERROR,
+                thing: action.into(),
+                problem: format!("{early}{why}{text}"),
+                fix: Some(format!(
+                    "read what it did with `{TOOL_NAME} sessions --bundle {} --show {session}` before you ask again",
+                    root.display()
+                )),
+                actor: Some("agent-runnable".into()),
+                valid: None,
+                detail: None,
+            },
+        );
+        out.data = Some(r.clone());
+        return out;
+    }
     let mut out = OutcomeBuilder::done(action, format!("{status}: {text}"));
     out.target = Some(AxRef {
         kind: "conversation".into(),
@@ -2571,7 +2675,10 @@ fn run_down(daemon: &Daemon) -> ExecResult {
     // launchd ends the daemon with a signal, which leaves its descriptor in place.
     let by_launchd = answered && launch_agent.is_some();
     let stays = launch_agent.as_ref().map_or_else(String::new, |label| {
-        format!(" launchd ({label}) won't start it until `{TOOL_NAME} up` or the next login.")
+        format!(
+            " launchd ({label}) won't start it until `{TOOL_NAME} up {}` or the next login.",
+            shortest_name(root)
+        )
     });
     let Some(desc) = read_descriptor(root) else {
         let mut out = OutcomeBuilder::done(
@@ -3053,6 +3160,94 @@ fn env_agent_home() -> Option<PathBuf> {
         .map(PathBuf::from)
 }
 
+/// The folders agents are kept in: `OURO_AGENT_HOME` and its `AgentBundles` when it is set,
+/// otherwise `~/AgentBundles`.
+fn agent_folders(agent_home: Option<&Path>, user_home: Option<&Path>) -> Vec<PathBuf> {
+    let Some(home) = agent_home else {
+        return user_home
+            .map(|h| h.join("AgentBundles"))
+            .into_iter()
+            .collect();
+    };
+    let nested = Some(home.join("AgentBundles")).filter(|n| n.is_dir());
+    std::iter::once(home.to_path_buf()).chain(nested).collect()
+}
+
+/// The agent a command with neither `--bundle` nor `--agent` is about: the one whose folder it
+/// runs in, at any depth, or else the only one on ouro-v2 that is turned on. An agent on v1 is never picked, so
+/// `up` typed anywhere can't start one on ouro-v2.
+fn only_agent(
+    here: &Path,
+    agent_home: Option<&Path>,
+    user_home: Option<&Path>,
+) -> std::result::Result<PathBuf, Box<AxErrorShape>> {
+    let is_agent = |dir: &Path| dir.join("agent.json").exists();
+    // A bundle that lost its agent.json is still the one meant.
+    let is_bundle = |dir: &Path| {
+        dir.extension().is_some_and(|e| e == "ouro")
+            || (is_agent(dir) && dir.join("bundle-meta.json").exists())
+    };
+    if is_agent(here) {
+        return Ok(here.to_path_buf());
+    }
+    if let Some(around) = here.ancestors().find(|dir| is_bundle(dir)) {
+        return Ok(around.to_path_buf());
+    }
+    if let Some(home) = agent_home.filter(|h| is_agent(h)) {
+        return Ok(home.to_path_buf());
+    }
+    let folders = agent_folders(agent_home, user_home);
+    let mut agents = std::collections::BTreeMap::new();
+    for folder in &folders {
+        for (name, found) in ouro_update::v2_agents(folder) {
+            agents.entry(name).or_insert(found);
+        }
+    }
+    let on: Vec<_> = agents.iter().filter(|(_, (_, on))| *on).collect();
+    if let [(_, (bundle, _))] = on.as_slice() {
+        return Ok(bundle.clone());
+    }
+    let mut names: Vec<String> = on.into_iter().map(|(name, _)| name.clone()).collect();
+    let (code, problem) = if !names.is_empty() {
+        let several = format!("{} agents here run on ouro-v2", names.len());
+        ("which_agent", several)
+    } else if agents.is_empty() {
+        let places: Vec<_> = folders.iter().map(|f| f.display().to_string()).collect();
+        let none = format!(
+            "this folder isn't an agent, and no agent in {} runs on ouro-v2",
+            if places.is_empty() {
+                "~/AgentBundles".into()
+            } else {
+                places.join(" or ")
+            }
+        );
+        ("agent_not_found", none)
+    } else {
+        names.extend(agents.into_keys());
+        let off = "every agent on ouro-v2 here is turned off (`enabled` in agent.json)";
+        ("which_agent", off.into())
+    };
+    let choices: Vec<_> = names
+        .iter()
+        .map(|name| format!("`--agent {}`", memory_cli::shell_word(name)))
+        .collect();
+    let fix = if choices.is_empty() {
+        "make an agent with `ouro hatch`, copy one here with `ouro clone`, or add `--bundle <path/to/agent.ouro>`; for an agent on v1, use `ouro`".into()
+    } else {
+        format!("run it again with {}", choices.join(" or "))
+    };
+    Err(Box::new(AxErrorShape {
+        code: code.into(),
+        exit: EXIT_ERROR,
+        thing: "--agent".into(),
+        problem,
+        fix: Some(fix),
+        actor: Some("agent-runnable".into()),
+        valid: Some(names).filter(|names| !names.is_empty()),
+        detail: None,
+    }))
+}
+
 /// Resolves `--agent <name>` against `OURO_AGENT_HOME` (when set) or `~/AgentBundles/<name>.ouro`.
 ///
 /// Discovery order:
@@ -3093,30 +3288,23 @@ pub fn resolve_agent_bundle(
     }
 
     let expected_dir = format!("{stem}.ouro");
-    let mut search_roots: Vec<PathBuf> = Vec::new();
-    if let Some(home) = agent_home {
-        if home.join("agent.json").is_file() {
-            let meta = read_bundle_manifest_meta(home);
-            let dir_matches = home
-                .file_name()
-                .and_then(|s| s.to_str())
-                .is_some_and(|n| n == expected_dir);
-            let name_matches = meta
-                .as_ref()
-                .and_then(|(n, _)| n.as_deref())
-                .is_some_and(|n| n == stem);
-            if stem == "default" || dir_matches || name_matches {
-                return Ok(home.to_path_buf());
-            }
+    if let Some(home) = agent_home
+        && home.join("agent.json").is_file()
+    {
+        let meta = read_bundle_manifest_meta(home);
+        let dir_matches = home
+            .file_name()
+            .and_then(|s| s.to_str())
+            .is_some_and(|n| n == expected_dir);
+        let name_matches = meta
+            .as_ref()
+            .and_then(|(n, _)| n.as_deref())
+            .is_some_and(|n| n == stem);
+        if stem == "default" || dir_matches || name_matches {
+            return Ok(home.to_path_buf());
         }
-        search_roots.push(home.to_path_buf());
-        let nested = home.join("AgentBundles");
-        if nested.is_dir() {
-            search_roots.push(nested);
-        }
-    } else if let Some(home) = user_home {
-        search_roots.push(home.join("AgentBundles"));
     }
+    let search_roots = agent_folders(agent_home, user_home);
 
     let mut available_set: BTreeSet<String> = BTreeSet::new();
     let mut non_library_bundles: Vec<PathBuf> = Vec::new();
@@ -3191,6 +3379,13 @@ fn absolute(path: &Path) -> PathBuf {
 
 /// The bundle a command is about, always as [`absolute`] gives it.
 fn resolve_bundle_dir(
+    p: &Parsed,
+) -> std::result::Result<PathBuf, std::result::Result<Box<OutcomeBuilder>, Usage>> {
+    let bundle = find_bundle_dir(p)?;
+    Ok(p.bundle.get_or_init(|| bundle).clone())
+}
+
+fn find_bundle_dir(
     p: &Parsed,
 ) -> std::result::Result<PathBuf, std::result::Result<Box<OutcomeBuilder>, Usage>> {
     if let Some(bundle) = flag(p, "bundle") {
@@ -3276,7 +3471,13 @@ fn resolve_bundle_dir(
             }
         };
     }
-    Ok(absolute(Path::new(".")))
+    only_agent(
+        &absolute(Path::new(".")),
+        env_agent_home().as_deref(),
+        user_home_dir().as_deref(),
+    )
+    .map(|bundle| absolute(&bundle))
+    .map_err(|error| Ok(Box::new(OutcomeBuilder::failed(&p.command, *error))))
 }
 
 fn execute(
@@ -4400,11 +4601,7 @@ fn execute(
                                 "denied via ouro-v2 approvals".into()
                             }),
                         });
-                        let text = format!(
-                            "{}: {}",
-                            v["status"].as_str().unwrap_or("completed"),
-                            v["text"].as_str().unwrap_or("")
-                        );
+                        let text = turn_text(&out, &v);
                         ExecResult::Outcome {
                             outcome: Box::new(out),
                             text,
@@ -4486,7 +4683,7 @@ fn execute(
                 live_client_for(daemon.bundle().root())
             };
             if let Some((_, client)) = live {
-                let mut body = json!({
+                let body = json!({
                     "message": message,
                     "lane": lane.as_str(),
                     "trust": match trust {
@@ -4496,24 +4693,20 @@ fn execute(
                         Trust::Family => "family",
                     }
                 });
-                if let Some(k) = flag(p, "inbound-key") {
-                    body["inbound_key"] = json!(k);
-                }
-                match client.post_message(session, &body) {
+                let mut req = TurnRequest::new(session, message);
+                // As the daemon reads it.
+                let key = flag(p, "inbound-key").map(str::trim);
+                req.inbound_key = Some(key.filter(|k| !k.is_empty()).map_or_else(
+                    || format!("cli:{session}:{}", random_hex(&OsRng, 6)),
+                    str::to_string,
+                ));
+                match live_turn(&client, &daemon, &req, body) {
                     Ok(v) => {
-                        let text = format!(
-                            "{}: {}",
-                            v["status"].as_str().unwrap_or("completed"),
-                            v["text"].as_str().unwrap_or("")
-                        );
+                        let root = daemon.bundle().root();
+                        let out = turn_outcome("run-turn", root, session, &v);
                         ExecResult::Outcome {
-                            outcome: Box::new(turn_outcome(
-                                "run-turn",
-                                daemon.bundle().root(),
-                                session,
-                                &v,
-                            )),
-                            text,
+                            text: turn_text(&out, &v),
+                            outcome: Box::new(out),
                         }
                     }
                     Err(msg) => {
@@ -4563,15 +4756,11 @@ fn execute(
                 match daemon.run_turn_arc(&req, model) {
                     Ok(r) => {
                         let v = r.to_json();
-                        let text = format!("{}: {}", r.status, r.text);
+                        let root = daemon.bundle().root();
+                        let out = turn_outcome("run-turn", root, session, &v);
                         ExecResult::Outcome {
-                            outcome: Box::new(turn_outcome(
-                                "run-turn",
-                                daemon.bundle().root(),
-                                session,
-                                &v,
-                            )),
-                            text,
+                            text: turn_text(&out, &v),
+                            outcome: Box::new(out),
                         }
                     }
                     Err(e) => {
@@ -5014,7 +5203,12 @@ pub fn run_with(args: &[String], stdin: &mut dyn Read, stdout: Stdout) -> Output
     let json_mode = args.iter().any(|a| a == "--json" || a == "--json=true");
     let parsed = match parse(args) {
         Ok(p) => p,
-        Err(u) => return usage_output(u, json_mode),
+        Err(mut u) => {
+            if let Some(who) = agent_for_follow_ups(&only_names_agent(args)) {
+                u.fix = name_agent_in_commands(&u.fix, &who);
+            }
+            return usage_output(u, json_mode);
+        }
     };
     let out = match execute(&parsed, stdin, stdout) {
         Ok(ExecResult::ProtocolDone) => Output {
@@ -5035,16 +5229,171 @@ pub fn run_with(args: &[String], stdin: &mut dyn Read, stdout: Stdout) -> Output
             },
             exit: outcome.exit_code(),
         },
-        Ok(ExecResult::Outcome { outcome, text } | ExecResult::Exact { outcome, text }) => {
+        Ok(ExecResult::Outcome { mut outcome, text } | ExecResult::Exact { mut outcome, text }) => {
+            let text = name_agent_in_follow_ups(&parsed, &mut outcome, text);
             render_outcome(&outcome, text, parsed.json)
         }
-        Err(u) => usage_output(u, parsed.json),
+        Err(mut u) => {
+            if let Some(who) = agent_for_follow_ups(&parsed) {
+                u.fix = name_agent_in_commands(&u.fix, &who);
+            }
+            usage_output(u, parsed.json)
+        }
     };
     record_cli_use(&parsed, out.exit);
     out
 }
 
-/// Counts this command in the bundle's usage ledger (`ouro-v2 ax usage`): a refusal or
+/// What is known of a command that didn't parse: the agent it names.
+fn only_names_agent(args: &[String]) -> Parsed {
+    let mut flags = BTreeMap::new();
+    for (i, arg) in args.iter().enumerate() {
+        for name in ["bundle", "agent"] {
+            let Some(rest) = arg.strip_prefix("--").and_then(|a| a.strip_prefix(name)) else {
+                continue;
+            };
+            let value = match rest.strip_prefix('=') {
+                Some(value) => Some(value),
+                None if rest.is_empty() => args.get(i + 1).map(String::as_str),
+                None => None,
+            };
+            if let Some(value) = value.filter(|v| !v.is_empty() && !v.starts_with("--")) {
+                flags.insert(name.to_string(), Some(value.to_string()));
+            }
+        }
+    }
+    Parsed {
+        json: false,
+        command: String::new(),
+        invoked_as: String::new(),
+        args: BTreeMap::new(),
+        flags,
+        bundle: std::cell::OnceCell::new(),
+    }
+}
+
+fn runs_inside(bundle: &Path) -> bool {
+    std::env::current_dir().is_ok_and(|here| here.starts_with(bundle))
+}
+
+/// `--agent <name>` where that finds this bundle, else its path.
+pub(crate) fn shortest_name(bundle: &Path) -> String {
+    let (agent_home, user_home) = (env_agent_home(), user_home_dir());
+    let name = bundle.file_stem().and_then(|name| name.to_str());
+    match name.map(|name| {
+        let found = resolve_agent_bundle(name, agent_home.as_deref(), user_home.as_deref());
+        (name, found)
+    }) {
+        Some((name, Ok(found))) if absolute(&found) == bundle => {
+            format!("--agent {}", memory_cli::shell_word(name))
+        }
+        _ => format!(
+            "--bundle {}",
+            memory_cli::shell_word(&bundle.display().to_string())
+        ),
+    }
+}
+
+/// How the commands an answer says to run next name the agent, unless it's the only one there is.
+/// Without a name, one run from another folder could act on another agent.
+fn agent_for_follow_ups(p: &Parsed) -> Option<String> {
+    if let (Some(agent), None) = (flag(p, "agent"), flag(p, "bundle")) {
+        return Some(format!("--agent {}", memory_cli::shell_word(agent)));
+    }
+    // A usage error can come before the command looked for its agent.
+    let bundle = p
+        .bundle
+        .get()
+        .cloned()
+        .or_else(|| find_bundle_dir(p).ok())?;
+    (flag(p, "bundle").is_some() || runs_inside(&bundle)).then(|| shortest_name(&bundle))
+}
+
+fn name_agent_in_follow_ups(p: &Parsed, outcome: &mut OutcomeBuilder, text: String) -> String {
+    let Some(who) = agent_for_follow_ups(p) else {
+        return text;
+    };
+    for step in &mut outcome.next {
+        step.command = name_agent_in_command(&step.command, &who);
+    }
+    if let Some(fix) = outcome.error.as_mut().and_then(|e| e.fix.as_mut()) {
+        *fix = name_agent_in_commands(fix, &who);
+    }
+    // The other commands can print what an agent, a person or a pending tool call wrote, which
+    // has to stay as it was written.
+    if !matches!(p.command.as_str(), "auth" | "doctor" | "senses" | "status") {
+        return text;
+    }
+    if let Some(data) = &mut outcome.data {
+        name_agent_in_strings(data, &who);
+    }
+    name_agent_in_commands(&text, &who)
+}
+
+fn name_agent_in_strings(value: &mut Value, who: &str) {
+    match value {
+        Value::String(text) => *text = name_agent_in_commands(text, who),
+        Value::Array(items) => items.iter_mut().for_each(|v| name_agent_in_strings(v, who)),
+        Value::Object(fields) => fields
+            .values_mut()
+            .for_each(|v| name_agent_in_strings(v, who)),
+        _ => {}
+    }
+}
+
+/// Puts `who` after the command's name when `command` is an `ouro-v2` command that takes an agent
+/// and names none. What it quotes is somebody's own words, so that is neither read nor changed.
+fn name_agent_in_command(command: &str, who: &str) -> String {
+    let start = format!("{TOOL_NAME} ");
+    let Some(rest) = command.strip_prefix(&start) else {
+        return command.to_string();
+    };
+    let named = rest
+        .replace(r"\'", "")
+        .split('\'')
+        .step_by(2)
+        .flat_map(str::split_whitespace)
+        .any(|word| ["--bundle", "--agent", "--fleet"].contains(&word));
+    let name = COMMANDS
+        .iter()
+        .filter(|c| c.flags.iter().any(|f| f.name == "agent"))
+        .map(|c| c.name)
+        .filter(|name| {
+            rest.strip_prefix(name)
+                .is_some_and(|after| after.is_empty() || after.starts_with(' '))
+        })
+        .max_by_key(|name| name.len());
+    match name {
+        Some(name) if !named => format!("{start}{name} {who}{}", &rest[name.len()..]),
+        _ => command.to_string(),
+    }
+}
+
+/// [`name_agent_in_command`] for `text` that is one command, or for each one it has between
+/// backticks. One to run "there" is for another machine, where this one's path means nothing.
+pub(crate) fn name_agent_in_commands(text: &str, who: &str) -> String {
+    if !text.contains('`') {
+        return name_agent_in_command(text, who);
+    }
+    let parts: Vec<&str> = text.split('`').collect();
+    let named: Vec<String> = parts
+        .iter()
+        .enumerate()
+        .map(|(i, part)| {
+            let there = parts
+                .get(i + 1)
+                .is_some_and(|next| next.starts_with(" there"));
+            if i % 2 == 1 && !there {
+                name_agent_in_command(part, who)
+            } else {
+                part.to_string()
+            }
+        })
+        .collect();
+    named.join("`")
+}
+
+/// Counts a command about an agent in that agent's usage ledger (`ouro-v2 ax usage`): a refusal or
 /// failure is an error; a command that ran and reported findings worked. The running daemon
 /// is the ledger's one writer, so with no daemon up the use goes uncounted and the CLI never
 /// writes the database itself.
@@ -5052,10 +5401,10 @@ fn record_cli_use(p: &Parsed, exit: i32) {
     if p.command == "help" {
         return;
     }
-    let Some(desc) = resolve_bundle_dir(p)
-        .ok()
-        .and_then(|dir| read_descriptor(&dir))
-    else {
+    if flag(p, "bundle").is_some() || flag(p, "agent").is_some() {
+        let _ = resolve_bundle_dir(p);
+    }
+    let Some(desc) = p.bundle.get().and_then(|dir| read_descriptor(dir)) else {
         return;
     };
     let _ = ControlClient::from_descriptor(&desc).record_use(
@@ -5221,6 +5570,23 @@ mod tests {
     }
 
     #[test]
+    fn a_turn_that_ended_early_fails_and_says_why() {
+        for (status, text, says) in [
+            ("cancelled", "", "the turn was stopped before it finished"),
+            (
+                "abandoned",
+                "gave up after 3 attempts",
+                "the turn was given up: gave up after 3 attempts",
+            ),
+        ] {
+            let ended = json!({"status": status, "text": text});
+            let out = turn_outcome("run-turn", Path::new("/a.ouro"), "desk", &ended);
+            assert_eq!(out.error.as_ref().unwrap().problem, says);
+            assert!(turn_text(&out, &ended).contains(says));
+        }
+    }
+
+    #[test]
     fn a_turns_follow_up_commands_name_its_bundle_so_they_reach_the_same_agent() {
         let root = Path::new("/agents/aria.ouro");
         let done = turn_outcome(
@@ -5266,5 +5632,80 @@ mod approvals_text_tests {
             )
         );
         assert_eq!(approvals_text(&json!({})), "0 pending approval(s)");
+    }
+}
+
+#[cfg(test)]
+mod follow_up_tests {
+    use super::{name_agent_in_command, name_agent_in_commands};
+
+    #[test]
+    fn a_follow_up_names_the_agent_once_and_only_where_it_means_something() {
+        let named = |text: &str| name_agent_in_commands(text, "--bundle /a.ouro");
+        for (text, wanted) in [
+            (
+                "ouro-v2 senses --resume mail --json",
+                "ouro-v2 senses --bundle /a.ouro --resume mail --json",
+            ),
+            (
+                "run `ouro-v2 doctor --fix`, then `ouro-v2 bundle inspect`",
+                "run `ouro-v2 doctor --bundle /a.ouro --fix`, then `ouro-v2 bundle inspect --bundle /a.ouro`",
+            ),
+        ] {
+            assert_eq!(named(text), wanted);
+        }
+        for kept in [
+            "ouro-v2 up --bundle /b.ouro --json",
+            "ouro-v2 doctor --agent b",
+            "ouro-v2 update --check",
+            "start it with `ouro-v2 up` there",
+            "ouro-v2 upwards",
+            "the `ouro-v2` program",
+        ] {
+            assert_eq!(named(kept), kept);
+        }
+    }
+
+    #[test]
+    fn a_command_that_does_not_parse_still_names_the_agent_to_try_again_with() {
+        let args =
+            |given: &[&str]| -> Vec<String> { given.iter().map(|a| a.to_string()).collect() };
+        let root = std::path::absolute("/x/a.ouro").unwrap();
+        let root = crate::memory_cli::shell_word(&root.display().to_string());
+        for given in [
+            &["backup", "verify", "--bundle", "/x/a.ouro"][..],
+            &["backup", "verify", "--bundle=/x/a.ouro"],
+        ] {
+            let said = super::run(&args(given), &mut std::io::empty()).stderr;
+            assert!(
+                said.contains(&format!("`ouro-v2 backup list --bundle {root}`"))
+                    && said.contains(&format!("`ouro-v2 backup verify --bundle {root} <path>`")),
+                "{said}"
+            );
+        }
+        let said = super::run(
+            &args(&["backup", "restore", "--agent", "a"]),
+            &mut std::io::empty(),
+        );
+        assert!(
+            said.stderr.contains("`ouro-v2 backup --agent a --keep"),
+            "{}",
+            said.stderr
+        );
+    }
+
+    #[test]
+    fn a_follow_up_keeps_the_words_it_searches_for() {
+        let named = |text: &str| name_agent_in_command(text, "--agent a");
+        for words in [
+            "'why `ouro-v2 status` failed'",
+            "'what --agent does'",
+            r"'it'\''s --bundle'",
+        ] {
+            assert_eq!(
+                named(&format!("ouro-v2 memory search {words} --json")),
+                format!("ouro-v2 memory search --agent a {words} --json")
+            );
+        }
     }
 }

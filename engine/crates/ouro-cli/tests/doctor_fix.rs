@@ -228,6 +228,16 @@ fn snapshot(root: &Path) -> BTreeMap<String, Node> {
     out
 }
 
+/// A bundle's path as a suggested command shows it: Windows paths need quotes.
+fn shown(bundle: &Path) -> String {
+    let path = bundle.display();
+    if cfg!(windows) {
+        format!("'{path}'")
+    } else {
+        path.to_string()
+    }
+}
+
 #[test]
 fn doctor_reports_what_fix_repairs_and_dry_run_plans_it_without_touching_disk() {
     let dir = tempfile::tempdir().unwrap();
@@ -242,10 +252,7 @@ fn doctor_reports_what_fix_repairs_and_dry_run_plans_it_without_touching_disk() 
         let d = missing.iter().find(|d| mentions(d, path)).unwrap();
         assert_eq!(d["severity"], "info", "{d}");
         assert_eq!(d["actor"], "agent-runnable", "{d}");
-        assert!(
-            d["repair"].as_str().unwrap().contains("doctor --fix"),
-            "{d}"
-        );
+        assert!(d["repair"].as_str().unwrap().contains(" --fix`"), "{d}");
     }
     if cfg!(unix) {
         let loose = diagnostics(&report, "sense_token_permissions_loose");
@@ -322,7 +329,11 @@ fn doctor_reports_what_fix_repairs_and_dry_run_plans_it_without_touching_disk() 
     );
     // Plain doctor's next step is the dry run.
     assert_eq!(
-        report["next"][0]["command"], "ouro-v2 doctor --fix --dry-run --json",
+        report["next"][0]["command"],
+        format!(
+            "ouro-v2 doctor --bundle {} --fix --dry-run --json",
+            shown(&root)
+        ),
         "{report}"
     );
     // The planned findings are still in the report a dry run returns.
@@ -332,7 +343,7 @@ fn doctor_reports_what_fix_repairs_and_dry_run_plans_it_without_touching_disk() 
             .as_array()
             .unwrap()
             .iter()
-            .any(|n| n["command"].as_str().unwrap().contains("doctor --fix")),
+            .any(|n| n["command"].as_str().unwrap().contains(" --fix")),
         "{plan}"
     );
     assert!(
@@ -814,7 +825,7 @@ fn dry_run_alone_is_a_usage_error_that_names_the_command_to_run() {
         v["error"]["fix"]
             .as_str()
             .unwrap()
-            .contains("doctor --fix --dry-run"),
+            .contains(&format!("doctor --bundle {} --fix --dry-run", shown(&root))),
         "{v}"
     );
     assert_eq!(snapshot(&root), before);
@@ -880,7 +891,8 @@ fn text_output_names_each_repair_and_what_is_left() {
     );
     assert!(
         plain.stdout.contains(&format!(
-            "{repairs} safe repairs ready: `ouro-v2 doctor --fix --dry-run` lists them"
+            "{repairs} safe repairs ready: `ouro-v2 doctor --bundle {} --fix --dry-run` lists them",
+            shown(&root)
         )),
         "{}",
         plain.stdout
