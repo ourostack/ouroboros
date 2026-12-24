@@ -582,15 +582,15 @@ impl FsTools {
                     f.seek(SeekFrom::End(-1))?;
                     f.read_exact(&mut last)?;
                 }
+                if last != [b'\n'] && !content.starts_with('\n') {
+                    f.write_all(b"\n")?;
+                }
                 f.write_all(content.as_bytes())
             })
             .map_err(|e| e.to_string())?;
-            let joined = if last == [b'\n'] || content.starts_with('\n') {
-                ""
-            } else {
-                "; those did not end in a newline, so this went on in their last line"
-            };
-            format!("added {bytes} bytes to the end of {shown}, after the {had} it had{joined}")
+            format!(
+                "added {bytes} bytes on a new line at the end of {shown}, after the {had} it had"
+            )
         } else {
             std::fs::write(&path, content).map_err(|e| e.to_string())?;
             let over = match had {
@@ -733,7 +733,7 @@ impl ToolExecutor for FsTools {
                     &["path", "content"],
                     json!({
                         "path": {"type": "string", "description": "Destination file: workspace-relative, `~/...` or absolute. Outside the workspace needs Family trust."},
-                        "content": {"type": "string", "description": "UTF-8 text to write: the whole file, or with append the next part of it, starting right after its last character."},
+                        "content": {"type": "string", "description": "UTF-8 text to write: the whole file, or with append the next part of it, which starts on a new line."},
                         "append": {"type": "boolean", "description": "Set true to add content to the end of the file, for one too long for a single call (default false: replace the file)."}
                     }),
                 ),
