@@ -8211,9 +8211,12 @@ async function executeA2ACommand(command: A2ACliCommand & { agent: string }, dep
 
   /* v8 ignore next -- false branch is foreground serve, intentionally ignored below because it waits for signals @preserve */
   if (command.kind === "a2a.onboard") {
+    const onV2 = runsOnV2(command.agent, deps)
+    const v2 = onV2 ? { v2: { agentRoot: agentBundleRoot(command.agent, deps), refusal: "a2a-peer-refused" } } : {}
     if (command.did) {
       const { onboardA2AClientByDid } = await import("../../a2a/onboarding")
-      const record = await onboardA2AClientByDid({
+      const { record, canAnswer } = await onboardA2AClientByDid({
+        ...v2,
         agentName: command.agent,
         did: command.did,
         name: command.name!,
@@ -8227,7 +8230,10 @@ async function executeA2ACommand(command: A2ACliCommand & { agent: string }, dep
         /* v8 ignore next -- upsertAgentPeer always writes an explicit TrustLevel @preserve */
         `trust: ${record.trustLevel ?? "unknown"}`,
         `did: ${command.did}`,
-        `Next: ouro friend update ${record.id} --agent ${command.agent} --admission active --initiative reactive_only --profile <capability-profile-id>`,
+        ...(canAnswer ? [] : [`${record.trustLevel === "stranger"
+          ? `${command.agent} turns ${record.name}'s messages away while it is a stranger: run this again with --trust acquaintance, or more. After that ${command.agent} still`
+          : `${record.name} can write to ${command.agent}, but ${command.agent}`} can't answer: no address is known for it. If it publishes a card, run ouro a2a onboard --agent ${command.agent} --card-url <its card>.`]),
+        ...(onV2 ? [] : [`Next: ouro friend update ${record.id} --agent ${command.agent} --admission active --initiative reactive_only --profile <capability-profile-id>`]),
       ].join("\n")
       deps.writeStdout(message)
       return message
@@ -8235,6 +8241,7 @@ async function executeA2ACommand(command: A2ACliCommand & { agent: string }, dep
 
     const { onboardA2APeer } = await import("../../a2a/onboarding")
     const record = await onboardA2APeer({
+      ...v2,
       agentName: command.agent,
       cardUrl: command.cardUrl!,
       ...(command.trustLevel ? { trustLevel: command.trustLevel } : {}),
@@ -8251,6 +8258,7 @@ async function executeA2ACommand(command: A2ACliCommand & { agent: string }, dep
       `trust: ${record.trustLevel ?? "unknown"}`,
       /* v8 ignore next -- onboardA2APeer validates and persists an A2A endpoint before returning @preserve */
       `endpoint: ${record.agentMeta?.a2a?.endpointUrl ?? "unknown"}`,
+      ...(onV2 ? [`${command.agent} can write to ${record.name} and answer it. Next: have ${record.name} add ${command.agent} too, from the card that ouro connect a2a --agent ${command.agent} prints.`] : []),
     ].join("\n")
     deps.writeStdout(message)
     return message

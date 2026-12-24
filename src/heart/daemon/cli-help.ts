@@ -680,7 +680,7 @@ const SUBCOMMAND_HELP: Record<string, CommandHelp> = {
     example: "ouro a2a card --agent <agent> --base-url https://agent.example --json",
   },
   "a2a onboard": {
-    description: "Onboard an A2A peer into the existing friend model",
+    description: "Add another agent as a friend, by its card or its DID, so this agent knows it and can answer it",
     usage: "ouro a2a onboard [--agent <name>] (--card-url <url>|--did <did:key> --name <name>) [--trust <level>] [--name <name>]",
     example: "ouro a2a onboard --agent <agent> --card-url https://peer.example/.well-known/agent-card.json --trust friend",
   },

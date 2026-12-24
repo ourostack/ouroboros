@@ -864,7 +864,7 @@ fn peers_line(peers: &Value) -> Line {
     }
     red(
         "no A2A peer on another machine, so no agent on another machine notices if this one goes dark".into(),
-        "add an agent on another machine, with its `url`, to `state/senses/a2a/peers.json`, and have it list this agent too".into(),
+        "add an agent on another machine from its card with `ouro a2a onboard`, and have it add this agent too".into(),
     )
 }
 

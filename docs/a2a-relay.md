@@ -20,7 +20,7 @@ On the machine that runs the agent:
    sense-a2a join-relay https://relay.example --bundle ~/AgentBundles/<agent>.ouro
    ```
 
-2. List the other agent's DID in `<agent>.ouro/state/senses/a2a/peers.json`. Leave out `url` for a peer with no direct route:
+2. List the other agent's DID in `<agent>.ouro/state/senses/a2a/peers.json`. Leave out `url` for a peer with no direct route. Once the file names the relay, `ouro a2a onboard --agent <agent> --did <did:key> --name <name>` adds the next ones, with no restart:
 
    ```json
    {

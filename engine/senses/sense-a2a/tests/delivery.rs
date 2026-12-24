@@ -697,6 +697,41 @@ fn a_contactless_sender_gets_no_reply_attempt_and_no_lost_reply() {
     bob.sense.stop();
 }
 
+#[test]
+fn an_agent_added_to_the_peers_file_while_this_runs_gets_its_answer() {
+    let (alice, bob) = (Agent::start(), Agent::start());
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("peers.json");
+    alice.sense.handler().set_peers_file(file.clone());
+    assert_eq!(
+        alice.say(&bob.did(), None, "out:t:1", "hi"),
+        "a2a-no-reply:out:t:1"
+    );
+
+    let contact = bob.contact();
+    let peers = json!([{"did": contact.peer_did, "name": "bob", "url": contact.direct_url}]);
+    std::fs::write(&file, peers.to_string()).unwrap();
+    assert_eq!(
+        alice.say(&bob.did(), None, "out:t:2", "hi bob"),
+        "direct:out:t:2"
+    );
+    assert_eq!(bob.heard()["content_blocks"][0]["text"], "hi bob");
+    assert_eq!(alice.sense.health().registered_peers, 1);
+
+    // A slip in the file costs nobody their answers, and is said once.
+    std::fs::write(&file, "{").unwrap();
+    for key in ["out:t:3", "out:t:4"] {
+        assert_eq!(
+            alice.say(&bob.did(), None, key, key),
+            format!("direct:{key}")
+        );
+    }
+    let slips = named(&alice.telemetry.events(), "peers_file_unreadable");
+    assert_eq!(slips.len(), 1);
+    alice.sense.stop();
+    bob.sense.stop();
+}
+
 fn write(dir: &Path, name: &str, body: &str) -> PathBuf {
     let path = dir.join(name);
     std::fs::write(&path, body).unwrap();
@@ -888,7 +923,7 @@ fn startup_says_who_can_be_messaged() {
         warned.attrs["detail"]
             .as_str()
             .unwrap()
-            .contains("--peers-file"),
+            .contains("ouro a2a onboard"),
         "{warned:?}"
     );
 
