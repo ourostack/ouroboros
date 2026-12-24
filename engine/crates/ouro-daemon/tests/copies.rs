@@ -5010,13 +5010,20 @@ mod only_one_has {
         let folder = w.home("mini").join(".ouro-cli/imsg");
         std::fs::create_dir_all(&folder).unwrap();
         let imsg = std::os::unix::net::UnixListener::bind(folder.join("imsg.sock")).unwrap();
+        let photo = w.dir.path().join("skis.heic");
+        std::fs::write(&photo, "two skis").unwrap();
+        let sent = json!({"created_at": "T1", "sender": "Pat", "attachments": [
+            {"transfer_name": "gone.heic", "missing": true},
+            {"transfer_name": "skis.heic", "original_path": photo},
+        ]});
         std::thread::spawn(move || {
             for stream in imsg.incoming() {
                 let mut stream = stream.unwrap();
                 let mut line = String::new();
                 BufReader::new(&stream).read_line(&mut line).unwrap();
                 let chat = json!({"id": 7, "display_name": "Ski trip", "participants": ["Pat"]});
-                writeln!(stream, "{}", json!({"result": {"chats": [chat]}})).unwrap();
+                let answer = json!({"result": {"chats": [chat], "messages": [sent]}});
+                writeln!(stream, "{answer}").unwrap();
             }
         });
         // The other's Messages are the agent's own.
@@ -5035,6 +5042,18 @@ mod only_one_has {
         );
         let here = tool_on(&first, "read_chat", json!({})).unwrap();
         assert!(!here.as_str().unwrap().contains("Read on"), "{here}");
+        // A chat's files come along, and nothing of them stays on the way.
+        let asked = asks(&second, "read_chat", json!({"chat": 7, "files": "all"}));
+        let out = until_sent(&w, &up, asked).unwrap();
+        let (list, brought) = out.as_str().unwrap().rsplit_once(": ").unwrap();
+        assert!(
+            list.contains("gone.heic: gone from this Mac's Messages\n"),
+            "{list}"
+        );
+        assert_ne!(Path::new(brought), w.dir.path().join("skis.heic"));
+        assert!(brought.ends_with("0-skis.heic"), "{brought}");
+        assert_eq!(std::fs::read_to_string(brought).unwrap(), "two skis");
+        std::fs::remove_dir_all(Path::new(brought).parent().unwrap()).unwrap();
         // What the reader says of a chat it doesn't have is about that machine.
         let asked = asks(&second, "read_chat", json!({"chat": "book club"}));
         let why = until_sent(&w, &up, asked).unwrap_err();

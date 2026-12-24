@@ -1,0 +1,1 @@
+Agents on ouro-v2 can now get one chat's voice notes or files, and nobody else's: `read_chat` with `files` set to `voice_notes` or `all` goes as far back as asked, puts each file on the Mac the agent is running on, and gives the words of each voice note. A file that is gone from Messages is named as gone.

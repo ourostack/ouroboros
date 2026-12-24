@@ -27,6 +27,7 @@ use crate::heart::schedule_tools::{HabitRunnerSlot, ScheduleTools};
 use crate::proprioception::now_board::{Labels, SEVERAL, is_part};
 use crate::proprioception::receipts;
 use crate::proprioception::steering::Steering;
+use crate::sense_bridge::voice_note_transcriber;
 use child_registry::{ChildRegistry, ended};
 use ouro_arc::{
     ArcStore, AttemptOutcome, DEFAULT_QUERY_MAX_BYTES, DEFAULT_QUERY_MAX_ROWS, KIND_CARES,
@@ -2630,6 +2631,7 @@ pub fn build_base_tools_with_credentials(
             copies: spec.copies,
             kvm: crate::senses::peers::this_kvm,
             clock: spec.clock,
+            ear: Arc::new(voice_note_transcriber(&spec.bundle_root.join("state"))),
         }));
     }
     members.extend(spec.extra);
