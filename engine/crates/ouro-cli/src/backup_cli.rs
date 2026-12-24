@@ -909,7 +909,7 @@ fn backups_dir(root: &Path) -> PathBuf {
 }
 
 /// ` --bundle <path>` for the commands a reply suggests, so running one reaches the same agent;
-/// empty when this command read the current directory, as they would too.
+/// empty when this command was given no agent, since they find it the same way.
 fn bundle_scope(p: &Parsed, root: &Path) -> String {
     if flag(p, "bundle").is_none() && flag(p, "agent").is_none() {
         return String::new();

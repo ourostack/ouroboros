@@ -12,6 +12,7 @@ use ouro_core::{Clock, SystemClock, ouro_cli};
 use ouro_daemon::heart::launchd;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant};
@@ -123,12 +124,7 @@ fn v2_bundles(folder: &Path) -> Option<Vec<PathBuf>> {
         if !linked && agent.as_ref().is_some_and(|a| a["kind"] == "library") {
             continue;
         }
-        let meta = object(&bundle.join("bundle-meta.json")).unwrap_or_default();
-        let fallback_by_lane = agent
-            .as_ref()
-            .is_some_and(|a| a["providerFallback"].is_object());
-        if meta["engine"] == "rust-v2" || bundle.join("state/ouro.db").exists() || fallback_by_lane
-        {
+        if runs_on_v2(&bundle, agent.as_ref()) {
             found.push(bundle);
             continue;
         }
@@ -141,6 +137,30 @@ fn v2_bundles(folder: &Path) -> Option<Vec<PathBuf>> {
     }
     found.sort();
     Some(found).filter(|f| !f.is_empty())
+}
+
+/// Whether the bundle is an ouro-v2 agent's, by the signs v1's `isV2Bundle` reads
+/// (src/heart/daemon/v2-daemon.ts). `agent` is its agent.json, when that parses.
+fn runs_on_v2(bundle: &Path, agent: Option<&Value>) -> bool {
+    object(&bundle.join("bundle-meta.json")).is_some_and(|meta| meta["engine"] == "rust-v2")
+        || bundle.join("state/ouro.db").exists()
+        || agent.is_some_and(|a| a["providerFallback"].is_object())
+}
+
+/// The ouro-v2 agents in `folder` by name, each with its bundle and whether it is turned on. One
+/// whose agent.json doesn't parse counts as on, so a command about it says what is wrong with it.
+pub(crate) fn v2_agents(folder: &Path) -> BTreeMap<String, (PathBuf, bool)> {
+    let bundles = std::fs::read_dir(folder).into_iter().flatten().flatten();
+    bundles
+        .map(|entry| entry.path())
+        .filter(|bundle| bundle.extension().is_some_and(|e| e == "ouro"))
+        .filter_map(|bundle| {
+            let agent = object(&bundle.join("agent.json"));
+            let is = |key: &str, value: Value| agent.as_ref().is_some_and(|a| a[key] == value);
+            (!is("kind", "library".into()) && runs_on_v2(&bundle, agent.as_ref()))
+                .then(|| (name(&bundle), (bundle, !is("enabled", false.into()))))
+        })
+        .collect()
 }
 
 /// Whether v1's daemon would run this agent: enabled, with a vault, sync or a sense other than

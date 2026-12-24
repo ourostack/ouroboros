@@ -191,7 +191,7 @@ struct Command {
 
 const BUNDLE: Flag = Flag::str_opt(
     "bundle",
-    "Path to the .ouro bundle (default: the current directory; overrides --agent)",
+    "Path to the .ouro bundle (default: the current folder when it is an agent, otherwise the one agent on ouro-v2 in ~/AgentBundles; overrides --agent)",
 );
 const AGENT: Flag = Flag::str_opt(
     "agent",
@@ -243,7 +243,7 @@ const SERVE_MCP_FLAGS: &[Flag] = &[
     ),
 ];
 
-const SERVE_ACP_FLAGS: &[Flag] = &[BUNDLE, LANE, TRUST, SYNTHETIC, CRED_FILE, ALLOW_ENV];
+const SERVE_ACP_FLAGS: &[Flag] = &[BUNDLE, AGENT, LANE, TRUST, SYNTHETIC, CRED_FILE, ALLOW_ENV];
 
 const COMMANDS: &[Command] = &[
     Command {
@@ -254,7 +254,7 @@ const COMMANDS: &[Command] = &[
         read_only: true,
         protocol: false,
         args: &[],
-        flags: &[BUNDLE],
+        flags: &[BUNDLE, AGENT],
         refusals: &["bundle_unreadable", "arc_store_error"],
         example: "ouro-v2 status --bundle ~/AgentBundles/me.ouro --json",
     },
@@ -267,7 +267,7 @@ const COMMANDS: &[Command] = &[
         protocol: false,
         args: &[],
         flags: &[
-            BUNDLE,
+            BUNDLE, AGENT,
             Flag::str_opt("addr", "Loopback bind address (default: 127.0.0.1:0)"),
             Flag::str_opt(
                 "sense-socket",
@@ -304,7 +304,7 @@ const COMMANDS: &[Command] = &[
         read_only: false,
         protocol: false,
         args: &[],
-        flags: &[BUNDLE],
+        flags: &[BUNDLE, AGENT],
         refusals: &["bundle_unreadable", "control_api_error", "stop_failed"],
         example: "ouro-v2 down --bundle ~/AgentBundles/me.ouro --json",
     },
@@ -445,7 +445,7 @@ const COMMANDS: &[Command] = &[
         protocol: false,
         args: &[],
         flags: &[
-            BUNDLE,
+            BUNDLE, AGENT,
             Flag::str_req(
                 "provider",
                 "Provider name (e.g. anthropic, openai, github-copilot)",
@@ -508,7 +508,7 @@ const COMMANDS: &[Command] = &[
         read_only: true,
         protocol: false,
         args: &[],
-        flags: &[BUNDLE],
+        flags: &[BUNDLE, AGENT],
         refusals: &["bundle_unreadable"],
         example: "ouro-v2 bundle inspect --json",
     },
@@ -521,7 +521,7 @@ const COMMANDS: &[Command] = &[
         protocol: false,
         args: &[],
         flags: &[
-            BUNDLE,
+            BUNDLE, AGENT,
             Flag::bool_opt(
                 "export",
                 "Export deterministic arc/ git-sync snapshots after import",
@@ -582,7 +582,7 @@ const COMMANDS: &[Command] = &[
         protocol: false,
         args: &[],
         flags: &[
-            BUNDLE,
+            BUNDLE, AGENT,
             Flag::bool_opt(
                 "pause",
                 "Pause outbound notices immediately without calling a model",
@@ -601,7 +601,7 @@ const COMMANDS: &[Command] = &[
         protocol: false,
         args: &[],
         flags: &[
-            BUNDLE,
+            BUNDLE, AGENT,
             Flag::str_opt(
                 "session",
                 "Session id of the waiting turn (resolved from checkpoint if omitted)",
@@ -1170,6 +1170,8 @@ struct Parsed {
     /// The words after the command's name, by the name of the [`Arg`] each one is.
     args: BTreeMap<String, String>,
     flags: BTreeMap<String, Option<String>>,
+    /// The agent the command turned out to be about, for the usage ledger.
+    bundle: std::cell::OnceCell<PathBuf>,
 }
 
 struct Usage {
@@ -1245,6 +1247,7 @@ fn parse(args: &[String]) -> std::result::Result<Parsed, Usage> {
 
     if help_flag {
         return Ok(Parsed {
+            bundle: std::cell::OnceCell::new(),
             json,
             command: "help".into(),
             invoked_as: "help".into(),
@@ -1255,6 +1258,7 @@ fn parse(args: &[String]) -> std::result::Result<Parsed, Usage> {
 
     if version_flag && words.is_empty() && raw_flags.is_empty() {
         return Ok(Parsed {
+            bundle: std::cell::OnceCell::new(),
             json,
             command: "version".into(),
             invoked_as: "version".into(),
@@ -1265,6 +1269,7 @@ fn parse(args: &[String]) -> std::result::Result<Parsed, Usage> {
 
     if words.is_empty() {
         return Ok(Parsed {
+            bundle: std::cell::OnceCell::new(),
             json,
             command: "help".into(),
             invoked_as: "help".into(),
@@ -1439,6 +1444,7 @@ fn parse(args: &[String]) -> std::result::Result<Parsed, Usage> {
     }
 
     Ok(Parsed {
+        bundle: std::cell::OnceCell::new(),
         json,
         command: command.name.to_string(),
         invoked_as,
@@ -2669,7 +2675,10 @@ fn run_down(daemon: &Daemon) -> ExecResult {
     // launchd ends the daemon with a signal, which leaves its descriptor in place.
     let by_launchd = answered && launch_agent.is_some();
     let stays = launch_agent.as_ref().map_or_else(String::new, |label| {
-        format!(" launchd ({label}) won't start it until `{TOOL_NAME} up` or the next login.")
+        format!(
+            " launchd ({label}) won't start it until `{TOOL_NAME} up {}` or the next login.",
+            shortest_name(root)
+        )
     });
     let Some(desc) = read_descriptor(root) else {
         let mut out = OutcomeBuilder::done(
@@ -3151,6 +3160,94 @@ fn env_agent_home() -> Option<PathBuf> {
         .map(PathBuf::from)
 }
 
+/// The folders agents are kept in: `OURO_AGENT_HOME` and its `AgentBundles` when it is set,
+/// otherwise `~/AgentBundles`.
+fn agent_folders(agent_home: Option<&Path>, user_home: Option<&Path>) -> Vec<PathBuf> {
+    let Some(home) = agent_home else {
+        return user_home
+            .map(|h| h.join("AgentBundles"))
+            .into_iter()
+            .collect();
+    };
+    let nested = Some(home.join("AgentBundles")).filter(|n| n.is_dir());
+    std::iter::once(home.to_path_buf()).chain(nested).collect()
+}
+
+/// The agent a command with neither `--bundle` nor `--agent` is about: the one whose folder it
+/// runs in, at any depth, or else the only one on ouro-v2 that is turned on. An agent on v1 is never picked, so
+/// `up` typed anywhere can't start one on ouro-v2.
+fn only_agent(
+    here: &Path,
+    agent_home: Option<&Path>,
+    user_home: Option<&Path>,
+) -> std::result::Result<PathBuf, Box<AxErrorShape>> {
+    let is_agent = |dir: &Path| dir.join("agent.json").exists();
+    // A bundle that lost its agent.json is still the one meant.
+    let is_bundle = |dir: &Path| {
+        dir.extension().is_some_and(|e| e == "ouro")
+            || (is_agent(dir) && dir.join("bundle-meta.json").exists())
+    };
+    if is_agent(here) {
+        return Ok(here.to_path_buf());
+    }
+    if let Some(around) = here.ancestors().find(|dir| is_bundle(dir)) {
+        return Ok(around.to_path_buf());
+    }
+    if let Some(home) = agent_home.filter(|h| is_agent(h)) {
+        return Ok(home.to_path_buf());
+    }
+    let folders = agent_folders(agent_home, user_home);
+    let mut agents = std::collections::BTreeMap::new();
+    for folder in &folders {
+        for (name, found) in ouro_update::v2_agents(folder) {
+            agents.entry(name).or_insert(found);
+        }
+    }
+    let on: Vec<_> = agents.iter().filter(|(_, (_, on))| *on).collect();
+    if let [(_, (bundle, _))] = on.as_slice() {
+        return Ok(bundle.clone());
+    }
+    let mut names: Vec<String> = on.into_iter().map(|(name, _)| name.clone()).collect();
+    let (code, problem) = if !names.is_empty() {
+        let several = format!("{} agents here run on ouro-v2", names.len());
+        ("which_agent", several)
+    } else if agents.is_empty() {
+        let places: Vec<_> = folders.iter().map(|f| f.display().to_string()).collect();
+        let none = format!(
+            "this folder isn't an agent, and no agent in {} runs on ouro-v2",
+            if places.is_empty() {
+                "~/AgentBundles".into()
+            } else {
+                places.join(" or ")
+            }
+        );
+        ("agent_not_found", none)
+    } else {
+        names.extend(agents.into_keys());
+        let off = "every agent on ouro-v2 here is turned off (`enabled` in agent.json)";
+        ("which_agent", off.into())
+    };
+    let choices: Vec<_> = names
+        .iter()
+        .map(|name| format!("`--agent {}`", memory_cli::shell_word(name)))
+        .collect();
+    let fix = if choices.is_empty() {
+        "make an agent with `ouro hatch`, copy one here with `ouro clone`, or add `--bundle <path/to/agent.ouro>`; for an agent on v1, use `ouro`".into()
+    } else {
+        format!("run it again with {}", choices.join(" or "))
+    };
+    Err(Box::new(AxErrorShape {
+        code: code.into(),
+        exit: EXIT_ERROR,
+        thing: "--agent".into(),
+        problem,
+        fix: Some(fix),
+        actor: Some("agent-runnable".into()),
+        valid: Some(names).filter(|names| !names.is_empty()),
+        detail: None,
+    }))
+}
+
 /// Resolves `--agent <name>` against `OURO_AGENT_HOME` (when set) or `~/AgentBundles/<name>.ouro`.
 ///
 /// Discovery order:
@@ -3191,30 +3288,23 @@ pub fn resolve_agent_bundle(
     }
 
     let expected_dir = format!("{stem}.ouro");
-    let mut search_roots: Vec<PathBuf> = Vec::new();
-    if let Some(home) = agent_home {
-        if home.join("agent.json").is_file() {
-            let meta = read_bundle_manifest_meta(home);
-            let dir_matches = home
-                .file_name()
-                .and_then(|s| s.to_str())
-                .is_some_and(|n| n == expected_dir);
-            let name_matches = meta
-                .as_ref()
-                .and_then(|(n, _)| n.as_deref())
-                .is_some_and(|n| n == stem);
-            if stem == "default" || dir_matches || name_matches {
-                return Ok(home.to_path_buf());
-            }
+    if let Some(home) = agent_home
+        && home.join("agent.json").is_file()
+    {
+        let meta = read_bundle_manifest_meta(home);
+        let dir_matches = home
+            .file_name()
+            .and_then(|s| s.to_str())
+            .is_some_and(|n| n == expected_dir);
+        let name_matches = meta
+            .as_ref()
+            .and_then(|(n, _)| n.as_deref())
+            .is_some_and(|n| n == stem);
+        if stem == "default" || dir_matches || name_matches {
+            return Ok(home.to_path_buf());
         }
-        search_roots.push(home.to_path_buf());
-        let nested = home.join("AgentBundles");
-        if nested.is_dir() {
-            search_roots.push(nested);
-        }
-    } else if let Some(home) = user_home {
-        search_roots.push(home.join("AgentBundles"));
     }
+    let search_roots = agent_folders(agent_home, user_home);
 
     let mut available_set: BTreeSet<String> = BTreeSet::new();
     let mut non_library_bundles: Vec<PathBuf> = Vec::new();
@@ -3289,6 +3379,13 @@ fn absolute(path: &Path) -> PathBuf {
 
 /// The bundle a command is about, always as [`absolute`] gives it.
 fn resolve_bundle_dir(
+    p: &Parsed,
+) -> std::result::Result<PathBuf, std::result::Result<Box<OutcomeBuilder>, Usage>> {
+    let bundle = find_bundle_dir(p)?;
+    Ok(p.bundle.get_or_init(|| bundle).clone())
+}
+
+fn find_bundle_dir(
     p: &Parsed,
 ) -> std::result::Result<PathBuf, std::result::Result<Box<OutcomeBuilder>, Usage>> {
     if let Some(bundle) = flag(p, "bundle") {
@@ -3374,7 +3471,13 @@ fn resolve_bundle_dir(
             }
         };
     }
-    Ok(absolute(Path::new(".")))
+    only_agent(
+        &absolute(Path::new(".")),
+        env_agent_home().as_deref(),
+        user_home_dir().as_deref(),
+    )
+    .map(|bundle| absolute(&bundle))
+    .map_err(|error| Ok(Box::new(OutcomeBuilder::failed(&p.command, *error))))
 }
 
 fn execute(
@@ -5121,16 +5224,143 @@ pub fn run_with(args: &[String], stdin: &mut dyn Read, stdout: Stdout) -> Output
             },
             exit: outcome.exit_code(),
         },
-        Ok(ExecResult::Outcome { outcome, text } | ExecResult::Exact { outcome, text }) => {
+        Ok(ExecResult::Outcome { mut outcome, text } | ExecResult::Exact { mut outcome, text }) => {
+            let text = name_agent_in_follow_ups(&parsed, &mut outcome, text);
             render_outcome(&outcome, text, parsed.json)
         }
-        Err(u) => usage_output(u, parsed.json),
+        Err(mut u) => {
+            if let Some(who) = agent_for_follow_ups(&parsed) {
+                u.fix = name_agent_in_commands(&u.fix, &who);
+            }
+            usage_output(u, parsed.json)
+        }
     };
     record_cli_use(&parsed, out.exit);
     out
 }
 
-/// Counts this command in the bundle's usage ledger (`ouro-v2 ax usage`): a refusal or
+fn runs_inside(bundle: &Path) -> bool {
+    std::env::current_dir().is_ok_and(|here| here.starts_with(bundle))
+}
+
+/// `--agent <name>` where that finds this bundle, else its path.
+pub(crate) fn shortest_name(bundle: &Path) -> String {
+    let (agent_home, user_home) = (env_agent_home(), user_home_dir());
+    let name = bundle.file_stem().and_then(|name| name.to_str());
+    match name.map(|name| {
+        let found = resolve_agent_bundle(name, agent_home.as_deref(), user_home.as_deref());
+        (name, found)
+    }) {
+        Some((name, Ok(found))) if absolute(&found) == bundle => {
+            format!("--agent {}", memory_cli::shell_word(name))
+        }
+        _ => format!(
+            "--bundle {}",
+            memory_cli::shell_word(&bundle.display().to_string())
+        ),
+    }
+}
+
+/// How the commands an answer says to run next name the agent, unless it's the only one there is.
+/// Without a name, one run from another folder could act on another agent.
+fn agent_for_follow_ups(p: &Parsed) -> Option<String> {
+    if let (Some(agent), None) = (flag(p, "agent"), flag(p, "bundle")) {
+        return Some(format!("--agent {}", memory_cli::shell_word(agent)));
+    }
+    // A usage error can come before the command looked for its agent.
+    let bundle = p
+        .bundle
+        .get()
+        .cloned()
+        .or_else(|| find_bundle_dir(p).ok())?;
+    (flag(p, "bundle").is_some() || runs_inside(&bundle)).then(|| shortest_name(&bundle))
+}
+
+fn name_agent_in_follow_ups(p: &Parsed, outcome: &mut OutcomeBuilder, text: String) -> String {
+    let Some(who) = agent_for_follow_ups(p) else {
+        return text;
+    };
+    for step in &mut outcome.next {
+        step.command = name_agent_in_command(&step.command, &who);
+    }
+    if let Some(fix) = outcome.error.as_mut().and_then(|e| e.fix.as_mut()) {
+        *fix = name_agent_in_commands(fix, &who);
+    }
+    // The other commands can print what an agent, a person or a pending tool call wrote, which
+    // has to stay as it was written.
+    if !matches!(p.command.as_str(), "auth" | "doctor" | "senses" | "status") {
+        return text;
+    }
+    if let Some(data) = &mut outcome.data {
+        name_agent_in_strings(data, &who);
+    }
+    name_agent_in_commands(&text, &who)
+}
+
+fn name_agent_in_strings(value: &mut Value, who: &str) {
+    match value {
+        Value::String(text) => *text = name_agent_in_commands(text, who),
+        Value::Array(items) => items.iter_mut().for_each(|v| name_agent_in_strings(v, who)),
+        Value::Object(fields) => fields
+            .values_mut()
+            .for_each(|v| name_agent_in_strings(v, who)),
+        _ => {}
+    }
+}
+
+/// Puts `who` after the command's name when `command` is an `ouro-v2` command that takes an agent
+/// and names none. What it quotes is somebody's own words, so that is neither read nor changed.
+fn name_agent_in_command(command: &str, who: &str) -> String {
+    let start = format!("{TOOL_NAME} ");
+    let Some(rest) = command.strip_prefix(&start) else {
+        return command.to_string();
+    };
+    let named = rest
+        .replace(r"\'", "")
+        .split('\'')
+        .step_by(2)
+        .flat_map(str::split_whitespace)
+        .any(|word| ["--bundle", "--agent", "--fleet"].contains(&word));
+    let name = COMMANDS
+        .iter()
+        .filter(|c| c.flags.iter().any(|f| f.name == "agent"))
+        .map(|c| c.name)
+        .filter(|name| {
+            rest.strip_prefix(name)
+                .is_some_and(|after| after.is_empty() || after.starts_with(' '))
+        })
+        .max_by_key(|name| name.len());
+    match name {
+        Some(name) if !named => format!("{start}{name} {who}{}", &rest[name.len()..]),
+        _ => command.to_string(),
+    }
+}
+
+/// [`name_agent_in_command`] for `text` that is one command, or for each one it has between
+/// backticks. One to run "there" is for another machine, where this one's path means nothing.
+pub(crate) fn name_agent_in_commands(text: &str, who: &str) -> String {
+    if !text.contains('`') {
+        return name_agent_in_command(text, who);
+    }
+    let parts: Vec<&str> = text.split('`').collect();
+    let named: Vec<String> = parts
+        .iter()
+        .enumerate()
+        .map(|(i, part)| {
+            let there = parts
+                .get(i + 1)
+                .is_some_and(|next| next.starts_with(" there"));
+            if i % 2 == 1 && !there {
+                name_agent_in_command(part, who)
+            } else {
+                part.to_string()
+            }
+        })
+        .collect();
+    named.join("`")
+}
+
+/// Counts a command about an agent in that agent's usage ledger (`ouro-v2 ax usage`): a refusal or
 /// failure is an error; a command that ran and reported findings worked. The running daemon
 /// is the ledger's one writer, so with no daemon up the use goes uncounted and the CLI never
 /// writes the database itself.
@@ -5138,10 +5368,10 @@ fn record_cli_use(p: &Parsed, exit: i32) {
     if p.command == "help" {
         return;
     }
-    let Some(desc) = resolve_bundle_dir(p)
-        .ok()
-        .and_then(|dir| read_descriptor(&dir))
-    else {
+    if flag(p, "bundle").is_some() || flag(p, "agent").is_some() {
+        let _ = resolve_bundle_dir(p);
+    }
+    let Some(desc) = p.bundle.get().and_then(|dir| read_descriptor(dir)) else {
         return;
     };
     let _ = ControlClient::from_descriptor(&desc).record_use(
@@ -5369,5 +5599,52 @@ mod approvals_text_tests {
             )
         );
         assert_eq!(approvals_text(&json!({})), "0 pending approval(s)");
+    }
+}
+
+#[cfg(test)]
+mod follow_up_tests {
+    use super::{name_agent_in_command, name_agent_in_commands};
+
+    #[test]
+    fn a_follow_up_names_the_agent_once_and_only_where_it_means_something() {
+        let named = |text: &str| name_agent_in_commands(text, "--bundle /a.ouro");
+        for (text, wanted) in [
+            (
+                "ouro-v2 senses --resume mail --json",
+                "ouro-v2 senses --bundle /a.ouro --resume mail --json",
+            ),
+            (
+                "run `ouro-v2 doctor --fix`, then `ouro-v2 bundle inspect`",
+                "run `ouro-v2 doctor --bundle /a.ouro --fix`, then `ouro-v2 bundle inspect --bundle /a.ouro`",
+            ),
+        ] {
+            assert_eq!(named(text), wanted);
+        }
+        for kept in [
+            "ouro-v2 up --bundle /b.ouro --json",
+            "ouro-v2 doctor --agent b",
+            "ouro-v2 update --check",
+            "start it with `ouro-v2 up` there",
+            "ouro-v2 upwards",
+            "the `ouro-v2` program",
+        ] {
+            assert_eq!(named(kept), kept);
+        }
+    }
+
+    #[test]
+    fn a_follow_up_keeps_the_words_it_searches_for() {
+        let named = |text: &str| name_agent_in_command(text, "--agent a");
+        for words in [
+            "'why `ouro-v2 status` failed'",
+            "'what --agent does'",
+            r"'it'\''s --bundle'",
+        ] {
+            assert_eq!(
+                named(&format!("ouro-v2 memory search {words} --json")),
+                format!("ouro-v2 memory search --agent a {words} --json")
+            );
+        }
     }
 }

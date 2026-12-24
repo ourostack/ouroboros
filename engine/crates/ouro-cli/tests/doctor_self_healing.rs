@@ -253,7 +253,8 @@ fn doctor_and_status_count_stuck_runtime_work_without_private_text() {
         healing["incomplete_turns"]["stuck"]
     );
     assert_eq!(
-        s["next"][0]["command"], "ouro-v2 doctor --json",
+        s["next"][0]["command"],
+        format!("ouro-v2 doctor --bundle {b} --json"),
         "{}",
         s["next"]
     );
@@ -262,7 +263,7 @@ fn doctor_and_status_count_stuck_runtime_work_without_private_text() {
     let text = call(&["status", "--bundle", b]);
     assert!(
         text.stdout.lines().any(|line| line
-            == "  self-healing: 1 stuck sense turn(s), 1 send(s) without a receipt; `ouro-v2 doctor` says how to repair it"),
+            == format!("  self-healing: 1 stuck sense turn(s), 1 send(s) without a receipt; `ouro-v2 doctor --bundle {b}` says how to repair it")),
         "{}",
         text.stdout
     );
@@ -356,7 +357,8 @@ fn a_fresh_bundle_reads_as_healthy_with_every_counter_at_zero() {
     let s = json_of(&call(&["status", "--bundle", b, "--json"]));
     assert_eq!(s["data"]["self_healing"]["healthy"], true);
     assert_eq!(
-        s["next"][0]["command"], "ouro-v2 run-turn --message <text> --json",
+        s["next"][0]["command"],
+        format!("ouro-v2 run-turn --bundle {b} --message <text> --json"),
         "a healthy, ready agent is pointed at its work"
     );
 }
