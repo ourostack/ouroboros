@@ -5356,8 +5356,9 @@ impl Daemon {
     }
 
     /// How the turn `req` asked for under its key ended, read from what the daemon saved and
-    /// without running anything: its report, `abandoned` with why when it failed, or `None` while
-    /// it runs or waits to go on after a restart. A turn nobody recorded is `not_recorded`.
+    /// without running anything: its reply or approval, `abandoned` with why when it left neither,
+    /// or `None` while it runs or waits to go on after a restart. A turn nobody recorded is
+    /// `not_recorded`.
     pub fn turn_end(&self, req: &TurnRequest) -> Result<Option<TurnReport>> {
         let req = self.canonical_request(req);
         let key = req.inbound_key.as_deref().unwrap_or_default();
@@ -5369,18 +5370,15 @@ impl Daemon {
             (ouro_arc::TurnStatus::Running, _) | (ouro_arc::TurnStatus::Pending, None) => {
                 return Ok(None);
             }
-            (ouro_arc::TurnStatus::Completed, _) => {}
-            (_, why) => return Ok(Some(report(key, "abandoned", &why.unwrap_or_default()))),
+            // One that was stopped is completed, with why.
+            (_, Some(why)) => return Ok(Some(report(key, "abandoned", &why))),
+            _ => {}
         }
         let mut history = self.load_history(&req.session)?;
         let mut ended = match resume::find(&arc, &req, key, &mut history)? {
             Found::Approval(cp) => self.render(key, TurnOutcome::AwaitingApproval(cp), 0),
             Found::Reply(text) => report(key, "completed", &text),
-            _ => report(
-                key,
-                "completed",
-                "it ended, and the conversation holds no reply from it",
-            ),
+            _ => report(key, "abandoned", "the turn ended without a saved reply"),
         };
         ended.delivered = resume::delivered(&history, key);
         Ok(Some(ended))
