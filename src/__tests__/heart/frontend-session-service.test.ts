@@ -192,7 +192,6 @@ describe("frontend session service", () => {
     const quiet = service.runTurn({ ...request("quiet"), sessionKey: "quiet", ephemeral: true }).catch(() => undefined)
     expect(service.sayToTurn("turn-1", "a", "stop")).toBe(true)
     expect(service.sayToTurn("quiet", "a", "stop")).toBe(false)
-    expect(runner).toHaveBeenLastCalledWith(expect.not.objectContaining({ followUps: expect.anything() }))
     service.cancelTurn("turn-1")
     expect(service.sayToTurn("turn-1", "b", "wait")).toBe(false)
     end.resolve()

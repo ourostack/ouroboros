@@ -2257,6 +2257,23 @@ describe("runSenseTurn", () => {
     expect(input.runAgentOptions.skipKeptNotes).toBe(true)
   })
 
+  it("gives the running turn what the person says while it works", async () => {
+    const followUps = { waiting: vi.fn(() => true), take: vi.fn(() => [{ text: "stop" }]) }
+    const { runSenseTurn } = await import("../../senses/shared-turn")
+    await runSenseTurn({
+      agentName: "test-agent",
+      channel: "mcp",
+      sessionKey: "session-123",
+      friendId: "friend-1",
+      userMessage: "hello",
+      followUps,
+    })
+
+    const { runAgentOptions } = mockHandleInboundTurn.mock.calls[0][0]
+    expect(runAgentOptions.isFollowUpWaiting()).toBe(true)
+    expect(runAgentOptions.drainSteeringFollowUps()).toEqual([{ text: "stop" }])
+  })
+
   it("builds an approval coordinator from the leased session checkpoint", async () => {
     const approvalCoordinator = { coordinate: vi.fn() }
     const approvalCoordinatorFactory = vi.fn(() => approvalCoordinator)
