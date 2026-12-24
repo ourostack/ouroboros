@@ -25,7 +25,7 @@ describe("runPostToolUseHook", () => {
   let send: ReturnType<typeof vi.fn>
   const deps = (input: string): PostToolUseDeps => ({
     readStdin: () => input, writeStdout: (t) => { out.push(t) }, socketPath: socket,
-    stampDir: path.join(dir, "stamps"), now: () => now, send,
+    stampDir: path.join(dir, "stamps"), now: () => now, onOuroV2: (agent) => agent === "on-v2", send,
   })
   const event = (extra: Record<string, unknown> = {}) => JSON.stringify({ session_id: "standin-session", tool_name: "Bash", ...extra })
 
@@ -62,6 +62,12 @@ describe("runPostToolUseHook", () => {
     expect(send).not.toHaveBeenCalled()
     expect(fs.existsSync(path.join(dir, "stamps"))).toBe(false)
     expect(out).toEqual(['{"continue":true}', '{"continue":true}'])
+  })
+
+  it("sends nothing for an agent on ouro-v2 while v1's daemon runs", async () => {
+    expect(await runPostToolUseHook("on-v2", deps(event()))).toBe("on-v2")
+    expect(send).not.toHaveBeenCalled()
+    expect(out).toEqual(['{"continue":true}'])
   })
 
   it("answers continue when the input is malformed or the send fails, and names an unknown session", async () => {

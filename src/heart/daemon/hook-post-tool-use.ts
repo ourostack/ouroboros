@@ -9,7 +9,8 @@
  * knows from the first one, and the hook never wakes the agent.
  *
  * It skips without a send when the hook fires inside a subagent (Claude Code puts `agent_id` on the event), when the
- * session already sent within the quiet window, or when the daemon's socket is missing. It always answers
+ * session already sent within the quiet window, when the daemon's socket is missing, or when the agent runs on ouro-v2,
+ * which reads nothing sent to v1's daemon. It always answers
  * `{"continue":true}`, so a slow or absent daemon never holds up the tool call.
  */
 import * as crypto from "crypto"
@@ -17,6 +18,7 @@ import * as fs from "fs"
 import * as os from "os"
 import * as path from "path"
 import { DEFAULT_DAEMON_SOCKET_PATH, sendDaemonCommand } from "./socket-client"
+import { runsOnOuroV2 } from "./v2-bundle"
 import { emitNervesEvent } from "../../nerves/runtime"
 import type { DaemonCommand } from "./daemon"
 
@@ -37,10 +39,11 @@ export interface PostToolUseDeps {
   /** Where each session's last send is stamped. */
   stampDir: string
   now(): number
+  onOuroV2(agent: string): boolean
   send(socketPath: string, command: DaemonCommand, options: { timeoutMs: number }): Promise<unknown>
 }
 
-export type PostToolUseOutcome = "sent" | "subagent" | "quiet" | "no-daemon" | "send-failed"
+export type PostToolUseOutcome = "sent" | "subagent" | "quiet" | "no-daemon" | "on-v2" | "send-failed"
 
 function stampPath(dir: string, agent: string, sessionId: string): string {
   return path.join(dir, `${agent}-${crypto.createHash("sha256").update(sessionId).digest("hex").slice(0, 32)}`)
@@ -88,6 +91,7 @@ async function decide(agent: string, deps: PostToolUseDeps): Promise<PostToolUse
     const now = deps.now()
     if (quiet(file, now)) return "quiet"
     if (!fs.existsSync(deps.socketPath)) return "no-daemon"
+    if (deps.onOuroV2(agent)) return "on-v2"
     stamp(deps.stampDir, file, now)
     try {
       await deps.send(deps.socketPath, {
@@ -111,6 +115,7 @@ export function defaultPostToolUseDeps(): PostToolUseDeps {
     socketPath: DEFAULT_DAEMON_SOCKET_PATH,
     stampDir: path.join(os.tmpdir(), "ouro-hook-post-tool-use"),
     now: () => Date.now(),
+    onOuroV2: (agent) => runsOnOuroV2(path.join(os.homedir(), "AgentBundles", `${agent}.ouro`)),
     send: (socketPath, command, options) => sendDaemonCommand(socketPath, command, options),
   }
 }

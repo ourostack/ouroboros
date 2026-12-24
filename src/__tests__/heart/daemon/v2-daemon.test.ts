@@ -512,10 +512,7 @@ describe("startV2Chat", () => {
     expect(fs.readFileSync(seen, "utf-8")).toBe(`chat\n--bundle\n${bundleRoot}\n`)
 
     installOuroV2(homeDir, "#!/bin/sh\nkill -TERM $$\n")
-    const chat = startV2Chat("slugger", bundleRoot, { searchPath, homeDir })
-    // Ctrl-C while the chat is open is left to ouro-v2.
-    process.listeners("SIGINT").at(-1)!("SIGINT")
-    expect(await chat).toBe(143)
+    expect(await startV2Chat("slugger", bundleRoot, { searchPath, homeDir })).toBe(143)
     expect(process.listenerCount("SIGINT")).toBe(listeners)
   })
 

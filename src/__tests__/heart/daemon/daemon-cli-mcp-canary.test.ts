@@ -1,3 +1,6 @@
+import * as fs from "fs"
+import * as os from "os"
+import * as path from "path"
 import { describe, expect, it, vi, beforeEach } from "vitest"
 import type { OuroCliDeps } from "../../../heart/daemon/cli-types"
 
@@ -240,7 +243,7 @@ describe("ouro mcp canary", () => {
     }))
     expect(mockFormatMcpStatusDoctorResult).toHaveBeenCalledWith(expect.objectContaining({
       summary: "mcp canary ok",
-    }), "slugger")
+    }), "slugger", false)
   })
 
   it("returns JSON bridge repair guidance for a healthy direct doctor", async () => {
@@ -281,5 +284,15 @@ describe("ouro mcp canary", () => {
       actor: "agent-runnable",
       commands: ["ouro doctor", "ouro mcp doctor --agent slugger"],
     })
+  })
+
+  it.each(["canary", "doctor"])("mcp %s starts an ouro-v2 agent's server without v1's socket", async (word) => {
+    const bundlesRoot = fs.mkdtempSync(path.join(os.tmpdir(), "ouro-canary-v2-"))
+    fs.mkdirSync(path.join(bundlesRoot, "slugger.ouro"))
+    fs.writeFileSync(path.join(bundlesRoot, "slugger.ouro", "bundle-meta.json"), JSON.stringify({ engine: "rust-v2" }))
+    mockRunMcpStatusCanary.mockResolvedValueOnce({ ok: true, summary: "ok", details: [] })
+    await runOuroCli(["mcp", word, "--agent", "slugger"], { ...deps(), bundlesRoot })
+    fs.rmSync(bundlesRoot, { recursive: true, force: true })
+    expect(mockRunMcpStatusCanary.mock.calls[0][0].commandArgs.slice(1)).toEqual(["mcp-serve", "--agent", "slugger"])
   })
 })

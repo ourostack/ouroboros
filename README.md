@@ -77,8 +77,9 @@ Every agent lives outside this repo in `~/AgentBundles/<agent>.ouro/`: `agent.js
 
 ## Connect dev tools
 
-- **v2:** [`plugins/ouroboros-agent/`](plugins/ouroboros-agent/README.md) serves an agent to Copilot CLI, Claude Code and Codex with `ouro-v2 mcp-serve --agent <name>` (stdio, or `--http`), and to ACP editors with `ouro-v2 acp-serve --bundle ~/AgentBundles/<name>.ouro`. The GitHub Copilot app connects straight to `sense-ahp`: see [`docs/copilot-app-integration.md`](docs/copilot-app-integration.md).
-- **v1:** `ouro setup --tool claude-code --agent <name>` (or `--tool codex`) registers the MCP bridge and non-blocking lifecycle hooks, and `ouro mcp doctor --agent <name> --json` checks them. See [`skills/configure-dev-tools.md`](skills/configure-dev-tools.md) and [`docs/mcp-repair.md`](docs/mcp-repair.md).
+- **Any agent:** `ouro setup --tool claude-code --agent <name>` (or `--tool codex`) registers `ouro mcp-serve --agent <name>`, and `ouro mcp doctor --agent <name>` checks it. An ACP editor launches `ouro acp-serve --agent <name>`. See [`skills/configure-dev-tools.md`](skills/configure-dev-tools.md) and [`docs/mcp-repair.md`](docs/mcp-repair.md).
+- **v2 only:** [`plugins/ouroboros-agent/`](plugins/ouroboros-agent/README.md) serves an agent to Copilot CLI, Claude Code and Codex as a plugin, over stdio or `--http`. The GitHub Copilot app connects straight to `sense-ahp`: see [`docs/copilot-app-integration.md`](docs/copilot-app-integration.md).
+- **v1 only:** `ouro setup --tool claude-code` also adds non-blocking lifecycle hooks.
 
 ### Reaching an agent from Orca or a script
 

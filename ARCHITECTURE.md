@@ -177,7 +177,7 @@ The MCP bridge is how agents talk to developer tools like Claude Code and Codex.
 - Sessions are keyed by the dev tool's session ID (e.g., Claude Code's session ID). This means each Claude Code session gets its own conversation thread with the agent.
 - Read-only tools like `status` and `search_facts` work even without the daemon running because they read the filesystem directly. `search_facts` is lookup only; missing hits are not evidence that the agent has no belief or preference. Conversation tools require the daemon.
 
-The `ouro setup --tool <tool> --agent <name>` command handles registration automatically, including lifecycle hooks.
+The `ouro setup --tool <tool> --agent <name>` command handles registration automatically, including lifecycle hooks for an agent on v1. For an agent on ouro-v2, `ouro mcp-serve` and `ouro acp-serve` hand over to `ouro-v2`, which serves its own tools from the agent's running daemon.
 
 ### BlueBubbles-specific behavior
 

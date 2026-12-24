@@ -346,7 +346,8 @@ function otherClaudeServerName(configPath: string, agent: string): string | unde
     return undefined // no config yet, or one `claude mcp add` will report on itself
   }
   return Object.entries(servers ?? {}).find(([name, { args = [] }]) =>
-    name !== `ouro-${agent}` && args.includes("mcp-serve") && args[args.indexOf("--agent") + 1] === agent)?.[0]
+    name !== `ouro-${agent}` && args.includes("mcp-serve")
+    && (args[args.indexOf("--agent") + 1] === agent || path.basename(args[args.indexOf("--bundle") + 1]) === `${agent}.ouro`))?.[0]
 }
 
 function registerMcpServer(addCommand: string, removeCommand: string): "registered" | "replaced" {
@@ -1041,7 +1042,7 @@ function daemonDown(command: OuroCliCommand, deps: OuroCliDeps): never {
   if (agent) {
     if (runsOnV2(agent, deps)) message = `This works only for agents on v1's daemon, and ${agent} runs on ouro-v2. Ask it instead. Run: ouro ${askInstead(shellArg(agent))}`
   } else if (agentsOnV2OnlyMachine(deps.bundlesRoot ?? getAgentBundlesRoot()).length > 0) {
-    message = `This works only for agents on v1's daemon, and every agent on this machine runs on ouro-v2. Ask the agent instead. Run: ouro ${askInstead("<agent>")}`
+    message = `This works only for agents on v1's daemon, and no agent on this machine uses it. Ask the agent instead. Run: ouro ${askInstead("<agent>")}`
   }
   emitNervesEvent({
     level: "warn",
@@ -1137,6 +1138,31 @@ async function openV2Chat(agent: string, deps: OuroCliDeps): Promise<boolean> {
   }
   if (exitCode !== 0) deps.setExitCode?.(exitCode)
   return true
+}
+
+/** Serves an ouro-v2 agent to a coding tool with ouro-v2; its stdin and stdout are the tool's. */
+async function serveFromV2(command: Extract<OuroCliCommand, { kind: "mcp-serve" | "acp-serve" }>, deps: OuroCliDeps): Promise<string> {
+  const { kind, agent } = command
+  const bundleRoot = agentBundleRoot(agent, deps)
+  // Dropping one of these quietly would change who the tool speaks as, or which tools the session gets.
+  const v1Flag = command.workbenchMcp !== undefined ? "--workbench-mcp"
+    : command.kind === "mcp-serve" ? undefined
+      : command.observeOnly ? "--observe-only" : command.friendId ? "--friend-id" : undefined
+  if (v1Flag) {
+    throw Object.assign(new Error(`${v1Flag} works only for agents on v1, and ${agent} runs on ouro-v2. Without it, run: ouro ${kind} --agent ${shellArg(agent)}`), { code: "v1-only-flag" })
+  }
+  const friend = command.kind === "mcp-serve" && command.friendId ? ["--friend", command.friendId] : []
+  /* v8 ignore next -- production default: tests stand in for ouro-v2 @preserve */
+  const exitCode = await (deps.runV2Command ?? runV2Command)(kind, [kind, "--bundle", bundleRoot, ...friend])
+  if (exitCode === null) throw v2Missing(`${agent} runs on ouro-v2`, "it can't be served", `${kind} --bundle ${shellArg(bundleRoot)}`)
+  if (exitCode !== 0) deps.setExitCode?.(exitCode)
+  return ""
+}
+
+/** The server a coding tool starts for the agent, as this Node process runs it. An ouro-v2 agent has no v1 socket. */
+function mcpServeArgs(agent: string, socketPath: string, deps: OuroCliDeps): string[] {
+  const args = [path.join(__dirname, "ouro-bot-entry.js"), "mcp-serve", "--agent", agent]
+  return runsOnV2(agent, deps) ? args : [...args, "--socket", socketPath]
 }
 
 /** What does the same job for an agent on v1, by the ouro-v2 command's name; the agent's name goes last. */
@@ -7987,7 +8013,15 @@ export async function runOuroCli(args: string[], deps: OuroCliDeps = createDefau
   if (command.kind === "v2.run" || command.kind === "v2.read") return handToV2(command, deps)
   refuseV1Only(command, deps)
 
+  if ((command.kind === "mcp-serve" || command.kind === "acp-serve") && runsOnV2(command.agent, deps)) return serveFromV2(command, deps)
+
   if (command.kind === "hook") {
+    // Settings from when the agent was on v1 still call this. ouro-v2 has no place for these notes but a model turn each.
+    if (runsOnV2(command.agent, deps)) {
+      const answer = JSON.stringify({ continue: true })
+      deps.writeStdout(answer)
+      return answer
+    }
     await refreshHookSentinel(command, deps)
   }
 
@@ -9258,24 +9292,27 @@ export async function runOuroCli(args: string[], deps: OuroCliDeps = createDefau
       const otherName = otherClaudeServerName(`${claudeConfigDir}.json`, setupAgent)
       const mcpRegistration = otherName ? `already registered as ${otherName}, left as it is` : registerMcpServer(mcpAddCmd, mcpRemoveCmd)
 
-      // 2. Write hooks config
-      const settingsPath = path.join(claudeConfigDir, "settings.json")
-      let settings: Record<string, unknown> = {}
-      if (fs.existsSync(settingsPath)) {
-        try {
-          settings = JSON.parse(fs.readFileSync(settingsPath, "utf-8"))
-        } catch { /* start fresh */ }
-      }
+      // 2. Write hooks config. An ouro-v2 agent takes no notes from them.
+      const hooks = !runsOnV2(setupAgent, deps)
+      fs.mkdirSync(claudeConfigDir, { recursive: true })
+      if (hooks) {
+        const settingsPath = path.join(claudeConfigDir, "settings.json")
+        let settings: Record<string, unknown> = {}
+        if (fs.existsSync(settingsPath)) {
+          try {
+            settings = JSON.parse(fs.readFileSync(settingsPath, "utf-8"))
+          } catch { /* start fresh */ }
+        }
 
-      settings.hooks = {
-        ...(settings.hooks as Record<string, unknown> ?? {}),
-        SessionStart: [{ hooks: [{ type: "command", command: `${hookPrefix}ouro hook session-start --agent ${setupAgent}`, timeout: 5 }] }],
-        Stop: [{ hooks: [{ type: "command", command: `${hookPrefix}ouro hook stop --agent ${setupAgent}`, timeout: 5 }] }],
-        PostToolUse: [{ matcher: "Bash|Edit|Write", hooks: [{ type: "command", command: `${hookPrefix}ouro hook post-tool-use --agent ${setupAgent}`, timeout: 5 }] }],
-      }
+        settings.hooks = {
+          ...(settings.hooks as Record<string, unknown> ?? {}),
+          SessionStart: [{ hooks: [{ type: "command", command: `${hookPrefix}ouro hook session-start --agent ${setupAgent}`, timeout: 5 }] }],
+          Stop: [{ hooks: [{ type: "command", command: `${hookPrefix}ouro hook stop --agent ${setupAgent}`, timeout: 5 }] }],
+          PostToolUse: [{ matcher: "Bash|Edit|Write", hooks: [{ type: "command", command: `${hookPrefix}ouro hook post-tool-use --agent ${setupAgent}`, timeout: 5 }] }],
+        }
 
-      fs.mkdirSync(path.dirname(settingsPath), { recursive: true })
-      fs.writeFileSync(settingsPath, JSON.stringify(settings, null, 2))
+        fs.writeFileSync(settingsPath, JSON.stringify(settings, null, 2))
+      }
 
       emitNervesEvent({
         component: "daemon",
@@ -9295,7 +9332,7 @@ export async function runOuroCli(args: string[], deps: OuroCliDeps = createDefau
         fs.writeFileSync(claudeMdPath, existingClaudeMd + agentInstructions)
       }
 
-      const message = `setup complete: claude-code + ${setupAgent}\n  MCP server ${mcpRegistration}\n  hooks configured\n  conversation formatting instructions added\n${setupReloadNotice("claude-code")}`
+      const message = `setup complete: claude-code + ${setupAgent}\n  MCP server ${mcpRegistration}\n  ${hooks ? "hooks configured" : `no hooks added: ${setupAgent} runs on ouro-v2, which doesn't use them`}\n  conversation formatting instructions added\n${setupReloadNotice("claude-code")}`
       deps.writeStdout(message)
       return message
     } else {
@@ -9307,14 +9344,7 @@ export async function runOuroCli(args: string[], deps: OuroCliDeps = createDefau
         agent: setupAgent,
         socketPath: deps.socketPath,
         command: process.execPath,
-        commandArgs: [
-          path.join(__dirname, "ouro-bot-entry.js"),
-          "mcp-serve",
-          "--agent",
-          setupAgent,
-          "--socket",
-          deps.socketPath,
-        ],
+        commandArgs: mcpServeArgs(setupAgent, deps.socketPath, deps),
         timeoutMs: SETUP_CANARY_TIMEOUT_MS,
       })
       if (!canary.ok) deps.setExitCode?.(1)
@@ -9341,14 +9371,7 @@ export async function runOuroCli(args: string[], deps: OuroCliDeps = createDefau
       agent: command.agent,
       socketPath: canarySocketPath,
       command: process.execPath,
-      commandArgs: [
-        path.join(__dirname, "ouro-bot-entry.js"),
-        "mcp-serve",
-        "--agent",
-        command.agent,
-        "--socket",
-        canarySocketPath,
-      ],
+      commandArgs: mcpServeArgs(command.agent, canarySocketPath, deps),
       requiredSenses: command.requiredSenses ?? [],
     })
     if (!result.ok) deps.setExitCode?.(1)
@@ -9366,22 +9389,15 @@ export async function runOuroCli(args: string[], deps: OuroCliDeps = createDefau
       ignoreOverviewHealth: true,
       ignoreSenseHealth: true,
       hostStallObserved: command.hostStallObserved === true,
-      commandArgs: [
-        path.join(__dirname, "ouro-bot-entry.js"),
-        "mcp-serve",
-        "--agent",
-        command.agent,
-        "--socket",
-        canarySocketPath,
-      ],
+      commandArgs: mcpServeArgs(command.agent, canarySocketPath, deps),
     })
     if (!result.ok) deps.setExitCode?.(1)
     const jsonPayload = result.ok || result.repair
       ? { ...result, repair: result.repair ?? buildMcpBridgeRepairGuidance(command.agent) }
-      : { ...result, nextSteps: buildMcpDoctorNextSteps(result, command.agent) }
+      : { ...result, nextSteps: buildMcpDoctorNextSteps(result, command.agent, runsOnV2(command.agent, deps)) }
     const message = command.json
       ? JSON.stringify(jsonPayload, null, 2)
-      : formatMcpStatusDoctorResult(result, command.agent)
+      : formatMcpStatusDoctorResult(result, command.agent, runsOnV2(command.agent, deps))
     deps.writeStdout(message)
     return message
   }

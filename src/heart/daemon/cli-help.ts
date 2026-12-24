@@ -525,12 +525,12 @@ export const COMMAND_REGISTRY: Record<string, CommandHelp & { category: CommandC
   "acp-serve": {
     category: "System",
     description: "Start the ACP frontend adapter for an Ouro agent",
-    usage: "ouro acp-serve --agent <name> [--friend-id <id>] [--workbench-mcp [path]] [--observe-only]",
-    example: "ouro acp-serve --agent ouroboros --workbench-mcp",
+    usage: "ouro acp-serve --agent <name> [--friend-id <id>] [--workbench-mcp [path]] [--observe-only] (an agent on ouro-v2 takes only --agent)",
+    example: "ouro acp-serve --agent ouroboros",
   },
   setup: {
     category: "System",
-    description: "Register MCP server and hooks for a dev tool",
+    description: "Connect Claude Code or Codex to an agent",
     usage: "ouro setup --tool <claude-code|codex> [--agent <name>]",
     example: "ouro setup --tool claude-code",
   },
