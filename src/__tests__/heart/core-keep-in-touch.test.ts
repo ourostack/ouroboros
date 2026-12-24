@@ -155,12 +155,11 @@ function settleChunks(answer: string, callId = "call_settle_1") {
 type Visible = { at: number; text: string }
 type WorkRun = { at: number; name: string; quietMs: number }
 
-// Slugger, 2026-11-27: Ari asked over iMessage whether Slugger needed more to get his Imbox to zero. Slugger read it,
-// spent about 3.5 minutes setting up a lane (worktree, brief, waiting on the terminal) and said nothing until the end.
-// This replays that turn's shape on synthetic data: a slow first model call on a big context, then shell work.
-const ASK = "i also still have loads of emails in my imbox, do you need more to get me to imbox 0?"
-const ACK = "Nope, your calls so far are plenty. I'm handing the rest to a lane that goes through your Imbox sender by sender; I'll tell you once it's moving."
-const PROGRESS = "Lane's up and through the first 300 threads: marketing screened out, receipts in Paper Trail. Working on the newsletters next."
+// A person asks a quick question and the agent works for minutes, saying nothing until the end. This plays that turn's
+// shape: a slow first model call on a big context, then a run of slow tool calls.
+const ASK = "the recipe folder is still a mess, do you need anything else from me to sort it?"
+const ACK = "No, I have what I need. I'm sorting it one cuisine at a time and I'll tell you once the first batch is done."
+const PROGRESS = "The first 40 recipes are sorted: soups and breads are done. Working on the desserts next."
 
 function call(id: string, name: string, args: Record<string, unknown>) {
   return { index: 0, id, function: { name, arguments: JSON.stringify(args) } }
@@ -176,7 +175,7 @@ describe("nobody is left on read (keep in touch)", () => {
   beforeEach(async () => {
     vi.resetModules()
     vi.useFakeTimers({ toFake: ["Date"] })
-    start = Date.parse("2026-11-27T19:39:42.000Z")
+    start = Date.parse("2026-03-04T10:00:00.000Z")
     vi.setSystemTime(start)
     vi.mocked(fs.readFileSync).mockImplementation(defaultReadFileSync)
     mockCreate.mockReset()
@@ -202,7 +201,7 @@ describe("nobody is left on read (keep in touch)", () => {
         pending = ""
       })),
     })
-    // A tool that takes real time, like Slugger's `sleep 30` while waiting on the lane's terminal.
+    // A tool that takes real time, like a `sleep 30` while waiting on another process.
     const execTool = vi.fn(async (name: string) => {
       work.push({ at: Date.now() - start, name, quietMs: Date.now() - lastVisibleAt })
       advance(options.toolMs ?? 40_000)
@@ -214,8 +213,8 @@ describe("nobody is left on read (keep in touch)", () => {
     return { visible, work, run, callbacks }
   }
 
-  /** A model that does the work as Slugger did, and speaks only when the engine holds it. */
-  function sluggerModel() {
+  /** A model that works in silence, and speaks only when the engine holds it. */
+  function quietModel() {
     let step = 0
     mockCreate.mockImplementation((request: any) => {
       const last = JSON.stringify(request.messages.at(-1))
@@ -227,13 +226,13 @@ describe("nobody is left on read (keep in touch)", () => {
       if (last.includes("speak-first")) {
         return batch(call(`speak_${step}`, "speak", { message: PROGRESS }), call(`shell_${step}`, "read_file", { path: `/tmp/lane-${step}.txt` }))
       }
-      if (step > 16) return batch(call(`settle_${step}`, "settle", { answer: "All done: Imbox is at zero.", intent: "complete" }))
+      if (step > 16) return batch(call(`settle_${step}`, "settle", { answer: "All done: every recipe has a home.", intent: "complete" }))
       return batch(call(`shell_${step}`, "read_file", { path: `/tmp/lane-${step}.txt` }))
     })
   }
 
   it("before any work runs past the 15-second bound, the agent has acked in its own words", async () => {
-    sluggerModel()
+    quietModel()
     const { visible, work, run } = harness()
 
     expect((await run()).outcome).toBe("settled")
@@ -247,7 +246,7 @@ describe("nobody is left on read (keep in touch)", () => {
   })
 
   it("keeps the person posted at the long interval, and never per tool call", async () => {
-    sluggerModel()
+    quietModel()
     const { visible, run } = harness()
 
     await run()
@@ -263,8 +262,8 @@ describe("nobody is left on read (keep in touch)", () => {
   })
 
   it("leaves a quick turn alone: it works and answers without an ack", async () => {
-    mockCreate.mockImplementationOnce(() => { advance(3_000); return batch(call("read_1", "read_file", { path: "/tmp/imbox-count" })) })
-    mockCreate.mockImplementationOnce(() => { advance(3_000); return batch(call("settle_1", "settle", { answer: "Nope, 12 left and they're all yours to answer.", intent: "complete" })) })
+    mockCreate.mockImplementationOnce(() => { advance(3_000); return batch(call("read_1", "read_file", { path: "/tmp/recipe-count" })) })
+    mockCreate.mockImplementationOnce(() => { advance(3_000); return batch(call("settle_1", "settle", { answer: "No, 12 left and I can place them all.", intent: "complete" })) })
     const { visible, work, run } = harness({ toolMs: 2_000 })
 
     expect((await run()).outcome).toBe("settled")
@@ -275,7 +274,7 @@ describe("nobody is left on read (keep in touch)", () => {
   })
 
   it("sends only the speak's words on iMessage, never the model's unsent narration from a held batch", async () => {
-    mockCreate.mockImplementationOnce(() => { advance(20_000); return makeStream([makeChunk("Let me check your inbox."), makeChunk(undefined, [call("read_1", "read_file", { path: "/tmp/a" })])]) })
+    mockCreate.mockImplementationOnce(() => { advance(20_000); return makeStream([makeChunk("Let me look in the folder."), makeChunk(undefined, [call("read_1", "read_file", { path: "/tmp/a" })])]) })
     mockCreate.mockImplementationOnce(() => { advance(5_000); return batch(call("speak_2", "speak", { message: ACK }), call("read_2", "read_file", { path: "/tmp/b" })) })
     mockCreate.mockImplementationOnce(() => { advance(5_000); return batch(call("settle_3", "settle", { answer: "Done.", intent: "complete" })) })
     const { visible, callbacks, run } = harness()
@@ -299,7 +298,7 @@ describe("nobody is left on read (keep in touch)", () => {
   })
 
   it("stays out of group chats, where staying quiet can be the right reply", async () => {
-    sluggerModel()
+    quietModel()
     const { visible, run } = harness({ context: { isGroupChat: true } })
 
     await run()
@@ -309,7 +308,7 @@ describe("nobody is left on read (keep in touch)", () => {
   })
 
   it("stops holding work once a speak can't reach the person", async () => {
-    sluggerModel()
+    quietModel()
     const { work, run } = harness({ flushNow: async () => { throw new Error("BlueBubbles unreachable") } })
 
     expect((await run()).outcome).toBe("settled")

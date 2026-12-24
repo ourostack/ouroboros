@@ -1309,13 +1309,11 @@ export function createBlueBubblesCallbacks(
   // this closure is scoped tightly: each fresh inbound turn starts with an
   // empty set. Mid-turn settle/proof retry loops historically caused the
   // agent to re-emit the same answer through multiple speak calls and a
-  // final flush, surfacing as 4 near-identical iMessages from one ask
-  // (2026-05-08 06:18 incident). The guard lets the engine retry harmlessly
-  // without duplicating outward delivery to the friend.
+  // final flush, surfacing as 4 near-identical iMessages from one ask. The guard lets
+  // the engine retry harmlessly without duplicating outward delivery to the friend.
   //
   // PR #699 used exact whitespace+case-normalized match. Post-#699 evidence
-  // (2026-05-09 05:25 UTC, evt-001814 + evt-001818) showed two answers that
-  // start "yep — I looked it up… Assuming you mean AMC's The Audacity…" with
+  // showed two answers that both start "yep — I looked it up…" with
   // substantially the same content but slight rephrasing — the LLM rewrites
   // the same answer on a retry/recovery loop and bypasses an exact-match
   // guard. We now also keep the original token sets so a fuzzy (Jaccard)

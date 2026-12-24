@@ -113,7 +113,7 @@ function writeLatestRsvpSnapshot(agentRoot: string): void {
   const snapshot = buildRsvpSnapshot({
     agent: "slugger",
     fetchedAt: "2026-07-10T10:00:00.000Z",
-    source: { kind: "aisleplanner", weddingId: "484532", eventId: "2081539", adapter: "aisleplanner-api-v1" },
+    source: { kind: "aisleplanner", weddingId: "100001", eventId: "2000002", adapter: "aisleplanner-api-v1" },
     guests: {
       pending_1: { first_name: "Casey", last_name: "Pending", attending_status: null },
       attending_1: { first_name: "Alex", last_name: "Attending", attending_status: "attending" },
@@ -165,7 +165,7 @@ function seedRsvpOperationalBundle(): ReturnType<typeof createTmpBundle> {
     policyVersion: "rsvp-config/v1",
     agent: "slugger",
     mode: "shadow",
-    source: { kind: "aisleplanner", weddingId: "484532", eventId: "2081539" },
+    source: { kind: "aisleplanner", weddingId: "100001", eventId: "2000002" },
     credentialRef: { runtimeConfigItem: "runtime/config", runtimeConfigPath: "rsvp.aisleplanner" },
     bluebubblesRoute: { chatGuid: forbiddenCliIncidentChatGuid, chatIdentifier: "wedding-chat" },
     cutover: { legacyRoot },

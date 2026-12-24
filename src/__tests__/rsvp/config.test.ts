@@ -32,8 +32,8 @@ function readyConfig(overrides: Partial<RsvpNativeConfig> = {}): RsvpNativeConfi
     mode: "shadow",
     source: {
       kind: "aisleplanner",
-      weddingId: "484532",
-      eventId: "2081539",
+      weddingId: "100001",
+      eventId: "2000002",
     },
     credentialRef: {
       runtimeConfigItem: "runtime/config",
@@ -168,8 +168,8 @@ describe("native RSVP config", () => {
       aisleplanner: {
         username: "ari@example.com",
         password: "legacy-secret",
-        wedding_id: 484532,
-        event_id: 2081539,
+        wedding_id: 100001,
+        event_id: 2000002,
       },
       bluebubbles: {
         server_url: "http://localhost:1234",
@@ -201,7 +201,7 @@ describe("native RSVP config", () => {
       configPath: rsvpConfigPath(agentRoot),
       runtimeConfigItem: "vault:slugger:runtime/config",
       redactedConfig: {
-        source: { weddingId: "484532", eventId: "2081539" },
+        source: { weddingId: "100001", eventId: "2000002" },
         bluebubblesRoute: { chatGuid: "any;+;wedding-chat" },
       },
     })
@@ -215,7 +215,7 @@ describe("native RSVP config", () => {
     }, new Date("2026-07-09T17:45:00.000Z"))
 
     const rawNativeConfig = fs.readFileSync(rsvpConfigPath(agentRoot), "utf-8")
-    expect(rawNativeConfig).toContain("484532")
+    expect(rawNativeConfig).toContain("100001")
     expect(rawNativeConfig).toContain("any;+;wedding-chat")
     expect(rawNativeConfig).toContain(legacyRoot)
     expect(rawNativeConfig).not.toContain("legacy-secret")
@@ -250,7 +250,7 @@ describe("native RSVP config", () => {
     expect(fs.existsSync(rsvpConfigPath(agentRoot))).toBe(false)
 
     fs.writeFileSync(path.join(legacyRoot, "config.json"), JSON.stringify({
-      aisleplanner: { username: "ari@example.com", wedding_id: 484532, event_id: 2081539 },
+      aisleplanner: { username: "ari@example.com", wedding_id: 100001, event_id: 2000002 },
       bluebubbles: { chat_guid: "any;+;wedding-chat" },
     }), "utf-8")
 
@@ -346,7 +346,7 @@ describe("native RSVP config", () => {
         username: "ari@example.com",
         password: "legacy-secret",
         wedding_id: {},
-        event_id: 2081539,
+        event_id: 2000002,
       },
       bluebubbles: { chat_guid: "any;+;wedding-chat" },
     }), "utf-8")
@@ -368,8 +368,8 @@ describe("native RSVP config", () => {
       aisleplanner: {
         username: "ari@example.com",
         password: "legacy-secret",
-        wedding_id: 484532,
-        event_id: 2081539,
+        wedding_id: 100001,
+        event_id: 2000002,
       },
       bluebubbles: { chat_guid: "any;+;wedding-chat", account_id: "icloud" },
     }), "utf-8")
@@ -495,8 +495,8 @@ describe("native RSVP config", () => {
       aisleplanner: {
         username: "ari@example.com",
         password: "legacy-secret",
-        wedding_id: 484532,
-        event_id: 2081539,
+        wedding_id: 100001,
+        event_id: 2000002,
       },
       bluebubbles: { chat_guid: "any;+;wedding-chat" },
     }), "utf-8")
@@ -522,8 +522,8 @@ describe("native RSVP config", () => {
       aisleplanner: {
         username: "ari@example.com",
         password: "legacy-secret",
-        wedding_id: 484532,
-        event_id: 2081539,
+        wedding_id: 100001,
+        event_id: 2000002,
       },
       bluebubbles: { chat_guid: "any;+;wedding-chat" },
     }), "utf-8")

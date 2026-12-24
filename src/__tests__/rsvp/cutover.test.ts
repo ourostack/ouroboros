@@ -59,8 +59,8 @@ function makeLegacyRoot(options: { sendEnabled?: boolean } = {}): { legacyRoot: 
     aisleplanner: {
       username: "ari@example.com",
       password: "aisleplanner-password",
-      wedding_id: "484532",
-      event_id: "2081539",
+      wedding_id: "100001",
+      event_id: "2000002",
     },
     bluebubbles: {
       server_url: forbiddenServerUrl,

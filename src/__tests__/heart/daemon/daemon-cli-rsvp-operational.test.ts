@@ -156,13 +156,13 @@ function configWithCutover(legacyRoot: string): typeof rsvpConfig & { cutover: {
 
 const previousSnapshot = {
   snapshotId: "snap_previous",
-  summary: { attending: 148, declined: 123, pending: 2, unknown: 0, total: 273 },
+  summary: { attending: 39, declined: 12, pending: 2, unknown: 0, total: 53 },
   guests: [],
 }
 
 const currentSnapshot = {
   snapshotId: "snap_current",
-  summary: { attending: 149, declined: 123, pending: 1, unknown: 0, total: 273 },
+  summary: { attending: 40, declined: 12, pending: 1, unknown: 0, total: 53 },
   guests: [{ id: "pending-1", displayName: "Casey Pending", firstName: "Casey", lastName: "Pending", groupId: null, status: "pending", sourceStatus: "pending" }],
 }
 
@@ -1289,7 +1289,7 @@ describe("ouro rsvp operational CLI wiring", () => {
     const nativeBaselineSnapshot = {
       ...previousSnapshot,
       snapshotId: "snap_native_outbound",
-      summary: { attending: 149, declined: 123, pending: 1, unknown: 0, total: 273 },
+      summary: { attending: 40, declined: 12, pending: 1, unknown: 0, total: 53 },
     }
     rsvpMocks.readRsvpConfig.mockReturnValue({ ok: true, config: rsvpConfig })
     rsvpMocks.validateRsvpReadiness.mockReturnValue({ ok: true, checks: [] })

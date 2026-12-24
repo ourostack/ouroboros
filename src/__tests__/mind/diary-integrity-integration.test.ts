@@ -30,7 +30,7 @@ describe("diary integrity integration with saveDiaryEntry", () => {
 
   it("does not emit diary_integrity_warning for clean text", async () => {
     await saveDiaryEntry({
-      text: "Ari likes sushi and lives in Seattle",
+      text: "Sam likes sushi and lives in Elmford",
       source: "tool:diary_write",
       diaryRoot: tmpDir,
       idFactory: () => "clean-entry-1",
@@ -46,7 +46,7 @@ describe("diary integrity integration with saveDiaryEntry", () => {
     // Entry still persists
     const factsPath = path.join(tmpDir, "facts.jsonl")
     const content = fs.readFileSync(factsPath, "utf8").trim()
-    expect(content).toContain("Ari likes sushi")
+    expect(content).toContain("Sam likes sushi")
   })
 
   it("emits diary_integrity_warning for suspicious text and still persists", async () => {

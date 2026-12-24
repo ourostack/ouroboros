@@ -48,7 +48,7 @@ function makeAgentRoot(): string {
     policyVersion: "rsvp-config/v1",
     agent: "slugger",
     mode: "shadow",
-    source: { kind: "aisleplanner", weddingId: "484532", eventId: "2081539" },
+    source: { kind: "aisleplanner", weddingId: "100001", eventId: "2000002" },
     credentialRef: { runtimeConfigItem: "runtime/config", runtimeConfigPath: "rsvp.aisleplanner" },
     bluebubblesRoute: { chatGuid: forbiddenChatGuid, chatIdentifier: "wedding-chat" },
   }), "utf-8")
@@ -68,7 +68,7 @@ function makeAgentRoot(): string {
   fs.writeFileSync(path.join(agentRoot, "state", "rsvp", "snapshots", "latest.json"), JSON.stringify({
     snapshotId: "snap_latest",
     fetchedAt: "2026-07-09T17:59:00.000Z",
-    counts: { attending: 149, declined: 123, pending: 1 },
+    counts: { attending: 40, declined: 12, pending: 1 },
   }), "utf-8")
   fs.writeFileSync(path.join(agentRoot, "state", "rsvp", "spend-ledger.json"), JSON.stringify({
     runs: [{ operationId: "habit_1", provider: "none", tokens: 0 }],
@@ -149,7 +149,7 @@ describe("RSVP incident bundle", () => {
       latestFetch: {
         status: "pass",
         snapshotId: "snap_latest",
-        counts: { attending: 149, declined: 123, pending: 1 },
+        counts: { attending: 40, declined: 12, pending: 1 },
       },
       deliveryReconciliation: {
         status: "pass",

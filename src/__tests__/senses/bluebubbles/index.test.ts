@@ -419,7 +419,7 @@ const groupThreadPayload = {
         guid: "any;+;35820e69c97c459992d29a334f412979",
         style: 43,
         chatIdentifier: "35820e69c97c459992d29a334f412979",
-        displayName: "Consciousness TBD",
+        displayName: "Book club",
       },
     ],
   },
@@ -621,7 +621,7 @@ const groupReactionPayload = {
         guid: "any;+;35820e69c97c459992d29a334f412979",
         style: 43,
         chatIdentifier: "35820e69c97c459992d29a334f412979",
-        displayName: "Consciousness TBD",
+        displayName: "Book club",
       },
     ],
   },
@@ -1966,7 +1966,7 @@ describe("BlueBubbles sense runtime", () => {
       callbacks.onToolEnd("browser_snapshot", "ok", true)
       callbacks.onToolStart("browser_click", { element: "Reject cookies" })
       callbacks.onToolEnd("browser_click", "ok", true)
-      callbacks.onToolStart("browser_type", { element: "From", text: "Basel SBB" })
+      callbacks.onToolStart("browser_type", { element: "From", text: "Elmford Central" })
       callbacks.onToolEnd("browser_type", "ok", true)
       callbacks.onToolStart("browser_wait_for", { time: "2" })
       callbacks.onToolEnd("browser_wait_for", "ok", true)
@@ -2642,7 +2642,7 @@ describe("BlueBubbles sense runtime", () => {
     mocks.resolveContext.mockResolvedValueOnce({
       friend: {
         id: "group-uuid",
-        name: "Consciousness TBD",
+        name: "Book club",
         externalIds: [],
         tenantMemberships: [],
         toolPreferences: {},
@@ -2669,7 +2669,7 @@ describe("BlueBubbles sense runtime", () => {
       expect.objectContaining({
         provider: "imessage-handle",
         externalId: "group:any;+;35820e69c97c459992d29a334f412979",
-        displayName: "Consciousness TBD",
+        displayName: "Book club",
         channel: "bluebubbles",
       }),
     )
@@ -2688,7 +2688,7 @@ describe("BlueBubbles sense runtime", () => {
       expect.objectContaining({
         chat: expect.objectContaining({
           chatGuid: "any;+;35820e69c97c459992d29a334f412979",
-          displayName: "Consciousness TBD",
+          displayName: "Book club",
         }),
       }),
     )
@@ -5948,15 +5948,14 @@ describe("BlueBubbles sense runtime", () => {
     latestTurns.clearPending(orphan)
   })
 
-  it("hands the turn every message of a burst, the link included, each on its own line (Slugger, 2026-11-29)", async () => {
-    // 2026-11-29 18:00:43Z: Ari sent three texts in a burst. The link needed a repair fetch for its preview, the plain
-    // text after it took the chat first, and the link never reached the session; the other two reached the model as
-    // "small size^from rach". These are the exact three messages.
-    const LINK = "https://izakov.diamonds/collections/chai/products/14k-gold-hebrew-chai-baguette-diamond-necklace-charm"
+  it("hands the turn every message of a burst, the link included, each on its own line", async () => {
+    // Three texts in a burst. The link needs a repair fetch for its preview, so the plain text after it could take the
+    // chat first and the link never reached the session; the other two reached the model as "the paperback^from a friend".
+    const LINK = "https://books.example.test/catalog/paper-lanterns"
     const burst = [
-      { guid: "954BCA81-17CD-4385-87F0-3BDD79D779A2", text: "next piece of jewelry on my wishlist: small size" },
-      { guid: "197C844A-A655-4721-B88A-0D935FBA2BC4", text: LINK, link: true },
-      { guid: "F785B5B4-75DF-4E68-8DC2-1A9A2AEA6B2F", text: "^from rach :) have a good spot to note this?" },
+      { guid: "00000000-0000-4000-8000-000000000001", text: "one for the reading list: the paperback" },
+      { guid: "00000000-0000-4000-8000-000000000002", text: LINK, link: true },
+      { guid: "00000000-0000-4000-8000-000000000003", text: "^from a friend :) where should this go?" },
     ]
     const payloads = burst.map((message, index) => ({
       ...dmTopLevelPayload,
@@ -5964,7 +5963,7 @@ describe("BlueBubbles sense runtime", () => {
         ...dmTopLevelPayload.data,
         guid: message.guid,
         text: message.text,
-        dateCreated: Date.parse("2026-11-29T18:00:43.000Z") + index * 500,
+        dateCreated: Date.parse("2026-03-04T10:00:00.000Z") + index * 500,
         ...(message.link ? { hasPayloadData: true, balloonBundleId: "com.apple.messages.URLBalloonProvider" } : {}),
       },
     }))
@@ -6006,7 +6005,7 @@ describe("BlueBubbles sense runtime", () => {
     const sent = joinAdjacentUserMessages(turnMessages).filter((message) => message.role === "user")
     expect(sent.map((message) => message.content)).toEqual([expectedLines.join("\n")])
     expect(String(sent[0]!.content)).toContain(LINK)
-    expect(String(sent[0]!.content)).not.toContain("small size^from rach")
+    expect(String(sent[0]!.content)).not.toContain("the paperback^from a friend")
   })
 
   it("closes a live text as superseded when recovery took the chat for a newer message while it was being repaired", async () => {
@@ -6034,8 +6033,7 @@ describe("BlueBubbles sense runtime", () => {
   })
 
   it("sends the reply to the second of two quick texts when the context fetch fails and runtime sync re-reads both", async () => {
-    // 2026-11-22 20:51Z and 22:03Z: two texts 24 s apart, the first superseded,
-    // the context fetch failed, and the second reply never went out.
+    // Two texts 24 s apart, the first superseded: when the context fetch failed, the second reply never went out.
     const tempAgentRoot = makeTempDir()
     mocks.getAgentRoot.mockReturnValue(tempAgentRoot)
     const now = Date.now()
@@ -11626,7 +11624,7 @@ describe("BlueBubbles sense runtime", () => {
     mocks.resolveContext.mockResolvedValueOnce({
       friend: {
         id: "group-uuid",
-        name: "Consciousness TBD",
+        name: "Book club",
         externalIds: [],
         tenantMemberships: [],
         toolPreferences: {},
@@ -12206,7 +12204,7 @@ describe("BlueBubbles sense runtime", () => {
         messageGuid: "script-report-guid",
         timestamp: dmTopLevelPayload.data.dateCreated - 3_000,
         fromMe: true,
-        textForAgent: "RSVP Update -- Wedding\n149 attending / 123 declined / 1 pending",
+        textForAgent: "RSVP Update -- Wedding\n40 attending / 12 declined / 1 pending",
       }),
       {
         ...makeCatchUpMessage({
@@ -12608,7 +12606,7 @@ describe("BlueBubbles sense runtime", () => {
         messageGuid: "script-report-guid",
         timestamp: dmTopLevelPayload.data.dateCreated - 3_000,
         fromMe: true,
-        textForAgent: "RSVP Update -- Wedding\n149 attending / 123 declined / 1 pending",
+        textForAgent: "RSVP Update -- Wedding\n40 attending / 12 declined / 1 pending",
       }),
     ])
 
@@ -12648,7 +12646,7 @@ describe("BlueBubbles sense runtime", () => {
         messageGuid: "script-report-guid",
         timestamp: dmTopLevelPayload.data.dateCreated - 3_000,
         fromMe: true,
-        textForAgent: "RSVP Update -- Wedding\n149 attending / 123 declined / 1 pending",
+        textForAgent: "RSVP Update -- Wedding\n40 attending / 12 declined / 1 pending",
       }),
     ])
 
@@ -12767,7 +12765,7 @@ describe("BlueBubbles sense runtime", () => {
         { role: "system", content: "system prompt" },
         {
           role: "assistant",
-          content: "RSVP Update -- Wedding\n149 attending / 123 declined / 1 pending",
+          content: "RSVP Update -- Wedding\n40 attending / 12 declined / 1 pending",
         },
       ],
     })
@@ -12781,7 +12779,7 @@ describe("BlueBubbles sense runtime", () => {
         messageGuid: "script-report-guid",
         timestamp: dmTopLevelPayload.data.dateCreated - 3_000,
         fromMe: true,
-        textForAgent: "RSVP Update -- Wedding\n149 attending / 123 declined / 1 pending",
+        textForAgent: "RSVP Update -- Wedding\n40 attending / 12 declined / 1 pending",
       }),
     ])
 
@@ -12966,7 +12964,7 @@ describe("BlueBubbles sense runtime", () => {
       messages: [{
         timestamp: "2026-03-07T21:59:00.000Z",
         authorLabel: "Slugger",
-        body: "RSVP Update -- Wedding\n149 attending / 123 declined / 1 pending",
+        body: "RSVP Update -- Wedding\n40 attending / 12 declined / 1 pending",
         sourceRef: {
           sense: "bluebubbles",
           adapter: "bluebubbles-api-v1",
@@ -16991,11 +16989,10 @@ describe("isAgentSelfHandle", () => {
 })
 
 describe("BlueBubbles failed reply retry", () => {
-  // Real failures from 2026-10-27 in chat:any;-;owner@example.test: both replies
-  // timed out at the final transport and were wrongly marked handled.
-  const stuckGuid = "F53240B5-491C-4BA1-8707-4DC8E4D00727"
-  const retriedGuid = "E7080C7C-81EE-4C97-8369-6695349CDD12"
-  const otherChatGuid = "6C4F1D2E-8A1B-4F3C-9D5E-2B7A0C9E1F34"
+  // Both replies time out at the final transport, which used to mark them handled.
+  const stuckGuid = "00000000-0000-4000-8000-000000000011"
+  const retriedGuid = "00000000-0000-4000-8000-000000000012"
+  const otherChatGuid = "00000000-0000-4000-8000-000000000013"
   const recoveryBackoffMs = 11 * 60_000
 
   function dmPayload(guid: string, handle = "owner@example.test") {

@@ -1333,7 +1333,7 @@ describe("provider CLI command parsing", () => {
       ["--agent", "--agent"],
       ["--agent", "--json"],
       ["--agent", "  --json"],
-      ["--agent", "Slugger", "--agent", "Rach"],
+      ["--agent", "Slugger", "--agent", "Juniper"],
       ["--agent", "Slugger", "--json"],
     ]) {
       expect(() => parseOuroCommand(["mail", "sync-cache", ...malformedArgs])).toThrow("ouro mail sync-cache")

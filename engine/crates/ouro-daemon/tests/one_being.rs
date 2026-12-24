@@ -1,4 +1,4 @@
-//! One being, many sessions: replays of two real failures where one of an agent's sessions
+//! One being, many sessions: two failures where one of an agent's sessions
 //! did not know what another had just done.
 //!
 //! Double reply: the owner's 1:1 session sent Sam an apology in the Book club group
@@ -29,9 +29,9 @@ const T1430: u64 = 1_797_777_000_000;
 const MIN: u64 = 60_000;
 const OWNER: &str = "+15550100100";
 const SAM: &str = "+15550100200";
-const GROUP: &str = "chat-consciousness-tbd";
+const GROUP: &str = "chat-book-club";
 const OWNER_CHAT: &str = "chat-owner";
-const APOLOGY: &str = "sam!! sorry for the radio silence, had a gremlin in my wiring";
+const APOLOGY: &str = "sam!! sorry i went quiet, a cable came loose on my end";
 
 fn write(root: &Path, rel: &str, text: &str) {
     let path = root.join(rel);
@@ -188,7 +188,7 @@ fn rest_ends_the_turn_and_other_sessions_can_see_why() {
     let seen = model.0.lock().unwrap();
     let board = turn_context(&seen[0]);
     assert!(
-        board.contains("rested in imessage group \"Book club\" (imessage:chat-consciousness-tbd) 2m ago: already answered"),
+        board.contains("rested in imessage group \"Book club\" (imessage:chat-book-club) 2m ago: already answered"),
         "{board}"
     );
     assert!(!board.contains("NO_REPLY"), "{board}");
@@ -527,7 +527,7 @@ fn a_scheduled_check_sees_the_apology_another_session_already_sent() {
     );
 }
 
-/// "Ari was told" went into always-loaded notes about a message he had only been sent.
+/// "Pat was told" would claim more than is known about a message that was only sent.
 #[test]
 fn a_sent_message_says_what_is_known_since() {
     let dir = tempfile::tempdir().unwrap();
@@ -2462,8 +2462,8 @@ fn desk(root: &Path) {
         "processing",
         "The agent survives any one machine dying",
         "Two replicas run at once, and neither replica waits for the other machine.",
-        "## 2026-12-20\n\nPat, iMessage 00:01Z: \"replicate across every machine we own\".\n\n\
-         ## 2026-12-21\n\nRuled out (Pat, iMessage 00:06Z: \"no vps cus no imessage on vps\").\n",
+        "## 2026-12-20\n\nPat, iMessage 00:01Z: \"replicate across each machine at home\".\n\n\
+         ## 2026-12-21\n\nRuled out (Pat, iMessage 00:06Z: \"no vps please, imessage fails on vps\").\n",
     );
     card(
         "old-hosting",
@@ -2522,7 +2522,7 @@ fn asked(d: &Daemon, session: &str, trust: Trust, text: &str) -> Vec<ModelReques
     model.0.into_inner().unwrap()
 }
 
-const RULING: &str = "Ruled out (Pat, iMessage 00:06Z: \"no vps cus no imessage on vps\").";
+const RULING: &str = "Ruled out (Pat, iMessage 00:06Z: \"no vps please, imessage fails on vps\").";
 const BRIEF: &str = "agent replicas: rent a vps machine and replicate the agent across both?";
 
 #[test]
@@ -2536,7 +2536,7 @@ fn a_turn_starts_with_what_a_person_already_ruled_about_it() {
     let first = context(asked(&d, OWNER_CHAT, Trust::Family, BRIEF));
     let (now, earlier) = (
         first.find(RULING),
-        first.find("across every machine we own"),
+        first.find("across each machine at home"),
     );
     assert!(now.is_some() && now < earlier, "newest first: {first}");
     assert!(first.contains("home/agent-runs-anywhere"), "{first}");

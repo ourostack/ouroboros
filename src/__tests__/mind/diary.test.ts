@@ -73,14 +73,14 @@ describe("diary write path", () => {
     const stores = ensureDiaryStorePaths(root);
     const short: DiaryEntry = {
       id: "short",
-      text: "ari likes tea",
+      text: "sam likes tea",
       source: "unit-test",
       createdAt: "2026-02-01T00:00:00.000Z",
       embedding: [],
     };
     const long: DiaryEntry = {
       id: "long",
-      text: "2026-11-24 held for ari's batch: he likes the earlier train, so ask whether to move the dentist visit to "
+      text: "2026-11-24 held for sam's batch: he likes the earlier start, so ask whether to move the garden visit to "
         + "thursday and whether the plumber can come on friday instead of monday",
       source: "unit-test",
       createdAt: "2026-11-25T02:04:00.000Z",

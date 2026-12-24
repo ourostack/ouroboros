@@ -516,7 +516,7 @@ describe("session events", () => {
       { role: "user", content: "what are the gaps?" },
       {
         role: "assistant",
-        content: "Gaps:\n1. Zurich to Basel\n2. Basel to Lugano\n3. Lugano to Milan\n4. La Villa to MXP",
+        content: "Gaps:\n1. Norwick to Elmford\n2. Elmford to Lakeside\n3. Lakeside to Southgate\n4. Old Mill to QQS",
       },
     ]
 
@@ -537,10 +537,10 @@ describe("session events", () => {
         sourceEventId: "evt-000002",
         heading: "Gaps:",
         items: [
-          { label: "1", text: "Zurich to Basel" },
-          { label: "2", text: "Basel to Lugano" },
-          { label: "3", text: "Lugano to Milan" },
-          { label: "4", text: "La Villa to MXP" },
+          { label: "1", text: "Norwick to Elmford" },
+          { label: "2", text: "Elmford to Lakeside" },
+          { label: "3", text: "Lakeside to Southgate" },
+          { label: "4", text: "Old Mill to QQS" },
         ],
       }),
     ])

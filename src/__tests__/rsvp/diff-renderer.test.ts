@@ -8,8 +8,8 @@ function snapshot(label: string, guests: Record<string, { first_name?: string; l
     fetchedAt: `2026-07-09T${label}:00.000Z`,
     source: {
       kind: "aisleplanner",
-      weddingId: "484532",
-      eventId: "2081539",
+      weddingId: "100001",
+      eventId: "2000002",
       adapter: "aisleplanner-api-v1",
     },
     guests,

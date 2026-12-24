@@ -41,15 +41,15 @@ function trip(overrides: Partial<TripRecord> = {}): TripRecord {
     tripId: "trip_basel_aaaaaaaaaaaaaaaa",
     agentId: "slugger",
     ownerEmail: "owner@example.test",
-    name: "Basel weekend",
+    name: "Elmford weekend",
     status: "confirmed",
     travellers: [{ name: "Ari" }],
     legs: [{
       legId: "leg_lodging_0000000000000000",
       kind: "lodging",
       status: "confirmed",
-      vendor: "Hotel Marthof",
-      city: "Basel",
+      vendor: "Hotel Linden",
+      city: "Elmford",
       checkInDate: "2026-08-02",
       checkOutDate: "2026-08-05",
       evidence: [{
@@ -185,7 +185,7 @@ describe("trip tools", () => {
       expect(status).toContain("trip_basel_aaaaaaaaaaaaaaaa")
 
       const got = await tool("trip_get").handler({ tripId: "trip_basel_aaaaaaaaaaaaaaaa" }, familyCtx) as string
-      expect(got).toContain("Basel weekend")
+      expect(got).toContain("Elmford weekend")
       expect(got).toContain("legs: 1")
       expect(got).toContain("raw record (JSON)")
     })
@@ -208,7 +208,7 @@ describe("trip tools", () => {
       await tool("trip_upsert").handler({ record: JSON.stringify(original) }, familyCtx)
 
       const replacement = trip({
-        name: "Basel corrected weekend",
+        name: "Elmford corrected weekend",
         status: "tentative",
         updatedAt: "2026-04-02T08:00:00.000Z",
       })
@@ -224,7 +224,7 @@ describe("trip tools", () => {
       expect(blank).toMatch(/\(code: write-reason-required\)$/)
 
       const stored = tripStore.readTripRecord("slugger", original.tripId)
-      expect(stored.name).toBe("Basel weekend")
+      expect(stored.name).toBe("Elmford weekend")
       expect(stored.status).toBe("confirmed")
       expect(stored.updatedAt).toBe("2026-04-01T08:00:00.000Z")
     })
@@ -236,7 +236,7 @@ describe("trip tools", () => {
       await tool("trip_upsert").handler({ record: JSON.stringify(original) }, familyCtx)
 
       const replacement = trip({
-        name: "Basel corrected weekend",
+        name: "Elmford corrected weekend",
         status: "tentative",
         updatedAt: "2026-04-02T08:00:00.000Z",
       })
@@ -250,7 +250,7 @@ describe("trip tools", () => {
       expect(result).toContain("Ari corrected")
 
       const stored = tripStore.readTripRecord("slugger", original.tripId)
-      expect(stored.name).toBe("Basel corrected weekend")
+      expect(stored.name).toBe("Elmford corrected weekend")
       expect(stored.status).toBe("tentative")
       expect(stored.updatedAt).toBe("2026-04-02T08:00:00.000Z")
     })
@@ -262,7 +262,7 @@ describe("trip tools", () => {
       await tool("trip_upsert").handler({ record: JSON.stringify(original) }, familyCtx)
 
       const replacement = trip({
-        name: "Basel corrected weekend",
+        name: "Elmford corrected weekend",
         status: "tentative",
         updatedAt: "2026-04-02T08:00:00.000Z",
       })
@@ -273,11 +273,11 @@ describe("trip tools", () => {
       expect(missing).toContain("previewToken is required")
       expect(missing).toMatch(/\(code: preview-token-required\)$/)
       expect(missing).toContain("Attempted change:")
-      expect(missing).toContain("- name: \"Basel weekend\" -> \"Basel corrected weekend\"")
+      expect(missing).toContain("- name: \"Elmford weekend\" -> \"Elmford corrected weekend\"")
 
       const token = await previewTripReplacement(replacement)
       const changedAgain = trip({
-        name: "Basel different weekend",
+        name: "Elmford different weekend",
         status: "tentative",
         updatedAt: "2026-04-02T08:00:00.000Z",
       })
@@ -290,7 +290,7 @@ describe("trip tools", () => {
       expect(mismatch).toMatch(/\(code: preview-token-stale\)$/)
 
       const stored = tripStore.readTripRecord("slugger", original.tripId)
-      expect(stored.name).toBe("Basel weekend")
+      expect(stored.name).toBe("Elmford weekend")
     })
 
     it("expires replacement previews before accepting writes", async () => {
@@ -302,7 +302,7 @@ describe("trip tools", () => {
       await tool("trip_upsert").handler({ record: JSON.stringify(original) }, familyCtx)
 
       const replacement = trip({
-        name: "Basel corrected weekend",
+        name: "Elmford corrected weekend",
         updatedAt: "2026-04-02T08:00:00.000Z",
       })
       const token = await previewTripReplacement(replacement)
@@ -317,7 +317,7 @@ describe("trip tools", () => {
       expect(expired).toMatch(/\(code: preview-token-expired\)$/)
 
       const stored = tripStore.readTripRecord("slugger", original.tripId)
-      expect(stored.name).toBe("Basel weekend")
+      expect(stored.name).toBe("Elmford weekend")
     })
 
     it("renders field-level replacement previews for kept legs", async () => {
@@ -513,8 +513,8 @@ describe("trip tools", () => {
             legId: "leg_lodging",
             kind: "lodging",
             status: "confirmed",
-            vendor: "Hotel Marthof",
-            city: "Basel",
+            vendor: "Hotel Linden",
+            city: "Elmford",
             checkInDate: "2026-08-02",
             checkOutDate: "2026-08-04",
             evidence: evidence("mail_lodging"),
@@ -525,12 +525,12 @@ describe("trip tools", () => {
             legId: "leg_flight",
             kind: "flight",
             status: "confirmed",
-            vendor: "Lufthansa",
-            origin: "SEA",
-            destination: "ZRH",
+            vendor: "Example Air",
+            origin: "QQA",
+            destination: "QQN",
             departureAt: "2026-08-01T19:00:00.000Z",
             arrivalAt: "2026-08-02T12:00:00.000Z",
-            flightNumber: "LH 491",
+            flightNumber: "EX 491",
             evidence: evidence("mail_flight"),
             createdAt: "2026-04-01T08:00:00.000Z",
             updatedAt: "2026-04-01T08:00:00.000Z",
@@ -539,12 +539,12 @@ describe("trip tools", () => {
             legId: "leg_train",
             kind: "train",
             status: "tentative",
-            vendor: "SBB",
-            originStation: "Basel SBB",
-            destinationStation: "Milano Centrale",
+            vendor: "Example Rail",
+            originStation: "Elmford Central",
+            destinationStation: "Southgate Central",
             departureAt: "2026-08-04T09:00:00.000Z",
             arrivalAt: "2026-08-04T13:00:00.000Z",
-            trainNumber: "EC 151",
+            trainNumber: "ER 151",
             evidence: evidence("mail_train"),
             createdAt: "2026-04-01T08:00:00.000Z",
             updatedAt: "2026-04-01T08:00:00.000Z",
@@ -567,8 +567,8 @@ describe("trip tools", () => {
             kind: "rental-car",
             status: "tentative",
             rentalVendor: "Hertz",
-            pickupLocation: "Milan",
-            dropoffLocation: "Lake Como",
+            pickupLocation: "Southgate",
+            dropoffLocation: "Lake Example",
             pickupAt: "2026-08-05T09:00:00.000Z",
             dropoffAt: "2026-08-06T09:00:00.000Z",
             evidence: evidence("mail_rental"),
@@ -592,9 +592,9 @@ describe("trip tools", () => {
             legId: "leg_event",
             kind: "event",
             status: "confirmed",
-            vendor: "Wedding weekend",
-            city: "Milan",
-            venue: "Villa",
+            vendor: "Garden party",
+            city: "Southgate",
+            venue: "Old Mill",
             startsAt: "2026-08-03T18:00:00.000Z",
             endsAt: "2026-08-03T23:00:00.000Z",
             evidence: evidence("mail_event"),
@@ -609,13 +609,13 @@ describe("trip tools", () => {
       expect(calendar).toContain("7 trip calendar entries")
       expect(calendar.indexOf("leg_flight")).toBeLessThan(calendar.indexOf("leg_lodging"))
       expect(calendar.indexOf("leg_lodging")).toBeLessThan(calendar.indexOf("leg_event"))
-      expect(calendar).toContain("Lufthansa LH 491 SEA -> ZRH")
-      expect(calendar).toContain("SBB EC 151 Basel SBB -> Milano Centrale")
+      expect(calendar).toContain("Example Air EX 491 QQA -> QQN")
+      expect(calendar).toContain("Example Rail ER 151 Elmford Central -> Southgate Central")
       expect(calendar).toContain("Blacklane Hotel -> Venue")
-      expect(calendar).toContain("Hertz Milan -> Lake Como")
+      expect(calendar).toContain("Hertz Southgate -> Lake Example")
       expect(calendar).toContain("Lake Ferry Bellagio -> Varenna")
-      expect(calendar).toContain("Wedding weekend")
-      expect(calendar).toContain("where: Villa, Milan")
+      expect(calendar).toContain("Garden party")
+      expect(calendar).toContain("where: Old Mill, Southgate")
       expect(calendar).toContain("evidence: mail_flight")
 
       const allTripsCalendar = await tool("trip_calendar").handler({}, familyCtx) as string
@@ -656,7 +656,7 @@ describe("trip tools", () => {
           kind: "ground-transport",
           status: "tentative",
           operator: "Taxi",
-          origin: "Lugano Station",
+          origin: "Lakeside Station",
           departureAt: "2026-08-04T16:00:00.000Z",
           evidence: [],
           createdAt: "2026-04-01T08:00:00.000Z",
@@ -667,8 +667,8 @@ describe("trip tools", () => {
 
 	      const calendar = await tool("trip_calendar").handler({ tripId: partialRoute.tripId }, familyCtx) as string
 	      expect(calendar).toContain("1 trip calendar entry")
-	      expect(calendar).toContain("Taxi Lugano Station")
-	      expect(calendar).toContain("where: Lugano Station")
+	      expect(calendar).toContain("Taxi Lakeside Station")
+	      expect(calendar).toContain("where: Lakeside Station")
 	    })
 
 	    it("renders fallback labels, destination-only routes, and stable same-time ordering", async () => {
@@ -682,7 +682,7 @@ describe("trip tools", () => {
 	            legId: "leg_lodging_same_day",
 	            kind: "lodging",
 	            status: "tentative",
-	            city: "Basel",
+	            city: "Elmford",
 	            checkInDate: "2026-08-02",
 	            checkOutDate: "2026-08-02",
 	            evidence: [],
@@ -702,7 +702,7 @@ describe("trip tools", () => {
 	            legId: "leg_train_destination",
 	            kind: "train",
 	            status: "tentative",
-	            destinationStation: "Milano Centrale",
+	            destinationStation: "Southgate Central",
 	            arrivalAt: "2026-08-04T10:00:00.000Z",
 	            evidence: [],
 	            createdAt: "2026-04-01T08:00:00.000Z",
@@ -713,7 +713,7 @@ describe("trip tools", () => {
 	            kind: "ground-transport",
 	            status: "tentative",
 	            vendor: "ShuttleCo",
-	            destination: "Wedding venue",
+	            destination: "Garden venue",
 	            departureAt: "2026-08-05T09:00:00.000Z",
 	            evidence: [],
 	            createdAt: "2026-04-01T08:00:00.000Z",
@@ -781,9 +781,9 @@ describe("trip tools", () => {
 	      const calendar = await tool("trip_calendar").handler({ tripId: fallbackTrip.tripId }, familyCtx) as string
 	      expect(calendar).toContain("2026-08-02 | lodging | tentative | lodging")
 	      expect(calendar).toContain("2026-08-04T10:00:00.000Z | flight | tentative | flight")
-	      expect(calendar).toContain("train | tentative | train Milano Centrale")
-	      expect(calendar).toContain("where: Milano Centrale")
-	      expect(calendar).toContain("ground-transport | tentative | ShuttleCo Wedding venue")
+	      expect(calendar).toContain("train | tentative | train Southgate Central")
+	      expect(calendar).toContain("where: Southgate Central")
+	      expect(calendar).toContain("ground-transport | tentative | ShuttleCo Garden venue")
 	      expect(calendar).toContain("ground-transport | tentative | ground transport")
 	      expect(calendar).toContain("rental-car | tentative | rental car")
 	      expect(calendar).toContain("ferry | tentative | ferry Varenna")
@@ -1041,7 +1041,7 @@ describe("trip tools", () => {
         legId: "leg_lodging_0000000000000000",
         updates: JSON.stringify(updates),
         updatedAt: "2026-04-26T10:00:00.000Z",
-        updateReason: "Refund confirmation from Basel hotel email.",
+        updateReason: "Refund confirmation from Elmford hotel email.",
         previewToken: token,
       }, familyCtx) as string
       expect(result).toContain("leg_lodging_0000000000000000 updated")
@@ -1066,7 +1066,7 @@ describe("trip tools", () => {
         legId: "leg_lodging_0000000000000000",
         updates: JSON.stringify({ status: "cancelled" }),
         updatedAt: "2026-04-26T10:00:00.000Z",
-        updateReason: "Refund confirmation from Basel hotel email.",
+        updateReason: "Refund confirmation from Elmford hotel email.",
       }, familyCtx) as string
       expect(missing).toContain("previewToken is required")
       expect(missing).toMatch(/\(code: preview-token-required\)$/)
@@ -1079,7 +1079,7 @@ describe("trip tools", () => {
         legId: "leg_lodging_0000000000000000",
         updates: JSON.stringify({ confirmationCode: "DIFFERENT" }),
         updatedAt: "2026-04-26T10:00:00.000Z",
-        updateReason: "Refund confirmation from Basel hotel email.",
+        updateReason: "Refund confirmation from Elmford hotel email.",
         previewToken: token,
       }, familyCtx) as string
       expect(mismatch).toContain("previewToken does not match")

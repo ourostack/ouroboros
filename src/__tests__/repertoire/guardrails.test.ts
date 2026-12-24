@@ -1178,7 +1178,7 @@ describe("OURO_CLI_TRUST_MANIFEST — rollback and version", () => {
     })
 
     it("leaves commands that never name the psyche alone", async () => {
-      for (const command of ["gh pr ready 634 -R gim-home/CIT", "sed -i s/a/b/ src/mind/psyche.ts", "echo hi > /tmp/out.txt"]) {
+      for (const command of ["gh pr ready 12 -R example-org/app", "sed -i s/a/b/ src/mind/psyche.ts", "echo hi > /tmp/out.txt"]) {
         expect(await guard(command, peer), command).toMatchObject({ allowed: true })
       }
     })
@@ -1239,9 +1239,9 @@ describe("OURO_CLI_TRUST_MANIFEST — rollback and version", () => {
         "cp /tmp/f.json /bundle/`echo friends`/peer.json",
       ]
       it.each([
-        // 2026-11-10: Ouroboros was refused "that file is part of me" for marking Ari's teammate's PR ready.
-        "R=gim-home/CIT; gh pr ready 634 -R $R && gh pr view 634 -R $R --json state",
-        "export GH_TOKEN=$(gh auth token -u someone); R=gim-home/CIT; gh pr merge 634 -R ${R} --squash",
+        // Marking a pull request ready was refused with "that file is part of me".
+        "R=example-org/app; gh pr ready 12 -R $R && gh pr view 12 -R $R --json state",
+        "export GH_TOKEN=$(gh auth token -u someone); R=example-org/app; gh pr merge 12 -R ${R} --squash",
         "D=/tmp/work; mkdir -p $D && cp a $D/b",
       ])("allows a variable set once to a literal outside the protected folders: %s", async (command) => {
         const { guardInvocation } = await import("../../repertoire/guardrails")

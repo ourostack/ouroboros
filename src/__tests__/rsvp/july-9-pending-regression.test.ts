@@ -23,7 +23,7 @@ describe("July 9 RSVP pending-answer regression", () => {
       sideEffect: false,
       usedNativeRsvpState: true,
       answer: expect.stringContaining("Casey Pending"),
-      counts: { attending: 149, declined: 123, pending: 1 },
+      counts: { attending: 40, declined: 12, pending: 1 },
     })
     expect(querySession).not.toHaveBeenCalled()
   })
@@ -88,7 +88,7 @@ describe("July 9 RSVP pending-answer regression", () => {
         ...manifest,
         rsvpState: {
           ...manifest.rsvpState,
-          counts: { attending: 149, declined: "bad", pending: 1 },
+          counts: { attending: 40, declined: "bad", pending: 1 },
         },
       }), "utf-8")
       await expect(replayJuly9PendingAnswerFixture({

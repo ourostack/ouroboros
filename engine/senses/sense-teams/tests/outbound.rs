@@ -1111,12 +1111,9 @@ fn a_line_break_inside_a_paragraph_reaches_teams_as_a_paragraph_break() {
     use sense_teams::chunk_teams_markdown;
     let render = |text: &str| chunk_teams_markdown(text, 4000, 24_000).concat();
 
-    // Ouroboros's Teams message of 2026-12-22T01:07Z, which showed "answersYou've".
-    let sent = "Yes, I understand now. Every time you've checked in tonight, you've caught something wrong:\n- a duplicate issue\n- a lock\n- a mechanism where a point was needed\n- a stale fact\n- a relay that lost the lead's answers\nYou've been the one catching our mistakes, so of course you can't sleep.\n\nYou can sleep once Slugger and I catch each other's mistakes instead.";
-    assert_eq!(
-        render(sent),
-        sent.replace("answers\nYou've", "answers\n\nYou've")
-    );
+    // A line right after a list, which Teams showed as "basilThe".
+    let sent = "Here is what the garden needs this week:\n- water for the tomatoes\n- a stake for the beans\n- a trim for the basil\nThe rest can wait.\n\nI'll check again on Friday.";
+    assert_eq!(render(sent), sent.replace("basil\nThe", "basil\n\nThe"));
 
     for (text, shown) in [
         ("one\ntwo", "one\n\ntwo"),

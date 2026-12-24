@@ -221,9 +221,8 @@ export function extractOrderedListReferents(text: string): OrientationReferent[]
 
 /**
  * Returns the marker that fired, not just a boolean: when the hold blocks an action
- * the agent has to be able to see *which* word triggered it. In the 2026-07-27
- * incident it guessed wrong twice ("it's because of the word 'useful'") because the
- * block message named no trigger.
+ * the agent has to be able to see *which* word triggered it. When the block
+ * message named no trigger, it guessed the wrong word.
  */
 function correctionMarkerIn(text: string): string | undefined {
   const phrase = /\b(hang on|wait|actually|not that|not this|wrong|misunderstood|you(?:'re| are) right|correct)\b/i.exec(text)
@@ -272,12 +271,12 @@ function deriveSignals(
 
 /**
  * The hold exists for corrections that are terse or ambiguous ("no, not that one").
- * A correction word buried in a long, self-contained instruction is neither: on
- * 2026-07-27 the word "actually" — in "Do NOT claim a hotel has AC unless you
- * actually saw evidence" — armed the hold inside a 195-word directive that had zero
- * prior referents and no structured output, and blocked five consecutive
- * `send_message` calls. The same directive was what authorised the send, and with
- * nothing to disambiguate the remedy the block named could not be performed.
+ * A correction word buried in a long, self-contained instruction is neither: the
+ * word "actually", in "do not say a cabin allows dogs unless you actually read it",
+ * armed the hold inside a directive of nearly 200 words that had zero prior
+ * referents and no structured output, and blocked every `send_message` call. The
+ * same directive was what authorised the send, and with nothing to disambiguate the
+ * remedy the block named could not be performed.
  */
 const TERSE_CORRECTION_MAX_WORDS = 12
 
@@ -328,8 +327,8 @@ function deriveActionPolicy(
 
 /**
  * Family trust belongs to the speaker, not to whichever sense built the frame. BlueBubbles builds its own
- * richer frame, which skipped the family flag: on 2026-11-22 Ari's "452841 - go!" over iMessage armed a
- * blocking hold and his Apple ID code was never typed. The pipeline applies this to every frame.
+ * richer frame, which skipped the family flag, so a family speaker's "123456 - go!" over iMessage armed a
+ * blocking hold. The pipeline applies this to every frame.
  */
 export function withSpeakerTrust(frame: OrientationFrame, familySpeaker: boolean): OrientationFrame {
   const policy = frame.actionPolicy

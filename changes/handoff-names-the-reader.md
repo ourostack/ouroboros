@@ -1,1 +1,0 @@
-When an agent's owner hands their Telegram chat to someone else ("passing you over to my wife, ask what she's in the mood for"), each turn now tells the agent so, in the owner's own words, until two hours after the last message. The agent greets and helps the person who is really there, by the name the owner gave.
