@@ -647,6 +647,7 @@ impl MemoryTools {
             .map(|id| friend_json(&FriendRoster::load(&self.bundle_root).identity_for_turn(id)));
         let keeping = body["keptBy"].as_str().map(|by| {
             let (state, how) = match keeper(&self.store, &self.bundle_root, by) {
+                Keeper::Told(evidence) => ("told", evidence),
                 Keeper::Done(evidence) => ("done", evidence),
                 Keeper::Working => ("working", format!("{by}, still under way")),
                 Keeper::Gone(why) => ("gone", why),
