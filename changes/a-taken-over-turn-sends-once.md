@@ -1,0 +1,1 @@
+When one of an agent's machines sends a message and then goes quiet before its turn ends, the machine that finishes the turn no longer sends that message a second time. It gets the first one's receipt.
