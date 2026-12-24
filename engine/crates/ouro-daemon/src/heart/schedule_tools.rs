@@ -337,10 +337,9 @@ impl ScheduleTools {
     }
 
     fn list_scheduled_tasks(&self, input: &Value) -> Result<String, String> {
-        let include_completed = input
-            .get("include_completed")
-            .and_then(Value::as_bool)
-            .unwrap_or(true);
+        let include_completed = input["include_completed"].as_bool().unwrap_or(false);
+        let asked = text(input, "id");
+        let mut left_out = std::collections::BTreeMap::<String, usize>::new();
         let now_ms = self.clock.now_ms();
         let paused = self.store.flag("paused").unwrap_or(false);
         // Read before the tasks: one that ends meanwhile isn't taken for another machine's.
@@ -360,6 +359,9 @@ impl ScheduleTools {
             .map_or_else(Vec::new, |c| c.watches_elsewhere());
         unknown_here.retain(|(id, ..)| all_tasks.iter().all(|t| t.id != *id));
         for task in all_tasks {
+            if asked.is_some_and(|id| id != task.id) {
+                continue;
+            }
             let monitor = monitors.remove(&task.id);
             // A watch's record here says how it is only when this machine keeps it.
             let kept_by = monitor
@@ -384,9 +386,24 @@ impl ScheduleTools {
                 Some((_, Some(false))) => "ended",
                 None => task.status.as_str(),
             };
-            let is_active = (task.enabled || theirs.is_some())
-                && matches!(status, "active" | "running" | "watching" | "unknown");
-            if !include_completed && !is_active {
+            let machine = theirs.as_ref().map_or_else(
+                || task.machine_id.as_deref().map(machine),
+                |(on, _)| Some(machine(on)),
+            );
+            let is_active = matches!(status, "active" | "running" | "watching" | "unknown");
+            if !is_active && asked.is_none() {
+                // An agent finishes hundreds, and all of them whole don't fit in a prompt.
+                if include_completed {
+                    scheduled_tasks.push(json!({
+                        "id": task.id,
+                        "title": task.title,
+                        "status": status,
+                        "last_run_utc": task.last_run_ms.map(format_iso8601_utc),
+                        "machine": machine,
+                    }));
+                } else {
+                    *left_out.entry(status.to_string()).or_default() += 1;
+                }
                 continue;
             }
             let last_receipt = self.store.latest_habit_receipt(&task.id).ok().flatten();
@@ -405,10 +422,7 @@ impl ScheduleTools {
                 "target_sense": task.target_sense,
                 "target_conversation_id": task.target_conversation_id,
                 "created_by_session": task.created_by_session,
-                "machine": theirs.as_ref().map_or_else(
-                    || task.machine_id.as_deref().map(machine),
-                    |(on, _)| Some(machine(on)),
-                ),
+                "machine": machine,
                 "last_receipt": last_receipt,
                 "watch": monitor.map(|m| {
                     let mut monitor = json!(m);
@@ -421,6 +435,9 @@ impl ScheduleTools {
         }
 
         for (id, title, watch) in unknown_here {
+            if asked.is_some_and(|asked| asked != id) {
+                continue;
+            }
             let runs = watch.runs == Some(true);
             scheduled_tasks.push(json!({
                 "id": id,
@@ -428,6 +445,13 @@ impl ScheduleTools {
                 "status": if runs { "watching" } else { "unknown" },
                 "machine": watch.on,
             }));
+        }
+
+        if let Some(id) = asked {
+            let task = scheduled_tasks
+                .pop()
+                .ok_or_else(|| format!("scheduled_tasks/{id} not found"))?;
+            return Ok(self.scrub(&json!({"now_ms": now_ms, "scheduled_tasks": [task]})));
         }
 
         let habit_records = self.store.list(KIND_HABITS).map_err(|e| e.to_string())?;
@@ -468,6 +492,12 @@ impl ScheduleTools {
         if self.copies.get().is_some_and(|c| c.misses_a_note()) {
             payload["incomplete"] = json!(
                 "what another of your machines says can't be read here, so its watches may be missing"
+            );
+        }
+        if !left_out.is_empty() {
+            payload["left_out"] = json!(left_out);
+            payload["left_out_note"] = json!(
+                "tasks that are over, by status: include_completed true lists them, and id shows one whole"
             );
         }
         Ok(self.scrub(&payload))
@@ -753,11 +783,12 @@ impl ToolExecutor for ScheduleTools {
             .with_effect(Effect::Write, false),
             ToolDescriptor::new(
                 "list_scheduled_tasks",
-                "List scheduled tasks and habits with each one's next run, latest receipt and the `machine` it belongs to, and the pause flag. Watches (`shell` with wake_on, or on_event) are tasks with status `watching` and a `watch` saying what they wait for. One another machine runs says `ended` once it is over there, or `unknown` while that machine can't be heard. include_completed defaults to true.",
+                "List scheduled tasks that aren't over, and habits, with each one's next run, latest receipt and the `machine` it belongs to, and the pause flag. Watches (`shell` with wake_on, or on_event) are tasks with status `watching` and a `watch` saying what they wait for. One another machine runs says `ended` once it is over there, or `unknown` while that machine can't be heard. `left_out` counts the tasks that are over.",
                 json!({
                     "type": "object",
                     "properties": {
-                        "include_completed": {"type": "boolean", "description": "Whether to include completed, cancelled, and interrupted tasks (default `true`)."}
+                        "include_completed": {"type": "boolean", "description": "Also list tasks that are over (completed, cancelled, failed, interrupted, ended), in brief: id, title, status, last run and machine. Default `false`."},
+                        "id": {"type": "string", "description": "Show only this task, whole, whether or not it is over."}
                     }
                 }),
             )

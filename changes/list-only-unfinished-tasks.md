@@ -1,0 +1,1 @@
+`list_scheduled_tasks` lists only tasks that aren't over, and says how many it left out by status. Before, it returned every task the agent ever finished with its whole prompt, which on a busy agent grew past a million characters and could end a turn. `include_completed` still lists the finished ones, in brief, and the new `id` shows one task whole.

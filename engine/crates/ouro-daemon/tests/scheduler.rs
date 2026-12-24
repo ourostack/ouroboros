@@ -1651,6 +1651,65 @@ fn the_agent_tunes_its_own_habits_rhythm() {
 }
 
 #[test]
+fn hundreds_of_finished_tasks_are_counted_and_each_is_found_by_its_id() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = make_bundle(dir.path(), "busy", json!({}));
+    let clock = Arc::new(ManualClock::new(1_800_000_000_000));
+    let daemon = Daemon::open(&root).unwrap().with_clock(clock.clone());
+    let daemon = Arc::new(daemon);
+    let store = daemon.arc_store().unwrap();
+    let mut task: ouro_arc::ScheduledTask = serde_json::from_value(json!({
+        "id": "", "title": "Look at the oven", "prompt": "p".repeat(1_400),
+        "schedule": "in 5m", "next_run_ms": null, "last_run_ms": 1_799_999_000_000_u64,
+        "enabled": false, "one_shot": true, "status": "completed",
+    }))
+    .unwrap();
+    for n in 0..600 {
+        task.id = format!("over-{n}");
+        task.status = if n % 3 == 0 { "cancelled" } else { "completed" }.into();
+        store.create_scheduled_task(&task).unwrap();
+    }
+    // One switched off isn't over.
+    task.id = "off".into();
+    task.status = "active".into();
+    store.create_scheduled_task(&task).unwrap();
+    let list = |input: Value| {
+        clock.advance(1);
+        let mut req = TurnRequest::new("owner", &format!("/tool list_scheduled_tasks {input}"));
+        req.trust = Trust::Family;
+        let model: Arc<dyn ModelExecutor> = Arc::new(SyntheticModel);
+        daemon.run_turn_arc(&req, model).unwrap();
+        last_tool_result_for_session(&root, "owner")
+    };
+
+    let (raw, _) = list(json!({}));
+    let listed: Value = serde_json::from_str(&raw).unwrap();
+    assert_eq!(listed["scheduled_tasks"].as_array().unwrap().len(), 1);
+    assert_eq!(listed["scheduled_tasks"][0]["id"], "off");
+    assert_eq!(
+        listed["left_out"],
+        json!({"cancelled": 200, "completed": 400})
+    );
+    assert!(raw.len() < 20_000, "{}", raw.len());
+
+    let (raw, _) = list(json!({"include_completed": true}));
+    let listed: Value = serde_json::from_str(&raw).unwrap();
+    assert_eq!(listed["scheduled_tasks"].as_array().unwrap().len(), 601);
+    assert!(listed.get("left_out").is_none());
+    assert_eq!(raw.matches("pppp").count(), 350, "only one task is whole");
+
+    let (raw, _) = list(json!({"id": "over-3"}));
+    let listed: Value = serde_json::from_str(&raw).unwrap();
+    let only = &listed["scheduled_tasks"][0];
+    assert_eq!(
+        (&only["status"], &only["prompt"]),
+        (&json!("cancelled"), &json!(task.prompt))
+    );
+    let (raw, err) = list(json!({"id": "nowhere"}));
+    assert!(err && raw.contains("nowhere not found"), "{raw}");
+}
+
+#[test]
 fn a_bundle_that_runs_friends_reflects_after_conversations_and_dreams_daily() {
     let dir = tempfile::tempdir().unwrap();
     let friends = json!({"mcpServers": {"friends": {"command": "friends-mcp-not-installed"}}});
