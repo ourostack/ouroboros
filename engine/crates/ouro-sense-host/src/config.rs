@@ -80,7 +80,7 @@ pub struct HostConfig {
     /// The oldest an unconfirmed answer may be and still be resent on its own. Older, the host
     /// gives it up and tells the agent instead of sending a stale reply out of the blue.
     pub outbound_resend_window_ms: u64,
-    /// The oldest a turn's last attempt may be and still be replayed when its sense
+    /// How long ago a turn may have stopped running and still be replayed when its sense
     /// reconnects. Older, the host abandons it and raises an alert instead of answering a
     /// message again, out of the blue, hours after it was sent. A turn that never started is
     /// replayed whatever its age.
@@ -88,9 +88,10 @@ pub struct HostConfig {
     /// Scrubs why a turn failed before it is stored or logged. The daemon passes its own, which
     /// also knows the vault's values.
     pub redactor: Arc<SecretRedactor>,
-    /// How often a running turn renews its typing indicator. Senses drop one a while after its
-    /// last start (Teams, iMessage and Telegram after two minutes) in case the host dies, so
-    /// this stays under that or a long turn looks like the agent stopped answering.
+    /// How often a running turn renews its typing indicator, and notes that it is still alive.
+    /// Senses drop an indicator a while after its last start (Teams, iMessage and Telegram after
+    /// two minutes) in case the host dies, so this stays under that or a long turn looks like
+    /// the agent stopped answering.
     pub typing_renew_ms: u64,
     /// How long someone typing must have been quiet before their message starts a turn, so a
     /// quick burst runs as one. Mid-turn messages don't wait.
