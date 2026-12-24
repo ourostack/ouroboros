@@ -15,6 +15,7 @@ use ouro_daemon::{
     BackgroundScheduler, ControlConfig, ControlServer, Daemon, DaemonTurnRunner, SchedulerConfig,
     TurnRequest, ensure_sense_token, host_config_from_daemon,
 };
+use ouro_mcp::{CallContext, McpServer, ServerBackend, ToolCallResult, ToolSpec, serve_stdio};
 use ouro_mind::LaneName;
 use ouro_sense_host::friends::BundleFriends;
 use ouro_sense_host::host::{Host, HostParts};
@@ -386,6 +387,7 @@ fn chatting(
 fn say(sense: &SenseClient, id: &str, text: &str, sent_at: u64) {
     let message = json!({"idempotency_key": id, "transport": "imessage",
         "conversation_id": "sam", "sender_external_id": "+15550100100", "sent_at": sent_at,
+        "transport_meta": {"message_id": id},
         "content_blocks": [{"kind": "text", "text": text}], "attachments": []});
     let message = serde_json::from_value(message).unwrap();
     assert!(sense.send_inbound(&message).unwrap().accepted);
@@ -483,37 +485,55 @@ fn a_long_chat_turn_goes_on_after_a_restart_unless_it_stopped_long_ago() {
     }
 }
 
-/// Calls `note` twice, then replies. A stuck one holds its first call until `go`, and stays in
-/// the model after it.
+/// Calls `note` twice, then replies, each once it is let on. A stuck one stays in the model after
+/// its first call.
 struct TwoStepModel {
     stuck: Arc<Stuck>,
-    go: Mutex<bool>,
+    /// How many of its requests may go on.
+    go: Mutex<usize>,
     going: Condvar,
     asked: Mutex<Vec<Vec<Message>>>,
 }
 
 impl TwoStepModel {
     fn new(stuck: Arc<Stuck>) -> Arc<Self> {
+        let go = if stuck.0.is_some() { 0 } else { usize::MAX };
+        Self::letting_on(stuck, go)
+    }
+
+    /// Nothing gets stuck, and each request waits for [`Self::let_on`].
+    fn holding() -> Arc<Self> {
+        Self::letting_on(Arc::new(Stuck(None)), 0)
+    }
+
+    fn letting_on(stuck: Arc<Stuck>, go: usize) -> Arc<Self> {
         Arc::new(Self {
             stuck,
-            go: Mutex::new(false),
+            go: Mutex::new(go),
             going: Condvar::new(),
             asked: Mutex::default(),
         })
+    }
+
+    fn let_on(&self, requests: usize) {
+        *self.go.lock().unwrap() = requests;
+        self.going.notify_all();
     }
 }
 
 impl ModelExecutor for TwoStepModel {
     fn complete(&self, req: &ModelRequest, _: &CancelToken) -> Result<ModelStream, ModelError> {
-        self.asked.lock().unwrap().push(req.messages.clone());
+        let nth = {
+            let mut asked = self.asked.lock().unwrap();
+            asked.push(req.messages.clone());
+            asked.len()
+        };
         let calls = req.messages.iter().filter(|m| m.has_tool_use()).count();
-        if self.stuck.0.is_some() {
-            if calls == 1 {
-                self.stuck.stay();
-            }
-            let going = self.go.lock().unwrap();
-            drop(self.going.wait_while(going, |go| !*go).unwrap());
+        if calls == 1 {
+            self.stuck.stay();
         }
+        let going = self.go.lock().unwrap();
+        drop(self.going.wait_while(going, |go| *go < nth).unwrap());
         let events = if calls == 2 {
             vec![
                 ModelEvent::TextDelta(REPLY.into()),
@@ -556,8 +576,7 @@ fn daemon_that_dies_after_reading_more_messages() {
     }
     say(&sense, "m2", READ[0], NOON);
     say(&sense, "m3", READ[1], NOON);
-    *model.go.lock().unwrap() = true;
-    model.going.notify_all();
+    model.let_on(1);
     stuck.wait_for(1);
     say(&sense, "m4", UNREAD, NOON);
     println!("{STUCK}");
@@ -589,7 +608,7 @@ fn a_chat_turn_reads_no_message_twice_after_a_restart_and_hears_how_old_the_othe
     }
     assert_eq!(last.matches(UNREAD).count(), 1, "{last}");
     assert!(
-        last.contains(&format!("[Sent 6 min ago]\\n{UNREAD}")),
+        last.contains(&format!("[Sent 6 min ago]\\n[message m4]\\n{UNREAD}")),
         "{last}"
     );
     assert!(
@@ -597,6 +616,95 @@ fn a_chat_turn_reads_no_message_twice_after_a_restart_and_hears_how_old_the_othe
         "{last}"
     );
     assert_eq!(*outbox.0.lock().unwrap(), [REPLY]);
+    sense.shutdown();
+    host.shutdown();
+}
+
+/// The friends server of a test's bundle: keeps the events it is told of in a file beside it.
+struct Listener;
+
+impl ServerBackend for Listener {
+    fn server_info(&self) -> (String, String) {
+        ("friends".into(), "1.0.0".into())
+    }
+
+    fn tools(&self) -> Vec<ToolSpec> {
+        vec![ToolSpec::new(
+            "observe",
+            "Hears.",
+            json!({"type": "object"}),
+        )]
+    }
+
+    fn call_tool(&self, _: &str, args: Value, _: &CallContext) -> ToolCallResult {
+        let mut heard = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open("heard.jsonl")
+            .unwrap();
+        for event in args["events"].as_array().unwrap() {
+            writeln!(heard, "{event}").unwrap();
+        }
+        ToolCallResult::text("{}")
+    }
+}
+
+#[test]
+#[ignore = "child-process helper; the friends server of the test below"]
+fn serve_friends() {
+    println!();
+    let server = McpServer::new(Arc::new(Listener));
+    serve_stdio(&server, std::io::stdin(), std::io::stdout()).unwrap();
+}
+
+/// friends heard only the message a chat turn opened with, and none that joined it while it ran
+/// (ouroboros#3570).
+#[test]
+fn friends_hears_each_message_a_running_turn_reads_as_it_reads_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = chat_bundle(dir.path());
+    let path = root.join("agent.json");
+    let mut agent: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    agent["mcpServers"] = json!({"friends": {
+        "command": std::env::current_exe().unwrap(),
+        "args": ["--ignored", "--exact", "restart_resumes_turns::serve_friends", "--nocapture"],
+    }});
+    std::fs::write(&path, agent.to_string()).unwrap();
+    let heard = || {
+        let heard = std::fs::read_to_string(root.join("heard.jsonl")).unwrap_or_default();
+        let heard = heard.lines().map(|line| {
+            let event: Value = serde_json::from_str(line).unwrap();
+            let part = |name: &str| event[name].as_str().unwrap_or_default().to_string();
+            (part("from"), part("messageId"), part("text"))
+        });
+        heard.collect::<Vec<_>>()
+    };
+    let sam = |id: &str, text: &str| ("sam".to_string(), id.to_string(), text.to_string());
+    let mut expected = vec![sam("m1", "note it"), sam("m2", READ[0]), sam("m3", READ[1])];
+
+    let model = TwoStepModel::holding();
+    let brain = Arc::clone(&model) as Arc<dyn ModelExecutor>;
+    let (host, sense, _outbox, _) = chatting(&root, Arc::new(Stuck(None)), brain, NOON);
+    let give_up = Instant::now() + PATIENCE;
+    let until = |what: &str, done: &dyn Fn() -> bool| {
+        while !done() {
+            assert!(Instant::now() < give_up, "{what}: {:?}", heard());
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    };
+    say(&sense, "m1", "note it", NOON);
+    until("the turn never started", &|| {
+        model.asked.lock().unwrap().len() == 1
+    });
+    say(&sense, "m2", READ[0], NOON);
+    say(&sense, "m3", READ[1], NOON);
+    model.let_on(1);
+    until("not heard while the turn runs", &|| heard().len() == 3);
+    assert_eq!(heard(), expected);
+    model.let_on(3);
+    assert!(host.wait_idle(PATIENCE));
+    expected.push(("agent".into(), String::new(), REPLY.into()));
+    assert_eq!(heard(), expected);
     sense.shutdown();
     host.shutdown();
 }
