@@ -572,7 +572,9 @@ fn a_long_file_is_written_in_parts_and_a_write_says_what_it_replaced() {
     assert_eq!(b, "1\n2\n3\n");
     let over = write(json!({"path": "a.md", "content": "3\n"}));
     assert!(
-        over.starts_with("wrote 2 bytes to a.md, replacing the 4 it had, which are gone"),
+        over.starts_with(
+            "overwritten: the 4 bytes this file had are gone, and it now holds only the 2"
+        ),
         "{over}"
     );
     assert_eq!(file(), "3\n");

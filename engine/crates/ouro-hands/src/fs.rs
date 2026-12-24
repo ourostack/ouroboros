@@ -593,13 +593,12 @@ impl FsTools {
             )
         } else {
             std::fs::write(&path, content).map_err(|e| e.to_string())?;
-            let over = match had {
-                0 => String::new(),
+            match had {
+                0 => format!("wrote {bytes} bytes to {shown}"),
                 had => format!(
-                    ", replacing the {had} it had, which are gone (set `append` true to add to a file instead)"
+                    "overwritten: the {had} bytes this file had are gone, and it now holds only the {bytes} you just sent. If you meant to add to it, write the lost part again, then send each next part with `append` true. ({shown})"
                 ),
-            };
-            format!("wrote {bytes} bytes to {shown}{over}")
+            }
         };
         Ok(ask_if_every_agent(said, [path.as_path()]))
     }
