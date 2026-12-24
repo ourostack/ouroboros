@@ -23,33 +23,6 @@ export function assertRelationshipToolOwner(ctx?: ToolContext): void {
 
 const validators = new WeakMap<object, ValidateFunction>()
 
-function unsupportedSchemaFeature(value: unknown, seen = new WeakSet<object>()): string | undefined {
-  if (value === null) return "null schema values are unsupported"
-  if (typeof value !== "object") return undefined
-  if (seen.has(value)) return "cyclic schemas are unsupported"
-  seen.add(value)
-  try {
-    if (Array.isArray(value)) {
-      for (const entry of value) {
-        const reason = unsupportedSchemaFeature(entry, seen)
-        if (reason) return reason
-      }
-      return undefined
-    }
-    for (const [key, entry] of Object.entries(value)) {
-      if (key === "patternProperties") return "patternProperties is unsupported"
-      if (key === "type" && (entry === "null" || (Array.isArray(entry) && entry.includes("null")))) {
-        return "null schema types are unsupported"
-      }
-      const reason = unsupportedSchemaFeature(entry, seen)
-      if (reason) return reason
-    }
-  } finally {
-    seen.delete(value)
-  }
-  return undefined
-}
-
 function canonicalize(value: JsonValue): string {
   if (value === null || typeof value !== "object") return JSON.stringify(value)
   if (Array.isArray(value)) return `[${value.map(canonicalize).join(",")}]`
@@ -104,17 +77,6 @@ export function validateAdvertisedToolArguments(
   rawArguments: string,
   schema: object,
 ): ToolArgumentValidationResult {
-  const unsupported = unsupportedSchemaFeature(schema)
-  if (unsupported) {
-    emitNervesEvent({
-      level: "error",
-      component: "repertoire",
-      event: "repertoire.tool_schema_unsupported",
-      message: "advertised tool schema used an unsupported feature",
-      meta: { reason: unsupported },
-    })
-    return { ok: false, reason: `advertised schema is unsupported: ${unsupported}` }
-  }
   let parsed: unknown
   try {
     parsed = JSON.parse(rawArguments)
@@ -143,9 +105,14 @@ export function validateAdvertisedToolArguments(
   try {
     // Each snapshot owns its compiler registry; only the weak cache is shared.
     // ajv (about 70 modules) loads with the first schema compiled, not with every process that imports this file.
-    const Ajv = (require("ajv") as typeof import("ajv")).default
+    // A schema that names the 2020-12 draft needs its own compiler: each one refuses the other's schemas.
+    const Ajv = String((schema as { $schema?: unknown }).$schema).includes("2020-12")
+      ? (require("ajv/dist/2020") as typeof import("ajv/dist/2020")).default
+      : (require("ajv") as typeof import("ajv")).default
+    // Any valid schema works, whichever server wrote it: refusing one here takes the tool away whatever the arguments.
     validator ??= new Ajv({
-      strict: true,
+      strict: false,
+      validateFormats: false,
       allErrors: true,
       coerceTypes: false,
       removeAdditional: false,

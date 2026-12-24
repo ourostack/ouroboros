@@ -1,0 +1,1 @@
+- An agent can use a tool whose schema allows null, names a date format or follows the 2020-12 draft. Those tools were refused whatever the arguments, before the call was made: Desk's `task_create`, friends' `set_access`, six of Spoonjoy's and every tool of the Playwright browser server.
