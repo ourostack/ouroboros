@@ -494,6 +494,7 @@ const COMMANDS: &[Command] = &[
             "lane_ambiguous",
             "provider_missing",
             "model_not_offered",
+            "credential_required",
             "model_test_failed",
             "agent_json_changed",
             "agent_json_write_failed",

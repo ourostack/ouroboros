@@ -1,0 +1,2 @@
+- `ouro use` works for an agent on ouro-v2 as `ouro models --use` does: ouro-v2 tests the model with a real request, moves the lane only if it answers, prints the command that puts the lane back, and uses it from the agent's next turn. `--force`, which skipped the test, now works only for agents on v1.
+- The command `ouro-v2 models --use` gives for going back now names the lane's earlier provider, so it also works after a change of provider. Without a stored credential it says how to store one for that agent.

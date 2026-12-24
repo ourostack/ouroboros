@@ -195,6 +195,49 @@ fn a_model_that_fails_its_test_leaves_agent_json_as_it_was_with_the_providers_er
 }
 
 #[test]
+fn a_move_remembers_the_provider_and_one_without_a_credential_says_so() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = bundle(dir.path());
+    let transport = Arc::new(FakeTransport::new());
+    transport.route("/v1/models", listing(&["claude-opus-5.7"]));
+    transport.route("/v1/messages", answer());
+    let moved = switch(
+        &root,
+        "claude-opus-5.7",
+        vec![LaneName::Inner],
+        transport.clone(),
+    )
+    .unwrap();
+    assert_eq!(moved[0].from.as_deref(), Some("claude-opus-5.6"));
+    assert_eq!(moved[0].from_provider.as_deref(), Some("anthropic"));
+
+    let before = std::fs::read_to_string(root.join("agent.json")).unwrap();
+    let err = models::switch_lanes(
+        &root,
+        &Bundle::load(&root).unwrap().agent,
+        &Switch {
+            lanes: vec![LaneName::Inner],
+            provider: "minimax".into(),
+            model: "MiniMax-M2.5".into(),
+        },
+        &creds(),
+        transport,
+        Arc::new(ManualClock::new(1_000)),
+        &SecretRedactor::new(),
+        &MemorySink::default(),
+    )
+    .unwrap_err();
+    assert!(
+        matches!(&err, SwitchError::NoCredential { provider } if provider == "minimax"),
+        "{err:?}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(root.join("agent.json")).unwrap(),
+        before
+    );
+}
+
+#[test]
 fn a_model_the_listing_lacks_is_refused_before_it_is_asked_anything() {
     let dir = tempfile::tempdir().unwrap();
     let root = bundle(dir.path());

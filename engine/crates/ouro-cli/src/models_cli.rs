@@ -3,13 +3,15 @@
 
 use crate::ax::{AxRef, OutcomeBuilder, Postcondition};
 use crate::backup_cli::reply;
+use crate::memory_cli::shell_word;
 use crate::{ExecResult, Parsed, TOOL_NAME, failure, flag, live_client_for, next_step};
 use ouro_daemon::Daemon;
-use ouro_daemon::models::{self, Newer, Switch, SwitchError};
+use ouro_daemon::models::{self, Moved, Newer, Switch, SwitchError};
 use ouro_daemon::providers::ProviderOffer;
 use ouro_mind::{AgentConfig, LaneName};
 use ouro_providers::{FieldSource, ModelInfo};
 use serde_json::{Value, json};
+use std::path::Path;
 
 const LANES: [LaneName; 2] = [LaneName::Outward, LaneName::Inner];
 
@@ -375,72 +377,36 @@ fn switch(p: &Parsed, daemon: &Daemon, model: &str) -> ExecResult {
                 },
                 slowest as f64 / 1000.0
             );
-            let back: Vec<_> = moved
-                .iter()
-                .filter_map(|m| {
-                    m.from.as_ref().map(|from| {
-                        next_step(
-                            format!(
-                                "{TOOL_NAME} models --bundle {} --use {from} --lane {}",
-                                root.display(),
-                                m.lane.as_str()
-                            ),
-                            format!("put the {} lane back on {from}", m.lane.as_str()),
-                        )
-                    })
-                })
-                .collect();
+            let back = ways_back(root, &moved);
+            let text = back.iter().fold(summary.clone(), |text, (command, why)| {
+                format!("{text}\nTo {why}: {command}")
+            });
             let mut next = vec![next_step(
                 format!("{TOOL_NAME} status --bundle {} --json", root.display()),
                 "see the lanes the agent runs on",
             )];
-            next.extend(back);
+            next.extend(
+                back.into_iter()
+                    .map(|(command, why)| next_step(command, why)),
+            );
             let data = json!({
                 "provider": provider,
                 "model": model,
                 "moved": moved.iter().map(|m| json!({
                     "lane": m.lane.as_str(),
                     "from": m.from,
+                    "from_provider": m.from_provider,
                     "test_answered_ms": m.answered_ms,
                 })).collect::<Vec<_>>(),
             });
-            done(agent, summary.clone(), summary, data, next)
+            done(agent, summary, text, data, next)
         }
         Err(e) => {
             let unchanged = format!(
                 "agent.json is unchanged, so the lanes stay on {}",
                 current_lanes(agent)
             );
-            let (code, fix) = match &e {
-                SwitchError::NotOffered { .. } => (
-                    "model_not_offered",
-                    format!(
-                        "pick one it lists: `{TOOL_NAME} models --bundle {}`",
-                        root.display()
-                    ),
-                ),
-                SwitchError::TestFailed { .. } => (
-                    "model_test_failed",
-                    format!(
-                        "the error is the provider's own; fix what it names and run the same command again, or pick another from `{TOOL_NAME} models --bundle {}`",
-                        root.display()
-                    ),
-                ),
-                SwitchError::ChangedMeanwhile => (
-                    "agent_json_changed",
-                    format!(
-                        "run `{TOOL_NAME} models --bundle {} --use {model}` again",
-                        root.display()
-                    ),
-                ),
-                SwitchError::Write(_) => (
-                    "agent_json_write_failed",
-                    format!(
-                        "check that {} is writable and still valid JSON, then run the same command again",
-                        root.join("agent.json").display()
-                    ),
-                ),
-            };
+            let (code, fix) = code_and_fix(&e, root, &request);
             reply(
                 failure(
                     "models",
@@ -451,6 +417,82 @@ fn switch(p: &Parsed, daemon: &Daemon, model: &str) -> ExecResult {
                 String::new(),
             )
         }
+    }
+}
+
+/// For each lane moved, the command that puts it back and what that does.
+fn ways_back(root: &Path, moved: &[Moved]) -> Vec<(String, String)> {
+    moved
+        .iter()
+        .filter_map(|m| {
+            let from = m.from.as_ref()?;
+            // Without its provider the model would be looked for at the one the lane is on now.
+            let provider = shell_word(m.from_provider.as_ref()?);
+            let lane = m.lane.as_str();
+            Some((
+                format!(
+                    "{TOOL_NAME} models --bundle {} --use {} --lane {lane} --provider {provider}",
+                    shell_word(&root.display().to_string()),
+                    shell_word(from)
+                ),
+                format!("put the {lane} lane back on {from}"),
+            ))
+        })
+        .collect()
+}
+
+/// The error code for a switch that changed nothing, and what to do about it.
+fn code_and_fix(error: &SwitchError, root: &Path, asked: &Switch) -> (&'static str, String) {
+    let bundle = shell_word(&root.display().to_string());
+    match error {
+        SwitchError::NotOffered { .. } => (
+            "model_not_offered",
+            format!("pick one it lists: `{TOOL_NAME} models --bundle {bundle}`"),
+        ),
+        SwitchError::NoCredential { provider } => {
+            // `ouro auth` saves to the agent's vault, and only Copilot's credential is read from it.
+            let sign_in = if provider == "github-copilot" {
+                format!(
+                    "sign in with `ouro auth --agent {} --provider {provider}`, or ",
+                    shell_word(&root.file_stem().unwrap_or_default().to_string_lossy())
+                )
+            } else {
+                String::new()
+            };
+            (
+                "credential_required",
+                format!(
+                    "{sign_in}pipe its credential into `{TOOL_NAME} auth --bundle {bundle} --provider {provider} --credential-stdin`, then run the same command again"
+                ),
+            )
+        }
+        SwitchError::TestFailed { .. } => (
+            "model_test_failed",
+            format!(
+                "the error is the provider's own; fix what it names and run the same command again, or pick another from `{TOOL_NAME} models --bundle {bundle}`"
+            ),
+        ),
+        SwitchError::ChangedMeanwhile => {
+            let lane = match asked.lanes.as_slice() {
+                [one] => one.as_str(),
+                _ => "both",
+            };
+            (
+                "agent_json_changed",
+                format!(
+                    "run it again: `{TOOL_NAME} models --bundle {bundle} --use {} --lane {lane} --provider {}`",
+                    shell_word(&asked.model),
+                    shell_word(&asked.provider)
+                ),
+            )
+        }
+        SwitchError::Write(_) => (
+            "agent_json_write_failed",
+            format!(
+                "check that {} is writable and still valid JSON, then run the same command again",
+                root.join("agent.json").display()
+            ),
+        ),
     }
 }
 
@@ -477,5 +519,76 @@ fn done(
     ExecResult::Outcome {
         outcome: Box::new(out),
         text,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_way_back_names_the_lane_and_the_provider_it_was_on() {
+        let moved = |lane, from: Option<&str>, provider: Option<&str>| Moved {
+            lane,
+            from: from.map(str::to_string),
+            from_provider: provider.map(str::to_string),
+            answered_ms: 1,
+        };
+        let back = ways_back(
+            Path::new("/a b/x.ouro"),
+            &[
+                moved(
+                    LaneName::Outward,
+                    Some("claude-opus-5.6"),
+                    Some("anthropic"),
+                ),
+                moved(LaneName::Inner, Some("claude-opus-5.6"), None),
+                moved(LaneName::Inner, None, None),
+            ],
+        );
+        assert_eq!(
+            back,
+            [(
+                "ouro-v2 models --bundle '/a b/x.ouro' --use claude-opus-5.6 --lane outward --provider anthropic".to_string(),
+                "put the outward lane back on claude-opus-5.6".to_string()
+            )]
+        );
+    }
+
+    #[test]
+    fn a_missing_credential_names_a_sign_in_that_v2_reads() {
+        let fix = |provider: &str| {
+            let asked = Switch {
+                lanes: LANES.to_vec(),
+                provider: provider.into(),
+                model: "m".into(),
+            };
+            let error = SwitchError::NoCredential {
+                provider: provider.into(),
+            };
+            code_and_fix(&error, Path::new("/x.ouro"), &asked).1
+        };
+        assert!(
+            fix("github-copilot").contains("`ouro auth --agent x --provider github-copilot`, or")
+        );
+        let minimax = fix("minimax");
+        assert!(!minimax.contains("ouro auth"), "{minimax}");
+        assert!(minimax.contains("--provider minimax --credential-stdin`"));
+    }
+
+    #[test]
+    fn a_retry_asks_for_the_same_lanes_and_provider() {
+        let fix = |lanes: &[LaneName]| {
+            let asked = Switch {
+                lanes: lanes.to_vec(),
+                provider: "minimax".into(),
+                model: "MiniMax-M2.5".into(),
+            };
+            code_and_fix(&SwitchError::ChangedMeanwhile, Path::new("/x.ouro"), &asked).1
+        };
+        assert!(
+            fix(&[LaneName::Inner]).contains("--use MiniMax-M2.5 --lane inner --provider minimax`")
+        );
+        assert!(fix(&LANES).contains("--lane both --provider minimax`"));
     }
 }
