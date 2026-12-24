@@ -10,7 +10,7 @@ use ouro_core::exec::{
 };
 use ouro_core::telemetry::{Level, TelemetryEvent, TelemetrySink};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// How long [`ThreadSleeper`] sleeps between cancel checks.
 const SLEEP_SLICE_MS: u64 = 50;
@@ -27,11 +27,14 @@ pub struct ThreadSleeper;
 
 impl Sleeper for ThreadSleeper {
     fn sleep(&self, ms: u64, cancel: &CancelToken) -> bool {
-        let mut left = ms;
-        while left > 0 && !cancel.is_cancelled() {
-            let slice = left.min(SLEEP_SLICE_MS);
-            std::thread::sleep(Duration::from_millis(slice));
-            left -= slice;
+        // Counted on the clock: a busy machine can return from each slice several times late.
+        let (started, wait) = (Instant::now(), Duration::from_millis(ms));
+        while !cancel.is_cancelled() {
+            let left = wait.saturating_sub(started.elapsed());
+            if left.is_zero() {
+                break;
+            }
+            std::thread::sleep(left.min(Duration::from_millis(SLEEP_SLICE_MS)));
         }
         !cancel.is_cancelled()
     }
