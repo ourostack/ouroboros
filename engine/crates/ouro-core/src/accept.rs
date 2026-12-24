@@ -135,7 +135,17 @@ mod tests {
 
     #[test]
     fn a_stop_whose_first_connections_are_refused_still_ends() {
-        let accept = answering(1);
+        // Held by the loop as its listener is, so it is let go when the listener is closed.
+        let held = Arc::new(());
+        let with_listener = Arc::clone(&held);
+        let accept = AcceptLoop::start(
+            bind_loopback("127.0.0.1:0").unwrap(),
+            Arc::default(),
+            1,
+            move |_| drop(Arc::clone(&with_listener)),
+            drop,
+        )
+        .unwrap();
         let mut tries = 0;
         accept.stop_waking(|addr| {
             tries += 1;
@@ -145,7 +155,9 @@ mod tests {
             TcpStream::connect(addr)
         });
         assert_eq!(tries, 4);
-        assert!(TcpStream::connect(accept.local_addr()).is_err(), "closed");
+        // Connecting would not show it: a program another test is starting can hold a copy of the
+        // listener for a moment, and the port still answers.
+        assert_eq!(Arc::strong_count(&held), 1, "closed");
         accept.stop();
     }
 
