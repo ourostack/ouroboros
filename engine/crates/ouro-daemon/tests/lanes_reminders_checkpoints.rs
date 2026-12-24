@@ -687,6 +687,44 @@ fn a_reminder_completes_once_its_send_message_receipt_is_recorded() {
     sense.close(&daemon);
 }
 
+/// The person may already know. Skipping it so is a decision, so it isn't run again.
+#[test]
+fn a_reminder_whose_turn_rests_is_over_and_says_why() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = make_bundle(dir.path(), "rest-agent", json!({}));
+    let t0 = ms("2026-12-10T17:00:00Z");
+    let clock = Arc::new(ManualClock::new(t0));
+    let daemon = Arc::new(Daemon::open(&root).unwrap().with_clock(clock.clone()));
+    let store = daemon.arc_store().unwrap();
+    store
+        .create_scheduled_task(&reminder("rem-rest", t0))
+        .unwrap();
+    let model = ScriptedModel::new(|_, _| {
+        let reason = json!({"reason": "they already know"});
+        Ok(call("call-rest", "rest", reason))
+    });
+    let scheduler = BackgroundScheduler::new(
+        Arc::clone(&daemon),
+        Arc::clone(&model) as Arc<dyn ModelExecutor>,
+        SchedulerConfig::default(),
+    );
+    let ran = scheduler.tick();
+    assert_eq!(ran.tasks_ran, ["rem-rest"]);
+    assert!(ran.errors.is_empty(), "{:?}", ran.errors);
+    let receipt = store.latest_habit_receipt("rem-rest").unwrap().unwrap();
+    assert_eq!(
+        (receipt.outcome.as_str(), receipt.summary.as_str()),
+        ("rested", "Not sent: they already know")
+    );
+    let task = store.get_scheduled_task("rem-rest").unwrap().unwrap().body;
+    assert_eq!((task.status.as_str(), task.enabled), ("completed", false));
+    let told = events(&daemon, "scheduler", "scheduled_task_ran");
+    assert_eq!(told[0].attrs["delivered"], false);
+    clock.advance(24 * 3_600_000);
+    assert!(scheduler.tick().tasks_ran.is_empty());
+    assert_eq!(model.count(), 1);
+}
+
 #[test]
 fn a_reminder_that_meets_a_model_outage_runs_again_and_is_sent() {
     let dir = tempfile::tempdir().unwrap();

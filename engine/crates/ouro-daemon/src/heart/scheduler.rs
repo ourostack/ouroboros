@@ -393,6 +393,8 @@ fn reminder_attempt(
 enum ReminderVerdict {
     /// Delivered to its target.
     Delivered,
+    /// The turn chose to send nothing, for this reason: a decision, so it is not run again.
+    Rested(String),
     /// Cancelled (or taken over) while it ran: an explicit skip, so it is not run again.
     Skipped(String),
     /// Not delivered; it runs again at `at_ms`.
@@ -423,11 +425,10 @@ fn build_scheduled_task_prompt(
             };
             format!(
                 "Delivery target: sense=`{sense}`, conversation_id=`{conv}`. Your reply here \
-                 reaches no one: deliver this reminder with the `send_message` tool. It counts as \
-                 done only once that send succeeds; otherwise it runs again. To skip it, call \
-                 `cancel_scheduled_task` with id `{}`. To send it later, schedule a new reminder \
-                 with `schedule_task`, then cancel this one.\n{retry_line}",
-                task.id
+                 reaches no one: deliver this reminder with the `send_message` tool. It is done \
+                 once that send succeeds, or once you `rest` because they don't need it, with why. \
+                 If you end any other way it runs again, so don't rest when a send failed. To send \
+                 it later, schedule a new reminder with `schedule_task`, then rest.\n{retry_line}"
             )
         }
         (Some(sense), Some(conv)) => format!(
@@ -438,9 +439,7 @@ fn build_scheduled_task_prompt(
     };
     let recent_lines = match recent {
         Some(recent) if reminder_target(task).is_some() => format!(
-            "{recent}\nIf that already covers this reminder, don't send it again: call \
-             `cancel_scheduled_task` with id `{}`.\n",
-            task.id
+            "{recent}\nIf that already covers this reminder, don't send it again: rest, saying so.\n"
         ),
         Some(recent) => format!(
             "{recent}\nIf that already covers this, don't send it again: end with NO_REPLY.\n"
@@ -1051,6 +1050,13 @@ impl BackgroundScheduler {
                 let status = current.map_or_else(|| "deleted".to_string(), |t| t.status);
                 return ReminderVerdict::Skipped(status);
             }
+            // As the store has it, for a daemon that stopped before it settled the task.
+            let rested = arc.get_side_effect(&format!("rest:{key}")).ok().flatten();
+            let rested = rested.filter(|_| outcome_str.starts_with("completed"));
+            if let Some(choice) = rested.and_then(|r| r.receipt) {
+                let reason = choice["reason"].as_str().unwrap_or_default();
+                return ReminderVerdict::Rested(reason.to_string());
+            }
             let why = match (&waiting_on, outcome_str.as_str()) {
                 (Some(tool), _) => format!("it is waiting for approval to run `{tool}`"),
                 (None, "failed") => format!("the turn failed: {summary}"),
@@ -1107,6 +1113,10 @@ impl BackgroundScheduler {
                 outcome_str = "undelivered".into();
             }
             summary = truncate_summary(&format!("Not delivered: {why}."));
+        }
+        if let Some(ReminderVerdict::Rested(reason)) = &verdict {
+            outcome_str = "rested".into();
+            summary = truncate_summary(&format!("Not sent: {reason}"));
         }
 
         let receipt = HabitReceipt::new(
@@ -1192,7 +1202,7 @@ impl BackgroundScheduler {
                 report.errors.push(text.clone());
                 diagnostic = Some(text.clone());
             }
-            None | Some(ReminderVerdict::Delivered) => {
+            None | Some(ReminderVerdict::Delivered | ReminderVerdict::Rested(_)) => {
                 // A task that runs once and tells no one gets the retries a reminder gets.
                 let again = (task_outcome == "failed" && claimed.task.one_shot)
                     .then(|| REMINDER_RETRY_BACKOFF_MS.get(attempt as usize - 1))
