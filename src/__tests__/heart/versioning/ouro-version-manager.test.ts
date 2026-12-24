@@ -239,8 +239,8 @@ describe("ouro-version-manager", () => {
       expect(unlinkCalls).toContain("/Users/test/.ouro-cli/previous")
       expect(unlinkCalls).not.toContain(CURRENT)
       expect(symlinkCalls).toEqual([
-        { target: "/Users/test/.ouro-cli/versions/0.1.0-alpha.79", path: "/Users/test/.ouro-cli/previous" },
         { target: "/Users/test/.ouro-cli/versions/0.1.0-alpha.80", path: TEMP },
+        { target: "/Users/test/.ouro-cli/versions/0.1.0-alpha.79", path: "/Users/test/.ouro-cli/previous" },
       ])
       expect(deps.renameSync).toHaveBeenCalledWith(TEMP, CURRENT)
     })

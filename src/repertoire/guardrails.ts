@@ -475,7 +475,7 @@ export const OURO_CLI_TRUST_MANIFEST: Record<string, TrustLevel> = {
   auth: "family",
   "auth verify": "family",
   rollback: "family",
-  versions: "acquaintance",
+  version: "acquaintance",
   sessions: "friend",
   obligations: "friend",
   "memory search": "friend",

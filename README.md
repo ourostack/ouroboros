@@ -54,7 +54,7 @@ ouro status
 
 ```bash
 ouro up | ouro status | ouro doctor | ouro stop   # every agent here; add --agent <name> for one
-ouro logs | ouro versions
+ouro logs | ouro version
 ouro hatch | ouro clone <remote> [--agent <name>]
 ouro chat <agent> | ouro msg --to <agent> <message>
 ouro auth --agent <name> [--provider <provider>] | ouro provider refresh --agent <name>

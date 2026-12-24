@@ -457,7 +457,7 @@ describe("execTool", () => {
     await expect(execTool("shell", { command: "ouro status" }, ctx)).resolves.toBe("ran ouro status\n")
     await expect(execTool("shell", { command: "ouro --help" }, ctx)).resolves.toBe("ran ouro --help\n")
     await expect(execTool("shell", { command: "ouro whoami --agent slugger" }, ctx)).resolves.toBe("ran ouro whoami --agent slugger\n")
-    await expect(execTool("shell", { command: "ouro versions" }, ctx)).resolves.toBe("ran ouro versions\n")
+    await expect(execTool("shell", { command: "ouro version" }, ctx)).resolves.toBe("ran ouro version\n")
     await expect(execTool("shell", { command: "ouro mcp list" }, ctx)).resolves.toBe("ran ouro mcp list\n")
     await expect(execTool("shell", { command: "ouro vault item list --agent slugger" }, ctx)).resolves.toBe("ran ouro vault item list --agent slugger\n")
   })

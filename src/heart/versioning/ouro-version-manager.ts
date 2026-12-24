@@ -247,6 +247,15 @@ export function activateVersion(version: string, deps: Pick<OuroVersionManagerDe
     // No current version — first install
   }
 
+  // The new link is made first: with no room for it, nothing here has changed yet.
+  const tempPath = `${currentVersionPath}.next-${process.pid}`
+  try {
+    unlinkSync(tempPath)
+  } catch {
+    // No leftover from an earlier interrupted swap.
+  }
+  symlinkSync(newTarget, tempPath)
+
   // Update previous symlink to point to old current
   if (oldTarget) {
     try {
@@ -257,16 +266,8 @@ export function activateVersion(version: string, deps: Pick<OuroVersionManagerDe
     symlinkSync(oldTarget, previousPath)
   }
 
-  // Swap CurrentVersion atomically: build the new link beside it and rename
-  // it over the old one, so a process killed mid-swap never leaves the
-  // machine without a CurrentVersion.
-  const tempPath = `${currentVersionPath}.next-${process.pid}`
-  try {
-    unlinkSync(tempPath)
-  } catch {
-    // No leftover from an earlier interrupted swap.
-  }
-  symlinkSync(newTarget, tempPath)
+  // Swap CurrentVersion atomically: rename the new link over the old one, so a
+  // process killed mid-swap never leaves the machine without a CurrentVersion.
   try {
     renameSync(tempPath, currentVersionPath)
   } catch {

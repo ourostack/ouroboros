@@ -198,7 +198,7 @@ async function statusOf(agent: V2Agent, deps: OuroCliDeps, json: boolean): Promi
 }
 
 /** The `data` of ouro-v2's JSON answer, or null when it isn't one. */
-function jsonData(stdout: string): Record<string, unknown> | null {
+export function jsonData(stdout: string): Record<string, unknown> | null {
   try {
     const { data } = JSON.parse(stdout) as { data?: unknown }
     return typeof data === "object" ? data as Record<string, unknown> | null : null

@@ -455,8 +455,8 @@ export function usage(): string {
     "  ouro mcp-serve --agent <name> [--friend <id>]",
     "  ouro acp-serve --agent <name> [--friend-id <id>] [--workbench-mcp [path]] [--observe-only]",
     "  ouro update [--check]",
-    "  ouro rollback [<version>]",
-    "  ouro versions",
+    "  ouro rollback [<version>] [--force]",
+    "  ouro version",
     "  ouro clone <remote> [--agent <name>]",
     "  ouro sync [--agent <name>]",
     "  ouro doctor",
@@ -3001,6 +3001,7 @@ const REMOVED_COMMANDS: readonly { was: string; run: string }[] = [
   { was: "config", run: "use% --lane <outward|inner> --provider <provider> --model <model>" },
   { was: "inner", run: "private status%" },
   { was: "provider check", run: "check% --lane <outward|inner>" },
+  { was: "versions", run: "version" },
   { was: "work gauntlet", run: "work sentinel%" },
   { was: "task new", run: "desk task new <track>/<slug>%" },
   { was: "task done", run: "desk task done <track>/<slug> --pr <url>%" },
@@ -3139,10 +3140,17 @@ export function parseOuroCommand(args: string[]): OuroCliCommand {
   if (head === "rollback") {
     const rest = args.slice(1)
     const force = rest.includes("--force")
-    const version = rest.find((arg) => arg !== "--force")
+    const words = rest.filter((arg) => arg !== "--force")
+    const [word] = words
+    // `ouro` releases are numbered 0.1.0-alpha.N and ouro-v2's v2-alpha.N, so the version says which program goes back.
+    const version = word && /^(v2-.+|\d+\.\d+\.\d+(-[\w.-]+)?)$/.test(word) ? word : undefined
+    if (words.length > 1 || (word && !version)) throw new Error("Usage: ouro rollback [<version>] [--force], with a version such as 0.1.0-alpha.250 for ouro or v2-alpha.70 for ouro-v2")
     return { kind: "rollback", ...(version ? { version } : {}), ...(force ? { force: true } : {}) }
   }
-  if (head === "versions") return { kind: "versions" }
+  if (head === "version") {
+    if (args.length > 1) throw new Error("Usage: ouro version")
+    return { kind: "version" }
+  }
   if (head === "presence") {
     const usage = "Usage: ouro presence join --agent <name> [--role <role>] [--name <machine name>] | ouro presence handoff <sense> <machine> --agent <name> | ouro presence status --agent <name> [--json] | ouro presence failover take|release <sense> --agent <name> [--reason <why>] | ouro presence location <home|office|…>"
     const { agent, rest } = extractAgentFlag(args.slice(1))

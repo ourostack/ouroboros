@@ -337,7 +337,7 @@ The checklist contract is:
 - complete with a compact success/failure summary, `What changed`, and a `Next moves` landing
 - never print raw secrets, OAuth tokens, provider API keys, vault unlock secrets, or machine-local passwords
 
-TTY help/readiness surfaces should share one visual language instead of every command inventing its own transcript. The shared board layer is the intended human surface for `ouro`, `ouro up`, `ouro connect`, `ouro auth verify`, `ouro repair`, `ouro help`, `ouro whoami`, `ouro versions`, and the `ouro hatch` welcome shell. Non-TTY and automation paths should stay compact plain text.
+TTY help/readiness surfaces should share one visual language instead of every command inventing its own transcript. The shared board layer is the intended human surface for `ouro`, `ouro up`, `ouro connect`, `ouro auth verify`, `ouro repair`, `ouro help`, `ouro whoami`, and the `ouro hatch` welcome shell. Non-TTY and automation paths should stay compact plain text.
 
 Agent-runnable shortcuts may stay compact when they are intended for automation and already return structured results. Human-choice and human-required flows should choose friendliness over terseness.
 

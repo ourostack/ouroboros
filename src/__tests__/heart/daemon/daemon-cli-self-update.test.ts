@@ -1,3 +1,4 @@
+import type { VersionIntent } from "../../../heart/versioning/version-intent"
 import * as fs from "fs"
 import * as os from "os"
 import * as path from "path"
@@ -257,7 +258,7 @@ describe("ouro update", () => {
     ["current", { checkForCliUpdate: async () => ({ available: false, latestVersion: "old" }) }, "ouro: up to date (latest old)", []],
     ["newer than the build that asks", { getCurrentCliVersion: () => "0.1.0-alpha.2", checkForCliUpdate: async () => ({ available: true, latestVersion: "0.1.0-alpha.2" }) }, "ouro: up to date (latest 0.1.0-alpha.2)", []],
     ["behind", { getCurrentCliVersion: () => "0.1.0-alpha.1", checkForCliUpdate: async () => ({ available: true, latestVersion: "0.1.0-alpha.2" }) }, "ouro: update available: 0.1.0-alpha.1 -> 0.1.0-alpha.2", []],
-    ["pinned", { readVersionIntent: () => ({ schemaVersion: 1, mode: "pinned", targetVersion: "older", pinnedAt: "2999-01-01T00:00:00.000Z" }) }, "ouro: update available: new, but ouro is pinned to older until 2999-01-08T00:00:00.000Z: ouro up --latest ends the pin", []],
+    ["pinned", { readVersionIntent: () => ({ schemaVersion: 1, mode: "pinned", targetVersion: "older", pinnedAt: "2999-01-01T00:00:00.000Z" }) }, "ouro: update available: new, but ouro stays on older until 2999-01-08T00:00:00.000Z because of a rollback: ouro update ends the wait", []],
     ["past its pin", { readVersionIntent: () => ({ schemaVersion: 1, mode: "pinned", targetVersion: "older", pinnedAt: "2020-01-01T00:00:00.000Z" }) }, "ouro: update available: new", []],
     ["offline", { checkForCliUpdate: async () => ({ available: false, error: "fetch failed" }) }, "ouro: couldn't check: fetch failed", [1]],
     ["silent about why", { checkForCliUpdate: async () => ({ available: false }) }, "ouro: couldn't check: no release source answered", [1]],
@@ -280,7 +281,7 @@ describe("ouro update", () => {
   it("--check counts a pin without a date from now, as the update does", async () => {
     const { deps, printed } = machine({ readVersionIntent: () => ({ schemaVersion: 1, mode: "pinned", targetVersion: "older" }) })
     await runOuroCli(["update", "--check"], deps)
-    expect(printed[0]).toContain("but ouro is pinned to older until ")
+    expect(printed[0]).toContain("but ouro stays on older until ")
   })
 
   it("still updates ouro-v2 when ouro is pinned or busy, and counts neither as a failure", async () => {
@@ -290,6 +291,22 @@ describe("ouro update", () => {
       expect(versions.v2).toBe("new")
       expect(exitCodes).toEqual([])
     }
+  })
+
+  it.each<[string, () => Promise<{ outcome: "updated" | "unreachable"; summary: string }>, string]>([
+    ["and updates", async () => ({ outcome: "updated", summary: "updated" }), "latest"],
+    ["and keeps it when no release source answers", async () => ({ outcome: "unreachable", summary: "offline" }), "pinned"],
+    ["and keeps it when the update breaks", async () => { throw new Error("disk full") }, "pinned"],
+  ])("ends the wait after a rollback %s", async (_name, second, mode) => {
+    let intent: VersionIntent = { schemaVersion: 1, mode: "pinned", targetVersion: "older", pinnedAt: "2999-01-01T00:00:00.000Z", reason: "rollback" }
+    const { deps } = machine({
+      readVersionIntent: () => intent,
+      writeVersionIntent: (next) => { intent = next },
+      installOuroCommand: () => ({ installed: true, scriptPath: "/tmp/ouro", pathReady: true, shellProfileUpdated: null, repairedOldLauncher: false }),
+      runSelfUpdate: async () => intent.mode === "pinned" ? { outcome: "pinned", summary: "pinned" } : second(),
+    })
+    await runOuroCli(["update"], deps)
+    expect(intent.mode).toBe(mode)
   })
 
   it("reports ouro's failure even when ouro-v2 is missing too", async () => {
