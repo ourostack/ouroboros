@@ -16,6 +16,11 @@ describe("the gate's flag list", () => {
     expect([...PARSER_FLAGS].sort()).toEqual([...literals].sort())
   })
 
+  it("takes --check for update only", () => {
+    expect(gateCommandArgs(["update", "--check"])).toMatchObject({ kind: "pass" })
+    expect(gateCommandArgs(["dev", "--check"])).toMatchObject({ code: "unknown-flag" })
+  })
+
   it("lets through every flag a Shepherd operation reads, now that Shepherd's commands are declared", () => {
     for (const [operation, flags] of Object.entries(SHEPHERD_OPERATION_FLAGS)) {
       const words = ["shepherd", ...operation.split(".")]

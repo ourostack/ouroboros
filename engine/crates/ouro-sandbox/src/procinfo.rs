@@ -124,10 +124,102 @@ pub fn holds_lock(file: &std::path::Path, pid: u32, byte: i64) -> Option<bool> {
 
 #[cfg(target_os = "linux")]
 pub fn holds_lock(file: &std::path::Path, pid: u32, byte: i64) -> Option<bool> {
+    let identity = || {
+        let process = inspect(pid).filter(|p| !p.zombie)?;
+        Some((process.start_token, linux_file_id(file)?))
+    };
+    linux_holds_lock(
+        pid,
+        byte,
+        identity,
+        || std::fs::read_to_string("/proc/locks"),
+        |target| descriptor_lock(target, pid, byte),
+    )
+}
+
+#[cfg(target_os = "linux")]
+fn linux_file_id(file: &std::path::Path) -> Option<String> {
     use std::os::unix::fs::MetadataExt;
-    let inode = std::fs::metadata(file).ok()?.ino();
-    let locks = std::fs::read_to_string("/proc/locks").ok()?;
-    Some(locks.lines().any(|l| locks_byte(l, inode, pid, byte)))
+    let meta = std::fs::metadata(file).ok()?;
+    Some(format!(
+        "{:02x}:{:02x}:{}",
+        libc::major(meta.dev()),
+        libc::minor(meta.dev()),
+        meta.ino()
+    ))
+}
+
+// /proc/locks uses the superblock device, but stat on Btrfs names a subvolume. When they
+// disagree, read lock records only for descriptors that stat as this very file. Never open
+// the database or its sidecars.
+#[cfg(target_os = "linux")]
+fn descriptor_lock(target: &str, pid: u32, byte: i64) -> Option<bool> {
+    let root = std::path::PathBuf::from(format!("/proc/{pid}"));
+    let mut absent = Some(false);
+    for entry in std::fs::read_dir(root.join("fd")).ok()? {
+        let entry = entry.ok()?;
+        let path = entry.path();
+        let Some(id) = linux_file_id(&path) else {
+            absent = None;
+            continue;
+        };
+        if id != target {
+            continue;
+        }
+        let info = std::fs::read_to_string(root.join("fdinfo").join(entry.file_name())).ok()?;
+        if linux_file_id(&path)? != target {
+            return None;
+        }
+        if descriptor_holds_byte(&info, target, pid, byte)? {
+            return Some(true);
+        }
+    }
+    absent
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn descriptor_holds_byte(info: &str, file: &str, pid: u32, byte: i64) -> Option<bool> {
+    // Older kernels report the lock but omit ino. Never count an empty or stale record.
+    match info.lines().find_map(|line| line.strip_prefix("ino:")) {
+        Some(ino) if ino.trim() != file.rsplit_once(':')?.1 => return None,
+        None if !info.starts_with("pos:") => return None,
+        _ => {}
+    }
+    Some(
+        info.lines()
+            .filter_map(|line| line.strip_prefix("lock:"))
+            .any(|line| lock_place(line, file, pid, byte).is_some()),
+    )
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn linux_holds_lock(
+    pid: u32,
+    byte: i64,
+    mut identity: impl FnMut() -> Option<(u64, String)>,
+    mut read: impl FnMut() -> std::io::Result<String>,
+    confirm: impl FnOnce(&str) -> Option<bool>,
+) -> Option<bool> {
+    let (start, file) = identity()?;
+    let mut ambiguous = false;
+    let mut scan = || {
+        let locks = read().ok()?;
+        for place in locks
+            .lines()
+            .filter_map(|l| lock_place(l, &file, pid, byte))
+        {
+            if place == file {
+                return Some(true);
+            }
+            ambiguous = true;
+        }
+        Some(false)
+    };
+    // /proc/locks resumes by position between reads. If an earlier entry disappears, the
+    // next read can skip our lock. Confirm a miss from the beginning, for the same process
+    // and file; a reused pid or replaced -shm tells us nothing about the original lock.
+    let held = scan()? || scan()? || (ambiguous && confirm(&file)?);
+    (identity()? == (start, file)).then_some(held)
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
@@ -135,18 +227,19 @@ pub fn holds_lock(_: &std::path::Path, _: u32, _: i64) -> Option<bool> {
     None
 }
 
-/// A `/proc/locks` line, as in `1: POSIX  ADVISORY  READ 4242 08:01:131 128 128`: pid, then
-/// device and inode, then first and last byte. A waiting lock's line has `->` after its number.
+/// Device and inode of a granted POSIX lock for this pid, inode and byte. A waiting
+/// lock's line has `->` after its number.
 #[cfg(any(target_os = "linux", test))]
-fn locks_byte(line: &str, inode: u64, pid: u32, byte: i64) -> bool {
+fn lock_place<'a>(line: &'a str, file: &str, pid: u32, byte: i64) -> Option<&'a str> {
     let fields: Vec<&str> = line.split_whitespace().collect();
-    let [_, "POSIX", _, _, holder, place, first, last] = fields[..] else {
-        return false;
+    let [_, "POSIX", _, "READ" | "WRITE", holder, place, first, last] = fields[..] else {
+        return None;
     };
-    holder.parse() == Ok(pid)
-        && place.rsplit(':').next().and_then(|i| i.parse().ok()) == Some(inode)
+    (holder.parse() == Ok(pid)
+        && place.rsplit_once(':')?.1 == file.rsplit_once(':')?.1
         && first.parse().is_ok_and(|first: i64| first <= byte)
-        && (last == "EOF" || last.parse().is_ok_and(|last: i64| byte <= last))
+        && (last == "EOF" || last.parse().is_ok_and(|last: i64| byte <= last)))
+    .then_some(place)
 }
 
 #[cfg(unix)]
@@ -188,18 +281,98 @@ mod tests {
         assert!(booted_at().unwrap() < std::time::SystemTime::now());
     }
 
+    const SHM: &str = "08:01:131";
+    const HELD: &str = "1: POSIX ADVISORY READ 7625 08:01:131 128 128\n";
+    const OTHER: &str = "1: POSIX ADVISORY READ 7660 08:01:131 128 128\n";
+
+    fn probe(scans: &[&str]) -> Option<bool> {
+        probe_with_descriptor(scans, None)
+    }
+
+    fn probe_with_descriptor(scans: &[&str], info: Option<&str>) -> Option<bool> {
+        let mut scans = scans.iter();
+        linux_holds_lock(
+            7625,
+            128,
+            || Some((42, SHM.to_owned())),
+            || match scans.next() {
+                Some(text) => Ok(text.to_string()),
+                None => Err(std::io::ErrorKind::PermissionDenied.into()),
+            },
+            |target| descriptor_holds_byte(info?, target, 7625, 128),
+        )
+    }
+
+    #[test]
+    fn a_missed_lock_in_one_listing_does_not_tell_doctor_to_restart() {
+        assert_eq!(probe(&[OTHER, HELD]), Some(true));
+        assert_eq!(probe(&[HELD]), Some(true));
+        assert_eq!(probe(&[OTHER, OTHER]), Some(false));
+        assert_eq!(probe(&["", ""]), Some(false));
+    }
+
+    #[test]
+    fn a_failed_lock_read_is_not_evidence_of_loss() {
+        assert_eq!(probe(&[]), None);
+        assert_eq!(probe(&[OTHER]), None);
+    }
+
+    #[test]
+    fn a_different_lock_device_needs_confirmation_from_the_open_file() {
+        let superblock = "1: POSIX ADVISORY READ 7625 00:2c:131 128 128\n";
+        let scans = [superblock, superblock];
+        assert_eq!(probe(&scans), None);
+        let held = format!("ino:\t131\nlock:\t{superblock}");
+        assert_eq!(probe_with_descriptor(&scans, Some(&held)), Some(true));
+        let older = format!("pos:\t0\nlock:\t{superblock}");
+        assert_eq!(probe_with_descriptor(&scans, Some(&older)), Some(true));
+        assert_eq!(
+            probe_with_descriptor(&scans, Some("ino:\t131\n")),
+            Some(false)
+        );
+        assert_eq!(probe_with_descriptor(&scans, Some("ino:\t132\n")), None);
+        assert_eq!(probe_with_descriptor(&scans, Some("")), None);
+        assert_eq!(probe(&[superblock, HELD]), Some(true));
+    }
+
+    #[test]
+    fn a_lock_observation_cannot_span_a_restart_or_file_replacement() {
+        for listing in [HELD, OTHER] {
+            for after in [
+                None,
+                Some((43, SHM.to_owned())),
+                Some((42, "08:01:132".to_owned())),
+            ] {
+                let mut ids = [Some((42, SHM.to_owned())), after].into_iter();
+                let held = linux_holds_lock(
+                    7625,
+                    128,
+                    || ids.next().flatten(),
+                    || Ok(listing.to_owned()),
+                    |_| None,
+                );
+                assert_eq!(held, None);
+            }
+        }
+    }
+
     #[test]
     fn a_proc_locks_line_counts_only_for_its_own_process_file_and_bytes() {
         let held = "3: POSIX  ADVISORY  READ 4242 08:01:131 128 128";
-        assert!(locks_byte(held, 131, 4242, 128));
-        assert!(!locks_byte(held, 131, 4243, 128), "another process");
-        assert!(!locks_byte(held, 132, 4242, 128), "another file");
-        assert!(!locks_byte(held, 131, 4242, 127), "another byte");
+        assert_eq!(lock_place(held, SHM, 4242, 128), Some(SHM));
+        assert_eq!(lock_place(held, SHM, 4243, 128), None, "another process");
+        assert_eq!(
+            lock_place(held, "08:01:132", 4242, 128),
+            None,
+            "another file"
+        );
+        assert_eq!(lock_place(held, SHM, 4242, 127), None, "another byte");
+        assert_eq!(lock_place(held, SHM, 4242, 129), None, "past the last byte");
         let whole = "4: POSIX  ADVISORY  WRITE 4242 08:01:131 0 EOF";
-        assert!(locks_byte(whole, 131, 4242, 128));
+        assert_eq!(lock_place(whole, SHM, 4242, 128), Some(SHM));
         let waiting = "3: -> POSIX  ADVISORY  READ 4242 08:01:131 128 128";
-        assert!(!locks_byte(waiting, 131, 4242, 128));
+        assert_eq!(lock_place(waiting, SHM, 4242, 128), None);
         let flock = "5: FLOCK  ADVISORY  WRITE 4242 08:01:131 0 EOF";
-        assert!(!locks_byte(flock, 131, 4242, 128));
+        assert_eq!(lock_place(flock, SHM, 4242, 128), None);
     }
 }

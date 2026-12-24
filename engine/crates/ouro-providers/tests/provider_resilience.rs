@@ -5,7 +5,7 @@
 use crate::common::*;
 use ouro_core::exec::{
     CancelToken, Effort, ManualClock, ModelError, ModelEvent, ModelExecutor, ModelRequest,
-    ModelResponse, SeqRng, StopReason, ThinkingConfig, collect_response_streaming,
+    ModelResponse, ModelStream, SeqRng, StopReason, ThinkingConfig, collect_response_streaming,
 };
 use ouro_core::message::ContentBlock;
 use ouro_core::telemetry::MemorySink;
@@ -488,7 +488,7 @@ fn policy_retries_only_what_a_wait_can_fix() {
     assert_eq!(p.wait_ms(&unavailable, 0, 0, 0), Some(4_000));
     // Asked for one second again and again: the backoff takes over.
     assert_eq!(p.wait_ms(&limited(Some(1_000)), 5, 0, 0), Some(8_000));
-    // Waits up to the budget, never past it.
+    // Waits up to the budget, never past it, however long the refusals themselves took.
     assert_eq!(
         p.wait_ms(&limited(Some(60_000)), 0, 60_000, 0),
         Some(60_000)
@@ -632,7 +632,7 @@ fn retry_after_longer_than_the_budget_gives_up_at_once() {
 #[test]
 fn an_outage_that_outlasts_the_budget_says_what_was_tried() {
     let x = harness(RetryPolicy {
-        max_elapsed_ms: 1_000,
+        max_wait_ms: 1_000,
         ..RetryPolicy::default()
     });
     for _ in 0..2 {
@@ -837,6 +837,54 @@ fn a_lane_that_stays_limited_backs_off_within_one_shared_budget_then_says_so() {
             total / 1000
         )
     );
+}
+
+/// Answers as `inner` after `ms` on `clock`.
+struct Slow {
+    inner: Arc<dyn ModelExecutor>,
+    clock: Arc<ManualClock>,
+    ms: u64,
+}
+
+impl ModelExecutor for Slow {
+    fn complete(&self, r: &ModelRequest, c: &CancelToken) -> Result<ModelStream, ModelError> {
+        self.clock.advance(self.ms);
+        self.inner.complete(r, c)
+    }
+}
+
+/// 2026-12-24: one refusal took 126 s, which used up a budget that counted the attempts' time.
+#[test]
+fn slow_refusals_use_none_of_the_waiting_budget_and_each_says_how_long_it_took() {
+    let t = Arc::new(FakeTransport::new());
+    let clock = Arc::new(ManualClock::new(0));
+    let sink = Arc::new(MemorySink::default());
+    let sleeper = Arc::new(RecordingSleeper::advancing(clock.clone()));
+    let slow = Arc::new(Slow {
+        inner: Arc::new(anthropic(&t)),
+        clock: clock.clone(),
+        ms: 126_000,
+    });
+    let entry = FailoverEntry::new("outward", "anthropic", "claude-opus-4-7", slow);
+    let chain = FailoverChain::new("outward", vec![entry], sink.clone(), clock.clone()).unwrap();
+    let exec = RetryingExecutor::new(
+        Arc::new(chain),
+        RetryPolicy::default(),
+        clock,
+        Arc::new(SeqRng::default()),
+        sleeper.clone(),
+        sink.clone(),
+    );
+    for _ in 0..3 {
+        t.push(limited("1"));
+    }
+    t.push(FakeResponse::sse(&ok_stream("made it")));
+    let ev = events(&exec, &req("claude-opus-4-7"));
+    assert_eq!(text_of(&ev), "made it");
+    assert_eq!(sleeper.waits().len(), 3);
+    let refused = attrs(&sink, "provider_failover_exhausted");
+    assert_eq!(refused.len(), 3);
+    assert!(refused.iter().all(|r| r["took_ms"] == json!(126_000)));
 }
 
 #[test]

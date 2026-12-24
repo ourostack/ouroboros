@@ -491,7 +491,7 @@ function formatDaemonStartupProgressLine(
     : base
 }
 
-async function runCliUpdateCheckWithTimeout(
+export async function runCliUpdateCheckWithTimeout(
   checkForCliUpdate: NonNullable<OuroCliDeps["checkForCliUpdate"]>,
   timeoutMs = CLI_UPDATE_CHECK_TIMEOUT_MS,
 ): Promise<{ result: CheckForUpdateResult; timedOut: boolean }> {
@@ -1279,6 +1279,8 @@ function startCommand(agent: string, deps: OuroCliDeps): string {
 }
 
 const V2_MESSAGES_SETUP = "https://github.com/ourostack/ouroboros/blob/main/docs/migrations/v1-to-v2-cutover.md#32-imessage-sense-sense-imessage"
+
+const V2_SENSE_SETUP = "https://github.com/ourostack/ouroboros/blob/main/docs/migrations/v1-to-v2-cutover.md#phase-3-starting-the-v2-daemon--native-senses"
 
 /** The command that says whether an ouro-v2 agent's iMessage works. */
 function v2MessagesCheck(agent: string, deps: OuroCliDeps): string {
@@ -2352,7 +2354,7 @@ async function installPortableGitForCli(deps: OuroCliDeps, force: boolean): Prom
 // ── toDaemonCommand ──
 
 function toDaemonCommand(command: Exclude<OuroCliCommand, import("../shepherd/operations").ShepherdOperation | { kind: "shepherd.chat" }
- | { kind: "daemon.up" } | { kind: "daemon.dev" } | { kind: "daemon.logs.prune" } | { kind: "hatch.start" } | AuthCliCommand | AuthVerifyCliCommand | ProviderCliCommand | RepairCliCommand | VaultCliCommand | DnsCliCommand | FriendCliCommand | A2ACliCommand | GatewayServeCliCommand | A2AClientCliCommand | WhoamiCliCommand | VoiceCliCommand | SessionCliCommand | ThoughtsCliCommand | ChangelogCliCommand | RollbackCliCommand | VersionsCliCommand | SelfUpdateCliCommand | AttentionCliCommand | PrivateDecisionsCliCommand | PrivateStatusCliCommand | WorkCardCliCommand | WorkSentinelCliCommand | NervesReviewCliCommand | McpServeCliCommand | AcpServeCliCommand | McpCanaryCliCommand | McpDoctorCliCommand | SetupCliCommand | HookCliCommand | HabitLocalCliCommand | DeskCliCommand | DeskAdminCliCommand | MigrateToDeskCliCommand | DoctorCliCommand | RsvpCliCommand | CloneCliCommand | SyncCliCommand | HelpCliCommand | { kind: "bluebubbles.replay" } | { kind: "bluebubbles.context-smoke" } | { kind: "bluebubbles.host" } | { kind: "bluebubbles.host.collect" } | { kind: "connect" } | { kind: "account.ensure" } | { kind: "mail.backfill-indexes" } | { kind: "mail.sync-cache" } | { kind: "mail.sweep-orphans" } | { kind: "plugin.install" } | { kind: "plugin.list" } | { kind: "plugin.remove" } | { kind: "agent.move" } | { kind: "presence.join" } | { kind: "presence.handoff" } | { kind: "presence.status" } | { kind: "presence.failover" } | { kind: "presence.location" } | { kind: "sanctuary.git-exclude" } | { kind: "service.install" } | { kind: "service.uninstall" } | { kind: "self-update.enable" } | { kind: "self-update.disable" } | { kind: "self-update.status" } | { kind: "git.install" } | { kind: "git.status" } | { kind: "v2.run" | "v2.read" } | { kind: "mailbox.action" } | { kind: "mailbox.handle.set" }>): DaemonCommand {
+ | { kind: "daemon.up" } | { kind: "daemon.dev" } | { kind: "daemon.logs.prune" } | { kind: "hatch.start" } | AuthCliCommand | AuthVerifyCliCommand | ProviderCliCommand | RepairCliCommand | VaultCliCommand | DnsCliCommand | FriendCliCommand | A2ACliCommand | GatewayServeCliCommand | A2AClientCliCommand | WhoamiCliCommand | VoiceCliCommand | SessionCliCommand | ThoughtsCliCommand | ChangelogCliCommand | RollbackCliCommand | VersionsCliCommand | SelfUpdateCliCommand | { kind: "update" } | AttentionCliCommand | PrivateDecisionsCliCommand | PrivateStatusCliCommand | WorkCardCliCommand | WorkSentinelCliCommand | NervesReviewCliCommand | McpServeCliCommand | AcpServeCliCommand | McpCanaryCliCommand | McpDoctorCliCommand | SetupCliCommand | HookCliCommand | HabitLocalCliCommand | DeskCliCommand | DeskAdminCliCommand | MigrateToDeskCliCommand | DoctorCliCommand | RsvpCliCommand | CloneCliCommand | SyncCliCommand | HelpCliCommand | { kind: "bluebubbles.replay" } | { kind: "bluebubbles.context-smoke" } | { kind: "bluebubbles.host" } | { kind: "bluebubbles.host.collect" } | { kind: "connect" } | { kind: "account.ensure" } | { kind: "mail.backfill-indexes" } | { kind: "mail.sync-cache" } | { kind: "mail.sweep-orphans" } | { kind: "plugin.install" } | { kind: "plugin.list" } | { kind: "plugin.remove" } | { kind: "agent.move" } | { kind: "presence.join" } | { kind: "presence.handoff" } | { kind: "presence.status" } | { kind: "presence.failover" } | { kind: "presence.location" } | { kind: "sanctuary.git-exclude" } | { kind: "service.install" } | { kind: "service.uninstall" } | { kind: "self-update.enable" } | { kind: "self-update.disable" } | { kind: "self-update.status" } | { kind: "git.install" } | { kind: "git.status" } | { kind: "v2.run" | "v2.read" } | { kind: "mailbox.action" } | { kind: "mailbox.handle.set" }>): DaemonCommand {
   if (command.kind === "habit.probe") {
     return {
       kind: "habit.probe",
@@ -3044,7 +3046,7 @@ async function executeVaultReplace(
         title: "Next moves",
         lines: [
           `Re-enter provider credentials with ouro auth --agent ${command.agent} --provider <provider>.`,
-          `Re-enter runtime secrets with ouro connect --agent ${command.agent} or ouro vault config set --agent ${command.agent} --key <field>.`,
+          `Re-enter runtime secrets with ouro connect --agent ${command.agent} or ouro vault config set --agent ${command.agent} --key <field>.${runsOnV2(command.agent, deps) ? ` Only ${RUNTIME_CONFIG_READERS} need them.` : ""}`,
           `Then run ouro repair --agent ${command.agent} or ${startCommand(command.agent, deps)}.`,
         ],
       },
@@ -3200,7 +3202,7 @@ async function executeVaultStatus(
       "vault locator: not configured in agent.json",
       "local unlock: not checked",
       "",
-      `fix: Run 'ouro vault create --agent ${command.agent}' to create this agent's vault, then run 'ouro auth --agent ${command.agent} --provider <provider>' and 'ouro provider refresh --agent ${command.agent}'.`,
+      `fix: Run 'ouro vault create --agent ${command.agent}' to create this agent's vault, then run 'ouro auth --agent ${command.agent} --provider <provider>'${runsOnV2(command.agent, deps) ? "" : ` and 'ouro provider refresh --agent ${command.agent}'`}.`,
     ]
     const message = lines.join("\n")
     deps.writeStdout(message)
@@ -3232,8 +3234,9 @@ async function executeVaultStatus(
       if (runtime.ok) {
         lines.push(`runtime credentials: ${summarizeRuntimeConfigFields(runtime.config).join(", ") || "none stored"} (${runtime.revision})`)
       } else {
-        lines.push(`runtime credentials: ${runtime.reason} (${runtime.error})`)
-        if (runtime.reason === "missing") {
+        const missingOnV2 = runtime.reason === "missing" && runsOnV2(command.agent, deps)
+        lines.push(missingOnV2 ? `runtime credentials: none stored (only ${RUNTIME_CONFIG_READERS} need them)` : `runtime credentials: ${runtime.reason} (${runtime.error})`)
+        if (runtime.reason === "missing" && !missingOnV2) {
           lines.push(`  fix: Run 'ouro vault config set --agent ${command.agent} --key <field>' to store sense/integration credentials.`)
         }
       }
@@ -3510,6 +3513,13 @@ async function promptRuntimeConfigValue(
   return prompt ? prompt(`Value for ${command.key}: `) : ""
 }
 
+/** The `ouro` commands that read the runtime items whatever the agent runs on. ouro-v2 and its senses read neither item. */
+const RUNTIME_CONFIG_READERS = "ouro's mail, account, rsvp and a2a identity commands"
+
+function runtimeConfigReaderNote(agent: string): string {
+  return `${agent} runs on ouro-v2. ouro-v2 and its senses don't read this; ${RUNTIME_CONFIG_READERS} do. A sense takes its settings from the command that starts it: ${V2_SENSE_SETUP}`
+}
+
 function runtimeScopeLabel(scope: RuntimeConfigScope): string {
   return scope === "machine" ? "this machine's vault runtime config item" : "the agent vault runtime/config item"
 }
@@ -3702,6 +3712,7 @@ async function executeVaultConfigSet(
     `runtime credentials: ${stored.revision}`,
     `item: ${stored.itemPath}`,
     "value was not printed",
+    ...(runsOnV2(command.agent, deps) ? [runtimeConfigReaderNote(command.agent)] : []),
   ].join("\n")
   deps.writeStdout(message)
   return message
@@ -3718,6 +3729,7 @@ async function executeVaultConfigStatus(
   }
   const scopes = command.scope === "all" ? ["agent", "machine"] as const : [command.scope ?? "agent"] as const
   const lines = [`agent: ${command.agent}`]
+  const onV2 = runsOnV2(command.agent, deps)
   const progress = createHumanCommandProgress(deps, "vault config status")
   try {
     for (const scope of scopes) {
@@ -3736,6 +3748,8 @@ async function executeVaultConfigStatus(
         lines.push(`status: available (${runtime.revision})`)
         const fields = summarizeRuntimeConfigFields(runtime.config)
         lines.push(`fields: ${fields.length === 0 ? "none stored" : fields.join(", ")}`)
+      } else if (onV2 && runtime.reason === "missing") {
+        lines.push("status: none stored")
       } else {
         lines.push(`status: ${runtime.reason}`)
         lines.push(`error: ${runtime.error}`)
@@ -3747,6 +3761,7 @@ async function executeVaultConfigStatus(
   } finally {
     progress.end()
   }
+  if (onV2) lines.push("", runtimeConfigReaderNote(command.agent))
   const message = lines.join("\n")
   deps.writeStdout(message)
   return message
@@ -3793,7 +3808,7 @@ function freeformVaultItemReservedMessage(itemName: string): string | undefined 
     return `Vault item "${itemName}" is reserved for harness-managed workflows. The agent's sense-a2a saves its key there by itself.`
   }
   if (itemName === "runtime/config" || /^runtime\/machines\/[^/]+\/config$/.test(itemName)) {
-    return `Vault item "${itemName}" is reserved for harness-managed workflows. Use ouro connect or ouro vault config for runtime and sense configuration.`
+    return `Vault item "${itemName}" is reserved for harness-managed workflows. Change it with ouro connect or ouro vault config.`
   }
   return undefined
 }
@@ -7386,7 +7401,24 @@ function writeVersionIntentWithRecoveryLauncher(deps: OuroCliDeps, intent: Versi
   deps.writeVersionIntent(intent)
 }
 
-const SELF_UPDATE_FAILURE_OUTCOMES = new Set(["unreachable", "install-failed", "rejected", "rolled-back"])
+export const SELF_UPDATE_FAILURE_OUTCOMES = new Set(["unreachable", "install-failed", "rejected", "rolled-back"])
+
+/**
+ * Installs or refreshes the hourly updater and says what happened. Call it after an update pass, so the updater's first
+ * run (RunAtLoad) does not race that pass for the update lock. "asked" also says when there is nothing to install here.
+ */
+export function updaterAgentLine(deps: OuroCliDeps, detail?: "asked" | "unattended"): string | null {
+  if (!deps.ensureUpdaterAgent) return null
+  try {
+    const agent = deps.ensureUpdaterAgent()
+    if (agent === "installed") return "unattended updater: installed (runs hourly and at login)"
+    if (agent === "written-reload-pending") return "unattended updater: refreshed; reloads on the next interactive run"
+    if (agent === "left-to-ouro-v2" && detail) return "unattended updater: ouro-v2's hourly update job updates `ouro` here, so none of its own was installed"
+    return agent === null && detail === "asked" ? "unattended updater: not available on this platform" : null
+  } catch (error) {
+    return `unattended updater: could not install: ${error instanceof Error ? error.message : /* v8 ignore next -- defensive: non-Error catch branch @preserve */ String(error)}`
+  }
+}
 
 async function executeSelfUpdate(command: SelfUpdateCliCommand, deps: OuroCliDeps): Promise<string> {
   if (!deps.runSelfUpdate) {
@@ -7394,25 +7426,14 @@ async function executeSelfUpdate(command: SelfUpdateCliCommand, deps: OuroCliDep
   }
   const held = command.unattended ? deps.readMacUpdates?.() : null
   if (held?.by === "held") {
-    const message = `self-update: held: \`autoUpdate\` is off for ${held.heldBy}; \`ouro self-update\` updates by hand`
+    const message = `self-update: held: \`autoUpdate\` is off for ${held.heldBy}; \`ouro update\` updates by hand`
     deps.writeStdout(message)
     return message
   }
   const result = await deps.runSelfUpdate()
   const lines = [`self-update: ${result.outcome}: ${result.summary}`]
-  // Install or refresh the hourly updater after the pass so its first run
-  // (RunAtLoad) does not race this one for the update lock.
-  if (deps.ensureUpdaterAgent) {
-    try {
-      const agent = deps.ensureUpdaterAgent()
-      if (agent === "installed") lines.push("unattended updater: installed (runs hourly and at login)")
-      else if (agent === "written-reload-pending") lines.push("unattended updater: refreshed; reloads on the next interactive run")
-      else if (agent === "left-to-ouro-v2") lines.push("unattended updater: ouro-v2's hourly update job updates `ouro` here, so none of its own was installed")
-      else if (agent === null && !command.unattended) lines.push("unattended updater: not available on this platform")
-    } catch (error) {
-      lines.push(`unattended updater: could not install: ${error instanceof Error ? error.message : /* v8 ignore next -- defensive: non-Error catch branch @preserve */ String(error)}`)
-    }
-  }
+  const updater = updaterAgentLine(deps, command.unattended ? "unattended" : "asked")
+  if (updater) lines.push(updater)
   const message = lines.join("\n")
   if (SELF_UPDATE_FAILURE_OUTCOMES.has(result.outcome)) {
     return returnCliFailure(deps, message)
@@ -9107,6 +9128,8 @@ export async function runOuroCli(args: string[], deps: OuroCliDeps = createDefau
   if (command.kind === "a2a.identity" || command.kind === "a2a.message" || command.kind === "a2a.outbox") {
     return executeA2AClientCommand(command, deps)
   }
+
+  if (command.kind === "update") return (await import("./update-everything")).updateEverything(command, deps)
 
   // ── self-update (unattended-safe update pass; never starts a stopped daemon) ──
   if (command.kind === "self-update") {

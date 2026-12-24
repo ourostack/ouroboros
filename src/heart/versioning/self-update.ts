@@ -29,6 +29,14 @@ import type { VersionIntent } from "./version-intent"
  */
 export const PIN_MAX_AGE_MS = 7 * 24 * 60 * 60 * 1000
 
+/** When a person's pin (`ouro rollback`) stops holding updates, or null when nothing a person pinned holds them. */
+export function pinHoldsUntil(intent: VersionIntent | null, now: number): number | null {
+  if (intent?.mode !== "pinned" || intent.reason === "auto-rollback") return null
+  const pinnedAt = Date.parse(intent.pinnedAt ?? "")
+  const expiresAt = (Number.isNaN(pinnedAt) ? now : pinnedAt) + PIN_MAX_AGE_MS
+  return now < expiresAt ? expiresAt : null
+}
+
 export interface SelfUpdateDeps {
   now: () => number
   getCurrentVersion: () => string | null
@@ -215,9 +223,9 @@ async function runLocked(deps: SelfUpdateDeps): Promise<SelfUpdateResult> {
       pinnedAt = new Date(now).toISOString()
       deps.writeIntent({ ...intent, pinnedAt })
     }
-    const expiresAtMs = Date.parse(pinnedAt) + PIN_MAX_AGE_MS
-    if (now < expiresAtMs) {
-      const until = new Date(expiresAtMs).toISOString()
+    const holdsUntil = pinHoldsUntil({ ...intent, pinnedAt }, now)
+    if (holdsUntil !== null) {
+      const until = new Date(holdsUntil).toISOString()
       return finish("pinned", {
         summary: `pinned to ${intent.targetVersion} by ouro rollback; unattended updates resume after ${until} (run \`ouro up --latest\` to resume now)`,
         detail: `pin honored until ${until}`,

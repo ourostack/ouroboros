@@ -671,6 +671,14 @@ fn an_intention_from_april_is_on_every_turn_until_it_is_kept_or_said_to_have_end
         "{seen}"
     );
 
+    // Nor does a finished card end it.
+    card("done");
+    let seen = board();
+    assert!(
+        seen.contains("card site/article done") && seen.contains("`close` it with how it ended"),
+        "{seen}"
+    );
+
     // Ending it takes a reason, and the record keeps both.
     let silent = track(json!({"action": "close", "id": "int-article", "outcome": "moot"}));
     assert!(

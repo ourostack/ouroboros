@@ -16,7 +16,10 @@ use ouro_daemon::{
 };
 use ouro_mind::prompt::turn_context_of;
 use ouro_mind::{Bundle, LaneName};
-use ouro_providers::{FakeResponse, FakeTransport, ProviderSettings, RecordingSleeper};
+use ouro_providers::{
+    FakeResponse, FakeTransport, HttpRequest, HttpResponse, HttpTransport, ProviderSettings,
+    RecordingSleeper, TransportError,
+};
 use ouro_sense_host::identity::{BoundSender, GroupChat, Participant};
 use ouro_sense_host::runner::{
     FrictionNote, ReplyTo, SILENT_REPLY, TurnReply, TurnRequest as SenseTurnRequest, TurnRunner,
@@ -1935,8 +1938,18 @@ fn sense_bridge_writes_the_hosts_friction_where_report_friction_does() {
     assert_eq!(record["evidence"][0], note.evidence.as_str());
 }
 
-/// The 2026-12-22 incident: every model of the lane answered 429 asking for a one-second wait,
-/// and the turn was abandoned without waiting.
+/// A provider that takes 126 s over every answer, on `clock`.
+struct Slow(Arc<FakeTransport>, Arc<ManualClock>);
+
+impl HttpTransport for Slow {
+    fn send(&self, req: HttpRequest) -> Result<HttpResponse, TransportError> {
+        self.1.advance(126_000);
+        self.0.send(req)
+    }
+}
+
+/// The 2026-12-22 and 2026-12-24 incidents: every model of the lane answered 429 asking for a
+/// one-second wait, the second time after 126 s, and the turn was abandoned without waiting.
 #[test]
 fn a_turn_whose_every_model_is_rate_limited_midway_waits_and_completes() {
     let dir = tempfile::tempdir().unwrap();
@@ -1980,13 +1993,14 @@ fn a_turn_whose_every_model_is_rate_limited_midway_waits_and_completes() {
         json!({"type":"text_delta","text":"finished"}),
         "end_turn",
     ));
+    let clock = Arc::new(ManualClock::new(0));
     let model = build_lane_executor(
         &Bundle::load(&root).unwrap().agent,
         LaneName::Outward,
         &creds,
         &CredentialLookup::default(),
-        transport.clone(),
-        Arc::new(ouro_core::SystemClock),
+        Arc::new(Slow(transport.clone(), clock.clone())),
+        clock,
         Arc::new(MemorySink::default()),
     )
     .unwrap();

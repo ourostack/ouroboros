@@ -1,4 +1,7 @@
-import { describe, expect, it, vi } from "vitest"
+import * as fs from "fs"
+import * as os from "os"
+import * as path from "path"
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 
 const mocks = vi.hoisted(() => ({
   applyPendingUpdates: vi.fn(async () => ({ updated: [] })),
@@ -111,7 +114,7 @@ describe("ouro self-update: execution", () => {
   it("does nothing unattended while an agent holds updates, and still updates by hand", async () => {
     const runSelfUpdate = vi.fn(async () => ({ outcome: "current" as const, summary: "current at b" }))
     const deps = makeDeps({ runSelfUpdate, readMacUpdates: () => ({ by: "held", heldBy: "slugger" }) })
-    expect(await runOuroCli(["self-update", "--unattended"], deps)).toBe("self-update: held: `autoUpdate` is off for slugger; `ouro self-update` updates by hand")
+    expect(await runOuroCli(["self-update", "--unattended"], deps)).toBe("self-update: held: `autoUpdate` is off for slugger; `ouro update` updates by hand")
     expect(runSelfUpdate).not.toHaveBeenCalled()
     expect(deps.setExitCode).not.toHaveBeenCalled()
     await runOuroCli(["self-update"], deps)
@@ -153,5 +156,146 @@ describe("ouro status: update line", () => {
     })
     const result = await runOuroCli(["status"], deps)
     expect(result).toContain("\n\nUpdates: needs attention: unreachable")
+  })
+})
+
+describe("ouro update", () => {
+  let home = ""
+  beforeEach(() => { home = fs.mkdtempSync(path.join(os.tmpdir(), "ouro-update-")) })
+  afterEach(() => { fs.rmSync(home, { recursive: true, force: true }) })
+
+  /** A machine with an older `ouro` and ouro-v2; `overrides` changes how either answers. */
+  function machine(overrides: Partial<OuroCliDeps> = {}) {
+    const versions = { ouro: "old", v2: "old" }
+    const printed: string[] = []
+    const exitCodes: number[] = []
+    const deps = makeDeps({
+      homeDir: home,
+      bundlesRoot: path.join(home, "AgentBundles"),
+      writeStdout: (text) => { printed.push(text) },
+      setExitCode: (code) => { exitCodes.push(code) },
+      runSelfUpdate: vi.fn(async () => { versions.ouro = "new"; return { outcome: "updated" as const, summary: "updated old -> new via npm" } }),
+      ensureUpdaterAgent: () => null,
+      checkForCliUpdate: async () => ({ available: true, latestVersion: "new" }),
+      runV2Command: vi.fn(async (_name, args) => { if (!args.includes("--check")) versions.v2 = "new"; printed.push(`ouro-v2 ${args.join(" ")}`); return 0 }),
+      ...overrides,
+    })
+    return { deps, versions, printed, exitCodes }
+  }
+
+  function v2Agent() {
+    const root = path.join(home, "AgentBundles", "ada.ouro")
+    fs.mkdirSync(root, { recursive: true })
+    const lanes = { outward: { provider: "anthropic", model: "m" }, inner: { provider: "anthropic", model: "m" } }
+    fs.writeFileSync(path.join(root, "agent.json"), JSON.stringify({ version: 2, enabled: true, ...lanes, providerFallback: { outward: [], inner: [] } }))
+  }
+
+  it("takes only --check", () => {
+    expect(parseOuroCommand(["update"])).toEqual({ kind: "update" })
+    expect(parseOuroCommand(["update", "--check"])).toEqual({ kind: "update", check: true })
+    expect(() => parseOuroCommand(["update", "now"])).toThrow("Usage: ouro update [--check]")
+  })
+
+  it("leaves both programs current, and says so for each", async () => {
+    v2Agent()
+    const { deps, versions, printed, exitCodes } = machine()
+    await runOuroCli(["update"], deps)
+    expect(versions).toEqual({ ouro: "new", v2: "new" })
+    expect(printed).toEqual(["Updating ouro. This can take a few minutes.", "ouro: updated old -> new via npm", "Updating ouro-v2.", "ouro-v2 update"])
+    expect(exitCodes).toEqual([])
+  })
+
+  it("installs v1's hourly updater where it is missing", async () => {
+    const { deps, printed } = machine({ ensureUpdaterAgent: () => "installed" })
+    await runOuroCli(["update"], deps)
+    expect(printed[1]).toBe("ouro: updated old -> new via npm\nunattended updater: installed (runs hourly and at login)")
+  })
+
+  it.each<[string, Partial<OuroCliDeps>, string]>([
+    ["says it failed", { runSelfUpdate: async () => ({ outcome: "unreachable", summary: "no release source answered" }) }, "ouro: not updated: no release source answered"],
+    ["throws", { runSelfUpdate: async () => { throw new Error("disk full") } }, "ouro: not updated: disk full"],
+    ["throws something else", { runSelfUpdate: async () => { throw "disk full" } }, "ouro: not updated: disk full"],
+    ["can't update itself", { runSelfUpdate: undefined }, "ouro: not updated: it can't update itself in this runtime"],
+  ])("still updates ouro-v2 when ouro %s, and exits 1", async (_name, overrides, says) => {
+    const { deps, versions, printed, exitCodes } = machine(overrides)
+    await runOuroCli(["update"], deps)
+    expect(printed[1]).toBe(says)
+    expect(versions.v2).toBe("new")
+    expect(exitCodes).toEqual([1])
+  })
+
+  it("passes on ouro-v2's failure after ouro is updated", async () => {
+    const { deps, versions, exitCodes } = machine({ runV2Command: async () => 1 })
+    await runOuroCli(["update"], deps)
+    expect(versions.ouro).toBe("new")
+    expect(exitCodes).toEqual([1])
+  })
+
+  it("updates ouro alone where neither ouro-v2 nor an agent on it is here", async () => {
+    const { deps, versions, exitCodes } = machine({ runV2Command: async () => null })
+    await runOuroCli(["update"], deps)
+    expect(versions.ouro).toBe("new")
+    expect(exitCodes).toEqual([])
+  })
+
+  it.each([[["update"], "ouro-v2 wasn't updated", "update"], [["update", "--check"], "ouro-v2 wasn't checked", "update --check"]])("says how to install ouro-v2 when an agent needs it: %j", async (args, effect, run) => {
+    v2Agent()
+    const { deps } = machine({ runV2Command: async () => null })
+    await expect(runOuroCli(args, deps)).rejects.toMatchObject({ code: "v2-missing", message: expect.stringContaining(`so ${effect}.\nIf it is installed somewhere else, run it from there: <path to ouro-v2> ${run}\n`) })
+  })
+
+  it("changes nothing with --check", async () => {
+    const { deps, versions, printed, exitCodes } = machine()
+    await runOuroCli(["update", "--check"], deps)
+    expect(versions).toEqual({ ouro: "old", v2: "old" })
+    expect(deps.runSelfUpdate).not.toHaveBeenCalled()
+    expect(printed).toEqual(["ouro: update available: new", "ouro-v2 update --check"])
+    expect(exitCodes).toEqual([])
+  })
+
+  it.each<[string, Partial<OuroCliDeps>, string, number[]]>([
+    ["current", { checkForCliUpdate: async () => ({ available: false, latestVersion: "old" }) }, "ouro: up to date (latest old)", []],
+    ["newer than the build that asks", { getCurrentCliVersion: () => "0.1.0-alpha.2", checkForCliUpdate: async () => ({ available: true, latestVersion: "0.1.0-alpha.2" }) }, "ouro: up to date (latest 0.1.0-alpha.2)", []],
+    ["behind", { getCurrentCliVersion: () => "0.1.0-alpha.1", checkForCliUpdate: async () => ({ available: true, latestVersion: "0.1.0-alpha.2" }) }, "ouro: update available: 0.1.0-alpha.1 -> 0.1.0-alpha.2", []],
+    ["pinned", { readVersionIntent: () => ({ schemaVersion: 1, mode: "pinned", targetVersion: "older", pinnedAt: "2999-01-01T00:00:00.000Z" }) }, "ouro: update available: new, but ouro is pinned to older until 2999-01-08T00:00:00.000Z: ouro up --latest ends the pin", []],
+    ["past its pin", { readVersionIntent: () => ({ schemaVersion: 1, mode: "pinned", targetVersion: "older", pinnedAt: "2020-01-01T00:00:00.000Z" }) }, "ouro: update available: new", []],
+    ["offline", { checkForCliUpdate: async () => ({ available: false, error: "fetch failed" }) }, "ouro: couldn't check: fetch failed", [1]],
+    ["silent about why", { checkForCliUpdate: async () => ({ available: false }) }, "ouro: couldn't check: no release source answered", [1]],
+    ["broken", { checkForCliUpdate: async () => { throw new Error("no npm") } }, "ouro: couldn't check: no npm", [1]],
+    ["unable to look", { checkForCliUpdate: undefined }, "ouro: couldn't check: it can't look for updates in this runtime", [1]],
+  ])("--check says when ouro is %s", async (_name, overrides, says, codes) => {
+    const { deps, printed, exitCodes } = machine(overrides)
+    await runOuroCli(["update", "--check"], deps)
+    expect(printed).toEqual([says, "ouro-v2 update --check"])
+    expect(exitCodes).toEqual(codes)
+  })
+  it.each([[undefined, ""], ["0.1.0-alpha.1", " on 0.1.0-alpha.1"]])("--check says a release that failed here won't be installed (installed: %s)", async (installed, on) => {
+    fs.mkdirSync(path.join(home, ".ouro-cli"))
+    fs.writeFileSync(path.join(home, ".ouro-cli", "update-state.json"), JSON.stringify({ schemaVersion: 1, lastRunAt: "2026-12-24T00:00:00.000Z", outcome: "rolled-back", failedVersions: ["0.1.0-alpha.2"] }))
+    const { deps, printed } = machine({ getCurrentCliVersion: () => installed ?? null, checkForCliUpdate: async () => ({ available: true, latestVersion: "0.1.0-alpha.2" }) })
+    await runOuroCli(["update", "--check"], deps)
+    expect(printed[0]).toBe(`ouro: 0.1.0-alpha.2 is out, but it failed its checks on this machine, so ouro stays${on} until a newer release`)
+  })
+
+  it("--check counts a pin without a date from now, as the update does", async () => {
+    const { deps, printed } = machine({ readVersionIntent: () => ({ schemaVersion: 1, mode: "pinned", targetVersion: "older" }) })
+    await runOuroCli(["update", "--check"], deps)
+    expect(printed[0]).toContain("but ouro is pinned to older until ")
+  })
+
+  it("still updates ouro-v2 when ouro is pinned or busy, and counts neither as a failure", async () => {
+    for (const outcome of ["pinned", "busy"] as const) {
+      const { deps, versions, exitCodes } = machine({ runSelfUpdate: async () => ({ outcome, summary: outcome }) })
+      await runOuroCli(["update"], deps)
+      expect(versions.v2).toBe("new")
+      expect(exitCodes).toEqual([])
+    }
+  })
+
+  it("reports ouro's failure even when ouro-v2 is missing too", async () => {
+    v2Agent()
+    const { deps, printed } = machine({ runSelfUpdate: async () => ({ outcome: "unreachable", summary: "offline" }), runV2Command: async () => null })
+    await expect(runOuroCli(["update"], deps)).rejects.toMatchObject({ code: "v2-missing" })
+    expect(printed[1]).toBe("ouro: not updated: offline")
   })
 })

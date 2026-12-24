@@ -371,7 +371,7 @@ const COMMANDS: &[Command] = &[
         args: &[
             Arg {
                 name: "flight",
-                description: "The flight number, as AS342",
+                description: "The flight number, as XY123",
                 required: true,
                 rest: false,
                 listed_by: None,
@@ -402,7 +402,7 @@ const COMMANDS: &[Command] = &[
             "which_leg",
             "watch_ended",
         ],
-        example: "ouro-v2 flight AS342 2026-12-24 --from TPA --agent me",
+        example: "ouro-v2 flight XY123 2027-03-04 --from JFK --agent me",
     },
     Command {
         name: "peer-board",
@@ -2118,7 +2118,7 @@ fn run_up(p: &Parsed, daemon: Daemon, lane: LaneName, stdin: &mut dyn Read) -> E
         if let Some(host) = &sense_host
             && !has(p, "synthetic")
         {
-            host.get_ready_to_hear();
+            host.get_ready_for_files();
         }
         // Before anything can arrive or fall due.
         let beating = ouro_daemon::heart::copies::meet(&daemon, sense_host.as_ref());

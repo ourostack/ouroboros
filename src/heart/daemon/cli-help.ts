@@ -90,6 +90,12 @@ export const COMMAND_REGISTRY: Record<string, CommandHelp & { category: CommandC
     usage: "ouro hatch [--agent <name>] [--human <name>] [--provider <provider>] [--answers <json-file>] [--secret-file <path>] [--no-chat]",
     example: "ouro hatch --answers ./hatch.json --secret-file /dev/fd/3 --no-chat 3< ./unlock-secret",
   },
+  update: {
+    category: "Lifecycle",
+    description: "Update Ouro on this machine to the newest release: `ouro`, and ouro-v2 where it is installed. Agents running an older build restart on the new one and go on with their turns. --check says what is available and changes nothing",
+    usage: "ouro update [--check]",
+    example: "ouro update --check",
+  },
   rollback: {
     category: "Lifecycle",
     description: "Pin Ouro to an exact installed CLI version; ordinary `ouro up` preserves the pinned intent until `ouro up --latest` succeeds",
@@ -98,7 +104,7 @@ export const COMMAND_REGISTRY: Record<string, CommandHelp & { category: CommandC
   },
   "self-update": {
     category: "Lifecycle",
-    description: "Update the installed CLI to the newest release from npm or GitHub, restart a running daemon on it, roll back if it fails its checks, and install the hourly launchd updater on macOS. Elsewhere unattended updates are off until `ouro self-update enable` turns them on for this machine (lean install, lowest CPU and I/O priority, a MemAvailable floor and a disk reserve)",
+    description: "What the hourly update job runs, for `ouro` alone; `ouro update` updates everything by hand. Update the installed CLI to the newest release from npm or GitHub, restart a running daemon on it, roll back if it fails its checks, and install the hourly launchd updater on macOS. Elsewhere unattended updates are off until `ouro self-update enable` turns them on for this machine (lean install, lowest CPU and I/O priority, a MemAvailable floor and a disk reserve)",
     usage: "ouro self-update [--unattended] | ouro self-update enable [--full] [--min-mem-available-mb <mb>] [--reserve-mb <mb>] [--keep-versions <n>] | ouro self-update disable | ouro self-update status",
     example: "ouro self-update",
     subcommands: ["enable", "disable", "status"],

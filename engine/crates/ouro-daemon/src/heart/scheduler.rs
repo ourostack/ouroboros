@@ -674,7 +674,7 @@ impl BackgroundScheduler {
     }
 
     /// At most once an hour, deletes week-old shell overflow logs and cuts oversized log files
-    /// in `state/` ([`crate::heart::upkeep`]), closes promises whose work is done, and
+    /// in `state/` ([`crate::heart::upkeep`]), closes promises whose task told them, and
     /// deletes long closed ones ([`crate::heart::obligations`]), so nothing the bundle leaves
     /// behind grows forever.
     fn sweep_state(&self) {
@@ -961,8 +961,24 @@ impl BackgroundScheduler {
         } else {
             1
         };
-        let recent = task_target_session(&claimed.task)
-            .map(|chat| recent_exchange(&self.daemon, &chat, now_ms));
+        let recent = task_target_session(&claimed.task).map(|chat| {
+            let mut recent = recent_exchange(&self.daemon, &chat, now_ms);
+            let sense = claimed.task.target_sense.as_deref().unwrap_or_default();
+            let host = self.daemon.sense_host();
+            let copies = self.daemon.copies();
+            if copies.is_some_and(|c| c.is_elsewhere(host.as_ref(), sense)) {
+                recent.push_str(
+                    "\nThat is only what this machine has. The chat is on another of your \
+                         machines, so newer messages may be missing.",
+                );
+                if resolve_task_trust(&claimed.task) == Trust::Family {
+                    recent.push_str(&format!(
+                        " Read it with `peek_session` on `{chat}` before you write."
+                    ));
+                }
+            }
+            recent
+        });
         let monitor = monitor
             .as_ref()
             .and_then(|m| {
@@ -1102,10 +1118,10 @@ impl BackgroundScheduler {
         });
 
         // A reminder's state follows its delivery, not just how the turn ended.
-        let task_outcome = if matches!(verdict, Some(ReminderVerdict::Delivered)) {
-            "completed".to_string()
-        } else {
-            outcome_str.clone()
+        let task_outcome = match verdict {
+            Some(ReminderVerdict::Delivered) => "completed".to_string(),
+            Some(ReminderVerdict::Rested(_)) => "rested".to_string(),
+            _ => outcome_str.clone(),
         };
         if let Some(ReminderVerdict::Retry { why, .. } | ReminderVerdict::Undelivered { why, .. }) =
             &verdict

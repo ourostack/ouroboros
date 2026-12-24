@@ -1746,12 +1746,12 @@ class World:
         self.keychain: Optional[Path] = None
         self.a2a_key_dir = self.root / "a2a-keys"
         self.env = isolated_env(self.home)
-        # Hears nothing, so no world downloads the real whisper-cli and its 574 MB model.
-        whisper = self.home / ".local" / "bin" / "whisper-cli"
+        # They hear and see nothing, so no world downloads the real ones (over 600 MB).
+        tools = [self.home / ".local" / "bin" / t for t in ("whisper-cli", "ffmpeg", "ffprobe")]
         model = self.state / "tools" / "whisper-cpp" / "models" / "ggml-base.en.bin"
-        for path, text in ((whisper, "#!/bin/sh\n"), (model, "")):
-            path.parent.mkdir(parents=True)
-            path.write_text(text)
+        for path in (*tools, model):
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text("#!/bin/sh\n")
             path.chmod(0o755)
         self.webhooks: Dict[str, Dict[str, Any]] = {}
 
@@ -3307,6 +3307,18 @@ def _doctor_fix(w: World, *flags: str) -> Dict[str, Any]:
             "fix": fix if isinstance(fix, dict) else {}}
 
 
+def _check_database_lock(r: ScenarioResult, runs: Dict[str, Dict[str, Any]], pid: Optional[int]) -> None:
+    missed = []
+    for name, run in runs.items():
+        database = run["data"].get("database")
+        if pid is None or not isinstance(database, dict) or not is_count(database.get("pid"), pid) \
+                or database.get("locked") is not True:
+            missed.append(name)
+    r.check("daemon_holds_database_lock", not missed,
+            f"doctor saw the daemon's database lock on all {len(runs)} runs" if not missed
+            else f"doctor did not confirm the daemon's database lock at {', '.join(missed)}")
+
+
 def scenario_k(ctx: Context) -> ScenarioResult:
     r = ScenarioResult("K", TITLES["K"])
     ask = "Can you check whether the 8:15 train is delayed tomorrow?"
@@ -3370,6 +3382,8 @@ def scenario_k(ctx: Context) -> ScenarioResult:
             "turn": w.turn(key),
             "answer_sends": [(s["status"], s["attempts"]) for s in w.answer_sends(key)],
         })
+        if sys.platform == "linux":
+            _check_database_lock(r, runs, w.daemon.pid if w.daemon else None)
         stale_counts = counts["stale_webhook"]
         counted = refused == 401 and is_count(stale_counts["rejected_webhooks"], 1) \
             and stale_counts["healthy"] is False

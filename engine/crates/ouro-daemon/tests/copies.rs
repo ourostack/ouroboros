@@ -215,6 +215,7 @@ impl World {
                 "teams": {"enabled": true},
                 "a2a": {"enabled": true},
                 "voice": {"enabled": true},
+                "cli": {"enabled": true},
             },
             "sync": {"enabled": true},
         });
@@ -4014,4 +4015,169 @@ fn the_board_counts_a_watch_on_the_other_machine_and_names_one_that_names_no_car
     }
     let seen = board();
     assert!(seen.contains(idle) && !seen.contains("on mini:"), "{seen}");
+}
+
+#[cfg(unix)]
+mod reading {
+    use super::*;
+
+    fn peek(from: &Copy, input: Value) -> JoinHandle<Result<Value, String>> {
+        let daemon = Arc::clone(&from.daemon);
+        std::thread::spawn(move || tool_by(&daemon, "peek_session", &input))
+    }
+
+    /// What was asked in the book club's chat, on the machine that has Teams.
+    fn book_club(w: &World, teams: &Chatting, up: &[&Copy]) {
+        let asked = InboundParams {
+            transport_meta: json!({"chat_name": "Book club", "is_group": true}),
+            ..w.in_teams()
+        };
+        assert!(teams.sense.send_inbound(&asked).unwrap().accepted);
+        w.pass(MINUTE, up);
+    }
+
+    fn texts(out: &Value) -> String {
+        out["newest_first"].to_string()
+    }
+
+    #[test]
+    fn a_chat_is_read_on_the_machine_that_has_its_sense() {
+        let (w, first, second, teams) = teams_on_the_first();
+        let up = [&first, &second];
+        book_club(&w, &teams, &up);
+        // The second machine never heard of this chat, by its id or by its name.
+        for session in ["teams:a:chat", "teams group \"Book club\""] {
+            let out = until_sent(&w, &up, peek(&second, json!({"session": session}))).unwrap();
+            assert_eq!(out["on"], "mini", "{out}");
+            assert_eq!(out["session"], "teams:a:chat", "{out}");
+            assert!(texts(&out).contains("question one"), "{out}");
+            assert!(out.get("out_of_date").is_none(), "{out}");
+        }
+        assert_eq!(left_of_calls(&w), "");
+        // Where Teams is, the same read asks no one.
+        let here = tool_on(&first, "peek_session", json!({"session": "teams:a:chat"})).unwrap();
+        assert!(here.get("on").is_none(), "{here}");
+        // One of every session says what it leaves out.
+        let all = tool_on(&second, "peek_session", json!({})).unwrap();
+        let covers = all["covers"].as_str().unwrap();
+        assert!(covers.contains("teams on mini"), "{covers}");
+        let all = tool_on(&first, "peek_session", json!({})).unwrap();
+        assert!(!all["covers"].to_string().contains("teams"), "{all}");
+        // A session that isn't a chat stays here. `cli` is among the agent's senses, though no machine ever lists it as connected.
+        let input = json!({"session": "cli:talk", "guidance": "the oven is on"});
+        let mut talk = TurnRequest::new("cli:talk", "hello");
+        talk.trust = Trust::Family;
+        let model = Arc::new(SyntheticModel);
+        second.daemon.run_turn_arc(&talk, model).unwrap();
+        let own = tool_on(&second, "steer_session", input).unwrap();
+        assert!(own.get("on").is_none() && own["id"].is_string(), "{own}");
+        let own = tool_on(&second, "peek_session", json!({"session": "cli:talk"})).unwrap();
+        assert!(
+            own.get("out_of_date").is_none() && own.get("running").is_some(),
+            "{own}"
+        );
+        // A name without its sense isn't found here, and the refusal says where else it may be.
+        let lost = tool_on(&second, "peek_session", json!({"session": "Book club"}));
+        let why = lost.unwrap_err();
+        assert!(
+            why.contains("For a chat of") && why.contains("teams on mini"),
+            "{why}"
+        );
+    }
+
+    #[test]
+    fn a_chat_whose_machine_is_gone_is_read_here_and_said_to_be_old() {
+        let w = World::new();
+        let first = w.start("mini");
+        let teams = w.teams_on(&first);
+        book_club(&w, &teams, &[&first]);
+        w.copy_database();
+        let second = w.start("studio");
+        w.pass(5 * MINUTE, &[&first, &second]);
+        // It goes to sleep.
+        w.pass(5 * MINUTE, &[&second]);
+        let out = tool_on(&second, "peek_session", json!({"session": "teams:a:chat"})).unwrap();
+        assert!(texts(&out).contains("question one"), "{out}");
+        let old = out["out_of_date"].as_str().unwrap();
+        assert!(old.contains("mini had it and was last heard"), "{old}");
+        assert!(out.get("running").is_none(), "{out}");
+        // Of a chat it has nothing on, it says only why.
+        let none = tool_on(&second, "peek_session", json!({"session": "teams:other"}));
+        let why = none.unwrap_err();
+        assert!(why.contains("mini had it and was last heard"), "{why}");
+        // A task that writes there is told that its view of the chat may be old.
+        second.remind_in(Some(("teams", "a:chat")), "tell", w.clock.now_ms());
+        w.pass(MINUTE, &[&second]);
+        assert_eq!(second.asked("The chat is on another of your machines"), 1);
+        assert_eq!(
+            second.asked("Read it with `peek_session` on `teams:a:chat`"),
+            1
+        );
+    }
+
+    fn steer(from: &Copy, guidance: &str) -> JoinHandle<Result<Value, String>> {
+        let daemon = Arc::clone(&from.daemon);
+        let input = json!({"session": "teams:a:chat", "guidance": guidance});
+        std::thread::spawn(move || tool_by(&daemon, "steer_session", &input))
+    }
+
+    #[test]
+    fn a_chat_is_steered_on_the_machine_that_has_its_sense() {
+        let (w, first, second, teams) = teams_on_the_first();
+        let up = [&first, &second];
+        book_club(&w, &teams, &up);
+        let out = until_sent(&w, &up, steer(&second, "Sam has the book")).unwrap();
+        assert_eq!(
+            (&out["on"], &out["steered"]),
+            (&json!("mini"), &json!("teams:a:chat"))
+        );
+        let kind = |up: &[&Copy]| {
+            let read = until_sent(&w, up, peek(&second, json!({"session": "teams:a:chat"})));
+            let read = read.unwrap();
+            let notes = read["newest_first"].as_array().unwrap().iter();
+            let mut notes = notes.filter(|n| n["id"] == out["id"]);
+            let kind = notes.next().unwrap()["kind"].clone();
+            assert!(notes.next().is_none(), "{read}");
+            kind
+        };
+        assert_eq!(kind(&up), "steer_pending");
+        let next = InboundParams {
+            idempotency_key: "teams:chat:two".into(),
+            ..w.in_teams()
+        };
+        assert!(teams.sense.send_inbound(&next).unwrap().accepted);
+        w.pass(MINUTE, &up);
+        assert_eq!(kind(&up), "steer_delivered");
+        // Its machine goes to sleep: the note isn't left here, where no turn would read it.
+        w.pass(5 * MINUTE, &[&second]);
+        let why = steer(&second, "and the cake").join().unwrap().unwrap_err();
+        assert!(why.contains("mini had it and was last heard"), "{why}");
+        let here = tool_on(&second, "peek_session", json!({})).unwrap();
+        assert!(!texts(&here).contains("\"steer_pending\""), "{here}");
+    }
+
+    #[test]
+    fn a_steer_made_again_after_a_restart_leaves_one_note() {
+        let (w, first, second, teams) = teams_on_the_first();
+        book_club(&w, &teams, &[&first, &second]);
+        let notes = |copy: &Copy| {
+            let read = tool_on(copy, "peek_session", json!({"session": "teams:a:chat"}));
+            texts(&read.unwrap()).matches("\"kind\":\"steer_").count()
+        };
+        // It leaves the note, and stops before it can say so.
+        let hook = refusing(&w, "answers");
+        let asked = steer(&second, "Sam has the book");
+        let until = std::time::Instant::now() + Duration::from_secs(60);
+        while notes(&first) == 0 {
+            assert!(std::time::Instant::now() < until, "it never got there");
+            first.copies.make_calls();
+        }
+        teams.sense.shutdown();
+        drop(first);
+        std::fs::remove_file(&hook).unwrap();
+        let first = w.start("mini");
+        let _teams = w.teams_on(&first);
+        until_sent(&w, &[&first, &second], asked).unwrap();
+        assert_eq!(notes(&first), 1);
+    }
 }

@@ -7,12 +7,11 @@
 //! each time it is asked, and downloads what a Mac lacks. Nothing here may lose the message: every
 //! failure is a reason the host shows beside the attachment.
 
-use sha2::{Digest, Sha256};
+use ouro_core::tools::{Download, Tools};
 use std::ffi::OsString;
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus, Stdio};
-use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 /// How the agent reads a voice note's text: a machine transcript, which can mishear.
@@ -56,126 +55,31 @@ const BEST_MODEL: &str = "ggml-large-v3-turbo-q5_0.bin";
 /// Model files, best first: large-v3-turbo hears far better and knows many languages.
 const MODELS: [&str; 2] = [BEST_MODEL, "ggml-base.en.bin"];
 
-/// A file to download, known by its content.
-#[derive(Debug, Clone)]
-pub struct Download {
-    pub url: String,
-    pub sha256: String,
-}
-
-impl Download {
-    /// Puts the file at `to`. Its bytes collect in a `.part` file beside it, so a download that was
-    /// cut off goes on from where it stopped. They come through this process, so `curl` ends when it does.
-    fn fetch(&self, to: &Path) -> Result<(), String> {
-        let name = to.file_name().unwrap_or_default().to_string_lossy();
-        let fail = |why: String| format!("could not download {name}: {why}");
-        let part = to.with_file_name(format!("{}.part", self.sha256));
-        if !self.is(&part) {
-            let io = |e: std::io::Error| fail(e.to_string());
-            std::fs::create_dir_all(to.parent().unwrap_or(to)).map_err(io)?;
-            let mut file = std::fs::File::options()
-                .create(true)
-                .append(true)
-                .open(&part)
-                .map_err(io)?;
-            let have = file.metadata().map_err(io)?.len().to_string();
-            // A connection that brings nothing for a minute is dead: without this, curl waits on.
-            let mut curl = Command::new("curl")
-                .args(["-fsSL", "--speed-limit", "1", "--speed-time", "60", "-C"])
-                .args([&have, &self.url])
-                .stdin(Stdio::null())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::piped())
-                .spawn()
-                .map_err(|e| fail(format!("curl could not start: {e}")))?;
-            let copied = match curl.stdout.take() {
-                Some(mut bytes) => std::io::copy(&mut bytes, &mut file),
-                None => Ok(0),
-            };
-            let out = curl.wait_with_output().map_err(io)?;
-            copied.map_err(io)?;
-            if !out.status.success() {
-                return Err(fail(String::from_utf8_lossy(&out.stderr).trim().into()));
-            }
-            if !self.is(&part) {
-                let _ = std::fs::remove_file(&part);
-                return Err(fail("what came is not the file it should be".into()));
-            }
-        }
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(&part, std::fs::Permissions::from_mode(0o755));
-        }
-        std::fs::rename(&part, to).map_err(|e| fail(e.to_string()))
-    }
-
-    fn is(&self, file: &Path) -> bool {
-        let mut hash = Sha256::new();
-        std::fs::File::open(file)
-            .and_then(|mut f| std::io::copy(&mut f, &mut hash))
-            .is_ok_and(|_| format!("{:x}", hash.finalize()) == self.sha256)
-    }
-}
-
 /// Hears with whisper.cpp from wherever its pieces are; [`Transcriber::set_up`] gets missing ones.
 #[derive(Debug)]
 pub struct Whisper {
-    /// Where downloads go: `whisper-cli` here, the model in the first of `model_dirs`.
-    pub home: PathBuf,
+    /// Looked in for a model, in order; a download goes in the first.
     pub model_dirs: Vec<PathBuf>,
-    pub tool_dirs: Vec<PathBuf>,
-    /// None where there is no build to download.
-    pub whisper_cli: Option<Download>,
     pub model: Download,
-    /// Held while downloading, so whoever comes next finds the files there.
-    setting_up: Mutex<()>,
+    pub tools: Tools,
 }
 
 impl Whisper {
-    /// Keeps what it downloads in `home`, and also takes a model from `more_models`.
-    pub fn new(home: PathBuf, more_models: Vec<PathBuf>) -> Self {
-        let mut model_dirs = vec![home.join("models")];
-        model_dirs.extend(more_models);
+    pub fn new(model_dirs: Vec<PathBuf>) -> Self {
         Self {
-            home,
             model_dirs,
-            tool_dirs: tool_dirs(),
-            // Built and published by .github/workflows/whisper-cli.yml.
-            whisper_cli: cfg!(target_os = "macos").then(|| Download {
-                url: "https://github.com/ourostack/ouroboros/releases/download/whisper-cli-1.9.6/whisper-cli".into(),
-                sha256: "fe8ad31a0705cccbcdeffe3608a1fa807c2378f0b80549b8d0bdbecca4fe91ba".into(),
-            }),
             model: Download {
-                url: format!("https://huggingface.co/ggerganov/whisper.cpp/resolve/5359861c739e955e79d9a303bcbc70fb988958b1/{BEST_MODEL}"),
+                url: format!(
+                    "https://huggingface.co/ggerganov/whisper.cpp/resolve/5359861c739e955e79d9a303bcbc70fb988958b1/{BEST_MODEL}"
+                ),
                 sha256: "394221709cd5ad1f40c46e6031ca61bce88931e6e088c188294c6d5a55ffa7e2".into(),
             },
-            setting_up: Mutex::new(()),
+            tools: Tools::of_this_computer(),
         }
     }
 
     fn find(&self) -> Result<WhisperCpp, Missing> {
-        let mut tools = self.tool_dirs.clone();
-        // The agent can write here, so ours is run only while it is still the build we published.
-        let ours = self.home.join("whisper-cli");
-        if self.whisper_cli.as_ref().is_some_and(|cli| cli.is(&ours)) {
-            tools.push(self.home.clone());
-        }
-        WhisperCpp::discover_in(&self.model_dirs, &tools)
-    }
-
-    fn get(&self) -> Result<WhisperCpp, String> {
-        let _one = (self.setting_up.lock()).unwrap_or_else(PoisonError::into_inner);
-        let mut found = self.find();
-        if let (Err(Missing::WhisperCli), Some(cli)) = (&found, &self.whisper_cli) {
-            cli.fetch(&self.home.join("whisper-cli"))?;
-            found = self.find();
-        }
-        if let Err(Missing::Model(_)) = &found {
-            self.model.fetch(&self.model_dirs[0].join(BEST_MODEL))?;
-            found = self.find();
-        }
-        found.map_err(|missing| missing.to_string())
+        WhisperCpp::discover_in(&self.model_dirs, &self.tools.dirs)
     }
 }
 
@@ -187,14 +91,18 @@ impl Transcriber for Whisper {
 
     fn ready(&self) -> bool {
         match self.find() {
-            Err(Missing::WhisperCli) => self.whisper_cli.is_none(),
+            Err(Missing::WhisperCli) => !self.tools.can_get("whisper-cli"),
             Err(Missing::Model(_)) => false,
             Ok(_) | Err(Missing::Converter) => true,
         }
     }
 
     fn set_up(&self) -> Result<(), String> {
-        self.get().map(drop)
+        self.tools.get("whisper-cli")?;
+        if let Err(Missing::Model(_)) = self.find() {
+            self.model.fetch(&self.model_dirs[0].join(BEST_MODEL))?;
+        }
+        self.find().map(drop).map_err(|missing| missing.to_string())
     }
 }
 
@@ -207,11 +115,6 @@ pub enum Missing {
     Converter,
     #[error("no whisper model in {0}")]
     Model(String),
-}
-
-/// The folders tools are looked for in.
-pub(crate) fn tool_dirs() -> Vec<PathBuf> {
-    std::env::split_paths(&ouro_core::exec::tool_path()).collect()
 }
 
 #[derive(Debug, Clone)]

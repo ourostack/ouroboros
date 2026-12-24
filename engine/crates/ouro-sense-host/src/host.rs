@@ -98,8 +98,9 @@ pub const QUOTE_SNIPPET_CHARS: usize = 240;
 /// Longest message id the host looks up when quoting a reply; longer ones are not ids.
 const MAX_QUOTED_ID_CHARS: usize = 512;
 
-/// The `transport_meta` key marking the inbound that brings a voice note's late transcript.
-const TRANSCRIPT_META: &str = "late_transcript";
+/// The `transport_meta` key marking the inbound that brings what is in a file sent before
+/// (see [`Host::later`]).
+const LATE_FILE_META: &str = "late_transcript";
 
 /// Something a person should look at: surfaced, never acted on automatically.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -173,6 +174,15 @@ struct FileRead {
     picture: Option<(StagedMedia, ouro_core::ContentBlock)>,
 }
 
+/// What a file of this type says, if it can say anything.
+fn spoken(mime: &str) -> Option<&'static str> {
+    match mime.split('/').next() {
+        Some("audio") => Some("voice note"),
+        Some("video") => Some("video's sound"),
+        _ => None,
+    }
+}
+
 /// An unread file for each of `p`'s attachments.
 fn unread_files(p: &InboundParams) -> Vec<Arc<OnceLock<FileRead>>> {
     p.attachments.iter().map(|_| Arc::default()).collect()
@@ -184,9 +194,9 @@ impl Job {
         relay::is_relay(&self.params.transport_meta)
     }
 
-    /// Whether it only brings the transcript of a voice note sent before (see [`Host::hear`]).
-    fn is_transcript(&self) -> bool {
-        self.params.transport_meta.get(TRANSCRIPT_META).is_some()
+    /// Whether it only brings what is in a file sent before (see [`Host::later`]).
+    fn is_late_file(&self) -> bool {
+        self.params.transport_meta.get(LATE_FILE_META).is_some()
     }
 
     /// Whether it only asks the host for something, such as a pause, which needs no model.
@@ -509,10 +519,10 @@ struct Inner {
     copies: OnceLock<Arc<dyn Copies>>,
     /// Messages waiting until this copy knows it is the one to answer, with when each came.
     held: Mutex<Vec<Job>>,
-    /// Late transcripts being read, by key.
+    /// Late files being opened, by key.
     unheard: Mutex<HashSet<String>>,
-    /// Why the last try to get what hearing voice notes needs failed.
-    cannot_hear: Mutex<String>,
+    /// Why the last try to get what opening files needs failed.
+    cannot_open: Mutex<String>,
     closed: AtomicBool,
     recovering: AtomicUsize,
     idle: (Mutex<()>, Condvar),
@@ -738,7 +748,7 @@ impl Host {
                 copies: OnceLock::new(),
                 held: Mutex::new(Vec::new()),
                 unheard: Mutex::new(HashSet::new()),
-                cannot_hear: Mutex::new(String::new()),
+                cannot_open: Mutex::new(String::new()),
                 closed: AtomicBool::new(false),
                 recovering: AtomicUsize::new(0),
                 idle: (Mutex::new(()), Condvar::new()),
@@ -1187,14 +1197,24 @@ impl Host {
             }
         };
         let mut notes = vec![m.describe()];
-        notes.extend(self.hear(job, att, &m));
-        let picture = self.look(&m).and_then(|picture| {
-            let Some(picture) = picture else {
-                return Ok(None);
-            };
-            let block = (picture.block()).map_err(|why| self.no_picture("image", why))?;
-            Ok(Some((picture, block)))
-        });
+        let later = self.later(job, att, &m);
+        let (follows, cannot_see) = (later.is_some(), self.no_ffmpeg_yet(&m));
+        // What can be opened now is: a video is heard while ffmpeg is still coming.
+        if !follows || (cannot_see && !self.no_ear_yet(&m)) {
+            notes.extend(self.hear(&m));
+        }
+        notes.extend(later);
+        let picture = if follows && cannot_see {
+            Ok(None)
+        } else {
+            self.look(&m).and_then(|picture| {
+                let Some(picture) = picture else {
+                    return Ok(None);
+                };
+                let block = (picture.block()).map_err(|why| self.no_picture("image", why))?;
+                Ok(Some((picture, block)))
+            })
+        };
         match &picture {
             Ok(Some((picture, _))) if picture.original != m.original => {
                 let made = picture.name.as_deref().unwrap_or_default();
@@ -1218,46 +1238,68 @@ impl Host {
         format!("[{what}: no picture of it, {why}]")
     }
 
-    /// The transcript line for an audio attachment, when the host has a transcriber.
-    /// While what hears it is still being set up, the message goes ahead without it and the
-    /// transcript follows as an inbound of its own, journaled so that a restart loses nothing.
-    fn hear(&self, job: &Job, att: &AttachmentRef, m: &StagedMedia) -> Option<String> {
-        let what = match m.mime.split('/').next() {
-            Some("audio") => "voice note",
-            Some("video") => "video's sound",
-            _ => return None,
-        };
-        let transcriber = self.inner.config.media.transcriber.as_ref()?;
-        // One transcript per file, however often the message it came with is run again.
+    /// Whether seeing `m` takes an ffmpeg this computer is still getting.
+    fn no_ffmpeg_yet(&self, m: &StagedMedia) -> bool {
+        let media = &self.inner.config.media;
+        // Only a Mac gets one, and it makes pictures of images without.
+        m.mime.starts_with("video/") && media.get_ffmpeg.is_some() && (media.ffmpeg)().is_err()
+    }
+
+    /// Whether hearing `m` takes something this computer is still getting.
+    fn no_ear_yet(&self, m: &StagedMedia) -> bool {
+        let transcriber = self.inner.config.media.transcriber.as_ref();
+        spoken(&m.mime).is_some() && transcriber.is_some_and(|t| !t.ready())
+    }
+
+    /// While what opens a file is still being set up, its message goes ahead without what is in
+    /// it. That follows as an inbound of its own, journaled so that a restart loses nothing.
+    /// The line that says so.
+    fn later(&self, job: &Job, att: &AttachmentRef, m: &StagedMedia) -> Option<String> {
+        if job.is_late_file() {
+            return None;
+        }
+        // Once per file, however often the message it came with is run again.
         let key = format!("heard:{}", att.handle);
         let follows = || {
             let row = format!("{}:{}:{key}", job.sense_id, job.params.transport);
             let sql = "SELECT payload FROM inbound_journal WHERE idempotency_key = ?1";
             self.recall_payload(sql, &[&row]).is_some()
         };
-        if !job.is_transcript() && (!transcriber.ready() || follows()) {
-            let mut p = job.params.clone();
-            p.idempotency_key = key;
-            p.content_blocks = vec![ContentBlock::Text {
-                text: format!("[the transcript of the {what} they sent earlier]"),
-            }];
-            p.attachments = vec![att.clone()];
-            let mut meta = p.transport_meta.as_object().cloned().unwrap_or_default();
-            meta.remove("attachment_errors");
-            meta.insert(TRANSCRIPT_META.into(), json!(true));
-            p.transport_meta = Value::Object(meta);
-            let so_far = match lock(&self.inner.cannot_hear).as_str() {
-                "" => String::new(),
-                why => format!(" ({why}; trying again)"),
-            };
-            return Some(match self.admit(&job.sense_id, p, None) {
-                Ok(_) => format!(
-                    "[{what}: this computer is still getting what it needs to hear it{so_far}; \
-                     its transcript will follow by itself]"
-                ),
-                Err(why) => transcribe::transcript_line(what, &Err(why)),
-            });
+        if !self.no_ffmpeg_yet(m) && !self.no_ear_yet(m) && !follows() {
+            return None;
         }
+        let video = m.mime.starts_with("video/");
+        let what = if video { "video" } else { "voice note" };
+        let mut p = job.params.clone();
+        p.idempotency_key = key;
+        p.content_blocks = vec![ContentBlock::Text {
+            text: format!("[what is in the {what} they sent earlier]"),
+        }];
+        p.attachments = vec![AttachmentRef {
+            mime: m.mime.clone(),
+            ..att.clone()
+        }];
+        let mut meta = p.transport_meta.as_object().cloned().unwrap_or_default();
+        meta.remove("attachment_errors");
+        meta.insert(LATE_FILE_META.into(), json!(true));
+        p.transport_meta = Value::Object(meta);
+        let so_far = match lock(&self.inner.cannot_open).as_str() {
+            "" => String::new(),
+            why => format!(" ({why}; trying again)"),
+        };
+        Some(match self.admit(&job.sense_id, p, None) {
+            Ok(_) => format!(
+                "[{what}: this computer is still getting what it needs to open it{so_far}; \
+                 what is in it will follow by itself]"
+            ),
+            Err(why) => format!("[{what}: not opened, {why}]"),
+        })
+    }
+
+    /// The transcript line for a file with sound, when the host has a transcriber.
+    fn hear(&self, m: &StagedMedia) -> Option<String> {
+        let what = spoken(&m.mime)?;
+        let transcriber = self.inner.config.media.transcriber.as_ref()?;
         let started = std::time::Instant::now();
         let heard = transcriber.transcribe(&m.original);
         let ms = json!(started.elapsed().as_millis() as u64);
@@ -1276,41 +1318,49 @@ impl Host {
         Some(transcribe::transcript_line(what, &heard))
     }
 
-    /// Gets what hearing voice notes needs before the first one comes.
-    pub fn get_ready_to_hear(&self) {
-        let ready = (self.inner.config.media.transcriber.as_ref()).is_none_or(|t| t.ready());
-        if ready || self.inner.config.senses.is_empty() {
+    /// Gets what opening voice notes and videos needs before the first one comes.
+    pub fn get_ready_for_files(&self) {
+        // A video takes all of it: something to hear with and something to see with.
+        const ALL: &str = "video/quicktime";
+        let all = StagedMedia::of_type(ALL);
+        if self.inner.config.senses.is_empty()
+            || !(self.no_ffmpeg_yet(&all) || self.no_ear_yet(&all))
+        {
             return;
         }
         let host = self.clone();
         std::thread::spawn(move || {
-            if host.wait_to_hear() {
-                host.emit("voice_notes_ready", Level::Info, &[]);
+            if host.wait_to_open(ALL) {
+                host.emit("files_ready", Level::Info, &[]);
             }
         });
     }
 
-    /// Returns once voice notes can be heard, getting what that needs and trying again when it
-    /// can't (a Mac that just started may have no network yet). False when the host closed first.
-    pub(super) fn wait_to_hear(&self) -> bool {
+    /// Returns once a file of type `mime` can be opened, getting what that needs and trying again
+    /// when it can't (a Mac that just started may have no network yet). False when the host closed
+    /// first.
+    pub(super) fn wait_to_open(&self, mime: &str) -> bool {
         let media = &self.inner.config.media;
         let closed = || self.inner.closed.load(Ordering::SeqCst);
-        while let Some(transcriber) = media.transcriber.as_ref().filter(|t| !t.ready())
-            && !closed()
-        {
-            let why = transcriber.set_up().err().unwrap_or_default();
-            let said = std::mem::replace(&mut *lock(&self.inner.cannot_hear), why.clone());
+        let m = StagedMedia::of_type(mime);
+        loop {
+            let (see, hear) = (self.no_ffmpeg_yet(&m), self.no_ear_yet(&m));
+            if !(see || hear) || closed() {
+                break;
+            }
+            // ffmpeg first: it comes in seconds, the model that hears in minutes.
+            let sees = media.get_ffmpeg.filter(|_| see).map_or(Ok(()), |get| get());
+            let ear = media.transcriber.as_ref().filter(|_| hear);
+            let hears = ear.map_or(Ok(()), |ear| ear.set_up());
+            let why = sees.and(hears).err().unwrap_or_default();
+            let said = std::mem::replace(&mut *lock(&self.inner.cannot_open), why.clone());
             if why.is_empty() {
                 continue;
             }
             if why != said {
-                self.emit(
-                    "voice_notes_not_ready",
-                    Level::Warn,
-                    &[("error", json!(why))],
-                );
+                self.emit("files_not_ready", Level::Warn, &[("error", json!(why))]);
             }
-            std::thread::sleep(media.hear_retry);
+            std::thread::sleep(media.set_up_retry);
         }
         !closed()
     }
@@ -1329,14 +1379,20 @@ impl Host {
         let policy = &self.inner.config.media;
         let what = if video { "video" } else { "image" };
         let no_picture = |why: String| self.no_picture(what, &why);
-        let ffmpeg = (policy.ffmpeg)().map_err(no_picture)?;
+        let ffmpeg = || (policy.ffmpeg)().map_err(no_picture);
         let (name, made) = if video {
+            let ffmpeg = ffmpeg()?;
             let seconds = ffmpeg.seconds(&m.original).map_err(no_picture)?;
             let name = format!("a contact sheet of 9 frames across this {seconds:.1} s video");
             (name, ffmpeg.contact_sheet(&m.original, seconds))
         } else {
             let name = format!("{} as JPEG", m.name.as_deref().unwrap_or("image"));
-            (name, ffmpeg.still(&m.original))
+            let made = if cfg!(target_os = "macos") {
+                crate::preview::still_on_mac(&m.original)
+            } else {
+                ffmpeg()?.still(&m.original)
+            };
+            (name, made)
         };
         let jpeg = made.map_err(no_picture)?;
         let bytes = jpeg.len() as u64;

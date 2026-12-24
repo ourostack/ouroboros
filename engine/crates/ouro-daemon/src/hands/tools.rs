@@ -257,9 +257,62 @@ impl DaemonTools {
         }
     }
 
+    /// What came of `tool`, for the session `asked` names, on the machine that has its chat. `None`
+    /// when that is this one, or this call was made for another. `found` is what it names here.
+    fn in_session_there(
+        &self,
+        tool: For,
+        asked: &str,
+        found: &Result<(String, Vec<String>), String>,
+        call: (&str, &Value),
+        ctx: &ToolContext,
+        cancel: &CancelToken,
+    ) -> Option<Result<String, String>> {
+        let (call_id, input) = call;
+        let made_here = ctx.action_key.as_deref() != Some(call_id);
+        let copies = self.copies.get().filter(|_| made_here)?;
+        // Its transport, whether by its id or its name: `imessage chat with Pat`.
+        let named = found.as_ref().map_or(asked, |(id, _)| id);
+        let sense = named.split([':', ' ']).next()?.to_lowercase();
+        (self.runtime_info.configured_senses.contains_key(&sense)
+            && copies.is_elsewhere(self.host().as_ref(), &sense))
+        .then(|| copies.in_session_there(tool, &sense, &ctx.session_id, ctx.trust, input, cancel))
+    }
+
+    /// `why` no session here has a name, and how to look for it on another machine.
+    fn searched_here(&self, why: String, ctx: &ToolContext, call_id: &str) -> String {
+        let elsewhere = self.not_here();
+        if elsewhere.is_empty() || ctx.action_key.as_deref() == Some(call_id) {
+            return why;
+        }
+        format!(
+            "{why}\nOnly this machine was searched. For a chat of {}, begin with the sense, like \
+             `imessage chat with Pat`.",
+            elsewhere.join(", ")
+        )
+    }
+
+    /// The senses connected only on other machines of the agent, each with its machines.
+    fn not_here(&self) -> Vec<String> {
+        let (host, copies) = (self.host(), self.copies.get());
+        copies
+            .map(|c| c.senses_elsewhere())
+            .unwrap_or_default()
+            .iter()
+            .filter(|(sense, _)| host.as_ref().is_none_or(|h| !h.is_connected(sense)))
+            .map(|(sense, on)| format!("{sense} on {}", on.join(" and ")))
+            .collect()
+    }
+
     /// `steer_session`: taps another session on the shoulder, whether or not a turn is running
     /// there. Family only: it speaks into any chat's turn.
-    fn steer_session(&self, input: &Value, ctx: &ToolContext) -> Result<String, String> {
+    fn steer_session(
+        &self,
+        input: &Value,
+        call_id: &str,
+        ctx: &ToolContext,
+        cancel: &CancelToken,
+    ) -> Result<String, String> {
         if ctx.trust < Trust::Family {
             return Err(format!(
                 "`steer_session` needs Family trust; effective trust is {:?}",
@@ -272,30 +325,46 @@ impl DaemonTools {
             .store
             .as_ref()
             .ok_or_else(|| harness_gap("the store is not open"))?;
-        let (session, others) = Labels::new(store, &self.bundle_root).resolve(
-            session,
-            &ctx.session_id,
-            &self.running(),
-        )?;
-        if session == ctx.session_id {
+        let labels = Labels::new(store, &self.bundle_root);
+        let found = labels.resolve(session, &ctx.session_id, &self.running());
+        if matches!(&found, Ok((session, _)) if *session == ctx.session_id) {
             return Err("that is this session: act on it here".into());
         }
+        let call = (call_id, input);
+        if let Some(out) =
+            self.in_session_there(For::SteerSession, session, &found, call, ctx, cancel)
+        {
+            return out.map_err(|why| format!("Not confirmed: {why}."));
+        }
+        let (session, others) = found.map_err(|why| self.searched_here(why, ctx, call_id))?;
         let steering = self
             .steering
             .as_ref()
             .ok_or_else(|| harness_gap("this process can't reach other sessions"))?;
         let now = self.clock.now_ms();
-        let (id, tap, record) = self
-            .recorder()
-            .note(&session, &ctx.session_id, guidance, now);
-        if let SessionRecord::Failed(error) = record {
-            return Err(harness_gap(error));
-        }
-        let listed = store.record_steer(&id, &session, guidance, now);
-        let running = record == SessionRecord::Deferred
-            && steering
-                .steer(self.host().as_ref(), &session, &tap, now)
-                .is_ok();
+        // A call for another machine that a restart makes again leaves no second note.
+        let from = &ctx.session_id;
+        let nth = match ctx.action_key.as_deref() {
+            Some(made) if made == call_id => made.to_string(),
+            _ => random_hex(&OsRng, 8),
+        };
+        let left = store
+            .get_side_effect(&format!("note:{from}:{nth}"))
+            .map_err(|e| e.to_string())?;
+        let (id, running, listed) = if let Some(left) = left {
+            (left.idempotency_key, false, Ok(()))
+        } else {
+            let (id, tap, record) = self.recorder().note(&session, from, &nth, guidance, now);
+            if let SessionRecord::Failed(error) = record {
+                return Err(harness_gap(format!("{error}; the note may still arrive")));
+            }
+            let listed = store.record_steer(&id, &session, guidance, now);
+            let running = record == SessionRecord::Deferred
+                && steering
+                    .steer(self.host().as_ref(), &session, &tap, now)
+                    .is_ok();
+            (id, running, listed)
+        };
         let mut out = json!({
             "steered": session,
             "id": id,
@@ -539,7 +608,13 @@ impl DaemonTools {
 
     /// `peek_session`: what a session, or every session, was sent, received and rested on, over
     /// whatever window the call names, and whether a turn is running there now.
-    fn peek_session(&self, input: &Value, ctx: &ToolContext) -> Result<String, String> {
+    fn peek_session(
+        &self,
+        input: &Value,
+        call_id: &str,
+        ctx: &ToolContext,
+        cancel: &CancelToken,
+    ) -> Result<String, String> {
         if ctx.trust < Trust::Family {
             return Err(format!(
                 "`peek_session` needs Family trust; effective trust is {:?}",
@@ -552,12 +627,21 @@ impl DaemonTools {
             .ok_or_else(|| harness_gap("the store is not open"))?;
         let labels = Labels::new(store, &self.bundle_root);
         let running = self.running();
-        let (session, others) = input["session"]
-            .as_str()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(|s| labels.resolve(s, &ctx.session_id, &running))
-            .transpose()?
+        let asked = input["session"].as_str().map(str::trim);
+        let asked = asked.filter(|s| !s.is_empty());
+        let found = asked.map(|s| labels.resolve(s, &ctx.session_id, &running));
+        let call = (call_id, input);
+        let there = asked.zip(found.as_ref()).and_then(|(asked, found)| {
+            self.in_session_there(For::PeekSession, asked, found, call, ctx, cancel)
+        });
+        let out_of_date = match there {
+            Some(Ok(out)) => return Ok(out),
+            Some(Err(why)) if matches!(found, Some(Err(_))) => return Err(why),
+            there => there.and_then(Result::err),
+        };
+        let found = found.transpose();
+        let (session, others) = found
+            .map_err(|why| self.searched_here(why, ctx, call_id))?
             .unzip();
         let mark = |key: &str| -> Result<Option<Mark>, String> {
             let raw = match &input[key] {
@@ -653,6 +737,18 @@ impl DaemonTools {
             })
             .collect::<Result<_, String>>()?;
         let mut out = json!({"newest_first": entries});
+        if let Some(why) = &out_of_date {
+            out["out_of_date"] = json!(format!(
+                "This is only what this machine has, so newer messages and notes may be missing: {why}."
+            ));
+        }
+        let elsewhere = self.not_here();
+        if asked.is_none() && !elsewhere.is_empty() {
+            out["covers"] = json!(format!(
+                "This machine's sessions only. Not {}; name a chat to read it there.",
+                elsewhere.join(", ")
+            ));
+        }
         if let Some(older) = older {
             // The whole next call, so its session and since aren't lost.
             out["older"] = input.clone();
@@ -670,6 +766,8 @@ impl DaemonTools {
             if let Some(chat) = labels.session(session).name {
                 out["chat"] = json!(chat);
             }
+        }
+        if let Some(session) = session.as_ref().filter(|_| out_of_date.is_none()) {
             out["running"] = running
                 .iter()
                 .find(|t| &t.session_id == session)
@@ -1598,7 +1696,7 @@ impl ToolExecutor for DaemonTools {
             .with_effect(Effect::Write, false),
             ToolDescriptor::new(
                 "peek_session",
-                "Read what happened in a session, in full, newest first, and whether a turn is running there now. Each entry has a `kind`: `sent` is yours, `by` the session of yours that sent it; `received` came in, `by` that person; `rested` is why you said nothing; `steer_pending` is guidance from `steer_session` the session has not acted on yet, `steer_delivered` once it has. `since`, `until` and `limit` have no maximum; `older` in the result is the call for the next page. To pass a message on word for word, pipe `ouro-v2 sessions --message <id>`. Family trust.",
+                "Read what happened in a session, newest first, and whether a turn is running there now. A chat on another of your machines is read there (`on`). Each entry has a `kind`: `sent` is yours, `by` the session of yours that sent it; `received` came in, `by` that person; `rested` is why you said nothing; `steer_pending` is guidance from `steer_session` the session has not acted on yet, `steer_delivered` once it has. `since`, `until` and `limit` have no maximum; `older` in the result is the call for the next page. To pass one on word for word, pipe `ouro-v2 sessions --message <id>`. Family trust.",
                 json!({
                     "type": "object",
                     "properties": {
@@ -1662,8 +1760,8 @@ impl ToolExecutor for DaemonTools {
             "resolve_friction" => self.resolve_friction(&call.input, ctx),
             "send_message" => self.send_message(&call.input, &call.id, ctx, cancel),
             "voice_call" => self.voice_call(&call.input, &call.id, ctx, cancel),
-            "steer_session" => self.steer_session(&call.input, ctx),
-            "peek_session" => self.peek_session(&call.input, ctx),
+            "steer_session" => self.steer_session(&call.input, &call.id, ctx, cancel),
+            "peek_session" => self.peek_session(&call.input, &call.id, ctx, cancel),
             "whereabouts" => self.whereabouts(&call.input, ctx),
             "mail_sender" => self.mail_sender(&call.input, ctx),
             "set_time_zone" => self.set_time_zone(&call.input, ctx),
