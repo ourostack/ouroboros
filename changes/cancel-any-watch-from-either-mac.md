@@ -1,0 +1,1 @@
+An agent on two machines can now see and cancel every watch from either one, including a watch made after the second machine was set up. Before, the other machine didn't list such a watch and answered "not found". Cancelling a watch only seconds old no longer answers "had already ended" while its job runs on: the machine that runs it is asked. Both machines need this version.

@@ -679,6 +679,9 @@ pub(crate) fn kept_here(arc: &ArcStore, tasks: &[ScheduledTask]) -> Vec<String> 
 /// What a watch is for, as its machine tells the agent's other copies.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct Watched {
+    /// Empty from a build that doesn't say.
+    #[serde(default)]
+    pub id: String,
     /// Its prompt, cut short.
     pub what: String,
     /// The desk cards it names. One that names none may still cover some.
@@ -704,6 +707,7 @@ pub(crate) fn watched(arc: &ArcStore, root: &Path, tasks: &[ScheduledTask]) -> V
         cards.dedup();
         cards.retain(|c| obligations::is_card(arc, root, c));
         Some(Watched {
+            id: t.id.clone(),
             what: ouro_mind::now::gist(&t.prompt),
             cards,
             standing: monitor.max_wakes > 1,
