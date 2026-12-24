@@ -292,7 +292,9 @@ impl World {
             clock,
             Box::new(move || {
                 let mut here = Here::of(&asked.upgrade().unwrap(), Some(&seen));
-                here.senses = ["imessage", "teams", "a2a"].map(String::from).into();
+                here.senses = ["imessage", "teams", "a2a", "voice"]
+                    .map(String::from)
+                    .into();
                 here.senses.retain(|sense| seen.is_connected(sense));
                 here
             }),
