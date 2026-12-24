@@ -8,7 +8,7 @@ use crate::heart::copies::{home_name, machines};
 use crate::heart::monitors;
 use crate::heart::scheduler::resolve_habit_trust;
 use ouro_arc::{
-    ArcStore, CronExpr, HabitReceipt, JobMonitor, KIND_HABITS, ScheduleExpr, ScheduledTask,
+    ArcStore, CronExpr, HabitReceipt, JobMonitor, KIND_HABITS, ScheduleExpr, ScheduledTask, WakeOn,
     extract_habit_status, format_iso8601_utc, parse_interval_ms, parse_iso8601_utc_ms,
     sync_bundle_habits_dir,
 };
@@ -458,13 +458,18 @@ impl ScheduleTools {
             }));
         }
 
-        let payload = json!({
+        let mut payload = json!({
             "now_ms": now_ms,
             "now_utc": format_iso8601_utc(now_ms),
             "paused": paused,
             "scheduled_tasks": scheduled_tasks,
             "habits": habits,
         });
+        if self.copies.get().is_some_and(|c| c.misses_a_note()) {
+            payload["incomplete"] = json!(
+                "what another of your machines says can't be read here, so its watches may be missing"
+            );
+        }
         Ok(self.scrub(&payload))
     }
 
@@ -496,18 +501,17 @@ impl ScheduleTools {
         };
         let mut job = None;
         if let Some(monitor) = monitor {
-            job = Some(
-                if monitor.done {
-                    "had already ended"
-                } else {
-                    "stopped"
-                }
-                .to_string(),
-            );
+            // One that ended by itself may still have its wake to run.
+            let how = if monitor.done || monitor.ended.is_some() {
+                "had already ended"
+            } else {
+                "stopped"
+            };
+            job = Some(how.to_string()).filter(|_| monitor.wake_on != WakeOn::Event);
             if let Some(by) = monitors::kept_by(&self.store, &task.body, &monitor) {
                 let copies = copies.ok_or_else(|| {
-                    "Not cancelled. This watch belongs to another of your machines, and this one \
-                     isn't in touch with it, so its job may still be running there. Cancel it there."
+                    "Not cancelled. This watch belongs to another machine and can't be cancelled \
+                     from this one, so its job may still be running there. Cancel it there."
                         .to_string()
                 })?;
                 let watch = copies.watch(&by, id, task.body.created_at_ms);

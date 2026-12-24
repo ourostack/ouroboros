@@ -3927,6 +3927,28 @@ fn a_watch_made_after_both_copies_exist_is_listed_and_cancelled_from_either() {
         assert!(!runs(from, &job));
     }
 
+    // An ordinary task no note has yet has no job to speak of.
+    let input = json!({"title": "Oven", "prompt": "Look at it", "in_minutes": 90});
+    let made = tool_on(&first, "schedule_task", input).unwrap();
+    let done = cancelled_on(&w, &up, &second, made["task"]["id"].as_str().unwrap()).unwrap();
+    assert!(done.get("job").is_none(), "{done}");
+    assert_eq!(done["machine"], "mini");
+
+    // A job that ended by itself wasn't stopped, though its watch isn't over yet.
+    let (id, _) = watch_on(&first, "sleep 600");
+    let mut monitor = first
+        .store
+        .get_record("job_monitors", &id)
+        .unwrap()
+        .unwrap();
+    monitor.body["ended"] = json!({"reason": "exited", "exit_code": 0});
+    first
+        .store
+        .cas_update("job_monitors", &id, monitor.generation, &monitor.body)
+        .unwrap();
+    let done = tool_on(&first, "cancel_scheduled_task", json!({"id": id})).unwrap();
+    assert_eq!(done["job"], "had already ended");
+
     // One that is nowhere is refused, by both.
     let said = cancelled_on(&w, &up, &second, "no-such-task").unwrap_err();
     assert!(
