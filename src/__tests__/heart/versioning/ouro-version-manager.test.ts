@@ -436,6 +436,27 @@ describe("ouro-version-manager", () => {
       expect(rmCalls).toContain("/Users/test/.ouro-cli/versions/0.1.0-alpha.90")
     })
 
+    it("clears the compile cache, which keeps a copy for every version, and goes on when that fails", async () => {
+      const { pruneOldVersions } = await import("../../../heart/versioning/ouro-version-manager")
+      const cache = "/Users/test/.ouro-cli/cache/node-compile"
+      const prune = (rmSync: (p: string) => void) => pruneOldVersions(1, {
+        homeDir: "/Users/test",
+        readdirSync: vi.fn().mockImplementation(() => [
+          { name: "0.1.0-alpha.1", isDirectory: () => true },
+          { name: "0.1.0-alpha.2", isDirectory: () => true },
+        ]) as any,
+        readlinkSync: vi.fn().mockReturnValue("/Users/test/.ouro-cli/versions/0.1.0-alpha.2"),
+        rmSync: rmSync as any,
+      })
+
+      const removed: string[] = []
+      prune((p) => { removed.push(p) })
+      expect(removed).toEqual(["/Users/test/.ouro-cli/versions/0.1.0-alpha.1", cache])
+
+      const result = prune((p) => { if (p === cache) throw new Error("ENOTEMPTY") })
+      expect(result).toEqual({ kept: ["0.1.0-alpha.2"], deleted: ["0.1.0-alpha.1"], failed: [] })
+    })
+
     it("returns empty result when versions dir is missing or unreadable", async () => {
       const { pruneOldVersions } = await import("../../../heart/versioning/ouro-version-manager")
 

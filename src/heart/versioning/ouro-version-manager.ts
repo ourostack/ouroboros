@@ -351,7 +351,7 @@ export function selectVersionsToPrune(
 /**
  * Prune installed CLI versions according to the retention policy. Removes
  * `~/.ouro-cli/versions/{version}/` directories for versions outside the
- * retention window. Best-effort: per-version delete failures are logged
+ * retention window, and Node's compile cache. Best-effort: per-version delete failures are logged
  * via nerves but don't propagate.
  *
  * Called from the activate path (cli-defaults.ts) so that every successful
@@ -403,6 +403,10 @@ export function pruneOldVersions(
       })
     }
   }
+
+  // Node files compiled code by script path, which holds the version, and never removes it (compile-cache.ts). The next
+  // command rebuilds what it needs. A command writing there now can make this fail; the next prune gets it.
+  try { rmSync(path.join(cliHome, "cache", "node-compile"), { recursive: true, force: true }) } catch { /* next prune */ }
 
   emitNervesEvent({
     component: "daemon",
