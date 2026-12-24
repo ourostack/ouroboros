@@ -1,0 +1,1 @@
+- Bundle sync goes on by itself when one machine deleted a record's file under `arc/` that the other machine changed: it keeps the changed file. For any other clash, doctor names each file and says what each side did to it, such as "deleted here, changed there".
