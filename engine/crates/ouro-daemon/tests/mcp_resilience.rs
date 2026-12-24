@@ -307,11 +307,12 @@ fn assert_reaped(pid: u32) {
 #[cfg(not(unix))]
 fn assert_reaped(_pid: u32) {}
 
+/// Holds every lookup until the test sends on the channel or ends.
 struct BlockedVault(Mutex<mpsc::Receiver<()>>);
 
 impl VaultSecretBackend for BlockedVault {
     fn get_secret(&self, _: &str, _: &str) -> Result<Option<String>, String> {
-        let _ = self.0.lock().unwrap().recv_timeout(Duration::from_secs(6));
+        let _ = self.0.lock().unwrap().recv();
         Ok(Some("private-value".into()))
     }
 
@@ -416,7 +417,10 @@ fn a_turn_and_status_can_run_while_all_mcp_servers_wait_for_credentials() {
     let credentials = CredentialManager::new("mock", daemon.redactor())
         .with_keychain(Arc::new(MemoryKeychain::new()))
         .with_vault(Arc::new(BlockedVault(Mutex::new(gate))));
-    let daemon = daemon.with_credentials(Arc::new(credentials));
+    let mut daemon = daemon.with_credentials(Arc::new(credentials));
+    // An hour, so that only the test ends the wait, however slow the turn is (#3519).
+    let servers = daemon.mcp_tools_mut().unwrap();
+    servers.set_timeout(Duration::from_secs(3600));
     let tools = daemon.mcp_tools().clone();
     let worker = std::thread::spawn(move || tools.ensure_connected());
     eventually("startup log", || {
