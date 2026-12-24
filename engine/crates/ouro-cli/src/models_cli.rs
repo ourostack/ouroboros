@@ -5,7 +5,7 @@
 use crate::ax::{AxErrorShape, AxRef, EXIT_USAGE, OutcomeBuilder, Postcondition};
 use crate::backup_cli::reply;
 use crate::memory_cli::shell_word;
-use crate::{ExecResult, Parsed, TOOL_NAME, failure, flag, has, live_client_for, next_step};
+use crate::{ExecResult, Parsed, Reached, SOON, TOOL_NAME, failure, flag, has, next_step};
 use ouro_daemon::models::{self, Moved, Newer, Switch, SwitchError};
 use ouro_daemon::providers::{LaneProbe, ProviderOffer, Silence, provider_settings};
 use ouro_daemon::{Daemon, DaemonError, SYNTHETIC_PROVIDER};
@@ -675,7 +675,7 @@ fn switch(p: &Parsed, daemon: &Daemon, model: &str) -> ExecResult {
                 .into_iter()
                 .collect();
             let slowest = moved.iter().map(|m| m.answered_ms).max().unwrap_or(0);
-            let running = if live_client_for(root).is_some() {
+            let running = if !matches!(Reached::look(root, SOON), Reached::Gone) {
                 format!(
                     " The running daemon uses it from its next turn; turns running now finish on {}.",
                     if froms.is_empty() {
