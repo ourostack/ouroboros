@@ -1,0 +1,1 @@
+Agents are now told to look at an app, site, repository, service or tool as it is today before they explain it or weigh in on an idea for it, and to think of everyone who uses it. Before, an agent could pitch an idea from its notes alone and suggest something the app already did.
