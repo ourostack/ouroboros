@@ -2569,6 +2569,15 @@ impl Daemon {
         }
     }
 
+    /// Writes what changed out as files when no daemon loop is there to
+    /// ([`Self::flush_snapshots_if_due`]). In the daemon a turn leaves it: the export reads every
+    /// record, and the turn's session would wait for it.
+    fn export_alone(&self) {
+        if !self.serves.load(Ordering::SeqCst) {
+            let _ = self.flush_snapshots_if_due();
+        }
+    }
+
     pub fn flush_snapshots_if_due(&self) -> Result<Option<ExportReceipt>> {
         match self.state.get() {
             Some(s) => Ok(s.exporter.flush_if_due()?),
@@ -5388,7 +5397,7 @@ impl Daemon {
                 on_delta,
             )
         })?;
-        let _ = shared.exporter.flush_if_due();
+        self.export_alone();
         Ok(result)
     }
 
@@ -5527,7 +5536,7 @@ impl Daemon {
         match ran {
             Ok(r) => {
                 arc.complete_turn(&key)?;
-                let _ = shared.exporter.flush_if_due();
+                self.export_alone();
                 Ok(r)
             }
             Err(e) => {
@@ -6493,7 +6502,7 @@ impl Daemon {
         };
         self.save_measured_prompt_tokens(&req.session, looped.measured_prompt_tokens());
         self.drain_outbound_records(&req.session);
-        let _ = shared.exporter.flush_if_due();
+        self.export_alone();
         let mut report = self.render("resume", outcome, 0);
         looped.annotate(&mut report);
         report.delivered = deliveries(history.get(opened..).unwrap_or_default());
