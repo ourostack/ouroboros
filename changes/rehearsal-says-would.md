@@ -1,0 +1,1 @@
+When an agent is being rehearsed and a tool that would change the real house is refused, the refusal now asks it to say what it would do and points out that nothing is under way. Once, an agent told this way answered that it was already grabbing a download that never started.
