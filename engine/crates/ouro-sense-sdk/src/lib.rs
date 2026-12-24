@@ -11,6 +11,7 @@ pub mod health_publisher;
 pub mod media;
 pub mod offset;
 pub mod protocol;
+mod retired;
 pub mod testing;
 pub mod transport;
 
@@ -20,6 +21,7 @@ pub use offset::OffsetFile;
 pub use ouro_core::telemetry::{self, MemorySink, NullSink, TelemetrySink};
 pub use ouro_core::turn::{read_local_machine_id, read_local_machine_name};
 pub use protocol::*;
+pub use retired::{RETIRED_DIDS, current_did, past_dids};
 
 /// Generates `bytes` of OS-CSPRNG randomness encoded as lowercase hex (for nonces and tokens).
 pub fn random_token_hex(bytes: usize) -> String {

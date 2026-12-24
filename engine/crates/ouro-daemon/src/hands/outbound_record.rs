@@ -145,8 +145,7 @@ pub(crate) fn note_read(
     let queued = load_pending(bundle_root, &steer.session)?
         .iter()
         .any(|(_, record)| record.delivery_id == steer.key);
-    let path = session_history_path(bundle_root, &steer.session);
-    let history = load_session_history_authoritative(arc, &steer.session, &path)?.messages;
+    let history = load_session_history_authoritative(arc, &steer.session, bundle_root)?.messages;
     let text = note_text(from, steer.at_ms, &steer.text);
     let after = (0..history.len())
         .rev()
@@ -438,8 +437,7 @@ pub(crate) fn keep_unsaved(
     turn: &[Message],
     now_ms: u64,
 ) -> Result<(), String> {
-    let path = session_history_path(bundle_root, session);
-    let held = load_session_history_authoritative(arc, session, &path)?.messages;
+    let held = load_session_history_authoritative(arc, session, bundle_root)?.messages;
     let mut lines = Vec::new();
     for message in turn
         .iter()
@@ -567,7 +565,7 @@ pub(crate) fn drain_pending_with_store(
     let mut committed = false;
     for _ in 0..MAX_CAS_RETRIES {
         let loaded =
-            load_session_history_authoritative(arc, session, &history_path).map_err(|e| {
+            load_session_history_authoritative(arc, session, bundle_root).map_err(|e| {
                 format!(
                     "session history at `{}` is unreadable: {e}",
                     history_path.display()

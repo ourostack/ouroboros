@@ -146,6 +146,12 @@ impl Intake {
             self.handler
                 .follow_key_change(&inbound.sender_external_id, &carried);
         }
+        // Its answer was lost and the sender changed its key before it tried again.
+        let signer = &inbound.sender_external_id;
+        let before = self.handler.past_dids(signer);
+        if (before.iter()).any(|old| self.seen.is_seen(&seen_key.replacen(signer, old, 1))) {
+            return Err((409, REPLAYED));
+        }
 
         // Only a peer in the peers file may be trusted above Friend.
         if self.handler.knows(&inbound.sender_external_id) {
@@ -254,7 +260,7 @@ pub fn verify_and_build_inbound(
     now: u64,
     origin: &str,
 ) -> Result<(InboundParams, String), (u16, &'static str)> {
-    let opened = open_sealed_envelope(sealed, identity).map_err(|_| (401, "unseal_failed"))?;
+    let opened = open_sealed_envelope(sealed, identity).map_err(|_| (401, UNSEAL_FAILED))?;
     let Some(sender_ed25519_pub) = decode_did_key(&opened.signer_did) else {
         return Err((401, "invalid_signer_did"));
     };
@@ -352,6 +358,7 @@ pub(crate) const FROM_THE_FUTURE: &str = "issued_in_the_future";
 
 /// What a peer that already has a message answers when it arrives again.
 pub(crate) const REPLAYED: &str = "replayed_envelope";
+const UNSEAL_FAILED: &str = "unseal_failed";
 const UNKNOWN_SENDER: &str = "unknown_sender";
 
 fn serve_one(mut req: tiny_http::Request, ctx: &ServerContext) {
@@ -490,11 +497,18 @@ fn serve_one(mut req: tiny_http::Request, ctx: &ServerContext) {
                 "host_unavailable" => (-32010, "host unavailable"),
                 other => (-32001, other),
             };
+            let mut error = json!({"code": code, "message": said});
+            // Perhaps sealed to a key this agent has changed: the handoffs lead its sender on.
+            if reason == UNSEAL_FAILED
+                && let Some(handoffs) = ctx.intake.handler.own_handoffs()
+            {
+                error["data"] = json!({KEY_HANDOFFS_FIELD: handoffs});
+            }
             refuse(
                 req,
                 status,
                 reason,
-                &json!({"jsonrpc": "2.0", "id": id, "error": {"code": code, "message": said}}),
+                &json!({"jsonrpc": "2.0", "id": id, "error": error}),
             );
         }
     }

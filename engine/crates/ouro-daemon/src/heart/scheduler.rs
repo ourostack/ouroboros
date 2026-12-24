@@ -20,6 +20,7 @@
 //! removed, or no longer defines a habit, is retired from `ouro.db` and logs
 //! `daemon.habit_retired`. A habit saved any other way is left alone.
 
+use crate::Delivered;
 use crate::LaneExecutorRegistry;
 use crate::control_api::EventBus;
 use crate::credentials::CredentialWait;
@@ -46,6 +47,7 @@ use ouro_core::{
 };
 use ouro_mind::{Bundle, ContextBudget, LaneName};
 use ouro_providers::model_context_window;
+use ouro_sense_host::friends::{BundleFriends, FriendDirectory};
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -939,10 +941,18 @@ impl BackgroundScheduler {
     fn run_task(
         &self,
         arc: &ArcStore,
-        claimed: ClaimedScheduledTask,
+        mut claimed: ClaimedScheduledTask,
         now_ms: u64,
         report: &mut TickReport,
     ) -> bool {
+        // A peer that changed its key since the task was made is reached at its DID now.
+        let root = self.daemon.bundle().root();
+        let address = |conv: &str| BundleFriends::new(root).current_did(conv);
+        if let Some(conv) = &mut claimed.task.target_conversation_id
+            && let Some(now) = address(conv.trim())
+        {
+            *conv = now;
+        }
         let run_session = format!("scheduled:{}", claimed.task.id);
         let occurrence_ms = claimed.task.next_run_ms.unwrap_or(now_ms);
         let target = reminder_target(&claimed.task)
@@ -1051,7 +1061,13 @@ impl BackgroundScheduler {
 
         let finished_ms = self.daemon.clock().now_ms();
         let verdict = target.as_ref().map(|(sense, conv)| {
-            if delivered.iter().any(|d| d.is_to(sense, conv)) {
+            // The turn may still name it by the DID its notes hold.
+            let there = |d: &Delivered| {
+                d.is_to(sense, conv)
+                    || address(&d.conversation_id)
+                        .is_some_and(|now| d.sense == *sense && now == *conv)
+            };
+            if delivered.iter().any(there) {
                 return ReminderVerdict::Delivered;
             }
             let current = arc
@@ -1723,7 +1739,7 @@ impl HabitRunner for LiveHabitRunner {
             );
         }
         let hist_path = self.history_path(&session);
-        let loaded = load_session_history_authoritative(&self.store, &session, &hist_path)?;
+        let loaded = load_session_history_authoritative(&self.store, &session, self.bundle.root())?;
         let mut history: Vec<Message> = loaded.messages;
         let own = history.len();
         let history_gen = std::cell::Cell::new(loaded.generation);

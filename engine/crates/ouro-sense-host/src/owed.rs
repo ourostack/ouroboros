@@ -169,7 +169,7 @@ impl Host {
         let ext = params["sender_external_id"].as_str().unwrap_or("someone");
         self.inner
             .friends
-            .lookup(transport, ext)
+            .lookup_past(transport, ext, None)
             .map_or_else(|| ext.to_string(), |f| f.name)
     }
 

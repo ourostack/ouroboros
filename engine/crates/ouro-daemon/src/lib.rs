@@ -1124,7 +1124,41 @@ pub(crate) struct LoadedHistory {
 ///   reconciliation against disk JSON, promoting equal or strictly extended history atomically via
 ///   CAS to `authoritative = 1`, and fails closed without mutating SQLite or disk on divergence.
 /// - If SQLite has no row yet, falls back to reading the on-disk JSON file at generation `0`.
+///
+/// A chat with a peer that changed its key goes on from what was said under the key before.
 pub(crate) fn load_session_history_authoritative(
+    arc: &ArcStore,
+    session: &str,
+    bundle_root: &Path,
+) -> std::result::Result<LoadedHistory, String> {
+    let load = |id: &str| load_own_history(arc, id, &session_history_path(bundle_root, id));
+    let mut loaded = load(session)?;
+    if loaded.generation == 0 && loaded.messages.is_empty() {
+        for past in past_sessions(bundle_root, session) {
+            loaded.messages = load(&past)?.messages;
+            // A call still waiting for its approval is settled in the chat it was made in.
+            loaded
+                .messages
+                .pop_if(|m| m.role == Role::Assistant && m.has_tool_use());
+            if !loaded.messages.is_empty() {
+                break;
+            }
+        }
+    }
+    Ok(loaded)
+}
+
+/// The sessions the chat `session` ran in while its peer signed with earlier keys, newest first.
+pub(crate) fn past_sessions(bundle_root: &Path, session: &str) -> Vec<String> {
+    let Some(did) = session.strip_prefix("a2a:") else {
+        return Vec::new();
+    };
+    let past = ouro_sense_sdk::past_dids(&bundle_root.join("friends"), did);
+    past.iter().map(|did| format!("a2a:{did}")).collect()
+}
+
+/// [`load_session_history_authoritative`] for what `session` itself holds.
+fn load_own_history(
     arc: &ArcStore,
     session: &str,
     path: &Path,
@@ -4453,12 +4487,12 @@ impl Daemon {
     fn load_history_with_generation(&self, session: &str) -> Result<LoadedHistory> {
         let path = self.history_path(session);
         if let Some(shared) = self.state.get() {
-            return load_session_history_authoritative(&shared.arc, session, &path)
+            return load_session_history_authoritative(&shared.arc, session, self.bundle().root())
                 .map_err(|detail| DaemonError::History { path, detail });
         }
         if ouro_arc::bundle_db_path(self.bundle().root()).exists() {
             let shared = self.ensure_state()?;
-            return load_session_history_authoritative(&shared.arc, session, &path)
+            return load_session_history_authoritative(&shared.arc, session, self.bundle().root())
                 .map_err(|detail| DaemonError::History { path, detail });
         }
         let messages =

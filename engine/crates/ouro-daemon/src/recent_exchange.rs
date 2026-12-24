@@ -55,13 +55,19 @@ pub fn recent_exchange(daemon: &Daemon, session: &str, now_ms: u64) -> String {
 /// The chat's stored history, read without changing anything: the SQLite copy when there is
 /// one (a legacy copy is at worst a little behind), otherwise the on-disk mirror.
 fn chat_history(arc: &ArcStore, bundle_root: &Path, session: &str) -> Result<Vec<Message>, String> {
-    match arc
-        .session_history_blob_with_generation(session)
-        .map_err(|e| e.to_string())?
-    {
-        Some(stored) => serde_json::from_str(&stored.body).map_err(|e| e.to_string()),
-        None => read_session_history(&session_history_path(bundle_root, session)),
+    // A chat whose peer changed its key goes on from the one under the key before.
+    let past = crate::past_sessions(bundle_root, session);
+    for id in std::iter::once(session).chain(past.iter().map(String::as_str)) {
+        let stored = arc.session_history_blob_with_generation(id);
+        let messages: Vec<Message> = match stored.map_err(|e| e.to_string())? {
+            Some(stored) => serde_json::from_str(&stored.body).map_err(|e| e.to_string())?,
+            None => read_session_history(&session_history_path(bundle_root, id))?,
+        };
+        if !messages.is_empty() {
+            return Ok(messages);
+        }
     }
+    Ok(Vec::new())
 }
 
 /// The last [`RECENT_INBOUND`] messages from others and [`RECENT_OUTBOUND`] from the agent in

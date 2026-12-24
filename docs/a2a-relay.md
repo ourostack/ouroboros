@@ -52,9 +52,21 @@ An agent with no address of its own can leave `--public-url` off its sense comma
 - **Remove a peer:** take it out of the peers file and restart the sense. The relay then turns its messages away.
 - **Leave the relay:** run `sense-a2a leave-relay --bundle <bundle>` and restart. Peers' messages then fail at the relay instead of waiting for nobody. It refuses while messages wait there: let the running agent collect them first.
 - **Another relay:** leave the old one, then join the new one. The peers must move too.
-- **New key:** `sense-a2a identity --change-key <bundle>` also takes the old key off the relay. Join again with a new invite before the restart. Peers that reach the agent only through the relay need its new DID in their peers files.
+- **New key:** `sense-a2a identity --change-key <bundle>` also takes the old key off the relay. Join again with a new invite before the restart. Peers that reach the agent only through the relay need its new DID in their peers files ([more](#when-a-v2-agent-changes-its-key)).
 
 If you run a relay, set `RELAY_DIRECTORY_CREDENTIAL`, so strangers can't look up which agents are on it.
+
+## When a v2 agent changes its key
+
+The old key signs a handoff to the new one, and v2 peers that hold the agent at Friend or Family follow it: their friend record and peers file move to the new DID.
+
+- **The agent writes first:** its message brings the handoff, directly or through the relay.
+- **A peer writes first, directly:** the agent can't open the message, so its refusal carries the handoff. The peer follows it and sends the message once more, sealed to the new key. The agent can't tell whom it is refusing, so anyone who reaches its address can see which old DIDs became the new one.
+- **A peer writes first, through the relay only:** the message is still lost, and the send fails. The peer follows once the agent has written to it, or once someone puts the new DID in its peers file and friend record.
+
+Afterwards the old DID still works as an address: a task, a watch or a message aimed at it goes to the new DID, and the chat goes on with its history. It never says who a message is from, so the old key is a stranger's.
+
+**If someone else has the old key,** they can sign a handoff to a key of their own. A peer that already followed the real change ignores it. A peer that hears the thief first follows the thief, and then refuses the real agent, because signatures can't tell the two apart. To put it right, whoever owns that peer asks the agent's owner for the real DID, by some way other than A2A, puts it in place of the thief's everywhere in the friend record (`friends/<id>.json`) and in the peers file, then restarts the A2A sense. The thief's handoff no longer moves anything after that.
 
 ## How much a peer is trusted (v2)
 

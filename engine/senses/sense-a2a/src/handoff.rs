@@ -4,15 +4,21 @@
 //! sends afterwards carries its handoffs inside the seal (`keyHandoffs`), as v1 agents send them.
 //! When they lead from a DID that a trusted friend record holds, that record and the peers file
 //! move to the new DID, so nobody has to reconnect the two agents. The old DID then belongs to no
-//! record, so its key counts for nothing here.
+//! record, so its key counts for nothing here. The record keeps it as an address only
+//! ([`RETIRED_DIDS`]), so what was sent or stored under it still finds the peer.
+//!
+//! A peer that writes to the old DID first learns the new one from the refusal, which carries the
+//! same handoffs.
 
 use crate::crypto::{
     A2AIdentity, decode_did_key, format_iso8601_utc_ms, jcs_bytes, parse_iso8601_utc_ms,
 };
 use base64::{Engine, engine::general_purpose::STANDARD};
 use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
+use ouro_sense_sdk::RETIRED_DIDS;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use std::collections::HashMap;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
@@ -156,11 +162,13 @@ pub struct PeerFiles {
 /// a DID a trusted friend record holds. Returns the DID it moved from; `None` when there is
 /// nothing to follow. `Err` says why a handoff from a known peer was not followed.
 pub fn follow(files: &PeerFiles, did: &str, carried: &Value) -> Result<Option<String>, String> {
-    let handoffs: Vec<KeyHandoff> = carried
+    // By the DID each leads to: anyone may have sent these, in any number.
+    let handoffs: HashMap<String, KeyHandoff> = carried
         .as_array()
         .into_iter()
         .flatten()
         .filter_map(|h| KeyHandoff::deserialize(h).ok())
+        .map(|h| (h.new_did.clone(), h))
         .collect();
     if handoffs.is_empty() {
         return Ok(None);
@@ -170,7 +178,7 @@ pub fn follow(files: &PeerFiles, did: &str, carried: &Value) -> Result<Option<St
     let mut chain: Vec<&KeyHandoff> = Vec::new();
     let mut current = did;
     let (file, record) = loop {
-        let Some(step) = handoffs.iter().find(|h| h.new_did == current) else {
+        let Some(step) = handoffs.get(current) else {
             return Ok(None);
         };
         chain.push(step);
@@ -211,9 +219,33 @@ pub fn follow(files: &PeerFiles, did: &str, carried: &Value) -> Result<Option<St
     let old = chain.last().map_or(did, |h| h.old_did.as_str());
     // The record goes last: until it moves, the peer's next message tries both again.
     if let Some(peers) = &files.peers_file {
-        move_in_file(peers, &[], old, did)?;
+        edit(peers, did, |value| {
+            let list = if value.is_array() {
+                &mut *value
+            } else {
+                &mut value["peers"]
+            };
+            // Someone added the new key by hand: the old one must not stay beside it.
+            if let Some(list) = list.as_array_mut()
+                && list.iter().any(|peer| peer["did"] == did)
+            {
+                list.retain(|peer| peer["did"] != old);
+            }
+            replace(value, old, did);
+        })?;
     }
-    move_in_file(file, &["externalIds", "agentMeta"], old, did)?;
+    edit(file, did, |record| {
+        for field in ["externalIds", "agentMeta"] {
+            if let Some(part) = record.get_mut(field) {
+                replace(part, old, did);
+            }
+        }
+        // An address from here on, and never again who a message is from.
+        if !record[RETIRED_DIDS].is_object() {
+            record[RETIRED_DIDS] = json!({});
+        }
+        record[RETIRED_DIDS][old] = did.into();
+    })?;
     Ok(Some(old.to_owned()))
 }
 
@@ -247,27 +279,17 @@ fn trusted(record: &Value) -> bool {
     matches!(level.and_then(Value::as_str), Some("family" | "friend"))
 }
 
-/// Replaces `old` with `new` wherever it is a whole value under `fields` (the whole file when
-/// empty). A peers file that lists `new` already is left as it is: listing it twice would stop
-/// the sense from starting.
-fn move_in_file(file: &Path, fields: &[&str], old: &str, new: &str) -> Result<(), String> {
-    let failed = |e: String| format!("cannot move `{}` to the new DID: {e}", file.display());
+/// Makes `change` to the JSON in `file`, on the way to the DID `new`.
+fn edit(file: &Path, new: &str, change: impl FnOnce(&mut Value)) -> Result<(), String> {
+    let failed = |e: String| format!("cannot move `{}` to `{new}`: {e}", file.display());
     let text = std::fs::read_to_string(file).map_err(|e| failed(e.to_string()))?;
     let mut value: Value = serde_json::from_str(&text).map_err(|e| failed(e.to_string()))?;
-    if fields.is_empty() {
-        if text.contains(new) || !text.contains(old) {
-            return Ok(());
-        }
-        replace(&mut value, old, new);
-    } else {
-        for field in fields {
-            if let Some(part) = value.get_mut(*field) {
-                replace(part, old, new);
-            }
-        }
+    let was = value.clone();
+    change(&mut value);
+    if value == was {
+        return Ok(());
     }
-    let text = serde_json::to_string_pretty(&value).map_err(|e| failed(e.to_string()))?;
-    replace_file(file, &(text + "\n")).map_err(|e| failed(e.to_string()))
+    replace_file(file, &format!("{value:#}\n")).map_err(|e| failed(e.to_string()))
 }
 
 /// Puts `text` in `file` in one step, as private as the file was.
