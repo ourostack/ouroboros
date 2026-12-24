@@ -1,6 +1,6 @@
-//! The Consciousness TBD incident (2026-12-20), replayed end to end through the daemon.
+//! A group that goes unanswered while every turn in it fails, end to end through the daemon.
 //!
-//! From 15:00 every turn in the group failed on its stored history, so Ephy's messages went
+//! From 15:00 every turn in the group failed on its stored history, so Juno's messages went
 //! unanswered. The fix was installed at 17:00, but nothing raised the failed messages again,
 //! and they waited for hours until someone wrote by hand. Now: the owner's own turns are told
 //! the group owes an answer, and when the daemon starts on the fixed build the group gets its
@@ -30,12 +30,12 @@ const WAIT: Duration = Duration::from_secs(30);
 /// 2026-12-20T15:00:00Z.
 const T15: u64 = 1_797_778_800_000;
 const HOUR: u64 = 60 * 60 * 1000;
-const ARI: &str = "+15550100100";
-const EPHY: &str = "+15550100200";
-const GROUP: &str = "chat-consciousness-tbd";
-const ARI_CHAT: &str = "chat-ari";
+const THEO: &str = "+15550100100";
+const JUNO: &str = "+15550100200";
+const GROUP: &str = "chat-book-club";
+const THEO_CHAT: &str = "chat-theo";
 const POISON: &str = "POISONED-STORED-ITEM";
-const ANSWER: &str = "Sorry Ephy, I'm here now: yes, Thursday works for the deck.";
+const ANSWER: &str = "Sorry Juno, I'm here now: yes, Thursday works for the reading list.";
 
 fn write(root: &Path, rel: &str, text: &str) {
     let path = root.join(rel);
@@ -43,7 +43,7 @@ fn write(root: &Path, rel: &str, text: &str) {
     std::fs::write(path, text).unwrap();
 }
 
-/// A bundle owned by Ari, with Ephy as a friend, both on iMessage, and the group's stored
+/// A bundle owned by Theo, with Juno as a friend, both on iMessage, and the group's stored
 /// history carrying the item every turn there is refused on.
 fn bundle(dir: &Path) -> PathBuf {
     let root = dir.join("slugger.ouro");
@@ -61,27 +61,27 @@ fn bundle(dir: &Path) -> PathBuf {
     write(&root, "psyche/SOUL.md", "Answer people.");
     write(
         &root,
-        "friends/friend-ari.json",
+        "friends/friend-theo.json",
         &json!({
-            "id": "friend-ari", "name": "Ari", "kind": "human", "trustLevel": "family",
+            "id": "friend-theo", "name": "Theo", "kind": "human", "trustLevel": "family",
             "externalIds": [
-                {"provider": "imessage", "externalId": ARI},
-                {"provider": "local", "externalId": "ari"},
+                {"provider": "imessage", "externalId": THEO},
+                {"provider": "local", "externalId": "theo"},
             ],
         })
         .to_string(),
     );
     write(
         &root,
-        "friends/friend-ephy.json",
+        "friends/friend-juno.json",
         &json!({
-            "id": "friend-ephy", "name": "Ephy", "kind": "human", "trustLevel": "friend",
-            "externalIds": [{"provider": "imessage", "externalId": EPHY}],
+            "id": "friend-juno", "name": "Juno", "kind": "human", "trustLevel": "friend",
+            "externalIds": [{"provider": "imessage", "externalId": JUNO}],
         })
         .to_string(),
     );
     let history = vec![
-        Message::user_text("Welcome to Consciousness TBD"),
+        Message::user_text("Welcome to Book club"),
         Message::assistant_text(POISON),
     ];
     // The daemon's file name for the session: unsafe characters to `_`, then a hash suffix.
@@ -118,9 +118,7 @@ impl ModelExecutor for Provider {
         self.requests.lock().unwrap().push(text.clone());
         // The broken build gets nothing through in the group: the poisoned history is refused,
         // and (as before #2763) so is anything it tries instead.
-        if !self.fixed
-            && (text.contains(POISON) || text.contains("chat: group (Consciousness TBD)"))
-        {
+        if !self.fixed && (text.contains(POISON) || text.contains("chat: group (Book club)")) {
             return Err(ModelError::InvalidRequest(
                 "HTTP 400: messages.1.content.0: text content blocks must be non-empty".into(),
             ));
@@ -245,8 +243,8 @@ impl Running {
                 transport_meta: if group {
                     json!({
                         "is_group": true,
-                        "chat_name": "Consciousness TBD",
-                        "participants": [ARI, EPHY],
+                        "chat_name": "Book club",
+                        "participants": [THEO, JUNO],
                     })
                 } else {
                     Value::Null
@@ -283,32 +281,35 @@ fn the_group_is_answered_once_the_fixed_build_starts_with_no_new_message() {
     let dir = tempfile::tempdir().unwrap();
     let root = bundle(dir.path());
 
-    // 15:00 on the broken build: Ephy writes twice in the group and nothing gets through.
+    // 15:00 on the broken build: Juno writes twice in the group and nothing gets through.
     let d = start(&root, "broken", false, T15);
-    d.writes(ARI_CHAT, ARI, "a1", "hi");
+    d.writes(THEO_CHAT, THEO, "a1", "hi");
     d.writes(
         GROUP,
-        EPHY,
+        JUNO,
         "e1",
-        "Can you look at the deck before Thursday?",
+        "Can you look at the reading list before Thursday?",
     );
     d.clock.advance(5 * 60 * 1000);
-    d.writes(GROUP, EPHY, "e2", "Slugger?");
+    d.writes(GROUP, JUNO, "e2", "Slugger?");
     assert!(d.outbox.to(GROUP).is_empty(), "nothing reached the group");
     assert!(
         d.requests().iter().any(|r| r.contains(POISON)),
         "the group's turns ran on its poisoned history"
     );
 
-    // 16:00: Ari writes. Their turn is told the group still owes an answer.
+    // 16:00: Theo writes. Their turn is told the group still owes an answer.
     d.clock.advance(HOUR - 5 * 60 * 1000);
-    d.writes(ARI_CHAT, ARI, "a2", "anything I should know?");
-    let ari_turn = d.requests().last().unwrap().clone();
+    d.writes(THEO_CHAT, THEO, "a2", "anything I should know?");
+    let theo_turn = d.requests().last().unwrap().clone();
     for part in [
         "owed answers",
-        "\\\"Consciousness TBD\\\" (imessage): 2 unanswered message(s), the oldest 60 min ago",
+        "\\\"Book club\\\" (imessage): 2 unanswered message(s), the oldest 60 min ago",
     ] {
-        assert!(ari_turn.contains(part), "{part:?} missing from {ari_turn}");
+        assert!(
+            theo_turn.contains(part),
+            "{part:?} missing from {theo_turn}"
+        );
     }
     d.stop();
 
@@ -323,7 +324,7 @@ fn the_group_is_answered_once_the_fixed_build_starts_with_no_new_message() {
         .find(|r| r.contains("[harness: owed]"))
         .unwrap();
     for part in [
-        "Can you look at the deck before Thursday?",
+        "Can you look at the reading list before Thursday?",
         "Slugger?",
         "Answering is the default.",
         POISON,
@@ -351,9 +352,9 @@ fn the_group_is_answered_once_the_fixed_build_starts_with_no_new_message() {
         .unwrap();
     assert_eq!(replays.rows[0]["n"], 1, "one turn answered the chat");
 
-    // Ari's next turn has nothing owed to hear about.
+    // Theo's next turn has nothing owed to hear about.
     d.clock.advance(HOUR);
-    d.writes(ARI_CHAT, ARI, "a3", "and now?");
+    d.writes(THEO_CHAT, THEO, "a3", "and now?");
     let last = d.requests().last().unwrap().clone();
     let this_turn = last.rsplit("time_utc:").next().unwrap();
     assert!(!this_turn.contains("owed answers"), "{this_turn}");
