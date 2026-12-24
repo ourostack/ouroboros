@@ -2145,6 +2145,11 @@ impl Daemon {
         self
     }
 
+    /// The MCP servers' settings, until something else holds them.
+    pub fn mcp_tools_mut(&mut self) -> Option<&mut McpClientTools> {
+        Arc::get_mut(&mut self.mcp_tools)
+    }
+
     pub fn mcp_tools(&self) -> &Arc<McpClientTools> {
         &self.mcp_tools
     }
