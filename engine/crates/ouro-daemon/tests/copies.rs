@@ -2629,6 +2629,300 @@ fn a_text_cut_off_by_a_restart_is_answered_once_when_the_other_copy_has_imessage
     assert_eq!(restarted_while_answering_a_text(true, false).1, 1);
 }
 
+mod reconnect {
+    use super::*;
+    use ouro_sense_host::host::{Copies as _, Say};
+
+    fn wait_for(what: &str, ready: impl Fn() -> bool) {
+        let until = std::time::Instant::now() + Duration::from_secs(30);
+        while !ready() {
+            assert!(std::time::Instant::now() < until, "{what}");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    fn without_imessage(w: &World) -> Copy {
+        let mut studio = w.start("studio");
+        w.takes_teams_for_imessage(&mut studio);
+        studio.copies.beat();
+        w.clock.advance(15 * MINUTE);
+        studio.copies.beat();
+        assert!(studio.copies.alone());
+        studio
+    }
+
+    // No scheduler or tools in these worlds: every model request is for this one text.
+    fn answered_once(w: &World, a: &Copy, b: &Copy) {
+        let key = turn_for(a, "bb:msg:one").unwrap();
+        let attempts = [a, b].map(|copy| {
+            let turn = || copy.store.turn_attempt(&key).unwrap().unwrap();
+            wait_for("held text did not settle", || {
+                turn().status == ouro_arc::TurnStatus::Completed
+            });
+            assert!(copy.host.wait_idle(Duration::from_secs(30)));
+            turn().attempts
+        });
+        assert_eq!(w.chat.lock().unwrap().len(), 1);
+        assert_eq!(a.sent() + b.sent(), 1);
+        assert_eq!(attempts[0] + attempts[1], 1);
+        let calls = [a, b].map(|c| c.model.asked.lock().unwrap().len());
+        assert_eq!(calls[0] + calls[1], 1);
+        assert_eq!(total(&[a, b], "question one"), 1);
+    }
+
+    #[cfg(unix)]
+    fn hold_git(
+        w: &World,
+        copy: &Copy,
+        setting: &str,
+        command: &str,
+    ) -> (ouro_daemon::heart::copies::Beating, tempfile::NamedTempFile) {
+        let entered = w.dir.path().join("entered");
+        let hold = tempfile::NamedTempFile::new_in(w.dir.path()).unwrap();
+        let gate = format!(
+            "touch '{}'; while test -e '{}'; do sleep 0.02; done; exec {command}",
+            entered.display(),
+            hold.path().display()
+        );
+        git(&w.root(copy.machine), &["config", setting, &gate]);
+        let beating = copy.copies.start();
+        // Drop before the beat thread joins, including when an assertion unwinds.
+        let release = hold;
+        wait_for("Git did not reach the gate", || entered.exists());
+        (beating, release)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_text_can_arrive_before_the_connection_kick_finishes_reading() {
+        let w = World::new();
+        let mut studio = without_imessage(&w);
+        let (_studio, release) =
+            hold_git(&w, &studio, "remote.origin.uploadpack", "git-upload-pack");
+        w.clock.advance(SECOND);
+        let mini = w.start("mini");
+        let message = w.message("one");
+        mini.hear(message.clone());
+        w.clock.advance(SECOND);
+        let _mini = mini.copies.start();
+        until_answered(&[&mini]);
+        assert!(mini.host.wait_idle(Duration::from_secs(30)));
+        w.clock.advance(SECOND);
+        mini.copies.beat();
+        studio.sense = w.phone(studio.machine, &studio.host, &studio.sent);
+        studio.hear(message);
+        assert!(studio.host.wait_idle(Duration::from_secs(30)));
+        drop(release);
+        answered_once(&w, &mini, &studio);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn reconnect_during_the_first_absence_push_waits_even_if_the_push_fails() {
+        let w = World::new();
+        let mut studio = w.start("studio");
+        w.takes_teams_for_imessage(&mut studio);
+        studio.copies.beat();
+        // A lone copy reads every minute but publishes only every fifteen.
+        for _ in 0..15 {
+            w.clock.advance(MINUTE);
+            studio.copies.beat();
+        }
+        w.clock.advance(MINUTE);
+        assert!(studio.copies.alone());
+        let (_studio, release) = hold_git(&w, &studio, "remote.origin.receivepack", "false");
+        studio.sense = w.phone(studio.machine, &studio.host, &studio.sent);
+        studio.hear(w.message("one"));
+        assert!(studio.host.wait_idle(Duration::from_secs(30)));
+        assert_eq!(studio.sent(), 0, "the absence push is still in flight");
+        drop(release);
+        w.clock.advance(MINUTE + SECOND);
+        studio.copies.beat();
+        until_answered(&[&studio]);
+        assert!(studio.host.wait_idle(Duration::from_secs(30)));
+        assert_eq!((studio.sent(), studio.asked("question one")), (1, 1));
+    }
+
+    fn both_listening(w: &World) -> (Copy, Copy) {
+        let (mut mini, studio) = (w.start("mini"), w.start("studio"));
+        w.takes_teams_for_imessage(&mut mini);
+        for _ in 0..4 {
+            w.clock.advance(MINUTE);
+            mini.copies.beat();
+            studio.copies.beat();
+        }
+        // Mini's last absence expires at +60. Both see its return by +6.
+        w.clock.advance(5 * SECOND);
+        mini.sense = w.phone(mini.machine, &mini.host, &mini.sent);
+        mini.copies.beat();
+        w.clock.advance(SECOND);
+        studio.copies.beat();
+        assert_eq!(studio.copies.senses_elsewhere()["imessage"], ["mini"]);
+        (mini, studio)
+    }
+
+    fn first_listener_returns(arrival: u64, takeover: u64) {
+        let w = World::new();
+        let (mini, studio) = both_listening(&w);
+        w.clock.advance((arrival - 6) * SECOND);
+        let message = w.message("one");
+        let chat = format!("{}:{}", message.transport, message.conversation_id);
+        mini.hear(message.clone());
+        studio.hear(message);
+        let key = turn_for(&mini, "bb:msg:one").unwrap();
+        let judge = |copy: &Copy| copy.copies.say(&key, &chat, "imessage", None);
+        assert_eq!(judge(&studio), Say::Wait);
+        assert_eq!(judge(&mini), Say::Wait);
+        w.clock.advance((35 - arrival) * SECOND);
+        studio.copies.beat();
+        mini.copies.beat();
+        w.clock.advance((takeover - 35) * SECOND);
+        if takeover == 60 {
+            // Both can read "queued" on the boundary before either publishes a claim.
+            mini.copies.beat();
+            assert_eq!(judge(&mini), Say::Wait);
+        }
+        let _studio = studio.copies.start();
+        until_answered(&[&studio]);
+        assert!(studio.host.wait_idle(Duration::from_secs(30)));
+        w.clock.advance(SECOND);
+        studio.copies.beat();
+        w.clock.advance((60 - takeover) * SECOND);
+        assert!(!mini.copies.done(&key));
+        let decision = judge(&mini);
+        let _mini = mini.copies.start();
+        answered_once(&w, &mini, &studio);
+        assert_eq!(decision, Say::Wait);
+    }
+
+    #[test]
+    fn even_the_first_copy_reads_again_when_its_absence_expires() {
+        first_listener_returns(7, 55);
+    }
+
+    #[test]
+    fn expiry_and_takeover_on_the_same_beat_start_one_turn() {
+        first_listener_returns(15, 60);
+    }
+
+    fn queue(copy: &Copy, key: &str, message: &InboundParams, now: u64) {
+        let event = ouro_arc::InboundEvent {
+            transport: "imessage",
+            idempotency_key: key,
+            payload: &json!({"sense_id": "imessage", "params": message}),
+        };
+        copy.store.record_inbound(&event, now).unwrap();
+    }
+
+    #[test]
+    fn a_late_first_judgment_yields_only_the_text_queued_at_expiry() {
+        let w = World::new();
+        let (mini, studio) = both_listening(&w);
+        w.clock.advance(9 * SECOND);
+        let message = w.message("one");
+        let chat = format!("{}:{}", message.transport, message.conversation_id);
+        studio.hear(message.clone());
+        let key = turn_for(&studio, "bb:msg:one").unwrap();
+        let judge = |c: &Copy| c.copies.say(&key, &chat, "imessage", None);
+        assert_eq!(judge(&studio), Say::Wait);
+        studio.copies.beat();
+
+        // Mini journals at +59 but doesn't judge until +61, after both read queued at +60.
+        w.clock.advance(44 * SECOND);
+        queue(&mini, &key, &message, w.clock.now_ms());
+        w.clock.advance(SECOND);
+        mini.copies.beat();
+        studio.copies.beat();
+        until_answered(&[&studio]);
+        assert!(studio.host.wait_idle(Duration::from_secs(30)));
+        w.clock.advance(SECOND);
+        assert!(!mini.copies.done(&key));
+        assert_eq!(judge(&mini), Say::Wait);
+        assert_eq!(w.chat.lock().unwrap().len(), 1);
+
+        // Studio's next note finishes the first text and queues a new one in the same chat.
+        let next = w.message("two");
+        studio.hear(next.clone());
+        studio.copies.beat();
+        mini.copies.beat();
+        assert_eq!(judge(&mini), Say::Done);
+        mini.hear(next);
+        until_answered(&[&mini]);
+        assert!(mini.host.wait_idle(Duration::from_secs(30)));
+        w.clock.advance(SECOND);
+        mini.copies.beat();
+        studio.copies.beat();
+        let second = turn_for(&mini, "bb:msg:two").unwrap();
+        wait_for("Studio did not yield the new text", || {
+            studio.store.turn_attempt(&second).unwrap().unwrap().status
+                == ouro_arc::TurnStatus::Completed
+        });
+        let attempts =
+            |k: &str| [&mini, &studio].map(|c| c.store.turn_attempt(k).unwrap().unwrap().attempts);
+        assert_eq!(attempts(&key), [0, 1]);
+        assert_eq!(attempts(&second), [1, 0]);
+        let calls = [&mini, &studio].map(|c| c.model.asked.lock().unwrap().len());
+        assert_eq!(calls, [1, 1]);
+        assert_eq!((mini.sent(), studio.sent()), (1, 1));
+        assert_eq!(w.chat.lock().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn a_live_peer_that_never_starts_its_queued_text_cannot_keep_it_forever() {
+        let w = World::new();
+        let (mini, studio) = both_listening(&w);
+        w.clock.advance(9 * SECOND);
+        let message = w.message("one");
+        let chat = format!("{}:{}", message.transport, message.conversation_id);
+        mini.hear(message.clone());
+        let key = turn_for(&mini, "bb:msg:one").unwrap();
+        // Studio journaled the text but the host never reached its first judgment.
+        queue(&studio, &key, &message, w.clock.now_ms());
+        let judge = || mini.copies.say(&key, &chat, "imessage", None);
+        assert_eq!(judge(), Say::Wait);
+        w.clock.advance(45 * SECOND);
+        for _ in 0..3 {
+            studio.copies.beat();
+            mini.copies.beat();
+            assert_eq!(judge(), Say::Wait);
+            w.clock.advance(MINUTE);
+        }
+        studio.copies.beat();
+        mini.copies.beat();
+        until_answered(&[&mini]);
+        assert!(mini.host.wait_idle(Duration::from_secs(30)));
+        assert_eq!(
+            studio.store.turn_attempt(&key).unwrap().unwrap().attempts,
+            0
+        );
+        assert_eq!(mini.store.turn_attempt(&key).unwrap().unwrap().attempts, 1);
+        assert_eq!(w.chat.lock().unwrap().len(), 1);
+        assert_eq!(total(&[&mini, &studio], "question one"), 1);
+    }
+
+    #[test]
+    fn alone_after_reconnecting_answers_on_the_first_read_or_after_silence_offline() {
+        for offline in [false, true] {
+            let w = World::new();
+            let mut studio = without_imessage(&w);
+            if offline {
+                move_dir(&w.dir.path().join("remote.git"), &w.dir.path().join("away"));
+            }
+            w.clock.advance(3 * MINUTE + SECOND);
+            studio.sense = w.phone(studio.machine, &studio.host, &studio.sent);
+            let message = w.message("one");
+            let chat = format!("{}:{}", message.transport, message.conversation_id);
+            studio.hear(message);
+            let key = turn_for(&studio, "bb:msg:one").unwrap();
+            assert_eq!(studio.copies.say(&key, &chat, "imessage", None), Say::Wait);
+            studio.copies.beat();
+            until_answered(&[&studio]);
+            assert!(studio.host.wait_idle(Duration::from_secs(30)));
+            assert_eq!((studio.sent(), studio.asked("question one")), (1, 1));
+        }
+    }
+}
+
 fn sent_by(teams: &Chatting) -> usize {
     teams.sent.lock().unwrap().len()
 }
