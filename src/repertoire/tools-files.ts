@@ -188,7 +188,7 @@ export const fileToolDefinitions: ToolDefinition[] = [
     summaryKeys: ["path"],
     riskProfile: { mutates: "durable_state_write", risk: "high", reason: "writes file contents" },
     ax: { id: "tool:write_file", group: "turn-files", when: "Pick this to create a new file or replace one whole; for a change to part of an existing file, edit_file is safer and smaller.", effect: "write", destructive: true, idempotent: true, errors: [
-      { code: "guardrail-blocked", means: "The path is protected (such as agent.json, state/policy, .git, friends/, product/ or a psyche file), or this person may only have you write inside your home.", fix: "Pass an absolute path under your home that isn't protected; a psyche file changes only when your owner asks in your own chat." },
+      { code: "guardrail-blocked", means: "The path is protected (such as agent.json, state/policy, .git, friends/ or a psyche file), or this person may only have you write inside your home.", fix: "Pass an absolute path under your home that isn't protected; a psyche file changes only when your owner asks in your own chat." },
       { code: "orientation-hold", means: "This turn is on a correction hold, so writes wait until you know what the person meant.", fix: "Call orientation_get, settle the correction, then write the file if it is still right." },
       { code: "invalid-arguments", means: "path or content is missing or isn't text.", fix: "Call write_file again with path and the whole new content as text." },
     ] },

@@ -1,0 +1,1 @@
+The harness no longer reads a `product/PRODUCT.md` rules file into an agent's prompt or guards that folder. Its only user, the Media Server Butler, now has those rules in his own soul, his tools and each turn's context.
