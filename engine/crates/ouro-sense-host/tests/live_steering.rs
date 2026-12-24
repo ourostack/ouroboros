@@ -1111,12 +1111,12 @@ fn a_voice_note_sent_during_set_up_is_answered_at_once_and_its_transcript_follow
     });
     let rig = rig_with(runner, |c| {
         c.media.transcriber = Some(hears);
-        c.media.hear_retry = std::time::Duration::from_millis(20);
+        c.media.set_up_retry = std::time::Duration::from_millis(20);
     });
     let (client, _rec) = connected(&rig, text_caps());
-    rig.host.get_ready_to_hear();
+    rig.host.get_ready_for_files();
     wait_for("the first try to fail", || {
-        !host_events(&rig, "voice_notes_not_ready").is_empty()
+        !host_events(&rig, "files_not_ready").is_empty()
     });
 
     // Neither the voice note nor what is sent after it waits.
@@ -1131,7 +1131,7 @@ fn a_voice_note_sent_during_set_up_is_answered_at_once_and_its_transcript_follow
     let first = texts.lock().unwrap()[0].clone();
     assert!(first.contains("v1.m4a"), "{first}");
     assert!(
-        first.contains("hear it (no network; trying again); its transcript will follow by itself]"),
+        first.contains("open it (no network; trying again); what is in it will follow by itself]"),
         "{first}"
     );
 
@@ -1141,12 +1141,12 @@ fn a_voice_note_sent_during_set_up_is_answered_at_once_and_its_transcript_follow
     assert!(rig.host.wait_idle(T));
     let late = texts.lock().unwrap()[2].clone();
     assert!(
-        late.contains("[the transcript of the voice note they sent earlier]")
+        late.contains("[what is in the voice note they sent earlier]")
             && late.contains("call me back"),
         "{late}"
     );
     wait_for("word that it is set up", || {
-        !host_events(&rig, "voice_notes_ready").is_empty()
+        !host_events(&rig, "files_ready").is_empty()
     });
 
     // From now on a voice note is heard in its own turn.

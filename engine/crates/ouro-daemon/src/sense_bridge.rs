@@ -22,6 +22,7 @@ use ouro_sense_host::config::{HostConfig, SenseBinding, TransportBinding, token_
 use ouro_sense_host::friends::BundleFriends;
 use ouro_sense_host::host::{Host, HostParts};
 use ouro_sense_host::media::MediaPolicy;
+use ouro_sense_host::preview::Ffmpeg;
 use ouro_sense_host::relay::Handed;
 use ouro_sense_host::runner::{
     ApprovalDecision, ApprovalPrompt, FrictionNote, ReplyTo, ResumeReply, TurnReply,
@@ -434,11 +435,12 @@ pub fn ensure_sense_token(
     Ok((path, token))
 }
 
-/// Hears voice notes with whisper.cpp, kept where v1 kept it (`<bundle>/state/tools/whisper-cpp`);
-/// a model in `~/.agentstate/tools/whisper-cpp/models` also serves.
+/// Hears voice notes with whisper.cpp, its model kept where v1 kept it
+/// (`<bundle>/state/tools/whisper-cpp/models`); one in `~/.agentstate` also serves.
 fn voice_note_transcriber(state: &Path) -> Whisper {
-    let home = std::env::home_dir().map(|h| h.join(".agentstate/tools/whisper-cpp/models"));
-    Whisper::new(state.join("tools/whisper-cpp"), home.into_iter().collect())
+    let mut models = vec![state.join("tools/whisper-cpp/models")];
+    models.extend(std::env::home_dir().map(|h| h.join(".agentstate/tools/whisper-cpp/models")));
+    Whisper::new(models)
 }
 
 /// Derives `HostConfig` from `agent.json`'s `senses` section plus any extra runtime bindings.
@@ -456,7 +458,8 @@ pub fn host_config_from_daemon(daemon: &Daemon, extra_bindings: Vec<SenseBinding
     // `state/senses/imessage-staging`), so those count as staging too.
     media.extra_staging_roots.push(state.join("senses"));
     media.transcriber = Some(Arc::new(voice_note_transcriber(&state)));
-    media.ffmpeg = ouro_sense_host::preview::Ffmpeg::discover;
+    media.ffmpeg = Ffmpeg::discover;
+    media.get_ffmpeg = cfg!(target_os = "macos").then_some(Ffmpeg::get);
     let mut cfg = HostConfig::new(&daemon.bundle().agent.name, media);
     cfg.lane = "outward".into();
     cfg.redactor = daemon.redactor();

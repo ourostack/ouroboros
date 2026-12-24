@@ -1209,8 +1209,7 @@ fn inbound_vlm_safe_images_populate_turn_request_media_and_deltas_stream_live() 
     let text = seen_text.lock().unwrap();
     assert!(text.contains("attachment:chat-dm:img1"), "{text}");
     assert!(
-        text.contains("attachment:chat-dm:img2")
-            && text.contains("[image: no picture of it, ffmpeg is not set up]"),
+        text.contains("attachment:chat-dm:img2") && text.contains("[image: no picture of it, "),
         "{text}"
     );
     assert!(text.contains("attachment:chat-dm:pdf1"), "{text}");
@@ -2045,14 +2044,14 @@ fn ffmpeg_is_looked_for_when_a_file_comes_not_only_at_the_start() {
         };
     });
     let (client, _rec) = connected(&rig, text_caps());
-    let heic = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/IMG_0525.heic");
-    let path = rig.dir.path().join("staging/a.heic");
-    let bytes = std::fs::copy(heic, &path).unwrap();
-    for key in ["h1", "h2"] {
+    let mov = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/IMG_0524.mov");
+    let path = rig.dir.path().join("staging/a.mov");
+    let bytes = std::fs::copy(mov, &path).unwrap();
+    for key in ["v1", "v2"] {
         let mut p = dm(key, "look");
         p.attachments = vec![AttachmentRef {
             handle: format!("attachment:chat-dm:{key}"),
-            mime: "image/heic".into(),
+            mime: "video/quicktime".into(),
             bytes,
             name: None,
             path: Some(path.to_string_lossy().into()),
@@ -2062,6 +2061,90 @@ fn ffmpeg_is_looked_for_when_a_file_comes_not_only_at_the_start() {
     }
     assert_eq!(LOOKS.load(Ordering::SeqCst), 2);
     client.shutdown();
+}
+
+#[test]
+fn a_video_sent_while_ffmpeg_is_still_coming_is_opened_once_it_is_there() {
+    static HERE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    let seen = Arc::new(Mutex::new(Vec::<String>::new()));
+    let s = seen.clone();
+    let runner = FnRunner::new(move |req, _| {
+        s.lock().unwrap().push(req.text.clone());
+        TurnReply::Text("ok".into())
+    });
+    let rig = rig_with(runner, |cfg| {
+        cfg.media.transcriber = Some(Arc::new(NamedTranscriber::default()));
+        cfg.media.set_up_retry = Duration::from_millis(20);
+        cfg.media.get_ffmpeg = Some(|| {
+            let here = HERE.load(Ordering::SeqCst);
+            here.then_some(()).ok_or("no network".into())
+        });
+        cfg.media.ffmpeg = || {
+            if !HERE.load(Ordering::SeqCst) {
+                return Err("ffmpeg is not installed".into());
+            }
+            Ok(ouro_sense_host::preview::Ffmpeg {
+                ffmpeg: "/nowhere/ffmpeg".into(),
+                ffprobe: "/nowhere/ffprobe".into(),
+                timeout: Duration::from_secs(1),
+            })
+        };
+    });
+    let (client, _rec) = connected(&rig, text_caps());
+    let mov = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/IMG_0524.mov");
+    let path = rig.dir.path().join("staging/a.mov");
+    let bytes = std::fs::copy(mov, &path).unwrap();
+    let mut p = dm("v1", "look");
+    p.attachments = vec![AttachmentRef {
+        handle: "attachment:chat-dm:v1".into(),
+        mime: "video/quicktime".into(),
+        bytes,
+        name: None,
+        path: Some(path.to_string_lossy().into()),
+    }];
+    client.send_inbound(&p).unwrap();
+    assert!(rig.host.wait_idle(T));
+    let first = seen.lock().unwrap().join("|");
+    assert!(first.contains("look"), "{first}");
+    assert!(
+        first.contains("what is in it will follow by itself]"),
+        "{first}"
+    );
+    assert!(!first.contains("no picture of it"), "{first}");
+    // What needs no ffmpeg doesn't wait for it.
+    assert!(first.contains("video's sound (machine"), "{first}");
+
+    HERE.store(true, Ordering::SeqCst);
+    let deadline = std::time::Instant::now() + T;
+    while seen.lock().unwrap().len() < 2 && std::time::Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(rig.host.wait_idle(T));
+    let texts = seen.lock().unwrap().clone();
+    assert_eq!(texts.len(), 2, "{texts:?}");
+    let late = &texts[1];
+    assert!(
+        late.contains("[what is in the video they sent earlier]"),
+        "{late}"
+    );
+    // It was opened with what came, which here is a program that can't run.
+    assert!(late.contains("ffprobe could not start"), "{late}");
+    client.shutdown();
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn a_mac_shows_a_photo_whole_and_the_right_way_up() {
+    // As an iPhone stores a photo held upright: 1100 by 700 in tiles, to be turned when shown.
+    let photo = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/portrait-in-tiles.heic");
+    let jpeg = ouro_sense_host::preview::still_on_mac(&photo).unwrap();
+    let frame = jpeg.windows(2).position(|w| w == [0xFF, 0xC0]).unwrap();
+    let side = |at: usize| u16::from_be_bytes([jpeg[frame + at], jpeg[frame + at + 1]]);
+    assert_eq!((side(7), side(5)), (700, 1100), "width and height");
+
+    let not_one = Path::new(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml");
+    let why = ouro_sense_host::preview::still_on_mac(&not_one).unwrap_err();
+    assert!(why.contains("macOS can't read this image"), "{why}");
 }
 
 #[test]

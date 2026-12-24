@@ -2118,7 +2118,7 @@ fn run_up(p: &Parsed, daemon: Daemon, lane: LaneName, stdin: &mut dyn Read) -> E
         if let Some(host) = &sense_host
             && !has(p, "synthetic")
         {
-            host.get_ready_to_hear();
+            host.get_ready_for_files();
         }
         // Before anything can arrive or fall due.
         let beating = ouro_daemon::heart::copies::meet(&daemon, sense_host.as_ref());
