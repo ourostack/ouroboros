@@ -515,25 +515,26 @@ fn stepping(root: &Path, stuck: Arc<Stuck>) -> ControlServer {
     ControlServer::start(daemon, model, None, ControlConfig::default()).unwrap()
 }
 
-/// Re-entered by the test below, with how many turns get stuck and the bundle's path.
+/// Re-entered by the test below, until its two turns are stuck.
 #[test]
 #[ignore = "child-process helper; run by the test below"]
 fn daemon_that_dies_between_steps() {
     let mut line = String::new();
     std::io::stdin().read_line(&mut line).unwrap_or_default();
-    let Some((turns, root)) = line.trim().split_once(' ') else {
+    if line.trim().is_empty() {
         return;
-    };
+    }
+    let root = Path::new(line.trim());
     let stuck = Arc::new(Stuck(Some(Default::default())));
-    let store = ArcStore::open_bundle(Path::new(root)).unwrap();
+    let store = ArcStore::open_bundle(root).unwrap();
     let new = store.turn_attempt(AFTER_CALL).unwrap().is_none();
-    let server = stepping(Path::new(root), Arc::clone(&stuck));
+    let server = stepping(root, Arc::clone(&stuck));
     std::thread::scope(|s| {
         for key in [AFTER_CALL, IN_CALL].iter().filter(|_| new) {
             let server = &server;
             s.spawn(move || ask(server, key));
         }
-        stuck.wait_for(turns.parse().unwrap());
+        stuck.wait_for(2);
         println!("{STUCK}");
     });
     std::thread::sleep(PATIENCE);
@@ -545,8 +546,9 @@ fn a_turn_that_gets_further_each_time_outlasts_any_number_of_restarts() {
     let root = bundle(dir.path());
     let store = ArcStore::open_bundle(&root).unwrap();
     let turn = |key: &str| store.turn_attempt(key).unwrap().unwrap();
-    // The kitchen's turn is cut off in its call every time, so it is given up at the fourth start.
-    for (starts, turns) in [(1, 2), (2, 2), (3, 2), (4, 1)] {
+    // The kitchen's turn is cut off in its call every time, so it is given up at the fourth start,
+    // and the turn that tells the agent gets stuck in its place.
+    for starts in 1..=4 {
         let mut dying = Command::new(std::env::current_exe().unwrap())
             .args([
                 "--ignored",
@@ -558,7 +560,7 @@ fn a_turn_that_gets_further_each_time_outlasts_any_number_of_restarts() {
             .stdout(Stdio::piped())
             .spawn()
             .unwrap();
-        writeln!(dying.stdin.as_mut().unwrap(), "{turns} {}", root.display()).unwrap();
+        writeln!(dying.stdin.as_mut().unwrap(), "{}", root.display()).unwrap();
         let mut lines = BufReader::new(dying.stdout.take().unwrap()).lines();
         assert!(lines.any(|line| line.unwrap().contains(STUCK)));
         dying.kill().unwrap();

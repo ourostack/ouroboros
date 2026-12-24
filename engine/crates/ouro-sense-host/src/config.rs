@@ -65,6 +65,7 @@ pub struct HostConfig {
     pub model: String,
     pub senses: Vec<SenseBinding>,
     pub limits: Limits,
+    /// How many attempts in a row a turn may have without finishing a step.
     pub max_turn_attempts: u32,
     /// Turns queued or running beyond this are refused with backpressure before journaling.
     pub max_queued_turns: usize,
