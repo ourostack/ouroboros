@@ -33,6 +33,7 @@ fn bundled_sqlite_enables_fts5_and_migrates_memory_fts_table() {
             "PRAGMA journal_mode = WAL;
              CREATE TABLE jobs (job_id TEXT PRIMARY KEY);
              CREATE TABLE turn_attempts (inbound_key TEXT PRIMARY KEY);
+             CREATE TABLE inbound_journal (seq INTEGER PRIMARY KEY, transport, payload);
              PRAGMA user_version = 2;",
         )
         .unwrap();

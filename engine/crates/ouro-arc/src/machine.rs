@@ -15,7 +15,7 @@ const UNKNOWN: &str = "another machine";
 impl ArcStore {
     /// The machine this database is on, once [`Self::set_machine`] has said.
     pub fn machine(&self) -> Option<String> {
-        self.transaction(remembered).ok().flatten()
+        self.read_transaction(remembered).ok().flatten()
     }
 
     /// Tells whether work that a machine made is another machine's, so that its process, pid and

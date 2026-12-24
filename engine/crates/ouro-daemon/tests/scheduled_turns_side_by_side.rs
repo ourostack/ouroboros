@@ -6,7 +6,9 @@
 //!
 //! The turn of a task or habit named `boom` panics instead: that run fails, and nothing else does.
 
-use ouro_arc::{ArcStore, KIND_JOB_MONITORS, ScheduledTask, TASK_WATCHING};
+use ouro_arc::{
+    ArcStore, KIND_CARES, KIND_JOB_MONITORS, MemorySearchOptions, ScheduledTask, TASK_WATCHING,
+};
 use ouro_core::{CancelToken, ModelError, ModelExecutor, ModelRequest, ModelStream, Role, Trust};
 use ouro_daemon::senses::events::append;
 use ouro_daemon::{
@@ -17,7 +19,7 @@ use ouro_mind::prompt::turn_context_of;
 use serde_json::json;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
 const TICK: Duration = Duration::from_millis(20);
@@ -418,4 +420,35 @@ fn the_process() {
     a_habit_run_by_hand_that_panics_can_run_again();
     a_chat_turn_that_panics_fails_and_the_next_one_runs();
     a_sub_agent_that_panics_reports_it();
+}
+
+/// A read of the store that took 20 s held up status and the scheduler for as long (#3530).
+#[test]
+fn a_long_read_of_the_store_holds_up_neither_status_nor_a_due_task() {
+    let w = World::new();
+    let care = json!({"title": "Plant the bulbs"});
+    w.store.put_record(KIND_CARES, "bulbs", &care).unwrap();
+    w.store.sync_memory_index(None, 1).unwrap();
+    w.due("next", 0);
+    let (reading, read_began) = mpsc::channel();
+    let (others, others_done) = mpsc::channel::<()>();
+    std::thread::scope(|s| {
+        let store = w.store.clone();
+        let read = s.spawn(move || {
+            // The read stays open until `others` is dropped.
+            let hold = |_: &ouro_arc::MemoryHit| {
+                reading.send(()).unwrap();
+                others_done.recv_timeout(PATIENCE) == Err(mpsc::RecvTimeoutError::Disconnected)
+            };
+            let options = MemorySearchOptions::default();
+            store.recall_memory(Some("bulbs"), &options, &hold).unwrap()
+        });
+        read_began.recv().unwrap();
+        w.daemon.status().unwrap();
+        w.scheduler().tick();
+        drop(others);
+        assert_eq!(w.status("next"), "completed");
+        let kept = read.join().unwrap().len();
+        assert_eq!(kept, 1, "status and the task waited for the read to end");
+    });
 }

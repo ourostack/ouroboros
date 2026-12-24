@@ -195,7 +195,7 @@ impl ArcStore {
     }
 
     pub fn get_job(&self, job_id: &str) -> Result<Option<JobRecord>> {
-        self.transaction(|tx| {
+        self.read_transaction(|tx| {
             tx.conn()
                 .query_row(
                     &format!("SELECT {JOB_COLS} FROM jobs WHERE job_id = ?1"),
@@ -209,7 +209,7 @@ impl ArcStore {
     }
 
     pub fn list_jobs(&self, status: Option<JobStatus>) -> Result<Vec<JobRecord>> {
-        self.transaction(|tx| {
+        self.read_transaction(|tx| {
             let mut stmt = tx.conn().prepare(&format!(
                 "SELECT {JOB_COLS} FROM jobs WHERE (?1 IS NULL OR status = ?1) ORDER BY job_id"
             ))?;

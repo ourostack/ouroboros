@@ -164,7 +164,7 @@ impl ArcStore {
     pub fn owed_anywhere(&self, since_ms: u64) -> Result<Vec<OwedChat>> {
         let since = to_i64(since_ms, "since_ms")?;
         let elsewhere = self.elsewhere();
-        self.transaction(|tx| {
+        self.read_transaction(|tx| {
             let mut stmt = tx.conn().prepare(OWED_SQL)?;
             let rows = stmt
                 .query_map(params![since, REPLY_UNCONFIRMED], |r| {
@@ -251,7 +251,7 @@ impl ArcStore {
 
     /// The messages that joined turn `turn_key`.
     pub fn joined_to(&self, turn_key: &str) -> Result<Vec<String>> {
-        self.transaction(|tx| {
+        self.read_transaction(|tx| {
             let mut stmt = tx.conn().prepare(
                 "SELECT substr(name, 8, length(name) - 8 - length(?1)) FROM control_flags \
                  WHERE name >= 'joined:' AND name < 'joined;' \

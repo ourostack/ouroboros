@@ -140,7 +140,7 @@ fn db_total_disk_bytes(db_path: &Path) -> u64 {
 }
 
 /// Opens a dedicated SQLite connection strictly locked to read-only queries.
-fn open_readonly_connection(db_path: &Path) -> Result<Connection> {
+pub(crate) fn open_readonly_connection(db_path: &Path) -> Result<Connection> {
     let conn = Connection::open_with_flags(
         db_path,
         OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,

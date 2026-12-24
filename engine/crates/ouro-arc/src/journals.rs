@@ -473,7 +473,7 @@ impl ArcStore {
     /// the agent needs to know them.
     pub fn recent_turns(&self, since_ms: u64, limit: u32) -> Result<Vec<RecentTurn>> {
         let since = to_i64(since_ms, "since_ms")?;
-        self.transaction(|tx| {
+        self.read_transaction(|tx| {
             let mut stmt = tx.conn().prepare(&recent_turns_sql())?;
             let rows = stmt.query_map(params![since, limit], |r| {
                 Ok(RecentTurn {
@@ -507,7 +507,7 @@ impl ArcStore {
     /// `since_ms`.
     pub fn last_sent(&self, conversation_id: &str, since_ms: u64) -> Result<Option<u64>> {
         let since = to_i64(since_ms, "since_ms")?;
-        self.transaction(|tx| {
+        self.read_transaction(|tx| {
             let last: Option<i64> = tx.conn().query_row(
                 "SELECT max(j.resolved_at_ms) FROM side_effect_journal j
                  JOIN side_effect_payloads p ON p.idempotency_key = j.idempotency_key
@@ -624,7 +624,7 @@ impl ArcStore {
     /// The messages turn `key` reads when a restart kept it waiting, each with when it came in.
     /// Empty for any other turn.
     pub fn waited_together(&self, key: &str) -> Result<Vec<(String, u64)>> {
-        self.transaction(|tx| {
+        self.read_transaction(|tx| {
             let is_set: bool = tx.conn().query_row(
                 "SELECT EXISTS (SELECT 1 FROM inbound_journal WHERE idempotency_key = ?1 \
                  AND json_type(payload, '$.waited') IS NOT NULL)",
@@ -756,7 +756,7 @@ impl ArcStore {
     /// The turns of `session` keyed `<session>:<when>` that were cut off and wait to run again,
     /// newest first, each with when it first came in.
     pub fn cut_off_turns(&self, session: &str) -> Result<Vec<(String, u64)>> {
-        self.transaction(|tx| {
+        self.read_transaction(|tx| {
             let mut stmt = tx.conn().prepare(
                 "SELECT t.inbound_key, i.received_at_ms FROM turn_attempts t \
                  JOIN inbound_journal i ON i.idempotency_key = t.inbound_key \
@@ -1272,7 +1272,7 @@ impl ArcStore {
     }
 
     pub fn get_side_effect(&self, key: &str) -> Result<Option<SideEffectRecord>> {
-        self.transaction(|tx| load_side_effect(tx, key))
+        self.read_transaction(|tx| load_side_effect(tx, key))
     }
 
     /// A rest is a local decision. It has no outstanding delivery for recovery to retry.
@@ -1326,7 +1326,7 @@ impl ArcStore {
         &self,
         status: Option<SideEffectStatus>,
     ) -> Result<Vec<SideEffectRecord>> {
-        self.transaction(|tx| {
+        self.read_transaction(|tx| {
             let keys: Vec<String> = {
                 let mut stmt = tx.conn().prepare(
                     "SELECT idempotency_key FROM side_effect_journal \

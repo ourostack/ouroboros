@@ -308,7 +308,7 @@ impl ArcStore {
     /// unknown since then.
     pub fn failing_counts(&self, since_ms: u64) -> Result<(u64, u64)> {
         let since = to_i64(since_ms, "since_ms")?;
-        self.transaction(|tx| {
+        self.read_transaction(|tx| {
             let c = tx.conn();
             let abandoned: i64 = c.query_row(
                 "SELECT count(*) FROM turn_attempts WHERE status = 'abandoned' AND last_started_ms >= ?1",
@@ -359,7 +359,7 @@ impl ArcStore {
         matches: impl Fn(&str, &str, Option<&str>) -> bool,
         found: impl Fn(u64, &Value) -> Option<T>,
     ) -> Result<Option<T>> {
-        self.transaction(|tx| {
+        self.read_transaction(|tx| {
             let mut stmt = tx.conn().prepare(PREVIOUS_MESSAGE_SQL)?;
             let mut rows = stmt.query(params![before_key, friend_id])?;
             while let Some(row) = rows.next()? {
@@ -381,7 +381,7 @@ impl ArcStore {
     /// Inbound messages whose turns are marked running and started since `since_ms`.
     pub fn running_inbound(&self, since_ms: u64) -> Result<Vec<RunningInbound>> {
         let since = to_i64(since_ms, "since_ms")?;
-        self.transaction(|tx| {
+        self.read_transaction(|tx| {
             let mut stmt = tx.conn().prepare(RUNNING_SQL)?;
             let rows = stmt
                 .query_map(params![since], |r| {
@@ -418,7 +418,7 @@ impl ArcStore {
 
     /// The newest board each A2A peer sent with a message.
     pub fn peer_boards(&self) -> Result<Vec<PeerBoard>> {
-        self.transaction(|tx| {
+        self.read_transaction(|tx| {
             let mut stmt = tx.conn().prepare(PEER_BOARDS_SQL)?;
             let rows = stmt.query_map([], |r| {
                 let board = serde_json::from_str(&r.get::<_, String>(2)?).unwrap_or(Value::Null);
@@ -441,7 +441,7 @@ impl ArcStore {
         transport: &str,
         conversation_id: &str,
     ) -> Result<(Option<String>, Option<String>, Option<String>)> {
-        self.transaction(|tx| {
+        self.read_transaction(|tx| {
             let mut stmt = tx.conn().prepare(CHAT_SQL)?;
             // A thread is its own session, in the chat it is part of.
             let chat = conversation_id
@@ -499,3 +499,32 @@ const PREVIOUS_MESSAGE_SQL: &str = "SELECT received_at_ms, transport,
                OR EXISTS (SELECT 1 FROM json_each(payload, '$.params.content_blocks') b
                           WHERE json_extract(b.value, '$.kind') = 'text'))))
     ORDER BY seq DESC";
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_chats_newest_message_is_found_by_an_index_that_an_older_database_gets_too() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = ArcStore::open_bundle(dir.path()).unwrap();
+        let drop_index = |tx: &crate::store::Tx<'_>| {
+            tx.conn().execute_batch("DROP INDEX inbound_chat")?;
+            Ok(())
+        };
+        store.transaction(drop_index).unwrap();
+        drop(store);
+        let store = ArcStore::open_bundle(dir.path()).unwrap();
+        let plan: Vec<String> = store
+            .read_transaction(|tx| {
+                let mut stmt = tx
+                    .conn()
+                    .prepare(&format!("EXPLAIN QUERY PLAN {CHAT_SQL}"))?;
+                let steps = stmt.query_map(params!["imessage", "chat#1", "chat"], |r| r.get(3))?;
+                Ok(steps.collect::<rusqlite::Result<_>>()?)
+            })
+            .unwrap();
+        assert!(plan[0].contains("USING INDEX inbound_chat"), "{plan:?}");
+    }
+}
