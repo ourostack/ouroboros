@@ -1,0 +1,1 @@
+When your agent can't do something you asked for, its failure report now comes back with the exact line to tell you: the report reached the engineers, with its number, or it's saved and hasn't reached them yet.

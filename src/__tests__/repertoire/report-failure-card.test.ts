@@ -11,8 +11,7 @@ describe("report_failure", () => {
     expect(texts.filter((text) => BOOKLET.test(text))).toEqual([])
   })
 
-  it("still says a local save is not a delivery", () => {
-    expect(reportFailureToolDefinition.tool.function.description).toMatch(/saved locally/)
-    expect(reportFailureToolDefinition.tool.function.description).toMatch(/not a delivery or a GitHub issue/)
+  it("names a request no tool covers, which is when it is needed most", () => {
+    expect(reportFailureToolDefinition.tool.function.description).toMatch(/no tool of yours covers it/)
   })
 })

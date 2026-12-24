@@ -35,7 +35,7 @@ describe("report_failure tool", () => {
 
   it("tells the model to file at once when asked for something it cannot do, never to ask permission first", () => {
     const description = reportFailureToolDefinition.tool.function.description
-    expect(description).toMatch(/file it at once and ask the owner for nothing/i)
+    expect(description).toMatch(/files at once and needs nothing from the person who asked/i)
     expect(description).not.toMatch(/permission/i)
   })
 
@@ -48,6 +48,7 @@ describe("report_failure tool", () => {
     setEscalationGrant(agentRoot, peerId, { grant: true, source: "test", did: "did:key:z6MkHolderOne" })
     const out = JSON.parse(await run({ owner_words: "dim the lights", tried: "searched tools", error: "no lights tool", failed_tool: "lights", severity: "bogus" }, agentRoot, { friendId: "ari", channel: "telegram", key: "chat-1" }))
     expect(out).toMatchObject({ filed: true, duplicate: false, recipients: 1 })
+    expect(out.tellThem).toBe(`i couldn't do this one, so it's filed with the engineers who fix me (report ${out.shortId}).`)
     const entries = new FileOutboxStore(agentRoot).list(peerId).entries
     expect(entries).toHaveLength(1)
     expect(entries[0]!.body).toContain("telegram/chat-1")
@@ -67,6 +68,7 @@ describe("report_failure tool", () => {
     const { agentRoot } = await withPeer()
     const result = JSON.parse(await run({ owner_words: "track the task", tried: "read history", error: "incomplete history" }, agentRoot))
     expect(result).toMatchObject({ filed: false, saved: true, delivery: "pending_authorization", recipients: 0 })
+    expect(result.tellThem).toBe(`i couldn't do this one. i saved a report about it (${result.shortId}), but it hasn't reached the engineers yet.`)
     expect(result.localPath).toContain(path.join(agentRoot, "state", "reports"))
     expect(result.recovery).toContain("human-required")
   })
