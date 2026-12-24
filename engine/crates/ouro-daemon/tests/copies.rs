@@ -13,7 +13,7 @@ use ouro_core::{
 use ouro_daemon::credentials::CredentialManager;
 use ouro_daemon::hands::mcp_client::{McpClientTools, McpEntryTransport, McpServerEntry};
 use ouro_daemon::heart::copies::{
-    COPIES_ONE_MACHINE, COPIES_TOO_FEW, Copies, Here, Place, health, report, report_at,
+    COPIES_ONE_MACHINE, COPIES_TOO_FEW, Copies, For, Here, Place, health, report, report_at,
 };
 use ouro_daemon::{
     BackgroundScheduler, ControlConfig, ControlServer, Daemon, SchedulerConfig, SyntheticModel,
@@ -214,6 +214,7 @@ impl World {
                 "imessage": {"enabled": true},
                 "teams": {"enabled": true},
                 "a2a": {"enabled": true},
+                "voice": {"enabled": true},
             },
             "sync": {"enabled": true},
         });
@@ -1952,9 +1953,19 @@ impl World {
         capabilities: Capabilities,
         handler: Arc<dyn SenseHandler>,
     ) -> SenseClient {
-        let (_, token) = ensure_sense_token(&self.root(copy.machine), "teams").unwrap();
+        self.connect_as("teams", copy, capabilities, handler)
+    }
+
+    fn connect_as(
+        &self,
+        sense: &str,
+        copy: &Copy,
+        capabilities: Capabilities,
+        handler: Arc<dyn SenseHandler>,
+    ) -> SenseClient {
+        let (_, token) = ensure_sense_token(&self.root(copy.machine), sense).unwrap();
         let sense = SenseClient::start(
-            ClientConfig::new("teams", &token, capabilities),
+            ClientConfig::new(sense, &token, capabilities),
             Arc::new(Wire(copy.host.clone())),
             handler,
             Arc::new(NullSink),
@@ -2432,7 +2443,15 @@ fn sending_until(
     let (copies, cancel) = (Arc::clone(&from.copies), cancel.clone());
     let input = json!({"sense": "teams", "conversation_id": chat, "text": text});
     std::thread::spawn(move || {
-        copies.send_through_another("cli:here", Trust::Family, key, &input, &[], &cancel)
+        copies.send_through_another(
+            For::SendMessage,
+            "cli:here",
+            Trust::Family,
+            key,
+            &input,
+            &[],
+            &cancel,
+        )
     })
 }
 
@@ -3345,4 +3364,173 @@ fn files_go_nowhere_when_messaging_is_paused_while_they_go_up() {
         "{said}"
     );
     assert_eq!((sent_by(&teams), left_of_calls(&w)), (0, String::new()));
+}
+
+#[cfg(unix)]
+mod phone {
+    use super::*;
+    use ouro_sense_sdk::{ActionName, ActionRequest, ActionResult};
+
+    /// A phone line: every call it was asked to place, how each ends, and whether they ring on.
+    struct Line {
+        rung: Arc<Mutex<Vec<Value>>>,
+        ends: Arc<Mutex<Result<Value, RpcError>>>,
+        rings: Arc<AtomicBool>,
+    }
+
+    impl SenseHandler for Line {
+        fn outbound(&self, _: OutboundParams) -> Result<DeliveryReceipt, RpcError> {
+            Err(RpcError::new(code::UNSUPPORTED, "not in this test"))
+        }
+        fn execute_action(&self, req: &ActionRequest) -> ActionResult {
+            self.rung.lock().unwrap().push(req.args.clone());
+            while self.rings.load(SeqCst) {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            match self.ends.lock().unwrap().clone() {
+                Ok(call) => ActionResult::ok(&req.request_id, call),
+                Err(e) => ActionResult::error(&req.request_id, e),
+            }
+        }
+    }
+
+    struct Phoning {
+        sense: SenseClient,
+        rung: Arc<Mutex<Vec<Value>>>,
+        ends: Arc<Mutex<Result<Value, RpcError>>>,
+        rings: Arc<AtomicBool>,
+    }
+
+    fn phone_on(w: &World, copy: &Copy) -> Phoning {
+        let answered = json!({"call_id": "CA1", "to": "+15550142", "outcome": "answered"});
+        let (rung, ends) = (Arc::default(), Arc::new(Mutex::new(Ok(answered))));
+        let rings = Arc::new(AtomicBool::new(false));
+        let line = Line {
+            rung: Arc::clone(&rung),
+            ends: Arc::clone(&ends),
+            rings: Arc::clone(&rings),
+        };
+        let capabilities = Capabilities {
+            voice_realtime: true,
+            actions: vec![ActionName::VoicePlaceCall.as_str().into()],
+            ..Capabilities::default()
+        };
+        let sense = w.connect_as("voice", copy, capabilities, Arc::new(line));
+        Phoning {
+            sense,
+            rung,
+            ends,
+            rings,
+        }
+    }
+
+    fn phone_on_the_first() -> (World, Copy, Copy, Phoning) {
+        let w = World::new();
+        let (first, second) = (w.start("mini"), w.start("studio"));
+        let phone = phone_on(&w, &first);
+        w.pass(MINUTE, &[&first, &second]);
+        (w, first, second, phone)
+    }
+
+    fn phoning(from: &Copy) -> JoinHandle<Result<Value, String>> {
+        let daemon = Arc::clone(&from.daemon);
+        let input = json!({"to": "+15550142", "purpose": "to say it's ready"});
+        std::thread::spawn(move || tool_by(&daemon, "voice_call", &input))
+    }
+
+    #[test]
+    fn a_phone_call_is_made_once_by_the_copy_that_has_the_voice_sense() {
+        let (w, first, second, phone) = phone_on_the_first();
+        let up = [&first, &second];
+        let receipt = until_sent(&w, &up, phoning(&second)).unwrap();
+        assert_eq!(
+            (&receipt["outcome"], &receipt["via"]),
+            (&json!("answered"), &json!("mini"))
+        );
+        let rung = phone.rung.lock().unwrap().clone();
+        assert_eq!(rung.len(), 1);
+        assert_eq!(rung[0]["purpose"], "to say it's ready");
+        assert_eq!(calls_left(&w), "");
+    }
+
+    #[test]
+    fn a_phone_call_whose_answer_was_lost_rings_once_though_the_other_copy_restarts() {
+        let (w, first, second, phone) = phone_on_the_first();
+        let hook = refusing(&w, "answers");
+        let said = until_sent(&w, &[&first, &second], phoning(&second)).unwrap_err();
+        assert!(said.contains("may have rung"), "{said}");
+        std::fs::remove_file(&hook).unwrap();
+        let Phoning { sense, rung, .. } = phone;
+        drop((sense, first));
+        let first = w.start("mini");
+        let again = phone_on(&w, &first);
+        w.pass(MINUTE, &[&first, &second]);
+        let receipt = until_sent(&w, &[&first, &second], phoning(&second)).unwrap();
+        assert_eq!(
+            (&receipt["outcome"], &receipt["via"]),
+            (&json!("answered"), &json!("mini"))
+        );
+        let rings = (rung.lock().unwrap().len(), again.rung.lock().unwrap().len());
+        assert_eq!(rings, (1, 0));
+    }
+
+    #[test]
+    fn a_phone_call_nobody_got_is_said_to_have_rung_only_when_it_may_have() {
+        let (w, first, second, phone) = phone_on_the_first();
+        let up = [&first, &second];
+        let ends = |code, why: &str| *phone.ends.lock().unwrap() = Err(RpcError::new(code, why));
+        ends(code::TERMINAL, "no such number");
+        let said = until_sent(&w, &up, phoning(&second)).unwrap_err();
+        assert!(
+            said.contains("no such number") && said.contains("Nobody was called"),
+            "{said}"
+        );
+        ends(code::UNCONFIRMED, "could not reach Twilio");
+        let said = until_sent(&w, &up, phoning(&second)).unwrap_err();
+        assert!(said.contains("may have rung"), "{said}");
+        // Asking again rings nobody.
+        until_sent(&w, &up, phoning(&second)).unwrap_err();
+        assert_eq!(phone.rung.lock().unwrap().len(), 2);
+
+        // The one with the phone is gone.
+        let (w, first, second, phone) = phone_on_the_first();
+        drop((phone.sense, first));
+        w.pass(5 * MINUTE, &[&second]);
+        let said = until_sent(&w, &[&second], phoning(&second)).unwrap_err();
+        assert!(
+            said.contains("last heard") && said.contains("Nobody was called"),
+            "{said}"
+        );
+        assert_eq!(phone.rung.lock().unwrap().len(), 0);
+    }
+
+    #[test]
+    fn a_message_goes_out_while_a_phone_call_rings() {
+        let (w, first, second, phone) = phone_on_the_first();
+        let teams = w.teams_on(&first);
+        let up = [&first, &second];
+        w.pass(MINUTE, &up);
+        phone.rings.store(true, SeqCst);
+        let call = phoning(&second);
+        let until = std::time::Instant::now() + Duration::from_secs(60);
+        while phone.rung.lock().unwrap().is_empty() {
+            assert!(std::time::Instant::now() < until, "it never rang");
+            first.copies.make_calls();
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let sent = sending(&second, "ready", "call-1");
+        while !sent.is_finished() {
+            assert!(
+                std::time::Instant::now() < until,
+                "the message waits for the phone"
+            );
+            first.copies.make_calls();
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert!(sent.join().unwrap().is_ok());
+        assert_eq!(sent_by(&teams), 1);
+        phone.rings.store(false, SeqCst);
+        assert_eq!(until_sent(&w, &up, call).unwrap()["outcome"], "answered");
+        assert_eq!(phone.rung.lock().unwrap().len(), 1);
+    }
 }

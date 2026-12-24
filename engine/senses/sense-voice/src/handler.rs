@@ -326,7 +326,7 @@ impl VoiceHandler {
         }
         self.dialer
             .wait_outcome(&call_sid, deadline)
-            .ok_or_else(|| RpcError::new(code::TERMINAL, "the placed call was forgotten"))
+            .ok_or_else(|| RpcError::new(code::UNCONFIRMED, "the placed call was forgotten"))
     }
 
     /// Sends a caller's words (or the call's connection) to the host as an inbound turn. A
