@@ -1093,6 +1093,7 @@ const V1_ONLY: Partial<Record<OuroCliCommand["kind"], { why: string; run?: strin
   "habit.probe": WAKES,
   "habit.poke": WAKES,
   "task.poke": WAKES,
+  "await.poke": WAKES,
 }
 
 /** Sends an `ouro msg` to an ouro-v2 agent and prints its reply; null when the agent's messages go through the v1 daemon. */

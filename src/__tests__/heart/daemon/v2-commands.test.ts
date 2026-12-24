@@ -211,6 +211,7 @@ describe("commands ouro-v2 does", () => {
     [["habit", "probe", "--agent", "slugger", "--habit", "h", "--no-send"]],
     [["poke", "slugger", "--habit", "h"]],
     [["poke", "slugger", "--task", "t"]],
+    [["poke", "slugger", "--await", "a"]],
   ])("says to ask a v2 agent instead of `ouro %s`, even with v1's daemon up", async (words) => {
     const { deps, run } = cli(home({ ada: "v1", slugger: "v2" }))
     const failed = await run(...words).catch((error: Error) => error)
