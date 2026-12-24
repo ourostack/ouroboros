@@ -31,6 +31,7 @@ pub fn tool_path() -> std::ffi::OsString {
         .map(Into::into),
     );
     dirs.extend(std::env::home_dir().and_then(|home| nvm_bin(&home)));
+    dirs.extend(crate::tools::folder());
     std::env::join_paths(dirs).unwrap_or(path)
 }
 

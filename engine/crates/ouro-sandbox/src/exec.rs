@@ -62,7 +62,9 @@ pub struct Detached {
 /// `cmd` with no confinement, in the daemon's own environment.
 pub(crate) fn unsandboxed(cmd: &CommandSpec) -> Launch {
     let mut command = Command::new(&cmd.program);
-    let path = std::env::var_os("PATH").unwrap_or_else(|| SYSTEM_PATH.into());
+    // With the folders of tools it may lack: a `ffmpeg` this computer has is one the agent can run.
+    let path = std::env::var_os("PATH")
+        .map_or_else(|| SYSTEM_PATH.into(), |_| ouro_core::exec::tool_path());
     command
         .env("PATH", timeout::on_path(path))
         .args(&cmd.args)

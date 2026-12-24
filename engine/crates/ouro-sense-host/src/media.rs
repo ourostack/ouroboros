@@ -43,11 +43,13 @@ pub struct MediaPolicy {
     pub allowed_mimes: Vec<String>,
     /// Hears audio and video attachments before the turn; none means they arrive as attachments only.
     pub transcriber: Option<Arc<dyn Transcriber>>,
-    /// How long to wait before trying again to get what the transcriber needs.
-    pub hear_retry: Duration,
+    /// How long to wait before trying again to get what opening files needs.
+    pub set_up_retry: Duration,
     /// Finds what makes pictures of videos and of images a vision model can't take, or says why
     /// not. Asked for each file, so an ffmpeg installed since the start is found.
     pub ffmpeg: fn() -> Result<Ffmpeg, String>,
+    /// Gets a missing ffmpeg; none where there is none to get.
+    pub get_ffmpeg: Option<fn() -> Result<(), String>>,
 }
 
 impl MediaPolicy {
@@ -78,8 +80,9 @@ impl MediaPolicy {
             .map(String::from)
             .to_vec(),
             transcriber: None,
-            hear_retry: Duration::from_secs(60),
+            set_up_retry: Duration::from_secs(60),
             ffmpeg: || Err("ffmpeg is not set up".into()),
+            get_ffmpeg: None,
         }
     }
 }
@@ -116,7 +119,7 @@ pub enum MediaError {
 
 /// A validated attachment: `original` is always kept; `vlm_safe` says whether it can go to a
 /// vision model unchanged (a normalized variant is the plugin's or a later stage's job).
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct StagedMedia {
     pub handle: String,
     pub mime: String,
@@ -127,6 +130,14 @@ pub struct StagedMedia {
 }
 
 impl StagedMedia {
+    /// Some file of this type.
+    pub(crate) fn of_type(mime: &str) -> Self {
+        Self {
+            mime: mime.into(),
+            ..Self::default()
+        }
+    }
+
     /// What the model reads: the handle, the facts and where the file is.
     pub fn describe(&self) -> String {
         let name = self.name.as_deref().unwrap_or("unnamed");

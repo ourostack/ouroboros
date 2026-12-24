@@ -2,7 +2,8 @@
 //! sheet of frames across it (and its length), an image a vision model refuses (HEIC, or too
 //! big) becomes a JPEG. The original stays where it was staged; the agent gets its path too.
 
-use crate::transcribe::{run, tool_dirs};
+use crate::transcribe::run;
+use ouro_core::tools::Tools;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -30,24 +31,20 @@ pub struct Ffmpeg {
 }
 
 impl Ffmpeg {
-    /// Finds `ffmpeg` and `ffprobe` on `PATH` or where Homebrew puts them, or says what's missing.
+    /// Finds `ffmpeg` and `ffprobe` where this computer keeps its tools, or says what's missing.
     pub fn discover() -> Result<Self, String> {
-        Self::discover_in(&tool_dirs())
-    }
-
-    /// [`Self::discover`] looking only in `dirs`.
-    pub fn discover_in(dirs: &[PathBuf]) -> Result<Self, String> {
-        let find = |name: &str| {
-            dirs.iter()
-                .map(|d| d.join(name))
-                .find(|p| p.is_file())
-                .ok_or(format!("{name} is not installed"))
-        };
+        let tools = Tools::of_this_computer();
         Ok(Self {
-            ffmpeg: find("ffmpeg")?,
-            ffprobe: find("ffprobe")?,
+            ffmpeg: tools.find("ffmpeg")?,
+            ffprobe: tools.find("ffprobe")?,
             timeout: Duration::from_secs(120),
         })
+    }
+
+    /// Downloads what [`Self::discover`] misses.
+    pub fn get() -> Result<(), String> {
+        let tools = Tools::of_this_computer();
+        tools.get("ffmpeg").and_then(|()| tools.get("ffprobe"))
     }
 
     /// How long the file plays, in seconds.
@@ -101,6 +98,18 @@ impl Ffmpeg {
             _ => Err("ffmpeg wrote no picture".into()),
         }
     }
+}
+
+/// `image` as a JPEG no bigger than 1600 pixels a side, made by macOS itself. ffmpeg would show
+/// one corner of an iPhone's photo: HEIC stores it in tiles, and ffmpeg 8 takes the first.
+pub fn still_on_mac(image: &Path) -> Result<Vec<u8>, String> {
+    let work = scratch()?;
+    let out = work.path().join("picture.jpg");
+    let mut args = os(&["-l", "JavaScript", "-e", include_str!("still.js")]);
+    args.extend([image.into(), out.clone().into()]);
+    let osascript = Path::new("/usr/bin/osascript");
+    run(osascript, &args, Duration::from_secs(120), work.path()).map_err(|f| f.0)?;
+    std::fs::read(&out).map_err(|e| format!("macOS wrote no picture: {e}"))
 }
 
 fn scratch() -> Result<tempfile::TempDir, String> {
