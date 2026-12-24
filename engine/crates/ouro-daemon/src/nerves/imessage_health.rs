@@ -961,7 +961,7 @@ pub fn runtime_diagnostics(
                 named.join(", ")
             ),
             RepairActor::AgentRunnable,
-            "read the failed runs with `list_scheduled_tasks` (or `arc_query` on `habit_receipts`), fix `habits/<id>.md` or the lane's provider, then check it with `run_habit_now`; set `status: paused` in the habit's frontmatter to stop it until it is fixed",
+            "read a habit's last run with `list_scheduled_tasks` and its `id` (or `arc_query` on `habit_receipts`), fix `habits/<id>.md` or the lane's provider, then check it with `run_habit_now`; set `status: paused` in the habit's frontmatter to stop it until it is fixed",
         ));
     }
     out

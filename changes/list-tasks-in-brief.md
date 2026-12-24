@@ -1,0 +1,1 @@
+On `ouro-v2`, `list_scheduled_tasks` shows each task, watch and habit in brief: the start of its prompt or command, its next run, how it last went, and for a watch how many wakes it has left and when it expires. `id` shows one task or habit whole, with its latest receipt.
