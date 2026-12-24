@@ -4,6 +4,7 @@ const { execSync } = require("child_process")
 const path = require("path")
 const fs = require("fs")
 const semver = require("semver")
+const { isDeepStrictEqual } = require("util")
 
 const { validateChangelog } = require("./changelog-gate.cjs")
 const {
@@ -43,6 +44,8 @@ function parseArgs(argv) {
   return options
 }
 
+// npm 11 and older install from npm-shrinkwrap.json. npm 12, GitHub's security alerts and worktree-bootstrap.cjs read
+// package-lock.json. The two must be the same, or they describe versions someone else isn't running.
 function assessLockfileVersionSync(cliVersion, packageLock, shrinkwrap) {
   const records = [
     ["package-lock.json", packageLock],
@@ -54,6 +57,7 @@ function assessLockfileVersionSync(cliVersion, packageLock, shrinkwrap) {
       ? []
       : [`${label} must match @ouro.bot/cli version ${cliVersion}`]
   })
+  if (!isDeepStrictEqual(packageLock, shrinkwrap)) mismatches.push("package-lock.json must be a copy of npm-shrinkwrap.json: cp npm-shrinkwrap.json package-lock.json")
   return mismatches.length === 0
     ? { ok: true, message: `lockfile versions aligned (${cliVersion})` }
     : { ok: false, message: mismatches.join("\n") }

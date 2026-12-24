@@ -269,6 +269,15 @@ describe("release-preflight", () => {
     ).ok).toBe(false)
   })
 
+  it("requires package-lock.json to be a copy of npm-shrinkwrap.json", () => {
+    const lock = (axios: string) => ({ version: "1.0.0", packages: { "": { version: "1.0.0" }, "node_modules/axios": { version: axios } } })
+    expect(assessLockfileVersionSync("1.0.0", lock("1.23.0"), lock("1.23.0")).ok).toBe(true)
+    expect(assessLockfileVersionSync("1.0.0", lock("1.20.0"), lock("1.23.0"))).toEqual({
+      ok: false,
+      message: "package-lock.json must be a copy of npm-shrinkwrap.json: cp npm-shrinkwrap.json package-lock.json",
+    })
+  })
+
   it("requires a value for --base-ref", () => {
     expect(() => parseArgs(["--base-ref"])).toThrow("--base-ref requires a value")
   })
