@@ -1,0 +1,2 @@
+- `ouro-v2 auth` now tells the agent's running daemon when it stores or removes a credential, so the next turn uses the new one without a restart. Its answer says whether the daemon took it, isn't running, or needs a restart.
+- `ouro-v2 auth --provider github-copilot --from-vault` replaces this machine's copy with the one in the agent's vault, after a sign-in on another machine or with `ouro auth`.
