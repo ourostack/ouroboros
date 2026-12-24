@@ -155,6 +155,8 @@ struct Job {
     steer: Option<String>,
     /// How long ago it was sent, when a restart or an outage kept it waiting.
     waited: Option<String>,
+    /// Whether the saved steps of the turn it joined are known to hold it.
+    saved: bool,
     /// What its attachments hold, once read (see [`Host::read_files`]), in the same order.
     files: Vec<Arc<OnceLock<FileRead>>>,
     /// The quick burst it can be part of: any (empty) for what can steer; for a replay, the turn
@@ -275,8 +277,6 @@ struct Turn {
 struct Mailbox {
     token: CancelToken,
     steers: Vec<Option<Job>>,
-    /// How many of `steers`, from the first, the turn's saved steps are known to hold.
-    saved: usize,
 }
 
 /// Guidance a turn never saw when its mailbox closed.
@@ -411,7 +411,6 @@ impl Conv {
         self.turn.mailbox = Some(Mailbox {
             token,
             steers: Vec::new(),
-            saved: 0,
         });
         self.join(ck)
     }
@@ -1053,6 +1052,7 @@ impl Host {
             key: key.clone(),
             steer: self.steer_guidance(&params),
             waited: None,
+            saved: false,
             files: unread_files(&params),
             burst: None,
             at: Instant::now(),
@@ -1106,7 +1106,6 @@ impl Host {
             return;
         };
         let read = (mailbox.steers.len()).saturating_sub(mailbox.token.steering_len());
-        mailbox.saved = mailbox.saved.saturating_sub(read);
         for job in mailbox.steers.drain(..read).flatten() {
             if job.is_handed() {
                 let _ = self.inner.store.complete_turn(&job.key);
@@ -1122,15 +1121,20 @@ impl Host {
             let mut convs = lock(&self.inner.convs);
             let mut turns = convs.values_mut().map(|conv| &mut conv.turn);
             let turn = turns.find(|turn| turn.key == turn_key);
-            let Some(mailbox) = turn.and_then(|turn| turn.mailbox.as_mut()) else {
+            let Some(turn) = turn else {
                 return;
             };
-            let read = (mailbox.steers.len()).saturating_sub(mailbox.token.steering_len());
-            let new = mailbox.steers.iter().take(read).skip(mailbox.saved);
-            let new = new.flatten().filter(|job| !job.is_handed());
-            let new = new.map(|job| job.key.clone()).collect();
-            mailbox.saved = read;
-            new
+            let steers = turn.mailbox.iter_mut().flat_map(|mailbox| {
+                let read = (mailbox.steers.len()).saturating_sub(mailbox.token.steering_len());
+                mailbox.steers.iter_mut().take(read).flatten()
+            });
+            let read = turn.absorbed.iter_mut().chain(steers);
+            let new = read.filter(|job| !job.saved && !job.is_handed());
+            new.map(|job| {
+                job.saved = true;
+                job.key.clone()
+            })
+            .collect()
         };
         for key in read {
             let _ = self.inner.store.join_turn(turn_key, &key, self.now());
@@ -1747,6 +1751,7 @@ impl Host {
             params: p,
             steer,
             waited: None,
+            saved: false,
             bound_approval: match bound_approval {
                 Some(binding) => IngressApprovalContext::Open(binding),
                 None => IngressApprovalContext::NoneOpen,
@@ -5135,6 +5140,7 @@ impl Host {
             key: t.inbound_key,
             steer,
             waited,
+            saved: false,
             files: unread_files(&params),
             params,
             burst: None,
