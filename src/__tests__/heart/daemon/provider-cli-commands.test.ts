@@ -1367,7 +1367,7 @@ describe("provider CLI command parsing", () => {
     expect(() => parseOuroCommand(["check", "--agent", "Slugger"]))
       .toThrow("ouro check [--agent <name>]")
     expect(() => parseOuroCommand(["status", "--agent", "Slugger", "extra"]))
-      .toThrow("ouro status --agent <name>")
+      .toThrow("ouro status [--agent <name>] [--json]")
   })
 })
 
