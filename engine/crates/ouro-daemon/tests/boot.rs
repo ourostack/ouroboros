@@ -131,6 +131,53 @@ fn this_machine_takes_the_vaults_copy_and_leaves_the_vault_alone() {
     }
 }
 
+/// A keychain that can't be written, as on a Linux host with no Secret Service.
+struct ReadOnlyKeychain(Result<Option<&'static str>, &'static str>);
+
+impl ouro_daemon::KeychainBackend for ReadOnlyKeychain {
+    fn get(&self, _: &str, _: &str) -> Result<Option<String>, String> {
+        self.0.map(|held| held.map(Into::into)).map_err(Into::into)
+    }
+    fn set(&self, _: &str, _: &str, _: &str) -> Result<(), String> {
+        Err("no keychain here".into())
+    }
+    fn delete(&self, _: &str, _: &str) -> Result<(), String> {
+        Ok(())
+    }
+    fn backend_name(&self) -> &'static str {
+        "test"
+    }
+}
+
+#[test]
+fn the_vaults_copy_is_used_where_the_keychain_cannot_be_written() {
+    let manager = |keychain| {
+        CredentialManager::new("no-keychain", Arc::new(SecretRedactor::new()))
+            .with_keychain(Arc::new(ReadOnlyKeychain(keychain)))
+            .with_provider_vault(Arc::new(|| {
+                Ok(Some(
+                    r#"{"token":"gho_synthetic_vault"}"#.to_string().into(),
+                ))
+            }))
+    };
+    for no_copy in [Ok(None), Err("no keychain here")] {
+        assert!(matches!(
+            manager(no_copy).store_from_provider_vault("github-copilot"),
+            Ok(CredentialSource::Vault)
+        ));
+        // The daemon, a process of its own, finds the same one.
+        let found = manager(no_copy).resolve("github-copilot", &CredentialLookup::default());
+        assert!(found.unwrap().secret.contains("gho_synthetic_vault"));
+    }
+    // One it still holds would win over the vault, so this must not answer that the new one is used.
+    #[cfg(not(windows))]
+    assert!(
+        manager(Ok(Some("gho_synthetic_old")))
+            .store_from_provider_vault("github-copilot")
+            .is_err()
+    );
+}
+
 /// A keychain whose credential is replaced, and the daemon told, while its first read is running.
 #[derive(Default)]
 struct ReplacedMidRead {
