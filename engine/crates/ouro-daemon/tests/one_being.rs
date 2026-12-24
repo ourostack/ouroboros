@@ -907,7 +907,7 @@ fn an_ask_says_what_is_live_on_its_card_and_what_nothing_will_wake() {
         d.run_turn(&req, &model).unwrap();
         turn_context(&model.0.lock().unwrap().pop().unwrap())
     };
-    let idle = "- on this machine, nothing is set to wake me for these and no session or task on them is running (a lane elsewhere shows only once a watch names its card, so look before starting one): ";
+    let idle = "- nothing I can see is set to wake me for these, and no session or task on this machine is running on them (a lane elsewhere shows only once a watch names its card, so look before starting one): ";
 
     // A card's name inside a longer one, and a watch that is over, are not work on it.
     task(
@@ -923,7 +923,7 @@ fn an_ask_says_what_is_live_on_its_card_and_what_nothing_will_wake() {
         "{seen}"
     );
     let line = format!(
-        "{idle}site/film (ended, with nothing set to wake them: look 1h ago, without a word); site/launch (ended, with nothing set to wake them: posters 1h ago, without a word)"
+        "{idle}site/film (ended, and no watch or task names them: look 1h ago, without a word); site/launch (ended, and no watch or task names them: posters 1h ago, without a word)"
     );
     assert!(seen.contains(&line), "{seen}");
 
@@ -942,8 +942,8 @@ fn an_ask_says_what_is_live_on_its_card_and_what_nothing_will_wake() {
     );
     let seen = board(Trust::Family);
     for line in [
-        "- on site/film (\"The script session ended. Read card site/film.\" wakes me; ended, with nothing set to wake them: look 2h ago, without a word)",
-        "- on site/launch (\"Ring the venue\" wakes me in 3h; ended, with nothing set to wake them: posters 2h ago, without a word)",
+        "- on site/film (\"The script session ended. Read card site/film.\" wakes me; ended, and no watch or task names them: look 2h ago, without a word)",
+        "- on site/launch (\"Ring the venue\" wakes me in 3h; ended, and no watch or task names them: posters 2h ago, without a word)",
     ] {
         assert!(seen.contains(line), "{seen}");
     }
@@ -998,7 +998,7 @@ fn an_ask_says_what_is_live_on_its_card_and_what_nothing_will_wake() {
             {"type": "tool_use", "id": "2", "name": "rest", "input": {"reason": "sent it"}}]},
     ]);
     write(&root, "state/sessions/look.history.json", &sent.to_string());
-    assert!(board(Trust::Family).contains("wake them: look 7h ago)"));
+    assert!(board(Trust::Family).contains("names them: look 7h ago)"));
 
     // One that runs shows from its first step, though it began before the ask and has no history.
     let (model, started, release) = drafting();

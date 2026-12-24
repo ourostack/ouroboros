@@ -75,6 +75,11 @@ pub(crate) fn card_field(card: &str, name: &str) -> String {
     value.trim().trim_matches(['\'', '"']).to_string()
 }
 
+/// Whether `id` is a card on one of the desks that was not cancelled.
+pub(crate) fn is_card(arc: &ArcStore, bundle_root: &Path, id: &str) -> bool {
+    id.contains('/') && !matches!(keeper(arc, bundle_root, id), Keeper::Gone(_))
+}
+
 /// Reads `kept_by`: a desk card as `track/slug`, archived or not, or the id of a scheduled task
 /// that sends to a chat, whose run counts only once the message is delivered.
 pub(crate) fn keeper(arc: &ArcStore, bundle_root: &Path, kept_by: &str) -> Keeper {
