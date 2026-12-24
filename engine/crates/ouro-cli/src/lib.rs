@@ -3416,13 +3416,15 @@ const DESK_AT_START: Duration = Duration::from_secs(10);
 const UP_ANSWERS: Duration = DESK_AT_START.saturating_add(Duration::from_secs(15));
 
 /// Gets Node, which Desk and many tool servers run on, if this computer lacks it, makes the agent's
-/// own desk and fetches the Desk this build pins, before a daemon starts. The daemon starts without
+/// own desk, and fetches the Desk this build pins and the plugins the agent names, before a daemon starts. The daemon starts without
 /// them when that takes longer than `limit` or fails. Node is tried until it comes, and the servers
 /// that wait for it then start; a Desk that comes late serves the next daemon.
 fn prepare_desk(daemon: &Daemon, limit: Duration) {
     /// As long as a voice note's or a video's tools wait (`MediaPolicy::set_up_retry`).
     const TRY_AGAIN: Duration = Duration::from_secs(60);
-    let home = user_home_dir().filter(|_| daemon.bundle().agent.desk);
+    let home = user_home_dir();
+    let agent = &daemon.bundle().agent;
+    let (desk, plugins) = (agent.desk, agent.plugins.clone());
     let own = daemon.bundle().root().join("desk");
     let (done, fetched) = std::sync::mpsc::channel();
     let node_done = done.clone();
@@ -3441,8 +3443,12 @@ fn prepare_desk(daemon: &Daemon, limit: Duration) {
     });
     std::thread::spawn(move || {
         let _ = done.send(home.map_or(Ok(()), |home| {
-            std::fs::create_dir_all(&own).map_err(|e| format!("{}: {e}", own.display()))?;
-            ouro_daemon::hands::desk::fetch(&home)
+            use ouro_daemon::hands::desk;
+            if desk {
+                std::fs::create_dir_all(&own).map_err(|e| format!("{}: {e}", own.display()))?;
+                desk::fetch(&home)?;
+            }
+            desk::fetch_plugins(&home, &plugins)
         }));
     });
     let until = Instant::now() + limit;
