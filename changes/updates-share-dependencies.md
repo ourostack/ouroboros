@@ -1,0 +1,3 @@
+An `ouro` update no longer runs npm when the new release needs the same dependencies as an installed version, which is almost every update. It downloads the release, checks it against its published digest and hard-links the dependencies already there, so a small device keeps its memory for its other work and a version adds about 30 MB to the disk instead of 90 MB. When dependencies did change, npm installs without running install scripts, which compiled nothing and doubled the writes.
+
+Ouro keeps as many versions on disk as `--keep-versions` says, also while an installed update waits for memory to switch to it. A newer release replaces the waiting one instead of joining it. If the version `ouro rollback` returns to had to make room, `ouro rollback` downloads it again.

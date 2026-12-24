@@ -114,6 +114,21 @@ describe("ouro rollback: execution", () => {
     expect(result).toContain("rolled back to 0.1.0-alpha.74")
   })
 
+  it("downloads the previous version again when a waiting update took its place", async () => {
+    const deps = makeDeps({
+      getPreviousCliVersion: vi.fn(() => "0.1.0-alpha.79"),
+      listCliVersions: vi.fn(() => ["0.1.0-alpha.80", "0.1.0-alpha.81"]),
+      installCliVersion: vi.fn(async () => {}),
+      activateCliVersion: vi.fn(),
+      sendCommand: vi.fn(async () => ({ ok: true, message: "stopped" })),
+    })
+
+    await runOuroCli(["rollback"], deps)
+
+    expect(deps.installCliVersion).toHaveBeenCalledWith("0.1.0-alpha.79")
+    expect(deps.activateCliVersion).toHaveBeenCalledWith("0.1.0-alpha.79")
+  })
+
   it("skips install when specific version is already cached", async () => {
     const deps = makeDeps({
       listCliVersions: vi.fn(() => ["0.1.0-alpha.74", "0.1.0-alpha.80"]),

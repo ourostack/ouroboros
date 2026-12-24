@@ -5,8 +5,8 @@ import { emitNervesEvent } from "../../nerves/runtime"
 /**
  * This machine's choice about unattended updates where no launchd agent runs
  * them (Linux). Off unless a person turns it on with `ouro self-update enable`:
- * on a small device an install (npm, about 230 MB peak and a full copy on
- * disk) competes with everything else the device runs.
+ * on a small device an install (with npm, about 170 MB peak and a full copy
+ * on disk) competes with everything else the device runs.
  */
 export interface HostSelfUpdateConfig {
   schemaVersion: 1
@@ -17,7 +17,7 @@ export interface HostSelfUpdateConfig {
   minMemAvailableMb: number
   /** Disk to leave free beyond the new version and its 64 MiB headroom. */
   reserveMb: number
-  /** Installed versions to keep after an update (current and previous always stay). Absent means the default, 5. */
+  /** Installed versions to keep after an update in all (at least current and one more). Absent means the default, 5. */
   keepVersions?: number
 }
 
@@ -74,7 +74,7 @@ export function renderHostSelfUpdateConfig(config: HostSelfUpdateConfig | null):
     `  install: ${config.lean ? "lean (no optional dependencies)" : "full"}, at the lowest CPU and I/O priority`,
     `  waits while MemAvailable is below ${config.minMemAvailableMb} MB`,
     `  keeps ${config.reserveMb} MB free beyond the new version and its 64 MiB headroom`,
-    `  keeps the newest ${config.keepVersions ?? DEFAULT_SELF_UPDATE_KEEP_VERSIONS} versions (current and previous always); when an install would not fit, first removes all but current and previous`,
+    `  keeps ${config.keepVersions ?? DEFAULT_SELF_UPDATE_KEEP_VERSIONS} versions, current and previous first; when an install would not fit, first removes all but current and previous`,
   ].join("\n")
 }
 

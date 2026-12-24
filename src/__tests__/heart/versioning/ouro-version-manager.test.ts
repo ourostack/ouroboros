@@ -388,9 +388,8 @@ describe("ouro-version-manager", () => {
       const { selectVersionsToPrune } = await import("../../../heart/versioning/ouro-version-manager")
       const installed = ["0.1.0-alpha.1", "0.1.0-alpha.2", "0.1.0-alpha.3", "0.1.0-alpha.4", "0.1.0-alpha.5"]
       const result = selectVersionsToPrune(installed, { current: "0.1.0-alpha.1", previous: null }, 2)
-      // Top 2 are alpha.5 and alpha.4. alpha.1 is preserved because it's current.
-      // Delete: alpha.2, alpha.3
-      expect(new Set(result)).toEqual(new Set(["0.1.0-alpha.2", "0.1.0-alpha.3"]))
+      // alpha.1 is current; the one place left goes to the newest, alpha.5.
+      expect(new Set(result)).toEqual(new Set(["0.1.0-alpha.2", "0.1.0-alpha.3", "0.1.0-alpha.4"]))
       expect(result).not.toContain("0.1.0-alpha.1")
     })
 
@@ -398,11 +397,23 @@ describe("ouro-version-manager", () => {
       const { selectVersionsToPrune } = await import("../../../heart/versioning/ouro-version-manager")
       const installed = ["0.1.0-alpha.1", "0.1.0-alpha.2", "0.1.0-alpha.3", "0.1.0-alpha.4", "0.1.0-alpha.5"]
       const result = selectVersionsToPrune(installed, { current: "0.1.0-alpha.5", previous: "0.1.0-alpha.1" }, 2)
-      // Top 2: alpha.5, alpha.4. alpha.5 = current. alpha.1 = previous. All protected.
-      // Delete: alpha.2, alpha.3
-      expect(new Set(result)).toEqual(new Set(["0.1.0-alpha.2", "0.1.0-alpha.3"]))
+      // alpha.5 = current. alpha.1 = previous. They fill both places.
+      expect(new Set(result)).toEqual(new Set(["0.1.0-alpha.2", "0.1.0-alpha.3", "0.1.0-alpha.4"]))
       expect(result).not.toContain("0.1.0-alpha.1")
       expect(result).not.toContain("0.1.0-alpha.5")
+    })
+  })
+
+  describe("selectVersionsToPrune while an update waits for its switch", () => {
+    it("keeps no more versions than asked: a newer release replaces the waiting one, and the previous one goes last", async () => {
+      const { selectVersionsToPrune } = await import("../../../heart/versioning/ouro-version-manager")
+      const installed = ["0.1.0-alpha.2798", "0.1.0-alpha.2810", "0.1.0-alpha.2814", "0.1.0-alpha.2816"]
+      const links = { current: "0.1.0-alpha.2810", previous: "0.1.0-alpha.2798" }
+      const waiting = { ...links, waiting: "0.1.0-alpha.2816" }
+      expect(selectVersionsToPrune(installed, waiting, 2)).toEqual(["0.1.0-alpha.2798", "0.1.0-alpha.2814"])
+      expect(selectVersionsToPrune(installed, waiting, 3)).toEqual(["0.1.0-alpha.2814"])
+      // Making room for an install keeps the way back.
+      expect(selectVersionsToPrune(installed, links, 0)).toEqual(["0.1.0-alpha.2814", "0.1.0-alpha.2816"])
     })
   })
 
@@ -448,6 +459,11 @@ describe("ouro-version-manager", () => {
         readlinkSync: vi.fn().mockReturnValue("/Users/test/.ouro-cli/versions/0.1.0-alpha.2"),
         rmSync: rmSync as any,
       })
+
+      // With no version removed, nothing in it is stale.
+      const kept: string[] = []
+      pruneOldVersions(5, { homeDir: "/Users/test", readdirSync: vi.fn(() => []) as any, readlinkSync: vi.fn(() => ""), rmSync: (p) => { kept.push(String(p)) } })
+      expect(kept).toEqual([])
 
       const removed: string[] = []
       prune((p) => { removed.push(p) })
