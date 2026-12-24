@@ -396,7 +396,7 @@ fn a_busy_peer_is_told_again_and_one_that_refuses_is_not() {
             .to_string()
             .replace(r#""$ID""#, "$ID")
     };
-    let (busy, refused) = (no(code::BACKPRESSURE.into()), no(-32003));
+    let (busy, refused) = (no(code::BACKPRESSURE), no(-32003));
     let script = vec![(200, &*busy), (200, &*refused), (200, &*refused)];
     let (url, asked) = crate::delivery::peer(script);
     let mut cfg = knowing(&Bundle::new(&them.did, "family"), &them.did, &url);
