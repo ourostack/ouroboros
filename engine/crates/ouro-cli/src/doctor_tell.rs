@@ -15,6 +15,7 @@
 
 use crate::doctor_fleet::{INFRA, Member, Owner, REPAIRED};
 use crate::doctor_report::{Line, PEER_DARK};
+use crate::{ControlClient, Reached};
 use ouro_daemon::senses::peers;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -378,8 +379,11 @@ pub(crate) fn send(
     text: &str,
 ) -> Result<(), String> {
     let root = target_of(target, members)?.local_root(Some(home));
-    let (_, client) =
-        crate::live_client_for(&root).ok_or_else(|| format!("{target}'s daemon isn't running"))?;
+    let client = match Reached::look(&root, ControlClient::DEFAULT_READ_TIMEOUT) {
+        Reached::Live(_, client) => client,
+        Reached::Silent(_, why) => return Err(format!("{target} can't be told yet: {why}")),
+        Reached::Gone => return Err(format!("{target}'s daemon isn't running")),
+    };
     // The message would wait too, and each run would leave another. The next run after tells it.
     let waits = client.status()?["credential_waits"].take();
     if waits.as_array().is_some_and(|w| !w.is_empty()) {
