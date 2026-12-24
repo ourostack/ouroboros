@@ -5075,8 +5075,13 @@ mod only_one_has {
         let imsg = std::os::unix::net::UnixListener::bind(folder.join("imsg.sock")).unwrap();
         let photo = w.dir.path().join("skis.heic");
         std::fs::write(&photo, "two skis").unwrap();
+        let film = w.dir.path().join("film.mov");
+        std::fs::File::create(&film)
+            .and_then(|f| f.set_len(75 * 1024 * 1024))
+            .unwrap();
         let sent = json!({"created_at": "T1", "sender": "Pat", "attachments": [
             {"transfer_name": "gone.heic", "missing": true},
+            {"transfer_name": "film.mov", "original_path": film},
             {"transfer_name": "skis.heic", "original_path": photo},
         ]});
         std::thread::spawn(move || {
@@ -5113,10 +5118,34 @@ mod only_one_has {
             list.contains("gone.heic: gone from this Mac's Messages\n"),
             "{list}"
         );
+        assert!(list.contains("film.mov: too large to bring over"), "{list}");
         assert_ne!(Path::new(brought), w.dir.path().join("skis.heic"));
         assert!(brought.ends_with("0-skis.heic"), "{brought}");
         assert_eq!(std::fs::read_to_string(brought).unwrap(), "two skis");
         std::fs::remove_dir_all(Path::new(brought).parent().unwrap()).unwrap();
+        // Nor when the machine that asked goes away first.
+        let asked = asks(&second, "read_chat", json!({"chat": 7, "files": "all"}));
+        let left = loop {
+            let left = left_of_calls(&w);
+            if !left.is_empty() {
+                break left;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        let _ = until_sent(&w, &up, asked);
+        let [sha, _, call] = left.split_whitespace().collect::<Vec<_>>()[..] else {
+            panic!("{left}")
+        };
+        for at in [call, &call.replace("calls", "files")] {
+            let put = Command::new("git")
+                .args(["update-ref", at, sha])
+                .current_dir(w.dir.path().join("remote.git"))
+                .status();
+            assert!(put.unwrap().success());
+        }
+        w.pass(8 * MINUTE, &up);
+        first.copies.make_calls();
+        assert_eq!(left_of_calls(&w), "");
         // What the reader says of a chat it doesn't have is about that machine.
         let asked = asks(&second, "read_chat", json!({"chat": "book club"}));
         let why = until_sent(&w, &up, asked).unwrap_err();
