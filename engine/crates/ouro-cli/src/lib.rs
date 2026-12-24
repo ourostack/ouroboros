@@ -317,7 +317,7 @@ const COMMANDS: &[Command] = &[
     Command {
         name: "restart",
         aliases: &[],
-        summary: "Restart the daemon and its senses under launchd, on the binaries and settings now on disk; safe to run from inside the agent, whose running turns go on after it",
+        summary: "Restart the daemon and its senses on the binaries and settings now on disk; safe to run from inside an agent launchd runs, whose running turns go on after it",
         effect: AxEffect::Private,
         read_only: false,
         protocol: false,
