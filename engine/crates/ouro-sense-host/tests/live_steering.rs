@@ -1408,6 +1408,8 @@ fn a_message_in_a_turns_saved_steps_is_its_own_until_it_ends_without_an_answer()
                     g.pass();
                     assert_eq!(req.cancel.take_steering(), ["two"]);
                     g.pass();
+                    assert_eq!(req.cancel.take_steering(), ["three"]);
+                    g.pass();
                 }
                 match answers {
                     true => TurnReply::Text("both".into()),
@@ -1421,20 +1423,29 @@ fn a_message_in_a_turns_saved_steps_is_its_own_until_it_ends_without_an_answer()
             |_| {},
         );
         let (client, _rec) = connected(&rig, text_caps());
-        let (one, two) = ("chat:chat-dm:k1", "chat:chat-dm:k2");
-        let joined = || rig.store.joined_turn(two).unwrap();
+        let [one, two, three] = ["k1", "k2", "k3"].map(|id| format!("chat:chat-dm:{id}"));
+        let joined = |key: &str| rig.store.joined_turn(key).unwrap();
         client.send_inbound(&dm("k1", "one")).unwrap();
         gate.wait_reached(1);
         client.send_inbound(&dm("k2", "two")).unwrap();
-        rig.host.turn_saved(one);
-        assert_eq!(joined(), None, "the turn hasn't read it yet");
+        rig.host.turn_saved(&one);
+        assert_eq!(joined(&two), None, "the turn hasn't read it yet");
         gate.release();
         gate.wait_reached(2);
-        rig.host.turn_saved(one);
-        assert_eq!(joined().as_deref(), Some(one));
+        rig.host.turn_saved(&one);
+        assert_eq!(joined(&two).as_ref(), Some(&one));
+        client.send_inbound(&dm("k3", "three")).unwrap();
+        gate.release();
+        gate.wait_reached(3);
+        // The turn answers with `send_message` before its steps are saved.
+        rig.host.turn_wrote("chat-dm:c1");
+        rig.host.turn_saved(&one);
+        assert_eq!(joined(&three).as_ref(), Some(&one));
         gate.release();
         assert!(rig.host.wait_idle(T));
-        assert_eq!(joined().is_some(), answers);
+        for key in [&two, &three] {
+            assert_eq!(joined(key).is_some(), answers);
+        }
         client.shutdown();
     }
 }
