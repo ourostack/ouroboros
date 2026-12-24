@@ -49,7 +49,7 @@ use std::time::{Duration, Instant};
 use zeroize::Zeroizing;
 
 mod calls;
-pub use calls::{Call, For, NoReceipt};
+pub use calls::{Call, For, NoReceipt, SessionMachine};
 
 const REFS: &str = "refs/ouro/copies/";
 const MINUTE: u64 = 60_000;

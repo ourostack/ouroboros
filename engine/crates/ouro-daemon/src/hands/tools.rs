@@ -21,10 +21,10 @@ use crate::hands::mcp_client::McpClientTools;
 use crate::hands::memory_tools::MemoryTools;
 use crate::hands::messages::MessagesTools;
 use crate::hands::outbound_record::{OutboundRecorder, Sent, SessionRecord, note_read, sent_text};
-use crate::heart::copies::For;
+use crate::heart::copies::{Copies, For, SessionMachine, same_chat};
 use crate::heart::monitors::OwnJobs;
 use crate::heart::schedule_tools::{HabitRunnerSlot, ScheduleTools};
-use crate::proprioception::now_board::Labels;
+use crate::proprioception::now_board::{Labels, SEVERAL, is_part};
 use crate::proprioception::receipts;
 use crate::proprioception::steering::Steering;
 use child_registry::{ChildRegistry, ended};
@@ -89,7 +89,7 @@ pub struct RuntimeIntrospection {
 }
 
 /// The agent's other machines, filled once the daemon knows of them.
-pub type CopiesSlot = Arc<std::sync::OnceLock<Arc<crate::heart::copies::Copies>>>;
+pub type CopiesSlot = Arc<std::sync::OnceLock<Arc<Copies>>>;
 
 pub struct DaemonTools {
     desk: DeskRecord,
@@ -204,6 +204,19 @@ enum Found {
     There(Value),
 }
 
+/// What the agent's other machines said of a session.
+#[derive(Default)]
+struct Asked<'a> {
+    /// Those that have it, by id and name, each with what it said.
+    has: Vec<((&'a str, &'a str), Value)>,
+    /// What those that don't have it said.
+    said: Vec<String>,
+    /// Which couldn't be asked or didn't answer, and why.
+    unasked: Vec<String>,
+    /// One of those may have got the call all the same.
+    maybe: bool,
+}
+
 /// A machine, by name, and when a session was last active there.
 fn active_on(name: &str, at_ms: u64) -> Value {
     json!({"on": name, "last_active": crate::format_utc_iso8601(at_ms)})
@@ -279,10 +292,75 @@ impl DaemonTools {
         }
     }
 
+    /// Uses `tool` with `input` on each of `others`.
+    fn ask_each<'a>(
+        copies: &Copies,
+        others: &'a [SessionMachine],
+        tool: For,
+        input: &Value,
+        ctx: &ToolContext,
+        cancel: &CancelToken,
+    ) -> Asked<'a> {
+        let mut asked = Asked::default();
+        for other in others {
+            if let Some(why) = &other.cant {
+                let why = format!("{} can't be asked: {why}", other.name);
+                asked.unasked.push(why);
+                continue;
+            }
+            let to = (other.machine.as_str(), other.name.as_str());
+            match copies.in_session_on(tool, to, "", &ctx.session_id, ctx.trust, input, cancel) {
+                Ok(out) => asked.has.push((to, out)),
+                Err(e) if e.said => asked.said.push(e.why),
+                Err(e) => {
+                    asked.maybe = true;
+                    asked.unasked.push(e.why);
+                }
+            }
+        }
+        asked
+    }
+
+    /// Why a note isn't left in `id`, on the machine `on`, that `asked` is only part of: another
+    /// machine has a session it fits too, or may have.
+    fn fits_another(asked: &str, on: &str, id: &str, others: &Asked) -> Option<String> {
+        // Another machine may write the same chat's id its own way.
+        let chat = |id: &str| {
+            (
+                id.split(':').next().map(str::to_string),
+                same_chat(id).to_string(),
+            )
+        };
+        let elsewhere = others.has.iter().filter_map(|((_, name), out)| {
+            let other = out["session"].as_str()?;
+            (chat(other) != chat(id)).then(|| format!("`{other}` on {name}"))
+        });
+        let mut fits = vec![format!("`{id}` on {on}")];
+        fits.extend(elsewhere);
+        let several = others.said.iter().filter(|said| said.contains(SEVERAL));
+        let several: Vec<&str> = several.map(String::as_str).collect();
+        if fits.len() > 1 || !several.is_empty() {
+            let more: String = several.iter().map(|said| format!("\n{said}")).collect();
+            return Some(format!(
+                "Not steered: `{asked}` fits {}. Give the whole id.{more}",
+                fits.join(" and ")
+            ));
+        }
+        (!others.unasked.is_empty()).then(|| {
+            format!(
+                "Not steered: `{asked}` fits {}, and whether it fits another session isn't known: \
+                 {}. Give the whole id.",
+                fits[0],
+                others.unasked.join("; ")
+            )
+        })
+    }
+
     /// Where the session `asked` names is, and what came of `tool` if that is another machine.
     /// `found` is what it names here. A chat is where its sense is; any other session is looked
     /// for here, and then on each other machine, unless `input` says `on` which. Of one that
-    /// several ran, the newest is read, and none is steered.
+    /// several ran, the newest is read, and none is steered. Nor is one that is named by a part of
+    /// its id that fits another.
     fn find_session(
         &self,
         tool: For,
@@ -312,14 +390,32 @@ impl DaemonTools {
         let named = found.as_ref().map_or(asked, |(id, _)| id);
         let sense = named.split([':', ' ']).next().unwrap_or_default();
         let sense = sense.to_lowercase();
-        if host.as_ref().is_some_and(|h| h.is_connected(&sense)) {
-            return here(found?, None);
-        }
         let mut input = input.clone();
         let on = input.as_object_mut().and_then(|i| i.remove("on"));
         let on = on.as_ref().and_then(Value::as_str).map(str::trim);
         let on = on.filter(|on| !on.is_empty());
         let (from, trust) = (&ctx.session_id, ctx.trust);
+        let unread = || {
+            let why = "what another of your machines says can't be read here".to_string();
+            copies.misses_a_note().then_some(why)
+        };
+        let look = json!({"session": asked, "limit": 1});
+        if let Ok((id, _)) = &found
+            && tool == For::SteerSession
+            && on.is_none()
+            && is_part(asked, id)
+        {
+            let others = copies.session_machines();
+            let mut seen = Self::ask_each(copies, &others, For::PeekSession, &look, ctx, cancel);
+            seen.unasked.extend(unread());
+            if let Some(why) = Self::fits_another(asked, copies.name(), id, &seen) {
+                return Err(why);
+            }
+            input["session"] = json!(id);
+        }
+        if host.as_ref().is_some_and(|h| h.is_connected(&sense)) {
+            return here(found?, None);
+        }
         if self.runtime_info.configured_senses.contains_key(&sense)
             && copies.is_elsewhere(host.as_ref(), &sense)
         {
@@ -401,37 +497,40 @@ impl DaemonTools {
                 out_of_date,
             });
         }
-        // Reading says which machine has it, so a note is left on one alone.
-        let look = tool == For::SteerSession && others.len() > 1;
-        let (first, read) = if look {
-            (For::PeekSession, json!({"session": asked, "limit": 1}))
-        } else {
-            (tool, input.clone())
-        };
-        let mut not = "Not steered: ";
-        let (mut has, mut said, mut unasked) = (Vec::new(), Vec::new(), Vec::new());
-        for other in &others {
-            if let Some(why) = &other.cant {
-                unasked.push(format!("{} can't be asked: {why}", other.name));
-                continue;
-            }
-            let to = (other.machine.as_str(), other.name.as_str());
-            match copies.in_session_on(first, to, "", from, trust, &read, cancel) {
-                Ok(out) => has.push((to, out)),
-                Err(e) if e.said => said.push(e.why),
-                Err(e) => {
-                    not = "Not confirmed: ";
-                    unasked.push(e.why);
-                }
-            }
+        if let Err(why) = &found
+            && on.is_none()
+            && why.contains(SEVERAL)
+        {
+            return Err(why.clone());
         }
-        if on.is_none() && copies.misses_a_note() {
-            unasked.push("what another of your machines says can't be read here".into());
+        let unread = unread().filter(|_| on.is_none());
+        // Reading says which machine has it, so a note is left on one alone.
+        let first = tool == For::SteerSession && (others.len() > 1 || unread.is_some());
+        let mut seen = if first {
+            Self::ask_each(copies, &others, For::PeekSession, &look, ctx, cancel)
+        } else {
+            Self::ask_each(copies, &others, tool, &input, ctx, cancel)
+        };
+        seen.unasked.extend(unread);
+        if first && let [((_, name), out), ..] = &seen.has[..] {
+            let id = out["session"].as_str().unwrap_or(asked);
+            if is_part(asked, id)
+                && let Some(why) = Self::fits_another(asked, name, id, &seen)
+            {
+                return Err(why);
+            }
         }
         let not = match tool {
-            For::SteerSession => not,
+            For::SteerSession if seen.maybe && !first => "Not confirmed: ",
+            For::SteerSession => "Not steered: ",
             _ => "",
         };
+        let Asked {
+            mut has,
+            said,
+            unasked,
+            ..
+        } = seen;
         let (to, mut out) = match has.len() {
             0 if unasked.is_empty() => {
                 let here = found.err().filter(|_| on.is_none());
@@ -470,7 +569,7 @@ impl DaemonTools {
                 ));
             }
         };
-        if look {
+        if first {
             input["session"] = out["session"].clone();
             out = copies
                 .in_session_on(tool, to, "", from, trust, &input, cancel)
