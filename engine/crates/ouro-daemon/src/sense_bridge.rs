@@ -12,6 +12,7 @@
 //! step or consequential tool call, and a barge-in cancels the turn at its next step. Guidance
 //! the turn never saw is the host's to requeue or report, so the daemon leaves it on the token.
 
+use crate::friends_living;
 use crate::hands::outbound_record::{Sent, sent_text};
 use crate::proprioception::receipts;
 use crate::{Daemon, TurnRequest};
@@ -57,6 +58,17 @@ impl DaemonTurnRunner {
             daemon,
             model,
             lane,
+        }
+    }
+}
+
+/// Ends the telling of a turn's messages when the turn returns or panics.
+struct AllSaid<'a>(Option<&'a Host>, &'a str);
+
+impl Drop for AllSaid<'_> {
+    fn drop(&mut self) {
+        if let Some(host) = self.0 {
+            host.all_said(self.1);
         }
     }
 }
@@ -200,18 +212,35 @@ impl TurnRunner for DaemonTurnRunner {
         turn.reply_to = req.reply_to.clone();
         turn.clean_context = req.clean_context;
         turn.inbound_key = req.inbound_key.clone();
-        self.daemon.observe_turn(&turn, None);
-        match self.daemon.run_turn_unjournaled_arc_streaming(
-            &turn,
-            Arc::clone(&self.model),
-            req.cancel.clone(),
-            on_delta,
-        ) {
-            Ok(report) => {
-                if observe_answer(&turn, &report) {
-                    self.daemon.observe_turn(&turn, Some(&report));
+        let turn = &turn;
+        let host = self.daemon.sense_host();
+        let (opened, reads) = match host.as_ref().and_then(|host| host.said(key)) {
+            Some((opened, reads)) => (opened, Some(reads)),
+            None => (vec![friends_living::opening(turn)], None),
+        };
+        self.daemon.observe_said(turn, &opened);
+        // What the turn reads while it runs is told to friends beside it, in order, and all of it
+        // before the answer.
+        let ran = std::thread::scope(|scope| {
+            scope.spawn(move || {
+                for said in reads.into_iter().flatten() {
+                    self.daemon.observe_said(turn, &[said]);
                 }
-                self.reply(report, &turn)
+            });
+            let _end = AllSaid(host.as_ref(), key);
+            self.daemon.run_turn_unjournaled_arc_streaming(
+                turn,
+                Arc::clone(&self.model),
+                req.cancel.clone(),
+                on_delta,
+            )
+        });
+        match ran {
+            Ok(report) => {
+                if observe_answer(turn, &report) {
+                    self.daemon.observe_answer(turn, &report);
+                }
+                self.reply(report, turn)
             }
             Err(err) => reply_from_error(err),
         }

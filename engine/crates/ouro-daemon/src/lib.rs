@@ -5155,20 +5155,24 @@ impl Daemon {
         friends_living::picture(&result)
     }
 
-    /// Tells friends what happened in a sense turn's room: the person's message before the turn
-    /// (`report` is `None`), or what the agent delivered after it. Best effort: a friends server
-    /// that is down or refuses never holds up a turn.
-    pub fn observe_turn(&self, req: &TurnRequest, report: Option<&TurnReport>) {
-        let args = match report {
-            None => friends_living::inbound_observation(req),
-            Some(report) => friends_living::outbound_observation(
-                req,
-                &report.status,
-                &report.text,
-                &report.delivered,
-                report.rest.as_ref(),
-            ),
-        };
+    /// Tells friends what the person said in a sense turn's room, one event for each message.
+    pub fn observe_said(&self, req: &TurnRequest, said: &[ouro_sense_host::host::Said]) {
+        self.observe(friends_living::inbound_observation(req, said));
+    }
+
+    /// Tells friends what the agent delivered in a sense turn's room.
+    pub fn observe_answer(&self, req: &TurnRequest, report: &TurnReport) {
+        self.observe(friends_living::outbound_observation(
+            req,
+            &report.status,
+            &report.text,
+            &report.delivered,
+            report.rest.as_ref(),
+        ));
+    }
+
+    /// Best effort: a friends server that is down or refuses never fails a turn.
+    fn observe(&self, args: Option<Value>) {
         if let Some(args) = args {
             let _ = self
                 .mcp_tools

@@ -1,0 +1,1 @@
+Your friends server now hears every message a turn takes in, not only the one it opened with: a message that joins a running turn, or one of a quick burst, is observed under its own id once the turn has read it. The turn doesn't wait for it.
