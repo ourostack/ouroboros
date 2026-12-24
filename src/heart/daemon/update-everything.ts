@@ -69,8 +69,15 @@ async function checkOuro(deps: OuroCliDeps): Promise<Part> {
   if (!result.latestVersion) return { ok: false, text: `ouro: couldn't check: ${result.error ?? "no release source answered"}` }
   // The update installs over the installed version, which isn't always the one running this (a checkout, an old shell).
   const installed = valid(deps.getCurrentCliVersion?.() ?? null)
-  if (!(installed ? gt(result.latestVersion, installed) : result.available)) return { ok: true, text: `ouro: up to date (latest ${result.latestVersion})` }
   const { latestVersion } = result
+  const newer = installed ? gt(latestVersion, installed) : result.available
+  if (!newer) {
+    // A mirror can show that an update exists, but it can lag too far behind to rule one out.
+    if (result.unanswered?.includes("npmjs") && result.unanswered.includes("github")) {
+      return { ok: false, text: "ouro: couldn't check the latest release on npmjs or GitHub. The npm mirror may be out of date. Retry: ouro update --check" }
+    }
+    return { ok: true, text: `ouro: up to date (latest ${latestVersion})` }
+  }
   if (readUpdateState({ homeDir: deps.homeDir })?.failedVersions.includes(latestVersion)) {
     return { ok: true, text: `ouro: ${latestVersion} is out, but it failed its checks on this machine, so ouro stays${installed ? ` on ${installed}` : ""} until a newer release` }
   }
