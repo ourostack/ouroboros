@@ -924,7 +924,8 @@ impl Copies {
             state.read_ms = from;
             state.blind_since = None;
             state.acts_blind = false;
-        } else {
+        } else if !self.stop.load(Ordering::SeqCst) {
+            // A read cut off because this copy stops says nothing of the remote.
             state.blind_since = state.blind_since.or(Some(now));
         }
         let blind = state.misses_word(now) && !state.unsure(now) && !state.acts_blind;

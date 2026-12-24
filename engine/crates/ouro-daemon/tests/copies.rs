@@ -1299,6 +1299,30 @@ fn doctor_hears_of_the_copies_and_a_clean_stop() {
     assert_eq!(studio["senses"], json!(["imessage"]));
 }
 
+/// The read it cuts off itself doesn't mean that its last note can't get through.
+#[test]
+fn a_copy_stopped_while_it_reads_the_notes_still_says_that_it_stopped() {
+    let w = World::new();
+    let (a, b) = (w.start("mini"), w.start("studio"));
+    b.copies.beat();
+    let reading = w.dir.path().join("reading");
+    let slow = format!("touch '{}'; sleep 5; git-upload-pack", reading.display());
+    let config = ["config", "remote.origin.uploadpack", &slow];
+    git(&w.root("studio"), &config);
+    let beating = b.copies.start();
+    let until = std::time::Instant::now() + Duration::from_secs(30);
+    while !reading.exists() {
+        assert!(std::time::Instant::now() < until, "it never read");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    drop(beating);
+    a.copies.beat();
+    let said = report(&w.root("mini"), w.clock.now_ms());
+    let mut studio = said.as_array().unwrap().iter();
+    let studio = studio.find(|c| c["name"] == "studio").unwrap();
+    assert_eq!(studio["stopped"], true, "{studio}");
+}
+
 /// Copies on one machine go down together, and two that share a machine id share one note, so
 /// neither pair is the two machines doctor wants.
 #[test]
