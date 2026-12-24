@@ -5349,6 +5349,37 @@ impl Daemon {
         }
     }
 
+    /// How the turn `req` asked for under its key ended, read from what the daemon saved and
+    /// without running anything: its report, `abandoned` with why when it failed, or `None` while
+    /// it runs or waits to go on after a restart. A turn nobody recorded is `not_recorded`.
+    pub fn turn_end(&self, req: &TurnRequest) -> Result<Option<TurnReport>> {
+        let req = self.canonical_request(req);
+        let key = req.inbound_key.as_deref().unwrap_or_default();
+        let arc = self.arc_store()?;
+        let Some(turn) = arc.turn_attempt(key)? else {
+            return Ok(Some(report(key, "not_recorded", "")));
+        };
+        match (turn.status, turn.last_error) {
+            (ouro_arc::TurnStatus::Running, _) | (ouro_arc::TurnStatus::Pending, None) => {
+                return Ok(None);
+            }
+            (ouro_arc::TurnStatus::Completed, _) => {}
+            (_, why) => return Ok(Some(report(key, "abandoned", &why.unwrap_or_default()))),
+        }
+        let mut history = self.load_history(&req.session)?;
+        let mut ended = match resume::find(&arc, &req, key, &mut history)? {
+            Found::Approval(cp) => self.render(key, TurnOutcome::AwaitingApproval(cp), 0),
+            Found::Reply(text) => report(key, "completed", &text),
+            _ => report(
+                key,
+                "completed",
+                "it ended, and the conversation holds no reply from it",
+            ),
+        };
+        ended.delivered = resume::delivered(&history, key);
+        Ok(Some(ended))
+    }
+
     fn check_ready(&self) -> Result<()> {
         if self.bundle().has_errors() {
             return Err(DaemonError::BundleNotReady(

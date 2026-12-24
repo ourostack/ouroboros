@@ -616,7 +616,7 @@ const COMMANDS: &[Command] = &[
     Command {
         name: "run-turn",
         aliases: &[],
-        summary: "Run one journaled turn for a session with built-in tools, sub-agents, and context trimming",
+        summary: "Run one journaled turn for a session with built-in tools, sub-agents, and context trimming, and wait until it ends, however long it takes and through a restart of the daemon",
         effect: AxEffect::Private,
         read_only: false,
         protocol: false,
@@ -1773,6 +1773,43 @@ pub(crate) fn live_status_for(bundle_root: &Path) -> Option<Value> {
             Ok::<_, String>(health)
         })
         .ok()
+}
+
+/// How often a turn whose answer didn't come is looked at again. Lane harness-small-fixes chose two
+/// seconds on 2026-12-24, a guess: one small read, and nobody waits long for a turn that ended.
+const LOOK_AGAIN: Duration = Duration::from_secs(2);
+
+/// How the turn `req` ended, given what its daemon `answered`. The answer to a long turn can be lost
+/// while the turn goes on, here or in the daemon that replaces this one, so this then waits for what
+/// is saved of it. It never sends the message again: a turn that had failed would run twice.
+fn turn_end(
+    daemon: &Daemon,
+    req: &TurnRequest,
+    answered: Result<Value, String>,
+) -> Result<Value, String> {
+    let settled = |v: &Value| v["status"].as_str().is_some_and(|s| s != "in_progress");
+    if answered.as_ref().is_ok_and(settled) {
+        return answered;
+    }
+    let mut unread = String::new();
+    loop {
+        match daemon.turn_end(req) {
+            Ok(Some(end)) if end.status == "not_recorded" => return answered,
+            Ok(Some(end)) if end.status == "abandoned" => {
+                let said = answered.err().filter(|e| e.starts_with("HTTP "));
+                return Err(said.unwrap_or(end.text));
+            }
+            Ok(Some(end)) => return Ok(end.to_json()),
+            Ok(None) => {}
+            // It may be readable at the next look, and says nothing of how the turn ended.
+            Err(error) if error.to_string() != unread => {
+                unread = error.to_string();
+                eprintln!("run-turn: still waiting, though the turn can't be read now: {unread}");
+            }
+            Err(_) => {}
+        }
+        std::thread::sleep(LOOK_AGAIN);
+    }
 }
 
 /// A turn's outcome. Its follow-up commands name the bundle, so running one reaches the same agent.
@@ -4451,10 +4488,13 @@ fn execute(
                         Trust::Family => "family",
                     }
                 });
-                if let Some(k) = flag(p, "inbound-key") {
-                    body["inbound_key"] = json!(k);
-                }
-                match client.post_message(session, &body) {
+                let mut req = TurnRequest::new(session, message);
+                req.inbound_key = Some(flag(p, "inbound-key").map_or_else(
+                    || format!("cli:{session}:{}", random_hex(&OsRng, 6)),
+                    str::to_string,
+                ));
+                body["inbound_key"] = json!(req.inbound_key);
+                match turn_end(&daemon, &req, client.post_message(session, &body)) {
                     Ok(v) => {
                         let text = format!(
                             "{}: {}",
