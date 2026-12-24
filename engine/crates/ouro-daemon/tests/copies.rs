@@ -2326,7 +2326,7 @@ fn a_message_that_failed_before_a_move_is_answered_once_where_its_sense_moved_to
 
 #[test]
 fn a_message_that_failed_before_the_copy_is_left_to_its_machine_while_its_sense_is_there() {
-    let (w, first, _teams) = copied_after_failing();
+    let (w, first, teams) = copied_after_failing();
     let mut second = w.start("studio");
     let mut there = w.teams_on(&second);
     w.pass_for_chats_while_busy(5 * MINUTE, &[&first, &second]);
@@ -2337,7 +2337,10 @@ fn a_message_that_failed_before_the_copy_is_left_to_its_machine_while_its_sense_
     there = w.teams_on(&second);
     w.pass_for_chats_while_busy(5 * MINUTE, &[&first, &second]);
     assert_eq!(sent_by(&there), 0);
-    // The first machine tries again at its next connection.
+    // The first machine tries again at its next connection. The old client would connect again by
+    // itself and could take the answer.
+    teams.sense.shutdown();
+    until_teams_is_gone(&first);
     let here = w.teams_on(&first);
     w.pass_for_chats_while_busy(5 * MINUTE, &[&first, &second]);
     assert_eq!((sent_by(&here), sent_by(&there)), (1, 0));
