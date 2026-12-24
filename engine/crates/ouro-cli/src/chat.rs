@@ -1514,7 +1514,7 @@ impl<'e> Chat<'e> {
 
     /// Leaving with a turn paused on an approval would strand it silently, so say so.
     fn leave(&mut self, goodbye: bool) {
-        if let Some(note) = waiting_note(self.backend, &self.session) {
+        if let Some(note) = waiting_note(self.backend, &self.session, self.daemon.bundle().root()) {
             self.out.line(note);
         }
         if !self.detached.is_empty() {
@@ -3118,14 +3118,18 @@ fn running_children(bundle_root: &Path) -> Result<usize, String> {
 }
 
 /// Leaving with a turn paused on an approval would strand it silently, so say so.
-fn waiting_note(backend: &ChatBackend<'_>, session: &str) -> Option<String> {
+fn waiting_note(backend: &ChatBackend<'_>, session: &str, bundle: &Path) -> Option<String> {
     let waiting = backend.session_approvals(session).ok()?;
     if waiting.is_empty() {
         return None;
     }
-    Some(format!(
+    let note = format!(
         "note: {} approval(s) in session `{session}` still wait; `/cancel` in `ouro-v2 chat --session {session}` declines them, or decide with `ouro-v2 approvals --session {session}`",
         waiting.len()
+    );
+    Some(crate::name_agent_in_commands(
+        &note,
+        &crate::shortest_name(&crate::absolute(bundle)),
     ))
 }
 
@@ -3426,9 +3430,10 @@ should-not-run
         let left = chat(&backend, "pay", "/status\n/quit\n").text();
         assert!(left.contains("  work: 1 approval(s) waiting"), "{left}");
         assert!(
-            left.contains(
-                "note: 1 approval(s) in session `pay` still wait; `/cancel` in `ouro-v2 chat --session pay` declines them"
-            ),
+            left.contains(&format!(
+                "note: 1 approval(s) in session `pay` still wait; `/cancel` in `ouro-v2 chat --bundle {} --session pay` declines them",
+                root.display()
+            )),
             "leaving warns about the stranded turn: {left}"
         );
 
