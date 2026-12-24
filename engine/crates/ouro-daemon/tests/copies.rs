@@ -215,6 +215,7 @@ impl World {
                 "teams": {"enabled": true},
                 "a2a": {"enabled": true},
                 "voice": {"enabled": true},
+                "cli": {"enabled": true},
             },
             "sync": {"enabled": true},
         });
@@ -3691,9 +3692,26 @@ mod reading {
         assert!(covers.contains("teams on mini"), "{covers}");
         let all = tool_on(&first, "peek_session", json!({})).unwrap();
         assert!(!all["covers"].to_string().contains("teams"), "{all}");
-        // A session that isn't a chat is read where it is.
-        let own = tool_on(&second, "peek_session", json!({"session": "cli"})).unwrap();
-        assert!(own.get("out_of_date").is_none(), "{own}");
+        // A session that isn't a chat stays here. `cli` is among the agent's senses, though no machine ever lists it as connected.
+        let input = json!({"session": "cli:talk", "guidance": "the oven is on"});
+        let mut talk = TurnRequest::new("cli:talk", "hello");
+        talk.trust = Trust::Family;
+        let model = Arc::new(SyntheticModel);
+        second.daemon.run_turn_arc(&talk, model).unwrap();
+        let own = tool_on(&second, "steer_session", input).unwrap();
+        assert!(own.get("on").is_none() && own["id"].is_string(), "{own}");
+        let own = tool_on(&second, "peek_session", json!({"session": "cli:talk"})).unwrap();
+        assert!(
+            own.get("out_of_date").is_none() && own.get("running").is_some(),
+            "{own}"
+        );
+        // A name without its sense isn't found here, and the refusal says where else it may be.
+        let lost = tool_on(&second, "peek_session", json!({"session": "Book club"}));
+        let why = lost.unwrap_err();
+        assert!(
+            why.contains("For a chat of") && why.contains("teams on mini"),
+            "{why}"
+        );
     }
 
     #[test]
