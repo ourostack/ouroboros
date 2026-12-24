@@ -493,25 +493,21 @@ fn outbound_name(file: &OutboundFile, given: &Path, mime: &str) -> String {
     if clean.is_empty() {
         return format!("attachment.{ext}");
     }
-    let clean = if clean.chars().count() > MAX_NAME_CHARS {
+    let clean = if Path::new(&clean).extension().is_none() {
+        format!("{clean}.{ext}")
+    } else {
+        clean
+    };
+    // A name made here comes out the same when it is made again, on another machine.
+    if clean.chars().count() > MAX_NAME_CHARS {
         let own_ext = Path::new(&clean)
             .extension()
             .and_then(|e| e.to_str())
             .filter(|e| e.chars().count() <= 10)
-            .unwrap_or("")
-            .to_string();
+            .unwrap_or(ext);
         let keep = MAX_NAME_CHARS - own_ext.chars().count() - 1;
         let stem: String = clean.chars().take(keep).collect();
-        if own_ext.is_empty() {
-            stem
-        } else {
-            format!("{stem}.{own_ext}")
-        }
-    } else {
-        clean
-    };
-    if Path::new(&clean).extension().is_none() {
-        format!("{clean}.{ext}")
+        format!("{stem}.{own_ext}")
     } else {
         clean
     }

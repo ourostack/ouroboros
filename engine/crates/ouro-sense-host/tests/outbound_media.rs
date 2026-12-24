@@ -592,3 +592,24 @@ fn sniffing_knows_the_formats_senses_send() {
         assert_eq!(sniff_mime(&bytes), want, "{bytes:?}");
     }
 }
+
+#[test]
+fn a_long_name_comes_out_the_same_when_it_is_prepared_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let policy = ouro_sense_host::media::MediaPolicy::new(&dir.path().join("media"));
+    let path = dir.path().join("notes");
+    std::fs::write(&path, "hello").unwrap();
+    let named = |name: &str| {
+        let mut f = file(&path.to_string_lossy());
+        (f.name, f.mime) = (Some(name.into()), Some("text/plain".into()));
+        prepare_outbound(&policy, &f).unwrap().name
+    };
+    for name in [
+        "n".repeat(118),
+        format!("{}.abcdefghijklmnop", "n".repeat(118)),
+    ] {
+        let once = named(&name);
+        assert!(once.ends_with(".txt") && once.len() <= 120, "{once}");
+        assert_eq!(named(&once), once);
+    }
+}
