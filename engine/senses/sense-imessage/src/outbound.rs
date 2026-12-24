@@ -898,7 +898,9 @@ impl SenseHandler for IMessageHandler {
                 let found = match handles[..] {
                     [] => Err("missing handles".to_string()),
                     _ => {
-                        find_my::locate(&self.api, find_my::READER_SOCKET.as_ref(), &handles, name)
+                        let app = find_my::this_macs();
+                        let app = app.as_ref().map(AsRef::as_ref).map_err(Clone::clone);
+                        find_my::locate(&self.api, app, &handles, name)
                     }
                 };
                 match found {

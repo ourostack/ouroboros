@@ -1,27 +1,63 @@
-//! Where a person who shares their location in Find My is now: from the Find My app, through
-//! the reader in `find-my/`, or else from BlueBubbles.
+//! Where a person who shares their location in Find My is now: from this Mac's Find My app, or
+//! else from BlueBubbles.
+//!
+//! The app is read through macOS Accessibility: the words come exact, nothing moves the mouse, and
+//! Find My may sit behind other windows. macOS must allow `sense-imessage` that, for Find My only.
+//! The details it opens also hold "Share" and "Remove", so it presses things only by the names here.
 
 use crate::api::BlueBubblesApi;
 use crate::event::normalize_handle;
 use serde_json::{Value, json};
-use std::path::Path;
+use std::sync::{Mutex, PoisonError, TryLockError};
+use std::time::Duration;
 
-/// Where `find-my/install.sh` has launchd listen for the reader.
-pub const READER_SOCKET: &str = "/Users/Shared/bot.ouro.find-my.sock";
+#[cfg(target_os = "macos")]
+mod mac;
 
-/// The reader ends by itself at 55 seconds, its place in line included.
-#[cfg(unix)]
-const READER_WAIT: std::time::Duration = std::time::Duration::from_secs(60);
+/// How long one read looks, its wait for another one included. 50 s: Claude 2026-12-22, so its
+/// reason reaches `whereabouts`, which waits 80; reads took 6 to 22 s on two Macs (measured 2026-12-24).
+const LOOK: Duration = Duration::from_secs(50);
+/// How long a place holds before it is taken, as it gets finer while it loads (the town, then the
+/// building). 3 s: Slugger 2026-12-24, from watching it load; judgment.
+const HOLDS: Duration = Duration::from_secs(3);
+/// How long after the first person in the list one who isn't there is said to be missing: it draws
+/// everyone within seconds. 5 s: Slugger 2026-12-24; judgment.
+const DRAWN: Duration = Duration::from_secs(5);
+
+/// One thing Find My shows. Those inside it follow it, at a greater `depth`.
+#[derive(Clone, Default)]
+pub struct Shown {
+    pub id: String,
+    pub words: String,
+    pub button: bool,
+    pub depth: usize,
+    /// What it can be asked to do.
+    pub actions: Vec<String>,
+}
+
+/// The Find My app of the account this runs in.
+pub trait App {
+    /// Opens `link` in it, or just the app, behind the other windows.
+    fn open(&self, link: Option<&str>) -> Result<(), String>;
+    /// All it shows now, or why that can't be read.
+    fn shown(&self) -> Result<Vec<Shown>, String>;
+    /// Has the thing at this place in the last [`App::shown`] do `action`.
+    fn act(&self, at: usize, action: &str);
+    fn quit(&self);
+    fn wait(&self, time: Duration);
+    /// The time since it was made.
+    fn now(&self) -> Duration;
+}
 
 /// The place of the person with `handles` (phone numbers and emails), who may be shown as `name`:
 /// `{place, status, source, read_at}`. The error says what each source answered.
 pub fn locate(
     api: &BlueBubblesApi,
-    reader: &Path,
+    app: Result<&dyn App, String>,
     handles: &[String],
     name: &str,
 ) -> Result<Value, String> {
-    let app = match ask_reader(reader, handles, name) {
+    let app = match app.and_then(|app| read(app, handles, name)) {
         Ok(found) => return Ok(found),
         Err(why) => why,
     };
@@ -35,38 +71,147 @@ pub fn locate(
     Err(format!("Find My app: {app}; BlueBubbles: {bridge}"))
 }
 
-#[cfg(unix)]
-fn ask_reader(reader: &Path, handles: &[String], name: &str) -> Result<Value, String> {
-    use std::io::{BufRead, BufReader, Write};
-    use std::os::unix::net::UnixStream;
-    let ask = || {
-        let mut line = String::new();
-        let mut stream = UnixStream::connect(reader)?;
-        stream.set_read_timeout(Some(READER_WAIT))?;
-        let who = [name].into_iter().chain(handles.iter().map(String::as_str));
-        let who = who.map(|w| w.replace(['\t', '\n'], " "));
-        writeln!(stream, "{}", who.collect::<Vec<_>>().join("\t"))?;
-        BufReader::new(stream).read_line(&mut line)?;
-        Ok::<_, std::io::Error>(line)
-    };
-    let line = ask().map_err(|e| match e.kind() {
-        std::io::ErrorKind::NotFound => {
-            "its reader isn't installed (sense-imessage's find-my/install.sh)".to_string()
-        }
-        kind => format!("its reader didn't answer ({kind})"),
-    })?;
-    let mut said: Value =
-        serde_json::from_str(&line).map_err(|_| "its reader stopped early".to_string())?;
-    if let Some(why) = said["error"].as_str() {
-        return Err(why.into());
-    }
-    said["source"] = json!("Find My app");
-    Ok(said)
+/// This Mac's Find My app, or why it can't be read.
+pub fn this_macs() -> Result<Box<dyn App>, String> {
+    #[cfg(target_os = "macos")]
+    return mac::FindMy::new().map(|app| Box::new(app) as Box<dyn App>);
+    #[cfg(not(target_os = "macos"))]
+    Err("it runs only on a Mac".into())
 }
 
-#[cfg(not(unix))]
-fn ask_reader(_: &Path, _: &[String], _: &str) -> Result<Value, String> {
-    Err("it runs only on a Mac".into())
+/// Reads the person's place, one read at a time, and quits Find My, which grows past 2 GB in two
+/// hours when left open (measured 2026-12-22).
+fn read(app: &dyn App, handles: &[String], name: &str) -> Result<Value, String> {
+    let until = app.now() + LOOK;
+    let _one = READING.lock().unwrap_or_else(PoisonError::into_inner);
+    if app.now() >= until {
+        return Err("it was busy with another request; try again".into());
+    }
+    let found = look(app, handles, name, until);
+    app.quit();
+    found
+}
+
+static READING: Mutex<()> = Mutex::new(());
+
+/// Quits the Find My of a read that this process won't live to finish.
+pub fn stop() {
+    if matches!(READING.try_lock(), Err(TryLockError::WouldBlock))
+        && let Ok(app) = this_macs()
+    {
+        app.quit();
+    }
+}
+
+/// The same number or email, or name. Numbers go by every digit when both carry a country code,
+/// else by the last ten.
+fn same(a: &str, b: &str) -> bool {
+    let digits = |s: &str| -> String { s.chars().filter(char::is_ascii_digit).collect() };
+    let (x, y) = (digits(a), digits(b));
+    if a.contains('@') || x.len() < 10 {
+        return a.to_lowercase() == b.to_lowercase();
+    }
+    let last = |s: &str| s[s.len().saturating_sub(10)..].to_string();
+    match a.starts_with('+') && b.starts_with('+') {
+        true => x == y,
+        false => last(&x) == last(&y),
+    }
+}
+
+/// What it shows stays out of the errors: it is other people's names and places.
+fn look(app: &dyn App, handles: &[String], name: &str, until: Duration) -> Result<Value, String> {
+    let is_handle = |shown: &str| handles.iter().any(|h| same(h, shown));
+    let is_name = |shown: &str| !name.is_empty() && same(name, shown);
+    let mut tries = handles.iter().cycle();
+    let (mut place_since, mut listed) = ((String::new(), app.now()), None);
+    let mut why = "Find My has no window open";
+    app.open(None)?;
+    while app.now() < until {
+        app.wait(Duration::from_millis(500));
+        let shown = app.shown()?;
+        let now = app.now();
+        if shown.is_empty() {
+            continue;
+        }
+        let find = |id: &str| shown.iter().position(|s| s.id == id);
+        // Someone's details are open.
+        if let Some(close) = find("Close") {
+            why = "it lists them but showed no place";
+            let words = |id: &str| find(id).map_or("", |at| &shown[at].words).to_string();
+            // The heading is a group; its text is the first thing in it with words.
+            let head = find("PrimaryLabel").map(|at| {
+                let inside = shown[at + 1..]
+                    .iter()
+                    .take_while(|s| s.depth > shown[at].depth);
+                let mut all = std::iter::once(&shown[at]).chain(inside);
+                all.find(|s| !s.words.is_empty()).map_or("", |s| &s.words)
+            });
+            let head = head.unwrap_or_default();
+            if !is_handle(head) && !is_name(head) {
+                app.act(close, "AXPress");
+                continue;
+            }
+            let (place, status) = (words("SecondaryLabel"), words("TertiaryLabel"));
+            if place != place_since.0 {
+                place_since = (place.clone(), now);
+            }
+            if place.is_empty() || status.is_empty() || now - place_since.1 < HOLDS {
+                continue;
+            }
+            return Ok(json!({
+                "who": head,
+                "matched_by": if is_handle(head) { "number or email" } else { "name only" },
+                "place": place,
+                "status": status,
+                "source": "Find My app",
+                "read_at": jiff::Timestamp::from_second(jiff::Timestamp::now().as_second())
+                    .unwrap_or_default().to_string(),
+            }));
+        }
+        // After an update its own welcome sheets hide the list until they are answered.
+        let button = |name| shown.iter().position(|s| s.button && s.words == name);
+        if let Some(past) = button("Not Now").or_else(|| button("Continue")) {
+            why = "a What's New sheet covers its list of people";
+            app.act(past, "AXPress");
+            continue;
+        }
+        why = "its list of people did not load";
+        // "Name · 16 mi · ...", with a plain or a no-break space before each dot.
+        let title = |row: &Shown| {
+            let name = row.words.split('·').next().unwrap_or_default();
+            name.trim().to_string()
+        };
+        let rows: Vec<_> = (0..shown.len())
+            .filter(|at| shown[*at].id == "ListEntityRow")
+            .collect();
+        let named = rows.iter().copied();
+        let named: Vec<_> = named.filter(|at| is_name(&title(&shown[*at]))).collect();
+        let mut known = rows.iter().copied();
+        let known = known.find(|at| is_handle(&title(&shown[*at])));
+        let row = match (known, &named[..]) {
+            (Some(row), _) | (None, &[row]) => row,
+            (None, [_, _, ..]) => return Err("it lists more than one person by that name".into()),
+            (None, []) if rows.is_empty() => continue,
+            (None, []) => {
+                why = "they are not in its list of people who share with you";
+                if now - *listed.get_or_insert(now) > DRAWN {
+                    break;
+                }
+                continue;
+            }
+        };
+        why = "it lists them but their details did not open";
+        let details = |a: &&String| a.starts_with("Name:Open Details\n");
+        if let Some(open) = shown[row].actions.iter().find(details) {
+            app.act(row, open);
+        } else if let Some(handle) = tries.next() {
+            // A row offers its details only once picked, and the link picks it by the handle they
+            // share from.
+            app.open(Some(&format!("findmyfriends://friend/{handle}")))?;
+        }
+        app.wait(Duration::from_secs(1));
+    }
+    Err(why.into())
 }
 
 /// A friend as BlueBubbles lists them, when it is this person and has a place.
