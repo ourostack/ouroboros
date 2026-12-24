@@ -1,0 +1,1 @@
+- In a one-to-one Teams or Telegram chat, an agent now writes its updates and its answer as its own text, so you see the words as they're written. Before, its instructions told it to use `send_message` for both, so each message arrived whole and nothing streamed. iMessage and group chats are unchanged.

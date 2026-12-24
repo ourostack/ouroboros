@@ -1949,3 +1949,56 @@ fn a_turn_whose_every_model_is_rate_limited_midway_waits_and_completes() {
     assert_eq!(report.text, "finished");
     assert_eq!(transport.requests().len(), 6);
 }
+
+/// What went wrong: every chat was told to write with `send_message`, whose messages arrive
+/// whole, so nothing an agent said in Teams was ever streamed.
+#[test]
+fn a_chat_that_streams_is_told_its_text_is_seen_as_written_and_others_are_not() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = synthetic_bundle(dir.path(), &agent(json!({})));
+    let daemon = Arc::new(Daemon::open(&root).unwrap());
+    let model = CapturingSynthetic::new();
+    let runner = DaemonTurnRunner::new(
+        daemon,
+        Arc::clone(&model) as Arc<dyn ModelExecutor>,
+        LaneName::Outward,
+    );
+    for (sense, group) in [
+        ("teams", None),
+        ("telegram", None),
+        ("imessage", None),
+        ("teams", Some(GroupChat::default())),
+    ] {
+        let request = SenseTurnRequest {
+            session_id: format!("{sense}:chat-{}", group.is_some()),
+            text: "how's the backup?".into(),
+            sender: BoundSender {
+                transport: sense.into(),
+                external_id: "sam".into(),
+                friend_id: Some("sam".into()),
+                display_name: Some("Sam".into()),
+                friend_trust: Trust::Family,
+                ceiling: Trust::Family,
+                effective: Trust::Family,
+            },
+            attempt: 1,
+            cancel: CancelToken::new(),
+            media: Vec::new(),
+            group,
+            reply_to: Some(ReplyTo {
+                sense: sense.into(),
+                conversation_id: "chat".into(),
+                message_id: None,
+            }),
+            clean_context: false,
+            inbound_key: None,
+        };
+        runner.run(&request, &mut |_| {});
+    }
+    let seen = model.seen.lock().unwrap();
+    let told: Vec<bool> = seen
+        .iter()
+        .map(|r| turn_context(r).contains("They see what you write here as you write it."))
+        .collect();
+    assert_eq!(told, [true, true, false, false]);
+}
