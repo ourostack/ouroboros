@@ -13,7 +13,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 use zeroize::Zeroizing;
 
-/// As long as `ouro`'s client gives one request.
+/// 30 s: Claude 12-24, as long as `ouro`'s client gives one request; copied, not measured.
 const REQUEST_LIMIT: Duration = Duration::from_secs(30);
 /// A token this near its end is renewed instead of used.
 const TOKEN_MARGIN_MS: i64 = 60_000;

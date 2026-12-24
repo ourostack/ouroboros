@@ -3,7 +3,9 @@
 use ouro_vault::stand_in::StandIn;
 use ouro_vault::{Address, AgentVault, StoreKind, Unlocks};
 use sense_a2a::crypto::A2AIdentity;
-use sense_a2a::keystore::{A2AKeyStore, KeyStoreError, MemoryKeyStore, SealedKeyStore};
+#[cfg(unix)]
+use sense_a2a::keystore::SealedKeyStore;
+use sense_a2a::keystore::{A2AKeyStore, KeyStoreError, MemoryKeyStore};
 use sense_a2a::vault_key::{KeyVault, open_or_restore};
 use std::path::Path;
 use zeroize::Zeroizing;
@@ -53,11 +55,14 @@ fn a_lost_key_comes_back_from_the_vault_with_the_same_did() {
     assert_eq!(*empty.load_seed("alice").unwrap().unwrap(), SEED);
 }
 
+/// Unix only, like the store itself: it relies on Unix file permissions.
+#[cfg(unix)]
 fn sealed_on(machine: &'static str, dir: &Path) -> SealedKeyStore {
     SealedKeyStore::with_machine_id(dir.into(), Box::new(move |_| Some(machine.into())))
 }
 
 /// The store the live agents use. It reports a key it can't open as an error of its own.
+#[cfg(unix)]
 #[test]
 fn a_sealed_key_that_is_gone_damaged_or_from_another_machine_comes_back_too() {
     let dir = tempfile::tempdir().unwrap();
@@ -90,6 +95,7 @@ fn a_sealed_key_that_is_gone_damaged_or_from_another_machine_comes_back_too() {
     restores("gone");
 }
 
+#[cfg(unix)]
 #[test]
 fn a_sealed_file_that_may_hold_another_key_is_never_written_over() {
     let dir = tempfile::tempdir().unwrap();
