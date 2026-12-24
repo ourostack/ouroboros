@@ -210,6 +210,86 @@ fn shell_runs_in_the_sandbox_or_refuses_typed() {
 }
 
 #[test]
+fn shell_session_id_identifies_the_caller_even_with_a_stale_parent() {
+    const STALE: &str = "stale-parent-id";
+    if std::env::var("OURO_SESSION_ID").as_deref() != Ok(STALE) {
+        // Give only this test process a stale value, never the parallel test runner.
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "tools::shell_session_id_identifies_the_caller_even_with_a_stale_parent",
+            ])
+            .env("OURO_SESSION_ID", STALE)
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains("1 passed"),
+            "{stdout}\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        return;
+    }
+
+    let work = tempfile::tempdir().unwrap();
+    let state = tempfile::tempdir().unwrap();
+    let sandbox = Arc::new(Sandbox::detect());
+    let jobs = manager(state.path(), sandbox.clone());
+    let shell = ShellTools::new(work.path(), spec(), sandbox, jobs.clone());
+    let command = if cfg!(windows) {
+        "echo %OURO_SESSION_ID%"
+    } else {
+        r#"echo "$OURO_SESSION_ID""#
+    };
+    let run = |caller: &ToolContext, background: bool| {
+        let call = ToolCall {
+            id: "call".into(),
+            name: "shell".into(),
+            input: json!({"command": command, "background": background}),
+        };
+        let out = shell.execute(&call, caller);
+        assert!(!out.is_error, "{}", out.content);
+        let body: Value = serde_json::from_str(&out.content).unwrap();
+        if background {
+            let id = body["job_id"].as_str().unwrap();
+            let job = || jobs.store().get_job(id).unwrap().unwrap();
+            assert!(wait_for(|| job().status == JobStatus::Exited));
+            assert_eq!(job().command, command);
+            jobs.log_tail(&job(), 4000).trim().to_string()
+        } else {
+            body["stdout"].as_str().unwrap().trim().to_string()
+        }
+    };
+    let caller = ToolContext {
+        trust: Trust::Family,
+        session_id: "chat:+15550100100/user@example.invalid".into(),
+        ..ctx()
+    };
+    let first = run(&caller, false);
+    assert_eq!(first.len(), 64);
+    assert!(first.bytes().all(|b| b.is_ascii_hexdigit()));
+    assert!(!first.contains("15550100100"));
+    assert_eq!(run(&caller, true), first);
+    if can_sandbox(work.path()) {
+        let mut friend = caller.clone();
+        friend.trust = Trust::Friend;
+        assert_eq!(run(&friend, false), first);
+        assert_eq!(run(&friend, true), first);
+    }
+    let mut child = caller.clone();
+    child.session_id.push_str("/child");
+    assert_ne!(run(&child, false), first);
+    let mut peer = caller.clone();
+    peer.session_id = "chat:+15550100100/other@example.invalid".into();
+    assert_ne!(run(&peer, true), first);
+    assert_eq!(run(&caller, false), first);
+    let mut renamed = caller;
+    renamed.bundle_id = "renamed-agent".into();
+    assert_eq!(run(&renamed, false), first);
+    assert_eq!(std::env::var("OURO_SESSION_ID").unwrap(), STALE);
+}
+
+#[test]
 fn background_jobs_survive_a_restart_and_can_be_killed() {
     let work = tempfile::tempdir().unwrap();
     let state = tempfile::tempdir().unwrap();
@@ -220,10 +300,10 @@ fn background_jobs_survive_a_restart_and_can_be_killed() {
     let first = manager(state.path(), sandbox.clone());
     let spec = spec().reads(work.path()).writes(work.path());
     let long = first
-        .start(&spec, "echo started; sleep 60", work.path())
+        .start(&spec, "echo started; sleep 60", work.path(), "s")
         .unwrap();
     let quick = first
-        .start(&spec, "echo quick; exit 3", work.path())
+        .start(&spec, "echo quick; exit 3", work.path(), "s")
         .unwrap();
     assert!(wait_for(
         || first.status(&quick).unwrap().status == JobStatus::Exited

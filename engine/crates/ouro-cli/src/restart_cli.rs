@@ -38,7 +38,11 @@ fn last_started(bundle: &Path) -> u64 {
 /// the daemon fails it another way, and also hides whether the daemon's process is alive.
 pub(crate) fn nobody_there(error: &str) -> bool {
     // 401: the port now belongs to another agent's daemon.
-    error.contains("Connection refused") || error.starts_with("HTTP 401")
+    error.contains("Connection refused")
+        // Windows words it "No connection could be made because the target machine actively
+        // refused it. (os error 10061)".
+        || error.contains("(os error 10061)")
+        || error.starts_with("HTTP 401")
 }
 
 /// How many turns the daemon at `bundle` is running, or `None` when it is up and won't say.

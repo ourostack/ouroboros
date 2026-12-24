@@ -1,0 +1,1 @@
+Shared tools can now tell which v2 `shell` commands came from the same session. `OURO_SESSION_ID` gives foreground commands, background jobs and `wake_on` watches the same opaque log label without exposing chat IDs or contact details. A watch keeps the label when it restarts.

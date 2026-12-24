@@ -305,19 +305,7 @@ impl World {
         daemon.attach_sense_host(host.clone());
         host.set_copies(copies.clone());
         let sent = Arc::default();
-        let (_, token) = ensure_sense_token(&root, "imessage").unwrap();
-        let sense = SenseClient::start(
-            ClientConfig::new("imessage", &token, Capabilities::default()),
-            Arc::new(Wire(host.clone())),
-            Arc::new(Phone {
-                sent: Arc::clone(&sent),
-                chat: Arc::clone(&self.chat),
-                clock: self.clock.clone(),
-                unconfirmed: false,
-            }),
-            Arc::new(NullSink),
-        );
-        assert!(sense.wait_connected(Duration::from_secs(30)));
+        let sense = self.phone(machine, &host, &sent);
         Copy {
             machine,
             copies,
@@ -333,6 +321,24 @@ impl World {
             sent,
             daemon,
         }
+    }
+
+    /// Connects iMessage to `host`, the copy on `machine`.
+    fn phone(&self, machine: &str, host: &Host, sent: &Arc<Mutex<Vec<String>>>) -> SenseClient {
+        let (_, token) = ensure_sense_token(&self.root(machine), "imessage").unwrap();
+        let sense = SenseClient::start(
+            ClientConfig::new("imessage", &token, Capabilities::default()),
+            Arc::new(Wire(host.clone())),
+            Arc::new(Phone {
+                sent: Arc::clone(sent),
+                chat: Arc::clone(&self.chat),
+                clock: self.clock.clone(),
+                unconfirmed: false,
+            }),
+            Arc::new(NullSink),
+        );
+        assert!(sense.wait_connected(Duration::from_secs(30)));
+        sense
     }
 
     /// Lets time pass for the copies that are up, each on a thread of its own as on its own
@@ -1301,6 +1307,30 @@ fn doctor_hears_of_the_copies_and_a_clean_stop() {
     assert_eq!(studio["senses"], json!(["imessage"]));
 }
 
+/// The read it cuts off itself doesn't mean that its last note can't get through.
+#[test]
+fn a_copy_stopped_while_it_reads_the_notes_still_says_that_it_stopped() {
+    let w = World::new();
+    let (a, b) = (w.start("mini"), w.start("studio"));
+    b.copies.beat();
+    let reading = w.dir.path().join("reading");
+    let slow = format!("touch '{}'; sleep 5; git-upload-pack", reading.display());
+    let config = ["config", "remote.origin.uploadpack", &slow];
+    git(&w.root("studio"), &config);
+    let beating = b.copies.start();
+    let until = std::time::Instant::now() + Duration::from_secs(30);
+    while !reading.exists() {
+        assert!(std::time::Instant::now() < until, "it never read");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    drop(beating);
+    a.copies.beat();
+    let said = report(&w.root("mini"), w.clock.now_ms());
+    let mut studio = said.as_array().unwrap().iter();
+    let studio = studio.find(|c| c["name"] == "studio").unwrap();
+    assert_eq!(studio["stopped"], true, "{studio}");
+}
+
 /// Copies on one machine go down together, and two that share a machine id share one note, so
 /// neither pair is the two machines doctor wants.
 #[test]
@@ -2261,6 +2291,12 @@ impl World {
         let sense = self.connect(copy, capabilities, Arc::new(phone));
         Chatting { sense, sent }
     }
+
+    /// Leaves `copy` with Teams and no iMessage.
+    fn takes_teams_for_imessage(&self, copy: &mut Copy) {
+        copy.sense = self.teams_on(copy).sense;
+        until_gone(copy, "imessage");
+    }
 }
 
 /// The first machine is answering a Teams message when its database is copied. Its Teams then
@@ -2273,9 +2309,13 @@ fn copied_while_answering() -> (World, Copy, Arc<AtomicBool>) {
 }
 
 fn until_teams_is_gone(copy: &Copy) {
+    until_gone(copy, "teams");
+}
+
+fn until_gone(copy: &Copy, sense: &str) {
     let until = std::time::Instant::now() + Duration::from_secs(30);
-    while copy.host.is_connected("teams") {
-        assert!(std::time::Instant::now() < until, "Teams never went away");
+    while copy.host.is_connected(sense) {
+        assert!(std::time::Instant::now() < until, "{sense} never went away");
         std::thread::sleep(Duration::from_millis(20));
     }
 }
@@ -2318,6 +2358,136 @@ fn copied_after_failing() -> (World, Copy, Chatting) {
         .unwrap();
     w.copy_database();
     (w, first, teams)
+}
+
+/// The daemon on `mini` restarts in the middle of answering a text, 20 minutes after both copies
+/// started; `studio` never had iMessage unless `both`, and restarts too if `also`. How long the
+/// answer took, and how many answers both copies gave in the end.
+fn restarted_while_answering_a_text(both: bool, also: bool) -> (u64, usize) {
+    let w = World::new();
+    let (first, mut other) = (w.start("mini"), w.start("studio"));
+    if !both {
+        w.takes_teams_for_imessage(&mut other);
+    }
+    w.pass(20 * MINUTE, &[&first, &other]);
+    let hangs = w.hang_next();
+    first.hear(w.message("one"));
+    if both {
+        other.hear(w.message("one"));
+    }
+    while total(&[&first, &other], "question one") == 0 {
+        w.pass_for_chats_while_busy(30 * SECOND, &[&first, &other]);
+    }
+    assert_eq!(first.asked("question one"), 1, "it is the first in line");
+    drop(first);
+    if also {
+        drop(other);
+        other = w.start("studio");
+        w.takes_teams_for_imessage(&mut other);
+        other.copies.beat();
+    }
+
+    let mut back = w.start("mini");
+    let cut_off = w.clock.now_ms();
+    // The old sense reconnects, and then the restarted one.
+    back.sense = w.phone(back.machine, &back.host, &back.sent);
+    let answers = || back.sent() + other.sent();
+    while answers() == 0 && w.clock.now_ms() < cut_off + 10 * MINUTE {
+        back.copies.beat();
+        other.copies.beat();
+        std::thread::sleep(Duration::from_millis(2_500));
+        if answers() == 0 {
+            w.clock.advance(5 * SECOND);
+        }
+    }
+    let took = w.clock.now_ms() - cut_off;
+    w.pass_for_chats(5 * MINUTE, &[&back, &other]);
+    hangs.store(false, SeqCst);
+    (took, answers())
+}
+
+/// `studio` has long been alone and without iMessage, so its last note is old. It connects
+/// iMessage, `mini` starts beside it, and both hear a text at once. How many runs that made.
+fn connected_since_its_last_note(told: bool) -> usize {
+    let w = World::new();
+    let (first, mut other) = (w.start("mini"), w.start("studio"));
+    w.takes_teams_for_imessage(&mut other);
+    w.pass(5 * MINUTE, &[&first, &other]);
+    drop(first);
+    w.pass(100 * MINUTE, &[&other]);
+    assert!(other.copies.alone());
+    other.sense = w.phone(other.machine, &other.host, &other.sent);
+    if told {
+        // What connecting has the running daemon do.
+        other.copies.beat();
+    }
+    let back = w.start("mini");
+    back.copies.beat();
+    back.hear(w.message("one"));
+    other.hear(w.message("one"));
+    w.pass_for_chats(5 * MINUTE, &[&back, &other]);
+    assert!(back.sent() + other.sent() >= 1);
+    total(&[&back, &other], "question one")
+}
+
+#[test]
+fn a_copy_that_just_connected_imessage_and_one_that_starts_answer_a_text_once() {
+    assert_eq!(connected_since_its_last_note(true), 1);
+}
+
+#[test]
+fn two_copies_that_start_together_after_a_night_off_answer_a_text_once() {
+    let w = World::new();
+    let mut both = [w.start("mini"), w.start("studio")];
+    w.pass(5 * MINUTE, &[&both[0], &both[1]]);
+    // Each closes iMessage and writes a last note before it ends.
+    for copy in &mut both {
+        w.takes_teams_for_imessage(copy);
+        copy.copies.beat();
+    }
+    drop(both);
+    w.clock.advance(8 * 60 * MINUTE);
+    let mut both = [w.start("mini"), w.start("studio")];
+    for copy in &mut both {
+        w.takes_teams_for_imessage(copy);
+    }
+    for _ in 0..2 {
+        both.iter().for_each(|copy| copy.copies.beat());
+    }
+    for copy in &mut both {
+        copy.sense = w.phone(copy.machine, &copy.host, &copy.sent);
+        copy.hear(w.message("one"));
+    }
+    // Both are asked before either has told the other.
+    std::thread::sleep(Duration::from_secs(5));
+    let [a, b] = &both;
+    w.pass_for_chats(5 * MINUTE, &[a, b]);
+    assert_eq!(a.sent() + b.sent(), 1);
+    assert_eq!(total(&[a, b], "question one"), 1);
+}
+
+#[test]
+fn an_old_note_without_imessage_lets_nobody_answer_early() {
+    assert_eq!(connected_since_its_last_note(false), 1);
+}
+
+#[test]
+fn a_text_cut_off_when_both_copies_restart_is_answered_within_seconds() {
+    let (took, answers) = restarted_while_answering_a_text(false, true);
+    assert_eq!(answers, 1);
+    assert!(took <= 10 * SECOND, "it took {took} ms");
+}
+
+#[test]
+fn a_text_cut_off_by_a_restart_is_answered_within_seconds_when_no_other_copy_has_imessage() {
+    let (took, answers) = restarted_while_answering_a_text(false, false);
+    assert_eq!(answers, 1);
+    assert!(took <= 10 * SECOND, "it took {took} ms");
+}
+
+#[test]
+fn a_text_cut_off_by_a_restart_is_answered_once_when_the_other_copy_has_imessage_too() {
+    assert_eq!(restarted_while_answering_a_text(true, false).1, 1);
 }
 
 fn sent_by(teams: &Chatting) -> usize {
@@ -2783,6 +2953,32 @@ fn a_message_handed_to_a_running_turn_here_goes_through_no_other_copy() {
     second.copies.make_calls();
     assert_eq!(sent_by(&there), 0);
     hangs.store(false, SeqCst);
+}
+
+/// A turn's message has the same key whichever machine runs it. The first machine sent it, then
+/// went quiet before it answered; the second took the turn over and makes the call again.
+#[test]
+fn a_message_the_other_copy_sent_for_the_same_turn_is_not_sent_again() {
+    let (w, first, second, teams) = teams_on_the_first();
+    first
+        .host
+        .send_proactive("teams", "chat-ari", "ready", "call-1")
+        .unwrap();
+    assert_eq!(sent_by(&teams), 1);
+    let up = [&first, &second];
+    // Past the ten minutes in which the same text to the same chat is refused.
+    w.pass(11 * MINUTE, &up);
+    let receipt = until_sent(&w, &up, sending(&second, "ready", "call-1")).unwrap();
+    let receipt: Value = serde_json::from_str(&receipt).unwrap();
+    assert_eq!(
+        (
+            &receipt["delivered"],
+            &receipt["message_id"],
+            &receipt["via"]
+        ),
+        (&json!(true), &json!("sent"), &json!("mini"))
+    );
+    assert_eq!(sent_by(&teams), 1);
 }
 
 /// Windows moves no folder while a file in it is open, and the copies' git may have one open.
@@ -3617,4 +3813,66 @@ mod phone {
             "mini"
         );
     }
+}
+
+#[cfg(unix)]
+#[test]
+fn the_board_counts_a_watch_on_the_other_machine_and_names_one_that_names_no_card() {
+    let w = World::new();
+    let (first, second) = (w.start("mini"), w.start("studio"));
+    let up = [&first, &second];
+    for card in ["film", "launch"] {
+        let id = format!("site/{card}-day");
+        for machine in ["mini", "studio"] {
+            let dir = w.root(machine).join("desk").join(&id);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("task.md"), "---\nstatus: processing\n---\n").unwrap();
+        }
+        let ask = json!({"status": "asked", "words": card, "keptBy": id,
+            "createdAt": "2026-12-20T10:00:00Z", "origin": {"friendId": "friend-owner"}});
+        let kind = ouro_arc::KIND_OBLIGATIONS;
+        second.store.put_record(kind, card, &ask).unwrap();
+    }
+    let watch = |input: Value| {
+        let made = tool_on(&first, "shell", input).unwrap();
+        let id = made["watch_id"].as_str();
+        id.unwrap_or_else(|| panic!("{made}")).to_string()
+    };
+    let idle = "nothing I can see is set to wake me for these";
+    let board = || {
+        w.pass(MINUTE, &up);
+        let mut req = TurnRequest::new("cli:board", "what is open?");
+        req.trust = Trust::Family;
+        let model = Arc::clone(&second.model);
+        second.daemon.run_turn_arc(&req, model).unwrap();
+        // As `Debug` writes it.
+        let asked = second.model.asked.lock().unwrap().pop().unwrap();
+        asked.replace("\\\"", "\"")
+    };
+    let seen = board();
+    assert!(
+        seen.contains(idle) && seen.contains("site/film-day; site/launch-day"),
+        "{seen}"
+    );
+
+    let named = json!({"command": "sleep 600", "wake_on": "exit",
+        "prompt": "The film lane ended. Read card site/film-day."});
+    let lanes = json!({"command": "sleep 601", "wake_on": "line", "match": "ACT",
+        "max_wakes": 100, "prompt": "A lane needs a move."});
+    let ids = [watch(named), watch(lanes)];
+    let seen = board();
+    assert!(!seen.contains(idle), "{seen}");
+    for line in [
+        "- on site/film-day (\"on mini: The film lane ended. Read card site/film-day.\" wakes me)",
+        "these watches name no card and may cover some: \"on mini: A lane needs a move.\". Look before starting one: site/launch-day",
+    ] {
+        assert!(seen.contains(line), "{seen}");
+    }
+
+    // Once they are over, nothing is.
+    for id in &ids {
+        tool_on(&first, "cancel_scheduled_task", json!({"id": id})).unwrap();
+    }
+    let seen = board();
+    assert!(seen.contains(idle) && !seen.contains("on mini:"), "{seen}");
 }

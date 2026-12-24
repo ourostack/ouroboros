@@ -10,14 +10,18 @@
 //! a session already read is in its history, so it is not shown again, except the last thing each
 //! chat was sent. The current session's own chat and sends are left off: its history holds them.
 
+use crate::heart::copies::Copies;
+use crate::heart::monitors;
 use crate::heart::obligations::{ASKED, DUE_SOON_MS, PROMISE_KINDS, due_ms, title, unkept};
 use crate::local_time;
+use crate::proprioception::related::about;
 use crate::proprioception::steering::Steering;
 use ouro_arc::{
-    ArcStore, KIND_OBLIGATIONS, Mark, Moment, MomentKind, Span, day_from_ms, lifecycle_open,
-    record_due_ms, record_time_ms,
+    ArcStore, JobMonitor, KIND_OBLIGATIONS, Mark, Moment, MomentKind, ScheduledTask, Span,
+    TASK_WATCHING, day_from_ms, lifecycle_open, record_due_ms, record_time_ms,
 };
-use ouro_mind::now::{Asked, Due, Earlier, Named, NowBoard, Rested, Sent, Working};
+use ouro_core::{Message, Role};
+use ouro_mind::now::{Asked, Due, Earlier, Ended, Named, NowBoard, Rested, Sent, Work, Working};
 use ouro_sense_host::friends::{BundleFriends, FriendDirectory};
 use ouro_sense_host::steer::ActiveTurn;
 use serde_json::Value;
@@ -42,8 +46,18 @@ pub(crate) struct View<'a> {
     /// Everyone who reads this session is Family, so other chats' words may show whole. They stay
     /// in its history, where anyone who writes in the chat can get at them.
     pub whole: bool,
+    /// The agent's copies on other machines.
+    pub copies: Option<&'a Copies>,
     /// How far back to read (`context.nowBoardHours`).
     pub hours: u64,
+}
+
+/// A watch's words, after the name of the other machine it runs on.
+fn place(on: &str, what: &str) -> String {
+    if on.is_empty() {
+        return what.into();
+    }
+    format!("on {on}: {what}")
 }
 
 impl View<'_> {
@@ -82,9 +96,13 @@ impl View<'_> {
             })
             .collect();
         let (said, sent_sessions) = self.said(now_ms, true);
+        let (asked, since) = self.asked(&labels);
+        let (work, unnamed) = self.work(&since, now_ms);
         NowBoard {
             working,
-            asked: self.asked(&labels),
+            asked,
+            work,
+            unnamed,
             due: self.promises(now_ms),
             people: people_times(
                 arc,
@@ -99,8 +117,9 @@ impl View<'_> {
     }
 
     /// What people asked for that is still open, oldest first: everyone's where only Family reads,
-    /// else only what the person this turn answers asked.
-    fn asked(&self, labels: &Labels<'_>) -> Vec<Asked> {
+    /// else only what the person this turn answers asked. With it, the cards and tasks those are on
+    /// and when the first was asked.
+    fn asked(&self, labels: &Labels<'_>) -> (Vec<Asked>, BTreeMap<String, u64>) {
         let mut asked: Vec<(Option<u64>, Asked)> = self
             .arc
             .list(KIND_OBLIGATIONS)
@@ -122,7 +141,10 @@ impl View<'_> {
                         words: r.body["words"].as_str().unwrap_or_default().to_string(),
                         done: steps.len() - left.len(),
                         left,
-                        kept_by: r.body["keptBy"].as_str().map(str::to_string),
+                        kept_by: match unkept(self.arc, self.bundle_root, &r.body) {
+                            Some(why) => Err(why),
+                            None => Ok(r.body["keptBy"].as_str().unwrap_or_default().to_string()),
+                        },
                         due: record_due_ms(&r.body).map(day_from_ms),
                         id: r.id.clone(),
                     };
@@ -131,7 +153,151 @@ impl View<'_> {
             })
             .collect();
         asked.sort_by_key(|(at, _)| *at);
-        asked.into_iter().map(|(_, a)| a).collect()
+        let mut since = BTreeMap::new();
+        for (at, a) in &asked {
+            if let Ok(on) = &a.kept_by {
+                since.entry(on.clone()).or_insert(at.unwrap_or(0));
+            }
+        }
+        (asked.into_iter().map(|(_, a)| a).collect(), since)
+    }
+
+    /// What is live on each card and task in `since`, by what a turn, a task or a watch leaves in
+    /// the store anyway. A task or watch counts for each card it names, and for the card of a
+    /// session it names or was started by. A habit runs whatever happens, so it counts for none.
+    /// Of the agent's other machines it knows only the watches. Beside it come the standing
+    /// watches that name no card, on any machine: each may cover any of them.
+    fn work(&self, since: &BTreeMap<String, u64>, now_ms: u64) -> (Vec<Work>, Vec<String>) {
+        let Some(first) = since.values().min().filter(|_| self.whole) else {
+            return Default::default();
+        };
+        let watches = monitors::all(self.arc);
+        let mut tasks = self.arc.list_scheduled_tasks().unwrap_or_default();
+        tasks.retain(|t| {
+            let over = |m: &JobMonitor| m.done || monitors::kept_by(self.arc, t, m).is_some();
+            t.enabled
+                && matches!(t.status.as_str(), "active" | "running" | TASK_WATCHING)
+                && !watches.get(&t.id).is_some_and(over)
+        });
+        let live: Vec<(&ScheduledTask, String)> = tasks
+            .iter()
+            .map(|t| {
+                let command = watches.get(&t.id).map_or("", |m| &m.command);
+                let by = t.created_by_session.as_deref().unwrap_or_default();
+                let words = [&t.id, &t.title, &t.prompt, command, by].join("\n");
+                (t, words)
+            })
+            .collect();
+        let sessions = self.sessions(since, *first, now_ms);
+        let there = self.copies.map(Copies::watching).unwrap_or_default();
+        let here = monitors::watched(self.arc, self.bundle_root, &tasks);
+        let here = here.into_iter().map(|w| (String::new(), w));
+        let unnamed = here
+            .chain(there.iter().cloned())
+            .filter(|(_, w)| w.standing && w.cards.is_empty())
+            .map(|(on, w)| place(&on, &w.what))
+            .collect();
+        let work = since
+            .iter()
+            .map(|(id, asked)| {
+                let on: Vec<&Session> = sessions.iter().filter(|s| s.on.contains(&id)).collect();
+                let mut work = Work {
+                    id: id.clone(),
+                    ..Work::default()
+                };
+                for (task, words) in &live {
+                    if !names(words, id) && !on.iter().any(|s| names(words, &s.id)) {
+                        continue;
+                    }
+                    // A watch's title is only its job's id.
+                    let watch = watches.contains_key(&task.id);
+                    let what = if watch { &task.prompt } else { &task.title };
+                    if task.status == "running" {
+                        work.running.push(what.clone());
+                    } else {
+                        let at = task.next_run_ms.map(|at| at.saturating_sub(now_ms));
+                        work.wakes.push((what.clone(), at));
+                    }
+                }
+                for (on, w) in there.iter().filter(|(_, w)| w.cards.contains(id)) {
+                    work.wakes.push((place(on, &w.what), None));
+                }
+                for s in on {
+                    if s.running {
+                        work.running.push(s.id.clone());
+                    } else if s.at >= *asked && !live.iter().any(|(_, w)| names(w, &s.id)) {
+                        work.ended.push(Ended {
+                            session: s.id.clone(),
+                            ago_ms: now_ms.saturating_sub(s.at),
+                            silent: s.silent,
+                        });
+                    }
+                }
+                work
+            })
+            .collect();
+        (work, unnamed)
+    }
+
+    /// The sessions that run now or took a turn since `first`, with the cards in `since` each is
+    /// on: those its brief names, else the one its lookups found.
+    fn sessions<'a>(
+        &self,
+        since: &'a BTreeMap<String, u64>,
+        first: u64,
+        now_ms: u64,
+    ) -> Vec<Session<'a>> {
+        let running = self
+            .arc
+            .running_inbound(now_ms.saturating_sub(RUNNING_WINDOW_MS))
+            .unwrap_or_default();
+        let active = self.steering.active(None);
+        let active = active.iter().filter(|t| !t.session_id.contains(':'));
+        let mut sessions: BTreeMap<String, (u64, bool)> = active
+            .map(|t| (t.session_id.clone(), (t.started_ms, true)))
+            .collect();
+        for (id, at) in self.arc.named_sessions(first).unwrap_or_default() {
+            sessions.entry(id).or_insert((at, false));
+        }
+        sessions
+            .into_iter()
+            .map(|(id, (at, is_running))| {
+                let path = crate::session_history_path(self.bundle_root, &id);
+                let history = std::fs::read_to_string(path).unwrap_or_default();
+                let said = serde_json::from_str::<Vec<Message>>(&history).unwrap_or_default();
+                // A turn's first step is not in its history yet.
+                let asked = running
+                    .iter()
+                    .filter(|r| {
+                        is_running && session_of(&r.transport, &r.payload).as_ref() == Some(&id)
+                    })
+                    .filter_map(|r| r.payload["message"].as_str().map(str::to_string));
+                let told = said
+                    .iter()
+                    .filter(|m| m.role == Role::User)
+                    .map(crate::spoken_text)
+                    .find(|text| !text.trim().is_empty());
+                let named = asked
+                    .chain(told)
+                    .map(|brief| {
+                        since
+                            .keys()
+                            .filter(|c| names(&brief, c))
+                            .collect::<Vec<_>>()
+                    })
+                    .find(|cards| !cards.is_empty());
+                Session {
+                    on: named.unwrap_or_else(|| {
+                        let found = about(&history).and_then(|id| since.get_key_value(id));
+                        found.into_iter().map(|(id, _)| id).collect()
+                    }),
+                    silent: silent(&said),
+                    running: is_running,
+                    id,
+                    at,
+                }
+            })
+            .collect()
     }
 
     /// Every open promise nothing is keeping, and any due within [`DUE_SOON_MS`], soonest due
@@ -244,6 +410,42 @@ impl View<'_> {
             .collect();
         (board, sent_to)
     }
+}
+
+/// A session someone started by name.
+struct Session<'a> {
+    id: String,
+    /// When its last turn started.
+    at: u64,
+    running: bool,
+    silent: bool,
+    on: Vec<&'a String>,
+}
+
+/// Whether the last turn in `said` ended with no answer: none in words, none sent, and no reason
+/// given for resting.
+fn silent(said: &[Message]) -> bool {
+    let turn = said
+        .iter()
+        .rposition(|m| m.role == Role::User && !crate::spoken_text(m).trim().is_empty())
+        .map_or(said, |at| &said[at..]);
+    let nothing = |t: &str| t.trim().is_empty() || ouro_core::is_silent_reply(t);
+    let answered = |m: &Message| {
+        m.tool_uses().iter().any(|(_, name, input)| match *name {
+            "send_message" => true,
+            "rest" => !nothing(input["reason"].as_str().unwrap_or_default()),
+            _ => false,
+        })
+    };
+    let last = turn.iter().rfind(|m| m.role == Role::Assistant);
+    last.is_some_and(|m| nothing(&m.text())) && !turn.iter().any(answered)
+}
+
+/// Whether `text` names `id`, not only a longer id that it is part of.
+fn names(text: &str, id: &str) -> bool {
+    let part = |c: char| c.is_alphanumeric() || c == '-' || c == '_';
+    text.match_indices(id)
+        .any(|(at, _)| !text[..at].ends_with(part) && !text[at + id.len()..].starts_with(part))
 }
 
 /// Whether `session`'s board has a place for `m`: not its own words, nor a rest without a reason.

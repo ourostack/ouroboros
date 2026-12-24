@@ -8827,30 +8827,41 @@ describe("provider CLI command execution", () => {
       expect(written).not.toHaveProperty("humanFacing")
     })
 
-    it.each([
-      ["inner", { outward: lane }, { outward: lane, inner: { provider: "minimax", model: "MiniMax-M2.5" } }],
-      ["outward", { inner: lane }, { outward: { provider: "minimax", model: "MiniMax-M2.5" }, inner: lane }],
-      ["outward", { outward: { provider: "openai", model: "m" }, inner: lane }, { outward: { provider: "minimax", model: "MiniMax-M2.5" }, inner: lane }],
-      ["inner", { outward: { provider: "openai", model: "m" }, inner: lane }, { outward: { provider: "openai", model: "m" }, inner: { provider: "minimax", model: "MiniMax-M2.5" } }],
-      ["outward", {}, { humanFacing: { provider: "minimax", model: "MiniMax-M2.5" } }],
-      ["outward", { agentFacing: lane }, { humanFacing: { provider: "minimax", model: "MiniMax-M2.5" }, agentFacing: lane }],
-    ])("`ouro use` sets %s when agent.json has %o", async (target, before, after) => {
+    it("`ouro use` leaves the test and the change to ouro-v2, and passes its exit code on", async () => {
       const { bundlesRoot, homeDir } = v2Agent(true)
-      writeJson(path.join(agentRoot(bundlesRoot, "Slugger"), "agent.json"), { version: 2, ...before })
+      // ouro-v2 syncs its own agents, so `ouro` runs no sync here and prints no sync line.
+      writeJson(path.join(agentRoot(bundlesRoot, "Slugger"), "agent.json"), { ...readAgentConfig(bundlesRoot, "Slugger"), sync: { enabled: true, remote: "origin" } })
+      const runV2Command = vi.fn<NonNullable<OuroCliDeps["runV2Command"]>>(async () => 0)
+      const setExitCode = vi.fn()
+      const deps = makeCliDeps(homeDir, bundlesRoot, { runV2Command, setExitCode })
+      const use = (...extra: string[]) => runOuroCli(["use", "--agent", "Slugger", "--lane", "inner", "--provider", "minimax", "--model", "MiniMax-M2.5", ...extra], deps)
+      const args = ["models", "--use", "MiniMax-M2.5", "--lane", "inner", "--provider", "minimax", "--bundle", agentRoot(bundlesRoot, "Slugger")]
+      const before = readAgentConfig(bundlesRoot, "Slugger")
 
-      await runOuroCli(["use", "--agent", "Slugger", "--lane", target, "--provider", "minimax", "--model", "MiniMax-M2.5", "--force"], makeCliDeps(homeDir, bundlesRoot))
+      expect(await use()).toBe("")
+      expect(runV2Command.mock.calls).toEqual([["models", args]])
+      expect(setExitCode).not.toHaveBeenCalled()
 
-      expect(readAgentConfig(bundlesRoot, "Slugger")).toEqual({ version: 2, ...after })
+      runV2Command.mockResolvedValueOnce(1)
+      expect(await use()).toBe("")
+      expect(setExitCode).toHaveBeenCalledWith(1)
+
+      runV2Command.mockResolvedValueOnce(null)
+      await expect(use()).rejects.toMatchObject({ code: "v2-missing", message: expect.stringContaining(`its model wasn't changed`) })
+
+      runV2Command.mockClear()
+      await expect(use("--force")).rejects.toMatchObject({ code: "v1-only-flag", message: expect.stringMatching(/run: ouro use --agent Slugger --lane inner --provider minimax --model MiniMax-M2\.5$/) })
+      expect(runV2Command).not.toHaveBeenCalled()
+      expect(readAgentConfig(bundlesRoot, "Slugger")).toEqual(before)
     })
 
     it("`ouro use` refuses a provider ouro-v2 doesn't have", async () => {
       const { bundlesRoot, homeDir } = v2Agent(true)
-      const before = readAgentConfig(bundlesRoot, "Slugger")
+      const runV2Command = vi.fn(async () => 0)
 
-      const result = await runOuroCli(["use", "--agent", "Slugger", "--lane", "outward", "--provider", "azure", "--model", "gpt-5", "--force"], makeCliDeps(homeDir, bundlesRoot))
-
-      expect(result).toContain("Slugger runs on ouro-v2, which has no azure provider. Pick one of: anthropic,")
-      expect(readAgentConfig(bundlesRoot, "Slugger")).toEqual(before)
+      await expect(runOuroCli(["use", "--agent", "Slugger", "--lane", "outward", "--provider", "azure", "--model", "gpt-5"], makeCliDeps(homeDir, bundlesRoot, { runV2Command })))
+        .rejects.toMatchObject({ code: "provider-not-on-v2", message: expect.stringContaining("Slugger runs on ouro-v2, which has no azure provider. Pick one of: anthropic,") })
+      expect(runV2Command).not.toHaveBeenCalled()
     })
 
     it("turns Telegram on for an agent whose provider only ouro-v2 has, and asks which provider `ouro auth` means", async () => {

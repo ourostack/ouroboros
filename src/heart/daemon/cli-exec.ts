@@ -6638,18 +6638,36 @@ async function appendBundleSyncSummary(message: string, agent: string, deps: Our
 /** The providers this CLI and ouro-v2 share (provider_settings in engine/crates/ouro-daemon/src/providers.rs). */
 const V2_PROVIDERS: AgentProvider[] = ["anthropic", "openai-codex", "github-copilot", "minimax"]
 
+/** `ouro use` for an agent on ouro-v2, which tests the model, says what it did and picks the change up from its next turn. */
+async function useOnV2(
+  { agent, lane, provider, model, force }: Extract<ResolvedOuroCliCommand, { kind: "provider.use" }>,
+  deps: OuroCliDeps,
+): Promise<string> {
+  if (!V2_PROVIDERS.includes(provider)) {
+    throw Object.assign(new Error(`${agent} runs on ouro-v2, which has no ${provider} provider. Pick one of: ${V2_PROVIDERS.join(", ")}. Nothing was changed.`), { code: "provider-not-on-v2" })
+  }
+  if (force) {
+    throw Object.assign(new Error(`--force works only for agents on v1. ${agent} runs on ouro-v2, which moves a lane only to a model that answers a test request. Nothing was changed. Without it, run: ouro use --agent ${shellArg(agent)} --lane ${lane} --provider ${provider} --model ${shellArg(model)}`), { code: "v1-only-flag" })
+  }
+  const bundleRoot = agentBundleRoot(agent, deps)
+  const args = ["models", "--use", model, "--lane", lane, "--provider", provider, "--bundle"]
+  /* v8 ignore next -- production default: tests stand in for ouro-v2 @preserve */
+  const exitCode = await (deps.runV2Command ?? runV2Command)("models", [...args, bundleRoot])
+  if (exitCode === null) throw v2Missing(`${agent} runs on ouro-v2`, "its model wasn't changed", [...args, bundleRoot].map(shellArg).join(" "))
+  if (exitCode !== 0) deps.setExitCode?.(exitCode)
+  return ""
+}
+
 async function executeProviderUse(
   command: Extract<ResolvedOuroCliCommand, { kind: "provider.use" }>,
   deps: OuroCliDeps,
 ): Promise<string> {
+  if (runsOnV2(command.agent, deps)) return useOnV2(command, deps)
   const progress = createHumanCommandProgress(deps, "provider use")
   const writeMessage = (message: string): string => {
     progress.end()
     deps.writeStdout(message)
     return message
-  }
-  if (!V2_PROVIDERS.includes(command.provider) && runsOnV2(command.agent, deps)) {
-    return writeMessage(`${command.agent} runs on ouro-v2, which has no ${command.provider} provider. Pick one of: ${V2_PROVIDERS.join(", ")}. Nothing was changed.`)
   }
   const mismatch = getProviderModelMismatchMessage(command.provider, command.model)
   if (mismatch) {

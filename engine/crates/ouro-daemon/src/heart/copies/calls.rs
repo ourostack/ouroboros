@@ -12,10 +12,11 @@
 //! another call.
 
 use super::*;
-use crate::hands::tools::{phone_key, sent_key};
+use crate::hands::tools::{phone_key, said_receipt, sent_key};
 use crate::heart::monitors::ANOTHER_MACHINE;
 use ouro_arc::{SENT_ELSEWHERE, SideEffectStatus};
 use ouro_core::{CancelToken, Trust};
+use ouro_sense_host::host::Host;
 use ouro_sense_host::media::OutboundMedia;
 use std::collections::{HashMap, HashSet};
 
@@ -700,9 +701,10 @@ impl Copies {
         let host = daemon.sense_host();
         let connected = host.as_ref().is_some_and(|h| h.is_connected(sense));
         let too_old = |call: &Call| self.clock.now_ms().saturating_sub(call.left_ms) >= SILENT;
+        let made_before = self.made_before(host.as_ref(), sense, &call);
         // Kept until the message has gone.
         let mut files = None;
-        if connected && has_files(&call.input) && !too_old(&call) {
+        if connected && made_before.is_none() && has_files(&call.input) && !too_old(&call) {
             let (folder, input) = self.files_of(daemon, &call)?;
             files = Some(folder);
             call.input = input;
@@ -714,7 +716,7 @@ impl Copies {
                 return None;
             }
             Err(format!("{} didn't get to this in time", self.place.name))
-        } else if let Some(said) = self.phoned_here(&call) {
+        } else if let Some(said) = made_before.clone() {
             said
         } else if watch || connected {
             daemon.call_for_another(&call)
@@ -726,7 +728,7 @@ impl Copies {
         // The journal outlives a restart, so it knows of every try, and of every hand-over to a
         // turn running in that chat.
         let untried = || {
-            if self.phoned_here(&call).is_some() {
+            if made_before.is_some() {
                 return Some(false);
             }
             if call.tool == For::VoiceCall {
@@ -760,18 +762,33 @@ impl Copies {
         })
     }
 
-    /// What came of phone call `call` when this machine made it for a turn of its own, which the
-    /// machine that asks has taken over since.
-    fn phoned_here(&self, call: &Call) -> Option<Result<String, String>> {
-        if call.tool != For::VoiceCall {
+    /// What came of `call` when this machine made it for a turn of its own, which the machine that
+    /// asks has taken over since.
+    fn made_before(
+        &self,
+        host: Option<&Host>,
+        sense: &str,
+        call: &Call,
+    ) -> Option<Result<String, String>> {
+        if call.tool == For::CancelScheduledTask {
             return None;
+        }
+        let unsure = || Err("it was tried here before, and nothing says how it ended".into());
+        if call.tool == For::SendMessage
+            && host.is_some_and(|h| h.was_handed(sense, &call.key).unwrap_or(true))
+        {
+            return Some(unsure());
         }
         let row = match self.store.get_side_effect(&call.key) {
             Ok(row) => row.filter(|row| row.status != SideEffectStatus::Cleared)?,
             Err(e) => return Some(Err(e.to_string())),
         };
-        let unsure = || "it was tried here before, and nothing says how it ended".to_string();
-        Some(row.receipt.map(|r| r.to_string()).ok_or_else(unsure))
+        Some(row.receipt.map_or_else(unsure, |receipt| {
+            Ok(match call.tool {
+                For::SendMessage => said_receipt(&call.input, &receipt),
+                _ => receipt.to_string(),
+            })
+        }))
     }
 
     fn answer_to(&self, call: &Call) -> Option<Result<String, NoReceipt>> {

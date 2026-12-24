@@ -1478,6 +1478,9 @@ impl Host {
             Level::Info,
             &[("sense_id", json!(hello.sense_id))],
         );
+        if let Some(copies) = self.inner.copies.get() {
+            copies.connected();
+        }
         let host = self.clone();
         let recovering = Arc::clone(&link);
         std::thread::spawn(move || {

@@ -2,7 +2,9 @@ import { afterEach, beforeAll, describe, expect, it } from "vitest"
 import {
   ready,
   didKeyIdentityFromEd25519,
+  openSealed,
   sealEnvelope,
+  sealTo,
   wrapInDataPart,
   type DidKeyIdentity,
   type Sodium,
@@ -193,6 +195,37 @@ describe("Slice-1 inbound integration (5-point proof through startA2AServer)", (
     // Sealed to someoneElse, not our server's identity → unseal/recipient mismatch.
     const response = await post(sealedCoordination(a, someoneElse))
     expect("error" in response).toBe(true)
+    expect(seen.length).toBe(0)
+  })
+
+  it("TAMPERED or REBOUND: changed ciphertext, or a right signature moved to another recipient or kind → rejected, no turn", async () => {
+    tmp = createTmpBundle({ agentName: "int-rebound" })
+    const { recipient, seen } = await startServer(tmp.agentRoot)
+    const a = mintIdentity()
+    const bystander = mintIdentity()
+    await seedFriend(tmp.agentRoot, a.did, "family")
+
+    const envelope = { fromAgentId: a.did, note: "hello", issuedAt: new Date().toISOString() }
+    const sealFor = (to: DidKeyIdentity) => sealEnvelope({ sodium, envelope, friendsKind: "coordination", fromIdentity: a, recipientDid: to.did, recipientX25519Pub: to.x25519Pub })
+    /** Open a sealed envelope as `holder`, edit the fields outside its signature, and seal it to the recipient. */
+    const reseal = (holder: DidKeyIdentity, edit: Record<string, unknown>) => {
+      const sealed = sealFor(holder)
+      const bytes = openSealed({ sodium, blob: sealed.sealed, recipientX25519Priv: holder.x25519Priv, recipientX25519Pub: holder.x25519Pub, recipientDid: holder.did })
+      const plaintext = { ...JSON.parse(new TextDecoder().decode(bytes)) as Record<string, unknown>, ...edit }
+      return { v: sealed.v, sealed: sealTo({ sodium, plaintextBytes: new TextEncoder().encode(JSON.stringify(plaintext)), recipientX25519Pub: recipient.x25519Pub, recipientDid: recipient.did, v: sealed.v }) }
+    }
+    const genuine = sealFor(recipient)
+    const flipped = genuine.sealed.ct[10] === "A" ? "B" : "A"
+    const tampered = { ...genuine, sealed: { ...genuine.sealed, ct: `${genuine.sealed.ct.slice(0, 10)}${flipped}${genuine.sealed.ct.slice(11)}` } }
+
+    for (const [sealedEnvelope, reason] of [
+      [tampered, "unseal_failed"],
+      [reseal(bystander, { recipient: recipient.did }), "signed_recipient_mismatch"],
+      [reseal(recipient, { friendsKind: "message" }), "signed_kind_mismatch"],
+    ] as const) {
+      const response = await post(wrapInDataPart({ sealedEnvelope, recipientDid: recipient.did }))
+      expect("error" in response && response.error.message).toContain(`rejected: ${reason}`)
+    }
     expect(seen.length).toBe(0)
   })
 

@@ -175,6 +175,8 @@ pub struct Moved {
     pub lane: LaneName,
     /// The model it was on before.
     pub from: Option<String>,
+    /// That model's provider.
+    pub from_provider: Option<String>,
     pub answered_ms: u64,
 }
 
@@ -182,6 +184,8 @@ pub struct Moved {
 pub enum SwitchError {
     /// The provider's live listing doesn't have the model; `close` are listed ids of its line.
     NotOffered { url: String, close: Vec<String> },
+    /// The agent has no stored credential for the provider, so nothing was asked.
+    NoCredential { provider: String },
     /// The new model didn't answer the test request for `lane`: the provider's error.
     TestFailed { lane: LaneName, error: String },
     /// `agent.json` changed while the test ran, so it was left as it is now.
@@ -201,6 +205,9 @@ impl std::fmt::Display for SwitchError {
                 "it is not in the provider's listing at {url}; of its line it lists {}",
                 close.join(", ")
             ),
+            Self::NoCredential { provider } => {
+                write!(f, "the agent has no stored `{provider}` credential")
+            }
             Self::TestFailed { lane, error } => write!(
                 f,
                 "it didn't answer the `{}` lane's test request: {error}",
@@ -265,11 +272,11 @@ pub fn switch_lanes(
             creds,
             &ctx,
             redactor,
-        )
-        .map_err(|error| SwitchError::TestFailed { lane, error })?;
+        )?;
         moved.push(Moved {
             lane,
             from: agent.lane(lane).model.clone(),
+            from_provider: agent.lane(lane).provider.clone(),
             answered_ms,
         });
     }

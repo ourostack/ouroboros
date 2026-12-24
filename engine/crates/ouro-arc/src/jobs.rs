@@ -4,7 +4,7 @@
 use crate::error::{ArcError, Result};
 use crate::machine::remembered;
 use crate::store::ArcStore;
-use crate::util::{from_i64, to_i64};
+use crate::util::{from_i64, sha256_hex, to_i64};
 use rusqlite::{OptionalExtension, params};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -140,6 +140,39 @@ fn build_job(row: JobRow) -> Result<JobRecord> {
 }
 
 impl ArcStore {
+    /// A log label, never an authorization check. A random salt local to this database keeps
+    /// someone with just the logs from guessing a chat or phone number by hashing candidates.
+    pub fn shell_session_id(&self, session: &str) -> Result<String> {
+        let db = self.lock_conn();
+        let read = || {
+            db.query_row(
+                "SELECT json_extract(body, '$') FROM runtime_blobs WHERE key = 'shell_session_salt'",
+                [],
+                |row| row.get::<_, String>(0),
+            )
+        };
+        let salt = match read().optional()? {
+            Some(salt) => salt,
+            None => {
+                // Another daemon may have won the first insert. Both must use the saved salt.
+                db.execute(
+                    "INSERT INTO runtime_blobs (key, body) VALUES ('shell_session_salt', json_quote(hex(randomblob(32)))) \
+                     ON CONFLICT(key) DO NOTHING",
+                    [],
+                )?;
+                read()?
+            }
+        };
+        if salt.len() != 64 || !salt.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(ArcError::CorruptRow {
+                table: "runtime_blobs".into(),
+                id: "shell_session_salt".into(),
+                detail: "expected a 32-byte hexadecimal salt".into(),
+            });
+        }
+        Ok(sha256_hex(&serde_json::to_vec(&(session, salt))?))
+    }
+
     pub fn register_job(&self, job: &NewJob) -> Result<()> {
         self.transaction(|tx| {
             tx.conn().execute(

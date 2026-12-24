@@ -21,6 +21,7 @@
 //! restarted daemon reads on from where the last one stopped.
 
 use crate::Daemon;
+use crate::heart::obligations;
 use crate::senses::events::{heard_to_ms, undated};
 use ouro_arc::{
     ArcStore, JobMonitor, JobStatus, KIND_JOB_MONITORS, KIND_SCHEDULED_TASKS, MonitorEnd,
@@ -31,11 +32,12 @@ use ouro_core::telemetry::{Level, TelemetryEvent};
 use ouro_core::{ContentBlock, Message, OsRng, Role, ToolCall, random_hex};
 use ouro_hands::{JobError, JobManager};
 use ouro_mind::now::NEWS_PREFIX;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::io::{Read, Seek, SeekFrom};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
 
 /// Times a job whose process vanished is started again before its monitor reports a crash.
@@ -319,7 +321,11 @@ fn relaunch(daemon: &Daemon, monitor: &JobMonitor, task: &ScheduledTask) -> Opti
         name: "shell".into(),
         input: json!({"command": monitor.command, "cwd": monitor.cwd, "background": true}),
     };
-    let session = format!("scheduled:{}", task.id);
+    let session = task
+        .created_by_session
+        .clone()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| format!("scheduled:{}", task.id));
     let trust = crate::heart::scheduler::resolve_task_trust(task);
     let outcome = daemon.run_tool_unattended(&session, trust, &call).ok()?;
     let body: Value = serde_json::from_str(&outcome.content).ok()?;
@@ -668,6 +674,42 @@ pub(crate) fn kept_here(arc: &ArcStore, tasks: &[ScheduledTask]) -> Vec<String> 
             && of(arc, &t.id).is_some_and(|m| !m.done && kept_by(arc, t, &m).is_none())
     });
     live.map(|t| t.id.clone()).collect()
+}
+
+/// What a watch is for, as its machine tells the agent's other copies.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct Watched {
+    /// Its prompt, cut short.
+    pub what: String,
+    /// The desk cards it names. One that names none may still cover some.
+    pub cards: Vec<String>,
+    /// It can wake more than once.
+    pub standing: bool,
+}
+
+/// What each of `tasks` that is a watch this machine keeps is for.
+pub(crate) fn watched(arc: &ArcStore, root: &Path, tasks: &[ScheduledTask]) -> Vec<Watched> {
+    let kept = kept_here(arc, tasks);
+    let kept = tasks.iter().filter(|t| kept.contains(&t.id));
+    kept.filter_map(|t| {
+        let monitor = of(arc, &t.id)?;
+        let words = format!("{} {}", t.prompt, monitor.command);
+        let mut cards: Vec<String> = words
+            .split(|c: char| !(c.is_ascii_alphanumeric() || "-_/".contains(c)))
+            .flat_map(|path| path.split('/').zip(path.split('/').skip(1)))
+            .filter(|(track, slug)| !track.is_empty() && slug.contains('-'))
+            .map(|(track, slug)| format!("{track}/{slug}"))
+            .collect();
+        cards.sort();
+        cards.dedup();
+        cards.retain(|c| obligations::is_card(arc, root, c));
+        Some(Watched {
+            what: ouro_mind::now::gist(&t.prompt),
+            cards,
+            standing: monitor.max_wakes > 1,
+        })
+    })
+    .collect()
 }
 
 /// What a woken task's prompt says about the wake.

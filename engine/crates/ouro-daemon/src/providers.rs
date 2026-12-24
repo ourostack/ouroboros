@@ -5,6 +5,7 @@
 //! is strictly forbidden.
 
 use crate::credentials::{CredentialError, CredentialLookup, CredentialManager};
+use crate::models::SwitchError;
 use crate::synthetic::{SYNTHETIC_PROVIDER, SyntheticModel};
 use crate::{DaemonError, Result};
 use ouro_core::telemetry::{Level, NullSink, TelemetryEvent, TelemetrySink};
@@ -290,6 +291,34 @@ impl LiveLanes {
         };
         Self {
             agent: configured.clone(),
+            outward: next(LaneName::Outward, &self.outward),
+            inner: next(LaneName::Inner, &self.inner),
+        }
+    }
+
+    /// Whether `lane` asks `provider`, first or as a fallback.
+    pub(crate) fn uses(&self, lane: LaneName, provider: &str) -> bool {
+        let configured = self.agent.lane(lane);
+        configured.is_complete()
+            && (configured.provider.as_deref() == Some(provider)
+                || parse_lane_fallbacks(&self.agent, lane)
+                    .iter()
+                    .any(|target| target.provider == provider))
+    }
+
+    /// The same lanes, with the new executor `build` gives for each one that uses `provider`. One it
+    /// gives none for stays as it is.
+    pub(crate) fn rebuilt_for(
+        &self,
+        provider: &str,
+        build: impl Fn(LaneName) -> Option<Arc<dyn ModelExecutor>>,
+    ) -> Self {
+        let next = |lane: LaneName, kept: &Option<Arc<dyn ModelExecutor>>| {
+            let new = self.uses(lane, provider).then(|| build(lane)).flatten();
+            new.or_else(|| kept.clone())
+        };
+        Self {
+            agent: self.agent.clone(),
             outward: next(LaneName::Outward, &self.outward),
             inner: next(LaneName::Inner, &self.inner),
         }
@@ -681,9 +710,16 @@ pub fn test_model(
     creds: &CredentialManager,
     ctx: &BuildContext,
     redactor: &ouro_core::redact::SecretRedactor,
-) -> std::result::Result<u64, String> {
-    let executor = build_one(provider, creds, &CredentialLookup::default(), ctx)
-        .map_err(|e| redactor.redact(&e.to_string()))?;
+) -> std::result::Result<u64, SwitchError> {
+    let failed = |e: String| SwitchError::TestFailed {
+        lane,
+        error: redactor.redact(&e),
+    };
+    let executor =
+        build_one(provider, creds, &CredentialLookup::default(), ctx).map_err(|e| match e {
+            DaemonError::CredentialRequired { provider } => SwitchError::NoCredential { provider },
+            e => failed(e.to_string()),
+        })?;
     let settings = agent.lane(lane);
     let mut request = ModelRequest::new(
         lane.as_str(),
@@ -694,8 +730,7 @@ pub fn test_model(
     request.max_tokens = settings.max_tokens.unwrap_or(4096).min(4096);
     request.effort = settings.effort;
     request.thinking = settings.thinking.clone();
-    ask_once(executor.as_ref(), &request, ctx.clock.as_ref())
-        .map_err(|e| redactor.redact(&e.to_string()))
+    ask_once(executor.as_ref(), &request, ctx.clock.as_ref()).map_err(|e| failed(e.to_string()))
 }
 
 /// The models a provider lists for this agent's own credential, with what the listing says of

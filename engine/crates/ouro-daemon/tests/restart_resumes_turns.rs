@@ -198,6 +198,12 @@ fn a_daemon_killed_mid_turn_loses_no_turn_and_repeats_no_side_effect() {
         assert_eq!(turn.status, TurnStatus::Running, "{key}");
     }
 
+    // Whoever waits for one is told that it isn't over, and then its reply.
+    let mut waited_for = TurnRequest::new("desk", "note it");
+    waited_for.inbound_key = Some(AFTER_CALL.into());
+    let reader = Daemon::open(&root).unwrap();
+    assert!(reader.turn_end(&waited_for).unwrap().is_none());
+
     let (daemon, model, server) = start(&root, Arc::new(Stuck(None)));
     let give_up = Instant::now() + PATIENCE;
     for key in TURNS {
@@ -211,6 +217,9 @@ fn a_daemon_killed_mid_turn_loses_no_turn_and_repeats_no_side_effect() {
         };
         assert_eq!((turn.attempts, turn.last_error), (2, None), "{key}");
     }
+
+    let end = reader.turn_end(&waited_for).unwrap().unwrap();
+    assert_eq!((&*end.status, &*end.text), ("completed", REPLY));
 
     // Each call ran once, and each turn replied once, from one more request.
     let notes = std::fs::read_to_string(root.join("notes.txt")).unwrap();
@@ -235,6 +244,17 @@ fn a_daemon_killed_mid_turn_loses_no_turn_and_repeats_no_side_effect() {
     assert_eq!(ask(&server, AFTER_CALL).unwrap()["status"], "duplicate");
     let status = daemon.status().unwrap();
     assert_eq!(status["recent_turn_failures"]["count"], 0, "{status}");
+    // The daemon notes why it stopped a turn beside its end.
+    let mut stopped = TurnRequest::new("kitchen", "note it");
+    stopped.inbound_key = Some(IN_CALL.into());
+    store
+        .note_turn_error(IN_CALL, "stopped on request")
+        .unwrap();
+    let end = reader.turn_end(&stopped).unwrap().unwrap();
+    assert_eq!(
+        (&*end.status, &*end.text),
+        ("abandoned", "stopped on request")
+    );
     let task = || store.get_scheduled_task("rem-1").unwrap().unwrap().body;
     while task().status != "completed" {
         assert!(Instant::now() < give_up, "{:?}", task());
@@ -596,12 +616,23 @@ fn a_turn_that_fails_after_a_restart_is_over_and_the_agent_is_told_once() {
     let config = ControlConfig::default();
     let _server = ControlServer::start(Arc::clone(&daemon), Arc::new(Down), None, config).unwrap();
     let give_up = Instant::now() + PATIENCE;
-    while told(&store).is_empty() {
-        assert!(Instant::now() < give_up, "the agent was never told");
+    // The daemon tells the agent first so a restart between writes can't lose the notice.
+    let turn = loop {
+        let notices = told(&store).len();
+        let turn = store.turn_attempt(AFTER_CALL).unwrap().unwrap();
+        if notices > 0 && turn.status == TurnStatus::Abandoned {
+            break turn;
+        }
+        assert!(
+            Instant::now() < give_up,
+            "{AFTER_CALL}: waiting for notice and abandonment; notices={notices}, \
+             status={:?}, attempts={}",
+            turn.status,
+            turn.attempts
+        );
         std::thread::sleep(Duration::from_millis(20));
-    }
-    let turn = store.turn_attempt(AFTER_CALL).unwrap().unwrap();
-    assert_eq!((turn.status, turn.attempts), (TurnStatus::Abandoned, 2));
+    };
+    assert_eq!(turn.attempts, 2);
     assert!(daemon.interrupted_turns().unwrap().is_empty());
     let told = told(&store);
     assert_eq!(told.len(), 1);
