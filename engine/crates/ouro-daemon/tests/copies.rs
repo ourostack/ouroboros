@@ -117,7 +117,12 @@ type Chat = Arc<Mutex<Vec<u64>>>;
 
 impl SenseHandler for Phone {
     fn outbound(&self, p: OutboundParams) -> Result<DeliveryReceipt, RpcError> {
-        self.sent.lock().unwrap().push(p.text);
+        let files = p.attachments.iter().map(|file| {
+            let held = std::fs::read_to_string(file.path.as_ref().unwrap()).unwrap();
+            format!("{}: {held}", file.name.as_ref().unwrap())
+        });
+        let said = files.chain(std::iter::once(p.text));
+        self.sent.lock().unwrap().extend(said);
         self.chat.lock().unwrap().push(self.clock.now_ms());
         if self.unconfirmed {
             return Err(RpcError::new(code::INTERNAL_ERROR, "the word was lost"));
@@ -2236,7 +2241,11 @@ impl World {
             clock: self.clock.clone(),
             unconfirmed,
         };
-        let sense = self.connect(copy, Capabilities::default(), Arc::new(phone));
+        let capabilities = Capabilities {
+            media_upload: true,
+            ..Capabilities::default()
+        };
+        let sense = self.connect(copy, capabilities, Arc::new(phone));
         Chatting { sense, sent }
     }
 }
@@ -2423,7 +2432,7 @@ fn sending_until(
     let (copies, cancel) = (Arc::clone(&from.copies), cancel.clone());
     let input = json!({"sense": "teams", "conversation_id": chat, "text": text});
     std::thread::spawn(move || {
-        copies.send_through_another("cli:here", Trust::Family, key, &input, &cancel)
+        copies.send_through_another("cli:here", Trust::Family, key, &input, &[], &cancel)
     })
 }
 
@@ -2755,7 +2764,6 @@ fn a_message_handed_to_a_running_turn_here_goes_through_no_other_copy() {
     hangs.store(false, SeqCst);
 }
 
-/// What the remote has of calls left for other machines.
 /// Windows moves no folder while a file in it is open, and the copies' git may have one open.
 fn move_dir(from: &std::path::Path, to: &std::path::Path) {
     let until = std::time::Instant::now() + Duration::from_secs(30);
@@ -2765,6 +2773,7 @@ fn move_dir(from: &std::path::Path, to: &std::path::Path) {
     }
 }
 
+/// What the remote has of calls left for other machines.
 fn calls_left(w: &World) -> String {
     let left = Command::new("git")
         .args(["for-each-ref", "--format=%(objectname) %(refname)"])
@@ -3226,4 +3235,86 @@ fn a_watch_is_not_said_to_have_ended_because_a_machine_that_never_ran_it_does_no
     assert!(said.contains("Not cancelled"), "{said}");
     tool_on(&first, "cancel_scheduled_task", json!({"id": id})).unwrap();
     w.pass(15 * SECOND, &[&first]);
+}
+
+/// `send_message` with two files from `from`, on a thread of its own.
+#[cfg(unix)]
+fn sending_files(w: &World, from: &Copy) -> JoinHandle<Result<Value, String>> {
+    let paths = [("plan.txt", "the plan"), ("costs.txt", "the costs")].map(|(name, held)| {
+        let path = w.dir.path().join(name);
+        std::fs::write(&path, held).unwrap();
+        json!({"path": path})
+    });
+    let daemon = Arc::clone(&from.daemon);
+    let input = json!({
+        "sense": "teams", "conversation_id": "chat-ari", "text": "both", "attachments": paths,
+    });
+    std::thread::spawn(move || tool_by(&daemon, "send_message", &input))
+}
+
+/// What the remote holds of calls, their files and their answers.
+#[cfg(unix)]
+fn left_of_calls(w: &World) -> String {
+    let left = Command::new("git")
+        .args(["for-each-ref", "refs/ouro/calls", "refs/ouro/answers"])
+        .arg("refs/ouro/files")
+        .current_dir(w.dir.path().join("remote.git"))
+        .output()
+        .unwrap();
+    String::from_utf8(left.stdout).unwrap()
+}
+
+#[cfg(unix)]
+const BOTH: [&str; 3] = ["plan.txt: the plan", "costs.txt: the costs", "both"];
+
+#[cfg(unix)]
+#[test]
+fn files_go_out_with_their_text_through_the_copy_that_has_the_sense() {
+    let (w, first, second, teams) = teams_on_the_first();
+    let up = [&first, &second];
+    let receipt = until_sent(&w, &up, sending_files(&w, &second)).unwrap();
+    assert_eq!(
+        (&receipt["delivered"], &receipt["via"]),
+        (&json!(true), &json!("mini"))
+    );
+    assert_eq!(receipt["attachments"][1]["name"], "costs.txt");
+    assert_eq!(*teams.sent.lock().unwrap(), BOTH);
+    assert_eq!(left_of_calls(&w), "");
+}
+
+#[cfg(unix)]
+#[test]
+fn files_whose_receipt_was_lost_go_out_once_though_the_other_copy_restarts() {
+    let (w, first, second, teams) = teams_on_the_first();
+    let hook = refusing(&w, "answers");
+    let said = until_sent(&w, &[&first, &second], sending_files(&w, &second)).unwrap_err();
+    assert!(said.contains("may have gone out"), "{said}");
+    assert_eq!(*teams.sent.lock().unwrap(), BOTH);
+    std::fs::remove_file(&hook).unwrap();
+    let Chatting { sense, sent } = teams;
+    drop((sense, first));
+    let first = w.start("mini");
+    let again = w.teams_on(&first);
+    w.pass(MINUTE, &[&first, &second]);
+    let receipt = until_sent(&w, &[&first, &second], sending_files(&w, &second)).unwrap();
+    assert_eq!(receipt["via"], "mini");
+    assert_eq!(
+        (sent.lock().unwrap().len(), sent_by(&again)),
+        (BOTH.len(), 0)
+    );
+    assert_eq!(left_of_calls(&w), "");
+}
+
+#[cfg(unix)]
+#[test]
+fn files_that_cannot_be_handed_over_are_said_to_be_unsent() {
+    let (w, first, second, teams) = teams_on_the_first();
+    let hook = refusing(&w, "files");
+    let up = [&first, &second];
+    let said = until_sent(&w, &up, sending_files(&w, &second)).unwrap_err();
+    assert!(said.contains("Nothing was sent"), "{said}");
+    assert_eq!((sent_by(&teams), left_of_calls(&w)), (0, String::new()));
+    std::fs::remove_file(&hook).unwrap();
+    until_sent(&w, &up, sending_files(&w, &second)).unwrap();
+    assert_eq!(*teams.sent.lock().unwrap(), BOTH);
 }
