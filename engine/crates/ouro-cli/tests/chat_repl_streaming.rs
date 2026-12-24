@@ -1195,7 +1195,14 @@ fn doctor_fits_the_bundle_check_on_a_few_lines() {
         format!("{red} red")
     };
     assert!(lines[0].ends_with(&head), "{text}");
-    assert!(lines.len() <= 8, "one line per area, not a dump: {text}");
+    // How many depends on the Mac: one with `ouro` installed has lines about that too.
+    let mut areas = std::collections::BTreeSet::new();
+    for line in &lines[1..] {
+        let mut words = line.split_whitespace();
+        let new = areas.insert(words.next());
+        let verdict = matches!(words.next(), Some("green" | "red" | "unproven"));
+        assert!(new && verdict, "one line per area, not a dump: {text}");
+    }
     assert!(lines.iter().any(|l| l.starts_with("  lanes ")), "{text}");
     let entry = &summary.transcript[0];
     assert_eq!(entry["command"], "/doctor");
