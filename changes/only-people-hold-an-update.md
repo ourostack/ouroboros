@@ -1,0 +1,1 @@
+An update no longer waits for other agents and coding sessions to go quiet. Only a message from a person in the last 15 minutes, or a running turn, holds it. The update log now gives every reason it is waiting.

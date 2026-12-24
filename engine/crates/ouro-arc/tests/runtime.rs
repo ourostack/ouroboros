@@ -3545,24 +3545,25 @@ fn outbound_history_cas_defers_atomically_while_any_approval_checkpoint_active()
 }
 
 #[test]
-fn last_external_inbound_skips_the_agents_own_work() {
+fn only_a_persons_message_counts_as_one() {
     let b = bundle();
     let s = store_in(b.path());
-    assert_eq!(s.last_external_inbound_ms().unwrap(), None);
-    let said = |transport: &str, key: &str, at: u64| {
-        let payload = json!({});
+    assert_eq!(s.last_person_inbound_ms().unwrap(), None);
+    let said = |transport: &str, at: u64, meta: serde_json::Value| {
+        let payload = json!({"params": {"transport_meta": meta}});
         let ev = InboundEvent {
             transport,
-            idempotency_key: key,
+            idempotency_key: &format!("{transport}:{at}"),
             payload: &payload,
         };
         s.record_inbound(&ev, at).unwrap();
     };
-    said("teams", "teams:1", 100);
-    said("habit", "habit:1", 200);
-    said("scheduler", "scheduler:1", 300);
-    said("subagent", "subagent:1", 400);
-    assert_eq!(s.last_external_inbound_ms().unwrap(), Some(100));
-    said("cli", "cli:1", 500);
-    assert_eq!(s.last_external_inbound_ms().unwrap(), Some(500));
+    said("teams", 100, json!(null));
+    for (at, transport) in (200..).zip(["habit", "scheduler", "subagent", "a2a", "mcp", "cli"]) {
+        said(transport, at, json!(null));
+    }
+    said("imessage", 300, json!({"relay": {"from": "mcp:desk"}}));
+    assert_eq!(s.last_person_inbound_ms().unwrap(), Some(100));
+    said("imessage", 400, json!({"is_group": true}));
+    assert_eq!(s.last_person_inbound_ms().unwrap(), Some(400));
 }

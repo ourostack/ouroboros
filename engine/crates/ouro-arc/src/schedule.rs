@@ -1405,16 +1405,18 @@ impl ArcStore {
         due
     }
 
-    /// When a person (or another agent) last messaged the agent, or `None` when nobody has: the
-    /// newest inbound on any transport but the agent's own habits, scheduled tasks and
-    /// sub-agents. It reads back from the newest entry, so it stays cheap on a long journal.
-    pub fn last_external_inbound_ms(&self) -> Result<Option<u64>> {
+    /// When a person last messaged the agent, or `None` when nobody has. The agent's own work,
+    /// other agents and coding sessions go on all day, so they don't count: not on their own
+    /// transports, nor when one's message is handed to a person's chat (`relay`). Someone typing
+    /// in the CLI looks like a coding session there, so they aren't counted either.
+    pub fn last_person_inbound_ms(&self) -> Result<Option<u64>> {
         self.read_transaction(|tx| {
             let at: Option<i64> = tx
                 .conn()
                 .query_row(
                     "SELECT received_at_ms FROM inbound_journal \
-                     WHERE transport NOT IN ('habit', 'scheduler', 'subagent') \
+                     WHERE transport NOT IN ('habit', 'scheduler', 'subagent', 'a2a', 'mcp', 'cli') \
+                     AND json_type(payload, '$.params.transport_meta.relay') IS NULL \
                      ORDER BY seq DESC LIMIT 1",
                     [],
                     |r| r.get(0),
