@@ -370,7 +370,7 @@ const COMMANDS: &[Command] = &[
         args: &[
             Arg {
                 name: "flight",
-                description: "The flight number, as AS342",
+                description: "The flight number, as XY123",
                 required: true,
                 rest: false,
                 listed_by: None,
@@ -401,7 +401,7 @@ const COMMANDS: &[Command] = &[
             "which_leg",
             "watch_ended",
         ],
-        example: "ouro-v2 flight AS342 2026-12-24 --from TPA --agent me",
+        example: "ouro-v2 flight XY123 2027-03-04 --from JFK --agent me",
     },
     Command {
         name: "doctor",
