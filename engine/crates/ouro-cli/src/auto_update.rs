@@ -123,8 +123,9 @@ pub(crate) trait Host {
     fn installed(&self) -> Option<(String, String)>;
     /// Copies the installed binaries aside, for [`Host::put_back`].
     fn keep(&self) -> Result<(), String>;
-    /// Installs `tag` with [`updater::run_update`].
-    fn install(&self, tag: &str) -> Result<(), String>;
+    /// Installs the newest release with [`updater::run_update`] when it is newer than what is
+    /// installed now, and returns its tag.
+    fn install(&self) -> Result<Option<String>, String>;
     fn put_back(&self) -> Result<(), String>;
     /// Restarts `agent`'s daemon and senses, and returns once a new daemon answers.
     fn restart(&self, agent: &Agent) -> Result<(), String>;
@@ -305,14 +306,15 @@ pub(crate) fn run(host: &dyn Host) -> Done {
         return none();
     }
     let mut state = host.state();
+    let up_to_date = |mut state: State| {
+        if state.candidate.take().is_some() {
+            host.save(&state);
+        }
+        Done::UpToDate
+    };
     let tag = match host.newer() {
         Ok(Some(tag)) => tag,
-        Ok(None) => {
-            if state.candidate.take().is_some() {
-                host.save(&state);
-            }
-            return Done::UpToDate;
-        }
+        Ok(None) => return up_to_date(state),
         Err(e) => return Done::Failed(format!("could not look for a release: {e}")),
     };
     if state.failed.as_ref().is_some_and(|f| f.tag == tag) {
@@ -360,11 +362,15 @@ pub(crate) fn run(host: &dyn Host) -> Done {
     if let Err(e) = host.keep() {
         return Done::Failed(format!("could not keep the installed build: {e}"));
     }
-    if let Err(e) = host.install(&tag) {
-        return Done::Failed(format!("could not install {tag}: {e}"));
-    }
-    let checked = match host.installed() {
-        Some((_, commit)) => restart_onto(host, &running, &commit),
+    // Someone may have installed another build during the wait, so this looks again.
+    let tag = match host.install() {
+        Ok(Some(tag)) => tag,
+        Ok(None) => return up_to_date(state),
+        Err(e) => return Done::Failed(format!("could not install {tag}: {e}")),
+    };
+    let build = host.installed();
+    let checked = match &build {
+        Some((_, commit)) => restart_onto(host, &running, commit),
         None => Err(Halt {
             restarted: 0,
             why: format!("{tag} was installed and its build could not be read"),
@@ -376,6 +382,13 @@ pub(crate) fn run(host: &dyn Host) -> Done {
         host.save(&state);
         return Done::Installed(tag);
     };
+    if let (Some((_, ours)), Some((other, theirs))) = (&build, host.installed())
+        && *ours != theirs
+    {
+        return Done::Waiting(format!(
+            "{other} was installed over {tag} while the job checked it, so the job left it there"
+        ));
+    }
     // Only the agents it restarted run the new build; the rest still run the old one.
     let restarted: Vec<(Agent, BTreeSet<String>)> = running
         .iter()
@@ -514,20 +527,17 @@ impl Mac {
         self.state.join("auto-update-previous")
     }
 
-    fn options(&self, tag: Option<&str>) -> updater::UpdateOptions {
-        updater::UpdateOptions {
+    fn update(&self, check_only: bool) -> Result<updater::UpdateResult, String> {
+        let options = updater::UpdateOptions {
             current_version: crate::cli_version().to_string(),
             repo: updater::DEFAULT_REPO.to_string(),
-            requested_version: tag.map(str::to_string),
-            check_only: tag.is_none(),
+            requested_version: None,
+            check_only,
             install_dir: Some(self.dir.clone()),
             target: self.target,
-        }
-    }
-
-    fn update(&self, tag: Option<&str>) -> Result<updater::UpdateResult, String> {
+        };
         let transport = updater::HttpsReleaseTransport::new(crate::cli_version());
-        updater::run_update(&self.options(tag), &transport)
+        updater::run_update(&options, &transport)
     }
 
     /// The names of the release's binaries on this platform.
@@ -605,7 +615,7 @@ impl Host for Mac {
     }
 
     fn newer(&self) -> Result<Option<String>, String> {
-        match self.update(None)? {
+        match self.update(true)? {
             updater::UpdateResult::Check(rep) if rep.update_available => {
                 Ok(Some(rep.latest_version))
             }
@@ -633,8 +643,11 @@ impl Host for Mac {
         Ok(())
     }
 
-    fn install(&self, tag: &str) -> Result<(), String> {
-        self.update(Some(tag)).map(drop)
+    fn install(&self) -> Result<Option<String>, String> {
+        match self.update(false)? {
+            updater::UpdateResult::Installed(rep) => Ok(Some(rep.latest_version)),
+            _ => Ok(None),
+        }
     }
 
     fn put_back(&self) -> Result<(), String> {
@@ -870,6 +883,8 @@ mod tests {
         last_inbound: Cell<Option<u64>>,
         release: Option<&'static str>,
         installed: RefCell<&'static str>,
+        /// A build someone installs by hand at the job's first pause.
+        by_hand: Cell<Option<&'static str>>,
         /// Whether the new build comes up running and green.
         good: bool,
         /// When someone runs `ouro-v2 down`: before the restart, or during it; or "by hand", before
@@ -889,6 +904,7 @@ mod tests {
                 last_inbound: Cell::new(None),
                 release: Some(NEW),
                 installed: RefCell::new(OLD),
+                by_hand: Cell::new(None),
                 good,
                 down: None,
                 stopped: Cell::new(false),
@@ -917,6 +933,9 @@ mod tests {
         fn pause(&self, time: Duration) {
             let ms = u64::try_from(time.as_millis()).unwrap();
             self.now.set(self.now.get() + ms);
+            if let Some(build) = self.by_hand.take() {
+                *self.installed.borrow_mut() = build;
+            }
             // Each pause moves to the next turn count the test scripted, and stays on the last.
             let mut turns = self.turns.borrow_mut();
             if turns.len() > 1 {
@@ -945,15 +964,17 @@ mod tests {
             self.step("keep");
             Ok(())
         }
-        fn install(&self, tag: &str) -> Result<(), String> {
+        fn install(&self) -> Result<Option<String>, String> {
             assert_eq!(self.turns.borrow()[0], 0, "installed during a running turn");
             let release = self.release.unwrap();
-            assert_eq!(tag, release);
-            self.step(&format!("install {tag}"));
+            if !updater::is_newer(*self.installed.borrow(), release) {
+                return Ok(None);
+            }
+            self.step(&format!("install {release}"));
             *self.installed.borrow_mut() = release;
             self.stopped
                 .set(matches!(self.down, Some("before" | "by hand")));
-            Ok(())
+            Ok(Some(release.into()))
         }
         fn put_back(&self) -> Result<(), String> {
             self.step("put back");
@@ -1073,6 +1094,36 @@ mod tests {
     }
 
     #[test]
+    fn a_newer_build_someone_installs_meanwhile_stays() {
+        // While the job waits for a turn to end.
+        let world = World::new(true);
+        *world.turns.borrow_mut() = vec![1, 0];
+        world.by_hand.set(Some(NEWER));
+        assert_eq!(run(&world), Done::UpToDate);
+        assert_eq!(*world.steps.borrow(), ["keep"]);
+        assert_eq!(
+            world.state(),
+            State {
+                seen_ms: world.state().seen_ms,
+                ..State::default()
+            }
+        );
+
+        // While it checks the build it installed, which would have been put back.
+        let world = World::new(false);
+        world.by_hand.set(Some(NEWER));
+        let Done::Waiting(why) = run(&world) else {
+            panic!("the job leaves a build it didn't install")
+        };
+        assert!(
+            why.contains("v2-alpha.49 was installed over v2-alpha.48"),
+            "{why}"
+        );
+        assert_eq!(*world.installed.borrow(), NEWER);
+        assert!(world.state().failed.is_none());
+    }
+
+    #[test]
     fn a_newer_release_keeps_the_original_wait_across_runs() {
         let mut world = World::new(true);
         let start = world.now.get();
@@ -1178,10 +1229,10 @@ mod tests {
             fn keep(&self) -> Result<(), String> {
                 self.0.keep()
             }
-            fn install(&self, tag: &str) -> Result<(), String> {
-                self.0.install(tag)?;
+            fn install(&self) -> Result<Option<String>, String> {
+                let done = self.0.install();
                 *self.0.turns.borrow_mut() = vec![1, 1, 0];
-                Ok(())
+                done
             }
             fn put_back(&self) -> Result<(), String> {
                 self.0.put_back()
@@ -1236,10 +1287,10 @@ mod tests {
             fn keep(&self) -> Result<(), String> {
                 self.0.keep()
             }
-            fn install(&self, tag: &str) -> Result<(), String> {
-                self.0.install(tag)?;
+            fn install(&self) -> Result<Option<String>, String> {
+                let done = self.0.install();
                 *self.0.turns.borrow_mut() = vec![1];
-                Ok(())
+                done
             }
             fn put_back(&self) -> Result<(), String> {
                 self.0.put_back()
@@ -1303,8 +1354,8 @@ mod tests {
             fn keep(&self) -> Result<(), String> {
                 self.0.keep()
             }
-            fn install(&self, tag: &str) -> Result<(), String> {
-                self.0.install(tag)
+            fn install(&self) -> Result<Option<String>, String> {
+                self.0.install()
             }
             fn put_back(&self) -> Result<(), String> {
                 self.0.put_back()
@@ -1419,8 +1470,8 @@ mod tests {
             fn keep(&self) -> Result<(), String> {
                 self.0.keep()
             }
-            fn install(&self, tag: &str) -> Result<(), String> {
-                self.0.install(tag)
+            fn install(&self) -> Result<Option<String>, String> {
+                self.0.install()
             }
             fn put_back(&self) -> Result<(), String> {
                 Err("disk full".into())
@@ -1584,7 +1635,9 @@ mod tests {
             std::thread::sleep(Duration::from_secs(1));
         }
         fn agents(&self) -> Vec<Agent> {
-            self.mac.agents()
+            let mut agents = self.mac.agents();
+            agents.iter_mut().for_each(|a| a.auto_update = true);
+            agents
         }
         fn live(&self, agent: &Agent) -> Live {
             self.mac.live(agent)
@@ -1598,10 +1651,11 @@ mod tests {
         fn keep(&self) -> Result<(), String> {
             self.mac.keep()
         }
-        fn install(&self, _: &str) -> Result<(), String> {
+        fn install(&self) -> Result<Option<String>, String> {
             let staged = self.mac.dir.join("staged");
             std::fs::copy(&self.new, &staged).map_err(|e| e.to_string())?;
-            std::fs::rename(staged, self.mac.main_binary()).map_err(|e| e.to_string())
+            std::fs::rename(staged, self.mac.main_binary()).map_err(|e| e.to_string())?;
+            self.newer()
         }
         fn put_back(&self) -> Result<(), String> {
             self.mac.put_back()
@@ -1685,8 +1739,9 @@ mod tests {
         std::fs::create_dir_all(root.join("psyche")).unwrap();
         std::fs::write(root.join("psyche/SOUL.md"), "Helpful.").unwrap();
         let lane = json!({"provider": "synthetic", "model": "synthetic-1"});
+        // Off, so its daemon doesn't start a real update job next to this one.
         let agent = json!({"name": "twin", "outward": lane, "inner": lane, "desk": false,
-            "autoUpdate": true});
+            "autoUpdate": false});
         std::fs::write(root.join("agent.json"), agent.to_string()).unwrap();
         let label = launchd::label_for("twin");
         let plist = agents_dir.join(format!("{label}.plist"));
@@ -1772,7 +1827,7 @@ mod tests {
             }
         };
         // This build opens it again: the rows v2-alpha.74 added are this machine's.
-        trial.install("").unwrap();
+        trial.install().unwrap();
         trial.restart(&trial.agent).unwrap();
         assert!(up(&trial.new), "this build runs again");
         trial.use_it("forward");
