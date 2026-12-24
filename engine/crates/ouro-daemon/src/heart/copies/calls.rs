@@ -7,17 +7,26 @@
 //! way. Nothing is reserved. Both sides go by the time the call was left: after [`SILENT`] the
 //! other machine refuses it, and soon after that the sender stops waiting and says what it
 //! doesn't know. The machines' clocks must agree to well within that.
+//!
+//! A message's files go first, sealed, at a ref of their own, so a large one never holds up
+//! another call.
 
 use super::*;
 use crate::hands::tools::sent_key;
 use crate::heart::monitors::ANOTHER_MACHINE;
 use ouro_arc::SENT_ELSEWHERE;
 use ouro_core::{CancelToken, Trust};
+use ouro_sense_host::media::OutboundMedia;
 use std::collections::HashMap;
 
 /// Calls for a machine are at `<CALLS><machine>/<id>`, answers for it at `<ANSWERS><machine>/<id>`.
 const CALLS: &str = "refs/ouro/calls/";
 const ANSWERS: &str = "refs/ouro/answers/";
+/// The files of a call are at `<FILES><machine>/<id>`, each named by its place among them.
+const FILES: &str = "refs/ouro/files/";
+/// How long a message's files may take to go up, and to come down: as long as the other machine
+/// takes a call for, since files that come later are refused with it.
+const FILES_LIMIT: Duration = Duration::from_millis(SILENT);
 /// The calls this copy hasn't had an answer to.
 const KIND_CALLS: &str = "calls_to_copies";
 /// How often a copy looks for calls: a person is waiting, and a look is one small fetch. Chosen by
@@ -90,6 +99,13 @@ pub struct Watch {
     /// It is up, but its build takes no call to end a watch.
     too_old: bool,
     machine: Option<String>,
+}
+
+/// Whether `input`, a call's, sends files.
+fn has_files(input: &Value) -> bool {
+    input["attachments"]
+        .as_array()
+        .is_some_and(|files| !files.is_empty())
 }
 
 /// `session` as another machine knows it, never taken for one of its own.
@@ -198,9 +214,11 @@ impl Copies {
         trust: Trust,
         key: &str,
         input: &Value,
+        files: &[OutboundMedia],
         cancel: &CancelToken,
     ) -> Result<String, NoReceipt> {
-        let _within = cancel.within(Duration::from_millis(WAIT) + GIT_LIMIT);
+        let going_up = FILES_LIMIT * u32::from(!files.is_empty());
+        let _within = cancel.within(going_up + Duration::from_millis(WAIT) + GIT_LIMIT);
         let sent = self.store.get_side_effect(key).ok().flatten();
         if let Some(receipt) = sent.and_then(|s| s.receipt) {
             return Ok(receipt.to_string());
@@ -231,6 +249,14 @@ impl Copies {
             }
         };
         call.trust = call.trust.min(trust);
+        if let Err(why) = self.leave_files(&call, files) {
+            let why = format!("the files couldn't be handed to {} ({why})", call.to_name);
+            return Err(if !asked && self.withdraw(&call) {
+                NoReceipt::unsent(why)
+            } else {
+                NoReceipt::unknown(format!("{why}, and an earlier try has no receipt"))
+            });
+        }
         match self.ask(&mut call, cancel) {
             End::Said(Ok(receipt)) => Ok(self.keep_receipt(&call, key, &receipt)),
             // Only once that machine can't find it again.
@@ -481,7 +507,7 @@ impl Copies {
         // The same whichever machine asks, for one that takes over another's turn.
         let id = Sha256::digest(format!("{session}\n{key}"));
         let id: String = id[..16].iter().map(|b| format!("{b:02x}")).collect();
-        let has = self.who_has(sense, now);
+        let has = self.who_has(sense, has_files(input), now);
         let before = match self.left_before(&id, has.is_ok(), cancel) {
             Ok(before) => before,
             Err(why) if has.is_ok() => {
@@ -511,7 +537,7 @@ impl Copies {
     }
 
     /// The machine to send through, or why there is none.
-    fn who_has(&self, sense: &str, now: u64) -> Result<(String, String), String> {
+    fn who_has(&self, sense: &str, files: bool, now: u64) -> Result<(String, String), String> {
         let state = lock(&self.state);
         let cant_tell = if now.saturating_sub(state.read_ms) >= SILENT {
             Some(NOTES_OUT_OF_REACH)
@@ -520,7 +546,13 @@ impl Copies {
         };
         let has = |p: &&Peer| p.note.senses.iter().any(|s| s == sense);
         let up = state.peers.values().filter(has).filter(|p| p.alive(now));
-        let (able, old): (Vec<_>, Vec<_>) = up.partition(|p| p.note.takes_calls);
+        let (able, old): (Vec<_>, Vec<_>) = up.partition(|p| {
+            if files {
+                p.note.takes_files
+            } else {
+                p.note.takes_calls
+            }
+        });
         if let Some(peer) = able
             .iter()
             .min_by_key(|p| place_in_line(&p.note.machine, sense))
@@ -530,8 +562,9 @@ impl Copies {
         let here = format!("sense `{sense}` isn't connected on this machine");
         Err(if let Some(peer) = old.first() {
             format!(
-                "{here}. {} has it, but its Ouro is too old to send for another machine; update it",
-                peer.note.name
+                "{here}. {} has it, but its Ouro is too old to send {}for another machine; update it",
+                peer.note.name,
+                if files { "files " } else { "" }
             )
         } else if let Some(why) = cant_tell {
             format!("{here}, and whether another of your machines has it can't be told: {why}")
@@ -555,30 +588,40 @@ impl Copies {
             return;
         };
         lock(&self.calls.answers).retain(|(id, _), _| calls.iter().any(|c| c.id == *id));
-        for call in calls {
+        for mut call in calls {
             let this = (call.id.clone(), call.left_ms);
             let given = lock(&self.calls.answers).get(&this).cloned();
             let answer = match given {
                 Some((_, true)) => continue,
                 Some((answer, false)) => answer,
                 None => {
-                    let sense = call.input["sense"].as_str().unwrap_or_default().trim();
+                    let sense = call.input["sense"].as_str().unwrap_or_default();
+                    let sense = &sense.trim().to_string();
                     let host = daemon.sense_host();
-                    let old = self.clock.now_ms().saturating_sub(call.left_ms);
-                    let said = if old >= SILENT {
+                    let connected = host.as_ref().is_some_and(|h| h.is_connected(sense));
+                    let too_old =
+                        |call: &Call| self.clock.now_ms().saturating_sub(call.left_ms) >= SILENT;
+                    // Kept until the message has gone.
+                    let mut files = None;
+                    if connected && has_files(&call.input) && !too_old(&call) {
+                        files = self.bring_files(&mut call).ok();
+                        if files.is_none() && !too_old(&call) {
+                            continue;
+                        }
+                    }
+                    let said = if too_old(&call) {
                         if call.tool == For::CancelScheduledTask {
                             // Its sender can't tell whether an earlier try did it.
                             continue;
                         }
                         Err(format!("{} couldn't send this in time", self.place.name))
-                    } else if call.tool == For::CancelScheduledTask
-                        || host.as_ref().is_some_and(|h| h.is_connected(sense))
-                    {
+                    } else if call.tool == For::CancelScheduledTask || connected {
                         daemon.call_for_another(&call)
                     } else {
                         // It may only be connecting again.
                         continue;
                     };
+                    drop(files);
                     // The journal outlives a restart, so it knows of every try, and of every
                     // hand-over to a turn running in that chat.
                     let untried = || {
@@ -628,6 +671,9 @@ impl Copies {
                 .store
                 .delete_record(KIND_CALLS, &call.id, kept.generation);
         }
+        if has_files(&call.input) {
+            self.take_back(&format!("{FILES}{}/{}", call.to, call.id));
+        }
         self.take_back(&format!("{ANSWERS}{}/{}", call.from, call.id));
         self.take_back(&format!("{CALLS}{}/{}", call.to, call.id));
     }
@@ -666,6 +712,53 @@ impl Copies {
         let tidy = ["-c", "gc.auto=6700", "gc", "--auto", "--prune=now", "-q"];
         let _ = self.git_at(&repo, &tidy, None, &self.calls.stop);
         Ok(())
+    }
+
+    /// Leaves `files` for the machine that makes `call`, unless an earlier try did.
+    fn leave_files(&self, call: &Call, files: &[OutboundMedia]) -> Result<(), String> {
+        let at = format!("{FILES}{}/{}", call.to, call.id);
+        let remote = &self.place.remote;
+        if files.is_empty() || !self.calls_git(&["ls-remote", remote, &at])?.is_empty() {
+            return Ok(());
+        }
+        let key = key(&self.place.bundle).ok_or("state/copies.key can't be read")?;
+        // One of their own, gone afterwards, so that nothing waits for them.
+        let repo = tempfile::tempdir().map_err(|e| e.to_string())?;
+        let git = |args: &[&str], stdin: Option<&str>| {
+            self.git_for(FILES_LIMIT, repo.path(), args, stdin, &self.calls.stop)
+        };
+        git(&["init", "-q", "--bare"], None)?;
+        let mut tree = String::new();
+        for (n, file) in files.iter().enumerate() {
+            let bytes = std::fs::read(&file.staged).map_err(|e| e.to_string())?;
+            let sealed = seal_bytes(&bytes, &key).ok_or("they can't be encrypted")?;
+            let blob = git(&["hash-object", "-w", "--stdin"], Some(&sealed))?;
+            tree.push_str(&format!("100644 blob {blob}\t{n}\n"));
+        }
+        let tree = git(&["mktree"], Some(&tree))?;
+        let commit = git(&["commit-tree", &tree, "-m", "files"], None)?;
+        git(&["push", "-q", remote, &format!("+{commit}:{at}")], None)?;
+        Ok(())
+    }
+
+    /// Fetches the files of `call` and names them in its input, for as long as the folder is kept.
+    fn bring_files(&self, call: &mut Call) -> Result<tempfile::TempDir, String> {
+        let key = key(&self.place.bundle).ok_or("state/copies.key can't be read")?;
+        let dir = tempfile::tempdir().map_err(|e| e.to_string())?;
+        let git =
+            |args: &[&str]| self.git_for(FILES_LIMIT, dir.path(), args, None, &self.calls.stop);
+        let at = format!("{FILES}{}/{}", call.to, call.id);
+        git(&["init", "-q", "--bare"])?;
+        git(&["fetch", "-q", "--no-tags", &self.place.remote, &at])?;
+        let files = call.input["attachments"].as_array_mut();
+        for (n, file) in files.into_iter().flatten().enumerate() {
+            let sealed = git(&["cat-file", "blob", &format!("FETCH_HEAD:{n}")])?;
+            let bytes = unseal_bytes(&sealed, &key).ok_or("a file can't be read")?;
+            let path = dir.path().join(n.to_string());
+            std::fs::write(&path, bytes).map_err(|e| e.to_string())?;
+            file["path"] = json!(path);
+        }
+        Ok(dir)
     }
 
     /// What is on the remote under `prefix`, as far as it can be read.

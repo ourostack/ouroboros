@@ -121,6 +121,9 @@ struct Note {
     /// Its build sends for another machine ([`calls`]).
     #[serde(default)]
     takes_calls: bool,
+    /// Those with files too.
+    #[serde(default)]
+    takes_files: bool,
     /// The watches it keeps that aren't over. A build that doesn't say takes no call to end one.
     #[serde(default)]
     watches: Option<Vec<String>>,
@@ -515,19 +518,25 @@ fn make_key(bundle: &Path) -> std::io::Result<()> {
 }
 
 fn seal(note: &impl Serialize, key: &XChaCha20Poly1305) -> Option<String> {
+    seal_bytes(&serde_json::to_vec(note).ok()?, key)
+}
+
+fn seal_bytes(bytes: &[u8], key: &XChaCha20Poly1305) -> Option<String> {
     let mut sealed = vec![0; 24];
     getrandom::fill(&mut sealed).ok()?;
-    let text = serde_json::to_vec(note).ok()?;
-    let text = key.encrypt(XNonce::from_slice(&sealed), text.as_slice());
-    sealed.extend(text.ok()?);
+    let bytes = key.encrypt(XNonce::from_slice(&sealed), bytes);
+    sealed.extend(bytes.ok()?);
     Some(BASE64.encode(sealed))
 }
 
 fn unseal<T: serde::de::DeserializeOwned>(line: &str, key: &XChaCha20Poly1305) -> Option<T> {
+    serde_json::from_slice(&unseal_bytes(line, key)?).ok()
+}
+
+fn unseal_bytes(line: &str, key: &XChaCha20Poly1305) -> Option<Vec<u8>> {
     let sealed = BASE64.decode(line).ok()?;
-    let (nonce, text) = sealed.split_at_checked(24)?;
-    let text = key.decrypt(XNonce::from_slice(nonce), text).ok()?;
-    serde_json::from_slice(&text).ok()
+    let (nonce, bytes) = sealed.split_at_checked(24)?;
+    key.decrypt(XNonce::from_slice(nonce), bytes).ok()
 }
 
 /// Machines whose note can't be read, with when each wrote it.
@@ -593,6 +602,17 @@ impl Copies {
         stdin: Option<&str>,
         stop: &AtomicBool,
     ) -> Result<String, String> {
+        self.git_for(GIT_LIMIT, repo, args, stdin, stop)
+    }
+
+    fn git_for(
+        &self,
+        limit: Duration,
+        repo: &Path,
+        args: &[&str],
+        stdin: Option<&str>,
+        stop: &AtomicBool,
+    ) -> Result<String, String> {
         let mut c = git_in(repo);
         // The bundle's own settings say how to reach and sign in to its remote.
         let config = self.place.bundle.join(".git/config");
@@ -612,7 +632,7 @@ impl Copies {
         }
         c.args(["-c", "core.bare=true", "--git-dir=."]);
         c.args(args);
-        run_until(c, stdin, GIT_LIMIT, stop).map(|s| s.trim().to_string())
+        run_until(c, stdin, limit, stop).map(|s| s.trim().to_string())
     }
 
     /// Makes the notes' repository.
@@ -774,6 +794,7 @@ impl Copies {
             given_up,
             teams: here.teams,
             takes_calls: self.calls.made_here(),
+            takes_files: self.calls.made_here(),
             watches: self.calls.made_here().then_some(watches),
         })
     }
