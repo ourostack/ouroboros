@@ -1206,6 +1206,10 @@ fn a_cut_call_never_runs_and_the_agent_is_told_why_and_goes_on() {
         }
         let (why, is_error) = answer(&history, "c");
         assert!(is_error && why.contains("output token limit"), "{why}");
+        let told = history
+            .iter()
+            .filter(|m| m.text().contains(CUT_CALL_PROMPT));
+        assert_eq!(told.count(), 1);
         assert!(why.contains("in parts of half that size"), "{why}");
         assert!(
             why.contains("at 18 characters, ending `{\"text\": \"1. Baste`"),

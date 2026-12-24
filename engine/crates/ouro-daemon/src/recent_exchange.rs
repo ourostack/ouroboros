@@ -9,7 +9,7 @@
 
 use crate::{Daemon, read_session_history, session_history_path};
 use ouro_arc::ArcStore;
-use ouro_core::turn::{CONTINUE_PROMPT, GO_ON, THOUGHT_ONLY_PROMPT};
+use ouro_core::turn::{CONTINUE_PROMPT, CUT_CALL_PROMPT, GO_ON, THOUGHT_ONLY_PROMPT};
 use ouro_core::{ContentBlock, Message, Role};
 use ouro_mind::prompt::{neutralize_turn_context_tags, turn_context_of};
 use ouro_sense_host::host::split_headings;
@@ -161,7 +161,7 @@ fn plain_messages(
             })
             .filter(|text| {
                 mid_reply |= text.starts_with(CONTINUE_PROMPT);
-                ![CONTINUE_PROMPT, THOUGHT_ONLY_PROMPT, GO_ON]
+                ![CONTINUE_PROMPT, THOUGHT_ONLY_PROMPT, CUT_CALL_PROMPT, GO_ON]
                     .iter()
                     .any(|prompt| text.starts_with(prompt))
                     && !text.starts_with(ouro_mind::now::NEWS_PREFIX)
@@ -580,6 +580,7 @@ mod tests {
             Message::assistant_text("4."),
             Message::user_text(ouro_core::waiting::NOT_SENT),
             Message::user_text(THOUGHT_ONLY_PROMPT),
+            Message::user_text(CUT_CALL_PROMPT),
             Message::assistant_text("NO_REPLY"),
         ];
         let text = render_recent_exchange("teams:c", &history, t0());
