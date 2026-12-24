@@ -54,7 +54,7 @@ jobs:
           for tool in ffmpeg ffprobe; do
             for arch in arm64 x86_64; do
               otool -arch "$arch" -L "$tool"
-              ! otool -arch "$arch" -L "$tool" | tail -n +2 | grep -vE '^[[:space:]]+(/usr/lib/|/System/Library/)'
+              if otool -arch "$arch" -L "$tool" | tail -n +2 | grep -vE '^[[:space:]]+(/usr/lib/|/System/Library/)'; then exit 1; fi
             done
           done
 
@@ -67,7 +67,8 @@ jobs:
           for arch in arm64 x86_64; do
             for codec in h264 hevc; do
               arch "-$arch" ./ffprobe -v error -show_entries stream=codec_name:format=duration -of default=nw=1 "$codec.mov" | tee probed.txt
-              grep -q "codec_name=$codec" probed.txt && grep -q "duration=5" probed.txt
+              grep -q "codec_name=$codec" probed.txt
+              grep -q "duration=5" probed.txt
               arch "-$arch" ./ffmpeg -nostdin -y -loglevel error -i "$codec.mov" -vf "fps=1.8,scale=480:-2,tile=3x3" \
                 -frames:v 1 -q:v 5 "$codec-$arch.jpg"
               test -s "$codec-$arch.jpg"
@@ -90,6 +91,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           gh release view "$TAG" -R "$GITHUB_REPOSITORY" && exit 0
-          gh release create "$TAG" ffmpeg ffprobe COPYING.LGPLv2.1 -R "$GITHUB_REPOSITORY" --latest=false \
+          git archive --prefix="$TAG/" -o "$TAG-source.tar.gz" HEAD
+          gh release create "$TAG" ffmpeg ffprobe COPYING.LGPLv2.1 "$TAG-source.tar.gz" -R "$GITHUB_REPOSITORY" --latest=false \
             --target "$GITHUB_SHA" --title "$TAG" \
             --notes "FFmpeg's ffmpeg and ffprobe (https://github.com/FFmpeg/FFmpeg/tree/$COMMIT, LGPL 2.1 or later) as files for any Mac. Ouroboros downloads them to see videos."
