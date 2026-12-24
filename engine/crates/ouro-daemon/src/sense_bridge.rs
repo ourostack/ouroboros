@@ -86,8 +86,8 @@ fn reply_from_report(report: crate::TurnReport, to: Option<&ReplyTo>) -> TurnRep
         });
     }
     match report.status.as_str() {
-        "completed" | "completed_truncated" if wrote_to(&report, to) => TurnReply::Sent,
-        "completed" | "completed_truncated" => TurnReply::from_text(report.text),
+        "completed" if wrote_to(&report, to) => TurnReply::Sent,
+        "completed" => TurnReply::from_text(report.text),
         "cancelled" => TurnReply::Silent,
         other => TurnReply::Failed {
             retryable: false,
@@ -104,7 +104,7 @@ fn reply_from_report(report: crate::TurnReport, to: Option<&ReplyTo>) -> TurnRep
 /// Allow the room observer to infer plain rest only if no command hook already received
 /// the decision. A tapback is a reaction, and an empty model completion proves nothing.
 fn observe_answer(req: &TurnRequest, report: &crate::TurnReport) -> bool {
-    matches!(report.status.as_str(), "completed" | "completed_truncated")
+    report.status == "completed"
         && (matches!(
             TurnReply::from_text(report.text.clone()),
             TurnReply::Text(_)

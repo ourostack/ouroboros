@@ -304,3 +304,21 @@ fn a_text_that_is_all_there_is_or_repeats_after_the_note_ends_the_turn() {
     let (history, _) = run(Some(resumed), false, stubborn);
     assert_eq!(handed(&history), ["4.", NOT_SENT, "As I said."]);
 }
+
+#[test]
+fn a_cut_off_text_that_goes_nowhere_is_finished_and_then_handed_back() {
+    let cut = vec![
+        ModelEvent::TextDelta("Your flight ".into()),
+        ModelEvent::Stop(StopReason::MaxTokens),
+    ];
+    let steps = vec![
+        (1_000, calls("", &[word("ack", false)])),
+        (2_000, cut),
+        (3_000, says("is at 4.")),
+        (4_000, says("NO_REPLY")),
+    ];
+    let (history, _) = run(Some(ari(false)), false, steps);
+    let handed = handed(&history);
+    assert!(handed[1].starts_with("[harness: cut off]"), "{handed:?}");
+    assert_eq!(handed[2..], ["is at 4.", NOT_SENT, "NO_REPLY"]);
+}

@@ -977,7 +977,7 @@ fn a_saved_turn_says_the_reply_it_ended_with() {
     let done = |error| Message::user(vec![ContentBlock::tool_result("c", "ok", error)]);
     let reply = |turn: &[Message]| ouro_core::turn::finished_reply(turn);
 
-    let more = "Your reply was cut off at the output token limit. Continue exactly where it stopped, without repeating anything.";
+    let more = "[harness: cut off] Your reply was cut off at the output token limit. Continue exactly where it stopped, without repeating anything.";
     assert_eq!(
         reply(&[done(false), said("One, "), user(more), said("two.")]).as_deref(),
         Some("One, two.")
@@ -1001,13 +1001,14 @@ fn a_saved_turn_says_the_reply_it_ended_with() {
 // ---- Cut-off replies ----
 
 #[test]
-fn a_cut_off_reply_is_continued_when_configured() {
+fn a_cut_off_reply_goes_on_until_it_is_whole_and_reaches_its_reader_once() {
     let rig = Rig::new(Scripted::new(vec![
-        cut("The answer is "),
-        say("forty-two."),
+        cut("One, "),
+        cut("two, "),
+        cut(""),
+        cut("three, "),
+        say("four."),
     ]));
-    let mut continuing = cfg();
-    continuing.max_tokens_continuations = 1;
     let mut streamed = String::new();
     let mut on_delta = |d: &str| streamed.push_str(d);
     let observer = TurnObserver {
@@ -1017,7 +1018,7 @@ fn a_cut_off_reply_is_continued_when_configured() {
     let mut history = Vec::new();
     let out = run_turn_observed(
         &rig.deps(),
-        &continuing,
+        &cfg(),
         &mut history,
         Message::user_text("go"),
         observer,
@@ -1026,64 +1027,151 @@ fn a_cut_off_reply_is_continued_when_configured() {
     assert_eq!(
         out,
         TurnOutcome::Completed {
-            text: "The answer is forty-two.".into(),
-            steps: 2,
+            text: "One, two, three, four.".into(),
+            steps: 5,
             usage: Usage::default(),
-            truncated: false,
         }
     );
-    assert_eq!(streamed, "The answer is forty-two.");
-    let second = &rig.model.requests()[1];
-    let prompt = second.messages.last().unwrap();
-    assert_eq!(prompt.role, Role::User);
-    assert!(texts(prompt)[0].contains("cut off"), "{:?}", texts(prompt));
-    assert_eq!(rig.events("max_tokens_continuation").len(), 1);
-    assert!(rig.events("reply_truncated").is_empty());
+    assert_eq!(streamed, "One, two, three, four.");
+    assert_eq!(
+        finished_reply(&history[1..]).as_deref(),
+        Some("One, two, three, four.")
+    );
+    let told: Vec<String> = (rig.model.requests()[1..].iter())
+        .map(|r| texts(r.messages.last().unwrap()).concat())
+        .collect();
+    for (i, told) in told.iter().enumerate() {
+        assert_eq!(told.contains("on thinking"), i == 2, "{told}");
+        assert_eq!(told.contains("exactly where it stopped"), i != 2, "{told}");
+    }
+}
+
+/// A step the output limit ended, whose last call was cut.
+fn cut_calls(text: &str, list: &[(&str, &str, Value)]) -> Vec<ModelEvent> {
+    let mut events = calls(list);
+    events.insert(0, ModelEvent::TextDelta(text.into()));
+    *events.last_mut().unwrap() = ModelEvent::Stop(StopReason::MaxTokens);
+    events
+}
+
+/// What the call `id` was answered with, and whether as an error.
+fn answer(history: &[Message], id: &str) -> (String, bool) {
+    let blocks = history.iter().flat_map(|m| &m.content);
+    let mut found = blocks.filter_map(|b| match b {
+        ContentBlock::ToolResult {
+            tool_use_id,
+            content,
+            is_error,
+            ..
+        } if tool_use_id == id => Some((content.clone(), *is_error)),
+        _ => None,
+    });
+    let first = found.next().unwrap();
+    assert_eq!(found.next(), None, "{id} was answered twice");
+    first
 }
 
 #[test]
-fn a_cut_off_reply_is_marked_when_it_is_not_continued() {
-    let rig = Rig::new(Scripted::new(vec![cut("The answer is")]));
-    let mut streamed = String::new();
+fn a_cut_call_never_runs_and_the_agent_is_told_why_and_goes_on() {
+    // On its own, after a whole call, beside `rest`, and for a tool that needs approval.
+    for (list, ran) in [
+        (vec![("c", "write_note", Value::Null)], vec![]),
+        (
+            vec![
+                ("a", "read", json!({"tag": "a"})),
+                ("c", "write_note", Value::Null),
+            ],
+            vec!["a"],
+        ),
+        (
+            vec![
+                ("r", "rest", json!({"reason": "done"})),
+                ("c", "write_note", Value::Null),
+            ],
+            vec![],
+        ),
+        (vec![("c", "send_money", Value::Null)], vec![]),
+    ] {
+        let rig = Rig::new(Scripted::new(vec![
+            cut_calls("Now the main file.", &list),
+            calls(&[("d", "write_note", json!({"part": 1}))]),
+            say("Written."),
+        ]));
+        let mut config = cfg();
+        config.rest_enabled = true;
+        let mut history = Vec::new();
+        let out = rig.run(&config, &mut history);
+        assert!(
+            matches!(&out, TurnOutcome::Completed { text, steps: 3, .. } if text == "Written."),
+            "{out:?}"
+        );
+        for id in ["a", "c", "d", "r"] {
+            assert_eq!(
+                rig.tools.started(id),
+                id == "d" || ran.contains(&id),
+                "{id}"
+            );
+        }
+        let (why, is_error) = answer(&history, "c");
+        assert!(is_error && why.contains("output token limit"), "{why}");
+        assert!(why.contains("smaller parts"), "{why}");
+        assert_eq!(finished_reply(&history[1..]).as_deref(), Some("Written."));
+    }
+}
+
+#[test]
+fn a_call_cut_beside_one_that_waits_for_approval_never_runs_after_it() {
+    let list = [
+        ("pay", "send_money", json!({"to": "a"})),
+        ("c", "write_note", Value::Null),
+    ];
+    let rig = Rig::new(Scripted::new(vec![cut_calls("", &list), say("Paid.")]));
     let mut history = Vec::new();
-    let out = run_turn_streaming(
-        &rig.deps(),
-        &cfg(),
-        &mut history,
-        Message::user_text("go"),
-        &mut |d| streamed.push_str(d),
-    )
-    .unwrap();
-    let TurnOutcome::Completed {
-        text, truncated, ..
-    } = out
-    else {
-        panic!("expected a completed turn");
+    let TurnOutcome::AwaitingApproval(cp) = rig.run(&cfg(), &mut history) else {
+        panic!("expected an approval");
     };
-    assert!(truncated);
-    assert_eq!(text, format!("The answer is\n\n{TRUNCATION_MARKER}"));
-    assert_eq!(streamed, text);
-    // History keeps exactly what the model wrote.
-    assert_eq!(history[1].text(), "The answer is");
-    assert_eq!(rig.model.requests().len(), 1);
-    assert_eq!(rig.events("reply_truncated").len(), 1);
+    let answered = ApprovalAnswer {
+        checkpoint_id: cp.id.clone(),
+        digest: cp.digest.clone(),
+        approved: true,
+        actor_trust: Trust::Family,
+    };
+    resume_turn(&rig.deps(), &cfg(), &mut history, &answered).unwrap();
+    assert!(rig.tools.started("pay") && !rig.tools.started("c"));
+    assert!(answer(&history, "c").0.contains("output token limit"));
 }
 
 #[test]
-fn continuations_are_bounded_and_a_still_cut_off_reply_is_marked() {
-    let rig = Rig::new(Scripted::new(vec![cut("part one, "), cut("part two")]));
-    let mut continuing = cfg();
-    continuing.max_tokens_continuations = 1;
-    let out = rig.run(&continuing, &mut Vec::new());
-    let TurnOutcome::Completed {
-        text, truncated, ..
-    } = out
-    else {
-        panic!("expected a completed turn");
-    };
-    assert!(truncated);
-    assert_eq!(text, format!("part one, part two\n\n{TRUNCATION_MARKER}"));
-    assert_eq!(rig.model.requests().len(), 2);
+fn being_cut_the_same_way_again_and_again_is_the_loop_breakers() {
+    let thought = || cut("");
+    let same_call = || cut_calls("", &[("c", "write_note", Value::Null)]);
+    for step in [&thought as &dyn Fn() -> _, &same_call] {
+        let rig = Rig::new(Scripted::new((0..9).map(|_| step()).collect()));
+        let out = rig.run(&cfg(), &mut Vec::new());
+        assert!(
+            matches!(
+                out,
+                TurnOutcome::LoopBroken {
+                    reason: BreakReason::Repeat { count: 5, .. },
+                    ..
+                }
+            ),
+            "{out:?}"
+        );
+    }
+}
+
+#[test]
+fn a_child_stopped_mid_reply_by_its_own_bounds_hands_back_what_it_had_said() {
+    let model = Arc::new(Scripted::new(vec![cut("One, "), cut("two, ")]));
+    let tools = Arc::new(Lab::new(CancelToken::new()));
+    let spawner = LoopSubagentSpawner::new(runtime(model, tools));
+    let mut bounded = spec("count");
+    bounded.max_steps = Some(2);
+    let child = spawner.spawn(bounded, &parent()).unwrap();
+    let result = spawner.wait(&child).unwrap();
+    assert_eq!(result.status, SubagentStatus::BudgetExceeded);
+    assert!(result.summary.ends_with("One, two, "), "{}", result.summary);
 }
 
 // ---- Loop breaker ----

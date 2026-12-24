@@ -323,7 +323,7 @@ impl TurnRequest {
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct TurnReport {
-    /// `completed`, `completed_truncated`, `awaiting_approval`, `loop_broken`, `cancelled`,
+    /// `completed`, `awaiting_approval`, `loop_broken`, `cancelled`,
     /// `budget_exceeded`, `timed_out`, `duplicate`, `in_progress` or `abandoned`.
     pub status: String,
     pub text: String,
@@ -6058,18 +6058,8 @@ impl Daemon {
             r.cache_write_tokens = u.cache_write_tokens;
         };
         match outcome {
-            TurnOutcome::Completed {
-                text,
-                steps,
-                usage,
-                truncated,
-            } => {
-                r.status = if truncated {
-                    "completed_truncated"
-                } else {
-                    "completed"
-                }
-                .into();
+            TurnOutcome::Completed { text, steps, usage } => {
+                r.status = "completed".into();
                 r.text = text;
                 r.steps = steps;
                 set_usage(&mut r, &usage);

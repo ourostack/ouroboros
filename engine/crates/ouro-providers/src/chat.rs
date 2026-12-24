@@ -6,8 +6,8 @@ use crate::media::{self, MediaRef};
 use crate::sse::SseEvent;
 use crate::transport::{HttpRequest, HttpTransport};
 use crate::wire::{
-    DecodedStream, Decoder, join_url, map_stream_error, parse_json, resolved_openai_effort,
-    send_checked, usage_with_cache,
+    DecodedStream, Decoder, call_input, join_url, map_stream_error, parse_json,
+    resolved_openai_effort, send_checked, usage_with_cache,
 };
 use ouro_core::exec::{
     CancelToken, Clock, ModelError, ModelEvent, ModelExecutor, ModelRequest, ModelStream,
@@ -426,26 +426,21 @@ impl ChatDecoder {
         self.flushed = true;
         let truncated = self.finish.as_deref() == Some("length");
         let mut out = Vec::new();
+        let last = self.calls.keys().next_back().copied();
         for (index, call) in std::mem::take(&mut self.calls) {
+            let cut = truncated && Some(index) == last;
             if call.name.is_empty() {
+                if cut {
+                    continue;
+                }
                 return Err(ModelError::Invalid(format!(
                     "tool call {index} arrived without a name"
                 )));
             }
-            let input = if call.args.trim().is_empty() {
-                json!({})
+            let input = if cut {
+                Value::Null
             } else {
-                match serde_json::from_str(&call.args) {
-                    Ok(v) => v,
-                    // A call cut off by the token limit is dropped; the Stop(MaxTokens) tells the caller.
-                    Err(_) if truncated => continue,
-                    Err(e) => {
-                        return Err(ModelError::Invalid(format!(
-                            "tool `{}` arguments are not JSON: {e}",
-                            call.name
-                        )));
-                    }
-                }
+                call_input(&call.name, &call.args, truncated)?
             };
             let id = if call.id.is_empty() {
                 format!("call_{index}")

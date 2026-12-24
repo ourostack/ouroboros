@@ -6,8 +6,8 @@ use crate::media::{self, MediaRef};
 use crate::sse::SseEvent;
 use crate::transport::{HttpRequest, HttpTransport};
 use crate::wire::{
-    DecodedStream, Decoder, join_url, map_stream_error, parse_json, resolved_openai_effort,
-    send_checked, usage_with_cache,
+    DecodedStream, Decoder, call_input, join_url, map_stream_error, parse_json,
+    resolved_openai_effort, send_checked, usage_with_cache,
 };
 use ouro_core::exec::{
     CancelToken, Clock, ModelError, ModelEvent, ModelExecutor, ModelRequest, ModelStream,
@@ -273,13 +273,13 @@ pub(crate) fn build_body_with_limit(
     Ok(body)
 }
 
-/// A finished `function_call` item, held until the response ends: only `response.completed`
+/// A `function_call` item, held until the response ends: only `response.completed`
 /// says the call belongs to a whole response (a dropped connection may never finish it, and an
 /// incomplete response may have cut the call short).
 struct HeldCall {
     id: String,
     name: String,
-    input: Result<Value, String>,
+    args: String,
     status: Option<String>,
 }
 
@@ -303,7 +303,8 @@ impl ResponsesDecoder {
     /// followed them. A call the response itself marks `incomplete` never runs. In a completed
     /// response every other call runs, and arguments that are not JSON fail it; in an
     /// incomplete one (`max_output_tokens`) only calls marked `completed` whose arguments parse
-    /// run, and an incomplete response stopped for any other reason runs none.
+    /// run and the others have a null input, and an incomplete response stopped for any other
+    /// reason runs none.
     fn release_calls(
         &mut self,
         incomplete: Option<&StopReason>,
@@ -318,27 +319,19 @@ impl ResponsesDecoder {
                 Held::Call(call) => call,
             };
             let status = call.status.as_deref();
-            let whole = match incomplete {
-                None => status != Some("incomplete"),
-                Some(stop) => *stop == StopReason::MaxTokens && status == Some("completed"),
-            };
-            if !whole {
-                continue;
-            }
-            match call.input {
-                Ok(input) => out.push(ModelEvent::Block(ContentBlock::ToolUse {
-                    id: call.id,
-                    name: call.name,
-                    input,
-                })),
-                Err(_) if incomplete.is_some() => {}
-                Err(e) => {
-                    return Err(ModelError::Invalid(format!(
-                        "tool `{}` arguments are not JSON: {e}",
-                        call.name
-                    )));
+            let input = match incomplete {
+                None if status != Some("incomplete") => call_input(&call.name, &call.args, false)?,
+                Some(StopReason::MaxTokens) if status == Some("completed") => {
+                    call_input(&call.name, &call.args, true)?
                 }
-            }
+                Some(StopReason::MaxTokens) => Value::Null,
+                _ => continue,
+            };
+            out.push(ModelEvent::Block(ContentBlock::ToolUse {
+                id: call.id,
+                name: call.name,
+                input,
+            }));
         }
         Ok(out)
     }
@@ -389,31 +382,33 @@ impl Decoder for ResponsesDecoder {
                     out.push(ModelEvent::ThinkingDelta(d.to_string()));
                 }
             }
-            "response.output_item.added" => {
-                if v["item"]["type"] == "function_call" {
-                    self.holding = true;
-                }
-            }
-            "response.output_item.done" => {
+            // Held from its start: a call the limit cuts may never be `done`.
+            "response.output_item.added" | "response.output_item.done" => {
                 let item = &v["item"];
                 if item["type"] == "function_call" {
                     self.holding = true;
-                    let args = item["arguments"].as_str().unwrap_or_default();
-                    let input = if args.trim().is_empty() {
-                        Ok(json!({}))
-                    } else {
-                        serde_json::from_str(args).map_err(|e| e.to_string())
-                    };
                     let id = item["call_id"]
                         .as_str()
                         .or_else(|| item["id"].as_str())
                         .unwrap_or_default();
-                    self.held.push(Held::Call(HeldCall {
+                    let started = kind == "response.output_item.added";
+                    let status = item["status"].as_str().filter(|_| !started);
+                    let call = HeldCall {
                         id: id.to_string(),
                         name: item["name"].as_str().unwrap_or_default().to_string(),
-                        input,
-                        status: item["status"].as_str().map(str::to_string),
-                    }));
+                        args: item["arguments"].as_str().unwrap_or_default().to_string(),
+                        status: status
+                            .or(started.then_some("incomplete"))
+                            .map(str::to_string),
+                    };
+                    let begun = self.held.iter_mut().rev().find_map(|held| match held {
+                        Held::Call(c) if c.id == call.id && c.args.is_empty() => Some(c),
+                        _ => None,
+                    });
+                    match begun {
+                        Some(begun) if !started => *begun = call,
+                        _ => self.held.push(Held::Call(call)),
+                    }
                 }
             }
             "response.completed" => {

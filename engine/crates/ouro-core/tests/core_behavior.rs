@@ -163,16 +163,10 @@ fn unified_loop_runs_tools_then_answers() {
     let mut history = Vec::new();
     let out = run_turn(&rig.deps(), &cfg(), &mut history, Message::user_text("hi")).unwrap();
     match out {
-        TurnOutcome::Completed {
-            text,
-            steps,
-            usage,
-            truncated,
-        } => {
+        TurnOutcome::Completed { text, steps, usage } => {
             assert_eq!(text, "done");
             assert_eq!(steps, 2);
             assert_eq!(usage.output_tokens, 5);
-            assert!(!truncated);
         }
         other => panic!("unexpected {other:?}"),
     }
@@ -187,28 +181,6 @@ fn unified_loop_runs_tools_then_answers() {
     ));
     let names = rig.sink.names();
     assert!(names.contains(&"turn_start".to_string()) && names.contains(&"turn_end".to_string()));
-}
-
-#[test]
-fn max_tokens_is_signalled_not_fatal() {
-    let rig = Rig::new(vec![vec![
-        ModelEvent::TextDelta("cut o".into()),
-        ModelEvent::Stop(StopReason::MaxTokens),
-    ]]);
-    let out = run_turn(
-        &rig.deps(),
-        &cfg(),
-        &mut Vec::new(),
-        Message::user_text("x"),
-    )
-    .unwrap();
-    assert!(matches!(
-        out,
-        TurnOutcome::Completed {
-            truncated: true,
-            ..
-        }
-    ));
 }
 
 #[test]
@@ -1190,7 +1162,6 @@ fn empty_end_turn_retries_once_without_polluting_history_and_skips_after_tool_ef
         TurnOutcome::Completed {
             ref text,
             steps: 2,
-            truncated: false,
             ..
         } if text == "recovered"
     ));
@@ -12153,7 +12124,7 @@ fn nothing_written_after_no_reply_is_kept() {
             )
             .unwrap();
             assert!(
-                matches!(&outcome, TurnOutcome::Completed { text, truncated: false, .. } if text == SILENT_REPLY),
+                matches!(&outcome, TurnOutcome::Completed { text, .. } if text == SILENT_REPLY),
                 "{outcome:?}"
             );
             let stored = serde_json::to_string(&history).unwrap();

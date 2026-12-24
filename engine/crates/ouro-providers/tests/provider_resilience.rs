@@ -989,13 +989,14 @@ fn anthropic_tool_block_closed_but_message_unfinished_is_held_back() {
 }
 
 #[test]
-fn anthropic_max_tokens_drops_the_cut_call_and_refusal_drops_all() {
-    // Cut mid-JSON: dropped, and the truncation is still reported.
+fn anthropic_max_tokens_leaves_the_cut_call_no_input_and_refusal_drops_all() {
+    let cut = |name: &str| (name.to_string(), Value::Null);
+    // Cut mid-JSON: it has no input, and the truncation is still reported.
     for parts in [&[r#"{"path": "a"#][..], &[r#"{"path": "a"}"#][..]] {
         let t = Arc::new(FakeTransport::new());
         t.push(FakeResponse::sse(&sse(&tool_stream(parts, "max_tokens"))));
         let got = events(&anthropic(&t), &req("claude-opus-4-7"));
-        assert!(tool_calls(&got).is_empty(), "{parts:?}: {got:?}");
+        assert_eq!(tool_calls(&got), [cut("shell")], "{parts:?}: {got:?}");
         assert_eq!(got.last(), Some(&ModelEvent::Stop(StopReason::MaxTokens)));
     }
     // Two calls, the second cut: the first, whole, still runs.
@@ -1004,15 +1005,18 @@ fn anthropic_max_tokens_drops_the_cut_call_and_refusal_drops_all() {
     ev.push(block_stop(0));
     ev.push(tool_start(1, "toolu_2", "read"));
     ev.push(tool_json(1, r#"{"path":"b."#));
-    ev.extend([block_stop(1), msg_delta("max_tokens"), msg_stop()]);
-    let t = Arc::new(FakeTransport::new());
-    t.push(FakeResponse::sse(&sse(&ev)));
-    let got = events(&anthropic(&t), &req("claude-opus-4-7"));
-    assert_eq!(
-        tool_calls(&got),
-        vec![("read".to_string(), json!({"path":"a.txt"}))]
-    );
-    assert_eq!(got.last(), Some(&ModelEvent::Stop(StopReason::MaxTokens)));
+    // The cut block may be closed or left open.
+    for end in [&[block_stop(1)][..], &[]] {
+        let end = [end, &[msg_delta("max_tokens"), msg_stop()]].concat();
+        let t = Arc::new(FakeTransport::new());
+        t.push(FakeResponse::sse(&sse(&[&ev[..], &end[..]].concat())));
+        let got = events(&anthropic(&t), &req("claude-opus-4-7"));
+        assert_eq!(
+            tool_calls(&got),
+            [("read".to_string(), json!({"path":"a.txt"})), cut("read")]
+        );
+        assert_eq!(got.last(), Some(&ModelEvent::Stop(StopReason::MaxTokens)));
+    }
 
     let t = Arc::new(FakeTransport::new());
     t.push(FakeResponse::sse(&sse(&tool_stream(
@@ -1120,19 +1124,25 @@ fn responses_release_only_whole_calls() {
     // Completed but not JSON: the provider's error.
     let (_, error) = run(&[r_call("c1", "{nope", Some("completed")), r_completed()]);
     assert!(matches!(error, Some(ModelError::Invalid(m)) if m.contains("tool `shell`")));
-    // Cut by max_output_tokens: only calls marked completed with whole arguments.
+    // Cut by max_output_tokens: only calls marked completed with whole arguments keep their input.
+    let begun = |id: &str| {
+        let mut ev = r_call(id, "", Some("in_progress"));
+        ev["type"] = json!("response.output_item.added");
+        ev
+    };
     let (got, error) = run(&[
+        begun("c1"),
         r_call("c1", r#"{"cmd":"ls"}"#, Some("completed")),
         r_call("c2", "{nope", Some("completed")),
         r_call("c3", r#"{"cmd":"ls"}"#, None),
         r_call("c4", r#"{"cmd":"l"#, Some("incomplete")),
+        begun("c5"),
         r_incomplete("max_output_tokens"),
     ]);
     assert!(error.is_none());
-    assert_eq!(
-        tool_calls(&got),
-        vec![("shell".to_string(), json!({"cmd":"ls"}))]
-    );
+    let mut expected = vec![("shell".to_string(), json!({"cmd":"ls"}))];
+    expected.extend(vec![("shell".to_string(), Value::Null); 4]);
+    assert_eq!(tool_calls(&got), expected);
     assert_eq!(got.last(), Some(&ModelEvent::Stop(StopReason::MaxTokens)));
     // Stopped by a content filter: nothing runs.
     let (got, _) = run(&[

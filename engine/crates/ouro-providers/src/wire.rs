@@ -750,6 +750,23 @@ pub fn prime_stream(mut stream: ModelStream) -> Result<ModelStream, ModelError> 
     }
 }
 
+/// A tool call's input, from the JSON text streamed for it. In a response the output token limit
+/// `truncated`, text that is not JSON is a call that was cut: its input is null, so it never
+/// runs. In any other response it fails the whole response.
+pub(crate) fn call_input(name: &str, args: &str, truncated: bool) -> Result<Value, ModelError> {
+    if args.trim().is_empty() {
+        return Ok(serde_json::json!({}));
+    }
+    match serde_json::from_str(args) {
+        Ok(Value::Null) => Ok(serde_json::json!({})),
+        Ok(input) => Ok(input),
+        Err(_) if truncated => Ok(Value::Null),
+        Err(e) => Err(ModelError::Invalid(format!(
+            "tool `{name}` arguments are not JSON: {e}"
+        ))),
+    }
+}
+
 pub fn parse_json(data: &str) -> Result<Value, ModelError> {
     serde_json::from_str(data)
         .map_err(|e| ModelError::Invalid(format!("malformed stream event: {e}")))

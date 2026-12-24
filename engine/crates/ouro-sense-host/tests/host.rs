@@ -658,44 +658,6 @@ fn a_sentinel_followed_by_words_or_punctuation_sends_nothing_while_streaming() {
     client.shutdown();
 }
 
-#[test]
-fn a_cut_off_reply_streams_and_lands_without_the_harness_marker() {
-    let rig = rig_with(
-        FnRunner::new(|_, on_delta| {
-            // What core streams and returns for a reply cut off at the output token limit.
-            let tail = format!("\n\n{}", ouro_core::turn::TRUNCATION_MARKER);
-            on_delta("The answer is");
-            on_delta(&tail);
-            TurnReply::from_text(format!("The answer is{tail}"))
-        }),
-        |_| {},
-    );
-    let caps = Capabilities {
-        streaming_edits: true,
-        ..Capabilities::default()
-    };
-    let (client, rec) = connected(&rig, caps);
-    client
-        .send_inbound(&dm("long-1", "explain it all"))
-        .unwrap();
-    assert!(rig.host.wait_idle(T));
-    let outs: Vec<_> = rec
-        .outbound
-        .lock()
-        .unwrap()
-        .iter()
-        .map(|o| (o.kind, o.text.clone()))
-        .collect();
-    assert_eq!(
-        outs,
-        vec![
-            (OutboundKind::StreamStart, "The answer is".into()),
-            (OutboundKind::StreamFinal, "The answer is".into()),
-        ]
-    );
-    client.shutdown();
-}
-
 fn seed_attempted(rig: &Rig, key: &str, transport: &str, supports: bool) {
     let params = OutboundParams {
         in_reply_to: None,
