@@ -131,6 +131,9 @@ struct Note {
     /// It can phone someone now, and its build does so for another machine.
     #[serde(default)]
     takes_phone_calls: bool,
+    /// Its build reads a session for another machine.
+    #[serde(default)]
+    takes_peeks: bool,
     /// The watches it keeps that aren't over. A build that doesn't say takes no call to end one.
     #[serde(default)]
     watches: Option<Vec<String>>,
@@ -435,7 +438,7 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 /// One machine may write a chat `iMessage;-;+1555…` where another writes `any;-;+1555…`.
-fn same_chat(chat: &str) -> &str {
+pub(crate) fn same_chat(chat: &str) -> &str {
     chat.rsplit(';').next().unwrap_or(chat)
 }
 
@@ -852,6 +855,7 @@ impl Copies {
             takes_calls: self.calls.made_here(),
             takes_files: self.calls.made_here(),
             takes_phone_calls: self.calls.made_here() && here.phones,
+            takes_peeks: self.calls.made_here(),
             watches: self.calls.made_here().then_some(watches),
         })
     }
