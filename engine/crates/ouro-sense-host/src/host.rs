@@ -3751,6 +3751,7 @@ impl Host {
     ) -> Result<DeliveryReceipt, LinkError> {
         let key = format!("stream:{}:{}", ctx.job.key, self.now());
         let params = self.outbound_params(ctx, &key, kind, stream_id, text, None);
+        self.inner.runner.sending(&ctx.link.sense_id);
         let v = ctx.link.request(method::OUTBOUND, &params, SEND_TIMEOUT)?;
         serde_json::from_value(v).map_err(|_| LinkError::Disconnected)
     }
@@ -4157,6 +4158,7 @@ impl Host {
         params: &OutboundParams,
         approval: Option<ApprovalIdentity>,
     ) -> Result<(), LinkError> {
+        self.inner.runner.sending(&link.sense_id);
         // Past this check a send that fails may still have arrived.
         if !link.is_open() {
             let _ = self.inner.store.mark_unsent(key, self.now());
@@ -4587,6 +4589,7 @@ impl Host {
                 ("attachments", json!(params.attachments.len())),
             ],
         );
+        self.inner.runner.sending(sense_id);
         match link.request(method::OUTBOUND, params, SEND_TIMEOUT) {
             Ok(v) => {
                 let _ = store.record_receipt(idempotency_key, &v, self.now());

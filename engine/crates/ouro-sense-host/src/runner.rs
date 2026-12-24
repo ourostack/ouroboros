@@ -243,6 +243,9 @@ pub trait TurnRunner: Send + Sync {
         }
     }
 
+    /// `sense` is about to be handed a message to send; what goes with it can be readied here.
+    fn sending(&self, _sense: &str) {}
+
     /// Sends a message another session handed to a chat whose turn ended without saying it. A
     /// runner that keeps histories records it there too.
     fn send_handed(

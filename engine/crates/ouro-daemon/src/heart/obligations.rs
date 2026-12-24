@@ -2,9 +2,10 @@
 //!
 //! A promise is an `obligations` record, outward (to a friend) or inner (to myself), opened on
 //! purpose with `track_promise`. It may name what keeps it ([`Keeper`], stored as `keptBy`): the
-//! desk card or one-time scheduled task doing the work. Once that is done, the sweep closes the
-//! promise with it as the evidence. A promise nothing is keeping ([`unkept`]) is on every turn's
-//! now board, and so is any promise due within [`DUE_SOON_MS`], by its `dueAt`, else
+//! desk card or one-time scheduled task doing the work. Once such a task has delivered its message,
+//! the sweep closes the promise with it as the evidence. A finished card shows only that the work
+//! is done, not that the person knows. That promise, and one nothing is keeping ([`unkept`]), is on
+//! every turn's now board, and so is any promise due within [`DUE_SOON_MS`], by its `dueAt`, else
 //! [`DEFAULT_DUE_MS`] after it last changed. Only the agent ends one any other way, by saying how
 //! it ended: no promise closes because time passed. A closed one is deleted
 //! [`PRUNE_CLOSED_AFTER_MS`] after it closed, so the table never grows without bound.
@@ -58,7 +59,9 @@ pub(crate) fn close_obligation(
 /// How the work a promise names in `keptBy` stands.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Keeper {
-    /// It is done; the evidence, in a few words.
+    /// Its message was delivered; the evidence, in a few words.
+    Told(String),
+    /// The work is done, which tells nobody; the evidence, in a few words.
     Done(String),
     Working,
     /// It will never keep the promise, and why.
@@ -127,23 +130,36 @@ pub(crate) fn keeper(arc: &ArcStore, bundle_root: &Path, kept_by: &str) -> Keepe
         return gone("watches a job and can wake more than once");
     }
     match task.status.as_str() {
-        "completed" => Keeper::Done(format!(
+        "completed" => Keeper::Told(format!(
             "scheduled task {kept_by} delivered, run {}",
             task.last_run_ms.map(format_iso8601_utc).unwrap_or_default()
         )),
+        "rested" => gone("ran and chose to send nothing"),
         "active" | "running" if task.one_shot => Keeper::Working,
         "active" | "running" => gone("repeats, so it never completes"),
         other => gone(&format!("ended {other}")),
     }
 }
 
-/// Why nothing is set to keep the promise in `body`, or `None` while something is.
+/// Why the promise in `body` is the agent's to act on now, or `None` while something is set to
+/// keep it.
 pub(crate) fn unkept(arc: &ArcStore, bundle_root: &Path, body: &Value) -> Option<String> {
     match body["keptBy"].as_str() {
         None => Some("nothing is set to keep it".into()),
         Some(by) => match keeper(arc, bundle_root, by) {
             Keeper::Gone(why) => Some(format!("nothing is set to keep it now: {why}")),
-            _ => None,
+            Keeper::Done(work) => {
+                let steps = body["steps"].as_array().map_or(&[][..], Vec::as_slice);
+                let next = if steps.iter().any(|s| s["done"].is_null()) {
+                    "finish each step left and mark it with `step`"
+                } else if body["origin"]["friendId"].is_string() {
+                    "tell them, then `close` it"
+                } else {
+                    "`close` it with how it ended"
+                };
+                Some(format!("{work}: {next}"))
+            }
+            Keeper::Told(_) | Keeper::Working => None,
         },
     }
 }
@@ -158,7 +174,7 @@ pub(crate) fn title(body: &Value) -> Option<&str> {
 /// What one [`sweep`] changed.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct Swept {
-    /// One diary line for each promise closed because the work it named is done.
+    /// One diary line for each promise closed because the task it named told them.
     pub kept: Vec<String>,
     /// Closed promises deleted.
     pub pruned: usize,
@@ -189,10 +205,10 @@ fn closed_ms(body: &Value) -> Option<u64> {
     .max()
 }
 
-/// Closes the promises in `arc` whose [`Keeper`] is done, with a diary line under `bundle_root` for
-/// each, and deletes the ones closed more than 30 days ago, as of `now_ms`. Intentions and
-/// commitments from older builds become promises first. A record that changed meanwhile, or a kind
-/// that cannot be read, is left for the next sweep.
+/// Closes the promises in `arc` whose [`Keeper`] has told them, with a diary line under
+/// `bundle_root` for each, and deletes the ones closed more than 30 days ago, as of `now_ms`.
+/// Intentions and commitments from older builds become promises first. A record that changed
+/// meanwhile, or a kind that cannot be read, is left for the next sweep.
 pub fn sweep(arc: &ArcStore, bundle_root: &Path, now_ms: u64) -> Swept {
     let now = format_iso8601_utc(now_ms);
     let mut swept = Swept::default();
@@ -234,7 +250,7 @@ pub fn sweep(arc: &ArcStore, bundle_root: &Path, now_ms: u64) -> Swept {
                 continue;
             }
             let mut body = record.body;
-            let Some(Keeper::Done(evidence)) = body["keptBy"]
+            let Some(Keeper::Told(evidence)) = body["keptBy"]
                 .as_str()
                 .map(|by| keeper(arc, bundle_root, by))
             else {
@@ -386,7 +402,7 @@ mod tests {
     }
 
     #[test]
-    fn a_promise_closes_with_evidence_once_its_card_or_task_is_done_and_no_sooner() {
+    fn a_promise_closes_once_its_task_has_told_them_and_a_done_card_puts_it_on_the_board() {
         let dir = tempfile::tempdir().unwrap();
         let (root, home_desk) = (dir.path().join("a.ouro"), dir.path().join("desk"));
         let arc = ArcStore::open_bundle(&root).unwrap();
@@ -423,6 +439,7 @@ mod tests {
         arc.put_record(KIND_JOB_MONITORS, "task-watch", &json!({}))
             .unwrap();
         task("task-dead", "failed", true);
+        task("task-rested", "rested", true);
         task("task-poll", "active", false);
         for (id, by) in [
             ("p1", "site/launch"),
@@ -432,6 +449,7 @@ mod tests {
             ("waiting", "task-waiting"),
             ("cancelled", "old/gone"),
             ("dead", "task-dead"),
+            ("rested", "task-rested"),
             ("poll", "task-poll"),
             ("quiet", "task-quiet"),
             ("watch", "task-watch"),
@@ -447,23 +465,43 @@ mod tests {
         assert_eq!(
             swept.kept,
             [
-                "- 2026-12-19T12:00:00Z closed kept promise [obligation:p1], card site/launch done, updated 2026-12-18T09:00:00Z: p1",
-                "- 2026-12-19T12:00:00Z closed kept promise [obligation:p2], card site/art done, updated 2026-12-18T09:00:00Z: p2",
                 "- 2026-12-19T12:00:00Z closed kept promise [obligation:p3], scheduled task task-sent delivered, run 2026-12-19T12:00:00Z: p3",
             ]
         );
         assert_eq!(diary(&root), format!("{}\n", swept.kept.join("\n")));
         let body = |id: &str| arc.get_record(KIND_OBLIGATIONS, id).unwrap().unwrap().body;
-        assert_eq!(body("p2")["status"], "kept");
+        assert_eq!(body("p3")["status"], "kept");
         assert_eq!(
-            body("p2")["latestNote"],
-            "card site/art done, updated 2026-12-18T09:00:00Z"
+            body("p3")["latestNote"],
+            "scheduled task task-sent delivered, run 2026-12-19T12:00:00Z"
         );
+        for (id, card) in [("p1", "site/launch"), ("p2", "site/art")] {
+            assert_eq!(body(id)["status"], "pending", "{id}");
+            let why = format!(
+                "card {card} done, updated 2026-12-18T09:00:00Z: tell them, then `close` it"
+            );
+            let mut body = body(id);
+            assert!(
+                unkept(&arc, &root, &body)
+                    .unwrap()
+                    .ends_with("how it ended")
+            );
+            body["origin"] = json!({"friendId": "friend-sam"});
+            assert_eq!(unkept(&arc, &root, &body), Some(why), "{id}");
+            // An ask's steps come first: the card's work was not all of it.
+            body["steps"] = json!([{"step": "a", "done": "did"}, {"step": "b", "done": null}]);
+            assert!(
+                unkept(&arc, &root, &body)
+                    .unwrap()
+                    .contains("each step left")
+            );
+        }
         for (id, why) in [
             ("busy", None),
             ("waiting", None),
             ("cancelled", Some("old/gone was cancelled")),
             ("dead", Some("task-dead ended failed")),
+            ("rested", Some("task-rested ran and chose to send nothing")),
             ("poll", Some("task-poll repeats, so it never completes")),
             (
                 "quiet",

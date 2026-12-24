@@ -1438,3 +1438,48 @@ fn friction_add_refuses_a_missing_or_unknown_severity_and_says_when_it_cannot_wr
         "{v}"
     );
 }
+
+#[test]
+fn peer_board_says_what_each_agent_gets_and_what_stays_off() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = bundle(dir.path());
+    let args = ["peer-board", "--bundle", root.to_str().unwrap()];
+    let shown = || {
+        let out = call(&args);
+        assert_eq!(out.exit, EXIT_DONE, "{out:?}");
+        out.stdout
+    };
+    assert!(shown().contains("no agent in Family gets a board"));
+
+    let peer = json!({"id": "biscuit", "name": "Biscuit", "kind": "agent", "trustLevel": "family",
+        "externalIds": [{"provider": "a2a", "externalId": "did:key:z6MkPeer"}]});
+    write(&root, "friends/biscuit.json", &peer.to_string());
+    for id in ["home/boat", "job/offer"] {
+        let card = "---\ntitle: Card\nstatus: processing\n---\n\nSoon.\n";
+        write(&root, &format!("desk/{id}/task.md"), card);
+    }
+    let lesson = "- At Blue Harbor, ask before any deploy goes out.\n";
+    write(&root, "psyche/TACIT.md", lesson);
+    assert!(shown().contains("nothing is kept off; list a track"));
+
+    let agent = std::fs::read_to_string(root.join("agent.json")).unwrap();
+    let keep_off = |what: Value| {
+        let mut agent: Value = serde_json::from_str(&agent).unwrap();
+        agent["senses"]["a2a"] = json!({"keepOffBoard": what});
+        write(&root, "agent.json", &agent.to_string());
+    };
+    keep_off(json!(["job/", "Blue Harbor", "Quill"]));
+    assert_eq!(
+        shown(),
+        "Biscuit gets 1 card (home/boat), 0 lessons, 0 limits with each message\n\
+         kept off by `senses.a2a.keepOffBoard` (job/, Blue Harbor, Quill): 1 card (job/offer), \
+         1 lesson, 0 limits; nothing says Quill now\n"
+    );
+    let data = &call_json(&args).1["data"];
+    assert_eq!(
+        data["boards"]["did:key:z6MkPeer"]["cards"][0]["id"],
+        "home/boat"
+    );
+    keep_off(json!("job/"));
+    assert!(shown().contains("everything is kept off"));
+}

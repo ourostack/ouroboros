@@ -976,13 +976,16 @@ fn dispatch_http(state: &Arc<ServerState>, req: &HttpReq, client: &TcpStream) ->
             let turn = listed(state, &turn_req, client);
             let model = turn_model(&turn, state.lanes.executor(lane), None);
             let ran = state.daemon.run_turn_arc(&turn_req, model);
-            turn.ended(&state.daemon, completed(&ran));
+            let gone = turn.ended(&state.daemon, completed(&ran));
             match ran {
                 Ok(report) => {
                     let payload = finished_turn(state, &report, &session);
                     HttpResp::json(200, "OK", &payload)
                 }
                 Err(e) => {
+                    if gone {
+                        let _ = state.daemon.unheard_turn_failed(&turn_req, &e);
+                    }
                     let status = match e {
                         DaemonError::BundleNotReady(_) | DaemonError::LaneIncomplete(_) => 409,
                         _ => 500,
@@ -1663,7 +1666,7 @@ fn resume_turns(state: &Arc<ServerState>, turns: Vec<TurnRequest>) {
                     }
                     // A failure is saved with the turn, where `doctor` reads it.
                     Err(error) => {
-                        let _ = state.daemon.resumed_turn_failed(&req, &error);
+                        let _ = state.daemon.unheard_turn_failed(&req, &error);
                     }
                 }
             }
@@ -1771,7 +1774,7 @@ fn stream_turn(state: &Arc<ServerState>, req: &HttpReq, mut stream: TcpStream) {
         asked: Mutex::new(Asked::default()),
     };
     let model = turn_model(&turn, state.lanes.executor(lane), Some(Arc::new(narration)));
-    let delivered = std::thread::scope(|scope| {
+    let (delivered, ran) = std::thread::scope(|scope| {
         let writer = scope.spawn(move || write_frames(stream, &unsent));
         let last = LastFrame(Some(frames.clone()));
         let mut on_delta = |text: &str| {
@@ -1782,14 +1785,17 @@ fn stream_turn(state: &Arc<ServerState>, req: &HttpReq, mut stream: TcpStream) {
             .run_turn_arc_streaming(&turn_req, model, &mut on_delta);
         // Off the list before the last event goes out, so a client that has it finds nothing
         // left to stop.
-        turn.ended(&state.daemon, completed(&ran));
-        last.send(match ran {
-            Ok(report) => sse("done", &finished_turn(state, &report, &session)),
-            Err(e) => sse("error", &turn_error(&e)),
+        let gone = turn.ended(&state.daemon, completed(&ran)) && !unattended;
+        last.send(match &ran {
+            Ok(report) => sse("done", &finished_turn(state, report, &session)),
+            Err(e) => sse("error", &turn_error(e)),
         });
-        writer.join().unwrap_or(false)
+        (writer.join().unwrap_or(false) && !gone, ran)
     });
     if !delivered {
+        if let Err(e) = &ran {
+            let _ = state.daemon.unheard_turn_failed(&turn_req, e);
+        }
         state.daemon.telemetry_sink().emit(
             TelemetryEvent::new(
                 "control_api",
@@ -3382,11 +3388,12 @@ mod tests {
         );
     }
 
-    /// Asks for one tool, then stands still until the turn is stopped, or finishes once `go` is
-    /// set.
+    /// Asks for one tool, then stands still until the turn is stopped, finishes once `go` is set
+    /// or is rate limited once `limited` is.
     #[derive(Default)]
     struct Stalls {
         go: AtomicBool,
+        limited: AtomicBool,
     }
 
     impl ModelExecutor for Stalls {
@@ -3413,6 +3420,11 @@ mod tests {
                 if cancel.is_cancelled() {
                     return Err(ModelError::Cancelled);
                 }
+                if self.limited.load(Ordering::SeqCst) {
+                    return Err(ModelError::RateLimited {
+                        retry_after_ms: Some(1),
+                    });
+                }
                 std::thread::sleep(Duration::from_millis(2));
             }
             SyntheticModel.complete(request, cancel)
@@ -3431,6 +3443,20 @@ mod tests {
     /// connection waiting for its reply.
     fn stalled(
         dir: &Path,
+    ) -> (
+        Arc<Stalls>,
+        Arc<ManualClock>,
+        Arc<Daemon>,
+        ControlServer,
+        TcpStream,
+    ) {
+        stalled_on(dir, "conversations/desk/messages")
+    }
+
+    /// [`stalled`], with the turn asked for at `path`.
+    fn stalled_on(
+        dir: &Path,
+        path: &str,
     ) -> (
         Arc<Stalls>,
         Arc<ManualClock>,
@@ -3459,12 +3485,13 @@ mod tests {
             },
         )
         .unwrap();
-        let body = json!({"message": "tidy up", "inbound_key": "k-1"}).to_string();
+        let body =
+            json!({"session": "desk", "message": "tidy up", "inbound_key": "k-1"}).to_string();
         step("connecting and sending the turn");
         let mut client = TcpStream::connect(server.local_addr()).unwrap();
         write!(
             client,
-            "POST /v1/conversations/desk/messages HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {}\r\nContent-Length: {}\r\n\r\n{body}",
+            "POST /v1/{path} HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {}\r\nContent-Length: {}\r\n\r\n{body}",
             server.bearer_token(),
             body.len()
         )
@@ -3608,6 +3635,53 @@ mod tests {
         step("detached turn finished");
     }
 
+    /// On 2026-12-24 a turn failed after its MCP client had stopped waiting, and nobody heard of it.
+    #[test]
+    fn the_agent_is_told_at_once_of_a_failed_turn_only_when_its_client_has_gone() {
+        for (path, leaves) in [
+            ("conversations/desk/messages", true),
+            ("conversations/desk/messages", false),
+            ("turns/stream", true),
+            ("turns/stream", false),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let (model, _clock, daemon, server, mut client) = stalled_on(dir.path(), path);
+            if leaves {
+                drop(client);
+                until("the client gone", || {
+                    server.client().status().unwrap()["detached_turns"][0]["session"] == "desk"
+                });
+                model.limited.store(true, Ordering::SeqCst);
+            } else {
+                model.limited.store(true, Ordering::SeqCst);
+                let mut reply = String::new();
+                // Windows at times resets the connection once the whole reply has arrived.
+                let read = client.read_to_string(&mut reply);
+                assert!(reply.contains("rate limited"), "{read:?}: {reply}");
+            }
+            let told = || {
+                let tasks = daemon.arc_store().unwrap().list_scheduled_tasks().unwrap();
+                let told = tasks
+                    .iter()
+                    .filter(|t| t.title == "Messages were left unanswered");
+                told.map(|t| t.prompt.clone()).collect::<Vec<_>>()
+            };
+            if leaves {
+                until("the agent told", || !told().is_empty());
+                let told = told();
+                assert_eq!(told.len(), 1, "{path}: {told:?}");
+                assert!(
+                    told[0].contains("`k-1`: turn failed: rate limited"),
+                    "{told:?}"
+                );
+            }
+            // Shutting down waits for the task that tells the agent, on this same model.
+            model.go.store(true, Ordering::SeqCst);
+            drop(server);
+            assert_eq!(told().len(), usize::from(leaves), "{path}");
+        }
+    }
+
     #[test]
     fn an_unattended_turn_that_stands_still_is_stopped_and_its_client_told() {
         let dir = tempfile::tempdir().unwrap();
@@ -3684,25 +3758,146 @@ mod tests {
         });
     }
 
+    fn cancellation_body() -> Value {
+        json!({"ok": false, "error": {"code": "turn_failed", "message": "turn failed: cancelled"}})
+    }
+
+    // The reply ends at Content-Length. A further read tests the socket's close instead.
+    fn read_cancellation(input: impl Read) -> std::io::Result<Value> {
+        let mut reader = BufReader::new(input);
+        let mut head = String::new();
+        while !head.ends_with("\r\n\r\n") {
+            if reader.read_line(&mut head)? == 0 {
+                return Err(std::io::ErrorKind::UnexpectedEof.into());
+            }
+        }
+        let mut lines = head.lines();
+        assert_eq!(lines.next(), Some("HTTP/1.1 500 Internal Server Error"));
+        let mut length = None;
+        for line in lines.take_while(|line| !line.is_empty()) {
+            let (name, value) = line.split_once(':').unwrap();
+            assert!(!name.eq_ignore_ascii_case("transfer-encoding"));
+            if name.eq_ignore_ascii_case("content-length") {
+                assert!(length.is_none(), "duplicate Content-Length");
+                length = Some(value.trim().parse::<usize>().unwrap());
+            }
+        }
+        let mut body = vec![0; length.expect("missing Content-Length")];
+        reader.read_exact(&mut body)?;
+        Ok(serde_json::from_slice(&body).unwrap())
+    }
+
     #[test]
     fn cancel_stops_one_turn_keeps_why_and_names_the_others_running() {
+        struct Release(Arc<Stalls>);
+        impl Drop for Release {
+            fn drop(&mut self) {
+                self.0.go.store(true, Ordering::SeqCst);
+            }
+        }
+
         let dir = tempfile::tempdir().unwrap();
-        let (_model, _clock, daemon, server, mut client) = stalled(dir.path());
+        let (model, _clock, daemon, server, client) = stalled(dir.path());
+        let _release = Release(model);
         let api = server.client();
+        let caller = server.client().with_turn_timeout(HTTP_IO_TIMEOUT);
+        let waiting = std::thread::spawn(move || {
+            caller.post_message("other", &json!({"message": "tidy up"}))
+        });
+        until("the other turn's second step", || {
+            server.state.turns.steps("other") == Some(2)
+        });
+        assert_eq!(api.cancel_turn("other").unwrap()["cancelled"], true);
+        assert_eq!(
+            waiting.join().unwrap().unwrap_err(),
+            "HTTP 500: turn failed: cancelled"
+        );
+        assert!(!server.state.turns.token("desk").unwrap().is_cancelled());
         assert_eq!(
             api.cancel_turn("elsewhere").unwrap()["summary"],
             "No turn is running in session `elsewhere`, so there was nothing to stop. Turns are running in `desk`."
         );
         assert_eq!(api.cancel_turn("desk").unwrap()["cancelled"], true);
-        let mut reply = String::new();
-        client.read_to_string(&mut reply).unwrap();
-        assert!(reply.starts_with("HTTP/1.1 "), "{reply}");
+        client.set_read_timeout(Some(HTTP_IO_TIMEOUT)).unwrap();
+        assert_eq!(read_cancellation(client).unwrap(), cancellation_body());
+        assert!(daemon.active_turns(None).is_empty());
         assert_eq!(
             why_it_ended(daemon.bundle().root()).unwrap(),
             "stopped on request before it finished"
         );
         assert!(failed_turn(&daemon).is_none(), "someone chose that");
         assert!(api.health().is_ok(), "the daemon stays up");
+    }
+
+    #[test]
+    fn cancel_reply_needs_the_whole_body_but_not_a_clean_close() {
+        struct Reset;
+        impl Read for Reset {
+            fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> {
+                Err(std::io::ErrorKind::ConnectionReset.into())
+            }
+        }
+
+        // One byte short is valid JSON, but still an incomplete HTTP reply.
+        let body = format!("{}\n", cancellation_body());
+        let head = format!(
+            "HTTP/1.1 500 Internal Server Error\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            body.len()
+        );
+        let wire = format!("{head}{body}");
+        for end in [
+            0,
+            head.len() - 1,
+            head.len() + body.len() / 2,
+            wire.len() - 1,
+            wire.len(),
+        ] {
+            let sent = &wire.as_bytes()[..end];
+            let raw = read_cancellation(sent.chain(Reset));
+            let listener = bind_loopback("127.0.0.1:0").unwrap();
+            listener.set_nonblocking(true).unwrap();
+            let caller =
+                ControlClient::new(format!("http://{}", listener.local_addr().unwrap()), "test")
+                    .with_turn_timeout(HTTP_IO_TIMEOUT);
+            let waiting =
+                std::thread::spawn(move || caller.post_message("desk", &json!({"message": "hi"})));
+            let mut connected = None;
+            until("the cancellation client to connect", || {
+                connected = match listener.accept() {
+                    Ok((peer, _)) => Some(peer),
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => None,
+                    Err(e) => panic!("accept: {e}"),
+                };
+                connected.is_some() || waiting.is_finished()
+            });
+            let Some(mut peer) = connected else {
+                panic!("client never connected: {:?}", waiting.join().unwrap());
+            };
+            peer.set_nonblocking(false).unwrap();
+            peer.set_read_timeout(Some(HTTP_IO_TIMEOUT)).unwrap();
+            assert!(read_http_request(&mut BufReader::new(peer.try_clone().unwrap())).is_ok());
+            peer.write_all(sent).unwrap();
+            if end < wire.len() {
+                peer.shutdown(std::net::Shutdown::Write).unwrap();
+            }
+            // Keep the full reply's socket open until the caller has returned.
+            let result = waiting.join().unwrap().unwrap_err();
+            if end == wire.len() {
+                assert_eq!(raw.unwrap(), cancellation_body());
+                assert_eq!(result, "HTTP 500: turn failed: cancelled");
+            } else {
+                assert_eq!(raw.unwrap_err().kind(), std::io::ErrorKind::ConnectionReset);
+                assert_eq!(
+                    read_cancellation(sent).unwrap_err().kind(),
+                    std::io::ErrorKind::UnexpectedEof
+                );
+                if end < head.len() {
+                    assert!(!result.starts_with("HTTP "), "partial header: {result}");
+                } else {
+                    assert_eq!(result, "HTTP 500: request failed", "after {end} bytes");
+                }
+            }
+        }
     }
 
     #[test]

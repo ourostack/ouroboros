@@ -1,25 +1,25 @@
 //! Agents of one Family see each other's boards: the cards each is working on, as it left them.
 //!
 //! A board travels with the messages the agents already send each other, signed and sealed with the
-//! text, so nothing polls and no machine has to answer for the other to look. [`publish`] leaves
-//! the board where the A2A sense finds it; the peer's daemon reads the newest one back from its
-//! own journal with [`boards`]. What is on it is information: nobody waits for it, and only its
-//! owner writes it. It says what a card says, and the limits people set, never what else someone
-//! said in a chat.
+//! text, so nothing polls and no machine has to answer for the other to look. Just before one goes,
+//! [`leave`] puts what [`made`] says now where the A2A sense finds it; the peer's daemon reads the
+//! newest one back from its own journal with [`boards`]. What is on it is information: nobody waits
+//! for it, and only its owner writes it. It says what a card says, and the limits people set, never
+//! what else someone said in a chat, and nothing its owner lists under `senses.a2a.keepOffBoard`.
 
 use super::lessons;
 use super::limits::{self, Limit};
 use super::now_board::View;
-use super::related::{Page, cards_in};
+use super::related::{Page, cards_in, plain};
+use ouro_arc::ArcStore;
 use ouro_core::Trust;
 use ouro_core::redact::SecretRedactor;
 use ouro_sense_host::friends::{BundleFriends, FriendDirectory, FriendRecord};
 use serde::{Deserialize, Serialize};
-use serde_json::json;
+use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::path::Path;
-use std::sync::{Mutex, PoisonError};
 use std::time::UNIX_EPOCH;
 
 /// The most a board takes in a message. Chosen by this lane's agent on 2026-12-22: half of what a
@@ -59,14 +59,6 @@ pub(crate) struct Board {
     pub lessons: Vec<String>,
     /// The limits people set with it.
     pub rulings: Vec<Limit>,
-}
-
-/// What was last left for the peers, so that only a change is written again.
-#[derive(Default)]
-pub(crate) struct Left {
-    from: String,
-    /// The people each peer serves, by the peer's friend id, as its last board said.
-    serves: BTreeMap<String, Vec<String>>,
 }
 
 /// Whether this record is another agent's. An older record has no `kind`; a DID is an agent's.
@@ -203,61 +195,93 @@ fn lesson(line: &str, friends: &[FriendRecord], people: &[String]) -> Option<Str
     Some(kept.collect())
 }
 
-/// Leaves this agent's board for each Family peer where the A2A sense reads it: the cards touched
-/// in the hours the now board looks back, newest first, with its lessons and the limits people set.
-/// Without a change to one of those, a friend or whom a peer serves, nothing is read or written. With no such peer there is no file. `sent` is the
-/// boards this turn read, when it could.
-pub(crate) fn publish(
-    view: &View<'_>,
+/// What the owner keeps off every board: `senses.a2a.keepOffBoard` in `agent.json`, a list where
+/// `job/` is a track and any other entry is a word or a name. `None` when it can't be read, and
+/// then everything stays off: what it says to hold back is unknown.
+fn kept_off(bundle_root: &Path) -> Option<Vec<String>> {
+    let raw = std::fs::read(bundle_root.join("agent.json")).ok()?;
+    let agent: Value = serde_json::from_slice(&raw).ok()?;
+    match &agent["senses"]["a2a"]["keepOffBoard"] {
+        Value::Null => Some(Vec::new()),
+        list => serde_json::from_value(list.clone()).ok(),
+    }
+}
+
+/// Whether `text` says `kept`, in any case and however it is wrapped or punctuated.
+fn says(text: &str, kept: &str) -> bool {
+    let (words, text) = (plain(text), text.to_lowercase());
+    let kept = kept.trim().to_lowercase();
+    // `desk/job/` is where the track `job` is on disk.
+    let track = kept.strip_suffix('/').and_then(|t| t.rsplit('/').next());
+    if let Some(track) = track.filter(|t| !t.is_empty()) {
+        let track = format!("{track}/");
+        let mut found = text.match_indices(&track);
+        return found.any(|(at, _)| {
+            !text[..at].ends_with(|c: char| c.is_alphanumeric() || "-_".contains(c))
+        });
+    }
+    let name = plain(&kept);
+    // Not every script puts spaces between words.
+    let unspaced = !kept.is_ascii() && text.contains(&kept);
+    !name.trim().is_empty() && (words.contains(&name) || unspaced)
+}
+
+/// What each Family peer gets with a message sent now, by its DID: the cards touched in the hours
+/// the now board looks back, newest first, the agent's lessons and the limits people set. Beside
+/// `boards` are the peers' `names` and what is `kept_off`, which no peer gets.
+pub(crate) fn made(
+    bundle_root: &Path,
+    arc: Option<&ArcStore>,
+    hours: u64,
     now_ms: u64,
     redactor: &SecretRedactor,
-    sent: Option<&BTreeMap<String, Vec<String>>>,
-    left: &Mutex<Left>,
-) {
-    let mut left = left.lock().unwrap_or_else(PoisonError::into_inner);
-    let file = view.bundle_root.join("state/senses/a2a/board.json");
-    let friends = BundleFriends::new(view.bundle_root).records();
-    let Some(dir) = file
-        .parent()
-        .filter(|_| peers(&friends).flat_map(dids).next().is_some())
-    else {
-        let _ = std::fs::remove_file(&file);
-        left.from.clear();
-        return;
-    };
-    let since = now_ms.saturating_sub(view.hours.saturating_mul(60 * 60 * 1000));
+) -> Value {
+    let friends = BundleFriends::new(bundle_root).records();
+    let since = now_ms.saturating_sub(hours.saturating_mul(60 * 60 * 1000));
     let written = |file: &Path| {
         let at = std::fs::metadata(file).ok()?.modified().ok()?;
-        u64::try_from(at.duration_since(UNIX_EPOCH).ok()?.as_nanos()).ok()
+        u64::try_from(at.duration_since(UNIX_EPOCH).ok()?.as_millis()).ok()
     };
     let touched = |dir: &Path| written(&dir.join("task.md")).max(written(&dir.join("log.md")));
-    let mut cards: Vec<_> = cards_in(view.bundle_root)
+    let mut cards: Vec<_> = cards_in(bundle_root)
         .into_iter()
         .map(|(id, dir)| (touched(&dir).unwrap_or(0), id, dir))
-        .filter(|(at, ..)| *at / 1_000_000 >= since)
+        .filter(|(at, ..)| *at >= since)
         .collect();
     cards.sort_by(|a, b| b.cmp(a));
-    if let Some(sent) = sent {
-        left.serves.clone_from(sent);
-    }
-    let limits = limits::own(view.bundle_root, &friends, now_ms);
-    let from = json!([
-        friends,
-        limits,
-        cards,
-        left.serves,
-        written(&lessons::file(view.bundle_root))
-    ])
-    .to_string();
-    if from == left.from && file.exists() {
-        return;
-    }
+    let mut limits = limits::own(bundle_root, &friends, now_ms);
+    let mut lessons = lessons::own(bundle_root);
+
+    let list = kept_off(bundle_root);
+    let mut unused = list.clone().unwrap_or_default();
+    let mut goes = |text: &str| {
+        unused.retain(|kept| !says(text, kept));
+        let mut list = list.iter().flatten();
+        !list.any(|kept| says(text, kept))
+    };
+    // All a card says counts, also what no board shows.
+    let (cards, off): (Vec<_>, Vec<_>) = cards.into_iter().partition(|(_, id, dir)| {
+        let read = |file: &str| std::fs::read_to_string(dir.join(file)).unwrap_or_default();
+        goes(&format!("{id}\n{}\n{}", read("task.md"), read("log.md"))) && list.is_some()
+    });
+    let off: Vec<_> = off.into_iter().map(|(_, id, _)| id).collect();
+    let all = (lessons.len(), limits.len());
+    lessons.retain(|line| goes(line) && list.is_some());
+    limits.retain(|l| {
+        let by = l.said_by.as_deref().unwrap_or_default();
+        goes(&format!("{} {by} {}", l.about, l.text)) && list.is_some()
+    });
+    let kept_off = json!({"by": list, "unused": unused, "cards": off,
+        "lessons": all.0 - lessons.len(), "limits": all.1 - limits.len()});
+
+    let sent = arc.map_or_else(Vec::new, |arc| newest(arc, &friends));
     let humans = friends
         .iter()
         .filter(|f| f.trust_level == Trust::Family && !is_agent(f));
     let serves: Vec<String> = humans.flat_map(marks).collect();
     let board = |peer: &FriendRecord| {
-        let theirs = left.serves.get(&peer.id).map_or(&[][..], Vec::as_slice);
+        let theirs = sent.iter().find(|b| b.friend_id == peer.id);
+        let theirs = theirs.map_or(&[][..], |b| b.serves.as_slice());
         let people = shared(&friends, theirs);
         let (ids, names) = both(&friends, theirs);
         let mut room = BOARD_BYTES;
@@ -283,7 +307,7 @@ pub(crate) fn publish(
             .take_while(|row| fits(serde_json::to_vec(row).map_or(usize::MAX, |v| v.len())))
             .collect();
         // The room the cards leave.
-        let lessons: Vec<String> = lessons::own(view.bundle_root)
+        let lessons: Vec<String> = lessons
             .iter()
             .filter_map(|line| lesson(line, &friends, &people))
             .map(|line| redactor.redact(&line))
@@ -291,22 +315,35 @@ pub(crate) fn publish(
             .collect();
         json!({"cards": rows, "serves": serves, "lessons": lessons, "limits": limits})
     };
-    let boards: BTreeMap<&str, _> = peers(&friends)
-        .flat_map(|peer| {
-            let board = board(peer);
-            dids(peer).map(move |did| (did, board.clone()))
-        })
-        .collect();
-    let text = json!({"boards": boards}).to_string();
-    // What was left there last goes on serving if this fails; the next step tries again.
-    let tmp = crate::unique_temp_path(&file);
-    let saved = std::fs::create_dir_all(dir)
-        .and_then(|()| std::fs::write(&tmp, text))
-        .and_then(|()| std::fs::rename(&tmp, &file));
-    if saved.is_ok() {
-        left.from = from;
-    } else {
-        let _ = std::fs::remove_file(&tmp);
+    let mut boards = BTreeMap::new();
+    let mut names = BTreeMap::new();
+    for peer in peers(&friends) {
+        let board = board(peer);
+        for did in dids(peer) {
+            boards.insert(did, board.clone());
+            names.insert(did, &peer.name);
+        }
+    }
+    json!({"boards": boards, "names": names, "kept_off": kept_off})
+}
+
+/// Leaves `made`'s boards where the A2A sense reads them. With no Family peer there is no file.
+pub(crate) fn leave(bundle_root: &Path, made: &Value) {
+    let file = bundle_root.join("state/senses/a2a/board.json");
+    let boards = made["boards"].as_object().filter(|b| !b.is_empty());
+    let saved = boards.zip(file.parent()).is_some_and(|(boards, dir)| {
+        let tmp = crate::unique_temp_path(&file);
+        let saved = std::fs::create_dir_all(dir)
+            .and_then(|()| std::fs::write(&tmp, json!({"boards": boards}).to_string()))
+            .and_then(|()| std::fs::rename(&tmp, &file));
+        if saved.is_err() {
+            let _ = std::fs::remove_file(&tmp);
+        }
+        saved.is_ok()
+    });
+    if !saved && std::fs::remove_file(&file).is_err() && file.exists() {
+        // An older one may show what is kept off now.
+        let _ = std::fs::write(&file, "{}");
     }
 }
 
@@ -316,14 +353,17 @@ pub(crate) fn boards(view: &View<'_>) -> Vec<Board> {
     if !view.whole {
         return Vec::new();
     }
-    let friends = BundleFriends::new(view.bundle_root).records();
+    newest(view.arc, &BundleFriends::new(view.bundle_root).records())
+}
+
+fn newest(arc: &ArcStore, friends: &[FriendRecord]) -> Vec<Board> {
     let mut newest: BTreeMap<String, Board> = BTreeMap::new();
-    for mut sent in view.arc.peer_boards().unwrap_or_default() {
+    for mut sent in arc.peer_boards().unwrap_or_default() {
         let from = |f: &&FriendRecord| {
             let ids = &f.external_ids;
             ids.iter().any(|e| e.matches("a2a", &sent.peer, None))
         };
-        let Some(peer) = peers(&friends).find(from) else {
+        let Some(peer) = peers(friends).find(from) else {
             continue;
         };
         let Ok(rows) = serde_json::from_value(sent.board["cards"].take()) else {
@@ -350,4 +390,34 @@ pub(crate) fn boards(view: &View<'_>) -> Vec<Board> {
         newest.insert(peer.id.clone(), board);
     }
     newest.into_values().collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::says;
+
+    #[test]
+    fn a_kind_of_work_is_told_by_its_track_or_its_name() {
+        for (kept, text) in [
+            ("job/", "job/review\n"),
+            ("desk/job/", "job/review\n"),
+            ("藍港", "在藍港辦公室"),
+            ("Job/", "- See job/review before the talk."),
+            ("Blue Harbor", "at BLUE\n  harbor's office"),
+            ("blue-harbor", "Ask Blue Harbor."),
+            (" Ed ", "Ed said no"),
+        ] {
+            assert!(says(text, kept), "{kept} in {text}");
+        }
+        for (kept, text) in [
+            ("job/", "home/job\nA job well done"),
+            ("job/", "side-job/shed"),
+            ("Ed", "We need the edge"),
+            ("Blue Harbor", "The harbor is blue"),
+            ("", "anything"),
+            ("/", "and/or"),
+        ] {
+            assert!(!says(text, kept), "{kept} in {text}");
+        }
+    }
 }

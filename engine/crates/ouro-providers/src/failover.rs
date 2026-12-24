@@ -231,12 +231,16 @@ struct FailoverState {
 }
 
 impl FailoverState {
+    /// `asked_ms` is when `from` was asked, unless it failed midway through its answer. A refusal
+    /// slower than the transport's read timeout came in pieces, or after another request such as
+    /// the one for the provider's model list.
     fn record(
         &self,
         from: &FailoverEntry,
         to: Option<&FailoverEntry>,
         error: &ModelError,
         mid_stream: bool,
+        asked_ms: Option<u64>,
     ) {
         let t = FailoverTransition {
             lane: self.lane.clone(),
@@ -253,8 +257,12 @@ impl FailoverState {
         } else {
             ("provider_failover_exhausted", Level::Error)
         };
+        let mut event = TelemetryEvent::new("providers", name, level, t.at_ms);
+        if let Some(asked_ms) = asked_ms {
+            event = event.attr("took_ms", t.at_ms.saturating_sub(asked_ms));
+        }
         self.sink.emit(
-            TelemetryEvent::new("providers", name, level, t.at_ms)
+            event
                 .attr("lane", t.lane.as_str())
                 .attr("from_provider", t.from_provider.as_str())
                 .attr("from_model", t.from_model.as_str())
@@ -349,11 +357,13 @@ impl FailoverStream {
             self.state.entries.get(self.index + 1),
             &initial_err,
             true,
+            None,
         );
         let mut last = initial_err;
         for next_idx in (self.index + 1)..self.state.entries.len() {
             let entry = &self.state.entries[next_idx];
             let req = self.continuation_request(&entry.model);
+            let asked = Some(self.state.clock.now_ms());
             match entry
                 .executor
                 .complete(&req, &self.cancel)
@@ -366,7 +376,7 @@ impl FailoverStream {
                 }
                 Err(e) if e.fails_over() => {
                     self.state
-                        .record(entry, self.state.entries.get(next_idx + 1), &e, true);
+                        .record(entry, self.state.entries.get(next_idx + 1), &e, true, asked);
                     last = e;
                 }
                 Err(other) => return Err(other),
@@ -444,6 +454,7 @@ impl ModelExecutor for FailoverChain {
         for (i, entry) in self.state.entries.iter().enumerate() {
             let mut req = request.clone();
             req.model = entry.model.clone();
+            let asked = Some(self.state.clock.now_ms());
             match entry.executor.complete(&req, cancel).and_then(prime_stream) {
                 Ok(stream) => {
                     return Ok(Box::new(FailoverStream {
@@ -459,7 +470,7 @@ impl ModelExecutor for FailoverChain {
                 }
                 Err(e) if e.fails_over() => {
                     self.state
-                        .record(entry, self.state.entries.get(i + 1), &e, false);
+                        .record(entry, self.state.entries.get(i + 1), &e, false, asked);
                     // The model that can be tried again soonest decides whether waiting helps.
                     let rank = |e: &ModelError| (!is_retryable(e), retry_after_hint_ms(e));
                     if last.as_ref().is_none_or(|held| rank(&e) <= rank(held)) {
