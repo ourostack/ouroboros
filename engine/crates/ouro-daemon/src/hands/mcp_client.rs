@@ -594,6 +594,22 @@ pub struct McpClientTools {
     inner: Mutex<InnerState>,
     /// Answers `sampling/createMessage` for servers configured with `"sampling": true`.
     sampler: Option<Arc<dyn ClientHandler>>,
+    /// Whether a failed start leaves its stderr in the bundle ([`keep_stderr`]).
+    keeps_stderr: bool,
+}
+
+/// A tool as its server lists it, for a person or a script choosing one to call.
+#[derive(Debug, Clone)]
+pub struct ListedTool {
+    pub server: String,
+    /// The server's own name for it, without the `mcp__<server>__` a model sees.
+    pub name: String,
+    /// The name a [`ToolCall`] uses.
+    pub exposed: String,
+    pub description: String,
+    pub input_schema: Value,
+    /// The person has to approve each call in a conversation.
+    pub needs_approval: bool,
 }
 
 fn parse_string_array(value: Option<&Value>) -> Result<Vec<String>, String> {
@@ -1618,14 +1634,18 @@ fn argument_problems(schema: &Value, args: &Value) -> Vec<String> {
     problems
 }
 
-fn tool_description(server: &str, tool: &Tool) -> String {
-    let base = if !tool.description.trim().is_empty() {
+fn own_description(server: &str, tool: &Tool) -> String {
+    if !tool.description.trim().is_empty() {
         tool.description.trim().to_string()
     } else if let Some(title) = tool.title.as_deref().filter(|t| !t.trim().is_empty()) {
         title.trim().to_string()
     } else {
         format!("Invoke `{}` on MCP server `{server}`.", tool.name)
-    };
+    }
+}
+
+fn tool_description(server: &str, tool: &Tool) -> String {
+    let base = own_description(server, tool);
     let ended = if base.ends_with(['.', '!', '?']) {
         base
     } else {
@@ -2137,7 +2157,21 @@ impl McpClientTools {
                 runtime_diagnostics: Vec::new(),
             }),
             sampler: None,
+            keeps_stderr: true,
         }
+    }
+
+    /// Leaves the bundle's `state/mcp/<server>.stderr` files alone: they are about the running
+    /// daemon's own servers, and a second process that starts the same servers would replace them.
+    pub fn without_stderr_files(mut self) -> Self {
+        self.keeps_stderr = false;
+        self
+    }
+
+    fn keep_stderr(&self, server: &str, stderr: Option<&str>) -> Option<PathBuf> {
+        self.keeps_stderr
+            .then(|| keep_stderr(&self.bundle_root, server, stderr))
+            .flatten()
     }
 
     /// Installs the handler that answers sampling for servers configured with `"sampling": true`.
@@ -2240,7 +2274,7 @@ impl McpClientTools {
                 }
                 slot.boot_failures = 0;
                 slot.boot_retry_at = None;
-                slot.stderr_file = keep_stderr(&self.bundle_root, &slot.entry.name, None);
+                slot.stderr_file = self.keep_stderr(&slot.entry.name, None);
                 slot.tools = conn.tools;
                 slot.state = ServerState::Connected {
                     client: conn.client,
@@ -2255,8 +2289,7 @@ impl McpClientTools {
                     .boot_retry_after(slot.boot_failures)
                     .and_then(|wait| Instant::now().checked_add(wait));
                 let stderr = failure.stderr.map(|s| self.redactor.redact(&s));
-                slot.stderr_file =
-                    keep_stderr(&self.bundle_root, &slot.entry.name, stderr.as_deref());
+                slot.stderr_file = self.keep_stderr(&slot.entry.name, stderr.as_deref());
                 slot.fail(failure.error, None);
             }
         }
@@ -2802,6 +2835,27 @@ impl McpClientTools {
             .slots
             .iter()
             .any(|slot| slot.entry.name == server)
+    }
+
+    /// Every tool the servers offer, starting those that haven't started.
+    pub fn listed_tools(&self) -> Vec<ListedTool> {
+        self.ensure_connected();
+        let guard = self.lock_inner();
+        let of = |slot: &ServerSlot| {
+            let entry = slot.entry.clone();
+            slot.tools
+                .iter()
+                .map(move |tool| ListedTool {
+                    server: entry.name.clone(),
+                    name: tool.name.clone(),
+                    exposed: exposed_name(&entry.name, &tool.name),
+                    description: own_description(&entry.name, tool),
+                    input_schema: normalize_input_schema(&tool.input_schema),
+                    needs_approval: classify_tool_effect(tool, entry.require_approval).1,
+                })
+                .collect::<Vec<_>>()
+        };
+        guard.slots.iter().flat_map(of).collect()
     }
 
     /// Calls one tool on one configured server from the daemon itself, outside any model turn,

@@ -243,22 +243,13 @@ describe("commands ouro-v2 does", () => {
 
   const down = vi.fn(async () => { throw Object.assign(new Error("connect ENOENT /tmp/ouro-test.sock"), { code: "ENOENT" }) })
 
-  it.each([
-    [["desk", "task", "list", "--agent", "slugger"], "slugger runs on ouro-v2"],
-    [["mcp", "list"], "no agent on this machine uses it"],
-  ])("doesn't send `ouro %s` to `ouro up` for v2 agents", async (words, why) => {
-    const { run } = cli(home({ slugger: "v2" }), { sendCommand: down })
-    const failed = await run(...words).catch((error: Error) => error)
-    expect(failed).toMatchObject({ code: "daemon-down", message: expect.stringContaining(why) })
-    expect((failed as Error).message).not.toContain("ouro up")
-    expectMessageThatGoesOut((failed as Error).message)
-  })
-
   it("still sends v1 agents to `ouro up`, and leaves other failures as they are", async () => {
     const { run } = cli(home({ ada: "v1", slugger: "v2" }), { sendCommand: down })
     for (const words of [["desk", "task", "list", "--agent", "ada"], ["mcp", "list"]]) {
       await expect(run(...words)).rejects.toMatchObject({ code: "daemon-down", message: expect.stringContaining("ouro up") })
     }
+    await expect(run("mcp", "list")).rejects.toMatchObject({ message: expect.stringMatching(/--agent slugger$/) })
+    await expect(run("mcp", "list", "--agent", "ada")).rejects.toMatchObject({ message: expect.stringMatching(/first$/) })
     await expect(run("poke", "ada", "--task", "t")).rejects.toMatchObject({ code: "ENOENT" })
   })
 
@@ -482,5 +473,69 @@ describe("ouro session list", () => {
 
     expect(said?.code).toBe("v2-missing")
     expect(said?.message).toContain(`<path to ouro-v2> sessions --bundle ${path.join(bundlesRoot, "slugger.ouro")}`)
+  })
+})
+
+describe("MCP servers and the desk of an agent on ouro-v2", () => {
+  it.each([
+    [["mcp", "list"], ["mcp", "list"]],
+    [["mcp", "call", "mail", "search"], ["mcp", "call", "mail", "search"]],
+    [["mcp", "call", "mail", "search", "--args", '{"q":"a b"}'], ["mcp", "call", "mail", "search", "--args", '{"q":"a b"}']],
+    [["desk", "status"], ["mcp", "call", "desk", "desk_status", "--args", "{}"]],
+    [["desk", "--desk", "team", "recall", "coffee order"], ["mcp", "call", "desk-team", "desk_recall", "--args", '{"topic":"coffee order"}']],
+  ])("ouro-v2 answers %j, with v1's daemon up or not", async (args, passed) => {
+    const bundlesRoot = home({ slugger: "v2" })
+    const { deps, run } = cli(bundlesRoot, { runV2Command: vi.fn(async () => 1).mockResolvedValueOnce(0) })
+    expect(await run(...args)).toBe("")
+    expect(deps.setExitCode).not.toHaveBeenCalled()
+    await run(...args, "--agent", "slugger")
+    expect(deps.setExitCode).toHaveBeenCalledWith(1)
+    const call = [passed.slice(0, 2).join(" "), [...passed, "--bundle", path.join(bundlesRoot, "slugger.ouro")]]
+    expect(vi.mocked(deps.runV2Command!).mock.calls).toEqual([call, call])
+    expect(deps.sendCommand).not.toHaveBeenCalled()
+    expect(deps.writeStdout).not.toHaveBeenCalled()
+  })
+
+  it("passes --json on, and leaves one that is a tool's arguments alone", async () => {
+    const { deps, run } = cli(home({ slugger: "v2" }), { runV2Command: vi.fn(async () => 0) })
+    await run("mcp", "list", "--json")
+    await run("mcp", "call", "mail", "search", "--json", "--args", "{}")
+    await run("mcp", "call", "mail", "search", "--args", "--json")
+    const last = vi.mocked(deps.runV2Command!).mock.calls.map(([, words]) => words.at(-1))
+    expect(last).toEqual(["--json", "--json", expect.stringContaining("slugger.ouro")])
+  })
+
+  it("asks v1's daemon for an agent on v1, and for a line that names none where one is", async () => {
+    const { deps, run } = cli(home({ butler: "v1", slugger: "v2" }))
+    await run("mcp", "list", "--agent", "butler")
+    await run("mcp", "list")
+    await run("desk", "status")
+    expect(deps.sendCommand).toHaveBeenCalledTimes(3)
+    expect(deps.runV2Command).not.toHaveBeenCalled()
+    // An agent's own shell is about that agent.
+    const own = cli(home({ butler: "v1", slugger: "v2" }), { whoamiInfo: () => ({ agentName: "slugger", homePath: "/h", bonesVersion: "1" }) })
+    await own.run("desk", "status")
+    expect(own.deps.runV2Command).toHaveBeenCalledTimes(1)
+  })
+
+  it("names the agents when it can't tell which one, or the name is wrong", async () => {
+    const { deps, run } = cli(home({ ada: "v2", slugger: "v2" }))
+    await expect(run("desk", "status")).rejects.toMatchObject({ code: "which-agent", message: expect.stringMatching(/ada.*slugger/s) })
+    await expect(run("mcp", "list", "--agent", "slogger")).rejects.toMatchObject({ code: "no-agent", message: "There is no agent named slogger here. Agents here: ada, slugger." })
+    expect(deps.runV2Command).not.toHaveBeenCalled()
+    // One on v1 with no vault is still an agent here, and v1's daemon says what it lacks.
+    const bundlesRoot = home({ ada: "v1", slugger: "v2" })
+    fs.writeFileSync(path.join(bundlesRoot, "ada.ouro", "agent.json"), JSON.stringify(LANES))
+    const bare = cli(bundlesRoot)
+    await bare.run("mcp", "list", "--agent", "ada")
+    expect(bare.deps.sendCommand).toHaveBeenCalledTimes(1)
+  })
+
+  it("says what to do when ouro-v2 is missing, without the arguments", async () => {
+    const { run } = cli(home({ slugger: "v2" }), { runV2Command: vi.fn(async () => null) })
+    const failure = await run("desk", "recall", "secret plan").catch((error: unknown) => error)
+    expect(failure).toMatchObject({ code: "v2-missing", message: expect.stringContaining("mcp call desk desk_recall --args '<json>' --bundle ") })
+    expect((failure as Error).message).not.toContain("secret")
+    await expect(run("mcp", "list")).rejects.toMatchObject({ message: expect.stringContaining("> mcp list --bundle ") })
   })
 })

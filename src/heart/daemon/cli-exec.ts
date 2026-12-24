@@ -174,7 +174,7 @@ import {
   executePluginList,
   executePluginRemove,
 } from "./plugin-cli"
-import { executeDeskCommand } from "./cli-desk"
+import { deskServer, executeDeskCommand } from "./cli-desk"
 import { executeDeskAdminCommand } from "./desk-admin"
 import { formatNerveEntry, parseDuration, reviewNerveEvents } from "../../nerves/review/core"
 import {
@@ -1021,16 +1021,13 @@ function formatDaemonStatusJsonOutput(response: DaemonResponse): string {
 
 /**
  * The command needs v1's running daemon and it isn't up: a failure (exit 1) with the `daemon-down` code its card names.
- * An ouro-v2 agent never has that daemon, so for one this says so instead of sending the reader to `ouro up`.
+ * A line that names no agent goes to v1's daemon where an agent is on v1, so it says how to reach one on ouro-v2.
  */
 function daemonDown(command: OuroCliCommand, deps: OuroCliDeps): never {
-  const agent = "agent" in command && typeof command.agent === "string" ? command.agent : undefined
-  let message = "daemon unavailable — start with `ouro up` first"
-  if (agent) {
-    if (runsOnV2(agent, deps)) message = `This works only for agents on v1's daemon, and ${agent} runs on ouro-v2. Ask it instead. Run: ouro ${askInstead(shellArg(agent))}`
-  } else if (agentsOnV2OnlyMachine(deps.bundlesRoot ?? getAgentBundlesRoot()).length > 0) {
-    message = `This works only for agents on v1's daemon, and no agent on this machine uses it. Ask the agent instead. Run: ouro ${askInstead("<agent>")}`
-  }
+  const bundlesRoot = deps.bundlesRoot ?? getAgentBundlesRoot()
+  const onV2 = "agent" in command && command.agent ? [] : listChoosableAgents({ bundlesRoot }).filter((agent) => runsOnV2(agent, deps))
+  const other = onV2.length > 0 ? `, or name an agent on ouro-v2, which needs no v1 daemon: --agent ${shellArg(onV2[0]!)}` : ""
+  const message = `daemon unavailable — start with \`ouro up\` first${other}`
   emitNervesEvent({
     level: "warn",
     component: "daemon",
@@ -1150,6 +1147,42 @@ async function runOnV2(agent: string, name: string, args: string[], withoutIt: s
   /* v8 ignore next -- production default: tests stand in for ouro-v2 @preserve */
   const exitCode = await (deps.runV2Command ?? runV2Command)(name, line)
   if (exitCode === null) throw v2Missing(`${agent} runs on ouro-v2`, withoutIt, line.map(shellArg).join(" "))
+  if (exitCode !== 0) deps.setExitCode?.(exitCode)
+  return ""
+}
+
+type McpCommand = Extract<OuroCliCommand, { kind: "mcp.list" | "mcp.call" | "desk" }>
+
+/**
+ * The ouro-v2 agent whose MCP servers a command is for, or null when it goes to v1's daemon. On a machine with an agent
+ * on v1, a command that names none still goes there, to that daemon's own choice.
+ */
+async function v2AgentForMcp(command: McpCommand, deps: OuroCliDeps): Promise<string | null> {
+  const named = command.agent ?? runtimeContextAgentName(deps)
+  if (named && runsOnV2(named, deps)) return named
+  const onV2 = agentsOnV2OnlyMachine(deps.bundlesRoot ?? getAgentBundlesRoot())
+  if (onV2.length === 0) return null
+  // v1's daemon answers for an agent on v1 that it doesn't count as its own yet, such as one with no vault.
+  if (named && fs.existsSync(agentBundleRoot(named, deps))) return null
+  if (named) throw Object.assign(new Error(`There is no agent named ${named} here. Agents here: ${onV2.join(", ")}.`), { code: "no-agent" })
+  const picked = await resolveMissingAgentName(deps, "throw", onV2)
+  if (!picked.ok) throw Object.assign(new Error(picked.message), { code: picked.code })
+  return picked.agent
+}
+
+/** Lists or calls an ouro-v2 agent's MCP servers with ouro-v2, which needs no daemon for it and prints the answer. */
+async function mcpFromV2(agent: string, command: McpCommand, deps: OuroCliDeps): Promise<string> {
+  const call = command.kind === "desk"
+    ? { server: deskServer(command), tool: command.tool, args: JSON.stringify(command.toolArgs) }
+    : command.kind === "mcp.call" ? command : undefined
+  const words = call ? ["mcp", "call", call.server, call.tool] : ["mcp", "list"]
+  const given = call?.args ? ["--args", call.args] : []
+  const json = command.kind !== "desk" && command.json ? ["--json"] : []
+  const bundleRoot = agentBundleRoot(agent, deps)
+  /* v8 ignore next -- production default: tests stand in for ouro-v2 @preserve */
+  const exitCode = await (deps.runV2Command ?? runV2Command)(words.slice(0, 2).join(" "), [...words, ...given, "--bundle", bundleRoot, ...json])
+  // The error is logged too, so it leaves the arguments out: they may be private.
+  if (exitCode === null) throw v2Missing(`${agent} runs on ouro-v2`, "its MCP servers can't be reached", `${words.join(" ")}${given.length > 0 ? " --args '<json>'" : ""} --bundle ${shellArg(bundleRoot)}`)
   if (exitCode !== 0) deps.setExitCode?.(exitCode)
   return ""
 }
@@ -9498,6 +9531,12 @@ export async function runOuroCli(args: string[], deps: OuroCliDeps = createDefau
       : formatPrivateDecisionReadText(payload)
     deps.writeStdout(message)
     return message
+  }
+
+  // ── mcp subcommands and desk for an agent on ouro-v2 ──
+  if (command.kind === "mcp.list" || command.kind === "mcp.call" || command.kind === "desk") {
+    const agent = await v2AgentForMcp(command, deps)
+    if (agent) return mcpFromV2(agent, command, deps)
   }
 
   // ── mcp subcommands (routed through daemon socket) ──
