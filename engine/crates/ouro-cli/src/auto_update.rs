@@ -355,6 +355,8 @@ pub(crate) fn run(host: &dyn Host) -> Done {
             let mut before = host.lines(&a).map(|l| green(&l)).unwrap_or_default();
             // `ouro` is another program: how it does says nothing about this build.
             before.remove(crate::ouro_update::AREA);
+            // So does a download this Mac waits for.
+            before.remove("tools");
             (a, before)
         })
         .collect();

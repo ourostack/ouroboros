@@ -147,6 +147,15 @@ pub(crate) fn report(daemon: &Daemon, agent: &str, probe: bool) -> Value {
             probe_senses(&mut data, |id| client.ask_sense(id, "probe"));
         }
     }
+    // An agent on the stand-in model has no work to be missing anything for.
+    let real = agent_cfg.outward.provider.as_deref() != Some(crate::SYNTHETIC_PROVIDER);
+    if cfg!(target_os = "macos") && real {
+        let tools = crate::doctor_tools::line(&crate::doctor_tools::missing(daemon));
+        if !tools.ok {
+            data["ok"] = json!(false);
+        }
+        data["tools"] = tools.to_json();
+    }
     let here = ouro_core::turn::read_local_machine_id();
     use ouro_daemon::senses::peers;
     if let Some(peers) = peers::report(
@@ -1832,6 +1841,7 @@ pub(crate) fn lines(data: &Value) -> Vec<Line> {
         });
     }
     for (area, key) in [
+        ("tools", "tools"),
         ("events", "events"),
         ("update", "auto_update"),
         (crate::ouro_update::AREA, "auto_update_ouro"),
