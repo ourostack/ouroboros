@@ -255,6 +255,13 @@ describe("ouro status", () => {
     expect(deps.setExitCode).toHaveBeenCalledWith(1)
   })
 
+  it("says ouro-v2 is missing instead of failing", async () => {
+    v2Agent("ada", "live")
+    const { deps } = cli({ "status ada": null })
+    expect(await runOuroCli(["status"], deps)).toMatch(/ada: couldn't be checked\.\n.*runs on ouro-v2/)
+    expect(deps.setExitCode).toHaveBeenCalledWith(1)
+  })
+
   it("adds the ouro-v2 agents to v1's answer, running or not", async () => {
     v2Agent("ada", "live")
     bundle("butler", V1)
