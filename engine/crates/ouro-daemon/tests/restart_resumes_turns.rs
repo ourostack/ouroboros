@@ -5,13 +5,23 @@
 
 use ouro_arc::{ArcStore, InboundEvent, ScheduledTask, TurnStatus};
 use ouro_core::policy::ApprovalStore;
+use ouro_core::telemetry::MemorySink;
 use ouro_core::{
-    CancelToken, ContentBlock, Effect, Message, ModelError, ModelEvent, ModelExecutor,
-    ModelRequest, ModelStream, Role, StopReason, ToolCall, ToolContext, ToolDescriptor,
-    ToolExecutor, ToolOutcome,
+    CancelToken, Clock, ContentBlock, Effect, ManualClock, Message, ModelError, ModelEvent,
+    ModelExecutor, ModelRequest, ModelStream, Role, StopReason, ToolCall, ToolContext,
+    ToolDescriptor, ToolExecutor, ToolOutcome,
 };
 use ouro_daemon::{
-    BackgroundScheduler, ControlConfig, ControlServer, Daemon, SchedulerConfig, TurnRequest,
+    BackgroundScheduler, ControlConfig, ControlServer, Daemon, DaemonTurnRunner, SchedulerConfig,
+    TurnRequest, ensure_sense_token, host_config_from_daemon,
+};
+use ouro_mind::LaneName;
+use ouro_sense_host::friends::BundleFriends;
+use ouro_sense_host::host::{Host, HostParts};
+use ouro_sense_sdk::transport::{Connection, duplex};
+use ouro_sense_sdk::{
+    Capabilities, ClientConfig, DeliveryReceipt, NullSink, OutboundParams, RpcError, SenseClient,
+    SenseHandler,
 };
 use serde_json::{Value, json};
 use std::io::{BufRead, BufReader, Write};
@@ -228,6 +238,152 @@ fn a_daemon_killed_mid_turn_loses_no_turn_and_repeats_no_side_effect() {
     while task().status != "completed" {
         assert!(Instant::now() < give_up, "{:?}", task());
         std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// When the message below comes in.
+const NOON: u64 = 1_798_113_600_000;
+const MIN: u64 = 60_000;
+const CHAT: &str = "imessage:imessage:m1";
+
+/// Takes what the agent sends.
+#[derive(Default)]
+struct Outbox(Mutex<Vec<String>>);
+
+impl SenseHandler for Outbox {
+    fn outbound(&self, sent: OutboundParams) -> Result<DeliveryReceipt, RpcError> {
+        self.0.lock().unwrap().push(sent.text);
+        Ok(DeliveryReceipt {
+            external_message_id: "sent-1".into(),
+            delivered_at: 1,
+        })
+    }
+}
+
+/// A daemon on `root` whose chat sense is connected, at `now`.
+fn chatting(
+    root: &Path,
+    stuck: Arc<Stuck>,
+    now: u64,
+) -> (Host, SenseClient, Arc<Outbox>, Arc<ManualClock>) {
+    let clock = Arc::new(ManualClock::new(now));
+    let tool = NoteTool(root.join("notes.txt"), Arc::clone(&stuck));
+    let daemon = Daemon::open(root).unwrap().with_tools(Box::new(tool));
+    let daemon = Arc::new(daemon.with_clock(Arc::clone(&clock) as Arc<dyn Clock>));
+    let mut config = host_config_from_daemon(&daemon, vec![]);
+    config.typing_renew_ms = 20;
+    let host = Host::new(HostParts {
+        config,
+        store: daemon.arc_store().unwrap(),
+        friends: Arc::new(BundleFriends::new(root)),
+        runner: Arc::new(DaemonTurnRunner::new(
+            Arc::clone(&daemon),
+            Arc::new(NoteModel(stuck, Mutex::default())),
+            LaneName::Outward,
+        )),
+        clock: daemon.clock(),
+        telemetry: Arc::new(MemorySink::default()),
+    });
+    let (_, token) = ensure_sense_token(root, "imessage").unwrap();
+    let (outbox, serving) = (Arc::new(Outbox::default()), host.clone());
+    let connector = move || -> std::io::Result<Connection> {
+        let (sense, end) = duplex();
+        let serving = serving.clone();
+        std::thread::spawn(move || serving.serve_connection(end));
+        Ok(sense)
+    };
+    let sense = SenseClient::start(
+        ClientConfig::new("imessage", &token, Capabilities::default()),
+        Arc::new(connector),
+        Arc::clone(&outbox) as Arc<dyn SenseHandler>,
+        Arc::new(NullSink),
+    );
+    assert!(sense.wait_connected(PATIENCE));
+    (host, sense, outbox, clock)
+}
+
+/// Re-entered by the test below: a daemon killed 43 minutes into a chat turn.
+#[test]
+#[ignore = "child-process helper; run by the test below"]
+fn daemon_that_dies_in_a_long_chat_turn() {
+    let mut line = String::new();
+    std::io::stdin().read_line(&mut line).unwrap_or_default();
+    if line.trim().is_empty() {
+        return;
+    }
+    let root = Path::new(line.trim());
+    let stuck = Arc::new(Stuck(Some(Default::default())));
+    let (_host, sense, _outbox, clock) = chatting(root, Arc::clone(&stuck), NOON);
+    let message = json!({"idempotency_key": "m1", "transport": "imessage",
+        "conversation_id": "sam", "sender_external_id": "+15550100100", "sent_at": NOON,
+        "content_blocks": [{"kind": "text", "text": "note it"}], "attachments": []});
+    let message = serde_json::from_value(message).unwrap();
+    assert!(sense.send_inbound(&message).unwrap().accepted);
+    stuck.wait_for(1);
+    clock.advance(43 * MIN);
+    let store = ArcStore::open_bundle(root).unwrap();
+    let sql = "SELECT payload FROM inbound_journal WHERE idempotency_key = ?1";
+    let give_up = Instant::now() + PATIENCE;
+    while store.find_payload(sql, &[CHAT]).unwrap().unwrap()["alive_ms"] != NOON + 43 * MIN {
+        assert!(Instant::now() < give_up, "never noted that it still runs");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    println!("{STUCK}");
+    std::thread::sleep(PATIENCE);
+}
+
+#[test]
+fn a_long_chat_turn_goes_on_after_a_restart_unless_it_stopped_long_ago() {
+    // One given up still gets its message answered, by the turn that answers what a chat is owed.
+    for (down, status) in [
+        (MIN, TurnStatus::Completed),
+        (31 * MIN, TurnStatus::Abandoned),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let root = bundle(dir.path());
+        let lane = json!({"provider": "synthetic", "model": "synthetic-1"});
+        let agent = json!({"name": "companion", "outward": lane, "inner": lane,
+            "senses": {"imessage": {"enabled": true}}});
+        std::fs::write(root.join("agent.json"), agent.to_string()).unwrap();
+        let sam = json!({"id": "sam", "name": "Sam", "kind": "human", "trustLevel": "family",
+            "externalIds": [{"provider": "imessage", "externalId": "+15550100100"}]});
+        std::fs::create_dir_all(root.join("friends")).unwrap();
+        std::fs::write(root.join("friends/sam.json"), sam.to_string()).unwrap();
+
+        let mut dying = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--ignored",
+                "--exact",
+                "restart_resumes_turns::daemon_that_dies_in_a_long_chat_turn",
+                "--nocapture",
+            ])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        writeln!(dying.stdin.as_mut().unwrap(), "{}", root.display()).unwrap();
+        let mut lines = BufReader::new(dying.stdout.take().unwrap()).lines();
+        assert!(lines.any(|line| line.unwrap().contains(STUCK)));
+        dying.kill().unwrap();
+        dying.wait().unwrap();
+        let store = ArcStore::open_bundle(&root).unwrap();
+        let turn = || store.turn_attempt(CHAT).unwrap().unwrap();
+        assert_eq!(turn().status, TurnStatus::Running);
+
+        let now = NOON + 43 * MIN + down;
+        let (host, sense, outbox, _) = chatting(&root, Arc::new(Stuck(None)), now);
+        let give_up = Instant::now() + PATIENCE;
+        while outbox.0.lock().unwrap().is_empty() {
+            assert!(Instant::now() < give_up, "never answered: {:?}", turn());
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(host.wait_idle(PATIENCE));
+        assert_eq!(turn().status, status, "{:?}", turn());
+        assert_eq!(*outbox.0.lock().unwrap(), [REPLY]);
+        let notes = std::fs::read_to_string(root.join("notes.txt")).unwrap();
+        assert_eq!(notes.lines().count(), 1, "its call ran once");
+        sense.shutdown();
+        host.shutdown();
     }
 }
 

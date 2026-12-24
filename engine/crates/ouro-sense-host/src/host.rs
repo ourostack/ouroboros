@@ -1993,10 +1993,17 @@ impl Host {
         let store = &self.inner.store;
         // A hangup refusal already completed the turn alongside its journal entry,
         // even when an approval had to return false to keep its card undelivered.
-        let finished = self.run_job(
-            &mut ctx,
-            #[cfg(windows)]
-            decided,
+        let finished = self.renewing(
+            || {
+                let _ = store.note_turn_alive(&job.key, self.now());
+            },
+            || {
+                self.run_job(
+                    &mut ctx,
+                    #[cfg(windows)]
+                    decided,
+                )
+            },
         );
         (finished && store.complete_turn(&job.key).is_ok())
             || (job.sense_id == "voice"
@@ -2298,26 +2305,20 @@ impl Host {
             inbound_key: Some(job.key.clone()),
         };
         let mut stream = StreamState::default();
-        let (turn_done, renew_wait) = std::sync::mpsc::channel::<()>();
-        let renew_every = Duration::from_millis(self.inner.config.typing_renew_ms.max(1));
-        let reply = std::thread::scope(|scope| {
-            // Keeps the typing indicator up for the whole turn: senses drop it a while after
-            // its last start, and a turn of many tool calls can run far longer than that.
-            let (host, link, params) = (self, ctx.link, &job.params);
-            scope.spawn(move || {
-                while let Err(RecvTimeoutError::Timeout) = renew_wait.recv_timeout(renew_every) {
-                    host.typing(link, params, TypingState::Start);
-                }
-            });
-            let reply = self.inner.runner.run_inbound(&req, &job.key, &mut |d| {
-                // Once a barge-in cancels the turn, nothing more of it is shown.
-                if !cancel.is_cancelled() {
-                    self.on_delta(ctx, &mut stream, d);
-                }
-            });
-            drop(turn_done);
-            reply
-        });
+        // Keeps the typing indicator up for the whole turn: senses drop it a while after its last
+        // start, and a turn of many tool calls can run far longer than that.
+        let link = ctx.link;
+        let reply = self.renewing(
+            || self.typing(link, &job.params, TypingState::Start),
+            || {
+                self.inner.runner.run_inbound(&req, &job.key, &mut |d| {
+                    // Once a barge-in cancels the turn, nothing more of it is shown.
+                    if !cancel.is_cancelled() {
+                        self.on_delta(ctx, &mut stream, d);
+                    }
+                })
+            },
+        );
         self.close_mailbox(ck, &reply, &cancel);
         self.typing(ctx.link, &job.params, TypingState::Stop);
         let reply = if cancel.is_cancelled() {
@@ -2328,6 +2329,22 @@ impl Host {
             reply
         };
         self.finish_reply(ctx, ck, reply, Some(stream))
+    }
+
+    /// Does `work`, and `renew` every `typing_renew_ms` until it is done.
+    fn renewing<T>(&self, renew: impl Fn() + Send, work: impl FnOnce() -> T) -> T {
+        let every = Duration::from_millis(self.inner.config.typing_renew_ms.max(1));
+        let (working, done) = std::sync::mpsc::channel::<()>();
+        std::thread::scope(|scope| {
+            scope.spawn(move || {
+                while let Err(RecvTimeoutError::Timeout) = done.recv_timeout(every) {
+                    renew();
+                }
+            });
+            // Dropped when the work ends, even in a panic, which ends the thread.
+            let _working = working;
+            work()
+        })
     }
 
     /// Where `send_message` reaches the session `job`'s turn runs in, if it does.
@@ -5180,14 +5197,15 @@ impl Host {
         (claimed, turns)
     }
 
-    /// Whether a turn recovery handed back already ran, last started before `stale_before`,
+    /// Whether a turn recovery handed back already ran, was last alive before `stale_before`,
     /// and has no answer that landed or is still in flight. Such a turn is not replayed: its
     /// message would come back, out of the blue, long after the person sent it. A turn that
     /// never started is never stale, and an answered or in-flight one is left to
     /// [`Self::replay`], which completes or defers it.
     fn is_stale_unanswered(&self, t: &ReplayTurn, stale_before: u64) -> bool {
         t.attempts > 0
-            && t.last_started_ms.is_some_and(|s| s < stale_before)
+            && (t.last_started_ms.max(t.payload["alive_ms"].as_u64()))
+                .is_some_and(|alive| alive < stale_before)
             && !self
                 .inner
                 .store
@@ -5479,9 +5497,8 @@ fn sense_pause_flag(sense_id: &str) -> String {
     format!("paused:{sense_id}")
 }
 
-/// Why a recovered turn whose last attempt is older than the replay window is abandoned.
-const STALE_TURN_REASON: &str =
-    "its last attempt is older than the replay window; not answering it again";
+/// Why a recovered turn that was last alive before the replay window is abandoned.
+const STALE_TURN_REASON: &str = "it stopped running too long ago to go on with";
 
 fn approval_binding_matches(ctx: &IngressApprovalContext, pending: &PendingApproval) -> bool {
     if !pending.delivered {

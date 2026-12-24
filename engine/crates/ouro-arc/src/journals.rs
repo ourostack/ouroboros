@@ -637,6 +637,19 @@ impl ArcStore {
         })
     }
 
+    /// Notes that a turn still runs, as `alive_ms` in its inbound payload, so a long one that a
+    /// restart cuts off doesn't read as having stopped when it started.
+    pub fn note_turn_alive(&self, inbound_key: &str, now_ms: u64) -> Result<()> {
+        self.transaction(|tx| {
+            tx.conn().execute(
+                "UPDATE inbound_journal SET payload = json_set(payload, '$.alive_ms', ?1) \
+                 WHERE idempotency_key = ?2",
+                params![to_i64(now_ms, "now_ms")?, inbound_key],
+            )?;
+            Ok(())
+        })
+    }
+
     /// The turns of `session` keyed `<session>:<when>` that were cut off and wait to run again,
     /// newest first, each with when it first came in.
     pub fn cut_off_turns(&self, session: &str) -> Result<Vec<(String, u64)>> {
