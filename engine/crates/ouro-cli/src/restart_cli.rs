@@ -10,10 +10,11 @@ use crate::{
     ControlClient, ExecResult, Parsed, TOOL_NAME, failure, flag, live_client_for, next_step,
     read_descriptor,
 };
+use ouro_core::ouro_cli::agent_word;
 use ouro_core::{Clock, SystemClock};
 use ouro_daemon::Daemon;
 use ouro_daemon::heart::launchd::{self, Runner};
-use ouro_mind::{Diagnostic, RepairActor, Severity};
+use ouro_mind::{Diagnostic, LaneName, RepairActor, Severity};
 use serde_json::json;
 use std::io::Write;
 use std::path::Path;
@@ -169,6 +170,7 @@ pub(crate) fn run(p: &Parsed, daemon: &Daemon) -> ExecResult {
         submit: &|| submit(agent, bundle),
         prepare: &|| crate::prepare_desk(daemon, COMES_BACK),
         stop_leftover: &|| stop_leftover(&launchd::system, bundle, STOPS, Duration::from_secs(1)),
+        up: &|| up(bundle),
         agents_dir: &launchd::agents_dir(),
         agent,
         bundle,
@@ -223,11 +225,32 @@ struct Restart<'a> {
     prepare: &'a dyn Fn(),
     /// Stops a daemon launchd does not run.
     stop_leftover: &'a dyn Fn(),
+    /// Starts the daemon the way `up` does.
+    up: &'a dyn Fn() -> Result<(), String>,
     agents_dir: &'a Path,
     agent: &'a str,
     bundle: &'a Path,
     pause: Duration,
     comes_back: Duration,
+}
+
+/// Starts the daemon of `bundle` with this program, as `up` does for a person.
+fn up(bundle: &Path) -> Result<(), String> {
+    let program = std::env::current_exe().map_err(|e| format!("can't find this program: {e}"))?;
+    let (program, bundle) = (program.to_string_lossy(), bundle.to_string_lossy());
+    launchd::system(&program, &["up", "--bundle", &bundle]).map(drop)
+}
+
+/// Whether `command` is what a plain `up` starts in the background: started again the same way,
+/// nothing its starter chose is lost.
+fn plain_up(command: &str) -> bool {
+    let Some((_, rest)) = command.split_once(" up --foreground --bundle ") else {
+        return false;
+    };
+    let lane = LaneName::Outward.as_str();
+    rest.strip_suffix(lane)
+        .and_then(|rest| rest.strip_suffix(" --lane "))
+        .is_some_and(|path| !path.contains(" --"))
 }
 
 /// The next step when nothing was stopped.
@@ -348,6 +371,10 @@ impl Restart<'_> {
     /// off, so with one the answer comes at once; otherwise this waits for the new daemon.
     fn ask(&self) -> ExecResult {
         let (old, turns) = (self.old, (self.turns)());
+        if !launchd::runs_daemon(self.run, self.agents_dir, self.agent, self.bundle).unwrap_or(true)
+        {
+            return self.by_hand(old, turns);
+        }
         if let Err(problem) = (self.submit)() {
             return self.failed(format!("nothing was stopped: {problem}"), refused());
         }
@@ -368,6 +395,59 @@ impl Restart<'_> {
             launchd::restart_log(self.bundle).display()
         );
         self.outcome(OutcomeState::Uncertain, summary)
+    }
+
+    /// Restarts a daemon no LaunchAgent runs, as `up` starts a new agent's. Nothing would start it
+    /// again for a caller inside it, so it is left alone while it runs a turn. So is one started
+    /// with settings of its own, such as another service manager's.
+    fn by_hand(&self, old: u64, turns: Option<usize>) -> ExecResult {
+        let agent = agent_word(self.bundle);
+        let again = format!("`ouro stop --agent {agent}`, then `ouro up --agent {agent}`");
+        let left = |why: &str, fix: String| self.failed(format!("nothing was stopped: {why}"), fix);
+        let running = launchd::daemons(self.run, self.bundle, None);
+        if running.is_empty() && (self.started)() == 0 {
+            return left(
+                "it is not running",
+                format!("start it with `ouro up --agent {agent}`"),
+            );
+        }
+        if !matches!(&running[..], [(_, command)] if plain_up(command)) {
+            return left(
+                "no LaunchAgent runs it, and it does not look like one a plain `ouro up` started",
+                format!("restart it with what started it; if that was a person, {again}"),
+            );
+        }
+        let busy = || {
+            left(
+                "it is in the middle of a turn, which would be cut off, yours too if this is one",
+                format!("restart again once it is done, or from a terminal: {again}"),
+            )
+        };
+        if turns != Some(0) {
+            return busy();
+        }
+        // The old daemon serves while what the new one needs downloads, so it may take a turn.
+        (self.prepare)();
+        if (self.turns)() != Some(0) {
+            return busy();
+        }
+        (self.stop_leftover)();
+        if let Err(problem) = (self.up)() {
+            return self.failed(
+                format!("it was stopped, and the new one did not start: {problem}"),
+                format!("put that right, then `ouro up --agent {agent}`"),
+            );
+        }
+        if (self.started)() > old {
+            return self.reload_senses();
+        }
+        self.failed(
+            format!(
+                "the daemon from before still runs; {} says why",
+                launchd::restart_log(self.bundle).display()
+            ),
+            format!("from a terminal: {again}"),
+        )
     }
 
     fn doctor(&self) -> String {
@@ -423,8 +503,12 @@ mod tests {
         fails: RefCell<Vec<(String, u32)>>,
         started: Cell<u64>,
         turns: Cell<Option<usize>>,
-        /// Set when the job submitted here brings a new daemon up.
+        /// Set when the job submitted here, or `up`, brings a new daemon up.
         works: bool,
+        /// The daemon's command line when no LaunchAgent runs it; empty once it is stopped.
+        by_hand: Option<String>,
+        /// What `turns` says once Desk is fetched, when that changes.
+        turns_later: Option<Option<usize>>,
     }
 
     impl Mac {
@@ -435,6 +519,8 @@ mod tests {
                 started: Cell::new(100),
                 turns: Cell::new(Some(0)),
                 works,
+                by_hand: None,
+                turns_later: None,
             }
         }
 
@@ -453,6 +539,12 @@ mod tests {
                 }
             }
             Ok(match program {
+                "plutil" if self.by_hand.is_some() => return Err("no such file".into()),
+                "ps" if args.contains(&"-axww") => match self.by_hand.as_deref() {
+                    None | Some("") => String::new(),
+                    Some(_) => "  7 /x/ouro-v2\n  8 /bin/zsh\n".into(),
+                },
+                "ps" => self.by_hand.clone().unwrap_or_default(),
                 "id" => "501\n".into(),
                 "plutil" if call.contains("daemon.plist") => return Err("no such file".into()),
                 "plutil" => json!({"ProgramArguments":
@@ -473,8 +565,18 @@ mod tests {
                     self.started.set(if self.works { 200 } else { 100 });
                     Ok(())
                 },
-                prepare: &|| self.calls.borrow_mut().push("launchctl (desk)".into()),
+                prepare: &|| {
+                    self.calls.borrow_mut().push("launchctl (desk)".into());
+                    if let Some(turns) = self.turns_later {
+                        self.turns.set(turns);
+                    }
+                },
                 stop_leftover: &|| self.calls.borrow_mut().push("launchctl (leftover)".into()),
+                up: &|| {
+                    self.run("up", &[])?;
+                    self.started.set(if self.works { 200 } else { 100 });
+                    Ok(())
+                },
                 agents_dir: Path::new("/agents"),
                 agent: "slugger",
                 bundle: Path::new(BUNDLE),
@@ -523,7 +625,7 @@ mod tests {
         let (state, text) = said(&mac.with(|here| here.ask()));
         assert_eq!(state, "done", "{text}");
         assert!(text.contains("the new one is answering"), "{text}");
-        assert_eq!(*mac.calls.borrow(), ["submit "]);
+        assert_eq!(mac.calls.borrow().last().unwrap(), "submit ");
 
         let (state, text) = said(&Mac::new(false).with(|here| here.ask()));
         assert_eq!(state, "uncertain");
@@ -531,6 +633,70 @@ mod tests {
 
         let mac = Mac::new(true).failing("submit", 1);
         assert_eq!(said(&mac.with(|here| here.ask())).0, "failed");
+    }
+
+    /// Slugger's daemon, started without launchd as `/x/ouro-v2 up <args>`.
+    fn by_hand(works: bool, args: &str) -> Mac {
+        let mut mac = Mac::new(works);
+        mac.by_hand = Some(format!("/x/ouro-v2 up {args}"));
+        mac
+    }
+
+    #[test]
+    fn a_daemon_a_plain_up_started_is_stopped_and_started_again() {
+        let plain = format!("--foreground --bundle {BUNDLE} --lane outward");
+        let mac = by_hand(true, &plain);
+        assert_eq!(said(&mac.with(|here| here.ask())).0, "done");
+        let calls = mac.calls.borrow();
+        let acts = calls.iter().filter(|c| c.contains('(') || *c == "up ");
+        assert_eq!(
+            acts.collect::<Vec<_>>(),
+            ["launchctl (desk)", "launchctl (leftover)", "up "]
+        );
+        assert!(!calls.contains(&"submit ".to_string()));
+
+        let mac = by_hand(true, &plain).failing("up", 1);
+        let why = problem(&mac.with(|here| here.ask()));
+        assert!(why.contains("did not start: `up ` failed"), "{why}");
+        assert!(why.ends_with("`ouro up --agent slugger`"), "{why}");
+
+        let why = problem(&by_hand(false, &plain).with(|here| here.ask()));
+        assert!(why.contains("from before still runs"), "{why}");
+    }
+
+    #[test]
+    fn a_daemon_that_would_not_come_back_the_same_is_left_running() {
+        let plain = format!("--foreground --bundle {BUNDLE} --lane outward");
+        let left = |mac: &Mac| {
+            let why = problem(&mac.with(|here| here.ask()));
+            assert!(why.starts_with("nothing was stopped: "), "{why}");
+            assert!(!mac.calls.borrow().iter().any(|c| c.contains("leftover")));
+            why
+        };
+        for turns in [Some(1), None] {
+            let mac = by_hand(true, &plain);
+            mac.turns.set(turns);
+            assert!(left(&mac).contains("in the middle of a turn"));
+        }
+        let mut mac = by_hand(true, &plain);
+        mac.turns_later = Some(Some(1));
+        assert!(left(&mac).contains("in the middle of a turn"));
+        for own in [
+            format!("--foreground --bundle {BUNDLE}"),
+            format!("--foreground --bundle {BUNDLE} --lane inner"),
+            format!("{plain} --allow-env"),
+            format!("--foreground --bundle {BUNDLE} --addr 127.0.0.1:1 --lane outward"),
+        ] {
+            assert!(left(&by_hand(true, &own)).contains("it with what started it"));
+        }
+        let mut mac = Mac::new(true);
+        mac.by_hand = Some(String::new());
+        assert!(
+            left(&mac).contains("what started it"),
+            "it answers, and `ps` shows none"
+        );
+        mac.started.set(0);
+        assert!(left(&mac).contains("start it with `ouro up --agent slugger`"));
     }
 
     fn problem(result: &ExecResult) -> String {

@@ -1712,7 +1712,7 @@ fn restart_stops_nothing_without_a_launch_agent_and_doctor_shows_the_last_one_th
     assert_eq!(v["error"]["code"], "restart_failed", "{v}");
     let problem = v["error"]["problem"].as_str().unwrap();
     assert!(
-        problem.starts_with("nothing was stopped: no LaunchAgent in"),
+        problem.starts_with("nothing was stopped: it is not running"),
         "{v}"
     );
 

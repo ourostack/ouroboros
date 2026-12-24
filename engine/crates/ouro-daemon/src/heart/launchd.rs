@@ -228,7 +228,14 @@ pub fn daemons(run: Runner<'_>, bundle: &Path, described: Option<u32>) -> Vec<(S
         }
         let command = run("ps", &["-ww", "-p", pid, "-o", "command="]).ok()?;
         let command = command.trim();
-        let args = command.strip_prefix(program)?.strip_prefix(" up")?;
+        let args = match command.strip_prefix(program) {
+            Some(rest) => rest.strip_prefix(" up")?,
+            // Linux lists a program by its name alone, however it was started.
+            None => {
+                let (path, args) = command.split_once(" up")?;
+                (Path::new(path).file_name()? == program).then_some(args)?
+            }
+        };
         if !(args.is_empty() || args.starts_with(' ')) || args.contains(" --check") {
             return None;
         }
@@ -293,6 +300,16 @@ fn would_start(run: Runner<'_>, service: &Service, args: &[String]) -> Result<()
         check.push("--synthetic");
     }
     run(&args[0], &check).map(drop)
+}
+
+/// Whether a LaunchAgent runs `agent`'s daemon, loaded or not.
+pub fn runs_daemon(
+    run: Runner<'_>,
+    agents_dir: &Path,
+    agent: &str,
+    bundle: &Path,
+) -> Result<bool, String> {
+    defined(run, agents_dir, agent, bundle).map(|found| found.is_some())
 }
 
 /// The LaunchAgent that runs `agent`'s daemon and the program it starts, once that program would
@@ -707,6 +724,25 @@ mod tests {
         };
         assert_eq!(daemons(&run, &bundle, None).len(), 1);
         assert_eq!(daemons(&run, dir.path(), None).len(), 0);
+    }
+
+    #[test]
+    fn a_daemon_linux_lists_by_name_alone_is_found_by_its_full_command() {
+        let found = |command: &'static str| {
+            let run = |_: &str, args: &[&str]| match args[0] {
+                "-axww" => Ok("7 ouro-v2\n".to_string()),
+                _ => Ok(command.to_string()),
+            };
+            daemons(&run, Path::new(BUNDLE), None).len()
+        };
+        assert_eq!(
+            found("/home/u/.local/bin/ouro-v2 up --foreground --bundle /b/slugger.ouro"),
+            1
+        );
+        assert_eq!(
+            found("/bin/other up --foreground --bundle /b/slugger.ouro"),
+            0
+        );
     }
 
     #[test]
