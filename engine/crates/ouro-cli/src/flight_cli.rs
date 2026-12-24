@@ -102,8 +102,8 @@ struct Told {
     left: bool,
     landed_ms: Option<u64>,
     diverted: Option<String>,
-    /// How late the incoming plane was said to make it; said again when that grows by an hour.
-    plane_late: Option<u64>,
+    /// The plane last said to be late and by how much; said again when that grows by an hour.
+    plane_late: Option<(String, u64)>,
     faa: Vec<String>,
     unpublished: bool,
     blind: bool,
@@ -202,7 +202,7 @@ impl Ask {
             || !sound(number)
             || !number.starts_with(|c: char| c.is_ascii_digit())
         {
-            return Err(format!("`{flight}` isn't a flight number like AS342"));
+            return Err(format!("`{flight}` isn't a flight number like XY123"));
         }
         if date.len() != 10 || parse_iso8601_utc_ms(&format!("{date}T00:00:00Z")).is_err() {
             return Err(format!("`{date}` isn't a date like 2026-12-24"));
@@ -466,32 +466,23 @@ fn miles((a_lat, a_lon): (f64, f64), (b_lat, b_lon): (f64, f64)) -> f64 {
     2.0 * 3440.065 * h.sqrt().asin()
 }
 
-/// The earliest the plane could leave from an airport `away` miles off.
+/// The warning when the plane, `away` miles off, can't be there in time: which one, how late, and
+/// the words. Within 5 miles it's here. FlightByte can name the old plane for minutes after a swap.
 #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-fn ready_ms(away: f64, now: u64) -> u64 {
-    // On the field, or close to it: it's here.
-    if away < 5.0 {
-        return now;
-    }
-    now + (away / KNOTS * 3_600_000.0) as u64 + TURNAROUND
-}
-
-/// The warning when the plane, `away` miles off, can't be there in time.
-fn plane_warning(f: &Flight, away: Option<f64>, now: u64) -> Option<(u64, String)> {
-    let leaves = f.from.best.as_ref()?;
-    let away = away?;
-    let late = ready_ms(away, now).checked_sub(leaves.ms)?;
-    (late >= MOVED).then(|| {
-        let says = format!(
-            "Its plane {} is still {away:.0} nautical miles from {}, so it will probably leave at \
-             least {} min late. The airline still says {}: be there for that, in case it swaps planes.",
-            f.tail.as_deref().unwrap_or_default(),
-            f.from.airport,
-            late / MIN,
-            leaves.says
-        );
-        (late, says)
-    })
+fn plane_warning(f: &Flight, away: Option<f64>, now: u64) -> Option<(String, u64, String)> {
+    let (leaves, tail) = (f.from.best.as_ref()?, f.tail.clone()?);
+    let away = away.filter(|away| *away >= 5.0)?;
+    let ready = now + (away / KNOTS * 3_600_000.0) as u64 + TURNAROUND;
+    let late = ready.checked_sub(leaves.ms).filter(|late| *late >= MOVED)?;
+    let says = format!(
+        "FlightByte says its plane is {tail}, still {away:.0} nautical miles from {}, so it will probably \
+         leave at least {} min late. If the airline shows another plane, ignore this. The airline \
+         still says {}: be there for that.",
+        f.from.airport,
+        late / MIN,
+        leaves.says
+    );
+    Some((tail, late, says))
 }
 
 /// Whether `new` is far enough from what was said to say again.
@@ -542,7 +533,6 @@ fn news(
         let w = w.as_ref().filter(|w| w.says != now);
         w.map_or(String::new(), |w| format!(" (was {})", w.says))
     };
-    let retimed = moved(told.leaves.as_ref(), f.from.best.as_ref());
     if f.left() {
         if !told.left {
             lines.push(format!(
@@ -551,7 +541,7 @@ fn news(
             ));
             (told.left, told.arrives) = (true, f.to.best.clone());
         }
-    } else if retimed {
+    } else if moved(told.leaves.as_ref(), f.from.best.as_ref()) {
         lines.push(format!(
             "Now leaves {leaving}{}, arrives {arrives}{}.",
             was(&told.leaves, leaving),
@@ -588,20 +578,26 @@ fn news(
         ));
         told.gate = f.from.gate.clone();
     }
-    match plane_warning(f, away, now) {
-        Some((late, warning)) if told.plane_late.is_none_or(|told| late >= told + HOUR) => {
-            lines.push(warning);
-            told.plane_late = Some(late);
-        }
-        None if told.plane_late.is_some() && away.is_some() => {
-            if !retimed {
-                lines.push(format!(
-                    "Its plane should be there in time after all. Leaves {leaving}."
-                ));
+    match (plane_warning(f, away, now), told.plane_late.take()) {
+        (Some((tail, late, says)), was) => {
+            // The same plane, not an hour later than was said.
+            let was = was.filter(|(t, said)| *t == tail && late < said + HOUR);
+            if was.is_none() {
+                lines.push(says);
             }
-            told.plane_late = None;
+            told.plane_late = was.or(Some((tail, late)));
         }
-        _ => {}
+        (None, Some((old, late))) => match f.tail.as_ref().filter(|new| **new != old) {
+            Some(new) => lines.push(format!(
+                "Over: the warning about plane {old}; it's {new} now. Leaves {leaving}."
+            )),
+            None if away.is_some() => lines.push(format!(
+                "Over: the warning about plane {old}. Leaves {leaving}."
+            )),
+            // Out of sight, so nothing new.
+            None => told.plane_late = Some((old, late)),
+        },
+        (None, None) => {}
     }
     if let Some(held) = faa {
         told.faa.retain(|event| {
@@ -759,7 +755,7 @@ pub(crate) fn run(p: &Parsed, daemon: &Daemon, stdout: Stdout) -> ExecResult {
     let ask = match Ask::parse(words.0, words.1, flag(p, "from"), flag(p, "to")) {
         Ok(ask) => ask,
         Err(problem) => {
-            let fix = format!("run `{TOOL_NAME} flight AS342 2026-12-24 --from TPA`");
+            let fix = format!("run `{TOOL_NAME} flight XY123 2027-03-04 --from JFK`");
             return refuse("not_a_flight", problem, fix);
         }
     };
@@ -838,7 +834,7 @@ fn answer(
         Ok((f, _)) => {
             let mut says = f.says();
             let away = plane_away(src, &mut Told::default(), &f);
-            if let Some((_, warning)) = plane_warning(&f, away, now) {
+            if let Some((.., warning)) = plane_warning(&f, away, now) {
                 let _ = write!(says, " {warning}");
             } else if let (Some(tail), Some(away)) = (&f.tail, away) {
                 let _ = write!(
@@ -1049,6 +1045,8 @@ mod tests {
         Ask::parse("zz 12", DATE, Some("tpa"), None).unwrap()
     }
 
+    const TAMPA: (f64, f64) = (27.98, -82.53);
+
     /// Answers for the flight alone: the plane, the airport and the FAA have nothing to say.
     fn only(url: &str, flight: impl FnOnce() -> Value) -> Answer {
         match url {
@@ -1113,40 +1111,68 @@ mod tests {
         );
     }
 
-    #[test]
-    fn a_plane_too_far_away_is_a_warning_and_is_withdrawn_when_it_swaps() {
-        let w = World::new(at("10:00"), |url, now| match url {
-            // Over Denver, about 1,300 miles from Tampa.
-            "/v2/reg/N00ZZ" => (200, json!({"ac": [{"lat": 39.86, "lon": -104.67}]})),
-            "/v2/reg/N01ZZ" => (200, json!({"ac": [{"lat": 27.98, "lon": -82.53}]})),
-            _ if url.starts_with("/api/data/airport") => {
-                (200, json!([{"lat": 27.98, "lon": -82.53}]))
+    /// What the watch says after warning of N00ZZ, over Denver, when `tail` is its plane from
+    /// 11:00, at `spot` if it can be seen. Cancelled at 12:20.
+    fn after_warning(tail: &'static str, spot: Option<(f64, f64)>) -> Vec<String> {
+        let w = World::new(at("10:00"), move |url, now| {
+            let old = Some((39.86, -104.67));
+            let place =
+                |spot: Option<(f64, f64)>| spot.map(|(lat, lon)| json!({"lat": lat, "lon": lon}));
+            if url.starts_with("/v2/reg/") {
+                let seen = place(if now < at("11:00") { old } else { spot });
+                return (200, json!({"ac": seen.into_iter().collect::<Vec<_>>()}));
             }
-            _ => only(url, || {
-                let mut f = flight("scheduled", "12:00", "18:00");
+            if url.starts_with("/api/data/airport") {
+                return (200, json!([place(Some(TAMPA))]));
+            }
+            only(url, || {
+                let over = now >= at("12:20");
+                let mut f = flight(
+                    if over { "cancelled" } else { "scheduled" },
+                    "12:00",
+                    "18:00",
+                );
                 if now >= at("11:00") {
-                    f["equipment"]["tailNumber"] = json!("N01ZZ");
-                }
-                if now >= at("11:30") {
-                    f["status"]["phase"] = json!("cancelled");
+                    f["equipment"]["tailNumber"] = json!(tail);
                 }
                 f
-            }),
+            })
         });
-        let (lines, _) = w.watch();
+        let (mut lines, _) = w.watch();
+        assert!(lines.pop().unwrap().contains("is cancelled"));
+        let first = lines.remove(0);
         assert!(
-            lines[0].starts_with("Its plane N00ZZ is still 13"),
-            "{lines:?}"
+            first.starts_with("FlightByte says its plane is N00ZZ, still 13"),
+            "{first}"
         );
-        assert!(lines[0].contains("The airline still says 12:00 UTC: be there for that"));
-        assert_eq!(
-            lines[1],
-            "Its plane should be there in time after all. Leaves 12:00 UTC."
-        );
-        assert_eq!(lines.len(), 3, "{lines:?}");
+        // FlightByte may not know yet of a swap the airline shows.
+        assert!(first.contains(
+            "If the airline shows another plane, ignore this. The airline still says 12:00 UTC"
+        ));
         let asked = w.asked.lock().unwrap();
         let airports = asked.iter().filter(|u| u.contains("airport?")).count();
         assert_eq!(airports, 1, "the airport doesn't move");
+        lines
+    }
+
+    #[test]
+    fn a_late_plane_warning_lasts_only_as_long_as_that_plane_is_late() {
+        let swapped = "Over: the warning about plane N00ZZ; it's N01ZZ now. Leaves 12:00 UTC.";
+        // At the airport already, and not late there past the flight's own time.
+        assert_eq!(after_warning("N01ZZ", Some(TAMPA)), [swapped]);
+        // Parked, or not known where.
+        assert_eq!(after_warning("N01ZZ", None), [swapped]);
+        let lines = after_warning("N01ZZ", Some((47.45, -122.31)));
+        assert!(
+            lines[0].starts_with("FlightByte says its plane is N01ZZ, still 2"),
+            "{lines:?}"
+        );
+        // The same plane, there after all, or out of sight.
+        assert_eq!(
+            after_warning("N00ZZ", Some(TAMPA)),
+            ["Over: the warning about plane N00ZZ. Leaves 12:00 UTC."]
+        );
+        assert!(after_warning("N00ZZ", None).is_empty());
     }
 
     #[test]
@@ -1488,7 +1514,7 @@ mod tests {
     #[test]
     fn only_a_flight_number_a_date_and_airports_are_taken() {
         for (flight, carrier, number) in [
-            ("AS342", "AS", "342"),
+            ("XY123", "XY", "123"),
             ("3u 8", "3U", "8"),
             ("ASA342", "ASA", "342"),
         ] {
@@ -1502,9 +1528,9 @@ mod tests {
             ("AS", DATE, None),
             ("342", DATE, None),
             ("AS/342", DATE, None),
-            ("AS342", "tomorrow", None),
-            ("AS342", "2027-02-30", None),
-            ("AS342", DATE, Some("S&A")),
+            ("XY123", "tomorrow", None),
+            ("XY123", "2027-02-30", None),
+            ("XY123", DATE, Some("S&A")),
         ] {
             assert!(
                 Ask::parse(flight, date, from, None).is_err(),
