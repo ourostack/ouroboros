@@ -215,4 +215,23 @@ describe("ouro CLI entrypoint", () => {
     expect(runPostToolUseHook).toHaveBeenCalledWith("hook-standin", deps)
     expect(runOuroCli).not.toHaveBeenCalled()
   })
+
+  it.each([
+    ["hook", "session-start", "--agent", "hook-standin"],
+    ["hook", "post-tool-use", "--agent"],
+    ["hook", "post-tool-use", "--agent", "a b"],
+    ["hook", "post-tool-use", "--agent", "x", "--extra"],
+    ["hook", "post-tool-use", "--to", "x"],
+  ])("loads the CLI for anything but exactly the per-tool hook: %s %s %s %s", async (...argv) => {
+    vi.resetModules()
+    const runPostToolUseHook = vi.fn()
+    const runOuroEntry = vi.fn()
+    vi.doMock("../../../heart/daemon/ouro-cli-main", () => ({ runOuroEntry }))
+    vi.doMock("../../../heart/daemon/hook-post-tool-use", () => ({ runPostToolUseHook, defaultPostToolUseDeps: vi.fn() }))
+    vi.spyOn(process, "argv", "get").mockReturnValue(["node", "ouro-entry.js", ...argv])
+    await import("../../../heart/daemon/ouro-entry")
+    await vi.dynamicImportSettled()
+    expect(runOuroEntry).toHaveBeenCalledWith(argv)
+    expect(runPostToolUseHook).not.toHaveBeenCalled()
+  })
 })

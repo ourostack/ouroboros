@@ -3,19 +3,8 @@ import * as os from "node:os"
 import * as path from "node:path"
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 import {
-  isPostToolUseHook, POST_TOOL_USE_QUIET_MS, POST_TOOL_USE_SEND_TIMEOUT_MS, runPostToolUseHook, type PostToolUseDeps,
+  POST_TOOL_USE_QUIET_MS, POST_TOOL_USE_SEND_TIMEOUT_MS, runPostToolUseHook, type PostToolUseDeps,
 } from "../../../heart/daemon/hook-post-tool-use"
-
-describe("isPostToolUseHook", () => {
-  it("is exactly hook post-tool-use --agent <agent>", () => {
-    expect(isPostToolUseHook(["hook", "post-tool-use", "--agent", "hook-standin"])).toBe(true)
-    expect(isPostToolUseHook(["hook", "session-start", "--agent", "hook-standin"])).toBe(false)
-    expect(isPostToolUseHook(["hook", "post-tool-use", "--agent"])).toBe(false)
-    expect(isPostToolUseHook(["hook", "post-tool-use", "--agent", "a b"])).toBe(false)
-    expect(isPostToolUseHook(["hook", "post-tool-use", "--agent", "x", "--extra"])).toBe(false)
-    expect(isPostToolUseHook(["hook", "post-tool-use", "--to", "x"])).toBe(false)
-  })
-})
 
 describe("runPostToolUseHook", () => {
   let dir: string
