@@ -929,6 +929,13 @@ impl Host {
         Ok(SteerReceipt { session_id })
     }
 
+    /// Whether [`Self::relay`] has handed over the message with this `key`.
+    pub fn was_handed(&self, sense_id: &str, key: &str) -> ouro_arc::Result<bool> {
+        let transport = self.unprompted_transport(sense_id);
+        let key = format!("{sense_id}:{transport}:{}", relay::journal_key(key));
+        Ok(self.inner.store.turn_attempt(&key)?.is_some())
+    }
+
     /// Hands a message to the turn running in a chat instead of sending it past that turn (see
     /// [`relay`]). The session it comes from is trusted at `trust`. With no turn there, or from
     /// the chat's own session, answers [`Relayed::NoRunningTurn`] having journaled nothing, and
@@ -946,7 +953,7 @@ impl Host {
         let key = format!("{sense_id}:{transport}:{}", handed.journal_key());
         let unread = |e| format!("could not read the hand-off journal: {e}");
         let store = &self.inner.store;
-        if store.turn_attempt(&key).map_err(unread)?.is_some() {
+        if self.was_handed(sense_id, handed.key).map_err(unread)? {
             return Ok(Relayed::AlreadyHanded);
         }
         // Sent before a turn started here: the caller's send says so.

@@ -212,6 +212,9 @@ pub struct SideEffectAttempt<'a> {
     pub can_reconcile: bool,
 }
 
+/// The action of a message another of the agent's machines sent for this one.
+pub const SENT_ELSEWHERE: &str = "sent_elsewhere";
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct SideEffectRecord {
     pub idempotency_key: String,
@@ -1158,7 +1161,7 @@ impl ArcStore {
     /// The receipt of a message another of the agent's machines sent for this one, kept under the
     /// key it would have had here.
     pub fn record_sent_elsewhere(&self, key: &str, receipt: &Value, now_ms: u64) -> Result<()> {
-        self.record_local("sent_elsewhere", key, receipt, now_ms)
+        self.record_local(SENT_ELSEWHERE, key, receipt, now_ms)
     }
 
     fn record_local(&self, action: &str, key: &str, receipt: &Value, now_ms: u64) -> Result<()> {

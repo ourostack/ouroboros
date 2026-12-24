@@ -66,8 +66,9 @@ pub use jobs::{
 };
 pub use journals::{
     AttemptOutcome, InboundEvent, InboundOutcome, RecentTurn, ReconcileResult, RecoveryDecision,
-    ReplayTurn, SideEffectAttempt, SideEffectRecord, SideEffectRecovery, SideEffectStatus,
-    SideEffectWithPayloadOutcome, TurnAttempt, TurnRecovery, TurnStart, TurnStatus,
+    ReplayTurn, SENT_ELSEWHERE, SideEffectAttempt, SideEffectRecord, SideEffectRecovery,
+    SideEffectStatus, SideEffectWithPayloadOutcome, TurnAttempt, TurnRecovery, TurnStart,
+    TurnStatus,
 };
 pub use now::{Mark, Moment, MomentKind, RunningInbound, Span, UNIFIED_THREAD_TRANSPORTS};
 pub use owed::{

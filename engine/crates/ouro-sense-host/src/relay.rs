@@ -44,6 +44,11 @@ pub struct Handed<'a> {
     pub key: &'a str,
 }
 
+/// What the message sent under `key` is journaled as when it is handed over.
+pub(crate) fn journal_key(key: &str) -> String {
+    format!("{KEY_PREFIX}{key}")
+}
+
 impl<'a> Handed<'a> {
     /// The handed message `p` journals, if it is one.
     pub fn of(p: &'a InboundParams) -> Option<Self> {
@@ -60,7 +65,7 @@ impl<'a> Handed<'a> {
     }
 
     pub fn journal_key(&self) -> String {
-        format!("{KEY_PREFIX}{}", self.key)
+        journal_key(self.key)
     }
 
     pub fn meta(&self) -> Value {
