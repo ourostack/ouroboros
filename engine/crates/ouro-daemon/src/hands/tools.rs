@@ -676,7 +676,9 @@ impl DaemonTools {
             // One a turn here was given to say is said here, though a restart starts the call over.
             let host = self.host();
             let handed = host.as_ref().map(|h| h.was_handed(sense, &key));
-            if handed.transpose().map_err(|e| e.to_string())? == Some(true) {
+            // Files are never handed over.
+            let handed = handed.filter(|_| files.is_empty()).transpose();
+            if handed.map_err(|e| e.to_string())? == Some(true) {
                 return Ok(handed_over(sense, conversation_id, ALREADY_HANDED));
             }
             let here = host.is_some_and(|h| h.is_connected(sense));
