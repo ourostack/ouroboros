@@ -1,0 +1,1 @@
+For an agent that runs on ouro-v2, `ouro session list`, `attention`, `thoughts`, `inner`, `private` and `work` no longer answer as if it had no conversations or promises. They name the command that shows them. `ouro task`, `desk`, `mcp` and `poke` no longer tell you to start v1's daemon for such an agent: they say to ask it with `ouro msg`.

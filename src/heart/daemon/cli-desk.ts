@@ -328,6 +328,7 @@ export function parseTaskAliasCommand(args: string[]): OuroCliCommand {
 export async function executeDeskCommand(
   command: DeskCliCommand,
   deps: OuroCliDeps,
+  daemonDown: () => never,
 ): Promise<string> {
   const server = command.desk ? `desk-${command.desk}` : "desk"
   emitNervesEvent({
@@ -349,7 +350,7 @@ export async function executeDeskCommand(
   try {
     response = await deps.sendCommand(deps.socketPath, daemonCommand)
   } catch {
-    throw Object.assign(new Error("daemon unavailable — start with `ouro up` first"), { code: "daemon-down" })
+    daemonDown()
   }
 
   if (!response.ok) {

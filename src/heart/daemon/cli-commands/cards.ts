@@ -48,7 +48,16 @@ export function daemonDown(name: string): CliErrorCard {
   return {
     code: "daemon-down",
     means: `ouro ${name} asks the daemon, and the daemon isn't running on this machine.`,
-    fix: `Start it with ouro up, then run ouro ${name} again.`,
+    fix: `Start it with ouro up, then run ouro ${name} again. An ouro-v2 agent has no such daemon: ask it with ouro msg instead.`,
+  }
+}
+
+/** The command reads only what v1 keeps, and the agent runs on ouro-v2. */
+export function runsOnV2(name: string, run: string): CliErrorCard {
+  return {
+    code: "runs-on-v2",
+    means: `The agent runs on ouro-v2, which keeps nothing where ouro ${name} looks.`,
+    fix: `Run ouro ${run} --agent <name>.`,
   }
 }
 
