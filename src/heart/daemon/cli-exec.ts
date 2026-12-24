@@ -7563,10 +7563,13 @@ async function executeRepair(
   command: Extract<OuroCliCommand, { kind: "repair" }>,
   deps: OuroCliDeps,
 ): Promise<string> {
+  const { v2RepairLine, v2RepairScope, v2StoppedLine } = await import("./v2-lifecycle")
+  const v2 = v2RepairScope(command.agent, deps)
+  const v2Named = command.agent !== undefined && v2.repair.length > 0
   const agents = command.agent
     ? [command.agent]
     : await listCliAgents(deps)
-  const uniqueAgents = [...new Set(agents)]
+  const v1Agents = v2Named ? [] : [...new Set(agents)].filter((agent) => !runsOnV2(agent, deps))
   const lines: string[] = []
   const repairDeps: OuroCliDeps = {
     ...deps,
@@ -7576,22 +7579,13 @@ async function executeRepair(
     },
   }
 
-  if (uniqueAgents.length === 0) {
+  if (v1Agents.length + v2.repair.length + v2.skipped.length === 0) {
     const message = "no agents found to repair."
     repairDeps.writeStdout(message)
     return message
   }
 
   else {
-    // The check below reads agent.json as v1 does, so it calls a healthy ouro-v2 agent broken.
-    const v2Agents = uniqueAgents.filter((agent) => runsOnV2(agent, deps))
-    for (const agent of v2Agents) {
-      repairDeps.writeStdout([
-        `${agent} runs on ouro-v2, which checks itself and names the fix for each problem.`,
-        `  Run: ouro doctor --agent ${shellArg(agent)}`,
-      ].join("\n"))
-    }
-    const v1Agents = uniqueAgents.filter((agent) => !v2Agents.includes(agent))
     const reports = await Promise.all(v1Agents.map((agent) => readinessReportForAgent(agent, repairDeps)))
     for (const report of reports) {
       if (report.ok) {
@@ -7605,6 +7599,24 @@ async function executeRepair(
       isTTY: deps.isTTY ?? process.stdout.isTTY === true,
       stdoutColumns: deps.stdoutColumns ?? process.stdout.columns,
     })
+    for (const why of v2.skipped) repairDeps.writeStdout(why)
+    // Last, so ouro-v2 not being installed doesn't keep the v1 agents from being repaired.
+    const failed: number[] = []
+    for (const agent of v2.repair) {
+      const { name, bundleRoot } = agent
+      if (v2.repair.length + v1Agents.length > 1) repairDeps.writeStdout(`${name}:`)
+      const line = v2RepairLine(bundleRoot)
+      /* v8 ignore next -- production default: tests stand in for ouro-v2 @preserve */
+      const exitCode = await (deps.runV2Command ?? runV2Command)("doctor", line)
+      if (exitCode === null) throw v2Missing(`${name} runs on ouro-v2`, "it was not checked or repaired", line.map(shellArg).join(" "))
+      if (exitCode !== 0) failed.push(exitCode)
+      const stopped = v2StoppedLine(agent)
+      if (stopped === null) continue
+      repairDeps.writeStdout(stopped)
+      failed.push(3)
+    }
+    // ouro-v2 exits 3 when it did its work and something is left to do; any other code is a repair that didn't run.
+    if (failed.length > 0) deps.setExitCode?.(failed.find((code) => code !== 3) ?? 3)
     return lines.join("\n")
   }
 }

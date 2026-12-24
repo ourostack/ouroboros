@@ -1291,7 +1291,11 @@ fn background_up_forwards_credential_stdin_and_rejects_oversized_stdin() {
         .expect("doctor names the credential the running daemon lacks");
     assert_eq!(finding["actor"], "agent-runnable");
     assert!(finding["message"].as_str().unwrap().contains("`outward`"));
-    assert!(finding["repair"].as_str().unwrap().contains("ouro-v2 auth"));
+    let sign_in = finding["repair"].as_str().unwrap();
+    assert_eq!(
+        sign_in, "sign in: `ouro auth --agent d --provider github-copilot`",
+        "by the folder, as `ouro --agent` takes it"
+    );
     assert!(
         !report["data"]["diagnostics"]
             .as_array()
@@ -1306,6 +1310,19 @@ fn background_up_forwards_credential_stdin_and_rejects_oversized_stdin() {
     let probed = call(&["doctor", "--bundle", degraded_bundle, "--probe", "--json"]);
     assert_eq!(probed.exit, EXIT_FINDINGS);
     let probed = json_of(&probed);
+    let about_it = probed["data"]["diagnostics"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|f| {
+            let code = f["code"].as_str().unwrap_or_default();
+            code.starts_with("lane_credential_") || code == "lane_model_unanswered"
+        });
+    assert_eq!(
+        about_it.count(),
+        1,
+        "one missing credential is one finding: {probed}"
+    );
     let custody = probed["data"]["diagnostics"]
         .as_array()
         .unwrap()

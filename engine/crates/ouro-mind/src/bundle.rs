@@ -370,7 +370,7 @@ fn parse_lane_thinking(
 fn parse_lane(
     root: &Map<String, Value>,
     which: LaneName,
-    agent: &str,
+    known_as: &str,
     diags: &mut Vec<Diagnostic>,
 ) -> Lane {
     let canonical = root.get(which.as_str()).and_then(Value::as_object);
@@ -382,7 +382,7 @@ fn parse_lane(
     };
     let lane_name = which.as_str();
     let use_cmd = format!(
-        "ouro use --agent {agent} --lane {lane_name} --provider <provider> --model <model>"
+        "ouro use --agent {known_as} --lane {lane_name} --provider <provider> --model <model>"
     );
     let Some(obj) = obj else {
         diags.push(Diagnostic::new(
@@ -827,8 +827,9 @@ impl Bundle {
         let name = non_blank(first_key(&obj, &["name", "agentName"])).unwrap_or(fallback_name);
 
         let mut diagnostics = Vec::new();
-        let outward = parse_lane(&obj, LaneName::Outward, &name, &mut diagnostics);
-        let inner = parse_lane(&obj, LaneName::Inner, &name, &mut diagnostics);
+        let known_as = ouro_core::ouro_cli::agent_word(&root);
+        let outward = parse_lane(&obj, LaneName::Outward, &known_as, &mut diagnostics);
+        let inner = parse_lane(&obj, LaneName::Inner, &known_as, &mut diagnostics);
         let context = parse_context(&obj, &mut diagnostics);
         let provider_fallback = obj
             .get("providerFallback")

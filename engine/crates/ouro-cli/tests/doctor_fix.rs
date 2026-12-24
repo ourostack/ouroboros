@@ -669,6 +669,12 @@ fn human_only_findings_are_skipped_with_their_actor_and_doctor_still_exits_with_
     assert_eq!(lane["actor"], "human-choice");
     assert_eq!(lane["severity"], "error");
     assert!(
+        !entries(&done, "skipped_manual")
+            .iter()
+            .any(|e| e["code"] == "bundle"),
+        "the lane is listed once: {done}"
+    );
+    assert!(
         lane["repair"].as_str().unwrap().contains("ouro use"),
         "{lane}"
     );

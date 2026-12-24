@@ -26,7 +26,7 @@ pub fn label_for(agent: &str) -> String {
 
 /// The command that restarts `bundle`'s daemon and senses, or starts a stopped daemon.
 pub fn restart_command(bundle: &Path) -> String {
-    let agent = bundle.file_stem().unwrap_or_default().to_string_lossy();
+    let agent = ouro_core::ouro_cli::agent_word(bundle);
     format!("`ouro-v2 restart --agent {agent}`")
 }
 

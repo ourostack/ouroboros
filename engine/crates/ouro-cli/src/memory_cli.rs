@@ -58,18 +58,7 @@ fn limit(p: &Parsed, default: usize) -> usize {
         .unwrap_or(default)
 }
 
-/// `text` as one shell word: as it is when that is safe, else in single quotes.
-pub(crate) fn shell_word(text: &str) -> String {
-    let safe = !text.is_empty()
-        && text
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || "/._-:@%+=,".contains(c));
-    if safe {
-        text.to_string()
-    } else {
-        format!("'{}'", text.replace('\'', r"'\''"))
-    }
-}
+pub(crate) use ouro_core::ouro_cli::shell_word;
 
 /// ` --bundle <path>` for the follow-up commands a reply suggests, so running one reaches the
 /// same agent; empty when this command was given no agent, since they find it the same way.

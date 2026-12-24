@@ -6,8 +6,11 @@ use crate::ax::{AxErrorShape, AxRef, EXIT_USAGE, OutcomeBuilder, Postcondition};
 use crate::backup_cli::reply;
 use crate::memory_cli::shell_word;
 use crate::{ExecResult, Parsed, TOOL_NAME, failure, flag, has, live_client_for, next_step};
+use ouro_core::ouro_cli::agent_word;
 use ouro_daemon::models::{self, Moved, Newer, Switch, SwitchError};
-use ouro_daemon::providers::{LaneProbe, ProviderOffer, Silence, provider_settings};
+use ouro_daemon::providers::{
+    LaneProbe, OURO_PROVIDERS, ProviderOffer, Silence, provider_settings,
+};
 use ouro_daemon::{Daemon, DaemonError, SYNTHETIC_PROVIDER};
 use ouro_mind::{AgentConfig, LaneName};
 use ouro_providers::{FieldSource, ModelInfo};
@@ -16,9 +19,6 @@ use std::collections::BTreeMap;
 use std::path::Path;
 
 const LANES: [LaneName; 2] = [LaneName::Outward, LaneName::Inner];
-/// The providers `ouro auth` and `ouro use` take for an agent on ouro-v2. The engine knows a few
-/// other names, which only `ouro-v2` takes.
-const OURO_PROVIDERS: [&str; 4] = ["anthropic", "openai-codex", "github-copilot", "minimax"];
 
 pub(crate) fn run(p: &Parsed, daemon: &Daemon) -> ExecResult {
     match (flag(p, "use"), has(p, "test")) {
@@ -245,7 +245,7 @@ struct Fixes<'a> {
 
 impl Fixes<'_> {
     fn agent(&self) -> String {
-        shell_word(&self.root.file_stem().unwrap_or_default().to_string_lossy())
+        agent_word(self.root)
     }
 
     fn set(&self, lane: &str) -> String {
@@ -773,7 +773,7 @@ fn code_and_fix(error: &SwitchError, root: &Path, asked: &Switch) -> (&'static s
             let sign_in = if OURO_PROVIDERS.contains(&provider.as_str()) {
                 format!(
                     "sign in with `ouro auth --agent {} --provider {provider}`, or ",
-                    shell_word(&root.file_stem().unwrap_or_default().to_string_lossy())
+                    agent_word(root)
                 )
             } else {
                 String::new()

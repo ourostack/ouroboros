@@ -2932,6 +2932,7 @@ impl Daemon {
             ..TransportConfig::default()
         }));
         providers::model_offer_diagnostics(
+            &ouro_core::ouro_cli::agent_word(self.bundle().root()),
             &self.bundle().agent,
             &self.credentials,
             transport,

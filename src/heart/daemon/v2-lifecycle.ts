@@ -273,6 +273,33 @@ export async function v2DoctorScope(
   return { checks: v2Only ? "cli" : "all", agents, categories }
 }
 
+/**
+ * The ouro-v2 agents `ouro repair` means, and why it leaves the others alone. The agent named is repaired even when it is
+ * off or hasn't run here; `named` for an agent on v1 gives none.
+ */
+export function v2RepairScope(named: string | undefined, deps: OuroCliDeps): { repair: V2Agent[]; skipped: string[] } {
+  const all = v2AgentsHere(deps)
+  if (named !== undefined) {
+    const v1 = v1AgentsHere(deps, all)
+    const agent = findV2Agent(named, all, v1)
+    // v1's repair also explains an agent it can't read, and answers for any name where it runs every agent.
+    if (!agent && all.length > 0 && !hasBundle(named, deps)) throw noAgent(named, all, v1)
+    return { repair: agent ? [agent] : [], skipped: [] }
+  }
+  const absent = new Map(all.map((agent) => [agent, findLiveV2Daemon(agent.bundleRoot) ? null : notExpected(agent)]))
+  return { repair: all.filter((agent) => absent.get(agent) === null), skipped: [...absent.values()].filter((why) => why !== null) }
+}
+
+/** ouro-v2 says nothing of an agent being stopped; null for one that runs or is turned off. */
+export function v2StoppedLine(agent: V2Agent): string | null {
+  return agent.enabled && !findLiveV2Daemon(agent.bundleRoot) ? `${agent.name} is stopped. Start it: ${startIt(agent)}` : null
+}
+
+/** Has ouro-v2 make its safe repairs, try each model and sense, and print the command for everything left. */
+export function v2RepairLine(bundleRoot: string): string[] {
+  return ["doctor", "--fix", "--probe", "--bundle", bundleRoot]
+}
+
 async function doctorCategory(agent: V2Agent, deps: OuroCliDeps): Promise<DoctorCategory> {
   let why: string
   try {
