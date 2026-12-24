@@ -18,14 +18,7 @@ pub struct FindMy {
 
 impl FindMy {
     pub fn new() -> Result<Self, String> {
-        if !macos_accessibility_client::accessibility::application_is_trusted() {
-            return Err(
-                "macOS doesn't let `sense-imessage` read Find My. Add it for Find My, Always, in \
-                 System Settings > Privacy & Security > System & App Protection Override \
-                 (Accessibility before macOS 27)"
-                    .into(),
-            );
-        }
+        super::allowed()?;
         Ok(Self {
             began: Instant::now(),
             account: run("id", &["-u"])?,

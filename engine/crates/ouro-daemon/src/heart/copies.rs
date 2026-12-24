@@ -1701,6 +1701,7 @@ pub fn report_at(place: &Place, now: u64) -> Value {
                 "seen_s_ago": ago(n.at_ms),
                 "acted_s_ago": n.acted_ms.map(ago),
                 "senses": n.senses,
+                "answers": n.answers,
                 "given_up": n.given_up.iter().map(|g| {
                     json!({"what": g.what, "due": format_iso8601_utc(g.due_ms)})
                 }).collect::<Vec<_>>(),

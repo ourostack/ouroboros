@@ -1,0 +1,3 @@
+- `ouro-v2 doctor` has a line for `whereabouts` and one for `read_chat`, since each needs something on one particular Mac. `whereabouts` is red when macOS doesn't permit the iMessage sense to look in Find My and no other machine of the agent's can. `read_chat` is red on a Mac that is set up for it and can't read, which `ouro-v2 doctor --probe` tries. When another of its machines does it, the line is green and names that machine; when the only one that does has gone quiet, it is red and names it.
+- `messages_unreadable` is no longer a finding of its own: the `read_chat` line says it.
+- `ouro-v2 doctor --json` lists every tool that doesn't work for the agent on a Mac in `data.tools.missing`, so two Macs can be compared.

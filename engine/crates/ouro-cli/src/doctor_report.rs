@@ -112,22 +112,6 @@ pub(crate) fn report(daemon: &Daemon, agent: &str, probe: bool) -> Value {
         custody.push(finding);
     }
     use ouro_daemon::senses::peers::this_kvm;
-    let unread = crate::user_home_dir()
-        .filter(|_| probe)
-        .and_then(|home| ouro_daemon::hands::messages::blocked(&home, this_kvm));
-    if let Some(why) = unread {
-        let actor = match ouro_daemon::hands::messages::needs_person(&why) {
-            true => RepairActor::HumanRequired,
-            false => RepairActor::AgentRunnable,
-        };
-        custody.push(Diagnostic::new(
-            Severity::Warning,
-            "messages_unreadable",
-            format!("`read_chat` can't read this Mac's Messages: {why}"),
-            actor,
-            "clear what it names, then run `ouro-v2 doctor --probe` again",
-        ));
-    }
     if !custody.is_empty() {
         data["ok"] = json!(false);
         crate::doctor_fix::add_findings(&mut data, &custody);
@@ -146,15 +130,6 @@ pub(crate) fn report(daemon: &Daemon, agent: &str, probe: bool) -> Value {
         if let Some((_, client)) = crate::live_client_for(daemon.bundle().root()) {
             probe_senses(&mut data, |id| client.ask_sense(id, "probe"));
         }
-    }
-    // An agent on the stand-in model has no work to be missing anything for.
-    let real = agent_cfg.outward.provider.as_deref() != Some(crate::SYNTHETIC_PROVIDER);
-    if cfg!(target_os = "macos") && real {
-        let tools = crate::doctor_tools::line(&crate::doctor_tools::missing(daemon));
-        if !tools.ok {
-            data["ok"] = json!(false);
-        }
-        data["tools"] = tools.to_json();
     }
     let here = ouro_core::turn::read_local_machine_id();
     use ouro_daemon::senses::peers;
@@ -198,6 +173,21 @@ pub(crate) fn report(daemon: &Daemon, agent: &str, probe: bool) -> Value {
         data["ok"] = json!(false);
     }
     data["copies"] = copies;
+    // An agent on the stand-in model has no work to be missing anything for.
+    let real = agent_cfg.outward.provider.as_deref() != Some(crate::SYNTHETIC_PROVIDER);
+    if cfg!(target_os = "macos") && real {
+        let missing = crate::doctor_tools::missing(daemon);
+        let one_mac = crate::doctor_tools::one_mac(daemon, status.as_ref(), &data["copies"], probe);
+        let tools = crate::doctor_tools::line(&missing);
+        if !tools.ok || one_mac.iter().any(|t| !t.line.ok) {
+            data["ok"] = json!(false);
+        }
+        data["tools"] = tools.to_json();
+        data["tools"]["missing"] = crate::doctor_tools::to_json(&missing, &one_mac);
+        for tool in one_mac {
+            data[tool.line.area.as_str()] = tool.line.to_json();
+        }
+    }
     let waiting = status.as_ref().map(|s| s["waiting_for_home"].clone());
     if let Some(waiting) = waiting.filter(|w| waiting_line(w).is_some()) {
         data["ok"] = json!(false);
@@ -1338,7 +1328,8 @@ fn macos_line(macos: &Value) -> Option<Line> {
         )),
         _ => {
             let kvm = macos["kvm"].as_str();
-            let give = ouro_daemon::installation::give_full_disk_access(
+            let give = ouro_daemon::installation::give_access(
+                "Full Disk Access",
                 "remove ouro-v2 with - and add it again with + (Cmd-Shift-G takes the path, usually ~/.local/bin/ouro-v2)",
                 kvm,
             );
@@ -1842,6 +1833,8 @@ pub(crate) fn lines(data: &Value) -> Vec<Line> {
     }
     for (area, key) in [
         ("tools", "tools"),
+        ("whereabouts", "whereabouts"),
+        ("read_chat", "read_chat"),
         ("events", "events"),
         ("update", "auto_update"),
         (crate::ouro_update::AREA, "auto_update_ouro"),
