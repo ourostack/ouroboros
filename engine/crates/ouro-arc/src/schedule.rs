@@ -1012,6 +1012,10 @@ fn parse_task_record(rec: Record) -> Option<(ScheduledTask, u64)> {
         .map(|task| (task, rec.generation))
 }
 
+/// The index `inbound_activity` answers it.
+const ACTIVITY_SQL: &str = "SELECT max(received_at_ms) FROM inbound_journal \
+     WHERE received_at_ms > ?1 AND json_type(payload, '$.sense_id') IS NOT NULL";
+
 fn parse_receipt_record(rec: Record) -> Option<HabitReceipt> {
     let mut receipt = serde_json::from_value::<HabitReceipt>(rec.body).ok()?;
     if receipt.id.is_empty() {
@@ -1434,12 +1438,8 @@ impl ArcStore {
     pub fn last_activity_ms(&self, since_ms: u64) -> Result<Option<u64>> {
         let since = crate::util::to_i64(since_ms, "since_ms")?;
         self.read_transaction(|tx| {
-            let at: Option<i64> = tx.conn().query_row(
-                "SELECT max(received_at_ms) FROM inbound_journal WHERE received_at_ms > ?1 \
-                 AND json_type(payload, '$.sense_id') IS NOT NULL",
-                rusqlite::params![since],
-                |r| r.get(0),
-            )?;
+            let at: Option<i64> =
+                (tx.conn()).query_row(ACTIVITY_SQL, rusqlite::params![since], |r| r.get(0))?;
             Ok(at.and_then(|v| u64::try_from(v).ok()))
         })
     }
@@ -1447,6 +1447,26 @@ impl ArcStore {
 
 #[cfg(test)]
 mod tests {
+    /// A database an older build made has no such index until it is opened.
+    #[test]
+    fn when_someone_last_messaged_is_found_by_an_index() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = ArcStore::open_bundle(dir.path()).unwrap();
+        let drop_index = |tx: &crate::store::Tx<'_>| {
+            tx.conn().execute_batch("DROP INDEX inbound_activity")?;
+            Ok(())
+        };
+        store.transaction(drop_index).unwrap();
+        drop(store);
+        let store = ArcStore::open_bundle(dir.path()).unwrap();
+        let plan: String = store
+            .read_transaction(|tx| {
+                let sql = format!("EXPLAIN QUERY PLAN {ACTIVITY_SQL}");
+                Ok(tx.conn().query_row(&sql, [1], |r| r.get(3))?)
+            })
+            .unwrap();
+        assert!(plan.contains("USING INDEX inbound_activity"), "{plan}");
+    }
 
     #[test]
     fn a_zoned_cron_keeps_local_time_across_daylight_saving() {
