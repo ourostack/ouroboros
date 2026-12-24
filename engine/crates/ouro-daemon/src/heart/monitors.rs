@@ -13,8 +13,8 @@
 //! the agent hears it crashed: the same command, which already passed the turn's hooks and
 //! policy when it was first started, run again under the policy alone. A job the agent or a
 //! person killed through its job tools ends its monitor quietly. A wake whose turn failed, or was
-//! cut off by a restart, runs again, up to [`MAX_WAKE_ATTEMPTS`] times. Nothing is scanned while
-//! the daemon is paused.
+//! cut off by a restart, runs again, up to [`MAX_WAKE_ATTEMPTS`] times. While the daemon is
+//! paused, only the jobs of cancelled monitors are seen to.
 //! Everything a monitor knows is in `ouro.db`, and the job outlives a daemon restart, so a
 //! restarted daemon reads on from where the last one stopped.
 
@@ -26,8 +26,9 @@ use ouro_arc::{
 };
 use ouro_core::telemetry::{Level, TelemetryEvent};
 use ouro_core::{OsRng, ToolCall, random_hex};
-use ouro_hands::JobManager;
+use ouro_hands::{JobError, JobManager};
 use serde_json::{Value, json};
+use std::collections::HashMap;
 use std::io::{Read, Seek, SeekFrom};
 
 /// Times a job whose process vanished is started again before its monitor reports a crash.
@@ -65,7 +66,7 @@ pub fn scan(daemon: &Daemon, now_ms: u64) -> Scan {
 
 fn scan_all(daemon: &Daemon, now_ms: u64) -> crate::Result<Scan> {
     let mut scan = Scan::default();
-    if daemon.is_paused() || !bundle_db_path(daemon.bundle().root()).exists() {
+    if !bundle_db_path(daemon.bundle().root()).exists() {
         return Ok(scan);
     }
     let state = daemon.ensure_state()?;
@@ -74,9 +75,14 @@ fn scan_all(daemon: &Daemon, now_ms: u64) -> crate::Result<Scan> {
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     let (arc, jobs) = (&*state.arc, &*state.jobs);
+    // One that was cancelled ends its job all the same.
+    let waits = |id: &str| {
+        let task = arc.get_scheduled_task(id).ok().flatten();
+        daemon.is_paused() && task.is_none_or(|t| t.body.status != "cancelled")
+    };
     for rec in arc.list(KIND_JOB_MONITORS)? {
         let stepped = match serde_json::from_value::<JobMonitor>(rec.body) {
-            Ok(monitor) if monitor.done => Ok(()),
+            Ok(monitor) if monitor.done || waits(&rec.id) => Ok(()),
             Ok(monitor) => step(
                 daemon,
                 arc,
@@ -96,6 +102,14 @@ fn scan_all(daemon: &Daemon, now_ms: u64) -> crate::Result<Scan> {
     Ok(scan)
 }
 
+/// Ends a job, if it is one of this machine's. One that couldn't be ended is tried again.
+fn end_job(jobs: &JobManager, id: &str) -> Result<(), String> {
+    match jobs.kill(id) {
+        Ok(_) | Err(JobError::Unknown(_) | JobError::Elsewhere(..)) => Ok(()),
+        Err(e) => Err(e.to_string()),
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn step(
     daemon: &Daemon,
@@ -110,20 +124,17 @@ fn step(
     let kept = monitor.clone();
     let Some(task_rec) = arc.get_scheduled_task(id).map_err(|e| e.to_string())? else {
         // Its task was deleted: nothing is left to wake.
-        let _ = jobs.kill(&monitor.job_id);
+        end_job(jobs, &monitor.job_id)?;
         monitor.done = true;
         return save(arc, id, generation, &monitor, None).map_err(|e| e.to_string());
     };
     let mut task = task_rec.body.clone();
-    let job = jobs.store().get_job(&monitor.job_id).ok().flatten();
-    let elsewhere = arc.elsewhere();
-    if elsewhere(task.machine_id.as_deref()) || elsewhere(job.and_then(|j| j.machine_id).as_deref())
-    {
+    if kept_by(arc, &task, &monitor).is_some() {
         // The machine that runs its job watches it.
         return Ok(());
     }
     if task.status == "cancelled" {
-        let _ = jobs.kill(&monitor.job_id);
+        end_job(jobs, &monitor.job_id)?;
         monitor.done = true;
     } else {
         let caught_up = follow_job(daemon, jobs, &mut monitor, &task, now_ms);
@@ -432,6 +443,43 @@ fn save(
 pub(crate) fn of(arc: &ArcStore, id: &str) -> Option<JobMonitor> {
     let rec = arc.get_record(KIND_JOB_MONITORS, id).ok()??;
     serde_json::from_value(rec.body).ok()
+}
+
+/// Every monitor, by its task's id.
+pub(crate) fn all(arc: &ArcStore) -> HashMap<String, JobMonitor> {
+    let recs = arc.list(KIND_JOB_MONITORS).unwrap_or_default().into_iter();
+    recs.filter_map(|r| Some((r.id, serde_json::from_value(r.body).ok()?)))
+        .collect()
+}
+
+/// A machine that isn't known, but isn't this one.
+pub(crate) const ANOTHER_MACHINE: &str = "another machine";
+
+/// The other machine that keeps `task`'s monitor and runs its job, if one does. A monitor that
+/// is over while its task still watches was copied from another's database: this machine never
+/// leaves the two that way.
+pub(crate) fn kept_by(
+    arc: &ArcStore,
+    task: &ScheduledTask,
+    monitor: &JobMonitor,
+) -> Option<String> {
+    let elsewhere = arc.elsewhere();
+    let theirs = |machine: Option<String>| machine.filter(|m| elsewhere(Some(m)));
+    theirs(task.machine_id.clone()).or_else(|| {
+        let job = arc.get_job(&monitor.job_id).ok().flatten();
+        let copied = monitor.done && task.status == TASK_WATCHING;
+        theirs(job.and_then(|j| j.machine_id))
+            .or_else(|| copied.then(|| ANOTHER_MACHINE.to_string()))
+    })
+}
+
+/// The ids of those of `tasks` whose monitor this machine keeps and that aren't over.
+pub(crate) fn kept_here(arc: &ArcStore, tasks: &[ScheduledTask]) -> Vec<String> {
+    let live = tasks.iter().filter(|t| {
+        t.status != "cancelled"
+            && of(arc, &t.id).is_some_and(|m| !m.done && kept_by(arc, t, &m).is_none())
+    });
+    live.map(|t| t.id.clone()).collect()
 }
 
 /// What a woken task's prompt says about the wake.

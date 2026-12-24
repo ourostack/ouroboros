@@ -3,17 +3,19 @@
 //! triggering a synced habit (`schedule_task`, `list_scheduled_tasks`, `cancel_scheduled_task`,
 //! `run_habit_now`).
 
+use crate::hands::tools::CopiesSlot;
 use crate::heart::copies::{home_name, machines};
+use crate::heart::monitors;
 use crate::heart::scheduler::resolve_habit_trust;
 use ouro_arc::{
-    ArcStore, CronExpr, HabitReceipt, KIND_HABITS, ScheduleExpr, ScheduledTask,
+    ArcStore, CronExpr, HabitReceipt, JobMonitor, KIND_HABITS, ScheduleExpr, ScheduledTask,
     extract_habit_status, format_iso8601_utc, parse_interval_ms, parse_iso8601_utc_ms,
     sync_bundle_habits_dir,
 };
 use ouro_core::redact::SecretRedactor;
 use ouro_core::{
-    Clock, Effect, OsRng, ToolCall, ToolContext, ToolDescriptor, ToolExecutor, ToolOutcome, Trust,
-    random_hex,
+    CancelToken, Clock, Effect, OsRng, ToolCall, ToolContext, ToolDescriptor, ToolExecutor,
+    ToolOutcome, Trust, random_hex,
 };
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -81,6 +83,7 @@ pub struct ScheduleTools {
     on_arc_write: Option<Arc<dyn Fn() + Send + Sync>>,
     runner: HabitRunnerSlot,
     bundle_root: Option<std::path::PathBuf>,
+    copies: CopiesSlot,
 }
 
 fn trust_str(trust: Trust) -> String {
@@ -116,7 +119,14 @@ impl ScheduleTools {
             on_arc_write: None,
             runner: HabitRunnerSlot::new(),
             bundle_root: None,
+            copies: CopiesSlot::default(),
         }
+    }
+
+    /// Reaches the watches the agent's other machines keep.
+    pub fn with_copies(mut self, copies: CopiesSlot) -> Self {
+        self.copies = copies;
+        self
     }
 
     /// The bundle whose `habits/*.md` files `tune_habit` edits.
@@ -333,6 +343,8 @@ impl ScheduleTools {
             .unwrap_or(true);
         let now_ms = self.clock.now_ms();
         let paused = self.store.flag("paused").unwrap_or(false);
+        // Read before the tasks: one that ends meanwhile isn't taken for another machine's.
+        let mut monitors = monitors::all(&self.store);
         let all_tasks = self
             .store
             .list_scheduled_tasks()
@@ -342,9 +354,32 @@ impl ScheduleTools {
         let machine = |home: &str| home_name(home, &machines).unwrap_or(home).to_string();
         let mut scheduled_tasks = Vec::new();
         for task in all_tasks {
-            let monitor = crate::heart::monitors::of(&self.store, &task.id);
-            let is_active =
-                task.enabled && matches!(task.status.as_str(), "active" | "running" | "watching");
+            let monitor = monitors.remove(&task.id);
+            // A watch's record here says how it is only when this machine keeps it.
+            let kept_by = monitor
+                .as_ref()
+                .and_then(|m| monitors::kept_by(&self.store, &task, m));
+            let theirs = kept_by.map(|by| {
+                self.copies.get().map_or((by.clone(), None), |copies| {
+                    let watch = copies.watch(&by, &task.id);
+                    (watch.on, watch.runs)
+                })
+            });
+            // Between two wakes a watch's task has ended and the watch goes on.
+            let last = |m: &JobMonitor| m.done || m.wake.as_ref().is_some_and(|w| w.last);
+            let over = task.status == "cancelled"
+                || !matches!(task.status.as_str(), "active" | "running" | "watching")
+                    && monitor.as_ref().is_some_and(last);
+            let status = match &theirs {
+                // One cancelled here may still run there: an older build didn't pass it on.
+                Some((_, Some(true))) => "watching",
+                Some(_) if over => task.status.as_str(),
+                Some((_, None)) => "unknown",
+                Some((_, Some(false))) => "ended",
+                None => task.status.as_str(),
+            };
+            let is_active = (task.enabled || theirs.is_some())
+                && matches!(status, "active" | "running" | "watching" | "unknown");
             if !include_completed && !is_active {
                 continue;
             }
@@ -360,13 +395,22 @@ impl ScheduleTools {
                 "last_run_utc": task.last_run_ms.map(format_iso8601_utc),
                 "enabled": task.enabled,
                 "one_shot": task.one_shot,
-                "status": task.status,
+                "status": status,
                 "target_sense": task.target_sense,
                 "target_conversation_id": task.target_conversation_id,
                 "created_by_session": task.created_by_session,
-                "machine": task.machine_id.as_deref().map(machine),
+                "machine": theirs.as_ref().map_or_else(
+                    || task.machine_id.as_deref().map(machine),
+                    |(on, _)| Some(machine(on)),
+                ),
                 "last_receipt": last_receipt,
-                "monitor": monitor,
+                "monitor": monitor.map(|m| {
+                    let mut monitor = json!(m);
+                    if let Some((_, runs)) = theirs {
+                        monitor["done"] = json!(runs.map(|runs| !runs));
+                    }
+                    monitor
+                }),
             }));
         }
 
@@ -408,10 +452,40 @@ impl ScheduleTools {
         Ok(self.scrub(&payload))
     }
 
-    fn cancel_scheduled_task(&self, input: &Value, ctx: &ToolContext) -> Result<String, String> {
+    fn cancel_scheduled_task(
+        &self,
+        input: &Value,
+        ctx: &ToolContext,
+        cancel: &CancelToken,
+    ) -> Result<String, String> {
         need_friend("cancel_scheduled_task", ctx)?;
         let id =
             text(input, "id").ok_or_else(|| "`id` (non-empty string) is required".to_string())?;
+        // Read before the task: one that ends meanwhile isn't taken for another machine's.
+        let monitor = monitors::of(&self.store, id);
+        let task = self
+            .store
+            .get_scheduled_task(id)
+            .map_err(|e| e.to_string())?;
+        let cancelled = task.as_ref().is_some_and(|t| t.body.status == "cancelled");
+        let kept_by = task.and_then(|t| monitors::kept_by(&self.store, &t.body, &monitor?));
+        let mut job = None;
+        if let Some(by) = kept_by {
+            let copies = self.copies.get().ok_or_else(|| {
+                "Not cancelled. This watch belongs to another of your machines, and this one \
+                 isn't in touch with it, so its job may still be running there. Cancel it there."
+                    .to_string()
+            })?;
+            let watch = copies.watch(&by, id);
+            if watch.runs == Some(false) {
+                job = Some(format!("had already ended on {}", watch.on));
+            } else if !cancelled || watch.runs == Some(true) {
+                copies.cancel_watch(&watch, id, &ctx.session_id, ctx.trust, cancel)?;
+                job = Some(format!("stopped on {}", watch.on));
+            } else {
+                job = Some(format!("may still be running on {}", watch.on));
+            }
+        }
         let task = self
             .store
             .cancel_scheduled_task(id)
@@ -419,10 +493,13 @@ impl ScheduleTools {
         if let Some(hook) = &self.on_arc_write {
             hook();
         }
-        let payload = json!({
+        let mut payload = json!({
             "cancelled": true,
             "task": task,
         });
+        if let Some(job) = job {
+            payload["job"] = json!(job);
+        }
         Ok(self.scrub(&payload))
     }
 
@@ -636,7 +713,7 @@ impl ToolExecutor for ScheduleTools {
             .with_effect(Effect::Write, false),
             ToolDescriptor::new(
                 "list_scheduled_tasks",
-                "List scheduled tasks and habits with each one's next run, latest receipt and the `machine` it belongs to, and the pause flag. Monitors (`shell` with wake_on) are tasks with status `watching` and a `monitor` saying what they wait for. include_completed defaults to true.",
+                "List scheduled tasks and habits with each one's next run, latest receipt and the `machine` it belongs to, and the pause flag. Monitors (`shell` with wake_on) are tasks with status `watching` and a `monitor` saying what they wait for. One another machine runs says `ended` once it is over there, or `unknown` while that machine can't be heard. include_completed defaults to true.",
                 json!({
                     "type": "object",
                     "properties": {
@@ -647,7 +724,7 @@ impl ToolExecutor for ScheduleTools {
             .with_effect(Effect::Read, false),
             ToolDescriptor::new(
                 "cancel_scheduled_task",
-                "Cancel a scheduled task by id so it doesn't run again; cancelling a monitor also stops its job. Habit files under `habits/` are not touched.",
+                "Cancel a scheduled task by id so it doesn't run again; cancelling a watch also stops its job, on whichever of your machines runs it. Habit files under `habits/` are not touched.",
                 json!({
                     "type": "object",
                     "required": ["id"],
@@ -689,10 +766,19 @@ impl ToolExecutor for ScheduleTools {
     }
 
     fn execute(&self, call: &ToolCall, ctx: &ToolContext) -> ToolOutcome {
+        self.execute_cancellable(call, ctx, &CancelToken::new())
+    }
+
+    fn execute_cancellable(
+        &self,
+        call: &ToolCall,
+        ctx: &ToolContext,
+        cancel: &CancelToken,
+    ) -> ToolOutcome {
         let result = match call.name.as_str() {
             "schedule_task" => self.schedule_task(&call.input, ctx),
             "list_scheduled_tasks" => self.list_scheduled_tasks(&call.input),
-            "cancel_scheduled_task" => self.cancel_scheduled_task(&call.input, ctx),
+            "cancel_scheduled_task" => self.cancel_scheduled_task(&call.input, ctx, cancel),
             "run_habit_now" => self.run_habit_now(&call.input, ctx),
             "tune_habit" => self.tune_habit(&call.input, ctx),
             other => Err(format!(
