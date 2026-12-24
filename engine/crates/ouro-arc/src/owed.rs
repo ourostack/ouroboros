@@ -49,6 +49,11 @@ pub fn answered_sql(key: &str) -> String {
     )
 }
 
+/// The flag that says `inbound_key` joined the running turn `turn_key`. No key holds a newline.
+pub(crate) fn joined_flag(turn_key: &str, inbound_key: &str) -> String {
+    format!("joined:{inbound_key}\n{turn_key}")
+}
+
 /// A restart group shares a reader for the life of its journal entries. Unlike
 /// `joined:` (a sense's answer tracking), `waited:` survives debt cleanup.
 pub(crate) fn waited_flag(reader: &str, member: &str) -> String {
@@ -239,7 +244,7 @@ impl ArcStore {
     /// Records that a message joined a running turn, before that turn's answer is sent: whatever
     /// becomes of the answer is then true of the message too, across a crash.
     pub fn join_turn(&self, turn_key: &str, inbound_key: &str, now_ms: u64) -> Result<()> {
-        self.set_flag(&format!("joined:{inbound_key}\n{turn_key}"), true, now_ms)
+        self.set_flag(&joined_flag(turn_key, inbound_key), true, now_ms)
     }
 
     /// The turn a message joined.
@@ -255,10 +260,7 @@ impl ArcStore {
             "SELECT substr(name, length(?1) + 1) FROM control_flags \
              WHERE name >= ?1 AND name < ?2 ORDER BY name LIMIT 1",
         )?;
-        for prefix in [
-            waited_flag("", inbound_key),
-            format!("joined:{inbound_key}\n"),
-        ] {
+        for prefix in [waited_flag("", inbound_key), joined_flag("", inbound_key)] {
             let end = prefix.replace('\n', "\u{b}");
             if let Some(reader) = stmt.query_row([&prefix, &end], |r| r.get(0)).optional()? {
                 return Ok(Some(reader));
