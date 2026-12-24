@@ -1,0 +1,1 @@
+- Turning off a watch, reminder or habit now only means that it doesn't wake the agent again. A turn it had already started, with some of its work done, goes on after a restart from where it was. Before, an agent that replaced its own watch during a turn lost that turn if the daemon restarted then, and wasn't told.
