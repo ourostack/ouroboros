@@ -384,15 +384,7 @@ mod tests {
     impl Home {
         fn new(script: &str, bundles: &[(&str, Value, Value)]) -> Self {
             let home = Home(tempfile::tempdir().unwrap());
-            let bin = home.path().join(".ouro-cli/bin");
-            std::fs::create_dir_all(&bin).unwrap();
-            let ouro = bin.join("ouro");
-            std::fs::write(
-                &ouro,
-                format!("#!/bin/sh\ncd \"$(dirname \"$0\")/..\"\n{script}\n"),
-            )
-            .unwrap();
-            std::fs::set_permissions(&ouro, std::fs::Permissions::from_mode(0o755)).unwrap();
+            home.install(script);
             for (name, agent, meta) in bundles {
                 let root = home.path().join(format!("AgentBundles/{name}.ouro"));
                 std::fs::create_dir_all(&root).unwrap();
@@ -400,6 +392,27 @@ mod tests {
                 std::fs::write(root.join("bundle-meta.json"), meta.to_string()).unwrap();
             }
             home
+        }
+        fn install(&self, script: &str) {
+            let bin = self.path().join(".ouro-cli/bin");
+            std::fs::create_dir_all(&bin).unwrap();
+            let ouro = bin.join("ouro");
+            // Only the child opens the script for writing. Otherwise a parallel test's fork
+            // can inherit the writer until exec, and Linux refuses to run the script (ETXTBSY).
+            let written = Command::new("/bin/sh")
+                .args(["-c", r#"printf '%s' "$1" > "$2""#, "sh"])
+                .arg(format!(
+                    "#!/bin/sh\ncd \"$(dirname \"$0\")/..\"\n{script}\n"
+                ))
+                .arg(&ouro)
+                .status()
+                .unwrap();
+            assert!(
+                written.success(),
+                "writing {} failed: {written}",
+                ouro.display()
+            );
+            std::fs::set_permissions(&ouro, std::fs::Permissions::from_mode(0o755)).unwrap();
         }
         fn path(&self) -> &Path {
             self.0.path()
@@ -535,11 +548,9 @@ echo "self-update: updated: 0.1.0-alpha.2720 -> 0.1.0-alpha.2744""#;
         assert!(!red.ok && red.says.contains("npm said no"), "{}", red.says);
         assert!(red.fix.unwrap().contains("ouro-v2 update --at-lull"));
 
-        let works = Home::new(OLD_OURO, &agents);
-        let ouro = ".ouro-cli/bin/ouro";
-        std::fs::copy(works.path().join(ouro), home.path().join(ouro)).unwrap();
-        home.run();
-        assert!(!home.red());
+        home.install(OLD_OURO);
+        let said = home.run().unwrap();
+        assert!(!home.red(), "{said}");
         let stopped = says(kept(home.path()).as_ref(), 0, 2_000 + STOPPED_AFTER_MS);
         assert!(!stopped.ok && stopped.says.starts_with("no update check since"));
     }
@@ -566,7 +577,8 @@ echo "self-update: updated: 0.1.0-alpha.2720 -> 0.1.0-alpha.2744""#;
     fn an_ouro_that_cannot_run_or_hangs_is_red() {
         let agents = [v2(json!({}))];
         let home = Home::new("echo 'ouro needs Node 22' >&2; exit 1", &agents);
-        assert!(home.run().unwrap().contains("needs Node 22 or newer"));
+        let said = home.run().unwrap();
+        assert!(said.contains("needs Node 22 or newer"), "{said}");
         let line = says(kept(home.path()).as_ref(), 0, 2_000);
         assert!(!line.ok && line.fix.unwrap().contains("brew install node"));
 
