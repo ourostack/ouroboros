@@ -1,0 +1,1 @@
+- A Mac set up with `npx ouro.bot` now keeps `ouro` up to date by itself from the start. The installer used to pin the version it installed, which held unattended updates back for a week and blamed `ouro rollback`. A Mac already held back this way resumes with `ouro up --latest`; `ouro rollback` still pins.

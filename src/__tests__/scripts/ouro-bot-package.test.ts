@@ -115,7 +115,7 @@ describe("ouro.bot package bootstrap", () => {
     }
   })
 
-  it("activates its exact bundled version and replaces a newer current version with pinned intent", () => {
+  it("activates its exact bundled version and replaces a newer current version, leaving updates on", () => {
     const installedVersion = "999.0.0"
     const result = runWrapper(["--version"], {
       setupHome: (home) => writeInstalledRuntime(home, installedVersion),
@@ -127,7 +127,7 @@ describe("ouro.bot package bootstrap", () => {
       expect(fs.readlinkSync(path.join(result.home, ".ouro-cli", "CurrentVersion"))).toContain(wrapperPackageVersion)
       expect(JSON.parse(fs.readFileSync(path.join(result.home, ".ouro-cli", "version-intent.json"), "utf8"))).toEqual({
         schemaVersion: 1,
-        mode: "pinned",
+        mode: "latest",
         targetVersion: wrapperPackageVersion,
       })
       expect(fs.existsSync(path.join(result.home, ".ouro-cli", "bin", "ouro-launcher.js"))).toBe(true)
@@ -137,15 +137,17 @@ describe("ouro.bot package bootstrap", () => {
   })
 
   it.each([
-    ["0.0.1", "older"],
-    [wrapperPackageVersion, "equal"],
-  ])("replaces %s current state with exact bundled pinned intent (%s)", (installedVersion) => {
+    ["0.0.1", "older", "latest"],
+    [wrapperPackageVersion, "equal", "latest"],
+    ["0.0.1", "older", "pinned"],
+    [wrapperPackageVersion, "equal", "pinned"],
+  ])("leaves updates on after installing over %s (%s, was %s)", (installedVersion, _age, mode) => {
     const result = runWrapper(["--version"], {
       setupHome: (home) => {
         writeInstalledRuntime(home, installedVersion)
         fs.writeFileSync(path.join(home, ".ouro-cli", "version-intent.json"), JSON.stringify({
           schemaVersion: 1,
-          mode: "latest",
+          mode,
           targetVersion: installedVersion,
         }))
       },
@@ -155,7 +157,7 @@ describe("ouro.bot package bootstrap", () => {
       expect(result.stdout).toBe(`${wrapperPackageVersion}\n`)
       expect(JSON.parse(fs.readFileSync(path.join(result.home, ".ouro-cli", "version-intent.json"), "utf8"))).toEqual({
         schemaVersion: 1,
-        mode: "pinned",
+        mode: "latest",
         targetVersion: wrapperPackageVersion,
       })
     } finally {
