@@ -1,0 +1,1 @@
+When one of an agent's sessions passes on what a person said, it gives their exact words and what they were about, and marks its own ideas as its own, so the next session doesn't take an agent's idea for the person's.
