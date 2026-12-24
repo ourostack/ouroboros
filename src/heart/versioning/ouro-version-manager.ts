@@ -352,7 +352,7 @@ export function selectVersionsToPrune(
 /**
  * Prune installed CLI versions according to the retention policy. Removes
  * `~/.ouro-cli/versions/{version}/` directories for versions outside the
- * retention window, and Node's compile cache. Best-effort: per-version delete failures are logged
+ * retention window, Node's compile cache and the Desk copies no kept version runs. Best-effort: per-version delete failures are logged
  * via nerves but don't propagate.
  *
  * Called from the activate path (cli-defaults.ts) so that every successful
@@ -409,15 +409,35 @@ export function pruneOldVersions(
   // command rebuilds what it needs. A command writing there now can make this fail; the next prune gets it.
   if (deleted.length > 0) try { rmSync(path.join(cliHome, "cache", "node-compile"), { recursive: true, force: true }) } catch { /* next prune */ }
 
+  const kept = installed.filter((v) => !deleted.includes(v))
+  pruneDeskCopies(kept.map((v) => path.join(versionsDir, v)), path.dirname(cliHome), { readdirSync, rmSync })
+
   emitNervesEvent({
     component: "daemon",
     event: "daemon.cli_versions_pruned",
     message: `pruned ${deleted.length} old CLI versions`,
-    meta: { retain, deleted, failed: failed.length, kept: installed.filter((v) => !deleted.includes(v)) },
+    meta: { retain, deleted, failed: failed.length, kept },
   })
 
-  return { kept: installed.filter((v) => !deleted.includes(v)), deleted, failed }
+  return { kept, deleted, failed }
 }
+
+/**
+ * Removes the Desk copies in `~/.cache/ouroboros/desk` that no kept version runs. Each version runs Desk from a copy named
+ * by the tree its stamp records (`runnableDeskDir`, desk-mcp.ts), and nothing else removes one. If a kept version's stamp
+ * can't be read, every copy stays. A source checkout that finds its copy gone fetches it again (scripts/desk-vendor.cjs).
+ */
+function pruneDeskCopies(keptVersionDirs: string[], home: string, deps: Required<Pick<OuroVersionManagerDeps, "readdirSync" | "rmSync">>): void {
+  const copies = path.join(home, ".cache", "ouroboros", "desk")
+  try {
+    const inUse = keptVersionDirs.map((dir) => JSON.parse(fs.readFileSync(path.join(dir, "node_modules", "@ouro.bot", "cli", "vendor", "desk", ".ouro-desk.json"), "utf8")).tree)
+    if (!inUse.every((tree) => DESK_TREE.test(tree))) return
+    for (const { name } of deps.readdirSync(copies, { withFileTypes: true })) {
+      if (DESK_TREE.test(name) && !inUse.includes(name)) deps.rmSync(path.join(copies, name), { recursive: true, force: true })
+    }
+  } catch { /* No copies yet, an unread stamp, or a copy that would not go: the next prune looks again. */ }
+}
+const DESK_TREE = /^[0-9a-f]{40}$/
 
 export function ensureLayout(deps: Pick<OuroVersionManagerDeps, "homeDir" | "mkdirSync">): void {
   const cliHome = getOuroCliHome(deps.homeDir)
