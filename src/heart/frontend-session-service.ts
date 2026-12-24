@@ -300,9 +300,9 @@ export class FrontendSessionService {
     const turnId = normalized.turnId
     const sessionIdentity = prepared.sessionIdentity
     const controller = prepared.controller
-    const said = this.followUps.get(turnId)
-    const waiting = () => (said ?? []).filter((one) => !one.taken)
-    const followUps: TurnFollowUps | undefined = said && {
+    const said = this.followUps.get(turnId) ?? [] // an observe-only turn takes nothing
+    const waiting = () => said.filter((one) => !one.taken)
+    const followUps: TurnFollowUps = {
       waiting: () => waiting().length > 0,
       take: () => waiting().map((one) => {
         one.taken = true
@@ -340,7 +340,7 @@ export class FrontendSessionService {
         // The frontend socket's caller names the friend and channel, as agent.senseTurn's does, so it is a socket turn.
         toolContext: { turnOrigin: "socket" },
         frontendEventSink,
-        ...(followUps ? { followUps } : {}),
+        followUps,
         ...(normalized.disableTools ? { disableTools: true } : {}),
         ...(normalized.ephemeral ? { disablePersistence: true } : {}),
         ...(approvalCoordinatorFactory ? { approvalCoordinatorFactory } : {}),
@@ -356,7 +356,7 @@ export class FrontendSessionService {
           request: normalized,
           suspension: result.suspension,
           signal: controller.signal,
-          ...(followUps ? { followUps } : {}),
+          followUps,
           frontendEventSink,
         })
       }
