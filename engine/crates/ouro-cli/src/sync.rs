@@ -7,6 +7,7 @@
 //! What happened last is in `state/bundle-sync.json`, which `ouro-v2 doctor` reads.
 
 use ouro_mind::origins::unowned_limits;
+use std::cell::Cell;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
@@ -44,6 +45,15 @@ struct Settings {
     remote: String,
     branch: String,
 }
+
+/// What `git merge --ff-only` says when it stops before it changes any file or the index.
+const UNTOUCHED: [&str; 5] = [
+    "would be overwritten by merge",
+    "would be removed by merge",
+    "would lose untracked files in them",
+    "Not possible to fast-forward",
+    "index.lock': File exists",
+];
 
 fn settings(root: &Path) -> Option<Settings> {
     let text = fs::read_to_string(root.join("agent.json")).ok()?;
@@ -108,6 +118,8 @@ impl Repo<'_> {
             c.arg("-c").arg(format!("user.email={email}"));
         }
         c.args(args);
+        // What git says is read here, so it says it untranslated.
+        c.env("LC_ALL", "C");
         run_until(c, stdin, limit, stop)
     }
 
@@ -431,7 +443,13 @@ impl Repo<'_> {
 
     /// Takes in what the remote has and this bundle hasn't. The merge is made beside the files
     /// and only then moved to, so a conflict changes none of them.
-    fn merge(&self, ours: &str, theirs: &str, again: &mut u8) -> Result<(), String> {
+    fn merge(
+        &self,
+        ours: &str,
+        theirs: &str,
+        again: &mut u8,
+        left_out: &mut Vec<String>,
+    ) -> Result<(), String> {
         if !self.git(&["ls-tree", theirs, "--", "state"])?.is_empty() {
             return Err("the remote has files under state/, which would replace this machine's own. Remove them there first".into());
         }
@@ -458,8 +476,10 @@ impl Repo<'_> {
             ])?
         };
         self.mark(ours)?;
+        let started = Cell::new(false);
         let Err(why) = self.checkout(ours, &to, || {
             self.still_at(ours)?;
+            started.set(true);
             self.whole(&[
                 "merge",
                 "--quiet",
@@ -470,23 +490,39 @@ impl Repo<'_> {
         }) else {
             return self.clear();
         };
-        let Some(now) = self.moved_head(ours)? else {
-            return Err(why);
-        };
-        self.recover(ours, &to, &now, theirs)?;
+        // Nothing was changed: git never ran, or it says so. Something here, as the running daemon
+        // does all day, wrote or committed after sync's commit. What it wrote is the next one's.
+        let refused = !started.get() || UNTOUCHED.iter().any(|said| why.contains(said));
+        match self.moved_head(ours)? {
+            Some(now) => self.recover(ours, &to, &now, theirs, refused)?,
+            None if refused => self.clear()?,
+            None => return Err(why),
+        }
         if *again == 0 {
             return Err(why);
         }
         *again -= 1;
-        self.merge(&now, theirs, again)
+        if refused {
+            *left_out = self.commit(again)?;
+        }
+        let now = self.git(&["rev-parse", "HEAD"])?;
+        self.merge(&now, theirs, again, left_out)
     }
 
     /// Restore a known checkout even on the last try. Anything we cannot account
-    /// for must stay out of the next pass's `git add`, including partial checkouts.
-    fn recover(&self, old: &str, target: &str, local: &str, theirs: &str) -> Result<(), String> {
+    /// for must stay out of the next pass's `git add`, including partial checkouts. One that git
+    /// `refused` left every file alone, so edits there are nobody's but their writer's.
+    fn recover(
+        &self,
+        old: &str,
+        target: &str,
+        local: &str,
+        theirs: &str,
+        refused: bool,
+    ) -> Result<(), String> {
         let tree = |rev: &str| self.git(&["rev-parse", &format!("{rev}^{{tree}}")]);
         let index = self.git(&["write-tree"])?;
-        if index == tree(target)? {
+        if index == tree(target)? && !refused {
             // The writer's separate index may make its files look like edits.
             if !self
                 .list(&["ls-files", "-z", "-m", "-o", "--exclude-standard"])?
@@ -513,6 +549,9 @@ impl Repo<'_> {
             return Err("the staged files changed during sync; check `git status`".into());
         }
         self.still_at(local)?;
+        if refused {
+            return self.clear();
+        }
         self.resume(None).map(drop)
     }
 
@@ -739,7 +778,7 @@ fn cycle(root: &Path, to: &Settings, stopped: &AtomicBool, mut again: u8) -> Res
     clear_dead_lock(root);
     repo.settle_held()?;
     repo.ready()?;
-    let left_out = repo.commit(&mut again)?;
+    let mut left_out = repo.commit(&mut again)?;
 
     let head = format!("refs/heads/{branch}");
     if repo.long(&["ls-remote", remote, &head])?.is_empty() {
@@ -765,7 +804,8 @@ fn cycle(root: &Path, to: &Settings, stopped: &AtomicBool, mut again: u8) -> Res
     let behind = format!("{head}..{theirs}");
     if repo.count(&behind)? > 0 {
         let ours = repo.git(&["rev-parse", &head])?;
-        repo.merge(&ours, &repo.git(&["rev-parse", &theirs])?, &mut again)?;
+        let theirs = repo.git(&["rev-parse", &theirs])?;
+        repo.merge(&ours, &theirs, &mut again, &mut left_out)?;
     }
 
     let mut pushed = Value::Null;
@@ -1640,6 +1680,108 @@ exec git "$@"
             assert!(w.sync(), "{:?}", w.line());
             w.assert_synced();
             assert_eq!(w.sh("cat twin.ouro/state/tries"), "x\nx");
+        }
+
+        /// The first `times` that sync is about to take the remote's work in, the daemon rewrites
+        /// a file the remote changed too and makes one the remote also made, after `first`.
+        fn written_before_the_merge(times: u8, first: &str) -> Option<World> {
+            let action = format!(
+                r#"n=$(($(wc -l < state/tries)))
+     test $n -le {times} || exit 0
+     {first}
+     {{ echo "here $n"; tail -n +2 a.md; }} > state/a.new
+     mv state/a.new a.md
+     echo same > new.md"#
+            );
+            if !with_git("merge --quiet", &action) {
+                return None;
+            }
+            let w = World::new();
+            w.sh("cd other && printf '0\n1\n2\n3\n4\n5\n' > a.md && git add -A && git commit -qm base && git push -q
+                  cd ../twin.ouro && git pull -q origin main && echo local > diary.md
+                  cd ../other && printf '0\n1\n2\n3\n4\nremote\n' > a.md && echo same > new.md
+                  git add -A && git commit -qm remote && git push -q");
+            Some(w)
+        }
+
+        fn assert_both_edits_synced(w: &World, times: u8) {
+            assert_eq!(
+                w.sh("git -C remote.git show main:a.md"),
+                format!("here {times}\n1\n2\n3\n4\nremote")
+            );
+            assert_eq!(w.sh("git -C remote.git show main:diary.md"), "local");
+            assert_eq!(w.sh("git -C twin.ouro status --porcelain"), "");
+            assert!(!w.bundle().join(INTERRUPTED).exists());
+        }
+
+        #[test]
+        fn a_file_written_just_before_the_merge_syncs_in_the_same_pass() {
+            let Some(w) = written_before_the_merge(1, "") else {
+                return;
+            };
+            assert!(w.sync(), "{:?}", w.line());
+            assert_both_edits_synced(&w, 1);
+        }
+
+        #[test]
+        fn a_file_written_at_every_try_syncs_in_a_later_pass() {
+            let Some(w) = written_before_the_merge(5, "") else {
+                return;
+            };
+            assert!(!w.sync());
+            assert!(w.line().1.contains("overwritten"), "{:?}", w.line());
+            assert!(w.sync(), "{:?}", w.line());
+            assert_both_edits_synced(&w, 5);
+        }
+
+        #[test]
+        fn a_file_written_beside_a_commit_just_before_the_merge_syncs_in_the_same_pass() {
+            let commits = format!("({WRITER})");
+            let Some(w) = written_before_the_merge(1, &commits) else {
+                return;
+            };
+            assert!(w.sync(), "{:?}", w.line());
+            assert_both_edits_synced(&w, 1);
+            assert_eq!(w.sh("git -C remote.git show main:desk.md"), "writer");
+        }
+
+        /// Each stops the first try with the daemon's edit in place, and changes nothing itself.
+        fn goes_on_after(step: &str, first: &str) {
+            let action = format!("test ! -e state/once || exit 0; touch state/once\n{first}");
+            if !with_git(step, &action) {
+                return;
+            }
+            let w = World::new();
+            w.diverge();
+            assert!(w.sync(), "{:?}", w.line());
+            assert_eq!(w.sh("git -C remote.git show main:z.md"), "daemon");
+            assert_eq!(w.sh("git -C remote.git show main:b.md"), "remote");
+            assert_eq!(w.sh("git -C twin.ouro status --porcelain"), "");
+        }
+
+        #[test]
+        fn a_commit_before_git_starts_the_merge_does_not_stop_sync() {
+            // Listing what the merge changes comes after sync's marker and before its last look.
+            let commits = format!("({WRITER})\necho daemon > z.md");
+            goes_on_after("--diff-filter=a", &commits);
+        }
+
+        #[test]
+        fn another_git_command_holding_the_index_does_not_stop_sync() {
+            goes_on_after(
+                "merge --quiet",
+                "echo daemon > z.md
+                 echo \"fatal: Unable to create '$PWD/.git/index.lock': File exists.\" >&2; exit 128",
+            );
+        }
+
+        #[test]
+        fn the_same_merge_made_by_someone_else_does_not_stop_sync() {
+            goes_on_after(
+                "merge --quiet",
+                "git -c user.name=w -c user.email=w@x merge -q --no-edit origin/main
+                 echo daemon > z.md",
+            );
         }
 
         fn stationary(step: &str) {

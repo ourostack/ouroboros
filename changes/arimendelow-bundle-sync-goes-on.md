@@ -1,0 +1,1 @@
+- Bundle sync goes on by itself when the daemon writes a file at the moment sync takes in another machine's work. Before, it stopped until someone settled the bundle by hand.
