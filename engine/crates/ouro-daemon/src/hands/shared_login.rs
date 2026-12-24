@@ -8,7 +8,7 @@ use std::path::Path;
 pub(super) fn descriptor() -> ToolDescriptor {
     ToolDescriptor::new(
         "shared_login",
-        "Read the logins, payment cards and identities (names, addresses) your people share with you in Bitwarden. Leave `login` out to list them, without secrets, with the organization they are in and its members. Give `login` to get that one: a login with its password, to sign in yourself; a card with its number, expiry and code, to pay only for what its person asked you to buy; an identity with its fields. Never repeat a password, card or ID number in a message, note or file. When a command needs it, keep it out of this conversation: pipe `~/.ouro-cli/bin/ouro vault shared-login --agent <you> --item <name> | jq -r .password` (a card has `.number`, `.expMonth`, `.expYear`, `.code`; for only an identity's address, `jq '{firstName, lastName, address1, address2, city, state, postalCode, country}'` leaves its ID numbers out) into the command (a token this tool hides as `[REDACTED]` gets through that way too). Read-only. Family trust.",
+        "Read the logins, payment cards and identities (such as an address) your people share with you in Bitwarden. Leave `login` out to list them, without secrets, with who shares them. Give `login` to get one with its password or fields. Pay only for what the card's person asked you to buy. Never repeat a secret in a message, note or file. When a command needs one, keep it out of this chat: pipe `~/.ouro-cli/bin/ouro vault shared-login --agent <you> --item <name> | jq -r .password` (or `.number`, `.code`, `.address1`) into it; a token shown as `[REDACTED]` gets through too. Read-only. Family trust.",
         json!({
             "type": "object",
             "properties": {
