@@ -674,7 +674,7 @@ impl BackgroundScheduler {
     }
 
     /// At most once an hour, deletes week-old shell overflow logs and cuts oversized log files
-    /// in `state/` ([`crate::heart::upkeep`]), closes promises whose work is done, and
+    /// in `state/` ([`crate::heart::upkeep`]), closes promises whose task told them, and
     /// deletes long closed ones ([`crate::heart::obligations`]), so nothing the bundle leaves
     /// behind grows forever.
     fn sweep_state(&self) {
@@ -1102,10 +1102,10 @@ impl BackgroundScheduler {
         });
 
         // A reminder's state follows its delivery, not just how the turn ended.
-        let task_outcome = if matches!(verdict, Some(ReminderVerdict::Delivered)) {
-            "completed".to_string()
-        } else {
-            outcome_str.clone()
+        let task_outcome = match verdict {
+            Some(ReminderVerdict::Delivered) => "completed".to_string(),
+            Some(ReminderVerdict::Rested(_)) => "rested".to_string(),
+            _ => outcome_str.clone(),
         };
         if let Some(ReminderVerdict::Retry { why, .. } | ReminderVerdict::Undelivered { why, .. }) =
             &verdict

@@ -62,7 +62,7 @@ pub struct Due {
     /// The day it is due, `YYYY-MM-DD`, when it has one.
     pub day: Option<String>,
     pub overdue: bool,
-    /// Why nothing is keeping it, or `None` while something is.
+    /// Why it is mine to act on now, or `None` while something is keeping it.
     pub unkept: Option<String>,
 }
 
@@ -360,8 +360,8 @@ pub fn gist(s: &str) -> String {
 }
 
 /// What to do about the promises nothing is keeping.
-const UNKEPT_NEXT: &str = "- a promise nothing is set to keep stays here until I `link` it to the \
-     card or one-time task that keeps it, or `close` it with how it ended (track_promise)";
+const UNKEPT_NEXT: &str = "- a promise stays here until I `link` it to the card or one-time task \
+     that will keep it, or `close` it with how it ended (track_promise)";
 
 /// How the news a running turn gets between steps starts.
 pub const NEWS_PREFIX: &str = "[harness: now]";
