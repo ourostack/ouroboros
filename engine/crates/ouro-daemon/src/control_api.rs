@@ -3620,25 +3620,146 @@ mod tests {
         });
     }
 
+    fn cancellation_body() -> Value {
+        json!({"ok": false, "error": {"code": "turn_failed", "message": "turn failed: cancelled"}})
+    }
+
+    // The reply ends at Content-Length. A further read tests the socket's close instead.
+    fn read_cancellation(input: impl Read) -> std::io::Result<Value> {
+        let mut reader = BufReader::new(input);
+        let mut head = String::new();
+        while !head.ends_with("\r\n\r\n") {
+            if reader.read_line(&mut head)? == 0 {
+                return Err(std::io::ErrorKind::UnexpectedEof.into());
+            }
+        }
+        let mut lines = head.lines();
+        assert_eq!(lines.next(), Some("HTTP/1.1 500 Internal Server Error"));
+        let mut length = None;
+        for line in lines.take_while(|line| !line.is_empty()) {
+            let (name, value) = line.split_once(':').unwrap();
+            assert!(!name.eq_ignore_ascii_case("transfer-encoding"));
+            if name.eq_ignore_ascii_case("content-length") {
+                assert!(length.is_none(), "duplicate Content-Length");
+                length = Some(value.trim().parse::<usize>().unwrap());
+            }
+        }
+        let mut body = vec![0; length.expect("missing Content-Length")];
+        reader.read_exact(&mut body)?;
+        Ok(serde_json::from_slice(&body).unwrap())
+    }
+
     #[test]
     fn cancel_stops_one_turn_keeps_why_and_names_the_others_running() {
+        struct Release(Arc<Stalls>);
+        impl Drop for Release {
+            fn drop(&mut self) {
+                self.0.go.store(true, Ordering::SeqCst);
+            }
+        }
+
         let dir = tempfile::tempdir().unwrap();
-        let (_model, _clock, daemon, server, mut client) = stalled(dir.path());
+        let (model, _clock, daemon, server, client) = stalled(dir.path());
+        let _release = Release(model);
         let api = server.client();
+        let caller = server.client().with_turn_timeout(HTTP_IO_TIMEOUT);
+        let waiting = std::thread::spawn(move || {
+            caller.post_message("other", &json!({"message": "tidy up"}))
+        });
+        until("the other turn's second step", || {
+            server.state.turns.steps("other") == Some(2)
+        });
+        assert_eq!(api.cancel_turn("other").unwrap()["cancelled"], true);
+        assert_eq!(
+            waiting.join().unwrap().unwrap_err(),
+            "HTTP 500: turn failed: cancelled"
+        );
+        assert!(!server.state.turns.token("desk").unwrap().is_cancelled());
         assert_eq!(
             api.cancel_turn("elsewhere").unwrap()["summary"],
             "No turn is running in session `elsewhere`, so there was nothing to stop. Turns are running in `desk`."
         );
         assert_eq!(api.cancel_turn("desk").unwrap()["cancelled"], true);
-        let mut reply = String::new();
-        client.read_to_string(&mut reply).unwrap();
-        assert!(reply.starts_with("HTTP/1.1 "), "{reply}");
+        client.set_read_timeout(Some(HTTP_IO_TIMEOUT)).unwrap();
+        assert_eq!(read_cancellation(client).unwrap(), cancellation_body());
+        assert!(daemon.active_turns(None).is_empty());
         assert_eq!(
             why_it_ended(daemon.bundle().root()).unwrap(),
             "stopped on request before it finished"
         );
         assert!(failed_turn(&daemon).is_none(), "someone chose that");
         assert!(api.health().is_ok(), "the daemon stays up");
+    }
+
+    #[test]
+    fn cancel_reply_needs_the_whole_body_but_not_a_clean_close() {
+        struct Reset;
+        impl Read for Reset {
+            fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> {
+                Err(std::io::ErrorKind::ConnectionReset.into())
+            }
+        }
+
+        // One byte short is valid JSON, but still an incomplete HTTP reply.
+        let body = format!("{}\n", cancellation_body());
+        let head = format!(
+            "HTTP/1.1 500 Internal Server Error\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            body.len()
+        );
+        let wire = format!("{head}{body}");
+        for end in [
+            0,
+            head.len() - 1,
+            head.len() + body.len() / 2,
+            wire.len() - 1,
+            wire.len(),
+        ] {
+            let sent = &wire.as_bytes()[..end];
+            let raw = read_cancellation(sent.chain(Reset));
+            let listener = bind_loopback("127.0.0.1:0").unwrap();
+            listener.set_nonblocking(true).unwrap();
+            let caller =
+                ControlClient::new(format!("http://{}", listener.local_addr().unwrap()), "test")
+                    .with_turn_timeout(HTTP_IO_TIMEOUT);
+            let waiting =
+                std::thread::spawn(move || caller.post_message("desk", &json!({"message": "hi"})));
+            let mut connected = None;
+            until("the cancellation client to connect", || {
+                connected = match listener.accept() {
+                    Ok((peer, _)) => Some(peer),
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => None,
+                    Err(e) => panic!("accept: {e}"),
+                };
+                connected.is_some() || waiting.is_finished()
+            });
+            let Some(mut peer) = connected else {
+                panic!("client never connected: {:?}", waiting.join().unwrap());
+            };
+            peer.set_nonblocking(false).unwrap();
+            peer.set_read_timeout(Some(HTTP_IO_TIMEOUT)).unwrap();
+            assert!(read_http_request(&mut BufReader::new(peer.try_clone().unwrap())).is_ok());
+            peer.write_all(sent).unwrap();
+            if end < wire.len() {
+                peer.shutdown(std::net::Shutdown::Write).unwrap();
+            }
+            // Keep the full reply's socket open until the caller has returned.
+            let result = waiting.join().unwrap().unwrap_err();
+            if end == wire.len() {
+                assert_eq!(raw.unwrap(), cancellation_body());
+                assert_eq!(result, "HTTP 500: turn failed: cancelled");
+            } else {
+                assert_eq!(raw.unwrap_err().kind(), std::io::ErrorKind::ConnectionReset);
+                assert_eq!(
+                    read_cancellation(sent).unwrap_err().kind(),
+                    std::io::ErrorKind::UnexpectedEof
+                );
+                if end < head.len() {
+                    assert!(!result.starts_with("HTTP "), "partial header: {result}");
+                } else {
+                    assert_eq!(result, "HTTP 500: request failed", "after {end} bytes");
+                }
+            }
+        }
     }
 
     #[test]
