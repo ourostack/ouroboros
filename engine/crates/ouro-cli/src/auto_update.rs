@@ -128,6 +128,9 @@ pub(crate) trait Host {
     fn put_back(&self) -> Result<(), String>;
     /// Restarts `agent`'s daemon and senses, and returns once a new daemon answers.
     fn restart(&self, agent: &Agent) -> Result<(), String>;
+    /// Whether launchd is to leave `agent` stopped, as after `ouro-v2 down`. Someone may still have
+    /// started it by hand since.
+    fn stopped(&self, agent: &Agent) -> bool;
     /// Whether `agent`'s daemon and its senses all run `commit`.
     fn runs(&self, agent: &Agent, commit: &str) -> bool;
     /// Doctor's lines for `agent`, by area and whether each is green, from the installed build.
@@ -204,6 +207,8 @@ fn restart_onto(
     agents: &[(Agent, BTreeSet<String>)],
     commit: &str,
 ) -> Result<(), Halt> {
+    // One started by hand runs the old build, so it is restarted and checked like any other.
+    let stopped = |agent: &Agent| host.stopped(agent) && matches!(host.live(agent), Live::Down);
     for (done, (agent, before)) in agents.iter().enumerate() {
         let mut idle = false;
         for _ in 0..LOOKS {
@@ -224,12 +229,20 @@ fn restart_onto(
                 busy: true,
             });
         }
-        // A failed restart may have stopped the daemon, so it counts as restarted.
-        host.restart(agent).map_err(|e| Halt {
-            restarted: done + 1,
-            why: format!("{} did not restart: {e}", agent.name),
-            busy: false,
-        })?;
+        if stopped(agent) {
+            continue;
+        }
+        if let Err(e) = host.restart(agent) {
+            if stopped(agent) {
+                continue;
+            }
+            // A failed restart may have stopped the daemon, so it counts as restarted.
+            return Err(Halt {
+                restarted: done + 1,
+                why: format!("{} did not restart: {e}", agent.name),
+                busy: false,
+            });
+        }
         let mut why = String::new();
         for look in 0..SETTLE_LOOKS {
             if look > 0 {
@@ -256,7 +269,7 @@ fn restart_onto(
                 agent.name
             );
         }
-        if !why.is_empty() {
+        if !why.is_empty() && !stopped(agent) {
             return Err(Halt {
                 restarted: done + 1,
                 why,
@@ -643,9 +656,17 @@ impl Host for Mac {
             if crate::restart_cli::answering_since(&agent.root) > old {
                 return Ok(());
             }
+            if self.stopped(agent) {
+                break;
+            }
             self.pause(SETTLE_EVERY);
         }
         Err("no new daemon answered".into())
+    }
+
+    fn stopped(&self, agent: &Agent) -> bool {
+        let agents_dir = launchd::agents_dir();
+        launchd::stopped(&launchd::system, &agents_dir, &agent.name, &agent.root)
     }
 
     fn runs(&self, agent: &Agent, commit: &str) -> bool {
@@ -844,6 +865,10 @@ mod tests {
         installed: RefCell<&'static str>,
         /// Whether the new build comes up running and green.
         good: bool,
+        /// When someone runs `ouro-v2 down`: before the restart, or during it; or "by hand", before
+        /// it and then `up --foreground`.
+        down: Option<&'static str>,
+        stopped: Cell<bool>,
         state: RefCell<State>,
         steps: RefCell<Vec<String>>,
     }
@@ -858,6 +883,8 @@ mod tests {
                 release: Some(NEW),
                 installed: RefCell::new(OLD),
                 good,
+                down: None,
+                stopped: Cell::new(false),
                 state: RefCell::default(),
                 steps: RefCell::default(),
             }
@@ -893,6 +920,9 @@ mod tests {
             vec![self.agent()]
         }
         fn live(&self, _: &Agent) -> Live {
+            if self.stopped.get() && self.down != Some("by hand") {
+                return Live::Down;
+            }
             let mut status = json!({"active_turns": vec![json!({}); self.turns.borrow()[0]]});
             status["last_inbound_ms"] = json!(self.last_inbound.get());
             Live::Up(status)
@@ -914,6 +944,8 @@ mod tests {
             assert_eq!(tag, release);
             self.step(&format!("install {tag}"));
             *self.installed.borrow_mut() = release;
+            self.stopped
+                .set(matches!(self.down, Some("before" | "by hand")));
             Ok(())
         }
         fn put_back(&self) -> Result<(), String> {
@@ -925,7 +957,15 @@ mod tests {
             assert_eq!(self.turns.borrow()[0], 0, "restarted during a running turn");
             let tag = *self.installed.borrow();
             self.step(&format!("restart onto {tag}"));
+            if self.down == Some("during") {
+                self.stopped.set(true);
+                return Err("no new daemon answered".into());
+            }
+            self.stopped.set(false);
             Ok(())
+        }
+        fn stopped(&self, _: &Agent) -> bool {
+            self.stopped.get()
         }
         fn runs(&self, _: &Agent, commit: &str) -> bool {
             commit == format!("commit-of-{}", self.installed.borrow())
@@ -955,6 +995,16 @@ mod tests {
             ["keep", "install v2-alpha.48", "restart onto v2-alpha.48"]
         );
         assert_eq!(world.state(), State::default());
+    }
+
+    #[test]
+    fn an_agent_stopped_during_the_update_stays_stopped_and_the_release_stays() {
+        for (down, steps) in [("before", 2), ("during", 3)] {
+            let mut world = World::new(true);
+            world.down = Some(down);
+            assert_eq!(run(&world), Done::Installed(NEW.into()), "{down}");
+            assert_eq!(world.steps.borrow().len(), steps, "{down}");
+        }
     }
 
     #[test]
@@ -1048,6 +1098,19 @@ mod tests {
     }
 
     #[test]
+    fn an_agent_started_by_hand_after_down_is_still_restarted_and_checked() {
+        for (good, steps) in [(true, 1), (false, 2)] {
+            let mut world = World::new(good);
+            world.down = Some("by hand");
+            let done = run(&world);
+            assert_eq!(matches!(done, Done::Installed(_)), good, "{done:?}");
+            let restarts = world.steps.borrow();
+            let restarts = restarts.iter().filter(|s| s.starts_with("restart"));
+            assert_eq!(restarts.count(), steps);
+        }
+    }
+
+    #[test]
     fn a_turn_that_starts_after_the_install_holds_the_restart_until_it_ends() {
         struct Late(World);
         impl Host for Late {
@@ -1082,6 +1145,9 @@ mod tests {
             }
             fn restart(&self, a: &Agent) -> Result<(), String> {
                 self.0.restart(a)
+            }
+            fn stopped(&self, a: &Agent) -> bool {
+                self.0.stopped(a)
             }
             fn runs(&self, a: &Agent, c: &str) -> bool {
                 self.0.runs(a, c)
@@ -1137,6 +1203,9 @@ mod tests {
             }
             fn restart(&self, a: &Agent) -> Result<(), String> {
                 self.0.restart(a)
+            }
+            fn stopped(&self, a: &Agent) -> bool {
+                self.0.stopped(a)
             }
             fn runs(&self, a: &Agent, c: &str) -> bool {
                 self.0.runs(a, c)
@@ -1199,6 +1268,9 @@ mod tests {
             }
             fn restart(&self, a: &Agent) -> Result<(), String> {
                 self.0.restart(a)
+            }
+            fn stopped(&self, a: &Agent) -> bool {
+                self.0.stopped(a)
             }
             fn runs(&self, a: &Agent, c: &str) -> bool {
                 self.0.runs(a, c)
@@ -1312,6 +1384,9 @@ mod tests {
             }
             fn restart(&self, a: &Agent) -> Result<(), String> {
                 self.0.restart(a)
+            }
+            fn stopped(&self, a: &Agent) -> bool {
+                self.0.stopped(a)
             }
             fn runs(&self, a: &Agent, c: &str) -> bool {
                 self.0.runs(a, c)
@@ -1490,6 +1565,9 @@ mod tests {
         }
         fn restart(&self, agent: &Agent) -> Result<(), String> {
             self.mac.restart(agent)
+        }
+        fn stopped(&self, agent: &Agent) -> bool {
+            self.mac.stopped(agent)
         }
         fn runs(&self, agent: &Agent, commit: &str) -> bool {
             self.mac.runs(agent, commit)

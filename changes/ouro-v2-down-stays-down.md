@@ -1,0 +1,2 @@
+- `ouro-v2 down` now keeps an agent stopped on a Mac where launchd runs it. Before, it said the daemon was stopped and launchd started it again seconds later. It stays stopped until `ouro-v2 up` or the next login, and if launchd won't let go of it, the command fails and says so.
+- `ouro-v2 up` on such a Mac has launchd start the agent, so it is supervised again, instead of starting a second kind of daemon beside it.
