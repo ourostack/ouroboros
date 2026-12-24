@@ -1,0 +1,1 @@
+An agent running on two machines can now send files from either one, even when only the other has iMessage or another sense connected. They go up sealed, before the message, and the receipt names the machine they went through. Both machines need this version.

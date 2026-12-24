@@ -735,36 +735,13 @@ impl DaemonTools {
                 ctx.trust
             ));
         }
-        // One made for another machine (see `Daemon::call_for_another`) goes no further.
-        let made_here = ctx.action_key.as_deref() != Some(call_id);
-        if let Some(copies) = self.copies.get().filter(|_| made_here) {
-            let key =
-                self.send_message_key(&ctx.session_id, action_id(ctx, call_id), &to, text, &[]);
-            // One a turn here was given to say is said here, though a restart starts the call over.
-            let host = self.host();
-            let handed = host.as_ref().map(|h| h.was_handed(sense, &key));
-            // Files are never handed over.
-            let handed = handed.filter(|_| files.is_empty()).transpose();
-            if handed.map_err(|e| e.to_string())? == Some(true) {
-                return Ok(handed_over(sense, conversation_id, ALREADY_HANDED));
-            }
-            let here = host.is_some_and(|h| h.is_connected(sense));
-            if copies.carries(here, &ctx.session_id, &key, input) {
-                if !files.is_empty() {
-                    return Err(harness_gap(format!(
-                        "sense `{sense}` isn't connected on this machine, and files can't go \
-                         through another one yet; text alone can. Nothing was sent."
-                    )));
-                }
-                return copies
-                    .send_through_another(&ctx.session_id, ctx.trust, &key, input, cancel)
-                    .map_err(|e| e.why);
-            }
-        }
-        let host = self.connected_host(sense)?;
-        let attachments = host
-            .prepare_attachments(&files)
-            .map_err(|e| e.to_string())?;
+        let attachments = if files.is_empty() {
+            Vec::new()
+        } else {
+            self.connected_host(sense)?
+                .prepare_attachments(&files)
+                .map_err(|e| e.to_string())?
+        };
         let idempotency_key = self.send_message_key(
             &ctx.session_id,
             action_id(ctx, call_id),
@@ -772,6 +749,39 @@ impl DaemonTools {
             text,
             &attachments,
         );
+        // One made for another machine (see `Daemon::call_for_another`) goes no further.
+        let made_here = ctx.action_key.as_deref() != Some(call_id);
+        if let Some(copies) = self.copies.get().filter(|_| made_here) {
+            // One a turn here was given to say is said here, though a restart starts the call over.
+            let host = self.host();
+            let handed = host.as_ref().map(|h| h.was_handed(sense, &idempotency_key));
+            let handed = handed.transpose();
+            if handed.map_err(|e| e.to_string())? == Some(true) {
+                return Ok(handed_over(sense, conversation_id, ALREADY_HANDED));
+            }
+            let here = host.is_some_and(|h| h.is_connected(sense));
+            // The files by what they hold, since their paths mean nothing there.
+            let mut input = input.clone();
+            if !attachments.is_empty() {
+                input["attachments"] = attachments
+                    .iter()
+                    .map(|m| json!({"name": m.name, "mime": m.mime, "sha256": m.sha256}))
+                    .collect();
+            }
+            if copies.carries(here, &ctx.session_id, &idempotency_key, &input) {
+                return copies
+                    .send_through_another(
+                        &ctx.session_id,
+                        ctx.trust,
+                        &idempotency_key,
+                        &input,
+                        &attachments,
+                        cancel,
+                    )
+                    .map_err(|e| e.why);
+            }
+        }
+        let host = self.connected_host(sense)?;
         // Another agent also gets what this turn ran before it wrote; a retry, what went first.
         let ran = (self.steering.as_ref())
             .filter(|_| sense == receipts::PEERS)
@@ -857,7 +867,7 @@ impl DaemonTools {
     ) -> String {
         let mut sent = sent_content(to, text);
         for m in attachments {
-            sent.push_str(&format!("\0{}\0{}", m.sha256, m.name));
+            sent.push_str(&sent_file(&m.sha256, &m.name));
         }
         self.call_key("send_message", session_id, call_id, &sent)
     }
@@ -1429,7 +1439,7 @@ impl ToolExecutor for DaemonTools {
             .with_effect(Effect::Write, false),
             ToolDescriptor::new(
                 "send_message",
-                "Send a message through a sense connected on this machine or another of yours. Another one takes up to four minutes, and its receipt says `via`. Files go before the text, by absolute path: images, PDF, plain text, audio or MP4, up to 25 MiB each and 10 per message. `in_reply_to` answers one earlier message inline. In the chat you are answering it replaces your final text, so send the answer with it. The same text to the same chat within 10 minutes is refused. From another session, text alone to a chat with a running turn goes out in or right after that turn (receipt `handed`).",
+                "Send a message through a sense connected on this machine or another of yours. Another one takes up to 4 minutes (7 with files), and its receipt says `via`. Files go before the text, by absolute path: images, PDF, plain text, audio or MP4, up to 25 MiB each and 10 per message. `in_reply_to` answers one earlier message inline. In the chat you are answering it replaces your final text, so send the answer with it. The same text to the same chat within 10 minutes is refused. From another session, text alone to a chat with a running turn goes out in or right after that turn (receipt `handed`).",
                 json!({
                     "type": "object",
                     "required": ["sense", "conversation_id"],
@@ -1704,7 +1714,7 @@ fn retry_key(tool: &str, session_id: &str, call_id: &str, content: &str) -> Stri
     format!("tool:{tool}:{session_id}:{call_id}:{short}")
 }
 
-/// What a `send_message` without files sends, as its idempotency key digests it.
+/// What a `send_message` sends besides its files, as its idempotency key digests it.
 fn sent_content(to: &Destination<'_>, text: &str) -> String {
     let reply = to
         .in_reply_to
@@ -1713,13 +1723,23 @@ fn sent_content(to: &Destination<'_>, text: &str) -> String {
     format!("{}\0{}\0{text}{reply}", to.sense, to.conversation_id)
 }
 
-/// The key `send_message` call `call_id` without files sends under, or `None` when `input` names
-/// no destination.
+/// A file of a message, as the same key digests it.
+fn sent_file(sha256: &str, name: &str) -> String {
+    format!("\0{sha256}\0{name}")
+}
+
+/// The key `send_message` call `call_id` sends under, its files being those `input` names by what
+/// they hold. `None` when `input` names no destination.
 pub(crate) fn sent_key(session_id: &str, call_id: &str, input: &Value) -> Option<String> {
-    let content = sent_content(
+    let mut content = sent_content(
         &destination(input).ok()?,
         input["text"].as_str().unwrap_or_default(),
     );
+    for file in input["attachments"].as_array().into_iter().flatten() {
+        if let (Some(sha256), Some(name)) = (file["sha256"].as_str(), file["name"].as_str()) {
+            content.push_str(&sent_file(sha256, name));
+        }
+    }
     Some(retry_key(
         "send_message",
         session_id,

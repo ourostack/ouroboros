@@ -1237,6 +1237,7 @@ fn dispatch_http(state: &Arc<ServerState>, req: &HttpReq, client: &TcpStream) ->
                     Trust::Family,
                     &idempotency_key,
                     &input,
+                    &[],
                     &CancelToken::new(),
                 ) {
                     Ok(receipt) => {
