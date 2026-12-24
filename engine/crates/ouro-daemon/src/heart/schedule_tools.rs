@@ -507,7 +507,7 @@ impl ScheduleTools {
             } else {
                 "stopped"
             };
-            job = Some(how.to_string()).filter(|_| monitor.wake_on != WakeOn::Event);
+            job = (monitor.wake_on != WakeOn::Event).then(|| how.to_string());
             if let Some(by) = monitors::kept_by(&self.store, &task.body, &monitor) {
                 let copies = copies.ok_or_else(|| {
                     "Not cancelled. This watch belongs to another machine and can't be cancelled \
