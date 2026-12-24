@@ -442,7 +442,7 @@ export function usage(): string {
     "  ouro cancel --session <id> [--agent <name>] [--json]",
     "  ouro approvals [--agent <name>] [--json]",
     "  ouro approvals decide --checkpoint <id> --digest <digest> --why <reason> [--deny] [--session <id>] [--lane <outward|inner>] [--trust <stranger|acquaintance|friend|family>] [--agent <name>] [--dry-run] [--json]",
-    "  ouro models [--agent <name>] [--use <model>] [--lane outward|inner|both] [--provider <provider>] [--json]",
+    "  ouro models [--agent <name>] [--use <model> | --test] [--lane outward|inner|both] [--provider <provider>] [--json]",
     "  ouro senses [--agent <name>] [--pause | --resume] [--json]",
     "  ouro run-turn --message <text> [--session <id>] [--inbound-key <key>] [--lane outward|inner] [--trust stranger|acquaintance|friend|family] [--local] [--agent <name>] [--json]",
     "  ouro friction add --component <what> --severity <level> [--evidence <text>] [--suggested-fix <text>] [--fingerprint <id>] [--agent <name>] <what got in the way>",

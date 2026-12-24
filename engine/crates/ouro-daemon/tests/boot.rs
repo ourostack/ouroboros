@@ -1719,6 +1719,7 @@ fn doctor_names_a_lane_model_its_provider_does_not_offer_and_fails_open_otherwis
 /// how long it waited. The outward lane also falls back to `claude-x`, which has no credential.
 fn lane_probe(
     transport: &Arc<FakeTransport>,
+    wanted: &dyn Fn(ouro_mind::LaneName, &str) -> bool,
 ) -> (
     Vec<ouro_daemon::providers::LaneProbe>,
     Vec<ouro_mind::Diagnostic>,
@@ -1746,6 +1747,7 @@ fn lane_probe(
     let sleeper = Arc::new(RecordingSleeper::advancing(clock.clone()));
     let probes = ouro_daemon::providers::probe_lane_models(
         &Bundle::load(&root).unwrap().agent,
+        wanted,
         &creds,
         transport.clone(),
         clock,
@@ -1758,6 +1760,34 @@ fn lane_probe(
 
 fn limited() -> FakeResponse {
     FakeResponse::new(429, "busy").with_header("retry-after", "1")
+}
+
+/// A probe says a turn goes on to the next model exactly when the failover chain would.
+#[test]
+fn a_silent_model_passes_a_turn_on_exactly_when_the_chain_does() {
+    for error in [
+        ModelError::RateLimited {
+            retry_after_ms: None,
+        },
+        ModelError::Unavailable("down".into()),
+        ModelError::QuotaExhausted("spent".into()),
+        ModelError::UnsupportedModel("gone".into()),
+        ModelError::Invalid("HTTP 401".into()),
+    ] {
+        for fallback in [false, true] {
+            let probe = ouro_daemon::providers::LaneProbe {
+                lane: "outward",
+                provider: "minimax".into(),
+                model: "m1".into(),
+                fallback,
+                answered: Err(ouro_daemon::providers::Unanswered {
+                    why: error.to_string(),
+                    cause: (&error).into(),
+                }),
+            };
+            assert_eq!(probe.turn_goes_on(), error.fails_over(), "{error:?}");
+        }
+    }
 }
 
 /// `doctor --probe`: a model that can't answer, or has no credential, is named with its fix.
@@ -1775,7 +1805,7 @@ fn a_live_lane_probe_asks_each_model_and_names_the_one_that_does_not_answer() {
     transport.push(limited()).push(FakeResponse::sse(
         "data: {\"choices\":[{\"delta\":{\"content\":\"OK\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n",
     ));
-    let (probes, found, waited) = lane_probe(&transport);
+    let (probes, found, waited) = lane_probe(&transport, &|_, _| true);
     let seen: Vec<(&str, &str, bool, bool)> = probes
         .iter()
         .map(|p| (p.lane, p.model.as_str(), p.fallback, p.answered.is_ok()))
@@ -1805,6 +1835,17 @@ fn a_live_lane_probe_asks_each_model_and_names_the_one_that_does_not_answer() {
 }
 
 #[test]
+fn a_live_lane_probe_asks_only_the_lane_and_provider_wanted() {
+    let transport = Arc::new(FakeTransport::new());
+    let (probes, _, _) = lane_probe(&transport, &|lane, provider| {
+        lane == ouro_mind::LaneName::Outward && provider == "anthropic"
+    });
+    let seen: Vec<(&str, &str)> = probes.iter().map(|p| (p.lane, p.model.as_str())).collect();
+    assert_eq!(seen, [("outward", "claude-x")]);
+    assert_eq!(transport.requests().len(), 0, "github-copilot isn't asked");
+}
+
+#[test]
 fn a_copilot_listing_limited_past_a_turns_wait_is_one_finding_that_blames_no_credential() {
     let transport = Arc::new(FakeTransport::new());
     transport
@@ -1819,7 +1860,7 @@ fn a_copilot_listing_limited_past_a_turns_wait_is_one_finding_that_blames_no_cre
                 "model is not accessible via the /chat/completions endpoint",
             ),
         );
-    let (_, found, waited) = lane_probe(&transport);
+    let (_, found, waited) = lane_probe(&transport, &|_, _| true);
     assert_eq!(waited, 90_000);
     assert_eq!(transport.request_count(), 2);
     assert!(
@@ -1857,7 +1898,7 @@ fn a_copilot_listing_limited_past_a_turns_wait_is_one_finding_that_blames_no_cre
 fn a_copilot_listing_rejected_with_401_still_calls_for_a_credential_check() {
     let transport = Arc::new(FakeTransport::new());
     transport.route("/models", FakeResponse::new(401, "unauthorized"));
-    let (_, found, waited) = lane_probe(&transport);
+    let (_, found, waited) = lane_probe(&transport, &|_, _| true);
     assert_eq!(waited, 0);
     assert_eq!(transport.request_count(), 1);
     let d = found

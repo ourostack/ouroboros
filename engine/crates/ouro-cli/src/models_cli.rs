@@ -1,24 +1,344 @@
 //! `ouro-v2 models`: what this agent's own credential can use and what is newer than its lanes;
-//! `--use <model>` moves lanes onto one after it answers a test request on each.
+//! `--use <model>` moves lanes onto one after it answers a test request on each, and `--test`
+//! asks the models the lanes already have.
 
-use crate::ax::{AxRef, OutcomeBuilder, Postcondition};
+use crate::ax::{AxErrorShape, AxRef, EXIT_USAGE, OutcomeBuilder, Postcondition};
 use crate::backup_cli::reply;
 use crate::memory_cli::shell_word;
-use crate::{ExecResult, Parsed, TOOL_NAME, failure, flag, live_client_for, next_step};
-use ouro_daemon::Daemon;
+use crate::{ExecResult, Parsed, TOOL_NAME, failure, flag, has, live_client_for, next_step};
 use ouro_daemon::models::{self, Moved, Newer, Switch, SwitchError};
-use ouro_daemon::providers::ProviderOffer;
+use ouro_daemon::providers::{LaneProbe, ProviderOffer, Silence, provider_settings};
+use ouro_daemon::{Daemon, DaemonError, SYNTHETIC_PROVIDER};
 use ouro_mind::{AgentConfig, LaneName};
 use ouro_providers::{FieldSource, ModelInfo};
 use serde_json::{Value, json};
+use std::collections::BTreeMap;
 use std::path::Path;
 
 const LANES: [LaneName; 2] = [LaneName::Outward, LaneName::Inner];
+/// The providers `ouro auth` and `ouro use` take for an agent on ouro-v2. The engine knows a few
+/// other names, which only `ouro-v2` takes.
+const OURO_PROVIDERS: [&str; 4] = ["anthropic", "openai-codex", "github-copilot", "minimax"];
 
 pub(crate) fn run(p: &Parsed, daemon: &Daemon) -> ExecResult {
-    match flag(p, "use") {
-        Some(model) => switch(p, daemon, model.trim()),
-        None => list(daemon),
+    match (flag(p, "use"), has(p, "test")) {
+        (Some(model), true) => reply(
+            OutcomeBuilder::failed(
+                "models",
+                AxErrorShape {
+                    code: "usage".into(),
+                    exit: EXIT_USAGE,
+                    thing: "--test".into(),
+                    problem: "`--use` already tests the model it moves to; nothing changed".into(),
+                    fix: Some(format!(
+                        "leave out `--test` to move to {model}, or `--use` to test the models the lanes have"
+                    )),
+                    actor: Some("agent-runnable".into()),
+                    valid: None,
+                    detail: None,
+                },
+            ),
+            String::new(),
+        ),
+        (Some(model), false) => switch(p, daemon, model.trim()),
+        (None, true) => test(p, daemon),
+        (None, false) => list(daemon),
+    }
+}
+
+/// `--test`: one short live request to each model in the lanes' chains. A provider none of whose
+/// models answered, or that no lane uses, is asked for its model list, which tells a refused
+/// credential from a model that is gone.
+fn test(p: &Parsed, daemon: &Daemon) -> ExecResult {
+    let agent = &daemon.bundle().agent;
+    let only = flag(p, "provider");
+    if let Some(provider) = only
+        && provider != SYNTHETIC_PROVIDER
+        && !on_v2(provider)
+    {
+        let shape = AxErrorShape {
+            code: "usage".into(),
+            exit: EXIT_USAGE,
+            thing: format!("--provider {provider}"),
+            problem: "ouro-v2 has no such provider; nothing was tested".into(),
+            fix: Some(format!("pick one of: {}", OURO_PROVIDERS.join(", "))),
+            actor: Some("agent-runnable".into()),
+            valid: Some(OURO_PROVIDERS.map(String::from).to_vec()),
+            detail: None,
+        };
+        return reply(OutcomeBuilder::failed("models", shape), String::new());
+    }
+    let lane = flag(p, "lane").filter(|l| *l != "both");
+    let probes = daemon.probe_lane_models(&|l, provider| {
+        lane.is_none_or(|want| want == l.as_str()) && only.is_none_or(|want| want == provider)
+    });
+    let mut silent: Vec<&str> = probes.iter().map(|p| p.provider.as_str()).collect();
+    if probes.is_empty() {
+        silent.extend(only.filter(|p| *p != SYNTHETIC_PROVIDER));
+    }
+    silent.retain(|provider| {
+        !probes
+            .iter()
+            .any(|p| p.provider == *provider && p.answered.is_ok())
+    });
+    silent.sort_unstable();
+    silent.dedup();
+    let listed = silent
+        .into_iter()
+        .map(|provider| {
+            let models = daemon.provider_offer(provider).map(|o| o.models.len());
+            (provider.to_string(), models)
+        })
+        .collect();
+    let unset: Vec<LaneName> = LANES
+        .into_iter()
+        .filter(|l| only.is_none() && lane.is_none_or(|want| want == l.as_str()))
+        .filter(|l| agent.lane(*l).provider.is_none() || agent.lane(*l).model.is_none())
+        .collect();
+    tested(
+        agent,
+        daemon.bundle().root(),
+        &Found {
+            probes,
+            listed,
+            unset,
+            only: only.map(str::to_string),
+        },
+    )
+}
+
+type Listed = BTreeMap<String, Result<usize, String>>;
+
+/// Whether ouro-v2 has this provider; an `agent.json` written for v1 can name others.
+fn on_v2(provider: &str) -> bool {
+    !matches!(
+        provider_settings(provider, ""),
+        Err(DaemonError::UnsupportedProvider(_))
+    )
+}
+
+/// What `--test` learned.
+struct Found {
+    probes: Vec<LaneProbe>,
+    listed: Listed,
+    unset: Vec<LaneName>,
+    /// The one provider asked about, whose models are then all that was tested.
+    only: Option<String>,
+}
+
+/// What the test found: every model answered, one doesn't though its lane (or the provider asked
+/// about) still can (exit 3), or a lane or that provider can't answer at all (exit 1).
+fn tested(agent: &AgentConfig, root: &Path, found: &Found) -> ExecResult {
+    let Found {
+        probes,
+        listed,
+        unset,
+        only,
+    } = found;
+    let fixes = Fixes { root, listed };
+    let mut lines: Vec<String> = Vec::new();
+    for p in probes {
+        lines.push(match &p.answered {
+            Ok(ms) => format!("{}: answered in {ms} ms", which(p)),
+            Err(e) => format!("{}: no answer: {}", which(p), e.why),
+        });
+    }
+    let unused = |provider: &str| !probes.iter().any(|p| p.provider == provider);
+    for (provider, models) in listed {
+        let no_lane = if unused(provider) {
+            "; no tested lane uses it"
+        } else {
+            ""
+        };
+        lines.push(match models {
+            Ok(n) => format!("{provider}: took the credential and lists {n} model(s){no_lane}"),
+            Err(why) => format!("{provider}: could not list its models: {why}{no_lane}"),
+        });
+    }
+
+    // The code and the fix for what can't answer.
+    let mut stuck: Option<(&str, String)> = None;
+    if only.is_some() {
+        let silent = probes.iter().find(|p| p.answered.is_err());
+        if probes.iter().all(|p| p.answered.is_err()) {
+            let refused = listed.iter().find(|(p, r)| unused(p) && r.is_err());
+            stuck = silent
+                .map(|p| fixes.probe(p))
+                .or_else(|| refused.map(|(p, _)| fixes.sign_in(p)))
+                .map(|fix| ("model_unanswered", fix));
+        }
+    } else {
+        for lane in LANES {
+            if unset.contains(&lane) {
+                lines.push(format!("{}: no provider and model are set", lane.as_str()));
+                stuck.get_or_insert_with(|| ("provider_missing", fixes.set(lane.as_str())));
+                continue;
+            }
+            // The built-in synthetic model is never asked, and always answers.
+            if agent.lane(lane).provider.as_deref() == Some(SYNTHETIC_PROVIDER) {
+                continue;
+            }
+            let chain: Vec<&LaneProbe> =
+                probes.iter().filter(|p| p.lane == lane.as_str()).collect();
+            let Some(end) = chain.iter().find(|p| !p.turn_goes_on()).or(chain.first()) else {
+                continue;
+            };
+            if end.answered.is_ok() {
+                continue;
+            }
+            if chain.iter().any(|p| p.answered.is_ok()) {
+                lines.push(format!(
+                    "{}: its turns fail at {}/{}, before the fallback that answered",
+                    lane.as_str(),
+                    end.provider,
+                    end.model
+                ));
+            }
+            stuck.get_or_insert_with(|| ("model_unanswered", fixes.probe(end)));
+        }
+    }
+
+    let data = json!({
+        "lanes": probes.iter().map(|p| json!({
+            "lane": p.lane, "provider": p.provider, "model": p.model, "fallback": p.fallback,
+            "answered_ms": p.answered.as_ref().ok(),
+            "error": p.answered.as_ref().err().map(|e| &e.why),
+            "busy": p.answered.as_ref().is_err_and(|e| e.cause == Silence::Busy),
+        })).collect::<Vec<_>>(),
+        "unset": unset.iter().map(|l| l.as_str()).collect::<Vec<_>>(),
+        "providers": listed.iter().map(|(p, r)| json!({
+            "provider": p, "models": r.as_ref().ok(), "error": r.as_ref().err(),
+        })).collect::<Vec<_>>(),
+    });
+    if lines.is_empty() {
+        let summary = "Nothing to test: the built-in synthetic model needs no provider.";
+        return checked(agent, summary.into(), data, None);
+    }
+    match stuck {
+        Some((code, fix)) => {
+            let mut out = failure("models", code, lines.join("; "), fix);
+            out.data = Some(data);
+            reply(out, String::new())
+        }
+        None => {
+            let silent = probes.iter().find(|p| p.answered.is_err());
+            checked(
+                agent,
+                lines.join("\n"),
+                data,
+                silent.map(|p| fixes.probe(p)),
+            )
+        }
+    }
+}
+
+fn which(p: &LaneProbe) -> String {
+    let fallback = if p.fallback { " fallback" } else { "" };
+    format!("{}{fallback} {}/{}", p.lane, p.provider, p.model)
+}
+
+/// What to do about what a test found, for the agent at `root`.
+struct Fixes<'a> {
+    root: &'a Path,
+    listed: &'a Listed,
+}
+
+impl Fixes<'_> {
+    fn agent(&self) -> String {
+        shell_word(&self.root.file_stem().unwrap_or_default().to_string_lossy())
+    }
+
+    fn set(&self, lane: &str) -> String {
+        format!(
+            "choose one: `ouro use --agent {} --lane {lane} --provider <provider> --model <model>`",
+            self.agent()
+        )
+    }
+
+    /// For a model that didn't answer.
+    fn probe(&self, p: &LaneProbe) -> String {
+        let (agent, provider, lane) = (self.agent(), &p.provider, p.lane);
+        let cause = p.answered.as_ref().err().map(|e| e.cause);
+        let another = |provider: &str| {
+            if p.fallback {
+                format!(
+                    "change that model under providerFallback in {}",
+                    self.root.join("agent.json").display()
+                )
+            } else if provider.starts_with('<') || OURO_PROVIDERS.contains(&provider) {
+                format!(
+                    "`ouro use --agent {agent} --lane {lane} --provider {provider} --model <model>`"
+                )
+            } else {
+                format!(
+                    "`ouro models --agent {agent} --lane {lane} --provider {provider} --use <model>`"
+                )
+            }
+        };
+        match cause {
+            _ if !on_v2(provider) => format!(
+                "ouro-v2 has no provider called {provider}, so move to one of {}: {}",
+                OURO_PROVIDERS.join(", "),
+                another("<provider>")
+            ),
+            Some(Silence::Busy) => format!(
+                "wait and run this again: {provider} is turning requests away, so see what else uses that account and whether the provider reports an outage"
+            ),
+            Some(Silence::OutOfQuota) => format!(
+                "the {provider} account has no quota or credit left: add some or wait for it to renew, or use another provider: {}",
+                another("<provider>")
+            ),
+            Some(Silence::NotBuilt) => self.sign_in(provider),
+            _ if matches!(self.listed.get(provider), Some(Err(_))) => self.sign_in(provider),
+            _ => format!(
+                "the credential works, so pick another model from `ouro models --agent {agent}`: {}",
+                another(provider)
+            ),
+        }
+    }
+
+    fn sign_in(&self, provider: &str) -> String {
+        let command = if OURO_PROVIDERS.contains(&provider) {
+            format!("ouro auth --agent {} --provider {provider}", self.agent())
+        } else {
+            format!(
+                "{TOOL_NAME} auth --bundle {} --provider {provider} --credential-stdin",
+                shell_word(&self.root.display().to_string())
+            )
+        };
+        format!(
+            "if the credential is missing or was turned down, sign in again: `{command}`; otherwise check that this machine is online and the provider is up"
+        )
+    }
+}
+
+fn checked(agent: &AgentConfig, text: String, data: Value, fix: Option<String>) -> ExecResult {
+    let headline = text.replace('\n', "; ");
+    let mut out = OutcomeBuilder::done("models", headline);
+    out.target = Some(AxRef {
+        kind: "agent".into(),
+        id: agent.name.clone(),
+        name: None,
+    });
+    out.postcondition = Postcondition {
+        checked: true,
+        holds: Some(true),
+        how: "sent each model one short request with this agent's own stored credential".into(),
+    };
+    out.findings = fix.is_some();
+    out.data = Some(data);
+    let text = match fix {
+        Some(fix) => {
+            if let Some(data) = out.data.as_mut() {
+                data["fix"] = json!(fix);
+            }
+            format!("{text}\nIt can still answer. Fix: {fix}")
+        }
+        None => text,
+    };
+    ExecResult::Outcome {
+        outcome: Box::new(out),
+        text,
     }
 }
 
@@ -450,13 +770,13 @@ fn code_and_fix(error: &SwitchError, root: &Path, asked: &Switch) -> (&'static s
             format!("pick one it lists: `{TOOL_NAME} models --bundle {bundle}`"),
         ),
         SwitchError::NoCredential { provider } => {
-            // The providers `ouro auth` takes for an agent on ouro-v2 (V2_PROVIDERS in cli-exec.ts).
-            let sign_in = match provider.as_str() {
-                "anthropic" | "openai-codex" | "github-copilot" | "minimax" => format!(
+            let sign_in = if OURO_PROVIDERS.contains(&provider.as_str()) {
+                format!(
                     "sign in with `ouro auth --agent {} --provider {provider}`, or ",
                     shell_word(&root.file_stem().unwrap_or_default().to_string_lossy())
-                ),
-                _ => String::new(),
+                )
+            } else {
+                String::new()
             };
             (
                 "credential_required",
@@ -589,5 +909,240 @@ mod tests {
             fix(&[LaneName::Inner]).contains("--use MiniMax-M2.5 --lane inner --provider minimax`")
         );
         assert!(fix(&LANES).contains("--lane both --provider minimax`"));
+    }
+
+    fn asked(
+        lane: &'static str,
+        provider: &str,
+        fallback: bool,
+        answered: Result<u64, Silence>,
+    ) -> LaneProbe {
+        LaneProbe {
+            lane,
+            provider: provider.into(),
+            model: "m1".into(),
+            fallback,
+            answered: answered.map_err(|cause| ouro_daemon::providers::Unanswered {
+                why: "its own words".into(),
+                cause,
+            }),
+        }
+    }
+
+    type Listing<'a> = (&'a str, Result<usize, &'a str>);
+
+    /// The exit code, what a person reads, and the outcome as JSON.
+    fn result(
+        probes: &[LaneProbe],
+        listed: &[Listing],
+        unset: &[LaneName],
+        only: Option<&str>,
+    ) -> (i32, String, Value) {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("agent.json"), r#"{"version":2}"#).unwrap();
+        let agent = ouro_mind::Bundle::load(dir.path()).unwrap().agent;
+        let found = Found {
+            probes: probes.to_vec(),
+            listed: listed
+                .iter()
+                .map(|(p, r)| ((*p).to_string(), r.map_err(str::to_string)))
+                .collect(),
+            unset: unset.to_vec(),
+            only: only.map(str::to_string),
+        };
+        match tested(&agent, Path::new("/b/ada.ouro"), &found) {
+            ExecResult::Outcome { outcome, text } => (outcome.exit_code(), text, outcome.to_json()),
+            _ => panic!("not an outcome"),
+        }
+    }
+
+    #[test]
+    fn a_test_says_which_models_answered() {
+        let (exit, text, _) = result(
+            &[
+                asked("outward", "anthropic", false, Ok(812)),
+                asked("inner", "minimax", false, Ok(90)),
+            ],
+            &[],
+            &[],
+            None,
+        );
+        assert_eq!(exit, 0, "{text}");
+        assert_eq!(
+            text,
+            "outward anthropic/m1: answered in 812 ms\ninner minimax/m1: answered in 90 ms"
+        );
+    }
+
+    #[test]
+    fn a_dead_fallback_is_a_finding_while_its_lane_still_answers() {
+        let (exit, text, _) = result(
+            &[
+                asked("outward", "anthropic", false, Ok(812)),
+                asked("outward", "minimax", true, Err(Silence::NotOffered)),
+            ],
+            &[("minimax", Ok(4))],
+            &[],
+            None,
+        );
+        assert_eq!(exit, 3, "{text}");
+        assert!(text.contains("It can still answer"), "{text}");
+        assert!(text.contains("providerFallback in "), "{text}");
+        assert!(!text.contains("sign in"), "{text}");
+    }
+
+    #[test]
+    fn a_working_fallback_counts_only_when_a_turn_would_reach_it() {
+        let behind = |cause| {
+            result(
+                &[
+                    asked("outward", "anthropic", false, Err(cause)),
+                    asked("outward", "minimax", true, Ok(90)),
+                ],
+                &[("anthropic", Err("401"))],
+                &[],
+                None,
+            )
+        };
+        for cause in [Silence::Refused, Silence::NotBuilt] {
+            let (exit, text, _) = behind(cause);
+            assert_eq!(exit, 1, "{cause:?}: {text}");
+            assert!(
+                text.contains("fail at anthropic/m1, before the fallback that answered"),
+                "{text}"
+            );
+            assert!(
+                text.contains("ouro auth --agent ada --provider anthropic`"),
+                "{text}"
+            );
+        }
+        for cause in [Silence::Busy, Silence::OutOfQuota, Silence::NotOffered] {
+            let (exit, text, _) = behind(cause);
+            assert_eq!(exit, 3, "{cause:?}: {text}");
+        }
+        // A fallback with no credential is left out of the chain, so the next one is reached.
+        let (exit, text, _) = result(
+            &[
+                asked("outward", "anthropic", false, Err(Silence::Busy)),
+                asked("outward", "openai-codex", true, Err(Silence::NotBuilt)),
+                asked("outward", "minimax", true, Ok(90)),
+            ],
+            &[("openai-codex", Err("none is stored"))],
+            &[],
+            None,
+        );
+        assert_eq!(exit, 3, "{text}");
+    }
+
+    #[test]
+    fn a_lane_that_cannot_answer_fails_with_the_command_that_fixes_that_cause() {
+        let inner = |cause, listed: &[Listing]| {
+            result(
+                &[asked("inner", "anthropic", false, Err(cause))],
+                listed,
+                &[],
+                None,
+            )
+        };
+        let (exit, text, v) = inner(Silence::NotOffered, &[("anthropic", Ok(9))]);
+        assert_eq!(exit, 1, "{text}");
+        assert_eq!(v["error"]["code"], "model_unanswered", "{v}");
+        assert!(
+            text.contains("ouro use --agent ada --lane inner --provider anthropic --model"),
+            "{text}"
+        );
+
+        let (exit, text, _) = inner(Silence::Refused, &[("anthropic", Err("401"))]);
+        assert_eq!(exit, 1, "{text}");
+        assert!(text.contains("ouro auth --agent ada --provider anthropic`"));
+
+        let (exit, text, _) = inner(Silence::Busy, &[("anthropic", Err("429"))]);
+        assert_eq!(exit, 1, "{text}");
+        assert!(text.contains("wait and run this again"), "{text}");
+        assert!(!text.contains("sign in"), "{text}");
+
+        let (exit, text, _) = inner(Silence::OutOfQuota, &[("anthropic", Ok(9))]);
+        assert_eq!(exit, 1, "{text}");
+        assert!(text.contains("no quota or credit left"), "{text}");
+        assert!(text.contains("--lane inner --provider <provider>"));
+    }
+
+    #[test]
+    fn a_provider_only_v1_has_is_replaced_instead_of_signed_in_to() {
+        let azure = [asked("outward", "azure", false, Err(Silence::NotBuilt))];
+        let (exit, text, _) = result(&azure, &[("azure", Err("none is stored"))], &[], None);
+        assert_eq!(exit, 1, "{text}");
+        assert!(text.contains("--lane outward --provider <provider>"));
+        assert!(!text.contains("sign in"), "{text}");
+    }
+
+    #[test]
+    fn the_fix_is_for_the_lane_that_cannot_answer() {
+        let fallback_gone = [
+            asked("outward", "anthropic", false, Ok(812)),
+            asked("outward", "minimax", true, Err(Silence::NotOffered)),
+        ];
+        let mut probes = fallback_gone.to_vec();
+        probes.push(asked("inner", "anthropic", false, Err(Silence::Busy)));
+        let (exit, text, _) = result(&probes, &[("minimax", Ok(4))], &[], None);
+        assert_eq!(exit, 1, "{text}");
+        assert!(!text.contains("providerFallback"), "{text}");
+
+        let unset = [LaneName::Inner];
+        let (exit, text, v) = result(&fallback_gone, &[("minimax", Ok(4))], &unset, None);
+        assert_eq!(exit, 1, "{text}");
+        assert_eq!(v["error"]["code"], "provider_missing", "{v}");
+        assert!(text.contains("ouro use --agent ada --lane inner"), "{text}");
+    }
+
+    #[test]
+    fn asking_about_one_provider_judges_only_that_provider() {
+        let retired_in_one_lane = [
+            asked("outward", "anthropic", false, Ok(812)),
+            asked("inner", "anthropic", true, Err(Silence::NotOffered)),
+        ];
+        let (exit, text, _) = result(&retired_in_one_lane, &[], &[], Some("anthropic"));
+        assert_eq!(exit, 3, "{text}");
+        let (exit, text, _) = result(&retired_in_one_lane[1..], &[], &[], Some("anthropic"));
+        assert_eq!(exit, 1, "{text}");
+    }
+
+    #[test]
+    fn a_provider_no_lane_uses_is_tested_by_its_model_list() {
+        let ask = |provider, listed| result(&[], &[(provider, listed)], &[], Some(provider));
+        let (exit, text, _) = ask("minimax", Ok(4));
+        assert_eq!(exit, 0, "{text}");
+        assert_eq!(
+            text,
+            "minimax: took the credential and lists 4 model(s); no tested lane uses it"
+        );
+        let (exit, text, _) = ask("minimax", Err("401"));
+        assert_eq!(exit, 1, "{text}");
+        assert!(text.contains("ouro auth --agent ada --provider minimax`"));
+        // `ouro auth` doesn't take a name only the engine knows.
+        let (_, text, _) = ask("openai", Err("401"));
+        assert!(text.contains("ouro-v2 auth --bundle "), "{text}");
+    }
+
+    #[test]
+    fn a_lane_with_no_model_is_named_with_the_command_that_sets_one() {
+        let unset = [LaneName::Outward];
+        let (exit, _, _) = result(
+            &[asked("inner", "minimax", false, Ok(90))],
+            &[],
+            &unset,
+            None,
+        );
+        assert_eq!(
+            exit, 1,
+            "the lane that answers doesn't hide the one with no model"
+        );
+        let (exit, text, v) = result(&[], &[], &unset, None);
+        assert_eq!(exit, 1, "{text}");
+        assert_eq!(v["error"]["code"], "provider_missing", "{v}");
+        assert!(
+            text.contains("ouro use --agent ada --lane outward"),
+            "{text}"
+        );
     }
 }

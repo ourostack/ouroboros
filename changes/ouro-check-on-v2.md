@@ -1,0 +1,1 @@
+- `ouro auth verify` and `ouro check` now test an ouro-v2 agent's models with the credential it uses, and say what to run when one doesn't answer. Before, they tested the vault's copy, so a working OpenAI API key was reported as failing. `ouro models --test` tests every model in both lanes at once.
