@@ -4,11 +4,9 @@ import { afterEach, beforeAll, describe, expect, it } from "vitest"
 import { ready, didKeyIdentityFromEd25519, type DidKeyIdentity, type Sodium } from "@ouro.bot/friends/a2a-client"
 import { FileFriendStore, upsertAgentPeer, type FriendRecord, type TrustLevel } from "@ouro.bot/friends"
 import { createTmpBundle, type TmpBundleHandle } from "../test-helpers/tmpdir-bundle"
-import { startFakeRelay, type FakeRelay } from "../test-helpers/fake-relay"
 import { startA2AServer, type A2AServerHandle } from "../../a2a/server"
 import { pushOutboxes } from "../../a2a/outbox-push"
 import { FileOutboxStore, OUTBOX_MAX_BODY_CHARS } from "../../a2a/outbox-store"
-import { writeRelayContact } from "../../a2a/relay-contacts"
 import { cacheMachineRuntimeCredentialConfig } from "../../heart/runtime-credentials"
 import { a2aPeerSessionId } from "../../a2a/config"
 import { loadSession } from "../../mind/context"
@@ -17,18 +15,11 @@ import { deliverToAgentPeer } from "../../repertoire/tools-a2a"
 let sodium: Sodium
 let tmp: TmpBundleHandle | null = null
 let server: A2AServerHandle | null = null
-let relay: FakeRelay | null = null
 beforeAll(async () => { sodium = await ready() })
 afterEach(async () => {
   await server?.close(); server = null
-  await relay?.close(); relay = null
   tmp?.cleanup(); tmp = null
 })
-
-async function registerAtRelay(fake: FakeRelay, did: string): Promise<{ url: string; handle: string; sendCredential: string }> {
-  const response = await fetch(`${fake.url}/register`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ handle: "peer-inbox", did, agentCard: {} }) })
-  return { url: fake.url, handle: "peer-inbox", sendCredential: (await response.json() as { sendCredential: string }).sendCredential }
-}
 
 function identity(seed = sodium.randombytes_buf(32)): DidKeyIdentity & { seed: string } {
   const pair = sodium.crypto_sign_seed_keypair(seed)
@@ -83,16 +74,6 @@ describe("send_message to an agent friend", () => {
     expect(new FileOutboxStore(tmp!.agentRoot).list(peer.id).entries).toEqual([])
     expect(answeredIn(recipient.did)).toBeUndefined()
     other.cleanup()
-  })
-
-  it("says it is waiting at the relay when the peer is offline", async () => {
-    const recipient = identity()
-    relay = await startFakeRelay()
-    const { send } = await sender("goes-to-relay", recipient.did, "family", "http://127.0.0.1:1/a2a")
-    writeRelayContact(tmp!.agentRoot, { did: recipient.did, fetchedAt: new Date().toISOString(), contact: await registerAtRelay(relay, recipient.did) })
-    const result = await send()
-    expect(result.status).toBe("forwarded")
-    expect(result.detail).toContain("queued at Slugger's relay")
   })
 
   it("keeps a message for a peer that is down, and delivers it once the peer is back", async () => {

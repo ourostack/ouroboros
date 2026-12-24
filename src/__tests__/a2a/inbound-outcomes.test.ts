@@ -1,16 +1,14 @@
 import { afterEach, beforeAll, describe, expect, it, vi } from "vitest"
 import * as fs from "node:fs"
+import * as http from "node:http"
 import * as path from "node:path"
 import { ready, didKeyIdentityFromEd25519, sealEnvelope, wrapInDataPart, type DidKeyIdentity, type Sodium } from "@ouro.bot/friends/a2a-client"
 import { FileFriendStore, upsertAgentPeer } from "@ouro.bot/friends"
 import { createTmpBundle, type TmpBundleHandle } from "../test-helpers/tmpdir-bundle"
-import { startFakeRelay, type FakeRelay } from "../test-helpers/fake-relay"
 import { startA2AServer, type A2AServerHandle, type A2ATurnRunner, type A2ATurnRunnerInput } from "../../a2a/server"
-import { relaySend } from "../../a2a/relay-client"
 import { openChatMessage, sealChatMessage } from "../../a2a/sealed-chat"
 import { FileA2ATaskStore } from "../../a2a/task-store"
 import * as nervesRuntime from "../../nerves/runtime"
-import type { RelayConfig, RelayConfigStore } from "../../a2a/relay-inbox"
 import type { A2AIdentity } from "../../a2a/identity"
 import type { A2AJsonRpcResponse, A2ATask } from "../../a2a/types"
 import { openInboundJournal, readInboundOutcome } from "../../senses/inbound-journal"
@@ -20,7 +18,7 @@ import * as net from "node:net"
 
 // Every A2A inbound is written down before its turn runs and ends in exactly one recorded outcome: answered,
 // a visible failure, or canceled. A process that dies mid-turn leaves it pending, and the next process replays
-// a relayed message or records why a direct one can't be answered.
+// an accepted message (one whose sender did not wait) or records why a direct one can't be answered.
 
 let sodium: Sodium
 const bundles: TmpBundleHandle[] = []
@@ -78,10 +76,10 @@ function outcomes(agentRoot: string): Array<{ outcome: string; attempts: number;
   return fs.readdirSync(dir).map((name) => JSON.parse(fs.readFileSync(path.join(dir, name), "utf-8")) as { outcome: string; attempts: number; detail?: string })
 }
 
-/** Leave a relayed message pending in the journal, as a process that died mid-turn would. */
-function journalRelayed(agentRoot: string, id: string, extra: Record<string, unknown> = {}): void {
+/** Leave an accepted message pending in the journal, as a process that died mid-turn would. */
+function journalAccepted(agentRoot: string, id: string, extra: Record<string, unknown> = {}): void {
   openInboundJournal(agentRoot, "a2a").record(id, {
-    origin: "relay",
+    origin: "accepted",
     responseStyle: "legacy",
     taskId: `task-${id}`,
     accessTokenHash: `hash-${id}`,
@@ -305,8 +303,8 @@ describe("A2A inbound outcomes", () => {
 
   it("keeps replaying the other pending messages when one of them throws, and counts the attempt", async () => {
     const tmp = bundle("a2a-outcome-replay-isolated")
-    journalRelayed(tmp.agentRoot, "first")
-    journalRelayed(tmp.agentRoot, "second")
+    journalAccepted(tmp.agentRoot, "first")
+    journalAccepted(tmp.agentRoot, "second")
     const get = vi.spyOn(FileA2ATaskStore.prototype, "get").mockImplementationOnce(() => { throw new Error("corrupt task file") })
     const nerves = vi.spyOn(nervesRuntime, "emitNervesEvent")
     const turns: string[] = []
@@ -324,9 +322,23 @@ describe("A2A inbound outcomes", () => {
     expect(openInboundJournal(tmp.agentRoot, "a2a").pending()).toEqual([expect.objectContaining({ id: "first", attempts: 1 })])
   })
 
+  it("runs a pending message an older version journaled from its relay inbox, and one that used its attempts is failed", async () => {
+    const tmp = bundle("a2a-outcome-old-relay-entry")
+    journalAccepted(tmp.agentRoot, "from-the-relay", { origin: "relay" })
+    journalAccepted(tmp.agentRoot, "tried-out", { origin: "relay" })
+    for (let attempt = 0; attempt < 3; attempt += 1) openInboundJournal(tmp.agentRoot, "a2a").beginAttempt("tried-out")
+    const turns: string[] = []
+    const server = await start({ agentName: tmp.agentName, agentRoot: tmp.agentRoot, port: 0, turnRunner: async (input) => { turns.push(input.message); return { response: "ok" } } })
+    await server.replayed
+    expect(turns).toEqual(["from-the-relay"])
+    expect(readInboundOutcome(tmp.agentRoot, "a2a", "from-the-relay")).toMatchObject({ outcome: "answered" })
+    expect(readInboundOutcome(tmp.agentRoot, "a2a", "tried-out")).toMatchObject({ outcome: "failed", detail: expect.stringContaining("3 attempts") })
+    expect(pendingIds(tmp.agentRoot)).toEqual([])
+  })
+
   it("does not run a pending message again when its journal says only that part of the reply went out", async () => {
     const tmp = bundle("a2a-outcome-spoke-legacy")
-    journalRelayed(tmp.agentRoot, "spoke-without-records")
+    journalAccepted(tmp.agentRoot, "spoke-without-records")
     openInboundJournal(tmp.agentRoot, "a2a").markSpoke("spoke-without-records")
     const turns: A2ATurnRunnerInput[] = []
     const server = await start({ agentName: tmp.agentName, agentRoot: tmp.agentRoot, port: 0, turnRunner: async (input) => { turns.push(input); return { response: "again" } } })
@@ -337,7 +349,7 @@ describe("A2A inbound outcomes", () => {
 
   it("does not run a delegated command again after a restart, and records why", async () => {
     const tmp = bundle("a2a-outcome-replay-delegated")
-    journalRelayed(tmp.agentRoot, "delegated", { verifiedChat: { did: "did:key:z6Mkpeer", friendId: "friend-1", onBehalfOf: "principal", issuedAt: "2026-11-22T00:00:00.000Z" } })
+    journalAccepted(tmp.agentRoot, "delegated", { verifiedChat: { did: "did:key:z6Mkpeer", friendId: "friend-1", onBehalfOf: "principal", issuedAt: "2026-11-22T00:00:00.000Z" } })
     const turns: A2ATurnRunnerInput[] = []
     const next = await start({ agentName: tmp.agentName, agentRoot: tmp.agentRoot, port: 0, turnRunner: async (input) => { turns.push(input); return { response: "unused" } } })
     await next.replayed
@@ -350,7 +362,7 @@ describe("A2A inbound outcomes", () => {
     ["TASK_STATE_CANCELED", "canceled"],
   ])("settles a pending message whose task already reached %s instead of running it again", async (state, outcome) => {
     const tmp = bundle(`a2a-outcome-replay-${outcome}`)
-    journalRelayed(tmp.agentRoot, "finished")
+    journalAccepted(tmp.agentRoot, "finished")
     new FileA2ATaskStore(tmp.agentRoot).put({ id: "task-finished", contextId: "default", status: { state: state as A2ATask["status"]["state"], timestamp: new Date().toISOString() }, history: [] }, "a2a-task-token:hash-finished")
     const turns: A2ATurnRunnerInput[] = []
     const next = await start({ agentName: tmp.agentName, agentRoot: tmp.agentRoot, port: 0, turnRunner: async (input) => { turns.push(input); return { response: "again" } } })
@@ -361,8 +373,8 @@ describe("A2A inbound outcomes", () => {
 
   it("stops replaying when the server shuts down, and spends no attempt on what it did not finish", async () => {
     const tmp = bundle("a2a-outcome-replay-shutdown")
-    journalRelayed(tmp.agentRoot, "first")
-    journalRelayed(tmp.agentRoot, "second")
+    journalAccepted(tmp.agentRoot, "first")
+    journalAccepted(tmp.agentRoot, "second")
     const held = heldTurn()
     const server = await startA2AServer({ agentName: tmp.agentName, agentRoot: tmp.agentRoot, port: 0, turnRunner: held.runner })
     expect((await held.started).message).toBe("first")
@@ -373,8 +385,8 @@ describe("A2A inbound outcomes", () => {
 
   it("skips a left-over message that was settled while the replay worked through the ones before it", async () => {
     const tmp = bundle("a2a-outcome-replay-settled-meanwhile")
-    journalRelayed(tmp.agentRoot, "first")
-    journalRelayed(tmp.agentRoot, "second")
+    journalAccepted(tmp.agentRoot, "first")
+    journalAccepted(tmp.agentRoot, "second")
     const held = heldTurn()
     const turns: string[] = []
     const server = await start({ agentName: tmp.agentName, agentRoot: tmp.agentRoot, port: 0, turnRunner: async (input) => { turns.push(input.message); return held.runner(input) } })
@@ -481,29 +493,14 @@ describe("A2A inbound outcomes", () => {
   })
 })
 
-describe("A2A relayed inbound outcomes", () => {
+describe("A2A accepted inbound outcomes", () => {
   function seededIdentity(): A2AIdentity & DidKeyIdentity {
     const seedBytes = sodium.randombytes_buf(32)
     const kp = sodium.crypto_sign_seed_keypair(seedBytes)
     return { ...didKeyIdentityFromEd25519({ sodium, ed25519Pub: kp.publicKey, ed25519Priv: kp.privateKey }), seed: Buffer.from(seedBytes).toString("base64url") }
   }
 
-  function memoryRelayConfig(initial: RelayConfig): RelayConfigStore & { current: RelayConfig } {
-    const holder = {
-      current: { ...initial },
-      async read() { return structuredClone(holder.current) },
-      async write(patch: Partial<Record<keyof RelayConfig, unknown>>) {
-        const next: Record<string, unknown> = { ...holder.current, ...patch }
-        for (const key of Object.keys(next)) if (next[key] === undefined) delete next[key]
-        holder.current = next as RelayConfig
-      },
-    }
-    return holder
-  }
-
-  async function relayedPeer(name: string) {
-    const relay: FakeRelay = await startFakeRelay()
-    closers.push(() => relay.close())
+  async function acceptingPeer(name: string) {
     const peerBundle = bundle(name)
     const sender = seededIdentity()
     const peer = seededIdentity()
@@ -511,51 +508,41 @@ describe("A2A relayed inbound outcomes", () => {
     await upsertAgentPeer(peerFriends, { name: "Sender", agentId: sender.did, trustLevel: "family", a2a: { did: sender.did, agentId: sender.did, endpointUrl: "https://sender.example/a2a" } })
     const senderOnPeer = (await peerFriends.findByExternalId("a2a-agent", sender.did))!
     await peerFriends.put(senderOnPeer.id, { ...senderOnPeer, admissionState: "active" })
-    const relayConfig = memoryRelayConfig({ url: relay.url, inviteToken: "invite-1" })
-    const startPeer = async (turnRunner: A2ATurnRunner): Promise<A2AServerHandle> => {
-      const server = await startA2AServer({
-        agentName: peerBundle.agentName, agentRoot: peerBundle.agentRoot, port: 0, identity: peer, turnRunner,
-        relay: { config: relayConfig, intervalMs: 60 * 60_000 },
-      })
-      return server
-    }
-    const queue = async () => {
-      const registration = relayConfig.current.registration!
+    const startPeer = (turnRunner: A2ATurnRunner): Promise<A2AServerHandle> =>
+      startA2AServer({ agentName: peerBundle.agentName, agentRoot: peerBundle.agentRoot, port: 0, identity: peer, turnRunner })
+    const accepted = (message: unknown) => ({ message, configuration: { returnImmediately: true } })
+    /** A sealed share whose sender asks to be answered once it is taken, as SendMessage params. */
+    const share = () => {
       const sealed = sealEnvelope({ sodium, envelope: { subject: { missionKey: `dm:${sender.did}:${peer.did}`, title: "Direct message" }, fromAgentId: sender.did, intent: "offer", note: "hello", issuedAt: new Date().toISOString() }, friendsKind: "coordination", fromIdentity: sender, recipientDid: peer.did, recipientX25519Pub: peer.x25519Pub })
-      await relaySend({ url: relay.url, handle: registration.handle, sendCredential: registration.sendCredential, message: wrapInDataPart({ sealedEnvelope: sealed, recipientDid: peer.did }) })
+      return accepted(wrapInDataPart({ sealedEnvelope: sealed, recipientDid: peer.did }))
     }
-    const queueChat = async (text: string) => {
-      const registration = relayConfig.current.registration!
+    /** Send one, and check that the sender was answered before the turn ended. */
+    const send = async (server: A2AServerHandle, params: unknown) => {
+      expect(taskOf(await postRpc(server, "SendMessage", params)).status.state).toBe("TASK_STATE_WORKING")
+    }
+    const sendChat = (server: A2AServerHandle, text: string) => {
       const chat = sealChatMessage({ sodium, from: sender, recipientDid: peer.did, recipientEd25519Pub: peer.ed25519Pub, text, conversationId: "chat-1" })
-      await relaySend({ url: relay.url, handle: registration.handle, sendCredential: registration.sendCredential, message: { messageId: `chat-${text}`, parts: chat.parts } })
+      return send(server, accepted({ messageId: `chat-${text}`, parts: chat.parts }))
     }
-    /** Queue a chat while offline, then let a process verify it and die in its turn. */
+    /** Take a chat, then die in its turn. */
     const crashMidChat = async (text: string): Promise<string> => {
-      const registering = await startPeer(async () => ({ response: "unused" }))
-      await registering.relay!.ready
-      await registering.close()
-      await queueChat(text)
       const crashed = await startPeer(() => new Promise(() => undefined))
       closers.push(() => crashed.close())
-      await vi.waitFor(() => expect(pendingIds(peerBundle.agentRoot)).toHaveLength(1))
-      crashed.relay!.stop()
+      await sendChat(crashed, text)
       return pendingIds(peerBundle.agentRoot)[0]!
     }
-    return { relay, peerBundle, peerFriends, relayConfig, startPeer, queue, queueChat, crashMidChat, sender, peer }
+    return { peerBundle, peerFriends, startPeer, share, send, sendChat, crashMidChat, sender, peer }
   }
 
   it("records a failure when a message fails before its turn could start", async () => {
-    const setup = await relayedPeer("a2a-outcome-pre-turn-throw")
-    const registering = await setup.startPeer(async () => ({ response: "unused" }))
-    await registering.relay!.ready
-    await registering.close()
-    await setup.queueChat("hello")
+    const setup = await acceptingPeer("a2a-outcome-pre-turn-throw")
     const registry = vi.spyOn(relationshipAuthorization, "loadRelationshipCapabilityRegistry").mockReturnValue({} as never)
     const evaluator = vi.spyOn(relationshipAuthorization, "createRelationshipAuthorizationEvaluator").mockImplementation(() => { throw new Error("registry unreadable") })
     const turns: A2ATurnRunnerInput[] = []
     try {
       const server = await setup.startPeer(async (input) => { turns.push(input); return { response: "unused" } })
       closers.push(() => server.close())
+      await setup.sendChat(server, "hello")
       await vi.waitFor(() => expect(outcomes(setup.peerBundle.agentRoot)).toEqual([expect.objectContaining({ outcome: "failed", detail: "registry unreadable" })]))
     } finally {
       registry.mockRestore()
@@ -565,9 +552,8 @@ describe("A2A relayed inbound outcomes", () => {
     expect(pendingIds(setup.peerBundle.agentRoot)).toEqual([])
   }, 30_000)
 
-
-  it("replays a relayed chat at the next start as the verified sender, and seals the reply to it", async () => {
-    const setup = await relayedPeer("a2a-outcome-chat-replay")
+  it("replays an accepted chat at the next start as the verified sender, and seals the reply to it", async () => {
+    const setup = await acceptingPeer("a2a-outcome-chat-replay")
     const inboundId = await setup.crashMidChat("are you there?")
 
     const turns: A2ATurnRunnerInput[] = []
@@ -594,8 +580,8 @@ describe("A2A relayed inbound outcomes", () => {
     expect(sealed.parts.filter((part) => part.kind !== "data")).toEqual([])
   })
 
-  it("records a pending relayed chat as failed when its sender's friend record is gone", async () => {
-    const setup = await relayedPeer("a2a-outcome-chat-unfriended")
+  it("records a pending accepted chat as failed when its sender's friend record is gone", async () => {
+    const setup = await acceptingPeer("a2a-outcome-chat-unfriended")
     const inboundId = await setup.crashMidChat("hello")
     const senderOnPeer = (await setup.peerFriends.findByExternalId("a2a-agent", setup.sender.did))!
     await setup.peerFriends.delete(senderOnPeer.id)
@@ -608,8 +594,8 @@ describe("A2A relayed inbound outcomes", () => {
     expect(readInboundOutcome(setup.peerBundle.agentRoot, "a2a", inboundId)).toMatchObject({ outcome: "failed", detail: expect.stringContaining("friend record") })
   }, 30_000)
 
-  it("records a pending relayed chat as failed when the agent comes back without its A2A identity", async () => {
-    const setup = await relayedPeer("a2a-outcome-chat-no-identity")
+  it("records a pending accepted chat as failed when the agent comes back without its A2A identity", async () => {
+    const setup = await acceptingPeer("a2a-outcome-chat-no-identity")
     const inboundId = await setup.crashMidChat("hello")
 
     const next = await start({ agentName: setup.peerBundle.agentName, agentRoot: setup.peerBundle.agentRoot, port: 0, turnRunner: async () => ({ response: "unused" }) })
@@ -617,43 +603,31 @@ describe("A2A relayed inbound outcomes", () => {
     expect(readInboundOutcome(setup.peerBundle.agentRoot, "a2a", inboundId)).toMatchObject({ outcome: "failed", detail: expect.stringContaining("A2A identity") })
   }, 30_000)
 
-  it("replays a relayed message whose process died mid-turn at the next start, counting the attempt", async () => {
-    const setup = await relayedPeer("a2a-outcome-crash-relay")
-    // Register the inbox, then go offline so the message waits at the relay.
-    const registering = await setup.startPeer(async () => ({ response: "unused" }))
-    await registering.relay!.ready
-    await registering.close()
-    await setup.queue()
+  it("replays an accepted message whose process died mid-turn at the next start, counting the attempt", async () => {
+    const setup = await acceptingPeer("a2a-outcome-crash-accepted")
 
-    // The next process verifies it and hangs in the turn: it dies before acking or answering.
+    // The first process takes it and hangs in the turn: it dies before answering.
     const crashed = await setup.startPeer(() => new Promise(() => undefined))
     closers.push(() => crashed.close())
-    await vi.waitFor(() => expect(pendingIds(setup.peerBundle.agentRoot)).toHaveLength(1))
+    await setup.send(crashed, setup.share())
     const [inboundId] = pendingIds(setup.peerBundle.agentRoot)
-    crashed.relay!.stop()
 
     const turns: A2ATurnRunnerInput[] = []
     const next = await setup.startPeer(async (input) => { turns.push(input); return { response: "got it" } })
     closers.push(() => next.close())
     await next.replayed
-    await next.relay!.ready
-    // Run once from the journal; the relay's copy is refused as a replay and acked, not run twice.
     expect(turns.map((turn) => turn.message)).toEqual([`[a2a] received coordination (seeded) from ${setup.sender.did}`])
     expect(readInboundOutcome(setup.peerBundle.agentRoot, "a2a", inboundId!)).toMatchObject({ outcome: "answered", attempts: 2 })
-    expect(setup.relay.inbox.get(setup.relayConfig.current.registration!.handle)).toEqual([])
   }, 30_000)
 
-  it("keeps a relayed message pending, without using up its attempts, when shutdown stops its turn", async () => {
-    const setup = await relayedPeer("a2a-outcome-relay-shutdowns")
-    const registering = await setup.startPeer(async () => ({ response: "unused" }))
-    await registering.relay!.ready
-    await registering.close()
-    await setup.queue()
+  it("keeps an accepted message pending, without using up its attempts, when shutdown stops its turn", async () => {
+    const setup = await acceptingPeer("a2a-outcome-accepted-shutdowns")
 
     // Four processes in a row are shut down cleanly mid-turn: restarts alone never use up a message.
     for (let restart = 1; restart <= 4; restart += 1) {
       const held = heldTurn()
       const server = await setup.startPeer(held.runner)
+      if (restart === 1) await setup.send(server, setup.share())
       await held.started
       await server.close()
       expect(openInboundJournal(setup.peerBundle.agentRoot, "a2a").pending().map((entry) => entry.attempts)).toEqual([0])
@@ -666,19 +640,15 @@ describe("A2A relayed inbound outcomes", () => {
     expect(readInboundOutcome(setup.peerBundle.agentRoot, "a2a", inboundId!)).toMatchObject({ outcome: "answered", attempts: 1 })
   }, 30_000)
 
-  it("records a relayed message as failed once processes have died in its turn three times", async () => {
-    const setup = await relayedPeer("a2a-outcome-relay-attempts")
-    const registering = await setup.startPeer(async () => ({ response: "unused" }))
-    await registering.relay!.ready
-    await registering.close()
-    await setup.queue()
+  it("records an accepted message as failed once processes have died in its turn three times", async () => {
+    const setup = await acceptingPeer("a2a-outcome-accepted-attempts")
 
     // Three processes in a row die mid-turn, without a clean shutdown.
     for (let attempt = 1; attempt <= 3; attempt += 1) {
       const crashed = await setup.startPeer(() => new Promise(() => undefined))
       closers.push(() => crashed.close())
+      if (attempt === 1) await setup.send(crashed, setup.share())
       await vi.waitFor(() => expect(openInboundJournal(setup.peerBundle.agentRoot, "a2a").pending().map((entry) => entry.attempts)).toEqual([attempt]))
-      crashed.relay!.stop()
     }
     const [inboundId] = pendingIds(setup.peerBundle.agentRoot)
 
@@ -690,12 +660,8 @@ describe("A2A relayed inbound outcomes", () => {
     expect(readInboundOutcome(setup.peerBundle.agentRoot, "a2a", inboundId!)).toMatchObject({ outcome: "failed", attempts: 3, detail: expect.stringContaining("3 attempts") })
   }, 30_000)
 
-  it("does not replay a relayed message whose crashed turn already messaged someone, and records what went out", async () => {
-    const setup = await relayedPeer("a2a-outcome-relay-spoke-crash")
-    const registering = await setup.startPeer(async () => ({ response: "unused" }))
-    await registering.relay!.ready
-    await registering.close()
-    await setup.queue()
+  it("does not replay an accepted message whose crashed turn already messaged someone, and records what went out", async () => {
+    const setup = await acceptingPeer("a2a-outcome-accepted-spoke-crash")
 
     // The turn sends Ari a message through a tool, then the process dies before the turn ends.
     const crashed = await setup.startPeer((input) => {
@@ -703,10 +669,10 @@ describe("A2A relayed inbound outcomes", () => {
       return new Promise(() => undefined)
     })
     closers.push(() => crashed.close())
+    await setup.send(crashed, setup.share())
     await vi.waitFor(() => expect(openInboundJournal(setup.peerBundle.agentRoot, "a2a").pending().map((entry) => entry.spoke)).toEqual([true]))
     const [pending] = openInboundJournal(setup.peerBundle.agentRoot, "a2a").pending()
     expect(pending!.spokeRecords).toEqual([expect.objectContaining({ kind: "tool:send_message", sentAt: "2026-11-22T10:00:00.000Z" })])
-    crashed.relay!.stop()
 
     const turns: A2ATurnRunnerInput[] = []
     const next = await setup.startPeer(async (input) => { turns.push(input); return { response: "again" } })
@@ -721,18 +687,15 @@ describe("A2A relayed inbound outcomes", () => {
     })
   }, 30_000)
 
-  it("records a relayed message as failed, not pending, when shutdown stops a turn that already messaged someone", async () => {
-    const setup = await relayedPeer("a2a-outcome-relay-spoke-shutdown")
-    const registering = await setup.startPeer(async () => ({ response: "unused" }))
-    await registering.relay!.ready
-    await registering.close()
-    await setup.queue()
+  it("records an accepted message as failed, not pending, when shutdown stops a turn that already messaged someone", async () => {
+    const setup = await acceptingPeer("a2a-outcome-accepted-spoke-shutdown")
 
     const held = heldTurn()
     const server = await setup.startPeer(async (input) => {
       input.onOutwardSend?.({ kind: "tool:surface", sentAt: "2026-11-22T10:00:00.000Z", outboundRecordId: null, textHash: null, textLength: null })
       return held.runner(input)
     })
+    await setup.send(server, setup.share())
     await held.started
     const [inboundId] = pendingIds(setup.peerBundle.agentRoot)
     await server.close()
@@ -740,21 +703,26 @@ describe("A2A relayed inbound outcomes", () => {
     expect(readInboundOutcome(setup.peerBundle.agentRoot, "a2a", inboundId!)).toMatchObject({ outcome: "failed", detail: expect.stringContaining("tool:surface") })
   }, 30_000)
 
-  it("leaves a relayed message pending, untried, when it arrives while the server is shutting down", async () => {
-    const setup = await relayedPeer("a2a-outcome-relay-closing")
-    const registering = await setup.startPeer(async () => ({ response: "unused" }))
-    await registering.relay!.ready
-    await registering.close()
-    await setup.queue()
-    await setup.queue()
+  it("leaves an accepted message pending, untried, when it arrives while the server is shutting down", async () => {
+    const setup = await acceptingPeer("a2a-outcome-accepted-closing")
 
     const held = heldTurn()
     const turns: A2ATurnRunnerInput[] = []
     const server = await setup.startPeer(async (input) => { turns.push(input); return held.runner(input) })
+    await setup.send(server, setup.share())
     await held.started
-    await server.close()
-    // The drain hands the second message over after close began: it is recorded but not run.
-    await vi.waitFor(() => expect(openInboundJournal(setup.peerBundle.agentRoot, "a2a").pending().map((entry) => entry.attempts)).toEqual([0, 0]))
+    // The second request is open, with its body still on the way, when the shutdown begins.
+    const body = JSON.stringify({ jsonrpc: "2.0", id: "rpc-1", method: "SendMessage", params: setup.share() })
+    const open = http.request(server.endpointUrl, { method: "POST", headers: { "content-type": "application/json", "content-length": Buffer.byteLength(body), connection: "close" } })
+    const answeredLate = new Promise<void>((resolve, reject) => { open.on("error", reject).on("response", (response) => response.resume().on("end", resolve)) })
+    const arrived = new Promise((resolve) => server.server.once("request", resolve))
+    open.write(body.slice(0, 10))
+    await arrived
+    const closed = server.close()
+    open.end(body.slice(10))
+    await Promise.all([answeredLate, closed])
+    // Both stay recorded with no attempt spent: the first was stopped, the second never ran.
+    expect(openInboundJournal(setup.peerBundle.agentRoot, "a2a").pending().map((entry) => entry.attempts)).toEqual([0, 0])
     expect(turns).toHaveLength(1)
 
     const answered: string[] = []
