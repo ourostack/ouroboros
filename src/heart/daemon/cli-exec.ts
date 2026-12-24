@@ -1048,7 +1048,8 @@ function refuseV1Only(command: ResolvedOuroCliCommand, deps: OuroCliDeps): void 
   const has = V1_ONLY[command.kind]
   if (!has || !("agent" in command) || typeof command.agent !== "string" || !runsOnV2(command.agent, deps)) return
   const agent = shellArg(command.agent)
-  const next = has.run ? `${has.run} --agent ${agent}` : askInstead(agent)
+  const item = command.kind === "attention.show" ? ` ${shellArg(command.id)}` : ""
+  const next = has.run ? `${has.run}${item} --agent ${agent}` : askInstead(agent)
   throw Object.assign(new Error(`${command.agent} runs on ouro-v2, ${has.why} Run: ouro ${next}`), { code: "runs-on-v2" })
 }
 
@@ -1062,7 +1063,7 @@ const WAKES = { why: "which runs its own habits and can't be woken from here. As
 /** Why each command is no use for an ouro-v2 agent, and the command to run instead; without one, a message to the agent. */
 const V1_ONLY: Partial<Record<OuroCliCommand["kind"], { why: string; run?: string }>> = {
   "attention.list": PROMISES,
-  "attention.show": PROMISES,
+  "attention.show": { ...PROMISES, run: "obligations --show" },
   "attention.history": { ...PROMISES, run: "obligations --status all" },
   "thoughts": NO_PRIVATE_RUNTIME,
   "private.status": NO_PRIVATE_RUNTIME,

@@ -384,8 +384,8 @@ export const COMMAND_REGISTRY: Record<string, CommandHelp & { category: CommandC
   },
   obligations: {
     category: "Agents",
-    description: "List the promises an ouro-v2 agent made, open ones unless --status says otherwise",
-    usage: "ouro obligations [--agent <name>] [--status pending|closed|all] [--friend <id or name>] [--limit <n>] [--json]",
+    description: "List the promises an ouro-v2 agent made, open ones unless --status says otherwise, or show one in full",
+    usage: "ouro obligations [--agent <name>] [--show <promise-id>] [--status pending|closed|all] [--friend <id or name>] [--limit <n>] [--json]",
     example: "ouro obligations --status all",
   },
   memory: {
