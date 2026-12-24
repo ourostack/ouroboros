@@ -29,8 +29,10 @@ function codedError(code: string, message: string): Error {
 }
 
 /** The ouro-v2 agent `name`. A Mac's disk finds `ada.ouro` for "Ada", so v1 would take that name for one of its own. */
-function findV2Agent(name: string, v2Agents: V2Agent[]): V2Agent | undefined {
-  return v2Agents.find((agent) => agent.name === name) ?? v2Agents.find((agent) => agent.name.toLowerCase() === name.toLowerCase())
+function findV2Agent(name: string, v2Agents: V2Agent[], v1Agents: string[]): V2Agent | undefined {
+  const exact = v2Agents.find((agent) => agent.name === name)
+  if (exact || v1Agents.includes(name)) return exact
+  return v2Agents.find((agent) => agent.name.toLowerCase() === name.toLowerCase())
 }
 
 function hasBundle(name: string, deps: OuroCliDeps): boolean {
@@ -43,10 +45,10 @@ function noAgent(name: string, v2Agents: V2Agent[], v1Agents: string[]): Error {
 }
 
 /** The ouro-v2 agent `name`, or null when it runs on v1; fails when no agent of that name can run here. */
-function namedV2Agent(name: string, v2Agents: V2Agent[], deps: OuroCliDeps): V2Agent | null {
-  const found = findV2Agent(name, v2Agents)
+function namedV2Agent(name: string, v2Agents: V2Agent[], v1Agents: string[], deps: OuroCliDeps): V2Agent | null {
+  const found = findV2Agent(name, v2Agents, v1Agents)
   if (found) return found
-  const v1Agents = v1AgentsHere(deps, v2Agents)
+  // v1's own commands also help an agent that isn't set up enough to run yet.
   if (v1Agents.includes(name) || (v2Agents.length === 0 && hasBundle(name, deps))) return null
   throw noAgent(name, v2Agents, v1Agents)
 }
@@ -100,10 +102,11 @@ export async function startV2Agents(
 ): Promise<{ text: string; leaveV1Alone: boolean } | null> {
   const all = v2AgentsHere(deps)
   if (named !== undefined) {
-    const agent = namedV2Agent(named, all, deps)
+    const v1Agents = v1AgentsHere(deps, all)
+    const agent = namedV2Agent(named, all, v1Agents, deps)
     if (agent) return { text: await startOne(agent, deps, progress), leaveV1Alone: true }
-    const sharing = v1AgentsHere(deps, all).filter((name) => name !== named)
-    return sharing.length > 0
+    const sharing = v1Agents.filter((name) => name !== named)
+    return sharing.length > 0 && v1Agents.includes(named)
       ? { text: `${named} runs on v1, which starts every v1 agent here together: ${[named, ...sharing].sort().join(", ")}.`, leaveV1Alone: false }
       : null
   }
@@ -206,10 +209,11 @@ async function statusOfAll(agents: V2Agent[], deps: OuroCliDeps, json: boolean):
 /** `ouro status --agent <name>` for an ouro-v2 agent, printed; null for any other. */
 export async function v2AgentStatus(name: string, json: boolean, deps: OuroCliDeps): Promise<string | null> {
   const all = v2AgentsHere(deps)
-  const agent = findV2Agent(name, all)
+  const v1Agents = v1AgentsHere(deps, all)
+  const agent = findV2Agent(name, all, v1Agents)
   if (!agent) {
     if (all.length === 0 || hasBundle(name, deps)) return null
-    throw noAgent(name, all, v1AgentsHere(deps, all))
+    throw noAgent(name, all, v1Agents)
   }
   const status = await statusOf(agent, deps, json)
   const text = json ? JSON.stringify(status.json, null, 2) : status.text
@@ -249,7 +253,7 @@ export async function v2DoctorScope(
   const all = v2AgentsHere(deps)
   const agents = all.map(({ name }) => name)
   if (named !== undefined) {
-    const agent = namedV2Agent(named, all, deps)
+    const agent = namedV2Agent(named, all, v1AgentsHere(deps, all), deps)
     return agent ? { checks: "none", agents, categories: [await doctorCategory(agent, deps)] } : all.length > 0 ? { checks: "all", agents, categories: [] } : null
   }
   if (all.length === 0) return null
@@ -304,9 +308,10 @@ export async function stopV2Agents(
   const all = v2AgentsHere(deps)
   const v1Agents = v1AgentsHere(deps, all)
   if (command.agent !== undefined) {
-    const agent = namedV2Agent(command.agent, all, deps)
+    const agent = namedV2Agent(command.agent, all, v1Agents, deps)
     if (agent) return { text: await stopAll([agent], deps), stopV1: false }
-    if (v1Agents.some((name) => name !== command.agent)) {
+    if (!v1Agents.includes(command.agent)) throw noAgent(command.agent, all, v1Agents)
+    if (v1Agents.length > 1) {
       throw codedError("which-agent", `${command.agent} shares the v1 daemon with ${v1Agents.filter((name) => name !== command.agent).join(", ")}, so it can't stop alone. Stop them all: ouro stop --v1`)
     }
     return null
