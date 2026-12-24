@@ -1,0 +1,1 @@
+- When an agent on v2 changes its A2A key, it now tells its peers by itself, so nobody has to write first and no one's model is woken. A peer that is off hears once it's back. Peers that only a relay connects hear too, when both agents run this version, and `sense-a2a identity --change-key` names any it couldn't reach.

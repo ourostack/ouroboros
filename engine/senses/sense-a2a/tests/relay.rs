@@ -2,9 +2,11 @@
 //! same relay, and what they send passes the same checks as a direct message.
 
 use crate::delivery::{endpoint, message};
+use crate::handoff::Bundle;
 use ouro_sense_sdk::testing::MockHost;
 use ouro_sense_sdk::{Frame, HealthStatus, Limits, NullSink, SenseHandler, code, method, now_ms};
-use sense_a2a::crypto::{FriendsKind, seal_envelope};
+use sense_a2a::crypto::{FriendsKind, format_iso8601_utc_ms, seal_envelope};
+use sense_a2a::handoff::{KeyHandoff, tell_through_relay};
 use sense_a2a::seen::MemorySeenLedger;
 use sense_a2a::{A2AConfig, A2AIdentity, A2ASense, PeerEndpoint, RelayClient};
 use serde_json::{Value, json};
@@ -165,7 +167,7 @@ impl FakeRelay {
     }
 }
 
-fn until(what: &str, done: impl Fn() -> bool) {
+pub(crate) fn until(what: &str, done: impl Fn() -> bool) {
     let deadline = Instant::now() + Duration::from_secs(10);
     while !done() {
         assert!(Instant::now() < deadline, "never happened: {what}");
@@ -180,11 +182,21 @@ struct Agent {
 
 /// A sense that listens but tells nobody where, with `peers` and maybe a relay.
 fn agent(me: &A2AIdentity, peers: Vec<PeerEndpoint>, relay: Option<Arc<RelayClient>>) -> Agent {
+    agent_with(me, peers, relay, |_| {})
+}
+
+fn agent_with(
+    me: &A2AIdentity,
+    peers: Vec<PeerEndpoint>,
+    relay: Option<Arc<RelayClient>>,
+    more: impl FnOnce(&mut A2AConfig),
+) -> Agent {
     let (host, connector) = MockHost::new("tok", Limits::default(), true);
     let mut cfg = A2AConfig::new("agent", "127.0.0.1:0", "");
     cfg.public_url = None;
     cfg.collect_every = Duration::from_millis(20);
     cfg.peers = peers.into_iter().map(|p| (p.peer_did.clone(), p)).collect();
+    more(&mut cfg);
     let sense = A2ASense::start(
         cfg,
         "tok",
@@ -448,5 +460,65 @@ fn a_message_from_ahead_of_this_clock_waits_and_holds_up_no_other() {
     until("only the early one is left", || {
         relay.waiting_for(&b.did) == 1
     });
+    bob.sense.stop();
+}
+
+/// Only the relay connects them, and Bob is off while Alice changes her key.
+#[test]
+fn a_peer_only_the_relay_reaches_follows_a_key_change() {
+    let relay = FakeRelay::start();
+    let [old, new, b, stranger] = [(); 4].map(|()| A2AIdentity::generate().unwrap());
+    let bundle = Bundle::new(&old.did, "family");
+    let bob = || {
+        let known = [&old, &new].into_iter().find(|a| bundle.holds(&a.did));
+        let files = bundle.files.clone();
+        let peers = vec![named(known.unwrap(), "alice")];
+        agent_with(&b, peers, Some(relay.join(&b)), |cfg| {
+            cfg.peer_files = Some(files);
+        })
+    };
+    let before = bob();
+    until("bob takes alice's messages", || {
+        relay.state.lock().unwrap().boxes[&b.did].senders.len() == 1
+    });
+    before.sense.stop();
+
+    let handoffs = [KeyHandoff::sign(
+        &old,
+        &new,
+        &format_iso8601_utc_ms(now_ms()),
+    )];
+    let peers = [b.did.clone(), stranger.did.clone(), "not a DID".into()];
+    let untold = tell_through_relay(&relay.url, &old, &new, &handoffs, peers.iter()).unwrap();
+    assert_eq!(untold.len(), 2);
+    assert!(untold[&stranger.did].contains("isn't registered there"));
+    assert!(untold["not a DID"].contains("did:key"));
+    let seen = relay.state.lock().unwrap().seen.clone();
+    assert!(!seen.contains(&old.did) && !seen.contains(&new.did));
+
+    let changed = agent_with(
+        &new,
+        vec![named(&b, "bob")],
+        Some(relay.join(&new)),
+        |cfg| {
+            cfg.own_handoffs = handoffs.to_vec();
+            cfg.tell_again = Duration::from_millis(20);
+        },
+    );
+    assert!(changed.say(&b, "k-1", "too soon").is_err());
+    let bob = bob();
+    until("bob follows", || bundle.holds(&new.did));
+    until("bob takes alice's messages from the new key", || {
+        changed.say(&b, "k-2", "still me").is_ok()
+    });
+    let heard = bob.heard();
+    assert_eq!(heard["conversation_id"], new.did.as_str());
+    assert_eq!(heard["content_blocks"][0]["text"], "still me");
+    assert_eq!(heard["transport_meta"]["peer"], true);
+    bob.say(&new, "b-1", "hello again").unwrap();
+    let heard = changed.heard();
+    assert_eq!(heard["content_blocks"][0]["text"], "hello again");
+    bob.hears_nothing();
+    changed.sense.stop();
     bob.sense.stop();
 }

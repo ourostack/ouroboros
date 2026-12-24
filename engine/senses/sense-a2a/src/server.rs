@@ -146,6 +146,10 @@ impl Intake {
             self.handler
                 .follow_key_change(&inbound.sender_external_id, &carried);
         }
+        if inbound.content_blocks.is_empty() {
+            // Heard, whoever it is. The daemon has nothing to answer.
+            return Ok(inbound.idempotency_key);
+        }
         // Its answer was lost and the sender changed its key before it tried again.
         let signer = &inbound.sender_external_id;
         let before = self.handler.past_dids(signer);
@@ -324,10 +328,13 @@ pub fn verify_and_build_inbound(
             .unwrap_or("")
             .trim()
             .to_string();
-        if text.is_empty() {
-            return Err((400, "empty_message"));
+        // With no text, a changed key's handoffs are all it says: [`Intake::take`] ends it there.
+        let tells = opened.envelope.get(KEY_HANDOFFS_FIELD).is_some();
+        match text.is_empty() {
+            true if tells => vec![],
+            true => return Err((400, "empty_message")),
+            false => vec![ContentBlock::Text { text }],
         }
-        vec![ContentBlock::Text { text }]
     };
 
     let params = InboundParams {

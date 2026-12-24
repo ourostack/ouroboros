@@ -359,6 +359,13 @@ pub fn message_id(from_did: &str, recipient_did: &str, key: &str, text: &str) ->
     URL_SAFE_NO_PAD.encode(&Sha256::digest(named)[..16])
 }
 
+/// An id that says nothing about the message it names.
+pub fn random_id() -> Result<String, String> {
+    let mut id = [0u8; 16];
+    getrandom::fill(&mut id).map_err(|e| format!("rng failed: {e}"))?;
+    Ok(URL_SAFE_NO_PAD.encode(id))
+}
+
 /// Seals an envelope under a new id of its own (see [`seal_envelope_as`]).
 pub fn seal_envelope(
     envelope: &Value,
@@ -367,9 +374,7 @@ pub fn seal_envelope(
     recipient_did: &str,
     recipient_x25519_public: &[u8; 32],
 ) -> Result<SealedEnvelope, String> {
-    let mut id = [0u8; 16];
-    getrandom::fill(&mut id).map_err(|e| format!("rng failed: {e}"))?;
-    let id = URL_SAFE_NO_PAD.encode(id);
+    let id = random_id()?;
     seal_envelope_as(
         envelope,
         kind,

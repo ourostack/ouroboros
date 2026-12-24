@@ -14,14 +14,14 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
-struct Bundle {
+pub(crate) struct Bundle {
     dir: tempfile::TempDir,
-    files: PeerFiles,
+    pub(crate) files: PeerFiles,
 }
 
 impl Bundle {
     /// A bundle whose friend record and peers file know a peer as `did`, at `trust`.
-    fn new(did: &str, trust: &str) -> Self {
+    pub(crate) fn new(did: &str, trust: &str) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let bundle = dir.path().to_path_buf();
         std::fs::create_dir_all(bundle.join("friends")).unwrap();
@@ -55,7 +55,7 @@ impl Bundle {
         serde_json::from_str(&std::fs::read_to_string(self.friend_file("peer")).unwrap()).unwrap()
     }
 
-    fn holds(&self, did: &str) -> bool {
+    pub(crate) fn holds(&self, did: &str) -> bool {
         self.record()["externalIds"][0]["externalId"] == did
     }
 }
@@ -355,6 +355,58 @@ fn a_message_sent_after_a_key_change_brings_the_handoff() {
     assert!(bundle.holds(&new.did));
     mine.stop();
     theirs.stop();
+}
+
+/// The peer is off when the key changes. It hears once it's back, though the changed agent has
+/// started again since and neither has written, and no turn starts for it.
+#[test]
+fn a_peer_that_was_off_hears_of_the_change_when_it_is_back() {
+    let [them, old, new] = ids();
+    let spare = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let theirs = spare.local_addr().unwrap().to_string();
+    drop(spare);
+    let mine = Bundle::new(&them.did, "family");
+    let changed = || {
+        let mut cfg = knowing(&mine, &them.did, &format!("http://{theirs}/"));
+        cfg.own_handoffs = vec![KeyHandoff::sign(&old, &new, &at(0))];
+        cfg.tell_again = Duration::from_millis(20);
+        start(cfg, &new, &Arc::default())
+    };
+    changed().1.stop();
+    let (_host, changed) = changed();
+
+    let bundle = Bundle::new(&old.did, "family");
+    let mut cfg = knowing(&bundle, &old.did, "http://127.0.0.1:1");
+    cfg.listen = theirs;
+    let (their_host, peer) = start(cfg, &them, &Arc::default());
+    crate::relay::until("the peer follows", || bundle.holds(&new.did));
+    assert!(peer.handler().knows(&new.did));
+    arrived(&their_host, 0);
+    changed.stop();
+    peer.stop();
+}
+
+/// Any answer but "busy" ends the telling, so a peer that doesn't know the agent isn't asked again.
+#[test]
+fn a_busy_peer_is_told_again_and_one_that_refuses_is_not() {
+    let [them, old, new] = ids();
+    let no = |code: i64| {
+        let error = json!({"code": code, "message": "no"});
+        json!({"jsonrpc": "2.0", "id": "$ID", "error": error})
+            .to_string()
+            .replace(r#""$ID""#, "$ID")
+    };
+    let (busy, refused) = (no(code::BACKPRESSURE.into()), no(-32003));
+    let script = vec![(200, &*busy), (200, &*refused), (200, &*refused)];
+    let (url, asked) = crate::delivery::peer(script);
+    let mut cfg = knowing(&Bundle::new(&them.did, "family"), &them.did, &url);
+    cfg.own_handoffs = vec![KeyHandoff::sign(&old, &new, &at(0))];
+    cfg.tell_again = Duration::from_millis(20);
+    let (_host, changed) = start(cfg, &new, &Arc::default());
+    crate::relay::until("told again", || asked.lock().unwrap().len() == 2);
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(asked.lock().unwrap().len(), 2);
+    changed.stop();
 }
 
 /// The peer speaks first, two changes behind, and then goes on using the DID it knew.
