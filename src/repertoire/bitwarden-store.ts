@@ -586,6 +586,12 @@ function parseBwItemId(stdout: string): string | null {
   }
 }
 
+/** The site saved with an item. `https://<its name>` is only what an item saved without one gets. */
+function websiteOf(item: BwLoginItem): { website?: string } {
+  const uri = item.login?.uris?.[0]?.uri
+  return uri && uri !== `https://${item.name}` ? { website: uri } : {}
+}
+
 // ---------------------------------------------------------------------------
 // Bitwarden vault item types (subset of bw CLI output)
 // ---------------------------------------------------------------------------
@@ -1132,6 +1138,7 @@ export class BitwardenCredentialStore implements CredentialStore {
       domain: item.name,
       username: item.login?.username,
       notes: item.notes ?? undefined,
+      ...websiteOf(item),
       createdAt: item.revisionDate ?? new Date().toISOString(),
     }
   }
@@ -1162,7 +1169,7 @@ export class BitwardenCredentialStore implements CredentialStore {
 
   async store(
     domain: string,
-    data: { username?: string; password: string; notes?: string },
+    data: { username?: string; password: string; notes?: string; website?: string },
   ): Promise<void> {
     emitNervesEvent({
       event: "repertoire.bw_credential_store_start",
@@ -1183,7 +1190,7 @@ export class BitwardenCredentialStore implements CredentialStore {
         login: {
           username: data.username ?? "",
           password: data.password,
-          uris: [{ uri: `https://${domain}` }],
+          uris: !data.website && existing?.login?.uris || [{ uri: data.website ?? `https://${domain}` }],
         },
         notes: data.notes ?? null,
       }
@@ -1292,12 +1299,12 @@ export class BitwardenCredentialStore implements CredentialStore {
    * Write one credential through the native client, reading it back to verify. False when this
    * vault goes through bw instead (no native client, or one that does not support this vault).
    */
-  private async storeNatively(domain: string, data: { username?: string; password: string; notes?: string }): Promise<boolean> {
+  private async storeNatively(domain: string, data: { username?: string; password: string; notes?: string; website?: string }): Promise<boolean> {
     return this.withNativeClient(async (client) => {
       client.invalidate()
       const existing = (await client.items()).find((item) => item.name === domain)
       await client.saveLogin(
-        { name: domain, username: data.username ?? "", password: data.password, notes: data.notes ?? null, uri: `https://${domain}` },
+        { name: domain, username: data.username ?? "", password: data.password, notes: data.notes ?? null, ...(existing && !data.website ? {} : { uri: data.website ?? `https://${domain}` }) },
         existing?.id,
       )
       const saved = (await client.items()).find((item) => item.name === domain) ?? null

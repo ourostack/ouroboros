@@ -4012,13 +4012,16 @@ async function executeVaultShare(
   if (command.agent === "SerpentGuide") {
     throw new Error("SerpentGuide has no persistent credential vault, so it has nothing to share.")
   }
-  const shared = await shareSecret(command.agent, command.item)
+  const shared = await shareSecret(command.agent, command.item, undefined, { website: command.website, name: command.name })
   const where = `"${shared.name}" in collection "${shared.collection}" of "${shared.organization}"`
   const message = [
     shared.outcome === "added" ? `added ${where}`
       : shared.outcome === "updated" ? `updated ${where}`
         : `${where} already has the same values; nothing was written`,
     `from: vault:${command.agent}:${command.item}`,
+    ...(shared.website ? [`website: ${shared.website}`] : []),
+    ...(shared.username && !shared.website ? [`no website, so no password manager will offer it. If people sign in with it, add one: ouro vault share --agent ${command.agent} --item ${command.item} --website <url>`] : []),
+    ...(shared.kept ? [`kept the copy's own ${shared.kept.join(" and ")}, not the one given: a person may have chosen it, so ask them before it changes`] : []),
     ...(shared.outcome === "unchanged" ? [] : ["read back from Bitwarden: the values match"]),
     "secret values were not printed",
   ].join("\n")

@@ -14,7 +14,8 @@ const mockStore = vi.fn()
 const mockList = vi.fn()
 const mockDelete = vi.fn()
 
-vi.mock("../../repertoire/credential-access", () => ({
+vi.mock("../../repertoire/credential-access", async (original) => ({
+  ...(await original<object>()),
   getCredentialStore: vi.fn(() => ({
     get: mockGet,
     getRawSecret: vi.fn(),
@@ -153,6 +154,10 @@ describe("credential_store", () => {
       password: "secret123",
       notes: "test",
     })
+    await tool.handler({ domain: "travel/airbnb", username: "a", password: "b", website: " https://www.airbnb.com " })
+    expect(mockStore).toHaveBeenLastCalledWith("travel/airbnb", { username: "a", password: "b", notes: undefined, website: "https://www.airbnb.com/" })
+    expect(await tool.handler({ domain: "travel/airbnb", username: "a", password: "b", website: "airbnb" })).toContain('"airbnb" is not a website. Give the sign-in page or site')
+    expect(mockStore).toHaveBeenCalledTimes(2)
   })
 
   it("stores under item name/path when provided", async () => {

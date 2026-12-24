@@ -15,7 +15,7 @@
 import * as crypto from "node:crypto"
 import { emitNervesEvent } from "../nerves/runtime"
 import { NativeNoFido2Error, NativeVaultReader, type NativeCollection, type NativeFido2Credential, type NativeMember, type NativeVaultItem, type NativeVaultReaderDeps } from "./bitwarden-native"
-import { getCredentialStore } from "./credential-access"
+import { getCredentialStore, givenWebsite, websiteUrl } from "./credential-access"
 
 /** Bitwarden's US cloud, where agents' accounts live; its /identity and /api paths serve the reader. */
 export const SHARED_LOGINS_SERVER_URL = "https://vault.bitwarden.com"
@@ -124,7 +124,7 @@ function isShared(item: NativeVaultItem): boolean {
 }
 
 /**
- * The shared item whose name or label is `query` (any case), or else the login whose URI host is `query`'s host or
+ * The shared item whose name, label or source (`<agent>/<item>`) is `query` (any case), or else the login whose URI host is `query`'s host or
  * a subdomain of it ("github.com" finds https://github.com/login). `candidates` holds every match
  * when there is not exactly one.
  */
@@ -132,7 +132,7 @@ export async function findSharedLogin(agentName: string, query: string, deps?: N
   const { reader, email } = await sharedLoginsReader(agentName, deps)
   const shared = (await reader.items()).filter(isShared)
   const wanted = query.trim().toLowerCase()
-  const byName = shared.filter((item) => [item.name.trim(), sharedLabel(summary(item))].some((name) => name.toLowerCase() === wanted))
+  const byName = shared.filter((item) => [item.name.trim(), sharedLabel(summary(item)), sourceOf(item) ?? ""].some((name) => name.toLowerCase() === wanted))
   const host = hostOf(wanted)
   const matches = byName.length > 0
     ? byName
@@ -140,16 +140,29 @@ export async function findSharedLogin(agentName: string, query: string, deps?: N
   emitNervesEvent({ component: "repertoire", event: "repertoire.shared_login_lookup", message: "looked up a shared login", meta: { agentName, matches: matches.length } })
   if (matches.length !== 1) return { account: email, candidates: matches.map(summary) }
   const item = matches[0]!
+  const fields = item.fields!.filter(({ name }) => name !== SOURCE_FIELD).map(({ name, value }) => [name, value])
   return {
     account: email,
-    login: { ...summary(item), ...item.details?.fields, ...(item.login?.password ? { password: item.login.password } : {}), ...(item.notes ? { notes: item.notes } : {}) },
+    login: { ...summary(item), ...item.details?.fields, ...(item.login?.password ? { password: item.login.password } : {}), ...(item.notes ? { notes: item.notes } : {}), ...(fields.length > 0 ? { fields: Object.fromEntries(fields) } : {}) },
     candidates: [],
   }
 }
 
+/** The custom field on a copy that says which agent and item it came from, so a person may rename the copy. */
+const SOURCE_FIELD = "Shared from"
+
+function sourceOf(item: NativeVaultItem): string | undefined {
+  return item.fields?.find(({ name }) => name === SOURCE_FIELD)?.value
+}
+
 export interface SharedSecret {
-  /** What the copy is called in the shared vault: `<agent>/<item>`, so no two agents share a name. */
+  /** What the copy is called in the shared vault. */
   name: string
+  /** The site a password manager offers the copy on; a sign-in without one is never offered. */
+  website?: string
+  /** Which of the website and name asked for were not used, since the copy has a different one a person may have chosen. */
+  kept?: string[]
+  username?: string
   organization: string
   collection: string
   outcome: "added" | "updated" | "unchanged"
@@ -168,57 +181,74 @@ function shareTarget(account: string, collections: NativeCollection[]): NativeCo
 
 /**
  * `password` as a person's app needs it. `ouro vault item set` keeps an item's fields as one JSON record
- * in the password slot; when that record holds a single secret, the copy is an ordinary login: that
- * secret, its username and address, and its other public fields as lines of the notes. A record with
- * several secrets stays whole, since none of them is the password.
+ * in the password slot. The copy is an ordinary login: the record's `password`, or its only secret; its
+ * username and address; its other secrets as hidden fields; its other public fields as lines of the
+ * notes. A record of several secrets, none called `password`, stays whole.
  */
-function asLogin(password: string, username: string, notes: string | null): { login: { username: string; password: string; notes: string | null }; uri?: string } {
-  const whole = { login: { username, password, notes } }
+function asLogin(password: string, username: string, notes: string | null): { username: string; password: string; notes: string | null; hidden: Record<string, string>; url?: string } {
+  const whole = { username, password, notes, hidden: {} }
   let record: { schemaVersion?: unknown; publicFields?: Record<string, string>; secretFields?: Record<string, string> } | null
   try {
     record = JSON.parse(password)
   } catch {
     return whole
   }
-  const secrets = Object.values(record?.secretFields ?? {})
-  if (record?.schemaVersion !== 1 || secrets.length !== 1) return whole
+  const secrets = record?.secretFields ?? {}
+  const main = secrets.password !== undefined ? "password" : Object.keys(secrets)[0]
+  if (record?.schemaVersion !== 1 || main === undefined || (main !== "password" && Object.keys(secrets).length > 1)) return whole
+  const { [main]: secret, ...hidden } = secrets
   const { username: recorded = "", url, ...others } = record.publicFields ?? {}
   const lines = [...(notes ? [notes] : []), ...Object.entries(others).map(([name, value]) => `${name}: ${value}`)]
-  return {
-    login: { username: username || recorded, password: secrets[0]!, notes: lines.length > 0 ? lines.join("\n") : null },
-    ...(url ? { uri: url } : {}),
-  }
+  return { username: username || recorded, password: secret!, notes: lines.length > 0 ? lines.join("\n") : null, hidden, ...(url ? { url } : {}) }
+}
+
+/** A name a person would give the site: `account.apple.com` is "Apple", `amazon.co.uk` is "Amazon". */
+function titleOf(host: string): string {
+  const labels = host.split(".").slice(0, -1)
+  if (labels.length > 1 && /^(ac|co|com|gov|net|org)$/.test(labels.at(-1)!)) labels.pop()
+  const word = labels.at(-1)!
+  return /^\d/.test(word) ? host : word.charAt(0).toUpperCase() + word.slice(1)
 }
 
 /**
- * Copies an item of the agent's own vault to the collection it shares with its people. An item
- * already there with the same values is left alone; one that changed is updated in place. The copy
- * is read back from the server before this returns, and no value is ever returned or logged.
+ * Copies an item of the agent's own vault to the collection it shares with its people, as a login their
+ * password manager offers on its website. A copy already there with the same values is left alone; one
+ * that changed is updated in place. A name or website a person gave the copy stays. The copy is read
+ * back from the server before this returns, and no value is ever returned or logged.
  */
-export async function shareSecret(agentName: string, item: string, deps?: NativeVaultReaderDeps): Promise<SharedSecret> {
+export async function shareSecret(agentName: string, item: string, deps?: NativeVaultReaderDeps, given: { website?: string; name?: string } = {}): Promise<SharedSecret> {
+  const website = givenWebsite(given.website)
   const store = getCredentialStore(agentName)
   const meta = await store.get(item)
   if (!meta) throw new Error(`${agentName}'s vault has no item "${item}". Nothing was shared.`)
-  const name = `${agentName}/${item}`
-  const { login, uri } = asLogin(await store.getRawSecret(item, "password"), meta.username ?? "", meta.notes ?? null)
-  const write = { name, ...login }
+  const source = `${agentName}/${item}`
+  const { hidden, url, ...login } = asLogin(await store.getRawSecret(item, "password"), meta.username ?? "", meta.notes ?? null)
   const { reader, email } = await sharedLoginsReader(agentName, deps)
   reader.invalidate()
   const target = shareTarget(email, await reader.collections())
-  const copies = async () => (await reader.items()).filter((entry) => entry.login && entry.name === name && entry.organizationId === target.organizationId)
-  const same = (entry: NativeVaultItem) =>
-    (entry.login!.username ?? "") === write.username && entry.login!.password === write.password && (entry.notes ?? "") === (write.notes ?? "")
+  const copies = async () => (await reader.items()).filter((entry) => entry.login && (sourceOf(entry) ?? entry.name) === source && entry.organizationId === target.organizationId)
   const before = await copies()
-  if (before.length > 1) throw new Error(`"${target.organization}" has ${before.length} items called "${name}". Delete all but one, then share it again.`)
+  if (before.length > 1) throw new Error(`"${target.organization}" has ${before.length} copies of "${source}". Delete all but one, then share it again.`)
+  const held = before[0]?.login!.uris![0]?.uri
+  const uri = held ?? website ?? websiteUrl(url ?? "") ?? meta.website
+  const host = uri && hostOf(uri)
+  const title = host?.includes(".") && login.username ? titleOf(host) : source
+  // A name that isn't ours is a person's.
+  const theirs = [undefined, source, title].includes(before[0]?.name) ? undefined : before[0]!.name
+  const name = theirs ?? given.name ?? title
+  const fields = [...Object.entries(hidden).map(([field, value]) => ({ name: field, value, hidden: true })), { name: SOURCE_FIELD, value: source, hidden: false }]
+  const same = (entry: NativeVaultItem) =>
+    entry.name === name && (entry.login!.username ?? "") === login.username && entry.login!.password === login.password && (entry.notes ?? "") === (login.notes ?? "")
+    && (!uri || entry.login!.uris!.length > 0) && fields.every((want) => entry.fields!.some((has) => has.name === want.name && has.value === want.value))
   const outcome = before.length === 0 ? "added" : same(before[0]!) ? "unchanged" : "updated"
   if (outcome !== "unchanged") {
-    // An address already on the copy may be one a person gave it, so it stays.
-    await reader.saveLogin(uri && !before[0]?.login!.uris!.length ? { ...write, uri } : write, before[0]?.id, target)
+    await reader.saveLogin({ name, ...login, fields, ...(uri && !held ? { uri } : {}) }, before[0]?.id, target)
     const after = await copies()
     if (after.length !== 1 || !same(after[0]!)) throw new Error(`"${name}" was sent to "${target.organization}", but reading it back did not give the same values. Share it again.`)
   }
   emitNervesEvent({ component: "repertoire", event: "repertoire.secret_shared", message: "copied a secret to the shared vault", meta: { agentName, item, outcome } })
-  return { name, organization: target.organization, collection: target.name, outcome }
+  const kept = [...(website && held && hostOf(website) !== host ? ["website"] : []), ...(given.name && name !== given.name ? ["name"] : [])]
+  return { name, ...(uri ? { website: host ?? uri } : {}), ...(kept.length > 0 ? { kept } : {}), ...(login.username ? { username: login.username } : {}), organization: target.organization, collection: target.name, outcome }
 }
 
 /** A shared passkey ready for a virtual authenticator, with the counter handling its sign-in needs. */

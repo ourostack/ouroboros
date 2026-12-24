@@ -296,7 +296,7 @@ fn shared_logins_are_listed_without_passwords_and_found_by_name_or_host() {
         said["items"][0],
         json!({"name": "GitHub", "kind": "login", "hosts": ["github.com"], "username": "octo"})
     );
-    assert_eq!(said["items"].as_array().unwrap().len(), 6, "not its own");
+    assert_eq!(said["items"].as_array().unwrap().len(), 7, "not its own");
 
     for asked in ["NPM", "npmjs.com", "https://registry.npmjs.com/login"] {
         let said: Value = serde_json::from_str(&vault.shared_login(asked).unwrap()).unwrap();

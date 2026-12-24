@@ -1,6 +1,6 @@
 import * as crypto from "node:crypto"
 import { withCode, type ToolDefinition, type ToolErrorCard } from "./tools-base"
-import { getCredentialStore } from "./credential-access"
+import { getCredentialStore, givenWebsite } from "./credential-access"
 import { sanitizeCredentialErrorDetail } from "./bitwarden-store"
 import { emitNervesEvent } from "../nerves/runtime"
 
@@ -225,7 +225,7 @@ export const credentialToolDefinitions: ToolDefinition[] = [
       function: {
         name: "credential_store",
         description:
-          "Store credentials in a vault item name/path after the agent acquired or just used them successfully. Prefer credential_generate_password for new passwords, then call this tool once the site accepts the exact password. Later reads return only metadata, not the stored password.",
+          "Store credentials in a vault item name/path after the agent acquired or just used them successfully. Prefer credential_generate_password for new passwords, then call this tool once the site accepts the exact password. For a website login, give its website: your people's password managers offer a shared copy only there. Later reads return only metadata, not the stored password.",
         parameters: {
           type: "object",
           properties: {
@@ -248,6 +248,10 @@ export const credentialToolDefinitions: ToolDefinition[] = [
             notes: {
               type: "string",
               description: "Optional human/agent orientation notes about this credential; not parsed by code",
+            },
+            website: {
+              type: "string",
+              description: "The sign-in page or site, such as https://www.starlink.com. Leave it out only for something nobody types into a website",
             },
           },
           required: ["domain", "username", "password"],
@@ -279,6 +283,7 @@ export const credentialToolDefinitions: ToolDefinition[] = [
           username,
           password,
           notes,
+          website: givenWebsite(optionalTrimmedText(args.website, "website")),
         })
 
         return `Credentials stored and verified for "${domain}".`
