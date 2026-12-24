@@ -41,13 +41,13 @@ function mergeDiff() {
   return diff.status === 0 ? diff.stdout : ""
 }
 
-function engineOnlyChange(changedFiles, diff = mergeDiff()) {
+/** Whether a change touches nothing the package is made from, nor the benchmark itself. */
+function nothingPacked(changedFiles, diff = mergeDiff()) {
   if (!diff.endsWith("\0")) return false
   const paths = diff.slice(0, -1).split("\0")
-  const inEngine = (file) => file.startsWith("engine/")
-  // docs/ isn't packed either; if a build ever reads it, the packages' digests differ and the measuring goes ahead.
-  const unpacked = (file) => inEngine(file) || file.startsWith("docs/") || isChangeNotePath(file)
-  return paths.length === changedFiles && paths.some(inEngine) && paths.every(unpacked)
+  // If a build ever reads one of these folders, the packages' digests differ and the measuring goes ahead.
+  const unpacked = (file) => /^(engine|docs|\.github\/workflows)\//.test(file) || isChangeNotePath(file)
+  return paths.length === changedFiles && paths.every((file) => unpacked(file) && file !== ".github/workflows/edge-benchmark.yml")
 }
 
 // ── pure helpers (unit-tested) ─────────────────────────────────────────────
@@ -992,4 +992,4 @@ if (require.main === module) {
   })
 }
 
-module.exports = { SOCKET_POLL_MS, engineOnlyChange, parseArgs, interleaveOrder, runSides, measureCli, measureStacks, unixSocketPath, median, medianBaseline, readBaseline, parsePsTable, processRole, treePids, procField, latestSnapshots, topPackages, compare, renderReport, formatValue, metricValue, METRICS, ratchetLimit, ratchetViolations, renderRatchet, report }
+module.exports = { SOCKET_POLL_MS, nothingPacked, parseArgs, interleaveOrder, runSides, measureCli, measureStacks, unixSocketPath, median, medianBaseline, readBaseline, parsePsTable, processRole, treePids, procField, latestSnapshots, topPackages, compare, renderReport, formatValue, metricValue, METRICS, ratchetLimit, ratchetViolations, renderRatchet, report }
