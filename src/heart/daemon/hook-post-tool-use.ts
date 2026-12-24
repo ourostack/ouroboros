@@ -27,11 +27,6 @@ export const POST_TOOL_USE_QUIET_MS = 5 * 60 * 1000
 /** The hook's whole budget for the send; Claude Code's own timeout is 5 s. */
 export const POST_TOOL_USE_SEND_TIMEOUT_MS = 2_000
 
-/** True for exactly `hook post-tool-use --agent <agent>`, the argv the entry point hands this module. */
-export function isPostToolUseHook(argv: readonly string[]): boolean {
-  return argv.length === 4 && argv[0] === "hook" && argv[1] === "post-tool-use" && argv[2] === "--agent" && /^[A-Za-z0-9._-]+$/.test(argv[3])
-}
-
 export interface PostToolUseDeps {
   readStdin(): string
   writeStdout(text: string): void
