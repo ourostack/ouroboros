@@ -319,7 +319,11 @@ fn relaunch(daemon: &Daemon, monitor: &JobMonitor, task: &ScheduledTask) -> Opti
         name: "shell".into(),
         input: json!({"command": monitor.command, "cwd": monitor.cwd, "background": true}),
     };
-    let session = format!("scheduled:{}", task.id);
+    let session = task
+        .created_by_session
+        .clone()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| format!("scheduled:{}", task.id));
     let trust = crate::heart::scheduler::resolve_task_trust(task);
     let outcome = daemon.run_tool_unattended(&session, trust, &call).ok()?;
     let body: Value = serde_json::from_str(&outcome.content).ok()?;

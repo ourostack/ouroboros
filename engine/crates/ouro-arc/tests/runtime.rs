@@ -567,6 +567,47 @@ fn job(id: &str, pid: u32) -> NewJob {
 }
 
 #[test]
+fn shell_session_ids_agree_across_connections_but_not_independent_stores() {
+    let a = bundle();
+    let b = bundle();
+    let session = "chat:123456789";
+    let start = std::sync::Barrier::new(2);
+    let first_use = |store: ArcStore| {
+        start.wait();
+        store.shell_session_id(session).unwrap()
+    };
+    let id = std::thread::scope(|scope| {
+        let first = store_in(a.path());
+        let second = store_in(a.path());
+        let worker = scope.spawn(|| first_use(first));
+        let id = first_use(second);
+        assert_eq!(worker.join().unwrap(), id);
+        id
+    });
+    assert_eq!(store_in(a.path()).shell_session_id(session).unwrap(), id);
+    assert_ne!(store_in(b.path()).shell_session_id(session).unwrap(), id);
+}
+
+#[test]
+fn a_damaged_shell_session_salt_is_reported_instead_of_changing_ids() {
+    let b = bundle();
+    let store = store_in(b.path());
+    store.shell_session_id("cli").unwrap();
+    let db = rusqlite::Connection::open(store.path()).unwrap();
+    for bad in [String::new(), "z".repeat(64)] {
+        db.execute(
+            "UPDATE runtime_blobs SET body = json_quote(?1) WHERE key = 'shell_session_salt'",
+            [bad],
+        )
+        .unwrap();
+        assert!(matches!(
+            store.shell_session_id("cli"),
+            Err(ArcError::CorruptRow { .. })
+        ));
+    }
+}
+
+#[test]
 fn restart_marks_orphaned_jobs_dead() {
     let b = bundle();
     let s = store_in(b.path());
