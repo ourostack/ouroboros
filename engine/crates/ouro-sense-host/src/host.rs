@@ -2021,7 +2021,8 @@ impl Host {
             // They may be a colleague, so a check that failed in passing is made again.
             if let Some(why) = &unchecked
                 && why.code == code::RETRYABLE
-                && attempt < max
+                && let Ok(Some(turn)) = self.inner.store.turn_attempt(&job.key)
+                && turn.fruitless < max
             {
                 if self
                     .inner
