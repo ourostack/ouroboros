@@ -2278,6 +2278,8 @@ esac
                     ])
                     .env_clear()
                     .env("PATH", dir.path())
+                    // Without a home, a real `gh` writes its state to the source folder.
+                    .env("HOME", dir.path())
                     .env("OURO_TEST_GH", mode)
                     .env("GH_HOST", "custom.invalid");
                 match mode {
