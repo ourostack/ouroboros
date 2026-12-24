@@ -188,7 +188,7 @@ export const COMMAND_REGISTRY: Record<string, CommandHelp & { category: CommandC
   },
   msg: {
     category: "Chat",
-    description: "Send a single message to an agent",
+    description: "Send a single message to an agent, and print its reply when it runs on ouro-v2",
     usage: "ouro msg --to <agent> [--session <id>] [--task <ref>] <message>",
     example: "ouro msg --to ouroboros hello there",
   },

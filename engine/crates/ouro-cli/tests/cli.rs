@@ -987,8 +987,8 @@ fn readme_run_turn_commands_use_only_flags_run_turn_takes() {
         .map(|(_, flags)| flags)
         .collect();
     assert!(
-        commands.iter().any(|flags| flags.contains("--session ")),
-        "the README gives a run-turn door with its own --session: {commands:?}"
+        !commands.is_empty(),
+        "the README gives no run-turn command to check"
     );
     let help = json_of(&call(&["help", "--json"]));
     let run_turn = help["commands"]

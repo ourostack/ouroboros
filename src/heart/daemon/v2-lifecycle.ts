@@ -8,7 +8,7 @@ import { v2Missing } from "./cli-exec"
 import type { OuroCliDeps } from "./cli-types"
 import type { DoctorCategory, DoctorCheck } from "./doctor-types"
 import { shellArg } from "./mcp-canary"
-import { agentsOnV2OnlyMachine, captureV2Command, findLiveV2Daemon, listChoosableAgents, listV2Agents, type V2Agent, type V2Answer } from "./v2-daemon"
+import { agentsOnV2OnlyMachine, captureV2Command, findLiveV2Daemon, listChoosableAgents, listV2Agents, type V2Agent, type V2Answer, type V2Patience } from "./v2-daemon"
 
 type V2Verb = "up" | "down" | "status" | "doctor"
 
@@ -16,11 +16,11 @@ function bundlesRootOf(deps: OuroCliDeps): string {
   return deps.bundlesRoot ?? getAgentBundlesRoot()
 }
 
-function v2AgentsHere(deps: OuroCliDeps): V2Agent[] {
+export function v2AgentsHere(deps: OuroCliDeps): V2Agent[] {
   return listV2Agents(bundlesRootOf(deps), deps.homeDir)
 }
 
-function v1AgentsHere(deps: OuroCliDeps, v2Agents: V2Agent[]): string[] {
+export function v1AgentsHere(deps: OuroCliDeps, v2Agents: V2Agent[]): string[] {
   const onV2 = new Set(v2Agents.map(({ name }) => name))
   return listChoosableAgents({ bundlesRoot: bundlesRootOf(deps) }).filter((name) => !onV2.has(name))
 }
@@ -30,17 +30,17 @@ function codedError(code: string, message: string): Error {
 }
 
 /** The ouro-v2 agent `name`. A Mac's disk finds `ada.ouro` for "Ada", so v1 would take that name for one of its own. */
-function findV2Agent(name: string, v2Agents: V2Agent[], v1Agents: string[]): V2Agent | undefined {
+export function findV2Agent(name: string, v2Agents: V2Agent[], v1Agents: string[]): V2Agent | undefined {
   const exact = v2Agents.find((agent) => agent.name === name)
   if (exact || v1Agents.includes(name)) return exact
   return v2Agents.find((agent) => agent.name.toLowerCase() === name.toLowerCase())
 }
 
-function hasBundle(name: string, deps: OuroCliDeps): boolean {
+export function hasBundle(name: string, deps: OuroCliDeps): boolean {
   return fs.existsSync(path.join(bundlesRootOf(deps), `${name}.ouro`))
 }
 
-function noAgent(name: string, v2Agents: V2Agent[], v1Agents: string[]): Error {
+export function noAgent(name: string, v2Agents: V2Agent[], v1Agents: string[]): Error {
   const names = [...v2Agents.map((agent) => agent.name), ...v1Agents].sort()
   return codedError("no-agent", `There is no agent named ${name} to run here. ${names.length > 0 ? `Agents here: ${names.join(", ")}.` : "There are no agents here."}`)
 }
@@ -56,12 +56,16 @@ function namedV2Agent(name: string, v2Agents: V2Agent[], v1Agents: string[], dep
 
 /** Asks ouro-v2 about one agent, and fails when ouro-v2 isn't installed. */
 async function askV2(verb: V2Verb, agent: V2Agent, deps: OuroCliDeps, json = false): Promise<V2Answer> {
-  // The switch keeps a test that gives no stand-in away from a real agent on the machine that runs it.
-  const real = (globalThis as Record<symbol, unknown>)[Symbol.for("ouro.test.noRealOuroV2")] ? async () => null : captureV2Command
-  const ask = deps.captureV2Command ?? real
-  const answer = await ask([verb, ...(json ? ["--json"] : []), "--bundle", agent.bundleRoot])
+  const answer = await v2Runner(deps)([verb, ...(json ? ["--json"] : []), "--bundle", agent.bundleRoot])
   if (!answer) throw v2Missing(`${agent.name} runs on ouro-v2`, `\`ouro\` can't reach it`, `${verb} --bundle ${shellArg(agent.bundleRoot)}`)
   return answer
+}
+
+/** What runs an ouro-v2 command and keeps its answer. */
+export function v2Runner(deps: OuroCliDeps): NonNullable<OuroCliDeps["captureV2Command"]> {
+  // The switch keeps a test that gives no stand-in away from a real agent on the machine that runs it.
+  const real = (globalThis as Record<symbol, unknown>)[Symbol.for("ouro.test.noRealOuroV2")] ? async () => null : (args: string[], patience?: V2Patience) => captureV2Command(args, patience)
+  return deps.captureV2Command ?? real
 }
 
 function printed(answer: V2Answer): string {
