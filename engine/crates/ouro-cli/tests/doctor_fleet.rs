@@ -260,3 +260,30 @@ fn the_vault_is_read_with_no_ouro_or_node_here() {
     server.vault(h, "here");
     assert_eq!(custody()["code"], "custody_provider_not_backed_up");
 }
+
+#[test]
+fn one_sense_is_only_checked_where_it_runs() {
+    let home = tempfile::tempdir().unwrap();
+    let h = home.path();
+    write(
+        &h.join(".ouro-cli/fleet.json"),
+        r#"{"agents": [{"agent": "far", "ssh": "box"}, {"agent": "old", "engine": "v1"}]}"#,
+    );
+    for agent in ["far", "old"] {
+        let (code, text) = doctor(h, &["--agent", agent, "--sense", "imessage"]);
+        assert_eq!(code, 2, "{text}");
+        assert!(
+            text.contains("doesn't run on ouro-v2 on this machine"),
+            "{text}"
+        );
+    }
+    for other in [&["--all"][..], &["--fix"], &["--tell", "someone"]] {
+        let (code, text) = doctor(h, &[&["--sense", "imessage"][..], other].concat());
+        let other = other[0];
+        assert_eq!(code, 2, "{text}");
+        assert!(
+            text.contains(&format!("can't be combined with `{other}`")),
+            "{text}"
+        );
+    }
+}

@@ -299,9 +299,9 @@ export const COMMAND_REGISTRY: Record<string, CommandHelp & { category: CommandC
   connect: {
     category: "Auth",
     description: "Set up providers, portable integrations, and local senses from one guided screen",
-    usage: "ouro connect [providers|search|perplexity|embeddings|teams|bluebubbles|mail|voice|a2a|telegram|workbench] [--agent <name>]",
+    usage: "ouro connect [providers|search|perplexity|embeddings|teams|imessage|mail|voice|a2a|telegram|workbench] [--agent <name>]",
     example: "ouro connect",
-    subcommands: ["providers", "search", "perplexity", "embeddings", "teams", "bluebubbles", "mail", "voice", "a2a", "telegram", "workbench"],
+    subcommands: ["providers", "search", "perplexity", "embeddings", "teams", "imessage", "mail", "voice", "a2a", "telegram", "workbench"],
   },
   a2a: {
     category: "Friends",
@@ -639,8 +639,13 @@ const SUBCOMMAND_HELP: Record<string, CommandHelp> = {
     usage: "ouro connect teams [--agent <name>]",
     example: "ouro connect teams",
   },
+  "connect imessage": {
+    description: "Let people text an agent, through BlueBubbles on this Mac; on ouro-v2 it needs only BlueBubbles' password, which it tests, keeps in the keychain and starts listening with",
+    usage: "ouro connect imessage [--agent <name>] [--api-key-file <path>] [--server-url <url>] [--port <port>]",
+    example: "ouro connect imessage --agent <agent>",
+  },
   "connect bluebubbles": {
-    description: "Attach BlueBubbles iMessage to this machine only, install or hand off its native host lifecycle, and reconcile the Ouro-owned webhook; it does not travel with the agent",
+    description: "For an agent on v1 (on ouro-v2, use connect imessage): attach BlueBubbles iMessage to this machine only, install or hand off its native host lifecycle, and reconcile the Ouro-owned webhook; it does not travel with the agent",
     usage: "ouro connect bluebubbles [--agent <name>]",
     example: "ouro connect bluebubbles",
   },

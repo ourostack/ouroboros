@@ -1,5 +1,6 @@
 //! `ouro-v2 senses --connect <channel>`: sets a channel up with the job that listens for it.
 //! Telegram gets a bot of its own, and running it again with a new token replaces the old one.
+//! iMessage gets BlueBubbles' password, and a new one replaces the old one.
 //! A2A gets an address other agents can write to, and running it again can change that address.
 
 use crate::ax::{AxRef, OutcomeBuilder, OutcomeState, Postcondition};
@@ -7,6 +8,7 @@ use crate::backup_cli::reply;
 use crate::restart_cli::{self, COMES_BACK, answering_since, turns_running, wait};
 use crate::{ExecResult, failure, live_client_for, next_step};
 use ouro_core::ouro_cli::{agent_word, shell_word};
+use ouro_core::{OsRng, random_hex};
 use ouro_daemon::Daemon;
 use ouro_daemon::control_api::read_descriptor;
 use ouro_daemon::credentials::{KeychainBackend, OsKeychain};
@@ -22,6 +24,12 @@ use std::time::{Duration, Instant};
 const TELEGRAM: &str = "https://api.telegram.org";
 /// Where the bot's token is in the keychain; `sense-telegram` looks there.
 const ACCOUNT: &str = "senses/telegram";
+/// Where BlueBubbles' password and the secret its posts carry are in the keychain;
+/// `sense-imessage` looks there.
+const PASSWORD: &str = "senses/imessage";
+/// Where BlueBubbles answers unless its own settings say otherwise.
+const BLUEBUBBLES: &str = "http://127.0.0.1:1234";
+const WEBHOOK: &str = "senses/imessage-webhook";
 /// 3 s: Claude 12-24, a second program on the same bot shows within about one; a guess.
 const HOLDS: Duration = Duration::from_secs(3);
 /// 4 min: Claude 12-24, a daemon's 2 minutes for its vault, 90 s to settle and some for git; a sum.
@@ -65,10 +73,39 @@ const AGENTS: Channel = Channel {
     stuck: "unlock the login keychain, where its key is",
 };
 
+const MESSAGES: Channel = Channel {
+    id: "imessage",
+    name: "iMessage",
+    options: &["--listen", "--server-url", "--staging-dir", "--keychain"],
+    by_hand: "to change its password, put the new one in the file that job names",
+    stuck: "keep BlueBubbles and Messages open and the login keychain unlocked",
+};
+
 /// Gives the agent the Telegram bot `token` belongs to.
 pub(crate) fn telegram(daemon: &Daemon, token: Result<impl AsRef<str>, String>) -> ExecResult {
     set_up(daemon, &TELEGRAM_BOT, String::new(), |here| match token {
         Ok(token) => here.telegram(token.as_ref().trim()),
+        Err(problem) => Err((problem, here.again())),
+    })
+}
+
+/// Gives the agent the messages of this Mac's Messages app, through BlueBubbles, which posts them to
+/// `listen`. It is at `server`, or else where the job here finds it.
+pub(crate) fn imessage(
+    daemon: &Daemon,
+    password: Result<impl AsRef<str>, String>,
+    server: Option<&str>,
+    listen: &str,
+) -> ExecResult {
+    let mut asked = String::new();
+    if let Some(server) = server {
+        asked = format!(" --server-url {}", shell_word(server));
+    }
+    if let Ok(at) = listen.parse::<SocketAddr>() {
+        asked = format!("{asked} --port {}", at.port());
+    }
+    set_up(daemon, &MESSAGES, asked, |here| match password {
+        Ok(password) => here.imessage(password.as_ref().trim(), server, listen),
         Err(problem) => Err((problem, here.again())),
     })
 }
@@ -216,6 +253,194 @@ impl Connect<'_> {
         Ok(self.outcome(OutcomeState::Done, data, text))
     }
 
+    fn imessage(
+        &self,
+        password: &str,
+        server: Option<&str>,
+        listen: &str,
+    ) -> Result<ExecResult, Stop> {
+        let server = server.map(str::to_string);
+        let server = server.or_else(|| self.option("--server-url"));
+        let server = server.unwrap_or_else(|| BLUEBUBBLES.into());
+        let server = server.trim_end_matches('/');
+        let at = listen.parse::<SocketAddr>().ok();
+        let at = at.filter(|at| at.ip().is_loopback()).ok_or_else(|| {
+            (
+                format!("`{listen}` is not a port of this Mac alone, such as 127.0.0.1:18790; nothing was changed"),
+                "give the port with `--port`".into(),
+            )
+        })?;
+        if parts(server).0 != "http" || !on_this_mac(server) {
+            return Err((
+                format!(
+                    "{server} is not a BlueBubbles on this Mac, and it has to run where the agent does; nothing was changed"
+                ),
+                "give `--server-url` its local address, such as http://127.0.0.1:1234".into(),
+            ));
+        }
+        let ready = self.ready()?;
+        let texts = BlueBubbles { server, password };
+        let account = self.account(&texts)?;
+        let hooks = texts
+            .ask("GET", "webhook", None)
+            .map_err(|e| self.refused(&texts, e))?;
+        let hooks: Vec<(Value, String)> = hooks
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|h| Some((h["id"].clone(), h["url"].as_str()?.to_string())))
+            .collect();
+        let now = self.option("--listen").and_then(|now| now.parse().ok());
+        let own_port = now.map(|now: SocketAddr| now.port());
+        // Two agents that get the same texts would both answer them.
+        let other = hooks.iter().find_map(|(_, url)| {
+            let to_an_agent =
+                url.contains("/webhook?secret=") || url.contains("/bluebubbles-webhook");
+            let port = local_port(url).filter(|port| to_an_agent && Some(*port) != own_port)?;
+            // One that is stopped listens there again when it starts.
+            let job = self.job_on(port);
+            let answers = || answers(SocketAddr::new(at.ip(), port));
+            (job.is_some() || answers()).then_some((port, job))
+        });
+        if let Some((port, job)) = other {
+            let which = job.map_or_else(
+                || format!("`lsof -nP -iTCP:{port} -sTCP:LISTEN` names its program"),
+                |job| format!("its job is {}", job.display()),
+            );
+            return Err((
+                format!(
+                    "another agent on this Mac already gets these texts, on port {port}, and both would answer them; nothing was changed"
+                ),
+                format!("take iMessage from that agent first ({which}), then run this again"),
+            ));
+        }
+        if !(own_port == Some(at.port()) && self.job()?.loaded(self.run)) {
+            free_to_listen(at, at)?;
+        }
+
+        let service = format!("ouroboros-v2.{}", self.agent);
+        let locked = |e: String| {
+            (
+                format!("the password was not saved in the keychain: {e}"),
+                "unlock the login keychain, then run this again; nothing was changed".into(),
+            )
+        };
+        let secret = self.keychain.get(&service, WEBHOOK).map_err(locked)?;
+        let secret = secret.unwrap_or_else(|| random_hex(&OsRng, 32));
+        for (account, value) in [(WEBHOOK, secret.as_str()), (PASSWORD, password)] {
+            self.keychain
+                .set(&service, account, value)
+                .map_err(locked)?;
+        }
+        let half = |problem: String| {
+            (
+                format!("BlueBubbles' password is saved, and the rest is not done: {problem}"),
+                self.again(),
+            )
+        };
+        ouro_daemon::agent_json::enable_sense(self.bundle, "imessage", Some(("listen", listen)))
+            .map_err(half)?;
+        let staging = self.own().join("staging");
+        let staging = staging.to_string_lossy();
+        let mut options = vec!["--listen", listen, "--server-url", server];
+        options.extend(["--staging-dir", &staging, "--keychain", &service]);
+        self.start_job(&options).map_err(half)?;
+
+        let hook = format!("http://{at}/webhook?secret={secret}");
+        let not_posted =
+            |(_, e)| half(format!("BlueBubbles did not take where to post texts: {e}"));
+        if !hooks.iter().any(|(_, url)| *url == hook) {
+            let new = json!({"url": hook, "events": ["*"]});
+            texts
+                .ask("POST", "webhook", Some(new))
+                .map_err(not_posted)?;
+        }
+        for (id, url) in &hooks {
+            // One this agent had before: BlueBubbles would post each text twice, or in vain.
+            let old = local_port(url) == Some(at.port()) || url.contains(&secret);
+            if old && *url != hook {
+                texts
+                    .ask("DELETE", &format!("webhook/{id}"), None)
+                    .map_err(not_posted)?;
+            }
+        }
+
+        let data =
+            json!({"sense": "imessage", "account": account, "server": server, "listen": listen});
+        if self.taken(&ready).map_err(half)? {
+            return Ok(self.queued("iMessage", data));
+        }
+        self.listens()?;
+        let agent = agent_word(self.bundle);
+        let text = format!(
+            "`{}` gets the texts sent to {account}. It holds messages from people it doesn't know: send it one, then tell it in `ouro chat {agent}` that it was you.",
+            self.agent
+        );
+        Ok(self.outcome(OutcomeState::Done, data, text))
+    }
+
+    /// Whose texts BlueBubbles gives, once it takes the password and can send.
+    fn account(&self, texts: &BlueBubbles) -> Result<String, Stop> {
+        if texts.password.is_empty() {
+            return Err((
+                "there is no password; nothing was changed".into(),
+                "copy it from BlueBubbles > Settings, then run this again".into(),
+            ));
+        }
+        let info = texts
+            .ask("GET", "server/info", None)
+            .map_err(|e| self.refused(texts, e))?;
+        let computer = info["computer_id"].as_str().unwrap_or_default();
+        let user = computer.split('@').next().filter(|user| !user.is_empty());
+        let user = user.unwrap_or("this Mac's user");
+        if info["private_api"] == false {
+            return Err((
+                "BlueBubbles can't send while its Private API is off; nothing was changed".into(),
+                "turn it on in BlueBubbles > Settings, as https://docs.bluebubbles.app/private-api shows, then run this again".into(),
+            ));
+        }
+        if info["helper_connected"] == false {
+            return Err((
+                "BlueBubbles' Private API has not reached Messages, so it can't send; nothing was changed".into(),
+                "open Messages, wait until BlueBubbles > Settings says the helper is connected, then run this again".into(),
+            ));
+        }
+        let account = texts.ask("GET", "icloud/account", None).unwrap_or_default();
+        let none = |key: &str| account.get(key).is_some_and(Value::is_null);
+        if none("apple_id") && none("active_alias") {
+            return Err((
+                format!("iMessage is signed out for {user}; nothing was changed"),
+                "sign in to Messages there with this agent's Apple account, then run this again"
+                    .into(),
+            ));
+        }
+        let address = ["active_alias", "apple_id"]
+            .into_iter()
+            .find_map(|key| account[key].as_str().filter(|a| !a.is_empty()));
+        Ok(address.map_or_else(|| format!("{user}'s Messages account"), str::to_string))
+    }
+
+    /// What BlueBubbles' refusal means, before anything was changed.
+    fn refused(&self, texts: &BlueBubbles, (status, problem): (u16, String)) -> Stop {
+        match status {
+            401 | 403 => (
+                "BlueBubbles does not take this password; nothing was changed".into(),
+                "copy it from BlueBubbles > Settings, then run this again".into(),
+            ),
+            0 => (
+                format!(
+                    "BlueBubbles does not answer at {}: {problem}; nothing was changed",
+                    texts.server
+                ),
+                "open BlueBubbles, or give the local address it shows with `--server-url`, then run this again".into(),
+            ),
+            _ => (
+                format!("BlueBubbles could not answer: {problem}; nothing was changed"),
+                self.again(),
+            ),
+        }
+    }
+
     fn a2a(&self, listen: &str, public: Option<&str>) -> Result<ExecResult, Stop> {
         let at: SocketAddr = listen.parse().map_err(|_| {
             (
@@ -241,13 +466,8 @@ impl Connect<'_> {
             ));
         }
         let ready = self.ready()?;
-        let job = self.job_options();
-        let before = |option: &str| {
-            let at = job.iter().position(|a| a == option)?;
-            job.get(at + 1).cloned()
-        };
         // The address of this Mac alone follows the port, so only one from outside is kept.
-        let kept = before("--public-url").filter(|url| !on_this_mac(url));
+        let kept = self.option("--public-url").filter(|url| !on_this_mac(url));
         let relay = self.relay();
         let public = public.map(str::to_string).or(kept);
         if public.is_none() && relay.is_none() && !here.ip().is_loopback() {
@@ -259,7 +479,9 @@ impl Connect<'_> {
             ));
         }
         let url = public.or_else(|| relay.is_none().then(|| format!("http://{here}")));
-        let now = before("--listen").and_then(|now| now.parse::<SocketAddr>().ok());
+        let now = self
+            .option("--listen")
+            .and_then(|now| now.parse::<SocketAddr>().ok());
         // The job this replaces has the port until it stops.
         let own_port = now.is_some_and(|now| now.port() == at.port());
         if !(own_port && self.job()?.loaded(self.run)) {
@@ -553,10 +775,39 @@ impl Connect<'_> {
 
     /// The command line of the job at this channel's own place, when there is one.
     fn job_options(&self) -> Vec<String> {
-        let plist = self.plist();
+        self.options_of(&self.plist())
+    }
+
+    /// Another agent's job for this channel that listens on `port`, whether or not it runs now.
+    fn job_on(&self, port: u16) -> Option<PathBuf> {
+        let program = format!("sense-{}", self.channel.id);
+        let listens = |plist: &PathBuf| {
+            let job = self.options_of(plist);
+            job.iter().any(|a| a.ends_with(&program))
+                && job
+                    .windows(2)
+                    .any(|w| w[0] == "--listen" && w[1].ends_with(&format!(":{port}")))
+        };
+        let files = std::fs::read_dir(self.agents_dir).into_iter().flatten();
+        files
+            .flatten()
+            .map(|file| file.path())
+            .filter(|path| path.extension().is_some_and(|e| e == "plist"))
+            .filter(|path| *path != self.plist())
+            .find(listens)
+    }
+
+    fn options_of(&self, plist: &Path) -> Vec<String> {
         let args = ["-convert", "json", "-o", "-", &plist.to_string_lossy()];
         let text = (self.run)("plutil", &args).unwrap_or_default();
         launchd::plist_arguments(&text).unwrap_or_default()
+    }
+
+    /// What the job at this channel's own place gives `option`.
+    fn option(&self, option: &str) -> Option<String> {
+        let mut job = self.job_options().into_iter();
+        job.find(|a| a == option)?;
+        job.next()
     }
 
     /// Only one program can have the channel, so a job someone else set up stays as it is.
@@ -687,9 +938,10 @@ impl Connect<'_> {
         let mut good_since = None;
         loop {
             let sense = self.sense().unwrap_or_default();
+            let status = sense["health"]["status"].as_str().unwrap_or_default();
             let wrong = if sense["connected"] != true {
                 Some("it has not connected to the daemon".to_string())
-            } else if sense["health"]["status"] == "error" {
+            } else if ["error", "needs_config"].contains(&status) {
                 let detail = sense["health"]["detail"].as_str();
                 Some(detail.unwrap_or("it reports an error").to_string())
             } else {
@@ -764,8 +1016,7 @@ fn free_to_listen(at: SocketAddr, here: SocketAddr) -> Result<(), Stop> {
     let another_port = || "choose another port with `--port`, or stop what uses that one".into();
     let cant = |why: String| format!("this can't listen on {at}: {why}; nothing was changed");
     // macOS lets two programs share a port when one listens on every address.
-    // 1 s: Claude 12-24, for this Mac answering itself; guess, not measured.
-    if std::net::TcpStream::connect_timeout(&here, Duration::from_secs(1)).is_ok() {
+    if answers(here) {
         return Err((
             cant("another program already uses that port".into()),
             another_port(),
@@ -785,6 +1036,18 @@ fn free_to_listen(at: SocketAddr, here: SocketAddr) -> Result<(), Stop> {
         })
 }
 
+/// Whether a program on this Mac listens on `at`.
+fn answers(at: SocketAddr) -> bool {
+    // 1 s: Claude 12-24, for this Mac answering itself; guess, not measured.
+    std::net::TcpStream::connect_timeout(&at, Duration::from_secs(1)).is_ok()
+}
+
+/// The port of this Mac that `url` leads to.
+fn local_port(url: &str) -> Option<u16> {
+    let port = parts(url).1.rsplit(':').next()?;
+    port.parse().ok().filter(|_| on_this_mac(url))
+}
+
 /// The scheme of an address, and its host with the port.
 fn parts(url: &str) -> (&str, &str) {
     let (scheme, rest) = url.split_once("://").unwrap_or(("", url));
@@ -797,7 +1060,8 @@ fn on_this_mac(url: &str) -> bool {
     let host = parts(url).1;
     ["127.0.0.1", "localhost", "[::1]"].iter().any(|own| {
         let port = host.strip_prefix(own);
-        port.is_some_and(|port| port.is_empty() || port.starts_with(':'))
+        let number = |port: &str| port.parse::<u16>().is_ok();
+        port.is_some_and(|port| port.is_empty() || port.strip_prefix(':').is_some_and(number))
     })
 }
 
@@ -818,6 +1082,45 @@ fn card(url: &str) -> Option<Value> {
     // 10 s: Claude 12-24, a tunnel answers in one or two; a guess.
     let request = ureq::get(&card_at(url)).timeout(Duration::from_secs(10));
     serde_json::from_str(&request.call().ok()?.into_string().ok()?).ok()
+}
+
+/// The BlueBubbles server that has this Mac's texts.
+struct BlueBubbles<'a> {
+    server: &'a str,
+    password: &'a str,
+}
+
+impl BlueBubbles<'_> {
+    /// What it says to `method` on `path`, or the HTTP status (0 for no answer) and what went
+    /// wrong. The address holds the password, so an error never shows it.
+    fn ask(&self, method: &str, path: &str, body: Option<Value>) -> Result<Value, (u16, String)> {
+        let request = ureq::request(method, &format!("{}/api/v1/{path}", self.server))
+            .query("password", self.password)
+            // 20 s: Claude 12-24, someone is waiting at a prompt; a guess.
+            .timeout(Duration::from_secs(20));
+        let answer = match body {
+            Some(body) => request
+                .set("Content-Type", "application/json")
+                .send_string(&body.to_string()),
+            None => request.call(),
+        };
+        let answer = match answer {
+            Ok(answer) => answer.into_string().unwrap_or_default(),
+            Err(ureq::Error::Status(status, _)) => return Err((status, format!("HTTP {status}"))),
+            Err(ureq::Error::Transport(e)) => {
+                return Err((0, format!("no connection ({})", e.kind())));
+            }
+        };
+        let mut answer: Value = serde_json::from_str(&answer)
+            .map_err(|_| (0, "what answers there is not BlueBubbles".to_string()))?;
+        match answer["status"]
+            .as_u64()
+            .and_then(|s| u16::try_from(s).ok())
+        {
+            Some(status @ 400..=599) => Err((status, format!("status {status}"))),
+            _ => Ok(answer["data"].take()),
+        }
+    }
 }
 
 /// Telegram's answer to `method`, or the HTTP status (0 for none) and what went wrong. The address
@@ -843,6 +1146,7 @@ mod tests {
     use super::*;
     use ouro_daemon::credentials::MemoryKeychain;
     use std::cell::{Cell, RefCell};
+    use std::sync::{Arc, Mutex};
 
     const TOKEN: &str = "123456:ABC-def_1";
 
@@ -907,7 +1211,7 @@ mod tests {
             for folder in ["bin", "ada.ouro", "agents"] {
                 std::fs::create_dir(dir.path().join(folder)).unwrap();
             }
-            for program in ["bin/sense-telegram", "bin/sense-a2a"] {
+            for program in ["bin/sense-telegram", "bin/sense-imessage", "bin/sense-a2a"] {
                 std::fs::write(dir.path().join(program), "").unwrap();
             }
             std::fs::write(
@@ -989,9 +1293,29 @@ mod tests {
             self.set_up(&AGENTS, |here| here.a2a(listen, public))
         }
 
+        fn imessage(&self, texts: &Texts, password: &str, listen: &str) -> (&'static str, String) {
+            let (state, said) = self.set_up(&MESSAGES, |here| {
+                here.imessage(password, texts.given.then_some(&*texts.at), listen)
+            });
+            for secret in [Some(password.to_string()), self.webhook_secret()] {
+                let shown = secret.filter(|s| !s.is_empty() && said.contains(s));
+                assert_eq!(shown, None, "{said}");
+            }
+            (state, said)
+        }
+
+        fn webhook_secret(&self) -> Option<String> {
+            self.keychain.get("ouroboros-v2.ada", WEBHOOK).unwrap()
+        }
+
         /// The options after `sense-a2a`'s token file.
         fn a2a_job(&self) -> Vec<String> {
-            let job = self.dir.path().join("agents/bot.ouro.v2.ada.a2a.plist");
+            self.job_of("a2a")
+        }
+
+        fn job_of(&self, sense: &str) -> Vec<String> {
+            let job = format!("agents/bot.ouro.v2.ada.{sense}.plist");
+            let job = self.dir.path().join(job);
             let job = std::fs::read_to_string(job).unwrap_or_default();
             let options = launchd::plist_arguments(&job).unwrap_or_default();
             options.into_iter().skip(5).collect()
@@ -1064,10 +1388,255 @@ mod tests {
             let agent = std::fs::read_to_string(self.bundle().join("agent.json")).unwrap();
             assert_eq!(agent, "{\"name\": \"ada\"}");
             assert_eq!(self.saved(), None);
+            assert_eq!(self.webhook_secret(), None);
             assert!(self.restarts.borrow().is_empty());
             let calls = self.calls.borrow();
             assert!(!calls.iter().any(|c| c.contains("bootstrap")), "{calls:?}");
         }
+    }
+
+    /// A BlueBubbles that takes the password `right one`, and where it posts texts.
+    struct Texts {
+        at: String,
+        hooks: Arc<Mutex<Vec<(u64, String)>>>,
+        /// Whether the person says where it is.
+        given: bool,
+    }
+
+    impl Texts {
+        fn new(hooks: &[String]) -> Self {
+            Self::that_says(hooks, json!({}), json!({"active_alias": "ada@example.com"}))
+        }
+
+        fn that_says(hooks: &[String], info: Value, account: Value) -> Self {
+            let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+            let at = format!("http://{}", server.server_addr().to_ip().unwrap());
+            let hooks = Arc::new(Mutex::new(
+                (1..).zip(hooks.iter().cloned()).collect::<Vec<_>>(),
+            ));
+            let shared = hooks.clone();
+            std::thread::spawn(move || {
+                for mut request in server.incoming_requests() {
+                    let url = request.url().to_string();
+                    let mut body = String::new();
+                    request.as_reader().read_to_string(&mut body).unwrap();
+                    let mut hooks = shared.lock().unwrap();
+                    let data = match (request.method().as_str(), url.split('?').next().unwrap()) {
+                        _ if !url.ends_with("?password=right%20one")
+                            && !url.ends_with("?password=right+one") =>
+                        {
+                            None
+                        }
+                        ("GET", "/api/v1/server/info") => Some(info.clone()),
+                        ("GET", "/api/v1/icloud/account") => Some(account.clone()),
+                        ("GET", "/api/v1/webhook") => Some(json!(
+                            hooks
+                                .iter()
+                                .map(|(id, url)| json!({"id": id, "url": url}))
+                                .collect::<Vec<_>>()
+                        )),
+                        ("POST", "/api/v1/webhook") => {
+                            let new: Value = serde_json::from_str(&body).unwrap();
+                            assert_eq!(new["events"], json!(["*"]));
+                            let id = hooks.iter().map(|(id, _)| id + 1).max().unwrap_or(1);
+                            hooks.push((id, new["url"].as_str().unwrap().into()));
+                            Some(json!({}))
+                        }
+                        ("DELETE", path) => {
+                            hooks.retain(|(id, _)| !path.ends_with(&format!("/{id}")));
+                            Some(json!({}))
+                        }
+                        other => panic!("{other:?}"),
+                    };
+                    drop(hooks);
+                    let status = if data.is_some() { 200 } else { 401 };
+                    let answer = json!({"status": status, "data": data}).to_string();
+                    let answer = tiny_http::Response::from_string(answer);
+                    let _ = request.respond(answer.with_status_code(status));
+                }
+            });
+            Self {
+                at,
+                hooks,
+                given: true,
+            }
+        }
+
+        fn posts_to(&self) -> Vec<String> {
+            let hooks = self.hooks.lock().unwrap();
+            hooks.iter().map(|(_, url)| url.clone()).collect()
+        }
+    }
+
+    #[test]
+    fn bluebubbles_password_ends_as_a_job_that_gets_the_texts() {
+        let mac = Mac::new();
+        let was = r#"{"senses": {"bluebubbles": {"enabled": true, "hostUsername": "ada"}}}"#;
+        std::fs::write(mac.bundle().join("agent.json"), was).unwrap();
+        let (at, other) = (free(), "https://example.com/hook".to_string());
+        let old = format!("http://localhost:{}/bluebubbles-webhook", &at[10..]);
+        let mut texts = Texts::new(&[old, other.clone()]);
+        let (state, said) = mac.imessage(&texts, "right one", &at);
+        assert_eq!(state, "done", "{said}");
+        assert!(said.contains("ada@example.com"), "{said}");
+        assert!(said.contains("in `ouro chat ada`"), "{said}");
+
+        let secret = mac.webhook_secret().unwrap();
+        let ours = format!("http://{at}/webhook?secret={secret}");
+        assert_eq!(texts.posts_to(), [other.clone(), ours.clone()]);
+        let agent = std::fs::read_to_string(mac.bundle().join("agent.json")).unwrap();
+        let agent: Value = serde_json::from_str(&agent).unwrap();
+        assert_eq!(
+            agent["senses"],
+            json!({"bluebubbles": {"enabled": false, "hostUsername": "ada"},
+                "imessage": {"enabled": true, "listen": at}})
+        );
+        let job = mac.job_of("imessage").join(" ");
+        assert!(job.contains("--keychain ouroboros-v2.ada"), "{job}");
+        assert!(
+            !job.contains("right one") && !job.contains(&secret),
+            "{job}"
+        );
+        assert_eq!(*mac.restarts.borrow(), [false]);
+
+        // A new address keeps the secret, needs no restart, and leaves no second way in.
+        *mac.says.borrow_mut() = vec![working()];
+        let _its_own = std::net::TcpListener::bind(&at).unwrap();
+        let (state, said) = mac.imessage(&texts, "right one", &at);
+        assert_eq!(state, "done", "{said}");
+        assert_eq!(texts.posts_to(), [other.clone(), ours]);
+        let next = free();
+        // Where BlueBubbles is needn't be said twice.
+        texts.given = false;
+        let (state, said) = mac.imessage(&texts, "right one", &next);
+        assert_eq!(state, "done", "{said}");
+        let ours = format!("http://{next}/webhook?secret={secret}");
+        assert_eq!(texts.posts_to(), [other, ours]);
+        assert_eq!(mac.restarts.borrow().len(), 1);
+    }
+
+    #[test]
+    fn a_bluebubbles_that_would_not_work_changes_nothing() {
+        let fine = json!({"active_alias": "ada@example.com"});
+        let out = json!({"apple_id": null, "active_alias": null});
+        for (password, info, account, why) in [
+            ("", json!({}), &fine, "there is no password"),
+            ("wrong", json!({}), &fine, "does not take this password"),
+            (
+                "right one",
+                json!({"private_api": false}),
+                &fine,
+                "Private API is off",
+            ),
+            (
+                "right one",
+                json!({"private_api": true, "helper_connected": false}),
+                &fine,
+                "has not reached Messages",
+            ),
+            (
+                "right one",
+                json!({"computer_id": "bob@mini"}),
+                &out,
+                "signed out for bob",
+            ),
+        ] {
+            let mac = Mac::new();
+            let texts = Texts::that_says(&[], info, account.clone());
+            let (state, said) = mac.imessage(&texts, password, &free());
+            assert_eq!(state, "failed", "{said}");
+            assert!(said.contains(why), "{said}");
+            assert!(texts.posts_to().is_empty());
+            mac.untouched();
+        }
+    }
+
+    #[test]
+    fn a_bluebubbles_or_port_out_of_reach_changes_nothing() {
+        let taken = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let taken = taken.local_addr().unwrap().to_string();
+        let free = free();
+        for (server, listen, why) in [
+            (
+                Some("http://127.0.0.1:1"),
+                free.as_str(),
+                "does not answer at",
+            ),
+            (
+                Some("https://bubbles.example"),
+                &free,
+                "not a BlueBubbles on",
+            ),
+            (Some("127.0.0.1:1234"), &free, "not a BlueBubbles on"),
+            (
+                Some("http://127.0.0.1:1@bubbles.example"),
+                &free,
+                "not a BlueBubbles on",
+            ),
+            (None, "0.0.0.0:18790", "is not a port of this Mac alone"),
+            (None, "18790", "is not a port of this Mac alone"),
+            (None, &taken, "can't listen on"),
+        ] {
+            let mac = Mac::new();
+            let mut texts = Texts::new(&[]);
+            if let Some(server) = server {
+                texts.at = server.into();
+            }
+            let (state, said) = mac.imessage(&texts, "right one", listen);
+            assert_eq!(state, "failed", "{said}");
+            assert!(said.contains(why), "{said}");
+            mac.untouched();
+        }
+    }
+
+    #[test]
+    fn texts_another_agent_gets_stay_with_it() {
+        let its = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = its.local_addr().unwrap().port();
+        let hook = format!("http://127.0.0.1:{port}/webhook?secret=its-own");
+        let texts = Texts::new(std::slice::from_ref(&hook));
+        let mac = Mac::new();
+        let (state, said) = mac.imessage(&texts, "right one", &free());
+        assert_eq!(state, "failed", "{said}");
+        assert!(said.contains(&format!("on port {port}")), "{said}");
+        assert!(!said.contains("its-own"), "{said}");
+        mac.untouched();
+
+        // One that is only stopped gets them again when it starts, on whichever port this one asks for.
+        drop(its);
+        let job = mac.dir.path().join("agents/bot.ouro.v2.bob.imessage.plist");
+        let bobs = json!({"Label": "bot.ouro.v2.bob.imessage", "ProgramArguments": ["/x/sense-imessage",
+            "--sense-socket", "/x/bob.ouro/state/sense.sock", "--listen", format!("127.0.0.1:{port}")]});
+        std::fs::write(&job, bobs.to_string()).unwrap();
+        for listen in [free(), format!("127.0.0.1:{port}")] {
+            let (state, said) = mac.imessage(&texts, "right one", &listen);
+            assert_eq!(state, "failed", "{said}");
+            assert!(said.contains("bot.ouro.v2.bob.imessage.plist"), "{said}");
+            assert_eq!(texts.posts_to(), std::slice::from_ref(&hook));
+        }
+
+        // One that is gone gets nothing, and its own address is left for it.
+        std::fs::remove_file(&job).unwrap();
+        let (state, said) = mac.imessage(&texts, "right one", &free());
+        assert_eq!(state, "done", "{said}");
+        assert_eq!(texts.posts_to().len(), 2);
+        assert_eq!(texts.posts_to()[0], hook);
+    }
+
+    #[test]
+    fn an_imessage_job_with_password_files_is_left_alone() {
+        let mac = Mac::new();
+        std::fs::write(
+            mac.dir.path().join("agents/bot.ouro.v2.ada.imessage.plist"),
+            json!({"Label": "bot.ouro.v2.ada.imessage", "ProgramArguments": ["/x/sense-imessage",
+                "--sense-socket", mac.bundle().join("state/sense.sock"),
+                "--password-file", "/x/password"]})
+            .to_string(),
+        )
+        .unwrap();
+        let (_, said) = mac.imessage(&Texts::new(&[]), "right one", &free());
+        assert!(said.contains("put the new one in the file"), "{said}");
+        mac.untouched();
     }
 
     #[test]

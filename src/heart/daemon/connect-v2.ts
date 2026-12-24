@@ -55,6 +55,15 @@ interface Installer {
 }
 
 const INSTALLERS: Partial<Record<ConnectTarget, Installer>> = {
+  bluebubbles: {
+    off: "Off. It needs BlueBubbles (bluebubbles.app), which passes on this Mac's Messages.",
+    again: "--api-key-file <path, or /dev/stdin>",
+    toChange: "When BlueBubbles' password changes, run",
+    withIt: "To set it up again with BlueBubbles' password",
+    asks: true,
+    given: (command) => command.apiKeyFile !== undefined || command.serverUrl !== undefined || command.port !== undefined,
+    run: connectIMessage,
+  },
   telegram: {
     off: "Off. It needs a bot of its own, which @BotFather in Telegram makes.",
     again: "--api-key-file <path, or /dev/stdin>",
@@ -85,8 +94,13 @@ function installerFor(channel: Channel): Installer | undefined {
 const ROWS: Array<{ target: ConnectTarget; word: string }> = [
   { target: "providers", word: "providers" },
   { target: "search", word: "search" },
-  ...CHANNELS.map(({ target }) => ({ target, word: target === "bluebubbles" ? "imessage" : target })),
+  ...CHANNELS.map(({ target }) => ({ target, word: wordFor(target) })),
 ]
+
+/** The name of a connection in the commands ouro prints. */
+function wordFor(target: ConnectTarget): string {
+  return target === "bluebubbles" ? "imessage" : target
+}
 
 /** `elsewhere` is the other machine that has it, or had it last. */
 type Row = Pick<TerminalWizardItem, "status" | "summary" | "command"> & { elsewhere?: string }
@@ -98,7 +112,7 @@ interface V2Data {
   providers?: Array<{ provider: string; error: string | null }>
   diagnostics?: Array<{ severity?: string; code?: string; message?: string }>
   self_healing?: { imessage_probe?: { reachable?: boolean; unproven_for_ms?: number | null } | null }
-  senses?: Array<{ id?: string; enabled?: boolean; sense?: string; ok?: boolean; code?: string; says?: string; runs_on?: string | null }>
+  senses?: Array<{ id?: string; enabled?: boolean; sense?: string; ok?: boolean; code?: string; says?: string; fix?: string; runs_on?: string | null }>
   configured?: boolean
 }
 
@@ -193,10 +207,16 @@ function iMessage(sense: Checked, { diagnostics, self_healing }: V2Data): Checke
   return sense
 }
 
-async function readSenses(ask: AskV2): Promise<Senses> {
-  const [senses, doctor] = await Promise.all([ask("senses"), ask("doctor")])
+/** With the ids of one channel, doctor also has that channel try the service it stands for. */
+async function readSenses(ask: AskV2, proving: string[] = []): Promise<Senses> {
+  const [senses, plain] = await Promise.all([ask("senses"), ask("doctor")])
+  const on = new Set((senses.data.senses ?? []).filter((sense) => sense.enabled).map((sense) => sense.id!))
+  const tried = proving.find((id) => on.has(id))
+  const proven = tried && await ask("doctor", "--sense", tried)
+  // An ouro-v2 too old to try one channel still says what it knows.
+  const doctor = proven && proven.data.senses ? proven : plain
   return {
-    on: new Set((senses.data.senses ?? []).filter((sense) => sense.enabled).map((sense) => sense.id!)),
+    on,
     checked: (doctor.data.senses ?? []).map((sense) => (CHANNELS[0]!.senses.includes(sense.sense!) ? iMessage(sense, doctor.data) : sense)),
     unread: !senses.data.senses ? senses.problem : !doctor.data.senses ? doctor.problem : "",
   }
@@ -204,6 +224,11 @@ async function readSenses(ask: AskV2): Promise<Senses> {
 
 function isOn(names: string[], on: Set<string>): boolean {
   return names.some((name) => on.has(name))
+}
+
+/** Whether ouro-v2 has yet to set this channel up here. One that v1 left on under its own name counts too. */
+function notSetUp({ senses }: Channel, { on, unread }: Senses, row: Row & { works: boolean }): boolean {
+  return !unread && !row.works && !row.elsewhere && !on.has(senses[0]!)
 }
 
 /** A channel's state, and whether it needs someone to do something about it. */
@@ -217,8 +242,10 @@ function channelRow(agent: string, names: string[], { on, checked, unread }: Sen
   if (found.ok && found.runs_on) return { works: true, status: "ready", summary: `Runs on ${found.runs_on}, so leave it off here.`, elsewhere: found.runs_on }
   if (found.ok) return { works: true, status: found.unproven ? "attached" : "ready", summary: sentence(found.says!) }
   if (found.code === "daemon_not_running") return { works: false, status: "needs attention", summary: `On, but ${agent} isn't running here.`, command: `ouro up --agent ${name}` }
+  // What only a person can put right, as opening the app the channel stands on. Other fixes are commands, which doctor gives.
+  const fix = found.code === "sense_probe_failed" && found.fix && !found.fix.includes("ouro-v2") ? ` To fix it, ${sentence(found.fix).replace(/^[A-Z](?=[a-z])/, (letter) => letter.toLowerCase())}` : ""
   // Repair restarts the channel's own job where it has one; doctor alone would only name that repair.
-  return { works: false, status: "needs attention", summary: sentence(found.says!), command: found.code === "sense_disconnected" ? `ouro repair --agent ${name}` : doctor, ...(found.runs_on ? { elsewhere: found.runs_on } : {}) }
+  return { works: false, status: "needs attention", summary: `${sentence(found.says!)}${fix}`, command: found.code === "sense_disconnected" ? `ouro repair --agent ${name}` : doctor, ...(found.runs_on ? { elsewhere: found.runs_on } : {}) }
 }
 
 async function readMenu(agent: string, deps: OuroCliDeps): Promise<{ items: TerminalWizardItem[]; others: TerminalWizardItem[] }> {
@@ -230,13 +257,14 @@ async function readMenu(agent: string, deps: OuroCliDeps): Promise<{ items: Term
       { key: "1", label: "Providers", ...providers },
       { key: "2", label: "Web search", ...search },
       ...CHANNELS.map((channel, index) => {
-        const { works: _works, ...row } = channelRow(agent, channel.senses, senses)
-        const setUp = !senses.unread && !isOn(channel.senses, senses.on)
+        const found = channelRow(agent, channel.senses, senses)
+        const { works: _works, ...row } = found
+        const off = !isOn(channel.senses, senses.on)
         const installer = installerFor(channel)
         const how = installer
-          ? { summary: installer.off, command: `ouro connect ${channel.target} --agent ${shellArg(agent)}` }
-          : { summary: `Off. Set up by hand: ${channel.guide}` }
-        return { key: String(index + 3), label: channel.label, ...row, ...(setUp ? how : {}) }
+          ? { summary: off ? installer.off : "It was on in v1, and isn't set up on ouro-v2 yet.", command: `ouro connect ${wordFor(channel.target)} --agent ${shellArg(agent)}` }
+          : off ? { summary: `Off. Set up by hand: ${channel.guide}` } : {}
+        return { key: String(index + 3), label: channel.label, ...row, ...(notSetUp(channel, senses, found) ? how : {}) }
       }),
     ],
     others: senses.checked.filter((sense) => !known.has(sense.sense!)).map((sense) => {
@@ -312,8 +340,52 @@ async function connectTelegram(agent: string, { apiKeyFile: keyFile }: ConnectCo
   return runOnV2(agent, "senses", ["--connect", "telegram"], "nothing was changed", deps, token)
 }
 
+/** Whether a BlueBubbles at `serverUrl` is on this Mac, the only place a password may go. ouro-v2 refuses the same others. */
+function onThisMac(serverUrl: string): boolean {
+  const { protocol, hostname, username } = URL.parse(serverUrl) ?? {}
+  return protocol === "http:" && !username && ["127.0.0.1", "localhost", "[::1]"].includes(hostname!)
+}
+
+/** Tries BlueBubbles' password from v1, so it is only asked for when it no longer works. With `sure`, no answer or an odd one counts as no. */
+async function stillWorks(serverUrl: string, password: string, sure: boolean, deps: OuroCliDeps): Promise<boolean> {
+  /* v8 ignore next -- production default: tests stand in for BlueBubbles @preserve */
+  const get = deps.fetchImpl ?? fetch
+  try {
+    // Origin: 5 seconds, Claude 2026-12-24, for a program on this machine that answers from memory; a guess.
+    const { ok, status } = await get(`${serverUrl.replace(/\/+$/, "")}/api/v1/server/info?password=${encodeURIComponent(password)}`, { signal: AbortSignal.timeout(5_000) })
+    return sure ? ok : status !== 401 && status !== 403
+  } catch {
+    return !sure
+  }
+}
+
+/** Hands ouro-v2 BlueBubbles' password, which it tests, keeps and starts listening with. It says how that went. */
+async function connectIMessage(agent: string, command: ConnectCommand, deps: OuroCliDeps): Promise<string> {
+  const { imessage } = (readJsonObject(path.join(agentBundleRoot(agent, deps), "agent.json")).senses ?? {}) as { imessage?: { enabled?: unknown; listen?: unknown; port?: unknown } }
+  const fresh = imessage?.enabled !== true
+  // Where iMessage is on already, a person is asked, and may leave it as it is. With nobody to ask, as after a setup that
+  // stopped halfway, v1's password may still be good. v1's addresses are out of date.
+  const v1 = fresh || (command.apiKeyFile === undefined && !canAskPerson(deps)) ? await v1MachineConfig(agent, deps) : { config: {}, problem: "" }
+  const { bluebubbles: before, bluebubblesChannel: channel } = v1.config as { bluebubbles?: { serverUrl?: string; password?: string }; bluebubblesChannel?: { port?: number } }
+  const serverUrl = command.serverUrl ?? (fresh ? before?.serverUrl : undefined)
+  // Where ouro-v2 looks when no address is given.
+  const asked = serverUrl ?? "http://127.0.0.1:1234"
+  // ouro-v2 says best why an address elsewhere won't do and, of an agent that comes from v1, why BlueBubbles gives no answer.
+  const kept = command.apiKeyFile === undefined && before?.password && (!onThisMac(asked) || await stillWorks(asked, before.password, !fresh, deps)) ? before.password : undefined
+  if (kept) deps.writeStdout(`Using the BlueBubbles password ${agent} had on v1.`)
+  const name = shellArg(agent)
+  const password = kept ?? await askForKey({
+    question: `BlueBubbles password for ${agent}, from BlueBubbles > Settings on this Mac: `,
+    noTerminal: `${agent} needs the password of BlueBubbles, which its Settings show, and there is no terminal to type it in unseen. Put it in a file or pipe it in, and run: ouro connect imessage --agent ${name} --api-key-file <path, or /dev/stdin>${v1.problem ? `\nIf ${agent} texted on v1, its vault has the password but can't be read: ${v1.problem} To use that one: ouro vault unlock --agent ${name}` : ""}`,
+    keyFile: command.apiKeyFile,
+  }, deps)
+  const port = command.port ?? (typeof imessage?.port === "number" ? imessage.port : (fresh ? channel?.port : undefined) ?? 18790)
+  const listen = command.port === undefined && typeof imessage?.listen === "string" ? imessage.listen : `127.0.0.1:${port}`
+  return runOnV2(agent, "senses", ["--connect", "imessage", "--listen", listen, ...(serverUrl ? ["--server-url", serverUrl] : [])], "nothing was changed", deps, password)
+}
+
 function a2aFlag(command: ConnectCommand): string | undefined {
-  return command.a2aHost !== undefined ? "--host" : command.a2aPort !== undefined ? "--port" : command.a2aPublicUrl !== undefined ? "--public-url" : undefined
+  return command.a2aHost !== undefined ? "--host" : command.port !== undefined ? "--port" : command.a2aPublicUrl !== undefined ? "--public-url" : undefined
 }
 
 /** Where the agent listens for other agents now, as its agent.json says. */
@@ -340,13 +412,19 @@ async function a2aCard(agent: string, deps: OuroCliDeps): Promise<string> {
   }
 }
 
-/** What the agent's v1 vault says of A2A on this machine: its key, and where it listened. Nothing when it has no vault. */
-async function v1A2AConfig(agent: string, deps: OuroCliDeps): Promise<Record<string, unknown>> {
-  if (!readJsonObject(path.join(agentBundleRoot(agent, deps), "agent.json")).vault) return {}
+/** What the agent's v1 vault keeps for this machine, and why it can't be read when it can't. Nothing when it has no vault. */
+async function v1MachineConfig(agent: string, deps: OuroCliDeps): Promise<{ config: Record<string, unknown>; problem: string }> {
+  if (!readJsonObject(path.join(agentBundleRoot(agent, deps), "agent.json")).vault) return { config: {}, problem: "" }
   const read = await refreshMachineRuntimeCredentialConfig(agent, currentMachineId(deps))
-  if (read.ok) return read.config
-  if (read.reason === "missing") return {}
-  throw new Error(`The key other agents know ${agent} by may be in its vault, which can't be read: ${read.error} Nothing was changed. Run: ouro vault unlock --agent ${shellArg(agent)}`)
+  if (read.ok) return { config: read.config, problem: "" }
+  return { config: {}, problem: read.reason === "missing" ? "" : read.error }
+}
+
+/** What the vault says of A2A on this machine: its key, and where it listened. */
+async function v1A2AConfig(agent: string, deps: OuroCliDeps): Promise<Record<string, unknown>> {
+  const { config, problem } = await v1MachineConfig(agent, deps)
+  if (problem) throw new Error(`The key other agents know ${agent} by may be in its vault, which can't be read: ${problem} Nothing was changed. Run: ouro vault unlock --agent ${shellArg(agent)}`)
+  return config
 }
 
 /**
@@ -366,7 +444,7 @@ async function connectA2A(agent: string, command: ConnectCommand, deps: OuroCliD
     ? { host: listen.slice(0, listen.lastIndexOf(":")), port: listen.slice(listen.lastIndexOf(":") + 1), publicUrl: undefined }
     : ((v1Config ?? await v1A2AConfig(agent, deps).catch(() => ({} as Record<string, unknown>))).a2a ?? {}) as { host?: string; port?: number; publicUrl?: string }
   const host = command.a2aHost ?? now.host ?? A2A_DEFAULT_HOST
-  const port = command.a2aPort ?? now.port ?? defaultA2APort(agent)
+  const port = command.port ?? now.port ?? defaultA2APort(agent)
   const publicUrl = command.a2aPublicUrl ?? now.publicUrl
   const at = host.includes(":") && !host.startsWith("[") ? `[${host}]` : host
   return runOnV2(agent, "senses", ["--connect", "a2a", "--listen", `${at}:${port}`, ...(publicUrl ? ["--public-url", publicUrl] : [])], copiedTo ? "nothing else was changed" : "nothing was changed", deps)
@@ -375,9 +453,9 @@ async function connectA2A(agent: string, command: ConnectCommand, deps: OuroCliD
 async function connectChannel(agent: string, channel: Channel, command: ConnectCommand, deps: OuroCliDeps): Promise<string> {
   const installer = installerFor(channel)
   if (installer?.given(command)) return installer.run(agent, command, deps)
-  const senses = await readSenses(v2Asker(agent, deps))
+  const senses = await readSenses(v2Asker(agent, deps), channel.senses)
   const row = channelRow(agent, channel.senses, senses)
-  const again = `ouro connect ${channel.target} --agent ${shellArg(agent)} ${installer?.again}`
+  const again = `ouro connect ${wordFor(channel.target)} --agent ${shellArg(agent)} ${installer?.again}`
   if (row.works) {
     const about = installer && !row.elsewhere ? `${await installer.about?.(agent, deps) ?? ""} ${installer.toChange}: ${again}` : ""
     const message = `${channel.label} is set up. ${row.summary}${about}`
@@ -385,8 +463,8 @@ async function connectChannel(agent: string, channel: Channel, command: ConnectC
     return message
   }
   if (senses.unread) throw connectRefusal("sense-not-working", `${channel.label} ${row.summary!.replace(/^C/, "c")} Nothing was changed. Run: ${row.command}`)
+  if (installer && notSetUp(channel, senses, row)) return installer.run(agent, command, deps)
   if (!isOn(channel.senses, senses.on)) {
-    if (installer) return installer.run(agent, command, deps)
     throw connectRefusal("sense-not-set-up", `${channel.label} is off for ${agent}, which runs on ouro-v2. Setting it up is still done by hand, and nothing was changed. The steps: ${channel.guide}`)
   }
   const down = row.command!.startsWith("ouro up")
@@ -496,7 +574,7 @@ export async function connectOnV2(command: ConnectCommand & { agent: string }, d
   const { agent, target } = command
   emitNervesEvent({ component: "daemon", event: "daemon.v2_connect", message: "opened connections for an ouro-v2 agent", meta: { agent, target: target ?? "menu" } })
   // Where a channel is set up by hand, its address is part of that.
-  const flag = command.rotateMissingMailKeys ? "--rotate-missing-mail-keys" : process.platform === "darwin" ? undefined : a2aFlag(command)
-  if (flag) throw connectRefusal("v1-only-flag", `${flag} works only for agents on v1. ${agent} runs on ouro-v2. Nothing was changed. Without it, run: ouro connect ${target} --agent ${shellArg(agent)}`)
+  const flag = command.rotateMissingMailKeys ? "--rotate-missing-mail-keys" : process.platform === "darwin" ? undefined : command.serverUrl !== undefined ? "--server-url" : a2aFlag(command)
+  if (flag) throw connectRefusal("v1-only-flag", `${flag} works only for agents on v1. ${agent} runs on ouro-v2. Nothing was changed. Without it, run: ouro connect ${wordFor(target!)} --agent ${shellArg(agent)}`)
   return target ? connect(agent, target, command, deps) : menu(agent, deps)
 }

@@ -435,6 +435,10 @@ const COMMANDS: &[Command] = &[
                 "probe",
                 "Also call each model in each lane's chain (its own and each providerFallback) once, live, with a one-line request",
             ),
+            Flag::str_opt(
+                "sense",
+                "Also have this one sense, such as imessage, try the service it stands for, and call no model",
+            ),
             Flag::bool_opt(
                 "all",
                 "Check every agent in ~/.ouro-cli/fleet.json where it lives (this machine, or its own ouro-v2 doctor over ssh)",
@@ -619,12 +623,16 @@ const COMMANDS: &[Command] = &[
             Flag::bool_opt("resume", "Resume outbound notices across senses"),
             Flag::enum_opt(
                 "connect",
-                &["telegram", "a2a"],
-                "Set up a channel and restart the agent to take it (telegram: the bot's token on stdin; a2a: with --listen)",
+                &["telegram", "imessage", "a2a"],
+                "Set up a channel and restart the agent to take it (telegram: the bot's token on stdin; imessage: BlueBubbles' password on stdin, with --listen; a2a: with --listen)",
             ),
             Flag::str_opt(
                 "listen",
-                "With --connect a2a: the address and port on this Mac to listen on",
+                "With --connect a2a or imessage: the address and port on this Mac to listen on",
+            ),
+            Flag::str_opt(
+                "server-url",
+                "With --connect imessage: where BlueBubbles answers on this Mac (default: where it did, or http://127.0.0.1:1234)",
             ),
             Flag::str_opt(
                 "public-url",
@@ -2004,6 +2012,14 @@ fn doctor_for_fleet(p: &Parsed) -> Option<std::result::Result<ExecResult, Usage>
             .ok()?
             .into_iter()
             .find(|m| m.agent == name && (m.ssh.is_some() || m.v1))?;
+        if flag(p, "sense").is_some() {
+            return Some(Err(Usage {
+                thing: "--sense".into(),
+                problem: format!("{name} doesn't run on ouro-v2 on this machine"),
+                fix: "run this on the machine it runs on, or use `--probe`".into(),
+                valid: vec!["--probe".into()],
+            }));
+        }
         vec![member]
     };
     let infra = if has(p, "all") {
@@ -4321,6 +4337,17 @@ fn execute(
         });
     }
 
+    if p.command == "doctor"
+        && flag(p, "sense").is_some()
+        && let Some(other) = ["all", "fix", "tell"].into_iter().find(|o| has(p, o))
+    {
+        return Err(Usage {
+            thing: "--sense".into(),
+            problem: format!("`--sense` can't be combined with `--{other}`"),
+            fix: format!("leave out `--{other}`"),
+            valid: vec!["--sense".into(), "--agent".into(), "--bundle".into()],
+        });
+    }
     if p.command == "doctor" && has(p, "dry-run") && !has(p, "fix") {
         return Err(Usage {
             thing: "--dry-run".into(),
@@ -4583,6 +4610,9 @@ fn execute(
         }
         "doctor" => {
             let mut data = doctor_report::report(&daemon, &agent, has(p, "probe"));
+            if let Some(sense) = flag(p, "sense").filter(|_| !has(p, "probe")) {
+                doctor_report::probe_sense(&mut data, daemon.bundle().root(), sense);
+            }
             let repairs = doctor_fix::extend_doctor(&daemon, &mut data);
             let lines = doctor_report::lines(&data);
             let red = lines.iter().filter(|l| !l.ok).count();
@@ -5015,13 +5045,21 @@ fn execute(
                     valid: vec!["--pause".into(), "--resume".into()],
                 });
             }
-            if flag(p, "connect") != Some("a2a") && (has(p, "listen") || has(p, "public-url")) {
+            let takes: &[&str] = match flag(p, "connect") {
+                Some("a2a") => &["listen", "public-url"],
+                Some("imessage") => &["listen", "server-url"],
+                _ => &[],
+            };
+            let mut given = ["listen", "public-url", "server-url"]
+                .into_iter()
+                .filter(|f| has(p, f));
+            if let Some(extra) = given.find(|f| !takes.contains(f)) {
                 return Err(Usage {
-                    thing: "senses".into(),
-                    problem: "--listen and --public-url say where other agents write to".into(),
-                    fix: "run `ouro connect a2a`, which takes them as `--port` and `--public-url`"
+                    thing: format!("--{extra}"),
+                    problem: "this channel does not take it".into(),
+                    fix: "run `ouro connect a2a` or `ouro connect imessage`, which choose these"
                         .into(),
-                    valid: vec!["--connect a2a".into()],
+                    valid: takes.iter().map(|flag| format!("--{flag}")).collect(),
                 });
             }
             if has(p, "connect") {
@@ -5044,6 +5082,19 @@ fn execute(
                     };
                     let public = flag(p, "public-url");
                     return Ok(sense_connect::a2a(&daemon, listen, public));
+                }
+                if flag(p, "connect") == Some("imessage") {
+                    let Some(listen) = flag(p, "listen") else {
+                        return Err(Usage {
+                            thing: "--listen".into(),
+                            problem: "imessage needs the address on this Mac to listen on".into(),
+                            fix: "run `ouro connect imessage`, which chooses one".into(),
+                            valid: vec![],
+                        });
+                    };
+                    let password = read_bounded_stdin(stdin);
+                    let server = flag(p, "server-url");
+                    return Ok(sense_connect::imessage(&daemon, password, server, listen));
                 }
                 return Ok(sense_connect::telegram(&daemon, read_bounded_stdin(stdin)));
             }

@@ -122,6 +122,12 @@ Key protocol invariants:
 
 ### 3.2 iMessage Sense (`sense-imessage`)
 
+On a Mac, a person installs BlueBubbles there, signs in to Messages with the agent's own Apple account and turns on [BlueBubbles' Private API](https://docs.bluebubbles.app/private-api) (`human-required`). Then run `ouro connect imessage --agent <agent>` (`agent-runnable` with `--api-key-file`). It takes the password, address and port the agent used on v1, or asks for BlueBubbles' password; tests that BlueBubbles can send; keeps the password in the login keychain; turns the sense on and v1's off; writes and loads the LaunchAgent `bot.ouro.v2.<agent>.imessage`; tells BlueBubbles where to post texts; restarts the agent if it has to; and waits until it is connected. Run it again when BlueBubbles' password or address (`--server-url`) changes. A LaunchAgent you made by hand is left alone. BlueBubbles has to be open for texts to arrive, so have it start at login.
+
+The agent holds messages from people it doesn't know. Text it, then tell the agent in `ouro chat <agent>` that it was you.
+
+By hand, and on other systems:
+
 ```bash
 sense-imessage \
   --sense-socket ~/AgentBundles/<agent>.ouro/state/sense.sock \
