@@ -455,7 +455,13 @@ impl Copy {
 
     /// A reminder made on this copy.
     fn remind(&self, id: &str, at_ms: u64) {
+        self.remind_in(None, id, at_ms);
+    }
+
+    /// One that is to reach `chat`, a sense and its conversation.
+    fn remind_in(&self, chat: Option<(&str, &str)>, id: &str, at_ms: u64) {
         let task: ScheduledTask = serde_json::from_value(json!({
+            "target_sense": chat.map(|c| c.0), "target_conversation_id": chat.map(|c| c.1),
             "id": id, "title": id, "prompt": format!("remember {id}"),
             "schedule": ouro_arc::format_iso8601_utc(at_ms), "next_run_ms": at_ms,
             "last_run_ms": null, "enabled": true, "one_shot": true, "status": "active",
@@ -2523,7 +2529,7 @@ fn the_send_tool_and_the_control_api_reach_a_sense_on_another_machine() {
     let up = [&first, &second];
     let input = json!({"sense": "teams", "conversation_id": "chat-ari", "text": "from the tool"});
     *w.tool.lock().unwrap() = Some(("send_message", input));
-    second.remind("tell", w.clock.now_ms());
+    second.remind_in(Some(("teams", "chat-ari")), "tell", w.clock.now_ms());
     // The task's turn waits on the first machine, which goes on making calls meanwhile.
     let (making, done) = (Arc::clone(&first.copies), Arc::new(AtomicBool::new(false)));
     let over = Arc::clone(&done);
@@ -2533,9 +2539,14 @@ fn the_send_tool_and_the_control_api_reach_a_sense_on_another_machine() {
             std::thread::sleep(Duration::from_millis(100));
         }
     });
-    w.pass(3 * MINUTE, &up);
+    // One that wasn't delivered would run again after 1 minute, and after 5 more.
+    w.pass(10 * MINUTE, &up);
     done.store(true, SeqCst);
     made.join().unwrap();
+    assert_eq!(total(&up, "remember tell"), 1);
+    let runs = second.store.list_habit_receipts(Some("tell")).unwrap();
+    let ended: Vec<_> = runs.iter().map(|r| r.outcome.as_str()).collect();
+    assert_eq!(ended, ["completed"], "{runs:?}");
     assert_eq!(*teams.sent.lock().unwrap(), ["from the tool"]);
     let server = ControlServer::start(
         second.daemon.clone(),
