@@ -143,6 +143,7 @@ describe("commands ouro-v2 does", () => {
     await expect(run("models")).rejects.toMatchObject({ code: "which-agent", message: expect.stringContaining("butler, slugger") })
     await expect(run("models", "--use", "m", "--agent", "butler")).rejects.toMatchObject({ code: "needs-v2", message: expect.stringMatching(/takes no --use\. .* run: ouro use --agent butler --lane /) })
     expect(deps.runV2Command).toHaveBeenCalledOnce()
+    await expect(run("models", "--test", "--agent", "butler")).rejects.toMatchObject({ code: "needs-v2", message: expect.stringMatching(/run: ouro auth verify --agent butler$/) })
     await expect(cli(home({ butler: "v1" })).run("models")).rejects.toMatchObject({ code: "models-unavailable" })
     await expect(cli(home({ butler: "v1" })).run("models", "--use", "m")).rejects.toMatchObject({ code: "needs-v2", message: expect.stringContaining("ouro use --agent butler") })
     await expect(cli(home({})).run("models")).rejects.toMatchObject({ code: "no-agent" })

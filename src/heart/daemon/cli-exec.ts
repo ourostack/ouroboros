@@ -1283,7 +1283,7 @@ async function listV1Models(agent: string, args: string[], deps: OuroCliDeps): P
   const json = args.includes("--json")
   const extra = args.filter((word) => word !== "--json")
   if (extra.length > 0) {
-    throw Object.assign(new Error(`${agent} runs on v1, where \`ouro models\` only lists models and takes no ${extra[0]}. To move it to a model, run: ouro use --agent ${shellArg(agent)} --lane <outward|inner> --provider <provider> --model <model>`), { code: "needs-v2" })
+    throw Object.assign(new Error(`${agent} runs on v1, where \`ouro models\` only lists models and takes no ${extra[0]}. ${extra[0] === "--test" ? `To test the models it has, run: ouro auth verify --agent ${shellArg(agent)}` : `To move it to a model, run: ouro use --agent ${shellArg(agent)} --lane <outward|inner> --provider <provider> --model <model>`}`), { code: "needs-v2" })
   }
   const { config } = readAgentConfigForAgent(agent, deps.bundlesRoot, "checked")
   const provider = config.humanFacing.provider
@@ -7203,6 +7203,13 @@ async function refreshOnV2(agent: string, deps: OuroCliDeps): Promise<string> {
   return message
 }
 
+/** Tests what an ouro-v2 agent uses: each lane's models, or one provider's, with the credential ouro-v2 reads. */
+async function testOnV2(agent: string, { lane, provider }: { lane?: ProviderLane; provider?: AgentProvider }, deps: OuroCliDeps): Promise<string> {
+  if (provider && !V2_PROVIDERS.includes(provider)) throw notOnV2(agent, provider)
+  const args = ["--test", ...(lane ? ["--lane", lane] : []), ...(provider ? ["--provider", provider] : [])]
+  return runOnV2(agent, "models", args, "its models weren't tested", deps)
+}
+
 async function executeAuthRun(
   command: Extract<ResolvedOuroCliCommand, { kind: "auth.run" }>,
   deps: OuroCliDeps,
@@ -9885,6 +9892,7 @@ export async function runOuroCli(args: string[], deps: OuroCliDeps = createDefau
   }
 
   if (command.kind === "provider.check") {
+    if (runsOnV2(command.agent, deps)) return testOnV2(command.agent, command, deps)
     return executeProviderCheck(command, deps)
   }
 
@@ -9986,6 +9994,8 @@ export async function runOuroCli(args: string[], deps: OuroCliDeps = createDefau
   if (command.kind === "auth.run") {
     return executeAuthRun(command, deps)
   }
+
+  if (command.kind === "auth.verify" && runsOnV2(command.agent, deps)) return testOnV2(command.agent, command, deps)
 
   // ── auth verify (local, no daemon socket needed) ──
   /* v8 ignore start -- auth verify/switch: tested in daemon-cli.test.ts but v8 traces differ in CI @preserve */

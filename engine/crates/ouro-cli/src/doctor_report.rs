@@ -133,7 +133,7 @@ pub(crate) fn report(daemon: &Daemon, agent: &str, probe: bool) -> Value {
         crate::doctor_fix::add_findings(&mut data, &custody);
     }
     if probe {
-        let probes = daemon.probe_lane_models();
+        let probes = daemon.probe_lane_models(&|_, _| true);
         let failed = ouro_daemon::providers::lane_probe_diagnostics(&probes);
         if !failed.is_empty() {
             data["ok"] = json!(false);

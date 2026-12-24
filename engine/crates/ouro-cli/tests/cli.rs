@@ -1445,8 +1445,24 @@ fn models_says_why_it_cannot_list_and_which_lane_to_name() {
     let v = json_of(&out);
     assert_eq!(v["error"]["code"], "lane_ambiguous", "{v}");
     assert!(v.to_string().contains("--lane outward"), "{v}");
+
+    let out = call(&[
+        "models", "--bundle", root, "--use", "m2", "--test", "--json",
+    ]);
+    assert_eq!(out.exit, 2, "{out:?}");
     let unchanged = std::fs::read_to_string(Path::new(root).join("agent.json")).unwrap();
     assert!(unchanged.contains("\"m1\""));
+
+    for only in [&[][..], &["--provider", "synthetic"]] {
+        let out = call(&[&["models", "--bundle", root, "--test", "--json"], only].concat());
+        assert_eq!(out.exit, 0, "{out:?}");
+        let v = json_of(&out);
+        assert!(v.to_string().contains("Nothing to test"), "{v}");
+        assert_eq!(v["data"]["unset"], json!([]), "{v}");
+    }
+    let out = call(&["models", "--bundle", root, "--test", "--provider", "opnai"]);
+    assert_eq!(out.exit, 2, "{out:?}");
+    assert!(out.stderr.contains("openai-codex"), "{out:?}");
 }
 
 /// `launchctl` and `plutil` here are stand-ins, first on PATH, so no job of this machine is touched.

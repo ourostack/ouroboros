@@ -486,7 +486,7 @@ const COMMANDS: &[Command] = &[
     Command {
         name: "models",
         aliases: &[],
-        summary: "List the models this agent's own credential can use and which are newer than its lanes; --use <model> moves lanes onto one after it answers a test request on each, and leaves agent.json as it was when it doesn't. A running daemon uses the new model from its next turn",
+        summary: "List the models this agent's own credential can use and which are newer than its lanes; --use <model> moves lanes onto one after it answers a test request on each, and leaves agent.json as it was when it doesn't. A running daemon uses the new model from its next turn. --test asks the models its lanes already have, and changes nothing",
         effect: AxEffect::Private,
         read_only: false,
         protocol: false,
@@ -502,11 +502,15 @@ const COMMANDS: &[Command] = &[
             Flag::enum_opt(
                 "lane",
                 &["outward", "inner", "both"],
-                "With --use: which lane moves (default: each lane on an earlier release of the same model line)",
+                "With --use: which lane moves (default: each lane on an earlier release of the same model line). With --test: which lane to test (default: both)",
             ),
             Flag::str_opt(
                 "provider",
-                "With --use: the provider to move onto (default: the moving lane's own)",
+                "With --use: the provider to move onto (default: the moving lane's own). With --test: test only this provider's credential and models",
+            ),
+            Flag::bool_opt(
+                "test",
+                "Send each lane's model and fallbacks one short live request with the agent's own credential. Exit 0: all answered; 3: every lane tested still answers, but a model in its chain doesn't; 1: a lane, or the provider asked for, can't answer",
             ),
         ],
         refusals: &[
@@ -517,6 +521,7 @@ const COMMANDS: &[Command] = &[
             "model_not_offered",
             "credential_required",
             "model_test_failed",
+            "model_unanswered",
             "agent_json_changed",
             "agent_json_write_failed",
         ],

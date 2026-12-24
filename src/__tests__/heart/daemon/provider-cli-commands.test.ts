@@ -8900,6 +8900,33 @@ describe("provider CLI command execution", () => {
       expect(readAgentConfig(bundlesRoot, "Slugger")).toEqual(before)
     })
 
+    it.each([
+      { typed: ["auth", "verify", "--agent", "Slugger"], args: ["--test"] },
+      { typed: ["auth", "verify", "--agent", "Slugger", "--provider", "minimax"], args: ["--test", "--provider", "minimax"] },
+      { typed: ["check", "--agent", "Slugger", "--lane", "inner"], args: ["--test", "--lane", "inner"] },
+    ])("ouro $typed.0 leaves the live test to ouro-v2 with $args, and passes its exit code on", async ({ typed, args }) => {
+      const { bundlesRoot, homeDir } = v2Agent(true)
+      const runV2Command = vi.fn<NonNullable<OuroCliDeps["runV2Command"]>>(async () => 3)
+      const setExitCode = vi.fn()
+      const deps = makeCliDeps(homeDir, bundlesRoot, { runV2Command, setExitCode })
+
+      expect(await runOuroCli(typed, deps)).toBe("")
+      expect(runV2Command.mock.calls).toEqual([["models", ["models", ...args, "--bundle", agentRoot(bundlesRoot, "Slugger")]]])
+      expect(setExitCode).toHaveBeenCalledWith(3)
+
+      runV2Command.mockResolvedValueOnce(null)
+      await expect(runOuroCli(typed, deps)).rejects.toMatchObject({ code: "v2-missing", message: expect.stringContaining("its models weren't tested") })
+    })
+
+    it("`ouro auth verify` refuses a provider ouro-v2 doesn't have", async () => {
+      const { bundlesRoot, homeDir } = v2Agent(true)
+      const runV2Command = vi.fn(async () => 0)
+
+      await expect(runOuroCli(["auth", "verify", "--agent", "Slugger", "--provider", "azure"], makeCliDeps(homeDir, bundlesRoot, { runV2Command })))
+        .rejects.toMatchObject({ code: "provider-not-on-v2" })
+      expect(runV2Command).not.toHaveBeenCalled()
+    })
+
     it("`ouro use` refuses a provider ouro-v2 doesn't have", async () => {
       const { bundlesRoot, homeDir } = v2Agent(true)
       const runV2Command = vi.fn(async () => 0)
