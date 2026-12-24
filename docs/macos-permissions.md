@@ -5,7 +5,7 @@ macOS asks before a program reaches some of the owner's data. Grant the permissi
 | Permission | Program that asks | Why | Without it |
 |---|---|---|---|
 | Local Network | `ouro-v2` | The peer watch fetches each peer's card and runs `ssh` to it, and `housesitter status` reaches the KVM, when either is on the home network. The owner's shell commands reach the home network too. | Peers and the KVM on the home network can't be reached. Tailscale addresses (`100.x`) and the daemon's own loopback connections keep working. |
-| Screen Recording, Accessibility | `ouro-find-my` (installed by `engine/senses/sense-imessage/find-my/install.sh`) | Reads people's locations from the Find My app's window. | The iMessage sense can't say where someone is. |
+| Accessibility, for Find My only (macOS 27 calls it System & App Protection Override) | `ouro-find-my` (installed by `engine/senses/sense-imessage/find-my/install.sh`) | Reads people's locations from the Find My app. | The iMessage sense can't say where someone is. |
 | Login items (Background Items Added) | `ouro-v2` and each `sense-*` | Each runs as a LaunchAgent so the agent comes back after a restart or log-in. | The daemon and senses stop at log-out and don't start again on their own. |
 
 `ouro-v2` needs no Full Disk Access of its own: the iMessage sense talks to the BlueBubbles server over loopback, and `read_chat` reads Messages through `imsg`. Grant it only if the owner's shell commands should read such data themselves, for example `sqlite3 -readonly ~/Library/Messages/chat.db`.
