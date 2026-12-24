@@ -318,7 +318,7 @@ export function usage(): string {
     "  ouro changelog [--from <version>]",
     "  ouro -v|--version",
     "  ouro auth [--agent <name>] [--provider <provider>]",
-    "  ouro auth --agent <name> --provider anthropic --api-key-file <path> [--base-url <url>]",
+    "  ouro auth --agent <name> --provider <provider> --api-key-file <path> [--base-url <url>]",
     "  ouro account ensure [--agent <name>] [--rotate-missing-mail-keys]",
     "  ouro connect [providers|perplexity|embeddings|teams|bluebubbles|mail|voice|a2a|telegram|workbench] [--agent <name>] [--rotate-missing-mail-keys]",
     "  ouro mail backfill-indexes [--agent <name>] [--foreground]",
@@ -1035,9 +1035,8 @@ function parseAuthCommand(args: string[]): OuroCliCommand {
       continue
     }
   }
-  if ((apiKeyFile || baseUrl) && provider !== "anthropic") {
-    throw new Error("--api-key-file and --base-url are only for --provider anthropic (API-key mode).")
-  }
+  if (baseUrl && provider !== "anthropic") throw new Error("--base-url is only for --provider anthropic (API-key mode).")
+  if (apiKeyFile && !provider) throw new Error("--api-key-file needs --provider, which says whose key it is.")
   if (baseUrl && !apiKeyFile) throw new Error("--base-url requires --api-key-file.")
   if (baseUrl && !/^https?:\/\//.test(baseUrl)) throw new Error("--base-url must be an http(s) URL.")
   return {

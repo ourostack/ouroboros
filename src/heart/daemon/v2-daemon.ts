@@ -115,8 +115,11 @@ export async function startV2Chat(agent: string, bundleRoot: string, lookup: Our
   return await runInTerminal(binary, ["chat", "--bundle", bundleRoot])
 }
 
-/** Runs one `ouro-v2` command line in this terminal and resolves with its exit code, or null when ouro-v2 isn't installed. */
-export async function runV2Command(name: string, args: string[], lookup: OuroV2Lookup = {}): Promise<number | null> {
+/**
+ * Runs one `ouro-v2` command line in this terminal and resolves with its exit code, or null when ouro-v2 isn't installed.
+ * `input` goes to its stdin in place of the terminal's, so a secret stays out of its arguments.
+ */
+export async function runV2Command(name: string, args: string[], lookup: OuroV2Lookup & { input?: string } = {}): Promise<number | null> {
   const binary = findOuroV2Binary(lookup)
   if (!binary) return null
   // The arguments stay out of the log: a memory search's words can be private.
@@ -126,7 +129,7 @@ export async function runV2Command(name: string, args: string[], lookup: OuroV2L
     message: "handed a command to ouro-v2",
     meta: { command: name, binary },
   })
-  return await runInTerminal(binary, args)
+  return await runInTerminal(binary, args, lookup.input)
 }
 
 /** How a captured `ouro-v2` command ended. */
@@ -200,7 +203,7 @@ export async function captureV2Command(args: string[], lookup: OuroV2Lookup & V2
   }
 }
 
-async function runInTerminal(binary: string, args: string[]): Promise<number> {
+async function runInTerminal(binary: string, args: string[], input?: string): Promise<number> {
   let child: ChildProcess | undefined
   // A coding tool stops its server by signalling this process alone, and must not leave ouro-v2 behind.
   const passOn = (signal: NodeJS.Signals): void => { child?.kill(signal) }
@@ -211,7 +214,9 @@ async function runInTerminal(binary: string, args: string[]): Promise<number> {
   process.on("SIGHUP", passOn)
   try {
     return await new Promise<number>((resolve, reject) => {
-      child = spawn(binary, args, { stdio: "inherit" })
+      child = spawn(binary, args, { stdio: [input === undefined ? "inherit" : "pipe", "inherit", "inherit"] })
+      // One that ends without reading its input says why itself, and its exit code comes back.
+      child.stdin?.on("error", () => {}).end(input)
       child.once("error", reject)
       child.once("exit", (code, signal) => resolve(code ?? 128 + os.constants.signals[signal!]))
     })
