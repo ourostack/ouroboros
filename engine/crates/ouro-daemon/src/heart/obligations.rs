@@ -96,10 +96,18 @@ pub(crate) fn keeper(arc: &ArcStore, bundle_root: &Path, kept_by: &str) -> Keepe
         if !plain(track) || !plain(slug) {
             return gone("is not a desk card's track/slug");
         }
-        let card = ouro_mind::bundle::desk_roots(bundle_root)
-            .iter()
-            .flat_map(|(_, desk)| [desk.join(track), desk.join("_archive").join(track)])
-            .flat_map(|track| [track.join(slug), track.join("_archive").join(slug)])
+        let desks = ouro_mind::bundle::desk_roots(bundle_root);
+        let live = desks.iter().map(|(_, desk)| desk.join(track).join(slug));
+        let archived = desks.iter().flat_map(|(_, desk)| {
+            let archived_track = desk.join("_archive").join(track);
+            [
+                desk.join(track).join("_archive").join(slug),
+                archived_track.join(slug),
+                archived_track.join("_archive").join(slug),
+            ]
+        });
+        let card = live
+            .chain(archived)
             .find_map(|dir| std::fs::read_to_string(dir.join("task.md")).ok());
         let Some(card) = card else {
             return gone("is not a card on any of my desks");
@@ -401,6 +409,39 @@ mod tests {
         assert!(error.contains("intentions"), "{error}");
     }
 
+    fn card(dir: std::path::PathBuf, status: &str) {
+        std::fs::create_dir_all(&dir).unwrap();
+        let text = format!(
+            "---\ntitle: x\nstatus: {status}\nupdated: '2026-12-18T09:00:00Z'\n---\nstatus: done\n"
+        );
+        std::fs::write(dir.join("task.md"), text).unwrap();
+    }
+
+    #[test]
+    fn a_live_card_on_either_desk_prevents_a_false_done_prompt() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let arc = ArcStore::open_bundle(root).unwrap();
+        std::fs::write(
+            root.join("agent.json"),
+            json!({"desks": {"other": root.join("other")}}).to_string(),
+        )
+        .unwrap();
+
+        for (id, archive, live_desk) in [
+            ("site/launch", "desk/site/_archive/launch", "other"),
+            ("site/review", "other/site/_archive/review", "desk"),
+            ("old/art", "desk/_archive/old/art", "other"),
+            ("old/copy", "desk/_archive/old/_archive/copy", "other"),
+        ] {
+            card(root.join(archive), "done");
+            assert!(matches!(keeper(&arc, root, id), Keeper::Done(_)), "{id}");
+            card(root.join(live_desk).join(id), "validating");
+            let body = json!({"keptBy": id, "origin": {"friendId": "friend-sam"}});
+            assert_eq!(unkept(&arc, root, &body), None, "{id}");
+        }
+    }
+
     #[test]
     fn a_promise_closes_once_its_task_has_told_them_and_a_done_card_puts_it_on_the_board() {
         let dir = tempfile::tempdir().unwrap();
@@ -411,16 +452,11 @@ mod tests {
             json!({"desks": {"ari": home_desk}}).to_string(),
         )
         .unwrap();
-        let card = |dir: std::path::PathBuf, status: &str| {
-            std::fs::create_dir_all(&dir).unwrap();
-            let text = format!(
-                "---\ntitle: x\nstatus: {status}\nupdated: '2026-12-18T09:00:00Z'\n---\nstatus: done\n"
-            );
-            std::fs::write(dir.join("task.md"), text).unwrap();
-        };
         card(root.join("desk/site/launch"), "done");
+        card(home_desk.join("site/launch"), "validating");
         card(home_desk.join("site/_archive/art"), "done");
-        card(home_desk.join("_archive/old/_archive/gone"), "cancelled");
+        card(root.join("desk/_archive/old/_archive/gone"), "cancelled");
+        card(home_desk.join("old/_archive/gone"), "done");
         card(home_desk.join("site/busy"), "processing");
         let task = |id: &str, status: &str, one_shot: bool| {
             let mut task = json!({"id": id, "title": id, "prompt": id, "schedule": "1h",

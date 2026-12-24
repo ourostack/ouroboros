@@ -1,0 +1,1 @@
+When the same card is live on one desk and archived on another, `track_promise` follows the live card. An archived copy marked done no longer prompts the agent to close a promise while work is still underway.
