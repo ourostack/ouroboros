@@ -249,6 +249,19 @@ impl ArcStore {
         })
     }
 
+    /// The messages that joined turn `turn_key`.
+    pub fn joined_to(&self, turn_key: &str) -> Result<Vec<String>> {
+        self.transaction(|tx| {
+            let mut stmt = tx.conn().prepare(
+                "SELECT substr(name, 8, length(name) - 8 - length(?1)) FROM control_flags \
+                 WHERE name >= 'joined:' AND name < 'joined;' \
+                 AND substr(name, -length(?1) - 1) = char(10) || ?1 ORDER BY rowid",
+            )?;
+            let keys = stmt.query_map([turn_key], |r| r.get(0))?;
+            Ok(keys.collect::<std::result::Result<_, _>>()?)
+        })
+    }
+
     /// A silent turn completed successfully, but did not answer earlier messages.
     pub fn mark_unanswered(&self, inbound_key: &str, now_ms: u64) -> Result<()> {
         self.set_flag(&format!("unanswered:{inbound_key}"), true, now_ms)

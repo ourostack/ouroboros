@@ -1337,3 +1337,30 @@ fn messages_read_together_stay_so_through_restarts_and_resends() {
     );
     assert_eq!(again("five"), replied);
 }
+
+#[test]
+fn a_failed_turn_that_read_several_messages_names_each_of_them() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = bundle(dir.path());
+    let (daemon, _, store) = quiet(&root);
+    for key in ["zero", "one", "two"] {
+        waiting(&store, key, "news", Trust::Friend, 5);
+    }
+    store.recover_incomplete(9).unwrap();
+    // Taken in by one that is itself taken in later.
+    store.wait_together("one", &["two"], 1).unwrap();
+    store.wait_together("zero", &["one"], 1).unwrap();
+    assert_eq!(store.waited_together("zero").unwrap().len(), 3);
+    assert_eq!(store.joined_turn("two").unwrap().as_deref(), Some("zero"));
+    for _ in 0..3 {
+        store.recover_incomplete(9).unwrap();
+        store.begin_turn("zero", 9, 1).unwrap();
+    }
+    cut_off(&store, "elsewhere", "other", 0, false);
+    assert_eq!(daemon.interrupted_turns().unwrap().len(), 1);
+    let told = told(&store);
+    assert_eq!(told.len(), 1);
+    for key in ["`zero`", "- `one`", "- `two`"] {
+        assert!(told[0].contains(key), "{key}: {}", told[0]);
+    }
+}

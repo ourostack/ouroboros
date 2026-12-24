@@ -3313,10 +3313,14 @@ impl Daemon {
         if turns.is_empty() {
             return Ok(());
         }
-        let list: Vec<String> = turns
-            .iter()
-            .map(|(key, why)| format!("- `{key}`: {why}"))
-            .collect();
+        let arc = self.arc_store()?;
+        let mut list = Vec::new();
+        for (key, why) in turns {
+            list.push(format!("- `{key}`: {why}"));
+            for with in arc.joined_to(key)? {
+                list.push(format!("- `{with}`: it was read together with `{key}`"));
+            }
+        }
         self.wake_agent(
             "Messages were left unanswered".into(),
             self.redactor.redact(&format!(
@@ -5329,18 +5333,13 @@ impl Daemon {
                 );
             }
         };
-        // Whoever runs it, it reads the messages that waited with it.
-        let waited = arc.waited_together(&key)?;
-        let with_them = (!waited.is_empty()).then(|| TurnRequest {
-            message: waiting::together(&waited, now),
-            ..req.clone()
-        });
-        let req = with_them.as_ref().unwrap_or(req);
         // Another process may have recorded it first.
         arc.set_turn_owner(&key, &owner)?;
         let session_lock = self.session_lock(&req.session);
         let _guard =
             held.unwrap_or_else(|| session_lock.lock().unwrap_or_else(PoisonError::into_inner));
+        let with_them = self.with_those_that_waited(&key)?;
+        let req = with_them.as_ref().unwrap_or(req);
         let ran = alone(|| {
             self.attempt(
                 req,

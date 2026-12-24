@@ -13,7 +13,7 @@ fn asked_by(req: &TurnRequest) -> Option<Value> {
 }
 
 /// The message a turn reads when it takes in `waited`, each with when it was sent.
-pub(crate) fn together(waited: &[(String, u64)], now_ms: u64) -> String {
+fn together(waited: &[(String, u64)], now_ms: u64) -> String {
     let mut text = String::from(if waited.len() == 1 {
         "[A restart kept this message waiting until now. It may be settled or out of date, so \
          check before you act on it.]"
@@ -36,6 +36,9 @@ impl Daemon {
         req: &TurnRequest,
         later: &[TurnRequest],
     ) -> Result<Vec<String>> {
+        // A turn that can't start yet leaves the others as they are.
+        self.check_ready()?;
+        self.pin_lane(req.lane)?;
         let history = self.load_history(&self.canonical_request(req).session)?;
         let waits = |req: &TurnRequest| {
             let mut started = history.iter().filter_map(resume::turn_key);
@@ -51,5 +54,23 @@ impl Daemon {
         Ok(self
             .arc_store()?
             .wait_together(key, &behind, self.clock.now_ms())?)
+    }
+
+    /// Turn `key` as it was recorded, with all the messages a restart kept waiting for it. `None`
+    /// for any other turn.
+    pub(crate) fn with_those_that_waited(&self, key: &str) -> Result<Option<TurnRequest>> {
+        let arc = self.arc_store()?;
+        let waited = arc.waited_together(key)?;
+        if waited.is_empty() {
+            return Ok(None);
+        }
+        let sql = "SELECT payload FROM inbound_journal WHERE idempotency_key = ?1";
+        let recorded = arc.find_payload(sql, &[key])?.unwrap_or_default();
+        let req: TurnRequest =
+            serde_json::from_value(recorded).map_err(ouro_arc::ArcError::from)?;
+        Ok(Some(TurnRequest {
+            message: together(&waited, self.clock.now_ms()),
+            ..req
+        }))
     }
 }
