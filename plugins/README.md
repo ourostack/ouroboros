@@ -14,7 +14,6 @@ Every plugin and skill loaded by Ouroboros v2 requires cryptographic pinning —
 | Plugin | Category | Contract | Purpose | Guide |
 |---|---|---|---|---|
 | [`ouroboros-agent`](ouroboros-agent/) | `agent-bridge` | `ouroboros-agent/1` | Expose any Ouroboros v2 agent persona to Copilot CLI, Claude Code, Codex, or ACP hosts over MCP `2025-11-25` (`send_message`, `check_response`, `status`, `ouro_status` + `ui://ouro/status` App View, `ouro_search`, `ouro_delegate`) | [`ouroboros-agent/README.md`](ouroboros-agent/README.md) |
-| [`sanctuary-butler`](sanctuary-butler/) | `extracted-vertical` | `sanctuary-butler/1` | Standalone Unraid/NAS authority and Butler household deployment contract, capability profiles, and migration guide | [`sanctuary-butler/MIGRATION.md`](sanctuary-butler/MIGRATION.md) |
 | [`rsvp`](rsvp/) | `extracted-vertical` | `rsvp/1` | Standalone event RSVP snapshot querying, shadow refresh, and triage skill | [`rsvp/MIGRATION.md`](rsvp/MIGRATION.md) |
 | [`trips`](trips/) | `extracted-vertical` | `trips/1` | Standalone encrypted trip ledger aligned with `ouro-work-substrate` trip-control | [`trips/MIGRATION.md`](trips/MIGRATION.md) |
 | [`commerce`](commerce/) | `extracted-vertical` | `commerce/1` | Standalone digest-bound purchase mandates, Stripe Issuing virtual cards, and travel bookings with `consequential` & `person-only` consent refusals | [`commerce/MIGRATION.md`](commerce/MIGRATION.md) |

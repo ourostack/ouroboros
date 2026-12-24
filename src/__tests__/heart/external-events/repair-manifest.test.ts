@@ -10,7 +10,7 @@ vi.mock("node:fs", async (importOriginal) => {
 })
 
 import { claimExternalEvent, failExternalEventAttempt, prepareProductExternalEvents, readExternalEventRecord, recordExternalEvent, repairExternalEventsFromManifest, reviveExternalEventAfterRecovery } from "../../../heart/external-events/router"
-import { useButlerProduct } from "../../test-helpers/butler-product"
+import { useSampleProduct } from "../../test-helpers/sample-product"
 
 const roots: string[] = []
 const sha = (raw: Buffer | string) => createHash("sha256").update(raw).digest("hex")
@@ -48,18 +48,18 @@ function manifestPath(eventRoot: string, entries: Array<{ record: ReturnType<typ
 }
 
 describe("external event repair manifest", () => {
-  useButlerProduct()
-  it("applies a reviewed manifest naming the Butler's other name to the record the running Butler adopted", () => {
-    const eventRoot = root(); const item = fixture(eventRoot, "evt-1", "sanctuary"); const manifest = manifestPath(eventRoot, [item])
+  useSampleProduct()
+  it("applies a reviewed manifest naming the agent's other name to the record the running agent adopted", () => {
+    const eventRoot = root(); const item = fixture(eventRoot, "evt-1", "old-caretaker"); const manifest = manifestPath(eventRoot, [item])
     try {
-      expect(prepareProductExternalEvents(eventRoot, ["butler"])).toBe("adopted")
-      const moved = path.join(eventRoot, "butler", "source-a", "evt-1.json")
-      expect(repairExternalEventsFromManifest(manifest, { root: eventRoot })).toMatchObject({ applied: ["sanctuary/source-a/evt-1"], failed: [], pending: [] })
-      expect(readExternalEventRecord(moved)).toMatchObject({ agent: "butler", failureProvenance: { class: "execution_lease_expired" } })
-      expect(repairExternalEventsFromManifest(manifest, { root: eventRoot })).toMatchObject({ applied: [], alreadyApplied: ["sanctuary/source-a/evt-1"], failed: [] })
+      expect(prepareProductExternalEvents(eventRoot, ["caretaker"])).toBe("adopted")
+      const moved = path.join(eventRoot, "caretaker", "source-a", "evt-1.json")
+      expect(repairExternalEventsFromManifest(manifest, { root: eventRoot })).toMatchObject({ applied: ["old-caretaker/source-a/evt-1"], failed: [], pending: [] })
+      expect(readExternalEventRecord(moved)).toMatchObject({ agent: "caretaker", failureProvenance: { class: "execution_lease_expired" } })
+      expect(repairExternalEventsFromManifest(manifest, { root: eventRoot })).toMatchObject({ applied: [], alreadyApplied: ["old-caretaker/source-a/evt-1"], failed: [] })
       // With the record under neither name, the repair fails closed.
       fs.rmSync(moved)
-      expect(repairExternalEventsFromManifest(manifest, { root: eventRoot })).toMatchObject({ applied: [], failed: [{ identity: "sanctuary/source-a/evt-1" }] })
+      expect(repairExternalEventsFromManifest(manifest, { root: eventRoot })).toMatchObject({ applied: [], failed: [{ identity: "old-caretaker/source-a/evt-1" }] })
     } finally { prepareProductExternalEvents(eventRoot, []) }
   })
 

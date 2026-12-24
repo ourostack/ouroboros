@@ -1,5 +1,5 @@
 // The programs an agent's shell can start as `node <path>` beside the ouro command, each with its Ouro AX card (see
-// cli-manifest.ts). Most are started by the daemon, a container or a Sanctuary host job, not by hand; a card says so.
+// cli-manifest.ts). Most are started by the daemon, not by hand; a card says so.
 // Each failure a card names ends the program's stderr (or its JSON) with that code.
 import type { CliCommandDeclaration, CliErrorCard } from "../cli-manifest"
 
@@ -12,47 +12,9 @@ function missingAgent(path: string): CliErrorCard {
   }
 }
 
-const ROOT_LIFECYCLE = "node dist/heart/daemon/sanctuary-authority-root-lifecycle.js"
-const PROBE = "node dist/senses/sanctuary-health-acceptance-probe-entry.js"
 const AX_FLOWS = "node dist/ouro-ax/flows.js"
 const AX_SURFACES = "node dist/ouro-ax/surfaces.js"
 const AX_XRAY = "node dist/ouro-ax/xray.js"
-
-/** A root lifecycle step run as someone other than root. */
-function rootOnly(step: string): CliErrorCard {
-  return {
-    code: "needs-root",
-    means: `${ROOT_LIFECYCLE} ${step} runs only as root (uid and gid 0) on the Sanctuary host.`,
-    fix: `Run ${step} from the host's root job, not from the agent's shell.`,
-  }
-}
-
-/** A root lifecycle step that needs an installed authority. */
-function notActive(step: string): CliErrorCard {
-  return {
-    code: "not-active",
-    means: `${ROOT_LIFECYCLE} ${step} found no activation record, so no Sanctuary authority is installed to change.`,
-    fix: `Install the authority with docker-man-template-transaction.mjs authority-install first, then rerun ${step}.`,
-  }
-}
-
-/** A root lifecycle step given the wrong words. */
-function rootUsage(step: string, words: string): CliErrorCard {
-  return {
-    code: "usage",
-    means: `${ROOT_LIFECYCLE} ${step} takes ${words}, and got something else.`,
-    fix: `Run ${step} with exactly ${words}.`,
-  }
-}
-
-/** A probe step given the wrong coordinates. */
-function probeUsage(step: string): CliErrorCard {
-  return {
-    code: "usage",
-    means: `${PROBE} ${step} needs --label, --scenario, --owner-image and --owner-container in that order${step === "finalize" ? ", then the two -after digests" : ""}.`,
-    fix: `Pass the coordinates the acceptance runner recorded for this scenario to ${step}.`,
-  }
-}
 
 /** A vendored Ouro AX kit program given words or flags it doesn't take, or that couldn't do its job. */
 function kitError(program: string): CliErrorCard {
@@ -74,37 +36,8 @@ function surfacesFailed(program: string): CliErrorCard {
 
 export const ENTRY_POINT_COMMANDS: readonly CliCommandDeclaration[] = [
   { name: "node dist/heart/agent-entry.js", effect: "private", summary: "Run one agent's worker process.", ax: { id: "cli:node dist/heart/agent-entry.js", group: "entry-points", effect: "write", when: "The daemon starts one per agent; run it by hand only to debug a worker crash with the daemon stopped.", errors: [missingAgent("dist/heart/agent-entry.js")] } },
-  { name: "node dist/heart/daemon/container-healthcheck.js", effect: "private", readOnly: true, summary: "Check a Sanctuary container's health.", ax: { id: "cli:node dist/heart/daemon/container-healthcheck.js", group: "entry-points", effect: "read", when: "Docker runs it as the Sanctuary container's healthcheck; run it inside the container to see which readiness check fails.", errors: [
-    { code: "missing-agent", means: "The container healthcheck needs --agent <name> for the agent the container runs.", fix: "Pass the same --agent the container's start command uses." },
-    { code: "unhealthy", means: "A readiness check failed: the bundle, daemon health file, PID 1 daemon, or one managed process isn't ready.", fix: "Read the reason on stderr, then check ouro status and the daemon logs inside the container." },
-  ] } },
-  { name: "node dist/heart/daemon/container-spec-auditor-main.js", effect: "private", readOnly: true, summary: "Audit a Sanctuary container spec.", ax: { id: "cli:node dist/heart/daemon/container-spec-auditor-main.js", group: "entry-points", effect: "read", when: "Before or after deploying Sanctuary: check a template, persistent template or running container against the expected image and mounts.", errors: [
-    { code: "usage", means: "The container spec auditor got no complete mode: it needs --mount-contract and one staged, persistent or effective set of flags.", fix: "Read the usage in the JSON error and pass every flag of one mode." },
-  ] } },
   { name: "node dist/heart/daemon/daemon-entry.js", effect: "private", summary: "Run the Ouro daemon.", ax: { id: "cli:node dist/heart/daemon/daemon-entry.js", group: "entry-points", effect: "write", when: "ouro up starts the background runtime through this; start it by hand only with a custom --socket while debugging.", errors: [
     { code: "unsupported-home", means: "The daemon refused to start because the Ouro home folder sits on a FAT or exFAT disk, which can't hold its locks and links.", fix: "Move the Ouro home to an APFS, HFS+ or ext4 volume, then run ouro up." },
-  ] } },
-  { name: ROOT_LIFECYCLE, effect: "private", summary: "Run Sanctuary's root lifecycle steps.", ax: { id: `cli:${ROOT_LIFECYCLE}`, group: "sanctuary-host", effect: "write", when: "Root jobs on the Sanctuary host call it with one step: boot, vault, repin-execution, upgrade or upgrade-rollback.", errors: [
-    { code: "usage", means: `${ROOT_LIFECYCLE} got no step it knows, or the wrong number of words for one.`, fix: "Pass one step and exactly its words, such as boot alone." },
-    { code: "needs-root", means: `${ROOT_LIFECYCLE} runs only as root (uid and gid 0) on the Sanctuary host, whatever the step.`, fix: "Run boot, vault, repin-execution, upgrade or upgrade-rollback from the host's root job, not from the agent's shell." },
-  ] } },
-  { name: `${ROOT_LIFECYCLE} vault`, effect: "private", summary: "Move the Sanctuary authority's vault items.", ax: { id: `cli:${ROOT_LIFECYCLE} vault`, group: "sanctuary-host", effect: "consequential", confirm: "Vault restore and remove change which token the Butler's Telegram front door can reach.", when: "Inside the authority install transaction only: snapshot, restore or remove the root-held vault items, one verb at a time.", errors: [
-    rootUsage("vault", "one verb: snapshot, presence, remove or restore"),
-    rootOnly("vault"),
-    { code: "outside-install", means: `${ROOT_LIFECYCLE} vault remove was run outside the authority install transaction, which could strand the Butler.`, fix: "Run docker-man-template-transaction.mjs authority-install, which removes it safely." },
-  ] } },
-  { name: `${ROOT_LIFECYCLE} repin-execution`, effect: "private", summary: "Repin the authority's prlimit and setsid.", ax: { id: `cli:${ROOT_LIFECYCLE} repin-execution`, group: "sanctuary-host", effect: "consequential", confirm: "The authority will launch only prlimit and setsid binaries with these digests; wrong ones stop the Butler starting.", when: "After the host's prlimit or setsid binary changes: record their new sha256 digests so the authority keeps launching.", errors: [rootUsage("repin-execution", "the prlimit and setsid sha256 digests"), rootOnly("repin-execution"), notActive("repin-execution")] } },
-  { name: `${ROOT_LIFECYCLE} upgrade`, effect: "private", summary: "Upgrade the Sanctuary authority's image.", ax: { id: `cli:${ROOT_LIFECYCLE} upgrade`, group: "sanctuary-host", effect: "consequential", confirm: "The live Butler moves to the target image; upgrade-rollback is the way back.", when: "Move the installed authority to a target image id and reference, waiting out a boot in flight.", errors: [rootUsage("upgrade", "a target image id and image reference, then optionally --fail-after <step> or --hold-commit"), rootOnly("upgrade"), notActive("upgrade")] } },
-  { name: `${ROOT_LIFECYCLE} upgrade-rollback`, effect: "private", summary: "Roll the Sanctuary authority's upgrade back.", ax: { id: `cli:${ROOT_LIFECYCLE} upgrade-rollback`, group: "sanctuary-host", effect: "consequential", confirm: "The Butler goes back to the image it ran before the last upgrade.", when: "When an upgraded authority misbehaves: return it to the image it ran before, from the root job.", errors: [rootUsage("upgrade-rollback", "no further words"), rootOnly("upgrade-rollback"), notActive("upgrade-rollback")] } },
-  { name: `${ROOT_LIFECYCLE} boot`, effect: "private", summary: "Boot the Sanctuary authority.", ax: { id: `cli:${ROOT_LIFECYCLE} boot`, group: "sanctuary-host", effect: "write", when: "The host keeper retries it at start-up; it brings an installed authority up and does nothing when none is active.", errors: [rootUsage("boot", "no further words"), rootOnly("boot")] } },
-  { name: "node dist/heart/daemon/sanctuary-host-supervisor-entry.js", effect: "private", summary: "Supervise one Sanctuary host job.", ax: { id: "cli:node dist/heart/daemon/sanctuary-host-supervisor-entry.js", group: "sanctuary-host", effect: "write", when: "The host runs it with a job's --spec file to launch and watch that job under a lock; agents don't start it.", errors: [
-    { code: "missing-spec", means: "The Sanctuary host supervisor needs --spec <path> naming the job it supervises.", fix: "Pass the job's spec file with --spec." },
-  ] } },
-  { name: "node dist/heart/daemon/sanctuary-telegram-authority-entry.js", effect: "private", summary: "Run the Sanctuary Telegram authority.", ax: { id: "cli:node dist/heart/daemon/sanctuary-telegram-authority-entry.js", group: "sanctuary-host", effect: "write", when: "The root service runs the Butler's Telegram front door from its --config; --retire-only only retires a previous one.", errors: [
-    { code: "missing-config", means: "The Sanctuary Telegram authority needs --config <path> for its root-held active config.", fix: "Pass the active config path the authority service unit names." },
-  ] } },
-  { name: "node dist/heart/daemon/sanctuary-telegram-test-driver-entry.js", effect: "private", summary: "Drive test turns through the Telegram authority.", ax: { id: "cli:node dist/heart/daemon/sanctuary-telegram-test-driver-entry.js", group: "sanctuary-host", effect: "consequential", confirm: "send delivers a real [test] owner turn to the live Butler, which answers it in the owner's Telegram chat.", when: "As root during acceptance: send a [test] owner turn through the live authority and read its log.", errors: [
-    { code: "missing-config", means: "The Sanctuary test driver needs --config <active.json> before its command, to reach the live authority.", fix: "Pass --config with the authority's active config, then send or log." },
   ] } },
   { name: "node dist/heart/session-playback-cli-main.js", effect: "private", readOnly: true, summary: "Show what replaying a session would change.", ax: { id: "cli:node dist/heart/session-playback-cli-main.js", group: "diagnostics", effect: "read", when: "When an agent loops on replay: see what the sanitizer would drop or insert in a saved session file, writing nothing.", errors: [
     { code: "usage", means: "Session playback needs the path of a saved session.json.", fix: "Pass the session file, adding --json for the report as data." },
@@ -147,14 +80,6 @@ export const ENTRY_POINT_COMMANDS: readonly CliCommandDeclaration[] = [
   { name: "node dist/senses/bluebubbles/entry.js", effect: "private", summary: "Run an agent's iMessage sense.", ax: { id: "cli:node dist/senses/bluebubbles/entry.js", group: "entry-points", effect: "write", when: "The daemon starts it on the iMessage host to carry messages between the BlueBubbles server and the agent.", errors: [missingAgent("dist/senses/bluebubbles/entry.js")] } },
   { name: "node dist/senses/cli-entry.js", effect: "private", summary: "Chat with an agent in this terminal.", ax: { id: "cli:node dist/senses/cli-entry.js", group: "entry-points", effect: "write", when: "The terminal chat behind ouro chat; start it directly only to talk to an agent without the daemon.", errors: [missingAgent("dist/senses/cli-entry.js")] } },
   { name: "node dist/senses/mail-entry.js", effect: "private", summary: "Run an agent's mail sense.", ax: { id: "cli:node dist/senses/mail-entry.js", group: "entry-points", effect: "write", when: "The daemon starts it to read the agent's mailbox and hand new mail to the agent.", errors: [missingAgent("dist/senses/mail-entry.js")] } },
-  { name: PROBE, effect: "private", summary: "Run a Sanctuary health acceptance probe step.", ax: { id: `cli:${PROBE}`, group: "sanctuary-host", effect: "write", when: "The acceptance runner calls it with one step, run, stop, recover or finalize, for a recorded health scenario.", errors: [
-    { code: "missing-mode", means: `${PROBE} was started with no step at all.`, fix: "Pass run, stop, recover or finalize, then the scenario's coordinates." },
-    { code: "usage", means: `${PROBE} got a first word that isn't one of its steps.`, fix: "Start with run, stop, recover or finalize; the usage on stderr shows the rest." },
-  ] } },
-  { name: `${PROBE} run`, effect: "private", summary: "Run one health acceptance scenario.", ax: { id: `cli:${PROBE} run`, group: "sanctuary-host", effect: "write", when: "Inject the scenario's health fault into the agent's state and wait for the scheduler's receipt.", errors: [probeUsage("run")] } },
-  { name: `${PROBE} stop`, effect: "private", summary: "Stop a running health acceptance probe.", ax: { id: `cli:${PROBE} stop`, group: "sanctuary-host", effect: "write", when: "End a probe run that's still going, for the same scenario coordinates it started with.", errors: [probeUsage("stop")] } },
-  { name: `${PROBE} recover`, effect: "private", summary: "Restore state after a health probe.", ax: { id: `cli:${PROBE} recover`, group: "sanctuary-host", effect: "write", when: "After an interrupted probe: put the agent's health state back from the snapshot the run saved.", errors: [probeUsage("recover")] } },
-  { name: `${PROBE} finalize`, effect: "private", summary: "Finish a health acceptance scenario.", ax: { id: `cli:${PROBE} finalize`, group: "sanctuary-host", effect: "write", when: "Close a scenario by proving the owner image and container after it, then clear the probe's workspace.", errors: [probeUsage("finalize")] } },
   { name: "node dist/eval/run-entry.js", effect: "private", summary: "Run the replay eval's cases on a model.", ax: { id: "cli:node dist/eval/run-entry.js", group: "diagnostics", effect: "consequential", confirm: "It spends model credits or premium requests on the account the flags name, up to the caps you pass.", when: "Measure a model on the replay eval's cases, writing a private report; every run reserves its worst-case spend first.", errors: [
     { code: "budget-stopped", means: "The eval stopped early: a run could pass its cap or the month's, the quota read under 20% or none, ~/.ouro-eval/STOP is set, or the provider sent 402 or 429.", fix: "Read the reason on stdout. Raise a cap only if approved, wait for quota or the next month, or delete ~/.ouro-eval/STOP; the report keeps finished runs, so a rerun adds runs." },
     { code: "eval-error", means: "The eval refused to start or failed: a bad or missing flag, a case that fails its self-test, a report file that exists already, a target without its prices or caps, or a run that threw.", fix: "Read the `eval:` line above it on stderr, fix that, and run again with a new --output path." },

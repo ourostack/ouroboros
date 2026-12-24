@@ -6,7 +6,7 @@ import { createHash } from "node:crypto"
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest"
 import { FileFriendStore } from "@ouro.bot/friends"
 import { createProductionTelegramRelationshipComposition, createTelegramSenseApp, opaqueTelegramSubject, readOrCreateTelegramIdentityKey } from "../../senses/telegram"
-import { butlerOwnerSession } from "../../products/butler-telegram"
+import { ownerRestartTools, sampleOwnerSession, useSampleProduct } from "../test-helpers/sample-product"
 import { createTelegramApprovalRuntime, type TelegramApprovalRuntime } from "../../senses/telegram-approval-runtime"
 import { createMinimaxProviderRuntime } from "../../heart/providers/minimax"
 import { loadSessionEnvelopeFile, projectProviderMessages } from "../../heart/session-events"
@@ -19,9 +19,8 @@ import { getSenseSessionPath } from "../../senses/shared-turn"
 import { createLogger, type DurableLogSink, type LogEvent } from "../../nerves"
 import { setRuntimeLogger } from "../../nerves/runtime"
 import { FileTelegramEffectJournal, recordTelegramEffectsInSession } from "../../senses/telegram-effect-adapter"
-import { useButlerProduct } from "../test-helpers/butler-product"
 
-useButlerProduct()
+useSampleProduct({ tools: ownerRestartTools })
 
 // Hardware fsync barriers and OS boot/process probes are tested in atomic-file, session-transaction,
 // habit-lifecycle, telegram-effect-adapter, and nerves durability suites. This suite writes ephemeral
@@ -126,13 +125,13 @@ describe("configured-owner Telegram approval authority", { timeout: 20_000 }, ()
       roots.push(root)
       setRuntimeLogger(createLogger({ sinks: [createInMemoryDurableSink()] }))
       const profilePath = path.join(root, "tool-profiles.json")
-      fs.copyFileSync(path.resolve(__dirname, "../../../deploy/unraid/sanctuary.ouro/tool-profiles.json"), profilePath)
+      fs.copyFileSync(path.resolve(__dirname, "../../../src/__tests__/fixtures/sample-product/bundle.ouro/tool-profiles.json"), profilePath)
       const friends = new FileFriendStore(path.join(root, "friends"))
       const friendId = "11111111-1111-4111-8111-111111111111"
       const now = "2026-09-10T00:00:00.000Z"
       await friends.put(friendId, {
         id: friendId, name: "Ari", trustLevel: "family", admissionState: "active", initiativePolicy: "proactive",
-        capabilityProfileId: "sanctuary-owner",
+        capabilityProfileId: "sample-owner",
         externalIds: [{ provider: "telegram-user", externalId: "42", tenantId: "777", linkedAt: now }],
         tenantMemberships: [], toolPreferences: {}, notes: {}, totalTokens: 0,
         createdAt: now, updatedAt: now, schemaVersion: 1,
@@ -141,7 +140,7 @@ describe("configured-owner Telegram approval authority", { timeout: 20_000 }, ()
       const identityKey = readOrCreateTelegramIdentityKey(root)
       const subject = opaqueTelegramSubject(identityKey, "777", "42", "42")
       const key = `telegram:${subject}`
-      const sessionPath = getSenseSessionPath("sanctuary", friendId, "telegram", key, root)
+      const sessionPath = getSenseSessionPath("caretaker", friendId, "telegram", key, root)
       const ingressStore = new FileTelegramEffectJournal(path.join(root, "state", "telegram", "fixture-ingress"))
       ingressStores.push(ingressStore)
       const ingress = await recordTelegramEffectsInSession({
@@ -150,13 +149,7 @@ describe("configured-owner Telegram approval authority", { timeout: 20_000 }, ()
       })
       const messages = projectProviderMessages(loadSessionEnvelopeFile(sessionPath)!)
       const unused = vi.fn(async () => { throw new Error("unexpected fixture service call") })
-      const inventory = vi.fn(async () => ({
-        ok: true, data: { containers: [{ id: "fixture-container", name: "calibre-web", state: "running", degraded: false }], truncated: false },
-      }))
-      const mutation = vi.fn(async () => ({
-        ok: true,
-        data: { container: { id: "fixture-container", name: "calibre-web" }, beforeState: "running", afterState: "running", observedRestart: true, degraded: false },
-      }))
+      const mutation = vi.fn(async () => ({ ok: true }))
       const provider = vi.fn(async (_messages, callbacks) => {
         callbacks.onTextChunk("The requested action completed.")
         return { outcome: "settled" as const }
@@ -164,29 +157,24 @@ describe("configured-owner Telegram approval authority", { timeout: 20_000 }, ()
       let messageId = 100
       const api = { request: vi.fn(async (method: string, _body: Record<string, unknown>) => method === "sendMessage" ? { message_id: ++messageId } : true), stop: vi.fn() }
       const clock = { value: Date.now() }
-      const composition = await createProductionTelegramRelationshipComposition("sanctuary", credentials, root)
+      const composition = await createProductionTelegramRelationshipComposition("caretaker", credentials, root)
       const observedScopes: Array<string | undefined> = []
       let authorityChecks = 0
       let faultActive = false
       let runtime!: TelegramApprovalRuntime
       const appOptions: Parameters<typeof createTelegramSenseApp>[0] = {
-        agentName: "sanctuary", ownerSession: butlerOwnerSession, credentials, identityKey, _agentRoot: root, ...composition, api,
+        agentName: "caretaker", ownerSession: sampleOwnerSession, credentials, identityKey, _agentRoot: root, ...composition, api,
         resolveRelationshipAuthorization: async (input) => {
           const authorization = await composition.resolveRelationshipAuthorization!(input)
           if (faultActive && change === "late-missing-friend") fs.unlinkSync(path.join(root, "friends", `${friendId}.json`))
-          return faultActive && change === "producer-profile" ? { ...authorization, profileId: "sanctuary-household" } : authorization
+          return faultActive && change === "producer-profile" ? { ...authorization, profileId: "sample-household" } : authorization
         },
         offsetStore: { load: () => 0, save: vi.fn() },
         createLongPoll: () => ({ pollOnce: vi.fn(), run: vi.fn(), stop: vi.fn() }),
         migrateIdentity: async () => undefined,
         acceptanceMarker: () => null,
         _createInteractiveControl: () => ({ socketPath: path.join(root, "unused.sock"), start: unused, stop: async () => undefined }),
-        productContext: { agentRoot: root, sanctuary: {
-          listContainers: inventory, getContainerLogs: unused, getStorage: unused, getDisks: unused,
-          getNotifications: unused, getSystem: unused, getInstallState: unused, checkServices: unused,
-          getDownloadQueue: unused, getMediaOptimization: unused, searchMediaCatalog: unused,
-          resumeDownloadQueue: unused, restartContainer: mutation,
-        } },
+        productContext: { agentRoot: root, house: { find: async (name: string) => ({ id: "fixture-container", name }), restart: mutation } } as never,
         _createApprovalRuntime: (options) => {
           observedScopes.push(options.dependencies?.agentRoot)
           runtime = createTelegramApprovalRuntime({
@@ -200,14 +188,14 @@ describe("configured-owner Telegram approval authority", { timeout: 20_000 }, ()
                 : record)
               if (change === "unchanged") {
                 await context.signin()
-                expect((await context.relationshipAuthorization!.resolveCurrent!()).profileId).toBe("sanctuary-owner")
+                expect((await context.relationshipAuthorization!.resolveCurrent!()).profileId).toBe("sample-owner")
               }
               return context
             },
             dependencies: {
               ...options.dependencies, agentRoot: root, runProvider: provider, now: () => clock.value,
               getProviderRuntime: async (_facing, owner) => {
-                expect(owner).toEqual({ agentName: "sanctuary", agentRoot: root })
+                expect(owner).toEqual({ agentName: "caretaker", agentRoot: root })
                 return createMinimaxProviderRuntime("MiniMax-M3", { apiKey: "isolated-provider-fixture" })
               },
               getSharedMcpManager: async () => null,
@@ -218,13 +206,13 @@ describe("configured-owner Telegram approval authority", { timeout: 20_000 }, ()
       }
       const app = createTelegramSenseApp(appOptions)
       try {
-        const definition = resolveToolDefinition("unraid_restart_container")!
+        const definition = resolveToolDefinition("house_restart")!
         const args = { container: "calibre-web" }
         const validated = validateAdvertisedToolArguments(JSON.stringify(args), definition.tool.function.parameters!)
         if (!validated.ok) throw new Error(validated.reason)
         const policy = definition.approvalPolicy!(args)
         if (policy.kind !== "required") throw new Error("fixture action requires approval")
-        const call = { id: "owner-restart", type: "function" as const, function: { name: "unraid_restart_container", arguments: JSON.stringify(args) } }
+        const call = { id: "owner-restart", type: "function" as const, function: { name: "house_restart", arguments: JSON.stringify(args) } }
         const relationship = await composition.resolveRelationshipAuthorization!({
           friendId, requestId: ingress.reference, sessionEventId: ingress.eventId, sessionKey: key,
           botId: "777", userId: "42", chatId: "42",
@@ -237,7 +225,7 @@ describe("configured-owner Telegram approval authority", { timeout: 20_000 }, ()
           policyDigest: digestJson({ policyId: policy.policyId, actionClass: policy.actionClass, classification: "required" }),
           policyId: policy.policyId, actionClass: policy.actionClass,
           liveToolContext: {
-            ...appOptions.productContext, signin: async () => undefined, agentName: "sanctuary", agentRoot: root,
+            ...appOptions.productContext, signin: async () => undefined, agentName: "caretaker", agentRoot: root,
             currentSession: { friendId, channel: "telegram", key, sessionPath },
             relationshipAuthorization: { ...relationship, requestId: ingress.reference },
           },
@@ -247,13 +235,13 @@ describe("configured-owner Telegram approval authority", { timeout: 20_000 }, ()
         if (change === "missing-resolver") delete appOptions.resolveRelationshipAuthorization
         if (change === "revoked" || change === "expired-revoked") await friends.put(friendId, { ...friend, admissionState: "revoked" })
         if (change === "trust") await friends.put(friendId, { ...friend, trustLevel: "friend" })
-        if (change === "profile") await friends.put(friendId, { ...friend, capabilityProfileId: "sanctuary-household" })
+        if (change === "profile") await friends.put(friendId, { ...friend, capabilityProfileId: "sample-household" })
         if (change === "bot") await friends.put(friendId, { ...friend, externalIds: [{ ...friend.externalIds[0], tenantId: "999" }] })
         if (change === "missing-friend") fs.unlinkSync(path.join(root, "friends", `${friendId}.json`))
         if (change === "tool" || change === "missing-profile") {
           const profiles = JSON.parse(fs.readFileSync(profilePath, "utf8"))
-          if (change === "missing-profile") delete profiles.profiles["sanctuary-owner"]
-          else profiles.profiles["sanctuary-owner"].toolNames = profiles.profiles["sanctuary-owner"].toolNames.filter((name: string) => name !== "unraid_restart_container")
+          if (change === "missing-profile") delete profiles.profiles["sample-owner"]
+          else profiles.profiles["sample-owner"].toolNames = profiles.profiles["sample-owner"].toolNames.filter((name: string) => name !== "house_restart")
           fs.writeFileSync(profilePath, JSON.stringify(profiles))
         }
         const [pending] = runtime.transport.listPendingDeliveries()

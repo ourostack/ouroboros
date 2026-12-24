@@ -47,22 +47,6 @@
       }
     },
     {
-      "name": "sanctuary-butler",
-      "version": "1.0.0-alpha.1",
-      "category": "extracted-vertical",
-      "deliveryState": "contract-and-migration-package",
-      "source": "./sanctuary-butler",
-      "repository": "https://github.com/ourostack/ouroboros",
-      "contract": "sanctuary-butler/1",
-      "optional": true,
-      "description": "Standalone Agent Plugins 1.0 contract, capability profiles, and migration guide for Unraid/NAS authority and Butler household deployments, extracted from Ouroboros core.",
-      "integrity": {
-        "treeDigestFormat": "ouro-plugin-tree/1",
-        "sha256": "9a3ffbd79e4798892018081c7b48f435d70fd429ebb201640af95e142de56747",
-        "fileCount": 7
-      }
-    },
-    {
       "name": "rsvp",
       "version": "1.0.0-alpha.1",
       "category": "extracted-vertical",

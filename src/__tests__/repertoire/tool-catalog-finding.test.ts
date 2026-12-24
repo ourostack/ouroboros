@@ -5,8 +5,6 @@ import path from "node:path"
 import { buildToolCatalog, searchCatalog, type CatalogSource } from "../../repertoire/tool-catalog"
 import { baseToolDefinitions, type ToolDefinition } from "../../repertoire/tools-base"
 import { chatToolDefinitions } from "../../repertoire/tools-chat"
-import { unraidToolDefinitions } from "../../repertoire/tools-unraid"
-import { houseCareToolDefinitions } from "../../repertoire/tools-house-care"
 import { bundleToolDefinitions } from "../../repertoire/tools-bundle"
 import { mailToolDefinitions } from "../../repertoire/tools-mail"
 import { shepherdToolDefinitions } from "../../repertoire/tools-shepherd"
@@ -14,25 +12,31 @@ import { appSessionsToolDefinitions } from "../../repertoire/tools-app-sessions"
 import { githubToolDefinitions } from "../../repertoire/tools-github"
 import { teamsToolDefinitions } from "../../repertoire/tools-teams"
 import { adoSemanticToolDefinitions } from "../../repertoire/ado-semantic"
-import { stewardPolicyToolDefinition } from "../../repertoire/tools-steward-policy"
 import { mcpToolSchema } from "../../repertoire/mcp-tools"
 import { emitNervesEvent } from "../../nerves/runtime"
-// @ts-expect-error -- the Butler's media MCP server is plain JavaScript with no type declarations
-import { TOOLS as MEDIA_TOOLS } from "../../../deploy/unraid/sanctuary.ouro/mcp/media-mcp.mjs"
+import { sampleProduct } from "../test-helpers/sample-product"
+
+/** A product's MCP server, as its tools reach the catalog. */
+const LIBRARY_TOOLS = [
+  { name: "queue", description: "List what is downloading now, with progress and time left." },
+  { name: "request", description: "Ask for a movie or series to be downloaded and added to the library." },
+  { name: "search", description: "Search the library for a show, movie or episode." },
+  { name: "repair", description: "Find why a download is stuck and fix it." },
+].map((entry) => ({ ...entry, inputSchema: { type: "object", properties: {} } }))
 
 /**
  * Proof that agents still find deferred doors: tasks phrased the way a model writes a `find_tools` query (what it
- * needs to do, in its own words, not the door's name), and the door that must come back in the first five `find_tools` results. The pool is every native door plus the Butler's media MCP
- * tools, a superset of any one agent's menu, so it is harder than a real turn. The trial search this replaced found 19 of
- * these 25 (measured in #1626), so the catalog's 25 is the bar to keep.
+ * needs to do, in its own words, not the door's name), and the door that must come back in the first five `find_tools` results. The pool is every native door plus a
+ * sample product's tools and MCP server, a superset of any one agent's menu, so it is harder than a real turn. The bar to
+ * keep is every one of them.
  */
 const TABLE: ReadonlyArray<readonly [query: string, door: string]> = [
-  ["restart the sonarr container", "unraid_restart_container"],
-  ["check download queue progress", "media_queue"],
-  ["is the array healthy, check the disks", "unraid_get_disks"],
-  ["request a movie or series download", "media_request"],
-  ["search the library for a show", "media_search"],
-  ["fix a stuck download", "media_diagnose_and_fix"],
+  ["restart something in the house", "house_restart"],
+  ["check download queue progress", "library_queue"],
+  ["how is the house doing", "house_status"],
+  ["request a movie or series download", "library_request"],
+  ["search the library for a show", "library_search"],
+  ["fix a stuck download", "library_repair"],
   ["search my email for the invoice", "mail_search"],
   ["send the drafted email", "mail_send"],
   ["start a coding agent on this repo", "coding_spawn"],
@@ -51,19 +55,18 @@ const TABLE: ReadonlyArray<readonly [query: string, door: string]> = [
   ["what are the terminals' coding agents doing", "shepherd_overview"],
   ["query Azure DevOps work items", "ado_work_items"],
   ["revive the stuck telegram sense", "revive_sense"],
-  ["show the household steward policy", "steward_policy_manage"],
+  ["do the daily chore", "house_chore"],
 ]
 
 function pool(): CatalogSource[] {
   const native: ToolDefinition[] = [
-    ...baseToolDefinitions, ...chatToolDefinitions, ...unraidToolDefinitions, ...houseCareToolDefinitions, ...bundleToolDefinitions,
+    ...baseToolDefinitions, ...chatToolDefinitions, ...sampleProduct.tools!.definitions, ...bundleToolDefinitions,
     ...mailToolDefinitions, ...shepherdToolDefinitions, ...appSessionsToolDefinitions, ...githubToolDefinitions, ...teamsToolDefinitions,
-    ...adoSemanticToolDefinitions, stewardPolicyToolDefinition,
+    ...adoSemanticToolDefinitions,
   ]
-  const media = (MEDIA_TOOLS as Array<{ name: string; description: string; inputSchema: Record<string, unknown> }>)
-    .map((entry) => ({ tool: mcpToolSchema({ server: "media" }, entry), mcpServer: "media" }))
+  const library = LIBRARY_TOOLS.map((entry) => ({ tool: mcpToolSchema({ server: "library" }, entry), mcpServer: "library" }))
   const seen = new Set<string>()
-  return [...native, ...media].filter((source) => !seen.has(source.tool.function.name) && seen.add(source.tool.function.name))
+  return [...native, ...library].filter((source) => !seen.has(source.tool.function.name) && seen.add(source.tool.function.name))
 }
 
 const groups = (JSON.parse(readFileSync(path.join(__dirname, "../../../ax/census.config.json"), "utf8")) as { groups: Array<{ id: string; when: string }> }).groups

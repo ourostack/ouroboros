@@ -50,7 +50,7 @@ source ~/.zshrc   # or open a new terminal, so the new ouro command is on PATH
 ouro status
 ```
 
-`ouro.bot` is the `npx` bootstrap wrapper (`packages/ouro.bot/`): it installs `@ouro.bot/cli` into `~/.ouro-cli/` and wires the day-to-day `ouro` command. To keep the daemon running on Linux or WSL2, or to continue an agent on another machine, see [`docs/cross-machine-setup.md`](docs/cross-machine-setup.md). Ouro Butler looks after an Unraid 7.2+ server with you over Telegram (alpha): start at [`deploy/unraid/INSTALL.md`](deploy/unraid/INSTALL.md).
+`ouro.bot` is the `npx` bootstrap wrapper (`packages/ouro.bot/`): it installs `@ouro.bot/cli` into `~/.ouro-cli/` and wires the day-to-day `ouro` command. To keep the daemon running on Linux or WSL2, or to continue an agent on another machine, see [`docs/cross-machine-setup.md`](docs/cross-machine-setup.md). The [Media Server Butler](https://github.com/ourostack/butler) is a product built on this harness, in its own repository: he looks after an Unraid server with you over Telegram.
 
 ```bash
 ouro up | ouro status | ouro doctor | ouro stop   # every agent here; add --agent <name> for one

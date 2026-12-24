@@ -6,21 +6,19 @@ import { getChannelCapabilities, type ChannelCapabilities } from "@ouro.bot/frie
 import type { ProviderCapability } from "../../heart/core"
 import { loadRelationshipCapabilityRegistry } from "../../repertoire/relationship-authorization"
 import { selectToolsForChannel, toolSelectionSchemas, type ToolContext } from "../../repertoire/tools"
-import { useButlerProduct } from "../test-helpers/butler-product"
+import { SAMPLE_BUNDLE, useSampleProduct } from "../test-helpers/sample-product"
 
 /**
- * Pins the menu every agent gets on every channel under every relationship profile, as tool names in order, so moving
- * the Butler's tool rules behind its product (M3) is proven not to change one turn's menu. The snapshot was recorded on
- * main before the move, and the Butler's own rows (butler and sanctuary) have not changed since. The rows that did only lost
- * tools: with no product loaded nobody holds the Butler's roles, and on its image an agent that isn't the Butler's gets
- * nothing under them.
+ * Pins the menu every agent gets on every channel under every relationship profile, as tool names in order, so a change to
+ * how core selects tools shows up as a changed menu. With no product loaded nobody holds a product's roles, and on a
+ * product's image an agent that isn't the product's gets nothing under them.
  */
-const AGENTS = ["butler", "sanctuary", "slugger"] as const
+const AGENTS = ["caretaker", "old-caretaker", "slugger"] as const
 const CHANNELS = ["telegram", "a2a", "inner", "cli", "mcp", "teams", "voice", undefined] as const
-const PROFILES = [undefined, "sanctuary-owner", "sanctuary-agent-peer", "sanctuary-household", "sanctuary-event", "unknown-profile"] as const
+const PROFILES = [undefined, "sample-owner", "sample-agent-peer", "sample-household", "sample-event", "unknown-profile"] as const
 const CAPABILITIES: ReadonlySet<ProviderCapability> = new Set(["reasoning-effort", "phase-annotation", "approval-continuation"])
 
-const registry = loadRelationshipCapabilityRegistry(path.resolve(__dirname, "../../../deploy/unraid/sanctuary.ouro"))
+const registry = loadRelationshipCapabilityRegistry(SAMPLE_BUNDLE)
 const everyProfileTool = [...new Set(Object.values(registry.profiles).flatMap((profile) => profile.toolNames))]
 const scratch = fs.mkdtempSync(path.join(os.tmpdir(), "tool-selection-snapshot-"))
 afterAll(() => { fs.rmSync(scratch, { recursive: true, force: true }) })
@@ -64,8 +62,8 @@ function menus(agents: readonly string[]): Record<string, { ordinary: string[]; 
 }
 
 describe("every turn's tool menu", () => {
-  describe("with the Butler's product loaded, as on its image", () => {
-    useButlerProduct()
+  describe("with a product loaded, as on its image", () => {
+    useSampleProduct()
     it("is unchanged for every agent, channel and relationship profile", () => {
       expect(menus(AGENTS)).toMatchSnapshot()
     })

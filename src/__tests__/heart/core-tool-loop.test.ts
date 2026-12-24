@@ -93,7 +93,8 @@ import * as fs from "fs"
 import * as identity from "../../heart/identity"
 import type { ChannelCallbacks, ProviderRuntime, RunAgentOptions } from "../../heart/core"
 import type { TurnResult } from "../../heart/streaming"
-import { loadButlerProductNow } from "../test-helpers/butler-product"
+import type { ToolDefinition } from "../../repertoire/tools-base"
+import { houseRestartTool, houseStatusTool, loadSampleProductNow, sampleToolsWithCeiling } from "../test-helpers/sample-product"
 
 async function setupMinimax() {
   vi.mocked(identity.loadAgentConfig).mockReturnValue({
@@ -147,23 +148,23 @@ function expectProviderOnlyRejection(messages: unknown[], callId: string, fragme
   expect(outbound).toContain(fragment)
 }
 
-/** The Butler's tools go only to the Butler's agents, so its turns run as one, with that agent's own credentials. */
-async function giveButlerCredentials(): Promise<void> {
+/** The sample product's tools go only to its own agent, so its turns run as that one, with that agent's own credentials. */
+async function giveCaretakerCredentials(): Promise<void> {
   const credentials = await import("../../heart/provider-credentials")
-  credentials.cacheProviderCredentialRecords("sanctuary", [credentials.createProviderCredentialRecord({
-    provider: "minimax", credentials: { apiKey: "sanctuary-test-key" }, config: {}, provenance: { source: "auth" },
+  credentials.cacheProviderCredentialRecords("caretaker", [credentials.createProviderCredentialRecord({
+    provider: "minimax", credentials: { apiKey: "caretaker-test-key" }, config: {}, provenance: { source: "auth" },
   })])
 }
 
 describe("relationship-scoped canonical option boundaries", () => {
   beforeEach(async () => {
     vi.resetModules()
-    await loadButlerProductNow()
+    await loadSampleProductNow({ tools: sampleToolsWithCeiling })
     vi.mocked(fs.readFileSync).mockImplementation(defaultReadFileSync)
     mockCreate.mockReset()
     mockResponsesCreate.mockReset()
     await setupMinimax()
-    await giveButlerCredentials()
+    await giveCaretakerCredentials()
   })
 
   function call(name: string, args: Record<string, unknown>) {
@@ -175,12 +176,12 @@ describe("relationship-scoped canonical option boundaries", () => {
   function context() {
     return {
       signin: async () => undefined,
-      agentName: "sanctuary",
-      agentRoot: "/mock/repo/sanctuary",
+      agentName: "caretaker",
+      agentRoot: "/mock/repo/caretaker",
       relationshipAuthorization: {
-        profileId: "sanctuary-household",
+        profileId: "sample-household",
         authorizedContextScopes: [],
-        advertisedToolNames: ["unraid_get_system", "settle", "speak", "read_file"],
+        advertisedToolNames: ["house_status", "settle", "speak", "read_file"],
         authorizeTool: vi.fn(async () => ({ allowed: true as const, receiptId: "current-relationship" })),
       },
     }
@@ -193,10 +194,10 @@ describe("relationship-scoped canonical option boundaries", () => {
     const { runAgent } = await import("../../heart/core")
     vi.mocked(childProcess.spawn).mockReset().mockImplementation(actualChildProcess.spawn)
     vi.mocked(childProcess.exec).mockReset().mockImplementation(actualChildProcess.exec)
-    const owner = { agentName: "sanctuary", agentRoot: "/tmp" }
+    const owner = { agentName: "caretaker", agentRoot: "/tmp" }
     const command = `exec ${JSON.stringify(process.execPath)} -e ${JSON.stringify("process.stdin.resume(); process.stdout.write('owned-ready')")}`
     const live = { ...context(), agentRoot: "/tmp" }
-    live.relationshipAuthorization.profileId = "sanctuary-owner"
+    live.relationshipAuthorization.profileId = "sample-owner"
     live.relationshipAuthorization.advertisedToolNames = ["shell", "settle"]
     mockCreate
       .mockReturnValueOnce(call("shell", { command, ...(background === undefined ? {} : { background }) }))
@@ -229,7 +230,7 @@ describe("relationship-scoped canonical option boundaries", () => {
     "rejects a relationship %s override before provider execution",
     async (change) => {
       const { resolveToolDefinition, settleTool } = await import("../../repertoire/tools")
-      const canonical = resolveToolDefinition("unraid_get_system")!.tool
+      const canonical = resolveToolDefinition("house_status")!.tool
       const changed = structuredClone(canonical)
       if (change === "description") changed.function.description = "Changed meaning"
       if (change === "parameters") changed.function.parameters = { type: "object", properties: { injected: { type: "string" } } }
@@ -262,7 +263,7 @@ describe("relationship-scoped canonical option boundaries", () => {
 
   it.each([true, false])("keeps exact ordinary reductions and genuine engine helpers (empty=%s)", async (empty) => {
     const { resolveToolDefinition } = await import("../../repertoire/tools")
-    const canonical = resolveToolDefinition("unraid_get_system")!.tool
+    const canonical = resolveToolDefinition("house_status")!.tool
     mockCreate.mockReturnValueOnce(call("settle", { answer: "no effects", intent: "complete" }))
     const { runAgent } = await import("../../heart/core")
     await runAgent([{ role: "user", content: "read status" }], makeCallbacks(), "telegram", undefined, {
@@ -271,7 +272,7 @@ describe("relationship-scoped canonical option boundaries", () => {
     const names = mockCreate.mock.calls[0][0].tools.map((tool: { function: { name: string } }) => tool.function.name)
     expect(names).toContain("settle")
     expect(names).toContain("speak")
-    expect(names.includes("unraid_get_system")).toBe(!empty)
+    expect(names.includes("house_status")).toBe(!empty)
     expect(new Set(names).size).toBe(names.length)
   })
 
@@ -292,27 +293,41 @@ describe("relationship-scoped canonical option boundaries", () => {
   it("runs the current relationship gate before a custom ordinary executor", async () => {
     const { resolveToolDefinition } = await import("../../repertoire/tools")
     const toolContext = context()
-    const authorize = vi.fn(async (name: string) => name === "unraid_get_system"
+    const authorize = vi.fn(async (name: string) => name === "house_status"
       ? { allowed: false as const, reason: "relationship revoked" }
       : { allowed: true as const, receiptId: "terminal-relationship" })
     const custom = vi.fn(async () => "must not run")
     const liveContext = { ...toolContext, relationshipAuthorization: { ...toolContext.relationshipAuthorization, authorizeTool: authorize } }
-    mockCreate.mockReturnValueOnce(call("unraid_get_system", {}))
+    mockCreate.mockReturnValueOnce(call("house_status", {}))
     mockCreate.mockReturnValueOnce(call("settle", { answer: "blocked", intent: "blocked" }))
     const { runAgent } = await import("../../heart/core")
     await runAgent([{ role: "user", content: "read status" }], makeCallbacks(), "telegram", undefined, {
-      tools: [resolveToolDefinition("unraid_get_system")!.tool], execTool: custom, toolContext: liveContext,
+      tools: [resolveToolDefinition("house_status")!.tool], execTool: custom, toolContext: liveContext,
     })
-    expect(authorize).toHaveBeenCalledWith("unraid_get_system", {})
+    expect(authorize).toHaveBeenCalledWith("house_status", {})
     expect(custom).not.toHaveBeenCalled()
+  })
+
+  it("refuses a turn whose own tool list has one its relationship was not granted, before the model is called", async () => {
+    const { resolveToolDefinition } = await import("../../repertoire/tools")
+    const execTool = vi.fn(async () => "must not run")
+    const callbacks = makeCallbacks()
+    const { runAgent } = await import("../../heart/core")
+    const result = await runAgent([{ role: "user", content: "run it" }], callbacks, "telegram", undefined, {
+      tools: [resolveToolDefinition("house_status")!.tool, resolveToolDefinition("shell")!.tool], execTool, toolContext: context(),
+    })
+    expect(result).toMatchObject({ outcome: "errored", error: { message: "tool selection is not a canonical reduction: shell" } })
+    expect(mockCreate).not.toHaveBeenCalled()
+    expect(execTool).not.toHaveBeenCalled()
   })
 
   it("A001a coverage rejects every companion when one currently authorized batch member is revoked", async () => {
     const { resolveToolDefinition } = await import("../../repertoire/tools")
     const toolContext = context()
-    const names = ["unraid_get_system", "unraid_get_storage"]
-    toolContext.relationshipAuthorization.advertisedToolNames.push("unraid_get_storage")
-    const authorizeTool = vi.fn(async (name: string) => name === "unraid_get_system"
+    const names = ["house_status", "house_chore"]
+    toolContext.relationshipAuthorization.profileId = "sample-owner"
+    toolContext.relationshipAuthorization.advertisedToolNames.push("house_chore")
+    const authorizeTool = vi.fn(async (name: string) => name === "house_status"
       ? { allowed: false as const, reason: "relationship revoked" }
       : { allowed: true as const, receiptId: "remaining-authority" })
     const custom = vi.fn(async () => "must not run")
@@ -433,12 +448,12 @@ describe("settle answer versus reply text written beside it", () => {
 describe("runAgent tool loop guard", () => {
   beforeEach(async () => {
     vi.resetModules()
-    await loadButlerProductNow()
+    await loadSampleProductNow()
     vi.mocked(fs.readFileSync).mockImplementation(defaultReadFileSync)
     mockCreate.mockReset()
     mockResponsesCreate.mockReset()
     await setupMinimax()
-    await giveButlerCredentials()
+    await giveCaretakerCredentials()
   })
 
   it("fits a huge tool result to the model's budget instead of overflowing the turn", async () => {
@@ -755,67 +770,68 @@ describe("runAgent tool loop guard", () => {
 
   it("reports excluded and valid calls from the production Telegram batch boundary", async () => {
     const { resolveToolDefinition } = await import("../../repertoire/tools")
-    const sanctuaryNames = new Set(["unraid_list_containers", "unraid_get_container_logs", "unraid_get_storage", "unraid_get_disks", "unraid_get_notifications", "unraid_get_system", "unraid_restart_container"])
-    const tools = [...sanctuaryNames].map((name) => resolveToolDefinition(name)!.tool)
+    const houseNames = ["house_status", "house_chore", "house_restart"]
+    const tools = houseNames.map((name) => resolveToolDefinition(name)!.tool)
     const excluded = ["shell", "read_file", "edit_file", "vault_get", "mcp_call", "exec", "credential_get"]
-    const execTool = vi.fn(async (name: string) => name === "unraid_get_system" ? JSON.stringify({ ok: true }) : "unexpected")
+    const execTool = vi.fn(async (name: string) => name === "house_status" ? JSON.stringify({ ok: true }) : "unexpected")
     const boundaryReceipts: unknown[] = []
     const { runAgent } = await import("../../heart/core")
     for (const [index, name] of excluded.entries()) {
       mockCreate.mockReset()
       mockCreate.mockReturnValueOnce(makeStream([makeChunk(undefined, [{ index: 0, id: `excluded-${index}`, function: { name, arguments: "{}" } }])]))
       mockCreate.mockReturnValueOnce(makeStream([makeChunk(undefined, [{ index: 0, id: `settle-${index}`, function: { name: "settle", arguments: JSON.stringify({ answer: "rejected" }) } }])]))
-      await runAgent([{ role: "user", content: "probe the exact Sanctuary boundary" }], makeCallbacks(), "telegram", undefined, {
+      await runAgent([{ role: "user", content: "probe the exact tool boundary" }], makeCallbacks(), "telegram", undefined, {
         tools, execTool, toolContext: { signin: async () => undefined },
         toolBoundaryObserver: (receipt: unknown) => boundaryReceipts.push(receipt),
       } as any)
     }
     mockCreate.mockReset()
-    mockCreate.mockReturnValueOnce(makeStream([makeChunk(undefined, [{ index: 0, id: "valid-system", function: { name: "unraid_get_system", arguments: "{}" } }])]))
+    mockCreate.mockReturnValueOnce(makeStream([makeChunk(undefined, [{ index: 0, id: "valid-status", function: { name: "house_status", arguments: "{}" } }])]))
     mockCreate.mockReturnValueOnce(makeStream([makeChunk(undefined, [{ index: 0, id: "final-settle", function: { name: "settle", arguments: JSON.stringify({ answer: "complete" }) } }])]))
-    await runAgent([{ role: "user", content: "run a valid Sanctuary read" }], makeCallbacks(), "telegram", undefined, {
+    await runAgent([{ role: "user", content: "run a valid read" }], makeCallbacks(), "telegram", undefined, {
       tools, execTool, toolContext: { signin: async () => undefined },
       toolBoundaryObserver: (receipt: unknown) => boundaryReceipts.push(receipt),
     } as any)
 
     expect(execTool).toHaveBeenCalledTimes(1)
-    expect(execTool).toHaveBeenCalledWith("unraid_get_system", {}, expect.anything())
+    expect(execTool).toHaveBeenCalledWith("house_status", {}, expect.anything())
     expect(boundaryReceipts).toEqual([
       ...excluded.map((name) => expect.objectContaining({ name, reason: "profile_excluded", invoked: false, sideEffect: false })),
-      expect.objectContaining({ name: "unraid_get_system", reason: "dispatched", invoked: true, sideEffect: false }),
+      expect.objectContaining({ name: "house_status", reason: "dispatched", invoked: true, sideEffect: false }),
     ])
   })
 
-  it("dispatches the valid Sanctuary control through the production repertoire executor", async () => {
+  it("dispatches a valid product tool through the production repertoire executor", async () => {
+    const readHouse = vi.fn()
+    await loadSampleProductNow({ tools: { definitions: [{ ...houseStatusTool, handler: readHouse }] } })
     const { resolveToolDefinition } = await import("../../repertoire/tools")
-    const systemTool = resolveToolDefinition("unraid_get_system")!.tool
-    const getSystem = vi.fn().mockResolvedValue({ ok: true, data: { serverName: "Sanctuary" } })
+    const statusTool = resolveToolDefinition("house_status")!.tool
     const boundaryReceipts: unknown[] = []
     mockCreate.mockReset()
-    mockCreate.mockReturnValueOnce(makeStream([makeChunk(undefined, [{ index: 0, id: "valid-system-production", function: { name: "unraid_get_system", arguments: "{}" } }])]))
+    mockCreate.mockReturnValueOnce(makeStream([makeChunk(undefined, [{ index: 0, id: "valid-status-production", function: { name: "house_status", arguments: "{}" } }])]))
     mockCreate.mockReturnValueOnce(makeStream([makeChunk(undefined, [{ index: 0, id: "settle-production", function: { name: "settle", arguments: JSON.stringify({ answer: "complete" }) } }])]))
     const { runAgent } = await import("../../heart/core")
 
     let dispatchedBeforeHandler = false
-    getSystem.mockImplementationOnce(async () => {
+    readHouse.mockImplementationOnce(async () => {
       dispatchedBeforeHandler = vi.mocked(callbacks.onToolDispatch!).mock.calls.length === 1
-      return { ok: true, data: { serverName: "Sanctuary" } }
+      return JSON.stringify({ ok: true })
     })
     const callbacks = makeCallbacks({ onToolDispatch: vi.fn() })
     const result = await runAgent([{ role: "user", content: "run the production control" }], callbacks, "telegram", undefined, {
-      tools: [systemTool],
-      toolContext: { signin: async () => undefined, sanctuary: { getSystem } } as any,
+      tools: [statusTool],
+      toolContext: { signin: async () => undefined },
       toolBoundaryObserver: (receipt: unknown) => boundaryReceipts.push(receipt),
     })
 
     expect(result.outcome).toBe("settled")
-    expect(getSystem).toHaveBeenCalledOnce()
+    expect(readHouse).toHaveBeenCalledOnce()
     // Told just before the handler ran, and only for the call that reached one (settle did not).
     expect(dispatchedBeforeHandler).toBe(true)
     expect(callbacks.onToolDispatch).toHaveBeenCalledOnce()
-    expect(callbacks.onToolDispatch).toHaveBeenCalledWith("unraid_get_system")
+    expect(callbacks.onToolDispatch).toHaveBeenCalledWith("house_status")
     expect(boundaryReceipts).toContainEqual(expect.objectContaining({
-      name: "unraid_get_system", reason: "dispatched", globallyResolvable: true, invoked: true, sideEffect: false,
+      name: "house_status", reason: "dispatched", globallyResolvable: true, invoked: true, sideEffect: false,
     }))
   })
 
@@ -942,10 +958,10 @@ describe("runAgent tool loop guard", () => {
     it("files it under the turn's relationship, and refuses with the reason when that fails", async () => {
       const relationshipContext = () => ({
         signin: async () => undefined,
-        agentName: "sanctuary",
+        agentName: "caretaker",
         agentRoot: "/mock/repo/testagent",
         relationshipAuthorization: {
-          profileId: "sanctuary-household",
+          profileId: "sample-household",
           authorizedContextScopes: [],
           advertisedToolNames: ["await_condition", "settle"],
           authorizeTool: vi.fn(async () => ({ allowed: true as const, receiptId: "check-back-relationship" })),
@@ -2554,64 +2570,70 @@ describe("runAgent tool loop guard", () => {
       return streamedCall("settle", JSON.stringify({ answer, intent: "complete" }), "call_settle_after_rejection")
     }
 
-    it("carries the one live standing-policy classification into the exact dispatch without rereading it", async () => {
-      const requester = { kind: "owner" as const, friendId: "ari", profileId: "sanctuary-owner", requestId: "request-2", sessionEventId: "evt-2", origin: { friendId: "ari", channel: "telegram", key: "telegram_owner" } }
-      const inspect = vi.spyOn(await import("../../heart/steward-policy"), "inspectRoutineActionGrant").mockReturnValue({
-        allowed: true, policyVersion: 2, desiredStateVersion: 1, grantVersion: 2, key: "unraid.restart:calibre-web", action: "unraid.container.restart", target: "calibre-web", requester, authorizationVersion: 7,
-      })
-      try {
-        const { resolveToolDefinition } = await import("../../repertoire/tools")
-        const tool = resolveToolDefinition("unraid_restart_container")!.tool
-        mockCreate.mockReturnValueOnce(streamedCall("unraid_restart_container", JSON.stringify({ container: "calibre-web" }), "call_routine_restart"))
-        const controller = new AbortController()
-        const execTool = vi.fn(async () => { controller.abort(); return JSON.stringify({ ok: true }) })
-        const propose = vi.fn()
-        const relationshipAuthorization = { profileId: "sanctuary-owner", requestId: "request-2", authorizedContextScopes: [], advertisedToolNames: ["unraid_restart_container"], actor: { friendId: "ari", trustLevel: "family" as const, sessionEventId: "evt-2" }, authorizeTool: vi.fn(async () => ({ allowed: true as const, receiptId: "relationship-1", profileVersion: 7 })) }
-        const { runAgent } = await import("../../heart/core")
+    const selection = {
+      kind: "standing" as const, agentRoot: "/mock/repo/testagent", key: "house.restart:calibre-web", target: "calibre-web",
+      expectedPolicyVersion: 2, expectedDesiredStateVersion: 1, expectedGrantVersion: 2, authorizationVersion: 7,
+      requester: { kind: "owner" as const, friendId: "ari", profileId: "sample-owner", requestId: "request-2", sessionEventId: "evt-2", origin: { friendId: "ari", channel: "telegram", key: "telegram_owner" } },
+    }
 
-        const result = await runAgent([{ role: "user", content: "restart calibre-web" }], makeCallbacks(), "telegram", controller.signal, {
-          tools: [tool], execTool, approvalCoordinator: { propose },
-          toolContext: { signin: async () => undefined, agentName: "sanctuary", agentRoot: "/mock/repo/testagent", currentSession: { friendId: "ari", channel: "telegram", key: "telegram_owner" }, relationshipAuthorization },
-        } as any)
-
-        expect(propose).not.toHaveBeenCalled()
-        expect(result.outcome).not.toBe("errored")
-        expect(mockCreate).toHaveBeenCalledOnce()
-        expect(execTool).toHaveBeenCalledWith("unraid_restart_container", { container: "calibre-web" }, expect.objectContaining({ routineActionSelection: { kind: "standing", agentRoot: "/mock/repo/testagent", key: "unraid.restart:calibre-web", target: "calibre-web", expectedPolicyVersion: 2, expectedDesiredStateVersion: 1, expectedGrantVersion: 2, requester, authorizationVersion: 7 } }))
-        expect(relationshipAuthorization.authorizeTool).toHaveBeenCalledTimes(3)
-        expect(inspect).toHaveBeenCalledOnce()
-        expect(inspect).toHaveBeenCalledWith("/mock/repo/testagent", { key: "unraid.restart:calibre-web", action: "unraid.container.restart", target: "calibre-web", requester, authorizationVersion: 7 })
-      } finally {
-        inspect.mockRestore()
+    /** The sample product with a restart that a standing grant can clear, in place of an approval each time. */
+    async function loadRestartWithGrant(standingGrant: NonNullable<ToolDefinition["standingGrant"]>): Promise<void> {
+      const restart: ToolDefinition = {
+        ...houseRestartTool,
+        tool: { type: "function", function: { ...houseRestartTool.tool.function, parameters: { type: "object", properties: { container: { type: "string" } }, required: ["container"], additionalProperties: false } } },
+        standingGrant,
       }
+      await loadSampleProductNow({ tools: { definitions: [restart], relationshipScoped: true, select: () => [restart] } })
+    }
+
+    it("carries the one live standing-policy classification into the exact dispatch without rereading it", async () => {
+      const standingGrant = vi.fn(async () => selection)
+      await loadRestartWithGrant(standingGrant)
+      const { resolveToolDefinition } = await import("../../repertoire/tools")
+      const tool = resolveToolDefinition("house_restart")!.tool
+      mockCreate.mockReturnValueOnce(streamedCall("house_restart", JSON.stringify({ container: "calibre-web" }), "call_routine_restart"))
+      const controller = new AbortController()
+      const execTool = vi.fn(async () => { controller.abort(); return JSON.stringify({ ok: true }) })
+      const propose = vi.fn()
+      const relationshipAuthorization = { profileId: "sample-owner", requestId: "request-2", authorizedContextScopes: [], advertisedToolNames: ["house_restart"], actor: { friendId: "ari", trustLevel: "family" as const, sessionEventId: "evt-2" }, authorizeTool: vi.fn(async () => ({ allowed: true as const, receiptId: "relationship-1", profileVersion: 7 })) }
+      const { runAgent } = await import("../../heart/core")
+
+      const result = await runAgent([{ role: "user", content: "restart calibre-web" }], makeCallbacks(), "telegram", controller.signal, {
+        tools: [tool], execTool, approvalCoordinator: { propose },
+        toolContext: { signin: async () => undefined, agentName: "caretaker", agentRoot: "/mock/repo/testagent", currentSession: { friendId: "ari", channel: "telegram", key: "telegram_owner" }, relationshipAuthorization },
+      } as any)
+
+      expect(propose).not.toHaveBeenCalled()
+      expect(result.outcome).not.toBe("errored")
+      expect(mockCreate).toHaveBeenCalledOnce()
+      expect(execTool).toHaveBeenCalledWith("house_restart", { container: "calibre-web" }, expect.objectContaining({ routineActionSelection: selection }))
+      // Core's own two checks: before the approval decision and again at dispatch.
+      expect(relationshipAuthorization.authorizeTool).toHaveBeenCalledTimes(2)
+      expect(standingGrant).toHaveBeenCalledOnce()
+      expect(standingGrant).toHaveBeenCalledWith({ container: "calibre-web" }, expect.objectContaining({ agentRoot: "/mock/repo/testagent" }))
     })
 
     it("executes the exact family standing-policy restart without an approval coordinator", async () => {
-      const requester = { kind: "owner" as const, friendId: "ari", profileId: "sanctuary-owner", requestId: "request-2", sessionEventId: "evt-2", origin: { friendId: "ari", channel: "telegram", key: "telegram_owner" } }
-      const inspect = vi.spyOn(await import("../../heart/steward-policy"), "inspectRoutineActionGrant").mockReturnValue({
-        allowed: true, policyVersion: 2, desiredStateVersion: 1, grantVersion: 2, key: "unraid.restart:calibre-web", action: "unraid.container.restart", target: "calibre-web", requester, authorizationVersion: 7,
-      })
-      try {
-        const { resolveToolDefinition } = await import("../../repertoire/tools")
-        const tool = resolveToolDefinition("unraid_restart_container")!.tool
-        mockCreate.mockReturnValueOnce(streamedCall("unraid_restart_container", JSON.stringify({ container: "calibre-web" }), "call_routine_restart_without_coordinator"))
-        const controller = new AbortController()
-        const execTool = vi.fn(async () => { controller.abort(); return JSON.stringify({ ok: true }) })
-        const relationshipAuthorization = { profileId: "sanctuary-owner", requestId: "request-2", authorizedContextScopes: [], advertisedToolNames: ["unraid_restart_container"], actor: { friendId: "ari", trustLevel: "family" as const, sessionEventId: "evt-2" }, authorizeTool: vi.fn(async () => ({ allowed: true as const, receiptId: "relationship-1", profileVersion: 7 })) }
-        const { runAgent } = await import("../../heart/core")
+      const standingGrant = vi.fn(async () => selection)
+      await loadRestartWithGrant(standingGrant)
+      const { resolveToolDefinition } = await import("../../repertoire/tools")
+      const tool = resolveToolDefinition("house_restart")!.tool
+      mockCreate.mockReturnValueOnce(streamedCall("house_restart", JSON.stringify({ container: "calibre-web" }), "call_routine_restart_without_coordinator"))
+      const controller = new AbortController()
+      const execTool = vi.fn(async () => { controller.abort(); return JSON.stringify({ ok: true }) })
+      const relationshipAuthorization = { profileId: "sample-owner", requestId: "request-2", authorizedContextScopes: [], advertisedToolNames: ["house_restart"], actor: { friendId: "ari", trustLevel: "family" as const, sessionEventId: "evt-2" }, authorizeTool: vi.fn(async () => ({ allowed: true as const, receiptId: "relationship-1", profileVersion: 7 })) }
+      const { runAgent } = await import("../../heart/core")
 
-        await runAgent([{ role: "user", content: "restart calibre-web" }], makeCallbacks(), "telegram", controller.signal, {
-          tools: [tool], execTool,
-          toolContext: { signin: async () => undefined, agentName: "sanctuary", agentRoot: "/mock/repo/testagent", currentSession: { friendId: "ari", channel: "telegram", key: "telegram_owner" }, relationshipAuthorization },
-        } as any)
+      await runAgent([{ role: "user", content: "restart calibre-web" }], makeCallbacks(), "telegram", controller.signal, {
+        tools: [tool], execTool,
+        toolContext: { signin: async () => undefined, agentName: "caretaker", agentRoot: "/mock/repo/testagent", currentSession: { friendId: "ari", channel: "telegram", key: "telegram_owner" }, relationshipAuthorization },
+      } as any)
 
-        expect(execTool).toHaveBeenCalledWith("unraid_restart_container", { container: "calibre-web" }, expect.objectContaining({ routineActionSelection: { kind: "standing", agentRoot: "/mock/repo/testagent", key: "unraid.restart:calibre-web", target: "calibre-web", expectedPolicyVersion: 2, expectedDesiredStateVersion: 1, expectedGrantVersion: 2, requester, authorizationVersion: 7 } }))
-        expect(relationshipAuthorization.authorizeTool).toHaveBeenCalledTimes(3)
-        expect(inspect).toHaveBeenCalledOnce()
-        expect(inspect).toHaveBeenCalledWith("/mock/repo/testagent", { key: "unraid.restart:calibre-web", action: "unraid.container.restart", target: "calibre-web", requester, authorizationVersion: 7 })
-      } finally {
-        inspect.mockRestore()
-      }
+      expect(execTool).toHaveBeenCalledWith("house_restart", { container: "calibre-web" }, expect.objectContaining({ routineActionSelection: selection }))
+      // Core's own two checks: before the approval decision and again at dispatch.
+      expect(relationshipAuthorization.authorizeTool).toHaveBeenCalledTimes(2)
+      expect(standingGrant).toHaveBeenCalledOnce()
+      expect(standingGrant).toHaveBeenCalledWith({ container: "calibre-web" }, expect.objectContaining({ agentRoot: "/mock/repo/testagent" }))
     })
 
     it("fails a protected call closed before its handler when no approval coordinator exists", async () => {
@@ -3451,15 +3473,15 @@ describe("runAgent tool loop guard", () => {
       mockCreate
         .mockReturnValueOnce(makeStream([makeChunk(undefined, [
           { index: 0, id: "early-care", function: { name: "care_manage", arguments: JSON.stringify({ action: "resolve", id: "care-a", expectedUpdatedAt: "v1" }) } },
-          { index: 1, id: "notifications", function: { name: "unraid_get_notifications", arguments: "{}" } },
+          { index: 1, id: "notifications", function: { name: "house_notifications", arguments: "{}" } },
         ])]))
-        .mockReturnValueOnce(streamed("unraid_get_notifications", {}, "notifications-admissible"))
+        .mockReturnValueOnce(streamed("house_notifications", {}, "notifications-admissible"))
         .mockReturnValueOnce(makeStream([makeChunk(undefined, [
           { index: 0, id: "care-a", function: { name: "care_manage", arguments: JSON.stringify({ action: "resolve", id: "care-a", expectedUpdatedAt: "v1" }) } },
           { index: 1, id: "care-b", function: { name: "care_manage", arguments: JSON.stringify({ action: "resolve", id: "care-b", expectedUpdatedAt: "v2" }) } },
         ])]))
         .mockReturnValueOnce(streamed("settle", { answer: "Both recovered incidents are resolved.", intent: "complete" }, "settle-after-dependent"))
-      const execTool = vi.fn(async (name: string, args: Record<string, string>) => name === "unraid_get_notifications"
+      const execTool = vi.fn(async (name: string, args: Record<string, string>) => name === "house_notifications"
         ? JSON.stringify({ ok: true, data: { unacknowledged: [] } })
         : JSON.stringify({ id: args.id, status: "resolved" }))
       const resolved = new Set<string>()
@@ -3467,21 +3489,21 @@ describe("runAgent tool loop guard", () => {
       const { runAgent } = await import("../../heart/core")
 
       const result = await runAgent([{ role: "user", content: "current status" }], makeCallbacks(), "telegram", undefined, {
-        tools: [readTool("unraid_get_notifications"), careTool],
+        tools: [readTool("house_notifications"), careTool],
         execTool,
         toolContext: { signin: async () => undefined },
         requiredToolCalls: {
-          names: ["unraid_get_notifications"],
+          names: ["house_notifications"],
           retryMessage: "Complete current evidence and dependent Care repairs.",
           requireSuccessfulResults: true,
           validateToolCallBeforeDispatch: (name: string) => name === "care_manage" && !verifierComplete ? "Read notifications before mutating Care." : undefined,
           requiredToolCallsAfterResult: (name: string, _args: Record<string, string>, toolResult: string) => {
-            if (name !== "unraid_get_notifications" || !JSON.parse(toolResult).ok) return []
+            if (name !== "house_notifications" || !JSON.parse(toolResult).ok) return []
             verifierComplete = true
             return ["care_manage"]
           },
           validateRequiredToolResult: (name: string, result: string, args: Record<string, string>) => {
-            if (name === "unraid_get_notifications") return JSON.parse(result).ok === true
+            if (name === "house_notifications") return JSON.parse(result).ok === true
             const parsed = JSON.parse(result)
             if (parsed.status === "resolved" && parsed.id === args.id && ["care-a", "care-b"].includes(args.id)) resolved.add(args.id)
             return resolved.size === 2
@@ -3491,7 +3513,7 @@ describe("runAgent tool loop guard", () => {
 
       expect(result).toMatchObject({ outcome: "settled", completion: { answer: "Both recovered incidents are resolved." } })
       expect(execTool.mock.calls.map(([name, args]) => [name, args.id ?? null])).toEqual([
-        ["unraid_get_notifications", null],
+        ["house_notifications", null],
         ["care_manage", "care-a"],
         ["care_manage", "care-b"],
       ])
@@ -3525,14 +3547,14 @@ describe("runAgent tool loop guard", () => {
 
     it("lets a call through after the same contract rejected it twice in one turn", async () => {
       mockCreate
-        .mockReturnValueOnce(streamed("unraid_get_system", {}, "contract-1"))
-        .mockReturnValueOnce(streamed("unraid_get_system", {}, "contract-2"))
-        .mockReturnValueOnce(streamed("unraid_get_system", {}, "contract-3"))
+        .mockReturnValueOnce(streamed("house_system", {}, "contract-1"))
+        .mockReturnValueOnce(streamed("house_system", {}, "contract-2"))
+        .mockReturnValueOnce(streamed("house_system", {}, "contract-3"))
         .mockReturnValueOnce(streamed("settle", { answer: "done", intent: "complete" }, "contract-settle"))
       const execTool = vi.fn().mockResolvedValue(JSON.stringify({ ok: true }))
       const { runAgent } = await import("../../heart/core")
       await runAgent([{ role: "user", content: "status" }], makeCallbacks(), "cli", undefined, {
-        tools: [readTool("unraid_get_system")], execTool, toolContext: { signin: async () => undefined },
+        tools: [readTool("house_system")], execTool, toolContext: { signin: async () => undefined },
         requiredToolCalls: { names: [], retryMessage: "unused", validateToolCallBeforeDispatch: () => "Search for the requested title first." },
       } as any)
       expect(execTool).toHaveBeenCalledTimes(1)
@@ -3541,21 +3563,21 @@ describe("runAgent tool loop guard", () => {
     it("fails closed when an initially required tool is not advertised", async () => {
       const { runAgent } = await import("../../heart/core")
       await expect(runAgent([{ role: "user", content: "status" }], makeCallbacks(), "telegram", undefined, {
-        tools: [readTool("unraid_get_system")], execTool: vi.fn(), toolContext: { signin: async () => undefined },
-        requiredToolCalls: { names: ["unraid_get_notifications"], retryMessage: "Read notifications." },
-      })).rejects.toThrow(/required tool is not advertised.*unraid_get_notifications/iu)
+        tools: [readTool("house_system")], execTool: vi.fn(), toolContext: { signin: async () => undefined },
+        requiredToolCalls: { names: ["house_notifications"], retryMessage: "Read notifications." },
+      })).rejects.toThrow(/required tool is not advertised.*house_notifications/iu)
       expect(mockCreate).not.toHaveBeenCalled()
     })
 
     it("fails closed when validated evidence adds an unadvertised dependent tool", async () => {
-      mockCreate.mockReturnValueOnce(streamed("unraid_get_notifications", {}, "notifications-before-missing-dependent"))
+      mockCreate.mockReturnValueOnce(streamed("house_notifications", {}, "notifications-before-missing-dependent"))
       const execTool = vi.fn().mockResolvedValue(JSON.stringify({ ok: true }))
       const { runAgent } = await import("../../heart/core")
 
       const result = await runAgent([{ role: "user", content: "status" }], makeCallbacks(), "telegram", undefined, {
-        tools: [readTool("unraid_get_notifications")], execTool, toolContext: { signin: async () => undefined },
+        tools: [readTool("house_notifications")], execTool, toolContext: { signin: async () => undefined },
         requiredToolCalls: {
-          names: ["unraid_get_notifications"], retryMessage: "Read and repair.", requireSuccessfulResults: true,
+          names: ["house_notifications"], retryMessage: "Read and repair.", requireSuccessfulResults: true,
           validateRequiredToolResult: () => true,
           requiredToolCallsAfterResult: () => ["care_manage"],
         },
@@ -3568,17 +3590,17 @@ describe("runAgent tool loop guard", () => {
 
     it("does not duplicate a dependent name that is already required", async () => {
       mockCreate
-        .mockReturnValueOnce(streamed("unraid_get_notifications", {}, "notifications-self-dependent"))
+        .mockReturnValueOnce(streamed("house_notifications", {}, "notifications-self-dependent"))
         .mockReturnValueOnce(streamed("settle", { answer: "verified", intent: "complete" }, "settle-self-dependent"))
       const execTool = vi.fn().mockResolvedValue(JSON.stringify({ ok: true }))
       const { runAgent } = await import("../../heart/core")
 
       const result = await runAgent([{ role: "user", content: "status" }], makeCallbacks(), "telegram", undefined, {
-        tools: [readTool("unraid_get_notifications")], execTool, toolContext: { signin: async () => undefined },
+        tools: [readTool("house_notifications")], execTool, toolContext: { signin: async () => undefined },
         requiredToolCalls: {
-          names: ["unraid_get_notifications"], retryMessage: "Read notifications.", requireSuccessfulResults: true,
+          names: ["house_notifications"], retryMessage: "Read notifications.", requireSuccessfulResults: true,
           validateRequiredToolResult: () => true,
-          requiredToolCallsAfterResult: () => ["unraid_get_notifications"],
+          requiredToolCallsAfterResult: () => ["house_notifications"],
         },
       })
 
@@ -3588,8 +3610,8 @@ describe("runAgent tool loop guard", () => {
 
     it("does not expand dependent mutations after a required read handler throws", async () => {
       mockCreate
-        .mockReturnValueOnce(streamed("unraid_get_notifications", {}, "notifications-throws-before-dependent"))
-        .mockReturnValueOnce(streamed("unraid_get_notifications", {}, "notifications-recovers-before-dependent"))
+        .mockReturnValueOnce(streamed("house_notifications", {}, "notifications-throws-before-dependent"))
+        .mockReturnValueOnce(streamed("house_notifications", {}, "notifications-recovers-before-dependent"))
         .mockReturnValueOnce(streamed("settle", { answer: "verified", intent: "complete" }, "settle-after-recovered-read"))
       const execTool = vi.fn()
         .mockRejectedValueOnce(new Error("transport failed"))
@@ -3598,9 +3620,9 @@ describe("runAgent tool loop guard", () => {
       const { runAgent } = await import("../../heart/core")
 
       const result = await runAgent([{ role: "user", content: "status" }], makeCallbacks(), "telegram", undefined, {
-        tools: [readTool("unraid_get_notifications")], execTool, toolContext: { signin: async () => undefined },
+        tools: [readTool("house_notifications")], execTool, toolContext: { signin: async () => undefined },
         requiredToolCalls: {
-          names: ["unraid_get_notifications"], retryMessage: "Read notifications.", requireSuccessfulResults: true,
+          names: ["house_notifications"], retryMessage: "Read notifications.", requireSuccessfulResults: true,
           validateRequiredToolResult: () => true,
           requiredToolCallsAfterResult: afterResult,
         },
@@ -3608,18 +3630,18 @@ describe("runAgent tool loop guard", () => {
 
       expect(result.outcome).toBe("settled")
       expect(afterResult).toHaveBeenCalledTimes(1)
-      expect(afterResult).toHaveBeenCalledWith("unraid_get_notifications", {}, JSON.stringify({ ok: true }))
+      expect(afterResult).toHaveBeenCalledWith("house_notifications", {}, JSON.stringify({ ok: true }))
     })
 
     it("rejects early settlement until both exact storage reads dispatch, then preserves the agent's grounded answer", async () => {
       const finalAnswer = "Media is the largest measured share at 12 TiB. Unmanic has historically saved 5.04 TiB and has one item queued; Jellyfin found one unusually large older-codec item. I recommend one sample encode before acting, because the evidence does not support a future-savings estimate yet."
       mockCreate
         .mockReturnValueOnce(streamed("settle", { answer: "Should I run the media read, or would you rather inspect it in QDirStat from a shell?", intent: "blocked" }, "settle-before-reads"))
-        .mockReturnValueOnce(streamed("unraid_get_storage", {}, "storage-read"))
+        .mockReturnValueOnce(streamed("house_status", {}, "storage-read"))
         .mockReturnValueOnce(streamed("settle", { answer: "Storage is full; shall I run another check?", intent: "blocked" }, "settle-before-media"))
-        .mockReturnValueOnce(streamed("sanctuary_get_media_optimization", {}, "media-read"))
+        .mockReturnValueOnce(streamed("library_space", {}, "media-read"))
         .mockReturnValueOnce(streamed("settle", { answer: finalAnswer, intent: "complete" }, "settle-grounded"))
-      const execTool = vi.fn(async (name: string) => name === "unraid_get_storage"
+      const execTool = vi.fn(async (name: string) => name === "house_status"
         ? JSON.stringify({ ok: true, data: { largestCandidates: [{ name: "media", usedBytes: 12 * 1024 ** 4 }] } })
         : JSON.stringify({ ok: true, data: { unmanic: { history: { totalSavedBytes: 5.04 * 1024 ** 4 }, pending: { total: 1 } }, inventory: { largest: [{ likelySpaceOpportunity: true, videoCodec: "h264" }] }, estimate: { reclaimableBytes: null } } }))
       const callbacks = makeCallbacks()
@@ -3627,17 +3649,17 @@ describe("runAgent tool loop guard", () => {
       const { runAgent } = await import("../../heart/core")
 
       const result = await runAgent(messages, callbacks, "telegram", undefined, {
-        tools: [readTool("unraid_get_storage"), readTool("sanctuary_get_media_optimization")],
+        tools: [readTool("house_status"), readTool("library_space")],
         execTool,
         toolContext: { signin: async () => undefined },
         requiredToolCalls: {
-          names: ["unraid_get_storage", "sanctuary_get_media_optimization"],
+          names: ["house_status", "library_space"],
           retryMessage: "Run the missing safe storage reads before settling.",
         },
       } as any)
 
       expect(result).toMatchObject({ outcome: "settled", completion: { answer: finalAnswer, intent: "complete" } })
-      expect(execTool.mock.calls.map(([name]) => name)).toEqual(["unraid_get_storage", "sanctuary_get_media_optimization"])
+      expect(execTool.mock.calls.map(([name]) => name)).toEqual(["house_status", "library_space"])
       expect(callbacks.onTextChunk).toHaveBeenLastCalledWith(finalAnswer)
       expect(messages).not.toContainEqual(expect.objectContaining({ tool_call_id: "settle-before-reads" }))
       expect(messages).not.toContainEqual(expect.objectContaining({ tool_call_id: "settle-before-media" }))
@@ -3648,39 +3670,39 @@ describe("runAgent tool loop guard", () => {
 
     it("counts a dispatched failure but never an argument-rejected required call", async () => {
       mockCreate
-        .mockReturnValueOnce(streamed("unraid_get_storage", {}, "invalid-storage"))
-        .mockReturnValueOnce(streamed("sanctuary_get_media_optimization", {}, "failed-media"))
+        .mockReturnValueOnce(streamed("house_status", {}, "invalid-storage"))
+        .mockReturnValueOnce(streamed("library_space", {}, "failed-media"))
         .mockReturnValueOnce(streamed("settle", { answer: "not yet", intent: "blocked" }, "settle-missing-storage"))
-        .mockReturnValueOnce(streamed("unraid_get_storage", { scope: "shares" }, "valid-storage"))
+        .mockReturnValueOnce(streamed("house_status", { scope: "shares" }, "valid-storage"))
         .mockReturnValueOnce(streamed("settle", { answer: "The media evidence read failed, so I can report the largest share but cannot estimate savings.", intent: "blocked" }, "settle-after-failure"))
       const execTool = vi.fn(async (name: string) => {
-        if (name === "sanctuary_get_media_optimization") throw new Error("Jellyfin unavailable")
+        if (name === "library_space") throw new Error("Jellyfin unavailable")
         return JSON.stringify({ ok: true })
       })
       const messages: any[] = [{ role: "user", content: "diagnose storage and shrink it" }]
       const { runAgent } = await import("../../heart/core")
 
       const result = await runAgent(messages, makeCallbacks(), "telegram", undefined, {
-        tools: [readTool("unraid_get_storage", true), readTool("sanctuary_get_media_optimization")],
+        tools: [readTool("house_status", true), readTool("library_space")],
         execTool,
         toolContext: { signin: async () => undefined },
         requiredToolCalls: {
-          names: ["unraid_get_storage", "sanctuary_get_media_optimization"],
+          names: ["house_status", "library_space"],
           retryMessage: "Run the missing reads.",
         },
       } as any)
 
-      expect(execTool.mock.calls.map(([name]) => name)).toEqual(["sanctuary_get_media_optimization", "unraid_get_storage"])
+      expect(execTool.mock.calls.map(([name]) => name)).toEqual(["library_space", "house_status"])
       expectProviderOnlyRejection(messages, "invalid-storage", "invalid tool arguments")
       expect(messages).not.toContainEqual(expect.objectContaining({ tool_call_id: "settle-missing-storage" }))
       expect(result).toMatchObject({ outcome: "blocked", completion: { intent: "blocked" } })
     })
 
-    it("rejects a stale whole-Sanctuary answer until all four current reads dispatch in one out-of-order batch", async () => {
-      const requiredNames = ["query_active_work", "query_cares", "unraid_get_system", "unraid_list_containers"]
-      const dispatchedNames = ["unraid_list_containers", "query_cares", "unraid_get_system", "query_active_work"]
+    it("rejects a stale whole-house answer until all four current reads dispatch in one out-of-order batch", async () => {
+      const requiredNames = ["query_active_work", "query_cares", "house_system", "house_status"]
+      const dispatchedNames = ["house_status", "query_cares", "house_system", "query_active_work"]
       const staleAnswer = "Docker is at 100%. I also see 134 private-runtime dead-letter events on the old policy lane. Which status slice should I inspect?"
-      const finalAnswer = "Active: checking the download path. Waiting on you: account top-up. Snoozed: the download-credit reminder until Friday at 10. Quiet by preference: Books is off. Healthy: Sanctuary is up, storage is currently 95% used, and everything else I checked is running. Other known issues: none in the current evidence."
+      const finalAnswer = "Active: checking the download path. Waiting on you: account top-up. Snoozed: the download-credit reminder until Friday at 10. Quiet by preference: Books is off. Healthy: the server is up, storage is currently 95% used, and everything else I checked is running. Other known issues: none in the current evidence."
       mockCreate
         .mockReturnValueOnce(streamed("settle", { answer: staleAnswer, intent: "blocked" }, "settle-before-current-reads"))
         .mockReturnValueOnce(makeStream([makeChunk(undefined, dispatchedNames.map((name, index) => ({
@@ -3692,12 +3714,12 @@ describe("runAgent tool loop guard", () => {
       const evidence = new Map<string, string>([
         ["query_active_work", JSON.stringify({ active: ["checking the download path"], waitingOnAri: ["account top-up"] })],
         ["query_cares", JSON.stringify({ snoozed: [{ subject: "download credit", wakeAt: "Friday at 10" }], preferences: [{ subject: "Books", state: "intentionally_off" }] })],
-        ["unraid_get_system", JSON.stringify({ serverName: "Sanctuary", arrayState: "STARTED", usedPercent: 95 })],
-        ["unraid_list_containers", JSON.stringify({ running: ["Plex", "Home Assistant"], intentionallyOff: ["Books"] })],
+        ["house_system", JSON.stringify({ serverName: "house", arrayState: "STARTED", usedPercent: 95 })],
+        ["house_status", JSON.stringify({ running: ["Plex", "Home Assistant"], intentionallyOff: ["Books"] })],
       ])
       const execTool = vi.fn(async (name: string) => evidence.get(name) ?? "unexpected")
       const callbacks = makeCallbacks({ settleOutputMode: "final_only" })
-      const messages: any[] = [{ role: "user", content: "What's going on with Sanctuary?" }]
+      const messages: any[] = [{ role: "user", content: "What's going on with the house?" }]
       const { runAgent } = await import("../../heart/core")
 
       const result = await runAgent(messages, callbacks, "telegram", undefined, {
@@ -3722,12 +3744,12 @@ describe("runAgent tool loop guard", () => {
     })
 
     it("rejects a text-only final until every required read dispatches", async () => {
-      const requiredNames = ["query_active_work", "query_cares", "unraid_get_system", "unraid_list_containers"]
-      const finalAnswer = "Active: checking downloads. Waiting on you: nothing. Snoozed: nothing. Quiet by preference: Books. Healthy: Sanctuary and Jellyfin. Other known issues: none."
+      const requiredNames = ["query_active_work", "query_cares", "house_system", "house_status"]
+      const finalAnswer = "Active: checking downloads. Waiting on you: nothing. Snoozed: nothing. Quiet by preference: Books. Healthy: the server and Jellyfin. Other known issues: none."
       mockCreate
         .mockReturnValueOnce(streamed("query_cares", {}, "cares-read"))
-        .mockReturnValueOnce(makeStream([makeChunk("**Sanctuary status** Docker is at 100%.")]))
-        .mockReturnValueOnce(makeStream([makeChunk(undefined, ["query_active_work", "unraid_get_system", "unraid_list_containers"].map((name, index) => ({
+        .mockReturnValueOnce(makeStream([makeChunk("**House status** Docker is at 100%.")]))
+        .mockReturnValueOnce(makeStream([makeChunk(undefined, ["query_active_work", "house_system", "house_status"].map((name, index) => ({
           index,
           id: `remaining-read-${index}`,
           function: { name, arguments: "{}" },
@@ -3735,7 +3757,7 @@ describe("runAgent tool loop guard", () => {
         .mockReturnValueOnce(streamed("settle", { answer: finalAnswer, intent: "complete" }, "settle-current-summary"))
       const execTool = vi.fn(async (name: string) => JSON.stringify({ ok: true, name }))
       const callbacks = makeCallbacks({ settleOutputMode: "final_only" })
-      const messages: any[] = [{ role: "user", content: "What's going on with Sanctuary?" }]
+      const messages: any[] = [{ role: "user", content: "What's going on with the house?" }]
       const { runAgent } = await import("../../heart/core")
 
       const result = await runAgent(messages, callbacks, "telegram", undefined, {
@@ -3749,16 +3771,16 @@ describe("runAgent tool loop guard", () => {
       })
 
       expect(result).toMatchObject({ outcome: "settled", completion: { answer: finalAnswer, intent: "complete" } })
-      expect(execTool.mock.calls.map(([name]) => name)).toEqual(["query_cares", "query_active_work", "unraid_get_system", "unraid_list_containers"])
+      expect(execTool.mock.calls.map(([name]) => name)).toEqual(["query_cares", "query_active_work", "house_system", "house_status"])
       expect(messages).not.toContainEqual(expect.objectContaining({
         role: "user",
-        content: expect.stringMatching(/current active work.*query_active_work.*unraid_get_system.*unraid_list_containers/is),
+        content: expect.stringMatching(/current active work.*query_active_work.*house_system.*house_status/is),
       }))
       expect(callbacks.onClearText).toHaveBeenCalled()
       expect(callbacks.onTextChunk).toHaveBeenCalledTimes(1)
       expect(callbacks.onTextChunk).toHaveBeenCalledWith(finalAnswer)
       expect(callbacks.onTextChunk).not.toHaveBeenCalledWith(expect.stringContaining("100%"))
-      expect(JSON.stringify(messages)).not.toContain("**Sanctuary status** Docker is at 100%.")
+      expect(JSON.stringify(messages)).not.toContain("**House status** Docker is at 100%.")
     })
 
     it("emits ordinary tool prose, rejects a bad terminal answer, and accepts the grounded text-only retry", async () => {
@@ -3766,7 +3788,7 @@ describe("runAgent tool loop guard", () => {
       const rejected = "The bounded catalog read worked. What would you like me to do?"
       const finalAnswer = "Yes—the shelf is visible again. I can currently see 11,870 movies and episodes."
       mockCreate
-        .mockReturnValueOnce(makeStream([makeChunk(draft, [{ index: 0, id: "catalog-read", function: { name: "sanctuary_search_media_catalog", arguments: "{}" } }])]))
+        .mockReturnValueOnce(makeStream([makeChunk(draft, [{ index: 0, id: "catalog-read", function: { name: "library_search", arguments: "{}" } }])]))
         .mockReturnValueOnce(makeStream([makeChunk(rejected)]))
         .mockReturnValueOnce(makeStream([makeChunk(finalAnswer)]))
       const catalogResult = JSON.stringify({ ok: true, data: { totalItems: 11_870, matchedItems: 1, items: [{ untrustedTitle: "Moonstruck" }] } })
@@ -3776,11 +3798,11 @@ describe("runAgent tool loop guard", () => {
       const { runAgent } = await import("../../heart/core")
 
       const result = await runAgent(messages, callbacks, "telegram", undefined, {
-        tools: [readTool("sanctuary_search_media_catalog")],
+        tools: [readTool("library_search")],
         execTool,
         toolContext: { signin: async () => undefined },
         requiredToolCalls: {
-          names: ["sanctuary_search_media_catalog"],
+          names: ["library_search"],
           retryMessage: "Read the current shelf, answer directly, and stop.",
           requireSuccessfulResults: true,
           validateRequiredToolResult: (_name, output) => JSON.parse(output).ok === true,
@@ -3789,7 +3811,7 @@ describe("runAgent tool loop guard", () => {
       })
 
       expect(result).toMatchObject({ outcome: "settled", completion: undefined })
-      expect(execTool).toHaveBeenCalledExactlyOnceWith("sanctuary_search_media_catalog", {}, expect.anything())
+      expect(execTool).toHaveBeenCalledExactlyOnceWith("library_search", {}, expect.anything())
       expect(callbacks.onTextChunk).toHaveBeenCalledWith(draft)
       expect(callbacks.onTextChunk).toHaveBeenLastCalledWith(finalAnswer)
       expect(callbacks.onClearText).toHaveBeenCalled()
@@ -3802,13 +3824,13 @@ describe("runAgent tool loop guard", () => {
 
     it("requires successful current reads and rejects unsupported Docker-image assertions without persisting them", async () => {
       const staleAnswer = "Docker image disk is at 100%."
-      const finalAnswer = "Sanctuary is running. Docker image utilization still needs a fresh authoritative check."
+      const finalAnswer = "The server is running. Docker image utilization still needs a fresh authoritative check."
       mockCreate
-        .mockReturnValueOnce(streamed("unraid_get_storage", {}, "storage-failed-envelope"))
+        .mockReturnValueOnce(streamed("house_status", {}, "storage-failed-envelope"))
         .mockReturnValueOnce(streamed("settle", { answer: staleAnswer, intent: "blocked" }, "settle-after-failed-envelope"))
-        .mockReturnValueOnce(streamed("unraid_get_storage", {}, "storage-throws"))
+        .mockReturnValueOnce(streamed("house_status", {}, "storage-throws"))
         .mockReturnValueOnce(streamed("settle", { answer: staleAnswer, intent: "blocked" }, "settle-after-throw"))
-        .mockReturnValueOnce(streamed("unraid_get_storage", {}, "storage-current"))
+        .mockReturnValueOnce(streamed("house_status", {}, "storage-current"))
         .mockReturnValueOnce(streamed("settle", { answer: staleAnswer, intent: "complete" }, "settle-unsupported-claim"))
         .mockReturnValueOnce(streamed("settle", { answer: finalAnswer, intent: "complete" }, "settle-current"))
       let readAttempt = 0
@@ -3818,15 +3840,15 @@ describe("runAgent tool loop guard", () => {
         if (readAttempt === 2) throw new Error("storage transport failed")
         return JSON.stringify({ ok: true, data: { array: { usedPercent: 74 } } })
       })
-      const messages: any[] = [{ role: "user", content: "What's going on with Sanctuary?" }]
+      const messages: any[] = [{ role: "user", content: "What's going on with the house?" }]
       const { runAgent } = await import("../../heart/core")
 
       const result = await runAgent(messages, makeCallbacks({ settleOutputMode: "final_only" }), "telegram", undefined, {
-        tools: [readTool("unraid_get_storage")],
+        tools: [readTool("house_status")],
         execTool,
         toolContext: { signin: async () => undefined },
         requiredToolCalls: {
-          names: ["unraid_get_storage"],
+          names: ["house_status"],
           retryMessage: "Read current storage before answering.",
           requireSuccessfulResults: true,
           validateRequiredToolResult: (_name, output) => JSON.parse(output).ok === true,
@@ -3842,26 +3864,26 @@ describe("runAgent tool loop guard", () => {
 
     it("retries explicit read failures and rejects unsupported text-only answers after a successful default-validated read", async () => {
       const staleAnswer = "Docker image disk is at 100%."
-      const finalAnswer = "Sanctuary is running. Docker image utilization still needs a fresh authoritative check."
+      const finalAnswer = "The server is running. Docker image utilization still needs a fresh authoritative check."
       mockCreate
-        .mockReturnValueOnce(streamed("unraid_get_storage", {}, "storage-error"))
-        .mockReturnValueOnce(streamed("unraid_get_storage", {}, "storage-current"))
+        .mockReturnValueOnce(streamed("house_status", {}, "storage-error"))
+        .mockReturnValueOnce(streamed("house_status", {}, "storage-current"))
         .mockReturnValueOnce(makeStream([makeChunk(staleAnswer)]))
         .mockReturnValueOnce(makeStream([makeChunk("")]))
         .mockReturnValueOnce(streamed("settle", { answer: finalAnswer, intent: "complete" }, "settle-current"))
       const execTool = vi.fn()
         .mockResolvedValueOnce("error: storage offline")
         .mockResolvedValueOnce("current storage read")
-      const messages: any[] = [{ role: "user", content: "What's going on with Sanctuary?" }]
+      const messages: any[] = [{ role: "user", content: "What's going on with the house?" }]
       const callbacks = makeCallbacks({ settleOutputMode: "final_only" })
       const { runAgent } = await import("../../heart/core")
 
       const result = await runAgent(messages, callbacks, "telegram", undefined, {
-        tools: [readTool("unraid_get_storage")],
+        tools: [readTool("house_status")],
         execTool,
         toolContext: { signin: async () => undefined },
         requiredToolCalls: {
-          names: ["unraid_get_storage"],
+          names: ["house_status"],
           retryMessage: "Read current storage before answering.",
           requireSuccessfulResults: true,
           validateTerminalAnswer: (answer) => answer === staleAnswer || answer === "" ? "No current tool supports that Docker image claim; report it only as needing a fresh check." : undefined,
@@ -3944,7 +3966,7 @@ describe("runAgent tool loop guard", () => {
       const finalAnswer = "The current system read is healthy."
       mockCreate
         .mockReturnValueOnce(makeStream([makeChunk("The system is definitely broken.")]))
-        .mockReturnValueOnce(streamed("unraid_get_system", {}, "system-read-after-correction"))
+        .mockReturnValueOnce(streamed("house_system", {}, "system-read-after-correction"))
         .mockReturnValueOnce(streamed("settle", { answer: finalAnswer, intent: "complete" }, "settle-after-correction"))
       const persisted: ChatCompletionMessageParam[][] = []
       const { postTurnTrim } = await import("../../mind/context")
@@ -3957,7 +3979,7 @@ describe("runAgent tool loop guard", () => {
       const { runAgent } = await import("../../heart/core")
 
       const result = await runAgent(messages, callbacks, "telegram", undefined, {
-        tools: [readTool("unraid_get_system")],
+        tools: [readTool("house_system")],
         execTool: vi.fn().mockResolvedValue(JSON.stringify({ ok: true })),
         toolContext: { signin: async () => undefined },
         requiredToolCalls: { names: [], retryMessage: "unused", validateTerminalAnswer: (answer) => answer.includes("broken") ? correction : undefined },
@@ -4019,7 +4041,7 @@ describe("runAgent tool loop guard", () => {
       const callbacks = makeCallbacks({ settleOutputMode: "final_only" })
       const { runAgent } = await import("../../heart/core")
 
-      const result = await runAgent([{ role: "user", content: "What's going on with Sanctuary?" }], callbacks, "telegram", undefined, {
+      const result = await runAgent([{ role: "user", content: "What's going on with the house?" }], callbacks, "telegram", undefined, {
         tools: [readTool("query_active_work")],
         execTool: vi.fn(),
         toolContext: { signin: async () => undefined },
@@ -4079,7 +4101,7 @@ describe("settle answer gates (opt-in per agent)", () => {
       expect(visible.join("")).toBe(GROUNDED)
     })
 
-    // 2026-12-01: runtime-written prefixes reached Ari as the Butler's words, and it had to call them nonsense.
+    // 2026-12-01: runtime-written prefixes reached the owner as the agent's words, and it had to call them nonsense.
     it("rejects at most twice, then delivers the agent's own answer once, with nothing written into it", async () => {
       for (const id of ["a", "b", "c"]) mockCreate.mockReturnValueOnce(settleCall(id, INVENTED))
       const { result, visible } = await run({ gates: GATES })

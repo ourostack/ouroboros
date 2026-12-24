@@ -2,23 +2,6 @@
   "deploy/eval/u/tools/runtime/page-runner.mjs": {
     "MAX_NODES": 1
   },
-  "deploy/unraid/ouro-events/emit-event.mjs": {
-    "MAX_BYTES": 1,
-    "MAX_SPOOL_FILES": 1
-  },
-  "deploy/unraid/sanctuary-butler-upgrade.mjs": {
-    "PSYCHE_READ_LIMIT": 1
-  },
-  "deploy/unraid/sanctuary-replay-gate.mjs": {
-    "BRIEF_LIMIT": 1
-  },
-  "deploy/unraid/sanctuary-unit16-host-broker.mjs": {
-    "MAX_REQUEST": 1
-  },
-  "deploy/unraid/sanctuary.ouro/mcp/media-mcp.mjs": {
-    "RELEASE_CACHE_MAX": 1,
-    "MAX_EPISODE_SEARCHES": 1
-  },
   "engine/crates/ouro-arc/src/backup.rs": {
     "MAX_BACKUP_KEEP": 1,
     "MAX_INTEGRITY_PROBLEMS": 1
@@ -526,41 +509,6 @@
   "src/heart/daemon/runtime-replacement-handoff.ts": {
     "MAX_ANCESTRY_DEPTH": 1
   },
-  "src/heart/daemon/sanctuary-acceptance-adapter.ts": {
-    "MAX_BROKER_RESPONSE": 1
-  },
-  "src/heart/daemon/sanctuary-acceptance-harness.ts": {
-    "MAX_ADAPTER_OUTPUT": 1,
-    "MAX_SCENARIO_INTERVAL_MS": 1,
-    "MAX_MATRIX_TIMEOUT_MS": 1,
-    "EPOCH_MILLISECONDS_MAX": 1
-  },
-  "src/heart/daemon/sanctuary-host-authority.ts": {
-    "MAX_TIMEOUT_MS": 1,
-    "MAX_SCRIPT_BYTES": 1,
-    "MAX_ARGUMENTS": 1,
-    "MAX_ARGUMENT_BYTES": 1
-  },
-  "src/heart/daemon/sanctuary-host-executor.ts": {
-    "OUTPUT_LIMIT": 1,
-    "EXCERPT_LIMIT": 1
-  },
-  "src/heart/daemon/sanctuary-host-linux-kernel.ts": {
-    "OUTPUT_LIMIT": 1
-  },
-  "src/heart/daemon/sanctuary-telegram-authority-entry.ts": {
-    "MAX_PRIVATE_FILE_BYTES": 1,
-    "MAX_ATTACHMENT_BYTES": 1
-  },
-  "src/heart/daemon/sanctuary-telegram-authority-gateway.ts": {
-    "MAX_AUTHORIZED_CHATS": 1
-  },
-  "src/heart/daemon/sanctuary-telegram-authority-service.ts": {
-    "MAX_TELEGRAM_ATTACHMENT_BYTES": 1
-  },
-  "src/heart/daemon/sanctuary-telegram-test-driver.ts": {
-    "MAX_LOG_TEXT": 1
-  },
   "src/heart/daemon/session-id-resolver.ts": {
     "MAX_PID_WALK_DEPTH": 1
   },
@@ -603,10 +551,6 @@
   },
   "src/heart/source-grounding.ts": {
     "MAX_ACRONYM_LENGTH": 1
-  },
-  "src/heart/steward-policy.ts": {
-    "MAX_POLICY_BYTES": 1,
-    "MAX_AUDIT_ROW_BYTES": 1
   },
   "src/heart/streaming.ts": {
     "RESPONSES_FUNCTION_CALL_OUTPUT_CAP": 1
@@ -651,9 +595,6 @@
   "src/repertoire/guardrails.ts": {
     "MAX_SYMLINK_HOPS": 1
   },
-  "src/repertoire/house-sweep.ts": {
-    "LIST_CAP": 1
-  },
   "src/repertoire/mcp-client.ts": {
     "MAX_TOOL_CALL_TIMEOUT": 1
   },
@@ -685,9 +626,6 @@
   "src/repertoire/tools-files.ts": {
     "LIST_CAP": 1
   },
-  "src/repertoire/tools-house-care.ts": {
-    "PEER_NAME_MAX": 1
-  },
   "src/repertoire/tools-record.ts": {
     "DEFAULT_LIMIT": 1,
     "MAX_LIMIT": 1,
@@ -700,9 +638,6 @@
   "src/repertoire/tools-web.ts": {
     "MAX_REDIRECTS": 1,
     "MAX_DOWNLOAD_BYTES": 1
-  },
-  "src/repertoire/unraid-restart.ts": {
-    "MAX_CONTAINER_ID_BYTES": 1
   },
   "src/senses/app-sessions/digest-push.ts": {
     "PUSH_LIST_MAX": 1
@@ -757,22 +692,6 @@
   "src/senses/program-status.ts": {
     "MAX_MSG_CHARS": 1,
     "MAX_TITLE_CHARS": 1
-  },
-  "src/senses/sanctuary-health.ts": {
-    "MAX_HEALTH_STATE_BYTES": 1,
-    "MAX_HEALTH_TEXT_BYTES": 1,
-    "MAX_HEALTH_INCIDENT_BYTES": 1
-  },
-  "src/senses/sanctuary-interactive-control.ts": {
-    "MAX_CONTROL_REQUEST": 1
-  },
-  "src/senses/sanctuary-media-optimization.ts": {
-    "MAX_BODY_BYTES": 1,
-    "MAX_LABEL_BYTES": 1,
-    "MAX_ITEMS": 1,
-    "MAX_PAGES": 1,
-    "MAX_SOURCES": 1,
-    "MAX_UNMANIC_BODY_BYTES": 1
   },
   "src/senses/shared-turn.ts": {
     "RESPONSE_CAP": 1

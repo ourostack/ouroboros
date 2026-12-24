@@ -16,7 +16,7 @@ import { projectBundle } from "../../eval/sandbox/projection"
 import { loadCases } from "../../eval/self-test"
 
 const REPO = path.resolve(__dirname, "../../..")
-const SEED = path.join(REPO, "deploy/unraid/sanctuary.ouro")
+const SEED = path.join(REPO, "src/eval/house/bundle")
 
 describe("a scripted sandbox run of an agent other than the Butler", () => {
   const c = loadCases(path.join(REPO, "src/eval/cases/sanctuary-books")).find((each) => each.id === "remove-bad-copy")!

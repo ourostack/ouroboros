@@ -1,4 +1,4 @@
-// An approval card the Butler wants from Ari (a tool approval's prompt, a newcomer's admission card) goes to Ari's primary
+// An approval card the Caretaker wants from Ari (a tool approval's prompt, a newcomer's admission card) goes to Ari's primary
 // agent over a real sealed A2A chat first, and the card reaches Telegram silently. When that agent is down, the card
 // reaches Telegram loudly with the fallback line. Telegram is a fake Bot API; the primary agent is a real A2A server.
 import * as fs from "node:fs"
@@ -11,35 +11,34 @@ import { createTmpBundle, type TmpBundleHandle } from "../test-helpers/tmpdir-bu
 import { startA2AServer, type A2AServerHandle } from "../../a2a/server"
 import { loadOrMintA2AIdentityFile, type A2AIdentity } from "../../a2a/identity"
 import { createTelegramSenseApp } from "../../senses/telegram"
-import { butlerOwnerSession } from "../../products/butler-telegram"
+import { sampleOwnerSession, useSampleProduct } from "../test-helpers/sample-product"
 import { createA2AOwnerRoute, ownerRouteFallbackPrefix, ownerRouteWords } from "../../senses/telegram-owner-route"
 import { FileTelegramUpdateInboxStore, type TelegramLongPollOptions } from "../../senses/telegram-client"
 import { APPROVAL_RELAY_FILE } from "../../a2a/approval-relay"
 import { operatorTrustDir } from "../../a2a/operator-trust"
 import type { OwnerRouteItem } from "../../senses/telegram-owner-route"
-import { useRelationshipRoles } from "../test-helpers/relationship-roles"
 
-useRelationshipRoles()
+useSampleProduct()
 
 const CARD_URL_FOR_RELAY = "https://slugger.example/.well-known/agent-card.json"
-const PROFILES = JSON.parse(fs.readFileSync("deploy/unraid/sanctuary.ouro/tool-profiles.json", "utf8"))
+const PROFILES = JSON.parse(fs.readFileSync("src/__tests__/fixtures/sample-product/bundle.ouro/tool-profiles.json", "utf8"))
 
 let sodium: Sodium
 const cleanups: Array<() => Promise<void> | void> = []
 beforeAll(async () => { sodium = await ready() })
 afterEach(async () => { for (const cleanup of cleanups.splice(0).reverse()) await cleanup() })
 
-/** A stand-in for Slugger: a real A2A server that knows the Butler as a family peer and records what it is told. */
+/** A stand-in for Slugger: a real A2A server that knows the Caretaker as a family peer and records what it is told. */
 async function primaryAgent() {
   const slugger: TmpBundleHandle = createTmpBundle({ agentName: `slugger-${Date.now()}-${Math.random().toString(36).slice(2, 8)}` })
   cleanups.push(() => slugger.cleanup())
   fs.writeFileSync(path.join(slugger.agentRoot, "tool-profiles.json"), JSON.stringify(PROFILES))
   const keys = sodium.crypto_sign_keypair()
   const identity: A2AIdentity = { ...didKeyIdentityFromEd25519({ sodium, ed25519Pub: keys.publicKey, ed25519Priv: keys.privateKey }), seed: Buffer.from(sodium.randombytes_buf(32)).toString("base64url") }
-  const butler = await loadOrMintA2AIdentityFile({ filePath: path.join(slugger.bundlesRoot, "butler", "identity.json"), sodium })
+  const caretaker = await loadOrMintA2AIdentityFile({ filePath: path.join(slugger.bundlesRoot, "caretaker", "identity.json"), sodium })
   const store = new FileFriendStore(`${slugger.agentRoot}/friends`)
-  const record = await upsertAgentPeer(store, { name: "the Butler", agentId: butler.did, trustLevel: "family", a2a: { did: butler.did, agentId: butler.did, endpointUrl: "https://butler.example/a2a" } })
-  await store.put(record.id, { ...record, admissionState: "active", initiativePolicy: "reactive_only", capabilityProfileId: "sanctuary-agent-peer" })
+  const record = await upsertAgentPeer(store, { name: "the Caretaker", agentId: caretaker.did, trustLevel: "family", a2a: { did: caretaker.did, agentId: caretaker.did, endpointUrl: "https://caretaker.example/a2a" } })
+  await store.put(record.id, { ...record, admissionState: "active", initiativePolicy: "reactive_only", capabilityProfileId: "sample-agent-peer" })
   const heard: string[] = []
   let server: A2AServerHandle | null = await startA2AServer({
     agentName: slugger.agentName, agentRoot: slugger.agentRoot, port: 0, identity,
@@ -48,7 +47,7 @@ async function primaryAgent() {
   const stop = async () => { if (server) { await server.close(); server = null } }
   cleanups.push(stop)
   const cardUrl = new URL("/.well-known/agent-card.json", server.url).toString()
-  const route = createA2AOwnerRoute({ cardUrl, did: identity.did, words: { name: "the Butler", from: "the Butler", owner: "Ada", why: "it is about the house", peer: "Slugger", keyPrefix: "butler" }, loadIdentity: async () => butler, send: (input) => import("../../a2a/client").then(({ deliverSealedA2AChat }) => deliverSealedA2AChat({ ...input, sodium })) })
+  const route = createA2AOwnerRoute({ cardUrl, did: identity.did, words: { name: "the Caretaker", from: "the Caretaker", owner: "Ada", why: "it is about the house", peer: "Slugger", keyPrefix: "sample" }, loadIdentity: async () => caretaker, send: (input) => import("../../a2a/client").then(({ deliverSealedA2AChat }) => deliverSealedA2AChat({ ...input, sodium })) })
   return { route, heard, stop }
 }
 
@@ -72,8 +71,8 @@ describe("approval cards go to the primary agent over A2A first", () => {
     const telegram = fakeTelegram()
     let effects!: { sendCard(input: { idempotencyKey: string; chatId: string; text: string; buttons: Array<Array<{ text: string; callbackData: string }>> }): Promise<number> }
     const app = createTelegramSenseApp({
-      ownerSession: butlerOwnerSession,
-      agentName: "sanctuary", credentials: { botToken: "777:secret", authorizedUserId: "42", authorizedChatId: "42" },
+      ownerSession: sampleOwnerSession,
+      agentName: "caretaker", credentials: { botToken: "777:secret", authorizedUserId: "42", authorizedChatId: "42" },
       identityKey: "k".repeat(43), _agentRoot: root("telegram-route-approval-"), productContext: {} as never,
       migrateIdentity: async () => undefined, api: telegram.api, offsetStore: { load: () => 0, save: vi.fn() },
       createLongPoll: () => ({ pollOnce: vi.fn(), run: vi.fn(), stop: vi.fn() }),
@@ -92,8 +91,8 @@ describe("approval cards go to the primary agent over A2A first", () => {
     await effects.sendCard({ idempotencyKey: "approval:restart-1:prompt", chatId: "42", text: "Restart calibre-web?", buttons })
     expect(slugger.heard).toHaveLength(1)
     expect(slugger.heard[0]).toContain("critical: yes")
-    expect(slugger.heard[0]).toContain("Restart calibre-web?\n\nOptions: Approve, Deny. The buttons are on the card in the Butler's Telegram chat.")
-    expect(slugger.heard[0]).toMatch(/dedupe key: butler-approval-c4d7bee81059802e-prompt$/u)
+    expect(slugger.heard[0]).toContain("Restart calibre-web?\n\nOptions: Approve, Deny. The buttons are on the card in the Caretaker's Telegram chat.")
+    expect(slugger.heard[0]).toMatch(/dedupe key: sample-approval-c4d7bee81059802e-prompt$/u)
     expect(slugger.heard[0]).not.toContain("restart-1")
     expect(telegram.cards()).toEqual([expect.objectContaining({ chat_id: "42", text: "Restart calibre-web?", disable_notification: true })])
 
@@ -111,8 +110,8 @@ describe("approval cards go to the primary agent over A2A first", () => {
     const agentRoot = root("telegram-route-admission-")
     let pollOptions!: TelegramLongPollOptions
     const app = createTelegramSenseApp({
-      ownerSession: butlerOwnerSession,
-      agentName: "butler", credentials: { botToken: "777:secret", authorizedUserId: "42", authorizedChatId: "42" },
+      ownerSession: sampleOwnerSession,
+      agentName: "caretaker", credentials: { botToken: "777:secret", authorizedUserId: "42", authorizedChatId: "42" },
       identityKey: "k".repeat(43), _agentRoot: agentRoot,
       api: telegram.api, offsetStore: { load: () => 0, save: vi.fn() },
       inboxStore: new FileTelegramUpdateInboxStore(path.join(agentRoot, "telegram-inbox.json")),
@@ -127,8 +126,8 @@ describe("approval cards go to the primary agent over A2A first", () => {
     await pollOptions.onUnknownMessage!({ updateId: 11, messageId: 22, botId: "777", userId: "888", chatId: "888", text: "hi", displayLabel: "Sam", hasAttachments: false, attachments: [] })
     expect(slugger.heard).toHaveLength(1)
     expect(slugger.heard[0]).toContain("critical: yes")
-    expect(slugger.heard[0]).toContain("Options: Allow, Deny, Block. The buttons are on the card in the Butler's Telegram chat.")
-    expect(slugger.heard[0]).toMatch(/dedupe key: butler-owner-card-/u)
+    expect(slugger.heard[0]).toContain("Options: Allow, Deny, Block. The buttons are on the card in the Caretaker's Telegram chat.")
+    expect(slugger.heard[0]).toMatch(/dedupe key: sample-owner-card-/u)
     const [card] = telegram.cards().filter((body) => body.chat_id === "42")
     expect(card).toMatchObject({ disable_notification: true })
     expect(String(card!.text).startsWith(ownerRouteFallbackPrefix("Slugger"))).toBe(false)
@@ -153,12 +152,12 @@ describe("approval cards go to the primary agent over A2A first", () => {
     let effects!: { sendCard(input: { idempotencyKey: string; chatId: string; text: string; buttons: Array<Array<{ text: string; callbackData: string }>> }): Promise<number> }
     let relayPeerName: string | undefined
     const app = createTelegramSenseApp({
-      ownerSession: butlerOwnerSession,
-      agentName: "sanctuary", credentials: { botToken: "777:secret", authorizedUserId: "42", authorizedChatId: "42" },
+      ownerSession: sampleOwnerSession,
+      agentName: "caretaker", credentials: { botToken: "777:secret", authorizedUserId: "42", authorizedChatId: "42" },
       identityKey: "k".repeat(43), _agentRoot: bundle.agentRoot, productContext: {} as never,
       migrateIdentity: async () => undefined, api: fakeTelegram().api, offsetStore: { load: () => 0, save: vi.fn() },
       createLongPoll: () => ({ pollOnce: vi.fn(), run: vi.fn(), stop: vi.fn() }),
-      ownerRoute: Object.assign(async (item: OwnerRouteItem) => { routed.push(item); return { status: "delivered" as const } }, { peerDid, words: ownerRouteWords("sanctuary", "Slugger") }),
+      ownerRoute: Object.assign(async (item: OwnerRouteItem) => { routed.push(item); return { status: "delivered" as const } }, { peerDid, words: ownerRouteWords("caretaker", "Slugger") }),
       _createApprovalRuntime: ((input: { effects: typeof effects; relayPeerName?: string }) => {
         effects = input.effects
         relayPeerName = input.relayPeerName

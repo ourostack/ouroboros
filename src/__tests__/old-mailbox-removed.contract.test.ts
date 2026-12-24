@@ -24,12 +24,6 @@ const ALLOWED_FILES: Record<string, string> = {
   "src/__tests__/scripts/package-assets.test.ts": "proves that refusal",
   ".gitignore": "keeps a pre-removal checkout's leftover old-page build output out of git status",
   "src/__tests__/docs/agent-mail-setup.contract.test.ts": "asserts the mail guide no longer names the old page",
-  // The Unraid acceptance contract still allows (does not require) a loopback listener on the old port; tightening it
-  // is a separate change to the Sanctuary deployment.
-  "deploy/unraid/README.txt": "documents the still-allowed loopback port",
-  "deploy/unraid/sanctuary-acceptance-contract.json": "still allows the loopback port",
-  "deploy/unraid/sanctuary-deployment-target.mjs": "still allows the loopback port",
-  "src/__tests__/scripts/sanctuary-deployment-target.test.ts": "tests that allowance",
 }
 
 // The generated group's words: those an agent runs, and the person-only ones every agent door refuses.

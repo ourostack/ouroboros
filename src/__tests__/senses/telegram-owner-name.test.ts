@@ -11,25 +11,21 @@ vi.mock("../../heart/identity", async (importOriginal) => ({
 
 import { ownerDisplayName } from "../../senses/telegram"
 import { loadProduct } from "../../heart/product/active"
-import { useButlerProduct } from "../test-helpers/butler-product"
+import { useSampleProduct } from "../test-helpers/sample-product"
 
 function nameOwner(agentName: string, ownerName: string): void {
   fs.mkdirSync(path.join(root, `${agentName}.ouro`, "house"), { recursive: true })
   fs.writeFileSync(path.join(root, `${agentName}.ouro`, "house", "house.json"), JSON.stringify({ ownerName }))
 }
 
-afterEach(() => { for (const agent of ["butler", "sanctuary", "slugger"]) fs.rmSync(path.join(root, `${agent}.ouro`), { recursive: true, force: true }) })
+afterEach(() => { for (const agent of ["caretaker", "slugger"]) fs.rmSync(path.join(root, `${agent}.ouro`), { recursive: true, force: true }) })
 
-describe("Telegram owner display name, on the Butler's image", () => {
-  useButlerProduct()
+describe("Telegram owner display name, for a product's agent", () => {
+  useSampleProduct()
 
-  it.each(["butler", "sanctuary"])("uses the owner's name from %s's house config", (agent) => {
-    nameOwner(agent, "Ada")
-    expect(ownerDisplayName(agent)).toBe("Ada")
-  })
-
-  it("says Owner when the household has not named its owner", () => {
-    expect(ownerDisplayName("butler")).toBe("Owner")
+  it("uses the name the product gives, not one core reads itself", () => {
+    nameOwner("caretaker", "Ada")
+    expect(ownerDisplayName("caretaker")).toBe("Sam")
   })
 })
 

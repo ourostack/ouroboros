@@ -1,13 +1,13 @@
 import { describe, expect, it } from "vitest"
-import { addHouseVocabulary, candidateNames, namesIn, STRICT_OPENERS, isLookupToolCall as coreIsLookupToolCall, lowercaseEmphasisNames, lowercaseListNames, lowercaseProseNames, mentions, sourceGroundingError as coreGroundingError, sourceGroundingFinding as coreGroundingFinding, type TurnToolRecord } from "../../heart/source-grounding"
-import { BUTLER_WORK_LOOKUPS } from "../../senses/sanctuary-runtime"
+import { addHouseVocabulary, candidateNames, namesIn, STRICT_OPENERS, isLookupToolCall as coreIsLookupToolCall, lowercaseEmphasisNames, lowercaseListNames, lowercaseProseNames, mentions, sourceGroundingError as coreGroundingError, sourceGroundingFinding as coreGroundingFinding, type TurnToolRecord, type WorkLookups } from "../../heart/source-grounding"
 
-// The Butler's settings, as core gets them each turn.
-const isLookupToolCall = (record: TurnToolRecord) => coreIsLookupToolCall(record, BUTLER_WORK_LOOKUPS)
-const sourceGroundingFinding = (input: Parameters<typeof coreGroundingFinding>[0]) => coreGroundingFinding({ ...input, lookups: BUTLER_WORK_LOOKUPS })
-const sourceGroundingError = (input: Parameters<typeof coreGroundingError>[0]) => coreGroundingError({ ...input, lookups: BUTLER_WORK_LOOKUPS })
+// One product's own lookups, as its answer gates hand them to core each turn: a media catalog's tools and a `books` command.
+const LOOKUPS: WorkLookups = { tools: ["media_search", "media_episodes"], command: /^books\s+(?:get|search)\b/u }
+const isLookupToolCall = (record: TurnToolRecord) => coreIsLookupToolCall(record, LOOKUPS)
+const sourceGroundingFinding = (input: Parameters<typeof coreGroundingFinding>[0]) => coreGroundingFinding({ ...input, lookups: LOOKUPS })
+const sourceGroundingError = (input: Parameters<typeof coreGroundingError>[0]) => coreGroundingError({ ...input, lookups: LOOKUPS })
 
-// The running house's owner name is house vocabulary, as sanctuary-runtime registers it from house/house.json.
+// The running house's owner name is house vocabulary, as a product registers it from its house config.
 addHouseVocabulary(["Alex"])
 
 const lookup = (result: string): TurnToolRecord => ({ name: "web_search", args: { query: "x" }, result })
@@ -34,7 +34,7 @@ describe("lookups a product adds", () => {
     ]
     for (const call of calls) {
       expect(coreIsLookupToolCall(call)).toBe(false)
-      expect(coreIsLookupToolCall(call, BUTLER_WORK_LOOKUPS)).toBe(true)
+      expect(coreIsLookupToolCall(call, LOOKUPS)).toBe(true)
     }
     expect(coreIsLookupToolCall({ name: "web_search", args: {}, result: "" })).toBe(true)
     expect(coreIsLookupToolCall({ name: "shell", args: { command: "sudo curl https://x.org" }, result: "" })).toBe(true)
@@ -294,7 +294,7 @@ describe("review fixes (alpha.881)", () => {
   const house = (name: string, result: string): TurnToolRecord => ({ name, args: {}, result })
   const ASK = "name the Cradle characters whose energy fits"
   it("does not call a container the house tool returned an invented name", () => {
-    const tools = [house("unraid_list_containers", '{"containers":[{"name":"calibre-web","state":"running"}]}')]
+    const tools = [house("house_status", '{"containers":[{"name":"calibre-web","state":"running"}]}')]
     for (const userText of ["is Books up?", "who runs the show?"]) {
       expect(sourceGroundingFinding({ userText, answer: "Books is up. **calibre-web** has run healthy for 7 days.", tools })).toBeNull()
     }
@@ -315,7 +315,7 @@ describe("review fixes (alpha.881)", () => {
   it("treats names in earlier turns and non-memory tool results as known, but not memory tools", () => {
     const answer = "**ozriel** — the reaper."
     expect(sourceGroundingFinding({ userText: ASK, answer, knownText: "Earlier I said Ozriel fits.", tools: [] })).toBeNull()
-    expect(sourceGroundingFinding({ userText: ASK, answer, tools: [house("house_sweep", "ozriel")] })).toBeNull()
+    expect(sourceGroundingFinding({ userText: ASK, answer, tools: [house("house_chore", "ozriel")] })).toBeNull()
     expect(sourceGroundingFinding({ userText: ASK, answer, tools: [{ name: "shell", args: { command: "cat x" }, result: "ozriel" }] })).toBeNull()
     expect(sourceGroundingFinding({ userText: ASK, answer, tools: [house("consult_diary", "ozriel")] })).toMatchObject({ kind: "invented" })
   })
@@ -414,7 +414,7 @@ describe("one shared name finder (the 2026-10-11 work-sourced replays)", () => {
     })).toBeNull()
   })
   it("clears a claim about a name the person gave when this turn's house tools read it", () => {
-    const tools = [{ name: "unraid_list_containers", args: {}, result: "{\"name\":\"Bookshelf\",\"state\":\"running\"}" }]
+    const tools = [{ name: "house_status", args: {}, result: "{\"name\":\"Bookshelf\",\"state\":\"running\"}" }]
     expect(sourceGroundingFinding({ answer: "Bookshelf is running and its books folder is mounted.", userText: "is Bookshelf up?", tools })).toBeNull()
     expect(sourceGroundingFinding({ answer: "Bookshelf is running and its books folder is mounted.", userText: "is Bookshelf up?", tools: [] })).toMatchObject({ kind: "unsourced_claim", names: ["Bookshelf"] })
   })
@@ -428,7 +428,7 @@ describe("addHouseVocabulary", () => {
   it("treats the running house's own names as house vocabulary, not names to source", () => {
     const text = "the server is fine, and Quorvath says Hollow is quiet"
     expect(candidateNames(text)).toEqual(["Quorvath", "Hollow"])
-    addHouseVocabulary(["Quorvath", "Quorvath Hollow Butler"])
+    addHouseVocabulary(["Quorvath", "Quorvath Hollow House"])
     expect(candidateNames(text)).toEqual([])
   })
 

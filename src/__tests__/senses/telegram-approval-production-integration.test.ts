@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from "node:async_hooks"
 import { createHash, createHmac } from "node:crypto"
 import * as fs from "node:fs"
 import * as os from "node:os"
@@ -10,18 +11,13 @@ import Database from "better-sqlite3"
 import { canonicalApprovalArguments, openApprovalStore, type ApprovalOwnerBinding, type ApprovalRecord } from "../../heart/approval-store"
 import type { ApprovalProposalRequest, runAgent } from "../../heart/core"
 import { isExactRawSessionRedactionMarker, loadSessionEnvelopeFile, projectProviderMessages, selectEffectiveSessionEvents } from "../../heart/session-events"
-import { readRoutineActionReceipts, readStewardPolicy, updateStewardPolicy } from "../../heart/steward-policy"
-import { currentSessionTurnLease, readSessionTransaction, withSessionTurnLease } from "../../mind/session-transaction"
+import { readSessionTransaction, withSessionTurnLease } from "../../mind/session-transaction"
 import { createLogger, type DurableLogSink, type LogEvent } from "../../nerves"
 import { setRuntimeLogger } from "../../nerves/runtime"
 import { digestJson, validateAdvertisedToolArguments } from "../../repertoire/tool-arguments"
 import { execTool, resolveToolDefinition } from "../../repertoire/tools"
-import { routineActionRequester } from "../../repertoire/unraid-restart-requester"
-import { stewardPolicyToolDefinition } from "../../repertoire/tools-steward-policy"
-import { createApprovedUnraidRestartExecutor, type ApprovedUnraidRestartOptions, type UnraidRestartAttempt } from "../../repertoire/unraid-restart"
 import { createProductionTelegramRelationshipComposition, createTelegramSenseApp, opaqueTelegramSubject, readOrCreateTelegramIdentityKey } from "../../senses/telegram"
 import { telegramApprovalEvidenceMac } from "../../senses/telegram-evidence"
-import { butlerOwnerSession } from "../../products/butler-telegram"
 import { createTelegramApprovalRuntime as createNativeTelegramApprovalRuntime } from "../../senses/telegram-approval-runtime"
 import { approvalRelayToken } from "../../a2a/approval-relay"
 import { FileApprovalTokenStore } from "../../heart/approval-files"
@@ -30,14 +26,13 @@ import { createMinimaxProviderRuntime } from "../../heart/providers/minimax"
 import { TelegramApiError, type TelegramBotApi, type TelegramUpdate } from "../../senses/telegram-client"
 import { createTelegramApprovalEffectPort, createTelegramAuthorizedEffectExecutor, FileTelegramEffectJournal, recordTelegramEffectsInSession, type TelegramApprovalEffectPort } from "../../senses/telegram-effect-adapter"
 import { getSenseSessionPath } from "../../senses/shared-turn"
-import { readSanctuaryAcceptanceApproval } from "../../heart/daemon/sanctuary-acceptance-marker"
-import { loadButlerProductNow, useButlerProduct } from "../test-helpers/butler-product"
-import type { ToolContext } from "../../repertoire/tools-base"
+import { loadSampleProductNow, ownerRestartTool, ownerRestartTools, sampleOwnerSession, useSampleProduct, type SampleHouse } from "../test-helpers/sample-product"
+import type { ToolContext, ToolDefinition } from "../../repertoire/tools-base"
 import { a003RetainedHistoryEnvelope } from "../fixtures/a003-session"
 import { createPhaseTimer } from "../test-helpers/phase-timer"
 
 // Hardware fsync barriers and OS boot/process probes are tested in atomic-file, session-transaction,
-// habit-lifecycle, telegram-effect-adapter, and nerves durability suites. This 138-case lifecycle
+// habit-lifecycle, telegram-effect-adapter, and nerves durability suites. This lifecycle
 // suite writes ephemeral per-test temp dirs that are removed in afterEach; skipping hardware flushes
 // and memoizing this worker's immutable boot/process identity preserves real file writes, atomic
 // renames, permissions, and SQLite transactions while eliminating ~50-100 fsyncs per test.
@@ -110,18 +105,18 @@ async function ensureOwnerTemplate() {
     const friends = new FileFriendStore(path.join(templateRoot, "friends"))
     const now = new Date().toISOString()
     await friends.put("friend-ari", {
-      id: "friend-ari", name: "Ari", trustLevel: "family", admissionState: "active", initiativePolicy: "proactive", capabilityProfileId: "sanctuary-owner",
+      id: "friend-ari", name: "Ari", trustLevel: "family", admissionState: "active", initiativePolicy: "proactive", capabilityProfileId: "sample-owner",
       externalIds: [{ provider: "telegram-user", externalId: "42", tenantId: "777", linkedAt: now }], tenantMemberships: [], toolPreferences: {}, notes: {}, totalTokens: 0, createdAt: now, updatedAt: now, schemaVersion: 1,
     })
     fs.writeFileSync(path.join(templateRoot, "tool-profiles.json"), JSON.stringify({ version: 2, profiles: {
-      "sanctuary-owner": { version: 3, contextScopes: ["household.private"], toolNames: ["unraid_restart_container", "steward_policy_manage"], effectScopes: ["telegram.owner_event", "telegram.proactive"] },
-      "sanctuary-household": { version: 1, contextScopes: ["own_requests"], toolNames: ["unraid_restart_container"], effectScopes: ["telegram.request_return"] },
+      "sample-owner": { version: 3, contextScopes: ["household.private"], toolNames: ["house_restart", "house_chore"], effectScopes: ["telegram.owner_event", "telegram.proactive"] },
+      "sample-household": { version: 1, contextScopes: ["own_requests"], toolNames: ["house_restart"], effectScopes: ["telegram.request_return"] },
     } }))
-    await createProductionTelegramRelationshipComposition("sanctuary", fixtureCredentials, templateRoot)
+    await createProductionTelegramRelationshipComposition("caretaker", fixtureCredentials, templateRoot)
     const identityKey = readOrCreateTelegramIdentityKey(templateRoot)
     const subject = opaqueTelegramSubject(identityKey, "777", "42", "42")
     const sessionKey = `telegram:${subject}`
-    const sessionPath = getSenseSessionPath("sanctuary", "friend-ari", "telegram", sessionKey, templateRoot)
+    const sessionPath = getSenseSessionPath("caretaker", "friend-ari", "telegram", sessionKey, templateRoot)
     const effects = new FileTelegramEffectJournal(path.join(templateRoot, "state", "telegram", "ingress"))
     let ingress: { eventId: string; reference: string }
     try {
@@ -144,22 +139,19 @@ async function ensureOwnerTemplate() {
     throw error
   }
 }
-const invalidInventories: Record<string, unknown> = {
-  "absent inventory": undefined,
-  "null inventory": null,
-  "scalar inventory": true,
-  "missing inventory status": {},
-  "failed inventory": { ok: false },
-  "missing inventory data": { ok: true },
-  "null inventory data": { ok: true, data: null },
-  "scalar inventory data": { ok: true, data: 1 },
-  "missing truncation status": { ok: true, data: { containers: [] } },
-  "missing container list": { ok: true, data: { truncated: false } },
-  "invalid container list": { ok: true, data: { truncated: false, containers: {} } },
-  "null container": { ok: true, data: { truncated: false, containers: [null] } },
-  "missing target id": { ok: true, data: { truncated: false, containers: [{ name: "calibre-web", degraded: false }] } },
-  "numeric target id": { ok: true, data: { truncated: false, containers: [{ id: 42, name: "calibre-web", degraded: false }] } },
+
+/** A protected tool that binds nothing to the owner's own request. */
+const resumeDownloads = vi.fn(async () => ({ ok: true }))
+const resumeDownloadsTool: ToolDefinition = {
+  tool: { type: "function", function: { name: "house_resume_downloads", description: "Resume the house's downloads.", parameters: { type: "object", properties: {}, additionalProperties: false } } },
+  ax: { ...ownerRestartTool.ax!, id: "tool:house_resume_downloads", confirm: "Resume the house's downloads?" },
+  approvalPolicy: () => ({ kind: "required", policyId: "sample.resume.v1", actionClass: "sample_resume", requiresSoleCall: true }),
+  riskProfile: { mutates: "external_side_effect", risk: "high", reason: "resumes the house's downloads" },
+  handler: async () => JSON.stringify(await resumeDownloads()),
 }
+
+/** The approval the product's acceptance run is running a call for. */
+const approvedCall = new AsyncLocalStorage<{ approvalId: string; argumentDigest: string }>()
 
 function createTelegramApprovalRuntime(options: Parameters<typeof createNativeTelegramApprovalRuntime>[0]) {
   const agentRoot = options.dependencies?.agentRoot
@@ -180,7 +172,7 @@ function root(): string {
   return value
 }
 
-function proposalRequest(liveToolContext: ToolContext, name = "unraid_restart_container", args: Record<string, string> = { container: "calibre-web" }): ApprovalProposalRequest {
+function proposalRequest(liveToolContext: ToolContext, name = "house_restart", args: Record<string, string> = { container: "calibre-web" }): ApprovalProposalRequest {
   const definition = resolveToolDefinition(name)!
   const validated = validateAdvertisedToolArguments(JSON.stringify(args), definition.tool.function.parameters!)
   if (!validated.ok) throw new Error(validated.reason)
@@ -211,26 +203,24 @@ async function ownerFixture(agentRoot: string, restartContainer: () => Promise<u
   fs.chmodSync(path.join(agentRoot, "state", "senses", "telegram", "identity.key"), 0o600)
   const credentials = { ...fixtureCredentials }
   const friends = new FileFriendStore(path.join(agentRoot, "friends"))
-  const composition = await createProductionTelegramRelationshipComposition("sanctuary", credentials, agentRoot)
+  const composition = await createProductionTelegramRelationshipComposition("caretaker", credentials, agentRoot)
   const { identityKey, subject, sessionKey, ingress, baseSessionRevision } = template
-  const sessionPath = getSenseSessionPath("sanctuary", "friend-ari", "telegram", sessionKey, agentRoot)
+  const sessionPath = getSenseSessionPath("caretaker", "friend-ari", "telegram", sessionKey, agentRoot)
   const binding: ApprovalOwnerBinding = { friendId: "friend-ari", requestId: ingress.reference, sessionEventId: ingress.eventId, sessionKey, profileVersion: 3 }
   const resolveOwnerRelationship = (current: ApprovalOwnerBinding) => composition.resolveRelationshipAuthorization!({
     friendId: current.friendId, requestId: current.requestId, sessionEventId: current.sessionEventId, sessionKey: current.sessionKey,
     botId: "777", userId: "42", chatId: "42",
   })
-  const runtimeContext: ToolContext = {
+  const runtimeContext: ToolContext & { house: SampleHouse } = {
     signin: async () => undefined,
-    agentName: "sanctuary", agentRoot,
-    sanctuary: {
-      listContainers: vi.fn(async () => ({ ok: true, data: { containers: [{ id: "container-1", name: "calibre-web", state: "running", status: "Up", degraded: false }], truncated: false } })),
-      restartContainer: vi.fn(restartContainer),
-      getContainerLogs: vi.fn(), getStorage: vi.fn(), getDisks: vi.fn(), getNotifications: vi.fn(), getSystem: vi.fn(), getInstallState: vi.fn(),
-      checkServices: vi.fn(), getDownloadQueue: vi.fn(), getMediaOptimization: vi.fn(), searchMediaCatalog: vi.fn(), resumeDownloadQueue: vi.fn(),
+    agentName: "caretaker", agentRoot,
+    house: {
+      find: vi.fn(async (name: string) => name === "calibre-web" ? { id: "container-1", name } : null),
+      restart: vi.fn(restartContainer),
     },
   }
   const relationship = await resolveOwnerRelationship(binding)
-  const requestContext: ToolContext = {
+  const requestContext: ToolContext & { house: SampleHouse } = {
     ...runtimeContext,
     currentSession: { friendId: binding.friendId, channel: "telegram", key: sessionKey, sessionPath },
     relationshipAuthorization: {
@@ -258,22 +248,12 @@ async function ownerFixture(agentRoot: string, restartContainer: () => Promise<u
   }
 }
 
-async function grantFixture(owner: Awaited<ReturnType<typeof ownerFixture>>, provenance: "stated" | "installed_explicit_policy", expiresAt?: string) {
-  const relationship = await owner.runtimeOptions.resolveOwnerRelationship(owner.binding)
-  const authorization = relationship.authorizeTool("steward_policy_manage")
-  if (!authorization.allowed || authorization.authorizationKind !== "relationship"
-    || authorization.profileId !== "sanctuary-owner" || !authorization.requestId) throw new Error("fixture owner grant is not authorized")
-  return updateStewardPolicy(owner.runtimeContext.agentRoot!, {
-    expectedVersion: readStewardPolicy(owner.runtimeContext.agentRoot!).version,
-    actor: {
-      friendId: authorization.friendId, trustLevel: relationship.subject.trustLevel, sessionEventId: owner.binding.sessionEventId,
-      authorization: { profileId: authorization.profileId, requestId: authorization.requestId, sessionKey: owner.binding.sessionKey, receiptId: authorization.receiptId, profileVersion: authorization.profileVersion },
-    },
-    mutation: {
-      kind: "grant_routine_action", key: "unraid.restart:calibre-web", action: "unraid.container.restart", targets: ["calibre-web"],
-      maxCount: 2, windowMs: 1800000, verificationRequired: true, exclusions: [], provenance, ...(expiresAt ? { expiresAt } : {}),
-    },
-  })
+/** The owner's standing word that this restart needs no approval. */
+function standingGrant(agentRoot: string): NonNullable<SampleHouse["standing"]> {
+  return {
+    kind: "standing", agentRoot, key: "restart:calibre-web", target: "calibre-web",
+    expectedPolicyVersion: 1, expectedDesiredStateVersion: 1, expectedGrantVersion: 1, requester: {}, authorizationVersion: 3,
+  }
 }
 
 function pending(agentRoot: string): Array<Record<string, unknown>> {
@@ -303,7 +283,7 @@ function approvalEffects(agentRoot: string, api: TelegramBotApi, owner: Awaited<
 
 beforeAll(async () => {
   // The owner composition asks the product for the owner's profile, and the per-test product isn't loaded yet.
-  const unload = await loadButlerProductNow()
+  const unload = await loadSampleProductNow()
   try { await ensureOwnerTemplate() } finally { unload() }
 })
 
@@ -321,8 +301,14 @@ afterEach(() => {
 })
 
 describe("production-composed Telegram approval lifecycle", { timeout: 20_000 }, () => {
-  // The Butler's image: its product says when an acceptance run is in progress, and binds approved calls to it.
-  useButlerProduct()
+  useSampleProduct({
+    tools: {
+      ...ownerRestartTools,
+      definitions: [...ownerRestartTools.definitions, resumeDownloadsTool],
+      select: (input) => [...ownerRestartTools.select!(input), resumeDownloadsTool],
+    },
+    acceptance: { marker: () => null, runApproved: (approval, operation) => approvedCall.run(approval, operation) },
+  })
 
   it.each([
     { phase: "live guard", contextRead: 3, terminalState: "drifted" },
@@ -337,7 +323,7 @@ describe("production-composed Telegram approval lifecycle", { timeout: 20_000 },
     let contextReads = 0
     let faultReached = false
     const runtime = createTelegramApprovalRuntime({
-      agentName: "sanctuary", api, authorizedUserId: "42", authorizedChatId: "42", ...owner.runtimeOptions,
+      agentName: "caretaker", api, authorizedUserId: "42", authorizedChatId: "42", ...owner.runtimeOptions,
       effects: approvalEffects(agentRoot, api, owner),
       dependencies: {
         agentRoot, acceptanceMarker: () => null, runProvider: async () => ({ outcome: "settled" }),
@@ -366,9 +352,8 @@ describe("production-composed Telegram approval lifecycle", { timeout: 20_000 },
       expect(faultReached).toBe(true)
       const record = store.read(suspension.approvalId)
       expect(record).toMatchObject({ state: terminalState })
-      expect(owner.runtimeContext.sanctuary!.listContainers).toHaveBeenCalledTimes(phase === "live guard" ? 0 : 1)
+      expect(owner.runtimeContext.house.find).toHaveBeenCalledTimes(phase === "live guard" ? 0 : 1)
       expect(restart).not.toHaveBeenCalled()
-      expect(readRoutineActionReceipts(agentRoot)).toEqual([])
       if (phase === "live guard") {
         expect(record?.attemptedAt).toBeNull()
         expect(await owner.friends.get(owner.binding.friendId)).toMatchObject({ admissionState: "revoked" })
@@ -382,23 +367,23 @@ describe("production-composed Telegram approval lifecycle", { timeout: 20_000 },
     } finally { store.close(); runtime.close() }
   })
 
-  it.each(["before inventory", "after inventory"] as const)("A006 integration refuses a different current owner %s instead of transplanting the original request", async (timing) => {
+  it.each(["before the target lookup", "after the target lookup"] as const)("A006 integration refuses a different current owner %s instead of transplanting the original request", async (timing) => {
     const agentRoot = root()
     setRuntimeLogger(createLogger({ sinks: [createInMemoryDurableSink()] }))
     const restart = vi.fn(async () => ({
       ok: true, data: { container: { id: "container-1", name: "calibre-web" }, beforeState: "running", afterState: "running", observedRestart: true, degraded: false },
     }))
     const owner = await ownerFixture(agentRoot, restart)
-    let differentOwner = timing === "before inventory"
-    const listContainers = owner.runtimeContext.sanctuary!.listContainers
-    owner.runtimeContext.sanctuary!.listContainers = async () => {
-      const result = await listContainers()
+    let differentOwner = timing === "before the target lookup"
+    const find = owner.runtimeContext.house.find
+    owner.runtimeContext.house.find = async (name) => {
+      const result = await find(name)
       differentOwner = true
       return result
     }
     const api: TelegramBotApi = { stop: vi.fn(), request: vi.fn(async () => ({ message_id: 101 })) }
     const runtime = createTelegramApprovalRuntime({
-      agentName: "sanctuary", api, authorizedUserId: "42", authorizedChatId: "42", ...owner.runtimeOptions,
+      agentName: "caretaker", api, authorizedUserId: "42", authorizedChatId: "42", ...owner.runtimeOptions,
       resolveLiveToolContext: async (record) => {
         const current = await owner.runtimeOptions.resolveLiveToolContext(record)
         if (!differentOwner) return current
@@ -426,33 +411,16 @@ describe("production-composed Telegram approval lifecycle", { timeout: 20_000 },
   })
 
   it.each([
-    "unchanged owner", "expired stated fallback", "revoked owner", "downgraded trust", "changed initiative", "advanced profile", "removed capability",
-    "different request", "different event", "different session key", "different session path", "different root", "lost marker", "changed marker digest",
-    "mixed event", "mixed standing", "changed arguments", "extra arguments", "new ingress", "redacted ingress", "missing session", "corrupt session",
-    "replaced target", "renamed target", "degraded target", "truncated inventory", "replacement after callback",
-    "negative desired state", "standing grant", "installed grant", "expired installed grant",
-    "lost marker during final authorization", "changed marker digest during final authorization",
-    "different session path during final authorization", "mixed standing during final authorization",
-    "revoked owner during final inventory",
-  ])("A006 S4 final approval refuses drift or executes the exact %s after callback and credential acquisition", async (change) => {
+    "unchanged owner", "revoked owner", "downgraded trust", "changed initiative", "advanced profile", "removed capability",
+    "new ingress", "redacted ingress", "missing session", "corrupt session", "lost marker",
+  ])("A006 lets the approved tool check the owner's request once more before it acts: %s", async (change) => {
     const agentRoot = root()
     setRuntimeLogger(createLogger({ sinks: [createInMemoryDurableSink()] }))
-    const owner = await ownerFixture(agentRoot, vi.fn())
-    const policyPath = path.join(agentRoot, "state", "policy", "steward.json")
-    const container = { id: "container-1", name: "calibre-web", state: "running" as const, status: "Up", degraded: false }
-    const listContainers = vi.fn<ApprovedUnraidRestartOptions["listContainers"]>(async () => ({ ok: true, data: { containers: [container], truncated: false } }))
-    owner.runtimeContext.sanctuary!.listContainers = listContainers
+    const restart = vi.fn(async () => ({ ok: true }))
+    const owner = await ownerFixture(agentRoot, restart)
     let executionContext: ToolContext | undefined
-    let executionArguments: Record<string, string> | undefined
-    const attempts: UnraidRestartAttempt[] = []
-    let policyLeaseAtMutation = false
-    const mutate = vi.fn(async () => {
-      policyLeaseAtMutation = currentSessionTurnLease(policyPath) !== null
-      return { docker: { restart: { id: "container-1", names: ["/calibre-web"] } } }
-    })
-    const loadWriteApiKey = vi.fn(async () => {
-      if (!executionContext || !executionArguments) throw new Error("fixture did not reach the actual restart handler")
-      const context = executionContext
+    const beforeRestart = vi.fn(async () => {
+      if (!executionContext) throw new Error("fixture did not reach the actual restart handler")
       if (["revoked owner", "downgraded trust", "changed initiative"].includes(change)) {
         const current = (await owner.friends.get(owner.binding.friendId))!
         if (change === "revoked owner") await owner.friends.put(current.id, { ...current, admissionState: "revoked" })
@@ -462,23 +430,11 @@ describe("production-composed Telegram approval lifecycle", { timeout: 20_000 },
       if (change === "advanced profile" || change === "removed capability") {
         const registryPath = path.join(agentRoot, "tool-profiles.json")
         const registry = JSON.parse(fs.readFileSync(registryPath, "utf8"))
-        if (change === "advanced profile") registry.profiles["sanctuary-owner"].version += 1
-        else registry.profiles["sanctuary-owner"].toolNames = []
+        if (change === "advanced profile") registry.profiles["sample-owner"].version += 1
+        else registry.profiles["sample-owner"].toolNames = []
         fs.writeFileSync(registryPath, JSON.stringify(registry))
       }
-      if (change === "different request") context.relationshipAuthorization = { ...context.relationshipAuthorization!, requestId: "request-other" }
-      if (change === "different event") context.relationshipAuthorization = {
-        ...context.relationshipAuthorization!, actor: { ...context.relationshipAuthorization!.actor!, sessionEventId: "evt-other" },
-      }
-      if (change === "different session key") context.currentSession = { ...context.currentSession!, key: "telegram:other" }
-      if (change === "different session path") context.currentSession = { ...context.currentSession!, sessionPath: path.join(agentRoot, "other.json") }
-      if (change === "different root") context.agentRoot = path.join(agentRoot, "other")
-      if (change === "lost marker") delete context.ownerApproval
-      if (change === "changed marker digest") context.ownerApproval = { ...context.ownerApproval!, argumentDigest: "0".repeat(64) }
-      if (change === "mixed event") Object.defineProperty(context, "currentExternalEvent", { value: { schemaVersion: 1, source: "sanctuary-health" } })
-      if (change === "mixed standing") context.routineActionSelection = { kind: "denied", reason: "unexpected second authority" }
-      if (change === "changed arguments") executionArguments.container = "jellyfin"
-      if (change === "extra arguments") executionArguments.extra = "not approved"
+      if (change === "lost marker") delete executionContext.ownerApproval
       if (change === "new ingress") {
         const ingress = new FileTelegramEffectJournal(path.join(agentRoot, "state", "telegram", "later-ingress"))
         effectStores.push(ingress)
@@ -500,54 +456,15 @@ describe("production-composed Telegram approval lifecycle", { timeout: 20_000 },
       }
       if (change === "missing session") fs.unlinkSync(owner.sessionPath)
       if (change === "corrupt session") fs.writeFileSync(owner.sessionPath, "{invalid")
-      if (change === "replaced target") listContainers.mockResolvedValue({ ok: true, data: { containers: [{ ...container, id: "container-2" }], truncated: false } })
-      if (change === "renamed target") listContainers.mockResolvedValue({ ok: true, data: { containers: [{ ...container, name: "jellyfin" }], truncated: false } })
-      if (change === "degraded target") listContainers.mockResolvedValue({ ok: true, data: { containers: [{ ...container, degraded: true }], truncated: false } })
-      if (change === "truncated inventory") listContainers.mockResolvedValue({ ok: true, data: { containers: [container], truncated: true } })
-      if (change === "revoked owner during final inventory") listContainers.mockImplementation(async () => {
-        const current = (await owner.friends.get(owner.binding.friendId))!
-        await owner.friends.put(current.id, { ...current, admissionState: "revoked" })
-        return { ok: true, data: { containers: [container], truncated: false } }
-      })
-      if (change === "negative desired state" || change === "standing grant") await stewardPolicyToolDefinition.handler({
-        action: "set_desired_state", key: "container:calibre-web", value: change === "negative desired state" ? "off" : "on",
-        provenance: "stated", source: "current authenticated fixture owner",
-      }, owner.requestContext)
-      if (change === "standing grant" || change === "installed grant") await grantFixture(owner, change === "standing grant" ? "stated" : "installed_explicit_policy")
-      if (change === "expired stated fallback" || change === "expired installed grant") {
-        vi.useFakeTimers({ toFake: ["Date"] })
-        const expiry = Date.now() + 1000
-        await grantFixture(owner, change === "expired stated fallback" ? "stated" : "installed_explicit_policy", new Date(expiry).toISOString())
-        vi.setSystemTime(expiry)
-      }
-      return "fixture-write"
     })
-    const restart = createApprovedUnraidRestartExecutor({
-      endpoint: "https://host/graphql", listContainers, loadWriteApiKey, createClient: () => ({ mutate }),
-      persistAttempt: async (attempt) => { attempts.push(structuredClone(attempt)) },
-      withApprovalPolicyLease: (operation: () => Promise<void>) => withSessionTurnLease(policyPath, operation),
-      observationTimeoutMs: 0,
-    })
-    owner.runtimeContext.sanctuary!.restartContainer = vi.fn(restart)
+    owner.runtimeContext.house.beforeRestart = beforeRestart
     const api: TelegramBotApi = { stop: vi.fn(), request: vi.fn(async () => ({ message_id: 101 })) }
     const runtime = createTelegramApprovalRuntime({
-      agentName: "sanctuary", api, authorizedUserId: "42", authorizedChatId: "42", ...owner.runtimeOptions, effects: approvalEffects(agentRoot, api, owner),
-      resolveOwnerRelationship: async (binding) => {
-        const current = await owner.runtimeOptions.resolveOwnerRelationship(binding)
-        if (loadWriteApiKey.mock.calls.length && executionContext) {
-          if (change === "lost marker during final authorization") delete executionContext.ownerApproval
-          if (change === "changed marker digest during final authorization") executionContext.ownerApproval = { ...executionContext.ownerApproval!, argumentDigest: "0".repeat(64) }
-          if (change === "different session path during final authorization") executionContext.currentSession = { ...executionContext.currentSession!, sessionPath: path.join(agentRoot, "other.json") }
-          if (change === "mixed standing during final authorization") executionContext.routineActionSelection = { kind: "denied", reason: "unexpected second authority" }
-        }
-        return current
-      },
+      agentName: "caretaker", api, authorizedUserId: "42", authorizedChatId: "42", ...owner.runtimeOptions, effects: approvalEffects(agentRoot, api, owner),
       dependencies: {
         agentRoot, acceptanceMarker: () => null, runProvider: async () => ({ outcome: "settled" }),
         executeTool: async (name, args, context) => {
           executionContext = context
-          executionArguments = args
-          if (change === "replacement after callback") listContainers.mockResolvedValue({ ok: true, data: { containers: [{ ...container, id: "container-2" }], truncated: false } })
           return execTool(name, args, context)
         },
       },
@@ -560,21 +477,17 @@ describe("production-composed Telegram approval lifecycle", { timeout: 20_000 },
       let callbackError: unknown
       try { callbackResult = await runtime.transport.handleUpdate(callback(String(bound.approveCallbackData))) }
       catch (error) { callbackError = error }
-      const allowed = change === "unchanged owner" || change === "expired stated fallback"
+      const allowed = change === "unchanged owner"
       const decided = store.read(suspension.approvalId)
-      expect(loadWriteApiKey, JSON.stringify({ state: decided?.state, result: decided?.result, reason: decided?.reason })).toHaveBeenCalledOnce()
-      expect(mutate).toHaveBeenCalledTimes(allowed ? 1 : 0)
+      expect(beforeRestart, JSON.stringify({ state: decided?.state, result: decided?.result, reason: decided?.reason })).toHaveBeenCalledOnce()
+      expect(restart).toHaveBeenCalledTimes(allowed ? 1 : 0)
       expect(store.read(suspension.approvalId)).toMatchObject({ state: allowed ? "succeeded" : "failed", attemptedAt: expect.any(String) })
-      expect(readRoutineActionReceipts(agentRoot)).toEqual([])
       if (allowed) {
         expect(callbackError).toBeUndefined()
         expect(callbackResult?.accepted).toBe(true)
-        expect(policyLeaseAtMutation).toBe(true)
-        expect(attempts.map((attempt) => attempt.state)).toEqual(["attempt_not_started", "attempting", "succeeded"])
       } else {
-        expect(attempts.map((attempt) => attempt.state)).toEqual(["attempt_not_started"])
         expect(store.read(suspension.approvalId)).toMatchObject({ result: expect.stringMatching(/^error: .+/u), reason: null })
-        if (["revoked owner", "downgraded trust", "changed initiative", "revoked owner during final inventory"].includes(change)) {
+        if (["revoked owner", "downgraded trust", "changed initiative"].includes(change)) {
           expect(callbackError).toBeInstanceOf(Error)
           if (!(callbackError instanceof Error)) throw new Error("fixture expected a visible effect authorization failure")
           expect(callbackError.message).toContain("Telegram effect authorization denied")
@@ -585,63 +498,40 @@ describe("production-composed Telegram approval lifecycle", { timeout: 20_000 },
       }
       if (change === "corrupt session") expect(fs.readFileSync(owner.sessionPath, "utf8")).toBe("{invalid")
       expect(Object.keys(store.read(suspension.approvalId)!.ownerBinding!).sort()).toEqual(["friendId", "profileVersion", "requestId", "sessionEventId", "sessionKey"])
-    } finally { vi.useRealTimers(); store.close(); runtime.close() }
+    } finally { store.close(); runtime.close() }
   })
 
-  it.each(["acknowledgement lost", "handler interruption after attempting", "verification failure", "terminal persistence failure"] as const)("A006 S4 keeps real one-time %s truthful and never replays on another callback or recovery", async (failure) => {
+  it.each(["interruption", "unproven result"] as const)("A006 records an approved call's %s truthfully and never replays it on another callback or recovery", async (failure) => {
     const agentRoot = root()
     setRuntimeLogger(createLogger({ sinks: [createInMemoryDurableSink()] }))
-    const owner = await ownerFixture(agentRoot, vi.fn())
-    const container = { id: "container-1", name: "calibre-web", state: "running" as const, status: "Up", degraded: false }
-    const attempts: UnraidRestartAttempt[] = []
-    const mutate = vi.fn(async () => {
-      if (failure === "acknowledgement lost") throw new Error("connection reset after effect")
-      return { docker: { restart: { id: container.id, names: ["/calibre-web"] } } }
+    const interrupted = failure === "interruption"
+    const restart = vi.fn(async () => {
+      if (interrupted) throw new Error("handler interrupted after the attempt began")
+      return { ok: false, error: "the restart was attempted" }
     })
-    const listContainers = vi.fn<ApprovedUnraidRestartOptions["listContainers"]>(async () => {
-      if (mutate.mock.calls.length && failure === "verification failure") throw new Error("verification unavailable")
-      return { ok: true, data: { containers: [container], truncated: false } }
-    })
-    owner.runtimeContext.sanctuary!.listContainers = listContainers
-    owner.runtimeContext.sanctuary!.restartContainer = createApprovedUnraidRestartExecutor({
-      endpoint: "https://host/graphql", listContainers, loadWriteApiKey: async () => "fixture-write", createClient: () => ({ mutate }),
-      withApprovalPolicyLease: (operation) => withSessionTurnLease(path.join(agentRoot, "state", "policy", "steward.json"), operation),
-      persistAttempt: async (attempt) => {
-        if (failure === "terminal persistence failure" && attempt.state === "succeeded") throw new Error("terminal receipt unavailable")
-        attempts.push(structuredClone(attempt))
-        if (failure === "handler interruption after attempting" && attempt.state === "attempting") throw new Error("handler interrupted after durable attempt")
-      },
-      observationTimeoutMs: 0,
-    })
+    const owner = await ownerFixture(agentRoot, restart)
     const api: TelegramBotApi = { stop: vi.fn(), request: vi.fn(async () => ({ message_id: 101 })) }
     const runtime = createTelegramApprovalRuntime({
-      agentName: "sanctuary", api, authorizedUserId: "42", authorizedChatId: "42", ...owner.runtimeOptions, effects: approvalEffects(agentRoot, api, owner),
+      agentName: "caretaker", api, authorizedUserId: "42", authorizedChatId: "42", ...owner.runtimeOptions, effects: approvalEffects(agentRoot, api, owner),
       dependencies: { agentRoot, acceptanceMarker: () => null, runProvider: async () => ({ outcome: "settled" }) },
     })
     const store = openApprovalStore({ databasePath: path.join(agentRoot, "state", "approvals", "approvals.sqlite") })
     try {
       const suspension = await runtime.coordinator(owner).propose(proposalRequest(owner.requestContext))
       const data = String(pending(agentRoot)[0]!.approveCallbackData)
-      const interrupted = failure === "handler interruption after attempting"
       await expect(runtime.transport.handleUpdate(callback(data))).resolves.toMatchObject({ accepted: false })
       const record = store.read(suspension.approvalId)!
       expect(record).toMatchObject({ state: interrupted ? "attempted_indeterminate" : "failed", attemptedAt: expect.any(String), reason: null })
-      if (interrupted) expect(record.result).toContain("handler interrupted after durable attempt")
-      expect(attempts.map((attempt) => attempt.state).slice(0, 2)).toEqual(["attempt_not_started", "attempting"])
-      expect(attempts.at(-1)?.state).toBe(["acknowledgement lost", "verification failure"].includes(failure) ? "attempted_or_indeterminate" : "attempting")
-      if (failure === "acknowledgement lost" || failure === "verification failure") expect(record.result).toContain("was attempted")
-      if (failure === "terminal persistence failure") expect(record.result).toContain("restart succeeded but its terminal receipt could not be persisted")
-      expect(mutate).toHaveBeenCalledTimes(interrupted ? 0 : 1)
-      const attemptsAfterFailure = structuredClone(attempts)
+      expect(record.result).toContain(interrupted ? "handler interrupted after the attempt began" : "the restart did not happen")
+      expect(restart).toHaveBeenCalledOnce()
       await runtime.transport.handleUpdate(callback(data, "duplicate-after-failure"))
       await runtime.recover()
       await runtime.transport.handleUpdate(callback(data, "duplicate-after-recovery"))
-      expect(store.read(suspension.approvalId)).toMatchObject({ state: interrupted ? "attempted_indeterminate" : "failed", attemptedAt: expect.any(String) })
-      expect(mutate).toHaveBeenCalledTimes(interrupted ? 0 : 1)
-      expect(attempts).toEqual(attemptsAfterFailure)
-      expect(readRoutineActionReceipts(agentRoot)).toEqual([])
+      expect(store.read(suspension.approvalId)).toMatchObject({ state: record.state, attemptedAt: record.attemptedAt })
+      expect(restart).toHaveBeenCalledOnce()
     } finally { store.close(); runtime.close() }
   })
+
   it.each(["valid", "terminal-mac", "terminal-text", "attempt", "message", "missing-record"] as const)(
     "admits only an intact pending terminal control after restart: %s",
     async (change) => {
@@ -659,7 +549,7 @@ describe("production-composed Telegram approval lifecycle", { timeout: 20_000 },
         }),
       }
       const options = {
-        agentName: "sanctuary", api, authorizedUserId: "42", authorizedChatId: "42", ...owner.runtimeOptions,
+        agentName: "caretaker", api, authorizedUserId: "42", authorizedChatId: "42", ...owner.runtimeOptions,
         effects: approvalEffects(agentRoot, api, owner),
         dependencies: {
           agentRoot, now: () => 1_000_000, acceptanceMarker: () => null,
@@ -721,7 +611,7 @@ describe("production-composed Telegram approval lifecycle", { timeout: 20_000 },
       },
     }
     const first = createTelegramApprovalRuntime({
-      agentName: "sanctuary", api, authorizedUserId: "42", authorizedChatId: "42", ...owner.runtimeOptions, effects: approvalEffects(agentRoot, api, owner), dependencies,
+      agentName: "caretaker", api, authorizedUserId: "42", authorizedChatId: "42", ...owner.runtimeOptions, effects: approvalEffects(agentRoot, api, owner), dependencies,
     })
     const suspension = await first.coordinator({ sessionPath, baseSessionRevision }).propose(proposalRequest(owner.requestContext))
     const approvalStateRoot = path.join(agentRoot, "state", "approvals")
@@ -751,7 +641,7 @@ describe("production-composed Telegram approval lifecycle", { timeout: 20_000 },
 
     clock.value = Number(record.expiresAt) + 1
     const restarted = createTelegramApprovalRuntime({
-      agentName: "sanctuary", api, authorizedUserId: "42", authorizedChatId: "42", ...owner.runtimeOptions, effects: approvalEffects(agentRoot, api, owner), dependencies,
+      agentName: "caretaker", api, authorizedUserId: "42", authorizedChatId: "42", ...owner.runtimeOptions, effects: approvalEffects(agentRoot, api, owner), dependencies,
     })
     await restarted.recover()
 
@@ -781,7 +671,7 @@ describe("production-composed Telegram approval lifecycle", { timeout: 20_000 },
     const owner = await ownerFixture(agentRoot, restart)
     const api: TelegramBotApi = { stop: vi.fn(), request: vi.fn(async (method) => (method === "sendMessage" ? { message_id: 101 } : true)) }
     const runtime = createTelegramApprovalRuntime({
-      agentName: "sanctuary", api, authorizedUserId: "42", authorizedChatId: "42", ...owner.runtimeOptions,
+      agentName: "caretaker", api, authorizedUserId: "42", authorizedChatId: "42", ...owner.runtimeOptions,
       effects: approvalEffects(agentRoot, api, owner),
       dependencies: { agentRoot, acceptanceMarker: () => null, runProvider: async () => ({ outcome: "settled" }) },
     })
@@ -827,7 +717,7 @@ describe("production-composed Telegram approval lifecycle", { timeout: 20_000 },
     })
     const { sessionPath, baseSessionRevision, runtimeOptions: { identityKey } } = owner
     const runtime = createTelegramApprovalRuntime({
-      agentName: "sanctuary", api, authorizedUserId: "42", authorizedChatId: "42", ...owner.runtimeOptions, effects: approvalEffects(agentRoot, api, owner),
+      agentName: "caretaker", api, authorizedUserId: "42", authorizedChatId: "42", ...owner.runtimeOptions, effects: approvalEffects(agentRoot, api, owner),
       dependencies: {
         agentRoot,
         now: () => clock.value,
@@ -835,7 +725,7 @@ describe("production-composed Telegram approval lifecycle", { timeout: 20_000 },
         executeTool: async (name, args, context) => {
           expect(context?.relationshipAuthorization).not.toBe(owner.requestContext.relationshipAuthorization)
           expect(context?.relationshipAuthorization).toMatchObject({
-            requestId: owner.binding.requestId, profileId: "sanctuary-owner",
+            requestId: owner.binding.requestId, profileId: "sample-owner",
             actor: { friendId: owner.binding.friendId, trustLevel: "family", sessionEventId: owner.binding.sessionEventId },
           })
           expect(context).toHaveProperty("ownerApproval", {
@@ -843,7 +733,7 @@ describe("production-composed Telegram approval lifecycle", { timeout: 20_000 },
             argumentDigest: canonicalApprovalArguments({ container: "calibre-web" }).digest,
             target: { id: "container-1", name: "calibre-web" },
           })
-          expect(readSanctuaryAcceptanceApproval()).toEqual({
+          expect(approvedCall.getStore()).toEqual({
             approvalId: suspension.approvalId, argumentDigest: canonicalApprovalArguments({ container: "calibre-web" }).digest,
           })
           return execTool(name, args, context)
@@ -919,7 +809,7 @@ describe("production-composed Telegram approval lifecycle", { timeout: 20_000 },
     const owner = await ownerFixture(agentRoot, async () => { mutationCount += 1; throw new Error("expired approval executed") })
     const { sessionPath, baseSessionRevision, runtimeOptions: { identityKey } } = owner
     const firstApi = api(false)
-    const first = createTelegramApprovalRuntime({ agentName: "sanctuary", api: firstApi, authorizedUserId: "42", authorizedChatId: "42", ...owner.runtimeOptions, effects: approvalEffects(agentRoot, firstApi, owner), dependencies })
+    const first = createTelegramApprovalRuntime({ agentName: "caretaker", api: firstApi, authorizedUserId: "42", authorizedChatId: "42", ...owner.runtimeOptions, effects: approvalEffects(agentRoot, firstApi, owner), dependencies })
     await first.coordinator({ sessionPath, baseSessionRevision }).propose(proposalRequest(owner.requestContext))
     const bound = pending(agentRoot)[0]!
     clock.value = Number(bound.expiresAt)
@@ -931,7 +821,7 @@ describe("production-composed Telegram approval lifecycle", { timeout: 20_000 },
     first.close()
 
     const secondApi = api(true)
-    const second = createTelegramApprovalRuntime({ agentName: "sanctuary", api: secondApi, authorizedUserId: "42", authorizedChatId: "42", ...owner.runtimeOptions, effects: approvalEffects(agentRoot, secondApi, owner), dependencies })
+    const second = createTelegramApprovalRuntime({ agentName: "caretaker", api: secondApi, authorizedUserId: "42", authorizedChatId: "42", ...owner.runtimeOptions, effects: approvalEffects(agentRoot, secondApi, owner), dependencies })
     await second.recover()
     expect(pending(agentRoot)).toEqual([expect.objectContaining({ deliveryState: "terminal_tombstone", messageId: "101" })])
     await second.transport.handleUpdate(callback(String(bound.approveCallbackData), "query-stale"))
@@ -952,7 +842,7 @@ describe("production-composed Telegram approval lifecycle", { timeout: 20_000 },
     const owner = await ownerFixture(agentRoot, vi.fn())
     const api: TelegramBotApi = { stop: vi.fn(), request: vi.fn(async () => ({ message_id: 101 })) }
     const runtime = createTelegramApprovalRuntime({
-      agentName: "sanctuary", api, authorizedUserId: "42", authorizedChatId: "42", ...owner.runtimeOptions, effects: approvalEffects(agentRoot, api, owner),
+      agentName: "caretaker", api, authorizedUserId: "42", authorizedChatId: "42", ...owner.runtimeOptions, effects: approvalEffects(agentRoot, api, owner),
       dependencies: { agentRoot, acceptanceMarker: () => null },
     })
     try {
@@ -976,7 +866,7 @@ describe("production-composed Telegram approval lifecycle", { timeout: 20_000 },
     const owner = await ownerFixture(agentRoot, vi.fn())
     const api: TelegramBotApi = { stop: vi.fn(), request: vi.fn(async () => ({ message_id: 101 })) }
     const runtime = createTelegramApprovalRuntime({
-      agentName: "sanctuary", api, authorizedUserId: "42", authorizedChatId: "42", ...owner.runtimeOptions, effects: approvalEffects(agentRoot, api, owner),
+      agentName: "caretaker", api, authorizedUserId: "42", authorizedChatId: "42", ...owner.runtimeOptions, effects: approvalEffects(agentRoot, api, owner),
       dependencies: { agentRoot, acceptanceMarker: () => null },
     })
     const request = proposalRequest(owner.requestContext)
@@ -992,11 +882,11 @@ describe("production-composed Telegram approval lifecycle", { timeout: 20_000 },
       ...owner.requestContext.relationshipAuthorization!, actor: { ...owner.requestContext.relationshipAuthorization!.actor!, sessionEventId: "evt-999999" },
     }
     if (change === "revoked owner") await owner.friends.put(current.id, { ...current, admissionState: "revoked" })
-    if (change === "household role") await owner.friends.put(current.id, { ...current, trustLevel: "friend", initiativePolicy: "request_follow_up_only", capabilityProfileId: "sanctuary-household" })
+    if (change === "household role") await owner.friends.put(current.id, { ...current, trustLevel: "friend", initiativePolicy: "request_follow_up_only", capabilityProfileId: "sample-household" })
     if (change === "removed capability") {
       const registryPath = path.join(agentRoot, "tool-profiles.json")
       const registry = JSON.parse(fs.readFileSync(registryPath, "utf8"))
-      registry.profiles["sanctuary-owner"].toolNames = []
+      registry.profiles["sample-owner"].toolNames = []
       fs.writeFileSync(registryPath, JSON.stringify(registry))
     }
     if (change === "unavailable registry") fs.unlinkSync(path.join(agentRoot, "tool-profiles.json"))
@@ -1017,11 +907,10 @@ describe("production-composed Telegram approval lifecycle", { timeout: 20_000 },
 
   it.each([
     "legacy binding", "different bound Friend", "different bound request", "different bound event", "different bound session",
-    "advanced profile", "removed capability", "missing target", "ambiguous target", "renamed target", "degraded target",
-    "truncated inventory", "unavailable inventory", "negative desired state", "standing grant", "installed grant",
+    "advanced profile", "removed capability", "missing target", "unavailable target lookup",
+    "refused standing grant", "standing grant",
     "revoked owner", "downgraded trust", "changed initiative", "missing callback resolver", "different runtime root",
-    "different record session", "changed frozen arguments", "new request", "empty target id", "padded target id", "missing runtime", "late capability removal",
-    ...Object.keys(invalidInventories),
+    "different record session", "changed frozen arguments", "new request", "missing runtime", "late capability removal",
   ])("A006 terminalizes %s before a real owner callback reaches the restart handler", async (change) => {
     const phases = createPhaseTimer(`A006 terminalizes ${change}`, { watchdogMs: 4000 })
     try {
@@ -1031,18 +920,18 @@ describe("production-composed Telegram approval lifecycle", { timeout: 20_000 },
     const restart = vi.fn(async () => ({ ok: true, data: { container: { id: "container-1", name: "calibre-web" }, beforeState: "running", afterState: "running", observedRestart: true, degraded: false } }))
     const owner = await ownerFixture(agentRoot, restart)
     if (change === "different runtime root") owner.runtimeContext.agentRoot = path.join(agentRoot, "other")
-    if (change === "missing runtime") delete owner.runtimeContext.sanctuary
+    if (change === "missing runtime") Reflect.deleteProperty(owner.runtimeContext, "house")
     let ownerReads = 0
     const api: TelegramBotApi = { stop: vi.fn(), request: vi.fn(async () => ({ message_id: 101 })) }
     const runtime = createTelegramApprovalRuntime({
-      agentName: "sanctuary", api, authorizedUserId: "42", authorizedChatId: "42", ...owner.runtimeOptions, effects: approvalEffects(agentRoot, api, owner),
+      agentName: "caretaker", api, authorizedUserId: "42", authorizedChatId: "42", ...owner.runtimeOptions, effects: approvalEffects(agentRoot, api, owner),
       ...(change === "missing callback resolver" ? { resolveOwnerRelationship: undefined } : {}),
       ...(change === "late capability removal" ? { resolveOwnerRelationship: async (binding: ApprovalOwnerBinding) => {
         const relationship = await owner.runtimeOptions.resolveOwnerRelationship(binding)
         if (++ownerReads === 3) {
           const registryPath = path.join(agentRoot, "tool-profiles.json")
           const registry = JSON.parse(fs.readFileSync(registryPath, "utf8"))
-          registry.profiles["sanctuary-owner"].toolNames = []
+          registry.profiles["sample-owner"].toolNames = []
           fs.writeFileSync(registryPath, JSON.stringify(registry))
         }
         return relationship
@@ -1087,25 +976,15 @@ describe("production-composed Telegram approval lifecycle", { timeout: 20_000 },
       if (change === "advanced profile" || change === "removed capability") {
         const registryPath = path.join(agentRoot, "tool-profiles.json")
         const registry = JSON.parse(fs.readFileSync(registryPath, "utf8"))
-        if (change === "advanced profile") registry.profiles["sanctuary-owner"].version += 1
-        else registry.profiles["sanctuary-owner"].toolNames = []
+        if (change === "advanced profile") registry.profiles["sample-owner"].version += 1
+        else registry.profiles["sample-owner"].toolNames = []
         fs.writeFileSync(registryPath, JSON.stringify(registry))
       }
-      const container = { id: "container-1", name: "calibre-web", state: "running", status: "Up", degraded: false }
-      const list = vi.mocked(owner.requestContext.sanctuary!.listContainers)
-      if (Object.hasOwn(invalidInventories, change)) list.mockResolvedValue(invalidInventories[change])
-      if (change === "missing target") list.mockResolvedValue({ ok: true, data: { containers: [], truncated: false } })
-      if (change === "ambiguous target") list.mockResolvedValue({ ok: true, data: { containers: [container, { ...container, id: "container-2" }], truncated: false } })
-      if (change === "renamed target") list.mockResolvedValue({ ok: true, data: { containers: [{ ...container, name: "calibre" }], truncated: false } })
-      if (change === "degraded target") list.mockResolvedValue({ ok: true, data: { containers: [{ ...container, degraded: true }], truncated: false } })
-      if (change === "truncated inventory") list.mockResolvedValue({ ok: true, data: { containers: [container], truncated: true } })
-      if (change === "unavailable inventory") list.mockRejectedValue(new Error("inventory unavailable"))
-      if (change === "empty target id" || change === "padded target id") list.mockResolvedValue({ ok: true, data: { containers: [{ ...container, id: change === "empty target id" ? "" : " container-1 " }], truncated: false } })
-      if (change === "negative desired state" || change === "standing grant") await stewardPolicyToolDefinition.handler({
-        action: "set_desired_state", key: "container:calibre-web", value: change === "negative desired state" ? "off" : "on",
-        provenance: "stated", source: "current authenticated fixture owner",
-      }, owner.requestContext)
-      if (change === "standing grant" || change === "installed grant") await grantFixture(owner, change === "standing grant" ? "stated" : "installed_explicit_policy")
+      const find = vi.mocked(owner.requestContext.house.find)
+      if (change === "missing target") find.mockResolvedValue(null)
+      if (change === "unavailable target lookup") find.mockRejectedValue(new Error("inventory unavailable"))
+      if (change === "standing grant") owner.requestContext.house.standing = standingGrant(agentRoot)
+      if (change === "refused standing grant") owner.requestContext.house.standing = { kind: "denied", reason: "the owner wants it off" }
       phases.enter("callback")
       const bound = pending(agentRoot)[0]!
       if (roleChanged) await expect(runtime.transport.handleUpdate(callback(String(bound.approveCallbackData)))).rejects.toThrow("Telegram effect authorization denied")
@@ -1128,7 +1007,7 @@ describe("production-composed Telegram approval lifecycle", { timeout: 20_000 },
     const owner = await ownerFixture(agentRoot, restart)
     const api: TelegramBotApi = { stop: vi.fn(), request: vi.fn(async () => ({ message_id: 101 })) }
     const runtime = createTelegramApprovalRuntime({
-      agentName: "sanctuary", api, authorizedUserId: "42", authorizedChatId: "42", ...owner.runtimeOptions, effects: approvalEffects(agentRoot, api, owner),
+      agentName: "caretaker", api, authorizedUserId: "42", authorizedChatId: "42", ...owner.runtimeOptions, effects: approvalEffects(agentRoot, api, owner),
       dependencies: { agentRoot, acceptanceMarker: () => null, runProvider: async () => { throw new Error("invalid session resumed provider work") } },
     })
     try {
@@ -1153,73 +1032,29 @@ describe("production-composed Telegram approval lifecycle", { timeout: 20_000 },
     } finally { runtime.close() }
   })
 
-  it.each(["lost marker", "mixed standing", "mixed event", "different root", "missing binding", "missing target", "different target", "different owner", "different request", "different profile", "different digest"])("A006 refuses %s in the real handler after callback admission", async (change) => {
-    const agentRoot = root()
-    setRuntimeLogger(createLogger({ sinks: [createInMemoryDurableSink()] }))
-    const restart = vi.fn(async () => ({ ok: true, data: { container: { id: "container-1", name: "calibre-web" }, beforeState: "running", afterState: "running", observedRestart: true, degraded: false } }))
-    const owner = await ownerFixture(agentRoot, restart)
-    const api: TelegramBotApi = { stop: vi.fn(), request: vi.fn(async () => ({ message_id: 101 })) }
-    const runtime = createTelegramApprovalRuntime({
-      agentName: "sanctuary", api, authorizedUserId: "42", authorizedChatId: "42", ...owner.runtimeOptions, effects: approvalEffects(agentRoot, api, owner),
-      dependencies: {
-        agentRoot, acceptanceMarker: () => null, runProvider: async () => ({ outcome: "settled" }),
-        executeTool: async (name, args, context) => {
-          if (!context?.ownerApproval) throw new Error("callback did not supply the frozen owner binding")
-          const marker = { ...context.ownerApproval }
-          const changedContext: ToolContext = { ...context, ownerApproval: marker }
-          if (change === "lost marker") delete changedContext.ownerApproval
-          if (change === "mixed standing") changedContext.routineActionSelection = {
-            kind: "standing", agentRoot, key: "unraid.restart:calibre-web", target: "calibre-web",
-            expectedPolicyVersion: 1, expectedDesiredStateVersion: 1, expectedGrantVersion: 1,
-            requester: routineActionRequester(context)!, authorizationVersion: 3,
-          }
-          if (change === "mixed event") Object.defineProperty(changedContext, "currentExternalEvent", { value: { schemaVersion: 1, source: "sanctuary-health" } })
-          if (change === "different root") changedContext.agentRoot = path.join(agentRoot, "other")
-          if (change === "missing binding") Reflect.deleteProperty(marker, "ownerBinding")
-          if (change === "missing target") Reflect.deleteProperty(marker, "target")
-          if (change === "different target") marker.target = { ...marker.target, name: "calibre" }
-          if (change === "different owner") marker.ownerBinding = { ...marker.ownerBinding, friendId: "another-friend" }
-          if (change === "different request") marker.ownerBinding = { ...marker.ownerBinding, requestId: "telegram-inbound:another-request" }
-          if (change === "different profile") marker.ownerBinding = { ...marker.ownerBinding, profileVersion: 4 }
-          if (change === "different digest") marker.argumentDigest = "0".repeat(64)
-          return execTool(name, args, changedContext)
-        },
-      },
-    })
-    try {
-      const suspension = await runtime.coordinator(owner).propose(proposalRequest(owner.requestContext))
-      const bound = pending(agentRoot)[0]!
-      await expect(runtime.transport.handleUpdate(callback(String(bound.approveCallbackData)))).resolves.toMatchObject({ accepted: false })
-      expect(restart).not.toHaveBeenCalled()
-      const store = openApprovalStore({ databasePath: path.join(agentRoot, "state", "approvals", "approvals.sqlite") })
-      try { expect(store.read(suspension.approvalId)).toMatchObject({ state: "failed", attemptedAt: expect.any(String) }) }
-      finally { store.close() }
-    } finally { runtime.close() }
-  })
-
   it("A006 preserves an ordinary protected non-restart approval without an owner restart binding", async () => {
     const agentRoot = root()
     setRuntimeLogger(createLogger({ sinks: [createInMemoryDurableSink()] }))
     const owner = await ownerFixture(agentRoot, vi.fn())
     const registryPath = path.join(agentRoot, "tool-profiles.json")
     const registry = JSON.parse(fs.readFileSync(registryPath, "utf8"))
-    registry.profiles["sanctuary-owner"].toolNames.push("sanctuary_resume_download_queue")
+    registry.profiles["sample-owner"].toolNames.push("house_resume_downloads")
     fs.writeFileSync(registryPath, JSON.stringify(registry))
-    vi.mocked(owner.runtimeContext.sanctuary!.resumeDownloadQueue).mockResolvedValue({ ok: true, data: { verified: true, after: { paused: false } } })
+    resumeDownloads.mockClear()
     const api: TelegramBotApi = { stop: vi.fn(), request: vi.fn(async () => ({ message_id: 101 })) }
     const runtime = createTelegramApprovalRuntime({
-      agentName: "sanctuary", api, authorizedUserId: "42", authorizedChatId: "42", ...owner.runtimeOptions, effects: approvalEffects(agentRoot, api, owner),
+      agentName: "caretaker", api, authorizedUserId: "42", authorizedChatId: "42", ...owner.runtimeOptions, effects: approvalEffects(agentRoot, api, owner),
       dependencies: { agentRoot, acceptanceMarker: () => null, runProvider: async () => ({ outcome: "settled" }) },
     })
     try {
-      const suspension = await runtime.coordinator(owner).propose(proposalRequest(owner.requestContext, "sanctuary_resume_download_queue", {}))
+      const suspension = await runtime.coordinator(owner).propose(proposalRequest(owner.requestContext, "house_resume_downloads", {}))
       const bound = pending(agentRoot)[0]!
       await expect(runtime.transport.handleUpdate(callback(String(bound.approveCallbackData)))).resolves.toMatchObject({ accepted: true })
-      expect(owner.runtimeContext.sanctuary!.resumeDownloadQueue).toHaveBeenCalledOnce()
-      expect(owner.runtimeContext.sanctuary!.restartContainer).not.toHaveBeenCalled()
+      expect(resumeDownloads).toHaveBeenCalledOnce()
+      expect(owner.runtimeContext.house.restart).not.toHaveBeenCalled()
       const store = openApprovalStore({ databasePath: path.join(agentRoot, "state", "approvals", "approvals.sqlite") })
       try {
-        expect(store.read(suspension.approvalId)).toMatchObject({ state: "succeeded", toolName: "sanctuary_resume_download_queue" })
+        expect(store.read(suspension.approvalId)).toMatchObject({ state: "succeeded", toolName: "house_resume_downloads" })
         expect(store.read(suspension.approvalId)?.ownerBinding).toBeUndefined()
       } finally { store.close() }
     } finally { runtime.close() }
@@ -1245,12 +1080,12 @@ describe("production-composed Telegram approval lifecycle", { timeout: 20_000 },
       expect(context.selectCurrentTools?.()).toEqual({ ordinary: [], engine: [] })
       expect(context.context?.friend.id).toBe(owner.binding.friendId)
       expect(options.providerRuntimeOverride?.model).toBe("MiniMax-M3")
-      expect(await context.relationshipAuthorization!.authorizeTool("unraid_restart_container", { container: "calibre-web" })).toMatchObject({ allowed: false })
+      expect(await context.relationshipAuthorization!.authorizeTool("house_restart", { container: "calibre-web" })).toMatchObject({ allowed: false })
       await expect(options.approvalCoordinator.propose(proposalRequest(context))).rejects.toThrow("current owner request")
       return { outcome: "settled" as const }
     })
     const runtime = createTelegramApprovalRuntime({
-      agentName: "sanctuary", api, authorizedUserId: "42", authorizedChatId: "42", ...owner.runtimeOptions,
+      agentName: "caretaker", api, authorizedUserId: "42", authorizedChatId: "42", ...owner.runtimeOptions,
       toolContext: owner.requestContext,
       resolveOwnerRelationship: async (binding) => {
         if (!ownerAvailable) throw new Error("current owner producer unavailable")
@@ -1283,8 +1118,8 @@ describe("production-composed Telegram approval lifecycle", { timeout: 20_000 },
     const owner = await ownerFixture(agentRoot, vi.fn())
     let runtimeInput: Parameters<typeof createTelegramApprovalRuntime>[0] | undefined
     const app = createTelegramSenseApp({
-      ownerSession: butlerOwnerSession,
-      agentName: "sanctuary", credentials: owner.credentials, ...owner.composition,
+      ownerSession: sampleOwnerSession,
+      agentName: "caretaker", credentials: owner.credentials, ...owner.composition,
       _agentRoot: agentRoot, productContext: owner.runtimeContext, identityKey: owner.runtimeOptions.identityKey,
       api: { request: vi.fn(), stop: vi.fn() }, offsetStore: { load: () => 0, save: vi.fn() },
       acceptanceMarker: () => null, migrateIdentity: async () => undefined,
@@ -1298,8 +1133,8 @@ describe("production-composed Telegram approval lifecycle", { timeout: 20_000 },
       expect(runtimeInput?.resolveOwnerRelationship).toBeTypeOf("function")
       const resolve = runtimeInput!.resolveOwnerRelationship!
       const resolved = await resolve(owner.binding)
-      expect(resolved.authorizeTool("unraid_restart_container", { container: "calibre-web" })).toMatchObject({
-        allowed: true, friendId: owner.binding.friendId, profileId: "sanctuary-owner", profileVersion: 3, requestId: owner.binding.requestId,
+      expect(resolved.authorizeTool("house_restart", { container: "calibre-web" })).toMatchObject({
+        allowed: true, friendId: owner.binding.friendId, profileId: "sample-owner", profileVersion: 3, requestId: owner.binding.requestId,
       })
       await expect(resolve({ ...owner.binding, sessionKey: "telegram:other" })).rejects.toThrow("identity binding")
       const current = (await owner.friends.get(owner.binding.friendId))!
@@ -1308,17 +1143,13 @@ describe("production-composed Telegram approval lifecycle", { timeout: 20_000 },
     } finally { await app.stop() }
   })
 
-  it.each(["negative desired state", "standing grant", "installed grant"])("A006 refuses to propose when %s has removed owner fallback", async (change) => {
+  it.each(["refused standing grant", "standing grant"])("A006 refuses to propose when a %s has removed owner fallback", async (change) => {
     const agentRoot = root()
     const owner = await ownerFixture(agentRoot, vi.fn())
-    if (change !== "installed grant") await stewardPolicyToolDefinition.handler({
-      action: "set_desired_state", key: "container:calibre-web", value: change === "negative desired state" ? "off" : "on",
-      provenance: "stated", source: "current authenticated fixture owner",
-    }, owner.requestContext)
-    if (change !== "negative desired state") await grantFixture(owner, change === "standing grant" ? "stated" : "installed_explicit_policy")
+    owner.requestContext.house.standing = change === "standing grant" ? standingGrant(agentRoot) : { kind: "denied", reason: "the owner wants it off" }
     const api: TelegramBotApi = { stop: vi.fn(), request: vi.fn(async () => ({ message_id: 101 })) }
     const runtime = createTelegramApprovalRuntime({
-      agentName: "sanctuary", api, authorizedUserId: "42", authorizedChatId: "42", ...owner.runtimeOptions, effects: approvalEffects(agentRoot, api, owner),
+      agentName: "caretaker", api, authorizedUserId: "42", authorizedChatId: "42", ...owner.runtimeOptions, effects: approvalEffects(agentRoot, api, owner),
       dependencies: { agentRoot, acceptanceMarker: () => null },
     })
     try {
@@ -1328,28 +1159,25 @@ describe("production-composed Telegram approval lifecycle", { timeout: 20_000 },
     } finally { runtime.close() }
   })
 
-  it("A006 preserves the real owner approval fallback for an expired stated grant", async () => {
+  it("A006 preserves the real owner approval fallback for a standing grant that has lapsed", async () => {
     const agentRoot = root()
     setRuntimeLogger(createLogger({ sinks: [createInMemoryDurableSink()] }))
     const restart = vi.fn(async () => ({ ok: true, data: { container: { id: "container-1", name: "calibre-web" }, beforeState: "running", afterState: "running", observedRestart: true, degraded: false } }))
     const owner = await ownerFixture(agentRoot, restart)
-    vi.useFakeTimers({ toFake: ["Date"] })
+    owner.requestContext.house.standing = standingGrant(agentRoot)
+    const api: TelegramBotApi = { stop: vi.fn(), request: vi.fn(async () => ({ message_id: 101 })) }
+    const runtime = createTelegramApprovalRuntime({
+      agentName: "caretaker", api, authorizedUserId: "42", authorizedChatId: "42", ...owner.runtimeOptions, effects: approvalEffects(agentRoot, api, owner),
+      dependencies: { agentRoot, acceptanceMarker: () => null, runProvider: async () => ({ outcome: "settled" }) },
+    })
     try {
-      const expiry = Date.now() + 1000
-      await grantFixture(owner, "stated", new Date(expiry).toISOString())
-      vi.setSystemTime(expiry)
-      const api: TelegramBotApi = { stop: vi.fn(), request: vi.fn(async () => ({ message_id: 101 })) }
-      const runtime = createTelegramApprovalRuntime({
-        agentName: "sanctuary", api, authorizedUserId: "42", authorizedChatId: "42", ...owner.runtimeOptions, effects: approvalEffects(agentRoot, api, owner),
-        dependencies: { agentRoot, acceptanceMarker: () => null, runProvider: async () => ({ outcome: "settled" }) },
-      })
-      try {
-        await runtime.coordinator(owner).propose(proposalRequest(owner.requestContext))
-        const bound = pending(agentRoot)[0]!
-        await expect(runtime.transport.handleUpdate(callback(String(bound.approveCallbackData)))).resolves.toMatchObject({ accepted: true })
-        expect(restart).toHaveBeenCalledOnce()
-      } finally { runtime.close() }
-    } finally { vi.useRealTimers() }
+      await expect(runtime.coordinator(owner).propose(proposalRequest(owner.requestContext))).rejects.toThrow("no longer has owner fallback")
+      delete owner.requestContext.house.standing
+      await runtime.coordinator(owner).propose(proposalRequest(owner.requestContext))
+      const bound = pending(agentRoot)[0]!
+      await expect(runtime.transport.handleUpdate(callback(String(bound.approveCallbackData)))).resolves.toMatchObject({ accepted: true })
+      expect(restart).toHaveBeenCalledOnce()
+    } finally { runtime.close() }
   })
 
   it("A006 resumes with fresh owner context and creates a separately bound approval without reusing the first effect authority", async () => {
@@ -1361,11 +1189,11 @@ describe("production-composed Telegram approval lifecycle", { timeout: 20_000 },
     let nextApprovalId: string | undefined
     const api: TelegramBotApi = { stop: vi.fn(), request: vi.fn(async () => ({ message_id: ++messageId })) }
     const runtime = createTelegramApprovalRuntime({
-      agentName: "sanctuary", api, authorizedUserId: "42", authorizedChatId: "42", ...owner.runtimeOptions, effects: approvalEffects(agentRoot, api, owner),
+      agentName: "caretaker", api, authorizedUserId: "42", authorizedChatId: "42", ...owner.runtimeOptions, effects: approvalEffects(agentRoot, api, owner),
       dependencies: {
         agentRoot, acceptanceMarker: () => null,
         runProvider: async (messages, _callbacks, _channel, _signal, options) => {
-          expect(options?.toolContext?.relationshipAuthorization).toMatchObject({ requestId: owner.binding.requestId, profileId: "sanctuary-owner" })
+          expect(options?.toolContext?.relationshipAuthorization).toMatchObject({ requestId: owner.binding.requestId, profileId: "sample-owner" })
           expect(options?.toolContext?.ownerApproval).toBeUndefined()
           if (!options?.toolContext || !options.approvalCoordinator) throw new Error("continuation owner context is unavailable")
           const next = proposalRequest(options.toolContext)

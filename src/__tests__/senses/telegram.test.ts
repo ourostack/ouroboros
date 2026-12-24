@@ -1,35 +1,40 @@
 import * as fs from "node:fs"
 import * as os from "node:os"
 import * as path from "node:path"
-import { createHash, createHmac } from "node:crypto"
-import { describe, expect, it, vi } from "vitest"
+import { createHmac } from "node:crypto"
+import { beforeEach, describe, expect, it, vi } from "vitest"
 
 import { createLogger } from "../../nerves"
 import { emitNervesEvent, setRuntimeLogger } from "../../nerves/runtime"
 import { createTelegramSenseApp, opaqueTelegramSubject, telegramAcceptanceAuditOwnerDigest } from "../../senses/telegram"
-import { telegramApprovalEvidenceMac, telegramEvidenceDigest } from "../../senses/telegram-evidence"
-import { butlerTelegramAcceptance, butlerTelegramReceiptMac, recordButlerTelegramTurn } from "../../products/butler-telegram-receipts"
-import { butlerOwnerSession } from "../../products/butler-telegram"
+import { canonicalEvidenceJson, telegramApprovalEvidenceMac } from "../../senses/telegram-evidence"
+import type { ProductOwnerReply, ProductRequiredToolCalls, ProductTelegramAcceptance, ProductTelegramTurnEvidence, ProductTurnContracts, ProductTurnContractsInput } from "../../heart/product/types"
 import { TELEGRAM_ACCEPTANCE_AUDIT_HEAD_RELATIVE_PATH, TELEGRAM_ACCEPTANCE_AUDIT_RELATIVE_PATH, verifyTelegramAuditLedger } from "../../senses/telegram-audit-ledger"
-import { splitTelegramText, type TelegramBotApi, type TelegramInboundMessage, type TelegramLongPoll } from "../../senses/telegram-client"
+import type { TelegramBotApi, TelegramInboundMessage, TelegramLongPoll } from "../../senses/telegram-client"
 import { splitTelegramMarkdown } from "../../senses/telegram-markdown"
 import { getSenseSessionPath } from "../../senses/shared-turn"
-import { FIXED_USENET_SYSTEM_FAILSAFE } from "../../senses/sanctuary-sab"
 import { FileTelegramEffectJournal, prepareTelegramEffect } from "../../senses/telegram-effect-adapter"
 import { createObligation, markObligationReturnReady, readObligation } from "../../arc/obligations"
-import { resolveToolDefinition } from "../../repertoire/tools"
-import { useButlerProduct } from "../test-helpers/butler-product"
+import { sampleOwnerSession, sampleProduct, useSampleProduct } from "../test-helpers/sample-product"
 
-const RECEIPT_DOMAIN = "ouroboros.telegram.turn-receipt.v3"
-const RECEIPT_KEY = "k".repeat(43)
+const FAILSAFE_NOTICE = sampleProduct.eventSources!["house-watch"]!.privileged![0]!.failsafeNotice!
 const HEX_DIGEST = "a".repeat(64)
+
+/** What core handed the product's acceptance run, one entry for each finished turn. */
+const recordedTurns: ProductTelegramTurnEvidence[] = []
+const recordTurn = vi.fn<ProductTelegramAcceptance["recordTurn"]>()
+/** A product whose run labelled "whats-up" wants a status question answered from house_status's facts. */
+const acceptance: ProductTelegramAcceptance = {
+  evidenceVersion: (marker) => marker.label ? "v4" : "v3",
+  answeringTool: (marker, message) => marker.label === "whats-up" && /^(?:status|what's up\?)$/u.test(message) ? "house_status" : null,
+  recordTurn,
+}
+const groundedOwnerSession = { ...sampleOwnerSession, groundedReply: (toolName: string, facts: Record<string, unknown>) => `${toolName}: the house is ${facts.state}.` }
+const turnContracts = vi.fn<(input: ProductTurnContractsInput) => Promise<ProductTurnContracts>>()
+const presentOwnerReply = vi.fn<(agentName: string, reply: ProductOwnerReply) => string>()
 
 function inboundReference(updateId: number, messageId: string): string {
   return `telegram-inbound:${createHmac("sha256", "k".repeat(43)).update(`${updateId}\0${messageId}`).digest("hex")}`
-}
-
-function receiptDigest(purpose: string, value: string): string {
-  return createHmac("sha256", RECEIPT_KEY).update(`${RECEIPT_DOMAIN}\0${purpose}\0${value}`).digest("hex")
 }
 
 /** Every handled turn shows "typing…"; that is presence, not delivery, so these tests count only what the turn sent. */
@@ -50,37 +55,13 @@ function deliveryApi(...answers: unknown[]): TelegramBotApi {
   }
 }
 
-function validTurnReceipt(overrides: Record<string, unknown> = {}): Record<string, unknown> {
-  return {
-    schemaVersion: "sanctuary-telegram-turn-receipt-v3",
-    scenarioHandleDigest: HEX_DIGEST,
-    status: "success",
-    errorCategory: null,
-    updateDigest: "1".repeat(64),
-    sequenceDigest: "2".repeat(64),
-    responseDigest: "3".repeat(64),
-    toolResultDigests: [],
-    providerInvocationCount: 1,
-    toolInvocationCount: 0,
-    deliveryCount: 0,
-    deliveries: [],
-    completedAt: "2026-08-20T00:00:00.000Z",
-    ...overrides,
-  }
+/** Collects the facts house_status answered with, as the product's owner session would. */
+async function collectHouseStatus(operation: () => Promise<unknown>, observer: { toolResultDigests: string[]; toolGroundings?: unknown[] }) {
+  observer.toolResultDigests.push(HEX_DIGEST)
+  observer.toolGroundings?.push(HOUSE_STATUS_GROUNDING)
+  return { result: await operation() }
 }
-
-function receiptPath(root: string): string {
-  return path.join(root, "state", "acceptance", "telegram-turns.ndjson")
-}
-
-function writeLedger(root: string, rows: string[]): void {
-  fs.mkdirSync(path.dirname(receiptPath(root)), { recursive: true })
-  fs.writeFileSync(receiptPath(root), `${rows.join("\n")}\n`, "utf8")
-}
-
-function readLedger(root: string): Record<string, unknown>[] {
-  return fs.readFileSync(receiptPath(root), "utf8").trim().split("\n").map((line) => JSON.parse(line) as Record<string, unknown>)
-}
+const HOUSE_STATUS_GROUNDING = { toolName: "house_status", resultDigest: HEX_DIGEST, groundingDigest: "8".repeat(64), sourceIdentityDigest: "9".repeat(64), observedAt: "2026-08-20T16:00:00.000Z", facts: { state: "well" } }
 
 function fixture(input: {
   agentName?: string
@@ -92,7 +73,6 @@ function fixture(input: {
   runTurn?: any
   api?: TelegramBotApi
   runWithToolReceiptCollection?: any
-  afterAcceptanceLedgerPreReadStat?: (filePath: string) => void
   authorizeEffect?: any
   ownerRoute?: any
   agentRoot?: string
@@ -135,8 +115,8 @@ function fixture(input: {
   }
   const app = createTelegramSenseApp({
     agentName: input.agentName ?? "slugger",
-    // As in production, only the Butler gets the Butler's owner session.
-    ownerSession: input.agentName === "sanctuary" ? butlerOwnerSession : null,
+    // As in production, only the product's agent gets its owner session.
+    ownerSession: input.agentName === "caretaker" ? groundedOwnerSession : null,
     credentials: { botToken: input.botToken ?? "test-token", authorizedUserId: "42", authorizedChatId: "42" },
     identityKey: "k".repeat(43),
     migrateIdentity: async () => undefined,
@@ -151,8 +131,8 @@ function fixture(input: {
     acceptanceReceiptRoot: input.acceptanceReceiptRoot,
     _agentRoot: agentRoot,
     _runWithToolReceiptCollection: input.runWithToolReceiptCollection,
-    // The Butler's own turns take the evidence from his loaded product, as in production.
-    ...(input.agentName === "sanctuary" ? {} : { acceptanceEvidence: { ...butlerTelegramAcceptance, recordTurn: (turn) => recordButlerTelegramTurn(turn, input.afterAcceptanceLedgerPreReadStat) } }),
+    // The product agent's own turns take the evidence from the loaded product, as in production.
+    ...(input.agentName === "caretaker" ? {} : { acceptanceEvidence: acceptance }),
     authorizeEffect: input.authorizeEffect,
     authorizeRelationshipEffect: input.authorizeRelationshipEffect,
     privilegedFailsafe: input.privilegedFailsafe,
@@ -163,16 +143,16 @@ function fixture(input: {
 }
 
 function writeEligibleFailsafeRecord(eventRoot: string): string {
-  const recordPath = path.join(eventRoot, "sanctuary", "sanctuary-usenet", "spend-guard.json")
+  const recordPath = path.join(eventRoot, "caretaker", "house-watch", "spend-guard.json")
   fs.mkdirSync(path.dirname(recordPath), { recursive: true })
   fs.writeFileSync(recordPath, `${JSON.stringify({
-    schemaVersion: 2, agent: "sanctuary", source: "sanctuary-usenet", eventType: "usenet.protective_action", eventId: "spend-guard",
+    schemaVersion: 2, agent: "caretaker", source: "house-watch", eventType: "watch.protective_action", eventId: "spend-guard",
     summary: "Downloads paused", evidence: ["verified"], payloadPath: null, priority: "critical", receivedAt: "2026-08-29T19:55:00.000Z", recordPath,
     duplicateCount: 0, updatedAt: "2026-08-29T19:56:00.000Z", version: 1, observationRevision: "a".repeat(64), observationDigest: "b".repeat(64),
     transition: "opened", executionState: "retry_wait", generation: 1, attemptCount: 1, claimOwner: null, claimExpiresAt: null,
     nextAttemptAt: "2026-08-29T19:56:01.000Z", lastError: "provider unavailable", disposition: null, pendingObservation: null,
     dispatchEnabled: true, shouldWake: false, privilegedIngressNonce: "c".repeat(64), privilegedProtectiveAction: {
-      action: "sabnzbd.pause", actionReceipt: "sabnzbd:pause:2026-08-29", transitionId: "spend-pause:2026-08-29:verified", critical: true,
+      action: "downloads.pause", actionReceipt: "downloads:pause:2026-08-29", transitionId: "spend-pause:2026-08-29:verified", critical: true,
       createdAt: "2026-08-29T19:55:00.000Z", expiresAt: "2099-01-01T00:00:00.000Z", verification: { verified: true, digest: "d".repeat(64), observedAt: "2026-08-29T19:55:01.000Z" },
     },
   }, null, 2)}\n`)
@@ -180,15 +160,29 @@ function writeEligibleFailsafeRecord(eventRoot: string): string {
 }
 
 describe("Telegram sense", () => {
-  useButlerProduct()
-  it("activates the required-read obligation for the exact authorized storage-and-shrink owner story", async () => {
+  useSampleProduct({
+    senses: { telegram: { ...sampleProduct.senses!.telegram!, turnContracts, presentOwnerReply, openGateway: async () => { throw new Error("these tests pass their own transport") } } },
+    acceptance: { marker: () => null, runApproved: (_approval, operation) => operation(), telegram: acceptance },
+  })
+  beforeEach(() => {
+    recordedTurns.length = 0
+    recordTurn.mockReset().mockImplementation(async (turn) => { recordedTurns.push(turn) })
+    turnContracts.mockReset().mockResolvedValue({ contracts: [] })
+    presentOwnerReply.mockReset().mockImplementation((_agentName, reply) => reply.text)
+  })
+
+  it("holds a turn to the tool calls the product requires for the owner's message", async () => {
     const preparedOptions: any[] = []
-    const advertisedToolNames = ["unraid_get_storage", "sanctuary_get_media_optimization", "settle"]
+    const emptyFallbacks: unknown[] = []
+    turnContracts.mockImplementation(async ({ userMessage }) => userMessage.includes("space") && userMessage.includes("smaller")
+      ? { contracts: [{ names: ["house_status", "house_chore"], retryMessage: "Read the house first." }], emptyResponseFallback: () => "The house is fine." }
+      : { contracts: [] })
+    const advertisedToolNames = ["house_status", "house_chore", "settle"]
     const f = fixture({
-      agentName: "sanctuary",
+      agentName: "caretaker",
       resolveRelationshipAuthorization: vi.fn(async (coordinates: any) => ({
         subject: { friendId: coordinates.friendId, admissionState: "active" },
-        profileId: "sanctuary-owner",
+        profileId: "sample-owner",
         authorizedContextScopes: ["household.status"],
         advertisedToolNames,
         actor: { friendId: coordinates.friendId },
@@ -201,6 +195,7 @@ describe("Telegram sense", () => {
           resolvedContext: {},
           runAgentOptions: { toolContext: { signin: async () => undefined } },
         }))
+        emptyFallbacks.push(options.emptyResponseFallback())
         return { response: "", ponderDeferred: false, deliveries: [], deliveryFailures: [] }
       }),
     })
@@ -209,79 +204,44 @@ describe("Telegram sense", () => {
     await f.getOnMessage()({ updateId: 982, messageId: "983", userId: "42", chatId: "42", text: "How much space is left?" })
 
     expect(preparedOptions[0]).toMatchObject({
-      requiredToolCalls: { names: ["unraid_get_storage", "sanctuary_get_media_optimization"] },
+      requiredToolCalls: { names: ["house_status", "house_chore"] },
       toolContext: { relationshipAuthorization: { advertisedToolNames } },
     })
-    expect(preparedOptions[0].requiredToolCalls.validateRequiredToolResult("unraid_get_storage", "current", {})).toBe(true)
-    expect(preparedOptions[0].requiredToolCalls.validateToolCallBeforeDispatch("unraid_get_storage", {})).toBeUndefined()
-    expect(preparedOptions[0].requiredToolCalls.requiredToolCallsAfterResult("unraid_get_storage", {}, "current")).toEqual([])
+    expect(preparedOptions[0].requiredToolCalls.validateRequiredToolResult("house_status", "current", {})).toBe(true)
+    expect(preparedOptions[0].requiredToolCalls.validateToolCallBeforeDispatch("house_status", {})).toBeUndefined()
+    expect(preparedOptions[0].requiredToolCalls.requiredToolCallsAfterResult("house_status", {}, "current")).toEqual([])
     expect(preparedOptions[0].requiredToolCalls.validateTerminalAnswer("current")).toBeUndefined()
     expect(preparedOptions[1].requiredToolCalls).toBeUndefined()
+    expect(turnContracts).toHaveBeenNthCalledWith(1, {
+      agentName: "caretaker", profileId: "sample-owner", userMessage: "What's using all the space, and can we make it smaller?", advertisedToolNames,
+      activeCares: [], careEvidenceNow: expect.any(Number),
+    })
+    expect(emptyFallbacks).toEqual(["The house is fine.", undefined])
   })
 
-  it("requires a fresh install-state read before answering an explicit owner request", async () => {
+  it("combines the product's contracts into one: each tool once, and every contract's own checks", async () => {
     let prepared: any
-    const advertisedToolNames = ["sanctuary_get_install_state", "settle"]
-    const f = fixture({
-      agentName: "sanctuary",
-      resolveRelationshipAuthorization: vi.fn(async (coordinates: any) => ({
-        subject: { friendId: coordinates.friendId, admissionState: "active" },
-        profileId: "sanctuary-owner",
-        authorizedContextScopes: ["household.status"],
-        advertisedToolNames,
-        actor: { friendId: coordinates.friendId },
-        authorizeTool: vi.fn(async () => ({ allowed: true })),
-      })),
-      runTurn: vi.fn(async (options: any) => {
-        prepared = await options.prepareRunAgentOptions({
-          messages: [],
-          currentUserMessages: [{ role: "user", content: options.userMessage }],
-          resolvedContext: {},
-          runAgentOptions: { toolContext: { signin: async () => undefined } },
-        })
-        return { response: "", ponderDeferred: false, deliveries: [], deliveryFailures: [] }
-      }),
-    })
-
-    await f.getOnMessage()({
-      updateId: 988,
-      messageId: "989",
-      userId: "42",
-      chatId: "42",
-      text: "use sanctuary_get_install_state now. in one compact reply, tell me the runtime package version, packaged bundle version, live bundle version, parity, journal state, ready state, and repair action. don't repeat the answer.",
-    })
-
-    expect(prepared.requiredToolCalls.names).toEqual(["sanctuary_get_install_state"])
-    expect(prepared.requiredToolCalls.validateRequiredToolResult("sanctuary_get_install_state", JSON.stringify({
-      ok: true,
-      data: {
-        runtimePackageVersion: "0.1.0-alpha.805",
-        packagedBundleVersion: "0.1.0-alpha.805",
-        liveBundleVersion: "0.1.0-alpha.805",
-        parity: "exact",
-        mismatchCodes: [],
-        journalState: "absent",
-        ready: true,
-        repair: { actor: "none", action: "none" },
-      },
-    }), {})).toBe(true)
-    expect(prepared.requiredToolCalls.validateTerminalAnswer("Runtime 0.1.0-alpha.799, packaged 0.1.0-alpha.799, live 0.1.0-alpha.799, parity exact, journal absent, ready true, repair none.")).toMatch(/fresh install-state result/iu)
-    expect(prepared.requiredToolCalls.validateTerminalAnswer("Runtime 0.1.0-alpha.805, packaged 0.1.0-alpha.805, live 0.1.0-alpha.805, parity exact, journal absent, ready true, repair none.")).toBeUndefined()
-  })
-
-  it("composes whole-status reads with stale Docker Care verification without duplicate notification reads", async () => {
-    let prepared: any
-    const advertisedToolNames = ["query_active_work", "query_cares", "unraid_get_system", "unraid_list_containers", "unraid_get_storage", "unraid_get_notifications", "sanctuary_get_download_queue", "care_manage", "settle"]
+    const advertisedToolNames = ["query_cares", "house_status", "house_chore", "care_manage", "settle"]
     const staleCare = {
-      id: "care-docker", label: "stale", why: "stale", kind: "system", status: "active", salience: "critical", steward: "mine",
+      id: "care-house", label: "stale", why: "stale", kind: "system", status: "active", salience: "critical", steward: "mine",
       relatedFriendIds: [], relatedAgentIds: [], relatedObligationIds: [], relatedEpisodeIds: [], currentRisk: "stale", nextCheckAt: "2026-09-01T07:45:00.000Z",
-      incidentBindings: [{ source: "sanctuary-health::Docker_critical_image_disk_utilization", incidentKey: "docker-image-disk-100pct-20260831T1427Z", classifiedRevision: "a".repeat(64) }],
+      incidentBindings: [{ source: "house-health::Docker_critical_image_disk_utilization", incidentKey: "docker-image-disk-100pct-20260831T1427Z", classifiedRevision: "a".repeat(64) }],
       createdAt: "2026-08-31T14:27:00.000Z", updatedAt: "2026-09-01T07:40:00.000Z",
     }
+    const status: ProductRequiredToolCalls = { names: ["query_cares", "house_status"], retryMessage: "Read the house's status." }
+    const care: ProductRequiredToolCalls = {
+      names: ["house_status", "house_chore"],
+      retryMessage: "Check the stale care.",
+      validateRequiredToolResult: (_name, result) => result !== "stale",
+      validateToolCallBeforeDispatch: (name) => name === "care_manage" ? "Read house_chore before changing the care." : undefined,
+      requiredToolCallsAfterResult: (name, _args, result) => name === "house_chore" && result === "active" ? ["care_manage"] : [],
+      validateTerminalAnswer: (answer) => answer.includes("resolved") ? "The care is not resolved." : undefined,
+    }
+    turnContracts.mockResolvedValue({ contracts: [status, care] })
     const f = fixture({
-      agentName: "sanctuary",
+      agentName: "caretaker",
       resolveRelationshipAuthorization: vi.fn(async (coordinates: any) => ({
-        subject: { friendId: coordinates.friendId, admissionState: "active" }, profileId: "sanctuary-owner", authorizedContextScopes: ["household.status"], advertisedToolNames,
+        subject: { friendId: coordinates.friendId, admissionState: "active" }, profileId: "sample-owner", authorizedContextScopes: ["household.status"], advertisedToolNames,
         actor: { friendId: coordinates.friendId }, authorizeTool: vi.fn(async () => ({ allowed: true })),
       })),
       runTurn: vi.fn(async (options: any) => {
@@ -295,33 +255,39 @@ describe("Telegram sense", () => {
 
     await f.getOnMessage()({ updateId: 986, messageId: "987", userId: "42", chatId: "42", text: "Everything good?" })
 
-    expect(prepared.requiredToolCalls.names).toEqual(["query_active_work", "query_cares", "unraid_get_system", "unraid_list_containers", "unraid_get_storage", "unraid_get_notifications", "sanctuary_get_download_queue"])
-    expect(prepared.requiredToolCalls.names.filter((name: string) => name === "unraid_get_notifications")).toHaveLength(1)
-    expect(prepared.requiredToolCalls.validateToolCallBeforeDispatch("care_manage", { action: "resolve", id: staleCare.id })).toMatch(/notifications/iu)
-    expect(prepared.requiredToolCalls.validateTerminalAnswer("Docker image utilization needs a fresh check.")).toBeUndefined()
-    const notifications = JSON.stringify({ ok: true, data: { truncated: false, unacknowledged: [{
-      id: "docker-active", createdAt: "2026-09-01T07:55:00.000Z", severity: "warning",
-      title: "Docker image disk utilization high", summary: "Docker image disk is critically high", degraded: false,
-    }] } })
-    expect(prepared.requiredToolCalls.validateRequiredToolResult("unraid_get_notifications", notifications, {})).toBe(true)
-    expect(prepared.requiredToolCalls.requiredToolCallsAfterResult("unraid_get_notifications", {}, notifications)).toEqual(["care_manage"])
-    expect(prepared.requiredToolCalls.validateRequiredToolResult("other", "{}", {})).toBe(true)
-    expect(prepared.requiredToolCalls.validateTerminalAnswer("Everything else is currently healthy. A fresh Unraid notification reports high Docker image disk utilization.")).toBeUndefined()
-    expect(prepared.requiredToolCalls.retryMessage).toContain('"action":"upsert_incident"')
+    const required = prepared.requiredToolCalls
+    expect(required.names).toEqual(["query_cares", "house_status", "house_chore"])
+    expect(required.requireSuccessfulResults).toBe(true)
+    expect(required.retryMessage).toBe("Read the house's status. Check the stale care.")
+    expect(turnContracts).toHaveBeenCalledWith(expect.objectContaining({ activeCares: [staleCare], careEvidenceNow: Date.parse("2026-09-01T08:00:00.000Z") }))
+    expect(required.validateToolCallBeforeDispatch("care_manage", {})).toBe("Read house_chore before changing the care.")
+    expect(required.validateToolCallBeforeDispatch("house_status", {})).toBeUndefined()
+    expect(required.validateTerminalAnswer("It is resolved.")).toBe("The care is not resolved.")
+    expect(required.validateTerminalAnswer("It needs a fresh check.")).toBeUndefined()
+    // A contract judges only the tools it named, and the ones it added.
+    expect(required.validateRequiredToolResult("house_status", "stale", {})).toBe(false)
+    expect(required.validateRequiredToolResult("query_cares", "stale", {})).toBe(true)
+    expect(required.validateRequiredToolResult("care_manage", "stale", {})).toBe(true)
+    expect(required.requiredToolCallsAfterResult("query_cares", {}, "active")).toEqual([])
+    expect(required.requiredToolCallsAfterResult("house_chore", {}, "active")).toEqual(["care_manage"])
+    expect(required.validateRequiredToolResult("care_manage", "stale", {})).toBe(false)
   })
 
   it.each([
-    ["sanctuary", "sanctuary-household"],
-    ["other-agent", "sanctuary-owner"],
-  ])("does not activate the storage obligation for agent %s with profile %s", async (agentName, profileId) => {
+    ["caretaker", "sample-household"],
+    ["other-agent", "sample-owner"],
+  ])("requires nothing the product's contracts don't ask of agent %s with profile %s", async (agentName, profileId) => {
     const preparedOptions: any[] = []
+    turnContracts.mockImplementation(async (input) => ({
+      contracts: input.profileId === "sample-owner" ? [{ names: ["house_status"], retryMessage: "Read the house first." }] : [],
+    }))
     const f = fixture({
       agentName,
       resolveRelationshipAuthorization: vi.fn(async (coordinates: any) => ({
         subject: { friendId: coordinates.friendId, admissionState: "active" },
         profileId,
         authorizedContextScopes: ["household.status"],
-        advertisedToolNames: ["unraid_get_storage", "sanctuary_get_media_optimization", "settle"],
+        advertisedToolNames: ["house_status", "house_chore", "settle"],
         actor: { friendId: coordinates.friendId },
         authorizeTool: vi.fn(async () => ({ allowed: true })),
       })),
@@ -339,45 +305,32 @@ describe("Telegram sense", () => {
     await f.getOnMessage()({ updateId: 984, messageId: "985", userId: "42", chatId: "42", text: "What's using all the space, and can we make it smaller?" })
 
     expect(preparedOptions[0].requiredToolCalls).toBeUndefined()
+    expect(turnContracts).toHaveBeenCalledTimes(agentName === "caretaker" ? 1 : 0)
   })
 
-  it("turns the exact exhausted-credit live evidence into one household download reply", async () => {
-    const queueError = "SAB queue verification credential is unavailable"
-    const rawNotification = "Astraweb prepaid credit exhausted. Usenet indexer has been disabled."
-    const sanctuary = {
-      getDownloadQueue: vi.fn(async () => { throw new Error(queueError) }),
-      getNotifications: vi.fn(async () => ({ notifications: [rawNotification, rawNotification] })),
-    }
-    const noisyDraft = "Astraweb prepaid credit is exhausted, and the SABnzbd auth-check failed. Sonarr/Radarr and Deluge are now producing dead-letter events. Usenet indexer has been disabled. Top up at https://www.astraweb.com/login. Should I keep watching, or will you top it up?"
-    const canonical = "Downloads are paused to protect your prepaid credit. Top it up here: https://www.astraweb.com/login. Tell me when you’re done, and I’ll resume downloads and verify one finishes. Or tell me a reminder time, like “tomorrow at 9.”"
-    const runTurn = vi.fn(async (options: any) => {
-      const queueTool = resolveToolDefinition("sanctuary_get_download_queue")!
-      const notificationTool = resolveToolDefinition("unraid_get_notifications")!
-      await expect(queueTool.handler({}, { sanctuary } as any)).rejects.toThrow(queueError)
-      expect(JSON.parse(await notificationTool.handler({}, { sanctuary } as any))).toEqual({ notifications: [rawNotification, rawNotification] })
-      await options.deliverySink.onDelivery({ kind: "settle", text: noisyDraft })
-      return { response: noisyDraft, ponderDeferred: false, deliveries: [{ kind: "settle", text: noisyDraft }], deliveryFailures: [] }
+  it("sends the owner the product's presentation of the agent's reply, and tells the product what it answers", async () => {
+    const draft = "The queue is stuck, and the indexer's auth check failed."
+    presentOwnerReply.mockReturnValue("Downloads are paused.")
+    const f = fixture({
+      agentName: "caretaker",
+      runTurn: vi.fn(async (options: any) => {
+        await options.deliverySink.onDelivery({ kind: "settle", text: draft })
+        return { response: draft, ponderDeferred: false, deliveries: [{ kind: "settle", text: draft }], deliveryFailures: [] }
+      }),
     })
-    const f = fixture({ agentName: "sanctuary", runTurn })
 
-    await f.getOnMessage()({ updateId: 759, messageId: "760", userId: "42", chatId: "42", text: "Why aren't my shows downloading?" })
+    await f.getOnMessage()({ updateId: 759, messageId: "760", userId: "42", chatId: "42", text: " Why aren't my shows downloading? " })
 
-    expect(sanctuary.getDownloadQueue).toHaveBeenCalledOnce()
-    expect(sanctuary.getNotifications).toHaveBeenCalledOnce()
-    expect(f.api.request).toHaveBeenCalledWith("sendMessage", expect.objectContaining({ text: canonical }), undefined)
-    const sent = JSON.stringify((f.api.request as any).mock.calls)
-    expect(sent).not.toMatch(/SABnzbd|Sonarr|Radarr|Deluge|auth-check|dead-letter|indexer has been disabled|keep watching/iu)
+    expect(presentOwnerReply).toHaveBeenCalledWith("caretaker", { request: "why aren't my shows downloading?", text: draft })
+    expect(f.api.request).toHaveBeenCalledWith("sendMessage", expect.objectContaining({ text: "Downloads are paused." }), undefined)
+    expect(JSON.stringify(sent(f.api.request))).not.toContain("auth check")
   })
 
   it.each([
-    ["another agent", "slugger", "Why aren't my shows downloading?", "Credit is exhausted. Top up at https://www.astraweb.com/login."],
-    ["another question", "sanctuary", "What is Astraweb?", "Credit is exhausted. Top up at https://www.astraweb.com/login."],
-    ["no locked link", "sanctuary", "Why aren't my shows downloading?", "The prepaid credit appears exhausted."],
-    ["no credit conclusion", "sanctuary", "Why aren't my shows downloading?", "Your account is at https://www.astraweb.com/login."],
-    ["healthy credit", "sanctuary", "Why aren't my shows downloading?", "Your credit is healthy; manage it at https://www.astraweb.com/login."],
-    ["no credit problem", "sanctuary", "Why aren't my shows downloading?", "There is no credit problem; manage it at https://www.astraweb.com/login."],
-    ["credit not empty", "sanctuary", "Why aren't my shows downloading?", "Your credit is not empty; manage it at https://www.astraweb.com/login."],
-  ])("passes through download-adjacent replies for %s", async (_label, agentName, userMessage, reply) => {
+    ["another agent's reply, without asking the product", "slugger"],
+    ["a reply the product leaves alone", "caretaker"],
+  ])("sends %s unchanged", async (_label, agentName) => {
+    const reply = "Your shows are on their way."
     const f = fixture({
       agentName,
       runTurn: vi.fn(async (options: any) => {
@@ -386,24 +339,10 @@ describe("Telegram sense", () => {
       }),
     })
 
-    await f.getOnMessage()({ updateId: 761, messageId: "762", userId: "42", chatId: "42", text: userMessage })
+    await f.getOnMessage()({ updateId: 761, messageId: "762", userId: "42", chatId: "42", text: "Why aren't my shows downloading?" })
 
     expect(f.api.request).toHaveBeenCalledWith("sendMessage", expect.objectContaining({ text: reply }), undefined)
-  })
-
-  it("preserves a compliant personality-bearing answer to the exact download question", async () => {
-    const reply = "Small household drama: downloads are paused to protect your prepaid credit. Top up here: https://www.astraweb.com/login. Tell me when you’re done; I’ll resume downloads and verify a download finishes. If later is better, tell me a reminder time—“tomorrow at 9” works."
-    const f = fixture({
-      agentName: "sanctuary",
-      runTurn: vi.fn(async (options: any) => {
-        await options.deliverySink.onDelivery({ kind: "settle", text: reply })
-        return { response: reply, ponderDeferred: false, deliveries: [{ kind: "settle", text: reply }], deliveryFailures: [] }
-      }),
-    })
-
-    await f.getOnMessage()({ updateId: 763, messageId: "764", userId: "42", chatId: "42", text: "Why aren't my shows downloading?" })
-
-    expect(f.api.request).toHaveBeenCalledWith("sendMessage", expect.objectContaining({ text: reply }), undefined)
+    expect(presentOwnerReply).toHaveBeenCalledTimes(agentName === "caretaker" ? 1 : 0)
   })
 
   it("derives one canonical opaque subject from bot, user, and chat identity", () => {
@@ -415,14 +354,14 @@ describe("Telegram sense", () => {
     expect(opaqueTelegramSubject(identityKey, "bot-a", "42", "45")).not.toBe(baseline)
   })
 
-  it("selects an explicit tokenless Sanctuary authority transport without changing direct agents", async () => {
+  it("selects an explicit tokenless authority transport without changing direct agents", async () => {
     const api = { request: vi.fn(), stop: vi.fn() }
     const settleTransport = vi.fn(async () => undefined)
     const metadataForUpdate = vi.fn(() => null)
     let pollOptions: any
     const app = createTelegramSenseApp({
-      ownerSession: butlerOwnerSession,
-      agentName: "sanctuary",
+      ownerSession: sampleOwnerSession,
+      agentName: "caretaker",
       credentials: { botId: "777", authorizedUserId: "42", authorizedChatId: "42" },
       authorityTransport: { api, settleTransport, downloadFile: vi.fn(), admitChat: vi.fn(), revokeChat: vi.fn(), metadataForUpdate },
       identityKey: "k".repeat(43),
@@ -443,14 +382,14 @@ describe("Telegram sense", () => {
     expect(api.stop).toHaveBeenCalledOnce()
 
     expect(() => createTelegramSenseApp({
-      ownerSession: butlerOwnerSession,
-      agentName: "sanctuary",
+      ownerSession: sampleOwnerSession,
+      agentName: "caretaker",
       credentials: { authorizedUserId: "42", authorizedChatId: "42" },
       identityKey: "k".repeat(43),
     })).toThrow(/gateway transport/u)
     expect(() => createTelegramSenseApp({
-      ownerSession: butlerOwnerSession,
-      agentName: "sanctuary",
+      ownerSession: sampleOwnerSession,
+      agentName: "caretaker",
       credentials: { botToken: "resident-secret", botId: "777", authorizedUserId: "42", authorizedChatId: "42" },
       authorityTransport: { api, settleTransport, downloadFile: vi.fn(), admitChat: vi.fn(), revokeChat: vi.fn(), metadataForUpdate: vi.fn(() => null) },
       identityKey: "k".repeat(43),
@@ -463,13 +402,15 @@ describe("Telegram sense", () => {
     })).toThrow(/product opens no gateway/u)
   })
 
-  it("rejects unsupported receipt MAC values and invalid acceptance scenario handles", () => {
-    expect(butlerTelegramReceiptMac("k".repeat(43), { omitted: undefined }))
-      .toBe(butlerTelegramReceiptMac("k".repeat(43), {}))
-    expect(() => butlerTelegramReceiptMac("k".repeat(43), { unsupported: () => undefined })).toThrow("unsupported value")
+  it("signs evidence over one canonical form and refuses a value it can't write", () => {
+    expect(canonicalEvidenceJson({ b: [1, { d: null, c: "x" }], a: true, omitted: undefined })).toBe('{"a":true,"b":[1,{"c":"x","d":null}]}')
+    expect(() => canonicalEvidenceJson({ unsupported: () => undefined })).toThrow("unsupported value")
+  })
+
+  it("rejects an invalid acceptance scenario handle", () => {
     expect(() => createTelegramSenseApp({
-      ownerSession: butlerOwnerSession,
-      agentName: "sanctuary", credentials: { botToken: "test-token", authorizedUserId: "42", authorizedChatId: "42" },
+      ownerSession: sampleOwnerSession,
+      agentName: "caretaker", credentials: { botToken: "test-token", authorizedUserId: "42", authorizedChatId: "42" },
       identityKey: "k".repeat(43), _agentRoot: fs.mkdtempSync(path.join(os.tmpdir(), "telegram-invalid-marker-")), productContext: {} as never,
       acceptanceMarker: () => ({ scenarioHandleDigest: "invalid" }),
     })).toThrow("scenario handle is invalid")
@@ -480,8 +421,8 @@ describe("Telegram sense", () => {
     let marker: { scenarioHandleDigest: string; label?: string } | null = null
     let acceptanceEventMeta!: (update: any, distinct: boolean) => Record<string, unknown>
     const app = createTelegramSenseApp({
-      ownerSession: butlerOwnerSession,
-      agentName: "sanctuary", credentials: { botToken: "test-token", authorizedUserId: "42", authorizedChatId: "42" },
+      ownerSession: sampleOwnerSession,
+      agentName: "caretaker", credentials: { botToken: "test-token", authorizedUserId: "42", authorizedChatId: "42" },
       identityKey: "k".repeat(43), _agentRoot: root, productContext: {} as never, acceptanceMarker: () => marker,
       migrateIdentity: async () => undefined, api: { request: vi.fn(async () => ({ message_id: 71 })), stop: vi.fn() }, offsetStore: { load: () => 0, save: vi.fn() },
       createLongPoll: (options) => { acceptanceEventMeta = options.acceptanceEventMeta!; return { pollOnce: vi.fn(), run: vi.fn(), stop: vi.fn() } },
@@ -498,7 +439,7 @@ describe("Telegram sense", () => {
       expect(acceptanceEventMeta({ callback_query: { message: { message_id: 7 } } }, false)).toEqual({ scenarioHandleDigest: marker.scenarioHandleDigest })
       expect(acceptanceEventMeta({ update_id: 1, message: { message_id: 7, from: { id: 42 } } }, false)).toMatchObject({ senderDistinct: false, scenarioHandleDigest: marker.scenarioHandleDigest })
       expect(() => acceptanceEventMeta({ update_id: 1, message: { message_id: 7, from: { id: 99 } } }, false)).toThrow("classification mismatch")
-      marker = { scenarioHandleDigest: "b".repeat(64), label: "unit-16d-whats-up" }
+      marker = { scenarioHandleDigest: "b".repeat(64), label: "whats-up" }
       expect(acceptanceEventMeta({ update_id: 2, message: { message_id: 8, from: { id: 99 } } }, true)).toMatchObject({ senderDistinct: true })
       await app.sendProactive("activate owner")
       expect(acceptanceEventMeta(undefined, false)).toMatchObject({ acceptanceAuditOwnerDigest: expect.any(String) })
@@ -520,22 +461,22 @@ describe("Telegram sense", () => {
     void app.stop()
   })
 
-  it("keeps default Sanctuary useful without a marker and dynamically acquires audit ownership when one appears", async () => {
-    const root = fs.mkdtempSync(path.join(os.tmpdir(), "telegram-normal-sanctuary-"))
+  it("keeps the product agent useful without a marker and dynamically acquires audit ownership when one appears", async () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "telegram-normal-product-"))
     let marker: { scenarioHandleDigest: string } | null = null
     let onMessage!: (message: TelegramInboundMessage) => Promise<void>
     const api: TelegramBotApi = { request: vi.fn(async () => ({ message_id: 71 })), stop: vi.fn() }
     const run = vi.fn(async (options: any) => {
-      await options.deliverySink.onDelivery({ kind: "settle", text: "Sanctuary is healthy." })
-      return { response: "Sanctuary is healthy.", ponderDeferred: false, deliveries: [], deliveryFailures: [] }
+      await options.deliverySink.onDelivery({ kind: "settle", text: "The house is healthy." })
+      return { response: "The house is healthy.", ponderDeferred: false, deliveries: [], deliveryFailures: [] }
     })
     const approvalRuntime = {
       transport: { sendApproval: vi.fn(), handleUpdate: vi.fn(), recoverDecisionAttempt: vi.fn(), reconcileExpired: vi.fn(), terminalizeOrphaned: vi.fn(), terminalizeRecovered: vi.fn(), listPendingDeliveries: vi.fn(() => []) },
       coordinator: vi.fn(), recover: vi.fn(), close: vi.fn(),
     }
     const app = createTelegramSenseApp({
-      ownerSession: butlerOwnerSession,
-      agentName: "sanctuary",
+      ownerSession: sampleOwnerSession,
+      agentName: "caretaker",
       credentials: { botToken: "test-token", authorizedUserId: "42", authorizedChatId: "42" },
       identityKey: "k".repeat(43),
       _agentRoot: root,
@@ -551,7 +492,7 @@ describe("Telegram sense", () => {
     })
     try {
       await onMessage({ updateId: 1, messageId: "2", userId: "42", chatId: "42", text: "hello" })
-      expect(api.request).toHaveBeenCalledWith("sendMessage", { chat_id: "42", text: "Sanctuary is healthy.", parse_mode: "HTML" }, undefined)
+      expect(api.request).toHaveBeenCalledWith("sendMessage", { chat_id: "42", text: "The house is healthy.", parse_mode: "HTML" }, undefined)
       expect(fs.existsSync(path.join(root, TELEGRAM_ACCEPTANCE_AUDIT_RELATIVE_PATH))).toBe(false)
       marker = { scenarioHandleDigest: "a".repeat(64) }
       await onMessage({ updateId: 3, messageId: "4", userId: "42", chatId: "42", text: "hello again" })
@@ -603,8 +544,8 @@ describe("Telegram sense", () => {
       coordinator: vi.fn(), recover: vi.fn(), close: vi.fn(),
     }
     const app = createTelegramSenseApp({
-      ownerSession: butlerOwnerSession,
-      agentName: "sanctuary",
+      ownerSession: sampleOwnerSession,
+      agentName: "caretaker",
       credentials: { botToken: "test-token", authorizedUserId: "42", authorizedChatId: "42" },
       identityKey: "k".repeat(43), _agentRoot: root, acceptanceReceiptRoot: root,
       productContext: {} as never,
@@ -640,8 +581,8 @@ describe("Telegram sense", () => {
       coordinator: vi.fn(), recover: vi.fn(), close: vi.fn(),
     }
     const app = createTelegramSenseApp({
-      ownerSession: butlerOwnerSession,
-      agentName: "sanctuary",
+      ownerSession: sampleOwnerSession,
+      agentName: "caretaker",
       credentials: { botToken: "test-token", authorizedUserId: "42", authorizedChatId: "42" },
       identityKey: "k".repeat(43), _agentRoot: root, acceptanceReceiptRoot: root,
       productContext: {} as never, acceptanceMarker: () => marker, migrateIdentity: async () => undefined,
@@ -681,8 +622,8 @@ describe("Telegram sense", () => {
       coordinator: vi.fn(), recover: vi.fn(), close: vi.fn(),
     }
     const app = createTelegramSenseApp({
-      ownerSession: butlerOwnerSession,
-      agentName: "sanctuary",
+      ownerSession: sampleOwnerSession,
+      agentName: "caretaker",
       credentials: { botToken: "test-token", authorizedUserId: "42", authorizedChatId: "42" },
       identityKey: "k".repeat(43), _agentRoot: root, acceptanceReceiptRoot: root,
       productContext: {} as never,
@@ -711,8 +652,8 @@ describe("Telegram sense", () => {
     const released = vi.fn()
     const apps: ReturnType<typeof createTelegramSenseApp>[] = []
     const create = (identityKey: string, scenario = scenarioHandleDigest) => createTelegramSenseApp({
-      ownerSession: butlerOwnerSession,
-      agentName: "sanctuary",
+      ownerSession: sampleOwnerSession,
+      agentName: "caretaker",
       credentials: { botToken: "test-token", authorizedUserId: "42", authorizedChatId: "42" },
       identityKey, _agentRoot: root, acceptanceReceiptRoot: root, productContext: {} as never,
       acceptanceMarker: () => ({ scenarioHandleDigest: scenario }), migrateIdentity: async () => undefined,
@@ -745,8 +686,8 @@ describe("Telegram sense", () => {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), "telegram-event-scenario-drift-"))
     const identityKey = "k".repeat(43)
     const app = createTelegramSenseApp({
-      ownerSession: butlerOwnerSession,
-      agentName: "sanctuary", credentials: { botToken: "test-token", authorizedUserId: "42", authorizedChatId: "42" },
+      ownerSession: sampleOwnerSession,
+      agentName: "caretaker", credentials: { botToken: "test-token", authorizedUserId: "42", authorizedChatId: "42" },
       identityKey, _agentRoot: root, acceptanceReceiptRoot: root, productContext: {} as never,
       acceptanceMarker: () => ({ scenarioHandleDigest: "a".repeat(64) }), migrateIdentity: async () => undefined,
       api: { request: vi.fn(), stop: vi.fn() }, offsetStore: { load: () => 0, save: vi.fn() },
@@ -760,7 +701,7 @@ describe("Telegram sense", () => {
     const logger = createLogger({ level: "info", sinks: [() => undefined] })
     logger.info({
       event: "senses.telegram_turn_start", component: "senses", message: "wrong scenario", trace_id: "trace",
-      meta: { acceptanceAuditOwnerDigest: telegramAcceptanceAuditOwnerDigest(identityKey, "sanctuary", root), scenarioHandleDigest: "b".repeat(64) },
+      meta: { acceptanceAuditOwnerDigest: telegramAcceptanceAuditOwnerDigest(identityKey, "caretaker", root), scenarioHandleDigest: "b".repeat(64) },
     })
     await expect(app.stop()).rejects.toThrow("Telegram sense cleanup failed")
     fs.rmSync(root, { recursive: true, force: true })
@@ -775,8 +716,8 @@ describe("Telegram sense", () => {
       coordinator: vi.fn(), recover: vi.fn(), close: vi.fn(),
     }
     const app = createTelegramSenseApp({
-      ownerSession: butlerOwnerSession,
-      agentName: "sanctuary",
+      ownerSession: sampleOwnerSession,
+      agentName: "caretaker",
       credentials: { botToken: "test-token", authorizedUserId: "42", authorizedChatId: "42" },
       identityKey: "k".repeat(43), _agentRoot: root, acceptanceReceiptRoot: root,
       productContext: {} as never, acceptanceMarker: () => marker, migrateIdentity: async () => undefined,
@@ -820,8 +761,8 @@ describe("Telegram sense", () => {
     const door = { start: vi.fn(async () => undefined), stop: vi.fn(async () => undefined) }
     const createDoor = vi.fn(() => door)
     const app = createTelegramSenseApp({
-      ownerSession: butlerOwnerSession,
-      agentName: "sanctuary",
+      ownerSession: sampleOwnerSession,
+      agentName: "caretaker",
       credentials: { botToken: "test-token", authorizedUserId: "42", authorizedChatId: "42" },
       identityKey: "k".repeat(43), _agentRoot: root, acceptanceReceiptRoot: root,
       productContext: {} as never, migrateIdentity: async () => undefined,
@@ -832,7 +773,7 @@ describe("Telegram sense", () => {
       _createApprovalRelayDoor: createDoor as never,
     })
     try {
-      expect(createDoor).toHaveBeenCalledWith({ agentName: "sanctuary", agentRoot: root, runtime: approvalRuntime })
+      expect(createDoor).toHaveBeenCalledWith({ agentName: "caretaker", agentRoot: root, runtime: approvalRuntime })
       await app.run(new AbortController().signal)
       expect(door.start).toHaveBeenCalledOnce()
       expect(door.stop).toHaveBeenCalled()
@@ -860,8 +801,8 @@ describe("Telegram sense", () => {
       close: vi.fn(),
     }
     const app = createTelegramSenseApp({
-      ownerSession: butlerOwnerSession,
-      agentName: "sanctuary", credentials: { botToken: "test-token", authorizedUserId: "42", authorizedChatId: "42" },
+      ownerSession: sampleOwnerSession,
+      agentName: "caretaker", credentials: { botToken: "test-token", authorizedUserId: "42", authorizedChatId: "42" },
       identityKey, _agentRoot: root, productContext: {} as never, acceptanceReceiptRoot: root, acceptanceMarker: () => ({ scenarioHandleDigest }),
       migrateIdentity: async () => undefined, api: { request: vi.fn(), stop: vi.fn() }, offsetStore: { load: () => 0, save: vi.fn() },
       createLongPoll: () => ({ pollOnce: vi.fn(), run: vi.fn(), stop: vi.fn() }), approvalRuntime: approvalRuntime as never,
@@ -893,8 +834,8 @@ describe("Telegram sense", () => {
       coordinator: vi.fn(), recover: vi.fn(), close: vi.fn(),
     }
     const app = createTelegramSenseApp({
-      ownerSession: butlerOwnerSession,
-      agentName: "sanctuary", credentials: { botToken: "test-token", authorizedUserId: "42", authorizedChatId: "42" },
+      ownerSession: sampleOwnerSession,
+      agentName: "caretaker", credentials: { botToken: "test-token", authorizedUserId: "42", authorizedChatId: "42" },
       identityKey, _agentRoot: root, productContext: {} as never, acceptanceReceiptRoot: root, acceptanceMarker: () => marker,
       migrateIdentity: async () => undefined, api: { request: vi.fn(), stop: vi.fn() }, offsetStore: { load: () => 0, save: vi.fn() },
       createLongPoll: () => ({ pollOnce: vi.fn(), run: vi.fn(() => new Promise<void>((resolve) => { finishPolling = resolve })), stop: vi.fn() }),
@@ -930,8 +871,8 @@ describe("Telegram sense", () => {
       coordinator: vi.fn(), recover: vi.fn(), close: vi.fn(),
     }
     const app = createTelegramSenseApp({
-      ownerSession: butlerOwnerSession,
-      agentName: "sanctuary", credentials: { botToken: "test-token", authorizedUserId: "42", authorizedChatId: "42" },
+      ownerSession: sampleOwnerSession,
+      agentName: "caretaker", credentials: { botToken: "test-token", authorizedUserId: "42", authorizedChatId: "42" },
       identityKey: "k".repeat(43), _agentRoot: root, productContext: {} as never, acceptanceReceiptRoot: root,
       acceptanceMarker: () => ({ scenarioHandleDigest }),
       migrateIdentity: async () => undefined, api: { request: vi.fn(), stop: vi.fn() }, offsetStore: { load: () => 0, save: vi.fn() },
@@ -969,8 +910,8 @@ describe("Telegram sense", () => {
       coordinator: vi.fn(), recover: vi.fn(), close: vi.fn(),
     }
     const app = createTelegramSenseApp({
-      ownerSession: butlerOwnerSession,
-      agentName: "sanctuary", credentials: { botToken: "test-token", authorizedUserId: "42", authorizedChatId: "42" },
+      ownerSession: sampleOwnerSession,
+      agentName: "caretaker", credentials: { botToken: "test-token", authorizedUserId: "42", authorizedChatId: "42" },
       identityKey: "k".repeat(43), _agentRoot: root, productContext: {} as never, acceptanceMarker: () => null,
       migrateIdentity: async () => undefined, api: { request: vi.fn(), stop: vi.fn() }, offsetStore: { load: () => 0, save: vi.fn() },
       createLongPoll: () => ({ pollOnce: vi.fn(), run: vi.fn(), stop: vi.fn() }),
@@ -993,8 +934,8 @@ describe("Telegram sense", () => {
 
   it("surfaces release-hook failures alone and aggregates them with construction failures", async () => {
     const make = (root: string, failConstruction: boolean) => () => createTelegramSenseApp({
-      ownerSession: butlerOwnerSession,
-      agentName: "sanctuary", credentials: { botToken: "test-token", authorizedUserId: "42", authorizedChatId: "42" },
+      ownerSession: sampleOwnerSession,
+      agentName: "caretaker", credentials: { botToken: "test-token", authorizedUserId: "42", authorizedChatId: "42" },
       identityKey: "k".repeat(43), _agentRoot: root, productContext: {} as never,
       acceptanceMarker: () => ({ scenarioHandleDigest: "a".repeat(64) }),
       api: { request: vi.fn(), stop: vi.fn() }, offsetStore: { load: () => 0, save: vi.fn() },
@@ -1023,8 +964,8 @@ describe("Telegram sense", () => {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), "telegram-retirement-errors-"))
     const identityKey = "k".repeat(43)
     const app = createTelegramSenseApp({
-      ownerSession: butlerOwnerSession,
-      agentName: "sanctuary", credentials: { botToken: "test-token", authorizedUserId: "42", authorizedChatId: "42" },
+      ownerSession: sampleOwnerSession,
+      agentName: "caretaker", credentials: { botToken: "test-token", authorizedUserId: "42", authorizedChatId: "42" },
       identityKey, _agentRoot: root, acceptanceReceiptRoot: root, productContext: {} as never,
       acceptanceMarker: () => ({ scenarioHandleDigest: "a".repeat(64) }), migrateIdentity: async () => undefined,
       api: { request: vi.fn(), stop: vi.fn() }, offsetStore: { load: () => 0, save: vi.fn() },
@@ -1039,7 +980,7 @@ describe("Telegram sense", () => {
     const logger = createLogger({ level: "info", sinks: [() => undefined] })
     logger.info({
       event: "senses.telegram_turn_start", component: "senses", message: "wrong scenario", trace_id: "trace",
-      meta: { acceptanceAuditOwnerDigest: telegramAcceptanceAuditOwnerDigest(identityKey, "sanctuary", root), scenarioHandleDigest: "b".repeat(64) },
+      meta: { acceptanceAuditOwnerDigest: telegramAcceptanceAuditOwnerDigest(identityKey, "caretaker", root), scenarioHandleDigest: "b".repeat(64) },
     })
     try {
       await expect(app.stop()).rejects.toThrow("Telegram sense cleanup failed")
@@ -1107,7 +1048,7 @@ describe("Telegram sense", () => {
     expect(JSON.parse(fs.readFileSync(path.join(allowed.agentRoot, "state", "telegram", "effects", file), "utf8")).authorizationReceiptId).toBe("actual-send")
   })
 
-  it("records every accepted Telegram chunk as a Butler-authored session artifact", async () => {
+  it("records every accepted Telegram chunk as an agent-authored session artifact", async () => {
     let sessionPath = ""
     const f = fixture({
       runTurn: vi.fn(async (options: any) => {
@@ -1255,44 +1196,33 @@ describe("Telegram sense", () => {
     expect(f.runTurn).toHaveBeenLastCalledWith(expect.objectContaining({ replyingTo: { text: "my note" } }))
   })
 
-  it("persists one HMAC-bound acceptance receipt with observed provider, tool, and delivery counts", async () => {
+  it("answers from the product's grounded facts and hands its acceptance run what the turn did", async () => {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), "telegram-acceptance-receipt-"))
+    const prose = "The model's unconstrained prose must not become the live fact claim."
     const runTurn = vi.fn(async (options: any) => {
-      await options.deliverySink.onDelivery({ kind: "settle", text: "The model's unconstrained prose must not become the live fact claim." })
-      return { response: "The model's unconstrained prose must not become the live fact claim.", ponderDeferred: false, deliveries: [{ kind: "settle", text: "The model's unconstrained prose must not become the live fact claim." }], deliveryFailures: [], providerInvocationCount: 2, toolInvocationCount: 1 }
+      await options.deliverySink.onDelivery({ kind: "settle", text: prose })
+      return { response: prose, ponderDeferred: false, deliveries: [{ kind: "settle", text: prose }], deliveryFailures: [], providerInvocationCount: 2, toolInvocationCount: 1 }
     })
-    const grounding = { serverName: "Sanctuary", unraidVersion: "7.2.3", apiVersion: "4.37.1", arrayState: "STARTED", degraded: false }
-    const groundingHash = createHash("sha256").update(JSON.stringify(grounding)).digest("hex")
-    const runWithToolReceiptCollection = async (operation: () => Promise<unknown>, observer: { toolResultDigests: string[]; toolGroundings?: unknown[] }) => {
-      observer.toolResultDigests.push(HEX_DIGEST)
-      observer.toolGroundings?.push({ toolName: "unraid_get_system", resultDigest: HEX_DIGEST, groundingDigest: groundingHash, sourceIdentityDigest: "9".repeat(64), observedAt: "2026-08-20T16:00:00.000Z", facts: grounding })
-      return { result: await operation(), toolResultDigests: [...observer.toolResultDigests], toolGroundings: [...(observer.toolGroundings ?? [])] }
-    }
-    const f = fixture({ agentName: "sanctuary", acceptanceMarker: () => ({ scenarioHandleDigest: "a".repeat(64), label: "unit-16d-whats-up" }), acceptanceReceiptRoot: root, runTurn, runWithToolReceiptCollection })
+    const marker = { scenarioHandleDigest: HEX_DIGEST, label: "whats-up" }
+    const f = fixture({ agentName: "caretaker", acceptanceMarker: () => marker, acceptanceReceiptRoot: root, runTurn, runWithToolReceiptCollection: collectHouseStatus })
 
-    await f.getOnMessage()({ updateId: 9, messageId: "10", userId: "42", chatId: "42", text: "status" })
+    await f.getOnMessage()({ updateId: 918273, messageId: "817263", userId: "42", chatId: "42", text: "status" })
 
-    const receipt = JSON.parse(fs.readFileSync(path.join(root, "state", "acceptance", "telegram-turns.ndjson"), "utf8"))
-    const v4Digest = (purpose: string, value: string) => telegramEvidenceDigest(RECEIPT_KEY, "v4", purpose, value)
-    const canonicalText = "Sanctuary is running Unraid 7.2.3 with the array STARTED and not degraded."
-    const deliveries = [{ messageIdDigest: v4Digest("delivery", "71"), chunkDigest: v4Digest("chunk", canonicalText), redactedText: canonicalText, utf16Units: canonicalText.length }]
-    expect(receipt).toMatchObject({ schemaVersion: "sanctuary-telegram-turn-receipt-v4", scenarioHandleDigest: "a".repeat(64), status: "success", errorCategory: null, providerInvocationCount: 2, toolInvocationCount: 1, deliveryCount: 1, updateDigest: v4Digest("update", ["9", "10"].join("\0")), sequenceDigest: v4Digest("sequence", "9"), responseDigest: v4Digest("response", JSON.stringify(deliveries)), deliveries, toolGroundings: [{ toolName: "unraid_get_system", resultDigest: HEX_DIGEST, groundingDigest: groundingHash, sourceIdentityDigest: "9".repeat(64), observedAt: "2026-08-20T16:00:00.000Z", facts: grounding }], receiptMac: expect.stringMatching(/^[0-9a-f]{64}$/u) })
-    expect(receipt.receiptMac).toBe(butlerTelegramReceiptMac(RECEIPT_KEY, receipt))
-    expect(f.api.request).toHaveBeenCalledWith("sendMessage", { chat_id: "42", text: canonicalText, parse_mode: "HTML" }, undefined)
-    expect(JSON.stringify(receipt)).not.toContain('"updateId":9')
-    expect(JSON.stringify(receipt)).not.toContain('"messageId":"10"')
+    const text = "house_status: the house is well."
+    expect(f.api.request).toHaveBeenCalledWith("sendMessage", { chat_id: "42", text, parse_mode: "HTML" }, undefined)
+    expect(recordedTurns).toEqual([{
+      marker, agentRoot: root, identityKey: "k".repeat(43), status: "success", errorCategory: null, updateId: 918273, messageId: "817263",
+      deliveries: [{ messageId: 71, text }], redact: expect.any(Function),
+      toolReceipts: { toolResultDigests: [HEX_DIGEST], toolGroundings: [HOUSE_STATUS_GROUNDING] },
+      providerInvocationCount: 2, toolInvocationCount: 1,
+    }])
+    expect(recordedTurns[0]!.redact("test-token sent 918273 and 817263 to the house")).toBe("[REDACTED] sent [REDACTED] and [REDACTED] to the house")
   })
 
-  it("normalizes only canonical grounded query intents and fails closed on multiple model deliveries", async () => {
-    const grounding = { serverName: "Sanctuary", unraidVersion: "7.2.3", apiVersion: "4.37.1", arrayState: "STARTED", degraded: false }
-    const groundingHash = createHash("sha256").update(JSON.stringify(grounding)).digest("hex")
-    const collect = async (operation: () => Promise<unknown>, observer: { toolResultDigests: string[]; toolGroundings?: unknown[] }) => {
-      observer.toolResultDigests.push(HEX_DIGEST)
-      observer.toolGroundings?.push({ toolName: "unraid_get_system", resultDigest: HEX_DIGEST, groundingDigest: groundingHash, sourceIdentityDigest: "9".repeat(64), observedAt: "2026-08-20T16:00:00.000Z", facts: grounding })
-      return { result: await operation(), toolResultDigests: [...observer.toolResultDigests], toolGroundings: [...(observer.toolGroundings ?? [])] }
-    }
-    const ordinary = fixture({ agentName: "sanctuary",
-      runWithToolReceiptCollection: collect,
+  it("grounds only the questions the product names and fails closed on multiple model deliveries", async () => {
+    const ordinary = fixture({ agentName: "caretaker",
+      acceptanceMarker: () => ({ scenarioHandleDigest: "d".repeat(64), label: "whats-up" }),
+      runWithToolReceiptCollection: collectHouseStatus,
       runTurn: async (options: any) => {
         await options.deliverySink.onDelivery({ kind: "settle", text: "Ordinary grounded prose remains under agent control." })
         return { response: "Ordinary grounded prose remains under agent control.", ponderDeferred: false, deliveries: [], deliveryFailures: [] }
@@ -1302,10 +1232,10 @@ describe("Telegram sense", () => {
     expect(ordinary.api.request).toHaveBeenCalledWith("sendMessage", { chat_id: "42", text: "Ordinary grounded prose remains under agent control.", parse_mode: "HTML" }, undefined)
 
     const duplicateRoot = fs.mkdtempSync(path.join(os.tmpdir(), "telegram-grounded-duplicate-"))
-    const duplicate = fixture({ agentName: "sanctuary",
-      acceptanceMarker: () => ({ scenarioHandleDigest: "d".repeat(64), label: "unit-16d-whats-up" }),
+    const duplicate = fixture({ agentName: "caretaker",
+      acceptanceMarker: () => ({ scenarioHandleDigest: "d".repeat(64), label: "whats-up" }),
       acceptanceReceiptRoot: duplicateRoot,
-      runWithToolReceiptCollection: collect,
+      runWithToolReceiptCollection: collectHouseStatus,
       runTurn: async (options: any) => {
         await options.deliverySink.onDelivery({ kind: "settle", text: "first" })
         await options.deliverySink.onDelivery({ kind: "settle", text: "second" })
@@ -1315,28 +1245,23 @@ describe("Telegram sense", () => {
     await duplicate.getOnMessage()({ updateId: 22, messageId: "23", userId: "42", chatId: "42", text: "what's up?" })
     expect(sent(duplicate.api.request)).toHaveLength(1)
     expect(duplicate.api.request).toHaveBeenCalledWith("sendMessage", { chat_id: "42", text: "I couldn't complete that turn. The failure was recorded; please try again.", parse_mode: "HTML" }, undefined)
-    expect(JSON.parse(fs.readFileSync(receiptPath(duplicateRoot), "utf8"))).toMatchObject({ status: "error", deliveryCount: 1 })
+    expect(recordedTurns.at(-1)).toMatchObject({ status: "error", agentRoot: duplicateRoot, deliveries: [{ messageId: 71 }] })
     fs.rmSync(duplicateRoot, { recursive: true, force: true })
   })
 
-  it("grounds the canonical storage intent and contains a missing grounding", async () => {
-    const storage = { array: { state: "STARTED", degraded: false, usedBytes: 8_000_000_000_000, freeBytes: 2_000_000_000_000, usedPercent: 80 }, shares: [], truncated: false }
-    const sessionPath = path.join(fs.mkdtempSync(path.join(os.tmpdir(), "telegram-storage-grounding-")), "session.json")
-    const collect = async (operation: () => Promise<unknown>, observer: { toolResultDigests: string[]; toolGroundings?: unknown[] }) => {
-      observer.toolGroundings?.push({ toolName: "unraid_get_storage", resultDigest: HEX_DIGEST, groundingDigest: createHash("sha256").update(JSON.stringify(storage)).digest("hex"), sourceIdentityDigest: "9".repeat(64), observedAt: "2026-08-20T16:00:00.000Z", facts: storage })
-      return { result: await operation(), toolResultDigests: [], toolGroundings: [...(observer.toolGroundings ?? [])] }
-    }
-    const grounded = fixture({ agentName: "sanctuary",
-      acceptanceMarker: () => ({ scenarioHandleDigest: HEX_DIGEST, label: "unit-16d-1-space" }),
+  it("sends a grounded reply into the recorded session and contains a missing grounding", async () => {
+    const sessionPath = path.join(fs.mkdtempSync(path.join(os.tmpdir(), "telegram-session-grounding-")), "session.json")
+    const grounded = fixture({ agentName: "caretaker",
+      acceptanceMarker: () => ({ scenarioHandleDigest: HEX_DIGEST, label: "whats-up" }),
       acceptanceReceiptRoot: path.dirname(sessionPath),
-      runWithToolReceiptCollection: collect,
+      runWithToolReceiptCollection: collectHouseStatus,
       runTurn: vi.fn(async () => ({ response: "ignored", sessionPath, deliveries: [], deliveryFailures: [], ponderDeferred: false })),
     })
-    await grounded.getOnMessage()({ updateId: 24, messageId: "25", userId: "42", chatId: "42", text: "how much space is left?" })
-    expect(grounded.api.request).toHaveBeenCalledWith("sendMessage", { chat_id: "42", text: "There is 2 TB free and the array is 80% used.", parse_mode: "HTML" }, undefined)
+    await grounded.getOnMessage()({ updateId: 24, messageId: "25", userId: "42", chatId: "42", text: "what's up?" })
+    expect(grounded.api.request).toHaveBeenCalledWith("sendMessage", { chat_id: "42", text: "house_status: the house is well.", parse_mode: "HTML" }, undefined)
 
-    const missing = fixture({ agentName: "sanctuary",
-      acceptanceMarker: () => ({ scenarioHandleDigest: "e".repeat(64), label: "unit-16d-whats-up" }),
+    const missing = fixture({ agentName: "caretaker",
+      acceptanceMarker: () => ({ scenarioHandleDigest: "e".repeat(64), label: "whats-up" }),
       acceptanceReceiptRoot: fs.mkdtempSync(path.join(os.tmpdir(), "telegram-missing-grounding-")),
       runWithToolReceiptCollection: async (operation) => ({ result: await operation(), toolResultDigests: [], toolGroundings: [] }),
       runTurn: vi.fn(async () => ({ response: "ungrounded", deliveries: [], deliveryFailures: [], ponderDeferred: false })),
@@ -1360,216 +1285,21 @@ describe("Telegram sense", () => {
     await f.getOnMessage()({ updateId: 11, messageId: "12", userId: "42", chatId: "42", text: "long" })
 
     expect(sent(api.request)).toHaveLength(2)
-    const receipt = JSON.parse(fs.readFileSync(path.join(root, "state", "acceptance", "telegram-turns.ndjson"), "utf8"))
-    expect(receipt).toMatchObject({ status: "error", errorCategory: "Error", deliveryCount: 1, providerInvocationCount: 1, toolInvocationCount: 1 })
-    expect(receipt.deliveries).toHaveLength(1)
+    expect(recordedTurns).toMatchObject([{ status: "error", errorCategory: "Error", providerInvocationCount: 1, toolInvocationCount: 1 }])
+    expect(recordedTurns[0]!.deliveries).toEqual([{ messageId: 71, text: expect.any(String) }])
   })
 
-  it("does not turn an acceptance receipt write failure into another Telegram reply", async () => {
-    const rootFile = path.join(fs.mkdtempSync(path.join(os.tmpdir(), "telegram-receipt-failure-")), "not-a-directory")
-    fs.writeFileSync(rootFile, "blocked")
-    const f = fixture({ acceptanceMarker: () => ({ scenarioHandleDigest: "c".repeat(64) }), acceptanceReceiptRoot: rootFile })
-    await f.getOnMessage()({ updateId: 13, messageId: "14", userId: "42", chatId: "42", text: "status" })
-    expect(sent(f.api.request)).toHaveLength(1)
-  })
-
-  it.each([
-    ["invalid JSON", "{"],
-    ["primitive row", "null"],
-    ["extra field", JSON.stringify(validTurnReceipt({ extra: true }))],
-    ["array scenario digest", JSON.stringify(validTurnReceipt({ scenarioHandleDigest: [HEX_DIGEST] }))],
-    ["array status", JSON.stringify(validTurnReceipt({ status: ["success"] }))],
-    ["success with an error category", JSON.stringify(validTurnReceipt({ errorCategory: "Error" }))],
-    ["error without an error category", JSON.stringify(validTurnReceipt({ status: "error" }))],
-    ["empty error category", JSON.stringify(validTurnReceipt({ status: "error", errorCategory: "" }))],
-    ["untyped digest", JSON.stringify(validTurnReceipt({ updateDigest: ["1".repeat(64)] }))],
-    ["too many tool result digests", JSON.stringify(validTurnReceipt({ toolResultDigests: Array(101).fill(HEX_DIGEST) }))],
-    ["untyped tool result digest", JSON.stringify(validTurnReceipt({ toolResultDigests: [[HEX_DIGEST]] }))],
-    ["delivery with extra field", JSON.stringify(validTurnReceipt({ deliveryCount: 1, deliveries: [{ messageIdDigest: HEX_DIGEST, chunkDigest: HEX_DIGEST, extra: true }] }))],
-    ["too many deliveries", JSON.stringify(validTurnReceipt({ deliveryCount: 101, deliveries: Array.from({ length: 101 }, () => ({ messageIdDigest: HEX_DIGEST, chunkDigest: HEX_DIGEST })) }))],
-    ["delivery count mismatch", JSON.stringify(validTurnReceipt({ deliveryCount: 1 }))],
-    ["fractional provider count", JSON.stringify(validTurnReceipt({ providerInvocationCount: 1.5 }))],
-    ["excessive tool count", JSON.stringify(validTurnReceipt({ toolInvocationCount: 1_001 }))],
-    ["noncanonical timestamp", JSON.stringify(validTurnReceipt({ completedAt: "2026-08-20" }))],
-    ["oversized row", JSON.stringify(validTurnReceipt({ extra: "x".repeat(17 * 1024) }))],
-  ])("refuses to append after a corrupt existing ledger row: %s", async (_label, corruptRow) => {
-    const root = fs.mkdtempSync(path.join(os.tmpdir(), "telegram-corrupt-ledger-"))
-    writeLedger(root, [corruptRow])
-    const before = fs.readFileSync(receiptPath(root), "utf8")
-    const f = fixture({ acceptanceMarker: () => ({ scenarioHandleDigest: HEX_DIGEST }), acceptanceReceiptRoot: root })
-
-    await f.getOnMessage()({ updateId: 20, messageId: "21", userId: "42", chatId: "42", text: "status" })
-
-    expect(fs.readFileSync(receiptPath(root), "utf8")).toBe(before)
-    expect(sent(f.api.request)).toHaveLength(1)
-  })
-
-  it("validates a newly generated receipt before creating the ledger", async () => {
-    const root = fs.mkdtempSync(path.join(os.tmpdir(), "telegram-invalid-incoming-receipt-"))
-    const f = fixture({
-      acceptanceMarker: (() => ({ scenarioHandleDigest: [HEX_DIGEST] })) as any,
-      acceptanceReceiptRoot: root,
-    })
-
-    await f.getOnMessage()({ updateId: 21, messageId: "22", userId: "42", chatId: "42", text: "status" })
-
-    expect(fs.existsSync(receiptPath(root))).toBe(false)
-    expect(sent(f.api.request)).toHaveLength(1)
-  })
-
-  it("rejects ledgers above both the row-count and aggregate-byte read bounds", async () => {
-    const tooManyRoot = fs.mkdtempSync(path.join(os.tmpdir(), "telegram-too-many-rows-"))
-    writeLedger(tooManyRoot, Array.from({ length: 501 }, () => JSON.stringify(validTurnReceipt())))
-    const tooMany = fixture({ acceptanceMarker: () => ({ scenarioHandleDigest: HEX_DIGEST }), acceptanceReceiptRoot: tooManyRoot })
-    await tooMany.getOnMessage()({ updateId: 22, messageId: "23", userId: "42", chatId: "42", text: "status" })
-    expect(fs.readFileSync(receiptPath(tooManyRoot), "utf8").trim().split("\n")).toHaveLength(501)
-
-    const oversizedRoot = fs.mkdtempSync(path.join(os.tmpdir(), "telegram-oversized-ledger-"))
-    fs.mkdirSync(path.dirname(receiptPath(oversizedRoot)), { recursive: true })
-    fs.writeFileSync(receiptPath(oversizedRoot), "x".repeat(4 * 1024 * 1024 + 1), "utf8")
-    const afterPreReadStat = vi.fn()
-    const oversized = fixture({ acceptanceMarker: () => ({ scenarioHandleDigest: HEX_DIGEST }), acceptanceReceiptRoot: oversizedRoot, afterAcceptanceLedgerPreReadStat: afterPreReadStat })
-    await oversized.getOnMessage()({ updateId: 24, messageId: "25", userId: "42", chatId: "42", text: "status" })
-    expect(fs.statSync(receiptPath(oversizedRoot)).size).toBe(4 * 1024 * 1024 + 1)
-    expect(afterPreReadStat).not.toHaveBeenCalled()
-  })
-
-  it.each(["symbolic link", "directory"])("refuses a non-regular existing ledger: %s", async (kind) => {
-    const root = fs.mkdtempSync(path.join(os.tmpdir(), "telegram-nonregular-ledger-"))
-    fs.mkdirSync(path.dirname(receiptPath(root)), { recursive: true })
-    const target = path.join(root, "target.ndjson")
-    const original = `${JSON.stringify(validTurnReceipt())}\n`
-    if (kind === "symbolic link") {
-      fs.writeFileSync(target, original, "utf8")
-      fs.symlinkSync(target, receiptPath(root))
-    } else {
-      fs.mkdirSync(receiptPath(root))
-    }
-    const f = fixture({ acceptanceMarker: () => ({ scenarioHandleDigest: HEX_DIGEST }), acceptanceReceiptRoot: root })
-
-    await f.getOnMessage()({ updateId: 25, messageId: "26", userId: "42", chatId: "42", text: "status" })
-
-    if (kind === "symbolic link") {
-      expect(fs.lstatSync(receiptPath(root)).isSymbolicLink()).toBe(true)
-      expect(fs.readFileSync(target, "utf8")).toBe(original)
-    } else {
-      expect(fs.statSync(receiptPath(root)).isDirectory()).toBe(true)
-    }
-  })
-
-  it("refuses to append when a regular ledger changes during its bounded read", async () => {
-    const root = fs.mkdtempSync(path.join(os.tmpdir(), "telegram-changing-ledger-"))
-    const original = JSON.stringify(validTurnReceipt({ scenarioHandleDigest: "b".repeat(64) }))
-    const replacement = JSON.stringify(validTurnReceipt({ scenarioHandleDigest: "c".repeat(64) }))
-    expect(replacement).toHaveLength(original.length)
-    writeLedger(root, [original])
-    const f = fixture({
-      acceptanceMarker: () => ({ scenarioHandleDigest: HEX_DIGEST }),
-      acceptanceReceiptRoot: root,
-      afterAcceptanceLedgerPreReadStat: (filePath) => fs.writeFileSync(filePath, `${replacement}\n`, "utf8"),
-    })
-
-    await f.getOnMessage()({ updateId: 27, messageId: "28", userId: "42", chatId: "42", text: "status" })
-
-    expect(fs.readFileSync(receiptPath(root), "utf8")).toBe(`${replacement}\n`)
-  })
-
-  it("refuses to append when a regular ledger is truncated during its bounded read", async () => {
-    const root = fs.mkdtempSync(path.join(os.tmpdir(), "telegram-truncated-ledger-"))
-    writeLedger(root, [JSON.stringify(validTurnReceipt())])
-    const f = fixture({
-      acceptanceMarker: () => ({ scenarioHandleDigest: HEX_DIGEST }),
-      acceptanceReceiptRoot: root,
-      afterAcceptanceLedgerPreReadStat: (filePath) => fs.truncateSync(filePath, 0),
-    })
-
-    await f.getOnMessage()({ updateId: 28, messageId: "29", userId: "42", chatId: "42", text: "status" })
-
-    expect(fs.readFileSync(receiptPath(root), "utf8")).toBe("")
-  })
-
-  it("retains exactly the newest 500 valid receipts", async () => {
-    const root = fs.mkdtempSync(path.join(os.tmpdir(), "telegram-500-ledger-"))
-    const oldestDigest = "b".repeat(64)
-    const rows = [JSON.stringify(validTurnReceipt({ scenarioHandleDigest: oldestDigest }))]
-    rows.push(...Array.from({ length: 499 }, () => JSON.stringify(validTurnReceipt())))
-    writeLedger(root, rows)
-    const f = fixture({ acceptanceMarker: () => ({ scenarioHandleDigest: "c".repeat(64) }), acceptanceReceiptRoot: root })
-
-    await f.getOnMessage()({ updateId: 26, messageId: "27", userId: "42", chatId: "42", text: "status" })
-
-    const ledger = readLedger(root)
-    expect(ledger).toHaveLength(500)
-    expect(ledger.some((row) => row.scenarioHandleDigest === oldestDigest)).toBe(false)
-    expect(ledger.at(-1)?.scenarioHandleDigest).toBe("c".repeat(64))
-  })
-
-  it("trims oldest receipts until the final aggregate remains within four MiB", async () => {
-    const root = fs.mkdtempSync(path.join(os.tmpdir(), "telegram-byte-bound-ledger-"))
-    const delivery = { messageIdDigest: HEX_DIGEST, chunkDigest: HEX_DIGEST }
-    const largeRow = (deliveryCount: number) => JSON.stringify(validTurnReceipt({
-      toolResultDigests: Array(100).fill(HEX_DIGEST),
-      deliveryCount,
-      deliveries: Array.from({ length: deliveryCount }, () => delivery),
-    }))
-    const rows = [JSON.stringify(validTurnReceipt({ scenarioHandleDigest: "b".repeat(64) }))]
-    rows.push(...Array.from({ length: 336 }, () => largeRow(7)))
-    rows.push(...Array.from({ length: 163 }, () => largeRow(6)))
-    writeLedger(root, rows)
-    expect(fs.statSync(receiptPath(root)).size).toBeLessThanOrEqual(4 * 1024 * 1024)
-    const f = fixture({ acceptanceMarker: () => ({ scenarioHandleDigest: "c".repeat(64) }), acceptanceReceiptRoot: root })
-
-    await f.getOnMessage()({ updateId: 28, messageId: "29", userId: "42", chatId: "42", text: "status" })
-
-    expect(fs.statSync(receiptPath(root)).size).toBeLessThanOrEqual(4 * 1024 * 1024)
-    expect(readLedger(root)).toHaveLength(499)
-  })
-
-  it("serializes concurrent receipt appends without losing either turn", async () => {
-    const root = fs.mkdtempSync(path.join(os.tmpdir(), "telegram-concurrent-ledger-"))
-    let messageId = 70
-    const api: TelegramBotApi = { request: vi.fn(async () => ({ message_id: ++messageId })), stop: vi.fn() }
-    const f = fixture({ api, acceptanceMarker: () => ({ scenarioHandleDigest: HEX_DIGEST }), acceptanceReceiptRoot: root })
-
-    await Promise.all([
-      f.getOnMessage()({ updateId: 30, messageId: "31", userId: "42", chatId: "42", text: "first" }),
-      f.getOnMessage()({ updateId: 32, messageId: "33", userId: "42", chatId: "42", text: "second" }),
-    ])
-
-    const ledger = readLedger(root)
-    expect(ledger).toHaveLength(2)
-    expect(new Set(ledger.map((row) => row.updateDigest))).toEqual(new Set([
-      receiptDigest("update", ["30", "31"].join("\0")),
-      receiptDigest("update", ["32", "33"].join("\0")),
-    ]))
-  })
-
-  it("recovers the append queue after a prior persistence failure", async () => {
-    const root = path.join(fs.mkdtempSync(path.join(os.tmpdir(), "telegram-ledger-recovery-")), "blocked")
-    fs.writeFileSync(root, "not a directory")
-    const f = fixture({ acceptanceMarker: () => ({ scenarioHandleDigest: HEX_DIGEST }), acceptanceReceiptRoot: root })
-    await f.getOnMessage()({ updateId: 34, messageId: "35", userId: "42", chatId: "42", text: "first" })
-    fs.unlinkSync(root)
-    fs.mkdirSync(root)
-
-    await f.getOnMessage()({ updateId: 36, messageId: "37", userId: "42", chatId: "42", text: "second" })
-
-    expect(readLedger(root)).toHaveLength(1)
-    expect(readLedger(root)[0]?.updateDigest).toBe(receiptDigest("update", ["36", "37"].join("\0")))
-  })
-
-  it("lets a concurrently queued receipt proceed through a rejected predecessor", async () => {
-    const root = fs.mkdtempSync(path.join(os.tmpdir(), "telegram-ledger-concurrent-failure-"))
-    const f = fixture({
-      acceptanceMarker: () => ({ scenarioHandleDigest: HEX_DIGEST }), acceptanceReceiptRoot: root,
-      afterAcceptanceLedgerPreReadStat: () => { throw new Error("synthetic receipt read failure") },
-    })
-    writeLedger(root, [JSON.stringify(validTurnReceipt())])
-    await Promise.all([
-      f.getOnMessage()({ updateId: 40, messageId: "41", userId: "42", chatId: "42", text: "first" }),
-      f.getOnMessage()({ updateId: 42, messageId: "43", userId: "42", chatId: "42", text: "second" }),
-    ])
-    expect(readLedger(root)).toHaveLength(1)
+  it.each([["Error", new Error("disk full")], ["unknown", "disk full"]])("logs a failed acceptance record as %s without another Telegram reply", async (category, failure) => {
+    const events: Array<{ event: string; meta: Record<string, unknown> }> = []
+    setRuntimeLogger(createLogger({ sinks: [(entry) => { events.push(entry) }] }))
+    recordTurn.mockRejectedValue(failure)
+    const f = fixture({ acceptanceMarker: () => ({ scenarioHandleDigest: "c".repeat(64) }) })
+    try {
+      await f.getOnMessage()({ updateId: 13, messageId: "14", userId: "42", chatId: "42", text: "status" })
+      expect(sent(f.api.request)).toHaveLength(1)
+      expect(recordTurn).toHaveBeenCalledOnce()
+      expect(events).toContainEqual(expect.objectContaining({ event: "senses.telegram_acceptance_receipt_error", meta: expect.objectContaining({ category, scenarioHandleDigest: "c".repeat(64) }) }))
+    } finally { setRuntimeLogger(null) }
   })
 
   it("records message identifiers when a response-only turn uses fallback delivery", async () => {
@@ -1579,18 +1309,7 @@ describe("Telegram sense", () => {
       runTurn: vi.fn(async () => ({ response: "response only", deliveries: [], deliveryFailures: [], ponderDeferred: false })),
     })
     await f.getOnMessage()({ updateId: 44, messageId: "45", userId: "42", chatId: "42", text: "hello" })
-    expect(readLedger(root)[0]).toMatchObject({ deliveryCount: 1, deliveries: [{ messageIdDigest: expect.any(String), chunkDigest: expect.any(String) }] })
-  })
-
-  it("classifies storage wording and records a non-Error receipt persistence failure", async () => {
-    const root = fs.mkdtempSync(path.join(os.tmpdir(), "telegram-storage-nonerror-"))
-    writeLedger(root, [JSON.stringify(validTurnReceipt())])
-    const f = fixture({
-      acceptanceMarker: () => ({ scenarioHandleDigest: HEX_DIGEST }), acceptanceReceiptRoot: root,
-      afterAcceptanceLedgerPreReadStat: () => { throw "non-error" },
-    })
-    await f.getOnMessage()({ updateId: 46, messageId: "47", userId: "42", chatId: "42", text: "how much storage is left?" })
-    expect(readLedger(root)).toHaveLength(1)
+    expect(recordedTurns).toMatchObject([{ agentRoot: root, status: "success", deliveries: [{ messageId: 71, text: "response only" }] }])
   })
 
   it("binds each successful Telegram chunk to its ordered message id", async () => {
@@ -1607,13 +1326,7 @@ describe("Telegram sense", () => {
 
     await f.getOnMessage()({ updateId: 38, messageId: "39", userId: "42", chatId: "42", text: "long" })
 
-    const receipt = readLedger(root)[0]!
-    const deliveries = [
-      { messageIdDigest: receiptDigest("delivery", "71"), chunkDigest: receiptDigest("chunk", chunks[0]!) },
-      { messageIdDigest: receiptDigest("delivery", "72"), chunkDigest: receiptDigest("chunk", chunks[1]!) },
-    ]
-    expect(receipt.deliveries).toEqual(deliveries)
-    expect(receipt.responseDigest).toBe(receiptDigest("response", JSON.stringify(deliveries)))
+    expect(recordedTurns[0]!.deliveries).toEqual([{ messageId: 71, text: chunks[0] }, { messageId: 72, text: chunks[1] }])
   })
 
   it("records the fallback delivery when the turn fails before sending", async () => {
@@ -1626,7 +1339,7 @@ describe("Telegram sense", () => {
 
     await f.getOnMessage()({ updateId: 40, messageId: "41", userId: "42", chatId: "42", text: "fail" })
 
-    expect(readLedger(root)[0]).toMatchObject({ status: "error", errorCategory: "TypeError", providerInvocationCount: 1, deliveryCount: 1 })
+    expect(recordedTurns).toMatchObject([{ status: "error", errorCategory: "TypeError", providerInvocationCount: 1, deliveries: [{ messageId: 71 }] }])
   })
 
   it("retains tool-result digests and invocation counters in a rejected Telegram turn", async () => {
@@ -1645,11 +1358,11 @@ describe("Telegram sense", () => {
 
     await f.getOnMessage()({ updateId: 41, messageId: "42", userId: "42", chatId: "42", text: "fail" })
 
-    expect(readLedger(root)[0]).toMatchObject({
+    expect(recordedTurns[0]).toMatchObject({
       status: "error",
       providerInvocationCount: 1,
       toolInvocationCount: 2,
-      toolResultDigests: [toolDigest],
+      toolReceipts: { toolResultDigests: [toolDigest] },
     })
   })
 
@@ -1665,7 +1378,7 @@ describe("Telegram sense", () => {
 
     await expect(f.getOnMessage()({ updateId: 42, messageId: "43", userId: "42", chatId: "42", text: "fail" })).rejects.toThrow("Telegram unavailable")
 
-    expect(readLedger(root)[0]).toMatchObject({ status: "error", errorCategory: "Error", providerInvocationCount: 1, toolInvocationCount: 1, deliveryCount: 0, deliveries: [] })
+    expect(recordedTurns).toMatchObject([{ status: "error", errorCategory: "Error", providerInvocationCount: 1, toolInvocationCount: 1, deliveries: [] }])
   })
 
   it("separates opaque friend and session identity across bot-token rotation", async () => {
@@ -1917,20 +1630,20 @@ describe("Telegram sense", () => {
     expect(neverStarted.api.stop).toHaveBeenCalledOnce()
   })
 
-  it.each([new Error("Unraid offline"), "Unraid offline"])('keeps Telegram available when routine recovery needs later inspection for $failure', async (failure) => {
-    const recoverRoutineActions = vi.fn(async () => { throw failure })
+  it.each([new Error("house offline"), "house offline"])('keeps Telegram available when routine recovery needs later inspection for $failure', async (failure) => {
+    const recover = vi.fn(async () => { throw failure })
     const poll = { pollOnce: vi.fn(), run: vi.fn(async () => undefined), stop: vi.fn() }
     const approvalRuntime = {
       transport: { sendApproval: vi.fn(), handleUpdate: vi.fn(), terminalizeRecovered: vi.fn(), reconcileExpired: vi.fn(async () => undefined) },
       coordinator: vi.fn(), recover: vi.fn(async () => undefined), close: vi.fn(), legacySubjects: vi.fn(() => []), migrateIdentity: vi.fn(),
     }
     const app = createTelegramSenseApp({
-      ownerSession: butlerOwnerSession,
-      agentName: "sanctuary",
+      ownerSession: { ...sampleOwnerSession, recover },
+      agentName: "caretaker",
       credentials: { botToken: "test-token", authorizedUserId: "42", authorizedChatId: "42" },
       identityKey: "k".repeat(43),
       _agentRoot: fs.mkdtempSync(path.join(os.tmpdir(), "telegram-routine-recovery-")),
-      productContext: { sanctuary: { recoverRoutineActions } } as never,
+      productContext: {},
       migrateIdentity: async () => undefined,
       api: { request: vi.fn(), stop: vi.fn() },
       offsetStore: { load: () => 0, save: vi.fn() },
@@ -1939,7 +1652,7 @@ describe("Telegram sense", () => {
       _createInteractiveControl: (() => ({ socketPath: "unused", start: vi.fn(), stop: vi.fn() })) as never,
     })
     await expect(app.run()).resolves.toBeUndefined()
-    expect(recoverRoutineActions).toHaveBeenCalledOnce()
+    expect(recover).toHaveBeenCalledOnce()
     expect(poll.run).toHaveBeenCalledOnce()
     await app.stop()
   })
@@ -1947,12 +1660,11 @@ describe("Telegram sense", () => {
   it("recovers through the owner session, and starts when the product has nothing to recover", async () => {
     const productContext = { answerGates: {} }
     const recover = vi.fn(async () => undefined)
-    const { recover: _recover, ...withoutRecovery } = butlerOwnerSession
-    for (const ownerSession of [{ ...butlerOwnerSession, recover }, withoutRecovery]) {
+    for (const ownerSession of [{ ...sampleOwnerSession, recover }, sampleOwnerSession]) {
       const poll = { pollOnce: vi.fn(), run: vi.fn(async () => undefined), stop: vi.fn() }
       const app = createTelegramSenseApp({
         ownerSession,
-        agentName: "sanctuary",
+        agentName: "caretaker",
         credentials: { botToken: "test-token", authorizedUserId: "42", authorizedChatId: "42" },
         identityKey: "k".repeat(43),
         _agentRoot: fs.mkdtempSync(path.join(os.tmpdir(), "telegram-recovery-hook-")),
@@ -1972,7 +1684,6 @@ describe("Telegram sense", () => {
       await app.stop()
     }
     expect(recover).toHaveBeenCalledExactlyOnceWith(productContext)
-    await expect(butlerOwnerSession.recover!({})).resolves.toBeUndefined()
   })
 
   it("never stops the one-second observer after persistent reconciliation failures", async () => {
@@ -2041,13 +1752,13 @@ describe("Telegram sense", () => {
 
   it("records one event-generation owner decision through the existing effect and Telegram session", async () => {
     const f = fixture()
-    await f.app.sendExternalEventDecision({ source: "sanctuary-health", eventId: "container:books", generation: 4, text: "Books is still down. I’m looking into it." })
-    await f.app.sendExternalEventDecision({ source: "sanctuary-health", eventId: "container:books", generation: 4, text: "Books is still down. I’m looking into it." })
+    await f.app.sendExternalEventDecision({ source: "house-health", eventId: "container:books", generation: 4, text: "Books is still down. I’m looking into it." })
+    await f.app.sendExternalEventDecision({ source: "house-health", eventId: "container:books", generation: 4, text: "Books is still down. I’m looking into it." })
 
     expect(f.api.request).toHaveBeenCalledTimes(1)
     const effectRoot = path.join(f.agentRoot, "state", "telegram", "effects")
     const artifact = JSON.parse(fs.readFileSync(path.join(effectRoot, fs.readdirSync(effectRoot)[0]!), "utf8"))
-    expect(artifact).toMatchObject({ idempotencyKey: 'external-event:["sanctuary-health","container:books",4]', authorClass: "butler", parts: [{ state: "session_recorded", messageId: 71 }] })
+    expect(artifact).toMatchObject({ idempotencyKey: 'external-event:["house-health","container:books",4]', authorClass: "butler", parts: [{ state: "session_recorded", messageId: 71 }] })
     const sessionRoot = path.join(f.agentRoot, "state", "sessions")
     const sessionFile = fs.readdirSync(sessionRoot, { recursive: true }).find((entry) => String(entry).endsWith(".json"))
     expect(sessionFile).toBeDefined()
@@ -2062,13 +1773,13 @@ describe("Telegram sense", () => {
     setRuntimeLogger(createLogger({ sinks: [(entry) => { events.push({ event: entry.event, meta: entry.meta as Record<string, unknown> }) }] }))
     try {
       const f = fixture()
-      const member = (host: string, generation: number) => ({ source: "sanctuary-health", eventId: `endpoint:https://${host}.example.home/`, generation })
+      const member = (host: string, generation: number) => ({ source: "house-health", eventId: `endpoint:https://${host}.example.home/`, generation })
       const batch = [member("books", 11), member("media", 12), member("readarr", 13), member("requests", 15)]
       const relatedTo = (index: number) => batch.filter((_, other) => other !== index)
       const first = await f.app.sendExternalEventDecision({ ...batch[2]!, relatedEvents: relatedTo(2), text: "Every public address is down at once; the house looks offline." })
       const second = await f.app.sendExternalEventDecision({ ...batch[3]!, relatedEvents: relatedTo(3), text: "This is the requests address, the same observation as readarr, inside the whole-house blackout." })
 
-      const readarrKey = 'external-event:["sanctuary-health","endpoint:https://readarr.example.home/",13]'
+      const readarrKey = 'external-event:["house-health","endpoint:https://readarr.example.home/",13]'
       expect(first).toEqual({ status: "sent", effectKey: readarrKey })
       expect(second).toEqual({ status: "covered", effectKey: readarrKey })
       const sends = f.api.request.mock.calls.filter(([method]: [string]) => method === "sendMessage")
@@ -2082,9 +1793,9 @@ describe("Telegram sense", () => {
   // The same incident's readarr receipt was retried three more times after its warning had gone out.
   it("settles a retry of an already-delivered decision without sending again, even when reworded", async () => {
     const f = fixture()
-    const event = { source: "sanctuary-health", eventId: "endpoint:https://readarr.example.home/", generation: 13 }
+    const event = { source: "house-health", eventId: "endpoint:https://readarr.example.home/", generation: 13 }
     await expect(f.app.sendExternalEventDecision({ ...event, text: "Every public address is down at once." })).resolves.toEqual({ status: "sent", effectKey: expect.any(String) })
-    await expect(f.app.sendExternalEventDecision({ ...event, text: "Re-checked: every public address is still down.", signal: new AbortController().signal })).resolves.toEqual({ status: "already_sent", effectKey: 'external-event:["sanctuary-health","endpoint:https://readarr.example.home/",13]' })
+    await expect(f.app.sendExternalEventDecision({ ...event, text: "Re-checked: every public address is still down.", signal: new AbortController().signal })).resolves.toEqual({ status: "already_sent", effectKey: 'external-event:["house-health","endpoint:https://readarr.example.home/",13]' })
     expect(f.api.request.mock.calls.filter(([method]: [string]) => method === "sendMessage").map(([, body]: [string, any]) => body.text)).toEqual(["Every public address is down at once."])
   })
 
@@ -2092,7 +1803,7 @@ describe("Telegram sense", () => {
     let failing = true
     const api = { request: vi.fn(async (method: string) => { if (failing && method === "sendMessage") throw new Error("telegram down"); return { message_id: 73 } }), stop: vi.fn() }
     const f = fixture({ api: api as any })
-    const event = { source: "sanctuary-health", eventId: "endpoint:books", generation: 2 }
+    const event = { source: "house-health", eventId: "endpoint:books", generation: 2 }
     await expect(f.app.sendExternalEventDecision({ ...event, text: "Books is down." })).rejects.toThrow("telegram down")
     failing = false
     await expect(f.app.sendExternalEventDecision({ ...event, text: "Books is still down." })).rejects.toThrow("indeterminate")
@@ -2129,10 +1840,10 @@ describe("Telegram sense", () => {
       }))
       const sends = () => f.api.request.mock.calls.filter(([method]: [string]) => method === "sendMessage").map(([, body]: [string, any]) => body.text)
 
-      await f.app.sendExternalEventDecision({ source: "sanctuary-health", eventId: "endpoint:media", generation: 23, text: "The shelf is down." })
-      await expect(f.app.sendExternalEventDecision({ source: "sanctuary-health", eventId: "endpoint:media", generation: 23, text: "The shelf is down." })).resolves.toMatchObject({ status: "already_sent" })
+      await f.app.sendExternalEventDecision({ source: "house-health", eventId: "endpoint:media", generation: 23, text: "The shelf is down." })
+      await expect(f.app.sendExternalEventDecision({ source: "house-health", eventId: "endpoint:media", generation: 23, text: "The shelf is down." })).resolves.toMatchObject({ status: "already_sent" })
       // A held notice already speaks for the rest of its batch.
-      await expect(f.app.sendExternalEventDecision({ source: "sanctuary-health", eventId: "endpoint:books", generation: 9, relatedEvents: [{ source: "sanctuary-health", eventId: "endpoint:media", generation: 23 }], text: "Books is down too." })).resolves.toMatchObject({ status: "covered" })
+      await expect(f.app.sendExternalEventDecision({ source: "house-health", eventId: "endpoint:books", generation: 9, relatedEvents: [{ source: "house-health", eventId: "endpoint:media", generation: 23 }], text: "Books is down too." })).resolves.toMatchObject({ status: "covered" })
       await f.app.sendProactive("Self-recovered; the shelf was down for about 15 minutes.")
       // Held during the handoff, so the caller learns it was not sent.
       await expect(f.app.sendOwnerNotice({ noticeId: "restart:sonarr", text: "Sonarr restarted itself." })).resolves.toBe("not_sent")
@@ -2148,11 +1859,11 @@ describe("Telegram sense", () => {
       expect(JSON.parse(fs.readFileSync(path.join(f.agentRoot, "state", "telegram", "held-owner-notices.json"), "utf8"))).toHaveLength(3)
 
       vi.setSystemTime(Date.now() + 2 * 60 * 60 * 1000 + 1)
-      await f.app.sendExternalEventDecision({ source: "sanctuary-health", eventId: "endpoint:books", generation: 1, text: "Books is back." })
+      await f.app.sendExternalEventDecision({ source: "house-health", eventId: "endpoint:books", generation: 1, text: "Books is back." })
       // Everything held goes out as one message, and a retried decision still finds its own inside it.
       const after = ["All systems nominal.", "Earlier:\n• The shelf is down.\n• Self-recovered; the shelf was down for about 15 minutes.\n• Sonarr restarted itself.", "Books is back."]
       expect(sends()).toEqual(after)
-      await expect(f.app.sendExternalEventDecision({ source: "sanctuary-health", eventId: "endpoint:media", generation: 23, text: "The shelf is still down." })).resolves.toMatchObject({ status: "already_sent" })
+      await expect(f.app.sendExternalEventDecision({ source: "house-health", eventId: "endpoint:media", generation: 23, text: "The shelf is still down." })).resolves.toMatchObject({ status: "already_sent" })
       expect(sends()).toEqual(after)
       expect(JSON.parse(fs.readFileSync(path.join(f.agentRoot, "state", "telegram", "held-owner-notices.json"), "utf8"))).toEqual([])
     } finally {
@@ -2238,16 +1949,16 @@ describe("Telegram sense", () => {
       const ownerRoute = vi.fn(async () => ({ status: "delivered" as const }))
       const f = fixture({ ownerRoute })
       await f.app.sendOwnerNotice({ noticeId: "failure-fixed:7", text: "Plex is back up." })
-      await expect(f.app.sendExternalEventDecision({ source: "sanctuary-health", eventId: "endpoint:media", generation: 3, text: "The shelf is down." })).resolves.toMatchObject({ status: "sent" })
+      await expect(f.app.sendExternalEventDecision({ source: "house-health", eventId: "endpoint:media", generation: 3, text: "The shelf is down." })).resolves.toMatchObject({ status: "sent" })
       await f.app.sendProactive("Downloads are flowing again.")
       expect(sends(f)).toEqual([])
       expect(ownerRoute.mock.calls.map(([item]: any[]) => [item.critical, item.dedupeKey, item.text])).toEqual([
         [false, "slugger-failure-fixed-7", "Plex is back up."],
-        [false, "slugger-sanctuary-health-endpoint-media", "The shelf is down."],
+        [false, "slugger-house-health-endpoint-media", "The shelf is down."],
         [false, expect.stringMatching(/^slugger-proactive-/u), "Downloads are flowing again."],
       ])
       // A retry of a routed decision is already sent: the primary agent is not told twice.
-      await expect(f.app.sendExternalEventDecision({ source: "sanctuary-health", eventId: "endpoint:media", generation: 3, text: "The shelf is still down." })).resolves.toMatchObject({ status: "already_sent" })
+      await expect(f.app.sendExternalEventDecision({ source: "house-health", eventId: "endpoint:media", generation: 3, text: "The shelf is still down." })).resolves.toMatchObject({ status: "already_sent" })
       expect(ownerRoute).toHaveBeenCalledTimes(3)
       await f.getOnMessage()({ updateId: 90, messageId: "91", userId: "42", chatId: "42", text: "how is the house?" })
       expect(sends(f)).toEqual(["All systems nominal."])
@@ -2258,7 +1969,7 @@ describe("Telegram sense", () => {
       const ownerRoute = vi.fn(async () => reachable ? { status: "delivered" as const } : { status: "unreachable" as const, detail: "connect ECONNREFUSED" })
       const f = fixture({ ownerRoute })
       await f.app.sendOwnerNotice({ noticeId: "failure-fixed:7", text: "Plex is back up." })
-      await f.app.sendExternalEventDecision({ source: "sanctuary-health", eventId: "parity:stale-or-failed", generation: 1, text: "The parity check failed." })
+      await f.app.sendExternalEventDecision({ source: "house-health", eventId: "parity:stale-or-failed", generation: 1, text: "The parity check failed." })
       expect(sends(f)).toEqual(["Your main agent can't be reached, so this comes to you directly.\n\nThe parity check failed."])
       expect(JSON.parse(fs.readFileSync(heldPath(f), "utf8"))).toEqual([{ key: "owner-notice:failure-fixed:7", text: "Plex is back up." }])
       // Still unreachable: the held notice stays held and nothing more reaches Telegram.
@@ -2276,7 +1987,7 @@ describe("Telegram sense", () => {
       expect(ownerRoute.mock.calls.slice(-3).map(([item]: any[]) => item.text)).toEqual(["Plex is back up.", "A second note.", "Sonarr is back up."])
     })
 
-    // Chief, 2026-11-22: Slugger and his only watcher run on one Mac, so the Butler watches him from the house server and
+    // Chief, 2026-11-22: Slugger and his only watcher run on one Mac, so another agent watches him from another machine and
     // tells Ari once, on Telegram, when he has been down for 15 minutes, and once, silently, when he is back.
     it("tells the owner once on Telegram when the primary agent has been down three checks in a row, and silently when it is back", async () => {
       let up = false
@@ -2328,7 +2039,7 @@ describe("Telegram sense", () => {
       }
     })
 
-    // 2026-12-18: the Butler offered its four held notices to a dead route on every one-second tick, 1,048 tries in 90 minutes.
+    // 2026-12-18: an agent offered its four held notices to a dead route on every one-second tick, 1,048 tries in 90 minutes.
     it("offers held notices to a dead route on a backoff, not on every tick, and keeps them until it is back", async () => {
       vi.useFakeTimers()
       try {
@@ -2356,7 +2067,7 @@ describe("Telegram sense", () => {
       }
     })
 
-    // 2026-11-25: a "back" notice stuck half-sent, and the Butler tried it again every five minutes for a month instead of watching.
+    // 2026-11-25: a "back" notice stuck half-sent, and the agent tried it again every five minutes for a month instead of watching.
     it("tells the owner about the next outage even when the last \"back\" notice failed", async () => {
       let up = true
       const f = fixture({ ownerRoute: Object.assign(vi.fn(), { probe: async () => up ? { status: "delivered" as const } : { status: "unreachable" as const, detail: "A2A to https://peer: refused" } }) })
@@ -2390,7 +2101,7 @@ describe("Telegram sense", () => {
     it("sends a critical notice held before the route existed to Telegram, saying so, when the primary agent is down", async () => {
       const f = fixture({ ownerRoute: async () => ({ status: "unreachable" as const, detail: "down" }) })
       fs.mkdirSync(path.dirname(heldPath(f)), { recursive: true })
-      fs.writeFileSync(heldPath(f), JSON.stringify([{ key: "external-event:[\"sanctuary-health\",\"disk:sdb:smart\",1]", text: "Disk sdb is failing SMART." }, { key: "owner-notice:x", text: "Quiet note." }]))
+      fs.writeFileSync(heldPath(f), JSON.stringify([{ key: "external-event:[\"house-health\",\"disk:sdb:smart\",1]", text: "Disk sdb is failing SMART." }, { key: "owner-notice:x", text: "Quiet note." }]))
       await f.app.sendOwnerNotice({ noticeId: "y", text: "Another quiet note." })
       expect(sends(f)).toEqual(["Your main agent can't be reached, so this comes to you directly.\n\nDisk sdb is failing SMART."])
       expect(JSON.parse(fs.readFileSync(heldPath(f), "utf8")).map((n: any) => n.key)).toEqual(["owner-notice:x", "owner-notice:y"])
@@ -2445,8 +2156,8 @@ describe("Telegram sense", () => {
 
   it("does not collide owner delivery across event sources", async () => {
     const f = fixture()
-    await f.app.sendExternalEventDecision({ source: "sanctuary-health", eventId: "books", generation: 1, text: "Health report" })
-    await f.app.sendExternalEventDecision({ source: "sanctuary-usenet", eventId: "books", generation: 1, text: "Usenet report" })
+    await f.app.sendExternalEventDecision({ source: "house-health", eventId: "books", generation: 1, text: "Health report" })
+    await f.app.sendExternalEventDecision({ source: "house-watch", eventId: "books", generation: 1, text: "Downloads report" })
     expect(f.api.request).toHaveBeenCalledTimes(2)
     const effectRoot = path.join(f.agentRoot, "state", "telegram", "effects")
     const keys = fs.readdirSync(effectRoot).map((name) => JSON.parse(fs.readFileSync(path.join(effectRoot, name), "utf8")).idempotencyKey)
@@ -2531,7 +2242,7 @@ describe("Telegram sense", () => {
     await f.app.stop()
   })
 
-  it("treats a reply to an ordinary Butler message as ordinary owner conversation, not an admission decision", async () => {
+  it("treats a reply to an ordinary message of its own as ordinary owner conversation, not an admission decision", async () => {
     const admission = {
       ownerFriendId: "ari",
       resolveOwner: vi.fn(async () => ({ friendId: "ari" })),
@@ -2563,10 +2274,10 @@ describe("Telegram sense", () => {
     expect(effect.status).toBe("delivered_now")
     expect(readObligation(f.agentRoot, obligation.id)?.status).toBe("pending")
 
-    markObligationReturnReady(f.agentRoot, obligation.id, "unraid-restart:books:verified")
-    expect(readObligation(f.agentRoot, obligation.id)?.returnEvidenceRef).toBe("unraid-restart:books:verified")
-    expect(markObligationReturnReady(f.agentRoot, obligation.id, "unraid-restart:books:verified").returnEvidenceRef).toBe("unraid-restart:books:verified")
-    expect(() => markObligationReturnReady(f.agentRoot, obligation.id, "unraid-restart:books:unverified")).toThrow("already bound")
+    markObligationReturnReady(f.agentRoot, obligation.id, "house-restart:books:verified")
+    expect(readObligation(f.agentRoot, obligation.id)?.returnEvidenceRef).toBe("house-restart:books:verified")
+    expect(markObligationReturnReady(f.agentRoot, obligation.id, "house-restart:books:verified").returnEvidenceRef).toBe("house-restart:books:verified")
+    expect(() => markObligationReturnReady(f.agentRoot, obligation.id, "house-restart:books:unverified")).toThrow("already bound")
   })
 
   it("blocks malformed and unauthorized await returns without sending", async () => {
@@ -2617,13 +2328,13 @@ describe("Telegram sense", () => {
   it("runs the verified privileged failsafe through the existing Telegram startup reconciliation and records it once", async () => {
     const eventRoot = fs.mkdtempSync(path.join(os.tmpdir(), "telegram-failsafe-events-"))
     const recordPath = writeEligibleFailsafeRecord(eventRoot)
-    const verifyProtectiveState = vi.fn(async () => ({ verified: true, reference: `sabnzbd.queue.paused:${"d".repeat(64)}:2026-08-29T19:55:01.000Z` }))
+    const verifyProtectiveState = vi.fn(async () => ({ verified: true, reference: `downloads.paused:${"d".repeat(64)}:2026-08-29T19:55:01.000Z` }))
     const f = fixture({ privilegedFailsafe: { eventRoot, verifyProtectiveState } })
 
     await f.app.run()
     expect(f.api.request).toHaveBeenCalledTimes(1)
-    expect(f.api.request).toHaveBeenCalledWith("sendMessage", expect.objectContaining({ text: FIXED_USENET_SYSTEM_FAILSAFE }), undefined)
-    expect(JSON.parse(fs.readFileSync(recordPath, "utf8"))).toMatchObject({ privilegedFailsafe: { artifactId: expect.stringMatching(/^[a-f0-9]{64}$/u), verificationRef: expect.stringContaining("sabnzbd.queue.paused") } })
+    expect(f.api.request).toHaveBeenCalledWith("sendMessage", expect.objectContaining({ text: FAILSAFE_NOTICE }), undefined)
+    expect(JSON.parse(fs.readFileSync(recordPath, "utf8"))).toMatchObject({ privilegedFailsafe: { artifactId: expect.stringMatching(/^[a-f0-9]{64}$/u), verificationRef: expect.stringContaining("downloads.paused") } })
     await f.app.stop()
     fs.rmSync(eventRoot, { recursive: true, force: true })
   })
@@ -2633,7 +2344,7 @@ describe("Telegram sense", () => {
     writeEligibleFailsafeRecord(eventRoot)
     const events: string[] = []
     setRuntimeLogger(createLogger({ sinks: [(entry) => { events.push(entry.event) }] }))
-    const f = fixture({ privilegedFailsafe: { eventRoot, verifyProtectiveState: vi.fn(async () => { throw new Error("SAB queue unavailable") }) } })
+    const f = fixture({ privilegedFailsafe: { eventRoot, verifyProtectiveState: vi.fn(async () => { throw new Error("download queue unavailable") }) } })
     try {
       await expect(f.app.run()).resolves.toBeUndefined()
       expect(f.api.request).not.toHaveBeenCalled()

@@ -27,7 +27,7 @@ Before touching `state/ouro.db` or switching daemons:
    ouro-v2 bundle inspect --bundle ~/AgentBundles/<agent>.ouro --json
    ouro-v2 doctor --bundle ~/AgentBundles/<agent>.ouro --json
    ```
-   Review every reported finding (`exit 0` = clean, `exit 3` = findings with explicit actor and repair). Note any legacy `humanFacing` / `agentFacing` aliases (still read-only compatible in v2; canonical v2 keys are `outward` and `inner`), any embedded SMTP listener config, and any enabled product verticals (`sanctuary`, `rsvp`, `trips`, `commerce`).
+   Review every reported finding (`exit 0` = clean, `exit 3` = findings with explicit actor and repair). Note any legacy `humanFacing` / `agentFacing` aliases (still read-only compatible in v2; canonical v2 keys are `outward` and `inner`), any embedded SMTP listener config, and any enabled product verticals (`rsvp`, `trips`, `commerce`).
 4. **Snapshot a pre-cutover bundle backup (`agent-runnable`).**
    Commit or tag the clean bundle git tree (if `sync.enabled` is true) and verify `git status` is clean before importing.
 
@@ -218,12 +218,11 @@ Off until the person turns them on:
 
 ## Phase 4: Migrating Product Verticals to Extracted Agent Plugins 1.0
 
-Core `engine/` contains zero Sanctuary/Butler, RSVP, Trips, Commerce/Stripe, or Hackamore code. Every bundle that uses a vertical installs and pins its standalone Agent Plugins 1.0 package from [`plugins/marketplace.json`](../../plugins/marketplace.json) into `plugins.lock.json` (`commit` = 40-char lowercase hex SHA, `sha256` = 64-char `ouro-plugin-tree/1` digest). Unpinned branch refs (`main`, `master`, `HEAD`, `latest`) are rejected.
+Core `engine/` contains zero RSVP, Trips, Commerce/Stripe, or Hackamore code. Every bundle that uses a vertical installs and pins its standalone Agent Plugins 1.0 package from [`plugins/marketplace.json`](../../plugins/marketplace.json) into `plugins.lock.json` (`commit` = 40-char lowercase hex SHA, `sha256` = 64-char `ouro-plugin-tree/1` digest). Unpinned branch refs (`main`, `master`, `HEAD`, `latest`) are rejected.
 
 | Vertical | Plugin package | Preserved bundle paths | Detailed migration guide |
 |---|---|---|---|
 | Ouroboros Agent Persona Bridge | `plugins/ouroboros-agent/` | `<bundle>/` (exposed to Copilot CLI, Claude Code, Codex, ACP via `ouro-v2 mcp-serve` / `acp-serve`) | [`plugins/ouroboros-agent/README.md`](../../plugins/ouroboros-agent/README.md) |
-| Sanctuary / Butler (Unraid/NAS) | `plugins/sanctuary-butler/` | `house/house.json`, `tool-profiles.json`, `state/policy/steward.json`, `state/house-sweep/`, `habits/sanctuary-health.md`, `awaiting/house-care-sweep.md` | [`plugins/sanctuary-butler/MIGRATION.md`](../../plugins/sanctuary-butler/MIGRATION.md) |
 | Event RSVP | `plugins/rsvp/` | `rsvp/config.json`, `state/rsvp/`, `state/senses/bluebubbles/outbound/` | [`plugins/rsvp/MIGRATION.md`](../../plugins/rsvp/MIGRATION.md) |
 | Encrypted Trip Ledger | `plugins/trips/` | `trips/ledger.json`, `trips/records/<tripId>.json` (import existing v1 private key into vault; never overwrite before verifying decryption!) | [`plugins/trips/MIGRATION.md`](../../plugins/trips/MIGRATION.md) |
 | Commerce / Stripe / Flights | `plugins/commerce/` | `state/commerce/checkouts/`, `state/commerce/access-log.jsonl` (enforces Ouro Actions `consequential` & `person-only` consent classes) | [`plugins/commerce/MIGRATION.md`](../../plugins/commerce/MIGRATION.md) |
@@ -270,7 +269,7 @@ Run every item in order and record the command output before marking a bundle cu
 | 6 | Native senses healthy | `ouro-v2 senses --bundle <path> --json`, then `ouro-v2 doctor --bundle <path> --json` | Every enabled sense connected; the `<sense>_sense_health` check of each enabled sense among `imessage`, `ahp`, `teams`, `mail` and `a2a` passes, and so do `hooks_load` and `runtime_self_healing`; hosted `sense-mail` with zero cleartext SMTP; shared continuity verified across senses | `agent-runnable` |
 | 7 | v1 memory readable | `ouro-v2 obligations --bundle <path> --status all --json`, then `ouro-v2 memory search <a word from a known promise> --bundle <path> --json` | The imported v1 promises are listed with their status, and the search finds the promise and related episodes, cited by id | `agent-runnable` |
 | 8 | Backup taken and checked | `ouro-v2 backup --bundle <path> --json`, then `ouro-v2 backup verify --bundle <path> <file> --json`, as in [Phase 3.0](#30-start-the-daemon-agent-runnable) | `integrity_ok: true` and `via: "daemon"`; `backup verify` exits `0` with the same `sha256`, and its counts include the imported v1 promises and episodes | `agent-runnable` |
-| 9 | Extracted vertical proofs | Run each enabled plugin's migration verification (`sanctuary-butler`, `rsvp`, `trips`, `commerce`, optional `hackamore`) | Existing v1 bundle data readable; `person-only` refusals return `code: "person-only"`; `consequential` calls pause for approval | `agent-runnable` + `human-required` (for live approvals) |
+| 9 | Extracted vertical proofs | Run each enabled plugin's migration verification (`rsvp`, `trips`, `commerce`, optional `hackamore`) | Existing v1 bundle data readable; `person-only` refusals return `code: "person-only"`; `consequential` calls pause for approval | `agent-runnable` + `human-required` (for live approvals) |
 | 10 | Live AHP gate before Shepherd retirement | Confirm all 5 live AHP end-to-end checks in Phase 5 against real desktop app | All 5 pass; Haiku relay (`peer.mjs`) archived; zero polling storm | `human-required` (observe real app) + `agent-runnable` |
 | 11 | Rollback dry-run | Switch `bundle-meta.json` marker back to v1 and move `state/ouro.db` aside on a staging copy | v1 reads untouched `arc/` files losslessly | `agent-runnable` |
 | 12 | Post-soak snapshot tidy-up (optional) | `ouro-v2 migrate-arc --bundle <path> --export --prune-stale --json` | Removes only v2-exported snapshot files whose records were deleted. No command deletes v1 `arc/` originals; archiving them after a clean soak is the person's call | `agent-runnable` + `human-choice` |

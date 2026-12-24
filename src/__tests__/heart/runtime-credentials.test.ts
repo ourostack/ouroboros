@@ -1252,9 +1252,6 @@ describe("runtime credentials vault config", () => {
     const srcRoot = path.join(process.cwd(), "src")
     const allowedRawWriters = [
       path.join("src", "heart", "runtime-credentials.ts"),
-      // Root-only migration replaces a freshly read complete owner to remove a revoked token.
-      // Its own contract tests prove preservation of every sibling field and both owners.
-      path.join("src", "heart", "daemon", "sanctuary-authority-vault-migration.ts"),
     ]
     const offenders = listProductionTsFiles(srcRoot)
       .filter((filePath) => !allowedRawWriters.includes(path.relative(process.cwd(), filePath)))

@@ -677,7 +677,6 @@ fn loads_all_repo_v2_plugins_contracts_and_marketplace_sha256_tree_digests() {
 
     let expected = [
         ("ouroboros-agent", "ouroboros-agent", "ouroboros-agent/1"),
-        ("sanctuary-butler", "sanctuary-butler", "sanctuary-butler/1"),
         ("rsvp", "rsvp", "rsvp/1"),
         ("trips", "trips", "trips/1"),
         ("commerce", "commerce", "commerce/1"),

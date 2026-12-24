@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 import * as fs from "fs"
 import * as os from "os"
 import * as path from "path"
-import { loadButlerProductNow } from "../../test-helpers/butler-product"
+import { loadSampleProductNow, tokenlessTelegram } from "../../test-helpers/sample-product"
 
 function writeAgentJson(root: string, agent: string, payload: unknown): void {
   const agentRoot = path.join(root, `${agent}.ouro`)
@@ -89,13 +89,13 @@ describe("daemon sense manager", () => {
     } finally { vi.useRealTimers() }
   })
 
-  it("refreshes Sanctuary Telegram machine inventory on cold startup, retry and revival", async () => {
+  it("refreshes gateway Telegram machine inventory on cold startup, retry and revival", async () => {
     vi.useFakeTimers()
     const bundlesRoot = fs.mkdtempSync(path.join(os.tmpdir(), "gateway-sense-refresh-"))
-    writeAgentJson(bundlesRoot, "sanctuary", { version: 1, enabled: true, provider: "anthropic", senses: { telegram: { enabled: true } }, phrases: { thinking: ["t"], tool: ["t"], followup: ["f"] } })
+    writeAgentJson(bundlesRoot, "caretaker", { version: 1, enabled: true, provider: "anthropic", senses: { telegram: { enabled: true } }, phrases: { thinking: ["t"], tool: ["t"], followup: ["f"] } })
     const runtime = { ok: true, config: {} }
     let available = false
-    let machine: Record<string, unknown> = { ok: false, reason: "unavailable", itemPath: "vault:sanctuary:runtime/machines/sanctuary/config", error: "vault locked" }
+    let machine: Record<string, unknown> = { ok: false, reason: "unavailable", itemPath: "vault:caretaker:runtime/machines/caretaker/config", error: "vault locked" }
     const refreshMachine = vi.fn(async () => {
       if (available) machine = { ok: true, config: {} }
       return machine
@@ -118,21 +118,21 @@ describe("daemon sense manager", () => {
       },
     }))
     try {
-      await loadButlerProductNow()
+      await loadSampleProductNow(tokenlessTelegram)
       const { DaemonSenseManager } = await import("../../../heart/daemon/sense-manager")
-      const manager = new DaemonSenseManager({ agents: ["sanctuary"], bundlesRoot })
+      const manager = new DaemonSenseManager({ agents: ["caretaker"], bundlesRoot })
       await manager.startAutoStartSenses()
       expect(refreshMachine).toHaveBeenCalledOnce()
-      expect((await check("sanctuary:telegram")).ok).toBe(false)
+      expect((await check("caretaker:telegram")).ok).toBe(false)
       await vi.advanceTimersByTimeAsync(0)
       const attempts = refreshMachine.mock.calls.length
       available = true
       await vi.advanceTimersByTimeAsync(60_000)
       expect(refreshMachine.mock.calls.length).toBeGreaterThan(attempts)
-      expect(startAgent).toHaveBeenCalledWith("sanctuary:telegram")
-      expect(await check("sanctuary:telegram")).toEqual({ ok: true })
+      expect(startAgent).toHaveBeenCalledWith("caretaker:telegram")
+      expect(await check("caretaker:telegram")).toEqual({ ok: true })
       refreshMachine.mockClear()
-      await manager.reviveSense("sanctuary", "telegram")
+      await manager.reviveSense("caretaker", "telegram")
       expect(refreshMachine).toHaveBeenCalledOnce()
       await manager.stopAll()
       writeAgentJson(bundlesRoot, "other", { version: 1, enabled: true, provider: "anthropic", senses: { telegram: { enabled: true } }, phrases: { thinking: ["t"], tool: ["t"], followup: ["f"] } })
@@ -143,9 +143,9 @@ describe("daemon sense manager", () => {
       await ordinary.stopAll()
     } finally { vi.useRealTimers(); fs.rmSync(bundlesRoot, { recursive: true, force: true }) }
   })
-  it("starts tokenless Sanctuary Telegram through the real daemon preflight, with no direct-token fallback", async () => {
+  it("starts tokenless gateway Telegram through the real daemon preflight, with no direct-token fallback", async () => {
     const bundlesRoot = fs.mkdtempSync(path.join(os.tmpdir(), "gateway-sense-manager-"))
-    writeAgentJson(bundlesRoot, "sanctuary", { version: 1, enabled: true, provider: "anthropic", senses: { telegram: { enabled: true } }, phrases: { thinking: ["t"], tool: ["t"], followup: ["f"] } })
+    writeAgentJson(bundlesRoot, "caretaker", { version: 1, enabled: true, provider: "anthropic", senses: { telegram: { enabled: true } }, phrases: { thinking: ["t"], tool: ["t"], followup: ["f"] } })
     let runtime: Record<string, unknown> = { ok: true, config: {} }
     let machine: Record<string, unknown> = { ok: true, config: {} }
     let check!: (name: string) => Promise<{ ok: boolean }>
@@ -164,28 +164,28 @@ describe("daemon sense manager", () => {
       },
     }))
     try {
-      await loadButlerProductNow()
+      await loadSampleProductNow(tokenlessTelegram)
       const { DaemonSenseManager } = await import("../../../heart/daemon/sense-manager")
-      new DaemonSenseManager({ agents: ["sanctuary"], bundlesRoot })
-      expect(await check("sanctuary:telegram")).toEqual({ ok: true })
+      new DaemonSenseManager({ agents: ["caretaker"], bundlesRoot })
+      expect(await check("caretaker:telegram")).toEqual({ ok: true })
       for (const token of ["revoked-token", "", undefined]) {
         runtime = { ok: true, config: { telegramBotToken: token } }
-        expect((await check("sanctuary:telegram")).ok).toBe(false)
+        expect((await check("caretaker:telegram")).ok).toBe(false)
         runtime = { ok: true, config: {} }
         machine = { ok: true, config: { telegramBotToken: token } }
-        expect((await check("sanctuary:telegram")).ok).toBe(false)
+        expect((await check("caretaker:telegram")).ok).toBe(false)
         machine = { ok: true, config: {} }
       }
-      runtime = { ok: false, reason: "missing", itemPath: "vault:sanctuary:runtime/config" }
-      expect((await check("sanctuary:telegram")).ok).toBe(false)
+      runtime = { ok: false, reason: "missing", itemPath: "vault:caretaker:runtime/config" }
+      expect((await check("caretaker:telegram")).ok).toBe(false)
       runtime = { ok: true, config: {} }
-      machine = { ok: false, reason: "missing", itemPath: "vault:sanctuary:runtime/machines/sanctuary/config" }
-      // The Butler's own repair line, never core's: core's would tell it to restore the token the gateway holds.
-      expect(await check("sanctuary:telegram")).toEqual({
+      machine = { ok: false, reason: "missing", itemPath: "vault:caretaker:runtime/machines/caretaker/config" }
+      // The product's own repair line, never core's: core's would tell it to restore the token the gateway holds.
+      expect(await check("caretaker:telegram")).toEqual({
         ok: false,
         skip: true,
-        error: "telegram is enabled for sanctuary but runtime credentials are not ready: root authority migration requires available tokenless credential inventories",
-        fix: "Agent-runnable: complete or recover the root authority migration; do not restore a resident Telegram token.",
+        error: "telegram is enabled for caretaker but runtime credentials are not ready: the sample gateway needs both configs, without a token",
+        fix: "Agent-runnable: start the sample gateway.",
       })
     } finally { fs.rmSync(bundlesRoot, { recursive: true, force: true }) }
   })
@@ -3179,7 +3179,7 @@ describe("daemon sense manager", () => {
         path: "agent-a2a",
         publicUrl: "https://agent.example",
       },
-      unraidGraphqlUrl: "http://sanctuary/graphql",
+      unraidGraphqlUrl: "http://caretaker/graphql",
       unraidReadApiKey: "read-key",
       unraidWriteApiKey: "write-key",
     })
@@ -3265,7 +3265,7 @@ describe("daemon sense manager", () => {
           path: "agent-a2a",
           publicUrl: "https://agent.example",
         },
-        unraidGraphqlUrl: "http://sanctuary/graphql",
+        unraidGraphqlUrl: "http://caretaker/graphql",
         unraidReadApiKey: "read-key",
         unraidWriteApiKey: "write-key",
       },
@@ -3281,7 +3281,7 @@ describe("daemon sense manager", () => {
     })
     expect(telegramAgent?.getRuntimeCredentialBootstrap?.()).toEqual(expect.objectContaining({
       machineRuntimeConfig: expect.objectContaining({
-        unraidGraphqlUrl: "http://sanctuary/graphql",
+        unraidGraphqlUrl: "http://caretaker/graphql",
         unraidReadApiKey: "read-key",
         unraidWriteApiKey: "write-key",
       }),

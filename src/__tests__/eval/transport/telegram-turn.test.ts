@@ -7,7 +7,8 @@ import { resetConfigCache } from "../../../heart/config"
 import { resetIdentity } from "../../../heart/identity"
 import { createProxyRuntime, serveProxyRuntime, type ProxyChannel, type ProxyMessage } from "../../../eval/transport/provider-proxy"
 import { recordModelTraffic, runTelegramTurn, withSystemLine } from "../../../eval/transport/telegram-turn"
-import { useButlerProduct } from "../../test-helpers/butler-product"
+import { product } from "../../../eval/house/product"
+import { loadProduct } from "../../../heart/product/active"
 
 function scriptedRuntime(steps: Array<{ name: string; arguments: Record<string, string> }>, seen: ProviderTurnRequest[]): ProviderRuntime {
   return {
@@ -32,8 +33,9 @@ function snapshot(root: string): Map<string, string> {
 }
 
 describe("runTelegramTurn", () => {
-  // An eval runs from the Butler's image, which loads its product; this test does the same.
-  useButlerProduct()
+  // The agent image loads the eval's own product, so this test does the same.
+  beforeEach(() => { loadProduct("/opt/ouro/dist/eval/house/product.js", () => ({ product })) })
+  afterEach(() => { loadProduct(undefined) })
 
   let home: string
   let agentRoot: string
@@ -42,7 +44,7 @@ describe("runTelegramTurn", () => {
     home = fs.mkdtempSync(path.join(os.tmpdir(), "eval-telegram-turn-"))
     vi.stubEnv("HOME", home)
     agentRoot = path.join(home, "AgentBundles", "sanctuary.ouro")
-    fs.cpSync(path.resolve("deploy/unraid/sanctuary.ouro"), agentRoot, { recursive: true })
+    fs.cpSync(path.resolve("src/eval/house/bundle"), agentRoot, { recursive: true })
     fs.mkdirSync(path.join(agentRoot, "skills"), { recursive: true })
     fs.writeFileSync(path.join(agentRoot, "skills", "books.md"), "# Books\n\nUse the books command to find and send books.\n")
     resetConfigCache()
@@ -185,7 +187,14 @@ describe("runTelegramTurn", () => {
     expect(result.finalReply.replace(/\s+/g, " ")).toBe(long.replace("**Done**", "Done").replace(/\s+/g, " ").trim())
   }, 60_000)
 
-  it("surfaces the turn's own failure, such as a shelf question needing a media tool the sandbox does not offer", async () => {
+  it("surfaces the turn's own failure, such as a product requiring a tool the sandbox does not offer", async () => {
+    loadProduct("/opt/ouro/dist/eval/house/product.js", () => ({ product: {
+      ...product,
+      senses: { telegram: {
+        ...product.senses!.telegram!,
+        turnContracts: async () => ({ contracts: [{ names: ["media_search"], retryMessage: "Look first." }] }),
+      } },
+    } }))
     await expect(runTelegramTurn({
       agentRoot, prefix: [], userText: "Is the almanac on the shelf?",
       providerRuntime: scriptedRuntime([{ name: "settle", arguments: { answer: "Yes.", intent: "complete" } }], []),

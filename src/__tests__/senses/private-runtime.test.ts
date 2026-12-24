@@ -9,7 +9,6 @@ import { FileFriendStore, type FriendRecord } from "@ouro.bot/friends"
 import { setDelegatedCommandGrant } from "../../a2a/delegated-command-grants"
 import { operatorTrustDir } from "../../a2a/operator-trust"
 import { currentTestObservedNervesEvent } from "../helpers/current-test-nerves"
-import { cacheMachineRuntimeCredentialConfig } from "../../heart/runtime-credentials"
 import { parseHabitFile } from "../../heart/habits/habit-parser"
 
 const mockLstatSyncError = vi.hoisted(() => ({ value: null as Error | null }))
@@ -217,10 +216,18 @@ import {
 } from "../../senses/private-runtime"
 import { advanceObligation, createObligation, fulfillObligation } from "../../arc/obligations"
 import { loadProduct } from "../../heart/product/active"
-import { BUTLER_PRODUCT_PATH, useButlerProduct } from "../test-helpers/butler-product"
+import { loadSampleProductNow, SAMPLE_PRODUCT_PATH, useSampleProduct } from "../test-helpers/sample-product"
+
+/** What the sample product adds to its agent's turns for its own tools. */
+const HOUSE_RUNTIME = { status: () => "all well" }
+
+/** Loads the sample product with a turn context of its own, or one that can't be made. */
+async function loadHouseProduct(turnContext = async (): Promise<object> => ({ house: HOUSE_RUNTIME })): Promise<void> {
+  await loadSampleProductNow({ turnContext })
+}
 
 describe("private runtime", () => {
-  useButlerProduct()
+  useSampleProduct()
 
   let sessionFile: string
   let agentRoot: string
@@ -2466,80 +2473,79 @@ describe("private runtime", () => {
     expect(String(mockHandleInboundTurn.mock.calls[1][0].messages[0].content)).toContain("owner asked: never")
   })
 
-  it("keeps the turn running without Sanctuary tools when the sanctuary agent has no machine runtime config", async () => {
-    mockGetAgentName.mockReturnValue("sanctuary")
-    cacheProviderCredentialRecords("sanctuary", [
+  it("keeps the turn running without the product's tool context when the product can't supply it", async () => {
+    await loadHouseProduct(async () => { throw new Error("machine runtime config is missing") })
+    mockGetAgentName.mockReturnValue("caretaker")
+    cacheProviderCredentialRecords("caretaker", [
       createProviderCredentialRecord({ provider: "minimax", credentials: { apiKey: "minimax-test-key" }, config: {}, provenance: { source: "manual" }, now: new Date("2026-03-06T11:58:00.000Z") }),
     ], new Date("2026-03-06T11:59:00.000Z"))
     mockLoadSession.mockReturnValue(null)
     const now = () => new Date("2026-03-06T12:00:00.000Z")
-    const decision = writeLedgeredPrivateTurnDecision({ request: { agent: "sanctuary", originRefs: [{ kind: "unit-test", id: "sanctuary-noconfig" }] }, decidedAt: now().toISOString() })
+    const decision = writeLedgeredPrivateTurnDecision({ request: { agent: "caretaker", originRefs: [{ kind: "unit-test", id: "product-noconfig" }] }, decidedAt: now().toISOString() })
     await runPrivateRuntimeTurn({ reason: "instinct", now, privateTurnDecision: decision })
     const ctx = mockHandleInboundTurn.mock.calls[0][0].runAgentOptions.toolContext
-    expect(ctx.sanctuary).toBeUndefined()
+    expect(ctx.house).toBeUndefined()
     expect(ctx.autonomousTurnKind).toBe("instinct")
   })
 
-  it("attaches the Sanctuary tool context and the autonomous turn kind on await, habit and instinct turns of the sanctuary agent", async () => {
-    mockGetAgentName.mockReturnValue("sanctuary")
-    cacheProviderCredentialRecords("sanctuary", [
+  it("attaches the product's tool context and the autonomous turn kind on await, habit and instinct turns of the product's agent", async () => {
+    await loadHouseProduct()
+    mockGetAgentName.mockReturnValue("caretaker")
+    cacheProviderCredentialRecords("caretaker", [
       createProviderCredentialRecord({ provider: "minimax", credentials: { apiKey: "minimax-test-key" }, config: {}, provenance: { source: "manual" }, now: new Date("2026-03-06T11:58:00.000Z") }),
     ], new Date("2026-03-06T11:59:00.000Z"))
-    cacheMachineRuntimeCredentialConfig("sanctuary", { unraidGraphqlUrl: "http://unraid.test/graphql", unraidReadApiKey: "read-test", unraidWriteApiKey: "write-test", jellyfin: { userId: "b".repeat(32), accessToken: "a".repeat(32), folderIds: "library-a,library-b" } })
-    const runSanctuaryTurn = (o: Parameters<typeof runPrivateRuntimeTurn>[0]) => {
+    const runProductTurn = (o: Parameters<typeof runPrivateRuntimeTurn>[0]) => {
       const now = () => new Date("2026-03-06T12:00:00.000Z")
-      const originRefs: PrivateTurnRequest["originRefs"] = [{ kind: "unit-test", id: `sanctuary-${++privateDecisionCounter}` }]
+      const originRefs: PrivateTurnRequest["originRefs"] = [{ kind: "unit-test", id: `product-${++privateDecisionCounter}` }]
       if (o?.awaitName) originRefs.push({ kind: "await", id: o.awaitName })
-      const decision = writeLedgeredPrivateTurnDecision({ request: { agent: "sanctuary", originRefs }, decidedAt: now().toISOString() })
+      const decision = writeLedgeredPrivateTurnDecision({ request: { agent: "caretaker", originRefs }, decidedAt: now().toISOString() })
       return runPrivateRuntimeTurn({ ...o, now, privateTurnDecision: decision })
     }
     const awaitingDir = path.join(agentRoot, "awaiting")
     fs.mkdirSync(awaitingDir, { recursive: true })
     fs.writeFileSync(path.join(awaitingDir, "chef-show.md"), "---\ncondition: download landed\ncadence: 30m\nstatus: pending\nfiled_from: unknown\nfiled_for_friend_id: null\nfiled_from_key: null\nrequest_id: null\n---\n\nCheck the queue.", "utf8")
     mockLoadSession.mockReturnValue(null)
-    await runSanctuaryTurn({ reason: "await", awaitName: "chef-show" })
+    await runProductTurn({ reason: "await", awaitName: "chef-show" })
     const awaitCtx = mockHandleInboundTurn.mock.calls[0][0].runAgentOptions.toolContext
     expect(awaitCtx.autonomousTurnKind).toBe("await")
     expect(awaitCtx.autonomousAwaitName).toBe("chef-show")
     // A system await carries no relationship; its tick runs as the self friend, which the house-care digest relies on to stay "scheduled".
     expect(awaitCtx.relationshipAuthorization).toBeUndefined()
     expect((await mockHandleInboundTurn.mock.calls[0][0].friendResolver.resolve()).friend.id).toBe(SELF_FRIEND_ID)
-    expect(typeof awaitCtx.sanctuary.getDownloadQueue).toBe("function")
-    const queueTool = (await import("../../repertoire/tools-unraid")).unraidToolDefinitions.find((d) => d.tool.function.name === "sanctuary_get_download_queue")!
-    const queueResult = JSON.parse(await queueTool.handler({}, awaitCtx))
-    expect(queueResult.error?.code).not.toBe("tool_context_missing")
-    await runSanctuaryTurn({ reason: "instinct" })
+    expect(awaitCtx.house).toBe(HOUSE_RUNTIME)
+    await runProductTurn({ reason: "instinct" })
     const instinctCtx = mockHandleInboundTurn.mock.calls[1][0].runAgentOptions.toolContext
     expect(instinctCtx.autonomousTurnKind).toBe("instinct")
     expect(instinctCtx.autonomousAwaitName).toBeUndefined()
-    expect(instinctCtx.sanctuary).toBeDefined()
-    await runSanctuaryTurn({ reason: "heartbeat" })
+    expect(instinctCtx.house).toBe(HOUSE_RUNTIME)
+    await runProductTurn({ reason: "heartbeat" })
     expect(mockHandleInboundTurn.mock.calls[2][0].runAgentOptions.toolContext.autonomousTurnKind).toBe("scheduler")
   })
 
   it("fails a turn for the product's own event when its turn context is missing, and runs any other private turn without it", async () => {
     const { privateTurnProductContext } = await import("../../senses/private-runtime")
-    // The Butler under its new name has no machine runtime config cached in this file.
-    await expect(privateTurnProductContext("butler", "sanctuary-health")).rejects.toThrow(/machine runtime config is missing/)
-    await expect(privateTurnProductContext("butler", "sanctuary-usenet")).rejects.toThrow(/machine runtime config is missing/)
-    await expect(privateTurnProductContext("butler", "other-source")).resolves.toEqual({})
-    await expect(privateTurnProductContext("butler", undefined)).resolves.toEqual({})
-    await expect(privateTurnProductContext("unconfigured-agent", "sanctuary-health")).resolves.toEqual({})
+    await loadHouseProduct(async () => { throw new Error("machine runtime config is missing") })
+    await expect(privateTurnProductContext("caretaker", "house-health")).rejects.toThrow(/machine runtime config is missing/)
+    await expect(privateTurnProductContext("caretaker", "house-watch")).rejects.toThrow(/machine runtime config is missing/)
+    await expect(privateTurnProductContext("caretaker", "other-source")).resolves.toEqual({})
+    await expect(privateTurnProductContext("caretaker", undefined)).resolves.toEqual({})
+    await expect(privateTurnProductContext("unconfigured-agent", "house-health")).resolves.toEqual({})
   })
 
-  it("does not attach the Sanctuary tool context for other agents", async () => {
+  it("does not attach the product's tool context for other agents", async () => {
+    await loadHouseProduct()
     mockLoadSession.mockReturnValue(null)
     await runApprovedPrivateRuntimeTurn({ reason: "instinct", now: () => new Date("2026-03-06T12:00:00.000Z") })
-    expect(mockHandleInboundTurn.mock.calls[0][0].runAgentOptions.toolContext.sanctuary).toBeUndefined()
+    expect(mockHandleInboundTurn.mock.calls[0][0].runAgentOptions.toolContext.house).toBeUndefined()
   })
 
   it("re-resolves a scheduled household await with its request-bound relationship tools after restart", async () => {
     fs.writeFileSync(path.join(agentRoot, "tool-profiles.json"), JSON.stringify({ version: 2, profiles: {
-      "sanctuary-owner": { version: 3, contextScopes: ["household.status"], toolNames: ["await_condition", "resolve_await", "steward_policy_manage"], effectScopes: ["telegram.owner_event"] },
-      "sanctuary-household": { version: 3, contextScopes: ["household.status", "own_requests"], toolNames: ["await_condition", "resolve_await", "unraid_get_system"], effectScopes: ["telegram.request_return"] },
+      "sample-owner": { version: 3, contextScopes: ["household.status"], toolNames: ["await_condition", "resolve_await", "house_chore"], effectScopes: ["telegram.owner_event"] },
+      "sample-household": { version: 3, contextScopes: ["household.status", "own_requests"], toolNames: ["await_condition", "resolve_await", "house_status"], effectScopes: ["telegram.request_return"] },
     } }))
     const friendStore = new FileFriendStore(path.join(agentRoot, "friends"))
-    await friendStore.put("household", { id: "household", name: "Household member", trustLevel: "friend", admissionState: "active", initiativePolicy: "request_follow_up_only", capabilityProfileId: "sanctuary-household", externalIds: [], tenantMemberships: [], toolPreferences: {}, notes: {}, totalTokens: 0, createdAt: "2026-08-29T00:00:00.000Z", updatedAt: "2026-08-29T00:00:00.000Z", schemaVersion: 1 })
+    await friendStore.put("household", { id: "household", name: "Household member", trustLevel: "friend", admissionState: "active", initiativePolicy: "request_follow_up_only", capabilityProfileId: "sample-household", externalIds: [], tenantMemberships: [], toolPreferences: {}, notes: {}, totalTokens: 0, createdAt: "2026-08-29T00:00:00.000Z", updatedAt: "2026-08-29T00:00:00.000Z", schemaVersion: 1 })
     const awaitingDir = path.join(agentRoot, "awaiting")
     fs.mkdirSync(awaitingDir, { recursive: true })
     const obligation = createObligation(agentRoot, { origin: { friendId: "household", channel: "telegram", key: "telegram:777:888" }, owedTo: { friendId: "household", channel: "telegram", key: "telegram:777:888" }, requestId: "request-1", content: "watch hostile" })
@@ -2548,20 +2554,20 @@ describe("private runtime", () => {
     mockGetToolsForChannel.mockReturnValue([
       { type: "function", function: { name: "await_condition", description: "await", parameters: {} } },
       { type: "function", function: { name: "resolve_await", description: "resolve", parameters: {} } },
-      { type: "function", function: { name: "unraid_get_system", description: "system", parameters: {} } },
-      { type: "function", function: { name: "steward_policy_manage", description: "policy", parameters: {} } },
+      { type: "function", function: { name: "house_status", description: "system", parameters: {} } },
+      { type: "function", function: { name: "house_chore", description: "policy", parameters: {} } },
       { type: "function", function: { name: "shell", description: "shell", parameters: {} } },
       { type: "function", function: { name: "send_message", description: "send", parameters: {} } },
     ])
 
     await runApprovedPrivateRuntimeTurn({ reason: "await", awaitName: "hostile", now: () => new Date("2026-08-29T00:05:00.000Z") })
     let runOptions = mockHandleInboundTurn.mock.calls[0][0].runAgentOptions
-    expect(runOptions.tools.map((tool: any) => tool.function.name)).toEqual(["await_condition", "resolve_await", "unraid_get_system"])
-    expect(runOptions.tools.map((tool: any) => tool.function.name)).not.toEqual(expect.arrayContaining(["shell", "send_message", "steward_policy_manage"]))
-    expect(runOptions.toolContext.context.friend).toMatchObject({ id: "household", capabilityProfileId: "sanctuary-household" })
+    expect(runOptions.tools.map((tool: any) => tool.function.name)).toEqual(["await_condition", "resolve_await", "house_status"])
+    expect(runOptions.tools.map((tool: any) => tool.function.name)).not.toEqual(expect.arrayContaining(["shell", "send_message", "house_chore"]))
+    expect(runOptions.toolContext.context.friend).toMatchObject({ id: "household", capabilityProfileId: "sample-household" })
     expect(runOptions.toolContext.currentSession).toMatchObject({ friendId: "household", channel: "telegram", key: "telegram:777:888", sessionPath: expect.any(String) })
     await expect(runOptions.toolContext.relationshipAuthorization.authorizeTool("shell", {})).resolves.toMatchObject({ allowed: false })
-    await expect(runOptions.toolContext.relationshipAuthorization.authorizeTool("resolve_await", { name: "hostile" })).resolves.toMatchObject({ allowed: true, profileId: "sanctuary-household" })
+    await expect(runOptions.toolContext.relationshipAuthorization.authorizeTool("resolve_await", { name: "hostile" })).resolves.toMatchObject({ allowed: true, profileId: "sample-household" })
     const active = (await friendStore.get("household"))!
     await friendStore.put("household", { ...active, admissionState: "revoked", initiativePolicy: "none", updatedAt: "2026-08-29T00:06:00.000Z" })
     await expect(runOptions.toolContext.relationshipAuthorization.authorizeTool("resolve_await", { name: "hostile" })).rejects.toThrow(/admission or profile is not active/i)
@@ -2572,10 +2578,10 @@ describe("private runtime", () => {
 
   it("preserves the owner's current profile on a scheduled owner await", async () => {
     fs.writeFileSync(path.join(agentRoot, "tool-profiles.json"), JSON.stringify({ version: 2, profiles: {
-      "sanctuary-owner": { version: 3, contextScopes: ["household.status", "household.policy"], toolNames: ["await_condition", "resolve_await", "steward_policy_manage"], effectScopes: ["telegram.owner_event"] },
+      "sample-owner": { version: 3, contextScopes: ["household.status", "household.policy"], toolNames: ["await_condition", "resolve_await", "house_chore"], effectScopes: ["telegram.owner_event"] },
     } }))
     const friendStore = new FileFriendStore(path.join(agentRoot, "friends"))
-    await friendStore.put("owner", { id: "owner", name: "Ari", trustLevel: "family", admissionState: "active", initiativePolicy: "proactive", capabilityProfileId: "sanctuary-owner", externalIds: [], tenantMemberships: [], toolPreferences: {}, notes: {}, totalTokens: 0, createdAt: "2026-08-29T00:00:00.000Z", updatedAt: "2026-08-29T00:00:00.000Z", schemaVersion: 1 })
+    await friendStore.put("owner", { id: "owner", name: "Ari", trustLevel: "family", admissionState: "active", initiativePolicy: "proactive", capabilityProfileId: "sample-owner", externalIds: [], tenantMemberships: [], toolPreferences: {}, notes: {}, totalTokens: 0, createdAt: "2026-08-29T00:00:00.000Z", updatedAt: "2026-08-29T00:00:00.000Z", schemaVersion: 1 })
     fs.mkdirSync(path.join(agentRoot, "awaiting"), { recursive: true })
     const obligation = createObligation(agentRoot, { origin: { friendId: "owner", channel: "telegram", key: "telegram:owner" }, owedTo: { friendId: "owner", channel: "telegram", key: "telegram:owner" }, requestId: "owner-request", content: "check policy" })
     advanceObligation(agentRoot, obligation.id, { currentSurface: { kind: "session", label: "telegram/telegram:owner" }, currentArtifact: "awaiting/owner-await.md", nextAction: "check policy" })
@@ -2583,38 +2589,38 @@ describe("private runtime", () => {
     mockGetToolsForChannel.mockReturnValue([
       { type: "function", function: { name: "await_condition", description: "await", parameters: {} } },
       { type: "function", function: { name: "resolve_await", description: "resolve", parameters: {} } },
-      { type: "function", function: { name: "steward_policy_manage", description: "policy", parameters: {} } },
+      { type: "function", function: { name: "house_chore", description: "policy", parameters: {} } },
       { type: "function", function: { name: "shell", description: "shell", parameters: {} } },
     ])
 
     await runApprovedPrivateRuntimeTurn({ reason: "await", awaitName: "owner-await", now: () => new Date("2026-08-29T00:05:00.000Z") })
     const runOptions = mockHandleInboundTurn.mock.calls[0][0].runAgentOptions
-    expect(runOptions.tools.map((tool: any) => tool.function.name)).toEqual(["await_condition", "resolve_await", "steward_policy_manage"])
-    expect(runOptions.toolContext.relationshipAuthorization.profileId).toBe("sanctuary-owner")
+    expect(runOptions.tools.map((tool: any) => tool.function.name)).toEqual(["await_condition", "resolve_await", "house_chore"])
+    expect(runOptions.toolContext.relationshipAuthorization.profileId).toBe("sample-owner")
   })
 
   it("keeps an exactly bound external-event await resolve-only at advertisement and execution", async () => {
     fs.writeFileSync(path.join(agentRoot, "tool-profiles.json"), JSON.stringify({ version: 2, profiles: {
-      "sanctuary-owner": { version: 4, contextScopes: ["household.status"], toolNames: ["await_condition", "resolve_await", "unraid_restart_container"], effectScopes: ["telegram.owner_event"] },
-      "sanctuary-event": { version: 3, contextScopes: ["household.status"], toolNames: ["await_condition", "resolve_await", "unraid_restart_container"], effectScopes: ["telegram.owner_event"] },
+      "sample-owner": { version: 4, contextScopes: ["household.status"], toolNames: ["await_condition", "resolve_await", "house_restart"], effectScopes: ["telegram.owner_event"] },
+      "sample-event": { version: 3, contextScopes: ["household.status"], toolNames: ["await_condition", "resolve_await", "house_restart"], effectScopes: ["telegram.owner_event"] },
     } }))
     const friendStore = new FileFriendStore(path.join(agentRoot, "friends"))
-    await friendStore.put("owner", { id: "owner", name: "Ari", trustLevel: "family", admissionState: "active", initiativePolicy: "proactive", capabilityProfileId: "sanctuary-owner", externalIds: [], tenantMemberships: [], toolPreferences: {}, notes: {}, totalTokens: 0, createdAt: "2026-08-29T00:00:00.000Z", updatedAt: "2026-08-29T00:00:00.000Z", schemaVersion: 1 })
+    await friendStore.put("owner", { id: "owner", name: "Ari", trustLevel: "family", admissionState: "active", initiativePolicy: "proactive", capabilityProfileId: "sample-owner", externalIds: [], tenantMemberships: [], toolPreferences: {}, notes: {}, totalTokens: 0, createdAt: "2026-08-29T00:00:00.000Z", updatedAt: "2026-08-29T00:00:00.000Z", schemaVersion: 1 })
     fs.mkdirSync(path.join(agentRoot, "awaiting"), { recursive: true })
-    fs.writeFileSync(path.join(agentRoot, "awaiting", "event-wait.md"), "---\ncondition: wake the scoped event\ncadence: 5m\nwake_at: 2026-08-30T17:00:00.000Z\nstatus: pending\nfiled_from: external-event\nfiled_for_friend_id: owner\nfiled_from_key: /events/sanctuary/usenet/event.json\nrequest_id: null\n---\n", "utf8")
+    fs.writeFileSync(path.join(agentRoot, "awaiting", "event-wait.md"), "---\ncondition: wake the scoped event\ncadence: 5m\nwake_at: 2026-08-30T17:00:00.000Z\nstatus: pending\nfiled_from: external-event\nfiled_for_friend_id: owner\nfiled_from_key: /events/caretaker/house-watch/event.json\nrequest_id: null\n---\n", "utf8")
     mockHasActiveExternalEventAwait.mockReturnValue(true)
     mockGetToolsForChannel.mockReturnValue([
       { type: "function", function: { name: "resolve_await", description: "resolve", parameters: {} } },
-      { type: "function", function: { name: "unraid_restart_container", description: "restart", parameters: {} } },
+      { type: "function", function: { name: "house_restart", description: "restart", parameters: {} } },
       { type: "function", function: { name: "shell", description: "shell", parameters: {} } },
     ])
 
     await runApprovedPrivateRuntimeTurn({ reason: "await", awaitName: "event-wait", now: () => new Date("2026-08-30T17:00:00.000Z") })
     const runOptions = mockHandleInboundTurn.mock.calls[0][0].runAgentOptions
     expect(runOptions.tools.map((tool: any) => tool.function.name)).toEqual(["resolve_await"])
-    expect(runOptions.toolContext.awaitTick).toEqual({ awaitName: "event-wait", friendId: "owner", channel: "external-event", key: "/events/sanctuary/usenet/event.json", requestId: null })
-    await expect(runOptions.toolContext.relationshipAuthorization.authorizeTool("resolve_await", { name: "event-wait" })).resolves.toMatchObject({ allowed: true, profileId: "sanctuary-event" })
-    await expect(runOptions.toolContext.relationshipAuthorization.authorizeTool("unraid_restart_container", { name: "jellyfin" })).resolves.toMatchObject({ allowed: false, reason: expect.stringContaining("resolve-only") })
+    expect(runOptions.toolContext.awaitTick).toEqual({ awaitName: "event-wait", friendId: "owner", channel: "external-event", key: "/events/caretaker/house-watch/event.json", requestId: null })
+    await expect(runOptions.toolContext.relationshipAuthorization.authorizeTool("resolve_await", { name: "event-wait" })).resolves.toMatchObject({ allowed: true, profileId: "sample-event" })
+    await expect(runOptions.toolContext.relationshipAuthorization.authorizeTool("house_restart", { name: "jellyfin" })).resolves.toMatchObject({ allowed: false, reason: expect.stringContaining("resolve-only") })
     await expect(runOptions.toolContext.relationshipAuthorization.authorizeTool("shell", {})).resolves.toMatchObject({ allowed: false })
     mockHandleInboundTurn.mockClear()
     mockHasActiveExternalEventAwait.mockReturnValue(false)
@@ -2625,11 +2631,11 @@ describe("private runtime", () => {
 
   it("terminally cancels an orphaned external-event await before starting the model", async () => {
     fs.writeFileSync(path.join(agentRoot, "tool-profiles.json"), JSON.stringify({ version: 2, profiles: {
-      "sanctuary-owner": { version: 1, contextScopes: [], toolNames: ["resolve_await"], effectScopes: [] },
-      "sanctuary-event": { version: 1, contextScopes: [], toolNames: ["resolve_await"], effectScopes: [] },
+      "sample-owner": { version: 1, contextScopes: [], toolNames: ["resolve_await"], effectScopes: [] },
+      "sample-event": { version: 1, contextScopes: [], toolNames: ["resolve_await"], effectScopes: [] },
     } }))
     const friendStore = new FileFriendStore(path.join(agentRoot, "friends"))
-    await friendStore.put("owner", { id: "owner", name: "Ari", trustLevel: "family", admissionState: "active", initiativePolicy: "proactive", capabilityProfileId: "sanctuary-owner", externalIds: [], tenantMemberships: [], toolPreferences: {}, notes: {}, totalTokens: 0, createdAt: "2026-08-29T00:00:00.000Z", updatedAt: "2026-08-29T00:00:00.000Z", schemaVersion: 1 })
+    await friendStore.put("owner", { id: "owner", name: "Ari", trustLevel: "family", admissionState: "active", initiativePolicy: "proactive", capabilityProfileId: "sample-owner", externalIds: [], tenantMemberships: [], toolPreferences: {}, notes: {}, totalTokens: 0, createdAt: "2026-08-29T00:00:00.000Z", updatedAt: "2026-08-29T00:00:00.000Z", schemaVersion: 1 })
     fs.mkdirSync(path.join(agentRoot, "awaiting"), { recursive: true })
     fs.writeFileSync(path.join(agentRoot, "awaiting", "orphan.md"), "---\ncondition: wake\ncadence: 5m\nwake_at: 2026-08-30T17:00:00.000Z\nstatus: pending\nfiled_from: external-event\nfiled_for_friend_id: owner\nfiled_from_key: /events/orphan.json\nrequest_id: null\n---\n", "utf8")
     mockHasActiveExternalEventAwait.mockReturnValue(false)
@@ -2642,11 +2648,11 @@ describe("private runtime", () => {
 
   it("terminally cancels an external-event await whose relationship is not the owner profile", async () => {
     fs.writeFileSync(path.join(agentRoot, "tool-profiles.json"), JSON.stringify({ version: 2, profiles: {
-      "sanctuary-household": { version: 1, contextScopes: [], toolNames: ["resolve_await"], effectScopes: [] },
-      "sanctuary-event": { version: 1, contextScopes: [], toolNames: ["resolve_await"], effectScopes: [] },
+      "sample-household": { version: 1, contextScopes: [], toolNames: ["resolve_await"], effectScopes: [] },
+      "sample-event": { version: 1, contextScopes: [], toolNames: ["resolve_await"], effectScopes: [] },
     } }))
     const friendStore = new FileFriendStore(path.join(agentRoot, "friends"))
-    await friendStore.put("relative", { id: "relative", name: "Relative", trustLevel: "friend", admissionState: "active", initiativePolicy: "request_follow_up_only", capabilityProfileId: "sanctuary-household", externalIds: [], tenantMemberships: [], toolPreferences: {}, notes: {}, totalTokens: 0, createdAt: "2026-08-29T00:00:00.000Z", updatedAt: "2026-08-29T00:00:00.000Z", schemaVersion: 1 })
+    await friendStore.put("relative", { id: "relative", name: "Relative", trustLevel: "friend", admissionState: "active", initiativePolicy: "request_follow_up_only", capabilityProfileId: "sample-household", externalIds: [], tenantMemberships: [], toolPreferences: {}, notes: {}, totalTokens: 0, createdAt: "2026-08-29T00:00:00.000Z", updatedAt: "2026-08-29T00:00:00.000Z", schemaVersion: 1 })
     fs.mkdirSync(path.join(agentRoot, "awaiting"), { recursive: true })
     fs.writeFileSync(path.join(agentRoot, "awaiting", "wrong-owner.md"), "---\ncondition: wake\ncadence: 5m\nwake_at: 2026-08-30T17:00:00.000Z\nstatus: pending\nfiled_from: external-event\nfiled_for_friend_id: relative\nfiled_from_key: /events/wrong-owner.json\nrequest_id: null\n---\n", "utf8")
     mockHasActiveExternalEventAwait.mockReturnValue(true)
@@ -2666,8 +2672,8 @@ describe("private runtime", () => {
 
   describe("A2A-filed relationship awaits", () => {
     const profiles = { version: 2, profiles: {
-      "sanctuary-owner": { version: 3, contextScopes: ["household.status"], toolNames: ["await_condition", "resolve_await", "shell", "send_message"], effectScopes: ["telegram.owner_event"] },
-      "sanctuary-agent-peer": { version: 4, contextScopes: ["household.status"], toolNames: ["await_condition", "resolve_await", "send_message"], effectScopes: [] },
+      "sample-owner": { version: 3, contextScopes: ["household.status"], toolNames: ["await_condition", "resolve_await", "shell", "send_message"], effectScopes: ["telegram.owner_event"] },
+      "sample-agent-peer": { version: 4, contextScopes: ["household.status"], toolNames: ["await_condition", "resolve_await", "send_message"], effectScopes: [] },
     } }
     const peerDid = "did:key:z6MkAwaitPeer"
     const base = { externalIds: [], tenantMemberships: [], toolPreferences: {}, notes: {}, totalTokens: 0, createdAt: "2026-08-29T00:00:00.000Z", updatedAt: "2026-08-29T00:00:00.000Z", schemaVersion: 1 as const }
@@ -2678,9 +2684,9 @@ describe("private runtime", () => {
       // The trust directory is per agent name, and every test here shares one: start from no grants.
       fs.rmSync(operatorTrustDir(agentRoot), { recursive: true, force: true })
       const store = new FileFriendStore(path.join(agentRoot, "friends"))
-      if (options.owner !== false) await store.put("owner", { id: "owner", name: "Ari", trustLevel: "family", admissionState: "active", initiativePolicy: "proactive", capabilityProfileId: "sanctuary-owner", ...base })
-      if (options.owner === "second") await store.put("owner-2", { id: "owner-2", name: "Ari 2", trustLevel: "family", admissionState: "active", initiativePolicy: "proactive", capabilityProfileId: "sanctuary-owner", ...base })
-      await store.put("peer", { id: "peer", name: "Claude Code", trustLevel: "family", admissionState: "active", initiativePolicy: "reactive_only", capabilityProfileId: "sanctuary-agent-peer", kind: "agent", agentMeta: { bundleName: "peer", familiarity: 0, sharedMissions: [], outcomes: [], a2a: { did: peerDid, agentId: peerDid, endpointUrl: "https://peer.example/a2a" } }, ...base, ...options.peer } as any)
+      if (options.owner !== false) await store.put("owner", { id: "owner", name: "Ari", trustLevel: "family", admissionState: "active", initiativePolicy: "proactive", capabilityProfileId: "sample-owner", ...base })
+      if (options.owner === "second") await store.put("owner-2", { id: "owner-2", name: "Ari 2", trustLevel: "family", admissionState: "active", initiativePolicy: "proactive", capabilityProfileId: "sample-owner", ...base })
+      await store.put("peer", { id: "peer", name: "Claude Code", trustLevel: "family", admissionState: "active", initiativePolicy: "reactive_only", capabilityProfileId: "sample-agent-peer", kind: "agent", agentMeta: { bundleName: "peer", familiarity: 0, sharedMissions: [], outcomes: [], a2a: { did: peerDid, agentId: peerDid, endpointUrl: "https://peer.example/a2a" } }, ...base, ...options.peer } as any)
       if (options.grant !== false) setDelegatedCommandGrant(agentRoot, "peer", { grant: true, did: options.grant === "other-did" ? "did:key:z6MkSomeoneElse" : peerDid, source: "test operator" })
       fs.mkdirSync(path.join(agentRoot, "awaiting"), { recursive: true })
       const obligation = options.obligation === false ? null : createObligation(agentRoot, { origin: { friendId: "peer", channel: "a2a", key: "conv-1" }, owedTo: { friendId: "peer", channel: "a2a", key: "conv-1" }, requestId: "req-1", content: "watch release" })
@@ -2706,7 +2712,7 @@ describe("private runtime", () => {
       expect(runOptions.toolContext.context.friend).toMatchObject({ id: "peer" })
       expect(runOptions.toolContext.currentSession).toMatchObject({ friendId: "peer", channel: "a2a", key: "conv-1" })
       expect(runOptions.toolContext.awaitTick).toEqual({ awaitName: "release", friendId: "peer", channel: "a2a", key: "conv-1", requestId: "req-1" })
-      expect(runOptions.toolContext.relationshipAuthorization).toMatchObject({ requestId: "req-1", profileId: "sanctuary-agent-peer", relayed: true })
+      expect(runOptions.toolContext.relationshipAuthorization).toMatchObject({ requestId: "req-1", profileId: "sample-agent-peer", relayed: true })
       expect(runOptions.toolContext.relationshipAuthorization.advertisedToolNames).toEqual(["await_condition", "resolve_await"])
       await expect(runOptions.toolContext.relationshipAuthorization.authorizeTool("resolve_await", {})).resolves.toMatchObject({ allowed: true, friendId: "owner", requestId: "req-1" })
       await expect(runOptions.toolContext.relationshipAuthorization.authorizeTool("shell", {})).resolves.toMatchObject({ allowed: false })
@@ -2725,7 +2731,7 @@ describe("private runtime", () => {
         expect(runOptions.toolContext.awaitTick).toEqual({ awaitName: "release", friendId: "peer", channel: "a2a", key: "conv-1", requestId: null })
         expect(runOptions.toolContext.context.friend).toMatchObject({ id: "peer" })
         expect(runOptions.toolContext.relationshipAuthorization.requestId).toBeUndefined()
-        expect(runOptions.toolContext.relationshipAuthorization.profileId).toBe("sanctuary-agent-peer")
+        expect(runOptions.toolContext.relationshipAuthorization.profileId).toBe("sample-agent-peer")
         await expect(runOptions.toolContext.relationshipAuthorization.authorizeTool("resolve_await", {})).resolves.toMatchObject({ allowed: true, friendId: "peer" })
         await expect(runOptions.toolContext.relationshipAuthorization.authorizeTool("shell", {})).resolves.toMatchObject({ allowed: false })
         expect(fs.existsSync(path.join(agentRoot, "awaiting", "release.md"))).toBe(true)
@@ -2771,14 +2777,14 @@ describe("private runtime", () => {
 
     it.each([
       ["to an agent whose product lets a relayed command use them", ["test-agent"], ["media_queue"]],
-      ["not to an agent the product doesn't run", ["butler"], []],
+      ["not to an agent the product doesn't run", ["caretaker"], []],
     ])("offers the media MCP tools in the await tick by handing the shared MCP manager to tool selection, still filtered by the profile: %s", async (_label, agents, media) => {
-      const { product } = await import("../../products/butler")
-      loadProduct(BUTLER_PRODUCT_PATH, () => ({ product: { ...product, agents } }))
+      const { sampleProduct: product } = await import("../test-helpers/sample-product")
+      loadProduct(SAMPLE_PRODUCT_PATH, () => ({ product: { ...product, agents, a2a: { ...product.a2a!, delegation: { ...product.a2a!.delegation!, tools: ["media_queue"] } } } }))
       await setup()
       fs.writeFileSync(path.join(agentRoot, "tool-profiles.json"), JSON.stringify({ version: 2, profiles: {
-        "sanctuary-owner": { ...profiles.profiles["sanctuary-owner"], toolNames: [...profiles.profiles["sanctuary-owner"].toolNames, "media_queue", "media_fill_missing"] },
-        "sanctuary-agent-peer": { ...profiles.profiles["sanctuary-agent-peer"], toolNames: [...profiles.profiles["sanctuary-agent-peer"].toolNames, "media_queue"] },
+        "sample-owner": { ...profiles.profiles["sample-owner"], toolNames: [...profiles.profiles["sample-owner"].toolNames, "media_queue", "media_fill_missing"] },
+        "sample-agent-peer": { ...profiles.profiles["sample-agent-peer"], toolNames: [...profiles.profiles["sample-agent-peer"].toolNames, "media_queue"] },
       } }))
       const manager = { sentinel: "mcp-manager" }
       mockSharedMcpManager.current = manager
@@ -2804,7 +2810,7 @@ describe("private runtime", () => {
       ["a peer whose admission was revoked", { admissionState: "revoked" }, true, /admission or profile is not active/u],
       ["an agent with no resolvable owner", {}, false, /delegating owner cannot be resolved/u],
       ["an agent with two owners", {}, "second", /delegating owner cannot be resolved/u],
-      ["a peer that is itself the owner profile", { capabilityProfileId: "sanctuary-owner" }, false, /delegating owner cannot be resolved/u],
+      ["a peer that is itself the owner profile", { capabilityProfileId: "sample-owner" }, false, /delegating owner cannot be resolved/u],
       ["an ordinary peer chat that was never a delegated command", {}, true, /was not a delegated command the owner was notified of/u, false],
       ["a delegated command noticed to a different friend", {}, true, /was not a delegated command the owner was notified of/u, "other-friend"],
     ])("ends the await visibly for %s", async (_label, peer, owner, reason, notice = true) => {
@@ -2894,7 +2900,7 @@ describe("private runtime", () => {
 
   it("rejects an unsafe friend id before probing its exact file", async () => {
     fs.writeFileSync(path.join(agentRoot, "tool-profiles.json"), JSON.stringify({ version: 2, profiles: {
-      "sanctuary-event": { version: 1, contextScopes: [], toolNames: ["resolve_await"], effectScopes: [] },
+      "sample-event": { version: 1, contextScopes: [], toolNames: ["resolve_await"], effectScopes: [] },
     } }))
     fs.mkdirSync(path.join(agentRoot, "awaiting"), { recursive: true })
     fs.writeFileSync(path.join(agentRoot, "awaiting", "unsafe-friend-id.md"), "---\ncondition: check\ncadence: 5m\nwake_at: 2026-08-30T17:00:00.000Z\nstatus: pending\nfiled_from: external-event\nfiled_for_friend_id: bad/id\nfiled_from_key: /events/event.json\nrequest_id: null\n---\n", "utf8")
@@ -2919,11 +2925,11 @@ describe("private runtime", () => {
 
   it.each(["missing", "revoked", "profile-missing", "registry-profile-missing", "resolve-denied", "legacy", "obligation-missing", "fulfilled", "expired"] as const)("fails closed before the model for a %s relationship await", async (state) => {
     fs.writeFileSync(path.join(agentRoot, "tool-profiles.json"), JSON.stringify({ version: 2, profiles: {
-      "sanctuary-household": { version: 3, contextScopes: ["own_requests"], toolNames: state === "resolve-denied" ? [] : ["await_condition", "resolve_await"], effectScopes: ["telegram.request_return"] },
+      "sample-household": { version: 3, contextScopes: ["own_requests"], toolNames: state === "resolve-denied" ? [] : ["await_condition", "resolve_await"], effectScopes: ["telegram.request_return"] },
     } }))
     if (state === "revoked" || state === "profile-missing" || state === "registry-profile-missing" || state === "resolve-denied" || state === "obligation-missing" || state === "fulfilled" || state === "expired") {
       const friendStore = new FileFriendStore(path.join(agentRoot, "friends"))
-      await friendStore.put("household", { id: "household", name: "Household member", trustLevel: "friend", admissionState: state === "revoked" ? "revoked" : "active", initiativePolicy: state === "revoked" ? "none" : "request_follow_up_only", ...(state === "profile-missing" ? {} : { capabilityProfileId: state === "registry-profile-missing" ? "unknown-profile" : "sanctuary-household" }), externalIds: [], tenantMemberships: [], toolPreferences: {}, notes: {}, totalTokens: 0, createdAt: "2026-08-29T00:00:00.000Z", updatedAt: "2026-08-29T00:00:00.000Z", schemaVersion: 1 })
+      await friendStore.put("household", { id: "household", name: "Household member", trustLevel: "friend", admissionState: state === "revoked" ? "revoked" : "active", initiativePolicy: state === "revoked" ? "none" : "request_follow_up_only", ...(state === "profile-missing" ? {} : { capabilityProfileId: state === "registry-profile-missing" ? "unknown-profile" : "sample-household" }), externalIds: [], tenantMemberships: [], toolPreferences: {}, notes: {}, totalTokens: 0, createdAt: "2026-08-29T00:00:00.000Z", updatedAt: "2026-08-29T00:00:00.000Z", schemaVersion: 1 })
     }
     fs.mkdirSync(path.join(agentRoot, "awaiting"), { recursive: true })
     const friendId = state === "missing" ? "missing" : "household"
@@ -2945,10 +2951,10 @@ describe("private runtime", () => {
 
   it.each(["registry", "friend"] as const)("preserves a request await when its %s record cannot be read", async (unreadable) => {
     fs.writeFileSync(path.join(agentRoot, "tool-profiles.json"), JSON.stringify({ version: 2, profiles: {
-      "sanctuary-household": { version: 1, contextScopes: ["own_requests"], toolNames: ["resolve_await"], effectScopes: ["telegram.request_return"] },
+      "sample-household": { version: 1, contextScopes: ["own_requests"], toolNames: ["resolve_await"], effectScopes: ["telegram.request_return"] },
     } }), "utf8")
     const friendStore = new FileFriendStore(path.join(agentRoot, "friends"))
-    await friendStore.put("household", { id: "household", name: "Household member", trustLevel: "friend", admissionState: "active", initiativePolicy: "request_follow_up_only", capabilityProfileId: "sanctuary-household", externalIds: [], tenantMemberships: [], toolPreferences: {}, notes: {}, totalTokens: 0, createdAt: "2026-08-29T00:00:00.000Z", updatedAt: "2026-08-29T00:00:00.000Z", schemaVersion: 1 })
+    await friendStore.put("household", { id: "household", name: "Household member", trustLevel: "friend", admissionState: "active", initiativePolicy: "request_follow_up_only", capabilityProfileId: "sample-household", externalIds: [], tenantMemberships: [], toolPreferences: {}, notes: {}, totalTokens: 0, createdAt: "2026-08-29T00:00:00.000Z", updatedAt: "2026-08-29T00:00:00.000Z", schemaVersion: 1 })
     fs.mkdirSync(path.join(agentRoot, "awaiting"), { recursive: true })
     const obligation = createObligation(agentRoot, { origin: { friendId: "household", channel: "telegram", key: "telegram:777:888" }, owedTo: { friendId: "household", channel: "telegram", key: "telegram:777:888" }, requestId: "request-1", content: "wait" })
     advanceObligation(agentRoot, obligation.id, { currentSurface: { kind: "session", label: "telegram/telegram:777:888" }, currentArtifact: "awaiting/repair.md", nextAction: "wait" })
@@ -2962,10 +2968,10 @@ describe("private runtime", () => {
 
   it.each(["friend-record-mismatch", "authorization-subject-mismatch"] as const)("fails closed on defensive %s relationship authority corruption", async (state) => {
     fs.writeFileSync(path.join(agentRoot, "tool-profiles.json"), JSON.stringify({ version: 2, profiles: {
-      "sanctuary-household": { version: 3, contextScopes: ["own_requests"], toolNames: ["resolve_await"], effectScopes: ["telegram.request_return"] },
+      "sample-household": { version: 3, contextScopes: ["own_requests"], toolNames: ["resolve_await"], effectScopes: ["telegram.request_return"] },
     } }))
     const store = new FileFriendStore(path.join(agentRoot, "friends"))
-    await store.put("household", { id: "household", name: "Household member", trustLevel: "friend", admissionState: "active", initiativePolicy: "request_follow_up_only", capabilityProfileId: "sanctuary-household", externalIds: [], tenantMemberships: [], toolPreferences: {}, notes: {}, totalTokens: 0, createdAt: "2026-08-29T00:00:00.000Z", updatedAt: "2026-08-29T00:00:00.000Z", schemaVersion: 1 })
+    await store.put("household", { id: "household", name: "Household member", trustLevel: "friend", admissionState: "active", initiativePolicy: "request_follow_up_only", capabilityProfileId: "sample-household", externalIds: [], tenantMemberships: [], toolPreferences: {}, notes: {}, totalTokens: 0, createdAt: "2026-08-29T00:00:00.000Z", updatedAt: "2026-08-29T00:00:00.000Z", schemaVersion: 1 })
     if (state === "friend-record-mismatch") {
       const friendPath = path.join(agentRoot, "friends", "household.json")
       const record = JSON.parse(fs.readFileSync(friendPath, "utf8"))
@@ -2983,7 +2989,7 @@ describe("private runtime", () => {
 
   it("propagates non-missing friend-file read failures while resolving relationship authority", async () => {
     fs.writeFileSync(path.join(agentRoot, "tool-profiles.json"), JSON.stringify({ version: 2, profiles: {
-      "sanctuary-household": { version: 3, contextScopes: ["own_requests"], toolNames: ["resolve_await"], effectScopes: ["telegram.request_return"] },
+      "sample-household": { version: 3, contextScopes: ["own_requests"], toolNames: ["resolve_await"], effectScopes: ["telegram.request_return"] },
     } }))
     const obligation = createObligation(agentRoot, { origin: { friendId: "missing-friend", channel: "telegram", key: "telegram:777:888" }, owedTo: { friendId: "missing-friend", channel: "telegram", key: "telegram:777:888" }, requestId: "request-unreadable", content: "unreadable" })
     advanceObligation(agentRoot, obligation.id, { currentSurface: { kind: "session", label: "telegram/telegram:777:888" }, currentArtifact: "awaiting/unreadable.md", nextAction: "unreadable" })
@@ -5000,12 +5006,12 @@ describe("private runtime", () => {
     fs.writeFileSync(path.join(agentRoot, "tool-profiles.json"), JSON.stringify({
       version: 2,
       profiles: {
-        "sanctuary-owner": { version: 3, contextScopes: ["household.status"], toolNames: ["external_event_disposition", "await_condition"], effectScopes: [] },
-        "sanctuary-event": { version: 2, contextScopes: ["household.status"], toolNames: ["external_event_disposition", "await_condition", "rest", "settle", "speak"], effectScopes: [] },
+        "sample-owner": { version: 3, contextScopes: ["household.status"], toolNames: ["external_event_disposition", "await_condition"], effectScopes: [] },
+        "sample-event": { version: 2, contextScopes: ["household.status"], toolNames: ["external_event_disposition", "await_condition", "rest", "settle", "speak"], effectScopes: [] },
       },
     }))
     const friendStore = new FileFriendStore(path.join(agentRoot, "friends"))
-    await friendStore.put("owner", { id: "owner", name: "Ari", trustLevel: "family", admissionState: "active", initiativePolicy: "proactive", capabilityProfileId: "sanctuary-owner", relationshipPolicy: { schemaVersion: 1, version: 1, preferences: { communication: { value: "Signal over noise: investigate before pinging me. Use plain language and lead with actions taken.", provenance: "stated", version: 1, source: "telegram explicit turn evt-1" } } }, externalIds: [], tenantMemberships: [], toolPreferences: {}, notes: { background: { value: "This ordinary note must not become event-turn policy.", savedAt: "2026-08-29T00:00:00.000Z" } }, totalTokens: 0, createdAt: "2026-08-29T00:00:00.000Z", updatedAt: "2026-08-29T00:00:00.000Z", schemaVersion: 1 })
+    await friendStore.put("owner", { id: "owner", name: "Ari", trustLevel: "family", admissionState: "active", initiativePolicy: "proactive", capabilityProfileId: "sample-owner", relationshipPolicy: { schemaVersion: 1, version: 1, preferences: { communication: { value: "Signal over noise: investigate before pinging me. Use plain language and lead with actions taken.", provenance: "stated", version: 1, source: "telegram explicit turn evt-1" } } }, externalIds: [], tenantMemberships: [], toolPreferences: {}, notes: { background: { value: "This ordinary note must not become event-turn policy.", savedAt: "2026-08-29T00:00:00.000Z" } }, totalTokens: 0, createdAt: "2026-08-29T00:00:00.000Z", updatedAt: "2026-08-29T00:00:00.000Z", schemaVersion: 1 })
     mockGetToolsForChannel.mockReturnValue([
       { type: "function", function: { name: "external_event_disposition", description: "dispose", parameters: {} } },
       { type: "function", function: { name: "await_condition", description: "await", parameters: {} } },
@@ -5034,7 +5040,7 @@ describe("private runtime", () => {
     const tools = mockHandleInboundTurn.mock.calls[0][0].runAgentOptions.tools
     expect(tools.map((tool: any) => tool.function.name)).toEqual(["external_event_disposition", "await_condition"])
     const toolContext = mockHandleInboundTurn.mock.calls[0][0].runAgentOptions.toolContext
-    expect(toolContext.relationshipAuthorization.profileId).toBe("sanctuary-event")
+    expect(toolContext.relationshipAuthorization.profileId).toBe("sample-event")
     const eventMessage = String(mockHandleInboundTurn.mock.calls[0][0].messages[0].content)
     expect(eventMessage).toContain("Ari's presentation preferences")
     expect(eventMessage).toContain("source=telegram explicit turn evt-1; provenance=stated; category=communication; value=Signal over noise")
@@ -5042,72 +5048,71 @@ describe("private runtime", () => {
     expect(eventMessage).not.toContain("ordinary note")
     expect(toolContext.relationshipAuthorization.actor).toBeUndefined()
     expect(toolContext.externalEventAuthority.authorizeDisposition({})).toEqual({ allowed: true, reason: "relationship-authorized" })
-    await expect(toolContext.relationshipAuthorization.authorizeTool("external_event_disposition", {})).resolves.toMatchObject({ allowed: true, profileId: "sanctuary-event", profileVersion: 2 })
+    await expect(toolContext.relationshipAuthorization.authorizeTool("external_event_disposition", {})).resolves.toMatchObject({ allowed: true, profileId: "sample-event", profileVersion: 2 })
     await friendStore.put("owner", { ...(await friendStore.get("owner"))!, admissionState: "revoked", updatedAt: "2026-08-29T00:01:00.000Z" })
     await expect(toolContext.relationshipAuthorization.authorizeTool("external_event_disposition", {})).resolves.toMatchObject({ allowed: false, reason: expect.stringContaining("admission") })
   })
 
   it.each(["version", "event capability", "owner capability", "invalid registry", "missing registry", "owner trust"] as const)("A-006 rechecks live event profile %s instead of the turn's cached registry", async (change) => {
-    cacheMachineRuntimeCredentialConfig("test-agent", { unraidGraphqlUrl: "http://unraid.test/graphql", unraidReadApiKey: "read-test", unraidWriteApiKey: "write-test", jellyfin: { userId: "b".repeat(32), accessToken: "a".repeat(32), folderIds: "library-a,library-b" } })
     const profilePath = path.join(agentRoot, "tool-profiles.json")
     const registry = { version: 2, profiles: {
-      "sanctuary-owner": { version: 3, contextScopes: ["household.status"], toolNames: ["external_event_disposition", "unraid_restart_container"], effectScopes: [] },
-      "sanctuary-event": { version: 2, contextScopes: ["household.status"], toolNames: ["external_event_disposition", "unraid_restart_container"], effectScopes: [] },
+      "sample-owner": { version: 3, contextScopes: ["household.status"], toolNames: ["external_event_disposition", "house_restart"], effectScopes: [] },
+      "sample-event": { version: 2, contextScopes: ["household.status"], toolNames: ["external_event_disposition", "house_restart"], effectScopes: [] },
     } }
     fs.writeFileSync(profilePath, JSON.stringify(registry))
     const friendStore = new FileFriendStore(path.join(agentRoot, "friends"))
-    await friendStore.put("owner", { id: "owner", name: "Ari", trustLevel: "family", admissionState: "active", initiativePolicy: "proactive", capabilityProfileId: "sanctuary-owner", externalIds: [], tenantMemberships: [], toolPreferences: {}, notes: {}, totalTokens: 0, createdAt: "2026-08-29T00:00:00.000Z", updatedAt: "2026-08-29T00:00:00.000Z", schemaVersion: 1 })
+    await friendStore.put("owner", { id: "owner", name: "Ari", trustLevel: "family", admissionState: "active", initiativePolicy: "proactive", capabilityProfileId: "sample-owner", externalIds: [], tenantMemberships: [], toolPreferences: {}, notes: {}, totalTokens: 0, createdAt: "2026-08-29T00:00:00.000Z", updatedAt: "2026-08-29T00:00:00.000Z", schemaVersion: 1 })
     mockGetToolsForChannel.mockReturnValue([
       { type: "function", function: { name: "external_event_disposition", description: "dispose", parameters: {} } },
-      { type: "function", function: { name: "unraid_restart_container", description: "restart", parameters: {} } },
+      { type: "function", function: { name: "house_restart", description: "restart", parameters: {} } },
     ])
-    await runApprovedPrivateRuntimeTurn({ reason: "instinct", externalEvent: { schemaVersion: 1, recordPath: "/events/test-agent/sanctuary-health/container.json", agent: "test-agent", source: "sanctuary-health", eventId: "container:Docker:jellyfin:availability", generation: 1, observationRevision: "rev-1", claimOwner: "lease-1" } })
+    await runApprovedPrivateRuntimeTurn({ reason: "instinct", externalEvent: { schemaVersion: 1, recordPath: "/events/test-agent/house-health/container.json", agent: "test-agent", source: "house-health", eventId: "container:Docker:jellyfin:availability", generation: 1, observationRevision: "rev-1", claimOwner: "lease-1" } })
     const context = mockHandleInboundTurn.mock.calls[0][0].runAgentOptions.toolContext
-    await expect(context.relationshipAuthorization.authorizeTool("unraid_restart_container", { container: "jellyfin" })).resolves.toMatchObject({ allowed: true, profileVersion: 2 })
-    if (change === "version") registry.profiles["sanctuary-event"].version = 3
-    if (change === "event capability") registry.profiles["sanctuary-event"].toolNames = ["external_event_disposition"]
-    if (change === "owner capability") registry.profiles["sanctuary-owner"].toolNames = ["external_event_disposition"]
+    await expect(context.relationshipAuthorization.authorizeTool("house_restart", { container: "jellyfin" })).resolves.toMatchObject({ allowed: true, profileVersion: 2 })
+    if (change === "version") registry.profiles["sample-event"].version = 3
+    if (change === "event capability") registry.profiles["sample-event"].toolNames = ["external_event_disposition"]
+    if (change === "owner capability") registry.profiles["sample-owner"].toolNames = ["external_event_disposition"]
     if (change === "owner trust") await friendStore.put("owner", { ...(await friendStore.get("owner"))!, trustLevel: "friend" })
     if (change === "invalid registry") registry.version = 1
     if (change === "missing registry") fs.unlinkSync(profilePath)
     else fs.writeFileSync(profilePath, JSON.stringify(registry))
-    const reauthorization = context.relationshipAuthorization.authorizeTool("unraid_restart_container", { container: "jellyfin" })
+    const reauthorization = context.relationshipAuthorization.authorizeTool("house_restart", { container: "jellyfin" })
     if (change === "version") await expect(reauthorization).resolves.toMatchObject({ allowed: true, profileVersion: 3 })
     else if (change === "invalid registry" || change === "missing registry" || change === "owner trust") await expect(reauthorization).rejects.toThrow()
     else await expect(reauthorization).resolves.toMatchObject({ allowed: false, reason: expect.stringContaining("tool") })
   })
 
-  it("gives Sanctuary usenet event turns the existing Sanctuary tool context", async () => {
-    mockGetAgentName.mockReturnValue("sanctuary")
-    cacheProviderCredentialRecords("sanctuary", [
+  it("gives turns for the product's own events the product's tool context", async () => {
+    await loadHouseProduct()
+    mockGetAgentName.mockReturnValue("caretaker")
+    cacheProviderCredentialRecords("caretaker", [
       createProviderCredentialRecord({ provider: "minimax", credentials: { apiKey: "minimax-test-key" }, config: {}, provenance: { source: "manual" }, now: new Date("2026-03-06T11:58:00.000Z") }),
     ], new Date("2026-03-06T11:59:00.000Z"))
-    cacheMachineRuntimeCredentialConfig("sanctuary", { unraidGraphqlUrl: "http://unraid.test/graphql", unraidReadApiKey: "read-test", unraidWriteApiKey: "write-test", jellyfin: { userId: "b".repeat(32), accessToken: "a".repeat(32), folderIds: "library-a,library-b" } })
     fs.writeFileSync(path.join(agentRoot, "tool-profiles.json"), JSON.stringify({ version: 2, profiles: {
-      "sanctuary-owner": { version: 3, contextScopes: ["household.status"], toolNames: ["external_event_disposition", "unraid_inspect"], effectScopes: [] },
-      "sanctuary-event": { version: 2, contextScopes: ["household.status"], toolNames: ["external_event_disposition", "unraid_inspect"], effectScopes: [] },
+      "sample-owner": { version: 3, contextScopes: ["household.status"], toolNames: ["external_event_disposition", "house_status"], effectScopes: [] },
+      "sample-event": { version: 2, contextScopes: ["household.status"], toolNames: ["external_event_disposition", "house_status"], effectScopes: [] },
     } }))
     const friendStore = new FileFriendStore(path.join(agentRoot, "friends"))
-    await friendStore.put("owner", { id: "owner", name: "Ari", trustLevel: "family", admissionState: "active", initiativePolicy: "proactive", capabilityProfileId: "sanctuary-owner", externalIds: [], tenantMemberships: [], toolPreferences: {}, notes: {}, totalTokens: 0, createdAt: "2026-08-29T00:00:00.000Z", updatedAt: "2026-08-29T00:00:00.000Z", schemaVersion: 1 })
+    await friendStore.put("owner", { id: "owner", name: "Ari", trustLevel: "family", admissionState: "active", initiativePolicy: "proactive", capabilityProfileId: "sample-owner", externalIds: [], tenantMemberships: [], toolPreferences: {}, notes: {}, totalTokens: 0, createdAt: "2026-08-29T00:00:00.000Z", updatedAt: "2026-08-29T00:00:00.000Z", schemaVersion: 1 })
     mockGetToolsForChannel.mockReturnValue([
       { type: "function", function: { name: "external_event_disposition", description: "dispose", parameters: {} } },
-      { type: "function", function: { name: "unraid_inspect", description: "inspect", parameters: {} } },
+      { type: "function", function: { name: "house_status", description: "inspect", parameters: {} } },
     ])
 
     const now = () => new Date("2026-03-06T12:00:00.000Z")
-    const privateTurnDecision = writeLedgeredPrivateTurnDecision({ request: { agent: "sanctuary", originRefs: [{ kind: "unit-test", id: "sanctuary-usenet-event" }] }, decidedAt: now().toISOString() })
-    await runPrivateRuntimeTurn({ reason: "instinct", now, privateTurnDecision, externalEvent: { schemaVersion: 1, recordPath: "/events/sanctuary/sanctuary-usenet/provider.json", agent: "sanctuary", source: "sanctuary-usenet", eventId: "provider", generation: 1, observationRevision: "rev-1", claimOwner: "lease-1" } })
+    const privateTurnDecision = writeLedgeredPrivateTurnDecision({ request: { agent: "caretaker", originRefs: [{ kind: "unit-test", id: "house-watch-event" }] }, decidedAt: now().toISOString() })
+    await runPrivateRuntimeTurn({ reason: "instinct", now, privateTurnDecision, externalEvent: { schemaVersion: 1, recordPath: "/events/caretaker/house-watch/provider.json", agent: "caretaker", source: "house-watch", eventId: "provider", generation: 1, observationRevision: "rev-1", claimOwner: "lease-1" } })
 
-    expect(mockHandleInboundTurn.mock.calls[0][0].runAgentOptions.toolContext).toMatchObject({ sanctuary: expect.any(Object), agentRoot })
+    expect(mockHandleInboundTurn.mock.calls[0][0].runAgentOptions.toolContext).toMatchObject({ house: HOUSE_RUNTIME, agentRoot })
   })
 
   it("renders the exact current external-event lease instead of a stale held-return wake", async () => {
     fs.writeFileSync(path.join(agentRoot, "tool-profiles.json"), JSON.stringify({ version: 2, profiles: {
-      "sanctuary-owner": { version: 1, contextScopes: ["household.status"], toolNames: ["external_event_disposition"], effectScopes: [] },
-      "sanctuary-event": { version: 1, contextScopes: ["household.status"], toolNames: ["external_event_disposition"], effectScopes: [] },
+      "sample-owner": { version: 1, contextScopes: ["household.status"], toolNames: ["external_event_disposition"], effectScopes: [] },
+      "sample-event": { version: 1, contextScopes: ["household.status"], toolNames: ["external_event_disposition"], effectScopes: [] },
     } }))
     const friendStore = new FileFriendStore(path.join(agentRoot, "friends"))
-    await friendStore.put("owner", { id: "owner", name: "Ari", trustLevel: "family", admissionState: "active", initiativePolicy: "proactive", capabilityProfileId: "sanctuary-owner", externalIds: [], tenantMemberships: [], toolPreferences: {}, notes: {}, totalTokens: 0, createdAt: "2026-08-29T00:00:00.000Z", updatedAt: "2026-08-29T00:00:00.000Z", schemaVersion: 1 })
+    await friendStore.put("owner", { id: "owner", name: "Ari", trustLevel: "family", admissionState: "active", initiativePolicy: "proactive", capabilityProfileId: "sample-owner", externalIds: [], tenantMemberships: [], toolPreferences: {}, notes: {}, totalTokens: 0, createdAt: "2026-08-29T00:00:00.000Z", updatedAt: "2026-08-29T00:00:00.000Z", schemaVersion: 1 })
     mockGetToolsForChannel.mockReturnValue([
       { type: "function", function: { name: "external_event_disposition", description: "dispose", parameters: {} } },
     ])
@@ -5149,11 +5154,11 @@ describe("private runtime", () => {
 
   it("releases only committed native event attention and preserves every other return", async () => {
     fs.writeFileSync(path.join(agentRoot, "tool-profiles.json"), JSON.stringify({ version: 2, profiles: {
-      "sanctuary-owner": { version: 1, contextScopes: ["household.status"], toolNames: ["external_event_disposition"], effectScopes: [] },
-      "sanctuary-event": { version: 1, contextScopes: ["household.status"], toolNames: ["external_event_disposition"], effectScopes: [] },
+      "sample-owner": { version: 1, contextScopes: ["household.status"], toolNames: ["external_event_disposition"], effectScopes: [] },
+      "sample-event": { version: 1, contextScopes: ["household.status"], toolNames: ["external_event_disposition"], effectScopes: [] },
     } }))
     const friendStore = new FileFriendStore(path.join(agentRoot, "friends"))
-    await friendStore.put("owner", { id: "owner", name: "Ari", trustLevel: "family", admissionState: "active", initiativePolicy: "proactive", capabilityProfileId: "sanctuary-owner", externalIds: [], tenantMemberships: [], toolPreferences: {}, notes: {}, totalTokens: 0, createdAt: "2026-08-29T00:00:00.000Z", updatedAt: "2026-08-29T00:00:00.000Z", schemaVersion: 1 })
+    await friendStore.put("owner", { id: "owner", name: "Ari", trustLevel: "family", admissionState: "active", initiativePolicy: "proactive", capabilityProfileId: "sample-owner", externalIds: [], tenantMemberships: [], toolPreferences: {}, notes: {}, totalTokens: 0, createdAt: "2026-08-29T00:00:00.000Z", updatedAt: "2026-08-29T00:00:00.000Z", schemaVersion: 1 })
     mockGetToolsForChannel.mockReturnValue([{ type: "function", function: { name: "external_event_disposition", description: "dispose", parameters: {} } }])
     const related = { schemaVersion: 1 as const, recordPath: "/events/test-agent/guard/related.json", agent: "test-agent", source: "guard", eventId: "related", generation: 2, observationRevision: "rev-related", claimOwner: "lease-related" }
     const defaultTurn = mockHandleInboundTurn.getMockImplementation()!
@@ -5196,11 +5201,11 @@ describe("private runtime", () => {
 
   it("renders only active external-event evidence in full as quoted telemetry", async () => {
     fs.writeFileSync(path.join(agentRoot, "tool-profiles.json"), JSON.stringify({ version: 2, profiles: {
-      "sanctuary-owner": { version: 1, contextScopes: ["household.status"], toolNames: ["external_event_disposition"], effectScopes: [] },
-      "sanctuary-event": { version: 1, contextScopes: ["household.status"], toolNames: ["external_event_disposition"], effectScopes: [] },
+      "sample-owner": { version: 1, contextScopes: ["household.status"], toolNames: ["external_event_disposition"], effectScopes: [] },
+      "sample-event": { version: 1, contextScopes: ["household.status"], toolNames: ["external_event_disposition"], effectScopes: [] },
     } }))
     const friendStore = new FileFriendStore(path.join(agentRoot, "friends"))
-    await friendStore.put("owner", { id: "owner", name: "Ari", trustLevel: "family", admissionState: "active", initiativePolicy: "proactive", capabilityProfileId: "sanctuary-owner", externalIds: [], tenantMemberships: [], toolPreferences: {}, notes: {}, totalTokens: 0, createdAt: "2026-08-29T00:00:00.000Z", updatedAt: "2026-08-29T00:00:00.000Z", schemaVersion: 1 })
+    await friendStore.put("owner", { id: "owner", name: "Ari", trustLevel: "family", admissionState: "active", initiativePolicy: "proactive", capabilityProfileId: "sample-owner", externalIds: [], tenantMemberships: [], toolPreferences: {}, notes: {}, totalTokens: 0, createdAt: "2026-08-29T00:00:00.000Z", updatedAt: "2026-08-29T00:00:00.000Z", schemaVersion: 1 })
     mockGetToolsForChannel.mockReturnValue([{ type: "function", function: { name: "external_event_disposition", description: "dispose", parameters: {} } }])
     const related = { schemaVersion: 1 as const, recordPath: "/events/test-agent/guard/related.json", agent: "test-agent", source: "guard", eventId: "related", generation: 2, observationRevision: "rev-related", claimOwner: "lease-related" }
     const defaultTurn = mockHandleInboundTurn.getMockImplementation()!
@@ -5274,11 +5279,11 @@ describe("private runtime", () => {
 
   it("fails a successful coalesced external-event turn when one exact lease was not disposed", async () => {
     fs.writeFileSync(path.join(agentRoot, "tool-profiles.json"), JSON.stringify({ version: 2, profiles: {
-      "sanctuary-owner": { version: 1, contextScopes: ["household.status"], toolNames: ["external_event_disposition"], effectScopes: [] },
-      "sanctuary-event": { version: 1, contextScopes: ["household.status"], toolNames: ["external_event_disposition"], effectScopes: [] },
+      "sample-owner": { version: 1, contextScopes: ["household.status"], toolNames: ["external_event_disposition"], effectScopes: [] },
+      "sample-event": { version: 1, contextScopes: ["household.status"], toolNames: ["external_event_disposition"], effectScopes: [] },
     } }))
     const friendStore = new FileFriendStore(path.join(agentRoot, "friends"))
-    await friendStore.put("owner", { id: "owner", name: "Ari", trustLevel: "family", admissionState: "active", initiativePolicy: "proactive", capabilityProfileId: "sanctuary-owner", externalIds: [], tenantMemberships: [], toolPreferences: {}, notes: {}, totalTokens: 0, createdAt: "2026-08-29T00:00:00.000Z", updatedAt: "2026-08-29T00:00:00.000Z", schemaVersion: 1 })
+    await friendStore.put("owner", { id: "owner", name: "Ari", trustLevel: "family", admissionState: "active", initiativePolicy: "proactive", capabilityProfileId: "sample-owner", externalIds: [], tenantMemberships: [], toolPreferences: {}, notes: {}, totalTokens: 0, createdAt: "2026-08-29T00:00:00.000Z", updatedAt: "2026-08-29T00:00:00.000Z", schemaVersion: 1 })
     mockGetToolsForChannel.mockReturnValue([{ type: "function", function: { name: "external_event_disposition", description: "dispose", parameters: {} } }])
     mockHandleInboundTurn.mockImplementationOnce(async (input: any) => {
       input.runAgentOptions.toolContext.externalEventAuthority.recordCommittedDisposition(input.runAgentOptions.toolContext.currentExternalEvent)
@@ -5294,11 +5299,11 @@ describe("private runtime", () => {
 
   it("records an error lifecycle when an external-event private turn fails", async () => {
     fs.writeFileSync(path.join(agentRoot, "tool-profiles.json"), JSON.stringify({ version: 2, profiles: {
-      "sanctuary-owner": { version: 1, contextScopes: ["household.status"], toolNames: ["external_event_disposition"], effectScopes: [] },
-      "sanctuary-event": { version: 1, contextScopes: ["household.status"], toolNames: ["external_event_disposition"], effectScopes: [] },
+      "sample-owner": { version: 1, contextScopes: ["household.status"], toolNames: ["external_event_disposition"], effectScopes: [] },
+      "sample-event": { version: 1, contextScopes: ["household.status"], toolNames: ["external_event_disposition"], effectScopes: [] },
     } }))
     const friendStore = new FileFriendStore(path.join(agentRoot, "friends"))
-    await friendStore.put("owner", { id: "owner", name: "Ari", trustLevel: "family", admissionState: "active", initiativePolicy: "proactive", capabilityProfileId: "sanctuary-owner", externalIds: [], tenantMemberships: [], toolPreferences: {}, notes: {}, totalTokens: 0, createdAt: "2026-08-29T00:00:00.000Z", updatedAt: "2026-08-29T00:00:00.000Z", schemaVersion: 1 })
+    await friendStore.put("owner", { id: "owner", name: "Ari", trustLevel: "family", admissionState: "active", initiativePolicy: "proactive", capabilityProfileId: "sample-owner", externalIds: [], tenantMemberships: [], toolPreferences: {}, notes: {}, totalTokens: 0, createdAt: "2026-08-29T00:00:00.000Z", updatedAt: "2026-08-29T00:00:00.000Z", schemaVersion: 1 })
     mockHandleInboundTurn.mockResolvedValueOnce({ messages: [], turnOutcome: "errored", usage: undefined, sessionPath: path.join(agentRoot, "state", "sessions", "self", "inner", "dialog.json") })
     await runApprovedPrivateRuntimeTurn({ reason: "instinct", externalEvent: { schemaVersion: 1, recordPath: "/events/test-agent/guard/returned-error.json", agent: "test-agent", source: "guard", eventId: "returned-error", generation: 1, observationRevision: "rev-returned-error", claimOwner: "lease-returned-error" } })
     let rows = fs.readFileSync(path.join(agentRoot, "state", "run-ledger", "runs.jsonl"), "utf8").trim().split("\n").map((line) => JSON.parse(line))
@@ -5318,12 +5323,12 @@ describe("private runtime", () => {
     fs.writeFileSync(path.join(agentRoot, "tool-profiles.json"), JSON.stringify({
       version: 2,
       profiles: {
-        "sanctuary-owner": { version: 3, contextScopes: ["household.status"], toolNames: ["external_event_disposition"], effectScopes: ["telegram.owner_event"] },
-        "sanctuary-event": { version: 2, contextScopes: ["household.status"], toolNames: ["external_event_disposition"], effectScopes: ["telegram.owner_event"] },
+        "sample-owner": { version: 3, contextScopes: ["household.status"], toolNames: ["external_event_disposition"], effectScopes: ["telegram.owner_event"] },
+        "sample-event": { version: 2, contextScopes: ["household.status"], toolNames: ["external_event_disposition"], effectScopes: ["telegram.owner_event"] },
       },
     }))
     const friendStore = new FileFriendStore(path.join(agentRoot, "friends"))
-    await friendStore.put("owner", { id: "owner", name: "Owner", trustLevel: "family", admissionState: "active", initiativePolicy: "proactive", capabilityProfileId: "sanctuary-owner", externalIds: [], tenantMemberships: [], toolPreferences: {}, notes: {}, totalTokens: 0, createdAt: "2026-08-29T00:00:00.000Z", updatedAt: "2026-08-29T00:00:00.000Z", schemaVersion: 1 })
+    await friendStore.put("owner", { id: "owner", name: "Owner", trustLevel: "family", admissionState: "active", initiativePolicy: "proactive", capabilityProfileId: "sample-owner", externalIds: [], tenantMemberships: [], toolPreferences: {}, notes: {}, totalTokens: 0, createdAt: "2026-08-29T00:00:00.000Z", updatedAt: "2026-08-29T00:00:00.000Z", schemaVersion: 1 })
     mockGetToolsForChannel.mockReturnValue([
       { type: "function", function: { name: "external_event_disposition", description: "dispose", parameters: {} } },
       { type: "function", function: { name: "send_message", description: "send", parameters: {} } },
@@ -5355,11 +5360,11 @@ describe("private runtime", () => {
     async function eventFixture() {
       const profilePath = path.join(agentRoot, "tool-profiles.json")
       const registry = { version: 2, profiles: {
-        "sanctuary-owner": { version: 1, contextScopes: ["household.status"], toolNames: ["external_event_disposition"], effectScopes: [] },
-        "sanctuary-event": { version: 1, contextScopes: ["household.status"], toolNames: ["external_event_disposition"], effectScopes: [] },
+        "sample-owner": { version: 1, contextScopes: ["household.status"], toolNames: ["external_event_disposition"], effectScopes: [] },
+        "sample-event": { version: 1, contextScopes: ["household.status"], toolNames: ["external_event_disposition"], effectScopes: [] },
       } }
       fs.writeFileSync(profilePath, JSON.stringify(registry))
-      const owner: FriendRecord = { id: "owner", name: "Fixture owner", trustLevel: "family", admissionState: "active", initiativePolicy: "proactive", capabilityProfileId: "sanctuary-owner", externalIds: [], tenantMemberships: [], toolPreferences: {}, notes: {}, totalTokens: 0, createdAt: "2026-08-29T00:00:00.000Z", updatedAt: "2026-08-29T00:00:00.000Z", schemaVersion: 1 }
+      const owner: FriendRecord = { id: "owner", name: "Fixture owner", trustLevel: "family", admissionState: "active", initiativePolicy: "proactive", capabilityProfileId: "sample-owner", externalIds: [], tenantMemberships: [], toolPreferences: {}, notes: {}, totalTokens: 0, createdAt: "2026-08-29T00:00:00.000Z", updatedAt: "2026-08-29T00:00:00.000Z", schemaVersion: 1 }
       await new FileFriendStore(path.join(agentRoot, "friends")).put(owner.id, owner)
       mockGetToolsForChannel.mockReturnValue([{ type: "function", function: { name: "external_event_disposition", description: "dispose", parameters: {} } }])
       const event: NonNullable<RunPrivateRuntimeTurnOptions["externalEvent"]> = { schemaVersion: 1, recordPath: "/events/test-agent/guard/boundary.json", agent: "test-agent", source: "guard", eventId: "boundary", generation: 1, observationRevision: "rev-boundary", claimOwner: "lease-boundary" }
@@ -5475,7 +5480,7 @@ describe("private runtime", () => {
 
     it("rejects an event profile that lacks disposition authority before the model", async () => {
       const fixture = await eventFixture()
-      fixture.registry.profiles["sanctuary-event"].toolNames = []
+      fixture.registry.profiles["sample-event"].toolNames = []
       fs.writeFileSync(fixture.profilePath, JSON.stringify(fixture.registry))
       await expect(runApprovedPrivateRuntimeTurn({ reason: "instinct", externalEvent: fixture.event }))
         .rejects.toThrow(/external event relationship authority denied/u)

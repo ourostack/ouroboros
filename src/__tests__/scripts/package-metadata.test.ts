@@ -9,11 +9,6 @@ const {
 } = require(path.resolve(__dirname, "../../../scripts/package-assets.cjs"))
 
 describe("package metadata", () => {
-  it("keeps root-only Sanctuary entrypoints off the public command path", () => {
-    expect(packageJson.bin).not.toHaveProperty("ouro-sanctuary-authority")
-    expect(packageJson.bin).not.toHaveProperty("ouro-sanctuary-host-supervisor")
-  })
-
   it("keeps both root lockfile executable maps aligned with the published package", () => {
     for (const name of ["package-lock.json", "npm-shrinkwrap.json"]) {
       const lock = JSON.parse(fs.readFileSync(path.resolve(__dirname, "../../../", name), "utf8"))
@@ -97,37 +92,11 @@ describe("package metadata", () => {
     expect(packageJson.scripts["test:e2e:ouro-bot-package"]).toBe("node scripts/ouro-bot-package-e2e.cjs")
     const workflow = fs.readFileSync(path.resolve(__dirname, "../../../.github/workflows/coverage.yml"), "utf8")
     const packageJob = workflow.slice(workflow.indexOf("  package-e2e-npm:"), workflow.indexOf("  publish:"))
-    expect(packageJob).toContain("  package-e2e:\n    needs:\n      - package-e2e-npm\n      - package-e2e-image\n")
+    expect(packageJob).toContain("  package-e2e:\n    needs:\n      - package-e2e-npm\n")
     expect(packageJob).toContain("npm run test:e2e:package")
     expect(packageJob).toContain("npm run test:e2e:ouro-bot-package")
     expect(packageJson.scripts["test:e2e:self-update"]).toBe("node scripts/self-update-package-e2e.cjs")
     expect(packageJob).toContain("npm run test:e2e:self-update")
-    expect(packageJob).toContain("docker build --pull --no-cache --file \"$PACKAGE_ROOT/package/deploy/unraid/Dockerfile\"")
-    expect(packageJob).toContain("--tag ouro-butler-package-smoke")
-    expect(packageJob).toContain("shrinkwrap.packages[\"\"].version !== expected")
-    expect(packageJob).toContain("docker run --rm --read-only --tmpfs /tmp:rw,noexec,nosuid,size=16m,mode=1777")
-    expect(packageJob).toContain('test "$(id -u)" = 10001')
-    expect(packageJob).toContain('test "$(id -g)" = 10001')
-    expect(packageJob).toContain('printf "%s" "{}" >"$BW_VERIFY_ROOT/appdata/data.json"')
-    expect(packageJob).toContain('BITWARDENCLI_APPDATA_DIR="$BW_VERIFY_ROOT/appdata" bw --version 2>"$BW_VERIFY_ROOT/stderr"')
-    expect(packageJob).toContain('test ! -s "$BW_VERIFY_ROOT/stderr"')
-    expect(packageJob).toContain('test "$BW_VERSION" = 2026.9.1')
-    expect(packageJob).toContain('test ! -e "/home/ouro/.config/Bitwarden CLI"')
-    expect(packageJob).toContain('chmod 0700 "$AUDIT_PERMISSION_ROOT"')
-    expect(packageJob).toContain('chmod 0600 "$AUDIT_PERMISSION_ROOT"/*.json')
-    expect(packageJob).toContain('sudo chown root:root "$AUDIT_PERMISSION_ROOT"/*')
-    expect(packageJob).toContain('if docker run --rm --network none')
-    expect(packageJob).toContain('--user 0:0 --read-only')
-    expect(packageJob).toContain('--entrypoint /opt/ouro/deploy/unraid/audit-container-spec.sh')
-    expect(packageJob).toContain('test "$AUDIT_STATUS" = 0')
-    expect(packageJob).toContain('test "$STAGED_AUDIT_STATUS" = 0')
-    expect(packageJob.match(/grep -F "inputs are unreadable"/gu)).toHaveLength(2)
-    expect(packageJob).toContain('LEGACY_ALPHA742_IMAGE_ID=sha256:681449ad47a2621705cd339b481e6339236b31dc65e195b1cf5025d0f2191d7d')
-    expect(packageJob.match(/verify_sanctuary_snapshot_provenance \/snapshot "\$1"/gu)).toHaveLength(2)
-    expect(packageJob).toContain('test "$UNLABELED_CURRENT_STATUS" != 0')
-    expect(packageJob).toContain('sudo rm -rf -- "$PACKAGE_ROOT"')
-    expect(packageJob).not.toContain("/run/sanctuary/sabnzbd.ini")
-    expect(packageJob).not.toContain('$(bw --version)')
   })
 
   it("keeps current mail parsing fixes while overriding the vulnerable merge implementation", () => {

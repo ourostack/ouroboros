@@ -93,15 +93,15 @@ describe("package-e2e", () => {
     } finally { fs.rmSync(root, { recursive: true, force: true }) }
   })
 
-  it("refuses an installed package missing a compiled entrypoint even when its source is present", () => {
+  it("refuses an installed package missing a built file even when its source is present", () => {
     const { deps, calls, prefixDir } = makePackageInstallDeps([""])
     const install = deps.execFileSync.getMockImplementation()!
     deps.execFileSync.mockImplementation((command, args, options) => {
       const output = install(command, args, options)
       if (command === "npm" && args[0] === "install") {
         const packageRoot = path.join(prefixDir, "node_modules", "@ouro.bot", "cli")
-        fs.unlinkSync(path.join(packageRoot, "dist/heart/daemon/sanctuary-host-supervisor-entry.js"))
-        const source = path.join(packageRoot, "src/heart/daemon/sanctuary-host-supervisor-entry.ts")
+        fs.unlinkSync(path.join(packageRoot, "dist/actions/generated/mailbox/actions.json"))
+        const source = path.join(packageRoot, "actions/generated/mailbox/actions.json")
         fs.mkdirSync(path.dirname(source), { recursive: true })
         fs.writeFileSync(source, "export {}")
       }
@@ -110,7 +110,7 @@ describe("package-e2e", () => {
     const result = runLocalTarballAssetSmoke({ tarballPath: "/tmp/ouro-cli.tgz", binName: "ouro" }, deps)
     expect(result).toMatchObject({
       ok: false,
-      message: "missing required package assets: dist/heart/daemon/sanctuary-host-supervisor-entry.js",
+      message: "missing required package assets: dist/actions/generated/mailbox/actions.json",
     })
     expect(calls).toHaveLength(1)
     expect(calls[0].command).toBe("npm")

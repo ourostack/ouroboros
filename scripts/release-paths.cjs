@@ -4,7 +4,7 @@
 const NOTES_DIR = "changes/"
 const NOTES_README = "changes/README.md"
 
-// Files the package or image ships outside the folders below (package.json's files, and the lockfile the image
+// Files the package ships outside the folders below (package.json's files, and the lockfile npm
 // installs from), so a change to them alone, such as a lockfile-only security fix, still publishes.
 const SHIPPED_FILES = new Set(["npm-shrinkwrap.json", "package-lock.json"])
 const SHIPPED_DIRS = ["SerpentGuide.ouro/", "RepairGuide.ouro/", "assets/"]
@@ -15,7 +15,6 @@ function versionBumpRequired(changedFiles) {
     (file) => file === "package.json" ||
       SHIPPED_FILES.has(file) ||
       SHIPPED_DIRS.some((dir) => file.startsWith(dir)) ||
-      file.startsWith("deploy/unraid/") ||
       file.startsWith("skills/") ||
       file.startsWith("scripts/") ||
       (file.startsWith("src/") && !file.startsWith("src/__tests__/")),
@@ -28,8 +27,7 @@ function wrapperPackageChanged(changedFiles) {
 
 // A change to any of these needs a change note, because a person would notice it.
 function pathRequiresChangelogFreshness(file) {
-  return file.startsWith("deploy/unraid/") ||
-    file.startsWith("scripts/") ||
+  return file.startsWith("scripts/") ||
     file.startsWith("skills/") ||
     (file.startsWith("src/") && !file.startsWith("src/__tests__/")) ||
     (file.startsWith("packages/ouro.bot/") && file !== "packages/ouro.bot/package.json")

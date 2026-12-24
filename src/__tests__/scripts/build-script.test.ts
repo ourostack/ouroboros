@@ -71,22 +71,17 @@ describe("build script", () => {
         args: ["/repo/scripts/copy-action-doors.cjs", "/repo"],
         options: { cwd: "/repo", stdio: "inherit" },
       },
-      {
-        command: "/node",
-        args: ["/repo/scripts/sanctuary-health-acceptance-probe-entry-smoke.cjs"],
-        options: { cwd: "/repo", stdio: "inherit" },
-      },
     ])
     expect(stderr).toEqual([])
   })
 
   it("stops at the first failing step instead of running the rest", () => {
-    const { calls, deps, stderr } = makeDeps([0, 0, 0, 0, 0, 0, 5])
+    const { calls, deps, stderr } = makeDeps([0, 0, 0, 0, 0, 5])
 
     expect(runBuildCli([], deps)).toBe(5)
 
-    expect(calls).toHaveLength(7)
-    expect(stderr.join("")).toContain("build failed during smoke Sanctuary health acceptance probe entry with exit code 5")
+    expect(calls).toHaveLength(6)
+    expect(stderr.join("")).toContain("build failed during copy the generated action doors into dist with exit code 5")
   })
 
   it("stops when TypeScript compilation fails", () => {
@@ -111,11 +106,10 @@ describe("build script", () => {
       "/elsewhere",
       "/elsewhere",
       "/elsewhere",
-      "/elsewhere",
     ])
   })
 
-  it("defines only the Desk, clean, compile, declaration, Ouro AX, door copy and smoke steps", () => {
+  it("defines only the Desk, clean, compile, declaration, Ouro AX and door copy steps", () => {
     const { deps } = makeDeps()
 
     expect(buildSteps("/repo", deps).map((step: { label: string }) => step.label)).toEqual([
@@ -125,7 +119,6 @@ describe("build script", () => {
       "keep only the type declarations a product can reach",
       "build Ouro AX kit programs",
       "copy the generated action doors into dist",
-      "smoke Sanctuary health acceptance probe entry",
     ])
   })
 })

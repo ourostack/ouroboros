@@ -180,11 +180,11 @@ describe("runtimeInfoSection mcp channel", () => {
     expect(result).toContain("phone-native does not mean sterile")
     expect(result).toContain("warm, dry, and capable, with one small flash of personality when it fits")
 
-    const { loadButlerProductNow } = await import("../test-helpers/butler-product")
-    const unload = await loadButlerProductNow()
+    const { loadSampleProductNow } = await import("../test-helpers/sample-product")
+    const unload = await loadSampleProductNow()
     const identity = await import("../../heart/identity")
-    vi.mocked(identity.getAgentName).mockReturnValue("butler")
-    expect(runtimeInfoSection("telegram")).toContain("one small flash of household-butler personality when it fits. i may use only Telegram-native *bold*, _italic_, and `inline code` markdown;")
+    vi.mocked(identity.getAgentName).mockReturnValue("caretaker")
+    expect(runtimeInfoSection("telegram")).toContain("one small flash of caretaker personality when it fits. i may use only Telegram-native *bold*, _italic_, and `inline code` markdown;")
     unload()
   })
 

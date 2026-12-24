@@ -16,16 +16,13 @@ import { delegatedCommandGrantsPath, setDelegatedCommandGrant } from "../../a2a/
 import { replaySinkPath, replayWindowPath } from "../../a2a/replay-harness"
 import { mockOwners } from "../test-helpers/replay-owners"
 import { loadRelationshipCapabilityRegistry } from "../../repertoire/relationship-authorization"
-import { stewardPolicyToolDefinition } from "../../repertoire/tools-steward-policy"
-import { readStewardPolicy } from "../../heart/steward-policy"
-import { product as butlerProduct } from "../../products/butler"
+import { sampleProduct, sampleToolProfiles, useSampleProduct } from "../test-helpers/sample-product"
 import { baseToolDefinitions } from "../../repertoire/tools-base"
-import { useRelationshipRoles } from "../test-helpers/relationship-roles"
 
-useRelationshipRoles()
+useSampleProduct()
 
-/** The tools the Butler lets a relayed command use, as its product hands them to the server. */
-const productTools = butlerProduct.a2a!.delegation!.tools!
+/** The tools the sample product lets a relayed command use, as its product hands them to the server. */
+const productTools = sampleProduct.a2a!.delegation!.tools!
 
 vi.mock("node:fs", async (original) => ({ ...await original<typeof fs>() }))
 
@@ -40,7 +37,7 @@ afterEach(async () => {
   tmp = null
 })
 
-const PROFILES = JSON.parse(fs.readFileSync("deploy/unraid/sanctuary.ouro/tool-profiles.json", "utf8"))
+const PROFILES = sampleToolProfiles()
 const GRANT = { scope: "principal_commands" as const, grantedAt: "2026-10-02T00:00:00.000Z", source: "owner stated" }
 /** The operator's trusted grant (the legacy record grant is never authority). */
 const trust = (agentRoot: string, friendId: string, did: string) => setDelegatedCommandGrant(agentRoot, friendId, { grant: true, did, source: "test operator" })
@@ -55,7 +52,7 @@ function asSelf(): A2AIdentity {
 function owner(overrides: Partial<FriendRecord> = {}): FriendRecord {
   return {
     id: "owner-ari", name: "Ari", role: "family", trustLevel: "family", admissionState: "active", initiativePolicy: "proactive",
-    capabilityProfileId: "sanctuary-owner", connections: [], externalIds: [], tenantMemberships: [], toolPreferences: {}, notes: {},
+    capabilityProfileId: "sample-owner", connections: [], externalIds: [], tenantMemberships: [], toolPreferences: {}, notes: {},
     totalTokens: 0, createdAt: NOW, updatedAt: NOW, schemaVersion: 1, ...overrides,
   }
 }
@@ -71,7 +68,7 @@ async function setup(options: { registry?: boolean; grant?: boolean; legacyGrant
     a2a: { did: client.did, agentId: client.did, endpointUrl: "https://client.example/a2a" },
   })
   await store.put(peer.id, {
-    ...peer, admissionState: "active", initiativePolicy: "reactive_only", capabilityProfileId: "sanctuary-agent-peer",
+    ...peer, admissionState: "active", initiativePolicy: "reactive_only", capabilityProfileId: "sample-agent-peer",
     ...(options.legacyGrant ? { delegationGrant: GRANT } : {}),
   })
   if (options.grant !== false) trust(tmp.agentRoot, peer.id, client.did)
@@ -79,7 +76,7 @@ async function setup(options: { registry?: boolean; grant?: boolean; legacyGrant
   const notices: { noticeId: string; text: string }[] = []
   const turns: A2ATurnRunnerInput[] = []
   const delegation: A2ADelegationOptions | undefined = options.delegation === null ? undefined : {
-    principalProfileId: "sanctuary-owner",
+    principalProfileId: "sample-owner",
     agentRoot: tmp.agentRoot,
     productTools,
     notifyPrincipal: async (notice) => { events.push("notice"); notices.push(notice) },
@@ -103,9 +100,9 @@ describe("delegated principal commands over sealed A2A chat", () => {
     expect(notices[0]!.text).toBe('Delegated command from you via Claude Code: "Books stays on: calibre-web on, calibre desktop off.". If this wasn\'t you, say so here: it is on record, and the grant can be revoked.')
     const turn = turns[0]!
     expect(notices[0]!.noticeId).toBe(`delegated:${turn.delegatedCommand!.commandId}`)
-    expect(turn.relationshipAuthorization!.profileId).toBe("sanctuary-owner")
+    expect(turn.relationshipAuthorization!.profileId).toBe("sample-owner")
     expect(turn.relationshipAuthorization!.actor).toEqual({ friendId: "owner-ari", trustLevel: "family", sessionEventId: `a2a-delegated:${turn.delegatedCommand!.commandId}` })
-    expect(turn.relationshipAuthorization!.advertisedToolNames).toContain("steward_policy_manage")
+    expect(turn.relationshipAuthorization!.advertisedToolNames).toContain("house_chore")
     expect(turn.delegatedCommand).toMatchObject({ principalFriendId: "owner-ari", principalName: "Ari", delegateFriendId: peer.id, delegateName: "Claude Code", delegateDid: client.did })
     expect(turn.message.startsWith("[delegated command from Ari via Claude Code;")).toBe(true)
     expect(turn.message.endsWith("Books stays on: calibre-web on, calibre desktop off.")).toBe(true)
@@ -142,7 +139,7 @@ describe("delegated principal commands over sealed A2A chat", () => {
     const { client, cardUrl, events, turns } = await setup()
     await sendSealedA2AChat({ cardUrl, text: "Books stays on.", identity: client, sodium })
     expect(events).toEqual(["turn"])
-    expect(turns[0]!.relationshipAuthorization!.profileId).toBe("sanctuary-agent-peer")
+    expect(turns[0]!.relationshipAuthorization!.profileId).toBe("sample-agent-peer")
     expect(turns[0]!.delegatedCommand).toBeUndefined()
     expect(turns[0]!.message).toBe("Books stays on.")
   })
@@ -256,49 +253,44 @@ describe("admitDelegatedCommand", () => {
     const registry = loadRelationshipCapabilityRegistry(tmp.agentRoot)
     const admission = await admitDelegatedCommand({
       friend: self, did: "did:key:z6MkSelf", text: "x", commandId: "c1", store, registry,
-      options: { principalProfileId: "sanctuary-owner", agentRoot: tmp.agentRoot, notifyPrincipal: async () => undefined },
+      options: { principalProfileId: "sample-owner", agentRoot: tmp.agentRoot, notifyPrincipal: async () => undefined },
     })
     expect(admission).toEqual({ ok: false, reason: "principal_unresolved" })
   })
 
-  it("lets the admitted relationship itself pass the steward policy owner gate", async () => {
-    // Regression: the live Butler admitted a delegated command, then the steward tool
-    // refused it because the admitted relationship carried no requestId.
-    tmp = createTmpBundle({ agentName: `delegated-steward-${Date.now()}-${Math.random().toString(36).slice(2, 10)}` })
+  it("gives the admitted relationship its command's id and only the tools relays are for", async () => {
+    // Regression: an owner-only tool refused an admitted delegated command because the admitted relationship carried
+    // no requestId.
+    tmp = createTmpBundle({ agentName: `delegated-relay-${Date.now()}-${Math.random().toString(36).slice(2, 10)}` })
     trust(tmp.agentRoot, "peer", "did:key:z6MkPeer")
     fs.writeFileSync(path.join(tmp.agentRoot, "tool-profiles.json"), JSON.stringify(PROFILES))
     const store = new FileFriendStore(`${tmp.agentRoot}/friends`)
     await store.put("owner-ari", owner())
     const admission = await admitDelegatedCommand({
-      friend: owner({ id: "peer", name: "Claude Code", capabilityProfileId: "sanctuary-agent-peer" }),
+      friend: owner({ id: "peer", name: "Claude Code", capabilityProfileId: "sample-agent-peer" }),
       did: "did:key:z6MkPeer", text: "Books stays on", commandId: "cmd-books", store, registry: loadRelationshipCapabilityRegistry(tmp.agentRoot),
-      options: { principalProfileId: "sanctuary-owner", agentRoot: tmp.agentRoot, productTools, notifyPrincipal: async () => undefined },
+      options: { principalProfileId: "sample-owner", agentRoot: tmp.agentRoot, productTools, notifyPrincipal: async () => undefined },
     })
     if (!admission.ok) throw new Error(`not admitted: ${admission.reason}`)
     expect(admission.relationship.requestId).toBe("cmd-books")
-    const ctx = { signin: async () => undefined, agentRoot: tmp.agentRoot, currentSession: { friendId: "a2a-peer", channel: "a2a", key: "ctx-books" },
-      relationshipAuthorization: admission.relationship, delegatedCommand: admission.context }
-    await stewardPolicyToolDefinition.handler({ action: "set_desired_state", provenance: "stated", key: "container:calibre-web", value: "on", source: "Books stays on" }, ctx as any)
-    expect(readStewardPolicy(tmp.agentRoot).desiredStates["container:calibre-web"]).toMatchObject({ value: "on", source: "Ari via Claude Code (delegated): Books stays on" })
-    // A standing grant would outlive the command, so only the owner makes one.
-    expect(() => stewardPolicyToolDefinition.handler({ action: "grant_routine_action", provenance: "stated" }, ctx as any)).toThrow(/relayed command can't grant.*\(code: owner-request-required\)$/)
     // The relationship covers what relays are for, and refuses the rest of what the owner may do.
-    expect(admission.relationship.advertisedToolNames).toContain("media_request")
+    expect(admission.relationship.advertisedToolNames).toContain("house_chore")
+    expect(admission.relationship.authorizeTool("house_chore").allowed).toBe(true)
     expect(admission.relationship.authorizeTool("shell").allowed).toBe(false)
     expect(admission.relationship.authorizeTool("restart_runtime").allowed).toBe(false)
   })
 
   it("covers every owner tool by a decision: delegable, or refused here by name", () => {
     // A tool added to the owner's profile fails this until someone decides which side it belongs on.
-    const refused = ["shell", "shell_status", "shell_tail", "sanctuary_host_execute", "write_file", "edit_file", "bundle_push", "bundle_pull_rebase", "restart_runtime", "revive_sense",
-      "unraid_restart_container", "telegram_contact_manage", "set_reasoning_effort", "external_event_disposition", "save_friend_note", "diary_write", "note", "send_message", "ponder", "let_go"]
-    expect([...delegableTools(productTools), ...refused].sort()).toEqual([...PROFILES.profiles["sanctuary-owner"].toolNames].sort())
+    const refused = ["shell", "shell_status", "shell_tail", "house_host_execute", "write_file", "edit_file", "bundle_push", "bundle_pull_rebase", "restart_runtime", "revive_sense",
+      "house_restart", "telegram_contact_manage", "set_reasoning_effort", "external_event_disposition", "save_friend_note", "diary_write", "note", "send_message", "ponder", "let_go"]
+    expect([...delegableTools(productTools), ...refused].sort()).toEqual([...PROFILES.profiles["sample-owner"].toolNames].sort())
   })
 
   it("lets a product add only its own tools, never one core keeps from relays, and gives a command only core's without them", () => {
     const core = baseToolDefinitions.map((definition) => definition.tool.function.name)
     expect(productTools.filter((name) => core.includes(name))).toEqual([])
-    expect([...delegableTools()].filter((name) => /^(?:unraid|sanctuary|house|media|steward)_/u.test(name))).toEqual([])
+    expect([...delegableTools()].filter((name) => /^house_/u.test(name))).toEqual([])
     expect(delegableTools().has("settle")).toBe(true)
   })
 
@@ -309,9 +301,9 @@ describe("admitDelegatedCommand", () => {
     const store = new FileFriendStore(`${tmp.agentRoot}/friends`)
     await store.put("owner-ari", owner())
     const admission = await admitDelegatedCommand({
-      friend: owner({ id: "peer", name: "Peer", capabilityProfileId: "sanctuary-agent-peer", admissionState: "revoked" }),
+      friend: owner({ id: "peer", name: "Peer", capabilityProfileId: "sample-agent-peer", admissionState: "revoked" }),
       did: "did:key:z6MkPeer", text: "x", commandId: "c1", store, registry: loadRelationshipCapabilityRegistry(tmp.agentRoot),
-      options: { principalProfileId: "sanctuary-owner", agentRoot: tmp.agentRoot, notifyPrincipal: async () => undefined },
+      options: { principalProfileId: "sample-owner", agentRoot: tmp.agentRoot, notifyPrincipal: async () => undefined },
     })
     expect(admission).toEqual({ ok: false, reason: "not_family" })
   })
@@ -321,8 +313,8 @@ describe("admitDelegatedCommand", () => {
     trust(tmp.agentRoot, "peer", "did:key:z6MkPeer")
     fs.writeFileSync(path.join(tmp.agentRoot, "tool-profiles.json"), JSON.stringify(PROFILES))
     const registry = loadRelationshipCapabilityRegistry(tmp.agentRoot)
-    const friend = owner({ id: "peer", name: "Peer", capabilityProfileId: "sanctuary-agent-peer" })
-    const options = { principalProfileId: "sanctuary-owner", agentRoot: tmp.agentRoot, notifyPrincipal: async () => undefined }
+    const friend = owner({ id: "peer", name: "Peer", capabilityProfileId: "sample-agent-peer" })
+    const options = { principalProfileId: "sample-owner", agentRoot: tmp.agentRoot, notifyPrincipal: async () => undefined }
     const base = new FileFriendStore(`${tmp.agentRoot}/friends`)
     const noList = { get: base.get.bind(base), put: base.put.bind(base) } as unknown as FileFriendStore
     const emptyList = { ...noList, listAll: async () => undefined } as unknown as FileFriendStore
@@ -335,7 +327,7 @@ describe("admitDelegatedCommand", () => {
   describe("replay window", () => {
     async function replaySetup(window: unknown) {
       tmp = createTmpBundle({ agentName: `delegated-replay-${Date.now()}-${Math.random().toString(36).slice(2, 10)}` })
-      // The gate bounds a replay grant by the run window; the Butler refuses a replay grant with no expiry.
+      // The gate bounds a replay grant by the run window; core refuses a replay grant with no expiry.
       setDelegatedCommandGrant(tmp.agentRoot, "replay-principal", { grant: true, did: "did:key:z6MkReplay", source: "replay gate provisioning (host root)", expiresAt: new Date(Date.now() + 3_600_000).toISOString() })
       fs.writeFileSync(path.join(tmp.agentRoot, "tool-profiles.json"), JSON.stringify(PROFILES))
       const store = new FileFriendStore(`${tmp.agentRoot}/friends`)
@@ -349,9 +341,9 @@ describe("admitDelegatedCommand", () => {
       }
       const telegram: string[] = []
       const admit = (friendOverrides: Partial<FriendRecord> = {}) => admitDelegatedCommand({
-        friend: owner({ id: "replay-principal", name: "Replay", capabilityProfileId: "sanctuary-agent-peer", ...friendOverrides }),
+        friend: owner({ id: "replay-principal", name: "Replay", capabilityProfileId: "sample-agent-peer", ...friendOverrides }),
         did: "did:key:z6MkReplay", text: "Books stays on", commandId: "cmd-r1", store, registry: loadRelationshipCapabilityRegistry(tmp!.agentRoot),
-        options: { principalProfileId: "sanctuary-owner", agentRoot: tmp!.agentRoot, notifyPrincipal: async (n) => { telegram.push(n.noticeId) } },
+        options: { principalProfileId: "sample-owner", agentRoot: tmp!.agentRoot, notifyPrincipal: async (n) => { telegram.push(n.noticeId) } },
       })
       return { admit, telegram, agentRoot: tmp.agentRoot }
     }
@@ -373,7 +365,7 @@ describe("admitDelegatedCommand", () => {
       expect(fs.existsSync(replaySinkPath(agentRoot))).toBe(false)
     })
 
-    it("refuses a replay identity once its window has expired, and when the replay directory is Butler-owned, even with a trusted grant", async () => {
+    it("refuses a replay identity once its window has expired, and when the replay directory is owned by the agent, even with a trusted grant", async () => {
       const expired = await replaySetup({ friends: { "replay-principal": { expiresAt: "2020-01-01T00:00:00.000Z" } } })
       expect(await expired.admit()).toEqual({ ok: false, reason: "grant_expired" })
       expect(expired.telegram).toEqual([])

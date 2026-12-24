@@ -28,9 +28,8 @@ import { claimExternalEvent, commitExternalEventDisposition, externalEventRecord
 import { cacheProviderCredentialRecords, createProviderCredentialRecord, resetProviderCredentialCache } from "../../../heart/provider-credentials"
 import { clearProviderReadinessCache, recordProviderLaneReadiness } from "../../../heart/provider-readiness-cache"
 import * as providerBindingResolver from "../../../heart/provider-binding-resolver"
-import * as sanctuaryRuntime from "../../../senses/sanctuary-runtime"
 import { getMachineIdentityPath } from "../../../heart/machine-identity"
-import { useButlerProduct } from "../../test-helpers/butler-product"
+import { loadSampleProductNow, useSampleProduct } from "../../test-helpers/sample-product"
 
 function tmpSocketPath(name: string): string {
   return path.join(os.tmpdir(), `${name}-${Date.now()}-${Math.random().toString(16).slice(2)}.sock`)
@@ -61,7 +60,8 @@ function sendRaw(socketPath: string, payload: string): Promise<string> {
 }
 
 describe("daemon command plane branches", () => {
-  useButlerProduct()
+  // The habit is attested, so its cron poke needs the scheduler's proof; the tests that run it pass their own runner.
+  useSampleProduct({ habits: { "house-health": { run: async () => ({ ok: true }), requiresSchedulerAttestation: true } } })
   const make = (
     socketPath: string,
     bundlesRoot?: string,
@@ -275,15 +275,16 @@ describe("daemon command plane branches", () => {
 
   it("asks the product for default external-event readiness", async () => {
     const socketPath = tmpSocketPath("daemon-default-external-event-readiness")
-    const readiness = vi.spyOn(sanctuaryRuntime, "ensureSanctuarySourceRuntimeReady").mockResolvedValueOnce(undefined)
+    const readiness = vi.fn(async () => undefined)
+    await loadSampleProductNow({ eventSources: { "house-health": { ready: readiness } } })
     const { daemon } = make(socketPath, undefined, { useDefaultExternalEventSourceReadiness: true })
 
-    await (daemon as any).externalEventSourceReadiness("sanctuary", "sanctuary-health")
+    await (daemon as any).externalEventSourceReadiness("caretaker", "house-health")
 
-    expect(readiness).toHaveBeenCalledWith("sanctuary", "sanctuary-health")
+    expect(readiness).toHaveBeenCalledWith("caretaker")
     // A source the product doesn't declare, or an agent no product runs, needs nothing to be ready.
-    await (daemon as any).externalEventSourceReadiness("sanctuary", "other-monitor")
-    await (daemon as any).externalEventSourceReadiness("slugger", "sanctuary-health")
+    await (daemon as any).externalEventSourceReadiness("caretaker", "other-monitor")
+    await (daemon as any).externalEventSourceReadiness("slugger", "house-health")
     expect(readiness).toHaveBeenCalledOnce()
   })
 
@@ -344,7 +345,7 @@ describe("daemon command plane branches", () => {
 
   function deadLetter(options: { root: string; agent?: string; failureClass?: "provider_lane_unavailable" | "managed_runtime_unavailable"; eventId: string; error?: string }) {
     const received = recordExternalEvent({
-      agent: options.agent ?? "slugger", source: "sanctuary-health", eventType: "health.observed", eventId: options.eventId, observationRevision: "rev-dead",
+      agent: options.agent ?? "slugger", source: "house-health", eventType: "health.observed", eventId: options.eventId, observationRevision: "rev-dead",
     }, { root: options.root, now: () => "2026-08-29T17:00:00.000Z" })
     const claim = claimExternalEvent(received.recordPath, {
       owner: `worker:${options.eventId}`, expectedVersion: received.version, expectedGeneration: 1,
@@ -1528,29 +1529,29 @@ describe("daemon command plane branches", () => {
     }
   })
 
-  it("wakes the running Butler for an event saved under the Butler's other name", async () => {
-    const socketPath = tmpSocketPath("daemon-external-event-butler")
-    const ledgerPath = path.join(os.tmpdir(), `external-event-butler-${Date.now()}-${Math.random().toString(16).slice(2)}.jsonl`)
-    const externalEventRoot = fs.mkdtempSync(path.join(os.tmpdir(), "external-events-butler-"))
-    const bundlesRoot = fs.mkdtempSync(path.join(os.tmpdir(), "daemon-external-event-butler-bundles-"))
-    // Saved by the release before the rename, under sanctuary.
-    recordExternalEvent({ agent: "sanctuary", source: "app-store-connect", eventType: "feedback.created", eventId: "feedback-1", summary: "Feedback arrived" }, { root: externalEventRoot })
+  it("wakes the product's running agent for an event saved under its other name", async () => {
+    const socketPath = tmpSocketPath("daemon-external-event-product-agent")
+    const ledgerPath = path.join(os.tmpdir(), `external-event-product-agent-${Date.now()}-${Math.random().toString(16).slice(2)}.jsonl`)
+    const externalEventRoot = fs.mkdtempSync(path.join(os.tmpdir(), "external-events-product-agent-"))
+    const bundlesRoot = fs.mkdtempSync(path.join(os.tmpdir(), "daemon-external-event-product-agent-bundles-"))
+    // Saved by the release before the rename, under the old name.
+    recordExternalEvent({ agent: "old-caretaker", source: "app-store-connect", eventType: "feedback.created", eventId: "feedback-1", summary: "Feedback arrived" }, { root: externalEventRoot })
     const { daemon, processManager } = make(socketPath, bundlesRoot, { privateRuntimePolicyDeps: privateRuntimePolicyDeps(ledgerPath, "allow"), externalEventRoot })
-    processManager.listAgentSnapshots.mockReturnValue([registeredSnapshot("butler")])
+    processManager.listAgentSnapshots.mockReturnValue([registeredSnapshot("caretaker")])
     try {
-      expect(prepareProductExternalEvents(externalEventRoot, ["butler"])).toBe("adopted")
+      expect(prepareProductExternalEvents(externalEventRoot, ["caretaker"])).toBe("adopted")
       await (daemon as any).reconcileExternalEvents()
-      expect(processManager.sendToAgent).toHaveBeenCalledWith("butler", expect.objectContaining({ type: "message" }))
-      expect(processManager.sendToAgent).not.toHaveBeenCalledWith("sanctuary", expect.anything())
-      const pendingDir = path.join(bundlesRoot, "butler.ouro", "state", "pending", "self", "inner", "dialog")
+      expect(processManager.sendToAgent).toHaveBeenCalledWith("caretaker", expect.objectContaining({ type: "message" }))
+      expect(processManager.sendToAgent).not.toHaveBeenCalledWith("old-caretaker", expect.anything())
+      const pendingDir = path.join(bundlesRoot, "caretaker.ouro", "state", "pending", "self", "inner", "dialog")
       expect(fs.readdirSync(pendingDir).filter((entry) => entry.endsWith(".json"))).toHaveLength(1)
-      expect(fs.existsSync(path.join(bundlesRoot, "sanctuary.ouro"))).toBe(false)
-      expect(readExternalEventRecord(path.join(externalEventRoot, "butler", "app-store-connect", "feedback-1.json"))).toMatchObject({ agent: "butler", executionState: "running" })
+      expect(fs.existsSync(path.join(bundlesRoot, "old-caretaker.ouro"))).toBe(false)
+      expect(readExternalEventRecord(path.join(externalEventRoot, "caretaker", "app-store-connect", "feedback-1.json"))).toMatchObject({ agent: "caretaker", executionState: "running" })
 
-      // A new submit naming the other name is the running Butler's too.
-      const submitted = await daemon.handleCommand({ kind: "external.event.submit", agent: "sanctuary", source: "app-store-connect", eventType: "feedback.created", eventId: "feedback-2", summary: "More feedback" })
-      expect(submitted).toMatchObject({ ok: true, data: { event: expect.objectContaining({ agent: "butler" }), wake: expect.objectContaining({ message: "woke private runtime for butler" }) } })
-      expect(fs.existsSync(path.join(externalEventRoot, "sanctuary"))).toBe(false)
+      // A new submit naming the other name is the running agent's too.
+      const submitted = await daemon.handleCommand({ kind: "external.event.submit", agent: "old-caretaker", source: "app-store-connect", eventType: "feedback.created", eventId: "feedback-2", summary: "More feedback" })
+      expect(submitted).toMatchObject({ ok: true, data: { event: expect.objectContaining({ agent: "caretaker" }), wake: expect.objectContaining({ message: "woke private runtime for caretaker" }) } })
+      expect(fs.existsSync(path.join(externalEventRoot, "old-caretaker"))).toBe(false)
     } finally {
       prepareProductExternalEvents(externalEventRoot, [])
       fs.rmSync(bundlesRoot, { recursive: true, force: true })
@@ -1585,7 +1586,7 @@ describe("daemon command plane branches", () => {
     const bundlesRoot = fs.mkdtempSync(path.join(os.tmpdir(), "external-event-reconcile-bundles-"))
     const received = recordExternalEvent({
       agent: "slugger",
-      source: "sanctuary-health",
+      source: "house-health",
       eventType: "health.sweep_observed",
       eventId: "sweep",
       observationRevision: "rev-startup",
@@ -1607,11 +1608,11 @@ describe("daemon command plane branches", () => {
           schemaVersion: 1,
           recordPath: received.recordPath,
           agent: "slugger",
-          source: "sanctuary-health",
+          source: "house-health",
           eventId: "sweep",
           generation: 1,
           observationRevision: "rev-startup",
-          claimOwner: "external-event:slugger:sanctuary-health:sweep:generation:1:attempt:1",
+          claimOwner: "external-event:slugger:house-health:sweep:generation:1:attempt:1",
         },
       }))
       const pendingDir = path.join(bundlesRoot, "slugger.ouro", "state", "pending", "self", "inner", "dialog")
@@ -1626,12 +1627,12 @@ describe("daemon command plane branches", () => {
   })
 
   it("waits for source runtime readiness before startup reconciliation acquires ownership", async () => {
-    // The Butler's product declares sanctuary-health, so its events wait for that source to be ready.
+    // The sample product declares house-health, so its events wait for that source to be ready.
     const socketPath = tmpSocketPath("daemon-external-event-readiness")
     const ledgerPath = path.join(os.tmpdir(), `external-event-readiness-${Date.now()}-${Math.random().toString(16).slice(2)}.jsonl`)
     const externalEventRoot = fs.mkdtempSync(path.join(os.tmpdir(), "external-event-readiness-root-"))
     const bundlesRoot = fs.mkdtempSync(path.join(os.tmpdir(), "external-event-readiness-bundles-"))
-    const received = recordExternalEvent({ agent: "butler", source: "sanctuary-health", eventType: "health.observed", eventId: "delayed", observationRevision: "rev-1" }, { root: externalEventRoot })
+    const received = recordExternalEvent({ agent: "caretaker", source: "house-health", eventType: "health.observed", eventId: "delayed", observationRevision: "rev-1" }, { root: externalEventRoot })
     const readiness = createDeferred<void>()
     const externalEventSourceReadiness = vi.fn(() => readiness.promise)
     const { daemon, processManager } = make(socketPath, bundlesRoot, {
@@ -1639,11 +1640,11 @@ describe("daemon command plane branches", () => {
       externalEventRoot,
       externalEventSourceReadiness,
     })
-    processManager.listAgentSnapshots.mockReturnValue([registeredSnapshot("butler")])
+    processManager.listAgentSnapshots.mockReturnValue([registeredSnapshot("caretaker")])
 
     try {
       const start = daemon.start()
-      await vi.waitFor(() => expect(externalEventSourceReadiness).toHaveBeenCalledWith("butler", "sanctuary-health"))
+      await vi.waitFor(() => expect(externalEventSourceReadiness).toHaveBeenCalledWith("caretaker", "house-health"))
       expect(readExternalEventRecord(received.recordPath)).toEqual(received)
       expect(processManager.startAgent).not.toHaveBeenCalled()
       expect(processManager.sendToAgent).not.toHaveBeenCalled()
@@ -1665,7 +1666,7 @@ describe("daemon command plane branches", () => {
     const ledgerPath = path.join(os.tmpdir(), `external-event-senses-first-${Date.now()}-${Math.random().toString(16).slice(2)}.jsonl`)
     const externalEventRoot = fs.mkdtempSync(path.join(os.tmpdir(), "external-event-senses-first-root-"))
     const bundlesRoot = fs.mkdtempSync(path.join(os.tmpdir(), "external-event-senses-first-bundles-"))
-    const received = recordExternalEvent({ agent: "slugger", source: "sanctuary-health", eventType: "health.observed", eventId: "slow-turn", observationRevision: "rev-1" }, { root: externalEventRoot })
+    const received = recordExternalEvent({ agent: "slugger", source: "house-health", eventType: "health.observed", eventId: "slow-turn", observationRevision: "rev-1" }, { root: externalEventRoot })
     const { daemon, processManager, senseManager } = make(socketPath, bundlesRoot, {
       privateRuntimePolicyDeps: privateRuntimePolicyDeps(ledgerPath, "allow"),
       externalEventRoot,
@@ -1690,13 +1691,13 @@ describe("daemon command plane branches", () => {
   })
 
   it("keeps reconciliation records immutable when source readiness fails closed", async () => {
-    // The Butler's product declares sanctuary-health, so its events wait for that source to be ready.
+    // The sample product declares house-health, so its events wait for that source to be ready.
     const socketPath = tmpSocketPath("daemon-external-event-readiness-failure")
     const externalEventRoot = fs.mkdtempSync(path.join(os.tmpdir(), "external-event-readiness-failure-root-"))
-    const received = recordExternalEvent({ agent: "butler", source: "sanctuary-health", eventType: "health.observed", eventId: "blocked", observationRevision: "rev-1" }, { root: externalEventRoot })
+    const received = recordExternalEvent({ agent: "caretaker", source: "house-health", eventType: "health.observed", eventId: "blocked", observationRevision: "rev-1" }, { root: externalEventRoot })
     const externalEventSourceReadiness = vi.fn(async () => { throw new Error("[human-required] attach machine runtime") })
     const { daemon, processManager } = make(socketPath, undefined, { externalEventRoot, externalEventSourceReadiness })
-    processManager.listAgentSnapshots.mockReturnValue([registeredSnapshot("butler")])
+    processManager.listAgentSnapshots.mockReturnValue([registeredSnapshot("caretaker")])
 
     try {
       await expect(daemon.start()).resolves.toBeUndefined()
@@ -1714,30 +1715,30 @@ describe("daemon command plane branches", () => {
   })
 
   it("gates only the unready source while reconciling other dispatchable events", async () => {
-    // The Butler's product declares sanctuary-health, so its events wait for that source to be ready.
+    // The sample product declares house-health, so its events wait for that source to be ready.
     const socketPath = tmpSocketPath("daemon-external-event-source-scoped-readiness")
     const ledgerPath = path.join(os.tmpdir(), `external-event-source-scoped-readiness-${Date.now()}-${Math.random().toString(16).slice(2)}.jsonl`)
     const externalEventRoot = fs.mkdtempSync(path.join(os.tmpdir(), "external-event-source-scoped-readiness-root-"))
     const bundlesRoot = fs.mkdtempSync(path.join(os.tmpdir(), "external-event-source-scoped-readiness-bundles-"))
-    const blocked = recordExternalEvent({ agent: "butler", source: "sanctuary-health", eventType: "health.observed", eventId: "blocked" }, { root: externalEventRoot })
-    const ready = recordExternalEvent({ agent: "butler", source: "other-monitor", eventType: "health.observed", eventId: "ready" }, { root: externalEventRoot })
+    const blocked = recordExternalEvent({ agent: "caretaker", source: "house-health", eventType: "health.observed", eventId: "blocked" }, { root: externalEventRoot })
+    const ready = recordExternalEvent({ agent: "caretaker", source: "other-monitor", eventType: "health.observed", eventId: "ready" }, { root: externalEventRoot })
     const externalEventSourceReadiness = vi.fn(async (_agent: string, source: string) => {
-      if (source === "sanctuary-health") throw "source runtime unavailable"
+      if (source === "house-health") throw "source runtime unavailable"
     })
     const { daemon, processManager } = make(socketPath, bundlesRoot, {
       privateRuntimePolicyDeps: privateRuntimePolicyDeps(ledgerPath, "allow"),
       externalEventRoot,
       externalEventSourceReadiness,
     })
-    processManager.listAgentSnapshots.mockReturnValue([registeredSnapshot("butler")])
+    processManager.listAgentSnapshots.mockReturnValue([registeredSnapshot("caretaker")])
 
     try {
       await daemon.start()
       expect(readExternalEventRecord(blocked.recordPath)).toEqual(blocked)
       expect(readExternalEventRecord(ready.recordPath)).toMatchObject({ executionState: "running", attemptCount: 1 })
       expect(processManager.sendToAgent).toHaveBeenCalledTimes(1)
-      expect(externalEventSourceReadiness).toHaveBeenCalledWith("butler", "sanctuary-health")
-      expect(externalEventSourceReadiness).toHaveBeenCalledWith("butler", "other-monitor")
+      expect(externalEventSourceReadiness).toHaveBeenCalledWith("caretaker", "house-health")
+      expect(externalEventSourceReadiness).toHaveBeenCalledWith("caretaker", "other-monitor")
       expect(mockEmitNervesEvent).toHaveBeenCalledWith(expect.objectContaining({
         event: "daemon.external_event_readiness_blocked",
         meta: expect.objectContaining({ error: "source runtime unavailable" }),
@@ -1750,10 +1751,10 @@ describe("daemon command plane branches", () => {
     }
   })
 
-  it("does not require source readiness for terminal Sanctuary records", async () => {
+  it("does not require source readiness for terminal records", async () => {
     const socketPath = tmpSocketPath("daemon-terminal-event-readiness")
     const externalEventRoot = fs.mkdtempSync(path.join(os.tmpdir(), "external-event-terminal-readiness-root-"))
-    const received = recordExternalEvent({ agent: "slugger", source: "sanctuary-health", eventType: "health.observed", eventId: "handled", observationRevision: "rev-1" }, { root: externalEventRoot })
+    const received = recordExternalEvent({ agent: "slugger", source: "house-health", eventType: "health.observed", eventId: "handled", observationRevision: "rev-1" }, { root: externalEventRoot })
     const claimed = claimExternalEvent(received.recordPath, { owner: "owner", expectedVersion: received.version, expectedGeneration: received.generation })
     commitExternalEventDisposition(claimed.recordPath, {
       owner: "owner", expectedVersion: claimed.version, expectedGeneration: claimed.generation,
@@ -1776,12 +1777,12 @@ describe("daemon command plane branches", () => {
     const externalEventSourceReadiness = vi.fn(async () => { throw new Error("[agent-runnable] unlock vault") })
     const { daemon, processManager } = make(socketPath, undefined, { externalEventRoot, externalEventSourceReadiness })
     processManager.listAgentSnapshots.mockReturnValue([registeredSnapshot()])
-    const command = { kind: "external.event.submit" as const, agent: "slugger", source: "sanctuary-health", eventType: "health.observed", eventId: "direct-new", observationRevision: "rev-1", evidence: ["service down"] }
+    const command = { kind: "external.event.submit" as const, agent: "slugger", source: "house-health", eventType: "health.observed", eventId: "direct-new", observationRevision: "rev-1", evidence: ["service down"] }
 
     await expect(daemon.handleCommand(command)).rejects.toThrow(/agent-runnable/u)
     const recorded = listExternalEventStatus(externalEventRoot)[0]!
     expect(recorded).toMatchObject({ executionState: "received", attemptCount: 0 })
-    const baseline = recordExternalEvent({ agent: "slugger", source: "sanctuary-health", eventType: "health.observed", eventId: "direct-changed", observationRevision: "baseline", evidence: ["healthy"] }, { root: externalEventRoot })
+    const baseline = recordExternalEvent({ agent: "slugger", source: "house-health", eventType: "health.observed", eventId: "direct-changed", observationRevision: "baseline", evidence: ["healthy"] }, { root: externalEventRoot })
     const claimed = claimExternalEvent(baseline.recordPath, { owner: "baseline-owner", expectedVersion: baseline.version, expectedGeneration: baseline.generation })
     const handled = commitExternalEventDisposition(claimed.recordPath, {
       owner: "baseline-owner", expectedVersion: claimed.version, expectedGeneration: claimed.generation,
@@ -1812,7 +1813,7 @@ describe("daemon command plane branches", () => {
       await expect(daemon.handleCommand({
         kind: "external.event.submit",
         agent: "slugger",
-        source: "sanctuary-health",
+        source: "house-health",
         eventType: "health.observed",
         eventId: "ack-rejected",
       })).rejects.toThrow("child ACK contained a secret")
@@ -1858,7 +1859,7 @@ describe("daemon command plane branches", () => {
           client!.write(JSON.stringify({
             kind: "external.event.submit",
             agent: "slugger",
-            source: "sanctuary-health",
+            source: "house-health",
             eventType: "health.observed",
             eventId: "caller-left",
           }), (error) => error ? reject(error) : resolve())
@@ -1922,18 +1923,18 @@ describe("daemon command plane branches", () => {
     }
   })
 
-  it.each(["butler", "sanctuary"] as const)("scans the spool for the Butler %s the daemon start set, under that Butler's name", async (butler) => {
-    const socketPath = tmpSocketPath("daemon-privileged-spool-butler")
-    const externalEventRoot = fs.mkdtempSync(path.join(os.tmpdir(), "daemon-privileged-butler-root-"))
-    const spoolRoot = fs.mkdtempSync(path.join(os.tmpdir(), "daemon-privileged-butler-spool-"))
+  it.each(["caretaker", "old-caretaker"] as const)("scans the spool for the product's agent %s the daemon start set, under that name", async (running) => {
+    const socketPath = tmpSocketPath("daemon-privileged-spool-product")
+    const externalEventRoot = fs.mkdtempSync(path.join(os.tmpdir(), "daemon-privileged-product-root-"))
+    const spoolRoot = fs.mkdtempSync(path.join(os.tmpdir(), "daemon-privileged-product-spool-"))
     const scanner = vi.fn(() => ({ accepted: 0, rejected: 0, replayed: 0 }))
     const { daemon, processManager } = make(socketPath, undefined, { externalEventRoot, privilegedEventSpoolRoot: spoolRoot, privilegedEventScanner: scanner })
-    // The process list no longer names the Butler (it has not started yet): the scan still follows the start's Butler.
+    // The process list no longer names the agent (it has not started yet): the scan still follows the start's.
     processManager.listAgentSnapshots.mockImplementation(() => [{ name: "slugger" }] as never)
-    prepareProductExternalEvents(externalEventRoot, [butler, "slugger"])
+    prepareProductExternalEvents(externalEventRoot, [running, "slugger"])
     try {
       await daemon.start()
-      expect(scanner).toHaveBeenLastCalledWith({ spoolRoot, eventRoot: externalEventRoot, agent: butler })
+      expect(scanner).toHaveBeenLastCalledWith({ spoolRoot, eventRoot: externalEventRoot, agent: running })
     } finally {
       prepareProductExternalEvents(externalEventRoot, [])
       await daemon.stop()
@@ -1968,11 +1969,11 @@ describe("daemon command plane branches", () => {
     const externalEventRoot = fs.mkdtempSync(path.join(os.tmpdir(), "external-event-skip-root-"))
     const disabled = recordExternalEvent({
       agent: "slugger",
-      source: "sanctuary-health",
+      source: "house-health",
       eventType: "health.observed",
       eventId: "disabled",
     }, { root: externalEventRoot, dispatchEnabled: false })
-    const corruptPath = path.join(externalEventRoot, "slugger", "sanctuary-health", "corrupt.json")
+    const corruptPath = path.join(externalEventRoot, "slugger", "house-health", "corrupt.json")
     fs.writeFileSync(corruptPath, "{bad")
     const { daemon, processManager } = make(socketPath, undefined, { externalEventRoot })
 
@@ -1997,15 +1998,15 @@ describe("daemon command plane branches", () => {
     const externalEventRoot = fs.mkdtempSync(path.join(os.tmpdir(), "external-event-missing-bundle-root-"))
     const bundlesRoot = fs.mkdtempSync(path.join(os.tmpdir(), "external-event-missing-bundle-bundles-"))
     const received = recordExternalEvent({
-      agent: "sanctuary",
-      source: "sanctuary-health",
+      agent: "caretaker",
+      source: "house-health",
       eventType: "health.observed",
       eventId: "endpoint:https://example.test/health",
       observationRevision: "rev-missing",
     }, { root: externalEventRoot })
     const recoverableOffMachine = deadLetter({
       root: externalEventRoot,
-      agent: "sanctuary",
+      agent: "caretaker",
       eventId: "endpoint:https://example.test/prior-dead-letter",
       failureClass: "provider_lane_unavailable",
     })
@@ -2027,7 +2028,7 @@ describe("daemon command plane branches", () => {
       expect(dead).toMatchObject({
         executionState: "dead_letter",
         attemptCount: 0,
-        lastError: 'agent "sanctuary" has no bundle or home on this machine',
+        lastError: 'agent "caretaker" has no bundle or home on this machine',
       })
       // Already dead-lettered receipts for an off-machine agent stay untouched without probing readiness or recovery.
       expect(readExternalEventRecord(recoverableOffMachine.recordPath)).toEqual(recoverableOffMachine)
@@ -2048,14 +2049,14 @@ describe("daemon command plane branches", () => {
       )).toHaveLength(0)
       expect(listExternalEventStatus(externalEventRoot)).toEqual(expect.arrayContaining([
         expect.objectContaining({
-          agent: "sanctuary",
+          agent: "caretaker",
           eventId: "endpoint:https://example.test/health",
           executionState: "dead_letter",
           undispatched: false,
-          lastError: 'agent "sanctuary" has no bundle or home on this machine',
+          lastError: 'agent "caretaker" has no bundle or home on this machine',
         }),
         expect.objectContaining({
-          agent: "sanctuary",
+          agent: "caretaker",
           eventId: "endpoint:https://example.test/prior-dead-letter",
           executionState: "dead_letter",
         }),
@@ -2080,7 +2081,7 @@ describe("daemon command plane branches", () => {
       updatedAt: "2026-09-01T00:00:00.000Z",
       hostnameAliases: ["local-host"],
     }))
-    const agentRoot = path.join(bundlesRoot, "sanctuary.ouro")
+    const agentRoot = path.join(bundlesRoot, "caretaker.ouro")
     fs.mkdirSync(agentRoot, { recursive: true })
     fs.writeFileSync(path.join(agentRoot, "agent.json"), JSON.stringify({
       version: 2,
@@ -2088,8 +2089,8 @@ describe("daemon command plane branches", () => {
       home: { machineId: "machine_remote_host", machineName: "remote-host", since: "2026-09-01T00:00:00.000Z" },
     }))
     const received = recordExternalEvent({
-      agent: "sanctuary",
-      source: "sanctuary-health",
+      agent: "caretaker",
+      source: "house-health",
       eventType: "health.observed",
       eventId: "endpoint:https://example.test/remote",
       observationRevision: "rev-remote",
@@ -2109,7 +2110,7 @@ describe("daemon command plane branches", () => {
       expect(readExternalEventRecord(received.recordPath)).toMatchObject({
         executionState: "dead_letter",
         attemptCount: 0,
-        lastError: 'agent "sanctuary" has no bundle or home on this machine',
+        lastError: 'agent "caretaker" has no bundle or home on this machine',
       })
     } finally {
       if (previousMachine === null) fs.rmSync(machinePath, { force: true })
@@ -2124,20 +2125,20 @@ describe("daemon command plane branches", () => {
     const ledgerPath = path.join(os.tmpdir(), `external-event-stale-age-out-${Date.now()}-${Math.random().toString(16).slice(2)}.jsonl`)
     const externalEventRoot = fs.mkdtempSync(path.join(os.tmpdir(), "external-event-stale-age-out-root-"))
     const bundlesRoot = fs.mkdtempSync(path.join(os.tmpdir(), "external-event-stale-age-out-bundles-"))
-    writeProviderBundle(bundlesRoot, "butler")
+    writeProviderBundle(bundlesRoot, "caretaker")
     const sixtyDaysAgo = new Date(Date.now() - 60 * 24 * 60 * 60_000).toISOString()
     const oneDayAgo = new Date(Date.now() - 24 * 60 * 60_000).toISOString()
     const stale = recordExternalEvent({
-      agent: "butler",
-      source: "sanctuary-health",
+      agent: "caretaker",
+      source: "house-health",
       eventType: "health.observed",
       eventId: "endpoint:https://example.test/stale",
       observationRevision: "rev-stale",
     }, { root: externalEventRoot, now: () => sixtyDaysAgo })
     // Simulate repeated unchanged duplicates arriving before reconciliation: receivedAt stays at the original age.
     const dup = recordExternalEvent({
-      agent: "butler",
-      source: "sanctuary-health",
+      agent: "caretaker",
+      source: "house-health",
       eventType: "health.observed",
       eventId: "endpoint:https://example.test/stale",
       observationRevision: "rev-stale",
@@ -2150,7 +2151,7 @@ describe("daemon command plane branches", () => {
       externalEventSourceReadiness,
       privateRuntimePolicyDeps: privateRuntimePolicyDeps(ledgerPath, "allow"),
     })
-    processManager.listAgentSnapshots.mockReturnValue([registeredSnapshot("butler")])
+    processManager.listAgentSnapshots.mockReturnValue([registeredSnapshot("caretaker")])
     mockEmitNervesEvent.mockClear()
 
     try {
@@ -2183,14 +2184,14 @@ describe("daemon command plane branches", () => {
 
       // A fresh event for the same local agent still checks readiness and dispatches normally.
       const fresh = recordExternalEvent({
-        agent: "butler",
-        source: "sanctuary-health",
+        agent: "caretaker",
+        source: "house-health",
         eventType: "health.observed",
         eventId: "endpoint:https://example.test/fresh",
         observationRevision: "rev-fresh",
       }, { root: externalEventRoot })
       await (daemon as any).reconcileExternalEvents()
-      expect(externalEventSourceReadiness).toHaveBeenCalledWith("butler", "sanctuary-health")
+      expect(externalEventSourceReadiness).toHaveBeenCalledWith("caretaker", "house-health")
       expect(processManager.sendToAgent).toHaveBeenCalledTimes(1)
       expect(readExternalEventRecord(fresh.recordPath)).toMatchObject({ executionState: "running", attemptCount: 1 })
     } finally {
@@ -2204,15 +2205,15 @@ describe("daemon command plane branches", () => {
     const socketPath = tmpSocketPath("daemon-external-event-dead-letter-cas")
     const externalEventRoot = fs.mkdtempSync(path.join(os.tmpdir(), "external-event-dead-letter-cas-root-"))
     const first = recordExternalEvent({
-      agent: "sanctuary",
-      source: "sanctuary-health",
+      agent: "caretaker",
+      source: "house-health",
       eventType: "health.observed",
       eventId: "a-conflict",
       observationRevision: "rev-1",
     }, { root: externalEventRoot })
     const second = recordExternalEvent({
-      agent: "sanctuary",
-      source: "sanctuary-health",
+      agent: "caretaker",
+      source: "house-health",
       eventType: "health.observed",
       eventId: "b-ok",
       observationRevision: "rev-1",
@@ -2241,7 +2242,7 @@ describe("daemon command plane branches", () => {
       expect(mockEmitNervesEvent).toHaveBeenCalledWith(expect.objectContaining({
         event: "daemon.external_event_dead_letter_error",
         meta: expect.objectContaining({
-          agent: "sanctuary",
+          agent: "caretaker",
           eventId: "a-conflict",
           error: expect.stringContaining("CAS mismatch"),
         }),
@@ -2257,7 +2258,7 @@ describe("daemon command plane branches", () => {
     const bundlesRoot = fs.mkdtempSync(path.join(os.tmpdir(), "managed-runtime-provenance-bundles-"))
     writeProviderBundle(bundlesRoot, "slugger")
     let record = recordExternalEvent({
-      agent: "slugger", source: "sanctuary-health", eventType: "health.observed", eventId: "managed-runtime", observationRevision: "rev-managed",
+      agent: "slugger", source: "house-health", eventType: "health.observed", eventId: "managed-runtime", observationRevision: "rev-managed",
     }, { root: externalEventRoot, now: () => "2026-08-29T17:00:00.000Z" })
     for (let attempt = 1; attempt < 5; attempt += 1) {
       const claimedAt = new Date(Date.parse("2026-08-29T17:00:00.000Z") + (attempt * 2 - 1) * 1_000).toISOString()
@@ -2293,7 +2294,7 @@ describe("daemon command plane branches", () => {
     const externalEventRoot = fs.mkdtempSync(path.join(os.tmpdir(), "provider-lane-provenance-root-"))
     const ledgerPath = path.join(os.tmpdir(), `provider-lane-provenance-${Date.now()}-${Math.random().toString(16).slice(2)}.jsonl`)
     let record = recordExternalEvent({
-      agent: "slugger", source: "sanctuary-health", eventType: "health.observed", eventId: "provider-lane", observationRevision: "rev-provider",
+      agent: "slugger", source: "house-health", eventType: "health.observed", eventId: "provider-lane", observationRevision: "rev-provider",
     }, { root: externalEventRoot, now: () => "2026-08-29T17:00:00.000Z" })
     for (let attempt = 1; attempt < 5; attempt += 1) {
       const claimedAt = new Date(Date.parse("2026-08-29T17:00:00.000Z") + (attempt * 2 - 1) * 1_000).toISOString()
@@ -2504,7 +2505,7 @@ describe("daemon command plane branches", () => {
     const bundlesRoot = fs.mkdtempSync(path.join(os.tmpdir(), "lease-revival-bundles-"))
     const ledgerPath = path.join(os.tmpdir(), `lease-revival-${Date.now()}-${Math.random().toString(16).slice(2)}.jsonl`)
     const received = recordExternalEvent({
-      agent: "slugger", source: "sanctuary-health", eventType: "health.observed", eventId: "expired-turn",
+      agent: "slugger", source: "house-health", eventType: "health.observed", eventId: "expired-turn",
     }, { root: externalEventRoot, now: () => "2026-08-29T17:00:00.000Z" })
     claimExternalEvent(received.recordPath, {
       owner: "lost-worker", expectedVersion: received.version, expectedGeneration: 1,
@@ -2514,7 +2515,7 @@ describe("daemon command plane branches", () => {
       now: () => "2026-08-29T17:00:02.000Z", maxAttempts: 1,
     })
     const relatedReceived = recordExternalEvent({
-      agent: "slugger", source: "sanctuary-health", eventType: "health.observed", eventId: "expired-turn-related",
+      agent: "slugger", source: "house-health", eventType: "health.observed", eventId: "expired-turn-related",
     }, { root: externalEventRoot, now: () => "2026-08-29T17:00:00.000Z" })
     claimExternalEvent(relatedReceived.recordPath, {
       owner: "lost-worker-related", expectedVersion: relatedReceived.version, expectedGeneration: 1,
@@ -2604,7 +2605,7 @@ describe("daemon command plane branches", () => {
     const firstDead = deadLetter({ root: externalEventRoot, eventId: "a-dead", failureClass: "provider_lane_unavailable" })
     const secondDead = deadLetter({ root: externalEventRoot, eventId: "b-dead", failureClass: "provider_lane_unavailable" })
     const otherDead = deadLetter({ root: externalEventRoot, agent: "other", eventId: "c-dead", failureClass: "provider_lane_unavailable" })
-    const due = recordExternalEvent({ agent: "slugger", source: "sanctuary-health", eventType: "health.observed", eventId: "z-due" }, { root: externalEventRoot })
+    const due = recordExternalEvent({ agent: "slugger", source: "house-health", eventType: "health.observed", eventId: "z-due" }, { root: externalEventRoot })
     vi.spyOn(providerBindingResolver, "resolveEffectiveProviderBinding")
       .mockImplementationOnce(() => { throw "string resolver failure" })
       .mockImplementationOnce(() => { throw new Error("resolver exploded") })
@@ -2639,7 +2640,7 @@ describe("daemon command plane branches", () => {
     const externalEventRoot = fs.mkdtempSync(path.join(os.tmpdir(), "external-event-batch-root-"))
     const bundlesRoot = fs.mkdtempSync(path.join(os.tmpdir(), "external-event-batch-bundles-"))
     const events = ["books", "jellyfin", "sonarr"].map((eventId) => recordExternalEvent({
-      agent: "slugger", source: "sanctuary-health", eventType: "health.observed", eventId, observationRevision: `rev-${eventId}`, evidence: [`${eventId} is unavailable`],
+      agent: "slugger", source: "house-health", eventType: "health.observed", eventId, observationRevision: `rev-${eventId}`, evidence: [`${eventId} is unavailable`],
     }, { root: externalEventRoot }))
     const { daemon, processManager } = make(socketPath, bundlesRoot, {
       privateRuntimePolicyDeps: privateRuntimePolicyDeps(ledgerPath, "allow"),
@@ -2682,8 +2683,8 @@ describe("daemon command plane branches", () => {
   it("releases earlier batch claims when a later receipt cannot be claimed", async () => {
     const socketPath = tmpSocketPath("daemon-external-event-partial-claim")
     const externalEventRoot = fs.mkdtempSync(path.join(os.tmpdir(), "external-event-partial-claim-root-"))
-    const first = recordExternalEvent({ agent: "slugger", source: "sanctuary-health", eventType: "health.observed", eventId: "first" }, { root: externalEventRoot })
-    const second = recordExternalEvent({ agent: "slugger", source: "sanctuary-health", eventType: "health.observed", eventId: "second" }, { root: externalEventRoot })
+    const first = recordExternalEvent({ agent: "slugger", source: "house-health", eventType: "health.observed", eventId: "first" }, { root: externalEventRoot })
+    const second = recordExternalEvent({ agent: "slugger", source: "house-health", eventType: "health.observed", eventId: "second" }, { root: externalEventRoot })
     claimExternalEvent(second.recordPath, {
       owner: "competing-worker",
       expectedVersion: second.version,
@@ -2709,8 +2710,8 @@ describe("daemon command plane branches", () => {
   it("fails only still-owned batch claims when a denial has no prose", async () => {
     const socketPath = tmpSocketPath("daemon-external-event-proseless-denial")
     const externalEventRoot = fs.mkdtempSync(path.join(os.tmpdir(), "external-event-proseless-denial-root-"))
-    const first = recordExternalEvent({ agent: "slugger", source: "sanctuary-health", eventType: "health.observed", eventId: "first" }, { root: externalEventRoot })
-    const second = recordExternalEvent({ agent: "slugger", source: "sanctuary-health", eventType: "health.observed", eventId: "second" }, { root: externalEventRoot })
+    const first = recordExternalEvent({ agent: "slugger", source: "house-health", eventType: "health.observed", eventId: "first" }, { root: externalEventRoot })
+    const second = recordExternalEvent({ agent: "slugger", source: "house-health", eventType: "health.observed", eventId: "second" }, { root: externalEventRoot })
     const { daemon } = make(socketPath, undefined, { externalEventRoot })
     vi.spyOn(daemon as any, "handlePrivateRuntimeWake").mockImplementation(async (_command: unknown, _fallback: unknown, lease: any) => {
       const related = readExternalEventRecord(lease.relatedEvents[0].recordPath)
@@ -2733,7 +2734,7 @@ describe("daemon command plane branches", () => {
   it("records non-Error external-event dispatch failures without losing the claim", async () => {
     const socketPath = tmpSocketPath("daemon-external-event-string-failure")
     const externalEventRoot = fs.mkdtempSync(path.join(os.tmpdir(), "external-event-string-failure-root-"))
-    const received = recordExternalEvent({ agent: "slugger", source: "sanctuary-health", eventType: "health.observed", eventId: "books" }, { root: externalEventRoot })
+    const received = recordExternalEvent({ agent: "slugger", source: "house-health", eventType: "health.observed", eventId: "books" }, { root: externalEventRoot })
     const { daemon } = make(socketPath, undefined, { externalEventRoot })
     vi.spyOn(daemon as any, "handlePrivateRuntimeWake").mockRejectedValue("string failure")
 
@@ -2750,7 +2751,7 @@ describe("daemon command plane branches", () => {
     const ledgerPath = path.join(os.tmpdir(), `external-event-retry-${Date.now()}-${Math.random().toString(16).slice(2)}.jsonl`)
     const externalEventRoot = fs.mkdtempSync(path.join(os.tmpdir(), "external-event-retry-root-"))
     const bundlesRoot = fs.mkdtempSync(path.join(os.tmpdir(), "external-event-retry-bundles-"))
-    const received = recordExternalEvent({ agent: "slugger", source: "sanctuary-health", eventType: "health.sweep_observed", eventId: "sweep" }, { root: externalEventRoot })
+    const received = recordExternalEvent({ agent: "slugger", source: "house-health", eventType: "health.sweep_observed", eventId: "sweep" }, { root: externalEventRoot })
     const { daemon, processManager } = make(socketPath, bundlesRoot, {
       privateRuntimePolicyDeps: privateRuntimePolicyDeps(ledgerPath, "deny"),
       externalEventRoot,
@@ -2781,7 +2782,7 @@ describe("daemon command plane branches", () => {
     const externalEventRoot = fs.mkdtempSync(path.join(os.tmpdir(), "external-event-cached-retry-root-"))
     const bundlesRoot = fs.mkdtempSync(path.join(os.tmpdir(), "external-event-cached-retry-bundles-"))
     const t0 = "2026-01-01T00:00:00.000Z"
-    const received = recordExternalEvent({ agent: "slugger", source: "sanctuary-health", eventType: "health.sweep_observed", eventId: "sweep" }, { root: externalEventRoot, now: () => t0 })
+    const received = recordExternalEvent({ agent: "slugger", source: "house-health", eventType: "health.sweep_observed", eventId: "sweep" }, { root: externalEventRoot, now: () => t0 })
     const claimed = claimExternalEvent(received.recordPath, { owner: "o1", expectedVersion: received.version, expectedGeneration: received.generation, now: () => t0 })
     const waiting = failExternalEventAttempt(claimed.recordPath, { owner: "o1", expectedVersion: claimed.version, expectedGeneration: claimed.generation, error: "boom", now: () => t0 })
     expect(waiting.executionState).toBe("retry_wait")
@@ -2813,7 +2814,7 @@ describe("daemon command plane branches", () => {
     const socketPath = tmpSocketPath("daemon-external-event-expired")
     const externalEventRoot = fs.mkdtempSync(path.join(os.tmpdir(), "external-event-expired-root-"))
     const bundlesRoot = fs.mkdtempSync(path.join(os.tmpdir(), "external-event-expired-bundles-"))
-    const received = recordExternalEvent({ agent: "slugger", source: "sanctuary-health", eventType: "health.sweep_observed", eventId: "sweep" }, {
+    const received = recordExternalEvent({ agent: "slugger", source: "house-health", eventType: "health.sweep_observed", eventId: "sweep" }, {
       root: externalEventRoot,
       now: () => "2026-01-01T00:00:00.000Z",
     })
@@ -3197,15 +3198,15 @@ describe("daemon command plane branches", () => {
   it("records native habit attempts durably and rejects an overlapping occurrence", async () => {
     const socketPath = tmpSocketPath("daemon-native-habit")
     const bundlesRoot = fs.mkdtempSync(path.join(os.tmpdir(), "daemon-native-habit-bundles-"))
-    writeHabitFile({ bundlesRoot, agent: "sanctuary", habitName: "sanctuary-health", cadence: "15m", lastRun: null })
+    writeHabitFile({ bundlesRoot, agent: "caretaker", habitName: "house-health", cadence: "15m", lastRun: null })
     const deferred = createDeferred<{ ok: boolean; message: string }>()
     const nativeHabitRunner = vi.fn(() => deferred.promise)
     const { daemon, processManager } = make(socketPath, bundlesRoot, {
       nativeHabitRunner,
-      nativeHabitMatch: (agent: string, habitName: string) => agent === "sanctuary" && habitName === "sanctuary-health",
+      nativeHabitMatch: (agent: string, habitName: string) => agent === "caretaker" && habitName === "house-health",
     })
-    processManager.listAgentSnapshots.mockReturnValue([registeredSnapshot("sanctuary")])
-    const command = { kind: "habit.poke", agent: "sanctuary", habitName: "sanctuary-health", trigger: "overdue", occurrenceId: "overdue:slot-1" } as const
+    processManager.listAgentSnapshots.mockReturnValue([registeredSnapshot("caretaker")])
+    const command = { kind: "habit.poke", agent: "caretaker", habitName: "house-health", trigger: "overdue", occurrenceId: "overdue:slot-1" } as const
 
     const first = daemon.handleCommand(command)
     await vi.waitFor(() => expect(nativeHabitRunner).toHaveBeenCalledOnce())
@@ -3220,10 +3221,10 @@ describe("daemon command plane branches", () => {
     deferred.resolve({ ok: true, message: "health sweep complete" })
     await expect(first).resolves.toEqual({ ok: true, message: "health sweep complete" })
 
-    const agentRoot = path.join(bundlesRoot, "sanctuary.ouro")
-    expect(readHabitLastRun(agentRoot, "sanctuary-health")).toMatch(/^\d{4}-/u)
+    const agentRoot = path.join(bundlesRoot, "caretaker.ouro")
+    expect(readHabitLastRun(agentRoot, "house-health")).toMatch(/^\d{4}-/u)
     expect(listHabitRunReceipts(agentRoot)).toEqual([expect.objectContaining({
-      habitName: "sanctuary-health",
+      habitName: "house-health",
       trigger: "overdue",
       operationId: "overdue:slot-1",
       outcome: "no_change",
@@ -3233,7 +3234,7 @@ describe("daemon command plane branches", () => {
   it("rejects a public cron string but runs a verifier-authenticated scheduler command", async () => {
     const socketPath = tmpSocketPath("daemon-authenticated-scheduler-habit")
     const bundlesRoot = fs.mkdtempSync(path.join(os.tmpdir(), "daemon-authenticated-scheduler-habit-bundles-"))
-    writeHabitFile({ bundlesRoot, agent: "sanctuary", habitName: "sanctuary-health", cadence: "15m", lastRun: null })
+    writeHabitFile({ bundlesRoot, agent: "caretaker", habitName: "house-health", cadence: "15m", lastRun: null })
     const origin = { slot: "2026-08-21T07:15:00.000Z", schedulerRunId: "11111111-1111-4111-8111-111111111111", invocationPid: 101, parentPid: 42, parentStartTime: "8001", invocationStartTime: "9001", proofMac: "a".repeat(64), occurrenceId: "cron:2026-08-21T07:15:00.000Z", scenarioHandleDigest: null }
     const nativeHabitRunner = vi.fn(async () => ({ ok: true, message: "health sweep complete" }))
     const schedulerFireVerifier = vi.fn(() => origin)
@@ -3243,9 +3244,9 @@ describe("daemon command plane branches", () => {
       consumed = true
     })
     const { daemon, processManager } = make(socketPath, bundlesRoot, { nativeHabitRunner, nativeHabitMatch: () => true, schedulerFireVerifier, schedulerFireConsumer })
-    processManager.listAgentSnapshots.mockReturnValue([registeredSnapshot("sanctuary")])
-    await expect(daemon.handleCommand({ kind: "habit.poke", agent: "sanctuary", habitName: "sanctuary-health", trigger: "cron" })).resolves.toEqual({ ok: false, error: "cron habit 'sanctuary-health' requires authenticated Supercronic provenance" })
-    const privateCommand = { kind: "habit.scheduler-fire", agent: "sanctuary", habitName: "sanctuary-health", trigger: "cron", occurrenceId: origin.occurrenceId, scenarioHandleDigest: "b".repeat(64), ...origin } as const
+    processManager.listAgentSnapshots.mockReturnValue([registeredSnapshot("caretaker")])
+    await expect(daemon.handleCommand({ kind: "habit.poke", agent: "caretaker", habitName: "house-health", trigger: "cron" })).resolves.toEqual({ ok: false, error: "cron habit 'house-health' requires authenticated Supercronic provenance" })
+    const privateCommand = { kind: "habit.scheduler-fire", agent: "caretaker", habitName: "house-health", trigger: "cron", occurrenceId: origin.occurrenceId, scenarioHandleDigest: "b".repeat(64), ...origin } as const
     await expect(daemon.handleCommand(privateCommand)).resolves.toEqual({ ok: true, message: "health sweep complete" })
     await expect(daemon.handleCommand(privateCommand)).resolves.toEqual({ ok: false, error: "scheduler fire replay rejected" })
     expect(schedulerFireVerifier).toHaveBeenCalledWith(privateCommand)
@@ -3257,14 +3258,14 @@ describe("daemon command plane branches", () => {
   it("asks for scheduler provenance only for the product's attested habit", async () => {
     const socketPath = tmpSocketPath("daemon-unattested-cron-habit")
     const { daemon } = make(socketPath)
-    // slugger is no product's agent, and the Butler's other habits need no proof: both go the core route.
+    // slugger is no product's agent, and the caretaker's other habits need no proof: both go the core route.
     for (const command of [
-      { kind: "habit.poke", agent: "slugger", habitName: "sanctuary-health", trigger: "cron" },
-      { kind: "habit.poke", agent: "butler", habitName: "heartbeat", trigger: "cron" },
+      { kind: "habit.poke", agent: "slugger", habitName: "house-health", trigger: "cron" },
+      { kind: "habit.poke", agent: "caretaker", habitName: "heartbeat", trigger: "cron" },
     ] as const) {
       await expect(daemon.handleCommand(command)).resolves.toEqual({ ok: false, error: `No managed agent '${command.agent}' is registered with daemon-managed private runtime.` })
     }
-    await expect(daemon.handleCommand({ kind: "habit.poke", agent: "butler", habitName: "sanctuary-health", trigger: "cron" })).resolves.toEqual({ ok: false, error: "cron habit 'sanctuary-health' requires authenticated Supercronic provenance" })
+    await expect(daemon.handleCommand({ kind: "habit.poke", agent: "caretaker", habitName: "house-health", trigger: "cron" })).resolves.toEqual({ ok: false, error: "cron habit 'house-health' requires authenticated Supercronic provenance" })
   })
 
   it("fails closed when scheduler authentication is configured without durable consumption", async () => {
@@ -3274,7 +3275,7 @@ describe("daemon command plane branches", () => {
     const nativeHabitRunner = vi.fn()
     const { daemon } = make(socketPath, bundlesRoot, { schedulerFireVerifier, nativeHabitRunner, nativeHabitMatch: () => true })
     await expect(daemon.handleCommand({
-      kind: "habit.scheduler-fire", agent: "sanctuary", habitName: "sanctuary-health", trigger: "cron",
+      kind: "habit.scheduler-fire", agent: "caretaker", habitName: "house-health", trigger: "cron",
       slot: "2026-08-21T07:15:00.000Z", occurrenceId: "cron:2026-08-21T07:15:00.000Z", schedulerRunId: "11111111-1111-4111-8111-111111111111",
       invocationPid: 101, parentPid: 42, parentStartTime: "8001", invocationStartTime: "9001", proofMac: "a".repeat(64), scenarioHandleDigest: null,
     })).resolves.toEqual({ ok: false, error: "authenticated scheduler fire is unavailable" })
@@ -3290,7 +3291,7 @@ describe("daemon command plane branches", () => {
     const { daemon } = make(socketPath, bundlesRoot, { schedulerFireVerifier, schedulerFireConsumer })
 
     await expect(daemon.handleCommand({
-      kind: "habit.scheduler-fire", agent: "sanctuary", habitName: "sanctuary-health", trigger: "cron",
+      kind: "habit.scheduler-fire", agent: "caretaker", habitName: "house-health", trigger: "cron",
       slot: "2026-08-21T07:15:00.000Z", occurrenceId: "cron:2026-08-21T07:15:00.000Z", schedulerRunId: "11111111-1111-4111-8111-111111111111",
       invocationPid: 101, parentPid: 42, parentStartTime: "8001", invocationStartTime: "9001", proofMac: "a".repeat(64), scenarioHandleDigest: null,
     })).resolves.toEqual({ ok: false, error: "scheduler proof rejected" })
@@ -3300,30 +3301,30 @@ describe("daemon command plane branches", () => {
   it("derives a fallback occurrence for an ad-hoc native habit and records a declined run", async () => {
     const socketPath = tmpSocketPath("daemon-native-habit-fallback")
     const bundlesRoot = fs.mkdtempSync(path.join(os.tmpdir(), "daemon-native-habit-fallback-bundles-"))
-    writeHabitFile({ bundlesRoot, agent: "sanctuary", habitName: "sanctuary-health", cadence: "15m", lastRun: null })
+    writeHabitFile({ bundlesRoot, agent: "caretaker", habitName: "house-health", cadence: "15m", lastRun: null })
     const nativeHabitRunner = vi.fn(async () => null)
     const { daemon, processManager } = make(socketPath, bundlesRoot, {
       nativeHabitRunner,
-      nativeHabitMatch: (agent: string, habitName: string) => agent === "sanctuary" && habitName === "sanctuary-health",
+      nativeHabitMatch: (agent: string, habitName: string) => agent === "caretaker" && habitName === "house-health",
     })
-    processManager.listAgentSnapshots.mockReturnValue([registeredSnapshot("sanctuary")])
+    processManager.listAgentSnapshots.mockReturnValue([registeredSnapshot("caretaker")])
 
     await expect(daemon.handleCommand({
       kind: "habit.poke",
-      agent: "sanctuary",
-      habitName: "sanctuary-health",
+      agent: "caretaker",
+      habitName: "house-health",
     })).resolves.toEqual({ ok: false, error: "native habit runner declined a matched habit" })
 
     expect(nativeHabitRunner).toHaveBeenCalledWith({
-      agent: "sanctuary",
-      habitName: "sanctuary-health",
+      agent: "caretaker",
+      habitName: "house-health",
       trigger: "poke",
-      occurrenceId: "poke:sanctuary:sanctuary-health",
+      occurrenceId: "poke:caretaker:house-health",
       runnerId: expect.stringMatching(/^[0-9a-f-]{36}$/u),
     })
-    expect(listHabitRunReceipts(path.join(bundlesRoot, "sanctuary.ouro"))).toEqual([
+    expect(listHabitRunReceipts(path.join(bundlesRoot, "caretaker.ouro"))).toEqual([
       expect.objectContaining({
-        operationId: "poke:sanctuary:sanctuary-health",
+        operationId: "poke:caretaker:house-health",
         outcome: "error",
         errors: ["native habit runner declined a matched habit"],
       }),
@@ -3336,21 +3337,21 @@ describe("daemon command plane branches", () => {
   ] as const)("records a native habit runner %s throw as a failed attempt", async (_kind, run, expectedError) => {
     const socketPath = tmpSocketPath(`daemon-native-habit-throw-${_kind}`)
     const bundlesRoot = fs.mkdtempSync(path.join(os.tmpdir(), `daemon-native-habit-throw-${_kind}-bundles-`))
-    writeHabitFile({ bundlesRoot, agent: "sanctuary", habitName: "sanctuary-health", cadence: "15m", lastRun: null })
+    writeHabitFile({ bundlesRoot, agent: "caretaker", habitName: "house-health", cadence: "15m", lastRun: null })
     const { daemon, processManager } = make(socketPath, bundlesRoot, {
       nativeHabitRunner: vi.fn(run),
       nativeHabitMatch: () => true,
     })
-    processManager.listAgentSnapshots.mockReturnValue([registeredSnapshot("sanctuary")])
+    processManager.listAgentSnapshots.mockReturnValue([registeredSnapshot("caretaker")])
 
     await expect(daemon.handleCommand({
       kind: "habit.poke",
-      agent: "sanctuary",
-      habitName: "sanctuary-health",
+      agent: "caretaker",
+      habitName: "house-health",
       trigger: "overdue",
       occurrenceId: `cron:${_kind}`,
     })).resolves.toEqual({ ok: false, error: expectedError })
-    expect(listHabitRunReceipts(path.join(bundlesRoot, "sanctuary.ouro"))).toEqual([
+    expect(listHabitRunReceipts(path.join(bundlesRoot, "caretaker.ouro"))).toEqual([
       expect.objectContaining({ outcome: "error", errors: [expectedError] }),
     ])
   })
@@ -3362,21 +3363,21 @@ describe("daemon command plane branches", () => {
   ] as const)("records the native habit runner %s failure detail", async (kind, runnerResult, expectedError) => {
     const socketPath = tmpSocketPath(`daemon-native-habit-result-${kind}`)
     const bundlesRoot = fs.mkdtempSync(path.join(os.tmpdir(), `daemon-native-habit-result-${kind}-bundles-`))
-    writeHabitFile({ bundlesRoot, agent: "sanctuary", habitName: "sanctuary-health", cadence: "15m", lastRun: null })
+    writeHabitFile({ bundlesRoot, agent: "caretaker", habitName: "house-health", cadence: "15m", lastRun: null })
     const { daemon, processManager } = make(socketPath, bundlesRoot, {
       nativeHabitRunner: vi.fn(async () => runnerResult),
       nativeHabitMatch: () => true,
     })
-    processManager.listAgentSnapshots.mockReturnValue([registeredSnapshot("sanctuary")])
+    processManager.listAgentSnapshots.mockReturnValue([registeredSnapshot("caretaker")])
 
     await expect(daemon.handleCommand({
       kind: "habit.poke",
-      agent: "sanctuary",
-      habitName: "sanctuary-health",
+      agent: "caretaker",
+      habitName: "house-health",
       trigger: "overdue",
       occurrenceId: `cron:${kind}`,
     })).resolves.toEqual(runnerResult)
-    expect(listHabitRunReceipts(path.join(bundlesRoot, "sanctuary.ouro"))).toEqual([
+    expect(listHabitRunReceipts(path.join(bundlesRoot, "caretaker.ouro"))).toEqual([
       expect.objectContaining({ outcome: "error", errors: [expectedError] }),
     ])
   })
@@ -3384,20 +3385,20 @@ describe("daemon command plane branches", () => {
   it.each(["receipt", "cursor"] as const)("surfaces a native habit %s durability failure", async (failure) => {
     const socketPath = tmpSocketPath(`daemon-native-habit-${failure}-failure`)
     const bundlesRoot = fs.mkdtempSync(path.join(os.tmpdir(), `daemon-native-habit-${failure}-failure-bundles-`))
-    writeHabitFile({ bundlesRoot, agent: "sanctuary", habitName: "sanctuary-health", cadence: "15m", lastRun: null })
-    const agentRoot = path.join(bundlesRoot, "sanctuary.ouro")
+    writeHabitFile({ bundlesRoot, agent: "caretaker", habitName: "house-health", cadence: "15m", lastRun: null })
+    const agentRoot = path.join(bundlesRoot, "caretaker.ouro")
     fs.writeFileSync(path.join(agentRoot, failure === "receipt" ? "arc" : "state"), "blocks directory creation", "utf-8")
     const nativeResult = { ok: true, message: "health sweep complete" }
     const { daemon, processManager } = make(socketPath, bundlesRoot, {
       nativeHabitRunner: vi.fn(async () => nativeResult),
       nativeHabitMatch: () => true,
     })
-    processManager.listAgentSnapshots.mockReturnValue([registeredSnapshot("sanctuary")])
+    processManager.listAgentSnapshots.mockReturnValue([registeredSnapshot("caretaker")])
 
     await expect(daemon.handleCommand({
       kind: "habit.poke",
-      agent: "sanctuary",
-      habitName: "sanctuary-health",
+      agent: "caretaker",
+      habitName: "house-health",
     })).resolves.toEqual({
       ok: false,
       error: "native habit completed but its durable receipt or cursor could not be recorded",

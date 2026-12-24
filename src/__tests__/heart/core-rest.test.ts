@@ -110,7 +110,7 @@ import * as fs from "fs"
 import * as identity from "../../heart/identity"
 import type { ChannelCallbacks, RunAgentOutcome } from "../../heart/core"
 import { emitNervesEvent } from "../../nerves/runtime"
-import { loadButlerProductNow } from "../test-helpers/butler-product"
+import { houseChoreTool, loadSampleProductNow, sampleProduct } from "../test-helpers/sample-product"
 
 vi.mock("../../nerves/runtime", () => ({
   emitNervesEvent: vi.fn(),
@@ -191,7 +191,10 @@ describe("rest tool in runAgent", () => {
     mockRequestInnerWake.mockReset().mockResolvedValue(undefined)
     vi.mocked(emitNervesEvent).mockClear()
     await setupMinimax()
-    await loadButlerProductNow()
+    // The chore reads or changes the house's rules by its action, so a failed change can stay unresolved.
+    const chore = { ...houseChoreTool, riskProfile: (args: Record<string, string>) => args.action === "read" ? { risk: "low", mutates: "none", reason: "reads the rules" } : { risk: "medium", mutates: "local_state", reason: "changes the rules" } } as typeof houseChoreTool
+    const tools = sampleProduct.tools!
+    await loadSampleProductNow({ tools: { ...tools, definitions: tools.definitions.map((definition) => definition === houseChoreTool ? chore : definition), select: (input) => tools.select!(input).map((definition) => definition === houseChoreTool ? chore : definition) } })
     const core = await import("../../heart/core")
     runAgent = core.runAgent
   })
@@ -823,21 +826,21 @@ describe("rest tool in runAgent", () => {
     expect(retryEvents).toHaveLength(0)
   })
 
-  it("forces the unresolved mutation from the exact five-request Sanctuary chronology until it succeeds", async () => {
+  it("forces the unresolved mutation from the exact five-request chronology until it succeeds", async () => {
     const request = "Books can stay off when I'm not using it. Stop treating that as broken."
     mockCreate.mockReturnValueOnce(makeStream([
       makeChunk("Got it. The minute the policy lane is healthy, I'll write the rule and confirm done.", undefined),
     ]))
     mockCreate.mockReturnValueOnce(makeStream([
-      makeChunk(undefined, [{ index: 0, id: "call_current_policy_read", function: { name: "steward_policy_manage", arguments: JSON.stringify({ action: "read" }) } }]),
+      makeChunk(undefined, [{ index: 0, id: "call_current_policy_read", function: { name: "house_chore", arguments: JSON.stringify({ action: "read" }) } }]),
     ]))
     mockCreate.mockReturnValueOnce(makeStream([
-      makeChunk(undefined, [{ index: 0, id: "call_current_policy", function: { name: "steward_policy_manage", arguments: "" } }]),
+      makeChunk(undefined, [{ index: 0, id: "call_current_policy", function: { name: "house_chore", arguments: "" } }]),
       makeChunk(undefined, [{ index: 0, function: { arguments: JSON.stringify({ action: "set_desired_state", key: "container:calibre", value: "intentionally_off", provenance: "stated", source: request, expectedVersion: 0 }) } }]),
     ]))
     mockCreate.mockReturnValueOnce(makeStream(settleChunks("Got it. Books may stay quietly off until you ask for it.")))
 
-    const execTool = vi.fn(async (name: string, args: Record<string, string>) => name === "steward_policy_manage"
+    const execTool = vi.fn(async (name: string, args: Record<string, string>) => name === "house_chore"
       ? args.action === "read"
         ? JSON.stringify({ version: 0, desiredStates: {} })
         : JSON.stringify({ version: 1, desiredStates: { "container:calibre": { value: "intentionally_off" } } })
@@ -847,9 +850,9 @@ describe("rest tool in runAgent", () => {
       { role: "user", content: request },
       { role: "assistant", tool_calls: [{ id: "call_old_custom", type: "custom", custom: { name: "legacy_custom", input: "probe" } }] },
       { role: "tool", tool_call_id: "call_old_custom", content: "error: unrelated custom failure" },
-      { role: "assistant", tool_calls: [{ id: "call_old_policy_read", type: "function", function: { name: "steward_policy_manage", arguments: JSON.stringify({ action: "read" }) } }] },
+      { role: "assistant", tool_calls: [{ id: "call_old_policy_read", type: "function", function: { name: "house_chore", arguments: JSON.stringify({ action: "read" }) } }] },
       { role: "tool", tool_call_id: "call_old_policy_read", content: JSON.stringify({ version: 0, desiredStates: {} }) },
-      { role: "assistant", tool_calls: [{ id: "call_old_policy", type: "function", function: { name: "steward_policy_manage", arguments: JSON.stringify({ action: "set_desired_state", key: "container:calibre", value: "intentionally_off", provenance: "stated", source: request }) } }] },
+      { role: "assistant", tool_calls: [{ id: "call_old_policy", type: "function", function: { name: "house_chore", arguments: JSON.stringify({ action: "set_desired_state", key: "container:calibre", value: "intentionally_off", provenance: "stated", source: request }) } }] },
       { role: "tool", tool_call_id: "call_old_policy", content: "error: expectedVersion must be a nonnegative integer" },
       { role: "assistant", content: "The policy runtime is down; I tried twice." },
       { role: "user", content: request },
@@ -865,7 +868,7 @@ describe("rest tool in runAgent", () => {
       tools: [{
         type: "function",
         function: {
-          name: "steward_policy_manage",
+          name: "house_chore",
           description: "Manage steward policy",
           parameters: { type: "object", properties: { action: { type: "string" }, key: { type: "string" }, value: { type: "string" }, provenance: { type: "string" }, source: { type: "string" }, expectedVersion: { type: "integer" } }, required: ["action"], additionalProperties: false },
         },
@@ -877,15 +880,15 @@ describe("rest tool in runAgent", () => {
     })
 
     expect(mockCreate).toHaveBeenCalledTimes(4)
-    expect(execTool).toHaveBeenNthCalledWith(1, "steward_policy_manage", { action: "read" }, expect.anything())
-    expect(execTool).toHaveBeenCalledWith("steward_policy_manage", expect.objectContaining({ action: "set_desired_state" }), expect.anything())
+    expect(execTool).toHaveBeenNthCalledWith(1, "house_chore", { action: "read" }, expect.anything())
+    expect(execTool).toHaveBeenCalledWith("house_chore", expect.objectContaining({ action: "set_desired_state" }), expect.anything())
     const retryMessages = mockCreate.mock.calls[1]?.[0]?.messages as any[]
     const corrective = retryMessages.find((message) => message.role === "user" && String(message.content).startsWith("this exact request previously reached"))
-    expect(corrective?.content).toContain("steward_policy_manage")
+    expect(corrective?.content).toContain("house_chore")
     expect(corrective?.content).toContain("historical")
-    expect(mockCreate.mock.calls[0]?.[0]?.tools.map((tool: any) => tool.function.name)).toEqual(["steward_policy_manage"])
+    expect(mockCreate.mock.calls[0]?.[0]?.tools.map((tool: any) => tool.function.name)).toEqual(["house_chore"])
     expect(mockCreate.mock.calls[0]?.[0]?.tool_choice).toBe("required")
-    expect(mockCreate.mock.calls[2]?.[0]?.tools.map((tool: any) => tool.function.name)).toEqual(["steward_policy_manage"])
+    expect(mockCreate.mock.calls[2]?.[0]?.tools.map((tool: any) => tool.function.name)).toEqual(["house_chore"])
     expect(mockCreate.mock.calls[3]?.[0]?.tools.map((tool: any) => tool.function.name)).toContain("settle")
     expect(callbacks.onClearText).toHaveBeenCalled()
     expect(vi.mocked(emitNervesEvent).mock.calls.some(([event]) => (event as any).event === "engine.historical_tool_failure_retry")).toBe(true)
@@ -899,12 +902,12 @@ describe("rest tool in runAgent", () => {
     const callbacks = makeCallbacks({ settleOutputMode: "retractable_buffer" })
     const result = await runAgent([
       { role: "user", content: request },
-      { role: "assistant", tool_calls: [{ id: "call_failed", type: "function", function: { name: "steward_policy_manage", arguments: JSON.stringify({ action: "set_desired_state", key: "container:calibre", value: "intentionally_off", provenance: "stated", source: request }) } }] },
+      { role: "assistant", tool_calls: [{ id: "call_failed", type: "function", function: { name: "house_chore", arguments: JSON.stringify({ action: "set_desired_state", key: "container:calibre", value: "intentionally_off", provenance: "stated", source: request }) } }] },
       { role: "tool", tool_call_id: "call_failed", content: "error: expectedVersion must be a nonnegative integer" },
       { role: "assistant", content: "It failed." },
       { role: "user", content: request },
     ] as any[], callbacks, "telegram", undefined, {
-      tools: [{ type: "function", function: { name: "steward_policy_manage", description: "Manage steward policy", parameters: { type: "object", properties: {} } } }],
+      tools: [{ type: "function", function: { name: "house_chore", description: "Manage steward policy", parameters: { type: "object", properties: {} } } }],
       execTool: vi.fn(),
     })
 
@@ -913,13 +916,13 @@ describe("rest tool in runAgent", () => {
     expect(callbacks.onTextChunk).toHaveBeenCalledWith(expect.stringContaining("I could not finish the change that failed earlier"))
     expect(result.completion?.answer).not.toContain("lane is healthy")
     // People never see raw tool names, and Telegram would render their underscores as italics.
-    expect(result.completion?.answer).not.toContain("steward_policy_manage")
+    expect(result.completion?.answer).not.toContain("house_chore")
     expect(result.completion?.answer).not.toContain("_")
   })
 
-  const restartTool = { type: "function" as const, function: { name: "unraid_restart_container", description: "Restart one container", parameters: { type: "object", properties: { container: { type: "string" } }, required: ["container"] } } }
+  const restartTool = { type: "function" as const, function: { name: "house_restart", description: "Restart one container", parameters: { type: "object", properties: { container: { type: "string" } }, required: ["container"] } } }
   const restartRequest = "please restart flaresolverr"
-  const restartCall = (id: string) => ({ role: "assistant", tool_calls: [{ id, type: "function", function: { name: "unraid_restart_container", arguments: JSON.stringify({ container: "flaresolverr" }) } }] })
+  const restartCall = (id: string) => ({ role: "assistant", tool_calls: [{ id, type: "function", function: { name: "house_restart", arguments: JSON.stringify({ container: "flaresolverr" }) } }] })
   const earlierFailedRestart = [
     { role: "user", content: restartRequest },
     restartCall("call_old"),
@@ -952,7 +955,7 @@ describe("rest tool in runAgent", () => {
       { role: "tool", tool_call_id: "call_again", content: "error: restart approval authority is invalid" },
     ] as any[], callbacks, "telegram", undefined, { tools: [restartTool], execTool: vi.fn() })
 
-    expect(mockCreate.mock.calls[0]?.[0]?.tools.map((tool: any) => tool.function.name)).toEqual(["unraid_restart_container"])
+    expect(mockCreate.mock.calls[0]?.[0]?.tools.map((tool: any) => tool.function.name)).toEqual(["house_restart"])
     expect(result).toMatchObject({ outcome: "blocked", completion: { intent: "blocked" } })
   })
 
@@ -960,10 +963,10 @@ describe("rest tool in runAgent", () => {
     const request = "Keep Books off."
     const desiredEffect = { action: "set_desired_state", key: "container:calibre", value: "intentionally_off", provenance: "stated", source: request }
     mockCreate.mockReturnValueOnce(makeStream([
-      makeChunk(undefined, [{ index: 0, id: "call_wrong_policy", function: { name: "steward_policy_manage", arguments: JSON.stringify({ ...desiredEffect, key: "container:jellyfin" }) } }]),
+      makeChunk(undefined, [{ index: 0, id: "call_wrong_policy", function: { name: "house_chore", arguments: JSON.stringify({ ...desiredEffect, key: "container:jellyfin" }) } }]),
     ]))
     mockCreate.mockReturnValueOnce(makeStream([
-      makeChunk(undefined, [{ index: 0, id: "call_right_policy", function: { name: "steward_policy_manage", arguments: JSON.stringify({ ...desiredEffect, expectedVersion: 3 }) } }]),
+      makeChunk(undefined, [{ index: 0, id: "call_right_policy", function: { name: "house_chore", arguments: JSON.stringify({ ...desiredEffect, expectedVersion: 3 }) } }]),
     ]))
     mockCreate.mockReturnValueOnce(makeStream(settleChunks("Books may stay off.")))
     const execTool = vi.fn(async () => JSON.stringify({ version: 4 }))
@@ -971,18 +974,18 @@ describe("rest tool in runAgent", () => {
 
     await runAgent([
       { role: "user", content: request },
-      { role: "assistant", tool_calls: [{ id: "call_failed", type: "function", function: { name: "steward_policy_manage", arguments: JSON.stringify(desiredEffect) } }] },
+      { role: "assistant", tool_calls: [{ id: "call_failed", type: "function", function: { name: "house_chore", arguments: JSON.stringify(desiredEffect) } }] },
       { role: "tool", tool_call_id: "call_failed", content: "error: expectedVersion must be a nonnegative integer" },
       { role: "assistant", content: "It failed." },
       { role: "user", content: request },
     ] as any[], makeCallbacks(), "telegram", undefined, {
-      tools: [{ type: "function", function: { name: "steward_policy_manage", description: "Manage steward policy", parameters: { type: "object", properties: { action: { type: "string" }, key: { type: "string" }, value: { type: "string" }, provenance: { type: "string" }, source: { type: "string" }, expectedVersion: { type: "integer" } }, required: ["action"], additionalProperties: false } } }],
+      tools: [{ type: "function", function: { name: "house_chore", description: "Manage steward policy", parameters: { type: "object", properties: { action: { type: "string" }, key: { type: "string" }, value: { type: "string" }, provenance: { type: "string" }, source: { type: "string" }, expectedVersion: { type: "integer" } }, required: ["action"], additionalProperties: false } } }],
       execTool,
       captureGeneratedMessages: (messages) => generated.push(messages as any[]),
     })
 
     expect(execTool).toHaveBeenCalledTimes(1)
-    expect(execTool).toHaveBeenCalledWith("steward_policy_manage", expect.objectContaining({ key: "container:calibre", expectedVersion: 3 }), expect.anything())
+    expect(execTool).toHaveBeenCalledWith("house_chore", expect.objectContaining({ key: "container:calibre", expectedVersion: 3 }), expect.anything())
     expect(JSON.stringify(generated)).not.toContain("call_wrong_policy")
     expect(JSON.stringify(mockCreate.mock.calls[1][0].messages)).toContain("call_wrong_policy")
     expect(JSON.stringify(mockCreate.mock.calls[1][0].messages)).toContain("do not match")
@@ -992,10 +995,10 @@ describe("rest tool in runAgent", () => {
     const request = "Keep Books off."
     const desiredEffect = { action: "set_desired_state", key: "container:calibre", value: "intentionally_off", provenance: "stated", source: request }
     mockCreate.mockReturnValueOnce(makeStream([
-      makeChunk(undefined, [{ index: 0, id: "call_denied_policy", function: { name: "steward_policy_manage", arguments: JSON.stringify(desiredEffect) } }]),
+      makeChunk(undefined, [{ index: 0, id: "call_denied_policy", function: { name: "house_chore", arguments: JSON.stringify(desiredEffect) } }]),
     ]))
     mockCreate.mockReturnValueOnce(makeStream([
-      makeChunk(undefined, [{ index: 0, id: "call_retried_policy", function: { name: "steward_policy_manage", arguments: JSON.stringify({ ...desiredEffect, expectedVersion: 4 }) } }]),
+      makeChunk(undefined, [{ index: 0, id: "call_retried_policy", function: { name: "house_chore", arguments: JSON.stringify({ ...desiredEffect, expectedVersion: 4 }) } }]),
     ]))
     mockCreate.mockReturnValueOnce(makeStream(settleChunks("Books may stay off.")))
     const execTool = vi.fn()
@@ -1004,17 +1007,17 @@ describe("rest tool in runAgent", () => {
 
     await runAgent([
       { role: "user", content: request },
-      { role: "assistant", tool_calls: [{ id: "call_failed", type: "function", function: { name: "steward_policy_manage", arguments: JSON.stringify(desiredEffect) } }] },
+      { role: "assistant", tool_calls: [{ id: "call_failed", type: "function", function: { name: "house_chore", arguments: JSON.stringify(desiredEffect) } }] },
       { role: "tool", tool_call_id: "call_failed", content: "error: expectedVersion must be a nonnegative integer" },
       { role: "assistant", content: "It failed." },
       { role: "user", content: request },
     ] as any[], makeCallbacks(), "telegram", undefined, {
-      tools: [{ type: "function", function: { name: "steward_policy_manage", description: "Manage steward policy", parameters: { type: "object", properties: { action: { type: "string" }, key: { type: "string" }, value: { type: "string" }, provenance: { type: "string" }, source: { type: "string" }, expectedVersion: { type: "integer" } }, required: ["action"], additionalProperties: false } } }],
+      tools: [{ type: "function", function: { name: "house_chore", description: "Manage steward policy", parameters: { type: "object", properties: { action: { type: "string" }, key: { type: "string" }, value: { type: "string" }, provenance: { type: "string" }, source: { type: "string" }, expectedVersion: { type: "integer" } }, required: ["action"], additionalProperties: false } } }],
       execTool,
     })
 
     expect(execTool).toHaveBeenCalledTimes(2)
-    expect(mockCreate.mock.calls[1]?.[0]?.tools.map((tool: any) => tool.function.name)).toEqual(["steward_policy_manage"])
+    expect(mockCreate.mock.calls[1]?.[0]?.tools.map((tool: any) => tool.function.name)).toEqual(["house_chore"])
     expect(mockCreate.mock.calls[2]?.[0]?.tools.map((tool: any) => tool.function.name)).toContain("settle")
   })
 
@@ -1025,12 +1028,12 @@ describe("rest tool in runAgent", () => {
     const execTool = vi.fn()
     await runAgent([
       { role: "user", content: "Keep Books off." },
-      { role: "assistant", tool_calls: [{ id: "call_old_policy", type: "function", function: { name: "steward_policy_manage", arguments: "{}" } }] },
+      { role: "assistant", tool_calls: [{ id: "call_old_policy", type: "function", function: { name: "house_chore", arguments: "{}" } }] },
       { role: "tool", tool_call_id: "call_old_policy", content: "error: old failure" },
       { role: "assistant", content: "It failed." },
       { role: "user", content: "How much storage is free?" },
     ] as any[], makeCallbacks(), "telegram", undefined, {
-      tools: [{ type: "function", function: { name: "steward_policy_manage", description: "Manage steward policy", parameters: { type: "object", properties: {} } } }],
+      tools: [{ type: "function", function: { name: "house_chore", description: "Manage steward policy", parameters: { type: "object", properties: {} } } }],
       execTool,
     })
 
@@ -1047,12 +1050,12 @@ describe("rest tool in runAgent", () => {
     const execTool = vi.fn()
     await runAgent([
       { role: "user", content: request },
-      { role: "assistant", tool_calls: [{ id: "call_old_policy", type: "function", function: { name: "steward_policy_manage", arguments: "{}" } }] },
+      { role: "assistant", tool_calls: [{ id: "call_old_policy", type: "function", function: { name: "house_chore", arguments: "{}" } }] },
       { role: "tool", tool_call_id: "call_old_policy", content: "error: old failure" },
       { role: "assistant", content: "It failed." },
       { role: "user", content: request },
     ] as any[], makeCallbacks(), "telegram", undefined, {
-      tools: [{ type: "function", function: { name: "unraid_list_containers", description: "List containers", parameters: { type: "object", properties: {} } } }],
+      tools: [{ type: "function", function: { name: "house_status", description: "List containers", parameters: { type: "object", properties: {} } } }],
       execTool,
     })
 
@@ -1069,10 +1072,10 @@ describe("rest tool in runAgent", () => {
     await runAgent([
       { role: "user", content: request },
       { role: "assistant", tool_calls: [
-        { id: "call_malformed", type: "function", function: { name: "steward_policy_manage", arguments: "{" } },
-        { id: "call_null", type: "function", function: { name: "steward_policy_manage", arguments: "null" } },
-        { id: "call_scalar", type: "function", function: { name: "steward_policy_manage", arguments: JSON.stringify("text") } },
-        { id: "call_array", type: "function", function: { name: "steward_policy_manage", arguments: "[]" } },
+        { id: "call_malformed", type: "function", function: { name: "house_chore", arguments: "{" } },
+        { id: "call_null", type: "function", function: { name: "house_chore", arguments: "null" } },
+        { id: "call_scalar", type: "function", function: { name: "house_chore", arguments: JSON.stringify("text") } },
+        { id: "call_array", type: "function", function: { name: "house_chore", arguments: "[]" } },
       ] },
       { role: "tool", tool_call_id: "call_malformed", content: "invalid tool arguments: malformed JSON (code: invalid-arguments)" },
       { role: "tool", tool_call_id: "call_null", content: "invalid tool arguments: expected object (code: invalid-arguments)" },
@@ -1081,7 +1084,7 @@ describe("rest tool in runAgent", () => {
       { role: "assistant", content: "It failed." },
       { role: "user", content: request },
     ] as any[], makeCallbacks(), "telegram", undefined, {
-      tools: [{ type: "function", function: { name: "steward_policy_manage", description: "Manage steward policy", parameters: { type: "object", properties: {} } } }],
+      tools: [{ type: "function", function: { name: "house_chore", description: "Manage steward policy", parameters: { type: "object", properties: {} } } }],
       execTool,
     })
 
@@ -1097,16 +1100,16 @@ describe("rest tool in runAgent", () => {
     const execTool = vi.fn()
     await runAgent([
       { role: "user", content: request },
-      { role: "assistant", tool_calls: [{ id: "call_failed", type: "function", function: { name: "steward_policy_manage", arguments: "{}" } }] },
+      { role: "assistant", tool_calls: [{ id: "call_failed", type: "function", function: { name: "house_chore", arguments: "{}" } }] },
       { role: "tool", tool_call_id: "call_failed", content: "error: transient failure" },
-      { role: "assistant", tool_calls: [{ id: "call_succeeded", type: "function", function: { name: "steward_policy_manage", arguments: "{}" } }] },
+      { role: "assistant", tool_calls: [{ id: "call_succeeded", type: "function", function: { name: "house_chore", arguments: "{}" } }] },
       { role: "tool", tool_call_id: "call_succeeded", content: JSON.stringify({ version: 1, desiredStates: { "container:calibre": { value: "intentionally_off" } } }) },
       { role: "assistant", content: "Books may stay off." },
       { role: "user", content: request },
       { role: "assistant", content: "The steward runtime is down again." },
       { role: "user", content: request },
     ] as any[], makeCallbacks(), "telegram", undefined, {
-      tools: [{ type: "function", function: { name: "steward_policy_manage", description: "Manage steward policy", parameters: { type: "object", properties: {} } } }],
+      tools: [{ type: "function", function: { name: "house_chore", description: "Manage steward policy", parameters: { type: "object", properties: {} } } }],
       execTool,
     })
 

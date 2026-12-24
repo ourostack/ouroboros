@@ -42,14 +42,14 @@ function runCaseFor(sandboxSsh: string | undefined, bundle: string, seedBundle: 
     return remoteRunCase({
       start: sshStart(host, `${root}/harness/dist/eval/remote-entry.js`),
       paths: {
-        bundleDir: bundle, seedBundleDir: seedBundle ?? `${root}/harness/deploy/unraid/sanctuary.ouro`, workRoot: `${root}/work`,
+        bundleDir: bundle, seedBundleDir: seedBundle ?? `${root}/harness/src/eval/house/bundle`, workRoot: `${root}/work`,
         ...(images ? { images } : {}),
       },
     })
   }
   const docker = dockerCli()
   return ({ case: c, host, budget, guest }) => runSandboxed({
-    case: c, bundleDir: bundle, seedBundleDir: seedBundle ?? path.join(REPO, "deploy/unraid/sanctuary.ouro"), host, budget, docker, ...(guest ? { guest } : {}), ...(images ? { images } : {}),
+    case: c, bundleDir: bundle, seedBundleDir: seedBundle ?? path.join(REPO, "src/eval/house/bundle"), host, budget, docker, ...(guest ? { guest } : {}), ...(images ? { images } : {}),
   })
 }
 

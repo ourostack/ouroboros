@@ -19,7 +19,7 @@ import { loadCases } from "../../eval/self-test"
 type Script = { caseId: string; about: string; expectFailed: string[]; steps: Array<{ name: string; arguments: Record<string, string> }> }
 
 const REPO = path.resolve(__dirname, "../../..")
-const SEED = path.join(REPO, "deploy/unraid/sanctuary.ouro")
+const SEED = path.join(REPO, "src/eval/house/bundle")
 const SCRIPTS = path.join(REPO, "src/eval/scripts")
 
 /** A provider that makes the script's tool calls in order, one per model call, and fails when it runs out. */

@@ -18,13 +18,12 @@ vi.mock("../../heart/approval-store", async (importActual) => {
 import { openApprovalStore } from "../../heart/approval-store"
 import { createObligation, markObligationReturnReady, readObligation } from "../../arc/obligations"
 import { createProductionTelegramRelationshipComposition, createTelegramSenseApp } from "../../senses/telegram"
-import { butlerOwnerSession } from "../../products/butler-telegram"
+import { sampleOwnerSession, useSampleProduct } from "../test-helpers/sample-product"
 import type { TelegramLongPollOptions } from "../../senses/telegram-client"
 import { withSessionTurnLease } from "../../mind/session-transaction"
 import { getSenseSessionPath } from "../../senses/shared-turn"
-import { useRelationshipRoles } from "../test-helpers/relationship-roles"
 
-useRelationshipRoles()
+useSampleProduct()
 
 const roots: string[] = []
 
@@ -38,18 +37,18 @@ async function relationshipFixture() {
   roots.push(root)
   const friends = new FileFriendStore(path.join(root, "friends"))
   const now = "2026-08-29T00:00:00.000Z"
-  await friends.put("ari", { id: "ari", name: "Ari", trustLevel: "family", admissionState: "active", initiativePolicy: "proactive", capabilityProfileId: "sanctuary-owner",
+  await friends.put("ari", { id: "ari", name: "Ari", trustLevel: "family", admissionState: "active", initiativePolicy: "proactive", capabilityProfileId: "sample-owner",
     externalIds: [{ provider: "telegram-user", externalId: "42", tenantId: "777", linkedAt: now }], tenantMemberships: [], toolPreferences: {}, notes: {}, totalTokens: 0, createdAt: now, updatedAt: now, schemaVersion: 1 })
   fs.writeFileSync(path.join(root, "tool-profiles.json"), JSON.stringify({ version: 2, profiles: {
-    "sanctuary-owner": { version: 1, contextScopes: [], toolNames: ["telegram_contact_manage"], effectScopes: [] },
-    "sanctuary-household": { version: 1, contextScopes: [], toolNames: [], effectScopes: [] },
+    "sample-owner": { version: 1, contextScopes: [], toolNames: ["telegram_contact_manage"], effectScopes: [] },
+    "sample-household": { version: 1, contextScopes: [], toolNames: [], effectScopes: [] },
   } }))
-  const composition = await createProductionTelegramRelationshipComposition("sanctuary", { botToken: "777:secret", botId: "777", authorizedUserId: "42", authorizedChatId: "42" }, root)
+  const composition = await createProductionTelegramRelationshipComposition("caretaker", { botToken: "777:secret", botId: "777", authorizedUserId: "42", authorizedChatId: "42" }, root)
   return { root, friends, manager: composition.telegramContactManager!, now }
 }
 
 async function putContact(friends: FileFriendStore, now: string, id: string, userId: string) {
-  await friends.put(id, { id, name: id, trustLevel: "friend", admissionState: "active", initiativePolicy: "request_follow_up_only", capabilityProfileId: "sanctuary-household",
+  await friends.put(id, { id, name: id, trustLevel: "friend", admissionState: "active", initiativePolicy: "request_follow_up_only", capabilityProfileId: "sample-household",
     externalIds: [{ provider: "telegram-user", externalId: userId, tenantId: "777", linkedAt: now }], tenantMemberships: [], toolPreferences: {}, notes: {}, totalTokens: 0, createdAt: now, updatedAt: now, schemaVersion: 1 })
 }
 
@@ -66,10 +65,10 @@ describe("Telegram contact manager residual boundaries", () => {
       const userId = String(900 + index)
       await putContact(friends, now, friendId, userId)
       const sessionKey = `telegram:777:${userId}`
-      const sessionPath = getSenseSessionPath("sanctuary", friendId, "telegram", sessionKey, root)
+      const sessionPath = getSenseSessionPath("caretaker", friendId, "telegram", sessionKey, root)
       const prepared = store.prepare({
-        toolCallId: `call-${state}`, toolName: "unraid_restart_container", arguments: { container: "books" },
-        schemaDigest: "a".repeat(64), toolDigest: "b".repeat(64), policyDigest: "c".repeat(64), policyId: "sanctuary.unraid.restart.v1",
+        toolCallId: `call-${state}`, toolName: "house_restart", arguments: { container: "books" },
+        schemaDigest: "a".repeat(64), toolDigest: "b".repeat(64), policyDigest: "c".repeat(64), policyId: "sample.restart.v1",
         sessionKey, sessionPath, baseSessionRevision: "d".repeat(64), checkpointDigest: "e".repeat(64), requesterId: friendId,
         transport: "telegram", transportUserId: userId, transportChatId: userId, expiresAt: "2099-01-01T00:00:00.000Z",
         frozenAssistantMessage: { role: "assistant", content: "approval" },
@@ -106,7 +105,7 @@ describe("Telegram contact manager residual boundaries", () => {
   it("fails closed when a claimed approval has lost its owner identity", async () => {
     const { root, friends, manager, now } = await relationshipFixture()
     await putContact(friends, now, "claimed-without-owner", "950")
-    const sessionPath = getSenseSessionPath("sanctuary", "claimed-without-owner", "telegram", "telegram:777:950", root)
+    const sessionPath = getSenseSessionPath("caretaker", "claimed-without-owner", "telegram", "telegram:777:950", root)
     const approvalRoot = path.join(root, "state", "approvals")
     fs.mkdirSync(approvalRoot, { recursive: true })
     fs.writeFileSync(path.join(approvalRoot, "checkpoints.json"), JSON.stringify({ broken: { approvalId: "broken" } }))
@@ -132,8 +131,8 @@ describe("Telegram contact manager residual boundaries", () => {
     markObligationReturnReady(root, obligation.id, "verified:result")
     let pollOptions!: TelegramLongPollOptions
     const app = createTelegramSenseApp({
-      ownerSession: butlerOwnerSession,
-      agentName: "sanctuary",
+      ownerSession: sampleOwnerSession,
+      agentName: "caretaker",
       credentials: { botToken: "777:secret", botId: "777", authorizedUserId: "42", authorizedChatId: "42" },
       identityKey,
       _agentRoot: root,
@@ -169,16 +168,16 @@ describe("Telegram contact manager residual boundaries", () => {
   it("filters inexact contacts, renders legacy defaults, rejects inexact revocation, and detects identity drift under the session lease", async () => {
     const { root, friends, manager, now } = await relationshipFixture()
     await putContact(friends, now, "exact", "960")
-    await friends.put("legacy", { id: "legacy", name: "Legacy", trustLevel: "friend", capabilityProfileId: "sanctuary-household",
+    await friends.put("legacy", { id: "legacy", name: "Legacy", trustLevel: "friend", capabilityProfileId: "sample-household",
       externalIds: [{ provider: "telegram-user", externalId: "961", tenantId: "777", linkedAt: now }], tenantMemberships: [], toolPreferences: {}, notes: {}, totalTokens: 0, createdAt: now, updatedAt: now, schemaVersion: 1 } as never)
     const legacyPath = path.join(root, "friends", "legacy.json")
     const legacy = JSON.parse(fs.readFileSync(legacyPath, "utf8"))
     delete legacy.admissionState
     delete legacy.initiativePolicy
     fs.writeFileSync(legacyPath, JSON.stringify(legacy))
-    await friends.put("wrong-bot", { id: "wrong-bot", name: "Wrong bot", trustLevel: "friend", admissionState: "active", initiativePolicy: "request_follow_up_only", capabilityProfileId: "sanctuary-household",
+    await friends.put("wrong-bot", { id: "wrong-bot", name: "Wrong bot", trustLevel: "friend", admissionState: "active", initiativePolicy: "request_follow_up_only", capabilityProfileId: "sample-household",
       externalIds: [{ provider: "telegram-user", externalId: "962", tenantId: "778", linkedAt: now }], tenantMemberships: [], toolPreferences: {}, notes: {}, totalTokens: 0, createdAt: now, updatedAt: now, schemaVersion: 1 })
-    await friends.put("invalid-id", { id: "invalid-id", name: "Invalid", trustLevel: "friend", admissionState: "active", initiativePolicy: "request_follow_up_only", capabilityProfileId: "sanctuary-household",
+    await friends.put("invalid-id", { id: "invalid-id", name: "Invalid", trustLevel: "friend", admissionState: "active", initiativePolicy: "request_follow_up_only", capabilityProfileId: "sample-household",
       externalIds: [{ provider: "telegram-user", externalId: "not-numeric", tenantId: "777", linkedAt: now }], tenantMemberships: [], toolPreferences: {}, notes: {}, totalTokens: 0, createdAt: now, updatedAt: now, schemaVersion: 1 })
 
     await expect(manager.list({ actorFriendId: "ari" })).resolves.toEqual(expect.objectContaining({ contacts: expect.arrayContaining([
@@ -186,7 +185,7 @@ describe("Telegram contact manager residual boundaries", () => {
     ]) }))
     await expect(manager.revoke({ actorFriendId: "ari", friendId: "wrong-bot" })).rejects.toThrow("identity is not exact")
 
-    const sessionPath = getSenseSessionPath("sanctuary", "exact", "telegram", "telegram:777:960", root)
+    const sessionPath = getSenseSessionPath("caretaker", "exact", "telegram", "telegram:777:960", root)
     const entered = Promise.withResolvers<void>()
     const release = Promise.withResolvers<void>()
     const lease = withSessionTurnLease(sessionPath, async () => { entered.resolve(); await release.promise })

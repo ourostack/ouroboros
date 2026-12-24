@@ -675,12 +675,12 @@ describe("dockerCli", () => {
     for (const stage of stages) expect(stage).toMatch(new RegExp(`^LABEL ${EVAL_LABEL}$`, "m"))
   })
 
-  it("names the Butler's product in the agent image as the Butler image does, where the agent can't change it", () => {
-    // Without the policy the turn loads no product, and the eval grades a Butler that has none of its own behaviour.
+  it("names the household's product in the agent image, where the agent can't change it", () => {
+    // Without the policy the turn loads no product, and the eval grades an agent no product knows.
     const read = (file: string) => fs.readFileSync(path.resolve(__dirname, "../../../../", file), "utf8")
-    expect(read("deploy/eval/Dockerfile")).toMatch(/^COPY --chown=root:root --chmod=0444 deploy\/unraid\/container-runtime\.json \.\/container-runtime\.json$/m)
-    expect(read("deploy/eval/Dockerfile.dockerignore")).toMatch(/^!deploy\/unraid\/container-runtime\.json$/m)
-    expect(JSON.parse(read("deploy/unraid/container-runtime.json")).product).toBe("/opt/ouro/dist/products/butler.js")
+    expect(read("deploy/eval/Dockerfile")).toMatch(/^COPY --chown=root:root --chmod=0444 deploy\/eval\/container-runtime\.json \.\/container-runtime\.json$/m)
+    expect(read("deploy/eval/Dockerfile.dockerignore")).toMatch(/^!deploy\/eval\/container-runtime\.json$/m)
+    expect(JSON.parse(read("deploy/eval/container-runtime.json")).product).toBe("/opt/ouro/dist/eval/house/product.js")
   })
 
   it("keeps every interview guest entry, and the folders their code is in, in the agent image", () => {
