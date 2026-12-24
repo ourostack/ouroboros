@@ -233,15 +233,16 @@ impl Copies {
         found
     }
 
-    fn has_company(&self) -> bool {
-        let state = lock(&self.state);
-        !state.peers.is_empty() || !state.unread.is_empty()
-    }
-
-    /// Whether the chats of `sense` go on without this machine: it isn't connected here, and the
-    /// agent has other machines.
+    /// Whether the chats of `sense` go on without this machine: it isn't connected here, and
+    /// another machine had it when it was last heard.
     pub fn is_elsewhere(&self, host: Option<&Host>, sense: &str) -> bool {
-        self.has_company() && host.is_none_or(|h| !h.is_connected(sense))
+        let now = self.clock.now_ms();
+        let had = |p: &Peer| {
+            let listed = p.senses.get(sense);
+            now.saturating_sub(p.moved_ms) < FORGOTTEN
+                && listed.is_some_and(|at| p.moved_ms.saturating_sub(*at) < SILENT)
+        };
+        host.is_none_or(|h| !h.is_connected(sense)) && lock(&self.state).peers.values().any(had)
     }
 
     /// `peek_session` or `steer_session` with `input`, on the machine that has `sense`, or why
@@ -277,7 +278,10 @@ impl Copies {
     /// sense isn't `connected` here, or another machine may have sent it already. One this machine
     /// tried itself stays here.
     pub fn carries(&self, connected: bool, session: &str, key: &str, input: &Value) -> bool {
-        let others = self.has_company();
+        let others = {
+            let state = lock(&self.state);
+            !state.peers.is_empty() || !state.unread.is_empty()
+        };
         let tried = self.store.get_side_effect(key).ok().flatten();
         self.unanswered(session, key, input).is_some()
             || tried.as_ref().is_some_and(|t| t.action == SENT_ELSEWHERE)

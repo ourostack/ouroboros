@@ -279,6 +279,31 @@ impl DaemonTools {
         .then(|| copies.in_session_there(tool, &sense, &ctx.session_id, ctx.trust, input, cancel))
     }
 
+    /// `why` no session here has a name, and how to look for it on another machine.
+    fn searched_here(&self, why: String, ctx: &ToolContext, call_id: &str) -> String {
+        let elsewhere = self.not_here();
+        if elsewhere.is_empty() || ctx.action_key.as_deref() == Some(call_id) {
+            return why;
+        }
+        format!(
+            "{why}\nOnly this machine was searched. For a chat of {}, begin with the sense, like \
+             `imessage chat with Pat`.",
+            elsewhere.join(", ")
+        )
+    }
+
+    /// The senses connected only on other machines of the agent, each with its machines.
+    fn not_here(&self) -> Vec<String> {
+        let (host, copies) = (self.host(), self.copies.get());
+        copies
+            .map(|c| c.senses_elsewhere())
+            .unwrap_or_default()
+            .iter()
+            .filter(|(sense, _)| host.as_ref().is_none_or(|h| !h.is_connected(sense)))
+            .map(|(sense, on)| format!("{sense} on {}", on.join(" and ")))
+            .collect()
+    }
+
     /// `steer_session`: taps another session on the shoulder, whether or not a turn is running
     /// there. Family only: it speaks into any chat's turn.
     fn steer_session(
@@ -302,16 +327,16 @@ impl DaemonTools {
             .ok_or_else(|| harness_gap("the store is not open"))?;
         let labels = Labels::new(store, &self.bundle_root);
         let found = labels.resolve(session, &ctx.session_id, &self.running());
+        if matches!(&found, Ok((session, _)) if *session == ctx.session_id) {
+            return Err("that is this session: act on it here".into());
+        }
         let call = (call_id, input);
         if let Some(out) =
             self.in_session_there(For::SteerSession, session, &found, call, ctx, cancel)
         {
             return out.map_err(|why| format!("Not confirmed: {why}."));
         }
-        let (session, others) = found?;
-        if session == ctx.session_id {
-            return Err("that is this session: act on it here".into());
-        }
+        let (session, others) = found.map_err(|why| self.searched_here(why, ctx, call_id))?;
         let steering = self
             .steering
             .as_ref()
@@ -614,7 +639,10 @@ impl DaemonTools {
             Some(Err(why)) if matches!(found, Some(Err(_))) => return Err(why),
             there => there.and_then(Result::err),
         };
-        let (session, others) = found.transpose()?.unzip();
+        let found = found.transpose();
+        let (session, others) = found
+            .map_err(|why| self.searched_here(why, ctx, call_id))?
+            .unzip();
         let mark = |key: &str| -> Result<Option<Mark>, String> {
             let raw = match &input[key] {
                 Value::Null => return Ok(None),
@@ -714,18 +742,11 @@ impl DaemonTools {
                 "This is only what this machine has, so newer messages and notes may be missing: {why}."
             ));
         }
-        let copies = self.copies.get();
-        let mut elsewhere = copies.map(|c| c.senses_elsewhere()).unwrap_or_default();
-        let host = self.host();
-        elsewhere.retain(|sense, _| host.as_ref().is_none_or(|h| !h.is_connected(sense)));
+        let elsewhere = self.not_here();
         if asked.is_none() && !elsewhere.is_empty() {
-            let chats: Vec<String> = elsewhere
-                .iter()
-                .map(|(sense, on)| format!("{sense} on {}", on.join(" and ")))
-                .collect();
             out["covers"] = json!(format!(
                 "This machine's sessions only. Not {}; name a chat to read it there.",
-                chats.join(", ")
+                elsewhere.join(", ")
             ));
         }
         if let Some(older) = older {
