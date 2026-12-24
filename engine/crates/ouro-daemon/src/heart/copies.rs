@@ -181,13 +181,17 @@ struct Peer {
     moved_ms: u64,
     /// Each run under way there.
     trails: HashMap<String, Trail>,
+    /// When its note last listed each sense.
+    senses: HashMap<String, u64>,
+    /// When this machine first heard of it.
+    met_ms: u64,
 }
 
 impl Peer {
-    fn new(note: Note, moved_ms: u64, before: &HashMap<String, Trail>) -> Self {
+    fn new(note: Note, moved_ms: u64, before: Option<&Self>) -> Self {
         let running = note.turns.iter().filter(|t| t.state == "running");
         let trails = running.map(|t| {
-            let known = before.get(&t.key);
+            let known = before.and_then(|b| b.trails.get(&t.key));
             let stands = known.filter(|k| k.at == t.trail);
             let same_call = known.filter(|k| k.call == t.call);
             let limit = if t.call == 0 { 0 } else { t.limit_ms };
@@ -199,8 +203,12 @@ impl Peer {
             };
             (t.key.clone(), trail)
         });
+        let mut senses = before.map(|b| b.senses.clone()).unwrap_or_default();
+        senses.extend(note.senses.iter().map(|s| (s.clone(), moved_ms)));
         Self {
             trails: trails.collect(),
+            senses,
+            met_ms: before.map_or(moved_ms, |b| b.met_ms),
             note,
             moved_ms,
         }
@@ -208,6 +216,13 @@ impl Peer {
 
     fn alive(&self, now: u64) -> bool {
         !self.note.stopped && now.saturating_sub(self.moved_ms) < SILENT
+    }
+
+    /// Whether `sense` is connected there. A note without it may only mean that it restarts, so
+    /// it counts as gone once the notes have been without it for [`SILENT`].
+    fn has_sense(&self, sense: &str) -> bool {
+        let listed = self.senses.get(sense).copied().unwrap_or(self.met_ms);
+        self.moved_ms.saturating_sub(listed) < SILENT
     }
 
     /// How long the run it has under way in `chat` has stood still, if it has one.
@@ -675,6 +690,7 @@ impl Copies {
             trail: 0,
             call: 0,
             limit_ms: 0,
+            went_out: None,
         }));
         let here = (self.here)();
         for turn in turns.iter_mut().filter(|t| t.state == "running") {
@@ -799,11 +815,11 @@ impl Copies {
             match state.peers.get_mut(&note.machine) {
                 Some(peer) if peer.note.at_ms == note.at_ms => {}
                 Some(peer) => {
-                    *peer = Peer::new(note, now, &peer.trails);
+                    *peer = Peer::new(note, now, Some(peer));
                 }
                 None => {
                     let moved_ms = now.min(note.at_ms);
-                    let peer = Peer::new(note, moved_ms, &HashMap::new());
+                    let peer = Peer::new(note, moved_ms, None);
                     state.peers.insert(peer.note.machine.clone(), peer);
                 }
             }
@@ -1000,11 +1016,25 @@ impl Copies {
         Ok(())
     }
 
+    /// Whether `what` holds for the turn `key` in another copy's note.
+    fn any_says(&self, key: &str, what: impl Fn(&RecentTurn) -> bool) -> bool {
+        lock(&self.state).peers.values().any(|p| {
+            let mut turns = p.note.turns.iter();
+            turns.any(|t| t.key == key && what(t))
+        })
+    }
+
     /// Whether this copy does the work `key` of `chat` now. Work with a `home` is that machine's
-    /// for as long as its note is fresh, and any copy's once this one has read the notes and
-    /// seen it go quiet.
+    /// for as long as its note is fresh and `sense` is connected there, and any copy's once this
+    /// one has read the notes and seen it go quiet.
     fn turn_of(&self, key: &str, chat: &str, sense: Option<&str>, home: Option<&str>) -> Say {
-        if self.done(key) {
+        // An answer that never left its home machine can still be given here, and one that may
+        // have left can't.
+        let over = |t: &RecentTurn| match t.went_out.filter(|_| home.is_some()) {
+            Some(went_out) => went_out,
+            None => t.state == "done",
+        };
+        if self.any_says(key, over) {
             return Say::Done;
         }
         let now = self.clock.now_ms();
@@ -1036,7 +1066,8 @@ impl Copies {
         }
         let (mut ahead, mut on_it) = (0, false);
         for peer in state.peers.values() {
-            let home_there = at_home(&peer.note.machine, &peer.note.name);
+            let home_there = at_home(&peer.note.machine, &peer.note.name)
+                && sense.is_none_or(|s| peer.has_sense(s));
             // Whether work's own machine went quiet shows only in a look at the notes: with the
             // remote just lost, time passes here and not there.
             let seen = if home_there { state.read_ms } else { now };
@@ -1074,7 +1105,8 @@ impl Copies {
         }
         // The first in line answers a person at once. Any other work can wait for a fresh look:
         // another copy may have done it while this one was busy.
-        let look = ahead > 0 || (sense.is_none() && state.heard_within(now, SILENT));
+        let person_waits = sense.is_some() && home.is_none();
+        let look = ahead > 0 || (!person_waits && state.heard_within(now, SILENT));
         if look && state.read_ms < first + ahead * TURN_TO_ACT {
             drop(state);
             self.kick();
@@ -1300,15 +1332,21 @@ impl OtherCopies for Copies {
     }
 
     fn done(&self, key: &str) -> bool {
-        let state = lock(&self.state);
-        state.peers.values().any(|p| {
-            let mut turns = p.note.turns.iter();
-            turns.any(|t| t.key == key && t.state == "done")
-        })
+        self.any_says(key, |t| t.state == "done")
     }
 
-    fn say(&self, key: &str, chat: &str, sense: Option<&str>) -> Say {
-        self.turn_of(key, chat, sense, None)
+    fn given(&self, key: &str) -> Say {
+        if self.any_says(key, |t| t.went_out == Some(true)) {
+            Say::Done
+        } else if lock(&self.state).unsure(self.clock.now_ms()) {
+            Say::Wait
+        } else {
+            Say::Act
+        }
+    }
+
+    fn say(&self, key: &str, chat: &str, sense: &str, home: Option<&str>) -> Say {
+        self.turn_of(key, chat, Some(sense), home)
     }
 
     fn nobody_on(&self, key: &str, since_ms: u64) -> bool {

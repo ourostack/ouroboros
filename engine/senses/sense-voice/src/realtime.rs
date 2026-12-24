@@ -99,7 +99,7 @@ pub fn handle_realtime_event(
                 .get("item_id")
                 .and_then(Value::as_str)
                 .unwrap_or("item");
-            handler.on_caller_transcript(call_id, &transcript, now_ms);
+            handler.on_caller_transcript(call_id);
             if transcript.is_empty() {
                 return RealtimeEventOutcome::Noop;
             }

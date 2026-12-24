@@ -57,7 +57,7 @@ describe("update state file", () => {
 })
 
 describe("formatUpdateStatusLine", () => {
-  const opts = { now: NOW, updaterInstalled: true }
+  const opts = { now: NOW, macUpdates: { by: "updater" } as const }
 
   it("says a recorded pin is cleared once the intent no longer pins", () => {
     const pinned = state({ outcome: "pinned", detail: "pin honored until later" })
@@ -67,7 +67,7 @@ describe("formatUpdateStatusLine", () => {
 
   it("explains a missing record", () => {
     expect(formatUpdateStatusLine(null, opts)).toBe("Updates: no update check recorded yet; run `ouro self-update`")
-    expect(formatUpdateStatusLine(null, { now: NOW, updaterInstalled: false }))
+    expect(formatUpdateStatusLine(null, { now: NOW, macUpdates: { by: "nothing" } }))
       .toBe("Updates: needs attention: the unattended updater is not installed; run `ouro self-update` once")
   })
 
@@ -86,13 +86,20 @@ describe("formatUpdateStatusLine", () => {
       .toBe("Updates: a new version waits, staying on 0.1.0-alpha.896 (checked 10m ago; deferred)")
   })
 
+  it("says an agent holds updates, and asks for nothing", () => {
+    const held = { now: NOW, macUpdates: { by: "held", heldBy: "slugger" } as const }
+    const old = state({ lastRunAt: new Date(NOW - 5 * 24 * 3600_000).toISOString() })
+    expect(formatUpdateStatusLine(old, held)).toBe("Updates: held, staying on 0.1.0-alpha.896: `autoUpdate` is off for slugger; `ouro self-update` updates by hand")
+    expect(formatUpdateStatusLine(null, held)).toBe("Updates: held: `autoUpdate` is off for slugger; `ouro self-update` updates by hand")
+  })
+
   it("leads with needs attention for failures, stale runs and a missing updater", () => {
     expect(formatUpdateStatusLine(state({ outcome: "unreachable", currentVersion: null, detail: "no release source answered" }), opts))
       .toBe("Updates: needs attention: unreachable 10m ago on unknown version: no release source answered")
     expect(formatUpdateStatusLine(state({ outcome: "rolled-back", latestVersion: "0.1.0-alpha.897" }), opts))
       .toBe("Updates: needs attention: rolled-back 10m ago on 0.1.0-alpha.896 (latest 0.1.0-alpha.897): no detail")
     const stale = state({ lastRunAt: new Date(NOW - 5 * 24 * 3600_000).toISOString() })
-    expect(formatUpdateStatusLine(stale, { now: NOW, updaterInstalled: false })).toBe(
+    expect(formatUpdateStatusLine(stale, { now: NOW, macUpdates: { by: "nothing" } })).toBe(
       `Updates: current at 0.1.0-alpha.896 (checked 5d ago); needs attention: the updater has not run since ${stale.lastRunAt}; needs attention: the unattended updater is not installed; run \`ouro self-update\` once`,
     )
     expect(formatUpdateStatusLine(state({ lastRunAt: new Date(NOW + 60_000).toISOString() }), opts)).toBe("Updates: current at 0.1.0-alpha.896 (checked 0m ago)")

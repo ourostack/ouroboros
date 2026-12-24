@@ -1,0 +1,1 @@
+On a Mac where every agent runs on ouro-v2, `ouro` now updates itself: ouro-v2's hourly update job updates it too, without installing or starting anything of v1's. An agent with `autoUpdate` off holds both programs, a failed `ouro` update leaves ouro-v2 alone and shows in `ouro-v2 doctor`, and `ouro self-update status` says what keeps this Mac updated.

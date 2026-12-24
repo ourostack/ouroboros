@@ -779,7 +779,7 @@ fn a_call_is_heard_answered_interrupted_and_ended_through_twilio_and_realtime() 
     let deadline = Instant::now() + WAIT;
     let marked = caller.hear_while(
         |h| h.len() == before_refusal && Instant::now() < deadline,
-        |h| heard_mark(&h[before_refusal..], "resp:speak-3"),
+        |h| heard_mark(&h[before_refusal..], "cut:resp:speak-3"),
     );
     assert!(
         cloud
@@ -869,13 +869,26 @@ fn a_call_is_heard_answered_interrupted_and_ended_through_twilio_and_realtime() 
     );
     assert!(form["Twiml"].contains("<Dial>+15550155</Dial>"), "{form:?}");
 
-    // Hanging up goes to Twilio, then Twilio stops the stream and the model session closes.
-    let end = act(
-        &host,
-        "end-1",
-        ActionName::VoiceEndCall,
-        json!({"call_id": "CA1", "reason": "caller_done"}),
-    );
+    // Hanging up goes to Twilio once the caller has heard the last words, then Twilio stops the
+    // stream and the model session closes.
+    let rest_calls = cloud.rest_calls().len();
+    let heard_before = caller.heard.len();
+    caller.send(&json!({"event": "mark", "mark": {"name": "resp:speak-4"}}));
+    let end = std::thread::scope(|scope| {
+        let end = scope.spawn(|| {
+            act(
+                &host,
+                "end-1",
+                ActionName::VoiceEndCall,
+                json!({"call_id": "CA1", "last_words": "Bye!", "reason": "caller_done"}),
+            )
+        });
+        assert!(caller.hear_until(|h| !of_event(&h[heard_before..], "mark").is_empty()));
+        assert_eq!(cloud.rest_calls().len(), rest_calls);
+        let heard = caller.heard.last().unwrap().clone();
+        caller.send(&heard);
+        end.join().unwrap()
+    });
     assert_eq!(end["status"], "ok");
     let (_, path, form) = cloud.rest_calls().pop().unwrap();
     assert_eq!(
@@ -925,6 +938,13 @@ fn a_dropped_model_socket_reconnects_and_the_callers_audio_arrives_in_order() {
     assert_eq!(inbound_text(&host), "[call connected]");
     assert!(wait_until(WAIT, || cloud.sessions.load(Ordering::SeqCst) == 1));
 
+    // A reply that is playing when the model drops ends there, so the floor is free again.
+    cloud.hold_next_reply.store(true, Ordering::SeqCst);
+    let reply = outbound(&host, "CA2", "cut-off", "One moment.");
+    assert!(host.push(method::OUTBOUND, &reply, Some(1)));
+    assert!(recv_response(&host, 1, WAIT).is_ok());
+    assert!(caller.hear_until(|h| !of_event(h, "media").is_empty()));
+
     let audio = voiced_frames(6, 2_000.0);
     caller.media(&audio[0]);
     assert!(wait_until(WAIT, || cloud
@@ -936,6 +956,7 @@ fn a_dropped_model_socket_reconnects_and_the_callers_audio_arrives_in_order() {
         .events()
         .iter()
         .any(|e| e.name == "model_link_dropped")));
+    assert!(caller.hear_until(|h| heard_mark(h, "cut:resp:cut-off")));
     for frame in &audio[1..] {
         caller.media(frame);
     }

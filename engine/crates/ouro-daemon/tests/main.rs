@@ -12,6 +12,7 @@ mod family_shell;
 mod hot_reload_and_hooks;
 mod lanes_reminders_checkpoints;
 mod live_steer_and_continuity;
+mod mail_sender;
 mod mcp_contract_revalidation;
 mod mcp_resilience;
 mod mcp_sampling;

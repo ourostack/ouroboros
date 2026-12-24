@@ -41,7 +41,6 @@ impl SenseHandler for Phone {
     }
 
     fn execute_action(&self, req: &ActionRequest) -> ActionResult {
-        assert_eq!(req.action, ActionName::VoicePlaceCall);
         self.asked.lock().unwrap().push(req.args.clone());
         match self.answer.lock().unwrap().clone() {
             Ok(v) => ActionResult::ok(&req.request_id, v),
@@ -150,6 +149,34 @@ impl World {
         results.pop().expect("the turn called voice_call")
     }
 
+    /// Something said on the call `id`, by someone the agent doesn't know: the results of the
+    /// tools its turn called.
+    fn on_call(&self, id: &str, text: &str) -> Vec<(bool, String)> {
+        let n = self.turns.fetch_add(1, Ordering::SeqCst);
+        let heard = InboundParams {
+            idempotency_key: format!("heard-{n}"),
+            transport: "voice_pstn".into(),
+            conversation_id: id.into(),
+            thread_id: None,
+            sender_external_id: "caller".into(),
+            sent_at: 1,
+            content_blocks: vec![ContentBlock::Text { text: text.into() }],
+            attachments: vec![],
+            transport_meta: json!({"admitted": true}),
+        };
+        self.plugin.as_ref().unwrap().send_inbound(&heard).unwrap();
+        assert!(self.daemon.sense_host().unwrap().wait_idle(WAIT));
+        let sessions = std::fs::read_dir(self.root.join("state/sessions")).unwrap();
+        let mut files = sessions.map(|f| f.unwrap().path());
+        let name = format!("voice_pstn_{id}");
+        let file = files.find(|f| f.file_name().unwrap().to_string_lossy().starts_with(&name));
+        let history: Value =
+            serde_json::from_slice(&std::fs::read(file.unwrap()).unwrap()).unwrap();
+        let mut results = Vec::new();
+        tool_results(&history, &mut results);
+        results
+    }
+
     fn asked(&self) -> Vec<Value> {
         self.phone.asked.lock().unwrap().clone()
     }
@@ -248,6 +275,45 @@ fn a_reply_after_hangup_is_resolved_without_a_receipt_or_a_resend() {
     let problem = voice.problem.as_ref().unwrap();
     assert_eq!(problem.code, "sense_sends_unconfirmed");
     assert!(!problem.fix.contains("resend"), "{}", problem.fix);
+}
+
+#[test]
+fn on_a_call_the_agent_hangs_up_after_its_last_words_and_is_told_how_it_went() {
+    let w = World::new(&[ActionName::VoiceEndCall]);
+    let bye = r#"/tool rest {"reason":"we're done","hang_up":" Thanks, bye! "}"#;
+    let last = |id: &str, text: &str| w.on_call(id, text).pop().unwrap();
+
+    // Anyone may be on the line: hanging up needs no trust in them.
+    let (error, said) = last("CA1", bye);
+    assert!(!error, "{said}");
+    assert!(said.contains("they heard your last words"), "{said}");
+    let asked = w.asked();
+    assert_eq!(asked[0]["call_id"], "CA1");
+    assert_eq!(asked[0]["last_words"], "Thanks, bye!");
+
+    let quiet = r#"/tool rest {"reason":"said goodbye already","hang_up":""}"#;
+    assert!(last("CA2", quiet).1.ends_with("; you hung up"));
+
+    // They hung up first: nothing went wrong.
+    w.answers(Err(RpcError::call_ended()));
+    let (error, said) = last("CA3", bye);
+    assert!(
+        !error && said.ends_with("they had already hung up"),
+        "{said}"
+    );
+
+    // The line didn't drop, so the turn isn't over: it hears why.
+    w.answers(Err(RpcError::new(code::RETRYABLE, "Twilio is down")));
+    let (error, said) = last("CA4", bye);
+    assert!(error);
+    assert!(said.starts_with("Twilio is down. To hear them"), "{said}");
+    let (error, said) = last("CA5", r#"/tool rest {"reason":"bye","hang_up":true}"#);
+    assert!(error && said.contains("last words"), "{said}");
+
+    // Off a call there is nothing to hang up.
+    let w = World::new(&[]);
+    let (error, said) = w.on_call("CA6", bye).pop().unwrap();
+    assert!(error && said.contains("not on a phone call"), "{said}");
 }
 
 #[test]

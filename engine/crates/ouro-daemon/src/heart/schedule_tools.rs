@@ -666,7 +666,7 @@ impl ToolExecutor for ScheduleTools {
                     "properties": {
                         "id": {"type": "string", "description": "Habit identifier (stem of `habits/<id>.md`)."},
                         "cadence": {"type": "string", "description": "How often it runs, each run a model turn: an interval (`30m`, `6h`, `1d`) or a 5-field UTC cron (`0 4 * * *`). \"\" drops it."},
-                        "after_activity": {"type": "string", "description": "Run once people have been quiet this long after messaging you (`10m`), at most once per conversation. \"\" drops it."},
+                        "after_activity": {"type": "string", "description": "Run once people have been quiet this long after messaging you in a chat (`10m`; MCP and CLI sessions don't count), at most once per conversation. \"\" drops it."},
                         "status": {"type": "string", "enum": ["active", "paused"], "description": "`paused` stops it until you set `active` again."},
                         "machine": {"type": "string", "description": "The machine whose files or apps it needs, by name or id. While that machine is up, only it runs the habit; once it has been quiet for 3 minutes, another copy of you does. \"\" lets any copy run it."}
                     }

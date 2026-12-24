@@ -93,8 +93,8 @@ export interface LocalAudioEndSummary {
 
 interface LifecycleSession {
   attach(): void
-  end(silent?: string): void
-  leave?(reason?: string): void
+  end(silent?: string): void | Promise<void>
+  leave?(reason?: string): void | Promise<void>
 }
 
 export interface LocalAudioTransportDeps {
@@ -410,15 +410,15 @@ export class LocalAudioDeviceTransport {
     if (this.request.files && this.queue) await this.drainQueue()
     this.state = "ended"
     this.endedAtMs = this.now()
-    if (this.session) {
-      if (reason === "left" && this.session.leave) this.session.leave("the local audio session left without a spoken reply")
-      else this.session.end()
-    }
+    const sessionClosed = reason === "left" && this.session?.leave
+      ? this.session.leave("the local audio session left without a spoken reply")
+      : this.session?.end()
     this.socket?.close()
     this.feeder?.stop()
     this.queue?.stop()
     if (this.request.files) await this.devices?.finish()
     else this.devices?.stop()
+    await sessionClosed
     await this.closeUtteranceBridge()
     const durationMs = this.startedAtMs ? this.endedAtMs - this.startedAtMs : 0
     this.writeMetadata({ endedAt: new Date(this.endedAtMs).toISOString(), endReason: reason, durationMs })

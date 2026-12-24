@@ -165,7 +165,7 @@ pub(crate) fn serve(req: &HttpRequest, mut stream: TcpStream, leftover: Vec<u8>,
     // End the call before the socket closes, so a stream the sense closes is never seen
     // closed while the call still counts as active.
     if let Some(call_id) = active.take() {
-        let _ = st.handler.end_call(&call_id, "stream_closed", now_ms());
+        st.handler.end_call(&call_id);
     }
     if let Some(call_id) = attached {
         st.handler.detach_media(&call_id);

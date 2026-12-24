@@ -1484,6 +1484,16 @@ fn person_says(daemon: &Daemon, id: &str, text: &str) {
         .unwrap();
 }
 
+fn lane_says(daemon: &Daemon, transport: &str, n: usize) {
+    let event = ouro_arc::InboundEvent {
+        transport,
+        idempotency_key: &format!("{transport}:{n}"),
+        payload: &json!({"session": "lane", "message": "done"}),
+    };
+    let arc = daemon.arc_store().unwrap();
+    arc.record_inbound(&event, daemon.clock().now_ms()).unwrap();
+}
+
 #[test]
 fn a_habit_runs_once_after_people_go_quiet_and_not_on_its_own_turns() {
     let dir = tempfile::tempdir().unwrap();
@@ -1509,8 +1519,12 @@ fn a_habit_runs_once_after_people_go_quiet_and_not_on_its_own_turns() {
     person_says(&daemon, "m1", "hi");
     clock.advance(5 * 60_000);
     person_says(&daemon, "m2", "one more thing");
-    clock.advance(9 * 60_000);
-    assert!(scheduler.tick().habits_ran.is_empty());
+    // Coding sessions talk to the agent all the while, which holds nothing up.
+    for minute in 0..9 {
+        clock.advance(60_000);
+        lane_says(&daemon, ["mcp", "cli"][minute % 2], minute);
+        assert!(scheduler.tick().habits_ran.is_empty());
+    }
     clock.advance(60_000);
     assert_eq!(scheduler.tick().habits_ran, vec!["dream"]);
     assert!(
@@ -1586,14 +1600,20 @@ fn the_agent_tunes_its_own_habits_rhythm() {
         Trust::Family,
     );
     assert!(raw.contains("\"next_run\":\"paused"), "{raw}");
-    let (raw, _) = tune(
-        json!({"id": "heartbeat", "status": "active", "cadence": ""}),
-        Trust::Family,
-    );
-    let out: Value = serde_json::from_str(&raw).unwrap();
-    assert_eq!(out["rhythm"], "after 5m quiet");
-    // The owner's own messages here are activity: it runs 5 minutes after they go quiet.
-    assert_eq!(out["next_run"], "2026-12-10T08:05:00Z");
+    // The owner's messages here come over the CLI, so only one in a chat is activity.
+    for next_run in [
+        "after the next conversation settles",
+        "2026-12-10T08:05:00Z",
+    ] {
+        let (raw, _) = tune(
+            json!({"id": "heartbeat", "status": "active", "cadence": ""}),
+            Trust::Family,
+        );
+        let out: Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(out["rhythm"], "after 5m quiet");
+        assert_eq!(out["next_run"], next_run);
+        person_says(&daemon, "m1", "hi");
+    }
 
     let (raw, err) = tune(
         json!({"id": "heartbeat", "machine": "nobody's-mac"}),

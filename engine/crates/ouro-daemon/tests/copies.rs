@@ -25,7 +25,7 @@ use ouro_sense_sdk::telemetry::NullSink;
 use ouro_sense_sdk::transport::{Connection, Connector, duplex};
 use ouro_sense_sdk::{
     Capabilities, ClientConfig, ContentBlock, DeliveryReceipt, InboundParams, OutboundParams,
-    RpcError, SenseClient, SenseHandler, now_ms,
+    RpcError, SenseClient, SenseHandler, code, now_ms,
 };
 use sense_a2a::crypto::{
     A2AIdentity, BindingOptions, FriendsKind, SealedEnvelope, message_envelope, message_id,
@@ -108,6 +108,8 @@ struct Phone {
     sent: Arc<Mutex<Vec<String>>>,
     chat: Chat,
     clock: Arc<ManualClock>,
+    /// Its messages arrive, but its word that they did is lost.
+    unconfirmed: bool,
 }
 
 /// When each message from the agent landed in the chat, whichever machine sent it.
@@ -117,6 +119,9 @@ impl SenseHandler for Phone {
     fn outbound(&self, p: OutboundParams) -> Result<DeliveryReceipt, RpcError> {
         self.sent.lock().unwrap().push(p.text);
         self.chat.lock().unwrap().push(self.clock.now_ms());
+        if self.unconfirmed {
+            return Err(RpcError::new(code::INTERNAL_ERROR, "the word was lost"));
+        }
         Ok(DeliveryReceipt {
             external_message_id: "sent".into(),
             delivered_at: 1,
@@ -280,9 +285,9 @@ impl World {
             store.clone(),
             clock,
             Box::new(move || {
-                let on = seen.is_connected("imessage");
                 let mut here = Here::of(&asked.upgrade().unwrap(), Some(&seen));
-                here.senses = on.then(|| "imessage".to_string()).into_iter().collect();
+                here.senses = ["imessage", "teams", "a2a"].map(String::from).into();
+                here.senses.retain(|sense| seen.is_connected(sense));
                 here
             }),
             daemon.telemetry_sink(),
@@ -298,6 +303,7 @@ impl World {
                 sent: Arc::clone(&sent),
                 chat: Arc::clone(&self.chat),
                 clock: self.clock.clone(),
+                unconfirmed: false,
             }),
             Arc::new(NullSink),
         );
@@ -1549,6 +1555,7 @@ fn every_old_cut_off_run_is_given_up_at_once_though_a_recent_one_waits() {
 /// A message from the agent as its receiver saw it.
 #[derive(Debug, Clone)]
 struct Reply {
+    text: String,
     /// The machine whose copy wrote it, read from the words each copy's [`Model`] signs.
     by: String,
     /// The chat it landed in: the Teams conversation, or the A2A signer's DID.
@@ -1735,6 +1742,7 @@ impl BotService {
                     let edited = unescape(tail.trim_start_matches('/'));
                     for known in kept.lock().unwrap().iter_mut().filter(|k| k.0 == edited) {
                         known.1.by = writer(text);
+                        known.1.text = text.into();
                     }
                     return json!({"id": edited});
                 }
@@ -1745,6 +1753,7 @@ impl BotService {
                 let mut kept = kept.lock().unwrap();
                 let id = format!("m{}", kept.len() + 1);
                 let reply = Reply {
+                    text: text.into(),
                     by: writer(text),
                     chat: unescape(conversation),
                     from: activity["from"]["id"].as_str().unwrap_or_default().into(),
@@ -1795,9 +1804,10 @@ impl Peer {
             match verify_and_build_inbound(&sealed, &me, &seen, &opts, now, "direct") {
                 Ok((answer, seen_key)) => {
                     seen.mark_seen(&seen_key, now);
-                    let by = writer(&text_of(&answer));
+                    let text = text_of(&answer);
                     kept.lock().unwrap().push(Reply {
-                        by,
+                        by: writer(&text),
+                        text,
                         chat: answer.conversation_id,
                         from: answer.sender_external_id,
                         at_ms: clock.now_ms(),
@@ -2003,6 +2013,43 @@ fn turn_for(copy: &Copy, id: &str) -> Option<String> {
         .find(|key| key.ends_with(id))
 }
 
+#[test]
+fn teams_emoji_are_native_only_on_the_wire() {
+    let w = World::new();
+    let a = w.start("mini");
+    let reach = w.reach(&[&a]);
+    let mut message = reach.teams_message("emoji");
+    message.text = Some("Lantern 🙂".into());
+    reach.teams_to(&a, &message, w.clock.now_ms());
+    assert!(a.host.wait_idle(Duration::from_secs(30)));
+    let chat = reach.teams();
+    assert_eq!(chat.len(), 1);
+    assert!(chat[0].text.contains("alt=\"🙂\""), "{chat:?}");
+    assert_eq!(a.asked("@name"), 1);
+
+    let session = "teams:a:1-chat-emoji";
+    let history = a.daemon.read_conversation(session).unwrap();
+    let answer = "synthetic reply: Lantern 🙂 (mini)";
+    assert_eq!(history["messages"][1]["text"], answer);
+    for (name, args) in [
+        ("peek_session", json!({"session": session})),
+        (
+            "arc_query",
+            json!({"sql": "SELECT json_extract(payload, '$.text') FROM side_effect_payloads WHERE payload LIKE '%Lantern 🙂%'"}),
+        ),
+    ] {
+        let mut req = ouro_daemon::TurnRequest::new(name, &format!("/tool {name} {args}"));
+        req.trust = ouro_core::Trust::Family;
+        a.daemon.run_turn(&req, a.model.as_ref()).unwrap();
+        let seen = a.model.asked.lock().unwrap();
+        let result = seen.last().unwrap();
+        assert!(
+            result.contains(answer) && !result.contains("<img"),
+            "{name}: {result}"
+        );
+    }
+}
+
 /// Bot Framework posts each Teams message to the bot's one address, and a peer each A2A message
 /// to the one address it has for the agent, so each reaches one copy, which answers it once.
 /// Nothing holds the other copy back: the mini's Teams answer and the studio's A2A answer are
@@ -2142,6 +2189,133 @@ fn a_teams_message_whose_copy_is_stuck_is_answered_late_by_that_copy_alone() {
     let chat = reach.teams();
     assert_eq!(by(&chat), ["mini"]);
     assert!(chat[0].at_ms >= now + 6 * MINUTE, "{chat:?}");
+}
+
+/// A machine's own Teams, and what it sent there.
+struct Chatting {
+    sense: SenseClient,
+    sent: Arc<Mutex<Vec<String>>>,
+}
+
+impl World {
+    fn teams_on(&self, copy: &Copy) -> Chatting {
+        self.teams_that(copy, false)
+    }
+
+    fn teams_that(&self, copy: &Copy, unconfirmed: bool) -> Chatting {
+        let sent = Arc::default();
+        let phone = Phone {
+            sent: Arc::clone(&sent),
+            chat: Arc::default(),
+            clock: self.clock.clone(),
+            unconfirmed,
+        };
+        let sense = self.connect(copy, Capabilities::default(), Arc::new(phone));
+        Chatting { sense, sent }
+    }
+}
+
+/// The first machine is answering a Teams message when its database is copied. Its Teams then
+/// goes away. Returns what lets its model go on.
+fn copied_while_answering() -> (World, Copy, Arc<AtomicBool>) {
+    let (w, first, teams, hangs) = copied_with_teams_up(false);
+    teams.sense.shutdown();
+    until_teams_is_gone(&first);
+    (w, first, hangs)
+}
+
+fn until_teams_is_gone(copy: &Copy) {
+    let until = std::time::Instant::now() + Duration::from_secs(30);
+    while copy.host.is_connected("teams") {
+        assert!(std::time::Instant::now() < until, "Teams never went away");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+fn copied_with_teams_up(unconfirmed: bool) -> (World, Copy, Chatting, Arc<AtomicBool>) {
+    let w = World::new();
+    let first = w.start("mini");
+    let teams = w.teams_that(&first, unconfirmed);
+    w.pass(MINUTE, &[&first]);
+    let hangs = w.hang_next();
+    let mut message = w.message("one");
+    message.idempotency_key = "teams:chat:one".into();
+    message.transport = "teams".into();
+    message.conversation_id = "a:chat".into();
+    message.sender_external_id = "aad-ari".into();
+    assert!(teams.sense.send_inbound(&message).unwrap().accepted);
+    let until = std::time::Instant::now() + Duration::from_secs(30);
+    while first.asked("question one") == 0 {
+        assert!(std::time::Instant::now() < until, "the turn never began");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let to = w.root("studio").join("state/ouro.db");
+    let live = ouro_arc::bundle_db_path(&w.root("mini"));
+    rusqlite::Connection::open(live)
+        .unwrap()
+        .execute("VACUUM INTO ?1", [to.to_str().unwrap()])
+        .unwrap();
+    (w, first, teams, hangs)
+}
+
+fn sent_by(teams: &Chatting) -> usize {
+    teams.sent.lock().unwrap().len()
+}
+
+#[test]
+fn a_second_copy_leaves_a_cut_off_chat_turn_to_its_machine_while_its_sense_restarts() {
+    let (w, first, hangs) = copied_while_answering();
+    hangs.store(false, SeqCst);
+    assert!(first.host.wait_idle(Duration::from_secs(30)));
+    let second = w.start("studio");
+    let there = w.teams_on(&second);
+    w.pass_for_chats_while_busy(MINUTE, &[&first, &second]);
+    let here = w.teams_on(&first);
+    w.pass_for_chats_while_busy(6 * MINUTE, &[&first, &second]);
+    assert_eq!((sent_by(&here), sent_by(&there)), (1, 0));
+}
+
+#[test]
+fn a_chat_turn_cut_off_by_a_move_is_answered_on_the_machine_its_sense_moved_to() {
+    let (w, first, hangs) = copied_while_answering();
+    // The first machine's daemon goes on without Teams; what it was doing is cut off.
+    drop(first);
+    let first = w.start("mini");
+    let second = w.start("studio");
+    let there = w.teams_on(&second);
+    w.pass_for_chats_while_busy(8 * MINUTE, &[&first, &second]);
+    assert_eq!(sent_by(&there), 1);
+    hangs.store(false, SeqCst);
+}
+
+#[test]
+fn an_answer_the_old_machine_could_not_send_after_a_move_is_given_by_the_new_one() {
+    let (w, first, hangs) = copied_while_answering();
+    hangs.store(false, SeqCst);
+    assert!(first.host.wait_idle(Duration::from_secs(30)));
+    let second = w.start("studio");
+    let there = w.teams_on(&second);
+    w.pass_for_chats_while_busy(8 * MINUTE, &[&first, &second]);
+    let turns = first.store.recent_turns(T0, 50).unwrap();
+    assert_eq!(sent_by(&there), 1, "{turns:?}");
+    // Its Teams comes back, and what it couldn't send then has been answered since.
+    let back = w.teams_on(&first);
+    w.pass_for_chats_while_busy(5 * MINUTE, &[&first, &second]);
+    assert_eq!((sent_by(&back), sent_by(&there)), (0, 1));
+}
+
+#[test]
+fn an_answer_that_may_have_arrived_before_a_move_is_not_given_again() {
+    let (w, first, teams, hangs) = copied_with_teams_up(true);
+    hangs.store(false, SeqCst);
+    assert!(first.host.wait_idle(Duration::from_secs(30)));
+    let arrived = Arc::clone(&teams.sent);
+    teams.sense.shutdown();
+    until_teams_is_gone(&first);
+    let second = w.start("studio");
+    let there = w.teams_on(&second);
+    w.pass_for_chats_while_busy(8 * MINUTE, &[&first, &second]);
+    assert_eq!((arrived.lock().unwrap().len(), sent_by(&there)), (1, 0));
 }
 
 /// Waits, with no time passing for the copies, until one of `copies` has answered: the first in

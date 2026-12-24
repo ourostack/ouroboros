@@ -39,7 +39,7 @@ Most crates belong to one organ of the agent (senses in, mind between, hands out
 | 2 | `ouro-hands` | The hands: the shell & restart-surviving background jobs, filesystem tools (both reach the whole machine at Family trust and stay in the workspace below it), sub-agent tool front-ends, Agent Plugins 1.0 loader with mandatory 40-char commit SHA + `ouro-plugin-tree/1` SHA-256 tree pinning, embedded `skill-management` skill |
 | 3 | `ouro-sense-sdk` | Sense Protocol v1 client transport (Unix socket, also AF_UNIX on Windows; Windows named pipe; stdio), authenticated handshake, replay protection, heartbeats, backpressure, authorize-before-execute gate |
 | 3 | `ouro-chat-sense` | Shared DRY chat adapter primitives (threading, typing keepalives, Markdown-safe chunking, reactions, throttled streaming edits with guaranteed finalization) |
-| 3 | `ouro-voice-sense` | Shared DRY realtime voice primitives (calibrated `response.cancel` barge-in, socket-drop reconnect + audio buffering, host-owned PSTN caller-ID trust ceiling, path-confined authenticated media serving, call control, post-call summaries) |
+| 3 | `ouro-voice-sense` | Shared DRY realtime voice primitives (calibrated `response.cancel` barge-in, socket-drop reconnect + audio buffering, host-owned PSTN caller-ID trust ceiling, path-confined authenticated media serving, call control) |
 | 3 | `ouro-sense-host` | Universal turn invariants across all senses: single unified turn pipeline, per-conversation locks, durable inbound/turn/side-effect journals, deterministic outbound notice router + non-LLM `/pause`, host-owned trust ceilings (`min(friend_trust, transport_ceiling)`), mobile-safe media pipeline, Composed UI fallback |
 | 4 | `ouro-daemon` | Single long-lived daemon wiring bundle, mind, arc, sandboxed tools, sub-agents, senses, MCP/ACP, OS keychain/vault credentials, debounced git-sync snapshots, and the bearer-authenticated loopback HTTP + `WS /v1/events` Control API (`127.0.0.1`) |
 | 4 | `ouro-cli` | Thin Ouro AX-conformant `ouro-v2` CLI (`ax: "outcome/1"` `--json` envelopes, concrete error cards, deterministic exit codes `0`/`1`/`2`/`3`) |
@@ -51,12 +51,14 @@ Most crates belong to one organ of the agent (senses in, mind between, hands out
 | Plugin | Transport | Highlights |
 |---|---|---|
 | `sense-ahp` | Agent Host Protocol `1.0.0` (loopback `ws://`) | Persistent `"Ouroboros"` peer session + task sessions, `dispatchAction` turns, `_meta["copilot.modelText"]` peer envelopes, `activeClient.tools` outbound calls, streaming replies, digest-bound `chat/inputRequested` |
-| `sense-teams` | Microsoft Teams Bot Framework | RS256 JWT + tenant verification, Adaptive Cards with plain-text fallback, streaming edits, attachment staging |
+| `sense-teams` | Microsoft Teams Bot Framework | RS256 JWT + tenant verification, native emoji, Adaptive Cards with plain-text fallback, streaming edits, attachment staging |
 | `sense-imessage` | BlueBubbles REST + Webhook | Constant-time webhook verification, single trunk + lane metadata, tapback reactions, typing keepalives |
 | `sense-telegram` | Telegram Bot API | Webhook/long-polling, tokenized digest-bound inline approval cards (`<= 64` bytes), streaming edits |
 | `sense-mail` | Hosted `ouro-work-substrate` / IMAP / HEY | Canonical `RSA_PKCS1_OAEP_PADDING` (SHA-256) + AES-256-GCM, fail-closed auth quarantine; **embedded cleartext SMTP removed** |
 | `sense-voice` | Twilio Media Streams bridged to OpenAI Realtime | Places calls (`voice_place_call`) onto the same media path as incoming ones; typed `voice_pass`, `voice_send_dtmf`, `voice_end_call`, `response.cancel`, single-use call admission tokens, PSTN trust ceiling |
 | `sense-a2a` | Signed Ed25519 / X25519 A2A + `friends-relay` | `did:key` + RFC 8785 JCS + XChaCha20-Poly1305 sealing, restart-safe replay seen-ledger, keys in the OS keychain or a file encrypted to the machine |
+
+**Writing in Teams.** The agent sees the [Teams writing tips](senses/sense-teams/writing.txt) in its turn context. Type ordinary emoji. On sends and edits the sense uses [Microsoft's Teams picker](https://statics.teams.cdn.office.net/evergreen-assets/personal-expressions/v1/metadata/ec4576179210cde40ce5494513213583/en-us.json) and [skin tone IDs](https://learn.microsoft.com/en-us/microsoftteams/platform/agents-in-teams/teams-reactions-reference#skin-tones) to send native emoji with the original characters as alternative text. Unknown sequences, emoji in code and links, and card contents stay as written. History keeps the text, so searching for the original still works. To refresh the offline list, review the manifest URL and digest in [the generator](senses/sense-teams/emoji-catalogue.mjs) and run `node senses/sense-teams/emoji-catalogue.mjs` from `engine/`.
 
 ## Quickstart (`ouro-v2`)
 
@@ -100,11 +102,13 @@ Every `ouro-v2 update`, including one that finds nothing new to install, ends by
 
 ### Updates at a lull
 
-A daemon on a Mac updates its install by itself. Once an hour it starts a launchd job, `ouro-v2 update --at-lull` (run by hand, that command starts the same job, and launchd keeps it to one at a time), which looks for a newer `v2-*` release through the same SHA-256-verified path as `ouro-v2 update`. The job installs it only at a lull: no turn running in any agent that install starts, and nobody has messaged any of them for 15 minutes. Habits, scheduled tasks and sub-agents don't count as messages. Once a release has waited 24 hours, the next moment with no turn running is enough. The job waits for a running turn to end and never cuts one off.
+A daemon on a Mac updates its install by itself. Once an hour it starts a launchd job, `ouro-v2 update --at-lull` (run by hand, that command starts the same job, and launchd keeps it to one at a time), which looks for a newer `v2-*` release through the same SHA-256-verified path as `ouro-v2 update`. The job installs it only at a lull: no turn running in any agent that install starts, and nobody has messaged any of them for 15 minutes. Habits, scheduled tasks and sub-agents don't count as messages. After 24 hours of waiting, the job installs the newest release at the first check with no turn running. A newer release doesn't restart the clock. The job waits for a running turn to end and never cuts one off.
 
 After the install the job restarts each agent that was running. It checks that each runs the new build, as `ouro-v2 status` shows it, and that every `ouro-v2 doctor` line that was green before is still green. Lines that were already red, such as `copies` on one machine, don't count. If an agent fails either check, the job puts the old binaries back and restarts the agents onto them. Doctor's `update` line then turns red, says which release failed and why, and stays red until another build is installed. The job doesn't try that release again; a newer one installs at the next lull. If the old build can't be seen running again either, the red line gives the commands that put it back by hand. Each run writes what it did to `state/auto-update.log` in the bundle of the agent that started it.
 
-`"autoUpdate": false` in `agent.json` turns this off. Agents that start one install share its binaries, so any of them turning it off holds updates for all of them. The first build with this feature has to be installed once with `ouro-v2 update`; each release after it installs itself. On Linux and Windows, `ouro-v2 status` shows `auto_update: unsupported` and doctor's `update` line says to run `ouro-v2 update` by hand.
+On a Mac where every agent runs on `ouro-v2`, the job first updates `ouro`, through `ouro self-update --unattended`, and writes none of v1's launchd jobs. It leaves `ouro` alone where a v1 agent runs or where v1's own update job, `bot.ouro.updater`, is loaded. A failed `ouro` update never stops, rolls back or restarts `ouro-v2`: doctor's `ouro` line turns red, says why, and turns green after a run that works. A lost connection turns it red after three runs in a row, and no run at all after four days. The last result is in `~/.ouro-cli/auto-update-ouro.json`.
+
+`"autoUpdate": false` in `agent.json` turns this off. Agents that start one install share its binaries, so any of them turning it off holds updates for all of them, and for `ouro` on a Mac with no v1 agent. The first build with this feature has to be installed once with `ouro-v2 update`; each release after it installs itself. On Linux and Windows, `ouro-v2 status` shows `auto_update: unsupported` and doctor's `update` line says to run `ouro-v2 update` by hand.
 
 ### Everyday `ouro-v2` commands
 
@@ -162,11 +166,14 @@ The other copies leave that work alone while the machine's note is less than 3 m
 
 A copy that can't reach the bundle's git remote, or can't read a note because it lacks the key, can't tell whether that machine is up. It leaves the machine's work alone until it has read the notes and seen the machine go quiet, so the work runs late if the machine died meanwhile. `ouro-v2 doctor` then has a `waiting` line with the work and the reason. Work that names no machine, and messages from people, don't wait for this. With `sync` off or no remote in the bundle's git, the copy counts as the only one and runs everything.
 
+A background job, a monitor and an unfinished turn stay with the machine that started them for good, because their processes are there. Another copy never restarts or stops one: `job_kill` there says which machine it runs on. If that machine is lost, its jobs and monitors are lost with it.
+
 A task switched off (`enabled: false`) on one copy is off on that copy only. Cancelling it ends it on all of them.
 
-**A copied database.** You can set a new machine up from a copy of another's `state/ouro.db`. The database remembers the machine it was on, so the daemon that opens the copy leaves the old tasks to that machine. For this to work:
+**A copied database.** You can set a new machine up from a copy of another's `state/ouro.db`. The database remembers the machine it was on, so the daemon that opens the copy leaves the old tasks, jobs, monitors and unfinished turns to that machine. It also leaves it the messages that machine still owes an answer, except on iMessage and mail, where the copies settle who answers. A message it was in the middle of answering follows its sense: once that sense has been off there for 3 minutes, or that machine has been silent as long, the new machine answers, unless an answer may already have gone out. The old machine drops an answer it could not send once the new one has given one. For this to work:
 
 - Update the first machine, and let its daemon start once, before you copy the database. An older build doesn't write down which machine it is.
+- Open the copy first with a build that writes down whose jobs and turns they are, which v2-alpha.74 doesn't. Otherwise the copied jobs and turns count as the new machine's own.
 - Leave `~/.ouro-cli/machine.json` out of the copy. Two machines with one id count as one copy.
 - Update both machines. An older build doesn't know that work belongs anywhere, and can still run it after 45 seconds.
 

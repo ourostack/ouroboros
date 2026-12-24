@@ -291,13 +291,7 @@ fn without_a_media_actuator_calls_are_refused_and_every_voice_effect_is_unavaila
 
     // Put a call in place directly, as a bridge would after admission, to prove every effect on
     // it is refused instead of faked.
-    handler.register_call(
-        "CA-DIRECT",
-        TRANSPORT_PSTN,
-        "+15550101",
-        Some("MZ-DIRECT"),
-        now_ms(),
-    );
+    handler.register_call("CA-DIRECT", TRANSPORT_PSTN, "+15550101", Some("MZ-DIRECT"));
 
     // Outbound speech over the protocol: an explicit `unavailable` error, never a receipt.
     let speak = outbound(&host, "CA-DIRECT", "speak-1", "Hello, are you there?");
@@ -377,12 +371,7 @@ fn without_a_media_actuator_calls_are_refused_and_every_voice_effect_is_unavaila
     assert_eq!(not_forwarded.len(), 1);
     assert_eq!(not_forwarded[0].attrs["call_id"], "CA-DIRECT");
 
-    // Nothing the assistant "said" is on the record.
-    let summary = handler
-        .end_call("CA-DIRECT", "test_done", now_ms())
-        .unwrap();
-    assert_eq!(summary.assistant_utterances, 0);
-
+    handler.end_call("CA-DIRECT");
     sense.stop();
 }
 
@@ -603,47 +592,100 @@ fn with_a_loopback_leg_caller_audio_reaches_the_model_and_barge_in_stops_playbac
         "resp:speak-3"
     );
 
-    // Ending the call hangs up the leg first, then stops the reply and files the summary.
-    let end = action(
-        &host,
-        "end-1",
-        ActionName::VoiceEndCall,
-        json!({"call_id": "CA900", "reason": "caller_done"}),
-    );
-    let digest = end.digest();
-    assert!(host.push(method::ACTION_REQUEST, &end, None));
-    let grant = ActionAuthorize {
-        meta: host.meta(),
-        request_id: "end-1".into(),
-        decision: Decision::Granted,
-        approval_digest: Some(digest),
-        expires_at: now_ms() + 60_000,
+    // Hanging up waits for the reply still playing, then says the last words.
+    let hang_up = |id: &str, args: Value| {
+        let end = action(&host, id, ActionName::VoiceEndCall, args);
+        assert!(host.push(method::ACTION_REQUEST, &end, None));
+        let grant = ActionAuthorize {
+            meta: host.meta(),
+            request_id: id.into(),
+            decision: Decision::Granted,
+            approval_digest: Some(end.digest()),
+            expires_at: now_ms() + 60_000,
+        };
+        assert!(host.push(method::ACTION_AUTHORIZE, &grant, None));
     };
-    assert!(host.push(method::ACTION_AUTHORIZE, &grant, None));
-    let result = action_result(&host);
-    assert_eq!(result["status"], "ok");
-    assert_eq!(result["result"]["ended"], true);
-    let events = leg.events();
-    let hung_up = events
-        .iter()
-        .position(|e| e == "hangup:CA900:caller_done")
-        .unwrap();
-    let stopped = events
-        .iter()
-        .rposition(|e| e == "cancel:CA900:resp:speak-3")
-        .unwrap();
-    assert!(hung_up < stopped, "{events:?}");
-    assert!(
-        leg.playing("CA900")
-            .iter()
-            .all(|p| p.response_id != "resp:speak-3")
-    );
-    assert_eq!(handler.active_calls(), 0);
-    let summary = handler.take_summaries().pop().unwrap();
-    assert_eq!(summary.caller_utterances, 2);
-    assert_eq!(summary.assistant_utterances, 3);
+    let bye = json!({"call_id": "CA900", "last_words": "Goodbye.", "reason": "done"});
+    let mark = |id: &str| json!({"event": "mark", "mark": {"name": id}});
+    let saying = |text: &str| leg.playback().last().is_some_and(|p| p.text == text);
+    let hung_up = || leg.events().iter().any(|e| e.starts_with("hangup:"));
+    hang_up("end-1", bye.clone());
+    std::thread::sleep(Duration::from_millis(100));
+    assert!(saying("Anything else?") && !hung_up());
+    media(&mark("resp:speak-3"));
+    assert!(wait_until(WAIT, || saying("Goodbye.")));
 
-    // The last turn finishes after hangup, even after the summary was collected.
+    // The caller talks over them, so they may not be done: the line stays open, and the agent is
+    // told so. While they go on, last words are refused rather than said over them.
+    assert!(
+        interruption
+            .iter()
+            .any(|f| matches!(media(&media_frame(f)), MediaFrameOutcome::BargeIn(_)))
+    );
+    let kept = action_result(&host);
+    assert_eq!(kept["status"], "error");
+    let why = kept["error"]["message"].as_str().unwrap();
+    assert!(
+        why.starts_with("The line is still open: they were talking"),
+        "{why}"
+    );
+    let said = leg.playback().len();
+    hang_up("end-2", bye.clone());
+    assert_eq!(action_result(&host)["error"], kept["error"]);
+    assert_eq!(leg.playback().len(), said);
+    assert!(!hung_up() && handler.active_calls() == 1);
+
+    // The model breaks off before the end of them, so they weren't heard.
+    handle_realtime_event("CA900", &follow_up, handler, client, now_ms());
+    hang_up("end-cut", bye.clone());
+    assert!(wait_until(WAIT, || leg.playback().len() == said + 1));
+    let cut = format!("cut:{}", leg.playback().last().unwrap().response_id);
+    media(&mark(&cut));
+    let why = action_result(&host)["error"]["message"].to_string();
+    assert!(why.contains("the voice model broke off"), "{why}");
+
+    // Saying nothing more still lets them interrupt what is playing.
+    let more = outbound(&host, "CA900", "speak-more", "One more thing.");
+    assert!(host.push(method::OUTBOUND, &more, Some(84)));
+    recv_response(&host, 84, WAIT).unwrap();
+    hang_up("end-quiet", json!({"call_id": "CA900"}));
+    std::thread::sleep(Duration::from_millis(100));
+    assert!(
+        interruption
+            .iter()
+            .any(|f| matches!(media(&media_frame(f)), MediaFrameOutcome::BargeIn(_)))
+    );
+    assert_eq!(action_result(&host)["error"], kept["error"]);
+    assert!(!hung_up());
+    let said = leg.playback().len();
+
+    // Heard in full, but the line doesn't drop: the call stays as it was, to try again.
+    handle_realtime_event("CA900", &follow_up, handler, client, now_ms());
+    leg.fail_next_hangup(RpcError::new(code::RETRYABLE, "Twilio is down"));
+    hang_up("end-3", bye);
+    assert!(wait_until(WAIT, || leg.playback().len() == said + 1));
+    std::thread::sleep(Duration::from_millis(100));
+    assert!(!hung_up(), "the last words are still playing");
+    media(&mark(&leg.playback().last().unwrap().response_id));
+    let failed = action_result(&host);
+    let why = failed["error"]["message"].as_str().unwrap();
+    assert_eq!(
+        why,
+        "The line may still be open: Twilio is down. They did hear your last words"
+    );
+    assert_eq!(handler.active_calls(), 1);
+
+    hang_up("end-4", json!({"call_id": "CA900", "reason": "done"}));
+    assert_eq!(action_result(&host)["result"]["ended"], true);
+    let events = leg.events();
+    assert_eq!(events.last().unwrap(), "hangup:CA900:done");
+    assert_eq!(handler.active_calls(), 0);
+    // A second hang-up, as after the caller's own, says the call is over.
+    hang_up("end-5", json!({"call_id": "CA900"}));
+    let over = action_result(&host);
+    assert_eq!(over["error"]["data"]["reason"], "call_ended");
+
+    // The last turn finishes after hangup.
     let late = outbound(&host, "CA900", "speak-4", "Goodbye.");
     assert!(host.push(method::OUTBOUND, &late, Some(85)));
     let ended = recv_response(&host, 85, WAIT).unwrap_err();
@@ -672,7 +714,7 @@ fn caller_audio_during_a_realtime_socket_drop_reaches_the_model_in_order_after_r
         Arc::new(NullSink),
         Arc::new(ShutdownSignal::default()),
     );
-    handler.register_call("CA-DROP", TRANSPORT_PSTN, "+15550101", Some("MZ-DROP"), 0);
+    handler.register_call("CA-DROP", TRANSPORT_PSTN, "+15550101", Some("MZ-DROP"));
 
     let audio = voiced_frames(30, 2_000.0);
     for (i, frame) in audio.iter().enumerate() {

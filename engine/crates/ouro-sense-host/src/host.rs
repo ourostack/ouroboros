@@ -158,6 +158,8 @@ struct Job {
     at: Instant,
     /// Approval card bound at ingress time before queuing.
     bound_approval: IngressApprovalContext,
+    /// The machine that took it in, when it was another one and came with its database.
+    came_from: Option<String>,
 }
 
 /// What the agent gets of one attachment.
@@ -1018,6 +1020,7 @@ impl Host {
             at: Instant::now(),
             params,
             bound_approval: IngressApprovalContext::NoneOpen,
+            came_from: None,
         };
         // The turn can't end between this look and the hand-off: ending takes the same lock.
         let mut convs = lock(&self.inner.convs);
@@ -1569,6 +1572,7 @@ impl Host {
                 Some(binding) => IngressApprovalContext::Open(binding),
                 None => IngressApprovalContext::NoneOpen,
             },
+            came_from: None,
         });
         Ok(Some(seq))
     }
@@ -1938,7 +1942,10 @@ impl Host {
         let screened = p.transport_meta["screened_sender"].as_str();
         let who = screened.unwrap_or(&p.sender_external_id);
         let let_in = match screened {
-            Some(_) => "screening them in lets their mail through",
+            Some(who) if who.ends_with("(unverified)") => {
+                "nothing proves that address wrote it, so it can't be let in"
+            }
+            Some(_) => "`mail_sender` lets them in or turns them away",
             None => "a friend record of acquaintance or above lets them in",
         };
         let told = match unchecked {
@@ -1966,12 +1973,9 @@ impl Host {
         );
         // Nobody will speak on this call, so the line is not left open.
         if self.offers(&job.sense_id, ActionName::VoiceEndCall) {
-            let args = json!({"call_id": p.conversation_id, "reason": "unknown caller"});
-            let ended = self
-                .request_action(&job.sense_id, ActionName::VoiceEndCall, args)
-                .and_then(|id| self.decide_action(&id, Decision::Granted));
+            let ended = self.end_call(&job.sense_id, &p.conversation_id, "", "unknown caller");
             if let Err(e) = ended {
-                self.alert("stranger_call_not_ended", &job.key, &e.to_string());
+                self.alert("stranger_call_not_ended", &job.key, &e);
             }
         }
         self.inner.store.complete_turn(&job.key).is_ok()
@@ -4008,6 +4012,11 @@ impl Host {
         params: &OutboundParams,
         approval: Option<ApprovalIdentity>,
     ) -> Result<(), LinkError> {
+        // Past this check a send that fails may still have arrived.
+        if !link.is_open() {
+            let _ = self.inner.store.mark_unsent(key, self.now());
+            return Err(LinkError::Disconnected);
+        }
         let host = self.clone();
         let out_key = key.to_string();
         let payload_digest = approval_digest_in_params(params);
@@ -4574,6 +4583,17 @@ impl Host {
                 waiting = true;
                 continue;
             }
+            match self.may_resend(key) {
+                Say::Act => {}
+                Say::Wait => {
+                    waiting = true;
+                    continue;
+                }
+                Say::Done => {
+                    handled += 1;
+                    continue;
+                }
+            }
             handled += 1;
             let why = self.too_late_to_resend(rec, now).or_else(|| {
                 (!rec.supports_idempotency).then_some("the sense cannot confirm a resend")
@@ -4643,6 +4663,16 @@ impl Host {
                     );
                     continue;
                 };
+                match self.may_resend(&eff.idempotency_key) {
+                    Say::Done => continue,
+                    // The sweep looks again.
+                    Say::Wait if matches!(eff.decision, RecoveryDecision::RetrySameKey) => {
+                        self.inner.replays.request_sweep();
+                        self.start_replay_thread();
+                        continue;
+                    }
+                    _ => {}
+                }
                 if matches!(eff.decision, RecoveryDecision::Unknown) {
                     self.alert(
                         "outbound_unknown",
@@ -4721,6 +4751,14 @@ impl Host {
                 .now()
                 .saturating_sub(self.inner.config.turn_replay_window_ms);
             for t in turns.replay {
+                // It waits for the others' word ([`Self::judge`]), when there is any to be had.
+                if self.inner.copies.get().is_none()
+                    && store.elsewhere()(t.machine_id.as_deref())
+                    && !ouro_arc::HEARD_BY_EVERY_COPY.contains(&sense_id)
+                {
+                    let _ = store.fail_turn(&t.inbound_key, "another machine is answering it", 0);
+                    continue;
+                }
                 if self.is_stale_unanswered(&t, stale_before) {
                     let _ = store.fail_turn(&t.inbound_key, STALE_TURN_REASON, 0);
                     self.alert("turn_abandoned", &t.inbound_key, STALE_TURN_REASON);
@@ -4812,6 +4850,9 @@ impl Host {
             burst: None,
             at: Instant::now(),
             bound_approval,
+            came_from: t
+                .machine_id
+                .filter(|id| self.inner.store.elsewhere()(Some(id))),
         })
     }
 
@@ -5141,6 +5182,40 @@ impl Host {
             },
         )
         .map_err(|e| ActionError::Send(request_id.into(), e.to_string()))
+    }
+
+    /// Hangs up `call_id` once the other side has heard `last_words` and anything still being
+    /// said, however long that takes. `false` when they had already hung up.
+    pub fn end_call(
+        &self,
+        sense_id: &str,
+        call_id: &str,
+        last_words: &str,
+        reason: &str,
+    ) -> Result<bool, String> {
+        let link = self.link_for(sense_id).map_err(|e| e.to_string())?;
+        let args = json!({"call_id": call_id, "last_words": last_words, "reason": reason});
+        let id = self
+            .request_action(sense_id, ActionName::VoiceEndCall, args)
+            .and_then(|id| self.decide_action(&id, Decision::Granted).map(|()| id))
+            .map_err(|e| e.to_string())?;
+        loop {
+            match self.wait_action_result(&id, Duration::from_secs(1)) {
+                Some(done) => {
+                    return match done.error {
+                        None => Ok(true),
+                        Some(e) if e.is_call_ended() => Ok(false),
+                        Some(e) => Err(e.message),
+                    };
+                }
+                None if link.is_open() => {}
+                None => {
+                    return Err(
+                        "The voice sense disconnected, so the line may still be open".into(),
+                    );
+                }
+            }
+        }
     }
 
     pub fn cancel_action(&self, request_id: &str) -> Result<(), ActionError> {

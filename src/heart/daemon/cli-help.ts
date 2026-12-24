@@ -420,9 +420,9 @@ export const COMMAND_REGISTRY: Record<string, CommandHelp & { category: CommandC
   },
   backup: {
     category: "Agents",
-    description: "List and check an ouro-v2 agent's backups",
-    usage: "ouro backup <list|verify>",
-    example: "ouro backup list",
+    description: "Back up an ouro-v2 agent's database while it runs, or list and check its backups",
+    usage: "ouro backup [--agent <name>] [--keep <n>] [--out <path>] [--json]",
+    example: "ouro backup --keep 14",
     subcommands: ["list", "verify"],
   },
   bundle: {
@@ -438,6 +438,69 @@ export const COMMAND_REGISTRY: Record<string, CommandHelp & { category: CommandC
     usage: "ouro ax usage [--agent <name>] [--days <n>] [--json]",
     example: "ouro ax usage --days 7",
     subcommands: ["usage"],
+  },
+  restart: {
+    category: "Lifecycle",
+    description: "Restart an ouro-v2 agent and its senses on the settings and program now on disk",
+    usage: "ouro restart [--agent <name>] [--json]",
+    example: "ouro restart",
+  },
+  cancel: {
+    category: "Lifecycle",
+    description: "Stop the turn an ouro-v2 agent is running in one session",
+    usage: "ouro cancel --session <id> [--agent <name>] [--json]",
+    example: "ouro cancel --session cli",
+  },
+  approvals: {
+    category: "Agents",
+    description: "List what an ouro-v2 agent waits for approval on, or decide one",
+    usage: "ouro approvals [--agent <name>] [--json]",
+    example: "ouro approvals",
+    subcommands: ["decide"],
+  },
+  models: {
+    category: "Agents",
+    description: "List the models an ouro-v2 agent can use, or move it to one after a test",
+    usage: "ouro models [--agent <name>] [--use <model>] [--lane outward|inner|both] [--provider <provider>] [--json]",
+    example: "ouro models --use claude-opus-5.7",
+  },
+  senses: {
+    category: "Agents",
+    description: "Show an ouro-v2 agent's senses, or pause and resume the notices it sends",
+    usage: "ouro senses [--agent <name>] [--pause | --resume] [--json]",
+    example: "ouro senses --pause",
+  },
+  "run-turn": {
+    category: "Agents",
+    description: "Send an ouro-v2 agent one message from a script and print its reply",
+    usage: "ouro run-turn --message <text> [--agent <name>] [--session <id>] [--inbound-key <key>] [--json]",
+    example: "ouro run-turn --message hello",
+  },
+  friction: {
+    category: "Agents",
+    description: "Record what got in an ouro-v2 agent's way",
+    usage: "ouro friction add",
+    example: "ouro friction add --component desk:disk-floor --severity high the sweep held its lock",
+    subcommands: ["add"],
+  },
+  db: {
+    category: "System",
+    description: "Shrink an ouro-v2 agent's database",
+    usage: "ouro db compact",
+    example: "ouro db compact --retain-days 30",
+    subcommands: ["compact"],
+  },
+  "migrate-arc": {
+    category: "System",
+    description: "Bring an agent's v1 records into ouro-v2",
+    usage: "ouro migrate-arc [--agent <name>] [--export [--prune-stale]] [--json]",
+    example: "ouro migrate-arc",
+  },
+  "connect-messages": {
+    category: "System",
+    description: "Let ouro-v2 agents on this Mac read its iMessage and SMS chats",
+    usage: "ouro connect-messages [--json]",
+    example: "ouro connect-messages",
   },
   gateway: {
     category: "System",
@@ -492,6 +555,16 @@ export const COMMAND_REGISTRY: Record<string, CommandHelp & { category: CommandC
 
 const SUBCOMMAND_HELP: Record<string, CommandHelp> = {
   ...mailboxHelp().commands,
+  "friction add": {
+    description: "Record something that got in an ouro-v2 agent's way; repeats join the first report",
+    usage: "ouro friction add --component <what> --severity low|medium|high|critical [--agent <name>] <what got in the way>",
+    example: "ouro friction add --component desk:disk-floor --severity high the sweep held its lock",
+  },
+  "db compact": {
+    description: "Remove an ouro-v2 agent's old activity records for good and give the disk space back; keeps 30 days unless --retain-days says otherwise",
+    usage: "ouro db compact [--agent <name>] [--retain-days <n>] [--max-rows <n>] [--json]",
+    example: "ouro db compact --retain-days 30",
+  },
   "memory search": {
     description: "Search what an ouro-v2 agent remembers, newest first",
     usage: "ouro memory search [--agent <name>] <words> [--kind <kind>] [--limit <n>] [--json]",

@@ -5,11 +5,12 @@
 //! so every copy hears the same message. Those are held here until this copy knows it is the one
 //! to answer: at once when it is alone or first in line, later when the copies ahead of it stay
 //! silent, never when another copy has answered.
+//!
+//! A message a machine was answering when its database was copied is held the same way: it is
+//! that machine's while its sense is connected there, and moves here with the sense.
 
 use super::*;
-
-/// Senses whose account several machines can read at once.
-const HEARD_BY_EVERY_COPY: [&str; 2] = ["imessage", "mail"];
+use ouro_arc::HEARD_BY_EVERY_COPY;
 
 /// How often held messages are judged again.
 const JUDGE_EVERY: Duration = Duration::from_secs(2);
@@ -34,9 +35,13 @@ pub trait Copies: Send + Sync {
     fn alone(&self) -> bool;
     /// Whether another copy did the work `key`.
     fn done(&self, key: &str) -> bool;
+    /// Whether another copy gave an answer to the message `key`: `Done` when it did, `Wait` while
+    /// its note can't be known yet, else `Act`.
+    fn given(&self, key: &str) -> Say;
     /// Who does the work `key` in `chat`. Once it is `Act`, the other copies are told this one
-    /// is on it. Only copies with `sense` connected come first.
-    fn say(&self, key: &str, chat: &str, sense: Option<&str>) -> Say;
+    /// is on it. Only copies with `sense` connected come first. A message that came in on the
+    /// machine `home` is that machine's while `sense` is connected there.
+    fn say(&self, key: &str, chat: &str, sense: &str, home: Option<&str>) -> Say;
     /// Whether every other copy that is up has said since `since_ms` what it is on, and none is
     /// on the work `key`.
     fn nobody_on(&self, key: &str, since_ms: u64) -> bool;
@@ -51,8 +56,9 @@ impl Host {
     /// Admits a job now, or holds it while another copy may be the one to answer it.
     pub(super) fn enqueue(&self, job: Job) {
         let held = self.inner.copies.get().filter(|copies| {
-            HEARD_BY_EVERY_COPY.contains(&job.sense_id.as_str())
-                && (!copies.alone() || !lock(&self.inner.held).is_empty())
+            job.came_from.is_some()
+                || HEARD_BY_EVERY_COPY.contains(&job.sense_id.as_str())
+                    && (!copies.alone() || !lock(&self.inner.held).is_empty())
         });
         let Some(copies) = held else {
             return self.start(job);
@@ -117,7 +123,30 @@ impl Host {
                 let _ = self.inner.store.settle_owed(&m.inbound_key, self.now());
             }
         }
-        copies.say(&job.key, chat, Some(&job.sense_id))
+        copies.say(&job.key, chat, &job.sense_id, job.came_from.as_deref())
+    }
+
+    /// Whether the unconfirmed answer `key` may be sent again: not once another copy has answered
+    /// its message, which settles it.
+    pub(super) fn may_resend(&self, key: &str) -> Say {
+        let turn = key.strip_prefix("out:").and_then(|k| {
+            let k = k.strip_suffix(":whole").unwrap_or(k);
+            Some(k.rsplit_once(':')?.0)
+        });
+        let (Some(turn), Some(copies)) = (turn, self.inner.copies.get()) else {
+            return Say::Act;
+        };
+        let say = copies.given(turn);
+        if say == Say::Done {
+            let _ = self.inner.store.quarantine_side_effect(key, self.now());
+            let _ = self.inner.store.settle_owed(turn, self.now());
+            self.emit(
+                "answered_by_another_copy",
+                Level::Info,
+                &[("key", json!(turn))],
+            );
+        }
+        say
     }
 
     /// Whether another copy answered `job` while this one worked on it, asked just before the

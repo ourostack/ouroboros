@@ -6,7 +6,7 @@ use ouro_sense_sdk::testing::MockHost;
 use ouro_sense_sdk::{
     Frame, Limits, NullSink, OutboundKind, OutboundParams, RpcError, code, method, now_ms,
 };
-use sense_mail::adapters::{MailAdapter, MailOutboundRequest, MailPollItem};
+use sense_mail::adapters::{MailAdapter, MailOutboundRequest, MailPoll, MailPollItem};
 use sense_mail::contract::{
     MailAuthenticationState, MailAuthenticationSummary, MailAutonomyPolicy, MailAutonomyRateLimit,
     MailCompartmentKind, MailPlacement, MailSenderPolicyAction, MailSenderPolicyMatch,
@@ -41,14 +41,29 @@ impl MailAdapter for FlakyMail {
         "flaky"
     }
 
-    fn poll_inbound(&self) -> Result<Vec<MailPollItem>, RpcError> {
+    fn poll_inbound(&self) -> Result<MailPoll, RpcError> {
         if self.fail_reads.load(Ordering::SeqCst) {
             return Err(RpcError::new(
                 code::RETRYABLE,
                 format!("GET /mail?token={API_TOKEN} answered 401 (Bearer {API_TOKEN})"),
             ));
         }
-        Ok(self.inbox.lock().unwrap().clone())
+        Ok(MailPoll {
+            messages: self.inbox.lock().unwrap().clone(),
+            sender_policies: vec![MailSenderPolicyRecord {
+                schema_version: 1,
+                policy_id: "allow-friend".into(),
+                agent_id: "assistant".into(),
+                scope: "native".into(),
+                matcher: MailSenderPolicyMatch {
+                    kind: SenderPolicyMatchKind::Email,
+                    value: FRIEND.into(),
+                },
+                action: MailSenderPolicyAction::Allow,
+                reason: "known".into(),
+                created_at: "2026-12-08T00:00:00Z".into(),
+            }],
+        })
     }
 
     fn send_outbound(&self, req: &MailOutboundRequest) -> Result<String, RpcError> {
@@ -107,19 +122,6 @@ fn config() -> MailSenseConfig {
             default_placement: MailPlacement::Screener,
             source: None,
         },
-        sender_policies: vec![MailSenderPolicyRecord {
-            schema_version: 1,
-            policy_id: "allow-friend".into(),
-            agent_id: "assistant".into(),
-            scope: "native".into(),
-            matcher: MailSenderPolicyMatch {
-                kind: SenderPolicyMatchKind::Email,
-                value: FRIEND.into(),
-            },
-            action: MailSenderPolicyAction::Allow,
-            reason: "known".into(),
-            created_at: "2026-12-08T00:00:00Z".into(),
-        }],
         private_keys: BTreeMap::new(),
         autonomy_policy: Some(MailAutonomyPolicy {
             schema_version: 1,

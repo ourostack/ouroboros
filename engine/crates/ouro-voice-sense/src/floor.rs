@@ -127,8 +127,6 @@ pub enum TranscriptionFailureOutcome {
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct HangupTeardown {
-    pub call_id: String,
-    pub reason: String,
     /// Any in-flight response that must be cancelled immediately upon hangup.
     pub cancel_frame: Option<Value>,
     pub twilio_clear_frame: Option<Value>,
@@ -474,7 +472,7 @@ impl VoiceFloorController {
 
     /// Deterministic immediate hangup teardown: cancels active/pending speech at once and
     /// transitions to terminal with zero 7.5 s fallback wait timer.
-    pub fn request_hangup(&mut self, reason: &str) -> HangupTeardown {
+    pub fn request_hangup(&mut self) -> HangupTeardown {
         self.hangup_requested = true;
         self.terminal = true;
         self.owner = VoiceFloorOwner::Terminal;
@@ -488,8 +486,6 @@ impl VoiceFloorController {
             .map(|id| realtime_response_cancel_frame(Some(id)));
         let twilio_clear_frame = self.stream_sid.as_deref().map(twilio_clear_frame);
         HangupTeardown {
-            call_id: self.call_id.clone(),
-            reason: reason.into(),
             cancel_frame,
             twilio_clear_frame,
         }

@@ -378,9 +378,8 @@ All first-party and third-party senses run out-of-process and communicate with `
   - real `response.cancel` barge-in with calibrated speech-energy thresholds (preventing weak noise from cancelling replies while letting real caller speech interrupt cleanly);
   - automatic Realtime/SIP socket reconnect and audio buffering without dropping active calls;
   - explicit PSTN caller-ID trust ceiling owned by the host per transport (caller ID alone never grants `friend` or `family` trust, and the plugin cannot raise it); which tools a caller's turn may use is the host policy engine's call, by trust tier, not a second voice-only list;
-  - `voice_pass` and `voice_send_dtmf` call-control tools, carried by the typed `sense.action.*` request, result, cancellation, and authorization frames, plus `transcription.failed` handling, and deterministic `voice_end_call` teardown (eliminating the 7.5 s fallback wait);
-  - authenticated per-call media serving (eliminating unauthenticated `handleAudio` file reads); v2 never fetches audio from a URL, so v1's URL-audio fetcher has no successor;
-  - automatic post-call transcript summarization into `desk/_record/` and `arc/`.
+  - `voice_pass` and `voice_send_dtmf` call-control tools, carried by the typed `sense.action.*` request, result, cancellation, and authorization frames, plus `transcription.failed` handling, and `voice_end_call`, which hangs up as soon as the caller has heard the agent's last words (eliminating the 7.5 s fallback wait);
+  - authenticated per-call media serving (eliminating unauthenticated `handleAudio` file reads); v2 never fetches audio from a URL, so v1's URL-audio fetcher has no successor.
 
 ### First-party sense plugins and ecosystem boundaries
 

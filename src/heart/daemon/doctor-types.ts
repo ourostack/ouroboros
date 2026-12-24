@@ -6,6 +6,7 @@
  */
 
 import type { RsvpCutoverDeps } from "../../rsvp/cutover"
+import type { MacUpdates } from "../versioning/mac-updates"
 import type { HostedMailIndexAuthorityObservation } from "../../mailroom/blob-store"
 
 export type HostedMailAuthorityProbeResult =
@@ -89,6 +90,8 @@ export interface DoctorDeps {
    * even when `ouro doctor` runs as someone else. `user` is null when that account isn't this process's.
    */
   daemonAccount?: () => { running: boolean; user: string | null; uid: number }
+  /** What keeps `ouro` up to date by itself on this Mac; null elsewhere. */
+  macUpdates?: () => MacUpdates | null
   /** A macOS account's uid, or null when there is none; defaults to `id -u`. */
   accountUid?: (username: string) => number | null
   /** Optional mutation-free hosted index authority probe used by Mailroom diagnostics. */

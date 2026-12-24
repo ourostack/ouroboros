@@ -1,0 +1,1 @@
+The Butler's image, installer and Unraid template now come only from [ourostack/butler](https://github.com/ourostack/butler/releases). Ouroboros releases no longer build or attach them; the images already published under `ghcr.io/ourostack/ouroboros-butler` stay where they are.

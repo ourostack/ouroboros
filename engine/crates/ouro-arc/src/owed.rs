@@ -7,7 +7,9 @@
 //! later turn in the same chat finished with an answer. A message that joined a running turn
 //! ([`ArcStore::join_turn`]) shares that turn's answer. A later speaking turn counts as answering what came before,
 //! because the sense host shows a chat's owed messages to every turn it runs there. Only turns
-//! received since a cut-off are read, so an old failure never haunts a chat forever.
+//! received since a cut-off are read, so an old failure never haunts a chat forever. A message
+//! that another machine took in is owed there ([`ArcStore::elsewhere`]), unless every copy hears
+//! it ([`HEARD_BY_EVERY_COPY`]).
 //!
 //! This is the one definition the sense host's replay, its recovery brief and the owner's turn
 //! context all read.
@@ -24,6 +26,10 @@ pub const OWED_REPLAY_PREFIX: &str = "owed:";
 
 /// Why a message is owed though its turn answered: part of the answer may not have arrived.
 pub const REPLY_UNCONFIRMED: &str = "the reply was sent and may not have arrived";
+
+/// Senses whose account several machines can read at once, so every copy of the agent hears the
+/// same message and the copies settle between them which one answers.
+pub const HEARD_BY_EVERY_COPY: [&str; 2] = ["imessage", "mail"];
 
 /// The flag that marks a failed turn as settled by an answer from its recovery turn.
 pub(crate) fn settled_flag(inbound_key: &str) -> String {
@@ -92,7 +98,7 @@ turns AS (
 chat AS (
   SELECT i.seq, i.idempotency_key AS k, i.transport AS tr,
          json_extract(i.payload, '$.params.conversation_id') AS conv,
-         i.payload, i.received_at_ms AS at, t.status, t.last_error, t.attempts,
+         i.payload, i.received_at_ms AS at, t.status, t.last_error, t.attempts, t.machine_id,
          EXISTS (SELECT 1 FROM control_flags f
                  WHERE f.name = 'owed-settled:' || i.idempotency_key AND f.value = 1) AS settled,
          EXISTS (SELECT 1 FROM side_effect_journal j
@@ -123,7 +129,8 @@ answered AS (
          AND (words OR substr(k, 1, 5) = 'owed:'))))
   GROUP BY tr, conv
 )
-SELECT c.k, c.tr, c.conv, c.payload, c.at, CASE WHEN c.lost THEN ?2 ELSE c.last_error END FROM chat c
+SELECT c.k, c.tr, c.conv, c.payload, c.at, CASE WHEN c.lost THEN ?2 ELSE c.last_error END, c.machine_id
+FROM chat c
 LEFT JOIN answered a ON a.tr = c.tr AND a.conv IS c.conv
 WHERE substr(c.k, 1, 5) <> 'owed:' AND c.words AND c.conv IS NOT NULL
   AND (c.status = 'abandoned' OR (c.status = 'completed' AND (c.lost OR c.last_error IS NOT NULL)))
@@ -136,6 +143,7 @@ impl ArcStore {
     /// oldest owed message arrived.
     pub fn owed_inbound(&self, since_ms: u64) -> Result<Vec<OwedChat>> {
         let since = to_i64(since_ms, "since_ms")?;
+        let elsewhere = self.elsewhere();
         self.transaction(|tx| {
             let mut stmt = tx.conn().prepare(OWED_SQL)?;
             let rows = stmt
@@ -147,15 +155,23 @@ impl ArcStore {
                         r.get::<_, String>(3)?,
                         r.get::<_, i64>(4)?,
                         r.get::<_, Option<String>>(5)?,
+                        r.get::<_, Option<String>>(6)?,
                     ))
                 })?
                 .collect::<std::result::Result<Vec<_>, _>>()?;
             let mut chats: Vec<OwedChat> = Vec::new();
-            for (key, transport, conversation_id, payload, at, last_error) in rows {
+            for (key, transport, conversation_id, payload, at, last_error, machine) in rows {
+                // A payload SQLite holds as valid JSON parses; an odd one is kept as null.
+                let payload: Value = serde_json::from_str(&payload).unwrap_or(Value::Null);
+                let heard_here = payload["sense_id"]
+                    .as_str()
+                    .is_some_and(|sense| HEARD_BY_EVERY_COPY.contains(&sense));
+                if elsewhere(machine.as_deref()) && !heard_here {
+                    continue;
+                }
                 let message = OwedMessage {
                     inbound_key: key,
-                    // A payload SQLite holds as valid JSON parses; an odd one is kept as null.
-                    payload: serde_json::from_str(&payload).unwrap_or(Value::Null),
+                    payload,
                     received_at_ms: u64::try_from(at).unwrap_or(0),
                     last_error,
                 };
@@ -221,7 +237,7 @@ impl ArcStore {
     }
 
     /// Forgets what was recorded before `before_ms` about how messages were answered: which turn
-    /// each joined, and which were settled or left unanswered. Nothing reads it once a message is
+    /// each joined, which were settled or left unanswered, and which answers never left. Nothing reads it once a message is
     /// older than the window for owed ones. Returns how many records it dropped.
     pub fn forget_answers(&self, before_ms: u64) -> Result<usize> {
         let before = to_i64(before_ms, "before_ms")?;
@@ -230,7 +246,8 @@ impl ArcStore {
                 "DELETE FROM control_flags WHERE changed_at_ms < ?1 AND (\
                  (name > 'joined:' AND name < 'joined;') \
                  OR (name > 'owed-settled:' AND name < 'owed-settled;') \
-                 OR (name > 'unanswered:' AND name < 'unanswered;'))",
+                 OR (name > 'unanswered:' AND name < 'unanswered;') \
+                 OR (name > 'unsent:' AND name < 'unsent;'))",
                 params![before],
             )?)
         })

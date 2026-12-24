@@ -38,7 +38,7 @@ export const PARSER_FLAGS: readonly string[] = [
 ];
 
 /** The error codes the gate raises, as the commands' Ouro AX cards name them. */
-export type GateRefusal = "unknown-flag" | "extra-words" | "needs-why";
+export type GateRefusal = "unknown-flag" | "extra-words" | "needs-why" | "needs-approval";
 
 export type GateResult =
   | { kind: "pass"; args: string[] }
@@ -69,7 +69,10 @@ function usageLinesFor(name: string): string[] {
 function shapeOf(declaration: CliCommandDeclaration): CommandShape {
   const flags = new Map<string, boolean>();
   let positionals = 0;
+  // An ouro-v2 command passes on only its own flags, so `approvals` doesn't take those of `approvals decide`.
+  const longer = declaration.v2 ? CLI_COMMANDS.filter(({ name }) => name.startsWith(`${declaration.name} `)) : [];
   for (const line of usageLinesFor(declaration.name)) {
+    if (longer.some(({ name }) => line.startsWith(`  ouro ${name} `))) continue;
     for (const match of line.matchAll(/(?<![\w-])(--[a-z][\w-]*)( <[^>]+>)?/g)) flags.set(match[1]!, Boolean(match[2]));
     const bare = line.replace(/\[[^\]]*\]/g, " ").replace(/(?<![\w-])--[a-z][\w-]*( <[^>]+>)?/g, " ");
     const after = bare.split(/\s+/).filter((token) => token.startsWith("<") && !token.includes("|"));
@@ -156,7 +159,11 @@ function refuseUnknownV2Flag(name: string, rest: string[], flags: Map<string, bo
   const known = [...new Set(["--agent", "--bundle", "--json", "--help", ...flags.keys()])];
   for (const token of rest) {
     const flag = token.split("=")[0]!;
-    if (flag.startsWith("--") && !known.includes(flag)) return refuseFlag(name, flag, known);
+    if (!flag.startsWith("--") || known.includes(flag)) continue;
+    const longer = SHAPES.find((shape) => shape.declaration.name.startsWith(`${name} `) && shape.flags.has(flag));
+    return longer
+      ? refuse(name, "unknown-flag", `Unknown flag ${flag} for "ouro ${name}". Fix: run \`ouro ${longer.declaration.name}\`, which takes it.`)
+      : refuseFlag(name, flag, known);
   }
   return null;
 }
@@ -168,8 +175,11 @@ export function gateCommandArgs(args: string[]): GateResult {
   const { shape, rest } = match;
   const { declaration, flags } = shape;
   const name = declaration.name;
-  if (declaration.v2) return refuseUnknownV2Flag(name, rest, flags) ?? { kind: "pass", args };
   const others = declaration.effect === "others";
+  if (declaration.v2) {
+    const refused = refuseUnknownV2Flag(name, rest, flags);
+    if (refused || !others) return refused ?? { kind: "pass", args };
+  }
   const known = [...new Set([...PARSER_FLAGS, ...GLOBAL_FLAGS, ...flags.keys()])];
 
   if (others && rest.includes("--help")) {
@@ -186,15 +196,14 @@ export function gateCommandArgs(args: string[]): GateResult {
     return { kind: "help", text };
   }
 
-  for (let index = 0; index < rest.length; index++) {
-    const token = rest[index]!;
+  for (const token of declaration.v2 ? [] : rest) {
     if (!token.startsWith("--")) continue;
-    if (known.includes(token)) continue;
+    if (known.includes(token) || (others && whyFlag(token))) continue;
     return refuseFlag(name, token, known);
   }
 
   if (others) {
-    const valued = new Set([...GLOBAL_VALUE_FLAGS, ...[...flags].filter(([, takes]) => takes).map(([flag]) => flag)]);
+    const valued = new Set([...GLOBAL_VALUE_FLAGS, "--bundle", ...[...flags].filter(([, takes]) => takes).map(([flag]) => flag)]);
     let extra = 0;
     for (let index = 0; index < rest.length; index++) {
       const token = rest[index]!;
@@ -211,30 +220,51 @@ export function gateCommandArgs(args: string[]): GateResult {
         `"ouro ${name}" takes no words after its command. Fix: run \`ouro ${name} --help\` and drop the extra words.`,
       );
     }
-    if (!rest.includes("--why") && !rest.includes("--why-file")) {
+    if (!givesReason(rest)) {
       return refuse(
         name,
         "needs-why",
         `ouro ${name} needs --why: other people will see this, so say who asked you and what they said. Fix: add --why "<who asked you, and what they said>" to the command.`,
       );
     }
+    const missing = name === "approvals decide" ? ["--checkpoint", "--digest"].filter((flag) => !rest.some((token) => token.split("=")[0] === flag)) : [];
     if (rest.includes("--dry-run")) {
       const json = rest.includes("--json");
+      const again = missing.length > 0
+        ? `As typed it would be refused: it needs ${missing.join(" and ")}, which \`ouro approvals\` shows.`
+        : "Run it again without --dry-run to do it.";
       const text = json
-        ? JSON.stringify({ state: "preview", command: name, effect: declaration.effect, dryRun: true, summary: declaration.summary })
-        : `Would ${declaration.summary.replace(/\.$/, "").toLowerCase()}. Other people will see this when it runs; nothing was sent or changed. Run it again without --dry-run to do it.`;
+        ? JSON.stringify({ state: "preview", command: name, effect: declaration.effect, dryRun: true, summary: declaration.summary, ...(missing.length > 0 ? { missing } : {}) })
+        : `Would ${declaration.summary.replace(/\.$/, "").toLowerCase()}. Other people will see this when it runs; nothing was sent or changed. ${again}`;
       return { kind: "preview", text };
+    }
+    if (missing.length > 0) {
+      // ouro-v2 lists approvals when neither is given, which would look like a decision made.
+      return refuse(name, "needs-approval", `"ouro ${name}" needs --checkpoint and --digest; nothing was decided. Fix: run \`ouro approvals\`, which shows both for each waiting approval.`);
     }
   }
 
   return { kind: "pass", args: withoutWhy(args) };
 }
 
+const whyFlag = (token: string): boolean => /^--why(-file)?(=|$)/.test(token);
+
+/** The reason as its own word after `--why`, or null when the line has none there: a flag that comes next is the command's own. */
+const wordAfterWhy = (args: readonly string[], index: number): string | null => {
+  const next = args[index + 1];
+  return args[index]!.includes("=") || next === undefined || /^-\S/.test(next) ? null : next;
+};
+
+function givesReason(args: readonly string[]): boolean {
+  const flags = args.flatMap((token, index) => (whyFlag(token) ? [index] : []));
+  return flags.length > 0 && flags.every((index) => (wordAfterWhy(args, index) ?? args[index]!.split("=").slice(1).join("=")).trim() !== "");
+}
+
 function withoutWhy(args: string[]): string[] {
   const out: string[] = [];
   for (let index = 0; index < args.length; index++) {
-    if (args[index] === "--why" || args[index] === "--why-file") {
-      index++;
+    if (whyFlag(args[index]!)) {
+      if (wordAfterWhy(args, index) !== null) index++;
       continue;
     }
     out.push(args[index]!);

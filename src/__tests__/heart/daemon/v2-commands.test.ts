@@ -13,6 +13,9 @@ import { guardInvocation } from "../../../repertoire/guardrails"
 
 const V2_COMMANDS = DECLARED.filter((command) => command.v2)
 
+/** What a launchd job, a test or a one-off credential passes: ouro leaves these to `ouro-v2` itself. */
+const ONLY_OURO_V2 = ["replacing", "synthetic", "credential-stdin", "credential-file", "allow-env"]
+
 const roots: string[] = []
 const LANES = { version: 2, enabled: true, outward: { provider: "anthropic", model: "m" }, inner: { provider: "anthropic", model: "m" } }
 const VAULT = { vault: { email: "b@ouro.bot", serverUrl: "https://vault.ouroboros.bot" } }
@@ -67,6 +70,16 @@ describe("commands ouro-v2 does", () => {
     [["bundle", "inspect"], "bundle inspect"],
     [["backup", "list", "--json"], "backup list"],
     [["backup", "verify", "a b.db"], "backup verify"],
+    [["backup", "--keep", "14"], "backup"],
+    [["restart", "--json"], "restart"],
+    [["cancel", "--session", "cli"], "cancel"],
+    [["models", "--use", "m", "--lane", "inner"], "models"],
+    [["senses", "--pause"], "senses"],
+    [["approvals", "--json"], "approvals"],
+    [["run-turn", "--message", "say --agent", "--session", "s"], "run-turn"],
+    [["friction", "add", "--component", "c", "--severity", "low", "it", "stuck"], "friction add"],
+    [["db", "compact", "--retain-days", "9"], "db compact"],
+    [["migrate-arc", "--export"], "migrate-arc"],
   ])("passes %j on with the only v2 agent's bundle and prints nothing itself", async (args, name) => {
     const bundlesRoot = home({ butler: "v1", slugger: "v2" })
     const { deps, run } = cli(bundlesRoot)
@@ -95,6 +108,25 @@ describe("commands ouro-v2 does", () => {
     await run("sessions", "--bundle", "/x/a.ouro")
     await run("sessions", "--bundle=/x/a.ouro")
     expect(deps.runV2Command.mock.calls.map(([, args]) => args)).toEqual([["sessions", "--bundle", "/x/a.ouro"], ["sessions", "--bundle=/x/a.ouro"]])
+  })
+
+  it("sets up this Mac's messages without asking for an agent", async () => {
+    const { deps, run } = cli(home({ a: "v2", b: "v2" }))
+    await run("connect-messages", "--json")
+    expect(deps.runV2Command.mock.calls).toEqual([["connect-messages", ["connect-messages", "--json"]]])
+  })
+
+  it.each([["models", "config models"], ["run-turn", "msg"], ["friction add", "desk friction add"], ["sessions", "session list"]])("names the v1 command that does the job of %s, and ouro has it", async (name, instead) => {
+    const args = name.split(" ")
+    const refusal = await cli(home({ butler: "v1" })).run(...args, "--agent", "butler").catch((error: unknown) => error)
+    expect(refusal).toMatchObject({ code: "needs-v2", message: expect.stringContaining(`For butler, run: ouro ${instead} `) })
+    await expect(cli(home({ butler: "v1" })).run(...args)).rejects.toMatchObject({ code: "no-agent", message: expect.stringMatching(new RegExp(`run: ouro ${instead} .*<name>$`)) })
+    // The line it names is one ouro takes, for that agent.
+    const line = [...(refusal as Error).message.split("run: ouro ")[1]!.matchAll(/"([^"]*)"|(\S+)/g)].map(([, quoted, bare]) => quoted ?? bare!)
+    const gated = gateCommandArgs(line)
+    expect(gated).toMatchObject({ kind: "pass" })
+    expect(JSON.stringify(parseOuroCommand((gated as { args: string[] }).args))).toContain('"butler"')
+    expect(CLI_COMMANDS.map((command) => command.name)).toContain(instead)
   })
 
   it("exits as ouro-v2 did", async () => {
@@ -163,8 +195,8 @@ describe("commands ouro-v2 does", () => {
 
   it.each([
     [["memory"], "Usage: ouro memory search"],
-    [["backup", "--agent", "slugger"], "Usage: ouro backup list"],
-    [["backup", "restore"], "Usage: ouro backup list --agent <name> | ouro backup verify <file>"],
+    [["friction"], "Usage: ouro friction add"],
+    [["db", "migrate"], "Usage: ouro db compact"],
     [["ax"], "Usage: ouro ax usage"],
     [["bundle"], "Usage: ouro bundle inspect"],
   ])("names the subcommands for %j", async (args, text) => {
@@ -197,7 +229,7 @@ describe("commands ouro-v2 does", () => {
     await expect(run("ax", "--agent=a", "--agent=b")).rejects.toThrow("--agent")
   })
 
-  it("keeps an acquaintance from having an agent read these out, however the agent's name is quoted", () => {
+  it("keeps an acquaintance from having an agent run these, however the agent's name is quoted", () => {
     const allowed = (command: string, trustLevel: "acquaintance" | "friend") =>
       guardInvocation("shell", { command }, { readPaths: new Set(), trustLevel }).allowed
     for (const line of [...V2_COMMANDS.map(({ name }) => `ouro ${name}`), "ouro --agent slugger sessions", "ouro --agent a\\ whoami sessions --agent slugger", "ouro --agent 'a versions' memory search password", "ouro --agent --agent sessions whoami", "ouro --agent a\u00a0whoami sessions --agent slugger"]) {
@@ -212,21 +244,52 @@ describe("commands ouro-v2 does", () => {
     await expect(run("backup", "list", "--nonsense")).rejects.toThrow(/Unknown flag --nonsense .*ouro backup list --help/)
   })
 
+  it("decides an approval only with a reason, which it keeps from ouro-v2", async () => {
+    const bundlesRoot = home({ slugger: "v2" })
+    const { deps, run } = cli(bundlesRoot)
+    const line = ["approvals", "decide", "--checkpoint", "c", "--digest", "d", "--deny"]
+    await expect(run(...line)).rejects.toThrow("needs-why")
+    await expect(run(...line, "--why", "Ari said no", "--dry-run")).rejects.toThrow(/preview.*nothing was sent/)
+    // A flag after a bare --why is the command's own: losing --deny would approve.
+    for (const why of [["--why"], ["--why", "--deny"], ["--why", "-deny"], ["--why", " "], ["--why="], ["--why", "Ari said no", "--why"]]) {
+      await expect(run(...line.slice(0, -1), ...why)).rejects.toThrow("needs-why")
+    }
+    for (const missing of [line.slice(0, 2), line.slice(0, 4), [...line.slice(0, 2), "--digest=d"]]) {
+      await expect(run(...missing, "--why", "x")).rejects.toThrow(/nothing was decided. Fix: run `ouro approvals`/)
+      const previewOf = (...flags: string[]) => gateCommandArgs([...missing, "--why", "x", "--dry-run", ...flags])
+      expect(previewOf()).toMatchObject({ kind: "preview", text: expect.stringMatching(/nothing was sent or changed\. As typed it would be refused: it needs .*--(checkpoint|digest)/) })
+      expect(previewOf("--json")).toMatchObject({ kind: "preview", text: expect.stringContaining('"missing":["--') })
+    }
+    await expect(run("approvals", "--checkpoint", "c")).rejects.toThrow("run `ouro approvals decide`, which takes it")
+    expect(deps.runV2Command).not.toHaveBeenCalled()
+    await run(...line, "--why", "Ari said no")
+    expect(deps.runV2Command.mock.calls).toEqual([["approvals decide", ["approvals", "--checkpoint", "c", "--digest", "d", "--deny", "--bundle", path.join(bundlesRoot, "slugger.ouro")]]])
+    await run("approvals", "--agent", "slugger", ...line.slice(1), "--why=Ari said no")
+    expect(deps.runV2Command.mock.calls[1]).toEqual(deps.runV2Command.mock.calls[0])
+    await run(...line, "--why", "Ari said no", "--lane", "inner", "--trust", "friend", "--session=s", "--bundle", "/b")
+    expect(deps.runV2Command).toHaveBeenLastCalledWith("approvals decide", ["approvals", ...line.slice(2), "--lane", "inner", "--trust", "friend", "--session=s", "--bundle", "/b"])
+  })
+
   it("matches ouro-v2's own command table", () => {
     const table = fs.readFileSync(path.join(__dirname, "../../../../engine/crates/ouro-cli/src/lib.rs"), "utf-8")
-    for (const { name } of V2_COMMANDS) {
-      const start = table.indexOf(`        name: "${name}",\n`)
+    for (const { name, readOnly, v2 } of V2_COMMANDS) {
+      // ouro lists and decides approvals with two commands, ouro-v2 with one.
+      const start = table.indexOf(`        name: "${name === "approvals decide" ? "approvals" : name}",\n`)
       expect(start, `ouro-v2 has no ${name}`).toBeGreaterThan(-1)
       const entry = table.slice(start, table.indexOf("\n    },\n", start))
-      expect(entry, name).toContain("read_only: true")
-      expect(entry, name).toMatch(/flags: &\[\s*BUNDLE/)
+      if (name !== "approvals") expect(entry, name).toContain(`read_only: ${readOnly === true}`)
+      if (v2 === "machine") expect(entry, name).toContain("flags: &[],")
+      else expect(entry, name).toMatch(/flags: &\[\s*BUNDLE/)
+      if (name === "approvals") continue
       const flags = entry.slice(entry.indexOf("flags: &["), entry.indexOf("refusals:"))
       const shared = [...flags.matchAll(/\b([A-Z][A-Z_]+),/g)].flatMap(([, constant]) => new RegExp(`const ${constant}: Flag =[^"]*"([^"]+)"`).exec(table)?.[1] ?? [])
       const own = [...flags.matchAll(/Flag::\w+\(\s*"([^"]+)"/g)].map(([, flag]) => flag)
       for (const flag of [...shared, ...own]) {
-        expect(gateCommandArgs([...name.split(" "), `--${flag}`], false).kind, `ouro ${name} refuses --${flag}, which ouro-v2 takes`).toBe("pass")
+        const expected = ONLY_OURO_V2.includes(flag) ? "refuse" : "pass"
+        expect(gateCommandArgs([...name.split(" "), `--${flag}=x`, ...(name === "approvals decide" ? ["--checkpoint=c", "--digest=d", "--why", "x"] : [])]).kind, `ouro ${name} --${flag}`).toBe(expected)
       }
     }
+    expect(V2_COMMANDS.filter(({ name }) => parseOuroCommand([...name.split(" "), "x"]).kind === "v2.read").map(({ name }) => name)).toEqual(V2_COMMANDS.filter(({ readOnly }) => readOnly).map(({ name }) => name))
     expect(DECLARED.every((command) => CLI_COMMANDS.includes(command))).toBe(true)
   })
 })

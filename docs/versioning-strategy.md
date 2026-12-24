@@ -22,7 +22,7 @@ It is the main answer to "what runtime am I running?"
 
 ### Release numbering
 
-Pull requests never set the version. The release job on `main` (`publish` in `.github/workflows/coverage.yml`, and `container-publish.yml` for the image) runs `scripts/release-version.cjs`, which works it out from npm and main's history:
+Pull requests never set the version. The release job on `main` (`publish` in `.github/workflows/coverage.yml`) runs `scripts/release-version.cjs`, which works it out from npm and main's history:
 
 - Counting starts at npm's last release: the newest published version whose commit (npm's `gitHead`, or its `v<version>` tag) was on main's first-parent line before this push. Numbers already on npm never change, whatever later edits do to the rules below.
 - After it, every first-parent commit that releases something takes the next number in order (`0.1.0-alpha.N`, then `N+1`). A commit releases something when it changes shipped source, scripts, skills, the Unraid deploy files, `package.json`, the lockfiles, `SerpentGuide.ouro/`, `RepairGuide.ouro/`, `assets/` or the `ouro.bot` wrapper, or adds or edits a change note. A commit that changes only docs, tests or workflows, or only removes change notes, publishes nothing.
@@ -33,7 +33,7 @@ Pull requests never set the version. The release job on `main` (`publish` in `.g
 
 The job writes the version into `package.json`, both lockfiles, `packages/ouro.bot/package.json` and the Sanctuary deploy files (`deploy/unraid/sanctuary.xml`, `deploy/unraid/sanctuary.ouro/bundle-meta.json`), and the entries into `changelog.json`, newest first, in its own checkout only. Nothing is committed back, so on `main` those files keep the version they were committed with; the published package and image carry the real one. The GitHub release attaches the written `sanctuary.xml`, and the template's `TemplateURL` points at `releases/latest/download/sanctuary.xml`, so Unraid always finds the newest image. Planning reads npm with two `npm view` calls (the version list, and every version's `gitHead` in one range query). The container job waits, for up to 90 minutes, until npm has published a version from this very commit, and tags the image with that version, so the image and the package always carry the same number; it writes the `changelog.json` npm published for that version, from its tarball, so the package, the image and the GitHub release carry the same changelog. The wait keeps asking through npm errors until its deadline. Each run waits on its own, so a failed npm publish only holds up its own image; the builds and the tagging run one at a time. Publishes run one at a time in push order, and a publish that finds a later version already on npm's `latest` publishes on `alpha` instead.
 
-A manual run of `container-publish.yml` rebuilds the image for main's head only, and only when npm published main's version from that very commit (npm's `gitHead`), so an image never carries code npm did not ship under its tag. `npm run butler:ship -- <version>` finds a release's commit the same way, then from its `v<version>` tag.
+`npm run butler:ship -- <version>` finds a release's commit from the one npm published it from (npm's `gitHead`), then from its `v<version>` tag.
 
 ### When npm refuses the publish (trusted publishing)
 
@@ -45,7 +45,7 @@ On the Mac that holds Slugger's vault, `node scripts/npm-trusted-publishers.cjs 
 
 1. Signs npm's CLI in as the owner. It uses a visible Edge window parked off screen, because npm's bot check stops headless browsers. The window keeps one Edge profile at `~/.ouro-cli/npm-trust-healer-profile`, so a passed bot check carries over to the next run; at the end it deletes npm's sign-in cookies from it. The CLI's npm config is throwaway, so nothing stays signed in.
 2. Runs the repair (`npm run release:trust:repair`), which replaces both packages' trusted publishers, approving npm's 2FA request with the key and ticking "skip 2FA for 5 minutes". It replaces even records that read correctly: twice npm refused a record that still listed `ourostack/ouroboros` `coverage.yml`, and a fresh one fixed it at once.
-3. Closes the issue. If no refused run is still waiting, it re-runs them. If npm still refuses, the check opens the issue again. The `container-publish.yml` run for that version waits for npm, up to 90 minutes, so re-run it too if it failed.
+3. Closes the issue. If no refused run is still waiting, it re-runs them. If npm still refuses, the check opens the issue again.
 
 If `heal` can't repair, it says why on the issue and tries again on its next run. It runs no more often than that because many sign-ins in a short time set off npm's bot check, which no agent solves; it then clears within about an hour. To repair now, run `node scripts/npm-trusted-publishers.cjs heal` on that Mac (add `--force` to replace the records with no alarm open). `npm run release:trust:repair` still works with a person approving: sign in first with `npx npm@11 login --auth-type=web` and send each printed link to the owner.
 

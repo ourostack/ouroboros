@@ -8,6 +8,7 @@ use crate::backoff::{
     load_side_effect_payload_with_approval, payload_kind_matches, validate_approval_identity,
 };
 use crate::error::{ArcError, Result};
+use crate::machine::remembered;
 use crate::store::{ArcStore, Tx};
 use crate::util::{day_from_ms, from_i64, to_i64};
 use rusqlite::{OptionalExtension, params, params_from_iter};
@@ -89,6 +90,8 @@ pub struct ReplayTurn {
     pub last_started_ms: Option<u64>,
     /// Why its last attempt failed. A turn that never failed was cut off, or never started.
     pub last_error: Option<String>,
+    /// The machine it last ran on, or came in on if it never ran ([`ArcStore::machine`]).
+    pub machine_id: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Default)]
@@ -128,6 +131,10 @@ pub struct RecentTurn {
     /// That call's own limit, from its start.
     #[serde(default)]
     pub limit_ms: u64,
+    /// Whether an answer of its may have reached the chat: `false` when each certainly never left
+    /// ([`ArcStore::mark_unsent`]), `None` when it gave none or its build doesn't say.
+    #[serde(default)]
+    pub went_out: Option<bool>,
 }
 
 fn recent_turns_sql() -> String {
@@ -145,7 +152,13 @@ SELECT i.idempotency_key,
          ELSE 'open'
        END,
        coalesce((SELECT b.generation FROM runtime_blobs b WHERE b.key =
-                 'session_history:' || json_extract(i.payload, '$.session')), 0)
+                 'session_history:' || json_extract(i.payload, '$.session')), 0),
+       (SELECT max(NOT (j.receipt IS NULL AND j.attempts = 1
+                        AND EXISTS (SELECT 1 FROM control_flags f
+                                    WHERE f.name = 'unsent:' || j.idempotency_key AND f.value = 1)))
+        FROM side_effect_journal j
+        WHERE j.idempotency_key > 'out:' || i.idempotency_key || ':'
+        AND j.idempotency_key < 'out:' || i.idempotency_key || ';')
 FROM inbound_journal i JOIN turn_attempts t ON t.inbound_key = i.idempotency_key
 WHERE i.received_at_ms >= ?1
 ORDER BY i.seq DESC LIMIT ?2"
@@ -412,9 +425,9 @@ impl ArcStore {
             if inserted == 1 {
                 let seq: i64 = c.last_insert_rowid();
                 c.execute(
-                    "INSERT INTO turn_attempts (inbound_key, attempts, status, generation) \
-                     VALUES (?1, 0, 'pending', 1)",
-                    params![ev.idempotency_key],
+                    "INSERT INTO turn_attempts (inbound_key, attempts, status, generation, machine_id) \
+                     VALUES (?1, 0, 'pending', 1, ?2)",
+                    params![ev.idempotency_key, remembered(tx)?],
                 )?;
                 return Ok(InboundOutcome::Fresh {
                     seq: from_i64(seq, "inbound_journal", ev.idempotency_key, "seq")?,
@@ -448,6 +461,7 @@ impl ArcStore {
                     trail: r.get::<_, i64>(4)?.unsigned_abs(),
                     call: 0,
                     limit_ms: 0,
+                    went_out: r.get(5)?,
                 })
             })?;
             Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
@@ -650,7 +664,7 @@ impl ArcStore {
         self.transaction(|tx| {
             let mut stmt = tx.conn().prepare(
                 "SELECT t.inbound_key, t.attempts, i.transport, i.payload, t.last_started_ms, \
-                 t.last_error \
+                 t.last_error, t.machine_id \
                  FROM turn_attempts t JOIN inbound_journal i ON i.idempotency_key = t.inbound_key \
                  WHERE t.status IN ('pending','running') ORDER BY i.seq",
             )?;
@@ -663,12 +677,14 @@ impl ArcStore {
                         r.get::<_, String>(3)?,
                         r.get::<_, Option<i64>>(4)?,
                         r.get::<_, Option<String>>(5)?,
+                        r.get::<_, Option<String>>(6)?,
                     ))
                 })?
                 .collect::<std::result::Result<Vec<_>, _>>()?;
             drop(stmt);
             let mut out = TurnRecovery::default();
-            for (key, attempts, transport, payload, last_started_ms, last_error) in rows {
+            for (key, attempts, transport, payload, last_started_ms, last_error, machine_id) in rows
+            {
                 let attempts =
                     u32::try_from(from_i64(attempts, "turn_attempts", &key, "attempts")?).map_err(
                         |_| corrupt("turn_attempts", &key, "attempts out of range".into()),
@@ -682,6 +698,7 @@ impl ArcStore {
                     attempts,
                     last_started_ms: last_started_ms.and_then(|v| u64::try_from(v).ok()),
                     last_error,
+                    machine_id,
                 };
                 if !claim(&turn) {
                     continue;
@@ -901,6 +918,12 @@ impl ArcStore {
             let payload = load_side_effect_payload_with_approval(tx, key)?;
             Ok((record, payload))
         })
+    }
+
+    /// Records that the first attempt at `key` certainly never left. It says nothing of a later
+    /// attempt.
+    pub fn mark_unsent(&self, key: &str, now_ms: u64) -> Result<()> {
+        self.set_flag(&format!("unsent:{key}"), true, now_ms)
     }
 
     /// Re-attempts a record left `attempted` using the identical key. Only targets that
@@ -1261,13 +1284,15 @@ fn set_turn(
         "UPDATE turn_attempts SET status = ?1, attempts = ?2, \
          last_started_ms = COALESCE(?3, last_started_ms), \
          last_error = CASE WHEN ?3 IS NULL THEN COALESCE(?4, last_error) END, \
+         machine_id = CASE WHEN ?3 IS NULL THEN machine_id ELSE ?6 END, \
          generation = generation + 1 WHERE inbound_key = ?5",
         params![
             status.as_str(),
             attempts,
             started_ms.map(|v| to_i64(v, "now_ms")).transpose()?,
             error,
-            key
+            key,
+            remembered(tx)?
         ],
     )?;
     Ok(())

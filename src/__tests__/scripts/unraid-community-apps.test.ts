@@ -4,15 +4,6 @@ import { describe, expect, it } from "vitest"
 
 const packageVersion = JSON.parse(fs.readFileSync("package.json", "utf8")) as { version: string }
 
-// One job's block of a workflow, from its name to the next job.
-function workflowJob(workflow: string, name: string): string {
-  const jobs = workflow.slice(workflow.indexOf("\njobs:\n"))
-  const start = jobs.indexOf(`\n  ${name}:\n`)
-  expect(start).toBeGreaterThan(0)
-  const next = jobs.slice(start + 1).search(/\n {2}[a-z-]+:\n/)
-  return next < 0 ? jobs.slice(start) : jobs.slice(start, start + 1 + next)
-}
-
 describe("Ouro Butler Community Apps release", () => {
   it("builds and loads SQLite against the image libc instead of trusting an incompatible prebuild", () => {
     const dockerfile = fs.readFileSync("deploy/unraid/Dockerfile", "utf8")
@@ -23,54 +14,6 @@ describe("Ouro Butler Community Apps release", () => {
     const workflow = fs.readFileSync(".github/workflows/coverage.yml", "utf8")
     expect(workflow).toContain('require("/opt/ouro/node_modules/better-sqlite3")')
     expect(workflow).toContain("SELECT 1 AS ready")
-  })
-
-  it("serializes the builds and tags without cancelling one, while each run waits for npm on its own", () => {
-    const workflow = fs.readFileSync(".github/workflows/container-publish.yml", "utf8")
-    // A run whose npm publish failed waits out its own timeout; a workflow-wide group would hold every later image.
-    expect(workflow).not.toMatch(/^concurrency:/m)
-    const build = workflowJob(workflow, "build")
-    expect(build).toContain("group: container-publish-build-${{ matrix.arch }}-${{ github.repository }}")
-    const publish = workflowJob(workflow, "publish")
-    expect(publish).toContain("group: container-publish-tag-${{ github.repository }}")
-    for (const job of [build, publish]) {
-      expect(job).toContain("cancel-in-progress: false")
-      expect(job).toContain("queue: max")
-    }
-    expect(workflowJob(workflow, "npm-release")).not.toContain("concurrency:")
-  })
-
-  it("rebuilds an image by hand only on main, from the commit npm published its version from", () => {
-    const workflow = fs.readFileSync(".github/workflows/container-publish.yml", "utf8")
-    const dispatch = workflow.slice(workflow.indexOf('if [ "$GITHUB_EVENT_NAME" = workflow_dispatch ]; then'), workflow.indexOf("          else\n"))
-    expect(dispatch).toContain('if [ "$GITHUB_REF" != refs/heads/main ]; then')
-    expect(dispatch).toContain("PLAN=$(node scripts/release-version.cjs dispatch)")
-    // A manual run, like a push, writes the changelog npm published for the version, so it plans nothing itself.
-    expect(workflowJob(workflow, "build")).not.toContain("BEFORE:")
-  })
-
-  it("builds and tags the image under the version npm published from this commit, once it has", () => {
-    const workflow = fs.readFileSync(".github/workflows/container-publish.yml", "utf8")
-    const wait = workflowJob(workflow, "npm-release")
-    expect(wait).toContain("needs: plan")
-    expect(wait).toContain("if: needs.plan.outputs.release == 'true'")
-    expect(wait).toContain('node scripts/release-version.cjs wait-published | tee -a "$GITHUB_OUTPUT"')
-    expect(wait).toContain("version: ${{ steps.npm.outputs.version }}")
-    // The wait covers the npm job's own run (coverage gate, then publish).
-    expect(Number(/timeout-minutes: (\d+)/.exec(wait)?.[1])).toBeGreaterThanOrEqual(95)
-    expect(wait).toContain("RELEASE_WAIT_SECONDS: 5400")
-
-    const build = workflowJob(workflow, "build")
-    expect(build).toMatch(/needs:\n {6}- plan\n {6}- npm-release\n/)
-    expect(build).toContain('PACKAGE_VERSION="${{ needs.npm-release.outputs.version }}"')
-    // The image carries the changelog npm published for that version, so the package, the image and the GitHub
-    // release never differ.
-    expect(build).toContain('release-version.cjs apply --version "$PACKAGE_VERSION" --npm-changelog')
-    expect(build).not.toContain("needs.plan.outputs.version")
-    const publish = workflowJob(workflow, "publish")
-    expect(publish).toContain("- npm-release")
-    expect(publish).toContain('PACKAGE_VERSION="${{ needs.npm-release.outputs.version }}"')
-    expect(publish).not.toContain("needs.plan.outputs.version")
   })
 
   it("publishes the required repository profile from canonical project metadata", () => {
@@ -148,48 +91,6 @@ describe("Ouro Butler Community Apps release", () => {
     expect(dockerfile).toContain("5adff01c5a797663948e656d2b61d10932369ee437eb5cb54fa872b2960f222b")
     expect(dockerfile).toContain("c0576a8eb092e3f79108ed0a2155a25c7766af78456e5a6070e54757ef513bfe")
     expect(dockerfile).not.toContain("supercronic-linux-amd64 \\")
-  })
-
-  it("publishes one immutable public multi-architecture image per release version", () => {
-    const workflow = fs.readFileSync(".github/workflows/container-publish.yml", "utf8")
-
-    expect(workflow).toContain("packages: write")
-    expect(workflow).toContain("platform: linux/amd64")
-    expect(workflow).toContain("platform: linux/arm64")
-    expect(workflow).toContain("runner: ubuntu-24.04-arm")
-    expect(workflow).toContain("docker buildx imagetools create")
-    expect(workflow).toContain("push-by-digest=true")
-    expect(workflow).not.toContain("setup-qemu-action")
-    expect(workflow).toContain("ghcr.io/ourostack/ouroboros-butler")
-    expect(workflow).toContain("deploy/unraid/Dockerfile")
-    expect(workflow).toContain('scripts/container-image-release-gate.sh "$VERSION_IMAGE" "$SHA_IMAGE"')
-    expect(workflow).toContain("steps.release-gate.outputs.publish == 'true'")
-    expect(workflow).toContain("Verify exact immutable references")
-    expect(workflow).toContain("Verify anonymous immutable references")
-    expect(workflow).toContain("provenance: mode=max")
-    expect(workflow).toContain("sbom: true")
-    const attestationCalls = [...workflow.matchAll(/verify_exact_attestations "\$EXACT_IMAGE"/gu)].map((match) => match.index)
-    const logoutIndex = workflow.indexOf("docker logout ghcr.io")
-    expect(attestationCalls).toHaveLength(2)
-    expect(attestationCalls[0]).toBeLessThan(logoutIndex)
-    expect(attestationCalls[1]).toBeGreaterThan(logoutIndex)
-    expect(workflow).toContain('EXACT_IMAGE="$VERSION_IMAGE@${{ steps.exact-references.outputs.digest }}"')
-    expect(workflow).toContain("--format '{{json .Provenance}}'")
-    expect(workflow).toContain("--format '{{json .SBOM}}'")
-    expect(workflow).toContain('["linux/amd64", "linux/arm64"]')
-    expect(workflow).toContain("slsa?.buildDefinition?.buildType")
-    expect(workflow).toContain("slsa?.runDetails?.builder?.id")
-    expect(workflow).toContain("slsa?.runDetails?.metadata")
-    expect(workflow).not.toContain("slsa?.builder || !slsa?.invocation || !slsa?.metadata")
-    expect(workflow).toContain("gh api /orgs/ourostack/packages/container/ouroboros-butler --jq .visibility")
-    expect(workflow).toContain("docker logout ghcr.io")
-    const publishIndex = workflow.indexOf("uses: docker/build-push-action@v6")
-    const visibilityVerificationIndex = workflow.indexOf("VISIBILITY=$(gh api /orgs/ourostack/packages/container/ouroboros-butler --jq .visibility)")
-    const anonymousVerificationIndex = workflow.indexOf("docker logout ghcr.io")
-    expect(workflow).not.toContain("--method PATCH")
-    expect(workflow).not.toContain("visibility=public")
-    expect(visibilityVerificationIndex).toBeGreaterThan(publishIndex)
-    expect(anonymousVerificationIndex).toBeGreaterThan(visibilityVerificationIndex)
   })
 
   it("installs privileged event assets from the exact reviewed image before Butler mutation", () => {
@@ -294,7 +195,6 @@ describe("Ouro Butler Community Apps release", () => {
 
   it("audits and installs original version-tagged bytes separately from the transient exact-ID copy", () => {
     const runbook = fs.readFileSync("deploy/unraid/README.txt", "utf8")
-    const releaseGate = fs.readFileSync("scripts/container-image-release-gate.sh", "utf8")
     const update = runbook.slice(runbook.indexOf("Update:"), runbook.indexOf("\nBackup:"))
     const persistentAudit = update.indexOf("--persistent-template /audit/sanctuary.xml")
     const transientCopy = update.indexOf('const [sourcePath, destinationPath, imageId] = process.argv.slice(1);')
@@ -311,7 +211,6 @@ describe("Ouro Butler Community Apps release", () => {
     expect(runbook.match(/inspect_registry_manifest_digest "\$VERSION_IMAGE"/gu)).toHaveLength(2)
     expect(update.match(/inspect_registry_manifest_digest "\$VERSION_IMAGE"/gu)).toHaveLength(2)
     expect(runbook).not.toContain("{{.Manifest.Digest}}")
-    expect(releaseGate).not.toContain("{{.Manifest.Digest}}")
     expect(update).not.toContain('validate_exact_image_id "$MANIFEST_DIGEST"')
     expect(update).not.toContain('fs.writeFileSync(templatePath, staged)')
   })

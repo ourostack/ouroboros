@@ -13,7 +13,7 @@ use crate::dial::{PlacedCall, RING_SECONDS};
 use crate::handler::{CallControlSink, CallLeg, ModelEvents, lock};
 use crate::media_stream::{POLL, would_block};
 use crate::realtime::{append_audio_frame, session_update, speak_frame};
-use crate::twilio::escape_xml;
+use crate::twilio::{CUT_SHORT, escape_xml};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use ouro_sense_sdk::telemetry::{Level, TelemetryEvent, TelemetrySink};
@@ -181,6 +181,16 @@ impl Leg {
         self.to_caller
             .send(frame)
             .map_err(|_| RpcError::new(code::TERMINAL, "the call's media stream is closed"))
+    }
+
+    /// Ends every reply in flight where its audio does: the model will send no more of them.
+    fn cut_replies_short(&self) {
+        let lost = std::mem::take(&mut *lock(&self.replies));
+        for ours in lost.by_model_id.values().chain(&lost.requested) {
+            if !lost.cancelled.contains(ours) {
+                self.mark(&format!("{CUT_SHORT}{ours}"));
+            }
+        }
     }
 
     fn mark(&self, response_id: &str) {
@@ -611,8 +621,9 @@ fn run_leg(
             Pump::Dropped => {
                 events.on_link_dropped(&leg.call_id);
                 emit(inner, leg, "model_link_dropped", Level::Warn, None);
-                *lock(&leg.replies) = Replies::default();
+                leg.cut_replies_short();
                 let Some(fresh) = reconnect(inner, leg) else {
+                    leg.cut_replies_short();
                     if !leg.closed.load(Ordering::SeqCst) {
                         emit(inner, leg, "model_link_lost", Level::Error, None);
                         let _ = update_call(
@@ -660,6 +671,13 @@ fn pump(
         loop {
             match from_sense.try_recv() {
                 Ok(frame) => {
+                    // The last socket's drop already ended this reply: it is not said now.
+                    if frame["type"] == "response.create"
+                        && let Some(ours) = frame["event_id"].as_str()
+                        && !lock(&leg.replies).requested.contains(ours)
+                    {
+                        continue;
+                    }
                     if ws.write(Message::text(frame.to_string())).is_err() {
                         return Pump::Dropped;
                     }
@@ -755,7 +773,11 @@ fn on_model_event(inner: &Inner, leg: &Leg, event: &Value, events: &dyn ModelEve
             // The mark comes back from Twilio once the caller has heard everything before it,
             // and that releases the floor for the next reply.
             if let Some(ours) = finished {
-                leg.mark(&ours);
+                if status == "completed" {
+                    leg.mark(&ours);
+                } else {
+                    leg.mark(&format!("{CUT_SHORT}{ours}"));
+                }
             }
         }
         "error" => {
@@ -772,7 +794,7 @@ fn on_model_event(inner: &Inner, leg: &Leg, event: &Value, events: &dyn ModelEve
                 .and_then(Value::as_str)
                 .filter(|id| lock(&leg.replies).requested.remove(*id));
             if let Some(ours) = refused {
-                leg.mark(ours);
+                leg.mark(&format!("{CUT_SHORT}{ours}"));
             }
         }
         _ => events.on_model_event(&leg.call_id, event),

@@ -10,14 +10,12 @@
 //!   buffering so transient Realtime/SIP drops never kill or dead-air an active call.
 //! - PSTN caller-ID trust ceiling (`Acquaintance` max; never `Friend` or `Family`).
 //! - Strict path-confined, token-authenticated `handle_audio` serving.
-//! - Single-use HMAC-SHA256 call admission tokens, typed call-control dispatch
-//!   (`voice_place_call`, `voice_pass`, `voice_send_dtmf`, `voice_end_call`, `response.cancel`),
-//!   and post-call transcript summaries.
+//! - Single-use HMAC-SHA256 call admission tokens, and typed call-control dispatch
+//!   (`voice_place_call`, `voice_pass`, `voice_send_dtmf`, `voice_end_call`, `response.cancel`).
 
 pub mod auth;
 pub mod control;
 pub mod floor;
 pub mod media;
 pub mod reconnect;
-pub mod summary;
 pub mod trust;

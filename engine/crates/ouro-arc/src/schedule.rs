@@ -8,6 +8,8 @@
 //! - Durable execution ledger in `habit_receipts` with UTC-day paid-turn counting.
 
 use crate::error::{ArcError, Result};
+use crate::jobs::KIND_JOB_MONITORS;
+use crate::machine::remembered;
 use crate::store::{ArcStore, KIND_HABIT_RECEIPTS, KIND_SCHEDULED_TASKS, Record};
 use crate::util::{day_from_ms, validate_id};
 use rusqlite::OptionalExtension;
@@ -1105,6 +1107,12 @@ impl ArcStore {
         skip_ids: &[String],
     ) -> Result<Option<ClaimedScheduledTask>> {
         self.transaction(|tx| {
+            let here = remembered(tx)?;
+            // A monitor's wake is for the machine whose job or events it watches.
+            let watched_elsewhere = |t: &ScheduledTask| {
+                let elsewhere = t.machine_id.is_some() && here.is_some() && t.machine_id != here;
+                elsewhere && matches!(tx.get_record(KIND_JOB_MONITORS, &t.id), Ok(Some(_)))
+            };
             let mut candidates: Vec<(ScheduledTask, u64)> = tx
                 .list_records(KIND_SCHEDULED_TASKS)?
                 .into_iter()
@@ -1115,6 +1123,7 @@ impl ArcStore {
                         && (!one_shot_only || t.one_shot)
                         && !skip_ids.iter().any(|s| s == &t.id)
                         && t.next_run_ms.is_some_and(|next| next <= now_ms)
+                        && !watched_elsewhere(t)
                 })
                 .collect();
             candidates.sort_by(|(a, _), (b, _)| {
@@ -1415,14 +1424,15 @@ impl ArcStore {
         })
     }
 
-    /// When a person (or another agent) last messaged the agent after `since_ms`: inbound on any
-    /// transport but the agent's own habits, scheduled tasks and sub-agents.
+    /// When someone last messaged the agent through a sense after `since_ms`. Those are the
+    /// conversations friends observes. Messages over MCP and the CLI are mostly coding sessions,
+    /// which can go on all day, so they aren't counted.
     pub fn last_activity_ms(&self, since_ms: u64) -> Result<Option<u64>> {
         let since = crate::util::to_i64(since_ms, "since_ms")?;
         self.transaction(|tx| {
             let at: Option<i64> = tx.conn().query_row(
                 "SELECT max(received_at_ms) FROM inbound_journal WHERE received_at_ms > ?1 \
-                 AND transport NOT IN ('habit', 'scheduler', 'subagent')",
+                 AND json_type(payload, '$.sense_id') IS NOT NULL",
                 rusqlite::params![since],
                 |r| r.get(0),
             )?;

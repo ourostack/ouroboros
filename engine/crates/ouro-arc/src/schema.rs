@@ -229,6 +229,21 @@ fn migration_7() -> String {
         .to_string()
 }
 
+/// The tables whose rows say which machine made them ([`crate::ArcStore::set_machine`]), in a
+/// `machine_id` column that may be empty. It came without a new schema version, so that the older
+/// build an update goes back to still opens the database.
+pub(crate) const MADE_ON_A_MACHINE: [&str; 2] = ["jobs", "turn_attempts"];
+
+fn says_machines(conn: &Connection) -> Result<bool> {
+    let found: usize = conn.query_row(
+        "SELECT count(*) FROM pragma_table_info('jobs') j, pragma_table_info('turn_attempts') t \
+         WHERE j.name = 'machine_id' AND t.name = 'machine_id'",
+        [],
+        |r| r.get(0),
+    )?;
+    Ok(found == 1)
+}
+
 /// Highest schema version this build understands.
 pub const SCHEMA_VERSION: u32 = 7;
 
@@ -285,7 +300,7 @@ pub(crate) fn supported_version(conn: &Connection) -> Result<u32> {
 
 pub(crate) fn migrate(conn: &mut Connection, phase: &mut OpenPhase) -> Result<()> {
     *phase = OpenPhase::VersionRead;
-    if supported_version(conn)? == SCHEMA_VERSION {
+    if supported_version(conn)? == SCHEMA_VERSION && says_machines(conn)? {
         return Ok(());
     }
     let all = migrations();
@@ -322,6 +337,10 @@ pub(crate) fn migrate(conn: &mut Connection, phase: &mut OpenPhase) -> Result<()
         }
         *phase = OpenPhase::VersionUpdate(version);
         tx.execute_batch(&format!("PRAGMA user_version = {version}"))?;
+    }
+    for table in MADE_ON_A_MACHINE {
+        let version = SCHEMA_VERSION as usize;
+        ensure_column(&tx, phase, version, table, "machine_id", "TEXT")?;
     }
     *phase = OpenPhase::Commit(SCHEMA_VERSION);
     tx.commit()?;

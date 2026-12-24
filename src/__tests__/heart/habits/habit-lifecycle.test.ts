@@ -258,7 +258,9 @@ function cancellationPreparation(
   }
 }
 
-async function waitForPath(filePath: string, timeoutMs = 3_000): Promise<void> {
+// The paths come from real child processes, which a busy CI runner can hold up past 3 s (coverage run 51463379300,
+// 2026-12-23). 15 s keeps this wait's own message ahead of the shortest test's 20 s limit.
+async function waitForPath(filePath: string, timeoutMs = 15_000): Promise<void> {
   const startedAt = Date.now()
   while (!fs.existsSync(filePath)) {
     if (Date.now() - startedAt >= timeoutMs) throw new Error(`timed out waiting for ${filePath}`)

@@ -250,7 +250,7 @@ describe("runSelfUpdate", () => {
     expect(result.outcome).toBe("install-failed")
     expect(m.state).toMatchObject({ outcome: "install-failed", consecutiveFailures: 1 })
     expect(m.state?.detail).toBe("could not install 0.1.0-alpha.896 from any source (npm-registry: npm error code ETARGET; github: npm error code ENOTCONN; npmjs: npm error code ENOTCONN)")
-    expect(formatUpdateStatusLine(m.state, { now: NOW, updaterInstalled: true })).toContain("needs attention: install-failed")
+    expect(formatUpdateStatusLine(m.state, { now: NOW, macUpdates: { by: "updater" } })).toContain("needs attention: install-failed")
 
     const allNotServed = machine()
     vi.mocked(allNotServed.deps.install).mockRejectedValueOnce(Object.assign(new Error("not yet"), { failures: ["npm-registry: npm error code ETARGET", "npmjs: npm error code ETARGET"] }))

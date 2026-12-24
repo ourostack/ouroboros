@@ -91,7 +91,8 @@ struct Stream {
     latest: String,
     composed_ui: Option<ComposedUi>,
     card_sent: bool,
-    extra_sent: usize,
+    /// Overflow activity IDs and their text. A stall flush can precede a longer final edit.
+    overflow: Vec<(String, String)>,
     /// The final text landed.
     settled: bool,
     touched_ms: u64,
@@ -323,7 +324,7 @@ impl TeamsHandler {
             latest: p.text.clone(),
             composed_ui: None,
             card_sent: false,
-            extra_sent: 0,
+            overflow: Vec::new(),
             settled: false,
             touched_ms: now,
             retry_not_before_ms: 0,
@@ -496,20 +497,27 @@ impl TeamsHandler {
                 s.card_sent = true;
             }
         }
-        while s.extra_sent + 1 < parts.len() {
-            let idx = s.extra_sent + 1;
-            let part = &parts[idx];
-            let attach_card = !s.card_sent && idx + 1 == parts.len();
+        for (idx, part) in parts.iter().enumerate().skip(1) {
+            let attach_card = ui.is_some() && !s.card_sent && idx + 1 == parts.len();
+            let existing = s.overflow.get_mut(idx - 1);
+            if !attach_card && existing.as_ref().is_some_and(|(_, shown)| shown == part) {
+                continue;
+            }
             let activity = with_card(
                 BotApi::message_activity(&s.conv_id, &s.conv, part, s.reply_to.as_deref(), vec![]),
                 ui.as_ref().filter(|_| attach_card),
             );
-            self.api
-                .send(&s.conv_id, &s.conv, s.reply_to.as_deref(), &activity)?;
-            if attach_card && ui.is_some() {
-                s.card_sent = true;
+            if let Some((id, shown)) = existing {
+                self.api
+                    .update_activity(&s.conv_id, &s.conv, id, activity)?;
+                shown.clone_from(part);
+            } else {
+                let id = self
+                    .api
+                    .send(&s.conv_id, &s.conv, s.reply_to.as_deref(), &activity)?;
+                s.overflow.push((id, part.clone()));
             }
-            s.extra_sent += 1;
+            s.card_sent |= attach_card;
         }
         Ok(())
     }
