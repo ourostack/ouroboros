@@ -104,6 +104,7 @@ impl View<'_> {
         NowBoard {
             working,
             asked,
+            untold: self.untold(&labels),
             work,
             unnamed,
             due: self.promises(now_ms),
@@ -195,6 +196,27 @@ impl View<'_> {
             }
         }
         (asked.into_iter().map(|(_, a)| a).collect(), since)
+    }
+
+    /// What was closed as kept with no message named that told the person, to the same readers as
+    /// [`Self::asked`]. Promises closed before `told` was kept have none, and are left out.
+    fn untold(&self, labels: &Labels<'_>) -> Vec<ouro_mind::now::Untold> {
+        let mut closed = self.arc.list(KIND_OBLIGATIONS).unwrap_or_default();
+        closed.retain(|r| r.body["status"] == "kept" && r.body["told"] == false);
+        let untold = closed.iter().filter_map(|r| {
+            let friend = r.body["origin"]["friendId"].as_str()?;
+            (self.whole || self.friend_id == Some(friend)).then(|| ouro_mind::now::Untold {
+                id: r.id.clone(),
+                who: labels.friend(friend).unwrap_or_else(|| friend.to_string()),
+                words: r.body["words"]
+                    .as_str()
+                    .or_else(|| title(&r.body))
+                    .unwrap_or_default()
+                    .to_string(),
+                left: crate::heart::obligations::steps_left(&r.body),
+            })
+        });
+        untold.collect()
     }
 
     /// What is live on each card and task in `since`, by what a turn, a task or a watch leaves in

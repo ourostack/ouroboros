@@ -789,7 +789,7 @@ fn daemon_turns_route_the_tools_and_carry_open_promises_until_closed() {
     );
 
     let closed = tool_turn(&format!(
-        r#"/tool track_promise {{"action":"close","outcome":"kept","id":"{}"}}"#,
+        r#"/tool track_promise {{"action":"close","outcome":"kept","told":"not needed","id":"{}"}}"#,
         cite.replace('"', "\\\"")
     ));
     assert!(
