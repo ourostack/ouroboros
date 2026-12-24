@@ -5,17 +5,17 @@
 //! the board where the A2A sense finds it; the peer's daemon reads the newest one back from its
 //! own journal with [`boards`]. What is on it is information: nobody waits for it, and only its
 //! owner writes it. It says what a card says, and the limits people set, never what else someone
-//! said in a chat.
+//! said in a chat, and nothing about what its owner lists under `senses.a2a.keepOffBoard`.
 
 use super::lessons;
 use super::limits::{self, Limit};
 use super::now_board::View;
-use super::related::{Page, cards_in};
+use super::related::{Page, cards_in, plain};
 use ouro_core::Trust;
 use ouro_core::redact::SecretRedactor;
 use ouro_sense_host::friends::{BundleFriends, FriendDirectory, FriendRecord};
 use serde::{Deserialize, Serialize};
-use serde_json::json;
+use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -203,10 +203,48 @@ fn lesson(line: &str, friends: &[FriendRecord], people: &[String]) -> Option<Str
     Some(kept.collect())
 }
 
+/// What the owner keeps off every board: `senses.a2a.keepOffBoard` in `agent.json`, a list where
+/// `job/` is everything on that track and any other entry is a word or a name. `None` when it
+/// can't be read, and then everything stays off: what it says to hold back is unknown.
+struct KeptOff(Option<Vec<String>>);
+
+impl KeptOff {
+    fn read(bundle_root: &Path) -> Self {
+        let list = || {
+            let raw = std::fs::read(bundle_root.join("agent.json")).ok()?;
+            let agent: Value = serde_json::from_slice(&raw).ok()?;
+            match &agent["senses"]["a2a"]["keepOffBoard"] {
+                Value::Null => Some(Vec::new()),
+                list => serde_json::from_value(list.clone()).ok(),
+            }
+        };
+        Self(list())
+    }
+
+    /// Whether `text` says one of them, in any case and however it is wrapped or punctuated.
+    fn covers(&self, text: &str) -> bool {
+        let Some(list) = &self.0 else { return true };
+        let (words, text) = (plain(text), text.to_lowercase());
+        list.iter()
+            .map(|kept| kept.trim().to_lowercase())
+            .any(|kept| {
+                if kept.len() > 1 && kept.ends_with('/') {
+                    let mut found = text.match_indices(&kept);
+                    return found.any(|(at, _)| {
+                        !text[..at].ends_with(|c: char| c.is_alphanumeric() || "-_".contains(c))
+                    });
+                }
+                let kept = plain(&kept);
+                !kept.trim().is_empty() && words.contains(&kept)
+            })
+    }
+}
+
 /// Leaves this agent's board for each Family peer where the A2A sense reads it: the cards touched
 /// in the hours the now board looks back, newest first, with its lessons and the limits people set.
-/// Without a change to one of those, a friend or whom a peer serves, nothing is read or written. With no such peer there is no file. `sent` is the
-/// boards this turn read, when it could.
+/// What [`KeptOff`] covers is on none of them, and is named beside them for `ouro-v2 peer-board`.
+/// Without a change to one of those, a friend or whom a peer serves, nothing is read or written.
+/// With no such peer there is no file. `sent` is the boards this turn read, when it could.
 pub(crate) fn publish(
     view: &View<'_>,
     now_ms: u64,
@@ -240,8 +278,10 @@ pub(crate) fn publish(
     if let Some(sent) = sent {
         left.serves.clone_from(sent);
     }
-    let limits = limits::own(view.bundle_root, &friends, now_ms);
+    let mut limits = limits::own(view.bundle_root, &friends, now_ms);
+    let kept_off = KeptOff::read(view.bundle_root);
     let from = json!([
+        kept_off.0,
         friends,
         limits,
         cards,
@@ -252,6 +292,21 @@ pub(crate) fn publish(
     if from == left.from && file.exists() {
         return;
     }
+    // All a card says counts, also what no board shows, so that one kept off by its text is off.
+    let (off, cards): (Vec<_>, Vec<_>) = cards.into_iter().partition(|(_, id, dir)| {
+        let read = |file: &str| std::fs::read_to_string(dir.join(file)).unwrap_or_default();
+        kept_off.covers(&format!("{id}\n{}\n{}", read("task.md"), read("log.md")))
+    });
+    let off: Vec<_> = off.into_iter().map(|(_, id, _)| id).collect();
+    let mut lessons = lessons::own(view.bundle_root);
+    let all = (lessons.len(), limits.len());
+    lessons.retain(|line| !kept_off.covers(line));
+    limits.retain(|l| {
+        let by = l.said_by.as_deref().unwrap_or_default();
+        !kept_off.covers(&format!("{} {by} {}", l.about, l.text))
+    });
+    let kept_off = json!({"by": kept_off.0, "cards": off,
+        "lessons": all.0 - lessons.len(), "limits": all.1 - limits.len()});
     let humans = friends
         .iter()
         .filter(|f| f.trust_level == Trust::Family && !is_agent(f));
@@ -283,7 +338,7 @@ pub(crate) fn publish(
             .take_while(|row| fits(serde_json::to_vec(row).map_or(usize::MAX, |v| v.len())))
             .collect();
         // The room the cards leave.
-        let lessons: Vec<String> = lessons::own(view.bundle_root)
+        let lessons: Vec<String> = lessons
             .iter()
             .filter_map(|line| lesson(line, &friends, &people))
             .map(|line| redactor.redact(&line))
@@ -291,14 +346,17 @@ pub(crate) fn publish(
             .collect();
         json!({"cards": rows, "serves": serves, "lessons": lessons, "limits": limits})
     };
+    let names: BTreeMap<&str, &str> = peers(&friends)
+        .flat_map(|peer| dids(peer).map(|did| (did, peer.name.as_str())))
+        .collect();
     let boards: BTreeMap<&str, _> = peers(&friends)
         .flat_map(|peer| {
             let board = board(peer);
             dids(peer).map(move |did| (did, board.clone()))
         })
         .collect();
-    let text = json!({"boards": boards}).to_string();
-    // What was left there last goes on serving if this fails; the next step tries again.
+    // The sense sends a peer its own entry in `boards` and nothing else here.
+    let text = json!({"boards": boards, "names": names, "kept_off": kept_off}).to_string();
     let tmp = crate::unique_temp_path(&file);
     let saved = std::fs::create_dir_all(dir)
         .and_then(|()| std::fs::write(&tmp, text))
@@ -306,7 +364,10 @@ pub(crate) fn publish(
     if saved.is_ok() {
         left.from = from;
     } else {
+        // Messages go without a board until the next step tries again: the last one may show what
+        // is kept off now.
         let _ = std::fs::remove_file(&tmp);
+        let _ = std::fs::remove_file(&file);
     }
 }
 
@@ -350,4 +411,35 @@ pub(crate) fn boards(view: &View<'_>) -> Vec<Board> {
         newest.insert(peer.id.clone(), board);
     }
     newest.into_values().collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::KeptOff;
+
+    #[test]
+    fn a_kind_of_work_is_told_by_its_track_or_its_name() {
+        let covers = |kept: &str, text: &str| KeptOff(Some(vec![kept.into()])).covers(text);
+        for (kept, text) in [
+            ("job/", "job/review\n"),
+            ("Job/", "- See job/review before the talk."),
+            ("Blue Harbor", "at BLUE\n  harbor's office"),
+            ("blue-harbor", "Ask Blue Harbor."),
+            (" Ed ", "Ed said no"),
+        ] {
+            assert!(covers(kept, text), "{kept} in {text}");
+        }
+        for (kept, text) in [
+            ("job/", "home/job\nA job well done"),
+            ("job/", "side-job/shed"),
+            ("Ed", "We need the edge"),
+            ("Blue Harbor", "The harbor is blue"),
+            ("", "anything"),
+            ("/", "and/or"),
+        ] {
+            assert!(!covers(kept, text), "{kept} in {text}");
+        }
+        assert!(!KeptOff(Some(Vec::new())).covers("job/review"));
+        assert!(KeptOff(None).covers("anything"));
+    }
 }
