@@ -79,7 +79,11 @@ impl ModelExecutor for Model {
         request: &ModelRequest,
         cancel: &CancelToken,
     ) -> Result<ModelStream, ModelError> {
-        let asked = request.messages.last().map(|m| format!("{:?}", m.content));
+        // Its own words come last. What stands before them may quote other chats.
+        let asked = request
+            .messages
+            .last()
+            .map(|m| format!("{:?}", m.content.last()));
         self.asked.lock().unwrap().push(asked.unwrap_or_default());
         let hang = self.hang.lock().unwrap().take();
         while hang.as_ref().is_some_and(|h| h.load(SeqCst)) {
@@ -433,6 +437,11 @@ impl World {
         for _ in 0..ms.div_ceil(30 * SECOND) {
             self.pass(30 * SECOND, up);
             std::thread::sleep(Duration::from_millis(2_200));
+            // A daemon says at once what it began. Twice, so that each hears the other.
+            self.clock.advance(1);
+            for _ in 0..2 {
+                up.iter().for_each(|copy| copy.copies.beat());
+            }
         }
     }
 
