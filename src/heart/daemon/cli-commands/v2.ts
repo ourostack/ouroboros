@@ -1,7 +1,7 @@
 // The ouro commands ouro-v2 does: ouro picks the agent and its bundle, and ouro-v2 reads the flags, prints and exits.
 // v2-commands.test.ts checks each one against ouro-v2's own table (engine/crates/ouro-cli/src/lib.rs).
 import type { CliCommandDeclaration, CliErrorCard } from "../cli-manifest"
-import { needsSubcommand, needsWhy, unknownFlag } from "./cards"
+import { needsSubcommand, needsWhy, unknownFlag, v2Missing } from "./cards"
 
 function v2Errors(name: string): CliErrorCard[] {
   return [
@@ -11,10 +11,6 @@ function v2Errors(name: string): CliErrorCard[] {
     v2Missing(name),
     unknownFlag(name),
   ]
-}
-
-function v2Missing(name: string): CliErrorCard {
-  return { code: "v2-missing", means: `ouro ${name} is done by the ouro-v2 program, which isn't on PATH or in ~/.local/bin.`, fix: "Install ouro-v2 from the address in the text, then run the command again." }
 }
 
 export const V2_COMMANDS: readonly CliCommandDeclaration[] = [

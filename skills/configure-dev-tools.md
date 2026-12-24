@@ -12,7 +12,7 @@ ouro setup --tool claude-code --agent <agent-name>
 
 This command:
 1. Registers the MCP server with Claude Code via `claude mcp add`
-2. Configures lifecycle hooks (SessionStart, Stop, PostToolUse) for passive awareness
+2. For an agent on v1, configures lifecycle hooks (SessionStart, Stop, PostToolUse) for passive awareness. An agent on ouro-v2 has no use for them, so none are written
 3. Detects dev vs installed mode automatically and uses the correct command path
 
 **On WSL2 (Windows):** The command automatically detects the WSL environment and:
@@ -35,18 +35,24 @@ This command:
 1. Registers the MCP server with Codex via `codex mcp add`
 2. Detects dev vs installed mode automatically
 
+### An agent on ouro-v2
+
+The same commands work, and the written settings stay `ouro mcp-serve --agent <agent-name>`: `ouro` sees the agent runs on ouro-v2 and serves it from there. An agent runs on ouro-v2 when its `bundle-meta.json` says `"engine": "rust-v2"`.
+
 ## Verification
 
 After setup, verify the connection:
 
-1. **Check daemon is running**: `ouro up` (installed) or `ouro dev --repo-path <path>` (dev mode).
+1. **Check daemon is running**: `ouro up --agent <agent-name>` (installed) or `ouro dev --repo-path <path>` (dev mode).
 2. **Test from Claude Code**: Start a new session and use the `status` tool.
 3. **Test from Codex**: Run `codex exec "Use the <agent-name> status tool"`.
 4. **Check registration**: `claude mcp list` or `codex mcp list`.
 
 ## Available MCP Tools
 
-Once connected, these tools are available:
+Once connected to an agent on ouro-v2, use `send_message` for everything you would say to it (a question, a hand-off, progress, a blocker or a finished job), `check_response` for later replies, and `status`; `catchup`, `get_context`, `search_facts` and `get_task` read without a turn.
+
+An agent on v1 has these:
 
 ### Conversation tools
 - **send_message** -- Send a message and get a synchronous agent response (full turn with tools)

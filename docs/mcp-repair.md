@@ -26,6 +26,8 @@ ouro status --agent <agent>
 ouro repair --agent <agent>
 ```
 
+For an agent on ouro-v2, use `ouro doctor --agent <agent>` in place of `ouro repair`.
+
 For CI-style checks, use:
 
 ```bash
@@ -50,10 +52,10 @@ These setup commands are idempotent. If the dev tool already has an `ouro-<agent
 
 Then open a fresh dev-tool session. Existing MCP stdio processes keep the runtime they were launched with, so registration updates cannot hot-reload an already-running MCP child process.
 
-If the doctor reports `daemon=unreachable`, start or refresh the daemon first:
+If the doctor reports `daemon=unreachable`, or `daemon=not-running` for an agent on ouro-v2, start the daemon first:
 
 ```bash
-ouro up
+ouro up --agent <agent>
 ouro mcp doctor --agent <agent>
 ```
 

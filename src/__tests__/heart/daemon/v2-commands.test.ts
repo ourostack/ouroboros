@@ -224,7 +224,7 @@ describe("commands ouro-v2 does", () => {
 
   it.each([
     [["task", "list", "--agent", "slugger"], "slugger runs on ouro-v2"],
-    [["mcp", "list"], "every agent on this machine runs on ouro-v2"],
+    [["mcp", "list"], "no agent on this machine uses it"],
   ])("doesn't send `ouro %s` to `ouro up` for v2 agents", async (words, why) => {
     const { run } = cli(home({ slugger: "v2" }), { sendCommand: down })
     const failed = await run(...words).catch((error: Error) => error)
@@ -365,5 +365,74 @@ describe("commands ouro-v2 does", () => {
     }
     expect(V2_COMMANDS.filter(({ name }) => parseOuroCommand([...name.split(" "), "x"]).kind === "v2.read").map(({ name }) => name)).toEqual(V2_COMMANDS.filter(({ readOnly }) => readOnly).map(({ name }) => name))
     expect(DECLARED.every((command) => CLI_COMMANDS.includes(command))).toBe(true)
+  })
+})
+
+describe("coding tools and an agent on ouro-v2", () => {
+  it.each([
+    [["mcp-serve", "--agent", "slugger"], []],
+    [["mcp-serve", "--agent", "slugger", "--friend", "ari", "--socket", "/tmp/old.sock"], ["--friend", "ari"]],
+    [["acp-serve", "--agent", "slugger", "--socket", "/tmp/old.sock"], []],
+  ])("ouro-v2 serves it for %j", async (args, extra) => {
+    const bundlesRoot = home({ slugger: "v2" })
+    const { deps, run } = cli(bundlesRoot, { runV2Command: vi.fn(async () => 3).mockResolvedValueOnce(0) })
+    expect(await run(...args)).toBe("")
+    expect(deps.setExitCode).not.toHaveBeenCalled()
+    expect(await run(...args)).toBe("")
+    expect(deps.runV2Command).toHaveBeenCalledWith(args[0], [args[0], "--bundle", path.join(bundlesRoot, "slugger.ouro"), ...extra])
+    expect(deps.setExitCode).toHaveBeenCalledWith(3)
+    expect(deps.startDaemonProcess).not.toHaveBeenCalled()
+    // Its stdout belongs to the coding tool.
+    expect(deps.writeStdout).not.toHaveBeenCalled()
+  })
+
+  it.each(["mcp-serve", "acp-serve"])("%s says what to do when ouro-v2 is missing", async (name) => {
+    const { deps, run } = cli(home({ slugger: "v2" }), { runV2Command: vi.fn(async () => null) })
+    await expect(run(name, "--agent", "slugger")).rejects.toMatchObject({ code: "v2-missing", message: expect.stringContaining(`${name} --bundle `) })
+    expect(deps.writeStdout).not.toHaveBeenCalled()
+  })
+
+  it.each([
+    ["mcp-serve", "--workbench-mcp"],
+    ["acp-serve", "--workbench-mcp"],
+    ["acp-serve", "--observe-only"],
+    ["acp-serve", "--friend-id", "ari"],
+  ])("%s refuses %s, which only v1 has", async (name, ...flag) => {
+    const { deps, run } = cli(home({ slugger: "v2" }))
+    await expect(run(name, "--agent", "slugger", ...flag)).rejects.toMatchObject({ code: "v1-only-flag", message: expect.stringContaining(flag[0]) })
+    expect(deps.runV2Command).not.toHaveBeenCalled()
+  })
+
+  it("answers its hooks without telling v1's daemon", async () => {
+    const { deps, run } = cli(home({ slugger: "v2" }))
+    expect(await run("hook", "session-start", "--agent", "slugger")).toBe('{"continue":true}')
+    expect(deps.writeStdout).toHaveBeenCalledWith('{"continue":true}')
+    expect(deps.sendCommand).not.toHaveBeenCalled()
+  })
+
+  it.each([
+    ["SIGTERM", false, 7],
+    ["SIGINT", false, 7],
+    ["SIGINT", true, 0],
+  ] as const)("%s to this process alone reaches ouro-v2, unless a terminal sent it (terminal: %s)", async (signal, terminal, code) => {
+    const homeDir = path.dirname(home({}))
+    const started = path.join(homeDir, "started")
+    const stop = path.join(homeDir, "stop")
+    fs.writeFileSync(path.join(homeDir, "ouro-v2"), `#!/bin/sh\ntrap 'exit 7' TERM INT\n: > '${started}'\nwhile [ ! -e '${stop}' ]; do sleep 0.05; done\n`, { mode: 0o755 })
+    const isTTY = Object.getOwnPropertyDescriptor(process.stdin, "isTTY")
+    Object.defineProperty(process.stdin, "isTTY", { value: terminal, configurable: true })
+    try {
+      const running = runV2Command("mcp-serve", [], { searchPath: homeDir, homeDir })
+      await vi.waitFor(() => expect(fs.existsSync(started)).toBe(true), 5_000)
+      process.emit(signal, signal)
+      if (terminal) {
+        await new Promise((resolve) => setTimeout(resolve, 200))
+        fs.writeFileSync(stop, "")
+      }
+      expect(await running).toBe(code)
+    } finally {
+      if (isTTY) Object.defineProperty(process.stdin, "isTTY", isTTY)
+      else Reflect.deleteProperty(process.stdin, "isTTY")
+    }
   })
 })

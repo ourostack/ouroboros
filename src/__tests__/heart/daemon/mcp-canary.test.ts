@@ -136,6 +136,34 @@ describe("mcp canary", () => {
     expect(parsed.senses.teams.status).toBe("disabled")
   })
 
+  // What serve_v1.rs's `status` answers (engine/crates/ouro-cli); its senses are sense_bridge.rs's senses_snapshot.
+  const v2Status = (first: string, senses: Record<string, unknown>[] = []) => ({ result: {
+    content: [{ type: "text", text: `agent=slugger\t${first}\nsenses: ${senses.map((sense) => `${sense.id} ${sense.status}`).join(", ")}` }],
+    structuredContent: { status: { senses: { senses: senses.map((sense) => ({ enabled: true, connected: false, paused: false, ...sense })) } } },
+  } })
+  const v2Running = "daemon=running\tstatus=ready\tengine=ouroboros-v2 0.1.0\tpid=2\tuptime=3m"
+  const cli = { id: "cli", status: "configured" }
+
+  it.each([
+    ["a ready agent", v2Status(v2Running, [cli, { id: "teams", status: "ready", connected: true }, { id: "slack", status: "connected", connected: true }, { id: "voice", status: "disabled", enabled: false }]), null],
+    ["a sense that isn't set up", v2Status(v2Running, [cli, { id: "imessage", status: "configured" }]), "sense=imessage:configured"],
+    ["a sense that was ready and disconnected", v2Status(v2Running, [{ id: "teams", status: "ready" }]), "sense=teams:disconnected"],
+    ["a paused sense", v2Status(v2Running, [{ id: "teams", status: "ready", connected: true, paused: true }]), "sense=teams:paused"],
+    ["an agent that needs attention", v2Status(v2Running.replace("ready", "needs_attention")), "health=needs_attention"],
+    ["a stopped agent", v2Status("daemon=not-running"), "daemon=not-running"],
+  ])("reads ouro-v2's status for %s", async (_what, reply, failure) => {
+    const result = await runMcpStatusCanary({ agent: "slugger", command: "node", commandArgs: [], spawnImpl: spawnFake(createStatusResponseChild(reply)) })
+    expect(result.ok).toBe(failure === null)
+    if (failure) expect(result.summary).toContain(failure)
+  })
+
+  it("names the ouro commands that fix an agent on ouro-v2", () => {
+    const text = formatMcpStatusDoctorResult({ ok: false, summary: "mcp canary failed: daemon=not-running", details: [] } as never, "slugger", true)
+    expect(text).toContain("next command=ouro up --agent slugger\n")
+    expect(text).toContain("next command=ouro doctor --agent slugger\n")
+    expect(text).not.toContain("ouro repair")
+  })
+
   it("succeeds when fresh MCP status proves healthy daemon and senses", async () => {
     const child = createFakeChild([
       "agent=slugger\tinnerStatus=idle",

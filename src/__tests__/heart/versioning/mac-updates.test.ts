@@ -33,7 +33,7 @@ describe("what keeps ouro up to date on a Mac", () => {
     bundle("boss", JSON.stringify({ autoUpdate: true }), "rust-v2")
     ouroV2Ran(1)
     expect(macUpdates(home)).toEqual({ by: "ouro-v2", works: true })
-    expect(renderMacUpdates(macUpdates(home))).toContain("on (every agent here runs on ouro-v2")
+    expect(renderMacUpdates(macUpdates(home))).toContain("on (no agent here uses v1's daemon")
     v1Job()
     expect(macUpdates(home)).toEqual({ by: "ouro-v2", works: true })
   })

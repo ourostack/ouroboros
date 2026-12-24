@@ -6,11 +6,11 @@ import { UPDATER_PLIST_LABEL } from "./updater-launchd"
 
 /**
  * What keeps `ouro` up to date on a Mac by itself:
- * - `ouro-v2`: every agent here runs on ouro-v2, whose hourly update job updates `ouro` too
+ * - `ouro-v2`: no agent here uses v1's daemon, and ouro-v2's hourly update job updates `ouro` too
  *   (engine/crates/ouro-cli/src/ouro_update.rs), so v1's job is not installed. It doesn't work while that job has no
  *   recent run (an ouro-v2 from before it could, or one that isn't running) or while its last run failed: `lastRun`;
  * - `updater`: v1's own hourly launchd job;
- * - `held`: every agent here runs on ouro-v2 and `heldBy` has `autoUpdate` off, which holds both
+ * - `held`: no agent here uses v1's daemon and `heldBy` has `autoUpdate` off, which holds both
  *   programs, so an unattended pass from v1's job does nothing either;
  * - `nothing`: v1's job is missing.
  *
@@ -83,8 +83,8 @@ export function renderMacUpdates(updates: MacUpdates): string {
         return `unattended updates on this Mac: not working (ouro-v2's hourly update job updates \`ouro\` here; its last run said: ${updates.lastRun}; \`ouro-v2 doctor\` says what to do, and \`ouro self-update\` updates \`ouro\` now)`
       }
       return updates.works
-        ? "unattended updates on this Mac: on (every agent here runs on ouro-v2, whose hourly update job updates `ouro` too; `ouro-v2 doctor` shows its last run)"
-        : "unattended updates on this Mac: not seen working (every agent here runs on ouro-v2, whose hourly update job should update `ouro` too, but has no recent run; `ouro-v2 update` gets a build that does it, `ouro-v2 doctor` says what else is wrong, and `ouro self-update` updates `ouro` now)"
+        ? "unattended updates on this Mac: on (no agent here uses v1's daemon, and ouro-v2's hourly update job updates `ouro` too; `ouro-v2 doctor` shows its last run)"
+        : "unattended updates on this Mac: not seen working (no agent here uses v1's daemon, and ouro-v2's hourly update job should update `ouro` too, but has no recent run; `ouro-v2 update` gets a build that does it, `ouro-v2 doctor` says what else is wrong, and `ouro self-update` updates `ouro` now)"
     case "held":
       return `unattended updates on this Mac: off (\`autoUpdate\` is off in ${updates.heldBy}'s agent.json, which holds \`ouro\` and ouro-v2)`
     case "nothing":

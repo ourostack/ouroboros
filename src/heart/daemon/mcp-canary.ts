@@ -191,8 +191,19 @@ export function formatMcpBridgeRepairDetails(repair: McpBridgeRepairGuidance): s
   ]
 }
 
-export function buildMcpDoctorNextSteps(result: Pick<McpStatusCanaryResult, "summary" | "details">, agent: string): McpDoctorNextSteps {
+export function buildMcpDoctorNextSteps(result: Pick<McpStatusCanaryResult, "summary" | "details">, agent: string, onOuroV2 = false): McpDoctorNextSteps {
   const agentArg = shellArg(agent)
+  if (onOuroV2) {
+    return {
+      actor: "agent-runnable",
+      commands: [
+        `ouro up --agent ${agentArg}`,
+        `ouro doctor --agent ${agentArg}`,
+        `ouro mcp doctor --agent ${agentArg}`,
+      ],
+      note: "start the agent if it isn't running, then fix what its doctor reports",
+    }
+  }
   const text = [result.summary, ...result.details].join("\n")
   const daemonUnreachable = text.includes("daemon=unreachable")
     || text.includes("ECONNREFUSED")
@@ -227,6 +238,30 @@ export function formatMcpDoctorNextStepDetails(nextSteps: McpDoctorNextSteps): s
   ]
 }
 
+/**
+ * The senses an ouro-v2 agent has on, from its status reply's data. The text names only each sense's last report, which
+ * stays "ready" after the sense disconnects or is paused.
+ */
+function v2Senses(structured: unknown): Record<string, Record<string, string>> {
+  const status = isRecord(structured) ? structured.status : undefined
+  const snapshot = isRecord(status) ? status.senses : undefined
+  const entries = isRecord(snapshot) && Array.isArray(snapshot.senses) ? snapshot.senses.filter(isRecord) : []
+  const senses: Record<string, Record<string, string>> = {}
+  for (const entry of entries) {
+    if (entry.enabled !== true) continue
+    const name = String(entry.id)
+    const reported = String(entry.status)
+    const healthy = ["ready", "connected", "running"].includes(reported)
+    const status = entry.paused === true ? "paused"
+      // The terminal has no program that could connect.
+      : name === "cli" && reported === "configured" ? "interactive"
+      : healthy ? (entry.connected === true ? "running" : "disconnected")
+      : reported
+    senses[name] = { sense: `${name}:${status}`, name, status }
+  }
+  return senses
+}
+
 export function parseMcpStatusText(text: string): ParsedMcpStatus {
   const daemon: Record<string, string> = {}
   const senses: Record<string, Record<string, string>> = {}
@@ -236,6 +271,12 @@ export function parseMcpStatusText(text: string): ParsedMcpStatus {
     if (!trimmed) continue
     if (trimmed.startsWith("daemon=")) {
       Object.assign(daemon, parseFields(trimmed))
+      continue
+    }
+    // ouro-v2's status has the agent and its daemon on one line. Its senses come from the reply's data: see v2Senses.
+    if (/^agent=.*\tdaemon=/.test(trimmed)) {
+      const fields = parseFields(trimmed)
+      Object.assign(daemon, fields, fields.status ? { health: fields.status === "ready" ? "ok" : fields.status } : {})
       continue
     }
     if (!trimmed.startsWith("sense=")) continue
@@ -483,6 +524,7 @@ export async function runMcpStatusCanary(options: McpStatusCanaryOptions): Promi
     const statusText = requireStatusText(statusResponse)
     const bridgeHealthy = true
     const parsed = parseMcpStatusText(sanitizeMcpCanaryText(statusText))
+    Object.assign(parsed.senses, v2Senses((statusResponse.result as Record<string, unknown>).structuredContent))
     const canary = validateMcpStatus(parsed, requiredSenses, {
       agent: options.agent,
       ignoreOverviewHealth: options.ignoreOverviewHealth,
@@ -535,7 +577,7 @@ export function formatMcpStatusCanaryResult(result: McpStatusCanaryResult): stri
   ].join("\n")
 }
 
-export function formatMcpStatusDoctorResult(result: McpStatusCanaryResult, agent: string): string {
+export function formatMcpStatusDoctorResult(result: McpStatusCanaryResult, agent: string, onOuroV2 = false): string {
   const rawDetails = result.details.filter((line) =>
     !line.startsWith("repair ")
     && !line.startsWith("reload required:")
@@ -557,7 +599,7 @@ export function formatMcpStatusDoctorResult(result: McpStatusCanaryResult, agent
     lines.push(...formatMcpBridgeRepairDetails(repair).map((line) => `  ${line}`))
   } else {
     lines.push("next checks:")
-    lines.push(...formatMcpDoctorNextStepDetails(buildMcpDoctorNextSteps(result, agent)).map((line) => `  ${line}`))
+    lines.push(...formatMcpDoctorNextStepDetails(buildMcpDoctorNextSteps(result, agent, onOuroV2)).map((line) => `  ${line}`))
   }
   return lines.join("\n")
 }

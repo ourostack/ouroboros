@@ -113,13 +113,13 @@ Agents can be connected to developer tools (Claude Code, Codex) via the MCP brid
 1. Start the daemon in dev mode: `ouro dev` (from the repo) or `ouro dev --repo-path /path/to/repo`.
 2. Register the MCP server and hooks: `ouro setup --tool claude-code --agent <name>`.
 3. The dev tool now has access to `send_message`, `check_response`, `status`, `delegate`, and other MCP tools.
-4. Lifecycle hooks (SessionStart, Stop, PostToolUse) fire automatically, giving the agent passive awareness of coding activity.
+4. For an agent on v1, lifecycle hooks (SessionStart, Stop, PostToolUse) fire automatically, giving the agent passive awareness of coding activity.
 
 When working on the harness itself, `ouro dev` auto-builds from source, disables launchd auto-restart for the production daemon, and persists the repo path for convenience. Run `ouro up` to return to production mode.
 
 Hook events are fire-and-forget — they never block the dev tool. If the daemon isn't running, hooks exit silently.
 
-For an agent that runs on the v2 daemon (`ouro-v2 up`), register `ouro-v2 mcp-serve --agent <name>` (add `--friend <id>` to speak for a friend) instead: it serves `send_message`, `check_response` and `status` (plus read tools) through the v2 daemon; v1's other conversation tools (`request_decision`, `report_blocker`, ...) are gone there, so say the same thing in `send_message` ("Blocked: ..."). `ouro setup --tool` writes the v1 command, whose turns go to the v1 daemon only.
+For an agent that runs on ouro-v2, start it with `ouro up --agent <name>` and use the same `ouro setup` command: what it registers, `ouro mcp-serve --agent <name>` (add `--friend <id>` to speak for a friend), serves `send_message`, `check_response` and `status` (plus read tools) through the v2 daemon; v1's other conversation tools (`request_decision`, `report_blocker`, ...) are gone there, so say the same thing in `send_message` ("Blocked: ..."). It gets no lifecycle hooks.
 
 ### Shipping Speed (Required)
 
