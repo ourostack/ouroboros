@@ -487,6 +487,14 @@ describe("captureV2Command", () => {
     expect(await captureV2Command(["status"], { ...lookup, withinMs: 200 })).toMatchObject({ exitCode: null })
   })
 
+  it("lets a slow one finish by itself when asked to", async () => {
+    const lookup = install("#!/bin/sh\nsleep 1\nps -o pgid= -p $$ > \"$(dirname \"$0\")/group\"\necho $$ > \"$(dirname \"$0\")/done\"\n")
+    expect(await captureV2Command(["run-turn"], { ...lookup, withinMs: 200, leaveRunning: true })).toMatchObject({ exitCode: null })
+    await vi.waitFor(() => expect(fs.readFileSync(path.join(home, "done"), "utf-8").trim()).not.toBe(""), { timeout: 15_000 })
+    // Its own process group, so ending the caller's launchd job doesn't end the turn.
+    expect(fs.readFileSync(path.join(home, "group"), "utf-8").trim()).toBe(fs.readFileSync(path.join(home, "done"), "utf-8").trim())
+  })
+
   it("reads a signal as a failure, and says when it can't start or isn't there", async () => {
     expect(await captureV2Command(["status"], install("#!/bin/sh\nkill -TERM $$\n"))).toMatchObject({ exitCode: 143 })
     expect(await captureV2Command(["status"], install("#!/no/such/program\n"))).toMatchObject({ exitCode: 126, stderr: expect.stringContaining("can't start") })

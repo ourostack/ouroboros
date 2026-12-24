@@ -134,7 +134,7 @@ ouro poke <agent> --task smoke-task
 
 Expected:
 
-- `ouro msg` queues or delivers through the daemon cleanly
+- `ouro msg` queues or delivers through the daemon cleanly; for an ouro-v2 agent it prints the reply
 - `ouro poke` triggers task work for that agent
 
 ## 6. Sense Smoke

@@ -191,7 +191,7 @@ export async function runV2Command(name: string, args: string[], lookup: OuroV2L
 
 /** How a captured `ouro-v2` command ended. */
 export interface V2Answer {
-  /** Null when it was stopped for taking too long, so what it did is unknown. */
+  /** Null when it took too long: it was stopped, so what it did is unknown, or left running when that was asked for. */
   exitCode: number | null
   stdout: string
   stderr: string
@@ -202,8 +202,15 @@ export interface V2Answer {
 // 25 seconds (UP_ANSWERS in engine/crates/ouro-cli/src/lib.rs). Raise it if a healthy command ever needs longer.
 const V2_ANSWERS_WITHIN_MS = 2 * 60_000
 
+/** How long to wait for an `ouro-v2` command, and what happens to one that takes longer. */
+export interface V2Patience {
+  withinMs?: number
+  /** Let it finish by itself after the wait, even once this process and its launchd job have ended. */
+  leaveRunning?: boolean
+}
+
 /** Runs one `ouro-v2` command line and resolves with what it printed, or null when ouro-v2 isn't installed. */
-export async function captureV2Command(args: string[], lookup: OuroV2Lookup & { withinMs?: number } = {}): Promise<V2Answer | null> {
+export async function captureV2Command(args: string[], lookup: OuroV2Lookup & V2Patience = {}): Promise<V2Answer | null> {
   const binary = findOuroV2Binary(lookup)
   if (!binary) return null
   emitNervesEvent({
@@ -220,9 +227,10 @@ export async function captureV2Command(args: string[], lookup: OuroV2Lookup & { 
   const errFd = fs.openSync(err, "w", 0o600)
   try {
     const exitCode = await new Promise<number | null>((resolve, reject) => {
-      const child = spawn(binary, args, { stdio: ["ignore", outFd, errFd] })
+      const child = spawn(binary, args, { stdio: ["ignore", outFd, errFd], detached: lookup.leaveRunning === true })
       const timer = setTimeout(() => {
-        child.kill("SIGKILL")
+        if (lookup.leaveRunning) child.unref()
+        else child.kill("SIGKILL")
         resolve(null)
       }, lookup.withinMs ?? V2_ANSWERS_WITHIN_MS)
       child.once("error", (error) => {

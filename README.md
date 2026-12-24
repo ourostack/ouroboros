@@ -82,13 +82,13 @@ Every agent lives outside this repo in `~/AgentBundles/<agent>.ouro/`: `agent.js
 
 ### Reaching an agent from Orca or a script
 
-Orca mail can't reach an Ouro agent. Orca delivers only to its own terminals, Runs, Dispatches and bots, so `orca orchestration send --to <agent>` fails with `terminal_not_found`. The `--from <agent>` on Orca mail an agent sends is only a label, so mail back to that name fails the same way. Send the message through Ouro instead. This runs one turn and prints the agent's reply:
+Orca mail can't reach an Ouro agent. Orca delivers only to its own terminals, Runs, Dispatches and bots, so `orca orchestration send --to <agent>` fails with `terminal_not_found`. The `--from <agent>` on Orca mail an agent sends is only a label, so mail back to that name fails the same way. Send the message through Ouro instead, which prints the agent's reply:
 
 ```bash
-ouro-v2 run-turn --bundle ~/AgentBundles/<agent>.ouro --session <your-name> --message "<message>"
+ouro msg --to <agent> --session <your-name> --why "<reason>" "<message>"
 ```
 
-`--session` keeps your conversation apart from other callers', who otherwise share the `cli` session. On v1, `ouro msg --to <agent> --why "<reason>" "<message>"` queues the message and wakes the agent; for an agent that `ouro-v2` serves, `ouro msg` refuses with `runs-on-v2` and prints the `ouro-v2 run-turn` command that reaches it. An Ouro agent that sends Orca mail should end the mail with this command, filled in with its own name, so the recipient can reply.
+`--session` keeps your conversation apart from other callers', who otherwise share the `cli` session. When the answer takes over 45 seconds, `ouro msg` stops waiting and the agent goes on; read the reply later with `ouro sessions --agent <agent> --show <your-name>`. An agent on v1 is woken with the message and answers in its own time, so `ouro msg` prints only that it was queued. An Ouro agent that sends Orca mail should end the mail with this command, filled in with its own name, so the recipient can reply.
 
 ## Work on the harness
 

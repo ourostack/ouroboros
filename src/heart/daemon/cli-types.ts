@@ -234,7 +234,7 @@ export interface OuroCliDeps {
   /** Runs a command ouro-v2 does and resolves with its exit code, or null when ouro-v2 isn't installed; the real one is runV2Command in v2-daemon.ts. */
   runV2Command?: (name: string, args: string[]) => Promise<number | null>
   /** Runs an ouro-v2 command and resolves with what it printed, or null when ouro-v2 isn't installed; the real one is captureV2Command in v2-daemon.ts. */
-  captureV2Command?: (args: string[]) => Promise<import("./v2-daemon").V2Answer | null>
+  captureV2Command?: (args: string[], patience?: import("./v2-daemon").V2Patience) => Promise<import("./v2-daemon").V2Answer | null>
   /** Opens a URL in the person's browser; `ouro desk` admin sign-in uses it. */
   openUrl?: (url: string) => Promise<void> | void
   startShepherdChat?: (options: { agent: string; session?: string; socketPath: string; web?: boolean }) => Promise<void>

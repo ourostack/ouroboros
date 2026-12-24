@@ -15,7 +15,7 @@ vi.mock("child_process", async (original) => {
 })
 
 import { runOuroCli, type OuroCliDeps } from "../../../heart/daemon/daemon-cli"
-import { findLiveV2Daemon, findOuroV2Binary, isV2Bundle, listChoosableAgents, startV2Chat } from "../../../heart/daemon/v2-daemon"
+import { findLiveV2Daemon, findOuroV2Binary, isV2Bundle, listChoosableAgents, startV2Chat, type V2Answer, type V2Patience } from "../../../heart/daemon/v2-daemon"
 import { listHomeBundleAgents } from "../../../heart/daemon/agent-discovery"
 import { runtimeReplacementMarkerPath } from "../../../heart/daemon/runtime-replacement-handoff"
 import { createDefaultSelfUpdateDeps } from "../../../heart/versioning/self-update-defaults"
@@ -130,43 +130,107 @@ describe("findLiveV2Daemon", () => {
   })
 })
 
-describe("ouro msg for an agent ouro-v2 serves", () => {
-  it("refuses with runs-on-v2 and names the ouro-v2 command, queuing nothing", async () => {
+describe("ouro msg for an ouro-v2 agent", () => {
+  /** An ouro-v2 agent that has run here; its daemon is stopped, as the message must get through either way. */
+  function v2Agent(bundlesRoot: string, name = "slugger"): string {
+    const bundleRoot = writeBundle(bundlesRoot, name, { agentJson: V2_AGENT_JSON, meta: { engine: "rust-v2" } })
+    fs.mkdirSync(path.join(bundleRoot, "state"), { recursive: true })
+    fs.writeFileSync(path.join(bundleRoot, "state", "ouro.db"), "")
+    return bundleRoot
+  }
+
+  /** Runs `ouro msg` with ouro-v2 standing in as `answer`; resolves with the text, or the error it failed with. */
+  async function msg(bundlesRoot: string, answer: V2Answer | null, ...args: string[]) {
+    const deps = { ...msgDeps(bundlesRoot), captureV2Command: vi.fn(async (_args: string[], _patience?: V2Patience) => answer) }
+    const result = await runOuroCli(["msg", ...args], deps).catch((error: Error & { code?: string }) => error)
+    return { deps, result }
+  }
+  const turn = (data: unknown): V2Answer => ({ exitCode: 0, stdout: JSON.stringify({ ok: true, data }), stderr: "" })
+
+  it("runs one turn whether its daemon runs or not, prints only the reply and queues nothing", async () => {
     const bundlesRoot = tempRoot()
-    const bundleRoot = path.join(bundlesRoot, "slugger.ouro")
-    writeDescriptor(bundleRoot, descriptor(process.pid))
-    const deps = msgDeps(bundlesRoot)
-
-    const refusal = await runOuroCli(["msg", "--to", "slugger", "hi"], deps).catch((error: unknown) => error)
-
-    expect(refusal).toBeInstanceOf(Error)
-    expect((refusal as Error & { code?: string }).code).toBe("runs-on-v2")
-    expect((refusal as Error).message).toBe([
-      "slugger runs on ouro-v2, which doesn't read ouro msg's queue, so nothing was sent.",
-      `Send it with ouro-v2, which prints slugger's reply: ouro-v2 run-turn --bundle ${bundleRoot} --message "<message>"`,
-    ].join("\n"))
-    expect(deps.sendCommand).not.toHaveBeenCalled()
-    expect(deps.fallbackPendingMessage).not.toHaveBeenCalled()
-    expect(fs.existsSync(path.join(bundleRoot, "inbox"))).toBe(false)
+    const bundleRoot = v2Agent(bundlesRoot)
+    for (const live of [false, true]) {
+      if (live) writeDescriptor(bundleRoot, descriptor(process.pid))
+      const { deps, result } = await msg(bundlesRoot, turn({ status: "completed", text: "all quiet", approval: null }), "--to", "slugger", "hi")
+      expect(result).toBe("all quiet")
+      expect(deps.writeStdout).toHaveBeenCalledExactlyOnceWith("all quiet")
+      expect(deps.captureV2Command.mock.calls).toEqual([[
+        ["run-turn", "--json", "--bundle", bundleRoot, "--session", "cli", "--message=hi"],
+        { withinMs: 45_000, leaveRunning: true },
+      ]])
+      expect(deps.sendCommand).not.toHaveBeenCalled()
+      expect(deps.fallbackPendingMessage).not.toHaveBeenCalled()
+    }
   })
 
-  it("quotes a bundle path the shell would split", async () => {
+  it("passes on the session and the task, and finds the agent whatever case its name was typed in", async () => {
+    const bundlesRoot = tempRoot()
+    v2Agent(bundlesRoot)
+    const { deps } = await msg(bundlesRoot, turn({ status: "completed", text: "ok" }), "--to", "Slugger", "--session", "housesitter", "--task", "t-1", "status?")
+    expect(deps.captureV2Command.mock.calls[0]![0].slice(4)).toEqual(["--session", "housesitter", "--message=status?\n\nTask: t-1"])
+  })
+
+  it("says where the reply will be when the turn outlasts the wait", async () => {
+    const bundlesRoot = tempRoot()
+    v2Agent(bundlesRoot)
+    const { result } = await msg(bundlesRoot, { exitCode: null, stdout: "", stderr: "" }, "--to", "slugger", "--session", "my job", "hi")
+    expect(result).toBe("Sent. slugger is still working on it. Read the reply when it's done: ouro sessions --agent slugger --show 'my job'")
+  })
+
+  it("says so when the turn stopped without an ordinary reply", async () => {
+    const bundlesRoot = tempRoot()
+    v2Agent(bundlesRoot)
+    const say = async (answer: V2Answer) => (await msg(bundlesRoot, answer, "--to", "slugger", "hi")).result
+    expect(await say(turn({ status: "completed", text: "" }))).toBe("slugger finished and had nothing to say.")
+    expect(await say(turn({ status: "loop_broken", text: "same call five times" }))).toBe("slugger's turn ended early (loop_broken).\nsame call five times")
+    expect(await say(turn({ status: "timed_out", text: "" }))).toBe("slugger's turn ended early (timed_out).")
+    expect(await say(turn({ status: "awaiting_approval", text: "", approval: { tool: "shell" } }))).toContain("before it runs shell. See what it would do: ouro approvals --agent slugger")
+    expect(await say({ exitCode: 0, stdout: "completed: hello\n", stderr: "" })).toBe("completed: hello")
+  })
+
+  it("fails with ouro-v2's reason, in words Housesitter doesn't take for a message to send again", async () => {
+    const bundlesRoot = tempRoot()
+    v2Agent(bundlesRoot)
+    const say = async (stdout: string, stderr: string) => {
+      const { result } = await msg(bundlesRoot, { exitCode: 1, stdout, stderr }, "--to", "slugger", "hi")
+      expect(result).toMatchObject({ code: "turn-failed", message: expect.not.stringContaining("runs on ouro-v2") })
+      return (result as Error).message.split("\n").slice(1).join("\n")
+    }
+    expect(await say(JSON.stringify({ error: { problem: "no credential", fix: "run auth" } }), "")).toBe("no credential\nFix: run auth")
+    expect(await say(JSON.stringify({ error: { problem: "no credential" } }), "")).toBe("no credential")
+    expect(await say("", "panicked\n")).toBe("panicked")
+    expect(await say("", "")).toBe("ouro-v2 stopped with exit code 1 and said nothing.")
+  })
+
+  it("sends nothing and says why when ouro-v2 is missing, the agent hasn't run here, or no agent has the name", async () => {
     const bundlesRoot = tempRoot("Agent Bundles")
-    const bundleRoot = path.join(bundlesRoot, "slugger.ouro")
-    writeDescriptor(bundleRoot, descriptor(process.pid))
-
-    await expect(runOuroCli(["msg", "--to", "slugger", "hi"], msgDeps(bundlesRoot)))
-      .rejects.toThrow(`ouro-v2 run-turn --bundle '${bundleRoot}' --message "<message>"`)
+    const bundleRoot = v2Agent(bundlesRoot)
+    // Housesitter starts the turn itself when it reads "runs on ouro-v2".
+    expect((await msg(bundlesRoot, null, "--to", "slugger", "hi")).result).toMatchObject({
+      code: "v2-missing",
+      message: expect.stringMatching(new RegExp(`^slugger runs on ouro-v2.*'${bundleRoot}'`, "s")),
+    })
+    writeBundle(bundlesRoot, "cy", { agentJson: V2_AGENT_JSON, meta: { engine: "rust-v2" } })
+    const cloned = await msg(bundlesRoot, null, "--to", "cy", "hi")
+    expect(cloned.result).toMatchObject({ code: "no-agent", message: expect.stringContaining("ouro up --agent cy") })
+    const typo = await msg(bundlesRoot, null, "--to", "sluger", "hi")
+    expect(typo.result).toMatchObject({ code: "no-agent", message: expect.stringContaining("Agents here: cy, slugger.") })
+    for (const { deps } of [cloned, typo]) {
+      expect(deps.captureV2Command).not.toHaveBeenCalled()
+      expect(deps.sendCommand).not.toHaveBeenCalled()
+    }
   })
 
-  it("still sends through the v1 daemon once ouro-v2's process has exited", async () => {
-    const bundlesRoot = tempRoot()
-    writeDescriptor(path.join(bundlesRoot, "slugger.ouro"), descriptor(EXITED_PID))
-    const deps = msgDeps(bundlesRoot)
-
-    await runOuroCli(["msg", "--to", "slugger", "hi"], deps)
-
-    expect(deps.sendCommand).toHaveBeenCalledWith("/tmp/ouro-test.sock", expect.objectContaining({ kind: "message.send", to: "slugger", content: "hi" }))
+  it("still goes through the v1 daemon for a v1 agent beside it, and where no agent runs on ouro-v2", async () => {
+    const mixed = tempRoot()
+    v2Agent(mixed)
+    writeBundle(mixed, "ouro", { agentJson: { version: 2, enabled: true }, meta: { runtimeVersion: "0.1.0" } })
+    for (const [root, to] of [[mixed, "ouro"], [tempRoot(), "anyone"]] as const) {
+      const { deps } = await msg(root, null, "--to", to, "hi")
+      expect(deps.sendCommand).toHaveBeenCalledWith("/tmp/ouro-test.sock", expect.objectContaining({ kind: "message.send", to, content: "hi" }))
+      expect(deps.captureV2Command).not.toHaveBeenCalled()
+    }
   })
 })
 

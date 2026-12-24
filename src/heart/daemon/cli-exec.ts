@@ -1047,18 +1047,14 @@ function daemonDown(kind: string): never {
   throw Object.assign(new Error(message), { code: "daemon-down" })
 }
 
-/**
- * `ouro msg` for an agent ouro-v2 serves fails with the `runs-on-v2` code its card names: ouro-v2 never reads the v1
- * daemon's queue, so nothing is queued, and the answer names the ouro-v2 command that reaches the agent.
- */
-function refuseMessageForV2Agent(agent: string, deps: OuroCliDeps): void {
-  const bundleRoot = agentBundleRoot(agent, deps)
-  if (!findLiveV2Daemon(bundleRoot)) return
-  const message = [
-    `${agent} runs on ouro-v2, which doesn't read ouro msg's queue, so nothing was sent.`,
-    `Send it with ouro-v2, which prints ${agent}'s reply: ouro-v2 run-turn --bundle ${shellArg(bundleRoot)} --message "<message>"`,
-  ].join("\n")
-  throw Object.assign(new Error(message), { code: "runs-on-v2" })
+/** Sends an `ouro msg` to an ouro-v2 agent and prints its reply; null when the agent's messages go through the v1 daemon. */
+async function messageV2Agent(command: Extract<OuroCliCommand, { kind: "message.send" }>, deps: OuroCliDeps): Promise<string | null> {
+  const { sendToV2Agent } = await import("./v2-message")
+  const sent = await sendToV2Agent(command, deps)
+  if (!sent) return null
+  if (sent.failed) throw Object.assign(new Error(sent.text), { code: "turn-failed" })
+  deps.writeStdout(sent.text)
+  return sent.text
 }
 
 /** The error for a command that needs ouro-v2 where it isn't installed. It is here because the Ouro AX census looks for a card's codes in this file. */
@@ -10821,7 +10817,10 @@ export async function runOuroCli(args: string[], deps: OuroCliDeps = createDefau
     return `clone complete: ${agentName}`
   }
 
-  if (command.kind === "message.send") refuseMessageForV2Agent(command.to, deps)
+  if (command.kind === "message.send") {
+    const reply = await messageV2Agent(command, deps)
+    if (reply !== null) return reply
+  }
   if (command.kind === "daemon.stop") {
     const stopped = await stopV2Agents(command, deps)
     if (stopped) {
