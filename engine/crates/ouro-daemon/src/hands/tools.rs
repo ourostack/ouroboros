@@ -537,7 +537,13 @@ impl DaemonTools {
 
     /// `peek_session`: what a session, or every session, was sent, received and rested on, over
     /// whatever window the call names, and whether a turn is running there now.
-    fn peek_session(&self, input: &Value, ctx: &ToolContext) -> Result<String, String> {
+    fn peek_session(
+        &self,
+        input: &Value,
+        call_id: &str,
+        ctx: &ToolContext,
+        cancel: &CancelToken,
+    ) -> Result<String, String> {
         if ctx.trust < Trust::Family {
             return Err(format!(
                 "`peek_session` needs Family trust; effective trust is {:?}",
@@ -550,13 +556,30 @@ impl DaemonTools {
             .ok_or_else(|| harness_gap("the store is not open"))?;
         let labels = Labels::new(store, &self.bundle_root);
         let running = self.running();
-        let (session, others) = input["session"]
-            .as_str()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(|s| labels.resolve(s, &ctx.session_id, &running))
-            .transpose()?
-            .unzip();
+        let asked = input["session"].as_str().map(str::trim);
+        let asked = asked.filter(|s| !s.is_empty());
+        let found = asked.map(|s| labels.resolve(s, &ctx.session_id, &running));
+        // One made for another machine goes no further.
+        let made_here = ctx.action_key.as_deref() != Some(call_id);
+        let copies = self.copies.get().filter(|_| made_here);
+        let mut out_of_date = None;
+        if let (Some(copies), Some(asked)) = (copies, asked) {
+            // Its transport, whether by its id or its name: `imessage chat with Pat`.
+            let known = found.as_ref().and_then(|f| f.as_ref().ok());
+            let named = known.map_or(asked, |(id, _)| id);
+            let sense = named.split([':', ' ']).next().unwrap_or(named);
+            let sense = sense.to_lowercase();
+            if self.runtime_info.configured_senses.contains_key(&sense)
+                && copies.is_elsewhere(self.host().as_ref(), &sense)
+            {
+                match copies.peek_there(&sense, &ctx.session_id, ctx.trust, input, cancel) {
+                    Ok(out) => return Ok(out),
+                    Err(why) if known.is_none() => return Err(why),
+                    Err(why) => out_of_date = Some(why),
+                }
+            }
+        }
+        let (session, others) = found.transpose()?.unzip();
         let mark = |key: &str| -> Result<Option<Mark>, String> {
             let raw = match &input[key] {
                 Value::Null => return Ok(None),
@@ -651,6 +674,24 @@ impl DaemonTools {
             })
             .collect::<Result<_, String>>()?;
         let mut out = json!({"newest_first": entries});
+        if let Some(why) = &out_of_date {
+            out["out_of_date"] = json!(format!(
+                "This is only what this machine has, so newer messages and notes may be missing: {why}."
+            ));
+        }
+        let mut elsewhere = copies.map(|c| c.senses_elsewhere()).unwrap_or_default();
+        let host = self.host();
+        elsewhere.retain(|sense, _| host.as_ref().is_none_or(|h| !h.is_connected(sense)));
+        if asked.is_none() && !elsewhere.is_empty() {
+            let chats: Vec<String> = elsewhere
+                .iter()
+                .map(|(sense, on)| format!("{sense} on {}", on.join(" and ")))
+                .collect();
+            out["covers"] = json!(format!(
+                "This machine's sessions only. Not {}; name a chat to read it there.",
+                chats.join(", ")
+            ));
+        }
         if let Some(older) = older {
             // The whole next call, so its session and since aren't lost.
             out["older"] = input.clone();
@@ -668,6 +709,8 @@ impl DaemonTools {
             if let Some(chat) = labels.session(session).name {
                 out["chat"] = json!(chat);
             }
+        }
+        if let Some(session) = session.as_ref().filter(|_| out_of_date.is_none()) {
             out["running"] = running
                 .iter()
                 .find(|t| &t.session_id == session)
@@ -1596,7 +1639,7 @@ impl ToolExecutor for DaemonTools {
             .with_effect(Effect::Write, false),
             ToolDescriptor::new(
                 "peek_session",
-                "Read what happened in a session, in full, newest first, and whether a turn is running there now. Each entry has a `kind`: `sent` is yours, `by` the session of yours that sent it; `received` came in, `by` that person; `rested` is why you said nothing; `steer_pending` is guidance from `steer_session` the session has not acted on yet, `steer_delivered` once it has. `since`, `until` and `limit` have no maximum; `older` in the result is the call for the next page. To pass a message on word for word, pipe `ouro-v2 sessions --message <id>`. Family trust.",
+                "Read what happened in a session, newest first, and whether a turn is running there now. A chat on another of your machines is read there (`on`). Each entry has a `kind`: `sent` is yours, `by` the session of yours that sent it; `received` came in, `by` that person; `rested` is why you said nothing; `steer_pending` is guidance from `steer_session` the session has not acted on yet, `steer_delivered` once it has. `since`, `until` and `limit` have no maximum; `older` in the result is the call for the next page. To pass one on word for word, pipe `ouro-v2 sessions --message <id>`. Family trust.",
                 json!({
                     "type": "object",
                     "properties": {
@@ -1661,7 +1704,7 @@ impl ToolExecutor for DaemonTools {
             "send_message" => self.send_message(&call.input, &call.id, ctx, cancel),
             "voice_call" => self.voice_call(&call.input, &call.id, ctx, cancel),
             "steer_session" => self.steer_session(&call.input, ctx),
-            "peek_session" => self.peek_session(&call.input, ctx),
+            "peek_session" => self.peek_session(&call.input, &call.id, ctx, cancel),
             "whereabouts" => self.whereabouts(&call.input, ctx),
             "mail_sender" => self.mail_sender(&call.input, ctx),
             "set_time_zone" => self.set_time_zone(&call.input, ctx),

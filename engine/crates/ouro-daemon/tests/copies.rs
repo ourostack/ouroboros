@@ -3644,3 +3644,85 @@ mod phone {
         );
     }
 }
+
+#[cfg(unix)]
+mod reading {
+    use super::*;
+
+    fn peek(from: &Copy, input: Value) -> JoinHandle<Result<Value, String>> {
+        let daemon = Arc::clone(&from.daemon);
+        std::thread::spawn(move || tool_by(&daemon, "peek_session", &input))
+    }
+
+    /// What was asked in the book club's chat, on the machine that has Teams.
+    fn book_club(w: &World, teams: &Chatting, up: &[&Copy]) {
+        let asked = InboundParams {
+            transport_meta: json!({"chat_name": "Book club", "is_group": true}),
+            ..w.in_teams()
+        };
+        assert!(teams.sense.send_inbound(&asked).unwrap().accepted);
+        w.pass(MINUTE, up);
+    }
+
+    fn texts(out: &Value) -> String {
+        out["newest_first"].to_string()
+    }
+
+    #[test]
+    fn a_chat_is_read_on_the_machine_that_has_its_sense() {
+        let (w, first, second, teams) = teams_on_the_first();
+        let up = [&first, &second];
+        book_club(&w, &teams, &up);
+        // The second machine never heard of this chat, by its id or by its name.
+        for session in ["teams:a:chat", "teams group \"Book club\""] {
+            let out = until_sent(&w, &up, peek(&second, json!({"session": session}))).unwrap();
+            assert_eq!(out["on"], "mini", "{out}");
+            assert_eq!(out["session"], "teams:a:chat", "{out}");
+            assert!(texts(&out).contains("question one"), "{out}");
+            assert!(out.get("out_of_date").is_none(), "{out}");
+        }
+        assert_eq!(left_of_calls(&w), "");
+        // Where Teams is, the same read asks no one.
+        let here = tool_on(&first, "peek_session", json!({"session": "teams:a:chat"})).unwrap();
+        assert!(here.get("on").is_none(), "{here}");
+        // One of every session says what it leaves out.
+        let all = tool_on(&second, "peek_session", json!({})).unwrap();
+        let covers = all["covers"].as_str().unwrap();
+        assert!(covers.contains("teams on mini"), "{covers}");
+        let all = tool_on(&first, "peek_session", json!({})).unwrap();
+        assert!(!all["covers"].to_string().contains("teams"), "{all}");
+        // A session that isn't a chat is read where it is.
+        let own = tool_on(&second, "peek_session", json!({"session": "cli"})).unwrap();
+        assert!(own.get("out_of_date").is_none(), "{own}");
+    }
+
+    #[test]
+    fn a_chat_whose_machine_is_gone_is_read_here_and_said_to_be_old() {
+        let w = World::new();
+        let first = w.start("mini");
+        let teams = w.teams_on(&first);
+        book_club(&w, &teams, &[&first]);
+        w.copy_database();
+        let second = w.start("studio");
+        w.pass(5 * MINUTE, &[&first, &second]);
+        // It goes to sleep.
+        w.pass(5 * MINUTE, &[&second]);
+        let out = tool_on(&second, "peek_session", json!({"session": "teams:a:chat"})).unwrap();
+        assert!(texts(&out).contains("question one"), "{out}");
+        let old = out["out_of_date"].as_str().unwrap();
+        assert!(old.contains("mini had it and was last heard"), "{old}");
+        assert!(out.get("running").is_none(), "{out}");
+        // Of a chat it has nothing on, it says only why.
+        let none = tool_on(&second, "peek_session", json!({"session": "teams:other"}));
+        let why = none.unwrap_err();
+        assert!(why.contains("mini had it and was last heard"), "{why}");
+        // A task that writes there is told that its view of the chat may be old.
+        second.remind_in(Some(("teams", "a:chat")), "tell", w.clock.now_ms());
+        w.pass(MINUTE, &[&second]);
+        assert_eq!(second.asked("The chat is on another of your machines"), 1);
+        assert_eq!(
+            second.asked("Read it with `peek_session` on `teams:a:chat`"),
+            1
+        );
+    }
+}

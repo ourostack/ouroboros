@@ -15,7 +15,7 @@ use super::*;
 use crate::hands::tools::{phone_key, said_receipt, sent_key};
 use crate::heart::monitors::ANOTHER_MACHINE;
 use ouro_arc::{SENT_ELSEWHERE, SideEffectStatus};
-use ouro_core::{CancelToken, Trust};
+use ouro_core::{CancelToken, OsRng, Trust, random_hex};
 use ouro_sense_host::host::Host;
 use ouro_sense_host::media::OutboundMedia;
 use std::collections::{HashMap, HashSet};
@@ -72,6 +72,7 @@ pub enum For {
     SendMessage,
     VoiceCall,
     CancelScheduledTask,
+    PeekSession,
 }
 
 impl For {
@@ -80,7 +81,13 @@ impl For {
             Self::SendMessage => "send_message",
             Self::VoiceCall => "voice_call",
             Self::CancelScheduledTask => "cancel_scheduled_task",
+            Self::PeekSession => "peek_session",
         }
+    }
+
+    /// Whether making it twice does no more than making it once, whatever senses are up.
+    fn is_safe_again(self) -> bool {
+        matches!(self, Self::CancelScheduledTask | Self::PeekSession)
     }
 
     /// That it certainly didn't happen, and why.
@@ -224,14 +231,46 @@ impl Copies {
         found
     }
 
+    fn has_company(&self) -> bool {
+        let state = lock(&self.state);
+        !state.peers.is_empty() || !state.unread.is_empty()
+    }
+
+    /// Whether the chats of `sense` go on without this machine: it isn't connected here, and the
+    /// agent has other machines.
+    pub fn is_elsewhere(&self, host: Option<&Host>, sense: &str) -> bool {
+        self.has_company() && host.is_none_or(|h| !h.is_connected(sense))
+    }
+
+    /// `peek_session` with `input`, on the machine that has `sense`, or why it couldn't be read
+    /// there.
+    pub fn peek_there(
+        &self,
+        sense: &str,
+        session: &str,
+        trust: Trust,
+        input: &Value,
+        cancel: &CancelToken,
+    ) -> Result<String, String> {
+        let tool = For::PeekSession;
+        let (to, on) = self.who_has(tool, sense, false, self.clock.now_ms())?;
+        match self.ask_once(tool, (&to, &on), session, trust, input, cancel) {
+            End::Said(Ok(said)) => {
+                let mut said: Value = serde_json::from_str(&said).map_err(|e| e.to_string())?;
+                said["on"] = json!(on);
+                Ok(said.to_string())
+            }
+            End::Said(Err(e)) => Err(format!("{on} has `{sense}`, and said: {}", e.why)),
+            End::Never(why) => Err(format!("{on} has `{sense}` and couldn't be asked ({why})")),
+            End::Paused | End::Silent => Err(format!("{on} has `{sense}` and didn't answer")),
+        }
+    }
+
     /// Whether `input`, a call that names its `sense`, goes through [`Self::send_through_another`]: its
     /// sense isn't `connected` here, or another machine may have sent it already. One this machine
     /// tried itself stays here.
     pub fn carries(&self, connected: bool, session: &str, key: &str, input: &Value) -> bool {
-        let others = {
-            let state = lock(&self.state);
-            !state.peers.is_empty() || !state.unread.is_empty()
-        };
+        let others = self.has_company();
         let tried = self.store.get_side_effect(key).ok().flatten();
         self.unanswered(session, key, input).is_some()
             || tried.as_ref().is_some_and(|t| t.action == SENT_ELSEWHERE)
@@ -366,7 +405,6 @@ impl Copies {
         trust: Trust,
         cancel: &CancelToken,
     ) -> Result<(), String> {
-        let _within = cancel.within(Duration::from_millis(WAIT) + GIT_LIMIT);
         let on = &watch.on;
         let again = "To try again, cancel it again.";
         if watch.too_old {
@@ -381,24 +419,8 @@ impl Copies {
                  job may still be running there. {again}"
             ));
         };
-        let now = self.clock.now_ms();
-        let hash = Sha256::digest(format!("{}\ncancel\n{id}\n{now}", self.place.machine));
-        let mut call = Call {
-            id: hash[..16].iter().map(|b| format!("{b:02x}")).collect(),
-            tool: For::CancelScheduledTask,
-            to: to.clone(),
-            to_name: on.clone(),
-            from: self.place.machine.clone(),
-            session: abroad(session),
-            trust,
-            input: json!({"id": id}),
-            key: String::new(),
-            at_ms: now,
-            left_ms: now,
-        };
-        let end = self.ask(&mut call, cancel);
-        self.forget(&call);
-        match end {
+        let (tool, input) = (For::CancelScheduledTask, json!({"id": id}));
+        match self.ask_once(tool, (to, on), session, trust, &input, cancel) {
             End::Said(Ok(_)) => {
                 // Its next note says so too.
                 let mut state = lock(&self.state);
@@ -418,6 +440,37 @@ impl Copies {
                  running there. {again}"
             )),
         }
+    }
+
+    /// Has the machine `to`, an id and a name, make a call that is safe to make again, so nothing
+    /// is kept of it.
+    fn ask_once(
+        &self,
+        tool: For,
+        to: (&str, &str),
+        session: &str,
+        trust: Trust,
+        input: &Value,
+        cancel: &CancelToken,
+    ) -> End {
+        let _within = cancel.within(Duration::from_millis(WAIT) + GIT_LIMIT);
+        let now = self.clock.now_ms();
+        let mut call = Call {
+            id: random_hex(&OsRng, 16),
+            tool,
+            to: to.0.into(),
+            to_name: to.1.into(),
+            from: self.place.machine.clone(),
+            session: abroad(session),
+            trust,
+            input: input.clone(),
+            key: String::new(),
+            at_ms: now,
+            left_ms: now,
+        };
+        let end = self.ask(&mut call, cancel);
+        self.forget(&call);
+        end
     }
 
     /// Leaves `call` for its machine and waits for how it ends.
@@ -602,7 +655,9 @@ impl Copies {
         let has = |p: &&Peer| p.note.senses.iter().any(|s| s == sense);
         let up = state.peers.values().filter(has).filter(|p| p.alive(now));
         let (able, old): (Vec<_>, Vec<_>) = up.partition(|p| {
-            if tool == For::VoiceCall {
+            if tool == For::PeekSession {
+                p.note.takes_peeks
+            } else if tool == For::VoiceCall {
                 p.note.takes_phone_calls
             } else if files {
                 p.note.takes_files
@@ -626,6 +681,10 @@ impl Copies {
                 For::VoiceCall => format!(
                     "{here}. {name} has the voice sense, but it isn't set up to place calls, or its \
                      Ouro is too old to phone for another machine"
+                ),
+                For::PeekSession => format!(
+                    "{here}. {name} has it, but its Ouro is too old to read a session for another \
+                     machine; update it"
                 ),
                 _ => format!(
                     "{here}. {name} has it, but its Ouro is too old to send {}for another machine; \
@@ -709,16 +768,16 @@ impl Copies {
             files = Some(folder);
             call.input = input;
         }
-        let watch = call.tool == For::CancelScheduledTask;
+        let again = call.tool.is_safe_again();
         let said = if too_old(&call) {
-            if watch {
+            if again {
                 // Its sender can't tell whether an earlier try did it.
                 return None;
             }
             Err(format!("{} didn't get to this in time", self.place.name))
         } else if let Some(said) = made_before.clone() {
             said
-        } else if watch || connected {
+        } else if again || connected {
             daemon.call_for_another(&call)
         } else {
             // It may only be connecting again.
@@ -742,7 +801,7 @@ impl Copies {
             Some(!was_handed && row.is_none())
         };
         let said = said.map_err(|why| {
-            if watch {
+            if again {
                 return NoReceipt {
                     why,
                     never_sent: false,
@@ -770,7 +829,7 @@ impl Copies {
         sense: &str,
         call: &Call,
     ) -> Option<Result<String, String>> {
-        if call.tool == For::CancelScheduledTask {
+        if call.tool.is_safe_again() {
             return None;
         }
         let unsure = || Err("it was tried here before, and nothing says how it ended".into());
