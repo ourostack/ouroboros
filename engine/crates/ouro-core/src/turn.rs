@@ -15,7 +15,7 @@ use crate::exec::{
 use crate::hooks::{HookEvent, HookOutcome, Hooks};
 use crate::message::{
     ContentBlock, Effect, Message, Role, ToolDescriptor, apply_conversation_cache_checkpoint,
-    cut_off_call, sort_tool_descriptors,
+    cut_off_call, sort_tool_descriptors, tail,
 };
 pub use crate::policy::ApprovalDisposition;
 use crate::policy::{
@@ -38,7 +38,8 @@ pub const DEFAULT_MAX_PARALLEL_READS: usize = 8;
 /// Sent as the user's next message when a step hit the output token limit in its text.
 pub const CONTINUE_PROMPT: &str = "[harness: cut off] Your reply was cut off at the output token limit. Continue exactly where it stopped, without repeating anything.";
 
-/// Sent instead when the step had only thought: no text and no call came out of it.
+/// Sent instead when the step had only thought: no text and no call came out of it. Either
+/// prompt goes on with the last words of the reply so far.
 pub const THOUGHT_ONLY_PROMPT: &str = "[harness: cut off] Your last step used its whole output token limit on thinking, so it said nothing and called nothing. That thinking is gone. Go on with a smaller piece of the work: thinking, text and calls share one limit per step.";
 
 /// Opens the message that has a turn go on after the daemon restarted or the model failed.
@@ -5763,6 +5764,9 @@ fn drive(
                 let mut emitted_this_step = false;
                 let mut pending = String::new();
                 let mut emit = |chunk: &str| {
+                    if chunk.is_empty() {
+                        return;
+                    }
                     if !emitted_this_step {
                         if emitted_prior_step && !continuing {
                             cb("\n\n");
@@ -5772,20 +5776,23 @@ fn drive(
                     cb(chunk);
                 };
                 // Every step may be silent, even after the chat has seen a progress update.
-                let mut checking = cfg.rest_enabled && !continuing;
+                let mut checking = cfg.rest_enabled || continuing;
                 let resp = collect_response_streaming(stream, |chunk| {
                     if checking {
                         pending.push_str(chunk);
-                        if !crate::may_become_silent(&pending) {
-                            checking = false;
-                            emit(&pending);
+                        checking = match &so_far {
+                            Some(so_far) => may_restart(so_far, &pending),
+                            None => crate::may_become_silent(&pending),
+                        };
+                        if !checking {
+                            emit(without_restart(so_far.as_deref(), &pending));
                         }
                     } else {
                         emit(chunk);
                     }
                 });
-                if checking && resp.is_ok() && !crate::is_silent_reply(&pending) {
-                    emit(&pending);
+                if checking && resp.is_ok() && (continuing || !crate::is_silent_reply(&pending)) {
+                    emit(without_restart(so_far.as_deref(), &pending));
                 }
                 if resp.is_ok() && emitted_this_step {
                     emitted_prior_step = true;
@@ -5815,6 +5822,13 @@ fn drive(
                 .attr("output_tokens", response.usage.output_tokens),
         );
         crate::message::keep_only_said(&mut response.blocks, continuing);
+        let first = response.blocks.iter_mut().find_map(|b| match b {
+            ContentBlock::Text { text, .. } => Some(text),
+            _ => None,
+        });
+        if let Some(text) = first {
+            *text = without_restart(so_far.as_deref(), text).to_string();
+        }
         let text = response.text();
         // A deliberate marker, never a blank response: that one is retried below.
         let silent = !continuing && !text.trim().is_empty() && crate::is_silent_reply(&text);
@@ -5869,14 +5883,21 @@ fn drive(
                 .into());
             }
             if stop == StopReason::MaxTokens {
-                let prompt = if text.trim().is_empty() {
+                let so_far = so_far.unwrap_or_default() + &text;
+                let mut prompt = String::from(if text.trim().is_empty() {
                     // Thinking with nothing after it can't be sent back, so it isn't kept.
                     THOUGHT_ONLY_PROMPT
                 } else {
                     history.push(message);
                     CONTINUE_PROMPT
-                };
-                history.push(Message::user_text(prompt));
+                });
+                if !so_far.trim().is_empty() {
+                    let end = tail(&so_far);
+                    prompt += &format!(
+                        " Its last words are {end:?}. The reader already has those: start with the very next word, even in the middle of a line or sentence, and don't start that line again."
+                    );
+                }
+                history.push(Message::user_text(&prompt));
                 deps.telemetry.emit(
                     event(deps, cfg, "max_tokens_continuation", Level::Info)
                         .attr("step", breaker.steps()),
@@ -5888,7 +5909,7 @@ fn drive(
                     dctx.ownership_fence,
                 )?;
                 // The same words again and again, or none, are no progress.
-                if let Some(reason) = breaker.record("reply", &text.into(), prompt) {
+                if let Some(reason) = breaker.record("reply", &text.into(), &prompt) {
                     return Ok(loop_broken(deps, cfg, reason, *usage));
                 }
                 continue;
@@ -6066,8 +6087,11 @@ pub fn finished_reply(turn: &[Message]) -> Option<String> {
         return None;
     }
     let before = turn.iter().rposition(|m| !m.proactive_outbound)?;
-    let so_far = mid_reply(&turn[..before]).0.unwrap_or_default();
-    Some(so_far + &last.text())
+    Some(match mid_reply(&turn[..before]).0 {
+        // How a step that had nothing more to say is saved.
+        Some(so_far) if last.text() == crate::SILENT_REPLY => so_far,
+        so_far => so_far.unwrap_or_default() + &last.text(),
+    })
 }
 
 /// The reply `history` ends in the middle of, if the output token limit cut one, and the
@@ -6089,6 +6113,29 @@ pub(crate) fn mid_reply(mut history: &[Message]) -> (Option<String>, &[Message])
         };
     }
     (reply, history)
+}
+
+/// The line and the sentence a cut reply stopped in. A model asked to go on often starts one of
+/// them again. A single word is left out: going on may rightly begin with the same one.
+fn unfinished(so_far: &str) -> impl Iterator<Item = &str> {
+    let line = so_far.rsplit('\n').next().unwrap_or_default();
+    let sentence = line.rsplit(". ").next().unwrap_or_default();
+    [line, sentence]
+        .into_iter()
+        .filter(|part| part.trim().contains(' '))
+}
+
+/// Whether `text`, the start of a continuation, may still turn out to start that part again.
+fn may_restart(so_far: &str, text: &str) -> bool {
+    unfinished(so_far)
+        .any(|part| part.len() > text.trim_start().len() && part.starts_with(text.trim_start()))
+}
+
+/// A continuation's `text` without the part of the reply it started again word for word.
+fn without_restart<'a>(so_far: Option<&str>, text: &'a str) -> &'a str {
+    so_far
+        .and_then(|so_far| unfinished(so_far).find_map(|part| text.trim_start().strip_prefix(part)))
+        .unwrap_or(text)
 }
 
 /// Whether a call in this batch delivered a message to the waiting person.
