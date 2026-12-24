@@ -1,0 +1,1 @@
+When your agent watches a flight, it now hears that the plane took off or landed within about a minute, instead of up to 15 minutes later. This is free: it comes from the plane's own radio signals through adsb.lol. It works when the flight's plane is known or its radio name matches the flight number. Gates, delays and cancellations can still be up to 15 minutes late.
