@@ -281,6 +281,14 @@ impl TurnRunner for DaemonTurnRunner {
         }
     }
 
+    /// An A2A message carries the board as it is now, whoever sends it and from whatever turn.
+    fn sending(&self, sense: &str) {
+        if sense == "a2a" {
+            let board = self.daemon.peer_board();
+            crate::proprioception::peer_board::leave(self.daemon.bundle().root(), &board);
+        }
+    }
+
     /// Sends it as `send_message` would have, recorded in the chat it went to.
     fn send_handed(
         &self,

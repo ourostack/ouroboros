@@ -675,8 +675,6 @@ pub struct Daemon {
     instructions: Arc<str>,
     clock: Arc<dyn Clock>,
     redactor: Arc<SecretRedactor>,
-    /// The board last left for this agent's Family peers.
-    board_left: Mutex<peer_board::Left>,
     sink: Arc<surface_usage::LedgerSink>,
     /// Probed lazily on first tool/doctor use so cold daemon boot stays fast.
     sandbox: OnceLock<Arc<Sandbox>>,
@@ -1870,7 +1868,6 @@ impl Daemon {
             instructions: STATIC_INSTRUCTIONS.into(),
             clock,
             redactor,
-            board_left: Mutex::default(),
             sink: Arc::clone(&sink),
             sandbox: OnceLock::new(),
             credentials,
@@ -1973,6 +1970,16 @@ impl Daemon {
             .sense_host
             .lock()
             .unwrap_or_else(PoisonError::into_inner) = Some(host);
+    }
+
+    /// What a message sent now carries to each Family agent beside its words, under `boards` by
+    /// DID, with the agents' `names` and what `senses.a2a.keepOffBoard` keeps off (`kept_off`).
+    pub fn peer_board(&self) -> Value {
+        let bundle = self.bundle();
+        let hours = bundle.agent.context.now_board_hours;
+        let arc = self.arc_store().ok();
+        let now = self.clock.now_ms();
+        peer_board::made(bundle.root(), arc.as_ref(), hours, now, &self.redactor)
     }
 
     pub fn detach_sense_host(&self) {
@@ -5760,16 +5767,8 @@ impl Daemon {
         let mut checkpoint = |history: &[Message]| {
             note_ran(history);
             if self.checkpoint_history(&req.session, &stored(looped.saved(history)), &history_gen) {
-                let view = self.view(req, &shared.arc, &req.session);
-                view.saved(self.clock.now_ms());
-                let serves = desk.as_ref().map(|desk| &desk.serves);
-                peer_board::publish(
-                    &view,
-                    self.clock.now_ms(),
-                    &self.redactor,
-                    serves,
-                    &self.board_left,
-                );
+                self.view(req, &shared.arc, &req.session)
+                    .saved(self.clock.now_ms());
             }
         };
         let own_jobs = OwnJobs::of_turn(

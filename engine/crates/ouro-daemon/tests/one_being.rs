@@ -2411,7 +2411,6 @@ fn know_peer_as(root: &Path, trust: &str, dids: &[&str]) {
 fn a_family_agent_gets_the_cards_i_am_working_on_with_what_people_said_there() {
     let dir = tempfile::tempdir().unwrap();
     let root = bundle(dir.path());
-    let file = root.join("state/senses/a2a/board.json");
     let d = Daemon::open(&root).unwrap();
     let body = "**Next step:** Book the boat.\n\nPat: \"no boats before noon please\".\n\n\
                 | Step | State |\n|---|---|\n| pay | blocked |\n| pick | delivered |\n";
@@ -2430,14 +2429,11 @@ fn a_family_agent_gets_the_cards_i_am_working_on_with_what_people_said_there() {
     old.set_modified(long_ago).unwrap();
 
     // Nobody to show it to, then a peer that is only a friend, then one in Family.
-    asked(&d, OWNER_CHAT, Trust::Family, "hi");
+    assert_eq!(d.peer_board()["boards"], json!({}));
     know_peer(&root, "friend");
-    asked(&d, OWNER_CHAT, Trust::Family, "hi");
-    assert!(!file.exists());
+    assert_eq!(d.peer_board()["boards"], json!({}));
     know_peer(&root, "family");
-    asked(&d, OWNER_CHAT, Trust::Family, "hi");
-    let left: serde_json::Value =
-        serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
+    let left = d.peer_board();
     let mut cards = left["boards"][PEER]["cards"].as_array().unwrap().clone();
     cards.sort_by_key(|c| c["id"].to_string());
     assert_eq!(cards.len(), 2, "{left}");
@@ -2452,8 +2448,7 @@ fn a_family_agent_gets_the_cards_i_am_working_on_with_what_people_said_there() {
 
     // No longer Family: the next message carries nothing.
     know_peer(&root, "friend");
-    asked(&d, OWNER_CHAT, Trust::Family, "hi");
-    assert!(!file.exists());
+    assert_eq!(d.peer_board()["boards"], json!({}));
 }
 
 #[test]
@@ -2529,7 +2524,7 @@ fn a_peers_board_shows_in_its_chat_and_its_cards_come_up_where_they_matter() {
 
 /// Only the words of people both agents serve cross, and nothing else on the line they are on.
 #[test]
-fn a_board_quotes_only_people_the_peer_serves_too_and_is_written_only_when_something_changed() {
+fn a_board_quotes_only_people_the_peer_serves_too() {
     let dir = tempfile::tempdir().unwrap();
     let root = bundle(dir.path());
     let person = |name: &str, trust: &str, id: &str| {
@@ -2582,12 +2577,7 @@ fn a_board_quotes_only_people_the_peer_serves_too_and_is_written_only_when_somet
         PEER,
         json!({"cards": [], "serves": [mark("noor@example.com"), mark("kit1@example.com")]}),
     );
-    let file = root.join("state/senses/a2a/board.json");
-    let left = || -> serde_json::Value {
-        serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap()
-    };
-    asked(&d, OWNER_CHAT, Trust::Family, "hi");
-    let board = left()["boards"][PEER].clone();
+    let board = d.peer_board()["boards"][PEER].clone();
     assert_eq!(
         board["cards"][0]["said"],
         json!(["Noor: \"no boats before noon\"", "Noor: \"yes to that\""])
@@ -2602,14 +2592,6 @@ fn a_board_quotes_only_people_the_peer_serves_too_and_is_written_only_when_somet
     let serves = board["serves"].as_array().unwrap();
     assert!(serves.contains(&json!(mark("ines@example.com"))));
     assert!(!serves.contains(&json!(mark("kit2@example.com"))));
-
-    // Nothing changed, so nothing is written, until a card does.
-    write(&root, "state/senses/a2a/board.json", "{}");
-    asked(&d, OWNER_CHAT, Trust::Family, "hi");
-    assert_eq!(left(), json!({}));
-    write(&root, "desk/home/boat/log.md", "Paid.\n");
-    asked(&d, OWNER_CHAT, Trust::Family, "hi");
-    assert_eq!(left()["boards"][PEER]["cards"][0]["id"], "home/boat");
 }
 
 /// A friend has one board however many DIDs it signs as, and a DID it no longer has shows none.
@@ -2891,17 +2873,12 @@ fn a_limit_reaches_the_family_agents_who_serve_the_same_person() {
     assert!(!seen.contains("no one the peer serves"), "{seen}");
 
     // Its own go out with its board; a peer's never do.
-    let file = root.join("state/senses/a2a/board.json");
-    let left = || -> serde_json::Value {
-        let left = std::fs::read_to_string(&file).unwrap();
-        serde_json::from_str::<serde_json::Value>(&left).unwrap()["boards"][PEER]["limits"].clone()
-    };
+    let left = || d.peer_board()["boards"][PEER]["limits"].clone();
     assert_eq!(
         left(),
         json!([{"about": "Pat", "text": DEFERRED}, {"about": "Pat", "text": "not on Sundays"}])
     );
     impressions(&root, "a", json!([pat("not on Sundays")]));
-    context();
     assert_eq!(left(), json!([{"about": "Pat", "text": "not on Sundays"}]));
 
     // Its date passes without another word from the peer; or its next board has it no more.
