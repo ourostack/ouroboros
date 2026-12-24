@@ -7,7 +7,8 @@
       { "name": "npm", "kind": "login", "hosts": ["registry.npmjs.com"], "username": "ada" },
       { "name": "Groceries", "kind": "card", "brand": "Visa", "last4": "1111" },
       { "name": "Home", "kind": "card" },
-      { "name": "Home", "kind": "identity" }
+      { "name": "Home", "kind": "identity" },
+      { "name": "Example Shop", "kind": "login", "hosts": ["shop.example.com"], "username": "ada" }
     ],
     "next": "Ask again with an item's name, or a login's host, to get its password or fields."
   },
@@ -22,6 +23,14 @@
     "expYear": "2031",
     "code": "987",
     "notes": "ask before big orders"
+  },
+  "ada/ops/shop/ada": {
+    "name": "Example Shop",
+    "kind": "login",
+    "hosts": ["shop.example.com"],
+    "username": "ada",
+    "password": "shop-pass",
+    "fields": { "recoveryCodes": "made up codes" }
   },
   "home (card)": { "name": "Home", "kind": "card", "number": "60012345" },
   "Home (identity)": {
@@ -48,5 +57,5 @@
   },
   "home": "2 shared items match \"home\": \"Home (card)\", \"Home (identity)\". Ask again with one exact name; if two are the same, ask the person to rename one, since only they can sign in to their Bitwarden.",
   "github.com": "2 shared items match \"github.com\": \"GitHub (octo)\", \"GitHub (work)\". Ask again with one exact name; if two are the same, ask the person to rename one, since only they can sign in to their Bitwarden.",
-  "a note": "No shared item matches \"a note\". Shared with Ada@Example.com: \"GitHub\" (github.com), \"GitHub\" (github.com), \"npm\" (registry.npmjs.com), \"Groceries\" (Visa 1111), \"Home\" (card), \"Home\" (identity). If the one you need isn't there, ask the person to share it: only they can sign in to their Bitwarden."
+  "a note": "No shared item matches \"a note\". Shared with Ada@Example.com: \"GitHub\" (github.com), \"GitHub\" (github.com), \"npm\" (registry.npmjs.com), \"Groceries\" (Visa 1111), \"Home\" (card), \"Home\" (identity), \"Example Shop\" (shop.example.com). If the one you need isn't there, ask the person to share it: only they can sign in to their Bitwarden."
 }

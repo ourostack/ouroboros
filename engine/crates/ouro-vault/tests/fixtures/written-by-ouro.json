@@ -209,6 +209,38 @@
     "secureNote": {
      "type": 0
     }
+   },
+   {
+    "organizationId": "org-4",
+    "revisionDate": "2026-12-24T00:00:00Z",
+    "login": {
+     "username": "2.OGrEPAMrhULtgjopLUpptg==|ekluNb/ee0QgcxqG8yvhvg==|hpwqN2H1lbiAhO1S5hkkEUEJUCtehvzAazzrftUwqgs=",
+     "password": "2.hu7kfMRgTIHwBve8fo7g7w==|MHGhpZN8fHi70hFrlOX/NQ==|0iOiDaRMlSfgRktqbfbyx8Yky2Ueh3mihpYAOszKc60=",
+     "uris": [
+      {
+       "uri": "2.yK3pcRqahFpi9UbRctKQsQ==|NHdVCfBtAgNSMXHGQoUxyDa9QG+Z58gcnduNb+BpNMM=|YWKIIj06EGzRi1CH0lJ/HeBJ74C0A4DNmVb6QR/ErXU=",
+       "match": null
+      }
+     ]
+    },
+    "id": "shop",
+    "type": 1,
+    "name": "2.1T+kYLSPyIVQ8wE6D0OpIg==|CrPMFjz2CsaB/7frLQLQJg==|l5LtFCsTywiw3dpnA39AI6CPrZSDyHqWlwNDKAcvPwU=",
+    "notes": null,
+    "fields": [
+     {
+      "type": 1,
+      "name": "2.LCZ0VYiDzgCWOMJ6OIWgvA==|/xXVbLwzOsLC0rYVeJI7ow==|dk2mX8JiUgV50vPYWVoY4rU3fIM5Pi5TWoHawgkKia4=",
+      "value": "2.Fj7M5Ez3oleOzJQSNZFC4g==|Vb5mOp5at8CLYO3NiJFGHA==|B9nogHpE9/ZFqbeICjxm6EdbzzhxMd0bju1c5Q9Ty90=",
+      "linkedId": null
+     },
+     {
+      "type": 0,
+      "name": "2.vRZvAntwVSORAtu7T+e88Q==|WPAsTairuZV+LO7mvz1A7w==|PhXzDlcZdquomYObQVVW7Oo4yh9NagSG6jM0xQ3MDVA=",
+      "value": "2.wfDkuIhcPF0ZijAJjY/C0Q==|Nkc8cDg6IAD75PgIP8LB1eQvJ5bgvLYwAudybTJqdHc=|ThNxA/6IInwt4ALasq3Seiu4zIk/nnM1RmKjHg31dG4=",
+      "linkedId": null
+     }
+    ]
    }
   ]
  }

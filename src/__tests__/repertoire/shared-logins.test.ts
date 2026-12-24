@@ -3,12 +3,13 @@ import { readFileSync } from "node:fs"
 
 import { beforeEach, describe, expect, it, vi } from "vitest"
 
-const vaultItems = vi.hoisted(() => new Map<string, { username?: string; password: string; notes?: string }>())
-vi.mock("../../repertoire/credential-access", () => ({
+const vaultItems = vi.hoisted(() => new Map<string, { username?: string; password: string; notes?: string; website?: string }>())
+vi.mock("../../repertoire/credential-access", async (original) => ({
+  ...(await original<object>()),
   getCredentialStore: vi.fn(() => ({
     get: vi.fn(async (item: string) => {
       const entry = vaultItems.get(item)
-      return entry ? { domain: item, username: entry.username, notes: entry.notes, createdAt: "2026-12-21T00:00:00Z" } : null
+      return entry ? { domain: item, username: entry.username, notes: entry.notes, website: entry.website, createdAt: "2026-12-21T00:00:00Z" } : null
     }),
     getRawSecret: vi.fn(async (item: string) => vaultItems.get(item)!.password),
   })),
@@ -160,7 +161,7 @@ describe("sharing a secret", () => {
     const server = fakeBitwarden(account)
     const place = { name: `${agent}/${ITEM}`, organization: "", collection: "agents" }
 
-    expect(await shareSecret(agent, ITEM, server.deps)).toEqual({ ...place, outcome: "added" })
+    expect(await shareSecret(agent, ITEM, server.deps)).toEqual({ ...place, username: "box-user", outcome: "added" })
     const [created] = writes(server)
     expect(created!.init.method).toBe("POST")
     expect(JSON.parse(created!.init.body!)).toMatchObject({ collectionIds: ["c1"], cipher: { organizationId: ORG_ID } })
@@ -168,7 +169,7 @@ describe("sharing a secret", () => {
     // A person's app opens it with the organization's key.
     expect((await findSharedLogin(agent, place.name, server.deps)).login).toEqual({ name: place.name, kind: "login", hosts: [], username: "box-user", password: "first-value", notes: "the box in the closet" })
 
-    expect(await shareSecret(agent, ITEM, server.deps)).toEqual({ ...place, outcome: "unchanged" })
+    expect(await shareSecret(agent, ITEM, server.deps)).toEqual({ ...place, username: "box-user", outcome: "unchanged" })
     expect(writes(server)).toHaveLength(1)
 
     vaultItems.set(ITEM, { password: "second-value" })
@@ -197,14 +198,14 @@ describe("sharing a secret", () => {
     const server = fakeBitwarden(account)
     const read = async () => (await findSharedLogin(agent, `${agent}/${ITEM}`, server.deps)).login
     expect((await shareSecret(agent, ITEM, server.deps)).outcome).toBe("updated")
-    expect((await findSharedLogin(agent, "box.example.test", server.deps)).login).toEqual({ name: `${agent}/${ITEM}`, kind: "login", hosts: ["box.example.test"], username: "me", password: "real-value", notes: "the box in the closet\nplan: pro" })
+    expect((await findSharedLogin(agent, "box.example.test", server.deps)).login).toEqual({ name: "Example", kind: "login", hosts: ["box.example.test"], username: "me", password: "real-value", notes: "the box in the closet\nplan: pro" })
     expect((await shareSecret(agent, ITEM, server.deps)).outcome).toBe("unchanged")
 
     vaultItems.set(ITEM, { password: record({ url: "https://other.example.test" }, { password: "next-value" }) })
     await shareSecret(agent, ITEM, server.deps)
-    expect(await read()).toEqual({ name: `${agent}/${ITEM}`, kind: "login", hosts: ["box.example.test"], password: "next-value" })
+    expect(await read()).toEqual({ name: "Example", kind: "login", hosts: ["box.example.test"], password: "next-value" })
 
-    // None of these has one secret that is the password, so they are copied as they are.
+    // None of these says which secret is the password, so they are copied as they are.
     for (const whole of [record(undefined, { a: "1", b: "2" }), record(undefined, {}), JSON.stringify({ secretFields: { a: "1" } }), "null"]) {
       vaultItems.set(ITEM, { password: whole })
       await shareSecret(agent, ITEM, server.deps)
@@ -213,6 +214,73 @@ describe("sharing a secret", () => {
     vaultItems.set(ITEM, { password: record(undefined, { token: "only" }) })
     await shareSecret(agent, ITEM, server.deps)
     expect((await read())!.password).toBe("only")
+  })
+
+  it("gives a sign-in its website and a plain name, even one shared before without them, and keeps what a person changed", async () => {
+    const { account, agent } = await shared()
+    const item = "ops/example-shop/ada"
+    const source = `${agent}/${item}`
+    vaultItems.set(item, { username: "ada", password: "made-up" })
+    const server = fakeBitwarden(account)
+    expect(await shareSecret(agent, item, server.deps)).toMatchObject({ name: source, outcome: "added" })
+    for (const website of ["not a site", "shop", "androidapp://com.example.shop"]) {
+      await expect(shareSecret(agent, item, server.deps, { website })).rejects.toThrow(`"${website}" is not a website`)
+    }
+    const fixed = { name: "Example", website: "shop.example.test", username: "ada" }
+    expect(await shareSecret(agent, item, server.deps, { website: "https://shop.example.test/login" })).toMatchObject({ ...fixed, outcome: "updated" })
+    expect(await shareSecret(agent, item, server.deps)).toMatchObject({ ...fixed, outcome: "unchanged" })
+    // Today's name still finds it.
+    expect((await findSharedLogin(agent, source, server.deps)).login).toEqual({ name: "Example", kind: "login", hosts: ["shop.example.test"], username: "ada", password: "made-up" })
+
+    const copy = account.sync.ciphers.at(-1) as { name: string; fields: unknown[]; login: object }
+    copy.name = encrypt("Ada's shop", account.orgKey)
+    copy.login = { ...copy.login, uris: [{ uri: encrypt("https://other.example.test", account.orgKey) }] }
+    copy.fields.push({ type: 0, name: encrypt("PIN hint", account.orgKey), value: encrypt("a person's", account.orgKey) }, { type: 2, name: null, value: null }, { type: 0, name: encrypt("blank", account.orgKey), value: null })
+    vaultItems.set(item, { username: "ada", password: "changed" })
+    expect(await shareSecret(agent, item, server.deps, { website: "https://shop.example.test", name: "Shop" })).toMatchObject({ name: "Ada's shop", website: "other.example.test", kept: ["website", "name"], outcome: "updated" })
+    expect((await findSharedLogin(agent, source, server.deps)).login).toMatchObject({ password: "changed", fields: { "PIN hint": "a person's", blank: "" } })
+  })
+
+  it("takes a name for something with no website, and leaves alone an address rule a person wrote", async () => {
+    const { account, agent } = await shared()
+    const server = fakeBitwarden(account)
+    expect(await shareSecret(agent, ITEM, server.deps, { name: "Closet box" })).toMatchObject({ name: "Closet box", outcome: "added" })
+    expect(await shareSecret(agent, ITEM, server.deps)).toMatchObject({ name: "Closet box", outcome: "unchanged" })
+    const copy = account.sync.ciphers.at(-1) as { login: object }
+    copy.login = { ...copy.login, uris: [{ uri: encrypt("^https://.*", account.orgKey) }] }
+    expect(await shareSecret(agent, ITEM, server.deps, { website: "box.example.test" })).toMatchObject({ website: "^https://.*", outcome: "unchanged" })
+  })
+
+  it("names a login after its site, unless given a name, and never takes an item's own name for its website", async () => {
+    const { account, agent } = await shared()
+    const server = fakeBitwarden(account)
+    for (const [website, name] of [["account.apple.com", "Apple"], ["www.amazon.co.uk", "Amazon"], ["http://192.168.1.1:8443/", "192.168.1.1"], ["org.example", "Org"]]) {
+      vaultItems.set(website!, { username: "ada", password: "made-up" })
+      expect(await shareSecret(agent, website!, server.deps, { website })).toMatchObject({ name, outcome: "added" })
+    }
+    // Saved with credential_store's website.
+    vaultItems.set("ops/shop", { username: "ada", password: "made-up", website: "https://shop.example.test/" })
+    expect(await shareSecret(agent, "ops/shop", server.deps)).toMatchObject({ name: "Example", website: "shop.example.test" })
+    expect(await shareSecret(agent, "org.example", server.deps, { name: "Our org" })).toMatchObject({ name: "Our org", outcome: "updated" })
+  })
+
+  it("still finds a copy of a key after a person renames it", async () => {
+    const { account, agent } = await shared()
+    const server = fakeBitwarden(account)
+    account.sync.ciphers.push({ id: "old", type: 1, organizationId: ORG_ID, name: encrypt(`${agent}/${ITEM}`, account.orgKey), notes: encrypt("the box in the closet", account.orgKey), login: { username: encrypt("box-user", account.orgKey), password: encrypt("first-value", account.orgKey) } })
+    expect((await shareSecret(agent, ITEM, server.deps)).outcome).toBe("updated")
+    ;(account.sync.ciphers.at(-1) as { name: string }).name = encrypt("Closet box", account.orgKey)
+    expect(await shareSecret(agent, ITEM, server.deps)).toMatchObject({ name: "Closet box", outcome: "unchanged" })
+  })
+
+  it("fills in the password of an item with other secrets, which go in hidden fields", async () => {
+    const { account, agent } = await shared()
+    vaultItems.set("example.com/ada", { password: JSON.stringify({ schemaVersion: 1, publicFields: { username: "ada", url: "https://www.example.com" }, secretFields: { recoveryCodes: "made up", password: "right one" } }) })
+    const server = fakeBitwarden(account)
+    expect(await shareSecret(agent, "example.com/ada", server.deps)).toMatchObject({ name: "Example", website: "example.com" })
+    expect((await findSharedLogin(agent, "example.com", server.deps)).login).toMatchObject({ password: "right one", fields: { recoveryCodes: "made up" } })
+    const { cipher } = JSON.parse(writes(server)[0]!.init.body!) as { cipher: { fields: Array<{ type: number }> } }
+    expect(cipher.fields.map(({ type }) => type)).toEqual([1, 0])
   })
 
   it("names the organization, and picks the collection called agents among several", async () => {
@@ -232,7 +300,7 @@ describe("sharing a secret", () => {
     await expect(shareSecret(agent, ITEM, server.deps)).rejects.toThrow("can't write to any shared collection")
     account.sync.collections = [named("c1", "agents")]
     for (const id of ["d1", "d2"]) account.sync.ciphers.push({ id, type: 1, organizationId: ORG_ID, name: encrypt(`${agent}/${ITEM}`, account.orgKey), login: {} })
-    await expect(shareSecret(agent, ITEM, server.deps)).rejects.toThrow("has 2 items called")
+    await expect(shareSecret(agent, ITEM, server.deps)).rejects.toThrow("has 2 copies of")
     expect(writes(server)).toHaveLength(0)
   })
 

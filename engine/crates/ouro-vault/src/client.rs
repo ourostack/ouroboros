@@ -44,6 +44,8 @@ pub struct Item {
     pub login: Option<Login>,
     /// A card's or identity's kind, and the fields it has.
     pub details: Option<(&'static str, Vec<(&'static str, Secret)>)>,
+    /// The custom fields a person sees under the item, hidden ones included.
+    pub fields: Vec<(String, Secret)>,
     pub notes: Option<Secret>,
     raw: Value,
 }
@@ -646,7 +648,7 @@ fn item_key(cipher: &Value, above: &Key) -> Result<Key, VaultError> {
     }
 }
 
-/// Cards and identities are opened only when `shared`: an agent's own vault has no use for them.
+/// Cards, identities and custom fields are opened only when `shared`: an agent's own vault has no use for them.
 fn read_item(cipher: &Value, above: &Key, shared: bool) -> Result<Item, VaultError> {
     let key = item_key(cipher, above)?;
     let login = field(cipher, "login");
@@ -674,10 +676,18 @@ fn read_item(cipher: &Value, above: &Key, shared: bool) -> Result<Item, VaultErr
             details = Some((kind, fields));
         }
     }
+    let mut fields = Vec::new();
+    for entry in field(cipher, "fields").as_array().into_iter().flatten() {
+        if shared && let Some(name) = opened(entry, "name", &key)? {
+            let value = opened(entry, "value", &key)?.unwrap_or_default();
+            fields.push((name.to_string(), value));
+        }
+    }
     Ok(Item {
         name: opened(cipher, "name", &key)?.map_or(String::new(), |name| name.to_string()),
         login,
         details,
+        fields,
         notes: opened(cipher, "notes", &key)?,
         raw: cipher.clone(),
     })

@@ -5831,16 +5831,23 @@ describe("provider CLI command execution", () => {
     const where = '"Slugger/ops/box" in collection "agents" of "Home"'
     shareSecret.mockResolvedValueOnce({ ...shared, outcome: "added" })
     expect(await run("Slugger")).toBe(`added ${where}\nfrom: vault:Slugger:ops/box\nread back from Bitwarden: the values match\nsecret values were not printed`)
-    expect(shareSecret).toHaveBeenCalledWith("Slugger", "ops/box")
-    shareSecret.mockResolvedValueOnce({ ...shared, outcome: "updated" })
-    expect(await run("Slugger")).toContain(`updated ${where}`)
+    expect(shareSecret).toHaveBeenCalledWith("Slugger", "ops/box", undefined, { website: undefined, name: undefined })
+    shareSecret.mockResolvedValueOnce({ ...shared, username: "me", outcome: "updated" })
+    const bare = await run("Slugger")
+    expect(bare).toContain(`updated ${where}`)
+    expect(bare).toContain("no website, so no password manager will offer it. If people sign in with it, add one: ouro vault share --agent Slugger --item ops/box --website <url>")
+    shareSecret.mockResolvedValueOnce({ ...shared, username: "me", website: "box.example.test", outcome: "updated" })
+    expect(await run("Slugger")).toMatch(/^website: box\.example\.test$/m)
+    shareSecret.mockResolvedValueOnce({ ...shared, kept: ["website", "name"], outcome: "unchanged" })
+    expect(await run("Slugger")).toContain("kept the copy's own website and name, not the one given: a person may have chosen it, so ask them before it changes")
     shareSecret.mockResolvedValueOnce({ ...shared, outcome: "unchanged" })
     const same = await run("Slugger")
     expect(same).toContain(`${where} already has the same values; nothing was written`)
     expect(same).not.toContain("read back")
     await expect(run("SerpentGuide")).rejects.toThrow("nothing to share")
     expect(parseOuroCommand(["vault", "share", "--item", "ops/box"])).toEqual({ kind: "vault.share", item: "ops/box" })
-    for (const args of [[], ["--item"], ["ops/box"], ["--item", "ops/box", "extra"]]) {
+    expect(parseOuroCommand(["vault", "share", "--item", "ops/box", "--name", "Box", "--website", "box.example.test"])).toEqual({ kind: "vault.share", item: "ops/box", name: "Box", website: "box.example.test" })
+    for (const args of [[], ["--item"], ["ops/box"], ["--item", "ops/box", "extra"], ["--item", "ops/box", "--website"], ["--item", "ops/box", "--name"]]) {
       expect(() => parseOuroCommand(["vault", "share", ...args])).toThrow("Usage: ouro vault share")
     }
   })

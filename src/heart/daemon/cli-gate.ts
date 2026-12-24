@@ -33,7 +33,7 @@ export const PARSER_FLAGS: readonly string[] = [
   "--run-id", "--save-from", "--scope", "--secret-field", "--secret-file", "--server", "--session", "--setup-token",
   "--silent-consent", "--since", "--socket", "--source", "--state", "--status", "--store", "--strict", "--summary",
   "--surface", "--switch", "--task", "--template", "--text", "--title", "--to", "--tool", "--topic", "--track", "--trigger",
-  "--trust", "--trust-gateway", "--ttl-minutes", "--type", "--uid", "--unattended", "--upstream", "--use", "--username",
+  "--trust", "--trust-gateway", "--ttl-minutes", "--type", "--uid", "--unattended", "--upstream", "--use", "--username", "--website",
   "--v1", "--value", "--value-file", "--verify", "--version", "--web", "--which", "--workbench-mcp", "--worker-idle-minutes", "--yes"
 ];
 

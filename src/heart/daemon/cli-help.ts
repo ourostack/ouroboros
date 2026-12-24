@@ -820,8 +820,8 @@ const SUBCOMMAND_HELP: Record<string, CommandHelp> = {
     example: "ouro vault copies-key --agent <agent>",
   },
   "vault share": {
-    description: "Copy an item from the agent's vault to the Bitwarden collection it shares with its people, so more than one place holds it. Safe to run again: the same values are left alone, and changed ones are updated in place. Checks the copy by reading it back. Secret values are not printed.",
-    usage: "ouro vault share [--agent <name>] --item <path>",
+    description: "Copy an item from the agent's vault to the Bitwarden collection it shares with its people, so more than one place holds it. Safe to run again: the same values are left alone, and changed ones are updated in place. A sign-in arrives as a login their password manager offers on its website, with a plain name such as Starlink; --website and --name set those when the item doesn't say, and never replace what a person chose. Checks the copy by reading it back. Secret values are not printed.",
+    usage: "ouro vault share [--agent <name>] --item <path> [--website <url>] [--name <name>]",
     example: "ouro vault share --agent <agent> --item ops/porkbun/you@example.com",
   },
   "vault shared-login": {
@@ -840,7 +840,7 @@ const SUBCOMMAND_HELP: Record<string, CommandHelp> = {
     example: "ouro vault a2a-key --agent <agent> --save-from <key-file>",
   },
   "vault item set": {
-    description: "Store an ordinary vault item / credential with no assumed use. Prompts for hidden secret fields, stores optional public fields and notes, and secret values are not printed.",
+    description: "Store an ordinary vault item / credential with no assumed use. Prompts for hidden secret fields, stores optional public fields and notes, and secret values are not printed. For a website login, name the secret password and add --public-field url=<site> and --public-field username=<name>, so a shared copy fills in on that site.",
     usage: "ouro vault item set [--agent <name>] --item <path> (--secret-field <name>...|--template <template>) [--public-field <key=value>] [--note <text>]",
     example: "ouro vault item set --agent <agent> --item ops/porkbun/you@example.com --template porkbun-api",
   },

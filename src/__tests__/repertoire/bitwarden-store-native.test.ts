@@ -47,8 +47,8 @@ function fakeReader(items: () => Promise<NativeVaultItem[]>) {
 function memoryReader(initial: NativeVaultItem[]) {
   const vault = [...initial]
   const reader = fakeReader(async () => vault.map((item) => ({ ...item, login: item.login && { ...item.login } })))
-  reader.saveLogin.mockImplementation(async (write: { name: string; username: string; password: string; notes: string | null; uri: string }, id?: string) => {
-    const item: NativeVaultItem = { id: id ?? `n${vault.length + 1}`, name: write.name, login: { username: write.username, password: write.password, uris: [{ uri: write.uri }] }, notes: write.notes }
+  reader.saveLogin.mockImplementation(async (write: { name: string; username: string; password: string; notes: string | null; uri?: string }, id?: string) => {
+    const item: NativeVaultItem = { id: id ?? `n${vault.length + 1}`, name: write.name, login: { username: write.username, password: write.password, uris: write.uri ? [{ uri: write.uri }] : vault.find((held) => held.id === id)?.login?.uris }, notes: write.notes }
     const index = vault.findIndex((entry) => entry.id === id)
     if (index >= 0) vault[index] = item
     else vault.push(item)
@@ -128,12 +128,17 @@ describe("BitwardenCredentialStore native reads", () => {
 
     await credentials.store("providers/github-copilot", { username: "github-copilot", password: "{\"pool\":2}", notes: "pool" })
     expect(reader.saveLogin).toHaveBeenLastCalledWith(
-      { name: "providers/github-copilot", username: "github-copilot", password: "{\"pool\":2}", notes: "pool", uri: "https://providers/github-copilot" },
+      { name: "providers/github-copilot", username: "github-copilot", password: "{\"pool\":2}", notes: "pool" },
       "1",
     )
     await credentials.store("new/item", { password: "p" })
     expect(reader.saveLogin).toHaveBeenLastCalledWith({ name: "new/item", username: "", password: "p", notes: null, uri: "https://new/item" }, undefined)
-    await expect(credentials.getRawSecret("new/item", "password")).resolves.toBe("p")
+    // The address an item gets for lack of a website is no website; one that was saved is kept when the password changes.
+    expect(await credentials.get("new/item")).not.toHaveProperty("website")
+    await credentials.store("new/item", { password: "p", website: "www.example.com" })
+    await credentials.store("new/item", { password: "p2" })
+    expect(await credentials.get("new/item")).toMatchObject({ website: "www.example.com" })
+    await expect(credentials.getRawSecret("new/item", "password")).resolves.toBe("p2")
 
     await expect(credentials.delete("new/item")).resolves.toBe(true)
     expect(reader.deleteItem).toHaveBeenCalledWith("n3")
