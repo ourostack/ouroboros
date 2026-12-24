@@ -454,6 +454,7 @@ export function usage(): string {
     "  ouro mcp canary --agent <name> [--json]",
     "  ouro mcp-serve --agent <name> [--friend <id>]",
     "  ouro acp-serve --agent <name> [--friend-id <id>] [--workbench-mcp [path]] [--observe-only]",
+    "  ouro update [--check]",
     "  ouro rollback [<version>]",
     "  ouro versions",
     "  ouro clone <remote> [--agent <name>]",
@@ -3178,6 +3179,10 @@ export function parseOuroCommand(args: string[]): OuroCliCommand {
   if (head === "move") {
     if (args.length !== 3 || !second || args[2] !== "here") throw new Error("Usage: ouro move <agent> here")
     return { kind: "agent.move", agent: second }
+  }
+  if (head === "update") {
+    if (args.slice(1).some((token) => token !== "--check")) throw new Error("Usage: ouro update [--check]")
+    return { kind: "update", ...(args.includes("--check") ? { check: true as const } : {}) }
   }
   if (head === "self-update") {
     const rest = args.slice(1)

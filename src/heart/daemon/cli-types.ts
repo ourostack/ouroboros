@@ -128,6 +128,7 @@ export type OuroCliCommand =
   | { kind: "presence.status"; agent: string; json?: boolean }
   | { kind: "presence.failover"; agent: string; action: "take" | "release"; sense: string; reason?: string }
   | { kind: "presence.location"; location: string }
+  | { kind: "update"; check?: true }
   | { kind: "self-update"; unattended?: boolean }
   | { kind: "self-update.enable"; full?: boolean; minMemAvailableMb?: number; reserveMb?: number; keepVersions?: number }
   | { kind: "self-update.disable" }

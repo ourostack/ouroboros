@@ -15,7 +15,7 @@ const GLOBAL_VALUE_FLAGS = ["--why", "--why-file", "--agent"];
 export const PARSER_FLAGS: readonly string[] = [
   "--account", "--action", "--admission", "--agent", "--alert-file", "--all", "--allow-send", "--answers", "--api-key",
   "--api-key-file", "--apply", "--args", "--await", "--backup", "--base-url", "--binding", "--bundle", "--cadence", "--cancelled", "--card-url",
-  "--category", "--change-key", "--channel", "--clone", "--clone-path", "--commit", "--component", "--context", "--cooldown-minutes", "--copy-for-v2",
+  "--category", "--change-key", "--channel", "--check", "--clone", "--clone-path", "--commit", "--component", "--context", "--cooldown-minutes", "--copy-for-v2",
   "--credential-item", "--delegated", "--deployment", "--desk", "--did", "--dry-run", "--email", "--endpoint",
   "--event", "--event-type", "--evidence", "--exit-code", "--expires", "--external-id", "--facing",
   "--fixture", "--follow", "--force", "--foreground", "--format", "--friend", "--friend-id", "--from", "--from-escrow", "--full",
