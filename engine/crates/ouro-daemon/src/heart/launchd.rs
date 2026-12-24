@@ -16,6 +16,10 @@ use std::time::Duration;
 /// Tries at each launchd step: a `bootstrap` right after a `bootout` often fails once.
 pub const TRIES: u32 = 30;
 
+/// The launchd process type a daemon and its senses run as. Without one, macOS runs a job behind
+/// every app and build: on a busy Mac it woke up to 95 ms late, and as this type under 3 ms.
+pub const PROCESS_TYPE: &str = "Interactive";
+
 /// The label v1's `ouro up` and updater own.
 pub const V1_LABEL: &str = "bot.ouro.daemon";
 
@@ -149,10 +153,15 @@ impl Service {
         false
     }
 
-    /// Loads the job's plist, which `gone` says it was unloaded for.
+    /// Loads the job's plist, which `gone` says it was unloaded for. A plist with no process type
+    /// is given [`PROCESS_TYPE`] first, so people are answered before builds run.
     pub fn load(&self, run: Runner<'_>, pause: Duration, gone: bool) -> Result<(), String> {
         let target = self.target();
         let plist = self.plist.to_string_lossy();
+        // It fails when the plist names a type, which stays. One it can't write still loads, and
+        // the doctor says what is missing.
+        let insert = ["-insert", "ProcessType", "-string", PROCESS_TYPE, &plist];
+        let _ = run("plutil", &insert);
         let mut last = Ok(());
         for _ in 0..TRIES {
             last = run("launchctl", &["bootstrap", &self.domain, &plist]).map(drop);
@@ -876,6 +885,50 @@ mod tests {
         assert!(start(&plists, &[unloaded, "--check"]).is_err());
         assert!(!did("bootstrap") && !did("kickstart"));
         assert_eq!(start(&[], &[]), Ok(None));
+    }
+
+    #[test]
+    fn a_job_is_put_ahead_of_builds_before_it_loads_and_loads_even_if_that_fails() {
+        for fails in [&[][..], &["-insert"]] {
+            let calls: RefCell<Vec<String>> = RefCell::default();
+            let run = mac(&[], fails, &calls);
+            let service = Service::new(&run, "x", "/agents/x.plist".into()).unwrap();
+            assert_eq!(service.load(&run, Duration::ZERO, true), Ok(()));
+            assert_eq!(
+                calls.borrow()[1..],
+                [
+                    "plutil -insert ProcessType -string Interactive /agents/x.plist",
+                    "launchctl bootstrap gui/501 /agents/x.plist"
+                ]
+            );
+        }
+    }
+
+    /// The real `plutil`: a plist gains the type once, and keeps one it already names.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_plist_that_names_its_own_process_type_keeps_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let plist = dir.path().join("x.plist");
+        let path = plist.to_string_lossy();
+        let run = |program: &str, args: &[&str]| match program {
+            "launchctl" => Ok(String::new()),
+            _ => system(program, args),
+        };
+        let service = Service::new(&run, "x", plist.clone()).unwrap();
+        for (has, wants) in [("", PROCESS_TYPE), ("Standard", "Standard")] {
+            let own = match has {
+                "" => String::new(),
+                own => format!("<key>ProcessType</key><string>{own}</string>"),
+            };
+            let text = format!("<plist version=\"1.0\"><dict>{own}</dict></plist>");
+            std::fs::write(&plist, text).unwrap();
+            for _ in 0..2 {
+                service.load(&run, Duration::ZERO, true).unwrap();
+                let read = system("plutil", &["-extract", "ProcessType", "raw", &path]);
+                assert_eq!(read.unwrap().trim(), wants);
+            }
+        }
     }
 
     #[test]
