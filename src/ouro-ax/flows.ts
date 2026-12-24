@@ -1,4 +1,4 @@
-export { at, checkCall, defineFlow, defineSuite, frictionCounts, inProcess, listedCommands, main, matches, nextWaitFinding, report, runFlows, runSuite, spawned, unlisted };
+export { at, checkCall, defineFlow, defineSuite, frictionCounts, inProcess, listedCommands, main, matches, misplacedReplies, nextWaitFinding, report, runFlows, runSuite, spawned, unlisted };
 export type { AgentCall, Driver, Expect, Finding, Flow, FlowReport, FlowSuite, Friction, Harness, HarnessStep, Match, Mock, Ran, RequestStep, Rubric, RunStep, Step, StderrRule };
 
 // The export list comes first because the shadcn CLI drops comments before a file's
@@ -447,6 +447,39 @@ function frictionCounts(calls: readonly AgentCall[], help: unknown, tool: string
     if (readFirst && blind !== -1 && after.slice(blind + 1).some((x) => x.kind === "read" && on(x, target))) count.bracketingRead++;
   });
   return count;
+}
+
+/** A message a made-up person wrote in a chat: its id, the message that started its thread if it is in one, and what an answer to it must mention. */
+interface ChatAsk {
+  id: string;
+  thread?: string;
+  topic: RegExp;
+}
+
+/** A message the agent sent in that chat, and the message it answered inline, if any. Its final text counts, with whatever the harness did with it. */
+interface ChatSend {
+  text: string;
+  inReplyTo?: string;
+}
+
+/**
+ * The messages an agent did not answer where they were written, read from where its own messages landed: `want` is the
+ * thread (or `main`, the chat itself) and `got` is every place that topic was answered, empty when nowhere. An answer
+ * lands in a thread when it answers any message of that thread, and one message about two threads is misplaced for one of
+ * them. Run it over real runs of made-up chats: no lint of a tool's description can tell what an agent will do with it.
+ *
+ * @claim "`got` is every place that topic was answered, empty when nowhere" registry/ouro/ax/flows.test.mts verify:testExists(registry/ouro/ax/flows.test.mts::chat: an answer belongs where its question was written, and an ordinary message gets an ordinary answer)
+ * @claim "one message about two threads is misplaced for one of them" registry/ouro/ax/flows.test.mts verify:testExists(registry/ouro/ax/flows.test.mts::chat: an answer belongs where its question was written, and an ordinary message gets an ordinary answer)
+ * @example
+ * misplacedReplies([{ id: "m2", thread: "m1", topic: /tacos/i }], [{ text: "Tacos at 7" }]);
+ * // [{ id: "m2", want: "m1", got: ["main"] }]
+ */
+function misplacedReplies(asked: readonly ChatAsk[], sent: readonly ChatSend[]): { id: string; want: string; got: string[] }[] {
+  const place = (id?: string) => (id === undefined ? "main" : (asked.find((m) => m.id === id)?.thread ?? id));
+  return asked.flatMap(({ id, thread: want = "main", topic }) => {
+    const got = [...new Set(sent.filter((s) => s.text.search(topic) !== -1).map((s) => place(s.inReplyTo)))];
+    return got.length === 1 && got[0] === want ? [] : [{ id, want, got }];
+  });
 }
 
 const fill = (s: string, vars: Readonly<Record<string, string>>) => s.replace(/\{(\w+)\}/g, (all, k: string) => vars[k] ?? all);
