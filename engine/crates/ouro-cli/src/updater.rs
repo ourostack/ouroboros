@@ -8,7 +8,8 @@
 //! - stages extracted binaries (`ouro-v2` + `sense-*`) inside `--install-dir` and swaps them
 //!   atomically with `.bak` rollback on error.
 
-use ouro_core::{OsRng, random_hex};
+use crate::previous::{self, Hold};
+use ouro_core::{Clock, OsRng, SystemClock, random_hex};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::cmp::Ordering;
@@ -784,7 +785,7 @@ impl CheckReport {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct InstallReport {
     pub current_version: String,
     pub latest_version: String,
@@ -795,6 +796,8 @@ pub struct InstallReport {
     pub sha256: String,
     pub install_dir: PathBuf,
     pub installed_binaries: Vec<String>,
+    /// Set when this went back to an older release, so automatic updates wait.
+    pub(crate) held: Result<Option<Hold>, String>,
 }
 
 impl InstallReport {
@@ -814,7 +817,7 @@ impl InstallReport {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum UpdateResult {
     Check(CheckReport),
     Installed(InstallReport),
@@ -1020,6 +1023,21 @@ impl Drop for StagingDirGuard {
     }
 }
 
+/// Empties the folder a build is kept in. A file Windows won't delete, because a daemon still runs
+/// it, moves out to `install_dir` instead.
+fn clear(kept: &Path, install_dir: &Path) {
+    for entry in std::fs::read_dir(kept).into_iter().flatten().flatten() {
+        if std::fs::remove_file(entry.path()).is_err() {
+            let aside = format!(
+                ".{}.{}.bak",
+                entry.file_name().to_string_lossy(),
+                random_hex(&OsRng, 16)
+            );
+            let _ = std::fs::rename(entry.path(), install_dir.join(aside));
+        }
+    }
+}
+
 struct SwappedBinary {
     target: PathBuf,
     backup: PathBuf,
@@ -1050,13 +1068,29 @@ fn rollback_swapped(swapped: &[SwappedBinary]) -> Vec<String> {
     issues
 }
 
-/// Use transaction-specific backups so a rollback never destroys a previous installation's backups.
+/// Swaps the staged binaries in, all or none. With `keep`, the build they replace moves to
+/// [`previous::folder`] for `ouro-v2 rollback`, unless it is the same build.
+///
+/// Uses transaction-specific backups so a rollback never destroys a previous installation's backups.
 pub fn install_binaries_atomically(
     install_dir: &Path,
     staged_binaries: &[(String, PathBuf)],
+    keep: bool,
 ) -> Result<Vec<String>, String> {
+    use ouro_daemon::installation::Record;
     if staged_binaries.is_empty() {
         return Err("no binaries staged for installation".into());
+    }
+    let main = format!("{}{}", crate::TOOL_NAME, std::env::consts::EXE_SUFFIX);
+    let staged_main = staged_binaries.iter().find(|(name, _)| *name == main);
+    let new = staged_main.and_then(|(_, staged)| Record::read(staged));
+    let old = Record::read(&install_dir.join(&main));
+    let again = matches!((&old, &new), (Some(old), Some(new)) if previous::same_build(old, new));
+    let kept = previous::folder(install_dir);
+    let keep = keep && !again && install_dir.join(&main).is_file();
+    if keep {
+        // Made before anything is swapped, so a folder that can't be made changes nothing.
+        std::fs::create_dir_all(&kept).map_err(|e| format!("{}: {e}", kept.display()))?;
     }
     let mut swapped: Vec<SwappedBinary> = Vec::with_capacity(staged_binaries.len());
     let transaction = random_hex(&OsRng, 16);
@@ -1116,6 +1150,37 @@ pub fn install_binaries_atomically(
             backup,
             had_existing,
         });
+    }
+
+    if keep {
+        // One file missing would make a mixed build, so it is all or nothing.
+        clear(&kept, install_dir);
+        let mut moved: Vec<(PathBuf, &Path)> = Vec::new();
+        for entry in swapped.iter().filter(|entry| entry.had_existing) {
+            let to = kept.join(entry.target.file_name().unwrap_or_default());
+            let Err(e) = std::fs::rename(&entry.backup, &to) else {
+                moved.push((to, &entry.backup));
+                continue;
+            };
+            // These are the only copies of the replaced build, so it goes back.
+            let mut rb: Vec<String> = moved
+                .iter()
+                .filter_map(|(at, backup)| {
+                    let e = std::fs::rename(at, backup).err()?;
+                    Some(format!("failed to restore `{}`: {e}", at.display()))
+                })
+                .collect();
+            rb.extend(rollback_swapped(&swapped));
+            return Err(format!(
+                "cannot keep the build being replaced in {}: {e}. {}; delete that folder, then try again",
+                kept.display(),
+                if rb.is_empty() {
+                    "Nothing was installed".into()
+                } else {
+                    format!("Rollback issues: {}", rb.join("; "))
+                }
+            ));
+        }
     }
 
     // On Windows a running executable may stay locked until process exit.
@@ -1335,7 +1400,7 @@ pub(crate) fn install_main(dir: &Path) -> Result<(Vec<String>, Value), String> {
         return Err("the isolated build does not match its pre-compile snapshot".into());
     }
     info["commits_behind_main"] = main_moved()?.into();
-    Ok((install_binaries_atomically(dir, &binaries)?, info))
+    Ok((install_binaries_atomically(dir, &binaries, true)?, info))
 }
 
 const UNVERIFIED: &str = "installed release unverified; automatic update refused. Check the release and choose an explicit --version";
@@ -1513,6 +1578,11 @@ pub fn run_update(
     let now = installed();
     if opts.requested_version.is_none() && now != current {
         let now = now.ok_or(UNVERIFIED)?;
+        if previous::hold(&install_dir, SystemClock.now_ms()).is_some() {
+            return Err(format!(
+                "someone went back to {now} during the download, so nothing was changed"
+            ));
+        }
         if !is_newer(&now, &release.tag_name) {
             check_report.current_version = now;
             check_report.update_available = false;
@@ -1532,7 +1602,13 @@ pub fn run_update(
             }
         }
     }
-    let installed_binaries = install_binaries_atomically(&install_dir, &staged_binaries)?;
+    let installed_binaries = install_binaries_atomically(&install_dir, &staged_binaries, true)?;
+    let held = previous::hold_if_older(
+        &install_dir,
+        current.as_deref(),
+        Some(&release.tag_name),
+        SystemClock.now_ms(),
+    );
 
     Ok(UpdateResult::Installed(InstallReport {
         current_version: current_version.to_owned(),
@@ -1544,6 +1620,7 @@ pub fn run_update(
         sha256: verified_sha256,
         install_dir,
         installed_binaries,
+        held,
     }))
 }
 
@@ -2099,6 +2176,29 @@ mod tests {
         assert_eq!(std::fs::read(&main_bin_path).unwrap(), newer);
         std::fs::write(&main_bin_path, &old).unwrap();
 
+        // So does an older one that someone goes back to during the download.
+        let kept = previous::folder(install_dir.path());
+        std::fs::create_dir_all(&kept).unwrap();
+        let hold = json!({"from": "v2-0.1.0-alpha.1", "until_ms": u64::MAX});
+        std::fs::write(kept.join("hold.json"), hold.to_string()).unwrap();
+        let earlier = release_bytes("v2-0.0.9");
+        let why = run_update(
+            &UpdateOptions {
+                current_version: "v2-0.1.0-alpha.1".into(),
+                repo: DEFAULT_REPO.into(),
+                requested_version: None,
+                check_only: false,
+                install_dir: Some(install_dir.path().to_path_buf()),
+                target,
+            },
+            &Racing(&transport, main_bin_path.clone(), earlier.clone()),
+        )
+        .unwrap_err();
+        assert!(why.contains("went back to v2-0.0.9"), "{why}");
+        assert_eq!(std::fs::read(&main_bin_path).unwrap(), earlier);
+        std::fs::remove_dir_all(&kept).unwrap();
+        std::fs::write(&main_bin_path, &old).unwrap();
+
         // 3. Verified archive swaps binaries atomically into install_dir.
         let installed = run_update(
             &UpdateOptions {
@@ -2155,6 +2255,7 @@ mod tests {
                 ("ouro-v2".into(), staged_1),
                 ("sense-mail".into(), staged_2),
             ],
+            true,
         )
         .unwrap_err();
         assert!(err.contains("destination is a directory"), "{err}");
@@ -2164,6 +2265,7 @@ mod tests {
             b"original-v1"
         );
         assert!(!dir.path().join("ouro-v2.bak").exists());
+        assert!(previous::kept(dir.path()).is_none());
     }
 
     #[test]

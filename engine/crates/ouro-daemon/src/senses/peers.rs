@@ -151,13 +151,13 @@ pub fn upgrading(host: &str) -> bool {
         .is_ok_and(|out| names_an_upgrade(&String::from_utf8_lossy(&out.stdout)))
 }
 
-/// Whether one of these command lines is Ouro's `upgrade` or `update`, run directly or by `node`.
+/// Whether one of these command lines is Ouro's `upgrade`, `update` or `rollback`, run directly or by `node`.
 pub fn names_an_upgrade(commands: &str) -> bool {
     commands.lines().any(|line| {
         let mut words = line.split_whitespace().peekable();
         words.next_if(|w| w.rsplit('/').next() == Some("node"));
         words.next().is_some_and(|program| program.contains("ouro"))
-            && matches!(words.next(), Some("upgrade" | "update"))
+            && matches!(words.next(), Some("upgrade" | "update" | "rollback"))
     })
 }
 
