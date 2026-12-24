@@ -473,6 +473,35 @@ describe("ouro-version-manager", () => {
       expect(result).toEqual({ kept: ["0.1.0-alpha.2"], deleted: ["0.1.0-alpha.1"], failed: [] })
     })
 
+    it("removes the Desk copies no kept version runs, and none when a kept version does not say which it runs", async () => {
+      const { pruneOldVersions } = await import("../../../heart/versioning/ouro-version-manager")
+      const home = fs.mkdtempSync(path.join(os.tmpdir(), "ouro-desk-copies-"))
+      const [first, second, third] = ["a", "b", "c"].map((c) => c.repeat(40))
+      const copies = path.join(home, ".cache", "ouroboros", "desk")
+      const versions = path.join(home, ".ouro-cli", "versions")
+      const install = (n: number, stamp: string) => {
+        const desk = path.join(versions, `0.1.0-alpha.${n}`, "node_modules", "@ouro.bot", "cli", "vendor", "desk")
+        fs.mkdirSync(desk, { recursive: true })
+        fs.writeFileSync(path.join(desk, ".ouro-desk.json"), stamp)
+      }
+      try {
+        for (const name of [first, second, third, `${first}.partial-7`]) fs.mkdirSync(path.join(copies, name!), { recursive: true })
+        install(1, JSON.stringify({ tree: first }))
+        install(2, JSON.stringify({ tree: second }))
+        install(3, "{}")
+        fs.symlinkSync(path.join(versions, "0.1.0-alpha.3"), path.join(home, ".ouro-cli", "CurrentVersion"))
+
+        expect(pruneOldVersions(2, { homeDir: home }).kept).toEqual(["0.1.0-alpha.2", "0.1.0-alpha.3"])
+        expect(fs.readdirSync(copies)).toHaveLength(4)
+
+        install(3, JSON.stringify({ tree: third }))
+        pruneOldVersions(2, { homeDir: home })
+        expect(fs.readdirSync(copies).sort()).toEqual([`${first}.partial-7`, second, third])
+      } finally {
+        fs.rmSync(home, { recursive: true, force: true })
+      }
+    })
+
     it("returns empty result when versions dir is missing or unreadable", async () => {
       const { pruneOldVersions } = await import("../../../heart/versioning/ouro-version-manager")
 
