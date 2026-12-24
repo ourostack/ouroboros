@@ -229,6 +229,10 @@ pub(crate) fn report(daemon: &Daemon, agent: &str, probe: bool) -> Value {
             }
         }
         data["mcp"] = json!({"servers": servers});
+        if probe && let Some((_, client)) = crate::live_client_for(daemon.bundle().root()) {
+            // Null when the daemon couldn't be asked.
+            data["mcp"]["sign_ins"] = client.mcp_sign_ins().unwrap_or_default();
+        }
         if mcp_lines(&data["mcp"]).iter().any(|line| !line.ok) {
             data["ok"] = json!(false);
         }
@@ -630,6 +634,7 @@ pub(crate) struct Line {
     pub problem: Option<String>,
     /// Part of this area couldn't be read or proven, so a problem missing from it may still be
     /// there. Such a line that is `ok` prints as `unproven`, not `green`.
+    /// With a `problem` too, a line that is `ok` says that only for the problem.
     pub unread: bool,
     pub owner: Option<crate::doctor_fleet::Owner>,
 }
@@ -1448,7 +1453,8 @@ fn is_desk_server(server: &Value) -> bool {
 
 /// The `mcp` lines for the running daemon's MCP servers other than Desk's, which `desk` covers:
 /// one red line per server that isn't running and won't come back on a call, saying when Ouro
-/// tries again, or one green line. None without a daemon or servers.
+/// tries again, and per server that says it is signed out, or one green line. None without a
+/// daemon or servers.
 fn mcp_lines(mcp: &Value) -> Vec<Line> {
     let Some(servers) = mcp["servers"].as_array() else {
         return Vec::new();
@@ -1457,7 +1463,7 @@ fn mcp_lines(mcp: &Value) -> Vec<Line> {
     if servers.is_empty() {
         return Vec::new();
     }
-    let failed: Vec<Line> = servers
+    let mut out: Vec<Line> = servers
         .iter()
         .filter(|s| s["status"] == "failed")
         .map(|s| {
@@ -1490,21 +1496,54 @@ fn mcp_lines(mcp: &Value) -> Vec<Line> {
             }
         })
         .collect();
-    if !failed.is_empty() {
-        return failed;
-    }
     let connected = servers
         .iter()
         .filter(|s| s["status"] == "connected")
         .count();
-    let mut says = format!("{connected} of {} servers connected", servers.len());
-    let waiting = servers.len() - connected;
-    if waiting > 0 {
-        says.push_str(&format!(
-            "; {waiting} start or restart on the next turn or call that needs them"
-        ));
+    // One that isn't running wasn't asked, so what it was red for has not cleared.
+    let asked = mcp.get("sign_ins");
+    let unread = asked.is_some_and(|said| said.is_null() || connected < servers.len());
+    let mut unsaid = Vec::new();
+    for (name, said) in asked.and_then(Value::as_object).into_iter().flatten() {
+        let problem = Some(format!("mcp_signed_out:{name}"));
+        if said["authenticated"] == false {
+            out.push(Line {
+                area: "mcp".into(),
+                says: format!(
+                    "`{name}` is running but signed out, so its tools can't reach the account"
+                ),
+                fix: Some(format!(
+                    "sign it in again with the token or login `mcpServers.{name}` in agent.json uses, from the agent's vault or the Mac it moved from, then run ouro-v2 restart"
+                )),
+                actor: Some("agent-runnable".into()),
+                problem,
+                ..Line::default()
+            });
+        } else if let Some(why) = said["error"].as_str() {
+            let why = why.lines().next().unwrap_or_default();
+            unsaid.push(Line {
+                problem,
+                unread: true,
+                ..Line::green(
+                    "mcp",
+                    format!("couldn't check whether `{name}` is signed in: {why}"),
+                )
+            });
+        }
     }
-    vec![Line::green("mcp", says)]
+    if out.is_empty() {
+        let mut says = format!("{connected} of {} servers connected", servers.len());
+        let waiting = servers.len() - connected;
+        if waiting > 0 {
+            says.push_str(&format!(
+                "; {waiting} start or restart on the next turn or call that needs them"
+            ));
+        }
+        out.push(Line::green("mcp", says));
+    }
+    out[0].unread = unread;
+    out.extend(unsaid);
+    out
 }
 
 fn text(v: &Value) -> String {
@@ -1837,6 +1876,7 @@ pub(crate) fn lines(data: &Value) -> Vec<Line> {
             problem: build["fix"]
                 .as_str()
                 .map(ouro_daemon::senses::peers::steady),
+            unread: build["unread"] == true,
             ..Line::default()
         });
     }
@@ -2131,6 +2171,34 @@ mod tests {
                 .starts_with("run the `mcpServers.gh` command from agent.json by hand"),
             "{red:?}"
         );
+        // What each server says about its own sign-in, with `--probe`.
+        let asked = |status: &str, sign_ins: Value| {
+            let servers = json!([{"name": "web", "status": status}]);
+            mcp_lines(&json!({"servers": servers, "sign_ins": sign_ins}))
+        };
+        let signed = |sign_ins: Value| asked("connected", sign_ins).remove(0);
+        let line = signed(json!({"web": {"authenticated": true}}));
+        assert!(line.ok && !line.unread, "{line:?}");
+        let line = signed(json!({"web": {"authenticated": false}}));
+        assert!(!line.ok && !line.unread, "{line:?}");
+        assert_eq!(line.problem.as_deref(), Some("mcp_signed_out:web"));
+        // Not known isn't signed out, and only for the server that couldn't say.
+        let lines = asked("connected", json!({"web": {"error": "timed out"}}));
+        assert!(lines[0].ok && !lines[0].unread, "{lines:?}");
+        assert!(lines[1].ok && lines[1].unread, "{lines:?}");
+        assert_eq!(lines[1].problem.as_deref(), Some("mcp_signed_out:web"));
+        assert_eq!(
+            lines[1].says,
+            "couldn't check whether `web` is signed in: timed out"
+        );
+        // Nor is one that wasn't asked signed in: not started since a restart, or no answer at all.
+        for lines in [asked("pending", json!({})), asked("connected", Value::Null)] {
+            assert!(
+                lines.len() == 1 && lines[0].ok && lines[0].unread,
+                "{lines:?}"
+            );
+        }
+
         let mut d = data();
         d["mcp"] = json!({"servers": [{"name": "gh", "status": "failed", "error": "x"}]});
         assert!(super::lines(&d).iter().any(|l| l.area == "mcp" && !l.ok));

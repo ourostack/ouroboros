@@ -1148,6 +1148,9 @@ fn dispatch_http(state: &Arc<ServerState>, req: &HttpReq, client: &TcpStream) ->
             Ok(data) => HttpResp::json(200, "OK", &data),
             Err(e) => HttpResp::err(500, "Internal Server Error", e.code(), &e.to_string()),
         },
+        ("POST", ["v1", "mcp", "sign-ins"]) => {
+            HttpResp::json(200, "OK", &state.daemon.mcp_tools().sign_ins())
+        }
         ("GET", ["v1", "senses"]) => HttpResp::json(
             200,
             "OK",
@@ -2490,6 +2493,14 @@ impl ControlClient {
 
     pub fn senses(&self) -> std::result::Result<Value, String> {
         expect_200(self.get("/v1/senses"))
+    }
+
+    /// Which MCP servers are signed in, for `doctor --probe`: [`McpClientTools::sign_ins`].
+    ///
+    /// [`McpClientTools::sign_ins`]: crate::hands::mcp_client::McpClientTools::sign_ins
+    pub fn mcp_sign_ins(&self) -> std::result::Result<Value, String> {
+        // A server that has just stopped is started again first.
+        expect_200(self.post_turn("/v1/mcp/sign-ins", &json!({})))
     }
 
     /// The sense's live round trip (`verb` "probe", for `doctor --probe`) or its own repair

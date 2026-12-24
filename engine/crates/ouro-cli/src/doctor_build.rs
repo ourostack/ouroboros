@@ -270,7 +270,7 @@ pub(crate) fn verdict(running: &[(String, String)], github: Option<Github>) -> V
     let (main, tag) = match (main, tag) {
         (Ok(m), Ok(t)) => (m, t),
         (Err(e), _) | (_, Err(e)) => {
-            return json!({"ok": true, "says": format!("{}; not compared with main: {e}", plain()), "running": listed});
+            return json!({"ok": true, "unread": true, "says": format!("{}; not compared with main: {e}", plain()), "running": listed});
         }
     };
     let compare = |base: &str, head: &str| {
@@ -463,6 +463,7 @@ mod tests {
         let unreachable = |_: &str, _: &str| -> Result<String, String> { Err("offline".into()) };
         let v = verdict(&run(&[("ouro-v2", MAIN)]), Some(&unreachable));
         assert_eq!(v["ok"], true);
+        assert_eq!(v["unread"], true, "an earlier fault has not cleared");
         assert!(
             v["says"]
                 .as_str()

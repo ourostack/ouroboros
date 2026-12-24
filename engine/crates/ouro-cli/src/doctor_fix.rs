@@ -671,6 +671,10 @@ fn skipped_lines(skipped: &[Value]) -> Vec<String> {
     lines
 }
 
+fn text_of(v: &Value) -> &str {
+    v.as_str().unwrap_or_default()
+}
+
 fn repairs_count(n: usize) -> String {
     if n == 1 {
         "1 repair".to_string()
@@ -855,8 +859,15 @@ pub(crate) fn run(daemon: &Daemon, agent: String, dry_run: bool, probe: bool) ->
     let skipped = skipped_manual(&after, &data_report);
     let ok = data_report["ok"] == json!(true);
     let mut data = data_report;
+    let mended = senses.iter().filter(|s| s["ok"] == true);
+    let did: Vec<String> = applied
+        .iter()
+        .map(|r| r.describe(true))
+        .chain(mended.map(|s| format!("sense {}: {}", text_of(&s["sense"]), text_of(&s["did"]))))
+        .collect();
     data["fix"] = json!({
         "dry_run": false,
+        "did": did,
         "writes": writes,
         "applied": applied.iter().map(|r| r.to_json()).collect::<Vec<_>>(),
         "planned": [],
