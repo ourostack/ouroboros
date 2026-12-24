@@ -175,6 +175,22 @@ impl Peer {
     }
 }
 
+/// Another of the agent's machines, as one that looks for a session needs to know it.
+pub struct SessionMachine {
+    pub machine: String,
+    /// As people call it.
+    pub name: String,
+    /// Why it can't be asked now.
+    pub cant: Option<String>,
+}
+
+/// Why another machine didn't read or steer a session.
+pub struct NotThere {
+    pub why: String,
+    /// It answered, and that is what it said.
+    pub said: bool,
+}
+
 /// Whether `input`, a call's, sends files.
 fn has_files(input: &Value) -> bool {
     input["attachments"]
@@ -270,7 +286,7 @@ impl Copies {
 
     /// `peek_session` or `steer_session` with `input`, on the machine that has `sense`, or why
     /// there is no word of it.
-    pub fn in_session_there(
+    pub fn in_chat_there(
         &self,
         tool: For,
         sense: &str,
@@ -278,23 +294,111 @@ impl Copies {
         trust: Trust,
         input: &Value,
         cancel: &CancelToken,
-    ) -> Result<String, String> {
+    ) -> Result<Value, String> {
         let (to, on) = self.who_has(tool, sense, false, self.clock.now_ms())?;
-        match self.ask_once(tool, (&to, &on), session, trust, input, cancel) {
+        let has = format!(" has `{sense}` and");
+        self.in_session_on(tool, (&to, &on), &has, session, trust, input, cancel)
+            .map_err(|e| e.why)
+    }
+
+    /// The same on the machine `to`, an id and a name. `has` is what it is said to have.
+    #[allow(clippy::too_many_arguments)]
+    pub fn in_session_on(
+        &self,
+        tool: For,
+        to: (&str, &str),
+        has: &str,
+        session: &str,
+        trust: Trust,
+        input: &Value,
+        cancel: &CancelToken,
+    ) -> Result<Value, NotThere> {
+        let on = to.1;
+        let answered = |why: String| NotThere { why, said: true };
+        let why = match self.ask_once(tool, to, session, trust, input, cancel) {
             End::Said(Ok(said)) => {
-                let mut said: Value = serde_json::from_str(&said).map_err(|e| e.to_string())?;
+                let said = serde_json::from_str(&said);
+                let mut said: Value = said.map_err(|e| answered(e.to_string()))?;
                 said["on"] = json!(on);
-                Ok(said.to_string())
+                return Ok(said);
             }
-            End::Said(Err(e)) => Err(format!("{on} has `{sense}`, and said: {}", e.why)),
-            End::Never(why) => Err(format!("{on} has `{sense}` and couldn't be asked ({why})")),
-            End::Paused | End::Silent if tool == For::SteerSession => Err(format!(
-                "{on} has `{sense}` and hasn't said whether it passed this on, so it may have. Look \
-                 with `peek_session` before you steer again: once {on} answers, it lists the note \
-                 if it got there"
-            )),
-            End::Paused | End::Silent => Err(format!("{on} has `{sense}` and didn't answer")),
+            End::Said(Err(e)) => return Err(answered(format!("{on}{has} said: {}", e.why))),
+            End::Never(why) => format!("{on}{has} couldn't be asked ({why})"),
+            End::Paused | End::Silent if tool == For::SteerSession => format!(
+                "{on}{has} hasn't said whether it passed this on, so it may have. Look with \
+                 `peek_session` before you steer again: once {on} answers, it lists the note if it \
+                 got there"
+            ),
+            End::Paused | End::Silent => format!("{on}{has} didn't answer"),
+        };
+        Err(NotThere { why, said: false })
+    }
+
+    /// The agent's other machines, and whether each can be asked about its sessions.
+    pub fn session_machines(&self) -> Vec<SessionMachine> {
+        let (state, now) = (lock(&self.state), self.clock.now_ms());
+        let peers = state.peers.values();
+        peers
+            .filter(|p| now.saturating_sub(p.moved_ms) < FORGOTTEN)
+            .map(|p| SessionMachine {
+                machine: p.note.machine.clone(),
+                name: p.note.name.clone(),
+                cant: if !p.alive(now) {
+                    let ago = now.saturating_sub(p.moved_ms) / MINUTE;
+                    Some(format!("it was last heard {ago} minutes ago"))
+                } else if !p.note.takes_session_calls {
+                    Some(
+                        "its Ouro is too old to read or steer a session for another machine".into(),
+                    )
+                } else {
+                    None
+                },
+            })
+            .collect()
+    }
+
+    /// When this machine last began a turn of one of `sessions`, and when each other machine did,
+    /// by its id, as its last note tells it. A turn both have the same record of came with a
+    /// copied database, and says nothing of where the session went on.
+    pub fn last_ran(&self, sessions: &[&str]) -> (u64, HashMap<String, u64>) {
+        let ran = |t: &&RecentTurn| sessions.contains(&t.chat.as_str());
+        let theirs: Vec<(String, RecentTurn)> = lock(&self.state)
+            .peers
+            .values()
+            .flat_map(|p| p.note.turns.iter().map(move |t| (p, t)))
+            .filter(|(_, t)| ran(t))
+            .map(|(p, t)| (p.note.machine.clone(), t.clone()))
+            .collect();
+        if theirs.is_empty() {
+            return (0, HashMap::new());
         }
+        // As far back as the oldest note still heard goes.
+        let since = self.clock.now_ms().saturating_sub(FORGOTTEN + NOTE_WINDOW);
+        let ours = self.store.recent_turns(since, u32::MAX).unwrap_or_default();
+        let ours: HashMap<&str, u64> = ours
+            .iter()
+            .filter(ran)
+            .map(|t| (t.key.as_str(), t.started_ms.unwrap_or(0)))
+            .collect();
+        let mut last = HashMap::new();
+        for (machine, turn) in &theirs {
+            let began = turn.started_ms.unwrap_or(0);
+            if ours.get(turn.key.as_str()) != Some(&began) {
+                let at = last.entry(machine.clone()).or_insert(0);
+                *at = began.max(*at);
+            }
+        }
+        (ours.into_values().max().unwrap_or(0), last)
+    }
+
+    /// What people call this machine.
+    pub fn name(&self) -> &str {
+        &self.place.name
+    }
+
+    /// Whether people call this machine `on`, or that is its id.
+    pub fn is_here(&self, on: &str) -> bool {
+        self.place.machine == on || self.place.name.eq_ignore_ascii_case(on)
     }
 
     /// Whether `input`, a call that names its `sense`, goes through [`Self::send_through_another`]: its
