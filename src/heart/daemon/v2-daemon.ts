@@ -246,16 +246,6 @@ export async function captureV2Command(args: string[], lookup: OuroV2Lookup & { 
   }
 }
 
-/** The error for a command that needs ouro-v2 where it isn't installed. */
-export function v2Missing(why: string, effect: string, run: string): Error {
-  const message = [
-    `${why}, and ouro-v2 isn't on this terminal's PATH or in ~/.local/bin, so ${effect}.`,
-    `If it is installed somewhere else, run it from there: <path to ouro-v2> ${run}`,
-    "If it isn't installed, install it, then run this again: https://github.com/ourostack/ouroboros/blob/main/engine/README.md#install-a-shared-binary",
-  ].join("\n")
-  return Object.assign(new Error(message), { code: "v2-missing" })
-}
-
 async function runInTerminal(binary: string, args: string[]): Promise<number> {
   // Ctrl-C reaches both processes. ouro-v2 decides what it means; this one must outlive it to pass on its exit code.
   const leaveToChild = (): void => {}

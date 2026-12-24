@@ -254,7 +254,7 @@ import {
   vaultItemTemplateSecretFields,
 } from "./vault-items"
 import { buildMcpBridgeRepairGuidance, buildMcpDoctorNextSteps, formatMcpStatusCanaryResult, formatMcpStatusDoctorResult, runMcpStatusCanary, SETUP_CANARY_TIMEOUT_MS, shellArg } from "./mcp-canary"
-import { findLiveV2Daemon, isV2Bundle, listChoosableAgents, runsOnOuroV2, runV2Command, startV2Chat, v2Missing } from "./v2-daemon"
+import { findLiveV2Daemon, isV2Bundle, listChoosableAgents, runsOnOuroV2, runV2Command, startV2Chat } from "./v2-daemon"
 import { activatePortableGit } from "./portable-git"
 import { productTopLevelConfigKeys } from "../product/active"
 import {
@@ -1059,6 +1059,16 @@ function refuseMessageForV2Agent(agent: string, deps: OuroCliDeps): void {
     `Send it with ouro-v2, which prints ${agent}'s reply: ouro-v2 run-turn --bundle ${shellArg(bundleRoot)} --message "<message>"`,
   ].join("\n")
   throw Object.assign(new Error(message), { code: "runs-on-v2" })
+}
+
+/** The error for a command that needs ouro-v2 where it isn't installed. It is here because the Ouro AX census looks for a card's codes in this file. */
+export function v2Missing(why: string, effect: string, run: string): Error {
+  const message = [
+    `${why}, and ouro-v2 isn't on this terminal's PATH or in ~/.local/bin, so ${effect}.`,
+    `If it is installed somewhere else, run it from there: <path to ouro-v2> ${run}`,
+    "If it isn't installed, install it, then run this again: https://github.com/ourostack/ouroboros/blob/main/engine/README.md#install-a-shared-binary",
+  ].join("\n")
+  return Object.assign(new Error(message), { code: "v2-missing" })
 }
 
 function agentBundleRoot(agent: string, deps: OuroCliDeps): string {
