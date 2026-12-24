@@ -21,15 +21,35 @@ describe("strict advertised tool arguments", () => {
     })
   })
 
-  it.each([
-    ["patternProperties", { type: "object", patternProperties: { ".*": { type: "string" } } }],
-    ["null literal", { type: "object", properties: { value: null } }],
-    ["null type", { type: "object", properties: { value: { type: "null" } } }],
-    ["nullable union", { type: "object", properties: { value: { type: ["string", "null"] } } }],
-  ])("rejects unsupported %s schemas before argument validation", (_label, schema) => {
-    expect(validateAdvertisedToolArguments("{}", schema)).toEqual({
+  it("fails closed when a property's schema is null", () => {
+    expect(validateAdvertisedToolArguments("{}", { type: "object", properties: { value: null } })).toEqual({
       ok: false,
-      reason: expect.stringContaining("unsupported"),
+      reason: expect.stringContaining("advertised schema is invalid"),
+    })
+  })
+
+  const draft07 = "http://json-schema.org/draft-07/schema#"
+  const draft2020 = "https://json-schema.org/draft/2020-12/schema"
+  it.each([
+    ["null type", undefined, { anyOf: [{ type: "string" }, { type: "null" }] }, null, 3],
+    ["nullable union", undefined, { type: ["string", "null"] }, null, 3],
+    ["three-type union", undefined, { type: ["string", "number", "null"] }, 3, true],
+    ["null in an enum", undefined, { enum: ["never", null] }, null, "sometimes"],
+    ["null default", undefined, { type: ["string", "null"], default: null }, "text", 3],
+    ["format", undefined, { type: "string", format: "date-time" }, "2026-12-24T15:00:00Z", 3],
+    ["patternProperties", undefined, { type: "object", patternProperties: { "^x-": { type: "string" } } }, { "x-a": "b" }, { "x-a": 3 }],
+    ["draft-07 tuple", draft07, { type: "array", items: [{ type: "string" }, { type: "number" }] }, ["a", 1], [1, "a"]],
+    ["2020-12 tuple", draft2020, { type: "array", prefixItems: [{ type: "string" }, { type: "number" }] }, ["a", 1], [1, "a"]],
+  ])("takes a good value and refuses a bad one for a schema with a %s", (_label, $schema, value, good, bad) => {
+    const schema = { ...($schema ? { $schema } : {}), type: "object", properties: { value }, additionalProperties: false }
+
+    expect(validateAdvertisedToolArguments(JSON.stringify({ value: good }), schema)).toMatchObject({
+      ok: true,
+      value: { arguments: { value: good } },
+    })
+    expect(validateAdvertisedToolArguments(JSON.stringify({ value: bad }), schema)).toEqual({
+      ok: false,
+      reason: expect.stringContaining("/value"),
     })
   })
 
@@ -121,19 +141,19 @@ describe("strict advertised tool arguments", () => {
     )).toMatchObject({ ok: true })
   })
 
-  it("rejects cycles reached through object properties and array entries", () => {
+  it("fails closed on a schema that contains itself", () => {
     const objectCycle: Record<string, unknown> = { type: "object" }
     objectCycle.properties = { self: objectCycle }
     expect(validateAdvertisedToolArguments("{}", objectCycle)).toEqual({
       ok: false,
-      reason: expect.stringContaining("cyclic schemas are unsupported"),
+      reason: expect.stringContaining("advertised schema is invalid"),
     })
 
     const arrayCycle: unknown[] = []
     arrayCycle.push(arrayCycle)
     expect(validateAdvertisedToolArguments("{}", arrayCycle)).toEqual({
       ok: false,
-      reason: expect.stringContaining("cyclic schemas are unsupported"),
+      reason: expect.stringContaining("advertised schema is invalid"),
     })
   })
 })
