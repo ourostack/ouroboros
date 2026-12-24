@@ -65,7 +65,11 @@ The agent name is inferred from the URL. Override with `--agent <name>` if neede
 
 **Already cloned manually?** If you `git clone`d the bundle yourself before running `ouro up`, the daemon will detect it and offer to enable sync.
 
-**Guided flow:** After cloning, the CLI offers to continue with provider auth, daemon start, and dev tool setup — all inline. You can accept each step or skip it and run the commands yourself later.
+**Guided flow:** After cloning in a terminal, the CLI offers to continue with provider auth, starting the agent, and dev tool setup, all inline. You can accept each step or skip it and run the commands yourself later. Without a terminal it asks nothing and prints those commands instead.
+
+**An agent on ouro-v2** gets the commands that work for it: `ouro vault unlock` if it has a vault, `ouro auth verify`, `ouro up --agent <name>` and `ouro chat <name>`. Starting it leaves v1's daemon alone.
+
+A clone that fails exits 1 and says why.
 
 If you are not in an interactive terminal, run the direct command instead:
 

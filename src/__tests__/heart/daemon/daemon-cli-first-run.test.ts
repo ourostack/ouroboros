@@ -105,6 +105,7 @@ describe("first-run hatch-or-clone choice", () => {
     deps.promptInput = vi.fn()
       .mockResolvedValueOnce("clone")
       .mockResolvedValueOnce("https://github.com/user/myagent.ouro.git")
+    deps.canAskPerson = () => true
     deps.runSerpentGuide = vi.fn().mockResolvedValue(null)
 
     // Mock git operations for clone

@@ -10741,15 +10741,12 @@ export async function runOuroCli(args: string[], deps: OuroCliDeps = createDefau
     } catch (err) {
       const guide = "git is not installed -- install it from https://git-scm.com\nOn macOS: brew install git\nOn Ubuntu/Debian: sudo apt install git\nOn Windows: download from https://git-scm.com/download/win"
       if (!deps.installPortableGit) {
-        deps.writeStdout(guide)
-        return guide
+        return returnCliFailure(deps, guide)
       }
       deps.writeStdout("git is not installed; installing a portable git (ouro git install)...")
       const installed = await installPortableGitForCli(deps, false)
       if (!installed.ok) {
-        const message = `${installed.text}\n${guide}`
-        deps.writeStdout(message)
-        return message
+        return returnCliFailure(deps, `${installed.text}\n${guide}`)
       }
       deps.writeStdout(installed.text)
     }
@@ -10761,9 +10758,7 @@ export async function runOuroCli(args: string[], deps: OuroCliDeps = createDefau
 
     // 3. Check target path does not exist
     if (fs.existsSync(targetPath)) {
-      const message = `${targetPath} already exists. Remove it first or use --agent to pick a different name.`
-      deps.writeStdout(message)
-      return message
+      return returnCliFailure(deps, `${targetPath} already exists. Remove it first or use --agent to pick a different name.`)
     }
 
     // 4. Check remote accessible
@@ -10780,8 +10775,7 @@ export async function runOuroCli(args: string[], deps: OuroCliDeps = createDefau
       const hint = isAuth
         ? `authentication failed for: ${command.remote}\nSet up credentials first:\n  gh auth login          (GitHub repos)\n  git config credential.helper store   (other hosts)`
         : `could not reach remote: ${command.remote}\nCheck the URL and your network connection.`
-      deps.writeStdout(hint)
-      return hint
+      return returnCliFailure(deps, hint)
     }
 
     // 5. Clone
@@ -10795,12 +10789,31 @@ export async function runOuroCli(args: string[], deps: OuroCliDeps = createDefau
     // 7. Enable sync in agent.json
     const agentJsonPath = path.join(targetPath, "agent.json")
     let syncEnabled = false
+    let needsPush = false
+    let hasVault = false
     if (fs.existsSync(agentJsonPath)) {
-      const raw = fs.readFileSync(agentJsonPath, "utf-8")
-      const config = JSON.parse(raw) as Record<string, unknown>
-      config.sync = { enabled: true, remote: "origin" }
-      fs.writeFileSync(agentJsonPath, JSON.stringify(config, null, 2) + "\n")
+      const read = (): Record<string, unknown> => JSON.parse(fs.readFileSync(agentJsonPath, "utf-8")) as Record<string, unknown>
+      let config = read()
+      // git checked out the remote's default branch. Syncing another one from there would push the wrong history to it.
+      const branch = (config.sync as { branch?: unknown } | null | undefined)?.branch
+      if (typeof branch === "string" && branch) {
+        try {
+          execFileSync("git", ["-C", targetPath, "switch", branch], { stdio: "pipe" })
+        } catch {
+          (await import("./portable-git-install")).removeTree(targetPath)
+          return returnCliFailure(deps, `${agentName}'s agent.json says it syncs the branch ${branch}, and the remote has no such branch. Nothing was kept here. On a machine that has ${agentName}, push that branch or correct sync.branch in agent.json, then run this again.`)
+        }
+        config = read()
+      }
+      const sync = typeof config.sync === "object" && config.sync !== null ? config.sync as Record<string, unknown> : {}
+      // Written only when it changes something: the write is pushed to every other copy of the agent.
+      needsPush = sync.enabled !== true || (sync.remote ?? "origin") !== "origin"
+      if (needsPush) {
+        config.sync = { ...sync, enabled: true, remote: "origin" }
+        fs.writeFileSync(agentJsonPath, JSON.stringify(config, null, 2) + "\n")
+      }
       syncEnabled = true
+      hasVault = Boolean(config.vault)
       emitNervesEvent({ component: "daemon", event: "daemon.clone_sync_enabled", message: "sync enabled in agent.json", meta: { agentName } })
     } else {
       emitNervesEvent({ level: "warn", component: "daemon", event: "daemon.clone_no_agent_json", message: "cloned repo has no agent.json — may not be a valid bundle", meta: { agentName, targetPath } })
@@ -10808,13 +10821,16 @@ export async function runOuroCli(args: string[], deps: OuroCliDeps = createDefau
 
     // 8. Output success message
     emitNervesEvent({ component: "daemon", event: "daemon.clone_complete", message: "clone complete", meta: { agentName, targetPath } })
-    const syncSummary = syncEnabled ? await pushAgentBundleAfterCliMutation(agentName, deps) : null
+    const syncSummary = needsPush ? await pushAgentBundleAfterCliMutation(agentName, deps) : null
     const syncMsg = syncEnabled ? "\nsync enabled (remote: origin)" : "\nwarning: no agent.json found — this may not be a valid agent bundle"
     const syncPushMsg = syncSummary ? `\n${syncSummary}` : ""
     deps.writeStdout(`cloned ${agentName} to ${targetPath}${syncMsg}${syncPushMsg}`)
 
     // 9. Guided post-clone flow (when interactive)
-    if (deps.promptInput) {
+    const onV2 = runsOnV2(agentName, deps)
+    const name = shellArg(agentName)
+    const startIt = onV2 ? ["up", "--agent", agentName] : ["up"]
+    if (deps.promptInput && canAskPerson(deps)) {
       // Auth
       const authAnswer = await deps.promptInput(`\nSet up provider auth now? (y/n): `) ?? ""
       if (authAnswer.trim().toLowerCase() === "y") {
@@ -10829,14 +10845,14 @@ export async function runOuroCli(args: string[], deps: OuroCliDeps = createDefau
       }
 
       // Daemon
-      const upAnswer = await deps.promptInput(`\nStart the daemon now? (y/n): `) ?? ""
+      const upAnswer = await deps.promptInput(onV2 ? `\nStart ${agentName} now? (y/n): ` : `\nStart the daemon now? (y/n): `) ?? ""
       if (upAnswer.trim().toLowerCase() === "y") {
         emitNervesEvent({ component: "daemon", event: "daemon.clone_chain_up", message: "chaining daemon start from clone flow", meta: { agentName } })
         try {
-          await runOuroCli(["up"], deps)
+          await runOuroCli(startIt, deps)
         /* v8 ignore start -- chained command failures: defensive catch @preserve */
         } catch (e) {
-          deps.writeStdout(`daemon start failed: ${e instanceof Error ? e.message : String(e)}\nYou can retry later with: ouro up`)
+          deps.writeStdout(`start failed: ${e instanceof Error ? e.message : String(e)}\nYou can retry later with: ouro ${startIt.map(shellArg).join(" ")}`)
         }
         /* v8 ignore stop */
       }
@@ -10853,6 +10869,8 @@ export async function runOuroCli(args: string[], deps: OuroCliDeps = createDefau
         }
         /* v8 ignore stop */
       }
+    } else if (onV2) {
+      deps.writeStdout(`\n${agentName} runs on ouro-v2. Next steps:\n${hasVault ? `  ouro vault unlock --agent ${name}\n` : ""}  ouro auth verify --agent ${name}    (no credential here yet: ouro auth --agent ${name})\n  ouro up --agent ${name}\n  ouro chat ${name}`)
     } else {
       deps.writeStdout(`\nnext steps:\n  ouro vault unlock --agent ${agentName}\n  ouro provider refresh --agent ${agentName}\n  ouro auth verify --agent ${agentName}\n  ouro up\n  ouro setup --tool claude-code --agent ${agentName}`)
     }

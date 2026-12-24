@@ -1,0 +1,2 @@
+- `ouro clone` of an agent that runs on ouro-v2 now names the next steps that work for it (`ouro auth verify`, `ouro up --agent <name>`, `ouro chat <name>`), and saying yes to starting it starts that agent on ouro-v2 instead of v1's daemon.
+- `ouro clone` no longer asks questions when there is no terminal, exits 1 when the clone fails, and checks out the branch the agent syncs. When the agent already syncs, cloning it pushes nothing to its other copies.
