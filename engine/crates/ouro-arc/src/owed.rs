@@ -50,7 +50,7 @@ pub fn answered_sql(key: &str) -> String {
 }
 
 /// The flag that says `inbound_key` joined the running turn `turn_key`. No key holds a newline.
-fn joined_flag(turn_key: &str, inbound_key: &str) -> String {
+pub(crate) fn joined_flag(turn_key: &str, inbound_key: &str) -> String {
     format!("joined:{inbound_key}\n{turn_key}")
 }
 
@@ -239,13 +239,26 @@ impl ArcStore {
     pub fn joined_turn(&self, inbound_key: &str) -> Result<Option<String>> {
         let prefix = joined_flag("", inbound_key);
         let end = prefix.replace('\n', "\u{b}");
-        self.transaction(|tx| {
+        self.read_transaction(|tx| {
             let mut stmt = tx.conn().prepare(
                 "SELECT substr(name, length(?1) + 1) FROM control_flags \
                  WHERE name >= ?1 AND name < ?2 ORDER BY name LIMIT 1",
             )?;
             let mut rows = stmt.query_map([&prefix, &end], |r| r.get(0))?;
             Ok(rows.next().transpose()?)
+        })
+    }
+
+    /// The messages that joined turn `turn_key`.
+    pub fn joined_to(&self, turn_key: &str) -> Result<Vec<String>> {
+        self.transaction(|tx| {
+            let mut stmt = tx.conn().prepare(
+                "SELECT substr(name, 8, length(name) - 8 - length(?1)) FROM control_flags \
+                 WHERE name >= 'joined:' AND name < 'joined;' \
+                 AND substr(name, -length(?1) - 1) = char(10) || ?1 ORDER BY rowid",
+            )?;
+            let keys = stmt.query_map([turn_key], |r| r.get(0))?;
+            Ok(keys.collect::<std::result::Result<_, _>>()?)
         })
     }
 
