@@ -429,7 +429,7 @@ pub(crate) fn check_all(
 }
 
 /// The outcome for `doctor --all`, or `doctor --agent <name>` for one fleet member.
-/// With `tell`, that agent hears each line that turned red since it was last told
+/// With `tell`, that agent hears what is red and wasn't told lately
 /// ([`crate::doctor_tell`]); `data.told` says what was sent.
 /// `infra` entries add one `infra` row per service the agents depend on.
 pub(crate) fn outcome(
@@ -470,9 +470,15 @@ pub(crate) fn outcome(
     };
     let told = tell.map(|t| {
         let home = home.unwrap_or(Path::new("~"));
-        let booted = ouro_daemon::booted_at().map(crate::doctor_tell::ms);
+        let run = crate::doctor_tell::Run {
+            probe: mode.probe,
+            // An agent's own daemon has waited for what was starting.
+            booted_ms: ouro_daemon::booted_at()
+                .filter(|_| !mode.apart)
+                .map(crate::doctor_tell::ms),
+        };
         let send = |text: &str| crate::doctor_tell::send(t, members, home, text);
-        crate::doctor_tell::tell(t, members, &mut results, home, booted, &again, &send)
+        crate::doctor_tell::tell(t, members, &mut results, home, run, &again, &send)
     });
     let red = results
         .iter()

@@ -6,13 +6,14 @@ use ouro_arc::{events_log_path, parse_iso8601_utc_ms};
 use ouro_core::ManualClock;
 use ouro_daemon::Daemon;
 use ouro_daemon::senses::peers::{
-    CHECK_EVERY, DARK_AFTER, Peer, READ_EVERY, Seen, check, dark_prompt, names_an_upgrade, observe,
-    peers, probe_card, recovery, report, spawn, told,
+    CHECK_EVERY, DARK_AFTER, Peer, READ_EVERY, SAY_AGAIN, Seen, check, dark_prompt, doctor_said,
+    names_an_upgrade, observe, peers, probe_card, recovery, report, spawn, told, watch_own,
 };
 use serde_json::{Value, json};
 use std::cell::{Cell, RefCell};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, SystemTime};
 
 fn bundle(dir: &Path, peers: Option<serde_json::Value>) -> PathBuf {
     let root = dir.join("watcher.ouro");
@@ -615,6 +616,13 @@ fn a_peers_red_doctor_line_wakes_the_agent_once_and_doctor_says_when_it_was_read
     assert_eq!(round(Ok(vec![green])).len(), 2);
     assert_eq!(round(Ok(vec![older.clone()])).len(), 3);
 
+    // Hours on, what is still red is said again, once.
+    clock.advance((SAY_AGAIN - READ_EVERY).as_millis() as u64);
+    let again = round(Ok(vec![older.clone()]));
+    assert_eq!(again.len(), 4);
+    assert!(again[3].prompt.contains("- teams: still red, latest"));
+    assert_eq!(round(Ok(vec![older.clone()])).len(), 4);
+
     // This machine's fleet doctor just told the agent about it, so it isn't read again.
     let before = asked.borrow().len();
     clock.advance(half_hour);
@@ -624,4 +632,35 @@ fn a_peers_red_doctor_line_wakes_the_agent_once_and_doctor_says_when_it_was_read
     assert_eq!(asked.borrow().len(), before);
     let got = report(&daemon, None, &probe, &no_kvm).unwrap();
     assert_eq!(got["peers"][0]["doctor_read_ago_ms"], 0);
+}
+
+/// No peers and nothing set up: the daemon runs the agent's own doctor, and leaves it to a
+/// scheduled `doctor --tell` for as long as one keeps telling the agent.
+#[test]
+fn the_daemon_runs_its_own_agents_doctor_unless_something_else_just_did() {
+    let dir = tempfile::tempdir().unwrap();
+    let stop = (Mutex::new(false), Condvar::new());
+    let runs = Cell::new(0);
+    std::fs::create_dir_all(dir.path().join("state")).unwrap();
+    let said = std::fs::File::create(doctor_said(dir.path())).unwrap();
+    let finish = || *stop.0.lock().unwrap() = true;
+    let check = Duration::from_millis(1);
+
+    // Something told the agent a moment ago; when that is half an hour old, the daemon runs it,
+    // and again when that run told nothing.
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            std::thread::sleep(Duration::from_millis(100));
+            said.set_modified(SystemTime::now() - READ_EVERY).unwrap();
+        });
+        let began = std::time::Instant::now();
+        watch_own(dir.path(), &stop, check, &mut || {
+            assert!(began.elapsed() >= Duration::from_millis(100));
+            runs.set(runs.get() + 1);
+            if runs.get() == 2 {
+                finish();
+            }
+        });
+    });
+    assert_eq!(runs.get(), 2);
 }

@@ -12,10 +12,13 @@
 //!
 //! A peer can also answer and still be half alive: a sense down, a lane without its credential. So
 //! each peer's own doctor is read too, on its machine over ssh, by the agent and machine its card
-//! names ([`READ_EVERY`]). A line that turned red wakes the agent once, with its fix. A machine
-//! this one can't ssh into is only not read, which doctor's `peers` line says.
+//! names ([`READ_EVERY`]). A line that turned red wakes the agent, with its fix, and what is still
+//! red after [`SAY_AGAIN`] is said again. A machine this one can't ssh into is only not read,
+//! which doctor's `peers` line says.
 //!
-//! It is on whenever the bundle has an A2A peers file; there is nothing to set.
+//! The agent's own doctor on this machine is run too, peers or none ([`watch_own`]).
+//!
+//! The peer watch is on whenever the bundle has an A2A peers file; there is nothing to set.
 
 use crate::Daemon;
 use crate::senses::events::{TAILNET, append, remember, remembered};
@@ -23,7 +26,7 @@ use ouro_core::telemetry::{Level, TelemetryEvent};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
@@ -38,6 +41,18 @@ const PROBE_TIMEOUT: Duration = Duration::from_secs(10);
 /// How often each peer's doctor is read. Slugger and Ouroboros chose 30 minutes for the scripts
 /// this replaces (2026-12-22): soon enough to help, rare enough not to load the peer.
 pub const READ_EVERY: Duration = Duration::from_secs(30 * 60);
+/// How long what is red stays so before it is said again. Lane harness-small-fixes chose 6 hours
+/// on 2026-12-24 from Slugger's "a few hours": a turn that did nothing about it isn't the last
+/// word, and four wakes a day for one fault is still little. A guess, not measured.
+pub const SAY_AGAIN: Duration = Duration::from_secs(6 * 60 * 60);
+/// Checks in a row that must find the agent's own doctor due before the daemon runs it. Lane
+/// harness-small-fixes chose ten, so ten minutes, on 2026-12-24: after a boot, a wake from sleep
+/// or an update, senses have connected and a scheduled `doctor --tell`, which runs at those
+/// moments too, has spoken. A guess, not measured.
+const STAND_BACK: u32 = 10;
+/// How long the own doctor's run gets: two looks of [`READ_TIMEOUT`] and the agent's turn. Lane
+/// harness-small-fixes chose it on 2026-12-24 as room above those, not from a measurement.
+const TELL_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 /// How long a peer's doctor gets to answer, as `ouro-v2 doctor --all` gives one.
 const READ_TIMEOUT: Duration = Duration::from_secs(90);
 /// When this machine's `ouro-v2 doctor --all --tell` last told the agent about each peer, by name.
@@ -78,6 +93,9 @@ pub struct Doctor {
     error: Option<String>,
     /// The red lines the agent was woken for and that are still red ([`problem`]).
     red: BTreeSet<String>,
+    /// When all of those were last said.
+    #[serde(default)]
+    said_ms: Option<u64>,
 }
 
 /// `text` without its numbers, commits and the units of its ages, so "64 min ago" becoming
@@ -156,8 +174,18 @@ pub fn read_doctor(host: &str, agent: &str) -> Result<Vec<Value>, String> {
         .ok_or_else(|| format!("the doctor on {host} listed no lines"))
 }
 
-/// The lines in `lines` that turned red since `seen`, which then holds those red now.
-pub fn turned_red(seen: &mut Doctor, lines: &[Value]) -> Vec<String> {
+/// Whether what was said `at` and is still red is to be said again.
+pub fn say_again(at: u64, now_ms: u64) -> bool {
+    now_ms.saturating_sub(at) >= SAY_AGAIN.as_millis() as u64
+}
+
+/// The lines in `lines` that turned red since `seen`, which then holds those red now. Once
+/// [`SAY_AGAIN`] has passed, all that are red.
+pub fn turned_red(seen: &mut Doctor, lines: &[Value], now_ms: u64) -> Vec<String> {
+    let again = seen.said_ms.is_some_and(|at| say_again(at, now_ms));
+    if again || seen.red.is_empty() || seen.said_ms.is_none() {
+        seen.said_ms = Some(now_ms);
+    }
     let mut fresh = Vec::new();
     let mut red = BTreeSet::new();
     for line in lines.iter().filter(|l| l["ok"] == false) {
@@ -170,12 +198,14 @@ pub fn turned_red(seen: &mut Doctor, lines: &[Value]) -> Vec<String> {
             continue;
         }
         let key = problem(area, text("problem"), says);
-        if !seen.red.contains(&key) && !red.contains(&key) {
+        let was = seen.red.contains(&key);
+        if (again || !was) && !red.contains(&key) {
             let fix = text("fix").map_or_else(String::new, |fix| {
                 let actor = text("actor").map_or_else(String::new, |a| format!(" ({a})"));
                 format!(" Fix{actor}: {fix}")
             });
-            fresh.push(format!("- {area}: {says}.{fix}"));
+            let still = if was { "still red, " } else { "" };
+            fresh.push(format!("- {area}: {still}{says}.{fix}"));
         }
         red.insert(key);
     }
@@ -382,7 +412,7 @@ pub fn check(
                 seen.doctor.error = read.as_ref().err().map(|e| daemon.redactor().redact(e));
                 if let Ok(lines) = read {
                     seen.doctor.read_ms = Some(now_ms);
-                    let fresh = turned_red(&mut seen.doctor, &lines);
+                    let fresh = turned_red(&mut seen.doctor, &lines, now_ms);
                     if !fresh.is_empty() {
                         let title = format!("{} on {host} has a red doctor line", peer.name);
                         let prompt = red_prompt(&peer.name, &host, agent, &fresh);
@@ -422,11 +452,60 @@ pub fn check(
 fn red_prompt(name: &str, host: &str, agent: &str, fresh: &[String]) -> String {
     format!(
         "{name}'s own doctor on {host} has {} line(s) that turned red:\n{}\n{name} may not have \
-         noticed. Ask it whether it is on this, and fix what it can't. Each is sent once. Now: \
+         noticed. Ask it whether it is on this, and fix what it can't. What is still red in {} \
+         hours is sent again. Now: \
          `ssh {host} '~/.local/bin/ouro-v2 doctor --bundle ~/AgentBundles/{agent}.ouro'`.",
         fresh.len(),
         fresh.join("\n"),
+        SAY_AGAIN.as_secs() / 3600,
     )
+}
+
+/// What `ouro-v2 doctor --tell` told this agent, and when. Every run that told what it had writes
+/// it, whoever started it, so the daemon and a scheduled job never repeat each other.
+pub fn doctor_said(root: &Path) -> PathBuf {
+    root.join("state/doctor-said.json")
+}
+
+/// Runs `tell` when nothing has run the agent's own doctor for [`READ_EVERY`], looking every
+/// `check` until `stop` is set. It waits for [`STAND_BACK`] such looks in a row, and as many again
+/// after a run that couldn't tell what it had.
+pub fn watch_own(
+    root: &Path,
+    stop: &(Mutex<bool>, Condvar),
+    check: Duration,
+    tell: &mut dyn FnMut(),
+) {
+    let mut due = 0;
+    while !crate::senses::events::wait_stopped(stop, check) {
+        let said = std::fs::metadata(doctor_said(root)).and_then(|m| m.modified());
+        let heard = said.is_ok_and(|at| at.elapsed().is_ok_and(|ago| ago < READ_EVERY));
+        due = if heard { 0 } else { due + 1 };
+        if due == STAND_BACK {
+            due = 0;
+            tell();
+        }
+    }
+}
+
+/// Runs this program's `doctor --tell` for the agent at `root`: it tells the agent what is red.
+fn tell_own(root: &Path) -> Result<(), String> {
+    let me = std::env::current_exe().map_err(|e| e.to_string())?;
+    let agent = root.file_stem().unwrap_or_default();
+    let mut cmd = Command::new(me);
+    cmd.args(["doctor", "--json", "--bundle"]).arg(root);
+    cmd.arg("--tell").arg(agent);
+    let out = crate::credentials::output_by(&mut cmd, Some(Instant::now() + TELL_TIMEOUT))
+        .map_err(|e| e.to_string())?;
+    let report: Value = serde_json::from_slice(&out.stdout)
+        .map_err(|_| format!("doctor gave no report ({})", out.status))?;
+    let told = &report["data"]["told"];
+    match told["error"].as_str() {
+        Some(error) => Err(error.to_string()),
+        None if !told.is_object() => Err(format!("doctor told nothing: {}", report["summary"])),
+        None if told["recorded"] == false => Err("what was told couldn't be written down".into()),
+        None => Ok(()),
+    }
 }
 
 fn wake(
@@ -467,8 +546,24 @@ pub fn probe_card(peer: &Peer) -> Result<Value, String> {
     }
 }
 
-/// Checks the peers every [`CHECK_EVERY`] on a thread of its own until `stop` is set.
+/// Checks the peers every [`CHECK_EVERY`], and the agent's own doctor ([`watch_own`]), each on a
+/// thread of its own until `stop` is set.
 pub fn spawn(daemon: Arc<Daemon>, stop: Arc<(Mutex<bool>, Condvar)>) {
+    let (own, own_stop) = (Arc::clone(&daemon), Arc::clone(&stop));
+    let _ = std::thread::Builder::new()
+        .name("ouro-own-doctor".into())
+        .spawn(move || {
+            let root = own.bundle().root();
+            watch_own(root, &own_stop, CHECK_EVERY, &mut || {
+                if let Err(error) = tell_own(root) {
+                    let now_ms = own.clock().now_ms();
+                    own.telemetry_sink().emit(
+                        TelemetryEvent::new("senses", "own_doctor_untold", Level::Warn, now_ms)
+                            .attr("error", own.redactor().redact(&error)),
+                    );
+                }
+            });
+        });
     let _ = std::thread::Builder::new()
         .name("ouro-peer-watch".into())
         .spawn(move || {
@@ -542,13 +637,20 @@ mod tests {
         let sense = |unread: bool| json!({"area": "imessage", "ok": true, "says": "connected", "unread": unread});
         let mut seen = Doctor::default();
         assert_eq!(
-            turned_red(&mut seen, std::slice::from_ref(&failing)).len(),
+            turned_red(&mut seen, std::slice::from_ref(&failing), 0).len(),
             1
         );
-        assert!(turned_red(&mut seen, &[sense(true)]).is_empty());
+        assert!(turned_red(&mut seen, &[sense(true)], 0).is_empty());
         let still = [sense(false), failing.clone()];
-        assert!(turned_red(&mut seen, &still).is_empty(), "it never cleared");
-        assert!(turned_red(&mut seen, &[sense(false)]).is_empty());
-        assert_eq!(turned_red(&mut seen, &[failing]).len(), 1, "it had cleared");
+        assert!(
+            turned_red(&mut seen, &still, 0).is_empty(),
+            "it never cleared"
+        );
+        assert!(turned_red(&mut seen, &[sense(false)], 0).is_empty());
+        assert_eq!(
+            turned_red(&mut seen, &[failing], 0).len(),
+            1,
+            "it had cleared"
+        );
     }
 }

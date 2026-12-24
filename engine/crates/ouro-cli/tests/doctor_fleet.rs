@@ -32,9 +32,6 @@ fn all_checks_each_agent_where_it_lives() {
     let (code, text) = doctor(h, &["--all", "--json"]);
     assert_eq!(code, 2, "{text}");
     assert!(text.contains("fleet.json"), "{text}");
-    let (code, text) = doctor(h, &["--tell", "here"]);
-    assert_eq!(code, 2, "{text}");
-    assert!(text.contains("needs --all"), "{text}");
 
     let root = h.join("AgentBundles/here.ouro");
     write(
@@ -118,7 +115,56 @@ fn tell_with_no_daemon_to_hear_it_records_nothing() {
         v["data"]["told"]["error"],
         json!("old isn't a v2 agent on this machine in the fleet")
     );
-    assert!(!h.join(".ouro-cli/doctor-told.json").exists());
+    assert!(v["data"]["told"]["recorded"].is_null(), "{text}");
+}
+
+/// What the agent's daemon runs by itself: its own doctor, told to it once. A scheduled run over
+/// the fleet that finds the same doesn't tell it again, nor does the next run of its own.
+#[test]
+fn an_agent_is_told_what_is_red_in_its_own_doctor_once_whoever_runs_it() {
+    use ouro_daemon::{ControlConfig, ControlServer, Daemon, SyntheticModel};
+    let home = tempfile::tempdir().unwrap();
+    let h = home.path();
+    let root = h.join("AgentBundles/here.ouro");
+    let lane = json!({"provider": "synthetic", "model": "m1"});
+    write(
+        &root.join("agent.json"),
+        &json!({"name": "here", "outward": lane, "inner": lane,
+                "senses": {"cli": {"enabled": true}}})
+        .to_string(),
+    );
+    write(&root.join("psyche/SOUL.md"), "I answer.");
+    write(
+        &h.join(".ouro-cli/fleet.json"),
+        r#"{"agents": [{"agent": "here"}]}"#,
+    );
+    let config = ControlConfig {
+        write_descriptor: true,
+        ..ControlConfig::default()
+    };
+    let daemon = std::sync::Arc::new(Daemon::open(&root).unwrap());
+    let model = std::sync::Arc::new(SyntheticModel);
+    let server = ControlServer::start(daemon, model, None, config).unwrap();
+
+    let bundle = root.to_str().unwrap();
+    let told = |args: &[&str]| {
+        let (_, text) = doctor(h, &[args, &["--tell", "here", "--json"]].concat());
+        let v: Value = serde_json::from_str(&text).unwrap();
+        v["data"]["told"].clone()
+    };
+    let first = told(&["--bundle", bundle]);
+    assert_eq!(first["sent"], true, "{first}");
+    assert!(first["new_red"].as_u64().unwrap() >= 1, "{first}");
+    assert!(ouro_daemon::senses::peers::doctor_said(&root).exists());
+    for again in [&["--all"][..], &["--bundle", bundle]] {
+        let did = told(again);
+        assert_eq!(
+            (&did["sent"], &did["new_red"]),
+            (&json!(false), &json!(0)),
+            "{did}"
+        );
+    }
+    drop(server);
 }
 
 /// The second look reads an agent as the first did, so a bundle that can't open stays red.

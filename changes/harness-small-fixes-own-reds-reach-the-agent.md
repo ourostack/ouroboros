@@ -1,0 +1,3 @@
+- An agent now hears about its own red `ouro-v2 doctor` lines by itself, on every machine it runs on. Its daemon runs its doctor about every 40 minutes and tells it what turned red and what cleared. No scheduled job is needed for that, and where one already tells the agent, nothing is said twice.
+- `ouro-v2 doctor --tell <agent>` works without `--all`, for that agent's own doctor.
+- A doctor line that is still red after 6 hours is said again, unless its fix is a person's decision.
