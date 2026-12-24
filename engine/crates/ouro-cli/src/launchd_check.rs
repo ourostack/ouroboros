@@ -4,6 +4,9 @@
 //! on disk. When the two differ, the next restart quietly starts something else. The check reads
 //! this agent's own label, `bot.ouro.v2.<agent>`, and v1's `bot.ouro.daemon`, which v1's `ouro up`
 //! and hourly updater write: an `ouro-v2` job there can be turned back into v1 by a reboot.
+//!
+//! It also finds a daemon or sense that macOS runs behind ordinary apps and builds, since then
+//! people wait whenever the Mac is busy.
 
 // launchd is macOS only; elsewhere the parsing and findings run only under test.
 #![cfg_attr(not(target_os = "macos"), allow(dead_code))]
@@ -11,7 +14,7 @@
 use ouro_daemon::heart::launchd::{self, V1_LABEL, label_for, runs_this_agent};
 use ouro_mind::{Diagnostic, RepairActor, Severity};
 use serde_json::{Value, json};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 /// One launchd label as it stands: what launchd runs and what its plist on disk starts.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -34,6 +37,42 @@ pub(crate) fn printed_arguments(print: &str) -> Option<Vec<String>> {
             .filter(|l| !l.is_empty())
             .collect(),
     )
+}
+
+/// What `launchctl print` calls the way it runs a job, such as `daemon` or `interactive`.
+fn spawn_type(print: &str) -> Option<&str> {
+    let mut lines = print.lines();
+    let named = lines.find_map(|l| l.trim().strip_prefix("spawn type = "))?;
+    named.split_whitespace().next()
+}
+
+/// The finding for loaded jobs that run behind builds. `jobs` holds what each is to a person,
+/// its plist, and its `launchctl print`.
+fn behind_builds(bundle: &Path, jobs: &[(String, PathBuf, String)]) -> Option<Diagnostic> {
+    let wanted = launchd::PROCESS_TYPE;
+    let behind = jobs.iter().filter(|(_, _, print)| {
+        spawn_type(print).is_some_and(|kind| !kind.eq_ignore_ascii_case(wanted))
+    });
+    let (names, plists): (Vec<_>, Vec<_>) = behind
+        .map(|(name, plist, _)| (name.as_str(), format!("'{}'", plist.display())))
+        .unzip();
+    if names.is_empty() {
+        return None;
+    }
+    Some(Diagnostic::new(
+        Severity::Warning,
+        "launchd_behind_builds",
+        format!(
+            "macOS runs {} behind ordinary apps and builds, so people wait for an answer whenever this Mac is busy: launchd did not start them with ProcessType {wanted}.",
+            names.join(", ")
+        ),
+        RepairActor::AgentRunnable,
+        format!(
+            "Run `for p in {}; do plutil -replace ProcessType -string {wanted} \"$p\"; done`, then {}, which cuts running turns off and goes on with them after.",
+            plists.join(" "),
+            launchd::restart_command(bundle)
+        ),
+    ))
 }
 
 fn shell_words(args: &[String]) -> String {
@@ -175,7 +214,32 @@ pub(crate) fn extend_doctor(agent: &str, bundle: &Path, report: &mut Value) {
             .as_ref()
             .is_some_and(|a| runs_this_agent(a, bundle))
     });
-    let found = findings(agent, bundle, &jobs, uid, &agents_dir);
+    let mut found = findings(agent, bundle, &jobs, uid, &agents_dir);
+    let print = |label: &str| run("launchctl", &["print", &format!("gui/{uid}/{label}")]);
+    let daemon = jobs.iter().filter(|j| {
+        let loaded = j.loaded.as_ref();
+        loaded.is_some_and(|args| runs_this_agent(args, bundle))
+    });
+    let mut running: Vec<_> = daemon
+        .map(|j| {
+            (
+                "the daemon".to_string(),
+                j.label.clone(),
+                agents_dir.join(format!("{}.plist", j.label)),
+            )
+        })
+        .collect();
+    let senses = launchd::senses(&launchd::system, &agents_dir, bundle);
+    running.extend(
+        senses
+            .into_iter()
+            .map(|(id, s)| (format!("sense-{id}"), s.label, s.plist)),
+    );
+    let running: Vec<_> = running
+        .into_iter()
+        .filter_map(|(name, label, plist)| Some((name, plist, print(&label)?)))
+        .collect();
+    found.extend(behind_builds(bundle, &running));
     merge(report, ran, &found);
 }
 
@@ -265,6 +329,44 @@ mod tests {
             None
         );
         assert_eq!(launchd::plist_arguments("not json"), None);
+    }
+
+    #[test]
+    fn names_the_jobs_macos_runs_behind_builds_and_how_to_put_them_first() {
+        let job = |name: &str, kind: &str| {
+            let print = format!("gui/501/x = {{\n\tpid = 7\n\tspawn type = {kind}\n}}\n");
+            (
+                name.to_string(),
+                PathBuf::from(format!("/A b/{name}.plist")),
+                print,
+            )
+        };
+        let check = |jobs: &[_]| behind_builds(Path::new(BUNDLE), jobs);
+        let first = job("sense-mail", "interactive (4)");
+        assert_eq!(check(std::slice::from_ref(&first)), None);
+        let untold = ("x".to_string(), PathBuf::new(), "no such line".to_string());
+        assert_eq!(check(&[untold]), None);
+
+        let found = check(&[
+            job("the daemon", "daemon (3)"),
+            first,
+            job("sense-a2a", "adaptive (6)"),
+        ]);
+        let found = found.unwrap();
+        assert_eq!(found.code, "launchd_behind_builds");
+        assert_eq!(found.severity, Severity::Warning);
+        assert!(
+            found.message.contains("runs the daemon, sense-a2a behind"),
+            "{}",
+            found.message
+        );
+        assert!(
+            found.repair.contains(
+                "`for p in '/A b/the daemon.plist' '/A b/sense-a2a.plist'; do plutil -replace ProcessType -string Interactive \"$p\"; done`, then `ouro-v2 restart --agent slugger`"
+            ),
+            "{}",
+            found.repair
+        );
     }
 
     #[test]

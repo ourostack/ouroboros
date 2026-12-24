@@ -1,0 +1,1 @@
+- An agent on `ouro-v2` waits less for its turn on a busy Mac. macOS was running the daemon and its senses behind every app and build; their next restart, which an update does, puts them level with ordinary apps, and `ouro-v2 doctor` names any job still behind and how to put it right.
