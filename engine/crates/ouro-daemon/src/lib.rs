@@ -2770,10 +2770,7 @@ impl Daemon {
         let mut running_jobs = 0usize;
         // When a person last messaged the agent (null: nobody has), left out when unreadable.
         let mut last_inbound = Some(Value::Null);
-        let store = match self.state.get() {
-            Some(state) => Some((*state.arc).clone()),
-            None => ArcStore::open_for_status(&db)?,
-        };
+        let store = ArcStore::open_for_status(&db)?;
         let mut paused = false;
         let mut paused_senses = BTreeSet::new();
         if let Some(arc) = &store {
@@ -2781,7 +2778,7 @@ impl Daemon {
                 records.insert((*kind).into(), json!(arc.list(kind)?.len()));
             }
             pending_approvals = arc.list_approvals(Some(self.clock.now_ms()))?.len();
-            running_jobs = arc.list_jobs(Some(ouro_arc::JobStatus::Running))?.len();
+            running_jobs = arc.running_job_count()?;
             last_inbound = arc.last_person_inbound_ms().ok().map(|at| json!(at));
             paused = arc.flag(PAUSE_CONTROL_FLAG)?;
             if !paused {

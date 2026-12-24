@@ -45,7 +45,7 @@ use ax::{
 use ouro_arc::{ArcStore, ExportOptions, bundle_db_path};
 use ouro_core::policy::ApprovalAnswer;
 use ouro_core::{ModelExecutor, OsRng, Trust, random_hex};
-use ouro_daemon::control_api::TurnStream;
+use ouro_daemon::control_api::{Startup, TurnStream};
 use ouro_daemon::credentials::{
     CredentialError, CredentialLookup, CredentialManager, CredentialSource,
 };
@@ -2099,28 +2099,17 @@ fn refused(outcome: Box<OutcomeBuilder>) -> ExecResult {
     }
 }
 
-// A descriptor is published only after the store opens. The lock covers that gap and
-// goes away even if the process dies. The file alone says nothing.
-const STARTING: &str = "state/daemon.starting";
+// The tooling drain chose one second on 2026-12-24 (#3537): allow a slow loopback
+// reply but don't wait out even one five-second SQLite lock timeout. An estimate.
+const STATUS_WAIT: Duration = Duration::from_secs(1);
 
-fn mark_starting(root: &Path) -> std::io::Result<std::fs::File> {
-    std::fs::create_dir_all(root.join("state"))?;
-    let file = std::fs::File::options()
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(root.join(STARTING))?;
-    file.try_lock()?;
-    Ok(file)
-}
-
-fn is_starting(root: &Path) -> bool {
-    std::fs::File::open(root.join(STARTING)).is_ok_and(|file| {
-        matches!(
-            file.try_lock_shared(),
-            Err(std::fs::TryLockError::WouldBlock)
-        )
-    })
+fn status_client(root: &Path) -> Option<(ouro_daemon::DaemonDescriptor, ControlClient)> {
+    let desc = read_descriptor(root)?;
+    if !ouro_core::turn::is_os_pid_alive(desc.pid) {
+        return None;
+    }
+    let client = ControlClient::from_descriptor(&desc).with_read_timeout(STATUS_WAIT);
+    Some((desc, client))
 }
 
 fn starting_status(agent: String) -> ExecResult {
@@ -2160,7 +2149,26 @@ fn run_up(p: &Parsed, daemon: Daemon, lane: LaneName, stdin: &mut dyn Read) -> E
             outcome: Box::new(out),
         };
     }
-    if let Some((desc, _)) = live_client_for(&root) {
+    let running = if has(p, "foreground") {
+        match status_client(&root) {
+            Some((desc, client)) => match client.health() {
+                Ok(_) => Some((desc, client)),
+                Err(why) if restart_cli::nobody_there(&why) => None,
+                Err(why) => {
+                    return refused(Box::new(failure(
+                        "up",
+                        "daemon_not_answering",
+                        why,
+                        format!("check `{TOOL_NAME} status` before starting another daemon"),
+                    )));
+                }
+            },
+            None => None,
+        }
+    } else {
+        live_client_for(&root)
+    };
+    if let Some((desc, _)) = running {
         let mut out = OutcomeBuilder::done(
             "up",
             format!(
@@ -2202,8 +2210,26 @@ fn run_up(p: &Parsed, daemon: Daemon, lane: LaneName, stdin: &mut dyn Read) -> E
         };
     }
 
+    let uses_synthetic = has(p, "synthetic")
+        || daemon.bundle().agent.lane(lane).provider.as_deref() == Some(SYNTHETIC_PROVIDER);
     if has(p, "foreground") {
-        let starting = mark_starting(&root).ok();
+        let starting = match Startup::begin(&root) {
+            Ok(starting) => starting,
+            Err(e) => {
+                return refused(Box::new(failure(
+                    "up",
+                    "control_api_error",
+                    format!("cannot take the daemon startup lock: {e}"),
+                    format!("check `{TOOL_NAME} status` and that state/ is writable"),
+                )));
+            }
+        };
+        let daemon = if uses_synthetic {
+            daemon
+        } else {
+            prepare_desk(&daemon, DESK_AT_START);
+            daemon.with_desk(user_home_dir())
+        };
         #[cfg(windows)]
         if let Err(error) = daemon.observe_commands() {
             return refused(Box::new(daemon_error_outcome(
@@ -2358,8 +2384,6 @@ fn run_up(p: &Parsed, daemon: Daemon, lane: LaneName, stdin: &mut dyn Read) -> E
     // Background mode: read optional stdin credential once (bounded + zeroized), validate
     // explicit credential input up front, spawn detached `ouro-v2 up --foreground`, and verify `/v1/health`
     // before returning.
-    let uses_synthetic = has(p, "synthetic")
-        || daemon.bundle().agent.lane(lane).provider.as_deref() == Some(SYNTHETIC_PROVIDER);
     let forwarded_stdin =
         if !uses_synthetic && flag(p, "credential-file").is_none() && has(p, "credential-stdin") {
             match read_bounded_stdin(stdin) {
@@ -4212,28 +4236,36 @@ fn execute(
         }
     };
     let agent = daemon.bundle().agent.name.clone();
-    if p.command == "status" && is_starting(daemon.bundle().root()) {
+    if p.command == "status" && Startup::in_progress(daemon.bundle().root()) {
         return Ok(starting_status(agent));
     }
     let offline = has(p, "synthetic")
         || daemon.bundle().agent.lane(lane).provider.as_deref() == Some(SYNTHETIC_PROVIDER);
-    let daemon = if offline {
+    let daemon = if offline || (p.command == "up" && has(p, "foreground") && !has(p, "check")) {
         daemon
     } else {
-        if p.command == "up" && has(p, "foreground") && !has(p, "check") {
-            prepare_desk(&daemon, DESK_AT_START);
-        }
         daemon.with_desk(user_home_dir())
     };
 
     Ok(match p.command.as_str() {
         "status" => {
-            let live = live_client_for(daemon.bundle().root());
-            let fetched = match &live {
-                Some((_, client)) => live_status(client)
-                    .map(|v| (v, true))
-                    .map_err(DaemonError::ControlApi),
-                None => daemon.status().map(|v| (v, false)),
+            // A successful status reply is itself a live check. Older daemons can
+            // wait on a writer just to read the pause switch for /health.
+            let mut live = status_client(daemon.bundle().root());
+            let fetched = match live.as_ref().map(|(_, client)| live_status(client)) {
+                Some(Ok(data)) if data["ready"].is_boolean() && data["agent"] == agent => {
+                    Ok((data, true))
+                }
+                Some(Ok(_)) => Err(DaemonError::ControlApi(
+                    "invalid daemon status reply".into(),
+                )),
+                Some(Err(why)) if !restart_cli::nobody_there(&why) => {
+                    Err(DaemonError::ControlApi(why))
+                }
+                _ => {
+                    live = None;
+                    daemon.status().map(|v| (v, false))
+                }
             };
             match fetched {
                 Ok((mut data, daemon_running)) => {
@@ -4252,7 +4284,8 @@ fn execute(
                             "lanes".into(),
                             json!({"outward": lanes[0].to_json(), "inner": lanes[1].to_json()}),
                         );
-                        if let Some((desc, _)) = &live {
+                        if let Some((desc, client)) = &live {
+                            let _ = client.record_use("cli", "status", true, "cli");
                             obj.insert("daemon_addr".into(), json!(desc.addr));
                             if let Some(sock) = &desc.sense_socket {
                                 obj.entry("sense_socket".to_string())
@@ -5622,16 +5655,6 @@ pub fn run_with(args: &[String], stdin: &mut dyn Read, stdout: Stdout) -> Output
         },
         Ok(ExecResult::Outcome { mut outcome, text } | ExecResult::Exact { mut outcome, text }) => {
             let text = name_agent_in_follow_ups(&parsed, &mut outcome, text);
-            // A descriptor left by the previous daemon must not hold up the answer
-            // while the CLI tries to send it a usage record.
-            if parsed.command == "status"
-                && !outcome
-                    .data
-                    .as_ref()
-                    .is_some_and(|d| d["daemon_running"] == true)
-            {
-                return render_outcome(&outcome, text, parsed.json);
-            }
             render_outcome(&outcome, text, parsed.json)
         }
         Err(mut u) => {
@@ -5799,7 +5822,10 @@ pub(crate) fn name_agent_in_commands(text: &str, who: &str) -> String {
 /// is the ledger's one writer, so with no daemon up the use goes uncounted and the CLI never
 /// writes the database itself.
 fn record_cli_use(p: &Parsed, exit: i32) {
-    if p.command == "help" {
+    // Status counts itself only through the same bounded client that answered.
+    if matches!(p.command.as_str(), "help" | "status")
+        || (p.command == "up" && has(p, "foreground") && exit == EXIT_ERROR)
+    {
         return;
     }
     if flag(p, "bundle").is_some() || flag(p, "agent").is_some() {

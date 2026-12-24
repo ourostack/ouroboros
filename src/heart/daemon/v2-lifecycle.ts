@@ -186,11 +186,11 @@ async function statusOf(agent: V2Agent, deps: OuroCliDeps, json: boolean): Promi
     if (json) {
       const data = jsonData(answer.stdout)
       if (!data) return failed(`ouro-v2's answer made no sense. See it: ouro-v2 status --json --bundle ${shellArg(agent.bundleRoot)}`, true)
-      return { text: "", json: { ...data, agent: agent.name, running, enabled: agent.enabled, here: agent.here }, expected: true }
+      return { text: "", json: { ...data, agent: agent.name, running: data.status === "starting" ? false : running, enabled: agent.enabled, here: agent.here }, expected: true }
     }
     // Its first line says "ready" for an agent whose daemon is stopped, because its settings are.
     const [headline, ...details] = answer.stdout.trimEnd().split("\n")
-    const first = running ? headline! : `${agent.name}: stopped. Start it: ${startIt(agent)}`
+    const first = running || headline?.endsWith(": daemon is starting") ? headline! : `${agent.name}: stopped. Start it: ${startIt(agent)}`
     return { text: [first, ...details].join("\n"), json: {}, expected: true }
   } catch (error) {
     return failed((error as Error).message, true)

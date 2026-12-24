@@ -207,6 +207,17 @@ describe("ouro up", () => {
 })
 
 describe("ouro status", () => {
+  it("keeps an agent's startup answer before it has a live descriptor", async () => {
+    const root = v2Agent("ada", "stopped")
+    const { deps, asked } = cli({ "status ada": ok("agent ada: daemon is starting\n") })
+    expect(await runOuroCli(["status", "--agent", "ada"], deps)).toBe("agent ada: daemon is starting")
+    expect(asked).toEqual(["status ada"])
+    fs.writeFileSync(path.join(root, "state", "daemon.json"), JSON.stringify({ pid: process.pid }))
+    const starting = ok(JSON.stringify({ data: { status: "starting", ready: false, daemon_running: false } }))
+    const report = await runOuroCli(["status", "--json"], cli({ "status ada": starting }).deps)
+    expect(JSON.parse(report)).toMatchObject({ ok: false, v2Agents: [{ status: "starting", running: false }] })
+  })
+
   it("shows each agent first by whether it runs, and says how to start a stopped one", async () => {
     v2Agent("ada", "live")
     v2Agent("bea", "stopped")
