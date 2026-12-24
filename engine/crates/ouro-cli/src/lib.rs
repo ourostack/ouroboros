@@ -1791,6 +1791,7 @@ fn live_turn(
 ) -> Result<Value, String> {
     body["session"] = json!(req.session);
     body["inbound_key"] = json!(req.inbound_key);
+    body["unattended"] = json!(true);
     let answered = match client.stream_turn(&body) {
         Ok(TurnStream::Events(mut events)) => loop {
             match events.next() {
@@ -1826,16 +1827,56 @@ fn live_turn(
                 );
                 told = true;
             }
+            Err(DaemonError::Arc(e)) if e.is_busy() => {}
             Err(e) => return Err(format!("{lost}, and how the turn ended can't be read: {e}")),
         }
         std::thread::sleep(LOOK_AGAIN);
     }
 }
 
-/// A turn's outcome. Its follow-up commands name the bundle, so running one reaches the same agent.
+/// What a turn's outcome prints: its status and reply, or why it ended early.
+fn turn_text(out: &OutcomeBuilder, r: &Value) -> String {
+    let status = r["status"].as_str().unwrap_or("completed");
+    let reply = || format!("{status}: {}", r["text"].as_str().unwrap_or(""));
+    out.error
+        .as_ref()
+        .map_or_else(reply, |e| error_line(TOOL_NAME, e))
+}
+
+/// A turn's outcome, a failure when it ended early. Its follow-up commands name the bundle, so
+/// running one reaches the same agent.
 fn turn_outcome(action: &str, root: &Path, session: &str, r: &Value) -> OutcomeBuilder {
     let status = r["status"].as_str().unwrap_or("completed");
     let text = r["text"].as_str().unwrap_or("");
+    let early = match status {
+        "cancelled" => "the turn was stopped before it finished",
+        "loop_broken" => "the turn repeated itself and was stopped",
+        "budget_exceeded" => "the turn reached its token budget",
+        "timed_out" => "the turn ran out of time",
+        "abandoned" => "the turn was given up",
+        _ => "",
+    };
+    if !early.is_empty() {
+        let why = if text.is_empty() { "" } else { ": " };
+        let mut out = OutcomeBuilder::failed(
+            action,
+            AxErrorShape {
+                code: format!("turn_{status}"),
+                exit: EXIT_ERROR,
+                thing: action.into(),
+                problem: format!("{early}{why}{text}"),
+                fix: Some(format!(
+                    "read what it did with `{TOOL_NAME} sessions --bundle {} --show {session}` before you ask again",
+                    root.display()
+                )),
+                actor: Some("agent-runnable".into()),
+                valid: None,
+                detail: None,
+            },
+        );
+        out.data = Some(r.clone());
+        return out;
+    }
     let mut out = OutcomeBuilder::done(action, format!("{status}: {text}"));
     out.target = Some(AxRef {
         kind: "conversation".into(),
@@ -4412,11 +4453,7 @@ fn execute(
                                 "denied via ouro-v2 approvals".into()
                             }),
                         });
-                        let text = format!(
-                            "{}: {}",
-                            v["status"].as_str().unwrap_or("completed"),
-                            v["text"].as_str().unwrap_or("")
-                        );
+                        let text = turn_text(&out, &v);
                         ExecResult::Outcome {
                             outcome: Box::new(out),
                             text,
@@ -4517,19 +4554,11 @@ fn execute(
                 ));
                 match live_turn(&client, &daemon, &req, body) {
                     Ok(v) => {
-                        let text = format!(
-                            "{}: {}",
-                            v["status"].as_str().unwrap_or("completed"),
-                            v["text"].as_str().unwrap_or("")
-                        );
+                        let root = daemon.bundle().root();
+                        let out = turn_outcome("run-turn", root, session, &v);
                         ExecResult::Outcome {
-                            outcome: Box::new(turn_outcome(
-                                "run-turn",
-                                daemon.bundle().root(),
-                                session,
-                                &v,
-                            )),
-                            text,
+                            text: turn_text(&out, &v),
+                            outcome: Box::new(out),
                         }
                     }
                     Err(msg) => {
@@ -4579,15 +4608,11 @@ fn execute(
                 match daemon.run_turn_arc(&req, model) {
                     Ok(r) => {
                         let v = r.to_json();
-                        let text = format!("{}: {}", r.status, r.text);
+                        let root = daemon.bundle().root();
+                        let out = turn_outcome("run-turn", root, session, &v);
                         ExecResult::Outcome {
-                            outcome: Box::new(turn_outcome(
-                                "run-turn",
-                                daemon.bundle().root(),
-                                session,
-                                &v,
-                            )),
-                            text,
+                            text: turn_text(&out, &v),
+                            outcome: Box::new(out),
                         }
                     }
                     Err(e) => {
@@ -5234,6 +5259,23 @@ mod tests {
             q,
             r#"up --bundle "C:\Program Files\Ouro Agent\me.ouro" "a\"b" trail\"#
         );
+    }
+
+    #[test]
+    fn a_turn_that_ended_early_fails_and_says_why() {
+        for (status, text, says) in [
+            ("cancelled", "", "the turn was stopped before it finished"),
+            (
+                "abandoned",
+                "gave up after 3 attempts",
+                "the turn was given up: gave up after 3 attempts",
+            ),
+        ] {
+            let ended = json!({"status": status, "text": text});
+            let out = turn_outcome("run-turn", Path::new("/a.ouro"), "desk", &ended);
+            assert_eq!(out.error.as_ref().unwrap().problem, says);
+            assert!(turn_text(&out, &ended).contains(says));
+        }
     }
 
     #[test]

@@ -481,17 +481,6 @@ impl std::fmt::Debug for ArcStore {
     }
 }
 
-fn is_sqlite_busy(err: &ArcError) -> bool {
-    matches!(
-        err,
-        ArcError::Sqlite(rusqlite::Error::SqliteFailure(inner, _))
-            if matches!(
-                inner.code,
-                rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked
-            )
-    )
-}
-
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum OpenPhase {
     Connect,
@@ -529,7 +518,7 @@ impl OpenWait {
     }
 
     fn report_busy(&self, err: &ArcError, report: impl FnOnce(String)) {
-        if is_sqlite_busy(err)
+        if err.is_busy()
             && let Some(first_busy) = self.first_busy
             && let ArcError::Sqlite(rusqlite::Error::SqliteFailure(code, _)) = err
         {
@@ -552,7 +541,7 @@ impl OpenWait {
         loop {
             self.passes += 1;
             let err = match op(&mut self.phase) {
-                Err(err) if is_sqlite_busy(&err) => err,
+                Err(err) if err.is_busy() => err,
                 result => return result,
             };
             // Slow file I/O before the first lock is not contention. Once started,
@@ -581,7 +570,7 @@ fn retry_on_busy(
     // Only the outer loop may wait: SQLite grants each statement its own timeout.
     conn.busy_timeout(Duration::ZERO)?;
     let err = match wait.retry(|phase| op(conn, phase)) {
-        Err(err) if is_sqlite_busy(&err) => err,
+        Err(err) if err.is_busy() => err,
         result => return result,
     };
     // A migration can commit while we wait. If the probe also hits a lock, report
@@ -589,7 +578,7 @@ fn retry_on_busy(
     if wait.phase == OpenPhase::BeginImmediate {
         match schema::supported_version(conn) {
             Ok(schema::SCHEMA_VERSION) => return Ok(()),
-            Err(probe) if !is_sqlite_busy(&probe) => return Err(probe),
+            Err(probe) if !probe.is_busy() => return Err(probe),
             _ => {}
         }
     }
@@ -940,7 +929,7 @@ mod tests {
             |conn, phase| {
                 let result = schema::migrate(conn, phase);
                 if !writer.is_autocommit() {
-                    assert!(result.as_ref().is_err_and(is_sqlite_busy));
+                    assert!(result.as_ref().is_err_and(ArcError::is_busy));
                     assert_eq!(*phase, OpenPhase::BeginImmediate);
                     writer.execute_batch("ROLLBACK")?;
                 }
@@ -973,7 +962,7 @@ mod tests {
             |conn, phase| {
                 let result = configure_connection(conn, phase);
                 if !writer.is_autocommit() {
-                    assert!(result.as_ref().is_err_and(is_sqlite_busy));
+                    assert!(result.as_ref().is_err_and(ArcError::is_busy));
                     writer.execute_batch("ROLLBACK")?;
                 }
                 result
@@ -993,7 +982,7 @@ mod tests {
             schema::migrate,
         )
         .unwrap_err();
-        assert!(is_sqlite_busy(&err));
+        assert!(err.is_busy());
         assert!(
             report.contains("phase=BeginImmediate, passes=1,"),
             "{report}"
@@ -1033,7 +1022,7 @@ mod tests {
                 );
                 let result = schema::migrate(conn, phase);
                 if !published {
-                    assert!(result.as_ref().is_err_and(is_sqlite_busy));
+                    assert!(result.as_ref().is_err_and(ArcError::is_busy));
                     assert_eq!(*phase, OpenPhase::BeginImmediate);
                     let wait_ms: u32 =
                         conn.pragma_query_value(None, "busy_timeout", |r| r.get(0))?;
@@ -1073,7 +1062,7 @@ mod tests {
                 |detail| report = Some(detail),
                 |conn, phase| {
                     let result = schema::migrate(conn, phase);
-                    assert!(result.as_ref().is_err_and(is_sqlite_busy));
+                    assert!(result.as_ref().is_err_and(ArcError::is_busy));
                     assert_eq!(*phase, OpenPhase::BeginImmediate);
                     if newer {
                         writer.execute_batch("PRAGMA user_version = 99; COMMIT")?;
@@ -1083,7 +1072,7 @@ mod tests {
                         assert!(
                             schema::read_version(conn)
                                 .as_ref()
-                                .is_err_and(is_sqlite_busy)
+                                .is_err_and(ArcError::is_busy)
                         );
                     }
                     result
@@ -1142,7 +1131,7 @@ mod tests {
             let err =
                 ArcStore::open_with_budget(&path, Duration::ZERO, |detail| reports.push(detail))
                     .unwrap_err();
-            assert!(is_sqlite_busy(&err), "{err}");
+            assert!(err.is_busy(), "{err}");
             assert_eq!(err.to_string(), "sqlite: database is locked");
             let ArcError::Sqlite(sqlite) = err else {
                 panic!("changed the SQLite error variant")
