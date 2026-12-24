@@ -40,7 +40,9 @@ impl StdioTransport {
         cwd: Option<&Path>,
     ) -> Result<Self> {
         let mut cmd = Command::new(command);
-        cmd.args(args).envs(env.iter().map(|(k, v)| (k, v)));
+        cmd.args(args)
+            .env("PATH", ouro_core::exec::tool_path())
+            .envs(env.iter().map(|(k, v)| (k, v)));
         if let Some(cwd) = cwd {
             cmd.current_dir(cwd);
         }

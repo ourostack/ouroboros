@@ -3334,29 +3334,50 @@ fn read_bundle_manifest_meta(bundle_dir: &Path) -> Option<(Option<String>, bool)
     Some((name, is_library))
 }
 
-/// How long a starting daemon waits for its Desk.
+/// How long a starting daemon waits for Node and its Desk.
 const DESK_AT_START: Duration = Duration::from_secs(10);
-/// How long `up` waits for the daemon it started: its Desk, then 15 seconds to start.
+/// How long `up` waits for the daemon it started: those, then 15 seconds to start.
 const UP_ANSWERS: Duration = DESK_AT_START.saturating_add(Duration::from_secs(15));
 
-/// Makes the agent's own desk and fetches the Desk this build pins, before a daemon starts. The
-/// daemon starts without Desk when that takes longer than `limit` or fails; the fetch goes on, for
-/// next time.
+/// Gets Node, which Desk and many tool servers run on, if this computer lacks it, makes the agent's
+/// own desk and fetches the Desk this build pins, before a daemon starts. The daemon starts without
+/// them when that takes longer than `limit` or fails. Node is tried until it comes, and the servers
+/// that wait for it then start; a Desk that comes late serves the next daemon.
 fn prepare_desk(daemon: &Daemon, limit: Duration) {
-    let Some(home) = user_home_dir().filter(|_| daemon.bundle().agent.desk) else {
-        return;
-    };
+    /// As long as a voice note's or a video's tools wait (`MediaPolicy::set_up_retry`).
+    const TRY_AGAIN: Duration = Duration::from_secs(60);
+    let home = user_home_dir().filter(|_| daemon.bundle().agent.desk);
     let own = daemon.bundle().root().join("desk");
     let (done, fetched) = std::sync::mpsc::channel();
+    let node_done = done.clone();
     std::thread::spawn(move || {
-        let made = std::fs::create_dir_all(&own).map_err(|e| format!("{}: {e}", own.display()));
-        let _ = done.send(made.and_then(|()| ouro_daemon::hands::desk::fetch(&home)));
+        let tools = ouro_core::tools::Tools::of_this_computer();
+        while tools.can_get("node") {
+            let got = tools.get("node");
+            let failed = got.is_err();
+            let _ = node_done.send(got);
+            if !failed {
+                return;
+            }
+            std::thread::sleep(TRY_AGAIN);
+        }
+        let _ = node_done.send(Ok(()));
     });
-    let why = match fetched.recv_timeout(limit) {
-        Ok(Ok(())) => return,
-        Ok(Err(why)) => why,
-        Err(_) => "the download is slow and goes on in the background".into(),
-    };
+    std::thread::spawn(move || {
+        let _ = done.send(home.map_or(Ok(()), |home| {
+            std::fs::create_dir_all(&own).map_err(|e| format!("{}: {e}", own.display()))?;
+            ouro_daemon::hands::desk::fetch(&home)
+        }));
+    });
+    let until = Instant::now() + limit;
+    // Node and Desk, whichever comes first.
+    let both =
+        [(); 2].map(|()| fetched.recv_timeout(until.saturating_duration_since(Instant::now())));
+    let why = both.into_iter().find_map(|got| match got {
+        Ok(got) => got.err(),
+        Err(_) => Some("the download is slow and goes on in the background".into()),
+    });
+    let Some(why) = why else { return };
     daemon.telemetry_sink().emit(
         ouro_core::telemetry::TelemetryEvent::new(
             "daemon",
