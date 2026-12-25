@@ -32,7 +32,7 @@ import { isGateSource } from "./xray.kit.mts";
  * @claim "never by importing the interface's code" registry/ouro/ax/xray.test.mts verify:testExists(registry/ouro/ax/xray.test.mts::the kit's example tool conforms, and the X-ray acts on nothing)
  * @claim "only against a target that proves it is a mock" registry/ouro/ax/xray.test.mts verify:testExists(registry/ouro/ax/xray.test.mts::without proof of a mock, nothing other people see is called, and it does not conform)
  */
-const XRAY_VERSION = "1.9.0";
+const XRAY_VERSION = "1.10.0";
 
 type Verdict = "pass" | "fail" | "skip";
 
@@ -80,6 +80,8 @@ interface XrayOptions {
   env: Record<string, string>;
   guard?: string | undefined;
   mock?: string | undefined;
+  /** For a stdio MCP server, the --env name of the test file whose real path the guard confirms. */
+  mockFile?: string | undefined;
   home?: string | undefined;
   inventory?: string | undefined;
   events?: string | undefined;
@@ -534,6 +536,8 @@ const at = (value: unknown, path: string): unknown => path.split(".").reduce<unk
 
 /** Whether a path is an existing executable file: the only kind of --env value the X-ray takes as a stub. */
 const isExecutableFileSync = (path: string): boolean => {
+  // Windows treats X_OK as an existence check, including for ordinary data files.
+  if (process.platform === "win32" && !/\.(?:exe|com|cmd|bat)$/i.test(path)) return false;
   try {
     accessSync(path, constants.X_OK);
     return statSync(path).isFile();
@@ -551,39 +555,73 @@ const realOrNull = (path: string): string | null => {
   }
 };
 
-/** Why a stub is not inside the X-ray's home or the repository, or null when it is. */
-function stubProblem(path: string, roots: readonly string[]): string | null {
-  const real = realpathSync(path);
-  const inside = roots.some((root) => {
+function insideRoots(real: string, roots: readonly string[]): boolean {
+  return roots.some((root) => {
     const base = realOrNull(root);
     if (base === null) return false;
     const rel = relative(base, real);
     return !rel.startsWith("..") && !isAbsolute(rel);
   });
-  return inside ? null : `${real} is outside the X-ray's home and the repository`;
+}
+
+/** Only the adopter's guard can attest which database the server uses. A file in --env alone proves nothing. */
+function mockFileProblem(opts: XrayOptions, name: string, guardPath?: string): string | null {
+  if (!opts.mcp || opts.cli || opts.http || opts.tools || opts.mock || !opts.guard) return "use --mock-file with --mcp and --guard only, without --mock";
+  const [program, script, extra] = splitCommand(opts.mcp);
+  const interpreter = /^(?:node|tsx|python(?:3)?|ruby|bun)(?:\.exe)?$/i;
+  if (!program || extra !== undefined || (script !== undefined && (!interpreter.test(basename(program)) || !script || script.startsWith("-")))) {
+    return "use --mcp with just the server executable or an interpreter and script, such as --mcp \"node server.mjs\"; set the database with --env";
+  }
+  if (!/^[A-Za-z_]\w*$/.test(name) || !Object.hasOwn(opts.env, name)) return "name the file variable, for example --mock-file DATABASE_URL --env DATABASE_URL=file:///tmp/xray/test.db";
+  if (Object.keys(opts.env).some((key) => CREDENTIAL.test(key))) return "remove credential variables from --env";
+  if (Object.keys(opts.env).some((key) => /^(?:HOME|USERPROFILE|XDG_.*_HOME|APPDATA|LOCALAPPDATA)$/i.test(key))) return "set the isolated home with --home, not --env";
+  if (Object.entries(opts.env).some(([key, value]) => key !== name && /^[a-z][\w+.-]*:/i.test(value.trim()))) return "use only the test file as the server's address";
+  const home = opts.home && realOrNull(opts.home);
+  if (!home || !statSync(home).isDirectory() || insideRoots(realpathSync(homedir()), [home])) return "use an existing isolated --home directory";
+  const value = opts.env[name]!;
+  const invalid = `set --env ${name} to an absolute local path or file URL for an existing test file inside --home or the repository`;
+  let path = value;
+  if (value.startsWith("file:")) {
+    if (!/^file:\/(?:\/{2})?[^/]/.test(value) || /[?#\\]/.test(value)) return invalid;
+    try {
+      path = fileURLToPath(value);
+    } catch {
+      return invalid;
+    }
+  }
+  if (!isAbsolute(path) || /^[/\\]{2}/.test(path)) return invalid;
+  const real = realOrNull(path);
+  if (!real || !insideRoots(real, [home, process.cwd()])) return invalid;
+  const file = statSync(real);
+  if (!file.isFile() || file.nlink !== 1) return invalid;
+  if (guardPath !== undefined && guardPath !== real) return "have --guard verify the synthetic database and print only its real absolute path";
+  return null;
 }
 
 /**
- * Whether the X-ray may call what other people see, failing closed: every address it can see is loopback, the home is
- * isolated, the target proves it is a mock (`--mock "<url> <key>=<value>"`, or the adopter's `--guard`, which already
- * passed), and no credential is passed to it. Any missing proof refuses those checks and says why.
+ * Whether the X-ray may call what other people see, failing closed: the target is local, the home is isolated,
+ * the target proves it is a mock and no credential is passed to it. For a file-backed MCP server, pass the real
+ * path printed by the guard as `guardPath`. Any missing proof refuses those checks and says why.
  *
  * @claim "may call what other people see" registry/ouro/ax/xray.test.mts verify:testExists(registry/ouro/ax/xray.test.mts::checkSafety fails closed: a remote address, the real home, a credential, a wrong or missing mock)
  */
-async function checkSafety(opts: XrayOptions, guardPassed: boolean): Promise<Safety> {
+async function checkSafety(opts: XrayOptions, guardPassed: boolean, guardPath?: string): Promise<Safety> {
   const checks: Safety["checks"] = [];
   const [mockUrl, mockExpect] = opts.mock ? splitCommand(opts.mock) : [];
   const urls = [opts.http, mockUrl, ...Object.values(opts.env).filter((v) => /^https?:\/\//i.test(v))].filter((u): u is string => typeof u === "string" && u !== "");
   const far = urls.filter((u) => !isLoopback(u));
   // A stub is an --env value naming an executable file: a program the CLI is pointed at instead of the real service.
-  // Other files (a config or data path) are not stubs and are ignored.
+  // A data path is not a stub. Only --mock-file opts into a separate file check.
   const stubs = Object.values(opts.env).filter((v) => isAbsolute(v) && isExecutableFileSync(v));
   const roots = [opts.home, process.cwd()].flatMap((r) => (r ? [resolve(r)] : []));
-  const stubProblems = stubs.map((s) => stubProblem(s, roots)).filter((p): p is string => p !== null);
+  const stubProblems = stubs.map((s) => realpathSync(s)).filter((real) => !insideRoots(real, roots)).map((real) => `${real} is outside the X-ray's home and the repository`);
   if (stubs.length) checks.push({ name: "stub", ok: stubProblems.length === 0, note: stubProblems.length ? stubProblems.join("; ") : `${stubs.length} stub(s) inside the home or the repository` });
-  checks.push(
+  if (opts.mockFile !== undefined) {
+    const problem = mockFileProblem(opts, opts.mockFile, guardPath ?? "");
+    checks.push({ name: "mock file", ok: problem === null, note: problem ?? `the guard confirmed the file in ${opts.mockFile}` });
+  } else checks.push(
     urls.length === 0 && stubs.length === 0
-      ? { name: "loopback", ok: false, note: "no address to check: pass --mock \"<loopback url> <key>=<value>\", --env <NAME>=<loopback url>, or --env <NAME>=<stub executable>" }
+      ? { name: "loopback", ok: false, note: "no address to check: pass --mock \"<loopback url> <key>=<value>\", --env <NAME>=<loopback url>, --env <NAME>=<stub executable>, or for file-backed MCP use --mock-file NAME with --env, --home and --guard" }
       : urls.length === 0
         ? { name: "loopback", ok: true, note: "no address: the CLI is pointed at a stub" }
         : { name: "loopback", ok: far.length === 0, note: far.length ? `not loopback: ${far.join(", ")}` : `${urls.length} address${urls.length === 1 ? "" : "es"}, all loopback` },
@@ -595,7 +633,7 @@ async function checkSafety(opts: XrayOptions, guardPassed: boolean): Promise<Saf
   const leaked = Object.keys(opts.env).filter((k) => CREDENTIAL.test(k));
   checks.push({ name: "no credentials", ok: leaked.length === 0, note: leaked.length ? `--env passes ${leaked.join(", ")}` : `only ${PASSED_ENV.filter((k) => process.env[k] !== undefined).join(", ")} and the --env values are passed on` });
   let identity: { ok: boolean; note: string };
-  if (mockUrl && mockExpect) {
+  if (opts.mockFile === undefined && mockUrl && mockExpect) {
     const eq = mockExpect.indexOf("=");
     const key = mockExpect.slice(0, eq);
     const want = mockExpect.slice(eq + 1);
@@ -1961,7 +1999,10 @@ const checksLine = (r: Report) => {
   return `Partial coverage. Checks: ${c.ran} of ${c.total} ran (${c.percent}%); ${tally}.${c.ran ? "" : " No score."}`;
 };
 const claimCount = (c: ClaimSummary) => (c.pass + c.fail ? `${c.pass} of ${c.pass + c.fail}${c.skip ? `, ${c.skip} skipped` : ""}` : `none ran, ${c.skip} skipped`);
-const safetyLine = (r: Report) => `Calls to what other people see: ${r.safety.ok ? "allowed, the target is a proven mock" : "not made"} (${r.safety.checks.map((c) => `${c.name}: ${c.ok ? "yes" : "no"}`).join(", ")}).`;
+const safetyLine = (r: Report) => {
+  const file = r.safety.checks.find((c) => c.name === "mock file");
+  return `Calls to what other people see: ${r.safety.ok ? `allowed, ${file?.note ?? "the target is a proven mock"}` : "not made"} (${r.safety.checks.map((c) => `${c.name}: ${c.ok ? "yes" : "no"}`).join(", ")}).`;
+};
 const effectsLine = (r: Report) => (r.effects.length ? `Effects the X-ray caused: ${r.effects.map((e) => `${e.surface}: ${e.note}`).join("; ")}.` : "Effects the X-ray caused: none recorded.");
 
 function renderText(report: Report, max = 6): string {
@@ -2068,6 +2109,7 @@ const CHECK_FLAGS: Readonly<Record<string, FlagSpec>> = Object.freeze({
   inventory: { type: "string", placeholder: "<file>", description: 'The surfaces your interface registers, generated from its own registration: { "cli": [names], "http": ["GET /api/x"], "mcp": [names], "tools": [names], "ui": [bindAx entries] }.' },
   conformance: { type: "boolean", description: "Exit 1 unless it conforms: every applicable must claim holds, none skipped, inventory given." },
   mock: { type: "string", placeholder: '"<url> k=v"', description: "Prove the target is a mock: a loopback URL whose JSON has k=v, such as mock=true." },
+  "mock-file": { type: "string", placeholder: "NAME", description: "For --mcp only: the --env name of a local test file. Use --home and have --guard check the database and print its real absolute path." },
   guard: { type: "string", placeholder: '"<command>"', description: "Run this first; refuse to check unless it exits 0 (it also proves a mock)." },
   home: { type: "string", placeholder: "<dir>", description: "The isolated home every checked program runs with." },
   env: { type: "string", repeat: true, placeholder: "K=V", description: "An environment variable for every call; nothing else is passed on but PATH." },
@@ -2176,6 +2218,7 @@ function optionsOf(input: Input, json: boolean): XrayOptions {
     name: text("name"),
     guard: text("guard"),
     mock: text("mock"),
+    mockFile: text("mock-file"),
     home: text("home"),
     inventory: text("inventory"),
     events: text("events"),
@@ -2195,6 +2238,10 @@ function optionsOf(input: Input, json: boolean): XrayOptions {
     command: null,
   };
   if (o.http && !o.routes) throw refusal("needs-routes", "--http", "needs --routes <manifest.json>, the routes to check", "ax-xray --http <url> --routes routes.json");
+  const fileKey = o.mockFile?.toUpperCase();
+  if (fileKey !== undefined && repeated("env").filter((pair) => pair.split("=", 1)[0]!.toUpperCase() === fileKey).length > 1) {
+    throw refusal("duplicate-file", "--mock-file", "the file variable was set more than once", "pass it once with --env");
+  }
   if (!o.cli && !o.http && !o.mcp && !o.tools) throw refusal("nothing-to-check", "check", "nothing to check", "give --cli, --http, --mcp or --tools; ax-xray --help");
   if (o.conformance && !o.inventory) throw refusal("needs-inventory", "--conformance", "needs --inventory <file>, the surfaces your interface registers", "ax-xray --inventory inventory.json --conformance");
   return o;
@@ -2220,16 +2267,28 @@ function readAllow(file: string): FailureCopyAllow[] {
 
 /** Runs the X-ray: the guard, the safety proof, then the surfaces given; returns the report. */
 async function xray(opts: XrayOptions): Promise<Report> {
+  // Refuse a bad fixture before starting even the guard. Check again against its answer before starting the server.
+  if (opts.mockFile !== undefined) {
+    const problem = mockFileProblem(opts, opts.mockFile);
+    if (problem) throw refusal("invalid-file", "--mock-file", "cannot prove a local MCP fixture", problem);
+  }
   const env = childEnv(opts);
   let guardPassed = false;
+  let guardPath: string | undefined;
   if (opts.guard) {
     const g = await run(splitCommand(opts.guard), env, opts.timeoutMs);
-    if (g.code !== 0) throw refusal("guard-failed", "--guard", `refusing: the guard failed: ${firstLine(g.stderr) || firstLine(g.stdout) || `exit ${String(g.code)}`}`, "point it at the mock");
+    if (g.code !== 0) {
+      const detail = opts.mockFile ? "" : firstLine(g.stderr) || firstLine(g.stdout);
+      throw refusal("guard-failed", "--guard", `refusing: the guard failed: ${detail || `exit ${String(g.code)}`}`, "point it at the mock");
+    }
     guardPassed = true;
+    guardPath = g.stdout.trimEnd();
   }
+  const safety = await checkSafety(opts, guardPassed, guardPath);
+  if (opts.mockFile !== undefined && !safety.ok) throw refusal("unproven-file", "--mock-file", refusedNote(safety), "check --home, --env and --guard before starting the server");
   const inventory = opts.inventory ? (JSON.parse(readFileSync(opts.inventory, "utf8")) as Inventory) : null;
   const allow = opts.failureCopyAllow ? readAllow(opts.failureCopyAllow) : [];
-  const ctx: Context = { rec: new Recorder(), opts, env, safety: await checkSafety(opts, guardPassed), inventory, effects: [], allow };
+  const ctx: Context = { rec: new Recorder(), opts, env, safety, inventory, effects: [], allow };
   const target: Report["target"] = { commit: opts.commit ?? null, ...(opts.app ? { app: { name: opts.app } } : {}) };
   if (opts.cli) target.cli = await checkCli(ctx);
   if (opts.http) target.http = await checkHttp(ctx);
