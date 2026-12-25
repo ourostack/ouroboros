@@ -344,7 +344,7 @@ fn malformed_or_blocked_rest_does_not_end_the_turn() {
     let root = bundle(dir.path());
     let d = Daemon::open(&root).unwrap();
     for (session, input) in [
-        ("empty", json!({"reason":"   "})),
+        ("react", json!({"react":"   "})),
         ("other", json!({"reason":"ok", "conversation_id":"another"})),
     ] {
         let req = TurnRequest::new(session, &format!("/tool rest {input}"));
@@ -359,6 +359,12 @@ fn malformed_or_blocked_rest_does_not_end_the_turn() {
                 .is_none()
         );
     }
+    // A reason is welcome, not required.
+    let bare = d
+        .run_turn(&TurnRequest::new("bare", "/tool rest {}"), &SyntheticModel)
+        .unwrap();
+    assert!(ouro_core::is_silent_reply(&bare.text));
+    assert_eq!(bare.to_json()["rest"]["reason"], "");
     write(&root, "hooks.json", &json!({"hooks":[{"event":"preToolUse","matcher":"rest","action":{"decision":"block","reason":"blocked for test"}}]}).to_string());
     let report = d
         .run_turn(
