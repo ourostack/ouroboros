@@ -1653,7 +1653,7 @@ export async function runPrivateRuntimeTurn(options?: RunPrivateRuntimeTurnOptio
       toolContext: {
         signin: async () => undefined,
         delegatedOrigins: attentionQueue,
-        // Every private-runtime turn is autonomous; restart_runtime refuses to act on one.
+        // Every private-runtime turn is autonomous: no person is present.
         autonomousTurnKind: options?.externalEvent ? "external-event" as const
           : reason === "await" || reason === "habit" || reason === "instinct" ? reason : "scheduler" as const,
         ...(reason === "await" && options?.awaitName ? { autonomousAwaitName: options.awaitName } : {}),

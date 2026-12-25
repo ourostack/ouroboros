@@ -1,7 +1,7 @@
-import * as fs from "node:fs"
-import * as path from "node:path"
-import { randomUUID } from "node:crypto"
-import { getAgentName, getAgentStateRoot } from "../heart/identity"
+import { getAgentName, getAgentRoot } from "../heart/identity"
+import { listHomeBundleAgents } from "../heart/daemon/agent-discovery"
+import { getDefaultHealthPath, readHealth } from "../heart/daemon/daemon-health"
+import { unfinishedRuns } from "../heart/run-ledger"
 import { emitNervesEvent } from "../nerves/runtime"
 import { DEFAULT_DAEMON_SOCKET_PATH, sendDaemonCommand } from "../heart/daemon/socket-client"
 import { withCode, type ToolContext, type ToolDefinition, type ToolErrorCard } from "./tools-base"
@@ -32,32 +32,13 @@ interface ReviveSenseArgs {
   reason: string
 }
 
-export const RESTART_COOLDOWN_MS = 6 * 60 * 60 * 1000
-
-function restartCooldownPath(agentName: string): string {
-  return path.join(getAgentStateRoot(agentName), "daemon", "restart-runtime-cooldown.json")
-}
-
-function readLastRestartMs(agentName: string): number | null {
-  try {
-    const parsed = JSON.parse(fs.readFileSync(restartCooldownPath(agentName), "utf8")) as { requestedAtMs?: unknown }
-    return typeof parsed.requestedAtMs === "number" ? parsed.requestedAtMs : null
-  } catch {
-    return null
-  }
-}
-
-// The cooldown is stored per agent, but the restart it limits is daemon-wide.
-function recordRestart(agentName: string, nowMs: number): void {
-  try {
-    const file = restartCooldownPath(agentName)
-    fs.mkdirSync(path.dirname(file), { recursive: true })
-    const temporary = `${file}.tmp-${process.pid}-${randomUUID()}`
-    fs.writeFileSync(temporary, JSON.stringify({ requestedAtMs: nowMs }), "utf8")
-    fs.renameSync(temporary, file)
-  } catch {
-    // A failed cooldown write must not block an otherwise allowed restart.
-  }
+/** Turns a restart would end, from every agent's run ledger, so it answers while the daemon doesn't. `ouro` chat runs in its own process. */
+function whatARestartEnds(): Record<string, unknown> {
+  const daemonStartedAt = readHealth(getDefaultHealthPath())?.startedAt ?? null
+  const turns = listHomeBundleAgents().flatMap((name) => unfinishedRuns(getAgentRoot(name), daemonStartedAt ?? ""))
+    .filter((run) => run.senseOrHabit !== "cli")
+    .map(({ agent, triggerType, senseOrHabit, startedAt }) => ({ agent, triggerType, senseOrHabit, startedAt }))
+  return { daemonStartedAt, turns }
 }
 
 async function restartRuntime(args: RestartRuntimeArgs, agentName: string, ctx?: ToolContext): Promise<string> {
@@ -66,27 +47,13 @@ async function restartRuntime(args: RestartRuntimeArgs, agentName: string, ctx?:
   }
   const reason = args.reason.trim()
 
-  if (ctx?.autonomousTurnKind) {
-    emitNervesEvent({
-      component: "repertoire",
-      event: "repertoire.runtime_restart_refused",
-      message: "restart_runtime refused in an autonomous turn",
-      meta: { agent: agentName, turnKind: ctx.autonomousTurnKind, reason },
-    })
+  // The agent never sees a restart's reply, so what it would end comes first. With no memory of the turn, the call runs.
+  if (ctx?.notesShown && !ctx.notesShown.has("restart_runtime")) {
+    ctx.notesShown.add("restart_runtime")
     return JSON.stringify({
-      refused: true,
-      code: "autonomous-restart-refused",
-      error: `restart_runtime is not allowed from an autonomous ${ctx.autonomousTurnKind} turn: restarting the daemon kills in-flight work for every agent and habit. A tool error or missing capability is not evidence of a dead runtime. Record or report the problem (note it, surface it to the owner) instead of restarting.`,
-    })
-  }
-  const lastMs = readLastRestartMs(agentName)
-  const nowMs = Date.now()
-  if (lastMs !== null && lastMs <= nowMs && nowMs - lastMs < RESTART_COOLDOWN_MS) {
-    return JSON.stringify({
-      refused: true,
-      code: "restart-cooldown",
-      error: `a restart was already requested ${Math.round((nowMs - lastMs) / 60000)} minutes ago; agent-requested restarts are limited to one per 6 hours. Record or report the problem instead.`,
-      retryAfterMs: RESTART_COOLDOWN_MS - (nowMs - lastMs),
+      requested: false,
+      note: "Nothing has restarted yet. A restart stops every agent's senses and work on this machine: the turns below, plus any background shells and local coding sessions. The turns are those with no recorded ending since the daemon started, so yours may appear, even twice, and one that crashed may too. A failed or missing tool doesn't mean the daemon is down: report it, or use revive_sense for one stuck sense. To restart, call restart_runtime again.",
+      ...whatARestartEnds(),
     })
   }
 
@@ -103,12 +70,10 @@ async function restartRuntime(args: RestartRuntimeArgs, agentName: string, ctx?:
       reason,
       requestedBy: agentName,
     })
-    // Only a daemon that accepted the command starts the cooldown; a failed attempt must not lock the owner out.
-    if (response.ok) recordRestart(agentName, nowMs)
     return JSON.stringify({
-      requested: true,
+      requested: response.ok,
       reason,
-      detail: response.message ?? "daemon restart requested",
+      detail: response.message ?? response.error ?? "daemon restart requested",
     })
   } catch (error) {
     return JSON.stringify({
@@ -194,7 +159,7 @@ export const runtimeToolDefinitions: ToolDefinition[] = [
       function: {
         name: "restart_runtime",
         description:
-          "ask my runtime (the daemon hosting me) to restart itself. for when something is wedged — stale state, recovery queue jammed, version mismatch, or i just need a fresh boot. under launchctl the daemon auto-respawns, so i come back on the other side with a clean slate. takes a one-line reason that lands in the audit log. i will NOT see this tool's response — my process exits with the daemon and i wake up fresh.",
+          "ask my runtime (the daemon hosting me) to restart itself. for when something is wedged — stale state, recovery queue jammed, version mismatch, or i just need a fresh boot. under launchctl the daemon auto-respawns, so i come back on the other side with a clean slate. takes a one-line reason that lands in the audit log. my first call in a turn restarts nothing: it shows the turns a restart would end and when the daemon last started. the same call again restarts, and i will NOT see that response — my process exits with the daemon and i wake up fresh.",
         parameters: {
           type: "object",
           properties: {
@@ -214,8 +179,6 @@ export const runtimeToolDefinitions: ToolDefinition[] = [
     riskProfile: { mutates: "external_side_effect", risk: "high", reason: "restarts the hosting runtime" },
     ax: { id: "tool:restart_runtime", group: "turn-runtime", when: "Pick this only when the daemon itself is wedged for every chat, such as a jammed recovery queue. It restarts every sense, so one failing tool is that tool's error to fix.", effect: "write", errors: [
       MISSING_REASON_ERROR,
-      { code: "autonomous-restart-refused", means: "This is an autonomous turn, such as a habit, and a restart would kill every agent's in-flight work.", fix: "Don't restart; note the problem and surface it to the owner, who can restart from a conversation." },
-      { code: "restart-cooldown", means: "A restart was already requested in the last 6 hours; retryAfterMs says how long is left.", fix: "Don't restart again; note what is still wrong and report it to the owner instead." },
       DAEMON_UNREACHABLE_ERROR,
     ] },
   },

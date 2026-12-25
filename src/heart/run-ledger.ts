@@ -295,3 +295,9 @@ export function readRunLedger(agentRoot: string): RunLedgerRecord[] {
   })
   return rows
 }
+
+/** Runs started at or after `since` whose latest row has no ending. Earlier ones were cut off by a restart, not still going. */
+export function unfinishedRuns(agentRoot: string, since: string): RunLedgerRecord[] {
+  const latest = new Map(readRunLedger(agentRoot).map((row) => [row.runId, row]))
+  return [...latest.values()].filter((row) => row.lifecycle === "started" && row.startedAt >= since)
+}
