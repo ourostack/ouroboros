@@ -16,7 +16,9 @@
  *   `eval/leak-patterns.json` (`{ "literals": [...] }`) and never committed to the harness. They are read from the
  *   same commit as the rest, so an older commit is checked against the list it had then. A pattern matches in any case
  *   and as a whole word only: not inside a longer run of letters (digits don't count, so `name99` matches). One with a
- *   letter outside basic Latin matches anywhere (see `wordPattern`).
+ *   letter outside basic Latin matches anywhere (see `wordPattern`). A secret is never written there: the file names
+ *   where it sits in his vault (`"vault": [{ "item", "field" }]`), `readLeakSecrets` reads it for the run, and the
+ *   projection refuses to start without every one the file names.
  * - **Redaction.** Every match in a copied file's contents is replaced with a placeholder fixed by the pattern's place
  *   in the list, the same in every file: "Member A", "Member B", ..., or "member-a@example.invalid" for a pattern
  *   holding `@`, or "@member-a" for a handle starting with it. Longer patterns are replaced first. A gap gives only how many strings and files were replaced.
@@ -33,6 +35,7 @@ import os from "node:os"
 import path from "node:path"
 import type { Readable } from "node:stream"
 import { emitNervesEvent } from "../../nerves/runtime"
+import type { CredentialStore } from "../../repertoire/credential-access"
 import type { AgentProfile } from "./agent-profile"
 
 /**
@@ -180,17 +183,42 @@ export function projectAgentConfig(config: unknown, fakes: Record<string, FakeMc
   return { config: kept, dropped }
 }
 
-/** Reads the household's leak patterns from the archive: literals of three or more characters, matched in any case. */
-export function readLeakPatterns(archiveDir: string): string[] {
+const usable = (value: unknown): value is string => typeof value === "string" && value.trim().length >= 3
+
+function readPatternFile(archiveDir: string): { literals: string[]; vault: { item: string; field: string }[] } {
   const file = path.join(archiveDir, LEAK_PATTERNS)
   if (!fs.existsSync(file)) refuse(`the bundle has no ${LEAK_PATTERNS}, so its projection can't be checked for leaks`)
   let value: unknown
   try { value = JSON.parse(fs.readFileSync(file, "utf8")) } catch { refuse(`${LEAK_PATTERNS} is not JSON`) }
-  const literals = isRecord(value) ? value.literals : undefined
-  if (!Array.isArray(literals) || literals.length === 0 || !literals.every((l) => typeof l === "string" && l.trim().length >= 3)) {
+  const { literals, vault = [] } = isRecord(value) ? value : {}
+  if (!Array.isArray(literals) || literals.length === 0 || !literals.every(usable)) {
     refuse(`${LEAK_PATTERNS} needs a non-empty "literals" list of strings of three or more characters`)
   }
-  return (literals as string[]).map((literal) => literal.trim().toLowerCase())
+  if (!Array.isArray(vault) || !vault.every((each) => isRecord(each) && usable(each.item) && usable(each.field))) {
+    refuse(`${LEAK_PATTERNS} needs "vault" to be a list of { "item", "field" }`)
+  }
+  return { literals, vault }
+}
+
+/** The secrets the pattern file names, read from the agent's vault. An error names the vault item, never a value. */
+export async function readLeakSecrets(archiveDir: string, store: Pick<CredentialStore, "getRawSecret">): Promise<string[]> {
+  const secrets: string[] = []
+  for (const { item, field } of readPatternFile(archiveDir).vault) {
+    const raw = await store.getRawSecret(item, "password")
+    let secret: unknown
+    // JSON.parse quotes what it can't read, so its own error could give the secret away.
+    try { secret = JSON.parse(raw).secretFields[field] } catch { /* refused below */ }
+    if (!usable(secret)) refuse(`the vault item ${item} has no secret field ${field} of three or more characters`)
+    secrets.push(secret)
+  }
+  return secrets
+}
+
+/** The household's leak patterns from the archive, then `secrets` from `readLeakSecrets`, matched in any case. */
+export function readLeakPatterns(archiveDir: string, secrets: string[] = []): string[] {
+  const { literals, vault } = readPatternFile(archiveDir)
+  if (secrets.length !== vault.length) refuse(`${LEAK_PATTERNS} names ${vault.length} vault secret(s) and ${secrets.length} were read, so its projection can't be checked for leaks`)
+  return [...literals, ...secrets].map((literal) => literal.trim().toLowerCase())
 }
 
 /**
@@ -275,7 +303,7 @@ export function leakLint(root: string, patterns: string[]): string[] {
   return flagged
 }
 
-export type SluggerProjectionInput = { archive: string; include: string[]; out: string; fakes: Record<string, FakeMcpServer> }
+export type SluggerProjectionInput = { archive: string; include: string[]; out: string; fakes: Record<string, FakeMcpServer>; secrets?: string[] }
 
 export function projectSlugger(input: SluggerProjectionInput): { gaps: string[] } {
   if (!archives.has(input.archive)) refuse(`${input.archive} is no git archive this run made`)
@@ -286,7 +314,7 @@ export function projectSlugger(input: SluggerProjectionInput): { gaps: string[] 
     }
   }
   if (fs.existsSync(input.out)) refuse(`the projection folder ${input.out} already exists`)
-  const patterns = readLeakPatterns(input.archive)
+  const patterns = readLeakPatterns(input.archive, input.secrets)
   fs.mkdirSync(input.out, { recursive: true, mode: 0o755 })
   const gaps: string[] = []
   let redactedStrings = 0
@@ -327,11 +355,11 @@ export function projectSlugger(input: SluggerProjectionInput): { gaps: string[] 
   return { gaps }
 }
 
-/** Slugger's profile for a run on an archive `archiveBundle` made; the caller removes the archive afterwards. */
-export function sluggerProfile(input: { archive: string; fakes: Record<string, FakeMcpServer> }): AgentProfile {
+/** Slugger's profile for a run on an archive `archiveBundle` made, with its `readLeakSecrets`; the caller removes the archive afterwards. */
+export function sluggerProfile(input: { archive: string; fakes: Record<string, FakeMcpServer>; secrets?: string[] }): AgentProfile {
   return {
     agent: "slugger",
-    bundleSource: ({ include, out }) => projectSlugger({ archive: input.archive, include, out, fakes: input.fakes }),
+    bundleSource: ({ include, out }) => projectSlugger({ archive: input.archive, include, out, fakes: input.fakes, secrets: input.secrets }),
     writable: SLUGGER_WRITABLE,
   }
 }

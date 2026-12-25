@@ -16,6 +16,7 @@ import {
   projectAgentConfig,
   projectSlugger,
   readLeakPatterns,
+  readLeakSecrets,
   removeArchive,
   SLUGGER_WRITABLE,
   sluggerProfile,
@@ -242,6 +243,40 @@ describe("Slugger's projection", () => {
     }
     write(dir, "eval/leak-patterns.json", JSON.stringify({ literals: ["  Ab C "] }))
     expect(readLeakPatterns(dir)).toEqual(["ab c"])
+  })
+
+  it("reads the secrets the pattern file names from the vault, and catches a planted copy of each", async () => {
+    const vault = [{ item: "ops/one", field: "password" }, { item: "ops/two", field: "apiKey" }]
+    write(repo, "eval/leak-patterns.json", JSON.stringify({ literals: ["Zephyrine"], vault }))
+    write(repo, "skills/notes.md", `first ${TOKEN}, then root/Synth-Pw9.`)
+    commit = commitAll(repo, "planted")
+    const dir = await archive()
+    const items: Record<string, string> = {
+      "ops/one": JSON.stringify({ secretFields: { password: "Synth-Pw9" } }),
+      "ops/two": JSON.stringify({ secretFields: { apiKey: TOKEN } }),
+    }
+    const secrets = await readLeakSecrets(dir, { getRawSecret: async (item) => items[item]! })
+    expect(secrets).toEqual(["Synth-Pw9", TOKEN])
+    const out = path.join(root, "out")
+    const { gaps } = sluggerProfile({ archive: dir, fakes: {}, secrets }).bundleSource({ include: INCLUDE, out })
+    expect(fs.readFileSync(path.join(out, "skills/notes.md"), "utf8")).toBe("first Member C, then root/Member B.")
+    expect(gaps).toContain("2 private strings replaced with placeholders in 1 file")
+    expect(fs.readFileSync(path.join(out, "skills/cooking.md"), "utf8")).toBe("use the recipe tools")
+    // Without the secrets the check would be weaker than the file asks for, so nothing is projected.
+    expect(() => projectSlugger({ archive: dir, include: INCLUDE, out: path.join(root, "out2"), fakes: {} })).toThrow(/names 2 vault secret\(s\) and 0 were read/)
+    expect(fs.existsSync(path.join(root, "out2"))).toBe(false)
+  })
+
+  it("refuses a vault item it can't use without quoting it", async () => {
+    const dir = await archive()
+    write(dir, "eval/leak-patterns.json", JSON.stringify({ literals: ["Zephyrine"], vault: [{ item: "ops/one", field: "password" }] }))
+    for (const raw of [TOKEN, "{}", JSON.stringify({ secretFields: { password: "ab" } })]) {
+      await expect(readLeakSecrets(dir, { getRawSecret: async () => raw })).rejects.toThrow(/^Slugger projection: the vault item ops\/one has no secret field password of three or more characters$/)
+    }
+    for (const vault of ["ops/one", ["ops/one"], [{ item: "ops/one" }]]) {
+      write(dir, "eval/leak-patterns.json", JSON.stringify({ literals: ["Zephyrine"], vault }))
+      expect(() => readLeakPatterns(dir)).toThrow(/needs "vault" to be a list/)
+    }
   })
 
   it.each([

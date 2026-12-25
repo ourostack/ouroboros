@@ -1,0 +1,1 @@
+The eval sandbox reads the secrets its leak check looks for from the agent's vault, so `eval/leak-patterns.json` names each vault item and field instead of holding the value. It refuses to run when one of them wasn't read.
