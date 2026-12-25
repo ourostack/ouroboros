@@ -337,7 +337,7 @@ impl ToolExecutor for ShellTools {
             }
         });
         let shell_description = format!(
-            "Run a shell command. In a Family turn (the owner and their family) it runs unsandboxed, like the owner's own terminal. In any other turn a sandbox keeps it to the workspace and $TMPDIR, with no network, and hides the agent's private folders from a guest's turn; `sandbox` in the result says which. Returns exit code, stdout and stderr; output over {} per stream is saved in the file `full_output` names, except in a guest's turn. background true returns a job_id that survives restarts. wake_on runs it in the background and wakes you when it exits or prints a matching line: check, filter and route there, not in turns. Optional cwd and timeout_ms (at most 600000).",
+            "Run a shell command. In a Family turn (the owner and family) it runs unsandboxed. In others a sandbox keeps it to the workspace and $TMPDIR, with no network, and hides private folders from guests; `sandbox` in the result says which. Returns exit code, stdout and stderr; output over {} per stream is saved in the file `full_output` names, except for guests. background true returns a job_id that survives restarts. wake_on runs it in the background and wakes you when it exits or prints a matching line: check, filter and route there, not in turns. Optional cwd and timeout_ms (at most 600000).",
             size(self.spec.limits.max_capture_bytes)
         );
         vec![
