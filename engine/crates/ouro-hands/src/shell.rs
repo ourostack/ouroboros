@@ -106,7 +106,7 @@ impl ShellTools {
     }
 
     /// The [`SandboxSpec`] `ctx`'s turn runs under: none for Family, and for everyone else the
-    /// workspace profile with what [`Place`] lets that turn read and write.
+    /// workspace profile with the temp folder and what [`Place`] lets that turn read and write.
     pub fn effective_spec(&self, ctx: &ToolContext) -> SandboxSpec {
         if ctx.trust == Trust::Family {
             SandboxSpec {
@@ -114,8 +114,9 @@ impl ShellTools {
                 ..SandboxSpec::unsandboxed("owner")
             }
         } else {
+            let spec = self.spec.clone().temp_dir(self.place.temp(ctx));
             let reads = self.place.readable(ctx).into_iter();
-            let spec = reads.fold(self.spec.clone(), SandboxSpec::reads);
+            let spec = reads.fold(spec, SandboxSpec::reads);
             let writes = self.place.writable(ctx.trust).into_iter();
             writes.fold(spec, SandboxSpec::writes)
         }
@@ -336,7 +337,7 @@ impl ToolExecutor for ShellTools {
             }
         });
         let shell_description = format!(
-            "Run a shell command. In a Family turn (the owner and their family) it runs unsandboxed, like the owner's own terminal. In any other turn a sandbox keeps it to the workspace and $TMPDIR, with no network, and hides the agent's private folders from a guest's turn; `sandbox` in the result says which. Returns exit code, stdout and stderr; output over {} per stream is saved in the file `full_output` names. background true returns a job_id that survives restarts. wake_on runs it in the background and wakes you when it exits or prints a matching line: check, filter and route there, not in turns. Optional cwd and timeout_ms (at most 600000).",
+            "Run a shell command. In a Family turn (the owner and their family) it runs unsandboxed, like the owner's own terminal. In any other turn a sandbox keeps it to the workspace and $TMPDIR, with no network, and hides the agent's private folders from a guest's turn; `sandbox` in the result says which. Returns exit code, stdout and stderr; output over {} per stream is saved in the file `full_output` names, except in a guest's turn. background true returns a job_id that survives restarts. wake_on runs it in the background and wakes you when it exits or prints a matching line: check, filter and route there, not in turns. Optional cwd and timeout_ms (at most 600000).",
             size(self.spec.limits.max_capture_bytes)
         );
         vec![

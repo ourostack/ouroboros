@@ -7,6 +7,7 @@ use ouro_arc::{ArcStore, not_live_db};
 use ouro_core::{Effect, ToolCall, ToolContext, ToolDescriptor, ToolExecutor, ToolOutcome, Trust};
 use regex::Regex;
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use std::borrow::Cow;
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Component, Path, PathBuf};
@@ -63,13 +64,11 @@ const OWNERS: [&str; 14] = [
 ];
 
 /// What in a bundle holds people's messages and the agent's notes about them. A guest's turn can't
-/// open, list or search it, except for the files sent in its own chat.
-const PRIVATE: [&str; 8] = [
-    ".git", "a2a", "arc", "desk", "friends", "state", "tasks", "vault",
+/// open, list or search it, except for the files sent in its own chat and its [`Place::temp`].
+const PRIVATE: [&str; 13] = [
+    ".git", "a2a", "arc", "awaiting", "desk", "diary", "facts", "friends", "journal", "state",
+    "tasks", "trips", "vault",
 ];
-
-/// The part of `state` that is everyone's.
-const TEMP: &str = "state/tmp";
 
 /// Where a tool set works: `root`, the workspace, and the agent's `bundle`. They are one folder,
 /// except in an editor's session, whose workspace is the repository it has open. `store` says
@@ -108,7 +107,30 @@ impl Place {
         };
         let name = rel.iter().next().unwrap_or_default().to_string_lossy();
         let name = name.to_uppercase().to_lowercase();
-        folders.contains(&name.as_str()) && !rel.starts_with(TEMP)
+        folders.contains(&name.as_str())
+    }
+
+    /// The chat `ctx`'s turn is in: the one that started it, or that scheduled its task.
+    fn chat(&self, ctx: &ToolContext) -> String {
+        let started = ctx
+            .session_id
+            .rsplitn(ctx.subagent_depth as usize + 1, "/sub-");
+        let started = started.last().unwrap_or_default();
+        let task = started.strip_prefix("scheduled:").zip(self.store.as_ref());
+        let task = task.and_then(|(id, store)| store.get_scheduled_task(id).ok()?);
+        let made_in = task.and_then(|task| task.body.created_by_session);
+        made_in.unwrap_or_else(|| started.into())
+    }
+
+    /// Where `ctx`'s turn keeps temporary files. Each chat with a guest has its own, since what one
+    /// person's work leaves there is theirs.
+    pub(crate) fn temp(&self, ctx: &ToolContext) -> PathBuf {
+        let temp = self.bundle().join("state/tmp");
+        if !ctx.trust.is_guest() {
+            return temp;
+        }
+        let chat = Sha256::digest(self.chat(ctx));
+        temp.join(chat.iter().map(|b| format!("{b:02x}")).collect::<String>())
     }
 
     /// The folders a walk leaves out of a turn at `trust`: for a guest, the [`PRIVATE`] ones.
@@ -119,13 +141,10 @@ impl Place {
         paths.filter(|p| self.is_in(&PRIVATE, p)).collect()
     }
 
-    /// The files people sent in the chat of `ctx`'s turn, or of the turn that started it.
+    /// The files people sent in the chat of `ctx`'s turn.
     fn sent_here(&self, ctx: &ToolContext) -> Vec<PathBuf> {
-        let started = ctx
-            .session_id
-            .rsplitn(ctx.subagent_depth as usize + 1, "/sub-");
-        let chat = started.last().unwrap_or_default();
-        let sent = self.store.as_ref().map(|s| s.files_sent_in(chat));
+        let chat = self.chat(ctx);
+        let sent = self.store.as_ref().map(|s| s.files_sent_in(&chat));
         let sent = sent.and_then(Result::ok).unwrap_or_default();
         let state = self.bundle().join("state");
         let real = sent.iter().filter_map(|p| p.canonicalize().ok());
@@ -179,7 +198,9 @@ pub(crate) enum Access {
 
 /// The file `requested` names for `ctx`'s turn: anywhere on the machine for Family, whose turns act
 /// as the owner. Everyone else stays inside the workspace, and writes nothing in the bundle's
-/// [`OWNERS`]. A guest opens nothing [`PRIVATE`] but the files sent in its chat. Nobody reaches the running database. A leading `~/` is the home folder.
+/// [`OWNERS`], but for its [`Place::temp`]. A guest opens nothing [`PRIVATE`] but that and the files
+/// sent in its chat, and isn't told what is there. Nobody reaches the running database. A leading
+/// `~/` is the home folder.
 pub(crate) fn reach(
     place: &Place,
     requested: &str,
@@ -194,24 +215,33 @@ pub(crate) fn reach(
         }
         _ => PathBuf::from(requested),
     };
-    let found = match contain(root, &named.to_string_lossy()) {
+    let found = contain(root, &named.to_string_lossy());
+    let at = match (&found, root.canonicalize()) {
+        (Err(_), Ok(root)) => lexical(&root.join(&named)),
+        _ => found.clone().unwrap_or_default(),
+    };
+    let own_temp = at.starts_with(place.temp(ctx));
+    let found = match found {
         Err(_) if trust == Trust::Family => {
             Ok(root.canonicalize().map_or(named.clone(), |r| r.join(named)))
         }
         Err(e) if e.ends_with("outside the workspace") => Err(format!(
             "{e}, which is all a {trust:?}-trust turn can reach. Fix: use a path inside the workspace; the owner's own chats (Family trust) reach any file."
         )),
-        Ok(path)
-            if trust.is_guest()
-                && place.is_in(&PRIVATE, &path)
-                && (access == Access::Write || !is_sent_here(place, ctx, &path)) =>
+        _ if trust.is_guest()
+            && place.is_in(&PRIVATE, &at)
+            && !own_temp
+            && (access == Access::Write || !is_sent_here(place, ctx, &at)) =>
         {
             Err(format!(
                 "`{requested}` is private: it is where the agent keeps people's messages and its notes, and this turn began with a guest ({trust:?} trust). Fix: use the files sent in this chat, by the path they came with, or work elsewhere in the workspace; the owner can ask in their own chat."
             ))
         }
         Ok(path)
-            if trust < Trust::Family && access == Access::Write && place.is_in(&OWNERS, &path) =>
+            if trust < Trust::Family
+                && access == Access::Write
+                && !own_temp
+                && place.is_in(&OWNERS, &path) =>
         {
             Err(format!(
                 "`{requested}` can't be changed in a {trust:?}-trust turn: it decides trust, runs as code or instructs the agent in the owner's turns. Fix: write elsewhere in the workspace, use `schedule_task` for work that repeats, or have the owner ask in their own chat."
@@ -937,15 +967,16 @@ mod tests {
             store: Some(Arc::new(store)),
             ..Place::from(dir.path())
         };
+        let ctx = |session: &str, subagent_depth: u32| ToolContext {
+            bundle_id: "b".into(),
+            session_id: session.into(),
+            trust: Trust::Friend,
+            approved: false,
+            subagent_depth,
+            action_key: None,
+        };
         let opens = |session: &str, subagent_depth: u32| -> Vec<String> {
-            let ctx = ToolContext {
-                bundle_id: "b".into(),
-                session_id: session.into(),
-                trust: Trust::Friend,
-                approved: false,
-                subagent_depth,
-                action_key: None,
-            };
+            let ctx = ctx(session, subagent_depth);
             let files = ["state/s", "state/r", "state/t", "desk"];
             let named = files.map(|f| format!("{f}/plan.pdf"));
             let opened = named
@@ -959,6 +990,34 @@ mod tests {
         assert_eq!(opens("mail:sam/sub-1/sub-2", 2), ["state/s/plan.pdf"]);
         // A chat that only looks like a child of another opens nothing.
         assert!(opens("mail:sam/sub-1", 0).is_empty());
+        // A reminder opens what the chat that asked for it does.
+        let task = json!({"id": "t1", "title": "t", "prompt": "p", "schedule": "1h",
+            "enabled": true, "one_shot": true, "status": "active", "created_by_session": "mail:sam"});
+        let store = place.store.as_ref().unwrap();
+        let task = serde_json::from_value(task).unwrap();
+        store.create_scheduled_task(&task).unwrap();
+        assert_eq!(opens("scheduled:t1", 0), ["state/s/plan.pdf"]);
+
+        // Temporary files stay in the chat they were made in, and the agent's own are private.
+        let (sam, robin) = (ctx("mail:sam", 0), ctx("mail:robin", 0));
+        let draft = place.temp(&sam).join("draft.txt");
+        for path in [&draft, &dir.path().join("state/tmp/own.txt")] {
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, "x").unwrap();
+        }
+        let draft = draft.to_string_lossy();
+        assert!(reach(&place, &draft, &sam, Access::Write).is_ok());
+        assert!(reach(&place, &draft, &robin, Access::Read).is_err());
+        assert!(reach(&place, "state/tmp/own.txt", &sam, Access::Read).is_err());
+
+        // The refusal is the same whether or not the file exists.
+        let refusal = |path: &str| {
+            let said = reach(&place, path, &sam, Access::Read).unwrap_err();
+            said.replace(path, "it")
+        };
+        for path in ["state/r/plan.pdf/x", "desk/../state/r/plan.pdf/x"] {
+            assert_eq!(refusal(path), refusal("state/r/none"), "{path}");
+        }
     }
 
     #[test]

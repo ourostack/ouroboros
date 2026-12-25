@@ -166,6 +166,7 @@ fn a_friends_shell_stays_out_of_what_is_the_owners() {
         "ln desk/a site/c && cat site/c",
         "ln -s ../desk site/notes && cat site/notes/a",
         "mv desk site/notes && cat site/notes/a",
+        "ls \"$TMPDIR/..\"",
     ];
     for attempt in tries {
         // The Family turn, which runs first, only leaves the mark that lets the Friend one try.
