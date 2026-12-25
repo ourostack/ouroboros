@@ -13,7 +13,7 @@ use crate::machine::remembered;
 use crate::store::{ArcStore, KIND_HABIT_RECEIPTS, KIND_SCHEDULED_TASKS, Record};
 use crate::util::{day_from_ms, validate_id};
 use rusqlite::OptionalExtension;
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::Value;
 
 const MS_PER_SECOND: u64 = 1_000;
@@ -941,11 +941,43 @@ pub struct ScheduledTask {
     pub claimed_at_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub created_at_ms: Option<u64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// The trust its turns run with; saved as [`SavedTrust`].
+    #[serde(flatten, with = "SavedTrust")]
     pub trust: Option<String>,
     /// The machine it was made on ([`ArcStore::machine`]), whose files it may need.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub machine_id: Option<String>,
+}
+
+/// How a task's trust is saved. An older build runs a one-shot task as Family when it doesn't know
+/// the task's trust, so the agent's own work is saved as `friend`, with a mark that build ignores.
+#[derive(Serialize, Deserialize)]
+struct SavedTrust {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    trust: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    own: bool,
+}
+
+impl SavedTrust {
+    fn serialize<S: Serializer>(trust: &Option<String>, to: S) -> Result<S::Ok, S::Error> {
+        let own = trust.as_deref() == Some("own");
+        let trust = if own {
+            Some("friend".into())
+        } else {
+            trust.clone()
+        };
+        Serialize::serialize(&Self { trust, own }, to)
+    }
+
+    fn deserialize<'de, D: Deserializer<'de>>(from: D) -> Result<Option<String>, D::Error> {
+        let saved = <Self as Deserialize>::deserialize(from)?;
+        Ok(if saved.own {
+            Some("own".into())
+        } else {
+            saved.trust
+        })
+    }
 }
 
 /// A scheduled task atomically claimed for execution; its `next_run_ms` is the occurrence it was
@@ -1478,6 +1510,25 @@ impl ArcStore {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn an_older_build_reads_the_agents_own_task_as_friend() {
+        let saved = |trust: &str| {
+            let task = json!({"id": "t", "title": "", "prompt": "", "schedule": "", "enabled": true,
+                "one_shot": true, "status": "active", "trust": trust});
+            let mut task: ScheduledTask = serde_json::from_value(task).unwrap();
+            task.next_run_ms = Some(1);
+            let saved = serde_json::to_value(&task).unwrap();
+            assert_eq!(
+                serde_json::from_value::<ScheduledTask>(saved.clone()).unwrap(),
+                task
+            );
+            (saved["trust"].clone(), saved.get("own").cloned())
+        };
+        assert_eq!(saved("own"), (json!("friend"), Some(json!(true))));
+        assert_eq!(saved("friend"), (json!("friend"), None));
+        assert_eq!(saved("family"), (json!("family"), None));
+    }
+
     /// A database an older build made has no such index until it is opened.
     #[test]
     fn when_someone_last_messaged_is_found_by_an_index() {
