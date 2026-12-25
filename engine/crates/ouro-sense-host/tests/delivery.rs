@@ -91,7 +91,7 @@ fn connect_scripted(rig: &Rig, handler: Arc<Scripted>) -> SenseClient {
     connect_as(rig, "chat", handler)
 }
 
-fn connect_as(rig: &Rig, sense: &str, handler: Arc<Scripted>) -> SenseClient {
+fn connect_as(rig: &Rig, sense: &str, handler: Arc<dyn SenseHandler>) -> SenseClient {
     let h = rig.host.clone();
     let connector = move || -> std::io::Result<Connection> {
         let (plugin_end, host_end) = duplex();
@@ -513,6 +513,103 @@ fn stuck_sending(rig: &Rig, transport: &str, key: &str, at_ms: u64, supports_ide
             at_ms,
         )
         .unwrap();
+}
+
+#[test]
+fn expiry_waits_for_the_active_imessage_attempt_but_parks_an_idle_one() {
+    use ouro_core::exec::{CancelToken, ManualClock, Trust};
+    use ouro_sense_host::config::{SenseBinding, TransportBinding};
+    use ouro_sense_host::friends::StaticFriends;
+    use ouro_sense_host::host::{Host, HostParts};
+    use std::sync::mpsc;
+
+    struct Held {
+        entered: mpsc::Sender<()>,
+        release: Mutex<mpsc::Receiver<()>>,
+    }
+    impl SenseHandler for Held {
+        fn outbound(&self, _: OutboundParams) -> Result<DeliveryReceipt, RpcError> {
+            panic!("a replay must not send a new message")
+        }
+        fn recover_outbound(&self, _: OutboundParams) -> Result<DeliveryReceipt, RpcError> {
+            self.entered.send(()).unwrap();
+            self.release.lock().unwrap().recv_timeout(T).unwrap();
+            Ok(DeliveryReceipt {
+                external_message_id: "original".into(),
+                delivered_at: now_ms(),
+                other_message_ids: vec![],
+            })
+        }
+    }
+    let clock = Arc::new(ManualClock::new(now_ms()));
+    let mut rig = rig_with(streaming_runner(Arc::default()), |_| {});
+    let mut cfg = config(rig.dir.path());
+    cfg.senses = vec![SenseBinding::new(
+        "imessage",
+        "tok-imessage",
+        vec![TransportBinding {
+            transport: "imessage".into(),
+            trust_ceiling: Trust::Friend,
+        }],
+        true,
+    )];
+    let window = cfg.outbound_resend_window_ms;
+    rig.host = Host::new(HostParts {
+        config: cfg,
+        store: rig.store.clone(),
+        friends: Arc::new(StaticFriends(friends())),
+        runner: streaming_runner(Arc::default()),
+        clock: clock.clone(),
+        telemetry: rig.sink.clone(),
+    });
+    let key = "tool:send_message:active";
+    let at = now_ms();
+    stuck_on(&rig, "imessage", key, at);
+    let (entered, waiting) = mpsc::channel();
+    let (release, stopped) = mpsc::channel();
+    let client = connect_as(
+        &rig,
+        "imessage",
+        Arc::new(Held {
+            entered,
+            release: Mutex::new(stopped),
+        }),
+    );
+    waiting.recv_timeout(T).unwrap();
+    clock.advance(window + 1);
+    let host = rig.host.clone();
+    let waiter = std::thread::spawn(move || {
+        host.wait_for_imessage_recovery(key, &CancelToken::new())
+            .unwrap()
+    });
+    wait_for("expiry to see the active claim", || {
+        rig.sink
+            .names()
+            .iter()
+            .any(|n| n == "waiting_for_imessage_recovery")
+    });
+    assert_eq!(
+        rig.store.get_side_effect(key).unwrap().unwrap().status,
+        SideEffectStatus::Attempted
+    );
+    release.send(()).unwrap();
+    assert!(waiter.join().unwrap());
+    assert!(rig.host.wait_idle(T));
+    let settled = rig.store.get_side_effect(key).unwrap().unwrap();
+    assert_eq!(settled.receipt.unwrap()["external_message_id"], "original");
+    let idle = "tool:send_message:idle";
+    stuck_on(&rig, "imessage", idle, at);
+    clock.advance(window + 1);
+    assert!(
+        rig.host
+            .wait_for_imessage_recovery(idle, &CancelToken::new())
+            .unwrap()
+    );
+    assert_eq!(
+        rig.store.get_side_effect(idle).unwrap().unwrap().status,
+        SideEffectStatus::Unknown
+    );
+    client.shutdown();
 }
 
 #[test]

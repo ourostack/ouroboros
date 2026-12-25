@@ -146,6 +146,7 @@ enum IngressApprovalContext {
 struct PlannedRetry {
     key: String,
     expected_digest: String,
+    _claim: Option<SendClaim>,
 }
 
 #[derive(Clone)]
@@ -614,7 +615,7 @@ struct Inner {
     cannot_open: Mutex<String>,
     closed: AtomicBool,
     recovering: AtomicUsize,
-    idle: (Mutex<()>, Condvar),
+    idle: (Mutex<HashSet<String>>, Condvar),
     approvals: Mutex<HashMap<String, PendingApproval>>,
     actions: Mutex<HashMap<String, ActionEntry>>,
     action_cv: Condvar,
@@ -634,6 +635,21 @@ pub struct Host {
 
 struct RecoveryGuard {
     inner: Arc<Inner>,
+}
+
+/// Held from the decision to retry to settlement, including backoff. Expiry and a
+/// second reconnect cannot take this key while a response could still be accepted.
+struct SendClaim {
+    inner: Arc<Inner>,
+    key: String,
+}
+
+impl Drop for SendClaim {
+    fn drop(&mut self) {
+        let (active, changed) = &self.inner.idle;
+        lock(active).remove(&self.key);
+        changed.notify_all();
+    }
 }
 
 impl Drop for RecoveryGuard {
@@ -681,12 +697,20 @@ fn recovery_brief(
     earlier: Option<&str>,
     recent: &[(u64, String)],
     now_ms: u64,
+    check_first: bool,
 ) -> String {
-    let mut brief = String::from(
-        "[harness: recovery] Your turn answering the message below failed, so nothing was sent \
+    let mut brief = if check_first {
+        format!(
+            "[harness: recovery] This turn failed while checking earlier replies. An iMessage may not have arrived, or it may already be there. {}\n\n",
+            owed::CHECK_IMESSAGE
+        )
+    } else {
+        String::from(
+            "[harness: recovery] Your turn answering the message below failed, so nothing was sent \
          for it. This turn leaves the chat's stored history out, in case something in it caused \
          the failure; what you say now is added back to it.\n\n",
-    );
+        )
+    };
     brief.push_str(&format!("What failed: {detail}\n"));
     if streak > 1 {
         brief.push_str(&format!(
@@ -713,20 +737,26 @@ fn recovery_brief(
         }
     }
     if let Some(earlier) = earlier {
-        brief.push_str(
+        brief.push_str(if check_first {
+            "Earlier messages to check, oldest first:\n"
+        } else {
             "Earlier messages in this chat that also went unanswered because turns failed, \
-             oldest first:\n",
-        );
+             oldest first:\n"
+        });
         brief.push_str(earlier);
     }
-    if recent.is_empty() {
+    if recent.is_empty() && !check_first {
         brief.push_str("Nothing you sent in this chat is on record.\n");
-    } else {
+    } else if !recent.is_empty() {
         brief.push_str("What you last sent in this chat, newest first:\n");
         for (at, text) in recent {
             let ago = owed::ago(now_ms, *at);
             brief.push_str(&format!("- {ago}: {}\n", clip(text, RECOVERY_SEND_CHARS)));
         }
+    }
+    if check_first {
+        brief.push_str("Reply NO_REPLY unless you know a question still needs an answer. Do not quote this error in the chat.");
+        return brief;
     }
     brief.push_str(
         "\nIf an item of the stored history is what fails, `chat_history` shows it and removes \
@@ -840,7 +870,7 @@ impl Host {
                 cannot_open: Mutex::new(String::new()),
                 closed: AtomicBool::new(false),
                 recovering: AtomicUsize::new(0),
-                idle: (Mutex::new(()), Condvar::new()),
+                idle: (Mutex::new(HashSet::new()), Condvar::new()),
                 approvals: Mutex::new(HashMap::new()),
                 actions: Mutex::new(HashMap::new()),
                 action_cv: Condvar::new(),
@@ -1009,6 +1039,16 @@ impl Host {
         true
     }
 
+    fn claim_imessage(&self, key: &str) -> Option<SendClaim> {
+        if !lock(&self.inner.idle.0).insert(key.to_string()) {
+            return None;
+        }
+        Some(SendClaim {
+            inner: self.inner.clone(),
+            key: key.into(),
+        })
+    }
+
     /// A turn can resume before iMessage reconnects. Wait for its own journal row,
     /// never for an idle host (the waiting turn may itself be running on the host).
     pub fn wait_for_imessage_recovery(
@@ -1021,26 +1061,24 @@ impl Host {
         let mut announced = false;
         let started = Instant::now();
         let window = Duration::from_millis(self.inner.config.outbound_resend_window_ms);
-        while let Some(row) = self.inner.store.get_side_effect(key)? {
-            if row.status != SideEffectStatus::Attempted {
-                break;
-            }
+        loop {
             if stopping.is_cancelled() || self.inner.closed.load(Ordering::SeqCst) {
                 return Ok(false);
+            }
+            let Some(row) = self.inner.store.get_side_effect(key)? else {
+                return Ok(true);
+            };
+            if row.status != SideEffectStatus::Attempted {
+                break;
             }
             let now = self.now();
             let age = Duration::from_millis(now.saturating_sub(row.attempted_at_ms));
             let remaining = window.saturating_sub(age.max(started.elapsed()));
-            if remaining.is_zero() {
+            let active = guard.contains(key);
+            if remaining.is_zero() && !active {
                 // Never deliver a stale send after the interrupted caller was told to check.
-                if let Err(error) = self.inner.store.quarantine_side_effect(key, now)
-                    && !self
-                        .inner
-                        .store
-                        .get_side_effect(key)?
-                        .is_some_and(|r| r.status == SideEffectStatus::Receipt)
-                {
-                    return Err(error);
+                if !self.inner.store.expire_attempt(key, row.attempts, now)? {
+                    continue;
                 }
                 break;
             }
@@ -1051,7 +1089,14 @@ impl Host {
             // Recovery notifies on completion. As in watch_silence, also notice shutdown
             // within a second when the plugin never connects.
             guard = changed
-                .wait_timeout(guard, remaining.min(Duration::from_secs(1)))
+                .wait_timeout(
+                    guard,
+                    if active {
+                        Duration::from_secs(1)
+                    } else {
+                        remaining.min(Duration::from_secs(1))
+                    },
+                )
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .0;
         }
@@ -1406,6 +1451,10 @@ impl Host {
     /// Stops the host's own replay thread for good and closes every sense connection.
     pub fn shutdown(&self) {
         self.inner.closed.store(true, Ordering::SeqCst);
+        {
+            let _guard = lock(&self.inner.idle.0);
+            self.inner.idle.1.notify_all();
+        }
         self.inner.replays.stop();
         let links: Vec<_> = lock(&self.inner.links).values().cloned().collect();
         for l in links {
@@ -2321,6 +2370,7 @@ impl Host {
             sent: 0,
             notices: 0,
             asked: String::new(),
+            check_imessage: false,
             recovering: false,
             recovery_failed: false,
             refusal_settled: false,
@@ -2429,6 +2479,7 @@ impl Host {
                 // Answered since it was queued.
                 return true;
             }
+            ctx.check_imessage = owed.iter().any(owed::uncertain_imessage);
             let brief = self.take_notes(&ck, &owed) + &self.owed_replay_brief(&owed);
             let session_id = ctx.session_id.clone();
             return self.run_model(ctx, &ck, &session_id, brief, Vec::new());
@@ -2599,6 +2650,7 @@ impl Host {
         let owed = self.owed_here(p, &ctx.job.key);
         text.insert_str(0, &self.take_notes(&ck, &owed));
         if !owed.is_empty() {
+            ctx.check_imessage = owed.iter().any(owed::uncertain_imessage);
             ctx.preface = Some(self.owed_preface(&owed));
         }
         let session_id = ctx.session_id.clone();
@@ -2662,7 +2714,9 @@ impl Host {
         );
         self.close_mailbox(ck, &reply, &cancel, None);
         self.typing(ctx.link, &job.params, TypingState::Stop);
-        let reply = if cancel.is_cancelled() && !matches!(reply, TurnReply::Refused { .. }) {
+        let reply = if cancel.is_cancelled()
+            && !matches!(reply, TurnReply::Refused { .. } | TurnReply::Deferred)
+        {
             // A barge-in retracts the unfinished speech; rest keeps any visible progress.
             stream.buffer.clear();
             TurnReply::Silent
@@ -2771,6 +2825,20 @@ impl Host {
         let stream_id = stream.as_ref().and_then(|s| s.id.clone());
         let sent = reply == TurnReply::Sent;
         match reply {
+            TurnReply::Deferred => {
+                if let Err(error) = self
+                    .inner
+                    .store
+                    .defer_waiting_turn(&ctx.job.key, ctx.attempt)
+                {
+                    self.alert(
+                        "defer_waiting_turn_failed",
+                        &ctx.job.key,
+                        &error.to_string(),
+                    );
+                }
+                false
+            }
             TurnReply::RefusalUnconfirmed => {
                 self.alert(
                     "refusal_retirement_unconfirmed",
@@ -3032,7 +3100,7 @@ impl Host {
         let p = &ctx.job.params;
         let ck = conv_key(&p.transport, &p.conversation_id);
         let recent = self.recent_sends(&p.transport, &p.conversation_id);
-        let (asked, earlier) = self.recovery_owed(ctx);
+        let (asked, earlier, check_first) = self.recovery_owed(ctx);
         let earlier = (!earlier.is_empty()).then(|| self.quote_owed(&earlier));
         let brief = recovery_brief(
             detail,
@@ -3041,6 +3109,7 @@ impl Host {
             earlier.as_deref(),
             &recent,
             self.now(),
+            check_first,
         );
         self.emit(
             "recovery_turn",
@@ -4085,7 +4154,7 @@ impl Host {
         let heard = !cancel.is_cancelled();
         let answers = heard && matches!(reply, TurnReply::Text(_));
         let asks = matches!(reply, TurnReply::NeedsApproval(_));
-        let unconfirmed = matches!(reply, TurnReply::RefusalUnconfirmed);
+        let unconfirmed = matches!(reply, TurnReply::RefusalUnconfirmed | TurnReply::Deferred);
         let closed = lock(&self.inner.convs).get_mut(ck).map(|conv| {
             let written = conv.turn.written_through;
             let said = if heard { conv.turn.absorbed.len() } else { 0 };
@@ -4470,7 +4539,7 @@ impl Host {
                 if !compatible {
                     return false;
                 }
-                self.send_and_settle(link, params, approval, false)
+                self.send_and_settle(link, params, approval, None)
             }
             Ok(SideEffectWithPayloadOutcome::Existing { record, stored }) => {
                 // Replaying a turn reaches the same keys: delivered ones are skipped, uncertain
@@ -4595,7 +4664,7 @@ impl Host {
         link: &SenseLink,
         params: &OutboundParams,
         approval: Option<ApprovalIdentity>,
-        mut recovering: bool,
+        mut retry: Option<u32>,
     ) -> bool {
         let key = params.idempotency_key.as_str();
         // An approval card keeps recovery's own budget: the sweep and reconnects resend it.
@@ -4608,7 +4677,7 @@ impl Host {
         };
         let mut waits = waits.iter();
         loop {
-            let error = match self.send_journaled(link, key, params, approval.clone(), recovering) {
+            let error = match self.send_journaled(link, key, params, approval.clone(), retry) {
                 Ok(()) => return true,
                 Err(e) => e,
             };
@@ -4641,8 +4710,8 @@ impl Host {
                 );
                 std::thread::sleep(Duration::from_millis(wait_ms));
                 let store = &self.inner.store;
-                if store.retry_with_same_key(key, self.now()).is_ok() {
-                    recovering = true;
+                if let Ok(attempt) = store.retry_with_same_key(key, self.now()) {
+                    retry = Some(attempt);
                     continue;
                 }
                 // A reconnect's recovery settled it during the wait, so there is nothing to tell.
@@ -4729,7 +4798,7 @@ impl Host {
         key: &str,
         params: &OutboundParams,
         approval: Option<ApprovalIdentity>,
-        recovering: bool,
+        retry: Option<u32>,
     ) -> Result<(), LinkError> {
         self.inner.runner.sending(&link.sense_id);
         // Past this check a send that fails may still have arrived.
@@ -4740,13 +4809,23 @@ impl Host {
         let host = self.clone();
         let out_key = key.to_string();
         let payload_digest = approval_digest_in_params(params);
-        let method = if recovering && link.sense_id == "imessage" {
+        let recovery = retry.filter(|_| link.sense_id == "imessage");
+        let method = if recovery.is_some() {
             method::RECOVER_OUTBOUND
         } else {
             method::OUTBOUND
         };
         link.request_with_on_ok(method, params, SEND_TIMEOUT, move |v| {
-            let _ = host.inner.store.record_receipt(&out_key, v, host.now());
+            if let Some(attempt) = recovery {
+                if let Err(error) = host.inner.store.record_attempt_receipt(&out_key, attempt, v, host.now()) {
+                    host.alert("outbound_receipt_not_saved", &out_key, &error.to_string());
+                    host.inner.replays.request_sweep();
+                    host.start_replay_thread();
+                    return;
+                }
+            } else {
+                let _ = host.inner.store.record_receipt(&out_key, v, host.now());
+            }
             if let Some(identity) = approval
                 && payload_digest
                     .as_deref()
@@ -5378,6 +5457,15 @@ impl Host {
                 waiting = true;
                 continue;
             }
+            let _claim = if link.sense_id == "imessage" {
+                let Some(claim) = self.claim_imessage(key) else {
+                    waiting = true;
+                    continue;
+                };
+                Some(claim)
+            } else {
+                None
+            };
             match self.may_resend(key) {
                 Say::Act => {}
                 Say::Wait => {
@@ -5400,10 +5488,10 @@ impl Host {
             } else if self
                 .verified_side_effect_retry_pair(key, &rec.digest)
                 .is_some()
-                && store.retry_with_same_key(key, now).is_ok()
+                && let Ok(attempt) = store.retry_with_same_key(key, now)
             {
                 let approval = self.outbound_approval_identity(key, &params);
-                waiting |= !self.send_and_settle(link, &params, approval, true);
+                waiting |= !self.send_and_settle(link, &params, approval, Some(attempt));
             } else {
                 let _ = store.quarantine_side_effect(key, now);
                 self.alert(
@@ -5415,11 +5503,6 @@ impl Host {
         }
         self.inner.replays.end_sweep(requests, waiting);
         if handled > 0 {
-            {
-                let (idle, changed) = &self.inner.idle;
-                let _guard = lock(idle);
-                changed.notify_all();
-            }
             for link in &links {
                 self.replay_owed(&link.sense_id);
             }
@@ -5463,6 +5546,19 @@ impl Host {
                         "no stored payload to resend",
                     );
                     continue;
+                };
+                let claim = if params.transport == "imessage" {
+                    if !self.owns_transport(sense_id, &params.transport) {
+                        continue;
+                    }
+                    let Some(claim) = self.claim_imessage(&eff.idempotency_key) else {
+                        self.inner.replays.request_sweep();
+                        self.start_replay_thread();
+                        continue;
+                    };
+                    Some(claim)
+                } else {
+                    None
                 };
                 match self.may_resend(&eff.idempotency_key) {
                     Say::Done => continue,
@@ -5522,6 +5618,7 @@ impl Host {
                         retries.push(PlannedRetry {
                             key: eff.idempotency_key,
                             expected_digest: eff.digest,
+                            _claim: claim,
                         });
                     }
                     RecoveryDecision::NeedsReconcile | RecoveryDecision::Unknown => {
@@ -5612,9 +5709,9 @@ impl Host {
                 );
                 continue;
             };
-            if store.retry_with_same_key(&retry.key, now).is_ok() {
+            if let Ok(attempt) = store.retry_with_same_key(&retry.key, now) {
                 let approval = self.outbound_approval_identity(&retry.key, &params);
-                self.send_and_settle(link, &params, approval, true);
+                self.send_and_settle(link, &params, approval, Some(attempt));
             }
         }
         for job in replays {
@@ -6132,6 +6229,8 @@ struct Ctx<'a> {
     notices: u32,
     /// What the turn asked the model, quoted to a recovery turn if it fails.
     asked: String,
+    /// Keep the warning if a fresh read during clean recovery loses the owed row.
+    check_imessage: bool,
     /// Whether this is the recovery turn after a failure, which is never itself recovered.
     recovering: bool,
     /// Set when the recovery turn failed too.

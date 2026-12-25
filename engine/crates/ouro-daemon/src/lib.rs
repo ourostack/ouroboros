@@ -5647,6 +5647,10 @@ impl Daemon {
             )
         });
         match ran {
+            Ok(r) if r.status == "in_progress" => {
+                arc.defer_waiting_turn(&key, attempt)?;
+                Ok(r)
+            }
             Ok(r) if r.status == "refused" => Ok(r),
             Ok(r) => {
                 arc.complete_turn(&key)?;
@@ -5906,6 +5910,23 @@ impl Daemon {
         let loaded = self.load_history_with_generation(&req.session)?;
         let mut history = loaded.messages;
         let history_gen = Cell::new(loaded.generation);
+        // All callers (including scheduled and sense turns) have claimed this turn
+        // before reaching here. Do not save an invented unknown result while the
+        // actual attempt is still being reconciled.
+        for send in resume::interrupted_sends(&shared.arc, req, &history)? {
+            if shared
+                .arc
+                .get_side_effect(&send)?
+                .is_some_and(|row| row.status == ouro_arc::SideEffectStatus::Attempted)
+            {
+                let Some(host) = self.sense_host() else {
+                    return Ok(report(key, "in_progress", ""));
+                };
+                if !host.wait_for_imessage_recovery(&send, &self.stopping)? {
+                    return Ok(report(key, "in_progress", ""));
+                }
+            }
+        }
         let cut_off = match resume::find(&shared.arc, req, key, &mut history)? {
             Found::Nothing => None,
             Found::Steps { start, ask } => Some((start, ask)),

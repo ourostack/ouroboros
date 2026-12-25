@@ -87,6 +87,8 @@ pub enum TurnReply {
     Silent,
     /// The turn answered with `send_message` to its own chat, so its final text is not sent.
     Sent,
+    /// Shutdown interrupted a wait for an earlier send. The saved step is still pending.
+    Deferred,
     Refused {
         reason: String,
         already_sent: bool,

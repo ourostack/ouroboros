@@ -329,6 +329,39 @@ fn attempt<'a>(key: &'a str, idem: bool, reconcile: bool) -> SideEffectAttempt<'
     }
 }
 
+#[test]
+fn an_expired_or_replaced_recovery_cannot_publish_a_late_receipt() {
+    let b = bundle();
+    let store = store_in(b.path());
+    let other = store_in(b.path());
+    let key = "tool:send_message:test";
+    store
+        .begin_side_effect(&attempt(key, true, false), 1)
+        .unwrap();
+    let generation = store.retry_with_same_key(key, 2).unwrap();
+    let late = json!({"external_message_id":"late"});
+    other.retry_with_same_key(key, 3).unwrap();
+    assert!(!store.expire_attempt(key, generation, 4).unwrap());
+    assert!(
+        store
+            .record_attempt_receipt(key, generation, &late, 4)
+            .is_err()
+    );
+    assert_eq!(
+        store.get_side_effect(key).unwrap().unwrap().status,
+        SideEffectStatus::Attempted
+    );
+    assert!(other.expire_attempt(key, generation + 1, 5).unwrap());
+    assert!(
+        store
+            .record_attempt_receipt(key, generation + 1, &late, 6)
+            .is_err()
+    );
+    let row = store.get_side_effect(key).unwrap().unwrap();
+    assert_eq!(row.status, SideEffectStatus::Unknown);
+    assert!(row.receipt.is_none());
+}
+
 /// One part of an answer landed and a later one may not have: the message is still owed, and so
 /// is one that joined its turn, until the lost part turns out to have arrived.
 #[test]

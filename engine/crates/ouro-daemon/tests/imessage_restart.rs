@@ -43,6 +43,7 @@ enum Send {
     Tool,
     Startup,
     StartupFile,
+    Shutdown,
     File,
     Files,
 }
@@ -50,7 +51,7 @@ enum Send {
 impl Send {
     fn files(self) -> &'static [(&'static str, &'static str)] {
         match self {
-            Self::Reply | Self::Tool | Self::Startup => &[],
+            Self::Reply | Self::Tool | Self::Startup | Self::Shutdown => &[],
             Self::File | Self::StartupFile => &FILES[..1],
             Self::Files => FILES,
         }
@@ -62,17 +63,26 @@ enum Phase {
     Send(String),
     Recover(String),
     Sweep(String),
+    FailOwed(String),
 }
 
 #[derive(Default)]
 struct Agent {
     answer: Option<String>,
     heard: Mutex<Vec<String>>,
+    fail_owed: bool,
 }
 
 impl TurnRunner for Agent {
     fn run(&self, req: &TurnRequest, _: &mut dyn FnMut(&str)) -> TurnReply {
         self.heard.lock().unwrap().push(req.text.clone());
+        if self.fail_owed && !req.clean_context {
+            return TurnReply::Failed {
+                retryable: false,
+                outage: false,
+                detail: "synthetic replay failure".into(),
+            };
+        }
         self.answer
             .clone()
             .map_or(TurnReply::Silent, TurnReply::Text)
@@ -245,8 +255,11 @@ fn check_interrupted_tool(root: &Path, host: &Host, confirmed: Option<&str>) {
     );
 }
 
-fn recover(root: &Path, port: u16, send: Send, key: &str, sweep: bool) {
-    let agent = Arc::new(Agent::default());
+fn recover(root: &Path, port: u16, send: Send, key: &str, sweep: bool, fail_owed: bool) {
+    let agent = Arc::new(Agent {
+        fail_owed,
+        ..Agent::default()
+    });
     let log = Arc::new(MemorySink::default());
     let connected = root.join("sweep.ouro");
     let host = new_host(
@@ -254,7 +267,7 @@ fn recover(root: &Path, port: u16, send: Send, key: &str, sweep: bool) {
         agent.clone(),
         log.clone(),
     );
-    let startup = matches!(send, Send::Startup | Send::StartupFile).then(|| {
+    let startup = matches!(send, Send::Startup | Send::StartupFile | Send::Shutdown).then(|| {
         let daemon = Arc::new(daemon(root, &host));
         let model = Arc::new(ScriptedModel::new(Box::new(|_, _| {
             Ok(vec![
@@ -287,8 +300,48 @@ fn recover(root: &Path, port: u16, send: Send, key: &str, sweep: bool) {
             std::thread::sleep(POLL);
         }
         assert_eq!(model.call_count(), 0);
+        let competing = server
+            .client()
+            .with_turn_timeout(WAIT)
+            .post_message(
+                "trip",
+                &json!({"message":"Send the update.", "inbound_key":"mcp-v1:trip:1"}),
+            )
+            .unwrap();
+        assert_eq!(competing["status"], "in_progress", "{competing}");
+        assert_eq!(model.call_count(), 0);
         (daemon, model, server)
     });
+    if send == Send::Shutdown {
+        let (_, model, mut server) = startup.unwrap();
+        server.shutdown();
+        let deadline = Instant::now() + WAIT;
+        loop {
+            let turn = host.store().turn_attempt("mcp-v1:trip:1").unwrap().unwrap();
+            if turn.status == ouro_arc::TurnStatus::Pending {
+                assert_eq!(turn.attempts, 1);
+                assert!(turn.last_error.is_none());
+                break;
+            }
+            assert!(Instant::now() < deadline, "{turn:?}");
+            std::thread::sleep(POLL);
+        }
+        assert_eq!(model.call_count(), 0);
+        assert_eq!(
+            host.store().get_side_effect(key).unwrap().unwrap().status,
+            SideEffectStatus::Attempted
+        );
+        let saved = host.store().session_history_blob("trip").unwrap().unwrap();
+        let history: Vec<Message> = serde_json::from_str(&saved).unwrap();
+        assert!(history.last().is_some_and(Message::has_tool_use), "{saved}");
+        assert!(
+            !history.iter().flat_map(|m| &m.content).any(
+                |b| matches!(b, Block::ToolResult { tool_use_id, .. } if tool_use_id == "share")
+            ),
+            "{saved}"
+        );
+        return;
+    }
     let sense = connect(root, port, &host);
     if sweep {
         // Move the actual attempt into an already connected host so the handshake
@@ -341,21 +394,29 @@ fn recover(root: &Path, port: u16, send: Send, key: &str, sweep: bool) {
     };
     let heard = agent.heard.lock().unwrap().clone();
     if send == Send::Reply && confirmed.is_none() {
-        assert_eq!(heard.len(), 1, "{heard:?}");
-        assert!(
-            heard[0].contains("may not have") && heard[0].contains(QUESTION),
-            "{heard:?}"
-        );
-        assert!(
-            heard[0].contains("Check the chat") && heard[0].contains("Do not resend"),
-            "{heard:?}"
-        );
-        for unsafe_advice in [
-            "say it again",
-            "answer them now",
-            "Answering is the default",
-        ] {
-            assert!(!heard[0].contains(unsafe_advice), "{heard:?}");
+        assert_eq!(heard.len(), if fail_owed { 2 } else { 1 }, "{heard:?}");
+        for prompt in &heard {
+            assert!(
+                prompt.contains("may not have") && prompt.contains(QUESTION),
+                "{prompt}"
+            );
+            assert!(
+                prompt.contains("Check the chat") && prompt.contains("Do not resend"),
+                "{prompt}"
+            );
+            for unsafe_advice in [
+                "say it again",
+                "answer them now",
+                "Answering is the default",
+                "nothing was sent",
+                "Now answer them",
+                "answering is the default",
+            ] {
+                assert!(!prompt.contains(unsafe_advice), "{prompt}");
+            }
+        }
+        if fail_owed {
+            assert!(heard[1].contains("synthetic replay failure"), "{heard:?}");
         }
     } else {
         assert!(heard.is_empty(), "unexpected wake: {heard:?}");
@@ -412,8 +473,9 @@ fn participant() {
     }
     let text = match phase {
         Phase::Send(text) => text,
-        Phase::Recover(key) => return recover(&root, port, send, &key, false),
-        Phase::Sweep(key) => return recover(&root, port, send, &key, true),
+        Phase::Recover(key) => return recover(&root, port, send, &key, false, false),
+        Phase::Sweep(key) => return recover(&root, port, send, &key, true, false),
+        Phase::FailOwed(key) => return recover(&root, port, send, &key, false, true),
     };
     let agent = Arc::new(Agent {
         answer: Some(text.clone()),
@@ -452,6 +514,7 @@ enum History {
     Competing,
     Legacy,
     MissingLast,
+    FailOwed,
     Offline,
     Stalled,
     TwoMatches,
@@ -530,7 +593,7 @@ impl Chat {
             History::Legacy => return (200, json!([])),
             History::Stalled => unreachable!("held before the read is answered"),
             History::Offline => return (503, Value::Null),
-            History::MissingLast => {
+            History::MissingLast | History::FailOwed => {
                 let hidden = rows.pop().unwrap();
                 if let Some(earlier) = rows.last_mut() {
                     // The two identical bubbles share a timestamp; only the GUID distinguishes them.
@@ -757,6 +820,8 @@ fn restart(text: &str, send: Send, stop_at: usize, view: History) -> Recovery {
         std::fs::create_dir(&connected).unwrap();
         std::fs::write(connected.join(".gitignore"), "state/\n").unwrap();
         (Phase::Sweep(key.into()), connected.as_path())
+    } else if matches!(view, History::FailOwed) {
+        (Phase::FailOwed(key.into()), root)
     } else {
         (Phase::Recover(key.into()), root)
     };
@@ -779,7 +844,9 @@ fn restart(text: &str, send: Send, stop_at: usize, view: History) -> Recovery {
             held.push(pending);
         }
     };
-    if !matches!(view, History::Legacy) {
+    if send == Send::Shutdown {
+        assert!(chat.reads_after.is_empty());
+    } else if !matches!(view, History::Legacy) {
         assert_eq!(
             chat.reads_after.first(),
             Some(&stop_at),
@@ -807,7 +874,11 @@ fn restart(text: &str, send: Send, stop_at: usize, view: History) -> Recovery {
         .get_side_effect(key)
         .unwrap()
         .unwrap();
-    assert_eq!(row.attempts, 2, "the host recovered the original key once");
+    assert_eq!(
+        row.attempts,
+        if send == Send::Shutdown { 1 } else { 2 },
+        "unexpected recovery count"
+    );
     Recovery {
         posts: chat.posts,
         row,
@@ -827,6 +898,20 @@ impl Recovery {
         assert_eq!(self.row.status, SideEffectStatus::Unknown);
         assert!(self.row.receipt.is_none());
     }
+}
+
+#[test]
+fn shutdown_during_a_claimed_recovery_leaves_the_original_tool_pending() {
+    let pending = restart("Meet at noon.", Send::Shutdown, 1, History::Actual);
+    assert_eq!(pending.posts, ["Meet at noon."]);
+    assert_eq!(pending.row.status, SideEffectStatus::Attempted);
+}
+
+#[test]
+fn a_failed_owed_replay_still_warns_the_clean_turn_not_to_send_again() {
+    let unknown = restart("Meet at noon.", Send::Reply, 1, History::FailOwed);
+    assert_eq!(unknown.posts, ["Meet at noon."]);
+    unknown.uncertain();
 }
 
 #[test]
