@@ -146,7 +146,7 @@ enum IngressApprovalContext {
 struct PlannedRetry {
     key: String,
     expected_digest: String,
-    _claim: Option<SendClaim>,
+    attempt: u32,
 }
 
 #[derive(Clone)]
@@ -5390,14 +5390,17 @@ impl Host {
         if rec.status != SideEffectStatus::Attempted || rec.digest.is_empty() {
             return None;
         }
-        if !ct_eq_bytes(rec.digest.as_bytes(), expected_digest.as_bytes()) {
-            return None;
-        }
-        let stored_digest = digest_of(&stored.payload);
-        if !ct_eq_bytes(rec.digest.as_bytes(), stored_digest.as_bytes()) {
-            return None;
-        }
-        Some(stored)
+        Self::retry_matches(&rec, &stored, expected_digest).then_some(stored)
+    }
+
+    fn retry_matches(
+        rec: &SideEffectRecord,
+        stored: &StoredSideEffectPayload,
+        expected: &str,
+    ) -> bool {
+        !expected.is_empty()
+            && ct_eq_bytes(rec.digest.as_bytes(), expected.as_bytes())
+            && ct_eq_bytes(rec.digest.as_bytes(), digest_of(&stored.payload).as_bytes())
     }
 
     /// Why an unconfirmed send must not go out again on its own, if it must not: it kept
@@ -5419,6 +5422,85 @@ impl Host {
         } else {
             None
         }
+    }
+
+    /// A plan is not a claim. The preceding request may have used the rest of this
+    /// send's window, or another pass may have claimed or settled it in the meantime.
+    fn recover_imessage(&self, link: &SenseLink, key: &str, attempt: u32, digest: &str) -> bool {
+        let Some(_claim) = self.claim_imessage(key) else {
+            return false;
+        };
+        let store = &self.inner.store;
+        let Ok((Some(current), Some(stored))) = store.get_side_effect_and_payload(key) else {
+            self.alert(
+                "outbound_unknown",
+                key,
+                "could not read the pending iMessage",
+            );
+            return false;
+        };
+        if current.status != SideEffectStatus::Attempted {
+            return true;
+        }
+        if current.attempts != attempt {
+            return false;
+        }
+        if !Self::retry_matches(&current, &stored, digest) {
+            self.alert(
+                "outbound_digest_mismatch",
+                key,
+                "the pending iMessage changed; not resending",
+            );
+            return matches!(store.expire_attempt(key, attempt, self.now()), Ok(true));
+        }
+        let plain = matches!(stored.kind, SideEffectPayloadKind::NonApproval)
+            && !payload_carries_approval_digest(&stored.payload);
+        let Ok(params) = serde_json::from_value::<OutboundParams>(stored.payload) else {
+            self.alert(
+                "outbound_unknown",
+                key,
+                "could not read the pending iMessage payload",
+            );
+            return false;
+        };
+        if params.idempotency_key != key || !self.owns_transport(&link.sense_id, &params.transport)
+        {
+            self.alert(
+                "outbound_digest_mismatch",
+                key,
+                "the pending iMessage belongs to another send",
+            );
+            return matches!(store.expire_attempt(key, attempt, self.now()), Ok(true));
+        }
+        match self.may_resend(key) {
+            Say::Done => return true,
+            Say::Wait => return false,
+            Say::Act => {}
+        }
+        let approval = self.outbound_approval_identity(key, &params);
+        let now = self.now();
+        let why = if !current.supports_idempotency {
+            Some("the sense cannot confirm a resend")
+        } else if plain
+            && now.saturating_sub(current.attempted_at_ms)
+                >= self.inner.config.outbound_resend_window_ms
+        {
+            Some("a send was never confirmed and is too old to resend")
+        } else {
+            self.too_late_to_resend(&current, now)
+        };
+        if let Some(why) = why {
+            if !matches!(store.expire_attempt(key, attempt, now), Ok(true)) {
+                return false;
+            }
+            self.alert("outbound_unknown", key, why);
+            self.tell_agent(&params, why);
+            return true;
+        }
+        let Ok(next) = store.retry_planned_attempt(key, attempt, now) else {
+            return false;
+        };
+        self.send_and_settle(link, &params, approval, Some(next))
     }
 
     /// Settles answers left `attempted` while their sense stayed connected: a send that timed
@@ -5459,15 +5541,11 @@ impl Host {
                 waiting = true;
                 continue;
             }
-            let _claim = if link.sense_id == "imessage" {
-                let Some(claim) = self.claim_imessage(key) else {
-                    waiting = true;
-                    continue;
-                };
-                Some(claim)
-            } else {
-                None
-            };
+            if link.sense_id == "imessage" {
+                handled += 1;
+                waiting |= !self.recover_imessage(link, key, rec.attempts, &rec.digest);
+                continue;
+            }
             match self.may_resend(key) {
                 Say::Act => {}
                 Say::Wait => {
@@ -5549,19 +5627,25 @@ impl Host {
                     );
                     continue;
                 };
-                let claim = if params.transport == "imessage" {
-                    if !self.owns_transport(sense_id, &params.transport) {
-                        continue;
+                if params.transport == "imessage"
+                    && !self.owns_transport(sense_id, &params.transport)
+                {
+                    continue;
+                }
+                if sense_id == "imessage" && matches!(eff.decision, RecoveryDecision::RetrySameKey)
+                {
+                    if self.owns_transport(sense_id, &params.transport)
+                        && let Some(rec) = journal
+                        && rec.status == SideEffectStatus::Attempted
+                    {
+                        retries.push(PlannedRetry {
+                            key: eff.idempotency_key,
+                            expected_digest: eff.digest,
+                            attempt: rec.attempts,
+                        });
                     }
-                    let Some(claim) = self.claim_imessage(&eff.idempotency_key) else {
-                        self.inner.replays.request_sweep();
-                        self.start_replay_thread();
-                        continue;
-                    };
-                    Some(claim)
-                } else {
-                    None
-                };
+                    continue;
+                }
                 match self.may_resend(&eff.idempotency_key) {
                     Say::Done => continue,
                     // The sweep looks again.
@@ -5603,12 +5687,7 @@ impl Host {
                             self.tell_agent(&params, why);
                             continue;
                         }
-                        let stored_digest = digest_of(&stored.payload);
-                        let digest_ok = !eff.digest.is_empty()
-                            && !rec.digest.is_empty()
-                            && ct_eq_bytes(rec.digest.as_bytes(), eff.digest.as_bytes())
-                            && ct_eq_bytes(rec.digest.as_bytes(), stored_digest.as_bytes());
-                        if !digest_ok {
+                        if !Self::retry_matches(rec, &stored, &eff.digest) {
                             let _ = store.quarantine_side_effect(&eff.idempotency_key, now);
                             self.alert(
                                 "outbound_digest_mismatch",
@@ -5620,7 +5699,7 @@ impl Host {
                         retries.push(PlannedRetry {
                             key: eff.idempotency_key,
                             expected_digest: eff.digest,
-                            _claim: claim,
+                            attempt: rec.attempts,
                         });
                     }
                     RecoveryDecision::NeedsReconcile | RecoveryDecision::Unknown => {
@@ -5681,6 +5760,13 @@ impl Host {
         let store = &self.inner.store;
         let now = self.now();
         for retry in retries {
+            if link.sense_id == "imessage" {
+                if !self.recover_imessage(link, &retry.key, retry.attempt, &retry.expected_digest) {
+                    self.inner.replays.request_sweep();
+                    self.start_replay_thread();
+                }
+                continue;
+            }
             let Some(stored) =
                 self.verified_side_effect_retry_pair(&retry.key, &retry.expected_digest)
             else {

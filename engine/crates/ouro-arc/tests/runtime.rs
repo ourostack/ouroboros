@@ -341,6 +341,7 @@ fn an_expired_or_replaced_recovery_cannot_publish_a_late_receipt() {
     let generation = store.retry_with_same_key(key, 2).unwrap();
     let late = json!({"external_message_id":"late"});
     other.retry_with_same_key(key, 3).unwrap();
+    assert!(store.retry_planned_attempt(key, generation, 4).is_err());
     assert!(!store.expire_attempt(key, generation, 4).unwrap());
     assert!(
         store
