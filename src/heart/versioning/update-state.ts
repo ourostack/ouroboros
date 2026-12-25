@@ -17,7 +17,7 @@ export type SelfUpdateOutcome =
   | "install-failed"
   | "rejected"
   | "rolled-back"
-  /** Installed, but memory stayed too low to restart the daemon on it; the next pass tries again. */
+  /** The release isn't served yet or memory stayed too low for a restart. The next pass tries again. */
   | "deferred"
 
 export interface SelfUpdateState {

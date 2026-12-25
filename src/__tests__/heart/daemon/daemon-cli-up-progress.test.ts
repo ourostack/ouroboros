@@ -3,6 +3,7 @@ import * as fs from "fs"
 import * as os from "os"
 import * as path from "path"
 import { emitNervesEvent } from "../../../nerves/runtime"
+import { commandFailure, installRelease } from "../../../heart/versioning/release-sources"
 
 // Hoisted mocks
 const mocks = vi.hoisted(() => ({
@@ -255,6 +256,31 @@ describe("ouro up: UpProgress integration", () => {
     await runOuroCli(["up"], deps)
 
     expect(mocks.upProgressCompletePhase).toHaveBeenCalledWith("update check", line)
+  })
+
+  const tarball404 = "npm error code E404\nnpm error 404 GET https://example.test/cli.tgz\nnpm error 404\nnpm error 404 Not found\nnpm error See log"
+  it.each([
+    [tarball404, tarball404, "not serving it yet"],
+    ["npm error code ETARGET", "npm error code EACCES", "EACCES"],
+  ])("uses every install source's verdict in the update check line (%#)", async (mirror, direct, expected) => {
+    mocks.upProgressCompletePhase.mockClear()
+    const cliHome = fs.mkdtempSync(path.join(os.tmpdir(), "ouro-install-"))
+    const deps = makeDeps({
+      checkForCliUpdate: async () => ({ available: true, latestVersion: "0.1.0-alpha.90" }),
+      getCurrentCliVersion: () => "0.1.0-alpha.80",
+      installCliVersion: async (version) => {
+        await installRelease(version, { latestVersion: version, answers: [] }, cliHome, {
+          execFile: async (command, args, { timeoutMs }) => {
+            const stderr = args.includes("--registry") ? direct : mirror
+            throw new Error(commandFailure(command, args, { message: "Command failed" }, stderr, timeoutMs))
+          },
+        })
+      },
+    })
+
+    await runOuroCli(["up"], deps)
+
+    expect(mocks.upProgressCompletePhase).toHaveBeenCalledWith("update check", expect.stringContaining(expected))
   })
 
   it("says the check was incomplete when a source did not answer and the others are older", async () => {

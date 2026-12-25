@@ -86,7 +86,7 @@ import {
 import { getDefaultModelForProvider, getProviderModelMismatchMessage } from "../provider-models"
 import { getOuroCliHome, buildChangelogCommand, compareCliVersions } from "../versioning/ouro-version-manager"
 import type { VersionIntent } from "../versioning/version-intent"
-import { isTarballNotServedYet } from "../versioning/self-update"
+import { isTarballNotServedYet, ReleaseInstallError } from "../versioning/release-sources"
 import { CLI_UPDATE_CHECK_TIMEOUT_MS, type CheckForUpdateResult } from "../versioning/update-checker"
 import { syncNow } from "../sync"
 import type { SyncConfig } from "../config"
@@ -377,13 +377,18 @@ function isRsvpCliCommand(command: OuroCliCommand): command is RsvpCliCommand {
   return RSVP_CLI_KINDS.has(command.kind as RsvpCliCommand["kind"])
 }
 
-function summarizeCliUpdateCheckStatus(error: string, timedOut = false): string {
-  const normalized = error.trim().toLowerCase()
+function summarizeCliUpdateCheckStatus(error: unknown, timedOut = false): string {
+  const text = error instanceof Error ? error.message : String(error)
+  const normalized = text.trim().toLowerCase()
   if (normalized.startsWith("could not install ")) {
-    const firstLine = error.trim().split("\n")[0]
-    return isTarballNotServedYet(error)
-      ? `skipped; ${firstLine.replace(/:.*$/, "")}: npm lists it but is not serving it yet, so the next run tries again`
-      : `skipped; ${firstLine.slice(0, 160)}`
+    const firstLine = text.trim().split("\n")[0]
+    const install = error instanceof Error && error.cause instanceof ReleaseInstallError ? error.cause : undefined
+    const prefix = firstLine.replace(/:.*$/, "")
+    if (install?.notServedYet ?? isTarballNotServedYet(text)) {
+      return `skipped; ${prefix}: npm lists it but is not serving it yet, so the next run tries again`
+    }
+    const reason = install?.firstHardFailure ? `${prefix}: ${install.firstHardFailure}` : firstLine
+    return `skipped; ${reason.slice(0, 160)}`
   }
   if (timedOut || normalized.includes("timed out") || normalized.includes("abort")) {
     return "skipped; registry did not answer"
@@ -8895,7 +8900,7 @@ export async function runOuroCli(args: string[], deps: OuroCliDeps = createDefau
               await deps.installCliVersion!(targetVersion)
             } catch (installError) {
               const said = installError instanceof Error ? installError.message : String(installError)
-              throw new Error(`could not install ${targetVersion}: ${said}`)
+              throw new Error(`could not install ${targetVersion}: ${said}`, { cause: installError })
             }
             const validation = deps.validateCliVersionForActivation?.(targetVersion)
             if (validation && !validation.ok) {
@@ -8918,9 +8923,7 @@ export async function runOuroCli(args: string[], deps: OuroCliDeps = createDefau
         }
       /* v8 ignore start -- update check error: tested via daemon-cli-update-flow.test.ts @preserve */
       } catch (error) {
-        updateCheckStatus = summarizeCliUpdateCheckStatus(
-          error instanceof Error ? error.message : String(error),
-        )
+        updateCheckStatus = summarizeCliUpdateCheckStatus(error)
         emitNervesEvent({
           level: "warn",
           component: "daemon",

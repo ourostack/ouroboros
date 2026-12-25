@@ -3,6 +3,7 @@ import { createHash } from "crypto"
 import * as fs from "fs"
 import * as os from "os"
 import * as path from "path"
+import { stripVTControlCharacters } from "node:util"
 import { emitNervesEvent } from "../../nerves/runtime"
 import { readHostSelfUpdateConfig } from "./host-self-update"
 import { compareCliVersions } from "./ouro-version-manager"
@@ -177,12 +178,36 @@ export function githubTarballName(version: string): string {
   return `ouro.bot-cli-${version}.tgz`
 }
 
+/** npm lists a version before it serves its tarball: ETARGET, or a 404 on that tarball's URL. */
+export function isTarballNotServedYet(output: string): boolean {
+  const text = stripVTControlCharacters(output)
+  return /\bETARGET\b/.test(text) || (/\bE404\b/.test(text) && /\.tgz\b/.test(text))
+}
+
+interface InstallFailure {
+  detail: string
+  notServedYet: boolean
+}
+
+export class ReleaseInstallError extends Error {
+  readonly failures: string[]
+  readonly firstHardFailure?: string
+  readonly notServedYet: boolean
+
+  constructor(version: string, attempts: InstallFailure[]) {
+    const failures = attempts.map((attempt) => attempt.detail)
+    super(`could not install ${version} from any source (${failures.join("; ")})`)
+    this.failures = failures
+    this.firstHardFailure = attempts.find((attempt) => !attempt.notServedYet)?.detail
+    this.notServedYet = attempts.length > 0 && this.firstHardFailure === undefined
+  }
+}
+
 /** A failed command's code and path lines, which name what failed (npm EEXIST names the file), then its last lines. */
 export function failureTail(output: string): string {
-  // eslint-disable-next-line no-control-regex -- strips ANSI escape sequences
-  const text = output.replace(/\x1b\[[0-9;?]*[ -/]*[@-~]/g, "")
+  const text = stripVTControlCharacters(output)
   const lines = text.split("\n").map((line) => line.trim()).filter((line) => line !== "" && !/^npm warn\b/i.test(line))
-  const kept = new Set([...lines.filter((line) => /^npm error (code|path) /.test(line)), ...lines.slice(-3)])
+  const kept = new Set([...lines.filter((line) => /^(?:npm \S+ failed: )?npm error (code|path) /.test(line)), ...lines.slice(-3)])
   return (lines.length === 0 ? text.split("\n")[0] : [...kept].join(" | ")).slice(0, 400)
 }
 
@@ -482,7 +507,7 @@ export async function installRelease(
     ...(github ? [["github", [github.tarballUrl as string]] as [ReleaseSourceName, string[]]] : []),
     ["npmjs", [`${CLI_PACKAGE}@${version}`, "--registry", NPMJS_REGISTRY]],
   ]
-  const failures: string[] = []
+  const failures: InstallFailure[] = []
   for (const [source, spec] of attempts.filter(([source]) => !deps.githubOnly || source === "github")) {
     const folder = fs.mkdtempSync(path.join(staging, `${version}-`))
     // A small machine keeps none of npm's downloads: they came to 137 MB on a KVM with 973 MB of storage.
@@ -501,11 +526,13 @@ export async function installRelease(
       })
       return finish(folder, source, false)
     } catch (error) {
-      failures.push(`${source}: ${failureTail(message(error))}`)
+      const text = message(error)
+      // npm often names the missing tarball only in a line the diagnostic drops.
+      failures.push({ notServedYet: isTarballNotServedYet(text), detail: `${source}: ${failureTail(text)}` })
     } finally {
       fs.rmSync(folder, { recursive: true, force: true })
       fs.rmSync(downloads, { recursive: true, force: true })
     }
   }
-  throw Object.assign(new Error(`could not install ${version} from any source (${failures.join("; ")})`), { failures })
+  throw new ReleaseInstallError(version, failures)
 }
