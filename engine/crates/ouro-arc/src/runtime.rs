@@ -546,6 +546,44 @@ impl ArcStore {
         })
     }
 
+    /// Link a saved tool call to its actual journal key before dispatch. A second writer
+    /// cannot replace the association, even if the staged file at the same path changed.
+    pub fn bind_send(&self, call: &str, send: &str) -> Result<()> {
+        let key = format!("send_call:{call}");
+        self.transaction(|tx| {
+            let body = serde_json::to_string(send)?;
+            tx.conn().execute(
+                "INSERT INTO runtime_blobs (key,body) VALUES (?1,?2) ON CONFLICT(key) DO NOTHING",
+                params![key, body],
+            )?;
+            let saved: String = tx.conn().query_row(
+                "SELECT body FROM runtime_blobs WHERE key=?1",
+                [&key],
+                |r| r.get(0),
+            )?;
+            if saved != body {
+                return Err(ArcError::DigestMismatch { key });
+            }
+            Ok(())
+        })
+    }
+
+    pub fn bound_send(&self, call: &str) -> Result<Option<String>> {
+        self.read_transaction(|tx| {
+            let saved: Option<String> = tx
+                .conn()
+                .query_row(
+                    "SELECT body FROM runtime_blobs WHERE key=?1",
+                    [format!("send_call:{call}")],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            saved
+                .map(|s| serde_json::from_str(&s).map_err(Into::into))
+                .transpose()
+        })
+    }
+
     /// Reads the latest authoritative (`authoritative = 1`) session history JSON blob persisted
     /// in SQLite (`runtime_blobs`) for `session_id`, if any. Returns `Ok(None)` when no row
     /// exists or when only an unreconciled legacy (`authoritative = 0`) row exists.

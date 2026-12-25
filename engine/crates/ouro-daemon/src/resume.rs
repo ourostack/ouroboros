@@ -139,7 +139,14 @@ pub(crate) fn find(
         let mut results = Vec::new();
         for (id, name, input) in calls {
             let receipt = match name {
-                "send_message" => tools::sent_receipt(store, &req.session, id, input)?,
+                "send_message" => tools::sent_receipt(
+                    store,
+                    &req.session,
+                    key,
+                    history[at].id.as_deref(),
+                    id,
+                    input,
+                )?,
                 "rest" => store
                     .get_side_effect(&format!("rest:{key}"))?
                     .and_then(|row| row.receipt)
@@ -314,6 +321,38 @@ mod tests {
             assert_eq!(result.contains(OUTCOME_UNKNOWN), !sent, "{result}");
         }
         assert!(delivered(&[], "k").is_empty());
+    }
+
+    #[test]
+    fn an_identical_call_in_another_step_cannot_borrow_an_imessage_receipt() {
+        let (_dir, store) = store();
+        let send = json!({"sense":"imessage","conversation_id":"sam","text":"Here"});
+        let old = tools::sent_key("desk", "call_0", &send).unwrap();
+        store
+            .begin_side_effect(
+                &SideEffectAttempt {
+                    idempotency_key: &old,
+                    action: "sense.outbound",
+                    digest: "d",
+                    supports_idempotency: true,
+                    can_reconcile: false,
+                },
+                1,
+            )
+            .unwrap();
+        store
+            .record_receipt(&old, &json!({"external_message_id":"earlier"}), 2)
+            .unwrap();
+        let mut history = vec![
+            opening("book it", "k"),
+            call("call_0", "send_message", send).with_id("step_new"),
+        ];
+        assert!(matches!(found(&store, &mut history), Found::Steps { .. }));
+        assert!(delivered(&history, "k").is_empty());
+        assert_eq!(
+            history[2].content,
+            [ContentBlock::tool_result("call_0", OUTCOME_UNKNOWN, true)]
+        );
     }
 
     #[test]
