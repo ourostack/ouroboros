@@ -82,6 +82,12 @@ use decisions::{
 };
 
 const SEND_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// How long to wait for a message's receipt. A sense may upload its `files` one at a time.
+fn receipt_timeout(files: usize) -> Duration {
+    SEND_TIMEOUT * u32::try_from(files.max(1)).unwrap_or(u32::MAX)
+}
+
 /// A reply held while someone on the call is talking is offered again every second for a
 /// minute, so it plays in the first pause instead of after the line has gone quiet, or hung up.
 const CALL_RETRY_MS: [u64; 60] = [1_000; 60];
@@ -4931,7 +4937,7 @@ impl Host {
         } else {
             method::OUTBOUND
         };
-        link.request_with_on_ok(method, params, SEND_TIMEOUT, move |v| {
+        link.request_with_on_ok(method, params, receipt_timeout(params.attachments.len()), move |v| {
             if let Some(attempt) = recovery {
                 if let Err(error) = host.inner.store.record_attempt_receipt(&out_key, attempt, v, host.now()) {
                     host.alert("outbound_receipt_not_saved", &out_key, &error.to_string());
@@ -5431,7 +5437,8 @@ impl Host {
             ],
         );
         self.inner.runner.sending(sense_id);
-        match link.request(method::OUTBOUND, params, SEND_TIMEOUT) {
+        let patience = receipt_timeout(params.attachments.len());
+        match link.request(method::OUTBOUND, params, patience) {
             Ok(v) => {
                 let _ = store.record_receipt(idempotency_key, &v, self.now());
                 let msg_id = receipt_message_id(&v, idempotency_key);
@@ -5628,7 +5635,6 @@ impl Host {
         let store = &self.inner.store;
         let now = self.now();
         let longest_wait = self.inner.config.outbound_retry_ms.iter().max().copied();
-        let in_flight_ms = 2 * SEND_TIMEOUT.as_millis() as u64 + longest_wait.unwrap_or(0);
         let Ok(rows) = store.list_side_effects(Some(SideEffectStatus::Attempted)) else {
             return 0;
         };
@@ -5649,6 +5655,8 @@ impl Host {
                 continue;
             };
             // Still in flight, or a reconnect's recovery is settling it: look again next tick.
+            let patience = receipt_timeout(params.attachments.len());
+            let in_flight_ms = 2 * patience.as_millis() as u64 + longest_wait.unwrap_or(0);
             if now.saturating_sub(rec.attempted_at_ms) < in_flight_ms
                 || self.inner.recovering.load(Ordering::SeqCst) > 0
             {
@@ -6757,6 +6765,12 @@ pub(crate) fn tenant_of(p: &InboundParams) -> Option<&str> {
 #[cfg(test)]
 mod card_tests {
     use super::*;
+
+    #[test]
+    fn a_message_gets_a_sends_time_for_each_file() {
+        assert_eq!(receipt_timeout(0), SEND_TIMEOUT);
+        assert_eq!(receipt_timeout(12), SEND_TIMEOUT * 12);
+    }
 
     #[test]
     fn a_card_shows_the_arguments_as_they_are() {

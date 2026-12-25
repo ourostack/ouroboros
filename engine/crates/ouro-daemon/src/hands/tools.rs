@@ -161,9 +161,6 @@ fn required_str<'v>(input: &'v Value, key: &str) -> Result<&'v str, String> {
         .ok_or_else(|| format!("`{key}` is required"))
 }
 
-/// Most files one `send_message` call attaches.
-const MAX_ATTACHMENTS: usize = 10;
-
 const ALREADY_HANDED: &str = "already handed over by this same call; don't resend it";
 
 /// What `send_message` says of a message the turn running in that chat was given to say.
@@ -1997,7 +1994,7 @@ impl ToolExecutor for DaemonTools {
             .with_effect(Effect::Write, false),
             ToolDescriptor::new(
                 "send_message",
-                "Send a message through a sense connected on this machine or another of yours. Another one takes up to 4 minutes (7 with files), and its receipt says `via`. Files go before the text, by absolute path: images, PDF, plain text, audio or MP4, up to 25 MiB each and 10 per message. `in_reply_to` answers in a thread. In the chat you are answering it replaces your final text, so send the answer with it. A repeat within 10 minutes is pointed out first; the same call again sends it. From another session, text alone to a chat with a running turn goes out in or right after that turn (receipt `handed`).",
+                "Send a message through a sense connected on this machine or another of yours. Another one takes up to 4 minutes (7 with files), and its receipt says `via`. Files go before the text, by absolute path: images, PDF, plain text, audio or MP4, up to 25 MiB each. `in_reply_to` answers in a thread. In the chat you are answering it replaces your final text, so send the answer with it. A repeat within 10 minutes is pointed out first; the same call again sends it. From another session, text alone to a chat with a running turn goes out in or right after that turn (receipt `handed`).",
                 json!({
                     "type": "object",
                     "required": ["sense", "conversation_id"],
@@ -2008,7 +2005,6 @@ impl ToolExecutor for DaemonTools {
                         "text": {"type": "string", "description": "Outbound message text to deliver; a caption when files are attached. Required unless `attachments` names a file."},
                         "attachments": {
                             "type": "array",
-                            "maxItems": MAX_ATTACHMENTS,
                             "description": "Files to send before the text, each by absolute path (Family trust).",
                             "items": {
                                 "type": "object",
@@ -2546,12 +2542,6 @@ fn outbound_files(value: &Value) -> Result<Vec<OutboundFile>, String> {
             );
         }
     };
-    if items.len() > MAX_ATTACHMENTS {
-        return Err(format!(
-            "`attachments` lists {} files; send at most {MAX_ATTACHMENTS} per message",
-            items.len()
-        ));
-    }
     let optional = |item: &Value, key: &str| -> Result<Option<String>, String> {
         match &item[key] {
             Value::Null => Ok(None),

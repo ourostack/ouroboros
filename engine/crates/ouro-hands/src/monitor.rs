@@ -17,9 +17,6 @@ use ouro_core::{OsRng, ToolContext, Trust, random_hex};
 use serde_json::{Value, json};
 
 const DEFAULT_EXPIRES_MINUTES: u64 = 24 * 60;
-const MAX_EXPIRES_MINUTES: u64 = 30 * 24 * 60;
-const MAX_WAKES: u64 = 100;
-const MAX_DEBOUNCE_SECONDS: u64 = 3_600;
 
 /// What `shell`'s `wake_on`, or `schedule_task`'s `on_event`, asks for.
 pub struct Request {
@@ -41,13 +38,13 @@ fn text<'a>(input: &'a Value, key: &str) -> Option<&'a str> {
         .filter(|s| !s.is_empty())
 }
 
-fn number(input: &Value, key: &str, default: u64, min: u64, max: u64) -> Result<u64, String> {
+fn number(input: &Value, key: &str, default: u64, min: u64) -> Result<u64, String> {
     match input.get(key) {
         None | Some(Value::Null) => Ok(default),
         Some(v) => v
             .as_u64()
-            .filter(|n| (min..=max).contains(n))
-            .ok_or_else(|| format!("`{key}` must be an integer from {min} to {max}")),
+            .filter(|n| *n >= min)
+            .ok_or_else(|| format!("`{key}` must be a whole number, {min} or more")),
     }
 }
 
@@ -118,15 +115,10 @@ impl Request {
             wake_on,
             pattern,
             prompt: text(input, "prompt").unwrap_or(default_prompt).to_string(),
-            expires_ms: number(
-                input,
-                "expires_in_minutes",
-                DEFAULT_EXPIRES_MINUTES,
-                1,
-                MAX_EXPIRES_MINUTES,
-            )? * 60_000,
-            max_wakes: u32::try_from(number(input, "max_wakes", 1, 1, MAX_WAKES)?).unwrap_or(1),
-            debounce_ms: number(input, "debounce_seconds", 0, 0, MAX_DEBOUNCE_SECONDS)? * 1_000,
+            expires_ms: number(input, "expires_in_minutes", DEFAULT_EXPIRES_MINUTES, 1)?
+                .saturating_mul(60_000),
+            max_wakes: u32::try_from(number(input, "max_wakes", 1, 1)?).unwrap_or(u32::MAX),
+            debounce_ms: number(input, "debounce_seconds", 0, 0)?.saturating_mul(1_000),
             target,
             title: None,
         })

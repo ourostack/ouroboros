@@ -328,6 +328,17 @@ fn a_file_anywhere_on_the_machine_can_be_attached() {
 }
 
 #[test]
+fn a_message_takes_as_many_files_as_it_is_given() {
+    let w = World::new();
+    let photos: Vec<_> = (0..12)
+        .map(|n| write(&w.root, &format!("{n}.png"), PNG))
+        .collect();
+    let call = json!({"sense": "imessage", "conversation_id": CHAT, "attachments": photos});
+    let receipt = w.send("owner", call).receipt();
+    assert_eq!(receipt["attachments"].as_array().unwrap().len(), 12);
+}
+
+#[test]
 fn bad_calls_say_what_to_change() {
     let w = World::new();
     let photo = write(&w.root, "p.png", PNG);
@@ -344,10 +355,6 @@ fn bad_calls_say_what_to_change() {
             json!({"sense": "imessage", "conversation_id": CHAT, "attachments": photo}),
             "`attachments` must be a list of files, like [{\"path\": \"/full/path/photo.jpg\"}]"
                 .to_string(),
-        ),
-        (
-            json!({"sense": "imessage", "conversation_id": CHAT, "attachments": vec![photo.clone(); 11]}),
-            "`attachments` lists 11 files; send at most 10 per message".to_string(),
         ),
         (
             json!({"sense": "imessage", "conversation_id": CHAT, "attachments": [{"name": "x.png"}]}),
