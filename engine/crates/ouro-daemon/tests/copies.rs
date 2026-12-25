@@ -700,6 +700,55 @@ fn a_run_taken_over_while_the_notes_were_out_of_reach_is_left_to_the_other_copy(
     a.model.refused.store(false, SeqCst);
     w.pass(5 * MINUTE, &[&a, &b]);
     assert_eq!((a.asked("remember bins"), b.asked("remember bins")), (1, 1));
+    // The new credential's model isn't among those counted.
+    assert_ne!(
+        bins(&a),
+        Some(ouro_arc::TurnStatus::Completed),
+        "it stays with the other copy"
+    );
+}
+
+#[test]
+fn a_run_left_to_the_copy_still_on_it_is_not_taken_straight_back() {
+    let w = World::new();
+    let (a, b) = (w.start("mini"), w.start("studio"));
+    refused_in_a_run(&w, &a, &b);
+    w.clock.advance(MINUTE + 15 * SECOND);
+    a.copies.beat();
+    let hangs = w.hang_next();
+    std::thread::scope(|s| {
+        let waits = s.spawn(|| a.scheduler.tick());
+        while a.asked("remember bins") == 0 {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        a.copies.beat();
+        let on_it = s.spawn(|| {
+            while b.asked("remember bins") == 0 {
+                w.clock.advance(15 * SECOND);
+                b.copies.beat();
+                b.scheduler.tick();
+            }
+        });
+        while b.asked("remember bins") == 0 {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        b.copies.beat();
+        a.daemon.reload_credential("synthetic");
+        while !waits.is_finished() {
+            a.copies.beat();
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        for _ in 0..4 {
+            w.clock.advance(15 * SECOND);
+            b.copies.beat();
+            a.copies.beat();
+            a.scheduler.tick();
+        }
+        let left = bins(&a);
+        hangs.store(false, SeqCst);
+        on_it.join().unwrap();
+        assert_eq!(left, Some(ouro_arc::TurnStatus::Pending), "b is on it");
+    });
 }
 
 /// Says nothing until [`go`].

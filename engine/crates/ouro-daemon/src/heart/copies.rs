@@ -1222,7 +1222,7 @@ impl Copies {
     /// been read since `since_ms`; like [`State::unsure`], not for ever.
     pub(crate) fn taken_over(&self, key: &str, began_ms: u64, since_ms: u64) -> Option<bool> {
         let now = self.clock.now_ms();
-        let state = lock(&self.state);
+        let mut state = lock(&self.state);
         if state.heard_within(now, FORGOTTEN)
             && state.read_ms < since_ms
             && now.saturating_sub(since_ms) < SETTLE
@@ -1231,12 +1231,17 @@ impl Copies {
             self.kick();
             return None;
         }
-        Some(state.peers.values().any(|p| {
+        let over = state.peers.values().any(|p| {
             p.note.turns.iter().any(|t| {
                 let later = t.started_ms.is_some_and(|at| at > began_ms);
                 t.key == key && (t.state == "done" || t.state == "running" && later && p.alive(now))
             })
-        }))
+        });
+        if over {
+            // Else this copy would take it straight back.
+            state.acting.remove(key);
+        }
+        Some(over)
     }
 
     /// The other copies as this one last heard them.
