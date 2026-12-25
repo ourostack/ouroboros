@@ -341,7 +341,7 @@ macro_rules! access_cases {
     };
 }
 
-access_cases!(implicit_friend, &[], "Friend", "default");
+access_cases!(implicit_own, &[], "Own", "default");
 access_cases!(explicit_friend, &["--trust", "friend"], "Friend", "--trust");
 access_cases!(family, &["--trust", "family"], "Family", "--trust");
 access_cases!(
@@ -451,8 +451,10 @@ fn check_transport(transport: Option<&str>) {
         .client()
         .post_message("plain", &json!({"message":ACCESS,"transport":transport}))
         .unwrap();
-    let context = witness.context(Some("Friend"));
-    trust(&context, "Friend", "default");
+    // Only a program on this machine is the agent itself.
+    let level = transport.map_or("Own", |_| "Friend");
+    let context = witness.context(Some(level));
+    trust(&context, level, "default");
     if transport.is_some() {
         assert_eq!(line(&context, "sense: "), "sense: teams");
         assert_eq!(line(&context, "sender: "), "sender: unknown");
