@@ -24,6 +24,9 @@ sudo sysctl net.inet.tcp.keepidle=10000 net.inet.tcp.keepintvl=5000 net.inet.tcp
 [ "$setting" = off ] || sudo sysctl net.inet.tcp.always_keepalive=1
 say "SETTING CHANGED"
 echo "open nw nw-new" >&3; echo "open bsd bsd-new" >&3
+# A second program, started after the change, in case a program reads the setting only once, when it starts.
+mkfifo cmd2; ./peer "$ip" $port < cmd2 > app2.log & exec 4> cmd2
+echo "open nw nw-freshprogram" >&4; echo "open bsd bsd-freshprogram" >&4
 sleep 40; say "PINGING the two pinged connections, so data arrives on them after the change"
 echo "ping nw-pinged" >&3; echo "ping bsd-pinged" >&3
 sleep 110; rows "before the cut, quiet connections open for over 150 s"
@@ -36,7 +39,7 @@ else
 fi
 rows "at the end"
 sleep 3; sudo pkill tcpdump; sleep 1
-echo "===== what the program heard"; cat app.log
+echo "===== what the program heard"; cat app.log app2.log
 echo "===== the wire"; wire
-exec 3>&-
+exec 3>&- 4>&-
 exit 0
