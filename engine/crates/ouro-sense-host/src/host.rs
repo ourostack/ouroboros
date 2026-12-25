@@ -317,7 +317,7 @@ struct Turn {
     /// The message it opened with, without the rest of its quick burst (see [`Host::gather`]).
     opening: Job,
     /// Who hears each message it reads (see [`Host::said`]).
-    tell: Option<Sender<Said>>,
+    tell: Option<Sender<Told>>,
 }
 
 /// One message a turn was given, in its sender's own words.
@@ -326,6 +326,22 @@ pub struct Said {
     /// Its platform id, when its sense gives one.
     pub message_id: Option<String>,
     pub text: String,
+}
+
+/// What [`Host::said`]'s listener hears while a turn runs, in the order it happened.
+#[derive(Debug)]
+pub enum Told {
+    /// The turn read one more message.
+    Read(Said),
+    /// The turn wrote to the chat it answers.
+    Wrote {
+        /// The message's platform id, when its sense gives one.
+        message_id: Option<String>,
+        /// Whether an earlier attempt of the turn wrote it, so it may have been told before.
+        earlier: bool,
+        /// Dropped once it is told.
+        done: Sender<()>,
+    },
 }
 
 /// A running turn's control handle and the guidance queued on it, oldest first. `None` is
@@ -384,7 +400,7 @@ impl Turn {
         for job in self.read().filter(|job| !job.told) {
             job.told = true;
             if let Some(said) = job.said() {
-                let _ = tell.send(said);
+                let _ = tell.send(Told::Read(said));
             }
         }
     }
@@ -1390,14 +1406,39 @@ impl Host {
     /// The messages the turn answering `turn_key` opened with, and then each one it reads while
     /// it runs, once its steps are saved, until [`Host::all_said`]. `None` when no such turn runs
     /// here. Words another of the agent's sessions handed over are no message of theirs.
-    pub fn said(&self, turn_key: &str) -> Option<(Vec<Said>, Receiver<Said>)> {
+    pub fn said(&self, turn_key: &str) -> Option<(Vec<Said>, Receiver<Told>)> {
         self.on_turn(turn_key, |turn| {
             let (tell, told) = std::sync::mpsc::channel();
             turn.tell = Some(tell);
             turn.tell_read();
-            let opened = turn.opening.said().into_iter().chain(told.try_iter());
-            (opened.collect(), told)
+            let read = told.try_iter().filter_map(|told| match told {
+                Told::Read(said) => Some(said),
+                Told::Wrote { .. } => None,
+            });
+            let opened = turn.opening.said().into_iter().chain(read).collect();
+            (opened, told)
         })
+    }
+
+    /// Gives [`Host::said`]'s listener the messages the turn wrote to the chat it answers, by
+    /// platform id. What comes back closes once they are told. `None` when nobody listens.
+    pub fn tell_wrote(
+        &self,
+        turn_key: &str,
+        messages: Vec<Option<String>>,
+        earlier: bool,
+    ) -> Option<Receiver<()>> {
+        let tell = self.on_turn(turn_key, |turn| turn.tell.clone())??;
+        let (done, told) = std::sync::mpsc::channel();
+        for message_id in messages {
+            let done = done.clone();
+            let _ = tell.send(Told::Wrote {
+                message_id,
+                earlier,
+                done,
+            });
+        }
+        Some(told)
     }
 
     /// Gives [`Host::said`]'s listener what the turn has read since its last save, and ends it.

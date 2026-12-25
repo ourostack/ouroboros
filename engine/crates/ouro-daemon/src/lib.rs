@@ -5331,14 +5331,52 @@ impl Daemon {
         self.observe(friends_living::inbound_observation(req, said));
     }
 
-    /// Tells friends what the agent delivered in a sense turn's room.
-    pub fn observe_answer(&self, req: &TurnRequest, report: &TurnReport) {
+    /// Tells friends of a message a sense turn just wrote in its room, answering `reply_to`.
+    pub fn observe_wrote(
+        &self,
+        req: &TurnRequest,
+        message_id: Option<&str>,
+        reply_to: Option<&str>,
+    ) {
+        self.observe(friends_living::wrote_observation(req, message_id, reply_to));
+    }
+
+    /// Has the sense host's listener tell friends what the turn answering `key` wrote in its room,
+    /// from `wrote` of its messages on, and moves `wrote` past them.
+    fn tell_wrote(
+        &self,
+        req: &TurnRequest,
+        key: &str,
+        turn: &[Message],
+        wrote: &Cell<usize>,
+        earlier: bool,
+    ) -> Option<std::sync::mpsc::Receiver<()>> {
+        let host = self.sense_host()?;
+        let delivered = deliveries(turn);
+        let new = friends_living::to_room(req, &delivered).skip(wrote.get());
+        let new: Vec<Option<String>> = new.map(|d| d.message_id.clone()).collect();
+        if new.is_empty() {
+            return None;
+        }
+        wrote.set(wrote.get() + new.len());
+        host.tell_wrote(key, new, earlier)
+    }
+
+    /// Tells friends what the agent delivered in a sense turn's room, less what it was `told`
+    /// while the turn ran.
+    pub fn observe_answer(
+        &self,
+        req: &TurnRequest,
+        report: &TurnReport,
+        told: &friends_living::ToldSoFar,
+    ) {
         self.observe(friends_living::outbound_observation(
             req,
             &report.status,
             &report.text,
             &report.delivered,
             report.rest.as_ref(),
+            told,
         ));
     }
 
@@ -6038,6 +6076,13 @@ impl Daemon {
         };
         let private_notice = req.transport.as_deref() == Some("scheduler")
             && req.session.starts_with("scheduled:refusal-");
+        // Friends hears what an earlier attempt wrote before it is asked who is owed an answer.
+        let wrote = Cell::new(0);
+        if let Some((start, _)) = &cut_off
+            && let Some(told) = self.tell_wrote(req, key, &history[*start..], &wrote, true)
+        {
+            let _ = told.recv();
+        }
         let mut evidence = if private_notice {
             self.volatile_context(req)
         } else {
@@ -6263,6 +6308,8 @@ impl Daemon {
                 if let Some(host) = self.sense_host() {
                     host.turn_saved(key);
                 }
+                let turn = history.get(mine..).unwrap_or_default();
+                self.tell_wrote(req, key, turn, &wrote, false);
                 self.view(req, &shared.arc, &req.session)
                     .for_board(req)
                     .saved(self.clock.now_ms());
@@ -6867,9 +6914,15 @@ impl Daemon {
         let answering = self
             .sense_host()
             .and_then(|host| host.mailbox_turn(&cancel).map(|key| (host, key)));
-        let mut saved_step = |_: &[Message]| {
+        let wrote = Cell::new(0);
+        if let Some((_, key)) = &answering {
+            self.tell_wrote(req, key, &history[opened..], &wrote, true);
+        }
+        let mut saved_step = |history: &[Message]| {
             if let Some((host, key)) = &answering {
                 host.turn_saved(key);
+                let turn = history.get(opened..).unwrap_or_default();
+                self.tell_wrote(req, key, turn, &wrote, false);
             }
         };
         let observer = TurnObserver {

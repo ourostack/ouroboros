@@ -99,10 +99,55 @@ pub fn inbound_observation(req: &TurnRequest, said: &[Said]) -> Option<Value> {
     (!events.is_empty()).then(|| room_args(req, room, events))
 }
 
-/// `observe` arguments for how the agent answered in this turn's room: each `send_message` it
-/// delivered there, or else its reply (the turn's own text, which the sense sends). A finished turn
-/// that said nothing there is `rest`, the agent choosing to stay quiet, with the reason it gave the
-/// `rest` tool; a tapback it confirmed sending is also a `reaction` on the message it went on. A turn that was stopped,
+/// What friends was told of a turn while it ran.
+#[derive(Debug, Default)]
+pub struct ToldSoFar {
+    /// How many of the messages the turn wrote in its room.
+    pub wrote: usize,
+    /// Whether the turn may have read a message after the last of those.
+    pub read_since: bool,
+}
+
+/// The messages in `delivered` that went to the room of `req`.
+pub fn to_room<'a>(
+    req: &'a TurnRequest,
+    delivered: &'a [Delivered],
+) -> impl Iterator<Item = &'a Delivered> {
+    let reply = req.reply_to.as_ref();
+    (delivered.iter()).filter(move |d| reply.is_some_and(|r| d.is_to(&r.sense, &r.conversation_id)))
+}
+
+/// One message the agent wrote, answering `reply_to`.
+fn wrote(message_id: Option<&str>, reply_to: Option<&str>) -> Value {
+    let mut event = json!({ "type": "message", "from": "agent" });
+    if let Some(id) = message_id {
+        event["messageId"] = json!(id);
+    }
+    if let Some(id) = reply_to {
+        event["replyTo"] = json!(id);
+    }
+    event
+}
+
+/// `observe` arguments for a message the turn just wrote in its room, answering `reply_to`, the
+/// last message it had read.
+pub fn wrote_observation(
+    req: &TurnRequest,
+    message_id: Option<&str>,
+    reply_to: Option<&str>,
+) -> Option<Value> {
+    Some(room_args(
+        req,
+        room_of(req)?,
+        vec![wrote(message_id, reply_to)],
+    ))
+}
+
+/// `observe` arguments for how the agent answered in this turn's room, less what friends was `told`
+/// while the turn ran: each `send_message` it delivered there, or else its reply (the turn's own
+/// text, which the sense sends). A finished turn that said nothing there is `rest`, the agent
+/// choosing to stay quiet, with the reason it gave the `rest` tool; a tapback it confirmed sending
+/// is also a `reaction` on the message it went on. A turn that was stopped,
 /// failed or is waiting for approval has not answered yet, so it is not observed.
 pub fn outbound_observation(
     req: &TurnRequest,
@@ -110,6 +155,7 @@ pub fn outbound_observation(
     text: &str,
     delivered: &[Delivered],
     rest: Option<&RestDecision>,
+    told: &ToldSoFar,
 ) -> Option<Value> {
     if status != "completed" {
         return None;
@@ -122,19 +168,19 @@ pub fn outbound_observation(
         }
         event
     };
-    let mut events: Vec<Value> = delivered
-        .iter()
-        .filter(|d| d.is_to(&reply.sense, &reply.conversation_id))
-        .map(|d| {
-            let mut event = json!({ "type": "message", "from": "agent" });
-            if let Some(id) = d.message_id.as_deref() {
-                event["messageId"] = json!(id);
-            }
-            answering(event)
-        })
+    let mut events: Vec<Value> = to_room(req, delivered)
+        .skip(told.wrote)
+        .map(|d| wrote(d.message_id.as_deref(), reply.message_id.as_deref()))
         .collect();
+    if events.is_empty() && told.wrote > 0 {
+        // It answered already. What it read after that it either chose to leave, or still owes.
+        let left = rest.is_some_and(|r| !r.via_hook && r.react.is_none());
+        if !(told.read_since && left) {
+            return None;
+        }
+    }
     match TurnReply::from_text(text.to_string()) {
-        TurnReply::Text(said) if events.is_empty() => {
+        TurnReply::Text(said) if events.is_empty() && told.wrote == 0 => {
             events.push(answering(
                 json!({ "type": "message", "from": "agent", "text": said }),
             ));
@@ -233,7 +279,15 @@ mod tests {
 
     #[test]
     fn the_agents_reply_is_observed_as_its_message_in_the_room() {
-        let args = outbound_observation(&turn(true), "completed", "on it", &[], None).unwrap();
+        let args = outbound_observation(
+            &turn(true),
+            "completed",
+            "on it",
+            &[],
+            None,
+            &ToldSoFar::default(),
+        )
+        .unwrap();
         assert_eq!(
             args["events"],
             json!([{ "type": "message", "from": "agent", "text": "on it", "replyTo": "m1" }])
@@ -243,7 +297,15 @@ mod tests {
     #[test]
     fn messages_sent_to_the_room_count_and_messages_elsewhere_do_not() {
         let delivered = [sent("other", None), sent("chat1", Some("a1"))];
-        let args = outbound_observation(&turn(true), "completed", "", &delivered, None).unwrap();
+        let args = outbound_observation(
+            &turn(true),
+            "completed",
+            "",
+            &delivered,
+            None,
+            &ToldSoFar::default(),
+        )
+        .unwrap();
         assert_eq!(
             args["events"],
             json!([{ "type": "message", "from": "agent", "messageId": "a1", "replyTo": "m1" }])
@@ -253,9 +315,15 @@ mod tests {
     #[test]
     fn saying_nothing_in_the_room_is_rest() {
         for text in ["", "   ", ouro_core::SILENT_REPLY] {
-            let args =
-                outbound_observation(&turn(true), "completed", text, &[sent("other", None)], None)
-                    .unwrap();
+            let args = outbound_observation(
+                &turn(true),
+                "completed",
+                text,
+                &[sent("other", None)],
+                None,
+                &ToldSoFar::default(),
+            )
+            .unwrap();
             assert_eq!(
                 args["events"],
                 json!([{ "type": "rest", "from": "agent", "replyTo": "m1" }])
@@ -275,14 +343,30 @@ mod tests {
     #[test]
     fn rest_keeps_its_reason_and_a_tapback_is_a_reaction_to_the_message() {
         let quiet = rested("not addressed; Nina and Juno mid-thread", None);
-        let args = outbound_observation(&turn(true), "completed", "", &[], Some(&quiet)).unwrap();
+        let args = outbound_observation(
+            &turn(true),
+            "completed",
+            "",
+            &[],
+            Some(&quiet),
+            &ToldSoFar::default(),
+        )
+        .unwrap();
         assert_eq!(
             args["events"],
             json!([{ "type": "rest", "from": "agent", "text": "not addressed; Nina and Juno mid-thread", "replyTo": "m1" }])
         );
 
         let tapback = rested("  ", Some("heart"));
-        let args = outbound_observation(&turn(true), "completed", "", &[], Some(&tapback)).unwrap();
+        let args = outbound_observation(
+            &turn(true),
+            "completed",
+            "",
+            &[],
+            Some(&tapback),
+            &ToldSoFar::default(),
+        )
+        .unwrap();
         assert_eq!(
             args["events"],
             json!([
@@ -293,16 +377,56 @@ mod tests {
     }
 
     #[test]
+    fn what_was_told_while_the_turn_ran_is_not_told_again() {
+        let quiet = rested("nothing to add", None);
+        let sends = [sent("chat1", Some("a1")), sent("chat1", Some("a2"))];
+        let events = |wrote, read_since, rest| {
+            let told = ToldSoFar { wrote, read_since };
+            outbound_observation(&turn(true), "completed", "", &sends, rest, &told)
+                .map(|args| args["events"].clone())
+        };
+        assert_eq!(
+            events(1, true, None),
+            Some(
+                json!([{ "type": "message", "from": "agent", "messageId": "a2", "replyTo": "m1" }])
+            )
+        );
+        assert_eq!(events(2, false, Some(&quiet)), None);
+        assert_eq!(
+            events(2, true, None),
+            None,
+            "what it read since is still owed"
+        );
+        assert_eq!(
+            events(2, true, Some(&quiet)),
+            Some(
+                json!([{ "type": "rest", "from": "agent", "text": "nothing to add", "replyTo": "m1" }])
+            )
+        );
+    }
+
+    #[test]
     fn a_turn_that_has_not_answered_yet_is_not_observed() {
         for status in ["cancelled", "awaiting_approval", "timed_out", "loop_broken"] {
             assert!(
-                outbound_observation(&turn(true), status, "on it", &[], None).is_none(),
+                outbound_observation(
+                    &turn(true),
+                    status,
+                    "on it",
+                    &[],
+                    None,
+                    &ToldSoFar::default()
+                )
+                .is_none(),
                 "{status}"
             );
         }
         let mut req = turn(true);
         req.reply_to = None;
-        assert!(outbound_observation(&req, "completed", "on it", &[], None).is_none());
+        assert!(
+            outbound_observation(&req, "completed", "on it", &[], None, &ToldSoFar::default())
+                .is_none()
+        );
     }
 
     #[test]

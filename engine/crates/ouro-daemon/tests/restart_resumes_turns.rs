@@ -740,21 +740,37 @@ impl ServerBackend for Listener {
     }
 
     fn tools(&self) -> Vec<ToolSpec> {
-        vec![ToolSpec::new(
-            "observe",
-            "Hears.",
-            json!({"type": "object"}),
-        )]
+        let tool = |name: &str| ToolSpec::new(name, "Hears.", json!({"type": "object"}));
+        vec![tool("observe"), tool("perceive")]
     }
 
-    fn call_tool(&self, _: &str, args: Value, _: &CallContext) -> ToolCallResult {
+    fn call_tool(&self, name: &str, args: Value, _: &CallContext) -> ToolCallResult {
+        if name == "perceive" {
+            // As friends counts it: what people said since the agent last did.
+            let heard = std::fs::read_to_string("heard.jsonl").unwrap_or_default();
+            let mut owed = Vec::new();
+            for event in heard.lines() {
+                let event: Value = serde_json::from_str(event).unwrap();
+                match event["from"].as_str() {
+                    Some("agent") => owed.clear(),
+                    _ => owed.push(event["messageId"].as_str().unwrap().to_string()),
+                }
+            }
+            let text = format!("owed by you: {owed:?}");
+            return ToolCallResult::text(json!({ "text": text }).to_string());
+        }
+        let before = std::fs::read_to_string("heard.jsonl").unwrap_or_default();
         let mut heard = std::fs::OpenOptions::new()
             .create(true)
             .append(true)
             .open("heard.jsonl")
             .unwrap();
         for event in args["events"].as_array().unwrap() {
-            writeln!(heard, "{event}").unwrap();
+            // A message it has by its id is one it was told of before a restart.
+            let id = event["messageId"].as_str().map(|id| format!("{id:?}"));
+            if !id.is_some_and(|id| before.contains(&id)) {
+                writeln!(heard, "{event}").unwrap();
+            }
         }
         ToolCallResult::text("{}")
     }
@@ -823,6 +839,59 @@ fn friends_hears_each_message_a_running_turn_reads_as_it_reads_it() {
     assert!(host.wait_idle(PATIENCE));
     expected.push(("agent".into(), String::new(), REPLY.into()));
     assert_eq!(heard(), expected);
+    sense.shutdown();
+    host.shutdown();
+}
+
+/// friends heard what a turn sent only once the turn was over (ouroboros#3695).
+#[test]
+fn friends_hears_an_answer_while_the_turn_that_sent_it_still_runs() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = chat_bundle(dir.path());
+    let heard = listened(&root);
+    let stuck = Arc::new(Stuck(Some(Default::default())));
+    let brain = AnsweringModel::new(Arc::clone(&stuck)) as Arc<dyn ModelExecutor>;
+    let (_host, sense, _outbox, _) = chatting(&root, Arc::clone(&stuck), brain, NOON);
+    say(&sense, "m1", "note it", NOON);
+    stuck.wait_for(1);
+    let give_up = Instant::now() + PATIENCE / 2;
+    while heard().len() < 2 {
+        assert!(Instant::now() < give_up, "{:?}", heard());
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let answer = ("agent".to_string(), "sent-1".to_string(), String::new());
+    assert_eq!(heard()[1], answer);
+}
+
+/// After a restart a turn was told it still owed the message it had answered (ouroboros#3695).
+#[test]
+fn a_chat_turn_that_goes_on_owes_no_message_it_answered() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = chat_bundle(dir.path());
+    let heard = listened(&root);
+    killed_once_stuck(
+        "restart_resumes_turns::daemon_that_dies_after_answering",
+        &root,
+    );
+    // The daemon may die before it tells friends: then the next one does.
+    let path = root.join("heard.jsonl");
+    let before = std::fs::read_to_string(&path).unwrap();
+    std::fs::write(&path, before.lines().next().unwrap().to_string() + "\n").unwrap();
+
+    let alive = Arc::new(Stuck(None));
+    let model = AnsweringModel::new(Arc::clone(&alive));
+    let brain = Arc::clone(&model) as Arc<dyn ModelExecutor>;
+    let (host, sense, _outbox, _) = chatting(&root, alive, brain, NOON + 6 * MIN);
+    let store = ArcStore::open_bundle(&root).unwrap();
+    until_over(&store, &[CHAT, "imessage:imessage:m2"]);
+    assert!(host.wait_idle(PATIENCE));
+    let asked = model.asked.lock().unwrap();
+    let first = serde_json::to_string(&asked[0]).unwrap();
+    let owed = first.rsplit("owed by you: ").next().unwrap();
+    assert!(owed.starts_with("[]"), "{first}");
+    let heard = heard();
+    let heard: Vec<_> = heard.iter().map(|(_, id, _)| id.as_str()).collect();
+    assert_eq!(heard, ["m1", "sent-1", "m2", ""], "and rests after m2");
     sense.shutdown();
     host.shutdown();
 }
