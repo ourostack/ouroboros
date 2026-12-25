@@ -692,20 +692,10 @@ fn a_run_taken_over_while_the_notes_were_out_of_reach_is_left_to_the_other_copy(
         ticking.join().unwrap()
     });
     assert!(ticking.errors.is_empty(), "{:?}", ticking.errors);
-    assert_ne!(
-        bins(&a),
-        Some(ouro_arc::TurnStatus::Completed),
-        "it gave way"
-    );
+    assert_eq!(ticking.skipped_session_busy, 1, "it gave way");
     a.model.refused.store(false, SeqCst);
     w.pass(5 * MINUTE, &[&a, &b]);
     assert_eq!((a.asked("remember bins"), b.asked("remember bins")), (1, 1));
-    // The new credential's model isn't among those counted.
-    assert_ne!(
-        bins(&a),
-        Some(ouro_arc::TurnStatus::Completed),
-        "it stays with the other copy"
-    );
 }
 
 #[test]
@@ -749,6 +739,10 @@ fn a_run_left_to_the_copy_still_on_it_is_not_taken_straight_back() {
         on_it.join().unwrap();
         assert_eq!(left, Some(ouro_arc::TurnStatus::Pending), "b is on it");
     });
+    b.copies.beat();
+    a.copies.beat();
+    let over = Some(ouro_arc::TurnStatus::Completed);
+    assert_eq!(bins(&a), over, "b's notes say it is done");
 }
 
 /// Says nothing until [`go`].

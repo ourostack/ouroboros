@@ -547,7 +547,8 @@ fn turns_wait_out_a_refused_sign_in_and_a_message_sent_twice_is_answered_once() 
 #[test]
 fn a_restart_while_turns_wait_for_a_sign_in_costs_them_nothing() {
     let mut r = Revoked::new();
-    for _ in 0..4 {
+    // More starts than a turn has attempts that fail.
+    for start in 1..=4 {
         let mut server = serve(&r.w);
         let client = server.client();
         std::thread::scope(|s| {
@@ -557,9 +558,8 @@ fn a_restart_while_turns_wait_for_a_sign_in_costs_them_nothing() {
             server.shutdown();
             assert!(asked_to_stop.elapsed() < Duration::from_secs(3));
         });
-        // More starts than a turn has attempts.
         until("the turn is let go", || {
-            (r.turn(MESSAGE)? == (TurnStatus::Pending, 0, None)).then_some(())
+            (r.turn(MESSAGE)? == (TurnStatus::Pending, start, None)).then_some(())
         });
         drop(server);
         r.next_start();
@@ -568,7 +568,7 @@ fn a_restart_while_turns_wait_for_a_sign_in_costs_them_nothing() {
     r.next_start();
     let _server = serve(&r.w);
     until("the message is answered", || {
-        (r.turn(MESSAGE)? == (TurnStatus::Completed, 1, None)).then_some(())
+        (r.turn(MESSAGE)? == (TurnStatus::Completed, 5, None)).then_some(())
     });
     assert_eq!(r.answered("are you there?"), 1);
     until("the reminder's turn ends", || {

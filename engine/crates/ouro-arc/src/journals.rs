@@ -993,8 +993,10 @@ impl ArcStore {
         })
     }
 
-    /// No model step ran while a restarted turn waited for an interrupted send.
-    /// Return only this claim, without spending a failure attempt on shutdown.
+    /// Puts back a turn that stopped waiting before its end: for an interrupted send, or for a
+    /// sign-in. Returns only this claim, without spending a failure attempt on shutdown. An
+    /// attempt noted by [`Self::note_turn_step`] stays counted, so that the turn is known as one
+    /// cut off ([`Self::cut_off_turns`]).
     pub fn defer_waiting_turn(&self, key: &str, attempt: u32) -> Result<()> {
         self.transaction(|tx| {
             if attempt == 0 || !owns_attempt(tx, key, attempt)? {
@@ -1003,7 +1005,14 @@ impl ArcStore {
                     detail: "the waiting attempt no longer owns the turn".into(),
                 });
             }
-            set_turn(tx, key, TurnStatus::Pending, attempt - 1, None, None)
+            let stepped: Option<u32> = tx.conn().query_row(
+                "SELECT json_extract(payload, '$.stepped') FROM inbound_journal \
+                 WHERE idempotency_key = ?1",
+                [key],
+                |r| r.get(0),
+            )?;
+            let counted = attempt - u32::from(stepped != Some(attempt));
+            set_turn(tx, key, TurnStatus::Pending, counted, None, None)
         })
     }
 
