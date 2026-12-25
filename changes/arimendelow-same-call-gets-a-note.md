@@ -1,0 +1,2 @@
+- On v2, an agent that makes the same call again is told so from the third time, with whether the result changed, and its turn goes on. A turn used to end at the fifth same call, the eighth unchanged poll, or the third round of two calls in turn.
+- A turn now ends on repeats only after 50 calls in a row that each repeated an earlier one and got the same result. Waiting doesn't count, and a new call or a changed result starts the count again.

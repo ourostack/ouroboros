@@ -10,6 +10,7 @@ use ouro_core::turn::*;
 use serde_json::{Value, json};
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 struct Scripted {
     replies: Mutex<VecDeque<Vec<ModelEvent>>>,
@@ -100,6 +101,9 @@ impl ToolExecutor for Tools {
             "poll_status" => ToolOutcome::ok("pending"),
             "send_money" => ToolOutcome::ok(format!("sent {}", call.input["amount"])),
             "leak" => ToolOutcome::ok("key sk-ant-abcdefghijklmnop1234"),
+            "write_note" if call.input["receipt"].is_object() => {
+                ToolOutcome::ok(call.input["receipt"].to_string())
+            }
             _ => ToolOutcome::ok("ok"),
         }
     }
@@ -195,62 +199,121 @@ fn tool_results_are_redacted_before_history() {
 }
 
 #[test]
-fn repeat_breaker_stops_identical_calls_and_keeps_history_coherent() {
+fn a_repeated_call_runs_and_is_told_how_often_until_fifty_got_nowhere() {
     let same = || call("c", "read_file", json!({"path": "loop"}));
-    let rig = Rig::new(vec![same(), same(), same(), same(), same(), same()]);
+    let rig = Rig::new((0..60).map(|_| same()).collect());
     let mut history = Vec::new();
     let out = run_turn(&rig.deps(), &cfg(), &mut history, Message::user_text("go")).unwrap();
-    assert!(matches!(
-        out,
-        TurnOutcome::LoopBroken {
-            reason: BreakReason::Repeat { .. },
-            ..
-        }
-    ));
-    assert!(matches!(
-        history.last().unwrap().content[0],
-        ContentBlock::ToolResult { .. }
-    ));
+    assert!(
+        matches!(
+            out,
+            TurnOutcome::LoopBroken {
+                reason: BreakReason::NoProgress,
+                ..
+            }
+        ),
+        "{out:?}"
+    );
+    let told: Vec<&String> = history
+        .iter()
+        .flat_map(|m| &m.content)
+        .filter_map(|b| match b {
+            ContentBlock::ToolResult { content, .. } => Some(content),
+            _ => None,
+        })
+        .collect();
+    // The first call is new, so the turn ends at the fiftieth repeat after it.
+    assert_eq!(told.len(), 51);
+    assert!(!told[1].contains("same call"), "{}", told[1]);
+    assert!(
+        told[2].ends_with(
+            "[same call 3 times this turn; the result has not changed since the last one]"
+        ),
+        "{}",
+        told[2]
+    );
 }
 
 #[test]
-fn breaker_detects_ping_pong_and_poll_but_never_counts_steps_against_a_turn() {
-    let mut b = LoopBreaker::new(BreakerConfig::default());
-    let (a, c) = (json!({"n": 1}), json!({"n": 2}));
-    let mut hit = None;
-    for i in 0..6 {
-        let (n, v) = if i % 2 == 0 {
-            ("read_file", &a)
-        } else {
-            ("write_note", &c)
-        };
-        hit = b.record(n, v, &format!("r{i}")).or(hit);
+fn a_repeated_send_still_has_a_receipt_that_reads() {
+    let send = || call("c", "write_note", json!({"receipt": {"delivered": true}}));
+    let rig = Rig::new((0..3).map(|_| send()).chain([say("done")]).collect());
+    let mut history = Vec::new();
+    run_turn(&rig.deps(), &cfg(), &mut history, Message::user_text("go")).unwrap();
+    let receipts: Vec<Value> = history
+        .iter()
+        .flat_map(|m| &m.content)
+        .filter_map(|b| match b {
+            ContentBlock::ToolResult { content, .. } => serde_json::from_str(content).ok(),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(receipts.len(), 3);
+    assert_eq!(receipts[1], json!({"delivered": true}));
+    assert_eq!(receipts[2]["delivered"], true);
+    let note = receipts[2]["repeated"].as_str().unwrap();
+    assert!(note.contains("same call 3 times"), "{note}");
+}
+
+#[test]
+fn only_calls_that_get_nowhere_count_toward_the_end_of_a_turn() {
+    const NOW: Duration = Duration::ZERO;
+    const MINUTE: Duration = Duration::from_secs(60);
+    // However many calls go round, a cycle that brings nothing new ends.
+    let mut b = LoopBreaker::default();
+    let mut round = |i: u32| b.record("read_file", &json!({"n": i % 3}), "x", NOW).1;
+    assert!((0..52).all(|i| round(i).is_none()));
+    assert_eq!(round(52), Some(BreakReason::NoProgress));
+
+    // A new call or a changed result starts the count again.
+    let mut b = LoopBreaker::default();
+    for i in 0..200 {
+        let changed = b.record("poll_status", &json!({}), &format!("{}%", i / 40), NOW);
+        assert_eq!(changed.1, None);
+        let new = (i % 40 == 0).then(|| b.record("read_file", &json!({"n": i}), "x", NOW));
+        assert!(new.is_none_or(|(_, broken)| broken.is_none()));
     }
-    assert!(matches!(hit, Some(BreakReason::PingPong { .. })));
 
-    let default_cfg = BreakerConfig::default();
-    assert_eq!(default_cfg.repeat_limit, 5);
-    assert_eq!(default_cfg.poll_limit, 8);
-
-    let mut b = LoopBreaker::new(default_cfg.clone());
-    let mut hit = None;
-    for _ in 0..default_cfg.poll_limit {
-        hit = b.record("poll_status", &json!({}), "pending");
-    }
-    assert!(matches!(
-        hit,
-        Some(BreakReason::PollNoProgress { count, .. }) if count == default_cfg.poll_limit
-    ));
-
-    // A changing poll result is progress.
-    let mut b = LoopBreaker::new(BreakerConfig::default());
-    for i in 0..6 {
-        assert!(
-            b.record("poll_status", &json!({}), &format!("{i}%"))
-                .is_none()
+    // Waiting is not a loop.
+    let mut b = LoopBreaker::default();
+    for _ in 0..200 {
+        let wait = b.record("subagent_wait", &json!({"id": "a"}), "running", MINUTE);
+        assert_eq!(wait.1, None);
+        let slept = b.record(
+            "shell",
+            &json!({"command": "sleep 60; gh run view 1"}),
+            "queued",
+            MINUTE,
         );
+        assert_eq!(slept.1, None);
     }
 
+    // A wait that returns at once waited for nothing.
+    let mut b = LoopBreaker::default();
+    let mut done = || {
+        b.record("subagent_wait", &json!({"id": "a"}), "done", NOW)
+            .1
+    };
+    assert!((0..50).all(|_| done().is_none()));
+    assert_eq!(done(), Some(BreakReason::NoProgress));
+
+    // Two calls cut off in turn get nowhere either.
+    let mut b = LoopBreaker::default();
+    let mut cut = |i: u32| b.cut_off(["write_file", "shell"][i as usize % 2]);
+    assert!((0..8).all(|i| cut(i).is_none()));
+    assert_eq!(cut(8), Some(BreakReason::CutOff));
+
+    let mut b = LoopBreaker::default();
+    let notes: Vec<_> = (0..3)
+        .map(|i| b.record("poll_status", &json!({}), &format!("{i}%"), NOW).0)
+        .collect();
+    assert_eq!(notes[..2], [None, None]);
+    let third = notes[2].as_deref().unwrap();
+    assert!(third.contains("different from the last one"), "{third}");
+}
+
+#[test]
+fn a_turn_that_keeps_getting_somewhere_has_no_step_limit() {
     // Work that keeps getting somewhere runs as long as it takes, unless whoever delegated it
     // gave it a number of steps.
     let work = || -> Vec<_> {
