@@ -1,0 +1,1 @@
+`ouro msg` passes your `--why` to a compatible v2 agent. You can add `--from <name>` to `ouro msg` or `run-turn`. The agent sees the name and reason as unverified text, separate from the known sender and the source of the trust level. Neither changes access.

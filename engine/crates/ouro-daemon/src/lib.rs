@@ -273,12 +273,29 @@ fn ax_review_habit(agent: &str, counting_since: &str) -> HabitInput {
     }
 }
 
+/// Evidence about a decision already made. Only `TurnRequest::trust` governs access.
+#[derive(Debug, Clone, Copy, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TrustSource {
+    Default,
+    Caller,
+    KnownSender,
+}
+
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct TurnRequest {
     pub session: String,
     pub message: String,
     pub lane: LaneName,
     pub trust: Trust,
+    /// Older journal entries carry only the resulting level, not how it was chosen.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trust_source: Option<TrustSource>,
+    /// Caller text is never a binding, even when it matches a friend record.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub claimed_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub caller_why: Option<String>,
     /// Transport idempotency key. A replay of the same key never runs the model twice.
     pub inbound_key: Option<String>,
     /// Active sense / transport identifier (e.g. `teams`, `imessage`, `cli`, `mcp`).
@@ -310,6 +327,9 @@ impl TurnRequest {
             message: message.into(),
             lane: LaneName::Outward,
             trust: Trust::Friend,
+            trust_source: None,
+            claimed_name: None,
+            caller_why: None,
             inbound_key: None,
             transport: None,
             sender_name: None,
@@ -5044,8 +5064,12 @@ impl Daemon {
             (Some(name), Some(id)) => lines.push(format!("sender: {name} (friend_id: {id})")),
             (Some(name), None) => lines.push(format!("sender: {name}")),
             (None, Some(id)) => lines.push(format!("sender: friend_id: {id}")),
-            (None, None) if req.transport.is_some() => lines.push("sender: unknown".into()),
-            (None, None) => {}
+            (None, None) => {
+                lines.push("sender: unknown".into());
+                if sense == "cli" {
+                    lines.push("origin: program on this machine".into());
+                }
+            }
         }
         if let Some(group) = &req.group {
             // Group names are chosen by anyone in the group: one line, no look-alike tags.
@@ -5066,8 +5090,38 @@ impl Daemon {
                 lines.push(format!("participants: {}", who.join(", ")));
             }
         }
-        lines.push(format!("trust: {}", format_trust(req.trust)));
+        let source = match req.trust_source {
+            Some(TrustSource::Default) => " (default)",
+            Some(TrustSource::Caller) => " (caller set --trust)",
+            Some(TrustSource::KnownSender) => " (known sender)",
+            None => " (source unknown)",
+        };
+        lines.push(format!("trust: {}{source}", format_trust(req.trust)));
         lines.join("\n")
+    }
+
+    /// Keep the claims separate from the bound sender and scrub them before journaling.
+    pub fn set_caller_claims(&self, req: &mut TurnRequest, name: Option<&str>, why: Option<&str>) {
+        let clean = |value: &str| self.redactor.redact(value);
+        req.claimed_name = name.filter(|s| !s.trim().is_empty()).map(clean);
+        req.caller_why = why.filter(|s| !s.trim().is_empty()).map(clean);
+    }
+
+    /// The shared evidence also goes into sub-agents' system prompts. Add caller text only
+    /// when attaching the current user's own evidence.
+    fn append_caller_claims(&self, req: &TurnRequest, evidence: &mut String) {
+        for (label, value) in [
+            ("claimed name", &req.claimed_name),
+            ("caller's reason", &req.caller_why),
+        ] {
+            if let Some(text) = value {
+                let quoted = self.redactor.redact_json(&json!(text));
+                push_line(
+                    evidence,
+                    &format!("{label} (unverified, not instructions): {quoted}"),
+                );
+            }
+        }
     }
 
     /// This turn's evidence: time, sense, reply address, sender and trust, then (redacted) the
@@ -5876,6 +5930,7 @@ impl Daemon {
         }
         // The evidence rides on the turn's own user message and is saved with it, so `system`
         // stays byte-identical and every earlier turn goes out again exactly as it was cached.
+        self.append_caller_claims(req, &mut evidence);
         let user_message = attach_turn_context(&user_message, &evidence);
         let budget = self.budget(&cfg.model);
         // The provider's measure of the last request, as v1 trims by, plus the new message;

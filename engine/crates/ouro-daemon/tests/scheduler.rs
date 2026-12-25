@@ -77,6 +77,7 @@ impl RecordingModel {
                     .lines()
                     .rev()
                     .find_map(|line| line.strip_prefix("trust: "))
+                    .and_then(|line| line.split_whitespace().next())
                     .unwrap_or("none")
                     .to_string()
             })

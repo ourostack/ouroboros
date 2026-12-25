@@ -5,7 +5,7 @@
 //! down. `--friend` binds the conversation to a friend record, as v1's did.
 
 use ouro_core::{OsRng, Trust, random_hex};
-use ouro_daemon::{ControlClient, Daemon, DaemonDescriptor, read_descriptor};
+use ouro_daemon::{ControlClient, Daemon, DaemonDescriptor, TrustSource, read_descriptor};
 use ouro_mcp::{LinkError, ReadReply, TurnResult, V1Driver};
 use ouro_mind::LaneName;
 use ouro_mind::desk::{DeskKind, DeskRecord};
@@ -252,6 +252,7 @@ pub struct V1Link {
     friend: Option<FriendBinding>,
     lane: LaneName,
     trust: Trust,
+    trust_source: TrustSource,
     reconnect: Vec<Duration>,
     key_nonce: String,
     key_seq: AtomicU64,
@@ -270,9 +271,11 @@ impl V1Link {
         let root = daemon.bundle().root().to_path_buf();
         let agent = daemon.bundle().agent.name.clone();
         let who = friend.as_ref().map_or("local", |f| f.id.as_str());
-        let trust = trust
-            .or_else(|| friend.as_ref().and_then(|f| f.trust))
-            .unwrap_or(Trust::Friend);
+        let (trust, trust_source) = match (trust, friend.as_ref().and_then(|f| f.trust)) {
+            (Some(level), _) => (level, TrustSource::Caller),
+            (None, Some(level)) => (level, TrustSource::KnownSender),
+            (None, None) => (Trust::Friend, TrustSource::Default),
+        };
         Self {
             session: format!("mcp:{who}:{session_key}"),
             daemon,
@@ -281,6 +284,7 @@ impl V1Link {
             friend,
             lane,
             trust,
+            trust_source,
             reconnect: RECONNECT_DELAYS.to_vec(),
             key_nonce: random_hex(&OsRng, 8),
             key_seq: AtomicU64::new(0),
@@ -484,6 +488,7 @@ impl V1Driver for V1Link {
             "message": message,
             "lane": self.lane.as_str(),
             "trust": trust_str(self.trust),
+            "trust_source": self.trust_source,
             "inbound_key": format!("mcp-v1:{}:{}-{seq}", self.session, self.key_nonce),
             "transport": "mcp",
         });

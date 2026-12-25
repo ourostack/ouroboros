@@ -141,6 +141,8 @@ ouro-v2 models --agent <agent> --test --json   # ask each model the lanes have, 
 ouro-v2 models --agent <agent> --use <model> --json   # test a model on each lane it moves, then switch; nothing changes if the test fails
 ```
 
+For one message use `ouro msg --to <agent> --why "<who asked and what they said>" "<message>"`. Scripts using `run-turn` can pass `--why` too. Both accept `--from <name>` as a label. The receiving turn quotes these values as unverified text. They do not bind a friend or change access. The trust line distinguishes the default, an explicit `--trust`, a known sender and an unknown source, such as a message saved by an older engine.
+
 A running daemon checks its lane providers' listings at startup and every six hours. When one lists a later release of a lane's model, the next Family turn is told once, with the `models --use` command; `state/models-told.json` remembers what it was told.
 
 ```bash

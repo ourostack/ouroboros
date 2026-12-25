@@ -1,11 +1,13 @@
-use super::{call, mcp_session, synthetic_bundle};
+use super::synthetic_bundle;
 use ouro_core::{
     CancelToken, ContentBlock, Message, ModelError, ModelExecutor, ModelRequest, ModelStream,
 };
 use ouro_daemon::{ControlConfig, ControlServer, Daemon, SyntheticModel};
 use ouro_mind::prompt::turn_context_of;
 use serde_json::{Value, json};
+use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
 
 const WHY: &str = "Fixture asked: check relay = blue";
@@ -21,6 +23,29 @@ fn fixture(home: &Path) -> PathBuf {
     )
     .unwrap();
     root
+}
+
+fn isolated_cli(home: &Path) -> Command {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_ouro-v2"));
+    cmd.env_clear()
+        .env("HOME", home)
+        .env("USERPROFILE", home)
+        .env("TMPDIR", home)
+        .env("TEMP", home)
+        .env("TMP", home)
+        .current_dir(home);
+    #[cfg(windows)]
+    if let Some(system) = std::env::var_os("SystemRoot") {
+        cmd.env("SystemRoot", system);
+    }
+    cmd
+}
+
+fn fixture_daemon(root: &Path) -> Daemon {
+    Daemon::open(root)
+        .unwrap()
+        .with_machine("fixture")
+        .with_messages_home(root)
 }
 
 #[derive(Default)]
@@ -80,7 +105,7 @@ fn check_access(messages: &[Message], level: &str) {
 }
 
 fn serve(root: &Path) -> (ControlServer, Arc<Witness>) {
-    let daemon = Daemon::open(root).unwrap();
+    let daemon = fixture_daemon(root);
     let witness = Arc::new(Witness::default());
     let server = ControlServer::start(
         Arc::new(daemon),
@@ -168,13 +193,13 @@ fn journal(root: &Path, session: &str) -> ouro_daemon::TurnRequest {
             |row| row.get(0),
         )
         .unwrap();
+    assert_redacted(&raw);
     serde_json::from_str(&raw).unwrap()
 }
 
 #[cfg(unix)]
 fn check_ouro_msg(named: bool) {
     use std::os::unix::fs::symlink;
-    use std::process::Command;
 
     let node = std::env::split_paths(&std::env::var_os("PATH").unwrap())
         .map(|dir| dir.join("node"))
@@ -258,8 +283,8 @@ fn run_with_access_probe(live: bool, flags: &[&str], level: &str) -> String {
         args.extend(["--local", "--synthetic"]);
     }
     args.extend_from_slice(flags);
-    let result = call(&args, "");
-    assert_eq!(result.exit, 0, "{}", result.stderr);
+    let result = isolated_cli(dir.path()).args(args).output().unwrap();
+    assert!(result.status.success(), "{result:?}");
     let req = journal(&root, "cli");
     assert_eq!(req.message, ACCESS);
     assert_eq!(format!("{:?}", req.trust), level);
@@ -275,9 +300,12 @@ fn run_with_access_probe(live: bool, flags: &[&str], level: &str) -> String {
 }
 
 fn check_cli(live: bool, named: bool, flags: &[&str], level: &str, source: &str) {
+    let from = format!("--from={NAME}");
+    let why_flag = format!("--why={WHY}");
     let mut args = flags.to_vec();
     if named {
-        args.extend(["--from", NAME, "--why", WHY]);
+        // Exercise the exact one-argument spelling emitted by ouro msg, also in Rust-only CI.
+        args.extend([from.as_str(), why_flag.as_str()]);
     }
     let context = run_with_access_probe(live, &args, level);
     if named {
@@ -332,7 +360,7 @@ fn old_journal(level: &str) {
     });
     let dir = tempfile::tempdir().unwrap();
     let root = fixture(dir.path());
-    let daemon = Daemon::open(&root).unwrap();
+    let daemon = fixture_daemon(&root);
     let direct = Witness::default();
     let req: ouro_daemon::TurnRequest = serde_json::from_value(old).unwrap();
     daemon.run_turn(&req, &direct).unwrap();
@@ -456,8 +484,47 @@ fn check_mcp(flags: &[&str], level: &str, source: &str) {
         "fixture-relay",
     ];
     args.extend_from_slice(flags);
-    let replies = mcp_session(&args, &[("send_message", json!({"message":ACCESS}))]);
-    assert_ne!(replies[0]["isError"], true, "{replies:?}");
+    // The server looks for an ancestor's session in HOME. Keep it in the fixture too.
+    let mut child = isolated_cli(dir.path())
+        .args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut input = child.stdin.take().unwrap();
+    let mut replies = BufReader::new(child.stdout.take().unwrap()).lines();
+    for message in [
+        json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{
+            "protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"test","version":"1"}}}),
+        json!({"jsonrpc":"2.0","method":"notifications/initialized"}),
+        json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{
+            "name":"send_message","arguments":{"message":ACCESS}}}),
+    ] {
+        writeln!(input, "{message}").unwrap();
+    }
+    let (send, receive) = std::sync::mpsc::channel();
+    let reader = std::thread::spawn(move || {
+        let reply = replies.find_map(|line| {
+            let reply: Value = serde_json::from_str(&line.unwrap()).unwrap();
+            (reply["id"] == 2).then_some(reply)
+        });
+        let _ = send.send(reply);
+    });
+    let reply = receive.recv_timeout(ouro_mcp::ClientOptions::default().request_timeout);
+    drop(input);
+    if reply.is_err() {
+        let _ = child.kill();
+    }
+    let status = child.wait().unwrap();
+    reader.join().unwrap();
+    let reply = reply
+        .expect("MCP response in time")
+        .expect("MCP response before EOF");
+    assert!(status.success(), "{status}");
+    assert!(
+        reply["result"].is_object() && reply["result"]["isError"] != true,
+        "{reply}"
+    );
     let context = witness.context(Some(level));
     assert_eq!(line(&context, "sense: "), "sense: mcp");
     assert_eq!(
