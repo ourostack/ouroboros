@@ -1,0 +1,1 @@
+An agent that says it has no tool for something is now asked to report the gap even when it doesn't start with "I", as in "I run the media server and have no tool for the thermostat". Such an answer used to go out with no reminder.
