@@ -1,0 +1,2 @@
+- On v2, `rest` can end a turn in the same step as other calls: they run first, then the turn ends. It used to skip every call beside it. If one of them fails or waits for an approval, or a message comes while they run, the turn goes on so the agent can read it, and says to call `rest` again to end it.
+- `rest` no longer needs a reason, and a reason can be any length.

@@ -439,17 +439,19 @@ impl Rest {
 
 impl ToolExecutor for Rest {
     fn descriptors(&self) -> Vec<ToolDescriptor> {
-        let mut args = json!({"type":"object","required":["reason"],"additionalProperties":false,
+        let mut args = json!({"type":"object","additionalProperties":false,
         "properties":{
-            "reason":{"type":"string","minLength":1,"maxLength":160,"description":"Why stay quiet? For example: already answered, or they're off to bed."},
+            "reason":{"type":"string","description":"Why stay quiet, in a few words your other sessions see. For example: already answered, or they're off to bed."},
             "react":{"type":"string","description":"Optional tapback, such as heart, thumbs_up or laugh. No text fallback."},
             "react_to":{"type":"string","description":"The message the tapback goes on, by its id. Left out, it is the turn's `message_id`, not one that arrived later."}
         }});
         let mut about = String::from(
-            "End the turn without a message. Call alone with a short reason when listening, someone else was asked, or the conversation has run its course. Before you rest in a live conversation, ask whether it is alive, not only whether you owe an answer: with a friend, something you're curious about or want to tell them is reason enough to speak. If a heartbeat finds nothing surprising, rest rather than inventing work. An owed answer stays visible. Optionally react to a message on a supported chat (Friend trust).",
+            "End the turn without a message. For when you are listening, someone else was asked, or the conversation is over. Calls beside it run first; if one fails or needs approval, or a message comes, the turn goes on so you can read it. Before you rest in a live conversation, ask whether it is alive, not only whether you owe an answer: with a friend, something you're curious about or want to tell them is reason enough to speak. If a heartbeat finds nothing surprising, rest rather than inventing work. An owed answer stays visible. Optionally react to a message on a supported chat (Friend trust).",
         );
         if self.call.is_some() {
-            about.push_str(" On this phone call, rest alone keeps the line open and listens. To end the call, include hang_up.");
+            about.push_str(
+                " On this phone call, rest without hang_up keeps the line open and listens.",
+            );
             args["properties"]["hang_up"] = json!({"type":"string","description":"Ends this phone call. Give your last words, such as your goodbye: they hear all of it, then the line drops. A goodbye sent as a reply leaves the line open. Empty hangs up without another word, even while they talk."});
         }
         vec![ToolDescriptor::new("rest", about, args).with_effect(
@@ -463,13 +465,7 @@ impl ToolExecutor for Rest {
     }
 
     fn execute(&self, call: &ToolCall, ctx: &ToolContext) -> ToolOutcome {
-        let Some(reason) = call.input["reason"]
-            .as_str()
-            .map(str::trim)
-            .filter(|s| !s.is_empty() && s.chars().count() <= 160)
-        else {
-            return ToolOutcome::error("Call rest with a reason of 1 to 160 characters.");
-        };
+        let reason = call.input["reason"].as_str().unwrap_or_default();
         if call.input.as_object().is_some_and(|args| {
             args.keys()
                 .any(|k| !matches!(k.as_str(), "reason" | "react" | "react_to" | "hang_up"))
@@ -481,7 +477,10 @@ impl ToolExecutor for Rest {
         let reason = self
             .redactor
             .redact(&reason.split_whitespace().collect::<Vec<_>>().join(" "));
-        let mut result = format!("rested: {}", reason.trim_end_matches('.'));
+        let mut result = match reason.trim_end_matches('.') {
+            "" => "rested".to_string(),
+            why => format!("rested: {why}"),
+        };
         let mut receipt = json!({"session":ctx.session_id, "reason":reason});
         if let Some(value) = call.input.get("react") {
             let Some(name) = value
