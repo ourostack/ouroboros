@@ -1,6 +1,7 @@
 //! `sense-mail`: Mail sense binary. Zero embedded SMTP listener; configured by CLI arguments
 //! and files only (zero environment variables).
 
+use ouro_sense_sdk::keychain::keychain_secret;
 use ouro_sense_sdk::telemetry::{TelemetryEvent, TelemetrySink};
 use ouro_sense_sdk::transport::{Connector, stdio_connector};
 use sense_mail::{
@@ -15,11 +16,15 @@ use std::sync::Arc;
 use std::time::Duration;
 
 const USAGE: &str = "usage: sense-mail (--sense-socket <path> | --stdio) --token-file <path> \\
---agent-id <id> --mailbox <addr> (--work-substrate-url <url> --api-token-file <path> | --hey-bin <path>) \\
+--agent-id <id> --mailbox <addr> \\
+(--work-substrate-url <url> (--api-token-file <path> | --keychain <service>) | --hey-bin <path>) \\
 [--private-key-id <id> --private-key-file <path>] [--poll-secs <n>] \\
 [--autonomy-policy-file <path>] [--state-dir <path>] \\
 [--health-listen <addr:port>]
 
+  --keychain              read the mail service's token and every --private-key-id from this
+                          service in the login keychain, where `ouro-v2 senses --connect mail`
+                          saves them; name --private-key-id once for each key
   --autonomy-policy-file  the autonomous-send policy for this mailbox; without one, outbound
                           mail is not gated, and the sense warns at startup
   --state-dir             where reply threads are kept (<dir>/senses/mail/threads.json), so
@@ -28,6 +33,19 @@ const USAGE: &str = "usage: sense-mail (--sense-socket <path> | --stdio) --token
   --health-listen         serve GET /health on this loopback address (such as
                           127.0.0.1:18795) to callers on this machine, for `ouro-v2 doctor`;
                           set `senses.mail.health_listen` in agent.json to the same address";
+
+/// Where the keychain holds the mail service's token. The service's host is part of the name, so
+/// a token only ever goes to the service it was given for. `ouro-v2 senses --connect mail` saves
+/// it under the same name.
+fn token_account(url: &str) -> String {
+    let host = url.split_once("://").map_or(url, |(_, rest)| rest);
+    let host = host.split('/').next().unwrap_or_default();
+    format!("senses/mail@{}", host.to_ascii_lowercase())
+}
+
+fn key_account(key_id: &str) -> String {
+    format!("senses/mail-key/{key_id}")
+}
 
 struct StderrSink;
 
@@ -49,7 +67,8 @@ struct Args {
     work_substrate_url: Option<String>,
     api_token_file: Option<PathBuf>,
     hey_bin: Option<String>,
-    private_key_id: Option<String>,
+    keychain: Option<String>,
+    private_key_ids: Vec<String>,
     private_key_file: Option<PathBuf>,
     poll_secs: Option<u64>,
     autonomy_policy_file: Option<PathBuf>,
@@ -71,7 +90,8 @@ fn parse(mut it: impl Iterator<Item = String>) -> Result<Args, String> {
             "--work-substrate-url" => a.work_substrate_url = Some(val("--work-substrate-url")?),
             "--api-token-file" => a.api_token_file = Some(val("--api-token-file")?.into()),
             "--hey-bin" => a.hey_bin = Some(val("--hey-bin")?),
-            "--private-key-id" => a.private_key_id = Some(val("--private-key-id")?),
+            "--keychain" => a.keychain = Some(val("--keychain")?),
+            "--private-key-id" => a.private_key_ids.push(val("--private-key-id")?),
             "--private-key-file" => a.private_key_file = Some(val("--private-key-file")?.into()),
             "--poll-secs" => {
                 let s = val("--poll-secs")?;
@@ -101,6 +121,37 @@ fn read_file(path: &PathBuf, what: &str) -> Result<String, String> {
     Ok(trimmed)
 }
 
+fn saved_secret(service: &str, account: &str, what: &str) -> Result<String, String> {
+    keychain_secret(service, account)
+        .map_err(|e| format!("the {what} in the keychain: {e}"))?
+        .ok_or_else(|| format!("the keychain has no {what} under {service}, {account}"))
+}
+
+/// The keys mail was encrypted to, by ID. The keychain keeps each on one line, so its line breaks
+/// are written there as `\n`.
+fn private_keys(a: &Args) -> Result<BTreeMap<String, String>, String> {
+    match (
+        &a.keychain,
+        &a.private_key_file,
+        a.private_key_ids.as_slice(),
+    ) {
+        (Some(service), None, ids) => ids
+            .iter()
+            .map(|id| {
+                let key = saved_secret(service, &key_account(id), "private key")?;
+                Ok((id.clone(), key.replace("\\n", "\n")))
+            })
+            .collect(),
+        (Some(_), Some(_), _) => Err("give either --private-key-file or --keychain".into()),
+        (None, Some(file), [id]) => Ok(BTreeMap::from([(
+            id.clone(),
+            read_file(file, "private key")?,
+        )])),
+        (None, None, []) => Ok(BTreeMap::new()),
+        (None, ..) => Err("give one --private-key-id with one --private-key-file".into()),
+    }
+}
+
 fn host_connector(a: &Args) -> Result<Arc<dyn Connector>, String> {
     match (&a.socket, a.stdio) {
         (Some(_), true) => Err("use either --sense-socket or --stdio, not both".into()),
@@ -124,6 +175,7 @@ fn run() -> Result<(), String> {
         sense_mail::health::loopback_addrs(listen).map_err(|e| e.to_string())?;
     }
     let connector = host_connector(&a)?;
+    let private_keys = private_keys(&a)?;
     let token_file = a.token_file.ok_or("--token-file is required")?;
     let sense_token = read_file(&token_file, "token")?;
     let agent_id = a.agent_id.ok_or("--agent-id is required")?;
@@ -140,16 +192,12 @@ fn run() -> Result<(), String> {
         a.socket.as_deref().map(Path::new),
     );
 
-    let mut private_keys = BTreeMap::new();
-    if let (Some(kid), Some(kf)) = (a.private_key_id, a.private_key_file) {
-        private_keys.insert(kid, read_file(&kf, "private key")?);
-    }
-
     let adapter: Arc<dyn MailAdapter> = if let Some(url) = a.work_substrate_url {
-        let api_token = read_file(
-            &a.api_token_file.ok_or("--api-token-file is required")?,
-            "api token",
-        )?;
+        let api_token = match (&a.api_token_file, &a.keychain) {
+            (Some(file), None) => read_file(file, "api token")?,
+            (None, Some(service)) => saved_secret(service, &token_account(&url), "api token")?,
+            _ => return Err("give either --api-token-file or --keychain".into()),
+        };
         Arc::new(WorkSubstrateAdapter::new(WorkSubstrateConfig {
             base_url: url,
             bearer_token: api_token,

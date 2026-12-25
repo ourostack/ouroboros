@@ -74,6 +74,12 @@ Use `ouro status` to confirm the named agent shows Mail as ready/running. `ouro 
 
 Use `ouro connect mail --agent <agent>` when repairing Mailroom specifically. It uses the same Mailroom setup path as `ouro account ensure`. Use `--rotate-missing-mail-keys` only when hosted key ids are present but the matching private keys are absent from the agent vault.
 
+### On ouro-v2
+
+On a Mac, both commands do the whole setup for an agent on ouro-v2. The agent asks its human who runs the mail service for its token and passes it with `--api-key-file <path, or /dev/stdin>`; an agent that had hosted mail on v1 needs no token. The token and the private keys are kept in this Mac's login keychain instead of the agent vault, and the command restarts the agent itself when it has to.
+
+The agent can write only to people on its list, replies included, and can't ask for one message to be let through. Its human decides who is on the list, and the agent then runs `ouro connect mail --agent <agent> --may-write <address or domain>`, with one `--may-write` for each. That replaces the list; `--may-write nobody` empties it.
+
 ## Reading Mail
 
 Agents read mail through bounded, access-logged tools:

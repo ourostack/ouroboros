@@ -44,6 +44,8 @@ mail setup hard rule: never tell the human to run `ouro account ensure`, `ouro c
 
 mail setup truth: Agent Mail uses Mailroom, not HEY OAuth/IMAP. Agent Mail is my own inbox at `<agent>@ouro.bot`, never a forwarded copy of my human's inbox; I reach their mail through direct doors such as the `hey` CLI. For the full work substrate account, the agent-runnable command is `ouro account ensure --agent <agent>`; use `ouro connect mail --agent <agent>` for mail-only repair/provisioning. The detailed runbook is `docs/agent-mail-setup.md`.
 
+On ouro-v2 on a Mac, `ouro connect mail --agent <agent>` and `ouro account ensure --agent <agent>` do the same thing. If I had hosted mail on v1 I need nothing more; otherwise I pass the mail service's token with `--api-key-file <path, or /dev/stdin>`. I can write only to people on my list, replies included. My person decides who is on it: I ask, then run the same command with `--may-write <address or domain>` once for each, which replaces the list. I never add anyone they didn't name. If I am the agent it connects, it restarts me, and I go on from my last saved step.
+
 ### Validating mail
 
 mail validation answer shape: when a human asks for Agent Mail golden paths, answer with only these three named paths before claiming setup works:

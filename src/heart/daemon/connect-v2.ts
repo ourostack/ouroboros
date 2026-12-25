@@ -44,6 +44,8 @@ interface Installer {
   again: string
   /** What another run is for once it works, before the command. */
   toChange: string
+  /** What that run needs, when it isn't what setting it up again needs. */
+  changedBy?: string
   /** What setting it up again needs, before the command. */
   withIt: string
   /** Whether setting it up needs an answer from someone. */
@@ -73,6 +75,17 @@ const INSTALLERS: Partial<Record<ConnectTarget, Installer>> = {
     asks: true,
     given: (command) => command.apiKeyFile !== undefined || teamsFlag(command) !== undefined,
     run: connectTeams,
+  },
+  mail: {
+    off: "Off. It gives the agent an address of its own, and needs the mail service's token.",
+    again: "--api-key-file <path, or /dev/stdin>",
+    toChange: "To change who it may write to, run",
+    changedBy: "--may-write <address or domain>, once for each, or `nobody`. That replaces the list. When the mail service's token changes, run it with --api-key-file <path>",
+    withIt: "To set it up again with the mail service's token",
+    asks: true,
+    given: (command) => command.apiKeyFile !== undefined || command.serverUrl !== undefined || command.port !== undefined || mailFlag(command) !== undefined,
+    run: connectMail,
+    about: async (agent, deps) => `${mailAddress(agent, deps)}${mayWrite(agent, deps)}`,
   },
   telegram: {
     off: "Off. It needs a bot of its own, which @BotFather in Telegram makes.",
@@ -239,8 +252,8 @@ function isOn(names: string[], on: Set<string>): boolean {
 /** Whether ouro-v2 has yet to set this channel up here. One that v1 left on under its own name counts too. */
 function notSetUp(agent: string, { senses, target }: Channel, { on, unread }: Senses, row: Row & { works: boolean }, deps: OuroCliDeps): boolean {
   if (unread || row.works || row.elsewhere) return false
-  // v1 calls Teams by the same name. Only a job here says that ouro-v2 runs it on this Mac.
-  return !on.has(senses[0]!) || (target === "teams" && row.command!.startsWith("ouro repair") && !teamsJob(agent, deps))
+  // v1 calls Teams and mail by the same names. Only a job here says that ouro-v2 runs one on this Mac.
+  return !on.has(senses[0]!) || ((target === "teams" || target === "mail") && row.command!.startsWith("ouro repair") && !jobHere(`sense-${target}`, agent, deps))
 }
 
 /** A channel's state, and whether it needs someone to do something about it. */
@@ -411,14 +424,14 @@ function homeOf(deps: OuroCliDeps): string {
   return deps.homeDir ?? os.homedir()
 }
 
-/** Whether this Mac has a job that listens to Teams for the agent, whoever wrote it. agent.json can't say: other Macs share it. */
-function teamsJob(agent: string, deps: OuroCliDeps): boolean {
+/** Whether this Mac has a job that runs this channel's program for the agent, whoever wrote it. agent.json can't say: other Macs share it. */
+function jobHere(program: string, agent: string, deps: OuroCliDeps): boolean {
   const jobs = path.join(homeOf(deps), "Library", "LaunchAgents")
   try {
     return fs.readdirSync(jobs).some((file) => {
       if (!file.endsWith(".plist")) return false
       const job = fs.readFileSync(path.join(jobs, file), "latin1")
-      return job.includes("sense-teams") && job.includes(`/${agent}.ouro/`)
+      return job.includes(program) && job.includes(`/${agent}.ouro/`)
     })
   } catch {
     return false
@@ -440,7 +453,7 @@ async function v1Teams(agent: string, deps: OuroCliDeps): Promise<{ bot: { clien
 /** Hands ouro-v2 a bot's client secret, which it tests with Microsoft, keeps and starts listening with. It says how that went. */
 async function connectTeams(agent: string, command: ConnectCommand, deps: OuroCliDeps): Promise<string> {
   // What isn't given again stays as ouro-v2 has it here.
-  const now = teamsJob(agent, deps)
+  const now = jobHere("sense-teams", agent, deps)
   const { on, listen: before } = teamsSetting(agent, deps)
   const v1 = now ? { bot: {}, problem: "" } as Awaited<ReturnType<typeof v1Teams>> : await v1Teams(agent, deps)
   const name = shellArg(agent)
@@ -477,6 +490,92 @@ async function connectTeams(agent: string, command: ConnectCommand, deps: OuroCl
     ...(tenant ? ["--allowed-tenant", tenant] : []),
     ...(command.a2aPublicUrl ? ["--public-url", command.a2aPublicUrl] : []),
   ], "nothing was changed", deps, secret)
+}
+
+const MAIL_SERVICE = "https://mail.ouro.bot"
+
+function mailFlag(command: ConnectCommand): string | undefined {
+  return command.rotateMissingMailKeys ? "--rotate-missing-mail-keys" : command.mayWrite !== undefined ? "--may-write" : undefined
+}
+
+/** The agent's address, as ouro-v2 keeps it here with the list of who it may write to. */
+function mailAddress(agent: string, deps: OuroCliDeps): string {
+  const { mailboxAddress } = readJsonObject(path.join(agentBundleRoot(agent, deps), "state", "senses", "mail", "may-write.json"))
+  return mailboxAddress ? ` Its address is ${mailboxAddress}.` : ""
+}
+
+/** Who the agent may write to, as the list ouro-v2 keeps here says. Nothing when it keeps none. */
+function mayWrite(agent: string, deps: OuroCliDeps): string {
+  const { allowedRecipients, allowedDomains, enabled, killSwitch } = readJsonObject(path.join(agentBundleRoot(agent, deps), "state", "senses", "mail", "may-write.json")) as { allowedRecipients?: string[]; allowedDomains?: string[]; enabled?: boolean; killSwitch?: boolean }
+  if (!Array.isArray(allowedRecipients) || !Array.isArray(allowedDomains)) return ""
+  const names = enabled && !killSwitch ? [...allowedRecipients, ...allowedDomains.map((domain) => `anyone at ${domain.replace(/^@/u, "")}`)] : []
+  return names.length > 0 ? ` It writes only to ${names.join(", ")}.` : " It writes to nobody."
+}
+
+interface V1Mail {
+  url?: string
+  token?: string
+  privateKeys?: Record<string, string>
+  policy?: unknown
+}
+
+/** The hosted mail the agent had on v1, and why its vault can't be read when it can't. */
+async function v1Mail(agent: string, deps: OuroCliDeps): Promise<{ had: V1Mail; problem: string }> {
+  if (!readJsonObject(path.join(agentBundleRoot(agent, deps), "agent.json")).vault) return { had: {}, problem: "" }
+  const read = await refreshRuntimeCredentialConfig(agent)
+  if (!read.ok) return { had: {}, problem: read.reason === "missing" ? "" : read.error }
+  const { workSubstrate, mailroom } = read.config as {
+    workSubstrate?: { mode?: string; mailControl?: { url?: string; token?: string; adminToken?: string } }
+    mailroom?: { privateKeys?: Record<string, string>; autonomousSendPolicy?: unknown }
+  }
+  // Without the hosted service, v1's mailbox was a folder on one machine, which ouro-v2 doesn't read.
+  if (workSubstrate?.mode !== "hosted") return { had: {}, problem: "" }
+  const { url, token, adminToken } = workSubstrate.mailControl ?? {}
+  return { had: { url, token: url ? token || adminToken : undefined, privateKeys: mailroom?.privateKeys, policy: mailroom?.autonomousSendPolicy }, problem: "" }
+}
+
+/** Hands ouro-v2 the mail service's token, with the keys and the list of people the agent had on v1. It says how that went. */
+async function connectMail(agent: string, command: ConnectCommand, deps: OuroCliDeps): Promise<string> {
+  // What isn't given again stays as ouro-v2 has it here.
+  const now = jobHere("sense-mail", agent, deps)
+  const { mail } = (readJsonObject(path.join(agentBundleRoot(agent, deps), "agent.json")).senses ?? {}) as { mail?: { enabled?: unknown; health_listen?: unknown } }
+  const v1: Awaited<ReturnType<typeof v1Mail>> = now ? { had: {}, problem: "" } : await v1Mail(agent, deps)
+  const name = shellArg(agent)
+  if (v1.problem && mail?.enabled === true && typeof mail.health_listen !== "string" && !command.rotateMissingMailKeys) {
+    throw connectRefusal("v1-vault-unread", `${agent} had mail on v1, and its vault, which has the key that opens its mailbox, can't be read: ${v1.problem} Nothing was changed. Run: ouro vault unlock --agent ${name}\nTo go on without its older mail instead, add --rotate-missing-mail-keys.`)
+  }
+  // A token only ever goes to the service it was given for.
+  const plain = (url: string | undefined) => url?.toLowerCase().replace(/\/+$/u, "")
+  const had: V1Mail = command.serverUrl === undefined || plain(command.serverUrl) === plain(v1.had.url) ? v1.had : {}
+  const server = command.serverUrl ?? had.url
+  const { promptInput, promptSecret } = deps
+  const asks = canAskPerson(deps) && promptInput !== undefined && promptSecret !== undefined
+  // The token it has still does unless this is about another service, or nothing says what is wrong.
+  const keeps = now && command.serverUrl === undefined && (command.port !== undefined || mailFlag(command) !== undefined)
+  let token = ""
+  if (command.apiKeyFile !== undefined) token = await askForKey({ question: "", noTerminal: "", keyFile: command.apiKeyFile }, deps)
+  else if (had.token) {
+    deps.writeStdout(`Using the mail ${agent} had on v1.`)
+  } else if (asks && !keeps) {
+    const saved = (now || command.rotateMissingMailKeys) && command.serverUrl === undefined ? " Press Return to keep the one it has." : ""
+    token = (await promptSecret(`Token of the mail service (${server ?? (now ? "the one it uses" : MAIL_SERVICE)}), from whoever runs it.${saved} `)).trim()
+  } else if (v1.problem) {
+    // ouro-v2 may have a token saved from an earlier try, and says so when it has none.
+    deps.writeStdout(`If ${agent} had mail on v1, its vault has the token but can't be read: ${v1.problem} To use that one: ouro vault unlock --agent ${name}`)
+  }
+  let to = command.mayWrite
+  if (to === undefined && !now && !had.policy && asks && !mayWrite(agent, deps)) {
+    to = (await promptInput(`Who may ${agent} write to? Addresses, or a domain such as example.com for everyone there, with spaces between. Press Return for nobody yet: `)).trim() || undefined
+  }
+  // ouro-v2 uses v1's token only when none is given and none is saved from an earlier try.
+  const given = had.token || had.privateKeys || had.policy ? JSON.stringify({ token, v1Token: had.token, privateKeys: had.privateKeys, autonomousSendPolicy: had.policy }) : token
+  return runOnV2(agent, "senses", [
+    "--connect", "mail",
+    ...(command.port === undefined ? [] : ["--listen", `127.0.0.1:${command.port}`]),
+    ...(server ? ["--server-url", server] : []),
+    ...(to ? ["--may-write", to] : []),
+    ...(command.rotateMissingMailKeys ? ["--rotate-missing-mail-keys"] : []),
+  ], "nothing was changed", deps, given)
 }
 
 function a2aFlag(command: ConnectCommand): string | undefined {
@@ -555,9 +654,10 @@ async function connectChannel(agent: string, channel: Channel, command: ConnectC
   if (installer?.given(command)) return installer.run(agent, command, deps)
   const senses = await readSenses(v2Asker(agent, deps), channel.senses)
   const row = channelRow(agent, channel.senses, senses)
-  const again = `ouro connect ${wordFor(channel.target)} --agent ${shellArg(agent)} ${installer?.again}`
+  const run = `ouro connect ${wordFor(channel.target)} --agent ${shellArg(agent)}`
+  const again = `${run} ${installer?.again}`
   if (row.works) {
-    const about = installer && !row.elsewhere ? `${await installer.about?.(agent, deps) ?? ""} ${installer.toChange}: ${again}` : ""
+    const about = installer && !row.elsewhere ? `${await installer.about?.(agent, deps) ?? ""} ${installer.toChange}: ${run} ${installer.changedBy ?? installer.again}` : ""
     const message = `${channel.label} is set up. ${row.summary}${about}`
     deps.writeStdout(message)
     return message
@@ -674,7 +774,7 @@ export async function connectOnV2(command: ConnectCommand & { agent: string }, d
   const { agent, target } = command
   emitNervesEvent({ component: "daemon", event: "daemon.v2_connect", message: "opened connections for an ouro-v2 agent", meta: { agent, target: target ?? "menu" } })
   // Where a channel is set up by hand, its address is part of that.
-  const flag = command.rotateMissingMailKeys ? "--rotate-missing-mail-keys" : process.platform === "darwin" ? undefined : command.serverUrl !== undefined ? "--server-url" : teamsFlag(command)
-  if (flag) throw connectRefusal("v1-only-flag", `${flag} works only for agents on v1. ${agent} runs on ouro-v2. Nothing was changed. Without it, run: ouro connect ${wordFor(target!)} --agent ${shellArg(agent)}`)
+  const flag = process.platform === "darwin" ? undefined : mailFlag(command) ?? (command.serverUrl !== undefined ? "--server-url" : teamsFlag(command))
+  if (flag) throw connectRefusal("v1-only-flag", `${flag} is for setting this up, which on ouro-v2 is done by hand except on a Mac. ${agent} runs on ouro-v2. Nothing was changed. Without it, run: ouro connect ${wordFor(target!)} --agent ${shellArg(agent)}`)
   return target ? connect(agent, target, command, deps) : menu(agent, deps)
 }

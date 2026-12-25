@@ -2,6 +2,8 @@
 
 #[cfg(unix)]
 mod ends_on_panic;
+#[cfg(unix)]
+mod keychain;
 mod mail;
 mod mail_health;
 mod policy;
