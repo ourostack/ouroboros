@@ -90,6 +90,15 @@ const INSTALLERS: Partial<Record<ConnectTarget, Installer>> = {
     run: connectMail,
     about: async (agent, deps) => `${mailAddress(agent, deps)}${mayWrite(agent, deps)}`,
   },
+  voice: {
+    off: "Off. It lets people phone the agent, and needs a Twilio number and an OpenAI key.",
+    again: "--api-key-file <path, or /dev/stdin>",
+    toChange: "To give it a new Twilio auth token or OpenAI key, run",
+    withIt: "To set it up again with its Twilio auth token and OpenAI key",
+    asks: true,
+    given: (command) => command.apiKeyFile !== undefined || voiceFlag(command) !== undefined,
+    run: connectVoice,
+  },
   telegram: {
     off: "Off. It needs a bot of its own, which @BotFather in Telegram makes.",
     again: "--api-key-file <path, or /dev/stdin>",
@@ -255,8 +264,8 @@ function isOn(names: string[], on: Set<string>): boolean {
 /** Whether ouro-v2 has yet to set this channel up here. One that v1 left on under its own name counts too. */
 function notSetUp(agent: string, { senses, target }: Channel, { on, unread }: Senses, row: Row & { works: boolean }, deps: OuroCliDeps): boolean {
   if (unread || row.works || row.elsewhere) return false
-  // v1 calls Teams and mail by the same names. Only a job here says that ouro-v2 runs one on this Mac.
-  return !on.has(senses[0]!) || ((target === "teams" || target === "mail") && row.command!.startsWith("ouro repair") && !jobHere(`sense-${target}`, agent, deps))
+  // v1 calls Teams, mail and voice by the same names. Only a job here says that ouro-v2 runs one on this Mac.
+  return !on.has(senses[0]!) || ((target === "teams" || target === "mail" || target === "voice") && row.command!.startsWith("ouro repair") && !jobHere(`sense-${target}`, agent, deps))
 }
 
 /** A channel's state, and whether it needs someone to do something about it. */
@@ -427,14 +436,14 @@ function homeOf(deps: OuroCliDeps): string {
   return deps.homeDir ?? os.homedir()
 }
 
-/** Whether this Mac has a job that runs this channel's program for the agent, whoever wrote it. agent.json can't say: other Macs share it. */
-function jobHere(program: string, agent: string, deps: OuroCliDeps): boolean {
+/** Whether this Mac has a job that runs this channel's program for the agent, whoever wrote it, with `option` when one is given. agent.json can't say: other Macs share it. */
+function jobHere(program: string, agent: string, deps: OuroCliDeps, option = ""): boolean {
   const jobs = path.join(homeOf(deps), "Library", "LaunchAgents")
   try {
     return fs.readdirSync(jobs).some((file) => {
       if (!file.endsWith(".plist")) return false
       const job = fs.readFileSync(path.join(jobs, file), "latin1")
-      return job.includes(program) && job.includes(`/${agent}.ouro/`)
+      return job.includes(program) && job.includes(`/${agent}.ouro/`) && job.includes(option)
     })
   } catch {
     return false
@@ -581,6 +590,143 @@ async function connectMail(agent: string, command: ConnectCommand, deps: OuroCli
   ], "nothing was changed", deps, given)
 }
 
+function voiceFlag(command: ConnectCommand): string | undefined {
+  return command.accountSid !== undefined ? "--account-sid" : command.number !== undefined ? "--number" : command.voice !== undefined ? "--voice" : a2aFlag(command)
+}
+
+/** The port `ouro-v2` takes calls on when nothing says another, as v1's setup steps named it. */
+const VOICE_PORT = 18910
+
+/** The voices OpenAI's realtime models have. v1 could keep a name that isn't one. */
+const VOICES = ["alloy", "ash", "ballad", "cedar", "coral", "echo", "marin", "sage", "shimmer", "verse"]
+
+interface PhoneSecrets {
+  twilioToken?: string
+  openaiKey?: string
+}
+
+/** Which of the given words is the Twilio auth token and which the OpenAI key, by their shape, so neither ever goes to the other's service. */
+function phoneSecrets(text: string): PhoneSecrets {
+  const words = text.split(/\s+/).filter(Boolean)
+  const twilioToken = words.find((word) => /^[0-9a-f]{32}$/i.test(word))
+  const openaiKey = words.find((word) => /^sk-[\x21-\x7e]+$/.test(word))
+  if (words.some((word) => word !== twilioToken && word !== openaiKey)) {
+    throw connectRefusal("phone-secret-unclear", "One of these is neither a Twilio auth token, which is 32 letters and digits, nor an OpenAI API key, which starts with sk-. A Twilio API key won't do. Copy them again: the auth token from the front page of the Twilio console, the key from platform.openai.com. Nothing was sent or saved.")
+  }
+  return { twilioToken, openaiKey }
+}
+
+interface V1Voice extends PhoneSecrets {
+  account?: string
+  publicUrl?: string
+  port?: number
+  voice?: string
+  /** Where its number sent calls. */
+  was: string[]
+}
+
+/** The phone line the agent had on v1, and why its vault can't be read when it can't. */
+async function v1Voice(agent: string, deps: OuroCliDeps): Promise<{ had: V1Voice; problem: string }> {
+  const none = { was: [] }
+  if (!readJsonObject(path.join(agentBundleRoot(agent, deps), "agent.json")).vault) return { had: none, problem: "" }
+  const read = await refreshRuntimeCredentialConfig(agent)
+  if (!read.ok) return { had: none, problem: read.reason === "missing" ? "" : read.error }
+  const { voice, integrations } = read.config as {
+    voice?: { twilioAccountSid?: string; twilioAuthToken?: string; openaiRealtimeApiKey?: string; openaiRealtimeVoice?: string }
+    integrations?: { openaiApiKey?: string; openaiEmbeddingsApiKey?: string }
+  }
+  const { voice: here } = (await v1MachineConfig(agent, deps)).config as { voice?: { twilioPublicUrl?: string; twilioBasePath?: string; twilioPort?: number; openaiRealtimeVoice?: string } }
+  const publicUrl = here?.twilioPublicUrl?.replace(/\/+$/u, "")
+  const speaks = voice?.openaiRealtimeVoice ?? here?.openaiRealtimeVoice
+  const { agentScopedTwilioPhoneBasePath } = await import("../../senses/voice/twilio-phone-runtime")
+  const basePath = (here?.twilioBasePath || agentScopedTwilioPhoneBasePath(agent)).replace(/^\/*|\/+$/gu, "")
+  return {
+    had: {
+      account: voice?.twilioAccountSid,
+      twilioToken: voice?.twilioAuthToken,
+      openaiKey: voice?.openaiRealtimeApiKey || integrations?.openaiApiKey || integrations?.openaiEmbeddingsApiKey,
+      publicUrl,
+      port: here?.twilioPort,
+      voice: speaks && VOICES.includes(speaks) ? speaks : undefined,
+      // The second is the address v1 used before each agent had one of its own.
+      was: publicUrl ? [`${publicUrl}/${basePath}/incoming`, `${publicUrl}/voice/twilio/incoming`] : [],
+    },
+    problem: "",
+  }
+}
+
+/** Has ouro-v2 check the phone line and set up what isn't. What isn't given stays as ouro-v2 has it here. */
+function setUpVoice(agent: string, listen: string, line: { account?: string; publicUrl?: string; number?: string; voice?: string }, secrets: PhoneSecrets, v1: { was: string[]; keys?: PhoneSecrets }, deps: OuroCliDeps): Promise<string> {
+  return runOnV2(agent, "senses", [
+    "--connect", "voice", "--listen", listen,
+    ...(line.account ? ["--account-sid", line.account] : []),
+    ...(line.publicUrl ? ["--public-url", line.publicUrl] : []),
+    ...(line.number ? ["--number", line.number] : []),
+    ...(line.voice ? ["--voice", line.voice] : []),
+  ], "nothing was changed", deps, JSON.stringify({ ...secrets, v1: v1.keys, was: v1.was }))
+}
+
+/** Where the agent takes calls, as its agent.json says. v1 never says it there. */
+function voiceSetting(agent: string, deps: OuroCliDeps): { on: boolean; listen?: string } {
+  const { voice } = (readJsonObject(path.join(agentBundleRoot(agent, deps), "agent.json")).senses ?? {}) as { voice?: { enabled?: unknown; listen?: unknown } }
+  return { on: voice?.enabled === true, listen: typeof voice?.listen === "string" ? voice.listen : undefined }
+}
+
+/** Has ouro-v2 look at a phone line that works: whether Twilio and OpenAI still take its keys, and its number still leads here. */
+async function recheckVoice(agent: string, deps: OuroCliDeps): Promise<string> {
+  const { was } = (await v1Voice(agent, deps)).had
+  await setUpVoice(agent, voiceSetting(agent, deps).listen ?? `127.0.0.1:${VOICE_PORT}`, {}, {}, { was }, deps)
+  const { toChange, again } = INSTALLERS.voice!
+  deps.writeStdout(`${toChange}: ouro connect voice --agent ${shellArg(agent)} ${again}`)
+  return ""
+}
+
+/** Hands ouro-v2 a Twilio account, an OpenAI key and the address calls come in at. It tests them, starts answering, points the number here and says how that went. */
+async function connectVoice(agent: string, command: ConnectCommand, deps: OuroCliDeps): Promise<string> {
+  const now = jobHere("sense-voice", agent, deps)
+  const { on, listen: before } = voiceSetting(agent, deps)
+  const v1 = await v1Voice(agent, deps)
+  const name = shellArg(agent)
+  if (v1.problem && !now && on && !before && command.port === undefined) {
+    throw connectRefusal("v1-vault-unread", `${agent} had a phone line on v1, and its vault, which has its keys and port, can't be read: ${v1.problem} Nothing was changed. Run: ouro vault unlock --agent ${name}\nTo set it up without them instead, add --port ${VOICE_PORT}.`)
+  }
+  // Once it is set up here, ouro-v2 has everything but the addresses v1's number may still ring.
+  const had: V1Voice = now ? { was: v1.had.was } : v1.had
+  const { promptInput, promptSecret } = deps
+  const asks = canAskPerson(deps) && promptInput !== undefined && promptSecret !== undefined
+  const listen = command.port === undefined && before ? before : `127.0.0.1:${command.port ?? had.port ?? VOICE_PORT}`
+  const port = listen.slice(listen.lastIndexOf(":") + 1)
+  let account = command.accountSid ?? had.account
+  let publicUrl = command.a2aPublicUrl ?? had.publicUrl
+  // A token opens one account.
+  const kept: PhoneSecrets = { twilioToken: account === had.account ? had.twilioToken : undefined, openaiKey: had.openaiKey }
+  if (!now && !asks && (!account || !publicUrl || (command.apiKeyFile === undefined && !(kept.twilioToken && kept.openaiKey)))) {
+    await askForKey({
+      question: "",
+      noTerminal: `${agent} needs a Twilio account with a phone number, an OpenAI API key, and an https address that leads to port ${port} of this Mac, and there is no terminal to type them in. Put the Twilio auth token and the OpenAI key in a file, each on its own line, or pipe them in, and run: ouro connect voice --agent ${name} --account-sid <AC…> --public-url <https address> --api-key-file <path, or /dev/stdin>${v1.problem ? `\nIf ${agent} had a phone line on v1, its vault has them but can't be read: ${v1.problem} To use those: ouro vault unlock --agent ${name}` : ""}`,
+    }, { ...deps, promptSecret: undefined })
+  }
+  if (!now && asks) deps.writeStdout(`People will call ${agent} at a Twilio number, and OpenAI's voice model speaks for it. Both charge for calls. Twilio needs an https address that leads to port ${port} of this Mac: start a tunnel to it first, such as Tailscale Funnel or Cloudflare Tunnel.`)
+  if (!now && !account) account = (await promptInput!("Twilio Account SID, from the front page of the Twilio console (it starts with AC): ")).trim()
+  if (!now && !publicUrl) publicUrl = (await promptInput!(`The tunnel's https address, which leads to port ${port}: `)).trim()
+  let secrets: PhoneSecrets
+  // The keys it has still do, unless this is about another account or nothing says what is wrong.
+  const keeps = now && voiceFlag(command) !== undefined && (command.accountSid === undefined || jobHere("sense-voice", agent, deps, command.accountSid))
+  if (command.apiKeyFile !== undefined) secrets = phoneSecrets(await askForKey({ question: "", noTerminal: "", keyFile: command.apiKeyFile }, deps))
+  else if (asks && !keeps) {
+    const or = (old: string | undefined) => now ? " Press Return to keep the one it has." : old ? " Press Return to keep the one it had on v1." : ""
+    const typed = [
+      await promptSecret(`Twilio auth token, from the same page.${or(kept.twilioToken)} `),
+      await promptSecret(`OpenAI API key, from platform.openai.com.${or(kept.openaiKey)} `),
+    ]
+    secrets = phoneSecrets(typed.join("\n"))
+  } else {
+    secrets = {}
+    if (!now) deps.writeStdout(`Using the Twilio account and OpenAI key ${agent} had on v1. For new ones, add --api-key-file <path, or /dev/stdin>.`)
+  }
+  return setUpVoice(agent, listen, { account, publicUrl, number: command.number, voice: command.voice ?? had.voice }, secrets, { was: had.was, keys: now ? undefined : kept }, deps)
+}
+
 function a2aFlag(command: ConnectCommand): string | undefined {
   return command.a2aHost !== undefined ? "--host" : command.port !== undefined ? "--port" : command.a2aPublicUrl !== undefined ? "--public-url" : undefined
 }
@@ -707,6 +853,8 @@ async function connectChannel(agent: string, channel: Channel, command: ConnectC
   const row = channelRow(agent, channel.senses, senses)
   const run = `ouro connect ${wordFor(channel.target)} --agent ${shellArg(agent)}`
   const again = `${run} ${installer?.again}`
+  // Its number is set at Twilio, where nothing here sees it change. A line set up by hand has its keys elsewhere.
+  if (row.works && !row.elsewhere && channel.target === "voice" && installer && jobHere("sense-voice", agent, deps, "--keychain")) return recheckVoice(agent, deps)
   if (row.works) {
     const about = installer && !row.elsewhere ? `${await installer.about?.(agent, deps) ?? ""} ${installer.toChange}: ${run} ${installer.changedBy ?? installer.again}` : ""
     const message = `${channel.label} is set up. ${row.summary}${about}`
@@ -825,7 +973,7 @@ export async function connectOnV2(command: ConnectCommand & { agent: string }, d
   const { agent, target } = command
   emitNervesEvent({ component: "daemon", event: "daemon.v2_connect", message: "opened connections for an ouro-v2 agent", meta: { agent, target: target ?? "menu" } })
   // Where a channel is set up by hand, its address is part of that.
-  const flag = process.platform === "darwin" ? undefined : mailFlag(command) ?? (command.serverUrl !== undefined ? "--server-url" : teamsFlag(command))
+  const flag = process.platform === "darwin" ? undefined : mailFlag(command) ?? (command.serverUrl !== undefined ? "--server-url" : command.appId !== undefined || command.tenant !== undefined ? teamsFlag(command) : voiceFlag(command))
   if (flag) throw connectRefusal("v1-only-flag", `${flag} is for setting this up, which on ouro-v2 is done by hand except on a Mac. ${agent} runs on ouro-v2. Nothing was changed. Without it, run: ouro connect ${wordFor(target!)} --agent ${shellArg(agent)}`)
   return target ? connect(agent, target, command, deps) : menu(agent, deps)
 }

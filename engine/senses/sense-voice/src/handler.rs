@@ -12,7 +12,7 @@ use crate::dial::{Dialer, OUTCOME_WAIT, PlacedCall};
 use ouro_sense_sdk::telemetry::{Level, TelemetryEvent, TelemetrySink};
 use ouro_sense_sdk::{
     ActionRequest, ActionResult, DeliveryReceipt, InboundParams, OutboundParams, RpcError,
-    SenseClient, SenseHandler, code, now_ms,
+    SenseClient, SenseHandler, code, now_ms, random_token_hex,
 };
 use ouro_voice_sense::control::{VoiceControlCommand, decode_control_request};
 use ouro_voice_sense::floor::{
@@ -21,7 +21,8 @@ use ouro_voice_sense::floor::{
 use ouro_voice_sense::reconnect::{AudioChunk, LinkState, RealtimeSessionManager, ReconnectConfig};
 use serde_json::{Value, json};
 use std::collections::{HashMap, VecDeque};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
+use std::net::{SocketAddr, ToSocketAddrs};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
 pub(crate) fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -238,8 +239,17 @@ fn still_open(why: &str) -> RpcError {
     RpcError::new(code::TERMINAL, message)
 }
 
+/// How long the sense's own public address gets to answer a probe: what Twilio and OpenAI get in
+/// `bridge.rs`. Chosen by the session that wrote the probe, 2026-12-25; moderately sure.
+const OWN_ADDRESS_WAIT: Duration = Duration::from_secs(10);
+
 pub struct VoiceHandler {
     public_base_url: String,
+    /// Tells this process from another agent's or another Mac's, which may hold the same Twilio
+    /// token: asked through a public address, it says where that address leads.
+    instance: String,
+    /// Where the HTTP server listens and for which agent, once it does.
+    served: OnceLock<SocketAddr>,
     dialer: Dialer,
     reconnect: ReconnectConfig,
     control: Arc<dyn CallControlSink>,
@@ -266,6 +276,8 @@ impl VoiceHandler {
     ) -> Self {
         Self {
             public_base_url: public_base_url.trim_end_matches('/').into(),
+            instance: random_token_hex(16),
+            served: OnceLock::new(),
             dialer: Dialer::default(),
             reconnect,
             control,
@@ -275,6 +287,34 @@ impl VoiceHandler {
             speech_over: Condvar::new(),
             ended: Mutex::new(VecDeque::new()),
             receipts: Mutex::new(VecDeque::new()),
+        }
+    }
+
+    pub(crate) fn instance(&self) -> &str {
+        &self.instance
+    }
+
+    /// The HTTP server answers at `listen`.
+    pub(crate) fn serves(&self, listen: SocketAddr) {
+        let _ = self.served.set(listen);
+    }
+
+    /// Asks the public address who answers there. This runs on the thread that hears the daemon,
+    /// so it waits [`OWN_ADDRESS_WAIT`] at most, slow name lookups included.
+    fn who_answers(&self) -> Result<(), String> {
+        let (tell, told) = std::sync::mpsc::channel();
+        let url = format!("{}/health", self.public_base_url);
+        std::thread::spawn(move || {
+            let _ = tell.send(health_at(&url));
+        });
+        let slow = |_| Err("this Mac gets no answer there in time".to_string());
+        let (status, who) = told.recv_timeout(OWN_ADDRESS_WAIT).unwrap_or_else(slow)?;
+        match who {
+            Some(who) if who == self.instance => Ok(()),
+            Some(_) => Err("the phone line of another agent or another Mac answers there".into()),
+            None => Err(format!(
+                "`/health` there answers HTTP {status}, and not as this phone line does"
+            )),
         }
     }
 
@@ -847,7 +887,52 @@ fn without_code(text: &str) -> String {
     said.join("\n")
 }
 
+/// The HTTP status at `url`, and which running sense its answer names. A redirect isn't followed:
+/// Twilio signs for the address it was given, so a call sent on to another one is refused.
+fn health_at(url: &str) -> Result<(u16, Option<String>), String> {
+    let agent = ureq::AgentBuilder::new().redirects(0).build();
+    // `/health` is 503 while the daemon is away; it still says who answers.
+    let answer = match agent.get(url).timeout(OWN_ADDRESS_WAIT).call() {
+        Ok(r) | Err(ureq::Error::Status(_, r)) => r,
+        Err(e) if e.kind() == ureq::ErrorKind::Dns => {
+            // Every call needs OpenAI too.
+            let online = ("api.openai.com", 443).to_socket_addrs().is_ok();
+            return Err(match online {
+                true => "no such address exists any more".into(),
+                false => "this Mac can't look up any address, so it may be offline".into(),
+            });
+        }
+        Err(e) => return Err(format!("this Mac gets no answer there ({e})")),
+    };
+    let status = answer.status();
+    let says = answer.into_string().unwrap_or_default();
+    let says: Value = serde_json::from_str(&says).unwrap_or_default();
+    Ok((status, says["instance"].as_str().map(str::to_string)))
+}
+
 impl SenseHandler for VoiceHandler {
+    /// Asks this sense's public address, where Twilio brings calls, and checks this process is
+    /// what answers. It calls nobody.
+    fn probe(&self) -> Result<String, RpcError> {
+        let Some(listen) = self.served.get() else {
+            return Err(RpcError::new(code::UNSUPPORTED, "not serving yet"));
+        };
+        // A caller got through, and asking would hold up what they hear.
+        if self.active_calls() > 0 {
+            return Ok("calls get in: one is going on now".into());
+        }
+        let public = &self.public_base_url;
+        self.who_answers().map_err(|why| {
+            RpcError::new(
+                code::RETRYABLE,
+                format!(
+                    "calls don't seem to get in at {public}: {why}. Fix: start the tunnel or proxy that brings every path of {public} to {listen}; if the address changed, run `ouro connect voice --agent <agent> --public-url <the new one>`"
+                ),
+            )
+        })?;
+        Ok(format!("calls get in: {public} reaches this phone line"))
+    }
+
     fn outbound(&self, p: OutboundParams) -> Result<DeliveryReceipt, RpcError> {
         let response_id = format!("resp:{}", p.idempotency_key);
         let mut receipts = lock(&self.receipts);

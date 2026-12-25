@@ -6,6 +6,7 @@
 //! naming exactly which, and refuses calls. If Twilio or OpenAI cannot be reached at startup it
 //! exits non-zero so its supervisor starts it again.
 
+use ouro_sense_sdk::keychain::keychain_secret;
 use ouro_sense_sdk::telemetry::{TelemetryEvent, TelemetrySink};
 use ouro_sense_sdk::transport::{Connector, stdio_connector};
 use sense_voice::bridge::{BridgeConfig, CredentialProblem, TwilioRealtimeBridge};
@@ -15,9 +16,18 @@ use std::process::ExitCode;
 use std::sync::Arc;
 
 const USAGE: &str = "usage: sense-voice (--sense-socket <path> | --stdio) --token-file <path> \\
---agent-id <id> --listen <addr:port> --public-base-url <url> --twilio-auth-token-file <path> \\
---audio-root-dir <path> [--twilio-account-sid <AC...>] [--openai-api-key-file <path>] \\
-[--voice <name>] [--realtime-model <model>]";
+--agent-id <id> --listen <addr:port> --public-base-url <url> \\
+(--keychain <service> | --twilio-auth-token-file <path> [--openai-api-key-file <path>]) \\
+--audio-root-dir <path> [--twilio-account-sid <AC...>] \\
+[--voice <name>] [--realtime-model <model>]
+
+  --keychain  read the Twilio auth token and the OpenAI API key from this service in the login
+              keychain, where `ouro-v2 senses --connect voice` saves them";
+
+/// Where the keychain holds each secret. `ouro-v2 senses --connect voice` saves them under the
+/// same names.
+const TWILIO_ACCOUNT: &str = "senses/voice-twilio";
+const OPENAI_ACCOUNT: &str = "senses/voice-openai";
 
 struct StderrSink;
 
@@ -37,6 +47,7 @@ struct Args {
     agent_id: Option<String>,
     listen: Option<String>,
     public_base_url: Option<String>,
+    keychain: Option<String>,
     twilio_auth_token_file: Option<PathBuf>,
     audio_root_dir: Option<PathBuf>,
     twilio_account_sid: Option<String>,
@@ -56,6 +67,7 @@ fn parse(mut it: impl Iterator<Item = String>) -> Result<Args, String> {
             "--agent-id" => a.agent_id = Some(val("--agent-id")?),
             "--listen" => a.listen = Some(val("--listen")?),
             "--public-base-url" => a.public_base_url = Some(val("--public-base-url")?),
+            "--keychain" => a.keychain = Some(val("--keychain")?),
             "--twilio-auth-token-file" => {
                 a.twilio_auth_token_file = Some(val("--twilio-auth-token-file")?.into())
             }
@@ -80,6 +92,29 @@ fn read_secret(path: &PathBuf, what: &str) -> Result<String, String> {
         return Err(format!("{what} file is empty"));
     }
     Ok(trimmed)
+}
+
+fn saved_secret(service: &str, account: &str, what: &str) -> Result<String, String> {
+    keychain_secret(service, account)
+        .map_err(|e| format!("the {what} in the keychain: {e}"))?
+        .ok_or_else(|| format!("the keychain has no {what} under {service}, {account}"))
+}
+
+fn twilio_auth_token(a: &Args) -> Result<String, String> {
+    match (&a.keychain, &a.twilio_auth_token_file) {
+        (Some(service), None) => saved_secret(service, TWILIO_ACCOUNT, "Twilio auth token"),
+        (None, Some(file)) => read_secret(file, "twilio auth token"),
+        _ => Err("give either --keychain or --twilio-auth-token-file".into()),
+    }
+}
+
+fn openai_api_key(a: &Args) -> Result<String, String> {
+    match (&a.keychain, &a.openai_api_key_file) {
+        (Some(service), None) => saved_secret(service, OPENAI_ACCOUNT, "OpenAI API key"),
+        (None, Some(file)) => read_secret(file, "OpenAI API key"),
+        (Some(_), Some(_)) => Err("give either --keychain or --openai-api-key-file".into()),
+        (None, None) => Err("missing the OpenAI API key: pass --openai-api-key-file".into()),
+    }
 }
 
 fn host_connector(a: &Args) -> Result<Arc<dyn Connector>, String> {
@@ -111,15 +146,10 @@ fn media_plane(
         .filter(|s| !s.is_empty())
     else {
         return Ok(unconfigured(
-            "missing the Twilio account SID: pass --twilio-account-sid (vault runtime/config voice.twilioAccountSid)",
+            "missing the Twilio account SID: pass --twilio-account-sid",
         ));
     };
-    let Some(key_file) = &a.openai_api_key_file else {
-        return Ok(unconfigured(
-            "missing the OpenAI API key: pass --openai-api-key-file (vault runtime/config voice.openaiRealtimeApiKey)",
-        ));
-    };
-    let key = match read_secret(key_file, "OpenAI API key") {
+    let key = match openai_api_key(a) {
         Ok(k) => k,
         Err(e) => return Ok(unconfigured(e)),
     };
@@ -157,12 +187,7 @@ fn run() -> Result<(), String> {
         .public_base_url
         .clone()
         .ok_or("--public-base-url is required")?;
-    let twilio_auth_token = read_secret(
-        a.twilio_auth_token_file
-            .as_ref()
-            .ok_or("--twilio-auth-token-file is required")?,
-        "twilio auth token",
-    )?;
+    let twilio_auth_token = twilio_auth_token(&a)?;
     let audio_root_dir = a
         .audio_root_dir
         .clone()
