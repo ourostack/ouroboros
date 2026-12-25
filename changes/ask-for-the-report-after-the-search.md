@@ -1,0 +1,1 @@
+An agent that says it has no tool for something, without looking for one, is told to look first and then report the gap. If the search then finds nothing that fits, it is now asked for that report before its answer goes out. Before, the one reminder was already used up, so the answer went out and nobody who could build the tool heard about it.

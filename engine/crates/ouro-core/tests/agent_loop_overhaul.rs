@@ -193,6 +193,7 @@ impl ToolExecutor for Lab {
         vec![
             ToolDescriptor::new("read", "read", json!({})),
             ToolDescriptor::new("poll_status", "poll", json!({})),
+            ToolDescriptor::new("rest", "end the turn", json!({})),
             ToolDescriptor::new("web_search", "search", json!({})),
             ToolDescriptor::new("steer", "steer the turn", json!({})),
             ToolDescriptor::new("wait_for_cancel", "wait for cancel", json!({})),
@@ -250,6 +251,7 @@ impl ToolExecutor for Lab {
                 }
             }
             "poll_status" => ToolOutcome::ok("pending"),
+            "rest" => ToolOutcome::ok("rested"),
             "web_search" => ToolOutcome::error("search backend down"),
             "steer" => {
                 self.turn.steer(input["text"].as_str().unwrap());
@@ -574,32 +576,29 @@ fn an_approval_after_a_read_batch_suspends_with_its_results_then_resumes_in_orde
 
 #[test]
 fn a_loop_break_inside_a_batch_keeps_results_that_ran_and_skips_the_rest() {
-    let rig = Rig::new(Scripted::new(vec![calls(&[
-        ("r1", "read", json!({"tag": "same"})),
-        ("r2", "read", json!({"tag": "same"})),
-        ("r3", "read", json!({"tag": "other"})),
-        ("w1", "write_note", json!({})),
-    ])]));
-    let mut tight = cfg();
-    tight.breaker.repeat_limit = 2;
+    let ids: Vec<String> = (0..51).map(|i| format!("p{i}")).collect();
+    let mut batch: Vec<_> = ids
+        .iter()
+        .map(|id| (id.as_str(), "poll_status", json!({})))
+        .collect();
+    batch.push(("w1", "write_note", json!({})));
+    let rig = Rig::new(Scripted::new(vec![calls(&batch)]));
     let mut history = Vec::new();
-    let out = rig.run(&tight, &mut history);
-    assert!(matches!(
-        out,
-        TurnOutcome::LoopBroken {
-            reason: BreakReason::Repeat { count: 2, .. },
-            ..
-        }
-    ));
-    assert_eq!(
-        tool_results(&history[2]),
-        [
-            result("r1", "same:alone", false),
-            result("r2", "same:alone", false),
-            result("r3", "other:alone", false),
-            result("w1", "skipped: tool loop broken", true),
-        ]
+    let out = rig.run(&cfg(), &mut history);
+    assert!(
+        matches!(
+            out,
+            TurnOutcome::LoopBroken {
+                reason: BreakReason::NoProgress,
+                ..
+            }
+        ),
+        "{out:?}"
     );
+    let results = tool_results(&history[2]);
+    assert_eq!(results.len(), 52);
+    assert_eq!(results[1], result("p1", "pending", false));
+    assert_eq!(results[51], result("w1", "skipped: tool loop broken", true));
     assert!(!rig.tools.started("w1"));
 }
 
@@ -1192,6 +1191,15 @@ fn a_saved_turn_says_the_reply_it_ended_with() {
         reply(&[call("rest"), done(false)]).as_deref(),
         Some(ouro_core::SILENT_REPLY)
     );
+    let both = Message::assistant(vec![
+        ContentBlock::tool_use("n", "note", json!({})),
+        ContentBlock::tool_use("c", "rest", json!({})),
+    ]);
+    assert_eq!(
+        reply(&[both.clone(), done(false)]).as_deref(),
+        Some(ouro_core::SILENT_REPLY)
+    );
+    assert_eq!(reply(&[both, done(true)]), None);
     for unfinished in [
         vec![],
         vec![done(false)],
@@ -1390,6 +1398,106 @@ fn answer(history: &[Message], id: &str) -> (String, bool) {
 }
 
 #[test]
+fn rest_ends_the_turn_after_the_calls_beside_it() {
+    let rig = Rig::new(Scripted::new(vec![calls(&[
+        ("r", "rest", json!({})),
+        ("a", "read", json!({"tag": "a"})),
+        ("n", "write_note", json!({})),
+        ("again", "rest", json!({})),
+    ])]));
+    let mut config = cfg();
+    config.rest_enabled = true;
+    let mut history = Vec::new();
+    let out = rig.run(&config, &mut history);
+    assert!(
+        matches!(&out, TurnOutcome::Completed { text, steps: 1, .. } if text == ouro_core::SILENT_REPLY),
+        "{out:?}"
+    );
+    let ran = ["a", "n", "r"].map(|id| [format!("start:{id}"), format!("end:{id}")]);
+    assert_eq!(rig.tools.log(), ran.concat());
+    assert_eq!(answer(&history, "n"), ("written".into(), false));
+    assert!(answer(&history, "again").0.contains("already rested"));
+    assert_eq!(
+        ouro_core::turn::finished_reply(&history[1..]).as_deref(),
+        Some(ouro_core::SILENT_REPLY)
+    );
+}
+
+#[test]
+fn rest_waits_for_the_agent_to_read_a_call_beside_it_that_failed() {
+    let rig = Rig::new(Scripted::new(vec![
+        calls(&[
+            ("r", "rest", json!({})),
+            ("f", "web_search", json!({})),
+            ("n", "write_note", json!({})),
+        ]),
+        calls(&[("done", "rest", json!({}))]),
+    ]));
+    let mut config = cfg();
+    config.rest_enabled = true;
+    let mut history = Vec::new();
+    let out = rig.run(&config, &mut history);
+    assert!(
+        matches!(&out, TurnOutcome::Completed { text, steps: 2, .. } if text == ouro_core::SILENT_REPLY),
+        "{out:?}"
+    );
+    assert!(!rig.tools.started("r") && rig.tools.started("n"));
+    let (why, is_error) = answer(&history, "r");
+    assert!(is_error && why.contains("Call rest again"), "{why}");
+}
+
+#[test]
+fn rest_waits_for_the_agent_to_read_a_message_that_came_while_the_calls_ran() {
+    let rig = Rig::new(Scripted::new(vec![
+        calls(&[
+            ("s", "steer", json!({"text": "One more thing."})),
+            ("r", "rest", json!({})),
+        ]),
+        calls(&[("done", "rest", json!({}))]),
+    ]));
+    let mut config = cfg();
+    config.rest_enabled = true;
+    let mut history = Vec::new();
+    rig.run(&config, &mut history);
+    assert!(!rig.tools.started("r") && rig.tools.started("done"));
+    let requests = rig.model.requests();
+    let last = requests[1].messages.last().unwrap();
+    assert_eq!(texts(last), ["One more thing."]);
+}
+
+#[test]
+fn rest_beside_a_call_that_waited_for_approval_lets_the_agent_read_what_came_of_it() {
+    let rig = Rig::new(Scripted::new(vec![
+        calls(&[
+            ("r", "rest", json!({})),
+            ("s", "send_money", json!({"amount": 1})),
+        ]),
+        calls(&[("done", "rest", json!({}))]),
+    ]));
+    let mut config = cfg();
+    config.rest_enabled = true;
+    let mut history = Vec::new();
+    let TurnOutcome::AwaitingApproval(cp) = rig.run(&config, &mut history) else {
+        panic!("expected approval");
+    };
+    let yes = ApprovalAnswer {
+        checkpoint_id: cp.id.clone(),
+        digest: cp.digest.clone(),
+        approved: true,
+        actor_trust: Trust::Friend,
+    };
+    let observer = TurnObserver::default();
+    let out = resume_turn_observed(&rig.deps(), &config, &mut history, &yes, observer).unwrap();
+    assert!(
+        matches!(&out, TurnOutcome::Completed { text, .. } if text == ouro_core::SILENT_REPLY),
+        "{out:?}"
+    );
+    assert_eq!(answer(&history, "s"), ("sent".into(), false));
+    assert!(!rig.tools.started("r") && rig.tools.started("done"));
+    assert!(answer(&history, "r").0.contains("waited for an approval"));
+}
+
+#[test]
 fn a_cut_call_never_runs_and_the_agent_is_told_why_and_goes_on() {
     // On its own, after a whole call, beside `rest`, and for a tool that needs approval.
     for (list, ran) in [
@@ -1478,7 +1586,7 @@ fn being_cut_the_same_way_again_and_again_is_the_loop_breakers() {
             matches!(
                 out,
                 TurnOutcome::LoopBroken {
-                    reason: BreakReason::Repeat { count: 5, .. },
+                    reason: BreakReason::CutOff,
                     ..
                 }
             ),
@@ -1498,40 +1606,6 @@ fn a_child_stopped_mid_reply_by_its_own_bounds_hands_back_what_it_had_said() {
     let result = spawner.wait(&child).unwrap();
     assert_eq!(result.status, SubagentStatus::BudgetExceeded);
     assert!(result.summary.ends_with("One, two, "), "{}", result.summary);
-}
-
-// ---- Loop breaker ----
-
-#[test]
-fn alternating_between_two_polls_is_judged_only_by_progress() {
-    let mut breaker = LoopBreaker::new(BreakerConfig::default());
-    for _ in 0..7 {
-        for id in ["a", "b"] {
-            assert_eq!(
-                breaker.record("subagent_wait", &json!({ "id": id }), "running"),
-                None
-            );
-        }
-    }
-    assert_eq!(
-        breaker.record("subagent_wait", &json!({"id": "a"}), "running"),
-        Some(BreakReason::PollNoProgress {
-            tool: "subagent_wait".into(),
-            count: 8,
-        })
-    );
-
-    let mut breaker = LoopBreaker::new(BreakerConfig::default());
-    let mut last = None;
-    for _ in 0..3 {
-        last = breaker
-            .record("read_file", &json!({"path": "a"}), "x")
-            .or(breaker.record("write_note", &json!({}), "ok"));
-    }
-    assert!(
-        matches!(last, Some(BreakReason::PingPong { .. })),
-        "{last:?}"
-    );
 }
 
 // ---- Sub-agents ----
@@ -1666,6 +1740,7 @@ fn a_spawn_without_allowed_tools_grants_the_parents_read_only_tools() {
     let read_only = json!([
         "poll_status",
         "read",
+        "rest",
         "steer",
         "wait_for_cancel",
         "web_search"

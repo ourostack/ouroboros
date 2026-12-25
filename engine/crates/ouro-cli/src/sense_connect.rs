@@ -224,9 +224,9 @@ fn set_up(
         bundle,
         turns: &|| turns_running(bundle),
         started: &|| answering_since(bundle),
-        restart: &|by_launchd| match by_launchd {
+        restart: &|ready| match ready.by_launchd {
             true => restart_cli::submit(agent, bundle),
-            false => restart_cli::start_again(bundle),
+            false => restart_cli::start_again(bundle, ready.busy),
         },
         copies: &|| copies::report(bundle, daemon.clock().now_ms()),
         senses: &|| {
@@ -277,7 +277,7 @@ struct Connect<'a> {
     turns: &'a dyn Fn() -> Option<usize>,
     started: &'a dyn Fn() -> u64,
     /// Restarts the daemon, through launchd when that runs it.
-    restart: &'a dyn Fn(bool) -> Result<(), String>,
+    restart: &'a dyn Fn(&Ready) -> Result<(), String>,
     /// What the agent's copies on other machines last said, as [`copies::report`] gives it.
     copies: &'a dyn Fn() -> Value,
     senses: &'a dyn Fn() -> Result<Value, String>,
@@ -889,15 +889,6 @@ impl Connect<'_> {
         let by_launchd = launchd::runs_daemon(self.run, self.agents_dir, self.agent, self.bundle)
             .map_err(|e| (e, self.again()))?;
         let busy = (self.turns)() != Some(0);
-        if busy && !bound && !by_launchd {
-            return Err((
-                format!(
-                    "`{}` is working on something, and this has to restart it; nothing was changed",
-                    self.agent
-                ),
-                "run this again from a terminal once it is idle".into(),
-            ));
-        }
         if !bound {
             self.would_come_back(by_launchd)?;
         }
@@ -915,7 +906,7 @@ impl Connect<'_> {
             return Ok(false);
         }
         let old = (self.started)();
-        (self.restart)(ready.by_launchd).map_err(|e| {
+        (self.restart)(ready).map_err(|e| {
             format!(
                 "`{}` has to restart to take it, and did not: {e}",
                 self.agent
@@ -1526,7 +1517,8 @@ mod tests {
         keychain: MemoryKeychain,
         api: String,
         calls: RefCell<Vec<String>>,
-        restarts: RefCell<Vec<bool>>,
+        /// Whether launchd ran the daemon, and whether it was busy, at each restart.
+        restarts: RefCell<Vec<(bool, bool)>>,
         turns: Cell<Option<usize>>,
         /// launchd runs the daemon.
         by_launchd: bool,
@@ -1754,8 +1746,10 @@ mod tests {
                 bundle: &self.bundle(),
                 turns: &|| self.turns.get(),
                 started: &|| self.started.get(),
-                restart: &|by_launchd| {
-                    self.restarts.borrow_mut().push(by_launchd);
+                restart: &|ready| {
+                    self.restarts
+                        .borrow_mut()
+                        .push((ready.by_launchd, ready.busy));
                     if self.comes_back {
                         self.started.set(self.started.get() + 100);
                     }
@@ -1907,7 +1901,7 @@ mod tests {
             !job.contains("right one") && !job.contains(&secret),
             "{job}"
         );
-        assert_eq!(*mac.restarts.borrow(), [false]);
+        assert_eq!(*mac.restarts.borrow(), [(false, false)]);
 
         // A new address keeps the secret, needs no restart, and leaves no second way in.
         *mac.says.borrow_mut() = vec![working()];
@@ -2343,7 +2337,7 @@ mod tests {
                 .join("state/sense-tokens/telegram.token")
                 .exists()
         );
-        assert_eq!(*mac.restarts.borrow(), [false]);
+        assert_eq!(*mac.restarts.borrow(), [(false, false)]);
         let calls = mac.calls.borrow();
         assert!(
             calls.iter().any(|c| c.starts_with("launchctl bootstrap")),
@@ -2420,20 +2414,21 @@ mod tests {
     }
 
     #[test]
-    fn a_busy_agent_is_cut_off_only_when_launchd_brings_it_back() {
-        for turns in [Some(1), None] {
+    fn a_busy_agent_takes_it_after_a_restart_whoever_runs_the_daemon() {
+        for (turns, by_launchd) in [
+            (Some(1), false),
+            (None, false),
+            (Some(1), true),
+            (None, true),
+        ] {
             let mut mac = Mac::new();
             mac.turns.set(turns);
-            let (state, said) = mac.connect(TOKEN);
-            assert_eq!(state, "failed");
-            assert!(said.contains("once it is idle"), "{said}");
-            mac.untouched();
-
-            mac.by_launchd = true;
+            mac.by_launchd = by_launchd;
             *mac.says.borrow_mut() = vec![json!({"id": "telegram"})];
             let (state, said) = mac.connect(TOKEN);
             assert_eq!(state, "queued", "{said}");
-            assert_eq!(*mac.restarts.borrow(), [true]);
+            assert!(said.contains("cuts off the turns it is running"), "{said}");
+            assert_eq!(*mac.restarts.borrow(), [(by_launchd, true)]);
         }
     }
 
@@ -2581,7 +2576,7 @@ mod tests {
             job.ends_with(&["--public-url".into(), local.clone()]),
             "{job:?}"
         );
-        assert_eq!(*mac.restarts.borrow(), [false]);
+        assert_eq!(*mac.restarts.borrow(), [(false, false)]);
 
         // Its address from outside is kept when only the port changes, and needs no restart.
         *mac.says.borrow_mut() = vec![working()];

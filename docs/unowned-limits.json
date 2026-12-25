@@ -50,10 +50,6 @@
     "MAX_CHECKSUMS_BYTES": 1,
     "MAX_ARCHIVE_BYTES": 1
   },
-  "engine/crates/ouro-core/src/breaker.rs": {
-    "BreakerConfig.repeat_limit": 1,
-    "BreakerConfig.poll_limit": 1
-  },
   "engine/crates/ouro-core/src/exec.rs": {
     "MAX_SHELL_TIMEOUT_MS": 1
   },
@@ -110,7 +106,6 @@
   },
   "engine/crates/ouro-daemon/src/hands/tools.rs": {
     "MAX_SEARCH_MATCHES": 1,
-    "MAX_ATTACHMENTS": 1,
     "fallback MAX_QUERY_ROWS_CAP": 1,
     "fallback MAX_QUERY_BYTES_CAP": 1
   },
@@ -161,7 +156,6 @@
     "MAX_ANCHORS": 1
   },
   "engine/crates/ouro-hands/src/fs.rs": {
-    "MAX_READ_BYTES": 1,
     "MAX_RESULTS": 1,
     "MAX_WALK_FILES": 1,
     "MAX_READ_OUTPUT_BYTES": 1,
@@ -173,14 +167,6 @@
     "MAX_OUTPUT_BYTES": 1,
     "MAX_WALKED_FILE_BYTES": 1,
     "MAX_CONTEXT": 1
-  },
-  "engine/crates/ouro-hands/src/monitor.rs": {
-    "MAX_EXPIRES_MINUTES": 1,
-    "MAX_WAKES": 1,
-    "MAX_DEBOUNCE_SECONDS": 1
-  },
-  "engine/crates/ouro-hands/src/patch.rs": {
-    "MAX_PATCH_FILE_BYTES": 1
   },
   "engine/crates/ouro-hands/src/plugins.rs": {
     "MAX_MANIFEST_BYTES": 1,

@@ -35,7 +35,7 @@ All prompt constants and tool descriptors across `engine/crates/` were scanned:
 | Default `TurnConfig` / `ModelRequest` `max_tokens` | `4,096` | `16,384` (clamped safely to catalog limit per model) |
 | Default context window (`gemini-4-neon` / unknown model) | `128,000` / `128,000` | `1,048,576` / `200,000` |
 | Sub-agent defaults (`max_steps` / `max_tokens` / `timeout_ms`) | `8` / `20,000` / `60,000` (`120,000` in tool) | none unless the parent sets one |
-| `LoopBreaker` defaults (`max_steps` / `repeat_limit` / `poll_limit`) | `40` / `4` / `3` | no step limit / `5` / `8` |
+| `LoopBreaker` defaults (`max_steps` / `repeat_limit` / `poll_limit`) | `40` / `4` / `3` | no step limit; a note from the third same call, and an end after 50 repeats in a row that got the same result |
 | Breakpoint 2 (tool sort) & Breakpoint 3 (conversation cache) in live turn loop | Discarded / absent | Active on every turn & step; stored `history.json` stays clean |
 | `python3 engine/tools/check-dag.py` | 22 crates acyclic | `dependency graph ok: 22 crates, acyclic, no forbidden edges` |
 | `cargo fmt --all --check` & `cargo clippy --workspace --all-targets --locked -- -D warnings` | — | Green (0 warnings) |

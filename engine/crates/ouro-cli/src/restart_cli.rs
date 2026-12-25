@@ -1,8 +1,7 @@
-//! `ouro-v2 restart`: restarts an agent's daemon and senses under launchd, from inside the
-//! agent too.
+//! `ouro-v2 restart`: restarts an agent's daemon and senses, from inside the agent too.
 //!
 //! The daemon hands the restart to a launchd job of its own ([`launchd`]), which runs this
-//! command again with `--replacing`.
+//! command again with `--replacing`. For one run by hand, [`apart`] does the same.
 
 use crate::ax::{AxRef, OutcomeBuilder, OutcomeState, Postcondition};
 use crate::backup_cli::reply;
@@ -170,7 +169,8 @@ pub(crate) fn run(p: &Parsed, daemon: &Daemon) -> ExecResult {
         submit: &|| submit(agent, bundle),
         prepare: &|| crate::prepare_desk(daemon, COMES_BACK),
         stop_leftover: &|| stop_leftover(&launchd::system, bundle, STOPS, Duration::from_secs(1)),
-        up: &|| up(bundle),
+        up: &|more| up(bundle, more),
+        apart: &|| apart(bundle),
         agents_dir: &launchd::agents_dir(),
         agent,
         bundle,
@@ -178,7 +178,7 @@ pub(crate) fn run(p: &Parsed, daemon: &Daemon) -> ExecResult {
         comes_back: COMES_BACK,
     };
     match flag(p, "replacing").and_then(|n| n.parse().ok()) {
-        Some(old) => here.reload(old),
+        Some(old) => here.replace(old),
         None => here.ask(),
     }
 }
@@ -225,8 +225,11 @@ struct Restart<'a> {
     prepare: &'a dyn Fn(),
     /// Stops a daemon launchd does not run.
     stop_leftover: &'a dyn Fn(),
-    /// Starts the daemon the way `up` does.
-    up: &'a dyn Fn() -> Result<(), String>,
+    /// Runs a plain `up` with these flags too, which starts the daemon or, with `--check`, says
+    /// whether this build runs and can load the agent.
+    up: &'a dyn Fn(&[&str]) -> Result<(), String>,
+    /// Has [`apart`] do it.
+    apart: &'a dyn Fn() -> Result<(), String>,
     agents_dir: &'a Path,
     agent: &'a str,
     bundle: &'a Path,
@@ -234,17 +237,33 @@ struct Restart<'a> {
     comes_back: Duration,
 }
 
-/// Stops the daemon someone started without launchd, and starts it again.
-pub(crate) fn start_again(bundle: &Path) -> Result<(), String> {
-    stop_leftover(&launchd::system, bundle, STOPS, Duration::from_millis(500));
-    up(bundle)
+/// Runs [`Restart::replace`] in a process that outlives the daemon.
+fn apart(bundle: &Path) -> Result<(), String> {
+    let (old, bundle) = (last_started(bundle).to_string(), bundle.to_string_lossy());
+    let args = ["restart", "--bundle", &bundle, "--replacing", &old];
+    let program = std::env::current_exe();
+    let started = program
+        .and_then(|program| crate::spawn_detached_daemon(&program, &args.map(String::from), None));
+    started.map_err(|e| format!("the restart could not start: {e}"))
 }
 
-/// Starts the daemon of `bundle` with this program, as `up` does for a person.
-fn up(bundle: &Path) -> Result<(), String> {
+/// Stops the daemon someone started without launchd, and starts it again. While it is `busy` with
+/// a turn, which may be the caller's, a process apart from it does that after this returns.
+pub(crate) fn start_again(bundle: &Path, busy: bool) -> Result<(), String> {
+    if busy {
+        return apart(bundle);
+    }
+    stop_leftover(&launchd::system, bundle, STOPS, Duration::from_millis(500));
+    up(bundle, &[])
+}
+
+/// Runs this program's `up` for `bundle`, with the flags in `more` too.
+fn up(bundle: &Path, more: &[&str]) -> Result<(), String> {
     let program = std::env::current_exe().map_err(|e| format!("can't find this program: {e}"))?;
     let (program, bundle) = (program.to_string_lossy(), bundle.to_string_lossy());
-    launchd::system(&program, &["up", "--bundle", &bundle]).map(drop)
+    let mut args = vec!["up", "--bundle", &*bundle];
+    args.extend(more);
+    launchd::system(&program, &args).map(drop)
 }
 
 /// Whether `command` is what a plain `up` starts in the background: started again the same way,
@@ -273,6 +292,17 @@ fn load_by_hand() -> String {
 }
 
 impl Restart<'_> {
+    /// Replaces the daemon that started at `old`, whoever runs it.
+    fn replace(&self, old: u64) -> ExecResult {
+        if launchd::runs_daemon(self.run, self.agents_dir, self.agent, self.bundle).unwrap_or(true)
+        {
+            return self.reload(old);
+        }
+        let out = self.start_over(old);
+        self.log(&out);
+        out
+    }
+
     /// What the launchd job does to the daemon that started at `old`: reloads its LaunchAgent and
     /// its senses', and removes itself once a daemon answers. launchd runs the job again until
     /// then. The new daemon goes on with the turns this cuts off.
@@ -386,10 +416,7 @@ impl Restart<'_> {
         }
         let agent = self.agent;
         if turns != Some(0) {
-            let summary = format!(
-                "The daemon for `{agent}` is restarting. That cuts off the turns it is running, yours too if this is one, and the new daemon goes on with each from its last saved step."
-            );
-            return self.outcome(OutcomeState::Queued, summary);
+            return self.cuts_off_turns();
         }
         if wait(self.comes_back, self.pause, || (self.started)() > old) {
             let summary = format!("Restarted the daemon for `{agent}`; the new one is answering.");
@@ -403,9 +430,18 @@ impl Restart<'_> {
         self.outcome(OutcomeState::Uncertain, summary)
     }
 
-    /// Restarts a daemon no LaunchAgent runs, as `up` starts a new agent's. Nothing would start it
-    /// again for a caller inside it, so it is left alone while it runs a turn. So is one started
-    /// with settings of its own, such as another service manager's.
+    /// What a restart answers when a turn it cuts off may be the caller's own.
+    fn cuts_off_turns(&self) -> ExecResult {
+        let summary = format!(
+            "The daemon for `{}` is restarting. That cuts off the turns it is running, yours too if this is one, and the new daemon goes on with each from its last saved step.",
+            self.agent
+        );
+        self.outcome(OutcomeState::Queued, summary)
+    }
+
+    /// Restarts a daemon no LaunchAgent runs, as `up` starts a new agent's. While it runs a turn,
+    /// which may be the caller's, a process apart from it does that. One started with settings of
+    /// its own, such as another service manager's, is left alone.
     fn by_hand(&self, old: u64, turns: Option<usize>) -> ExecResult {
         let agent = agent_word(self.bundle);
         let again = format!("`ouro stop --agent {agent}`, then `ouro up --agent {agent}`");
@@ -423,22 +459,30 @@ impl Restart<'_> {
                 format!("restart it with what started it; if that was a person, {again}"),
             );
         }
-        let busy = || {
-            left(
-                "it is in the middle of a turn, which would be cut off, yours too if this is one",
-                format!("restart again once it is done, or from a terminal: {again}"),
-            )
-        };
-        if turns != Some(0) {
-            return busy();
+        if let Err(problem) = (self.up)(&["--check"]) {
+            return left(&problem, refused());
         }
-        // The old daemon serves while what the new one needs downloads, so it may take a turn.
+        if turns != Some(0) {
+            return match (self.apart)() {
+                Ok(()) => self.cuts_off_turns(),
+                Err(problem) => left(&problem, format!("from a terminal: {again}")),
+            };
+        }
+        self.start_over(old)
+    }
+
+    /// Stops the daemon that started at `old` and starts another, unless one has already.
+    fn start_over(&self, old: u64) -> ExecResult {
+        let agent = agent_word(self.bundle);
+        let again = format!("`ouro stop --agent {agent}`, then `ouro up --agent {agent}`");
+        // The old daemon serves while what the new one needs downloads, and another restart may
+        // replace it meanwhile.
         (self.prepare)();
-        if (self.turns)() != Some(0) {
-            return busy();
+        if (self.started)() > old {
+            return self.reload_senses();
         }
         (self.stop_leftover)();
-        if let Err(problem) = (self.up)() {
+        if let Err(problem) = (self.up)(&[]) {
             return self.failed(
                 format!("it was stopped, and the new one did not start: {problem}"),
                 format!("put that right, then `ouro up --agent {agent}`"),
@@ -513,8 +557,6 @@ mod tests {
         works: bool,
         /// The daemon's command line when no LaunchAgent runs it; empty once it is stopped.
         by_hand: Option<String>,
-        /// What `turns` says once Desk is fetched, when that changes.
-        turns_later: Option<Option<usize>>,
     }
 
     impl Mac {
@@ -526,7 +568,6 @@ mod tests {
                 turns: Cell::new(Some(0)),
                 works,
                 by_hand: None,
-                turns_later: None,
             }
         }
 
@@ -571,18 +612,16 @@ mod tests {
                     self.started.set(if self.works { 200 } else { 100 });
                     Ok(())
                 },
-                prepare: &|| {
-                    self.calls.borrow_mut().push("launchctl (desk)".into());
-                    if let Some(turns) = self.turns_later {
-                        self.turns.set(turns);
-                    }
-                },
+                prepare: &|| self.calls.borrow_mut().push("launchctl (desk)".into()),
                 stop_leftover: &|| self.calls.borrow_mut().push("launchctl (leftover)".into()),
-                up: &|| {
-                    self.run("up", &[])?;
-                    self.started.set(if self.works { 200 } else { 100 });
+                up: &|more| {
+                    self.run("up", more)?;
+                    if more.is_empty() {
+                        self.started.set(if self.works { 200 } else { 100 });
+                    }
                     Ok(())
                 },
+                apart: &|| self.run("apart", &[]).map(drop),
                 agents_dir: Path::new("/agents"),
                 agent: "slugger",
                 bundle: Path::new(BUNDLE),
@@ -662,12 +701,36 @@ mod tests {
         assert!(!calls.contains(&"submit ".to_string()));
 
         let mac = by_hand(true, &plain).failing("up", 1);
-        let why = problem(&mac.with(|here| here.ask()));
+        let why = problem(&mac.with(|here| here.replace(100)));
         assert!(why.contains("did not start: `up ` failed"), "{why}");
         assert!(why.ends_with("`ouro up --agent slugger`"), "{why}");
 
         let why = problem(&by_hand(false, &plain).with(|here| here.ask()));
         assert!(why.contains("from before still runs"), "{why}");
+    }
+
+    #[test]
+    fn a_daemon_run_by_hand_is_replaced_from_outside_it_while_it_runs_a_turn() {
+        let plain = format!("--foreground --bundle {BUNDLE} --lane outward");
+        for turns in [Some(1), None] {
+            let mac = by_hand(true, &plain);
+            mac.turns.set(turns);
+            let (state, text) = said(&mac.with(|here| here.ask()));
+            assert_eq!(state, "queued");
+            assert!(text.contains("goes on with each"), "{text}");
+            let stopped = |mac: &Mac| {
+                let calls = mac.calls.borrow();
+                calls.iter().any(|c| c.contains("leftover"))
+            };
+            assert!(mac.calls.borrow().contains(&"apart ".to_string()));
+            assert!(!stopped(&mac), "the caller may be inside it");
+
+            assert_eq!(said(&mac.with(|here| here.replace(100))).0, "done");
+            assert!(stopped(&mac));
+            mac.calls.borrow_mut().clear();
+            assert_eq!(said(&mac.with(|here| here.replace(100))).0, "done");
+            assert!(!stopped(&mac), "a new one already answers");
+        }
     }
 
     #[test]
@@ -679,14 +742,14 @@ mod tests {
             assert!(!mac.calls.borrow().iter().any(|c| c.contains("leftover")));
             why
         };
-        for turns in [Some(1), None] {
-            let mac = by_hand(true, &plain);
+        let mac = by_hand(true, &plain).failing("apart", 1);
+        mac.turns.set(Some(1));
+        assert!(left(&mac).contains("`apart ` failed"));
+        for turns in [Some(0), Some(1)] {
+            let mac = by_hand(true, &plain).failing("up --check", 1);
             mac.turns.set(turns);
-            assert!(left(&mac).contains("in the middle of a turn"));
+            assert!(left(&mac).contains("`up --check` failed"));
         }
-        let mut mac = by_hand(true, &plain);
-        mac.turns_later = Some(Some(1));
-        assert!(left(&mac).contains("in the middle of a turn"));
         for own in [
             format!("--foreground --bundle {BUNDLE}"),
             format!("--foreground --bundle {BUNDLE} --lane inner"),

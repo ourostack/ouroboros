@@ -1156,7 +1156,8 @@ impl BackgroundScheduler {
         }
         if let Some(ReminderVerdict::Rested(reason)) = &verdict {
             outcome_str = "rested".into();
-            summary = truncate_summary(&format!("Not sent: {reason}"));
+            let why = Some(reason.as_str()).filter(|why| !why.is_empty());
+            summary = truncate_summary(&format!("Not sent: {}", why.unwrap_or("no reason given")));
         }
 
         let receipt = HabitReceipt::new(

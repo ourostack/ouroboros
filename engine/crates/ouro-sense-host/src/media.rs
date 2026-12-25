@@ -4,8 +4,7 @@
 //! staged path, so it can open what the model can't see.
 //!
 //! Going out, [`prepare_outbound`] checks a local file the agent names (absolute or `~/` path, a
-//! regular file, readable, not empty, within `max_bytes`, a type sniffed from its bytes that the
-//! policy allows) and stages a copy named by its content
+//! regular file, readable, not empty, within `max_bytes`) and stages a copy named by its content
 //! hash under `<staging_root>/outbound/`, so the sense uploads a file the host vetted and a
 //! retried send finds it still there.
 
@@ -39,8 +38,6 @@ pub struct MediaPolicy {
     pub max_bytes: u64,
     /// Images above this size are kept but not shown to a vision model as-is.
     pub max_vlm_bytes: u64,
-    /// The types a send may attach. Received files may be any type.
-    pub allowed_mimes: Vec<String>,
     /// Hears audio and video attachments before the turn; none means they arrive as attachments only.
     pub transcriber: Option<Arc<dyn Transcriber>>,
     /// How long to wait before trying again to get what opening files needs.
@@ -59,26 +56,6 @@ impl MediaPolicy {
             extra_staging_roots: Vec::new(),
             max_bytes: 25 * 1024 * 1024,
             max_vlm_bytes: DEFAULT_MAX_VLM_BYTES,
-            allowed_mimes: [
-                "image/jpeg",
-                "image/png",
-                "image/gif",
-                "image/webp",
-                "image/heic",
-                "application/pdf",
-                "text/plain",
-                "audio/mpeg",
-                "audio/mp4",
-                "audio/aac",
-                "audio/x-caf",
-                "audio/ogg",
-                "audio/amr",
-                "audio/wav",
-                "video/mp4",
-                "video/quicktime",
-            ]
-            .map(String::from)
-            .to_vec(),
             transcriber: None,
             set_up_retry: Duration::from_secs(60),
             ffmpeg: || Err("ffmpeg is not set up".into()),
@@ -101,8 +78,6 @@ pub enum MediaError {
     Unreadable(String),
     #[error("file content does not match claimed type `{0}`")]
     ContentMismatch(String),
-    #[error("its type `{mime}` can't be sent; these can: {allowed}")]
-    TypeNotSendable { mime: String, allowed: String },
     #[error("the path is not absolute; give the file's full path")]
     NotAbsolute,
     #[error("no file is there")]
@@ -382,13 +357,7 @@ pub fn prepare_outbound(
             max: policy.max_bytes,
         });
     }
-    let mime = outbound_mime(file, given, &content)?;
-    if !policy.allowed_mimes.contains(&mime) {
-        return Err(MediaError::TypeNotSendable {
-            mime,
-            allowed: policy.allowed_mimes.join(", "),
-        });
-    }
+    let mime = outbound_mime(file, given, &content);
     let sha256: String = Sha256::digest(&content)
         .iter()
         .map(|b| format!("{b:02x}"))
@@ -437,10 +406,10 @@ fn single_name(_: &std::fs::Metadata) -> bool {
 }
 
 /// The type of an outbound file: sniffed from its bytes, else the agent's claim or the
-/// file's extension, checked against the bytes where the type has a signature.
-fn outbound_mime(file: &OutboundFile, given: &Path, content: &[u8]) -> Result<String, MediaError> {
+/// file's extension, unless the bytes show it isn't that.
+fn outbound_mime(file: &OutboundFile, given: &Path, content: &[u8]) -> String {
     if let Some(sniffed) = sniff_mime(content) {
-        return Ok(sniffed.to_string());
+        return sniffed.to_string();
     }
     let claimed = file
         .mime
@@ -471,10 +440,11 @@ fn outbound_mime(file: &OutboundFile, given: &Path, content: &[u8]) -> Result<St
     let head = &content[..content.len().min(16)];
     let text_ok =
         mime != "text/plain" || std::str::from_utf8(content).is_ok_and(|t| !t.contains('\0'));
-    if !magic_matches(&mime, head) || !text_ok {
-        return Err(MediaError::ContentMismatch(mime));
+    if magic_matches(&mime, head) && text_ok {
+        mime
+    } else {
+        "application/octet-stream".into()
     }
-    Ok(mime)
 }
 
 /// The name a recipient sees: the agent's, else the file's own; no path separators, quotes or
@@ -504,10 +474,14 @@ fn outbound_name(file: &OutboundFile, given: &Path, mime: &str) -> String {
     if clean.is_empty() {
         return format!("attachment.{ext}");
     }
-    let clean = if Path::new(&clean).extension().is_none() {
-        format!("{clean}.{ext}")
-    } else {
-        clean
+    // An unknown type takes the file's own extension, if it has one.
+    let missing = match ext {
+        "bin" => given.extension().and_then(|e| e.to_str()),
+        known => Some(known),
+    };
+    let clean = match missing {
+        Some(ext) if Path::new(&clean).extension().is_none() => format!("{clean}.{ext}"),
+        _ => clean,
     };
     // A name made here comes out the same when it is made again, on another machine.
     if clean.chars().count() > MAX_NAME_CHARS {
