@@ -1361,8 +1361,20 @@ impl ArcStore {
     /// Re-attempts a record left `attempted` using the identical key. Only targets that
     /// deduplicate on the key qualify.
     pub fn retry_with_same_key(&self, key: &str, now_ms: u64) -> Result<u32> {
+        self.retry_attempt(key, now_ms, None)
+    }
+
+    /// Refuse a queued recovery if another writer has advanced the send since planning.
+    pub fn retry_planned_attempt(&self, key: &str, expected: u32, now_ms: u64) -> Result<u32> {
+        self.retry_attempt(key, now_ms, Some(expected))
+    }
+
+    fn retry_attempt(&self, key: &str, now_ms: u64, expected: Option<u32>) -> Result<u32> {
         self.transaction(|tx| {
             let rec = require_side_effect(tx, key)?;
+            if expected.is_some_and(|n| n != rec.attempts) {
+                return Err(not_allowed(key, &rec, "the planned send attempt changed"));
+            }
             if rec.status != SideEffectStatus::Attempted || !rec.supports_idempotency {
                 return Err(not_allowed(
                     key,

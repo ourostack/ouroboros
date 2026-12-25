@@ -517,6 +517,15 @@ fn stuck_sending(rig: &Rig, transport: &str, key: &str, at_ms: u64, supports_ide
 
 #[test]
 fn expiry_waits_for_the_active_imessage_attempt_but_parks_an_idle_one() {
+    stalled_first(true);
+}
+
+#[test]
+fn a_second_imessage_that_expires_in_the_queue_is_never_dispatched() {
+    stalled_first(false);
+}
+
+fn stalled_first(wait_for_second: bool) {
     use ouro_core::exec::{CancelToken, ManualClock, Trust};
     use ouro_sense_host::config::{SenseBinding, TransportBinding};
     use ouro_sense_host::friends::StaticFriends;
@@ -524,16 +533,18 @@ fn expiry_waits_for_the_active_imessage_attempt_but_parks_an_idle_one() {
     use std::sync::mpsc;
 
     struct Held {
-        entered: mpsc::Sender<()>,
+        entered: mpsc::Sender<String>,
         release: Mutex<mpsc::Receiver<()>>,
     }
     impl SenseHandler for Held {
         fn outbound(&self, _: OutboundParams) -> Result<DeliveryReceipt, RpcError> {
             panic!("a replay must not send a new message")
         }
-        fn recover_outbound(&self, _: OutboundParams) -> Result<DeliveryReceipt, RpcError> {
-            self.entered.send(()).unwrap();
-            self.release.lock().unwrap().recv_timeout(T).unwrap();
+        fn recover_outbound(&self, p: OutboundParams) -> Result<DeliveryReceipt, RpcError> {
+            self.entered.send(p.idempotency_key.clone()).unwrap();
+            if p.idempotency_key == "tool:send_message:active" {
+                self.release.lock().unwrap().recv_timeout(T).unwrap();
+            }
             Ok(DeliveryReceipt {
                 external_message_id: "original".into(),
                 delivered_at: now_ms(),
@@ -541,7 +552,8 @@ fn expiry_waits_for_the_active_imessage_attempt_but_parks_an_idle_one() {
             })
         }
     }
-    let clock = Arc::new(ManualClock::new(now_ms()));
+    let at = now_ms();
+    let clock = Arc::new(ManualClock::new(at));
     let mut rig = rig_with(streaming_runner(Arc::default()), |_| {});
     let mut cfg = config(rig.dir.path());
     cfg.senses = vec![SenseBinding::new(
@@ -563,8 +575,10 @@ fn expiry_waits_for_the_active_imessage_attempt_but_parks_an_idle_one() {
         telemetry: rig.sink.clone(),
     });
     let key = "tool:send_message:active";
-    let at = now_ms();
+    let idle = "tool:send_message:idle";
+    // Equal timestamps: the journal plans both in key order before the first request.
     stuck_on(&rig, "imessage", key, at);
+    stuck_on(&rig, "imessage", idle, at);
     let (entered, waiting) = mpsc::channel();
     let (release, stopped) = mpsc::channel();
     let client = connect_as(
@@ -575,7 +589,7 @@ fn expiry_waits_for_the_active_imessage_attempt_but_parks_an_idle_one() {
             release: Mutex::new(stopped),
         }),
     );
-    waiting.recv_timeout(T).unwrap();
+    assert_eq!(waiting.recv_timeout(T).unwrap(), key);
     clock.advance(window + 1);
     let host = rig.host.clone();
     let waiter = std::thread::spawn(move || {
@@ -592,23 +606,31 @@ fn expiry_waits_for_the_active_imessage_attempt_but_parks_an_idle_one() {
         rig.store.get_side_effect(key).unwrap().unwrap().status,
         SideEffectStatus::Attempted
     );
+    if wait_for_second {
+        assert!(
+            rig.host
+                .wait_for_imessage_recovery(idle, &CancelToken::new())
+                .unwrap()
+        );
+        assert_eq!(
+            rig.store.get_side_effect(idle).unwrap().unwrap().status,
+            SideEffectStatus::Unknown
+        );
+    }
     release.send(()).unwrap();
     assert!(waiter.join().unwrap());
     assert!(rig.host.wait_idle(T));
     let settled = rig.store.get_side_effect(key).unwrap().unwrap();
     assert_eq!(settled.receipt.unwrap()["external_message_id"], "original");
-    let idle = "tool:send_message:idle";
-    stuck_on(&rig, "imessage", idle, at);
-    clock.advance(window + 1);
     assert!(
-        rig.host
-            .wait_for_imessage_recovery(idle, &CancelToken::new())
-            .unwrap()
+        waiting.try_recv().is_err(),
+        "a stale tail reached the sense"
     );
-    assert_eq!(
-        rig.store.get_side_effect(idle).unwrap().unwrap().status,
-        SideEffectStatus::Unknown
-    );
+    let second = rig.store.get_side_effect(idle).unwrap().unwrap();
+    assert_eq!(second.status, SideEffectStatus::Unknown);
+    assert_eq!(second.attempts, 1);
+    assert_eq!(second.attempted_at_ms, at);
+    assert!(second.receipt.is_none());
     client.shutdown();
 }
 
