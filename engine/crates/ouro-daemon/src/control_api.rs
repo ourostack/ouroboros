@@ -1485,6 +1485,10 @@ fn dispatch_http(state: &Arc<ServerState>, req: &HttpReq, client: &TcpStream) ->
                     &json!({"ok": true, "action": action, "provider": provider, "lanes": lanes}),
                 );
             }
+            if action == "test_second_sign_in" {
+                let tested = state.daemon.test_second_sign_in();
+                return HttpResp::json(200, "OK", &json!({"action": action, "tested": tested}));
+            }
             if action == "restart" {
                 let bundle = state.daemon.bundle();
                 return restart_reply(launchd::submit_restart(

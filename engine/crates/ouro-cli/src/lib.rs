@@ -522,6 +522,10 @@ const COMMANDS: &[Command] = &[
                 "test",
                 "Send each lane's model and fallbacks one short live request with the agent's own credential. Exit 0: all answered; 3: every lane tested still answers, but a model in its chain doesn't; 1: a lane, or the provider asked for, can't answer",
             ),
+            Flag::bool_opt(
+                "second",
+                "With --test alone: ask each Copilot model of the lanes, and web search, with the agent's second sign-in only, even while the first works. A running daemon asks, and doctor then goes by how it went",
+            ),
         ],
         refusals: &[
             "bundle_unreadable",

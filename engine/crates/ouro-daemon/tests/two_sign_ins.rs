@@ -6,9 +6,11 @@ use ouro_core::{
     CancelToken, Clock, ManualClock, Message, ModelError, ModelEvent, ModelExecutor, ModelRequest,
 };
 use ouro_daemon::credentials::{CredentialLookup, CredentialManager, SECOND_COPILOT};
-use ouro_daemon::providers::{CheckedSignIns, build_lane_executor, check_sign_ins};
+use ouro_daemon::providers::{
+    CheckedSignIns, build_lane_executor, check_sign_ins, test_second_sign_in,
+};
 use ouro_daemon::{MemoryKeychain, VaultSecretBackend};
-use ouro_mind::{Bundle, LaneName};
+use ouro_mind::{AgentConfig, Bundle, LaneName};
 use ouro_providers::{
     BuildContext, FakeResponse, FakeTransport, HttpRequest, HttpResponse, HttpTransport,
     TransportError,
@@ -101,6 +103,9 @@ impl HttpTransport for GitHub {
                 fine.headers.push((name.into(), date.into()));
             }
             (end.and_then(Result::err).map(|status| (status, "no")), fine)
+        } else if req.url.ends_with("/responses") {
+            assert_eq!(token, SECOND, "only the test of the second searches");
+            (None, FakeResponse::json(200, &json!({"output": []})))
         } else if req.url.ends_with("/models") {
             let model = json!({"id": "new-model", "supported_endpoints": ["/chat/completions"]});
             (
@@ -147,18 +152,21 @@ fn holding(stored: &[(&str, &str)], github: GitHub) -> Agent {
     }
 }
 
+fn config() -> AgentConfig {
+    let lane = json!({"provider": "github-copilot", "model": "new-model"});
+    let dir = tempfile::tempdir().unwrap();
+    let agent = json!({"name": "two", "outward": lane, "inner": lane});
+    std::fs::write(dir.path().join("agent.json"), agent.to_string()).unwrap();
+    Bundle::load(dir.path()).unwrap().agent
+}
+
 fn lane(
     creds: &Arc<CredentialManager>,
     github: &Arc<GitHub>,
     clock: &Arc<ManualClock>,
 ) -> Arc<dyn ModelExecutor> {
-    let lane = json!({"provider": "github-copilot", "model": "new-model"});
-    let dir = tempfile::tempdir().unwrap();
-    let agent = json!({"name": "two", "outward": lane, "inner": lane});
-    std::fs::write(dir.path().join("agent.json"), agent.to_string()).unwrap();
-    let agent = Bundle::load(dir.path()).unwrap().agent;
     build_lane_executor(
-        &agent,
+        &config(),
         LaneName::Outward,
         creds,
         &CredentialLookup::default(),
@@ -365,13 +373,16 @@ fn check(agent: &Agent) -> Option<Vec<Value>> {
     checked(agent).both
 }
 
-fn checked(agent: &Agent) -> CheckedSignIns {
-    let ctx = BuildContext {
+fn context(agent: &Agent) -> BuildContext {
+    BuildContext {
         transport: agent.github.clone(),
         clock: agent.clock.clone(),
         sink: Arc::new(NullSink),
-    };
-    check_sign_ins(&agent.creds, &ctx)
+    }
+}
+
+fn checked(agent: &Agent) -> CheckedSignIns {
+    check_sign_ins(&agent.creds, &context(agent))
 }
 
 #[test]
@@ -426,7 +437,35 @@ fn a_listing_does_not_end_what_a_model_refused_the_spare() {
     check(&agent).unwrap();
     let refused = |agent: &Agent| agent.sign_in(SECOND_COPILOT)["refused"].clone();
     assert_eq!(refused(&agent)["of_listings"], false);
-    // Storing it again does, even the same token.
+    // Asking a model with it on purpose does, though the first works again.
+    agent.github.set(FIRST, Takes::default());
+    agent.github.calls();
+    let test = || {
+        let ctx = context(&agent);
+        let redactor = SecretRedactor::new();
+        test_second_sign_in(&config(), &agent.creds, &ctx, &redactor)["asked"].clone()
+    };
+    let asked = test();
+    assert!(
+        asked[0]["error"].as_str().unwrap().contains("401"),
+        "{asked}"
+    );
+    // Search answered after that, and the sign-in still counts as refused.
+    assert_eq!(asked[1]["what"], "web search");
+    assert!(asked[1]["answered_ms"].is_number(), "{asked}");
+    assert!(!refused(&agent).is_null());
+    agent.github.set(SECOND, Takes::default());
+    let asked = test();
+    let answered = |one: &Value| one["answered_ms"].is_number();
+    assert!(asked.as_array().unwrap().iter().all(answered), "{asked}");
+    assert!(agent.github.calls().iter().all(|token| *token == SECOND));
+    assert_eq!(refused(&agent), Value::Null);
+
+    // So does storing it again, even the same token.
+    agent.github.set(FIRST, Takes::all(REVOKED));
+    agent.github.set(SECOND, Takes::call(REVOKED));
+    agent.ask().unwrap_err();
+    assert!(!refused(&agent).is_null());
     agent.creds.store(SECOND_COPILOT, SECOND).unwrap();
     agent.creds.forget(SECOND_COPILOT);
     check(&agent).unwrap();
@@ -476,6 +515,16 @@ fn a_personal_access_token_says_when_it_ends() {
             "{told:?}"
         );
     }
+    // A token kept for another address is never sent to GitHub's.
+    let direct = json!({"token": SECOND, "base_url": "https://copilot.example"}).to_string();
+    let told = checked(&holding(&[("github-copilot", &direct)], GitHub::default())).ends;
+    assert!(
+        told[0]["unknown"]
+            .as_str()
+            .unwrap()
+            .contains("base_url of its own"),
+        "{told:?}"
+    );
     // One that GitHub refuses has a line for that.
     assert!(ends(&agent, Some(Err(401))).is_empty());
 }

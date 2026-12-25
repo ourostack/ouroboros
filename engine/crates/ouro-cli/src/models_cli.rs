@@ -5,11 +5,14 @@
 use crate::ax::{AxErrorShape, AxRef, EXIT_USAGE, OutcomeBuilder, Postcondition};
 use crate::backup_cli::reply;
 use crate::memory_cli::shell_word;
+use crate::restart_cli::nobody_there;
 use crate::{ExecResult, Parsed, Reached, SOON, TOOL_NAME, failure, flag, has, next_step};
 use ouro_core::ouro_cli::agent_word;
+use ouro_daemon::control_api::{ControlClient, read_descriptor};
+use ouro_daemon::credentials::SECOND_COPILOT;
 use ouro_daemon::models::{self, Moved, Newer, Switch, SwitchError};
 use ouro_daemon::providers::{
-    LaneProbe, OURO_PROVIDERS, ProviderOffer, Silence, provider_settings,
+    LaneProbe, OURO_PROVIDERS, ProviderOffer, Silence, provider_settings, sign_in,
 };
 use ouro_daemon::{Daemon, DaemonError, SYNTHETIC_PROVIDER};
 use ouro_mind::{AgentConfig, LaneName};
@@ -21,6 +24,9 @@ use std::path::Path;
 const LANES: [LaneName; 2] = [LaneName::Outward, LaneName::Inner];
 
 pub(crate) fn run(p: &Parsed, daemon: &Daemon) -> ExecResult {
+    if has(p, "second") {
+        return test_second(p, daemon);
+    }
     match (flag(p, "use"), has(p, "test")) {
         (Some(model), true) => reply(
             OutcomeBuilder::failed(
@@ -44,6 +50,93 @@ pub(crate) fn run(p: &Parsed, daemon: &Daemon) -> ExecResult {
         (None, true) => test(p, daemon),
         (None, false) => list(daemon),
     }
+}
+
+/// `--test --second`: the agent's Copilot models asked with the second sign-in. A running daemon
+/// asks, since it remembers what its turns saw of that sign-in.
+fn test_second(p: &Parsed, daemon: &Daemon) -> ExecResult {
+    let more = ["use", "lane", "provider"]
+        .into_iter()
+        .find(|more| flag(p, more).is_some());
+    if more.is_some() || !has(p, "test") {
+        let shape = AxErrorShape {
+            code: "usage".into(),
+            exit: EXIT_USAGE,
+            thing: "--second".into(),
+            problem: "`--second` goes with `--test` alone; nothing was asked".into(),
+            fix: Some(format!("run `{TOOL_NAME} models --test --second`")),
+            actor: Some("agent-runnable".into()),
+            valid: None,
+            detail: None,
+        };
+        return reply(OutcomeBuilder::failed("models", shape), String::new());
+    }
+    let root = daemon.bundle().root();
+    let asked = read_descriptor(root).map(|desc| {
+        ControlClient::from_descriptor(&desc).action("test_second_sign_in", &json!({}))
+    });
+    let (tested, noted) = match asked {
+        Some(Ok(answer)) => (answer["tested"].clone(), true),
+        Some(Err(e)) if !nobody_there(&e) => {
+            let fix = format!(
+                "if it is a 404, the daemon is older than this command: run `{TOOL_NAME} down` and `{TOOL_NAME} up` for this agent, then this again"
+            );
+            let problem = format!("the running daemon couldn't ask: {e}");
+            return reply(
+                failure("models", "model_unanswered", problem, fix),
+                String::new(),
+            );
+        }
+        _ => (daemon.test_second_sign_in(), false),
+    };
+    second_tested(&daemon.bundle().agent, &agent_word(root), tested, noted)
+}
+
+fn second_tested(agent: &AgentConfig, word: &str, tested: Value, noted: bool) -> ExecResult {
+    let store = sign_in(word, SECOND_COPILOT);
+    if tested["stored"] == false {
+        let problem = "the agent has no second Copilot sign-in".to_string();
+        let mut out = failure(
+            "models",
+            "credential_required",
+            problem,
+            format!("store one: {store}"),
+        );
+        out.data = Some(tested);
+        return reply(out, String::new());
+    }
+    let asked = tested["asked"].as_array().map_or(&[][..], Vec::as_slice);
+    let mut lines = vec![format!("Asked with `{SECOND_COPILOT}` only:")];
+    lines.extend(asked.iter().map(|one| {
+        let what = one["what"].as_str().unwrap_or_default();
+        match one["answered_ms"].as_u64() {
+            Some(ms) => format!("{what}: answered in {ms} ms"),
+            None => format!(
+                "{what}: no answer: {}",
+                one["error"].as_str().unwrap_or("none")
+            ),
+        }
+    }));
+    let all = !asked.is_empty() && asked.iter().all(|one| one["answered_ms"].is_u64());
+    if !all {
+        let fix = format!(
+            "if GitHub refuses the sign-in, store another: {store}. Otherwise run this again"
+        );
+        let mut out = failure(
+            "models",
+            "model_unanswered",
+            lines.join("; ").replacen(":; ", ": ", 1),
+            fix,
+        );
+        out.data = Some(tested);
+        return reply(out, String::new());
+    }
+    lines.push(if noted {
+        "The running daemon has noted it.".into()
+    } else {
+        "No daemon is running to note it.".into()
+    });
+    checked(agent, lines.join("\n"), tested, None)
 }
 
 /// `--test`: one short live request to each model in the lanes' chains. A provider none of whose
@@ -963,6 +1056,40 @@ mod tests {
             ExecResult::Outcome { outcome, text } => (outcome.exit_code(), text, outcome.to_json()),
             _ => panic!("not an outcome"),
         }
+    }
+
+    #[test]
+    fn a_test_of_the_second_sign_in_says_how_it_went() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("agent.json"), r#"{"version":2}"#).unwrap();
+        let agent = ouro_mind::Bundle::load(dir.path()).unwrap().agent;
+        let said = |tested: Value| match second_tested(&agent, "ada", tested, true) {
+            ExecResult::Outcome { outcome, .. } => {
+                (outcome.exit_code(), outcome.to_json().to_string())
+            }
+            _ => panic!("not an outcome"),
+        };
+        let ok = json!({"what": "m1", "answered_ms": 812, "error": null});
+        let bad = json!({"what": "web search", "answered_ms": null, "error": "HTTP 403"});
+        let tested = |asked: &[&Value]| said(json!({"stored": true, "asked": asked}));
+        let (exit, text) = tested(&[&ok]);
+        assert_eq!(exit, 0, "{text}");
+        for has in [
+            "Asked with `github-copilot-second` only",
+            "m1: answered in 812 ms",
+            "The running daemon has noted it.",
+        ] {
+            assert!(text.contains(has), "{text}");
+        }
+        let (exit, text) = tested(&[&ok, &bad]);
+        assert_eq!(exit, 1, "{text}");
+        assert!(
+            text.contains("only: m1: answered in 812 ms; web search: no answer: HTTP 403"),
+            "{text}"
+        );
+        let (exit, text) = said(json!({"stored": false, "asked": []}));
+        assert_eq!(exit, 1, "{text}");
+        assert!(text.contains("--second --credential-stdin"), "{text}");
     }
 
     #[test]
