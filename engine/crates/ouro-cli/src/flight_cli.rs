@@ -37,7 +37,7 @@ const TURNAROUND: u64 = 35 * MIN;
 /// Fewer lookups left than this and the watch slows down: one flight's worth (Slugger asked for a
 /// warning before they run out, 2026-12-23).
 const LOW: u64 = 30;
-/// The longest a `shell` watch lasts, in minutes: `expires_in_minutes` takes no more.
+/// The longest a flight's watch lasts, in minutes: 30 days, the most `shell` took until 2026-12-25.
 const LONGEST: u64 = 43_200;
 /// How long after landing to wait for the bag belt (lane flights-tell-us-themselves, 2026-12-23;
 /// a guess).

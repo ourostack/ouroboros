@@ -625,6 +625,26 @@ fn grep_says_when_a_named_file_is_binary() {
 // ---- edit_file ----
 
 #[test]
+fn edit_file_and_apply_patch_change_a_file_of_any_size() {
+    let mut text = ("x".repeat(1_023) + "\n").repeat(1_100);
+    text.push_str("first\nlast\n");
+    let dir = workspace(&[("big.txt", &text)]);
+    let fs = FsTools::new(dir.path());
+    ok(
+        &fs,
+        "edit_file",
+        json!({"path": "big.txt", "old": "first", "new": "second"}),
+    );
+    let patch = "--- a/big.txt\n+++ b/big.txt\n@@ -1101,2 +1101,2 @@\n second\n-last\n+end\n";
+    ok(
+        &PatchTools::new(dir.path()),
+        "apply_patch",
+        json!({"patch": patch}),
+    );
+    assert!(read(&dir, "big.txt").ends_with("x\nsecond\nend\n"));
+}
+
+#[test]
 fn edit_file_names_the_whitespace_that_differs() {
     let dir = workspace(&[(
         "main.rs",

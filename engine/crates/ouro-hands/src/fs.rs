@@ -11,8 +11,6 @@ use std::borrow::Cow;
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Component, Path, PathBuf};
 
-/// The largest file `edit_file` loads to change.
-const MAX_READ_BYTES: u64 = 1 << 20;
 const MAX_RESULTS: usize = 500;
 /// Files one directory walk visits before it stops.
 const MAX_WALK_FILES: usize = 50_000;
@@ -372,12 +370,6 @@ fn text_of(root: &Path, requested: &str, path: &Path) -> Result<String, String> 
     if meta.is_dir() {
         return Err(format!("`{requested}` is a directory, not a file"));
     }
-    if meta.len() > MAX_READ_BYTES {
-        return Err(format!(
-            "file is {} bytes; the limit is {MAX_READ_BYTES}",
-            meta.len()
-        ));
-    }
     let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
     String::from_utf8(bytes).map_err(|_| "file is not UTF-8 text".to_string())
 }
@@ -633,9 +625,15 @@ impl FsTools {
             }
         }
 
+        // Each match counts on from the one before, so many matches in a big file stay quick.
+        let (mut line, mut from) = (1, 0);
         let starts: Vec<usize> = text
             .match_indices(wanted.as_ref())
-            .map(|(i, _)| diagnose::line_at(&text, i))
+            .map(|(i, _)| {
+                line += diagnose::line_at(&text[from..], i - from) - 1;
+                from = i;
+                line
+            })
             .collect();
         match (starts.len(), all) {
             (0, _) => Err(diagnose::edit_miss(&display, &text, old, new)),
