@@ -1886,6 +1886,11 @@ fn a_group_webhook_without_members_is_filled_in_from_bluebubbles_once_and_fails_
     let addr = server.server_addr().to_ip().unwrap();
     let lookups: Arc<Mutex<Vec<String>>> = Arc::default();
     let seen = Arc::clone(&lookups);
+    let members = Arc::new(Mutex::new(vec![
+        json!({"address":"+1 (555) 010-0289"}),
+        json!({"address":"+15550102204"}),
+    ]));
+    let current = Arc::clone(&members);
     std::thread::spawn(move || {
         for req in server.incoming_requests() {
             let url = req.url().to_string();
@@ -1893,9 +1898,7 @@ fn a_group_webhook_without_members_is_filled_in_from_bluebubbles_once_and_fails_
                 seen.lock().unwrap().push(url.clone());
             }
             let (status, body) = if url.starts_with("/api/v1/chat/any%3B%2B%3Btrip?") {
-                let data = json!({"displayName": "Trip", "participants": [
-                    {"address": "+1 (555) 010-0289"}, {"address": "+15550102204"}, {}
-                ]});
+                let data = json!({"displayName": "Trip", "participants": *current.lock().unwrap()});
                 (200, json!({"status": 200, "data": data}))
             } else {
                 (500, json!({"status": 500, "error": {"message": "boom"}}))
@@ -1939,6 +1942,11 @@ fn a_group_webhook_without_members_is_filled_in_from_bluebubbles_once_and_fails_
     };
 
     assert_eq!(post("m1", "any;+;trip"), 200);
+    // The next message still has no roster. The cache predates this new reader.
+    members
+        .lock()
+        .unwrap()
+        .push(json!({"address":"new@example.test"}));
     assert_eq!(post("m2", "any;+;trip"), 200);
     assert_eq!(
         post("m3", "any;+;down"),
@@ -1946,6 +1954,16 @@ fn a_group_webhook_without_members_is_filled_in_from_bluebubbles_once_and_fails_
         "a failed lookup never drops the message"
     );
     assert_eq!(post("m4", "iMessage;-;+15550100289"), 200);
+    let changed = json!({"type": "new-message", "data": {
+        "guid":"m5", "text":"hi", "handle":{"address":"+15550100289"},
+        "chats":[{"guid":"any;+;trip", "participants": *members.lock().unwrap()}],
+    }});
+    assert_eq!(
+        webhook
+            .handle(Some("s"), changed.to_string().as_bytes())
+            .status,
+        200
+    );
 
     let lookups = lookups.lock().unwrap().clone();
     assert_eq!(
@@ -1958,12 +1976,18 @@ fn a_group_webhook_without_members_is_filled_in_from_bluebubbles_once_and_fails_
     let meta: Vec<&Value> = forwarded.iter().map(|p| &p.transport_meta).collect();
     for m in &meta[..2] {
         assert_eq!(m["participants"], json!(["+15550100289", "+15550102204"]));
+        assert!(
+            m.get("participant_count").is_none(),
+            "hydration is not the event's roster"
+        );
         assert_eq!(m["chat_name"], "Trip");
     }
     assert_eq!(meta[2]["is_group"], true);
     assert_eq!(meta[2]["participants"], json!([]));
     assert!(meta[2].get("chat_name").is_none());
     assert_eq!(meta[3]["is_group"], false);
+    assert_eq!(meta[4]["participant_count"], 3);
+    assert_eq!(meta[4]["participants"][2], "new@example.test");
     let failed: Vec<_> = telemetry
         .events()
         .into_iter()

@@ -417,6 +417,9 @@ impl Webhook {
             return;
         };
         if let Some(meta) = params.transport_meta.as_object_mut() {
+            // The cached list can predate a new member. Use it for labels, never as
+            // evidence of who could read this event, even if the counts happen to match.
+            meta.remove("participant_count");
             meta.insert("participants".into(), json!(info.participants));
             if let Some(name) = info.name {
                 meta.entry("chat_name").or_insert(json!(name));

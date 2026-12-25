@@ -94,8 +94,27 @@ pub fn parse_webhook_event(body: &Value, now_ms: u64) -> Result<ParsedEvent, Str
         .filter(|s| !s.is_empty() && *s != guid)
         .map(str::to_string);
 
-    let is_group = is_group_chat(data, &chat_guid);
-    let participants = extract_participants(data);
+    let chat = data
+        .get("chats")
+        .and_then(Value::as_array)
+        .and_then(|arr| arr.first());
+    let people = chat
+        .and_then(|c| c.get("participants"))
+        .and_then(Value::as_array)
+        .map_or(&[][..], Vec::as_slice);
+    let is_group = chat_guid.contains(";+;") || people.len() > 1;
+    // The top-level destination can differ from chats[0]. Only a matching event
+    // supplies evidence for the board, before dropping any unreadable addresses.
+    let participant_count = chat
+        .and_then(|c| c["guid"].as_str())
+        .filter(|id| id.trim() == chat_guid)
+        .map(|_| people.len());
+    let participants: Vec<_> = people
+        .iter()
+        .filter_map(|p| p.get("address").and_then(Value::as_str))
+        .map(normalize_handle)
+        .filter(|s| !s.is_empty())
+        .collect();
 
     // Check if this event is an iMessage tapback reaction.
     if let Some(tapback) = data.get("associatedMessageType").and_then(decode_tapback) {
@@ -155,6 +174,7 @@ pub fn parse_webhook_event(body: &Value, now_ms: u64) -> Result<ParsedEvent, Str
                     "message_id": guid,
                     "is_group": is_group,
                     "participants": participants,
+                    "participant_count": participant_count,
                     "reaction": reaction,
                 }),
             }),
@@ -200,6 +220,7 @@ pub fn parse_webhook_event(body: &Value, now_ms: u64) -> Result<ParsedEvent, Str
         "message_id": guid,
         "is_group": is_group,
         "participants": participants,
+        "participant_count": participant_count,
     });
     if edited_at.is_some() {
         transport_meta["edited"] = json!(true);
@@ -273,34 +294,6 @@ fn extract_sender_handle(data: &serde_json::Map<String, Value>) -> Option<String
         .or_else(|| data.get("sender").and_then(Value::as_str))?;
     let norm = normalize_handle(raw);
     (!norm.is_empty()).then_some(norm)
-}
-
-fn is_group_chat(data: &serde_json::Map<String, Value>, chat_guid: &str) -> bool {
-    if chat_guid.contains(";+;") {
-        return true;
-    }
-    data.get("chats")
-        .and_then(Value::as_array)
-        .and_then(|arr| arr.first())
-        .and_then(|c| c.get("participants"))
-        .and_then(Value::as_array)
-        .is_some_and(|p| p.len() > 1)
-}
-
-fn extract_participants(data: &serde_json::Map<String, Value>) -> Vec<String> {
-    data.get("chats")
-        .and_then(Value::as_array)
-        .and_then(|arr| arr.first())
-        .and_then(|c| c.get("participants"))
-        .and_then(Value::as_array)
-        .map(|arr| {
-            arr.iter()
-                .filter_map(|p| p.get("address").and_then(Value::as_str))
-                .map(normalize_handle)
-                .filter(|s| !s.is_empty())
-                .collect()
-        })
-        .unwrap_or_default()
 }
 
 fn extract_attachments(data: &serde_json::Map<String, Value>) -> Vec<AttachmentDescriptor> {
