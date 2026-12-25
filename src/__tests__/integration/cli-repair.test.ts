@@ -35,14 +35,14 @@ describe.skipIf(process.platform === "win32")("ouro without a terminal", () => {
   afterEach(() => fs.rmSync(home, { recursive: true, force: true }))
 
   it("prints the unanswered v1 steps, repairs the v2 agent and exits with work left", () => {
-    agent("Old", false)
+    agent("Old Agent", false)
     const { status, stdout, stderr } = run(["repair"], `
       [ "$*" = "doctor --fix --probe --bundle $HOME/AgentBundles/Ada.ouro" ] || exit 1
       echo "Ada repaired"
     `)
     expect(stdout, stderr).toContain("Ada repaired")
-    expect(stdout).toContain("ouro vault create --agent Old")
-    expect(stdout).toContain("ouro vault recover --agent Old")
+    expect(stdout).toContain("ouro vault create --agent 'Old Agent'")
+    expect(stdout).toContain("ouro vault recover --agent 'Old Agent' --from <json>")
     expect(stdout).not.toMatch(/Choose|Skip for now/)
     expect(status).toBe(3)
   })

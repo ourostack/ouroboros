@@ -7,6 +7,7 @@ import {
   readinessItemFromIssue,
 } from "./human-readiness"
 import { renderHumanReadinessBoard } from "./human-command-screens"
+import { shellArg } from "./mcp-canary"
 
 export type RepairActor = "agent-runnable" | "human-required" | "human-choice"
 export type RepairSeverity = "blocked" | "degraded" | "advisory"
@@ -80,6 +81,7 @@ export interface GuidedReadinessRepairResult {
 }
 
 export function vaultLockedIssue(agentName: string): AgentReadinessIssue {
+  const agent = shellArg(agentName)
   return {
     kind: "vault-locked",
     severity: "blocked",
@@ -90,19 +92,19 @@ export function vaultLockedIssue(agentName: string): AgentReadinessIssue {
       {
         kind: "vault-unlock",
         label: "Unlock with saved secret",
-        command: `ouro vault unlock --agent ${agentName}`,
+        command: `ouro vault unlock --agent ${agent}`,
         actor: "human-required",
       },
       {
         kind: "vault-replace",
         label: "Create empty replacement vault",
-        command: `ouro vault replace --agent ${agentName}`,
+        command: `ouro vault replace --agent ${agent}`,
         actor: "human-required",
       },
       {
         kind: "vault-recover",
         label: "Recover from JSON export",
-        command: `ouro vault recover --agent ${agentName} --from <json>`,
+        command: `ouro vault recover --agent ${agent} --from <json>`,
         actor: "human-required",
         executable: false,
       },
@@ -111,6 +113,7 @@ export function vaultLockedIssue(agentName: string): AgentReadinessIssue {
 }
 
 export function vaultUnconfiguredIssue(agentName: string): AgentReadinessIssue {
+  const agent = shellArg(agentName)
   return {
     kind: "vault-unconfigured",
     severity: "blocked",
@@ -121,13 +124,13 @@ export function vaultUnconfiguredIssue(agentName: string): AgentReadinessIssue {
       {
         kind: "vault-create",
         label: "Create this agent's vault",
-        command: `ouro vault create --agent ${agentName}`,
+        command: `ouro vault create --agent ${agent}`,
         actor: "human-required",
       },
       {
         kind: "vault-recover",
         label: "Recover from JSON export",
-        command: `ouro vault recover --agent ${agentName} --from <json>`,
+        command: `ouro vault recover --agent ${agent} --from <json>`,
         actor: "human-required",
         executable: false,
       },
@@ -152,14 +155,14 @@ export function providerCredentialMissingIssue(input: {
       {
         kind: "provider-auth",
         label: `Authenticate ${input.provider}`,
-        command: `ouro auth --agent ${input.agentName} --provider ${input.provider}`,
+        command: `ouro auth --agent ${shellArg(input.agentName)} --provider ${input.provider}`,
         actor: "human-required",
         provider: input.provider,
       },
       {
         kind: "provider-use",
         label: "Choose another provider/model",
-        command: `ouro use --agent ${input.agentName} --lane ${input.lane} --provider <provider> --model <model>`,
+        command: `ouro use --agent ${shellArg(input.agentName)} --lane ${input.lane} --provider <provider> --model <model>`,
         actor: "human-choice",
         executable: false,
         lane: input.lane,
@@ -191,7 +194,7 @@ function providerUseAction(input: {
   return {
     kind: "provider-use",
     label: "Choose a different working provider/model",
-    command: `ouro use --agent ${input.agentName} --lane ${input.lane} --provider <provider> --model <model>`,
+    command: `ouro use --agent ${shellArg(input.agentName)} --lane ${input.lane} --provider <provider> --model <model>`,
     actor: "human-choice",
     executable: false,
     lane: input.lane,
@@ -205,7 +208,7 @@ function providerAuthAction(input: {
   return {
     kind: "provider-auth",
     label: `Refresh ${input.provider} credentials`,
-    command: `ouro auth --agent ${input.agentName} --provider ${input.provider}`,
+    command: `ouro auth --agent ${shellArg(input.agentName)} --provider ${input.provider}`,
     actor: "human-required",
     provider: input.provider,
   }
@@ -218,7 +221,7 @@ function providerRetryAction(input: {
   return {
     kind: "provider-retry",
     label: input.label,
-    command: `ouro repair --agent ${input.agentName}`,
+    command: `ouro repair --agent ${shellArg(input.agentName)}`,
     actor: "human-choice",
     executable: false,
   }
@@ -231,8 +234,8 @@ export function providerLiveCheckFix(input: {
   classification: ProviderErrorClassification | string
 }): string {
   const classification = normalizeProviderLiveCheckClassification(input.classification)
-  const authCommand = `ouro auth --agent ${input.agentName} --provider ${input.provider}`
-  const useCommand = `ouro use --agent ${input.agentName} --lane ${input.lane} --provider <provider> --model <model>`
+  const authCommand = providerAuthAction(input).command
+  const useCommand = providerUseAction(input).command
   switch (classification) {
     case "auth-failure":
       return `Run '${authCommand}' to refresh credentials, or run '${useCommand}' to choose another provider/model for this lane.`
@@ -370,7 +373,8 @@ export function renderReadinessIssueNextSteps(issue: AgentReadinessIssue): strin
     lines.push(`  ${issue.detail}`)
   }
   issue.actions.forEach((action, index) => {
-    lines.push(`  ${index === 0 ? "next" : "or"}: ${action.command}`)
+    const step = action.kind === "vault-replace" ? `${action.label}\n      ${action.command}` : action.command
+    lines.push(`  ${index === 0 ? "next" : "or"}: ${step}`)
   })
   return lines
 }

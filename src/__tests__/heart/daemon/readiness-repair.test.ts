@@ -1,3 +1,4 @@
+import { parse } from "shell-quote"
 import { describe, expect, it, vi } from "vitest"
 
 import {
@@ -16,6 +17,29 @@ import {
 } from "../../../heart/daemon/readiness-repair"
 
 describe("readiness repair guidance", () => {
+  it("keeps a multiword agent in one argument for each suggested repair", () => {
+    const agentName = "Old Agent"
+    const provider = { agentName, provider: "anthropic", lane: "inner", model: "test" } as const
+    const issues = [
+      vaultLockedIssue(agentName),
+      vaultUnconfiguredIssue(agentName),
+      providerCredentialMissingIssue({ ...provider, credentialPath: "vault" }),
+      providerLiveCheckFailedIssue({ ...provider, classification: "network-error", message: "offline" }),
+    ]
+    for (const { command } of issues.flatMap((issue) => issue.actions)) {
+      const words = parse(command.replace(/<\w+>/g, "value"))
+      expect(words[words.indexOf("--agent") + 1], command).toBe(agentName)
+    }
+  })
+
+  it("says replacement starts an empty vault before printing its command without a terminal", async () => {
+    const lines: string[] = []
+    await runGuidedReadinessRepair([{ agent: "Old", ok: false, issues: [vaultLockedIssue("Old")] }], {
+      writeStdout: (line) => lines.push(line),
+    })
+    expect(lines.join("\n")).toMatch(/empty replacement vault[\s\S]*ouro vault replace --agent Old/)
+  })
+
   it("builds a vault-locked issue with explicit human choices", () => {
     const issue = vaultLockedIssue("slugger")
 
