@@ -15,7 +15,7 @@ use sense_imessage::{
 use serde_json::{Value, json};
 use std::collections::HashSet;
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -38,30 +38,201 @@ fn bluebubbles(rows: &Rows) -> std::net::SocketAddr {
                 continue;
             }
             let mut found: Vec<Value> = rows.lock().unwrap().clone();
-            let data = if path == "/api/v1/message/query" {
+            let reply = if path == "/api/v1/message/query" {
                 let ask: Value = serde_json::from_str(&body).unwrap();
                 let id = |m: &Value| m["originalROWID"].as_u64().unwrap();
                 if let Some(args) = ask["where"][0]["args"].as_object() {
                     found.retain(|m| id(m) >= args["row"].as_u64().unwrap());
-                    found.sort_by_key(id);
-                    found.truncate(args["rows"].as_u64().unwrap() as usize);
+                    if let Some(end) = args.get("end") {
+                        found.retain(|m| id(m) <= end.as_u64().unwrap());
+                    }
+                }
+                if ask["with"]
+                    .as_array()
+                    .is_some_and(|with| with.contains(&json!("chat")))
+                {
                     found.retain(|m| !m["chats"].as_array().unwrap().is_empty());
                 }
                 found.sort_by_key(|m| m["dateCreated"].as_u64());
-                if ask["sort"] == "DESC" {
+                if ask["sort"] != "ASC" {
                     found.reverse();
                 }
-                found.truncate(ask["limit"].as_u64().unwrap() as usize);
-                json!(found)
+                let total = found.len();
+                let limit = ask["limit"].as_u64().unwrap() as usize;
+                found.truncate(limit);
+                json!({"status": 200, "data": found, "metadata": {
+                    "offset": 0, "limit": limit, "total": total, "count": found.len()
+                }})
             } else {
                 let guid = path.strip_prefix("/api/v1/message/").unwrap();
-                found.into_iter().find(|m| m["guid"] == guid).unwrap()
+                json!({"status": 200, "data": found.into_iter().find(|m| m["guid"] == guid).unwrap()})
             };
-            let reply = json!({"status": 200, "data": data}).to_string();
-            let _ = req.respond(tiny_http::Response::from_string(reply));
+            let _ = req.respond(tiny_http::Response::from_string(reply.to_string()));
         }
     });
     addr
+}
+
+/// Only the query shapes this fixture implements; this is not the full BlueBubbles grammar.
+fn fixture_filter(ask: &Value, validate: bool) -> Option<(u64, Option<u64>, Option<usize>)> {
+    let fields = ask.as_object()?;
+    if fields
+        .keys()
+        .any(|key| !matches!(key.as_str(), "where" | "with" | "limit" | "sort"))
+        || fields
+            .get("sort")
+            .is_some_and(|sort| sort != "ASC" && sort != "DESC")
+        || fields.get("with").is_some_and(|with| {
+            with.as_array().is_none_or(|parts| {
+                parts
+                    .iter()
+                    .any(|part| part != "chat" && part != "attachment")
+            })
+        })
+    {
+        return None;
+    }
+    let clauses = ask["where"].as_array()?;
+    if clauses.len() != 1 || ask["limit"].as_u64().is_none_or(|n| n == 0 || n > 200) {
+        return None;
+    }
+    let clause = clauses[0].as_object()?;
+    if clause.len() != 2 {
+        return None;
+    }
+    let statement = clause.get("statement")?.as_str()?;
+    let args = clause.get("args")?.as_object()?;
+    let row = args.get("row")?.as_u64()?;
+    match statement {
+        "message.ROWID >= :row" if args.len() == 1 => Some((row, None, None)),
+        "message.ROWID >= :row AND message.ROWID <= :end" if args.len() == 2 => {
+            Some((row, Some(args.get("end")?.as_u64()?), None))
+        }
+        "message.ROWID IN (SELECT ROWID FROM message WHERE ROWID >= :row ORDER BY ROWID LIMIT :rows)"
+            if !validate && args.len() == 2 =>
+        {
+            let rows = usize::try_from(args.get("rows")?.as_u64()?).ok()?;
+            (rows > 0 && rows <= 200).then_some((row, None, Some(rows)))
+        }
+        _ => None,
+    }
+}
+
+/// A disposable query endpoint with a restricted subset of either version's query behavior.
+struct QueryServer {
+    addr: std::net::SocketAddr,
+    stop: Arc<AtomicBool>,
+    requests: Arc<AtomicUsize>,
+    refuse: Arc<AtomicBool>,
+    partial: Arc<AtomicBool>,
+    duplicate: Arc<AtomicBool>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl QueryServer {
+    fn new(rows: &Rows, validate: bool) -> Self {
+        let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let addr = server.server_addr().to_ip().unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let requests = Arc::new(AtomicUsize::new(0));
+        let refuse = Arc::new(AtomicBool::new(false));
+        let partial = Arc::new(AtomicBool::new(false));
+        let duplicate = Arc::new(AtomicBool::new(false));
+        let rows = Arc::clone(rows);
+        let stopping = Arc::clone(&stop);
+        let count = Arc::clone(&requests);
+        let refusing = Arc::clone(&refuse);
+        let partial_page = Arc::clone(&partial);
+        let duplicate_row = Arc::clone(&duplicate);
+        let thread = std::thread::spawn(move || {
+            while !stopping.load(Ordering::SeqCst) {
+                let Some(mut req) = server.recv_timeout(Duration::from_millis(20)).unwrap() else {
+                    continue;
+                };
+                count.fetch_add(1, Ordering::SeqCst);
+                let mut body = String::new();
+                req.as_reader().read_to_string(&mut body).unwrap();
+                let ask: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
+                let filter = fixture_filter(&ask, validate);
+                if refusing.load(Ordering::SeqCst) || filter.is_none() {
+                    let error = if ask["where"][0]["statement"]
+                        .as_str()
+                        .is_some_and(|statement| statement.contains("SELECT"))
+                    {
+                        "where[0]: unexpected \"SELECT\""
+                    } else {
+                        "unsupported fixture query"
+                    };
+                    let _ = req.respond(
+                        tiny_http::Response::from_string(
+                            json!({"status": 400, "error": error}).to_string(),
+                        )
+                        .with_status_code(400),
+                    );
+                    continue;
+                }
+                let Some((row, end, legacy_limit)) = filter else {
+                    continue;
+                };
+                let mut found = rows.lock().unwrap().clone();
+                found.retain(|m| {
+                    let id = m["originalROWID"].as_u64().unwrap();
+                    id >= row && end.is_none_or(|end| id <= end)
+                });
+                if let Some(limit) = legacy_limit {
+                    found.sort_by_key(|m| m["originalROWID"].as_u64().unwrap());
+                    found.truncate(limit);
+                }
+                if ask["with"]
+                    .as_array()
+                    .is_some_and(|with| with.contains(&json!("chat")))
+                {
+                    found.retain(|m| !m["chats"].as_array().unwrap().is_empty());
+                }
+                found.sort_by_key(|m| m["dateCreated"].as_u64());
+                if ask["sort"] != "ASC" {
+                    found.reverse();
+                }
+                let total = found.len();
+                let limit = ask["limit"].as_u64().unwrap() as usize;
+                found.truncate(limit);
+                let mut total = total;
+                if limit == 200 && !found.is_empty() && partial_page.swap(false, Ordering::SeqCst) {
+                    found.pop();
+                }
+                if limit == 200 && !found.is_empty() && duplicate_row.swap(false, Ordering::SeqCst)
+                {
+                    found.push(found[0].clone());
+                    total = found.len();
+                }
+                let reply = json!({"status": 200, "metadata": {
+                    "offset": 0, "limit": limit, "total": total, "count": found.len()
+                }, "data": found});
+                let _ = req.respond(tiny_http::Response::from_string(reply.to_string()));
+            }
+        });
+        Self {
+            addr,
+            stop,
+            requests,
+            refuse,
+            partial,
+            duplicate,
+            thread: Some(thread),
+        }
+    }
+}
+
+impl Drop for QueryServer {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        if let Some(thread) = self.thread.take()
+            && let Err(error) = thread.join()
+            && !std::thread::panicking()
+        {
+            std::panic::resume_unwind(error);
+        }
+    }
 }
 
 /// The host: journals each key once, and refuses everything while it restarts.
@@ -156,7 +327,194 @@ impl Rig {
         let body = json!({"type": "new-message", "data": row}).to_string();
         self.webhook.handle(Some("s"), body.as_bytes()).status
     }
+}
 
+#[test]
+fn catch_up_works_on_both_versions_across_sparse_rows_and_dates() {
+    for validate in [false, true] {
+        let rows: Rows = Arc::default();
+        rows.lock().unwrap().extend([
+            row(10, -5_000, "history"),
+            row(20, -10_000, "backdated history"),
+        ]);
+        let bb = QueryServer::new(&rows, validate);
+        let host = Arc::new(Host::default());
+        let dir = tempfile::tempdir().unwrap();
+        let mut rig = sense(bb.addr, &host, dir.path());
+        rig.catch_up.pass();
+        assert_eq!(rig.logged("catch_up_failed"), 0, "initial query refused");
+        let place = std::fs::read_to_string(dir.path().join("catch-up.json")).unwrap();
+        assert!(place.contains("\"next_row\":21,"), "{place}");
+
+        let mut missed: Vec<Value> = (0..220)
+            .map(|n| row(1_000_000 + n, 300_000 - n as i64, &format!("m{n}")))
+            .collect();
+        missed.push(row(2_000_000, 1_000, "backdated high row"));
+        rows.lock().unwrap().extend(missed);
+        for _ in 0..10 {
+            rig.catch_up.pass();
+        }
+        let expected: Vec<String> = (0..220)
+            .map(|n| format!("m{n}"))
+            .chain(["backdated high row".to_string()])
+            .collect();
+        assert_eq!(host.texts(), expected, "version validator={validate}");
+        assert_eq!(rig.logged("catch_up_failed"), 0);
+        assert!(
+            bb.requests.load(Ordering::SeqCst) < 400,
+            "sparse search is bounded"
+        );
+    }
+}
+
+#[test]
+fn refusal_partial_pages_and_duplicate_rows_hold_the_cursor_and_recover_after_restart() {
+    let rows: Rows = Arc::default();
+    rows.lock().unwrap().push(row(1, -5_000, "history"));
+    let bb = QueryServer::new(&rows, true);
+    let host = Arc::new(Host::default());
+    let dir = tempfile::tempdir().unwrap();
+    let mut rig = sense(bb.addr, &host, dir.path());
+    rig.catch_up.pass();
+    rows.lock()
+        .unwrap()
+        .extend([row(1_000, 2_000, "first"), row(1_001, 1_000, "second")]);
+    let path = dir.path().join("catch-up.json");
+    let before = std::fs::read_to_string(&path).unwrap();
+
+    bb.refuse.store(true, Ordering::SeqCst);
+    rig.catch_up.pass();
+    rig.catch_up.pass();
+    assert_eq!(
+        rig.logged("catch_up_failed"),
+        1,
+        "one visible warning per outage"
+    );
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), before);
+    bb.refuse.store(false, Ordering::SeqCst);
+    bb.partial.store(true, Ordering::SeqCst);
+    rig.catch_up.pass();
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), before);
+    bb.duplicate.store(true, Ordering::SeqCst);
+    rig.catch_up.pass();
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), before);
+    assert!(host.texts().is_empty());
+
+    host.down.store(true, Ordering::SeqCst);
+    rig.catch_up.pass();
+    let waiting = std::fs::read_to_string(&path).unwrap();
+    rig.catch_up.pass();
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), waiting);
+    assert!(host.texts().is_empty());
+    host.down.store(false, Ordering::SeqCst);
+    let mut restarted = sense(bb.addr, &host, dir.path());
+    for _ in 0..4 {
+        restarted.catch_up.pass();
+    }
+    assert_eq!(host.texts(), ["first", "second"]);
+}
+
+#[test]
+fn restart_only_rewinds_when_the_database_has_started_over() {
+    let rows: Rows = Arc::default();
+    rows.lock().unwrap().push(row(99, -5_000, "history"));
+    let bb = QueryServer::new(&rows, true);
+    let host = Arc::new(Host::default());
+    let dir = tempfile::tempdir().unwrap();
+    let mut rig = sense(bb.addr, &host, dir.path());
+    rig.catch_up.pass();
+
+    *rows.lock().unwrap() = vec![row(70, -5_000, "still nearby")];
+    let mut restarted = sense(bb.addr, &host, dir.path());
+    restarted.catch_up.pass();
+    let place = std::fs::read_to_string(dir.path().join("catch-up.json")).unwrap();
+    assert!(place.contains("\"next_row\":100,"), "{place}");
+
+    *rows.lock().unwrap() = vec![row(10, -5_000, "rebuilt")];
+    let mut rebuilt = sense(bb.addr, &host, dir.path());
+    rebuilt.catch_up.pass();
+    let place = std::fs::read_to_string(dir.path().join("catch-up.json")).unwrap();
+    assert!(place.contains("\"next_row\":11,"), "{place}");
+}
+
+#[test]
+fn a_late_link_survives_a_sparse_jump_and_an_immediate_restart() {
+    for restart in [false, true] {
+        let rows: Rows = Arc::default();
+        let bb = QueryServer::new(&rows, true);
+        let host = Arc::new(Host::default());
+        let dir = tempfile::tempdir().unwrap();
+        let mut rig = sense(bb.addr, &host, dir.path());
+        rig.catch_up.pass();
+
+        let linked = row(1, 1_000, "linked late");
+        let mut unlinked = linked.clone();
+        unlinked["chats"] = json!([]);
+        rows.lock()
+            .unwrap()
+            .extend([unlinked, row(2, 2_000, "second")]);
+        for _ in 0..3 {
+            rig.catch_up.pass();
+        }
+        assert_eq!(host.texts(), ["second"]);
+        let path = dir.path().join("catch-up.json");
+        assert!(
+            std::fs::read_to_string(&path)
+                .unwrap()
+                .contains("\"next_row\":3,")
+        );
+
+        {
+            let mut rows = rows.lock().unwrap();
+            rows[0] = linked;
+            rows.push(row(1_000_000, 3_000, "far ahead"));
+        }
+        rig.catch_up.pass();
+        assert_eq!(
+            host.texts(),
+            ["second"],
+            "both new sightings give the webhook a head start"
+        );
+        let place = std::fs::read_to_string(&path).unwrap();
+        assert!(place.contains("\"next_row\":3,"), "{place}");
+
+        if restart {
+            rig = sense(bb.addr, &host, dir.path());
+        }
+        for _ in 0..4 {
+            rig.catch_up.pass();
+        }
+        assert_eq!(host.texts(), ["second", "linked late", "far ahead"]);
+    }
+}
+
+#[test]
+fn strict_stand_in_refuses_unknown_and_missing_query_shapes() {
+    let rows: Rows = Arc::default();
+    rows.lock().unwrap().push(row(1, 1_000, "fixture"));
+    let bb = QueryServer::new(&rows, true);
+    for ask in [
+        json!({"limit": 1}),
+        json!({"where": [{"statement": "message.ROWID >= :row"}], "limit": 1}),
+        json!({"where": [{"statement": "message.ROWID > :row", "args": {"row": 0}}], "limit": 1}),
+        json!({"where": [{"statement": "MESSAGE.ROWID >= :row", "args": {"row": 0}}], "limit": 1}),
+        json!({"where": [{"statement": "message.ROWID  >= :row", "args": {"row": 0}}], "limit": 1}),
+        json!({"where": [{"statement": "message.ROWID >= :row", "args": {"row": 0, "extra": 1}}], "limit": 1}),
+        json!({"where": [{"statement": "message.ROWID >= :row", "args": {"row": 0}}], "limit": 1, "with": ["unknown"]}),
+        json!({"where": [{"statement": "message.ROWID >= :row", "args": {"row": 0}}], "limit": 1, "offset": 1}),
+        json!({"where": [{"statement": "message.ROWID IN (SELECT ROWID FROM message WHERE ROWID >= :row ORDER BY ROWID LIMIT :rows)", "args": {"row": 0, "rows": 200}}], "limit": 200}),
+    ] {
+        let response = ureq::post(&format!("http://{}/api/v1/message/query", bb.addr))
+            .set("Content-Type", "application/json")
+            .send_string(&ask.to_string());
+        assert!(
+            matches!(response, Err(ureq::Error::Status(400, _))),
+            "{ask}"
+        );
+    }
+}
+
+impl Rig {
     fn logged(&self, name: &str) -> usize {
         self.log.events().iter().filter(|e| e.name == name).count()
     }
