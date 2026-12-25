@@ -847,7 +847,11 @@ impl DaemonTools {
             ));
         }
         let sender = required_str(input, "sender")?;
-        let reason = required_str(input, "reason")?;
+        // The mail service keeps one with every decision.
+        let reason = match &input["reason"] {
+            Value::Null => "No reason given.",
+            _ => required_str(input, "reason")?,
+        };
         let (action, next) = match required_str(input, "decision")? {
             "let_in" => (
                 "allow",
@@ -2077,11 +2081,11 @@ impl ToolExecutor for DaemonTools {
                 "Let someone's mail reach you, or turn it away. Mail from an address nobody has decided on waits in the Screener, and you're told who wrote. `peek_session` on `mail:owner-private:mail-screener` shows who has written, decided on or not. Let them in and each message starts a turn, recent ones still waiting included; turn them away and nothing they send does. It takes effect at once, a later decision replaces it, and repeating one is safe. Decide when family asks, or when you know who it is. Family trust.",
                 json!({
                     "type": "object",
-                    "required": ["sender", "decision", "reason"],
+                    "required": ["sender", "decision"],
                     "properties": {
                         "sender": {"type": "string", "description": "Their email address, like `sam@example.com`."},
                         "decision": {"type": "string", "enum": ["let_in", "turn_away"]},
-                        "reason": {"type": "string", "description": "Who decided and why, in a sentence. It's kept with the decision."}
+                        "reason": {"type": "string", "description": "Who decided and why, in a sentence, kept with the decision."}
                     }
                 }),
             )

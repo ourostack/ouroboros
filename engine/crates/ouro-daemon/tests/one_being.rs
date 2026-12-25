@@ -723,7 +723,7 @@ fn an_intention_from_april_is_on_every_turn_until_it_is_kept_or_said_to_have_end
     let root = bundle(dir.path());
     std::fs::create_dir_all(root.join("arc/intentions")).unwrap();
     for (id, status) in [("int-article", "lapsed"), ("int-left-open", "open")] {
-        let body = json!({"id": id, "status": status, "salience": "medium", "source": "tool",
+        let body = json!({"id": id, "status": status, "latestNote": "lapsed: nobody looked", "salience": "medium", "source": "tool",
             "content": format!("Carve out space on the site for an article ({id})"),
             "createdAt": "2026-04-25T05:59:57.199Z", "updatedAt": "2026-04-25T05:59:57.199Z"});
         std::fs::write(
@@ -807,14 +807,15 @@ fn an_intention_from_april_is_on_every_turn_until_it_is_kept_or_said_to_have_end
         "{seen}"
     );
 
-    // Ending it takes a reason, and the record keeps both.
+    // Ending it takes no reason, and the reply shows the older note that still stands. Closing it
+    // again adds one.
     let silent = track(json!({"action": "close", "id": "int-article", "outcome": "moot"}));
     assert!(
-        silent.is_error && silent.content.contains("`note` is missing"),
+        !silent.is_error && silent.content.contains("older `lapsed: nobody looked`"),
         "{}",
         silent.content
     );
-    assert!(board().contains("int-article"));
+    assert!(!board().contains("int-article"));
     let said = track(
         json!({"action": "close", "id": "int-article", "outcome": "not_kept",
                             "note": "the site moved on"}),

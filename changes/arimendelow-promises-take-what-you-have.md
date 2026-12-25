@@ -1,0 +1,2 @@
+- On v2, `track_promise` closes a promise with any outcome when no `note` is given, and the reply says so and shows any older note that still stands. It used to refuse unless the outcome was `kept`.
+- `mail_sender` lets a sender in or turns them away without a `reason`.
