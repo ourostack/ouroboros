@@ -9,7 +9,7 @@ use crate::evals::EvalCaseReport;
 use crate::fixtures::{FixtureOptions, create_synthetic_bundle};
 use ouro_arc::{ArcStore, KIND_OBLIGATIONS};
 use ouro_core::accept::{AcceptLoop, bind_loopback};
-use ouro_core::breaker::{BreakReason, BreakerConfig};
+use ouro_core::breaker::BreakReason;
 use ouro_core::exec::{
     CancelToken, Clock, ManualClock, ModelError, ModelEvent, ModelExecutor, ModelRequest,
     ModelStream, SeqRng, StopReason, SubagentSpawner, SubagentSpec, SubagentStatus, ToolCall,
@@ -1626,7 +1626,7 @@ pub fn eval_subagent_budget_pacing_and_loop_breaker_resilience() -> EvalCaseRepo
     }
     assertions += 1;
 
-    // 2. LoopBreaker resilience under repeated identical tool errors -> BreakReason::Repeat.
+    // 2. Calls that get nowhere run until the backstop; the agent is told from the third on.
     struct SpinErrorModel {
         mode: &'static str,
         step: AtomicUsize,
@@ -1687,105 +1687,45 @@ pub fn eval_subagent_budget_pacing_and_loop_breaker_resilience() -> EvalCaseRepo
         }
     }
 
-    let repeat_model = SpinErrorModel {
-        mode: "repeat_error",
-        step: AtomicUsize::new(0),
-    };
-    let deps_rep = TurnDeps {
-        model: &repeat_model,
-        ..deps_pace
-    };
-    let mut rep_hist = Vec::new();
-    let rep_out = run_turn(
-        &deps_rep,
-        &unbounded_cfg,
-        &mut rep_hist,
-        Message::user_text("retry broken endpoint"),
-    );
-    if !matches!(
-        rep_out,
-        Ok(TurnOutcome::LoopBroken {
-            reason: BreakReason::Repeat { count: 5, .. },
-            ..
-        })
-    ) || repeat_model.step.load(Ordering::SeqCst) != 5
-        || check_tool_pairing(&rep_hist).is_err()
-    {
-        return fail(
-            id,
-            assertions,
-            format!(
-                "repeat-error breaker failed: out={rep_out:?}, calls={}",
-                repeat_model.step.load(Ordering::SeqCst)
-            ),
+    // The first call of each kind is new, so the turn ends at the fiftieth repeat after them.
+    for (mode, steps) in [("repeat_error", 51), ("pingpong", 52), ("poll_stuck", 51)] {
+        let model = SpinErrorModel {
+            mode,
+            step: AtomicUsize::new(0),
+        };
+        let deps = TurnDeps {
+            model: &model,
+            ..deps_pace
+        };
+        let mut history = Vec::new();
+        let out = run_turn(
+            &deps,
+            &unbounded_cfg,
+            &mut history,
+            Message::user_text("keep trying"),
         );
-    }
-    assertions += 1;
-
-    // 3. Ping-pong oscillation between two failing tools -> BreakReason::PingPong.
-    let pp_model = SpinErrorModel {
-        mode: "pingpong",
-        step: AtomicUsize::new(0),
-    };
-    let deps_pp = TurnDeps {
-        model: &pp_model,
-        ..deps_pace
-    };
-    let mut pp_hist = Vec::new();
-    let pp_out = run_turn(
-        &deps_pp,
-        &unbounded_cfg,
-        &mut pp_hist,
-        Message::user_text("oscillate"),
-    );
-    if !matches!(
-        pp_out,
-        Ok(TurnOutcome::LoopBroken {
-            reason: BreakReason::PingPong { .. },
-            ..
-        })
-    ) || pp_model.step.load(Ordering::SeqCst) != 6
-        || check_tool_pairing(&pp_hist).is_err()
-    {
-        return fail(
-            id,
-            assertions,
-            format!("pingpong breaker failed: out={pp_out:?}"),
+        let ran = model.step.load(Ordering::SeqCst);
+        let told = history.iter().flat_map(|m| &m.content).any(|b| {
+            matches!(b, ContentBlock::ToolResult { content, .. } if content.contains("same call 3 times"))
+        });
+        let stopped = matches!(
+            out,
+            Ok(TurnOutcome::LoopBroken {
+                reason: BreakReason::NoProgress,
+                ..
+            })
         );
-    }
-    assertions += 1;
-
-    // 4. Poll-without-progress trips PollNoProgress while progressing polls are allowed.
-    tools.poll_mode_progressing.store(false, Ordering::SeqCst);
-    let poll_stuck = SpinErrorModel {
-        mode: "poll_stuck",
-        step: AtomicUsize::new(0),
-    };
-    let deps_stuck = TurnDeps {
-        model: &poll_stuck,
-        ..deps_pace
-    };
-    let mut ps_hist = Vec::new();
-    let ps_out = run_turn(
-        &deps_stuck,
-        &unbounded_cfg,
-        &mut ps_hist,
-        Message::user_text("wait for stuck job"),
-    );
-    if !matches!(
-        ps_out,
-        Ok(TurnOutcome::LoopBroken {
-            reason: BreakReason::PollNoProgress { count: 8, .. },
-            ..
-        })
-    ) {
-        return fail(
-            id,
-            assertions,
-            format!("stuck poll breaker failed: out={ps_out:?}"),
-        );
+        if !stopped || ran != steps || !told || check_tool_pairing(&history).is_err() {
+            return fail(
+                id,
+                assertions,
+                format!("{mode}: out={out:?}, steps={ran}, told={told}"),
+            );
+        }
+        assertions += 1;
     }
 
+    // 3. A poll whose result changes is left alone.
     tools.poll_mode_progressing.store(true, Ordering::SeqCst);
     let poll_prog = SpinErrorModel {
         mode: "poll_progressing",
@@ -1795,15 +1735,10 @@ pub fn eval_subagent_budget_pacing_and_loop_breaker_resilience() -> EvalCaseRepo
         model: &poll_prog,
         ..deps_pace
     };
-    let mut prog_cfg = unbounded_cfg.clone();
-    prog_cfg.breaker = BreakerConfig {
-        poll_limit: 3,
-        ..BreakerConfig::default()
-    };
     let mut prog_hist = Vec::new();
     let prog_out = run_turn(
         &deps_prog,
-        &prog_cfg,
+        &unbounded_cfg,
         &mut prog_hist,
         Message::user_text("wait for progressing job"),
     );
@@ -1814,9 +1749,9 @@ pub fn eval_subagent_budget_pacing_and_loop_breaker_resilience() -> EvalCaseRepo
             format!("progressing poll was falsely killed: out={prog_out:?}"),
         );
     }
-    assertions += 2;
+    assertions += 1;
 
-    // 5. Sub-agent timeout & repeat-error resilience via LoopSubagentSpawner.
+    // 4. Sub-agent timeout & repeat-error resilience via LoopSubagentSpawner.
     struct SlowTimeoutModel {
         clock: Arc<ManualClock>,
         step: AtomicUsize,
@@ -1894,7 +1829,7 @@ pub fn eval_subagent_budget_pacing_and_loop_breaker_resilience() -> EvalCaseRepo
             task: "REPEAT_ERROR_SUBAGENT".into(),
             context_slice: Vec::new(),
             allowed_tools: vec!["flaky_a".into()],
-            max_steps: Some(24),
+            max_steps: Some(60),
             max_tokens: Some(160_000),
             timeout_ms: Some(300_000),
             sandbox_profile: "strict".into(),
@@ -1937,7 +1872,7 @@ pub fn eval_subagent_budget_pacing_and_loop_breaker_resilience() -> EvalCaseRepo
     pass(
         id,
         assertions,
-        "verified dynamic bounded-run orientation without BP1 drift, Repeat/PingPong/PollNoProgress breakers, progressing-poll tolerance, and sub-agent repeat-error + timeout termination",
+        "verified dynamic bounded-run orientation without BP1 drift, a note from the third same call and a stop after 50 that got nowhere, progressing-poll tolerance, and sub-agent repeat-error + timeout termination",
     )
 }
 

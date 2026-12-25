@@ -576,32 +576,29 @@ fn an_approval_after_a_read_batch_suspends_with_its_results_then_resumes_in_orde
 
 #[test]
 fn a_loop_break_inside_a_batch_keeps_results_that_ran_and_skips_the_rest() {
-    let rig = Rig::new(Scripted::new(vec![calls(&[
-        ("r1", "read", json!({"tag": "same"})),
-        ("r2", "read", json!({"tag": "same"})),
-        ("r3", "read", json!({"tag": "other"})),
-        ("w1", "write_note", json!({})),
-    ])]));
-    let mut tight = cfg();
-    tight.breaker.repeat_limit = 2;
+    let ids: Vec<String> = (0..51).map(|i| format!("p{i}")).collect();
+    let mut batch: Vec<_> = ids
+        .iter()
+        .map(|id| (id.as_str(), "poll_status", json!({})))
+        .collect();
+    batch.push(("w1", "write_note", json!({})));
+    let rig = Rig::new(Scripted::new(vec![calls(&batch)]));
     let mut history = Vec::new();
-    let out = rig.run(&tight, &mut history);
-    assert!(matches!(
-        out,
-        TurnOutcome::LoopBroken {
-            reason: BreakReason::Repeat { count: 2, .. },
-            ..
-        }
-    ));
-    assert_eq!(
-        tool_results(&history[2]),
-        [
-            result("r1", "same:alone", false),
-            result("r2", "same:alone", false),
-            result("r3", "other:alone", false),
-            result("w1", "skipped: tool loop broken", true),
-        ]
+    let out = rig.run(&cfg(), &mut history);
+    assert!(
+        matches!(
+            out,
+            TurnOutcome::LoopBroken {
+                reason: BreakReason::NoProgress,
+                ..
+            }
+        ),
+        "{out:?}"
     );
+    let results = tool_results(&history[2]);
+    assert_eq!(results.len(), 52);
+    assert_eq!(results[1], result("p1", "pending", false));
+    assert_eq!(results[51], result("w1", "skipped: tool loop broken", true));
     assert!(!rig.tools.started("w1"));
 }
 
@@ -1589,7 +1586,7 @@ fn being_cut_the_same_way_again_and_again_is_the_loop_breakers() {
             matches!(
                 out,
                 TurnOutcome::LoopBroken {
-                    reason: BreakReason::Repeat { count: 5, .. },
+                    reason: BreakReason::CutOff,
                     ..
                 }
             ),
@@ -1609,40 +1606,6 @@ fn a_child_stopped_mid_reply_by_its_own_bounds_hands_back_what_it_had_said() {
     let result = spawner.wait(&child).unwrap();
     assert_eq!(result.status, SubagentStatus::BudgetExceeded);
     assert!(result.summary.ends_with("One, two, "), "{}", result.summary);
-}
-
-// ---- Loop breaker ----
-
-#[test]
-fn alternating_between_two_polls_is_judged_only_by_progress() {
-    let mut breaker = LoopBreaker::new(BreakerConfig::default());
-    for _ in 0..7 {
-        for id in ["a", "b"] {
-            assert_eq!(
-                breaker.record("subagent_wait", &json!({ "id": id }), "running"),
-                None
-            );
-        }
-    }
-    assert_eq!(
-        breaker.record("subagent_wait", &json!({"id": "a"}), "running"),
-        Some(BreakReason::PollNoProgress {
-            tool: "subagent_wait".into(),
-            count: 8,
-        })
-    );
-
-    let mut breaker = LoopBreaker::new(BreakerConfig::default());
-    let mut last = None;
-    for _ in 0..3 {
-        last = breaker
-            .record("read_file", &json!({"path": "a"}), "x")
-            .or(breaker.record("write_note", &json!({}), "ok"));
-    }
-    assert!(
-        matches!(last, Some(BreakReason::PingPong { .. })),
-        "{last:?}"
-    );
 }
 
 // ---- Sub-agents ----
