@@ -11,7 +11,8 @@ jobs:
       fail-fast: false
       matrix:
         os: [macos-26]
-        mode: [reset, drop, control]
+        cut: [silent, forgotten]
+        setting: ['on', 'off']
     runs-on: ${{ matrix.os }}
     timeout-minutes: 15
     steps:
@@ -19,11 +20,11 @@ jobs:
         with:
           sparse-checkout: keepalive-test
           persist-credentials: false
-      - run: bash keepalive-test/run.sh "${{ matrix.mode }}" broker.hivemq.com
+      - run: bash keepalive-test/run.sh "${{ matrix.cut }}" "${{ matrix.setting }}" broker.hivemq.com
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: wire-${{ matrix.os }}-${{ matrix.mode }}
+          name: wire-${{ matrix.os }}-${{ matrix.cut }}-${{ matrix.setting }}
           path: |
             keepalive-test/wire.pcap
             keepalive-test/app.log
