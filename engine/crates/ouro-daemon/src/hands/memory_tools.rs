@@ -723,11 +723,6 @@ impl MemoryTools {
                 old.unwrap_or("no note")
             ))
         });
-        if note.is_none() && outcome != "kept" {
-            return Err(format!(
-                "`note` is missing: say in a sentence why it is `{outcome}`, so it doesn't end in silence"
-            ));
-        }
         close_obligation(obj, &now, outcome, note.as_deref());
         let told = if outcome == "kept" {
             self.told(&mut body, input)?
@@ -755,6 +750,15 @@ impl MemoryTools {
             "promise": title,
             "told": told,
         });
+        if note.is_none() && outcome != "kept" {
+            let older = record.body["latestNote"].as_str();
+            payload["note"] = json!(format!(
+                "you gave none, so {}; `close` it again with a `note` to say why it ended this way",
+                older.map_or("the promise has none".into(), |n| format!(
+                    "its latest is still the older `{n}`"
+                ))
+            ));
+        }
         let friend = record.body["origin"]["friendId"].as_str();
         if let Some(was) = &was {
             payload["was"] = json!(was);
@@ -923,7 +927,7 @@ impl ToolExecutor for MemoryTools {
             .with_effect(Effect::Read, false),
             ToolDescriptor::new(
                 "track_promise",
-                "Track a promise I made to a friend: `open` it with `friend`, `promise` and `due`. For a person's ask that will outlast this turn, `open` it with their exact `words` and its `steps`; it closes once each `step` is done. `kept_by`, or `link` later, names the card or task that keeps it. A task closes it once delivered; when a card is done, tell them, then `close` it. One nothing is keeping is on every turn's now board. `close` needs the true `outcome` and, unless `kept`, a `note` on why; closing again corrects it. To move a date, close as `moot` and open again. Needs Friend or Family trust.",
+                "Track a promise I made to a friend: `open` it with `friend`, `promise` and `due`. For a person's ask that will outlast this turn, `open` it with their exact `words` and its `steps`; it closes once each `step` is done. `kept_by`, or `link` later, names the card or task that keeps it. A task closes it once delivered; when a card is done, tell them, then `close` it. One nothing is keeping is on every turn's now board. `close` needs the true `outcome`; unless `kept`, a `note` says why; closing again corrects it. To move a date, close as `moot` and open again. Needs Friend or Family trust.",
                 json!({
                     "type": "object",
                     "required": ["action"],
@@ -939,7 +943,7 @@ impl ToolExecutor for MemoryTools {
                         "id": {"type": "string", "description": "For `step`, `link` and `close`: the promise id or its citation, `[obligation:<id> ...]` or, for your own inner promises, `[inner-obligation:<id> ...]`."},
                         "told": {"type": "string", "description": "For `close` as `kept`, and the last `step`: the id of the message that told them, or `not needed`. Without it the promise still closes, and the now board shows it as done, not told."},
                         "outcome": {"type": "string", "enum": OUTCOMES, "description": "For `close`: `kept`, `not_kept`, `moot` (it stopped mattering) or `unknown` (I cannot tell whether it was kept)."},
-                        "note": {"type": "string", "description": "For `step` and `close`: what happened, in a sentence; needed unless the outcome is `kept`."}
+                        "note": {"type": "string", "description": "For `step` and `close`: what happened, in a sentence. `step` needs one."}
                     }
                 }),
             )
