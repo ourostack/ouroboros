@@ -195,6 +195,23 @@ describe("the tool catalog in runAgent", () => {
       expect(delivered(messages)).toEqual([answer])
     })
 
+    // 2026-12-25: told to search first, the Butler searched, found nothing that fits and said no again; that answer went out.
+    it("asks for the report after the search it asked for led to nothing, then lets the answer out", async () => {
+      const no = () => plain("i have no thermostat tool.")
+      const blocked = (id: string) => makeStream(callChunk("settle", { answer: "i can't do that one", intent: "blocked" }, id))
+      mockCreate.mockReturnValueOnce(no()).mockReturnValueOnce(search("f1")).mockReturnValueOnce(blocked("s1")).mockReturnValueOnce(blocked("s2"))
+      expect((await run(thermostat())).outcome).toBe("blocked")
+      expect(mockCreate).toHaveBeenCalledTimes(4)
+      expect(JSON.stringify(mockCreate.mock.calls[1]![0].messages)).toContain("if you haven't searched find_tools")
+      expect(JSON.stringify(mockCreate.mock.calls[3]![0].messages)).toContain("that is a missing tool: call report_failure now")
+    })
+
+    it("lets the answer out when the search it asked for led to a tool that ran", async () => {
+      mockCreate.mockReturnValueOnce(plain("i have no tool for that.")).mockReturnValueOnce(search("f1")).mockReturnValueOnce(makeStream(callChunk("coding_status", {}, "c1"))).mockReturnValueOnce(politeNo("s1"))
+      await run(thermostat())
+      expect(mockCreate).toHaveBeenCalledTimes(4)
+    })
+
     it("names the empty search even when the settle says blocked", async () => {
       mockCreate.mockReturnValueOnce(search("f1")).mockReturnValueOnce(makeStream(callChunk("settle", { answer: "i can't do that one", intent: "blocked" }, "s1"))).mockReturnValueOnce(politeNo("s2"))
       await run(thermostat())
