@@ -128,6 +128,10 @@ impl BlueBubbles {
                 let mut body = Vec::new();
                 let _ = req.as_reader().read_to_end(&mut body);
                 let body = String::from_utf8_lossy(&body).into_owned();
+                let temp = body
+                    .split_once("name=\"tempGuid\"\r\n\r\n")
+                    .and_then(|(_, rest)| rest.lines().next())
+                    .map(str::to_owned);
                 seen.lock().unwrap().push((path.clone(), body));
                 let (status, guid) = match path.as_str() {
                     "/api/v1/message/attachment" => {
@@ -142,7 +146,10 @@ impl BlueBubbles {
                     _ => (200, String::new()),
                 };
                 let reply = json!({"status": status, "message": "scripted", "data": {
-                    "guid": guid, "error": if status == 500 { 33 } else { 0 }
+                    "guid": guid, "error": if status >= 500 { 33 } else { 0 },
+                    "chatGuid": CHAT, "tempGuid": if status == 502 { None } else { temp },
+                    "isFromMe": true, "isSent": status == 200,
+                    "dateDelivered": if status == 503 { Some(1) } else { None }
                 }});
                 let _ = req.respond(
                     tiny_http::Response::from_string(reply.to_string())
@@ -311,6 +318,26 @@ fn a_file_that_cannot_be_read_stops_the_send_before_anything_goes_out() {
         );
     }
     assert!(bb.calls().is_empty(), "{:?}", bb.calls());
+}
+
+#[test]
+fn an_upload_error_without_a_matching_rejection_does_not_release_another_post() {
+    for status in [502, 503] {
+        let bb = BlueBubbles::start();
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("map.png");
+        std::fs::write(&file, PNG).unwrap();
+        let handler = bb.handler();
+        let message = message_with("k-doubt", "Map", &[("map.png", &file)]);
+        bb.uploads.lock().unwrap().push_back(status);
+        assert!(handler.outbound(message.clone()).is_err());
+        assert_eq!(
+            handler.recover_outbound(message).unwrap_err().code,
+            code::UNCONFIRMED
+        );
+        assert_eq!(bb.uploads_of("map.png"), 1);
+        assert!(!bb.calls().iter().any(|(path, _)| path.ends_with("/text")));
+    }
 }
 
 #[test]

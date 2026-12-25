@@ -1102,7 +1102,7 @@ mod tests {
                     let inline = inline.and_then(|s| s.lines().next()).map(str::to_string);
                     lock(&log).push(("[file]".into(), inline));
                 }
-                let reply = json!({"status": 200, "data": {"guid": "bb-msg-1"}}).to_string();
+                let reply = json!({"status": 200, "data": {"guid": format!("bb-msg-{}", lock(&log).len())}}).to_string();
                 let _ = req.respond(tiny_http::Response::from_string(reply));
             }
         });
@@ -1249,6 +1249,45 @@ mod tests {
             code::UNCONFIRMED
         );
         assert_eq!(lock(&sent).len(), 1);
+    }
+
+    #[test]
+    fn a_broken_completed_receipt_or_part_cannot_be_replayed_as_success() {
+        let (url, sent) = bluebubbles();
+        let dir = tempfile::tempdir().unwrap();
+        let start = || {
+            let mut h = handler(&url).with_delivery_dir(dir.path().to_path_buf());
+            h.cfg.verdict_wait = Duration::ZERO;
+            h.cfg.max_chars = 20;
+            h
+        };
+        let p = message("saved", "First paragraph.\n\nLast paragraph.", None);
+        let receipt = start().outbound(p.clone()).unwrap();
+        assert_eq!(receipt.other_message_ids.len(), 1);
+        let db = rusqlite::Connection::open(dir.path().join("deliveries.db")).unwrap();
+        let saved: String = db
+            .query_row("SELECT receipt FROM sends", [], |r| r.get(0))
+            .unwrap();
+        for damage in [
+            "UPDATE sends SET receipt=json_set(receipt,'$.external_message_id','ouro:temporary')",
+            "UPDATE sends SET receipt=json_set(receipt,'$.other_message_ids',json('[]'))",
+            "UPDATE sends SET receipt=json_set(receipt,'$.external_message_id','bb-msg-2','$.other_message_ids[0]','bb-msg-1')",
+            "UPDATE sends SET receipt=json_set(receipt,'$.delivered_at',1)",
+            "UPDATE sends SET receipt=json_set(receipt,'$.proof','changed')",
+        ] {
+            db.execute(damage, []).unwrap();
+            assert_eq!(
+                start().recover_outbound(p.clone()).unwrap_err().code,
+                code::UNCONFIRMED
+            );
+            db.execute("UPDATE sends SET receipt=?1", [&saved]).unwrap();
+        }
+        db.execute("DELETE FROM parts WHERE slot=1", []).unwrap();
+        assert_eq!(
+            start().recover_outbound(p).unwrap_err().code,
+            code::UNCONFIRMED
+        );
+        assert_eq!(lock(&sent).len(), 2);
     }
 
     #[test]

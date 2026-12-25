@@ -125,7 +125,8 @@ impl BlueBubblesApi {
             .post(&url)
             .set("Content-Type", "application/json")
             .send_string(&body.to_string());
-        handle_json_response(path, resp, &self.password)
+        let send = body["chatGuid"].as_str().zip(body["tempGuid"].as_str());
+        json_response(path, resp, &self.password, send)
     }
 
     /// Sends a text message (optionally replying to a message guid) and returns the server guid.
@@ -151,7 +152,12 @@ impl BlueBubblesApi {
             send(&[])
         } else {
             send(&bubble.formatting).or_else(|refused| {
-                if refused.code == code::TERMINAL {
+                if refused.code == code::TERMINAL
+                    && refused
+                        .data
+                        .as_ref()
+                        .is_some_and(|meta| meta["not_sent"] == true)
+                {
                     send(&[])
                 } else {
                     Err(refused)
@@ -283,7 +289,7 @@ impl BlueBubblesApi {
                 &format!("multipart/form-data; boundary={boundary}"),
             )
             .send_bytes(&body);
-        let outcome = handle_json_response(path, resp, &self.password);
+        let outcome = json_response(path, resp, &self.password, Some((chat_guid, temp_guid)));
         let now = now_ms();
         match outcome {
             Ok(parsed) => {
@@ -485,11 +491,10 @@ impl BlueBubblesApi {
             since.saturating_sub(1)
         );
         let mut body = self.get_json(&path, &url, Some(limit.min(self.timeout)))?;
-        if let Some(Value::Array(rows)) = body.get_mut("data").map(Value::take)
-            && (rows.len() as u64) < ROWS_PER_READ
-            && (body["metadata"]["total"].is_null()
-                || body["metadata"]["total"] == rows.len() as u64)
-            && body["metadata"]["hasMore"] != true
+        if body["status"] == 200
+            && let Some(Value::Array(rows)) = body.get_mut("data").map(Value::take)
+            && rows.len() < ROWS_PER_READ
+            && complete_page(body.get("metadata"), rows.len())
         {
             return Ok(rows);
         }
@@ -576,6 +581,12 @@ impl BlueBubblesApi {
         let path = format!("api/v1/message/{}", encode_segment(guid));
         let url = self.endpoint(&path)?;
         let body = self.get_json(&path, &url, limit)?;
+        if !body["data"]["guid"].is_null() && body["data"]["guid"] != guid {
+            return Err(RpcError::new(
+                code::UNCONFIRMED,
+                "the verdict is for another message",
+            ));
+        }
         let verdict = verdict_of(&body["data"]);
         if let Some(verdict) = &verdict {
             self.send_health.record_verdict(guid, verdict);
@@ -628,6 +639,40 @@ impl BlueBubblesApi {
     }
 }
 
+fn complete_page(metadata: Option<&Value>, count: usize) -> bool {
+    let Some(meta) = metadata else { return true };
+    let Some(fields) = meta.as_object() else {
+        return false;
+    };
+    if fields.keys().any(|k| {
+        !matches!(
+            k.as_str(),
+            "offset" | "count" | "hasMore" | "next" | "limit" | "total"
+        )
+    }) || fields.get("offset").is_some_and(|v| v.as_u64() != Some(0))
+        || fields
+            .get("count")
+            .is_some_and(|v| v.as_u64() != Some(count as u64))
+        || fields
+            .get("hasMore")
+            .is_some_and(|v| v.as_bool() != Some(false))
+        || fields.get("next").is_some_and(|v| !v.is_null())
+    {
+        return false;
+    }
+    let limit = match fields.get("limit") {
+        None => ROWS_PER_READ as u64,
+        Some(v) => match v.as_u64() {
+            Some(n) if n > 0 && n <= ROWS_PER_READ as u64 => n,
+            _ => return false,
+        },
+    };
+    match fields.get("total") {
+        Some(v) => v.as_u64() == Some(count as u64) && count as u64 <= limit,
+        None => (count as u64) < limit,
+    }
+}
+
 fn encode_segment(seg: &str) -> String {
     let mut out = String::with_capacity(seg.len());
     for b in seg.bytes() {
@@ -643,6 +688,7 @@ fn encode_segment(seg: &str) -> String {
 /// Messages' verdict in a BlueBubbles message: its error, or when it was delivered.
 pub(crate) fn verdict_of(message: &Value) -> Option<Verdict> {
     match message["error"].as_i64() {
+        Some(error) if error != 0 && !no_delivery_evidence(message) => None,
         Some(error) if error != 0 => Some(Err(format!(
             "Messages failed to send it after BlueBubbles accepted it (Messages error {error})"
         ))),
@@ -650,10 +696,28 @@ pub(crate) fn verdict_of(message: &Value) -> Option<Verdict> {
     }
 }
 
+fn no_delivery_evidence(message: &Value) -> bool {
+    ["dateDelivered", "dateRead"]
+        .iter()
+        .all(|&k| message[k].is_null())
+        && ["isSent", "isDelivered", "isRead"]
+            .iter()
+            .all(|&k| message[k].is_null() || message[k] == false)
+}
+
 fn handle_json_response(
     path: &str,
     resp: Result<ureq::Response, ureq::Error>,
     password: &str,
+) -> Result<Value, RpcError> {
+    json_response(path, resp, password, None)
+}
+
+fn json_response(
+    path: &str,
+    resp: Result<ureq::Response, ureq::Error>,
+    password: &str,
+    send: Option<(&str, &str)>,
 ) -> Result<Value, RpcError> {
     match resp {
         Ok(r) => {
@@ -665,7 +729,13 @@ fn handle_json_response(
             if let Some(status) = parsed.get("status").and_then(Value::as_u64)
                 && (400..=599).contains(&status)
             {
-                return Err(response_error(path, status as u16, &parsed, password));
+                return Err(response_error(path, status as u16, &parsed, password, send));
+            }
+            if send.is_some() && parsed["data"]["error"].as_i64().is_some_and(|n| n != 0) {
+                return Err(RpcError::new(
+                    code::UNCONFIRMED,
+                    "BlueBubbles returned conflicting delivery evidence; check the chat",
+                ));
             }
             Ok(parsed)
         }
@@ -674,17 +744,35 @@ fn handle_json_response(
             status,
             &error_body(r).unwrap_or(Value::Null),
             password,
+            send,
         )),
         Err(ureq::Error::Transport(t)) => Err(classify_transport(path, &t)),
     }
 }
 
-fn response_error(path: &str, status: u16, body: &Value, password: &str) -> RpcError {
+fn response_error(
+    path: &str,
+    status: u16,
+    body: &Value,
+    password: &str,
+    send: Option<(&str, &str)>,
+) -> RpcError {
     let detail = extract_json_error_detail(body, password);
     let mut error = classify_status(path, status, detail.as_deref());
     // A gateway or server error alone doesn't say whether Messages took the post.
-    if status == 429 || matches!(verdict_of(&body["data"]), Some(Err(_))) {
-        error.data = Some(json!({"not_sent": true}));
+    let data = &body["data"];
+    if let Some((chat, temp)) = send {
+        let ours = data["chatGuid"] == chat
+            && data["tempGuid"] == temp
+            && data["isFromMe"] == true
+            && data["isSent"] == false;
+        let rejected = matches!(verdict_of(data), Some(Err(_)));
+        // BlueBubbles rejects unsupported text formatting before dispatch with a 400.
+        let invalid_format =
+            path == "api/v1/message/text" && status == 400 && no_delivery_evidence(data);
+        if body["status"] == status && ours && (rejected || invalid_format) {
+            error.data = Some(json!({"not_sent": true}));
+        }
     }
     error
 }

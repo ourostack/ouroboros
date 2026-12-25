@@ -766,6 +766,8 @@ impl BlueBubbles {
                 let mut body = String::new();
                 let _ = req.as_reader().read_to_string(&mut body);
                 let body = serde_json::from_str(&body).unwrap_or(Value::Null);
+                let temp = body["tempGuid"].clone();
+                let chat = body["chatGuid"].clone();
                 let arrived = {
                     let mut calls = calls.lock().unwrap();
                     calls.push((method.clone(), path.clone(), body));
@@ -784,7 +786,8 @@ impl BlueBubbles {
                 let payload = json!({
                     "status": reply.status,
                     "message": "scripted",
-                    "data": {"guid": format!("bb-text-{texts}"), "error": if reply.status == 500 { 33 } else { 0 }},
+                    "data": {"guid": format!("bb-text-{texts}"), "error": if reply.status == 500 { 33 } else { 0 },
+                        "tempGuid": temp, "chatGuid": chat, "isFromMe": true, "isSent": reply.status == 200},
                 })
                 .to_string();
                 let (shown, log) = (Arc::clone(&shown), Arc::clone(&calls));
