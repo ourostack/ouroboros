@@ -1,0 +1,1 @@
+An agent's shell commands and background jobs now find the Mac's own tools, such as `lsof`, `ping` and `sysctl`, even when the agent was started with a short `PATH`. Before, a script that hid its errors could take "command not found" for "nothing is running".
