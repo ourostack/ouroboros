@@ -204,6 +204,11 @@ jobs:
       - name: Test
         run: cargo test ${{ matrix.tests }} --locked ${{ matrix.only }}
 
+      # It replaces the runner's own login keychain, so it goes last.
+      - name: Set the login keychain aside, as macOS can at a restart
+        if: matrix.os == 'macos-latest' && matrix.part == 'rest'
+        run: cargo test -p ouro-vault --locked -- --ignored
+
       - name: Check a local install and a running daemon across builds
         if: matrix.os == 'ubuntu-latest'
         run: python3 -u tools/test_v2_install.py -v

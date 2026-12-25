@@ -142,6 +142,14 @@ impl Unlocks {
         self.saved(at).ok().map(|saved| saved.store)
     }
 
+    /// Where a second copy of an unlock in `store` goes: macOS can set a login keychain aside at a
+    /// restart, and everything else the agent lost with it is in the vault. A store a person chose
+    /// stays the only one.
+    fn beside(&self, store: &LocalStore) -> Option<LocalStore> {
+        let keychain = store.kind == StoreKind::MacosKeychain;
+        (self.kind.is_none() && keychain).then(|| self.store(StoreKind::SealedFile))
+    }
+
     fn store(&self, kind: StoreKind) -> LocalStore {
         LocalStore {
             kind,
@@ -215,6 +223,7 @@ pub(crate) fn open(unlocks: &Unlocks, at: &Address) -> Result<Opened, VaultError
     Ok(Opened {
         client,
         rejected,
+        copy: unlocks.beside(&saved.store),
         saved,
         at: at.clone(),
     })
@@ -235,12 +244,14 @@ pub(crate) struct Opened {
     pub client: std::sync::Arc<std::sync::Mutex<Client>>,
     rejected: PathBuf,
     saved: Saved,
+    copy: Option<LocalStore>,
     at: Address,
 }
 
 impl Opened {
     /// Keeps what a use of the vault showed about the saved unlock: one the server refused is not
-    /// sent again by any process here, and one that worked is saved under the vault's own name.
+    /// sent again by any process here, and one that worked is saved under the vault's own name, with
+    /// a copy that outlives the keychain.
     pub fn settle<T>(&self, result: Result<T, VaultError>) -> Result<T, VaultError> {
         match result {
             Err(e) if e.kind == VaultErrorKind::WrongSecret => {
@@ -254,9 +265,16 @@ impl Opened {
             Err(e) => Err(e),
             Ok(value) => {
                 let _ = std::fs::remove_file(&self.rejected);
+                let slot = self.at.slot(&self.at.server);
+                let secret = &self.saved.secret;
                 if self.saved.under != self.at.server {
-                    let slot = self.at.slot(&self.at.server);
-                    let _ = self.saved.store.write(&slot, &self.saved.secret);
+                    let _ = self.saved.store.write(&slot, secret);
+                }
+                // One that can't be written shows in `ouro-v2 doctor`, which looks for the file.
+                if let Some(copy) = &self.copy
+                    && !matches!(copy.read(&slot), Ok(Some(kept)) if kept == *secret)
+                {
+                    let _ = copy.write(&slot, secret);
                 }
                 Ok(value)
             }
