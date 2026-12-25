@@ -679,6 +679,11 @@ const SUBCOMMAND_HELP: Record<string, CommandHelp> = {
     usage: "ouro connect mail [--agent <name>] [--api-key-file <path>] [--may-write <address, domain or nobody>]... [--server-url <url>] [--port <port>] [--rotate-missing-mail-keys]",
     example: "ouro connect mail --agent <agent>",
   },
+  "connect voice": {
+    description: "Let people phone an agent; on ouro-v2 it takes a Twilio account with a phone number, an OpenAI API key and the https address of a tunnel to this Mac, tests them, keeps both secrets in the keychain, starts answering, and points the number here. The file for --api-key-file has the Twilio auth token and the OpenAI key, each on its own line, or only the one to change. --number chooses among several numbers; --voice is the OpenAI voice it speaks with. Run it again to check that the number still leads here",
+    usage: "ouro connect voice [--agent <name>] [--account-sid <AC…>] [--public-url <url>] [--api-key-file <path>] [--number <number>] [--voice <name>] [--port <port>]",
+    example: "ouro connect voice --agent <agent>",
+  },
   "connect a2a": {
     description: "Let other agents write to an agent; on ouro-v2 it starts listening and gives the card to hand them, for agents elsewhere too with --public-url",
     usage: "ouro connect a2a [--agent <name>] [--host <address>] [--port <port>] [--public-url <url>]",

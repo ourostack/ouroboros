@@ -250,7 +250,7 @@ describe("ouro connect teams on ouro-v2", () => {
     const parse = (...args: string[]) => () => parseOuroCommand(["connect", ...args])
     expect(parse("a2a", "--app-id", APP)).toThrow("--app-id and --tenant require `ouro connect teams`")
     expect(parse("imessage", "--tenant", TENANT)).toThrow("--app-id and --tenant require `ouro connect teams`")
-    expect(parse("imessage", "--public-url", "https://a.example")).toThrow("--public-url requires `ouro connect a2a` or `ouro connect teams`")
+    expect(parse("imessage", "--public-url", "https://a.example")).toThrow("--public-url requires `ouro connect a2a`, `ouro connect teams` or `ouro connect voice`")
     expect(parse("teams", "--host", "::1")).toThrow("--host requires `ouro connect a2a`")
 
     const flags = [["--app-id", APP], ["--tenant", TENANT], ["--port", "1"], ["--public-url", "https://a.example"]] as const

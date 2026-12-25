@@ -25,6 +25,7 @@ use sense_voice::{
 };
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
+use std::io::{Read, Write};
 use std::net::SocketAddr;
 use std::path::Path;
 use std::sync::Arc;
@@ -240,6 +241,7 @@ fn without_a_media_actuator_calls_are_refused_and_every_voice_effect_is_unavaila
     assert_eq!(health["voice_realtime"], false);
     assert_eq!(health["actions"], json!([]));
     assert_eq!(health["active_calls"], 0);
+    assert!(health["instance"].as_str().is_some_and(|i| !i.is_empty()));
     assert!(
         health["detail"]
             .as_str()
@@ -723,4 +725,73 @@ fn caller_audio_during_a_realtime_socket_drop_reaches_the_model_in_order_after_r
             .collect::<Vec<u8>>(),
         audio.concat()
     );
+}
+
+#[test]
+fn a_probe_says_whether_the_public_address_reaches_this_phone_line() {
+    let audio_dir = tempfile::tempdir().unwrap();
+    let free = || {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        l.local_addr().unwrap()
+    };
+    let start = |listen: SocketAddr, public: SocketAddr| {
+        let (_host, connector) = MockHost::new("tok-voice", Limits::default(), true);
+        VoiceSense::start(
+            VoiceConfig {
+                listen: listen.to_string(),
+                public_base_url: format!("http://{public}"),
+                ..config(audio_dir.path())
+            },
+            "tok-voice",
+            Arc::new(connector),
+            Arc::new(RecordingCallControl::default()),
+            Arc::new(MemorySink::default()) as Arc<dyn TelemetrySink>,
+        )
+        .unwrap()
+    };
+    let (ours, dead) = (free(), free());
+    let reached = start(ours, ours);
+    let says = reached.handler().probe().unwrap();
+    assert_eq!(
+        says,
+        format!("calls get in: http://{ours} reaches this phone line")
+    );
+
+    let unreached = start(free(), dead);
+    let listen = unreached.local_addr().unwrap();
+    let why = unreached.handler().probe().unwrap_err().message;
+    assert!(why.contains("this Mac gets no answer there"), "{why}");
+    let fix = format!(
+        " Fix: start the tunnel or proxy that brings every path of http://{dead} to {listen}; if the address changed, run `ouro connect voice --agent <agent> --public-url <the new one>`"
+    );
+    assert!(why.contains(&fix), "{why}");
+
+    let elsewhere = start(free(), ours);
+    let why = elsewhere.handler().probe().unwrap_err().message;
+    assert!(why.contains("another agent or another Mac"), "{why}");
+
+    // Twilio's calls don't follow a redirect, so neither does the probe.
+    let moved = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let redirected = start(free(), moved.local_addr().unwrap());
+    let home = redirected.local_addr().unwrap();
+    let answers = std::thread::spawn(move || {
+        let (mut asked, _) = moved.accept().unwrap();
+        let _ = asked.read(&mut [0; 1024]);
+        let to = format!(
+            "HTTP/1.1 302 Found\r\nLocation: http://{home}/health\r\nContent-Length: 0\r\n\r\n"
+        );
+        asked.write_all(to.as_bytes()).unwrap();
+    });
+    let why = redirected.handler().probe().unwrap_err().message;
+    assert!(why.contains("answers HTTP 302"), "{why}");
+    answers.join().unwrap();
+
+    unreached
+        .handler()
+        .register_call("CA1", "twilio-media-stream", "+15550000003", None);
+    let says = unreached.handler().probe().unwrap();
+    assert!(says.contains("one is going on now"), "{says}");
+    for sense in [reached, unreached, elsewhere, redirected] {
+        sense.stop();
+    }
 }

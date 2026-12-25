@@ -42,6 +42,7 @@ impl VoiceHttpServer {
         telemetry: Arc<dyn TelemetrySink>,
     ) -> std::io::Result<Self> {
         let listen = cfg.listen.clone();
+        let line = Arc::clone(&handler);
         let state = Arc::new(ServerState {
             cfg,
             pending,
@@ -50,6 +51,7 @@ impl VoiceHttpServer {
             telemetry,
         });
         let listener = HttpListener::start(&listen, MAX_BODY_BYTES, state)?;
+        line.serves(listener.local_addr());
         Ok(Self { listener })
     }
 
@@ -196,6 +198,7 @@ fn health(st: &ServerState) -> (u16, Value) {
         "media_actuator": actuator,
         "voice_realtime": caps.voice_realtime,
         "actions": caps.actions,
+        "instance": st.handler.instance(),
         "active_calls": st.handler.active_calls(),
     });
     (if ok { 200 } else { 503 }, body)
