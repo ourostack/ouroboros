@@ -4,6 +4,8 @@
 //! harness text goes into a group or to anyone else.
 
 use crate::common::*;
+use ouro_core::exec::Trust;
+use ouro_sense_host::config::{SenseBinding, TransportBinding};
 use ouro_sense_host::runner::TurnReply;
 use ouro_sense_sdk::*;
 use serde_json::json;
@@ -732,4 +734,53 @@ fn the_streak_survives_a_restart() {
     assert_eq!(runner.friction.lock().unwrap().len(), 1);
     assert_eq!(sent_to(&rec, OWNER_CHAT), [STREAK_NOTE]);
     client.shutdown();
+}
+
+/// Teams and Telegram say a chat is a group in their own words, not with `is_group`.
+#[test]
+fn a_notice_for_the_owner_stays_out_of_the_group_they_last_wrote_in() {
+    for (transport, key, group, direct) in [
+        ("teams", "conversation_type", "groupChat", "personal"),
+        ("teams", "conversation_type", "channel", "personal"),
+        ("telegram", "chat_type", "supergroup", "private"),
+    ] {
+        let rig = rig_with_friends(
+            failing_by_kind(),
+            |c| {
+                let binding = TransportBinding {
+                    transport: transport.into(),
+                    trust_ceiling: Trust::Family,
+                };
+                let sense = SenseBinding::new(transport, "tok", vec![binding], true);
+                c.senses.push(sense);
+            },
+            vec![
+                owner_friend("alice", Trust::Family, transport, "alice-ext"),
+                friend("bob", Trust::Friend, transport, "bob-ext"),
+            ],
+        );
+        let (client, rec) = connect(&rig.host, transport, "tok", text_caps());
+        assert!(client.wait_connected(T));
+        for (conversation, sender, id, text, kind) in [
+            ("alice-direct", "alice-ext", "m1", "hi", direct),
+            ("work-group", "alice-ext", "m2", "morning all", group),
+            ("bob-direct", "bob-ext", "m3", "outage", direct),
+        ] {
+            let mut p = inbound(transport, conversation, sender, id, text);
+            p.transport_meta = json!({ key: kind });
+            client.send_inbound(&p).unwrap();
+            assert!(rig.host.wait_idle(T));
+        }
+        assert_eq!(
+            sent_to(&rec, "work-group"),
+            ["echo: morning all"],
+            "{transport} {group}"
+        );
+        assert_eq!(
+            sent_to(&rec, "alice-direct").len(),
+            2,
+            "{transport} {group}"
+        );
+        client.shutdown();
+    }
 }

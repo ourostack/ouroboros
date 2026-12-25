@@ -761,11 +761,6 @@ fn failure_detail(redactor: &SecretRedactor, detail: &str) -> String {
 /// How many recent 1:1 chats are checked for the owner's.
 const OWNER_CHAT_CANDIDATES: usize = 50;
 
-/// Whether a sense marked the chat a group in its `transport_meta`.
-fn is_group(meta: &Value) -> bool {
-    meta.get("is_group").and_then(Value::as_bool) == Some(true)
-}
-
 /// A few words on why a turn failed, for the owner: the HTTP status when the detail has one.
 fn short_reason(detail: &str, outage: bool) -> String {
     let status = detail.match_indices("HTTP ").find_map(|(i, _)| {
@@ -3283,7 +3278,7 @@ impl Host {
         {
             return name.to_string();
         }
-        if is_group(meta) {
+        if identity::is_group(&ctx.job.params.transport, meta) {
             return "a group chat".into();
         }
         let who = ctx
@@ -3303,13 +3298,20 @@ impl Host {
             return None;
         }
         let binding = self.inner.config.binding(sense_id)?;
+        let native_group = identity::native_group_kinds(transport).map_or_else(
+            || "0".to_string(),
+            |(key, [a, b])| {
+                format!("json_extract(payload, '$.params.transport_meta.{key}') IN ('{a}', '{b}')")
+            },
+        );
         let sql = format!(
             "SELECT json_extract(payload, '$.params.conversation_id') AS conversation_id, \
              json_extract(payload, '$.params.sender_external_id') AS sender, \
              coalesce(json_extract(payload, '$.params.transport_meta.tenant_id'), \
              json_extract(payload, '$.params.transport_meta.tenantId')) AS tenant, \
              MAX(seq) AS last FROM inbound_journal WHERE transport = {transport} \
-             AND coalesce(json_extract(payload, '$.params.transport_meta.is_group'), 0) <> 1 \
+             AND NOT coalesce(json_extract(payload, '$.params.transport_meta.is_group'), \
+             {native_group}, 0) \
              AND json_extract(payload, '$.params.transport_meta.{meta}') IS NULL \
              GROUP BY 1, 2 ORDER BY last DESC LIMIT {limit}",
             transport = sql_text(transport),

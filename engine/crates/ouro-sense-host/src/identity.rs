@@ -136,6 +136,24 @@ impl Participant {
     }
 }
 
+/// Where a sense that doesn't send `is_group` puts the chat's kind in `transport_meta`, and which
+/// kinds are groups.
+pub(crate) fn native_group_kinds(transport: &str) -> Option<(&'static str, [&'static str; 2])> {
+    match transport {
+        "telegram" => Some(("chat_type", ["group", "supergroup"])),
+        "teams" => Some(("conversation_type", ["groupChat", "channel"])),
+        _ => None,
+    }
+}
+
+/// Whether `transport_meta` says the chat is a group.
+pub(crate) fn is_group(transport: &str, meta: &serde_json::Value) -> bool {
+    meta["is_group"].as_bool().unwrap_or_else(|| {
+        native_group_kinds(transport)
+            .is_some_and(|(key, kinds)| meta[key].as_str().is_some_and(|k| kinds.contains(&k)))
+    })
+}
+
 /// The group an inbound came from, including the native group kinds on Telegram and Teams.
 pub fn group_chat(
     directory: &dyn FriendDirectory,
@@ -143,15 +161,7 @@ pub fn group_chat(
     tenant: Option<&str>,
     meta: &serde_json::Value,
 ) -> Option<GroupChat> {
-    let native_group = match transport {
-        "telegram" => matches!(meta["chat_type"].as_str(), Some("group" | "supergroup")),
-        "teams" => matches!(
-            meta["conversation_type"].as_str(),
-            Some("groupChat" | "channel")
-        ),
-        _ => false,
-    };
-    if !meta["is_group"].as_bool().unwrap_or(native_group) {
+    if !is_group(transport, meta) {
         return None;
     }
     let mut participants: Vec<Participant> = Vec::new();
