@@ -872,12 +872,9 @@ fn copilot_sign_ins(
     }
     let both = names.map(|name| {
         let (now, turns) = (of(here, name), of(running, name));
-        // Turns ask the first again within a minute, and only a model's answer ends its refusal.
-        // They don't ask the spare, so for that one a listing shows that GitHub takes it again.
-        let taken_again = name == SECOND_COPILOT
-            && !now["listed_ms_ago"].is_null()
-            && turns["refused"]["signed_out"] == true;
-        let over = taken_again || !now["answered_ms_ago"].is_null();
+        // A listing that works doesn't prove that a model answers, so it ends no model's refusal.
+        let listed = !now["listed_ms_ago"].is_null() && turns["refused"]["of_listings"] == true;
+        let over = listed || !now["answered_ms_ago"].is_null();
         let earlier = if over {
             Value::Null
         } else {
@@ -889,6 +886,7 @@ fn copilot_sign_ins(
             "credential": name,
             "agent": agent,
             "kind": check["kind"],
+            "same_token": check["same_token"],
             "unchecked": check["unchecked"],
             "listed": !now["listed_ms_ago"].is_null(),
             "answered_ms_ago": turns["answered_ms_ago"],
@@ -912,6 +910,7 @@ fn copilot_lines(sign_ins: &Value) -> Vec<Line> {
             |ago| format!("a model last answered with it {ago} ago"),
         )
     };
+    let only_listed = |s: &Value| s["listed"] == true && s["refused"]["of_listings"] == false;
     let line = |s: &Value| {
         let name = text(&s["credential"]);
         let ok = !refused(s);
@@ -922,10 +921,18 @@ fn copilot_lines(sign_ins: &Value) -> Vec<Line> {
                 Some(other) => format!("turns try `{}` meanwhile", text(&other["credential"])),
                 None => "the other is refused too, so turns wait".into(),
             };
-            format!(
-                "GitHub refuses the `{name}` sign-in, first seen {since} ago ({}); {then}",
-                text(&s["refused"]["why"])
-            )
+            let why = text(&s["refused"]["why"]);
+            if only_listed(s) {
+                let last =
+                    imessage_health::age_text(s["refused"]["last_ms_ago"].as_u64().unwrap_or(0));
+                format!(
+                    "a model refused the `{name}` sign-in {last} ago ({why}), and only a listing of models has worked since, which doesn't prove that they answer; {then}"
+                )
+            } else {
+                format!(
+                    "GitHub refuses the `{name}` sign-in, first seen {since} ago ({why}); {then}"
+                )
+            }
         } else if is_used {
             let used = match s["answered_ms_ago"].is_null() {
                 true => "is the one turns try",
@@ -952,10 +959,14 @@ fn copilot_lines(sign_ins: &Value) -> Vec<Line> {
             says,
             fix: (!ok).then(|| {
                 let agent = shell_word(&text(&s["agent"]));
-                format!(
-                    "sign in again: {}",
-                    ouro_daemon::providers::sign_in(&agent, &name)
-                )
+                let again = ouro_daemon::providers::sign_in(&agent, &name);
+                // Turns ask the first again by themselves, and the spare only when they need it.
+                let clears = if only_listed(s) && name == SECOND_COPILOT {
+                    ". Storing it again clears this, even the same token"
+                } else {
+                    ""
+                };
+                format!("sign in again: {again}{clears}")
             }),
             actor: (!ok).then(|| "agent-runnable".into()),
             problem: Some(format!("sign_in_refused {name}")),
@@ -964,7 +975,22 @@ fn copilot_lines(sign_ins: &Value) -> Vec<Line> {
         }
     };
     let mut lines: Vec<Line> = both.iter().map(line).collect();
-    if let [first, second] = &both[..]
+    if let Some(second) = both.iter().find(|s| s["same_token"] == true) {
+        let agent = shell_word(&text(&second["agent"]));
+        lines.push(Line {
+            area: "copilot".into(),
+            says:
+                "there is really only one sign-in: both are the same token, so they stop together"
+                    .into(),
+            fix: Some(format!(
+                "store a token from another app or account as the second: {}",
+                ouro_daemon::providers::sign_in(&agent, SECOND_COPILOT)
+            )),
+            actor: Some("agent-runnable".into()),
+            problem: Some("sign_ins_same_token".into()),
+            ..Line::default()
+        });
+    } else if let [first, second] = &both[..]
         && let Some((one, other)) = first["kind"].as_str().zip(second["kind"].as_str())
     {
         let says = if one == other {
@@ -2788,7 +2814,7 @@ mod tests {
     fn two_copilot_sign_ins_have_a_line_each_and_a_refused_one_is_red() {
         let first = |refused: Value| json!({"credential": "github-copilot", "answered_ms_ago": 60_000, "listed_ms_ago": null, "refused": refused});
         let second = json!({"credential": SECOND_COPILOT, "answered_ms_ago": null, "listed_ms_ago": 0, "refused": null});
-        let refused = |out: bool| json!({"why": "HTTP 401: Bad credentials", "for_ms": 7_200_000, "signed_out": out});
+        let refused = |of_listings: bool| json!({"why": "HTTP 401: Bad credentials", "for_ms": 7_200_000, "last_ms_ago": 3_600_000, "of_listings": of_listings});
         let kinds = |unchecked: Value| {
             vec![
                 json!({"credential": "github-copilot", "kind": "OAuth app token", "unchecked": null}),
@@ -2855,21 +2881,37 @@ mod tests {
         );
         assert!(lines[1].says.contains("is the one turns try"));
 
-        // A listing says nothing of what models told the first, which turns go on asking. It clears
-        // the spare that was signed out, and never one that has no access.
+        // A listing ends a listing's refusal, and never a model's.
         let now = |name: &str, answered: Value| json!({"credential": name, "answered_ms_ago": answered, "listed_ms_ago": 0, "refused": null});
         let here = |answered| {
             let first = now("github-copilot", answered);
             [first, now(SECOND_COPILOT, Value::Null)]
         };
-        for signed_out in [true, false] {
+        for of_listings in [true, false] {
             let mut spare = second.clone();
-            spare["refused"] = refused(signed_out);
-            let running = json!([first(refused(signed_out)), spare]);
+            spare["refused"] = refused(of_listings);
+            let running = json!([first(refused(of_listings)), spare]);
             let lines = read(Some(&checked), &here(Value::Null), &running);
-            assert_eq!((lines[0].ok, lines[1].ok), (false, signed_out));
+            assert_eq!((lines[0].ok, lines[1].ok), (of_listings, of_listings));
             assert!(read(Some(&checked), &here(json!(0)), &running)[0].ok);
         }
+        // The spare that a model refused and GitHub lists models for.
+        let mut spare = second.clone();
+        spare["refused"] = refused(false);
+        let line = &read(Some(&checked), &here(Value::Null), &json!([spare]))[1];
+        let says = "a model refused the `github-copilot-second` sign-in 60 min ago (HTTP 401: Bad credentials), and only a listing of models has worked since";
+        assert!(!line.ok && line.says.starts_with(says), "{}", line.says);
+        let fix = line.fix.as_deref().unwrap();
+        assert!(
+            fix.ends_with("Storing it again clears this, even the same token"),
+            "{fix}"
+        );
+
+        let mut same = checked.clone();
+        same[1]["same_token"] = json!(true);
+        let lines = read(Some(&same), &here(json!(0)), &json!([]));
+        assert_eq!(lines.len(), 3);
+        assert!(!lines[2].ok && lines[2].says.contains("really only one sign-in"));
         // An agent whose only sign-in is the second has nothing to compare.
         let only = json!([now(SECOND_COPILOT, json!(0))]);
         assert_eq!(copilot_sign_ins(None, &[], Some(&only), "a"), None);

@@ -372,7 +372,7 @@ fn the_spare_is_checked_without_asking_a_model() {
     agent.github.set(SECOND, Takes::all(REVOKED));
     check(&agent).unwrap();
     let spare = agent.sign_in(SECOND_COPILOT);
-    assert_eq!(spare["refused"]["signed_out"], true, "{spare}");
+    assert_eq!(spare["refused"]["of_listings"], true, "{spare}");
     agent.github.set(SECOND, Takes::default());
     check(&agent).unwrap();
     assert_eq!(agent.sign_in(SECOND_COPILOT)["refused"], Value::Null);
@@ -394,9 +394,35 @@ fn the_spare_is_checked_without_asking_a_model() {
     agent.ask().unwrap();
     check(&agent).unwrap();
     assert_eq!(
-        agent.sign_in("github-copilot")["refused"]["signed_out"],
+        agent.sign_in("github-copilot")["refused"]["of_listings"],
         false
     );
+}
+
+#[test]
+fn a_listing_does_not_end_what_a_model_refused_the_spare() {
+    let agent = two();
+    agent.github.set(FIRST, Takes::all(REVOKED));
+    agent.github.set(SECOND, Takes::call(REVOKED));
+    agent.ask().unwrap_err();
+    check(&agent).unwrap();
+    let refused = |agent: &Agent| agent.sign_in(SECOND_COPILOT)["refused"].clone();
+    assert_eq!(refused(&agent)["of_listings"], false);
+    // Storing it again does, even the same token.
+    agent.creds.store(SECOND_COPILOT, SECOND).unwrap();
+    agent.creds.forget(SECOND_COPILOT);
+    check(&agent).unwrap();
+    assert_eq!(refused(&agent), Value::Null);
+}
+
+#[test]
+fn a_spare_saved_as_the_first_is_told_as_one_sign_in() {
+    let agent = two();
+    assert_eq!(check(&agent).unwrap()[1]["same_token"], false);
+    agent.creds.store("github-copilot", SECOND).unwrap();
+    let checked = check(&agent).unwrap();
+    assert_eq!(checked[1]["same_token"], true);
+    assert!(!json!(checked).to_string().contains(SECOND));
 }
 
 /// Opens for the first sign-in only, as a vault that locks in between.

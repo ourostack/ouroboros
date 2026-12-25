@@ -6428,10 +6428,14 @@ mod tests {
         }
 
         fn check(args: &[&str], input: &str, verify: impl FnOnce(Output)) {
+            check_probing(args, input, &["probe"], verify);
+        }
+
+        fn check_probing(args: &[&str], input: &str, ran: &[&str], verify: impl FnOnce(Output)) {
             Security::case("missing", |fake| {
                 let fake = Arc::new(fake);
                 let out = handler(args, input, fake.clone());
-                fake.assert_reaped(&["probe"]);
+                fake.assert_reaped(ran);
                 verify(out);
             });
         }
@@ -6446,7 +6450,9 @@ mod tests {
             // Only the provider-vault reader runs *after* the local miss, exercising backfill.
             let creds = CredentialManager::new("fixture", daemon.redactor())
                 .with_keychain(fake)
-                .with_provider_vault(Arc::new(|_: &str| Ok(Some(Zeroizing::new(VALUE.into())))));
+                .with_provider_vault(Arc::new(|name: &str| {
+                    Ok((name == "github-copilot").then(|| Zeroizing::new(VALUE.into())))
+                }));
             let sandbox = Sandbox::with_capabilities(Capabilities {
                 os: HostOs::Linux,
                 native: None,
@@ -6489,7 +6495,9 @@ mod tests {
 
         #[test]
         fn doctor_probe_finishes_both_lanes_without_adding_the_vault_copy() {
-            check(&["doctor", "--probe", "--json"], "", |out| {
+            // Once for each of the two Copilot sign-ins the agent may hold.
+            let ran = ["probe", "probe"];
+            check_probing(&["doctor", "--probe", "--json"], "", &ran, |out| {
                 assert!(matches!(out.exit, EXIT_DONE | EXIT_FINDINGS));
                 let answer: Value = serde_json::from_str(&out.stdout).unwrap();
                 let data = &answer["data"];
