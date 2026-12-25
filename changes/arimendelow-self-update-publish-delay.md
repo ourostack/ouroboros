@@ -1,0 +1,1 @@
+When every source says a new release isn't available yet, `ouro self-update` waits for the next pass instead of flagging a failure in `ouro doctor`. If any source reports a real install error, `ouro up` and `ouro self-update` show its npm error code.

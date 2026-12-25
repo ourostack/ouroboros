@@ -5,7 +5,7 @@ import { createHash } from "crypto"
 import * as fs from "fs"
 import * as os from "os"
 import * as path from "path"
-import { GITHUB_DOWNLOAD_BASE, GITHUB_RELEASES_API, installRelease, lookupLatestRelease, type ReleaseLookup, type ReleaseSourceDeps } from "../../../heart/versioning/release-sources"
+import { commandFailure, GITHUB_DOWNLOAD_BASE, GITHUB_RELEASES_API, installRelease, lookupLatestRelease, type ReleaseLookup, type ReleaseSourceDeps } from "../../../heart/versioning/release-sources"
 import { formatUpdateStatusLine, type SelfUpdateState } from "../../../heart/versioning/update-state"
 import type { VersionIntent } from "../../../heart/versioning/version-intent"
 
@@ -235,6 +235,68 @@ describe("runSelfUpdate", () => {
     expect(result.outcome).toBe("deferred")
     expect(result.summary).toContain("tarball is not served yet")
     expect(m.state).toMatchObject({ failedVersions: [], consecutiveFailures: 0, detail: said })
+  })
+
+  const tarball404 = [
+    "npm error code E404",
+    "npm error 404 Not Found - GET https://registry.npmjs.org/@ouro.bot/cli/-/cli-0.1.0-alpha.896.tgz - Not found",
+    "npm error 404",
+    "npm error 404 Note that you can also install from a",
+    "npm error 404 tarball, folder, http url, or git url.",
+    "npm error A complete log of this run can be found in: /tmp/npm-debug.log",
+  ].join("\n")
+  const notarget = [
+    "npm error code ETARGET",
+    "npm error notarget No matching version found for @ouro.bot/cli@0.1.0-alpha.896.",
+    "npm error notarget In most cases you or one of your dependencies are requesting",
+    "npm error notarget a package version that doesn't exist.",
+    "npm error A complete log of this run can be found in: /tmp/npm-debug.log",
+  ].join("\n")
+  const denied = [
+    "npm error code EACCES",
+    "npm error syscall mkdir",
+    "npm error path /test/node_modules",
+    `npm error ${"stack trace ".repeat(100)}`,
+    "npm error The operation was rejected by your operating system.",
+    "npm error A complete log of this run can be found in: /tmp/npm-debug.log",
+  ].join("\n")
+
+  it.each([
+    [tarball404, tarball404, "deferred", "E404", "E404"],
+    [notarget, notarget, "deferred", "ETARGET", "ETARGET"],
+    [notarget, tarball404, "deferred", "ETARGET", "E404"],
+    [notarget, "npm error code \x1b[31mETARGET\x1b[0m", "deferred", "ETARGET", "ETARGET"],
+    [notarget, denied, "install-failed", "ETARGET", "EACCES"],
+    [notarget, "npm error code E404\nnpm error 404 Not Found - GET https://example.test/other", "install-failed", "ETARGET", "E404"],
+  ])("classifies multiline npm failures before shortening the diagnostics (%#)", async (mirror, direct, outcome, mirrorCode, directCode) => {
+    const m = machine()
+    const cliHome = fs.mkdtempSync(path.join(os.tmpdir(), "ouro-install-"))
+    m.deps.lookupLatest = async () => lookup("0.1.0-alpha.896", { answers: [{ source: "npmjs", version: "0.1.0-alpha.896" }] })
+    m.deps.install = (version, found, beforeNpm) => installRelease(version, found, cliHome, {
+      beforeNpm,
+      execFile: async (command, args, { timeoutMs }) => {
+        const stderr = args.includes("--registry") ? direct : mirror
+        throw new Error(commandFailure(command, args, { message: "Command failed" }, stderr, timeoutMs))
+      },
+    })
+
+    const result = await runSelfUpdate(m.deps)
+
+    expect(result.outcome).toBe(outcome)
+    expect(m.state).toMatchObject({ outcome, consecutiveFailures: outcome === "deferred" ? 0 : 1, failedVersions: [], currentVersion: "0.1.0-alpha.805" })
+    expect(m.state?.detail).toContain(`npm-registry: npm install failed: npm error code ${mirrorCode}`)
+    expect(m.state?.detail).toContain(`npmjs: npm install failed: npm error code ${directCode}`)
+    expect(m.state?.detail).toMatch(/; npmjs: .{1,400}\)$/)
+    expect(formatUpdateStatusLine(m.state, { now: NOW, macUpdates: { by: "updater" } }).includes("needs attention")).toBe(outcome === "install-failed")
+    expect(m.deps.activate).not.toHaveBeenCalled()
+  })
+
+  it("does not infer a publishing delay when no install source was tried", async () => {
+    const m = machine()
+    m.deps.install = (version, _found, beforeNpm) => installRelease(version, { latestVersion: version, answers: [] }, fs.mkdtempSync(path.join(os.tmpdir(), "ouro-install-")), {
+      githubOnly: true, beforeNpm, execFile: vi.fn(),
+    })
+    expect((await runSelfUpdate(m.deps)).outcome).toBe("install-failed")
   })
 
   it("flags, not defers, a run where every source failed and only the mirror said ETARGET", async () => {

@@ -1,8 +1,10 @@
 import { emitNervesEvent } from "../../nerves/runtime"
 import { cliVersionAtLeast, compareCliVersions } from "./ouro-version-manager"
-import type { ReleaseLookup, ReleaseSourceName } from "./release-sources"
+import { isTarballNotServedYet, ReleaseInstallError, type ReleaseLookup, type ReleaseSourceName } from "./release-sources"
 import type { SelfUpdateOutcome, SelfUpdateState } from "./update-state"
 import type { VersionIntent } from "./version-intent"
+
+export { isTarballNotServedYet }
 
 /**
  * One unattended update pass. It never starts a stopped daemon, never leaves
@@ -111,9 +113,13 @@ function errorText(error: unknown): string {
   return error instanceof Error ? error.message : String(error)
 }
 
-/** npm lists a version before it serves its tarball: ETARGET, or a 404 on that tarball's URL. */
-export function isTarballNotServedYet(text: string): boolean {
-  return /\bETARGET\b/.test(text) || (/\bE404\b/.test(text) && /\.tgz\b/.test(text))
+function installNotServedYet(error: unknown, text: string): boolean {
+  if (error instanceof ReleaseInstallError) return error.notServedYet
+  // Other installers can throw a single error or one message per source.
+  if (typeof error === "object" && error !== null && "failures" in error && Array.isArray(error.failures)) {
+    return error.failures.length > 0 && error.failures.every(isTarballNotServedYet)
+  }
+  return isTarballNotServedYet(text)
 }
 
 const FAILURE_OUTCOMES: SelfUpdateOutcome[] = ["unreachable", "install-failed", "rejected", "rolled-back"]
@@ -332,8 +338,7 @@ async function runLocked(deps: SelfUpdateDeps): Promise<SelfUpdateResult> {
   } catch (error) {
     const said = errorText(error)
     // Wait quietly only when every source said "not served yet"; one mirror's ETARGET must not hide another source's real failure.
-    const failures = (error as { failures?: string[] } | null)?.failures ?? [said]
-    if (failures.every(isTarballNotServedYet)) {
+    if (installNotServedYet(error, said)) {
       return finish("deferred", {
         summary: `${latest} is listed but its tarball is not served yet; staying on ${currentVersion} and trying again next pass`,
         detail: said,

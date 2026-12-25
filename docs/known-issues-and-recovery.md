@@ -104,6 +104,8 @@ Ouro updates itself without the daemon. On macOS, `ouro up` and `ouro update` in
 
 `CurrentVersion` is swapped atomically (a new link renamed over the old one). A pass holds `~/.ouro-cli/self-update.lock` for as long as its process lives, and `ouro up` takes the same lock for its own update check: while another process holds it, `ouro up` skips installing and leaves updating to the holder (this includes the `ouro up` a pass runs to restart the daemon), and it does not reload the updater agent. The lock is reclaimed once its owner is gone or the lock is more than two hours old, so a crashed pass never blocks updates. The plist runs `/opt/homebrew/bin/node` or `/usr/local/bin/node` when one has the same major Node version as the CLI, so switching nvm versions does not rewrite it. The updater runs `ouro up` with stdin closed and `OURO_UNATTENDED=1`, so its prompts take their default answers instead of waiting.
 
+If every install source reports a missing version (`ETARGET`) or a 404 on the release tarball, the updater records `deferred` and tries again next pass. If any source reports a different error and none succeeds, it records `install-failed` with each source's reason.
+
 `ouro status` ends with an `Updates:` line from `~/.ouro-cli/update-state.json`. It starts with `needs attention` when the last pass failed, when the updater has not run for three hours, or when the launchd agent is missing. Run `ouro update` to update `ouro` and `ouro-v2` now and reinstall the agent; `ouro update --check` says what is available and changes nothing.
 
 ## The daemon refuses to start: "another daemon already answers"
