@@ -283,20 +283,18 @@ pub(crate) fn report_is_paid_turn(report: &TurnReport) -> bool {
 }
 
 pub(crate) fn resolve_task_trust(task: &ScheduledTask) -> Trust {
-    match task.trust.as_deref() {
-        Some("family") => Trust::Family,
-        Some("friend") => Trust::Friend,
-        Some("acquaintance") => Trust::Acquaintance,
-        Some("stranger") => Trust::Stranger,
+    match task.trust.as_deref().and_then(Trust::parse) {
+        Some(trust) => trust,
         _ if task.id.starts_with("refusal-") => Trust::Stranger,
         _ if task.one_shot || task.target_sense.is_some() => Trust::Family,
-        _ => Trust::Friend,
+        _ => Trust::Own,
     }
 }
 
 /// The trust a habit's turn runs with. A bundle habit is the owner's own standing instruction, so
 /// it runs as Family unless it sets `trust` (in the frontmatter of `habits/<id>.md`, or at the top
-/// level of the record) to `friend`, `acquaintance` or `stranger`. When both places set it, the
+/// level of the record) to `friend`, `acquaintance` or `stranger`. No guest begins a habit, so
+/// `friend` is [`Trust::Own`]. When both places set it, the
 /// lower trust wins. A `trust` that names no trust level is refused rather than guessed, so a
 /// mistyped downgrade can never run with more trust than its author meant.
 pub fn resolve_habit_trust(body: &Value) -> std::result::Result<Trust, String> {
@@ -309,12 +307,10 @@ pub fn resolve_habit_trust(body: &Value) -> std::result::Result<Trust, String> {
         let level = match value {
             Value::Null => continue,
             Value::String(text) if text.trim().is_empty() => continue,
-            Value::String(text) => match text.trim().to_ascii_lowercase().as_str() {
-                "family" => Trust::Family,
-                "friend" => Trust::Friend,
-                "acquaintance" => Trust::Acquaintance,
-                "stranger" => Trust::Stranger,
-                _ => {
+            Value::String(text) => match Trust::parse(&text.trim().to_ascii_lowercase()) {
+                Some(Trust::Friend) => Trust::Own,
+                Some(level) => level,
+                None => {
                     return Err(format!(
                         "habit trust `{}` is not a trust level; use family, friend, \
                          acquaintance or stranger",

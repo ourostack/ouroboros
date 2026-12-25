@@ -90,10 +90,6 @@ pub struct ScheduleTools {
     copies: CopiesSlot,
 }
 
-fn trust_str(trust: Trust) -> String {
-    crate::format_trust(trust).to_ascii_lowercase()
-}
-
 /// `fields` without those that say nothing.
 fn said(mut fields: Value) -> Value {
     if let Some(fields) = fields.as_object_mut() {
@@ -109,17 +105,6 @@ fn text<'a>(input: &'a Value, key: &str) -> Option<&'a str> {
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|s| !s.is_empty())
-}
-
-/// Refuses `tool` to a turn below Friend trust.
-fn need_friend(tool: &str, ctx: &ToolContext) -> Result<(), String> {
-    if ctx.trust < Trust::Friend {
-        return Err(format!(
-            "`{tool}` requires Friend or Family trust; effective trust is {:?}",
-            ctx.trust
-        ));
-    }
-    Ok(())
 }
 
 impl ScheduleTools {
@@ -249,7 +234,7 @@ impl ScheduleTools {
     }
 
     fn schedule_task(&self, input: &Value, ctx: &ToolContext) -> Result<String, String> {
-        need_friend("schedule_task", ctx)?;
+        ctx.needs_friend("schedule_task")?;
         let title = text(input, "title")
             .ok_or_else(|| "`title` (non-empty string) is required".to_string())?;
         let prompt = text(input, "prompt")
@@ -369,7 +354,7 @@ impl ScheduleTools {
             claim_token: None,
             claimed_at_ms: None,
             created_at_ms: Some(now_ms),
-            trust: Some(trust_str(ctx.trust)),
+            trust: Some(ctx.trust.as_str().into()),
             machine_id: self.store.machine(),
         };
 
@@ -633,7 +618,7 @@ impl ScheduleTools {
         ctx: &ToolContext,
         cancel: &CancelToken,
     ) -> Result<String, String> {
-        need_friend("cancel_scheduled_task", ctx)?;
+        ctx.needs_friend("cancel_scheduled_task")?;
         let input = &call.input;
         let made_for_another = ctx.action_key.as_deref() == Some(call.id.as_str());
         let id =
@@ -744,7 +729,7 @@ impl ScheduleTools {
         if ctx.trust < Trust::Family {
             return Err(format!(
                 "`tune_habit` changes the agent's own habits, so it needs Family trust; this turn has {}",
-                trust_str(ctx.trust)
+                ctx.trust.as_str()
             ));
         }
         let id =
@@ -848,7 +833,7 @@ impl ScheduleTools {
     }
 
     fn run_habit_now(&self, input: &Value, ctx: &ToolContext) -> Result<String, String> {
-        need_friend("run_habit_now", ctx)?;
+        ctx.needs_friend("run_habit_now")?;
         let id =
             text(input, "id").ok_or_else(|| "`id` (non-empty string) is required".to_string())?;
         if ctx.session_id == format!("habit:{id}") || ctx.subagent_depth >= 2 {

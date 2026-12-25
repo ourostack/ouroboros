@@ -173,15 +173,6 @@ fn handed_over(sense: &str, conversation_id: &str, note: &str) -> String {
     .to_string()
 }
 
-fn trust_label(trust: Trust) -> &'static str {
-    match trust {
-        Trust::Stranger => "stranger",
-        Trust::Acquaintance => "acquaintance",
-        Trust::Friend => "friend",
-        Trust::Family => "family",
-    }
-}
-
 fn infer_session_sense(session_id: &str) -> String {
     let trimmed = session_id.trim();
     if trimmed.is_empty() {
@@ -1162,12 +1153,7 @@ impl DaemonTools {
         ctx: &ToolContext,
         cancel: &CancelToken,
     ) -> Result<String, String> {
-        if ctx.trust < Trust::Friend {
-            return Err(format!(
-                "`send_message` requires Friend or Family trust; effective trust is {:?}",
-                ctx.trust
-            ));
-        }
+        ctx.needs_friend("send_message")?;
         let to = destination(input)?;
         let (sense, conversation_id) = (to.sense, to.conversation_id);
         let text = match &input["text"] {
@@ -1687,7 +1673,7 @@ impl DaemonTools {
             "session": {
                 "session_id": ctx.session_id,
                 "sense": infer_session_sense(&ctx.session_id),
-                "effective_trust": trust_label(ctx.trust),
+                "effective_trust": ctx.trust.as_str(),
                 "subagent_depth": ctx.subagent_depth,
             },
             "lanes": self.runtime_info.lanes,
@@ -1707,12 +1693,7 @@ impl DaemonTools {
     }
 
     fn report_friction(&self, input: &Value, ctx: &ToolContext) -> Result<String, String> {
-        if ctx.trust < Trust::Friend {
-            return Err(format!(
-                "`report_friction` requires Friend or Family trust; effective trust is {:?}",
-                ctx.trust
-            ));
-        }
+        ctx.needs_friend("report_friction")?;
         let text = |key: &str| {
             input
                 .get(key)
@@ -1744,12 +1725,7 @@ impl DaemonTools {
     }
 
     fn resolve_friction(&self, input: &Value, ctx: &ToolContext) -> Result<String, String> {
-        if ctx.trust < Trust::Friend {
-            return Err(format!(
-                "`resolve_friction` requires Friend or Family trust; effective trust is {:?}",
-                ctx.trust
-            ));
-        }
+        ctx.needs_friend("resolve_friction")?;
         let fingerprints: Vec<String> = input
             .get("fingerprints")
             .and_then(Value::as_array)
@@ -2736,7 +2712,7 @@ pub fn build_base_tools_with_credentials(
     }
     let memory_tools = MemoryTools::new(
         spec.bundle_root.to_path_buf(),
-        spec.store,
+        Arc::clone(&spec.store),
         Arc::clone(&spec.clock),
         Arc::clone(&spec.redactor),
     );
@@ -2744,6 +2720,7 @@ pub fn build_base_tools_with_credentials(
     let place = Place {
         root: spec.workspace_root.into(),
         bundle: spec.bundle_root.into(),
+        store: Some(spec.store),
     };
     let fs = FsTools::new(place.clone());
     let patch = PatchTools::new(place.clone());

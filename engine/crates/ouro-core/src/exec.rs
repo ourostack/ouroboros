@@ -1159,11 +1159,48 @@ pub enum Trust {
     Stranger,
     Acquaintance,
     Friend,
+    /// The agent's own work, which nobody below Family began. No person has it. It acts as a
+    /// Friend does, and opens the whole workspace, which a [`Trust::is_guest`] turn can't.
+    Own,
     Family,
 }
 
+impl Trust {
+    pub const ALL: [Self; 5] = [
+        Self::Stranger,
+        Self::Acquaintance,
+        Self::Friend,
+        Self::Own,
+        Self::Family,
+    ];
+
+    /// The level's name in files, requests and records.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Stranger => "stranger",
+            Self::Acquaintance => "acquaintance",
+            Self::Friend => "friend",
+            Self::Own => "own",
+            Self::Family => "family",
+        }
+    }
+
+    pub fn parse(name: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|level| level.as_str() == name)
+    }
+
+    /// Whether someone below Family began the turn, so the agent's private folders are closed to it.
+    pub fn is_guest(self) -> bool {
+        self < Self::Own
+    }
+}
+
+/// What a person's turn runs with. Never [`Trust::Own`], whatever a record says.
 pub fn effective_trust(friend: Trust, transport_ceiling: Trust) -> Trust {
-    friend.min(transport_ceiling)
+    match friend.min(transport_ceiling) {
+        Trust::Own => Trust::Friend,
+        level => level,
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -1186,6 +1223,19 @@ pub struct ToolContext {
     /// nothing with a key of its own caused the turn.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub action_key: Option<String>,
+}
+
+impl ToolContext {
+    /// Refuses `tool` to a turn below Friend trust.
+    pub fn needs_friend(&self, tool: &str) -> Result<(), String> {
+        if self.trust >= Trust::Friend {
+            return Ok(());
+        }
+        let trust = self.trust;
+        Err(format!(
+            "`{tool}` requires Friend or Family trust; effective trust is {trust:?}"
+        ))
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

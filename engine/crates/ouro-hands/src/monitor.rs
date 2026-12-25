@@ -13,7 +13,7 @@ use ouro_arc::{
     ArcStore, JobMonitor, KIND_JOB_MONITORS, KIND_SCHEDULED_TASKS, ScheduledTask, TASK_WATCHING,
     WakeOn, format_iso8601_utc,
 };
-use ouro_core::{OsRng, ToolContext, Trust, random_hex};
+use ouro_core::{OsRng, ToolContext, random_hex};
 use serde_json::{Value, json};
 
 const DEFAULT_EXPIRES_MINUTES: u64 = 24 * 60;
@@ -198,14 +198,7 @@ impl Request {
             claim_token: None,
             claimed_at_ms: None,
             created_at_ms: Some(now_ms),
-            trust: Some(
-                if ctx.trust == Trust::Family {
-                    "family"
-                } else {
-                    "friend"
-                }
-                .into(),
-            ),
+            trust: Some(ctx.trust.as_str().into()),
             machine_id: store.machine(),
         };
         let monitor = JobMonitor {

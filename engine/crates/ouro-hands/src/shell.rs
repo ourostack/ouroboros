@@ -45,8 +45,8 @@ fn size(bytes: usize) -> String {
 fn if_blocked() -> Value {
     json!({
         "by": "the shell sandbox",
-        "why": "only Family turns (the owner and their family) run outside it; this one reads the workspace and system files, writes what in the workspace isn't the owner's (such as `habits`, `hooks.json` and `friends`), and has no network or keychain",
-        "fix": "write to $TMPDIR or a workspace folder that isn't the owner's, without the network; use `schedule_task` for work that repeats; or have the owner ask in their own chat",
+        "why": "only Family turns (the owner and their family) run outside it; this one reads system files and the workspace (in a guest's turn, less the agent's private folders such as `desk`, `friends` and `state`), writes what in the workspace isn't the owner's (such as `habits`, `hooks.json` and `friends`), and has no network or keychain",
+        "fix": "list a guest's workspace with glob; write to $TMPDIR or a workspace folder that isn't the owner's, without the network; use `schedule_task` for work that repeats; or have the owner ask in their own chat",
     })
 }
 
@@ -62,18 +62,16 @@ pub struct ShellTools {
 }
 
 impl ShellTools {
-    /// `spec` is the sandbox profile commands below Family trust run under. The workspace
-    /// is added to its read scope, and to its write scope less what is the owner's in the bundle.
+    /// `spec` is the sandbox profile commands below Family trust run under, to which each turn
+    /// adds what of the workspace it may read and write (see [`Self::effective_spec`]).
     pub fn new(
         place: impl Into<Place>,
         spec: SandboxSpec,
         sandbox: Arc<Sandbox>,
         jobs: Arc<JobManager>,
     ) -> Self {
-        let place = place.into();
-        let spec = spec.reads(&place.root);
         Self {
-            place,
+            place: place.into(),
             spec,
             sandbox,
             jobs,
@@ -107,19 +105,19 @@ impl ShellTools {
         &self.jobs
     }
 
-    /// The [`SandboxSpec`] a turn at `trust` runs under: none for Family, the workspace profile for
-    /// everyone else.
-    pub fn effective_spec(&self, trust: Trust) -> SandboxSpec {
-        if trust == Trust::Family {
+    /// The [`SandboxSpec`] `ctx`'s turn runs under: none for Family, and for everyone else the
+    /// workspace profile with what [`Place`] lets that turn read and write.
+    pub fn effective_spec(&self, ctx: &ToolContext) -> SandboxSpec {
+        if ctx.trust == Trust::Family {
             SandboxSpec {
                 limits: self.spec.limits.clone(),
                 ..SandboxSpec::unsandboxed("owner")
             }
         } else {
-            let writes = self.place.guest_writes();
-            writes
-                .into_iter()
-                .fold(self.spec.clone(), SandboxSpec::writes)
+            let reads = self.place.readable(ctx).into_iter();
+            let spec = reads.fold(self.spec.clone(), SandboxSpec::reads);
+            let writes = self.place.writable(ctx.trust).into_iter();
+            writes.fold(spec, SandboxSpec::writes)
         }
     }
 
@@ -131,7 +129,6 @@ impl ShellTools {
         ctx: &ToolContext,
         cancel: &CancelToken,
     ) -> Result<ToolOutcome, String> {
-        let trust = ctx.trust;
         let monitor = crate::monitor::Request::parse(a)?;
         let command = a
             .get("command")
@@ -139,11 +136,11 @@ impl ShellTools {
             .filter(|s| !s.trim().is_empty())
             .ok_or("`command` (non-empty string) is required")?;
         let cwd = match a.get("cwd").and_then(Value::as_str) {
-            Some(c) => ouro_sandbox::canonical(&reach(&self.place, c, trust, Access::Read)?)
+            Some(c) => ouro_sandbox::canonical(&reach(&self.place, c, ctx, Access::Read)?)
                 .map_err(|e| format!("`cwd` {c}: {e}"))?,
             None => self.place.root.canonicalize().map_err(|e| e.to_string())?,
         };
-        let mut spec = self.effective_spec(trust);
+        let mut spec = self.effective_spec(ctx);
         if let Some(ms) = a.get("timeout_ms").and_then(Value::as_u64) {
             let cap = self.spec.limits.timeout_ms.max(MAX_SHELL_TIMEOUT_MS);
             spec = spec.timeout_ms(ms.clamp(1, cap));
@@ -189,9 +186,12 @@ impl ShellTools {
             .jobs
             .shell_command(&ctx.session_id, command, &cwd, None)
             .map_err(|e| e.to_string())?;
+        // A guest can't open what is saved for the agent, so none of theirs is.
+        let saved = self.overflow_dir.as_deref();
+        let saved = saved.filter(|_| !ctx.trust.is_guest());
         let out = self
             .sandbox
-            .run(&spec, &cmd, cancel, self.overflow_dir.as_deref())
+            .run(&spec, &cmd, cancel, saved)
             .map_err(|e| format!("{}: {e}", e.code()))?;
         let stdout = self.redactor.redact(&out.stdout);
         let stderr = self.redactor.redact(&out.stderr);
@@ -219,6 +219,11 @@ impl ShellTools {
             ));
         } else if out.cancelled {
             body["note"] = json!("stopped because the turn was cancelled");
+        }
+        if ctx.trust.is_guest() && body["output_truncated"] == true {
+            body["full_output_note"] = json!(
+                "the rest wasn't kept; send long output to a file in $TMPDIR and read it in parts"
+            );
         }
         if let Some(note) = full_output_note {
             body["full_output_note"] = json!(note);
@@ -331,7 +336,7 @@ impl ToolExecutor for ShellTools {
             }
         });
         let shell_description = format!(
-            "Run a shell command. In a Family turn (the owner and their family) it runs unsandboxed, like the owner's own terminal. In any other turn a sandbox keeps it to the workspace and $TMPDIR, with no network; `sandbox` in the result says which. Returns exit code, stdout and stderr; output over {} per stream is saved in the file `full_output` names. background true returns a job_id that survives restarts. wake_on runs it in the background and wakes you when it exits or prints a matching line: check, filter and route there, not in turns. Optional cwd and timeout_ms (at most 600000).",
+            "Run a shell command. In a Family turn (the owner and their family) it runs unsandboxed, like the owner's own terminal. In any other turn a sandbox keeps it to the workspace and $TMPDIR, with no network, and hides the agent's private folders from a guest's turn; `sandbox` in the result says which. Returns exit code, stdout and stderr; output over {} per stream is saved in the file `full_output` names. background true returns a job_id that survives restarts. wake_on runs it in the background and wakes you when it exits or prints a matching line: check, filter and route there, not in turns. Optional cwd and timeout_ms (at most 600000).",
             size(self.spec.limits.max_capture_bytes)
         );
         vec![
@@ -387,32 +392,17 @@ impl ToolExecutor for ShellTools {
     ) -> ToolOutcome {
         let result = match call.name.as_str() {
             "shell" => {
-                if ctx.trust < Trust::Friend {
-                    Err(format!(
-                        "`shell` requires Friend or Family trust; effective trust is {:?}",
-                        ctx.trust
-                    ))
-                } else {
-                    self.run(&call.input, ctx, cancel)
-                }
+                let allowed = ctx.needs_friend("shell");
+                allowed.and_then(|()| self.run(&call.input, ctx, cancel))
             }
             "job_status" => Self::job_id(&call.input).and_then(|id| {
                 let job = self.jobs.status(id).map_err(|e| e.to_string())?;
                 Ok(self.show_job(&job, 8000))
             }),
-            "job_kill" => {
-                if ctx.trust < Trust::Friend {
-                    Err(format!(
-                        "`job_kill` requires Friend or Family trust; effective trust is {:?}",
-                        ctx.trust
-                    ))
-                } else {
-                    Self::job_id(&call.input).and_then(|id| {
-                        let job = self.jobs.kill(id).map_err(|e| e.to_string())?;
-                        Ok(self.show_job(&job, 2000))
-                    })
-                }
-            }
+            "job_kill" => ctx.needs_friend("job_kill").and_then(|()| {
+                let job = self.jobs.kill(Self::job_id(&call.input)?);
+                Ok(self.show_job(&job.map_err(|e| e.to_string())?, 2000))
+            }),
             other => Err(format!("unknown tool `{other}`")),
         };
         result.unwrap_or_else(ToolOutcome::error)

@@ -108,6 +108,7 @@ fn a_guest_never_writes_what_acts_for_the_owner() {
     let place = |root: &Path| Place {
         root: root.into(),
         bundle: bundle.clone(),
+        store: None,
     };
     let write = |root: &Path, trust, path: &str| {
         let patch = format!("*** Begin Patch\n*** Add File: {path}\n+x\n*** End Patch");
@@ -155,7 +156,11 @@ fn a_guest_never_writes_what_acts_for_the_owner() {
         config,
     );
     assert!(!read.is_error, "{}", read.content);
-    for path in ["desk/a.md", "new/a.md", "state/tmp/a.txt"] {
+    assert!(!write(&bundle, Trust::Own, "desk/a.md").is_error);
+    for path in ["desk/a.md", "Tasks/a.md"] {
+        assert!(write(&bundle, Trust::Friend, path).is_error, "{path}");
+    }
+    for path in ["new/a.md", "state/tmp/a.txt"] {
         let done = write(&bundle, Trust::Friend, path);
         assert!(!done.is_error, "{path}: {}", done.content);
     }

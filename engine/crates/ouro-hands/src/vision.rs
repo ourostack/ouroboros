@@ -3,7 +3,7 @@
 
 use crate::fs::{Access, Place, reach};
 use ouro_core::{
-    ContentBlock, Effect, ToolCall, ToolContext, ToolDescriptor, ToolExecutor, ToolOutcome, Trust,
+    ContentBlock, Effect, ToolCall, ToolContext, ToolDescriptor, ToolExecutor, ToolOutcome,
 };
 use serde_json::{Value, json};
 use std::io::Read;
@@ -23,7 +23,11 @@ impl VisionTools {
         }
     }
 
-    fn view_image(&self, input: &Value, trust: Trust) -> Result<(String, ContentBlock), String> {
+    fn view_image(
+        &self,
+        input: &Value,
+        ctx: &ToolContext,
+    ) -> Result<(String, ContentBlock), String> {
         let requested = input
             .get("path")
             .and_then(Value::as_str)
@@ -54,7 +58,7 @@ impl VisionTools {
             .root
             .canonicalize()
             .map_err(|e| format!("workspace root is unavailable: {e}"))?;
-        let path = reach(&self.place, requested, trust, Access::Read)?;
+        let path = reach(&self.place, requested, ctx, Access::Read)?;
 
         let meta =
             std::fs::metadata(&path).map_err(|e| format!("cannot read `{requested}`: {e}"))?;
@@ -214,7 +218,7 @@ impl ToolExecutor for VisionTools {
         if call.name != "view_image" {
             return ToolOutcome::error(format!("unknown tool `{}`", call.name));
         }
-        match self.view_image(&call.input, ctx.trust) {
+        match self.view_image(&call.input, ctx) {
             Ok((summary, media)) => ToolOutcome::ok_with_media(summary, vec![media]),
             Err(e) => ToolOutcome::error(e),
         }

@@ -304,7 +304,7 @@ fn decision_body(
         "approved": approved,
         "session": session,
         "lane": lane.as_str(),
-        "trust": trust_str(trust),
+        "trust": trust.as_str(),
     })
 }
 
@@ -347,15 +347,6 @@ impl ChatSummary {
 
     pub fn text(&self) -> String {
         self.lines.join("\n")
-    }
-}
-
-pub fn trust_str(trust: Trust) -> &'static str {
-    match trust {
-        Trust::Stranger => "stranger",
-        Trust::Acquaintance => "acquaintance",
-        Trust::Friend => "friend",
-        Trust::Family => "family",
     }
 }
 
@@ -1232,7 +1223,7 @@ impl<'e> Chat<'e> {
             mode: self.backend.mode_label().to_string(),
             session: self.session,
             lane: self.lane.as_str().to_string(),
-            trust: trust_str(self.trust).to_string(),
+            trust: self.trust.as_str().to_string(),
             turns: self.turns,
             commands: self.commands,
             lines: self.out.lines,
@@ -1295,7 +1286,7 @@ impl<'e> Chat<'e> {
             self.agent,
             self.session,
             self.lane.as_str(),
-            trust_str(self.trust)
+            self.trust.as_str()
         );
         let styled = format!("{} {rest}", self.out.paint.bold("ouro-v2 chat:"));
         self.out.styled(&format!("ouro-v2 chat: {rest}"), &styled);
@@ -1617,7 +1608,7 @@ impl<'e> Chat<'e> {
                             json!({
                                 "message": message,
                                 "lane": lane.as_str(),
-                                "trust": trust_str(trust),
+                                "trust": trust.as_str(),
                             }),
                             streams,
                         ),
@@ -2344,7 +2335,7 @@ impl<'e> Chat<'e> {
                 self.backend.mode_label(),
                 self.session,
                 self.lane.as_str(),
-                trust_str(self.trust)
+                self.trust.as_str()
             ),
             format!(
                 "  model: {}; effort: {}",
@@ -3652,8 +3643,6 @@ should-not-run
             body,
             json!({"digest": "dg", "approved": true, "session": "s", "lane": "inner", "trust": "friend"})
         );
-        assert_eq!(trust_str(Trust::Stranger), "stranger");
-        assert_eq!(trust_str(Trust::Acquaintance), "acquaintance");
     }
 
     /// A model that answers from a script: each call takes the next list of events.
