@@ -1,0 +1,1 @@
+The v2 now board no longer shows the start of another chat's private message while cutting off a later restriction. Chats only Family reads keep full messages. An iMessage group with an incomplete member list gets the restricted board. Direct chats still see their own promises, and shortened previews warn when they may omit a restriction.

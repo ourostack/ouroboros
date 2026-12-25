@@ -5286,6 +5286,7 @@ impl Daemon {
             return None;
         }
         self.view(req, arc, &req.session)
+            .for_board(req)
             .news(self.clock.now_ms())
             .map(|text| self.redactor.redact(&text))
     }
@@ -6009,6 +6010,7 @@ impl Daemon {
         let desk = (!private_notice && req.transport.as_deref() != Some("subagent"))
             .then(|| Desk::seen_by(&view, now_ms))
             .flatten();
+        let view = view.for_board(req);
         let inner_model = (!private_notice && req.inner_habit()).then_some(model);
         if !private_notice
             && inner_model.is_none()
@@ -6223,6 +6225,7 @@ impl Daemon {
                     host.turn_saved(key);
                 }
                 self.view(req, &shared.arc, &req.session)
+                    .for_board(req)
                     .saved(self.clock.now_ms());
             }
         };
@@ -6282,6 +6285,7 @@ impl Daemon {
             })?;
         history_gen.set(new_gen);
         self.view(req, &shared.arc, &req.session)
+            .for_board(req)
             .saved(self.clock.now_ms());
         if !req.clean_context {
             // A clean turn's prompt left the stored history out, so it measures none of it.

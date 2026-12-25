@@ -44,6 +44,60 @@ fn message(extra: Value) -> Value {
 }
 
 #[test]
+fn a_partial_group_keeps_the_original_count_for_messages_and_reactions() {
+    for reaction in [false, true] {
+        for (other, complete) in [
+            (json!({"address":"second@example.test"}), true),
+            (json!({}), false),
+            (json!({"address":"   "}), false),
+            (json!({"address":42}), false),
+        ] {
+            let mut data = message(json!({
+                "chatGuid":"iMessage;+;room",
+                "handle":{"address":"first@example.test"},
+                "chats":[{"guid":"iMessage;+;room","participants":[{"address":"first@example.test"}, other]}]
+            }));
+            if reaction {
+                data["associatedMessageType"] = json!(2000);
+                data["associatedMessageGuid"] = json!("p:0/previous");
+            }
+            let meta = parse(data).unwrap().transport_meta;
+            assert_eq!(meta["is_group"], true);
+            assert_eq!(meta["participant_count"], 2);
+            assert_eq!(
+                meta["participants"].as_array().unwrap().len(),
+                if complete { 2 } else { 1 }
+            );
+        }
+    }
+}
+
+#[test]
+fn a_roster_from_another_chat_cannot_authorize_messages_or_reactions() {
+    for reaction in [false, true] {
+        for guid in [json!("iMessage;+;other"), Value::Null, json!(" ")] {
+            let mut data = message(json!({
+                "chatGuid":"iMessage;+;room",
+                "handle":{"address":"first@example.test"},
+                "chats":[{"guid":guid, "participants":[{"address":"first@example.test"}]}]
+            }));
+            if reaction {
+                data["associatedMessageType"] = json!(2000);
+                data["associatedMessageGuid"] = json!("p:0/previous");
+            }
+            let p = parse(data).unwrap();
+            assert_eq!(p.conversation_id, "iMessage;+;room");
+            assert_eq!(p.transport_meta["is_group"], true);
+            assert_eq!(
+                p.transport_meta["participants"],
+                json!(["first@example.test"])
+            );
+            assert!(p.transport_meta["participant_count"].is_null());
+        }
+    }
+}
+
+#[test]
 fn an_inline_reply_names_the_message_it_answers() {
     let p = parse(message(json!({"threadOriginatorGuid": "msg-1"}))).unwrap();
     assert_eq!(p.thread_id.as_deref(), Some("msg-1"));

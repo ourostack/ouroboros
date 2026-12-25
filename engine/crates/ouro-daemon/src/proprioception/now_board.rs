@@ -27,6 +27,7 @@ use ouro_mind::now::{
     Asked, Due, Earlier, Ended, Named, NowBoard, Rested, Sent, Since, Work, Working,
 };
 use ouro_sense_host::friends::{BundleFriends, FriendDirectory, FriendRecord};
+use ouro_sense_host::identity::GroupChat;
 use ouro_sense_host::steer::ActiveTurn;
 use serde_json::Value;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -45,7 +46,7 @@ pub(crate) struct View<'a> {
     pub steering: &'a Steering,
     /// The session looking.
     pub session: &'a str,
-    /// Whom its turn answers.
+    /// Whom its turn answers. A restricted group's board cannot use the sender as its sole reader.
     pub friend_id: Option<&'a str>,
     /// Everyone who reads this session is Family, so other chats' words may show whole. They stay
     /// in its history, where anyone who writes in the chat can get at them.
@@ -65,6 +66,43 @@ fn place(on: &str, what: &str) -> String {
 }
 
 impl View<'_> {
+    /// The sense may have normalized away an unreadable iMessage address. Check the
+    /// opening event, not today's chat membership. This only narrows the now board.
+    pub(crate) fn for_board(mut self, req: &crate::TurnRequest) -> Self {
+        if let Some(group) = &req.group {
+            if self.whole
+                && (req.transport.as_deref() == Some("imessage")
+                    || self.session.starts_with("imessage:"))
+            {
+                self.whole = self.complete_roster(req.inbound_key.as_deref(), group);
+            }
+            if !self.whole {
+                self.friend_id = None;
+            }
+        }
+        self
+    }
+
+    fn complete_roster(&self, key: Option<&str>, group: &GroupChat) -> bool {
+        let Some(key) = key else { return false };
+        let sql = "SELECT json_extract(payload, '$.params.transport_meta') FROM inbound_journal \
+            WHERE idempotency_key = ?1 AND transport = 'imessage' \
+            AND 'imessage:' || json_extract(payload, '$.params.conversation_id') = ?2";
+        let Ok(Some(meta)) = self.arc.find_payload(sql, &[key, self.session]) else {
+            return false;
+        };
+        let Some(handles) = meta["participants"].as_array() else {
+            return false;
+        };
+        meta["is_group"] == true
+            && !handles.is_empty()
+            && meta["participant_count"].as_u64() == Some(handles.len() as u64)
+            && handles
+                .iter()
+                .map(Value::as_str)
+                .eq(group.participants.iter().map(|p| Some(p.handle.as_str())))
+    }
+
     /// The board a turn starts with.
     pub(crate) fn board(&self, now_ms: u64, desk: Option<&Desk>) -> NowBoard {
         let Self {
@@ -189,6 +227,7 @@ impl View<'_> {
                     let at = r.body["createdAt"].as_str();
                     let at = at.and_then(|at| ouro_arc::parse_iso8601_utc_ms(at).ok());
                     let asked = Asked {
+                        friend_id: friend.to_string(),
                         who: labels.friend(friend).unwrap_or_else(|| friend.to_string()),
                         words: r.body["words"].as_str().unwrap_or_default().to_string(),
                         done: steps.len() - left.len(),
@@ -222,6 +261,7 @@ impl View<'_> {
         let untold = closed.iter().filter_map(|r| {
             let friend = r.body["origin"]["friendId"].as_str()?;
             (self.whole || self.friend_id == Some(friend)).then(|| ouro_mind::now::Untold {
+                friend_id: friend.to_string(),
                 id: r.id.clone(),
                 who: labels.friend(friend).unwrap_or_else(|| friend.to_string()),
                 words: r.body["words"]
@@ -447,10 +487,12 @@ impl View<'_> {
                 let at = due_ms(record_due_ms(&r.body), record_time_ms(&r.body));
                 let soon = at.is_some_and(|at| at <= now_ms.saturating_add(DUE_SOON_MS));
                 let unkept = unkept(self.arc, self.bundle_root, &r.body);
-                let theirs = self.friend_id.is_some()
+                let theirs = kind == KIND_OBLIGATIONS
+                    && self.friend_id.is_some()
                     && self.friend_id == r.body["origin"]["friendId"].as_str();
                 if (self.whole || theirs) && (soon || unkept.is_some()) {
                     let promise = Due {
+                        friend_id: r.body["origin"]["friendId"].as_str().map(str::to_string),
                         title: title(&r.body).unwrap_or(&r.id).to_string(),
                         id: r.id,
                         day: at.map(day_from_ms),
@@ -477,27 +519,31 @@ impl View<'_> {
 
     /// The sends and rests this session has not seen, newest first, and the sessions sent to.
     /// At a turn's `start`, each chat's last send is there even when it has been seen. A first
-    /// look, or a gist, has each chat's newest and a count of the older ones.
+    /// look has each chat's newest and a count of the older ones.
     fn said(&self, now_ms: u64, start: bool) -> (NowBoard, Vec<String>) {
         let since = now_ms.saturating_sub(self.hours.saturating_mul(60 * 60 * 1000));
-        let mut moments = self
-            .arc
-            .timeline(&Span {
-                since: Some(Mark::at(since)),
-                own: true,
-                ..Span::default()
-            })
-            .unwrap_or_default();
-        // Who wrote unasked is for the agent and Family, not for whoever reads this chat.
-        moments
-            .retain(|m| shows(m, self.session) && (self.whole || !m.key.starts_with("stranger:")));
+        // Same-chat sends already live in history. Other moments have no audience proof here.
+        let mut moments = if self.whole {
+            self.arc
+                .timeline(&Span {
+                    since: Some(Mark::at(since)),
+                    own: true,
+                    ..Span::default()
+                })
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        moments.retain(|m| shows(m, self.session));
         let (unseen, first) =
             self.steering
                 .look((self.session, self.whole), &moments, (since, now_ms), start);
         let labels = Labels::new(self.arc, self.bundle_root);
         let mut board = NowBoard {
             hours: self.hours,
-            gist: !self.whole,
+            all_family: self.whole,
+            session: Some(self.session.into()),
+            direct_friend: self.friend_id.map(str::to_string),
             ..NowBoard::default()
         };
         // Per chat: its newest moment, whether a send came by, and how many were only counted.
@@ -670,7 +716,7 @@ fn session_of(transport: &str, payload: &Value) -> Option<String> {
     })
 }
 
-/// What a running turn was asked: the message's text, or its prompt's first line.
+/// A received message in full or a preview of a running prompt.
 fn asked_text(payload: &Value) -> Option<String> {
     let blocks = payload["params"]["content_blocks"].as_array();
     let text = match blocks {
@@ -680,11 +726,7 @@ fn asked_text(payload: &Value) -> Option<String> {
             .filter_map(|b| b["text"].as_str())
             .collect::<Vec<_>>()
             .join(" "),
-        None => payload["message"]
-            .as_str()?
-            .lines()
-            .find(|l| !l.trim().is_empty())?
-            .to_string(),
+        None => ouro_mind::now::prompt_preview(payload["message"].as_str()?),
     };
     (!text.trim().is_empty()).then_some(text)
 }

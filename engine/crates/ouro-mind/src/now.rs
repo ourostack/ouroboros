@@ -5,9 +5,9 @@
 
 use crate::prompt::neutralize_turn_context_tags;
 
-/// How much of another session's words a chat sees that anyone below Family can read. Those words
-/// weren't for them, so it gets the gist; an all-Family chat reads them whole.
+/// The length of an authorized preview. Shortening words never grants access to them.
 pub const GIST_CHARS: usize = 120;
+const CUT: &str = "… [cut; the rest may include a restriction]";
 
 /// A session, or a harness part that acted, by its id and as people know it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -80,6 +80,7 @@ pub enum Since {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Due {
     pub id: String,
+    pub friend_id: Option<String>,
     pub title: String,
     /// The day it is due, `YYYY-MM-DD`, when it has one.
     pub day: Option<String>,
@@ -92,6 +93,7 @@ pub struct Due {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Asked {
     pub id: String,
+    pub friend_id: String,
     pub who: String,
     pub words: String,
     /// How many of its steps are done, and the ones that are not.
@@ -130,6 +132,7 @@ pub struct Ended {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Untold {
     pub id: String,
+    pub friend_id: String,
     pub who: String,
     pub words: String,
     /// The steps it was closed with still to do.
@@ -184,18 +187,29 @@ pub struct NowBoard {
     pub earlier: Vec<Earlier>,
     /// How far back the board reads, in hours.
     pub hours: u64,
-    /// Cut other sessions' words to [`GIST_CHARS`].
-    pub gist: bool,
+    /// Only an explicitly verified all-Family audience can see other sessions' words.
+    pub all_family: bool,
+    /// The exact session reading this board, never a display name.
+    pub session: Option<String>,
+    /// The sole recipient of a direct chat. A group's sender cannot stand in for its readers.
+    pub direct_friend: Option<String>,
 }
 
 impl NowBoard {
+    fn may_read_promise(&self, friend: Option<&str>) -> bool {
+        self.all_family
+            || (friend.is_some_and(|id| !id.trim().is_empty())
+                && friend == self.direct_friend.as_deref())
+    }
+
     pub fn is_empty(&self) -> bool {
         self.working.is_empty()
             && self.sent.is_empty()
             && self.rested.is_empty()
             && self.asked.is_empty()
             && self.untold.is_empty()
-            && (self.gist || (self.work.is_empty() && !self.cards_unknown && !self.work_unknown))
+            && (!self.all_family
+                || (self.work.is_empty() && !self.cards_unknown && !self.work_unknown))
             && self.due.is_empty()
             && self.waiting.is_empty()
     }
@@ -210,14 +224,18 @@ impl NowBoard {
              don't repeat or contradict them{}):",
             self.hours,
             // Someone below Family reads this chat.
-            if self.gist {
-                ""
-            } else {
+            if self.all_family {
                 "; peek_session reads any other window"
+            } else {
+                ""
             }
         )];
-        for w in &self.working {
-            let mut line = format!("- in flight {}: {}", ago(w.running_ms), self.named(&w.chat));
+        for w in self.working.iter().filter(|_| self.all_family) {
+            let mut line = format!(
+                "- in flight {}: {}",
+                ago(w.running_ms),
+                clean(&w.chat.to_string())
+            );
             if w.who.is_some() || w.what.is_some() {
                 line.push_str(", received");
             }
@@ -225,15 +243,19 @@ impl NowBoard {
                 line.push_str(&format!(" from {}", clean(who)));
             }
             if let Some(what) = &w.what {
-                line.push_str(&format!(": \"{}\"", self.quote(what)));
+                line.push_str(&format!(": \"{}\"", clean(what)));
             }
             out.push(line);
         }
         out.extend(self.said());
-        for a in &self.asked {
-            let mut line = format!("- {} asked: \"{}\"", clean(&a.who), self.quote(&a.words));
+        for a in self
+            .asked
+            .iter()
+            .filter(|a| self.may_read_promise(Some(&a.friend_id)))
+        {
+            let mut line = format!("- {} asked: \"{}\"", clean(&a.who), clean(&a.words));
             if !a.left.is_empty() {
-                let left: Vec<String> = a.left.iter().map(|s| self.quote(s)).collect();
+                let left: Vec<String> = a.left.iter().map(|s| clean(s)).collect();
                 line.push_str(&format!("; {} done, left: {}", a.done, left.join("; ")));
             }
             if let Some(due) = &a.due {
@@ -245,14 +267,18 @@ impl NowBoard {
             }
             out.push(format!("{line} [{}]", clean(&a.id)));
         }
-        for u in &self.untold {
+        for u in self
+            .untold
+            .iter()
+            .filter(|u| self.may_read_promise(Some(&u.friend_id)))
+        {
             let mut line = format!(
                 "- done, not told: {}, \"{}\"",
                 clean(&u.who),
-                self.quote(&u.words)
+                clean(&u.words)
             );
             if !u.left.is_empty() {
-                let left: Vec<String> = u.left.iter().map(|s| self.quote(s)).collect();
+                let left: Vec<String> = u.left.iter().map(|s| clean(s)).collect();
                 line.push_str(&format!("; closed with steps left: {}", left.join("; ")));
             }
             out.push(format!(
@@ -260,10 +286,16 @@ impl NowBoard {
                 clean(&u.id)
             ));
         }
-        if !self.gist {
+        if self.all_family {
             self.show_work(&mut out);
         }
-        for d in &self.due {
+        let mut has_unkept = false;
+        for d in self
+            .due
+            .iter()
+            .filter(|d| self.may_read_promise(d.friend_id.as_deref()))
+        {
+            has_unkept |= d.unkept.is_some();
             let when = match &d.day {
                 Some(day) if d.overdue => format!("overdue since {day}"),
                 Some(day) => format!("due {day}"),
@@ -277,10 +309,10 @@ impl NowBoard {
                 clean(&d.id)
             ));
         }
-        if self.due.iter().any(|d| d.unkept.is_some()) {
+        if has_unkept {
             out.push(UNKEPT_NEXT.into());
         }
-        out.extend(self.waiting.iter().map(|w| {
+        out.extend(self.waiting.iter().filter(|_| self.all_family).map(|w| {
             format!(
                 "- {} from your other sessions, the oldest {} old, not read yet in {}, whose next \
                  turn reads them: peek_session {{\"session\": \"{}\", \"since\": \"{}\"}}",
@@ -290,15 +322,15 @@ impl NowBoard {
                     format!("{} notes", w.count)
                 },
                 ago(w.oldest_ms),
-                self.named(&w.chat),
+                clean(&w.chat.to_string()),
                 clean(&w.chat.id),
                 clean(&w.oldest),
             )
         }));
-        for p in &self.people {
+        for p in self.people.iter().filter(|_| self.all_family) {
             out.push(format!("- {}", clean(p)));
         }
-        Some(out.join("\n"))
+        (out.len() > 1).then(|| out.join("\n"))
     }
 
     fn show_work(&self, out: &mut Vec<String>) {
@@ -373,34 +405,43 @@ impl NowBoard {
     }
 
     fn said(&self) -> Vec<String> {
+        if !self.all_family {
+            // Only the delivered text belongs to this chat. Its sender and the first message
+            // received since can both come from somewhere else.
+            return self
+                .sent
+                .iter()
+                .filter(|s| {
+                    !s.chat.id.trim().is_empty() && self.session.as_ref() == Some(&s.chat.id)
+                })
+                .map(|s| format!("- sent {} ago here: \"{}\"", ago(s.ago_ms), clean(&s.text)))
+                .collect();
+        }
         let sent = self.sent.iter().map(|s| {
             // A chat's own session sent it unless the line says who did.
             let by = if s.by == s.chat {
                 String::new()
             } else {
-                format!(" by {}", self.named(&s.by))
+                format!(" by {}", clean(&s.by.to_string()))
             };
-            let since = s.since.iter().map(|s| format!("; {}", self.since(s)));
+            let since = s.since.iter().map(|s| format!("; {}", Self::since(s)));
             format!(
                 "- sent {} ago to {}{by}: \"{}\"{}",
                 ago(s.ago_ms),
-                self.named(&s.chat),
-                self.quote(&s.text),
+                clean(&s.chat.to_string()),
+                clean(&s.text),
                 since.collect::<String>()
             )
         });
         let rested = self.rested.iter().map(|r| {
             format!(
                 "- rested in {} {} ago: {}",
-                self.named(&r.chat),
+                clean(&r.chat.to_string()),
                 ago(r.ago_ms),
-                self.quote(&r.reason)
+                clean(&r.reason)
             )
         });
         let earlier = self.earlier.iter().map(|e| {
-            if self.gist {
-                return format!("- {} earlier in {}", e.count, self.named(&e.chat));
-            }
             let name = e.chat.name.as_ref();
             format!(
                 "- {} earlier{}: peek_session {{\"session\": \"{}\", \"until\": \"{}\"}}",
@@ -414,7 +455,7 @@ impl NowBoard {
         sent.chain(rested).chain(earlier).collect()
     }
 
-    fn since(&self, since: &Since) -> String {
+    fn since(since: &Since) -> String {
         match since {
             Since::Nothing { who } => format!(
                 "no message from {} since, so not known to be seen",
@@ -426,14 +467,14 @@ impl NowBoard {
                 id,
                 ago_ms,
             } => {
-                // Only Family can peek, and only they read a board that isn't the gist.
-                let id = id.iter().filter(|_| !self.gist);
                 format!(
                     "{} has written since, maybe about something else; first, {} ago: \"{}\"{}",
                     clean(who),
                     ago(*ago_ms),
-                    self.quote(words),
-                    id.map(|id| format!(" [{}]", clean(id))).collect::<String>()
+                    clean(words),
+                    id.iter()
+                        .map(|id| format!(" [{}]", clean(id)))
+                        .collect::<String>()
                 )
             }
             Since::Answered {
@@ -448,20 +489,6 @@ impl NowBoard {
                 format!("{} {how} to it {} ago", clean(who), ago(*ago_ms))
             }
         }
-    }
-
-    /// A session by name and id. The gist has no use for the id, which can be a phone number.
-    fn named(&self, n: &Named) -> String {
-        if self.gist {
-            clean(n.label())
-        } else {
-            clean(&n.to_string())
-        }
-    }
-
-    /// Another session's words on one line, whole unless this board gives the [`Self::gist`].
-    fn quote(&self, s: &str) -> String {
-        if self.gist { gist(s) } else { clean(s) }
     }
 }
 
@@ -517,12 +544,26 @@ const UNSURE: &str = "- I can't tell whether these are covered: no session or ta
 
 /// `s` on one line, cut to [`GIST_CHARS`].
 pub fn gist(s: &str) -> String {
+    preview(s, false)
+}
+
+/// A running prompt shows its first nonblank line. Later lines can qualify that line.
+pub fn prompt_preview(s: &str) -> String {
+    let mut lines = s.lines().filter(|line| !line.trim().is_empty());
+    let first = lines.next().unwrap_or_default();
+    preview(first, lines.next().is_some())
+}
+
+fn preview(s: &str, more: bool) -> String {
     let flat = clean(s);
-    if flat.chars().count() <= GIST_CHARS {
+    if !more && flat.chars().count() <= GIST_CHARS {
         return flat;
     }
-    let mut cut: String = flat.chars().take(GIST_CHARS - 1).collect();
-    cut.push('…');
+    let mut cut: String = flat
+        .chars()
+        .take(GIST_CHARS - CUT.chars().count())
+        .collect();
+    cut.push_str(CUT);
     cut
 }
 
@@ -573,6 +614,7 @@ mod tests {
     #[test]
     fn idle_cards_alone_make_a_full_board_but_never_a_gist() {
         let board = NowBoard {
+            all_family: true,
             work: vec![Work {
                 id: "trips/ferry".into(),
                 ..Work::default()
@@ -585,7 +627,7 @@ mod tests {
         assert_eq!(board.render_news(), None);
         assert_eq!(
             NowBoard {
-                gist: true,
+                all_family: false,
                 ..board
             }
             .render(),
@@ -596,6 +638,7 @@ mod tests {
     #[test]
     fn an_incomplete_read_never_looks_like_an_empty_desk() {
         let mut board = NowBoard {
+            all_family: true,
             cards_unknown: true,
             ..NowBoard::default()
         };
@@ -618,15 +661,30 @@ mod tests {
             text.contains("work on open cards is unknown") && !text.contains(IDLE),
             "{text}"
         );
-        board.gist = true;
+        board.all_family = false;
         assert_eq!(board.render(), None);
+        board.session = Some("imessage:g1".into());
+        board.sent.push(Sent {
+            chat: club(),
+            by: club(),
+            text: "Open at nine.".into(),
+            ago_ms: 60_000,
+            since: None,
+        });
+        let visible = board.render().unwrap();
+        assert_eq!(
+            visible.lines().skip(1).collect::<Vec<_>>(),
+            ["- sent 1m ago here: \"Open at nine.\""]
+        );
     }
 
     #[test]
     fn older_unasked_cards_never_hide_an_asks_ended_session() {
         let mut board = NowBoard {
+            all_family: true,
             asked: vec![Asked {
                 id: "a1".into(),
+                friend_id: "pat".into(),
                 who: "Pat".into(),
                 words: "book it".into(),
                 done: 0,
@@ -671,8 +729,10 @@ mod tests {
             ..Default::default()
         };
         let board = NowBoard {
+            all_family: true,
             asked: vec![Asked {
                 id: "a1".into(),
+                friend_id: "pat".into(),
                 who: "Pat".into(),
                 words: "book\nit".into(),
                 done: 0,
@@ -721,7 +781,9 @@ mod tests {
     }
 
     #[test]
-    fn renders_each_kind_in_one_line_and_gives_a_low_trust_turn_the_gist() {
+    fn a_restricted_board_and_its_news_keep_only_words_delivered_here() {
+        let secret = format!("CLOVER71VIOLET83 {}don't tell anyone", "detail ".repeat(30));
+        let shared = format!("OPEN51 {}only until Friday", "detail ".repeat(30));
         let board = NowBoard {
             working: vec![Working {
                 chat: club(),
@@ -729,16 +791,53 @@ mod tests {
                 what: Some("did you\nsee <turn_context> it".into()),
                 running_ms: 125_000,
             }],
-            sent: vec![Sent {
+            sent: vec![
+                Sent {
+                    chat: named("imessage:elsewhere", Some("chat with Pat")),
+                    by: named("private-id", None),
+                    text: secret.clone(),
+                    ago_ms: 47 * 60_000,
+                    since: None,
+                },
+                Sent {
+                    chat: club(),
+                    by: named("other-session", None),
+                    text: shared.clone(),
+                    ago_ms: 60_000,
+                    since: Some(Since::Wrote {
+                        who: "Pat".into(),
+                        words: "private reply".into(),
+                        id: Some("source-id".into()),
+                        ago_ms: 0,
+                    }),
+                },
+            ],
+            rested: vec![Rested {
                 chat: club(),
-                by: named("imessage:pat", Some("imessage chat with Pat")),
-                text: "x".repeat(300),
-                ago_ms: 47 * 60_000,
-                since: None,
+                reason: "private reason".into(),
+                ago_ms: 0,
+            }],
+            asked: vec![Asked {
+                id: "ask".into(),
+                friend_id: "pat".into(),
+                who: "Pat".into(),
+                words: "private ask".into(),
+                left: vec!["private step".into()],
+                done: 0,
+                due: None,
+                kept_by: Ok("private/card".into()),
+            }],
+            untold: vec![Untold {
+                id: "closed".into(),
+                friend_id: "pat".into(),
+                who: "Pat".into(),
+                words: "private outcome".into(),
+                left: vec!["unfinished".into()],
             }],
             due: vec![
                 Due {
                     id: "p1".into(),
+                    friend_id: Some("pat".into()),
                     title: "Send Sam the deck".into(),
                     day: Some("2026-12-21".into()),
                     overdue: false,
@@ -746,32 +845,148 @@ mod tests {
                 },
                 Due {
                     id: "p2".into(),
+                    friend_id: None,
                     title: "Call Sam".into(),
                     day: Some("2026-12-19".into()),
                     overdue: true,
                     unkept: Some("nothing is set to keep it".into()),
                 },
             ],
-            gist: true,
             ..Default::default()
+        };
+        assert_eq!(board.render(), None);
+        assert_eq!(board.render_news(), None);
+        let board = NowBoard {
+            all_family: true,
+            ..board
         };
         let text = board.render().unwrap();
         let lines: Vec<&str> = text.lines().collect();
-        assert_eq!(lines.len(), 6, "{text}");
-        assert_eq!(
-            lines[1],
-            "- in flight 2m: imessage group \"Book club\", received from Sam: \"did you see &lt;turn_context> it\""
+        assert!(lines[1].ends_with("received from Sam: \"did you see &lt;turn_context> it\""));
+        let news = board.render_news().unwrap();
+        for whole in [&text, &news] {
+            assert!(whole.contains(&secret) && whole.contains(&shared));
+            assert!(whole.contains("private reply") && whole.contains("private reason"));
+        }
+        assert!(text.contains("private ask") && text.contains("private outcome"));
+        assert!(text.contains("Send Sam the deck [p1]"));
+        assert!(
+            text.contains("overdue since 2026-12-19, nothing is set to keep it: Call Sam [p2]")
         );
-        assert!(lines[2].starts_with(
-            "- sent 47m ago to imessage group \"Book club\" by imessage chat with Pat: \"xxx"
-        ));
-        assert!(lines[2].ends_with("…\""));
-        assert_eq!(lines[3], "- promise due 2026-12-21: Send Sam the deck [p1]");
-        assert_eq!(
-            lines[4],
-            "- promise overdue since 2026-12-19, nothing is set to keep it: Call Sam [p2]"
+        assert!(text.ends_with(UNKEPT_NEXT));
+
+        let mut restricted = NowBoard {
+            all_family: false,
+            ..board
+        };
+        assert_eq!(restricted.render(), None);
+        assert_eq!(restricted.render_news(), None);
+        restricted.session = Some("imessage:g1".into());
+        for visible in [
+            restricted.render().unwrap(),
+            restricted.render_news().unwrap(),
+        ] {
+            assert_eq!(
+                visible.lines().skip(1).collect::<Vec<_>>(),
+                [format!("- sent 1m ago here: \"{shared}\"")]
+            );
+        }
+        restricted.sent[1].since = Some(Since::Answered {
+            who: "Pat".into(),
+            reaction: Some("private reaction".into()),
+            ago_ms: 0,
+        });
+        assert!(
+            !restricted
+                .render_news()
+                .unwrap()
+                .contains("private reaction")
         );
-        assert_eq!(lines[5], UNKEPT_NEXT);
+        restricted.session = Some(String::new());
+        restricted.sent[0].chat.id.clear();
+        assert_eq!(restricted.render(), None);
+        restricted.session = Some("imessage:direct".into());
+        restricted.direct_friend = Some("different-person".into());
+        assert_eq!(restricted.render(), None);
+        restricted.direct_friend = Some("pat".into());
+        let personal = restricted.render().unwrap();
+        assert!(personal.contains("private ask") && personal.contains("private outcome"));
+        assert!(personal.contains("Send Sam the deck") && !personal.contains("Call Sam"));
+        assert!(!personal.contains(UNKEPT_NEXT));
+    }
+
+    #[test]
+    fn opposite_private_replies_leave_the_same_board_and_news_as_no_reply() {
+        let here = club();
+        let mut board = NowBoard {
+            session: Some(here.id.clone()),
+            sent: vec![Sent {
+                chat: here.clone(),
+                by: here,
+                text: "The shop opens at nine.".into(),
+                ago_ms: 60_000,
+                since: None,
+            }],
+            ..Default::default()
+        };
+        let render = |b: &NowBoard| [b.render().unwrap(), b.render_news().unwrap()];
+        let public = render(&board);
+        for text in &public {
+            assert!(text.contains("The shop opens at nine."));
+        }
+        let other = named("imessage:other", Some("chat with Pat"));
+        for reply in ["I'm delighted for you!", "I'm sorry to hear that."] {
+            board.sent.push(Sent {
+                chat: other.clone(),
+                by: other.clone(),
+                text: reply.into(),
+                ago_ms: 0,
+                since: None,
+            });
+            assert_eq!(render(&board), public);
+            board.all_family = true;
+            for text in render(&board) {
+                assert!(text.contains(reply) && text.contains("The shop opens at nine."));
+            }
+            board.all_family = false;
+            board.sent.pop();
+        }
+    }
+
+    #[test]
+    fn a_preview_that_loses_a_condition_marks_the_cut_in_that_preview() {
+        let whole = "é".repeat(120);
+        assert_eq!(gist(&whole), whole);
+        let preview = gist(&format!("{whole} only until Friday"));
+        assert!(preview.ends_with("… [cut; the rest may include a restriction]"));
+        assert_eq!(gist(&preview), preview);
+        let board = NowBoard {
+            all_family: true,
+            due: vec![Due {
+                id: "p".into(),
+                friend_id: None,
+                title: format!("{whole} only until Friday"),
+                day: None,
+                overdue: false,
+                unkept: None,
+            }],
+            ..Default::default()
+        };
+        assert!(
+            board
+                .render()
+                .unwrap()
+                .ends_with(&format!(": {preview} [p]"))
+        );
+        assert_eq!(
+            prompt_preview("\nDraft it\nOnly after Friday"),
+            "Draft it… [cut; the rest may include a restriction]"
+        );
+        assert_eq!(prompt_preview("Draft it\n \n"), "Draft it");
+        assert_eq!(
+            prompt_preview(&format!("{whole}\nOnly after Friday")),
+            preview
+        );
     }
 
     #[test]
@@ -785,6 +1000,7 @@ mod tests {
         };
         let worker = named("mcp:w", None);
         let board = NowBoard {
+            all_family: true,
             working: vec![Working {
                 chat: worker.clone(),
                 who: None,
@@ -823,6 +1039,7 @@ mod tests {
             since: None,
         };
         let board = NowBoard {
+            all_family: true,
             sent: (0..10).map(sent).collect(),
             hours: 3,
             ..Default::default()
