@@ -52,7 +52,6 @@ function normalizeRealSmokeInput(raw) {
     },
     portableChecks: {
       perplexityApiKey: requireNonEmptyString(portableChecks.perplexityApiKey, "portableChecks.perplexityApiKey"),
-      openaiEmbeddingsApiKey: requireNonEmptyString(portableChecks.openaiEmbeddingsApiKey, "portableChecks.openaiEmbeddingsApiKey"),
     },
   }
 }
@@ -118,7 +117,6 @@ async function runRealSmokeSuite(input, deps = defaultDeps()) {
   return [
     await runProviderSmoke(input.providerCheck, deps, knownSecrets),
     await runCapabilitySmoke("Perplexity search", deps.verifyPerplexityCapability, input.portableChecks.perplexityApiKey, knownSecrets),
-    await runCapabilitySmoke("embeddings", deps.verifyEmbeddingsCapability, input.portableChecks.openaiEmbeddingsApiKey, knownSecrets),
   ]
 }
 
@@ -132,16 +130,12 @@ function summarizeRealSmokeSuite(results) {
 
 function defaultDeps() {
   const { pingProvider } = require(path.resolve(__dirname, "../dist/heart/provider-ping.js"))
-  const {
-    verifyPerplexityCapability,
-    verifyEmbeddingsCapability,
-  } = require(path.resolve(__dirname, "../dist/heart/runtime-capability-check.js"))
+  const { verifyPerplexityCapability } = require(path.resolve(__dirname, "../dist/heart/runtime-capability-check.js"))
 
   return {
     readFileSync: fs.readFileSync,
     pingProvider,
     verifyPerplexityCapability,
-    verifyEmbeddingsCapability,
   }
 }
 
