@@ -406,6 +406,11 @@ export async function runGuidedReadinessRepair(
   for (const report of reports) {
     if (report.ok || report.issues.length === 0) continue
     for (const issue of report.issues) {
+      if (!deps.promptInput) {
+        deps.writeStdout(renderReadinessIssueNextSteps(issue).join("\n"))
+        deps.writeStdout(`manual repair required for ${report.agent}.`)
+        continue
+      }
       if (deps.isTTY) {
         const snapshot = buildHumanReadinessSnapshot({
           agent: report.agent,
@@ -429,11 +434,6 @@ export async function runGuidedReadinessRepair(
       } else {
         deps.writeStdout(renderReadinessIssue(issue))
       }
-      if (!deps.promptInput) {
-        deps.writeStdout(`manual repair required for ${report.agent}; run one of the commands above.`)
-        continue
-      }
-
       const answer = await deps.promptInput(`Choose [1-${issue.actions.length + 1}]: `)
       const action = selectedActionFor(answer, issue)
       if (action === "skip") {

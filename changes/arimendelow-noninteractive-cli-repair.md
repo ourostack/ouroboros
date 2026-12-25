@@ -1,0 +1,1 @@
+`ouro repair` without a terminal prints the commands for v1 agents that need a decision, continues repairing ouro-v2 agents and exits 3 if work remains. `ouro check`, `ouro auth verify` and `ouro repair` now say what they're checking before calling ouro-v2. Model checks report a failed connection right away and still wait for a busy provider.

@@ -582,6 +582,17 @@ impl Harness {
 }
 
 #[test]
+fn a_turn_retries_a_failed_connection() {
+    let x = harness(RetryPolicy::default());
+    x.transport
+        .push_error(ouro_providers::TransportError::Connect("DNS".into()))
+        .push(FakeResponse::sse(&ok_stream("back online")));
+    let ev = events(&x.exec, &req("claude-opus-4-7"));
+    assert_eq!(text_of(&ev), "back online");
+    assert_eq!(x.sleeper.waits().len(), 1);
+}
+
+#[test]
 fn retrying_executor_never_spends_a_retry_on_auth_overflow_or_quota() {
     for (status, body, check) in [
         (

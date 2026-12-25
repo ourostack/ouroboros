@@ -28,6 +28,8 @@ ouro repair --agent <agent>
 
 For an agent on ouro-v2, `ouro repair` makes the safe repairs, tries each model and sense, and prints the command for each thing left.
 
+Without a terminal, `ouro repair` prints the commands for any v1 agent that needs an answer and continues with the ouro-v2 agents. It exits 3 when work remains, unless a repair failed to run, in which case it returns that failure instead.
+
 For CI-style checks, use:
 
 ```bash

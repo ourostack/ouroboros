@@ -118,7 +118,7 @@ impl Default for RetryPolicy {
 pub fn is_retryable(error: &ModelError) -> bool {
     matches!(
         error,
-        ModelError::RateLimited { .. } | ModelError::Unavailable(_)
+        ModelError::RateLimited { .. } | ModelError::Unavailable(_) | ModelError::Unreachable(_)
     )
 }
 
@@ -157,7 +157,7 @@ fn error_kind(error: &ModelError) -> &'static str {
     match error {
         ModelError::RateLimited { .. } => "rate_limited",
         ModelError::QuotaExhausted(_) => "quota_exhausted",
-        ModelError::Unavailable(_) => "unavailable",
+        ModelError::Unavailable(_) | ModelError::Unreachable(_) => "unavailable",
         ModelError::ContextOverflow(_) => "context_overflow",
         ModelError::InvalidRequest(_) => "invalid_request",
         ModelError::UnsupportedModel(_) => "unsupported_model",
@@ -172,7 +172,7 @@ fn gave_up(error: ModelError, retries: u32, elapsed_ms: u64) -> ModelError {
         return error;
     }
     let what = match error {
-        ModelError::Unavailable(what) => what,
+        ModelError::Unavailable(what) | ModelError::Unreachable(what) => what,
         other => other.to_string(),
     };
     ModelError::Unavailable(format!(
@@ -193,6 +193,7 @@ fn gave_up(error: ModelError, retries: u32, elapsed_ms: u64) -> ModelError {
 pub struct RetryingExecutor {
     inner: Arc<dyn ModelExecutor>,
     policy: RetryPolicy,
+    retry_connections: bool,
     clock: Arc<dyn Clock>,
     rng: Arc<dyn Rng>,
     sleeper: Arc<dyn Sleeper>,
@@ -211,6 +212,7 @@ impl RetryingExecutor {
         Self {
             inner,
             policy,
+            retry_connections: true,
             clock,
             rng,
             sleeper,
@@ -220,6 +222,12 @@ impl RetryingExecutor {
 
     pub fn policy(&self) -> &RetryPolicy {
         &self.policy
+    }
+
+    /// A probe still waits out a busy provider, but reports a failed connection at once.
+    pub fn for_probe(mut self) -> Self {
+        self.retry_connections = false;
+        self
     }
 
     fn jitter(&self) -> u64 {
@@ -247,6 +255,7 @@ impl ModelExecutor for RetryingExecutor {
             }
             let error = match self.inner.complete(request, cancel).and_then(prime_stream) {
                 Ok(stream) => return Ok(stream),
+                Err(e @ ModelError::Unreachable(_)) if !self.retry_connections => return Err(e),
                 Err(e) => e,
             };
             let now = self.clock.now_ms();

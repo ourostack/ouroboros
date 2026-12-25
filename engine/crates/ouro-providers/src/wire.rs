@@ -357,7 +357,10 @@ pub fn map_http_error_at(
 }
 
 pub fn map_transport_error(e: TransportError) -> ModelError {
-    ModelError::Unavailable(e.to_string())
+    match e {
+        TransportError::Connect(_) => ModelError::Unreachable(e.to_string()),
+        _ => ModelError::Unavailable(e.to_string()),
+    }
 }
 
 /// Sends and returns the (unread) response for 2xx; maps everything else to an error.

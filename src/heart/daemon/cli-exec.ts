@@ -7412,6 +7412,8 @@ async function refreshOnV2(agent: string, deps: OuroCliDeps): Promise<string> {
 async function testOnV2(agent: string, { lane, provider }: { lane?: ProviderLane; provider?: AgentProvider }, deps: OuroCliDeps): Promise<string> {
   if (provider && !V2_PROVIDERS.includes(provider)) throw notOnV2(agent, provider)
   const args = ["--test", ...(lane ? ["--lane", lane] : []), ...(provider ? ["--provider", provider] : [])]
+  const what = lane ? `the ${lane} lane` : provider ? `access to ${provider}` : "both lanes' models"
+  deps.writeStderr?.(`${agent}: checking ${what}...`)
   return runOnV2(agent, "models", args, "its models weren't tested", deps)
 }
 
@@ -7582,14 +7584,18 @@ async function executeRepair(
   }
 
   else {
-    const reports = await Promise.all(v1Agents.map((agent) => readinessReportForAgent(agent, repairDeps)))
+    const reports = await Promise.all(v1Agents.map((agent) => {
+      deps.writeStderr?.(`${agent}: checking setup and provider access...`)
+      return readinessReportForAgent(agent, repairDeps)
+    }))
     for (const report of reports) {
       if (report.ok) {
         repairDeps.writeStdout(`${report.agent}: ready`)
       }
     }
+    const promptInput = canAskPerson(deps) ? deps.promptInput : undefined
     await runGuidedReadinessRepair(reports, {
-      promptInput: deps.promptInput,
+      promptInput,
       writeStdout: repairDeps.writeStdout,
       runRepairAction: async (agentName, action) => executeReadinessRepairAction(agentName, action, repairDeps),
       isTTY: deps.isTTY ?? process.stdout.isTTY === true,
@@ -7598,9 +7604,11 @@ async function executeRepair(
     for (const why of v2.skipped) repairDeps.writeStdout(why)
     // Last, so ouro-v2 not being installed doesn't keep the v1 agents from being repaired.
     const failed: number[] = []
+    if (!promptInput && reports.some((report) => !report.ok)) failed.push(3)
     for (const agent of v2.repair) {
       const { name, bundleRoot } = agent
       if (v2.repair.length + v1Agents.length > 1) repairDeps.writeStdout(`${name}:`)
+      deps.writeStderr?.(`${name}: repairing setup and checking models and senses...`)
       const line = v2RepairLine(bundleRoot)
       /* v8 ignore next -- production default: tests stand in for ouro-v2 @preserve */
       const exitCode = await (deps.runV2Command ?? runV2Command)("doctor", line)
