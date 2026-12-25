@@ -623,12 +623,12 @@ const COMMANDS: &[Command] = &[
             Flag::bool_opt("resume", "Resume outbound notices across senses"),
             Flag::enum_opt(
                 "connect",
-                &["telegram", "imessage", "teams", "a2a", "mail"],
-                "Set up a channel and restart the agent to take it (telegram: the bot's token on stdin; imessage: BlueBubbles' password on stdin, with --listen; teams: the bot's client secret on stdin, with --listen, --app-id and --allowed-tenant; a2a: with --listen; mail: the mail service's token on stdin, with --listen)",
+                &["telegram", "imessage", "teams", "a2a", "mail", "voice"],
+                "Set up a channel and restart the agent to take it (telegram: the bot's token on stdin; imessage: BlueBubbles' password on stdin, with --listen; teams: the bot's client secret on stdin, with --listen, --app-id and --allowed-tenant; a2a: with --listen; mail: the mail service's token on stdin, with --listen; voice: the Twilio auth token and OpenAI key as JSON on stdin, with --listen)",
             ),
             Flag::str_opt(
                 "listen",
-                "With --connect a2a, imessage, teams or mail: the address and port on this Mac to listen on",
+                "With --connect a2a, imessage, teams, mail or voice: the address and port on this Mac to listen on",
             ),
             Flag::str_opt(
                 "server-url",
@@ -644,11 +644,23 @@ const COMMANDS: &[Command] = &[
             ),
             Flag::str_opt(
                 "public-url",
-                "With --connect a2a or teams: the https address that leads there from other machines (default for a2a: the one it has, or this Mac only)",
+                "With --connect a2a, teams or voice: the https address that leads there from other machines (default: the one it has; a2a without one is for this Mac only)",
             ),
             Flag::str_opt(
                 "may-write",
                 "With --connect mail: the addresses and domains the agent may write to, with spaces between, in place of the ones it has; `nobody` for none",
+            ),
+            Flag::str_opt(
+                "account-sid",
+                "With --connect voice: the Twilio Account SID (default: the one it has)",
+            ),
+            Flag::str_opt(
+                "number",
+                "With --connect voice: which of the account's numbers people call (default: the one it has, or the only free one)",
+            ),
+            Flag::str_opt(
+                "voice",
+                "With --connect voice: the OpenAI voice it speaks with (default: the one it has, or cedar)",
             ),
             Flag::bool_opt(
                 "rotate-missing-mail-keys",
@@ -5071,6 +5083,7 @@ fn execute(
                     "may-write",
                     "rotate-missing-mail-keys",
                 ],
+                Some("voice") => &["listen", "public-url", "account-sid", "number", "voice"],
                 _ => &[],
             };
             let mut given = [
@@ -5081,6 +5094,9 @@ fn execute(
                 "allowed-tenant",
                 "may-write",
                 "rotate-missing-mail-keys",
+                "account-sid",
+                "number",
+                "voice",
             ]
             .into_iter()
             .filter(|f| has(p, f));
@@ -5153,6 +5169,25 @@ fn execute(
                         rotate: has(p, "rotate-missing-mail-keys"),
                     };
                     return Ok(sense_connect::mail(&daemon, given, &mail));
+                }
+                if flag(p, "connect") == Some("voice") {
+                    let Some(listen) = flag(p, "listen") else {
+                        return Err(Usage {
+                            thing: "--listen".into(),
+                            problem: "voice needs the address on this Mac to listen on".into(),
+                            fix: "run `ouro connect voice`, which chooses one".into(),
+                            valid: vec![],
+                        });
+                    };
+                    let given = read_bounded_stdin(stdin);
+                    let line = sense_connect::Line {
+                        account: flag(p, "account-sid"),
+                        listen,
+                        public: flag(p, "public-url"),
+                        number: flag(p, "number"),
+                        voice: flag(p, "voice"),
+                    };
+                    return Ok(sense_connect::voice(&daemon, given, &line));
                 }
                 return Ok(sense_connect::telegram(&daemon, read_bounded_stdin(stdin)));
             }

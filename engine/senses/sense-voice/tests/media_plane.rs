@@ -537,7 +537,7 @@ fn credentials_are_checked_against_twilio_and_openai_before_the_sense_takes_call
         panic!("a wrong Twilio token must be rejected");
     };
     assert!(why.starts_with("Twilio rejected"), "{why}");
-    assert!(why.contains("voice.twilioAuthToken"), "{why}");
+    assert!(why.contains("auth token (HTTP 401)"), "{why}");
 
     let closed = TcpListener::bind("127.0.0.1:0")
         .unwrap()

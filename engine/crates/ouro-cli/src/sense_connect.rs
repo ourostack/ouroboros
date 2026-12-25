@@ -3,6 +3,7 @@
 //! iMessage gets BlueBubbles' password, and a new one replaces the old one.
 //! Mail gets the mail service's token, and keeps each key that opens the mailbox.
 //! Teams gets a bot's app ID and client secret, and a new secret replaces the old one.
+//! Voice gets a Twilio number, and a new token or OpenAI key replaces the old one.
 //! A2A gets an address other agents can write to, and running it again can change that address.
 
 use crate::ax::{AxRef, OutcomeBuilder, OutcomeState, Postcondition};
@@ -26,6 +27,8 @@ use std::time::{Duration, Instant};
 
 mod mail;
 pub(crate) use mail::{Mail, mail};
+mod voice;
+pub(crate) use voice::{Line, voice};
 
 const TELEGRAM: &str = "https://api.telegram.org";
 /// Where the bot's token is in the keychain; `sense-telegram` looks there.
@@ -209,9 +212,12 @@ fn set_up(
         api: match channel.id {
             "teams" => MICROSOFT,
             "mail" => mail::SERVICE,
+            "voice" => voice::SERVICE,
             _ => TELEGRAM,
         },
+        openai: voice::OPENAI,
         proves: &teams_endpoint::prove,
+        rings: &voice::rings,
         agents_dir: &launchd::agents_dir(),
         bin: &bin,
         agent,
@@ -257,9 +263,12 @@ struct Connect<'a> {
     card: &'a dyn Fn(&str) -> Option<Value>,
     /// Whether an address leads to a sense, by its health and the bot it serves.
     proves: &'a dyn Fn(&str, &str, &str) -> Result<(), Unready>,
+    /// Whether an address leads to the sense that holds a Twilio token.
+    rings: &'a dyn Fn(&str, SocketAddr, &str) -> Result<(), String>,
     run: Runner<'a>,
     keychain: &'a dyn KeychainBackend,
     api: &'a str,
+    openai: &'a str,
     agents_dir: &'a Path,
     /// The folder the programs are installed in.
     bin: &'a Path,
@@ -1062,13 +1071,17 @@ impl Connect<'_> {
 
     /// Another agent's job for this channel that listens on `port`, whether or not it runs now.
     fn job_on(&self, port: u16) -> Option<PathBuf> {
+        let port = format!(":{port}");
+        self.job_with("--listen", |at| at.ends_with(&port))
+    }
+
+    /// Another agent's job for this channel that has `option` with a value like this.
+    fn job_with(&self, option: &str, like: impl Fn(&str) -> bool) -> Option<PathBuf> {
         let program = format!("sense-{}", self.channel.id);
-        let listens = |plist: &PathBuf| {
+        let has = |plist: &PathBuf| {
             let job = self.options_of(plist);
             job.iter().any(|a| a.ends_with(&program))
-                && job
-                    .windows(2)
-                    .any(|w| w[0] == "--listen" && w[1].ends_with(&format!(":{port}")))
+                && job.windows(2).any(|w| w[0] == option && like(&w[1]))
         };
         let files = std::fs::read_dir(self.agents_dir).into_iter().flatten();
         files
@@ -1076,7 +1089,7 @@ impl Connect<'_> {
             .map(|file| file.path())
             .filter(|path| path.extension().is_some_and(|e| e == "plist"))
             .filter(|path| *path != self.plist())
-            .find(listens)
+            .find(has)
     }
 
     fn options_of(&self, plist: &Path) -> Vec<String> {
@@ -1248,8 +1261,12 @@ impl Connect<'_> {
     }
 
     fn stuck(&self, problem: &str) -> Stop {
+        let what = match self.channel.id {
+            "voice" => "calls",
+            _ => "messages",
+        };
         (
-            format!("everything is set up, and messages do not get in: {problem}"),
+            format!("everything is set up, and {what} do not get in: {problem}"),
             format!(
                 "{}, read {} for what it says, then run this again",
                 self.channel.stuck,
@@ -1492,6 +1509,7 @@ mod tests {
     use std::sync::{Arc, Mutex};
 
     mod mail;
+    mod voice;
 
     const TOKEN: &str = "123456:ABC-def_1";
 
@@ -1564,6 +1582,7 @@ mod tests {
                 "bin/sense-a2a",
                 "bin/sense-teams",
                 "bin/sense-mail",
+                "bin/sense-voice",
             ] {
                 std::fs::write(dir.path().join(program), "").unwrap();
             }
@@ -1715,8 +1734,13 @@ mod tests {
                     }
                 },
                 run: &|program, args| self.run(program, args),
+                rings: &|url, _, _| {
+                    self.calls.borrow_mut().push(format!("ring {url}"));
+                    self.tunnel.then_some(()).ok_or("no connection".into())
+                },
                 keychain: &self.keychain,
                 api: &self.api,
+                openai: &self.api,
                 agents_dir: &self.dir.path().join("agents"),
                 bin: &self.dir.path().join("bin"),
                 agent: "ada",
@@ -1765,6 +1789,9 @@ mod tests {
             assert_eq!(self.saved(), None);
             assert_eq!(self.webhook_secret(), None);
             assert_eq!(self.app_secret(), None);
+            for item in ["senses/voice-twilio", "senses/voice-openai"] {
+                assert_eq!(self.kept(item), None);
+            }
             assert!(self.restarts.borrow().is_empty());
             let calls = self.calls.borrow();
             assert!(!calls.iter().any(|c| c.contains("bootstrap")), "{calls:?}");

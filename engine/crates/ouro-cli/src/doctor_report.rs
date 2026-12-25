@@ -146,7 +146,8 @@ pub(crate) fn report(daemon: &Daemon, agent: &str, probe: bool) -> Value {
             "answered_ms": p.answered.as_ref().ok(),
         })).collect::<Vec<_>>()});
         if let Some((_, client)) = crate::live_client_for(daemon.bundle().root()) {
-            probe_senses(&mut data, |id| client.ask_sense(id, "probe"));
+            let word = agent_word(daemon.bundle().root());
+            probe_senses(&mut data, &word, |id| client.ask_sense(id, "probe"));
         }
     }
     let here = ouro_core::turn::read_local_machine_id();
@@ -654,7 +655,7 @@ fn login_custody() -> Option<Diagnostic> {
 /// [`probe_senses`] for one sense alone.
 pub(crate) fn probe_sense(data: &mut Value, bundle_root: &std::path::Path, sense: &str) {
     if let Some((_, client)) = crate::live_client_for(bundle_root) {
-        probe_senses(data, |id| match id == sense {
+        probe_senses(data, &agent_word(bundle_root), |id| match id == sense {
             true => client.ask_sense(id, "probe"),
             false => Err("not asked for".into()),
         });
@@ -663,8 +664,9 @@ pub(crate) fn probe_sense(data: &mut Value, bundle_root: &std::path::Path, sense
 
 /// Asks each green sense for its live round trip (`sense.probe`; a Teams bot credential
 /// refresh, for one) and adds the answer to its line; one that fails turns it red. A sense with
-/// no round trip keeps its line as it was.
-fn probe_senses(data: &mut Value, probe: impl Fn(&str) -> Result<Value, String>) {
+/// no round trip keeps its line as it was. `word` is the name `ouro --agent` takes for this agent,
+/// which a sense doesn't know: its fix has `--agent <agent>` where the name goes.
+fn probe_senses(data: &mut Value, word: &str, probe: impl Fn(&str) -> Result<Value, String>) {
     let Some(senses) = data["senses"].as_array_mut() else {
         return;
     };
@@ -697,7 +699,7 @@ fn probe_senses(data: &mut Value, probe: impl Fn(&str) -> Result<Value, String>)
                 "run `ouro-v2 doctor --fix`, which asks the sense to repair its own wiring; if it stays red, check the credential file its launchd job names and its service's status",
             ));
             s["says"] = json!(format!("its live round trip failed: {error}"));
-            s["fix"] = json!(fix);
+            s["fix"] = json!(fix.replace("--agent <agent>", &format!("--agent {word}")));
             if s["ok"] == true {
                 s["code"] = json!("sense_probe_failed");
             }
@@ -2741,12 +2743,16 @@ mod tests {
             {"sense": "a2a", "ok": true, "says": "connected"},
             {"sense": "voice", "ok": true, "says": "connected"},
             {"sense": "sms", "ok": false, "says": "disconnected"},
+            {"sense": "phone", "ok": true, "says": "connected"},
         ]);
-        probe_senses(&mut d, |id| match id {
+        probe_senses(&mut d, "'my agent'", |id| match id {
             "teams" => Ok(json!({"ok": true, "says": "bot credential refreshed OK"})),
             "mail" => Ok(json!({"ok": true, "says": null})),
             "voice" => Err("404 from an older daemon".into()),
             "a2a" => Ok(json!({"ok": false, "error": "relay refused"})),
+            "phone" => Ok(
+                json!({"ok": false, "error": "no answer. Fix: run `ouro connect voice --agent <agent>`"}),
+            ),
             other => panic!("{other} is red; it isn't probed"),
         });
         let printed = render("a", &lines(&d));
@@ -2760,6 +2766,8 @@ mod tests {
             "{printed:?}"
         );
         assert_eq!(printed[4], "  voice   green  connected");
+        let fix = "run `ouro connect voice --agent 'my agent'`";
+        assert_eq!(d["senses"][5]["fix"], fix);
         assert_eq!(d["ok"], json!(false));
     }
 
@@ -2791,7 +2799,7 @@ mod tests {
         };
         let mut d = data();
         d["senses"] = json!([red("imessage"), red("teams")]);
-        probe_senses(&mut d, |id| match id {
+        probe_senses(&mut d, "'my agent'", |id| match id {
             "imessage" => Ok(
                 json!({"ok": false, "error": "iMessage is signed out on bot. Fix: sign in there"}),
             ),

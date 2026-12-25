@@ -103,7 +103,7 @@ impl Mac {
         (state, said)
     }
 
-    fn kept(&self, account: &str) -> Option<String> {
+    pub(super) fn kept(&self, account: &str) -> Option<String> {
         self.keychain.get("ouroboros-v2.ada", account).unwrap()
     }
 

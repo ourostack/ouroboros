@@ -1133,7 +1133,7 @@ const V1_ONLY: Partial<Record<OuroCliCommand["kind"], { why: string; run?: strin
   "mailbox.handle.set": { why: "which takes a person's answer in any chat linked to their friend record. Find the record, then add the handle with ouro friend link.", run: "friend list" },
   "voice.join": NO_LOCAL_AUDIO,
   "voice.leave": NO_LOCAL_AUDIO,
-  "voice.status": NO_LOCAL_AUDIO,
+  "voice.status": { why: "whose voice is phone calls. This checks its number and keys.", run: "connect voice" },
   "a2a.serve": { why: "which serves other agents itself once that is set up.", run: "connect a2a" },
   "a2a.escalation": NO_GRANTS,
   "a2a.delegatedCommands": NO_GRANTS,
@@ -6811,7 +6811,7 @@ async function executeConnectWorkbench(agent: string, deps: OuroCliDeps): Promis
 }
 
 /** Why `ouro connect` changed nothing for an agent on ouro-v2. */
-export function connectRefusal(code: "runs-on-v2" | "v1-only-flag" | "a2a-key-unsettled" | "v1-vault-unread" | "search-key-refused" | "sense-not-set-up" | "sense-not-working", message: string): Error {
+export function connectRefusal(code: "runs-on-v2" | "v1-only-flag" | "a2a-key-unsettled" | "v1-vault-unread" | "phone-secret-unclear" | "search-key-refused" | "sense-not-set-up" | "sense-not-working", message: string): Error {
   return Object.assign(new Error(message), { code })
 }
 
@@ -6820,7 +6820,7 @@ async function executeConnect(
   deps: OuroCliDeps,
 ): Promise<string> {
   if (runsOnV2(command.agent, deps)) return (await import("./connect-v2")).connectOnV2(command, deps)
-  const onlyV2 = command.apiKeyFile !== undefined ? "--api-key-file" : command.serverUrl !== undefined ? "--server-url" : command.appId !== undefined ? "--app-id" : command.tenant !== undefined ? "--tenant" : command.mayWrite !== undefined ? "--may-write" : command.target === "a2a" ? undefined : command.port !== undefined ? "--port" : command.a2aPublicUrl !== undefined ? "--public-url" : undefined
+  const onlyV2 = command.apiKeyFile !== undefined ? "--api-key-file" : command.serverUrl !== undefined ? "--server-url" : command.appId !== undefined ? "--app-id" : command.tenant !== undefined ? "--tenant" : command.mayWrite !== undefined ? "--may-write" : command.accountSid !== undefined ? "--account-sid" : command.number !== undefined ? "--number" : command.voice !== undefined ? "--voice" : command.target === "a2a" ? undefined : command.port !== undefined ? "--port" : command.a2aPublicUrl !== undefined ? "--public-url" : undefined
   if (onlyV2) {
     throw Object.assign(new Error(`${onlyV2} works only for agents that run on ouro-v2, and ${command.agent} runs on v1. Without it, run: ouro connect ${command.target} --agent ${shellArg(command.agent)}`), { code: "usage" })
   }

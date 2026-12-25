@@ -103,7 +103,7 @@ pub fn verify_credentials(cfg: &BridgeConfig) -> Result<(), CredentialProblem> {
     check(
         ureq::get(&twilio_url(cfg, ".json")).set("Authorization", &twilio_basic_auth(cfg)),
         "Twilio",
-        "the Twilio account SID and auth token (vault runtime/config voice.twilioAccountSid, voice.twilioAuthToken)",
+        "the Twilio account SID and auth token",
     )?;
     let model = format!(
         "{}/v1/models/{}",
@@ -114,7 +114,7 @@ pub fn verify_credentials(cfg: &BridgeConfig) -> Result<(), CredentialProblem> {
         ureq::get(&model).set("Authorization", &format!("Bearer {}", cfg.openai_api_key)),
         "OpenAI",
         &format!(
-            "the OpenAI API key's access to model {} (vault runtime/config voice.openaiRealtimeApiKey)",
+            "the OpenAI API key's access to model {}",
             cfg.realtime_model
         ),
     )

@@ -331,7 +331,7 @@ impl Connect<'_> {
     }
 
     /// Saves a secret and checks that the keychain gives it back.
-    fn save(&self, service: &str, account: &str, secret: &str) -> Result<(), String> {
+    pub(super) fn save(&self, service: &str, account: &str, secret: &str) -> Result<(), String> {
         let written = secret.len() + secret.bytes().filter(|b| b"\\\"".contains(b)).count();
         if written > LONGEST {
             return Err(format!("{account} is too long for the login keychain"));

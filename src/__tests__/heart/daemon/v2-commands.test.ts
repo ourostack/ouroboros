@@ -14,7 +14,7 @@ import { guardInvocation } from "../../../repertoire/guardrails"
 const V2_COMMANDS = DECLARED.filter((command) => command.v2)
 
 /** What a launchd job, a test, a one-off credential or `ouro connect` passes: ouro leaves these to `ouro-v2` itself. */
-const ONLY_OURO_V2 = ["connect", "replacing", "synthetic", "credential-stdin", "credential-file", "allow-env", "listen", "public-url", "server-url", "sense", "app-id", "allowed-tenant", "may-write", "rotate-missing-mail-keys"]
+const ONLY_OURO_V2 = ["connect", "replacing", "synthetic", "credential-stdin", "credential-file", "allow-env", "listen", "public-url", "server-url", "sense", "app-id", "allowed-tenant", "may-write", "rotate-missing-mail-keys", "account-sid", "number", "voice"]
 
 const roots: string[] = []
 const LANES = { version: 2, enabled: true, outward: { provider: "anthropic", model: "m" }, inner: { provider: "anthropic", model: "m" } }
@@ -585,7 +585,7 @@ describe("commands that find the agent, and v1's own ones asked of an agent on o
   it.each([
     [["voice", "join", "--mode", "conversation", "--why", "Ari asked me to"], null],
     [["voice", "leave", "--why", "Ari asked me to"], null],
-    [["voice", "status"], null],
+    [["voice", "status"], "ouro connect voice --agent slugger"],
     [["presence", "join"], "ouro doctor --agent slugger"],
     [["presence", "handoff", "teams", "mini"], "ouro doctor --agent slugger"],
     [["presence", "status"], "ouro doctor --agent slugger"],
