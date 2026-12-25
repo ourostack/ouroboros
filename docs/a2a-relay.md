@@ -72,9 +72,9 @@ Afterwards the old DID still works as an address: a task, a watch or a message a
 
 On a new machine the agent has its bundle, but not its key. When its vault opens there, the old key comes back from it and nothing changes for its peers. When the vault doesn't open because its unlock is gone too, a [buddy](auth-and-providers.md) that keeps the unlock can only seal it to a key the agent has:
 
-1. `sense-a2a identity --agent-name <agent> --replace-lost-key <bundle>` gives the agent a new key and publishes the new DID. The bundle keeps the old DID as `lostDid`. It refuses while this machine still has a key.
+1. `sense-a2a identity --agent-name <agent> --replace-lost-key <bundle>` gives the agent a new key and publishes the new DID. The bundle keeps the old DID as `lostDid`. A key file that came along but was encrypted to the old machine is moved aside. It refuses while this machine has a key that opens.
 2. The buddy runs `ouro vault escrow --agent <buddy>`, then the agent runs `ouro vault unlock --agent <agent> --from-escrow <buddy>`.
-3. The agent's A2A sense tries the vault each minute. Once it opens, the old key from the vault signs the handoff, and peers follow as above. An agent on a relay joins it again with a new invite.
+3. The agent's A2A sense tries the vault each minute. Once it opens, the old key from the vault signs the handoff, and peers follow as above. Peers on a relay are told once the relay answers, and the agent joins that relay again with a new invite.
 
 A vault that opens but has no copy of the old key can't help: the sense says so and starts, and each peer has to be linked again.
 
