@@ -34,9 +34,10 @@ use child_registry::{ChildRegistry, ended};
 use ouro_arc::{
     ArcStore, AttemptOutcome, DEFAULT_QUERY_MAX_BYTES, DEFAULT_QUERY_MAX_ROWS, KIND_CARES,
     KIND_EPISODES, KIND_OBLIGATIONS, KIND_OBLIGATIONS_INNER, MAX_QUERY_BYTES_CAP,
-    MAX_QUERY_ROWS_CAP, Mark, Moment, MomentKind, QueryOptions, SideEffectAttempt, Span,
-    TABLES_IN_WORDS, TableLookupFilter, dated_lines, day_from_ms, format_iso8601_utc,
-    inspect_db_stats, query_readonly_sql, query_readonly_table, record_file_ms, record_time_ms,
+    MAX_QUERY_ROWS_CAP, Mark, Moment, MomentKind, QUERYABLE_TABLES, QueryOptions,
+    SideEffectAttempt, Span, TABLES_IN_WORDS, TableLookupFilter, dated_lines, day_from_ms,
+    format_iso8601_utc, inspect_db_stats, query_readonly_sql, query_readonly_table, record_file_ms,
+    record_time_ms,
 };
 use ouro_core::hooks::Hooks;
 use ouro_core::policy::{MemoryApprovalStore, PolicyEngine};
@@ -1901,12 +1902,12 @@ impl ToolExecutor for DaemonTools {
             .with_effect(Effect::Read, false),
             ToolDescriptor::new(
                 "arc_query",
-                format!("Look something up in your own memory, `state/ouro.db`, read-only: a `SELECT` or `WITH ... SELECT` in `sql`, or whole rows of one `table`. To search by words instead, use `recall_memory`. The tables and their columns: {}. Fields inside the JSON in `body`, `payload` and `receipt` work as columns too, and so do names like `ts`, `sense`, `session_id` and `text`: `SELECT status, content FROM obligations` (what you promised), `SELECT received_at, sense, conversation_id, text FROM inbound_journal` (what people wrote to you), `SELECT created_at, sense, conversation_id, text FROM side_effect_journal WHERE kind = 'sense.outbound'` (what you sent). `read_as` in the answer says what each such name was read from. `*_ms` columns are epoch milliseconds; the same name without `_ms` is UTC ISO text. Secrets are redacted. You get 100 rows or 64 KiB by default, at most 500 rows or 128 KiB. Before you say what state an app is in, look it up: its App Store state is in the newest `flight_events` rows whose `body` holds `appstore <app> appStoreVersion`, and its TestFlight builds in those holding `appstore <app> build`.", *TABLES_IN_WORDS),
+                "Look something up in your own memory, `state/ouro.db`, read-only and with secrets redacted. Fields inside a row's JSON work as columns, and so do names like `ts`, `sense` and `session_id`: `SELECT received_at, sense, text FROM inbound_journal`. `read_as` says what each was read from. To search by words, use `recall_memory`. Before you say what state an app is in, look it up: its App Store state is in the newest `flight_events` rows whose `body` holds `appstore <app> appStoreVersion`, and its TestFlight builds in those holding `appstore <app> build`.",
                 json!({
                     "type": "object",
                     "properties": {
                         "sql": {"type": "string", "description": "Single read-only SQL statement (`SELECT`, `WITH ... SELECT`, `EXPLAIN QUERY PLAN SELECT`, or allowlisted `PRAGMA`). Mutually exclusive with `table`."},
-                        "table": {"type": "string", "description": "A table to read whole rows from. Mutually exclusive with `sql`."},
+                        "table": {"type": "string", "description": format!("A table to read whole rows from: {}. `inbound_journal` is what people wrote to you, `side_effect_journal` what you sent, `obligations` what you promised. Mutually exclusive with `sql`.", QUERYABLE_TABLES.join(", "))},
                         "id": {"type": "string", "description": "With `table`: only the row with this id."},
                         "lane": {"type": "string", "enum": ["outward", "inner"], "description": "With `table`: only rows in this lane (`obligations`)."},
                         "kind": {"type": "string", "description": "With `table`: only rows of this kind."},
