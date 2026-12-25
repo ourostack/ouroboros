@@ -865,15 +865,30 @@ fn asked_with(
     Ok(SignedIn::new(provider, creds, &lookup, ctx, |settings| settings)?.listing())
 }
 
+/// What doctor's check of the agent's Copilot sign-ins found.
+#[derive(Default)]
+pub struct CheckedSignIns {
+    /// How GitHub took each of the two, or `None` with fewer.
+    pub both: Option<Vec<Value>>,
+    /// When each personal access token among them ends, for an agent with one too.
+    pub ends: Vec<Value>,
+}
+
 /// Has GitHub list its models for each of the agent's two Copilot sign-ins, so that one it no
-/// longer takes shows before a turn needs it ([`CredentialManager::sign_ins`]). `None` with fewer
-/// than two.
-pub fn check_sign_ins(creds: &Arc<CredentialManager>, ctx: &BuildContext) -> Option<Vec<Value>> {
-    let signed_in = asked_with("github-copilot", creds, ctx).ok()?;
-    signed_in.check_both(|settings| {
+/// longer takes shows before a turn needs it ([`CredentialManager::sign_ins`]), and asks when each
+/// ends.
+pub fn check_sign_ins(creds: &Arc<CredentialManager>, ctx: &BuildContext) -> CheckedSignIns {
+    let Ok(signed_in) = asked_with("github-copilot", creds, ctx) else {
+        return CheckedSignIns::default();
+    };
+    let both = signed_in.check_both(|settings| {
         model_catalog(settings.clone(), ctx)?.offered()?;
         Ok(())
-    })
+    });
+    CheckedSignIns {
+        both,
+        ends: signed_in.ends(ctx.transport.as_ref()),
+    }
 }
 
 /// One finding per model of `agent`'s that didn't answer, naming each lane that uses it. `agent` is

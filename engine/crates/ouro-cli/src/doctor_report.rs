@@ -295,12 +295,22 @@ pub(super) fn report_with(
     let checked = daemon.check_sign_ins();
     let here = daemon.credentials().sign_ins(daemon.clock().now_ms());
     let running = status.as_ref().map(|s| &s["sign_ins"]);
-    if let Some(sign_ins) = copilot_sign_ins(checked.as_deref(), &here, running, &folder) {
+    if let Some(sign_ins) = copilot_sign_ins(checked.both.as_deref(), &here, running, &folder) {
         if copilot_lines(&sign_ins).iter().any(|line| !line.ok) {
             data["ok"] = json!(false);
         }
         data["copilot_sign_ins"] = sign_ins;
     }
+    let mut ends = checked.ends;
+    for end in &mut ends {
+        let left = |at: u64| at.saturating_sub(daemon.clock().now_ms());
+        end["left_ms"] = json!(end["ends_ms"].as_u64().map(left));
+        end["agent"] = json!(folder);
+    }
+    if ends.iter().any(|end| !sign_in_end_line(end).ok) {
+        data["ok"] = json!(false);
+    }
+    data["sign_in_ends"] = json!(ends);
     if data["build"]["ok"] == json!(false) {
         data["ok"] = json!(false);
     }
@@ -1005,6 +1015,47 @@ fn copilot_lines(sign_ins: &Value) -> Vec<Line> {
         lines.push(Line::green("copilot", says));
     }
     lines
+}
+
+// 14 days: second-sign-in lane 2026-12-25, about half of the 30 days GitHub gives a token by
+// default, so there is time to make another; guess.
+const SIGN_IN_ENDS_SOON_MS: u64 = 14 * 24 * 60 * 60_000;
+
+/// When a sign-in that is a personal access token ends. Red well before, since it then stops.
+fn sign_in_end_line(end: &Value) -> Line {
+    let name = text(&end["credential"]);
+    let left = end["left_ms"].as_u64();
+    let ok = left.is_none_or(|left| left > SIGN_IN_ENDS_SOON_MS);
+    let date = end["ends_ms"]
+        .as_i64()
+        .and_then(|ms| jiff::Timestamp::from_millisecond(ms).ok());
+    let says = match date.zip(left) {
+        Some((date, left)) => format!(
+            "the `{name}` token ends on {} UTC, in {}",
+            date.strftime("%Y-%m-%d %H:%M"),
+            imessage_health::age_text(left)
+        ),
+        None => format!(
+            "can't tell when the `{name}` token ends: {}",
+            text(&end["unknown"])
+        ),
+    };
+    Line {
+        area: "copilot".into(),
+        ok,
+        says,
+        fix: (!ok).then(|| {
+            let agent = shell_word(&text(&end["agent"]));
+            format!(
+                "replace it before then: {}. If the new one is a personal access token, choose its expiry yourself",
+                ouro_daemon::providers::sign_in(&agent, &name)
+            )
+        }),
+        actor: (!ok).then(|| "agent-runnable".into()),
+        problem: Some(format!("sign_in_ends {name}")),
+        unread: left.is_none(),
+        ..Line::default()
+    }
 }
 
 /// One line per turn whose client has gone: how long it has run and when it last made progress.
@@ -2085,6 +2136,8 @@ pub(crate) fn lines(data: &Value) -> Vec<Line> {
     let waits = data["credential_waits"].as_array().unwrap_or(&empty);
     out.extend(waits.iter().map(credential_wait_line));
     out.extend(copilot_lines(&data["copilot_sign_ins"]));
+    let ends = data["sign_in_ends"].as_array().unwrap_or(&empty);
+    out.extend(ends.iter().map(sign_in_end_line));
 
     // A send with no receipt is already red on its sense's line; one problem, one red line.
     let sends_on_a_sense = sense_codes.contains(&"sense_sends_unconfirmed");
@@ -2808,6 +2861,41 @@ mod tests {
         );
         let sign_in = "`ouro auth --agent keeper --provider github-copilot`";
         assert_eq!(line.fix.unwrap(), format!("sign in again: {sign_in}"));
+    }
+
+    #[test]
+    fn a_token_that_ends_soon_is_red_well_before_it_does() {
+        const DAY: u64 = 24 * 60 * 60_000;
+        // 2027-01-20 08:00 UTC.
+        let line = |left: Option<u64>| {
+            sign_in_end_line(&json!({
+                "credential": SECOND_COPILOT, "agent": "keeper", "left_ms": left,
+                "ends_ms": left.map(|_| 1_800_432_000_000u64),
+                "unknown": left.is_none().then_some("GitHub gave no end date"),
+            }))
+        };
+        let far = line(Some(26 * DAY));
+        assert!(far.ok && !far.unread && far.fix.is_none());
+        assert!(
+            far.says.contains("ends on 2027-01-20 08:00 UTC, in 26 d"),
+            "{}",
+            far.says
+        );
+        let soon = line(Some(13 * DAY));
+        assert!(!soon.ok);
+        let fix = soon.fix.unwrap();
+        assert!(fix.contains("--second --credential-stdin`") && fix.contains("choose its expiry"));
+        assert_eq!(
+            soon.problem.unwrap(),
+            format!("sign_in_ends {SECOND_COPILOT}")
+        );
+        let unknown = line(None);
+        assert!(unknown.ok && unknown.unread);
+        assert!(
+            unknown.says.starts_with("can't tell when"),
+            "{}",
+            unknown.says
+        );
     }
 
     #[test]

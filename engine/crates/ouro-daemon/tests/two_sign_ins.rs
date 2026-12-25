@@ -6,7 +6,7 @@ use ouro_core::{
     CancelToken, Clock, ManualClock, Message, ModelError, ModelEvent, ModelExecutor, ModelRequest,
 };
 use ouro_daemon::credentials::{CredentialLookup, CredentialManager, SECOND_COPILOT};
-use ouro_daemon::providers::{build_lane_executor, check_sign_ins};
+use ouro_daemon::providers::{CheckedSignIns, build_lane_executor, check_sign_ins};
 use ouro_daemon::{MemoryKeychain, VaultSecretBackend};
 use ouro_mind::{Bundle, LaneName};
 use ouro_providers::{
@@ -55,6 +55,8 @@ struct GitHub {
     takes: Mutex<BTreeMap<&'static str, Takes>>,
     /// Which token asked for a model, in order.
     calls: Mutex<Vec<&'static str>>,
+    /// The end date sent with an answer about the rate limits, or how that request fails.
+    end: Mutex<Option<Result<&'static str, u16>>>,
     /// Holds every refused model call until as many have come.
     together: Option<Barrier>,
 }
@@ -87,6 +89,18 @@ impl HttpTransport for GitHub {
             let session = format!("session-{token}");
             let answer = json!({"token": session, "expires_at": 9_999_999_999u64});
             (takes.swap, FakeResponse::json(200, &answer))
+        } else if req.url == "https://api.github.com/rate_limit" {
+            assert_eq!(
+                token, SECOND,
+                "only a personal access token has an end date"
+            );
+            let mut fine = FakeResponse::json(200, &json!({}));
+            let end = *self.end.lock().unwrap();
+            if let Some(Ok(date)) = end {
+                let name = "GitHub-Authentication-Token-Expiration";
+                fine.headers.push((name.into(), date.into()));
+            }
+            (end.and_then(Result::err).map(|status| (status, "no")), fine)
         } else if req.url.ends_with("/models") {
             let model = json!({"id": "new-model", "supported_endpoints": ["/chat/completions"]});
             (
@@ -348,6 +362,10 @@ fn a_late_refusal_of_a_replaced_sign_in_says_nothing_about_the_new_one() {
 }
 
 fn check(agent: &Agent) -> Option<Vec<Value>> {
+    checked(agent).both
+}
+
+fn checked(agent: &Agent) -> CheckedSignIns {
     let ctx = BuildContext {
         transport: agent.github.clone(),
         clock: agent.clock.clone(),
@@ -423,6 +441,43 @@ fn a_spare_saved_as_the_first_is_told_as_one_sign_in() {
     let checked = check(&agent).unwrap();
     assert_eq!(checked[1]["same_token"], true);
     assert!(!json!(checked).to_string().contains(SECOND));
+}
+
+#[test]
+fn a_personal_access_token_says_when_it_ends() {
+    // The clock stands at 1970-01-01 00:16:40.
+    let ends = |agent: &Agent, said| {
+        *agent.github.end.lock().unwrap() = said;
+        checked(agent).ends
+    };
+    // As the only sign-in too.
+    for agent in [
+        two(),
+        holding(&[("github-copilot", SECOND)], GitHub::default()),
+    ] {
+        for date in ["1970-02-01 00:00:00 UTC", "1970-01-31 16:00:00 -0800"] {
+            let told = ends(&agent, Some(Ok(date)));
+            assert_eq!(told.len(), 1);
+            assert_eq!(told[0]["ends_ms"], 31 * 86_400_000u64, "{told:?}");
+        }
+    }
+    let agent = two();
+    for (said, why) in [
+        (None, "gave no end date"),
+        (Some(Ok("soon")), "couldn't be read"),
+        (Some(Ok("1970-01-01 00:17:40 UTC")), "it can be wrong"),
+        (Some(Err(503)), "503"),
+    ] {
+        let told = ends(&agent, said);
+        assert_eq!(told[0]["credential"], SECOND_COPILOT);
+        assert_eq!(told[0]["ends_ms"], Value::Null);
+        assert!(
+            told[0]["unknown"].as_str().unwrap().contains(why),
+            "{told:?}"
+        );
+    }
+    // One that GitHub refuses has a line for that.
+    assert!(ends(&agent, Some(Err(401))).is_empty());
 }
 
 /// Opens for the first sign-in only, as a vault that locks in between.

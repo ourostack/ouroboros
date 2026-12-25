@@ -1053,6 +1053,7 @@ name = "ouro-cli"
 version = "0.1.0"
 dependencies = [
  "base64",
+ "jiff",
  "ouro-arc",
  "ouro-core",
  "ouro-daemon",

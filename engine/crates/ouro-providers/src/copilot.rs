@@ -828,6 +828,39 @@ fn base_headers(c: &CopilotConfig, bearer: &str) -> Vec<(String, String)> {
     h
 }
 
+/// The end date GitHub's API gives for a GitHub token, as it writes it, or `None` when it gives none.
+/// Asks for the rate limits, which costs nothing
+/// (<https://docs.github.com/en/rest/rate-limit/rate-limit>), at the API that swaps the token. The
+/// header is documented for personal access tokens only
+/// (<https://github.blog/changelog/2021-07-26-expiration-options-for-personal-access-tokens/>).
+pub fn token_end(
+    config: &CopilotConfig,
+    transport: &dyn HttpTransport,
+) -> Result<Option<String>, ModelError> {
+    let CopilotAuth::GitHubToken {
+        github_token,
+        exchange_url,
+        ..
+    } = &config.auth
+    else {
+        return Ok(None);
+    };
+    let Some(api) = exchange_url.strip_suffix("/copilot_internal/v2/token") else {
+        return Ok(None);
+    };
+    let headers = vec![
+        ("authorization".into(), format!("token {github_token}")),
+        ("accept".into(), "application/json".into()),
+        ("user-agent".into(), config.user_agent.clone()),
+    ];
+    let answer = send_checked(
+        transport,
+        HttpRequest::get(&format!("{api}/rate_limit"), headers),
+    )?;
+    let end = answer.header("github-authentication-token-expiration");
+    Ok(end.map(str::to_string))
+}
+
 /// Whether Copilot said that this sign-in may not use it, rather than anything about the request.
 /// Those are a 401 and the two 403s GitHub Desktop tells apart by their text
 /// (<https://github.com/desktop/desktop/blob/development/app/src/lib/api.ts>, read 2026-12-25). Any
