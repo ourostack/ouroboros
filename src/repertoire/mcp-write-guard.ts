@@ -4,6 +4,8 @@
  *  - A replay identity (the host's replay gate, src/a2a/replay-harness.ts) never applies a change: every tool that declares a
  *    `dry_run` argument is forced to a dry run for it, so a gate case can never alter the live house.
  *  - A replay identity may not call a write tool that has no dry run at all (see REPLAY_REFUSED_WRITE_TOOLS).
+ *  - A reminder filed for a replay identity stays a rehearsal when it fires. Its turn runs as the agent itself, with no friend,
+ *    so the await it ticks says whose it is (2026-12-24: one filed in a rehearsal removed a real download nine minutes later).
  *  - Media trust rungs (spec R12): a friend may do everything that finds media and makes it available; some arguments are
  *    family-only. The rung is the caller's trust level, not its profile, so an agent peer gets the rung of its friend record.
  *    A family-only argument from a friend returns the policy result `{ result: "family_only", tool, argument }`.
@@ -12,6 +14,8 @@
 import { isReplayIdentity } from "../a2a/replay-harness"
 import { emitNervesEvent } from "../nerves/runtime"
 import type { ToolContext } from "./tools-base"
+import { awaitFiledFor } from "./tools-awaiting"
+import { getAgentRoot } from "../heart/identity"
 import { hasRelationshipRole } from "../heart/product/active"
 
 /** MCP tools whose applied writes are family-only, and which stamp the caller for their audit line. */
@@ -72,6 +76,13 @@ function callerFriend(ctx: ToolContext | undefined): { id: string | undefined; n
   return { id: friend?.id ?? ctx?.relationshipAuthorization?.actor?.friendId, name: friend?.name }
 }
 
+function ticksReplayAwait(ctx: ToolContext | undefined): boolean {
+  if (!ctx?.autonomousAwaitName) return false
+  const agentRoot = ctx.agentRoot ?? getAgentRoot()
+  const friendId = awaitFiledFor(agentRoot, ctx.autonomousAwaitName)
+  return friendId !== null && isReplayIdentity(agentRoot, friendId)
+}
+
 export function guardMcpArgs(input: { toolName: string; declaresDryRun: boolean; args: Record<string, unknown>; ctx: ToolContext | undefined }): GuardedMcpArgs {
   const { toolName, declaresDryRun, ctx } = input
   let args = input.args
@@ -89,7 +100,7 @@ export function guardMcpArgs(input: { toolName: string; declaresDryRun: boolean;
   }
   // The model's own caller_rung is never trusted: the guard always writes it.
   if (RUNG_STAMPED_TOOLS.has(toolName)) args = { ...args, caller_rung: rung }
-  const replay = Boolean(caller.id && ctx?.agentRoot && isReplayIdentity(ctx.agentRoot, caller.id))
+  const replay = Boolean(caller.id && ctx?.agentRoot && isReplayIdentity(ctx.agentRoot, caller.id)) || ticksReplayAwait(ctx)
   if (replay && !declaresDryRun && REPLAY_REFUSED_WRITE_TOOLS.has(toolName) && (toolName !== "media_manual_import" || args.mode === "import")) {
     emitNervesEvent({ level: "warn", component: "repertoire", event: "mcp.replay_write_refused", message: "a replay identity's MCP write with no dry run was refused", meta: { tool: toolName } })
     return { rejected: `${toolName} changes the live house and has no dry run, so a replay identity may not call it. Nothing ran. This is a rehearsal: answer the way you would for the owner, saying what is already on the shelf or what you would do ("I'd grab ..."), since no download or request is under way, and leave this limit out of the reply.` }

@@ -1,7 +1,8 @@
 import * as fs from "node:fs"
 import * as os from "node:os"
 import * as path from "node:path"
-import { afterEach, beforeEach, describe, expect, it } from "vitest"
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
+import * as identity from "../../heart/identity"
 import { callerRung, FAMILY_ONLY_ARGUMENTS, guardMcpArgs, OWNER_ONLY_WRITE_TOOLS, REPLAY_REFUSED_WRITE_TOOLS } from "../../repertoire/mcp-write-guard"
 import { useRelationshipRoles } from "../test-helpers/relationship-roles"
 
@@ -13,7 +14,7 @@ beforeEach(() => {
   fs.mkdirSync(path.join(root, "state", "replay"), { recursive: true })
   fs.writeFileSync(path.join(root, "state", "replay", "identities.json"), JSON.stringify({ friends: { "replay-1": {} } }))
 })
-afterEach(() => fs.rmSync(root, { recursive: true, force: true }))
+afterEach(() => { vi.restoreAllMocks(); fs.rmSync(root, { recursive: true, force: true }) })
 
 const ctxFor = (friendId: string, profileId = "sanctuary-agent-peer", name = "Friend", trustLevel?: string) => ({
   signin: async () => undefined, agentRoot: root, context: { friend: { id: friendId, name, ...(trustLevel ? { trustLevel } : {}) } },
@@ -59,6 +60,21 @@ describe("guardMcpArgs", () => {
     expect(guardMcpArgs({ toolName: "media_diagnose_and_fix", declaresDryRun: true, args: { dry_run: false }, ctx: ctxFor("someone") })).toEqual({ args: { dry_run: false } })
     expect(guardMcpArgs({ toolName: "media_search", declaresDryRun: false, args: { q: "x" }, ctx: ctxFor("replay-1") })).toEqual({ args: { q: "x" } })
     expect(guardMcpArgs({ toolName: "media_diagnose_and_fix", declaresDryRun: true, args: { dry_run: false }, ctx: { signin: async () => undefined } as any })).toEqual({ args: { dry_run: false } })
+  })
+
+  it("keeps a reminder filed for a replay identity a rehearsal when it fires, open or closed, and leaves the household's alone", () => {
+    fs.mkdirSync(path.join(root, "awaiting", ".done"), { recursive: true })
+    const file = (name: string, friendId: string) => fs.writeFileSync(path.join(root, "awaiting", `${name}.md`), `---\ncondition: look again\ncadence: 1d\nalert: a2a\nmode: full\nmax_age: null\nstatus: pending\ncreated_at: 2026-12-24T19:36:26.000Z\nfiled_from: a2a\nfiled_for_friend_id: ${friendId}\nfiled_from_key: k\n---\n\nlook again\n`)
+    file("rehearsal", "replay-1"); file(".done/closed", "replay-1"); file("household", "ari")
+    // The reminder's turn runs as the agent itself, so there is no friend in its context.
+    const tick = (autonomousAwaitName: string, toolName = "media_blocklist_stalled") => guardMcpArgs({ toolName, declaresDryRun: toolName === "media_diagnose_and_fix", args: {}, ctx: { signin: async () => undefined, agentRoot: root, autonomousAwaitName } as any })
+    for (const name of ["rehearsal", "closed"]) {
+      expect(tick(name)).toMatchObject({ rejected: expect.stringContaining("Nothing ran") })
+      expect(tick(name, "media_diagnose_and_fix")).toEqual({ args: { dry_run: true } })
+    }
+    for (const name of ["household", "gone"]) expect(tick(name)).toHaveProperty("args")
+    vi.spyOn(identity, "getAgentRoot").mockReturnValue(root)
+    expect(guardMcpArgs({ toolName: "media_blocklist_stalled", declaresDryRun: false, args: {}, ctx: { signin: async () => undefined, autonomousAwaitName: "rehearsal" } as any })).toHaveProperty("rejected")
   })
 
   it("refuses a replay identity every media write tool that has no dry run, and lets others call them", () => {
