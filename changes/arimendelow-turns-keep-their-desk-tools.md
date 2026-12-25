@@ -1,0 +1,1 @@
+- An agent on ouro-v2 keeps its Desk tools when `ouro` (v1) updates itself on the same computer. ouro-v2 used to run Desk from a folder that v1 clears, so a v1 update could leave every turn without its card tools until a restart. ouro-v2 now keeps its own copy, and if that copy is ever gone, it downloads it again the next time one of Desk's tools is needed, with no restart.

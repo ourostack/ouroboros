@@ -6,10 +6,12 @@
 //!
 //! `"plugins"` in agent.json names other plugins of that repository, such as `people-skills`, whose
 //! skills the agent also wants. They come from the same pinned commit, so what moves Desk moves
-//! them, at `~/.cache/ouroboros/desk/<commit>/<name>`.
+//! them.
 //!
-//! [`fetch`] puts the release at `~/.cache/ouroboros/desk/<tree>`, which v1 shares, when a daemon
-//! starts. Everything else only reads that copy, so no other command touches the network.
+//! Both are at `~/.cache/ouroboros/desk-v2/<commit>/<name>`, Desk's own under `desk`. v1 keeps its
+//! copies beside that folder, in `desk`, and deletes there what no v1 version runs. [`fetch`] gets
+//! the release when a daemon starts, and [`restore`] gets it again when one of Desk's servers
+//! starts and the copy is gone.
 
 use crate::STATIC_INSTRUCTIONS;
 use crate::hands::mcp_client::{McpEntryTransport, McpServerEntry};
@@ -20,14 +22,23 @@ use serde::Deserialize;
 use serde_json::json;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, SystemTime};
 
 const SERVER: &str = "desk";
 /// The record, friend notes and friction have tools of their own that write to the same folder,
 /// so this says what Desk's are for and rules nothing out.
 const CARDS: &str =
     "Track work that outlives a turn as cards on your desk through its `mcp__desk` tools.";
-/// Names the tree a copy holds; v1 writes the same file.
+/// Names the tree a copy holds.
 const STAMP: &str = ".ouro-desk.json";
+/// Written beside a release's plugins when a daemon starts with it, so its age says how long ago
+/// that was.
+const USED: &str = ".used";
+/// How long after a daemon last started with a release its copy is kept. harness-small-fixes chose
+/// a week on 2026-12-25 (ouroboros#3618): agents on one machine move to a new build within hours,
+/// and an older daemon whose copy went gets it again. A guess, not measured.
+const KEPT: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 
 #[derive(Debug, Clone, Deserialize)]
 struct Lock {
@@ -51,24 +62,83 @@ fn holds(dir: &Path, tree: &str) -> bool {
 }
 
 fn cache(home: &Path) -> PathBuf {
-    home.join(".cache/ouroboros/desk")
+    home.join(".cache/ouroboros/desk-v2")
 }
 
-/// Fetches the pinned release unless this machine has it.
-pub fn fetch(home: &Path) -> Result<(), String> {
+/// Where the pinned Desk is, or will be.
+pub(crate) fn root(home: &Path) -> PathBuf {
+    cache(home).join(lock().commit).join(SERVER)
+}
+
+/// Fetches what a starting daemon uses unless this machine has it: the pinned Desk when `desk`,
+/// and the plugins the agent names. Clears the releases no daemon started with lately.
+pub fn fetch(home: &Path, desk: bool, plugins: &[String]) -> Result<(), String> {
     let lock = lock();
-    let url = format!("https://github.com/{}.git", lock.repository);
-    fetch_from(&url, &lock, &cache(home))
+    let cache = cache(home);
+    let url = url(&lock);
+    let desk = if desk {
+        fetch_from(&url, &lock, &cache)
+    } else {
+        Ok(())
+    };
+    let fetched = desk.and_then(|()| fetch_plugins_from(&url, &lock, &cache, plugins));
+    clear_old(&cache, &lock.commit, SystemTime::now());
+    fetched
+}
+
+/// Fetches Desk again, with the plugins the agent names, if its copy is gone.
+pub(crate) fn restore(home: &Path, plugins: &[String]) -> Result<(), String> {
+    let lock = lock();
+    restore_from(&url(&lock), &lock, &cache(home), plugins)
+}
+
+fn restore_from(url: &str, lock: &Lock, cache: &Path, plugins: &[String]) -> Result<(), String> {
+    if holds(&cache.join(&lock.commit).join(SERVER), &lock.tree) {
+        return Ok(());
+    }
+    // Desk works without them, and doctor tells of one that is missing.
+    let _ = fetch_plugins_from(url, lock, cache, plugins);
+    fetch_from(url, lock, cache).map_err(|e| format!("cannot fetch Desk {}: {e}", lock.version))
+}
+
+fn url(lock: &Lock) -> String {
+    format!("https://github.com/{}.git", lock.repository)
+}
+
+/// Marks `current` as used now, and deletes the other releases, and the downloads cut off midway,
+/// that weren't used for [`KEPT`].
+fn clear_old(cache: &Path, current: &str, now: SystemTime) {
+    if cache.join(current).is_dir() {
+        let _ = std::fs::write(cache.join(current).join(USED), "");
+    }
+    for entry in std::fs::read_dir(cache).into_iter().flatten().flatten() {
+        let folder = entry.path();
+        let used = std::fs::metadata(folder.join(USED))
+            .or_else(|_| entry.metadata())
+            .and_then(|m| m.modified());
+        let old = used.is_ok_and(|at| now.duration_since(at).is_ok_and(|age| age > KEPT));
+        if old && entry.file_name() != current {
+            let _ = std::fs::remove_dir_all(folder);
+        }
+    }
+}
+
+/// A folder of its own for one download: two of Desk's servers can start at once.
+fn scratch(cache: &Path) -> PathBuf {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let next = NEXT.fetch_add(1, Ordering::Relaxed);
+    let folder = cache.join(format!(".fetch-{}-{next}", std::process::id()));
+    // An earlier process with this number may have been cut off in the middle of one.
+    let _ = std::fs::remove_dir_all(&folder);
+    folder
 }
 
 fn fetch_from(url: &str, lock: &Lock, cache: &Path) -> Result<(), String> {
-    let target = cache.join(&lock.tree);
+    let target = cache.join(&lock.commit).join(SERVER);
     if holds(&target, &lock.tree) {
         return Ok(());
     }
-    std::fs::create_dir_all(cache).map_err(|e| format!("{}: {e}", cache.display()))?;
-    let scratch = cache.join(format!(".fetch-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&scratch);
+    let scratch = scratch(cache);
     let fetched = fetch_into(url, lock, &scratch, &target);
     let _ = std::fs::remove_dir_all(&scratch);
     fetched
@@ -87,25 +157,26 @@ fn fetch_into(url: &str, lock: &Lock, scratch: &Path, target: &Path) -> Result<(
     }
     let stamp = json!({"repository": lock.repository, "version": lock.version,
         "commit": lock.commit, "tree": lock.tree});
-    let moved = std::fs::write(desk.join(STAMP), stamp.to_string()).and_then(|()| {
-        // A copy without its stamp is a broken one.
-        let _ = std::fs::remove_dir_all(target);
-        std::fs::rename(&desk, target)
-    });
+    let moved = std::fs::write(desk.join(STAMP), stamp.to_string())
+        .and_then(|()| target.parent().map_or(Ok(()), std::fs::create_dir_all))
+        .and_then(|()| {
+            std::fs::rename(&desk, target).or_else(|e| {
+                // Another start may have put its own copy there first, and a server may run from it.
+                if holds(target, &lock.tree) {
+                    return Ok(());
+                }
+                // A copy without its stamp is a broken one.
+                std::fs::remove_dir_all(target).map_err(|_| e)?;
+                std::fs::rename(&desk, target)
+            })
+        });
     match moved {
-        // Another daemon may have put its own copy there first.
         Err(e) if !holds(target, &lock.tree) => Err(format!("{}: {e}", target.display())),
         _ => Ok(()),
     }
 }
 
 /// Fetches the plugins an agent names from the pinned commit, unless this machine has them.
-pub fn fetch_plugins(home: &Path, names: &[String]) -> Result<(), String> {
-    let lock = lock();
-    let url = format!("https://github.com/{}.git", lock.repository);
-    fetch_plugins_from(&url, &lock, &cache(home), names)
-}
-
 fn fetch_plugins_from(
     url: &str,
     lock: &Lock,
@@ -118,8 +189,7 @@ fn fetch_plugins_from(
         return Ok(());
     }
     std::fs::create_dir_all(&kept).map_err(|e| format!("{}: {e}", kept.display()))?;
-    let scratch = cache.join(format!(".fetch-plugins-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&scratch);
+    let scratch = scratch(cache);
     let fetched = fetch_pinned_git(url, &lock.commit, &scratch).map_err(|e| e.to_string());
     let moved = fetched.and_then(|()| {
         // One the repository lacks doesn't keep the agent from the rest.
@@ -169,7 +239,7 @@ pub fn load_named(home: &Path, name: &str) -> Result<Plugin, String> {
 /// The pinned Desk as a plugin, or why this machine has none.
 pub fn load(home: &Path) -> Result<Plugin, String> {
     let lock = lock();
-    let root = cache(home).join(&lock.tree);
+    let root = root(home);
     if !holds(&root, &lock.tree) {
         return Err(format!("Desk {} is not on this machine yet", lock.version));
     }
@@ -187,9 +257,10 @@ pub fn load(home: &Path) -> Result<Plugin, String> {
     })
 }
 
-/// A server for the agent's own desk and one for each other desk that is on this machine.
-pub(crate) fn servers(desk: &Plugin, bundle: &Path) -> Vec<McpServerEntry> {
-    let boot = desk.root.join("mcp/bootstrap.cjs");
+/// A server for the agent's own desk and one for each other desk that is on this machine, run from
+/// the Desk at `root`, which [`restore`] gets if it is gone when one starts.
+pub(crate) fn servers(root: &Path, bundle: &Path) -> Vec<McpServerEntry> {
+    let boot = root.join("mcp/bootstrap.cjs");
     desk_roots(bundle)
         .into_iter()
         .filter(|(_, folder)| folder.is_dir())
@@ -201,7 +272,7 @@ pub(crate) fn servers(desk: &Plugin, bundle: &Path) -> Vec<McpServerEntry> {
                     .map(|arg| arg.to_string_lossy().into_owned())
                     .into(),
                 env: Default::default(),
-                cwd: Some(desk.root.clone()),
+                cwd: Some(root.into()),
             },
             require_approval: false,
             sampling: false,
@@ -234,7 +305,7 @@ mod tests {
     /// A home holding a copy of Desk under the tree this build pins.
     fn home_with_desk() -> tempfile::TempDir {
         let home = tempfile::tempdir().unwrap();
-        let root = cache(home.path()).join(lock().tree);
+        let root = root(home.path());
         skill(&root.join("skills"), "start-task", "from Desk");
         skill(&root.join("skills"), "mine", "from Desk");
         fs::write(root.join(STAMP), json!({"tree": lock().tree}).to_string()).unwrap();
@@ -331,7 +402,83 @@ mod tests {
     #[test]
     fn a_fetch_leaves_only_the_pinned_tree_and_never_repeats() {
         let dir = tempfile::tempdir().unwrap();
-        let repo = dir.path().join("desk-repo");
+        let (url, mut pin) = desk_repo(dir.path());
+        let tree = std::mem::replace(&mut pin.tree, "0".repeat(40));
+        let cache = dir.path().join("cache");
+        let left = || fs::read_dir(&cache).unwrap().count();
+
+        let why = fetch_from(&url, &pin, &cache).unwrap_err();
+        assert!(why.contains("but the lock pins 0000"), "{why}");
+        assert_eq!(left(), 0, "a tree the lock doesn't pin is thrown away");
+
+        pin.tree = tree;
+        let desk = cache.join(&pin.commit).join("desk");
+        // A copy cut off before its stamp was written is replaced.
+        fs::create_dir_all(desk.join("half")).unwrap();
+        fetch_from(&url, &pin, &cache).unwrap();
+        assert!(desk.join("skills/start-task/SKILL.md").is_file());
+        assert!(!desk.join("half").exists());
+        assert_eq!(left(), 1);
+        fetch_from("/no/such/repo", &pin, &cache).unwrap();
+
+        // A plugin beside Desk comes from the same commit, once.
+        let names = ["people-skills".to_string()];
+        fetch_plugins_from(&url, &pin, &cache, &names).unwrap();
+        let kept = cache.join(&pin.commit).join("people-skills");
+        assert!(kept.join("skills/listen/SKILL.md").is_file());
+        fetch_plugins_from("/no/such/repo", &pin, &cache, &names).unwrap();
+        let why = fetch_plugins_from(&url, &pin, &cache, &["no-such".into()]).unwrap_err();
+        assert_eq!(why, "ourostack/desk has no plugin `no-such`");
+        assert_eq!(left(), 1);
+    }
+
+    #[test]
+    fn a_copy_that_went_comes_back_whole_when_both_servers_start_at_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let (url, pin) = desk_repo(dir.path());
+        let cache = dir.path().join("cache");
+        let names = ["people-skills".to_string()];
+        let release = cache.join(&pin.commit);
+        for _ in 0..2 {
+            std::thread::scope(|scope| {
+                let start = || restore_from(&url, &pin, &cache, &names);
+                let both = [scope.spawn(start), scope.spawn(start)];
+                assert_eq!(both.map(|start| start.join().unwrap()), [Ok(()), Ok(())]);
+            });
+            assert!(release.join("desk/skills/start-task/SKILL.md").is_file());
+            assert!(
+                release
+                    .join("people-skills/skills/listen/SKILL.md")
+                    .is_file()
+            );
+            assert_eq!(fs::read_dir(&cache).unwrap().count(), 1);
+            restore_from("/no/such/repo", &pin, &cache, &names).unwrap();
+            fs::remove_dir_all(&release).unwrap();
+        }
+        let why = restore_from("/no/such/repo", &pin, &cache, &names).unwrap_err();
+        assert!(why.starts_with("cannot fetch Desk 1.0.0: "), "{why}");
+    }
+
+    #[test]
+    fn a_release_goes_a_week_after_a_daemon_last_started_with_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = dir.path();
+        for name in ["old", "new", ".fetch-1-0"] {
+            fs::create_dir_all(cache.join(name).join("desk")).unwrap();
+        }
+        let now = SystemTime::now();
+        clear_old(cache, "old", now);
+        clear_old(cache, "new", now + KEPT / 2);
+        assert_eq!(fs::read_dir(cache).unwrap().count(), 3);
+        clear_old(cache, "new", now + KEPT * 2);
+        let left: Vec<_> = fs::read_dir(cache).unwrap().flatten().collect();
+        assert_eq!(left.len(), 1);
+        assert_eq!(left[0].file_name(), "new");
+    }
+
+    /// A repository with Desk and one more plugin, and the lock that pins it.
+    fn desk_repo(dir: &Path) -> (String, Lock) {
+        let repo = dir.join("desk-repo");
         skill(&repo.join("plugins/desk/skills"), "start-task", "from Desk");
         let beside = repo.join("plugins/people-skills/skills");
         skill(&beside, "listen", "from the plugin");
@@ -347,50 +494,20 @@ mod tests {
             "-qm",
             "desk",
         ]);
-        let mut pin = Lock {
+        let pin = Lock {
             repository: "ourostack/desk".into(),
             path: "plugins/desk".into(),
             version: "1.0.0".into(),
             commit: run(&["rev-parse", "HEAD"]),
-            tree: "0".repeat(40),
+            tree: run(&["rev-parse", "HEAD:plugins/desk"]),
         };
-        let url = repo.to_string_lossy().into_owned();
-        let cache = dir.path().join("cache");
-        let left = || fs::read_dir(&cache).unwrap().count();
-
-        let why = fetch_from(&url, &pin, &cache).unwrap_err();
-        assert!(why.contains("but the lock pins 0000"), "{why}");
-        assert_eq!(left(), 0, "a tree the lock doesn't pin is thrown away");
-
-        pin.tree = run(&["rev-parse", "HEAD:plugins/desk"]);
-        // A copy cut off before its stamp was written is replaced.
-        fs::create_dir_all(cache.join(&pin.tree)).unwrap();
-        fetch_from(&url, &pin, &cache).unwrap();
-        assert!(
-            cache
-                .join(&pin.tree)
-                .join("skills/start-task/SKILL.md")
-                .is_file()
-        );
-        assert_eq!(left(), 1);
-        fetch_from("/no/such/repo", &pin, &cache).unwrap();
-
-        // A plugin beside Desk comes from the same commit, once.
-        let names = ["people-skills".to_string()];
-        fetch_plugins_from(&url, &pin, &cache, &names).unwrap();
-        let kept = cache.join(&pin.commit).join("people-skills");
-        assert!(kept.join("skills/listen/SKILL.md").is_file());
-        assert_eq!(left(), 2);
-        fetch_plugins_from("/no/such/repo", &pin, &cache, &names).unwrap();
-        let why = fetch_plugins_from(&url, &pin, &cache, &["no-such".into()]).unwrap_err();
-        assert_eq!(why, "ourostack/desk has no plugin `no-such`");
-        assert_eq!(left(), 2);
+        (repo.to_string_lossy().into_owned(), pin)
     }
 
     #[test]
     fn a_named_plugin_comes_from_desks_commit_and_a_missing_one_says_why() {
         let home = home_with_desk();
-        let at = cache(home.path()).join(lock().commit).join("people-skills");
+        let at = root(home.path()).with_file_name("people-skills");
         skill(&at.join("skills"), "listen", "from the plugin");
         skill(&at.join("skills"), "mine", "from the plugin");
         let open = |config| {
@@ -422,7 +539,24 @@ mod tests {
         let daemon = Daemon::open(bundle.path()).unwrap();
         let daemon = daemon.with_desk(Some(home.path().into()));
         assert_eq!(daemon.desk().unwrap().unwrap_err(), why);
-        assert!(!told_of_desk(&daemon));
-        assert!(server_names(&daemon).is_empty());
+        // Its server gets the copy when it starts.
+        assert!(told_of_desk(&daemon));
+        assert_eq!(server_names(&daemon), ["desk"]);
+    }
+
+    #[test]
+    fn desk_that_comes_back_while_the_daemon_runs_brings_its_skills() {
+        let home = home_with_desk();
+        let away = home.path().join("away");
+        fs::rename(root(home.path()), &away).unwrap();
+        let bundle = agent(json!({"name": "a"}));
+        let daemon = Daemon::open(bundle.path()).unwrap();
+        let daemon = daemon.with_desk(Some(home.path().into()));
+        let has = || daemon.extensions().skills.get("start-task").is_some();
+        daemon.refresh_bundle();
+        assert!(!has());
+        fs::rename(&away, root(home.path())).unwrap();
+        daemon.refresh_bundle();
+        assert!(has());
     }
 }

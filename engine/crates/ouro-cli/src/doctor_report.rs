@@ -1390,15 +1390,12 @@ fn desk_line(desk: &Value) -> Option<Line> {
     };
     let has = format!("Desk {}, {} skills", text(&desk["version"]), desk["skills"]);
     let error = desk["error"].as_str();
+    let has = error.map_or(has, |why| {
+        format!("{why}; the daemon fetches it when a turn next needs it")
+    });
     let Some(servers) = desk["servers"].as_array() else {
-        let says = error.map_or(has, |why| {
-            format!("{why}; the daemon fetches it as it starts")
-        });
-        return Some(Line::green("desk", says));
+        return Some(Line::green("desk", has));
     };
-    if let Some(why) = error {
-        return Some(red(why.into(), "run `ouro-v2 restart`"));
-    }
     let name = |s: &Value| text(&s["name"]);
     let desks: Vec<&Value> = servers
         .iter()
@@ -2286,11 +2283,15 @@ mod tests {
 
         let missing =
             |servers: Value| line(json!({"error": "not here yet", "servers": servers})).unwrap();
-        assert!(missing(Value::Null).0, "the daemon fetches it as it starts");
-        assert_eq!(
-            missing(json!([])),
-            (false, "not here yet".into(), "run `ouro-v2 restart`".into())
-        );
+        let coming = "not here yet; the daemon fetches it when a turn next needs it";
+        assert_eq!(missing(Value::Null), (true, coming.into(), String::new()));
+        let stopped = json!([{"name": "desk", "connected": false}]);
+        let (ok, says, _) = missing(stopped);
+        assert!(ok && says.starts_with(coming), "{says}");
+        let failed = json!([{"name": "desk", "connected": false, "last_error": "cannot fetch"}]);
+        let (ok, says, _) = missing(failed);
+        assert!(!ok && says.ends_with("cannot fetch"), "{says}");
+        assert!(!missing(json!([])).0, "a daemon that started without it");
     }
 
     #[test]
