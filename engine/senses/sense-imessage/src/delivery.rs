@@ -5,9 +5,10 @@ use crate::api::BlueBubblesApi;
 use crate::format::Bubble;
 use ouro_sense_sdk::{DeliveryReceipt, OutboundParams, RpcError, code, now_ms};
 use rusqlite::{Connection, OptionalExtension, params};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
+use std::collections::HashSet;
 use std::fs::File;
 use std::path::Path;
 use std::time::{Duration, Instant};
@@ -29,6 +30,10 @@ pub(super) fn hash(bytes: &[u8]) -> String {
 
 fn fingerprint(value: impl Serialize) -> Result<String, RpcError> {
     Ok(hash(&serde_json::to_vec(&value).map_err(storage)?))
+}
+
+fn permanent(guid: &str) -> bool {
+    !guid.trim().is_empty() && guid.trim() == guid && !guid.starts_with("ouro:")
 }
 
 #[derive(Serialize)]
@@ -81,23 +86,45 @@ impl Part {
         let mut found = None;
         let until = until.min(now_ms());
         for row in &rows {
-            if row["isFromMe"] != true
-                || row["dateCreated"]
-                    .as_u64()
-                    .is_none_or(|at| !(since..=until).contains(&at))
-                || !row["associatedMessageGuid"].is_null()
+            // Missing or malformed evidence cannot rule out a second matching message.
+            if !row["isFromMe"].as_bool().ok_or_else(unknown)? {
+                continue;
+            }
+            let at = row["dateCreated"].as_u64().ok_or_else(unknown)?;
+            if !(since..=until).contains(&at) {
+                continue;
+            }
+            if ["associatedMessageGuid", "threadOriginatorGuid", "text"]
+                .iter()
+                .any(|&field| !row[field].is_null() && !row[field].is_string())
+                || ["dateRetracted", "dateEdited"]
+                    .iter()
+                    .any(|&field| !row[field].is_null() && !row[field].is_u64())
+                || !row["chatGuid"].is_null() && row["chatGuid"] != p.conversation_id
+                || !row["chats"].is_null()
+                    && !row["chats"].as_array().is_some_and(|chats| {
+                        !chats.is_empty() && chats.iter().all(|c| c["guid"] == p.conversation_id)
+                    })
+            {
+                return Err(unknown());
+            }
+            if !row["associatedMessageGuid"].is_null()
                 || !row["dateRetracted"].is_null()
                 || !row["dateEdited"].is_null()
                 || row["threadOriginatorGuid"] != serde_json::json!(p.in_reply_to)
-                || !row["chatGuid"].is_null() && row["chatGuid"] != p.conversation_id
-                || !row["chats"].is_null()
-                    && !row["chats"]
-                        .as_array()
-                        .is_some_and(|chats| chats.iter().any(|c| c["guid"] == p.conversation_id))
             {
                 continue;
             }
             let attachments = row["attachments"].as_array().ok_or_else(unknown)?;
+            if (attachments.is_empty() && !row["text"].is_string())
+                || attachments.iter().any(|a| {
+                    !a["transferName"].is_string()
+                        || !a["totalBytes"].is_u64()
+                        || a["guid"].as_str().is_none_or(|s| s.trim().is_empty())
+                })
+            {
+                return Err(unknown());
+            }
             let blob = match self {
                 Self::Text { bubble, .. }
                     if attachments.is_empty() && row["text"] == bubble.text =>
@@ -125,7 +152,7 @@ impl Part {
             };
             let guid = row["guid"]
                 .as_str()
-                .filter(|g| !g.trim().is_empty() && !g.starts_with("ouro:"))
+                .filter(|g| permanent(g))
                 .ok_or_else(unknown)?;
             if found.is_some()
                 || row["error"] != 0
@@ -155,6 +182,13 @@ pub(super) struct Book {
     db: Connection,
     // The SDK serializes requests. A replacement process must not race its predecessor.
     _owner: Option<File>,
+}
+
+#[derive(Deserialize, Serialize)]
+struct SavedReceipt {
+    #[serde(flatten)]
+    receipt: DeliveryReceipt,
+    proof: String,
 }
 
 impl Book {
@@ -226,7 +260,7 @@ impl Book {
             Some((asked, plan, receipt)) if asked == request => (
                 Some(plan),
                 receipt
-                    .map(|s| serde_json::from_str(&s))
+                    .map(|s| serde_json::from_str::<SavedReceipt>(&s))
                     .transpose()
                     .map_err(storage)?,
             ),
@@ -234,15 +268,22 @@ impl Book {
             None if recovering => return Err(uncertain("no local record of the interrupted send")),
             None => (None, None),
         };
-        Ok(Delivery {
+        let mut delivery = Delivery {
             db: &self.db,
             api,
             p,
             key,
             request,
             plan,
-            receipt,
-        })
+            receipt: None,
+        };
+        if let Some(saved) = receipt {
+            if saved.proof != delivery.validate(&saved.receipt)? {
+                return Err(uncertain("the saved delivery record changed"));
+            }
+            delivery.receipt = Some(saved.receipt);
+        }
+        Ok(delivery)
     }
 }
 
@@ -257,6 +298,60 @@ pub(super) struct Delivery<'a> {
 }
 
 impl Delivery<'_> {
+    // Reconstruct the receipt in wire order. The first text is primary, or the first
+    // file for a file-only send. Do not need the original files after completion.
+    fn validate(&self, receipt: &DeliveryReceipt) -> Result<String, RpcError> {
+        let invalid = || uncertain("the saved receipt and its parts disagree");
+        let mut stmt = self
+            .db
+            .prepare(
+                "SELECT slot,guid,since,until_ms,content FROM parts WHERE key=?1 ORDER BY slot",
+            )
+            .map_err(storage)?;
+        let mut rows = stmt.query([&self.key]).map_err(storage)?;
+        let mut ids = Vec::new();
+        let mut facts = Vec::new();
+        let mut distinct = HashSet::new();
+        while let Some(row) = rows.next().map_err(storage)? {
+            let slot: usize = row.get(0).map_err(storage)?;
+            let guid: String = row.get(1).map_err(storage)?;
+            let since: u64 = row.get(2).map_err(storage)?;
+            let until: u64 = row.get(3).map_err(storage)?;
+            let content: String = row.get(4).map_err(storage)?;
+            if slot != ids.len()
+                || !permanent(&guid)
+                || !distinct.insert(guid.clone())
+                || since == 0
+                || until < since
+                || receipt.delivered_at < since
+            {
+                return Err(invalid());
+            }
+            facts.push((content, since, until));
+            ids.push(guid);
+        }
+        let files = self
+            .p
+            .attachments
+            .iter()
+            .filter(|a| a.path.as_deref().is_some_and(|s| !s.trim().is_empty()))
+            .count();
+        if ids.is_empty() || ids.len() < files || ids.len() != receipt.other_message_ids.len() + 1 {
+            return Err(invalid());
+        }
+        let primary = if ids.len() == files { 0 } else { files };
+        if ids.remove(primary) != receipt.external_message_id || ids != receipt.other_message_ids {
+            return Err(invalid());
+        }
+        let plan: String = self
+            .db
+            .query_row("SELECT plan FROM sends WHERE key=?1", [&self.key], |r| {
+                r.get(0)
+            })
+            .map_err(storage)?;
+        fingerprint((&self.request, plan, facts, receipt))
+    }
+
     pub fn prepare(&self, parts: &[Part]) -> Result<(), RpcError> {
         let plan = fingerprint(parts)?;
         if let Some(saved) = &self.plan {
@@ -311,7 +406,7 @@ impl Delivery<'_> {
             )
             .map_err(storage)?;
         if let Some(guid) = guid {
-            if guid.trim().is_empty() || guid.starts_with("ouro:") {
+            if !permanent(&guid) {
                 return Err(uncertain("the stored message ID is invalid"));
             }
             return Ok(guid);
@@ -348,7 +443,7 @@ impl Delivery<'_> {
             }
             let temp = part.temp_guid(&self.p.idempotency_key);
             match post(&temp) {
-                Ok(guid) if !guid.trim().is_empty() && !guid.starts_with("ouro:") => guid,
+                Ok(guid) if permanent(&guid) => guid,
                 Ok(_) => return Err(uncertain("BlueBubbles gave no permanent message ID")),
                 Err(error) => {
                     if error.data.as_ref().is_some_and(|v| v["not_sent"] == true) {
@@ -378,12 +473,20 @@ impl Delivery<'_> {
     }
 
     pub fn finish(&self, receipt: DeliveryReceipt) -> Result<DeliveryReceipt, RpcError> {
-        self.db
+        let saved = SavedReceipt {
+            proof: self.validate(&receipt)?,
+            receipt,
+        };
+        let updated = self
+            .db
             .execute(
-                "UPDATE sends SET receipt=?2 WHERE key=?1",
-                params![self.key, serde_json::to_string(&receipt).map_err(storage)?],
+                "UPDATE sends SET receipt=?2 WHERE key=?1 AND receipt IS NULL",
+                params![self.key, serde_json::to_string(&saved).map_err(storage)?],
             )
             .map_err(storage)?;
-        Ok(receipt)
+        if updated != 1 {
+            return Err(uncertain("could not save the final receipt"));
+        }
+        Ok(saved.receipt)
     }
 }
