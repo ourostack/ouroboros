@@ -15,6 +15,7 @@
 
 pub mod bridge;
 pub mod dial;
+pub mod echo;
 pub mod handler;
 pub mod http;
 pub mod media_stream;

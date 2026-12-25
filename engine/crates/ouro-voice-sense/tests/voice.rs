@@ -405,14 +405,10 @@ fn voice_edge_cases_exhaustion_and_queued_flush() {
 #[test]
 fn mulaw_encoding_inverts_decoding_and_dtmf_plays_as_keypad_tones() {
     use ouro_voice_sense::control::{MULAW_SILENCE, dtmf_frequencies, dtmf_mulaw};
-    use ouro_voice_sense::floor::pcm16_to_mulaw;
+    use ouro_voice_sense::floor::{mulaw_to_pcm16, pcm16_to_mulaw};
 
-    // ITU-T G.711 mu-law decoding.
-    let mulaw_to_pcm16 = |byte: u8| {
-        let u = !byte;
-        let magnitude = (((i32::from(u & 0x0f) << 3) + 0x84) << ((u >> 4) & 0x07)) - 0x84;
-        (if u & 0x80 != 0 { -magnitude } else { magnitude }) as i16
-    };
+    // ITU-T G.711's loudest samples and its silence.
+    assert_eq!([0x00, 0x80, 0xff].map(mulaw_to_pcm16), [-32_124, 32_124, 0]);
     let is_tone = |audio: &[u8]| audio.iter().filter(|&&b| b == MULAW_SILENCE).count() < 80;
 
     // Every mu-law byte survives a round trip (0x7f is the second encoding of zero).

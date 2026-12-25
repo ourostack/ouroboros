@@ -10,6 +10,7 @@
 //! keypad tones.
 
 use crate::dial::{PlacedCall, RING_SECONDS};
+use crate::echo::EchoGuard;
 use crate::handler::{CallControlSink, CallLeg, ModelEvents, lock};
 use crate::media_stream::{POLL, would_block};
 use crate::realtime::{append_audio_frame, session_update, speak_frame};
@@ -159,6 +160,7 @@ struct Leg {
     /// Taken when the call ends, which tells the leg's thread to close the model socket.
     to_model: Mutex<Option<Sender<Value>>>,
     replies: Mutex<Replies>,
+    echo: Mutex<EchoGuard>,
     closed: AtomicBool,
 }
 
@@ -183,6 +185,24 @@ impl Leg {
             .map_err(|_| RpcError::new(code::TERMINAL, "the call's media stream is closed"))
     }
 
+    /// Plays mu-law audio to the caller, and notes it so its echo isn't taken for them. The first
+    /// 20 ms go on their own, so the mark that times the trip is back before any echo.
+    fn play(&self, mulaw: &[u8]) -> Result<(), RpcError> {
+        let (first, rest) = mulaw.split_at(mulaw.len().min(TWILIO_FRAME_BYTES));
+        for part in [first, rest].into_iter().filter(|p| !p.is_empty()) {
+            let trip = lock(&self.echo).said(part);
+            self.send_caller(json!({
+                "event": "media",
+                "streamSid": self.stream_sid,
+                "media": {"payload": STANDARD.encode(part)},
+            }))?;
+            if let Some(mark) = trip {
+                self.mark(&mark);
+            }
+        }
+        Ok(())
+    }
+
     /// Ends every reply in flight where its audio does: the model will send no more of them.
     fn cut_replies_short(&self) {
         let lost = std::mem::take(&mut *lock(&self.replies));
@@ -193,11 +213,11 @@ impl Leg {
         }
     }
 
-    fn mark(&self, response_id: &str) {
+    fn mark(&self, name: &str) {
         let _ = self.send_caller(json!({
             "event": "mark",
             "streamSid": self.stream_sid,
-            "mark": {"name": response_id},
+            "mark": {"name": name},
         }));
     }
 }
@@ -252,6 +272,7 @@ impl CallControlSink for TwilioRealtimeBridge {
             to_caller: call.to_caller,
             to_model: Mutex::new(Some(to_model)),
             replies: Mutex::new(Replies::default()),
+            echo: Mutex::new(EchoGuard::default()),
             closed: AtomicBool::new(false),
         });
         lock(&self.inner.legs).insert(call.call_id, Arc::clone(&leg));
@@ -278,8 +299,21 @@ impl CallControlSink for TwilioRealtimeBridge {
     }
 
     fn forward_caller_audio(&self, call_id: &str, chunk: &AudioChunk) -> Result<(), RpcError> {
-        self.leg(call_id)?
-            .send_model(append_audio_frame(&STANDARD.encode(&chunk.bytes)))
+        let leg = self.leg(call_id)?;
+        let heard = lock(&leg.echo).hear(&chunk.bytes);
+        leg.send_model(append_audio_frame(&STANDARD.encode(heard)))
+    }
+
+    fn trip_mark_returned(&self, call_id: &str, name: &str) {
+        let Ok(leg) = self.leg(call_id) else { return };
+        let trip = lock(&leg.echo).played(name);
+        if let Some(ms) = trip {
+            self.inner.telemetry.emit(
+                TelemetryEvent::new("sense_voice", "audio_trip", Level::Info, now_ms())
+                    .attr("call_id", call_id)
+                    .attr("ms", ms as u64),
+            );
+        }
     }
 
     fn cancel_response(
@@ -316,6 +350,7 @@ impl CallControlSink for TwilioRealtimeBridge {
             leg.send_model(json!({"type": "response.cancel", "response_id": model_id}))?;
         }
         if let Some(clear) = clear_frame {
+            lock(&leg.echo).cleared();
             leg.send_caller(clear.clone())?;
         }
         Ok(())
@@ -324,11 +359,7 @@ impl CallControlSink for TwilioRealtimeBridge {
     fn send_dtmf(&self, call_id: &str, digits: &str) -> Result<(), RpcError> {
         let leg = self.leg(call_id)?;
         for frame in dtmf_mulaw(digits).chunks(TWILIO_FRAME_BYTES) {
-            leg.send_caller(json!({
-                "event": "media",
-                "streamSid": leg.stream_sid,
-                "media": {"payload": STANDARD.encode(frame)},
-            }))?;
+            leg.play(frame)?;
         }
         Ok(())
     }
@@ -738,7 +769,10 @@ fn on_model_event(inner: &Inner, leg: &Leg, event: &Value, events: &dyn ModelEve
         "response.output_audio.delta" | "response.audio.delta" => {
             let (Some(model_id), Some(delta)) = (
                 event.get("response_id").and_then(Value::as_str),
-                event.get("delta").and_then(Value::as_str),
+                event
+                    .get("delta")
+                    .and_then(Value::as_str)
+                    .and_then(|d| STANDARD.decode(d).ok()),
             ) else {
                 return;
             };
@@ -750,11 +784,7 @@ fn on_model_event(inner: &Inner, leg: &Leg, event: &Value, events: &dyn ModelEve
                     .is_some_and(|ours| !replies.cancelled.contains(ours))
             };
             if audible {
-                let _ = leg.send_caller(json!({
-                    "event": "media",
-                    "streamSid": leg.stream_sid,
-                    "media": {"payload": delta},
-                }));
+                let _ = leg.play(&delta);
             }
         }
         "response.done" => {
