@@ -76,6 +76,7 @@ record() {
   fi
   if [ -f "${base}/$1.error" ]; then
     echo "$(cat "${base}/$1.error")" >&2
+    if [ -f "${base}/$1.term" ]; then kill -TERM "$LAUNCHER_PID" || exit 1; fi
     mv "${base}/$1.error" "${base}/$1.failed"
     if [ -f "${base}/$1.timeout" ]; then
       sleep "$CALL_LIMIT"
@@ -132,8 +133,9 @@ esac
   )
   // What GitHub says of the run, one answer a look, until it says it is completed.
   fs.writeFileSync(path.join(base, "answers"), answers.map((answer) => `${answer}\n`).join(""))
+  // Signal the launcher itself, not the shell running gh inside a command substitution.
   const cargo = (args: string[], cwd = path.join(repo, "engine"), extra: NodeJS.ProcessEnv = {}) =>
-    childProcess.spawnSync(shim, args, {
+    childProcess.spawnSync("/bin/bash", ["-c", 'export LAUNCHER_PID=$$; exec "$@"', "bash", shim, ...args], {
       cwd,
       encoding: "utf8",
       env: {
@@ -245,6 +247,22 @@ describe("engine/tools/cargo", { timeout: 60_000 }, () => {
     expect(trace()).toEqual(["dispatch 0 30", "status 0 30"])
     expect(run.stderr).toContain(`HTTP ${http}`)
     expect(run.stderr).toContain("may still be running")
+    expect(git(bare, "for-each-ref", "refs/run")).toBe("")
+  })
+
+  it.each([403, 429, 502])("classifies HTTP %i before handling TERM during a remote-only status call", (http) => {
+    const { base, bare, cargo, trace } = setUp()
+    fs.writeFileSync(path.join(base, "status.error"), `gh: error (HTTP ${http})`)
+    fs.writeFileSync(path.join(base, "status.term"), "")
+    const run = cargo(["--remote-only", "check"])
+    expect(run.status).toBe(130)
+    if (http === 502) {
+      expect(trace()).toEqual(["dispatch 0 30", "status 0 30", "cancel 0 30"])
+    } else {
+      expect(trace()).toEqual(["dispatch 0 30", "status 0 30"])
+      expect(run.stderr).toContain(`HTTP ${http}`)
+      expect(run.stderr).toContain("may still be running")
+    }
     expect(git(bare, "for-each-ref", "refs/run")).toBe("")
   })
 

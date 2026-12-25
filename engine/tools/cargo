@@ -202,10 +202,13 @@ remote_sleep() {
 # Keep the decision to cancel in the trapping shell. Never interpret a successful
 # log as an API error, even if the test itself printed "rate limit".
 read_api() {
-  local status=0 limit=$call_limit refusal
+  local status=0 limit=$call_limit refusal='' interrupted=''
   if [ -z "$remote_only" ]; then answer=$(gh api "$@" 2>&1); return; fi
   check_wait 0
   if [ "$remaining" -lt "$limit" ]; then limit=$remaining; fi
+  # An interrupt must not send finish to the cancellation API before we know
+  # whether this bounded status call already received a refusal.
+  if [ -n "$run" ]; then trap 'interrupted=1' INT TERM HUP; fi
   answer=$(call_limit=$limit network gh api "$@" 2>"$errors") || status=$?
   if [ "$status" != 0 ]; then answer="$answer $(<"$errors")"; fi
   if { [ "$status" != 0 ] || [ -n "$run" ]; } &&
@@ -214,8 +217,11 @@ read_api() {
       run=
       say "No cancellation requested. The run may still be running."
     fi
-    stop "GitHub refused the request ($refusal). Check $url before retrying."
+    say "GitHub refused the request ($refusal). Check $url before retrying."
   fi
+  trap 'exit 130' INT TERM HUP
+  [ -z "$interrupted" ] || exit 130
+  [ -z "$refusal" ] || exit 1
   case "$status" in 124 | 137) stop "GitHub request timed out: $url" ;; esac
   return "$status"
 }
