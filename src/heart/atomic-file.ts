@@ -7,6 +7,8 @@ import { emitNervesEvent } from "../nerves/runtime"
 export interface AtomicWriteOptions {
   /** File mode for the new file. Agent state is private, so the default is 0o600. */
   mode?: number
+  /** Fail with EEXIST if another writer published the file first. */
+  createOnly?: boolean
   /** Where the temporary file is written, when readers of the target folder must never see it. Must be on the same filesystem. */
   temporaryDirectory?: string
 }
@@ -30,7 +32,12 @@ export function writeFileAtomicSync(filePath: string, contents: string | Uint8Ar
     } finally {
       fs.closeSync(handle)
     }
-    fs.renameSync(temporary, filePath)
+    if (options.createOnly) {
+      fs.linkSync(temporary, filePath)
+      fs.unlinkSync(temporary)
+    } else {
+      fs.renameSync(temporary, filePath)
+    }
   } catch (error) {
     fs.rmSync(temporary, { force: true })
     emitNervesEvent({

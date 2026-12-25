@@ -286,31 +286,49 @@ pub type PidLiveness<'a> = &'a dyn Fn(u32) -> bool;
 
 /// This machine's stable id, from `~/.ouro-cli/machine.json`; never writes it.
 pub fn read_local_machine_id() -> Option<String> {
-    let val = read_machine_file()?;
-    let id = val.get("machineId").or_else(|| val.get("machine_id"))?;
-    Some(id.as_str()?.trim().to_string()).filter(|s| !s.is_empty())
+    read_machine_id(&machine_file()?).ok()
 }
 
 /// The hostname this machine had when it got that id: a network can rename a Mac for a while.
 pub fn read_local_machine_name() -> Option<String> {
-    Some(read_machine_file()?["hostnameAliases"][0].as_str()?.into())
+    let file = read_machine_file(&machine_file()?).ok()?;
+    Some(file["hostnameAliases"][0].as_str()?.into())
 }
 
 /// This machine's stable id, made on first use.
 pub fn local_machine_id() -> std::io::Result<String> {
-    if let Some(id) = read_local_machine_id() {
-        return Ok(id);
-    }
     let path = machine_file().ok_or(std::io::ErrorKind::NotFound)?;
-    if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir)?;
+    local_machine_id_at(&path, local_host_id, &crate::OsRng, jiff::Timestamp::now())
+}
+
+fn local_machine_id_at(
+    path: &std::path::Path,
+    hostname: impl FnOnce() -> &'static str,
+    rng: &dyn Rng,
+    now: jiff::Timestamp,
+) -> std::io::Result<String> {
+    use std::io::{ErrorKind, Write};
+
+    match read_machine_id(path) {
+        Err(e) if e.kind() == ErrorKind::NotFound => {}
+        result => return result,
     }
-    let id = format!("machine_{}", crate::random_hex(&crate::OsRng, 16));
+    let dir = path.parent().ok_or(ErrorKind::InvalidInput)?;
+    std::fs::create_dir_all(dir)?;
+    let id = format!("machine_{}", random_hex(rng, 16));
+    let timestamp = format!("{now:.3}");
     let file = serde_json::json!({
-        "schemaVersion": 1, "machineId": id, "hostnameAliases": [local_host_id()],
+        "schemaVersion": 1, "machineId": id, "hostnameAliases": [hostname()],
+        "createdAt": timestamp, "updatedAt": timestamp,
     });
-    std::fs::write(path, format!("{file:#}\n"))?;
-    Ok(id)
+    let mut pending = tempfile::NamedTempFile::new_in(dir)?;
+    writeln!(pending, "{file:#}")?;
+    pending.as_file().sync_all()?;
+    match pending.persist_noclobber(path) {
+        Ok(_) => Ok(id),
+        Err(e) if e.error.kind() == ErrorKind::AlreadyExists => read_machine_id(path),
+        Err(e) => Err(e.error),
+    }
 }
 
 fn machine_file() -> Option<std::path::PathBuf> {
@@ -318,8 +336,24 @@ fn machine_file() -> Option<std::path::PathBuf> {
     Some(std::path::Path::new(&home).join(".ouro-cli/machine.json"))
 }
 
-fn read_machine_file() -> Option<serde_json::Value> {
-    serde_json::from_str(&std::fs::read_to_string(machine_file()?).ok()?).ok()
+fn read_machine_file(path: &std::path::Path) -> std::io::Result<serde_json::Value> {
+    serde_json::from_slice(&std::fs::read(path)?).map_err(Into::into)
+}
+
+fn read_machine_id(path: &std::path::Path) -> std::io::Result<String> {
+    let file = read_machine_file(path)?;
+    ["machineId", "machine_id"]
+        .into_iter()
+        .filter_map(|key| file[key].as_str())
+        .map(str::trim)
+        .find(|id| !id.is_empty())
+        .map(String::from)
+        .ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "machine.json has no machine ID",
+            )
+        })
 }
 
 /// Returns a stable host identifier for the current machine, cached for the life of the process.
@@ -6798,5 +6832,103 @@ fn process_calls(
     CallStep {
         step: Step::Done(results),
         forced_disposition,
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod machine_identity_tests {
+    use super::*;
+    use std::fs;
+
+    fn first_use(path: &std::path::Path) -> std::io::Result<String> {
+        local_machine_id_at(
+            path,
+            || "unit-host",
+            &crate::SeqRng::default(),
+            "2026-04-12T17:40:00.123Z".parse().unwrap(),
+        )
+    }
+
+    #[test]
+    fn writes_the_exact_file_read_by_v1() {
+        let home = tempfile::tempdir().unwrap();
+        let path = home.path().join(".ouro-cli/machine.json");
+        let id = first_use(&path).unwrap();
+        let written = fs::read_to_string(&path).unwrap();
+        assert_eq!(
+            written,
+            include_str!("../tests/fixtures/machine.json").replace("\r\n", "\n")
+        );
+        assert_eq!(id, "machine_000102030405060708090a0b0c0d0e0f");
+        assert_eq!(first_use(&path).unwrap(), id);
+        assert_eq!(fs::read_to_string(path).unwrap(), written);
+    }
+
+    #[test]
+    fn keeps_partial_ids_and_never_replaces_an_unreadable_file() {
+        let home = tempfile::tempdir().unwrap();
+        let path = home.path().join("machine.json");
+        for record in [
+            r#"{"machineId":"machine_keep"}"#,
+            r#"{"machine_id":" machine_keep "}"#,
+        ] {
+            fs::write(&path, record).unwrap();
+            assert_eq!(first_use(&path).unwrap(), "machine_keep");
+            assert_eq!(fs::read_to_string(&path).unwrap(), record);
+        }
+        fs::write(&path, [0xff]).unwrap();
+        assert!(first_use(&path).is_err());
+        assert_eq!(fs::read(&path).unwrap(), [0xff]);
+        assert!(first_use(&path.join("machine.json")).is_err());
+    }
+
+    #[test]
+    fn keeps_an_id_published_while_preparing_the_first_write() {
+        let home = tempfile::tempdir().unwrap();
+        let path = home.path().join("machine.json");
+        let winner = r#"{"machineId":"machine_first"}"#;
+        let id = local_machine_id_at(
+            &path,
+            || {
+                fs::write(&path, winner).unwrap();
+                "unit-host"
+            },
+            &crate::SeqRng::default(),
+            "2026-04-12T17:40:00.123Z".parse().unwrap(),
+        )
+        .unwrap();
+        assert_eq!(id, "machine_first");
+        assert_eq!(fs::read_to_string(path).unwrap(), winner);
+    }
+
+    #[test]
+    #[ignore = "requires npm run build at the repository root"]
+    fn v1_loads_the_file_just_written_by_v2() {
+        let home = tempfile::tempdir().unwrap();
+        let path = home.path().join(".ouro-cli/machine.json");
+        let id = first_use(&path).unwrap();
+        let before = fs::read(&path).unwrap();
+        let status = std::process::Command::new("node")
+            .current_dir(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.."))
+            .env("HOME", home.path())
+            .env("USERPROFILE", home.path())
+            .args([
+                "-e",
+                r#"
+                const { loadOrCreateMachineIdentity } = require("./dist/heart/machine-identity")
+                const identity = loadOrCreateMachineIdentity({
+                  homeDir: process.argv[1], hostname: () => "unit-host",
+                  randomId: () => { throw Error("v1 tried to replace the v2 ID") },
+                })
+                require("node:assert/strict").equal(identity.machineId, process.argv[2])
+            "#,
+            ])
+            .arg(home.path())
+            .arg(id)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        assert_eq!(fs::read(path).unwrap(), before);
     }
 }

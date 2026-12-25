@@ -6,6 +6,11 @@ import { execFileSync } from "child_process"
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 import { emitNervesEvent } from "../../../nerves/runtime"
 
+vi.mock("os", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("os")>()
+  return { ...actual, hostname: vi.fn(actual.hostname) }
+})
+
 vi.mock("../../../heart/provider-ping", () => ({
   pingProvider: vi.fn(),
 }))
@@ -5467,6 +5472,30 @@ describe("provider CLI command execution", () => {
     expect(set).toContain("v1-to-v2-cutover.md#phase-3-starting-the-v2-daemon--native-senses")
     expect(set).not.toContain("super-secret")
     expect(mockVaultDeps.rawSecrets.get("Slugger:runtime/config")).toContain("super-secret")
+  })
+
+  it("keeps machine-scoped set and status on the undated v2 machine ID", async () => {
+    emitTestEvent("provider cli machine identity compatibility")
+    const bundlesRoot = makeTempDir("machine-id-bundles")
+    const homeDir = makeTempDir("machine-id-home")
+    writeAgentConfig(bundlesRoot, "helper")
+    const file = path.join(homeDir, ".ouro-cli", "machine.json")
+    writeJson(file, { schemaVersion: 1, machineId: "machine_original", hostnameAliases: ["unit-host"] })
+    const deps = makeCliDeps(homeDir, bundlesRoot, { now: () => Date.parse(NOW) })
+    const scope = ["--agent", "helper", "--scope", "machine"]
+    const hostname = vi.mocked(os.hostname).mockReturnValue("unit-host")
+    try {
+      const set = await runOuroCli(["vault", "config", "set", ...scope, "--key", "bluebubbles.serverUrl", "--value", "https://example.invalid"], deps)
+      expect(set).toContain("item: vault:helper:runtime/machines/machine_original/config")
+      expect([...mockVaultDeps.rawSecrets.keys()]).toEqual(["helper:runtime/machines/machine_original/config"])
+      resetRuntimeCredentialConfigCache()
+      const status = await runOuroCli(["vault", "config", "status", ...scope], deps)
+      expect(status).toContain("machine runtime config item: vault:helper:runtime/machines/machine_original/config")
+      expect(status).toContain("fields: bluebubbles.serverUrl")
+      expect(JSON.parse(fs.readFileSync(file, "utf8")).machineId).toBe("machine_original")
+    } finally {
+      hostname.mockReset()
+    }
   })
 
   it("vault config set and status manage runtime credentials without printing values", async () => {
