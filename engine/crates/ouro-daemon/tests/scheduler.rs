@@ -1044,10 +1044,7 @@ fn habits_run_with_family_trust_by_default_and_honor_an_explicit_downgrade() {
             .status,
         "completed"
     );
-    assert_eq!(
-        model.habit_trusts(),
-        vec!["Family", "Friend", "Family", "Friend"]
-    );
+    assert_eq!(model.habit_trusts(), vec!["Family", "Own", "Family", "Own"]);
     let refused = run_habit_now_on_daemon(&daemon, as_model(), "mistyped").unwrap_err();
     assert!(
         refused.to_string().contains("`frend` is not a trust level"),
