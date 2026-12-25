@@ -3,9 +3,10 @@
 //! them back.
 //!
 //! A sign-in that is gone isn't always lost: somebody may have signed out. So this leaves a mark in
-//! the keychain, and puts sign-ins back only into a keychain that has lost the mark too.
+//! the keychain for each one it has seen there, and puts back only one whose mark is gone too.
 
 use crate::AgentVault;
+use crate::client::Items;
 use crate::error::VaultError;
 use crate::items::item_in;
 use crate::local::{Ran, StoreKind};
@@ -15,7 +16,7 @@ use std::process::Command;
 use std::time::SystemTime;
 use zeroize::Zeroizing;
 
-/// The keychain item whose presence says this is still the keychain the agent used before.
+/// The service of the marks. One says that the agent has seen this sign-in in this keychain.
 const MARK: &str = "ouro.sign-ins";
 
 /// `security -i` cuts a line off at 4096 bytes (seen on macos-latest by lane keychain-refill,
@@ -76,18 +77,27 @@ impl SignIn {
         run(c, None, TOOL_WAIT)
     }
 
-    fn is_there(&self) -> Result<bool, VaultError> {
+    /// The item without its secret, which macOS shows without asking anyone.
+    fn attributes(&self) -> Result<Option<Secret>, VaultError> {
         let ran = self.find(&[]);
         match ran.status {
-            Some(0) => Ok(true),
-            _ if absent(StoreKind::MacosKeychain, ran.status, &ran.detail) => Ok(false),
+            Some(0) => Ok(Some(ran.said)),
+            _ if absent(StoreKind::MacosKeychain, ran.status, &ran.detail) => Ok(None),
             _ => Err(self.failed("look in", &ran)),
         }
     }
 
-    /// The command that saves `secret`, or why the keychain tool can't take it.
+    fn mark(&self, agent: &str) -> Self {
+        let Self { service, account } = self;
+        Self {
+            service: MARK.into(),
+            account: format!("{agent}/{service}/{account}"),
+        }
+    }
+
+    /// The command that adds `secret`, or why the keychain tool can't take it.
     fn line(&self, secret: &str) -> Result<Secret, VaultError> {
-        let mut line = Zeroizing::new(String::from("add-generic-password -U -s "));
+        let mut line = Zeroizing::new(String::from("add-generic-password -s "));
         line.push_str(&quoted(&self.service)?);
         line.push_str(" -a ");
         line.push_str(&quoted(&self.account)?);
@@ -110,7 +120,8 @@ impl SignIn {
         Ok(line)
     }
 
-    fn save(&self, secret: &str) -> Result<(), VaultError> {
+    /// Adds it. One made meanwhile is newer and stays: the keychain refuses a second.
+    fn add(&self, secret: &str) -> Result<(), VaultError> {
         let line = self.line(secret)?;
         let mut c = Command::new("security");
         c.arg("-i");
@@ -168,11 +179,14 @@ pub struct Looked {
 #[derive(Debug, Default, Clone)]
 pub struct KeptSignIns {
     seen: Option<(PathBuf, SystemTime, Vec<SignIn>)>,
+    /// Those the keychain refused to show, as they were then. Asking again may ask the person at
+    /// the screen, so each is left alone until it changes.
+    refused: Vec<(SignIn, Secret)>,
 }
 
 impl KeptSignIns {
     /// Saves changed sign-ins to `vault`, and puts them back into a keychain that lost them. It
-    /// looks only when the keychain or the list changed since the last look that worked.
+    /// looks only when the keychain or the list changed since the last look the vault took part in.
     pub fn look(
         &mut self,
         vault: &AgentVault,
@@ -190,52 +204,78 @@ impl KeptSignIns {
         if self.seen == now {
             return Ok(looked);
         }
-        let mark = SignIn {
-            service: MARK.into(),
-            account: vault.agent().into(),
-        };
-        let replaced = !mark.is_there()?;
         let items = vault.read()?;
-        let (mut all_back, mut all_kept) = (true, true);
+        let mut all_kept = true;
         for one in listed {
-            let name = one.copy_name(machine);
-            let kept = item_in(&items, &name)?.map(|item| item.password);
-            let kept = kept.filter(|secret| !secret.is_empty());
-            let mut keep = |secret: &str| {
-                let written = vault.write(&name, &one.account, secret, NOTE);
-                all_kept &= written.is_ok();
-                written
-            };
-            let done = match (one.read(), kept) {
-                (Err(e), _) => Err(e),
-                (Ok(Some(here)), Some(kept)) if here == kept => Ok(()),
-                (Ok(Some(here)), _) => one.line(&here).and_then(|_| keep(&here)),
-                (Ok(None), Some(kept)) if replaced => {
-                    let saved = one.save(&kept);
-                    match &saved {
-                        Ok(()) => looked.put_back.push(one.service.clone()),
-                        Err(_) => all_back = false,
-                    }
-                    saved
-                }
-                // Signed out here, so the copy must not come back later.
-                (Ok(None), Some(_)) => keep(""),
-                (Ok(None), None) => Ok(()),
-            };
-            looked.problems.extend(done.err().map(|e| e.to_string()));
+            let done = self.look_at(one, vault, machine, &items, &mut all_kept);
+            match done {
+                Ok(true) => looked.put_back.push(one.service.clone()),
+                Ok(false) => {}
+                Err(e) => looked.problems.push(e.to_string()),
+            }
         }
-        // The mark goes in last: without it, a later look tries again what failed here.
-        if replaced && all_back {
-            looked
-                .problems
-                .extend(mark.save("kept").err().map(|e| e.to_string()));
-        }
-        // Only the vault is asked again in a minute. The keychain may have asked the person at the
-        // screen, so after a refusal it is left alone until it changes.
+        // Only for the vault is it worth trying again before the keychain changes.
         if all_kept {
             self.seen = now;
         }
         Ok(looked)
+    }
+
+    /// Keeps `one`, or puts it back and returns true. Sets `all_kept` to false when the vault
+    /// didn't take a change.
+    fn look_at(
+        &mut self,
+        one: &SignIn,
+        vault: &AgentVault,
+        machine: &str,
+        items: &Items,
+        all_kept: &mut bool,
+    ) -> Result<bool, VaultError> {
+        let name = one.copy_name(machine);
+        let mark = one.mark(vault.agent());
+        let marked = mark.attributes()?.is_some();
+        let mut keep = |secret: &str| {
+            let written = vault.write(&name, &one.account, secret, NOTE);
+            *all_kept &= written.is_ok();
+            written
+        };
+        let kept = || {
+            let kept = item_in(items, &name)?.map(|item| item.password);
+            Ok::<_, VaultError>(kept.filter(|secret| !secret.is_empty()))
+        };
+        let Some(attributes) = one.attributes()? else {
+            let Some(kept) = kept()? else {
+                return Ok(false);
+            };
+            if marked {
+                // Signed out here, so the copy must not come back later.
+                return keep("").map(|()| false);
+            }
+            one.add(&kept)?;
+            mark.add("seen")?;
+            return Ok(true);
+        };
+        if self.refused.contains(&(one.clone(), attributes.clone())) {
+            return Ok(false);
+        }
+        self.refused.retain(|(refused, _)| refused != one);
+        let here = match one.read() {
+            Ok(Some(here)) => here,
+            // Gone since, or empty: the next look sees which.
+            Ok(None) => return Ok(false),
+            Err(e) => {
+                self.refused.push((one.clone(), attributes));
+                return Err(e);
+            }
+        };
+        if !marked {
+            mark.add("seen")?;
+        }
+        one.line(&here)?;
+        if kept()?.is_none_or(|kept| kept != here) {
+            keep(&here)?;
+        }
+        Ok(false)
     }
 }
 

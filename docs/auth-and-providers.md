@@ -544,11 +544,11 @@ macOS can set the login keychain aside at a restart and start an empty one, whic
 }
 ```
 
-The `ouro-v2` daemon looks once a minute whether the keychain changed. It copies a new or changed sign-in to the vault, as `runtime/machines/<machine-id>/keychain/<service>/<account>`, and puts it back when macOS has started an empty keychain. It tells the two apart by an item of its own, `ouro.sign-ins`: while that is there, a missing sign-in means somebody signed out, and its copy is emptied. A sign-in made since in the new keychain wins over the copy. Each machine has its own copies, because a tool may change its token as it uses it.
+The `ouro-v2` daemon looks once a minute whether the keychain changed. It copies a new or changed sign-in to the vault, as `runtime/machines/<machine-id>/keychain/<service>/<account>`, and puts it back when macOS has started an empty keychain. It tells the two apart by a small item of its own for each sign-in, with the service `ouro.sign-ins`: while that is there, a missing sign-in means somebody signed out, and its copy is emptied. A sign-in made since in the new keychain wins over the copy. Each machine has its own copies, because a tool may change its token as it uses it.
 
 - **List only sign-ins the tool saves through macOS's `security` command**, as those three do. macOS asks the person at the screen before it shows `security` any other app's item.
 - **A sign-in longer than about 4,000 characters** can't be put back that way, so no copy is kept. The daemon logs `sign_ins_not_kept` with the reason.
-- **After a refusal by the keychain** the daemon leaves it alone until it changes, so it never asks the person at the screen again and again.
+- **After the keychain refuses to show a sign-in,** the daemon doesn't ask for it again until that item changes, so the person at the screen isn't asked again and again.
 
 ### GitHub Copilot on v2, when the keychain loses it
 
