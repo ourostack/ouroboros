@@ -1,0 +1,29 @@
+# A test on a branch, not for main: does macOS's always_keepalive setting reach connections that are already open?
+name: keepalive-test
+on:
+  push:
+    branches: [scratch/keepalive-test]
+permissions:
+  contents: read
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-26]
+        mode: [reset, drop, control]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: keepalive-test
+          persist-credentials: false
+      - run: bash keepalive-test/run.sh "${{ matrix.mode }}" broker.hivemq.com
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: wire-${{ matrix.os }}-${{ matrix.mode }}
+          path: |
+            keepalive-test/wire.pcap
+            keepalive-test/app.log
