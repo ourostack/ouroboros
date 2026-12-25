@@ -4020,7 +4020,7 @@ fn find_bundle_dir(
                 let fix = if !available.is_empty() {
                     let choices = available
                         .iter()
-                        .map(|a| format!("--agent {a}"))
+                        .map(|a| format!("--agent {}", memory_cli::shell_word(a)))
                         .collect::<Vec<_>>()
                         .join(", ");
                     format!(
