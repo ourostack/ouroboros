@@ -304,6 +304,21 @@ impl SkillRegistry {
         self.skills.values()
     }
 
+    /// What a turn's instructions say of the skills: each one's name and when it is for, whole,
+    /// since a description cut short loses the cases it names last. Empty without skills.
+    pub fn for_prompt(&self) -> String {
+        if self.skills.is_empty() {
+            return String::new();
+        }
+        let mut text = String::from(
+            "Your skills, each with when it is for. When what you're asked, or the next step of your work, fits one, load it with load_skill and follow it before you answer or act. When none fits, carry on without one.",
+        );
+        for skill in self.list() {
+            text.push_str(&format!("\n- {}: {}", skill.name, skill.description.trim()));
+        }
+        text
+    }
+
     /// Names of built-in skills replaced by a bundle-local skill.
     pub fn shadowed(&self) -> &[String] {
         &self.shadowed
@@ -883,7 +898,7 @@ impl ToolExecutor for SkillTools {
                     "properties": {
                         "name": {
                             "type": "string",
-                            "description": "Exact skill name from list_skills (for example `skill-management`)."
+                            "description": "Exact skill name, from the skills in your instructions or list_skills (for example `skill-management`)."
                         }
                     }
                 }),

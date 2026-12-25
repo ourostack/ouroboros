@@ -1680,7 +1680,8 @@ impl LiveHabitRunner {
 
 impl HabitRunner for LiveHabitRunner {
     fn run_habit_now(&self, habit_id: &str) -> std::result::Result<HabitRunOutcome, String> {
-        let bundle = &self.versions.latest().bundle;
+        let version = self.versions.latest();
+        let bundle = &version.bundle;
         let rec = self
             .store
             .get_record(KIND_HABITS, habit_id)
@@ -1816,9 +1817,10 @@ impl HabitRunner for LiveHabitRunner {
         ) {
             crate::push_line(&mut evidence, &self.redactor.redact(&text));
         }
+        let instructions = version.instructions(&self.instructions);
         let prompt_input = ouro_mind::PromptInput::new(
             bundle,
-            &self.instructions,
+            instructions,
             tools.descriptors(),
             &history,
             budget,
@@ -1828,7 +1830,7 @@ impl HabitRunner for LiveHabitRunner {
             cfg.system
                 .push(SystemBlock::cached(ouro_mind::prompt::stable_system_text(
                     bundle,
-                    &self.instructions,
+                    instructions,
                 )));
         }
 
