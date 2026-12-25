@@ -1629,7 +1629,8 @@ fn turn_request(
     turn_req.friend_id = text("friend_id");
     turn_req.sender_name = text("sender_name");
     // This Mac's own callers name neither a friend nor a trust; older ones say `default` instead.
-    let unnamed = supplied.is_none_or(str::is_empty) || source == Some("default");
+    let unnamed = (supplied.is_none_or(str::is_empty) || source == Some("default"))
+        && matches!(crate::turn_sense(&turn_req), "cli" | "mcp");
     turn_req.trust = match (&turn_req.friend_id, trust) {
         (Some(_), _) => effective_trust(trust, Trust::Family),
         (None, Trust::Friend) if unnamed => Trust::Own,
