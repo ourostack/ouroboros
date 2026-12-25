@@ -914,7 +914,7 @@ fn copilot_lines(sign_ins: &Value) -> Vec<Line> {
         let says = if !ok {
             let since = imessage_health::age_text(s["refused"]["for_ms"].as_u64().unwrap_or(0));
             let then = match used {
-                Some(other) => format!("turns use `{}` meanwhile", text(&other["credential"])),
+                Some(other) => format!("turns try `{}` meanwhile", text(&other["credential"])),
                 None => "the other is refused too, so turns wait".into(),
             };
             format!(
@@ -922,7 +922,11 @@ fn copilot_lines(sign_ins: &Value) -> Vec<Line> {
                 text(&s["refused"]["why"])
             )
         } else if is_used {
-            format!("`{name}` is in use; {}", answered(s))
+            let used = match s["answered_ms_ago"].is_null() {
+                true => "is the one turns try",
+                false => "is in use",
+            };
+            format!("`{name}` {used}; {}", answered(s))
         } else if s["listed"] == true {
             format!(
                 "`{name}` is the spare: GitHub just listed its models for it, which doesn't prove that they answer; {}",
@@ -2832,7 +2836,7 @@ mod tests {
         assert!(
             lines[0].says.contains("`github-copilot` sign-in")
                 && lines[0].says.contains("Bad credentials")
-                && lines[0].says.contains("turns use `github-copilot-second`"),
+                && lines[0].says.contains("turns try `github-copilot-second`"),
             "{}",
             lines[0].says
         );
@@ -2844,7 +2848,7 @@ mod tests {
             lines[0].fix.as_deref(),
             Some("sign in again: `ouro auth --agent 'my agent' --provider github-copilot`")
         );
-        assert!(lines[1].says.contains("is in use"));
+        assert!(lines[1].says.contains("is the one turns try"));
 
         // What only the running daemon saw counts, unless GitHub lists models for it again. A
         // listing doesn't end a refusal for want of access.
