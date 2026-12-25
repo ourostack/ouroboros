@@ -314,12 +314,8 @@ fn write_macos(
             format!("check the default before storing {} in", slot.noun),
             out,
         ),
-        Err(mac::SaveError::NoDefault) => {
-            return Err(failure(&format!(
-                "{}. {}",
-                mac::NO_DEFAULT,
-                mac::CHOOSE_DEFAULT
-            )));
+        Err(mac::SaveError::Missing(why)) => {
+            return Err(failure(&format!("{why}. {}", mac::CHOOSE_DEFAULT)));
         }
         Err(mac::SaveError::Unconfirmed) => return Err(failure(mac::UNCONFIRMED)),
         Err(mac::SaveError::ProbeTool(e) | mac::SaveError::Tool(e))
@@ -562,6 +558,7 @@ mod tests {
             "uninstalled",
             "non-executable",
             "missing",
+            "missing-file",
             "refused",
             "empty",
             "malformed",
@@ -579,6 +576,10 @@ mod tests {
                     _ => fake.assert_reaped(&["probe"]),
                 }
                 let why = result.unwrap_err().to_string();
+                if mode == "missing-file" {
+                    assert!(why.contains("default keychain file is missing"), "{why}");
+                    assert!(why.contains("Keychain Access"), "{why}");
+                }
                 assert_eq!(
                     why.contains("no default keychain"),
                     mode == "missing",

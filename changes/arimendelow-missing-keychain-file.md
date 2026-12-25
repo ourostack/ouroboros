@@ -1,0 +1,1 @@
+If the Mac's default keychain points to a missing file, `ouro-v2` skips the write. Credential checks can still use the vault copy, and explicit saves tell you to choose an existing keychain in Keychain Access.

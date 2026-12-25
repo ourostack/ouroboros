@@ -1,8 +1,10 @@
 //! A macOS keychain save must not open the reset dialog or wait for someone to dismiss it.
 
 use std::io::{self, ErrorKind, Read, Write};
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
+use std::sync::{Arc, Mutex, PoisonError, Weak};
 use std::time::{Duration, Instant};
 use zeroize::Zeroizing;
 
@@ -10,6 +12,7 @@ use zeroize::Zeroizing;
 /// normally answers in under a second. The probe and write share it.
 pub const SAVE_WAIT: Duration = Duration::from_secs(30);
 pub const NO_DEFAULT: &str = "this macOS account has no default keychain";
+pub const MISSING_FILE: &str = "the default keychain file is missing";
 pub const CHOOSE_DEFAULT: &str =
     "Choose an existing default keychain in Keychain Access, then retry the save";
 pub const UNCONFIRMED: &str = "macOS didn't confirm a usable default keychain";
@@ -25,7 +28,7 @@ pub struct Reply {
 }
 
 pub enum SaveError {
-    NoDefault,
+    Missing(&'static str),
     Unconfirmed,
     Probe(Reply),
     ProbeTool(io::Error),
@@ -36,7 +39,16 @@ pub enum SaveError {
 pub fn save(
     line: &[u8],
     wait: Duration,
+    invoke: impl FnMut(&[&str], Option<&[u8]>, Instant) -> io::Result<Reply>,
+) -> Result<Reply, SaveError> {
+    save_checking(line, wait, invoke, |path| std::fs::metadata(path))
+}
+
+fn save_checking(
+    line: &[u8],
+    wait: Duration,
     mut invoke: impl FnMut(&[&str], Option<&[u8]>, Instant) -> io::Result<Reply>,
+    metadata: impl FnOnce(&Path) -> io::Result<std::fs::Metadata> + Send + 'static,
 ) -> Result<Reply, SaveError> {
     let deadline = Instant::now() + wait;
     let probe = invoke(&["default-keychain"], None, deadline).map_err(SaveError::ProbeTool)?;
@@ -52,7 +64,7 @@ pub fn save(
                 | "security: SecKeychainCopyDomainDefault user: A default keychain could not be found"
         )
     {
-        return Err(SaveError::NoDefault);
+        return Err(SaveError::Missing(NO_DEFAULT));
     }
     if probe.code != Some(0) {
         return Err(SaveError::Probe(probe));
@@ -63,16 +75,120 @@ pub fn save(
         .and_then(|s| s.strip_suffix(b"\""))
         .unwrap_or(path);
     if !detail.trim().is_empty()
-        || !path.starts_with(b"/")
         || path.ends_with(b"/")
         || path.iter().any(|b| b.is_ascii_control() || *b == b'"')
     {
         return Err(SaveError::Unconfirmed);
     }
+    #[cfg(unix)]
+    let path = {
+        use std::os::unix::ffi::OsStrExt;
+        PathBuf::from(std::ffi::OsStr::from_bytes(path))
+    };
+    #[cfg(not(unix))]
+    let path = PathBuf::from(std::str::from_utf8(path).map_err(|_| SaveError::Unconfirmed)?);
+    if !path.is_absolute() {
+        return Err(SaveError::Unconfirmed);
+    }
+    // The default can still name a deleted file. A filesystem lookup can also stall,
+    // so only the waiting thread can authorize the add, within the original deadline.
+    let path = reserve_lookup(path, deadline).map_err(SaveError::ProbeTool)?;
+    let lookup = pipe(move || metadata(&path)).map_err(SaveError::ProbeTool)?;
+    match receive(lookup, deadline) {
+        Ok(metadata) if metadata.is_file() => {}
+        Ok(_) => return Err(SaveError::Unconfirmed),
+        Err(e) if e.kind() == ErrorKind::NotFound => return Err(SaveError::Missing(MISSING_FILE)),
+        Err(e) => return Err(SaveError::ProbeTool(e)),
+    }
     if Instant::now() >= deadline {
         return Err(SaveError::ProbeTool(ErrorKind::TimedOut.into()));
     }
     invoke(&["-i"], Some(line), deadline).map_err(SaveError::Tool)
+}
+
+fn reserve_lookup(path: PathBuf, deadline: Instant) -> io::Result<Arc<Path>> {
+    // #3688 implementer, 2026-12-25: room for the daemon, vault and A2A to check distinct
+    // paths at once, a conservative estimate. A stuck filesystem call keeps its slot
+    // after timeout so retries cannot pile up more threads behind it.
+    const MAX_LOOKUPS: usize = 3;
+    static ACTIVE: Mutex<Vec<Weak<Path>>> = Mutex::new(Vec::new());
+    while Instant::now() < deadline {
+        {
+            let mut active = ACTIVE.lock().unwrap_or_else(PoisonError::into_inner);
+            active.retain(|entry| entry.strong_count() != 0);
+            if active.len() < MAX_LOOKUPS
+                && !active
+                    .iter()
+                    .any(|entry| entry.upgrade().as_deref() == Some(path.as_path()))
+            {
+                let path = Arc::<Path>::from(path);
+                active.push(Arc::downgrade(&path));
+                return Ok(path);
+            }
+        }
+        pause(deadline);
+    }
+    Err(ErrorKind::TimedOut.into())
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+#[allow(clippy::unwrap_used)]
+fn a_stalled_file_check_cannot_multiply_on_retry_or_write_late() {
+    use std::fs::{Metadata, metadata};
+
+    fn attempt(
+        path: &Path,
+        adds: &mut usize,
+        lookup: impl FnOnce(&Path) -> io::Result<Metadata> + Send + 'static,
+    ) -> Result<Reply, SaveError> {
+        // Same one-second budget as the stalled helper tests.
+        save_checking(
+            b"",
+            Duration::from_secs(1),
+            |args, _, _| {
+                if args == ["-i"] {
+                    *adds += 1;
+                }
+                Ok(Reply {
+                    code: Some(0),
+                    stdout: Zeroizing::new(path.as_os_str().as_encoded_bytes().to_vec()),
+                    stderr: Vec::new(),
+                })
+            },
+            lookup,
+        )
+    }
+
+    let held = tempfile::NamedTempFile::new().unwrap();
+    let other = tempfile::NamedTempFile::new().unwrap();
+    let (release, wait) = mpsc::channel();
+    let (finished, exited) = mpsc::channel();
+    let mut adds = 0;
+    let first = attempt(held.path(), &mut adds, move |path| {
+        wait.recv_timeout(SAVE_WAIT).map_err(io::Error::other)?;
+        let result = metadata(path);
+        finished.send(()).map_err(io::Error::other)?;
+        result
+    });
+    let (started, retries) = mpsc::channel();
+    let retry = attempt(held.path(), &mut adds, move |p| {
+        started.send(()).unwrap();
+        metadata(p)
+    });
+    let mut other_adds = 0;
+    let independent = attempt(other.path(), &mut other_adds, |p| metadata(p));
+    release.send(()).unwrap();
+    exited.recv_timeout(SAVE_WAIT).unwrap();
+    for result in [first, retry] {
+        assert!(matches!(result, Err(SaveError::ProbeTool(e)) if e.kind() == ErrorKind::TimedOut));
+    }
+    assert_eq!(retries.try_recv(), Err(mpsc::TryRecvError::Disconnected));
+    assert!(independent.is_ok());
+    assert_eq!(other_adds, 1);
+    assert_eq!(adds, 0);
+    assert!(attempt(held.path(), &mut adds, |p| metadata(p)).is_ok());
+    assert_eq!(adds, 1);
 }
 
 pub fn save_with_command(

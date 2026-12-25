@@ -70,7 +70,7 @@ impl CredentialError {
             return None;
         };
         match detail.as_str() {
-            mac::NO_DEFAULT => Some((mac::NO_DEFAULT, mac::CHOOSE_DEFAULT)),
+            mac::NO_DEFAULT | mac::MISSING_FILE => Some((detail, mac::CHOOSE_DEFAULT)),
             why if why.starts_with(mac::CHECK_FAILED) => Some((
                 why,
                 "Check access to the default keychain in Keychain Access, then retry the save",
@@ -331,18 +331,21 @@ mod macos_saves {
             "uninstalled",
             "non-executable",
             "missing",
+            "missing-file",
+            "directory",
             "empty",
             "malformed",
             "refused",
             "mixed",
             "stopped",
             "valid",
+            "non-utf8",
         ] {
             Security::case(mode, |fake| {
                 let result = fake.set("fixture", "test", "synthetic");
                 match mode {
                     "uninstalled" | "non-executable" => fake.assert_reaped(&[]),
-                    "valid" => {
+                    "valid" | "non-utf8" => {
                         fake.assert_reaped(&["probe", "add"]);
                         result.unwrap();
                         return;
@@ -350,6 +353,13 @@ mod macos_saves {
                     _ => fake.assert_reaped(&["probe"]),
                 }
                 let why = result.unwrap_err();
+                if mode == "missing-file" {
+                    assert!(why.contains("default keychain file is missing"), "{why}");
+                    assert!(!why.contains("login keychain.db"));
+                }
+                if mode == "directory" {
+                    assert_eq!(why, mac::UNCONFIRMED);
+                }
                 assert_eq!(
                     why.contains("no default keychain"),
                     mode == "missing",
@@ -504,7 +514,7 @@ fn set_macos(
     match mac::save_with_command(security, cmd.as_bytes(), wait) {
         Ok(out) if out.code == Some(0) => Ok(()),
         Ok(_) => Err("macOS keychain refused credential write".into()),
-        Err(mac::SaveError::NoDefault) => Err(mac::NO_DEFAULT.into()),
+        Err(mac::SaveError::Missing(why)) => Err(why.into()),
         Err(mac::SaveError::Unconfirmed) => Err(mac::UNCONFIRMED.into()),
         Err(mac::SaveError::Probe(out)) => Err(match out.code {
             Some(code) => format!("{}exit {code}", mac::CHECK_FAILED),

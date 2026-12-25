@@ -6427,13 +6427,15 @@ mod tests {
             )
         }
 
-        fn check(args: &[&str], input: &str, verify: impl FnOnce(Output)) {
-            Security::case("missing", |fake| {
-                let fake = Arc::new(fake);
-                let out = handler(args, input, fake.clone());
-                fake.assert_reaped(&["probe"]);
-                verify(out);
-            });
+        fn check(args: &[&str], input: &str, verify: impl Fn(&str, Output)) {
+            for mode in ["missing", "missing-file"] {
+                Security::case(mode, |fake| {
+                    let fake = Arc::new(fake);
+                    let out = handler(args, input, fake.clone());
+                    fake.assert_reaped(&["probe"]);
+                    verify(mode, out);
+                });
+            }
         }
 
         fn handler(args: &[&str], input: &str, fake: Arc<Security>) -> Output {
@@ -6481,7 +6483,7 @@ mod tests {
         #[test]
         fn auth_check_reports_the_vault_copy_without_adding_it() {
             let args = ["auth", "--provider", "github-copilot", "--check", "--json"];
-            check(&args, "", |out| {
+            check(&args, "", |_, out| {
                 assert_eq!(out.exit, EXIT_DONE);
                 let answer: Value = serde_json::from_str(&out.stdout).unwrap();
                 assert_eq!(answer["data"]["configured"], true);
@@ -6491,7 +6493,7 @@ mod tests {
 
         #[test]
         fn doctor_probe_finishes_both_lanes_without_adding_the_vault_copy() {
-            check(&["doctor", "--probe", "--json"], "", |out| {
+            check(&["doctor", "--probe", "--json"], "", |_, out| {
                 assert!(matches!(out.exit, EXIT_DONE | EXIT_FINDINGS));
                 let answer: Value = serde_json::from_str(&out.stdout).unwrap();
                 let data = &answer["data"];
@@ -6502,9 +6504,14 @@ mod tests {
             });
         }
 
-        fn refused_save(out: Output) {
+        fn refused_save(mode: &str, out: Output) {
             assert_eq!(out.exit, EXIT_ERROR);
-            assert!(out.stderr.contains("no default keychain"));
+            if mode == "missing-file" {
+                assert!(out.stderr.contains("default keychain file is missing"));
+                assert!(!out.stderr.contains("login keychain.db"));
+            } else {
+                assert!(out.stderr.contains("no default keychain"));
+            }
             assert!(out.stderr.contains("Keychain Access"));
             assert!(!out.stderr.contains("run-turn"));
         }
@@ -6537,6 +6544,7 @@ mod tests {
                 "stopped",
                 "mixed",
                 "malformed",
+                "missing-file",
                 "slow-probe",
                 "write-refused",
             ] {
