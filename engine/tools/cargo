@@ -32,14 +32,62 @@ root=$(git rev-parse --show-toplevel 2>/dev/null) || here "$@"
 git cat-file -e "origin/main:.github/workflows/$workflow" 2>/dev/null || here "$@"
 repo=$(git config --get remote.origin.url | sed -E 's#^.*github\.com[:/]##; s#\.git$##')
 
-run= ref=
-index=$(mktemp)
-finish() {
-  rm -f "$index"
-  [ -z "$run" ] || gh api -X POST "repos/$repo/actions/runs/$run/cancel" --silent 2>/dev/null
-  [ -z "$ref" ] || git push -q origin ":$ref" 2>/dev/null
+origin=$(git remote get-url origin) || stop "couldn't read origin."
+run='' ref='' owned='' dispatching=''
+index=$(mktemp "${TMPDIR:-/tmp}/cargo-run.XXXXXXXXXX") || stop "couldn't create a temporary index."
+
+# Check the old and new IDs in the push itself. Git sends that old ID to
+# receive-pack, which checks it again under the ref lock. Add to existing
+# hooks for this command only; older Git ignores hook config, so check first.
+push_ref() {
+  local name=${index##*/} check
+  local -a config
+  # Git appends the remote name and URL as arguments to the trailing colon.
+  check="read -r src new dst old &&
+    test \"\$dst \$old \$new\" = '$ref $1 ${2:-$zero}' &&
+    ! read -r extra && :"
+  config=(-c "hook.$name.event=pre-push" -c "hook.$name.command=$check")
+  if ! git "${config[@]}" hook list pre-push | grep -Fx "$name" >/dev/null; then
+    say "can't check $ref safely. Use Git with support for command-scoped pre-push hooks."
+    return 1
+  fi
+  if [ "$(git remote get-url --push --all origin)" != "$origin" ]; then
+    say "origin must push to the same single repository it reads."
+    return 1
+  fi
+  git "${config[@]}" push --porcelain --no-follow-tags --recurse-submodules=no origin "$2:$ref"
 }
-trap finish EXIT
+
+retire_ref() {
+  local tip
+  if [ -n "$owned" ]; then
+    push_ref "$owner" "" >/dev/null || say "couldn't confirm deletion of $ref."
+  fi
+  if [ "$(git remote get-url origin)" != "$origin" ] ||
+    ! tip=$(git ls-remote --refs origin "$ref" | awk -v ref="$ref" '$2 == ref {print $1}'); then
+    say "couldn't verify $ref. Check the original repository with git ls-remote --refs origin $ref"
+  elif [ -n "$tip" ]; then
+    say "origin still has $ref at $tip (this run: $owner)."
+  else
+    [ -n "$owned" ] || say "origin reports $ref absent."
+    return 0
+  fi
+  return 1
+}
+
+finish() {
+  local status=$1
+  trap '' INT TERM HUP
+  if [ -n "$dispatching" ]; then
+    say "GitHub didn't confirm the run. It may have started; check https://github.com/$repo/actions/workflows/$workflow before retrying."
+  elif [ -n "$run" ]; then
+    gh api -X POST "repos/$repo/actions/runs/$run/cancel" --silent || say "couldn't confirm cancellation of run $run."
+  fi
+  if [ -n "$ref" ] && ! retire_ref && [ "$status" = 0 ]; then status=1; fi
+  rm -f "$index"
+  exit "$status"
+}
+trap 'finish "$?"' EXIT
 trap 'exit 130' INT TERM HUP
 
 # The worktree as a commit of its own; the branch and the index stay as they are. Untracked files
@@ -48,24 +96,42 @@ cp "$(git rev-parse --git-path index)" "$index"
 new=$(git -C "$root" ls-files --others --exclude-standard -- engine)
 tree=$(export GIT_INDEX_FILE=$index; git -C "$root" add -u && git -C "$root" add -A -- engine && git write-tree) ||
   stop "couldn't read this worktree's changes (see above)."
-sha=$(git rev-parse HEAD)
+sha=$(git rev-parse --verify HEAD) || stop "couldn't read HEAD."
 if [ "$tree" != "$(git rev-parse 'HEAD^{tree}')" ]; then
   sha=$(GIT_AUTHOR_NAME=cargo-off-host GIT_AUTHOR_EMAIL=cargo-off-host@localhost \
     GIT_COMMITTER_NAME=cargo-off-host GIT_COMMITTER_EMAIL=cargo-off-host@localhost \
-    git commit-tree "$tree" -p HEAD -m "Worktree for one cargo run")
+    git commit-tree "$tree" -p HEAD -m "Worktree for one cargo run") || stop "couldn't commit the worktree."
 fi
 [ -z "$new" ] || say "sending files git doesn't track yet: $(echo $new)"
 
-ref=refs/run/$(date +%s)-$$
-git push -q origin "$sha:$ref" || stop "couldn't push this worktree to $repo (see above)."
+# Two runs of the same commit need different tips even if the name is
+# reused. Only the temporary ref points at this tag object; checkout still
+# gets the exact commit. Git cannot detect recreation of the same object.
+nonce=$(uuidgen) && [ -n "$nonce" ] || stop "couldn't identify this run."
+owner=$(git mktag <<EOF
+object $sha
+type commit
+tag cargo-run-$nonce
+tagger cargo-off-host <cargo-off-host@localhost> $(date +%s) +0000
+
+Worktree for one cargo run
+EOF
+) || stop "couldn't mark the commit for this run."
+zero=${owner//?/0}
+ref=refs/run/${index##*/}
+# Only a successful new-ref receipt proves ownership, never readback alone.
+push_ref "$zero" "$owner" | awk -F '\t' -v pair="$owner:$ref" '$1 == "*" && $2 == pair {created=1} END {exit !created}' ||
+  stop "couldn't confirm creation of $ref on $repo. Nothing dispatched."
+owned=1
 
 dir=$(git rev-parse --show-prefix)
 json=$(jq -cn '$ARGS.positional' --args -- "${args[@]//$root/@root@}")
-run=$(jq -n --arg sha "$sha" --arg os "$os" --arg dir "${dir:-.}" --arg args "$json" \
+dispatching=1
+reply=$(jq -n --arg sha "$sha" --arg os "$os" --arg dir "${dir:-.}" --arg args "$json" \
   --arg seed "${OURO_SIM_SEED-}" --arg seeds "${OURO_SIM_SEEDS-}" \
   '{ref: "main", return_run_details: true, inputs: {sha: $sha, os: $os, dir: $dir, args: $args, "sim-seed": $seed, "sim-seeds": $seeds}}' |
-  gh api -X POST "repos/$repo/actions/workflows/$workflow/dispatches" --input - --jq .workflow_run_id) && [ -n "$run" ] ||
-  stop "GitHub didn't start the run (see above)."
+  gh api -X POST "repos/$repo/actions/workflows/$workflow/dispatches" --input - --jq .workflow_run_id) && [[ "$reply" =~ ^[1-9][0-9]*$ ]] || exit 1
+run=$reply dispatching=
 url=https://github.com/$repo/actions/runs/$run
 say "running on $os: $url"
 SECONDS=0 seen=
