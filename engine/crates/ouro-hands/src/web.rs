@@ -14,7 +14,7 @@
 //! - Enforces a 2 MiB download cap and 20s deadline.
 
 use crate::amazon;
-use ouro_core::{Effect, ToolCall, ToolContext, ToolDescriptor, ToolExecutor, ToolOutcome};
+use ouro_core::{Effect, ToolCall, ToolContext, ToolDescriptor, ToolExecutor, ToolOutcome, Trust};
 use serde_json::{Value, json};
 use std::io::Read;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
@@ -521,8 +521,11 @@ impl ToolExecutor for WebTools {
         if call.name != "fetch_url" {
             return ToolOutcome::error(format!("unknown tool `{}`", call.name));
         }
-        if let Err(why) = ctx.needs_friend("fetch_url") {
-            return ToolOutcome::error(why);
+        if ctx.trust < Trust::Friend {
+            return ToolOutcome::error(format!(
+                "`fetch_url` requires Friend or Family trust; effective trust is {:?}",
+                ctx.trust
+            ));
         }
         match self.fetch_url(&call.input, ctx.trust) {
             Ok(text) => ToolOutcome::ok(text),
@@ -1396,7 +1399,6 @@ fn format_timestamp(total_secs: u64) -> String {
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
     use super::*;
-    use ouro_core::Trust;
     use std::collections::HashMap;
     use std::io::{BufRead, BufReader, Write};
     use std::net::TcpListener;
