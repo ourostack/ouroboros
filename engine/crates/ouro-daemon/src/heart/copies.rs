@@ -1217,6 +1217,28 @@ impl Copies {
         self.done(key)
     }
 
+    /// Whether another copy finished the run `key`, or took it up after this one began it at
+    /// `began_ms`. Of two that both hold it, only the first gives way. `None` until the notes have
+    /// been read since `since_ms`; like [`State::unsure`], not for ever.
+    pub(crate) fn taken_over(&self, key: &str, began_ms: u64, since_ms: u64) -> Option<bool> {
+        let now = self.clock.now_ms();
+        let state = lock(&self.state);
+        if state.heard_within(now, FORGOTTEN)
+            && state.read_ms < since_ms
+            && now.saturating_sub(since_ms) < SETTLE
+        {
+            drop(state);
+            self.kick();
+            return None;
+        }
+        Some(state.peers.values().any(|p| {
+            p.note.turns.iter().any(|t| {
+                let later = t.started_ms.is_some_and(|at| at > began_ms);
+                t.key == key && (t.state == "done" || t.state == "running" && later && p.alive(now))
+            })
+        }))
+    }
+
     /// The other copies as this one last heard them.
     pub fn others(&self) -> Vec<Other> {
         let now = self.clock.now_ms();

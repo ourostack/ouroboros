@@ -367,8 +367,9 @@ pub(crate) fn json_refusal(v: &Value) -> Option<ModelError> {
 /// [`map_http_error`] as of `now_ms`. Only what a wait can fix is an outage: 429 (and a GitHub
 /// rate-limit 403) is `RateLimited` with the wait the response asked for, 408 and 5xx (529
 /// overloaded included) are `Unavailable` carrying any `Retry-After`, and a spent quota is
-/// `QuotaExhausted`. A refused credential (401, other 403s), a request too large for the
-/// context window and any other 4xx are terminal, so no retry or failover is spent on them. A
+/// `QuotaExhausted`. A refused credential (401) is `SignInRefused`: no retry fixes it, but another
+/// provider may answer and a turn waits for another credential. Other 403s, a request too large for
+/// the context window and any other 4xx are terminal, so no retry or failover is spent on them. A
 /// 400 or 422 that is none of those is `InvalidRequest`: the provider refused what was sent, so
 /// the turn repairs the request once (see [`ouro_core::exec::ModelRequest::repaired`]).
 pub fn map_http_error_at(
@@ -408,9 +409,11 @@ pub fn map_http_error_at(
         403 if forbidden_is_rate_limit(headers, &lower) => ModelError::RateLimited {
             retry_after_ms: retry.or_else(|| ratelimit_reset_wait_ms(headers, now_ms)),
         },
-        401 | 403 => ModelError::Invalid(format!(
-            "authentication or authorization rejected (HTTP {status}): {message}"
-        )),
+        401 => ModelError::SignInRefused {
+            provider: None,
+            why: format!("HTTP 401: {message}"),
+        },
+        403 => ModelError::Invalid(format!("authorization rejected (HTTP 403): {message}")),
         408 | 500..=599 => ModelError::Unavailable(with_retry(format!("HTTP {status}: {message}"))),
         400 | 422 => ModelError::InvalidRequest(format!("HTTP {status}: {message}")),
         _ => ModelError::Invalid(format!("HTTP {status}: {message}")),
@@ -905,7 +908,7 @@ mod tests {
     fn status_mapping() {
         assert!(matches!(
             map_http_error(401, &[], "{}"),
-            ModelError::Invalid(m) if m.contains("authentication")
+            ModelError::SignInRefused { .. }
         ));
         assert!(matches!(
             map_http_error(403, &[], ""),

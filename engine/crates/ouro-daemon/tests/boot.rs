@@ -1828,7 +1828,11 @@ fn a_silent_model_passes_a_turn_on_exactly_when_the_chain_does() {
         ModelError::Unreachable("connection refused".into()),
         ModelError::QuotaExhausted("spent".into()),
         ModelError::UnsupportedModel("gone".into()),
-        ModelError::Invalid("HTTP 401".into()),
+        ModelError::SignInRefused {
+            provider: None,
+            why: "HTTP 401".into(),
+        },
+        ModelError::Invalid("HTTP 403".into()),
     ] {
         for fallback in [false, true] {
             let probe = ouro_daemon::providers::LaneProbe {

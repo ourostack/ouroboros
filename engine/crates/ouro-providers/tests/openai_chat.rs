@@ -321,7 +321,7 @@ fn http_status_mapping_through_adapter() {
         let t = Arc::new(FakeTransport::new());
         t.push(FakeResponse::json(status, &body).with_header("retry-after", "2"));
         kinds.push(match fail(&provider(&t), &req("m")) {
-            ModelError::Invalid(_) => "invalid",
+            ModelError::SignInRefused { .. } => "refused",
             ModelError::QuotaExhausted(_) => "quota",
             ModelError::RateLimited {
                 retry_after_ms: Some(2000),
@@ -333,7 +333,7 @@ fn http_status_mapping_through_adapter() {
     }
     assert_eq!(
         kinds,
-        ["invalid", "quota", "rate", "unavailable", "overflow"]
+        ["refused", "quota", "rate", "unavailable", "overflow"]
     );
 }
 

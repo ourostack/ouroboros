@@ -10,7 +10,7 @@ use ouro_core::{
     CancelToken, Clock, ManualClock, ModelError, ModelEvent, ModelExecutor, ModelRequest,
     ModelStream, StopReason, Trust,
 };
-use ouro_daemon::credentials::CredentialManager;
+use ouro_daemon::credentials::{CredentialLookup, CredentialManager};
 use ouro_daemon::hands::mcp_client::{McpClientTools, McpEntryTransport, McpServerEntry};
 use ouro_daemon::heart::copies::{
     AskVault, COPIES_ONE_MACHINE, COPIES_TOO_FEW, Copies, For, Here, Place, health, report,
@@ -72,6 +72,8 @@ struct Model {
     /// The next call on any copy hangs while this is set, and takes it.
     hang: Arc<Mutex<Option<Arc<AtomicBool>>>>,
     tool: Arc<Mutex<Option<(&'static str, Value)>>>,
+    /// Its provider refuses this copy's sign-in.
+    refused: AtomicBool,
 }
 
 impl ModelExecutor for Model {
@@ -82,6 +84,13 @@ impl ModelExecutor for Model {
     ) -> Result<ModelStream, ModelError> {
         let asked = request.messages.last().map(|m| format!("{:?}", m.content));
         self.asked.lock().unwrap().push(asked.unwrap_or_default());
+        if self.refused.load(SeqCst) {
+            let why = "HTTP 401".into();
+            return Err(ModelError::SignInRefused {
+                provider: None,
+                why,
+            });
+        }
         let hang = self.hang.lock().unwrap().take();
         while hang.as_ref().is_some_and(|h| h.load(SeqCst)) {
             std::thread::sleep(Duration::from_millis(10));
@@ -288,6 +297,7 @@ impl World {
             asked: Mutex::default(),
             hang: Arc::clone(&self.hang),
             tool: Arc::clone(&self.tool),
+            refused: AtomicBool::new(false),
         });
         let executor: Arc<dyn ModelExecutor> = model.clone();
         let host =
@@ -608,6 +618,87 @@ fn a_run_whose_trail_stands_still_is_taken_over_though_its_copy_beats_on() {
     let took = took.expect("the other copy ran it");
     assert!((3 * MINUTE..=4 * MINUTE).contains(&took), "{took}");
     w.settled();
+    assert_eq!((a.asked("remember bins"), b.asked("remember bins")), (1, 1));
+}
+
+/// Copy `a` runs "bins" and its sign-in is refused.
+fn refused_in_a_run(w: &World, a: &Copy, b: &Copy) {
+    // As in the agent's daemon, where turns wait, and with a stored credential to change.
+    a.daemon
+        .deferred_lane_executor(LaneName::Outward, &CredentialLookup::default());
+    a.daemon.interrupted_turns().unwrap();
+    w.pass(5 * MINUTE, &[a, b]);
+    a.remind("bins", w.clock.now_ms() + 2 * MINUTE);
+    w.pass(MINUTE, &[a, b]);
+    a.model.refused.store(true, SeqCst);
+}
+
+fn bins(copy: &Copy) -> Option<ouro_arc::TurnStatus> {
+    let turns = copy.store.recent_turns(0, 50).unwrap();
+    let turn = turns.iter().find(|t| t.key.starts_with("scheduled:bins"))?;
+    Some(copy.store.turn_attempt(&turn.key).unwrap()?.status)
+}
+
+#[test]
+fn a_run_that_waits_for_a_sign_in_is_not_taken_over() {
+    let w = World::new();
+    let (a, b) = (w.start("mini"), w.start("studio"));
+    refused_in_a_run(&w, &a, &b);
+    w.clock.advance(MINUTE + 15 * SECOND);
+    a.copies.beat();
+    std::thread::scope(|s| {
+        let ticking = s.spawn(|| a.scheduler.tick());
+        while a.asked("remember bins") == 0 {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        // The waiting turn beats every 5 real seconds, which is less than a minute here.
+        for _ in 0..55 {
+            w.clock.advance(4 * SECOND);
+            a.copies.beat();
+            b.copies.beat();
+            assert!(b.scheduler.tick().errors.is_empty());
+            std::thread::sleep(Duration::from_millis(400));
+        }
+        assert!(!ticking.is_finished(), "it still waits");
+        a.daemon.reload_credential("synthetic");
+        assert!(ticking.join().unwrap().errors.is_empty());
+    });
+    assert_eq!(b.asked("remember bins"), 0);
+    assert_eq!(bins(&a), Some(ouro_arc::TurnStatus::Completed));
+}
+
+/// On 2026-12-25 the lost sign-in was also the one that fetched and pushed the notes.
+#[test]
+fn a_run_taken_over_while_the_notes_were_out_of_reach_is_left_to_the_other_copy() {
+    let w = World::new();
+    let (a, b) = (w.start("mini"), w.start("studio"));
+    refused_in_a_run(&w, &a, &b);
+    let ticking = std::thread::scope(|s| {
+        w.clock.advance(MINUTE + 15 * SECOND);
+        a.copies.beat();
+        let ticking = s.spawn(|| a.scheduler.tick());
+        while a.asked("remember bins") == 0 {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        a.copies.beat();
+        // Only `b` tells anything from here on.
+        w.pass(6 * MINUTE, &[&b]);
+        assert_eq!(b.asked("remember bins"), 1, "it took the run over");
+        a.daemon.reload_credential("synthetic");
+        while !ticking.is_finished() {
+            a.copies.beat();
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        ticking.join().unwrap()
+    });
+    assert!(ticking.errors.is_empty(), "{:?}", ticking.errors);
+    assert_ne!(
+        bins(&a),
+        Some(ouro_arc::TurnStatus::Completed),
+        "it gave way"
+    );
+    a.model.refused.store(false, SeqCst);
+    w.pass(5 * MINUTE, &[&a, &b]);
     assert_eq!((a.asked("remember bins"), b.asked("remember bins")), (1, 1));
 }
 

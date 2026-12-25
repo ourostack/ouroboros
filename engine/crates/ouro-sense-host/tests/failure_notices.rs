@@ -137,6 +137,74 @@ fn a_failure_in_the_owners_own_chat_is_told_there_when_recovery_fails_too() {
 }
 
 #[test]
+fn a_notice_goes_in_the_thread_the_owner_wrote_in_and_nowhere_else() {
+    let rig = rig_with(failing_on_fail(), |_| {});
+    let (client, rec) = connected(&rig);
+    owner_writes_first(&rig, &client, &rec);
+    let from = |chat: &str, who: &str, key: &str, thread: Option<&str>| {
+        let mut message = inbound("chat-dm", chat, who, key, "fail");
+        message.thread_id = thread.map(Into::into);
+        client.send_inbound(&message).unwrap();
+        assert!(rig.host.wait_idle(T));
+        let sent = rec.outbound.lock().unwrap().last().unwrap().clone();
+        assert_eq!(sent.conversation_id, OWNER_CHAT);
+        assert!(sent.text.contains("couldn't recover"), "{}", sent.text);
+        assert_eq!(sent.in_reply_to, None);
+        sent.thread_id
+    };
+    let in_thread = from(OWNER_CHAT, "alice-ext", "o2", Some("t-1"));
+    assert_eq!(in_thread.as_deref(), Some("t-1"));
+    assert_eq!(from("dm;-;bob", "bob-ext", "b1", Some("t-2")), None);
+    client.shutdown();
+
+    let rig = rig_with(failing_on_fail(), |_| {});
+    let (client, rec) = connected(&rig);
+    owner_writes_first(&rig, &client, &rec);
+    let message = inbound("chat-dm", OWNER_CHAT, "alice-ext", "o2", "fail");
+    client.send_inbound(&message).unwrap();
+    assert!(rig.host.wait_idle(T));
+    assert_eq!(rec.outbound.lock().unwrap()[1].thread_id, None);
+    client.shutdown();
+}
+
+/// On 2026-12-25 an answer went out with `send_message`, the next model call failed, and the owner
+/// read that there was no answer.
+#[test]
+fn a_turn_that_wrote_to_its_chat_before_it_failed_is_never_called_unanswered() {
+    for outage in [false, true] {
+        let briefs = Arc::new(Mutex::new(Vec::new()));
+        let seen = Arc::clone(&briefs);
+        let runner = FnRunner::new(move |req, _| {
+            if !req.text.contains("fail") {
+                return TurnReply::Text("ok".into());
+            }
+            seen.lock().unwrap().push(req.text.clone());
+            TurnReply::Failed {
+                retryable: outage,
+                outage,
+                detail: "HTTP 400".into(),
+            }
+        });
+        let rig = rig_with(runner.clone(), |c| c.max_turn_attempts = 1);
+        let (client, rec) = connected(&rig);
+        owner_writes_first(&rig, &client, &rec);
+        runner
+            .wrote
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let mut message = inbound("chat-dm", OWNER_CHAT, "alice-ext", "o2", "fail");
+        message.thread_id = (!outage).then(|| "t1".into());
+        client.send_inbound(&message).unwrap();
+        assert!(rig.host.wait_idle(T));
+        assert_eq!(rec.texts().len(), 1, "no notice: {:?}", rec.texts());
+        assert!(rig.store.owed_inbound(0).unwrap().is_empty(), "not owed");
+        let briefs = briefs.lock().unwrap();
+        assert!(briefs.iter().all(|b| !b.contains("nothing was sent")));
+        assert_eq!(briefs.len(), if outage { 1 } else { 2 });
+        client.shutdown();
+    }
+}
+
+#[test]
 fn a_failure_in_someone_elses_chat_is_told_to_the_owner_not_them() {
     let rig = rig_with(failing_on_fail(), |_| {});
     let (client, rec) = connected(&rig);

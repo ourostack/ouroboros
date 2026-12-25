@@ -274,6 +274,8 @@ pub struct FnRunner {
     pub resume: Box<ResumeFn>,
     /// What the host recorded as friction.
     pub friction: Mutex<Vec<FrictionNote>>,
+    /// Whether its turns wrote to the chat with `send_message`.
+    pub wrote: std::sync::atomic::AtomicBool,
 }
 
 impl FnRunner {
@@ -284,11 +286,20 @@ impl FnRunner {
             run: Box::new(run),
             resume: Box::new(|_| TurnReply::Silent),
             friction: Mutex::default(),
+            wrote: false.into(),
         })
     }
 }
 
 impl TurnRunner for FnRunner {
+    fn already_sent(
+        &self,
+        _: &str,
+        _: &str,
+        _: &ouro_sense_host::runner::ReplyTo,
+    ) -> Result<bool, String> {
+        Ok(self.wrote.load(std::sync::atomic::Ordering::SeqCst))
+    }
     fn run(&self, req: &TurnRequest, on_delta: &mut dyn FnMut(&str)) -> TurnReply {
         (self.run)(req, on_delta)
     }

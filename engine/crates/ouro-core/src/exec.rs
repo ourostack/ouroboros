@@ -237,6 +237,7 @@ struct TurnSignals {
     beat_at: BeatAt,
     /// The limit of each tool call under way that can say nothing for long, by its number.
     limits: Mutex<Vec<(u64, Duration)>>,
+    waiting: AtomicU64,
     parent: Option<Arc<TurnSignals>>,
 }
 
@@ -404,6 +405,17 @@ impl CancelToken {
         let call = root.beat();
         lock_limits(root).push((call, limit));
         Within(self.clone(), call)
+    }
+
+    /// Says that the turn waits for something outside it, until the returned value is dropped.
+    pub fn waiting(&self) -> Waits {
+        self.0.root().waiting.fetch_add(1, Ordering::SeqCst);
+        Waits(self.clone())
+    }
+
+    /// Whether the turn only waits, so nothing should show it as being at work.
+    pub fn waits(&self) -> bool {
+        self.0.root().waiting.load(Ordering::SeqCst) > 0
     }
 
     /// How far the turn is.
@@ -629,6 +641,15 @@ pub struct Within(CancelToken, u64);
 impl Drop for Within {
     fn drop(&mut self) {
         lock_limits(self.0.0.root()).retain(|(call, _)| *call != self.1);
+    }
+}
+
+/// A turn's wait for something outside it ([`CancelToken::waiting`]).
+pub struct Waits(CancelToken);
+
+impl Drop for Waits {
+    fn drop(&mut self) {
+        self.0.0.root().waiting.fetch_sub(1, Ordering::SeqCst);
     }
 }
 
@@ -925,6 +946,14 @@ pub enum ModelError {
     /// retry fixes it, but another provider on the lane may offer what this one does not.
     #[error("model not offered by the provider: {0}")]
     UnsupportedModel(String),
+    /// The provider refused the credential itself (HTTP 401). Only another credential fixes it, or
+    /// another provider on the lane, so a turn waits for one. `provider` is filled in by whoever
+    /// knows its name.
+    #[error("sign-in refused by the provider: {why}")]
+    SignInRefused {
+        provider: Option<String>,
+        why: String,
+    },
     #[error("invalid request or response: {0}")]
     Invalid(String),
     #[error("cancelled")]
@@ -973,10 +1002,10 @@ impl ModelError {
         )
     }
 
-    /// Whether the lane's next provider should be tried: an outage, or a model this provider
-    /// does not offer.
+    /// Whether the lane's next provider should be tried: an outage, a refused sign-in, or a model
+    /// this provider does not offer.
     pub fn fails_over(&self) -> bool {
-        self.is_outage() || matches!(self, Self::UnsupportedModel(_))
+        self.is_outage() || matches!(self, Self::UnsupportedModel(_) | Self::SignInRefused { .. })
     }
 }
 

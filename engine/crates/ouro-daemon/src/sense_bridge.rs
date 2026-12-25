@@ -339,6 +339,10 @@ impl TurnRunner for DaemonTurnRunner {
                 outage: false,
                 detail: err.to_string(),
             },
+            // The daemon stops while the turn waits for a sign-in: the next one carries on.
+            Err(crate::DaemonError::Turn(ouro_core::turn::TurnError::Model(
+                ouro_core::ModelError::SignInRefused { .. },
+            ))) if self.daemon.stopping.is_cancelled() => TurnReply::Deferred,
             Err(err) => reply_from_error(err),
         };
         ResumeReply {
