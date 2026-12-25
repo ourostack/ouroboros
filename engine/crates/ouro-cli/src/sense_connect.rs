@@ -806,25 +806,32 @@ impl Connect<'_> {
         let agent = self.agent;
         let text = match (&url, &relay) {
             (None, Some(relay)) => format!(
-                "Other agents can write to `{agent}` through the relay {relay}. Give them that address and its DID, {did}."
+                "`{agent}` listens through the relay {relay}. Give other agents that address and its DID, {did}."
             ),
             (Some(url), _) if on_this_mac(url) => format!(
-                "Agents on this Mac can write to `{agent}`. Give them its card, {}. For agents on other machines, run `{} --public-url <https address that leads to {here}>`.",
+                "`{agent}` is listening on this Mac. Share its card: {}. For agents on other machines, run `{} --public-url <https address that leads to {here}>`.",
                 card_at(url),
                 self.command()
             ),
             (url, _) => {
                 let card = card_at(url.as_deref().unwrap_or_default());
                 match (self.card)(&card).is_some_and(|seen| seen["did"] == data["did"]) {
-                    true => {
-                        format!("Other agents can write to `{agent}`. Give them its card, {card}.")
-                    }
+                    true => format!("`{agent}` is listening. Share its card: {card}."),
                     false => format!(
                         "`{agent}` listens on {here}, and its card did not come back from {card} when asked from this Mac. Check that the address leads to {here}; then give other agents that card."
                     ),
                 }
             }
         };
+        let peer = if url.is_some() {
+            "--card-url <the other agent's card URL>"
+        } else {
+            "--did <the other agent's DID> --name <name>"
+        };
+        let text = format!(
+            "{text} Before another agent can write, add it here: `ouro a2a onboard --agent {} {peer}`.",
+            agent_word(self.bundle)
+        );
         Ok(self.outcome(OutcomeState::Done, data, text))
     }
 
@@ -2530,9 +2537,11 @@ mod tests {
         let (state, said) = mac.a2a(&at, None);
         assert_eq!(state, "done", "{said}");
         let card = format!("http://{at}/.well-known/agent-card.json");
-        for word in ["Agents on this Mac", &card, "did:key:zAda", "--public-url"] {
+        let add = "ouro a2a onboard --agent ada --card-url <the other agent's card URL>";
+        for word in ["on this Mac", &card, "did:key:zAda", "--public-url", add] {
             assert!(said.contains(word), "{word}: {said}");
         }
+        assert!(!said.contains("can write to"), "{said}");
         let agent = std::fs::read_to_string(mac.bundle().join("agent.json")).unwrap();
         let agent: Value = serde_json::from_str(&agent).unwrap();
         assert_eq!(
@@ -2557,8 +2566,9 @@ mod tests {
             said.contains("https://ada.example/.well-known/agent-card.json"),
             "{said}"
         );
+        assert!(said.contains(add), "{said}");
         let (_, said) = mac.a2a(&free(), None);
-        assert!(!said.contains("Agents on this Mac"), "{said}");
+        assert!(!said.contains("on this Mac"), "{said}");
         let job = mac.a2a_job();
         assert!(
             job.ends_with(&["--public-url".into(), "https://ada.example/x".into()]),
@@ -2590,6 +2600,12 @@ mod tests {
         assert_eq!(state, "done", "{said}");
         assert!(
             said.contains("through the relay https://relay.example"),
+            "{said}"
+        );
+        assert!(
+            said.contains(
+                "ouro a2a onboard --agent ada --did <the other agent's DID> --name <name>"
+            ),
             "{said}"
         );
         assert!(!mac.a2a_job().contains(&"--public-url".to_string()));

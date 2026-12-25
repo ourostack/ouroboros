@@ -1,0 +1,1 @@
+On a Mac, `ouro connect a2a` now leaves the running job and port alone when the key for an agent's published DID is missing and there's no copy in its vault. It names the DID and explains how to restore the key. After setup it also shows how to add another agent with `ouro a2a onboard`: sharing a card alone doesn't let that agent write.

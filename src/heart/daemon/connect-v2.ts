@@ -3,7 +3,10 @@
 import * as fs from "fs"
 import * as os from "os"
 import * as path from "path"
+import { a2aKeyItem } from "../../a2a/vault-key"
 import { emitNervesEvent } from "../../nerves/runtime"
+import { getCredentialStore } from "../../repertoire/credential-access"
+import { getMachineIdentityPath, readMachineIdentity } from "../machine-identity"
 import { refreshMachineRuntimeCredentialConfig, refreshRuntimeCredentialConfig } from "../runtime-credentials"
 import { agentBundleRoot, askForKey, canAskPerson, connectRefusal, createHumanCommandProgress, currentMachineId, executeConnectProviders, runCommandProgressPhase, runOnV2, V2_PROVIDERS, v2Missing } from "./cli-exec"
 import { normalizeConnectTarget } from "./cli-parse"
@@ -604,26 +607,63 @@ export async function liveA2ACard(agent: string, deps: OuroCliDeps): Promise<{ s
   }
 }
 
+function a2aDirections(agent: string, did: string, address?: string): string {
+  const share = address ? `Share its card: ${address}.` : `Other agents reach it through its relay, as ${did}.`
+  const peer = address ? "--card-url <the other agent's card URL>" : "--did <the other agent's DID> --name <name>"
+  return ` ${share} Before another agent can write, add it here: \`ouro a2a onboard --agent ${shellArg(agent)} ${peer}\`.`
+}
+
 /** The card to give other agents. */
 async function a2aCard(agent: string, deps: OuroCliDeps): Promise<string> {
   const card = await liveA2ACard(agent, deps)
   if (!card) return ""
-  return card.address ? ` Other agents need its card: ${card.address}` : ` Other agents reach it through its relay, as ${card.did}.`
+  return a2aDirections(agent, card.did, card.address)
 }
 
 /** What the agent's v1 vault keeps for this machine, and why it can't be read when it can't. Nothing when it has no vault. */
 async function v1MachineConfig(agent: string, deps: OuroCliDeps): Promise<{ config: Record<string, unknown>; problem: string }> {
   if (!readJsonObject(path.join(agentBundleRoot(agent, deps), "agent.json")).vault) return { config: {}, problem: "" }
-  const read = await refreshMachineRuntimeCredentialConfig(agent, currentMachineId(deps))
+  return readMachineConfig(agent, currentMachineId(deps))
+}
+
+async function readMachineConfig(agent: string, machineId: string) {
+  const read = await refreshMachineRuntimeCredentialConfig(agent, machineId)
   if (read.ok) return { config: read.config, problem: "" }
   return { config: {}, problem: read.reason === "missing" ? "" : read.error }
 }
 
 /** What the vault says of A2A on this machine: its key, and where it listened. */
-async function v1A2AConfig(agent: string, deps: OuroCliDeps): Promise<Record<string, unknown>> {
-  const { config, problem } = await v1MachineConfig(agent, deps)
+async function v1A2AConfig(agent: string, machineId?: string): Promise<Record<string, unknown>> {
+  if (!machineId) return {}
+  const { config, problem } = await readMachineConfig(agent, machineId)
   if (problem) throw new Error(`The key other agents know ${agent} by may be in its vault, which can't be read: ${problem} Nothing was changed. Run: ouro vault unlock --agent ${shellArg(agent)}`)
   return config
+}
+
+/** A missing machine ID rules out a v1 lookup only when the file really is absent. */
+function machineFileAbsent(file: string): boolean {
+  try {
+    return fs.lstatSync(file, { throwIfNoEntry: false }) === undefined
+  } catch {
+    return false
+  }
+}
+
+/** Check only for the item. The sense itself opens it and verifies that its key makes this DID. */
+async function requireV2A2AKey(agent: string, did: string, hasVault: boolean, uncheckedMachineFile?: string): Promise<void> {
+  const name = shellArg(agent)
+  if (hasVault) {
+    const item = a2aKeyItem(did)
+    try {
+      if (await getCredentialStore(agent).get(item)) return
+    } catch {
+      throw new Error(`Couldn't check for the A2A key for ${did} in ${agent}'s vault. Nothing was changed. Run: ouro vault status --agent ${name}`)
+    }
+    if (uncheckedMachineFile && !machineFileAbsent(uncheckedMachineFile)) {
+      throw new Error(`Couldn't check ${agent}'s v1 A2A key for ${did}: ${uncheckedMachineFile} is unreadable or invalid. Nothing was changed. Restore access to the original machine ID, then retry \`ouro connect a2a\`.`)
+    }
+  }
+  throw new Error(`${agent}'s A2A key for ${did} is missing. Nothing was changed. Restore that same key from a backup or another machine running ${agent}: \`sense-a2a identity --identity-id ${name} --move-key-file <copy of the key file>\`. Then retry \`ouro connect a2a\`.`)
 }
 
 /**
@@ -635,13 +675,24 @@ async function connectA2A(agent: string, command: ConnectCommand, deps: OuroCliD
   const { A2A_DEFAULT_HOST, defaultA2APort } = await import("../../a2a/config")
   /* v8 ignore next -- production default: tests give their own home @preserve */
   const home = homeOf(deps)
-  const { copiedTo, v1Config } = await keepA2AIdentityForV2(agent, agentBundleRoot(agent, deps), home, () => v1A2AConfig(agent, deps))
+  const root = agentBundleRoot(agent, deps)
+  let hasVault: boolean
+  try {
+    const config = JSON.parse(fs.readFileSync(path.join(root, "agent.json"), "utf8")) as { vault?: unknown }
+    hasVault = Boolean(config.vault)
+  } catch {
+    throw connectRefusal("a2a-key-unsettled", `Couldn't read ${agent}'s agent.json to check its A2A key. Nothing was changed. Check that file, then run this again.`)
+  }
+  const machineId = hasVault ? readMachineIdentity(home)?.machineId : undefined
+  const readV1 = () => v1A2AConfig(agent, machineId)
+  const requireV2 = (did: string) => requireV2A2AKey(agent, did, hasVault, machineId ? undefined : getMachineIdentityPath(home))
+  const { copiedTo, v1Config } = await keepA2AIdentityForV2(agent, root, home, readV1, requireV2)
     .catch((error: Error) => { throw connectRefusal("a2a-key-unsettled", error.message) })
   if (copiedTo) deps.writeStdout(`Copied ${agent}'s A2A key from its vault to ${copiedTo}, so other agents still know it. It stays there whatever comes next.`)
   const listen = a2aListen(agent, deps)
   const now = listen
     ? { host: listen.slice(0, listen.lastIndexOf(":")), port: listen.slice(listen.lastIndexOf(":") + 1), publicUrl: undefined }
-    : ((v1Config ?? await v1A2AConfig(agent, deps).catch(() => ({} as Record<string, unknown>))).a2a ?? {}) as { host?: string; port?: number; publicUrl?: string }
+    : ((v1Config ?? await readV1().catch(() => ({} as Record<string, unknown>))).a2a ?? {}) as { host?: string; port?: number; publicUrl?: string }
   const host = command.a2aHost ?? now.host ?? A2A_DEFAULT_HOST
   const port = command.port ?? now.port ?? defaultA2APort(agent)
   const publicUrl = command.a2aPublicUrl ?? now.publicUrl
