@@ -21,6 +21,7 @@ use ouro_mind::now::ago;
 use ouro_mind::prompt::neutralize_turn_context_tags;
 use ouro_sense_host::friends::{BundleFriends, FriendDirectory, FriendRecord};
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::io;
 use std::path::{Path, PathBuf};
 
 /// Words that more than one card in this many uses say nothing about which card is meant.
@@ -84,6 +85,7 @@ struct Passage {
 /// The agent's open cards, read once for a turn.
 pub(crate) struct Desk {
     cards: Vec<Card>,
+    pub(super) open: OpenCards,
     /// Every card's folder by its id, finished ones too.
     folders: BTreeMap<String, PathBuf>,
     /// The peers' cards that are not on these desks, as they were when each last wrote.
@@ -93,6 +95,13 @@ pub(crate) struct Desk {
     pub(super) bundle_root: PathBuf,
     /// How many cards use each word.
     used_by: HashMap<String, usize>,
+}
+
+/// Only the agent's own cards, without peer boards, passages or logs.
+#[derive(Default)]
+pub(super) struct OpenCards {
+    pub updated: BTreeMap<String, Option<u64>>,
+    pub partial: bool,
 }
 
 /// A card on a peer's board.
@@ -186,23 +195,92 @@ pub(super) fn people(friends: &[FriendRecord]) -> Vec<String> {
 
 /// Every card on the bundle's desks, by `track/slug`.
 pub(super) fn cards_in(bundle_root: &Path) -> BTreeMap<String, PathBuf> {
-    let dirs = |dir: &Path| {
-        std::fs::read_dir(dir)
-            .into_iter()
-            .flatten()
-            .flatten()
-            .filter(|e| !e.file_name().to_string_lossy().starts_with(['_', '.']))
-            .map(|e| e.path())
-            .filter(|p| p.is_dir())
-            .collect::<Vec<_>>()
+    card_folders(bundle_root).0
+}
+
+fn card_folders(bundle_root: &Path) -> (BTreeMap<String, PathBuf>, bool) {
+    let mut partial = false;
+    let mut dirs = |dir: &Path, optional: bool| {
+        let mut found = Vec::new();
+        let entries = match std::fs::read_dir(dir) {
+            Ok(entries) => entries,
+            Err(e) => {
+                partial |= !optional || e.kind() != io::ErrorKind::NotFound;
+                return found;
+            }
+        };
+        for entry in entries {
+            let Ok(entry) = entry else {
+                partial = true;
+                continue;
+            };
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if name.starts_with(['_', '.']) {
+                continue;
+            }
+            let is_dir = entry.file_type().and_then(|kind| {
+                if kind.is_symlink() {
+                    std::fs::metadata(entry.path()).map(|m| m.is_dir())
+                } else {
+                    Ok(kind.is_dir())
+                }
+            });
+            match is_dir {
+                Ok(true) => found.push((name, entry.path())),
+                Ok(false) => {}
+                Err(_) => partial = true,
+            }
+        }
+        found
     };
-    let name = |p: &Path| Some(p.file_name()?.to_string_lossy().into_owned());
-    desk_roots(bundle_root)
-        .into_iter()
-        .flat_map(|(_, root)| dirs(&root))
-        .flat_map(|track| dirs(&track))
-        .filter_map(|dir| Some((format!("{}/{}", name(dir.parent()?)?, name(&dir)?), dir)))
-        .collect()
+    let mut folders = BTreeMap::new();
+    for (name, root) in desk_roots(bundle_root) {
+        for (track, path) in dirs(&root, name.is_none()) {
+            for (slug, dir) in dirs(&path, false) {
+                folders.insert(format!("{track}/{slug}"), dir);
+            }
+        }
+    }
+    (folders, partial)
+}
+
+impl OpenCards {
+    /// Share the turn's one read of each task.md with the topic lookup. A habit that only
+    /// needs the board doesn't have to build the search index.
+    pub(super) fn read(
+        root: &Path,
+        mut visit: impl FnMut(&str, &Path, &Page),
+    ) -> (Self, BTreeMap<String, PathBuf>) {
+        let (folders, partial) = card_folders(root);
+        let mut open = Self {
+            partial,
+            ..Self::default()
+        };
+        for (id, dir) in &folders {
+            let page = match Page::load(dir) {
+                Ok(page) => page,
+                // A track may have ordinary folders alongside its cards.
+                Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+                Err(_) => {
+                    open.partial = true;
+                    continue;
+                }
+            };
+            match page.field("status").as_deref() {
+                Some(status) if closed(status) => continue,
+                Some("paused") => {}
+                None | Some("") => open.partial = true,
+                Some(_) => {
+                    let updated = page
+                        .field("updated")
+                        .and_then(|at| ouro_arc::parse_iso8601_utc_ms(&at).ok());
+                    open.updated.insert(id.clone(), updated);
+                }
+            }
+            visit(id, dir, &page);
+        }
+        (open, folders)
+    }
 }
 
 /// The longest thing `line` quotes one of `people` saying: their name, then, in the same
@@ -234,11 +312,16 @@ pub(super) fn quote(line: &str, people: &[String]) -> Option<String> {
 
 impl Page {
     pub(super) fn read(dir: &Path) -> Option<Self> {
-        let raw = std::fs::read_to_string(dir.join("task.md")).ok()?;
+        Self::load(dir).ok()
+    }
+
+    fn load(dir: &Path) -> io::Result<Self> {
+        let raw = std::fs::read_to_string(dir.join("task.md"))?;
         let (front, body) = raw
             .strip_prefix("---\n")
-            .and_then(|rest| rest.split_once("\n---\n"))?;
-        Some(Self {
+            .and_then(|rest| rest.split_once("\n---\n"))
+            .ok_or(io::ErrorKind::InvalidData)?;
+        Ok(Self {
             front: front.to_string(),
             body: body.to_string(),
         })
@@ -299,16 +382,11 @@ pub(super) fn plain(text: &str) -> String {
 }
 
 impl Card {
-    /// The card in `dir`, unless it is finished or has none.
-    fn read(id: &str, dir: &Path, people: &[String]) -> Option<Self> {
-        let page = Page::read(dir)?;
-        if page.closed().is_some() {
-            return None;
-        }
+    fn own(id: &str, dir: &Path, page: &Page, people: &[String]) -> Self {
         let title = &page.field("title").unwrap_or_default();
         let log = std::fs::read_to_string(dir.join("log.md")).unwrap_or_default();
         let lines = page.body.lines().chain(log.lines().rev());
-        Some(Self::of("your", id, title, lines, people))
+        Self::of("your", id, title, lines, people)
     }
 
     /// A peer's open card, by what its board says of it.
@@ -358,7 +436,10 @@ impl Desk {
     pub(crate) fn seen_by(view: &View<'_>, now_ms: u64) -> Option<Self> {
         view.whole.then(|| {
             let people = people(&BundleFriends::new(view.bundle_root).records());
-            let folders = cards_in(view.bundle_root);
+            let mut cards = Vec::new();
+            let (open, folders) = OpenCards::read(view.bundle_root, |id, dir, page| {
+                cards.push(Card::own(id, dir, page, &people));
+            });
             let mut peers = Vec::new();
             let mut taught = Vec::new();
             for board in boards(view) {
@@ -382,33 +463,21 @@ impl Desk {
                         }),
                 );
             }
+            cards.extend(peers.iter().filter_map(|t| Card::theirs(t, &people)));
+            let mut used_by = HashMap::new();
+            for word in cards.iter().flat_map(|c| c.uses.keys()) {
+                *used_by.entry(word.clone()).or_insert(0) += 1;
+            }
             Self {
+                cards,
+                open,
+                folders,
+                peers,
                 taught,
                 bundle_root: view.bundle_root.to_path_buf(),
-                ..Self::of(folders, peers, &people)
+                used_by,
             }
         })
-    }
-
-    /// `people` are the names whose words count.
-    fn of(folders: BTreeMap<String, PathBuf>, peers: Vec<Theirs>, people: &[String]) -> Self {
-        let own = folders
-            .iter()
-            .filter_map(|(id, dir)| Card::read(id, dir, people));
-        let theirs = peers.iter().filter_map(|t| Card::theirs(t, people));
-        let cards: Vec<Card> = own.chain(theirs).collect();
-        let mut used_by = HashMap::new();
-        for word in cards.iter().flat_map(|c| c.uses.keys()) {
-            *used_by.entry(word.clone()).or_insert(0) += 1;
-        }
-        Self {
-            cards,
-            folders,
-            peers,
-            taught: Vec::new(),
-            bundle_root: PathBuf::new(),
-            used_by,
-        }
     }
 
     /// How much `word` says about which card is meant: more the fewer cards use it, up to 1 for a

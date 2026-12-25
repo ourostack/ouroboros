@@ -103,11 +103,12 @@ pub struct Asked {
     pub due: Option<String>,
 }
 
-/// What is live on a card or task that people's asks are on: a link to a card says where work
-/// would be done, not that any is.
+/// What is live on an open card or a task keeping an ask.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Work {
     pub id: String,
+    /// Time since the card's own `updated` stamp, if known.
+    pub updated_ago_ms: Option<u64>,
     /// The sessions and tasks running on it now.
     pub running: Vec<String>,
     /// What will wake the agent for it, and in how long, where that has a time.
@@ -169,8 +170,11 @@ pub struct NowBoard {
     pub rested: Vec<Rested>,
     pub asked: Vec<Asked>,
     pub untold: Vec<Untold>,
-    /// Each card and task in `asked`, where only Family reads.
+    /// Where only Family reads: work keeping asks, and other open cards with nothing live.
     pub work: Vec<Work>,
+    pub cards_unknown: bool,
+    pub work_unknown: bool,
+    pub remote_unknown: bool,
     /// The standing watches that name no card, so may cover any in `work`.
     pub unnamed: Vec<String>,
     pub due: Vec<Due>,
@@ -191,6 +195,7 @@ impl NowBoard {
             && self.rested.is_empty()
             && self.asked.is_empty()
             && self.untold.is_empty()
+            && (self.gist || (self.work.is_empty() && !self.cards_unknown && !self.work_unknown))
             && self.due.is_empty()
             && self.waiting.is_empty()
     }
@@ -255,26 +260,8 @@ impl NowBoard {
                 clean(&u.id)
             ));
         }
-        let (idle, live): (Vec<&Work>, Vec<&Work>) = self
-            .work
-            .iter()
-            .partition(|w| w.running.is_empty() && w.wakes.is_empty());
-        out.extend(live.iter().map(|w| format!("- on {}", w.line())));
-        if !idle.is_empty() {
-            let idle: Vec<String> = idle.iter().map(|w| w.line()).collect();
-            let watches: Vec<String> = self
-                .unnamed
-                .iter()
-                .map(|w| format!("\"{}\"", gist(w)))
-                .collect();
-            let idle = idle.join("; ");
-            out.push(match watches.is_empty() {
-                true => format!("{IDLE}{idle}"),
-                false => format!(
-                    "{UNSURE}{}. Look before starting one: {idle}",
-                    watches.join(", ")
-                ),
-            });
+        if !self.gist {
+            self.show_work(&mut out);
         }
         for d in &self.due {
             let when = match &d.day {
@@ -312,6 +299,48 @@ impl NowBoard {
             out.push(format!("- {}", clean(p)));
         }
         Some(out.join("\n"))
+    }
+
+    fn show_work(&self, out: &mut Vec<String>) {
+        if self.cards_unknown {
+            out.push("- some cards are unknown: I couldn't read the whole desk".into());
+        }
+        if self.work_unknown {
+            out.push("- work on open cards is unknown: I couldn't read all tasks, watches or sessions. Look before starting one.".into());
+            return;
+        }
+        let (mut idle, live): (Vec<_>, Vec<_>) = self.work.iter().partition(|w| w.idle());
+        out.extend(live.iter().map(|w| format!("- on {}", w.line())));
+        if idle.is_empty() {
+            return;
+        }
+        if self.remote_unknown {
+            out.push(
+                "- watches on other machines are unknown: I couldn't confirm their latest notes"
+                    .into(),
+            );
+        }
+        // #3623 reported four missed cards. This lane chose four on 2026-12-25 to fit that
+        // case on one line; tentative, only the display is limited.
+        const SHOWN: usize = 4;
+        idle.sort_by_key(|w| std::cmp::Reverse(w.updated_ago_ms));
+        let mut shown: Vec<_> = idle.iter().take(SHOWN).map(|w| w.line()).collect();
+        if idle.len() > SHOWN {
+            shown.push(format!("{} more", idle.len() - SHOWN));
+        }
+        let idle = shown.join("; ");
+        let watches: Vec<String> = self
+            .unnamed
+            .iter()
+            .map(|w| format!("\"{}\"", gist(w)))
+            .collect();
+        out.push(match watches.is_empty() {
+            true => format!("{IDLE}{idle}"),
+            false => format!(
+                "{UNSURE}{}. Look before starting one: {idle}",
+                watches.join(", ")
+            ),
+        });
     }
 
     /// What the other sessions sent and why they rested, for a turn already running: `None` when
@@ -422,7 +451,15 @@ impl NowBoard {
 }
 
 impl Work {
+    pub fn idle(&self) -> bool {
+        self.running.is_empty() && self.wakes.is_empty()
+    }
+
     fn line(&self) -> String {
+        let updated = (self.idle() && self.id.contains('/')).then(|| match self.updated_ago_ms {
+            Some(ms) => format!("updated {} ago", ago(ms)),
+            None => "last update unknown".into(),
+        });
         let running = self
             .running
             .iter()
@@ -445,7 +482,7 @@ impl Work {
                 ended.join(", ")
             )
         });
-        let parts: Vec<String> = running.chain(wakes).chain(ended).collect();
+        let parts: Vec<String> = running.chain(wakes).chain(updated).chain(ended).collect();
         match parts.is_empty() {
             true => clean(&self.id),
             false => format!("{} ({})", clean(&self.id), parts.join("; ")),
@@ -519,6 +556,58 @@ mod tests {
     }
 
     #[test]
+    fn idle_cards_alone_make_a_full_board_but_never_a_gist() {
+        let board = NowBoard {
+            work: vec![Work {
+                id: "trips/ferry".into(),
+                ..Work::default()
+            }],
+            ..NowBoard::default()
+        };
+        let text = board.render().unwrap_or_default();
+        assert!(text.contains("look before starting one"), "{text}");
+        assert!(text.contains("trips/ferry (last update unknown)"), "{text}");
+        assert_eq!(board.render_news(), None);
+        assert_eq!(
+            NowBoard {
+                gist: true,
+                ..board
+            }
+            .render(),
+            None
+        );
+    }
+
+    #[test]
+    fn an_incomplete_read_never_looks_like_an_empty_desk() {
+        let mut board = NowBoard {
+            cards_unknown: true,
+            ..NowBoard::default()
+        };
+        assert!(board.render().unwrap().contains("some cards are unknown"));
+        board.work.push(Work {
+            id: "site/print".into(),
+            updated_ago_ms: Some(14 * 3_600_000),
+            ..Work::default()
+        });
+        board.remote_unknown = true;
+        let text = board.render().unwrap();
+        assert!(
+            text.contains("watches on other machines are unknown"),
+            "{text}"
+        );
+        assert!(text.contains("site/print (updated 14h ago)"), "{text}");
+        board.work_unknown = true;
+        let text = board.render().unwrap();
+        assert!(
+            text.contains("work on open cards is unknown") && !text.contains(IDLE),
+            "{text}"
+        );
+        board.gist = true;
+        assert_eq!(board.render(), None);
+    }
+
+    #[test]
     fn what_someone_asked_shows_its_words_date_and_what_is_live_on_it() {
         let ended = |session: &str, ago_ms, silent| Ended {
             session: session.into(),
@@ -565,7 +654,7 @@ mod tests {
                 "- Pat asked: \"book it\"; due 2026-12-24; on trips/boat [a1]",
                 "- on site/film (script is running; \"the job exits\" wakes me; \"Ring Sam\" wakes me in 7h; ended, and no watch or task names them: art 1m ago, ink 2m ago)",
                 &format!(
-                    "{IDLE}trips/boat (ended, and no watch or task names them: looks 3h ago, without a word); site/launch"
+                    "{IDLE}trips/boat (last update unknown; ended, and no watch or task names them: looks 3h ago, without a word); site/launch (last update unknown)"
                 ),
             ]
         );
@@ -575,7 +664,7 @@ mod tests {
         };
         let text = board.render().unwrap();
         assert!(text.ends_with(&format!(
-            "{UNSURE}\"on mini: a lane needs a move\". Look before starting one: trips/boat (ended, and no watch or task names them: looks 3h ago, without a word); site/launch"
+            "{UNSURE}\"on mini: a lane needs a move\". Look before starting one: trips/boat (last update unknown; ended, and no watch or task names them: looks 3h ago, without a word); site/launch (last update unknown)"
         )), "{text}");
     }
 

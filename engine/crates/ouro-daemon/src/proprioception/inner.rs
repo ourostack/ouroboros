@@ -5,6 +5,7 @@ pub(crate) mod fix;
 use crate::heart::notes::{self, Past};
 use crate::heart::obligations::{ASKED, PROMISE_KINDS, due_ms, unkept};
 use crate::proprioception::now_board::View;
+use crate::proprioception::related::Desk;
 use ouro_arc::{
     ArcStore, JobStatus, KIND_HABITS, OwedChat, extract_habit_status, lifecycle_open,
     record_due_ms, record_time_ms,
@@ -28,7 +29,16 @@ pub(crate) fn shared_now(
     inner: Option<&dyn ModelExecutor>,
     now_ms: u64,
 ) -> Vec<String> {
-    let board = view.board(now_ms);
+    with_desk(view, inner, now_ms, None)
+}
+
+pub(crate) fn with_desk(
+    view: &View<'_>,
+    inner: Option<&dyn ModelExecutor>,
+    now_ms: u64,
+    desk: Option<&Desk>,
+) -> Vec<String> {
+    let board = view.board(now_ms, desk);
     let body = inner.map(|model| {
         sense(
             view.arc,

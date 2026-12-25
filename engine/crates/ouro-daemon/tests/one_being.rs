@@ -1088,6 +1088,131 @@ fn a_promise_closed_without_the_message_that_told_them_shows_as_not_told() {
     assert!(!board(OWNER_CHAT, "friend-owner").contains("not told"));
 }
 
+#[test]
+fn the_full_board_finds_idle_cards_without_asks_and_skips_paused_and_live_work() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = bundle(dir.path());
+    for (slug, status) in [
+        ("boat", "blocked"),
+        ("boat-trip", "processing"),
+        ("train", "processing"),
+        ("props", "processing"),
+        ("later", "paused"),
+        ("tickets", "done"),
+        ("flights", "cancelled"),
+    ] {
+        write(
+            &root,
+            &format!("desk/trips/{slug}/task.md"),
+            &format!("---\nstatus: {status}\nupdated: '2026-12-19T00:30:00Z'\n---\n"),
+        );
+    }
+    let d = Daemon::open(&root)
+        .unwrap()
+        .with_clock(Arc::new(ManualClock::new(T1430)));
+    let arc = d.arc_store().unwrap();
+    for (id, status, prompt) in [
+        ("watch", ouro_arc::TASK_WATCHING, "Check the route"),
+        ("ride", "active", "Book trips/train"),
+        ("old", "completed", "Check trips/boat"),
+    ] {
+        let task = json!({"id": id, "title": id, "prompt": prompt, "schedule": "once",
+            "enabled": true, "one_shot": true, "status": status, "next_run_ms": T1430 + MIN});
+        arc.put_record(ouro_arc::KIND_SCHEDULED_TASKS, id, &task)
+            .unwrap();
+    }
+    let watch = json!({"job_id": "j", "command": "check trips/boat-trip", "cwd": "/",
+        "wake_on": "exit", "expires_at_ms": T1430 + MIN, "max_wakes": 1, "done": false});
+    arc.put_record(ouro_arc::KIND_JOB_MONITORS, "watch", &watch)
+        .unwrap();
+    let (model, started, release) = drafting();
+    std::thread::scope(|s| {
+        let turn = s.spawn(|| d.run_turn(&TurnRequest::new("art", "Make trips/props."), &model));
+        started.recv().unwrap();
+        let seen = turn_context(&asked(&d, "cli:board", Trust::Family, "hi")[0]);
+        release.send(()).unwrap();
+        turn.join().unwrap().unwrap();
+        let idle = seen
+            .lines()
+            .find(|l| l.contains("look before starting one"));
+        assert_eq!(
+            idle.and_then(|l| l.split_once("one): "))
+                .map(|(_, ids)| ids),
+            Some("trips/boat (updated 38h ago)"),
+            "{seen}"
+        );
+        assert!(!seen.contains("- on trips/"), "{seen}");
+    });
+    assert_eq!(arc.list_scheduled_tasks().unwrap().len(), 3);
+}
+
+#[test]
+fn a_partial_desk_keeps_readable_cards_and_an_unreadable_card_alone_is_unknown() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = bundle(dir.path());
+    std::fs::create_dir_all(root.join("desk/site/broken/task.md")).unwrap();
+    let d = Daemon::open(&root)
+        .unwrap()
+        .with_clock(Arc::new(ManualClock::new(T1430)));
+    let board = |session, trust| turn_context(&asked(&d, session, trust, "hi")[0]);
+    assert!(board("cli:first", Trust::Family).contains("some cards are unknown"));
+    write(
+        &root,
+        "desk/site/launch/task.md",
+        "---\nstatus: processing\nupdated: not-a-date\n---\n",
+    );
+    let seen = board("cli:partial", Trust::Family);
+    assert!(seen.contains("some cards are unknown"), "{seen}");
+    assert!(seen.contains("site/launch (last update unknown)"), "{seen}");
+    let restricted = board("cli:friend", Trust::Friend);
+    assert!(!restricted.contains("site/") && !restricted.contains("cards are unknown"));
+
+    let mut notice = TurnRequest::new("scheduled:refusal-test", "A private notice");
+    notice.transport = Some("scheduler".into());
+    notice.trust = Trust::Family;
+    let model = Recording(Mutex::default());
+    d.run_turn(&notice, &model).unwrap();
+    let seen = turn_context(&model.0.lock().unwrap()[0]);
+    assert!(!seen.contains("site/") && !seen.contains("cards are unknown"));
+}
+
+#[test]
+fn idle_cards_are_oldest_first_with_one_count_for_the_rest() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = bundle(dir.path());
+    for hour in 1..=6 {
+        write(
+            &root,
+            &format!("desk/site/page-{}/task.md", 7 - hour),
+            &format!("---\nstatus: processing\nupdated: 2026-12-20T{hour:02}:30:00Z\n---\n"),
+        );
+    }
+    let d = Daemon::open(&root)
+        .unwrap()
+        .with_clock(Arc::new(ManualClock::new(T1430)));
+    let arc = d.arc_store().unwrap();
+    write(
+        &root,
+        "desk/site/held/task.md",
+        "---\nstatus: paused\n---\n",
+    );
+    for slug in ["held", "page-5"] {
+        let ask = json!({"status": "asked", "words": "draw it", "keptBy": format!("site/{slug}"),
+            "createdAt": "2026-12-20T10:00:00Z", "origin": {"friendId": "friend-owner"}});
+        arc.put_record(ouro_arc::KIND_OBLIGATIONS, slug, &ask)
+            .unwrap();
+    }
+    let seen = turn_context(&asked(&d, "cli:board", Trust::Family, "hi")[0]);
+    assert!(seen.contains("on site/held [held]"), "{seen}");
+    assert_eq!(seen.matches("site/held").count(), 1, "{seen}");
+    assert_eq!(seen.matches("site/page-5").count(), 2, "{seen}");
+    assert!(
+        seen.contains("site/page-6 (updated 13h ago); site/page-5 (updated 12h ago); site/page-4 (updated 11h ago); site/page-3 (updated 10h ago); 2 more"),
+        "{seen}"
+    );
+    assert!(!seen.contains("site/page-1") && !seen.contains("site/page-2"));
+}
+
 /// A film's pictures were stopped and nothing was going to start them again. The board said the
 /// film's card "is doing it", because one session of three was still being watched, and the person
 /// had to ask. A card now says what is live on it, and which sessions ended with nobody waiting.
@@ -1185,7 +1310,7 @@ fn an_ask_says_what_is_live_on_its_card_and_what_nothing_will_wake() {
         "{seen}"
     );
     let line = format!(
-        "{idle}site/film (ended, and no watch or task names them: look 1h ago, without a word); site/launch (ended, and no watch or task names them: posters 1h ago, without a word)"
+        "{idle}site/film (last update unknown; ended, and no watch or task names them: look 1h ago, without a word); site/launch (last update unknown; ended, and no watch or task names them: posters 1h ago, without a word)"
     );
     assert!(seen.contains(&line), "{seen}");
 
@@ -1234,7 +1359,7 @@ fn an_ask_says_what_is_live_on_its_card_and_what_nothing_will_wake() {
         "{seen}"
     );
     watch("w-1", "Session look ended. Read card site/film.", true);
-    assert!(board(Trust::Family).contains(&format!("{idle}site/film (ended")));
+    assert!(board(Trust::Family).contains(&format!("{idle}site/film (last update unknown; ended")));
 
     // A session's own watch counts for its card though it names neither.
     let mut own = json!({"id": "t-1", "title": "Check the render", "prompt": "Is it done?",
@@ -2778,6 +2903,11 @@ fn a_chat_a_friend_reads_keeps_only_the_gist_of_other_chats() {
     use ouro_sense_host::identity::{GroupChat, Participant};
     let dir = tempfile::tempdir().unwrap();
     let root = bundle(dir.path());
+    write(
+        &root,
+        "desk/home/private/task.md",
+        "---\nstatus: processing\nupdated: 2026-12-20T13:30:00Z\n---\n",
+    );
     let clock = Arc::new(ManualClock::new(T1430));
     let d = Daemon::open(&root).unwrap().with_clock(clock.clone());
     let secret = format!("{} the end", "x".repeat(300));
@@ -2807,8 +2937,12 @@ fn a_chat_a_friend_reads_keeps_only_the_gist_of_other_chats() {
     );
     let unnamed = context("imessage:unnamed", vec![]);
     assert!(!unnamed.contains("the end"), "{unnamed}");
+    for restricted in [&mixed, &unnamed] {
+        assert!(!restricted.contains("home/private"), "{restricted}");
+    }
     let family = context("imessage:family", vec![pat]);
     assert!(family.contains("the end"), "{family}");
+    assert!(family.contains("home/private (updated 1h ago)"), "{family}");
 }
 
 /// A habit's turn as the scheduler runs it.
@@ -3213,7 +3347,11 @@ fn a_turn_starts_with_what_a_person_already_ruled_about_it() {
 
     // It is in the chat's history now.
     let again = context(asked(&d, OWNER_CHAT, Trust::Family, BRIEF));
-    assert!(!again.contains("home/agent-runs-anywhere"), "{again}");
+    assert!(
+        !again.contains("your open card home/agent-runs-anywhere"),
+        "{again}"
+    );
+    assert!(!again.contains(RULING), "{again}");
     let small = context(asked(
         &d,
         "chat-small",

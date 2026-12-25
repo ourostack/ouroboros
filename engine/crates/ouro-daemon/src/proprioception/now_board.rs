@@ -15,11 +15,12 @@ use crate::heart::copies::{Copies, same_chat};
 use crate::heart::monitors;
 use crate::heart::obligations::{ASKED, DUE_SOON_MS, PROMISE_KINDS, due_ms, title, unkept};
 use crate::local_time;
-use crate::proprioception::related::about;
+use crate::proprioception::related::{Desk, OpenCards, about};
 use crate::proprioception::steering::Steering;
 use ouro_arc::{
-    ArcStore, JobMonitor, KIND_OBLIGATIONS, Mark, Moment, MomentKind, ScheduledTask, Span,
-    TASK_WATCHING, day_from_ms, lifecycle_open, record_due_ms, record_time_ms,
+    ArcStore, JobMonitor, KIND_JOB_MONITORS, KIND_OBLIGATIONS, Mark, Moment, MomentKind,
+    RunningInbound, ScheduledTask, Span, TASK_WATCHING, day_from_ms, lifecycle_open, record_due_ms,
+    record_time_ms,
 };
 use ouro_core::{Message, Role};
 use ouro_mind::now::{
@@ -28,7 +29,7 @@ use ouro_mind::now::{
 use ouro_sense_host::friends::{BundleFriends, FriendDirectory, FriendRecord};
 use ouro_sense_host::steer::ActiveTurn;
 use serde_json::Value;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
 
 /// How far back a running turn's message is looked for.
@@ -65,7 +66,7 @@ fn place(on: &str, what: &str) -> String {
 
 impl View<'_> {
     /// The board a turn starts with.
-    pub(crate) fn board(&self, now_ms: u64) -> NowBoard {
+    pub(crate) fn board(&self, now_ms: u64, desk: Option<&Desk>) -> NowBoard {
         let Self {
             arc,
             bundle_root,
@@ -73,17 +74,14 @@ impl View<'_> {
             ..
         } = *self;
         let labels = Labels::new(arc, bundle_root);
-        let running = arc
-            .running_inbound(now_ms.saturating_sub(RUNNING_WINDOW_MS))
-            .unwrap_or_default();
+        let running = arc.running_inbound(now_ms.saturating_sub(RUNNING_WINDOW_MS));
+        let active = self.steering.active(None);
         let mut senders: Vec<(String, Option<String>)> = Vec::new();
-        let working = self
-            .steering
-            .active(None)
-            .into_iter()
+        let working = active
+            .iter()
             .filter(|t| t.session_id != self.session)
             .map(|t| {
-                let asked = running.iter().find(|r| {
+                let asked = running.iter().flatten().find(|r| {
                     session_of(&r.transport, &r.payload).as_deref() == Some(&t.session_id)
                 });
                 let ext = asked
@@ -100,13 +98,10 @@ impl View<'_> {
             .collect();
         let (said, sent_sessions) = self.said(now_ms, true);
         let (asked, since) = self.asked(&labels);
-        let (work, unnamed) = self.work(&since, now_ms);
-        NowBoard {
+        let mut board = NowBoard {
             working,
             asked,
             untold: self.untold(&labels),
-            work,
-            unnamed,
             due: self.promises(now_ms),
             waiting: self.waiting(&labels, now_ms),
             people: people_times(
@@ -118,7 +113,28 @@ impl View<'_> {
                 now_ms,
             ),
             ..said
+        };
+        if self.whole {
+            let cards;
+            let open = match desk {
+                Some(desk) => &desk.open,
+                None => {
+                    cards = OpenCards::read(bundle_root, |_, _, _| {}).0;
+                    &cards
+                }
+            };
+            board.cards_unknown = open.partial;
+            board.remote_unknown = self.copies.is_some_and(|copies| !copies.observing());
+            let work = running.and_then(|rows| self.work(since, open, &active, &rows, now_ms));
+            match work {
+                Ok((work, unnamed)) => {
+                    board.work = work;
+                    board.unnamed = unnamed;
+                }
+                Err(_) => board.work_unknown = true,
+            }
         }
+        board
     }
 
     /// The notes waiting in people's chats, where only Family reads. An agent's chat has none here:
@@ -219,23 +235,48 @@ impl View<'_> {
         untold.collect()
     }
 
-    /// What is live on each card and task in `since`, by what a turn, a task or a watch leaves in
+    /// What is live on open cards and tasks keeping asks, by what a turn, a task or a watch leaves in
     /// the store anyway. A task or watch counts for each card it names, and for the card of a
     /// session it names or was started by. A habit runs whatever happens, so it counts for none.
     /// Of the agent's other machines it knows only the watches. Beside it come the standing
     /// watches that name no card, on any machine: each may cover any of them.
-    fn work(&self, since: &BTreeMap<String, u64>, now_ms: u64) -> (Vec<Work>, Vec<String>) {
-        let Some(first) = since.values().min().filter(|_| self.whole) else {
-            return Default::default();
-        };
-        let watches = monitors::all(self.arc);
-        let mut tasks = self.arc.list_scheduled_tasks().unwrap_or_default();
+    fn work(
+        &self,
+        mut since: BTreeMap<String, u64>,
+        open: &OpenCards,
+        active: &[ActiveTurn],
+        running: &[RunningInbound],
+        now_ms: u64,
+    ) -> ouro_arc::Result<(Vec<Work>, Vec<String>)> {
+        // A paused card can still keep a person's ask. Leave the ask visible, not an idle warning.
+        since.retain(|id, _| !id.contains('/') || open.updated.contains_key(id));
+        if since.is_empty() && open.updated.is_empty() {
+            return Ok(Default::default());
+        }
+        let mut targets: BTreeMap<_, _> =
+            since.into_iter().map(|(id, at)| (id, Some(at))).collect();
+        for id in open.updated.keys() {
+            targets.entry(id.clone()).or_default();
+        }
+        // A malformed row must not silently disappear and make a card look idle.
+        let mut watches = HashMap::new();
+        for r in self.arc.list(KIND_JOB_MONITORS)? {
+            watches.insert(r.id, serde_json::from_value::<JobMonitor>(r.body)?);
+        }
+        let mut tasks: Vec<_> = self
+            .arc
+            .scheduled_tasks()
+            .list::<ScheduledTask>()?
+            .into_iter()
+            .map(|r| r.body)
+            .collect();
         tasks.retain(|t| {
             let over = |m: &JobMonitor| m.done || monitors::kept_by(self.arc, t, m).is_some();
             t.enabled
                 && matches!(t.status.as_str(), "active" | "running" | TASK_WATCHING)
                 && !watches.get(&t.id).is_some_and(over)
         });
+        tasks.sort_by_key(|t| t.next_run_ms.unwrap_or(u64::MAX));
         let live: Vec<(&ScheduledTask, String)> = tasks
             .iter()
             .map(|t| {
@@ -245,21 +286,33 @@ impl View<'_> {
                 (t, words)
             })
             .collect();
-        let sessions = self.sessions(since, *first, now_ms);
+        let sessions = self.sessions(&targets, active, running, &live)?;
         let there = self.copies.map(Copies::watching).unwrap_or_default();
-        let here = monitors::watched(self.arc, self.bundle_root, &tasks);
-        let here = here.into_iter().map(|w| (String::new(), w));
-        let unnamed = here
-            .chain(there.iter().cloned())
-            .filter(|(_, w)| w.standing && w.cards.is_empty())
-            .map(|(on, w)| place(&on, &w.what))
-            .collect();
-        let work = since
+        let mut unnamed = Vec::new();
+        for (task, words) in &live {
+            if watches.get(&task.id).is_some_and(|m| m.max_wakes > 1)
+                && !open.updated.keys().any(|id| names(words, id))
+            {
+                unnamed.push(task.prompt.clone());
+            }
+        }
+        for (on, watch) in &there {
+            if watch.standing && watch.cards.is_empty() {
+                unnamed.push(place(on, &watch.what));
+            }
+        }
+        let work = targets
             .iter()
-            .map(|(id, asked)| {
+            .filter_map(|(id, asked)| {
                 let on: Vec<&Session> = sessions.iter().filter(|s| s.on.contains(&id)).collect();
                 let mut work = Work {
                     id: id.clone(),
+                    updated_ago_ms: open
+                        .updated
+                        .get(id)
+                        .copied()
+                        .flatten()
+                        .and_then(|at| now_ms.checked_sub(at)),
                     ..Work::default()
                 };
                 for (task, words) in &live {
@@ -282,7 +335,9 @@ impl View<'_> {
                 for s in on {
                     if s.running {
                         work.running.push(s.id.clone());
-                    } else if s.at >= *asked && !live.iter().any(|(_, w)| names(w, &s.id)) {
+                    } else if asked.is_some_and(|at| s.at >= at)
+                        && !live.iter().any(|(_, w)| names(w, &s.id))
+                    {
                         work.ended.push(Ended {
                             session: s.id.clone(),
                             ago_ms: now_ms.saturating_sub(s.at),
@@ -290,38 +345,59 @@ impl View<'_> {
                         });
                     }
                 }
-                work
+                (asked.is_some() || work.idle()).then_some(work)
             })
             .collect();
-        (work, unnamed)
+        Ok((work, unnamed))
     }
 
-    /// The sessions that run now or took a turn since `first`, with the cards in `since` each is
-    /// on: those its brief names, else the one its lookups found.
+    /// Only asks need ended sessions. For other cards, read a lane's history only if it's
+    /// running or a live task or watch names it.
     fn sessions<'a>(
         &self,
-        since: &'a BTreeMap<String, u64>,
-        first: u64,
-        now_ms: u64,
-    ) -> Vec<Session<'a>> {
-        let running = self
-            .arc
-            .running_inbound(now_ms.saturating_sub(RUNNING_WINDOW_MS))
-            .unwrap_or_default();
-        let active = self.steering.active(None);
+        since: &'a BTreeMap<String, Option<u64>>,
+        active: &[ActiveTurn],
+        running: &[RunningInbound],
+        live: &[(&ScheduledTask, String)],
+    ) -> ouro_arc::Result<Vec<Session<'a>>> {
         let active = active.iter().filter(|t| !t.session_id.contains(':'));
         let mut sessions: BTreeMap<String, (u64, bool)> = active
             .map(|t| (t.session_id.clone(), (t.started_ms, true)))
             .collect();
-        for (id, at) in self.arc.named_sessions(first).unwrap_or_default() {
-            sessions.entry(id).or_insert((at, false));
+        if let Some(&first) = since.values().flatten().min() {
+            for (id, at) in self.arc.named_sessions(first)? {
+                sessions.entry(id).or_insert((at, false));
+            }
+        }
+        if !live.is_empty() && since.values().any(Option::is_none) {
+            // Index task words once instead of rescanning every prompt for every past lane.
+            let words: HashSet<_> = live
+                .iter()
+                .flat_map(|(_, text)| text.split(|c| !id_part(c)))
+                .collect();
+            for id in self.arc.named_history_ids()? {
+                if words.contains(id.as_str())
+                    || (!id.chars().all(id_part) && live.iter().any(|(_, text)| names(text, &id)))
+                {
+                    sessions.entry(id).or_insert((0, false));
+                }
+            }
         }
         sessions
             .into_iter()
             .map(|(id, (at, is_running))| {
-                let path = crate::session_history_path(self.bundle_root, &id);
-                let history = std::fs::read_to_string(path).unwrap_or_default();
-                let said = serde_json::from_str::<Vec<Message>>(&history).unwrap_or_default();
+                let history = match self.arc.session_history_blob(&id)? {
+                    Some(blob) => blob,
+                    None => {
+                        let path = crate::session_history_path(self.bundle_root, &id);
+                        match std::fs::read_to_string(&path) {
+                            Ok(text) => text,
+                            Err(e) if e.kind() == std::io::ErrorKind::NotFound => "[]".into(),
+                            Err(source) => return Err(ouro_arc::ArcError::Io { path, source }),
+                        }
+                    }
+                };
+                let said = serde_json::from_str::<Vec<Message>>(&history)?;
                 // A turn's first step is not in its history yet.
                 let asked = running
                     .iter()
@@ -343,7 +419,7 @@ impl View<'_> {
                             .collect::<Vec<_>>()
                     })
                     .find(|cards| !cards.is_empty());
-                Session {
+                Ok(Session {
                     on: named.unwrap_or_else(|| {
                         let found = about(&history).and_then(|id| since.get_key_value(id));
                         found.into_iter().map(|(id, _)| id).collect()
@@ -352,7 +428,7 @@ impl View<'_> {
                     running: is_running,
                     id,
                     at,
-                }
+                })
             })
             .collect()
     }
@@ -499,11 +575,15 @@ fn silent(said: &[Message]) -> bool {
     last.is_some_and(|m| nothing(&m.text())) && !turn.iter().any(answered)
 }
 
+fn id_part(c: char) -> bool {
+    c.is_alphanumeric() || c == '-' || c == '_'
+}
+
 /// Whether `text` names `id`, not only a longer id that it is part of.
 fn names(text: &str, id: &str) -> bool {
-    let part = |c: char| c.is_alphanumeric() || c == '-' || c == '_';
-    text.match_indices(id)
-        .any(|(at, _)| !text[..at].ends_with(part) && !text[at + id.len()..].starts_with(part))
+    text.match_indices(id).any(|(at, _)| {
+        !text[..at].ends_with(id_part) && !text[at + id.len()..].starts_with(id_part)
+    })
 }
 
 /// Whether `session`'s board has a place for `m`: not its own words, nor a rest without a reason.
@@ -952,5 +1032,72 @@ impl<'a> Labels<'a> {
             .or_else(|| ids().next())
             .map(str::to_string)
             .ok_or_else(|| "no session fits".into())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn a_large_board_reuses_the_turns_card_read_and_skips_unrelated_history() {
+        let root = tempfile::tempdir().unwrap();
+        let arc = ArcStore::open_bundle(root.path()).unwrap();
+        let steering = Steering::new(Default::default(), Default::default());
+        let view = View {
+            arc: &arc,
+            bundle_root: root.path(),
+            steering: &steering,
+            session: "cli:board",
+            friend_id: None,
+            whole: true,
+            copies: None,
+            hours: 3,
+        };
+        let now = ouro_arc::parse_iso8601_utc_ms("2026-12-20T14:30:00Z").unwrap();
+        for n in 0..128 {
+            let dir = root.path().join(format!("desk/site/page-{n}"));
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(
+                dir.join("task.md"),
+                "---\nstatus: processing\nupdated: 2026-12-18T18:30:00Z\n---\n",
+            )
+            .unwrap();
+        }
+        let desk = Desk::seen_by(&view, now).unwrap();
+        // A second scan would lose every card. Reading every old lane would hit bad history.
+        std::fs::rename(root.path().join("desk"), root.path().join("gone")).unwrap();
+        let payload = json!({"session": "unrelated", "message": "hi"});
+        let event = ouro_arc::InboundEvent {
+            transport: "cli",
+            idempotency_key: "old",
+            payload: &payload,
+        };
+        arc.record_inbound(&event, now - 1).unwrap();
+        arc.begin_turn("old", 1, now - 1).unwrap();
+        arc.complete_turn("old").unwrap();
+        arc.put_session_history_blob_cas("unrelated", "{}", 0)
+            .unwrap();
+        let lane = serde_json::to_string(&[Message::user_text("Draw site/page-2.")]).unwrap();
+        arc.put_session_history_blob_cas("artist", &lane, 0)
+            .unwrap();
+        let task = json!({"id": "later", "title": "Later", "prompt": "Read site/page-1",
+            "schedule": "once", "status": "active", "enabled": true, "one_shot": true,
+            "created_by_session": "artist"});
+        arc.put_record(ouro_arc::KIND_SCHEDULED_TASKS, "later", &task)
+            .unwrap();
+        let text = view.board(now, Some(&desk)).render().unwrap();
+        assert!(text.contains("site/page-0 (updated 44h ago)"), "{text}");
+        assert!(text.ends_with("; 122 more"), "{text}");
+        assert!(!text.contains("unknown"), "{text}");
+
+        arc.put_record(ouro_arc::KIND_SCHEDULED_TASKS, "bad", &json!({}))
+            .unwrap();
+        let text = view.board(now, Some(&desk)).render().unwrap();
+        assert!(
+            text.contains("unknown") && !text.contains("nothing I can see"),
+            "{text}"
+        );
     }
 }
