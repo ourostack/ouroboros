@@ -544,6 +544,17 @@ macOS can set the login keychain aside at a restart and start an empty one, whic
 }
 ```
 
+**Find the names on each Mac,** because a tool can change them. `gh` 2.86 uses the two above; `gh` 2.108 uses one, `gh:_refreshable:github.com` with the login as its account. Neither command shows a secret:
+
+```sh
+security dump-keychain | grep '"svce"'            # every item's service
+security find-generic-password -s '<service>'     # one item; its account is on the "acct" line
+```
+
+One list can serve several Macs: a sign-in a Mac never had is skipped there.
+
+**Check it** with `ouro-v2 doctor --probe`. It says which sign-ins have a copy, which were signed out and which were never found on this Mac, so a wrong name shows. One that is in the keychain without a copy is red.
+
 The `ouro-v2` daemon looks once a minute whether the keychain changed. It copies a new or changed sign-in to the vault, as `runtime/machines/<machine-id>/keychain/<service>/<account>`, and puts it back when macOS has started an empty keychain. It tells the two apart by a small item of its own for each sign-in, with the service `ouro.sign-ins`: while that is there, a missing sign-in means somebody signed out, and its copy is emptied. A sign-in made since in the new keychain wins over the copy. Each machine has its own copies, because a tool may change its token as it uses it.
 
 - **List only sign-ins the tool saves through macOS's `security` command**, as those three do. macOS asks the person at the screen before it shows `security` any other app's item.
