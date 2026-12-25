@@ -127,9 +127,10 @@ pub trait SenseHandler: Send + Sync + 'static {
         Err(RpcError::new(code::UNSUPPORTED, "no round trip to try"))
     }
 
-    /// Puts right the plugin's own wiring to its service and says what it found or did
-    /// (`doctor --fix`); safe to run when nothing is wrong. Senses without one keep this default.
-    fn repair(&self) -> Result<String, RpcError> {
+    /// Puts right the plugin's own wiring to its service (`doctor --fix`) and says what it
+    /// changed, or `None` when nothing needed it. The daemon's doctor runs it every pass and wakes
+    /// the agent with what it says. Senses without one keep this default.
+    fn repair(&self) -> Result<Option<String>, RpcError> {
         Err(RpcError::new(code::UNSUPPORTED, "nothing to repair"))
     }
 

@@ -2558,7 +2558,7 @@ impl ControlClient {
     }
 
     /// The sense's live round trip (`verb` "probe", for `doctor --probe`) or its own repair
-    /// ("repair", for `doctor --fix`): `{ok, says}` (`says` null when it has none) or
+    /// ("repair", for `doctor --fix`): `{ok, says}` (`says` null when it has none or repaired nothing) or
     /// `{ok: false, error}`.
     pub fn ask_sense(&self, sense_id: &str, verb: &str) -> std::result::Result<Value, String> {
         expect_200(self.post(

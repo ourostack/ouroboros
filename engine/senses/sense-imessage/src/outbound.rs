@@ -967,14 +967,16 @@ impl SenseHandler for IMessageHandler {
 
     /// Registers this sense's webhook with BlueBubbles again when it is missing, as it went
     /// missing when BlueBubbles kept posting to an old address.
-    fn repair(&self) -> Result<String, RpcError> {
-        let url = match self.webhook_registered()? {
-            None => return Ok("not listening yet, so nothing to register".into()),
-            Some(true) => return Ok("BlueBubbles webhook already registered".into()),
-            Some(false) => self.webhook_url.get().cloned().unwrap_or_default(),
-        };
+    fn repair(&self) -> Result<Option<String>, RpcError> {
+        // It isn't listening yet, or its webhook is in place.
+        if self.webhook_registered()? != Some(false) {
+            return Ok(None);
+        }
+        let url = self.webhook_url.get().cloned().unwrap_or_default();
         self.api.register_webhook(&url)?;
-        Ok("BlueBubbles webhook was missing; registered it again".into())
+        Ok(Some(
+            "BlueBubbles webhook was missing; registered it again".into(),
+        ))
     }
 
     fn shutdown(&self, _reason: &str) {
@@ -1090,7 +1092,7 @@ mod tests {
     }
 
     /// The webhook BlueBubbles had lost after the v1-to-v2 cutover: the probe says no message
-    /// arrives, the repair registers it once, and a second repair finds it in place.
+    /// arrives, the repair registers it once, and a repair with nothing to do says nothing.
     #[test]
     fn a_missing_webhook_fails_the_probe_and_the_repair_registers_it_once() {
         let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
@@ -1114,10 +1116,7 @@ mod tests {
             }
         });
         let h = handler(&url);
-        assert_eq!(
-            h.repair().unwrap(),
-            "not listening yet, so nothing to register"
-        );
+        assert_eq!(h.repair().unwrap(), None, "not listening yet");
         let ours = "http://127.0.0.1:18790/webhook?secret=s3";
         h.set_webhook_url(ours.into());
         assert!(
@@ -1127,17 +1126,14 @@ mod tests {
                 .contains("no message arrives")
         );
         assert_eq!(
-            h.repair().unwrap(),
-            "BlueBubbles webhook was missing; registered it again"
+            h.repair().unwrap().as_deref(),
+            Some("BlueBubbles webhook was missing; registered it again")
         );
         assert_eq!(
             h.probe().unwrap(),
             "BlueBubbles answers and posts to this sense's webhook"
         );
-        assert_eq!(
-            h.repair().unwrap(),
-            "BlueBubbles webhook already registered"
-        );
+        assert_eq!(h.repair().unwrap(), None, "already registered");
         assert_eq!(lock(&hooks).iter().filter(|u| *u == ours).count(), 1);
     }
 

@@ -29,6 +29,9 @@ pub struct Recorder {
     /// What `sense.probe` answers; `None` keeps the SDK's "no round trip" default, and an
     /// error starting "unknown method" answers as a sense built before `sense.probe` would.
     pub probe: Mutex<Option<Result<String, String>>>,
+    /// What `sense.repair` changed; `None` keeps the SDK's "nothing to repair" default, and
+    /// `Some(None)` answers that nothing needed it.
+    pub repair: Mutex<Option<Option<String>>>,
 }
 
 impl SenseHandler for Recorder {
@@ -62,6 +65,10 @@ impl SenseHandler for Recorder {
             Some(Err(why)) => Err(RpcError::new(code::RETRYABLE, why)),
             None => Err(RpcError::new(code::UNSUPPORTED, "no round trip to try")),
         }
+    }
+    fn repair(&self) -> Result<Option<String>, RpcError> {
+        let changed = self.repair.lock().unwrap().clone();
+        changed.ok_or_else(|| RpcError::new(code::UNSUPPORTED, "nothing to repair"))
     }
     fn cancel_action(&self, id: &str) {
         self.cancelled.lock().unwrap().push(id.into());

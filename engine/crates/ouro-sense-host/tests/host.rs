@@ -770,7 +770,7 @@ fn an_inbound_journaled_before_a_crash_is_replayed_for_its_sense_only() {
 }
 
 /// `doctor --probe` asks a connected sense for its round trip; one with none, or one not
-/// connected, has nothing to say.
+/// connected, has nothing to say, like a repair that changed nothing.
 #[test]
 fn a_probe_reaches_a_connected_sense_and_its_unsupported_answer_is_no_answer() {
     let rig = rig_with(echo_runner(), |_| {});
@@ -792,6 +792,10 @@ fn a_probe_reaches_a_connected_sense_and_its_unsupported_answer_is_no_answer() {
         Ok(None),
         "nothing to repair"
     );
+    for changed in [None, Some("registered the webhook again".to_string())] {
+        *rec.repair.lock().unwrap() = Some(changed.clone());
+        assert_eq!(rig.host.ask("voice", method::REPAIR), Ok(changed));
+    }
     *rec.probe.lock().unwrap() = Some(Ok("token refreshed".into()));
     assert_eq!(
         rig.host.ask("voice", method::PROBE),
