@@ -146,6 +146,7 @@ impl Part {
                 return Err(unknown());
             }
         }
+        left()?;
         Ok(guid.into())
     }
 }
@@ -310,6 +311,9 @@ impl Delivery<'_> {
             )
             .map_err(storage)?;
         if let Some(guid) = guid {
+            if guid.trim().is_empty() || guid.starts_with("ouro:") {
+                return Err(uncertain("the stored message ID is invalid"));
+            }
             return Ok(guid);
         }
         let guid = if let Some(since) = since {
@@ -344,7 +348,7 @@ impl Delivery<'_> {
             }
             let temp = part.temp_guid(&self.p.idempotency_key);
             match post(&temp) {
-                Ok(guid) if guid != temp => guid,
+                Ok(guid) if !guid.trim().is_empty() && !guid.starts_with("ouro:") => guid,
                 Ok(_) => return Err(uncertain("BlueBubbles gave no permanent message ID")),
                 Err(error) => {
                     if error.data.as_ref().is_some_and(|v| v["not_sent"] == true) {

@@ -1,0 +1,1 @@
+After a restart, Ouro checks the chat before continuing an interrupted iMessage. It keeps track of each file and part of a long reply. If it cannot tell what went out, it stops and tells the agent to check rather than sending another copy. Update the daemon and iMessage sense together.
