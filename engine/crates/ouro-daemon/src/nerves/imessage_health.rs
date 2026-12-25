@@ -42,6 +42,8 @@ pub mod codes {
     /// Turns failed within the recent-failure window; the latest one's error says why.
     pub const TURN_FAILED_RECENTLY: &str = "turn_failed_recently";
     pub const TURN_REFUSED: &str = "turn_refused";
+    /// iMessages reached the agent long after they were sent.
+    pub const IMESSAGE_ARRIVED_LATE: &str = "imessage_arrived_late";
     /// `state/ouro.db` exists but could not be read.
     pub const RUNTIME_STATE_UNREADABLE: &str = "runtime_state_unreadable";
 }
@@ -438,6 +440,9 @@ pub struct SelfHealingThresholds {
     pub habit_failure_streak: u32,
     /// A turn whose latest attempt failed within this long counts as a recent failure.
     pub recent_failure_window_ms: u64,
+    /// An iMessage that reached the agent this long after it was sent came in late. Slugger asked
+    /// on 2026-12-25 that none wait minutes and a dead connection show within about a minute.
+    pub late_text_after_ms: u64,
 }
 
 impl Default for SelfHealingThresholds {
@@ -447,6 +452,7 @@ impl Default for SelfHealingThresholds {
             stuck_send_after_ms: 5 * 60 * 1_000,
             habit_failure_streak: 3,
             recent_failure_window_ms: 24 * 60 * 60 * 1_000,
+            late_text_after_ms: 60 * 1_000,
         }
     }
 }
@@ -534,6 +540,32 @@ pub struct HabitStreak {
     pub last_outcome: &'static str,
 }
 
+/// How long the iMessages of the recent-failure window took to reach the agent.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ArrivedTexts {
+    pub total: u64,
+    pub late: u64,
+    pub longest_wait_ms: Option<u64>,
+    /// When the latest late one came in.
+    pub last_late_ms: Option<u64>,
+}
+
+impl ArrivedTexts {
+    /// Says how many came in late and by how much; `None` when none did.
+    pub fn late_text(&self, now_ms: u64, thresholds: &SelfHealingThresholds) -> Option<String> {
+        let (longest, last) = (self.longest_wait_ms?, self.last_late_ms?);
+        Some(format!(
+            "{} of {} iMessages in the last {} came in more than {} after they were sent: the longest took {}, and the latest late one came in {} ago. Only texts that have arrived are counted, so one still stuck on its way doesn't show",
+            self.late,
+            self.total,
+            age_text(thresholds.recent_failure_window_ms),
+            age_text(thresholds.late_text_after_ms),
+            age_text(longest),
+            age_text(now_ms.saturating_sub(last))
+        ))
+    }
+}
+
 /// What `state/ouro.db` says about work that did not finish.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct RuntimeCounters {
@@ -542,6 +574,7 @@ pub struct RuntimeCounters {
     pub failed_turns: FailedTurns,
     pub refused_turns: u64,
     pub sends: SendCounters,
+    pub texts: ArrivedTexts,
     /// Active habits at or past the failure-streak threshold, longest streak first.
     pub failing_habits: Vec<HabitStreak>,
     /// Why the database could not be read, when `state_db` is `Unreadable`.
@@ -620,6 +653,20 @@ fn read_counters(
             ),
         )?;
         out.refused_turns = rows.first().map_or(0, |r| count(r, "total"));
+    }
+
+    if has("inbound_journal") {
+        let since = now_ms.saturating_sub(thresholds.recent_failure_window_ms);
+        if let Some(row) =
+            run_query(db, &arrived_texts_sql(since, thresholds.late_text_after_ms))?.first()
+        {
+            out.texts = ArrivedTexts {
+                total: count(row, "total"),
+                late: count(row, "late"),
+                longest_wait_ms: millis(row, "longest_wait_ms"),
+                last_late_ms: millis(row, "last_late_ms"),
+            };
+        }
     }
 
     if has("side_effect_journal") {
@@ -778,6 +825,21 @@ fn failed_turns_sql(cutoff_ms: u64) -> String {
            AND NOT EXISTS (SELECT 1 FROM control_flags WHERE name = 'turn-refused:' || inbound_key AND value = 1) \
            AND last_started_ms >= {cutoff_ms} AND NOT {answered} \
          ORDER BY last_started_ms DESC, inbound_key ASC LIMIT {MAX_NAMED_FAILED_TURNS}"
+    )
+}
+
+/// How late iMessages received since `since_ms` came in. An edit carries its first text's sent
+/// time, so it is left out.
+fn arrived_texts_sql(since_ms: u64, late_after_ms: u64) -> String {
+    format!(
+        "SELECT COUNT(*) AS total, COUNT(late_ms) AS late, MAX(late_ms) AS longest_wait_ms, \
+           MAX(CASE WHEN late_ms IS NOT NULL THEN received_at_ms END) AS last_late_ms \
+         FROM (SELECT received_at_ms, CASE WHEN received_at_ms - sent_at > {late_after_ms} \
+             THEN received_at_ms - sent_at END AS late_ms \
+           FROM (SELECT received_at_ms, json_extract(payload, '$.params.sent_at') AS sent_at \
+             FROM inbound_journal WHERE received_at_ms >= {since_ms} AND transport = 'imessage' \
+               AND json_extract(payload, '$.params.transport_meta.edited') IS NOT 1) \
+           WHERE sent_at > 0)"
     )
 }
 
@@ -940,6 +1002,15 @@ pub fn runtime_diagnostics(
             ),
             RepairActor::AgentRunnable,
             fix,
+        ));
+    }
+    if let Some(late) = counters.texts.late_text(now_ms, thresholds) {
+        out.push(Diagnostic::new(
+            Severity::Info,
+            codes::IMESSAGE_ARRIVED_LATE,
+            late,
+            RepairActor::AgentRunnable,
+            "Unless this Mac or its agent was off then, its connection to Apple had probably gone dead until something was sent on it. They are here now, so nothing needs repair.",
         ));
     }
     let sends = &counters.sends;
@@ -1111,6 +1182,13 @@ impl SelfHealingScorecard {
         self.breaches.is_empty()
     }
 
+    /// How late iMessages came in, when any did: `ouro-v2 status` prints it.
+    pub fn late_texts(&self) -> Option<String> {
+        self.runtime
+            .texts
+            .late_text(self.checked_at_ms, &self.thresholds)
+    }
+
     /// `ok`, or a short phrase per breach: what `ouro-v2 status` prints.
     pub fn summary(&self) -> String {
         if self.healthy() {
@@ -1197,6 +1275,14 @@ impl SelfHealingScorecard {
             "failed_turns": {
                 "count": runtime.failed_turns.count,
                 "latest_started_ms": runtime.failed_turns.latest.first().and_then(|f| f.started_ms),
+                "window_ms": self.thresholds.recent_failure_window_ms,
+            },
+            "late_imessages": {
+                "count": runtime.texts.late,
+                "of": runtime.texts.total,
+                "longest_wait_ms": runtime.texts.longest_wait_ms,
+                "last_age_ms": age(runtime.texts.last_late_ms),
+                "late_after_ms": self.thresholds.late_text_after_ms,
                 "window_ms": self.thresholds.recent_failure_window_ms,
             },
             "unresolved_outbound_sends": {
@@ -1918,6 +2004,60 @@ mod tests {
         assert_eq!(read(Value::Null).0, 4);
         let down = read_runtime_counters(&db, None, NOW, &thresholds);
         assert_eq!(down.turns.stuck, 4);
+    }
+
+    #[test]
+    fn late_imessages_are_counted_with_how_late_they_came() {
+        let dir = tempfile::tempdir().unwrap();
+        write_bundle(dir.path(), json!({"cli": {"enabled": true}}));
+        let daemon = Daemon::open(dir.path())
+            .unwrap()
+            .with_clock(std::sync::Arc::new(ouro_core::ManualClock::new(NOW)));
+        let arc = daemon.arc_store().unwrap();
+        let text = |key: &str, transport: &str, ago: u64, waited: u64, edited: bool| {
+            let mut params = json!({"sent_at": NOW - ago - waited});
+            if edited {
+                params["transport_meta"] = json!({"edited": true});
+            }
+            arc.record_inbound(
+                &ouro_arc::InboundEvent {
+                    transport,
+                    idempotency_key: key,
+                    payload: &json!({"params": params}),
+                },
+                NOW - ago,
+            )
+            .unwrap();
+        };
+        text("prompt", "imessage", 5 * MIN, 2_000, false);
+        text("a minute", "imessage", 5 * MIN, MIN, false);
+        let on_time = self_healing_scorecard(&daemon, None);
+        assert_eq!(on_time.runtime.texts.total, 2);
+        assert_eq!(on_time.late_texts(), None);
+
+        text("late", "imessage", 3 * 60 * MIN, 11 * MIN, false);
+        text("later", "imessage", 20 * MIN, 3 * MIN, false);
+        text("an edit", "imessage", MIN, 90 * MIN, true);
+        text("two days ago", "imessage", 48 * 60 * MIN, 30 * MIN, false);
+        text("mail", "mail", MIN, 45 * MIN, false);
+        let mut doctor = daemon.doctor();
+        extend_doctor(&daemon, None, &mut doctor);
+        assert_eq!(
+            doctor["self_healing"]["late_imessages"],
+            json!({"count": 2, "of": 4, "longest_wait_ms": 11 * MIN, "last_age_ms": 20 * MIN,
+                "late_after_ms": MIN, "window_ms": 24 * 60 * MIN})
+        );
+        let found = doctor["diagnostics"].as_array().unwrap().iter();
+        let found: Vec<&Value> = found
+            .filter(|d| d["code"] == codes::IMESSAGE_ARRIVED_LATE)
+            .collect();
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0]["severity"], "info", "it wakes no one");
+        let says = "2 of 4 iMessages in the last 24 h came in more than 60 s after they were sent: the longest took 11 min, and the latest late one came in 20 min ago. Only texts that have arrived are counted, so one still stuck on its way doesn't show";
+        assert_eq!(found[0]["message"], says);
+        let scorecard = self_healing_scorecard(&daemon, None);
+        assert_eq!(scorecard.late_texts().as_deref(), Some(says));
+        assert!(scorecard.healthy());
     }
 
     #[test]

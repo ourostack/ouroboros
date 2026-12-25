@@ -4644,6 +4644,9 @@ fn execute_for_bundle(
                         }
                     ));
                     lines.push(format!("  senses: {}", chat::senses_line(&data)));
+                    if let Some(late) = healing.late_texts() {
+                        lines.push(format!("  late texts: {late}"));
+                    }
                     // Quiet while healthy: the line appears only when there is work to repair.
                     if !healing.healthy() {
                         lines.push(format!(

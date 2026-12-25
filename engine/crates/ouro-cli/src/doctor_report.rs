@@ -1955,6 +1955,20 @@ pub(crate) fn lines(data: &Value) -> Vec<Line> {
             }
         }
     }
+    // They came, so nothing is broken now, but one still stuck can't be seen: not green, not red.
+    // Its own area, so it hides no change in the sense's own line.
+    for d in diagnostics
+        .iter()
+        .filter(|d| d["code"] == imessage_health::codes::IMESSAGE_ARRIVED_LATE)
+    {
+        out.push(Line {
+            area: "imessage arrivals".into(),
+            ok: true,
+            says: format!("{}. {}", text(&d["message"]), text(&d["repair"])),
+            unread: true,
+            ..Line::default()
+        });
+    }
     for d in diagnostics.iter().filter(finding) {
         if text(&d["code"]).starts_with("imessage_") {
             // Its count and last error change while it stays the same problem.
@@ -3502,6 +3516,39 @@ mod tests {
         assert!(line.ok && printed.contains("Don't retry or switch models"));
         eprintln!("{printed}");
         assert!(shown.iter().any(|l| !l.ok && l.says == "an outage"));
+    }
+
+    #[test]
+    fn late_imessages_are_not_all_green_and_wake_no_one() {
+        let mut d = data();
+        d["senses"] = json!([{"sense": "imessage", "ok": true, "says": "connected"}]);
+        d["checks"] = json!([]);
+        d["diagnostics"] = json!([]);
+        assert_eq!(render("a", &lines(&d))[0], "a: all green");
+        let counters = imessage_health::RuntimeCounters {
+            texts: imessage_health::ArrivedTexts {
+                total: 40,
+                late: 3,
+                longest_wait_ms: Some(660_000),
+                last_late_ms: Some(0),
+            },
+            ..Default::default()
+        };
+        d["diagnostics"] = json!(imessage_health::runtime_diagnostics(
+            &counters,
+            std::path::Path::new("test.ouro"),
+            600_000,
+            &Default::default(),
+            &ouro_core::redact::SecretRedactor::new(),
+        ));
+        let shown = lines(&d);
+        assert!(shown.iter().all(|l| l.ok), "late texts wake no one");
+        let printed = render("a", &shown);
+        assert_eq!(printed[0], "a: nothing red, 1 unproven");
+        let late = printed.iter().find(|l| l.contains("arrivals")).unwrap();
+        assert!(late.contains("unproven  3 of 40 iMessages"), "{late}");
+        assert!(late.contains("the longest took 11 min"), "{late}");
+        assert!(late.contains("one still stuck on its way doesn't show"));
     }
 
     #[test]
