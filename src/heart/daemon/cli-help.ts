@@ -660,8 +660,8 @@ const SUBCOMMAND_HELP: Record<string, CommandHelp> = {
     example: "ouro mcp doctor --agent my-agent --json",
   },
   "connect mail": {
-    description: "Provision portable Agent Mail / Mailroom access and enable the Mail sense",
-    usage: "ouro connect mail [--agent <name>] [--rotate-missing-mail-keys]",
+    description: "Give an agent an email address of its own; on ouro-v2 it needs the mail service's token, which it tests and keeps in the keychain. Run it again with a new --api-key-file to replace the token and keep the rest. --may-write names who the agent may write to: give it once for each, and it replaces the list; `nobody` empties it, as it is at first. --rotate-missing-mail-keys gives the agent a new key when the one that opens its mail is lost",
+    usage: "ouro connect mail [--agent <name>] [--api-key-file <path>] [--may-write <address, domain or nobody>]... [--server-url <url>] [--port <port>] [--rotate-missing-mail-keys]",
     example: "ouro connect mail --agent <agent>",
   },
   "connect a2a": {
@@ -725,7 +725,7 @@ const SUBCOMMAND_HELP: Record<string, CommandHelp> = {
     example: "ouro a2a serve --agent <agent> --base-url https://agent.example",
   },
   "account ensure": {
-    description: "Idempotently prepare an agent's vault-backed work substrate account and private Mailroom mailbox",
+    description: "Idempotently prepare an agent's vault-backed work substrate account and private Mailroom mailbox; on ouro-v2, the same as connect mail",
     usage: "ouro account ensure [--agent <name>] [--rotate-missing-mail-keys]",
     example: "ouro account ensure --agent <agent>",
   },

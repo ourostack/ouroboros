@@ -223,10 +223,10 @@ describe("ouro connect for an agent on ouro-v2", () => {
     [["perplexity"], "runs-on-v2", "ouro connect search --agent slugger"],
     [["embeddings"], "runs-on-v2", "ouro memory search"],
     [["workbench"], "runs-on-v2", "ouro connect --agent slugger"],
-    [["mail", "--rotate-missing-mail-keys"], "v1-only-flag", "ouro connect mail --agent slugger"],
-    [["a2a", "--host", "0.0.0.0"], "v1-only-flag", "--host works only for agents on v1"],
-    [["a2a", "--port", "1234"], "v1-only-flag", "--port works only for agents on v1"],
-    [["a2a", "--public-url", "https://a.example.test"], "v1-only-flag", "--public-url works only for agents on v1"],
+    [["mail", "--rotate-missing-mail-keys"], "v1-only-flag", "Without it, run: ouro connect mail --agent slugger"],
+    [["a2a", "--host", "0.0.0.0"], "v1-only-flag", "--host is for setting this up"],
+    [["a2a", "--port", "1234"], "v1-only-flag", "--port is for setting this up"],
+    [["a2a", "--public-url", "https://a.example.test"], "v1-only-flag", "--public-url is for setting this up"],
   ])("refuses what only v1 has: %j", async (args, code, says) => {
     await expect(connect().connect(...args)).rejects.toMatchObject({ code, message: expect.stringContaining(says) })
   })
@@ -302,7 +302,7 @@ describe("ouro connect search", () => {
   })
 
   it("reads --api-key-file only where a key goes, and only on ouro-v2", async () => {
-    await expect(connect().connect("mail", "--api-key-file", "/dev/stdin")).rejects.toThrow("--api-key-file requires `ouro connect search`, `ouro connect telegram`, `ouro connect imessage` or `ouro connect teams`.")
+    await expect(connect().connect("voice", "--api-key-file", "/dev/stdin")).rejects.toThrow("--api-key-file requires `ouro connect search`, ")
     const { run } = cli(home({ ada: "v1" }), { promptSecret: async () => "" })
     await expect(run("connect", "search", "--agent", "ada", "--api-key-file", "/dev/stdin")).rejects.toMatchObject({ code: "usage", message: expect.stringContaining("run: ouro connect search --agent ada") })
     // On v1 the agent searches with Perplexity, so that is what `search` sets up.

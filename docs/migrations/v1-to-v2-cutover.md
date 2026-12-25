@@ -176,9 +176,10 @@ On v2, v1's presence owners no longer say which machine has Teams: the agent's c
 Ouroboros v2 **completely removes** v1's embedded `0.0.0.0` cleartext SMTP listener (`AUTH` and `STARTTLS` disabled).
 
 1. **Check for embedded SMTP config (`agent-runnable`):** `ouro-v2 doctor` rejects any bundle still enabling the embedded SMTP listener with explicit remediation guidance.
-2. **Provision hosted mailbox (`agent-runnable`):** Ensure `workSubstrate.mode: "hosted"`, `workSubstrate.mailControl.url`, and its bearer token are present in vault `runtime/config`, then provision `<agent>@ouro.bot` via `ouro account ensure --agent <agent>` (or `ouro connect mail --agent <agent>`).
-3. **Verify `RSA_PKCS1_OAEP_PADDING` compatibility (`agent-runnable`):** Confirm hosted `ouro-work-substrate` (`apps/mail-ingress` / `mail-control`) and `sense-mail` both enforce explicit `RSA_PKCS1_OAEP_PADDING` (SHA-256) and fail-closed auth-failure quarantine ordering before any content parsing.
-4. **Start the sense (`agent-runnable`):**
+2. **Set it up on a Mac (`agent-runnable` with `--api-key-file`):** `ouro connect mail --agent <agent>`, or `ouro account ensure --agent <agent>`, does steps 3 and 5. It takes the mail service's token, the keys that open the mailbox and the list of people the agent may write to from the v1 vault, or asks for the token and who the agent may write to; checks the token; keeps token and keys in the login keychain; makes the address, or finds the one there is; turns the sense on; writes and loads the LaunchAgent `bot.ouro.v2.<agent>.mail`; restarts the agent if it has to; and waits until it is connected. `--may-write <address or domain>`, once for each, replaces the list, and `--may-write nobody` empties it: until someone is on it, the agent can read and not write, replies included. When the mail service has a key that isn't on this Mac or in the v1 vault, `--rotate-missing-mail-keys` makes a new one; mail locked with the lost key stays unreadable. The private keys stay on the Mac that has them. A LaunchAgent written by hand is left alone and named.
+3. **Provision a hosted mailbox by hand (`agent-runnable`):** Ensure `workSubstrate.mode: "hosted"`, `workSubstrate.mailControl.url`, and its bearer token are present in vault `runtime/config`, then provision `<agent>@ouro.bot` while the agent is still on v1, with `ouro account ensure --agent <agent>` (or `ouro connect mail --agent <agent>`).
+4. **Verify `RSA_PKCS1_OAEP_PADDING` compatibility (`agent-runnable`):** Confirm hosted `ouro-work-substrate` (`apps/mail-ingress` / `mail-control`) and `sense-mail` both enforce explicit `RSA_PKCS1_OAEP_PADDING` (SHA-256) and fail-closed auth-failure quarantine ordering before any content parsing.
+5. **Start the sense by hand (`agent-runnable`):**
 
    ```bash
    sense-mail \
@@ -194,7 +195,7 @@ Ouroboros v2 **completely removes** v1's embedded `0.0.0.0` cleartext SMTP liste
    ```
 
    Set `senses.mail.health_listen` in `agent.json` to the same address, so `ouro-v2 doctor` checks the sense's `/health` for failing mailbox reads and sends. Who is let in is kept with the hosted mailbox and read with the mail, so a decision needs no restart: `mail_sender` lets an address in or turns it away. Everyone else waits in Screener, and the owner gets a body-safe notice in the private `owner-private:mail-screener` conversation, where a reply is never emailed to the unscreened sender. Replies carry the subject, `In-Reply-To` and `References` of the message they answer, and threads are kept in `state/senses/mail/threads.json`. Without `--autonomy-policy-file`, outbound mail is not gated and the sense warns at startup.
-5. **Human-confirmed production gates (`human-required`):** DNS/MX changes, SPF/DKIM/DMARC records, and enabling autonomous native-agent outbound sending (`mailroom.autonomousSendPolicy`) remain explicitly human-confirmed.
+6. **Human-confirmed production gates (`human-required`):** DNS/MX changes, SPF/DKIM/DMARC records, and enabling autonomous native-agent outbound sending (`mailroom.autonomousSendPolicy`) remain explicitly human-confirmed.
 
 ### 3.5 Agent-to-Agent Sense (`sense-a2a`) & Moving the v1 Key
 

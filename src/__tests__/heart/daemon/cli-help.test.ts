@@ -225,7 +225,7 @@ describe("getCommandHelp()", () => {
     expect(getCommandHelp("connect embeddings")).toContain("portable")
     expect(getCommandHelp("connect teams")).toContain("a bot of its own in Azure")
     expect(getCommandHelp("connect bluebubbles")).toContain("this machine only")
-    expect(getCommandHelp("connect mail")).toContain("portable")
+    expect(getCommandHelp("connect mail")).toContain("an email address of its own")
   })
 
   it("includes usage for known command", () => {

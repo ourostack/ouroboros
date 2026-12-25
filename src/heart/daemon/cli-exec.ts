@@ -6164,6 +6164,10 @@ async function executeAccountEnsure(
   command: Extract<ResolvedOuroCliCommand, { kind: "account.ensure" }>,
   deps: OuroCliDeps,
 ): Promise<string> {
+  if (runsOnV2(command.agent, deps)) {
+    const { connectOnV2 } = await import("./connect-v2")
+    return connectOnV2({ ...command, kind: "connect", target: "mail" }, deps)
+  }
   writeConnectorIntro(deps, {
     title: "Ensure Agent Account",
     subtitle: `${command.agent}'s Ouro work substrate gets its vault-backed coordinates.`,
@@ -6816,7 +6820,7 @@ async function executeConnect(
   deps: OuroCliDeps,
 ): Promise<string> {
   if (runsOnV2(command.agent, deps)) return (await import("./connect-v2")).connectOnV2(command, deps)
-  const onlyV2 = command.apiKeyFile !== undefined ? "--api-key-file" : command.serverUrl !== undefined ? "--server-url" : command.appId !== undefined ? "--app-id" : command.tenant !== undefined ? "--tenant" : command.target === "a2a" ? undefined : command.port !== undefined ? "--port" : command.a2aPublicUrl !== undefined ? "--public-url" : undefined
+  const onlyV2 = command.apiKeyFile !== undefined ? "--api-key-file" : command.serverUrl !== undefined ? "--server-url" : command.appId !== undefined ? "--app-id" : command.tenant !== undefined ? "--tenant" : command.mayWrite !== undefined ? "--may-write" : command.target === "a2a" ? undefined : command.port !== undefined ? "--port" : command.a2aPublicUrl !== undefined ? "--public-url" : undefined
   if (onlyV2) {
     throw Object.assign(new Error(`${onlyV2} works only for agents that run on ouro-v2, and ${command.agent} runs on v1. Without it, run: ouro connect ${command.target} --agent ${shellArg(command.agent)}`), { code: "usage" })
   }

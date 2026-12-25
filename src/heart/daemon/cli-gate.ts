@@ -23,7 +23,7 @@ export const PARSER_FLAGS: readonly string[] = [
   "--host-stall-observed", "--human", "--id", "--identity-file", "--idle-silence-ms", "--ids", "--init", "--initiative",
   "--input-file", "--into", "--item", "--json", "--keep-versions", "--key", "--keys-dir", "--lane", "--last",
   "--latest", "--legacy", "--legacy-root", "--level", "--limit", "--live", "--manifest", "--max-duration-ms",
-  "--max-old-space-size", "--message-guid", "--migration-path", "--min-mem-available-mb", "--mode", "--model", "--name",
+  "--max-old-space-size", "--may-write", "--message-guid", "--migration-path", "--min-mem-available-mb", "--mode", "--model", "--name",
   "--native", "--new", "--no-chat", "--no-repair", "--no-send", "--no-wake", "--note",
   "--notify-session", "--oauth-token", "--observe-only", "--occasion", "--oom-score-adj", "--operation-id", "--out",
   "--output", "--output-file", "--owner-alone", "--owner-name", "--participants", "--path",

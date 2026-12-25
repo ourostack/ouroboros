@@ -1,6 +1,7 @@
 //! `ouro-v2 senses --connect <channel>`: sets a channel up with the job that listens for it.
 //! Telegram gets a bot of its own, and running it again with a new token replaces the old one.
 //! iMessage gets BlueBubbles' password, and a new one replaces the old one.
+//! Mail gets the mail service's token, and keeps each key that opens the mailbox.
 //! Teams gets a bot's app ID and client secret, and a new secret replaces the old one.
 //! A2A gets an address other agents can write to, and running it again can change that address.
 
@@ -22,6 +23,9 @@ use serde_json::{Value, json};
 use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
+
+mod mail;
+pub(crate) use mail::{Mail, mail};
 
 const TELEGRAM: &str = "https://api.telegram.org";
 /// Where the bot's token is in the keychain; `sense-telegram` looks there.
@@ -204,6 +208,7 @@ fn set_up(
         keychain: &OsKeychain,
         api: match channel.id {
             "teams" => MICROSOFT,
+            "mail" => mail::SERVICE,
             _ => TELEGRAM,
         },
         proves: &teams_endpoint::prove,
@@ -1486,6 +1491,8 @@ mod tests {
     use std::cell::{Cell, RefCell};
     use std::sync::{Arc, Mutex};
 
+    mod mail;
+
     const TOKEN: &str = "123456:ABC-def_1";
 
     /// A Mac with one agent, `ada`, Telegram, and the web.
@@ -1556,6 +1563,7 @@ mod tests {
                 "bin/sense-imessage",
                 "bin/sense-a2a",
                 "bin/sense-teams",
+                "bin/sense-mail",
             ] {
                 std::fs::write(dir.path().join(program), "").unwrap();
             }
@@ -2070,8 +2078,7 @@ mod tests {
         let mut mac = Mac::new();
         mac.api = microsoft("botframework.com");
         // One address gets every message, so another copy that has Teams is no reason to stop.
-        mac.copies = json!([{"machine": "mini", "here": false, "seen_s_ago": 3,
-            "senses": [{"sense": "teams", "ok": true}]}]);
+        mac.copies = json!([{"name": "mini", "here": false, "seen_s_ago": 3, "senses": ["teams"]}]);
         let at = free();
         let (state, said) = mac.teams("right~one", &bot(&at));
         assert_eq!(state, "done", "{said}");

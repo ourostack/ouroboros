@@ -623,16 +623,16 @@ const COMMANDS: &[Command] = &[
             Flag::bool_opt("resume", "Resume outbound notices across senses"),
             Flag::enum_opt(
                 "connect",
-                &["telegram", "imessage", "teams", "a2a"],
-                "Set up a channel and restart the agent to take it (telegram: the bot's token on stdin; imessage: BlueBubbles' password on stdin, with --listen; teams: the bot's client secret on stdin, with --listen, --app-id and --allowed-tenant; a2a: with --listen)",
+                &["telegram", "imessage", "teams", "a2a", "mail"],
+                "Set up a channel and restart the agent to take it (telegram: the bot's token on stdin; imessage: BlueBubbles' password on stdin, with --listen; teams: the bot's client secret on stdin, with --listen, --app-id and --allowed-tenant; a2a: with --listen; mail: the mail service's token on stdin, with --listen)",
             ),
             Flag::str_opt(
                 "listen",
-                "With --connect a2a, imessage or teams: the address and port on this Mac to listen on",
+                "With --connect a2a, imessage, teams or mail: the address and port on this Mac to listen on",
             ),
             Flag::str_opt(
                 "server-url",
-                "With --connect imessage: where BlueBubbles answers on this Mac (default: where it did, or http://127.0.0.1:1234)",
+                "With --connect imessage: where BlueBubbles answers on this Mac (default: where it did, or http://127.0.0.1:1234). With --connect mail: the mail service (default: the one it has, or https://mail.ouro.bot)",
             ),
             Flag::str_opt(
                 "app-id",
@@ -645,6 +645,14 @@ const COMMANDS: &[Command] = &[
             Flag::str_opt(
                 "public-url",
                 "With --connect a2a or teams: the https address that leads there from other machines (default for a2a: the one it has, or this Mac only)",
+            ),
+            Flag::str_opt(
+                "may-write",
+                "With --connect mail: the addresses and domains the agent may write to, with spaces between, in place of the ones it has; `nobody` for none",
+            ),
+            Flag::bool_opt(
+                "rotate-missing-mail-keys",
+                "With --connect mail: give the mailbox a new key when the one it has is not on this Mac",
             ),
         ],
         refusals: &["bundle_unreadable", "arc_store_error", "sense_connect_failed"],
@@ -5057,6 +5065,12 @@ fn execute(
                 Some("a2a") => &["listen", "public-url"],
                 Some("imessage") => &["listen", "server-url"],
                 Some("teams") => &["listen", "app-id", "allowed-tenant", "public-url"],
+                Some("mail") => &[
+                    "listen",
+                    "server-url",
+                    "may-write",
+                    "rotate-missing-mail-keys",
+                ],
                 _ => &[],
             };
             let mut given = [
@@ -5065,6 +5079,8 @@ fn execute(
                 "server-url",
                 "app-id",
                 "allowed-tenant",
+                "may-write",
+                "rotate-missing-mail-keys",
             ]
             .into_iter()
             .filter(|f| has(p, f));
@@ -5127,6 +5143,16 @@ fn execute(
                         public: flag(p, "public-url"),
                     };
                     return Ok(sense_connect::teams(&daemon, secret, &bot));
+                }
+                if flag(p, "connect") == Some("mail") {
+                    let given = read_bounded_stdin(stdin);
+                    let mail = sense_connect::Mail {
+                        listen: flag(p, "listen"),
+                        server: flag(p, "server-url"),
+                        may_write: flag(p, "may-write"),
+                        rotate: has(p, "rotate-missing-mail-keys"),
+                    };
+                    return Ok(sense_connect::mail(&daemon, given, &mail));
                 }
                 return Ok(sense_connect::telegram(&daemon, read_bounded_stdin(stdin)));
             }
