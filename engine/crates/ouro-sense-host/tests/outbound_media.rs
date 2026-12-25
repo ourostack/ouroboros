@@ -271,23 +271,6 @@ fn files_are_checked_before_anything_is_staged_or_sent() {
             max: 1_024
         }
     );
-    // The name says PNG; the bytes say otherwise.
-    assert_eq!(
-        w.refusal(file(&w.file("fake.png", b"hello there"))),
-        MediaError::ContentMismatch("image/png".into())
-    );
-    // Text with a NUL byte in it is not text.
-    assert_eq!(
-        w.refusal(file(&w.file("notes.txt", b"one\0two"))),
-        MediaError::ContentMismatch("text/plain".into())
-    );
-    let MediaError::TypeNotSendable { mime, allowed } =
-        w.refusal(file(&w.file("bundle.zip", b"PK\x03\x04zipped")))
-    else {
-        panic!("a zip file is not sendable");
-    };
-    assert_eq!(mime, "application/octet-stream");
-    assert!(allowed.contains("image/png") && allowed.contains("application/pdf"));
     assert!(w.staged_files().is_empty(), "{:?}", w.staged_files());
     assert!(w.sense.outbound.lock().unwrap().is_empty());
     let refused = w
@@ -297,7 +280,34 @@ fn files_are_checked_before_anything_is_staged_or_sent() {
         .into_iter()
         .filter(|e| e.name == "outbound_attachment_refused")
         .count();
-    assert_eq!(refused, 8);
+    assert_eq!(refused, 5);
+}
+
+#[test]
+fn any_kind_of_file_goes_out_under_its_own_name() {
+    let w = World::new(uploads());
+    let files = [
+        file(&w.file("bundle.zip", b"PK\x03\x04zipped")),
+        file(&w.file("Makefile", b"all:\n")),
+        OutboundFile {
+            name: Some("Q3 report".into()),
+            ..file(&w.file("expenses.xlsx", b"PK\x03\x04sheet"))
+        },
+        // Their names say PNG and text; their bytes say otherwise.
+        file(&w.file("fake.png", b"hello there")),
+        file(&w.file("notes.txt", b"one\0two")),
+    ];
+    let media = w.prepare(&files);
+    let went: Vec<_> = media.iter().map(|m| (&*m.name, &*m.mime)).collect();
+    let bytes = "application/octet-stream";
+    let names = [
+        "bundle.zip",
+        "Makefile",
+        "Q3 report.xlsx",
+        "fake.png",
+        "notes.txt",
+    ];
+    assert_eq!(went, names.map(|name| (name, bytes)));
 }
 
 #[test]
