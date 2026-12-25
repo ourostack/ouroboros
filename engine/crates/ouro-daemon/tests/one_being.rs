@@ -449,6 +449,7 @@ fn rest_hook_receives_the_bound_chat_and_the_decision_even_without_a_tapback_tra
         sense: "imessage".into(),
         conversation_id: "club".into(),
         message_id: Some("one".into()),
+        in_reply_to: None,
     });
     let report = d.run_turn(&req, &SyntheticModel).unwrap();
     assert!(ouro_core::is_silent_reply(&report.text));

@@ -1476,6 +1476,38 @@ fn a_quick_correction_is_part_of_the_message_it_corrects() {
     client.shutdown();
 }
 
+/// The turn's `send_message` address names a thread only when all it opens with was written there.
+#[test]
+fn a_turn_is_addressed_to_the_thread_it_was_written_in() {
+    let runner = Scripted::new(|req, _| {
+        let to = req.reply_to.as_ref().unwrap();
+        TurnReply::Text(to.in_reply_to.clone().unwrap_or("main chat".into()))
+    });
+    let rig = rig_with(runner, |c| c.settle_ms = SETTLE_MS);
+    let (client, rec) = connected(&rig, typing_caps());
+    type Burst = &'static [(&'static str, Option<&'static str>)];
+    let turns: [(Burst, &str); 5] = [
+        (&[("m1", None)], "main chat"),
+        (&[("m2", Some("a1"))], "m2"),
+        (&[("m3", Some("a1")), ("m4", Some("a1"))], "m4"),
+        (&[("m5", Some("a1")), ("m6", None)], "main chat"),
+        (&[("m7", Some("a1")), ("m8", Some("a2"))], "main chat"),
+    ];
+    for (burst, _) in turns {
+        for (id, thread) in burst {
+            let mut message = dm(id, "hm");
+            message.transport_meta = json!({"message_id": id});
+            if let Some(root) = thread {
+                message.transport_meta["reply_to"] = json!({"message_id": root});
+            }
+            client.send_inbound(&message).unwrap();
+        }
+        assert!(rig.host.wait_idle(T));
+    }
+    assert_eq!(rec.texts(), turns.map(|(_, to)| to));
+    client.shutdown();
+}
+
 #[test]
 fn a_photo_and_its_question_are_one_turn() {
     let rig = burst_rig(SETTLE_MS);

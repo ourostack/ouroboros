@@ -223,6 +223,7 @@ mod tests {
             sense: "imessage".into(),
             conversation_id: "chat1".into(),
             message_id: Some("m1".into()),
+            in_reply_to: None,
         });
         if group {
             req.group = Some(GroupChat {

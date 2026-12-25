@@ -1254,12 +1254,14 @@ fn sense_bridge_renders_group_chat_into_turn_context_never_system() {
             sense: "imessage".into(),
             conversation_id: "any;+;group-1".into(),
             message_id: Some("msg-1".into()),
+            in_reply_to: None,
         }),
         clean_context: false,
         inbound_key: None,
     };
     runner.run(&sense_req, &mut |_| {});
     sense_req.group = Some(GroupChat::default());
+    sense_req.reply_to.as_mut().unwrap().in_reply_to = Some("msg-1".into());
     runner.run(&sense_req, &mut |_| {});
 
     let seen = model.seen.lock().unwrap();
@@ -1280,6 +1282,9 @@ fn sense_bridge_renders_group_chat_into_turn_context_never_system() {
     );
     let bare = turn_context(&seen[1]);
     assert!(bare.contains("chat: group\n"), "{bare}");
+    // Written in a thread: the line is all it takes to answer there.
+    let threaded = "reply_to: {\"conversation_id\":\"any;+;group-1\",\"in_reply_to\":\"msg-1\",\"sense\":\"imessage\"}\n";
+    assert!(bare.contains(threaded), "{bare}");
     assert!(!bare.contains("participants:"), "{bare}");
     for req in seen.iter() {
         let system = serde_json::to_string(&req.system).unwrap();
@@ -2267,6 +2272,7 @@ fn a_chat_that_streams_is_told_its_text_is_seen_as_written_and_others_are_not() 
                 sense: sense.into(),
                 conversation_id: "chat".into(),
                 message_id: None,
+                in_reply_to: None,
             }),
             clean_context: false,
             inbound_key: None,
