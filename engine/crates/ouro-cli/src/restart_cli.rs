@@ -1,8 +1,7 @@
-//! `ouro-v2 restart`: restarts an agent's daemon and senses under launchd, from inside the
-//! agent too.
+//! `ouro-v2 restart`: restarts an agent's daemon and senses, from inside the agent too.
 //!
 //! The daemon hands the restart to a launchd job of its own ([`launchd`]), which runs this
-//! command again with `--replacing`.
+//! command again with `--replacing`. For one run by hand, [`apart`] does the same.
 
 use crate::ax::{AxRef, OutcomeBuilder, OutcomeState, Postcondition};
 use crate::backup_cli::reply;
@@ -171,15 +170,7 @@ pub(crate) fn run(p: &Parsed, daemon: &Daemon) -> ExecResult {
         prepare: &|| crate::prepare_desk(daemon, COMES_BACK),
         stop_leftover: &|| stop_leftover(&launchd::system, bundle, STOPS, Duration::from_secs(1)),
         up: &|more| up(bundle, more),
-        apart: &|| {
-            let (old, bundle) = (last_started(bundle).to_string(), bundle.to_string_lossy());
-            let args = ["restart", "--bundle", &bundle, "--replacing", &old];
-            let program = std::env::current_exe();
-            let started = program.and_then(|program| {
-                crate::spawn_detached_daemon(&program, &args.map(String::from), None)
-            });
-            started.map_err(|e| format!("the restart could not start: {e}"))
-        },
+        apart: &|| apart(bundle),
         agents_dir: &launchd::agents_dir(),
         agent,
         bundle,
@@ -237,7 +228,7 @@ struct Restart<'a> {
     /// Runs a plain `up` with these flags too, which starts the daemon or, with `--check`, says
     /// whether this build runs and can load the agent.
     up: &'a dyn Fn(&[&str]) -> Result<(), String>,
-    /// Runs [`Restart::replace`] in a process that outlives the daemon.
+    /// Has [`apart`] do it.
     apart: &'a dyn Fn() -> Result<(), String>,
     agents_dir: &'a Path,
     agent: &'a str,
@@ -246,8 +237,22 @@ struct Restart<'a> {
     comes_back: Duration,
 }
 
-/// Stops the daemon someone started without launchd, and starts it again.
-pub(crate) fn start_again(bundle: &Path) -> Result<(), String> {
+/// Runs [`Restart::replace`] in a process that outlives the daemon.
+fn apart(bundle: &Path) -> Result<(), String> {
+    let (old, bundle) = (last_started(bundle).to_string(), bundle.to_string_lossy());
+    let args = ["restart", "--bundle", &bundle, "--replacing", &old];
+    let program = std::env::current_exe();
+    let started = program
+        .and_then(|program| crate::spawn_detached_daemon(&program, &args.map(String::from), None));
+    started.map_err(|e| format!("the restart could not start: {e}"))
+}
+
+/// Stops the daemon someone started without launchd, and starts it again. While it is `busy` with
+/// a turn, which may be the caller's, a process apart from it does that after this returns.
+pub(crate) fn start_again(bundle: &Path, busy: bool) -> Result<(), String> {
+    if busy {
+        return apart(bundle);
+    }
     stop_leftover(&launchd::system, bundle, STOPS, Duration::from_millis(500));
     up(bundle, &[])
 }

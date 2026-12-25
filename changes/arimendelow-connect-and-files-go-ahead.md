@@ -1,0 +1,1 @@
+- On v2, `ouro connect` sets up a sense while the agent is working when its daemon was started by hand with a plain `ouro up`. It used to refuse while a turn was running. The reply says that the restart cuts off the running turns and that the new daemon goes on with each.
