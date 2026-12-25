@@ -166,6 +166,9 @@ impl Sandbox {
             ContainerPolicy::Never => None,
         };
         let mut cmd = cmd.clone();
+        // A shell that can't list its folder has only this to tell it where it is.
+        cmd.env
+            .push(("PWD".into(), cmd.cwd.to_string_lossy().into()));
         if let Some(dir) = &spec.temp_dir {
             std::fs::create_dir_all(dir).map_err(|e| {
                 SandboxError::InvalidSpec(format!("temp folder {}: {e}", dir.display()))
