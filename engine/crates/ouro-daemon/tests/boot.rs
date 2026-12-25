@@ -1771,6 +1771,52 @@ fn limited() -> FakeResponse {
     FakeResponse::new(429, "busy").with_header("retry-after", "1")
 }
 
+#[test]
+fn a_live_lane_probe_reports_an_unreachable_provider() {
+    for (listed, why) in [(false, "DNS lookup failed"), (true, "connection refused")] {
+        let transport = Arc::new(FakeTransport::new());
+        if listed {
+            transport.push(FakeResponse::json(
+                200,
+                &json!({"data":[{"id":"m1","supported_endpoints":["/chat/completions"]}]}),
+            ));
+        }
+        transport.push_error(TransportError::Connect(why.into()));
+        let (probes, found, waited) = lane_probe(&transport, &|_, p| p == "github-copilot");
+        assert_eq!(waited, 0, "{why}: {found:?}");
+        assert_eq!(transport.request_count(), if listed { 2 } else { 1 });
+        assert!(probes.iter().all(|p| p.turn_goes_on()));
+        let [d] = found.as_slice() else {
+            panic!("{found:?}")
+        };
+        assert_eq!(d.code, "lane_model_unanswered");
+        assert!(d.message.contains(why), "{d:?}");
+        assert!(
+            d.repair.contains("network") && d.repair.contains("ouro models"),
+            "{d:?}"
+        );
+    }
+}
+
+#[test]
+fn a_live_lane_probe_waits_for_a_provider_that_answers_with_503() {
+    let transport = Arc::new(FakeTransport::new());
+    transport
+        .push(FakeResponse::new(503, "busy").with_header("retry-after", "60"))
+        .push(FakeResponse::json(
+            200,
+            &json!({"data":[{"id":"m1","supported_endpoints":["/chat/completions"]}]}),
+        ))
+        .push(FakeResponse::sse(
+            "data: {\"choices\":[{\"delta\":{\"content\":\"OK\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n",
+        ));
+    let (probes, found, waited) = lane_probe(&transport, &|_, p| p == "github-copilot");
+    assert_eq!(waited, 60_000);
+    assert!(found.is_empty(), "{found:?}");
+    assert_eq!(probes.len(), 2);
+    assert!(probes.iter().all(|p| p.answered.is_ok()));
+}
+
 /// A probe says a turn goes on to the next model exactly when the failover chain would.
 #[test]
 fn a_silent_model_passes_a_turn_on_exactly_when_the_chain_does() {
@@ -1779,6 +1825,7 @@ fn a_silent_model_passes_a_turn_on_exactly_when_the_chain_does() {
             retry_after_ms: None,
         },
         ModelError::Unavailable("down".into()),
+        ModelError::Unreachable("connection refused".into()),
         ModelError::QuotaExhausted("spent".into()),
         ModelError::UnsupportedModel("gone".into()),
         ModelError::Invalid("HTTP 401".into()),

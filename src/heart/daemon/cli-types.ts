@@ -199,6 +199,8 @@ export interface OuroCliDeps {
   startDaemonProcess: (socketPath: string) => Promise<{ pid: number | null }>
   startDaemonForFrontend?: (socketPath: string, agent: string) => Promise<{ pid: number | null }>
   writeStdout: (text: string) => void
+  /** Progress that must stay out of a command's stdout. */
+  writeStderr?: (line: string) => void
   setExitCode?: (code: number) => void
   /** Raw terminal output. Does not append a newline. Use for in-place TTY renderers. */
   writeRaw?: (text: string) => void

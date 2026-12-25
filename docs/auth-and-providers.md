@@ -147,6 +147,8 @@ For an agent on ouro-v2, `ouro auth` gets the credential, saves it in the agent'
 
 For an agent on ouro-v2, `ouro auth verify` and `ouro check` run `ouro-v2 models --test`, which sends each model in the lanes' chains one short request with the credential the agent uses. A provider no lane uses is asked for its model list instead. The exit code is 0 when everything answered, 3 when each lane still answers but one of its models doesn't, and 1 when a lane or the provider you named can't answer. The vault's copy isn't tested.
 
+`ouro check`, `ouro auth verify` and `ouro repair` say what they're checking on stderr before calling ouro-v2. If the provider's name won't resolve or it refuses the connection, the model check reports that failure without retrying. It still waits when the provider answers with a rate limit or a temporary server error. Turns keep their usual retries and fallbacks.
+
 `github-copilot` takes its GitHub token from `GH_TOKEN` or `GITHUB_TOKEN`, then from `gh auth token`, and otherwise logs in with `gh auth login`. On a host without `gh` (an appliance, a container), it runs GitHub's device flow itself: it shows a code to enter at `https://github.com/login/device` on any device, waits for approval, and stores the token in the vault. The flow uses the GitHub CLI's public OAuth app and default scopes, so the token is the same kind `gh auth login` would have produced.
 
 The two generic Chat Completions identities are deliberately separate vault items and provider identities:

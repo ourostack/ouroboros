@@ -923,6 +923,7 @@ export function createDefaultOuroCliDeps(socketPath = DEFAULT_DAEMON_SOCKET_PATH
     startDaemonProcess: defaultStartDaemonProcess,
     startDaemonForFrontend: defaultStartDaemonForFrontend,
     writeStdout: defaultWriteStdout,
+    writeStderr: (line) => { process.stderr.write(`${line}\n`) },
     setExitCode: (code: number) => {
       const current = typeof process.exitCode === "number" ? process.exitCode : 0
       process.exitCode = Math.max(current, code)

@@ -8915,9 +8915,12 @@ describe("provider CLI command execution", () => {
       const { bundlesRoot, homeDir } = v2Agent(true)
       const runV2Command = vi.fn<NonNullable<OuroCliDeps["runV2Command"]>>(async () => 3)
       const setExitCode = vi.fn()
-      const deps = makeCliDeps(homeDir, bundlesRoot, { runV2Command, setExitCode })
+      const writeStderr = vi.fn()
+      const deps = makeCliDeps(homeDir, bundlesRoot, { runV2Command, setExitCode, writeStderr })
 
       expect(await runOuroCli(typed, deps)).toBe("")
+      expect(writeStderr).toHaveBeenCalledBefore(runV2Command)
+      expect(writeStderr).toHaveBeenCalledWith(expect.stringContaining(args[2] ?? "models"))
       expect(runV2Command.mock.calls).toEqual([["models", ["models", ...args, "--bundle", agentRoot(bundlesRoot, "Slugger")]]])
       expect(setExitCode).toHaveBeenCalledWith(3)
 

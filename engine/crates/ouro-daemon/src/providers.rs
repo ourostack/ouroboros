@@ -637,6 +637,8 @@ pub struct Unanswered {
 pub enum Silence {
     /// It was never asked: its credential is missing, unreadable or malformed.
     NotBuilt,
+    /// The check could not connect to the provider.
+    Unreachable,
     /// It was still rate limited or unavailable after the waits a turn makes.
     Busy,
     /// Its account has no quota or credit left.
@@ -650,6 +652,7 @@ pub enum Silence {
 impl From<&ModelError> for Silence {
     fn from(error: &ModelError) -> Self {
         match error {
+            ModelError::Unreachable(_) => Self::Unreachable,
             e if is_retryable(e) => Self::Busy,
             ModelError::QuotaExhausted(_) => Self::OutOfQuota,
             ModelError::UnsupportedModel(_) => Self::NotOffered,
@@ -667,16 +670,27 @@ impl LaneProbe {
             Ok(_) => false,
             Err(e) => match e.cause {
                 Silence::NotBuilt => self.fallback,
-                Silence::Busy | Silence::OutOfQuota | Silence::NotOffered => true,
+                Silence::Unreachable
+                | Silence::Busy
+                | Silence::OutOfQuota
+                | Silence::NotOffered => true,
                 Silence::Refused => false,
             },
         }
+    }
+
+    pub fn network_fix(&self, agent: &str) -> String {
+        format!(
+            "check this machine's network connection and the address for {}, then run `ouro models --agent {agent} --test --lane {}`",
+            self.provider, self.lane
+        )
     }
 }
 
 /// Asks every model in each lane's chain (its own, then each `providerFallback` entry) one line
 /// with a tiny token limit, so a chain that can't answer shows before a person needs it. Each
-/// waits out a rate limit as a turn does, all at once, so the slowest sets how long this takes.
+/// waits out a rate limit as a turn does, but reports a failed connection without retrying.
+/// The requests run all at once, so the slowest sets how long this takes.
 /// A model both lanes use is asked once. The synthetic provider is skipped, and so is a model
 /// `wanted` turns down by its lane and provider.
 pub fn probe_lane_models(
@@ -722,7 +736,8 @@ pub fn probe_lane_models(
             Arc::clone(&clock),
             Arc::clone(&sleeper),
             Arc::new(NullSink),
-        );
+        )
+        .for_probe();
         let mut request = ModelRequest::new(
             "probe",
             model,
@@ -892,6 +907,8 @@ pub fn lane_probe_diagnostics(agent: &str, probes: &[LaneProbe]) -> Vec<Diagnost
                 format!("{which} didn't answer a one-line request: {why}"),
                 if *cause == Silence::NotBuilt {
                     format!("sign in: {}", sign_in(agent, provider))
+                } else if *cause == Silence::Unreachable {
+                    p.network_fix(agent)
                 } else {
                     format!(
                         "`ouro models --agent {agent} --test --lane {}` tests it again and says whether to sign in, wait or pick another model",

@@ -48,7 +48,7 @@ pub(crate) fn run(p: &Parsed, daemon: &Daemon) -> ExecResult {
 
 /// `--test`: one short live request to each model in the lanes' chains. A provider none of whose
 /// models answered, or that no lane uses, is asked for its model list, which tells a refused
-/// credential from a model that is gone.
+/// credential from a model that is gone. Don't call back a provider we couldn't connect to.
 fn test(p: &Parsed, daemon: &Daemon) -> ExecResult {
     let agent = &daemon.bundle().agent;
     let only = flag(p, "provider");
@@ -72,7 +72,15 @@ fn test(p: &Parsed, daemon: &Daemon) -> ExecResult {
     let probes = daemon.probe_lane_models(&|l, provider| {
         lane.is_none_or(|want| want == l.as_str()) && only.is_none_or(|want| want == provider)
     });
-    let mut silent: Vec<&str> = probes.iter().map(|p| p.provider.as_str()).collect();
+    let mut silent: Vec<&str> = probes
+        .iter()
+        .filter(|p| {
+            p.answered
+                .as_ref()
+                .is_err_and(|e| e.cause != Silence::Unreachable)
+        })
+        .map(|p| p.provider.as_str())
+        .collect();
     if probes.is_empty() {
         silent.extend(only.filter(|p| *p != SYNTHETIC_PROVIDER));
     }
@@ -284,6 +292,7 @@ impl Fixes<'_> {
             Some(Silence::Busy) => format!(
                 "wait and run this again: {provider} is turning requests away, so see what else uses that account and whether the provider reports an outage"
             ),
+            Some(Silence::Unreachable) => p.network_fix(&agent),
             Some(Silence::OutOfQuota) => format!(
                 "the {provider} account has no quota or credit left: add some or wait for it to renew, or use another provider: {}",
                 another("<provider>")
@@ -1016,7 +1025,12 @@ mod tests {
                 "{text}"
             );
         }
-        for cause in [Silence::Busy, Silence::OutOfQuota, Silence::NotOffered] {
+        for cause in [
+            Silence::Busy,
+            Silence::Unreachable,
+            Silence::OutOfQuota,
+            Silence::NotOffered,
+        ] {
             let (exit, text, _) = behind(cause);
             assert_eq!(exit, 3, "{cause:?}: {text}");
         }
@@ -1059,6 +1073,16 @@ mod tests {
         let (exit, text, _) = inner(Silence::Busy, &[("anthropic", Err("429"))]);
         assert_eq!(exit, 1, "{text}");
         assert!(text.contains("wait and run this again"), "{text}");
+        assert!(!text.contains("sign in"), "{text}");
+
+        let (exit, text, v) = inner(Silence::Unreachable, &[]);
+        assert_eq!(exit, 1, "{text}");
+        assert_eq!(v["data"]["lanes"][0]["busy"], false, "{v}");
+        assert!(text.contains("network"), "{text}");
+        assert!(
+            text.contains("ouro models --agent ada --test --lane inner"),
+            "{text}"
+        );
         assert!(!text.contains("sign in"), "{text}");
 
         let (exit, text, _) = inner(Silence::OutOfQuota, &[("anthropic", Ok(9))]);

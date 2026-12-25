@@ -14,7 +14,7 @@ vi.mock("child_process", async (original) => {
   return { ...real, execFileSync }
 })
 
-import { parseOuroCommand, runOuroCli, type OuroCliDeps } from "../../../heart/daemon/daemon-cli"
+import { createDefaultOuroCliDeps, parseOuroCommand, runOuroCli, type OuroCliDeps } from "../../../heart/daemon/daemon-cli"
 import { findLiveV2Daemon, findOuroV2Binary, isV2Bundle, listChoosableAgents, startV2Chat, type V2Answer, type V2Patience } from "../../../heart/daemon/v2-daemon"
 import { listHomeBundleAgents } from "../../../heart/daemon/agent-discovery"
 import { runtimeReplacementMarkerPath } from "../../../heart/daemon/runtime-replacement-handoff"
@@ -430,6 +430,28 @@ describe("ouro repair for agents on ouro-v2", () => {
     await expect(runOuroCli(["repair"], deps)).rejects.toMatchObject({ code: "v2-missing" })
 
     expect(vi.mocked(deps.writeStdout).mock.calls.flat().join("\n")).toMatch(/eve/)
+  })
+
+  it("doesn't prompt on a terminal with no input, and keeps a harder v2 failure", async () => {
+    const bundlesRoot = tempRoot()
+    ran(bundlesRoot, "ada")
+    writeBundle(bundlesRoot, "eve", { agentJson: { version: 2, enabled: true, sync: { enabled: true } } })
+    const deps = repairDeps(bundlesRoot, { ada: 1 })
+    const promptInput = vi.fn(async () => "1")
+    const stderr = vi.spyOn(process.stderr, "write").mockImplementation(() => true)
+    try {
+      const result = await runOuroCli(["repair"], {
+        ...deps, isTTY: true, promptInput, canAskPerson: () => false, writeStderr: createDefaultOuroCliDeps().writeStderr,
+      })
+      expect(promptInput).not.toHaveBeenCalled()
+      expect(result).toContain("eve")
+      expect(result).not.toMatch(/Choose|Skip for now/)
+      expect(stderr).toHaveBeenCalledWith(expect.stringContaining("eve"))
+      expect(stderr).toHaveBeenCalledWith(expect.stringContaining("ada"))
+      expect(deps.setExitCode.mock.calls).toEqual([[1]])
+    } finally {
+      stderr.mockRestore()
+    }
   })
 
   it("leaves a v1 agent that can't be read to v1's repair", async () => {

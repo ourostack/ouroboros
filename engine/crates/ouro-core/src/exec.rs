@@ -695,6 +695,10 @@ pub enum ModelError {
     QuotaExhausted(String),
     #[error("provider unavailable: {0}")]
     Unavailable(String),
+    /// No connection was established. A turn can retry or fail over, but a live check can
+    /// report the connection failure without waiting for a busy provider.
+    #[error("provider unavailable: {0}")]
+    Unreachable(String),
     #[error("context window exceeded: {0}")]
     ContextOverflow(String),
     /// The provider refused this request's content as invalid (HTTP 400 or 422): something in
@@ -723,7 +727,10 @@ impl ModelError {
     pub fn is_outage(&self) -> bool {
         matches!(
             self,
-            Self::RateLimited { .. } | Self::QuotaExhausted(_) | Self::Unavailable(_)
+            Self::RateLimited { .. }
+                | Self::QuotaExhausted(_)
+                | Self::Unavailable(_)
+                | Self::Unreachable(_)
         )
     }
 
