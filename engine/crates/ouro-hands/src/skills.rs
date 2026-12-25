@@ -311,7 +311,7 @@ impl SkillRegistry {
             return String::new();
         }
         let mut text = String::from(
-            "Your skills, each with when it is for. When what you're asked, or the next step of your work, fits one, load it with load_skill and follow it before you answer or act. When none fits, carry on without one.",
+            "Your skills, each with when it is for. When a task you're given, or the next step of your work, fits one, load it with load_skill, if you have that tool, and follow it before you go on. Plain chat and quick answers need none.",
         );
         for skill in self.list() {
             text.push_str(&format!("\n- {}: {}", skill.name, skill.description.trim()));
