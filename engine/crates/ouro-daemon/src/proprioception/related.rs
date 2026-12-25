@@ -15,7 +15,7 @@ use crate::proprioception::now_board::View;
 use crate::proprioception::peer_board::{Row, boards, is_agent};
 use ouro_core::redact::SecretRedactor;
 use ouro_core::{ContentBlock, Message, Role, Trust};
-use ouro_mind::bundle::desk_roots;
+use ouro_mind::bundle::DeskRoots;
 use ouro_mind::now::NEWS_PREFIX;
 use ouro_mind::now::ago;
 use ouro_mind::prompt::neutralize_turn_context_tags;
@@ -195,11 +195,16 @@ pub(super) fn people(friends: &[FriendRecord]) -> Vec<String> {
 
 /// Every card on the bundle's desks, by `track/slug`.
 pub(super) fn cards_in(bundle_root: &Path) -> BTreeMap<String, PathBuf> {
-    card_folders(bundle_root).0
+    let mut folders = BTreeMap::new();
+    visit_folders(bundle_root, |id, dir| {
+        folders.insert(id, dir);
+    });
+    folders
 }
 
-fn card_folders(bundle_root: &Path) -> (BTreeMap<String, PathBuf>, bool) {
-    let mut partial = false;
+/// Visit candidates in desk order, returning whether the listing was incomplete.
+fn visit_folders(bundle_root: &Path, mut visit: impl FnMut(String, PathBuf)) -> bool {
+    let DeskRoots { roots, mut partial } = DeskRoots::read(bundle_root);
     let mut dirs = |dir: &Path, optional: bool| {
         let mut found = Vec::new();
         let entries = match std::fs::read_dir(dir) {
@@ -233,15 +238,14 @@ fn card_folders(bundle_root: &Path) -> (BTreeMap<String, PathBuf>, bool) {
         }
         found
     };
-    let mut folders = BTreeMap::new();
-    for (name, root) in desk_roots(bundle_root) {
+    for (name, root) in roots {
         for (track, path) in dirs(&root, name.is_none()) {
             for (slug, dir) in dirs(&path, false) {
-                folders.insert(format!("{track}/{slug}"), dir);
+                visit(format!("{track}/{slug}"), dir);
             }
         }
     }
-    (folders, partial)
+    partial
 }
 
 impl OpenCards {
@@ -251,23 +255,30 @@ impl OpenCards {
         root: &Path,
         mut visit: impl FnMut(&str, &Path, &Page),
     ) -> (Self, BTreeMap<String, PathBuf>) {
-        let (folders, partial) = card_folders(root);
-        let mut open = Self {
-            partial,
-            ..Self::default()
-        };
-        for (id, dir) in &folders {
-            let page = match Page::load(dir) {
-                Ok(page) => page,
+        let mut open = Self::default();
+        let mut folders = BTreeMap::new();
+        let partial = visit_folders(root, |id, dir| {
+            // Like obligations::keeper, the first readable card owns this id, even if closed.
+            let std::collections::btree_map::Entry::Vacant(entry) = folders.entry(id) else {
+                return;
+            };
+            let raw = match std::fs::read_to_string(dir.join("task.md")) {
+                Ok(raw) => raw,
                 // A track may have ordinary folders alongside its cards.
-                Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => return,
                 Err(_) => {
                     open.partial = true;
-                    continue;
+                    return;
                 }
             };
+            let entry = entry.insert_entry(dir);
+            let Some(page) = Page::parse(&raw) else {
+                open.partial = true;
+                return;
+            };
+            let id = entry.key();
             match page.field("status").as_deref() {
-                Some(status) if closed(status) => continue,
+                Some(status) if closed(status) => return,
                 Some("paused") => {}
                 None | Some("") => open.partial = true,
                 Some(_) => {
@@ -277,8 +288,9 @@ impl OpenCards {
                     open.updated.insert(id.clone(), updated);
                 }
             }
-            visit(id, dir, &page);
-        }
+            visit(id, entry.get(), &page);
+        });
+        open.partial |= partial;
         (open, folders)
     }
 }
@@ -312,16 +324,14 @@ pub(super) fn quote(line: &str, people: &[String]) -> Option<String> {
 
 impl Page {
     pub(super) fn read(dir: &Path) -> Option<Self> {
-        Self::load(dir).ok()
+        Self::parse(&std::fs::read_to_string(dir.join("task.md")).ok()?)
     }
 
-    fn load(dir: &Path) -> io::Result<Self> {
-        let raw = std::fs::read_to_string(dir.join("task.md"))?;
+    fn parse(raw: &str) -> Option<Self> {
         let (front, body) = raw
             .strip_prefix("---\n")
-            .and_then(|rest| rest.split_once("\n---\n"))
-            .ok_or(io::ErrorKind::InvalidData)?;
-        Ok(Self {
+            .and_then(|rest| rest.split_once("\n---\n"))?;
+        Some(Self {
             front: front.to_string(),
             body: body.to_string(),
         })
@@ -440,6 +450,8 @@ impl Desk {
             let (open, folders) = OpenCards::read(view.bundle_root, |id, dir, page| {
                 cards.push(Card::own(id, dir, page, &people));
             });
+            // Keep the topic lookup's tie-break independent of directory listing order.
+            cards.sort_by(|a, b| a.id.cmp(&b.id));
             let mut peers = Vec::new();
             let mut taught = Vec::new();
             for board in boards(view) {
@@ -675,7 +687,73 @@ impl Desk {
 
 #[cfg(test)]
 mod tests {
-    use super::Page;
+    use super::{OpenCards, Page};
+    use serde_json::json;
+    use std::fs;
+
+    #[test]
+    fn the_first_readable_card_decides_even_when_paused_or_finished() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let config = json!({"desks": {"other": root.join("other")}});
+        fs::write(root.join("agent.json"), config.to_string()).unwrap();
+        for (slug, first, later) in [
+            ("paused", "paused", "processing"),
+            ("done", "done", "processing"),
+            ("cancelled", "cancelled", "processing"),
+            ("open", "blocked", "done"),
+            ("fallback", "unreadable", "processing"),
+            ("unknown", "malformed", "processing"),
+        ] {
+            for (desk, status) in [("desk", first), ("other", later)] {
+                let dir = root.join(desk).join("site").join(slug);
+                fs::create_dir_all(&dir).unwrap();
+                let file = dir.join("task.md");
+                if status == "unreadable" {
+                    fs::create_dir(file).unwrap();
+                } else if status == "malformed" {
+                    fs::write(file, "no frontmatter").unwrap();
+                } else {
+                    fs::write(file, format!("---\nstatus: {status}\n---\n")).unwrap();
+                }
+            }
+        }
+        let (open, folders) = OpenCards::read(root, |_, _, _| {});
+        let ids: Vec<_> = open.updated.keys().map(String::as_str).collect();
+        assert_eq!(ids, ["site/fallback", "site/open"]);
+        assert!(open.partial);
+        assert_eq!(folders["site/paused"], root.join("desk/site/paused"));
+        assert_eq!(folders["site/fallback"], root.join("other/site/fallback"));
+    }
+
+    #[test]
+    fn unreadable_config_and_invalid_roots_leave_a_partial_desk() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let config = root.join("agent.json");
+        let read = || OpenCards::read(root, |_, _, _| {}).0;
+        assert!(read().partial);
+        for bad in [
+            "{",
+            "[]",
+            "null",
+            r#"{"desks":null}"#,
+            r#"{"desks":{"bad":""}}"#,
+            r#"{"desks":{"bad":"~other"}}"#,
+        ] {
+            fs::write(&config, bad).unwrap();
+            assert!(read().partial, "{bad}");
+        }
+        fs::write(&config, "{}").unwrap();
+        assert!(!read().partial);
+        let dir = root.join("team/site/launch");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("task.md"), "---\nstatus: processing\n---\n").unwrap();
+        let mixed = json!({"desks": {"ok": root.join("team"), "bad": 1}});
+        fs::write(config, mixed.to_string()).unwrap();
+        let open = read();
+        assert!(open.partial && open.updated.contains_key("site/launch"));
+    }
 
     #[test]
     fn a_field_reads_as_its_author_wrote_it() {

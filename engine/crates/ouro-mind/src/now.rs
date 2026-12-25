@@ -320,13 +320,28 @@ impl NowBoard {
                     .into(),
             );
         }
-        // #3623 reported four missed cards. This lane chose four on 2026-12-25 to fit that
-        // case on one line; tentative, only the display is limited.
+        // #3623 reported four idle cards. This lane chose four extra cards on 2026-12-25
+        // to fit that case on one line; tentative, and never at the expense of an ask.
         const SHOWN: usize = 4;
+        let asked: std::collections::HashSet<_> = self
+            .asked
+            .iter()
+            .filter_map(|a| a.kept_by.as_deref().ok())
+            .collect();
         idle.sort_by_key(|w| std::cmp::Reverse(w.updated_ago_ms));
-        let mut shown: Vec<_> = idle.iter().take(SHOWN).map(|w| w.line()).collect();
-        if idle.len() > SHOWN {
-            shown.push(format!("{} more", idle.len() - SHOWN));
+        let mut shown = Vec::new();
+        let mut extra = 0;
+        for w in idle {
+            if !asked.contains(w.id.as_str()) {
+                extra += 1;
+                if extra > SHOWN {
+                    continue;
+                }
+            }
+            shown.push(w.line());
+        }
+        if extra > SHOWN {
+            shown.push(format!("{} more", extra - SHOWN));
         }
         let idle = shown.join("; ");
         let watches: Vec<String> = self
@@ -605,6 +620,43 @@ mod tests {
         );
         board.gist = true;
         assert_eq!(board.render(), None);
+    }
+
+    #[test]
+    fn older_unasked_cards_never_hide_an_asks_ended_session() {
+        let mut board = NowBoard {
+            asked: vec![Asked {
+                id: "a1".into(),
+                who: "Pat".into(),
+                words: "book it".into(),
+                done: 0,
+                left: Vec::new(),
+                kept_by: Ok("trips/ferry".into()),
+                due: None,
+            }],
+            work: vec![Work {
+                id: "trips/ferry".into(),
+                ended: vec![Ended {
+                    session: "booking".into(),
+                    ago_ms: 60_000,
+                    silent: true,
+                }],
+                ..Work::default()
+            }],
+            ..NowBoard::default()
+        };
+        board.work.extend((1..=5).map(|n| Work {
+            id: format!("site/page-{n}"),
+            updated_ago_ms: Some(n * 3_600_000),
+            ..Work::default()
+        }));
+        let text = board.render().unwrap();
+        assert!(text.contains("booking 1m ago, without a word"), "{text}");
+        assert!(text.contains("site/page-2 (updated 2h ago)"), "{text}");
+        assert!(
+            !text.contains("site/page-1") && text.ends_with("; 1 more"),
+            "{text}"
+        );
     }
 
     #[test]

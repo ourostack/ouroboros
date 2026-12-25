@@ -1207,10 +1207,41 @@ fn idle_cards_are_oldest_first_with_one_count_for_the_rest() {
     assert_eq!(seen.matches("site/held").count(), 1, "{seen}");
     assert_eq!(seen.matches("site/page-5").count(), 2, "{seen}");
     assert!(
-        seen.contains("site/page-6 (updated 13h ago); site/page-5 (updated 12h ago); site/page-4 (updated 11h ago); site/page-3 (updated 10h ago); 2 more"),
+        seen.contains("site/page-6 (updated 13h ago); site/page-5 (updated 12h ago); site/page-4 (updated 11h ago); site/page-3 (updated 10h ago); site/page-2 (updated 9h ago); 1 more"),
         "{seen}"
     );
-    assert!(!seen.contains("site/page-1") && !seen.contains("site/page-2"));
+    assert!(!seen.contains("site/page-1"));
+}
+
+#[test]
+fn a_task_from_before_the_only_ask_still_wakes_its_card() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = bundle(dir.path());
+    write(
+        &root,
+        "desk/site/poster/task.md",
+        "---\nstatus: processing\n---\n",
+    );
+    let clock = Arc::new(ManualClock::new(T1430));
+    let d = Daemon::open(&root).unwrap().with_clock(clock.clone());
+    asked(&d, "artist", Trust::Family, "Draw site/poster.");
+    let arc = d.arc_store().unwrap();
+    let task = json!({"id": "later", "title": "Check the print", "prompt": "Is it ready?",
+        "schedule": "once", "status": "active", "enabled": true, "one_shot": true,
+        "created_at_ms": T1430, "created_by_session": "artist", "next_run_ms": T1430 + 90 * MIN});
+    arc.put_record(ouro_arc::KIND_SCHEDULED_TASKS, "later", &task)
+        .unwrap();
+    clock.advance(30 * MIN);
+    let ask = json!({"status": "asked", "words": "print it", "keptBy": "site/poster",
+        "createdAt": "2026-12-20T15:00:00Z", "origin": {"friendId": "friend-owner"}});
+    arc.put_record(ouro_arc::KIND_OBLIGATIONS, "print", &ask)
+        .unwrap();
+    let seen = turn_context(&asked(&d, "cli:board", Trust::Family, "hi")[0]);
+    assert!(
+        seen.contains("- on site/poster (\"Check the print\" wakes me in 1h)"),
+        "{seen}"
+    );
+    assert!(!seen.contains("nothing I can see"), "{seen}");
 }
 
 /// A film's pictures were stopped and nothing was going to start them again. The board said the

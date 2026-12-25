@@ -369,7 +369,8 @@ impl View<'_> {
                 sessions.entry(id).or_insert((at, false));
             }
         }
-        if !live.is_empty() && since.values().any(Option::is_none) {
+        if !live.is_empty() {
+            // A live task can belong to a lane whose last turn predates the first ask.
             // Index task words once instead of rescanning every prompt for every past lane.
             let words: HashSet<_> = live
                 .iter()
@@ -1043,6 +1044,7 @@ mod tests {
     #[test]
     fn a_large_board_reuses_the_turns_card_read_and_skips_unrelated_history() {
         let root = tempfile::tempdir().unwrap();
+        std::fs::write(root.path().join("agent.json"), "{}").unwrap();
         let arc = ArcStore::open_bundle(root.path()).unwrap();
         let steering = Steering::new(Default::default(), Default::default());
         let view = View {
