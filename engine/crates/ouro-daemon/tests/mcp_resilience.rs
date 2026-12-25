@@ -721,6 +721,49 @@ fn a_server_that_exits_after_a_call_is_reaped_and_restarted_for_the_next_call() 
 }
 
 #[test]
+fn a_server_whose_program_went_away_gets_it_back_for_the_next_call() {
+    let dir = tempfile::tempdir().unwrap();
+    let program = dir.path().join("program");
+    let mut entry = mock_entry("mock", dir.path(), EXIT_AFTER_FIRST_CALL);
+    let McpEntryTransport::Stdio { cwd, .. } = &mut entry.transport else {
+        panic!("the mock runs as a command");
+    };
+    *cwd = Some(program.clone());
+    let fetched = program.clone();
+    let mcp = mcp_tools(dir.path(), vec![entry], quick_policy()).with_before_start(Arc::new(
+        move |entry| {
+            assert_eq!(entry.name, "mock");
+            std::fs::create_dir(&fetched).map_err(|e| format!("cannot fetch it: {e}"))
+        },
+    ));
+    let first = call(&mcp, "mcp__mock__echo", "one");
+    assert!(!first.is_error, "{}", first.content);
+    eventually("the server to exit", || {
+        server(&mcp, "mock")["status"] == "down"
+    });
+    std::fs::remove_dir(&program).unwrap();
+    let second = call(&mcp, "mcp__mock__echo", "two");
+    assert!(!second.is_error, "{}", second.content);
+    assert!(program.is_dir());
+}
+
+#[test]
+fn a_server_that_cannot_be_made_ready_says_why() {
+    let dir = tempfile::tempdir().unwrap();
+    let entry = mock_entry("mock", dir.path(), "");
+    let mcp = mcp_tools(dir.path(), vec![entry], quick_policy())
+        .with_before_start(Arc::new(|_| Err("cannot fetch it: offline".into())));
+    mcp.ensure_connected();
+    let down = server(&mcp, "mock");
+    assert_eq!(
+        text(&down["last_error"]),
+        "cannot fetch it: offline",
+        "{down}"
+    );
+    assert!(started_pids(dir.path()).is_empty());
+}
+
+#[test]
 fn a_server_that_crashes_on_every_start_stops_at_the_restart_cap() {
     let dir = tempfile::tempdir().unwrap();
     let mcp = mcp_tools(

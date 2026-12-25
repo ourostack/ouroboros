@@ -2173,15 +2173,31 @@ impl Daemon {
             Arc::clone(&self.redactor),
         )
         .with_sampler(lane_sampler(self.bundle(), &lanes))
+        .with_before_start(self.desk_restorer())
         .without_stderr_files()
+    }
+
+    /// Gets Desk again when one of its servers starts and its copy is gone.
+    fn desk_restorer(&self) -> hands::mcp_client::BeforeStart {
+        let home = self.desk_home.clone();
+        let plugins = self.bundle().agent.plugins.clone();
+        Arc::new(move |entry| match (&home, &entry.transport) {
+            (Some(home), hands::mcp_client::McpEntryTransport::Stdio { cwd: Some(cwd), .. })
+                if *cwd == hands::desk::root(home) =>
+            {
+                hands::desk::restore(home, &plugins)
+            }
+            _ => Ok(()),
+        })
     }
 
     /// Desk's servers, without any whose name one of the `configured` servers has.
     fn desk_servers(&self, configured: &[McpServerEntry]) -> Vec<McpServerEntry> {
-        let Some(Ok(desk)) = self.desk() else {
+        let home = self.desk_home.as_deref();
+        let Some(home) = home.filter(|_| self.versions.latest().bundle.agent.desk) else {
             return Vec::new();
         };
-        let mut servers = hands::desk::servers(&desk, self.bundle().root());
+        let mut servers = hands::desk::servers(&hands::desk::root(home), self.bundle().root());
         servers.retain(|s| configured.iter().all(|e| e.name != s.name));
         servers
     }
@@ -2200,6 +2216,7 @@ impl Daemon {
                 Arc::clone(&self.redactor),
             )
             .with_sampler(lane_sampler(self.bundle(), &self.lanes))
+            .with_before_start(self.desk_restorer())
             .with_startup_log(Arc::new(EchoSink::stderr(
                 self.telemetry_sink(),
                 Level::Info,
@@ -4819,7 +4836,13 @@ impl Daemon {
         let mut watcher = self.watcher.lock().unwrap_or_else(PoisonError::into_inner);
         let latest = self.versions.latest();
         let now = self.clock.now_ms();
+        let load =
+            |bundle: &Bundle| Arc::new(BundleExtensions::load(bundle.root(), self.desk_plugins()));
+        // Its copy was missing when these were loaded, and is here now.
+        let desk_came = latest.extensions.plugins.iter().all(|p| p.name != "desk")
+            && self.desk().is_some_and(|desk| desk.is_ok());
         let extensions = match watcher.check() {
+            BundleReload::Unchanged if desk_came => load(watcher.bundle()),
             BundleReload::Unchanged => return,
             BundleReload::Unreadable(why) => {
                 self.sink.emit(
@@ -4838,11 +4861,8 @@ impl Daemon {
                 {
                     self.sync_habit_store(state, watcher.bundle());
                 }
-                if changed.iter().any(|path| path.starts_with("skills/")) {
-                    Arc::new(BundleExtensions::load(
-                        watcher.bundle().root(),
-                        self.desk_plugins(),
-                    ))
+                if desk_came || changed.iter().any(|path| path.starts_with("skills/")) {
+                    load(watcher.bundle())
                 } else {
                     Arc::clone(&latest.extensions)
                 }

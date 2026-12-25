@@ -51,6 +51,9 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak, mpsc};
 use std::time::{Duration, Instant};
 
+/// What a server needs done each time it is about to start, or why that failed.
+pub type BeforeStart = Arc<dyn Fn(&McpServerEntry) -> Result<(), String> + Send + Sync>;
+
 const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 const MAX_MCP_OUTPUT_BYTES: usize = 512 * 1024;
 const MAX_TOOL_NAME: usize = 64;
@@ -598,6 +601,7 @@ pub struct McpClientTools {
     inner: Mutex<InnerState>,
     /// Answers `sampling/createMessage` for servers configured with `"sampling": true`.
     sampler: Option<Arc<dyn ClientHandler>>,
+    before_start: Option<BeforeStart>,
     /// Whether a failed start leaves its stderr in the bundle ([`keep_stderr`]).
     keeps_stderr: bool,
 }
@@ -2161,6 +2165,7 @@ impl McpClientTools {
                 runtime_diagnostics: Vec::new(),
             }),
             sampler: None,
+            before_start: None,
             keeps_stderr: true,
         }
     }
@@ -2181,6 +2186,12 @@ impl McpClientTools {
     /// Installs the handler that answers sampling for servers configured with `"sampling": true`.
     pub fn with_sampler(mut self, sampler: Arc<dyn ClientHandler>) -> Self {
         self.sampler = Some(sampler);
+        self
+    }
+
+    /// Runs `ready` each time a server is about to start; its error is why that start failed.
+    pub fn with_before_start(mut self, ready: BeforeStart) -> Self {
+        self.before_start = Some(ready);
         self
     }
 
@@ -2337,19 +2348,23 @@ impl McpClientTools {
             Some(sampler) if entry.sampling => Arc::clone(sampler),
             _ => Arc::new(DefaultHandler),
         };
+        let before_start = self.before_start.clone();
         let budget = Arc::clone(startup);
         let (tx, rx) = mpsc::sync_channel(0);
         let _worker = std::thread::Builder::new().spawn(move || {
             let mut notes = Vec::new();
-            let result = open_connection(
-                &root,
-                &entry,
-                &credentials,
-                &redactor,
-                &budget,
-                handler,
-                &mut notes,
-            );
+            let ready = before_start.map_or(Ok(()), |ready| ready(&entry));
+            let result = ready.map_err(StartFailure::plain).and_then(|()| {
+                open_connection(
+                    &root,
+                    &entry,
+                    &credentials,
+                    &redactor,
+                    &budget,
+                    handler,
+                    &mut notes,
+                )
+            });
             // Whoever hears of the end finds this start over.
             drop(budget);
             let _ = tx.send(ConnectOutcome { result, notes });

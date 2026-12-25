@@ -102,7 +102,7 @@ Ouroboros v2 acts as both an **MCP `2025-11-25` client** (consuming external too
 
 ### Runtime `mcpServers` Client (`ouro-daemon/src/hands/mcp_client.rs`)
 
-Every agent has [Desk](https://github.com/ourostack/desk) without configuring it: its skills, a `desk` server for the agent's own desk (`<bundle>/desk`) and a `desk-<name>` server for each desk that `desks` in `agent.json` names. `"desk": false` turns it off. The release is the one [`desk.lock.json`](../../desk.lock.json) pins, which the daemon fetches to `~/.cache/ouroboros/desk` as it starts, and `ouro-v2 restart` fetches before it stops the old daemon (v1 uses the same copy). A server the agent configures under one of those names, or a skill of its own with the same name as one of Desk's, takes its place.
+Every agent has [Desk](https://github.com/ourostack/desk) without configuring it: its skills, a `desk` server for the agent's own desk (`<bundle>/desk`) and a `desk-<name>` server for each desk that `desks` in `agent.json` names. `"desk": false` turns it off. The release is the one [`desk.lock.json`](../../desk.lock.json) pins, which the daemon fetches to `~/.cache/ouroboros/desk-v2` as it starts, apart from v1's copies, which v1 deletes when it no longer runs them. If the copy is gone when one of Desk's servers starts, it is fetched again, with no restart. A copy goes a week after a daemon last started with it. A server the agent configures under one of those names, or a skill of its own with the same name as one of Desk's, takes its place.
 
 `"plugins": ["people-skills"]` in `agent.json` adds the skills of other plugins in Desk's repository, by name, after `ouro-v2 restart`. They come from the commit that pin names, so they move forward with Desk.
 

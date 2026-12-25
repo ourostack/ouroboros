@@ -63,11 +63,7 @@ fn down(tools: &McpClientTools) -> Vec<(String, String)> {
 fn no_desk(daemon: &Daemon) -> Option<(String, String)> {
     let on = on_agent(daemon);
     match daemon.desk() {
-        Some(Err(why)) => Some((
-            why,
-            format!("run `ouro up{on}`, which fetches it, then retry"),
-        )),
-        Some(Ok(_)) if !daemon.bundle().root().join("desk").is_dir() => Some((
+        Some(_) if !daemon.bundle().root().join("desk").is_dir() => Some((
             "the agent has no desk folder yet".into(),
             format!("run `ouro up{on}`, which makes it, then retry"),
         )),
