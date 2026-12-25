@@ -15,7 +15,7 @@ use sense_mail::contract::{
 use sense_mail::{HealthServer, MailHealthReport, MailSense, MailSenseConfig};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
-use std::io::{Read, Write};
+use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -186,9 +186,11 @@ impl Rig {
         self.server.local_addr()
     }
 
+    #[track_caller]
     fn health(&self) -> Answer {
         request(
             self.addr(),
+            "GET /health",
             &format!("GET /health HTTP/1.1\r\nHost: {}\r\n", self.addr()),
         )
     }
@@ -229,6 +231,7 @@ impl Rig {
 }
 
 struct Answer {
+    case: &'static str,
     status: u16,
     head: String,
     body: String,
@@ -236,25 +239,184 @@ struct Answer {
 
 impl Answer {
     fn json(&self) -> Value {
-        serde_json::from_str(&self.body).unwrap()
+        serde_json::from_str(&self.body).unwrap_or_else(|_| panic!("{}: invalid JSON", self.case))
+    }
+
+    #[track_caller]
+    fn assert_json(&self, expected: Value) {
+        assert!(self.json() == expected, "{}: unexpected report", self.case);
     }
 }
 
-/// Sends `head` (a request line and header lines, without the blank line) over a fresh socket.
-fn request(addr: SocketAddr, head: &str) -> Answer {
-    let mut stream = TcpStream::connect(addr).unwrap();
-    stream
-        .set_read_timeout(Some(Duration::from_secs(5)))
-        .unwrap();
-    stream.write_all(format!("{head}\r\n").as_bytes()).unwrap();
-    let mut raw = String::new();
-    stream.read_to_string(&mut raw).unwrap();
-    let (head, body) = raw.split_once("\r\n\r\n").unwrap();
-    Answer {
-        status: head.split_whitespace().nth(1).unwrap().parse().unwrap(),
-        head: head.to_ascii_lowercase(),
-        body: body.to_string(),
+/// Keep the case name independent of the request: even the first line can contain secrets.
+#[track_caller]
+fn request(addr: SocketAddr, case: &'static str, head: &str) -> Answer {
+    let send = || -> io::Result<TcpStream> {
+        let timeout = Duration::from_secs(5);
+        let mut stream = TcpStream::connect_timeout(&addr, timeout)?;
+        stream.set_read_timeout(Some(timeout))?;
+        stream.set_write_timeout(Some(timeout))?;
+        stream.write_all(format!("{head}\r\n").as_bytes())?;
+        Ok(stream)
+    };
+    let stream = match send() {
+        Ok(stream) => stream,
+        Err(e) => panic!("{case}: sending request: {:?}", e.kind()),
+    };
+    match read_answer(stream, case) {
+        Ok(answer) => answer,
+        Err(why) => panic!("{why}"),
     }
+}
+
+fn response_fields(head: &str) -> Result<(u16, usize), &'static str> {
+    let mut lines = head.split("\r\n");
+    if lines
+        .clone()
+        .any(|line| line.bytes().any(|b| b.is_ascii_control() && b != b'\t'))
+    {
+        return Err("invalid control character");
+    }
+    let status = lines
+        .next()
+        .and_then(|line| line.strip_prefix("HTTP/1.1 "))
+        .and_then(|rest| rest.split_once(' '))
+        .filter(|(code, _)| code.len() == 3)
+        .and_then(|(code, _)| code.parse::<u16>().ok())
+        .filter(|code| (100..=599).contains(code))
+        .ok_or("invalid status line")?;
+    let mut length = None;
+    for line in lines {
+        let (name, value) = line.split_once(':').ok_or("malformed header")?;
+        if name.is_empty() || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') {
+            return Err("malformed header name");
+        }
+        if name.eq_ignore_ascii_case("transfer-encoding") {
+            return Err("unexpected transfer encoding");
+        }
+        if name.eq_ignore_ascii_case("content-length") {
+            let digits = value.trim_matches([' ', '\t']);
+            if length.is_some() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+                return Err("duplicate or invalid length");
+            }
+            length = Some(digits.parse().map_err(|_| "invalid length")?);
+        }
+    }
+    Ok((status, length.ok_or("missing length")?))
+}
+
+fn read_answer(input: impl Read, case: &'static str) -> Result<Answer, String> {
+    // For #3669 (2026-12-25) reuse sense-mail's MAX_HEAD_BYTES and the daemon's
+    // MAX_HEALTH_BODY_BYTES as generous bounds on malformed fixture replies.
+    const MAX_HEAD: u64 = 8 * 1024;
+    const MAX_BODY: usize = 64 * 1024;
+    let mut reader = BufReader::new(input).take(MAX_HEAD);
+    let mut head = String::new();
+    while !head.ends_with("\r\n\r\n") {
+        let why = match reader.read_line(&mut head) {
+            Ok(0) if reader.limit() == 0 => "oversized head".to_string(),
+            Ok(0) => "UnexpectedEof".to_string(),
+            Err(e) => format!("{:?}", e.kind()),
+            Ok(_) => continue,
+        };
+        let read = MAX_HEAD - reader.limit();
+        return Err(format!("{case}: head: {why} after {read} bytes"));
+    }
+    let fields = head.strip_suffix("\r\n\r\n").unwrap();
+    let (status, length) = response_fields(fields)
+        .map_err(|why| format!("{case}: {why} after {} head bytes", head.len()))?;
+    if length > MAX_BODY {
+        return Err(format!("{case}: oversized body ({length} bytes)"));
+    }
+    // Keep the buffered body bytes and stop at the declared length, not socket close.
+    reader.set_limit(length as u64);
+    let mut body = vec![0; length];
+    reader.read_exact(&mut body).map_err(|e| {
+        let read = length as u64 - reader.limit();
+        format!(
+            "{case}: body: {:?} after {read} of {length} bytes",
+            e.kind()
+        )
+    })?;
+    Ok(Answer {
+        case,
+        status,
+        head: fields.to_ascii_lowercase(),
+        body: String::from_utf8(body)
+            .map_err(|_| format!("{case}: invalid UTF-8 body ({length} bytes)"))?,
+    })
+}
+
+struct Reset;
+
+impl Read for Reset {
+    fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+        Err(io::Error::new(io::ErrorKind::ConnectionReset, API_TOKEN))
+    }
+}
+
+#[test]
+fn a_complete_health_reply_needs_no_clean_close() {
+    let wire = b"HTTP/1.1 503 Unavailable\r\nContent-Length: 3\r\nConnection: close\r\n\r\n{}\n";
+    for split in 0..=wire.len() {
+        let input = wire[..split].chain(&wire[split..]).chain(Reset);
+        let answer = read_answer(input, "GET /health").unwrap();
+        assert_eq!(answer.status, 503);
+        assert!(answer.body == "{}\n");
+    }
+    let empty = b"HTTP/1.1 200 OK\r\ncontent-length: 0\r\n\r\n";
+    let answer = read_answer(empty.as_slice().chain(Reset), "GET /health").unwrap();
+    assert!(answer.body.is_empty());
+}
+
+#[test]
+fn a_short_health_reply_fails_even_when_the_json_is_complete() {
+    let head = format!("HTTP/1.1 200 OK\r\nPrivate: {API_TOKEN}\r\nContent-Length: 3\r\n\r\n");
+    let partial = &head[..head.len() - 1];
+    let short = format!("{head}{{}}");
+    let case = "GET /health (local origin)";
+    for (sent, phase, progress) in [
+        ("", "head", "0".to_string()),
+        (partial, "head", partial.len().to_string()),
+        (short.as_str(), "body", "2 of 3".to_string()),
+    ] {
+        let bytes = sent.as_bytes();
+        for (result, kind) in [
+            (read_answer(bytes, case), "UnexpectedEof"),
+            (read_answer(bytes.chain(Reset), case), "ConnectionReset"),
+        ] {
+            let why = result.err().expect("accepted a partial reply");
+            assert!(
+                why == format!("{case}: {phase}: {kind} after {progress} bytes"),
+                "expected safe {phase} progress for {kind}"
+            );
+        }
+    }
+}
+
+#[test]
+fn malformed_health_replies_are_not_accepted() {
+    for head in [
+        "bad 200 OK\r\nContent-Length: 0",
+        "HTTP/1.1 200 OK",
+        "HTTP/1.1 200 OK\r\nContent-Length: +0",
+        "HTTP/1.1 200 OK\r\nContent-Length: ",
+        "HTTP/1.1 200 OK\r\nContent-Length: 0\r\ncontent-length: 1",
+        "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nContent-Length: 0",
+        "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nbroken",
+        "HTTP/1.1 200 OK\r\nContent-Length : 0",
+        "HTTP/1.1 200 OK\nContent-Length: 1\r\nContent-Length: 0",
+    ] {
+        let wire = format!("{head}\r\n\r\n");
+        assert!(read_answer(wire.as_bytes(), "GET /health").is_err());
+    }
+    let huge = b"HTTP/1.1 200 OK\r\nContent-Length: 65537\r\n\r\n";
+    let invalid = b"HTTP/1.1 200 OK\r\nContent-Length: 1\r\n\r\n\xff";
+    assert!(read_answer(invalid.as_slice(), "GET /health").is_err());
+    let body = read_answer(huge.as_slice(), "GET /health");
+    let head = read_answer(io::repeat(b'x').take(8193), "GET /health");
+    assert!(body.is_err_and(|e| e.contains("oversized body")));
+    assert!(head.is_err_and(|e| e.contains("oversized head")));
 }
 
 fn assert_no_secrets(text: &str) {
@@ -266,7 +428,7 @@ fn assert_no_secrets(text: &str) {
         "Private subject",
         "Private body",
     ] {
-        assert!(!text.contains(secret), "{secret} leaked: {text}");
+        assert!(!text.contains(secret), "GET /health exposed private data");
     }
 }
 
@@ -274,31 +436,26 @@ fn assert_no_secrets(text: &str) {
 fn a_local_health_check_reports_the_link_reads_and_arrivals_and_no_secrets() {
     let rig = start(true);
     let fresh = rig.health();
-    assert_eq!(fresh.status, 200, "{}", fresh.body);
+    assert_eq!(fresh.status, 200, "GET /health at startup");
     assert!(
         fresh.head.contains("cache-control: no-store"),
-        "{}",
-        fresh.head
+        "GET /health must not be cached"
     );
     assert!(
         fresh.head.contains("content-type: application/json"),
-        "{}",
-        fresh.head
+        "GET /health must declare JSON"
     );
-    assert_eq!(
-        fresh.json(),
-        json!({
-            "ok": true,
-            "connected": true,
-            "consecutive_send_failures": 0,
-            "last_success_ms": null,
-            "last_failure_ms": null,
-            "last_poll_ms": null,
-            "last_inbound_ms": null,
-            "poll_errors": 0,
-            "consecutive_poll_failures": 0,
-        })
-    );
+    fresh.assert_json(json!({
+        "ok": true,
+        "connected": true,
+        "consecutive_send_failures": 0,
+        "last_success_ms": null,
+        "last_failure_ms": null,
+        "last_poll_ms": null,
+        "last_inbound_ms": null,
+        "poll_errors": 0,
+        "consecutive_poll_failures": 0,
+    }));
 
     let before = now_ms();
     rig.mail.inbox.lock().unwrap().push(mail_from_friend("m1"));
@@ -312,8 +469,12 @@ fn a_local_health_check_reports_the_link_reads_and_arrivals_and_no_secrets() {
     let report = answer.json();
     assert!(report["last_poll_ms"].as_u64().unwrap() >= before);
     assert!(report["last_inbound_ms"].as_u64().unwrap() >= before);
-    let served: MailHealthReport = serde_json::from_str(&answer.body).unwrap();
-    assert_eq!(rig.sense.health(), served);
+    let served: MailHealthReport = serde_json::from_str(&answer.body)
+        .unwrap_or_else(|_| panic!("GET /health: invalid mail report"));
+    assert!(
+        rig.sense.health() == served,
+        "GET /health: report differs from the sense"
+    );
     assert_no_secrets(&answer.body);
     rig.stop();
 }
@@ -326,41 +487,41 @@ fn failing_reads_or_sends_in_a_row_turn_health_503_without_their_error_text() {
     assert_eq!(rig.health().status, 200, "one failed read is a blip");
     assert!(rig.sense.poll_now().is_err());
     let deaf = rig.health();
-    assert_eq!(deaf.status, 503, "{}", deaf.body);
+    assert_eq!(deaf.status, 503, "GET /health after failed reads");
     let report = deaf.json();
-    assert_eq!(report["ok"], false);
-    assert_eq!(report["connected"], true);
-    assert_eq!(report["poll_errors"], 2);
-    assert_eq!(report["consecutive_poll_failures"], 2);
+    assert!(report["ok"] == false);
+    assert!(report["connected"] == true);
+    assert!(report["poll_errors"] == 2);
+    assert!(report["consecutive_poll_failures"] == 2);
     assert_no_secrets(&deaf.body);
 
     rig.mail.fail_reads.store(false, Ordering::SeqCst);
     assert_eq!(rig.sense.poll_now().unwrap(), 0);
     let reading = rig.health().json();
-    assert_eq!(reading["ok"], true);
-    assert_eq!(reading["consecutive_poll_failures"], 0);
-    assert_eq!(reading["poll_errors"], 2, "the total since start stays");
+    assert!(reading["ok"] == true);
+    assert!(reading["consecutive_poll_failures"] == 0);
+    assert!(reading["poll_errors"] == 2, "the total since start stays");
 
     rig.mail.fail_sends.store(true, Ordering::SeqCst);
     assert!(!rig.reply(1, FRIEND));
     assert!(!rig.reply(2, FRIEND));
     let mute = rig.health();
-    assert_eq!(mute.status, 503, "{}", mute.body);
+    assert_eq!(mute.status, 503, "GET /health after failed sends");
     let report = mute.json();
-    assert_eq!(report["consecutive_send_failures"], 2);
+    assert!(report["consecutive_send_failures"] == 2);
     assert!(report["last_failure_ms"].as_u64().is_some());
     assert_no_secrets(&mute.body);
 
     // A send the autonomy policy holds back is the policy working, not a failure.
     rig.mail.fail_sends.store(false, Ordering::SeqCst);
     assert!(!rig.reply(3, "stranger@example.net"));
-    assert_eq!(rig.health().json()["consecutive_send_failures"], 2);
+    assert!(rig.health().json()["consecutive_send_failures"] == 2);
 
     assert!(rig.reply(4, FRIEND));
     let sent = rig.health();
-    assert_eq!(sent.status, 200, "{}", sent.body);
+    assert_eq!(sent.status, 200, "GET /health after a successful send");
     let report = sent.json();
-    assert_eq!(report["consecutive_send_failures"], 0);
+    assert!(report["consecutive_send_failures"] == 0);
     assert!(report["last_success_ms"].as_u64().is_some());
     rig.stop();
 }
@@ -369,51 +530,70 @@ fn failing_reads_or_sends_in_a_row_turn_health_503_without_their_error_text() {
 fn health_answers_this_machine_only_and_only_get_health() {
     let rig = start(true);
     let local = rig.addr().to_string();
-    for extra in [
-        "X-Forwarded-For: 203.0.113.9",
-        "Forwarded: for=203.0.113.9",
-        "X-Forwarded-Host: mail.example.test",
-        "X-Forwarded-Proto: https",
-        "X-Real-IP: 203.0.113.9",
-        "CF-Connecting-IP: 203.0.113.9",
-        "True-Client-IP: 203.0.113.9",
-        "Origin: https://evil.example.test",
-        "Origin: null",
+    for (case, extra) in [
+        (
+            "GET /health (forwarded client)",
+            "X-Forwarded-For: 203.0.113.9",
+        ),
+        ("GET /health (forwarded)", "Forwarded: for=203.0.113.9"),
+        (
+            "GET /health (forwarded host)",
+            "X-Forwarded-Host: mail.example.test",
+        ),
+        ("GET /health (forwarded scheme)", "X-Forwarded-Proto: https"),
+        ("GET /health (real IP)", "X-Real-IP: 203.0.113.9"),
+        ("GET /health (CDN client)", "CF-Connecting-IP: 203.0.113.9"),
+        ("GET /health (true client)", "True-Client-IP: 203.0.113.9"),
+        (
+            "GET /health (foreign origin)",
+            "Origin: https://evil.example.test",
+        ),
+        ("GET /health (null origin)", "Origin: null"),
     ] {
         let answer = request(
             rig.addr(),
+            case,
             &format!("GET /health HTTP/1.1\r\nHost: {local}\r\n{extra}\r\n"),
         );
-        assert_eq!(answer.status, 403, "{extra}: {}", answer.body);
-        assert_eq!(
-            answer.json(),
-            json!({"ok": false, "problem": "GET /health answers loopback callers only"})
+        assert_eq!(answer.status, 403, "{case}");
+        answer.assert_json(
+            json!({"ok": false, "problem": "GET /health answers loopback callers only"}),
         );
     }
     let foreign = request(
         rig.addr(),
+        "GET /health (foreign host)",
         "GET /health HTTP/1.1\r\nHost: mail.example.test\r\n",
     );
     assert_eq!(foreign.status, 403);
 
     let local_names = request(
         rig.addr(),
+        "GET /health (local origin)",
         "GET /health?probe=1 HTTP/1.1\r\nHost: localhost\r\nOrigin: http://127.0.0.1:9\r\n",
     );
-    assert_eq!(local_names.status, 200, "{}", local_names.body);
+    assert_eq!(local_names.status, 200, "GET /health (local origin)");
 
     let post = request(
         rig.addr(),
+        "POST /health",
         &format!("POST /health HTTP/1.1\r\nHost: {local}\r\n"),
     );
     assert_eq!(post.status, 405);
-    assert!(post.head.contains("allow: get"), "{}", post.head);
+    assert!(
+        post.head.contains("allow: get"),
+        "POST /health must advertise GET"
+    );
     let elsewhere = request(
         rig.addr(),
+        "GET (other route)",
         &format!("GET /status HTTP/1.1\r\nHost: {local}\r\n"),
     );
     assert_eq!(elsewhere.status, 404);
-    assert_eq!(request(rig.addr(), "BLAH\r\n").status, 400);
+    assert_eq!(
+        request(rig.addr(), "malformed request", "BLAH\r\n").status,
+        400
+    );
     rig.stop();
 }
 
@@ -421,9 +601,9 @@ fn health_answers_this_machine_only_and_only_get_health() {
 fn a_sense_cut_off_from_the_daemon_answers_503() {
     let rig = start(false);
     let answer = rig.health();
-    assert_eq!(answer.status, 503, "{}", answer.body);
-    assert_eq!(answer.json()["connected"], false);
-    assert_eq!(answer.json()["ok"], false);
+    assert_eq!(answer.status, 503, "GET /health while disconnected");
+    assert!(answer.json()["connected"] == false);
+    assert!(answer.json()["ok"] == false);
     rig.stop();
 }
 
@@ -432,8 +612,8 @@ fn a_health_address_off_this_machine_is_refused_before_the_sense_starts() {
     let rig = start(true);
     for listen in ["0.0.0.0:0", "[::]:0", "192.0.2.1:18795"] {
         let err = rig.sense.serve_health(listen).err().unwrap();
-        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput, "{listen}");
-        assert!(err.to_string().contains("is not loopback"), "{err}");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        assert!(err.to_string().contains("is not loopback"));
     }
     rig.stop();
 
@@ -449,9 +629,9 @@ fn a_health_address_off_this_machine_is_refused_before_the_sense_starts() {
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(
         stderr.contains("--health-listen `0.0.0.0:18795` is not loopback"),
-        "{stderr}"
+        "missing loopback refusal"
     );
-    assert!(stderr.contains("[--health-listen <addr:port>]"), "{stderr}");
+    assert!(stderr.contains("[--health-listen <addr:port>]"));
 }
 
 #[test]
@@ -462,7 +642,10 @@ fn a_stopped_health_server_frees_its_port() {
     rig.stop();
     let deadline = Instant::now() + Duration::from_secs(3);
     while TcpStream::connect(addr).is_ok() {
-        assert!(Instant::now() < deadline, "{addr} still answers after stop");
+        assert!(
+            Instant::now() < deadline,
+            "health port still answers after stop"
+        );
         std::thread::sleep(Duration::from_millis(20));
     }
 }
