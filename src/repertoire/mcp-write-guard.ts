@@ -14,7 +14,7 @@
 import { isReplayIdentity } from "../a2a/replay-harness"
 import { emitNervesEvent } from "../nerves/runtime"
 import type { ToolContext } from "./tools-base"
-import { awaitFiledFor } from "./tools-awaiting"
+import { tickedReplayFriend } from "./tools-awaiting"
 import { getAgentRoot } from "../heart/identity"
 import { hasRelationshipRole } from "../heart/product/active"
 
@@ -77,10 +77,7 @@ function callerFriend(ctx: ToolContext | undefined): { id: string | undefined; n
 }
 
 function ticksReplayAwait(ctx: ToolContext | undefined): boolean {
-  if (!ctx?.autonomousAwaitName) return false
-  const agentRoot = ctx.agentRoot ?? getAgentRoot()
-  const friendId = awaitFiledFor(agentRoot, ctx.autonomousAwaitName)
-  return friendId !== null && isReplayIdentity(agentRoot, friendId)
+  return Boolean(ctx?.autonomousAwaitName) && tickedReplayFriend(ctx!.agentRoot ?? getAgentRoot(), ctx!.autonomousAwaitName) !== null
 }
 
 export function guardMcpArgs(input: { toolName: string; declaresDryRun: boolean; args: Record<string, unknown>; ctx: ToolContext | undefined }): GuardedMcpArgs {

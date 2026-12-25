@@ -25,6 +25,7 @@ import { advanceExternalEventFromAwait, externalEventAwaitRecordPath, getExterna
 import { advanceObligation, createObligation, fulfillObligation, readVerifiedObligations, readVerifiedPendingObligations } from "../arc/obligations"
 import { parseCadenceToMs } from "../heart/daemon/cadence"
 import { hasRelationshipRole } from "../heart/product/active"
+import { isReplayIdentity } from "../a2a/replay-harness"
 
 /**
  * Bundle-root-relative locations.
@@ -89,9 +90,11 @@ export function readAwaitDefinition(agentRoot: string, name: string): AwaitFile 
   }
 }
 
-/** The friend an await was filed for, open or already closed (its own turn may close it and go on working); null when nobody or unreadable. */
-export function awaitFiledFor(agentRoot: string, name: string): string | null {
-  return (readAwaitDefinition(agentRoot, name) ?? readAwaitDoneDefinition(agentRoot, name))?.filed_for_friend_id ?? null
+/** The replay identity whose await this turn ticks, or null. The await may be closed already: its own turn can close it and go on working. */
+export function tickedReplayFriend(agentRoot: string, name: string | undefined): string | null {
+  if (!name) return null
+  const friendId = (readAwaitDefinition(agentRoot, name) ?? readAwaitDoneDefinition(agentRoot, name))?.filed_for_friend_id
+  return friendId && isReplayIdentity(agentRoot, friendId) ? friendId : null
 }
 
 /**
@@ -828,7 +831,8 @@ export const awaitingToolDefinitions: ToolDefinition[] = [
         },
         agentRoot,
         agentName,
-        eventFriendId ?? ctx?.currentSession?.friendId ?? null,
+        // An await filed while ticking a rehearsal's await is the rehearsal's too, or the second one would act for real.
+        eventFriendId ?? tickedReplayFriend(agentRoot, ctx?.autonomousAwaitName) ?? ctx?.currentSession?.friendId ?? null,
         event ? "external-event" : ctx?.currentSession?.channel ?? null,
         event ? event.recordPath : ctx?.currentSession?.key ?? null,
         event ? null : ctx?.relationshipAuthorization?.requestId ?? null,
