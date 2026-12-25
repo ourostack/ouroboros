@@ -2,6 +2,7 @@
 //! the `chat` REPL's model and context reports, and `mcp-serve` talking to a live daemon.
 
 use ouro_cli::{EXIT_DONE, Output, run, run_with};
+use ouro_core::Trust;
 use serde_json::{Value, json};
 use std::io::{Cursor, Read, Write};
 use std::path::{Path, PathBuf};
@@ -308,19 +309,24 @@ fn mcp_serve_speaks_v1_tools_through_the_running_daemon_for_a_friend() {
 
 #[test]
 fn mcp_reports_a_refused_turn_once_without_replaying_the_message() {
-    check_mcp_refusal(ouro_providers::FakeResponse::sse(
+    let response = ouro_providers::FakeResponse::sse(
         "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"refusal\"}}\n\n\
          data: {\"type\":\"message_stop\"}\n\n",
-    ));
+    );
+    check_mcp_refusal(response.clone(), Trust::Acquaintance);
+    check_mcp_refusal(response, Trust::Family);
 }
 
 #[test]
 fn mcp_never_repairs_a_policy_rejection_after_a_large_http_error_field() {
     let body = json!({"error":{"message":"x".repeat(64 * 1024),"type":"content_policy_violation"}});
-    check_mcp_refusal(ouro_providers::FakeResponse::json(400, &body));
+    check_mcp_refusal(
+        ouro_providers::FakeResponse::json(400, &body),
+        Trust::Acquaintance,
+    );
 }
 
-fn check_mcp_refusal(response: ouro_providers::FakeResponse) {
+fn check_mcp_refusal(response: ouro_providers::FakeResponse, trust: Trust) {
     use ouro_core::{ManualClock, ModelError, ModelEvent, StopReason, telemetry::MemorySink};
     use ouro_daemon::{BackgroundScheduler, ControlServer, Daemon, LaneExecutorRegistry};
     use ouro_mind::testing::ScriptedModel;
@@ -332,7 +338,7 @@ fn check_mcp_refusal(response: ouro_providers::FakeResponse) {
     let root = synthetic_bundle(dir.path());
     std::fs::write(
         root.join("friends/rook.json"),
-        json!({"id":"rook", "name":"Rook", "trustLevel":"acquaintance"}).to_string(),
+        json!({"id":"rook", "name":"Rook", "trustLevel":trust}).to_string(),
     )
     .unwrap();
     let now = 1_800_000_000_000;
@@ -408,17 +414,22 @@ fn check_mcp_refusal(response: ouro_providers::FakeResponse) {
         .body_json()
         .unwrap()
         .to_string();
-    assert!(sent.contains("REQUEST_ONLY") && sent.contains("BOARD_ONLY"));
+    assert!(sent.contains("REQUEST_ONLY"));
+    assert_eq!(sent.contains("BOARD_ONLY"), trust == Trust::Family);
     assert_eq!(backup.call_count(), 0);
     assert_eq!(notices.call_count(), 0);
 
     let original = store.recent_turns(0, 1).unwrap().pop().unwrap();
+    assert_eq!(
+        store.turn_origin(&original.key).unwrap(),
+        Some(("mcp".into(), Some("rook".into()), trust))
+    );
     let tasks = store.list_scheduled_tasks().unwrap();
     assert_eq!(tasks.len(), 1);
     let task = &tasks[0];
     assert!(task.one_shot && task.target_sense.is_none() && task.target_conversation_id.is_none());
     assert_eq!(task.next_run_ms, Some(now));
-    assert!(!task.prompt.contains("REQUEST_ONLY"));
+    assert!(!task.prompt.contains("REQUEST_ONLY") && !task.prompt.contains("BOARD_ONLY"));
     drop(server);
     drop(daemon);
 
@@ -445,7 +456,7 @@ fn check_mcp_refusal(response: ouro_providers::FakeResponse) {
     );
     assert!(notice.contains("Rook") && notice.contains(&reference));
     assert!(!notice.contains(&original.key) && !notice.contains(&original.chat));
-    assert!(notice.contains("trust: Acquaintance"));
+    assert!(notice.contains(&format!("trust: {trust:?}")));
     assert!(!notice.contains("REQUEST_ONLY") && !notice.contains("BOARD_ONLY"));
     eprintln!("{}", task.prompt);
     assert_eq!(
