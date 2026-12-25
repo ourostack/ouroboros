@@ -1,0 +1,14 @@
+name: Cancel a closed pull request's runs
+# A merged or closed pull request's runs stop the moment it closes, instead of holding Macs that main and our other apps
+# wait for. The tool and its tests: ourostack/.github's tools/orphan-runs.
+on:
+  pull_request:
+    types: [closed]
+permissions: {}
+jobs:
+  cancel:
+    permissions:
+      actions: write
+      contents: read
+      pull-requests: read
+    uses: ourostack/.github/.github/workflows/closed-pr-runs-reusable.yml@main
