@@ -1,0 +1,1 @@
+On Unix, an agent's shell commands, background jobs and watches now start with `umask 022`, so checked-out code gets the usual permissions even when the daemon runs with `077`. The daemon's own files stay private.

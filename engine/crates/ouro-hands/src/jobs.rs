@@ -141,6 +141,9 @@ impl JobManager {
         cwd: &Path,
         exit: Option<&Path>,
     ) -> Result<CommandSpec, JobError> {
+        // Only the agent's command gets normal checkout modes. The job's outer shell
+        // keeps the daemon's mask when it writes the exit file.
+        const RUN: &str = r#"umask 022 && exec /bin/sh -c "$1""#;
         let mut cmd = if cfg!(windows) {
             CommandSpec::new("cmd", &["/C", command], cwd)
         } else if let Some(exit) = exit {
@@ -148,7 +151,7 @@ impl JobManager {
                 "/bin/sh",
                 &[
                     "-c",
-                    "/bin/sh -c \"$1\"; printf '%s' \"$?\" > \"$2\"",
+                    &format!(r#"({RUN}); printf '%s' "$?" > "$2""#),
                     "ouro-job",
                     command,
                     &exit.to_string_lossy(),
@@ -156,7 +159,7 @@ impl JobManager {
                 cwd,
             )
         } else {
-            CommandSpec::new("/bin/sh", &["-c", command], cwd)
+            CommandSpec::new("/bin/sh", &["-c", RUN, "ouro-shell", command], cwd)
         };
         let id = self.store.shell_session_id(session)?;
         cmd.env.push(("OURO_SESSION_ID".into(), id));
