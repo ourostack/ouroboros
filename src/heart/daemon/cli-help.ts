@@ -635,9 +635,9 @@ const SUBCOMMAND_HELP: Record<string, CommandHelp> = {
     example: "ouro connect embeddings",
   },
   "connect teams": {
-    description: "Connect portable Microsoft Teams credentials and enable the Teams sense",
-    usage: "ouro connect teams [--agent <name>]",
-    example: "ouro connect teams",
+    description: "Let people in an organisation write to an agent in Teams, through a bot of its own in Azure; on ouro-v2 it tests the bot's client secret, keeps it in the keychain, starts listening and says what is left to do in Azure",
+    usage: "ouro connect teams [--agent <name>] [--app-id <id>] [--tenant <id>] [--api-key-file <path>] [--port <port>] [--public-url <url>]",
+    example: "ouro connect teams --agent <agent>",
   },
   "connect imessage": {
     description: "Let people text an agent, through BlueBubbles on this Mac; on ouro-v2 it needs only BlueBubbles' password, which it tests, keeps in the keychain and starts listening with",

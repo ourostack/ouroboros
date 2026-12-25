@@ -53,7 +53,7 @@ describe("A2A provisioning CLI parsing", () => {
     })
     expect(() => parseOuroCommand(["connect", "a2a", "--port", "0"])).toThrow("--port must be 1-65535")
     expect(() => parseOuroCommand(["connect", "a2a", "--public-url", "ftp://peer.example"])).toThrow("http(s)")
-    expect(() => parseOuroCommand(["connect", "mail", "--host", "100.64.0.7"])).toThrow("require `ouro connect a2a`")
+    expect(() => parseOuroCommand(["connect", "mail", "--host", "100.64.0.7"])).toThrow("--host requires `ouro connect a2a`")
   })
 
   it("parses every relationship field of friend update and refuses bad ones", () => {

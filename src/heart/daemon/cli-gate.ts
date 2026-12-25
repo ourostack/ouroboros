@@ -14,7 +14,7 @@ const GLOBAL_VALUE_FLAGS = ["--why", "--why-file", "--agent"];
 // the CLI reads.
 export const PARSER_FLAGS: readonly string[] = [
   "--account", "--action", "--admission", "--agent", "--alert-file", "--all", "--allow-send", "--answers", "--api-key",
-  "--api-key-file", "--apply", "--args", "--await", "--backup", "--base-url", "--binding", "--bundle", "--cadence", "--cancelled", "--card-url",
+  "--api-key-file", "--app-id", "--apply", "--args", "--await", "--backup", "--base-url", "--binding", "--bundle", "--cadence", "--cancelled", "--card-url",
   "--category", "--change-key", "--channel", "--clone", "--clone-path", "--commit", "--component", "--context", "--cooldown-minutes", "--copy-for-v2",
   "--credential-item", "--delegated", "--deployment", "--desk", "--did", "--dry-run", "--email", "--endpoint",
   "--event", "--event-type", "--evidence", "--exit-code", "--expires", "--external-id", "--facing",
@@ -32,7 +32,7 @@ export const PARSER_FLAGS: readonly string[] = [
   "--report-title", "--request-id", "--require-sense", "--reserve-mb", "--role", "--root", "--rotate-missing-mail-keys",
   "--run-id", "--save-from", "--scope", "--secret-field", "--secret-file", "--server", "--server-url", "--session", "--setup-token",
   "--silent-consent", "--since", "--socket", "--source", "--state", "--status", "--store", "--strict", "--summary",
-  "--surface", "--switch", "--task", "--template", "--test", "--text", "--title", "--to", "--tool", "--topic", "--track", "--trigger",
+  "--surface", "--switch", "--task", "--template", "--tenant", "--test", "--text", "--title", "--to", "--tool", "--topic", "--track", "--trigger",
   "--trust", "--trust-gateway", "--ttl-minutes", "--type", "--uid", "--unattended", "--upstream", "--use", "--username",
   "--v1", "--value", "--value-file", "--verify", "--version", "--web", "--website", "--which", "--workbench-mcp", "--worker-idle-minutes", "--yes"
 ];

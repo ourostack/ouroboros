@@ -223,7 +223,7 @@ describe("getCommandHelp()", () => {
     expect(COMMAND_REGISTRY["connect"].description).toContain("guided screen")
     expect(getCommandHelp("connect perplexity")).toContain("portable")
     expect(getCommandHelp("connect embeddings")).toContain("portable")
-    expect(getCommandHelp("connect teams")).toContain("portable")
+    expect(getCommandHelp("connect teams")).toContain("a bot of its own in Azure")
     expect(getCommandHelp("connect bluebubbles")).toContain("this machine only")
     expect(getCommandHelp("connect mail")).toContain("portable")
   })

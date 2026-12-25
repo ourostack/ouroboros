@@ -1,9 +1,10 @@
 // `ouro connect` for an agent that runs on ouro-v2. What is connected comes from ouro-v2 itself: v1's vault items and
 // runtime config, which the v1 menu reads, say nothing about it.
+import * as fs from "fs"
 import * as os from "os"
 import * as path from "path"
 import { emitNervesEvent } from "../../nerves/runtime"
-import { refreshMachineRuntimeCredentialConfig } from "../runtime-credentials"
+import { refreshMachineRuntimeCredentialConfig, refreshRuntimeCredentialConfig } from "../runtime-credentials"
 import { agentBundleRoot, askForKey, canAskPerson, connectRefusal, createHumanCommandProgress, currentMachineId, executeConnectProviders, runCommandProgressPhase, runOnV2, V2_PROVIDERS, v2Missing } from "./cli-exec"
 import { normalizeConnectTarget } from "./cli-parse"
 import type { ConnectTarget, OuroCliCommand, OuroCliDeps } from "./cli-types"
@@ -63,6 +64,15 @@ const INSTALLERS: Partial<Record<ConnectTarget, Installer>> = {
     asks: true,
     given: (command) => command.apiKeyFile !== undefined || command.serverUrl !== undefined || command.port !== undefined,
     run: connectIMessage,
+  },
+  teams: {
+    off: "Off. It needs a bot of its own in Azure (portal.azure.com, Azure Bot).",
+    again: "--api-key-file <path, or /dev/stdin>",
+    toChange: "To give it a new client secret, run",
+    withIt: "To set it up again with its bot's client secret",
+    asks: true,
+    given: (command) => command.apiKeyFile !== undefined || teamsFlag(command) !== undefined,
+    run: connectTeams,
   },
   telegram: {
     off: "Off. It needs a bot of its own, which @BotFather in Telegram makes.",
@@ -227,8 +237,10 @@ function isOn(names: string[], on: Set<string>): boolean {
 }
 
 /** Whether ouro-v2 has yet to set this channel up here. One that v1 left on under its own name counts too. */
-function notSetUp({ senses }: Channel, { on, unread }: Senses, row: Row & { works: boolean }): boolean {
-  return !unread && !row.works && !row.elsewhere && !on.has(senses[0]!)
+function notSetUp(agent: string, { senses, target }: Channel, { on, unread }: Senses, row: Row & { works: boolean }, deps: OuroCliDeps): boolean {
+  if (unread || row.works || row.elsewhere) return false
+  // v1 calls Teams by the same name. Only a job here says that ouro-v2 runs it on this Mac.
+  return !on.has(senses[0]!) || (target === "teams" && row.command!.startsWith("ouro repair") && !teamsJob(agent, deps))
 }
 
 /** A channel's state, and whether it needs someone to do something about it. */
@@ -260,11 +272,12 @@ async function readMenu(agent: string, deps: OuroCliDeps): Promise<{ items: Term
         const found = channelRow(agent, channel.senses, senses)
         const { works: _works, ...row } = found
         const off = !isOn(channel.senses, senses.on)
+        const on = senses.on.has(channel.senses[0]!)
         const installer = installerFor(channel)
         const how = installer
-          ? { summary: off ? installer.off : "It was on in v1, and isn't set up on ouro-v2 yet.", command: `ouro connect ${wordFor(channel.target)} --agent ${shellArg(agent)}` }
+          ? { summary: off ? installer.off : on ? "On, from v1 or another Mac, and not set up here yet." : "It was on in v1, and isn't set up on ouro-v2 yet.", command: `ouro connect ${wordFor(channel.target)} --agent ${shellArg(agent)}` }
           : off ? { summary: `Off. Set up by hand: ${channel.guide}` } : {}
-        return { key: String(index + 3), label: channel.label, ...row, ...(notSetUp(channel, senses, found) ? how : {}) }
+        return { key: String(index + 3), label: channel.label, ...row, ...(notSetUp(agent, channel, senses, found, deps) ? how : {}) }
       }),
     ],
     others: senses.checked.filter((sense) => !known.has(sense.sense!)).map((sense) => {
@@ -384,6 +397,88 @@ async function connectIMessage(agent: string, command: ConnectCommand, deps: Our
   return runOnV2(agent, "senses", ["--connect", "imessage", "--listen", listen, ...(serverUrl ? ["--server-url", serverUrl] : [])], "nothing was changed", deps, password)
 }
 
+function teamsFlag(command: ConnectCommand): string | undefined {
+  return command.appId !== undefined ? "--app-id" : command.tenant !== undefined ? "--tenant" : a2aFlag(command)
+}
+
+/** What agent.json says of Teams: whether it is on, and where ouro-v2 listens for it. v1 never says where. */
+function teamsSetting(agent: string, deps: OuroCliDeps): { on: boolean; listen?: string } {
+  const { teams } = (readJsonObject(path.join(agentBundleRoot(agent, deps), "agent.json")).senses ?? {}) as { teams?: { enabled?: unknown; listen?: unknown } }
+  return { on: teams?.enabled === true, listen: typeof teams?.listen === "string" ? teams.listen : undefined }
+}
+
+function homeOf(deps: OuroCliDeps): string {
+  return deps.homeDir ?? os.homedir()
+}
+
+/** Whether this Mac has a job that listens to Teams for the agent, whoever wrote it. agent.json can't say: other Macs share it. */
+function teamsJob(agent: string, deps: OuroCliDeps): boolean {
+  const jobs = path.join(homeOf(deps), "Library", "LaunchAgents")
+  try {
+    return fs.readdirSync(jobs).some((file) => {
+      if (!file.endsWith(".plist")) return false
+      const job = fs.readFileSync(path.join(jobs, file), "latin1")
+      return job.includes("sense-teams") && job.includes(`/${agent}.ouro/`)
+    })
+  } catch {
+    return false
+  }
+}
+
+/** The Teams bot the agent had on v1, and why its vault can't be read when it can't. */
+async function v1Teams(agent: string, deps: OuroCliDeps): Promise<{ bot: { clientId?: string; clientSecret?: string; tenantId?: string }; port?: number; problem: string }> {
+  if (!readJsonObject(path.join(agentBundleRoot(agent, deps), "agent.json")).vault) return { bot: {}, problem: "" }
+  const read = await refreshRuntimeCredentialConfig(agent)
+  if (!read.ok) return { bot: {}, problem: read.reason === "missing" ? "" : read.error }
+  const { teams: bot, teamsChannel: shared } = read.config as { teams?: { clientId?: string; clientSecret?: string; tenantId?: string }; teamsChannel?: { port?: number } }
+  if (!bot?.clientId) return { bot: {}, problem: "" }
+  const { teamsChannel: here } = (await v1MachineConfig(agent, deps)).config as { teamsChannel?: { port?: number } }
+  // 3978 is v1's port when it names none, and where its tunnel leads.
+  return { bot, port: here?.port ?? shared?.port ?? 3978, problem: "" }
+}
+
+/** Hands ouro-v2 a bot's client secret, which it tests with Microsoft, keeps and starts listening with. It says how that went. */
+async function connectTeams(agent: string, command: ConnectCommand, deps: OuroCliDeps): Promise<string> {
+  // What isn't given again stays as ouro-v2 has it here.
+  const now = teamsJob(agent, deps)
+  const { on, listen: before } = teamsSetting(agent, deps)
+  const v1 = now ? { bot: {}, problem: "" } as Awaited<ReturnType<typeof v1Teams>> : await v1Teams(agent, deps)
+  const name = shellArg(agent)
+  // Its bot's messages still go to the port it had, which only the vault knows.
+  if (v1.problem && on && !before && command.port === undefined) throw connectRefusal("v1-vault-unread", `${agent} was on Teams on v1, and its vault, which has its bot and port, can't be read: ${v1.problem} Nothing was changed. Run: ouro vault unlock --agent ${name}\nTo give it another bot instead, add --port 18791.`)
+  const promptInput = deps.promptInput
+  const promptSecret = deps.promptSecret
+  const asks = canAskPerson(deps) && promptInput !== undefined && promptSecret !== undefined
+  if (!now) deps.writeStdout(`Once this works, everyone in the organisation can write to ${agent} in Teams. It treats each of them as an acquaintance until their friend record says more. For your own: ouro friend link ${name} --friend <id> --provider aad --external-id <your object ID, from your page in Entra>`)
+  let appId = command.appId ?? v1.bot.clientId
+  let tenant = command.tenant ?? v1.bot.tenantId
+  const kept = appId === v1.bot.clientId ? v1.bot.clientSecret : undefined
+  if (!now && !asks && (!appId || !tenant || (!kept && command.apiKeyFile === undefined))) {
+    await askForKey({
+      question: "",
+      noTerminal: `${agent} needs a Teams bot's application ID, directory (tenant) ID and client secret, from the app's page in the Azure portal, and there is no terminal to type them in. Put the secret's Value in a file or pipe it in, and run: ouro connect teams --agent ${name} --app-id <id> --tenant <id> --api-key-file <path, or /dev/stdin>${v1.problem ? `\nIf ${agent} was on Teams on v1, its vault has them but can't be read: ${v1.problem} To use those: ouro vault unlock --agent ${name}` : ""}`,
+    }, { ...deps, promptSecret: undefined })
+  }
+  if (!now && !appId) appId = (await promptInput!(`Application (client) ID of ${agent}'s bot, from the app's Overview page in the Azure portal: `)).trim()
+  if (!now && !tenant) tenant = (await promptInput!("Directory (tenant) ID, from the same page: ")).trim()
+  let secret = ""
+  if (command.apiKeyFile !== undefined) secret = await askForKey({ question: "", noTerminal: "", keyFile: command.apiKeyFile }, deps)
+  else if (asks) {
+    const had = now ? " Press Return to keep the one it has." : kept ? " Press Return to keep the one it had on v1." : ""
+    secret = (await promptSecret(`Client secret of ${agent}'s bot, the Value under Certificates & secrets.${had} `)).trim() || (kept ?? "")
+  } else if (kept) {
+    secret = kept
+    deps.writeStdout(`Using the bot ${agent} had on v1, with its client secret. For a new secret, add --api-key-file <path, or /dev/stdin>.`)
+  }
+  const listen = command.port === undefined && before ? before : `127.0.0.1:${command.port ?? v1.port ?? 18791}`
+  return runOnV2(agent, "senses", [
+    "--connect", "teams", "--listen", listen,
+    ...(appId ? ["--app-id", appId] : []),
+    ...(tenant ? ["--allowed-tenant", tenant] : []),
+    ...(command.a2aPublicUrl ? ["--public-url", command.a2aPublicUrl] : []),
+  ], "nothing was changed", deps, secret)
+}
+
 function a2aFlag(command: ConnectCommand): string | undefined {
   return command.a2aHost !== undefined ? "--host" : command.port !== undefined ? "--port" : command.a2aPublicUrl !== undefined ? "--public-url" : undefined
 }
@@ -435,7 +530,7 @@ async function connectA2A(agent: string, command: ConnectCommand, deps: OuroCliD
   const { keepA2AIdentityForV2 } = await import("../../a2a/identity")
   const { A2A_DEFAULT_HOST, defaultA2APort } = await import("../../a2a/config")
   /* v8 ignore next -- production default: tests give their own home @preserve */
-  const home = deps.homeDir ?? os.homedir()
+  const home = homeOf(deps)
   const { copiedTo, v1Config } = await keepA2AIdentityForV2(agent, agentBundleRoot(agent, deps), home, () => v1A2AConfig(agent, deps))
     .catch((error: Error) => { throw connectRefusal("a2a-key-unsettled", error.message) })
   if (copiedTo) deps.writeStdout(`Copied ${agent}'s A2A key from its vault to ${copiedTo}, so other agents still know it. It stays there whatever comes next.`)
@@ -463,7 +558,7 @@ async function connectChannel(agent: string, channel: Channel, command: ConnectC
     return message
   }
   if (senses.unread) throw connectRefusal("sense-not-working", `${channel.label} ${row.summary!.replace(/^C/, "c")} Nothing was changed. Run: ${row.command}`)
-  if (installer && notSetUp(channel, senses, row)) return installer.run(agent, command, deps)
+  if (installer && notSetUp(agent, channel, senses, row, deps)) return installer.run(agent, command, deps)
   if (!isOn(channel.senses, senses.on)) {
     throw connectRefusal("sense-not-set-up", `${channel.label} is off for ${agent}, which runs on ouro-v2. Setting it up is still done by hand, and nothing was changed. The steps: ${channel.guide}`)
   }
@@ -473,7 +568,7 @@ async function connectChannel(agent: string, channel: Channel, command: ConnectC
     return installer.run(agent, command, deps)
   }
   if (installer?.asks && canAskPerson(deps) && !down) {
-    deps.writeStdout(`${channel.label} is on for ${agent} but doesn't work: ${row.summary} ${row.elsewhere ? `Set it up here only if it is gone from ${row.elsewhere}, or two copies could answer the same person.` : "Setting it up again usually fixes that."} To leave it as it is, press Return and run: ${row.command}`)
+    deps.writeStdout(`${channel.label} is on for ${agent} but doesn't work: ${row.summary} ${row.elsewhere ? `Set it up here only if it is gone from ${row.elsewhere}, or two copies could answer the same person.` : "Setting it up again usually fixes that."} To leave it as it is, press Ctrl-C and run: ${row.command}`)
     return installer.run(agent, command, deps)
   }
   const lines = [`${channel.label} is on for ${agent} but doesn't work: ${row.summary} Nothing was changed.`, `Run: ${row.command}`]
@@ -574,7 +669,7 @@ export async function connectOnV2(command: ConnectCommand & { agent: string }, d
   const { agent, target } = command
   emitNervesEvent({ component: "daemon", event: "daemon.v2_connect", message: "opened connections for an ouro-v2 agent", meta: { agent, target: target ?? "menu" } })
   // Where a channel is set up by hand, its address is part of that.
-  const flag = command.rotateMissingMailKeys ? "--rotate-missing-mail-keys" : process.platform === "darwin" ? undefined : command.serverUrl !== undefined ? "--server-url" : a2aFlag(command)
+  const flag = command.rotateMissingMailKeys ? "--rotate-missing-mail-keys" : process.platform === "darwin" ? undefined : command.serverUrl !== undefined ? "--server-url" : teamsFlag(command)
   if (flag) throw connectRefusal("v1-only-flag", `${flag} works only for agents on v1. ${agent} runs on ouro-v2. Nothing was changed. Without it, run: ouro connect ${wordFor(target!)} --agent ${shellArg(agent)}`)
   return target ? connect(agent, target, command, deps) : menu(agent, deps)
 }

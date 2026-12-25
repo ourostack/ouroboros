@@ -1504,13 +1504,15 @@ function extractRotateMissingMailKeysFlag(args: string[]): { rest: string[]; rot
   return { rest, rotateMissingMailKeys: rest.length !== args.length }
 }
 
-// Where `ouro connect a2a` or `ouro connect imessage` listens, the URL an A2A card advertises (D-038), and where BlueBubbles answers.
-function extractAddressFlags(args: string[]): { rest: string[]; host?: string; port?: number; publicUrl?: string; serverUrl?: string } {
+// Where a channel listens, its address on the web (for A2A the one its card advertises, D-038), where BlueBubbles answers, and which Teams bot.
+function extractAddressFlags(args: string[]): { rest: string[]; host?: string; port?: number; publicUrl?: string; serverUrl?: string; appId?: string; tenant?: string } {
   const rest: string[] = []
-  const flags: { host?: string; port?: number; publicUrl?: string; serverUrl?: string } = {}
+  const flags: { host?: string; port?: number; publicUrl?: string; serverUrl?: string; appId?: string; tenant?: string } = {}
   for (let i = 0; i < args.length; i += 1) {
     const value = args[i + 1]
     if (args[i] === "--host" && value) { flags.host = value; i += 1; continue }
+    if (args[i] === "--app-id" && value) { flags.appId = value; i += 1; continue }
+    if (args[i] === "--tenant" && value) { flags.tenant = value; i += 1; continue }
     if (args[i] === "--server-url" && value) { flags.serverUrl = value; i += 1; continue }
     if (args[i] === "--public-url" && value) {
       const url = new URL(value)
@@ -1540,7 +1542,7 @@ function extractApiKeyFileFlag(args: string[]): { rest: string[]; apiKeyFile?: s
 }
 
 function parseConnectCommand(args: string[]): OuroCliCommand {
-  const usageText = "Usage: ouro connect [providers|search|perplexity|embeddings|teams|imessage|mail|voice|a2a|telegram|workbench] [--agent <name>] [--rotate-missing-mail-keys] [search|telegram|imessage: --api-key-file <path>] [imessage: --server-url <url> --port <port>] [a2a: --host <address> --port <port> --public-url <url>]"
+  const usageText = "Usage: ouro connect [providers|search|perplexity|embeddings|teams|imessage|mail|voice|a2a|telegram|workbench] [--agent <name>] [--rotate-missing-mail-keys] [search|telegram|imessage|teams: --api-key-file <path>] [imessage: --server-url <url> --port <port>] [a2a: --host <address> --port <port> --public-url <url>] [teams: --app-id <id> --tenant <id> --port <port> --public-url <url>]"
   const { agent, rest: afterAgent } = extractAgentFlag(args)
   const address = extractAddressFlags(afterAgent)
   const keyFlag = extractApiKeyFileFlag(address.rest)
@@ -1550,10 +1552,12 @@ function parseConnectCommand(args: string[]): OuroCliCommand {
   if (mailFlags.rotateMissingMailKeys && target !== "mail") {
     throw new Error("--rotate-missing-mail-keys requires `ouro connect mail`.")
   }
-  if ((address.host !== undefined || address.publicUrl !== undefined) && target !== "a2a") throw new Error("--host and --public-url require `ouro connect a2a`.")
-  if (address.port !== undefined && target !== "a2a" && target !== "bluebubbles") throw new Error("--port requires `ouro connect a2a` or `ouro connect imessage`.")
+  if (address.host !== undefined && target !== "a2a") throw new Error("--host requires `ouro connect a2a`.")
+  if (address.publicUrl !== undefined && target !== "a2a" && target !== "teams") throw new Error("--public-url requires `ouro connect a2a` or `ouro connect teams`.")
+  if (address.port !== undefined && target !== "a2a" && target !== "bluebubbles" && target !== "teams") throw new Error("--port requires `ouro connect a2a`, `ouro connect imessage` or `ouro connect teams`.")
+  if ((address.appId !== undefined || address.tenant !== undefined) && target !== "teams") throw new Error("--app-id and --tenant require `ouro connect teams`.")
   if (address.serverUrl !== undefined && target !== "bluebubbles") throw new Error("--server-url requires `ouro connect imessage`.")
-  if (keyFlag.apiKeyFile !== undefined && target !== "search" && target !== "telegram" && target !== "bluebubbles") throw new Error("--api-key-file requires `ouro connect search`, `ouro connect telegram` or `ouro connect imessage`.")
+  if (keyFlag.apiKeyFile !== undefined && target !== "search" && target !== "telegram" && target !== "bluebubbles" && target !== "teams") throw new Error("--api-key-file requires `ouro connect search`, `ouro connect telegram`, `ouro connect imessage` or `ouro connect teams`.")
   return {
     kind: "connect",
     ...(keyFlag.apiKeyFile !== undefined ? { apiKeyFile: keyFlag.apiKeyFile } : {}),
@@ -1563,6 +1567,8 @@ function parseConnectCommand(args: string[]): OuroCliCommand {
     ...(address.port !== undefined ? { port: address.port } : {}),
     ...(address.publicUrl !== undefined ? { a2aPublicUrl: address.publicUrl } : {}),
     ...(address.serverUrl !== undefined ? { serverUrl: address.serverUrl } : {}),
+    ...(address.appId !== undefined ? { appId: address.appId } : {}),
+    ...(address.tenant !== undefined ? { tenant: address.tenant } : {}),
     ...(mailFlags.rotateMissingMailKeys ? { rotateMissingMailKeys: true } : {}),
   }
 }

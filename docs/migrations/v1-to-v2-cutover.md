@@ -148,7 +148,11 @@ Add `--allow-loopback-http` when the BlueBubbles server runs on the same machine
 
 ### 3.3 Thin Teams Sense (`sense-teams`)
 
-`sense-teams` runs on `ouro-chat-sense` and shares unified turn continuity with `sense-ahp` and every other sense through `ouro-sense-host`:
+On a Mac, run `ouro connect teams --agent <agent>` (`agent-runnable` with `--app-id`, `--tenant` and `--api-key-file`). It takes the bot, client secret and port the agent used on v1, or asks for the application ID, directory (tenant) ID and client secret of a bot made in the Azure portal; signs the bot in to Microsoft; keeps the secret in the login keychain; turns the sense on; writes and loads the LaunchAgent `bot.ouro.v2.<agent>.teams`; restarts the agent if it has to; and waits until it is connected. Then it says what is left in Azure: adding the Teams channel, and pointing the bot's messaging endpoint at an https address that leads to its port. With `--public-url <that address>` it also proves that messages sent there reach the agent. Run it again when the client secret expires or that address changes; what isn't given stays as it is. A LaunchAgent you made by hand is left alone. Stop v1's Teams first, because one address gets all the bot's messages.
+
+Everyone in the organisation can write to the agent, as an acquaintance until a friend record says more: `ouro friend link <agent> --friend <id> --provider aad --external-id <object ID in Entra>`.
+
+By hand, and on other systems, `sense-teams` runs on `ouro-chat-sense` and shares unified turn continuity with `sense-ahp` and every other sense through `ouro-sense-host`:
 
 ```bash
 sense-teams \

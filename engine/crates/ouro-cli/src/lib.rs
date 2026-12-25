@@ -623,20 +623,28 @@ const COMMANDS: &[Command] = &[
             Flag::bool_opt("resume", "Resume outbound notices across senses"),
             Flag::enum_opt(
                 "connect",
-                &["telegram", "imessage", "a2a"],
-                "Set up a channel and restart the agent to take it (telegram: the bot's token on stdin; imessage: BlueBubbles' password on stdin, with --listen; a2a: with --listen)",
+                &["telegram", "imessage", "teams", "a2a"],
+                "Set up a channel and restart the agent to take it (telegram: the bot's token on stdin; imessage: BlueBubbles' password on stdin, with --listen; teams: the bot's client secret on stdin, with --listen, --app-id and --allowed-tenant; a2a: with --listen)",
             ),
             Flag::str_opt(
                 "listen",
-                "With --connect a2a or imessage: the address and port on this Mac to listen on",
+                "With --connect a2a, imessage or teams: the address and port on this Mac to listen on",
             ),
             Flag::str_opt(
                 "server-url",
                 "With --connect imessage: where BlueBubbles answers on this Mac (default: where it did, or http://127.0.0.1:1234)",
             ),
             Flag::str_opt(
+                "app-id",
+                "With --connect teams: the bot's Application (client) ID (default: the one it has)",
+            ),
+            Flag::str_opt(
+                "allowed-tenant",
+                "With --connect teams: the Directory (tenant) ID of the organisation whose people it works with (default: the one it has)",
+            ),
+            Flag::str_opt(
                 "public-url",
-                "With --connect a2a: the https address that leads there from other machines (default: the one it has, or this Mac only)",
+                "With --connect a2a or teams: the https address that leads there from other machines (default for a2a: the one it has, or this Mac only)",
             ),
         ],
         refusals: &["bundle_unreadable", "arc_store_error", "sense_connect_failed"],
@@ -5048,17 +5056,23 @@ fn execute(
             let takes: &[&str] = match flag(p, "connect") {
                 Some("a2a") => &["listen", "public-url"],
                 Some("imessage") => &["listen", "server-url"],
+                Some("teams") => &["listen", "app-id", "allowed-tenant", "public-url"],
                 _ => &[],
             };
-            let mut given = ["listen", "public-url", "server-url"]
-                .into_iter()
-                .filter(|f| has(p, f));
+            let mut given = [
+                "listen",
+                "public-url",
+                "server-url",
+                "app-id",
+                "allowed-tenant",
+            ]
+            .into_iter()
+            .filter(|f| has(p, f));
             if let Some(extra) = given.find(|f| !takes.contains(f)) {
                 return Err(Usage {
                     thing: format!("--{extra}"),
                     problem: "this channel does not take it".into(),
-                    fix: "run `ouro connect a2a` or `ouro connect imessage`, which choose these"
-                        .into(),
+                    fix: "run `ouro connect` with the channel's name, which chooses these".into(),
                     valid: takes.iter().map(|flag| format!("--{flag}")).collect(),
                 });
             }
@@ -5095,6 +5109,24 @@ fn execute(
                     let password = read_bounded_stdin(stdin);
                     let server = flag(p, "server-url");
                     return Ok(sense_connect::imessage(&daemon, password, server, listen));
+                }
+                if flag(p, "connect") == Some("teams") {
+                    let Some(listen) = flag(p, "listen") else {
+                        return Err(Usage {
+                            thing: "--listen".into(),
+                            problem: "teams needs the address on this Mac to listen on".into(),
+                            fix: "run `ouro connect teams`, which chooses one".into(),
+                            valid: vec![],
+                        });
+                    };
+                    let secret = read_bounded_stdin(stdin);
+                    let bot = sense_connect::Bot {
+                        app_id: flag(p, "app-id"),
+                        tenant: flag(p, "allowed-tenant"),
+                        listen,
+                        public: flag(p, "public-url"),
+                    };
+                    return Ok(sense_connect::teams(&daemon, secret, &bot));
                 }
                 return Ok(sense_connect::telegram(&daemon, read_bounded_stdin(stdin)));
             }

@@ -1,5 +1,6 @@
 //! `sense-teams`: the Teams sense plugin process. Configured only by arguments and files.
 
+use ouro_sense_sdk::keychain::keychain_secret;
 use ouro_sense_sdk::telemetry::{TelemetryEvent, TelemetrySink};
 use ouro_sense_sdk::transport::{Connector, stdio_connector};
 use sense_teams::jwt::BOT_FRAMEWORK_OPENID_URL;
@@ -12,7 +13,8 @@ use std::process::ExitCode;
 use std::sync::Arc;
 
 const USAGE: &str = "usage: sense-teams (--sense-socket <path> | --stdio) --token-file <path> \\
---listen <addr:port> --app-id <id> --app-secret-file <path> --staging-dir <path> \\
+--listen <addr:port> --app-id <id> (--app-secret-file <path> | --app-secret-keychain <service>) \\
+--staging-dir <path> \\
 [--state-dir <path>] [--conversations-file <path>] [--allowed-tenant <id>]... \\
 [--token-url <url>] [--openid-url <url>] [--allow-loopback-http]
 
@@ -22,6 +24,8 @@ directory of a daemon-canonical --token-file (<state>/sense-tokens/teams.token) 
 --sense-socket (<state>/sense.sock).
 
 --openid-url and --allow-loopback-http let a test stand in for Microsoft on this machine.";
+/// The keychain account the bot's secret is saved under.
+const ACCOUNT: &str = "senses/teams";
 
 /// Telemetry as JSON lines on stderr (stdout may carry protocol frames in `--stdio` mode).
 struct StderrSink;
@@ -42,6 +46,7 @@ struct Args {
     listen: Option<String>,
     app_id: Option<String>,
     secret_file: Option<PathBuf>,
+    secret_keychain: Option<String>,
     staging_dir: Option<PathBuf>,
     state_dir: Option<PathBuf>,
     conversations_file: Option<PathBuf>,
@@ -62,6 +67,7 @@ fn parse(mut it: impl Iterator<Item = String>) -> Result<Args, String> {
             "--listen" => a.listen = Some(value("--listen")?),
             "--app-id" => a.app_id = Some(value("--app-id")?),
             "--app-secret-file" => a.secret_file = Some(value("--app-secret-file")?.into()),
+            "--app-secret-keychain" => a.secret_keychain = Some(value("--app-secret-keychain")?),
             "--staging-dir" => a.staging_dir = Some(value("--staging-dir")?.into()),
             "--state-dir" => a.state_dir = Some(value("--state-dir")?.into()),
             "--conversations-file" => {
@@ -110,13 +116,15 @@ fn run() -> Result<(), String> {
     let app_id = need(&a.app_id, "--app-id")?;
     let listen = need(&a.listen, "--listen")?;
     let token_file = a.token_file.clone().ok_or("--token-file is required")?;
-    let secret_file = a
-        .secret_file
-        .clone()
-        .ok_or("--app-secret-file is required")?;
     let staging = a.staging_dir.clone().ok_or("--staging-dir is required")?;
     let sense_token = read_secret(&token_file, "token")?;
-    let app_secret = read_secret(&secret_file, "app secret")?;
+    let app_secret = match (&a.secret_file, &a.secret_keychain) {
+        (Some(file), None) => read_secret(file, "app secret")?,
+        (None, Some(service)) => keychain_secret(service, ACCOUNT)
+            .map_err(|e| format!("the app secret in the keychain: {e}"))?
+            .ok_or_else(|| format!("the keychain has no app secret under {service}, {ACCOUNT}"))?,
+        _ => return Err("give one of --app-secret-file and --app-secret-keychain".into()),
+    };
     let token_url = a.token_url.as_deref().unwrap_or(BOT_FRAMEWORK_TOKEN_URL);
     let openid_url = a.openid_url.as_deref().unwrap_or(BOT_FRAMEWORK_OPENID_URL);
     let mut cfg = TeamsConfig::new(&app_id, &listen, staging);

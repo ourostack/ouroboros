@@ -387,19 +387,25 @@ fn agent() -> ureq::Agent {
         .build()
 }
 
+/// Whether `url` leads to the sense-teams whose loopback health is at `health`: a fresh nonce sent
+/// through the one shows up in the other, from a sense that serves `app_id` and works.
+pub fn prove(url: &str, health: &str, app_id: &str) -> Result<(), Unready> {
+    let nonce = ouro_core::random_hex(&ouro_core::OsRng, 16);
+    let sent = agent().get(url).set(PROBE_HEADER, &nonce).call();
+    if let Err(ureq::Error::Transport(_)) = sent {
+        return Err(Unready::AddressUnproved);
+    }
+    let report = match agent().get(health).call() {
+        Ok(answer) | Err(ureq::Error::Status(_, answer)) => answer.into_string().ok(),
+        Err(ureq::Error::Transport(_)) => None,
+    };
+    let report = report.and_then(|text| serde_json::from_str::<Value>(&text).ok());
+    proof_in(&report.ok_or(Unready::HealthUnreadable)?, &nonce, app_id)
+}
+
 impl Look for Machine {
     fn prove(&self, url: &str, health: &str, app_id: &str) -> Result<(), Unready> {
-        let nonce = ouro_core::random_hex(&ouro_core::OsRng, 16);
-        let sent = agent().get(url).set(PROBE_HEADER, &nonce).call();
-        if let Err(ureq::Error::Transport(_)) = sent {
-            return Err(Unready::AddressUnproved);
-        }
-        let report = match agent().get(health).call() {
-            Ok(answer) | Err(ureq::Error::Status(_, answer)) => answer.into_string().ok(),
-            Err(ureq::Error::Transport(_)) => None,
-        };
-        let report = report.and_then(|text| serde_json::from_str::<Value>(&text).ok());
-        proof_in(&report.ok_or(Unready::HealthUnreadable)?, &nonce, app_id)
+        prove(url, health, app_id)
     }
 
     fn probe(&self, url: &str) -> Probe {
@@ -502,7 +508,7 @@ fn classify(answer: Result<ureq::Response, ureq::Error>) -> Probe {
 
 /// Whether `launchctl list` printed a job that moves the bot: v1's tunnel job, or any other with
 /// `teams-tunnel` in its label. `None` (it couldn't be asked) is unknown.
-fn controller_in(listed: Option<&str>) -> Controller {
+pub fn controller_in(listed: Option<&str>) -> Controller {
     let Some(listed) = listed else {
         return Controller::Unknown;
     };

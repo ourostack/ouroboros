@@ -6802,7 +6802,7 @@ async function executeConnectWorkbench(agent: string, deps: OuroCliDeps): Promis
 }
 
 /** Why `ouro connect` changed nothing for an agent on ouro-v2. */
-export function connectRefusal(code: "runs-on-v2" | "v1-only-flag" | "a2a-key-unsettled" | "search-key-refused" | "sense-not-set-up" | "sense-not-working", message: string): Error {
+export function connectRefusal(code: "runs-on-v2" | "v1-only-flag" | "a2a-key-unsettled" | "v1-vault-unread" | "search-key-refused" | "sense-not-set-up" | "sense-not-working", message: string): Error {
   return Object.assign(new Error(message), { code })
 }
 
@@ -6811,7 +6811,7 @@ async function executeConnect(
   deps: OuroCliDeps,
 ): Promise<string> {
   if (runsOnV2(command.agent, deps)) return (await import("./connect-v2")).connectOnV2(command, deps)
-  const onlyV2 = command.apiKeyFile !== undefined ? "--api-key-file" : command.serverUrl !== undefined ? "--server-url" : command.port !== undefined && command.target !== "a2a" ? "--port" : undefined
+  const onlyV2 = command.apiKeyFile !== undefined ? "--api-key-file" : command.serverUrl !== undefined ? "--server-url" : command.appId !== undefined ? "--app-id" : command.tenant !== undefined ? "--tenant" : command.target === "a2a" ? undefined : command.port !== undefined ? "--port" : command.a2aPublicUrl !== undefined ? "--public-url" : undefined
   if (onlyV2) {
     throw Object.assign(new Error(`${onlyV2} works only for agents that run on ouro-v2, and ${command.agent} runs on v1. Without it, run: ouro connect ${command.target} --agent ${shellArg(command.agent)}`), { code: "usage" })
   }
