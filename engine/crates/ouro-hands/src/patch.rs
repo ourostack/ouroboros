@@ -118,8 +118,8 @@ impl PatchTools {
     }
 
     /// Parses, validates, and atomically applies a multi-file patch to the workspace.
-    /// If a path is out of `trust`'s reach or any hunk fails to match, zero files are modified.
-    pub fn apply(&self, patch_text: &str, trust: Trust) -> Result<PatchSummary, String> {
+    /// If a path is out of `ctx`'s reach or any hunk fails to match, zero files are modified.
+    pub fn apply(&self, patch_text: &str, ctx: &ToolContext) -> Result<PatchSummary, String> {
         let ops = parse_patch(patch_text)?;
         if ops.is_empty() {
             return Err("patch contains no file operations".into());
@@ -145,7 +145,7 @@ impl PatchTools {
                     trailing_newline,
                     hunk_count,
                 } => {
-                    let target = self.contain_file(&canonical_root, path, trust)?;
+                    let target = self.contain_file(&canonical_root, path, ctx)?;
                     if current_state(&staged, &target)?.is_some() {
                         return Err(format!(
                             "patch failed at `{path}`: cannot add file that already exists; change it with hunks against its current text, or replace it whole with write_file"
@@ -163,11 +163,11 @@ impl PatchTools {
                     });
                 }
                 FileOp::Delete { path, hunks } => {
-                    let target = self.contain_file(&canonical_root, path, trust)?;
+                    let target = self.contain_file(&canonical_root, path, ctx)?;
                     let Some(existing) = current_state(&staged, &target)? else {
                         return Err(format!(
                             "patch failed at `{path}`: cannot delete file that does not exist{}",
-                            self.missing_hint(&staged, &target, path)
+                            self.missing_hint(&staged, &target, path, ctx.trust)
                         ));
                     };
                     if !hunks.is_empty() {
@@ -193,15 +193,15 @@ impl PatchTools {
                     move_to,
                     hunks,
                 } => {
-                    let src = self.contain_file(&canonical_root, path, trust)?;
+                    let src = self.contain_file(&canonical_root, path, ctx)?;
                     let dst = match move_to {
-                        Some(new_path) => self.contain_file(&canonical_root, new_path, trust)?,
+                        Some(new_path) => self.contain_file(&canonical_root, new_path, ctx)?,
                         None => src.clone(),
                     };
                     let Some(existing) = current_state(&staged, &src)? else {
                         return Err(format!(
                             "patch failed at `{path}`: target file does not exist{}",
-                            self.missing_hint(&staged, &src, path)
+                            self.missing_hint(&staged, &src, path, ctx.trust)
                         ));
                     };
                     if dst != src && current_state(&staged, &dst)?.is_some() {
@@ -327,11 +327,12 @@ impl PatchTools {
         staged: &BTreeMap<PathBuf, StagedContent>,
         target: &Path,
         requested: &str,
+        trust: Trust,
     ) -> String {
         if matches!(staged.get(target), Some(StagedContent::Deleted)) {
             " (an earlier operation in this patch deletes or moves it)".into()
         } else {
-            same_name_hint(&self.place.root, requested)
+            same_name_hint(&self.place, trust, requested)
         }
     }
 
@@ -339,13 +340,13 @@ impl PatchTools {
         &self,
         canonical_root: &Path,
         requested: &str,
-        trust: Trust,
+        ctx: &ToolContext,
     ) -> Result<PathBuf, String> {
         let trimmed = requested.trim();
         if trimmed.is_empty() {
             return Err("patch contains an empty file path".into());
         }
-        let contained = reach(&self.place, trimmed, trust, Access::Write)?;
+        let contained = reach(&self.place, trimmed, ctx, Access::Write)?;
         if contained == canonical_root {
             return Err(format!("`{trimmed}` resolves to the workspace root itself"));
         }
@@ -1166,16 +1167,13 @@ impl ToolExecutor for PatchTools {
         if call.name != "apply_patch" {
             return ToolOutcome::error(format!("unknown tool `{}`", call.name));
         }
-        if ctx.trust < Trust::Friend {
-            return ToolOutcome::error(format!(
-                "`apply_patch` requires Friend or Family trust; effective trust is {:?}",
-                ctx.trust
-            ));
+        if let Err(why) = ctx.needs_friend("apply_patch") {
+            return ToolOutcome::error(why);
         }
         let Some(patch) = call.input.get("patch").and_then(Value::as_str) else {
             return ToolOutcome::error("`patch` (string) is required");
         };
-        match self.apply(patch, ctx.trust) {
+        match self.apply(patch, ctx) {
             Ok(summary) => {
                 let kept = summary.files.iter();
                 let written: Vec<PathBuf> = kept

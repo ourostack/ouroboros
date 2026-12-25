@@ -1,5 +1,5 @@
 //! Outbound Bot Framework connector calls: send, update and typing, with HTTP results mapped
-//! to the retryable/terminal split the host's retry logic understands.
+//! to the host's retryable, terminal and unconfirmed outcomes.
 
 use crate::activity::{Account, encode_segment, url_allowed};
 use crate::health::SendHealth;
@@ -11,6 +11,19 @@ use std::sync::Arc;
 use std::time::Duration;
 
 const MAX_ERROR_BODY_BYTES: u64 = 4_096;
+
+enum Effect {
+    Create,
+    Update,
+    NoMessage,
+}
+
+pub(crate) fn unconfirmed() -> RpcError {
+    RpcError::new(
+        code::UNCONFIRMED,
+        "the Teams message may have arrived; check the chat before sending it again",
+    )
+}
 
 /// Everything needed to talk into a conversation, learned from a verified inbound activity.
 #[derive(Debug, Clone)]
@@ -103,7 +116,13 @@ impl BotApi {
         reply_to: Option<&str>,
         activity: &Value,
     ) -> Result<String, RpcError> {
-        self.post_activity(conv_id, r, reply_to, activity, true)
+        // Even the close of a stream is a POST, but it names the existing activity.
+        let effect = if activity_id(activity).is_some() {
+            Effect::Update
+        } else {
+            Effect::Create
+        };
+        self.post_activity(conv_id, r, reply_to, activity, effect)
     }
 
     fn post_activity(
@@ -112,7 +131,7 @@ impl BotApi {
         r: &ConversationRef,
         reply_to: Option<&str>,
         activity: &Value,
-        track_health: bool,
+        effect: Effect,
     ) -> Result<String, RpcError> {
         let mut url = format!(
             "{}/v3/conversations/{}/activities",
@@ -123,12 +142,8 @@ impl BotApi {
             url.push('/');
             url.push_str(&encode_segment(id));
         }
-        let resp = self.call("POST", &url, activity, &r.service_url, track_health)?;
-        Ok(resp
-            .get("id")
-            .and_then(Value::as_str)
-            .unwrap_or_default()
-            .to_string())
+        let resp = self.call("POST", &url, activity, &r.service_url, effect)?;
+        Ok(activity_id(&resp).unwrap_or_default().to_string())
     }
 
     /// Replaces the text of a message the bot sent earlier.
@@ -159,7 +174,7 @@ impl BotApi {
             encode_segment(activity_id)
         );
         activity["id"] = Value::from(activity_id);
-        self.call("PUT", &url, &activity, &r.service_url, true)
+        self.call("PUT", &url, &activity, &r.service_url, Effect::Update)
             .map(|_| ())
     }
 
@@ -167,7 +182,8 @@ impl BotApi {
     /// `SendHealth`, while successful typing pulses do not clear message-delivery failures.
     pub fn typing(&self, conv_id: &str, r: &ConversationRef) -> Result<(), RpcError> {
         let a = Self::base_activity("typing", conv_id, r);
-        self.post_activity(conv_id, r, None, &a, false).map(|_| ())
+        self.post_activity(conv_id, r, None, &a, Effect::NoMessage)
+            .map(|_| ())
     }
 
     /// The conversation's record of one member, by the id Teams sent them under.
@@ -180,7 +196,7 @@ impl BotApi {
             encode_segment(conv),
             encode_segment(id)
         );
-        self.call("GET", &url, &Value::Null, &r.service_url, false)
+        self.call("GET", &url, &Value::Null, &r.service_url, Effect::NoMessage)
     }
 
     fn call(
@@ -189,8 +205,10 @@ impl BotApi {
         url: &str,
         body: &Value,
         service_url: &str,
-        track_health: bool,
+        effect: Effect,
     ) -> Result<Value, RpcError> {
+        let track_health = !matches!(effect, Effect::NoMessage);
+        let creates = matches!(effect, Effect::Create);
         if !url_allowed(service_url, self.allow_loopback_http) {
             let err = RpcError::new(code::TERMINAL, "service url is not allowed");
             if track_health {
@@ -219,39 +237,73 @@ impl BotApi {
                     .set("Content-Type", "application/json")
                     .send_string(&body.to_string())
             };
-            match outcome {
+            let (err, uncertain) = match outcome {
                 Ok(resp) => {
+                    let ok = (200..300).contains(&resp.status());
+                    let reply = json_of(resp).unwrap_or(Value::Null);
+                    if creates && (!ok || activity_id(&reply).is_none()) {
+                        let err = unconfirmed();
+                        self.send_health.record_failure(now_ms(), &err.message);
+                        return Err(err);
+                    }
                     if track_health {
                         self.send_health.record_ok(now_ms());
                     }
-                    return Ok(json_of(resp).unwrap_or(Value::Null));
+                    return Ok(reply);
                 }
                 Err(ureq::Error::Status(401, _)) if !refreshed => {
                     refreshed = true;
                     self.tokens.invalidate();
+                    continue;
                 }
                 Err(ureq::Error::Status(status, resp)) => {
                     let retry_after = resp.header("Retry-After").and_then(parse_retry_after_secs);
                     let detail = extract_error_detail(resp, &self.send_health);
                     let err = map_status_with_detail(status, retry_after, detail.as_deref());
-                    if track_health {
-                        self.send_health.record_failure(now_ms(), &err.message);
-                    }
-                    return Err(err);
+                    (err, status >= 500)
                 }
                 Err(ureq::Error::Transport(t)) => {
                     let err = RpcError::new(
                         code::RETRYABLE,
                         format!("connector unreachable: {}", t.kind()),
                     );
-                    if track_health {
-                        self.send_health.record_failure(now_ms(), &err.message);
-                    }
-                    return Err(err);
+                    (err, !never_sent(t.kind()))
                 }
+            };
+            if track_health {
+                self.send_health.record_failure(now_ms(), &err.message);
             }
+            return Err(if creates && uncertain {
+                RpcError {
+                    data: err.data,
+                    ..unconfirmed()
+                }
+            } else {
+                err
+            });
         }
     }
+}
+
+fn activity_id(reply: &Value) -> Option<&str> {
+    reply.get("id")?.as_str().filter(|id| !id.trim().is_empty())
+}
+
+// ureq 2.12 reports DNS and TCP/TLS setup separately. Io covers both writing the
+// request and waiting for the response, so even a timeout there proves nothing.
+fn never_sent(kind: ureq::ErrorKind) -> bool {
+    use ureq::ErrorKind as K;
+    matches!(
+        kind,
+        K::InvalidUrl
+            | K::UnknownScheme
+            | K::Dns
+            | K::InsecureRequestHttpsOnly
+            | K::ConnectionFailed
+            | K::InvalidProxyUrl
+            | K::ProxyConnect
+            | K::ProxyUnauthorized
+    )
 }
 
 /// Extracts `retry_after_ms` from a connector `RpcError`, when present.
@@ -262,7 +314,7 @@ pub fn retry_after_ms(err: &RpcError) -> Option<u64> {
         .and_then(Value::as_u64)
 }
 
-/// 408/425/429/5xx may succeed later; every other status cannot be fixed by retrying.
+/// Whether another request might succeed, before accounting for the risk of a second post.
 pub fn map_status(status: u16, retry_after_secs: Option<u64>) -> RpcError {
     map_status_with_detail(status, retry_after_secs, None)
 }
@@ -334,4 +386,44 @@ fn extract_error_detail(resp: ureq::Response, send_health: &SendHealth) -> Optio
 pub fn json_of(resp: ureq::Response) -> Result<Value, String> {
     let text = resp.into_string().map_err(|e| e.to_string())?;
     serde_json::from_str(&text).map_err(|e| e.to_string())
+}
+
+#[test]
+fn a_failed_lookup_is_safe_to_retry_but_a_lost_or_unreadable_receipt_is_not() {
+    let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+    let conv = ConversationRef {
+        service_url: format!("http://{}", server.server_addr()),
+        bot: Account::default(),
+        user: Account::default(),
+    };
+    let mut api = BotApi::new(Arc::new(crate::StaticToken("test".into())), true);
+    let message = BotApi::message_activity("chat", &conv, "hello", None, vec![]);
+    let failure = |api: &BotApi| api.send("chat", &conv, None, &message).unwrap_err().code;
+    api.agent = ureq::AgentBuilder::new()
+        .resolver(|_: &str| Ok(vec![]))
+        .build();
+    assert_eq!(failure(&api), code::RETRYABLE);
+
+    api.agent = ureq::AgentBuilder::new()
+        .timeout_read(Duration::from_millis(100))
+        .build();
+    assert_eq!(failure(&api), code::UNCONFIRMED);
+    let wait = Duration::from_secs(5);
+    let received = server.recv_timeout(wait).unwrap().unwrap();
+    assert_eq!(received.method(), &tiny_http::Method::Post);
+
+    api.agent = ureq::AgentBuilder::new().timeout(wait).build();
+    let malformed = ["{", "{}", r#"{"id":" "}"#];
+    let responder = std::thread::spawn(move || {
+        for body in malformed {
+            let request = server.recv_timeout(wait).unwrap().unwrap();
+            request
+                .respond(tiny_http::Response::from_string(body))
+                .unwrap();
+        }
+    });
+    for _ in malformed {
+        assert_eq!(failure(&api), code::UNCONFIRMED);
+    }
+    responder.join().unwrap();
 }

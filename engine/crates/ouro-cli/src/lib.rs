@@ -211,8 +211,8 @@ const LANE: Flag = Flag::enum_opt(
 );
 const TRUST: Flag = Flag::enum_opt(
     "trust",
-    &["stranger", "acquaintance", "friend", "family"],
-    "Trust level: stranger, acquaintance, friend or family (default: friend)",
+    &["stranger", "acquaintance", "friend", "own", "family"],
+    "Trust level: stranger, acquaintance or friend for a guest, own for the agent's own work, or family (default: own)",
 );
 const SYNTHETIC: Flag = Flag::bool_opt(
     "synthetic",
@@ -1685,12 +1685,9 @@ fn has(p: &Parsed, name: &str) -> bool {
 }
 
 fn parse_trust(p: &Parsed) -> Trust {
-    match flag(p, "trust").unwrap_or("friend") {
-        "stranger" => Trust::Stranger,
-        "acquaintance" => Trust::Acquaintance,
-        "family" => Trust::Family,
-        _ => Trust::Friend,
-    }
+    flag(p, "trust")
+        .and_then(Trust::parse)
+        .unwrap_or(Trust::Own)
 }
 
 fn parse_lane(p: &Parsed) -> LaneName {
@@ -5393,12 +5390,7 @@ fn execute_for_bundle(
                         "digest": dg,
                         "approved": approved,
                         "lane": lane.as_str(),
-                        "trust": match trust {
-                            Trust::Stranger => "stranger",
-                            Trust::Acquaintance => "acquaintance",
-                            Trust::Friend => "friend",
-                            Trust::Family => "family",
-                        }
+                        "trust": trust,
                     });
                     if let Some(s) = session_opt {
                         body["session"] = json!(s);
@@ -5567,7 +5559,7 @@ fn execute_for_bundle(
                 let body = json!({
                     "message": message,
                     "lane": lane.as_str(),
-                    "trust": req.trust,
+                    "trust": serve::named(trust),
                     "trust_source": req.trust_source,
                     "claimed_name": req.claimed_name,
                     "caller_why": req.caller_why,
@@ -5669,8 +5661,8 @@ fn execute_for_bundle(
         "backup" => backup_cli::backup(p, &daemon, &agent)?,
         "backup list" => backup_cli::list(p, &daemon, &agent),
         "chat" => {
-            let chat_trust = match flag(p, "trust") {
-                Some("friend") => Trust::Friend,
+            let chat_trust = match trust {
+                Trust::Friend => Trust::Friend,
                 _ => Trust::Family,
             };
             let session = flag(p, "session").unwrap_or("chat").to_string();
@@ -5763,6 +5755,16 @@ fn execute_for_bundle(
         }
         "mcp-serve" => {
             let daemon = Arc::new(daemon);
+            let friend =
+                flag(p, "friend").map(|f| serve_v1::resolve_friend(daemon.bundle().root(), f));
+            let link = serve_v1::V1Link::new(
+                Arc::clone(&daemon),
+                friend,
+                &serve_v1::session_key(user_home_dir().as_deref()),
+                lane,
+                flag(p, "trust").map(|_| trust),
+            );
+            let trust = link.trust();
             let agent = daemon.bundle().agent.name.clone();
             // An in-process runtime only when asked for one (a synthetic model or a credential
             // given here) and no daemon runs; otherwise every turn goes to the daemon.
@@ -5796,15 +5798,6 @@ fn execute_for_bundle(
                 }
                 None => serve::make_detached_mcp_driver(Arc::clone(&daemon), lane, trust),
             };
-            let friend =
-                flag(p, "friend").map(|f| serve_v1::resolve_friend(daemon.bundle().root(), f));
-            let link = serve_v1::V1Link::new(
-                Arc::clone(&daemon),
-                friend,
-                &serve_v1::session_key(user_home_dir().as_deref()),
-                lane,
-                flag(p, "trust").map(|_| trust),
-            );
             if let Some(addr) = flag(p, "http") {
                 let token = flag(p, "token")
                     .map(str::to_string)

@@ -1126,7 +1126,7 @@ function privateGateNote(reason: string): string {
 const OFFERS_A_REPORT = /\b(?:i(?:['\u2019]ll| will| can| could)|(?:want|like) me to|(?:should|shall|can) i)\s+(?:also\s+|then\s+)?(?:file|report)\b/i
 /** An answer that says the agent has no tool for something: the gap a report is for, whether or not it searched first. The Butler
  * turned a request down this way in his first step twice, with no search and no report (2026-12-24). */
-const SAYS_NO_TOOL = /\bi(?: have|['\u2019]ve got) no\b[^.;:!?\n]{0,60}?\b(?:tools?|controls?)\b|\bi (?:don['\u2019]?t|do not) have (?:a|an|any)\b[^.;:!?\n]{0,60}?\b(?:tools?|controls?)\b|\bi lack (?:a|an|any)\b[^.;:!?\n]{0,60}?\b(?:tools?|controls?)\b/i
+const SAYS_NO_TOOL = /(?<!\byou )\b(?:(?:have|got) no|lack|(?:don['\u2019]?t|do not) have (?:a|an|any))\b[^.;:!?\n]{0,60}?\b(?:tools?|controls?)\b/i
 const GATE_NOTE_ECHO = /\b(?:markdown|bold\s+(?:section\s+)?labels?|section\s+labels?|question\s+at\s+the\s+end|closing\s+question|settle\s+again|rewrite\s+the\s+reply|cap\s+it|runtime\s+note|private\s+note)\b/i
 
 /** The settle call as delivered, so the history holds what the person got rather than a draft the runtime replaced. */

@@ -1,0 +1,1 @@
+- When Teams may have received a reply but its confirmation is lost, your agent is told instead of automatically posting the same words twice. Refused connections and throttled messages still get another try, and approval cards can still be shown again.

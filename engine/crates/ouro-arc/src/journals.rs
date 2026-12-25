@@ -15,6 +15,7 @@ use crate::store::{ArcStore, Tx};
 use crate::util::{day_from_ms, from_i64, to_i64};
 use rusqlite::{OptionalExtension, params, params_from_iter};
 use serde_json::{Value, json};
+use std::path::PathBuf;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TurnStatus {
@@ -607,13 +608,8 @@ impl ArcStore {
                 |r| Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?, r.get::<_, Option<String>>(2)?)),
             ).optional()?;
             Ok(origin.map(|(transport, friend, trust)| {
-                let trust = match trust.as_deref() {
-                    Some("family") => ouro_core::Trust::Family,
-                    Some("friend") => ouro_core::Trust::Friend,
-                    Some("acquaintance") => ouro_core::Trust::Acquaintance,
-                    _ => ouro_core::Trust::Stranger,
-                };
-                (transport, friend, trust)
+                let trust = trust.as_deref().and_then(ouro_core::Trust::parse);
+                (transport, friend, trust.unwrap_or(ouro_core::Trust::Stranger))
             }))
         })
     }
@@ -990,6 +986,28 @@ impl ArcStore {
                 None,
                 None,
             )
+        })
+    }
+
+    /// Where the files people sent in `session` are kept.
+    pub fn files_sent_in(&self, session: &str) -> Result<Vec<PathBuf>> {
+        let unified = serde_json::json!(crate::UNIFIED_THREAD_TRANSPORTS).to_string();
+        self.read_transaction(|tx| {
+            let mut sent = tx.conn().prepare(
+                "WITH sent AS (
+                   SELECT payload, json_extract(payload, '$.session') AS named,
+                          coalesce(json_extract(payload, '$.params.transport'), transport) AS via,
+                          json_extract(payload, '$.params.conversation_id') AS conv,
+                          json_extract(payload, '$.params.thread_id') AS thread
+                   FROM inbound_journal WHERE json_array_length(payload, '$.params.attachments') > 0)
+                 SELECT DISTINCT json_extract(file.value, '$.path') AS path
+                 FROM sent, json_each(payload, '$.params.attachments') file
+                 WHERE path IS NOT NULL AND ?1 = coalesce(named, via || ':' || conv || CASE
+                   WHEN thread IS NULL OR via IN (SELECT value FROM json_each(?2)) THEN ''
+                   ELSE '#' || thread END)",
+            )?;
+            let paths = sent.query_map([session, &unified], |row| row.get::<_, String>(0))?;
+            Ok(paths.map(|p| p.map(PathBuf::from)).collect::<rusqlite::Result<_>>()?)
         })
     }
 

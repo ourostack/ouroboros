@@ -5210,6 +5210,114 @@ mod only_one_has {
         assert!(why.contains("mini's iMessage sense can't look"), "{why}");
     }
 
+    /// The agent's own Messages account, which people reach at this address.
+    struct Account;
+
+    impl SenseHandler for Account {
+        fn outbound(&self, _: OutboundParams) -> Result<DeliveryReceipt, RpcError> {
+            Err(RpcError::new(code::UNSUPPORTED, "not in this test"))
+        }
+        fn addresses(&self) -> Vec<String> {
+            vec!["+15550100".into()]
+        }
+    }
+
+    #[test]
+    fn a_text_to_the_agent_is_timed_on_the_other_machine_too_without_its_words() {
+        let w = World::new();
+        let folder = w.home("studio").join(".ouro-cli/imsg");
+        std::fs::create_dir_all(&folder).unwrap();
+        let imsg = std::os::unix::net::UnixListener::bind(folder.join("imsg.sock")).unwrap();
+        let watched = Arc::<Mutex<Vec<Value>>>::default();
+        let asked = Arc::clone(&watched);
+        std::thread::spawn(move || {
+            for stream in imsg.incoming() {
+                let mut stream = stream.unwrap();
+                let mut line = String::new();
+                BufReader::new(&stream).read_line(&mut line).unwrap();
+                let request: Value = serde_json::from_str(&line).unwrap();
+                if request["method"] == "chats.list" {
+                    let answer = json!({"result": {"chats": [
+                        {"id": 1, "participants": ["+15550142"]},
+                        {"id": 2, "participants": ["+15550100", "+15550142"]},
+                        {"id": 3, "participants": ["+15550100"]},
+                    ]}});
+                    writeln!(stream, "{answer}").unwrap();
+                    continue;
+                }
+                let mut asked = asked.lock().unwrap();
+                asked.push(json!([request["method"], request["params"]]));
+                let sent = |id: &str, more: Value| {
+                    let mut message = json!({"guid": format!("{id}-{}", asked.len()),
+                        "created_at": "2027-01-15T08:00:00Z", "is_from_me": true,
+                        "text": "made-up words"});
+                    let message_fields = message.as_object_mut().unwrap();
+                    message_fields.extend(more.as_object().unwrap().clone());
+                    json!({"method": "message", "params": {"subscription": 1, "message": message}})
+                };
+                let said = [
+                    json!({"id": 1, "result": {"subscription": 1}}),
+                    sent("the-agents", json!({"is_from_me": false})),
+                    sent("edited", json!({"type": "edited"})),
+                    sent("text", json!({})),
+                ];
+                let said = said.map(|line| format!("{line}\n")).concat();
+                // The last line comes in two parts, further apart than the watch waits at once.
+                let (start, end) = said.split_at(said.len() - 40);
+                stream.write_all(start.as_bytes()).unwrap();
+                std::thread::sleep(Duration::from_millis(1_200));
+                stream.write_all(end.as_bytes()).unwrap();
+            }
+        });
+        let (mut home, other) = (w.start("mini"), w.start("studio"));
+        // Nobody has said yet where the agent is reached.
+        assert_eq!(other.copies.time_texts(), Ok(()));
+        let (_, token) = ensure_sense_token(&w.root("mini"), "imessage").unwrap();
+        let mut config = ClientConfig::new("imessage", &token, Capabilities::default());
+        // The sense hangs up on a daemon quiet for four of these, which a busy runner can be.
+        // 1 s: Claude 12-25, the shortest that leaves it seconds; judgment, not measured.
+        config.heartbeat_override = Some(Duration::from_secs(1));
+        let wire = Arc::new(Wire(home.host.clone()));
+        std::mem::replace(
+            &mut home.sense,
+            SenseClient::start(config, wire, Arc::new(Account), Arc::new(NullSink)),
+        )
+        .shutdown();
+        let reached = || home.host.health("imessage").map(|h| h.addresses);
+        while !home.host.is_connected("imessage") || reached().is_none_or(|at| at.is_empty()) {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+
+        let up = [&home, &other];
+        w.pass(MINUTE, &up);
+        let timed = |id: &str| {
+            // While the sense is away its machine says no addresses, and there is nothing to time.
+            let watch = || {
+                let shown_ms = w.clock.now_ms();
+                let ended = other.copies.time_texts().err();
+                if ended.is_none() {
+                    w.pass(15 * SECOND, &up);
+                }
+                ended.map(|ended| (ended, shown_ms))
+            };
+            let (ended, shown_ms) = (0..20).find_map(|_| watch()).expect("no addresses heard");
+            assert_eq!(ended, "`imsg` stopped watching");
+            other.copies.beat();
+            home.copies.beat();
+            let kept = home.store.list("texts_shown_elsewhere").unwrap();
+            let kept: Vec<_> = kept.into_iter().map(|r| (r.id, r.body)).collect();
+            let times = json!({"sent_ms": T0, "shown_ms": shown_ms, "on": "studio"});
+            assert_eq!(kept, [(id.to_string(), times)]);
+        };
+        timed("text-1");
+        let only_that_chat = json!(["watch.subscribe", {"chat_id": 3}]);
+        assert_eq!(*watched.lock().unwrap(), [only_that_chat]);
+
+        // Doctor looks back a day, and no older times are kept.
+        w.clock.advance(25 * 60 * MINUTE);
+        timed("text-2");
+    }
+
     #[test]
     fn a_persons_chats_are_read_from_either_machine_on_the_one_that_has_them() {
         let w = World::new();

@@ -179,12 +179,13 @@ describe("the tool catalog in runAgent", () => {
       expect(asked(2)).toBe(true)
     })
 
-    // The Butler's own words, from three release tests on 2026-12-24.
+    // The Butler's own words, from release tests on 2026-12-24 and 2026-12-25.
     it.each([
       "I can't set the thermostat. I have no tool for it, because my work is media, books and the server. If you want me to handle the thermostat in future, that would need a new tool.",
       "i can't do that one. i have no thermostat or home-climate controls, only the media server, books and the downloads.",
       "i can't do that one: i have no thermostat control, only the media server (shows, films, books and the downloads behind them).",
       "I don't have a tool that reaches the thermostat.",
+      "i can't set the thermostat. i run the media server (shows, films, books) and have no tool for the thermostat or anything else in the house.",
       "I lack any heating controls.",
     ])("asks for the search and the report when he says he has no tool: %s", async (answer) => {
       mockCreate.mockReturnValueOnce(plain(answer)).mockReturnValueOnce(plain(answer))

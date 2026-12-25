@@ -105,8 +105,10 @@ impl World {
 }
 
 /// A turn from the default sender, keyed so a replay is caught as a duplicate.
+/// A turn of the agent's own work.
 fn request(session: &str, message: &str, key: &str) -> TurnRequest {
     let mut req = TurnRequest::new(session, message);
+    req.trust = Trust::Own;
     req.inbound_key = Some(key.into());
     req
 }

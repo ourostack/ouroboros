@@ -17,6 +17,7 @@
 //!   repair. The scorecard's JSON holds numbers only: no message text, error text or payload.
 
 use crate::Daemon;
+use crate::heart::copies::KIND_SHOWN_ELSEWHERE;
 use crate::nerves::sense_checks::{SenseVerdict, check_senses, codes as sense_codes};
 use ouro_arc::{QueryOptions, bundle_db_path, query_readonly_sql};
 use ouro_core::redact::SecretRedactor;
@@ -548,20 +549,42 @@ pub struct ArrivedTexts {
     pub longest_wait_ms: Option<u64>,
     /// When the latest late one came in.
     pub last_late_ms: Option<u64>,
+    /// How the late ones did on another of the agent's Macs.
+    pub elsewhere: Option<ShownElsewhere>,
+}
+
+/// The late texts another machine timed too, and the slowest of them here.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ShownElsewhere {
+    pub count: u64,
+    pub wait_here_ms: u64,
+    pub wait_there_ms: u64,
+    pub machine: String,
 }
 
 impl ArrivedTexts {
     /// Says how many came in late and by how much; `None` when none did.
     pub fn late_text(&self, now_ms: u64, thresholds: &SelfHealingThresholds) -> Option<String> {
         let (longest, last) = (self.longest_wait_ms?, self.last_late_ms?);
+        let elsewhere = self.elsewhere.as_ref().map(|e| {
+            format!(
+                ". Another Mac timed {} of those {} too: the slowest took {} to get here and {} to show up on {}",
+                e.count,
+                self.late,
+                age_text(e.wait_here_ms),
+                age_text(e.wait_there_ms),
+                e.machine
+            )
+        });
         Some(format!(
-            "{} of {} iMessages in the last {} came in more than {} after they were sent: the longest took {}, and the latest late one came in {} ago. Only texts that have arrived are counted, so one still stuck on its way doesn't show",
+            "{} of {} iMessages in the last {} came in more than {} after they were sent: the longest took {}, and the latest late one came in {} ago. Only texts that have arrived are counted, so one still stuck on its way doesn't show{}",
             self.late,
             self.total,
             age_text(thresholds.recent_failure_window_ms),
             age_text(thresholds.late_text_after_ms),
             age_text(longest),
-            age_text(now_ms.saturating_sub(last))
+            age_text(now_ms.saturating_sub(last)),
+            elsewhere.unwrap_or_default()
         ))
     }
 }
@@ -609,7 +632,7 @@ fn read_counters(
     let tables = run_query(
         db,
         "SELECT name FROM sqlite_master WHERE type = 'table' AND name IN \
-         ('turn_attempts', 'inbound_journal', 'side_effect_journal', 'habits', 'habit_receipts')",
+         ('turn_attempts', 'inbound_journal', 'side_effect_journal', 'habits', 'habit_receipts', 'arc_records')",
     )?;
     let has = |table: &str| {
         tables
@@ -665,7 +688,19 @@ fn read_counters(
                 late: count(row, "late"),
                 longest_wait_ms: millis(row, "longest_wait_ms"),
                 last_late_ms: millis(row, "last_late_ms"),
+                elsewhere: None,
             };
+        }
+        if out.texts.late > 0 && has("arc_records") {
+            let sql = shown_elsewhere_sql(since, thresholds.late_text_after_ms);
+            out.texts.elsewhere = run_query(db, &sql)?.first().and_then(|row| {
+                Some(ShownElsewhere {
+                    count: count(row, "timed"),
+                    wait_here_ms: millis(row, "wait_here_ms")?,
+                    wait_there_ms: millis(row, "wait_there_ms")?,
+                    machine: row.get("machine")?.as_str()?.to_string(),
+                })
+            });
         }
     }
 
@@ -840,6 +875,22 @@ fn arrived_texts_sql(since_ms: u64, late_after_ms: u64) -> String {
              FROM inbound_journal WHERE received_at_ms >= {since_ms} AND transport = 'imessage' \
                AND json_extract(payload, '$.params.transport_meta.edited') IS NOT 1) \
            WHERE sent_at > 0)"
+    )
+}
+
+/// Of the late iMessages, how many another machine timed too, and the slowest of them here.
+fn shown_elsewhere_sql(since_ms: u64, late_after_ms: u64) -> String {
+    format!(
+        "SELECT COUNT(*) OVER () AS timed, received_at_ms - sent_at AS wait_here_ms, \
+           MAX(json_extract(s.body, '$.shown_ms') - json_extract(s.body, '$.sent_ms'), 0) \
+             AS wait_there_ms, json_extract(s.body, '$.on') AS machine \
+         FROM (SELECT received_at_ms, json_extract(payload, '$.params.sent_at') AS sent_at, \
+             json_extract(payload, '$.params.transport_meta.message_id') AS message_id \
+           FROM inbound_journal WHERE received_at_ms >= {since_ms} AND transport = 'imessage' \
+             AND json_extract(payload, '$.params.transport_meta.edited') IS NOT 1) \
+         JOIN arc_records s ON s.kind = '{KIND_SHOWN_ELSEWHERE}' AND s.id = message_id \
+         WHERE sent_at > 0 AND received_at_ms - sent_at > {late_after_ms} \
+         ORDER BY wait_here_ms DESC LIMIT 1"
     )
 }
 
@@ -1284,6 +1335,11 @@ impl SelfHealingScorecard {
                 "last_age_ms": age(runtime.texts.last_late_ms),
                 "late_after_ms": self.thresholds.late_text_after_ms,
                 "window_ms": self.thresholds.recent_failure_window_ms,
+                "shown_elsewhere": runtime.texts.elsewhere.as_ref().map(|e| json!({
+                    "count": e.count,
+                    "wait_here_ms": e.wait_here_ms,
+                    "wait_there_ms": e.wait_there_ms,
+                })),
             },
             "unresolved_outbound_sends": {
                 "count": runtime.sends.unresolved,
@@ -2015,9 +2071,10 @@ mod tests {
             .with_clock(std::sync::Arc::new(ouro_core::ManualClock::new(NOW)));
         let arc = daemon.arc_store().unwrap();
         let text = |key: &str, transport: &str, ago: u64, waited: u64, edited: bool| {
-            let mut params = json!({"sent_at": NOW - ago - waited});
+            let mut params =
+                json!({"sent_at": NOW - ago - waited, "transport_meta": {"message_id": key}});
             if edited {
-                params["transport_meta"] = json!({"edited": true});
+                params["transport_meta"]["edited"] = json!(true);
             }
             arc.record_inbound(
                 &ouro_arc::InboundEvent {
@@ -2045,7 +2102,7 @@ mod tests {
         assert_eq!(
             doctor["self_healing"]["late_imessages"],
             json!({"count": 2, "of": 4, "longest_wait_ms": 11 * MIN, "last_age_ms": 20 * MIN,
-                "late_after_ms": MIN, "window_ms": 24 * 60 * MIN})
+                "late_after_ms": MIN, "window_ms": 24 * 60 * MIN, "shown_elsewhere": null})
         );
         let found = doctor["diagnostics"].as_array().unwrap().iter();
         let found: Vec<&Value> = found
@@ -2058,6 +2115,28 @@ mod tests {
         let scorecard = self_healing_scorecard(&daemon, None);
         assert_eq!(scorecard.late_texts().as_deref(), Some(says));
         assert!(scorecard.healthy());
+
+        // Another Mac timed some of them too: the prompt one there is no news.
+        for (id, sent, waited) in [
+            ("prompt", 5 * MIN + 2_000, 1_000),
+            ("late", 191 * MIN, 2_000),
+            ("later", 23 * MIN, 3 * MIN),
+        ] {
+            let sent_ms = NOW - sent;
+            let body = json!({"sent_ms": sent_ms, "shown_ms": sent_ms + waited, "on": "studio"});
+            arc.put_record(KIND_SHOWN_ELSEWHERE, id, &body).unwrap();
+        }
+        let scorecard = self_healing_scorecard(&daemon, None);
+        assert_eq!(
+            scorecard.late_texts(),
+            Some(format!(
+                "{says}. Another Mac timed 2 of those 2 too: the slowest took 11 min to get here and 2 s to show up on studio"
+            ))
+        );
+        assert_eq!(
+            scorecard.to_json()["late_imessages"]["shown_elsewhere"],
+            json!({"count": 2, "wait_here_ms": 11 * MIN, "wait_there_ms": 2_000})
+        );
     }
 
     #[test]

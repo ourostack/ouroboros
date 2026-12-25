@@ -22,10 +22,21 @@
 //!   about one a second, then the finished message. Words on screen never change; if Teams
 //!   refuses or ends a stream, the final text still arrives whole. Composed UI becomes an
 //!   Adaptive Card 1.5 sent on its own (numbered plain-text options as its `fallbackText`, a
-//!   one-line `summary`, and typing a number still answers), and HTTP 429/5xx map to
-//!   retryable errors while other 4xx are terminal. Replays of an idempotency key return
-//!   the original receipt. A final that fails goes back to the host, which retries it
-//!   and, if it never lands, sends the text whole as a new message.
+//!   one-line `summary`, and typing a number still answers). A replay returns the original
+//!   receipt or resumes after the last confirmed part. A lost answer to a new post leaves it
+//!   `UNCONFIRMED`: the host tells the agent instead of retrying or posting the whole reply.
+//!   Only the part carrying a card is shown again in doubt. A lost stream opening stops
+//!   further previews in this process. If it matches the first part of the final exactly,
+//!   the agent hears of the uncertainty instead of a repeat or an orphaned continuation.
+//!   A restart before the final loses a preview without an id; the answer still goes out.
+//! * **Retries.** DNS and connection setup failures precede submission. HTTP 408 means an
+//!   incomplete request (RFC 9110, 15.5.9), 425 refuses early data (RFC 8470, 5.2), and 429
+//!   throttles. These stay retryable, unlike a timeout waiting for a response.
+//!   [Teams' retry guidance](https://learn.microsoft.com/en-us/microsoftteams/platform/bots/how-to/rate-limit)
+//!   includes 502/504 but does not guarantee the post was not applied. A gateway can lose
+//!   the answer after acceptance. `Retry-After` says when, not whether, to retry. Treat every
+//!   5xx on creation as uncertain (RFC 9110, 9.2.2), giving up automatic recovery from a
+//!   genuine 503 to avoid duplicates. Edits and closes name an existing id and keep their retries.
 //! * **Backpressure.** A saturated host answers Teams with 429 and `Retry-After`; work that
 //!   already got its 200 (attachment downloads) retries with backoff and logs loudly if it
 //!   finally gives up.

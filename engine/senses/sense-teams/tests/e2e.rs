@@ -510,9 +510,9 @@ fn health_endpoint_tracks_connector_and_token_failures_with_recovery_and_secret_
         outcome: Err(err1),
     } = host.recv(T).unwrap()
     else {
-        panic!("expected retryable error");
+        panic!("expected unconfirmed delivery");
     };
-    assert_eq!(err1.code, code::RETRYABLE);
+    assert_eq!(err1.code, code::UNCONFIRMED);
     assert!(!err1.message.contains(app_secret));
     assert!(!err1.message.contains("bot_tok_abc"));
     assert!(!err1.message.contains(fake_jwt));

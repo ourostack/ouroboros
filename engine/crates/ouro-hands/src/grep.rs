@@ -8,7 +8,7 @@ use crate::fs::{
     str_arg, uint_arg,
 };
 use crate::text;
-use ouro_core::Trust;
+use ouro_core::ToolContext;
 use regex::{Regex, RegexBuilder};
 use serde_json::Value;
 use std::collections::VecDeque;
@@ -265,7 +265,7 @@ fn plural(n: usize, one: &str, many: &str) -> String {
 }
 
 /// The `grep` tool: `place` names the workspace as configured.
-pub(crate) fn grep(place: &Place, input: &Value, trust: Trust) -> Result<String, String> {
+pub(crate) fn grep(place: &Place, input: &Value, ctx: &ToolContext) -> Result<String, String> {
     let pattern = str_arg(input, "pattern")?;
     let case_insensitive = bool_arg(input, "case_insensitive")?;
     let re = build_regex(pattern, case_insensitive)?;
@@ -281,11 +281,11 @@ pub(crate) fn grep(place: &Place, input: &Value, trust: Trust) -> Result<String,
     let canonical = root.canonicalize().map_err(|e| e.to_string())?;
     let requested = input.get("path").and_then(Value::as_str);
     let base = match requested {
-        Some(p) => reach(place, p, trust, Access::Read)?,
+        Some(p) => reach(place, p, ctx, Access::Read)?,
         None => canonical.clone(),
     };
     if !base.exists() {
-        return Err(not_found(root, requested.unwrap_or(".")));
+        return Err(not_found(place, ctx.trust, requested.unwrap_or(".")));
     }
     let filter = match input.get("glob").and_then(Value::as_str) {
         Some(g) if !g.trim().is_empty() => Some(NameFilter::new(g)?),
@@ -295,7 +295,7 @@ pub(crate) fn grep(place: &Place, input: &Value, trust: Trust) -> Result<String,
     let (files, walk_capped) = if explicit {
         (vec![base.clone()], false)
     } else {
-        files_under(&base)
+        files_under(place, ctx.trust, &base)
     };
     let search = Search {
         root: &canonical,

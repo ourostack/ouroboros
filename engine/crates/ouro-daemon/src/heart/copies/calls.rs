@@ -266,6 +266,10 @@ impl Calls {
     pub(super) fn made_here(&self) -> bool {
         self.makes.get().is_some()
     }
+
+    pub(super) fn stopped(&self) -> bool {
+        self.stop.load(Ordering::SeqCst)
+    }
 }
 
 impl Copies {

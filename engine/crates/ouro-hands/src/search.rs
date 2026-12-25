@@ -20,7 +20,7 @@ use crate::web::{
     PinnedResolver, agent_user_agent, decode_html_entities, parse_and_check_url_syntax,
     read_response_body, remaining_timeout, strip_all_tags, validate_and_resolve,
 };
-use ouro_core::{Effect, ToolCall, ToolContext, ToolDescriptor, ToolExecutor, ToolOutcome, Trust};
+use ouro_core::{Effect, ToolCall, ToolContext, ToolDescriptor, ToolExecutor, ToolOutcome};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::HashSet;
@@ -664,11 +664,8 @@ impl ToolExecutor for WebSearchTools {
         if call.name != "web_search" {
             return ToolOutcome::error(format!("unknown tool `{}`", call.name));
         }
-        if ctx.trust < Trust::Friend {
-            return ToolOutcome::error(format!(
-                "`web_search` requires Friend or Family trust; effective trust is {:?}",
-                ctx.trust
-            ));
+        if let Err(why) = ctx.needs_friend("web_search") {
+            return ToolOutcome::error(why);
         }
         match self.run_search(&call.input) {
             Ok(text) => ToolOutcome::ok(text),
@@ -902,6 +899,7 @@ pub fn parse_wikipedia_json(bytes: &[u8], max_results: usize) -> Result<Vec<Sear
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
     use super::*;
+    use ouro_core::Trust;
     use std::collections::HashMap;
     use std::io::{BufRead, BufReader, Write};
     use std::net::TcpListener;

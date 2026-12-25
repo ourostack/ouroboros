@@ -15,6 +15,7 @@ mod turns;
 
 use ouro_arc::{DEFAULT_BACKUP_KEEP, MAX_BACKUP_KEEP, OnlineBackupReceipt};
 use ouro_core::accept::{AcceptLoop, bind_loopback};
+use ouro_core::exec::effective_trust;
 use ouro_core::policy::ApprovalAnswer;
 use ouro_core::telemetry::{Level, TelemetryEvent};
 use ouro_core::turn::TurnError;
@@ -863,18 +864,18 @@ fn parse_lane_opt(v: Option<&str>, default: LaneName) -> std::result::Result<Lan
     }
 }
 
-fn parse_trust_opt(v: Option<&str>) -> std::result::Result<Trust, HttpResp> {
+/// The trust a request names, or `unnamed` when it names none.
+fn parse_trust_opt(v: Option<&str>, unnamed: Trust) -> std::result::Result<Trust, HttpResp> {
     match v {
-        None | Some("") | Some("friend") => Ok(Trust::Friend),
-        Some("stranger") => Ok(Trust::Stranger),
-        Some("acquaintance") => Ok(Trust::Acquaintance),
-        Some("family") => Ok(Trust::Family),
-        Some(other) => Err(HttpResp::err(
-            400,
-            "Bad Request",
-            "invalid_trust",
-            &format!("unknown trust `{other}`"),
-        )),
+        None | Some("") => Ok(unnamed),
+        Some(name) => Trust::parse(name).ok_or_else(|| {
+            HttpResp::err(
+                400,
+                "Bad Request",
+                "invalid_trust",
+                &format!("unknown trust `{name}`"),
+            )
+        }),
     }
 }
 
@@ -1398,12 +1399,10 @@ fn dispatch_http(state: &Arc<ServerState>, req: &HttpReq, client: &TcpStream) ->
                     }
                 },
             };
-            let trust = match body.get("trust").and_then(Value::as_str) {
-                None | Some("") => Trust::Family,
-                other => match parse_trust_opt(other) {
-                    Ok(t) => t,
-                    Err(r) => return r,
-                },
+            let named = body.get("trust").and_then(Value::as_str);
+            let trust = match parse_trust_opt(named, Trust::Family) {
+                Ok(t) => t,
+                Err(r) => return r,
             };
             let lane = match parse_lane_opt(
                 body.get("lane").and_then(Value::as_str),
@@ -1614,10 +1613,10 @@ fn turn_request(
     };
     let lane = parse_lane_opt(body.get("lane").and_then(Value::as_str), state.default_lane)?;
     let supplied = body.get("trust").and_then(Value::as_str);
-    let trust = parse_trust_opt(supplied)?;
+    let trust = parse_trust_opt(supplied, Trust::Friend)?;
+    let source = body.get("trust_source").and_then(Value::as_str);
     let mut turn_req = TurnRequest::new(session, message);
     turn_req.lane = lane;
-    turn_req.trust = trust;
     let text = |key: &str| {
         body.get(key)
             .and_then(Value::as_str)
@@ -1633,6 +1632,14 @@ fn turn_request(
     turn_req.transport = text("transport");
     turn_req.friend_id = text("friend_id");
     turn_req.sender_name = text("sender_name");
+    // This Mac's own callers name neither a friend nor a trust; older ones say `default` instead.
+    let unnamed = (supplied.is_none_or(str::is_empty) || source == Some("default"))
+        && matches!(crate::turn_sense(&turn_req), "cli" | "mcp");
+    turn_req.trust = match (&turn_req.friend_id, trust) {
+        (Some(_), _) => effective_trust(trust, Trust::Family),
+        (None, Trust::Friend) if unnamed => Trust::Own,
+        (None, _) => trust,
+    };
     if crate::turn_sense(&turn_req) == "cli" {
         state.daemon.set_caller_claims(
             &mut turn_req,
@@ -1641,7 +1648,7 @@ fn turn_request(
         );
     }
     // Old clients always sent a level, even when their user omitted --trust.
-    turn_req.trust_source = match (supplied, body.get("trust_source").and_then(Value::as_str)) {
+    turn_req.trust_source = match (supplied, source) {
         (None | Some(""), _) => Some(TrustSource::Default),
         (_, Some("caller")) => Some(TrustSource::Caller),
         (_, Some("default")) if trust == Trust::Friend => Some(TrustSource::Default),

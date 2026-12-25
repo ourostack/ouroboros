@@ -51,6 +51,8 @@ use zeroize::Zeroizing;
 
 mod calls;
 pub use calls::{Call, For, NoReceipt, SessionMachine, Watch};
+mod texts;
+pub(crate) use texts::KIND_SHOWN_ELSEWHERE;
 
 const REFS: &str = "refs/ouro/copies/";
 const MINUTE: u64 = 60_000;
@@ -154,6 +156,12 @@ struct Note {
     /// What those are for.
     #[serde(default)]
     watching: Vec<Watched>,
+    /// Where people reach the agent's iMessage account, when its sense is connected there.
+    #[serde(default)]
+    addresses: Vec<String>,
+    /// When the texts its person sent the agent showed up there ([`texts`]).
+    #[serde(default)]
+    shown: Vec<texts::ShownText>,
 }
 
 /// A run a restart cut off that won't be gone on with.
@@ -183,6 +191,10 @@ pub struct Here {
     pub asking: Vec<String>,
     /// What this copy says about Teams.
     pub teams: Option<Word>,
+    /// Where people reach the agent's iMessage account, from its connected sense.
+    pub addresses: Vec<String>,
+    /// The home of the person whose Messages can be read here.
+    pub messages_home: Option<PathBuf>,
 }
 
 impl Here {
@@ -191,7 +203,9 @@ impl Here {
         if host.is_some_and(crate::hands::tools::finds_people) {
             answers.push(For::Whereabouts.tool().into());
         }
-        if (daemon.messages_home.as_deref()).is_some_and(messages::is_set_up) {
+        let messages_home = daemon.messages_home.clone();
+        let messages_home = messages_home.filter(|home| messages::is_set_up(home));
+        if messages_home.is_some() {
             answers.push(For::ReadChat.tool().into());
         }
         Self {
@@ -202,6 +216,12 @@ impl Here {
             others: daemon.steering.progress(),
             asking: host.map(Host::chats_asking).unwrap_or_default(),
             teams: None,
+            addresses: host
+                .filter(|h| h.is_connected("imessage"))
+                .and_then(|h| h.health("imessage"))
+                .map(|h| h.addresses)
+                .unwrap_or_default(),
+            messages_home,
         }
     }
 }
@@ -425,6 +445,8 @@ struct State {
     /// Since when each piece of shared work waits its turn, when it was last asked about here, and
     /// when it was first.
     asked: HashMap<String, (u64, u64, u64)>,
+    /// The texts timed here lately.
+    shown: Vec<texts::ShownText>,
 }
 
 /// Where the notes go.
@@ -959,6 +981,8 @@ impl Copies {
             answers: self.calls.made_here().then_some(here.answers),
             watches: self.calls.made_here().then_some(watches),
             watching,
+            addresses: here.addresses,
+            shown: self.shown_lately(now),
         })
     }
 
@@ -1039,7 +1063,7 @@ impl Copies {
         });
         let (notes, mut unread) = read.unwrap_or_default();
         let now = self.clock.now_ms();
-        let (mut receipts, mut done) = (Vec::new(), Vec::new());
+        let (mut receipts, mut done, mut shown) = (Vec::new(), Vec::new(), Vec::new());
         let mut state = lock(&self.state);
         unread.retain(|(m, at)| *m != self.place.machine && now.saturating_sub(*at) < FORGOTTEN);
         state.unread = unread;
@@ -1058,6 +1082,7 @@ impl Copies {
             receipts.extend(note.receipts.iter().cloned());
             let ran = note.turns.iter().filter(|t| t.state == "done");
             done.extend(ran.map(|t| t.key.clone()));
+            shown.push((note.name.clone(), note.shown.clone()));
             match state.peers.get_mut(&note.machine) {
                 Some(peer) if peer.note.at_ms == note.at_ms => {}
                 Some(peer) => {
@@ -1132,6 +1157,9 @@ impl Copies {
                         "can't read the other copies' notes, so work may be done twice",
                     ),
             );
+        }
+        for (on, texts) in shown {
+            self.keep_shown(&on, texts, now);
         }
         for r in receipts {
             if self
@@ -1604,7 +1632,12 @@ impl Copies {
     /// Runs the beats on a thread of their own until the handle is dropped.
     pub fn start(self: &Arc<Self>) -> Beating {
         let (copies, calls) = (Arc::clone(self), Arc::clone(self));
+        let texts = Arc::clone(self);
         Beating {
+            texts: std::thread::Builder::new()
+                .name("ouro-texts".into())
+                .spawn(move || texts.keep_timing_texts())
+                .ok(),
             calls: std::thread::Builder::new()
                 .name("ouro-calls".into())
                 .spawn(move || calls.look_for_calls())
@@ -1671,6 +1704,8 @@ pub struct Beating {
     thread: Option<std::thread::JoinHandle<()>>,
     /// Sends for the other machines.
     calls: Option<std::thread::JoinHandle<()>>,
+    /// Times the texts that show up here.
+    texts: Option<std::thread::JoinHandle<()>>,
     /// Who takes Teams; stopped with the beats.
     teams: Option<teams_endpoint::Watching>,
 }
@@ -1682,7 +1717,7 @@ impl Drop for Beating {
         self.copies.stop_calls();
         self.copies.stop.store(true, Ordering::SeqCst);
         self.copies.kick();
-        for thread in [self.calls.take(), self.thread.take()]
+        for thread in [self.calls.take(), self.texts.take(), self.thread.take()]
             .into_iter()
             .flatten()
         {

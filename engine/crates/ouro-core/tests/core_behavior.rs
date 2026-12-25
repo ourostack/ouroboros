@@ -543,6 +543,13 @@ fn trust_ceiling_denies_writes_to_low_trust() {
     );
     let rig = Rig::new(vec![call("t1", "write_note", json!({})), say("no")]);
     let mut config = cfg();
+    // No person has the agent's own level, whatever a record says.
+    assert_eq!(effective_trust(Trust::Own, Trust::Family), Trust::Friend);
+    for level in Trust::ALL {
+        assert_eq!(Trust::parse(level.as_str()), Some(level));
+        assert_eq!(level.is_guest(), level <= Trust::Friend);
+    }
+    assert_eq!(Trust::parse("owner"), None);
     config.trust = effective_trust(Trust::Family, Trust::Stranger);
     let mut history = Vec::new();
     run_turn(&rig.deps(), &config, &mut history, Message::user_text("x")).unwrap();
