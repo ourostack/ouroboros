@@ -2016,7 +2016,8 @@ async function runCountedTurn(
   let sawSendMessageSelf = false;
   let sawPonder = false;
   let sawSettleContentMismatch = false;
-  let sawBlockedReportNudge = false;
+  // What the agent was last asked about a report it skipped: to search for a tool first, or to file.
+  let reportNudge: "search" | "file" | null = null;
   // A find_tools search nothing has followed up: no skill answered it and no tool has run since. A search that loaded tools
   // counts too: asked for a thermostat it loads await_condition and glob, so only a tool that then runs shows it helped.
   let searchLeftUnused = false;
@@ -2140,18 +2141,20 @@ async function runCountedTurn(
     }
     return groundingError ?? brevityError
   }
-  /** Why an answer goes back once for a report_failure it skipped, or null. Holds a settle and a plain-text reply alike. */
+  /** Why an answer goes back for a report_failure it skipped, or null. Holds a settle and a plain-text reply alike. It goes back
+   * once, or once more when it was told to search first and the search led to nothing: the Butler did just that, then said no
+   * again with nothing left to ask him for the report (2026-12-25). */
   const unfiledReportNudge = (answer: string, intent: string | undefined, offered: ReadonlyArray<{ function: { name: string } }>): string | null => {
     const offersReport = OFFERS_A_REPORT.test(answer)
     const saysNoTool = SAYS_NO_TOOL.test(answer)
-    if (!(intent === "blocked" || searchLeftUnused || offersReport || saysNoTool) || sawBlockedReportNudge || providerIterations >= stepBudget - 2
+    if (!(intent === "blocked" || searchLeftUnused || offersReport || saysNoTool) || reportNudge === "file" || (reportNudge === "search" && !searchLeftUnused) || providerIterations >= stepBudget - 2
       || !offered.some((tool) => tool.function.name === "report_failure") || turnToolRecords.some((record) => record.name === "report_failure")) return null
-    sawBlockedReportNudge = true
-    emitNervesEvent({ level: "warn", component: "engine", event: "engine.settle_blocked_without_report", message: "answer at a tool gap with report_failure unused; asking once", meta: { intent: intent ?? null, searched: searchLeftUnused, offered: offersReport, saysNoTool } })
+    reportNudge = saysNoTool && !offersReport && !searchLeftUnused ? "search" : "file"
+    emitNervesEvent({ level: "warn", component: "engine", event: "engine.settle_blocked_without_report", message: "answer at a tool gap with report_failure unused; sending it back", meta: { asked: reportNudge, intent: intent ?? null, searched: searchLeftUnused, offered: offersReport, saysNoTool } })
     if (offersReport) return FLOW_TOOL_REFUSALS.answerOffersReport
     // The empty search is the plainest evidence, so its note comes before the blocked one, which allows for waiting on the person.
     if (searchLeftUnused) return FLOW_TOOL_REFUSALS.settleSearchedWithoutReport
-    return saysNoTool ? FLOW_TOOL_REFUSALS.answerSaysNoTool : FLOW_TOOL_REFUSALS.settleBlockedWithoutReport
+    return reportNudge === "search" ? FLOW_TOOL_REFUSALS.answerSaysNoTool : FLOW_TOOL_REFUSALS.settleBlockedWithoutReport
   }
   // The tools this step offered, so a whole-batch rejection can carry the step-budget note too.
   let budgetNoteToolNames: ReadonlySet<string> = new Set()
