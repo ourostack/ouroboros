@@ -58,6 +58,8 @@ pub struct ClientConfig {
     pub request_timeout: Duration,
     /// Overrides the host's advertised heartbeat interval (tests).
     pub heartbeat_override: Option<Duration>,
+    /// An older host can replay an in-flight send as an ordinary outbound request.
+    pub require_outbound_recovery: bool,
 }
 
 impl ClientConfig {
@@ -70,6 +72,7 @@ impl ClientConfig {
             reconnect: ReconnectPolicy::default(),
             request_timeout: Duration::from_secs(30),
             heartbeat_override: None,
+            require_outbound_recovery: false,
         }
     }
 }
@@ -94,6 +97,10 @@ pub enum ClientError {
 /// (outbound streaming edits must not reorder), so they must not call `send_inbound`.
 pub trait SenseHandler: Send + Sync + 'static {
     fn outbound(&self, params: OutboundParams) -> Result<DeliveryReceipt, RpcError>;
+
+    fn recover_outbound(&self, _params: OutboundParams) -> Result<DeliveryReceipt, RpcError> {
+        Err(RpcError::new(code::UNSUPPORTED, "cannot recover a send"))
+    }
 
     fn typing(&self, _params: TypingParams) {}
 
@@ -727,10 +734,22 @@ fn handle_request(shared: &Shared, name: &str, params: &Value) -> Result<Value, 
     };
     match name {
         method::OUTBOUND => {
+            if shared.config.require_outbound_recovery
+                && !lock(&shared.state)
+                    .handshake
+                    .as_ref()
+                    .is_some_and(|h| h.outbound_recovery)
+            {
+                return Err(RpcError::new(
+                    code::UNCONFIRMED,
+                    "this host cannot distinguish a new send from a retry; update the daemon and check the chat",
+                ));
+            }
             let p: OutboundParams = parse(params)?;
             shared.bump("outbound");
             to_value(shared.handler.outbound(p))
         }
+        method::RECOVER_OUTBOUND => to_value(shared.handler.recover_outbound(parse(params)?)),
         method::REACTION => {
             let p: ReactionParams = parse(params)?;
             if !shared.config.capabilities.reactions {

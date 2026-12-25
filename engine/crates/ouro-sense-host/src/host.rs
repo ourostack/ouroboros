@@ -1679,6 +1679,7 @@ impl Host {
             session_nonce: nonce.clone(),
             limits: limits.clone(),
             paused,
+            outbound_recovery: hello.sense_id == "imessage",
         };
         let link = Arc::new(SenseLink::new(
             &hello.sense_id,
@@ -4422,7 +4423,7 @@ impl Host {
                 if !compatible {
                     return false;
                 }
-                self.send_and_settle(link, params, approval)
+                self.send_and_settle(link, params, approval, false)
             }
             Ok(SideEffectWithPayloadOutcome::Existing { record, stored }) => {
                 // Replaying a turn reaches the same keys: delivered ones are skipped, uncertain
@@ -4547,6 +4548,7 @@ impl Host {
         link: &SenseLink,
         params: &OutboundParams,
         approval: Option<ApprovalIdentity>,
+        mut recovering: bool,
     ) -> bool {
         let key = params.idempotency_key.as_str();
         // An approval card keeps recovery's own budget: the sweep and reconnects resend it.
@@ -4559,7 +4561,7 @@ impl Host {
         };
         let mut waits = waits.iter();
         loop {
-            let error = match self.send_journaled(link, key, params, approval.clone()) {
+            let error = match self.send_journaled(link, key, params, approval.clone(), recovering) {
                 Ok(()) => return true,
                 Err(e) => e,
             };
@@ -4593,6 +4595,7 @@ impl Host {
                 std::thread::sleep(Duration::from_millis(wait_ms));
                 let store = &self.inner.store;
                 if store.retry_with_same_key(key, self.now()).is_ok() {
+                    recovering = true;
                     continue;
                 }
                 // A reconnect's recovery settled it during the wait, so there is nothing to tell.
@@ -4679,6 +4682,7 @@ impl Host {
         key: &str,
         params: &OutboundParams,
         approval: Option<ApprovalIdentity>,
+        recovering: bool,
     ) -> Result<(), LinkError> {
         self.inner.runner.sending(&link.sense_id);
         // Past this check a send that fails may still have arrived.
@@ -4689,7 +4693,12 @@ impl Host {
         let host = self.clone();
         let out_key = key.to_string();
         let payload_digest = approval_digest_in_params(params);
-        link.request_with_on_ok(method::OUTBOUND, params, SEND_TIMEOUT, move |v| {
+        let method = if recovering && link.sense_id == "imessage" {
+            method::RECOVER_OUTBOUND
+        } else {
+            method::OUTBOUND
+        };
+        link.request_with_on_ok(method, params, SEND_TIMEOUT, move |v| {
             let _ = host.inner.store.record_receipt(&out_key, v, host.now());
             if let Some(identity) = approval
                 && payload_digest
@@ -4703,6 +4712,15 @@ impl Host {
             {
                 host.confirm_approval_delivered(&identity.checkpoint_id, &identity.digest);
             }
+        })
+        .map_err(|error| match error {
+            LinkError::Rejected(e) if method == method::RECOVER_OUTBOUND
+                && matches!(e.code, code::METHOD_NOT_FOUND | code::UNSUPPORTED) =>
+            {
+                LinkError::Rejected(RpcError::new(code::UNCONFIRMED,
+                    "this iMessage sense cannot check an interrupted send; check the chat before sending again"))
+            }
+            other => other,
         })
         .map(|_| ())
     }
@@ -5333,7 +5351,7 @@ impl Host {
                 && store.retry_with_same_key(key, now).is_ok()
             {
                 let approval = self.outbound_approval_identity(key, &params);
-                waiting |= !self.send_and_settle(link, &params, approval);
+                waiting |= !self.send_and_settle(link, &params, approval, true);
             } else {
                 let _ = store.quarantine_side_effect(key, now);
                 self.alert(
@@ -5539,7 +5557,7 @@ impl Host {
             };
             if store.retry_with_same_key(&retry.key, now).is_ok() {
                 let approval = self.outbound_approval_identity(&retry.key, &params);
-                self.send_and_settle(link, &params, approval);
+                self.send_and_settle(link, &params, approval, true);
             }
         }
         for job in replays {

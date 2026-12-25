@@ -89,6 +89,51 @@ fn inbound(key: &str) -> InboundParams {
 }
 
 #[test]
+fn an_old_hosts_unmarked_replay_cannot_reach_a_handler_requiring_recovery() {
+    use ouro_sense_sdk::transport::{Connection, FrameReader, FrameWriter, duplex};
+    let handler = Arc::new(Recorder::default());
+    let mut config = ClientConfig::new("imessage", "test-token", caps());
+    config.require_outbound_recovery = true;
+    let (answer, response) = std::sync::mpsc::channel();
+    let connector =
+        move || -> std::io::Result<Connection> {
+            let (plugin, host) = duplex();
+            let answer = answer.clone();
+            std::thread::spawn(move || {
+                let mut frames = FrameReader::new(host.reader, 1024 * 1024);
+                let mut out = FrameWriter::new(host.writer);
+                let hello = frames.next_frame().unwrap().unwrap();
+                assert_eq!(frame_method(&hello), Some(method::HANDSHAKE));
+                out.send(&Frame::ok(
+                    0,
+                    &json!({
+                        "agent_id": "test", "session_nonce":"old", "limits": Limits::default()
+                    }),
+                ))
+                .unwrap();
+                out.send(&Frame::request(1, method::OUTBOUND, &json!({
+                "nonce":"old", "seq":1, "idempotency_key":"maybe-sent", "transport":"imessage",
+                "conversation_id":"test", "kind":"message", "text":"hello"
+            }))).unwrap();
+                let _ = answer.send(frames.next_frame().unwrap().unwrap());
+            });
+            Ok(plugin)
+        };
+    let client = SenseClient::start(
+        config,
+        Arc::new(connector),
+        handler.clone(),
+        Arc::new(NullSink),
+    );
+    let Frame::Response { outcome, .. } = response.recv_timeout(T).unwrap() else {
+        panic!("no response to the old host")
+    };
+    assert_eq!(outcome.unwrap_err().code, code::UNCONFIRMED);
+    assert!(handler.outbound.lock().unwrap().is_empty());
+    client.shutdown();
+}
+
+#[test]
 fn handshake_sends_token_and_declared_capabilities_only() {
     let (host, _c, _h, client, _s) = start("secret", Limits::default(), true);
     assert!(client.wait_connected(T));
@@ -462,6 +507,7 @@ fn shutdown_during_handshake_does_not_hang_when_host_replies_or_stalls() {
                         session_nonce: "slow-nonce".into(),
                         limits: Limits::default(),
                         paused: false,
+                        outbound_recovery: false,
                     };
                     let _ = writer.send(&Frame::ok(id, &result));
                 }
