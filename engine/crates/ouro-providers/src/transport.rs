@@ -177,23 +177,28 @@ fn from_ureq_response(resp: ureq::Response) -> HttpResponse {
 
 fn map_ureq_transport(t: &ureq::Transport) -> TransportError {
     use std::error::Error;
-    let timed_out = t
+    let source = t
         .source()
         .and_then(|s| s.downcast_ref::<io::Error>())
-        .is_some_and(|e| {
-            matches!(
-                e.kind(),
-                io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
-            )
-        });
-    if timed_out {
-        return TransportError::Timeout(t.to_string());
-    }
-    match t.kind() {
-        ureq::ErrorKind::Dns | ureq::ErrorKind::ConnectionFailed | ureq::ErrorKind::InvalidUrl => {
-            TransportError::Connect(t.to_string())
+        .map(io::Error::kind);
+    transport_error(t.kind(), source, t.to_string())
+}
+
+fn transport_error(
+    kind: ureq::ErrorKind,
+    source: Option<io::ErrorKind>,
+    detail: String,
+) -> TransportError {
+    // ureq can attach the same timeout to a failed connection and to a slow response.
+    match (kind, source) {
+        (
+            ureq::ErrorKind::Dns | ureq::ErrorKind::ConnectionFailed | ureq::ErrorKind::InvalidUrl,
+            _,
+        ) => TransportError::Connect(detail),
+        (_, Some(io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock)) => {
+            TransportError::Timeout(detail)
         }
-        _ => TransportError::Io(t.to_string()),
+        _ => TransportError::Io(detail),
     }
 }
 
@@ -351,6 +356,20 @@ impl HttpTransport for FakeTransport {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn connection_timeouts_are_not_response_timeouts() {
+        for timeout in [io::ErrorKind::TimedOut, io::ErrorKind::WouldBlock] {
+            let failure = |kind| transport_error(kind, Some(timeout), "timeout".into());
+            for kind in [ureq::ErrorKind::Dns, ureq::ErrorKind::ConnectionFailed] {
+                assert!(matches!(failure(kind), TransportError::Connect(_)));
+            }
+            assert!(matches!(
+                failure(ureq::ErrorKind::Io),
+                TransportError::Timeout(_)
+            ));
+        }
+    }
 
     #[test]
     fn debug_redacts_secret_headers() {
