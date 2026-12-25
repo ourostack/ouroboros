@@ -22,8 +22,8 @@ use sense_a2a::seen::FileSeenLedger;
 use sense_a2a::vault_key::{KeyVault, open_or_restore};
 use sense_a2a::{
     A2AConfig, A2ASense, DirectSendOptions, PeerFiles, RelayClient, board_file_in, bundle_of,
-    bundle_state_dir, load_peers_file, peers_file_in, publish_own_did, published_own_did, relay_in,
-    resolve_peers_file, send_direct, set_relay,
+    bundle_state_dir, load_peers_file, lost_own_did, peers_file_in, publish_own_did,
+    publish_own_dids, published_own_did, relay_in, resolve_peers_file, send_direct, set_relay,
 };
 use serde_json::json;
 use std::path::{Path, PathBuf};
@@ -293,6 +293,7 @@ struct IdentityArgs {
     keep_off_keychain: Option<String>,
     copy_key_to: Option<PathBuf>,
     change_key: Option<PathBuf>,
+    replace_lost_key: Option<PathBuf>,
     json: bool,
     plaintext_key_file: Option<PathBuf>,
 }
@@ -308,6 +309,9 @@ fn parse_identity(mut it: impl Iterator<Item = String>) -> Result<IdentityArgs, 
             "--plaintext-key-dir" => a.plaintext_key_dir = Some(val("--plaintext-key-dir")?.into()),
             "--move-key-file" => a.move_key_file = Some(val("--move-key-file")?.into()),
             "--change-key" => a.change_key = Some(val("--change-key")?.into()),
+            "--replace-lost-key" => {
+                a.replace_lost_key = Some(val("--replace-lost-key")?.into());
+            }
             "--copy-key-to" => a.copy_key_to = Some(val("--copy-key-to")?.into()),
             "--keep-off-keychain" => a.keep_off_keychain = Some(val("--keep-off-keychain")?),
             "--json" => a.json = true,
@@ -328,11 +332,12 @@ fn run_identity(args: Vec<String>) -> Result<(), String> {
     let id = client_identity_id(a.identity_id, a.agent_name.as_ref());
     if let Some(bundle) = &a.change_key {
         if a.move_key_file.is_some()
+            || a.replace_lost_key.is_some()
             || a.keep_off_keychain.is_some()
             || a.plaintext_key_dir.is_some()
         {
             return Err(
-                "--change-key cannot be combined with --move-key-file, --keep-off-keychain or --plaintext-key-dir"
+                "--change-key cannot be combined with --replace-lost-key, --move-key-file, --keep-off-keychain or --plaintext-key-dir"
                     .into(),
             );
         }
@@ -355,6 +360,12 @@ fn run_identity(args: Vec<String>) -> Result<(), String> {
     } else {
         key_store(a.keychain_service, a.plaintext_key_dir.as_deref(), &id)?
     };
+    if let Some(bundle) = &a.replace_lost_key {
+        eprintln!(
+            "sense-a2a: {}",
+            replace_lost_key(store.as_ref(), &id, bundle)?
+        );
+    }
     let report = identity_report(
         store.as_ref(),
         &id,
@@ -586,7 +597,24 @@ fn change_key(home: &Path, id: &str, bundle: &Path) -> Result<String, String> {
     lines.push(
         "the restart also saves the new key in the agent's vault, for an agent that has one. Any other copy you made is of the old key and no longer restores this agent".into(),
     );
-    let peers_file = peers_file_in(&state);
+    lines.extend(tell_peers_on_relay(id, bundle, &old, &new));
+    // What a buddy sealed to the old key opens with nothing now.
+    lines.push(format!(
+        "if a buddy agent keeps vault copies with this one, seal them again: ouro vault escrow --agent <buddy>, then ouro vault escrow --agent {id}"
+    ));
+    Ok(lines.join("\nsense-a2a: "))
+}
+
+/// Tells the peers on the agent's relay of its `new` key, when it uses one. Returns what the
+/// operator should know.
+fn tell_peers_on_relay(
+    id: &str,
+    bundle: &Path,
+    old: &A2AIdentity,
+    new: &A2AIdentity,
+) -> Vec<String> {
+    let mut lines = Vec::new();
+    let peers_file = peers_file_in(&bundle.join("state"));
     if let Ok(Some(relay)) = relay_in(&peers_file) {
         lines.push(format!(
             "the old key is off the relay at {relay}, and peers there move to the new one within seconds. They and the agent don't hear each other until you register the new key with a new invite and restart the agent: sense-a2a join-relay {relay} --bundle {} --identity-id {id}",
@@ -594,7 +622,7 @@ fn change_key(home: &Path, id: &str, bundle: &Path) -> Result<String, String> {
         ));
         // The key has changed whatever happens here, so a failure is said and not returned.
         let untold = load_peers_file(&peers_file).and_then(|peers| {
-            tell_through_relay(&relay, &old, &new, &own_handoffs(bundle)?, peers.keys())
+            tell_through_relay(&relay, old, new, &own_handoffs(bundle)?, peers.keys())
         });
         for (peer, why) in untold.unwrap_or_else(|why| vec![("the peers on it".into(), why)]) {
             lines.push(format!(
@@ -603,11 +631,81 @@ fn change_key(home: &Path, id: &str, bundle: &Path) -> Result<String, String> {
             ));
         }
     }
-    // What a buddy sealed to the old key opens with nothing now.
-    lines.push(format!(
-        "if a buddy agent keeps vault copies with this one, seal them again: ouro vault escrow --agent <buddy>, then ouro vault escrow --agent {id}"
-    ));
-    Ok(lines.join("\nsense-a2a: "))
+    lines
+}
+
+/// Gives the agent in `bundle` a new key in place of one that is gone, and keeps the lost DID in
+/// the bundle: [`lead_from_lost_key`] leads its peers on from there once the vault opens. Until
+/// then a buddy can seal the agent's vault unlock to the new key. Returns what to do next.
+fn replace_lost_key(store: &dyn A2AKeyStore, id: &str, bundle: &Path) -> Result<String, String> {
+    let state = bundle.join("state");
+    let lost = published_own_did(&state).ok_or_else(|| {
+        format!("`{}` publishes no DID, so no key was lost: the agent makes its first one when it starts", bundle.display())
+    })?;
+    if let Some(seed) = store.load_seed(id).map_err(|e| e.to_string())? {
+        return Err(format!(
+            "the key for `{id}` is not lost: this machine has {}. To change it, use --change-key",
+            A2AIdentity::from_seed(seed).did
+        ));
+    }
+    let opened = open_identity(store, id, v1_key_file(id).as_deref()).map_err(|e| e.to_string())?;
+    let new = opened.identity.did;
+    // An address lost before this one, whose peers were never led on, is the one they know.
+    let first = lost_own_did(&state).unwrap_or(lost);
+    publish_own_dids(&state, &new, Some(&first)).map_err(|e| {
+        format!("made the new key {new}, but the bundle still publishes the lost one: {e}. Put {{\"did\":\"{new}\",\"lostDid\":\"{first}\"}} in a2a/public-identity.json there")
+    })?;
+    Ok(format!(
+        "{first} is lost, and the agent is now {new}. Its peers refuse the new key until the old one, in the agent's vault, signs for it; the agent does that when it starts and its vault opens. If the vault doesn't open here, a buddy that keeps its unlock seals it to the new key: ouro vault escrow --agent <buddy>, then here: ouro vault unlock --agent {id} --from-escrow <buddy>"
+    ))
+}
+
+/// Has the lost key, from the vault, sign the handoff to the agent's `new` one, so its peers
+/// follow it as they follow a key changed on purpose. Returns what the operator should know, or
+/// why it has to be tried again.
+fn lead_from_lost_key(
+    id: &str,
+    bundle: &Path,
+    vault: Option<&KeyVault>,
+    new: &A2AIdentity,
+) -> Result<Vec<String>, String> {
+    let state = bundle.join("state");
+    let Some(lost) = lost_own_did(&state) else {
+        return Ok(Vec::new());
+    };
+    let kept = vault.map_or(Ok(None), |v| v.read(&lost));
+    let mut lines = Vec::new();
+    let kept = kept.map_err(|why| {
+        format!(
+            "peers still know this agent as {lost}, and its old key can't be read from the vault to lead them to {}: {why}",
+            new.did
+        )
+    })?;
+    match kept {
+        Some(seed) => {
+            let old = A2AIdentity::from_seed(seed);
+            if !own_handoffs(bundle)?.iter().any(|h| h.old_did == lost) {
+                keep_own_handoff(bundle, &old, new, ouro_sense_sdk::now_ms())?;
+            }
+            lines.push(format!(
+                "the lost key for {lost} came back from the vault and signed for {}, so peers follow",
+                new.did
+            ));
+            let peers_file = peers_file_in(&state);
+            if let Ok(Some(relay)) = relay_in(&peers_file) {
+                if let Err(e) = leave(&old, &relay, &peers_file) {
+                    lines.push(format!("the lost key is still on the relay at {relay}: {e}"));
+                }
+                lines.extend(tell_peers_on_relay(id, bundle, &old, new));
+            }
+        }
+        None => lines.push(format!(
+            "the agent's vault has no key for {lost}, so nothing can lead its peers to {}: re-link each of them",
+            new.did
+        )),
+    }
+    publish_own_dids(&state, &new.did, None).map_err(|e| e.to_string())?;
+    Ok(lines)
 }
 
 /// What `sense-a2a identity` prints: the identity's DID and where its key is kept, after moving
@@ -766,6 +864,21 @@ fn run() -> Result<(), String> {
         && let Err(e) = publish_own_did(dir, &opened.identity.did)
     {
         eprintln!("sense-a2a: could not publish this agent's DID into its bundle: {e}");
+    }
+    if let Some(bundle) = &bundle {
+        let lines = loop {
+            match lead_from_lost_key(&id_key, bundle, vault.as_ref(), &opened.identity) {
+                Ok(lines) => break lines,
+                // No peer accepts the new key before this, so it waits, as for a lost key above.
+                Err(e) => {
+                    eprintln!("sense-a2a: {e}. Trying again in a minute");
+                    std::thread::sleep(std::time::Duration::from_secs(60));
+                }
+            }
+        };
+        for line in lines {
+            eprintln!("sense-a2a: {line}");
+        }
     }
     // Every start, so a changed key gets its copy without anyone remembering to make one. In the
     // background: answering messages doesn't wait for the vault.

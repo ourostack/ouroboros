@@ -1,0 +1,1 @@
+An agent whose machine is gone can come back with a new A2A address that its friends accept. `sense-a2a identity --replace-lost-key <bundle>` gives it a new key, so a buddy can hand its vault unlock back, and once the vault opens the old key from there signs for the new one. Before, the advice was to delete a file and link every friend again.
