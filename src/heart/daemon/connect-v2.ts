@@ -389,27 +389,32 @@ function a2aFlag(command: ConnectCommand): string | undefined {
 }
 
 /** Where the agent listens for other agents now, as its agent.json says. */
-function a2aListen(agent: string, deps: OuroCliDeps): string | undefined {
+export function a2aListen(agent: string, deps: OuroCliDeps): string | undefined {
   const senses = readJsonObject(path.join(agentBundleRoot(agent, deps), "agent.json")).senses as { a2a?: { listen?: unknown } } | undefined
   return typeof senses?.a2a?.listen === "string" ? senses.a2a.listen : undefined
 }
 
-/** The card to give other agents, from the program that serves it. Nothing when it doesn't answer here. */
-async function a2aCard(agent: string, deps: OuroCliDeps): Promise<string> {
+/** The card this machine serves for the agent, as it is, with its public address unless only a relay reaches it. Nothing when it doesn't answer here. */
+export async function liveA2ACard(agent: string, deps: OuroCliDeps): Promise<{ served: Record<string, unknown>; did: string; address?: string } | undefined> {
   /* v8 ignore next -- production default: tests stand in for the agent's own server @preserve */
   const get = deps.fetchImpl ?? fetch
   const listen = a2aListen(agent, deps)?.replace(/^(0\.0\.0\.0|\[::\]):/, "127.0.0.1:")
   try {
     // Origin: 5 seconds, Claude 2026-12-24, for a program on this machine that answers from memory; a guess.
     const response = await get(`http://${listen}/.well-known/agent-card.json`, { signal: AbortSignal.timeout(5_000) })
-    const card = await response.json() as { did?: string; url?: string | null }
-    if (!card.did) return ""
-    return card.url
-      ? ` Other agents need its card: ${new URL("/.well-known/agent-card.json", card.url).href}`
-      : ` Other agents reach it through its relay, as ${card.did}.`
+    const served = await response.json() as { did?: string; url?: string | null }
+    if (!served.did) return undefined
+    return { served, did: served.did, ...(served.url ? { address: new URL("/.well-known/agent-card.json", served.url).href } : {}) }
   } catch {
-    return ""
+    return undefined
   }
+}
+
+/** The card to give other agents. */
+async function a2aCard(agent: string, deps: OuroCliDeps): Promise<string> {
+  const card = await liveA2ACard(agent, deps)
+  if (!card) return ""
+  return card.address ? ` Other agents need its card: ${card.address}` : ` Other agents reach it through its relay, as ${card.did}.`
 }
 
 /** What the agent's v1 vault keeps for this machine, and why it can't be read when it can't. Nothing when it has no vault. */
