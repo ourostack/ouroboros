@@ -38,6 +38,8 @@ mod state_upkeep;
 mod surface_usage;
 mod tasks_run_on_time;
 mod teams_endpoint;
+#[path = "common/turn_watchdog.rs"]
+mod turn_watchdog;
 mod two_sign_ins;
 mod voice_call;
 mod waits_for_a_credential;

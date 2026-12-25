@@ -10,7 +10,7 @@ use std::process::{Child, Command, ExitStatus, Stdio};
 use std::time::{Duration, Instant};
 
 // 60s: arimendelow 2026-12-22, three normal 20s waits for a loaded runner; derived (#2940).
-const DEADLINE: Duration = Duration::from_secs(60);
+pub(super) const DEADLINE: Duration = Duration::from_secs(60);
 // 5s: arimendelow 2026-12-22, allow for a 1s sample or a process exit under load; guess (#2940).
 const CLEANUP: Duration = Duration::from_secs(5);
 const STALL: &str = "stall-turn";
@@ -47,12 +47,17 @@ fn matches_hold(held: bool, stdout: &str, expected: &str) -> bool {
 fn a_stall_in_shutdown_does_not_count_as_a_stall_at_the_hold() {
     let waiting = "turn step: waiting for the turn\n";
     assert!(!matches_hold(false, waiting, "waiting for the turn"));
+    assert!(!matches_hold(
+        true,
+        "waiting for the turn\n",
+        "waiting for the turn"
+    ));
     let shutdown = format!("{waiting}turn step: shutting down\nwaiting for the turn\n");
     assert!(!matches_hold(true, &shutdown, "waiting for the turn"));
     assert!(matches_hold(true, &shutdown, "shutting down"));
 }
 
-fn wait_for_exit(
+pub(super) fn wait_for_exit(
     child: &mut Child,
     limit: Duration,
     shorten_after: Option<&Path>,
@@ -63,7 +68,7 @@ fn wait_for_exit(
         if status.is_some() || Instant::now() >= deadline {
             return Ok(status);
         }
-        // Exercise the timeout only once the synthetic turn is held, even on a slow runner.
+        // Shorten only after the synthetic turn or sampler has reached its wait.
         if let Some(marker) = shorten_after
             && marker.try_exists()?
         {
@@ -73,7 +78,7 @@ fn wait_for_exit(
     }
 }
 
-fn stop_and_reap(child: &mut Child) -> String {
+pub(super) fn stop_and_reap(child: &mut Child) -> String {
     let kill = child.kill();
     match wait_for_exit(child, CLEANUP, None) {
         Ok(Some(status)) => format!("reaped {} ({status})", child.id()),
@@ -84,19 +89,23 @@ fn stop_and_reap(child: &mut Child) -> String {
     }
 }
 
-#[cfg(target_os = "macos")]
-fn sample_turn(pid: u32, dir: &Path) -> String {
-    let path = dir.join("sample.txt");
-    let mut sample = match Command::new("/usr/bin/sample")
+#[cfg(unix)]
+fn sample_turn(
+    mut command: Command,
+    pid: u32,
+    path: &Path,
+    shorten_after: Option<&Path>,
+) -> String {
+    let mut sample = match command
         .arg(pid.to_string())
         .args(["1", "-file"])
-        .arg(&path)
+        .arg(path)
         .spawn()
     {
         Ok(sample) => sample,
         Err(error) => return format!("could not start sample: {error}"),
     };
-    match wait_for_exit(&mut sample, CLEANUP, None) {
+    match wait_for_exit(&mut sample, CLEANUP, shorten_after) {
         Ok(Some(status)) if status.success() => fs::read_to_string(path)
             .unwrap_or_else(|error| format!("could not read sample: {error}")),
         Ok(Some(status)) => format!("sample failed: {status}"),
@@ -105,6 +114,39 @@ fn sample_turn(pid: u32, dir: &Path) -> String {
             stop_and_reap(&mut sample)
         ),
     }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_finished_sample_includes_the_turns_call_graph() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut sampler = Command::new("/bin/sh");
+    sampler.args([
+        "-c",
+        r#"test "$2" = 1 && test "$3" = -file && printf 'Call graph: turn %s\n' "$1" > "$4""#,
+        "sample",
+    ]);
+    let sample = sample_turn(sampler, 42, &dir.path().join("sample.txt"), None);
+    assert_eq!(sample, "Call graph: turn 42\n");
+}
+
+#[cfg(unix)]
+fn sample_timeout(pid: u32, path: &Path, synthetic: bool) -> String {
+    if synthetic {
+        // Keep the pipe open without writing to it. The shell blocks in its own read
+        // (no descendant to orphan), and exits on EOF if the test process dies.
+        let mut sampler = Command::new("/bin/sh");
+        sampler
+            .args(["-c", r#"echo "$$" > "$4"; read -r line"#, "sample"])
+            .stdin(Stdio::piped());
+        return sample_turn(sampler, pid, path, Some(path));
+    }
+    #[cfg(target_os = "macos")]
+    {
+        sample_turn(Command::new("/usr/bin/sample"), pid, path, None)
+    }
+    #[cfg(not(target_os = "macos"))]
+    String::new()
 }
 
 pub(super) fn run(test: &str, name: &str, expected_stall: Option<&str>) {
@@ -144,16 +186,17 @@ pub(super) fn run(test: &str, name: &str, expected_stall: Option<&str>) {
             // propagate a read failure until the child has been stopped and reaped.
             let reached_hold = held.try_exists();
             let progress = fs::read_to_string(&log);
-            #[cfg(target_os = "macos")]
-            let sample = sample_turn(child.id(), dir.path());
-            #[cfg(not(target_os = "macos"))]
+            #[cfg(unix)]
+            let sample_path = dir.path().join("sample.txt");
+            #[cfg(unix)]
+            let sample = sample_timeout(child.id(), &sample_path, expected_stall.is_some());
+            #[cfg(not(unix))]
             let sample = "";
             let cleanup = stop_and_reap(&mut child);
             let progress = progress.unwrap();
-            let error = format!(
-                "{name} timed out after {elapsed:?}; {cleanup}\n{progress}\n{}\n{sample}",
-                fs::read_to_string(stderr).unwrap()
-            );
+            let diagnostics = format!("\n{}\n{sample}", fs::read_to_string(stderr).unwrap());
+            let error =
+                format!("{name} timed out after {elapsed:?}; {cleanup}\n{progress}{diagnostics}");
             let Some(expected) = expected_stall else {
                 panic!("{error}");
             };
@@ -162,9 +205,26 @@ pub(super) fn run(test: &str, name: &str, expected_stall: Option<&str>) {
                 matches_hold(reached_hold, &progress, expected),
                 "expected a stall at {expected} (hold reached: {reached_hold})\n{error}"
             );
-            assert!(cleanup.starts_with("reaped "), "{error}");
-            #[cfg(target_os = "macos")]
-            assert!(sample.contains("Call graph:"), "{error}");
+            assert!(
+                error
+                    .strip_suffix(&diagnostics)
+                    .is_some_and(|report| report.ends_with(&progress)),
+                "timeout omitted turn progress\n{error}"
+            );
+            assert!(
+                cleanup.starts_with(&format!("reaped {} (", child.id())),
+                "{error}"
+            );
+            #[cfg(unix)]
+            {
+                let sampler =
+                    fs::read_to_string(sample_path).unwrap_or_else(|e| panic!("{e}\n{error}"));
+                let pid = sampler.trim();
+                assert!(
+                    sample.starts_with(&format!("sample did not finish: Ok(None); reaped {pid} (")),
+                    "{error}"
+                );
+            }
             return;
         }
         Err(error) => format!(
