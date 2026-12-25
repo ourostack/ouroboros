@@ -107,9 +107,9 @@ fn save_checking(
 }
 
 fn reserve_lookup(path: PathBuf, deadline: Instant) -> io::Result<Arc<Path>> {
-    // #3688 implementer, 2026-12-25: room for the daemon, vault and A2A to check distinct
-    // paths at once, a conservative estimate. A stuck filesystem call keeps its slot
-    // after timeout so retries cannot pile up more threads behind it.
+    // 3 lookups: the agent implementing #3688 2026-12-25, so the daemon, vault and A2A
+    // can check distinct paths at once; a guess, not a measured workload.
+    // A stalled lookup keeps its slot after timeout so retries cannot pile up threads.
     const MAX_LOOKUPS: usize = 3;
     static ACTIVE: Mutex<Vec<Weak<Path>>> = Mutex::new(Vec::new());
     while Instant::now() < deadline {
