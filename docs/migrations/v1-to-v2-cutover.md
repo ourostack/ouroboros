@@ -142,7 +142,7 @@ sense-imessage \
 Add `--allow-loopback-http` when the BlueBubbles server runs on the same machine over plain HTTP. What changes from v1:
 - Each reply arrives once, whole: the sense declares `streaming_edits: false`, so nobody sees a sentence cut off by a stalled edit.
 - A 1:1 chat is one session. An inline reply stays in it, and its turn opens with a quote of the message it answers.
-- `send_message` can attach files (up to 10, 25 MiB each) from Family-trust turns.
+- `send_message` can attach files (up to 25 MiB each) from Family-trust turns.
 - Replies read like texts: Markdown markers come off, a link reads as `label (url)`, and a long reply splits at a paragraph, line or sentence break. A tapback is recorded on the message it reacts to without asking the model or replying.
 - `ouro-v2 doctor` probes the sense's `/health` (`http://127.0.0.1:18790/health` unless `senses.imessage.listen` or `port` names another address) and warns on rejected webhooks or failing sends.
 
