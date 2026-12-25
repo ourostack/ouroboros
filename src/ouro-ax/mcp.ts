@@ -4,7 +4,7 @@ export type { McpCall, McpCallResult, McpOptions, McpTool, McpToolCall };
 // The export list comes first because the shadcn CLI drops comments before a file's
 // first statement, which would take the JSDoc below with it.
 
-import { checkInput, checkOwner, checkSwitch, exampleArgv, inputSchema, invocation, parse, type Cli, type CommandDef, type Input } from "./ax-command.ts";
+import { checkInput, checkOwner, checkSwitch, exampleArgv, flagsOf, inputSchema, invocation, parse, type Cli, type CommandDef, type Input } from "./ax-command.ts";
 import { DRY_RUN_FLAG, WHY_FLAG, WHY_PLACEHOLDER, effectAnnotations } from "./effects.ts";
 import { didYouMean, errorJson, errorLine, isAxError, type AxError, type AxErrorShape } from "./problem.ts";
 import { commandManifest } from "./help.ts";
@@ -83,7 +83,7 @@ function mcpTools(options: McpOptions): McpTool[] {
   const { cli } = options;
   return toolsOf(options).map((cmd) => {
     const m = commandManifest(cli, cmd);
-    const who = cmd.effect === "others" ? `${cli.headings.others}: record the reason with "${WHY_FLAG}" (${WHY_PLACEHOLDER.slice(1, -1)}).` : `${cli.headings.private}${cmd.readOnly ? "; it changes nothing" : ""}.`;
+    const who = cmd.effect === "others" ? `${cli.headings.others}${WHY_FLAG in flagsOf(cli, cmd) ? `: record the reason with "${WHY_FLAG}" (${WHY_PLACEHOLDER.slice(1, -1)})` : ""}.` : `${cli.headings.private}${cmd.readOnly ? "; it changes nothing" : ""}.`;
     return {
       name: toolName(cli, cmd),
       title: invocation(cli, cmd),
@@ -180,7 +180,7 @@ function createMcpHandler(options: McpOptions): (message: unknown) => Promise<Re
     return { content: [{ type: "text", text: errorLine(cli.name, shape) }], structuredContent: { error: { ...errorJson(shape).error, ...(call ? { call } : {}) } }, isError: true };
   };
   const serverInfo = { name: cli.name, version: options.version ?? "0.0.0" };
-  const instructions = [...cli.about, `Tools under "${cli.headings.private}" touch only the person's own space; tools under "${cli.headings.others}" reach other people and need "${WHY_FLAG}". Every error has a fix: the arguments to send instead, or the tool to call with its arguments. A next step is a call too.`].join(" ");
+  const instructions = [...cli.about, `Tools under "${cli.headings.private}" touch only the person's own space; tools under "${cli.headings.others}" reach other people, and their receipt keeps the reason you give as "${WHY_FLAG}". Every error has a fix: the arguments to send instead, or the tool to call with its arguments. A next step is a call too.`].join(" ");
   // A client that opened with initialize is an older one: its later requests carry no _meta.
   let initialized = false;
   const inFlight = new Map<unknown, { cancelled: boolean }>();

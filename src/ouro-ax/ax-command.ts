@@ -216,8 +216,8 @@ interface CommandDef<R = unknown, C extends RunContext = RunContext> {
   needs?: string;
   /** Marks a read, which changes nothing for anyone. */
   readOnly?: boolean;
-  /** Whether --why is asked for; by default it is required where other people see the effect. */
-  why?: "required" | "optional" | "none";
+  /** Whether it takes --why, the reason its receipt keeps; by default it does where other people see the effect. */
+  why?: "optional" | "none";
   args?: readonly ArgSpec[];
   flags?: Readonly<Record<string, FlagSpec>>;
   examples?: readonly string[];
@@ -392,14 +392,14 @@ function invocation(cli: Pick<Cli, "name" | "defaultCommand">, cmd: CommandDef):
 }
 
 /**
- * The flags a command takes: the built-ins, the tool's, --why where asked for, --dry-run on an "others" command, then
+ * The flags a command takes: the built-ins, the tool's, --why where it takes one, --dry-run on an "others" command, then
  * its own; a command's own flag replaces a generated one of the same name, except a self-scoped command's `--agent`,
  * which the owner check needs.
  */
 function flagsOf(cli: Pick<Cli, "globalFlags">, cmd: CommandDef): Record<string, FlagSpec> {
-  const why = cmd.why ?? (cmd.effect === "others" ? "required" : "none");
+  const why = cmd.why ?? (cmd.effect === "others" ? "optional" : "none");
   const whyFlag: Record<string, FlagSpec> =
-    why === "none" ? {} : { [WHY_FLAG]: { type: "string", required: why === "required", placeholder: `"${WHY_PLACEHOLDER}"`, description: "Why you are acting and who requested it, if anyone. Logged with the action." } };
+    why === "none" ? {} : { [WHY_FLAG]: { type: "string", placeholder: `"${WHY_PLACEHOLDER}"`, description: "Why you are acting and who requested it, if anyone. Logged with the action." } };
   const dryRun: Record<string, FlagSpec> = cmd.effect === "others" ? { [DRY_RUN_FLAG]: { type: "boolean", description: "Show what it would do and who would see it, and do nothing." } } : {};
   return { ...BUILTIN_FLAGS, ...cli.globalFlags, ...whyFlag, ...dryRun, ...cmd.flags, ...(cmd.self ? { agent: AGENT_FLAG } : {}) };
 }
@@ -609,8 +609,8 @@ const usage = (cli: Cli) => cli.exits.code("usage");
 
 /**
  * Parses argv against the definitions. Throws an AxError (exit "usage") whose fix is the corrected command line: an
- * unknown flag names the nearest one, a missing argument shows where it goes and where to get it, a missing --why is
- * appended, an ambiguous word lists each meaning's command.
+ * unknown flag names the nearest one, a missing argument shows where it goes and where to get it, and an
+ * ambiguous word lists each meaning's command.
  *
  * @claim "whose fix is the corrected command line" registry/ouro/ax/ax-command.test.mts verify:testExists(registry/ouro/ax/ax-command.test.mts::every refusal names the exact command to run instead)
  */
@@ -745,17 +745,6 @@ function parse(cli: Cli, argv: readonly string[]): Parsed | HelpAsked {
   }
   const args = command.args ?? [];
   const given = [...positional];
-  // A required flag left out, and the refusal that names it; --why's refusal comes before a word outside its values,
-  // so an action other people see is asked for its reason first.
-  const missingFlag = (name: string, spec: FlagSpec) =>
-    new AxError({
-      code: name === WHY_FLAG ? "needs-why" : "missing-flag",
-      exit: usage(cli),
-      thing,
-      problem: name === WHY_FLAG ? whyProblem(command, "--why") : `needs --${name}: ${spec.description.replace(/[.\s]+$/, "")}`,
-      fix: commandLine([cli.name, ...words, ...shown, `--${name}`, placeholderOf(name, spec).replace(/^"(.*)"$/, "$1")]),
-    });
-  const left = (name: string, spec: FlagSpec | undefined) => spec?.required === true && !Object.hasOwn(input, name) && !unlessOf(spec).some((u) => Object.hasOwn(input, u));
   for (const a of args) {
     if (given.length === 0) break;
     // The words this argument takes start where the ones before it end; a rest argument takes all that are left.
@@ -764,7 +753,6 @@ function parse(cli: Cli, argv: readonly string[]): Parsed | HelpAsked {
     for (let k = first; a.values && a.rest !== true && k < first + taken; k++) {
       const word = positional[k]!;
       if (a.values.includes(word)) continue;
-      if (left(WHY_FLAG, flags[WHY_FLAG])) throw missingFlag(WHY_FLAG, flags[WHY_FLAG]!);
       const near = didYouMean(word, a.values);
       throw new AxError({
         code: "bad-value",
@@ -801,7 +789,16 @@ function parse(cli: Cli, argv: readonly string[]): Parsed | HelpAsked {
       fix: a.source ? `${cli.name} ${a.source}, then ${filled}` : filled,
     });
   }
-  for (const [name, spec] of Object.entries(flags)) if (left(name, spec)) throw missingFlag(name, spec);
+  for (const [name, spec] of Object.entries(flags)) {
+    if (!spec.required || Object.hasOwn(input, name) || unlessOf(spec).some((u) => Object.hasOwn(input, u))) continue;
+    throw new AxError({
+      code: "missing-flag",
+      exit: usage(cli),
+      thing,
+      problem: `needs --${name}: ${spec.description.replace(/[.\s]+$/, "")}`,
+      fix: commandLine([cli.name, ...words, ...shown, `--${name}`, placeholderOf(name, spec).replace(/^"(.*)"$/, "$1")]),
+    });
+  }
   return { kind: "run", command, input: withDefaults(command, input, flags), json, unchecked };
 }
 
@@ -1021,10 +1018,6 @@ function inputSchema(cli: Pick<Cli, "globalFlags">, cmd: CommandDef): JsonSchema
   return { type: "object", properties, required, additionalProperties: false };
 }
 
-/** Why --why is needed: other people will see it, or it acts on the person's own things for them. */
-const whyProblem = (cmd: CommandDef, flag: string) =>
-  cmd.effect === "others" ? `other people will see this as the person's, so it needs ${flag}: ${WHY_PLACEHOLDER.slice(1, -1)}` : `it acts on the person's own things for them, so it needs ${flag}: ${WHY_PLACEHOLDER.slice(1, -1)}`;
-
 const typeName = (value: unknown) => (Array.isArray(value) ? "array" : typeof value);
 
 /**
@@ -1043,7 +1036,7 @@ function checkInput(cli: Cli, cmd: CommandDef, raw: unknown, thing: string = cmd
   for (const key of Object.keys(given)) {
     if (props[key]) continue;
     // With no name near it, the value goes to the one required argument left out, so the fix keeps what was sent.
-    const missing = schema.required.filter((name) => name !== WHY_FLAG && !Object.hasOwn(given, name));
+    const missing = schema.required.filter((name) => !Object.hasOwn(given, name));
     const near = didYouMean(key, Object.keys(props)) ?? (missing.length === 1 ? missing[0] : null);
     const value = fixed[key];
     delete fixed[key];
@@ -1077,8 +1070,8 @@ function checkInput(cli: Cli, cmd: CommandDef, raw: unknown, thing: string = cmd
   }
   for (const key of schema.required) {
     if (Object.hasOwn(input, key)) continue;
-    fixed[key] = key === WHY_FLAG ? WHY_PLACEHOLDER : `<${key}>`;
-    fail(key === WHY_FLAG ? "needs-why" : "missing-arg", key === WHY_FLAG ? whyProblem(cmd, '"why"') : `needs "${key}": ${props[key]?.description ?? ""}`);
+    fixed[key] = `<${key}>`;
+    fail("missing-arg", `needs "${key}": ${String(props[key]!.description)}`);
   }
   for (const a of cmd.args ?? []) {
     const unless = unlessOf(a);
@@ -1090,8 +1083,8 @@ function checkInput(cli: Cli, cmd: CommandDef, raw: unknown, thing: string = cmd
   for (const [name, spec] of Object.entries(flagsOf(cli, cmd))) {
     const unless = unlessOf(spec);
     if (spec.required && unless.length && !Object.hasOwn(input, name) && !unless.some((u) => Object.hasOwn(input, u))) {
-      fixed[name] = name === WHY_FLAG ? WHY_PLACEHOLDER : `<${name}>`;
-      fail(name === WHY_FLAG ? "needs-why" : "missing-arg", `needs "${name}" (or ${unless.map((u) => `"${u}"`).join(", ")})`);
+      fixed[name] = `<${name}>`;
+      fail("missing-arg", `needs "${name}" (or ${unless.map((u) => `"${u}"`).join(", ")})`);
     }
   }
   return withDefaults(cmd, input, flagsOf(cli, cmd));

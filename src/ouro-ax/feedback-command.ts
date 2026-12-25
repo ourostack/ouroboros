@@ -5,6 +5,7 @@ export type { FeedbackOptions, FeedbackTo };
 // first statement, which would take the JSDoc below with it.
 
 import { defineCommand, type CommandDef } from "./ax-command.ts";
+import { whyIn } from "./effects.ts";
 import { BASE_EXIT_CODES } from "./exit-codes.ts";
 import { nextStep, outcome, type Outcome } from "./outcome.ts";
 import { AxError, commandLine } from "./problem.ts";
@@ -115,7 +116,7 @@ function feedbackCommand(options: FeedbackOptions): CommandDef<Outcome> {
   }
   const host = to.post.replace(/^https?:\/\//, "").split("/")[0]!;
   const audience = { only: false, who: `the people at ${host} who read ${tool}'s feedback` };
-  const again = (input: Record<string, unknown>, extra: string[]) => commandLine([tool, "feedback", String(input["what"]), "--why", String(input["why"]), ...extra]);
+  const again = (input: Record<string, unknown>, extra: string[]) => commandLine([tool, "feedback", String(input["what"]), ...(whyIn(input) ? ["--why", whyIn(input)!] : []), ...extra]);
   return defineCommand<Outcome>({
     name: "feedback",
     summary: `Tell the people who make ${tool} what went wrong; --dry-run shows exactly what would go.`,
@@ -150,7 +151,7 @@ function feedbackCommand(options: FeedbackOptions): CommandDef<Outcome> {
         state: "done",
         summary: `Sent to ${host}, for ${audience.who}.`,
         postcondition: { checked: true, holds: true, how: `${host} answered with a receipt id` },
-        receipt: { id, at: new Date().toISOString(), by: "agent", why: String(input["why"]) },
+        receipt: { id, at: new Date().toISOString(), by: "agent", why: whyIn(input) },
       });
     },
   });

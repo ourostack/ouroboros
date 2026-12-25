@@ -4,7 +4,7 @@ export { exampleCli, exits, postMessage, resetRooms, rooms, setClock };
 // first statement, which would take the JSDoc below with it.
 
 import { defineCli, defineCommand } from "./ax-command.ts";
-import { privateResult } from "./effects.ts";
+import { privateResult, whyIn } from "./effects.ts";
 import { AxError } from "./problem.ts";
 import { feedbackCommand } from "./feedback-command.ts";
 import { BASE_EXIT_CODES, defineExitCodes } from "./exit-codes.ts";
@@ -135,7 +135,7 @@ const exampleCli = defineCli({
           state: "done",
           summary: `Posted to "${r.title}". Everyone in it can see it.`,
           postcondition: { checked: true, holds: seen, how: "read the room's last message back" },
-          receipt: { id: `m${r.messages.length}`, at: clock().toISOString(), by: "agent", why: String(input["why"]) },
+          receipt: { id: `m${r.messages.length}`, at: clock().toISOString(), by: "agent", why: whyIn(input) },
           // From the cursor just after this message, so a reply that lands before the agent starts waiting is still new.
           next: [nextStep(`notes watch ${ref} --cursor ${r.messages.length} --timeout 2m`, "wait for a reply")],
         });
