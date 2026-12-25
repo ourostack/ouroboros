@@ -52,25 +52,33 @@ function validDate(value: unknown): string | undefined {
   return typeof value === "string" && Number.isFinite(Date.parse(value)) ? value : undefined
 }
 
-function parseMachineIdentity(text: string, fallbackDate: () => string): { identity: MachineIdentity; needsRepair: boolean } | null {
+function readMachineRecord(machinePath: string): Record<string, unknown> {
+  const text = fs.readFileSync(machinePath, "utf-8")
   let value: unknown
   try {
     value = JSON.parse(text)
   } catch {
-    return null
+    return {}
   }
-  if (!value || typeof value !== "object" || Array.isArray(value)) return null
-  const record = value as Record<string, unknown>
-  const machineId = nonEmptyId(record.machineId) ?? nonEmptyId(record.machine_id)
-  if (!machineId) return null
+  if (!value || typeof value !== "object" || Array.isArray(value)) return {}
+  return value as Record<string, unknown>
+}
 
+function machineMetadata(record: Record<string, unknown>, fallbackDate: () => string) {
   // Early v2 files have no dates. The ID, not its metadata, owns machine-scoped state.
   const updatedAt = validDate(record.updatedAt) ?? fallbackDate()
   const createdAt = validDate(record.createdAt) ?? updatedAt
+  return { createdAt, updatedAt, hostnameAliases: normalizeAliases(record.hostnameAliases) }
+}
+
+function parseMachineIdentity(record: Record<string, unknown>, fallbackDate: () => string): { identity: MachineIdentity; needsRepair: boolean } | null {
+  const machineId = nonEmptyId(record.machineId) ?? nonEmptyId(record.machine_id)
+  if (!machineId) return null
+  const metadata = machineMetadata(record, fallbackDate)
   return {
-    identity: { schemaVersion: 1, machineId, createdAt, updatedAt, hostnameAliases: normalizeAliases(record.hostnameAliases) },
+    identity: { schemaVersion: 1, machineId, ...metadata },
     needsRepair: record.schemaVersion !== 1 || record.machineId !== machineId ||
-      record.createdAt !== createdAt || record.updatedAt !== updatedAt || !Array.isArray(record.hostnameAliases),
+      record.createdAt !== metadata.createdAt || record.updatedAt !== metadata.updatedAt || !Array.isArray(record.hostnameAliases),
   }
 }
 
@@ -86,23 +94,22 @@ export function getMachineIdentityPath(homeDir: string = os.homedir()): string {
 export function readMachineIdentity(homeDir: string = os.homedir()): MachineIdentity | null {
   const machinePath = getMachineIdentityPath(homeDir)
   try {
-    return parseMachineIdentity(fs.readFileSync(machinePath, "utf-8"), () => fs.statSync(machinePath).mtime.toISOString())?.identity ?? null
+    return parseMachineIdentity(readMachineRecord(machinePath), () => fs.statSync(machinePath).mtime.toISOString())?.identity ?? null
   } catch {
     return null
   }
 }
 
-function createMachineIdentity(machinePath: string, hostname: string, deps: MachineIdentityDeps, createOnly: boolean): MachineIdentity {
-  const timestamp = nowIso(deps)
+function createMachineIdentity(machinePath: string, hostname: string, deps: MachineIdentityDeps, prior?: Record<string, unknown>): MachineIdentity {
+  const metadata = machineMetadata(prior ?? {}, () => nowIso(deps))
+  if (hostname && !metadata.hostnameAliases.includes(hostname)) metadata.hostnameAliases.push(hostname)
   const identity: MachineIdentity = {
     schemaVersion: 1,
     machineId: (deps.randomId?.() ?? defaultRandomId()).trim() || defaultRandomId(),
-    createdAt: timestamp,
-    updatedAt: timestamp,
-    hostnameAliases: hostname ? [hostname] : [],
+    ...metadata,
   }
   fs.mkdirSync(path.dirname(machinePath), { recursive: true, mode: 0o700 })
-  writeJsonAtomicSync(machinePath, identity, { createOnly })
+  writeJsonAtomicSync(machinePath, identity, { createOnly: prior === undefined })
   emitNervesEvent({
     component: "config/identity",
     event: "config.machine_identity_created",
@@ -117,20 +124,20 @@ export function loadOrCreateMachineIdentity(deps: MachineIdentityDeps = {}): Mac
   const machinePath = getMachineIdentityPath(homeDir)
   const hostname = currentHostname(deps)
 
-  let text: string
+  let record: Record<string, unknown>
   try {
-    text = fs.readFileSync(machinePath, "utf-8")
+    record = readMachineRecord(machinePath)
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error
     try {
-      return createMachineIdentity(machinePath, hostname, deps, true)
+      return createMachineIdentity(machinePath, hostname, deps)
     } catch (createError) {
       if ((createError as NodeJS.ErrnoException).code !== "EEXIST") throw createError
-      text = fs.readFileSync(machinePath, "utf-8")
+      record = readMachineRecord(machinePath)
     }
   }
 
-  const parsed = parseMachineIdentity(text, () => nowIso(deps))
+  const parsed = parseMachineIdentity(record, () => nowIso(deps))
   if (parsed && !parsed.needsRepair && (!hostname || parsed.identity.hostnameAliases.includes(hostname))) {
     return loadedIdentity(parsed.identity)
   }
@@ -146,16 +153,17 @@ export function loadOrCreateMachineIdentity(deps: MachineIdentityDeps = {}): Mac
 }
 
 function repairMachineIdentity(machinePath: string, hostname: string, deps: MachineIdentityDeps): MachineIdentity {
-  const parsed = parseMachineIdentity(fs.readFileSync(machinePath, "utf-8"), () => nowIso(deps))
+  const record = readMachineRecord(machinePath)
+  const parsed = parseMachineIdentity(record, () => nowIso(deps))
   if (!parsed) {
     emitNervesEvent({
       level: "warn",
       component: "config/identity",
       event: "config.machine_identity_invalid",
-      message: "machine identity file is invalid; replacing it",
+      message: "machine identity file has no usable ID; creating one",
       meta: { path: machinePath },
     })
-    return createMachineIdentity(machinePath, hostname, deps, false)
+    return createMachineIdentity(machinePath, hostname, deps, record)
   }
 
   const { identity, needsRepair } = parsed

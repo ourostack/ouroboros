@@ -169,6 +169,20 @@ describe("machine identity", () => {
     }
   })
 
+  it("keeps valid dates and hostname history when only the ID needs creating", () => {
+    emitTestEvent("machine identity missing id metadata")
+    const dates = { createdAt: "2026-04-10T09:00:00.000Z", updatedAt: "2026-04-11T10:00:00.000Z" }
+    const file = putIdentity({ ...dates, machineId: " ", hostnameAliases: [" old ", 7, "old", "prior"] })
+    expect(readMachineIdentity(homeDir)).toBeNull()
+    const deps = { homeDir, hostname: () => "unit-host", randomId: () => "machine_new" }
+    const identity = loadOrCreateMachineIdentity(deps)
+    expect(identity).toEqual({
+      ...dates, schemaVersion: 1, machineId: "machine_new", hostnameAliases: ["old", "prior", "unit-host"],
+    })
+    expect(JSON.parse(fs.readFileSync(file, "utf8"))).toEqual(identity)
+    expect(loadOrCreateMachineIdentity({ ...deps, randomId: () => "machine_wrong" })).toEqual(identity)
+  })
+
   it("leaves a completed repair alone when the other writer already added this host", () => {
     emitTestEvent("machine identity repair already complete")
     const file = putIdentity({

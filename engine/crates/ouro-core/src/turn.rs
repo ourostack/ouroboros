@@ -286,7 +286,7 @@ pub type PidLiveness<'a> = &'a dyn Fn(u32) -> bool;
 
 /// This machine's stable id, from `~/.ouro-cli/machine.json`; never writes it.
 pub fn read_local_machine_id() -> Option<String> {
-    read_machine_id(&machine_file()?).ok().flatten()
+    machine_id_in(&read_machine_file(&machine_file()?).ok()?)
 }
 
 /// The hostname this machine had when it got that id: a network can rename a Mac for a while.
@@ -309,27 +309,32 @@ fn local_machine_id_at(
 ) -> std::io::Result<String> {
     use std::io::{Error, ErrorKind, Write};
 
-    let missing = match read_machine_id(path) {
-        Ok(Some(id)) => return Ok(id),
-        Ok(None) => false,
+    let missing = match read_machine_file(path) {
+        Ok(file) => {
+            if let Some(id) = machine_id_in(&file) {
+                return Ok(id);
+            }
+            false
+        }
         Err(e) if e.kind() == ErrorKind::NotFound => true,
         Err(e) => return Err(e),
     };
     let dir = path.parent().ok_or(ErrorKind::InvalidInput)?;
     std::fs::create_dir_all(dir)?;
     let id = format!("machine_{}", random_hex(rng, 16));
+    let host = hostname();
     let timestamp = format!("{now:.3}");
-    let file = serde_json::json!({
-        "schemaVersion": 1, "machineId": id, "hostnameAliases": [hostname()],
-        "createdAt": timestamp, "updatedAt": timestamp,
-    });
-    let mut pending = tempfile::NamedTempFile::new_in(dir)?;
-    writeln!(pending, "{file:#}")?;
-    pending.as_file().sync_all()?;
+    let stage = |prior: &serde_json::Value| -> std::io::Result<tempfile::NamedTempFile> {
+        let file = new_machine_record(prior, &id, host, &timestamp);
+        let mut pending = tempfile::NamedTempFile::new_in(dir)?;
+        writeln!(pending, "{file:#}")?;
+        pending.as_file().sync_all()?;
+        Ok(pending)
+    };
     if missing {
-        match pending.persist_noclobber(path) {
+        match stage(&serde_json::Value::Null)?.persist_noclobber(path) {
             Ok(_) => return Ok(id),
-            Err(e) if e.error.kind() == ErrorKind::AlreadyExists => pending = e.file,
+            Err(e) if e.error.kind() == ErrorKind::AlreadyExists => {}
             Err(e) => return Err(e.error),
         }
     }
@@ -340,11 +345,44 @@ fn local_machine_id_at(
     let _guard = lock
         .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
         .map_err(Error::other)?;
-    if let Some(winner) = read_machine_id(path)? {
+    let prior = read_machine_file(path)?;
+    if let Some(winner) = machine_id_in(&prior) {
         return Ok(winner);
     }
-    pending.persist(path).map_err(|e| e.error)?;
+    stage(&prior)?.persist(path).map_err(|e| e.error)?;
     Ok(id)
+}
+
+fn new_machine_record(
+    prior: &serde_json::Value,
+    id: &str,
+    host: &str,
+    timestamp: &str,
+) -> serde_json::Value {
+    let date = |key: &str| {
+        prior[key]
+            .as_str()
+            .filter(|s| s.parse::<jiff::Timestamp>().is_ok())
+    };
+    let updated = date("updatedAt").unwrap_or(timestamp);
+    let created = date("createdAt").unwrap_or(updated);
+    let mut aliases = Vec::new();
+    for name in prior["hostnameAliases"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(serde_json::Value::as_str)
+        .chain(std::iter::once(host))
+        .map(str::trim)
+    {
+        if !name.is_empty() && !aliases.contains(&name) {
+            aliases.push(name);
+        }
+    }
+    serde_json::json!({
+        "schemaVersion": 1, "machineId": id, "hostnameAliases": aliases,
+        "createdAt": created, "updatedAt": updated,
+    })
 }
 
 fn machine_file() -> Option<std::path::PathBuf> {
@@ -353,23 +391,23 @@ fn machine_file() -> Option<std::path::PathBuf> {
 }
 
 fn read_machine_file(path: &std::path::Path) -> std::io::Result<serde_json::Value> {
-    serde_json::from_slice(&std::fs::read(path)?).map_err(Into::into)
-}
-
-fn read_machine_id(path: &std::path::Path) -> std::io::Result<Option<String>> {
-    let file = read_machine_file(path)?;
+    let file: serde_json::Value = serde_json::from_slice(&std::fs::read(path)?)?;
     if !file.is_object() {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidData,
             "machine.json is not an object",
         ));
     }
-    Ok(["machineId", "machine_id"]
+    Ok(file)
+}
+
+fn machine_id_in(file: &serde_json::Value) -> Option<String> {
+    ["machineId", "machine_id"]
         .into_iter()
         .filter_map(|key| file[key].as_str())
         .map(str::trim)
         .find(|id| !id.is_empty())
-        .map(String::from))
+        .map(String::from)
 }
 
 /// Returns a stable host identifier for the current machine, cached for the life of the process.
@@ -6912,6 +6950,26 @@ mod machine_identity_tests {
         assert_eq!(
             fs::read_to_string(&path).unwrap(),
             r#"{"machineId":"unfinished"#
+        );
+    }
+
+    #[test]
+    fn keeps_dates_and_hostname_history_when_only_the_id_is_missing() {
+        let home = tempfile::tempdir().unwrap();
+        let path = home.path().join("machine.json");
+        let prior = serde_json::json!({
+            "machineId": " ", "hostnameAliases": [" old ", 7, "old", "prior"],
+            "createdAt": "2026-04-10T09:00:00.000Z", "updatedAt": "2026-04-11T10:00:00.000Z",
+        });
+        fs::write(&path, prior.to_string()).unwrap();
+        let id = first_use(&path).unwrap();
+        let saved = read_machine_file(&path).unwrap();
+        assert_eq!(saved["machineId"], id);
+        assert_eq!(saved["createdAt"], prior["createdAt"]);
+        assert_eq!(saved["updatedAt"], prior["updatedAt"]);
+        assert_eq!(
+            saved["hostnameAliases"],
+            serde_json::json!(["old", "prior", "unit-host"])
         );
     }
 
