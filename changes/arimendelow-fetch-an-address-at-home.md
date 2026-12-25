@@ -1,0 +1,1 @@
+- On v2, `fetch_url` opens an address on your own network, such as a router or a local server, when an agent with Family trust asks for it, and says it isn't a public one. A page still can't redirect an agent to a private address it didn't name, and Friend trust still can't open one.

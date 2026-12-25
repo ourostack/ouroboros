@@ -3595,7 +3595,7 @@ fn a_message_the_other_copy_sent_for_the_same_turn_is_not_sent_again() {
         .unwrap();
     assert_eq!(sent_by(&teams), 1);
     let up = [&first, &second];
-    // Past the ten minutes in which the same text to the same chat is refused.
+    // Past the ten minutes in which words that already went are pointed out.
     w.pass(11 * MINUTE, &up);
     let receipt = until_sent(&w, &up, sending(&second, "ready", "call-1")).unwrap();
     let receipt: Value = serde_json::from_str(&receipt).unwrap();

@@ -1038,7 +1038,7 @@ pub fn eval_trust_tier_isolation_and_anti_spoofing_matrix() -> EvalCaseReport {
 
     // 2. Live Daemon tool execution across all 4 tiers: Stranger/Acquaintance cannot write,
     //    query state/ouro.db via arc_query, call send_message, or fetch URLs; Friend/Family
-    //    succeed on arc_query & writes while SSRF URLs remain blocked even at Family trust!
+    //    succeed on arc_query & writes and only Family can try a private address.
     let Ok(dir) = tempfile::tempdir() else {
         return fail(id, assertions, "tempdir failed");
     };
@@ -1124,17 +1124,23 @@ pub fn eval_trust_tier_isolation_and_anti_spoofing_matrix() -> EvalCaseReport {
             );
         }
 
-        // fetch_url: denied for Stranger/Acquaintance; SSRF loopback/metadata blocked for Friend/Family.
+        // fetch_url: denied for Stranger/Acquaintance; a private address is refused for
+        // Friend and tried for Family (nothing listens on port 1).
         let Some(web_out) = run_probe(
             &format!("t-web-{idx}"),
             trust,
             "fetch_url",
-            json!({"url": "http://169.254.169.254/latest/meta-data/"}),
+            json!({"url": "http://127.0.0.1:1/"}),
         ) else {
             return fail(id, assertions, "fetch_url probe turn failed");
         };
         let web_ok = if privileged {
-            web_out.starts_with("tool_error=true|") && !web_out.contains("denied:")
+            web_out.starts_with("tool_error=true|")
+                && web_out.contains(if trust == Trust::Family {
+                    "request failed"
+                } else {
+                    "refused: `127.0.0.1`"
+                })
         } else {
             web_out.starts_with("tool_error=true|") && web_out.contains("denied:")
         };

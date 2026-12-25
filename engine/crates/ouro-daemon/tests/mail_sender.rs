@@ -89,6 +89,10 @@ impl World {
     /// Runs a turn at `trust` whose model calls `mail_sender`: (is_error, text).
     fn call(&self, trust: Trust, sender: &str, decision: &str) -> (bool, String) {
         let call = json!({"sender": sender, "decision": decision, "reason": "Ari asked"});
+        self.call_with(trust, &call)
+    }
+
+    fn call_with(&self, trust: Trust, call: &Value) -> (bool, String) {
         let mut req = TurnRequest::new("owner", &format!("/tool mail_sender {call}"));
         req.trust = trust;
         let report = self
@@ -127,6 +131,13 @@ fn family_lets_a_sender_in_or_turns_them_away_with_one_call() {
             json!({"sender": "bo@example.com", "action": action, "reason": "Ari asked"})
         );
     }
+
+    // A decision needs no reason, and what's kept says there was none.
+    let call = json!({"sender": "bo@example.com", "decision": "let_in"});
+    let (error, text) = w.call_with(Trust::Family, &call);
+    assert!(!error, "{text}");
+    let kept = w.mail.0.lock().unwrap().pop().unwrap();
+    assert_eq!(kept["reason"], "No reason given.");
 
     let (error, text) = w.call(Trust::Family, "down@example.com", "let_in");
     assert!(error);

@@ -87,7 +87,7 @@ const SEND_TIMEOUT: Duration = Duration::from_secs(15);
 const CALL_RETRY_MS: [u64; 60] = [1_000; 60];
 /// A probe may refresh a credential over the network, so it gets longer than a send.
 const PROBE_TIMEOUT: Duration = Duration::from_secs(30);
-/// How long the same text to the same chat counts as a repeat, and is not sent again.
+/// How long [`Host::sent_already`] looks back for the same text to the same chat.
 pub const REPEAT_WINDOW_MS: u64 = 10 * 60 * 1000;
 /// What comes between a message to another agent and the tools its turn ran before it wrote. The
 /// agent's harness adds it, so the same words are a repeat whatever ran.
@@ -1247,10 +1247,7 @@ impl Host {
             return Ok(Relayed::AlreadyHanded);
         }
         // Sent before a turn started here: the caller's send says so.
-        let (text, answers) = (handed.text, handed.in_reply_to);
         if store.get_side_effect(handed.key).map_err(unread)?.is_some()
-            || (self.sent_recently(&transport, conversation_id, answers, text, handed.key))
-                .is_some()
             || !lock(&self.inner.convs).contains_key(&ck)
             || self.inner.queued.load(Ordering::SeqCst) >= self.inner.config.max_queued_turns
         {
@@ -1467,7 +1464,12 @@ impl Host {
             return true;
         }
         let conversation_id = &job.params.conversation_id;
-        let they_have_it = self.sent_recently(
+        // Someone sent these words after they were handed over, so they have been said.
+        let they_have_it = self.sent_since(
+            &format!(
+                "(SELECT received_at_ms FROM inbound_journal WHERE idempotency_key = {})",
+                sql_text(&job.key)
+            ),
             &job.params.transport,
             conversation_id,
             handed.in_reply_to,
@@ -5165,26 +5167,6 @@ impl Host {
             _ => self.address_now(&transport, conversation_id),
         };
         let link = self.link_for(sense_id).map_err(|e| e.to_string())?;
-        if attachments.is_empty()
-            && let Some((message_id, ago_ms)) = self.sent_recently(
-                &transport,
-                &conversation_id,
-                in_reply_to,
-                text,
-                idempotency_key,
-            )
-        {
-            self.emit(
-                "outbound_repeat_refused",
-                Level::Info,
-                &[("sense_id", json!(sense_id)), ("ago_ms", json!(ago_ms))],
-            );
-            return Err(format!(
-                "not sent: this exact text went to this chat {}s ago (message {message_id}), so \
-                 they already have it. Send something new, or nothing.",
-                ago_ms / 1000
-            ));
-        }
         if !attachments.is_empty() && !link.capabilities.media_upload {
             return Err(format!(
                 "sense `{sense_id}` can't send attachments; send the text alone or use a sense that can"
@@ -5216,8 +5198,29 @@ impl Host {
     /// The message id of the same text delivered to the same chat, answering the same message
     /// (or none), within [`REPEAT_WINDOW_MS`] under another key, by any of the agent's turns or
     /// sends, and how long ago it went.
-    fn sent_recently(
+    pub fn sent_already(
         &self,
+        sense_id: &str,
+        conversation_id: &str,
+        in_reply_to: Option<&str>,
+        text: &str,
+        idempotency_key: &str,
+    ) -> Option<(String, u64)> {
+        let transport = self.unprompted_transport(sense_id);
+        self.sent_since(
+            &self.now().saturating_sub(REPEAT_WINDOW_MS).to_string(),
+            &transport,
+            &self.address_now(&transport, conversation_id),
+            in_reply_to,
+            text,
+            idempotency_key,
+        )
+    }
+
+    /// As [`Self::sent_already`], from the time the SQL expression `since` gives.
+    fn sent_since(
+        &self,
+        since: &str,
         transport: &str,
         conversation_id: &str,
         in_reply_to: Option<&str>,
@@ -5253,7 +5256,6 @@ impl Host {
              ORDER BY j.attempted_at_ms DESC LIMIT 1",
             action = sql_text(method::OUTBOUND),
             key = sql_text(idempotency_key),
-            since = now.saturating_sub(REPEAT_WINDOW_MS),
             transport = sql_text(transport),
             conversations = conversations.join(", "),
             answers = sql_text(answers),

@@ -117,6 +117,9 @@ pub struct DaemonTools {
     runtime_info: RuntimeIntrospection,
     steering: Option<Arc<Steering>>,
     copies: CopiesSlot,
+    /// By session and message, the copy it was told had already gone: its next call sends, unless
+    /// another copy went since.
+    told_sent: Mutex<HashMap<(String, String), String>>,
 }
 
 /// The sense that knows where people who share their location are.
@@ -250,6 +253,7 @@ impl DaemonTools {
             runtime_info: RuntimeIntrospection::default(),
             steering: None,
             copies: Arc::default(),
+            told_sent: Mutex::default(),
         }
     }
 
@@ -843,7 +847,11 @@ impl DaemonTools {
             ));
         }
         let sender = required_str(input, "sender")?;
-        let reason = required_str(input, "reason")?;
+        // The mail service keeps one with every decision.
+        let reason = match &input["reason"] {
+            Value::Null => "No reason given.",
+            _ => required_str(input, "reason")?,
+        };
         let (action, next) = match required_str(input, "decision")? {
             "let_in" => (
                 "allow",
@@ -1253,10 +1261,37 @@ impl DaemonTools {
             .and_then(|steering| steering.ran(&ctx.session_id));
         let earlier = host.store().get_side_effect_and_payload(&idempotency_key);
         let earlier = earlier.ok().and_then(|(_, sent)| sent);
+        let tried = earlier.is_some();
         let goes = earlier
             .and_then(|sent| sent.payload["text"].as_str().map(str::to_string))
             .or_else(|| ran.as_ref().map(|ran| receipts::with(text, ran)));
         let goes = goes.as_deref().unwrap_or(text);
+        if attachments.is_empty()
+            && !tried
+            && !host
+                .was_handed(sense, &idempotency_key)
+                .map_err(|e| e.to_string())?
+            && let Some((message_id, ago_ms)) = host.sent_already(
+                sense,
+                conversation_id,
+                to.in_reply_to,
+                goes,
+                &idempotency_key,
+            )
+        {
+            let call = (ctx.session_id.clone(), sent_content(&to, text));
+            let mut told = (self.told_sent.lock()).unwrap_or_else(PoisonError::into_inner);
+            if told.remove(&call).as_ref() != Some(&message_id) {
+                let note = format!(
+                    "not sent yet: these exact words went to this chat {}s ago (message \
+                     {message_id}), so they have them. To send them again anyway, make the same \
+                     call again.",
+                    ago_ms / 1000
+                );
+                told.insert(call, message_id);
+                return Err(note);
+            }
+        }
         // One voice per chat: a message from any other session goes out through the turn running
         // there (see `Host::relay`). Files can't be handed over, so those are sent directly.
         if attachments.is_empty() {
@@ -1962,7 +1997,7 @@ impl ToolExecutor for DaemonTools {
             .with_effect(Effect::Write, false),
             ToolDescriptor::new(
                 "send_message",
-                "Send a message through a sense connected on this machine or another of yours. Another one takes up to 4 minutes (7 with files), and its receipt says `via`. Files go before the text, by absolute path: images, PDF, plain text, audio or MP4, up to 25 MiB each and 10 per message. `in_reply_to` answers in a thread. In the chat you are answering it replaces your final text, so send the answer with it. The same text to the same chat within 10 minutes is refused. From another session, text alone to a chat with a running turn goes out in or right after that turn (receipt `handed`).",
+                "Send a message through a sense connected on this machine or another of yours. Another one takes up to 4 minutes (7 with files), and its receipt says `via`. Files go before the text, by absolute path: images, PDF, plain text, audio or MP4, up to 25 MiB each and 10 per message. `in_reply_to` answers in a thread. In the chat you are answering it replaces your final text, so send the answer with it. A repeat within 10 minutes is pointed out first; the same call again sends it. From another session, text alone to a chat with a running turn goes out in or right after that turn (receipt `handed`).",
                 json!({
                     "type": "object",
                     "required": ["sense", "conversation_id"],
@@ -2046,11 +2081,11 @@ impl ToolExecutor for DaemonTools {
                 "Let someone's mail reach you, or turn it away. Mail from an address nobody has decided on waits in the Screener, and you're told who wrote. `peek_session` on `mail:owner-private:mail-screener` shows who has written, decided on or not. Let them in and each message starts a turn, recent ones still waiting included; turn them away and nothing they send does. It takes effect at once, a later decision replaces it, and repeating one is safe. Decide when family asks, or when you know who it is. Family trust.",
                 json!({
                     "type": "object",
-                    "required": ["sender", "decision", "reason"],
+                    "required": ["sender", "decision"],
                     "properties": {
                         "sender": {"type": "string", "description": "Their email address, like `sam@example.com`."},
                         "decision": {"type": "string", "enum": ["let_in", "turn_away"]},
-                        "reason": {"type": "string", "description": "Who decided and why, in a sentence. It's kept with the decision."}
+                        "reason": {"type": "string", "description": "Who decided and why, in a sentence, kept with the decision."}
                     }
                 }),
             )
