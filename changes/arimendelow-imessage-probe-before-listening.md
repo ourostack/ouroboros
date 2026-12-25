@@ -1,0 +1,1 @@
+- `ouro-v2 doctor --probe` and `ouro-v2 doctor --sense imessage` no longer say BlueBubbles posts to the iMessage sense while the sense is still starting. They now say it isn't listening yet and to ask again in a moment.
