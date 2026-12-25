@@ -15,12 +15,13 @@ use crate::proprioception::now_board::View;
 use crate::proprioception::peer_board::{Row, boards, is_agent};
 use ouro_core::redact::SecretRedactor;
 use ouro_core::{ContentBlock, Message, Role, Trust};
-use ouro_mind::bundle::desk_roots;
+use ouro_mind::bundle::DeskRoots;
 use ouro_mind::now::NEWS_PREFIX;
 use ouro_mind::now::ago;
 use ouro_mind::prompt::neutralize_turn_context_tags;
 use ouro_sense_host::friends::{BundleFriends, FriendDirectory, FriendRecord};
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::io;
 use std::path::{Path, PathBuf};
 
 /// Words that more than one card in this many uses say nothing about which card is meant.
@@ -84,6 +85,7 @@ struct Passage {
 /// The agent's open cards, read once for a turn.
 pub(crate) struct Desk {
     cards: Vec<Card>,
+    pub(super) open: OpenCards,
     /// Every card's folder by its id, finished ones too.
     folders: BTreeMap<String, PathBuf>,
     /// The peers' cards that are not on these desks, as they were when each last wrote.
@@ -93,6 +95,13 @@ pub(crate) struct Desk {
     pub(super) bundle_root: PathBuf,
     /// How many cards use each word.
     used_by: HashMap<String, usize>,
+}
+
+/// Only the agent's own cards, without peer boards, passages or logs.
+#[derive(Default)]
+pub(super) struct OpenCards {
+    pub updated: BTreeMap<String, Option<u64>>,
+    pub partial: bool,
 }
 
 /// A card on a peer's board.
@@ -186,23 +195,104 @@ pub(super) fn people(friends: &[FriendRecord]) -> Vec<String> {
 
 /// Every card on the bundle's desks, by `track/slug`.
 pub(super) fn cards_in(bundle_root: &Path) -> BTreeMap<String, PathBuf> {
-    let dirs = |dir: &Path| {
-        std::fs::read_dir(dir)
-            .into_iter()
-            .flatten()
-            .flatten()
-            .filter(|e| !e.file_name().to_string_lossy().starts_with(['_', '.']))
-            .map(|e| e.path())
-            .filter(|p| p.is_dir())
-            .collect::<Vec<_>>()
+    let mut folders = BTreeMap::new();
+    visit_folders(bundle_root, |id, dir| {
+        folders.insert(id, dir);
+    });
+    folders
+}
+
+/// Visit candidates in desk order, returning whether the listing was incomplete.
+fn visit_folders(bundle_root: &Path, mut visit: impl FnMut(String, PathBuf)) -> bool {
+    let DeskRoots { roots, mut partial } = DeskRoots::read(bundle_root);
+    let mut dirs = |dir: &Path, optional: bool| {
+        let mut found = Vec::new();
+        let entries = match std::fs::read_dir(dir) {
+            Ok(entries) => entries,
+            Err(e) => {
+                partial |= !optional || e.kind() != io::ErrorKind::NotFound;
+                return found;
+            }
+        };
+        for entry in entries {
+            let Ok(entry) = entry else {
+                partial = true;
+                continue;
+            };
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if name.starts_with(['_', '.']) {
+                continue;
+            }
+            let is_dir = entry.file_type().and_then(|kind| {
+                if kind.is_symlink() {
+                    std::fs::metadata(entry.path()).map(|m| m.is_dir())
+                } else {
+                    Ok(kind.is_dir())
+                }
+            });
+            match is_dir {
+                Ok(true) => found.push((name, entry.path())),
+                Ok(false) => {}
+                Err(_) => partial = true,
+            }
+        }
+        found
     };
-    let name = |p: &Path| Some(p.file_name()?.to_string_lossy().into_owned());
-    desk_roots(bundle_root)
-        .into_iter()
-        .flat_map(|(_, root)| dirs(&root))
-        .flat_map(|track| dirs(&track))
-        .filter_map(|dir| Some((format!("{}/{}", name(dir.parent()?)?, name(&dir)?), dir)))
-        .collect()
+    for (name, root) in roots {
+        for (track, path) in dirs(&root, name.is_none()) {
+            for (slug, dir) in dirs(&path, false) {
+                visit(format!("{track}/{slug}"), dir);
+            }
+        }
+    }
+    partial
+}
+
+impl OpenCards {
+    /// Share the turn's one read of each task.md with the topic lookup. A habit that only
+    /// needs the board doesn't have to build the search index.
+    pub(super) fn read(
+        root: &Path,
+        mut visit: impl FnMut(&str, &Path, &Page),
+    ) -> (Self, BTreeMap<String, PathBuf>) {
+        let mut open = Self::default();
+        let mut folders = BTreeMap::new();
+        let partial = visit_folders(root, |id, dir| {
+            // Like obligations::keeper, the first readable card owns this id, even if closed.
+            let std::collections::btree_map::Entry::Vacant(entry) = folders.entry(id) else {
+                return;
+            };
+            let raw = match std::fs::read_to_string(dir.join("task.md")) {
+                Ok(raw) => raw,
+                // A track may have ordinary folders alongside its cards.
+                Err(e) if e.kind() == io::ErrorKind::NotFound => return,
+                Err(_) => {
+                    open.partial = true;
+                    return;
+                }
+            };
+            let entry = entry.insert_entry(dir);
+            let Some(page) = Page::parse(&raw) else {
+                open.partial = true;
+                return;
+            };
+            let id = entry.key();
+            match page.field("status").as_deref() {
+                Some(status) if closed(status) => return,
+                Some("paused") => {}
+                None | Some("") => open.partial = true,
+                Some(_) => {
+                    let updated = page
+                        .field("updated")
+                        .and_then(|at| ouro_arc::parse_iso8601_utc_ms(&at).ok());
+                    open.updated.insert(id.clone(), updated);
+                }
+            }
+            visit(id, entry.get(), &page);
+        });
+        open.partial |= partial;
+        (open, folders)
+    }
 }
 
 /// The longest thing `line` quotes one of `people` saying: their name, then, in the same
@@ -318,16 +408,11 @@ pub(super) fn plain(text: &str) -> String {
 }
 
 impl Card {
-    /// The card in `dir`, unless it is finished or has none.
-    fn read(id: &str, dir: &Path, people: &[String]) -> Option<Self> {
-        let page = Page::read(dir)?;
-        if page.closed().is_some() {
-            return None;
-        }
+    fn own(id: &str, dir: &Path, page: &Page, people: &[String]) -> Self {
         let title = &page.field("title").unwrap_or_default();
         let log = std::fs::read_to_string(dir.join("log.md")).unwrap_or_default();
         let lines = page.body.lines().chain(log.lines().rev());
-        Some(Self::of("your", id, title, lines, people))
+        Self::of("your", id, title, lines, people)
     }
 
     /// A peer's open card, by what its board says of it.
@@ -377,7 +462,12 @@ impl Desk {
     pub(crate) fn seen_by(view: &View<'_>, now_ms: u64) -> Option<Self> {
         view.whole.then(|| {
             let people = people(&BundleFriends::new(view.bundle_root).records());
-            let folders = cards_in(view.bundle_root);
+            let mut cards = Vec::new();
+            let (open, folders) = OpenCards::read(view.bundle_root, |id, dir, page| {
+                cards.push(Card::own(id, dir, page, &people));
+            });
+            // Keep the topic lookup's tie-break independent of directory listing order.
+            cards.sort_by(|a, b| a.id.cmp(&b.id));
             let mut peers = Vec::new();
             let mut taught = Vec::new();
             for board in boards(view) {
@@ -401,33 +491,21 @@ impl Desk {
                         }),
                 );
             }
+            cards.extend(peers.iter().filter_map(|t| Card::theirs(t, &people)));
+            let mut used_by = HashMap::new();
+            for word in cards.iter().flat_map(|c| c.uses.keys()) {
+                *used_by.entry(word.clone()).or_insert(0) += 1;
+            }
             Self {
+                cards,
+                open,
+                folders,
+                peers,
                 taught,
                 bundle_root: view.bundle_root.to_path_buf(),
-                ..Self::of(folders, peers, &people)
+                used_by,
             }
         })
-    }
-
-    /// `people` are the names whose words count.
-    fn of(folders: BTreeMap<String, PathBuf>, peers: Vec<Theirs>, people: &[String]) -> Self {
-        let own = folders
-            .iter()
-            .filter_map(|(id, dir)| Card::read(id, dir, people));
-        let theirs = peers.iter().filter_map(|t| Card::theirs(t, people));
-        let cards: Vec<Card> = own.chain(theirs).collect();
-        let mut used_by = HashMap::new();
-        for word in cards.iter().flat_map(|c| c.uses.keys()) {
-            *used_by.entry(word.clone()).or_insert(0) += 1;
-        }
-        Self {
-            cards,
-            folders,
-            peers,
-            taught: Vec::new(),
-            bundle_root: PathBuf::new(),
-            used_by,
-        }
     }
 
     /// How much `word` says about which card is meant: more the fewer cards use it, up to 1 for a
@@ -625,7 +703,73 @@ impl Desk {
 
 #[cfg(test)]
 mod tests {
-    use super::Page;
+    use super::{OpenCards, Page};
+    use serde_json::json;
+    use std::fs;
+
+    #[test]
+    fn the_first_readable_card_decides_even_when_paused_or_finished() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let config = json!({"desks": {"other": root.join("other")}});
+        fs::write(root.join("agent.json"), config.to_string()).unwrap();
+        for (slug, first, later) in [
+            ("paused", "paused", "processing"),
+            ("done", "done", "processing"),
+            ("cancelled", "cancelled", "processing"),
+            ("open", "blocked", "done"),
+            ("fallback", "unreadable", "processing"),
+            ("unknown", "malformed", "processing"),
+        ] {
+            for (desk, status) in [("desk", first), ("other", later)] {
+                let dir = root.join(desk).join("site").join(slug);
+                fs::create_dir_all(&dir).unwrap();
+                let file = dir.join("task.md");
+                if status == "unreadable" {
+                    fs::create_dir(file).unwrap();
+                } else if status == "malformed" {
+                    fs::write(file, "no frontmatter").unwrap();
+                } else {
+                    fs::write(file, format!("---\nstatus: {status}\n---\n")).unwrap();
+                }
+            }
+        }
+        let (open, folders) = OpenCards::read(root, |_, _, _| {});
+        let ids: Vec<_> = open.updated.keys().map(String::as_str).collect();
+        assert_eq!(ids, ["site/fallback", "site/open"]);
+        assert!(open.partial);
+        assert_eq!(folders["site/paused"], root.join("desk/site/paused"));
+        assert_eq!(folders["site/fallback"], root.join("other/site/fallback"));
+    }
+
+    #[test]
+    fn unreadable_config_and_invalid_roots_leave_a_partial_desk() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let config = root.join("agent.json");
+        let read = || OpenCards::read(root, |_, _, _| {}).0;
+        assert!(read().partial);
+        for bad in [
+            "{",
+            "[]",
+            "null",
+            r#"{"desks":null}"#,
+            r#"{"desks":{"bad":""}}"#,
+            r#"{"desks":{"bad":"~other"}}"#,
+        ] {
+            fs::write(&config, bad).unwrap();
+            assert!(read().partial, "{bad}");
+        }
+        fs::write(&config, "{}").unwrap();
+        assert!(!read().partial);
+        let dir = root.join("team/site/launch");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("task.md"), "---\nstatus: processing\n---\n").unwrap();
+        let mixed = json!({"desks": {"ok": root.join("team"), "bad": 1}});
+        fs::write(config, mixed.to_string()).unwrap();
+        let open = read();
+        assert!(open.partial && open.updated.contains_key("site/launch"));
+    }
 
     #[test]
     fn a_field_reads_as_its_author_wrote_it() {

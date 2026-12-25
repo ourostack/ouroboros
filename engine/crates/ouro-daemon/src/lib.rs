@@ -4300,7 +4300,7 @@ impl Daemon {
         req.trust = trust;
         req.transport = Some("subagent".into());
         // A sub-agent works on its parent's task; the parent's turn carries the board.
-        let evidence = self.turn_evidence(&req, false);
+        let evidence = self.turn_evidence(&req);
         let cfg = self.subagent_turn_config(&req, &model_name, &evidence);
         let allowed_tools: Vec<String> = shared
             .base_tools
@@ -5095,7 +5095,7 @@ impl Daemon {
     /// its record id ([`build_friend_context`]). Nothing is added for a turn with no
     /// bound friend or when nothing is known about them. It rides on the turn's user message,
     /// never in `system`.
-    fn turn_evidence(&self, req: &TurnRequest, board: bool) -> String {
+    fn turn_evidence(&self, req: &TurnRequest) -> String {
         let mut evidence = self.volatile_context(req);
         let opened_arc;
         let arc_ref = match self.state.get() {
@@ -5135,12 +5135,6 @@ impl Daemon {
             let now_ms = self.clock.now_ms();
             let limits = proprioception::limits::told(&view, &evidence, now_ms, &self.redactor);
             push_line(&mut evidence, &limits.unwrap_or_default());
-            if !board {
-                return evidence;
-            }
-            for text in proprioception::inner::shared_now(&view, None, now_ms) {
-                push_line(&mut evidence, &self.redactor.redact(&text));
-            }
         }
         evidence
     }
@@ -5905,9 +5899,21 @@ impl Daemon {
         let mut evidence = if private_notice {
             self.volatile_context(req)
         } else {
-            self.turn_evidence(req, !req.inner_habit())
+            self.turn_evidence(req)
         };
-        let inner_model = req.inner_habit().then_some(model);
+        let view = self.view(req, &shared.arc, &req.session);
+        let now_ms = self.clock.now_ms();
+        // The board and the topic lookup share one reading of the desk for the whole turn.
+        let desk = (!private_notice && req.transport.as_deref() != Some("subagent"))
+            .then(|| Desk::seen_by(&view, now_ms))
+            .flatten();
+        let inner_model = (!private_notice && req.inner_habit()).then_some(model);
+        if !private_notice
+            && inner_model.is_none()
+            && let Some(text) = view.board(now_ms, desk.as_ref()).render()
+        {
+            push_line(&mut evidence, &self.redactor.redact(&text));
+        }
         let rest = Arc::new(rest::Rest::new(
             self,
             shared.arc.clone(),
@@ -5987,15 +5993,6 @@ impl Daemon {
             Some((_, ask)) => Message::user_text(ask),
             None => self.build_user_message(req),
         };
-        // What the agent's desk already says about this, read once for the whole turn.
-        let desk = (!private_notice && req.transport.as_deref() != Some("subagent"))
-            .then(|| {
-                Desk::seen_by(
-                    &self.view(req, &shared.arc, &req.session),
-                    self.clock.now_ms(),
-                )
-            })
-            .flatten();
         let topic = Topic::opening(&user_message, &history);
         let related = desk
             .as_ref()
@@ -6021,10 +6018,12 @@ impl Daemon {
         // Only an admitted habit consumes a reading. A blocked turn or approval replay
         // must not advance the baseline or claim to have shown a notice.
         if let Some(provider) = inner_model {
-            let view = self.view(req, &shared.arc, &req.session);
-            for text in
-                proprioception::inner::shared_now(&view, Some(provider), self.clock.now_ms())
-            {
+            for text in proprioception::inner::with_desk(
+                &view,
+                Some(provider),
+                self.clock.now_ms(),
+                desk.as_ref(),
+            ) {
                 push_line(&mut evidence, &self.redactor.redact(&text));
             }
         }
@@ -6555,7 +6554,7 @@ impl Daemon {
             Err(err) => return early_err(err),
         };
         // The turn goes on under the board it started with; what came since is its news.
-        let mut evidence = self.turn_evidence(req, false);
+        let mut evidence = self.turn_evidence(req);
         let checkpoint = match shared.arc.get(&answer.checkpoint_id) {
             Ok(checkpoint) => checkpoint,
             Err(error) => return early_err(TurnError::Approval(error).into()),

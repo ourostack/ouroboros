@@ -4475,12 +4475,15 @@ fn the_board_counts_a_watch_on_the_other_machine_and_names_one_that_names_no_car
     let w = World::new();
     let (first, second) = (w.start("mini"), w.start("studio"));
     let up = [&first, &second];
-    for card in ["film", "launch"] {
+    for card in ["film", "launch", "sound"] {
         let id = format!("site/{card}-day");
         for machine in ["mini", "studio"] {
             let dir = w.root(machine).join("desk").join(&id);
             std::fs::create_dir_all(&dir).unwrap();
             std::fs::write(dir.join("task.md"), "---\nstatus: processing\n---\n").unwrap();
+        }
+        if card == "sound" {
+            continue;
         }
         let ask = json!({"status": "asked", "words": card, "keptBy": id,
             "createdAt": "2026-12-20T10:00:00Z", "origin": {"friendId": "friend-owner"}});
@@ -4505,19 +4508,20 @@ fn the_board_counts_a_watch_on_the_other_machine_and_names_one_that_names_no_car
     };
     let seen = board();
     assert!(
-        seen.contains(idle) && seen.contains("site/film-day; site/launch-day"),
+        seen.contains(idle) && seen.contains("site/film-day (last update unknown); site/launch-day (last update unknown); site/sound-day"),
         "{seen}"
     );
 
     let named = json!({"command": "sleep 600", "wake_on": "exit",
-        "prompt": "The film lane ended. Read card site/film-day."});
+        "prompt": "The film lane ended. Read site/film-day and site/sound-day."});
     let lanes = json!({"command": "sleep 601", "wake_on": "line", "match": "ACT",
         "max_wakes": 100, "prompt": "A lane needs a move."});
     let ids = [watch(named), watch(lanes)];
     let seen = board();
     assert!(!seen.contains(idle), "{seen}");
+    assert_eq!(seen.matches("site/sound-day").count(), 1, "{seen}");
     for line in [
-        "- on site/film-day (\"on mini: The film lane ended. Read card site/film-day.\" wakes me)",
+        "- on site/film-day (\"on mini: The film lane ended. Read site/film-day and site/sound-day.\" wakes me)",
         "these watches name no card and may cover some: \"on mini: A lane needs a move.\". Look before starting one: site/launch-day",
     ] {
         assert!(seen.contains(line), "{seen}");

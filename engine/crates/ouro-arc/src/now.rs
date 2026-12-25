@@ -440,6 +440,19 @@ impl ArcStore {
         })
     }
 
+    /// Named lanes a task could refer to. Read only the key index, not the turn journal or
+    /// the history bodies, even when there is no open ask to bound a journal lookup.
+    pub fn named_history_ids(&self) -> Result<Vec<String>> {
+        self.read_transaction(|tx| {
+            let mut stmt = tx.conn().prepare(
+                "SELECT substr(key, length('session_history:') + 1) AS session
+                 FROM runtime_blobs WHERE key GLOB 'session_history:?*' AND session NOT LIKE '%:%'",
+            )?;
+            let rows = stmt.query_map([], |r| r.get(0))?;
+            Ok(rows.collect::<rusqlite::Result<_>>()?)
+        })
+    }
+
     /// The newest board each A2A peer sent with a message.
     pub fn peer_boards(&self) -> Result<Vec<PeerBoard>> {
         self.read_transaction(|tx| {

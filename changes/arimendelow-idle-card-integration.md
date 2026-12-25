@@ -1,0 +1,1 @@
+The full now board keeps the details of each ask and shows up to four other open cards with nothing visible to wake the agent. It skips paused cards, shows the oldest first with their ages, counts the rest and says when it couldn't check.
