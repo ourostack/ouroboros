@@ -1071,6 +1071,7 @@ mod observation_tests {
             sense: "imessage".into(),
             conversation_id: "club".into(),
             message_id: Some("one".into()),
+            in_reply_to: None,
         });
         let mut report = crate::report("event", "completed", "NO_REPLY");
         assert!(!observe_answer(&req, &report));

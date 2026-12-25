@@ -492,6 +492,7 @@ fn ask(id: &str, question: &str) -> TurnRequest {
         sense: "imessage".into(),
         conversation_id: CHAT.into(),
         message_id: Some(id.into()),
+        in_reply_to: None,
     });
     req
 }

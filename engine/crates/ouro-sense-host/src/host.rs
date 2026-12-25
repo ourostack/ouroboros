@@ -195,6 +195,9 @@ fn spoken(mime: &str) -> Option<&'static str> {
 /// The `transport_meta` key a burst's opening message keeps the id of its newest one under.
 const NEWEST_META: &str = "newest_message_id";
 
+/// The key that marks a burst not all written in one place: its messages answer different ones.
+const APART_META: &str = "written_apart";
+
 /// The message ids in the headings (`Host::heading`) of a turn's text, and its other lines:
 /// what the person wrote.
 pub fn split_headings(text: &str) -> (Vec<String>, String) {
@@ -2148,6 +2151,7 @@ impl Host {
             // A replay gathers them again, for the turn's saved steps may already hold them all.
             let _ = self.inner.store.join_turn(&job.key, &next.key, self.now());
             let (into, from) = (&mut job.params, next.params);
+            let apart = reply_target(into) != reply_target(&from);
             let heading = self.heading(&from, true);
             let heading = heading.map(|text| ContentBlock::Text { text });
             into.content_blocks.extend(heading);
@@ -2161,6 +2165,9 @@ impl Host {
             else {
                 continue;
             };
+            if apart {
+                meta.insert(APART_META.into(), json!(true));
+            }
             // Its newest message is the one to react to.
             if let Some(id) = newer.remove("message_id") {
                 meta.insert(NEWEST_META.into(), id);
@@ -2768,12 +2775,15 @@ impl Host {
     fn reply_to(&self, job: &Job, session_id: &str) -> Option<ReplyTo> {
         let (sense, p) = (&job.sense_id, &job.params);
         let sent_to = conv_key(&self.unprompted_transport(sense), &p.conversation_id);
+        let message_id = [NEWEST_META, "message_id"]
+            .iter()
+            .find_map(|key| p.transport_meta.get(*key).and_then(id_text));
+        let threaded = p.transport_meta[APART_META] != true && reply_target(p).is_some();
         (session_id == sent_to).then(|| ReplyTo {
             sense: sense.clone(),
             conversation_id: p.conversation_id.clone(),
-            message_id: [NEWEST_META, "message_id"]
-                .iter()
-                .find_map(|key| p.transport_meta.get(*key).and_then(id_text)),
+            in_reply_to: message_id.clone().filter(|_| threaded),
+            message_id,
         })
     }
 
@@ -3121,6 +3131,7 @@ impl Host {
             sense: ctx.job.sense_id.clone(),
             conversation_id: ctx.job.params.conversation_id.clone(),
             message_id: None,
+            in_reply_to: None,
         };
         let runner = &self.inner.runner;
         (runner.already_sent(&ctx.session_id, &ctx.origin.key, &to)).unwrap_or(false)

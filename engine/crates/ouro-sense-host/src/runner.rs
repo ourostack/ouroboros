@@ -56,6 +56,9 @@ pub struct ReplyTo {
     /// The platform id of the message the turn answers (the sense's `transport_meta.message_id`),
     /// which `in_reply_to` takes to answer it inline.
     pub message_id: Option<String>,
+    /// That id again when all the turn opens with was written in one reply thread. Otherwise
+    /// `None`: an id would start a thread, or answer someone in another's.
+    pub in_reply_to: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

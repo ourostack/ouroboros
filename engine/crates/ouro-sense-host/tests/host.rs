@@ -1703,6 +1703,7 @@ fn a_turn_gets_the_send_message_address_only_when_a_send_there_lands_in_its_sess
         sense: "chat".into(),
         conversation_id: "c1".into(),
         message_id: Some("42".into()),
+        in_reply_to: None,
     };
     assert_eq!(*seen.lock().unwrap(), vec![Some(plain), None, None]);
     client.shutdown();
