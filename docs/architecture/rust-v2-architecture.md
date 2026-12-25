@@ -168,7 +168,7 @@ Every inbound turn and tool call is governed by a host-owned 4-tier trust lattic
 |---|---|---|---|---|---|
 | **Public Read / Introspection** | `desk_search`, `sense_status`, `list_skills` | Allow | Allow | Allow | Allow |
 | **Sensitive DB Read** | `arc_query` (`SQLITE_OPEN_READ_ONLY` + `query_only`) | Allow (redacted) | Allow (redacted) | **Deny** | **Deny** |
-| **Local Write / Outreach / Web** | `desk_record_write`, `friend_note_write`, `track_promise`, `report_friction`, `resolve_friction`, `chat_history`, `send_message`, `fetch_url` (SSRF-hardened), `mcp__*` | Allow | Allow | **Deny** | **Deny** |
+| **Local Write / Outreach / Web** | `desk_record_write`, `friend_note_write`, `track_promise`, `report_friction`, `resolve_friction`, `chat_history`, `send_message`, `fetch_url` (SSRF-hardened; a private address the call names opens for Family only), `mcp__*` | Allow | Allow | **Deny** | **Deny** |
 | **Consequential (No Confirm)** | `shell` (OS-sandboxed below Family), unconfirmed `destructiveHint` MCP tools | Allow | Allow | **Deny** | **Deny** |
 | **Consequential (Confirm)** | Tools with `Effect::Consequential, confirm: true` (or `requireApproval: true` MCP) | **Digest-bound approval** (or standing grant) | **Digest-bound approval** (or standing grant) | **Deny** | **Deny** |
 

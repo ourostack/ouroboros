@@ -4,7 +4,9 @@
 //! Security properties:
 //! - Requires `Trust::Friend` or `Trust::Family` (refuses `Stranger` and `Acquaintance`).
 //! - Permits only `http://` and `https://` URLs with no embedded userinfo.
-//! - Resolves DNS upfront, refuses any loopback, RFC1918 private, link-local/cloud-metadata,
+//! - Opens an address on the agent's own network only when a `Trust::Family` call names its host: no
+//!   page can redirect to another one.
+//! - Otherwise resolves DNS upfront, refuses any loopback, RFC1918 private, link-local/cloud-metadata,
 //!   CGNAT, ULA, unspecified, multicast, broadcast, documentation, benchmarking, IPv4-mapped
 //!   IPv6, or NAT64 address, and pins the validated `SocketAddr` list via `ureq::Resolver` on
 //!   every hop to eliminate DNS-rebinding TOCTOU.
@@ -15,7 +17,7 @@ use crate::amazon;
 use ouro_core::{Effect, ToolCall, ToolContext, ToolDescriptor, ToolExecutor, ToolOutcome, Trust};
 use serde_json::{Value, json};
 use std::io::Read;
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, ToSocketAddrs};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::time::{Duration, Instant};
 use url::{Host, Url};
 
@@ -105,7 +107,7 @@ impl WebTools {
         DEFAULT_YOUTUBE_ORIGIN
     }
 
-    fn fetch_url(&self, input: &Value) -> Result<String, String> {
+    fn fetch_url(&self, input: &Value, trust: Trust) -> Result<String, String> {
         let raw_url = input
             .get("url")
             .and_then(Value::as_str)
@@ -152,9 +154,19 @@ impl WebTools {
             ("Accept-Language", "en-US,en;q=0.9"),
             ("Accept-Encoding", "identity"),
         ];
-        let body = self.http_get(parsed.as_str(), &headers, deadline)?;
+        // Family can open a private address from the shell already.
+        let family = trust == Trust::Family;
+        let body = self.http_get(parsed.as_str(), &headers, deadline, family)?;
+        let at_home = body.private.map(|ip| {
+            let host = parsed.host_str().unwrap_or_default();
+            format!("[`{host}` is at {ip}, not a public address]")
+        });
+        let with_note = |said: String| match &at_home {
+            Some(note) => format!("{said}\n{note}"),
+            None => said,
+        };
         if body.status == 204 {
-            return Ok("(no content: HTTP 204)".into());
+            return Ok(with_note("(no content: HTTP 204)".into()));
         }
         let mime = body
             .content_type
@@ -171,7 +183,9 @@ impl WebTools {
             || mime == "application/xml"
             || mime.ends_with("+xml");
         if !is_text {
-            return Ok(format!("[content type `{mime}`; binary content not shown]"));
+            return Ok(with_note(format!(
+                "[content type `{mime}`; binary content not shown]"
+            )));
         }
         let decoded = String::from_utf8_lossy(&body.bytes);
         if is_html && amazon::is_captcha(&decoded) {
@@ -189,6 +203,7 @@ impl WebTools {
         if body.truncated {
             notes.push(format!("[download truncated at {} bytes]", self.max_bytes));
         }
+        notes.extend(at_home);
         Ok(paginate_chars(&text, offset, max_chars, &notes))
     }
 
@@ -197,11 +212,34 @@ impl WebTools {
         start_url: &str,
         headers: &[(&str, &str)],
         deadline: Instant,
+        family: bool,
     ) -> Result<HttpBody, String> {
         let mut current = start_url.to_string();
+        // The host the call named, when it has a private address, and where it was then.
+        let mut home: Option<(String, IpAddr, Vec<SocketAddr>)> = None;
         for hop in 0..=self.max_redirects {
             let remaining = remaining_timeout(deadline)?;
-            let (parsed, pinned_addrs) = validate_and_resolve(&current, self.allow_loopback())?;
+            let parsed = parse_and_check_url_syntax(&current)?;
+            let host = parsed.host_str().unwrap_or_default().to_string();
+            let (private, pinned_addrs) = if let Some((named, ip, addrs)) = &home
+                && *named == host
+            {
+                let port = parsed.port_or_known_default().unwrap_or_default();
+                let addrs = addrs.iter().map(|a| SocketAddr::new(a.ip(), port));
+                (Some(*ip), addrs.collect())
+            } else if family && hop == 0 {
+                let addrs = resolve(&parsed)?;
+                let ip = private_ip(&addrs, self.allow_loopback());
+                home = ip.map(|ip| (host, ip, addrs.clone()));
+                (ip, addrs)
+            } else {
+                let found = validate_and_resolve(&current, self.allow_loopback());
+                let (_, addrs) = found.map_err(|e| match hop {
+                    0 => e,
+                    _ => format!("the page redirects to {current}: {e}"),
+                })?;
+                (None, addrs)
+            };
             let agent = ureq::AgentBuilder::new()
                 .resolver(PinnedResolver {
                     addrs: pinned_addrs,
@@ -241,7 +279,8 @@ impl WebTools {
                 current = next.into();
                 continue;
             }
-            return read_response_body(resp, parsed, self.max_bytes);
+            let body = read_response_body(resp, parsed, self.max_bytes)?;
+            return Ok(HttpBody { private, ..body });
         }
         Err(format!(
             "too many redirects (exceeded limit of {})",
@@ -307,7 +346,7 @@ impl WebTools {
         let mut watch_tracks = Vec::new();
         let mut api_key: Option<String> = None;
 
-        if let Ok(watch_resp) = self.http_get(&watch_url, &watch_headers, deadline) {
+        if let Ok(watch_resp) = self.http_get(&watch_url, &watch_headers, deadline, false) {
             let html = String::from_utf8_lossy(&watch_resp.bytes);
             api_key = extract_innertube_api_key(&html);
             if let Some(player) = extract_yt_initial_player_response(&html) {
@@ -347,7 +386,7 @@ impl WebTools {
             let oembed_url = format!(
                 "{origin}/oembed?url=https%3A%2F%2Fwww.youtube.com%2Fwatch%3Fv%3D{video_id}&format=json"
             );
-            if let Ok(resp) = self.http_get(&oembed_url, &watch_headers, deadline)
+            if let Ok(resp) = self.http_get(&oembed_url, &watch_headers, deadline, false)
                 && let Ok(val) = serde_json::from_slice::<Value>(&resp.bytes)
             {
                 if meta.title.is_none() {
@@ -381,7 +420,7 @@ impl WebTools {
                     ("Accept-Language", "en-US,en;q=0.9"),
                     ("Accept-Encoding", "identity"),
                 ];
-                if let Ok(cap_resp) = self.http_get(&cap_url, &cap_headers, deadline) {
+                if let Ok(cap_resp) = self.http_get(&cap_url, &cap_headers, deadline, false) {
                     let xml = String::from_utf8_lossy(&cap_resp.bytes);
                     let parsed_segments = parse_youtube_caption_xml(&xml);
                     if !parsed_segments.is_empty() {
@@ -451,14 +490,14 @@ impl ToolExecutor for WebTools {
         vec![
             ToolDescriptor::new(
                 "fetch_url",
-                "Fetch a public web page as readable text, an Amazon product's prices, stock, delivery and details, or a YouTube video's metadata and timestamped transcript. offset and max_chars (default 24000, at most 60000) page through it. Private and loopback addresses are refused; downloads stop at 2 MiB and 20 s.",
+                "Fetch a public web page as readable text, an Amazon product's prices, stock, delivery and details, or a YouTube video's metadata and timestamped transcript. offset and max_chars (default 24000, at most 60000) page through it. A private or loopback address needs Family trust; downloads stop at 2 MiB and 20 s.",
                 json!({
                     "type": "object",
                     "required": ["url"],
                     "properties": {
                         "url": {
                             "type": "string",
-                            "description": "Public http:// or https:// URL to fetch (web page or YouTube video URL)."
+                            "description": "http:// or https:// URL to fetch (web page or YouTube video URL)."
                         },
                         "offset": {
                             "type": "integer",
@@ -488,7 +527,7 @@ impl ToolExecutor for WebTools {
                 ctx.trust
             ));
         }
-        match self.fetch_url(&call.input) {
+        match self.fetch_url(&call.input, ctx.trust) {
             Ok(text) => ToolOutcome::ok(text),
             Err(err) => ToolOutcome::error(err),
         }
@@ -500,6 +539,8 @@ pub(crate) struct HttpBody {
     pub(crate) content_type: String,
     pub(crate) bytes: Vec<u8>,
     pub(crate) truncated: bool,
+    /// The address it came from, when that is a private one the call named.
+    pub(crate) private: Option<IpAddr>,
 }
 
 pub(crate) fn read_response_body(
@@ -518,6 +559,7 @@ pub(crate) fn read_response_body(
             content_type,
             bytes: Vec::new(),
             truncated: false,
+            private: None,
         });
     }
     let mut bytes = Vec::new();
@@ -535,6 +577,7 @@ pub(crate) fn read_response_body(
         content_type,
         bytes,
         truncated,
+        private: None,
     })
 }
 
@@ -653,65 +696,48 @@ pub(crate) fn parse_and_check_url_syntax(raw_url: &str) -> Result<Url, String> {
     Ok(parsed)
 }
 
+/// Where `parsed` leads, whatever network that is on.
+fn resolve(parsed: &Url) -> Result<Vec<SocketAddr>, String> {
+    let host = parsed.host_str().unwrap_or_default();
+    let addrs = parsed
+        .socket_addrs(|| None)
+        .map_err(|e| format!("DNS resolution failed for `{host}`: {e}"))?;
+    if addrs.is_empty() {
+        return Err(format!("DNS resolution returned no addresses for `{host}`"));
+    }
+    Ok(addrs)
+}
+
+/// The first of `addrs` that is not on the public internet.
+fn private_ip(addrs: &[SocketAddr], allow_loopback: bool) -> Option<IpAddr> {
+    let mut ips = addrs.iter().map(SocketAddr::ip);
+    ips.find(|ip| !ip_allowed(*ip, allow_loopback))
+}
+
 pub(crate) fn validate_and_resolve(
     raw_url: &str,
     allow_loopback: bool,
 ) -> Result<(Url, Vec<SocketAddr>), String> {
     let parsed = parse_and_check_url_syntax(raw_url)?;
-    let port = parsed
-        .port_or_known_default()
-        .ok_or_else(|| "invalid URL: missing port".to_string())?;
-    match parsed.host() {
-        Some(Host::Ipv4(v4)) => {
-            let ip = IpAddr::V4(v4);
-            if !ip_allowed(ip, allow_loopback) {
-                return Err(format!(
-                    "refused: `{v4}` is a private, local, or non-routable address"
-                ));
-            }
-            Ok((parsed, vec![SocketAddr::new(ip, port)]))
+    if let Some(Host::Domain(domain)) = parsed.host() {
+        let lower = domain.trim_end_matches('.').to_ascii_lowercase();
+        if !allow_loopback
+            && (lower == "localhost"
+                || lower.ends_with(".localhost")
+                || lower.ends_with(".internal")
+                || lower.ends_with(".local"))
+        {
+            return Err(format!("refused: `{domain}` is a local or internal host"));
         }
-        Some(Host::Ipv6(v6)) => {
-            let ip = IpAddr::V6(v6);
-            if !ip_allowed(ip, allow_loopback) {
-                return Err(format!(
-                    "refused: `{v6}` is a private, local, or non-routable address"
-                ));
-            }
-            Ok((parsed, vec![SocketAddr::new(ip, port)]))
-        }
-        Some(Host::Domain(domain)) => {
-            let lower = domain.trim_end_matches('.').to_ascii_lowercase();
-            if !allow_loopback
-                && (lower == "localhost"
-                    || lower.ends_with(".localhost")
-                    || lower == "metadata.google.internal"
-                    || lower.ends_with(".internal")
-                    || lower.ends_with(".local"))
-            {
-                return Err(format!("refused: `{domain}` is a local or internal host"));
-            }
-            let addrs: Vec<SocketAddr> = (domain, port)
-                .to_socket_addrs()
-                .map_err(|e| format!("DNS resolution failed for `{domain}`: {e}"))?
-                .collect();
-            if addrs.is_empty() {
-                return Err(format!(
-                    "DNS resolution returned no addresses for `{domain}`"
-                ));
-            }
-            for addr in &addrs {
-                if !ip_allowed(addr.ip(), allow_loopback) {
-                    return Err(format!(
-                        "refused: `{domain}` resolves to private or non-routable address {}",
-                        addr.ip()
-                    ));
-                }
-            }
-            Ok((parsed, addrs))
-        }
-        None => Err("invalid URL: missing host".into()),
     }
+    let addrs = resolve(&parsed)?;
+    if let Some(ip) = private_ip(&addrs, allow_loopback) {
+        return Err(format!(
+            "refused: `{}` is at {ip}, a private, local, or non-routable address",
+            parsed.host_str().unwrap_or_default()
+        ));
+    }
+    Ok((parsed, addrs))
 }
 
 // ---- Pagination -------------------------------------------------------------------------------
@@ -1540,7 +1566,7 @@ mod tests {
             "http://[64:ff9b:1::1]/",
         ];
         for url in blocked {
-            let out = call(&tools, Trust::Family, json!({"url": url}));
+            let out = call(&tools, Trust::Friend, json!({"url": url}));
             assert!(out.is_error, "URL should have been refused: {url}");
             assert!(
                 out.content.contains("refused"),
@@ -1554,6 +1580,46 @@ mod tests {
         assert!(!is_forbidden_ip(
             "2606:2800:220:1:248:1893:25c8:1946".parse().unwrap()
         ));
+    }
+
+    #[test]
+    fn family_opens_an_address_on_its_own_network() {
+        let (base, handle) = spawn_mock_http(
+            |_, path, _| match path {
+                "/" => MockResponse::redirect("/login"),
+                _ => MockResponse::ok("text/plain", "router"),
+            },
+            2,
+        );
+        let tools = WebTools::new();
+        let out = call(&tools, Trust::Family, json!({"url": base}));
+        assert!(!out.is_error, "{}", out.content);
+        assert!(out.content.contains("router"), "{}", out.content);
+        assert!(
+            out.content.contains("not a public address"),
+            "{}",
+            out.content
+        );
+        handle.join().unwrap();
+
+        // The host it named opens; another private one its page leads to doesn't.
+        let (base, handle) = spawn_mock_http(
+            |_, _, _| MockResponse::redirect("http://10.0.0.1/secret"),
+            1,
+        );
+        let out = call(&tools, Trust::Family, json!({"url": base}));
+        assert!(out.is_error, "{}", out.content);
+        assert!(
+            out.content
+                .contains("redirects to http://10.0.0.1/secret: refused"),
+            "{}",
+            out.content
+        );
+        handle.join().unwrap();
+        for url in ["file:///etc/passwd", "https://user:pass@10.0.0.1/"] {
+            let out = call(&tools, Trust::Family, json!({"url": url}));
+            assert!(out.is_error && out.content.contains("refused"), "{url}");
+        }
     }
 
     #[test]
@@ -1573,7 +1639,7 @@ mod tests {
         for path in ["/to-meta", "/to-rfc1918", "/to-file"] {
             let out = call(
                 &tools,
-                Trust::Friend,
+                Trust::Family,
                 json!({"url": format!("{base}{path}")}),
             );
             assert!(out.is_error, "redirect {path} must fail");

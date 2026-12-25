@@ -308,18 +308,21 @@ fn fetch_url_is_registered_trust_gated_and_ssrf_hardened() {
         );
     }
 
-    for high_trust in [Trust::Friend, Trust::Family] {
+    // Nothing listens on port 1: Family's call goes out and fails, Friend's never leaves.
+    for (trust, expected) in [
+        (
+            Trust::Friend,
+            "refused: `127.0.0.1` is at 127.0.0.1, a private",
+        ),
+        (Trust::Family, "request failed for http://127.0.0.1:1/"),
+    ] {
         let mut req = TurnRequest::new(
-            &format!("fetch-ssrf-{high_trust:?}"),
-            r#"/tool fetch_url {"url":"http://169.254.169.254/latest/meta-data/"}"#,
+            &format!("fetch-ssrf-{trust:?}"),
+            r#"/tool fetch_url {"url":"http://127.0.0.1:1/"}"#,
         );
-        req.trust = high_trust;
+        req.trust = trust;
         let turn = daemon.run_turn_arc(&req, Arc::clone(&model)).unwrap();
-        assert!(
-            turn.text.contains("refused") && turn.text.contains("169.254.169.254"),
-            "expected fetch_url to pass trust gate and enforce SSRF for {high_trust:?}, got: {}",
-            turn.text
-        );
+        assert!(turn.text.contains(expected), "{trust:?}: {}", turn.text);
     }
 }
 
