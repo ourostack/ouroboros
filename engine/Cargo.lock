@@ -1671,6 +1671,7 @@ dependencies = [
  "miniz_oxide",
  "ouro-chat-sense",
  "ouro-sense-sdk",
+ "rusqlite",
  "serde",
  "serde_json",
  "sha2 0.10.9",

@@ -346,6 +346,15 @@ fn a_server_that_refuses_formatting_still_delivers_the_words_once() {
     let (handler, calls) = bluebubbles(json!([]), 500);
     assert!(handler.outbound(message(chat, "**Yes**")).is_err());
     assert_eq!(sent(&calls).len(), 1);
+    let retry = handler
+        .recover_outbound(message(chat, "**Yes**"))
+        .unwrap_err();
+    assert_eq!(retry.code, ouro_sense_sdk::code::UNCONFIRMED);
+    assert_eq!(
+        sent(&calls).len(),
+        1,
+        "an HTTP 500 alone cannot justify a second post"
+    );
 }
 
 #[test]
