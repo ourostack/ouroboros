@@ -4690,7 +4690,7 @@ impl Host {
         Some((message_id, now.saturating_sub(at)))
     }
 
-    /// A tapback only targets the host-bound message, never a destination from tool input.
+    /// A tapback only reaches the turn's own chat, never one from tool input.
     /// Never retry an unconfirmed reaction: some transports toggle it on a second call.
     pub fn react_to_message(&self, to: &ReplyTo, name: &str, inbound: &str) -> Result<(), String> {
         let target = to

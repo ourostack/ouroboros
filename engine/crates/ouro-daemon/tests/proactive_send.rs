@@ -353,9 +353,13 @@ fn a_text_from_an_unknown_number_never_reaches_the_model_and_family_turns_hear_o
 }
 
 #[test]
-fn rest_reacts_only_to_the_inbound_message_and_never_sends_text() {
+fn rest_reacts_in_its_own_chat_to_the_message_it_names_and_never_sends_text() {
     let world = World::new();
-    for (id, sender) in [("first", FAMILY_PHONE), ("second", GUEST_PHONE)] {
+    for (id, sender, to) in [
+        ("first", FAMILY_PHONE, ""),
+        ("named", FAMILY_PHONE, r#","react_to":"later""#),
+        ("second", GUEST_PHONE, ""),
+    ] {
         let p = InboundParams {
             idempotency_key: id.into(),
             transport: "imessage".into(),
@@ -364,7 +368,7 @@ fn rest_reacts_only_to_the_inbound_message_and_never_sends_text() {
             sender_external_id: sender.into(),
             sent_at: 1_000,
             content_blocks: vec![ContentBlock::Text {
-                text: r#"/tool rest {"reason":"already answered","react":"heart"}"#.into(),
+                text: format!(r#"/tool rest {{"reason":"already answered","react":"heart"{to}}}"#),
             }],
             attachments: vec![],
             transport_meta: json!({"message_id":id}),
@@ -376,10 +380,13 @@ fn rest_reacts_only_to_the_inbound_message_and_never_sends_text() {
     }
     assert!(world.outbox.sent().is_empty(), "{:?}", world.outbox.sent());
     let reactions = world.outbox.reactions.lock().unwrap();
-    assert_eq!(reactions.len(), 1);
-    assert_eq!(reactions[0].conversation_id, "club");
-    assert_eq!(reactions[0].target_external_id, "first");
-    assert_eq!(reactions[0].name, "heart");
+    let landed: Vec<_> = (reactions.iter())
+        .map(|r| (&*r.conversation_id, &*r.target_external_id, &*r.name))
+        .collect();
+    assert_eq!(
+        landed,
+        [("club", "first", "heart"), ("club", "later", "heart")]
+    );
 }
 
 /// A daemon serving the Control API, with an `imessage` plugin connected to its sense host.

@@ -971,6 +971,7 @@ mod observation_tests {
         report.rest = Some(crate::RestDecision {
             reason: "listening".into(),
             react: None,
+            react_to: None,
             via_hook: false,
         });
         assert!(observe_answer(&req, &report));

@@ -102,7 +102,7 @@ pub fn inbound_observation(req: &TurnRequest, said: &[Said]) -> Option<Value> {
 /// `observe` arguments for how the agent answered in this turn's room: each `send_message` it
 /// delivered there, or else its reply (the turn's own text, which the sense sends). A finished turn
 /// that said nothing there is `rest`, the agent choosing to stay quiet, with the reason it gave the
-/// `rest` tool; a tapback it confirmed sending is also a `reaction` on the message it answered. A turn that was stopped,
+/// `rest` tool; a tapback it confirmed sending is also a `reaction` on the message it went on. A turn that was stopped,
 /// failed or is waiting for approval has not answered yet, so it is not observed.
 pub fn outbound_observation(
     req: &TurnRequest,
@@ -140,11 +140,10 @@ pub fn outbound_observation(
             ));
         }
         _ if events.is_empty() => {
-            let tapback = rest.and_then(|r| r.react.as_deref());
-            if let (Some(reaction), Some(_)) = (tapback, reply.message_id.as_deref()) {
-                events.push(answering(
-                    json!({ "type": "reaction", "from": "agent", "reaction": reaction }),
-                ));
+            if let Some((reaction, on)) =
+                rest.and_then(|r| r.react.as_ref().zip(r.react_to.as_ref()))
+            {
+                events.push(json!({ "type": "reaction", "from": "agent", "reaction": reaction, "replyTo": on }));
             }
             let mut event = json!({ "type": "rest", "from": "agent" });
             if let Some(reason) = rest.map(|r| r.reason.trim()).filter(|r| !r.is_empty()) {
@@ -268,6 +267,7 @@ mod tests {
         RestDecision {
             reason: reason.into(),
             react: react.map(str::to_string),
+            react_to: react.map(|_| "m2".to_string()),
             via_hook: false,
         }
     }
@@ -286,16 +286,10 @@ mod tests {
         assert_eq!(
             args["events"],
             json!([
-                { "type": "reaction", "from": "agent", "reaction": "heart", "replyTo": "m1" },
+                { "type": "reaction", "from": "agent", "reaction": "heart", "replyTo": "m2" },
                 { "type": "rest", "from": "agent", "replyTo": "m1" },
             ])
         );
-
-        // Without the message's id there is nothing to react to, so only the rest is recorded.
-        let mut req = turn(true);
-        req.reply_to.as_mut().unwrap().message_id = None;
-        let args = outbound_observation(&req, "completed", "", &[], Some(&tapback)).unwrap();
-        assert_eq!(args["events"], json!([{ "type": "rest", "from": "agent" }]));
     }
 
     #[test]
