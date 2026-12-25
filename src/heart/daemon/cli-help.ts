@@ -465,7 +465,7 @@ export const COMMAND_REGISTRY: Record<string, CommandHelp & { category: CommandC
   models: {
     category: "Agents",
     description: "List the models an agent can use, or move an ouro-v2 agent to one after a test",
-    usage: "ouro models [--agent <name>] [--use <model> | --test] [--lane outward|inner|both] [--provider <provider>] [--json]",
+    usage: "ouro models [--agent <name>] [--use <model> | --test [--second]] [--lane outward|inner|both] [--provider <provider>] [--json]",
     example: "ouro models --use claude-opus-5.7",
   },
   senses: {
