@@ -4445,6 +4445,35 @@ describe("provider CLI command execution", () => {
     )
   })
 
+  it.each([
+    "bw CLI error: bw CLI rejected the saved vault unlock secret for this machine",
+    "The vault rejected the unlock secret saved on this machine for Old Agent (bw CLI rejected the saved vault unlock secret for this machine). The saved secret was kept. If the vault's unlock secret changed, run `ouro vault unlock --agent Old Agent` once with the current secret.",
+  ])("ouro repair explains a rejected unlock without repeating an unusable command: %s", async (rejection) => {
+    const bundlesRoot = makeTempDir("repair-rejection")
+    const homeDir = makeTempDir("repair-home")
+    writeAgentConfig(bundlesRoot, "Old Agent")
+    writeUnavailableProviderCredentialPool("Old Agent", rejection)
+    const setExitCode = vi.fn()
+    const result = await runOuroCli(["repair", "--agent", "Old Agent"], makeCliDeps(homeDir, bundlesRoot, { setExitCode }))
+
+    expect(result).toContain("rejected")
+    expect(result).toContain("ouro vault unlock --agent 'Old Agent'")
+    expect(result).toMatch(/empty replacement vault[\s\S]*ouro vault replace --agent 'Old Agent'/)
+    expect(result).not.toContain("--agent Old Agent")
+    expect(setExitCode).toHaveBeenCalledWith(3)
+  })
+
+  it.each([false, { provider: "anthropic" }])("ouro repair quotes the agent in the fix for privateRuntime %j", async (privateRuntime) => {
+    const bundlesRoot = makeTempDir("repair-private-runtime")
+    const homeDir = makeTempDir("repair-home")
+    writeAgentConfig(bundlesRoot, "Old Agent")
+    updateAgentConfig(bundlesRoot, "Old Agent", (config) => { config.privateRuntime = privateRuntime })
+    const result = await runOuroCli(["repair", "--agent", "Old Agent"], makeCliDeps(homeDir, bundlesRoot))
+
+    expect(result).toContain("privateRuntime")
+    expect(result).toContain("ouro use --agent 'Old Agent' --lane inner")
+  })
+
   it("ouro repair renders readiness-check failures as generic repair guidance", async () => {
     emitTestEvent("provider cli repair readiness check failure")
     const bundlesRoot = makeTempDir("provider-cli-repair-missing-bundles")

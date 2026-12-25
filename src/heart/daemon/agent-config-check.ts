@@ -22,6 +22,7 @@ import {
   type AgentReadinessIssue,
 } from "./readiness-repair"
 import { createProviderPingProgressReporter } from "./provider-ping-progress"
+import { shellArg } from "./mcp-canary"
 
 export interface ConfigCheckResult {
   ok: boolean
@@ -30,6 +31,8 @@ export interface ConfigCheckResult {
   issue?: AgentReadinessIssue
   /** The vault didn't answer (network/timeout); never set for an auth rejection or a locked vault. */
   vaultUnreachable?: boolean
+  /** The vault answered but refused the secret saved on this machine. */
+  vaultUnlockRejected?: boolean
   /** The vault answered; the provider itself failed its live check. */
   providerFailure?: boolean
 }
@@ -134,7 +137,7 @@ function validatePrivateRuntimeConfig(agentName: string, agentJsonPath: string, 
     return {
       ok: false,
       error: `agent.json for '${agentName}' has invalid privateRuntime config; privateRuntime must be an object.`,
-      fix: `Use privateRuntime only for private-runtime policy such as { autoStart: false } in ${agentJsonPath}. Provider/model selection belongs to the inner lane: ouro use --agent ${agentName} --lane inner --provider <provider> --model <model>.`,
+      fix: `Use privateRuntime only for private-runtime policy such as { autoStart: false } in ${agentJsonPath}. Provider/model selection belongs to the inner lane: ouro use --agent ${shellArg(agentName)} --lane inner --provider <provider> --model <model>.`,
     }
   }
 
@@ -145,7 +148,7 @@ function validatePrivateRuntimeConfig(agentName: string, agentJsonPath: string, 
   return {
     ok: false,
     error: `agent.json for '${agentName}' cannot set ${forbidden.map((key) => `privateRuntime.${key}`).join(" or ")}; privateRuntime cannot select providers or models.`,
-    fix: `Remove ${forbidden.map((key) => `privateRuntime.${key}`).join(" and ")} from ${agentJsonPath}. Provider/model selection belongs to the inner lane: ouro use --agent ${agentName} --lane inner --provider <provider> --model <model>.`,
+    fix: `Remove ${forbidden.map((key) => `privateRuntime.${key}`).join(" and ")} from ${agentJsonPath}. Provider/model selection belongs to the inner lane: ouro use --agent ${shellArg(agentName)} --lane inner --provider <provider> --model <model>.`,
   }
 }
 
@@ -343,6 +346,7 @@ function invalidPoolResult(
   }
   return {
     ok: false,
+    vaultUnlockRejected: true,
     error: `${lane} provider ${provider} model ${model} cannot read provider credentials from ${agentName}'s vault at ${pool.poolPath}: ${pool.error}`,
     fix: vaultUnlockOrRecoverFix(agentName, `Then run 'ouro up' again. If the credential is missing or stale after unlock or recovery, run 'ouro auth --agent ${agentName} --provider ${provider}'.`),
   }
