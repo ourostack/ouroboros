@@ -10,7 +10,7 @@ use crate::backoff::{
 };
 use crate::error::{ArcError, Result};
 use crate::machine::remembered;
-use crate::owed::joined_flag;
+use crate::owed::{joined_flag, waited_flag};
 use crate::store::{ArcStore, Tx};
 use crate::util::{day_from_ms, from_i64, to_i64};
 use rusqlite::{OptionalExtension, params, params_from_iter};
@@ -79,6 +79,13 @@ pub enum TurnStart {
     AlreadyRunning,
     AlreadyCompleted,
     Exhausted { attempts: u32 },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ApprovalStop {
+    Recorded,
+    Deferred,
+    Superseded,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -168,7 +175,9 @@ SELECT i.idempotency_key,
                 json_extract(i.payload, '$.session'), ''),
        t.last_started_ms,
        CASE
-         WHEN (t.status = 'completed' AND t.last_error IS NULL) OR {answered} THEN 'done'
+         WHEN (t.status = 'completed' AND t.last_error IS NULL) OR {answered}
+           OR EXISTS (SELECT 1 FROM control_flags WHERE name = 'turn-refused:' || t.inbound_key AND value = 1)
+           THEN 'done'
          WHEN t.status = 'running' THEN 'running'
          WHEN t.status = 'pending' AND t.attempts = 0 THEN 'queued'
          ELSE 'open'
@@ -417,9 +426,13 @@ fn require_side_effect(tx: &Tx<'_>, key: &str) -> Result<SideEffectRecord> {
 
 // A cleared effect normally permits another attempt. A target's terminal refusal does not.
 fn terminal_refusal(tx: &Tx<'_>, key: &str) -> Result<bool> {
+    flag_in(tx, &format!("refused:{key}"))
+}
+
+fn flag_in(tx: &Tx<'_>, name: &str) -> Result<bool> {
     Ok(tx.conn().query_row(
         "SELECT EXISTS(SELECT 1 FROM control_flags WHERE name = ?1 AND value = 1)",
-        [format!("refused:{key}")],
+        [name],
         |row| row.get(0),
     )?)
 }
@@ -529,6 +542,280 @@ impl ArcStore {
         }
     }
 
+    /// Read the marker and terminal state from one snapshot, independently of attempt budgets.
+    pub fn turn_refused(&self, key: &str) -> Result<bool> {
+        self.read_transaction(|tx| refused_in(tx, key))
+    }
+
+    /// Return only the marked turns in the history being read, including interleaved attempts.
+    pub fn refused_keys(&self, keys: &[&str]) -> Result<std::collections::HashSet<String>> {
+        self.read_transaction(|tx| {
+            let mut query = tx.conn().prepare(
+                "SELECT k.value FROM json_each(?1) k JOIN control_flags f \
+                 ON f.name = 'turn-refused:' || k.value AND f.value = 1 \
+                 JOIN turn_attempts t ON t.inbound_key = k.value AND t.status = 'completed'",
+            )?;
+            let rows = query.query_map([serde_json::to_string(keys)?], |r| r.get(0))?;
+            Ok(rows.collect::<rusqlite::Result<_>>()?)
+        })
+    }
+
+    /// A caller which lost its connection reads the same receipt from the terminal marker.
+    /// Messages read together share one receipt, acknowledged by any of their callers.
+    pub fn take_refusal_receipts(
+        &self,
+        session: &str,
+        key: Option<&str>,
+        now_ms: u64,
+    ) -> Result<usize> {
+        self.transaction(|tx| {
+            let reader = key.map(|k| Self::joined_turn_in(tx, k)).transpose()?.flatten();
+            let key = reader.as_deref().or(key);
+            Ok(tx.conn().execute(
+                "INSERT OR IGNORE INTO control_flags(name,value,changed_at_ms) \
+                 SELECT 'refusal-read:' || i.idempotency_key, 1, ?3 \
+                 FROM inbound_journal i JOIN turn_attempts t ON t.inbound_key = i.idempotency_key \
+                 JOIN control_flags f ON f.name = 'turn-refused:' || t.inbound_key AND f.value = 1 \
+                 WHERE i.transport = 'mcp' AND t.status = 'completed' \
+                 AND NOT EXISTS (SELECT 1 FROM control_flags m WHERE m.name = 'refusal-member:' || t.inbound_key) \
+                 AND json_extract(i.payload,'$.session') = ?1 AND (?2 IS NULL OR t.inbound_key = ?2)",
+                params![session, key, to_i64(now_ms, "now_ms")?],
+            )?)
+        })
+    }
+
+    /// The local reference for a message whose transport key may contain private data.
+    pub fn inbound_sequence(&self, key: &str) -> Result<u64> {
+        self.read_transaction(|tx| {
+            Ok(tx.conn().query_row(
+                "SELECT seq FROM inbound_journal WHERE idempotency_key = ?1",
+                [key],
+                |r| r.get(0),
+            )?)
+        })
+    }
+
+    /// A resumed turn still belongs to its original sender, not the approver.
+    pub fn turn_origin(
+        &self,
+        key: &str,
+    ) -> Result<Option<(String, Option<String>, ouro_core::Trust)>> {
+        self.read_transaction(|tx| {
+            let origin = tx.conn().query_row(
+                "SELECT transport, json_extract(payload, '$.friend_id'), json_extract(payload, '$.trust') \
+                 FROM inbound_journal WHERE idempotency_key = ?1", [key],
+                |r| Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?, r.get::<_, Option<String>>(2)?)),
+            ).optional()?;
+            Ok(origin.map(|(transport, friend, trust)| {
+                let trust = match trust.as_deref() {
+                    Some("family") => ouro_core::Trust::Family,
+                    Some("friend") => ouro_core::Trust::Friend,
+                    Some("acquaintance") => ouro_core::Trust::Acquaintance,
+                    _ => ouro_core::Trust::Stranger,
+                };
+                (transport, friend, trust)
+            }))
+        })
+    }
+
+    /// Stop just this approval answer. A restart must neither replay messages it already
+    /// answered nor gather unanswered ones back into the stopped decision.
+    pub fn stop_refused_answer(
+        &self,
+        answer: &str,
+        attempt: u32,
+        written: &[String],
+    ) -> Result<ApprovalStop> {
+        self.transaction(|tx| {
+            if !owns_attempt(tx, answer, attempt)? {
+                return Ok(ApprovalStop::Superseded);
+            }
+            if flag_in(tx, &deferred_stop_flag(answer, attempt))? {
+                return Ok(ApprovalStop::Deferred);
+            }
+            let key = format!("decisions:refusal_stop:{answer}");
+            if !insert_side_effect_payload_with_approval(tx, &key, &json!({}), None)? {
+                return Ok(ApprovalStop::Recorded);
+            }
+            for member in written {
+                if unclaimed_member(tx, member)? {
+                    set_turn(tx, member, TurnStatus::Completed, 0, None, None)?;
+                }
+            }
+            detach_stopped_answer(tx, answer)?;
+            Ok(ApprovalStop::Recorded)
+        })
+    }
+
+    /// If settlement rolled back, fence only the attempts this owner can settle.
+    /// This write does not touch the failed turn rows. Recovery finishes them
+    /// without ever handing their contents to another turn.
+    pub fn defer_refused_answer(
+        &self,
+        answer: &str,
+        attempt: u32,
+        written: &[String],
+        now_ms: u64,
+    ) -> Result<ApprovalStop> {
+        self.transaction(|tx| {
+            if !owns_attempt(tx, answer, attempt)? {
+                return Ok(ApprovalStop::Superseded);
+            }
+            let hold = deferred_stop_flag(answer, attempt);
+            if flag_in(tx, &hold)? {
+                return Ok(ApprovalStop::Deferred);
+            }
+            if load_side_effect_payload_with_approval(
+                tx,
+                &format!("decisions:refusal_stop:{answer}"),
+            )?
+            .is_some()
+            {
+                return Ok(ApprovalStop::Recorded);
+            }
+            set_flag(tx, &hold, true, now_ms)?;
+            for member in written {
+                if unclaimed_member(tx, member)? {
+                    set_flag(tx, &deferred_stop_flag(member, 0), true, now_ms)?;
+                }
+            }
+            detach_stopped_answer(tx, answer)?;
+            Ok(ApprovalStop::Deferred)
+        })
+    }
+
+    /// Recovery can claim the decision between the durable stop and host cleanup.
+    pub fn complete_stopped_answer(&self, answer: &str, attempt: u32) -> Result<bool> {
+        self.transaction(|tx| {
+            if !owns_attempt(tx, answer, attempt)?
+                || load_side_effect_payload_with_approval(
+                    tx,
+                    &format!("decisions:refusal_stop:{answer}"),
+                )?
+                .is_none()
+            {
+                return Ok(false);
+            }
+            set_turn(tx, answer, TurnStatus::Completed, attempt, None, None)?;
+            Ok(true)
+        })
+    }
+
+    /// Commit the terminal decision and its private wake together. Neither recording a
+    /// refusal nor sending its receipt answers an unrelated question in the same chat.
+    pub fn refuse_turn(
+        &self,
+        key: &str,
+        reason: &str,
+        notice: Option<&crate::ScheduledTask>,
+        absorbed: &[String],
+        notes: &ouro_core::SteerNotes,
+        now_ms: u64,
+    ) -> Result<()> {
+        self.transaction(|tx| Self::refuse_in(tx, key, reason, notice, absorbed, notes, now_ms))
+    }
+
+    pub(crate) fn record_refused_notes(
+        tx: &Tx<'_>,
+        notes: &ouro_core::SteerNotes,
+        now_ms: u64,
+    ) -> Result<()> {
+        let now = to_i64(now_ms, "now_ms")?;
+        for (ids, read) in [(&notes.read, true), (&notes.unread, false)] {
+            for id in ids {
+                tx.conn().execute(
+                    "INSERT OR IGNORE INTO control_flags(name,value,changed_at_ms) \
+                     VALUES ('steer-read:' || ?1, ?2, ?3)",
+                    params![id, read, now],
+                )?;
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn refuse_in(
+        tx: &Tx<'_>,
+        key: &str,
+        reason: &str,
+        notice: Option<&crate::ScheduledTask>,
+        absorbed: &[String],
+        notes: &ouro_core::SteerNotes,
+        now_ms: u64,
+    ) -> Result<()> {
+        let reason = ouro_core::ModelError::refusal_category(reason).unwrap_or("refusal");
+        let now = to_i64(now_ms, "now_ms")?;
+        let mark = |name: String| -> Result<()> {
+            tx.conn().execute(
+                "INSERT OR IGNORE INTO control_flags (name, value, changed_at_ms) VALUES (?1, 1, ?2)",
+                params![name, now],
+            )?;
+            Ok(())
+        };
+        Self::record_refused_notes(tx, notes, now_ms)?;
+        for id in std::iter::once(key).chain(absorbed.iter().map(String::as_str)) {
+            let turn = load_turn(tx, id)?.ok_or_else(|| ArcError::NotFound {
+                kind: "turn_attempts".into(),
+                id: id.into(),
+            })?;
+            if refused_in(tx, id)? || (id != key && turn.status == TurnStatus::Completed) {
+                continue;
+            }
+            // An approval paused a completed turn; a final recovery can answer an
+            // abandoned one. Both stay terminal, with their original attempt count.
+            set_turn(
+                tx,
+                id,
+                TurnStatus::Completed,
+                turn.attempts,
+                None,
+                Some(reason),
+            )?;
+            mark(format!("turn-refused:{id}"))?;
+            if id != key {
+                mark(format!("refusal-member:{id}"))?;
+            }
+            if id == key {
+                // wait_together completed these rows before the reader ran. Their
+                // individual timeline entries must not expose what it just refused.
+                if tx.conn().query_row(
+                    "SELECT json_type(payload, '$.waited') IS 'array' FROM inbound_journal WHERE idempotency_key = ?1",
+                    [key], |r| r.get::<_, bool>(0),
+                )? {
+                    for member in Self::joined_to_in(tx, key)? {
+                        mark(format!("turn-refused:{member}"))?;
+                        mark(format!("refusal-member:{member}"))?;
+                    }
+                }
+                let original = crate::answers(key);
+                // A caller-supplied key that merely resembles a replay must not settle another turn.
+                if original != key
+                    && tx.conn().query_row(
+                        "SELECT json_extract(payload, '$.sense_id') IS NOT NULL \
+                     FROM inbound_journal WHERE idempotency_key = ?1",
+                        [key],
+                        |r| r.get::<_, bool>(0),
+                    )?
+                {
+                    tx.conn().execute(
+                        "UPDATE turn_attempts SET status = 'completed', last_error = ?2, \
+                         generation = generation + 1 WHERE inbound_key = ?1 AND status IN ('completed','abandoned')",
+                        params![original, reason],
+                    )?;
+                    mark(format!("turn-refused:{original}"))?;
+                    mark(format!("refusal-member:{original}"))?;
+                }
+                if let Some(task) = notice {
+                    tx.put_record(
+                        crate::KIND_SCHEDULED_TASKS,
+                        &task.id,
+                        &serde_json::to_value(task)?,
+                    )?;
+                }
+            }
+        }
+        Ok(())
+    }
+
     pub fn turn_attempt(&self, inbound_key: &str) -> Result<Option<TurnAttempt>> {
         self.transaction(|tx| load_turn(tx, inbound_key))
     }
@@ -552,6 +839,9 @@ impl ArcStore {
                 TurnStatus::Abandoned => Ok(TurnStart::Exhausted {
                     attempts: turn.attempts,
                 }),
+                TurnStatus::Pending if finish_deferred_stop(tx, inbound_key, turn.attempts)? => {
+                    Ok(TurnStart::AlreadyCompleted)
+                }
                 TurnStatus::Pending if turn.fruitless >= max_attempts => {
                     set_turn(
                         tx,
@@ -602,11 +892,11 @@ impl ArcStore {
                 let Some(turn) = pending(key)? else { break };
                 waited.extend(self::waited(tx, key)?);
                 set_turn(tx, key, TurnStatus::Completed, turn.attempts, None, None)?;
-                set_flag(tx, &joined_flag(reader, key), true, now_ms)?;
+                set_flag(tx, &waited_flag(reader, key), true, now_ms)?;
                 // Those it had taken in itself go along.
                 tx.conn().execute(
                     "UPDATE control_flags SET name = substr(name, 1, length(name) - length(?1)) || ?2 \
-                     WHERE name >= 'joined:' AND name < 'joined;' \
+                     WHERE ((name >= 'waited:' AND name < 'waited;') OR (name >= 'joined:' AND name < 'joined;')) \
                      AND substr(name, -length(?1) - 1) = char(10) || ?1",
                     [key, &reader],
                 )?;
@@ -675,10 +965,16 @@ impl ArcStore {
         max_attempts: u32,
     ) -> Result<TurnStatus> {
         self.transaction(|tx| {
+            if refused_in(tx, inbound_key)? {
+                return Ok(TurnStatus::Completed);
+            }
             let turn = load_turn(tx, inbound_key)?.ok_or_else(|| ArcError::NotFound {
                 kind: "turn_attempts".into(),
                 id: inbound_key.into(),
             })?;
+            if finish_deferred_stop(tx, inbound_key, turn.attempts)? {
+                return Ok(TurnStatus::Completed);
+            }
             let next = if turn.fruitless >= max_attempts {
                 TurnStatus::Abandoned
             } else {
@@ -693,6 +989,9 @@ impl ArcStore {
     /// settled by completing the turn, which keeps this error.
     pub fn note_turn_error(&self, inbound_key: &str, error: &str) -> Result<()> {
         self.transaction(|tx| {
+            if refused_in(tx, inbound_key)? {
+                return Ok(());
+            }
             let turn = load_turn(tx, inbound_key)?.ok_or_else(|| ArcError::NotFound {
                 kind: "turn_attempts".into(),
                 id: inbound_key.into(),
@@ -819,7 +1118,7 @@ impl ArcStore {
                     last_error,
                     machine_id,
                 };
-                if !claim(&turn) {
+                if !claim(&turn) || finish_deferred_stop(tx, &turn.inbound_key, attempts)? {
                     continue;
                 }
                 if turn.fruitless() >= max_attempts {
@@ -1294,6 +1593,19 @@ impl ArcStore {
         self.record_local("steer", id, &note, now_ms)
     }
 
+    pub fn refused_steer_read(&self, id: &str) -> Result<Option<bool>> {
+        self.read_transaction(|tx| {
+            Ok(tx
+                .conn()
+                .query_row(
+                    "SELECT value FROM control_flags WHERE name = 'steer-read:' || ?1",
+                    [id],
+                    |r| r.get(0),
+                )
+                .optional()?)
+        })
+    }
+
     /// The receipt of a message another of the agent's machines sent for this one, kept under the
     /// key it would have had here.
     pub fn record_sent_elsewhere(&self, key: &str, receipt: &Value, now_ms: u64) -> Result<()> {
@@ -1388,6 +1700,57 @@ fn begin_side_effect_in_tx(
     }
 }
 
+fn detach_stopped_answer(tx: &Tx<'_>, answer: &str) -> Result<()> {
+    for member in ArcStore::joined_to_in(tx, answer)? {
+        tx.conn().execute(
+            "DELETE FROM control_flags WHERE name = ?1",
+            [joined_flag(answer, &member)],
+        )?;
+    }
+    Ok(())
+}
+
+fn deferred_stop_flag(key: &str, attempt: u32) -> String {
+    format!("approval-finish:{attempt}:{key}")
+}
+
+fn owns_attempt(tx: &Tx<'_>, key: &str, attempt: u32) -> Result<bool> {
+    Ok(load_turn(tx, key)?
+        .is_some_and(|t| t.status == TurnStatus::Running && t.attempts == attempt))
+}
+
+fn unclaimed_member(tx: &Tx<'_>, member: &str) -> Result<bool> {
+    Ok(load_turn(tx, member)?.is_some_and(|t| t.status == TurnStatus::Pending && t.attempts == 0))
+}
+
+fn finish_deferred_stop(tx: &Tx<'_>, key: &str, attempt: u32) -> Result<bool> {
+    let hold = deferred_stop_flag(key, attempt);
+    if !flag_in(tx, &hold)? {
+        return Ok(false);
+    }
+    // An approval answer has started. Only covered, never-started messages
+    // have attempt zero; they must not acquire the decision's stop marker.
+    if attempt != 0 {
+        let marker = format!("decisions:refusal_stop:{key}");
+        insert_side_effect_payload_with_approval(tx, &marker, &json!({}), None)?;
+        detach_stopped_answer(tx, key)?;
+    }
+    set_turn(tx, key, TurnStatus::Completed, attempt, None, None)?;
+    tx.conn()
+        .execute("DELETE FROM control_flags WHERE name = ?1", [hold])?;
+    Ok(true)
+}
+
+fn refused_in(tx: &Tx<'_>, key: &str) -> Result<bool> {
+    Ok(tx.conn().query_row(
+        "SELECT EXISTS (SELECT 1 FROM turn_attempts t JOIN control_flags f \
+         ON f.name = 'turn-refused:' || t.inbound_key AND f.value = 1 \
+         WHERE t.inbound_key = ?1 AND t.status = 'completed')",
+        [key],
+        |r| r.get(0),
+    )?)
+}
+
 fn load_turn(tx: &Tx<'_>, key: &str) -> Result<Option<TurnAttempt>> {
     let raw = tx
         .conn()
@@ -1464,6 +1827,299 @@ fn set_turn(
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_group_read_sees_only_committed_members_while_settlement_sees_its_own_writes() {
+        let dir = tempfile::tempdir().unwrap();
+        let writer = ArcStore::open_bundle(dir.path()).unwrap();
+        let reader = ArcStore::open_bundle(dir.path()).unwrap();
+        // A second BEGIN IMMEDIATE must fail immediately rather than wait on this test.
+        reader
+            .lock_conn()
+            .busy_timeout(std::time::Duration::ZERO)
+            .unwrap();
+        writer.join_turn("turn", "live", 1).unwrap();
+        writer
+            .transaction(|tx| {
+                set_flag(tx, &waited_flag("turn", "waiting"), true, 2)?;
+                assert_eq!(ArcStore::joined_to_in(tx, "turn")?, ["live", "waiting"]);
+                assert_eq!(reader.joined_to("turn")?, ["live"]);
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(reader.joined_to("turn").unwrap(), ["live", "waiting"]);
+    }
+
+    #[test]
+    fn cleanup_preserves_an_older_restart_group_but_not_ordinary_joins() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = ArcStore::open_bundle(dir.path()).unwrap();
+        for key in ["reader", "member", "ordinary"] {
+            let mut payload = json!({"session": "test", "message": "same words"});
+            if key == "reader" {
+                payload["waited"] = json!([["same words", 1], ["same words", 1]]);
+            }
+            store
+                .record_inbound(
+                    &InboundEvent {
+                        transport: "mcp",
+                        idempotency_key: key,
+                        payload: &payload,
+                    },
+                    1,
+                )
+                .unwrap();
+        }
+        store.complete_turn("member").unwrap();
+        // The on-disk shape before restart groups got their own identity.
+        store.join_turn("reader", "member", 1).unwrap();
+        store.join_turn("ordinary", "member-extra", 1).unwrap();
+        assert_eq!(store.forget_answers(2).unwrap(), 1);
+        assert_eq!(store.forget_answers(3).unwrap(), 0);
+        assert_eq!(store.joined_turn("member-extra").unwrap(), None);
+        assert_eq!(store.joined_to("reader").unwrap(), ["member"]);
+        store.begin_turn("reader", 1, 4).unwrap();
+        store
+            .refuse_turn("reader", "safety", None, &[], &Default::default(), 5)
+            .unwrap();
+        assert!(store.turn_refused("member").unwrap());
+        assert!(!store.turn_refused("ordinary").unwrap());
+        assert_eq!(
+            store
+                .take_refusal_receipts("test", Some("member"), 6)
+                .unwrap(),
+            1
+        );
+        assert_eq!(store.take_refusal_receipts("test", None, 7).unwrap(), 0);
+    }
+
+    #[test]
+    fn a_late_stop_cannot_defer_or_finish_the_next_approval_attempt() {
+        let dir = tempfile::tempdir().unwrap();
+        let old = ArcStore::open_bundle(dir.path()).unwrap();
+        let next = ArcStore::open_bundle(dir.path()).unwrap();
+        for key in ["answer", "member"] {
+            old.record_inbound(
+                &InboundEvent {
+                    transport: "chat",
+                    idempotency_key: key,
+                    payload: &json!({}),
+                },
+                1,
+            )
+            .unwrap();
+        }
+        old.begin_turn("answer", 3, 2).unwrap();
+        let recover = || {
+            next.recover_incomplete_where(3, |t| t.inbound_key == "answer")
+                .unwrap()
+        };
+        assert_eq!(recover().replay.len(), 1);
+        let written = ["member".to_string()];
+        // Recovery invalidates the old owner even before the attempt count advances.
+        assert_eq!(
+            old.stop_refused_answer("answer", 1, &written).unwrap(),
+            ApprovalStop::Superseded
+        );
+        assert_eq!(
+            next.begin_turn("answer", 3, 3).unwrap(),
+            TurnStart::Started { attempt: 2 }
+        );
+        assert_eq!(
+            old.defer_refused_answer("answer", 1, &written, 4).unwrap(),
+            ApprovalStop::Superseded
+        );
+        assert_eq!(
+            next.begin_turn("member", 3, 5).unwrap(),
+            TurnStart::Started { attempt: 1 }
+        );
+        assert_eq!(
+            next.stop_refused_answer("answer", 2, &[]).unwrap(),
+            ApprovalStop::Recorded
+        );
+        // This time the stop was valid but its owner lost the race to complete it.
+        assert_eq!(recover().replay.len(), 1);
+        assert_eq!(
+            next.begin_turn("answer", 3, 6).unwrap(),
+            TurnStart::Started { attempt: 3 }
+        );
+        assert!(!old.complete_stopped_answer("answer", 2).unwrap());
+        let winner = next.turn_attempt("answer").unwrap().unwrap();
+        assert_eq!((winner.status, winner.attempts), (TurnStatus::Running, 3));
+        assert!(next.complete_stopped_answer("answer", 3).unwrap());
+    }
+
+    #[test]
+    fn deferred_approval_settlement_fences_only_the_attempts_it_owns() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = ArcStore::open_bundle(dir.path()).unwrap();
+        for key in ["decision", "covered", "claimed", "later"] {
+            store
+                .record_inbound(
+                    &InboundEvent {
+                        transport: "chat",
+                        idempotency_key: key,
+                        payload: &json!({}),
+                    },
+                    1,
+                )
+                .unwrap();
+        }
+        for key in ["decision", "claimed"] {
+            store.begin_turn(key, 3, 2).unwrap();
+        }
+        let confirmed = ["covered".into(), "claimed".into()];
+        store
+            .defer_refused_answer("decision", 1, &confirmed, 3)
+            .unwrap();
+        store
+            .defer_refused_answer("decision", 1, &["later".into()], 4)
+            .unwrap();
+        let start = |key| store.begin_turn(key, 3, 5).unwrap();
+        assert_eq!(start("covered"), TurnStart::AlreadyCompleted);
+        assert_eq!(start("claimed"), TurnStart::AlreadyRunning);
+        assert_eq!(start("later"), TurnStart::Started { attempt: 1 });
+        assert_eq!(
+            store.fail_turn("decision", "interrupted", 1).unwrap(),
+            TurnStatus::Completed
+        );
+        assert!(
+            store
+                .side_effect_payload("decisions:refusal_stop:decision")
+                .unwrap()
+                .is_some()
+        );
+        assert!(
+            store
+                .side_effect_payload("decisions:refusal_stop:covered")
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn a_stopped_approval_recovers_only_the_follow_ups_not_yet_answered() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = ArcStore::open_bundle(dir.path()).unwrap();
+        for key in ["decision", "said", "later", "last"] {
+            store
+                .record_inbound(
+                    &InboundEvent {
+                        transport: "chat",
+                        idempotency_key: key,
+                        payload: &json!({"key":key}),
+                    },
+                    1,
+                )
+                .unwrap();
+            if key != "decision" {
+                store.join_turn("decision", key, 2).unwrap();
+            }
+        }
+        store.begin_turn("decision", 3, 3).unwrap();
+        store.join_turn("other", "elsewhere", 2).unwrap();
+        store
+            .set_flag(&waited_flag("decision", "group"), true, 2)
+            .unwrap();
+        store
+            .lock_conn()
+            .execute_batch(
+                "CREATE TRIGGER fail_member BEFORE UPDATE ON turn_attempts
+             WHEN NEW.inbound_key = 'said' BEGIN SELECT RAISE(ABORT, 'failed member'); END;",
+            )
+            .unwrap();
+        let written = ["said".to_string()];
+        assert!(store.stop_refused_answer("decision", 1, &written).is_err());
+        let marker = "decisions:refusal_stop:decision";
+        assert_eq!(store.side_effect_payload(marker).unwrap(), None);
+        assert_eq!(
+            store.joined_turn("later").unwrap().as_deref(),
+            Some("decision")
+        );
+        store
+            .lock_conn()
+            .execute_batch("DROP TRIGGER fail_member")
+            .unwrap();
+        store.stop_refused_answer("decision", 1, &written).unwrap();
+        // A duplicate callback cannot extend the first receipt's coverage.
+        store
+            .stop_refused_answer("decision", 1, &["later".into()])
+            .unwrap();
+        assert!(store.complete_stopped_answer("decision", 1).unwrap());
+        drop(store);
+
+        let reopened = ArcStore::open_bundle(dir.path()).unwrap();
+        assert_eq!(
+            reopened.side_effect_payload(marker).unwrap(),
+            Some(json!({}))
+        );
+        let recovered = reopened.recover_incomplete(3).unwrap();
+        assert!(recovered.abandoned.is_empty());
+        let pending: Vec<_> = recovered
+            .replay
+            .iter()
+            .map(|t| t.inbound_key.as_str())
+            .collect();
+        assert_eq!(pending, ["later", "last"]);
+        assert_eq!(reopened.joined_to("decision").unwrap(), ["group"]);
+        assert_eq!(reopened.joined_to("other").unwrap(), ["elsewhere"]);
+    }
+
+    #[test]
+    fn a_refusal_is_terminal_without_settling_a_different_message() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = ArcStore::open_bundle(dir.path()).unwrap();
+        for key in ["older", "refused", "joined", "handed"] {
+            let payload = json!({"params":{"conversation_id":"test","content_blocks":[{"kind":"text","text":"test"}]}});
+            store
+                .record_inbound(
+                    &InboundEvent {
+                        transport: "chat",
+                        idempotency_key: key,
+                        payload: &payload,
+                    },
+                    1,
+                )
+                .unwrap();
+        }
+        store.begin_turn("older", 3, 2).unwrap();
+        store.fail_turn("older", "refusal", 0).unwrap();
+        store.begin_turn("refused", 3, 3).unwrap();
+        store.complete_turn("handed").unwrap();
+        store
+            .refuse_turn(
+                "refused",
+                "safety",
+                None,
+                &["joined".into(), "handed".into()],
+                &Default::default(),
+                4,
+            )
+            .unwrap();
+        assert_eq!(
+            store.fail_turn("refused", "late failure", 3).unwrap(),
+            TurnStatus::Completed
+        );
+        assert!(!store.turn_refused("handed").unwrap());
+        assert_eq!(
+            store.turn_attempt("handed").unwrap().unwrap().last_error,
+            None
+        );
+        for key in ["refused", "joined"] {
+            assert_eq!(
+                store.begin_turn(key, 3, 5).unwrap(),
+                TurnStart::AlreadyCompleted
+            );
+            let ended = store.poll_turn_attempt(key).unwrap().unwrap();
+            assert!(store.turn_refused(key).unwrap());
+            assert_eq!(ended.last_error.as_deref(), Some("safety"));
+        }
+        let owed = store.owed_inbound(0).unwrap();
+        assert_eq!(owed[0].messages.len(), 1);
+        assert_eq!(owed[0].messages[0].inbound_key, "older");
+        assert!(!store.turn_refused("older").unwrap());
+        assert!(store.recover_incomplete(3).unwrap().replay.is_empty());
+    }
 
     fn waiter(writer: &ArcStore) -> ArcStore {
         let reader = ArcStore::open(writer.path()).unwrap();

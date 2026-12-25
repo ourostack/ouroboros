@@ -593,12 +593,21 @@ fn a_chat_turn_reads_no_message_twice_after_a_restart_and_hears_how_old_the_othe
         "restart_resumes_turns::daemon_that_dies_after_reading_more_messages",
         &root,
     );
+    // Inspect the real checkpoint before another daemon can repair the joins.
+    let store = ArcStore::open_bundle(&root).unwrap();
+    let keys = ["m1", "m2", "m3", "m4"].map(|m| format!("imessage:imessage:{m}"));
+    let saved = store.session_history_blob("imessage:sam").unwrap().unwrap();
+    for (key, words) in keys[1..3].iter().zip(READ) {
+        assert_eq!(saved.matches(words).count(), 1);
+        assert_eq!(store.joined_turn(key).unwrap().as_deref(), Some(CHAT));
+    }
+    assert!(!saved.contains(UNREAD));
+    assert_eq!(store.joined_turn(&keys[3]).unwrap(), None);
+
     let alive = Arc::new(Stuck(None));
     let model = TwoStepModel::new(Arc::clone(&alive));
     let brain = Arc::clone(&model) as Arc<dyn ModelExecutor>;
     let (host, sense, outbox, _) = chatting(&root, alive, brain, NOON + 6 * MIN);
-    let store = ArcStore::open_bundle(&root).unwrap();
-    let keys = ["m1", "m2", "m3", "m4"].map(|m| format!("imessage:imessage:{m}"));
     until_over(&store, &keys.each_ref().map(String::as_str));
     assert!(host.wait_idle(PATIENCE));
     let asked = model.asked.lock().unwrap();

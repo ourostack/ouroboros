@@ -331,6 +331,40 @@ fn a_plain_follow_up_steers_by_default_and_one_marked_queue_waits_its_turn() {
 }
 
 #[test]
+fn a_delayed_push_for_an_already_read_note_keeps_unseen_follow_ups_aligned() {
+    let gate = Arc::new(Gate::default());
+    let g = gate.clone();
+    let rig = rig_with(
+        Scripted::new(move |req, _| {
+            if req.text == "first" {
+                req.cancel.read_note("note:helper:1");
+                g.pass();
+                assert_eq!(req.cancel.steering_len(), 1);
+            }
+            TurnReply::Text(format!("echo: {}", req.text))
+        }),
+        |_| {},
+    );
+    let (client, rec) = connected(&rig, text_caps());
+    client.send_inbound(&dm("k1", "first")).unwrap();
+    gate.wait_reached(1);
+    client
+        .send_inbound(&steering(dm("k2", "still owed")))
+        .unwrap();
+    rig.host
+        .steer_active_note("chat-dm", "c1", "read from disk", Some("note:helper:1"))
+        .unwrap();
+    gate.release();
+    assert!(rig.host.wait_idle(T));
+    assert_eq!(rec.texts(), ["echo: first", "echo: still owed"]);
+    assert_eq!(counts(&host_events(&rig, "turn_steered")), [json!(1)]);
+    assert_eq!(counts(&host_events(&rig, "steer_requeued")), [json!(1)]);
+    assert!(host_events(&rig, "steer_undelivered").is_empty());
+    assert!(rig.host.take_alerts().is_empty());
+    client.shutdown();
+}
+
+#[test]
 fn a_follow_up_the_turn_never_saw_runs_next_as_its_own_turn() {
     let gate = Arc::new(Gate::default());
     let g = gate.clone();
@@ -841,6 +875,118 @@ fn an_approval_answer_never_steers_and_a_resumed_turn_can_be_steered_and_talked_
         );
     }
     client.shutdown();
+}
+
+#[test]
+fn an_unconfirmed_approval_refusal_returns_only_unanswered_follow_ups() {
+    for (wrote, barged) in [(false, false), (false, true), (true, false), (true, true)] {
+        let gate = Arc::new(Gate::default());
+        let g = gate.clone();
+        let runner = Scripted::with_resume(
+            |req, _| {
+                if req.text == "deploy it" {
+                    return TurnReply::NeedsApproval(ApprovalPrompt {
+                        checkpoint_id: "cp1".into(),
+                        digest: "dig1".into(),
+                        summary: "Run `deploy`".into(),
+                        min_trust: Trust::Friend,
+                        expires_at_ms: u64::MAX,
+                    });
+                }
+                TurnReply::Text(format!("re: {}", req.text))
+            },
+            move |_, cancel| {
+                g.pass();
+                if wrote {
+                    assert_eq!(cancel.take_steering(), ["first question"]);
+                    g.pass();
+                }
+                assert_eq!(cancel.take_steering(), ["another question", "and one more"]);
+                g.pass();
+                TurnReply::RefusalUnconfirmed
+            },
+        );
+        let rig = rig_with(runner, |_| {});
+        let (client, rec) = connected(&rig, text_caps());
+        client.send_inbound(&dm("ask", "deploy it")).unwrap();
+        assert!(rig.host.wait_idle(T));
+        assert_eq!(rec.texts().len(), 1);
+        client.send_inbound(&dm("decision", "1")).unwrap();
+        gate.wait_reached(1);
+        if wrote {
+            client.send_inbound(&dm("first", "first question")).unwrap();
+            gate.release();
+            gate.wait_reached(2);
+            rig.host
+                .send_proactive("chat", "c1", "first answer", "tool:send_message:first")
+                .unwrap();
+            rig.host.turn_wrote("chat-dm:c1");
+        }
+        client
+            .send_inbound(&dm("extra", "another question"))
+            .unwrap();
+        client.send_inbound(&dm("last", "and one more")).unwrap();
+        gate.release();
+        gate.wait_reached(if wrote { 3 } else { 2 });
+        let answer = "chat:chat-dm:decision";
+        let returned = ["chat:chat-dm:extra", "chat:chat-dm:last"];
+        rig.host.turn_saved(answer);
+        for key in returned {
+            assert_eq!(rig.store.joined_turn(key).unwrap().as_deref(), Some(answer));
+        }
+        if barged {
+            client
+                .send_barge_in(&BargeIn {
+                    transport: "chat-dm".into(),
+                    call_id: "c1".into(),
+                    energy: 0.9,
+                })
+                .unwrap();
+            wait_for("mailbox closed", || {
+                host_events(&rig, "turn_barged_in")
+                    .iter()
+                    .any(|e| e.attrs["cancelled"] == true)
+            });
+        }
+        gate.release();
+        assert!(rig.host.wait_idle(T));
+
+        let replies = rec.texts();
+        if wrote {
+            let first = rig
+                .store
+                .turn_attempt("chat:chat-dm:first")
+                .unwrap()
+                .unwrap();
+            assert_eq!((first.status, first.attempts), (TurnStatus::Completed, 0));
+            assert_eq!(replies[1], "first answer");
+        }
+        assert_eq!(
+            replies[1 + usize::from(wrote)..],
+            ["re: another question", "re: and one more"]
+        );
+        for key in returned {
+            let turn = rig.store.turn_attempt(key).unwrap().unwrap();
+            assert_eq!((turn.status, turn.attempts), (TurnStatus::Completed, 1));
+            assert_eq!(rig.store.joined_turn(key).unwrap(), None);
+            assert!(!rig.store.turn_refused(key).unwrap());
+        }
+        let decision = rig.store.turn_attempt(answer).unwrap().unwrap();
+        assert_eq!(
+            (decision.status, decision.attempts),
+            (TurnStatus::Completed, 1)
+        );
+        assert!(!rig.store.turn_refused(answer).unwrap());
+        assert!(host_events(&rig, "recovery_turn").is_empty());
+        assert!(
+            rig.store
+                .side_effect_payload(&format!("decisions:refusal_stop:{answer}"))
+                .unwrap()
+                .is_some()
+        );
+        assert!(rig.store.list_scheduled_tasks().unwrap().is_empty());
+        client.shutdown();
+    }
 }
 
 #[test]
@@ -1399,7 +1545,26 @@ fn a_burst_that_needs_approval_asks_once_for_all_of_it() {
 /// off (ouroboros#3554), and taken back when the turn ends without an answer for it.
 #[test]
 fn a_message_in_a_turns_saved_steps_is_its_own_until_it_ends_without_an_answer() {
-    for answers in [true, false] {
+    for (reply, answers) in [
+        (TurnReply::Text("both".into()), true),
+        (
+            TurnReply::Failed {
+                retryable: false,
+                outage: false,
+                detail: "no".into(),
+            },
+            false,
+        ),
+        (
+            TurnReply::Refused {
+                reason: "safety".into(),
+                already_sent: false,
+            },
+            true,
+        ),
+        (TurnReply::RefusalUnconfirmed, false),
+    ] {
+        let refused = matches!(reply, TurnReply::Refused { .. });
         let gate = Arc::new(Gate::default());
         let g = gate.clone();
         let rig = rig_with(
@@ -1412,14 +1577,7 @@ fn a_message_in_a_turns_saved_steps_is_its_own_until_it_ends_without_an_answer()
                     assert_eq!(req.cancel.take_steering(), ["three"]);
                     g.pass();
                 }
-                match answers {
-                    true => TurnReply::Text("both".into()),
-                    false => TurnReply::Failed {
-                        retryable: false,
-                        outage: false,
-                        detail: "no".into(),
-                    },
-                }
+                reply.clone()
             }),
             |_| {},
         );
@@ -1446,6 +1604,7 @@ fn a_message_in_a_turns_saved_steps_is_its_own_until_it_ends_without_an_answer()
         assert!(rig.host.wait_idle(T));
         for key in [&two, &three] {
             assert_eq!(joined(key).is_some(), answers);
+            assert_eq!(rig.store.turn_refused(key).unwrap(), refused);
         }
         client.shutdown();
     }

@@ -160,6 +160,7 @@ fn error_kind(error: &ModelError) -> &'static str {
         ModelError::Unavailable(_) => "unavailable",
         ModelError::ContextOverflow(_) => "context_overflow",
         ModelError::InvalidRequest(_) => "invalid_request",
+        ModelError::Refused(_) => "refused",
         ModelError::UnsupportedModel(_) => "unsupported_model",
         ModelError::Invalid(_) => "invalid",
         ModelError::Cancelled => "cancelled",

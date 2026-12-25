@@ -658,7 +658,7 @@ impl DaemonTools {
             let listed = store.record_steer(&id, &session, guidance, now);
             let running = record == SessionRecord::Deferred
                 && steering
-                    .steer(self.host().as_ref(), &session, &tap, now)
+                    .steer(self.host().as_ref(), &session, &tap, Some(&id), now)
                     .is_ok();
             (id, running, listed)
         };
@@ -671,7 +671,7 @@ impl DaemonTools {
                 "when it next runs; nobody in the chat sees it"
             },
             "check": match listed {
-                Ok(()) => "peek_session lists it as steer_pending, then steer_delivered".into(),
+                Ok(()) => "peek_session shows steer_pending until read, then steer_delivered; steer_undelivered means a refused turn never read it".into(),
                 Err(e) => format!("it is on its way, but peek_session can't list it: {e}"),
             },
         });
@@ -1036,11 +1036,16 @@ impl DaemonTools {
                     MomentKind::Sent => ("sent", Some(sender().to_string())),
                     MomentKind::Steered => {
                         let from = sender();
-                        let read = note_read(&self.bundle_root, store, &from.id, &m)?;
-                        let kind = if read {
-                            "steer_delivered"
-                        } else {
-                            "steer_pending"
+                        let kind = match store
+                            .refused_steer_read(&m.key)
+                            .map_err(|e| e.to_string())?
+                        {
+                            Some(false) => "steer_undelivered",
+                            Some(true) => "steer_delivered",
+                            None if note_read(&self.bundle_root, store, &from.id, &m)? => {
+                                "steer_delivered"
+                            }
+                            None => "steer_pending",
                         };
                         (kind, Some(from.to_string()))
                     }
@@ -1265,7 +1270,7 @@ impl DaemonTools {
         let sent = self
             .recorder()
             .send_through(&host, &idempotency_key, Some(&ctx.session_id), |host| {
-                let message_id = host.send_proactive_with_attachments(
+                let (message_id, replayed) = host.send_proactive_with_receipt(
                     sense,
                     conversation_id,
                     to.in_reply_to,
@@ -1275,6 +1280,7 @@ impl DaemonTools {
                 )?;
                 Ok(Sent {
                     message_id,
+                    replayed,
                     said: sent_text(text, &attachments),
                 })
             })
@@ -1289,7 +1295,10 @@ impl DaemonTools {
                     error
                 }
             })?;
-        if sent.record == SessionRecord::SkippedCurrentSession && !text.trim().is_empty() {
+        if !sent.replayed
+            && sent.record == SessionRecord::SkippedCurrentSession
+            && !text.trim().is_empty()
+        {
             host.turn_wrote(&ctx.session_id);
         }
         let mut receipt = sent.receipt(sense, conversation_id);
@@ -1992,7 +2001,7 @@ impl ToolExecutor for DaemonTools {
             .with_effect(Effect::Write, false),
             ToolDescriptor::new(
                 "steer_session",
-                "Tap another of your sessions on the shoulder with guidance (\"already answered Sam, skip it\", \"I told Pat you'd send the deck\"). A turn running there sees it before its next step; an idle session, at the start of its next turn; `peek_session` shows which has happened, under the `id` this returns. Nobody in its chat sees it. Use it when you commit another session to something or change what it said. Family trust.",
+                "Tap another of your sessions on the shoulder with guidance (\"already answered Sam, skip it\", \"I told Pat you'd send the deck\"). A running turn reads it before its next step; an idle session, at the start of its next turn. Check the returned `id` in `peek_session`: `steer_undelivered` means the model refused the turn before it read the note, so the note won't run later. Nobody in its chat sees it. Family trust.",
                 json!({
                     "type": "object",
                     "required": ["session", "guidance"],
@@ -2045,7 +2054,7 @@ impl ToolExecutor for DaemonTools {
             .with_effect(Effect::Write, false),
             ToolDescriptor::new(
                 "peek_session",
-                "Read what happened in a session, newest first, and whether a turn is running there now. One on another of your machines is read there (`on`); of several, the newest; `also_on` has the rest. `kind`: `sent` is yours, `by` the session of yours that sent it; `received` came in, `by` that person; `rested` is why you said nothing; `steer_pending` is `steer_session` guidance not acted on yet, then `steer_delivered`. `since`, `until` and `limit` have no maximum; `older` in the result is the call for the next page. To pass one on word for word, pipe `ouro-v2 sessions --message <id>`. Family trust.",
+                "Read what happened in a session, newest first, and whether a turn is running there now. One on another of your machines is read there (`on`); of several, the newest; `also_on` has the rest. `kind`: `sent` is yours, `by` the session of yours that sent it; `received` came in, `by` that person; `rested` is why you said nothing; `steer_pending` is unread guidance, `steer_delivered` was read, `steer_undelivered` never will be. `since`, `until` and `limit` have no maximum; `older` is the call for the next page. To pass one on word for word, pipe `ouro-v2 sessions --message <id>`. Family trust.",
                 json!({
                     "type": "object",
                     "properties": {
@@ -2756,7 +2765,7 @@ fn run_child(
         &mut history,
         Message::user_text(spec.task.clone()),
         TurnObserver {
-            news: Some(&mut |history| own_jobs.news(history)),
+            news: Some(&mut |history| Ok(own_jobs.news(history))),
             ..TurnObserver::default()
         },
     );

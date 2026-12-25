@@ -1028,6 +1028,37 @@ fn parse_receipt_record(rec: Record) -> Option<HabitReceipt> {
 }
 
 impl ArcStore {
+    /// A private one-shot due on this machine now. The caller may save it in the same
+    /// transaction as the event that needs the agent's attention.
+    pub fn wake_task(
+        &self,
+        id: String,
+        title: String,
+        prompt: String,
+        trust: &str,
+        now_ms: u64,
+    ) -> ScheduledTask {
+        ScheduledTask {
+            id,
+            title,
+            prompt,
+            schedule: format_iso8601_utc(now_ms),
+            next_run_ms: Some(now_ms),
+            last_run_ms: None,
+            enabled: true,
+            one_shot: true,
+            target_sense: None,
+            target_conversation_id: None,
+            created_by_session: None,
+            status: "active".into(),
+            claim_token: None,
+            claimed_at_ms: None,
+            created_at_ms: Some(now_ms),
+            trust: Some(trust.into()),
+            machine_id: self.machine(),
+        }
+    }
+
     /// Creates a new [`ScheduledTask`] record in `scheduled_tasks` at generation 1.
     pub fn create_scheduled_task(&self, task: &ScheduledTask) -> Result<u64> {
         validate_id("scheduled task id", &task.id)?;

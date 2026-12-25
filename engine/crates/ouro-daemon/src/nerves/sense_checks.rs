@@ -303,7 +303,7 @@ fn verdict(
     // A completed turn is an answer, even a deliberately silent one (`NO_REPLY`); one that
     // completed with an error is not.
     let turn = match activity.latest_turn.as_deref() {
-        Some("completed") => None,
+        Some("completed" | "refused") => None,
         Some("failed") => Some("its turn failed (the `work` line has the error)"),
         Some("running") => Some("its turn is still running"),
         Some("pending") => Some("its turn is still waiting to run"),
@@ -409,7 +409,9 @@ pub fn read_activity(db: &Path, id: &str, now_ms: u64) -> SenseActivity {
          SELECT (SELECT at FROM latest) AS last_inbound_ms, \
                 (SELECT MAX(at) FROM (SELECT at FROM reply UNION ALL SELECT at FROM told)) \
                   AS last_reply_ms, \
-                (SELECT CASE WHEN status = 'completed' AND last_error IS NOT NULL THEN 'failed' \
+                (SELECT CASE WHEN status = 'completed' AND EXISTS (SELECT 1 FROM control_flags f \
+                    WHERE f.name = 'turn-refused:' || inbound_key AND f.value = 1) THEN 'refused' \
+                  WHEN status = 'completed' AND last_error IS NOT NULL THEN 'failed' \
                   WHEN status = 'pending' AND EXISTS (SELECT 1 FROM turn_attempts r \
                     JOIN inbound_journal i ON i.idempotency_key = r.inbound_key, latest \
                     WHERE r.status = 'running' AND json_extract(i.payload, '$.params.transport') = tr \
@@ -738,6 +740,26 @@ mod tests {
         assert_eq!(
             verdicts[0].problem.as_ref().map(|p| p.code),
             Some(codes::SENSE_MESSAGE_UNANSWERED)
+        );
+    }
+
+    #[test]
+    fn refusal_is_not_a_broken_sense_but_an_unconfirmed_send_still_is() {
+        let dir = tempfile::tempdir().unwrap();
+        let b = bundle(dir.path(), json!({"imessage":{"enabled":true}}));
+        let (arc, db) = store(&b);
+        let key = "imessage:imessage:1";
+        let at = NOW - 12 * MIN;
+        inbound(&arc, "imessage", key, "text", at);
+        arc.begin_turn(key, 3, at).unwrap();
+        arc.refuse_turn(key, "safety", None, &[], &Default::default(), at)
+            .unwrap();
+        let l = live(json!([connected("imessage")]), false);
+        assert!(run(&b, &db, Some(&l))[0].ok());
+        reply(&arc, "out:imessage:imessage:1:1", at, false);
+        assert_eq!(
+            run(&b, &db, Some(&l))[0].problem.as_ref().map(|p| p.code),
+            Some(codes::SENSE_SENDS_UNCONFIRMED)
         );
     }
 

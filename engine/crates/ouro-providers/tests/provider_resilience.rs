@@ -1030,12 +1030,9 @@ fn anthropic_max_tokens_gives_the_cut_call_as_text_and_refusal_drops_all() {
         &[r#"{"cmd":"ls"}"#],
         "refusal",
     ))));
-    let got = events(&anthropic(&t), &req("claude-opus-4-7"));
+    let (got, error) = drain(&anthropic(&t), &req("claude-opus-4-7"));
     assert!(tool_calls(&got).is_empty());
-    assert_eq!(
-        got.last(),
-        Some(&ModelEvent::Stop(StopReason::Other("refusal".into())))
-    );
+    assert_eq!(error, Some(ModelError::Refused("refusal".into())));
 }
 
 #[test]
@@ -1155,17 +1152,166 @@ fn responses_release_only_whole_calls() {
     assert_eq!(tool_calls(&got), expected);
     assert_eq!(got.last(), Some(&ModelEvent::Stop(StopReason::MaxTokens)));
     // Stopped by a content filter: nothing runs.
-    let (got, _) = run(&[
+    let (got, error) = run(&[
         r_call("c1", r#"{"cmd":"ls"}"#, Some("completed")),
         r_incomplete("content_filter"),
     ]);
     assert!(tool_calls(&got).is_empty());
-    assert_eq!(
-        got.last(),
-        Some(&ModelEvent::Stop(StopReason::Other(
-            "content_filter".into()
-        )))
+    assert_eq!(error, Some(ModelError::Refused("content_filter".into())));
+}
+
+#[test]
+fn large_http_policy_decisions_do_not_become_repairable_requests() {
+    let rejected = format!(
+        r#"{{"error":{{"message":"{}","code":"content_policy_violation"}}}}"#,
+        "x".repeat(64 * 1024)
     );
+    for status in [400, 403, 422] {
+        let t = Arc::new(FakeTransport::new());
+        for body in [&rejected[..], r#"{"error":{"message":"interrupted"#] {
+            t.push(FakeResponse::new(status, body).chunked(4096));
+            let (got, error) = drain(&responses(&t), &req("gpt-5"));
+            assert!(got.is_empty());
+            if body == rejected {
+                assert_eq!(
+                    error,
+                    Some(ModelError::Refused("content_policy_violation".into()))
+                );
+            } else {
+                assert!(matches!(error, Some(ModelError::Invalid(_))), "{error:?}");
+            }
+        }
+        assert_eq!(t.request_count(), 2);
+    }
+    let t = Arc::new(FakeTransport::new());
+    t.push(FakeResponse::new(
+        400,
+        &format!(r#"{{"message":"{}"}}"#, "x".repeat(1024 * 1024)),
+    ));
+    let (_, error) = drain(&anthropic(&t), &req("claude-opus-4-7"));
+    assert!(matches!(error, Some(ModelError::Invalid(_))), "{error:?}");
+}
+
+#[test]
+fn plain_json_refusal_after_a_large_field_never_falls_back() {
+    let t = Arc::new(FakeTransport::new());
+    let body = json!({"content":"x".repeat(64 * 1024),"stop_reason":"refusal"}).to_string();
+    t.push(FakeResponse::new(200, &body));
+    let (events, error) = drain(&anthropic(&t), &req("claude-opus-4-7"));
+    assert!(events.is_empty());
+    assert_eq!(error, Some(ModelError::Refused("refusal".into())));
+    let oversized = json!({"unrelated":"x".repeat(1024 * 1024)}).to_string();
+    t.push(FakeResponse::new(200, &oversized));
+    let (_, error) = drain(&anthropic(&t), &req("claude-opus-4-7"));
+    let error = error.unwrap();
+    assert!(matches!(error, ModelError::Invalid(_)));
+    assert!(!error.fails_over() && !ouro_providers::retry::is_retryable(&error));
+    assert_eq!(t.request_count(), 2);
+}
+
+#[test]
+fn structured_refusals_survive_http_and_plain_json_without_reclassifying_auth_or_outages() {
+    let rejected =
+        r#"{"error":{"code":"content_policy_violation","reason":"do not copy this sentence"}}"#;
+    for (status, body) in [
+        (403, rejected),
+        (200, rejected),
+        (200, "{\n\"stop_reason\":\"refusal\"\n}"),
+        (200, r#"{"choices":[{"message":{"refusal":"PRIVATE"}}]}"#),
+        (
+            200,
+            r#"{"output":[{"type":"message","content":[{"type":"refusal","refusal":"PRIVATE"}]}]}"#,
+        ),
+    ] {
+        let wire = Arc::new(FakeTransport::new());
+        wire.push(FakeResponse::new(status, body).chunked(3));
+        let (events, error) = drain(&anthropic(&wire), &req("claude-opus-4-7"));
+        assert!(events.is_empty());
+        assert!(
+            matches!(error, Some(ModelError::Refused(ref why)) if why == "refusal" || why == "content_policy_violation"),
+            "{error:?}"
+        );
+        assert_eq!(wire.request_count(), 1);
+    }
+    assert!(matches!(
+        map_http_error_at(403, &[], "refusal", 0),
+        ModelError::Invalid(_)
+    ));
+    assert!(matches!(
+        map_http_error_at(403, &h(&[("retry-after", "1")]), "slow down", 0),
+        ModelError::RateLimited { .. }
+    ));
+    assert!(matches!(
+        map_http_error_at(503, &[], rejected, 0),
+        ModelError::Unavailable(_)
+    ));
+}
+
+#[test]
+fn an_explicit_refusal_beats_tool_release_text_and_a_later_stream_failure() {
+    for (model, path, event) in [
+        (
+            "claude-opus-4.7",
+            "/v1/messages",
+            json!({"type":"message_delta","delta":{"stop_reason":"refusal","stop_details":{"category":"safety"}}}),
+        ),
+        (
+            "gpt-4.1",
+            "/chat/completions",
+            json!({"choices":[{"delta":{"refusal":"PRIVATE","content":"PRIVATE"},"finish_reason":"stop"}]}),
+        ),
+        (
+            "gpt-4.1",
+            "/chat/completions",
+            json!({"choices":[{"delta":{"tool_calls":[{"function":{"arguments":"{"}}]},"finish_reason":"content_filter"}]}),
+        ),
+        (
+            "gpt-5",
+            "/responses",
+            json!({"type":"response.refusal.delta","delta":"PRIVATE"}),
+        ),
+        (
+            "gpt-5",
+            "/responses",
+            json!({"type":"response.refusal.done","refusal":"PRIVATE"}),
+        ),
+        (
+            "gpt-5",
+            "/responses",
+            json!({"type":"response.completed","response":{"output":[{"type":"message","content":[{"type":"refusal","refusal":"PRIVATE"}]}]}}),
+        ),
+    ] {
+        let body = format!("data: {event}\n\ndata: {{bad");
+        let (_, executor) = copilot(vec![(path, FakeResponse::sse(&body))]);
+        let (got, error) = drain(&executor, &req(model));
+        assert!(got.is_empty(), "{got:?}");
+        let Some(ModelError::Refused(why)) = error else {
+            panic!("expected refusal for {model}: {error:?}");
+        };
+        assert!(!why.contains("PRIVATE"));
+        if model == "claude-opus-4.7" {
+            assert_eq!(why, "safety");
+        }
+    }
+    let body = r#"{"error":{"code":"content_policy_violation","message":"PRIVATE"}}"#;
+    let refusal = map_http_error_at(400, &[], body, 0);
+    assert_eq!(
+        refusal,
+        ModelError::Refused("content_policy_violation".into())
+    );
+    assert!(!refusal.fails_over() && !refusal.is_outage());
+    assert!(matches!(
+        map_http_error_at(429, &[], body, 0),
+        ModelError::RateLimited { .. }
+    ));
+    assert!(matches!(
+        map_http_error_at(400, &[], "refusal", 0),
+        ModelError::InvalidRequest(_)
+    ));
+    assert!(matches!(
+        map_stream_error("invalid_request_error", "refusal"),
+        ModelError::InvalidRequest(_)
+    ));
 }
 
 /// What the turn loop makes of a stream: the response, and the text it streamed to the person

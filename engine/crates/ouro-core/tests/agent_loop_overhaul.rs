@@ -689,7 +689,7 @@ fn news_is_asked_for_with_the_guidance_that_just_came() {
     let mut heard = Vec::new();
     let mut news = |history: &[Message]| {
         heard.push(texts(history.last().unwrap()).join(" "));
-        vec![format!("news {}", heard.len())]
+        Ok(vec![format!("news {}", heard.len())])
     };
     let observer = TurnObserver {
         news: Some(&mut news),
@@ -708,6 +708,212 @@ fn news_is_asked_for_with_the_guidance_that_just_came() {
     let second = &rig.model.requests()[1];
     let last = second.messages.last().unwrap();
     assert_eq!(texts(last), ["also check the logs", "news 2"]);
+}
+
+#[test]
+fn a_saved_step_leaves_only_later_guidance_in_the_mailbox() {
+    let rig = Rig::new(Scripted::new(vec![say("ok")]));
+    rig.cancel.steer_note("first", Some("note:helper:1"));
+    let mut news = |_: &[Message]| {
+        rig.cancel.steer_note("later", Some("note:helper:2"));
+        Ok(Vec::new())
+    };
+    let mut saved = Vec::new();
+    let mut checkpoint = |history: &[Message]| {
+        if rig.model.requests().is_empty() {
+            saved.push((texts(&history[0]), rig.cancel.steer_notes()));
+        }
+    };
+    run_turn_observed(
+        &rig.deps(),
+        &cfg(),
+        &mut Vec::new(),
+        Message::user_text("go"),
+        TurnObserver {
+            news: Some(&mut news),
+            on_step_complete: Some(&mut checkpoint),
+            ..TurnObserver::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(saved.len(), 1);
+    assert_eq!(saved[0].0, ["go", "first"]);
+    assert_eq!(saved[0].1.read, ["note:helper:1"]);
+    assert_eq!(saved[0].1.unread, ["note:helper:2"]);
+    assert_eq!(rig.cancel.take_steering(), ["later"]);
+}
+
+#[test]
+fn unreadable_waiting_notes_stop_the_step_before_the_model_is_called() {
+    let rig = Rig::new(Scripted::new(vec![say("ok")]));
+    let picture = ContentBlock::media("test:menu", "image/png", Some("menu".into()));
+    rig.cancel.steer_with("first", vec![picture.clone()]);
+    rig.cancel.steer_note("second", Some("note:helper:2"));
+    let mut saved = Vec::new();
+    let mut checkpoint = |history: &[Message]| saved = history.to_vec();
+    let mut news = |history: &[Message]| {
+        assert_eq!(
+            texts(history.last().unwrap()),
+            ["continue", "first", "second"]
+        );
+        rig.cancel.steer("third");
+        Err("cannot read waiting notes".to_string())
+    };
+    let observer = TurnObserver {
+        news: Some(&mut news),
+        on_step_complete: Some(&mut checkpoint),
+        ..TurnObserver::default()
+    };
+    let mut history = Vec::new();
+    let error = run_turn_observed(
+        &rig.deps(),
+        &cfg(),
+        &mut history,
+        Message::user_text("continue"),
+        observer,
+    )
+    .unwrap_err();
+    assert!(
+        matches!(error, TurnError::HistoryPersist(detail) if detail == "cannot read waiting notes")
+    );
+    assert!(rig.model.requests().is_empty());
+    assert!(saved.is_empty(), "no checkpoint for a failed read");
+    assert_eq!(history, [Message::user_text("continue")]);
+    assert!(rig.cancel.steer_notes().read.is_empty());
+    assert_eq!(rig.cancel.steer_notes().unread, ["note:helper:2"]);
+    assert!(rig.events("turn_steered").is_empty());
+
+    // Retry from the actual checkpoint, not the failed attempt's working history.
+    let mut checkpoints = Vec::new();
+    let mut save = |h: &[Message]| checkpoints.push(h.to_vec());
+    let observer = TurnObserver {
+        on_step_complete: Some(&mut save),
+        ..TurnObserver::default()
+    };
+    run_turn_observed(
+        &rig.deps(),
+        &cfg(),
+        &mut saved,
+        Message::user_text("continue"),
+        observer,
+    )
+    .unwrap();
+    let expected = vec![
+        ContentBlock::text("continue"),
+        ContentBlock::text("first"),
+        picture,
+        ContentBlock::text("second"),
+        ContentBlock::text("third"),
+    ];
+    assert_eq!(rig.model.requests().len(), 1);
+    assert_eq!(rig.model.requests()[0].messages[0].content, expected);
+    assert_eq!(checkpoints[0][0].content, expected);
+    assert_eq!(checkpoints[0][0].read_notes, ["note:helper:2"]);
+    assert!(rig.cancel.take_guidance().is_empty());
+    assert_eq!(rig.cancel.steer_notes().read, ["note:helper:2"]);
+}
+
+#[test]
+fn failed_news_after_approval_retries_from_the_tool_checkpoint_with_guidance_once() {
+    let rig = Rig::new(Scripted::new(vec![
+        calls(&[("s1", "send_money", json!({"amount": 5}))]),
+        say("finished"),
+    ]));
+    let mut history = Vec::new();
+    let TurnOutcome::AwaitingApproval(cp) = rig.run(&cfg(), &mut history) else {
+        panic!("expected approval");
+    };
+    let answer = ApprovalAnswer {
+        checkpoint_id: cp.id.clone(),
+        digest: cp.digest.clone(),
+        approved: true,
+        actor_trust: Trust::Friend,
+    };
+    let picture = ContentBlock::media("test:receipt", "image/png", None);
+    let mut persisted = Vec::new();
+    let mut commit = |messages: &[Message], _: Option<&HistoryOwnershipFence>| {
+        persisted = messages.to_vec();
+        if messages.last().is_some_and(|m| !tool_results(m).is_empty()) {
+            rig.cancel.steer_with("receipt", vec![picture.clone()]);
+            rig.cancel.steer_note("keep this", Some("note:helper:1"));
+        }
+        Ok(())
+    };
+    let mut news = |_: &[Message]| Err("cannot read waiting notes".to_string());
+    let failed = resume_turn_durable(
+        &rig.deps(),
+        &cfg(),
+        &mut history,
+        &answer,
+        TurnObserver {
+            news: Some(&mut news),
+            ..TurnObserver::default()
+        },
+        Some(&mut commit),
+    );
+    assert!(matches!(failed.result, Err(TurnError::HistoryPersist(_))));
+    assert!(!failed.checkpoint_retired);
+    assert_eq!(failed.disposition, Some(ApprovalDisposition::Executed));
+    assert_eq!(history, persisted);
+    assert_eq!(
+        tool_results(persisted.last().unwrap()),
+        [result("s1", "sent", false)]
+    );
+    assert!(rig.cancel.steer_notes().read.is_empty());
+    assert_eq!(rig.model.requests().len(), 1);
+    let mut retry = persisted.clone();
+    let mut pending = |_: &[Message]| {
+        assert!(rig.cancel.claim_pending_note("note:helper:2"));
+        Ok(vec!["waiting on disk".into()])
+    };
+    let mut reject = |messages: &[Message], _: Option<&HistoryOwnershipFence>| {
+        assert_eq!(messages[0].read_notes, ["note:helper:2", "note:helper:1"]);
+        assert!(
+            !rig.cancel
+                .steer_note("waiting on disk", Some("note:helper:2"))
+        );
+        Err(HistoryCommitError::Io("cannot save this step".into()))
+    };
+    let unsaved = resume_turn_durable(
+        &rig.deps(),
+        &cfg(),
+        &mut retry,
+        &answer,
+        TurnObserver {
+            news: Some(&mut pending),
+            on_step_complete: Some(&mut |_| panic!("rejected history was reported as saved")),
+            ..TurnObserver::default()
+        },
+        Some(&mut reject),
+    );
+    assert!(matches!(unsaved.result, Err(TurnError::HistoryPersist(_))));
+    assert_eq!(retry, persisted);
+    assert!(rig.cancel.steer_notes().read.is_empty());
+    assert_eq!(rig.cancel.steer_notes().unread, ["note:helper:1"]);
+    let resumed = resume_turn_durable(
+        &rig.deps(),
+        &cfg(),
+        &mut persisted,
+        &answer,
+        TurnObserver {
+            news: Some(&mut pending),
+            ..TurnObserver::default()
+        },
+        None,
+    );
+    assert!(resumed.checkpoint_retired, "{resumed:?}");
+    assert!(matches!(resumed.result, Ok(TurnOutcome::Completed { .. })));
+    let requests = rig.model.requests();
+    assert_eq!(requests.len(), 2);
+    let last = requests[1].messages.last().unwrap();
+    assert_eq!(texts(last), ["receipt", "keep this", "waiting on disk"]);
+    assert_eq!(last.content[2], picture);
+    assert_eq!(rig.tools.log(), ["start:s1", "end:s1"]);
+    assert_eq!(
+        rig.cancel.steer_notes().read,
+        ["note:helper:2", "note:helper:1"]
+    );
+    assert!(rig.cancel.take_guidance().is_empty());
 }
 
 #[test]
@@ -771,8 +977,8 @@ fn a_running_turn_keeps_its_thinking_when_the_harness_adds_text() {
             });
         }
         let mut news = |_: &[Message]| match added {
-            "news" => vec!["news".to_string()],
-            _ => Vec::new(),
+            "news" => Ok(vec!["news".to_string()]),
+            _ => Ok(Vec::new()),
         };
         let observer = TurnObserver {
             news: Some(&mut news),
@@ -999,6 +1205,26 @@ fn a_saved_turn_says_the_reply_it_ended_with() {
 }
 
 // ---- Cut-off replies ----
+
+#[test]
+fn a_refusal_ends_a_continuation_even_with_another_step_available() {
+    let rig = Rig::new(Scripted::new(vec![
+        cut("The answer is "),
+        vec![ModelEvent::Stop(StopReason::Other("refusal".into()))],
+        say("must not run"),
+    ]));
+    let error = run_turn(
+        &rig.deps(),
+        &cfg(),
+        &mut Vec::new(),
+        Message::user_text("go"),
+    )
+    .unwrap_err();
+    assert!(matches!(error, TurnError::Model(ModelError::Refused(_))));
+    assert_eq!(rig.model.requests().len(), 2);
+    assert_eq!(rig.events("max_tokens_continuation").len(), 1);
+    assert!(rig.events("empty_end_turn_retry").is_empty());
+}
 
 #[test]
 fn a_cut_off_reply_goes_on_until_it_is_whole_and_reaches_its_reader_once() {

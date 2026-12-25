@@ -61,11 +61,12 @@ fn chat_history(arc: &ArcStore, bundle_root: &Path, session: &str) -> Result<Vec
     let past = crate::past_sessions(bundle_root, session);
     for id in std::iter::once(session).chain(past.iter().map(String::as_str)) {
         let stored = arc.session_history_blob_with_generation(id);
-        let messages: Vec<Message> = match stored.map_err(|e| e.to_string())? {
+        let mut messages: Vec<Message> = match stored.map_err(|e| e.to_string())? {
             Some(stored) => serde_json::from_str(&stored.body).map_err(|e| e.to_string())?,
             None => read_session_history(&session_history_path(bundle_root, id))?,
         };
         if !messages.is_empty() {
+            crate::resume::hide_refused(arc, &mut messages).map_err(|e| e.to_string())?;
             return Ok(messages);
         }
     }
@@ -613,6 +614,7 @@ mod tests {
                     ContentBlock::tool_use("t1", "search", serde_json::json!({})),
                 ],
                 id: None,
+                read_notes: Vec::new(),
                 proactive_outbound: false,
                 removed: None,
             },
@@ -626,6 +628,7 @@ mod tests {
                     media: Vec::new(),
                 }],
                 id: None,
+                read_notes: Vec::new(),
                 proactive_outbound: false,
                 removed: None,
             },

@@ -13,6 +13,9 @@ use std::collections::VecDeque;
 use std::io::{self, Read};
 
 const ERROR_BODY_LIMIT: u64 = 64 * 1024;
+// 1 MiB: Refusal worker 2026-12-24, a policy decision can follow more than 64 KiB
+// of JSON; guess based on Copilot search's SEARCH_BODY_LIMIT, not measured.
+const JSON_RESPONSE_LIMIT: u64 = 1024 * 1024;
 const MESSAGE_LIMIT: usize = 300;
 const RETRY_MARKER: &str = " [retry_after_ms=";
 
@@ -309,6 +312,58 @@ pub fn map_http_error(status: u16, headers: &[(String, String)], body: &str) -> 
     map_http_error_at(status, headers, body, SystemClock.now_ms())
 }
 
+/// A provider may report the policy category separately from its stop code. Never take
+/// conversation text, error messages or the refusal itself as the reason.
+pub(crate) fn refusal(code: &str, details: &Value) -> Option<ModelError> {
+    let fallback = ModelError::refusal(code)?;
+    let category = [
+        &details["stop_details"]["category"],
+        &details["stop_details"]["reason"],
+        &details["refusal_reason"],
+        &details["category"],
+        &details["reason"],
+    ]
+    .into_iter()
+    .filter_map(Value::as_str)
+    .map(str::trim)
+    .find_map(ModelError::refusal_category);
+    Some(category.map_or(fallback, |why| ModelError::Refused(why.into())))
+}
+
+pub(crate) fn policy_error(error: &Value) -> Option<ModelError> {
+    ["code", "type"]
+        .iter()
+        .find_map(|key| refusal(error[*key].as_str()?, error))
+}
+
+/// Some gateways answer an SSE request with a single JSON object. Inspect only the
+/// protocol's terminal fields, never the message text or a tool's arguments.
+pub(crate) fn json_refusal(v: &Value) -> Option<ModelError> {
+    let choice = &v["choices"][0];
+    let details = &v["incomplete_details"];
+    let refused = |item: &Value| {
+        item["type"] == "refusal"
+            || item["content"]
+                .as_array()
+                .is_some_and(|parts| parts.iter().any(|part| part["type"] == "refusal"))
+    };
+    if refused(v)
+        || v["output"]
+            .as_array()
+            .is_some_and(|items| items.iter().any(refused))
+        || choice["message"]["refusal"]
+            .as_str()
+            .is_some_and(|s| !s.trim().is_empty())
+    {
+        return refusal("refusal", v);
+    }
+    policy_error(&v["error"])
+        .or_else(|| policy_error(v))
+        .or_else(|| refusal(v["stop_reason"].as_str()?, v))
+        .or_else(|| refusal(details["reason"].as_str()?, details))
+        .or_else(|| refusal(choice["finish_reason"].as_str()?, choice))
+}
+
 /// [`map_http_error`] as of `now_ms`. Only what a wait can fix is an outage: 429 (and a GitHub
 /// rate-limit 403) is `RateLimited` with the wait the response asked for, 408 and 5xx (529
 /// overloaded included) are `Unavailable` carrying any `Retry-After`, and a spent quota is
@@ -322,6 +377,12 @@ pub fn map_http_error_at(
     body: &str,
     now_ms: u64,
 ) -> ModelError {
+    if matches!(status, 400 | 403 | 422)
+        && let Ok(value) = serde_json::from_str::<Value>(body)
+        && let Some(error) = json_refusal(&value)
+    {
+        return error;
+    }
     let lower = body.to_ascii_lowercase();
     let message = message_from_body(body);
     let retry = retry_after_ms_at(headers, now_ms);
@@ -370,6 +431,29 @@ pub fn send_checked(
         return Ok(resp);
     }
     let status = resp.status;
+    if matches!(status, 400 | 403 | 422) {
+        // A cut-off JSON object cannot tell us whether repair is permissible. The
+        // diagnostic prefix alone must not turn a policy decision into InvalidRequest.
+        let mut bytes = Vec::new();
+        if resp
+            .body
+            .take(JSON_RESPONSE_LIMIT + 1)
+            .read_to_end(&mut bytes)
+            .is_err()
+            || bytes.len() as u64 > JSON_RESPONSE_LIMIT
+        {
+            return Err(ModelError::Invalid(format!(
+                "HTTP {status}: incomplete or oversized provider response; outcome unknown"
+            )));
+        }
+        let body = String::from_utf8_lossy(&bytes);
+        if body.trim_start().starts_with('{') && serde_json::from_slice::<Value>(&bytes).is_err() {
+            return Err(ModelError::Invalid(format!(
+                "HTTP {status}: invalid provider JSON; outcome unknown"
+            )));
+        }
+        return Err(map_http_error(status, &resp.headers, &body));
+    }
     let headers = resp.headers.clone();
     let body = resp.read_body_capped(ERROR_BODY_LIMIT);
     Err(map_http_error(status, &headers, &body))
@@ -378,6 +462,9 @@ pub fn send_checked(
 /// Maps an in-stream provider error object (`type`/`code` + message) to `ModelError`.
 pub fn map_stream_error(kind: &str, message: &str) -> ModelError {
     let k = kind.to_ascii_lowercase();
+    if let Some(error) = ModelError::refusal(&k) {
+        return error;
+    }
     match k.as_str() {
         "overloaded_error"
         | "api_error"
@@ -646,6 +733,7 @@ pub struct DecodedStream<D: Decoder> {
     pending: VecDeque<Result<ModelEvent, ModelError>>,
     cancel: CancelToken,
     finished: bool,
+    started: bool,
 }
 
 impl<D: Decoder + 'static> DecodedStream<D> {
@@ -657,6 +745,7 @@ impl<D: Decoder + 'static> DecodedStream<D> {
             pending: VecDeque::new(),
             cancel,
             finished: false,
+            started: false,
         })
     }
 
@@ -725,6 +814,34 @@ impl<D: Decoder + 'static> Iterator for DecodedStream<D> {
                 Ok(n) => {
                     // A model can think for long without an event to show for it.
                     self.cancel.beat();
+                    if !self.started
+                        && let Some(first) = buf[..n].iter().find(|b| !b.is_ascii_whitespace())
+                    {
+                        self.started = true;
+                        if *first == b'{' {
+                            let mut body = (&buf[..n])
+                                .chain(&mut self.reader)
+                                .take(JSON_RESPONSE_LIMIT);
+                            let value = serde_json::Deserializer::from_reader(io::BufReader::new(
+                                &mut body,
+                            ))
+                            .into_iter::<Value>()
+                            .next();
+                            let error = match value {
+                                Some(Ok(value)) => json_refusal(&value),
+                                _ if body.limit() == 0 => Some(ModelError::Invalid(
+                                    "the provider's non-streaming JSON reply exceeded the read limit; its outcome is unknown".into()
+                                )),
+                                _ => None,
+                            };
+                            if let Some(error) = error {
+                                self.finished = true;
+                                return Some(Err(error));
+                            }
+                            self.eof();
+                            continue;
+                        }
+                    }
                     let events = self.parser.feed(&buf[..n]);
                     self.decode(events);
                 }

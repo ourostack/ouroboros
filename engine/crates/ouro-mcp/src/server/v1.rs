@@ -184,6 +184,12 @@ fn read_result(r: ReadReply) -> ToolCallResult {
 
 /// A finished turn as v1 answered it: the agent's reply text.
 fn turn_reply(turn: TurnResult) -> ToolCallResult {
+    if turn.status == "refused" {
+        return ToolCallResult::text(turn.text.clone()).with_structured(json!({
+            "status": "refused", "text": turn.text, "received": true, "retryable": false,
+            "silent": false, "approval": null,
+        }));
+    }
     // A reply that is only the NO_REPLY marker (or nothing) is never handed back as the reply.
     let empty = ouro_core::is_silent_reply(&turn.text);
     let reply = if empty { "" } else { turn.text.as_str() };

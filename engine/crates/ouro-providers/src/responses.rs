@@ -370,9 +370,20 @@ impl Decoder for ResponsesDecoder {
         }
         let v = parse_json(&ev.data)?;
         let kind = v["type"].as_str().or(ev.event.as_deref()).unwrap_or("");
+        if matches!(kind, "response.refusal.delta" | "response.refusal.done")
+            || v["part"]["type"] == "refusal"
+        {
+            return Err(ModelError::Refused("refusal".into()));
+        }
+        if let Some(error) = crate::wire::json_refusal(&v["response"])
+            .or_else(|| crate::wire::json_refusal(&v["item"]))
+            .or_else(|| crate::wire::policy_error(&v["error"]))
+        {
+            return Err(error);
+        }
         let mut out = Vec::new();
         match kind {
-            "response.output_text.delta" | "response.refusal.delta" => {
+            "response.output_text.delta" => {
                 if let Some(d) = v["delta"].as_str().filter(|d| !d.is_empty()) {
                     out.push(ModelEvent::TextDelta(d.to_string()));
                 }

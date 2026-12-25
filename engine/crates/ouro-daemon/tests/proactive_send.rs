@@ -787,6 +787,279 @@ fn a_turn_an_approval_resumes_still_has_one_voice() {
 }
 
 #[test]
+fn a_replayed_receipt_does_not_answer_a_later_question_on_approval_resume() {
+    check_stopped_approval(StopCase::Normal);
+}
+
+#[test]
+fn a_failed_approval_stop_recovers_without_repeating_a_confirmed_answer() {
+    check_stopped_approval(StopCase::FailedWrite);
+}
+
+#[test]
+fn a_stopped_approval_does_not_complete_another_workers_attempt() {
+    check_stopped_approval(StopCase::Claimed);
+}
+
+#[test]
+fn a_delayed_refusal_cannot_stop_the_replacement_decision_attempt() {
+    check_stopped_approval(StopCase::Replaced);
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum StopCase {
+    Normal,
+    FailedWrite,
+    Claimed,
+    Replaced,
+}
+
+fn check_stopped_approval(case: StopCase) {
+    use ouro_arc::{ArcStore, TurnStatus};
+    use ouro_core::policy::ApprovalDisposition;
+    use ouro_core::{ContentBlock as Block, ModelEvent, StopReason};
+    use std::sync::mpsc;
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = bundle(dir.path());
+    let daemon = Arc::new(
+        Daemon::open(&root)
+            .unwrap()
+            .with_extra_tools(Arc::new(Book)),
+    );
+    let store = ArcStore::open_bundle(&root).unwrap();
+    let (entered, at_step) = mpsc::channel();
+    let (go, wait) = mpsc::channel();
+    let wait = Mutex::new(wait);
+    let model = Arc::new(ouro_mind::testing::ScriptedModel::new(Box::new(
+        move |req, step| {
+            if matches!(step, 1 | 3 | 5) {
+                entered.send(step).unwrap();
+                wait.lock().unwrap().recv_timeout(WAIT).unwrap();
+            }
+            let call = match step {
+                0 => Block::tool_use("book", "book", json!({})),
+                1 | 3 => Block::tool_use(format!("look-{step}"), "sense_status", json!({})),
+                2 | 4 => Block::tool_use(
+                    "write",
+                    "send_message",
+                    json!({"sense":"imessage","conversation_id":"table","text":"first answer"}),
+                ),
+                5 => return Err(ModelError::Refused("safety".into())),
+                6 => {
+                    assert!(
+                        req.messages
+                            .last()
+                            .unwrap()
+                            .text()
+                            .contains("later question")
+                    );
+                    return Ok(vec![
+                        ModelEvent::TextDelta("later answer".into()),
+                        ModelEvent::Stop(StopReason::EndTurn),
+                    ]);
+                }
+                _ => panic!("unexpected model call {step}"),
+            };
+            Ok(vec![
+                ModelEvent::Block(call),
+                ModelEvent::Stop(StopReason::ToolUse),
+            ])
+        },
+    )));
+    let host = build_sense_host(daemon.clone(), model.clone(), LaneName::Outward, vec![]).unwrap();
+    daemon.attach_sense_host(host.clone());
+    let (_, token) = ensure_sense_token(&root, "imessage").unwrap();
+    let outbox = Arc::new(Outbox::default());
+    let client = connect(&host, "imessage", &token, outbox.clone());
+    let send = |id: &str, text: &str| {
+        let message = json!({"idempotency_key":id,"transport":"imessage","conversation_id":"table",
+            "sender_external_id":FAMILY_PHONE,"sent_at":1000,
+            "content_blocks":[{"kind":"text","text":text}],"attachments":[]});
+        assert!(
+            client
+                .send_inbound(&serde_json::from_value(message).unwrap())
+                .unwrap()
+                .accepted
+        );
+    };
+    send("ask", "book a table");
+    assert!(host.wait_idle(WAIT));
+    let id = store.list_approvals(None).unwrap()[0].id.clone();
+    let decision = "imessage:imessage:decision";
+    let first = "imessage:imessage:first";
+    let later = "imessage:imessage:later";
+    // Observe the exact crash boundary, before the worker can settle members in memory.
+    let db = rusqlite::Connection::open(store.path()).unwrap();
+    db.execute_batch(
+        "CREATE TABLE at_decision AS SELECT inbound_key, status FROM turn_attempts WHERE 0;
+         CREATE TRIGGER observe_decision AFTER UPDATE OF status ON turn_attempts
+         WHEN NEW.inbound_key = 'imessage:imessage:decision' AND NEW.status = 'completed'
+         BEGIN INSERT INTO at_decision SELECT inbound_key, status FROM turn_attempts; END;",
+    )
+    .unwrap();
+    send("decision", "1");
+    for (step, key, words) in [
+        (1, "first", "first question"),
+        (3, "later", "later question"),
+    ] {
+        assert_eq!(at_step.recv_timeout(WAIT).unwrap(), step);
+        send(key, words);
+        go.send(()).unwrap();
+    }
+    assert_eq!(at_step.recv_timeout(WAIT).unwrap(), 5);
+    let saved = store
+        .session_history_blob("imessage:table")
+        .unwrap()
+        .unwrap();
+    let joined = store.joined_turn(later).unwrap();
+    match case {
+        StopCase::Normal => {}
+        StopCase::FailedWrite => db
+            .execute_batch(
+                "CREATE TRIGGER fail_member BEFORE UPDATE ON turn_attempts
+             WHEN NEW.inbound_key = 'imessage:imessage:first'
+             BEGIN SELECT RAISE(ABORT, 'failed member'); END;",
+            )
+            .unwrap(),
+        StopCase::Claimed => {
+            assert_eq!(
+                store.begin_turn(first, 3, 22).unwrap(),
+                ouro_arc::TurnStart::Started { attempt: 1 }
+            );
+        }
+        StopCase::Replaced => {
+            // Attempt one is parked inside the model. Only the decision changes hands.
+            let recovered = store
+                .recover_incomplete_where(3, |t| t.inbound_key == decision)
+                .unwrap();
+            assert_eq!(recovered.replay.len(), 1);
+            assert_eq!(
+                store.begin_turn(decision, 3, 23).unwrap(),
+                ouro_arc::TurnStart::Started { attempt: 2 }
+            );
+        }
+    }
+    store
+        .retire_approval_with_disposition(&id, ApprovalDisposition::Executed)
+        .unwrap();
+    go.send(()).unwrap();
+    assert!(host.wait_idle(WAIT));
+    let requests = model.requests();
+    let receipts: Vec<Value> = requests[5]
+        .messages
+        .iter()
+        .flat_map(|m| &m.content)
+        .filter_map(|block| match block {
+            Block::ToolResult {
+                tool_use_id,
+                content,
+                is_error: false,
+                ..
+            } if tool_use_id == "write" => Some(serde_json::from_str(content).unwrap()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(receipts.len(), 2);
+    assert_eq!(receipts[0]["message_id"], receipts[1]["message_id"]);
+    assert_eq!(receipts[1]["replayed"], true);
+    assert!(saved.contains("later question"));
+    let at_decision = |key: &str| {
+        db.query_row(
+            "SELECT status FROM at_decision WHERE inbound_key = ?1",
+            [key],
+            |r| r.get::<_, String>(0),
+        )
+        .unwrap()
+    };
+    let sent = outbox.sent();
+    assert_eq!(joined.as_deref(), Some(decision));
+    if case == StopCase::Replaced {
+        let active = store.turn_attempt(decision).unwrap().unwrap();
+        assert_eq!((active.status, active.attempts), (TurnStatus::Running, 2));
+        assert!(
+            store
+                .side_effect_payload(&format!("decisions:refusal_stop:{decision}"))
+                .unwrap()
+                .is_none()
+        );
+        for key in [first, later] {
+            assert_eq!(store.joined_turn(key).unwrap().as_deref(), Some(decision));
+            let member = store.turn_attempt(key).unwrap().unwrap();
+            assert_eq!((member.status, member.attempts), (TurnStatus::Pending, 0));
+        }
+        assert_eq!(sent.len(), 2, "{sent:?}");
+        assert_eq!(sent[1].1, "first answer");
+        assert_eq!(model.call_count(), 6);
+        assert!(store.list_scheduled_tasks().unwrap().is_empty());
+        client.shutdown();
+        host.shutdown();
+        daemon.detach_sense_host();
+        return;
+    }
+    assert_eq!(sent.len(), 3, "{sent:?}");
+    assert_eq!(sent[1].1, "first answer");
+    assert_eq!(sent[2].1, "later answer");
+    for key in [decision, first, later] {
+        assert_eq!(store.joined_turn(key).unwrap(), None);
+    }
+    let state = |key: &str| {
+        let row = store.turn_attempt(key).unwrap().unwrap();
+        (row.status, row.attempts)
+    };
+    assert_eq!(state(later), (TurnStatus::Completed, 1));
+    if case == StopCase::FailedWrite {
+        assert_eq!(state(decision), (TurnStatus::Running, 1));
+        assert_eq!(state(first), (TurnStatus::Pending, 0));
+        assert_eq!(
+            db.query_row("SELECT count(*) FROM at_decision", [], |r| r
+                .get::<_, i64>(0))
+                .unwrap(),
+            0
+        );
+    } else {
+        assert_eq!(state(decision), (TurnStatus::Completed, 1));
+        assert_eq!(at_decision(later), "pending");
+        if case == StopCase::Claimed {
+            assert_eq!(at_decision(first), "running");
+            assert_eq!(state(first), (TurnStatus::Running, 1));
+        } else {
+            assert_eq!(at_decision(first), "completed");
+            assert_eq!(state(first), (TurnStatus::Completed, 0));
+        }
+    }
+    assert_eq!(
+        store.approval_disposition(&id).unwrap(),
+        Some(ApprovalDisposition::Executed)
+    );
+    assert!(store.list_scheduled_tasks().unwrap().is_empty());
+    client.shutdown();
+    host.shutdown();
+    daemon.detach_sense_host();
+    if case == StopCase::FailedWrite {
+        db.execute_batch("DROP TRIGGER fail_member").unwrap();
+        let restarted = Arc::new(
+            Daemon::open(&root)
+                .unwrap()
+                .with_extra_tools(Arc::new(Book)),
+        );
+        let next =
+            build_sense_host(restarted.clone(), model.clone(), LaneName::Outward, vec![]).unwrap();
+        restarted.attach_sense_host(next.clone());
+        let after = Arc::new(Outbox::default());
+        let client = connect(&next, "imessage", &token, after.clone());
+        assert!(next.wait_idle(WAIT));
+        assert_eq!(state(decision), (TurnStatus::Completed, 1));
+        assert_eq!(state(first), (TurnStatus::Completed, 0));
+        assert!(after.sent().is_empty());
+        assert_eq!(model.call_count(), 7);
+        client.shutdown();
+        next.shutdown();
+        restarted.detach_sense_host();
+    }
+}
+
+#[test]
 fn a_retried_send_message_call_neither_sends_nor_records_twice() {
     let world = World::new();
     let first = world.send_message("retry-session", "chat-6", "Dinner is at 7.");

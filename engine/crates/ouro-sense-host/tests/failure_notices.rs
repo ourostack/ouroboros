@@ -328,6 +328,99 @@ fn recovering_seen(
 }
 
 #[test]
+fn refusal_during_recovery_closes_an_exhausted_attempt() {
+    let (runner, seen) = recovering_seen(|_| TurnReply::Refused {
+        reason: "safety".into(),
+        already_sent: false,
+    });
+    let rig = rig_with(runner, |c| c.max_turn_attempts = 1);
+    let (client, rec) = connected(&rig);
+    client
+        .send_inbound(&inbound("chat-dm", OWNER_CHAT, "alice-ext", "one", "snag"))
+        .unwrap();
+    assert!(rig.host.wait_idle(T));
+    assert_eq!(seen.lock().unwrap().len(), 2);
+    assert_eq!(rec.texts(), [ouro_sense_host::runner::REFUSAL_REPLY]);
+    assert!(rig.store.turn_refused("chat:chat-dm:one").unwrap());
+    assert_eq!(rig.store.list_scheduled_tasks().unwrap().len(), 1);
+    assert_eq!(rig.host.replay_owed("chat"), 0);
+    client.shutdown();
+}
+
+#[test]
+fn a_model_refusal_answers_once_without_recovery_or_an_owed_replay() {
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let calls = seen.clone();
+    let runner = FnRunner::new(move |req, _| {
+        calls.lock().unwrap().push(req.text.clone());
+        if req.text.contains("PRIVATE_REQUEST") {
+            req.cancel.cancel();
+            TurnReply::Refused {
+                reason: "safety".into(),
+                already_sent: false,
+            }
+        } else {
+            TurnReply::Text("ok".into())
+        }
+    });
+    let rig = rig_with(runner, |_| {});
+    let (client, rec) = connected(&rig);
+    let message = inbound("chat-dm", "dm;-;bob", "bob-ext", "b1", "PRIVATE_REQUEST");
+    client.send_inbound(&message).unwrap();
+    assert!(rig.host.wait_idle(T));
+    client.send_inbound(&message).unwrap();
+    assert_eq!(rig.host.replay_owed("chat"), 0);
+    let replies = rec.texts();
+    assert_eq!(replies.len(), 1);
+    assert!(replies[0].contains("refused") && !replies[0].contains("PRIVATE_REQUEST"));
+    let tasks = rig.store.list_scheduled_tasks().unwrap();
+    assert_eq!(tasks.len(), 1);
+    assert!(!tasks[0].prompt.contains("PRIVATE_REQUEST"));
+    assert_eq!(
+        rig.store
+            .turn_attempt("chat:chat-dm:b1")
+            .unwrap()
+            .unwrap()
+            .last_error
+            .as_deref(),
+        Some("safety")
+    );
+    client
+        .send_inbound(&inbound("chat-dm", "dm;-;bob", "bob-ext", "b2", "hello"))
+        .unwrap();
+    assert!(rig.host.wait_idle(T));
+    let seen = seen.lock().unwrap();
+    assert_eq!(seen.len(), 2);
+    assert!(!seen[1].contains("PRIVATE_REQUEST"));
+    client.shutdown();
+}
+
+#[test]
+fn a_refused_turn_does_not_double_answer_or_invent_delivery_on_a_broken_link() {
+    for already_sent in [true, false] {
+        let rig = rig_with(
+            FnRunner::new(move |_, _| TurnReply::Refused {
+                reason: "safety".into(),
+                already_sent,
+            }),
+            |_| {},
+        );
+        let (client, rec) = connected(&rig);
+        *rec.refusal.lock().unwrap() = Some(RpcError::new(code::INTERNAL_ERROR, "closed"));
+        client
+            .send_inbound(&inbound("chat-dm", "dm;-;bob", "bob-ext", "b1", "hi"))
+            .unwrap();
+        assert!(rig.host.wait_idle(T));
+        assert_eq!(rec.texts().is_empty(), already_sent);
+        let outbound = rig.store.get_side_effect("out:chat:chat-dm:b1:1").unwrap();
+        assert!(outbound.is_none_or(|r| r.receipt.is_none()));
+        assert!(rig.store.turn_refused("chat:chat-dm:b1").unwrap());
+        assert!(rig.store.owed_inbound(0).unwrap().is_empty());
+        client.shutdown();
+    }
+}
+
+#[test]
 fn a_refused_turn_is_answered_by_a_recovery_turn_on_a_clean_context() {
     let (runner, seen) = recovering_seen(|_| TurnReply::Text("Sorry Bob, say that again?".into()));
     let rig = rig_with(runner, |_| {});

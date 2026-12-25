@@ -2088,7 +2088,7 @@ impl<'e> Chat<'e> {
                     self.approval_notice(a);
                 } else if stopped {
                     self.stopped_line();
-                } else if run.streamed {
+                } else if run.streamed && status != "refused" {
                     self.out.keep(text);
                 } else if !self.out.rich || !text.is_empty() {
                     self.out.line(text);
@@ -2194,6 +2194,12 @@ impl<'e> Chat<'e> {
     fn resend_undelivered(&mut self, report: &Value, run: &Running) {
         let missed = report["undelivered_guidance"].as_u64().unwrap_or(0) as usize;
         if missed == 0 || run.steered.is_empty() {
+            return;
+        }
+        if report["status"] == "refused" {
+            self.out.quiet(
+                "The refused turn ended before it read your guidance. It won't be sent again.",
+            );
             return;
         }
         let missed: Vec<String> = run

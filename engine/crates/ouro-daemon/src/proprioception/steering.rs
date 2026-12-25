@@ -163,6 +163,7 @@ impl Steering {
         sense_host: Option<&Host>,
         session: &str,
         guidance: &str,
+        note_id: Option<&str>,
         now_ms: u64,
     ) -> Result<SteerReceipt, SteerError> {
         if guidance.trim().is_empty() {
@@ -175,16 +176,18 @@ impl Steering {
             .get(session)
             .filter(|turn| !turn.token.is_cancelled())
             .map(|turn| {
-                turn.token.steer(guidance);
-                turn.transport.clone()
+                let added = turn.token.steer_note(guidance, note_id);
+                (turn.transport.clone(), added)
             });
-        if let Some(transport) = steered {
-            self.sink.emit(
-                TelemetryEvent::new("daemon", "turn_steered", Level::Info, now_ms)
-                    .attr("session_id", session)
-                    .attr("transport", transport)
-                    .attr("count", 1),
-            );
+        if let Some((transport, added)) = steered {
+            if added {
+                self.sink.emit(
+                    TelemetryEvent::new("daemon", "turn_steered", Level::Info, now_ms)
+                        .attr("session_id", session)
+                        .attr("transport", transport)
+                        .attr("count", 1),
+                );
+            }
             return Ok(SteerReceipt {
                 session_id: session.to_string(),
             });
@@ -195,7 +198,12 @@ impl Steering {
                 .into_iter()
                 .find(|turn| turn.session_id == session && turn.steerable);
             if let Some(turn) = running {
-                return host.steer_active_turn(&turn.transport, &turn.conversation_id, guidance);
+                return host.steer_active_note(
+                    &turn.transport,
+                    &turn.conversation_id,
+                    guidance,
+                    note_id,
+                );
             }
         }
         Err(SteerError::NotSteerable(session.to_string()))

@@ -1,0 +1,1 @@
+When a model refuses a turn, the sender now hears that the message arrived and should not be sent again. Ouroboros stops there, keeps the provider's safe reason, and alerts the agent in a fresh session without repeating the request. Doctor distinguishes refusals from outages, and `peek_session` shows which guidance never reached the refused turn.

@@ -100,6 +100,13 @@ fn reply_from_report(report: crate::TurnReport, to: Option<&ReplyTo>) -> TurnRep
     match report.status.as_str() {
         "completed" if wrote_to(&report, to) => TurnReply::Sent,
         "completed" => TurnReply::from_text(report.text),
+        "refused" => TurnReply::Refused {
+            reason: report
+                .refusal_code
+                .clone()
+                .unwrap_or_else(|| "refusal".into()),
+            already_sent: wrote_to(&report, to),
+        },
         "cancelled" => TurnReply::Silent,
         other => TurnReply::Failed {
             retryable: false,
@@ -129,6 +136,15 @@ fn observe_answer(req: &TurnRequest, report: &crate::TurnReport) -> bool {
 
 fn reply_from_error(err: crate::DaemonError) -> TurnReply {
     match err {
+        crate::DaemonError::Turn(ouro_core::turn::TurnError::RefusalRetirement(_)) => {
+            TurnReply::RefusalUnconfirmed
+        }
+        crate::DaemonError::Turn(ouro_core::turn::TurnError::Model(
+            ouro_core::ModelError::Refused(reason),
+        )) => TurnReply::Refused {
+            reason,
+            already_sent: false,
+        },
         crate::DaemonError::Turn(ouro_core::turn::TurnError::Model(ref me)) => TurnReply::Failed {
             retryable: me.is_outage(),
             outage: me.is_outage(),
@@ -190,6 +206,16 @@ impl TurnRunner for DaemonTurnRunner {
         self.daemon.wait_for_model(self.lane, self.model.as_ref())
     }
 
+    fn already_sent(&self, session: &str, key: &str, to: &ReplyTo) -> Result<bool, String> {
+        let history = self
+            .daemon
+            .load_history(session)
+            .map_err(|e| e.to_string())?;
+        Ok(crate::resume::delivered(&history, key)
+            .iter()
+            .any(|d| d.is_to(&to.sense, &to.conversation_id)))
+    }
+
     fn run(&self, req: &SenseTurnRequest, on_delta: &mut dyn FnMut(&str)) -> TurnReply {
         self.run_inbound(req, &format!("sense:{}", random_hex(&OsRng, 12)), on_delta)
     }
@@ -242,7 +268,19 @@ impl TurnRunner for DaemonTurnRunner {
                 }
                 self.reply(report, turn)
             }
-            Err(err) => reply_from_error(err),
+            Err(err) => {
+                let mut reply = reply_from_error(err);
+                if let TurnReply::Refused { already_sent, .. } = &mut reply
+                    && let Some(to) = &turn.reply_to
+                {
+                    *already_sent = self
+                        .daemon
+                        .saved_turn_deliveries(&turn.session, key)
+                        .iter()
+                        .any(|d| d.is_to(&to.sense, &to.conversation_id));
+                }
+                reply
+            }
         }
     }
 
@@ -329,7 +367,7 @@ impl TurnRunner for DaemonTurnRunner {
     ) -> Result<(), String> {
         let recorder = self.daemon.outbound_recorder("send_message");
         let sent = recorder.send_through(host, handed.key, Some(handed.from), |host| {
-            let message_id = host.send_proactive_with_attachments(
+            let (message_id, replayed) = host.send_proactive_with_receipt(
                 sense,
                 conversation_id,
                 handed.in_reply_to,
@@ -339,6 +377,7 @@ impl TurnRunner for DaemonTurnRunner {
             )?;
             Ok(Sent {
                 message_id,
+                replayed,
                 said: sent_text(handed.text, &[]),
             })
         });
@@ -941,6 +980,19 @@ pub(crate) fn senses_with_pauses(
 #[cfg(test)]
 mod observation_tests {
     use super::*;
+
+    #[test]
+    fn a_peer_refusal_is_neither_a_failure_to_recover_nor_a_delivery_receipt() {
+        let error =
+            ouro_core::turn::TurnError::Model(ouro_core::ModelError::Refused("safety".into()));
+        assert_eq!(
+            reply_from_error(error.into()),
+            TurnReply::Refused {
+                reason: "safety".into(),
+                already_sent: false,
+            }
+        );
+    }
 
     #[test]
     fn a2a_follows_the_friend_record_and_spoofable_senses_stay_capped() {
