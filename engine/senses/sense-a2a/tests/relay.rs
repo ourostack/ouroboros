@@ -32,7 +32,7 @@ struct Relayed {
 
 /// `friends-relay`, as far as these tests go: it checks each credential the way that one does.
 pub(crate) struct FakeRelay {
-    url: String,
+    pub(crate) url: String,
     state: Arc<Mutex<Relayed>>,
 }
 
@@ -162,7 +162,7 @@ impl FakeRelay {
         Arc::new(client)
     }
 
-    fn waiting_for(&self, did: &str) -> usize {
+    pub(crate) fn waiting_for(&self, did: &str) -> usize {
         self.state.lock().unwrap().boxes[did].queue.len()
     }
 }

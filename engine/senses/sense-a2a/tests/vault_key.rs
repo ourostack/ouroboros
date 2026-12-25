@@ -375,9 +375,9 @@ fn an_agent_whose_machine_is_gone_comes_back_with_a_new_did_its_friends_accept()
 
     // The unlock is back, as from a buddy's copy sealed to the new DID.
     vault(&server, second.home.path());
-    second.run("so peers follow", || bob.knows_only(&new));
-    let published = std::fs::read_to_string(bundle.join(public)).unwrap();
-    assert!(!published.contains(&old), "{published}");
+    second.run("so peers follow", || {
+        bob.knows_only(&new) && sense_a2a::lost_own_did(&bundle.join("state")).is_none()
+    });
 
     // Once is enough.
     let said = second.run("identity_vault_copy", || true);
@@ -398,4 +398,76 @@ fn a_new_key_starts_even_when_the_vault_never_had_the_old_one() {
     assert!(alice.replace_lost_key().status.success());
     let said = alice.run("identity_vault_copy", || true);
     assert!(said.contains("re-link each of them"), "{said}");
+}
+
+/// The relay is down when the vault opens: the agent keeps the lost DID until its peers there are
+/// told. A key change that never finished has left a handoff to a key nobody has.
+#[cfg(target_os = "linux")]
+#[test]
+fn peers_on_a_relay_that_was_down_still_hear_of_the_new_key() {
+    let server = server();
+    let alice = Machine::new(&server);
+    let (bundle, state) = (alice.bundle(), alice.bundle().join("state"));
+    let old = A2AIdentity::from_seed(Zeroizing::new(SEED));
+    let [bob, never] = [(); 2].map(|()| A2AIdentity::generate().unwrap());
+    vault(&server, alice.home.path())
+        .save(&holding(&SEED), "alice")
+        .unwrap();
+    sense_a2a::publish_own_did(&state, &old.did).unwrap();
+    sense_a2a::handoff::keep_own_handoff(&bundle, &old, &never, 1).unwrap();
+    let relay = crate::relay::FakeRelay::start();
+    relay.join(&old);
+    let theirs = relay.join(&bob);
+    theirs
+        .set_senders(&theirs.sender_digests([old.did.clone()].iter()))
+        .unwrap();
+    let on = |relay: &str| {
+        let peers = serde_json::json!({"relay": relay, "peers": [{"did": bob.did}]});
+        let file = sense_a2a::peers_file_in(&state);
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(file, peers.to_string()).unwrap();
+    };
+    assert!(alice.replace_lost_key().status.success());
+    let new = sense_a2a::published_own_did(&state).unwrap();
+
+    on("http://127.0.0.1:1");
+    alice.run("aren't told of the new key yet", || true);
+    assert_eq!(sense_a2a::lost_own_did(&state).as_deref(), Some(&*old.did));
+    let handoffs = sense_a2a::handoff::own_handoffs(&bundle).unwrap();
+    assert_eq!(handoffs.last().unwrap().new_did, new);
+
+    on(&relay.url);
+    alice.run("move to the new key within seconds", || {
+        sense_a2a::lost_own_did(&state).is_none()
+    });
+    assert_eq!(relay.waiting_for(&bob.did), 1);
+}
+
+/// A home folder restored onto another machine brings a sealed key that doesn't open there.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_key_sealed_to_the_lost_machine_is_moved_aside_for_a_new_one() {
+    let server = server();
+    let alice = Machine::with_key(&server);
+    let (keys, state) = (alice.sealed_keys(), alice.bundle().join("state"));
+    std::fs::remove_dir_all(&keys).unwrap();
+    let old_mac = |source: &str| (source == "machine-id").then(|| "old-mac".into());
+    SealedKeyStore::with_machine_id(keys.clone(), Box::new(old_mac))
+        .store_seed("alice", &SEED)
+        .unwrap();
+    let old = did(&SEED);
+    sense_a2a::publish_own_did(&state, &old).unwrap();
+    let out = alice.replace_lost_key();
+    let said = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{said}");
+    assert_ne!(sense_a2a::published_own_did(&state).unwrap(), old);
+    assert_eq!(sense_a2a::lost_own_did(&state), Some(old));
+    let aside = std::fs::read_dir(&keys).unwrap().flatten();
+    let mut names = aside.map(|f| f.file_name().into_string().unwrap());
+    assert!(names.any(|name| name.contains(".lost-")));
+
+    // Without a vault here the lost DID stays, for when there is one.
+    std::fs::write(alice.bundle().join("agent.json"), "{}").unwrap();
+    alice.run("it has no vault here", || true);
+    assert!(sense_a2a::lost_own_did(&state).is_some());
 }
