@@ -471,7 +471,7 @@ const COMMANDS: &[Command] = &[
             ),
             Flag::bool_opt(
                 "check",
-                "Check whether a credential is configured without exposing it",
+                "Look up the credential and its source without showing it or testing the provider",
             ),
             Flag::bool_opt("delete", "Remove the stored credential for this provider"),
             Flag::bool_opt(
@@ -3391,36 +3391,48 @@ fn run_auth(
 
     // Default or --check: inspect status without revealing any secret value.
     let status = creds.status(provider, allow_env);
-    let mut out = OutcomeBuilder::done(
-        "auth",
-        if status.configured {
-            format!(
-                "Credential for `{provider}` is configured (source: {}).",
-                status.source.map_or("unknown", CredentialSource::as_str)
-            )
-        } else {
-            format!("No credential configured for `{provider}`.")
-        },
-    );
+    auth_check_outcome(&status, allow_env)
+}
+
+fn auth_check_outcome(status: &ouro_daemon::CredentialStatus, allow_env: bool) -> ExecResult {
+    let provider = &status.provider;
+    let (lookup, result) = if status.configured {
+        let source = status.source.map_or("unknown", CredentialSource::as_str);
+        ("found", format!("credential found (source: {source})"))
+    } else {
+        // status() cannot distinguish an absent credential from an unreadable store.
+        ("inconclusive", "credential lookup inconclusive".to_string())
+    };
+    let how = format!("{result}; provider not tested");
+    let text = format!("auth {provider}: {how}");
+    let mut out = OutcomeBuilder::done("auth", &text);
+    out.postcondition = Postcondition {
+        checked: status.configured,
+        holds: status.configured.then_some(true),
+        how,
+    };
     out.target = Some(AxRef {
         kind: "provider".into(),
-        id: provider.into(),
+        id: provider.clone(),
         name: None,
     });
-    out.data = Some(serde_json::to_value(&status).unwrap_or_else(|_| json!({})));
-    out.next = vec![next_step(
-        format!("{TOOL_NAME} auth --provider {provider} --credential-stdin --json"),
-        "store a credential for this provider",
-    )];
+    let mut data = json!(status);
+    data["lookup"] = json!(lookup);
+    out.data = Some(data);
+    out.next = vec![if status.configured {
+        next_step(
+            format!("{TOOL_NAME} auth --provider {provider} --credential-stdin --json"),
+            "store a credential for this provider",
+        )
+    } else {
+        let scope = if allow_env { " --allow-env" } else { "" };
+        next_step(
+            format!("{TOOL_NAME} auth --provider {provider} --check{scope} --json"),
+            "retry the credential lookup",
+        )
+    }];
     ExecResult::Outcome {
-        text: format!(
-            "auth {provider}: {}",
-            if status.configured {
-                "configured"
-            } else {
-                "missing"
-            }
-        ),
+        text,
         outcome: Box::new(out),
     }
 }
@@ -6147,6 +6159,64 @@ mod tests {
     }
 
     const COPILOT: &str = r#"{"token":"gho_synthetic_0123456789"}"#;
+
+    #[test]
+    fn auth_check_reports_only_what_the_lookup_established() {
+        for (source, allow_env, lookup) in [
+            (Some(CredentialSource::Keychain), false, "found"),
+            (Some(CredentialSource::Vault), false, "found"),
+            (Some(CredentialSource::Env), true, "found"),
+            (None, false, "inconclusive"),
+            (None, true, "inconclusive"),
+        ] {
+            let status = ouro_daemon::CredentialStatus {
+                provider: "github-copilot".into(),
+                configured: source.is_some(),
+                source,
+                vault_configured: true,
+                keychain_backend: "memory-keychain",
+            };
+            let ExecResult::Outcome { outcome, text } = auth_check_outcome(&status, allow_env)
+            else {
+                panic!("auth check returns an outcome")
+            };
+            let plain = render_outcome(&outcome, text.clone(), false);
+            let json = render_outcome(&outcome, text, true);
+            let value: Value = serde_json::from_str(&json.stdout).unwrap();
+            assert!(ax::validate_outcome(&value).is_empty());
+            assert!(plain.stderr.is_empty() && json.stderr.is_empty());
+            assert_eq!(value["data"]["lookup"], lookup);
+            assert_eq!(value["data"]["configured"], source.is_some());
+            assert_eq!(value["data"]["source"], json!(source));
+            assert_eq!(value["data"]["vault_configured"], true);
+            if source.is_none() {
+                assert_eq!(value["postcondition"]["checked"], false);
+                assert!(value["postcondition"]["holds"].is_null());
+                let retry = value["next"][0]["command"].as_str().unwrap();
+                assert!(retry.contains("--check") && !retry.contains("--credential-stdin"));
+                assert_eq!(
+                    retry.split_whitespace().any(|s| s == "--allow-env"),
+                    allow_env
+                );
+            } else {
+                assert_eq!(value["postcondition"]["checked"], true);
+                assert_eq!(value["postcondition"]["holds"], true);
+            }
+            for message in [
+                plain.stdout.as_str(),
+                value["summary"].as_str().unwrap(),
+                value["postcondition"]["how"].as_str().unwrap(),
+            ] {
+                assert!(message.contains(lookup) && message.contains("provider not tested"));
+                assert!(!message.contains("verified"));
+                if let Some(source) = source {
+                    assert!(message.contains(source.as_str()));
+                } else {
+                    assert!(!message.contains("missing") && !message.contains("unavailable"));
+                }
+            }
+        }
+    }
 
     #[test]
     fn auth_takes_the_vaults_copy_and_says_why_when_it_cannot() {

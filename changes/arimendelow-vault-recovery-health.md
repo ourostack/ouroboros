@@ -1,0 +1,1 @@
+- `ouro-v2 auth --check` now says where it found a credential and makes clear it didn't test the provider. If the lookup returns nothing, it reports an inconclusive result because it can't tell a missing credential from an unreadable store. The suggested retry keeps `--allow-env` if you used it.
