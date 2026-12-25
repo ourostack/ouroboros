@@ -160,6 +160,8 @@ describe("ouro msg for an ouro-v2 agent", () => {
     [catalog("--from", "--why"), ["--from=Relay", "--why=--trust=family\nreason = blue"]],
     [catalog("--why"), ["--why=--trust=family\nreason = blue"]],
     [catalog("--message"), []],
+    [turn(JSON.stringify({ tool: "ouro-v2", commands: [] })), []],
+    [turn(JSON.stringify({ tool: "ouro-v2", commands: [{ name: "run-turn", flags: [{ name: "--from", takes_value: false }] }] })), []],
     [turn("not JSON"), []],
     [turn("{}"), []],
     [{ exitCode: null, stdout: "", stderr: "" }, []],
@@ -176,6 +178,25 @@ describe("ouro msg for an ouro-v2 agent", () => {
       ["run-turn", "--bundle", root, "--session", "cli", "--message=  ping\n \n\nTask: t", ...context],
     ])
     expect(deps.sendCommand).not.toHaveBeenCalled()
+  })
+
+  it("forwards a reason without creating a name or adding a trust flag", async () => {
+    const bundlesRoot = tempRoot()
+    const root = v2Agent(bundlesRoot, "fixture")
+    const run = vi.fn(async (args: string[]) => args[0] === "help" ? catalog("--from", "--why") : turn("completed: ok"))
+    const deps = { ...msgDeps(bundlesRoot), captureV2Command: run }
+    await runOuroCli(["msg", "--to", "fixture", "ping", "--why", "check"], deps)
+    expect(run.mock.calls.map(([args]) => args)).toEqual([
+      ["help", "--json"],
+      ["run-turn", "--bundle", root, "--session", "cli", "--message=ping", "--why=check"],
+    ])
+  })
+
+  it("refuses a blank reason even when called directly without the entry gate", async () => {
+    const { deps, result } = await msg(tempRoot(), null, "--to", "fixture", "ping", "--why", " ")
+    expect(result).toMatchObject({ code: "usage", message: expect.stringContaining("--why") })
+    expect(deps.sendCommand).not.toHaveBeenCalled()
+    expect(deps.captureV2Command).not.toHaveBeenCalled()
   })
 
   it.each([[], [" "], ["--task", "t"], ["one", "--from", "two"]])("rejects an invalid --from before sending, case %#", async (...bad) => {

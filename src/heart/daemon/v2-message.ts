@@ -16,8 +16,8 @@ function turnFlags(stdout: string): string[] {
   let help: unknown
   try {
     help = JSON.parse(stdout)
-  } catch (error) {
-    if (!(error instanceof SyntaxError)) throw error
+  } catch {
+    // Only JSON.parse is guarded. The caller records any omitted fields before sending.
     return []
   }
   const record = (value: unknown): value is Record<string, unknown> => typeof value === "object" && value !== null
