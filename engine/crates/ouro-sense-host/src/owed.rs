@@ -39,7 +39,7 @@ const OWED_SHOWN: usize = 10;
 
 pub(super) const CHECK_IMESSAGE: &str = "Check the chat first. Do not resend an unconfirmed iMessage. If you cannot tell whether it arrived, leave it alone.";
 
-fn uncertain_imessage(m: &OwedMessage) -> bool {
+pub(super) fn uncertain_imessage(m: &OwedMessage) -> bool {
     m.last_error.as_deref() == Some(REPLY_UNCONFIRMED)
         && m.payload["params"]["transport"] == "imessage"
 }
@@ -276,14 +276,15 @@ impl Host {
 
     /// For a recovery turn: the message that failed and the chat's other owed messages. A
     /// replay of owed messages has no message of its own, so its newest owed one stands in.
-    pub(super) fn recovery_owed(&self, ctx: &Ctx<'_>) -> (String, Vec<OwedMessage>) {
+    pub(super) fn recovery_owed(&self, ctx: &Ctx<'_>) -> (String, Vec<OwedMessage>, bool) {
         let mut owed = self.owed_here(&ctx.job.params, &ctx.job.key);
+        let check_first = ctx.check_imessage || owed.iter().any(uncertain_imessage);
         if is_owed_replay(&ctx.job.key)
             && let Some(newest) = owed.pop()
         {
-            return (message_text(&newest.payload), owed);
+            return (message_text(&newest.payload), owed, check_first);
         }
-        (ctx.asked.clone(), owed)
+        (ctx.asked.clone(), owed, check_first)
     }
 
     /// The flag that says turn `inbound_key` failed on this build for a reason no retry fixes.

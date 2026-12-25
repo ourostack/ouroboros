@@ -957,6 +957,20 @@ impl ArcStore {
         })
     }
 
+    /// No model step ran while a restarted turn waited for an interrupted send.
+    /// Return only this claim, without spending a failure attempt on shutdown.
+    pub fn defer_waiting_turn(&self, key: &str, attempt: u32) -> Result<()> {
+        self.transaction(|tx| {
+            if attempt == 0 || !owns_attempt(tx, key, attempt)? {
+                return Err(ArcError::Invalid {
+                    what: "deferred turn",
+                    detail: "the waiting attempt no longer owns the turn".into(),
+                });
+            }
+            set_turn(tx, key, TurnStatus::Pending, attempt - 1, None, None)
+        })
+    }
+
     /// Records a failed attempt: back to `pending` under the bound, `abandoned` at it.
     pub fn fail_turn(
         &self,
@@ -1372,10 +1386,25 @@ impl ArcStore {
     /// recovery detects a digest mismatch between `side_effect_journal` and its stored
     /// payload) so subsequent restarts never schedule a same-key retry for it.
     pub fn quarantine_side_effect(&self, key: &str, now_ms: u64) -> Result<()> {
+        self.quarantine_attempt(key, None, now_ms).map(|_| ())
+    }
+
+    /// The waiter may have read an earlier attempt on another connection. Only
+    /// expire that attempt; a newer one must get its own chance to settle.
+    pub fn expire_attempt(&self, key: &str, attempt: u32, now_ms: u64) -> Result<bool> {
+        self.quarantine_attempt(key, Some(attempt), now_ms)
+    }
+
+    fn quarantine_attempt(&self, key: &str, attempt: Option<u32>, now_ms: u64) -> Result<bool> {
         self.transaction(|tx| {
             let rec = require_side_effect(tx, key)?;
+            if attempt
+                .is_some_and(|n| n != rec.attempts || rec.status != SideEffectStatus::Attempted)
+            {
+                return Ok(false);
+            }
             match rec.status {
-                SideEffectStatus::Unknown => Ok(()),
+                SideEffectStatus::Unknown => Ok(true),
                 SideEffectStatus::Attempted => {
                     set_side_effect(tx, key, SideEffectStatus::Unknown, None, now_ms)?;
                     flight(
@@ -1383,7 +1412,8 @@ impl ArcStore {
                         now_ms,
                         "side_effect.unknown",
                         &require_side_effect(tx, key)?,
-                    )
+                    )?;
+                    Ok(true)
                 }
                 _ => Err(not_allowed(
                     key,
@@ -1447,8 +1477,39 @@ impl ArcStore {
 
     /// Journals the receipt after the write. Idempotent once a receipt exists.
     pub fn record_receipt(&self, key: &str, receipt: &Value, now_ms: u64) -> Result<()> {
+        self.store_receipt(key, receipt, now_ms, None)
+    }
+
+    /// A recovery response must not reverse an unknown result already given to a
+    /// resumed caller, or settle the next attempt after this one timed out.
+    pub fn record_attempt_receipt(
+        &self,
+        key: &str,
+        attempt: u32,
+        receipt: &Value,
+        now_ms: u64,
+    ) -> Result<()> {
+        self.store_receipt(key, receipt, now_ms, Some(attempt))
+    }
+
+    fn store_receipt(
+        &self,
+        key: &str,
+        receipt: &Value,
+        now_ms: u64,
+        attempt: Option<u32>,
+    ) -> Result<()> {
         self.transaction(|tx| {
             let rec = require_side_effect(tx, key)?;
+            if let Some(expected) = attempt
+                && (rec.attempts != expected || rec.status != SideEffectStatus::Attempted)
+            {
+                return Err(not_allowed(
+                    key,
+                    &rec,
+                    "the send is settled or another attempt owns it",
+                ));
+            }
             match rec.status {
                 SideEffectStatus::Receipt => Ok(()),
                 SideEffectStatus::Attempted | SideEffectStatus::Unknown => {

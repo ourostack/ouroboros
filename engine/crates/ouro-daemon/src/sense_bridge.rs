@@ -98,6 +98,7 @@ fn reply_from_report(report: crate::TurnReport, to: Option<&ReplyTo>) -> TurnRep
         });
     }
     match report.status.as_str() {
+        "in_progress" => TurnReply::Deferred,
         "completed" if wrote_to(&report, to) => TurnReply::Sent,
         "completed" => TurnReply::from_text(report.text),
         "refused" => TurnReply::Refused {

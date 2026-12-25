@@ -1717,19 +1717,16 @@ fn resume_turns(state: &Arc<ServerState>, turns: Vec<TurnRequest>) {
         std::thread::spawn(move || {
             while !turns.is_empty() {
                 let req = turns.remove(0);
-                match wait_for_sends(&state, &req) {
-                    Ok(true) => {}
-                    Ok(false) => return, // Shutdown leaves this and later turns pending.
-                    Err(error) => {
-                        let _ = state.daemon.unheard_turn_failed(&req, &error);
-                        continue;
-                    }
-                }
                 // When they can't be read together, each runs by itself.
                 let read = state.daemon.read_together(&req, &turns).unwrap_or_default();
                 turns.retain(|t| !t.inbound_key.as_ref().is_some_and(|key| read.contains(key)));
                 let model = state.lanes.executor(req.lane);
                 match state.daemon.run_turn_arc(&req, model) {
+                    Ok(report)
+                        if report.status == "in_progress" && state.stop.load(Ordering::SeqCst) =>
+                    {
+                        return;
+                    }
                     Ok(report) => {
                         finished_turn(&state, &report, &req.session);
                     }
@@ -1741,19 +1738,6 @@ fn resume_turns(state: &Arc<ServerState>, turns: Vec<TurnRequest>) {
             }
         });
     }
-}
-
-fn wait_for_sends(state: &ServerState, req: &TurnRequest) -> crate::Result<bool> {
-    let Some(host) = &state.sense_host else {
-        return Ok(true);
-    };
-    let history = state.daemon.load_history(&req.session)?;
-    for key in crate::resume::interrupted_sends(host.store(), req, &history)? {
-        if !host.wait_for_imessage_recovery(&key, &state.daemon.stopping)? {
-            return Ok(false);
-        }
-    }
-    Ok(true)
 }
 
 /// How often the turns whose process may still live are looked at again.
