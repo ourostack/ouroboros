@@ -83,7 +83,8 @@ pub fn handle_realtime_event(
         .unwrap_or("item");
     match ty {
         "input_audio_buffer.speech_started" => {
-            if let Some(cancel) = handler.on_caller_speech(call_id, item_id) {
+            let audio_start_ms = event.get("audio_start_ms").and_then(Value::as_u64);
+            if let Some(cancel) = handler.on_caller_speech(call_id, item_id, audio_start_ms) {
                 if let Some(c) = client {
                     let _ = c.send_barge_in(&cancel.host_event);
                 }
