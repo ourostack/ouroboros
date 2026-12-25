@@ -289,6 +289,175 @@ fn shell_session_id_identifies_the_caller_even_with_a_stale_parent() {
     assert_eq!(std::env::var("OURO_SESSION_ID").unwrap(), STALE);
 }
 
+#[cfg(unix)]
+#[test]
+fn shell_commands_get_normal_modes_but_state_stays_private() {
+    use std::fs;
+    use std::os::unix::fs::PermissionsExt;
+
+    // Give only this copy of the test a private mask, home and temporary folder.
+    let Some(root) = std::env::var_os("OURO_TEST_PRIVATE_PARENT") else {
+        let root = tempfile::Builder::new()
+            .permissions(fs::Permissions::from_mode(0o700))
+            .tempdir()
+            .unwrap();
+        let dir = root.path().canonicalize().unwrap();
+        let output = std::process::Command::new("/bin/sh")
+            .env_clear()
+            .env("OURO_TEST_PRIVATE_PARENT", &dir)
+            .env("HOME", &dir)
+            .env("TMPDIR", &dir)
+            .env("PATH", "/usr/bin:/bin")
+            .current_dir(&dir)
+            .args(["-c", r#"umask 077 && exec "$1" --exact "$2""#, "ouro-test"])
+            .arg(std::env::current_exe().unwrap())
+            .arg("tools::shell_commands_get_normal_modes_but_state_stays_private")
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains("1 passed"),
+            "{stdout}\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        root.close().unwrap();
+        return;
+    };
+    let root = Path::new(&root);
+    assert_eq!(std::env::current_dir().unwrap(), root);
+    assert_eq!(std::env::temp_dir(), root);
+    assert_eq!(std::env::home_dir().unwrap(), root);
+    assert_eq!(mode(root), 0o700);
+
+    fn mode(path: &Path) -> u32 {
+        fs::metadata(path).unwrap().permissions().mode() & 0o777
+    }
+    fn private_write(dir: &Path) {
+        fs::create_dir(dir).unwrap();
+        fs::write(dir.join("file"), b"state").unwrap();
+        assert_eq!(mode(dir), 0o700);
+        assert_eq!(mode(&dir.join("file")), 0o600);
+    }
+
+    let state = tempfile::tempdir().unwrap();
+    private_write(&state.path().join("before"));
+    let sandbox = Arc::new(Sandbox::with_capabilities(ouro_sandbox::Capabilities {
+        os: ouro_sandbox::HostOs::current(),
+        native: None,
+        containers: vec![],
+    }));
+    let jobs = manager(state.path(), sandbox.clone());
+    let owner = ToolContext {
+        trust: Trust::Family,
+        ..ctx()
+    };
+    let mut seen = Vec::new();
+    for (name, mut input) in [
+        ("foreground", json!({})),
+        ("background", json!({"background": true})),
+        ("watch-exit", json!({"wake_on": "exit"})),
+        ("watch-line", json!({"wake_on": "line", "match": "^u="})),
+    ] {
+        let work = tempfile::tempdir().unwrap();
+        let shell = ShellTools::new(work.path(), spec(), sandbox.clone(), jobs.clone());
+        let checkout = work.path().join("checkout");
+        let command = r#"set -e
+test "$0" = /bin/sh
+test "$#" -eq 0
+umask -S
+mkdir checkout
+printf '%s' 'literal "$1"' > checkout/file
+(umask 077; : > checkout/private)
+"#;
+        let foreground = name == "foreground";
+        let finish = if foreground {
+            // Bound the child even if its parent disappears: wait_for's 20 s in 50 ms steps.
+            r#"left=400
+until test -f during/file; do
+    test "$left" -gt 0 || exit 1
+    left=$((left - 1))
+    sleep 0.05
+done"#
+        } else {
+            "exit 7"
+        };
+        input["command"] = json!(format!("{command}{finish}"));
+        let call = ToolCall {
+            id: name.into(),
+            name: "shell".into(),
+            input,
+        };
+        let out = std::thread::scope(|scope| {
+            if foreground {
+                scope.spawn(|| {
+                    assert!(wait_for(|| checkout.join("file").exists()));
+                    private_write(&work.path().join("during"));
+                });
+            }
+            shell.execute(&call, &owner)
+        });
+        assert!(!out.is_error, "{name}: {}", out.content);
+        let body: Value = serde_json::from_str(&out.content).unwrap();
+        let mask = if foreground {
+            assert_eq!(body["exit_code"], 0);
+            body["stdout"].as_str().unwrap().to_owned()
+        } else {
+            let id = body["job_id"].as_str().unwrap();
+            let job = || jobs.store().get_job(id).unwrap().unwrap();
+            assert!(wait_for(|| job().status == JobStatus::Exited));
+            let job = job();
+            assert_eq!(job.exit_code, Some(7));
+            assert_eq!(call.input["command"], job.command);
+            if let Some(wake) = call.input.get("wake_on") {
+                let watch = body["watch_id"].as_str().unwrap();
+                let record = jobs
+                    .store()
+                    .get_record(ouro_arc::KIND_JOB_MONITORS, watch)
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(record.body["job_id"], id);
+                assert_eq!(&record.body["wake_on"], wake);
+                assert_eq!(record.body["command"], job.command);
+            }
+            let log = Path::new(&job.log_path);
+            let dir = log.parent().unwrap();
+            assert_eq!(mode(dir), 0o700);
+            assert_eq!(mode(log), 0o600);
+            assert_eq!(mode(&dir.join("exit")), 0o600);
+            assert_eq!(fs::read_to_string(dir.join("exit")).unwrap(), "7");
+            fs::read_to_string(log).unwrap()
+        };
+        assert_eq!(
+            fs::read_to_string(checkout.join("file")).unwrap(),
+            r#"literal "$1""#
+        );
+        assert_eq!(mode(&checkout.join("private")), 0o600);
+        seen.push(format!(
+            "{name}: {} {:03o} {:03o}",
+            mask.trim(),
+            mode(&checkout.join("file")),
+            mode(&checkout),
+        ));
+        if foreground {
+            let denied = run(&shell, "shell", json!({"command": ": > forbidden"}));
+            assert!(denied.is_error && denied.content.contains("sandbox_unavailable"));
+            assert!(!work.path().join("forbidden").exists());
+        }
+        private_write(&state.path().join(name));
+    }
+    private_write(&state.path().join("after"));
+    assert_eq!(mode(jobs.store().path()), 0o600);
+    assert_eq!(
+        seen,
+        [
+            "foreground: u=rwx,g=rx,o=rx 644 755",
+            "background: u=rwx,g=rx,o=rx 644 755",
+            "watch-exit: u=rwx,g=rx,o=rx 644 755",
+            "watch-line: u=rwx,g=rx,o=rx 644 755",
+        ]
+    );
+}
+
 #[test]
 fn background_jobs_survive_a_restart_and_can_be_killed() {
     let work = tempfile::tempdir().unwrap();
