@@ -89,6 +89,11 @@ export function readAwaitDefinition(agentRoot: string, name: string): AwaitFile 
   }
 }
 
+/** The friend an await was filed for, open or already closed (its own turn may close it and go on working); null when nobody or unreadable. */
+export function awaitFiledFor(agentRoot: string, name: string): string | null {
+  return (readAwaitDefinition(agentRoot, name) ?? readAwaitDoneDefinition(agentRoot, name))?.filed_for_friend_id ?? null
+}
+
 /**
  * Default delivery deps for the await alert path used from the tool.
  * Mirrors the proactive-outreach pattern: queue to the private-runtime pending

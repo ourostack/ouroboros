@@ -1,0 +1,1 @@
+A reminder an agent leaves itself during a release rehearsal stays a rehearsal when it fires. Before, its later turn ran as the agent itself, so it could change the house for real after the rehearsal had ended.
