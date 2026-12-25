@@ -273,7 +273,7 @@ fn waits_fix_rate_limits_and_outages_but_never_credentials_or_overflow() {
     assert!(at(408, &[], "").is_outage());
 
     let auth = at(401, &[("retry-after", "5")], "invalid x-api-key");
-    assert!(matches!(&auth, ModelError::Invalid(m) if m.contains("HTTP 401")));
+    assert!(matches!(&auth, ModelError::SignInRefused { why, .. } if why.contains("HTTP 401")));
     assert!(!auth.is_outage());
     assert_eq!(retry_after_hint_ms(&auth), None);
     assert!(matches!(at(403, &[], "forbidden"), ModelError::Invalid(m) if m.contains("HTTP 403")));
@@ -472,7 +472,11 @@ fn policy_retries_only_what_a_wait_can_fix() {
     let p = RetryPolicy::default();
     let limited = |ms| ModelError::RateLimited { retry_after_ms: ms };
     for terminal in [
-        ModelError::Invalid("authentication or authorization rejected (HTTP 401): no".into()),
+        ModelError::SignInRefused {
+            provider: None,
+            why: "HTTP 401: no".into(),
+        },
+        ModelError::Invalid("authorization rejected (HTTP 403): no".into()),
         ModelError::ContextOverflow("too long".into()),
         ModelError::QuotaExhausted("HTTP 402: pay up".into()),
         ModelError::InvalidRequest("HTTP 400: refused".into()),
@@ -611,7 +615,8 @@ fn retrying_executor_never_spends_a_retry_on_auth_overflow_or_quota() {
         (
             401,
             "invalid x-api-key",
-            (|e: &ModelError| matches!(e, ModelError::Invalid(_))) as fn(&ModelError) -> bool,
+            (|e: &ModelError| matches!(e, ModelError::SignInRefused { .. }))
+                as fn(&ModelError) -> bool,
         ),
         (403, "forbidden", |e| matches!(e, ModelError::Invalid(_))),
         (400, "prompt is too long: 9 tokens > 8 maximum", |e| {
@@ -797,7 +802,7 @@ fn limited(retry_after: &str) -> FakeResponse {
 }
 
 #[test]
-fn a_fallback_that_can_answer_does_so_without_a_wait_but_not_on_401() {
+fn a_fallback_that_can_answer_does_so_without_a_wait() {
     let x = lane();
     x.primary.push(limited("1"));
     x.backup.push(FakeResponse::sse(&ok_stream("from backup")));
@@ -814,12 +819,33 @@ fn a_fallback_that_can_answer_does_so_without_a_wait_but_not_on_401() {
 
     let x = lane();
     x.primary.push(FakeResponse::new(401, "invalid x-api-key"));
-    assert!(matches!(
-        fail(&x.exec, &req("claude-opus-4-7")),
-        ModelError::Invalid(_)
-    ));
-    assert_eq!(x.primary.request_count(), 1);
-    assert_eq!(x.backup.request_count(), 0);
+    x.backup.push(FakeResponse::sse(&ok_stream("from backup")));
+    let ev = events(&x.exec, &req("claude-opus-4-7"));
+    assert_eq!(text_of(&ev), "from backup");
+}
+
+/// Whichever model fails last, the turn hears of the sign-in, by the provider's name: that is what
+/// it waits for.
+#[test]
+fn a_refused_sign_in_is_what_a_lane_that_cannot_answer_reports() {
+    let refused = || FakeResponse::new(401, "invalid x-api-key");
+    for (first, second) in [(refused(), limited("2")), (limited("2"), refused())] {
+        let x = lane();
+        x.primary.push(first);
+        x.backup.push(second);
+        let error = fail(&x.exec, &req("claude-opus-4-7"));
+        assert!(
+            matches!(
+                &error,
+                ModelError::SignInRefused {
+                    provider: Some(_),
+                    ..
+                }
+            ),
+            "{error:?}"
+        );
+        assert!(x.sleeper.waits().is_empty(), "the turn does the waiting");
+    }
 }
 
 #[test]

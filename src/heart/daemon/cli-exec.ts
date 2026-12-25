@@ -11190,6 +11190,8 @@ export async function runOuroCli(args: string[], deps: OuroCliDeps = createDefau
   if (command.kind === "message.send") {
     const reply = await messageV2Agent(command, deps)
     if (reply !== null) return reply
+    // The v1 queue, wake and offline fallback know only the actual sender, ouro-cli.
+    delete command.caller
   }
   if (command.kind === "daemon.stop") {
     const stopped = await stopV2Agents(command, deps)

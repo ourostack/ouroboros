@@ -14,6 +14,9 @@ use url::Url;
 const MAX_ERROR_BODY_BYTES: u64 = 4_096;
 /// Keeps one catch-up answer small, whatever piled up; the next pass reads on.
 const ROWS_PER_READ: usize = 200;
+// 2^53 - 1: Ouroboros 2026-12-25, BlueBubbles sends ROWIDs as JavaScript numbers;
+// derived from Number.MAX_SAFE_INTEGER, beyond which distinct rows can round to the same value.
+const MAX_EXACT_ROW: u64 = 9_007_199_254_740_991;
 
 /// Returns true when `raw` explicitly uses plain `http://` targeting a loopback host
 /// (`127.0.0.1`, `localhost`, or `[::1]`).
@@ -513,43 +516,146 @@ impl BlueBubblesApi {
         Ok(body["data"].take())
     }
 
-    /// The first [`ROWS_PER_READ`] messages at or past a row of the Messages database, sent or
-    /// received, in row order. BlueBubbles sorts by date, so the database picks the rows.
+    /// The first bounded row window at or past `row`. Date ordering cannot select that window,
+    /// so find its first row with existence queries before asking for the complete window.
     pub fn messages_from(&self, row: u64) -> Result<Vec<(u64, Value)>, RpcError> {
-        let mut rows = self.query_messages(json!({
-            "where": [{
-                "statement": "message.ROWID IN (SELECT ROWID FROM message WHERE ROWID >= :row \
-                              ORDER BY ROWID LIMIT :rows)",
-                "args": {"row": row, "rows": ROWS_PER_READ},
-            }],
-            "with": ["chat", "attachment"], "limit": ROWS_PER_READ,
-        }))?;
+        let Some(candidate) = self.row_in_range(row, None, true)? else {
+            return Ok(Vec::new());
+        };
+        let (mut low, mut high) = (row, candidate);
+        while low < high {
+            let mid = low + (high - low) / 2;
+            if self.row_in_range(low, Some(mid), true)?.is_some() {
+                high = mid;
+            } else {
+                low = mid + 1;
+            }
+        }
+        self.message_window(
+            low,
+            low.saturating_add(ROWS_PER_READ as u64 - 1)
+                .min(MAX_EXACT_ROW),
+        )
+    }
+
+    /// All linked messages in a row interval that cannot contain more than a page.
+    pub(crate) fn message_window(&self, row: u64, end: u64) -> Result<Vec<(u64, Value)>, RpcError> {
+        if row > end {
+            return Ok(Vec::new());
+        }
+        if end > MAX_EXACT_ROW || end - row >= ROWS_PER_READ as u64 {
+            return Err(Self::unreadable_messages());
+        }
+        let mut rows = self.query_messages(
+            json!({
+                "where": [{
+                    "statement": "message.ROWID >= :row AND message.ROWID <= :end",
+                    "args": {"row": row, "end": end},
+                }],
+                "with": ["chat", "attachment"], "limit": ROWS_PER_READ,
+            }),
+            true,
+        )?;
+        if rows.iter().any(|(id, _)| *id < row || *id > end) {
+            return Err(Self::unreadable_messages());
+        }
         rows.sort_by_key(|(id, _)| *id);
+        if rows.windows(2).any(|pair| pair[0].0 == pair[1].0) {
+            return Err(Self::unreadable_messages());
+        }
         Ok(rows)
     }
 
-    /// The row of the newest message, by its date.
+    /// The highest row, independent of the order of message dates.
     pub fn newest_row(&self) -> Result<Option<u64>, RpcError> {
-        let newest = self.query_messages(json!({"sort": "DESC", "limit": 1}))?;
-        Ok(newest.first().map(|(id, _)| *id))
+        let Some(mut low) = self.row_in_range(0, None, false)? else {
+            return Ok(None);
+        };
+        let mut step = 1u64;
+        loop {
+            let probe = low.saturating_add(step).min(MAX_EXACT_ROW);
+            if probe == low {
+                return Ok(Some(low));
+            }
+            if let Some(found) = self.row_in_range(probe, None, false)? {
+                low = found;
+                step = step.saturating_mul(2);
+            } else {
+                let mut high = probe - 1;
+                while low < high {
+                    let mid = low + (high - low).div_ceil(2);
+                    if let Some(found) = self.row_in_range(mid, None, false)? {
+                        low = found;
+                    } else {
+                        high = mid - 1;
+                    }
+                }
+                return Ok(Some(low));
+            }
+        }
     }
 
-    fn query_messages(&self, ask: Value) -> Result<Vec<(u64, Value)>, RpcError> {
+    fn row_in_range(
+        &self,
+        row: u64,
+        end: Option<u64>,
+        linked: bool,
+    ) -> Result<Option<u64>, RpcError> {
+        if row > MAX_EXACT_ROW {
+            return Err(Self::unreadable_messages());
+        }
+        let clause = match end {
+            Some(end) => json!({
+                "statement": "message.ROWID >= :row AND message.ROWID <= :end",
+                "args": {"row": row, "end": end},
+            }),
+            None => json!({"statement": "message.ROWID >= :row", "args": {"row": row}}),
+        };
+        let mut ask = json!({"where": [clause], "limit": 1});
+        if linked {
+            ask["with"] = json!(["chat"]);
+        }
+        let rows = self.query_messages(ask, false)?;
+        let found = rows.first().map(|(id, _)| *id);
+        if rows.len() > 1 || found.is_some_and(|id| id < row || id > end.unwrap_or(MAX_EXACT_ROW)) {
+            return Err(Self::unreadable_messages());
+        }
+        Ok(found)
+    }
+
+    fn query_messages(&self, ask: Value, complete: bool) -> Result<Vec<(u64, Value)>, RpcError> {
         let mut body = self.post_json("api/v1/message/query", &ask)?;
-        let unreadable = || {
-            RpcError::new(
-                code::RETRYABLE,
-                "BlueBubbles sent an unreadable message list",
-            )
-        };
         let Value::Array(messages) = body["data"].take() else {
-            return Err(unreadable());
+            return Err(Self::unreadable_messages());
         };
+        let metadata = &body["metadata"];
+        let count = messages.len() as u64;
+        if body["status"] != 200
+            || metadata["offset"].as_u64() != Some(0)
+            || metadata["count"].as_u64() != Some(count)
+            || metadata["limit"].as_u64() != ask["limit"].as_u64()
+            || metadata["total"]
+                .as_u64()
+                .is_none_or(|total| total < count || (total > 0 && count == 0))
+            || (complete && !complete_page(Some(metadata), messages.len()))
+        {
+            return Err(Self::unreadable_messages());
+        }
         messages
             .into_iter()
-            .map(|m| Some((m["originalROWID"].as_u64()?, m)))
+            .map(|m| {
+                let id = m["originalROWID"].as_u64()?;
+                (id <= MAX_EXACT_ROW).then_some((id, m))
+            })
             .collect::<Option<_>>()
-            .ok_or_else(unreadable)
+            .ok_or_else(Self::unreadable_messages)
+    }
+
+    fn unreadable_messages() -> RpcError {
+        RpcError::new(
+            code::RETRYABLE,
+            "BlueBubbles sent an unreadable message list",
+        )
     }
 
     /// The URLs BlueBubbles posts its events to.

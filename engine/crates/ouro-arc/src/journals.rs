@@ -903,11 +903,47 @@ impl ArcStore {
                 read.push((*key).to_string());
             }
             tx.conn().execute(
-                "UPDATE inbound_journal SET payload = json_set(payload, '$.waited', json(?1)) \
-                 WHERE idempotency_key = ?2",
-                params![serde_json::to_string(&waited)?, reader],
+                "UPDATE inbound_journal SET payload = json_set(payload, '$.waited', json(?1), \
+                 '$.waited_context', json(?2)) WHERE idempotency_key = ?3",
+                params![serde_json::to_string(&waited.messages)?, serde_json::to_string(&waited.context)?, reader],
             )?;
             Ok(read)
+        })
+    }
+
+    /// Has the running turn `reader` answer the messages that came after it and say the same from
+    /// the same sender in the same session, because whoever sent it asked again. Each is over,
+    /// recorded as joined to it.
+    pub fn join_resent(&self, reader: &str, now_ms: u64) -> Result<()> {
+        self.transaction(|tx| {
+            let asked = |row: &str| {
+                format!(
+                    "json_remove({row}.payload, '$.inbound_key', '$.owner', '$.command', \
+                     '$.stepped', '$.alive_ms')"
+                )
+            };
+            let sql = format!(
+                "SELECT i.idempotency_key FROM inbound_journal r \
+                 JOIN inbound_journal i ON i.seq > r.seq AND i.transport = r.transport \
+                 JOIN turn_attempts t ON t.inbound_key = i.idempotency_key \
+                 WHERE r.idempotency_key = ?1 AND t.status IN ('pending', 'running') \
+                 AND t.last_error IS NULL AND {} = {}",
+                asked("i"),
+                asked("r"),
+            );
+            let resent = tx
+                .conn()
+                .prepare(&sql)?
+                .query_map([reader], |r| r.get(0))?
+                .collect::<std::result::Result<Vec<String>, _>>()?;
+            for key in resent {
+                let Some(turn) = load_turn(tx, &key)? else {
+                    continue;
+                };
+                set_turn(tx, &key, TurnStatus::Completed, turn.attempts, None, None)?;
+                set_flag(tx, &joined_flag(reader, &key), true, now_ms)?;
+            }
+            Ok(())
         })
     }
 
@@ -922,7 +958,7 @@ impl ArcStore {
                 |r| r.get(0),
             )?;
             if is_set {
-                waited(tx, key)
+                Ok(waited(tx, key)?.messages)
             } else {
                 Ok(Vec::new())
             }
@@ -957,8 +993,10 @@ impl ArcStore {
         })
     }
 
-    /// No model step ran while a restarted turn waited for an interrupted send.
-    /// Return only this claim, without spending a failure attempt on shutdown.
+    /// Puts back a turn that stopped waiting before its end: for an interrupted send, or for a
+    /// sign-in. Returns only this claim, without spending a failure attempt on shutdown. An
+    /// attempt noted by [`Self::note_turn_step`] stays counted, so that the turn is known as one
+    /// cut off ([`Self::cut_off_turns`]).
     pub fn defer_waiting_turn(&self, key: &str, attempt: u32) -> Result<()> {
         self.transaction(|tx| {
             if attempt == 0 || !owns_attempt(tx, key, attempt)? {
@@ -967,7 +1005,14 @@ impl ArcStore {
                     detail: "the waiting attempt no longer owns the turn".into(),
                 });
             }
-            set_turn(tx, key, TurnStatus::Pending, attempt - 1, None, None)
+            let stepped: Option<u32> = tx.conn().query_row(
+                "SELECT json_extract(payload, '$.stepped') FROM inbound_journal \
+                 WHERE idempotency_key = ?1",
+                [key],
+                |r| r.get(0),
+            )?;
+            let counted = attempt - u32::from(stepped != Some(attempt));
+            set_turn(tx, key, TurnStatus::Pending, counted, None, None)
         })
     }
 
@@ -1856,16 +1901,37 @@ fn load_turn(tx: &Tx<'_>, key: &str) -> Result<Option<TurnAttempt>> {
     .transpose()
 }
 
-/// The messages turn `key` reads, each with when it came in: its own when it took in no other.
-fn waited(tx: &Tx<'_>, key: &str) -> Result<Vec<(String, u64)>> {
-    let list: String = tx.conn().query_row(
+/// Keep the original (message, time) pairs readable by older daemons. Append the matching
+/// attribution in the same order, even when a reader taking in a batch is itself taken in.
+struct Waited {
+    messages: Vec<(String, u64)>,
+    context: Vec<Value>,
+}
+
+impl Waited {
+    fn extend(&mut self, other: Self) {
+        self.messages.extend(other.messages);
+        self.context.extend(other.context);
+    }
+}
+
+fn waited(tx: &Tx<'_>, key: &str) -> Result<Waited> {
+    let (list, sources): (String, String) = tx.conn().query_row(
         "SELECT COALESCE(json_extract(payload, '$.waited'), \
-         json_array(json_array(json_extract(payload, '$.message'), received_at_ms))) \
+         json_array(json_array(json_extract(payload, '$.message'), received_at_ms))), \
+         COALESCE(json_extract(payload, '$.waited_context'), json_array(json_object(\
+         'trust_source', json_extract(payload, '$.trust_source'), \
+         'claimed_name', json_extract(payload, '$.claimed_name'), \
+         'caller_why', json_extract(payload, '$.caller_why')))) \
          FROM inbound_journal WHERE idempotency_key = ?1",
         [key],
-        |r| r.get(0),
+        |r| Ok((r.get(0)?, r.get(1)?)),
     )?;
-    Ok(serde_json::from_str(&list)?)
+    let messages: Vec<(String, u64)> = serde_json::from_str(&list)?;
+    let mut context: Vec<Value> = serde_json::from_str(&sources)?;
+    // An older daemon could have appended more messages without recording a source.
+    context.resize_with(messages.len(), || json!({}));
+    Ok(Waited { messages, context })
 }
 
 /// `last_error` says why the latest attempt failed, so starting an attempt (`started_ms`) clears

@@ -780,8 +780,8 @@ const SLOW_STOP_MS: u64 = 60_000;
 // restart that day, so a restart alone wakes nobody; guess.
 const LONG_CREDENTIAL_WAIT_MS: u64 = 10 * 60_000;
 
-/// The turns waiting for a credential the daemon can't read yet. Red once the wait is longer than
-/// a restart explains.
+/// The turns waiting for a credential the daemon can't read yet, or that its provider refuses. Red
+/// once the wait is longer than a restart explains.
 fn credential_wait_line(wait: &Value) -> Line {
     let waited = wait["waiting_ms"].as_u64().unwrap_or(0);
     let turns = match wait["turns"].as_u64().unwrap_or(0) {
@@ -790,16 +790,28 @@ fn credential_wait_line(wait: &Value) -> Line {
     };
     let ok = waited < LONG_CREDENTIAL_WAIT_MS;
     let provider = text(&wait["provider"]);
+    let refused = wait["refused"] == true;
+    let (wrong, then) = if refused {
+        (
+            "the provider refuses",
+            "goes on by itself once a new one is stored",
+        )
+    } else {
+        ("the daemon can't read yet", "runs by itself once it can")
+    };
     Line {
         area: "turns".into(),
         ok,
         says: format!(
-            "{turns} waited up to {} for the `{provider}` credential, which the daemon can't read yet ({}); each runs by itself once it can",
+            "{turns} waited up to {} for the `{provider}` credential, which {wrong} ({}); each {then}",
             imessage_health::age_text(waited),
             text(&wait["why"])
         ),
         fix: (!ok).then(|| {
             let agent = shell_word(&text(&wait["agent"]));
+            if refused {
+                return format!("sign in again: {}", ouro_daemon::providers::sign_in(&agent, &provider));
+            }
             format!(
                 "fix what it says (often `ouro vault unlock --agent {agent}`); `ouro vault status --agent {agent}` says whether the vault is open"
             )
@@ -2601,6 +2613,15 @@ mod tests {
                 .unwrap()
                 .contains("ouro vault unlock --agent keeper")
         );
+        d["credential_waits"][0]["refused"] = json!(true);
+        let line = says(&d);
+        assert!(
+            line.says.contains("which the provider refuses"),
+            "{}",
+            line.says
+        );
+        let sign_in = "`ouro auth --agent keeper --provider github-copilot`";
+        assert_eq!(line.fix.unwrap(), format!("sign in again: {sign_in}"));
     }
 
     #[test]

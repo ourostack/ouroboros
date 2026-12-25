@@ -5,7 +5,15 @@ import * as path from "path"
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 import { gateCommandArgs } from "../../../heart/daemon/cli-gate"
 
-const store = vi.hoisted(() => ({ key: null as string | null, vault: { ok: false, reason: "missing", error: "no item" } as Record<string, unknown> }))
+const store = vi.hoisted(() => ({
+  key: null as string | null,
+  vault: { ok: false, reason: "missing", error: "no item" } as Record<string, unknown>,
+  get: vi.fn<(item: string) => Promise<{ domain: string } | null>>(),
+}))
+vi.mock("../../../repertoire/credential-access", async (original) => ({
+  ...await original<Record<string, unknown>>(),
+  getCredentialStore: () => ({ get: store.get }),
+}))
 vi.mock("../../../a2a/key-store", () => ({
   a2aKeySlot: () => ({ kind: "macos-keychain", describe: "macos-keychain (test)", read: () => store.key, add: (seed: string) => { store.key = seed } }),
   a2aKeySlotAt: () => null,
@@ -16,6 +24,7 @@ vi.mock("../../../heart/runtime-credentials", async (original) => ({
 }))
 import { didKeyIdentityFromEd25519, ready } from "@ouro.bot/friends/a2a-client"
 import { runOuroCli, type OuroCliDeps } from "../../../heart/daemon/daemon-cli"
+import { refreshMachineRuntimeCredentialConfig } from "../../../heart/runtime-credentials"
 import { defaultA2APort } from "../../../a2a/config"
 
 const platform = Object.getOwnPropertyDescriptor(process, "platform")!
@@ -31,9 +40,14 @@ beforeEach(() => {
   Object.defineProperty(process, "platform", { ...platform, value: "darwin" })
   store.key = null
   store.vault = { ok: false, reason: "missing", error: "no item" }
+  store.get.mockReset().mockResolvedValue(null)
+  vi.mocked(refreshMachineRuntimeCredentialConfig).mockClear()
   dir = fs.mkdtempSync(path.join(os.tmpdir(), "ouro-a2a-v2-"))
   root = path.join(dir, "AgentBundles", "ada.ouro")
   fs.mkdirSync(path.join(root, "a2a"), { recursive: true })
+  fs.mkdirSync(path.join(dir, ".ouro-cli"))
+  // Early v2 wrote the shared ID without dates. Looking for v1's config must not repair the file.
+  fs.writeFileSync(path.join(dir, ".ouro-cli", "machine.json"), JSON.stringify({ schemaVersion: 1, machineId: "machine_test", hostnameAliases: [] }))
   agentJson()
   fs.writeFileSync(path.join(root, "bundle-meta.json"), JSON.stringify({ engine: "rust-v2" }))
 })
@@ -92,8 +106,119 @@ function mac(sense?: { ok: boolean; code: string; says: string; runs_on?: string
 
 const works = { ok: true, code: "sense_ok", says: "last heard 2m ago" }
 const cutOff = { ok: false, code: "sense_disconnected", says: "sense-a2a isn't connected" }
+const keyId = `z6Mk${"a".repeat(44)}`
+const published = `did:key:${keyId}`
+const item = `runtime/a2a-keys/${keyId}`
 
 describe("ouro connect a2a on ouro-v2", () => {
+  describe("changing the port of an agent with a published DID", () => {
+    const listen = "127.0.0.1:18961"
+    const senses = { a2a: { enabled: true, listen } }
+    const vault = { email: "ada@example.com" }
+
+    async function refused(why: RegExp, machine = path.join(dir, ".ouro-cli", "machine.json")) {
+      known(published)
+      const jobs = path.join(dir, "Library", "LaunchAgents")
+      fs.mkdirSync(jobs, { recursive: true })
+      const job = path.join(jobs, "bot.ouro.v2.ada.a2a.plist")
+      fs.writeFileSync(job, JSON.stringify({ ProgramArguments: ["sense-a2a", "--listen", listen] }))
+      const snapshot = () => [
+        job, path.join(root, "agent.json"), path.join(root, "a2a", "public-identity.json"), machine,
+      ].map((file) => fs.readFileSync(file))
+      const before = snapshot()
+      const here = mac(works)
+      const result = here.connect("a2a", "--port", "18962")
+      await expect(result).rejects.toMatchObject({ code: "a2a-key-unsettled", message: expect.stringMatching(why) })
+      await expect(result).rejects.toThrow("Nothing was changed")
+      expect(here.runV2Command).not.toHaveBeenCalled()
+      expect(here.deps.captureV2Command).not.toHaveBeenCalled()
+      expect(here.fetchImpl).not.toHaveBeenCalled()
+      expect(here.deps.writeStdout).not.toHaveBeenCalled()
+      expect(snapshot()).toEqual(before)
+      expect(store.key).toBeNull()
+    }
+
+    it.each(["no vault", "no machine config", "no key"])("keeps the working job and names the key to restore: %s", async (missing) => {
+      agentJson({ senses, vault: missing === "no vault" ? undefined : vault })
+      if (missing === "no key") store.vault = { ok: true, config: { a2a: { port: 18961 } } }
+      await refused(new RegExp(`^(?!.*lock).*key for ${published} is missing.*sense-a2a identity --identity-id ada --move-key-file`, "i"))
+      if (missing === "no vault") {
+        expect(refreshMachineRuntimeCredentialConfig).not.toHaveBeenCalled()
+        expect(store.get).not.toHaveBeenCalled()
+      } else {
+        expect(refreshMachineRuntimeCredentialConfig).toHaveBeenCalledWith("ada", "machine_test")
+        expect(store.get.mock.calls).toEqual([[item]])
+      }
+    })
+
+    it("does not mistake a broken agent.json for an agent without a vault", async () => {
+      fs.writeFileSync(path.join(root, "agent.json"), "{")
+      await refused(/couldn't read .*agent\.json/i)
+      expect(refreshMachineRuntimeCredentialConfig).not.toHaveBeenCalled()
+      expect(store.get).not.toHaveBeenCalled()
+    })
+
+    it("distinguishes an unreadable machine config from a missing one", async () => {
+      agentJson({ senses, vault })
+      store.vault = { ok: false, reason: "unavailable", error: "vault is locked." }
+      await refused(/vault is locked.*ouro vault unlock --agent ada/)
+      expect(store.get).not.toHaveBeenCalled()
+    })
+
+    it("does not declare the key missing or repair a malformed machine ID", async () => {
+      agentJson({ senses, vault })
+      fs.writeFileSync(path.join(dir, ".ouro-cli", "machine.json"), "{}")
+      await refused(/couldn't check.*did:key:.*machine\.json/i)
+      expect(refreshMachineRuntimeCredentialConfig).not.toHaveBeenCalled()
+      expect(store.get.mock.calls).toEqual([[item]])
+    })
+
+    it("does not treat an inaccessible machine ID as absent", async () => {
+      agentJson({ senses, vault })
+      const folder = path.join(dir, ".ouro-cli")
+      fs.renameSync(folder, path.join(dir, "saved"))
+      fs.writeFileSync(folder, "not a directory")
+      await refused(/couldn't check.*did:key:.*machine\.json/i, folder)
+      expect(store.get.mock.calls).toEqual([[item]])
+    })
+
+    it("does not create a machine ID on refusal", async () => {
+      agentJson({ senses, vault })
+      const machine = path.join(dir, ".ouro-cli", "machine.json")
+      fs.rmSync(machine)
+      known(published)
+      const here = mac(works)
+      await expect(here.connect("a2a", "--port", "18962")).rejects.toThrow(`key for ${published} is missing`)
+      expect(here.runV2Command).not.toHaveBeenCalled()
+      expect(fs.existsSync(machine)).toBe(false)
+    })
+
+    it("does not claim a key is missing when the vault lookup failed", async () => {
+      agentJson({ senses, vault })
+      store.get.mockRejectedValue(new Error("vault unavailable"))
+      await refused(/couldn't check.*did:key:.*vault.*ouro vault status --agent ada/i)
+      expect(store.get.mock.calls).toEqual([[item]])
+    })
+  })
+
+  it("lets v2 restore the published key even without v1 machine config or a local machine ID", async () => {
+    known(published)
+    agentJson({ vault: { email: "ada@example.com" } })
+    store.get.mockResolvedValue({ domain: item })
+    const here = mac(works)
+    await here.connect("a2a", "--port", "18962")
+    const machine = path.join(dir, ".ouro-cli", "machine.json")
+    fs.writeFileSync(machine, "{")
+    await here.connect("a2a", "--port", "18964")
+    expect(fs.readFileSync(machine, "utf8")).toBe("{")
+    fs.rmSync(machine)
+    await here.connect("a2a", "--port", "18963")
+    expect(fs.existsSync(machine)).toBe(false)
+    expect(store.get.mock.calls).toEqual([[item], [item], [item]])
+    expect(store.key).toBeNull()
+    expect(here.asked()).toEqual(["--listen 127.0.0.1:18962", "--listen 127.0.0.1:18964", "--listen 127.0.0.1:18963"])
+  })
+
   it("listens where it is told, and keeps what isn't said", async () => {
     const fresh = mac()
     await fresh.connect("a2a")
@@ -149,9 +274,14 @@ describe("ouro connect a2a on ouro-v2", () => {
     agentJson({ vault: { email: "ada@example.com" } })
     const here = mac()
     await here.connect("a2a")
-    known((await key()).did)
+    expect(store.get).not.toHaveBeenCalled()
+    known(published)
     store.vault = { ok: true, config: { a2a: { identity: { ed25519Seed: (await key()).seed } } } }
+    await expect(here.connect("a2a")).rejects.toThrow(`key for ${published} is missing`)
+    expect(here.runV2Command).toHaveBeenCalledTimes(1)
+    store.get.mockResolvedValue({ domain: item })
     await here.connect("a2a")
+    expect(store.get.mock.calls).toEqual([[item], [item]])
     expect(store.key).toBeNull()
     expect(here.runV2Command).toHaveBeenCalledTimes(2)
 
@@ -176,9 +306,11 @@ describe("ouro connect a2a on ouro-v2", () => {
     agentJson({ senses: { a2a: { enabled: true, listen: "0.0.0.0:18999" } } })
     const more = " For agents on other machines, or when that address changes, run: ouro connect a2a --agent ada --public-url <https address that leads here>"
     const direct = mac(works, { did: "did:key:z1", url: "https://ada.example/x" })
-    expect(await direct.connect("a2a")).toBe(`Other agents (A2A) is set up. last heard 2m ago. Other agents need its card: https://ada.example/.well-known/agent-card.json${more}`)
+    const add = " Before another agent can write, add it here: `ouro a2a onboard --agent ada"
+    expect(await direct.connect("a2a")).toBe(`Other agents (A2A) is set up. last heard 2m ago. Share its card: https://ada.example/.well-known/agent-card.json.${add} --card-url <the other agent's card URL>\`.${more}`)
     expect(direct.fetchImpl).toHaveBeenCalledWith("http://127.0.0.1:18999/.well-known/agent-card.json", expect.anything())
-    expect(await mac(works, { did: "did:key:z1", url: null }).connect("a2a")).toContain("through its relay, as did:key:z1.")
+    expect(direct.runV2Command).not.toHaveBeenCalled()
+    expect(await mac(works, { did: "did:key:z1", url: null }).connect("a2a")).toContain(`through its relay, as did:key:z1.${add} --did <the other agent's DID> --name <name>\`.`)
     for (const nothing of [undefined, {}]) expect(await mac(works, nothing).connect("a2a")).toBe(`Other agents (A2A) is set up. last heard 2m ago.${more}`)
     expect(await mac({ ...works, runs_on: "new-mac" }).connect("a2a")).toBe("Other agents (A2A) is set up. Runs on new-mac, so leave it off here.")
   })

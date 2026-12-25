@@ -18,6 +18,28 @@ function git(cwd: string, ...args: string[]) {
   return childProcess.execFileSync("git", args, { cwd, env, encoding: "utf8" }).trim()
 }
 
+function requireCommitTips(bare: string) {
+  fs.writeFileSync(path.join(bare, "hooks/pre-receive"), `#!/bin/bash
+while read -r old new ref; do
+  [[ "$ref" == refs/run/* && "$new" =~ [^0] ]] || continue
+  kind=$(git cat-file -t "$new") || exit 1
+  if [ "$kind" != commit ]; then
+    echo "fatal error in commit_refs_rules: $ref points to a $kind" >&2
+    exit 1
+  fi
+  echo "$new" >> received
+done
+`, { mode: 0o755 })
+}
+
+function checkOwner(bare: string, owner: string, source: string) {
+  expect(git(bare, "cat-file", "-t", owner)).toBe("commit")
+  expect(git(bare, "show", "-s", "--format=%P", owner)).toBe(source)
+  expect(git(bare, "rev-parse", `${owner}^{tree}`)).toBe(git(bare, "rev-parse", `${source}^{tree}`))
+  const identity = "cargo-off-host <cargo-off-host@localhost>"
+  expect(git(bare, "show", "-s", "--format=%an <%ae>%n%cn <%ce>", owner)).toBe(`${identity}\n${identity}`)
+}
+
 // A clone whose origin is a local folder, a `gh` that answers as GitHub would, and a `rustup` that
 // says it was the one called. gh 2.97 and later refuse to print a log, which holds colour codes,
 // without --allow-escape-sequences, and older ones don't know that flag.
@@ -343,16 +365,30 @@ fi
     expect(run.stderr).toContain(ref())
   })
 
+  it("stops after one refused owner commit without dispatching or running locally", () => {
+    const { bare, cargo, calls } = setUp()
+    fs.writeFileSync(path.join(bare, "hooks/update"), `#!/bin/bash
+git cat-file -t "$3" >> attempts
+exit 1
+`, { mode: 0o755 })
+    const run = cargo(["--remote-only", "check"])
+    expect(run.status).toBe(1)
+    expect(fs.readFileSync(path.join(bare, "attempts"), "utf8")).toBe("commit\n")
+    expect(run.stderr).toContain("Nothing dispatched")
+    expect(calls()).toEqual([])
+    expect(git(bare, "for-each-ref", "refs/run")).toBe("")
+  })
+
   it.each(["visible", "unreadable"])("keeps an accepted ref after an uncertain push when origin is %s", (result) => {
     const { bare, repo, cargo, calls } = setUp()
     if (result === "unreadable") git(repo, "config", "remote.origin.uploadpack", "false")
     git(repo, "config", "remote.origin.receivepack", `git receive-pack "${bare}"; exit 1; :`)
-    const run = cargo(["check"])
+    const run = cargo(["--remote-only", "check"])
     const ref = git(bare, "for-each-ref", "--format=%(refname)", "refs/run")
     expect(run.status).toBe(1)
     expect(calls()).toEqual([])
     expect(ref).toContain("refs/run/")
-    expect(git(bare, "rev-parse", `${ref}^{commit}`)).toBe(git(repo, "rev-parse", "HEAD"))
+    checkOwner(bare, git(bare, "rev-parse", ref), git(repo, "rev-parse", "HEAD"))
     expect(run.stderr).toContain(result === "unreadable" ? `couldn't verify ${ref}` : `origin still has ${ref}`)
   })
 
@@ -379,20 +415,23 @@ fi
     expect(run.status).toBe(1)
   })
 
-  it("keeps a name recreated after dispatch by another run of the very same commit", () => {
+  it("keeps a name recreated after dispatch by another run of the very same commit in the same second", () => {
     const { base, bare, repo, cargo, calls, request, ref } = setUp({ dispatch: "replace" })
+    requireCommitTips(bare)
+    const sameSecond = { GIT_AUTHOR_DATE: "1700000000 +0000", GIT_COMMITTER_DATE: "1700000000 +0000" }
     const source = git(repo, "rev-parse", "HEAD")
-    expect(cargo(["check"]).status).toBe(0)
+    const first = cargo(["--remote-only", "check"], undefined, sameSecond)
+    expect(first.status, first.stderr).toBe(0)
     expect(request().inputs.sha).toBe(source)
     expect(git(bare, "for-each-ref", "refs/run")).toBe("")
 
-    const run = cargo(["check"])
+    const run = cargo(["--remote-only", "check"], undefined, sameSecond)
     const [replacement, original] = fs.readFileSync(path.join(base, "owners"), "utf8").trim().split("\n")
     expect(calls()).toEqual(["dispatch", "dispatch"])
     expect(request().inputs.sha).toBe(source)
     expect(git(bare, "for-each-ref", "--format=%(refname) %(objectname)", "refs/run")).toBe(`${ref()} ${replacement}`)
     expect(original === replacement).toBe(false)
-    for (const tip of [original, replacement]) expect(git(bare, "rev-parse", `${tip}^{commit}`)).toBe(source)
+    for (const tip of [original, replacement]) checkOwner(bare, tip, source)
     expect(run.status).toBe(1)
     expect(run.stderr).toContain(replacement)
     expect(run.stderr).toContain(original)
@@ -473,20 +512,25 @@ setTimeout(() => process.exit(1), ${watchdogMs})
     expect(git(bare, "for-each-ref", "--format=%(refname) %(objectname)", "refs/run")).toBe(`refs/run/other ${other}`)
   })
 
-  it("runs a test on GitHub with the worktree's uncommitted files, and leaves the branch and index alone", () => {
+  it("checks out uncommitted files through a commit-only remote and leaves the branch and index alone", () => {
     const { base, bare, repo, cargo, request } = setUp({ code: 101, dispatch: "checkout" })
+    requireCommitTips(bare)
+    fs.writeFileSync(path.join(repo, "engine/src/lib.rs"), "staged\n")
+    git(repo, "add", "engine/src/lib.rs")
     fs.writeFileSync(path.join(repo, "engine/src/lib.rs"), "edited\n")
     fs.writeFileSync(path.join(repo, "engine/src/new.rs"), "new\n")
     fs.writeFileSync(path.join(repo, "private-notes.txt"), "not engine code\n")
     const before = [git(repo, "status", "--porcelain"), git(repo, "rev-parse", "HEAD")]
 
-    const run = cargo(["test", "-p", "a crate", "--manifest-path", `${repo}/engine/Cargo.toml`])
+    const run = cargo(["--remote-only", "test", "-p", "a crate", "--manifest-path", `${repo}/engine/Cargo.toml`])
 
-    expect(run.status).toBe(101)
+    expect(run.status, run.stderr).toBe(101)
     expect(run.stdout).toBe(`error at ${repo}/engine/src/lib.rs\n`)
     expect(run.stderr).toContain("src/new.rs")
     expect(run.stderr).toContain("https://github.com/acme/widgets/actions/runs/7")
     const { inputs } = request()
+    checkOwner(bare, fs.readFileSync(path.join(bare, "received"), "utf8").trim(), inputs.sha)
+    expect(git(bare, "show", "-s", "--format=%P", inputs.sha)).toBe(before[1])
     expect(git(path.join(base, "runner"), "rev-parse", "HEAD")).toBe(inputs.sha)
     expect(git(bare, "cat-file", "-t", inputs.sha)).toBe("commit")
     expect(JSON.parse(inputs.args)).toEqual(["test", "-p", "a crate", "--manifest-path", "@root@/engine/Cargo.toml"])
@@ -495,6 +539,7 @@ setTimeout(() => process.exit(1), ${watchdogMs})
     expect(git(bare, "ls-tree", "-r", "--name-only", inputs.sha)).toContain("engine/src/new.rs")
     expect(git(bare, "ls-tree", "-r", "--name-only", inputs.sha)).not.toContain("private-notes")
     expect([git(repo, "status", "--porcelain"), git(repo, "rev-parse", "HEAD")]).toEqual(before)
+    expect(git(repo, "show", ":engine/src/lib.rs")).toBe("staged")
     expect(fs.readFileSync(path.join(base, "refs"), "utf8")).toContain("refs/run/")
     expect(git(bare, "for-each-ref", "refs/run")).toBe("")
   })

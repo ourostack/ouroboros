@@ -2715,6 +2715,7 @@ fn a_refusal_after_a_second_interruption_masks_the_notes_read_with_the_call() {
 /// Sends from another session while its own turn is on its first step.
 struct Crossing<'a> {
     d: &'a Daemon,
+    key: &'a str,
     text: &'a str,
     seen: Mutex<Vec<ModelRequest>>,
 }
@@ -2728,12 +2729,7 @@ impl ModelExecutor for Crossing<'_> {
         let mut seen = self.seen.lock().unwrap();
         seen.push(req.clone());
         if seen.len() == 1 {
-            delivered(
-                self.d,
-                "out:imessage:imessage:bb:msg:A1:1",
-                OWNER_CHAT,
-                self.text,
-            );
+            delivered(self.d, self.key, OWNER_CHAT, self.text);
         }
         drop(seen);
         SyntheticModel.complete(req, cancel)
@@ -2744,13 +2740,15 @@ impl ModelExecutor for Crossing<'_> {
 fn a_running_turn_sees_what_another_session_sent_before_its_next_step() {
     let dir = tempfile::tempdir().unwrap();
     let root = bundle(dir.path());
-    let d = Daemon::open(&root).unwrap();
+    let clock = Arc::new(ManualClock::new(T1430));
+    let d = Daemon::open(&root).unwrap().with_clock(clock.clone());
     inbound(&d, "A1", OWNER_CHAT, OWNER, None, "yo");
     let text = format!("{} I'll send the joint text on iMessage", "plan".repeat(80));
-    let run = |trust| {
+    let run = |trust, key: &str, words: &str| {
         let model = Crossing {
             d: &d,
-            text: &text,
+            key,
+            text: words,
             seen: Mutex::new(Vec::new()),
         };
         let mut req = TurnRequest::new(&format!("a2a:{trust:?}"), "/tool peek_session {}");
@@ -2760,7 +2758,7 @@ fn a_running_turn_sees_what_another_session_sent_before_its_next_step() {
         assert_eq!(seen.len(), 2, "the news never adds or skips a step");
         seen
     };
-    let seen = run(Trust::Family);
+    let seen = run(Trust::Family, "out:imessage:imessage:bb:msg:A1:1", &text);
     let news = seen[1].messages.last().unwrap().text();
     assert!(news.contains(ouro_mind::now::NEWS_PREFIX), "{news}");
     assert!(
@@ -2768,13 +2766,22 @@ fn a_running_turn_sees_what_another_session_sent_before_its_next_step() {
         "{news}"
     );
 
-    // A turn that answers someone else gets the gist, on its board, from the start.
-    let seen = run(Trust::Friend);
-    let board = turn_context(&seen[0]);
-    assert!(
-        board.contains("planplan") && !board.contains("joint text"),
-        "{board}"
-    );
+    // The first message is present at opening. A different one arrives before the next step.
+    clock.advance(MIN);
+    inbound(&d, "A2", OWNER_CHAT, OWNER, None, "continue");
+    let next = format!("CEDAR27 {}only after Friday", "detail ".repeat(30));
+    let seen = run(Trust::Friend, "out:imessage:imessage:bb:msg:A2:1", &next);
+    for request in &seen {
+        let sent = serde_json::to_string(&request.sendable()).unwrap();
+        for marker in ["planplan", "joint text", "CEDAR27", "only after Friday"] {
+            assert!(!sent.contains(marker), "other chat exposed {marker}");
+        }
+    }
+    let control = Recording(Mutex::default());
+    let mut req = TurnRequest::new("a2a:control", "what changed?");
+    req.trust = Trust::Family;
+    d.run_turn(&req, &control).unwrap();
+    assert!(turn_context(&control.0.lock().unwrap()[0]).contains(&next));
 }
 
 #[test]
@@ -2896,7 +2903,7 @@ fn only_a_turn_that_was_saved_whole_has_read_the_board() {
     let down = Down(Mutex::new(Vec::new()));
     d.run_turn(&req(Trust::Family), &down).unwrap_err();
     assert!(turn_context(&down.0.lock().unwrap()[0]).contains(&long(1)));
-    // Someone else's turn in the session gets the gist, which isn't a reading either.
+    // Someone else's turn in the session hasn't read these messages either.
     let friend = Recording(Mutex::new(Vec::new()));
     d.run_turn(&req(Trust::Friend), &friend).unwrap();
     let gist = turn_context(&friend.0.lock().unwrap()[0]);
@@ -2930,7 +2937,7 @@ fn a_refusal_the_harness_caused_says_to_fix_it_now() {
 }
 
 #[test]
-fn a_chat_a_friend_reads_keeps_only_the_gist_of_other_chats() {
+fn a_chat_a_friend_reads_does_not_get_an_unlinked_send() {
     use ouro_sense_host::identity::{GroupChat, Participant};
     let dir = tempfile::tempdir().unwrap();
     let root = bundle(dir.path());
@@ -2943,37 +2950,91 @@ fn a_chat_a_friend_reads_keeps_only_the_gist_of_other_chats() {
     let d = Daemon::open(&root).unwrap().with_clock(clock.clone());
     let secret = format!("{} the end", "x".repeat(300));
     delivered(&d, "notice:1", "chat-elsewhere", &secret);
+    let arc = d.arc_store().unwrap();
+    for (id, status) in [
+        ("ASK41", "asked"),
+        ("DUE42", "pending"),
+        ("CLOSED43", "kept"),
+    ] {
+        arc.put_record(
+            ouro_arc::KIND_OBLIGATIONS,
+            id,
+            &json!({
+                "status":status, "origin":{"friendId":"friend-owner"}, "told":false,
+                "words":format!("words-{id}"), "content":format!("title-{id}"),
+                "steps":[{"step":format!("step-{id}"), "done":null}]
+            }),
+        )
+        .unwrap();
+    }
     let who = |handle: &str, id: &str| Participant {
         handle: handle.into(),
         friend: Some((id.into(), id.into())),
     };
     let pat = who(OWNER, "friend-owner");
     let sam = who(SAM, "friend-sam");
-    let context = |session: &str, participants: Vec<Participant>| {
+    let context = |chat: &str, participants: Vec<Participant>, count: Option<usize>| {
         clock.advance(1);
-        let mut req = TurnRequest::new(session, "hi");
+        let key = format!("imessage:imessage:bb:msg:{chat}");
+        let handles: Vec<_> = participants.iter().map(|p| &p.handle).collect();
+        let mut payload = json!({"params":{
+            "transport":"imessage", "conversation_id":chat, "sender_external_id":OWNER,
+            "transport_meta":{"is_group":true, "participants":handles}
+        }});
+        if let Some(count) = count {
+            payload["params"]["transport_meta"]["participant_count"] = json!(count);
+        }
+        arc.record_inbound(
+            &InboundEvent {
+                transport: "imessage",
+                idempotency_key: &key,
+                payload: &payload,
+            },
+            clock.now_ms(),
+        )
+        .unwrap();
+        arc.begin_turn(&key, 1, clock.now_ms()).unwrap();
+        let mut req = TurnRequest::new(&format!("imessage:{chat}"), "hi");
+        req.transport = Some("imessage".into());
+        req.inbound_key = Some(key.clone());
         req.trust = Trust::Family;
+        req.friend_id = Some("friend-owner".into());
         req.group = Some(GroupChat {
             name: Some("Book club".into()),
             participants,
         });
         let model = Recording(Mutex::new(Vec::new()));
-        d.run_turn(&req, &model).unwrap();
+        d.run_turn_unjournaled(&req, &model, CancelToken::new())
+            .unwrap();
+        arc.complete_turn(&key).unwrap();
         turn_context(&model.0.lock().unwrap()[0])
     };
-    let mixed = context("imessage:mixed", vec![pat.clone(), sam]);
-    assert!(
-        mixed.contains("xxx") && !mixed.contains("the end"),
-        "{mixed}"
-    );
-    let unnamed = context("imessage:unnamed", vec![]);
-    assert!(!unnamed.contains("the end"), "{unnamed}");
-    for restricted in [&mixed, &unnamed] {
-        assert!(!restricted.contains("home/private"), "{restricted}");
-    }
-    let family = context("imessage:family", vec![pat]);
-    assert!(family.contains("the end"), "{family}");
+    let restricted = [
+        context("mixed", vec![pat.clone(), sam], Some(2)),
+        context("unnamed", vec![], Some(0)),
+        context("partial", vec![pat.clone()], Some(2)),
+        context("cached", vec![pat.clone()], None),
+        context("empty-event", vec![pat.clone()], Some(0)),
+    ];
+    let family = context("family", vec![pat], Some(1));
     assert!(family.contains("home/private (updated 1h ago)"), "{family}");
+    for board in &restricted {
+        assert!(!board.contains("home/private"), "{board}");
+    }
+    for marker in [
+        "xxx",
+        "the end",
+        "words-ASK41",
+        "step-ASK41",
+        "title-DUE42",
+        "words-CLOSED43",
+        "step-CLOSED43",
+    ] {
+        assert!(family.contains(marker), "missing Family control: {marker}");
+        for board in &restricted {
+            assert!(!board.contains(marker), "sender-only grant: {marker}");
+        }
+    }
 }
 
 /// A habit's turn as the scheduler runs it.

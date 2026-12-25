@@ -415,7 +415,8 @@ impl Mailbox {
             let lines: Vec<String> = words.into_iter().chain(job.file_notes()).collect();
             let pictures = job.read().filter_map(|file| file.picture.as_ref());
             let pictures = pictures.map(|(_, block)| block.clone()).collect();
-            self.token.steer_with(lines.join("\n"), pictures);
+            let sent_ms = job.params.sent_at;
+            self.token.steer_said(lines.join("\n"), pictures, sent_ms);
         }
         self.steers.push(Some(job));
     }
@@ -688,6 +689,16 @@ fn clip(text: &str, max: usize) -> String {
     format!("{}\u{2026}", cut.trim_end())
 }
 
+/// What the person may have heard from the turn that failed.
+#[derive(Clone, Copy, PartialEq)]
+enum Heard {
+    Nothing,
+    /// It failed while checking whether earlier replies arrived.
+    Unsure,
+    /// It had written to the chat.
+    Wrote,
+}
+
 /// The message a recovery turn starts from: what failed, where in the request the provider
 /// pointed if it said, what the failed turn was asked and what the agent last sent in the chat.
 fn recovery_brief(
@@ -697,12 +708,19 @@ fn recovery_brief(
     earlier: Option<&str>,
     recent: &[(u64, String)],
     now_ms: u64,
-    check_first: bool,
+    heard: Heard,
 ) -> String {
-    let mut brief = if check_first {
+    let mut brief = if heard == Heard::Unsure {
         format!(
             "[harness: recovery] This turn failed while checking earlier replies. An iMessage may not have arrived, or it may already be there. {}\n\n",
             owed::CHECK_IMESSAGE
+        )
+    } else if heard == Heard::Wrote {
+        String::from(
+            "[harness: recovery] Your turn answering the message below failed after you had \
+             written to this chat, so they may have their answer already: what you sent is listed \
+             below. This turn leaves the chat's stored history out, in case something in it caused \
+             the failure; what you say now is added back to it.\n\n",
         )
     } else {
         String::from(
@@ -737,7 +755,7 @@ fn recovery_brief(
         }
     }
     if let Some(earlier) = earlier {
-        brief.push_str(if check_first {
+        brief.push_str(if heard == Heard::Unsure {
             "Earlier messages to check, oldest first:\n"
         } else {
             "Earlier messages in this chat that also went unanswered because turns failed, \
@@ -745,7 +763,7 @@ fn recovery_brief(
         });
         brief.push_str(earlier);
     }
-    if recent.is_empty() && !check_first {
+    if recent.is_empty() && heard != Heard::Unsure {
         brief.push_str("Nothing you sent in this chat is on record.\n");
     } else if !recent.is_empty() {
         brief.push_str("What you last sent in this chat, newest first:\n");
@@ -754,7 +772,7 @@ fn recovery_brief(
             brief.push_str(&format!("- {ago}: {}\n", clip(text, RECOVERY_SEND_CHARS)));
         }
     }
-    if check_first {
+    if heard != Heard::Nothing {
         brief.push_str("Reply NO_REPLY unless you know a question still needs an answer. Do not quote this error in the chat.");
         return brief;
     }
@@ -2654,6 +2672,16 @@ impl Host {
         self.run_model(ctx, &ck, &session_id, text, pictures)
     }
 
+    /// The group `job` was sent in, if it was one.
+    fn group_of(&self, job: &Job) -> Option<identity::GroupChat> {
+        identity::group_chat(
+            self.inner.friends.as_ref(),
+            &job.params.transport,
+            tenant_of(&job.params),
+            &job.params.transport_meta,
+        )
+    }
+
     /// Runs the model on `text` in `session_id`, streaming, steerable and barge-in-able, and
     /// finishes the turn with its reply.
     fn run_model(
@@ -2682,12 +2710,7 @@ impl Host {
             attempt: ctx.attempt,
             cancel: cancel.clone(),
             media,
-            group: identity::group_chat(
-                self.inner.friends.as_ref(),
-                &job.params.transport,
-                tenant_of(&job.params),
-                &job.params.transport_meta,
-            ),
+            group: self.group_of(job),
             reply_to: self.reply_to(job, session_id),
             clean_context: ctx.recovering,
             inbound_key: Some(job.key.clone()),
@@ -2697,7 +2720,11 @@ impl Host {
         // start, and a turn of many tool calls can run far longer than that.
         let link = ctx.link;
         let reply = self.renewing(
-            || self.typing(link, &job.params, TypingState::Start),
+            || {
+                if !cancel.waits() {
+                    self.typing(link, &job.params, TypingState::Start);
+                }
+            },
             || {
                 self.inner.runner.run_inbound(&req, &job.key, &mut |d| {
                     // Once a barge-in cancels the turn, nothing more of it is shown.
@@ -3011,6 +3038,7 @@ impl Host {
     }
 
     fn on_failure(&self, ctx: &mut Ctx<'_>, retryable: bool, outage: bool, detail: &str) -> bool {
+        ctx.wrote |= self.wrote_here(ctx);
         if ctx.recovering {
             // The recovery turn failed too: the owner hears it once, privately, and the turn
             // it answered for stays settled as it was, still owed.
@@ -3086,6 +3114,18 @@ impl Host {
         finished
     }
 
+    /// Whether the turn wrote to the chat it answers, with `send_message`, before it failed.
+    fn wrote_here(&self, ctx: &Ctx<'_>) -> bool {
+        // Not `reply_to`, which leaves out a thread with a session of its own.
+        let to = ReplyTo {
+            sense: ctx.job.sense_id.clone(),
+            conversation_id: ctx.job.params.conversation_id.clone(),
+            message_id: None,
+        };
+        let runner = &self.inner.runner;
+        (runner.already_sent(&ctx.session_id, &ctx.origin.key, &to)).unwrap_or(false)
+    }
+
     /// Runs the recovery turn for a turn that failed without an answer. It runs in the same
     /// conversation on a clean context (none of the stored history, in case something in it
     /// caused the failure) and its message says what failed, what was asked and what the agent
@@ -3097,6 +3137,11 @@ impl Host {
         let recent = self.recent_sends(&p.transport, &p.conversation_id);
         let (asked, earlier, check_first) = self.recovery_owed(ctx);
         let earlier = (!earlier.is_empty()).then(|| self.quote_owed(&earlier));
+        let heard = match (check_first, ctx.wrote) {
+            (true, _) => Heard::Unsure,
+            (false, true) => Heard::Wrote,
+            (false, false) => Heard::Nothing,
+        };
         let brief = recovery_brief(
             detail,
             streak,
@@ -3104,7 +3149,7 @@ impl Host {
             earlier.as_deref(),
             &recent,
             self.now(),
-            check_first,
+            heard,
         );
         self.emit(
             "recovery_turn",
@@ -3114,15 +3159,20 @@ impl Host {
         ctx.recovering = true;
         let session_id = ctx.session_id.clone();
         let finished = self.run_model(ctx, &ck, &session_id, brief, Vec::new());
-        if finished
-            && !ctx.recovery_failed
-            && (ctx.wrote || ctx.sent > 0 && !self.in_doubt(&answer_key(&ctx.job.key, ctx.sent)))
-            && let Err(e) = self.inner.store.settle_owed(&ctx.job.key, self.now())
-        {
+        let answered = !ctx.recovery_failed
+            && ctx.sent > 0
+            && !self.in_doubt(&answer_key(&ctx.job.key, ctx.sent));
+        if finished && (ctx.wrote || answered) {
+            self.settle_owed(&ctx.job.key);
+        }
+    }
+
+    fn settle_owed(&self, key: &str) {
+        if let Err(e) = self.inner.store.settle_owed(key, self.now()) {
             self.emit(
                 "owed_settle_failed",
                 Level::Warn,
-                &[("key", json!(ctx.job.key)), ("error", json!(e.to_string()))],
+                &[("key", json!(key)), ("error", json!(e.to_string()))],
             );
         }
     }
@@ -3253,7 +3303,8 @@ impl Host {
     /// unanswered: `will_retry` while its replay waits out an outage, otherwise because the
     /// recovery turn could not run or failed too. Repeats for the same chat collapse on the
     /// notice ladder, a pause holds it like any unprompted note, and with no owner chat known
-    /// nothing is sent. No other chat ever hears of a failure.
+    /// nothing is sent. No other chat ever hears of a failure. Nor does the owner when the turn had
+    /// written to its chat before it failed: it isn't unanswered.
     fn tell_owner_of_failure(
         &self,
         ctx: &mut Ctx<'_>,
@@ -3262,6 +3313,12 @@ impl Host {
         will_retry: bool,
         detail: &str,
     ) {
+        if ctx.wrote {
+            if !will_retry {
+                self.settle_owed(&ctx.job.key);
+            }
+            return;
+        }
         let p = &ctx.job.params;
         let failing = conv_key(&p.transport, &p.conversation_id);
         let reason = short_reason(detail, outage);
@@ -3370,7 +3427,8 @@ impl Host {
             idempotency_key: notice_key(&ctx.job.key, ctx.attempt, ctx.notices),
             transport: p.transport.clone(),
             conversation_id: owner_conversation,
-            thread_id: None,
+            // Where an ordinary answer to the message would go.
+            thread_id: p.thread_id.clone().filter(|_| own_chat),
             in_reply_to: None,
             kind: OutboundKind::Message,
             stream_id: None,
@@ -3721,6 +3779,8 @@ impl Host {
                 digest: approved.digest.clone(),
                 approved: approved.approved,
                 actor_trust: approved.actor_trust,
+                sender: Some(ctx.sender.clone()),
+                group: self.group_of(ctx.job),
                 reply_to: self.reply_to(ctx.job, &approved.session_id),
             },
             &cancel,

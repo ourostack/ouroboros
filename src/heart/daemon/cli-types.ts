@@ -82,7 +82,7 @@ export type OuroCliCommand =
   | { kind: "chat.connect"; agent: string }
   | { kind: "shepherd.chat"; agent: string; session?: string; web?: boolean }
   | import("../shepherd/operations").ShepherdOperation
-  | { kind: "message.send"; from: string; to: string; content: string; sessionId?: string; taskRef?: string }
+  | { kind: "message.send"; from: string; to: string; content: string; sessionId?: string; taskRef?: string; caller?: { claimedName?: string; why?: string } }
   | { kind: "external.event.submit"; agent?: string; source: string; eventType: string; eventId: string; summary?: string; evidence?: string[]; payloadPath?: string; priority?: string; sessionId?: string; taskRef?: string; wake?: boolean; observationRevision?: string; transition?: import("../external-events/router").ExternalEventTransition }
   | { kind: "external.event.repair"; manifestPath: string }
   | { kind: "task.poke"; agent: string; taskId: string }

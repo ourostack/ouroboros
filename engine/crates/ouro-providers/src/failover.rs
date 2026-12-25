@@ -276,8 +276,8 @@ impl FailoverState {
 }
 
 /// Ordered providers for ONE lane. Built only from explicit `providerFallback` configuration;
-/// it fails over on outage-class errors and on a model the provider does not offer (both before and
-/// during streaming), and never crosses lanes.
+/// it fails over on outage-class errors, a refused sign-in and a model the provider does not offer
+/// (before and during streaming), and never crosses lanes.
 pub struct FailoverChain {
     state: Arc<FailoverState>,
 }
@@ -468,11 +468,17 @@ impl ModelExecutor for FailoverChain {
                         done: false,
                     }));
                 }
-                Err(e) if e.fails_over() => {
+                Err(mut e) if e.fails_over() => {
+                    if let ModelError::SignInRefused { provider, .. } = &mut e {
+                        provider.get_or_insert_with(|| entry.provider.clone());
+                    }
                     self.state
                         .record(entry, self.state.entries.get(i + 1), &e, false, asked);
-                    // The model that can be tried again soonest decides whether waiting helps.
-                    let rank = |e: &ModelError| (!is_retryable(e), retry_after_hint_ms(e));
+                    // A turn waits for a sign-in as long as it takes, asking the others meanwhile.
+                    // Else the model that can be tried again soonest decides whether waiting helps.
+                    let refused = |e: &ModelError| matches!(e, ModelError::SignInRefused { .. });
+                    let rank =
+                        |e: &ModelError| (!refused(e), !is_retryable(e), retry_after_hint_ms(e));
                     if last.as_ref().is_none_or(|held| rank(&e) <= rank(held)) {
                         last = Some(e);
                     }

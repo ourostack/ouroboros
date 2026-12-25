@@ -71,8 +71,22 @@ impl CatchUp {
             None => self.start()?,
         };
         let from = place.next_row.saturating_sub(LOOK_BACK);
-        let rows = (self.webhook.api.messages_from(from)).map_err(|e| e.message)?;
+        let mut rows = if place.next_row == 0 {
+            Vec::new()
+        } else {
+            self.webhook
+                .api
+                .message_window(from, place.next_row - 1)
+                .map_err(|e| e.message)?
+        };
+        rows.extend(
+            self.webhook
+                .api
+                .messages_from(place.next_row)
+                .map_err(|e| e.message)?,
+        );
         self.handled.retain(|id| *id >= from);
+        let mut refused = false;
         for (id, message) in &rows {
             if !self.noted.contains(id) || self.handled.contains(id) {
                 continue;
@@ -88,7 +102,10 @@ impl CatchUp {
                     }
                     200 | 400 => {}
                     // The host can't take it now: this row and those after it wait their turn.
-                    _ => break,
+                    _ => {
+                        refused = true;
+                        break;
+                    }
                 }
             }
             self.handled.insert(*id);
@@ -98,10 +115,15 @@ impl CatchUp {
         let waiting = rows
             .iter()
             .find(|(id, _)| *id >= place.next_row && !self.handled.contains(id));
-        let next_row = match (waiting, rows.last()) {
-            (Some((id, _)), _) => *id,
-            (None, Some((id, _))) => place.next_row.max(id + 1),
-            (None, None) => place.next_row,
+        // A newly linked lookback row needs a second sighting before it can survive a jump.
+        let waiting_behind = rows
+            .iter()
+            .any(|(id, _)| *id < place.next_row && !self.handled.contains(id));
+        let next_row = match (refused || waiting_behind, waiting, rows.last()) {
+            (true, _, _) => place.next_row,
+            (false, Some((id, _)), _) => *id,
+            (false, None, Some((id, _))) => place.next_row.max(id + 1),
+            (false, None, None) => place.next_row,
         };
         let place = Place { next_row, ..place };
         if self.place.as_ref() != Some(&place) {
@@ -114,9 +136,8 @@ impl CatchUp {
     /// Where the last run stopped. The first run starts after the newest message, and so does a
     /// run that finds the Messages database started over.
     fn start(&self) -> Result<Place, String> {
-        let after_newest = (self.webhook.api.newest_row())
-            .map_err(|e| e.message)?
-            .map_or(0, |id| id + 1);
+        let newest = self.webhook.api.newest_row().map_err(|e| e.message)?;
+        let after_newest = newest.map_or(0, |id| id + 1);
         let saved = self.file.load().unwrap_or_else(|e| {
             self.log(
                 "catch_up_failed",
@@ -130,7 +151,9 @@ impl CatchUp {
             next_row: after_newest,
             since_ms: self.created_ms,
         });
-        place.next_row = place.next_row.min(after_newest);
+        if newest.is_none_or(|id| id < place.next_row.saturating_sub(LOOK_BACK)) {
+            place.next_row = after_newest;
+        }
         Ok(place)
     }
 

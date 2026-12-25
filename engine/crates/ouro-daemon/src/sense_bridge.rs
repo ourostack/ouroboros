@@ -21,7 +21,7 @@ use ouro_core::{CancelToken, ModelExecutor, OsRng, Trust, random_hex};
 use ouro_mind::LaneName;
 use ouro_sense_host::config::{HostConfig, SenseBinding, TransportBinding, token_digest};
 use ouro_sense_host::friends::BundleFriends;
-use ouro_sense_host::host::{Host, HostParts};
+use ouro_sense_host::host::{Host, HostParts, Said};
 use ouro_sense_host::media::MediaPolicy;
 use ouro_sense_host::preview::Ffmpeg;
 use ouro_sense_host::relay::Handed;
@@ -168,6 +168,40 @@ fn reply_from_error(err: crate::DaemonError) -> TurnReply {
 }
 
 impl DaemonTurnRunner {
+    /// Runs the turn the host knows as `key`, telling friends each message it reads: those it
+    /// opens with, or `opened` when the host keeps none for it, then each one that joins it, in
+    /// order and all of them before its answer.
+    fn telling<T>(
+        &self,
+        turn: &TurnRequest,
+        key: &str,
+        opened: Vec<Said>,
+        run: impl FnOnce() -> T,
+    ) -> T {
+        let host = self.daemon.sense_host();
+        let (opened, reads) = match host.as_ref().and_then(|host| host.said(key)) {
+            Some((opened, reads)) => (opened, Some(reads)),
+            None => (opened, None),
+        };
+        self.daemon.observe_said(turn, &opened);
+        std::thread::scope(|scope| {
+            scope.spawn(move || {
+                for said in reads.into_iter().flatten() {
+                    self.daemon.observe_said(turn, &[said]);
+                }
+            });
+            let _end = AllSaid(host.as_ref(), key);
+            run()
+        })
+    }
+
+    /// Tells friends what `turn` answered.
+    fn tell_answer(&self, turn: &TurnRequest, report: &crate::TurnReport) {
+        if observe_answer(turn, report) {
+            self.daemon.observe_answer(turn, report);
+        }
+    }
+
     /// What the sense sends for `report`. Another agent also gets what the turn ran.
     fn reply(&self, report: crate::TurnReport, req: &TurnRequest) -> TurnReply {
         let to = req.reply_to.as_ref();
@@ -231,6 +265,21 @@ impl TurnRunner for DaemonTurnRunner {
         turn.inbound_key = Some(key.into());
         turn.lane = self.lane;
         turn.trust = req.sender.effective;
+        // bind_inbound also sets friend_trust to Acquaintance for admitted or vouched
+        // strangers. Even with a friend ID, we can't tell which source set that level.
+        if req
+            .sender
+            .friend_id
+            .as_deref()
+            .is_some_and(|id| !id.trim().is_empty())
+            && req.sender.friend_trust != Trust::Acquaintance
+        {
+            turn.trust_source = Some(if req.sender.effective < req.sender.friend_trust {
+                crate::TrustSource::TransportCapped(req.sender.friend_trust)
+            } else {
+                crate::TrustSource::KnownSender
+            });
+        }
         turn.transport = Some(req.sender.transport.clone());
         turn.sender_name = req.sender.display_name.clone();
         turn.friend_id = req.sender.friend_id.clone();
@@ -240,21 +289,7 @@ impl TurnRunner for DaemonTurnRunner {
         turn.clean_context = req.clean_context;
         turn.inbound_key = req.inbound_key.clone();
         let turn = &turn;
-        let host = self.daemon.sense_host();
-        let (opened, reads) = match host.as_ref().and_then(|host| host.said(key)) {
-            Some((opened, reads)) => (opened, Some(reads)),
-            None => (vec![friends_living::opening(turn)], None),
-        };
-        self.daemon.observe_said(turn, &opened);
-        // What the turn reads while it runs is told to friends beside it, in order, and all of it
-        // before the answer.
-        let ran = std::thread::scope(|scope| {
-            scope.spawn(move || {
-                for said in reads.into_iter().flatten() {
-                    self.daemon.observe_said(turn, &[said]);
-                }
-            });
-            let _end = AllSaid(host.as_ref(), key);
+        let ran = self.telling(turn, key, vec![friends_living::opening(turn)], || {
             self.daemon.run_turn_unjournaled_arc_streaming(
                 turn,
                 Arc::clone(&self.model),
@@ -264,9 +299,7 @@ impl TurnRunner for DaemonTurnRunner {
         });
         match ran {
             Ok(report) => {
-                if observe_answer(turn, &report) {
-                    self.daemon.observe_answer(turn, &report);
-                }
+                self.tell_answer(turn, &report);
                 self.reply(report, turn)
             }
             Err(err) => {
@@ -311,12 +344,23 @@ impl TurnRunner for DaemonTurnRunner {
         req.lane = self.lane;
         req.trust = decision.actor_trust;
         req.reply_to = decision.reply_to.clone();
-        let outcome = self.daemon.resume_with_cancel_arc_detailed(
-            &req,
-            &answer,
-            Arc::clone(&self.model),
-            cancel.clone(),
-        );
+        let mut told = req.clone();
+        if let Some(sender) = &decision.sender {
+            told.friend_id = sender.friend_id.clone();
+            told.sender_name = sender.display_name.clone();
+        }
+        told.group = decision.group.clone();
+        let host = self.daemon.sense_host();
+        let key = host.and_then(|host| host.mailbox_turn(cancel));
+        let key = key.unwrap_or_default();
+        let outcome = self.telling(&told, &key, Vec::new(), || {
+            self.daemon.resume_with_cancel_arc_detailed(
+                &req,
+                &answer,
+                Arc::clone(&self.model),
+                cancel.clone(),
+            )
+        });
         let checkpoint_unknown = matches!(
             outcome.result,
             Err(crate::DaemonError::Turn(
@@ -332,13 +376,20 @@ impl TurnRunner for DaemonTurnRunner {
             ))
         );
         let reply = match outcome.result {
-            Ok(report) => self.reply(report, &req),
+            Ok(report) => {
+                self.tell_answer(&told, &report);
+                self.reply(report, &req)
+            }
             // The approval is still open: a replay carries on from the step that was answered.
             Err(err @ crate::DaemonError::TurnPanicked(_)) => TurnReply::Failed {
                 retryable: true,
                 outage: false,
                 detail: err.to_string(),
             },
+            // The daemon stops while the turn waits for a sign-in: the next one carries on.
+            Err(crate::DaemonError::Turn(ouro_core::turn::TurnError::Model(
+                ouro_core::ModelError::SignInRefused { .. },
+            ))) if self.daemon.stopping.is_cancelled() => TurnReply::Deferred,
             Err(err) => reply_from_error(err),
         };
         ResumeReply {

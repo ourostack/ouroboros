@@ -829,11 +829,11 @@ fn base_headers(c: &CopilotConfig, bearer: &str) -> Vec<(String, String)> {
 }
 
 fn is_auth_rejected(err: &ModelError) -> bool {
-    matches!(err, ModelError::Invalid(msg) if msg.contains("HTTP 401"))
+    matches!(err, ModelError::SignInRefused { .. })
 }
 
 fn is_exchange_auth_rejected(err: &ModelError) -> bool {
-    matches!(err, ModelError::Invalid(msg) if msg.contains("HTTP 401") || msg.contains("HTTP 403"))
+    is_auth_rejected(err) || matches!(err, ModelError::Invalid(msg) if msg.contains("HTTP 403"))
 }
 
 impl ModelExecutor for CopilotProvider {

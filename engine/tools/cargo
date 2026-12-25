@@ -127,6 +127,12 @@ if [ -n "$remote_only" ]; then
   errors=$(mktemp "${TMPDIR:-/tmp}/cargo-errors.XXXXXXXXXX") || stop "couldn't create a file for GitHub errors."
 fi
 
+run_commit() {
+  GIT_AUTHOR_NAME=cargo-off-host GIT_AUTHOR_EMAIL=cargo-off-host@localhost \
+    GIT_COMMITTER_NAME=cargo-off-host GIT_COMMITTER_EMAIL=cargo-off-host@localhost \
+    git commit-tree "$@"
+}
+
 # The worktree as a commit of its own; the branch and the index stay as they are. Untracked files
 # go only from engine/, because the repository is public.
 cp "$(git rev-parse --git-path index)" "$index"
@@ -134,26 +140,15 @@ new=$(git -C "$root" ls-files --others --exclude-standard -- engine)
 tree=$(export GIT_INDEX_FILE=$index; git -C "$root" add -u && git -C "$root" add -A -- engine && git write-tree) ||
   stop "couldn't read this worktree's changes (see above)."
 sha=$(git rev-parse --verify HEAD) || stop "couldn't read HEAD."
-if [ "$tree" != "$(git rev-parse 'HEAD^{tree}')" ]; then
-  sha=$(GIT_AUTHOR_NAME=cargo-off-host GIT_AUTHOR_EMAIL=cargo-off-host@localhost \
-    GIT_COMMITTER_NAME=cargo-off-host GIT_COMMITTER_EMAIL=cargo-off-host@localhost \
-    git commit-tree "$tree" -p HEAD -m "Worktree for one cargo run") || stop "couldn't commit the worktree."
+if [ "$tree" != "$(git rev-parse "$sha^{tree}")" ]; then
+  sha=$(run_commit "$tree" -p "$sha" -m "Worktree for one cargo run") || stop "couldn't commit the worktree."
 fi
 [ -z "$new" ] || say "sending files git doesn't track yet: $(echo $new)"
 
-# Two runs of the same commit need different tips even if the name is
-# reused. Only the temporary ref points at this tag object; checkout still
-# gets the exact commit. Git cannot detect recreation of the same object.
+# Give refs/run/ a commit tip, distinct even for two runs of the same source
+# in the same second. Only the temporary ref uses it; checkout gets its parent.
 nonce=$(uuidgen) && [ -n "$nonce" ] || stop "couldn't identify this run."
-owner=$(git mktag <<EOF
-object $sha
-type commit
-tag cargo-run-$nonce
-tagger cargo-off-host <cargo-off-host@localhost> $(date +%s) +0000
-
-Worktree for one cargo run
-EOF
-) || stop "couldn't mark the commit for this run."
+owner=$(run_commit "$sha^{tree}" -p "$sha" -m "Owner of cargo-run-$nonce") || stop "couldn't mark the commit for this run."
 zero=${owner//?/0}
 ref=refs/run/${index##*/}
 # Only a successful new-ref receipt proves ownership, never readback alone.

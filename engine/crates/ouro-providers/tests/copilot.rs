@@ -596,7 +596,7 @@ fn a_rejected_listing_does_not_trigger_a_completion_token_refresh() {
     );
     assert!(matches!(
         fail(&p, &req("gpt-6.1-sol")),
-        ModelError::Invalid(message) if message.contains("HTTP 401")
+        ModelError::SignInRefused { why, .. } if why.contains("HTTP 401")
     ));
     assert_eq!(t.request_count(), 2, "one exchange and one listing");
 }
@@ -905,7 +905,7 @@ fn plain_github_token_falls_back_to_direct_bearer_when_exchange_returns_401_or_4
         Arc::new(ManualClock::new(1_000)),
     );
     let err = fail(&p2, &req("gemini-4-neon"));
-    assert!(matches!(err, ModelError::Invalid(ref m) if m.contains("HTTP 401")));
+    assert!(matches!(err, ModelError::SignInRefused { ref why, .. } if why.contains("HTTP 401")));
     let exchanges2 = t2
         .requests()
         .iter()
@@ -1196,7 +1196,8 @@ fn web_search_moves_to_the_next_model_when_one_is_retired() {
         401,
         &json!({"error": {"message": "bad token"}}),
     ));
-    assert!(matches!(p.web_search("q", 5), Err(ModelError::Invalid(_))));
+    let err = p.web_search("q", 5).unwrap_err();
+    assert!(matches!(err, ModelError::SignInRefused { .. }), "{err:?}");
     assert_eq!(t.request_count(), 1);
 
     let (t, p) = search_provider();

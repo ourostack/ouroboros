@@ -969,7 +969,7 @@ fn a_running_turn_keeps_its_thinking_when_the_harness_adds_text() {
         if ["has waited", "approval"].contains(&added) {
             cfg.waiting = Some(Waiting {
                 who: Some("Sam".into()),
-                since_ms: 0,
+                wait: ouro_core::waiting::Wait::since(0),
                 sense: "teams".into(),
                 conversation_id: "chat-1".into(),
                 streams: false,

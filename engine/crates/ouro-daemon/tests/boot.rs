@@ -546,13 +546,19 @@ impl ModelExecutor for Heard {
 
 #[test]
 fn guidance_left_during_an_approval_reaches_the_turn_it_resumes_once() {
+    check_approval_guidance(Trust::Friend);
+    check_approval_guidance(Trust::Family);
+}
+
+fn check_approval_guidance(requester: Trust) {
     let dir = tempfile::tempdir().unwrap();
     let root = synthetic_bundle(dir.path(), &agent(json!({})));
     let ran = Arc::new(AtomicUsize::new(0));
     let d = Daemon::open(&root)
         .unwrap()
         .with_tools(Box::new(Danger(ran.clone())));
-    let req = TurnRequest::new("s3", r#"/tool wire_money {"amount":5}"#);
+    let mut req = TurnRequest::new("s3", r#"/tool wire_money {"amount":5}"#);
+    req.trust = requester;
     let waiting = d.run_turn(&req, &SyntheticModel).unwrap();
     let approval = waiting.approval.unwrap();
 
@@ -599,17 +605,23 @@ fn guidance_left_during_an_approval_reaches_the_turn_it_resumes_once() {
     resumed.trust = Trust::Family;
     d.resume(&resumed, &answer, &model).unwrap();
     let heard = model.0.lock().unwrap().clone();
-    assert!(
-        heard.contains("private xxx") && !heard.contains("the end"),
-        "{heard}"
-    );
+    assert!(heard.contains(&format!("trust: {requester:?}")), "{heard}");
+    if requester == Trust::Family {
+        assert!(heard.contains(&text), "{heard}");
+    } else {
+        assert!(
+            !heard.contains("private xxx") && !heard.contains("the end"),
+            "{heard}"
+        );
+    }
     assert_eq!(
         ran.load(Ordering::SeqCst),
         1,
         "the approved call still runs"
     );
-    d.run_turn(&TurnRequest::new("s3", "and now?"), &model)
-        .unwrap();
+    let mut next = TurnRequest::new("s3", "and now?");
+    next.trust = requester;
+    d.run_turn(&next, &model).unwrap();
     let heard = model.0.lock().unwrap();
     let tail = heard.find("tool_result").unwrap();
     assert_eq!(
@@ -1103,7 +1115,97 @@ fn sense_bridge_forwards_transport_sender_name_and_friend_id_into_volatile_conte
         volatile.contains("sender: Alex (friend_id: friend-alex)"),
         "{volatile}"
     );
-    assert!(volatile.contains("trust: Family"), "{volatile}");
+    assert!(
+        volatile
+            .lines()
+            .any(|line| line.starts_with("trust: Family") && line.contains("known sender")),
+        "{volatile}"
+    );
+    assert!(!volatile.contains("program on this machine"), "{volatile}");
+    drop(seen);
+
+    let mut capped = sense_req;
+    capped.sender.ceiling = Trust::Friend;
+    capped.sender.effective = Trust::Friend;
+    capped.cancel = CancelToken::new();
+    capped.session_id = "teams:limited".into();
+    runner.run(&capped, &mut |_| {});
+    let seen = model.seen.lock().unwrap();
+    let limited = turn_context(&seen[1]);
+    assert!(limited.contains("sender: Alex (friend_id: friend-alex)"));
+    assert!(
+        limited.lines().any(|line| line.starts_with("trust: Friend")
+            && line.contains("known sender")
+            && line.contains("Family")
+            && line.contains("transport")),
+        "{limited}"
+    );
+}
+
+#[test]
+fn sense_bridge_does_not_credit_a_stranger_record_for_admission() {
+    use ouro_sense_host::config::{SenseBinding, TransportBinding};
+    use ouro_sense_host::friends::BundleFriends;
+    use ouro_sense_host::identity::bind_inbound;
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = synthetic_bundle(dir.path(), &agent(json!({})));
+    write(
+        &root,
+        "friends/relay.json",
+        r#"{"id":"relay","name":"Relay","trustLevel":"stranger","externalIds":[{"provider":"aad","externalId":"oid"}]}"#,
+    );
+    let friends = BundleFriends::new(&root);
+    let binding = SenseBinding::new(
+        "teams",
+        "fixture",
+        vec![TransportBinding {
+            transport: "teams".into(),
+            trust_ceiling: Trust::Family,
+        }],
+        true,
+    );
+    let model = CapturingSynthetic::new();
+    let runner = DaemonTurnRunner::new(
+        Arc::new(Daemon::open(&root).unwrap()),
+        Arc::clone(&model) as Arc<dyn ModelExecutor>,
+        LaneName::Outward,
+    );
+    for (session, admitted) in [("teams:admitted", true), ("teams:vouched", false)] {
+        let inbound = serde_json::from_value(json!({
+            "idempotency_key":session, "transport":"teams", "conversation_id":session,
+            "sender_external_id":"oid", "sent_at":0, "content_blocks":[],
+            "transport_meta":{"admitted":admitted}
+        }))
+        .unwrap();
+        let sender = bind_inbound(&binding, &friends, &inbound, || !admitted).unwrap();
+        assert_eq!(sender.effective, Trust::Acquaintance);
+        let req = SenseTurnRequest {
+            session_id: session.into(),
+            text: "ping".into(),
+            sender,
+            attempt: 1,
+            cancel: CancelToken::new(),
+            media: Vec::new(),
+            group: None,
+            reply_to: None,
+            clean_context: false,
+            inbound_key: None,
+        };
+        assert!(matches!(runner.run(&req, &mut |_| {}), TurnReply::Text(_)));
+        let received = model.seen.lock().unwrap().pop().unwrap();
+        let context = turn_context(&received);
+        assert!(
+            context.contains("sender: Relay (friend_id: relay)"),
+            "{context}"
+        );
+        assert!(
+            context
+                .lines()
+                .any(|line| line == "trust: Acquaintance (source unknown)"),
+            "{context}"
+        );
+    }
 }
 
 #[test]
@@ -1828,7 +1930,11 @@ fn a_silent_model_passes_a_turn_on_exactly_when_the_chain_does() {
         ModelError::Unreachable("connection refused".into()),
         ModelError::QuotaExhausted("spent".into()),
         ModelError::UnsupportedModel("gone".into()),
-        ModelError::Invalid("HTTP 401".into()),
+        ModelError::SignInRefused {
+            provider: None,
+            why: "HTTP 401".into(),
+        },
+        ModelError::Invalid("HTTP 403".into()),
     ] {
         for fallback in [false, true] {
             let probe = ouro_daemon::providers::LaneProbe {

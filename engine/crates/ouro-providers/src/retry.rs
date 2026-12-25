@@ -162,6 +162,7 @@ fn error_kind(error: &ModelError) -> &'static str {
         ModelError::InvalidRequest(_) => "invalid_request",
         ModelError::Refused(_) => "refused",
         ModelError::UnsupportedModel(_) => "unsupported_model",
+        ModelError::SignInRefused { .. } => "sign_in_refused",
         ModelError::Invalid(_) => "invalid",
         ModelError::Cancelled => "cancelled",
     }

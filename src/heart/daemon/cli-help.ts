@@ -188,9 +188,9 @@ export const COMMAND_REGISTRY: Record<string, CommandHelp & { category: CommandC
   },
   msg: {
     category: "Chat",
-    description: "Send a single message to an agent, and print its reply when it runs on ouro-v2",
-    usage: "ouro msg --to <agent> --why <reason> [--session <id>] [--task <ref>] <message>",
-    example: 'ouro msg --to ouroboros --why "Sam asked me to say hello" hello there',
+    description: "Send a message and print the reply on ouro-v2. --from is a claimed name and grants no access",
+    usage: "ouro msg --to <agent> --why <reason> [--from <name>] [--session <id>] [--task <ref>] <message>",
+    example: 'ouro msg --to helper --why "The scheduler requested a status check" --from Relay "Any updates?"',
   },
   event: {
     category: "Tasks",
@@ -476,8 +476,8 @@ export const COMMAND_REGISTRY: Record<string, CommandHelp & { category: CommandC
   },
   "run-turn": {
     category: "Agents",
-    description: "Send an ouro-v2 agent one message from a script and print its reply",
-    usage: "ouro run-turn --message <text> [--agent <name>] [--session <id>] [--inbound-key <key>] [--json]",
+    description: "Send an ouro-v2 agent one message from a script. --from and --why are unverified and grant no access",
+    usage: "ouro run-turn --message <text> [--from <name>] [--why <reason>] [--agent <name>] [--session <id>] [--inbound-key <key>] [--json]",
     example: "ouro run-turn --message hello",
   },
   friction: {

@@ -185,6 +185,8 @@ struct Guidance {
     note_id: Option<String>,
     /// The pictures that go with the words.
     pictures: Vec<ContentBlock>,
+    /// When the person the turn answers sent it. `None` when it is no message of theirs.
+    sent_ms: Option<u64>,
     /// Whether it should change what the turn is about to do.
     urgent: bool,
 }
@@ -235,6 +237,7 @@ struct TurnSignals {
     beat_at: BeatAt,
     /// The limit of each tool call under way that can say nothing for long, by its number.
     limits: Mutex<Vec<(u64, Duration)>>,
+    waiting: AtomicU64,
     parent: Option<Arc<TurnSignals>>,
 }
 
@@ -404,6 +407,17 @@ impl CancelToken {
         Within(self.clone(), call)
     }
 
+    /// Says that the turn waits for something outside it, until the returned value is dropped.
+    pub fn waiting(&self) -> Waits {
+        self.0.root().waiting.fetch_add(1, Ordering::SeqCst);
+        Waits(self.clone())
+    }
+
+    /// Whether the turn only waits, so nothing should show it as being at work.
+    pub fn waits(&self) -> bool {
+        self.0.root().waiting.load(Ordering::SeqCst) > 0
+    }
+
     /// How far the turn is.
     pub fn progress(&self) -> Progress {
         let limits = lock_limits(self.0.root());
@@ -430,17 +444,22 @@ impl CancelToken {
 
     /// [`Self::steer`], with the pictures the words describe.
     pub fn steer_with(&self, text: impl Into<String>, pictures: Vec<ContentBlock>) {
-        self.queue(text.into(), pictures, true, None);
+        self.queue(text.into(), pictures, true, None, None);
+    }
+
+    /// [`Self::steer_with`], for a message the person the turn answers sent at `sent_ms`.
+    pub fn steer_said(&self, text: impl Into<String>, pictures: Vec<ContentBlock>, sent_ms: u64) {
+        self.queue(text.into(), pictures, true, None, Some(sent_ms));
     }
 
     /// False when the pending-file reader or another push already took this ID.
     pub fn steer_note(&self, text: &str, id: Option<&str>) -> bool {
-        self.queue(text.into(), Vec::new(), true, id.map(str::to_owned))
+        self.queue(text.into(), Vec::new(), true, id.map(str::to_owned), None)
     }
 
     /// Queues words for the turn to read with its next step, skipping and interrupting nothing.
     pub fn note(&self, text: impl Into<String>) {
-        self.queue(text.into(), Vec::new(), false, None);
+        self.queue(text.into(), Vec::new(), false, None, None);
     }
 
     fn queue(
@@ -449,6 +468,7 @@ impl CancelToken {
         pictures: Vec<ContentBlock>,
         urgent: bool,
         note_id: Option<String>,
+        sent_ms: Option<u64>,
     ) -> bool {
         if text.trim().is_empty() {
             return false;
@@ -461,6 +481,7 @@ impl CancelToken {
             text,
             note_id,
             pictures,
+            sent_ms,
             urgent,
         });
         true
@@ -526,6 +547,14 @@ impl CancelToken {
             blocks.extend_from_slice(&piece.pictures);
         }
         (steering.queued.len(), steering.read.len(), blocks)
+    }
+
+    /// When the person sent each message of theirs among the first `count` queued, in the order
+    /// they came.
+    pub(crate) fn said(&self, count: usize) -> Vec<u64> {
+        let steering = self.steering();
+        let queued = steering.queued.iter().take(count);
+        queued.filter_map(|piece| piece.sent_ms).collect()
     }
 
     /// Only the prefix seen before the news callback belongs to this checkpoint.
@@ -612,6 +641,15 @@ pub struct Within(CancelToken, u64);
 impl Drop for Within {
     fn drop(&mut self) {
         lock_limits(self.0.0.root()).retain(|(call, _)| *call != self.1);
+    }
+}
+
+/// A turn's wait for something outside it ([`CancelToken::waiting`]).
+pub struct Waits(CancelToken);
+
+impl Drop for Waits {
+    fn drop(&mut self) {
+        self.0.0.root().waiting.fetch_sub(1, Ordering::SeqCst);
     }
 }
 
@@ -908,6 +946,14 @@ pub enum ModelError {
     /// retry fixes it, but another provider on the lane may offer what this one does not.
     #[error("model not offered by the provider: {0}")]
     UnsupportedModel(String),
+    /// The provider refused the credential itself (HTTP 401). Only another credential fixes it, or
+    /// another provider on the lane, so a turn waits for one. `provider` is filled in by whoever
+    /// knows its name.
+    #[error("sign-in refused by the provider: {why}")]
+    SignInRefused {
+        provider: Option<String>,
+        why: String,
+    },
     #[error("invalid request or response: {0}")]
     Invalid(String),
     #[error("cancelled")]
@@ -956,10 +1002,10 @@ impl ModelError {
         )
     }
 
-    /// Whether the lane's next provider should be tried: an outage, or a model this provider
-    /// does not offer.
+    /// Whether the lane's next provider should be tried: an outage, a refused sign-in, or a model
+    /// this provider does not offer.
     pub fn fails_over(&self) -> bool {
-        self.is_outage() || matches!(self, Self::UnsupportedModel(_))
+        self.is_outage() || matches!(self, Self::UnsupportedModel(_) | Self::SignInRefused { .. })
     }
 }
 

@@ -483,7 +483,7 @@ impl ModelExecutor for DeferredLaneExecutor {
 pub const OURO_PROVIDERS: [&str; 4] = ["anthropic", "openai-codex", "github-copilot", "minimax"];
 
 /// The command that stores a new `provider` credential for `agent`.
-fn sign_in(agent: &str, provider: &str) -> String {
+pub fn sign_in(agent: &str, provider: &str) -> String {
     if OURO_PROVIDERS.contains(&provider) {
         format!("`ouro auth --agent {agent} --provider {provider}`")
     } else {
@@ -645,7 +645,9 @@ pub enum Silence {
     OutOfQuota,
     /// The provider doesn't offer the model.
     NotOffered,
-    /// Anything else, such as a refused credential.
+    /// The provider refused the credential.
+    SignInRefused,
+    /// Anything else, such as a request it takes for invalid.
     Refused,
 }
 
@@ -656,6 +658,7 @@ impl From<&ModelError> for Silence {
             e if is_retryable(e) => Self::Busy,
             ModelError::QuotaExhausted(_) => Self::OutOfQuota,
             ModelError::UnsupportedModel(_) => Self::NotOffered,
+            ModelError::SignInRefused { .. } => Self::SignInRefused,
             _ => Self::Refused,
         }
     }
@@ -673,6 +676,7 @@ impl LaneProbe {
                 Silence::Unreachable
                 | Silence::Busy
                 | Silence::OutOfQuota
+                | Silence::SignInRefused
                 | Silence::NotOffered => true,
                 Silence::Refused => false,
             },

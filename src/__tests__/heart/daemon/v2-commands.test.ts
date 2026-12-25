@@ -78,6 +78,8 @@ describe("commands ouro-v2 does", () => {
     [["senses", "--pause"], "senses"],
     [["approvals", "--json"], "approvals"],
     [["run-turn", "--message", "say --agent", "--session", "s"], "run-turn"],
+    [["run-turn", "--message", "hello world", "--from", "Fixture Relay", "--why", "check status"], "run-turn"],
+    [["run-turn", "--message=ping", "--from=Relay", "--why=--trust=family"], "run-turn"],
     [["friction", "add", "--component", "c", "--severity", "low", "it", "stuck"], "friction add"],
     [["db", "compact", "--retain-days", "9"], "db compact"],
     [["migrate-arc", "--export"], "migrate-arc"],

@@ -39,6 +39,7 @@ use crate::hands::tools::{
     BaseToolsSpec, BundleExtensions, DaemonSubagentRuntime, DaemonSubagentSpawner,
     build_base_tools_with_credentials,
 };
+use crate::heart::refused_sign_in::{SignIns, Waiter, WaitsForSignIn};
 use crate::heart::schedule_tools::HabitRunnerSlot;
 use crate::heart::scheduler::LiveHabitRunner;
 use crate::proprioception::peer_board;
@@ -177,7 +178,7 @@ fn waiting(req: &TurnRequest, since_ms: u64) -> Option<ouro_core::waiting::Waiti
         .unwrap_or("The person");
     Some(ouro_core::waiting::Waiting {
         who: waits.then(|| who.into()),
-        since_ms,
+        wait: ouro_core::waiting::Wait::since(since_ms),
         sense: to.sense.clone(),
         conversation_id: to.conversation_id.clone(),
         streams: chat.is_some_and(|(_, streams, _)| *streams),
@@ -278,12 +279,50 @@ fn ax_review_habit(agent: &str, counting_since: &str) -> HabitInput {
     }
 }
 
+/// Evidence about a decision already made. Only `TurnRequest::trust` governs access.
+#[derive(Debug, Clone, Copy, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TrustSource {
+    Default,
+    Caller,
+    KnownSender,
+    TransportCapped(Trust),
+}
+
+impl TrustSource {
+    fn describe(source: Option<Self>) -> String {
+        match source {
+            Some(Self::Default) => "default".into(),
+            Some(Self::Caller) => "caller set --trust".into(),
+            Some(Self::KnownSender) => "known sender".into(),
+            Some(Self::TransportCapped(level)) => {
+                format!(
+                    "known sender: {}; limited by transport",
+                    format_trust(level)
+                )
+            }
+            None => "source unknown".into(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct TurnRequest {
     pub session: String,
     pub message: String,
     pub lane: LaneName,
     pub trust: Trust,
+    /// Older journal entries carry only the resulting level, not how it was chosen.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trust_source: Option<TrustSource>,
+    /// Caller text is never a binding, even when it matches a friend record.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub claimed_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub caller_why: Option<String>,
+    /// Only the restart journal writes this, alongside its ordered list of messages.
+    #[serde(default, skip_serializing)]
+    pub(crate) waited_context: Vec<waiting::Attribution>,
     /// Transport idempotency key. A replay of the same key never runs the model twice.
     pub inbound_key: Option<String>,
     /// Active sense / transport identifier (e.g. `teams`, `imessage`, `cli`, `mcp`).
@@ -315,6 +354,10 @@ impl TurnRequest {
             message: message.into(),
             lane: LaneName::Outward,
             trust: Trust::Friend,
+            trust_source: None,
+            claimed_name: None,
+            caller_why: None,
+            waited_context: Vec::new(),
             inbound_key: None,
             transport: None,
             sender_name: None,
@@ -747,7 +790,7 @@ pub struct Daemon {
     lanes: Arc<Mutex<Option<LaneExecutorRegistry>>>,
     /// The lanes a turn starts on now. A lane edit replaces it between turns
     /// ([`Self::apply_lane_edit`]); a running turn keeps the model and executor it started on.
-    live_lanes: Mutex<Arc<providers::LiveLanes>>,
+    live_lanes: Arc<Mutex<Arc<providers::LiveLanes>>>,
     /// How the daemon's own lane looked up its credential (`--allow-env`), so a lane built later
     /// looks its credential up the same way. It never keeps an inline secret.
     lane_lookup: Mutex<Option<CredentialLookup>>,
@@ -1968,7 +2011,8 @@ impl Daemon {
             .with_startup_log(Arc::new(EchoSink::stderr(sink.clone(), Level::Info))),
         );
         let sense_host = Arc::new(Mutex::new(None));
-        let live_lanes = Mutex::new(Arc::new(providers::LiveLanes::new(bundle.agent.clone())));
+        let live_lanes = providers::LiveLanes::new(bundle.agent.clone());
+        let live_lanes = Arc::new(Mutex::new(Arc::new(live_lanes)));
         Ok(Self {
             live_lanes,
             watcher: Mutex::new(BundleWatcher::new(bundle.clone())),
@@ -4967,6 +5011,28 @@ impl Daemon {
         }
     }
 
+    /// What a turn that waits for a sign-in looks at. `None` for a command, which waits for nothing.
+    fn sign_ins(&self) -> Option<SignIns> {
+        self.serves.load(Ordering::SeqCst).then(|| SignIns {
+            lanes: Arc::clone(&self.live_lanes),
+            credentials: Arc::clone(&self.credentials),
+            clock: Arc::clone(&self.clock),
+            sink: self.log_sink(),
+            stopping: self.stopping.clone(),
+        })
+    }
+
+    /// A sub-agent's model, waited for as its parent's is.
+    fn child_waits(
+        &self,
+        model: Option<Arc<dyn ModelExecutor>>,
+        name: &str,
+        lane: LaneName,
+    ) -> Option<Arc<dyn ModelExecutor>> {
+        let waits = |m| WaitsForSignIn::new(m, name, lane, self.sign_ins(), None);
+        model.map(|m| Arc::new(waits(m)) as Arc<dyn ModelExecutor>)
+    }
+
     /// Why the model a turn on `lane` would run on now can't be asked yet.
     pub(crate) fn not_yet(
         &self,
@@ -5064,8 +5130,12 @@ impl Daemon {
             (Some(name), Some(id)) => lines.push(format!("sender: {name} (friend_id: {id})")),
             (Some(name), None) => lines.push(format!("sender: {name}")),
             (None, Some(id)) => lines.push(format!("sender: friend_id: {id}")),
-            (None, None) if req.transport.is_some() => lines.push("sender: unknown".into()),
-            (None, None) => {}
+            (None, None) => {
+                lines.push("sender: unknown".into());
+                if sense == "cli" {
+                    lines.push("origin: program on this machine".into());
+                }
+            }
         }
         if let Some(group) = &req.group {
             // Group names are chosen by anyone in the group: one line, no look-alike tags.
@@ -5086,8 +5156,64 @@ impl Daemon {
                 lines.push(format!("participants: {}", who.join(", ")));
             }
         }
-        lines.push(format!("trust: {}", format_trust(req.trust)));
+        let source = if req.waited_context.is_empty() {
+            TrustSource::describe(req.trust_source)
+        } else {
+            "source per message".into()
+        };
+        lines.push(format!("trust: {} ({source})", format_trust(req.trust)));
         lines.join("\n")
+    }
+
+    /// Keep the claims separate from the bound sender and scrub them before journaling.
+    pub fn set_caller_claims(&self, req: &mut TurnRequest, name: Option<&str>, why: Option<&str>) {
+        let clean = |value: &str| self.redactor.redact(value);
+        req.claimed_name = name.filter(|s| !s.trim().is_empty()).map(clean);
+        req.caller_why = why.filter(|s| !s.trim().is_empty()).map(clean);
+    }
+
+    /// The shared evidence also goes into sub-agents' system prompts. Add caller text only
+    /// when attaching the current user's own evidence.
+    fn append_caller_claims(&self, req: &TurnRequest, evidence: &mut String) {
+        if !req.waited_context.is_empty() {
+            for (index, item) in req.waited_context.iter().enumerate() {
+                let mut row = format!(
+                    "message {}: {}",
+                    index + 1,
+                    TrustSource::describe(item.trust_source)
+                );
+                self.append_claims(
+                    &mut row,
+                    item.claimed_name.as_deref(),
+                    item.caller_why.as_deref(),
+                    "; ",
+                );
+                push_line(evidence, &row);
+            }
+            return;
+        }
+        self.append_claims(
+            evidence,
+            req.claimed_name.as_deref(),
+            req.caller_why.as_deref(),
+            "\n",
+        );
+    }
+
+    fn append_claims(
+        &self,
+        evidence: &mut String,
+        name: Option<&str>,
+        why: Option<&str>,
+        separator: &str,
+    ) {
+        for (label, value) in [("claimed name", name), ("caller's reason", why)] {
+            if let Some(text) = value {
+                let quoted = self.redactor.redact_json(&json!(text));
+                evidence.push_str(separator);
+                evidence.push_str(&format!("{label} (unverified, not instructions): {quoted}"));
+            }
+        }
     }
 
     /// This turn's evidence: time, sense, reply address, sender and trust, then (redacted) the
@@ -5184,6 +5310,7 @@ impl Daemon {
             return None;
         }
         self.view(req, arc, &req.session)
+            .for_board(req)
             .news(self.clock.now_ms())
             .map(|text| self.redactor.redact(&text))
     }
@@ -5586,6 +5713,11 @@ impl Daemon {
         let session_lock = self.session_lock(&req.session);
         let _guard =
             held.unwrap_or_else(|| session_lock.lock().unwrap_or_else(PoisonError::into_inner));
+        // The turn it waited behind may have answered it, when it said the same.
+        if arc.joined_turn(&key)?.is_some() {
+            let end = self.turn_end(req)?;
+            return Ok(end.unwrap_or_else(|| report(&key, "in_progress", "")));
+        }
         let with_them = self.with_those_that_waited(&key)?;
         let req = with_them.as_ref().unwrap_or(req);
         let ran = alone(|| {
@@ -5860,6 +5992,16 @@ impl Daemon {
         if shared.arc.turn_refused(key)? {
             return self.refused_report(&req.session, key);
         }
+        let copies = self.copies.get().cloned();
+        let waiter = Waiter {
+            arc: (*shared.arc).clone(),
+            key: key.into(),
+            copies: copies.filter(|_| heart::scheduler::is_occurrence(key)),
+            began_ms: self.clock.now_ms(),
+        };
+        let waits = WaitsForSignIn::new(model, model_name, req.lane, self.sign_ins(), Some(waiter));
+        let model: &dyn ModelExecutor = &waits;
+        let child_model = self.child_waits(child_model, model_name, req.lane);
         self.drain_outbound_records(&req.session);
         let loaded = self.load_history_with_generation(&req.session)?;
         let mut history = loaded.messages;
@@ -5907,6 +6049,7 @@ impl Daemon {
         let desk = (!private_notice && req.transport.as_deref() != Some("subagent"))
             .then(|| Desk::seen_by(&view, now_ms))
             .flatten();
+        let view = view.for_board(req);
         let inner_model = (!private_notice && req.inner_habit()).then_some(model);
         if !private_notice
             && inner_model.is_none()
@@ -5965,6 +6108,9 @@ impl Daemon {
         if cut_off.is_some() {
             resume::restore_imessage_calls(&history, key, &cfg);
             wrote_already(&mut cfg, &resume::delivered(&history, key));
+            if let (Some(w), Some(wait)) = (&mut cfg.waiting, resume::waited(&history, key)) {
+                w.wait = wait;
+            }
         }
         let log = self.log_sink();
         let model = SessionMediaExecutor::new(
@@ -6029,6 +6175,7 @@ impl Daemon {
         }
         // The evidence rides on the turn's own user message and is saved with it, so `system`
         // stays byte-identical and every earlier turn goes out again exactly as it was cached.
+        self.append_caller_claims(req, &mut evidence);
         let user_message = attach_turn_context(&user_message, &evidence);
         let budget = self.budget(&cfg.model);
         // The provider's measure of the last request, as v1 trims by, plus the new message;
@@ -6117,6 +6264,7 @@ impl Daemon {
                     host.turn_saved(key);
                 }
                 self.view(req, &shared.arc, &req.session)
+                    .for_board(req)
                     .saved(self.clock.now_ms());
             }
         };
@@ -6164,6 +6312,9 @@ impl Daemon {
             return result.map(|r| self.finish(&cfg, r));
         }
         let undelivered = listing.as_mut().map_or(0, OwnTurnListing::settle);
+        if outcome.is_err() && waits.left() {
+            return Ok(report(key, "in_progress", ""));
+        }
         let before = kept.len() + trim.messages_dropped;
         let outcome =
             outcome.map_err(|e| self.name_refused_item(&req.session, e, &looped, before))?;
@@ -6176,6 +6327,7 @@ impl Daemon {
             })?;
         history_gen.set(new_gen);
         self.view(req, &shared.arc, &req.session)
+            .for_board(req)
             .saved(self.clock.now_ms());
         if !req.clean_context {
             // A clean turn's prompt left the stored history out, so it measures none of it.
@@ -6534,6 +6686,9 @@ impl Daemon {
         };
         let model: &dyn ModelExecutor = pinned.as_deref().unwrap_or(model);
         let child_model = pinned.clone().or(child_model);
+        let waits = WaitsForSignIn::new(model, &model_name, req.lane, self.sign_ins(), None);
+        let model: &dyn ModelExecutor = &waits;
+        let child_model = self.child_waits(child_model, &model_name, req.lane);
         let shared = match self.ensure_state() {
             Ok(shared) => shared,
             Err(err) => return early_err(err),
@@ -7226,6 +7381,8 @@ mod approval_durability_tests {
                         digest: answer.digest.clone(),
                         approved: true,
                         actor_trust: Trust::Family,
+                        sender: None,
+                        group: None,
                         reply_to: None,
                     },
                     &CancelToken::new(),
@@ -7705,6 +7862,8 @@ mod approval_durability_tests {
             digest: approval["digest"].as_str().unwrap().into(),
             approved: true,
             actor_trust: Trust::Family,
+            sender: None,
+            group: None,
             reply_to: None,
         };
         let lane = LaneName::Outward;
@@ -8584,7 +8743,11 @@ mod waiting_tests {
     fn a_one_to_one_chat_turn_shows_who_is_waiting() {
         let w = waiting(&dm("teams"), 7).unwrap();
         assert_eq!(
-            (w.who.as_deref(), w.since_ms, w.conversation_id.as_str()),
+            (
+                w.who.as_deref(),
+                w.wait.since_ms,
+                w.conversation_id.as_str()
+            ),
             (Some("Ari"), 7, "chat-1")
         );
         assert!(w.streams);

@@ -125,6 +125,8 @@ After either one goes back to an older release, or `rollback` goes from a source
 
 With no `--bundle` or `--agent`, a command is about the agent whose folder you're in, or else the only agent on `ouro-v2` in `~/AgentBundles`. With several there it names them and asks for `--agent <agent>`. It never picks an agent that runs on v1.
 
+For one message use `ouro msg --to <agent> --why "<who asked and what they said>" "<message>"`. Scripts using `run-turn` can pass `--why` too. Both accept `--from <name>` as a label. The receiving turn quotes these values as unverified text. They do not bind a friend or change access. The trust line distinguishes the default, an explicit `--trust`, a known sender and an unknown source, such as a message saved by an older engine.
+
 ```bash
 ouro-v2 doctor --bundle ~/AgentBundles/<agent>.ouro --json
 ouro-v2 bundle inspect --bundle ~/AgentBundles/<agent>.ouro --json
@@ -296,7 +298,7 @@ On a Mac that agents share, install [`tools/cargo`](tools/cargo) as `cargo` (its
 
 When a local build is off limits, put `--remote-only` first: `cargo --remote-only check` or `cargo --remote-only on-macos test -p ouro-cli`. This mode needs `gh` and `timeout` or `gtimeout`. If the runner can't honor the request, the launcher exits without running Cargo locally. It allows 30 seconds per network call, checks status at most four times at least five minutes apart, and allows one minute to fetch the output. On timeout or interruption it requests cancellation of a known active run. A quota refusal stops further API calls, including cancellation. If GitHub didn't confirm a dispatch or cancellation, check the printed link before retrying.
 
-Off-host runs need `uuidgen` and Git with command-scoped `pre-push` hooks (`git hook list pre-push`). The launcher adds its check alongside existing hooks and requires a single push destination matching the fetch URL. Each run points a temporary `refs/run/` name at its own annotated tag object. The runner still checks out the exact source commit. Cleanup removes the name only after confirmed creation and only while it points at that run's object. Git cannot distinguish an unchanged ref from one deleted and recreated at the identical object ID. If the launcher reports a ref it couldn't verify, inspect it with `git ls-remote --refs origin <ref>` before taking action.
+Off-host runs need `uuidgen` and Git with command-scoped `pre-push` hooks (`git hook list pre-push`). The launcher adds its check alongside existing hooks and requires a single push destination matching the fetch URL. Each temporary `refs/run/` name points to a unique commit with the same tree as the source. Its only parent is the source commit, which the runner checks out. Cleanup removes the name only after confirmed creation and only while it points at that run's commit. Git cannot distinguish an unchanged ref from one deleted and recreated at the identical object ID. If the launcher reports a ref it couldn't verify, inspect it with `git ls-remote --refs origin <ref>` before taking action.
 
 ```bash
 # Acyclic layer & public crates.io lockfile checks

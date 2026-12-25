@@ -482,6 +482,7 @@ pub fn sendable_with_sources(messages: &[Message]) -> Vec<(Option<usize>, Messag
                     content,
                     id: m.id.clone(),
                     read_notes: Vec::new(),
+                    wait: None,
                     proactive_outbound: m.proactive_outbound,
                     removed: None,
                 },
@@ -613,6 +614,9 @@ pub struct Message {
     /// Internal note IDs checkpointed with this turn's opening, never sent to a provider.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub read_notes: Vec<String>,
+    /// How long the person this turn answers had waited as of this step, never sent to a provider.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wait: Option<crate::waiting::Wait>,
     /// Internal non-wire provenance flag marking assistant messages injected out-of-band by
     /// proactive outbound delivery recording (`outbound_record`). Never sent on provider wires,
     /// and never treated by approval recovery as a completed turn assistant reply.
@@ -632,6 +636,7 @@ impl Message {
             content: vec![ContentBlock::text(text)],
             id: None,
             read_notes: Vec::new(),
+            wait: None,
             proactive_outbound: false,
             removed: None,
         }
@@ -643,6 +648,7 @@ impl Message {
             content: vec![ContentBlock::text(text)],
             id: None,
             read_notes: Vec::new(),
+            wait: None,
             proactive_outbound: false,
             removed: None,
         }
@@ -654,6 +660,7 @@ impl Message {
             content,
             id: None,
             read_notes: Vec::new(),
+            wait: None,
             proactive_outbound: false,
             removed: None,
         }
@@ -665,6 +672,7 @@ impl Message {
             content,
             id: None,
             read_notes: Vec::new(),
+            wait: None,
             proactive_outbound: false,
             removed: None,
         }

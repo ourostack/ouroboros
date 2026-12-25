@@ -56,8 +56,8 @@ use ouro_daemon::nerves::surface_usage::{
 };
 use ouro_daemon::{
     ControlClient, ControlConfig, ControlServer, Daemon, DaemonError, SYNTHETIC_PROVIDER,
-    SenseSocketServer, SyntheticModel, TurnRequest, build_sense_host, default_sense_socket_path,
-    nerves::imessage_health, read_descriptor, remove_descriptor,
+    SenseSocketServer, SyntheticModel, TrustSource, TurnRequest, build_sense_host,
+    default_sense_socket_path, nerves::imessage_health, read_descriptor, remove_descriptor,
 };
 use ouro_mind::LaneName;
 use serde_json::{Value, json};
@@ -748,6 +748,8 @@ const COMMANDS: &[Command] = &[
             BUNDLE,
             AGENT,
             Flag::str_req("message", "The user message for this turn"),
+            Flag::str_opt("from", "Claimed sender name; does not identify a friend or change access"),
+            Flag::str_opt("why", "Who asked and what they said, shown as unverified caller text"),
             Flag::str_opt(
                 "session",
                 "Session id; the same id continues the same conversation (default: cli)",
@@ -5462,6 +5464,15 @@ fn execute(
         "run-turn" => {
             let message = flag(p, "message").unwrap_or_default();
             let session = flag(p, "session").unwrap_or("cli");
+            let mut req = TurnRequest::new(session, message);
+            req.lane = lane;
+            req.trust = trust;
+            req.trust_source = Some(if has(p, "trust") {
+                TrustSource::Caller
+            } else {
+                TrustSource::Default
+            });
+            daemon.set_caller_claims(&mut req, flag(p, "from"), flag(p, "why"));
             let live = if has(p, "local") || has(p, "synthetic") {
                 None
             } else {
@@ -5474,14 +5485,11 @@ fn execute(
                 let body = json!({
                     "message": message,
                     "lane": lane.as_str(),
-                    "trust": match trust {
-                        Trust::Stranger => "stranger",
-                        Trust::Acquaintance => "acquaintance",
-                        Trust::Friend => "friend",
-                        Trust::Family => "family",
-                    }
+                    "trust": req.trust,
+                    "trust_source": req.trust_source,
+                    "claimed_name": req.claimed_name,
+                    "caller_why": req.caller_why,
                 });
-                let mut req = TurnRequest::new(session, message);
                 // As the daemon reads it.
                 let key = flag(p, "inbound-key").map(str::trim);
                 req.inbound_key = Some(key.filter(|k| !k.is_empty()).map_or_else(
@@ -5526,9 +5534,6 @@ fn execute(
                     }
                 }
             } else {
-                let mut req = TurnRequest::new(session, message);
-                req.lane = lane;
-                req.trust = trust;
                 req.inbound_key = flag(p, "inbound-key").map(str::to_string);
                 let model = match model_for(p, &daemon, lane, stdin) {
                     Ok(m) => m,
