@@ -2383,6 +2383,11 @@ pub(crate) fn sent_receipt(
             || payload["conversation_id"] != to.conversation_id
             || payload["in_reply_to"] != json!(to.in_reply_to)
             || payload["text"] != input["text"].as_str().unwrap_or_default()
+            || record
+                .receipt
+                .as_ref()
+                .and_then(|r| r["external_message_id"].as_str())
+                .is_none_or(|id| id.trim().is_empty() || id.starts_with("ouro:"))
         {
             return Ok(None);
         }
