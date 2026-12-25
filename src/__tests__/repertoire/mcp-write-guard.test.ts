@@ -4,6 +4,7 @@ import * as path from "node:path"
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 import * as identity from "../../heart/identity"
 import { callerRung, FAMILY_ONLY_ARGUMENTS, guardMcpArgs, OWNER_ONLY_WRITE_TOOLS, REPLAY_REFUSED_WRITE_TOOLS } from "../../repertoire/mcp-write-guard"
+import { awaitingToolDefinitions } from "../../repertoire/tools-awaiting"
 import { useRelationshipRoles } from "../test-helpers/relationship-roles"
 
 useRelationshipRoles()
@@ -75,6 +76,16 @@ describe("guardMcpArgs", () => {
     for (const name of ["household", "gone"]) expect(tick(name)).toHaveProperty("args")
     vi.spyOn(identity, "getAgentRoot").mockReturnValue(root)
     expect(guardMcpArgs({ toolName: "media_blocklist_stalled", declaresDryRun: false, args: {}, ctx: { signin: async () => undefined, autonomousAwaitName: "rehearsal" } as any })).toHaveProperty("rejected")
+    // A second reminder, filed from the first one's turn, is still the rehearsal's; one filed from the household's is not.
+    const fileFrom = (name: string, autonomousAwaitName: string) => awaitingToolDefinitions.find((d) => d.tool.function.name === "await_condition")!
+      .handler({ name, condition: "again", cadence: "1h" }, { signin: async () => undefined, autonomousAwaitName, currentSession: { friendId: "self", channel: "inner", key: "dialog" } } as any)
+    vi.spyOn(identity, "getAgentName").mockReturnValue("test-agent")
+    fileFrom("second", "rehearsal")
+    fileFrom("second-household", "household")
+    expect(tick("second")).toHaveProperty("rejected")
+    expect(tick("second-household")).toHaveProperty("args")
+    expect(fs.readFileSync(path.join(root, "awaiting", "second.md"), "utf8")).toContain("filed_for_friend_id: replay-1")
+    expect(fs.readFileSync(path.join(root, "awaiting", "second-household.md"), "utf8")).toContain("filed_for_friend_id: self")
   })
 
   it("refuses a replay identity every media write tool that has no dry run, and lets others call them", () => {
