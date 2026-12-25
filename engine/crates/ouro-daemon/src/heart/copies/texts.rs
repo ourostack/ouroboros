@@ -24,6 +24,10 @@ pub(crate) const KIND_SHOWN_ELSEWHERE: &str = "texts_shown_elsewhere";
 /// 1 h: Claude 12-25, after [`GONE`] a copy is no company; derived. A copy away for longer never
 /// learns them, which only leaves a text out of the count.
 const TOLD_FOR: u64 = GONE;
+/// How long the first copy keeps the times.
+/// 14 d: Slugger 12-25, so ten late spells can be compared; he counted 20 in the 14 days before.
+/// Doctor's own day is not this.
+const KEPT_FOR: u64 = 14 * 24 * 60 * MINUTE;
 /// How long before a watch that ended, or found no chat, is tried again.
 /// 1 min: Claude 12-25, each try reads the list of chats once; judgment, not measured.
 const TRY_AGAIN: Duration = Duration::from_secs(60);
@@ -76,7 +80,7 @@ impl Copies {
         state.shown.clone()
     }
 
-    /// Keeps what the machine called `on` told, for as long as doctor looks back.
+    /// Keeps what the machine called `on` told, for [`KEPT_FOR`].
     pub(super) fn keep_shown(&self, on: &str, texts: Vec<ShownText>, now: u64) {
         let kind = KIND_SHOWN_ELSEWHERE;
         let new = texts.into_iter().filter(|t| {
@@ -93,7 +97,7 @@ impl Copies {
         }
         for old in self.store.list(kind).unwrap_or_default() {
             let shown_ms = old.body["shown_ms"].as_u64().unwrap_or(0);
-            if now.saturating_sub(shown_ms) >= NOTE_WINDOW {
+            if now.saturating_sub(shown_ms) >= KEPT_FOR {
                 let _ = self.store.delete_record(kind, &old.id, old.generation);
             }
         }
