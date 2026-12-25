@@ -21,7 +21,7 @@ pub const LAG: usize = WINDOW - HOP;
 const BINS: usize = WINDOW / 2 + 1;
 /// When our voice may come back, in hops after Twilio played it: 340-520 ms. The echo took
 /// 395-440 ms on three recorded calls (2026-12-25, #3662). Keep it narrow: at 340-1000 ms, one
-/// quiet "Stop" in ten over our own voice was missed.
+/// quiet "Stop" in nine over our own voice was missed.
 const RETURNS: std::ops::RangeInclusive<usize> = 34..=52;
 /// The longest trip to Twilio and back we can follow, 1 s: a guess, several times a usual one.
 const LONGEST_TRIP: usize = 100;
