@@ -1292,7 +1292,7 @@ async function listV1Models(agent: string, args: string[], deps: OuroCliDeps): P
   const json = args.includes("--json")
   const extra = args.filter((word) => word !== "--json")
   if (extra.length > 0) {
-    throw Object.assign(new Error(`${agent} runs on v1, where \`ouro models\` only lists models and takes no ${extra[0]}. ${extra[0] === "--test" ? `To test the models it has, run: ouro auth verify --agent ${shellArg(agent)}` : `To move it to a model, run: ouro use --agent ${shellArg(agent)} --lane <outward|inner> --provider <provider> --model <model>`}`), { code: "needs-v2" })
+    throw Object.assign(new Error(`${agent} runs on v1, where \`ouro models\` only lists models and takes no ${extra[0]}. ${extra.includes("--test") ? `To test the models it has, run: ouro auth verify --agent ${shellArg(agent)}` : `To move it to a model, run: ouro use --agent ${shellArg(agent)} --lane <outward|inner> --provider <provider> --model <model>`}`), { code: "needs-v2" })
   }
   const { config } = readAgentConfigForAgent(agent, deps.bundlesRoot, "checked")
   const provider = config.humanFacing.provider
