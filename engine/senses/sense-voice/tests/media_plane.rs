@@ -40,6 +40,11 @@ const POLL: Duration = Duration::from_millis(5);
 /// One Twilio REST call: (method, path, form body).
 type RestCall = (String, String, BTreeMap<String, String>);
 
+struct HeldHandshake {
+    entered: Sender<()>,
+    release: Receiver<()>,
+}
+
 /// A fake of the two clouds the media plane talks to: OpenAI (`/v1/models/...` and the
 /// `/v1/realtime` websocket) and Twilio's REST API.
 #[derive(Default)]
@@ -50,6 +55,7 @@ struct FakeCloud {
     rest: Mutex<Vec<RestCall>>,
     /// Pushes events into the current Realtime session.
     push: Mutex<Option<Sender<Value>>>,
+    handshake: Mutex<Option<HeldHandshake>>,
     sessions: AtomicUsize,
     closed_sessions: AtomicUsize,
     /// Drop the current Realtime socket without a close frame.
@@ -167,6 +173,11 @@ impl FakeCloud {
                     "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {}\r\n\r\n",
                     websocket_accept(key)
                 );
+                let gate = self.handshake.lock().unwrap().take();
+                if let Some(gate) = gate {
+                    gate.entered.send(()).unwrap();
+                    gate.release.recv_timeout(WAIT).unwrap();
+                }
                 stream.write_all(head.as_bytes()).unwrap();
                 stream.set_read_timeout(Some(POLL)).unwrap();
                 let ws = WebSocket::from_partially_read(stream, leftover, Role::Server, None);
@@ -1017,6 +1028,11 @@ fn a_model_that_cannot_be_reached_ends_the_call_instead_of_leaving_dead_air() {
             .any(|e| e.name == "media_attach_failed" && e.attrs["call_id"] == "CA4")
     );
     assert_eq!(sense.handler().active_calls(), 0);
+    assert_eq!(
+        sense.client().counters().get("inbound_sent"),
+        None,
+        "a failed attachment must not invite a greeting"
+    );
     sense.stop();
 }
 
@@ -1285,8 +1301,14 @@ fn a_placed_call_rings_from_the_agents_number_and_lands_on_the_incoming_media_pa
         "place-1",
         json!({"to": " +15550142 ", "purpose": "to confirm Friday's order", "key": "k1"}),
     );
-    assert!(wait_until(WAIT, || placed_calls(&cloud).len() == 1));
-    let form = &placed_calls(&cloud)[0];
+    // The fake records the POST before returning the SID that /incoming checks.
+    assert!(wait_until(WAIT, || sense
+        .handler()
+        .dialer()
+        .is_ringing("CA-OUT1")));
+    let calls = placed_calls(&cloud);
+    assert_eq!(calls.len(), 1);
+    let form = &calls[0];
     assert_eq!(form["To"], "+15550142");
     assert_eq!(form["From"], "+15550199");
     assert_eq!(form["Url"], format!("{BASE_URL}/incoming"));
@@ -1305,9 +1327,40 @@ fn a_placed_call_rings_from_the_agents_number_and_lands_on_the_incoming_media_pa
             ("To", "+15550142"),
         ],
     );
+    // Picking up settles the dial even while the model handshake is blocked.
+    let (entered_tx, entered) = mpsc::channel();
+    let (release, release_rx) = mpsc::channel();
+    *cloud.handshake.lock().unwrap() = Some(HeldHandshake {
+        entered: entered_tx,
+        release: release_rx,
+    });
     let mut callee = stream(listen, "CA-OUT1", &twiml);
-    let got = frames(&host, &[method::INBOUND, method::ACTION_RESULT]);
-    let inbound = &got[method::INBOUND];
+    entered.recv_timeout(WAIT).unwrap();
+    let result = &frames(&host, &[method::ACTION_RESULT])[method::ACTION_RESULT];
+    let before_attach = sense.client().counters();
+    release.send(()).unwrap();
+    assert_eq!(result["status"], "ok");
+    assert_eq!(
+        result["result"],
+        json!({"call_id": "CA-OUT1", "to": "+15550142", "from": "+15550199", "outcome": "answered"})
+    );
+    assert_eq!(
+        before_attach.get("inbound_sent"),
+        None,
+        "premature greeting"
+    );
+
+    // Reply as soon as the host is told to speak, without waiting for any model event.
+    let inbound = &frames(&host, &[method::INBOUND])[method::INBOUND];
+    assert!(host.push(
+        method::OUTBOUND,
+        &outbound(&host, "CA-OUT1", "hello-1", "Hi, it's Slugger."),
+        Some(1)
+    ));
+    assert_eq!(
+        recv_response(&host, 1, WAIT).unwrap()["external_message_id"],
+        "resp:hello-1"
+    );
     assert_eq!(inbound["sender_external_id"], "+15550142");
     assert_eq!(inbound["conversation_id"], "CA-OUT1");
     assert_eq!(
@@ -1318,24 +1371,17 @@ fn a_placed_call_rings_from_the_agents_number_and_lands_on_the_incoming_media_pa
     // Whoever the agent called was let in by the call itself.
     assert_eq!(inbound["transport_meta"]["admitted"], true);
     assert_eq!(inbound["transport_meta"]["dialed_line"], "+15550199");
-    let result = &got[method::ACTION_RESULT];
-    assert_eq!(result["status"], "ok");
+    assert!(callee.hear_until(|h| heard_mark(h, "resp:hello-1")));
     assert_eq!(
-        result["result"],
-        json!({"call_id": "CA-OUT1", "to": "+15550142", "from": "+15550199", "outcome": "answered"})
+        callee.heard,
+        [
+            json!({"event": "media", "streamSid": "MZ1", "media": {"payload": reply_audio(1)}}),
+            json!({"event": "mark", "streamSid": "MZ1", "mark": {"name": "resp:hello-1"}}),
+        ]
     );
-
-    // The call is on the incoming media path: the agent's words reach them through the model.
-    assert!(wait_until(WAIT, || !cloud
-        .frames_of("session.update")
-        .is_empty()));
-    assert!(host.push(
-        method::OUTBOUND,
-        &outbound(&host, "CA-OUT1", "hello-1", "Hi, it's Slugger."),
-        Some(1)
-    ));
-    recv_response(&host, 1, WAIT).unwrap();
-    assert!(callee.hear_until(|h| !of_event(h, "mark").is_empty()));
+    assert_eq!(cloud.frames_of("session.update").len(), 1);
+    assert_eq!(cloud.frames_of("response.create").len(), 1);
+    assert_eq!(sense.client().counters().get("inbound_sent"), Some(&1));
 
     // A retried request finds the call it already placed instead of dialing twice.
     place_call(
@@ -1412,6 +1458,9 @@ fn a_placed_call_rings_from_the_agents_number_and_lands_on_the_incoming_media_pa
         "{bad}"
     );
     assert_eq!(placed_calls(&cloud).len(), 3);
+    callee.send(&json!({"event": "stop", "streamSid": "MZ1"}));
+    assert!(callee.closed());
+    assert_eq!(sense.handler().active_calls(), 0);
     sense.stop();
 }
 

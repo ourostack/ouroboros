@@ -7,7 +7,7 @@ use crate::handler::{CallLeg, ModelEvents, VoiceHandler};
 use crate::http::{HttpRequest, HttpResponse, write_response};
 use crate::realtime::handle_realtime_event;
 use crate::server::ServerState;
-use crate::twilio::{MediaFrameOutcome, handle_media_stream_frame};
+use crate::twilio::{MediaFrameOutcome, process_media_stream_frame};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use ouro_sense_sdk::telemetry::{Level, TelemetryEvent};
@@ -104,12 +104,13 @@ pub(crate) fn serve(req: &HttpRequest, mut stream: TcpStream, leftover: Vec<u8>,
         let Ok(frame) = serde_json::from_str::<Value>(text.as_str()) else {
             continue;
         };
-        let outcome = handle_media_stream_frame(
+        let mut inbound = None;
+        let outcome = process_media_stream_frame(
             &frame,
             &st.cfg,
             &st.pending,
             &st.handler,
-            Some(&st.client),
+            |message| inbound = Some(message),
             &mut active,
             now_ms(),
         );
@@ -160,6 +161,10 @@ pub(crate) fn serve(req: &HttpRequest, mut stream: TcpStream, leftover: Vec<u8>,
             }
             MediaFrameOutcome::Ended { .. } => break,
             _ => {}
+        }
+        // The host can reply immediately, so never tell it to speak before attach succeeds.
+        if let Some(message) = inbound {
+            st.handler.deliver(&st.client, &message);
         }
     }
     // End the call before the socket closes, so a stream the sense closes is never seen
