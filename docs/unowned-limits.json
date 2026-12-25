@@ -50,10 +50,6 @@
     "MAX_CHECKSUMS_BYTES": 1,
     "MAX_ARCHIVE_BYTES": 1
   },
-  "engine/crates/ouro-core/src/breaker.rs": {
-    "BreakerConfig.repeat_limit": 1,
-    "BreakerConfig.poll_limit": 1
-  },
   "engine/crates/ouro-core/src/exec.rs": {
     "MAX_SHELL_TIMEOUT_MS": 1
   },
