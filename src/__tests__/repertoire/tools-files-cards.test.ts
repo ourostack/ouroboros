@@ -2,6 +2,8 @@ import { describe, it, expect, beforeEach, afterEach } from "vitest"
 import * as fs from "node:fs"
 import * as os from "node:os"
 import * as path from "node:path"
+// The registry loads first, as it does at runtime: it and the file tools import each other.
+import "../../repertoire/tools-base"
 import { fileToolDefinitions } from "../../repertoire/tools-files"
 
 const tool = (name: string) => fileToolDefinitions.find((d) => d.tool.function.name === name)!
