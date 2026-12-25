@@ -18,9 +18,7 @@ use ouro_arc::{
     Record, Span, day_from_ms, format_iso8601_utc, parse_iso8601_utc_ms,
 };
 use ouro_core::redact::SecretRedactor;
-use ouro_core::{
-    Clock, Effect, ToolCall, ToolContext, ToolDescriptor, ToolExecutor, ToolOutcome, Trust,
-};
+use ouro_core::{Clock, Effect, ToolCall, ToolContext, ToolDescriptor, ToolExecutor, ToolOutcome};
 use ouro_sense_host::friends::{BundleFriends, FriendDirectory};
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
@@ -42,16 +40,6 @@ pub struct MemoryTools {
     redactor: Arc<SecretRedactor>,
     on_arc_write: Option<Arc<dyn Fn() + Send + Sync>>,
     sequence: AtomicU64,
-}
-
-fn require_trust(tool: &str, ctx: &ToolContext) -> Result<(), String> {
-    if ctx.trust < Trust::Friend {
-        return Err(format!(
-            "`{tool}` requires Friend or Family trust; effective trust is {:?}",
-            ctx.trust
-        ));
-    }
-    Ok(())
 }
 
 fn optional_str<'a>(input: &'a Value, key: &str) -> Result<Option<&'a str>, String> {
@@ -283,7 +271,7 @@ impl MemoryTools {
     }
 
     fn recall_memory(&self, input: &Value, ctx: &ToolContext) -> Result<String, String> {
-        require_trust("recall_memory", ctx)?;
+        ctx.needs_own("recall_memory")?;
         let query = optional_str(input, "query")?;
         let kinds = parse_kinds(input)?;
         let limit = parse_limit(input)?;
@@ -377,7 +365,7 @@ impl MemoryTools {
     }
 
     fn track_promise(&self, input: &Value, ctx: &ToolContext) -> Result<String, String> {
-        require_trust("track_promise", ctx)?;
+        ctx.needs_own("track_promise")?;
         match required_str(input, "action", "`open`, `step`, `link` or `close`")? {
             "open" => self.open_promise(input, ctx),
             "step" => self.finish_step(input),

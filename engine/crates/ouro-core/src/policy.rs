@@ -395,6 +395,9 @@ pub struct ApprovalCheckpoint {
     pub created_at_ms: Option<u64>,
     pub expires_at_ms: u64,
     pub min_approver_trust: Trust,
+    /// The trust of the turn that asked: once the call is answered, the turn goes on with no more.
+    #[serde(default = "guest")]
+    pub asker_trust: Trust,
     /// Index of the suspended call within the assistant message's tool uses.
     pub call_index: usize,
     /// Tool results already produced for earlier calls in the same assistant message.
@@ -437,6 +440,11 @@ pub struct ApprovalCheckpoint {
     pub pending_hold: Option<ExecutionOwner>,
 }
 
+/// Whose turn a checkpoint saved before `asker_trust` was counts as.
+fn guest() -> Trust {
+    Trust::Friend
+}
+
 impl ApprovalCheckpoint {
     #[allow(clippy::too_many_arguments)]
     pub fn new(
@@ -461,6 +469,7 @@ impl ApprovalCheckpoint {
             created_at_ms: Some(now_ms),
             expires_at_ms: now_ms.saturating_add(ttl_ms),
             min_approver_trust: Trust::Friend,
+            asker_trust: Trust::Friend,
             call_index,
             completed,
             read_notes: Vec::new(),

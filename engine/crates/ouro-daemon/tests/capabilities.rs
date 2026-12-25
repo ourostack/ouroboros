@@ -208,8 +208,8 @@ fn mcp_client_stdio_roundtrip_vault_env_redaction_trust_and_drop() {
     assert!(names.contains(&"mcp__spoonjoy__echo_secret"), "{names:?}");
     assert!(mcp.diagnostics().is_empty(), "{:?}", mcp.diagnostics());
 
-    // Trust gate: Stranger and Acquaintance are refused.
-    for low in [Trust::Stranger, Trust::Acquaintance] {
+    // Trust gate: everyone below the agent's own work is refused.
+    for low in [Trust::Stranger, Trust::Acquaintance, Trust::Friend] {
         let refused = mcp.execute(
             &ToolCall {
                 id: "t0".into(),
@@ -219,17 +219,17 @@ fn mcp_client_stdio_roundtrip_vault_env_redaction_trust_and_drop() {
             &tool_ctx(low),
         );
         assert!(refused.is_error, "expected trust refusal for {low:?}");
-        assert!(refused.content.contains("Friend or Family trust"));
+        assert!(refused.content.contains("can show other people's"));
     }
 
-    // Friend trust executes over real stdio JSON-RPC with resolved vault:/vault?: env & cwd.
+    // The agent's own work executes over real stdio JSON-RPC with resolved vault:/vault?: env & cwd.
     let out = mcp.execute(
         &ToolCall {
             id: "t1".into(),
             name: "mcp__spoonjoy__inspect_env".into(),
             input: json!({"label": "ok"}),
         },
-        &tool_ctx(Trust::Friend),
+        &tool_ctx(Trust::Own),
     );
     assert!(!out.is_error, "{}", out.content);
     let payload: Value = serde_json::from_str(&out.content).unwrap();
@@ -251,7 +251,7 @@ fn mcp_client_stdio_roundtrip_vault_env_redaction_trust_and_drop() {
             name: "mcp__spoonjoy__echo_secret".into(),
             input: json!({}),
         },
-        &tool_ctx(Trust::Friend),
+        &tool_ctx(Trust::Own),
     );
     assert!(!secret_out.is_error, "{}", secret_out.content);
     assert!(!secret_out.content.contains("super-secret-spoonjoy-999"));
@@ -288,7 +288,7 @@ fn mcp_client_stdio_defaults_cwd_to_bundle_root_when_omitted() {
             name: "mcp__defaultcwd__inspect_env".into(),
             input: json!({"label": "cwd-check"}),
         },
-        &tool_ctx(Trust::Friend),
+        &tool_ctx(Trust::Own),
     );
     assert!(!out.is_error, "{}", out.content);
     let payload: Value = serde_json::from_str(&out.content).unwrap();
@@ -531,14 +531,14 @@ fn mcp_tool_effect_classification_and_per_server_require_approval() {
         PolicyDecision::RequireApproval
     );
 
-    // Even for `readOnlyHint: true` (Effect::Read), `McpClientTools::execute` keeps the
-    // Friend-minimum trust gate so Stranger cannot invoke MCP tools.
+    // Even for `readOnlyHint: true` (Effect::Read), `McpClientTools::execute` keeps
+    // its trust gate so Stranger cannot invoke MCP tools.
     let stranger_health = mcp.execute(&call("mcp__browser__health"), &tool_ctx(Trust::Stranger));
     assert!(stranger_health.is_error);
-    assert!(stranger_health.content.contains("Friend or Family trust"));
-    let friend_health = mcp.execute(&call("mcp__browser__health"), &tool_ctx(Trust::Friend));
-    assert!(!friend_health.is_error, "{}", friend_health.content);
-    assert_eq!(friend_health.content, "ok");
+    assert!(stranger_health.content.contains("can show other people's"));
+    let own_health = mcp.execute(&call("mcp__browser__health"), &tool_ctx(Trust::Own));
+    assert!(!own_health.is_error, "{}", own_health.content);
+    assert_eq!(own_health.content, "ok");
 
     drop(mcp);
 
@@ -685,11 +685,13 @@ fn daemon_end_to_end_skills_sense_status_arc_query_friction_habits_and_runtime_v
 
     // 3. arc_query reads synced habits and rejects SQL mutations!
     clock.advance(10);
-    d.run_turn(
-        &TurnRequest::new("teams:conv-1", r#"/tool arc_query {"table":"habits"}"#),
-        &SyntheticModel,
-    )
-    .unwrap();
+    let own = |ask: &str| {
+        let mut turn = TurnRequest::new("teams:conv-1", ask);
+        turn.trust = Trust::Own;
+        turn
+    };
+    let ask = own(r#"/tool arc_query {"table":"habits"}"#);
+    d.run_turn(&ask, &SyntheticModel).unwrap();
     let (habits_raw, habits_err) = last_tool_result_from_sessions(&root);
     assert!(!habits_err, "{habits_raw}");
     let habits_json: Value = serde_json::from_str(&habits_raw).unwrap();
@@ -704,14 +706,8 @@ fn daemon_end_to_end_skills_sense_status_arc_query_friction_habits_and_runtime_v
     assert_eq!(ids, ["ax-review", "daily-brief"]);
 
     clock.advance(10);
-    d.run_turn(
-        &TurnRequest::new(
-            "teams:conv-1",
-            r#"/tool arc_query {"sql":"DELETE FROM habits"}"#,
-        ),
-        &SyntheticModel,
-    )
-    .unwrap();
+    let ask = own(r#"/tool arc_query {"sql":"DELETE FROM habits"}"#);
+    d.run_turn(&ask, &SyntheticModel).unwrap();
     let (write_raw, write_err) = last_tool_result_from_sessions(&root);
     assert!(write_err, "expected write SQL error: {write_raw}");
     assert!(
@@ -795,7 +791,7 @@ fn daemon_end_to_end_skills_sense_status_arc_query_friction_habits_and_runtime_v
     low_req.trust = Trust::Stranger;
     let low_arc = d.run_turn(&low_req, &SyntheticModel).unwrap();
     assert!(
-        low_arc.text.contains("Friend or Family trust"),
+        low_arc.text.contains("can show other people's"),
         "{}",
         low_arc.text
     );

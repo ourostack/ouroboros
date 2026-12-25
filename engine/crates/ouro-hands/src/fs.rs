@@ -110,16 +110,8 @@ impl Place {
         folders.contains(&name.as_str())
     }
 
-    /// The chat `ctx`'s turn is in: the one that started it, or that scheduled its task.
     fn chat(&self, ctx: &ToolContext) -> String {
-        let started = ctx
-            .session_id
-            .rsplitn(ctx.subagent_depth as usize + 1, "/sub-");
-        let started = started.last().unwrap_or_default();
-        let task = started.strip_prefix("scheduled:").zip(self.store.as_ref());
-        let task = task.and_then(|(id, store)| store.get_scheduled_task(id).ok()?);
-        let made_in = task.and_then(|task| task.body.created_by_session);
-        made_in.unwrap_or_else(|| started.into())
+        chat_of(self.store.as_deref(), ctx)
     }
 
     /// Where `ctx`'s turn keeps temporary files. Each chat with a guest has its own, since what one
@@ -188,6 +180,18 @@ impl Place {
         }
         found
     }
+}
+
+/// The chat `ctx`'s turn is in: the one that started it, or that scheduled its task.
+pub fn chat_of(store: Option<&ArcStore>, ctx: &ToolContext) -> String {
+    let started = ctx
+        .session_id
+        .rsplitn(ctx.subagent_depth as usize + 1, "/sub-");
+    let started = started.last().unwrap_or_default();
+    let task = started.strip_prefix("scheduled:").zip(store);
+    let task = task.and_then(|(id, store)| store.get_scheduled_task(id).ok()?);
+    let made_in = task.and_then(|task| task.body.created_by_session);
+    made_in.unwrap_or_else(|| started.into())
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -265,6 +269,7 @@ fn is_sent_here(place: &Place, ctx: &ToolContext, path: &Path) -> bool {
 /// symlinked parent (macOS's `/var` is `/private/var`); both name the same directory, and the
 /// rest of the path is checked component by component either way.
 pub fn contain(root: &Path, requested: &str) -> Result<PathBuf, String> {
+    use std::io::ErrorKind::{NotADirectory, NotFound};
     if requested.contains('\0') {
         return Err("path contains NUL byte".into());
     }
@@ -297,7 +302,8 @@ pub fn contain(root: &Path, requested: &str) -> Result<PathBuf, String> {
                 cur = real;
             }
             Ok(_) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            // Alike, so a refusal doesn't tell a guest which private files exist.
+            Err(e) if matches!(e.kind(), NotFound | NotADirectory) => {
                 for rest in components {
                     cur.push(rest.as_os_str());
                 }

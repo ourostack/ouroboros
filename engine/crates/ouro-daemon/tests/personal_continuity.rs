@@ -721,9 +721,9 @@ fn daemon_turns_route_the_tools_and_carry_open_promises_until_closed() {
 
     let tool_turn = |line: &str| {
         clock.advance(1_000);
-        let report = daemon
-            .run_turn(&TurnRequest::new("cli:owner", line), &SyntheticModel)
-            .unwrap();
+        let mut turn = TurnRequest::new("cli:owner", line);
+        turn.trust = Trust::Own;
+        let report = daemon.run_turn(&turn, &SyntheticModel).unwrap();
         assert_eq!(report.status, "completed", "{line}");
         let (raw, is_err) = last_tool_result(&root, "cli_owner");
         assert!(!is_err, "{line}: {raw}");

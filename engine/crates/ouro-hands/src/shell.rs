@@ -4,7 +4,7 @@
 //! the typed refusal and runs nothing.
 
 use crate::fs::{Access, Place, contain, reach};
-use crate::jobs::{JobManager, mode};
+use crate::jobs::{JobError, JobManager, mode};
 use ouro_arc::JobRecord;
 use ouro_core::exec::MAX_SHELL_TIMEOUT_MS;
 use ouro_core::redact::SecretRedactor;
@@ -45,7 +45,7 @@ fn size(bytes: usize) -> String {
 fn if_blocked() -> Value {
     json!({
         "by": "the shell sandbox",
-        "why": "only Family turns (the owner and their family) run outside it; this one reads system files and the workspace (in a guest's turn, less the agent's private folders such as `desk`, `friends` and `state`), writes what in the workspace isn't the owner's (such as `habits`, `hooks.json` and `friends`), and has no network or keychain",
+        "why": "only Family turns (the owner and their family) run outside it; this one reads system files and the workspace (in a guest's turn, less the agent's private folders such as `desk`, `friends` and `state`), writes what in the workspace isn't the owner's (such as `habits`, `hooks.json` and `friends`), and has no network or keychain; a guest's makes no symbolic links or named pipes",
         "fix": "list a guest's workspace with glob; write to $TMPDIR or a workspace folder that isn't the owner's, without the network; use `schedule_task` for work that repeats; or have the owner ask in their own chat",
     })
 }
@@ -114,7 +114,14 @@ impl ShellTools {
                 ..SandboxSpec::unsandboxed("owner")
             }
         } else {
-            let spec = self.spec.clone().temp_dir(self.place.temp(ctx));
+            let temp = self.place.temp(ctx);
+            let mut spec = self.spec.clone().temp_dir(&temp);
+            if ctx.trust.is_guest() {
+                spec.plain_files = true;
+                // A guest's jobs carry their chat's name, which is its temp folder's.
+                let chat = temp.file_name().unwrap_or_default();
+                spec.profile = chat.to_string_lossy().into();
+            }
             let reads = self.place.readable(ctx).into_iter();
             let spec = reads.fold(spec, SandboxSpec::reads);
             let writes = self.place.writable(ctx.trust).into_iter();
@@ -290,10 +297,16 @@ impl ShellTools {
         ToolOutcome::ok(self.redactor.redact(&body.to_string()))
     }
 
-    fn job_id(a: &Value) -> Result<&str, String> {
-        a.get("job_id")
-            .and_then(Value::as_str)
-            .ok_or_else(|| "`job_id` (string) is required".into())
+    /// The job a call names. A guest's turn finds only those its own chat started.
+    fn job(&self, a: &Value, ctx: &ToolContext) -> Result<JobRecord, String> {
+        let id = a.get("job_id").and_then(Value::as_str);
+        let id = id.ok_or("`job_id` (string) is required")?;
+        let job = self.jobs.status(id).map_err(|e| e.to_string())?;
+        let chat = self.effective_spec(ctx).profile;
+        if ctx.trust.is_guest() && job.sandbox_profile.split(':').nth(1) != Some(&chat) {
+            return Err(JobError::Unknown(id.into()).to_string());
+        }
+        Ok(job)
     }
 }
 
@@ -396,12 +409,12 @@ impl ToolExecutor for ShellTools {
                 let allowed = ctx.needs_friend("shell");
                 allowed.and_then(|()| self.run(&call.input, ctx, cancel))
             }
-            "job_status" => Self::job_id(&call.input).and_then(|id| {
-                let job = self.jobs.status(id).map_err(|e| e.to_string())?;
-                Ok(self.show_job(&job, 8000))
-            }),
+            "job_status" => {
+                let job = self.job(&call.input, ctx);
+                job.map(|job| self.show_job(&job, 8000))
+            }
             "job_kill" => ctx.needs_friend("job_kill").and_then(|()| {
-                let job = self.jobs.kill(Self::job_id(&call.input)?);
+                let job = self.jobs.kill(&self.job(&call.input, ctx)?.job_id);
                 Ok(self.show_job(&job.map_err(|e| e.to_string())?, 2000))
             }),
             other => Err(format!("unknown tool `{other}`")),

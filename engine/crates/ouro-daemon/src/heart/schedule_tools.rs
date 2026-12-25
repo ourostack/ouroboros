@@ -228,6 +228,12 @@ impl ScheduleTools {
         Ok(self.scrub(&payload))
     }
 
+    /// Whether `ctx`'s turn may see `task`: a guest's turn, only what its own chat scheduled.
+    fn is_shown(&self, task: &ScheduledTask, ctx: &ToolContext) -> bool {
+        !ctx.trust.is_guest()
+            || task.created_by_session == Some(ouro_hands::chat_of(Some(&self.store), ctx))
+    }
+
     /// The machines the agent runs on, by id and name.
     fn machines(&self) -> Vec<(String, String)> {
         self.bundle_root.as_deref().map_or(Vec::new(), machines)
@@ -240,6 +246,7 @@ impl ScheduleTools {
         let prompt = text(input, "prompt")
             .ok_or_else(|| "`prompt` (non-empty string) is required".to_string())?;
         if let Some(watch) = ouro_hands::MonitorRequest::parse_event(input)? {
+            ctx.needs_own("on_event")?;
             return self.watch_events(watch, input, ctx);
         }
 
@@ -349,7 +356,10 @@ impl ScheduleTools {
             one_shot,
             target_sense,
             target_conversation_id,
-            created_by_session: Some(ctx.session_id.clone()),
+            created_by_session: Some(match ctx.trust.is_guest() {
+                true => ouro_hands::chat_of(Some(&self.store), ctx),
+                false => ctx.session_id.clone(),
+            }),
             status: "active".into(),
             claim_token: None,
             claimed_at_ms: None,
@@ -391,19 +401,18 @@ impl ScheduleTools {
         let paused = self.store.flag("paused").unwrap_or(false);
         // Read before the tasks: one that ends meanwhile isn't taken for another machine's.
         let mut monitors = monitors::all(&self.store);
-        let all_tasks = self
+        let mut all_tasks = self
             .store
             .list_scheduled_tasks()
             .map_err(|e| e.to_string())?;
+        all_tasks.retain(|task| self.is_shown(task, ctx));
         let machines = self.machines();
         // One no copy goes by is shown as it was given.
         let machine = |home: &str| home_name(home, &machines).unwrap_or(home).to_string();
         let mut scheduled_tasks = Vec::new();
         // A watch another machine made since is known only from its notes.
-        let mut unknown_here = self
-            .copies
-            .get()
-            .map_or_else(Vec::new, |c| c.watches_elsewhere());
+        let copies = self.copies.get().filter(|_| !ctx.trust.is_guest());
+        let mut unknown_here = copies.map_or_else(Vec::new, |c| c.watches_elsewhere());
         unknown_here.retain(|(id, ..)| all_tasks.iter().all(|t| t.id != *id));
         for task in all_tasks {
             if asked.is_some_and(|id| id != task.id) {
@@ -507,7 +516,9 @@ impl ScheduleTools {
             return Ok(self.scrub(&json!({"now_ms": now_ms, "scheduled_tasks": [task]})));
         }
 
-        let habit_records = self.store.list(KIND_HABITS).map_err(|e| e.to_string())?;
+        let mut habit_records = self.store.list(KIND_HABITS).map_err(|e| e.to_string())?;
+        // They are the agent's own, and say what it did in them.
+        habit_records.retain(|_| !ctx.trust.is_guest());
         let mut habits = Vec::new();
         for rec in habit_records {
             if asked.is_some_and(|id| id != rec.id) {
@@ -628,7 +639,8 @@ impl ScheduleTools {
         let task = self
             .store
             .get_scheduled_task(id)
-            .map_err(|e| e.to_string())?;
+            .map_err(|e| e.to_string())?
+            .filter(|task| self.is_shown(&task.body, ctx));
         // A call made for another machine goes no further.
         let copies = self.copies.get().filter(|_| !made_for_another);
         let Some(task) = task else {

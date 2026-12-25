@@ -280,7 +280,12 @@ mod sys {
             )],
         })?;
         let resolved = crate::paths::resolve(spec)?;
-        let plan = plan(abi, &resolved, &crate::paths::system_read_paths());
+        let mut plan = plan(abi, &resolved, &crate::paths::system_read_paths());
+        if spec.plain_files {
+            plan.rules
+                .iter_mut()
+                .for_each(|rule| rule.1 &= !(MAKE_SYM | MAKE_FIFO));
+        }
         let ruleset = build_ruleset(&plan)?;
 
         let deny_net = spec.network == NetworkScope::Deny;

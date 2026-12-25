@@ -1,0 +1,3 @@
+A turn begun by someone below Family now uses fewer of the agent's tools. `recall_memory`, `desk_search`, `arc_query`, `track_promise`, tools from MCP servers and `schedule_task` with `on_event` answer only Family and the agent's own work. A guest can still schedule tasks, and sees and cancels only those its own chat scheduled. The same goes for background jobs: `job_status` and `job_kill` find only the ones its chat started.
+
+A guest's shell commands can no longer make symbolic links or named pipes, so `npm install` and `python -m venv` can fail there. When Family approves a call in a guest's turn, only that call runs with Family's trust.
