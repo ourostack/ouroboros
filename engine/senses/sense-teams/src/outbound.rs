@@ -1,7 +1,7 @@
 //! Outbound: Sense Protocol frames to Bot Framework activities.
 
 use crate::card::{card_attachment, choices, summary};
-use crate::connector::{BotApi, ConversationRef, retry_after_ms};
+use crate::connector::{BotApi, ConversationRef, retry_after_ms, unconfirmed};
 use crate::health::SendHealth;
 use crate::hub::{Hub, emit, lock};
 use crate::ledger::{Delivery, Ledger};
@@ -91,6 +91,8 @@ struct Stream {
     thread_id: Option<String>,
     /// What Teams calls the stream and then the message; `None` until the first piece lands.
     message_id: Option<String>,
+    /// First words Teams may have shown without returning a stream id.
+    uncertain_open: Option<String>,
     /// Pieces Teams took.
     pieces: u64,
     on_screen: String,
@@ -279,10 +281,8 @@ impl TeamsHandler {
         Ok(receipt)
     }
 
-    /// Posts the parts of a message that are not out yet, `ui` on the last. A part that was on its
-    /// way when the sense stopped may be in the chat, and Teams has no way to ask, so it is not
-    /// posted again: the host tells the agent, which decides. A card is, because one shown twice
-    /// still works and one that never came leaves nothing to answer.
+    /// A lost answer leaves the same `Sending` record as a restart mid-post. Only a card goes
+    /// out again in doubt: one shown twice still works, one missing leaves nothing to answer.
     fn post_parts(
         &self,
         p: &OutboundParams,
@@ -292,15 +292,14 @@ impl TeamsHandler {
     ) -> Result<DeliveryReceipt, RpcError> {
         let reply_to = reply_target(p);
         let key = p.idempotency_key.as_str();
-        let in_doubt = matches!(lock(&self.ledger).delivery(key), Some(Delivery::Sending(_)));
-        if in_doubt && ui.is_none() {
-            return Err(RpcError::new(
-                code::UNCONFIRMED,
-                "the Teams sense stopped while sending this",
-            ));
-        }
+        let card_at = |i: usize| ui.filter(|_| i + 1 == parts.len());
         let mut ids = self.posted(key);
+        let in_doubt = matches!(lock(&self.ledger).delivery(key), Some(Delivery::Sending(_)));
+        if in_doubt && card_at(ids.len()).is_none() {
+            return Err(unconfirmed());
+        }
         for (i, part) in parts.iter().enumerate().skip(ids.len()) {
+            let card = card_at(i);
             let activity = with_card(
                 BotApi::message_activity(
                     &p.conversation_id,
@@ -309,17 +308,26 @@ impl TeamsHandler {
                     reply_to.as_deref(),
                     vec![],
                 ),
-                ui.filter(|_| i + 1 == parts.len()),
+                card,
             );
             self.store(key, Delivery::Sending(ids.clone()));
-            let sent = self
+            match self
                 .api
-                .send(&p.conversation_id, conv, reply_to.as_deref(), &activity);
-            ids.extend(sent.as_ref().ok().cloned());
-            if i + 1 < parts.len() || sent.is_err() {
+                .send(&p.conversation_id, conv, reply_to.as_deref(), &activity)
+            {
+                Ok(id) => ids.push(id),
+                Err(err) if err.code == code::UNCONFIRMED && card.is_none() => return Err(err),
+                Err(mut err) => {
+                    if err.code == code::UNCONFIRMED {
+                        err.code = code::RETRYABLE;
+                    }
+                    self.store(key, Delivery::Partial(ids));
+                    return Err(err);
+                }
+            }
+            if i + 1 < parts.len() {
                 self.store(key, Delivery::Partial(ids.clone()));
             }
-            sent?;
         }
         Ok(self.done(key, &ids))
     }
@@ -380,6 +388,7 @@ impl TeamsHandler {
             thread_id: p.thread_id.clone(),
             refused: message_id.is_some(),
             message_id,
+            uncertain_open: None,
             pieces: 0,
             on_screen: String::new(),
             latest: String::new(),
@@ -400,7 +409,7 @@ impl TeamsHandler {
 
     /// Streams what there is to add, if Teams can take it now.
     fn show(&self, s: &mut Stream, now: u64) {
-        if s.closed || s.refused || now < s.next_ms {
+        if s.closed || s.refused || s.uncertain_open.is_some() || now < s.next_ms {
             return;
         }
         let text = self.render_streamed(steady(&s.latest)).swap_remove(0);
@@ -425,6 +434,10 @@ impl TeamsHandler {
             }
             Err(e) => {
                 self.report_stream_failure("stream_piece_failed", &e);
+                if e.code == code::UNCONFIRMED {
+                    s.uncertain_open = Some(text);
+                    return;
+                }
                 self.back_off(s, &e, now);
                 // Teams takes no more pieces: the final brings the rest.
                 s.refused = e.code == code::TERMINAL;
@@ -482,8 +495,22 @@ impl TeamsHandler {
             s.latest.clone_from(&p.text);
         }
         let Some(id) = s.message_id.clone() else {
+            // The fallback also splits at max_chars. Stop for an exact first part in either
+            // rendering, not for a preview that is only a prefix of that part.
+            let in_doubt = !ends_as_is
+                && s.uncertain_open.as_ref().is_some_and(|first| {
+                    let text = with_attachment_note(&p.text, &p.attachments);
+                    self.render(&text).first() == Some(first)
+                        || self.render_streamed(&text).first() == Some(first)
+                });
+            if in_doubt {
+                self.store(&p.idempotency_key, Delivery::Sending(vec![]));
+            }
             drop(s);
             self.forget_stream(sid);
+            if in_doubt {
+                return Err(unconfirmed());
+            }
             if p.composed_ui.is_none() && p.text.trim().is_empty() {
                 return Ok(self.done(&p.idempotency_key, &[]));
             }

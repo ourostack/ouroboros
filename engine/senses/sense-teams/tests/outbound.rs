@@ -418,17 +418,24 @@ fn composed_ui_becomes_an_adaptive_card_with_text_fallback() {
 }
 
 #[test]
-fn http_statuses_map_to_retryable_and_terminal() {
+fn only_a_refused_post_is_safe_to_retry() {
     let r = rig(4000);
-    r.fake.fail_next(429, Some(7));
-    let e = err_of(r.handler.outbound(msg("a", "x")));
-    assert_eq!(e.code, code::RETRYABLE);
-    assert_eq!(e.data.unwrap()["retry_after_ms"], 7000);
-    r.fake.fail_next(503, None);
-    assert_eq!(
-        err_of(r.handler.outbound(msg("b", "x"))).code,
-        code::RETRYABLE
-    );
+    for status in [408, 425, 429] {
+        r.fake.fail_next(status, Some(7));
+        let p = msg(&status.to_string(), "x");
+        let e = err_of(r.handler.outbound(p.clone()));
+        assert_eq!(e.code, code::RETRYABLE);
+        assert_eq!(e.data.unwrap()["retry_after_ms"], 7000);
+        r.handler.outbound(p).unwrap();
+    }
+    for status in [500, 502, 503, 504] {
+        r.fake.fail_next(status, Some(7));
+        let p = msg(&status.to_string(), "x");
+        let e = err_of(r.handler.outbound(p.clone()));
+        assert_eq!(e.code, code::UNCONFIRMED);
+        assert_eq!(e.data.unwrap()["http_status"], status);
+        assert_eq!(err_of(r.handler.outbound(p)).code, code::UNCONFIRMED);
+    }
     r.fake.fail_next(400, None);
     assert_eq!(
         err_of(r.handler.outbound(msg("c", "x"))).code,
@@ -474,7 +481,7 @@ fn retry_after_partial_delivery_sends_only_the_missing_chunks() {
         .collect::<Vec<_>>()
         .join(" ");
     r.fake.fail_next(200, None);
-    r.fake.fail_next(500, None);
+    r.fake.fail_next(429, None);
     assert_eq!(
         err_of(r.handler.outbound(msg("multi", &text))).code,
         code::RETRYABLE
@@ -875,7 +882,7 @@ fn a_reply_past_teams_size_limit_ends_its_stream_and_goes_on_below() {
     r.feed(OutboundKind::StreamStart, "s5-0", "s5", "w00 w01");
     // The second part fails once; the retry repeats nothing.
     let fin = params(OutboundKind::StreamFinal, "s5-f", Some("s5"), &long);
-    r.fake.fail_next_after(1, 503);
+    r.fake.fail_next_after(1, 429);
     err_of(r.handler.outbound(fin.clone()));
     assert_eq!(r.handler.outbound(fin).unwrap().external_message_id, "m1");
     let chat = r.chat();
@@ -1311,6 +1318,104 @@ impl Restarting {
 const SPLIT: &str = "The first part of a long answer.\n\nThe second part of a long answer.";
 const WHOLE: &str = "The tide turns at noon, so leave by ten.";
 
+fn lost_answer(text: &str, part: usize) {
+    let mut r = Restarting::new();
+    r.rig.fake.lose_answer(part, || {});
+    let p = msg("k", text);
+    let attempts = [r.send(&p), r.send(&p)];
+    let posts = r.rig.fake.posts();
+    let sent: Vec<_> = posts
+        .iter()
+        .map(|p| {
+            assert_eq!(p.method, "POST");
+            p.body["text"].as_str().unwrap()
+        })
+        .collect();
+    assert_eq!(sent, text.split("\n\n").collect::<Vec<_>>(), "{attempts:?}");
+    for attempt in attempts {
+        let err = attempt.unwrap_err();
+        assert_eq!(err.code, code::UNCONFIRMED);
+        assert!(err.message.contains("may have arrived"), "{}", err.message);
+    }
+    r.restart_from("live.json");
+    assert_eq!(r.send(&p).unwrap_err().code, code::UNCONFIRMED);
+    assert_eq!(r.rig.fake.posts().len(), part);
+    assert_eq!(r.rig.chat().len(), part);
+}
+
+#[test]
+fn lost_answer_to_a_whole_message_does_not_repeat_it() {
+    lost_answer(WHOLE, 1);
+}
+
+#[test]
+fn lost_answer_to_a_later_part_does_not_repeat_either_part() {
+    lost_answer(SPLIT, 2);
+}
+
+#[test]
+fn a_lost_stream_open_does_not_open_again_or_swallow_new_words() {
+    for first in [WHOLE, "The tide", "Checking"] {
+        let r = rig(4000);
+        r.fake.lose_answer(1, || {});
+        r.feed(OutboundKind::StreamStart, "start", "s", first);
+        r.feed(OutboundKind::StreamUpdate, "more", "s", WHOLE);
+        r.handler.tick(now_ms() + 5_000);
+        assert_eq!(r.fake.posts().len(), 1);
+        let p = params(OutboundKind::StreamFinal, "end", Some("s"), WHOLE);
+        for _ in 0..2 {
+            let sent = r.handler.outbound(p.clone());
+            if first == WHOLE {
+                assert_eq!(err_of(sent).code, code::UNCONFIRMED);
+                assert_eq!(r.chat(), [(WHOLE.into(), true)]);
+            } else {
+                sent.unwrap();
+                assert_eq!(r.chat(), [(first.into(), true), (WHOLE.into(), false)]);
+            }
+        }
+    }
+}
+
+#[test]
+fn a_lost_opening_that_matches_a_whole_first_part_stops_the_split_reply() {
+    let (first, second) = SPLIT.split_once("\n\n").unwrap();
+    for (max_chars, max_bytes) in [(4000, 40), (40, 24_000)] {
+        let r = rig_with(OutboundConfig {
+            max_chars,
+            max_bytes,
+            ..OutboundConfig::default()
+        });
+        assert_eq!(
+            sense_teams::chunk_teams_markdown(SPLIT, max_chars, max_bytes),
+            [first, second]
+        );
+        r.fake.lose_answer(1, || {});
+        r.feed(OutboundKind::StreamStart, "start", "s", first);
+        let p = params(OutboundKind::StreamFinal, "final", Some("s"), SPLIT);
+        let attempts = [r.handler.outbound(p.clone()), r.handler.outbound(p)];
+        assert_eq!(r.chat(), [(first.into(), true)], "{attempts:?}");
+        assert_eq!(r.fake.posts().len(), 1);
+        for attempt in attempts {
+            assert_eq!(err_of(attempt).code, code::UNCONFIRMED);
+        }
+    }
+}
+
+#[test]
+fn an_empty_close_after_a_lost_opening_is_only_housekeeping() {
+    let r = rig(4000);
+    r.fake.lose_answer(1, || {});
+    r.feed(OutboundKind::StreamStart, "start", "s", WHOLE);
+    let close = params(OutboundKind::StreamFinal, "notice", Some("s"), "");
+    for _ in 0..2 {
+        let receipt = r.handler.outbound(close.clone()).unwrap();
+        assert!(receipt.external_message_id.is_empty());
+        assert!(receipt.other_message_ids.is_empty());
+    }
+    assert_eq!(r.fake.posts().len(), 1);
+    assert_eq!(r.chat(), [(WHOLE.into(), true)]);
+}
+
 /// Teams answered and the sense knows; the host died or lost the receipt, and asks again.
 #[test]
 fn an_answer_the_host_lost_the_receipt_of_is_not_sent_again_after_a_restart() {
@@ -1348,7 +1453,7 @@ fn a_message_that_may_have_landed_is_not_posted_twice_and_the_host_hears_so() {
 #[test]
 fn a_split_message_teams_refused_part_of_goes_on_after_a_restart() {
     let mut r = Restarting::new();
-    r.rig.fake.fail_next_after(1, 503);
+    r.rig.fake.fail_next_after(1, 429);
     r.send(&msg("k", SPLIT)).unwrap_err();
     r.restart_from("live.json");
     r.send(&msg("k", SPLIT)).unwrap();
@@ -1413,7 +1518,6 @@ fn a_stream_goes_on_in_its_message_after_a_restart() {
 /// One shown twice still works; one that never came leaves nothing to answer.
 #[test]
 fn an_approval_card_that_may_not_have_landed_is_shown_again() {
-    let mut r = Restarting::new();
     let mut card = msg("k", "");
     card.composed_ui = Some(ComposedUi {
         title: "Approval needed".into(),
@@ -1421,11 +1525,30 @@ fn an_approval_card_that_may_not_have_landed_is_shown_again() {
         facts: vec![],
         actions: vec![],
     });
-    r.dies_at(1);
-    r.send(&card).unwrap_err();
-    r.restart_from("then.json");
-    r.send(&card).unwrap();
-    assert_eq!(r.rig.chat().len(), 2);
+    for restart in [false, true] {
+        let mut r = Restarting::new();
+        r.dies_at(1);
+        assert_eq!(r.send(&card).unwrap_err().code, code::RETRYABLE);
+        if restart {
+            r.restart_from("then.json");
+        }
+        r.send(&card).unwrap();
+        assert_eq!(r.rig.chat().len(), 2);
+    }
+
+    // A split attachment note precedes the card and is not itself an approval.
+    card.attachments = vec![attachment("x", Some("file"), "text/plain", 10)];
+    let mut r = Restarting::new();
+    r.rig.fake.lose_answer(1, || {});
+    let attempts = [r.send(&card), r.send(&card)];
+    r.restart_from("live.json");
+    let replay = r.send(&card);
+    let posts = r.rig.fake.posts();
+    assert!(posts[0].body.get("attachments").is_none());
+    assert_eq!(posts.len(), 1, "{attempts:?}, {replay:?}");
+    for attempt in attempts.into_iter().chain([replay]) {
+        assert_eq!(attempt.unwrap_err().code, code::UNCONFIRMED);
+    }
 }
 
 #[test]
