@@ -1,11 +1,11 @@
 //! The host and sense die together while BlueBubbles holds the HTTP response.
 //! A second process reopens the synthetic bundle. Only the loopback chat stays up.
 
-use ouro_arc::{ArcStore, SideEffectRecord, SideEffectStatus};
+use ouro_arc::{ArcStore, SideEffectAttempt, SideEffectRecord, SideEffectStatus};
 use ouro_core::exec::{CancelToken, SystemClock, Trust};
 use ouro_core::telemetry::MemorySink;
 use ouro_core::{ContentBlock as Block, Message, ModelEvent, StopReason};
-use ouro_daemon::{Daemon, TurnRequest as RequestTurn};
+use ouro_daemon::{ControlConfig, ControlServer, Daemon, TurnRequest as RequestTurn};
 use ouro_mind::testing::ScriptedModel;
 use ouro_sense_host::config::{HostConfig, SenseBinding, TransportBinding};
 use ouro_sense_host::friends::{ExternalId, FriendRecord, StaticFriends};
@@ -41,6 +41,8 @@ const POLL: Duration = Duration::from_millis(20);
 enum Send {
     Reply,
     Tool,
+    Startup,
+    StartupFile,
     File,
     Files,
 }
@@ -48,8 +50,8 @@ enum Send {
 impl Send {
     fn files(self) -> &'static [(&'static str, &'static str)] {
         match self {
-            Self::Reply | Self::Tool => &[],
-            Self::File => &FILES[..1],
+            Self::Reply | Self::Tool | Self::Startup => &[],
+            Self::File | Self::StartupFile => &FILES[..1],
             Self::Files => FILES,
         }
     }
@@ -59,6 +61,7 @@ impl Send {
 enum Phase {
     Send(String),
     Recover(String),
+    Sweep(String),
 }
 
 #[derive(Default)]
@@ -80,12 +83,7 @@ impl TurnRunner for Agent {
     }
 }
 
-fn connect(
-    root: &Path,
-    port: u16,
-    agent: Arc<Agent>,
-    log: Arc<MemorySink>,
-) -> (Host, IMessageSense) {
+fn new_host(root: &Path, agent: Arc<Agent>, log: Arc<MemorySink>) -> Host {
     let mut config = HostConfig::new("testagent", MediaPolicy::new(&root.join("staging")));
     config.settle_ms = 0;
     config.senses.push(SenseBinding::new(
@@ -109,14 +107,17 @@ fn connect(
             tenant_id: None,
         }],
     };
-    let host = Host::new(HostParts {
+    Host::new(HostParts {
         config,
         store: ArcStore::open_bundle(root).unwrap(),
         friends: Arc::new(StaticFriends(vec![friend])),
         runner: agent,
         clock: Arc::new(SystemClock),
         telemetry: log,
-    });
+    })
+}
+
+fn connect(root: &Path, port: u16, host: &Host) -> IMessageSense {
     let h = host.clone();
     let connector = move || -> std::io::Result<Connection> {
         let (sense_end, host_end) = duplex();
@@ -139,7 +140,7 @@ fn connect(
         IMessageSense::start(cfg, "test-token", Arc::new(connector), Arc::new(NullSink)).unwrap();
     assert!(sense.client().wait_connected(WAIT));
     assert!(host.wait_idle(WAIT));
-    (host, sense)
+    sense
 }
 
 fn daemon(root: &Path, host: &Host) -> Daemon {
@@ -156,7 +157,7 @@ fn use_tool(root: &Path, host: &Host, text: &str, send: Send) {
     // As on server startup, mark this as a served turn, not a one-shot CLI command.
     assert!(daemon.interrupted_turns().unwrap().is_empty());
     let mut input = json!({
-        "sense": "imessage", "conversation_id": CHAT, "in_reply_to": "original", "text": text
+        "sense": "imessage", "conversation_id": format!("imessage:{CHAT}"), "in_reply_to": "original", "text": text
     });
     if !send.files().is_empty() {
         input["attachments"] = json!(
@@ -244,10 +245,78 @@ fn check_interrupted_tool(root: &Path, host: &Host, confirmed: Option<&str>) {
     );
 }
 
-fn recover(root: &Path, port: u16, send: Send, key: &str) {
+fn recover(root: &Path, port: u16, send: Send, key: &str, sweep: bool) {
     let agent = Arc::new(Agent::default());
     let log = Arc::new(MemorySink::default());
-    let (host, sense) = connect(root, port, agent.clone(), log.clone());
+    let connected = root.join("sweep.ouro");
+    let host = new_host(
+        if sweep { &connected } else { root },
+        agent.clone(),
+        log.clone(),
+    );
+    let startup = matches!(send, Send::Startup | Send::StartupFile).then(|| {
+        let daemon = Arc::new(daemon(root, &host));
+        let model = Arc::new(ScriptedModel::new(Box::new(|_, _| {
+            Ok(vec![
+                ModelEvent::TextDelta("Noted.".into()),
+                ModelEvent::Stop(StopReason::EndTurn),
+            ])
+        })));
+        let server = ControlServer::start(
+            daemon.clone(),
+            model.clone(),
+            Some(host.clone()),
+            ControlConfig::default(),
+        )
+        .unwrap();
+        let deadline = Instant::now() + WAIT;
+        while !log
+            .names()
+            .iter()
+            .any(|n| n == "waiting_for_imessage_recovery")
+        {
+            assert_eq!(
+                model.call_count(),
+                0,
+                "the turn ran before the sense connected"
+            );
+            assert!(
+                Instant::now() < deadline,
+                "the interrupted call never waited for its receipt"
+            );
+            std::thread::sleep(POLL);
+        }
+        assert_eq!(model.call_count(), 0);
+        (daemon, model, server)
+    });
+    let sense = connect(root, port, &host);
+    if sweep {
+        // Move the actual attempt into an already connected host so the handshake
+        // cannot recover it first, and age it as in ouro-sense-host/tests/delivery.
+        let (Some(before), Some(stored)) = ArcStore::open_bundle(root)
+            .unwrap()
+            .get_side_effect_and_payload(key)
+            .unwrap()
+        else {
+            panic!("missing interrupted send")
+        };
+        host.store()
+            .begin_side_effect_with_payload(
+                &SideEffectAttempt {
+                    idempotency_key: key,
+                    action: &before.action,
+                    digest: &before.digest,
+                    supports_idempotency: before.supports_idempotency,
+                    can_reconcile: before.can_reconcile,
+                },
+                &stored.payload,
+                None,
+                now_ms() - 60_000,
+            )
+            .unwrap();
+        assert_eq!(host.sweep_stuck_outbound(), 1);
+        assert_eq!(host.sweep_stuck_outbound(), 0);
+    }
     let row = host.store().get_side_effect(key).unwrap().unwrap();
     let confirmed = match row.status {
         SideEffectStatus::Receipt => Some(
@@ -277,10 +346,49 @@ fn recover(root: &Path, port: u16, send: Send, key: &str) {
             heard[0].contains("may not have") && heard[0].contains(QUESTION),
             "{heard:?}"
         );
+        assert!(
+            heard[0].contains("Check the chat") && heard[0].contains("Do not resend"),
+            "{heard:?}"
+        );
+        for unsafe_advice in [
+            "say it again",
+            "answer them now",
+            "Answering is the default",
+        ] {
+            assert!(!heard[0].contains(unsafe_advice), "{heard:?}");
+        }
     } else {
         assert!(heard.is_empty(), "unexpected wake: {heard:?}");
     }
-    if send != Send::Reply {
+    if let Some((daemon, model, mut server)) = startup {
+        let mut turn = RequestTurn::new("trip", "Send the update.");
+        turn.inbound_key = Some("mcp-v1:trip:1".into());
+        let deadline = Instant::now() + WAIT;
+        let report = loop {
+            if let Some(report) = daemon.turn_end(&turn).unwrap() {
+                break report;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "the interrupted tool never finished"
+            );
+            std::thread::sleep(POLL);
+        };
+        assert_eq!(report.status, "completed");
+        assert_eq!(model.call_count(), 1);
+        assert_eq!(report.delivered.len(), usize::from(confirmed.is_some()));
+        if let Some(id) = confirmed {
+            assert!(report.delivered[0].is_to("imessage", CHAT));
+            assert_eq!(report.delivered[0].message_id.as_deref(), Some(id));
+        }
+        check_tool_result(&model.requests()[0].messages, confirmed);
+        let saved = host.store().session_history_blob("trip").unwrap().unwrap();
+        check_tool_result(
+            &serde_json::from_str::<Vec<Message>>(&saved).unwrap(),
+            confirmed,
+        );
+        server.shutdown();
+    } else if send != Send::Reply {
         check_interrupted_tool(root, &host, confirmed);
     }
     sense.stop();
@@ -304,13 +412,15 @@ fn participant() {
     }
     let text = match phase {
         Phase::Send(text) => text,
-        Phase::Recover(key) => return recover(&root, port, send, &key),
+        Phase::Recover(key) => return recover(&root, port, send, &key, false),
+        Phase::Sweep(key) => return recover(&root, port, send, &key, true),
     };
     let agent = Arc::new(Agent {
         answer: Some(text.clone()),
         ..Agent::default()
     });
-    let (host, sense) = connect(&root, port, agent, Arc::default());
+    let host = new_host(&root, agent, Arc::default());
+    let sense = connect(&root, port, &host);
     if send != Send::Reply {
         use_tool(&root, &host, &text, send);
     } else {
@@ -338,6 +448,8 @@ fn participant() {
 #[derive(Debug)]
 enum History {
     Actual,
+    Sweep,
+    Competing,
     Legacy,
     MissingLast,
     Offline,
@@ -345,6 +457,8 @@ enum History {
     TwoMatches,
     Changed(&'static str, Value),
     OtherFile,
+    MalformedPeer,
+    Pagination(Value),
 }
 
 #[derive(Default)]
@@ -408,7 +522,11 @@ impl Chat {
         self.reads_after.push(self.posts.len());
         let mut rows = self.rows.clone();
         match view {
-            History::Actual | History::OtherFile => {}
+            History::Actual
+            | History::Sweep
+            | History::Competing
+            | History::OtherFile
+            | History::Pagination(_) => {}
             History::Legacy => return (200, json!([])),
             History::Stalled => unreachable!("held before the read is answered"),
             History::Offline => return (503, Value::Null),
@@ -420,10 +538,13 @@ impl Chat {
                 }
             }
             History::Changed(field, value) => rows.last_mut().unwrap()[*field] = value.clone(),
-            History::TwoMatches => {
+            History::TwoMatches | History::MalformedPeer => {
                 let mut other = rows.last().unwrap().clone();
                 other["guid"] = json!("another-device");
                 other["originalROWID"] = json!(rows.len() + 1);
+                if matches!(view, History::MalformedPeer) {
+                    other["dateCreated"] = json!("unreadable");
+                }
                 rows.push(other);
             }
         }
@@ -490,7 +611,12 @@ impl Chat {
             p if p.ends_with("/typing") => (200, Value::Null),
             _ => panic!("unexpected BlueBubbles request: {path}"),
         };
-        let response = json!({"status": status, "data": data});
+        let mut response = json!({"status": status, "data": data});
+        if path.ends_with("/message")
+            && let History::Pagination(metadata) = view
+        {
+            response["metadata"] = metadata.clone();
+        }
         req.respond(Response::from_string(response.to_string()).with_status_code(status))
             .unwrap();
         None
@@ -617,7 +743,24 @@ fn restart(text: &str, send: Send, stop_at: usize, view: History) -> Recovery {
         std::fs::rename(&staging, root.join("old-staging")).unwrap();
         std::fs::create_dir(&staging).unwrap();
     }
-    let mut next = Participant::start(root, port, send, Phase::Recover(key.into()));
+    if matches!(view, History::Competing) {
+        let db = rusqlite::Connection::open(staging.join("deliveries.db")).unwrap();
+        db.execute(
+            "INSERT INTO sends(key,request,plan) SELECT 'competing',request,plan FROM sends",
+            [],
+        )
+        .unwrap();
+        db.execute("INSERT INTO parts(key,slot,content,since,until_ms) SELECT 'competing',slot,content,since,until_ms FROM parts", []).unwrap();
+    }
+    let connected = root.join("sweep.ouro");
+    let (phase, journal) = if matches!(view, History::Sweep) {
+        std::fs::create_dir(&connected).unwrap();
+        std::fs::write(connected.join(".gitignore"), "state/\n").unwrap();
+        (Phase::Sweep(key.into()), connected.as_path())
+    } else {
+        (Phase::Recover(key.into()), root)
+    };
+    let mut next = Participant::start(root, port, send, phase);
     let deadline = Instant::now() + WAIT;
     let mut held = Vec::new();
     let status = loop {
@@ -659,7 +802,7 @@ fn restart(text: &str, send: Send, stop_at: usize, view: History) -> Recovery {
             .collect::<Vec<_>>(),
         "files must precede text, once each and in order"
     );
-    let row = ArcStore::open_bundle(root)
+    let row = ArcStore::open_bundle(journal)
         .unwrap()
         .get_side_effect(key)
         .unwrap()
@@ -684,6 +827,36 @@ impl Recovery {
         assert_eq!(self.row.status, SideEffectStatus::Unknown);
         assert!(self.row.receipt.is_none());
     }
+}
+
+#[test]
+fn a_connected_hosts_sweep_recovers_the_original_guid_without_a_second_post() {
+    let recovered = restart("Meet at noon.", Send::Reply, 1, History::Sweep);
+    assert_eq!(recovered.posts, ["Meet at noon."]);
+    recovered.confirmed("message-1", &[]);
+}
+
+#[test]
+fn two_pending_keys_cannot_claim_one_chat_row() {
+    let recovered = restart("Meet at noon.", Send::Reply, 1, History::Competing);
+    assert_eq!(recovered.posts, ["Meet at noon."]);
+    recovered.uncertain();
+}
+
+#[test]
+fn control_server_starts_the_interrupted_turn_before_imessage_reconnects() {
+    let confirmed = restart("Meet at noon.", Send::Startup, 1, History::Actual);
+    assert_eq!(confirmed.posts, ["Meet at noon."]);
+    confirmed.confirmed("message-1", &[]);
+    let unknown = restart("Meet at noon.", Send::Startup, 1, History::MissingLast);
+    assert_eq!(unknown.posts, ["Meet at noon."]);
+    unknown.uncertain();
+    let file = restart("", Send::StartupFile, 1, History::Actual);
+    assert_eq!(file.posts, [FILE]);
+    file.confirmed("message-1", &[]);
+    let other = restart("", Send::StartupFile, 1, History::OtherFile);
+    assert_eq!(other.posts, [FILE]);
+    other.uncertain();
 }
 
 #[test]
@@ -713,6 +886,11 @@ fn missing_or_ambiguous_evidence_warns_the_agent_instead_of_resending() {
         History::MissingLast,
         History::Offline,
         History::TwoMatches,
+        History::MalformedPeer,
+        History::Pagination(json!({"total":1, "hasMore":"true"})),
+        History::Pagination(json!({"total":2, "offset":1})),
+        History::Pagination(json!({"limit":1, "offset":0})),
+        History::Pagination(json!("invalid")),
         History::Changed("dateCreated", json!(1)),
         History::Changed("isFromMe", json!(false)),
         History::Changed("tempGuid", json!("other-send")),

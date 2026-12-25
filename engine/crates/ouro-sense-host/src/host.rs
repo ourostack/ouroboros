@@ -1009,6 +1009,55 @@ impl Host {
         true
     }
 
+    /// A turn can resume before iMessage reconnects. Wait for its own journal row,
+    /// never for an idle host (the waiting turn may itself be running on the host).
+    pub fn wait_for_imessage_recovery(
+        &self,
+        key: &str,
+        stopping: &CancelToken,
+    ) -> ouro_arc::Result<bool> {
+        let (lock_idle, changed) = &self.inner.idle;
+        let mut guard = lock(lock_idle);
+        let mut announced = false;
+        let started = Instant::now();
+        let window = Duration::from_millis(self.inner.config.outbound_resend_window_ms);
+        while let Some(row) = self.inner.store.get_side_effect(key)? {
+            if row.status != SideEffectStatus::Attempted {
+                break;
+            }
+            if stopping.is_cancelled() || self.inner.closed.load(Ordering::SeqCst) {
+                return Ok(false);
+            }
+            let now = self.now();
+            let age = Duration::from_millis(now.saturating_sub(row.attempted_at_ms));
+            let remaining = window.saturating_sub(age.max(started.elapsed()));
+            if remaining.is_zero() {
+                // Never deliver a stale send after the interrupted caller was told to check.
+                if let Err(error) = self.inner.store.quarantine_side_effect(key, now)
+                    && !self
+                        .inner
+                        .store
+                        .get_side_effect(key)?
+                        .is_some_and(|r| r.status == SideEffectStatus::Receipt)
+                {
+                    return Err(error);
+                }
+                break;
+            }
+            if !announced {
+                self.emit("waiting_for_imessage_recovery", Level::Info, &[]);
+                announced = true;
+            }
+            // Recovery notifies on completion. As in watch_silence, also notice shutdown
+            // within a second when the plugin never connects.
+            guard = changed
+                .wait_timeout(guard, remaining.min(Duration::from_secs(1)))
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .0;
+        }
+        Ok(true)
+    }
+
     /// The two counts [`Self::wait_idle`] waits on, `(queued, recovering)`, read without taking
     /// any lock, so a test can say why a wait timed out.
     #[doc(hidden)]
@@ -4771,9 +4820,14 @@ impl Host {
             start = start.chars().take(79).collect::<String>() + "\u{2026}";
         }
         let reason = failure_detail(&self.inner.config.redactor, reason);
+        let next = if params.transport == "imessage" {
+            owed::CHECK_IMESSAGE
+        } else {
+            "If it still matters, say it again."
+        };
         let note = format!(
             "[Ouro: your earlier reply here may not have fully arrived ({reason}). They may have \
-             seen part of it or none. It began: \"{start}\". If it still matters, say it again.]"
+             seen part of it or none. It began: \"{start}\". {next}]"
         );
         lock(&self.inner.undelivered)
             .entry(conv_key(&params.transport, &params.conversation_id))
@@ -5361,6 +5415,11 @@ impl Host {
         }
         self.inner.replays.end_sweep(requests, waiting);
         if handled > 0 {
+            {
+                let (idle, changed) = &self.inner.idle;
+                let _guard = lock(idle);
+                changed.notify_all();
+            }
             for link in &links {
                 self.replay_owed(&link.sense_id);
             }
