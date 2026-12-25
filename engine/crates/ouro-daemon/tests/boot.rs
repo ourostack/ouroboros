@@ -1103,7 +1103,13 @@ fn sense_bridge_forwards_transport_sender_name_and_friend_id_into_volatile_conte
         volatile.contains("sender: Alex (friend_id: friend-alex)"),
         "{volatile}"
     );
-    assert!(volatile.contains("trust: Family"), "{volatile}");
+    assert!(
+        volatile
+            .lines()
+            .any(|line| line.starts_with("trust: Family") && line.contains("known sender")),
+        "{volatile}"
+    );
+    assert!(!volatile.contains("program on this machine"), "{volatile}");
 }
 
 #[test]
