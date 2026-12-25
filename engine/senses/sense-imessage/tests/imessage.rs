@@ -5,12 +5,214 @@ use ouro_sense_sdk::{
 use sense_imessage::{IMessageConfig, IMessageSense, SendHealth};
 use serde_json::{Value, json};
 use std::collections::VecDeque;
-use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::sync::{Arc, Mutex, mpsc};
+use std::time::{Duration, Instant};
+
+type PostEvent = (&'static str, &'static str);
+
+struct Watch {
+    events: mpsc::Sender<PostEvent>,
+    scripted_guid: Option<String>,
+}
+
+// Each fixture submits one request at a time. Capture its channel at POST arrival, so even
+// a delayed respond() that finishes during the next send reports only to the original one.
+#[derive(Clone, Default)]
+struct Posts(Arc<Mutex<Option<Watch>>>);
+
+impl Posts {
+    fn watch(&self, scripted_key: Option<&str>) -> mpsc::Receiver<PostEvent> {
+        let (tx, events) = mpsc::channel();
+        *self.0.lock().unwrap() = Some(Watch {
+            events: tx,
+            scripted_guid: scripted_key.map(|key| format!("ouro:{key}:0")),
+        });
+        events
+    }
+
+    fn received(
+        &self,
+        req: &tiny_http::Request,
+        scripted_body: Option<&str>,
+    ) -> impl FnOnce(std::io::Result<()>) + use<> {
+        let path = req.url().split('?').next().unwrap_or_default();
+        let kind = match (req.method(), path) {
+            (tiny_http::Method::Post, "/api/v1/message/text") => Some("text"),
+            (tiny_http::Method::Post, "/api/v1/message/attachment") => Some("attachment"),
+            (tiny_http::Method::Post, "/api/v1/message/react") => Some("reaction"),
+            (tiny_http::Method::Post, p)
+                if p.starts_with("/api/v1/message/") && p.ends_with("/edit") =>
+            {
+                Some("edit")
+            }
+            _ => None,
+        };
+        // The scripted timeout test can also start its next send before the previous POST
+        // even arrives. Only count its single text part, never log the correlation key.
+        #[derive(serde::Deserialize)]
+        struct Text<'a> {
+            #[serde(rename = "tempGuid")]
+            guid: &'a str,
+        }
+        let posted = scripted_body.and_then(|body| serde_json::from_str::<Text>(body).ok());
+        let sender = kind.and_then(|kind| {
+            let active = self.0.lock().unwrap();
+            let watch = active.as_ref()?;
+            if let Some(expected) = &watch.scripted_guid
+                && posted?.guid != expected
+            {
+                return None;
+            }
+            Some((watch.events.clone(), kind))
+        });
+        let record = move |stage| {
+            if let Some((events, kind)) = &sender {
+                let _ = events.send((kind, stage));
+            }
+        };
+        record("received");
+        // tiny_http can return Ok even if the peer closed. This isn't evidence of a read.
+        move |result| match result {
+            Ok(()) => record("respond Ok"),
+            Err(_) => record("respond Err"),
+        }
+    }
+
+    fn push<'a>(
+        &self,
+        host: &'a MockHost,
+        sense: &'a IMessageSense,
+        id: u64,
+        name: &str,
+        params: &impl serde::Serialize,
+        scripted_key: Option<&str>,
+    ) -> Attempt<'a> {
+        let events = self.watch(scripted_key);
+        let before = (name == method::OUTBOUND).then(|| dispatched(sense));
+        assert!(
+            host.push(name, params, Some(id)),
+            "request {id}: host.push failed; host connected now={}",
+            host.is_connected()
+        );
+        Attempt {
+            host,
+            sense,
+            id,
+            before,
+            events,
+            started: Instant::now(),
+        }
+    }
+}
+
+// The SDK bumps this counter just before calling the handler, releasing the counter lock
+// first. Never inspect the handler's delivery book: the send holds it across HTTP.
+fn dispatched(sense: &IMessageSense) -> u64 {
+    sense
+        .client()
+        .counters()
+        .get("outbound")
+        .copied()
+        .unwrap_or(0)
+}
+
+struct Attempt<'a> {
+    host: &'a MockHost,
+    sense: &'a IMessageSense,
+    id: u64,
+    before: Option<u64>,
+    events: mpsc::Receiver<PostEvent>,
+    started: Instant,
+}
+
+impl Attempt<'_> {
+    fn missing(self, wait: Duration) -> String {
+        let (dispatch, posts) = send_progress(&self.events, self.before, || dispatched(self.sense));
+        format!(
+            "no response read for request {} after {:?} (timeout {wait:?} or channel closed); \
+             host connected at submission, push OK, connected now={}; SDK dispatch: {dispatch}; stand-in POSTs: {posts}",
+            self.id,
+            self.started.elapsed(),
+            self.host.is_connected(),
+        )
+    }
+
+    fn next(self, wait: Duration) -> Frame {
+        self.host
+            .recv(wait)
+            .unwrap_or_else(|| panic!("{}", self.missing(wait)))
+    }
+}
+
+fn send_progress(
+    events: &mpsc::Receiver<PostEvent>,
+    before: Option<u64>,
+    sample: impl FnOnce() -> u64,
+) -> (&'static str, String) {
+    // Dispatch precedes the POST. Sample its monotonic counter last so a late send
+    // cannot show a POST alongside an earlier "not observed" dispatch.
+    let posts = observed_posts(events);
+    let dispatch = match before {
+        Some(n) if sample() > n => "observed",
+        Some(_) => "not observed",
+        None => "not counted",
+    };
+    (dispatch, posts)
+}
+
+fn observed_posts(events: &mpsc::Receiver<PostEvent>) -> String {
+    let mut posts = events
+        .try_iter()
+        .map(|(kind, stage)| format!("{kind} {stage}"))
+        .collect::<Vec<_>>();
+    if posts.is_empty() {
+        posts.push("none observed".into());
+    }
+    posts.join(", ")
+}
+
+#[test]
+fn a_post_cannot_appear_ahead_of_its_dispatch() {
+    let (tx, events) = mpsc::channel();
+    let mut count = 1;
+    let before = Some(count);
+    let progress = send_progress(&events, before, || {
+        // The send races the snapshot immediately after the counter read.
+        let sampled = count;
+        count += 1;
+        tx.send(("text", "received")).unwrap();
+        sampled
+    });
+    assert_eq!(progress, ("not observed", "none observed".into()));
+    assert_eq!(
+        send_progress(&events, before, || count),
+        ("observed", "text received".into())
+    );
+}
+
+#[test]
+fn a_late_post_or_reply_cannot_describe_the_next_send() {
+    let posts = Posts::default();
+    let req = tiny_http::TestRequest::new()
+        .with_method(tiny_http::Method::Post)
+        .with_path("/api/v1/message/text?password=private")
+        .into();
+    let body = Some(r#"{"tempGuid":"ouro:first:0","message":"private"}"#);
+    let first = posts.watch(Some("first"));
+    let delayed = posts.received(&req, body);
+    let second = posts.watch(Some("second"));
+    delayed(Ok(()));
+    posts.received(&req, body)(Ok(()));
+    assert_eq!(observed_posts(&first), "text received, text respond Ok");
+    assert_eq!(observed_posts(&second), "none observed");
+    let reply = posts.received(&req, Some(r#"{"tempGuid":"ouro:second:0"}"#));
+    reply(Err(std::io::Error::other("private")));
+    assert_eq!(observed_posts(&second), "text received, text respond Err");
+}
 
 type CallLog = Arc<Mutex<Vec<(String, Value)>>>;
 
-fn start_mock_bb() -> std::io::Result<(std::net::SocketAddr, CallLog)> {
+fn start_mock_bb() -> std::io::Result<(std::net::SocketAddr, CallLog, Posts)> {
     let server = tiny_http::Server::http("127.0.0.1:0").map_err(std::io::Error::other)?;
     let addr = server
         .server_addr()
@@ -18,8 +220,11 @@ fn start_mock_bb() -> std::io::Result<(std::net::SocketAddr, CallLog)> {
         .ok_or_else(|| std::io::Error::other("no ip"))?;
     let seen: CallLog = Arc::new(Mutex::new(Vec::new()));
     let seen_clone = Arc::clone(&seen);
+    let posts = Posts::default();
+    let probe = posts.clone();
     std::thread::spawn(move || {
         for mut req in server.incoming_requests() {
+            let responded = probe.received(&req, None);
             let url = req.url().to_string();
             let mut body = String::new();
             let _ = req.as_reader().read_to_string(&mut body);
@@ -35,15 +240,15 @@ fn start_mock_bb() -> std::io::Result<(std::net::SocketAddr, CallLog)> {
             } else {
                 json!({"status": 200}).to_string()
             };
-            let _ = req.respond(tiny_http::Response::from_string(reply));
+            responded(req.respond(tiny_http::Response::from_string(reply)));
         }
     });
-    Ok((addr, seen))
+    Ok((addr, seen, posts))
 }
 
 #[test]
 fn imessage_sense_roundtrip_webhook_auth_outbound_stream_and_reactions() {
-    let (bb_addr, bb_calls) = start_mock_bb().unwrap();
+    let (bb_addr, bb_calls, posts) = start_mock_bb().unwrap();
     let (host, connector) = MockHost::new("tok-bb", Limits::default(), true);
     let staging = tempfile::tempdir().unwrap();
     let mut cfg = IMessageConfig::new(
@@ -118,10 +323,12 @@ fn imessage_sense_roundtrip_webhook_auth_outbound_stream_and_reactions() {
         composed_ui: None,
         attachments: vec![],
     };
-    assert!(host.push(method::OUTBOUND, &out, Some(50)));
-    let resp = host
-        .recv(Duration::from_secs(10))
-        .expect("outbound receipt");
+    let outbound = |id, out: &OutboundParams| {
+        posts
+            .push(&host, &sense, id, method::OUTBOUND, out, None)
+            .next(Duration::from_secs(10))
+    };
+    let resp = outbound(50, &out);
     assert!(matches!(
         resp,
         Frame::Response {
@@ -138,10 +345,9 @@ fn imessage_sense_roundtrip_webhook_auth_outbound_stream_and_reactions() {
         target_external_id: "msg-in-1".into(),
         name: "thumbs_up".into(),
     };
-    assert!(host.push(method::REACTION, &react, Some(51)));
-    let rresp = host
-        .recv(Duration::from_secs(10))
-        .expect("reaction receipt");
+    let rresp = posts
+        .push(&host, &sense, 51, method::REACTION, &react, None)
+        .next(Duration::from_secs(10));
     assert!(matches!(
         rresp,
         Frame::Response {
@@ -166,13 +372,12 @@ fn imessage_sense_roundtrip_webhook_auth_outbound_stream_and_reactions() {
 
     // Idempotent replay returns cached receipt without hitting BlueBubbles again.
     let before = bb_calls.lock().unwrap().len();
-    assert!(host.push(method::OUTBOUND, &out, Some(52)));
     assert!(matches!(
-        host.recv(Duration::from_secs(10)),
-        Some(Frame::Response {
+        outbound(52, &out),
+        Frame::Response {
             id: 52,
             outcome: Ok(_)
-        })
+        }
     ));
     assert_eq!(bb_calls.lock().unwrap().len(), before);
 
@@ -190,13 +395,12 @@ fn imessage_sense_roundtrip_webhook_auth_outbound_stream_and_reactions() {
         composed_ui: None,
         attachments: vec![],
     };
-    assert!(host.push(method::OUTBOUND, &s_start, Some(53)));
     assert!(matches!(
-        host.recv(Duration::from_secs(10)),
-        Some(Frame::Response {
+        outbound(53, &s_start),
+        Frame::Response {
             id: 53,
             outcome: Ok(_)
-        })
+        }
     ));
     let s_final = OutboundParams {
         meta: host.meta(),
@@ -211,13 +415,12 @@ fn imessage_sense_roundtrip_webhook_auth_outbound_stream_and_reactions() {
         composed_ui: None,
         attachments: vec![],
     };
-    assert!(host.push(method::OUTBOUND, &s_final, Some(54)));
     assert!(matches!(
-        host.recv(Duration::from_secs(10)),
-        Some(Frame::Response {
+        outbound(54, &s_final),
+        Frame::Response {
             id: 54,
             outcome: Ok(_)
-        })
+        }
     ));
     assert!(
         bb_calls
@@ -246,7 +449,7 @@ fn loopback_http_defaults_true_and_proactive_outbound_sends_to_existing_chat_gui
         "https://127.0.0.1:1234"
     ));
 
-    let (bb_addr, bb_calls) = start_mock_bb().unwrap();
+    let (bb_addr, bb_calls, posts) = start_mock_bb().unwrap();
     let (host, connector) = MockHost::new("tok-bb-pro", Limits::default(), true);
     let staging = tempfile::tempdir().unwrap();
 
@@ -289,10 +492,9 @@ fn loopback_http_defaults_true_and_proactive_outbound_sends_to_existing_chat_gui
         composed_ui: None,
         attachments: vec![],
     };
-    assert!(host.push(method::OUTBOUND, &out, Some(77)));
-    let resp = host
-        .recv(Duration::from_secs(2))
-        .expect("proactive receipt");
+    let resp = posts
+        .push(&host, &sense, 77, method::OUTBOUND, &out, None)
+        .next(Duration::from_secs(2));
     match resp {
         Frame::Response {
             id: 77,
@@ -300,7 +502,7 @@ fn loopback_http_defaults_true_and_proactive_outbound_sends_to_existing_chat_gui
         } => {
             assert_eq!(v["external_message_id"], "bb-sent-1");
         }
-        other => panic!("expected Ok receipt, got {other:?}"),
+        _ => panic!("expected success for request 77 as the next frame"),
     }
 
     let calls = bb_calls.lock().unwrap();
@@ -321,13 +523,17 @@ enum ScriptedReply {
     Delay(Duration, u16, String),
 }
 
-fn start_scripted_bb(replies: Vec<ScriptedReply>) -> std::io::Result<std::net::SocketAddr> {
+fn start_scripted_bb(
+    replies: Vec<ScriptedReply>,
+) -> std::io::Result<(std::net::SocketAddr, Posts)> {
     let server = tiny_http::Server::http("127.0.0.1:0").map_err(std::io::Error::other)?;
     let addr = server
         .server_addr()
         .to_ip()
         .ok_or_else(|| std::io::Error::other("no ip"))?;
     let mut replies = replies.into_iter();
+    let posts = Posts::default();
+    let probe = posts.clone();
     std::thread::spawn(move || {
         for mut req in server.incoming_requests() {
             let mut body = String::new();
@@ -365,26 +571,24 @@ fn start_scripted_bb(replies: Vec<ScriptedReply>) -> std::io::Result<std::net::S
             let next = replies.next().unwrap_or_else(|| {
                 ScriptedReply::Status(500, json!({"message": "unexpected text send"}).to_string())
             });
+            let responded = probe.received(&req, Some(&body));
+            let reply = move |code, payload: String| {
+                let response = tiny_http::Response::from_string(payload)
+                    .with_status_code(tiny_http::StatusCode(code));
+                responded(req.respond(response));
+            };
             match next {
-                ScriptedReply::Status(code, payload) => {
-                    let _ = req.respond(
-                        tiny_http::Response::from_string(payload)
-                            .with_status_code(tiny_http::StatusCode(code)),
-                    );
-                }
+                ScriptedReply::Status(code, payload) => reply(code, payload),
                 ScriptedReply::Delay(delay, code, payload) => {
                     std::thread::spawn(move || {
                         std::thread::sleep(delay);
-                        let _ = req.respond(
-                            tiny_http::Response::from_string(payload)
-                                .with_status_code(tiny_http::StatusCode(code)),
-                        );
+                        reply(code, payload);
                     });
                 }
             }
         }
     });
-    Ok(addr)
+    Ok((addr, posts))
 }
 
 fn get_health(listen: std::net::SocketAddr) -> Result<(u16, Value), String> {
@@ -419,6 +623,8 @@ fn get_health(listen: std::net::SocketAddr) -> Result<(u16, Value), String> {
 
 fn send_outbound(
     host: &MockHost,
+    sense: &IMessageSense,
+    posts: &Posts,
     id: u64,
     key: &str,
     text: &str,
@@ -436,17 +642,16 @@ fn send_outbound(
         composed_ui: None,
         attachments: vec![],
     };
-    if !host.push(method::OUTBOUND, &out, Some(id)) {
-        return Err("host.push returned false".into());
-    }
+    let attempt = posts.push(host, sense, id, method::OUTBOUND, &out, Some(key));
     // Other frames the sense sends meanwhile, such as a `sense.health` beat, are kept for later.
-    host.recv_response(id, Duration::from_secs(3))
-        .ok_or_else(|| format!("no response frame for id {id} within 3s"))
+    let wait = Duration::from_secs(3);
+    host.recv_response(id, wait)
+        .ok_or_else(|| attempt.missing(wait))
 }
 
 #[test]
 fn health_endpoint_tracks_consecutive_send_failures_and_recovers() {
-    let bb_addr = start_scripted_bb(vec![
+    let (bb_addr, posts) = start_scripted_bb(vec![
         ScriptedReply::Status(
             500,
             json!({
@@ -506,7 +711,7 @@ fn health_endpoint_tracks_consecutive_send_failures_and_recovers() {
     assert!(body.get("last_error").is_none());
 
     // 2. Single transient failure returns RETRYABLE and keeps /health 200 OK with count 1.
-    let err1 = send_outbound(&host, 101, "fail-1", "first try")
+    let err1 = send_outbound(&host, &sense, &posts, 101, "fail-1", "first try")
         .unwrap()
         .unwrap_err();
     assert_eq!(err1.code, code::RETRYABLE);
@@ -520,7 +725,7 @@ fn health_endpoint_tracks_consecutive_send_failures_and_recovers() {
     assert!(body["last_success_ms"].is_null());
 
     // 3. Second consecutive failure flips /health to 503 Service Unavailable with ok: false.
-    let err2 = send_outbound(&host, 102, "fail-2", "second try")
+    let err2 = send_outbound(&host, &sense, &posts, 102, "fail-2", "second try")
         .unwrap()
         .unwrap_err();
     assert_eq!(err2.code, code::RETRYABLE);
@@ -533,7 +738,7 @@ fn health_endpoint_tracks_consecutive_send_failures_and_recovers() {
     assert!(body["last_success_ms"].is_null());
 
     // 4. A send BlueBubbles accepts proves nothing; its delivery receipt recovers /health.
-    let ok = send_outbound(&host, 103, "ok-1", "recovered")
+    let ok = send_outbound(&host, &sense, &posts, 103, "ok-1", "recovered")
         .unwrap()
         .unwrap();
     assert_eq!(ok["external_message_id"], "bb-recovered-1");
@@ -556,7 +761,7 @@ fn health_endpoint_tracks_consecutive_send_failures_and_recovers() {
     assert!(first_success_ms > 0);
 
     // 5. Degrading again preserves last_success_ms while reporting 503 after 2 failures.
-    let err3 = send_outbound(&host, 104, "fail-3", "blip")
+    let err3 = send_outbound(&host, &sense, &posts, 104, "fail-3", "blip")
         .unwrap()
         .unwrap_err();
     assert_eq!(err3.code, code::RETRYABLE);
@@ -566,7 +771,7 @@ fn health_endpoint_tracks_consecutive_send_failures_and_recovers() {
     assert_eq!(body["consecutive_send_failures"], 1);
     assert_eq!(body["last_success_ms"], first_success_ms);
 
-    let err4 = send_outbound(&host, 105, "fail-4", "down again")
+    let err4 = send_outbound(&host, &sense, &posts, 105, "fail-4", "down again")
         .unwrap()
         .unwrap_err();
     assert_eq!(err4.code, code::RETRYABLE);
@@ -583,7 +788,7 @@ fn health_endpoint_tracks_consecutive_send_failures_and_recovers() {
 #[test]
 fn send_text_timeouts_are_retryable_and_flip_health_without_leaking_secrets() {
     let password = "ultra-secret-bb-password-999";
-    let bb_addr = start_scripted_bb(vec![
+    let (bb_addr, posts) = start_scripted_bb(vec![
         ScriptedReply::Delay(
             Duration::from_millis(350),
             200,
@@ -621,7 +826,7 @@ fn send_text_timeouts_are_retryable_and_flip_health_without_leaking_secrets() {
     assert!(sense.client().wait_connected(Duration::from_secs(3)));
     let listen = sense.local_addr().unwrap();
 
-    let err1 = send_outbound(&host, 201, "to-1", "first timeout")
+    let err1 = send_outbound(&host, &sense, &posts, 201, "to-1", "first timeout")
         .unwrap()
         .unwrap_err();
     assert_eq!(err1.code, code::RETRYABLE);
@@ -631,7 +836,7 @@ fn send_text_timeouts_are_retryable_and_flip_health_without_leaking_secrets() {
     assert_eq!(status, 200);
     assert_eq!(body["consecutive_send_failures"], 1);
 
-    let err2 = send_outbound(&host, 202, "to-2", "second timeout")
+    let err2 = send_outbound(&host, &sense, &posts, 202, "to-2", "second timeout")
         .unwrap()
         .unwrap_err();
     assert_eq!(err2.code, code::RETRYABLE);
@@ -644,7 +849,7 @@ fn send_text_timeouts_are_retryable_and_flip_health_without_leaking_secrets() {
     assert!(last_err.contains("timed out"), "got: {last_err}");
     assert!(!last_err.contains(password));
 
-    let ok = send_outbound(&host, 203, "to-3", "recovered")
+    let ok = send_outbound(&host, &sense, &posts, 203, "to-3", "recovered")
         .unwrap()
         .unwrap();
     assert_eq!(ok["external_message_id"], "bb-after-timeout");
@@ -683,7 +888,8 @@ fn a_text_messages_fails_after_bluebubbles_accepted_it_is_not_delivered() {
             json!({"status": 200, "data": {"guid": guid}}).to_string(),
         )
     };
-    let bb = start_scripted_bb(vec![accepted("late-error-22"), accepted("late-2")]).unwrap();
+    let (bb, posts) =
+        start_scripted_bb(vec![accepted("late-error-22"), accepted("late-2")]).unwrap();
     let (host, connector) = MockHost::new("tok-late", Limits::default(), true);
     let staging = tempfile::tempdir().unwrap();
     let cfg = IMessageConfig::new(
@@ -703,7 +909,9 @@ fn a_text_messages_fails_after_bluebubbles_accepted_it_is_not_delivered() {
         "a start proves nothing"
     );
 
-    let failed = send_outbound(&host, 1, "k", "hi").unwrap().unwrap_err();
+    let failed = send_outbound(&host, &sense, &posts, 1, "k", "hi")
+        .unwrap()
+        .unwrap_err();
     assert_eq!(failed.code, code::RETRYABLE);
     assert!(failed.message.contains("(Messages error 22)"), "{failed:?}");
     // BlueBubbles posting the same failure doesn't count it again.
@@ -715,7 +923,9 @@ fn a_text_messages_fails_after_bluebubbles_accepted_it_is_not_delivered() {
     );
     assert_eq!(health()["consecutive_send_failures"], 1);
 
-    let sent = send_outbound(&host, 2, "k", "hi").unwrap().unwrap();
+    let sent = send_outbound(&host, &sense, &posts, 2, "k", "hi")
+        .unwrap()
+        .unwrap();
     assert_eq!(sent["external_message_id"], "late-2");
     let delivered = json!({"dateDelivered": ouro_sense_sdk::now_ms() + 1});
     post_own(listen, "updated-message", "phone-sent", delivered.clone());
@@ -761,7 +971,7 @@ fn a_message_in_parts_says_which_did_not_go_out() {
             json!({"status": 200, "data": {"guid": guid}}).to_string(),
         )
     };
-    let bb = start_scripted_bb(vec![
+    let (bb, _) = start_scripted_bb(vec![
         accepted("part-1"),
         accepted("part-error-22"),
         accepted("part-2-again"),
@@ -845,7 +1055,7 @@ fn a_send_failure_outlives_a_restart_until_a_receipt_or_a_later_message_disprove
         200,
         json!({"status": 200, "data": {"guid": "bb-1"}}).to_string(),
     );
-    let bb = start_scripted_bb(vec![refused(), refused(), sent, refused()]).unwrap();
+    let (bb, posts) = start_scripted_bb(vec![refused(), refused(), sent, refused()]).unwrap();
     let staging = tempfile::tempdir().unwrap();
     let start = |token: &str| {
         let (host, connector) = MockHost::new(token, Limits::default(), true);
@@ -863,8 +1073,8 @@ fn a_send_failure_outlives_a_restart_until_a_receipt_or_a_later_message_disprove
         (host, sense, listen)
     };
 
-    let expect_refusal = |host: &MockHost, id| {
-        let err = send_outbound(host, id, &format!("k-{id}"), "hi")
+    let expect_refusal = |host: &MockHost, sense: &IMessageSense, id| {
+        let err = send_outbound(host, sense, &posts, id, &format!("k-{id}"), "hi")
             .unwrap()
             .unwrap_err();
         assert_eq!(err.code, code::RETRYABLE, "send {id}: {err}");
@@ -875,7 +1085,7 @@ fn a_send_failure_outlives_a_restart_until_a_receipt_or_a_later_message_disprove
     };
     let (host, sense, _) = start("tok-1");
     for id in [1, 2] {
-        expect_refusal(&host, id);
+        expect_refusal(&host, &sense, id);
     }
     // Run catch-up's first query between sends without waiting for its background timer.
     let query = sense_imessage::BlueBubblesApi::new(sense_imessage::BlueBubblesConfig {
@@ -894,7 +1104,7 @@ fn a_send_failure_outlives_a_restart_until_a_receipt_or_a_later_message_disprove
     assert_eq!(body["consecutive_send_failures"], 2);
     let error = body["last_error"].as_str().unwrap();
     assert!(error.contains("(Messages error 33)"), "got: {error}");
-    let sent = send_outbound(&host, 3, "k-3", "hi")
+    let sent = send_outbound(&host, &sense, &posts, 3, "k-3", "hi")
         .unwrap()
         .unwrap_or_else(|err| panic!("third send after restart refused: {err}"));
     assert_eq!(sent["external_message_id"], "bb-1");
@@ -912,7 +1122,7 @@ fn a_send_failure_outlives_a_restart_until_a_receipt_or_a_later_message_disprove
     let (host, sense, listen) = start("tok-3");
     let (_, body) = get_health(listen).unwrap();
     assert_eq!(body["consecutive_send_failures"], 0, "a receipt cleared it");
-    expect_refusal(&host, 4);
+    expect_refusal(&host, &sense, 4);
     let failures = || get_health(listen).unwrap().1["consecutive_send_failures"].clone();
     let failed_at = get_health(listen).unwrap().1["last_failure_ms"]
         .as_u64()
@@ -981,7 +1191,7 @@ fn send_health_never_leaks_passwords_or_tokens_in_last_error() {
     assert!(err.contains("[REDACTED]"));
 
     // Also verify end-to-end when BlueBubbles echoes password in a 500 JSON error body.
-    let bb_addr = start_scripted_bb(vec![
+    let (bb_addr, posts) = start_scripted_bb(vec![
         ScriptedReply::Status(
             500,
             json!({
@@ -1023,12 +1233,12 @@ fn send_health_never_leaks_passwords_or_tokens_in_last_error() {
     assert!(sense.client().wait_connected(Duration::from_secs(3)));
     let listen = sense.local_addr().unwrap();
 
-    let e1 = send_outbound(&host, 301, "red-1", "hi")
+    let e1 = send_outbound(&host, &sense, &posts, 301, "red-1", "hi")
         .unwrap()
         .unwrap_err();
     assert!(!e1.message.contains(password));
     assert!(!e1.message.contains("leaked-tok"));
-    let e2 = send_outbound(&host, 302, "red-2", "hi again")
+    let e2 = send_outbound(&host, &sense, &posts, 302, "red-2", "hi again")
         .unwrap()
         .unwrap_err();
     assert!(!e2.message.contains(password));
@@ -1258,8 +1468,11 @@ fn imessage_attachments_stage_with_magic_mime_and_deliver_or_note_outbound() {
     let bb_addr = server.server_addr().to_ip().unwrap();
     let seen: Arc<Mutex<Vec<(String, String)>>> = Arc::new(Mutex::new(Vec::new()));
     let seen_bg = Arc::clone(&seen);
+    let posts = Posts::default();
+    let probe = posts.clone();
     std::thread::spawn(move || {
         for mut req in server.incoming_requests() {
+            let responded = probe.received(&req, None);
             let url = req.url().to_string();
             let mut body = Vec::new();
             let _ = req.as_reader().read_to_end(&mut body);
@@ -1278,13 +1491,13 @@ fn imessage_attachments_stage_with_magic_mime_and_deliver_or_note_outbound() {
                         .with_status_code(404),
                 );
             } else if url.starts_with("/api/v1/message/attachment") {
-                let _ = req.respond(tiny_http::Response::from_string(
+                responded(req.respond(tiny_http::Response::from_string(
                     json!({"status": 200, "data": {"guid": "bb-att-sent-1"}}).to_string(),
-                ));
+                )));
             } else {
-                let _ = req.respond(tiny_http::Response::from_string(
+                responded(req.respond(tiny_http::Response::from_string(
                     json!({"status": 200, "data": {"guid": "bb-txt-sent-1"}}).to_string(),
-                ));
+                )));
             }
         }
     });
@@ -1377,14 +1590,10 @@ fn imessage_attachments_stage_with_magic_mime_and_deliver_or_note_outbound() {
             },
         ],
     };
-    assert!(
-        host.push(method::OUTBOUND, &out, Some(401)),
-        "could not send outbound attachment request 401"
-    );
+    let attempt = posts.push(&host, &sense, 401, method::OUTBOUND, &out, None);
     // #3660 (2026-12-25): a 2.25 s delay in the stub upload exceeded the old 2 s wait.
     // Use the roundtrip test's 10 s bound, still requiring the very next frame to be the receipt.
     let wait = Duration::from_secs(10);
-    let started = std::time::Instant::now();
     match host.recv(wait) {
         Some(Frame::Response {
             id: 401,
@@ -1409,10 +1618,7 @@ fn imessage_attachments_stage_with_magic_mime_and_deliver_or_note_outbound() {
         Some(Frame::Notification { .. }) => {
             panic!("expected attachment success 401, got a notification")
         }
-        None => panic!(
-            "no frame for attachment request 401 after {:?} (timeout {wait:?} or channel closed)",
-            started.elapsed()
-        ),
+        None => panic!("attachment: {}", attempt.missing(wait)),
     }
     let recorded = seen.lock().unwrap();
     assert!(
@@ -1436,7 +1642,7 @@ fn imessage_attachments_stage_with_magic_mime_and_deliver_or_note_outbound() {
 
 #[test]
 fn legacy_bluebubbles_webhook_path_and_ourowebhook_query_dispatches_inbound() {
-    let (bb_addr, _bb_calls) = start_mock_bb().unwrap();
+    let (bb_addr, _bb_calls, _) = start_mock_bb().unwrap();
     let (host, connector) = MockHost::new("tok-bb-legacy", Limits::default(), true);
     let staging = tempfile::tempdir().unwrap();
     let cfg = IMessageConfig::new(
@@ -1506,7 +1712,7 @@ fn legacy_bluebubbles_webhook_path_and_ourowebhook_query_dispatches_inbound() {
 
 #[test]
 fn rejected_webhooks_increment_health_counter_and_redact_secrets() {
-    let (bb_addr, _bb_calls) = start_mock_bb().unwrap();
+    let (bb_addr, _bb_calls, _) = start_mock_bb().unwrap();
     let (_host, connector) = MockHost::new("tok-bb-rej", Limits::default(), true);
     let staging = tempfile::tempdir().unwrap();
     let bb_password = "super-secret-bb-password-xyz";
