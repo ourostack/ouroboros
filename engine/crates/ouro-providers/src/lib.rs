@@ -26,7 +26,7 @@ pub use chat::{
 pub use copilot::{
     COPILOT_SEARCH_MODELS, CopilotAuth, CopilotConfig, CopilotProvider, CopilotSearchHit,
     DEFAULT_COPILOT_BASE_URL, DEFAULT_COPILOT_INTEGRATION_ID, DEFAULT_COPILOT_TOKEN_EXCHANGE_URL,
-    is_sign_in_turned_away, parse_copilot_search,
+    is_sign_in_turned_away, parse_copilot_search, token_end,
 };
 pub use factory::{BuildContext, ProviderSettings, build_executor, model_catalog};
 pub use failover::{FailoverChain, FailoverEntry, FailoverTransition};

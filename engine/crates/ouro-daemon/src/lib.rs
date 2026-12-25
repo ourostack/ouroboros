@@ -3173,8 +3173,8 @@ impl Daemon {
         )
     }
 
-    /// Checks both Copilot sign-ins, when the agent holds two ([`providers::check_sign_ins`]).
-    pub fn check_sign_ins(&self) -> Option<Vec<Value>> {
+    /// Checks the agent's Copilot sign-ins ([`providers::check_sign_ins`]).
+    pub fn check_sign_ins(&self) -> providers::CheckedSignIns {
         let ctx = ouro_providers::BuildContext {
             transport: Arc::new(UreqTransport::new(&TransportConfig {
                 connect_timeout_ms: 5_000,

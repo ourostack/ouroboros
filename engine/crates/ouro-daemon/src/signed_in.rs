@@ -13,7 +13,9 @@ use crate::providers::provider_settings;
 use crate::{DaemonError, Result};
 use ouro_core::telemetry::{Level, TelemetryEvent, TelemetrySink};
 use ouro_core::{CancelToken, Clock, ModelError, ModelExecutor, ModelRequest, ModelStream};
-use ouro_providers::{BuildContext, ProviderSettings, is_sign_in_turned_away};
+use ouro_providers::{
+    BuildContext, HttpTransport, ProviderSettings, is_sign_in_turned_away, token_end,
+};
 use serde_json::{Value, json};
 use std::sync::{Arc, Mutex, PoisonError};
 
@@ -245,6 +247,52 @@ impl SignedIn<ProviderSettings> {
         both[1]["same_token"] = json!(token(&self.first) == token(&second));
         Some(both)
     }
+
+    /// When each sign-in that is a personal access token ends: `ends_ms`, or `unknown` with why.
+    /// The other kinds have no end date to read, and one that GitHub refuses has ended already.
+    pub(crate) fn ends(&self, transport: &dyn HttpTransport) -> Vec<Value> {
+        let second = self.look_up_second().ok().flatten();
+        let ends = |held: &Held<ProviderSettings>| {
+            let ProviderSettings::Copilot(config) = &held.with else {
+                return None;
+            };
+            token_kind(&held.with).filter(|kind| kind.ends_with("personal access token"))?;
+            let end = match token_end(config, transport) {
+                Err(refused) if is_sign_in_turned_away(&refused) => return None,
+                Err(error) => Err(self.creds.redact(&error.to_string())),
+                Ok(said) => read_end(said.as_deref(), self.clock.now_ms()),
+            };
+            Some(json!({
+                "credential": held.name,
+                "ends_ms": end.as_ref().ok(),
+                "unknown": end.err(),
+            }))
+        };
+        let held = [Some(&self.first), second.as_deref()];
+        held.into_iter().flatten().filter_map(ends).collect()
+    }
+}
+
+// 10 min: second-sign-in lane 2026-12-25, above the one minute that GitHub's false readings were away
+// (<https://github.com/orgs/community/discussions/172213>); guess.
+const TOO_NEAR_TO_BELIEVE_MS: u64 = 10 * 60_000;
+
+/// GitHub's end date for a token, such as `2027-01-20 08:00:00 UTC` or with an offset like `-0800`.
+/// One that is minutes away is a reading GitHub is known to get wrong. If it is right, doctor has
+/// warned for days.
+fn read_end(said: Option<&str>, now_ms: u64) -> std::result::Result<u64, String> {
+    let said = said.ok_or("GitHub gave no end date, so it has none or GitHub left it out")?;
+    let numeric = said.trim().replace("UTC", "+0000");
+    let end = jiff::Timestamp::strptime("%Y-%m-%d %H:%M:%S %z", numeric)
+        .ok()
+        .and_then(|at| u64::try_from(at.as_millisecond()).ok())
+        .ok_or("GitHub's end date couldn't be read")?;
+    if end < now_ms + TOO_NEAR_TO_BELIEVE_MS {
+        return Err(format!(
+            "GitHub said {said}, and it can be wrong when it gives a time that near"
+        ));
+    }
+    Ok(end)
 }
 
 /// What kind of GitHub token a Copilot sign-in is, by its public prefix

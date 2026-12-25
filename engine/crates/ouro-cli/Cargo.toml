@@ -16,6 +16,7 @@ name = "ouro-v2"
 path = "src/main.rs"
 
 [dependencies]
+jiff.workspace = true
 ouro-core.workspace = true
 ouro-arc.workspace = true
 ouro-mind.workspace = true
