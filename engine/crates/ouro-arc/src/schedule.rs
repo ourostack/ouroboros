@@ -960,7 +960,10 @@ struct SavedTrust {
 }
 
 impl SavedTrust {
-    fn serialize<S: Serializer>(trust: &Option<String>, to: S) -> Result<S::Ok, S::Error> {
+    fn serialize<S: Serializer>(
+        trust: &Option<String>,
+        to: S,
+    ) -> std::result::Result<S::Ok, S::Error> {
         let own = trust.as_deref() == Some("own");
         let trust = if own {
             Some("friend".into())
@@ -970,7 +973,9 @@ impl SavedTrust {
         Serialize::serialize(&Self { trust, own }, to)
     }
 
-    fn deserialize<'de, D: Deserializer<'de>>(from: D) -> Result<Option<String>, D::Error> {
+    fn deserialize<'de, D: Deserializer<'de>>(
+        from: D,
+    ) -> std::result::Result<Option<String>, D::Error> {
         let saved = <Self as Deserialize>::deserialize(from)?;
         Ok(if saved.own {
             Some("own".into())
