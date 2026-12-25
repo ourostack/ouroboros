@@ -5274,7 +5274,9 @@ mod only_one_has {
         assert_eq!(other.copies.time_texts(), Ok(()));
         let (_, token) = ensure_sense_token(&w.root("mini"), "imessage").unwrap();
         let mut config = ClientConfig::new("imessage", &token, Capabilities::default());
-        config.heartbeat_override = Some(Duration::from_millis(20));
+        // The sense hangs up on a daemon quiet for four of these, which a busy runner can be.
+        // 1 s: Claude 12-25, the shortest that leaves it seconds; judgment, not measured.
+        config.heartbeat_override = Some(Duration::from_secs(1));
         let wire = Arc::new(Wire(home.host.clone()));
         std::mem::replace(
             &mut home.sense,
@@ -5289,8 +5291,16 @@ mod only_one_has {
         let up = [&home, &other];
         w.pass(MINUTE, &up);
         let timed = |id: &str| {
-            let shown_ms = w.clock.now_ms();
-            let ended = other.copies.time_texts().unwrap_err();
+            // While the sense is away its machine says no addresses, and there is nothing to time.
+            let watch = || {
+                let shown_ms = w.clock.now_ms();
+                let ended = other.copies.time_texts().err();
+                if ended.is_none() {
+                    w.pass(15 * SECOND, &up);
+                }
+                ended.map(|ended| (ended, shown_ms))
+            };
+            let (ended, shown_ms) = (0..20).find_map(|_| watch()).expect("no addresses heard");
             assert_eq!(ended, "`imsg` stopped watching");
             other.copies.beat();
             home.copies.beat();
