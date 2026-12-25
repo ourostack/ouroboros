@@ -45,6 +45,14 @@ describe("the flag gate in front of the ouro CLI", () => {
     expect(gateCommandArgs(["msg", "--to", "inbox-agent", "--from", "Relay", "hello"])).toMatchObject({ code: "needs-why" })
   })
 
+  it.each([["--why", "check"], ["--why=check"], ["--why-file", "fixture"], ["--why-file=fixture"]])(
+    "refuses a missing sender before moving or stripping %s",
+    (...reason) => {
+      expect(gateCommandArgs(["msg", "--to", "fixture", "--from", ...reason, "hello", "world"]))
+        .toMatchObject({ kind: "refuse", code: "usage", message: expect.stringContaining("--from") })
+    },
+  )
+
   it.each([
     [["msg", "--why", "they asked"], "they asked"],
     [["--why=--help", "msg"], "--help"],

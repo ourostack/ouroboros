@@ -17,6 +17,15 @@ describe("redactCliArgs", () => {
       .toEqual(["--agent", "slugger", "memory", "search", "[redacted]", "[redacted]"])
   })
 
+  it.each(["msg", "run-turn"])("masks %s caller context without changing the arguments used to send", command => {
+    const args = Object.freeze(["--why=reason=one", command, "--from", "Label\none", "--why", "reason two", "--from=Label two", "--why-file", "reason-path"])
+    expect(redactCliArgs(args)).toEqual(["--why=[redacted]", command, "--from", "[redacted]", "--why", "[redacted]", "--from=[redacted]", "--why-file", "[redacted]"])
+  })
+
+  it("leaves unrelated uses of --from alone", () => {
+    expect(redactCliArgs(["changelog", "--from", "1.2.3"])).toEqual(["changelog", "--from", "1.2.3"])
+  })
+
   it("keeps what an agent is told, or told it got stuck on, out of the log", () => {
     expect(redactCliArgs(["run-turn", "--message", "my diagnosis", "--session", "s"]))
       .toEqual(["run-turn", "--message", "[redacted]", "--session", "s"])

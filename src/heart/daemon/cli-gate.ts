@@ -1,5 +1,5 @@
 import { emitNervesEvent } from "../../nerves/runtime"
-import { usage } from "./cli-parse"
+import { messageSenderError, usage } from "./cli-parse"
 import { CLI_COMMANDS, type CliCommandDeclaration } from "./cli-manifest"
 
 // The flag and argument gate in front of the legacy dispatcher, in the Ouro AX kit's terms: an unknown flag is
@@ -38,7 +38,7 @@ export const PARSER_FLAGS: readonly string[] = [
 ];
 
 /** The error codes the gate raises, as the commands' Ouro AX cards name them. */
-export type GateRefusal = "unknown-flag" | "extra-words" | "needs-why" | "needs-approval";
+export type GateRefusal = "unknown-flag" | "extra-words" | "needs-why" | "needs-approval" | "usage";
 
 export type GateResult =
   | { kind: "pass"; args: string[] }
@@ -227,6 +227,8 @@ export function gateCommandArgs(args: string[]): GateResult {
         `ouro ${name} needs --why: other people will see this, so say who asked you and what they said. Fix: add --why "<who asked you, and what they said>" to the command.`,
       );
     }
+    const senderError = name === "msg" && messageSenderError(rest);
+    if (senderError) return refuse(name, "usage", senderError);
     const missing = name === "approvals decide" ? ["--checkpoint", "--digest"].filter((flag) => !rest.some((token) => token.split("=")[0] === flag)) : [];
     if (rest.includes("--dry-run")) {
       const json = rest.includes("--json");

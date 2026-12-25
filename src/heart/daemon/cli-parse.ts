@@ -486,7 +486,19 @@ export function usage(): string {
 
 // ── Per-group parsers ──
 
+/** Check the original neighbors of --from before the gate moves or removes a reason flag. */
+export function messageSenderError(args: readonly string[]): string | undefined {
+  const index = args.indexOf("--from")
+  if (index === -1) return
+  const name = args[index + 1]
+  if (!name?.trim() || name.startsWith("--") || args.lastIndexOf("--from") !== index) {
+    return "Usage: ouro msg takes one --from <name>. Give the sender's name or omit --from."
+  }
+}
+
 function parseMessageCommand(args: string[]): OuroCliCommand {
+  const senderError = messageSenderError(args)
+  if (senderError) throw new Error(senderError)
   let to: string | undefined
   let claimedName: string | undefined
   let why: string | undefined
@@ -502,9 +514,7 @@ function parseMessageCommand(args: string[]): OuroCliCommand {
       continue
     }
     if (token === "--from") {
-      const name = args[++i]
-      if (claimedName || !name?.trim() || name.startsWith("--")) throw new Error("Usage: ouro msg takes one --from <name>. Give the sender's name or omit --from.")
-      claimedName = name
+      claimedName = args[++i]
       continue
     }
     if (token === "--why" || token.startsWith("--why=")) {
