@@ -7518,6 +7518,15 @@ async function readinessReportForAgent(agent: string, deps: OuroCliDeps): Promis
     if (result.ok) {
       return { agent, ok: true, issues: [] }
     }
+    if (result.vaultUnlockRejected) {
+      // A cached rejection can include its own, unquoted command. Give one safe set of steps.
+      const name = shellArg(agent)
+      const issue = genericReadinessIssue({
+        summary: `${agent}: the vault rejected the unlock secret saved on this machine.`,
+        fix: `Run \`ouro vault unlock --agent ${name}\` with the current secret. If you lost it, create an empty replacement vault: \`ouro vault replace --agent ${name}\`.`,
+      })
+      return { agent, ok: false, issues: [issue] }
+    }
     else {
       const issue = result.issue ?? genericReadinessIssue({
         summary: result.error ?? `${agent} is not ready.`,
