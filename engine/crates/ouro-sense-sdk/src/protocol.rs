@@ -325,6 +325,9 @@ pub struct HealthReport {
     /// The actions it offers that macOS withholds from it now.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub cannot: Vec<String>,
+    /// The addresses people reach its account at. Empty from a sense that can't tell.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub addresses: Vec<String>,
     /// The git commit the sense binary was built from; empty from a sense built before this.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub commit: String,
