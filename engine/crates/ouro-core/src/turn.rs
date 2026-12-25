@@ -121,6 +121,11 @@ impl Cause {
         })
     }
 
+    /// Count a call already in this turn's saved history before the model continues.
+    pub fn remember_call(&self, tool: &str, input: &serde_json::Value) {
+        self.action_key(tool, input);
+    }
+
     /// The key of the next call of `tool` with `input`. A turn that makes the same call twice
     /// means it twice, so each gets its own.
     fn action_key(&self, tool: &str, input: &serde_json::Value) -> String {

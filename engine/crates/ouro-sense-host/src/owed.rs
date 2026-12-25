@@ -37,6 +37,13 @@ pub const OWED_ORIENT_AFTER_MS: u64 = 10 * 60 * 1000;
 const OWED_QUOTE_CHARS: usize = 1_000;
 const OWED_SHOWN: usize = 10;
 
+pub(super) const CHECK_IMESSAGE: &str = "Check the chat first. Do not resend an unconfirmed iMessage. If you cannot tell whether it arrived, leave it alone.";
+
+fn uncertain_imessage(m: &OwedMessage) -> bool {
+    m.last_error.as_deref() == Some(REPLY_UNCONFIRMED)
+        && m.payload["params"]["transport"] == "imessage"
+}
+
 /// How long ago `at_ms` was, for a brief: "just now", "12 min ago", "3 h ago", "2 d ago".
 pub(super) fn ago(now_ms: u64, at_ms: u64) -> String {
     match now_ms.saturating_sub(at_ms) / 60_000 {
@@ -150,7 +157,9 @@ impl Host {
         for m in &owed[skip..] {
             let params = &m.payload["params"];
             let who = self.sender_name(params);
-            let replied = if m.last_error.as_deref() == Some(REPLY_UNCONFIRMED) {
+            let replied = if uncertain_imessage(m) {
+                " (you replied, but it may not have arrived; delivery unconfirmed)"
+            } else if m.last_error.as_deref() == Some(REPLY_UNCONFIRMED) {
                 " (you replied, but it may not have arrived; if it still matters, say it again)"
             } else {
                 ""
@@ -179,6 +188,12 @@ impl Host {
 
     /// What a turn in a chat with owed messages is told before the message it answers.
     pub(super) fn owed_preface(&self, owed: &[OwedMessage]) -> String {
+        if owed.iter().any(uncertain_imessage) {
+            return format!(
+                "[harness: owed] These earlier messages may still need attention. {CHECK_IMESSAGE}\n{}Answer only questions you know are still open, along with the new message.",
+                self.quote_owed(owed)
+            );
+        }
         format!(
             "[harness: owed] Before the message below, these earlier messages in this chat never \
              got an answer that is known to have arrived:\n{}Answer them along with this one, \
@@ -190,14 +205,22 @@ impl Host {
     /// What the turn that answers a chat's owed messages starts from.
     pub(super) fn owed_replay_brief(&self, owed: &[OwedMessage]) -> String {
         let now = self.now();
-        let mut brief = format!(
-            "[harness: owed] These messages in this chat never got an answer that is known to \
+        let uncertain = owed.iter().any(uncertain_imessage);
+        let mut brief = if uncertain {
+            format!(
+                "[harness: owed] Some replies may already be in the chat. {CHECK_IMESSAGE}\n{}",
+                self.quote_owed(owed)
+            )
+        } else {
+            format!(
+                "[harness: owed] These messages in this chat never got an answer that is known to \
              have arrived: your turn on each failed, or its reply was lost. You are now running on build {}, which may have fixed the cause, so \
              answer them now, in your own voice, each where it was written and otherwise in one reply. Don't mention the \
              failure or quote any error there.\n{}",
-            self.inner.config.build,
-            self.quote_owed(owed)
-        );
+                self.inner.config.build,
+                self.quote_owed(owed)
+            )
+        };
         // What the agent sent there since, in case it already answered some other way.
         let since = owed.first().map_or(now, |m| m.received_at_ms);
         let sent: Vec<(u64, String)> = owed
@@ -223,7 +246,9 @@ impl Host {
             }
         }
         let newest = owed.last().map_or(now, |m| m.received_at_ms);
-        if now.saturating_sub(newest) >= STALE_OWED_MS {
+        if uncertain {
+            brief.push_str("Reply NO_REPLY unless you know a question still needs an answer.");
+        } else if now.saturating_sub(newest) >= STALE_OWED_MS {
             brief.push_str(&format!(
                 "The newest of them arrived {}: decide whether a reply still makes sense. If it \
                  doesn't, reply NO_REPLY.",

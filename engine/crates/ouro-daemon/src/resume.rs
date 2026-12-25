@@ -77,6 +77,31 @@ pub(crate) fn restore_read_notes(history: &[Message], key: &str, cancel: &ouro_c
     }
 }
 
+pub(crate) fn restore_imessage_calls(
+    history: &[Message],
+    key: &str,
+    cfg: &ouro_core::turn::TurnConfig,
+) {
+    let Some(cause) = &cfg.cause else { return };
+    let mut own = false;
+    for message in history {
+        if let Some(turn) = turn_key(message) {
+            own = turn == key;
+        }
+        if own && !message.proactive_outbound {
+            for (_, name, input) in message.tool_uses() {
+                if name == "send_message"
+                    && input["sense"]
+                        .as_str()
+                        .is_some_and(|s| s.trim() == "imessage")
+                {
+                    cause.remember_call(name, input);
+                }
+            }
+        }
+    }
+}
+
 /// `message` as the opening message of turn `key`.
 pub(crate) fn mark(message: Message, key: &str) -> Message {
     Message {
@@ -96,6 +121,41 @@ fn span(history: &[Message], key: &str) -> Option<(usize, usize, usize)> {
         .skip(latest)
         .position(|m| marked(m) == Some(false));
     Some((start, latest, later.map_or(history.len(), |n| latest + n)))
+}
+
+/// Only the interrupted step's own send can keep this turn waiting. A previous
+/// turn with the same call id or a different session must not delay it.
+pub(crate) fn interrupted_sends(
+    store: &ArcStore,
+    req: &TurnRequest,
+    history: &[Message],
+) -> ouro_arc::Result<Vec<String>> {
+    let Some(key) = req.inbound_key.as_deref().filter(|_| !req.clean_context) else {
+        return Ok(Vec::new());
+    };
+    let Some((_, latest, end)) = span(history, key) else {
+        return Ok(Vec::new());
+    };
+    let Some(last) = history[latest + 1..end]
+        .iter()
+        .rev()
+        .find(|m| !m.proactive_outbound)
+    else {
+        return Ok(Vec::new());
+    };
+    let Some(step) = last.id.as_deref() else {
+        return Ok(Vec::new());
+    };
+    let mut pending = Vec::new();
+    for (id, name, input) in last.tool_uses() {
+        if name == "send_message"
+            && let Some(send) =
+                store.bound_send(&tools::send_binding(&req.session, key, step, id, input))?
+        {
+            pending.push(send);
+        }
+    }
+    Ok(pending)
 }
 
 /// What turn `key` delivered with `send_message`, read from the saved history (a turn that

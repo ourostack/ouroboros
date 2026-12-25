@@ -5936,6 +5936,7 @@ impl Daemon {
         };
         let mut cfg = self.conversation_turn_config(req, model_name);
         if cut_off.is_some() {
+            resume::restore_imessage_calls(&history, key, &cfg);
             wrote_already(&mut cfg, &resume::delivered(&history, key));
         }
         let log = self.log_sink();

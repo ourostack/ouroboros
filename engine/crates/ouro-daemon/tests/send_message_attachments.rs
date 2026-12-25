@@ -395,6 +395,57 @@ fn a_retried_call_sends_once_but_a_changed_file_sends_again() {
 }
 
 #[test]
+fn a_second_identical_file_call_after_resume_cannot_borrow_the_first_receipt() {
+    use ouro_core::{CancelToken, ContentBlock, ModelError, ModelEvent, StopReason};
+    use ouro_mind::testing::ScriptedModel;
+    let w = World::new();
+    let file = write(&w.root, "map.txt", b"Meet here");
+    let mut req = TurnRequest::new("trip", "Share the map.");
+    req.trust = Trust::Family;
+    req.inbound_key = Some("trip-turn".into());
+    let model = |interrupt: bool| {
+        let input = json!({"sense":"imessage", "conversation_id":CHAT, "attachments":[file]});
+        ScriptedModel::new(Box::new(move |_, step| {
+            if step == 0 {
+                return Ok(vec![
+                    ModelEvent::Block(ContentBlock::tool_use(
+                        "share",
+                        "send_message",
+                        input.clone(),
+                    )),
+                    ModelEvent::Stop(StopReason::ToolUse),
+                ]);
+            }
+            if interrupt {
+                return Err(ModelError::Unavailable("interrupted".into()));
+            }
+            Ok(vec![
+                ModelEvent::TextDelta("Noted.".into()),
+                ModelEvent::Stop(StopReason::EndTurn),
+            ])
+        }))
+    };
+    let run = |interrupted| {
+        w.daemon
+            .run_turn_unjournaled(&req, &model(interrupted), CancelToken::new())
+    };
+    assert!(run(true).is_err());
+    assert_eq!(w.sent().len(), 1);
+    let report = run(false).unwrap();
+    let posts = w.sent();
+    assert_eq!(posts.len(), 2);
+    assert_ne!(posts[0].idempotency_key, posts[1].idempotency_key);
+    assert_eq!(
+        report
+            .delivered
+            .iter()
+            .map(|d| d.message_id.as_deref())
+            .collect::<Vec<_>>(),
+        [Some("imsg-1"), Some("imsg-2")]
+    );
+}
+
+#[test]
 fn a_message_answers_one_message_inline_only_when_the_agent_names_it() {
     let w = World::new();
     let call = |text: &str, extra: Value| {

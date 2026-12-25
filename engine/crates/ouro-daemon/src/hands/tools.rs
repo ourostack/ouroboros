@@ -2313,7 +2313,13 @@ pub(crate) fn sent_key(session_id: &str, call_id: &str, input: &Value) -> Option
 
 /// The step is assigned before its calls run. Model call ids alone can recur even in
 /// the same turn, and a path in the saved input doesn't identify the uploaded bytes.
-fn send_binding(session: &str, turn: &str, step: &str, id: &str, input: &Value) -> String {
+pub(crate) fn send_binding(
+    session: &str,
+    turn: &str,
+    step: &str,
+    id: &str,
+    input: &Value,
+) -> String {
     let identity = ouro_sense_sdk::canonical_json(&json!([session, turn, step, id, input]));
     format!("{:x}", Sha256::digest(identity.as_bytes()))
 }
@@ -2362,8 +2368,20 @@ pub(crate) fn sent_receipt(
     call_id: &str,
     input: &Value,
 ) -> ouro_arc::Result<Option<String>> {
+    let Ok(to) = destination(input) else {
+        return Ok(None);
+    };
+    // A session-prefixed target is valid tool input, but the sense bridge compares
+    // actual chat IDs to decide whether another final reply is needed.
+    let delivered = |receipt: Value| {
+        if to.sense == IMESSAGE_SENSE {
+            let target = json!({"sense":to.sense,"conversation_id":to.conversation_id});
+            said_receipt(&target, &receipt)
+        } else {
+            said_receipt(input, &receipt)
+        }
+    };
     if let Some(step) = step
-        && let Ok(to) = destination(input)
         && to.sense == IMESSAGE_SENSE
     {
         let binding = send_binding(session_id, turn, step, call_id, input);
@@ -2391,13 +2409,13 @@ pub(crate) fn sent_receipt(
         {
             return Ok(None);
         }
-        return Ok(record.receipt.map(|receipt| said_receipt(input, &receipt)));
+        return Ok(record.receipt.map(delivered));
     }
     let Some(key) = sent_key(session_id, call_id, input) else {
         return Ok(None);
     };
     let receipt = store.get_side_effect(&key)?.and_then(|row| row.receipt);
-    Ok(receipt.map(|receipt| said_receipt(input, &receipt)))
+    Ok(receipt.map(delivered))
 }
 
 /// What a `send_message` with `input` says when it went out before, with `receipt`.
