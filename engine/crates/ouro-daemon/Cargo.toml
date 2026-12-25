@@ -42,6 +42,9 @@ rusqlite.workspace = true
 # own code, so what they count is what a person or a peer would see.
 sense-a2a = { path = "../../senses/sense-a2a" }
 sense-teams = { path = "../../senses/sense-teams" }
+# Exercise the actual iMessage sense against a loopback BlueBubbles in restart tests.
+sense-imessage = { path = "../../senses/sense-imessage" }
+tiny_http = "0.12"
 
 [lints]
 workspace = true

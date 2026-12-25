@@ -10,6 +10,7 @@ mod events;
 mod experiments;
 mod family_shell;
 mod hot_reload_and_hooks;
+mod imessage_restart;
 mod lanes_reminders_checkpoints;
 mod live_steer_and_continuity;
 mod mail_sender;
