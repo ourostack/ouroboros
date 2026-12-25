@@ -1,5 +1,6 @@
 //! Twilio webhook signature verification, TwiML admission, and Media Streams frame handling.
 
+use crate::echo::TRIP_MARK;
 use crate::handler::VoiceHandler;
 use crate::{TRANSPORT_PSTN, VoiceConfig};
 use base64::Engine;
@@ -369,6 +370,10 @@ pub(crate) fn process_media_stream_frame(
             ) else {
                 return MediaFrameOutcome::Noop;
             };
+            if name.starts_with(TRIP_MARK) {
+                handler.on_trip_mark(call_id, name);
+                return MediaFrameOutcome::Noop;
+            }
             let name = match name.strip_prefix(CUT_SHORT) {
                 Some(cut) => {
                     handler.on_assistant_speech_cut_short(call_id, cut);
