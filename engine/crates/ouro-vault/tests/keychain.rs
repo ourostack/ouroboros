@@ -223,9 +223,6 @@ fn tools_are_signed_in_again_after_macos_sets_the_login_keychain_aside() {
         .look(&vault, "mac-2", &listed)
         .unwrap();
     assert!(other.put_back.is_empty());
-    let mark = ["-s", "ouro.sign-ins", "-a", "ada"];
-    security(&[&["delete-generic-password"], &mark[..]].concat());
-
     save(&new, "signed in since");
     let looked = KeptSignIns::default()
         .look(&vault, "mac-1", &listed)
@@ -241,6 +238,26 @@ fn tools_are_signed_in_again_after_macos_sets_the_login_keychain_aside() {
     assert_eq!(read(&odd), Some(hex), "`security -w` shows it as hex");
     assert_eq!(read(&new).as_deref(), Some("signed in since"));
     assert_eq!(read(&out), None);
+
+    // One that comes back as something that can't be read keeps its copy.
+    let stuck = one("stuck", "x");
+    let only = [stuck.clone()];
+    let looks = |kept: &mut KeptSignIns| kept.look(&vault, "mac-1", &only).unwrap();
+    save(&stuck, "good copy");
+    let mut kept = KeptSignIns::default();
+    looks(&mut kept);
+    set_login_keychain_aside();
+    security(&["add-generic-password", "-s", "stuck", "-a", "x", "-X", "ff"]);
+    assert_eq!(looks(&mut kept).problems.len(), 1);
+    save(&new, "another change");
+    assert_eq!(
+        looks(&mut kept).problems.len(),
+        0,
+        "it isn't asked for again"
+    );
+    security(&["delete-generic-password", "-s", "stuck", "-a", "x"]);
+    assert_eq!(looks(&mut kept).put_back, ["stuck"]);
+    assert_eq!(read(&stuck).as_deref(), Some("good copy"));
 
     // An account without a default keychain is left alone: saving there would ask at the screen.
     let login = security(&["default-keychain"]);
