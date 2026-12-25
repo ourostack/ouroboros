@@ -281,7 +281,7 @@ fn readonly_query_enforces_read_only_bounds_and_structured_lookups() {
 
 /// One of each row the lookups below read, with the shapes the daemon writes.
 fn store_with_a_message_answered(dir: &std::path::Path) -> ArcStore {
-    let store = ArcStore::open(dir.join("ouro.db")).unwrap();
+    let store = ArcStore::open(&dir.join("ouro.db")).unwrap();
     store
         .put_record(
             KIND_OBLIGATIONS,
