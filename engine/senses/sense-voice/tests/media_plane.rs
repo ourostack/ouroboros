@@ -1376,10 +1376,13 @@ fn a_placed_call_rings_from_the_agents_number_and_lands_on_the_incoming_media_pa
     assert_eq!(inbound["transport_meta"]["admitted"], true);
     assert_eq!(inbound["transport_meta"]["dialed_line"], "+15550199");
     assert!(callee.hear_until(|h| heard_mark(h, "resp:hello-1")));
+    let trip = &callee.heard[1]["mark"]["name"];
+    assert!(trip.as_str().unwrap().starts_with("trip:"), "{trip}");
     assert_eq!(
         callee.heard,
         [
             json!({"event": "media", "streamSid": "MZ1", "media": {"payload": reply_audio(1)}}),
+            json!({"event": "mark", "streamSid": "MZ1", "mark": {"name": trip}}),
             json!({"event": "mark", "streamSid": "MZ1", "mark": {"name": "resp:hello-1"}}),
         ]
     );
