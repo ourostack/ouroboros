@@ -2,6 +2,7 @@
 //! knows what the agent said. Covers `send_message` and the Control API's send endpoint, over a
 //! real sense host with a plugin connected to it.
 
+use crate::turn_watchdog::{self, step};
 use ouro_core::{CancelToken, ModelError, ModelExecutor, ModelRequest, ModelStream, Role, Trust};
 use ouro_core::{Effect, ToolCall, ToolContext, ToolDescriptor, ToolExecutor, ToolOutcome};
 use ouro_daemon::{
@@ -20,10 +21,6 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
-use turn_watchdog::step;
-
-#[path = "common/turn_watchdog.rs"]
-mod turn_watchdog;
 
 const WAIT: Duration = Duration::from_secs(20);
 /// A prompt containing this makes the model wait inside its turn until the test lets it go.

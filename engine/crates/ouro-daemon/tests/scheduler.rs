@@ -1063,6 +1063,74 @@ fn habits_run_with_family_trust_by_default_and_honor_an_explicit_downgrade() {
 
 #[test]
 fn a_manual_heartbeat_can_end_in_one_recorded_rest() {
+    manual_heartbeat(false);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_manual_heartbeat_reports_low_disk_instead_of_suggesting_rest() {
+    manual_heartbeat(true);
+}
+
+#[cfg(unix)]
+const HEARTBEAT_CHILD: &str = "heartbeat-with-private-disk";
+
+// Only the child sees the stand-in for `df -Pk`. Never change PATH for concurrent tests.
+#[cfg(unix)]
+fn heartbeat_with_df(row: &str) {
+    use crate::turn_watchdog::{DEADLINE, stop_and_reap, wait_for_exit};
+    use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::process::CommandExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let df = dir.path().join("df");
+    let script = format!(
+        r#"#!/bin/sh
+test "$1" = -Pk || exit 1
+echo "$2" > disk-read
+echo 'Filesystem 1024-blocks Used Available Capacity Mounted on'
+echo 'fixture 1000 {row} /'
+"#
+    );
+    std::fs::write(&df, script).unwrap();
+    std::fs::set_permissions(df, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let log = dir.path().join("output");
+    let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+        .arg0(HEARTBEAT_CHILD)
+        .args(["--exact", std::thread::current().name().unwrap()])
+        .current_dir(dir.path())
+        .env_clear()
+        .env("HOME", dir.path())
+        .env("PATH", dir.path())
+        .env("TMPDIR", dir.path())
+        .stdout(std::fs::File::create(&log).unwrap())
+        .spawn()
+        .unwrap();
+    match wait_for_exit(&mut child, DEADLINE, None) {
+        Ok(Some(status)) => assert!(
+            status.success(),
+            "{status}\n{}",
+            std::fs::read_to_string(log).unwrap()
+        ),
+        result => panic!(
+            "heartbeat did not finish: {result:?}; {}",
+            stop_and_reap(&mut child)
+        ),
+    }
+    // An empty --exact selection also exits successfully.
+    let read = std::fs::read_to_string(dir.path().join("disk-read")).unwrap();
+    assert!(read.trim_end().ends_with("/quiet-agent.ouro"), "{read}");
+}
+
+fn manual_heartbeat(low_disk: bool) {
+    #[cfg(unix)]
+    if std::env::args_os().next().unwrap() != HEARTBEAT_CHILD {
+        return heartbeat_with_df(if low_disk {
+            "920 80 92%"
+        } else {
+            "500 500 50%"
+        });
+    }
     let dir = tempfile::tempdir().unwrap();
     let root = make_bundle(dir.path(), "quiet-agent", json!({}));
     write_file(
@@ -1072,13 +1140,15 @@ fn a_manual_heartbeat_can_end_in_one_recorded_rest() {
     );
     let d = Daemon::open(&root).unwrap();
     let model = Arc::new(ouro_mind::testing::ScriptedModel::new(Box::new(
-        |request, _| {
+        move |request, _| {
             if request.lane == "inner" {
-                assert!(request.tools.iter().any(|t| t.name == "rest"));
-                let context = request.messages.iter().find_map(turn_context_of).unwrap();
-                assert!(context.contains("body: steady") && context.contains("call rest"));
+                let reply = if low_disk {
+                    "Storage needs attention."
+                } else {
+                    "NO_REPLY"
+                };
                 return Ok(vec![
-                    ModelEvent::TextDelta("NO_REPLY".into()),
+                    ModelEvent::TextDelta(reply.into()),
                     ModelEvent::Stop(StopReason::EndTurn),
                 ]);
             }
@@ -1089,19 +1159,46 @@ fn a_manual_heartbeat_can_end_in_one_recorded_rest() {
     )));
     let mut req = TurnRequest::new("manual", r#"/tool run_habit_now {"id":"heartbeat"}"#);
     req.trust = Trust::Family;
-    d.run_turn_arc(&req, model).unwrap();
+    d.run_turn_arc(&req, model.clone()).unwrap();
+    let requests = model.requests();
+    let mut inner = requests.iter().filter(|request| request.lane == "inner");
+    let request = inner.next().expect("the manual heartbeat ran");
+    assert!(inner.next().is_none(), "expected one heartbeat step");
+    assert!(request.tools.iter().any(|t| t.name == "rest"));
+    let context = request.messages.iter().find_map(turn_context_of).unwrap();
+    if low_disk {
+        assert!(
+            context.contains("body: stretched") && context.contains("disk 8% free"),
+            "{context}"
+        );
+        assert!(!context.contains("call rest"), "{context}");
+    } else {
+        assert!(
+            context.contains("body: steady") && context.contains("call rest"),
+            "{context}"
+        );
+    }
     let store = d.arc_store().unwrap();
     let history = store
         .session_history_blob("habit:heartbeat")
         .unwrap()
         .unwrap();
     let messages: Vec<ouro_core::Message> = serde_json::from_str(&history).unwrap();
-    assert_eq!(messages[1].tool_uses()[0].1, "rest");
+    if low_disk {
+        assert_eq!(messages[1].text(), "Storage needs attention.");
+    } else {
+        assert!(
+            matches!(messages[1].tool_uses().as_slice(), [(_, "rest", _)]),
+            "expected a single rest call"
+        );
+    }
     let rested = store.timeline(&Default::default()).unwrap();
-    assert!(
+    assert_eq!(
         rested
             .iter()
-            .any(|m| m.kind == ouro_arc::MomentKind::Rested && m.session == "habit:heartbeat")
+            .filter(|m| m.kind == ouro_arc::MomentKind::Rested && m.session == "habit:heartbeat")
+            .count(),
+        usize::from(!low_disk)
     );
 }
 
