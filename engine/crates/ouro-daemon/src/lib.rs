@@ -536,6 +536,9 @@ struct BundleVersion {
     extensions: Arc<BundleExtensions>,
     /// `list_skills` and `load_skill` over `extensions`, built when a turn first needs them.
     skill_tools: OnceLock<Arc<SkillTools>>,
+    /// The agent's instructions, then its skills. The same on every turn until a skill changes,
+    /// so it stays in the cached prefix.
+    instructions: OnceLock<String>,
     next: OnceLock<Box<BundleVersion>>,
 }
 
@@ -545,6 +548,7 @@ impl BundleVersion {
             bundle,
             extensions,
             skill_tools: OnceLock::new(),
+            instructions: OnceLock::new(),
             next: OnceLock::new(),
         }
     }
@@ -562,6 +566,16 @@ impl BundleVersion {
             .skill_tools
             .get_or_init(|| Arc::new(SkillTools::new(Arc::new(self.extensions.skills.clone()))));
         Arc::clone(tools)
+    }
+
+    /// `instructions`, then what the agent's skills are and when each is for.
+    fn instructions(&self, instructions: &str) -> &str {
+        self.instructions.get_or_init(|| {
+            [instructions, &self.extensions.skills.for_prompt()]
+                .join("\n\n")
+                .trim_end()
+                .into()
+        })
     }
 
     /// `tools`, telling of the newest version's skills and plugins.
@@ -5533,9 +5547,10 @@ impl Daemon {
     }
 
     fn prompt_input(&self, cfg: &TurnConfig) -> ouro_mind::PromptInput<'_> {
+        let version = self.versions.latest();
         ouro_mind::PromptInput::new(
-            self.bundle(),
-            &self.instructions,
+            &version.bundle,
+            version.instructions(&self.instructions),
             Vec::new(),
             &[],
             self.budget(&cfg.model),
@@ -5574,7 +5589,8 @@ impl Daemon {
     }
 
     /// The sections of a conversation turn's system prompt and their sizes in bytes, as
-    /// `ax usage` names them: each psyche file, the instructions and the turn-context contract.
+    /// `ax usage` names them: each psyche file, the instructions, the skills and the turn-context
+    /// contract.
     pub fn prompt_sections(&self) -> Vec<(String, usize)> {
         let mut sections: Vec<(String, usize)> = self
             .bundle()
@@ -5583,6 +5599,7 @@ impl Daemon {
             .map(|f| (format!("psyche/{}", f.name), f.content.len()))
             .collect();
         sections.push(("instructions".into(), self.instructions.len()));
+        sections.push(("skills".into(), self.extensions().skills.for_prompt().len()));
         sections.push((
             "turn-context".into(),
             ouro_mind::prompt::TURN_CONTEXT_CONTRACT.len(),
@@ -9031,7 +9048,10 @@ mod skill_usage_tests {
         );
         assert!(prompt("turn-context").is_some());
         let names: Vec<String> = daemon.prompt_sections().into_iter().map(|s| s.0).collect();
-        assert_eq!(names, ["psyche/SOUL.md", "instructions", "turn-context"]);
+        assert_eq!(
+            names,
+            ["psyche/SOUL.md", "instructions", "skills", "turn-context"]
+        );
     }
 }
 

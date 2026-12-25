@@ -1,0 +1,1 @@
+Every turn of an ouro-v2 agent now says which skills it has and when each is for, so it can load the one that fits without calling `list_skills` first. `ouro-v2 ax usage` counts the list's size as the prompt section `skills`.
