@@ -1499,12 +1499,7 @@ impl DaemonTools {
     }
 
     fn arc_query(&self, input: &Value, ctx: &ToolContext) -> Result<String, String> {
-        if ctx.trust < Trust::Friend {
-            return Err(format!(
-                "`arc_query` requires Friend or Family trust; effective trust is {:?}",
-                ctx.trust
-            ));
-        }
+        ctx.needs_own("arc_query")?;
         let sql = input
             .get("sql")
             .and_then(Value::as_str)
@@ -2119,10 +2114,10 @@ impl ToolExecutor for DaemonTools {
                     _ => Err("`friend` and `text` are required".into()),
                 }
             }
-            "desk_search" => call.input["query"]
-                .as_str()
-                .ok_or_else(|| "`query` is required".to_string())
-                .map(|q| self.search(q).to_string()),
+            "desk_search" => ctx.needs_own("desk_search").and_then(|()| {
+                let query = call.input["query"].as_str().ok_or("`query` is required")?;
+                Ok(self.search(query).to_string())
+            }),
             "arc_query" => self.arc_query(&call.input, ctx),
             "sense_status" => self.sense_status(ctx),
             "report_friction" => self.report_friction(&call.input, ctx),

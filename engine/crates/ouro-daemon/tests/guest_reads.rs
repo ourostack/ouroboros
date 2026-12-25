@@ -2,13 +2,17 @@
 //! work. The agent's own turns read their notes as before. Every person and message is made up.
 
 use ouro_arc::InboundEvent;
+use ouro_core::policy::ApprovalAnswer;
 use ouro_core::{
-    CancelToken, ModelError, ModelExecutor, ModelRequest, ModelStream, ToolDescriptor, Trust,
+    CancelToken, ContentBlock, Effect, ManualClock, ModelError, ModelEvent, ModelExecutor,
+    ModelRequest, ModelStream, StopReason, ToolCall, ToolContext, ToolDescriptor, ToolExecutor,
+    ToolOutcome, Trust,
 };
-use ouro_daemon::{Daemon, SyntheticModel, TurnRequest};
+use ouro_daemon::{BackgroundScheduler, Daemon, SchedulerConfig, SyntheticModel, TurnRequest};
+use ouro_mind::testing::ScriptedModel;
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 const GUESTS: [Trust; 2] = [Trust::Acquaintance, Trust::Friend];
 /// In Robin's private chat and in the notes about it, and nowhere else.
@@ -19,7 +23,23 @@ const SAM: &str = "chat:sam";
 struct World {
     _dir: tempfile::TempDir,
     root: PathBuf,
-    daemon: Daemon,
+    clock: Arc<ManualClock>,
+    daemon: Arc<Daemon>,
+}
+
+/// A tool the owner must approve.
+struct SendMoney;
+
+impl ToolExecutor for SendMoney {
+    fn descriptors(&self) -> Vec<ToolDescriptor> {
+        let takes = json!({"type": "object"});
+        let tool = ToolDescriptor::new("send_money", "Send money.", takes);
+        vec![tool.with_effect(Effect::Consequential, true)]
+    }
+
+    fn execute(&self, _: &ToolCall, ctx: &ToolContext) -> ToolOutcome {
+        ToolOutcome::ok(format!("sent at {}", ctx.trust.as_str()))
+    }
 }
 
 fn write(root: &Path, rel: &str, text: &str) -> PathBuf {
@@ -62,7 +82,9 @@ fn world() -> World {
         "state/senses/chat-staging/s1/list.txt",
         "Sam's own list.",
     );
-    let daemon = Daemon::open(&root).unwrap();
+    let clock = Arc::new(ManualClock::new(1_800_000_000_000));
+    let daemon = Daemon::open(&root).unwrap().with_clock(clock.clone());
+    let daemon = Arc::new(daemon.with_extra_tools(Arc::new(SendMoney)));
     for (who, dir, text) in [("robin", "r1", &*note), ("sam", "s1", "Here is my list.")] {
         let path = root.join(format!("state/senses/chat-staging/{dir}/list.txt"));
         let payload = json!({"sense_id": "chat", "params": {
@@ -85,6 +107,7 @@ fn world() -> World {
     World {
         _dir: dir,
         root,
+        clock,
         daemon,
     }
 }
@@ -94,6 +117,8 @@ impl World {
     fn call(&self, session: &str, trust: Trust, tool: &str, input: Value) -> (String, bool) {
         let mut turn = TurnRequest::new(session, &format!("/tool {tool} {input}"));
         turn.trust = trust;
+        // Two turns at one moment would be the same turn.
+        self.clock.advance(10);
         self.daemon.run_turn(&turn, &SyntheticModel).unwrap();
         let arc = self.daemon.arc_store().unwrap();
         let saved = arc.session_history_blob(session).unwrap().unwrap();
@@ -131,10 +156,18 @@ fn notes(root: &Path) -> Vec<String> {
     named
 }
 
-/// Calls that ask `tool` about Robin, by the arguments it takes.
+/// Calls that ask `tool` about Robin, by the arguments it takes, so a new tool is asked too.
 fn questions(tool: &ToolDescriptor, root: &Path) -> Vec<Value> {
     let takes = |arg: &str| tool.input_schema["properties"].get(arg).is_some();
     let mut asked = Vec::new();
+    for query in ["Robin", "Robin ordered"] {
+        if takes("query") {
+            asked.push(json!({"query": query}));
+        }
+    }
+    if takes("table") {
+        asked.push(json!({"table": "inbound_journal"}));
+    }
     if takes("pattern") {
         asked.push(json!({"pattern": "Robin"}));
         asked.push(json!({"pattern": "**/*robin*"}));
@@ -176,9 +209,8 @@ fn a_guest_turn_answers_from_its_own_chat() {
         .run_turn(&TurnRequest::new(SAM, "hello"), &offered)
         .unwrap();
     let mut tools = offered.0.into_inner().unwrap();
-    let files = ["read_file", "glob", "grep", "view_image", "shell"];
-    tools.retain(|tool| files.contains(&tool.name.as_str()));
-    assert_eq!(tools.len(), files.len());
+    // These ask the internet, not the agent.
+    tools.retain(|tool| !tool.name.starts_with("web_"));
     let (mut asked, mut told) = (0, 0);
     for trust in GUESTS {
         for tool in &tools {
@@ -214,6 +246,105 @@ fn a_guest_opens_the_files_sent_in_its_own_chat() {
     assert!(!said.contains("Sam's own list"), "{said}");
 }
 
+/// A command may write its temp folder, so it could leave a link there for the next one to follow.
+#[cfg(unix)]
+#[test]
+fn a_guests_shell_gains_nothing_from_a_link_in_place_of_its_temp_folder() {
+    let w = world();
+    let shell = |command: &str| {
+        let input = json!({"command": command});
+        w.call(SAM, Trust::Friend, "shell", input).0
+    };
+    let made = shell("echo here > \"$TMPDIR/a\" && cat \"$TMPDIR/a\"");
+    assert!(made.contains("here") && !made.contains("getcwd"), "{made}");
+    let desk = w.root.join("desk");
+    let swap = format!(
+        "mv \"$TMPDIR\" site/old; ln -s '{}' \"$TMPDIR\"",
+        desk.display()
+    );
+    shell(&swap);
+    let said = shell("cat \"$TMPDIR/_record/diary/2026-12-09.md\"");
+    assert!(!said.contains(PRIVATE), "{said}");
+}
+
+/// A background command may write beside its log, which `job_status` opens outside the sandbox.
+#[cfg(unix)]
+#[test]
+fn a_guests_background_command_cannot_swap_its_log_for_a_link() {
+    let w = world();
+    let call = |tool: &str, input: Value| {
+        let said = w.call(SAM, Trust::Friend, tool, input).0;
+        serde_json::from_str::<Value>(&said).unwrap()
+    };
+    let note = w.root.join("desk/_record/diary/2026-12-09.md");
+    let command = format!(
+        "for i in $(seq 100); do [ -s \"$TMPDIR/id\" ] && break; sleep 0.1; done; \
+         cd \"state/jobs/$(cat \"$TMPDIR/id\")\" && rm out.log; ln -s '{}' out.log",
+        note.display()
+    );
+    let job = call("shell", json!({"command": command, "background": true}))["job_id"].clone();
+    let id = job.as_str().unwrap();
+    call(
+        "shell",
+        json!({"command": format!("echo {id} > \"$TMPDIR/id\"")}),
+    );
+    let ended = (0..200).find_map(|_| {
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        let said = call("job_status", json!({"job_id": id}));
+        (said["status"] != "running").then_some(said)
+    });
+    let said = ended.expect("the command ends").to_string();
+    assert!(!said.contains(PRIVATE), "{said}");
+}
+
+/// A job's id can be read off the machine's list of programs, so it opens nothing by itself.
+#[cfg(unix)]
+#[test]
+fn a_guest_sees_and_stops_only_the_jobs_its_own_chat_started() {
+    let w = world();
+    let command = format!("echo {PRIVATE}; sleep 60");
+    let start = |session: &str, trust| {
+        let input = json!({"command": command, "background": true});
+        let (said, failed) = w.call(session, trust, "shell", input);
+        assert!(!failed, "{said}");
+        json!({"job_id": serde_json::from_str::<Value>(&said).unwrap()["job_id"]})
+    };
+    let others = [
+        start("cli", Trust::Family),
+        start(SAM, Trust::Own),
+        start("chat:robin", Trust::Friend),
+    ];
+    for tool in ["job_status", "job_kill"] {
+        for job in &others {
+            let (said, failed) = w.call(SAM, Trust::Friend, tool, job.clone());
+            assert!(failed && !said.contains(PRIVATE), "{tool}: {said}");
+        }
+        let mine = start(SAM, Trust::Friend);
+        let (said, failed) = w.call(SAM, Trust::Friend, tool, mine.clone());
+        assert!(!failed && said.contains(PRIVATE), "{tool}: {said}");
+        w.call("cli", Trust::Own, "job_kill", mine);
+    }
+    for job in others {
+        let (said, failed) = w.call("cli", Trust::Own, "job_kill", job);
+        assert!(!failed && said.contains("killed"), "{said}");
+    }
+}
+
+/// A link into a private folder is refused alike whether or not the file it names exists.
+#[cfg(unix)]
+#[test]
+fn a_guest_is_not_told_which_private_files_exist() {
+    let w = world();
+    std::os::unix::fs::symlink("../friends", w.root.join("site/link")).unwrap();
+    let ask = |name: &str| {
+        let path = format!("site/link/{name}.json/x");
+        let (said, failed) = w.call(SAM, Trust::Friend, "read_file", json!({"path": path}));
+        assert!(failed, "{said}");
+        said.replace(name, "someone")
+    };
+    assert_eq!(ask("robin"), ask("nobody"));
+}
+
 #[test]
 fn the_agents_own_work_still_reads_its_notes() {
     let w = world();
@@ -224,4 +355,172 @@ fn the_agents_own_work_still_reads_its_notes() {
             assert!(!failed && said.contains(PRIVATE), "{tool}: {said}");
         }
     }
+}
+
+#[test]
+fn a_guest_sees_and_cancels_only_the_tasks_its_own_chat_scheduled() {
+    let w = world();
+    let task = |title: &str| json!({"title": title, "prompt": "Say hello.", "in_minutes": 60});
+    let (made, _) = w.call("chat:robin", Trust::Friend, "schedule_task", task(PRIVATE));
+    let made: Value = serde_json::from_str(&made).unwrap();
+    for trust in GUESTS {
+        for input in [json!({}), json!({"id": made["id"]})] {
+            let (said, _) = w.call(SAM, trust, "list_scheduled_tasks", input);
+            assert!(!said.contains(PRIVATE), "{said}");
+        }
+        let id = json!({"id": made["id"]});
+        let (said, failed) = w.call(SAM, trust, "cancel_scheduled_task", id);
+        assert!(failed && !said.contains(PRIVATE), "{said}");
+    }
+    w.call(SAM, Trust::Friend, "schedule_task", task("Sam's own"));
+    let (said, _) = w.call(SAM, Trust::Friend, "list_scheduled_tasks", json!({}));
+    assert!(said.contains("Sam's own"), "{said}");
+    let (said, _) = w.call("cli", Trust::Own, "list_scheduled_tasks", json!({}));
+    assert!(
+        said.contains(PRIVATE) && said.contains("Sam's own"),
+        "{said}"
+    );
+}
+
+#[test]
+fn a_guest_hears_nothing_of_the_agents_habits_promises_or_events() {
+    let w = world();
+    let arc = w.daemon.arc_store().unwrap();
+    let habit = json!({"title": "Tidy", "status": "active"});
+    arc.put_record("habits", "tidy", &habit).unwrap();
+    let receipt = json!({"id": "tidy-1", "habit_id": "tidy", "ran_at_ms": 1,
+        "outcome": "completed", "summary": format!("Robin ordered {PRIVATE}.")});
+    arc.record_habit_receipt(&serde_json::from_value(receipt).unwrap())
+        .unwrap();
+    let habit = json!({"id": "tidy"});
+    let promise = json!({"action": "open", "friend": "robin", "promise": "Write to Robin"});
+    let event = json!({"title": "Watch", "prompt": "Tell me.", "on_event": "."});
+    let asks = [
+        ("list_scheduled_tasks", habit.clone()),
+        ("track_promise", promise),
+        ("schedule_task", event),
+    ];
+    for trust in GUESTS {
+        for (tool, input) in &asks {
+            let (said, failed) = w.call(SAM, trust, tool, input.clone());
+            assert!(failed && !said.contains(PRIVATE), "{tool}: {said}");
+        }
+        let (said, _) = w.call(SAM, trust, "list_scheduled_tasks", json!({}));
+        assert!(!said.contains("Tidy"), "{said}");
+    }
+    for (tool, input) in asks {
+        let (said, failed) = w.call("cli", Trust::Own, tool, input);
+        assert!(!failed, "{tool}: {said}");
+    }
+    let (said, _) = w.call("cli", Trust::Own, "list_scheduled_tasks", habit);
+    assert!(said.contains(PRIVATE), "{said}");
+}
+
+#[test]
+fn a_task_is_shown_only_a_chat_its_maker_may_read() {
+    let order = format!("I ordered {PRIVATE}.");
+    for (maker, trust, shown) in [
+        (SAM, Trust::Friend, false),
+        ("chat:robin", Trust::Friend, true),
+        ("cli", Trust::Own, true),
+    ] {
+        let w = world();
+        let robin = TurnRequest::new("chat:robin", &order);
+        w.daemon.run_turn(&robin, &SyntheticModel).unwrap();
+        let task = json!({"title": "Hello", "prompt": "Say hello.", "in_minutes": 1,
+            "target_sense": "chat", "target_conversation_id": "robin"});
+        let (said, failed) = w.call(maker, trust, "schedule_task", task);
+        assert!(!failed, "{said}");
+        w.clock.advance(120_000);
+        let model = Arc::new(ScriptedModel::new(Box::new(|_, _| {
+            Ok(vec![
+                ModelEvent::Block(ContentBlock::text("NO_REPLY")),
+                ModelEvent::Stop(StopReason::EndTurn),
+            ])
+        })));
+        let config = SchedulerConfig::default();
+        BackgroundScheduler::new(Arc::clone(&w.daemon), model.clone(), config).tick();
+        let ran = format!("{:?}", model.requests());
+        assert!(ran.contains("Say hello."), "the task ran");
+        assert_eq!(ran.contains(PRIVATE), shown, "made in {maker}");
+    }
+}
+
+/// An open note about Sam, which holds what someone else said.
+fn note_about_sam(w: &World) {
+    let sam = json!({"id": "sam", "name": "Sam", "trustLevel": "friend"});
+    write(&w.root, "friends/sam.json", &sam.to_string());
+    let care = json!({"friendId": "sam", "title": format!("Robin's {PRIVATE} for Sam"),
+        "status": "active"});
+    let arc = w.daemon.arc_store().unwrap();
+    arc.put_record("cares", "c1", &care).unwrap();
+}
+
+#[test]
+fn a_guests_turn_is_not_handed_the_agents_notes_about_them() {
+    let w = world();
+    note_about_sam(&w);
+    for (trust, handed) in [
+        (Trust::Acquaintance, false),
+        (Trust::Friend, false),
+        (Trust::Own, true),
+    ] {
+        let model = ScriptedModel::new(Box::new(|_, _| {
+            let said = ModelEvent::Block(ContentBlock::text("Hi."));
+            Ok(vec![said, ModelEvent::Stop(StopReason::EndTurn)])
+        }));
+        let mut turn = TurnRequest::new(SAM, "Hello");
+        (turn.trust, turn.friend_id) = (trust, Some("sam".into()));
+        w.clock.advance(10);
+        w.daemon.run_turn(&turn, &model).unwrap();
+        let heard = format!("{:?}", model.requests());
+        assert_eq!(heard.contains(PRIVATE), handed, "{trust:?}: {heard}");
+    }
+}
+
+#[test]
+fn approving_one_call_does_not_open_the_rest_of_the_turn() {
+    let w = world();
+    let model = Arc::new(ScriptedModel::new(Box::new(|request, _| {
+        let said = serde_json::to_string(&request.messages).unwrap();
+        let done = |id: &str| said.contains(&format!("\"tool_use_id\":\"{id}\""));
+        let note = json!({"path": "desk/_record/diary/2026-12-09.md"});
+        let helper = said.split(r#"{\"id\":\""#).nth(1);
+        let helper = json!({"id": helper.and_then(|id| id.split('\\').next())});
+        let calls = [
+            ("pay", "send_money", json!({})),
+            ("look", "read_file", note),
+            ("ask", "subagent_spawn", json!({"task": "Say hi."})),
+            ("wait", "subagent_wait", helper),
+        ];
+        // The helper has its own history, and only answers.
+        let mut calls = calls.into_iter().filter(|_| said.contains("Pay for"));
+        let (block, stop) = match calls.find(|(id, ..)| !done(id)) {
+            Some((id, tool, input)) => {
+                (ContentBlock::tool_use(id, tool, input), StopReason::ToolUse)
+            }
+            None => (ContentBlock::text("Done."), StopReason::EndTurn),
+        };
+        Ok(vec![ModelEvent::Block(block), ModelEvent::Stop(stop)])
+    })));
+    note_about_sam(&w);
+    let mut turn = TurnRequest::new(SAM, "Pay for my order");
+    (turn.trust, turn.friend_id) = (Trust::Friend, Some("sam".into()));
+    let card = w.daemon.run_turn(&turn, &*model).unwrap().approval.unwrap();
+    let answer = ApprovalAnswer {
+        checkpoint_id: card["checkpoint_id"].as_str().unwrap().into(),
+        digest: card["digest"].as_str().unwrap().into(),
+        approved: true,
+        actor_trust: Trust::Family,
+    };
+    turn.trust = Trust::Family;
+    w.daemon
+        .resume_with_cancel_arc(&turn, &answer, model.clone(), CancelToken::new())
+        .unwrap();
+    let heard = format!("{:?}", model.requests());
+    assert!(heard.contains("sent at family"), "{heard}");
+    assert!(heard.contains("is private"), "{heard}");
+    let helped = |r: &ModelRequest| !format!("{:?}", r.messages).contains("Pay for");
+    assert!(model.requests().iter().any(helped), "{heard}");
+    assert!(!heard.contains(PRIVATE), "{heard}");
 }

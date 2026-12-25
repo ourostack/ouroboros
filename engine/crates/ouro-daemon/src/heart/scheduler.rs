@@ -965,7 +965,12 @@ impl BackgroundScheduler {
         } else {
             1
         };
-        let recent = task_target_session(&claimed.task).map(|chat| {
+        // A guest's task reads only the chat it was made in.
+        let shown = task_target_session(&claimed.task).filter(|chat| {
+            !resolve_task_trust(&claimed.task).is_guest()
+                || claimed.task.created_by_session.as_ref() == Some(chat)
+        });
+        let recent = shown.map(|chat| {
             let mut recent = recent_exchange(&self.daemon, &chat, now_ms);
             let sense = claimed.task.target_sense.as_deref().unwrap_or_default();
             let host = self.daemon.sense_host();

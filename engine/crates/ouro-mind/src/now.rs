@@ -309,7 +309,7 @@ impl NowBoard {
                 clean(&d.id)
             ));
         }
-        if has_unkept {
+        if has_unkept && self.all_family {
             out.push(UNKEPT_NEXT.into());
         }
         out.extend(self.waiting.iter().filter(|_| self.all_family).map(|w| {

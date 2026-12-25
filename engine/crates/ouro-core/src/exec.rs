@@ -1160,7 +1160,7 @@ pub enum Trust {
     Acquaintance,
     Friend,
     /// The agent's own work, which nobody below Family began. No person has it. It acts as a
-    /// Friend does, and opens the whole workspace, which a [`Trust::is_guest`] turn can't.
+    /// Friend does, and reads the agent's private memory, which a [`Trust::is_guest`] turn can't.
     Own,
     Family,
 }
@@ -1189,7 +1189,7 @@ impl Trust {
         Self::ALL.into_iter().find(|level| level.as_str() == name)
     }
 
-    /// Whether someone below Family began the turn, so the agent's private folders are closed to it.
+    /// Whether someone below Family began the turn, so it may not read other people's words.
     pub fn is_guest(self) -> bool {
         self < Self::Own
     }
@@ -1234,6 +1234,17 @@ impl ToolContext {
         let trust = self.trust;
         Err(format!(
             "`{tool}` requires Friend or Family trust; effective trust is {trust:?}"
+        ))
+    }
+
+    /// Refuses to a guest's turn a `tool` that can answer with other people's words or the
+    /// agent's private notes.
+    pub fn needs_own(&self, tool: &str) -> Result<(), String> {
+        if !self.trust.is_guest() {
+            return Ok(());
+        }
+        Err(format!(
+            "`{tool}` can show other people's messages or your private notes, so a guest's turn can't use it. Fix: answer from this chat, its files and the workspace, or have the owner ask in their own chat."
         ))
     }
 }

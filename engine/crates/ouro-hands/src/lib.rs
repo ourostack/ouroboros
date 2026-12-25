@@ -20,7 +20,7 @@ pub mod toolset;
 pub mod vision;
 pub mod web;
 
-pub use fs::{FsTools, Place};
+pub use fs::{FsTools, Place, chat_of};
 pub use jobs::{JobError, JobManager};
 pub use patch::{FileChangeKind, PatchSummary, PatchTools, TouchedFile};
 pub use search::{

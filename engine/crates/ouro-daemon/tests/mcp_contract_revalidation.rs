@@ -410,7 +410,7 @@ fn mcp_tools(root: &Path, entries: Vec<McpServerEntry>) -> McpClientTools {
 }
 
 fn call(mcp: &McpClientTools, tool: &str, input: Value, approved: bool) -> ToolOutcome {
-    call_as(Trust::Friend, mcp, tool, input, approved)
+    call_as(Trust::Own, mcp, tool, input, approved)
 }
 
 fn call_as(
@@ -1022,7 +1022,7 @@ fn a_tool_its_server_keeps_to_family_is_refused_below_it_and_never_sent() {
     };
     assert_eq!(
         refused("mcp__mock__set_trust", json!({"friendId": "me"})),
-        "`mcp__mock__set_trust` needs Family trust, and this turn has Friend trust, so Ouro did not send it. Someone with Family trust can ask for it in their own chat with you."
+        "`mcp__mock__set_trust` needs Family trust, and this turn has Own trust, so Ouro did not send it. Someone with Family trust can ask for it in their own chat with you."
     );
     let seat = json!({"trustLevel": "family"});
     assert!(

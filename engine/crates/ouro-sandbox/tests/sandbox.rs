@@ -417,6 +417,43 @@ fn run(sb: &Sandbox, spec: &SandboxSpec, cwd: &Path, cmd: &[&str]) -> RunOutput 
     sb.run(spec, &cmd, &CancelToken::default(), None).unwrap()
 }
 
+#[cfg(unix)]
+#[test]
+fn real_host_makes_and_moves_only_plain_files_when_told_to() {
+    let dir = tempfile::tempdir().unwrap();
+    let (work, secret) = (dir.path().join("work"), dir.path().join("secret"));
+    for made in [&work.join("holder"), &secret] {
+        std::fs::create_dir_all(made).unwrap();
+    }
+    std::fs::write(secret.join("s.txt"), "secret").unwrap();
+    std::os::unix::fs::symlink(&secret, work.join("holder/old")).unwrap();
+    let mut spec = SandboxSpec::locked_down("plain").writes(&work);
+    let hard = format!("ln '{}/s.txt' hard; test ! -e hard", secret.display());
+    let commands = [
+        "ln -s ../secret new",
+        "mkfifo pipe",
+        "cp -R holder c$$ && test -L c$$/old",
+        "mv holder/old moved",
+    ];
+    // Strict first: the loose pass moves the old link.
+    for plain in [true, false] {
+        spec.plain_files = plain;
+        let Some(sb) = real(&spec) else { return };
+        let ok = |command: &str| {
+            let out = run(&sb, &spec, &work, &["sh", "-c", command]);
+            (out.exit_code == Some(0), out)
+        };
+        for command in ["echo hi > a && mv a b && cat b", hard.as_str()] {
+            let (done, out) = ok(command);
+            assert!(done, "{command}: {out:?}");
+        }
+        for command in commands {
+            let (done, out) = ok(command);
+            assert_eq!(done, !plain, "{command}: {out:?}");
+        }
+    }
+}
+
 #[test]
 fn real_host_confines_reads_and_writes() {
     let work = tempfile::tempdir().unwrap();

@@ -159,16 +159,14 @@ fn recall_memory_tool_indexes_ranks_redacts_secrets_and_enforces_trust() {
         )
         .unwrap();
 
-    // Friend trust executes recall_memory cleanly, returns ranked hits, and redacts vault secrets.
-    let turn = d
-        .run_turn(
-            &TurnRequest::new(
-                "cli:mem",
-                r#"/tool recall_memory {"query":"FTS5 BM25 recall?","limit":5}"#,
-            ),
-            &SyntheticModel,
-        )
-        .unwrap();
+    // The agent's own work runs recall_memory, gets ranked hits, and has vault secrets redacted.
+    let own = |ask: &str| {
+        let mut turn = TurnRequest::new("cli:mem", ask);
+        turn.trust = Trust::Own;
+        turn
+    };
+    let ask = own(r#"/tool recall_memory {"query":"FTS5 BM25 recall?","limit":5}"#);
+    let turn = d.run_turn(&ask, &SyntheticModel).unwrap();
     assert_eq!(turn.status, "completed");
     let (raw, is_err) = last_tool_result_for_session(&root, "cli_mem");
     assert!(!is_err, "{raw}");
@@ -192,14 +190,8 @@ fn recall_memory_tool_indexes_ranks_redacts_secrets_and_enforces_trust() {
 
     // Kinds filtering restricts results cleanly.
     clock.advance(10);
-    d.run_turn(
-        &TurnRequest::new(
-            "cli:mem",
-            r#"/tool recall_memory {"query":"no emojis","kinds":["friends"],"limit":5}"#,
-        ),
-        &SyntheticModel,
-    )
-    .unwrap();
+    let ask = own(r#"/tool recall_memory {"query":"no emojis","kinds":["friends"],"limit":5}"#);
+    d.run_turn(&ask, &SyntheticModel).unwrap();
     let (f_raw, f_err) = last_tool_result_for_session(&root, "cli_mem");
     assert!(!f_err, "{f_raw}");
     let f_parsed: Value = serde_json::from_str(&f_raw).unwrap();
@@ -208,16 +200,14 @@ fn recall_memory_tool_indexes_ranks_redacts_secrets_and_enforces_trust() {
     assert_eq!(f_hits[0]["kind"], "friends");
     assert_eq!(f_hits[0]["id"], "ari");
 
-    // Stranger trust is denied.
-    clock.advance(10);
-    let mut low = TurnRequest::new("stranger:mem", r#"/tool recall_memory {"query":"FTS5"}"#);
-    low.trust = Trust::Stranger;
-    let denied = d.run_turn(&low, &SyntheticModel).unwrap();
-    assert!(
-        denied.text.contains("Friend or Family trust"),
-        "{}",
-        denied.text
-    );
+    // Everyone below that is refused.
+    for trust in [Trust::Stranger, Trust::Friend] {
+        clock.advance(10);
+        let mut low = own(r#"/tool recall_memory {"query":"FTS5"}"#);
+        low.trust = trust;
+        let denied = d.run_turn(&low, &SyntheticModel).unwrap().text;
+        assert!(denied.contains("can show other people's"), "{denied}");
+    }
 }
 
 #[test]

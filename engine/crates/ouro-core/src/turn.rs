@@ -81,6 +81,8 @@ pub struct TurnConfig {
     pub thinking: Option<ThinkingConfig>,
     pub effort: Option<Effort>,
     pub trust: Trust,
+    /// Who approved the call this turn resumes with. Only that call runs with their trust.
+    pub approver: Option<Trust>,
     pub approval_ttl_ms: u64,
     /// Renewable lease duration for an in-flight [`ApprovalStage::Executing`] claim.
     pub execution_lease_ms: u64,
@@ -150,6 +152,7 @@ impl TurnConfig {
             thinking: None,
             effort: None,
             trust: Trust::Friend,
+            approver: None,
             approval_ttl_ms: 15 * 60 * 1000,
             execution_lease_ms: DEFAULT_EXECUTION_LEASE_MS,
             subagent_depth: 0,
@@ -971,6 +974,12 @@ pub fn resume_turn_durable_with_liveness(
     };
     let mut checkpoint = stored.checkpoint;
     let mut generation = stored.generation;
+    // Approving one call lends the rest of the turn nothing: it goes on with the asker's trust at most.
+    let cfg = &TurnConfig {
+        trust: cfg.trust.min(checkpoint.asker_trust),
+        approver: Some(answer.actor_trust),
+        ..cfg.clone()
+    };
     let now_ms = deps.clock.now_ms();
     if checkpoint.stage.is_expiring()
         || (checkpoint.stage.is_pending() && now_ms >= checkpoint.expires_at_ms)
@@ -6455,6 +6464,8 @@ fn execute_group(
                 }
                 let ctx = ToolContext {
                     approved: *approved,
+                    trust: (cfg.approver.filter(|_| *approved))
+                        .map_or(cfg.trust, |a| a.max(cfg.trust)),
                     action_key: cfg
                         .cause
                         .as_ref()
@@ -6860,6 +6871,7 @@ fn process_calls(
             i,
             results.clone(),
         );
+        cp.asker_trust = cfg.trust;
         cp.assistant_message = assistant_message.cloned();
         cp.read_notes = deps.cancel.steer_notes().read;
         cp.assistant_message_id = assistant_message_id

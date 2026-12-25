@@ -463,7 +463,12 @@ fn check_relaunched_watch(w: World, trust: Trust) {
         assert_ne!(restarted.job_id, previous);
         let job = check(&reopened, &restarted.job_id, expected);
         assert_eq!(job.machine_id, original.machine_id);
-        assert_eq!(job.sandbox_profile, original.sandbox_profile);
+        // Named for the chat it runs for, which is its own once its creator is lost.
+        let same_chat = job.sandbox_profile == original.sandbox_profile;
+        assert_eq!(same_chat, expected == starter || !trust.is_guest());
+        let backend =
+            |job: &ouro_arc::JobRecord| job.sandbox_profile.split(':').next().map(str::to_owned);
+        assert_eq!(backend(&job), backend(&original));
         job
     };
     let mut job = relaunch(&first, starter);
