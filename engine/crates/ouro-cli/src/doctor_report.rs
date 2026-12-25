@@ -370,7 +370,8 @@ fn vault_unlock_custody(
     );
     if let Some(sealed) = newest_escrow {
         // A copy sealed before the local unlock last changed may be a secret the vault no longer takes.
-        if local_file.is_none_or(|local| sealed >= local) {
+        // The keychain's has no date, and the file beside it is only a copy v2 made.
+        if in_keychain || local_file.is_none_or(|local| sealed >= local) {
             return None;
         }
         return Some(Diagnostic::new(
@@ -407,7 +408,7 @@ fn vault_unlock_custody(
             ),
             RepairActor::AgentRunnable,
             format!(
-                "`ouro vault unlock --agent {word} --store sealed-file` keeps a copy that survives a keychain swap; then {escrow}"
+                "`ouro-v2 doctor --probe` opens the vault, which makes a copy that survives a keychain swap; then {escrow}"
             ),
         )
     })
@@ -2016,10 +2017,11 @@ mod tests {
             found.message
         );
         assert!(!found.message.contains("Mac password") && !found.repair.contains("Mac password"));
+        assert!(found.repair.contains("ouro-v2 doctor --probe"));
         assert!(
             found
                 .repair
-                .contains("ouro vault unlock --agent 'my slugger' --store sealed-file")
+                .contains("ouro vault escrow --agent 'my slugger'")
         );
         assert_eq!(
             *asked.borrow(),
@@ -2061,11 +2063,23 @@ mod tests {
             &slugger_vault(),
             Some(home.path()),
             &bundle,
-            &|_| true,
+            &|_| false,
         )
         .unwrap();
         assert_eq!(stale.code, "custody_vault_unlock_escrow_stale");
         assert!(stale.repair.contains("ouro vault escrow --agent slugger"));
+
+        // With the unlock in the keychain, the newer file is only the copy v2 made of it.
+        assert!(
+            vault_unlock_custody(
+                "slugger",
+                &slugger_vault(),
+                Some(home.path()),
+                &bundle,
+                &|_| true
+            )
+            .is_none()
+        );
 
         std::fs::write(escrow.join("ouroboros.json"), "{}").unwrap();
         assert!(
@@ -2074,7 +2088,7 @@ mod tests {
                 &slugger_vault(),
                 Some(home.path()),
                 &bundle,
-                &|_| true
+                &|_| false
             )
             .is_none()
         );

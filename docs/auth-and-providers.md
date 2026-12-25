@@ -526,6 +526,10 @@ A headless appliance can choose that fallback once for the whole machine: set `O
 
 Hatch, `ouro vault create`, `ouro vault replace` and `ouro vault recover` resolve the local unlock store before they create a vault account. On a machine with no usable store they stop with the store guidance and create nothing, so no orphaned vault account blocks the next attempt with "user already exists".
 
+### The vault unlock on macOS, when the keychain is set aside
+
+macOS can set the login keychain aside at a restart and start an empty one, which takes the saved vault unlock with it. So each time `ouro-v2` opens the vault with an unlock from the keychain, it keeps a copy as a `sealed-file`, encrypted to this machine as above, and opens the vault with that copy when the keychain has none. Nobody has to type the unlock again. A store named by `OURO_VAULT_UNLOCK_STORE` stays the only one. To forget the unlock on this Mac, delete both the keychain item and the file in `~/.ouro-cli/vault-unlock-sealed`.
+
 ### GitHub Copilot on v2, when the keychain loses it
 
 `ouro-v2` keeps the Copilot credential in the OS keychain (service `ouroboros-v2.<agent>`, account `providers/github-copilot`). When that copy is gone, say after a keychain reset, it opens the agent's vault instead, for an agent in `~/AgentBundles/<agent>.ouro` whose `agent.json` names a vault. It uses the unlock this machine has saved for that vault, in whichever local store holds it, reads `providers/github-copilot`, keeps the credential in memory and puts it back in the keychain, so the next start doesn't need the vault. On Windows v2 has no keychain to put it back in, so every start reads the vault. No person has to sign in again as long as the vault holds the item and this machine can still unlock the vault. v2 does this itself on macOS, Linux and Windows, so the machine needs no `ouro` or Node.js for it.

@@ -1,0 +1,1 @@
+On a Mac, an ouro-v2 agent now keeps a second copy of its vault unlock, encrypted to that Mac. When macOS sets the login keychain aside at a restart, the agent still opens its vault and gets its GitHub Copilot credential and A2A key back by itself. Before, a person had to type the unlock again.
