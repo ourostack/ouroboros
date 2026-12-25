@@ -187,68 +187,100 @@ fn an_agent_with_no_vault_is_told_only_that_its_key_is_missing() {
     assert!(KeyVault::of(dir.path()).is_none());
 }
 
-/// The real binary, with its key sealed to the machine as the live agents keep theirs.
+/// The real binary on one machine, whose home is `home`.
 #[cfg(target_os = "linux")]
-#[test]
-fn the_sense_saves_its_key_on_start_and_gets_it_back_after_losing_it() {
-    use std::io::{BufRead, BufReader};
-    use std::os::unix::fs::PermissionsExt;
-    use std::process::{Child, Command, Stdio};
+struct Machine {
+    home: tempfile::TempDir,
+    _daemon: std::os::unix::net::UnixListener,
+}
 
-    struct Running(Child);
-    impl Drop for Running {
-        fn drop(&mut self) {
-            let _ = self.0.kill();
-            let _ = self.0.wait();
+#[cfg(target_os = "linux")]
+impl Machine {
+    /// A machine with alice's bundle, and neither her key nor the vault's unlock.
+    fn new(server: &StandIn) -> Self {
+        let home = tempfile::tempdir().unwrap();
+        let bundle = home.path().join("AgentBundles/alice.ouro");
+        let config = serde_json::json!({"email": "alice@ouro.bot", "serverUrl": server.url});
+        let config = serde_json::json!({ "vault": config }).to_string();
+        std::fs::create_dir_all(bundle.join("state")).unwrap();
+        std::fs::write(bundle.join("agent.json"), config).unwrap();
+        std::fs::write(home.path().join("token"), "synthetic-token").unwrap();
+        let _daemon =
+            std::os::unix::net::UnixListener::bind(bundle.join("state/sense.sock")).unwrap();
+        Self { home, _daemon }
+    }
+
+    /// The same with the key, sealed to the machine as the live agents keep theirs, and the unlock.
+    fn with_key(server: &StandIn) -> Self {
+        let this = Self::new(server);
+        let keys = this.sealed_keys();
+        std::fs::create_dir_all(&keys).unwrap();
+        let private = std::os::unix::fs::PermissionsExt::from_mode(0o700);
+        std::fs::set_permissions(&keys, private).unwrap();
+        SealedKeyStore::with_machine_id(
+            keys,
+            Box::new(|source| {
+                (source == "machine-id")
+                    .then(|| std::fs::read_to_string("/etc/machine-id").ok())
+                    .flatten()
+            }),
+        )
+        .store_seed("alice", &SEED)
+        .unwrap();
+        vault(server, this.home.path());
+        this
+    }
+
+    fn sealed_keys(&self) -> std::path::PathBuf {
+        self.home
+            .path()
+            .join(".ouro-cli/a2a/identities/alice.identity")
+    }
+
+    fn bundle(&self) -> std::path::PathBuf {
+        self.home.path().join("AgentBundles/alice.ouro")
+    }
+
+    /// The binary, told where keys go on a runner, which has no keychain.
+    fn command(&self, args: &[&str]) -> std::process::Command {
+        let mut c = std::process::Command::new(env!("CARGO_BIN_EXE_sense-a2a"));
+        c.env("HOME", self.home.path()).args(args);
+        if !self.sealed_keys().exists() {
+            c.arg("--plaintext-key-dir")
+                .arg(self.home.path().join("keys"));
         }
+        c
     }
 
-    let home = tempfile::tempdir().unwrap();
-    let server = server();
-    let bundle = home.path().join("AgentBundles/alice.ouro");
-    let keys = home.path().join(".ouro-cli/a2a/identities/alice.identity");
-    for dir in [&bundle.join("state"), &keys] {
-        std::fs::create_dir_all(dir).unwrap();
+    fn replace_lost_key(&self) -> std::process::Output {
+        let mut c = self.command(&["identity", "--agent-name", "alice"]);
+        c.arg("--replace-lost-key").arg(self.bundle());
+        c.output().unwrap()
     }
-    std::fs::set_permissions(&keys, std::fs::Permissions::from_mode(0o700)).unwrap();
-    SealedKeyStore::with_machine_id(
-        keys.clone(),
-        Box::new(|source| {
-            (source == "machine-id")
-                .then(|| std::fs::read_to_string("/etc/machine-id").ok())
-                .flatten()
-        }),
-    )
-    .store_seed("alice", &SEED)
-    .unwrap();
-    std::fs::write(
-        bundle.join("agent.json"),
-        serde_json::json!({"vault": {"email": "alice@ouro.bot", "serverUrl": server.url}})
-            .to_string(),
-    )
-    .unwrap();
-    vault(&server, home.path());
-    let socket = bundle.join("state/sense.sock");
-    let _daemon = std::os::unix::net::UnixListener::bind(&socket).unwrap();
-    let token = home.path().join("token");
-    std::fs::write(&token, "synthetic-token").unwrap();
 
-    // Runs the sense until it says `until` on stderr, then stops it.
-    let run = |until: &str| {
+    /// Runs the sense until it says `until` on stderr and `done` holds, then stops it.
+    fn run(&self, until: &str, done: impl Fn() -> bool) -> String {
+        use std::io::{BufRead, BufReader};
+        struct Running(std::process::Child);
+        impl Drop for Running {
+            fn drop(&mut self) {
+                let _ = self.0.kill();
+                let _ = self.0.wait();
+            }
+        }
+        let (home, state) = (self.home.path(), self.bundle().join("state"));
         let mut sense = Running(
-            Command::new(env!("CARGO_BIN_EXE_sense-a2a"))
-                .env("HOME", home.path())
-                .args(["--agent-name", "alice", "--listen", "127.0.0.1:0"])
+            self.command(&["--agent-name", "alice", "--listen", "127.0.0.1:0"])
                 .args(["--public-url", "http://127.0.0.1:1/"])
                 .arg("--sense-socket")
-                .arg(&socket)
+                .arg(state.join("sense.sock"))
                 .arg("--token-file")
-                .arg(&token)
+                .arg(home.join("token"))
                 .arg("--seen-dir")
-                .arg(home.path().join("seen"))
+                .arg(home.join("seen"))
                 .arg("--state-dir")
-                .arg(bundle.join("state"))
-                .stderr(Stdio::piped())
+                .arg(&state)
+                .stderr(std::process::Stdio::piped())
                 .spawn()
                 .unwrap(),
         );
@@ -257,11 +289,22 @@ fn the_sense_saves_its_key_on_start_and_gets_it_back_after_losing_it() {
             said.push_str(&line.unwrap());
             said.push('\n');
             if said.contains(until) {
+                crate::relay::until("what the sense should do", &done);
                 return said;
             }
         }
         panic!("it stopped before saying {until:?}:\n{said}");
-    };
+    }
+}
+
+/// The real binary, with its key sealed to the machine as the live agents keep theirs.
+#[cfg(target_os = "linux")]
+#[test]
+fn the_sense_saves_its_key_on_start_and_gets_it_back_after_losing_it() {
+    let server = server();
+    let alice = Machine::with_key(&server);
+    let (bundle, keys) = (alice.bundle(), alice.sealed_keys());
+    let run = |until: &str| alice.run(until, || true);
     let published = || std::fs::read_to_string(bundle.join("a2a/public-identity.json")).unwrap();
     let lose_the_key = || {
         for file in std::fs::read_dir(&keys).unwrap() {
@@ -286,4 +329,73 @@ fn the_sense_saves_its_key_on_start_and_gets_it_back_after_losing_it() {
     run("came back from the agent's vault");
     assert_eq!(published(), known);
     assert_ne!(std::fs::read_dir(&keys).unwrap().count(), 0);
+}
+
+/// A rehearsal of losing the whole machine. The bundle is cloned to a new one, which has neither
+/// the key nor the vault's unlock, and the friend knows only the old DID.
+#[cfg(target_os = "linux")]
+#[test]
+fn an_agent_whose_machine_is_gone_comes_back_with_a_new_did_its_friends_accept() {
+    let server = server();
+    let first = Machine::with_key(&server);
+    first.run("identity_vault_copy", || true);
+    let public = "a2a/public-identity.json";
+    let old = did(&SEED);
+
+    let bob = crate::handoff::Friend::of(&old);
+    let second = Machine::new(&server);
+    let bundle = second.bundle();
+    std::fs::create_dir_all(bundle.join("a2a")).unwrap();
+    std::fs::copy(first.bundle().join(public), bundle.join(public)).unwrap();
+    drop(first);
+    let peers = serde_json::json!({"peers": [{"did": bob.did, "url": bob.url}]});
+    let peers_file = sense_a2a::peers_file_in(&bundle.join("state"));
+    std::fs::create_dir_all(peers_file.parent().unwrap()).unwrap();
+    std::fs::write(peers_file, peers.to_string()).unwrap();
+
+    let said = second.run("Trying again in a minute", || true);
+    assert!(said.contains("--replace-lost-key"), "{said}");
+    let out = second.replace_lost_key();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let new = sense_a2a::published_own_did(&bundle.join("state")).unwrap();
+    assert_ne!(new, old);
+    assert!(
+        !second.replace_lost_key().status.success(),
+        "the new key isn't lost"
+    );
+
+    // The vault is still locked here: it waits, and the friend holds the old DID.
+    let said = second.run("Trying again in a minute", || true);
+    assert!(said.contains("lead them to"), "{said}");
+    assert!(bob.knows_only(&old));
+
+    // The unlock is back, as from a buddy's copy sealed to the new DID.
+    vault(&server, second.home.path());
+    second.run("so peers follow", || bob.knows_only(&new));
+    let published = std::fs::read_to_string(bundle.join(public)).unwrap();
+    assert!(!published.contains(&old), "{published}");
+
+    // Once is enough.
+    let said = second.run("identity_vault_copy", || true);
+    assert!(!said.contains("so peers follow"), "{said}");
+    let handoffs = sense_a2a::handoff::own_handoffs(&bundle).unwrap();
+    assert_eq!(handoffs.len(), 1);
+}
+
+/// A vault that opens and never had the old key can't help, so the agent doesn't wait for it.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_new_key_starts_even_when_the_vault_never_had_the_old_one() {
+    let server = server();
+    let alice = Machine::new(&server);
+    let bundle = alice.bundle();
+    vault(&server, alice.home.path());
+    sense_a2a::publish_own_did(&bundle.join("state"), &did(&SEED)).unwrap();
+    assert!(alice.replace_lost_key().status.success());
+    let said = alice.run("identity_vault_copy", || true);
+    assert!(said.contains("re-link each of them"), "{said}");
 }

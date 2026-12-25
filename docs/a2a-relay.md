@@ -68,6 +68,16 @@ Afterwards the old DID still works as an address: a task, a watch or a message a
 
 **If someone else has the old key,** they can sign a handoff to a key of their own. A peer that already followed the real change ignores it. A peer that hears the thief first follows the thief, and then refuses the real agent, because signatures can't tell the two apart. To put it right, whoever owns that peer asks the agent's owner for the real DID, by some way other than A2A, puts it in place of the thief's everywhere in the friend record (`friends/<id>.json`) and in the peers file, then restarts the A2A sense. The thief's handoff no longer moves anything after that.
 
+## When a v2 agent's machine is gone
+
+On a new machine the agent has its bundle, but not its key. When its vault opens there, the old key comes back from it and nothing changes for its peers. When the vault doesn't open because its unlock is gone too, a [buddy](auth-and-providers.md) that keeps the unlock can only seal it to a key the agent has:
+
+1. `sense-a2a identity --agent-name <agent> --replace-lost-key <bundle>` gives the agent a new key and publishes the new DID. The bundle keeps the old DID as `lostDid`. It refuses while this machine still has a key.
+2. The buddy runs `ouro vault escrow --agent <buddy>`, then the agent runs `ouro vault unlock --agent <agent> --from-escrow <buddy>`.
+3. The agent's A2A sense tries the vault each minute. Once it opens, the old key from the vault signs the handoff, and peers follow as above. An agent on a relay joins it again with a new invite.
+
+A vault that opens but has no copy of the old key can't help: the sense says so and starts, and each peer has to be linked again.
+
 ## How much a peer is trusted (v2)
 
 A peer's turn runs at the trust level in its friend record when the peer's DID is in the A2A sense's peers file (`<state>/senses/a2a/peers.json`, or `--peers-file`). A signed message from any other DID runs at Friend at most, whatever its friend record says.

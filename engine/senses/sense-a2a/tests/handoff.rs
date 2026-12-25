@@ -340,6 +340,46 @@ fn arrived(host: &MockHost, count: usize) -> Vec<String> {
     senders
 }
 
+/// A running agent that trusts one peer, for a test that runs the peer as a real process.
+#[cfg(target_os = "linux")]
+pub(crate) struct Friend {
+    pub(crate) did: String,
+    pub(crate) url: String,
+    bundle: Bundle,
+    sense: Option<A2ASense>,
+    _host: MockHost,
+}
+
+#[cfg(target_os = "linux")]
+impl Friend {
+    pub(crate) fn of(did: &str) -> Self {
+        let [me] = ids();
+        let bundle = Bundle::new(did, "family");
+        let cfg = knowing(&bundle, did, "http://127.0.0.1:1");
+        let (_host, sense) = start(cfg, &me, &Arc::default());
+        Self {
+            did: me.did.clone(),
+            url: url_of(&sense),
+            bundle,
+            sense: Some(sense),
+            _host,
+        }
+    }
+
+    pub(crate) fn knows_only(&self, did: &str) -> bool {
+        self.bundle.holds(did)
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for Friend {
+    fn drop(&mut self) {
+        if let Some(sense) = self.sense.take() {
+            sense.stop();
+        }
+    }
+}
+
 /// Two v2 agents over HTTP: one changed its key, and its next message reaches the other as itself.
 #[test]
 fn a_message_sent_after_a_key_change_brings_the_handoff() {

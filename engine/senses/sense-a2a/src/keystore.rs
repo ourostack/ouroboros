@@ -97,7 +97,7 @@ pub enum KeyStoreError {
         did: String,
     },
     #[error(
-        "the key for {did} is missing: {store} has none for `{identity_id}`. No new key was made, because every peer that knows {did} would refuse it. Put the key back with: sense-a2a identity --identity-id {identity_id} --move-key-file <a copy of the key, from the agent's vault or from another machine that runs this agent>. If it is gone for good, delete a2a/public-identity.json in the agent's bundle to start a new identity, then re-link each peer"
+        "the key for {did} is missing: {store} has none for `{identity_id}`. No new key was made, because every peer that knows {did} would refuse it. Put the key back with: sense-a2a identity --identity-id {identity_id} --move-key-file <a copy of the key, from the agent's vault or from another machine that runs this agent>. If the agent's vault doesn't open here either, give the agent a new key: sense-a2a identity --identity-id {identity_id} --replace-lost-key <the agent's bundle>. Its peers follow it to the new DID once the vault opens"
     )]
     KnownKeyMissing {
         did: String,
