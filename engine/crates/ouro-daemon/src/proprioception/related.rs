@@ -235,6 +235,10 @@ pub(super) fn quote(line: &str, people: &[String]) -> Option<String> {
 impl Page {
     pub(super) fn read(dir: &Path) -> Option<Self> {
         let raw = std::fs::read_to_string(dir.join("task.md")).ok()?;
+        Self::parse(&raw)
+    }
+
+    pub(super) fn parse(raw: &str) -> Option<Self> {
         let (front, body) = raw
             .strip_prefix("---\n")
             .and_then(|rest| rest.split_once("\n---\n"))?;
@@ -286,12 +290,27 @@ fn closed(status: &str) -> bool {
     matches!(status, "done" | "cancelled")
 }
 
+#[cfg(test)]
+std::thread_local! {
+    pub(super) static PLAIN_BYTES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// `text` as its bare words, so that a quote is found however it was wrapped or escaped.
 pub(super) fn plain(text: &str) -> String {
-    let mut out = String::from(" ");
+    #[cfg(test)]
+    PLAIN_BYTES.set(PLAIN_BYTES.get() + text.len());
+
+    let mut out = String::with_capacity(text.len() + 2);
+    out.push(' ');
     for word in text.split(|c: char| !c.is_alphanumeric()) {
         if !word.is_empty() {
-            out.push_str(&word.to_lowercase());
+            if word.is_ascii() {
+                let start = out.len();
+                out.push_str(word);
+                out[start..].make_ascii_lowercase();
+            } else {
+                out.push_str(&word.to_lowercase());
+            }
             out.push(' ');
         }
     }
