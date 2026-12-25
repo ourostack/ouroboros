@@ -1,0 +1,1 @@
+- On v2, `ouro restart` restarts a daemon that no LaunchAgent runs even while it runs a turn, the caller's own included, and says so: the new daemon goes on with the turns from their last saved step. It used to refuse until the daemon was idle. It also checks first that this build runs and can load the agent, and stops nothing if not.
