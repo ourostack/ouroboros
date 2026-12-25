@@ -593,6 +593,19 @@ fn a_turn_retries_a_failed_connection() {
 }
 
 #[test]
+fn a_probe_retries_a_slow_response() {
+    let x = harness(RetryPolicy::default());
+    x.transport
+        .push_error(ouro_providers::TransportError::Timeout(
+            "slow response".into(),
+        ))
+        .push(FakeResponse::sse(&ok_stream("answered")));
+    let ev = events(&x.exec.for_probe(), &req("claude-opus-4-7"));
+    assert_eq!(text_of(&ev), "answered");
+    assert_eq!(x.sleeper.waits().len(), 1);
+}
+
+#[test]
 fn retrying_executor_never_spends_a_retry_on_auth_overflow_or_quota() {
     for (status, body, check) in [
         (
