@@ -923,7 +923,7 @@ describe("actual Teams feedback adapter and leased pipeline", () => {
 
 // A message a dead process admitted but never answered is answered by the next process, or recorded as failed when
 // part of its reply already went out or its tries are used up. A reply that went out is never sent again.
-describe("Teams messages whose turn never finished", () => {
+describe("Teams messages whose turn never finished", { timeout: 20_000 }, () => {
   const sessionFile = () => path.join(state.root, "sessions", "owner", "private-chat.json")
 
   /** The state a process leaves when it dies mid-turn: the admission, and a journal entry with one attempt counted. */
@@ -946,6 +946,9 @@ describe("Teams messages whose turn never finished", () => {
     options.after?.(journal, receiptId)
     return receiptId
   }
+
+  /** Waits for work nothing here can await, such as a replay after a restart. A busy CI machine needs more than vitest's default second. */
+  const eventually = (check: () => void) => vi.waitFor(check, { timeout: 15_000 })
 
   async function restart(): Promise<void> {
     vi.resetModules()
@@ -990,7 +993,7 @@ describe("Teams messages whose turn never finished", () => {
       return { outcome: "settled" }
     })
     await restart()
-    await vi.waitFor(() => expect(readInboundOutcome(state.root, "teams", id)).toMatchObject({ outcome: "answered", attempts: 2 }))
+    await eventually(() => expect(readInboundOutcome(state.root, "teams", id)).toMatchObject({ outcome: "answered", attempts: 2 }))
     expect(state.run).toHaveBeenCalledTimes(1)
     expect(state.run.mock.calls[0][4].toolContext.currentUserMessage).toBe(body.text)
     expect(state.sdkAcceptances).toEqual([expect.objectContaining({ conversationId: "private-chat" })])
@@ -1007,7 +1010,7 @@ describe("Teams messages whose turn never finished", () => {
       journal.markSpoke(inbound, turnSpoke("speak", "Working on it.", null, Date.parse("2026-11-22T10:00:00.000Z")))
     } })
     await restart()
-    await vi.waitFor(() => expect(readInboundOutcome(state.root, "teams", id)).toMatchObject({
+    await eventually(() => expect(readInboundOutcome(state.root, "teams", id)).toMatchObject({
       outcome: "failed", detail: "the turn stopped after 1 send (speak at 2026-11-22T10:00:00.000Z) went out, so it is not run again",
     }))
     expect(state.run).not.toHaveBeenCalled()
@@ -1024,7 +1027,7 @@ describe("Teams messages whose turn never finished", () => {
       journal.beginAttempt(inbound)
     } })
     await restart()
-    await vi.waitFor(() => expect(readInboundOutcome(state.root, "teams", id)).toMatchObject({
+    await eventually(() => expect(readInboundOutcome(state.root, "teams", id)).toMatchObject({
       outcome: "failed", attempts: 3, detail: "the turn did not finish in 3 attempts",
     }))
     expect(state.run).not.toHaveBeenCalled()
@@ -1040,7 +1043,7 @@ describe("Teams messages whose turn never finished", () => {
     fs.chmodSync(outcomes, 0o500)
     try {
       await restart()
-      await vi.waitFor(() => expect(state.requestEvents).toContainEqual(expect.objectContaining({
+      await eventually(() => expect(state.requestEvents).toContainEqual(expect.objectContaining({
         level: "error", event: "senses.teams_inbound_replay_failed", meta: expect.objectContaining({ label: "primary" }),
       })))
     } finally { fs.chmodSync(outcomes, 0o700) }
@@ -1082,7 +1085,7 @@ describe("Teams messages whose turn never finished", () => {
     } finally { await held.release() }
     expect(state.run).not.toHaveBeenCalled()
     expect(outcomeFiles()).toEqual([expect.objectContaining({ outcome: "failed", detail: "the conversation was busy finishing another turn" })])
-  }, 20_000)
+  })
 
   it("notes a tool that messages a person before it runs, so a crash after it is never replayed", async () => {
     let during: unknown
@@ -1180,7 +1183,7 @@ describe("Teams messages whose turn never finished", () => {
       return { outcome: "settled" }
     })
     await restart()
-    await vi.waitFor(() => expect(readInboundOutcome(state.root, "teams", cliOnly)).toMatchObject({ outcome: "answered" }))
+    await eventually(() => expect(readInboundOutcome(state.root, "teams", cliOnly)).toMatchObject({ outcome: "answered" }))
     expect(readInboundOutcome(state.root, "teams", path)).toMatchObject({ outcome: "answered" })
     expect(state.run).toHaveBeenCalledTimes(2)
   })
@@ -1206,7 +1209,7 @@ describe("Teams messages whose turn never finished", () => {
   it("records a command a dead process left as failed instead of running it as an ordinary turn", async () => {
     const id = await leaveUnfinishedTurn(sdkActivity("/new"))
     await restart()
-    await vi.waitFor(() => expect(readInboundOutcome(state.root, "teams", id)).toMatchObject({
+    await eventually(() => expect(readInboundOutcome(state.root, "teams", id)).toMatchObject({
       outcome: "failed", detail: "a command is not run again after a restart",
     }))
     expect(state.run).not.toHaveBeenCalled()
@@ -1246,7 +1249,7 @@ describe("Teams messages whose turn never finished", () => {
     openTeamsInboundJournal(state.root).settle(id, "answered", "answered elsewhere")
     release.resolve()
     await running
-    await vi.waitFor(() => expect(outcomeFiles()).toHaveLength(2))
+    await eventually(() => expect(outcomeFiles()).toHaveLength(2))
     expect(state.run).toHaveBeenCalledTimes(1)
     expect(readInboundOutcome(state.root, "teams", id)).toMatchObject({ outcome: "answered", detail: "answered elsewhere" })
   })
@@ -1257,12 +1260,12 @@ describe("Teams messages whose turn never finished", () => {
     const held = await acquireSessionTurnLease(sessionFile())
     try {
       await restart()
-      await vi.waitFor(() => expect(state.requestEvents).toContainEqual(expect.objectContaining({ event: "senses.teams_inbound_replay_deferred" })), { timeout: 15_000 })
+      await eventually(() => expect(state.requestEvents).toContainEqual(expect.objectContaining({ event: "senses.teams_inbound_replay_deferred" })))
     } finally { await held.release() }
     expect(state.run).not.toHaveBeenCalled()
     expect(state.sdkAcceptances).toEqual([])
     expect(openTeamsInboundJournal(state.root).get(id)).toMatchObject({ attempts: 1, spoke: false })
-  }, 20_000)
+  })
 
   it("notes a sign-in before it can send the person a card", async () => {
     let during: unknown
