@@ -178,10 +178,18 @@ export function githubTarballName(version: string): string {
   return `ouro.bot-cli-${version}.tgz`
 }
 
-/** npm lists a version before it serves its tarball: ETARGET, or a 404 on that tarball's URL. */
-export function isTarballNotServedYet(output: string): boolean {
+/** npm lists a version before it serves its tarball: ETARGET, or a 404 on that release's download. */
+export function isTarballNotServedYet(output: string, version: string, githubUrl?: string): boolean {
   const text = stripVTControlCharacters(output)
-  return /\bETARGET\b/.test(text) || (/\bE404\b/.test(text) && /\.tgz\b/.test(text))
+  const code = /\bnpm (?:error|ERR!) code (\S+)/.exec(text)?.[1] ?? /\b(ETARGET|E404)\b/.exec(text)?.[1]
+  if (code !== "E404") return code === "ETARGET"
+
+  // Warnings can name unrelated tarballs. Only the URL of the failed GET identifies what was missing.
+  const request = /(?:^|\| )npm (?:error|ERR!) 404 (?:Not Found - )?GET (https?:\/\/[^\s?#]+)/im.exec(text)?.[1]
+  if (!request) return false
+  if (githubUrl) return request === githubUrl
+  const url = request.replace(/%40/g, "@").replace(/%2f/gi, "/")
+  return url.endsWith(`/${CLI_PACKAGE}/-/cli-${version}.tgz`)
 }
 
 interface InstallFailure {
@@ -528,7 +536,8 @@ export async function installRelease(
     } catch (error) {
       const text = message(error)
       // npm often names the missing tarball only in a line the diagnostic drops.
-      failures.push({ notServedYet: isTarballNotServedYet(text), detail: `${source}: ${failureTail(text)}` })
+      const notServedYet = isTarballNotServedYet(text, version, source === "github" ? github?.tarballUrl : undefined)
+      failures.push({ notServedYet, detail: `${source}: ${failureTail(text)}` })
     } finally {
       fs.rmSync(folder, { recursive: true, force: true })
       fs.rmSync(downloads, { recursive: true, force: true })

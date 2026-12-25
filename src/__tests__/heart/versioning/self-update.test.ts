@@ -260,6 +260,15 @@ describe("runSelfUpdate", () => {
     "npm error The operation was rejected by your operating system.",
     "npm error A complete log of this run can be found in: /tmp/npm-debug.log",
   ].join("\n")
+  const metadata404 = [
+    "npm warn tarball tarball data for other@https://mirror.test/other/-/other-1.0.0.tgz seems to be corrupted. Trying again.",
+    "npm error code E404",
+    "npm error 404 Not Found - GET https://registry.npmjs.org/@ouro.bot%2fcli - Not found",
+    "npm error 404 '@ouro.bot/cli@0.1.0-alpha.896' is not in this registry.",
+    "npm error 404 Note that you can also install from a",
+    "npm error 404 tarball, folder, http url, or git url.",
+    "npm error A complete log of this run can be found in: /tmp/npm-debug.log",
+  ].join("\n")
 
   it.each([
     [tarball404, tarball404, "deferred", "E404", "E404"],
@@ -268,6 +277,10 @@ describe("runSelfUpdate", () => {
     [notarget, "npm error code \x1b[31mETARGET\x1b[0m", "deferred", "ETARGET", "ETARGET"],
     [notarget, denied, "install-failed", "ETARGET", "EACCES"],
     [notarget, "npm error code E404\nnpm error 404 Not Found - GET https://example.test/other", "install-failed", "ETARGET", "E404"],
+    [notarget, metadata404, "install-failed", "ETARGET", "E404"],
+    [notarget, tarball404.replace("@ouro.bot", "@other"), "install-failed", "ETARGET", "E404"],
+    [notarget, tarball404.replace("alpha.896", "alpha.895"), "install-failed", "ETARGET", "E404"],
+    [notarget, tarball404.replace("@ouro.bot/cli", "registry/%40ouro.bot%2Fcli").replace(".tgz", ".tgz?download=1"), "deferred", "ETARGET", "E404"],
   ])("classifies multiline npm failures before shortening the diagnostics (%#)", async (mirror, direct, outcome, mirrorCode, directCode) => {
     const m = machine()
     const cliHome = fs.mkdtempSync(path.join(os.tmpdir(), "ouro-install-"))
@@ -285,7 +298,8 @@ describe("runSelfUpdate", () => {
     expect(result.outcome).toBe(outcome)
     expect(m.state).toMatchObject({ outcome, consecutiveFailures: outcome === "deferred" ? 0 : 1, failedVersions: [], currentVersion: "0.1.0-alpha.805" })
     expect(m.state?.detail).toContain(`npm-registry: npm install failed: npm error code ${mirrorCode}`)
-    expect(m.state?.detail).toContain(`npmjs: npm install failed: npm error code ${directCode}`)
+    const prefix = direct === metadata404 ? "" : "npm install failed: "
+    expect(m.state?.detail).toContain(`npmjs: ${prefix}npm error code ${directCode}`)
     expect(m.state?.detail).toMatch(/; npmjs: .{1,400}\)$/)
     expect(formatUpdateStatusLine(m.state, { now: NOW, macUpdates: { by: "updater" } }).includes("needs attention")).toBe(outcome === "install-failed")
     expect(m.deps.activate).not.toHaveBeenCalled()
@@ -297,6 +311,22 @@ describe("runSelfUpdate", () => {
       githubOnly: true, beforeNpm, execFile: vi.fn(),
     })
     expect((await runSelfUpdate(m.deps)).outcome).toBe("install-failed")
+  })
+
+  it.each([
+    ["https://example.test/0.1.0-alpha.896.tgz", "deferred"],
+    ["https://example.test/other.tgz", "install-failed"],
+  ])("checks the failed GET against the selected GitHub asset (%#)", async (url, outcome) => {
+    const m = machine()
+    const cliHome = fs.mkdtempSync(path.join(os.tmpdir(), "ouro-install-"))
+    m.deps.install = (version, found, beforeNpm) => installRelease(version, found, cliHome, {
+      beforeNpm,
+      execFile: async (command, args, { timeoutMs }) => {
+        const stderr = args.includes(`@ouro.bot/cli@${version}`) ? notarget : `npm error code E404\nnpm error 404 GET ${url}`
+        throw new Error(commandFailure(command, args, { message: "Command failed" }, stderr, timeoutMs))
+      },
+    })
+    expect((await runSelfUpdate(m.deps)).outcome).toBe(outcome)
   })
 
   it("flags, not defers, a run where every source failed and only the mirror said ETARGET", async () => {

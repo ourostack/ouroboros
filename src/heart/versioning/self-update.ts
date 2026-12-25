@@ -113,13 +113,13 @@ function errorText(error: unknown): string {
   return error instanceof Error ? error.message : String(error)
 }
 
-function installNotServedYet(error: unknown, text: string): boolean {
+function installNotServedYet(error: unknown, text: string, version: string): boolean {
   if (error instanceof ReleaseInstallError) return error.notServedYet
   // Other installers can throw a single error or one message per source.
   if (typeof error === "object" && error !== null && "failures" in error && Array.isArray(error.failures)) {
-    return error.failures.length > 0 && error.failures.every(isTarballNotServedYet)
+    return error.failures.length > 0 && error.failures.every((failure) => isTarballNotServedYet(failure, version))
   }
-  return isTarballNotServedYet(text)
+  return isTarballNotServedYet(text, version)
 }
 
 const FAILURE_OUTCOMES: SelfUpdateOutcome[] = ["unreachable", "install-failed", "rejected", "rolled-back"]
@@ -338,7 +338,7 @@ async function runLocked(deps: SelfUpdateDeps): Promise<SelfUpdateResult> {
   } catch (error) {
     const said = errorText(error)
     // Wait quietly only when every source said "not served yet"; one mirror's ETARGET must not hide another source's real failure.
-    if (installNotServedYet(error, said)) {
+    if (installNotServedYet(error, said, latest)) {
       return finish("deferred", {
         summary: `${latest} is listed but its tarball is not served yet; staying on ${currentVersion} and trying again next pass`,
         detail: said,

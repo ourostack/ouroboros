@@ -384,7 +384,7 @@ function summarizeCliUpdateCheckStatus(error: unknown, timedOut = false): string
     const firstLine = text.trim().split("\n")[0]
     const install = error instanceof Error && error.cause instanceof ReleaseInstallError ? error.cause : undefined
     const prefix = firstLine.replace(/:.*$/, "")
-    if (install?.notServedYet ?? isTarballNotServedYet(text)) {
+    if (install?.notServedYet ?? isTarballNotServedYet(text, prefix.slice("could not install ".length))) {
       return `skipped; ${prefix}: npm lists it but is not serving it yet, so the next run tries again`
     }
     const reason = install?.firstHardFailure ? `${prefix}: ${install.firstHardFailure}` : firstLine

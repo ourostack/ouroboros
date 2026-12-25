@@ -258,10 +258,19 @@ describe("ouro up: UpProgress integration", () => {
     expect(mocks.upProgressCompletePhase).toHaveBeenCalledWith("update check", line)
   })
 
-  const tarball404 = "npm error code E404\nnpm error 404 GET https://example.test/cli.tgz\nnpm error 404\nnpm error 404 Not found\nnpm error See log"
+  const tarball404 = "npm error code E404\nnpm error 404 GET https://example.test/@ouro.bot/cli/-/cli-0.1.0-alpha.90.tgz\nnpm error 404\nnpm error 404 Not found\nnpm error See log"
+  const metadata404 = [
+    "npm warn tarball tarball data for other@https://example.test/other/-/other-1.0.0.tgz seems to be corrupted. Trying again.",
+    "npm error code E404",
+    "npm error 404 Not Found - GET https://example.test/@ouro.bot%2fcli - Not found",
+    "npm error 404 '@ouro.bot/cli@0.1.0-alpha.90' is not in this registry.",
+    "npm error See log",
+  ].join("\n")
   it.each([
     [tarball404, tarball404, "not serving it yet"],
     ["npm error code ETARGET", "npm error code EACCES", "EACCES"],
+    ["npm error code ETARGET", metadata404, "npmjs: npm error code E404"],
+    ["npm error code ETARGET", tarball404.replace("alpha.90", "alpha.89"), "npmjs: npm install failed: npm error code E404"],
   ])("uses every install source's verdict in the update check line (%#)", async (mirror, direct, expected) => {
     mocks.upProgressCompletePhase.mockClear()
     const cliHome = fs.mkdtempSync(path.join(os.tmpdir(), "ouro-install-"))
