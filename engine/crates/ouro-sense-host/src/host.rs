@@ -5365,14 +5365,14 @@ impl Host {
     }
 
     /// Asks a connected sense for its live round trip ([`method::PROBE`]) or its own repair
-    /// ([`method::REPAIR`]): `Ok(Some(what it said))`, `Ok(None)` when it has none (or isn't
-    /// connected, which doctor already says), or `Err(why it failed)`.
+    /// ([`method::REPAIR`]): `Ok(Some(what it said))`, `Ok(None)` when it has none, isn't
+    /// connected (which doctor already says) or repaired nothing, or `Err(why it failed)`.
     pub fn ask(&self, sense_id: &str, method: &str) -> Result<Option<String>, String> {
         let Ok(link) = self.link_for(sense_id) else {
             return Ok(None);
         };
         match link.request(method, &serde_json::json!({}), PROBE_TIMEOUT) {
-            Ok(v) => Ok(Some(v["says"].as_str().unwrap_or("answered").to_string())),
+            Ok(v) => Ok(v["says"].as_str().map(str::to_string)),
             // A sense built before the method existed doesn't know it.
             Err(LinkError::Rejected(e))
                 if e.code == code::UNSUPPORTED || e.code == code::METHOD_NOT_FOUND =>
