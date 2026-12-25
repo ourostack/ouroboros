@@ -2213,7 +2213,7 @@ impl BundleExtensions {
 }
 
 /// What `in_reply_to` does and when to use it, for every tool that sends into a chat.
-const IN_REPLY_TO: &str = "Id of the message to answer inline, which puts yours in its thread (iMessage, Telegram and Teams chats; other senses ignore it). Answer where they wrote. A message headed `[message <id>, replying to ...]` was written in a thread: give its own id, the first one, so that topic stays there. Leave this out to answer any other message, and yours goes to the main chat, as your final text does, never into a reply thread. When two threads wait on you, or a thread and the main chat, send each its own message about its own topic.";
+const IN_REPLY_TO: &str = "Id of a message to answer in its reply thread (iMessage, Telegram and Teams chats; other senses ignore it). Answer where they wrote. A message headed `[message <id>, replying to ...]` was written in a thread: give its own id, the first one, so that topic stays there. Any other was written in the main chat: leave this out, since its id would start a new thread under it. When two threads wait on you, or a thread and the main chat, send each its own message about its own topic.";
 
 /// Where a send goes: its non-empty `sense` and `conversation_id`, trimmed, and the message it
 /// answers inline, if `in_reply_to` names one.
