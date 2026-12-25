@@ -1,0 +1,1 @@
+Off-host Cargo now leaves another run's temporary ref alone, even when both runs build the same commit. It reports a ref it couldn't verify and warns when GitHub may have started a run without confirming it. The updated `engine/tools/cargo` needs `uuidgen` and Git with command-scoped `pre-push` hooks.

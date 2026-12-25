@@ -290,6 +290,8 @@ Both native desktop companions share one action declaration ([`actions/ouro-v2.a
 
 On a Mac that agents share, install [`tools/cargo`](tools/cargo) as `cargo` (its first lines say how). `cargo test`, `check` and `clippy` then run on a GitHub runner with your uncommitted files and print the result here, usually within a minute. `cargo on-macos test …` picks a macOS runner, for code Linux doesn't compile, and `cargo on-host test …` stays on the Mac. It pushes your uncommitted changes to tracked files, and new files under `engine/`, to this public repository. Setting `RUSTFLAGS` or another toolchain variable keeps the run on the Mac.
 
+Off-host runs need `uuidgen` and Git with command-scoped `pre-push` hooks (`git hook list pre-push`). The launcher adds its check alongside existing hooks and requires a single push destination matching the fetch URL. Each run points a temporary `refs/run/` name at its own annotated tag object. The runner still checks out the exact source commit. Cleanup removes the name only after confirmed creation and only while it points at that run's object. Git cannot distinguish an unchanged ref from one deleted and recreated at the identical object ID. If the launcher reports a ref it couldn't verify, inspect it with `git ls-remote --refs origin <ref>` before taking action.
+
 ```bash
 # Acyclic layer & public crates.io lockfile checks
 python3 engine/tools/check-dag.py
