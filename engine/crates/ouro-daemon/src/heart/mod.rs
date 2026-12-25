@@ -10,6 +10,7 @@ pub(crate) mod notes;
 pub mod obligations;
 pub mod schedule_tools;
 pub mod scheduler;
+pub mod sign_ins;
 pub mod upkeep;
 
 use ouro_core::{OsRng, random_hex};

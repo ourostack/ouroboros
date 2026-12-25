@@ -47,7 +47,7 @@ pub struct LocalStore {
 /// How long one keychain tool may take. The tools answer in well under a second; this only stops
 /// one that waits for a person. 30 s is the time the whole vault read had when `ouro` made it
 /// (chosen for the daemon's vault reads by Ari's agents, 2026-12-23).
-const TOOL_WAIT: Duration = Duration::from_secs(30);
+pub(crate) const TOOL_WAIT: Duration = Duration::from_secs(30);
 
 /// How long PowerShell may take. A busy runner needed minutes to start it (lane
 /// new-mac-installs-its-own-tools, 2026-12-24); callers with less time stop waiting on their own.
@@ -206,13 +206,13 @@ fn nonce_hex() -> String {
     nonce.iter().map(|b| format!("{b:02x}")).collect()
 }
 
-struct Ran {
-    status: Option<i32>,
-    said: Secret,
-    detail: String,
+pub(crate) struct Ran {
+    pub status: Option<i32>,
+    pub said: Secret,
+    pub detail: String,
 }
 
-fn run(mut cmd: Command, input: Option<&str>, wait: Duration) -> Ran {
+pub(crate) fn run(mut cmd: Command, input: Option<&str>, wait: Duration) -> Ran {
     let input = input.map(|text| Zeroizing::new(text.as_bytes().to_vec()));
     let until = Instant::now() + wait;
     let ran = ouro_core::ouro_cli::output_fed_until(&mut cmd, input, &|| Instant::now() >= until);
@@ -255,7 +255,7 @@ fn closed(detail: &str) -> Option<&'static str> {
     )
 }
 
-fn keychain_failed(doing: &str, kind: StoreKind, ran: &Ran) -> VaultError {
+pub(crate) fn keychain_failed(doing: &str, kind: StoreKind, ran: &Ran) -> VaultError {
     let keychain = match kind {
         StoreKind::MacosKeychain => "macOS Keychain",
         _ => "Linux Secret Service",
@@ -283,7 +283,7 @@ fn keychain_read(cmd: Command, kind: StoreKind, slot: &Slot) -> Result<Option<Se
 
 /// Whether the keychain said it has no such item. A sandboxed `security` says so too, after its
 /// refusal, and that is a failure.
-fn absent(kind: StoreKind, status: Option<i32>, detail: &str) -> bool {
+pub(crate) fn absent(kind: StoreKind, status: Option<i32>, detail: &str) -> bool {
     let said = detail.to_lowercase();
     let none = match kind {
         StoreKind::MacosKeychain => {
@@ -309,7 +309,7 @@ fn keychain_write(
 }
 
 /// One word for `security -i`, which reads its commands a line at a time.
-fn quoted(word: &str) -> Result<Secret, VaultError> {
+pub(crate) fn quoted(word: &str) -> Result<Secret, VaultError> {
     if word.contains(['\0', '\r', '\n']) {
         return Err(VaultError::failed(
             "a secret or name with a line break can't be kept in macOS Keychain",
