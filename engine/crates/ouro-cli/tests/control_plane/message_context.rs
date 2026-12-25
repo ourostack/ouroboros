@@ -1,7 +1,6 @@
-use super::{call, mcp_session, reply_text, synthetic_bundle};
+use super::{call, mcp_session, synthetic_bundle};
 use ouro_core::{
-    CancelToken, Message, ModelError, ModelExecutor, ModelRequest, ModelStream, ToolCall,
-    ToolContext, ToolDescriptor, ToolExecutor, ToolOutcome,
+    CancelToken, ContentBlock, Message, ModelError, ModelExecutor, ModelRequest, ModelStream,
 };
 use ouro_daemon::{ControlConfig, ControlServer, Daemon, SyntheticModel};
 use ouro_mind::prompt::turn_context_of;
@@ -11,6 +10,7 @@ use std::sync::{Arc, Mutex};
 
 const WHY: &str = "Fixture asked: check relay = blue";
 const NAME: &str = "Fixture Relay";
+const ACCESS: &str = "/tool sense_status {}";
 
 fn fixture(home: &Path) -> PathBuf {
     let root = synthetic_bundle(&home.join("AgentBundles"));
@@ -31,46 +31,54 @@ impl ModelExecutor for Witness {
         request: &ModelRequest,
         cancel: &CancelToken,
     ) -> Result<ModelStream, ModelError> {
-        if request.messages.last().and_then(turn_context_of).is_some() {
-            self.0.lock().unwrap().push(request.clone());
-        }
+        self.0.lock().unwrap().push(request.clone());
         SyntheticModel.complete(request, cancel)
     }
 }
 
 impl Witness {
-    fn context(&self) -> String {
-        let mut seen = self.0.lock().unwrap();
-        assert_eq!(seen.len(), 1, "expected just one new user turn");
-        let request = seen.pop().unwrap();
-        for block in request.system {
+    fn context(&self, access: Option<&str>) -> String {
+        let seen = std::mem::take(&mut *self.0.lock().unwrap());
+        assert_eq!(
+            seen.len(),
+            1 + usize::from(access.is_some()),
+            "one turn and its optional tool result"
+        );
+        if let Some(level) = access {
+            check_access(&seen[1].messages, level);
+        }
+        for block in seen.iter().flat_map(|request| &request.system) {
             assert!(!block.text.contains(WHY) && !block.text.contains(NAME));
         }
-        turn_context_of(request.messages.last().unwrap())
+        turn_context_of(seen[0].messages.last().unwrap())
             .unwrap()
             .into()
     }
 }
 
-// The permission the tool actually gets, independent of what the prompt says.
-struct ReadTrust;
-
-impl ToolExecutor for ReadTrust {
-    fn descriptors(&self) -> Vec<ToolDescriptor> {
-        vec![ToolDescriptor::new(
-            "read_trust",
-            "Report access.",
-            json!({"type":"object"}),
-        )]
-    }
-
-    fn execute(&self, _: &ToolCall, ctx: &ToolContext) -> ToolOutcome {
-        ToolOutcome::ok(format!("{:?}", ctx.trust))
-    }
+// sense_status reads ToolContext.trust. The synthetic reply clips the JSON; read the tool result.
+fn check_access(messages: &[Message], level: &str) {
+    let status = messages
+        .iter()
+        .flat_map(|m| &m.content)
+        .find_map(|block| match block {
+            ContentBlock::ToolResult {
+                content, is_error, ..
+            } => {
+                assert!(!is_error, "{content}");
+                Some(serde_json::from_str::<Value>(content).unwrap())
+            }
+            _ => None,
+        })
+        .expect("sense_status ran");
+    assert_eq!(
+        status["session"]["effective_trust"],
+        level.to_ascii_lowercase()
+    );
 }
 
 fn serve(root: &Path) -> (ControlServer, Arc<Witness>) {
-    let daemon = Daemon::open(root).unwrap().with_tools(Box::new(ReadTrust));
+    let daemon = Daemon::open(root).unwrap();
     let witness = Arc::new(Witness::default());
     let server = ControlServer::start(
         Arc::new(daemon),
@@ -97,6 +105,11 @@ fn trust(context: &str, level: &str, source: &str) {
         row.starts_with(&format!("trust: {level}")) && row.contains(source),
         "{context}"
     );
+    for other in ["known sender", "default", "--trust", "unknown"] {
+        if other != source {
+            assert!(!row.contains(other), "conflicting trust sources: {row}");
+        }
+    }
 }
 
 fn anonymous(context: &str) {
@@ -140,11 +153,6 @@ fn ouro_msg_carries_the_callers_words_into_the_synthetic_model_request() {
     use std::os::unix::fs::symlink;
     use std::process::Command;
 
-    let dir = tempfile::tempdir().unwrap();
-    let home = dir.path();
-    let root = fixture(home);
-    let (_server, witness) = serve(&root);
-    symlink(env!("CARGO_BIN_EXE_ouro-v2"), home.join("ouro-v2")).unwrap();
     let node = std::env::split_paths(&std::env::var_os("PATH").unwrap())
         .map(|dir| dir.join("node"))
         .find(|file| file.is_file())
@@ -152,6 +160,11 @@ fn ouro_msg_carries_the_callers_words_into_the_synthetic_model_request() {
     let entry =
         Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../dist/heart/daemon/ouro-entry.js");
     for named in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path();
+        let root = fixture(home);
+        let (_server, witness) = serve(&root);
+        symlink(env!("CARGO_BIN_EXE_ouro-v2"), home.join("ouro-v2")).unwrap();
         let mut cmd = Command::new(&node);
         cmd.env_clear()
             .env("HOME", home)
@@ -180,7 +193,7 @@ fn ouro_msg_carries_the_callers_words_into_the_synthetic_model_request() {
             String::from_utf8(out.stdout).unwrap().trim(),
             "synthetic reply: ping\n\nTask: t-1"
         );
-        let context = witness.context();
+        let context = witness.context(None);
         why(&context);
         trust(&context, "Friend", "default");
         let req = journal(&root, "probe");
@@ -195,75 +208,91 @@ fn ouro_msg_carries_the_callers_words_into_the_synthetic_model_request() {
     }
 }
 
-#[test]
-fn run_turn_distinguishes_an_omitted_level_from_the_same_explicit_level() {
+fn run_with_access_probe(live: bool, flags: &[&str], level: &str) -> String {
     let dir = tempfile::tempdir().unwrap();
     let root = fixture(dir.path());
-    let (_server, witness) = serve(&root);
-    for (session, flags, level, source) in [
-        ("default", &[][..], "Friend", "default"),
-        ("same", &["--trust", "friend"], "Friend", "--trust"),
-        ("family", &["--trust", "family"], "Family", "--trust"),
-        (
-            "low",
-            &["--trust", "acquaintance", "--from", NAME, "--why", WHY],
-            "Acquaintance",
-            "--trust",
-        ),
+    let serving = live.then(|| serve(&root));
+    let mut args = vec![
+        "run-turn",
+        "--bundle",
+        root.to_str().unwrap(),
+        "--message",
+        ACCESS,
+    ];
+    if !live {
+        args.extend(["--local", "--synthetic"]);
+    }
+    args.extend_from_slice(flags);
+    let result = call(&args, "");
+    assert_eq!(result.exit, 0, "{}", result.stderr);
+    let req = journal(&root, "cli");
+    assert_eq!((req.friend_id, req.sender_name), (None, None));
+    if let Some((_server, witness)) = serving {
+        return witness.context(Some(level));
+    }
+    let history: Vec<Message> = serde_json::from_slice(
+        &std::fs::read(root.join("state/sessions/cli.history.json")).unwrap(),
+    )
+    .unwrap();
+    check_access(&history, level);
+    history.iter().find_map(turn_context_of).unwrap().into()
+}
+
+#[test]
+fn direct_and_loopback_keep_access_with_and_without_a_claim_matching_a_family_record() {
+    for (flags, level, source) in [
+        (&[][..], "Friend", "default"),
+        (&["--trust", "friend"], "Friend", "--trust"),
+        (&["--trust", "family"], "Family", "--trust"),
+        (&["--trust", "acquaintance"], "Acquaintance", "--trust"),
+        (&["--trust", "stranger"], "Stranger", "--trust"),
     ] {
-        let mut args = vec![
-            "run-turn",
-            "--bundle",
-            root.to_str().unwrap(),
-            "--session",
-            session,
-            "--message",
-            "/tool read_trust {}",
-            "--json",
-        ];
-        args.extend_from_slice(flags);
-        let result = call(&args, "");
-        assert_eq!(result.exit, 0, "{}", result.stderr);
-        let answer: Value = serde_json::from_str(&result.stdout).unwrap();
-        assert_eq!(
-            answer["data"]["text"],
-            format!("synthetic: tool result: {level}")
-        );
-        let context = witness.context();
-        trust(&context, level, source);
-        if flags.contains(&"--from") {
-            claimed(&context);
-            why(&context);
-        } else {
-            anonymous(&context);
+        let named = [flags, &["--from", NAME, "--why", WHY]].concat();
+        for live in [false, true] {
+            let before = run_with_access_probe(live, flags, level);
+            let after = run_with_access_probe(live, &named, level);
+            anonymous(&before);
+            claimed(&after);
+            why(&after);
+            trust(&before, level, source);
+            trust(&after, level, source);
         }
     }
 }
 
 #[test]
-fn a_local_script_without_any_new_flags_keeps_its_default() {
-    let dir = tempfile::tempdir().unwrap();
-    let root = fixture(dir.path());
-    let result = call(
-        &[
-            "run-turn",
-            "--bundle",
-            root.to_str().unwrap(),
-            "--synthetic",
-            "--message",
-            "ping",
-        ],
-        "",
-    );
-    assert_eq!(result.exit, 0, "{}", result.stderr);
-    let history: Vec<Message> = serde_json::from_slice(
-        &std::fs::read(root.join("state/sessions/cli.history.json")).unwrap(),
-    )
-    .unwrap();
-    let context = history.iter().find_map(turn_context_of).unwrap();
-    anonymous(context);
-    trust(context, "Friend", "default");
-    assert_eq!(journal(&root, "cli").trust, ouro_core::Trust::Friend);
+fn legacy_callers_keep_their_level_without_inventing_a_source() {
+    for level in ["Stranger", "Acquaintance", "Friend", "Family"] {
+        let old = json!({
+            "session":"legacy", "message":ACCESS, "lane":"outward", "trust":level.to_ascii_lowercase(),
+            "inbound_key":"old", "transport":null, "friend_id":null, "sender_name":null,
+            "media":[], "group":null, "reply_to":null, "clean_context":false
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let root = fixture(dir.path());
+        let daemon = Daemon::open(&root).unwrap();
+        let direct = Witness::default();
+        let req: ouro_daemon::TurnRequest = serde_json::from_value(old).unwrap();
+        daemon.run_turn(&req, &direct).unwrap();
+        let previous = direct.context(Some(level));
+
+        let other = tempfile::tempdir().unwrap();
+        let (server, loopback) = serve(&fixture(other.path()));
+        // Pre-upgrade run-turn sent the resolved trust even when --trust was absent.
+        server
+            .client()
+            .post_message(
+                "legacy",
+                &json!({
+                    "message":ACCESS, "lane":"outward", "trust":level.to_ascii_lowercase()
+                }),
+            )
+            .unwrap();
+        for context in [previous, loopback.context(Some(level))] {
+            anonymous(&context);
+            trust(&context, level, "unknown");
+        }
+    }
 }
 
 #[test]
@@ -320,15 +349,14 @@ fn local_run_turn_keeps_caller_text_inside_one_quote_and_out_of_bound_identity()
 
 #[test]
 fn an_unnamed_transport_keeps_its_own_source() {
-    let dir = tempfile::tempdir().unwrap();
-    let root = fixture(dir.path());
-    let (server, witness) = serve(&root);
     for transport in [Some("teams"), None] {
+        let dir = tempfile::tempdir().unwrap();
+        let (server, witness) = serve(&fixture(dir.path()));
         server
             .client()
-            .post_message("plain", &json!({"message":"ping","transport":transport}))
+            .post_message("plain", &json!({"message":ACCESS,"transport":transport}))
             .unwrap();
-        let context = witness.context();
+        let context = witness.context(Some("Friend"));
         trust(&context, "Friend", "default");
         if transport.is_some() {
             assert_eq!(line(&context, "sense: "), "sense: teams");
@@ -342,14 +370,14 @@ fn an_unnamed_transport_keeps_its_own_source() {
 
 #[test]
 fn a_bound_mcp_sender_can_have_an_explicit_trust_override() {
-    let dir = tempfile::tempdir().unwrap();
-    let root = fixture(dir.path());
-    let (_server, witness) = serve(&root);
     for (flags, level, source) in [
         (&[][..], "Family", "known sender"),
         (&["--trust", "family"], "Family", "--trust"),
         (&["--trust", "friend"], "Friend", "--trust"),
     ] {
+        let dir = tempfile::tempdir().unwrap();
+        let root = fixture(dir.path());
+        let (_server, witness) = serve(&root);
         let mut args = vec![
             "mcp-serve",
             "--bundle",
@@ -358,15 +386,9 @@ fn a_bound_mcp_sender_can_have_an_explicit_trust_override() {
             "fixture-relay",
         ];
         args.extend_from_slice(flags);
-        let replies = mcp_session(
-            &args,
-            &[("send_message", json!({"message":"/tool read_trust {}"}))],
-        );
-        assert_eq!(
-            reply_text(&replies[0]),
-            format!("synthetic: tool result: {level}")
-        );
-        let context = witness.context();
+        let replies = mcp_session(&args, &[("send_message", json!({"message":ACCESS}))]);
+        assert_ne!(replies[0]["isError"], true, "{replies:?}");
+        let context = witness.context(Some(level));
         assert_eq!(line(&context, "sense: "), "sense: mcp");
         assert_eq!(
             line(&context, "sender: "),
