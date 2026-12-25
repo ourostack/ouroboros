@@ -14,7 +14,6 @@ use crate::hands::tools::{CopiesSlot, others};
 use crate::heart::copies::For;
 use crate::heart::launchd::{Runner, Service};
 use crate::installation::NO_KVM;
-#[cfg(unix)]
 use crate::installation::give_access;
 use crate::local_time::ago;
 use ouro_arc::parse_iso8601_utc_ms;
@@ -450,9 +449,11 @@ impl MessagesTools {
                 .flatten()
                 .any(denied)
             {
-                let change = "add `ouro-v2` with + and leave its switch on";
+                let change = "add ouro-v2 with + (Cmd-Shift-G takes the path, usually ~/.local/bin/ouro-v2) and leave its switch on";
                 let how = give_access("Full Disk Access", change, (self.kvm)().as_deref());
-                head += &format!("macOS keeps the files from `ouro-v2`. {how}\n");
+                head += &format!(
+                    "macOS keeps the files from `ouro-v2`. It needs an access that also lets every command you run read the whole disk, so give it only if your person agrees. {how} Then run `ouro-v2 restart`.\n"
+                );
             }
             return Ok(json!({"head": head, "attachments": files}).to_string());
         }
@@ -498,7 +499,9 @@ impl MessagesTools {
                 "Read on {on}: \"this Mac\" and the chat numbers are its own. The files were brought here for now; copy any you want to keep.\n{files}"
             );
         }
-        let old = match input["files"].is_string() && !input["chat"].is_null() {
+        let old = match input["files"].is_string()
+            && (input["chat"].is_number() || text(input, "chat").is_some())
+        {
             true => format!(
                 "{on}'s Ouro is too old to pick out a chat's files or bring them here; update it. These are its messages instead.\n"
             ),

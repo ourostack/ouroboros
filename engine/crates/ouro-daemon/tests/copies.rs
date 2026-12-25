@@ -5123,7 +5123,6 @@ mod only_one_has {
         assert!(brought.ends_with("0-skis.heic"), "{brought}");
         assert_eq!(std::fs::read_to_string(brought).unwrap(), "two skis");
         std::fs::remove_dir_all(Path::new(brought).parent().unwrap()).unwrap();
-        // Nor when the machine that asked goes away first.
         let asked = asks(&second, "read_chat", json!({"chat": 7, "files": "all"}));
         let left = loop {
             let left = left_of_calls(&w);
@@ -5132,17 +5131,26 @@ mod only_one_has {
             }
             std::thread::sleep(Duration::from_millis(20));
         };
-        let _ = until_sent(&w, &up, asked);
         let [sha, _, call] = left.split_whitespace().collect::<Vec<_>>()[..] else {
             panic!("{left}")
         };
-        for at in [call, &call.replace("calls", "files")] {
+        let files = &call.replace("calls", "files");
+        let put = |at: &str| {
             let put = Command::new("git")
                 .args(["update-ref", at, sha])
                 .current_dir(w.dir.path().join("remote.git"))
                 .status();
             assert!(put.unwrap().success());
-        }
+        };
+        // What an answer cut short by a restart left is replaced, never taken for this one's.
+        put(files);
+        let out = until_sent(&w, &up, asked).unwrap();
+        let brought = out.as_str().unwrap().rsplit_once(": ").unwrap().1;
+        assert_eq!(std::fs::read_to_string(brought).unwrap(), "two skis");
+        std::fs::remove_dir_all(Path::new(brought).parent().unwrap()).unwrap();
+        // Nor does anything stay when the machine that asked goes away first.
+        put(call);
+        put(files);
         w.pass(8 * MINUTE, &up);
         first.copies.make_calls();
         assert_eq!(left_of_calls(&w), "");

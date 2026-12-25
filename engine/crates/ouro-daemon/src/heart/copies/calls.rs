@@ -796,9 +796,7 @@ impl Copies {
                     *said = found.to_string();
                 }
                 Err(why) => {
-                    end = End::Never(format!(
-                        "it answered, but its files didn't come over: {why}"
-                    ));
+                    end = End::Never(format!("the answer came, but not its files: {why}"));
                 }
             }
         }
@@ -1262,7 +1260,7 @@ impl Copies {
                 paths.push(path);
             } else {
                 let why = format!(
-                    "too large to bring over with the others (a small `limit` brings fewer); on {} it is {}",
+                    "too large to bring over in one go, 74 MiB at most (a smaller `limit` brings fewer files); on {} it is {}",
                     self.place.name,
                     path.display()
                 );
