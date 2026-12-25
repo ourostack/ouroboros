@@ -1002,7 +1002,11 @@ impl SenseHandler for IMessageHandler {
                 code::TERMINAL,
                 "BlueBubbles answers but doesn't post to this sense's webhook, so no message arrives; `ouro-v2 doctor --fix` registers it again",
             )),
-            _ => Ok("BlueBubbles answers and posts to this sense's webhook".into()),
+            Some(true) => Ok("BlueBubbles answers and posts to this sense's webhook".into()),
+            None => Err(RpcError::new(
+                code::RETRYABLE,
+                "the iMessage sense is still starting and isn't listening for messages yet. Fix: ask again in a moment",
+            )),
         }
     }
 
@@ -1195,11 +1199,59 @@ mod tests {
         assert!(why.contains("Fix: open BlueBubbles"), "{why}");
     }
 
+    /// A sense connects before it listens, and new-Mac setup asks as soon as it connects.
+    #[test]
+    fn a_connected_sense_that_is_not_listening_yet_does_not_pass_the_probe() {
+        use ouro_sense_sdk::protocol::{Limits, method};
+        use ouro_sense_sdk::{ClientConfig, SenseClient, SenseHandler, testing::MockHost};
+
+        const WAIT: Duration = Duration::from_secs(5);
+        let ours = "http://127.0.0.1:18790/webhook";
+        let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", server.server_addr().to_ip().unwrap());
+        std::thread::spawn(move || {
+            for req in server.incoming_requests() {
+                let reply = json!({"status": 200, "data": [{ "url": ours }]}).to_string();
+                let _ = req.respond(tiny_http::Response::from_string(reply));
+            }
+        });
+        let h = Arc::new(handler(&url));
+        let (host, connector) = MockHost::new("tok", Limits::default(), true);
+        let client = SenseClient::start(
+            ClientConfig::new(crate::SENSE_ID, "tok", crate::capabilities()),
+            Arc::new(connector),
+            Arc::clone(&h) as Arc<dyn SenseHandler>,
+            Arc::new(NullSink),
+        );
+        assert!(client.wait_connected(WAIT));
+        let ask = |id: u64| {
+            let mut params = json!({});
+            host.stamp(&mut params, &host.meta());
+            assert!(host.push_raw(method::PROBE, params, Some(id)));
+            host.recv_response(id, WAIT).expect("an answer")
+        };
+        let early = ask(1).unwrap_err();
+        assert_eq!(early.code, code::RETRYABLE);
+        assert!(
+            early
+                .message
+                .ends_with("isn't listening for messages yet. Fix: ask again in a moment"),
+            "{}",
+            early.message
+        );
+        h.set_webhook_url(ours.into());
+        assert_eq!(
+            ask(2).unwrap()["says"],
+            "BlueBubbles answers and posts to this sense's webhook"
+        );
+    }
+
     #[test]
     fn a_probe_names_the_user_whose_imessage_is_signed_out() {
         // What BlueBubbles 1.9.9 answered on macOS 27.3.1 before and after a sign-in.
         let out = json!({"apple_id": null, "active_alias": null, "login_status_message": null});
         let signed_in = json!({"apple_id": "bot@example.com", "active_alias": "bot@example.com"});
+        let ours = "http://127.0.0.1:18790/webhook";
         let probe = |account: serde_json::Value, info: serde_json::Value| {
             let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
             let url = format!("http://{}", server.server_addr().to_ip().unwrap());
@@ -1208,13 +1260,15 @@ mod tests {
                     let data = match req.url().split('?').next().unwrap_or_default() {
                         "/api/v1/icloud/account" => account.clone(),
                         "/api/v1/server/info" => info.clone(),
-                        _ => json!([]),
+                        _ => json!([{ "url": ours }]),
                     };
                     let reply = json!({"status": 200, "data": data}).to_string();
                     let _ = req.respond(tiny_http::Response::from_string(reply));
                 }
             });
-            handler(&url).probe().map_err(|e| e.message)
+            let h = handler(&url);
+            h.set_webhook_url(ours.into());
+            h.probe().map_err(|e| e.message)
         };
         let named = probe(out.clone(), json!({"computer_id": "bot@mac"})).unwrap_err();
         assert!(
