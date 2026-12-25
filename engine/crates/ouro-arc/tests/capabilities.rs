@@ -279,6 +279,194 @@ fn readonly_query_enforces_read_only_bounds_and_structured_lookups() {
     assert_eq!(stats.tables.get("arc_records"), Some(&1));
 }
 
+/// One of each row the lookups below read, with the shapes the daemon writes.
+fn store_with_a_message_answered(dir: &std::path::Path) -> ArcStore {
+    let store = ArcStore::open(dir.join("ouro.db")).unwrap();
+    store
+        .put_record(
+            KIND_OBLIGATIONS,
+            "obl-1",
+            &json!({"content": "Book the table", "status": "pending", "createdAt": "2026-12-24T18:00:00Z"}),
+        )
+        .unwrap();
+    let conn = rusqlite::Connection::open(store.path()).unwrap();
+    conn.execute_batch(
+        r#"
+        INSERT INTO inbound_journal (idempotency_key, transport, payload, received_at_ms) VALUES
+          ('imessage:m1', 'imessage', '{"sense_id":"imessage","params":{"conversation_id":"chat-7","sender_external_id":"+1","content_blocks":[{"type":"text","text":"dinner?"},{"type":"text","text":"at 7"}]}}', 1798135200000),
+          ('mcp-v1:m2', 'mcp', '{"session":"mcp:desk","message":"status?","friend_id":"ari"}', 1798138800000);
+        INSERT INTO turn_attempts (inbound_key, attempts, status, last_started_ms, last_error, generation) VALUES
+          ('imessage:m1', 1, 'abandoned', 1798135201000, 'model refused', 1);
+        INSERT INTO side_effect_journal (idempotency_key, action, digest, supports_idempotency, can_reconcile, status, attempts, receipt, attempted_at_ms, generation) VALUES
+          ('out-1', 'sense.outbound', 'd', 1, 0, 'receipt', 1, '{"external_message_id":"x"}', 1798135260000, 1);
+        INSERT INTO side_effect_payloads (idempotency_key, payload) VALUES
+          ('out-1', '{"transport":"imessage","conversation_id":"chat-7","text":"booked"}');
+        INSERT INTO flight_events (day, seq, body) VALUES
+          ('2026-12-23', 1, '{"kind":"habit_run","recordedAt":"2026-12-23T18:00:00.000Z","summary":"old build"}'),
+          ('2026-12-24', 1, '{"event":"side_effect.attempted","at_ms":1798135260000,"idempotency_key":"out-1"}'),
+          ('2026-12-24', 2, '{"event":"appstore","at_ms":1798135270000,"payload":{"app":"drift"}}');
+        INSERT INTO jobs (job_id, pid, start_time_ns, command, sandbox_profile, status, log_path, generation) VALUES
+          ('job-1', 1, 1, 'cargo test', 'none', 'exited', '/tmp/log', 1);
+        "#,
+    )
+    .unwrap();
+    store
+}
+
+#[test]
+fn a_lookup_by_the_obvious_name_works_the_first_time() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = store_with_a_message_answered(dir.path());
+    let rows = |sql: &str| {
+        let found = query_readonly_sql(store.path(), sql, QueryOptions::default());
+        json!(found.unwrap_or_else(|e| panic!("{sql}: {e}")).rows)
+    };
+    // The shapes that failed in recorded sessions, most common first.
+    for (sql, expected) in [
+        (
+            "SELECT id, status FROM jobs WHERE id LIKE 'job%'",
+            json!([{"id": "job-1", "status": "exited"}]),
+        ),
+        (
+            "SELECT ts, kind FROM flight_events WHERE ts > '2026-12-24T00:00' ORDER BY ts DESC LIMIT 1",
+            json!([{"ts": "2026-12-24T18:01:10.000Z", "kind": "appstore"}]),
+        ),
+        (
+            "SELECT ts, kind FROM flight_events WHERE body LIKE '%old build%'",
+            json!([{"ts": "2026-12-23T18:00:00.000Z", "kind": "habit_run"}]),
+        ),
+        // The whole event, though a few events have a field called `payload`.
+        (
+            "SELECT day, seq FROM flight_events WHERE payload LIKE '%out-1%' ORDER BY rowid DESC",
+            json!([{"day": "2026-12-24", "seq": 1}]),
+        ),
+        (
+            "SELECT i.sense, i.conversation_id, i.session_id, i.text, max(i.received_at) AS last \
+             FROM inbound_journal i WHERE sense = 'imessage' GROUP BY 1, 2",
+            json!([{"sense": "imessage", "conversation_id": "chat-7", "session_id": "imessage:chat-7",
+                    "text": "dinner?\nat 7", "last": "2026-12-24T18:00:00.000Z"}]),
+        ),
+        (
+            "SELECT session_key, text FROM inbound_journal WHERE body LIKE '%status?%'",
+            json!([{"session_key": "mcp:desk", "text": "status?"}]),
+        ),
+        (
+            "SELECT session_id, started_at, error FROM turn_attempts WHERE created_at >= '2026-12-24T18:00:00.000Z'",
+            json!([{"session_id": "imessage:chat-7", "started_at": "2026-12-24T18:00:01.000Z", "error": "model refused"}]),
+        ),
+        (
+            "SELECT kind, sense, text, created_at_ms FROM side_effect_journal WHERE payload LIKE '%booked%'",
+            json!([{"kind": "sense.outbound", "sense": "imessage", "text": "booked", "created_at_ms": 1_798_135_260_000_i64}]),
+        ),
+        (
+            "SELECT id, status, content, created_at FROM obligations WHERE status = 'pending'",
+            json!([{"id": "obl-1", "status": "pending", "content": "Book the table", "created_at": "2026-12-24T18:00:00Z"}]),
+        ),
+        ("SELECT count(*) AS n FROM records", json!([{"n": 0}])),
+    ] {
+        assert_eq!(rows(sql), expected, "{sql}");
+    }
+
+    // `SELECT *` stays the table's own row when the name only repeats a column.
+    let jobs = query_readonly_sql(
+        store.path(),
+        "SELECT * FROM jobs WHERE id = 'job-1'",
+        QueryOptions::default(),
+    )
+    .unwrap();
+    assert!(!jobs.columns.contains(&"id".to_string()), "{jobs:?}");
+    assert!(jobs.rows[0].get("id").is_none(), "{jobs:?}");
+    assert_eq!(jobs.rows[0]["job_id"], "job-1");
+    // The answer says what the name was read as, and when most rows don't have it.
+    assert_eq!(jobs.read_as["jobs.id"], "job_id");
+    let friend = query_readonly_sql(
+        store.path(),
+        "SELECT friend_id FROM inbound_journal",
+        QueryOptions::default(),
+    )
+    .unwrap();
+    assert!(
+        friend.read_as["inbound_journal.friend_id"].contains("1 of 2 rows have it"),
+        "{friend:?}"
+    );
+    // A query whose names are right says nothing extra.
+    let plain = query_readonly_sql(
+        store.path(),
+        "SELECT job_id FROM jobs",
+        QueryOptions::default(),
+    )
+    .unwrap();
+    assert!(plain.read_as.is_empty());
+    assert!(!serde_json::to_string(&plain).unwrap().contains("read_as"));
+
+    // Structured lookups take the same names.
+    let pending = query_readonly_table(
+        store.path(),
+        "obligations",
+        &TableLookupFilter {
+            status: Some("pending".into()),
+            ..TableLookupFilter::default()
+        },
+        QueryOptions::default(),
+    )
+    .unwrap();
+    assert_eq!(pending.rows[0]["id"], "obl-1");
+    let message = query_readonly_table(
+        store.path(),
+        "inbound_journal",
+        &TableLookupFilter {
+            id: Some("imessage:m1".into()),
+            ..TableLookupFilter::default()
+        },
+        QueryOptions::default(),
+    )
+    .unwrap();
+    assert_eq!(message.row_count, 1);
+}
+
+#[test]
+fn a_lookup_of_what_is_not_there_says_what_is() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = store_with_a_message_answered(dir.path());
+    let error = |sql: &str| {
+        query_readonly_sql(store.path(), sql, QueryOptions::default())
+            .unwrap_err()
+            .to_string()
+    };
+    // `start_time_ns` is not a time of day, so it is never offered as one.
+    let jobs = error("SELECT id, started_at FROM jobs");
+    assert!(
+        jobs.contains("no such column: started_at. `jobs` has job_id, pid,"),
+        "{jobs}"
+    );
+    let field = error("SELECT o.title FROM obligations o");
+    assert!(
+        field.contains("`obligations` has id, lane, body; in `body`: content, createdAt, status"),
+        "{field}"
+    );
+    let table = error("SELECT * FROM messages");
+    assert!(
+        table.contains("no such table: messages. The tables are ")
+            && table.contains("inbound_journal (seq, idempotency_key, transport, payload"),
+        "{table}"
+    );
+    let lookup = query_readonly_table(
+        store.path(),
+        "messages",
+        &TableLookupFilter::default(),
+        QueryOptions::default(),
+    );
+    assert!(
+        lookup
+            .unwrap_err()
+            .to_string()
+            .contains("jobs (job_id, pid,")
+    );
+    // A name a subquery left out is not helped by the table under it.
+    let hidden = error("SELECT status FROM (SELECT job_id FROM jobs)");
+    assert!(hidden.contains("no such column: status"), "{hidden}");
+}
+
 #[test]
 fn update_bundle_runtime_version_preserves_existing_fields_and_is_idempotent() {
     let dir = tempfile::tempdir().unwrap();

@@ -34,8 +34,8 @@ use child_registry::{ChildRegistry, ended};
 use ouro_arc::{
     ArcStore, AttemptOutcome, DEFAULT_QUERY_MAX_BYTES, DEFAULT_QUERY_MAX_ROWS, KIND_CARES,
     KIND_EPISODES, KIND_OBLIGATIONS, KIND_OBLIGATIONS_INNER, MAX_QUERY_BYTES_CAP,
-    MAX_QUERY_ROWS_CAP, Mark, Moment, MomentKind, QUERYABLE_TABLES, QueryOptions,
-    SideEffectAttempt, Span, TableLookupFilter, dated_lines, day_from_ms, format_iso8601_utc,
+    MAX_QUERY_ROWS_CAP, Mark, Moment, MomentKind, QueryOptions, SideEffectAttempt, Span,
+    TABLES_IN_WORDS, TableLookupFilter, dated_lines, day_from_ms, format_iso8601_utc,
     inspect_db_stats, query_readonly_sql, query_readonly_table, record_file_ms, record_time_ms,
 };
 use ouro_core::hooks::Hooks;
@@ -1501,8 +1501,8 @@ impl DaemonTools {
         }
         if sql.is_none() && table.is_none() {
             return Err(format!(
-                "either `sql` (read-only SELECT/PRAGMA) or `table` is required; queryable tables: {}",
-                QUERYABLE_TABLES.join(", ")
+                "pass `sql` (a read-only SELECT) or `table`. The tables are {}",
+                *TABLES_IN_WORDS
             ));
         }
 
@@ -1901,17 +1901,17 @@ impl ToolExecutor for DaemonTools {
             .with_effect(Effect::Read, false),
             ToolDescriptor::new(
                 "arc_query",
-                "Read-only query over `state/ouro.db`: a `SELECT`, `WITH ... SELECT` or `PRAGMA table_info(...)` statement, or a lookup by `table`. Returns columns and rows with secrets redacted: 100 rows or 64 KiB by default, at most 500 rows or 128 KiB. Before you say what state an app is in, look it up: its App Store state is in the newest `flight_events` rows whose `body` holds `appstore <app> appStoreVersion`, and its TestFlight builds in those holding `appstore <app> build`.",
+                format!("Look something up in your own memory, `state/ouro.db`, read-only: a `SELECT` or `WITH ... SELECT` in `sql`, or whole rows of one `table`. To search by words instead, use `recall_memory`. The tables and their columns: {}. Fields inside the JSON in `body`, `payload` and `receipt` work as columns too, and so do names like `ts`, `sense`, `session_id` and `text`: `SELECT status, content FROM obligations`, `SELECT received_at, sense, text FROM inbound_journal`. `read_as` in the answer says what each such name was read from. `*_ms` columns are epoch milliseconds; the same name without `_ms` is UTC ISO text. Secrets are redacted. You get 100 rows or 64 KiB by default, at most 500 rows or 128 KiB. Before you say what state an app is in, look it up: its App Store state is in the newest `flight_events` rows whose `body` holds `appstore <app> appStoreVersion`, and its TestFlight builds in those holding `appstore <app> build`.", *TABLES_IN_WORDS),
                 json!({
                     "type": "object",
                     "properties": {
                         "sql": {"type": "string", "description": "Single read-only SQL statement (`SELECT`, `WITH ... SELECT`, `EXPLAIN QUERY PLAN SELECT`, or allowlisted `PRAGMA`). Mutually exclusive with `table`."},
-                        "table": {"type": "string", "description": "Structured table name (`obligations`, `episodes`, `habits`, `packets`, `cares`, `flight_events`, `turn_attempts`, `inbound_journal`, `jobs`, `approvals`, `arc_records`, or `records`). Mutually exclusive with `sql`."},
-                        "id": {"type": "string", "description": "Optional exact record id filter for structured `table` lookup."},
-                        "lane": {"type": "string", "enum": ["outward", "inner"], "description": "Optional lane filter when querying `obligations`."},
-                        "kind": {"type": "string", "description": "Optional kind filter when querying `arc_records`/`records`."},
-                        "day": {"type": "string", "description": "Optional `YYYY-MM-DD` day filter when querying `flight_events`."},
-                        "status": {"type": "string", "description": "Optional status filter for `jobs`, `turn_attempts`, or `side_effect_journal`."},
+                        "table": {"type": "string", "description": "A table to read whole rows from. Mutually exclusive with `sql`."},
+                        "id": {"type": "string", "description": "With `table`: only the row with this id."},
+                        "lane": {"type": "string", "enum": ["outward", "inner"], "description": "With `table`: only rows in this lane (`obligations`)."},
+                        "kind": {"type": "string", "description": "With `table`: only rows of this kind."},
+                        "day": {"type": "string", "description": "With `table`: only rows from this `YYYY-MM-DD` day (`flight_events`)."},
+                        "status": {"type": "string", "description": "With `table`: only rows with this status."},
                         "offset": {"type": "integer", "minimum": 0, "description": "Optional row offset for structured `table` lookup pagination (default 0)."},
                         "limit": {"type": "integer", "minimum": 1, "maximum": MAX_QUERY_ROWS_CAP, "description": "Maximum rows to return (default 100, capped at 500)."},
                         "max_bytes": {"type": "integer", "minimum": 1024, "maximum": MAX_QUERY_BYTES_CAP, "description": "Maximum serialized row payload bytes (default 65536, capped at 131072)."}

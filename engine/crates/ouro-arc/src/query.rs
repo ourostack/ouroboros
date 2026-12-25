@@ -2,7 +2,8 @@
 //! `flight_events` retention compaction + `VACUUM`.
 
 use crate::error::{ArcError, Result};
-use crate::store::ArcStore;
+use crate::schema;
+use crate::store::{ArcStore, OpenPhase};
 use crate::util::{day_from_ms, to_i64};
 use ouro_core::{Clock, SystemClock};
 use rusqlite::config::DbConfig;
@@ -12,6 +13,7 @@ use serde::Serialize;
 use serde_json::{Map, Value, json};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::sync::LazyLock;
 
 pub const DEFAULT_QUERY_MAX_ROWS: usize = 100;
 pub const MAX_QUERY_ROWS_CAP: usize = 500;
@@ -62,6 +64,87 @@ const ALLOWED_READONLY_PRAGMAS: &[&str] = &[
     "JOURNAL_MODE",
 ];
 
+/// Columns that keep the store straight and answer nothing an agent asks its memory.
+const HOUSEKEEPING: &[&str] = &["generation", "source_path", "source_sha256"];
+
+/// Columns that hold a JSON document, whose fields can be asked for like columns.
+const DOCUMENTS: &[&str] = &["body", "payload", "receipt"];
+
+/// The session a message belongs to.
+const SESSION: &str =
+    "coalesce(payload->>'$.session', transport || ':' || (payload->>'$.params.conversation_id'))";
+/// Where a `turn_attempts` row's message is.
+const MESSAGE: &str = "main.inbound_journal WHERE idempotency_key = inbound_key";
+/// Where what a `side_effect_journal` row sent is.
+const SENT: &str = "main.side_effect_payloads AS sent \
+     WHERE sent.idempotency_key = side_effect_journal.idempotency_key";
+
+/// Names agents used for what a table does hold, taken from lookups that failed: the table, the
+/// names, the SQL that reads it, and the row that SQL reads when it isn't the table's own. A name
+/// belongs here only when it means exactly that. These win over a JSON field of the same name: a
+/// few `flight_events` have a `payload` field, and reading that would find next to nothing. A
+/// moment is listed as `*_ms`; its name without `_ms` reads it as ISO text.
+#[rustfmt::skip]
+const OTHER_NAMES: &[(&str, &[&str], &str, &str)] = &[
+    ("inbound_journal", &["id", "key", "inbound_key", "source_id"], "idempotency_key", ""),
+    ("inbound_journal", &["sense"], "transport", ""),
+    ("inbound_journal", &["body", "payload_json"], "payload", ""),
+    ("inbound_journal", &["created_at_ms", "ts_ms"], "received_at_ms", ""),
+    ("inbound_journal", &["session_id", "session_key"], SESSION, ""),
+    ("inbound_journal", &["conversation_id"], "coalesce(payload->>'$.params.conversation_id', \
+        substr(payload->>'$.session', instr(payload->>'$.session', ':') + 1))", ""),
+    ("inbound_journal", &["sender_id"], "payload->>'$.params.sender_external_id'", ""),
+    ("inbound_journal", &["text"], "coalesce(payload->>'$.message', \
+        (SELECT group_concat(value->>'$.text', char(10)) \
+         FROM json_each(payload, '$.params.content_blocks')))", ""),
+    ("turn_attempts", &["id", "key", "idempotency_key"], "inbound_key", ""),
+    ("turn_attempts", &["error"], "last_error", ""),
+    ("turn_attempts", &["started_at_ms"], "last_started_ms", ""),
+    ("turn_attempts", &["created_at_ms", "received_at_ms"], "received_at_ms", MESSAGE),
+    ("turn_attempts", &["session_id", "session_key"], SESSION, MESSAGE),
+    ("turn_attempts", &["body", "payload"], "payload", MESSAGE),
+    ("side_effect_journal", &["id", "key"], "idempotency_key", ""),
+    ("side_effect_journal", &["kind"], "action", ""),
+    ("side_effect_journal", &["created_at_ms", "ts_ms"], "attempted_at_ms", ""),
+    ("side_effect_journal", &["payload", "payload_json", "body", "request"], "payload", SENT),
+    ("side_effect_journal", &["sense"], "payload->>'$.transport'", SENT),
+    ("side_effect_journal", &["conversation_id"], "payload->>'$.conversation_id'", SENT),
+    ("side_effect_journal", &["text"], "payload->>'$.text'", SENT),
+    ("flight_events", &["payload"], "body", ""),
+    ("flight_events", &["kind", "event"], "coalesce(body->>'$.event', body->>'$.kind')", ""),
+    ("flight_events", &["created_at_ms", "ts_ms"], "coalesce(body->>'$.at_ms', \
+        CAST(unixepoch(body->>'$.recordedAt', 'subsec') * 1000 AS INTEGER))", ""),
+    ("jobs", &["id"], "job_id", ""),
+    ("evolution_trace_lines", &["id"], "case_id", ""),
+    ("counters", &["id"], "name", ""),
+    ("control_flags", &["id"], "name", ""),
+    ("migration_receipts", &["id"], "name", ""),
+];
+
+/// Every queryable table with its columns, read from the schema itself; tables with the same
+/// columns are listed together.
+pub static TABLES_IN_WORDS: LazyLock<String> = LazyLock::new(|| {
+    let read = || -> Result<BTreeMap<String, Vec<&str>>> {
+        let mut conn = Connection::open_in_memory()?;
+        schema::migrate(&mut conn, &mut OpenPhase::VersionRead)?;
+        let mut same = BTreeMap::<String, Vec<&str>>::new();
+        for &table in QUERYABLE_TABLES {
+            same.entry(told(&columns(&conn, table)?))
+                .or_default()
+                .push(table);
+        }
+        Ok(same)
+    };
+    let Ok(same) = read() else {
+        return QUERYABLE_TABLES.join(", ");
+    };
+    let mut lines: Vec<String> = (same.iter())
+        .map(|(columns, tables)| format!("{} ({columns})", tables.join(", ")))
+        .collect();
+    lines.sort();
+    lines.join("; ")
+});
+
 /// Bounds enforced on read-only queries against `ouro.db`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct QueryOptions {
@@ -97,6 +180,9 @@ pub struct ReadOnlyQueryResult {
     pub row_count: usize,
     pub truncated: bool,
     pub truncation_reason: Option<String>,
+    /// The SQL behind each name the query used that its table doesn't have.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub read_as: BTreeMap<String, String>,
 }
 
 /// On-disk size and table row counts for `state/ouro.db`.
@@ -353,6 +439,7 @@ fn execute_readonly_stmt(
     bind: Vec<Sql>,
     opts: QueryOptions,
     parse_json_cols: bool,
+    given: &Given,
 ) -> Result<ReadOnlyQueryResult> {
     let max_rows = opts.max_rows.clamp(1, MAX_QUERY_ROWS_CAP);
     let max_bytes = opts.max_bytes.clamp(1024, MAX_QUERY_BYTES_CAP);
@@ -364,8 +451,15 @@ fn execute_readonly_stmt(
             detail: "SQLite refused statement because it is not read-only".into(),
         });
     }
-    let columns: Vec<String> = stmt.column_names().into_iter().map(String::from).collect();
+    let mut columns: Vec<String> = stmt.column_names().into_iter().map(String::from).collect();
     let col_count = columns.len();
+    // `SELECT *` also returns the names a table was given; one that only repeats a column is noise.
+    let repeats: Vec<Option<usize>> = (columns.iter())
+        .map(|name| {
+            let sql = given.values().find_map(|names| names.get(name))?;
+            columns.iter().position(|column| column == sql)
+        })
+        .collect();
     let mut rows_iter = stmt.query(params_from_iter(bind))?;
 
     let mut out_rows = Vec::new();
@@ -382,6 +476,11 @@ fn execute_readonly_stmt(
         let mut obj = Map::with_capacity(col_count);
         for (idx, col) in columns.iter().enumerate() {
             let val = row.get_ref(idx)?;
+            if let Some(column) = repeats[idx]
+                && row.get_ref(column)? == val
+            {
+                continue;
+            }
             let should_parse =
                 parse_json_cols && matches!(col.as_str(), "body" | "payload" | "receipt");
             obj.insert(col.clone(), sql_cell_to_json(val, should_parse));
@@ -398,13 +497,233 @@ fn execute_readonly_stmt(
     }
 
     let row_count = out_rows.len();
+    columns.retain(|name| row_count == 0 || out_rows.iter().any(|row| row.get(name).is_some()));
     Ok(ReadOnlyQueryResult {
         columns,
         rows: out_rows,
         row_count,
         truncated,
         truncation_reason,
+        read_as: BTreeMap::new(),
     })
+}
+
+/// For one query: each table, as the query writes it, with the names it was given and their SQL.
+type Given = BTreeMap<String, BTreeMap<String, String>>;
+
+/// Runs a statement. When it uses a name its table doesn't have, but the thing is there under
+/// another name or inside the row's JSON, the table is given that name and the statement runs
+/// again as it was written. When it isn't there, the error says what is.
+fn execute_by_name(
+    conn: &Connection,
+    sql: &str,
+    bind: &[Sql],
+    opts: QueryOptions,
+    parse_json_cols: bool,
+) -> Result<ReadOnlyQueryResult> {
+    let tables: BTreeMap<String, &'static str> = sql
+        .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+        .map(str::to_ascii_lowercase)
+        .filter_map(|word| resolve_queryable_table(&word).map(|table| (word, table)))
+        .collect();
+    let mut given = Given::new();
+    let mut read_as = BTreeMap::new();
+    loop {
+        let ran = execute_readonly_stmt(conn, sql, bind.to_vec(), opts, parse_json_cols, &given);
+        let msg = match ran {
+            Ok(found) => return Ok(ReadOnlyQueryResult { read_as, ..found }),
+            Err(ArcError::Sqlite(rusqlite::Error::SqlInputError { msg, .. }))
+                if msg.starts_with("no such ") =>
+            {
+                msg
+            }
+            Err(other) => return Err(other),
+        };
+        let mut helped = false;
+        if let Some(column) = msg.strip_prefix("no such column: ") {
+            let name = column.rsplit('.').next().unwrap_or(column);
+            for (said, &table) in &tables {
+                let has = |column: &String| column.eq_ignore_ascii_case(name);
+                if given
+                    .get(said)
+                    .is_some_and(|names| names.contains_key(name))
+                    || columns(conn, table)?.iter().any(has)
+                {
+                    continue;
+                }
+                if let Some(found) = find_name(conn, table, name)? {
+                    if found.sql != name {
+                        read_as.insert(format!("{said}.{name}"), found.to_string());
+                    }
+                    let names = given.entry(said.clone()).or_default();
+                    names.insert(name.to_string(), found.sql);
+                    helped = true;
+                }
+            }
+        } else if let Some(said) = msg.strip_prefix("no such table: ") {
+            let said = said.to_ascii_lowercase();
+            if tables.contains_key(&said) && !given.contains_key(&said) {
+                given.insert(said, BTreeMap::new());
+                helped = true;
+            }
+        }
+        if !helped {
+            let mut there = Vec::new();
+            for table in tables.values() {
+                there.push(format!("`{table}` has {}", contents(conn, table)?));
+            }
+            if there.is_empty() || msg.starts_with("no such table") {
+                there = vec![format!("The tables are {}", *TABLES_IN_WORDS)];
+            }
+            return Err(ArcError::Invalid {
+                what: "sql",
+                detail: format!("{msg}. {}", there.join(". ")),
+            });
+        }
+        for (said, names) in &given {
+            let names: String = (names.iter())
+                .map(|(name, sql)| format!(", {sql} AS \"{name}\""))
+                .collect();
+            // A view on this connection alone, in memory. The file itself is open read-only, and
+            // `query_only`, which would refuse the view too, is back on before the query runs.
+            conn.execute_batch(&format!(
+                "PRAGMA query_only = OFF; DROP VIEW IF EXISTS temp.{said}; \
+                 CREATE TEMP VIEW {said} AS SELECT *{names} FROM main.{}; PRAGMA query_only = ON;",
+                tables[said]
+            ))?;
+        }
+    }
+}
+
+/// Where a name a table doesn't have was found.
+struct Found {
+    sql: String,
+    /// `(rows with it, rows)`, for a JSON field that not every row has.
+    in_rows: Option<(u64, u64)>,
+}
+
+impl std::fmt::Display for Found {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.sql)?;
+        match self.in_rows {
+            Some((some, all)) if some < all => {
+                write!(f, " ({some} of {all} rows have it; the rest are null)")
+            }
+            _ => Ok(()),
+        }
+    }
+}
+
+/// Finds what `name` means in `table`: a column spelled a little differently, a name agents are
+/// known to use, a field in the row's JSON, or the ISO text of a moment kept as `<name>_ms`.
+fn find_name(conn: &Connection, table: &str, name: &str) -> Result<Option<Found>> {
+    let plain = |name: &str| name.replace('_', "").to_ascii_lowercase();
+    let wanted = plain(name);
+    let found = |sql: String| Ok(Some(Found { sql, in_rows: None }));
+    if !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+        return Ok(None);
+    }
+    // A view has no `rowid` unless it is given one.
+    if wanted == "rowid" {
+        return found("rowid".into());
+    }
+    if let Some(column) = (columns(conn, table)?.into_iter()).find(|c| plain(c) == wanted) {
+        return found(column);
+    }
+    let known = (OTHER_NAMES.iter())
+        .find(|(of, names, ..)| *of == table && names.iter().any(|name| plain(name) == wanted));
+    if let Some((_, _, sql, row)) = known {
+        return found(match *row {
+            "" => (*sql).to_string(),
+            row => format!("(SELECT {sql} FROM {row})"),
+        });
+    }
+    let same = fields(conn, table)?
+        .into_iter()
+        .find(|f| plain(&f.name) == wanted);
+    if let Some(Field {
+        document,
+        name,
+        rows,
+    }) = same
+    {
+        let all = conn.query_row(&format!("SELECT count(*) FROM main.{table}"), [], |r| {
+            r.get(0)
+        })?;
+        return Ok(Some(Found {
+            sql: format!("{document}->>'$.\"{name}\"'"),
+            in_rows: Some((rows, all)),
+        }));
+    }
+    if wanted.ends_with("ms") {
+        return Ok(None);
+    }
+    Ok(
+        find_name(conn, table, &format!("{name}_ms"))?.map(|Found { sql, in_rows }| Found {
+            sql: format!("strftime('%Y-%m-%dT%H:%M:%fZ', ({sql}) / 1000.0, 'unixepoch')"),
+            in_rows,
+        }),
+    )
+}
+
+fn columns(conn: &Connection, table: &str) -> Result<Vec<String>> {
+    let mut stmt = conn.prepare("SELECT name FROM pragma_table_info(?1, 'main')")?;
+    let names = stmt.query_map([table], |r| r.get(0))?;
+    Ok(names.collect::<rusqlite::Result<_>>()?)
+}
+
+/// A field in a table's JSON documents, and how many rows have it.
+struct Field {
+    document: String,
+    name: String,
+    rows: u64,
+}
+
+/// The fields a table's JSON documents have, the most common first.
+fn fields(conn: &Connection, table: &str) -> Result<Vec<Field>> {
+    let mut found = Vec::new();
+    for document in columns(conn, table)? {
+        if !DOCUMENTS.contains(&document.as_str()) {
+            continue;
+        }
+        let mut stmt = conn.prepare(&format!(
+            "SELECT key, count(*) FROM main.{table}, json_each({document}) \
+             WHERE json_type({document}) = 'object' AND key NOT GLOB '*[^A-Za-z0-9_]*' \
+             GROUP BY key ORDER BY count(*) DESC, key"
+        ))?;
+        let rows = stmt.query_map([], |r| {
+            Ok(Field {
+                document: document.clone(),
+                name: r.get(0)?,
+                rows: r.get(1)?,
+            })
+        })?;
+        found.extend(rows.collect::<rusqlite::Result<Vec<_>>>()?);
+    }
+    Ok(found)
+}
+
+/// A table's columns as an agent is told them.
+fn told(columns: &[String]) -> String {
+    let useful = |c: &&str| !HOUSEKEEPING.contains(c);
+    let columns: Vec<&str> = columns.iter().map(String::as_str).filter(useful).collect();
+    columns.join(", ")
+}
+
+/// A table's columns, and the fields in its JSON.
+fn contents(conn: &Connection, table: &str) -> Result<String> {
+    let mut said = told(&columns(conn, table)?);
+    let fields = fields(conn, table)?;
+    for document in DOCUMENTS {
+        let names: Vec<&str> = (fields.iter())
+            .filter(|f| f.document == *document)
+            .map(|f| f.name.as_str())
+            .collect();
+        if !names.is_empty() {
+            said.push_str(&format!("; in `{document}`: {}", names.join(", ")));
+        }
+    }
+    Ok(said)
 }
 
 /// Resolves a table name (accepting `"records"` as alias for `"arc_records"`).
@@ -425,7 +744,7 @@ pub fn query_readonly_sql(
 ) -> Result<ReadOnlyQueryResult> {
     let validated = validate_readonly_sql(sql)?;
     let conn = open_readonly_connection(db_path)?;
-    execute_readonly_stmt(&conn, &validated, Vec::new(), opts, false)
+    execute_by_name(&conn, &validated, &[], opts, false)
 }
 
 /// Runs a structured, parameterized read-only table lookup against `db_path`.
@@ -439,8 +758,8 @@ pub fn query_readonly_table(
         return Err(ArcError::Invalid {
             what: "table",
             detail: format!(
-                "unknown table `{table_name}`; queryable tables: {}",
-                QUERYABLE_TABLES.join(", ")
+                "no such table: {table_name}. The tables are {}",
+                *TABLES_IN_WORDS
             ),
         });
     };
@@ -448,68 +767,17 @@ pub fn query_readonly_table(
     let mut clauses: Vec<String> = Vec::new();
     let mut bind: Vec<Sql> = Vec::new();
 
-    if let Some(id) = filter.id.as_deref().filter(|s| !s.is_empty()) {
-        let col = match table {
-            "jobs" => Some("job_id"),
-            "inbound_journal" | "side_effect_journal" => Some("idempotency_key"),
-            "turn_attempts" => Some("inbound_key"),
-            "evolution_trace_lines" => Some("case_id"),
-            "counters" | "control_flags" | "migration_receipts" => Some("name"),
-            "flight_events" | "notice_dedup" | "notice_rate" | "notice_backoff" => None,
-            _ => Some("id"),
-        };
-        let Some(col) = col else {
-            return Err(ArcError::Invalid {
-                what: "id",
-                detail: format!("table `{table}` does not support an `id` filter"),
-            });
-        };
-        bind.push(Sql::Text(id.to_string()));
-        clauses.push(format!("{col} = ?{}", bind.len()));
-    }
-    if let Some(lane) = filter.lane.as_deref().filter(|s| !s.is_empty()) {
-        if table != "obligations" {
-            return Err(ArcError::Invalid {
-                what: "lane",
-                detail: format!("`lane` filter is only valid on `obligations`, not `{table}`"),
-            });
+    for (name, value) in [
+        ("id", &filter.id),
+        ("lane", &filter.lane),
+        ("kind", &filter.kind),
+        ("day", &filter.day),
+        ("status", &filter.status),
+    ] {
+        if let Some(value) = value.as_deref().filter(|v| !v.is_empty()) {
+            bind.push(Sql::Text(value.to_string()));
+            clauses.push(format!("{name} = ?{}", bind.len()));
         }
-        bind.push(Sql::Text(lane.to_string()));
-        clauses.push(format!("lane = ?{}", bind.len()));
-    }
-    if let Some(kind) = filter.kind.as_deref().filter(|s| !s.is_empty()) {
-        if table != "arc_records" {
-            return Err(ArcError::Invalid {
-                what: "kind",
-                detail: format!(
-                    "`kind` filter is only valid on `arc_records` (`records`), not `{table}`"
-                ),
-            });
-        }
-        bind.push(Sql::Text(kind.to_string()));
-        clauses.push(format!("kind = ?{}", bind.len()));
-    }
-    if let Some(day) = filter.day.as_deref().filter(|s| !s.is_empty()) {
-        if table != "flight_events" {
-            return Err(ArcError::Invalid {
-                what: "day",
-                detail: format!("`day` filter is only valid on `flight_events`, not `{table}`"),
-            });
-        }
-        bind.push(Sql::Text(day.to_string()));
-        clauses.push(format!("day = ?{}", bind.len()));
-    }
-    if let Some(status) = filter.status.as_deref().filter(|s| !s.is_empty()) {
-        if !matches!(table, "jobs" | "turn_attempts" | "side_effect_journal") {
-            return Err(ArcError::Invalid {
-                what: "status",
-                detail: format!(
-                    "`status` filter is only valid on `jobs`, `turn_attempts`, or `side_effect_journal`, not `{table}`"
-                ),
-            });
-        }
-        bind.push(Sql::Text(status.to_string()));
-        clauses.push(format!("status = ?{}", bind.len()));
     }
 
     let order_by = match table {
@@ -541,7 +809,7 @@ pub fn query_readonly_table(
     let sql = format!(
         "SELECT * FROM {table}{where_sql} ORDER BY {order_by} LIMIT ?{limit_idx} OFFSET ?{offset_idx}"
     );
-    execute_readonly_stmt(&conn, &sql, bind, opts, true)
+    execute_by_name(&conn, &sql, &bind, opts, true)
 }
 
 /// Returns database file size, WAL size, and live row counts for `db_path` without creating it.
@@ -691,5 +959,30 @@ mod tests {
             i64::try_from(SQLITE_BUSY_TIMEOUT.as_millis()).unwrap()
         );
         assert_eq!(query_only, 1);
+    }
+
+    #[test]
+    fn every_other_name_reads_in_its_table() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("ouro.db");
+        let _store = ArcStore::open(&db).unwrap();
+        let conn = open_readonly_connection(&db).unwrap();
+        for (table, names, ..) in OTHER_NAMES {
+            let columns = columns(&conn, table).unwrap();
+            let without_ms = names.iter().filter_map(|name| name.strip_suffix("_ms"));
+            for name in names.iter().copied().chain(without_ms) {
+                assert!(
+                    !columns.contains(&name.to_string()),
+                    "{table}.{name} is a column"
+                );
+                let read = query_readonly_sql(
+                    &db,
+                    &format!("SELECT {name} FROM {table}"),
+                    QueryOptions::default(),
+                );
+                let read = read.unwrap_or_else(|e| panic!("{table}.{name}: {e}"));
+                assert!(read.read_as.contains_key(&format!("{table}.{name}")));
+            }
+        }
     }
 }
