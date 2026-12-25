@@ -305,10 +305,10 @@ export const COMMAND_REGISTRY: Record<string, CommandHelp & { category: CommandC
   },
   a2a: {
     category: "Friends",
-    description: "Publish A2A cards, onboard agent peers, and run the A2A sense server",
-    usage: "ouro a2a <card|onboard|serve> [--agent <name>]",
-    example: "ouro a2a card --agent <agent> --base-url https://agent.example",
-    subcommands: ["card", "onboard", "serve"],
+    description: "Meet other agents: show this one's card or DID, add theirs, and write to them",
+    usage: "ouro a2a <card|identity|onboard|message|outbox|escalation|delegated-commands|serve> [--agent <name>]",
+    example: "ouro a2a card --agent <agent>",
+    subcommands: ["card", "identity", "onboard", "message", "outbox", "escalation", "delegated-commands", "serve"],
   },
   mail: {
     category: "Auth",
@@ -680,9 +680,34 @@ const SUBCOMMAND_HELP: Record<string, CommandHelp> = {
     example: "ouro connect workbench --agent <agent>",
   },
   "a2a card": {
-    description: "Print this agent's A2A Agent Card",
+    description: "Print this agent's A2A Agent Card. An agent on ouro-v2 answers with the card it serves, so it takes no --base-url",
     usage: "ouro a2a card [--agent <name>] [--base-url <url>] [--json]",
-    example: "ouro a2a card --agent <agent> --base-url https://agent.example --json",
+    example: "ouro a2a card --agent <agent> --json",
+  },
+  "a2a identity": {
+    description: "Print this machine's own DID, or with --agent that agent's. --change-key gives the agent a new key",
+    usage: "ouro a2a identity [--identity-file <path> | --agent <name> [--copy-for-v2 | --change-key]] [--json]",
+    example: "ouro a2a identity --agent <agent>",
+  },
+  "a2a message": {
+    description: "Write to another agent from this machine, signed with this machine's own key",
+    usage: "ouro a2a message --to <card-url> --text <text> [--context <id>] [--delegated] [--identity-file <path>] [--json]",
+    example: "ouro a2a message --to https://peer.example/.well-known/agent-card.json --text \"Is the report ready?\"",
+  },
+  "a2a outbox": {
+    description: "What another agent left for this machine: list it, say it arrived, or close a report it filed",
+    usage: "ouro a2a outbox <list|ack|resolve> --to <card-url> [--since <cursor>] [--ids <id,id,...>] [--report <id> --version <version> --note <text>] [--identity-file <path>] [--json]",
+    example: "ouro a2a outbox list --to https://peer.example/.well-known/agent-card.json",
+  },
+  "a2a escalation": {
+    description: "Which friends' agents may reach the person through an agent on v1. An agent on ouro-v2 goes by its trust in the friend",
+    usage: "ouro a2a escalation <grant|revoke|list> [--friend <id>] [--did <did:key>] [--source <text>] [--agent <name>]",
+    example: "ouro a2a escalation list --agent <agent>",
+  },
+  "a2a delegated-commands": {
+    description: "Which friends' agents may run commands as an agent on v1. An agent on ouro-v2 goes by its trust in the friend",
+    usage: "ouro a2a delegated-commands <grant|revoke|list> [--friend <id>] [--did <did:key>] [--expires <ISO date>] [--source <text>] [--json] [--agent <name>]",
+    example: "ouro a2a delegated-commands list --agent <agent>",
   },
   "a2a onboard": {
     description: "Add another agent as a friend, by its card or its DID, so this agent knows it and can answer it",
@@ -695,7 +720,7 @@ const SUBCOMMAND_HELP: Record<string, CommandHelp> = {
     example: "ouro gateway serve --keys-dir /mnt/user/appdata/credit-gateway/keys --port 8787",
   },
   "a2a serve": {
-    description: "Run this agent's local A2A JSON-RPC sense server",
+    description: "Serve an agent on v1 to other agents in the foreground. For an agent on ouro-v2, use ouro connect a2a",
     usage: "ouro a2a serve [--agent <name>] [--host <host>] [--port <port>] [--base-url <url>] [--path <path>]",
     example: "ouro a2a serve --agent <agent> --base-url https://agent.example",
   },
