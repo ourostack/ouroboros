@@ -3966,8 +3966,7 @@ impl Host {
                         Level::Info,
                         &[("kind", json!("approval")), ("how", json!(how))],
                     );
-                    let note = carry_on_note(approved, Some(resolved));
-                    return self.run_model(ctx, ck, &approved.session_id, note, Vec::new());
+                    return self.carry_on(ctx, ck, approved, Some(resolved));
                 }
                 (Some(_), _) => {
                     let detail = match &resumed.reply {
@@ -4183,7 +4182,19 @@ impl Host {
         if !spent {
             return self.resume_approved(ctx, ck, &approved);
         }
-        let note = carry_on_note(&approved, disposition);
+        self.carry_on(ctx, ck, &approved, disposition)
+    }
+
+    /// Finishes the turn of a card whose answer is spent.
+    fn carry_on(
+        &self,
+        ctx: &mut Ctx<'_>,
+        ck: &str,
+        approved: &Approved,
+        disposition: Option<ResumedDisposition>,
+    ) -> bool {
+        ctx.sender.effective = approved.trust(ctx.sender.effective);
+        let note = carry_on_note(approved, disposition);
         self.run_model(ctx, ck, &approved.session_id, note, Vec::new())
     }
 
