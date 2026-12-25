@@ -546,13 +546,19 @@ impl ModelExecutor for Heard {
 
 #[test]
 fn guidance_left_during_an_approval_reaches_the_turn_it_resumes_once() {
+    check_approval_guidance(Trust::Friend);
+    check_approval_guidance(Trust::Family);
+}
+
+fn check_approval_guidance(requester: Trust) {
     let dir = tempfile::tempdir().unwrap();
     let root = synthetic_bundle(dir.path(), &agent(json!({})));
     let ran = Arc::new(AtomicUsize::new(0));
     let d = Daemon::open(&root)
         .unwrap()
         .with_tools(Box::new(Danger(ran.clone())));
-    let req = TurnRequest::new("s3", r#"/tool wire_money {"amount":5}"#);
+    let mut req = TurnRequest::new("s3", r#"/tool wire_money {"amount":5}"#);
+    req.trust = requester;
     let waiting = d.run_turn(&req, &SyntheticModel).unwrap();
     let approval = waiting.approval.unwrap();
 
@@ -599,17 +605,23 @@ fn guidance_left_during_an_approval_reaches_the_turn_it_resumes_once() {
     resumed.trust = Trust::Family;
     d.resume(&resumed, &answer, &model).unwrap();
     let heard = model.0.lock().unwrap().clone();
-    assert!(
-        heard.contains("private xxx") && !heard.contains("the end"),
-        "{heard}"
-    );
+    assert!(heard.contains(&format!("trust: {requester:?}")), "{heard}");
+    if requester == Trust::Family {
+        assert!(heard.contains(&text), "{heard}");
+    } else {
+        assert!(
+            !heard.contains("private xxx") && !heard.contains("the end"),
+            "{heard}"
+        );
+    }
     assert_eq!(
         ran.load(Ordering::SeqCst),
         1,
         "the approved call still runs"
     );
-    d.run_turn(&TurnRequest::new("s3", "and now?"), &model)
-        .unwrap();
+    let mut next = TurnRequest::new("s3", "and now?");
+    next.trust = requester;
+    d.run_turn(&next, &model).unwrap();
     let heard = model.0.lock().unwrap();
     let tail = heard.find("tool_result").unwrap();
     assert_eq!(
