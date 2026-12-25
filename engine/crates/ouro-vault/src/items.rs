@@ -1,15 +1,17 @@
 //! The items v2 keeps in an agent's vault, in the shapes `ouro` reads and writes too.
 
 use crate::AgentVault;
-use crate::client::Items;
+use crate::client::{self, Items};
 use crate::error::VaultError;
 use crate::local::Secret;
+use crate::unlock;
 use base64::Engine;
 use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
 use serde_json::{Map, Value, json};
 use zeroize::Zeroizing;
 
-const COPILOT: &str = "providers/github-copilot";
+/// The Copilot credential `ouro` reads too, which has no place for an integration id.
+const SHARED_COPILOT: &str = "providers/github-copilot";
 const COPIES_KEY: &str = "runtime/copies-key";
 
 /// What an item's login holds.
@@ -32,18 +34,24 @@ impl AgentVault {
         item_in(&self.read()?, name)
     }
 
-    /// The agent's Copilot credential as JSON, `{githubToken, baseUrl?}`.
-    pub fn copilot_credential(&self) -> Result<Option<Secret>, VaultError> {
+    /// Moves the item called `name` to the vault's trash, if it is there.
+    pub fn remove(&self, name: &str) -> Result<(), VaultError> {
+        let opened = unlock::open(&self.unlocks, &self.at)?;
+        opened.settle(client::lock(&opened.client).remove(name))
+    }
+
+    /// The Copilot credential in the item `name` as JSON, `{githubToken, baseUrl?, integrationId?}`.
+    pub fn copilot_credential(&self, name: &str) -> Result<Option<Secret>, VaultError> {
         let items = self.read()?;
-        let Some(item) = item_in(&items, COPILOT)? else {
+        let Some(item) = item_in(&items, name)? else {
             return Ok(None);
         };
-        if items.all.iter().filter(|item| item.name == COPILOT).count() > 1 {
+        if items.all.iter().filter(|item| item.name == name).count() > 1 {
             return Err(VaultError::failed(format!(
-                "the vault holds more than one {COPILOT}; a person needs to sign in to it and delete the wrong one"
+                "the vault holds more than one {name}; a person needs to sign in to it and delete the wrong one"
             )));
         }
-        let invalid = || VaultError::failed(format!("the vault's {COPILOT} is not one ouro wrote"));
+        let invalid = || VaultError::failed(format!("the vault's {name} is not one ouro wrote"));
         let record: Value = serde_json::from_str(&item.password).map_err(|_| invalid())?;
         let token = record["credentials"]["githubToken"].as_str();
         let token = token.filter(|t| !t.trim().is_empty());
@@ -51,20 +59,24 @@ impl AgentVault {
             return Err(invalid());
         }
         let mut credential = json!({"githubToken": token.ok_or_else(invalid)?});
-        match &record["config"]["baseUrl"] {
-            Value::Null => {}
-            Value::String(url) if !url.trim().is_empty() => credential["baseUrl"] = json!(url),
-            _ => return Err(invalid()),
+        for setting in ["baseUrl", "integrationId"] {
+            match &record["config"][setting] {
+                Value::Null => {}
+                Value::String(value) if !value.trim().is_empty() => {
+                    credential[setting] = json!(value);
+                }
+                _ => return Err(invalid()),
+            }
         }
         Ok(Some(Zeroizing::new(credential.to_string())))
     }
 
-    /// Saves a Copilot credential: a bare token, or JSON with a token and maybe a base URL.
-    pub fn save_copilot_credential(&self, text: &str) -> Result<(), VaultError> {
-        let (token, base_url) = copilot_parts(text)?;
+    /// Saves a Copilot credential in the item `name`: a bare token, or JSON with a
+    /// token and maybe a base URL and, except in the item `ouro` shares, an integration id.
+    pub fn save_copilot_credential(&self, name: &str, text: &str) -> Result<(), VaultError> {
+        let (token, config) = copilot_parts(text, name != SHARED_COPILOT)?;
         let now = jiff::Timestamp::now();
         let now = format!("{now:.3}");
-        let config = base_url.map_or(json!({}), |url| json!({"baseUrl": url}));
         let record = json!({
             "schemaVersion": 1,
             "kind": "provider-credential",
@@ -75,7 +87,7 @@ impl AgentVault {
             "provenance": {"source": "manual", "updatedAt": now},
         });
         self.write(
-            COPILOT,
+            name,
             "github-copilot",
             &Zeroizing::new(record.to_string()),
             "Ouro provider credentials. The vault item password is a versioned JSON payload.",
@@ -182,29 +194,37 @@ fn a2a_item(did: &str) -> Result<String, VaultError> {
     }
 }
 
-fn copilot_parts(text: &str) -> Result<(Secret, Option<String>), VaultError> {
+/// The token, and the settings that go beside it.
+fn copilot_parts(text: &str, keeps_id: bool) -> Result<(Secret, Map<String, Value>), VaultError> {
     let text = text.trim();
     let mut token = Zeroizing::new(text.to_owned());
-    let mut base_url = None;
+    let mut config = Map::new();
     if text.starts_with('{') {
         let fields: Map<String, Value> = serde_json::from_str(text)
             .map_err(|_| VaultError::failed("the Copilot credential is not readable JSON"))?;
         token = Secret::default();
         for (name, value) in &fields {
             let value = value.as_str().map(str::trim).unwrap_or_default();
-            match name.as_str() {
-                "token" | "githubToken" => token = Zeroizing::new(value.to_owned()),
-                "base_url" | "baseUrl" => base_url = Some(value.to_owned()),
+            let setting = match name.as_str() {
+                "token" | "githubToken" => {
+                    token = Zeroizing::new(value.to_owned());
+                    continue;
+                }
+                "base_url" | "baseUrl" => "baseUrl",
+                "integration_id" | "integrationId" if keeps_id => "integrationId",
                 other => {
                     return Err(VaultError::failed(format!(
                         "the vault's Copilot record keeps only a token and a base URL, not {other}"
                     )));
                 }
+            };
+            if !value.is_empty() {
+                config.insert(setting.into(), value.into());
             }
         }
     }
     if token.is_empty() {
         return Err(VaultError::failed("the Copilot credential has no token"));
     }
-    Ok((token, base_url.filter(|url| !url.is_empty())))
+    Ok((token, config))
 }

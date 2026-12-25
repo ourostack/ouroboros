@@ -12,11 +12,12 @@
 #[path = "child_registry.rs"]
 pub(crate) mod child_registry;
 
+use crate::DaemonError;
 use crate::ENGINE_NAME;
 use crate::ENGINE_VERSION;
 use crate::SessionLocks;
 use crate::SessionMediaExecutor;
-use crate::credentials::{CredentialLookup, CredentialManager};
+use crate::credentials::{CredentialLookup, CredentialManager, SECOND_COPILOT};
 use crate::hands::mcp_client::McpClientTools;
 use crate::hands::memory_tools::MemoryTools;
 use crate::hands::messages::MessagesTools;
@@ -28,6 +29,7 @@ use crate::proprioception::now_board::{Labels, SEVERAL, is_part};
 use crate::proprioception::receipts;
 use crate::proprioception::steering::Steering;
 use crate::sense_bridge::voice_note_transcriber;
+use crate::signed_in::SignedIn;
 use child_registry::{ChildRegistry, ended};
 use ouro_arc::{
     ArcStore, AttemptOutcome, DEFAULT_QUERY_MAX_BYTES, DEFAULT_QUERY_MAX_ROWS, KIND_CARES,
@@ -40,12 +42,13 @@ use ouro_core::hooks::Hooks;
 use ouro_core::policy::{MemoryApprovalStore, PolicyEngine};
 use ouro_core::redact::SecretRedactor;
 use ouro_core::subagent::{NarrowedTools, stopped_short};
-use ouro_core::telemetry::{Level, TelemetryEvent, TelemetrySink};
+use ouro_core::telemetry::{Level, NullSink, TelemetryEvent, TelemetrySink};
 use ouro_core::turn::{TurnConfig, TurnDeps, TurnObserver, TurnOutcome, run_turn_observed};
 use ouro_core::{
-    CancelToken, Clock, ContentBlock, Effect, Message, ModelExecutor, OsRng, Rng, SpawnError,
-    SubagentHandle, SubagentResult, SubagentSpawner, SubagentSpec, SubagentState, SubagentStatus,
-    ToolCall, ToolContext, ToolDescriptor, ToolExecutor, ToolOutcome, Trust, Usage, random_hex,
+    CancelToken, Clock, ContentBlock, Effect, Message, ModelError, ModelExecutor, OsRng, Rng,
+    SpawnError, SubagentHandle, SubagentResult, SubagentSpawner, SubagentSpec, SubagentState,
+    SubagentStatus, ToolCall, ToolContext, ToolDescriptor, ToolExecutor, ToolOutcome, Trust, Usage,
+    random_hex,
 };
 use ouro_hands::plugins::{Lockfile, Plugin, PluginStore, load_pinned};
 use ouro_hands::skills::{Skill, SkillRegistry, SkillTools, load_bundle_skills_lenient};
@@ -56,7 +59,7 @@ use ouro_hands::{
 };
 use ouro_mind::{DeskKind, DeskRecord};
 use ouro_providers::{
-    CopilotConfig, CopilotProvider, HttpTransport, TransportConfig, UreqTransport,
+    BuildContext, CopilotProvider, ProviderSettings, TransportConfig, UreqTransport,
 };
 use ouro_sandbox::{Sandbox, SandboxSpec};
 use ouro_sense_host::friends::{BundleFriends, FriendDirectory, FriendRecord};
@@ -2580,42 +2583,63 @@ impl SearchKeyProvider for DaemonSearchKeyProvider {
     }
 }
 
-/// The names a Copilot credential is stored under, the first one found being used.
-const COPILOT_CREDENTIALS: [&str; 2] = ["github-copilot", "copilot"];
+/// The names a Copilot credential is stored under, the first one found being used, and the second
+/// sign-in's.
+const COPILOT_CREDENTIALS: [&str; 3] = ["github-copilot", "copilot", SECOND_COPILOT];
+
+type CopilotSearch = SignedIn<std::result::Result<CopilotProvider, ModelError>>;
 
 /// Runs `web_search` through GitHub Copilot's hosted search with the agent's own
-/// `github-copilot` credential, the same one its lanes resolve. Built on first use and kept until
+/// `github-copilot` sign-ins, the same ones its lanes use. Built on first use and kept until
 /// a new credential is stored, so a token exchange is cached like a lane's.
 struct DaemonCopilotSearch {
     credentials: Arc<CredentialManager>,
     clock: Arc<dyn Clock>,
     /// With [`CredentialManager::times_forgotten`] as it was before the credential was read.
-    provider: Mutex<Option<([u64; 2], Arc<CopilotProvider>)>>,
+    provider: Mutex<Option<([u64; 3], Arc<CopilotSearch>)>>,
 }
 
 impl DaemonCopilotSearch {
-    fn provider(&self) -> std::result::Result<Arc<CopilotProvider>, String> {
+    fn provider(&self) -> std::result::Result<Arc<CopilotSearch>, String> {
         let mut built = self.provider.lock().unwrap_or_else(PoisonError::into_inner);
         let forgotten = COPILOT_CREDENTIALS.map(|name| self.credentials.times_forgotten(name));
         if let Some((_, provider)) = built.as_ref().filter(|(at, _)| *at == forgotten) {
             return Ok(Arc::clone(provider));
         }
-        let lookup = CredentialLookup::default();
-        let resolved = COPILOT_CREDENTIALS
-            .iter()
-            .find_map(|name| self.credentials.resolve(name, &lookup).ok())
-            .ok_or_else(|| "no github-copilot credential".to_string())?;
-        let config = CopilotConfig::from_credential_str(resolved.secret.as_str())
-            .map_err(|e| format!("the github-copilot credential is unusable: {e}"))?;
-        self.credentials
-            .register_redaction(config.credential_token());
-        let transport: Arc<dyn HttpTransport> =
-            Arc::new(UreqTransport::new(&TransportConfig::default()));
-        let provider = Arc::new(CopilotProvider::new(
-            config,
-            transport,
-            Arc::clone(&self.clock),
-        ));
+        let ctx = BuildContext {
+            transport: Arc::new(UreqTransport::new(&TransportConfig::default())),
+            clock: Arc::clone(&self.clock),
+            sink: Arc::new(NullSink),
+        };
+        let make = |name| {
+            let (transport, clock) = (Arc::clone(&ctx.transport), Arc::clone(&ctx.clock));
+            let lookup = CredentialLookup::default();
+            SignedIn::new(
+                name,
+                &self.credentials,
+                &lookup,
+                &ctx,
+                move |settings, _| {
+                    let ProviderSettings::Copilot(config) = settings else {
+                        return Err(ModelError::Invalid("not a Copilot credential".into()));
+                    };
+                    Ok(CopilotProvider::new(
+                        config,
+                        transport.clone(),
+                        clock.clone(),
+                    ))
+                },
+            )
+        };
+        let provider = make("github-copilot")
+            .or_else(|first| make("copilot").map_err(|_| first))
+            .map_err(|error| match error {
+                DaemonError::InvalidCredential { detail, .. } => {
+                    format!("the github-copilot credential is unusable: {detail}")
+                }
+                _ => "no github-copilot credential".into(),
+            })?;
+        let provider = Arc::new(provider);
         *built = Some((forgotten, Arc::clone(&provider)));
         Ok(provider)
     }
@@ -2629,7 +2653,12 @@ impl HostedSearch for DaemonCopilotSearch {
     ) -> std::result::Result<Vec<SearchHit>, String> {
         let hits = self
             .provider()?
-            .web_search(query, max_results)
+            .ask(|copilot| {
+                copilot
+                    .as_ref()
+                    .map_err(Clone::clone)?
+                    .web_search(query, max_results)
+            })
             .map_err(|e| e.to_string())?;
         Ok(hits
             .into_iter()
@@ -3085,6 +3114,68 @@ mod web_search_wiring_tests {
             redactor,
         };
         let _ = no_store.get_key(ENV_TAVILY_API_KEY);
+    }
+
+    /// Refuses one token, and searches with any other.
+    fn copilot_refusing(refused: &'static str) -> String {
+        use std::io::{BufRead, BufReader, Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        std::thread::spawn(move || {
+            for client in listener.incoming() {
+                let mut client = BufReader::new(client.unwrap());
+                let (mut head, mut length) = (String::new(), 0);
+                while !head.ends_with("\r\n\r\n") {
+                    let at = head.len();
+                    client.read_line(&mut head).unwrap();
+                    let line = head[at..].to_ascii_lowercase();
+                    if let Some(n) = line.strip_prefix("content-length:") {
+                        length = n.trim().parse().unwrap();
+                    }
+                }
+                client.read_exact(&mut vec![0; length]).unwrap();
+                let hits = r#"[{"title": "Found", "url": "https://found.example/"}]"#;
+                let text = json!([{"type": "output_text", "text": hits}]);
+                let body = json!({"output": [{"type": "message", "content": text}]}).to_string();
+                let (status, body) = if head.contains(refused) {
+                    ("401 Unauthorized", "Bad credentials".to_string())
+                } else {
+                    ("200 OK", body)
+                };
+                let length = body.len();
+                let _ = write!(
+                    client.get_mut(),
+                    "HTTP/1.1 {status}\r\ncontent-length: {length}\r\nconnection: close\r\n\r\n{body}"
+                );
+            }
+        });
+        url
+    }
+
+    #[test]
+    fn copilot_search_moves_to_the_second_sign_in_when_the_first_is_refused() {
+        let url = copilot_refusing("gho_refused");
+        let credentials = creds(
+            Arc::new(MemoryKeychain::new()),
+            &Arc::new(SecretRedactor::new()),
+        );
+        let search = DaemonCopilotSearch {
+            credentials: Arc::clone(&credentials),
+            clock: Arc::new(SystemClock),
+            provider: Mutex::new(None),
+        };
+        let signs_in = |name: &str, token: &str| {
+            let secret = json!({"token": token, "base_url": url}).to_string();
+            credentials.store(name, &secret).unwrap();
+            credentials.forget(name);
+        };
+        signs_in("github-copilot", "gho_refused");
+        let err = search.search("q", 5).unwrap_err();
+        assert!(err.contains("401"), "{err}");
+        signs_in(SECOND_COPILOT, "ghu_works");
+        let hits = search.search("q", 5).unwrap();
+        assert_eq!(hits[0].url, "https://found.example/");
+        assert!(!credentials.sign_ins(0)[0]["refused"].is_null());
     }
 
     #[test]

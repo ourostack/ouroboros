@@ -1,0 +1,452 @@
+//! An agent that holds two Copilot sign-ins: which one a request uses, and when it moves.
+
+use ouro_core::redact::SecretRedactor;
+use ouro_core::telemetry::NullSink;
+use ouro_core::{
+    CancelToken, Clock, ManualClock, Message, ModelError, ModelEvent, ModelExecutor, ModelRequest,
+};
+use ouro_daemon::credentials::{CredentialLookup, CredentialManager, SECOND_COPILOT};
+use ouro_daemon::providers::{build_lane_executor, check_sign_ins};
+use ouro_daemon::{MemoryKeychain, VaultSecretBackend};
+use ouro_mind::{Bundle, LaneName};
+use ouro_providers::{
+    BuildContext, FakeResponse, FakeTransport, HttpRequest, HttpResponse, HttpTransport,
+    TransportError,
+};
+use serde_json::{Value, json};
+use std::collections::BTreeMap;
+use std::sync::{Arc, Barrier, Mutex};
+
+const FIRST: &str = "gho_first_0123456789";
+const SECOND: &str = "github_pat_second_0123456789";
+const NOT_LICENSED: (u16, &str) = (403, "unauthorized: not licensed to use Copilot\n");
+const REVOKED: (u16, &str) = (401, "Bad credentials");
+const OUT_OF_QUOTA: (u16, &str) = (402, "you have no quota left");
+
+/// What GitHub answers one token at the swap, the model listing and the model call. `None` is what
+/// one that works gets.
+#[derive(Default, Clone, Copy)]
+struct Takes {
+    swap: Option<(u16, &'static str)>,
+    listing: Option<(u16, &'static str)>,
+    call: Option<(u16, &'static str)>,
+}
+
+impl Takes {
+    fn all(refusal: (u16, &'static str)) -> Self {
+        Self {
+            swap: Some(REVOKED),
+            listing: Some(refusal),
+            call: Some(refusal),
+        }
+    }
+
+    fn call(refusal: (u16, &'static str)) -> Self {
+        Self {
+            call: Some(refusal),
+            ..Self::default()
+        }
+    }
+}
+
+/// GitHub as these tests need it. A token swapped for a session keeps its name in it.
+#[derive(Default)]
+struct GitHub {
+    takes: Mutex<BTreeMap<&'static str, Takes>>,
+    /// Which token asked for a model, in order.
+    calls: Mutex<Vec<&'static str>>,
+    /// Holds every refused model call until as many have come.
+    together: Option<Barrier>,
+}
+
+impl GitHub {
+    fn set(&self, token: &'static str, takes: Takes) {
+        self.takes.lock().unwrap().insert(token, takes);
+    }
+
+    fn calls(&self) -> Vec<&'static str> {
+        std::mem::take(&mut self.calls.lock().unwrap())
+    }
+}
+
+impl HttpTransport for GitHub {
+    fn send(&self, req: HttpRequest) -> Result<HttpResponse, TransportError> {
+        let sent = req.header("authorization").unwrap();
+        let token = [FIRST, SECOND]
+            .into_iter()
+            .find(|t| sent.contains(t))
+            .unwrap();
+        let takes = self
+            .takes
+            .lock()
+            .unwrap()
+            .get(token)
+            .copied()
+            .unwrap_or_default();
+        let (refusal, fine) = if req.url.contains("/copilot_internal/") {
+            let session = format!("session-{token}");
+            let answer = json!({"token": session, "expires_at": 9_999_999_999u64});
+            (takes.swap, FakeResponse::json(200, &answer))
+        } else if req.url.ends_with("/models") {
+            let model = json!({"id": "new-model", "supported_endpoints": ["/chat/completions"]});
+            (
+                takes.listing,
+                FakeResponse::json(200, &json!({"data": [model]})),
+            )
+        } else {
+            self.calls.lock().unwrap().push(token);
+            if let Some(together) = self.together.as_ref().filter(|_| takes.call.is_some()) {
+                together.wait();
+            }
+            let said =
+                json!({"choices": [{"delta": {"content": "Here."}, "finish_reason": "stop"}]});
+            let said = format!("data: {said}\n\ndata: [DONE]\n\n");
+            (takes.call, FakeResponse::sse(&said))
+        };
+        let one = FakeTransport::new();
+        one.push(refusal.map_or(fine, |(status, body)| FakeResponse::new(status, body)));
+        one.send(req)
+    }
+}
+
+struct Agent {
+    creds: Arc<CredentialManager>,
+    github: Arc<GitHub>,
+    clock: Arc<ManualClock>,
+    model: Arc<dyn ModelExecutor>,
+}
+
+fn holding(stored: &[(&str, &str)], github: GitHub) -> Agent {
+    let creds = CredentialManager::new("two", Arc::new(SecretRedactor::new()))
+        .with_keychain(Arc::new(MemoryKeychain::new()));
+    for (name, secret) in stored {
+        creds.store(name, secret).unwrap();
+    }
+    let (creds, github) = (Arc::new(creds), Arc::new(github));
+    let clock = Arc::new(ManualClock::new(1_000_000));
+    let model = lane(&creds, &github, &clock);
+    Agent {
+        creds,
+        github,
+        clock,
+        model,
+    }
+}
+
+fn lane(
+    creds: &Arc<CredentialManager>,
+    github: &Arc<GitHub>,
+    clock: &Arc<ManualClock>,
+) -> Arc<dyn ModelExecutor> {
+    let lane = json!({"provider": "github-copilot", "model": "new-model"});
+    let dir = tempfile::tempdir().unwrap();
+    let agent = json!({"name": "two", "outward": lane, "inner": lane});
+    std::fs::write(dir.path().join("agent.json"), agent.to_string()).unwrap();
+    let agent = Bundle::load(dir.path()).unwrap().agent;
+    build_lane_executor(
+        &agent,
+        LaneName::Outward,
+        creds,
+        &CredentialLookup::default(),
+        github.clone(),
+        clock.clone(),
+        Arc::new(NullSink),
+    )
+    .unwrap()
+}
+
+fn two() -> Agent {
+    holding(
+        &[("github-copilot", FIRST), (SECOND_COPILOT, SECOND)],
+        GitHub::default(),
+    )
+}
+
+impl Agent {
+    fn ask(&self) -> Result<String, ModelError> {
+        ask(self.model.as_ref())
+    }
+
+    fn sign_in(&self, name: &str) -> Value {
+        let all = self.creds.sign_ins(self.clock.now_ms());
+        let found = all.into_iter().find(|s| s["credential"] == name);
+        found.unwrap_or_default()
+    }
+}
+
+fn ask(model: &dyn ModelExecutor) -> Result<String, ModelError> {
+    let request = ModelRequest::new("outward", "new-model", vec![Message::user_text("Hi?")]);
+    let mut said = String::new();
+    for event in model.complete(&request, &CancelToken::new())? {
+        if let ModelEvent::TextDelta(text) = event? {
+            said.push_str(&text);
+        }
+    }
+    Ok(said)
+}
+
+/// GitHub refuses the swap, so the token itself is sent and refused where it is used: at the
+/// listing, or only at the model call.
+#[test]
+fn a_refused_first_sign_in_is_answered_by_the_second_in_the_same_request() {
+    let at_the_call = Takes {
+        listing: None,
+        ..Takes::all(REVOKED)
+    };
+    for refused in [at_the_call, Takes::all(REVOKED), Takes::all(NOT_LICENSED)] {
+        let agent = two();
+        agent.github.set(FIRST, refused);
+        assert_eq!(agent.ask().unwrap(), "Here.");
+        assert_eq!(agent.github.calls().last(), Some(&SECOND));
+        let first = agent.sign_in("github-copilot");
+        assert!(first["refused"].is_object(), "{first}");
+        assert_eq!(agent.sign_in(SECOND_COPILOT)["refused"], Value::Null);
+    }
+}
+
+#[test]
+fn the_first_is_asked_again_once_a_minute_and_used_from_when_it_works() {
+    let agent = two();
+    agent.github.set(FIRST, Takes::call(NOT_LICENSED));
+    assert_eq!(agent.ask().unwrap(), "Here.");
+    assert_eq!(agent.github.calls(), [FIRST, SECOND]);
+    agent.ask().unwrap();
+    assert_eq!(agent.github.calls(), [SECOND]);
+
+    agent.clock.advance(60_000);
+    agent.ask().unwrap();
+    assert_eq!(agent.github.calls(), [FIRST, SECOND]);
+
+    agent.github.set(FIRST, Takes::default());
+    agent.clock.advance(60_000);
+    agent.ask().unwrap();
+    agent.ask().unwrap();
+    assert_eq!(agent.github.calls(), [FIRST, FIRST]);
+    assert_eq!(agent.sign_in("github-copilot")["refused"], Value::Null);
+}
+
+#[test]
+fn only_a_sign_in_that_is_turned_away_moves_to_the_second() {
+    let denied = r#"{"error":{"message":"this content is not allowed by policy"}}"#;
+    for (status, body) in [
+        OUT_OF_QUOTA,
+        (400, "bad request"),
+        (403, denied),
+        (403, "Forbidden"),
+        (403, "you said: unauthorized: not licensed to use Copilot"),
+    ] {
+        let agent = two();
+        agent.github.set(FIRST, Takes::call((status, body)));
+        let error = agent.ask().unwrap_err();
+        assert!(
+            !matches!(error, ModelError::SignInRefused { .. }),
+            "{error}"
+        );
+        assert_eq!(agent.github.calls(), [FIRST], "{status} {body}");
+    }
+}
+
+/// The turn then waits for a sign-in, as it does with one.
+#[test]
+fn a_second_that_cannot_help_leaves_the_turn_waiting_for_the_first() {
+    for first in [REVOKED, NOT_LICENSED] {
+        for second in [
+            REVOKED,
+            NOT_LICENSED,
+            OUT_OF_QUOTA,
+            (403, "Forbidden"),
+            (404, "model_not_found"),
+        ] {
+            let agent = two();
+            agent.github.set(FIRST, Takes::all(first));
+            agent.github.set(SECOND, Takes::call(second));
+            for _ in 0..2 {
+                let error = agent.ask().unwrap_err();
+                assert!(
+                    matches!(&error, ModelError::SignInRefused { why, .. }
+                    if why.contains(first.1.trim())),
+                    "{first:?} {second:?}: {error}"
+                );
+            }
+            agent.github.set(FIRST, Takes::default());
+            agent.clock.advance(60_000);
+            assert_eq!(agent.ask().unwrap(), "Here.");
+        }
+    }
+}
+
+#[test]
+fn an_error_the_request_caused_on_the_second_is_the_answer() {
+    let agent = two();
+    agent.github.set(FIRST, Takes::all(REVOKED));
+    agent.github.set(SECOND, Takes::call((400, "bad request")));
+    let error = agent.ask().unwrap_err();
+    assert!(matches!(error, ModelError::InvalidRequest(_)), "{error}");
+}
+
+#[test]
+fn one_sign_in_behaves_as_before() {
+    let one = || holding(&[("github-copilot", FIRST)], GitHub::default());
+    let agent = one();
+    agent.github.set(FIRST, Takes::all(REVOKED));
+    assert!(matches!(agent.ask(), Err(ModelError::SignInRefused { .. })));
+    let agent = one();
+    agent.github.set(FIRST, Takes::call(NOT_LICENSED));
+    for _ in 0..2 {
+        let error = agent.ask().unwrap_err();
+        assert!(
+            matches!(&error, ModelError::Invalid(why) if why.contains("HTTP 403")),
+            "{error}"
+        );
+    }
+    assert_eq!(agent.github.calls(), [FIRST, FIRST]);
+    assert_eq!(check(&agent), None);
+
+    // Only a second one is still a sign-in.
+    let agent = holding(&[(SECOND_COPILOT, SECOND)], GitHub::default());
+    assert_eq!(agent.ask().unwrap(), "Here.");
+}
+
+/// Both are refused before either moves on.
+#[test]
+fn two_requests_can_find_the_refusal_at_once() {
+    let github = GitHub {
+        together: Some(Barrier::new(2)),
+        ..GitHub::default()
+    };
+    let agent = holding(
+        &[("github-copilot", FIRST), (SECOND_COPILOT, SECOND)],
+        github,
+    );
+    agent.github.set(FIRST, Takes::call(NOT_LICENSED));
+    std::thread::scope(|s| {
+        let turns = [s.spawn(|| agent.ask()), s.spawn(|| agent.ask())];
+        for turn in turns {
+            assert_eq!(turn.join().unwrap().unwrap(), "Here.");
+        }
+    });
+    let mut calls = agent.github.calls();
+    calls.sort_unstable();
+    assert_eq!(calls, [FIRST, FIRST, SECOND, SECOND]);
+}
+
+/// A turn that began before `ouro-v2 auth` stored a new sign-in still asks with the old one.
+#[test]
+fn a_late_refusal_of_a_replaced_sign_in_says_nothing_about_the_new_one() {
+    let agent = two();
+    agent.github.set(FIRST, Takes::all(REVOKED));
+    agent.creds.forget("github-copilot");
+    let new = lane(&agent.creds, &agent.github, &agent.clock);
+    agent.ask().unwrap();
+    assert_eq!(agent.sign_in("github-copilot"), Value::Null);
+    agent.github.set(FIRST, Takes::default());
+    agent.github.calls();
+    ask(new.as_ref()).unwrap();
+    assert_eq!(agent.github.calls(), [FIRST]);
+}
+
+fn check(agent: &Agent) -> Option<Vec<Value>> {
+    let ctx = BuildContext {
+        transport: agent.github.clone(),
+        clock: agent.clock.clone(),
+        sink: Arc::new(NullSink),
+    };
+    check_sign_ins(&agent.creds, &ctx)
+}
+
+#[test]
+fn the_spare_is_checked_without_asking_a_model() {
+    let agent = two();
+    let checked = check(&agent).unwrap();
+    assert_eq!(checked[0]["kind"], "OAuth app token");
+    assert_eq!(checked[1]["kind"], "fine-grained personal access token");
+    assert!(agent.github.calls().is_empty());
+    let spare = agent.sign_in(SECOND_COPILOT);
+    assert_eq!(
+        (&spare["listed_ms_ago"], &spare["answered_ms_ago"]),
+        (&json!(0), &Value::Null)
+    );
+
+    agent.github.set(SECOND, Takes::all(REVOKED));
+    check(&agent).unwrap();
+    let spare = agent.sign_in(SECOND_COPILOT);
+    assert_eq!(spare["refused"]["signed_out"], true, "{spare}");
+    agent.github.set(SECOND, Takes::default());
+    check(&agent).unwrap();
+    assert_eq!(agent.sign_in(SECOND_COPILOT)["refused"], Value::Null);
+
+    // GitHub down says nothing either way.
+    agent.github.set(SECOND, Takes::all((503, "down")));
+    let checked = check(&agent).unwrap();
+    assert!(
+        checked[1]["unchecked"]
+            .as_str()
+            .unwrap()
+            .contains("HTTP 503"),
+        "{checked:?}"
+    );
+
+    // A listing doesn't show that a sign-in without a licence has one now.
+    agent.github.set(FIRST, Takes::call(NOT_LICENSED));
+    agent.github.set(SECOND, Takes::default());
+    agent.ask().unwrap();
+    check(&agent).unwrap();
+    assert_eq!(
+        agent.sign_in("github-copilot")["refused"]["signed_out"],
+        false
+    );
+}
+
+/// Opens for the first sign-in only, as a vault that locks in between.
+struct HalfOpen;
+
+impl VaultSecretBackend for HalfOpen {
+    fn get_secret(&self, item: &str, field: &str) -> Result<Option<String>, String> {
+        match (item, field) {
+            ("providers/github-copilot", "apiKey") => Ok(Some(FIRST.into())),
+            ("providers/github-copilot", _) => Ok(None),
+            _ => Err("the vault is locked".into()),
+        }
+    }
+    fn set_secret(&self, _: &str, _: &str, _: &str) -> Result<(), String> {
+        Err("read only".into())
+    }
+    fn delete_secret(&self, _: &str, _: &str) -> Result<(), String> {
+        Err("read only".into())
+    }
+    fn backend_name(&self) -> &'static str {
+        "vaultwarden"
+    }
+}
+
+#[test]
+fn a_second_that_cannot_be_read_does_not_stop_the_first() {
+    let mut agent = two();
+    let creds = CredentialManager::new("two", Arc::new(SecretRedactor::new()))
+        .with_keychain(Arc::new(MemoryKeychain::new()))
+        .with_vault(Arc::new(HalfOpen));
+    agent.creds = Arc::new(creds);
+    agent.model = lane(&agent.creds, &agent.github, &agent.clock);
+    assert_eq!(agent.ask().unwrap(), "Here.");
+    agent.github.set(FIRST, Takes::all(REVOKED));
+    assert!(matches!(agent.ask(), Err(ModelError::SignInRefused { .. })));
+    assert_eq!(check(&agent), None);
+}
+
+#[test]
+fn the_same_token_is_not_a_second_sign_in() {
+    let agent = two();
+    let same = json!({"githubToken": FIRST}).to_string();
+    let said = agent
+        .creds
+        .store(SECOND_COPILOT, &same)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        said.contains("the same token") && !said.contains(FIRST),
+        "{said}"
+    );
+    agent.creds.delete(SECOND_COPILOT).unwrap();
+    assert!(!agent.creds.status(SECOND_COPILOT, false).configured);
+    assert!(agent.creds.status("github-copilot", false).configured);
+}

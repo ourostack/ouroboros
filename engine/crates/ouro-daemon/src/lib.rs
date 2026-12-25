@@ -25,6 +25,7 @@ mod resume;
 pub mod sampling;
 pub mod sense_bridge;
 pub mod senses;
+mod signed_in;
 pub mod synthetic;
 mod waiting;
 
@@ -2983,6 +2984,7 @@ impl Daemon {
                 "inner": self.bundle().agent.inner.is_complete(),
             },
             "credentials_held": self.credentials.held_providers(),
+            "sign_ins": self.credentials.sign_ins(self.clock.now_ms()),
             "credential_waits": self.credentials.credential_waits(self.clock.now_ms()),
             "skills_count": self.extensions().skill_names().len(),
             "plugins_count": self.extensions().plugins.len(),
@@ -3102,6 +3104,20 @@ impl Daemon {
             transport,
             self.clock(),
         )
+    }
+
+    /// Checks both Copilot sign-ins, when the agent holds two ([`providers::check_sign_ins`]).
+    pub fn check_sign_ins(&self) -> Option<Vec<Value>> {
+        let ctx = ouro_providers::BuildContext {
+            transport: Arc::new(UreqTransport::new(&TransportConfig {
+                connect_timeout_ms: 5_000,
+                read_timeout_ms: 10_000,
+                ..TransportConfig::default()
+            })),
+            clock: self.clock(),
+            sink: Arc::new(ouro_core::telemetry::NullSink),
+        };
+        providers::check_sign_ins(&self.credentials, &ctx)
     }
 
     /// Asks each `wanted` model in each lane's chain, live ([`providers::probe_lane_models`]):
@@ -4927,6 +4943,10 @@ impl Daemon {
         // `refresh_bundle` holds this while it replaces the lanes.
         let _watcher = self.watcher.lock().unwrap_or_else(PoisonError::into_inner);
         self.credentials.forget(provider);
+        let provider = match provider {
+            credentials::SECOND_COPILOT => "github-copilot",
+            provider => provider,
+        };
         let live = self.live_lanes();
         let lookup = self.stored_lookup();
         // A lane still on a model that reads no stored credential, as with `--synthetic`, keeps it.

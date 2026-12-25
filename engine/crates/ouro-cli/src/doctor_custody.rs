@@ -18,7 +18,7 @@
 //! back.
 
 use ouro_daemon::Daemon;
-use ouro_daemon::credentials::{CredentialError, CredentialManager};
+use ouro_daemon::credentials::{CredentialError, CredentialManager, SECOND_COPILOT};
 use ouro_mind::{Bundle, Diagnostic, LaneName, RepairActor, Severity};
 use ouro_vault::{AgentVault, SignIn, Standing};
 use serde_json::{Value, json};
@@ -185,9 +185,13 @@ fn check_with_readable(
         })
         .filter(|provider| provider != ouro_daemon::SYNTHETIC_PROVIDER)
         .collect();
+    let second = (providers.contains("github-copilot")
+        && creds.status(SECOND_COPILOT, false).configured)
+        .then(|| SECOND_COPILOT.to_string());
     let configured = agent.vault.email.is_some();
     let findings = providers
         .into_iter()
+        .chain(second)
         .filter_map(|p| {
             let (code, message, actor, repair) = if !plain(&p) {
                 (
@@ -208,7 +212,14 @@ fn check_with_readable(
                         ABSENT,
                         format!("the `{p}` credential has no copy in the vault v2 reads"),
                         RepairActor::HumanRequired,
-                        if creds.vault_connected() {
+                        if p == SECOND_COPILOT {
+                            let agent = known.as_deref().unwrap_or(&agent.name);
+                            let agent = ouro_core::ouro_cli::shell_word(agent);
+                            format!(
+                                "store it again, which saves a copy: {}",
+                                ouro_daemon::providers::sign_in(&agent, &p)
+                            )
+                        } else if creds.vault_connected() {
                             format!(
                                 "the owner gives the credential to `ouro-v2 auth --bundle {} --provider {p} --credential-stdin`, which stores it in that vault",
                                 ouro_core::ouro_cli::shell_word(&bundle.root().to_string_lossy())
@@ -337,6 +348,31 @@ mod tests {
     fn creds() -> CredentialManager {
         CredentialManager::new("keeper", Arc::new(SecretRedactor::new()))
             .with_keychain(Arc::new(MemoryKeychain::new()))
+    }
+
+    #[test]
+    fn a_second_sign_in_without_a_vault_copy_is_found_too() {
+        let dir = tempfile::tempdir().unwrap();
+        let bundle = vaulted(dir.path());
+        let creds = creds().with_provider_vault(Arc::new(|name: &str| {
+            Ok((name == "github-copilot").then(|| "gho_first_0123456789".to_string().into()))
+        }));
+        assert!(check(&bundle, &creds, keeper(), |_| Ok(true)).is_empty());
+        creds
+            .store(SECOND_COPILOT, "ghu_second_0123456789")
+            .unwrap();
+        let found = check(&bundle, &creds, keeper(), |_| Ok(true));
+        let [found] = &found[..] else {
+            panic!("{found:?}")
+        };
+        assert_eq!(found.code, ABSENT);
+        assert!(found.message.contains(SECOND_COPILOT), "{found:?}");
+        assert!(
+            found
+                .repair
+                .contains("--agent keeper --provider github-copilot --second"),
+            "{found:?}"
+        );
     }
 
     fn keeper() -> Result<String, String> {
@@ -495,7 +531,10 @@ mod tests {
         let bundle = vaulted(dir.path());
         let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let count = calls.clone();
-        let reader = creds().with_provider_vault(Arc::new(move || {
+        let reader = creds().with_provider_vault(Arc::new(move |name: &str| {
+            if name != "github-copilot" {
+                return Ok(None);
+            }
             count.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             Ok(Some(zeroize::Zeroizing::new("synthetic-vault-copy".into())))
         }));
@@ -517,7 +556,7 @@ mod tests {
     fn a_refused_provider_read_is_unknown_not_missing_or_readable() {
         let dir = tempfile::tempdir().unwrap();
         let bundle = vaulted(dir.path());
-        let reader = creds().with_provider_vault(Arc::new(|| Err("fixture refusal".into())));
+        let reader = creds().with_provider_vault(Arc::new(|_: &str| Err("fixture refusal".into())));
         let (findings, readable) = check_with_readable(&bundle, &reader, keeper(), not_asked);
         let found = one(findings);
         assert_eq!(found.code, UNKNOWN);

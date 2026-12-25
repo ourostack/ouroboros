@@ -5,9 +5,9 @@ use ouro_core::exec::{
 };
 use ouro_core::telemetry::{Level, MemorySink};
 use ouro_providers::{
-    AccountPool, AnthropicConfig, AnthropicProvider, CopilotConfig, CopilotProvider, FailoverChain,
+    AnthropicConfig, AnthropicProvider, CopilotConfig, CopilotProvider, FailoverChain,
     FailoverEntry, FakeResponse, FakeTransport, OpenAiCompatConfig, OpenAiCompatibleProvider,
-    PooledExecutor, map_http_error,
+    map_http_error,
 };
 use serde_json::json;
 use std::collections::VecDeque;
@@ -311,149 +311,6 @@ fn chain_over_real_adapters_falls_from_anthropic_outage_to_compat() {
     assert_eq!(text_of(&events(&c, &r)), "backup");
     assert_eq!(body(&tb, 0)["model"], "other-model");
     assert_eq!(sink.names(), ["provider_failover"]);
-}
-
-fn pool_of(
-    scripts: &[&Arc<Scripted>],
-    clock: &Arc<ManualClock>,
-    sink: &Arc<MemorySink>,
-) -> PooledExecutor {
-    PooledExecutor::new(
-        scripts
-            .iter()
-            .enumerate()
-            .map(|(i, s)| (format!("acct{i}"), (*s).clone() as Arc<dyn ModelExecutor>))
-            .collect(),
-        clock.clone(),
-        10_000,
-        sink.clone(),
-    )
-}
-
-#[test]
-fn account_pool_round_robins_and_skips_cooled_accounts() {
-    let clock = Arc::new(ManualClock::new(0));
-    let pool = AccountPool::new(
-        vec!["a".into(), "b".into(), "c".into()],
-        clock.clone(),
-        1000,
-    );
-    assert_eq!(
-        [
-            pool.next_available(),
-            pool.next_available(),
-            pool.next_available(),
-            pool.next_available()
-        ],
-        [Some(0), Some(1), Some(2), Some(0)]
-    );
-    assert_eq!(pool.cool_down(1, None), Some(1000));
-    assert_eq!(pool.cooldown_remaining_ms(1), 1000);
-    assert_eq!(
-        [
-            pool.next_available(),
-            pool.next_available(),
-            pool.next_available()
-        ],
-        [Some(2), Some(0), Some(2)]
-    );
-    clock.advance(1000);
-    assert_eq!(pool.cooldown_remaining_ms(1), 0);
-    assert_eq!(pool.next_available(), Some(0));
-    assert_eq!(pool.next_available(), Some(1));
-    for i in 0..3 {
-        pool.cool_down(i, Some(50 * (i as u64 + 1)));
-    }
-    assert_eq!(pool.next_available(), None);
-    assert_eq!(pool.earliest_available_in_ms(), 50);
-    assert_eq!(pool.label(2), Some("c"));
-    assert_eq!(pool.cool_down(9, None), None);
-}
-
-#[test]
-fn quota_exhaustion_cools_account_and_uses_next_until_cooldown_ends() {
-    let clock = Arc::new(ManualClock::new(1_000));
-    let sink = Arc::new(MemorySink::default());
-    let a = Scripted::new(vec![
-        Err(ModelError::QuotaExhausted("no credits".into())),
-        Scripted::ok("a again"),
-    ]);
-    let b = Scripted::new(vec![
-        Scripted::ok("b1"),
-        Scripted::ok("b2"),
-        Scripted::ok("b3"),
-    ]);
-    let p = pool_of(&[&a, &b], &clock, &sink);
-
-    assert_eq!(text_of(&events(&p, &req("m"))), "b1");
-    assert_eq!(a.calls(), 1);
-    assert_eq!(p.pool().cooldown_remaining_ms(0), 10_000);
-    assert_eq!(sink.names(), ["account_cooldown"]);
-
-    assert_eq!(text_of(&events(&p, &req("m"))), "b2");
-    assert_eq!(a.calls(), 1, "cooled account is skipped");
-    clock.advance(10_000);
-    assert_eq!(text_of(&events(&p, &req("m"))), "a again");
-    assert_eq!(a.calls(), 2);
-}
-
-#[test]
-fn retry_after_from_http_response_sets_the_cooldown() {
-    let clock = Arc::new(ManualClock::new(0));
-    let sink = Arc::new(MemorySink::default());
-    let t = Arc::new(FakeTransport::new());
-    t.push(
-        FakeResponse::json(402, &json!({"error":{"message":"credit balance too low"}}))
-            .with_header("retry-after", "42"),
-    );
-    let exhausted: Arc<dyn ModelExecutor> =
-        Arc::new(AnthropicProvider::new(AnthropicConfig::new("test-key"), t));
-    let ok = Scripted::new(vec![Scripted::ok("ok")]);
-    let p = PooledExecutor::new(
-        vec![
-            ("first".into(), exhausted),
-            ("second".into(), ok as Arc<dyn ModelExecutor>),
-        ],
-        clock,
-        999,
-        sink,
-    );
-    assert_eq!(text_of(&events(&p, &req("m"))), "ok");
-    assert_eq!(p.pool().cooldown_remaining_ms(0), 42_000);
-}
-
-#[test]
-fn rate_limit_cools_down_but_other_errors_do_not() {
-    let clock = Arc::new(ManualClock::new(0));
-    let sink = Arc::new(MemorySink::default());
-    let a = Scripted::new(vec![Err(ModelError::RateLimited {
-        retry_after_ms: Some(3000),
-    })]);
-    let b = Scripted::new(vec![Err(ModelError::Invalid("bad request".into()))]);
-    let p = pool_of(&[&a, &b], &clock, &sink);
-    assert_eq!(
-        fail(&p, &req("m")),
-        ModelError::Invalid("bad request".into())
-    );
-    assert_eq!(p.pool().cooldown_remaining_ms(0), 3000);
-    assert_eq!(p.pool().cooldown_remaining_ms(1), 0);
-}
-
-#[test]
-fn all_accounts_cooling_reports_quota_exhausted_with_wait() {
-    let clock = Arc::new(ManualClock::new(0));
-    let sink = Arc::new(MemorySink::default());
-    let a = Scripted::new(vec![Err(ModelError::QuotaExhausted("x".into()))]);
-    let b = Scripted::new(vec![Err(ModelError::QuotaExhausted("y".into()))]);
-    let p = pool_of(&[&a, &b], &clock, &sink);
-    let e = fail(&p, &req("m"));
-    assert!(matches!(&e, ModelError::QuotaExhausted(m) if m.contains("all 2 accounts")));
-    assert_eq!(ouro_providers::quota_retry_after_ms(&e), Some(10_000));
-    assert!(e.is_outage());
-    assert_eq!((a.calls(), b.calls()), (1, 1));
-    // While everything is cooling no account is called again.
-    fail(&p, &req("m"));
-    assert_eq!((a.calls(), b.calls()), (1, 1));
 }
 
 #[test]

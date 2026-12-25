@@ -48,7 +48,7 @@ use ouro_core::policy::ApprovalAnswer;
 use ouro_core::{ModelExecutor, OsRng, Trust, random_hex};
 use ouro_daemon::control_api::{Startup, TurnStream};
 use ouro_daemon::credentials::{
-    CredentialError, CredentialLookup, CredentialManager, CredentialSource,
+    CredentialError, CredentialLookup, CredentialManager, CredentialSource, SECOND_COPILOT,
 };
 use ouro_daemon::heart::launchd;
 use ouro_daemon::nerves::surface_usage::{
@@ -478,6 +478,10 @@ const COMMANDS: &[Command] = &[
                 "Check whether a credential is configured without exposing it",
             ),
             Flag::bool_opt("delete", "Remove the stored credential for this provider"),
+            Flag::bool_opt(
+                "second",
+                "With github-copilot: act on the agent's second sign-in, which it uses while GitHub refuses the first. Use one from another app or account, so that one cancelled approval can't end both",
+            ),
             Flag::bool_opt(
                 "from-vault",
                 "Replace this machine's github-copilot credential with the one in the agent's vault",
@@ -3200,10 +3204,11 @@ fn auth_from_vault(
 ) -> ExecResult {
     if !creds.vault_reads_provider(provider) {
         let store = format!(
-            "pipe the credential into `{TOOL_NAME} auth --provider {provider} --credential-stdin --bundle {}`",
+            "pipe the credential into `{TOOL_NAME} auth --provider {} --credential-stdin --bundle {}`",
+            named(provider),
             memory_cli::shell_word(&root.display().to_string())
         );
-        return if provider == "github-copilot" {
+        return if matches!(provider, "github-copilot" | SECOND_COPILOT) {
             auth_refused(
                 "this agent has no vault to read: `agent.json` names none, or its folder isn't in `~/AgentBundles`".into(),
                 store,
@@ -3224,7 +3229,10 @@ fn auth_from_vault(
         Err(CredentialError::Missing { .. }) => {
             return auth_refused(
                 format!("the agent's vault holds no `{provider}` credential"),
-                format!("sign in with `ouro auth --agent {agent} --provider {provider}`"),
+                format!(
+                    "sign in with {}",
+                    ouro_daemon::providers::sign_in(&memory_cli::shell_word(agent), provider)
+                ),
                 "human-required",
             );
         }
@@ -3271,6 +3279,14 @@ fn auth_from_vault(
     }
 }
 
+/// `provider` as `auth --provider` takes it.
+fn named(provider: &str) -> &str {
+    match provider {
+        SECOND_COPILOT => "github-copilot --second",
+        provider => provider,
+    }
+}
+
 fn run_auth(
     p: &Parsed,
     creds: &CredentialManager,
@@ -3278,7 +3294,18 @@ fn run_auth(
     agent: &str,
     stdin: &mut dyn Read,
 ) -> ExecResult {
-    let provider = flag(p, "provider").unwrap_or_default();
+    let mut provider = flag(p, "provider").unwrap_or_default();
+    if has(p, "second") {
+        if provider != "github-copilot" {
+            return auth_refused(
+                format!("only github-copilot takes a second sign-in, not `{provider}`"),
+                "leave `--second` out".into(),
+                "agent-runnable",
+            );
+        }
+        provider = SECOND_COPILOT;
+    }
+    let named = named(provider);
     let allow_env = has(p, "allow-env");
 
     if has(p, "from-vault") {
@@ -3296,7 +3323,18 @@ fn run_auth(
     }
 
     if has(p, "delete") {
-        let _ = creds.delete(provider);
+        let deleted = creds.delete(provider);
+        if provider == SECOND_COPILOT
+            && let Err(e) = deleted
+        {
+            return auth_refused(
+                format!("the second Copilot sign-in is still stored: {e}"),
+                format!(
+                    "fix what that says (a locked vault opens with `ouro vault unlock --agent {agent}`), then run this again"
+                ),
+                "agent-runnable",
+            );
+        }
         let told = ToldDaemon::tell(root, provider);
         let mut out = OutcomeBuilder::done(
             "auth",
@@ -3309,7 +3347,7 @@ fn run_auth(
         });
         out.data = Some(json!({"provider": provider, "deleted": true}));
         out.next = vec![next_step(
-            format!("{TOOL_NAME} auth --provider {provider} --check --json"),
+            format!("{TOOL_NAME} auth --provider {named} --check --json"),
             "confirm credential status",
         )];
         told.on(&mut out);
@@ -3349,7 +3387,7 @@ fn run_auth(
                     thing: "auth".into(),
                     problem: format!("empty credential supplied for `{provider}`"),
                     fix: Some(format!(
-                        "pipe a non-empty secret into `{TOOL_NAME} auth --provider {provider} --credential-stdin`"
+                        "pipe a non-empty secret into `{TOOL_NAME} auth --provider {named} --credential-stdin`"
                     )),
                     actor: Some("agent-runnable".into()),
                     valid: None,
@@ -3401,7 +3439,7 @@ fn run_auth(
                     "vault": vault,
                 }));
                 out.next = vec![next_step(
-                    format!("{TOOL_NAME} auth --provider {provider} --check --json"),
+                    format!("{TOOL_NAME} auth --provider {named} --check --json"),
                     "verify credential lookup",
                 )];
                 if matches!(backup, Some(Err(_))) {
@@ -3431,9 +3469,14 @@ fn run_auth(
                         exit: EXIT_ERROR,
                         thing: "auth".into(),
                         problem: e.to_string(),
-                        fix: Some(format!(
-                            "configure an agent vault or unlock the OS keychain, or pass `--credential-stdin` to `{TOOL_NAME} run-turn`"
-                        )),
+                        fix: Some(match e {
+                            CredentialError::Invalid { .. } if provider == SECOND_COPILOT => {
+                                "give it a token from another app or account".into()
+                            }
+                            _ => format!(
+                                "configure an agent vault or unlock the OS keychain, or pass `--credential-stdin` to `{TOOL_NAME} run-turn`"
+                            ),
+                        }),
                         actor: Some("human-required".into()),
                         valid: None,
                         detail: None,
@@ -3472,7 +3515,7 @@ fn run_auth(
     });
     out.data = Some(serde_json::to_value(&status).unwrap_or_else(|_| json!({})));
     out.next = vec![next_step(
-        format!("{TOOL_NAME} auth --provider {provider} --credential-stdin --json"),
+        format!("{TOOL_NAME} auth --provider {named} --credential-stdin --json"),
         "store a credential for this provider",
     )];
     ExecResult::Outcome {
@@ -6521,7 +6564,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let take = ["github-copilot", "--from-vault"];
         let reads = |answer: Result<Option<&'static str>, String>| {
-            keychain_only().with_provider_vault(Arc::new(move || {
+            keychain_only().with_provider_vault(Arc::new(move |_: &str| {
                 Ok(answer.clone()?.map(|held| held.to_string().into()))
             }))
         };
@@ -6550,6 +6593,85 @@ mod tests {
         let both = refused(&creds, &["github-copilot", "--from-vault", "--delete"]);
         assert!(both.contains("--delete"), "{both}");
         assert!(creds.status("github-copilot", false).configured);
+    }
+
+    #[test]
+    fn auth_adds_and_removes_a_second_copilot_sign_in() {
+        let dir = tempfile::tempdir().unwrap();
+        let vault = Arc::new(std::sync::Mutex::new(BTreeMap::new()));
+        let locked = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (read, save) = (Arc::clone(&vault), Arc::clone(&vault));
+        let shut = Arc::clone(&locked);
+        let creds = keychain_only()
+            .with_provider_vault(Arc::new(move |name: &str| {
+                let vault: &BTreeMap<String, String> = &read.lock().unwrap();
+                Ok(vault.get(name).map(|held| held.clone().into()))
+            }))
+            .with_provider_vault_save(Arc::new(move |name: &str, secret: Option<&str>| {
+                if shut.load(std::sync::atomic::Ordering::SeqCst) {
+                    return Err("the vault is locked".into());
+                }
+                let mut vault = save.lock().unwrap();
+                match secret {
+                    Some(secret) => vault.insert(name.to_string(), secret.to_string()),
+                    None => vault.remove(name),
+                };
+                Ok(())
+            }));
+        let second = |args: &[&str], stdin: &str| {
+            let args = [&["github-copilot"], args].concat();
+            let out = auth(&creds, dir.path(), &args, stdin);
+            assert!(!out.to_string().contains("0123456789"), "{out}");
+            out
+        };
+        let holds = |name: &str| creds.status(name, false).configured;
+        let store = ["--second", "--credential-stdin"];
+
+        assert_eq!(second(&["--second"], "")["data"]["configured"], false);
+        let none = second(&["--second", "--from-vault"], "");
+        let fix = none["error"]["fix"].as_str().unwrap();
+        assert!(fix.contains("--provider github-copilot --second"), "{fix}");
+
+        second(&["--credential-stdin"], COPILOT);
+        let same = second(&store, "gho_synthetic_0123456789");
+        let fix = same["error"]["fix"].as_str().unwrap();
+        assert!(fix.contains("another app or account"), "{same}");
+        assert!(!holds(SECOND_COPILOT));
+
+        let other = r#"{"token":"ghu_other_0123456789","integration_id":"some-app"}"#;
+        let stored = second(&store, other);
+        assert_eq!(stored["data"]["vault"], "saved", "{stored}");
+        let next = stored["next"][0]["command"].as_str().unwrap();
+        assert!(
+            next.contains("--provider github-copilot --second --check"),
+            "{next}"
+        );
+        assert_eq!(vault.lock().unwrap().len(), 2);
+        assert_eq!(
+            second(&["--second", "--from-vault"], "")["data"]["from"],
+            "vault"
+        );
+
+        locked.store(true, std::sync::atomic::Ordering::SeqCst);
+        let kept = second(&["--second", "--delete"], "");
+        let problem = kept["error"]["problem"].as_str().unwrap();
+        assert!(
+            problem.contains("still stored") && problem.contains("locked"),
+            "{problem}"
+        );
+        assert!(holds(SECOND_COPILOT));
+
+        locked.store(false, std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(
+            second(&["--second", "--delete"], "")["data"]["deleted"],
+            true
+        );
+        assert!(!holds(SECOND_COPILOT) && holds("github-copilot"));
+        assert_eq!(vault.lock().unwrap().len(), 1);
+
+        let refused = auth(&creds, dir.path(), &["anthropic", "--second"], "");
+        let problem = refused["error"]["problem"].as_str().unwrap();
+        assert!(problem.contains("only github-copilot"), "{problem}");
     }
 
     #[test]

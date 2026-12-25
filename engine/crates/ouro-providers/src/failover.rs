@@ -1,8 +1,8 @@
-//! Multi-account pools (quota cooldowns within one provider) and opt-in, lane-guarded failover
-//! across providers. Neither ever runs unless explicitly constructed from configuration.
+//! Opt-in, lane-guarded failover across providers. It never runs unless explicitly constructed from
+//! configuration.
 
 use crate::retry::is_retryable;
-use crate::wire::{prime_stream, quota_retry_after_ms, retry_after_hint_ms};
+use crate::wire::{prime_stream, retry_after_hint_ms};
 use ouro_core::exec::{
     CancelToken, Clock, ModelError, ModelEvent, ModelExecutor, ModelRequest, ModelStream,
 };
@@ -10,166 +10,8 @@ use ouro_core::message::{ContentBlock, Message};
 use ouro_core::telemetry::{Level, TelemetryEvent, TelemetrySink};
 use std::sync::{Arc, Mutex};
 
-pub const DEFAULT_COOLDOWN_MS: u64 = 5 * 60 * 1000;
-
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
-}
-
-struct PoolState {
-    until_ms: Vec<u64>,
-    cursor: usize,
-}
-
-/// Round-robin over accounts, skipping any in cooldown. Time comes from the injected clock.
-pub struct AccountPool {
-    labels: Vec<String>,
-    state: Mutex<PoolState>,
-    clock: Arc<dyn Clock>,
-    default_cooldown_ms: u64,
-}
-
-impl AccountPool {
-    pub fn new(labels: Vec<String>, clock: Arc<dyn Clock>, default_cooldown_ms: u64) -> Self {
-        let n = labels.len();
-        Self {
-            labels,
-            state: Mutex::new(PoolState {
-                until_ms: vec![0; n],
-                cursor: 0,
-            }),
-            clock,
-            default_cooldown_ms,
-        }
-    }
-
-    pub fn len(&self) -> usize {
-        self.labels.len()
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.labels.is_empty()
-    }
-
-    pub fn label(&self, index: usize) -> Option<&str> {
-        self.labels.get(index).map(String::as_str)
-    }
-
-    /// Next account not in cooldown, advancing the round-robin cursor past it.
-    pub fn next_available(&self) -> Option<usize> {
-        let now = self.clock.now_ms();
-        let mut s = lock(&self.state);
-        let n = self.labels.len();
-        for offset in 0..n {
-            let i = (s.cursor + offset) % n;
-            if s.until_ms[i] <= now {
-                s.cursor = (i + 1) % n;
-                return Some(i);
-            }
-        }
-        None
-    }
-
-    /// Cools an account down for `retry_after_ms` (or the pool default); returns the end time.
-    pub fn cool_down(&self, index: usize, retry_after_ms: Option<u64>) -> Option<u64> {
-        // Saturating: a huge `Retry-After` parks the account "forever", never wraps to "now".
-        let until = self
-            .clock
-            .now_ms()
-            .saturating_add(retry_after_ms.unwrap_or(self.default_cooldown_ms));
-        let mut s = lock(&self.state);
-        let slot = s.until_ms.get_mut(index)?;
-        *slot = (*slot).max(until);
-        Some(*slot)
-    }
-
-    pub fn cooldown_remaining_ms(&self, index: usize) -> u64 {
-        let now = self.clock.now_ms();
-        lock(&self.state)
-            .until_ms
-            .get(index)
-            .map_or(0, |u| u.saturating_sub(now))
-    }
-
-    /// Milliseconds until some account is available again (0 when one is available now).
-    pub fn earliest_available_in_ms(&self) -> u64 {
-        (0..self.labels.len())
-            .map(|i| self.cooldown_remaining_ms(i))
-            .min()
-            .unwrap_or(0)
-    }
-}
-
-/// Several accounts of one provider behind one executor. A quota or rate-limit failure cools
-/// that account down and tries the next; other errors are returned untouched.
-pub struct PooledExecutor {
-    pool: AccountPool,
-    accounts: Vec<Arc<dyn ModelExecutor>>,
-    sink: Arc<dyn TelemetrySink>,
-    clock: Arc<dyn Clock>,
-}
-
-impl PooledExecutor {
-    pub fn new(
-        accounts: Vec<(String, Arc<dyn ModelExecutor>)>,
-        clock: Arc<dyn Clock>,
-        default_cooldown_ms: u64,
-        sink: Arc<dyn TelemetrySink>,
-    ) -> Self {
-        let (labels, executors): (Vec<_>, Vec<_>) = accounts.into_iter().unzip();
-        Self {
-            pool: AccountPool::new(labels, clock.clone(), default_cooldown_ms),
-            accounts: executors,
-            sink,
-            clock,
-        }
-    }
-
-    pub fn pool(&self) -> &AccountPool {
-        &self.pool
-    }
-}
-
-impl ModelExecutor for PooledExecutor {
-    fn complete(
-        &self,
-        request: &ModelRequest,
-        cancel: &CancelToken,
-    ) -> Result<ModelStream, ModelError> {
-        for _ in 0..self.accounts.len() {
-            let Some(index) = self.pool.next_available() else {
-                break;
-            };
-            let outcome = self.accounts[index]
-                .complete(request, cancel)
-                .and_then(prime_stream);
-            let (reason, retry) = match outcome {
-                Ok(stream) => return Ok(stream),
-                Err(e @ ModelError::QuotaExhausted(_)) => {
-                    ("quota_exhausted", quota_retry_after_ms(&e))
-                }
-                Err(ModelError::RateLimited { retry_after_ms }) => ("rate_limited", retry_after_ms),
-                Err(other) => return Err(other),
-            };
-            let until = self.pool.cool_down(index, retry);
-            self.sink.emit(
-                TelemetryEvent::new(
-                    "providers",
-                    "account_cooldown",
-                    Level::Warn,
-                    self.clock.now_ms(),
-                )
-                .attr("account", self.pool.label(index).unwrap_or_default())
-                .attr("reason", reason)
-                .attr("until_ms", until.unwrap_or(0)),
-            );
-        }
-        Err(ModelError::QuotaExhausted(format!(
-            "all {} accounts are cooling down [retry_after_ms={}]",
-            self.pool.len(),
-            self.pool.earliest_available_in_ms()
-        )))
-    }
 }
 
 #[derive(Clone)]

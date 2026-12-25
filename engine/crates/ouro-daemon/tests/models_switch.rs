@@ -35,13 +35,13 @@ fn bundle(dir: &Path) -> PathBuf {
     root
 }
 
-fn creds() -> CredentialManager {
+fn creds() -> Arc<CredentialManager> {
     let creds = CredentialManager::new("mover", Arc::new(SecretRedactor::new()))
         .with_keychain(Arc::new(MemoryKeychain::new()));
     creds
         .store("anthropic", "sk-ant-mover-key-0123456789")
         .unwrap();
-    creds
+    Arc::new(creds)
 }
 
 fn listing(ids: &[&str]) -> FakeResponse {

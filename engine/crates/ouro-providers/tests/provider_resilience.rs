@@ -9,17 +9,15 @@ use ouro_core::exec::{
 };
 use ouro_core::message::ContentBlock;
 use ouro_core::telemetry::MemorySink;
-use ouro_providers::failover::DEFAULT_COOLDOWN_MS;
 use ouro_providers::wire::{
     anthropic_effort, anthropic_effort_levels, map_stream_error, retry_after_ms,
 };
 use ouro_providers::{
-    AccountPool, AnthropicConfig, AnthropicProvider, CopilotConfig, CopilotProvider, FailoverChain,
+    AnthropicConfig, AnthropicProvider, CopilotConfig, CopilotProvider, FailoverChain,
     FailoverEntry, FakeResponse, FakeTransport, HttpRequest, MAX_RETRY_AFTER_MS,
-    OpenAiCompatConfig, OpenAiCompatibleProvider, OpenAiResponsesProvider, PooledExecutor,
-    RecordingSleeper, ResponsesConfig, RetryPolicy, RetryingExecutor, Sleeper, ThreadSleeper,
-    map_http_error_at, parse_http_date_ms, quota_retry_after_ms, retry_after_hint_ms,
-    retry_after_ms_at,
+    OpenAiCompatConfig, OpenAiCompatibleProvider, OpenAiResponsesProvider, RecordingSleeper,
+    ResponsesConfig, RetryPolicy, RetryingExecutor, Sleeper, ThreadSleeper, map_http_error_at,
+    parse_http_date_ms, quota_retry_after_ms, retry_after_hint_ms, retry_after_ms_at,
 };
 use serde_json::{Value, json};
 use std::sync::Arc;
@@ -935,47 +933,6 @@ fn slow_refusals_use_none_of_the_waiting_budget_and_each_says_how_long_it_took()
     let refused = attrs(&sink, "provider_failover_exhausted");
     assert_eq!(refused.len(), 3);
     assert!(refused.iter().all(|r| r["took_ms"] == json!(126_000)));
-}
-
-#[test]
-fn rate_limited_403_cools_the_account_and_cooldowns_saturate() {
-    let clock = Arc::new(ManualClock::new(1_000));
-    let (a, b) = (
-        Arc::new(FakeTransport::new()),
-        Arc::new(FakeTransport::new()),
-    );
-    a.push(
-        FakeResponse::new(
-            403,
-            r#"{"message":"You have exceeded a secondary rate limit."}"#,
-        )
-        .with_header("retry-after", "30"),
-    );
-    b.push(FakeResponse::sse(&ok_stream("from b")));
-    let pooled = PooledExecutor::new(
-        vec![
-            (
-                "a".into(),
-                Arc::new(anthropic(&a)) as Arc<dyn ModelExecutor>,
-            ),
-            (
-                "b".into(),
-                Arc::new(anthropic(&b)) as Arc<dyn ModelExecutor>,
-            ),
-        ],
-        clock.clone(),
-        DEFAULT_COOLDOWN_MS,
-        Arc::new(MemorySink::default()),
-    );
-    assert_eq!(text_of(&events(&pooled, &req("claude-opus-4-7"))), "from b");
-    assert_eq!(pooled.pool().cooldown_remaining_ms(0), 30_000);
-
-    let late = AccountPool::new(
-        vec!["a".into()],
-        Arc::new(ManualClock::new(u64::MAX - 5)),
-        1_000,
-    );
-    assert_eq!(late.cool_down(0, Some(u64::MAX)), Some(u64::MAX));
 }
 
 // --- Dropped streams never release a partial tool call ------------------------------------

@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
+const COPILOT: &str = "providers/github-copilot";
 const EMAIL: &str = "ada@keychain-test.invalid";
 
 fn security(args: &[&str]) -> String {
@@ -26,7 +27,10 @@ fn vault(home: &Path, server: &StandIn) -> AgentVault {
 }
 
 fn copilot(home: &Path, server: &StandIn) -> String {
-    let kept = vault(home, server).copilot_credential().unwrap().unwrap();
+    let kept = vault(home, server)
+        .copilot_credential(COPILOT)
+        .unwrap()
+        .unwrap();
     kept.to_string()
 }
 
@@ -73,7 +77,7 @@ fn an_agent_opens_its_vault_after_macos_sets_the_login_keychain_aside() {
     let sealed = home.path().join(".ouro-cli/vault-unlock-sealed");
     assert!(!sealed.exists());
     vault(home.path(), &server)
-        .save_copilot_credential("ghu_synthetic")
+        .save_copilot_credential(COPILOT, "ghu_synthetic")
         .unwrap();
     let copies: Vec<_> = std::fs::read_dir(&sealed).unwrap().collect();
     assert_eq!(copies.len(), 1, "one copy, made by using the vault");
@@ -94,7 +98,7 @@ fn an_agent_opens_its_vault_after_macos_sets_the_login_keychain_aside() {
 
     // Without the copy this is the outage: nothing on the machine opens the vault.
     std::fs::remove_file(&copy).unwrap();
-    let locked = vault(home.path(), &server).copilot_credential();
+    let locked = vault(home.path(), &server).copilot_credential(COPILOT);
     assert_eq!(locked.unwrap_err().kind, VaultErrorKind::Locked);
 
     // The unlock saved in the new keychain wins over a copy of an older one, and replaces it.

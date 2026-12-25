@@ -4,8 +4,9 @@
 //! [`LaneExecutorRegistry`] so every request runs on its own lane's provider. Cross-lane fallback
 //! is strictly forbidden.
 
-use crate::credentials::{CredentialError, CredentialLookup, CredentialManager};
+use crate::credentials::{CredentialLookup, CredentialManager, SECOND_COPILOT};
 use crate::models::SwitchError;
+use crate::signed_in::SignedIn;
 use crate::synthetic::{SYNTHETIC_PROVIDER, SyntheticModel};
 use crate::{DaemonError, Result};
 use ouro_core::telemetry::{Level, NullSink, TelemetryEvent, TelemetrySink};
@@ -95,30 +96,29 @@ pub fn parse_lane_fallbacks(agent: &AgentConfig, lane: LaneName) -> Vec<Fallback
 
 fn build_one(
     provider: &str,
-    creds: &CredentialManager,
+    creds: &Arc<CredentialManager>,
     lookup: &CredentialLookup,
     ctx: &BuildContext,
 ) -> Result<Arc<dyn ModelExecutor>> {
     if provider == SYNTHETIC_PROVIDER {
         return Ok(Arc::new(SyntheticModel));
     }
-    let resolved = creds
-        .resolve(provider, lookup)
-        .map_err(|error| match error {
-            CredentialError::Backend { backend, detail } => DaemonError::CredentialUnreadable {
-                provider: provider.into(),
-                backend,
-                why: detail,
-            },
-            _ => DaemonError::CredentialRequired {
-                provider: provider.into(),
-            },
-        })?;
-    let settings = provider_settings(provider, resolved.secret.as_str())?;
-    if let ProviderSettings::Copilot(ref cfg) = settings {
-        creds.register_redaction(cfg.credential_token());
-    }
-    Ok(Arc::from(build_executor(settings, ctx)))
+    let build = ctx.clone();
+    let made = SignedIn::new(provider, creds, lookup, ctx, move |settings, second| {
+        let model = build_executor(settings, &build);
+        if !second {
+            return model;
+        }
+        // An outage is waited out here, because once this gives up the turn waits for the first.
+        let (clock, sink) = (Arc::clone(&build.clock), Arc::clone(&build.sink));
+        Box::new(waiting(
+            Arc::from(model),
+            clock,
+            Arc::new(ThreadSleeper),
+            sink,
+        ))
+    })?;
+    Ok(Arc::new(made))
 }
 
 /// `lookup` without its inline secret, which belongs only to the provider it was given for.
@@ -135,7 +135,7 @@ pub(crate) fn lookup_without_inline(lookup: &CredentialLookup) -> CredentialLook
 pub fn build_lane_executor(
     agent: &AgentConfig,
     lane: LaneName,
-    creds: &CredentialManager,
+    creds: &Arc<CredentialManager>,
     lookup: &CredentialLookup,
     transport: Arc<dyn HttpTransport>,
     clock: Arc<dyn Clock>,
@@ -486,6 +486,10 @@ pub const OURO_PROVIDERS: [&str; 4] = ["anthropic", "openai-codex", "github-copi
 pub fn sign_in(agent: &str, provider: &str) -> String {
     if OURO_PROVIDERS.contains(&provider) {
         format!("`ouro auth --agent {agent} --provider {provider}`")
+    } else if provider == SECOND_COPILOT {
+        format!(
+            "`ouro-v2 auth --agent {agent} --provider github-copilot --second --credential-stdin`"
+        )
     } else {
         format!("`ouro-v2 auth --agent {agent} --provider {provider} --credential-stdin`")
     }
@@ -500,7 +504,7 @@ const NAMED_OFFERED_MODELS: usize = 12;
 pub fn model_offer_diagnostics(
     known_as: &str,
     agent: &AgentConfig,
-    creds: &CredentialManager,
+    creds: &Arc<CredentialManager>,
     transport: Arc<dyn HttpTransport>,
     clock: Arc<dyn Clock>,
 ) -> Vec<Diagnostic> {
@@ -523,18 +527,15 @@ pub fn model_offer_diagnostics(
                 continue;
             }
             let listing = offered.entry(provider.clone()).or_insert_with(|| {
-                let secret = creds
-                    .resolve(&provider, &CredentialLookup::default())
-                    .map_err(|error| match error {
-                        CredentialError::Missing { .. } => "is missing",
-                        CredentialError::Backend { .. } => "could not be read",
-                        CredentialError::Invalid { .. } => "is invalid",
+                let signed_in =
+                    asked_with(&provider, creds, &ctx).map_err(|error| match error {
+                        DaemonError::CredentialRequired { .. } => "is missing",
+                        DaemonError::CredentialUnreadable { .. } => "could not be read",
+                        _ => "is invalid or the provider is unsupported",
                     })?;
-                let settings = provider_settings(&provider, secret.secret.as_str())
-                    .map_err(|_| "is invalid or the provider is unsupported")?;
-                Ok(model_catalog(settings, &ctx)
+                Ok(signed_in
+                    .ask(|settings| model_catalog(settings.clone(), &ctx)?.offered())
                     .ok()
-                    .and_then(|catalog| catalog.offered().ok())
                     .filter(|(_, ids)| !ids.is_empty()))
             });
             let (url, ids) = match listing {
@@ -700,7 +701,7 @@ impl LaneProbe {
 pub fn probe_lane_models(
     agent: &AgentConfig,
     wanted: &dyn Fn(LaneName, &str) -> bool,
-    creds: &CredentialManager,
+    creds: &Arc<CredentialManager>,
     transport: Arc<dyn HttpTransport>,
     clock: Arc<dyn Clock>,
     sleeper: Arc<dyn Sleeper>,
@@ -799,7 +800,7 @@ pub fn test_model(
     lane: LaneName,
     provider: &str,
     model: &str,
-    creds: &CredentialManager,
+    creds: &Arc<CredentialManager>,
     ctx: &BuildContext,
     redactor: &ouro_core::redact::SecretRedactor,
 ) -> std::result::Result<u64, SwitchError> {
@@ -837,34 +838,48 @@ pub struct ProviderOffer {
 /// Asks `provider`'s live `/models` with the agent's stored credential.
 pub fn provider_offer(
     provider: &str,
-    creds: &CredentialManager,
+    creds: &Arc<CredentialManager>,
     ctx: &BuildContext,
     redactor: &ouro_core::redact::SecretRedactor,
 ) -> std::result::Result<ProviderOffer, String> {
-    let secret = creds
-        .resolve(provider, &CredentialLookup::default())
-        .map_err(|error| match error {
-            CredentialError::Missing { .. } => format!("no `{provider}` credential is stored"),
-            CredentialError::Backend { .. } => {
-                format!("the stored `{provider}` credential could not be read")
-            }
-            CredentialError::Invalid { .. } => {
-                format!("the stored `{provider}` credential is invalid")
-            }
-        })?;
-    let settings = provider_settings(provider, secret.secret.as_str())
-        .map_err(|e| redactor.redact(&e.to_string()))?;
-    if let ProviderSettings::Copilot(ref cfg) = settings {
-        creds.register_redaction(cfg.credential_token());
-    }
-    let catalog = model_catalog(settings, ctx).map_err(|e| redactor.redact(&e.to_string()))?;
-    let (url, _) = catalog
-        .offered()
-        .map_err(|e| redactor.redact(&e.to_string()))?;
-    Ok(ProviderOffer {
-        provider: provider.to_string(),
-        url,
-        models: catalog.list(),
+    let signed_in = asked_with(provider, creds, ctx).map_err(|error| match error {
+        DaemonError::CredentialRequired { .. } => format!("no `{provider}` credential is stored"),
+        DaemonError::CredentialUnreadable { .. } => {
+            format!("the stored `{provider}` credential could not be read")
+        }
+        error => redactor.redact(&error.to_string()),
+    })?;
+    signed_in
+        .ask(|settings| {
+            let catalog = model_catalog(settings.clone(), ctx)?;
+            let (url, _) = catalog.offered()?;
+            Ok(ProviderOffer {
+                provider: provider.to_string(),
+                url,
+                models: catalog.list(),
+            })
+        })
+        .map_err(|e| redactor.redact(&e.to_string()))
+}
+
+/// `provider`'s settings with each of the agent's stored sign-ins.
+fn asked_with(
+    provider: &str,
+    creds: &Arc<CredentialManager>,
+    ctx: &BuildContext,
+) -> Result<SignedIn<ProviderSettings>> {
+    let lookup = CredentialLookup::default();
+    Ok(SignedIn::new(provider, creds, &lookup, ctx, |settings, _| settings)?.listing())
+}
+
+/// Has GitHub list its models for each of the agent's two Copilot sign-ins, so that one it no
+/// longer takes shows before a turn needs it ([`CredentialManager::sign_ins`]). `None` with fewer
+/// than two.
+pub fn check_sign_ins(creds: &Arc<CredentialManager>, ctx: &BuildContext) -> Option<Vec<Value>> {
+    let signed_in = asked_with("github-copilot", creds, ctx).ok()?;
+    signed_in.check_both(|settings| {
+        model_catalog(settings.clone(), ctx)?.offered()?;
+        Ok(())
     })
 }
 
