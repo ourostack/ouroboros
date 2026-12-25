@@ -132,6 +132,24 @@ function quoteSecurityArg(value: string): string {
 
 const SECURITY_ITEM_NOT_FOUND = 44
 
+/**
+ * Whether this account has no default keychain, or names one whose file is gone. Saving then opens macOS's
+ * "Keychain Not Found" dialog, whose default button resets the person's keychains. Asking opens nothing.
+ */
+function lacksDefaultKeychain(deps: LocalSecretDeps): boolean {
+  const ran = run(deps, "security", ["default-keychain"])
+  if (/default keychain could not be found/i.test(ran.detail)) return true
+  const file = ran.stdout.replace(/^"|"$/g, "")
+  if (ran.status !== 0 || !path.isAbsolute(file)) return false
+  try {
+    fs.statSync(file)
+    return false
+  } catch (error) {
+    // A sandbox may refuse the look; only a file that isn't there counts.
+    return (error as NodeJS.ErrnoException).code === "ENOENT"
+  }
+}
+
 function macosKeychain(deps: LocalSecretDeps): LocalSecretStore {
   const item = (slot: LocalSecretSlot) => ["-s", slot.service, "-a", slot.account]
   return keychainStore(
@@ -140,7 +158,12 @@ function macosKeychain(deps: LocalSecretDeps): LocalSecretStore {
     {
       read: (slot) => run(deps, "security", ["find-generic-password", ...item(slot), "-w"]),
       // The secret goes in on standard input: any process can see another's command line.
-      write: (slot, secret, replace) => run(deps, "security", ["-i"], `${["add-generic-password", ...(replace ? ["-U"] : []), ...[...item(slot), "-w", secret].map(quoteSecurityArg)].join(" ")}\n`),
+      write: (slot, secret, replace) => {
+        if (lacksDefaultKeychain(deps)) {
+          throw new Error(`failed to store ${slot.noun} in macOS Keychain: this account has no default keychain. Fix: choose one in Keychain Access, then try again.`)
+        }
+        return run(deps, "security", ["-i"], `${["add-generic-password", ...(replace ? ["-U"] : []), ...[...item(slot), "-w", secret].map(quoteSecurityArg)].join(" ")}\n`)
+      },
       remove: (slot) => run(deps, "security", ["delete-generic-password", ...item(slot)]),
     },
   )

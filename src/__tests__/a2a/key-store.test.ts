@@ -33,6 +33,7 @@ describe("a2aKeySlot", () => {
     let held: string | null = null
     const { calls, spawnSync } = tool((args, input) => {
       if (args[0] === "find-generic-password") return held === null ? { status: 44, stderr: "The specified item could not be found in the keychain." } : { status: 0, stdout: `${held}\n` }
+      if (args[0] === "default-keychain") return { status: 0, stdout: `    "${__filename}"\n` }
       if (held !== null) return { status: 45, stderr: "The specified item already exists in the keychain." }
       held = /"-w" "([^"]+)"/.exec(input!)![1]!
       return { status: 0 }
@@ -51,8 +52,27 @@ describe("a2aKeySlot", () => {
   it("quotes what security would otherwise split, and refuses a line break", () => {
     const { calls, spawnSync } = tool(() => ({ status: 0 }))
     a2aKeySlot('/a "b"\\c', { platform: "darwin", spawnSync }).add(SEED)
-    expect(calls[0]!.input).toContain('"-a" "/a \\"b\\"\\\\c"')
+    expect(calls.find((call) => call.args[0] === "-i")!.input).toContain('"-a" "/a \\"b\\"\\\\c"')
     expect(() => a2aKeySlot("a\nb", { platform: "darwin", spawnSync }).add(SEED)).toThrow("line break")
+  })
+
+  it("saves nothing when macOS would ask someone to reset their keychains", () => {
+    const gone = path.join(home(), "gone.keychain-db")
+    // What macOS 27.3.1 answers with no default keychain, and with one whose file isn't there.
+    for (const asked of [{ status: 1, stderr: "security: SecKeychainCopyDefault: A default keychain could not be found." }, { status: 0, stdout: `    "${gone}"\n` }]) {
+      const { calls, spawnSync } = tool(() => asked)
+      expect(() => a2aKeySlot("default", { platform: "darwin", spawnSync }).add(SEED)).toThrow("failed to store A2A signing key in macOS Keychain: this account has no default keychain. Fix: choose one in Keychain Access, then try again.")
+      expect(calls.map((call) => call.args)).toEqual([["default-keychain"]])
+    }
+  })
+
+  it("still saves when it can't tell whether there is a default keychain", () => {
+    // A path below a file fails with ENOTDIR: the look failed, which doesn't show that the keychain is gone.
+    for (const asked of [{ status: 51, stderr: "not permitted" }, { status: 0, stdout: `"${path.join(__filename, "x")}"` }]) {
+      const { calls, spawnSync } = tool((args) => args[0] === "default-keychain" ? asked : { status: 0 })
+      a2aKeySlot("default", { platform: "darwin", spawnSync }).add(SEED)
+      expect(calls.map((call) => call.args[0])).toEqual(["default-keychain", "-i"])
+    }
   })
 
   it("says why a keychain did not answer instead of saying it has no key", () => {
