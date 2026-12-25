@@ -3,6 +3,7 @@ import * as http from "node:http"
 import * as https from "node:https"
 import { isIP, type LookupFunction } from "node:net"
 import { emitNervesEvent } from "../nerves/runtime"
+import { decodeEntities, htmlBodyText } from "../util/html-text"
 import { TOOL_MAX_CHARS } from "./tool-limits"
 import type { ToolContext, ToolDefinition } from "./tools-base"
 import { withCode } from "./tool-error-code"
@@ -43,27 +44,11 @@ export function isPrivateAddress(ip: string): boolean {
   return (g[0] & 0xffc0) === 0xfe80 || (g[0] & 0xffc0) === 0xfec0 || (g[0] & 0xfe00) === 0xfc00 || (g[0] & 0xff00) === 0xff00
 }
 
-const ENTITIES: Record<string, string> = { amp: "&", lt: "<", gt: ">", quot: "\"", apos: "'", nbsp: " " }
-
-function decodeEntities(text: string): string {
-  return text.replace(/&(#x[0-9a-f]+|#\d+|[a-z]+);/gi, (whole, body: string) => {
-    if (body[0] !== "#") return ENTITIES[body.toLowerCase()] ?? whole
-    const code = body[1].toLowerCase() === "x" ? parseInt(body.slice(2), 16) : parseInt(body.slice(1), 10)
-    return code <= 0x10ffff ? String.fromCodePoint(code) : whole
-  })
-}
-
-/** Readable text from HTML: the title first, script/style/nav dropped, block tags as line breaks, entities decoded. */
+/** A page's words: the title first, then the body without its menus and "turn on JavaScript" notes. */
 export function htmlToText(html: string): string {
-  const title = /<title[^>]*>([\s\S]*?)<\/title>/i.exec(html)?.[1]
-  const body = html
-    .replace(/<!--[\s\S]*?-->/g, "")
-    .replace(/<(script|style|nav|noscript|head|title)\b[\s\S]*?<\/\1>/gi, "")
-    .replace(/<\/?(p|div|br|li|ul|ol|h[1-6]|tr|table|section|article|header|footer|main|pre|blockquote|form)\b[^>]*>/gi, "\n")
-    .replace(/<[^>]+>/g, "")
-  const text = decodeEntities(body).split("\n").map((l) => l.replace(/[ \t]+/g, " ").trim()).join("\n").replace(/\n{3,}/g, "\n\n").trim()
-  const heading = title ? decodeEntities(title).replace(/\s+/g, " ").trim() : ""
-  return heading ? `${heading}\n\n${text}`.trim() : text
+  const title = /<title\b[^<>]*>([\s\S]*?)(<\/title>|$)/i.exec(html)?.[1] ?? ""
+  const text = htmlBodyText(html.replace(/<(nav|noscript)\b((?!<\1\b)[\s\S])*?<\/\1>/gi, ""))
+  return `${decodeEntities(title).replace(/\s+/g, " ").trim()}\n\n${text}`.trim()
 }
 
 class RefusedError extends Error {

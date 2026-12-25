@@ -55,7 +55,7 @@ function digest(codeBody: string): string {
 export function parseLinkCode(text: string): string | null {
   const plain = text
     .replace(/<at>[^<]*<\/at>/gi, " ")
-    .replace(/<[^>]*>/g, " ")
+    .replace(/<[^<>]*>/g, " ")
     .replace(/&nbsp;/g, " ")
     .replace(/\s+/g, "")
     .toUpperCase()

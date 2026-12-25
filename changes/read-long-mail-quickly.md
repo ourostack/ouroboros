@@ -1,0 +1,1 @@
+Long mail addresses and long HTML messages are read in time that grows with their length, in mail, web pages, Teams quotes and link codes. HTML that never closes a tag now reads as a browser shows it, and words around a stray `<` are kept.

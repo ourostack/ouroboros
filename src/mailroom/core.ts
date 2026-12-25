@@ -1,6 +1,7 @@
 import * as crypto from "node:crypto"
 import { emitNervesEvent } from "../nerves/runtime"
 import { importOptional } from "../heart/optional-packages"
+import { htmlBodyText } from "../util/html-text"
 import type { TrustLevel } from "@ouro.bot/friends"
 
 export type MailPlacement = "imbox" | "screener" | "discarded" | "quarantine" | "draft" | "sent"
@@ -362,9 +363,9 @@ function stableJson(value: unknown): string {
 
 export function normalizeMailAddress(address: string): string {
   const trimmed = address.trim().replace(/^<|>$/g, "").toLowerCase()
-  const match = trimmed.match(/<?([^<>\s]+@[^<>\s]+)>?$/)
-  const normalized = match?.[1] ?? trimmed
-  if (!/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(normalized)) {
+  const last = trimmed.replace(/>$/, "").split(/[<>\s]/).at(-1)!
+  const normalized = /.@./.test(last) ? last : trimmed
+  if (!/^[^@\s]+@[^@\s][^@\s.]*\.[^@\s]+$/.test(normalized)) {
     emitNervesEvent({
       component: "senses",
       event: "senses.mail_address_invalid",
@@ -649,47 +650,10 @@ function normalizedIngestProvenance(input?: MailIngestProvenance): MailIngestPro
   return input ?? { schemaVersion: 1, kind: "smtp" }
 }
 
-function decodeHtmlEntity(entity: string): string {
-  const named: Record<string, string> = {
-    amp: "&",
-    apos: "'",
-    gt: ">",
-    lt: "<",
-    nbsp: " ",
-    quot: "\"",
-  }
-  const lowered = entity.toLowerCase()
-  if (named[lowered] !== undefined) return named[lowered]
-  if (lowered.startsWith("#x")) {
-    const parsed = Number.parseInt(lowered.slice(2), 16)
-    return Number.isFinite(parsed) && parsed >= 0 && parsed <= 0x10ffff ? String.fromCodePoint(parsed) : `&${entity};`
-  }
-  if (lowered.startsWith("#")) {
-    const parsed = Number.parseInt(lowered.slice(1), 10)
-    return Number.isFinite(parsed) && parsed >= 0 && parsed <= 0x10ffff ? String.fromCodePoint(parsed) : `&${entity};`
-  }
-  return `&${entity};`
-}
-
-export function htmlMailBodyToText(html: string): string {
-  return html
-    .replace(/<\s*(script|style|head|title|noscript)\b[^>]*>[\s\S]*?<\s*\/\s*\1\s*>/gi, " ")
-    .replace(/<\s*br\s*\/?\s*>/gi, "\n")
-    .replace(/<\s*\/?\s*(address|article|aside|blockquote|body|caption|div|figcaption|figure|footer|h[1-6]|header|hr|li|main|nav|ol|p|pre|section|table|tbody|td|tfoot|th|thead|tr|ul)\b[^>]*>/gi, "\n")
-    .replace(/<[^>]+>/g, " ")
-    .replace(/&([a-zA-Z][a-zA-Z0-9]+|#[0-9]+|#x[0-9a-fA-F]+);/g, (_match, entity: string) => decodeHtmlEntity(entity))
-    .replace(/\r\n?/g, "\n")
-    .replace(/[ \t\f\v]+/g, " ")
-    .replace(/\n[ \t]+/g, "\n")
-    .replace(/[ \t]+\n/g, "\n")
-    .replace(/\n{3,}/g, "\n\n")
-    .trim()
-}
-
 export function privateMailEnvelopeReadableText(privateEnvelope: PrivateMailEnvelope): string {
   if (privateEnvelope.text.trim().length > 0) return privateEnvelope.text
   if (!privateEnvelope.html || privateEnvelope.html.trim().length === 0) return ""
-  return htmlMailBodyToText(privateEnvelope.html)
+  return htmlBodyText(privateEnvelope.html)
 }
 
 interface BuildStoredMailMessageInput {
@@ -716,7 +680,7 @@ async function parsePrivateMailEnvelope(rawMime: Buffer): Promise<PrivateMailEnv
   const html = typeof parsed.html === "string" ? parsed.html : undefined
   const parsedText = parsed.text ?? ""
   /* v8 ignore next -- mailparser body-shape ternary permutations are covered by plain-text, HTML-only, and empty-MIME tests; this line is a projection adapter, not policy. @preserve */
-  const text = parsedText.trim().length > 0 ? parsedText : html ? htmlMailBodyToText(html) : ""
+  const text = parsedText.trim().length > 0 ? parsedText : html ? htmlBodyText(html) : ""
   const inReplyTo = typeof parsed.inReplyTo === "string" && parsed.inReplyTo.trim().length > 0
     ? parsed.inReplyTo.trim()
     : undefined

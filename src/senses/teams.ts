@@ -46,6 +46,7 @@ const teamsFailoverStates = new Map<string, FailoverState>()
 import { claimHeldNotices, drainDeferredReturns, drainPending, getPendingDir, holdNoticeForReturn } from "../mind/pending"
 import { classifySteeringFollowUpEffect, type SteeringFollowUpEffect } from "./continuity"
 import { createTeamsImageSender, teamsImageFileSender, type TeamsImageAttachment } from "./teams-image"
+import { htmlBodyText } from "../util/html-text"
 import { repeatEvery } from "./repeat-while"
 import { FeedbackReplyRefusal, resolveFeedbackReply } from "./shepherd/feedback-reply"
 
@@ -865,20 +866,6 @@ export interface TeamsQuotedReply {
   author?: ReplyingToAuthor
 }
 
-function decodeHtmlText(html: string): string {
-  return html
-    .replace(/<br\s*\/?>/giu, "\n")
-    .replace(/<[^>]*>/gu, "")
-    .replace(/&nbsp;/gu, " ")
-    .replace(/&lt;/gu, "<")
-    .replace(/&gt;/gu, ">")
-    .replace(/&quot;/gu, '"')
-    .replace(/&#39;/gu, "'")
-    .replace(/&amp;/gu, "&")
-    .replace(/\s+/gu, " ")
-    .trim()
-}
-
 /**
  * Teams carries a quoted reply as a text/html attachment holding a
  * schema.skype.com/Reply blockquote: the quoted author's id (itemprop="mri")
@@ -900,8 +887,8 @@ export function parseTeamsQuotedReply(
     if (attachment.contentType !== "text/html" || typeof attachment.content !== "string") continue
     const quote = /<blockquote[^>]*itemtype="http:\/\/schema\.skype\.com\/Reply"[^>]*>([\s\S]*?)<\/blockquote>/iu.exec(attachment.content)
     if (!quote) continue
-    const preview = /<p[^>]*itemprop="preview"[^>]*>([\s\S]*?)<\/p>/iu.exec(quote[1])
-    const text = decodeHtmlText(preview ? preview[1] : quote[1]).slice(0, 1200)
+    const preview = /<p[^<>]*itemprop="preview"[^>]*>([\s\S]*?)<\/p>/iu.exec(quote[1])
+    const text = htmlBodyText(preview ? preview[1] : quote[1]).replace(/\s+/g, " ").slice(0, 1200)
     if (!text) continue
     const mri = /itemprop="mri"[^>]*itemid="([^"]+)"/iu.exec(quote[1])?.[1]
     const bare = (id: string | undefined) => id?.replace(/^\d+:/u, "")

@@ -2,7 +2,6 @@ import * as fs from "node:fs"
 import * as os from "node:os"
 import * as path from "node:path"
 import { afterEach, describe, expect, it } from "vitest"
-import * as mailroomCore from "../../mailroom/core"
 import {
   MissingPrivateMailKeyError,
   buildEncryptedStoredMailMessage,
@@ -54,6 +53,14 @@ describe("mailroom core", () => {
 
   it("rejects malformed email addresses before routing", () => {
     expect(() => normalizeMailAddress("not-an-email")).toThrow("Invalid email address")
+  })
+
+  it("reads long addresses in linear time", () => {
+    const started = performance.now()
+    for (const part of ["x", "@", "."]) expect(() => normalizeMailAddress(`a@${part.repeat(5_000)}@ b`)).toThrow("Invalid email address")
+    expect(normalizeMailAddress(`Alex <${"x".repeat(100_000)}@example.test>`)).toBe(`${"x".repeat(100_000)}@example.test`)
+    expect(() => normalizeMailAddress(`a@${".".repeat(100_000)}@`)).toThrow("Invalid email address")
+    expect(performance.now() - started).toBeLessThan(1_000)
   })
 
   it("encrypts payloads for vault-held private keys", () => {
@@ -218,21 +225,6 @@ describe("mailroom core", () => {
     expect(bookingPrivate.text.replace(/\u00a0/g, " ")).toContain("Eastport to Norwick & Lakeside.")
     expect(bookingPrivate.text).toContain("Confirmation #1234567")
     expect(bookingPrivate.text).not.toContain("font-size")
-	    expect(mailroomCore.htmlMailBodyToText([
-	      "<html><head><style>.tiny{font-size:8px}</style></head><body>",
-	      "<h1>Booking overview</h1><p>Eastport&nbsp;to&nbsp;Norwick &amp; Lakeside.</p>",
-	      "<script>ignore()</script><div>Confirmation &#35;1234567</div>",
-	      "<div>Seat &#x41;</div>",
-	      "</body></html>",
-	    ].join(""))).toContain("Eastport to Norwick & Lakeside.")
-	    expect(mailroomCore.htmlMailBodyToText("<div>Seat &#x41;</div>")).toContain("Seat A")
-	    expect(mailroomCore.htmlMailBodyToText("Bad hex &#x110000; and unknown &madeup; entity."))
-	      .toContain("Bad hex &#x110000;")
-	    expect(mailroomCore.htmlMailBodyToText("Bad hex &#xZZ; and unknown &madeup; entity."))
-	      .toContain("unknown &madeup; entity")
-	    expect(mailroomCore.htmlMailBodyToText("Decimal overflow &#99999999999999999999; stays literal."))
-	      .toContain("&#99999999999999999999;")
-
 	    const emptyMime = await buildPlaintextStoredMailMessage({
 	      resolved: imboxNative,
 	      envelope: {
