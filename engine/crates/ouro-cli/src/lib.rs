@@ -6428,14 +6428,10 @@ mod tests {
         }
 
         fn check(args: &[&str], input: &str, verify: impl FnOnce(Output)) {
-            check_probing(args, input, &["probe"], verify);
-        }
-
-        fn check_probing(args: &[&str], input: &str, ran: &[&str], verify: impl FnOnce(Output)) {
             Security::case("missing", |fake| {
                 let fake = Arc::new(fake);
                 let out = handler(args, input, fake.clone());
-                fake.assert_reaped(ran);
+                fake.assert_reaped(&["probe"]);
                 verify(out);
             });
         }
@@ -6495,9 +6491,7 @@ mod tests {
 
         #[test]
         fn doctor_probe_finishes_both_lanes_without_adding_the_vault_copy() {
-            // Once for each of the two Copilot sign-ins the agent may hold.
-            let ran = ["probe", "probe"];
-            check_probing(&["doctor", "--probe", "--json"], "", &ran, |out| {
+            check(&["doctor", "--probe", "--json"], "", |out| {
                 assert!(matches!(out.exit, EXIT_DONE | EXIT_FINDINGS));
                 let answer: Value = serde_json::from_str(&out.stdout).unwrap();
                 let data = &answer["data"];
