@@ -107,6 +107,34 @@ fn a_skill_added_while_the_daemon_runs_loads_at_the_next_turn() {
     assert!(d.extensions().skill_names().contains(&"expenses".into()));
 }
 
+#[test]
+fn every_turn_is_told_its_skills_and_when_each_is_for() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = bundle(dir.path());
+    let d = Daemon::open(&root).unwrap();
+    let model = Capturing::default();
+    let told = |text: &str| {
+        d.run_turn(&TurnRequest::new("s", text), &model).unwrap();
+        model.system()
+    };
+    let skill = "---\nname: expenses\ndescription: Use when someone paid for something, or asks what they spent. Not for budgets.\n---\nAttach every receipt.\n";
+    let line = "\n- expenses: Use when someone paid for something, or asks what they spent. Not for budgets.";
+    assert!(!told("hello").contains("expenses"));
+
+    write(&root, "skills/expenses/SKILL.md", skill);
+    let with = told("hello");
+    assert!(with.contains(line), "{with}");
+    assert!(!with.contains("Attach every receipt."), "{with}");
+    assert_eq!(told("again"), with, "the cached prefix stays the same");
+
+    write(
+        &root,
+        "skills/expenses/SKILL.md",
+        &skill.replace("paid for", "bought"),
+    );
+    assert!(told("hello").contains("Use when someone bought something"));
+}
+
 /// Loads the skill `expenses` when a habit's prompt asks it to, and keeps what it was sent.
 #[derive(Default)]
 struct LoadsExpenses(Mutex<String>);
@@ -126,7 +154,7 @@ impl ModelExecutor for LoadsExpenses {
         self.0
             .lock()
             .unwrap()
-            .push_str(&format!("{:?}", r.messages));
+            .push_str(&format!("{:?}{:?}", r.system, r.messages));
         SyntheticModel.complete(&r, c)
     }
 }
@@ -157,6 +185,10 @@ fn a_habit_the_agent_runs_by_hand_has_the_skills_of_now() {
     assert!(said.contains("completed"), "{said}");
     let seen = model.0.lock().unwrap();
     assert!(seen.contains("Attach every receipt."), "{seen}");
+    assert!(
+        seen.contains("- expenses: Files expense reports."),
+        "{seen}"
+    );
 }
 
 #[test]
