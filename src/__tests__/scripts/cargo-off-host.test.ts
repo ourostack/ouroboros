@@ -77,6 +77,10 @@ record() {
   if [ -f "${base}/$1.error" ]; then
     echo "$(cat "${base}/$1.error")" >&2
     mv "${base}/$1.error" "${base}/$1.failed"
+    if [ -f "${base}/$1.timeout" ]; then
+      sleep "$CALL_LIMIT"
+      exit "$(cat "${base}/$1.timeout")"
+    fi
     exit 1
   fi
   if [ -f "${base}/$1.stall" ]; then
@@ -230,6 +234,18 @@ describe("engine/tools/cargo", { timeout: 60_000 }, () => {
     expect(run.stderr).toContain("timed out")
     expect(run.stderr).toContain("may still be running")
     expect(trace()).toEqual(["dispatch 0 30", "status 0 30", "cancel 30 30"])
+  })
+
+  it.each([[403, 124], [429, 137]])("honors HTTP %i even when the remote-only status call exits %i", (http, exit) => {
+    const { base, bare, cargo, trace } = setUp()
+    fs.writeFileSync(path.join(base, "status.error"), `gh: refused (HTTP ${http})`)
+    fs.writeFileSync(path.join(base, "status.timeout"), String(exit))
+    const run = cargo(["--remote-only", "check"])
+    expect(run.status).toBe(1)
+    expect(trace()).toEqual(["dispatch 0 30", "status 0 30"])
+    expect(run.stderr).toContain(`HTTP ${http}`)
+    expect(run.stderr).toContain("may still be running")
+    expect(git(bare, "for-each-ref", "refs/run")).toBe("")
   })
 
   it("never treats a truncated remote-only log as success or retries it as a flag error", () => {
@@ -408,15 +424,35 @@ fi
     expect(run.stderr).toContain("may have started")
   })
 
-  it.each(["ordinary", "remote-only"])("cancels the active %s run on interruption and removes only its own ref", (mode) => {
-    const { base, bare, cargo, calls, trace } = setUp({ answers: ["queued"] })
+  it("cancels the active run on interruption and removes only its own ref", () => {
+    const { base, bare, cargo, calls } = setUp({ answers: ["queued"] })
     git(bare, "update-ref", "refs/run/other", "refs/heads/main")
     fs.writeFileSync(path.join(base, "bin/sleep"), '#!/bin/bash\nkill -TERM "$PPID"\n')
-    const run = cargo(mode === "ordinary" ? ["check"] : ["--remote-only", "check"])
+    const run = cargo(["check"])
     expect(run.status).toBe(130)
     expect(calls()).toEqual(["dispatch", "cancel repos/acme/widgets/actions/runs/7/cancel"])
-    if (mode === "remote-only") expect(trace()).toEqual(["dispatch 0 30", "status 0 30", "cancel 0 30"])
     expect(git(bare, "for-each-ref", "--format=%(refname)", "refs/run")).toBe("refs/run/other")
+  })
+
+  it("interrupts a blocked remote-only sleep on TERM to the launcher alone and reaps the child", () => {
+    const { base, bare, cargo, trace } = setUp({ answers: ["queued"] })
+    const other = git(bare, "rev-parse", "refs/heads/main")
+    git(bare, "update-ref", "refs/run/other", other)
+    // 15s: test author 2026-12-24, allow slow Git cleanup but never wait a full poll; guess.
+    const watchdogMs = 15_000
+    fs.writeFileSync(path.join(base, "bin/sleep"), `#!/usr/bin/env node
+const fs = require("node:fs")
+fs.writeFileSync("${base}/sleeper", JSON.stringify({ pid: process.pid, sent: Date.now() }))
+process.kill(process.ppid, "SIGTERM")
+setTimeout(() => process.exit(1), ${watchdogMs})
+`)
+    const run = cargo(["--remote-only", "check"])
+    const { pid, sent } = JSON.parse(fs.readFileSync(path.join(base, "sleeper"), "utf8"))
+    expect(Date.now() - sent).toBeLessThan(watchdogMs)
+    expect(() => process.kill(pid, 0)).toThrow(expect.objectContaining({ code: "ESRCH" }))
+    expect(run.status).toBe(130)
+    expect(trace()).toEqual(["dispatch 0 30", "status 0 30", "cancel 0 30"])
+    expect(git(bare, "for-each-ref", "--format=%(refname) %(objectname)", "refs/run")).toBe(`refs/run/other ${other}`)
   })
 
   it("runs a test on GitHub with the worktree's uncommitted files, and leaves the branch and index alone", () => {

@@ -58,7 +58,7 @@ network() {
 }
 
 origin=$(git remote get-url origin) || stop "couldn't read origin."
-run='' ref='' owned='' dispatching='' errors=''
+run='' ref='' owned='' dispatching='' errors='' sleeper=''
 index=$(mktemp "${TMPDIR:-/tmp}/cargo-run.XXXXXXXXXX") || stop "couldn't create a temporary index."
 
 # Check the old and new IDs in the push itself. Git sends that old ID to
@@ -103,6 +103,10 @@ retire_ref() {
 finish() {
   local status=$1
   trap '' INT TERM HUP
+  if [ -n "$sleeper" ]; then
+    kill -KILL "$sleeper" 2>/dev/null
+    wait "$sleeper" 2>/dev/null
+  fi
   if [ -n "$dispatching" ]; then
     say "GitHub didn't confirm the run. It may have started; check https://github.com/$repo/actions/workflows/$workflow before retrying."
   elif [ -n "$run" ]; then
@@ -180,6 +184,21 @@ check_wait() {
   [ "$remaining" -gt "$1" ] || stop "timed out waiting for $url."
 }
 
+remote_sleep() {
+  local interrupted='' status=0
+  check_wait "$1"
+  # Bash defers traps for foreground sleep, but interrupts wait. Remember any
+  # signal during startup until finish can identify and reap our child.
+  trap 'interrupted=1' INT TERM HUP
+  sleep "$1" &
+  sleeper=$!
+  trap 'exit 130' INT TERM HUP
+  [ -z "$interrupted" ] || exit 130
+  wait "$sleeper" || status=$?
+  sleeper=
+  [ "$status" = 0 ] || stop "couldn't wait to check $url."
+}
+
 # Keep the decision to cancel in the trapping shell. Never interpret a successful
 # log as an API error, even if the test itself printed "rate limit".
 read_api() {
@@ -188,7 +207,6 @@ read_api() {
   check_wait 0
   if [ "$remaining" -lt "$limit" ]; then limit=$remaining; fi
   answer=$(call_limit=$limit network gh api "$@" 2>"$errors") || status=$?
-  case "$status" in 124 | 137) stop "GitHub request timed out: $url" ;; esac
   if [ "$status" != 0 ]; then answer="$answer $(<"$errors")"; fi
   if { [ "$status" != 0 ] || [ -n "$run" ]; } &&
     refusal=$(grep -Eio 'HTTP (403|429)|rate[ _-]?limit|quota|too many requests' <<< "$answer" | tail -1); then
@@ -198,6 +216,7 @@ read_api() {
     fi
     stop "GitHub refused the request ($refusal). Check $url before retrying."
   fi
+  case "$status" in 124 | 137) stop "GitHub request timed out: $url" ;; esac
   return "$status"
 }
 
@@ -221,8 +240,7 @@ until read_api "repos/$repo/actions/runs/$run" --jq .status && [ "$answer" = com
     seen=1
     checks=$((checks - 1))
     [ "$checks" -gt 0 ] || stop "timed out waiting for $url (last reply: $answer)."
-    check_wait "$interval"
-    sleep "$interval" || stop "couldn't wait to check $url."
+    remote_sleep "$interval"
   else
     sleep 10
   fi
@@ -252,8 +270,7 @@ log='' job=''
 for _ in 1 2 3 4 5 6; do
   read_log && break
   log=
-  [ -z "$remote_only" ] || check_wait 5
-  sleep 5
+  if [ -n "$remote_only" ]; then remote_sleep 5; else sleep 5; fi
 done
 [ -n "$log" ] || stop "cargo's output couldn't be read; it is at $url"
 code=$(sed -nE 's/^[^ ]+ @@cargo-end ([0-9]+).*$/\1/p' <<< "$log" | tail -1)
