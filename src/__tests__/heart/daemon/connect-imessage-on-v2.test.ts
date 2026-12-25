@@ -200,8 +200,8 @@ describe("ouro connect imessage on ouro-v2", () => {
   it("refuses its flags where they do nothing", async () => {
     const parse = (...args: string[]) => () => parseOuroCommand(["connect", ...args])
     expect(parse("a2a", "--server-url", "http://127.0.0.1:1")).toThrow("--server-url requires `ouro connect imessage`")
-    expect(parse("mail", "--port", "1")).toThrow("--port requires `ouro connect a2a` or `ouro connect imessage`")
-    expect(parse("imessage", "--host", "::1")).toThrow("--host and --public-url require `ouro connect a2a`")
+    expect(parse("mail", "--port", "1")).toThrow("--port requires `ouro connect a2a`, `ouro connect imessage` or `ouro connect teams`")
+    expect(parse("imessage", "--host", "::1")).toThrow("--host requires `ouro connect a2a`")
 
     on("linux")
     await expect(mac().connect("imessage", "--server-url", "http://127.0.0.1:1")).rejects.toMatchObject({

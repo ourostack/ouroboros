@@ -86,7 +86,7 @@ describe("ouro connect telegram on ouro-v2", () => {
   it("sets a broken one up again when someone can type the token, and else says how", async () => {
     const here = mac(cutOff)
     await here.connect("telegram")
-    expect(here.deps.writeStdout).toHaveBeenCalledWith(expect.stringMatching(/isn't connected\..*press Return and run: ouro repair --agent ada$/))
+    expect(here.deps.writeStdout).toHaveBeenCalledWith(expect.stringMatching(/isn't connected\..*press Ctrl-C and run: ouro repair --agent ada$/))
     expect(here.runV2Command.mock.calls).toEqual([handedOver("1:typed")])
 
     await expect(mac(cutOff, { canAskPerson: () => false }).connect("telegram")).rejects.toMatchObject({

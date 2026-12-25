@@ -1,6 +1,7 @@
 //! `ouro-v2 senses --connect <channel>`: sets a channel up with the job that listens for it.
 //! Telegram gets a bot of its own, and running it again with a new token replaces the old one.
 //! iMessage gets BlueBubbles' password, and a new one replaces the old one.
+//! Teams gets a bot's app ID and client secret, and a new secret replaces the old one.
 //! A2A gets an address other agents can write to, and running it again can change that address.
 
 use crate::ax::{AxRef, OutcomeBuilder, OutcomeState, Postcondition};
@@ -16,6 +17,7 @@ use ouro_daemon::heart::copies;
 use ouro_daemon::heart::launchd::{self, Runner, Service};
 use ouro_daemon::nerves::sense_checks::copy_with;
 use ouro_daemon::sense_bridge::ensure_sense_token;
+use ouro_daemon::senses::teams_endpoint::{self, Controller, Unready};
 use serde_json::{Value, json};
 use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
@@ -30,6 +32,12 @@ const PASSWORD: &str = "senses/imessage";
 /// Where BlueBubbles answers unless its own settings say otherwise.
 const BLUEBUBBLES: &str = "http://127.0.0.1:1234";
 const WEBHOOK: &str = "senses/imessage-webhook";
+/// Who gives a Teams bot its tokens.
+const MICROSOFT: &str = "https://login.microsoftonline.com";
+/// Where the bot's client secret is in the keychain; `sense-teams` looks there.
+const SECRET: &str = "senses/teams";
+/// What Microsoft answers when an app is not in the directory it was looked for in.
+const NOT_THERE: u64 = 700_016;
 /// 3 s: Claude 12-24, a second program on the same bot shows within about one; a guess.
 const HOLDS: Duration = Duration::from_secs(3);
 /// 4 min: Claude 12-24, a daemon's 2 minutes for its vault, 90 s to settle and some for git; a sum.
@@ -55,6 +63,8 @@ struct Channel {
     by_hand: &'static str,
     /// What to try when it is set up and does not work.
     stuck: &'static str,
+    /// Its messages all go to one address, so a second machine that has it takes none of them.
+    one_address: bool,
 }
 
 const TELEGRAM_BOT: Channel = Channel {
@@ -63,6 +73,7 @@ const TELEGRAM_BOT: Channel = Channel {
     options: &["--bot-token-keychain", "--offset-file"],
     by_hand: "to change its bot, put the new token in the file that job names",
     stuck: "stop any other program that uses this bot",
+    one_address: false,
 };
 
 const AGENTS: Channel = Channel {
@@ -71,6 +82,7 @@ const AGENTS: Channel = Channel {
     options: &["--agent-name", "--listen", "--public-url", "--seen-dir"],
     by_hand: "to change its address, edit that job",
     stuck: "unlock the login keychain, where its key is",
+    one_address: false,
 };
 
 const MESSAGES: Channel = Channel {
@@ -79,7 +91,60 @@ const MESSAGES: Channel = Channel {
     options: &["--listen", "--server-url", "--staging-dir", "--keychain"],
     by_hand: "to change its password, put the new one in the file that job names",
     stuck: "keep BlueBubbles and Messages open and the login keychain unlocked",
+    one_address: false,
 };
+
+const TEAMS: Channel = Channel {
+    id: "teams",
+    name: "Teams",
+    options: &[
+        "--app-id",
+        "--listen",
+        "--app-secret-keychain",
+        "--staging-dir",
+        "--allowed-tenant",
+        "--token-url",
+    ],
+    by_hand: "to change its secret, put the new one in the file that job names",
+    stuck: "keep the login keychain unlocked",
+    one_address: true,
+};
+
+/// The Teams bot an agent gets. What isn't given stays as the job here has it.
+pub(crate) struct Bot<'a> {
+    pub app_id: Option<&'a str>,
+    /// The organisation whose people it works with.
+    pub tenant: Option<&'a str>,
+    pub listen: &'a str,
+    /// The https address that leads to `listen`.
+    pub public: Option<&'a str>,
+}
+
+/// Gives the agent the Teams `bot`, with its client `secret`, or the one it has when that is empty.
+pub(crate) fn teams(
+    daemon: &Daemon,
+    secret: Result<impl AsRef<str>, String>,
+    bot: &Bot,
+) -> ExecResult {
+    let mut asked = String::new();
+    let port = bot.listen.parse::<SocketAddr>().ok();
+    let port = port.map(|at| at.port().to_string());
+    let given = [
+        ("--app-id", bot.app_id),
+        ("--tenant", bot.tenant),
+        ("--port", port.as_deref()),
+        ("--public-url", bot.public),
+    ];
+    for (flag, value) in given {
+        if let Some(value) = value {
+            asked = format!("{asked} {flag} {}", shell_word(value));
+        }
+    }
+    set_up(daemon, &TEAMS, asked, |here| match secret {
+        Ok(secret) => here.teams(secret.as_ref().trim(), bot),
+        Err(problem) => Err((problem, here.again())),
+    })
+}
 
 /// Gives the agent the Telegram bot `token` belongs to.
 pub(crate) fn telegram(daemon: &Daemon, token: Result<impl AsRef<str>, String>) -> ExecResult {
@@ -137,7 +202,11 @@ fn set_up(
         card: &|url| card(url),
         run: &launchd::system,
         keychain: &OsKeychain,
-        api: TELEGRAM,
+        api: match channel.id {
+            "teams" => MICROSOFT,
+            _ => TELEGRAM,
+        },
+        proves: &teams_endpoint::prove,
         agents_dir: &launchd::agents_dir(),
         bin: &bin,
         agent,
@@ -181,6 +250,8 @@ struct Connect<'a> {
     asked: String,
     /// The agent card at an address, when one is there.
     card: &'a dyn Fn(&str) -> Option<Value>,
+    /// Whether an address leads to a sense, by its health and the bot it serves.
+    proves: &'a dyn Fn(&str, &str, &str) -> Result<(), Unready>,
     run: Runner<'a>,
     keychain: &'a dyn KeychainBackend,
     api: &'a str,
@@ -242,7 +313,7 @@ impl Connect<'_> {
             "url": format!("https://t.me/{bot}"),
         });
         if self.taken(&ready).map_err(half)? {
-            return Ok(self.queued(&format!("@{bot}"), data));
+            return Ok(self.queued(&format!("@{bot}"), "", data));
         }
         self.listens()?;
         let agent = agent_word(self.bundle);
@@ -368,7 +439,7 @@ impl Connect<'_> {
         let data =
             json!({"sense": "imessage", "account": account, "server": server, "listen": listen});
         if self.taken(&ready).map_err(half)? {
-            return Ok(self.queued("iMessage", data));
+            return Ok(self.queued("iMessage", "", data));
         }
         self.listens()?;
         let agent = agent_word(self.bundle);
@@ -377,6 +448,212 @@ impl Connect<'_> {
             self.agent
         );
         Ok(self.outcome(OutcomeState::Done, data, text))
+    }
+
+    fn teams(&self, secret: &str, bot: &Bot) -> Result<ExecResult, Stop> {
+        let listen = bot.listen;
+        let at = listen.parse::<SocketAddr>().ok();
+        let at = at.filter(|at| at.ip().is_loopback()).ok_or_else(|| {
+            (
+                format!("`{listen}` is not a port of this Mac alone, such as 127.0.0.1:18791; nothing was changed"),
+                "give the port with `--port`".into(),
+            )
+        })?;
+        let id = |what: &str, flag: &str, given: Option<String>| {
+            match given {
+            Some(id) if is_guid(&id) => Ok(id.to_ascii_lowercase()),
+            given => Err((
+                format!(
+                    "{}; nothing was changed",
+                    given.map_or_else(
+                        || format!("the bot's {what} is missing"),
+                        |id| format!("`{id}` is not the {what}, which looks like 00000000-0000-0000-0000-000000000000")
+                    )
+                ),
+                format!("copy it from the app's Overview page in the Azure portal, and give it with `{flag}`"),
+            )),
+        }
+        };
+        let given = |given: Option<&str>| given.map(str::to_string);
+        let had = self.option("--app-id");
+        let app = given(bot.app_id).or_else(|| had.clone());
+        let app = id("Application (client) ID", "--app-id", app)?;
+        let tenants = match bot.tenant {
+            Some(tenant) => vec![tenant.to_string()],
+            None => self.options_named("--allowed-tenant"),
+        };
+        let tenants = match tenants.is_empty() {
+            true => vec![id("Directory (tenant) ID", "--tenant", None)?],
+            false => tenants
+                .into_iter()
+                .map(|t| id("Directory (tenant) ID", "--tenant", Some(t)))
+                .collect::<Result<_, _>>()?,
+        };
+        let endpoint = match bot.public.map(|url| url.trim_end_matches('/')) {
+            Some(url) if parts(url).0 != "https" || !reachable(url) => {
+                return Err((
+                    format!(
+                        "Teams only writes to an https address, so not to {url}; nothing was changed"
+                    ),
+                    "give `--public-url` the https address that leads here, such as your tunnel's"
+                        .into(),
+                ));
+            }
+            Some(url) if url.ends_with("/api/messages") => Some(url.to_string()),
+            Some(url) => Some(format!("{url}/api/messages")),
+            None => None,
+        };
+        let ready = self.ready()?;
+
+        let service = format!("ouroboros-v2.{}", self.agent);
+        let locked = |e: String| {
+            (
+                format!("the login keychain can't be used: {e}"),
+                "unlock the login keychain, then run this again; nothing was changed".into(),
+            )
+        };
+        let saved = match secret {
+            "" => self.keychain.get(&service, SECRET).map_err(locked)?,
+            _ => None,
+        };
+        let secret = saved.as_deref().unwrap_or(secret);
+        let token_url = self.signs_in(&app, secret, &tenants)?;
+        let now = self.option("--listen").and_then(|now| now.parse().ok());
+        if !(now == Some(at) && self.job()?.loaded(self.run)) {
+            free_to_listen(at, at)?;
+        }
+
+        self.keychain
+            .set(&service, SECRET, secret)
+            .map_err(locked)?;
+        let half = |problem: String| {
+            (
+                format!("the bot's secret is saved, and the rest is not done: {problem}"),
+                self.again(),
+            )
+        };
+        ouro_daemon::agent_json::enable_sense(self.bundle, "teams", Some(("listen", listen)))
+            .map_err(half)?;
+        let staging = self.own().join("staging");
+        let staging = staging.to_string_lossy();
+        let mut options = vec!["--app-id", &app, "--listen", listen];
+        options.extend(["--app-secret-keychain", &service, "--staging-dir", &staging]);
+        for tenant in &tenants {
+            options.extend(["--allowed-tenant", tenant]);
+        }
+        if let Some(url) = &token_url {
+            options.extend(["--token-url", url]);
+        }
+        self.start_job(&options).map_err(half)?;
+
+        let left = self.left_in_azure(&app, at.port(), endpoint.as_deref());
+        let data = json!({"sense": "teams", "app_id": app, "tenants": tenants, "listen": listen,
+            "endpoint": endpoint});
+        if self.taken(&ready).map_err(half)? {
+            let unproved = match endpoint {
+                Some(url) => format!(
+                    " Whether {url} leads here isn't checked yet: run `{}{}` again after the restart.",
+                    self.command(),
+                    self.asked
+                ),
+                None => String::new(),
+            };
+            return Ok(self.queued("Teams", &format!("{unproved} {left}"), data));
+        }
+        self.listens()?;
+        if let Some(endpoint) = &endpoint
+            && let Err(why) = (self.proves)(endpoint, &format!("http://{at}/health"), &app)
+        {
+            let problem = match why {
+                Unready::AddressUnproved => format!(
+                    "Teams is ready on this Mac, but {endpoint} doesn't lead to port {}",
+                    at.port()
+                ),
+                _ => format!("Teams is set up, but its health at http://{at}/health isn't good"),
+            };
+            return Err((
+                problem,
+                format!(
+                    "start the tunnel to port {}, then {}",
+                    at.port(),
+                    self.again()
+                ),
+            ));
+        }
+        let text = format!("`{}` is ready for Teams on this Mac. {left}", self.agent);
+        Ok(self.outcome(OutcomeState::Done, data, text))
+    }
+
+    /// What this can't do: Azure sends the bot's messages where a person points it.
+    fn left_in_azure(&self, app: &str, port: u16, endpoint: Option<&str>) -> String {
+        let listed = (self.run)("launchctl", &["list"]).ok();
+        let moved = teams_endpoint::controller_in(listed.as_deref()) == Controller::Other;
+        let there = match endpoint {
+            Some(endpoint) => endpoint.to_string(),
+            None => format!("https://<the address of your tunnel to port {port}>/api/messages"),
+        };
+        let by_itself = if moved && endpoint.is_none() {
+            " A tunnel job from v1 runs on this Mac and points the bot itself, so leave the endpoint as it is if that job leads to this port."
+        } else {
+            ""
+        };
+        format!(
+            "Two things are done on the bot's page in the Azure portal, unless they are already: under Channels, add Microsoft Teams; under Configuration, set the messaging endpoint to {there}.{by_itself} Then write to it: https://teams.microsoft.com/l/chat/0/0?users=28:{app}. An answer there is the proof that it works."
+        )
+    }
+
+    /// The token address the bot has to use, when it isn't the one bots share, once Microsoft
+    /// takes its secret. Bots made since 2025 are known in their own organisation alone.
+    fn signs_in(
+        &self,
+        app: &str,
+        secret: &str,
+        tenants: &[String],
+    ) -> Result<Option<String>, Stop> {
+        let new_one = "make a new one in the Azure portal, on the app's page under Certificates & secrets, copy its Value (not its Secret ID), then run this again and give it that one, typed or with `--api-key-file <path, or /dev/stdin>`";
+        if secret.is_empty() {
+            return Err((
+                "there is no client secret; nothing was changed".into(),
+                new_one.into(),
+            ));
+        }
+        let url = |directory: &str| format!("{}/{directory}/oauth2/v2.0/token", self.api);
+        let mut last = match token(&url("botframework.com"), app, secret) {
+            Ok(()) => return Ok(None),
+            Err(refusal) => refusal,
+        };
+        for tenant in tenants {
+            if last.code != Some(NOT_THERE) {
+                break;
+            }
+            match token(&url(tenant), app, secret) {
+                Ok(()) => return Ok(Some(url(tenant))),
+                Err(refusal) => last = refusal,
+            }
+        }
+        let organisation = tenants.join(" or ");
+        let overview = "copy both IDs from the app's Overview page in the Azure portal, and give them with `--app-id` and `--tenant`";
+        let (problem, fix) = match last.code {
+            Some(7_000_215) => ("Microsoft does not take this client secret".into(), new_one),
+            Some(7_000_222) => ("this client secret has expired".into(), new_one),
+            Some(NOT_THERE) => (
+                format!("Microsoft knows no app {app} in the organisation {organisation}"),
+                overview,
+            ),
+            Some(90_002) => (
+                format!("Microsoft knows no organisation {organisation}"),
+                overview,
+            ),
+            Some(53_003) => (
+                "the organisation's Conditional Access rules block this bot from signing in".into(),
+                "ask its administrator to let this app sign in from here, then run this again",
+            ),
+            _ => (
+                format!("Microsoft could not sign the bot in: {}", last.says),
+                "put that right, then run this again",
+            ),
+        };
+        Err((format!("{problem}; nothing was changed"), fix.into()))
     }
 
     /// Whose texts BlueBubbles gives, once it takes the password and can send.
@@ -506,7 +783,7 @@ impl Connect<'_> {
             "relay": relay,
         });
         if self.taken(&ready).map_err(half)? {
-            return Ok(self.queued("A2A", data));
+            return Ok(self.queued("A2A", "", data));
         }
         self.listens()?;
         // The job before this one may still answer for a moment, with its own address.
@@ -585,7 +862,7 @@ impl Connect<'_> {
                 ),
             ));
         }
-        if !bound {
+        if !bound && !self.channel.one_address {
             self.no_other_machine()?;
         }
         let by_launchd = launchd::runs_daemon(self.run, self.agents_dir, self.agent, self.bundle)
@@ -636,9 +913,9 @@ impl Connect<'_> {
         ))
     }
 
-    fn queued(&self, what: &str, data: Value) -> ExecResult {
+    fn queued(&self, what: &str, rest: &str, data: Value) -> ExecResult {
         let text = format!(
-            "{what} is set up. `{}` is restarting to take it, which cuts off the turns it is running, yours too if this is one; it goes on with each from its last saved step.",
+            "{what} is set up. `{}` is restarting to take it, which cuts off the turns it is running, yours too if this is one; it goes on with each from its last saved step.{rest}",
             self.agent
         );
         self.outcome(OutcomeState::Queued, data, text)
@@ -808,6 +1085,13 @@ impl Connect<'_> {
         let mut job = self.job_options().into_iter();
         job.find(|a| a == option)?;
         job.next()
+    }
+
+    /// Every value of an option the job is written with more than once.
+    fn options_named(&self, option: &str) -> Vec<String> {
+        let job = self.job_options();
+        let pairs = job.windows(2).filter(|pair| pair[0] == option);
+        pairs.map(|pair| pair[1].clone()).collect()
     }
 
     /// Only one program can have the channel, so a job someone else set up stays as it is.
@@ -1084,6 +1368,60 @@ fn card(url: &str) -> Option<Value> {
     serde_json::from_str(&request.call().ok()?.into_string().ok()?).ok()
 }
 
+fn is_guid(id: &str) -> bool {
+    let groups: Vec<&str> = id.split('-').collect();
+    groups.iter().map(|g| g.len()).eq([8, 4, 4, 4, 12])
+        && groups
+            .iter()
+            .all(|g| g.bytes().all(|b| b.is_ascii_hexdigit()))
+}
+
+/// Why Microsoft gave no token.
+struct Refusal {
+    code: Option<u64>,
+    says: String,
+}
+
+/// Whether Microsoft gives this app a token at `url`.
+fn token(url: &str, app: &str, secret: &str) -> Result<(), Refusal> {
+    // 20 s: Claude 12-24, someone is waiting at a prompt; a guess.
+    let request = ureq::post(url).timeout(Duration::from_secs(20));
+    let answer = request.send_form(&[
+        ("grant_type", "client_credentials"),
+        ("client_id", app),
+        ("client_secret", secret),
+        ("scope", "https://api.botframework.com/.default"),
+    ]);
+    let (status, answer) = match answer {
+        Ok(answer) => (answer.status(), answer),
+        Err(ureq::Error::Status(status, answer)) => (status, answer),
+        Err(ureq::Error::Transport(t)) => {
+            return Err(Refusal {
+                code: None,
+                says: t.kind().to_string(),
+            });
+        }
+    };
+    let said: Value = answer
+        .into_string()
+        .ok()
+        .and_then(|text| serde_json::from_str(&text).ok())
+        .unwrap_or_default();
+    if said["access_token"].as_str().is_some_and(|t| !t.is_empty()) {
+        return Ok(());
+    }
+    // The lines after the first are ids for Microsoft's support.
+    let first = said["error_description"].as_str().unwrap_or_default();
+    let first = first.lines().next().unwrap_or_default();
+    Err(Refusal {
+        code: said["error_codes"][0].as_u64(),
+        says: match first {
+            "" => format!("it answered {status} and no reason"),
+            _ => first.replace(secret, "<the secret>"),
+        },
+    })
+}
+
 /// The BlueBubbles server that has this Mac's texts.
 struct BlueBubbles<'a> {
     server: &'a str,
@@ -1175,6 +1513,8 @@ mod tests {
         daemon: Cell<&'static str>,
         /// Whether an address on the web leads to the agent.
         tunnel: bool,
+        /// v1's tunnel job is loaded.
+        v1_tunnel: bool,
     }
 
     fn working() -> Value {
@@ -1211,7 +1551,12 @@ mod tests {
             for folder in ["bin", "ada.ouro", "agents"] {
                 std::fs::create_dir(dir.path().join(folder)).unwrap();
             }
-            for program in ["bin/sense-telegram", "bin/sense-imessage", "bin/sense-a2a"] {
+            for program in [
+                "bin/sense-telegram",
+                "bin/sense-imessage",
+                "bin/sense-a2a",
+                "bin/sense-teams",
+            ] {
                 std::fs::write(dir.path().join(program), "").unwrap();
             }
             std::fs::write(
@@ -1236,6 +1581,7 @@ mod tests {
                 fails: Cell::default(),
                 daemon: Cell::new(" --lane outward"),
                 tunnel: true,
+                v1_tunnel: false,
             }
         }
 
@@ -1259,6 +1605,9 @@ mod tests {
                     Ok("\tpid = 7\n".into())
                 }
                 ("id", _) => Ok("501\n".into()),
+                ("launchctl", ["list"]) if self.v1_tunnel => {
+                    Ok(format!("PID\tStatus\tLabel\n9\t0\t{}\n", teams_endpoint::V1_TUNNEL))
+                }
                 // A plist here is the JSON it was made from.
                 ("plutil", ["-convert", "xml1", "-o", to, from]) => {
                     std::fs::copy(from, to).map_err(|e| e.to_string())?;
@@ -1308,6 +1657,16 @@ mod tests {
             self.keychain.get("ouroboros-v2.ada", WEBHOOK).unwrap()
         }
 
+        fn teams(&self, secret: &str, bot: &Bot) -> (&'static str, String) {
+            let (state, said) = self.set_up(&TEAMS, |here| here.teams(secret, bot));
+            assert!(secret.is_empty() || !said.contains(secret), "{said}");
+            (state, said)
+        }
+
+        fn app_secret(&self) -> Option<String> {
+            self.keychain.get("ouroboros-v2.ada", SECRET).unwrap()
+        }
+
         /// The options after `sense-a2a`'s token file.
         fn a2a_job(&self) -> Vec<String> {
             self.job_of("a2a")
@@ -1339,6 +1698,14 @@ mod tests {
                 channel,
                 asked: String::new(),
                 card: &|url| self.card(url),
+                proves: &|url, health, app| {
+                    let asked = format!("prove {url} {health} {app}");
+                    self.calls.borrow_mut().push(asked);
+                    match self.tunnel {
+                        true => Ok(()),
+                        false => Err(Unready::AddressUnproved),
+                    }
+                },
                 run: &|program, args| self.run(program, args),
                 keychain: &self.keychain,
                 api: &self.api,
@@ -1389,6 +1756,7 @@ mod tests {
             assert_eq!(agent, "{\"name\": \"ada\"}");
             assert_eq!(self.saved(), None);
             assert_eq!(self.webhook_secret(), None);
+            assert_eq!(self.app_secret(), None);
             assert!(self.restarts.borrow().is_empty());
             let calls = self.calls.borrow();
             assert!(!calls.iter().any(|c| c.contains("bootstrap")), "{calls:?}");
@@ -1637,6 +2005,275 @@ mod tests {
         let (_, said) = mac.imessage(&Texts::new(&[]), "right one", &free());
         assert!(said.contains("put the new one in the file"), "{said}");
         mac.untouched();
+    }
+
+    const APP: &str = "11111111-2222-3333-4444-555555555555";
+    const TENANT: &str = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee";
+
+    /// Microsoft, which gives `APP` a token at `directory` alone for the secret `right~one`.
+    fn microsoft(directory: &'static str) -> String {
+        let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let at = format!("http://{}", server.server_addr().to_ip().unwrap());
+        std::thread::spawn(move || {
+            for mut request in server.incoming_requests() {
+                let mut body = String::new();
+                request.as_reader().read_to_string(&mut body).unwrap();
+                let path = request.url().to_string();
+                let refused = |code: u64, says: &str| {
+                    json!({"error": "invalid_client", "error_codes": [code],
+                        "error_description": format!("AADSTS{code}: {says}\r\nTrace ID: 1")})
+                };
+                let answer = if path != format!("/{directory}/oauth2/v2.0/token") {
+                    match path.contains("0000") {
+                        true => refused(90_002, "no such tenant"),
+                        false => refused(NOT_THERE, "not found in the directory"),
+                    }
+                } else if body.contains("client_secret=s-old") {
+                    refused(7_000_222, "expired")
+                } else if body.contains("client_secret=s-blocked") {
+                    refused(53_003, "blocked")
+                } else if body.contains("client_secret=s-odd") {
+                    refused(1, "s-odd is s-odd")
+                } else if body.contains("client_secret=s-mute") {
+                    json!({})
+                } else if !body.contains("client_secret=right%7Eone")
+                    && !body.contains("client_secret=right~one")
+                {
+                    refused(7_000_215, "wrong")
+                } else {
+                    assert!(body.contains(&format!("client_id={APP}")), "{body}");
+                    json!({"access_token": "t"})
+                };
+                let status = if answer["access_token"].is_string() {
+                    200
+                } else {
+                    401
+                };
+                let answer = tiny_http::Response::from_string(answer.to_string());
+                let _ = request.respond(answer.with_status_code(status));
+            }
+        });
+        at
+    }
+
+    fn bot(listen: &str) -> Bot<'_> {
+        Bot {
+            app_id: Some(APP),
+            tenant: Some(TENANT),
+            listen,
+            public: None,
+        }
+    }
+
+    #[test]
+    fn a_teams_bot_ends_as_a_job_that_says_what_azure_still_needs() {
+        let mut mac = Mac::new();
+        mac.api = microsoft("botframework.com");
+        // One address gets every message, so another copy that has Teams is no reason to stop.
+        mac.copies = json!([{"machine": "mini", "here": false, "seen_s_ago": 3,
+            "senses": [{"sense": "teams", "ok": true}]}]);
+        let at = free();
+        let (state, said) = mac.teams("right~one", &bot(&at));
+        assert_eq!(state, "done", "{said}");
+        let port = &at[10..];
+        for left in [
+            format!("users=28:{APP}"),
+            format!("tunnel to port {port}>/api/messages"),
+            "add Microsoft Teams".into(),
+        ] {
+            assert!(said.contains(&left), "{left}: {said}");
+        }
+        assert!(!said.contains("from v1"), "{said}");
+        assert_eq!(mac.app_secret().as_deref(), Some("right~one"));
+        let agent = std::fs::read_to_string(mac.bundle().join("agent.json")).unwrap();
+        let agent: Value = serde_json::from_str(&agent).unwrap();
+        assert_eq!(
+            agent["senses"],
+            json!({"teams": {"enabled": true, "listen": at}})
+        );
+        let staging = mac.bundle().join("state/senses/teams/staging");
+        assert_eq!(
+            mac.job_of("teams"),
+            [
+                "--app-id",
+                APP,
+                "--listen",
+                &at,
+                "--app-secret-keychain",
+                "ouroboros-v2.ada",
+                "--staging-dir",
+                &staging.to_string_lossy(),
+                "--allowed-tenant",
+                TENANT
+            ]
+        );
+    }
+
+    #[test]
+    fn a_bot_only_its_organisation_knows_signs_in_there() {
+        let mut mac = Mac::new();
+        mac.api = microsoft(TENANT);
+        let (state, said) = mac.teams("right~one", &bot(&free()));
+        assert_eq!(state, "done", "{said}");
+        let url = format!("{}/{TENANT}/oauth2/v2.0/token", mac.api);
+        assert!(mac.job_of("teams").ends_with(&["--token-url".into(), url]));
+    }
+
+    #[test]
+    fn a_bot_that_is_set_up_keeps_what_is_not_given_again() {
+        let mut mac = Mac::new();
+        mac.api = microsoft("botframework.com");
+        let at = free();
+        assert_eq!(mac.teams("right~one", &bot(&at)).0, "done");
+        let job = mac.job_of("teams");
+        let same = Bot {
+            app_id: None,
+            tenant: None,
+            listen: &at,
+            public: None,
+        };
+        let (state, said) = mac.teams("", &same);
+        assert_eq!(state, "done", "{said}");
+        assert_eq!(mac.job_of("teams"), job);
+        assert_eq!(mac.app_secret().as_deref(), Some("right~one"));
+
+        // A secret Microsoft refuses leaves the one that works.
+        let (state, said) = mac.teams("wrong", &same);
+        assert_eq!(state, "failed", "{said}");
+        assert_eq!(mac.app_secret().as_deref(), Some("right~one"));
+    }
+
+    #[test]
+    fn a_bot_microsoft_does_not_take_changes_nothing() {
+        let mut mac = Mac::new();
+        mac.api = microsoft("botframework.com");
+        for (secret, why) in [
+            ("wrong", "not its Secret ID"),
+            ("s-old", "this client secret has expired"),
+            ("s-blocked", "Conditional Access"),
+            ("s-odd", "AADSTS1: <the secret> is <the secret>; nothing"),
+            ("s-mute", "answered 401 and no reason"),
+            ("", "there is no client secret"),
+        ] {
+            let (state, said) = mac.teams(secret, &bot(&free()));
+            assert_eq!(state, "failed", "{said}");
+            assert!(said.contains(why), "{why}: {said}");
+        }
+        mac.api = microsoft("nowhere");
+        let (_, said) = mac.teams("right~one", &bot(&free()));
+        assert!(said.contains(&format!("no app {APP}")), "{said}");
+        let nobody = Bot {
+            tenant: Some("00000000-0000-0000-0000-000000000000"),
+            ..bot("127.0.0.1:1")
+        };
+        let (_, said) = mac.teams("right~one", &nobody);
+        assert!(said.contains("no organisation 0000"), "{said}");
+        mac.api = "http://127.0.0.1:1".into();
+        let (_, said) = mac.teams("right~one", &bot(&free()));
+        assert!(said.contains("could not sign the bot in"), "{said}");
+        mac.untouched();
+    }
+
+    #[test]
+    fn a_bot_that_is_not_all_there_changes_nothing() {
+        let mut mac = Mac::new();
+        mac.api = microsoft("botframework.com");
+        let at = free();
+        let given = |app_id, tenant, listen, public| Bot {
+            app_id,
+            tenant,
+            listen,
+            public,
+        };
+        let (app, tenant) = (Some(APP), Some(TENANT));
+        for (bot, why) in [
+            (given(None, tenant, &at, None), "ID is missing"),
+            (given(app, None, &at, None), "`--tenant`"),
+            (
+                given(Some("ada-bot"), tenant, &at, None),
+                "`ada-bot` is not",
+            ),
+            (
+                given(app, Some("contoso.com"), &at, None),
+                "`contoso.com` is",
+            ),
+            (given(app, tenant, "0.0.0.0:1", None), "`--port`"),
+            (given(app, tenant, "18791", None), "`--port`"),
+            (given(app, tenant, &at, Some("http://a.example")), "https"),
+            (given(app, tenant, &at, Some("https://")), "https"),
+        ] {
+            let (state, said) = mac.teams("right~one", &bot);
+            assert_eq!(state, "failed", "{said}");
+            assert!(said.contains(why), "{why}: {said}");
+        }
+        let busy = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let taken = busy.local_addr().unwrap().to_string();
+        let (state, said) = mac.teams("right~one", &bot(&taken));
+        assert_eq!(state, "failed", "{said}");
+        assert!(said.contains("already uses that port"), "{said}");
+        mac.untouched();
+    }
+
+    #[test]
+    fn the_address_teams_writes_to_is_proved() {
+        let mut mac = Mac::new();
+        mac.api = microsoft("botframework.com");
+        let at = free();
+        for public in ["https://a.example/", "https://a.example/api/messages"] {
+            let bot = Bot {
+                public: Some(public),
+                ..bot(&at)
+            };
+            let (state, said) = mac.teams("right~one", &bot);
+            assert_eq!(state, "done", "{said}");
+            let endpoint = "set the messaging endpoint to https://a.example/api/messages.";
+            assert!(said.contains(endpoint), "{said}");
+        }
+        let proved = format!("prove https://a.example/api/messages http://{at}/health {APP}");
+        assert!(mac.calls.borrow().contains(&proved));
+
+        mac.tunnel = false;
+        let elsewhere = Bot {
+            public: Some("https://a.example"),
+            ..bot(&at)
+        };
+        let (state, said) = mac.teams("right~one", &elsewhere);
+        assert_eq!(state, "failed", "{said}");
+        assert!(
+            said.contains("ready on this Mac, but https://a.example"),
+            "{said}"
+        );
+    }
+
+    #[test]
+    fn a_tunnel_from_v1_that_points_the_bot_is_named() {
+        let mut mac = Mac::new();
+        mac.api = microsoft("botframework.com");
+        mac.v1_tunnel = true;
+        let (_, said) = mac.teams("right~one", &bot(&free()));
+        assert!(
+            said.contains("A tunnel job from v1 runs on this Mac"),
+            "{said}"
+        );
+    }
+
+    #[test]
+    fn a_busy_agent_takes_teams_after_its_restart() {
+        for public in [None, Some("https://a.example")] {
+            let mut mac = Mac::new();
+            mac.api = microsoft("botframework.com");
+            mac.by_launchd = true;
+            mac.turns.set(Some(1));
+            let at = free();
+            let given = Bot { public, ..bot(&at) };
+            let (state, said) = mac.teams("right~one", &given);
+            assert_eq!(state, "queued", "{said}");
+            assert!(said.contains(&format!("users=28:{APP}")), "{said}");
+            let unproved = said.contains(
+                "https://a.example/api/messages leads here isn't checked yet: run `ouro connect",
+            );
+            assert_eq!(unproved, public.is_some(), "{said}");
+        }
     }
 
     #[test]

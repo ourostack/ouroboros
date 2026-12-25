@@ -1171,7 +1171,8 @@ fn and_list(names: &[String]) -> String {
 /// bot's one address points at, whether it works, and which others are ready for a handoff by
 /// hand, since the copies don't move the bot themselves. Green only when a live copy proving its
 /// own address holds it, the copies agree on that, and another live one is ready for the same
-/// bot. It names no address and no Azure detail. `None` when no copy says anything about Teams.
+/// bot. It names no address and no Azure detail. `None` when no copy says anything about Teams,
+/// and for a lone copy that isn't set up for handoffs.
 fn teams_bot_line(copies: &Value) -> Option<Line> {
     fn teams(c: &Value) -> &Value {
         &c["teams"]
@@ -1222,6 +1223,10 @@ fn teams_bot_line(copies: &Value) -> Option<Line> {
     }
     let setup = "its operator writes `~/.ouro-cli/teams-endpoint/<agent>.json` (engine README, \"Teams on several copies\")";
     if !words.iter().any(|c| teams(c)["offers"].is_string()) {
+        // A lone copy has nobody to hand Teams to; its sense's own line says whether it works.
+        if words.len() == 1 {
+            return None;
+        }
         return Some(red(
             "no copy is set up to take Teams, so nobody can tell whether the bot's address works"
                 .into(),
@@ -3125,14 +3130,11 @@ mod tests {
             assert_eq!((red.ok, red.says.as_str()), (false, says));
         }
 
-        let unset = json!([copy(
-            "m-mini",
-            "mini",
-            true,
-            true,
-            json!({"why": "not_set_up", "verdict": {"kind": "off"}})
-        )]);
-        let red = line(unset).unwrap();
+        let unset = json!({"why": "not_set_up", "verdict": {"kind": "off"}});
+        let mini = copy("m-mini", "mini", true, true, unset.clone());
+        assert!(line(json!([mini.clone()])).is_none());
+        let studio = copy("m-studio", "studio", false, true, unset);
+        let red = line(json!([mini, studio])).unwrap();
         assert!(red.says.starts_with("no copy is set up to take Teams"));
         assert_eq!(red.actor.as_deref(), Some("human-choice"));
     }

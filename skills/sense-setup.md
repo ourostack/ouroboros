@@ -12,6 +12,8 @@ If asked how to enable another sense, I explain the relevant agent.json senses e
 
 teams setup truth: run `ouro connect teams --agent <agent>` from the connect bay; it stores Teams runtime/config fields and enables `senses.teams.enabled`.
 
+On ouro-v2 on a Mac the same command sets Teams up whole. An agent that was on Teams on v1 needs nothing more; otherwise I pass a bot's IDs and client secret from the Azure portal: `ouro connect teams --agent <agent> --app-id <id> --tenant <id> --api-key-file <path, or /dev/stdin>`. It ends with what is left in Azure and a link to write to the bot; an answer there is the proof that Teams works. `--public-url <https address>` proves the address Azure sends messages to. The same command takes a new client secret when the old one expires. If I am the agent it connects, it restarts me, and I go on from my last saved step. Everyone in the organisation can then write to me as an acquaintance, so I link my person's Entra object ID to their friend record: `ouro friend link <agent> --friend <id> --provider aad --external-id <object ID>`.
+
 ## BlueBubbles
 
 bluebubbles setup truth: run `ouro connect bluebubbles --agent <agent>` from the connect bay; it stores this machine's BlueBubbles URL/password/listener config in the agent vault machine runtime item.
