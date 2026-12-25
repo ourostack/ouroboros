@@ -911,6 +911,42 @@ impl ArcStore {
         })
     }
 
+    /// Has the running turn `reader` answer the messages that came after it and say the same from
+    /// the same sender in the same session, because whoever sent it asked again. Each is over,
+    /// recorded as joined to it.
+    pub fn join_resent(&self, reader: &str, now_ms: u64) -> Result<()> {
+        self.transaction(|tx| {
+            let asked = |row: &str| {
+                format!(
+                    "json_remove({row}.payload, '$.inbound_key', '$.owner', '$.command', \
+                     '$.stepped', '$.alive_ms')"
+                )
+            };
+            let sql = format!(
+                "SELECT i.idempotency_key FROM inbound_journal r \
+                 JOIN inbound_journal i ON i.seq > r.seq AND i.transport = r.transport \
+                 JOIN turn_attempts t ON t.inbound_key = i.idempotency_key \
+                 WHERE r.idempotency_key = ?1 AND t.status IN ('pending', 'running') \
+                 AND t.last_error IS NULL AND {} = {}",
+                asked("i"),
+                asked("r"),
+            );
+            let resent = tx
+                .conn()
+                .prepare(&sql)?
+                .query_map([reader], |r| r.get(0))?
+                .collect::<std::result::Result<Vec<String>, _>>()?;
+            for key in resent {
+                let Some(turn) = load_turn(tx, &key)? else {
+                    continue;
+                };
+                set_turn(tx, &key, TurnStatus::Completed, turn.attempts, None, None)?;
+                set_flag(tx, &joined_flag(reader, &key), true, now_ms)?;
+            }
+            Ok(())
+        })
+    }
+
     /// The messages turn `key` reads when a restart kept it waiting, each with when it came in.
     /// Empty for any other turn.
     pub fn waited_together(&self, key: &str) -> Result<Vec<(String, u64)>> {

@@ -387,7 +387,7 @@ pub(crate) fn send(
     // The message would wait too, and each run would leave another. The next run after tells it.
     let waits = client.status()?["credential_waits"].take();
     if waits.as_array().is_some_and(|w| !w.is_empty()) {
-        return Err(format!("{target} can't read its credential yet"));
+        return Err(format!("{target} waits for a working credential itself"));
     }
     let key = format!("doctor:{}", now_ms());
     client

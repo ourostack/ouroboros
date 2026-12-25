@@ -1,5 +1,6 @@
 //! A daemon started while its credential store can't be read, as after a restart before the vault
-//! opens: its turns wait, status says what for, and each is answered once the store opens.
+//! opens: its turns wait, status says what for, and each is answered once the store opens. A turn
+//! whose provider refuses the credential waits the same way, for one that works.
 
 use ouro_arc::{ArcStore, InboundEvent, ScheduledTask, TurnStatus};
 use ouro_core::policy::ApprovalAnswer;
@@ -50,6 +51,7 @@ impl VaultSecretBackend for Vault {
 }
 
 /// A provider on this machine that answers every request, and notes the credential and body of each.
+/// It refuses a revoked credential.
 fn provider() -> (String, Arc<Mutex<Vec<String>>>) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
@@ -77,7 +79,11 @@ fn provider() -> (String, Arc<Mutex<Vec<String>>>) {
             client.read_exact(&mut request).unwrap();
             let chunk = json!({"choices": [{"index": 0, "delta": {"content": "Here now."},
                 "finish_reason": "stop"}]});
-            let body = format!("data: {chunk}\n\ndata: [DONE]\n\n");
+            let (status, body) = if credential.contains("revoked") {
+                ("401 Unauthorized", "the token is revoked".to_string())
+            } else {
+                ("200 OK", format!("data: {chunk}\n\ndata: [DONE]\n\n"))
+            };
             let request = String::from_utf8_lossy(&request);
             notes
                 .lock()
@@ -85,7 +91,7 @@ fn provider() -> (String, Arc<Mutex<Vec<String>>>) {
                 .push(format!("{credential} {request}"));
             let _ = write!(
                 client.get_mut(),
-                "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                "HTTP/1.1 {status}\r\ncontent-type: text/event-stream\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
                 body.len()
             );
         }
@@ -422,4 +428,173 @@ fn a_cancelled_decline_does_not_wait() {
         let _ = done.send(daemon.resume_with_cancel_arc(&req, &declined, model, cancelled));
     });
     assert!(ended.recv_timeout(PATIENCE).is_ok(), "it waited");
+}
+
+const REVOKED: &str = "gho_revoked_0123456789";
+const WORKS: &str = "gho_works_0123456789";
+
+/// A throwaway agent whose stored credential its provider refuses.
+struct Revoked {
+    w: World,
+    keychain: Arc<MemoryKeychain>,
+    url: String,
+    asked: Arc<Mutex<Vec<String>>>,
+}
+
+impl Revoked {
+    fn new() -> Self {
+        let (url, asked) = provider();
+        let mut it = Self {
+            w: world(),
+            keychain: Arc::new(MemoryKeychain::new()),
+            url,
+            asked,
+        };
+        it.store(REVOKED);
+        it.start();
+        it
+    }
+
+    fn store(&self, token: &str) {
+        let secret = json!({"token": token, "base_url": self.url}).to_string();
+        let (service, item) = ("ouroboros-v2.throwaway", "providers/github-copilot");
+        self.keychain.set(service, item, &secret).unwrap();
+    }
+
+    /// The daemon of a new start on the same bundle.
+    fn start(&mut self) {
+        let creds = CredentialManager::new("throwaway", Arc::new(SecretRedactor::new()))
+            .with_keychain(Arc::clone(&self.keychain) as Arc<dyn KeychainBackend>);
+        let daemon = Daemon::open(self.w.daemon.bundle().root()).unwrap();
+        self.w.daemon = Arc::new(daemon.with_credentials(Arc::new(creds)));
+        let lookup = CredentialLookup::default();
+        self.w.model = self
+            .w
+            .daemon
+            .deferred_lane_executor(LaneName::Outward, &lookup);
+    }
+
+    /// The next daemon, with the last one's process gone, which here it shares.
+    fn next_start(&mut self) {
+        let db = ouro_arc::bundle_db_path(self.w.daemon.bundle().root());
+        let gone = "UPDATE inbound_journal SET payload = json_set(payload, '$.owner.boot', 'gone', '$.owner.owner_pid', 999999999)";
+        rusqlite::Connection::open(db)
+            .unwrap()
+            .execute(gone, [])
+            .unwrap();
+        self.start();
+    }
+
+    /// How many requests with the credential that works asked `what`, and didn't just quote it.
+    fn answered(&self, what: &str) -> usize {
+        let what = format!("\\n{what}\"");
+        let asked = self.asked.lock().unwrap();
+        asked
+            .iter()
+            .filter(|r| r.contains(WORKS) && r.contains(&what))
+            .count()
+    }
+
+    fn turn(&self, key: &str) -> Option<(TurnStatus, u32, Option<String>)> {
+        let turn = self.w.store.turn_attempt(key).unwrap()?;
+        Some((turn.status, turn.attempts, turn.last_error))
+    }
+}
+
+fn message(key: &str) -> Value {
+    json!({"message": "are you there?", "inbound_key": key, "transport": "mcp"})
+}
+
+/// The message is sent again meanwhile, as on 2026-12-25: both calls get the one answer.
+#[test]
+fn turns_wait_out_a_refused_sign_in_and_a_message_sent_twice_is_answered_once() {
+    let r = Revoked::new();
+    let server = serve(&r.w);
+    let client = server.client();
+    let again = "mcp-v1:desk:2";
+    std::thread::scope(|s| {
+        let first = s.spawn(|| client.post_message("desk", &message(MESSAGE)));
+        // The habit, the reminder and the message.
+        let wait = waiting(&r.w.daemon, 3);
+        assert_eq!(wait["refused"], true);
+        assert!(wait["why"].as_str().unwrap().contains("HTTP 401"), "{wait}");
+        let second = s.spawn(|| client.post_message("desk", &message(again)));
+        until("the second is there", || r.turn(again));
+        std::thread::sleep(Duration::from_millis(200));
+        assert_eq!(r.turn(MESSAGE), Some((TurnStatus::Running, 1, None)));
+
+        r.store(WORKS);
+        client.reload_credential("github-copilot").unwrap();
+        for reply in [first, second] {
+            let reply: Value = reply.join().unwrap().unwrap();
+            assert_eq!(reply["text"], "Here now.", "{reply}");
+        }
+    });
+    assert_eq!(r.answered("are you there?"), 1);
+    let done = Some((TurnStatus::Completed, 1, None));
+    assert_eq!(r.turn(MESSAGE), done);
+    until("the reminder's turn ends", || {
+        (r.turn(REMINDER) == done).then_some(())
+    });
+    until("the habit's turn ends", || {
+        let receipt = r.w.store.latest_habit_receipt("pulse").unwrap()?;
+        (receipt.outcome == "completed").then_some(())
+    });
+    let status = r.w.daemon.status().unwrap();
+    assert_eq!(status["credential_waits"], json!([]), "nothing waits now");
+}
+
+#[test]
+fn a_restart_while_turns_wait_for_a_sign_in_costs_them_nothing() {
+    let mut r = Revoked::new();
+    for _ in 0..4 {
+        let mut server = serve(&r.w);
+        let client = server.client();
+        std::thread::scope(|s| {
+            s.spawn(|| drop(client.post_message("desk", &message(MESSAGE))));
+            waiting(&r.w.daemon, 3);
+            let asked_to_stop = Instant::now();
+            server.shutdown();
+            assert!(asked_to_stop.elapsed() < Duration::from_secs(3));
+        });
+        // More starts than a turn has attempts.
+        until("the turn is let go", || {
+            (r.turn(MESSAGE)? == (TurnStatus::Pending, 0, None)).then_some(())
+        });
+        drop(server);
+        r.next_start();
+    }
+    r.store(WORKS);
+    r.next_start();
+    let _server = serve(&r.w);
+    until("the message is answered", || {
+        (r.turn(MESSAGE)? == (TurnStatus::Completed, 1, None)).then_some(())
+    });
+    assert_eq!(r.answered("are you there?"), 1);
+    until("the reminder's turn ends", || {
+        (r.turn(REMINDER)?.0 == TurnStatus::Completed).then_some(())
+    });
+}
+
+#[test]
+fn a_turn_waiting_for_a_sign_in_can_be_cancelled() {
+    let r = Revoked::new();
+    let server = serve(&r.w);
+    let client = server.client();
+    std::thread::scope(|s| {
+        let reply = s.spawn(|| client.post_message("desk", &message(MESSAGE)));
+        waiting(&r.w.daemon, 3);
+        client.cancel_turn("desk").unwrap();
+        let _ = reply.join().unwrap();
+    });
+    waiting(&r.w.daemon, 2);
+}
+
+/// A one-off command has a person in front of it, who can sign in.
+#[test]
+fn a_command_hears_of_a_refused_sign_in_at_once() {
+    let r = Revoked::new();
+    let turn = TurnRequest::new("desk", "are you there?");
+    let error = r.w.daemon.run_turn(&turn, r.w.model.as_ref()).unwrap_err();
+    assert!(error.to_string().contains("HTTP 401"), "{error}");
 }

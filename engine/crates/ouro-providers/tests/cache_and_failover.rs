@@ -371,7 +371,7 @@ fn a_rate_limit_a_refusal_or_a_quota_is_never_an_overflow() {
     );
     for status in [401, 403] {
         let refused = http(status, "prompt is too long for this plan");
-        assert!(matches!(refused, ModelError::Invalid(_)), "{refused:?}");
+        assert!(!is_context_overflow(&refused), "{refused:?}");
     }
     let quota = http(400, "insufficient_quota: the context window costs credits");
     assert!(matches!(quota, ModelError::QuotaExhausted(_)), "{quota:?}");

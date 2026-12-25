@@ -520,6 +520,8 @@ struct Waiting {
     since_ms: u64,
     turns: usize,
     why: String,
+    /// The provider refused the credential, which could be read.
+    refused: bool,
 }
 
 /// Turns' wait for a credential, over when dropped.
@@ -598,12 +600,33 @@ impl CredentialManager {
         turns: usize,
         now_ms: u64,
     ) -> CredentialWait {
+        self.note_wait(unread, turns, false, now_ms)
+    }
+
+    /// Notes that a turn waits for a credential the provider doesn't refuse.
+    pub(crate) fn wait_for_sign_in(
+        self: &Arc<Self>,
+        refused: NotYet,
+        now_ms: u64,
+    ) -> CredentialWait {
+        self.note_wait(refused, 1, true, now_ms)
+    }
+
+    fn note_wait(
+        self: &Arc<Self>,
+        unread: NotYet,
+        turns: usize,
+        refused: bool,
+        now_ms: u64,
+    ) -> CredentialWait {
         let mut waits = self.waits();
         let waiting = waits.entry(unread.provider.clone()).or_insert(Waiting {
             since_ms: now_ms,
             turns: 0,
             why: String::new(),
+            refused,
         });
+        waiting.refused = refused;
         waiting.turns += turns;
         waiting.why = self.redactor.redact(&unread.why);
         CredentialWait {
@@ -623,6 +646,7 @@ impl CredentialManager {
                     "turns": waiting.turns,
                     "waiting_ms": now_ms.saturating_sub(waiting.since_ms),
                     "why": waiting.why,
+                    "refused": waiting.refused,
                 })
             })
             .collect()

@@ -103,7 +103,7 @@ fn truncated_stream_is_unavailable() {
 #[test]
 fn http_errors_are_mapped() {
     for (status, check) in [
-        (401u16, "invalid"),
+        (401u16, "refused"),
         (402, "quota"),
         (429, "rate"),
         (529, "outage"),
@@ -119,6 +119,7 @@ fn http_errors_are_mapped() {
         let e = fail(&provider(&t), &req("claude-test"));
         let ok = match check {
             "invalid" => matches!(e, ModelError::Invalid(_)),
+            "refused" => matches!(e, ModelError::SignInRefused { .. }),
             "quota" => matches!(e, ModelError::QuotaExhausted(_)),
             "rate" => matches!(e, ModelError::RateLimited { .. }),
             "outage" => matches!(e, ModelError::Unavailable(_)),

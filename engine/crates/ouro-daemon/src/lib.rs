@@ -39,6 +39,7 @@ use crate::hands::tools::{
     BaseToolsSpec, BundleExtensions, DaemonSubagentRuntime, DaemonSubagentSpawner,
     build_base_tools_with_credentials,
 };
+use crate::heart::refused_sign_in::{SignIns, Waiter, WaitsForSignIn};
 use crate::heart::schedule_tools::HabitRunnerSlot;
 use crate::heart::scheduler::LiveHabitRunner;
 use crate::proprioception::peer_board;
@@ -789,7 +790,7 @@ pub struct Daemon {
     lanes: Arc<Mutex<Option<LaneExecutorRegistry>>>,
     /// The lanes a turn starts on now. A lane edit replaces it between turns
     /// ([`Self::apply_lane_edit`]); a running turn keeps the model and executor it started on.
-    live_lanes: Mutex<Arc<providers::LiveLanes>>,
+    live_lanes: Arc<Mutex<Arc<providers::LiveLanes>>>,
     /// How the daemon's own lane looked up its credential (`--allow-env`), so a lane built later
     /// looks its credential up the same way. It never keeps an inline secret.
     lane_lookup: Mutex<Option<CredentialLookup>>,
@@ -2010,7 +2011,8 @@ impl Daemon {
             .with_startup_log(Arc::new(EchoSink::stderr(sink.clone(), Level::Info))),
         );
         let sense_host = Arc::new(Mutex::new(None));
-        let live_lanes = Mutex::new(Arc::new(providers::LiveLanes::new(bundle.agent.clone())));
+        let live_lanes = providers::LiveLanes::new(bundle.agent.clone());
+        let live_lanes = Arc::new(Mutex::new(Arc::new(live_lanes)));
         Ok(Self {
             live_lanes,
             watcher: Mutex::new(BundleWatcher::new(bundle.clone())),
@@ -5009,6 +5011,28 @@ impl Daemon {
         }
     }
 
+    /// What a turn that waits for a sign-in looks at. `None` for a command, which waits for nothing.
+    fn sign_ins(&self) -> Option<SignIns> {
+        self.serves.load(Ordering::SeqCst).then(|| SignIns {
+            lanes: Arc::clone(&self.live_lanes),
+            credentials: Arc::clone(&self.credentials),
+            clock: Arc::clone(&self.clock),
+            sink: self.log_sink(),
+            stopping: self.stopping.clone(),
+        })
+    }
+
+    /// A sub-agent's model, waited for as its parent's is.
+    fn child_waits(
+        &self,
+        model: Option<Arc<dyn ModelExecutor>>,
+        name: &str,
+        lane: LaneName,
+    ) -> Option<Arc<dyn ModelExecutor>> {
+        let waits = |m| WaitsForSignIn::new(m, name, lane, self.sign_ins(), None);
+        model.map(|m| Arc::new(waits(m)) as Arc<dyn ModelExecutor>)
+    }
+
     /// Why the model a turn on `lane` would run on now can't be asked yet.
     pub(crate) fn not_yet(
         &self,
@@ -5689,6 +5713,11 @@ impl Daemon {
         let session_lock = self.session_lock(&req.session);
         let _guard =
             held.unwrap_or_else(|| session_lock.lock().unwrap_or_else(PoisonError::into_inner));
+        // The turn it waited behind may have answered it, when it said the same.
+        if arc.joined_turn(&key)?.is_some() {
+            let end = self.turn_end(req)?;
+            return Ok(end.unwrap_or_else(|| report(&key, "in_progress", "")));
+        }
         let with_them = self.with_those_that_waited(&key)?;
         let req = with_them.as_ref().unwrap_or(req);
         let ran = alone(|| {
@@ -5963,6 +5992,16 @@ impl Daemon {
         if shared.arc.turn_refused(key)? {
             return self.refused_report(&req.session, key);
         }
+        let copies = self.copies.get().cloned();
+        let waiter = Waiter {
+            arc: (*shared.arc).clone(),
+            key: key.into(),
+            copies: copies.filter(|_| heart::scheduler::is_occurrence(key)),
+            began_ms: self.clock.now_ms(),
+        };
+        let waits = WaitsForSignIn::new(model, model_name, req.lane, self.sign_ins(), Some(waiter));
+        let model: &dyn ModelExecutor = &waits;
+        let child_model = self.child_waits(child_model, model_name, req.lane);
         self.drain_outbound_records(&req.session);
         let loaded = self.load_history_with_generation(&req.session)?;
         let mut history = loaded.messages;
@@ -6273,6 +6312,9 @@ impl Daemon {
             return result.map(|r| self.finish(&cfg, r));
         }
         let undelivered = listing.as_mut().map_or(0, OwnTurnListing::settle);
+        if outcome.is_err() && waits.left() {
+            return Ok(report(key, "in_progress", ""));
+        }
         let before = kept.len() + trim.messages_dropped;
         let outcome =
             outcome.map_err(|e| self.name_refused_item(&req.session, e, &looped, before))?;
@@ -6644,6 +6686,9 @@ impl Daemon {
         };
         let model: &dyn ModelExecutor = pinned.as_deref().unwrap_or(model);
         let child_model = pinned.clone().or(child_model);
+        let waits = WaitsForSignIn::new(model, &model_name, req.lane, self.sign_ins(), None);
+        let model: &dyn ModelExecutor = &waits;
+        let child_model = self.child_waits(child_model, &model_name, req.lane);
         let shared = match self.ensure_state() {
             Ok(shared) => shared,
             Err(err) => return early_err(err),
