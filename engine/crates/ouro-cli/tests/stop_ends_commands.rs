@@ -487,3 +487,35 @@ fn delayed_recovery(lose_observer: bool) {
     assert!(!path.exists() && !path.with_extension("pending").exists());
     assert_eq!(attempt().attempts, 2);
 }
+
+/// Closing a terminal, or Ctrl-C in it, signals the process group of the command it runs.
+#[cfg(unix)]
+#[test]
+fn a_daemon_started_in_the_background_outlives_its_terminal() {
+    use std::os::unix::process::CommandExt;
+    let dir = tempfile::tempdir().unwrap();
+    let root = bundle(dir.path());
+    let ouro = |command: &str| {
+        let mut ouro = Command::new(env!("CARGO_BIN_EXE_ouro-v2"));
+        ouro.args([command, "--bundle"]).arg(&root);
+        ouro.env("HOME", dir.path())
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .process_group(0);
+        ouro.spawn().unwrap()
+    };
+    let mut up = ouro("up");
+    assert!(up.wait().unwrap().success());
+    // Without `--`, some Linux versions of kill read only the first digit of a group.
+    let hang_up = ["-s", "HUP", "--", &format!("-{}", up.id())];
+    let hung_up = Command::new("kill").args(hang_up).output().unwrap();
+    let still = read_descriptor(&root).map(|d| ControlClient::from_descriptor(&d).health());
+    let down = ouro("down").wait().unwrap();
+    assert!(
+        !hung_up.status.success(),
+        "the daemon is still in the terminal's group"
+    );
+    assert!(still.is_some_and(|health| health.is_ok()));
+    assert!(down.success());
+}

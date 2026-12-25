@@ -1,0 +1,1 @@
+An ouro-v2 agent started with `ouro up`, or restarted with `ouro restart`, keeps running when the terminal that started it closes. Before, an agent that no launchd job runs stopped with a terminal opened for that one command, such as `ssh -t <mac> ouro up`.
