@@ -1,10 +1,11 @@
 import * as fs from "node:fs"
 import * as os from "node:os"
 import * as path from "node:path"
-import { beforeEach, describe, expect, it, vi } from "vitest"
+import { assert, beforeEach, describe, expect, it, vi } from "vitest"
+import * as sqlite from "../../../heart/sqlite"
 import { runShepherdOperation, type ShepherdOperationDeps } from "../../../senses/shepherd/operations"
 import { readGuidance } from "../../../senses/shepherd/guidance"
-import { checkInStorePath, openCheckInStore, type DispatchInput } from "../../../senses/shepherd/checkin-store"
+import { checkInStorePath, openCheckInStore, type CheckInStore, type DispatchInput } from "../../../senses/shepherd/checkin-store"
 import { feedbackStorePath, openFeedbackStore, readFeedbackSnapshot } from "../../../senses/shepherd/feedback-store"
 import { readCheckInSnapshot } from "../../../senses/shepherd/recovery"
 import { readShepherdMandates } from "../../../heart/shepherd/mandates"
@@ -19,15 +20,33 @@ let root: string
 let deps: ShepherdOperationDeps
 let sessions: Array<{ id: string; cwd: string; instance: string }>
 const admin = { agent: "ouro", expectedRevision: 0, requestId: "request-1" }
-function claim(overrides: Partial<DispatchInput> = {}, state: "unknown" | "not_sent" = "unknown") {
+
+function claimIn(store: CheckInStore, overrides: Partial<DispatchInput> = {}, state: "unknown" | "not_sent" = "unknown") {
+  const result = store.claimDispatch({
+    host: "cmux", session: "terminal-1", instance: "pid:7:start:42", screenFingerprint: "screen",
+    guidanceRevision: "0", reply: "Continue.", trigger: "immediate", transition: "stop", at: new Date().toISOString(), ...overrides,
+  }, "test-worker")!
+  store.completeDispatch(result.id, "test-worker", { state, reason: state === "unknown" ? "timeout" : "refused" })
+  return result.id
+}
+
+function claim(overrides?: Partial<DispatchInput>, state?: "unknown" | "not_sent") {
+  const store = openCheckInStore(checkInStorePath(root))
+  try { return claimIn(store, overrides, state) } finally { store.close() }
+}
+
+function seedRetirementEvidence() {
+  // Keep the real claim/completion checks but commit the fixture once, not once per write.
+  using open = vi.spyOn(sqlite, "openDatabase")
   const store = openCheckInStore(checkInStorePath(root))
   try {
-    const result = store.claimDispatch({
-      host: "cmux", session: "terminal-1", instance: "pid:7:start:42", screenFingerprint: "screen",
-      guidanceRevision: "0", reply: "Continue.", trigger: "immediate", transition: "stop", at: new Date().toISOString(), ...overrides,
-    }, "test-worker")!
-    store.completeDispatch(result.id, "test-worker", { state, reason: state === "unknown" ? "timeout" : "refused" })
-    return result.id
+    const connection = open.mock.results[0]
+    assert(connection?.type === "return")
+    connection.value.transaction(() => {
+      claimIn(store, { host: "herdr", session: "foreign" })
+      claimIn(store)
+      for (let index = 0; index < 201; index++) claimIn(store, { session: `retired-${index}` })
+    })()
   } finally { store.close() }
 }
 
@@ -106,13 +125,17 @@ describe("trusted local-owner operation composition", () => {
   })
 
   it("bounds retirement evidence across pages without retiring present or foreign-host terminals", async () => {
-    claim({ host: "herdr", session: "foreign" })
-    claim()
-    for (let index = 0; index < 201; index++) claim({ session: `retired-${index}` })
+    seedRetirementEvidence()
     await expect(runShepherdOperation({
       kind: "shepherd.maintenance", ...admin, destination: path.join(root, "archive"),
     }, deps)).rejects.toThrow(/exceeds 200 retired instances/)
     expect(fs.existsSync(path.join(root, "archive"))).toBe(false)
+
+    // At exactly 200 missing instances, counting either protected terminal would still trip the cap.
+    sessions.push({ ...sessions[0]!, id: "retired-200" })
+    await expect(runShepherdOperation({
+      kind: "shepherd.maintenance", ...admin, destination: "relative",
+    }, deps)).rejects.toThrow(/destination must be absolute/)
   })
 
   it.each(["copying", "prepared", "swapped"])("resumes the actual maintenance operation after a %s interruption", async stage => {
