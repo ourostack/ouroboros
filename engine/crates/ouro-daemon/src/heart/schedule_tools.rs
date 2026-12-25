@@ -701,6 +701,12 @@ impl ScheduleTools {
         });
         if let Some(job) = job {
             payload["job"] = json!(job);
+        } else if let Some(copies) = copies {
+            // The same answer as when that machine is asked, before its note brings the task here.
+            let mut others = copies.others().into_iter();
+            if let Some(on) = others.find(|o| task.machine_id.as_ref() == Some(&o.machine)) {
+                payload["machine"] = json!(on.name);
+            }
         }
         Ok(self.scrub(&payload))
     }
