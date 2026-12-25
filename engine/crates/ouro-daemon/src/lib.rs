@@ -7226,6 +7226,8 @@ mod approval_durability_tests {
                         digest: answer.digest.clone(),
                         approved: true,
                         actor_trust: Trust::Family,
+                        sender: None,
+                        group: None,
                         reply_to: None,
                     },
                     &CancelToken::new(),
@@ -7705,6 +7707,8 @@ mod approval_durability_tests {
             digest: approval["digest"].as_str().unwrap().into(),
             approved: true,
             actor_trust: Trust::Family,
+            sender: None,
+            group: None,
             reply_to: None,
         };
         let lane = LaneName::Outward;

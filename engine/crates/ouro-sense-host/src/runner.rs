@@ -73,6 +73,10 @@ pub struct ApprovalDecision {
     pub digest: String,
     pub approved: bool,
     pub actor_trust: Trust,
+    /// Who answered, for friends alone: the turn keeps the trust and the view it asked with.
+    pub sender: Option<BoundSender>,
+    /// As [`TurnRequest::group`], for friends alone too.
+    pub group: Option<GroupChat>,
     /// As [`TurnRequest::reply_to`].
     pub reply_to: Option<ReplyTo>,
 }
