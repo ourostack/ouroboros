@@ -7,8 +7,8 @@
 //!   plus recency over `state/ouro.db`, each record's open or closed state read from the record
 //!   itself. Neither command creates `state/ouro.db`; refreshing its search index is all they
 //!   write.
-//! - Sessions are read from their saved histories, under the canonical ids their turns run
-//!   under.
+//! - Sessions come from the database and any histories saved only on disk. Reading them
+//!   never starts the runtime or migrates the database.
 //! - `friction add` runs the agent's own `report_friction` tool ([`DaemonTools`]), so a record
 //!   filed from a shell or a script has the same shape, fingerprint and reopening as one the
 //!   agent files.
@@ -30,7 +30,8 @@ use ouro_core::redact::SecretRedactor;
 use ouro_core::{ToolCall, ToolContext, ToolExecutor, Trust};
 use ouro_daemon::heart::obligations::{PROMISE_KINDS, PRUNE_CLOSED_AFTER_MS};
 use ouro_daemon::{
-    Daemon, DaemonError, DaemonTools, MemoryTools, parse_promise_ref, who_sessions_are_with,
+    ConversationSummary, Daemon, DaemonError, DaemonTools, MemoryTools, parse_promise_ref,
+    who_sessions_are_with,
 };
 use ouro_mind::prompt::neutralize_turn_context_tags;
 use serde_json::{Value, json};
@@ -175,12 +176,17 @@ fn store_failure(action: &str, problem: String, daemon: &Daemon) -> OutcomeBuild
 
 /// A saved history could not be read.
 fn history_failure(action: &str, e: &DaemonError) -> OutcomeBuilder {
-    daemon_error_outcome(
-        action,
-        e,
-        "agent-runnable",
-        "repair or move aside the history file the problem names, then retry",
-    )
+    let fix = match e {
+        DaemonError::Arc(_) => "check state/ouro.db with `ouro-v2 doctor` before retrying",
+        _ => {
+            "check the session history in state/ouro.db and its file in state/sessions before retrying"
+        }
+    };
+    daemon_error_outcome(action, e, "agent-runnable", fix)
+}
+
+fn session_store(daemon: &Daemon) -> Result<Option<ArcStore>, String> {
+    ArcStore::open_for_status(&bundle_db_path(daemon.bundle().root())).map_err(|e| e.to_string())
 }
 
 /// `state/ouro.db` when it is there; these commands never create it.
@@ -830,32 +836,23 @@ fn list_promises(p: &Parsed, daemon: &Daemon, agent: &str) -> ExecResult {
 /// Every saved session, most recently changed first, each under its canonical id with its
 /// message count, when it last changed and its last message (which the daemon redacts).
 pub(crate) fn saved_sessions(daemon: &Daemon) -> Result<Vec<Value>, DaemonError> {
-    let listing = daemon.list_conversations()?;
-    let mut sessions: Vec<Value> = listing["conversations"]
-        .as_array()
-        .map(|all| {
-            all.iter()
-                .map(|c| {
-                    let ms = c["updated_at_ms"].as_u64().unwrap_or(0);
-                    json!({
-                        "id": c["id"],
-                        "message_count": c["message_count"],
-                        "updated_at_ms": ms,
-                        "updated_at": (ms > 0).then(|| format_iso8601_utc(ms)),
-                        "last_role": c["last_role"],
-                        "last_message": c["last_preview"],
-                    })
-                })
-                .collect()
-        })
-        .unwrap_or_default();
-    sessions.sort_by(|a, b| {
-        b["updated_at_ms"]
-            .as_u64()
-            .cmp(&a["updated_at_ms"].as_u64())
-            .then_with(|| a["id"].as_str().cmp(&b["id"].as_str()))
-    });
-    Ok(sessions)
+    let page = daemon.conversation_summaries(usize::MAX)?;
+    if let Some(error) = page.store_error {
+        return Err(error.into());
+    }
+    Ok(page.sessions.into_iter().map(saved_session).collect())
+}
+
+fn saved_session(c: ConversationSummary) -> Value {
+    let ms = c.updated_at_ms;
+    json!({
+        "id": c.id,
+        "message_count": c.message_count,
+        "updated_at_ms": ms,
+        "updated_at": (ms > 0).then(|| format_iso8601_utc(ms)),
+        "last_role": c.last_role,
+        "last_message": c.last_preview,
+    })
 }
 
 /// The refusal for a session id no saved session has, naming the closest one; `None` when
@@ -868,11 +865,11 @@ fn unknown_session(
     scope: &str,
     retry: &dyn Fn(&str) -> String,
 ) -> Option<OutcomeBuilder> {
-    let saved = match saved_sessions(daemon) {
+    let saved = match daemon.saved_conversation_ids() {
         Ok(saved) => saved,
         Err(e) => return Some(history_failure(action, &e)),
     };
-    let ids: Vec<&str> = saved.iter().filter_map(|s| s["id"].as_str()).collect();
+    let ids: Vec<&str> = saved.iter().map(String::as_str).collect();
     if ids.contains(&session) {
         return None;
     }
@@ -921,7 +918,7 @@ pub(crate) fn sessions(p: &Parsed, daemon: &Daemon, agent: &str) -> ExecResult {
 /// holds what the harness put around it.
 fn show_message(p: &Parsed, daemon: &Daemon, id: &str) -> ExecResult {
     let redactor = daemon.redactor();
-    let named = open_store(daemon).and_then(|store| match store {
+    let named = session_store(daemon).and_then(|store| match store {
         Some(store) => store.moments_named(id, None).map_err(|e| e.to_string()),
         None => Ok(Vec::new()),
     });
@@ -984,7 +981,7 @@ fn add_who(sessions: &mut [Value], daemon: &Daemon) -> Result<(), String> {
         .map(|s| s["id"].as_str().unwrap_or_default().to_string())
         .collect();
     let refs: Vec<&str> = ids.iter().map(String::as_str).collect();
-    let with = open_store(daemon).and_then(|store| match store {
+    let with = session_store(daemon).and_then(|store| match store {
         Some(store) => {
             who_sessions_are_with(&store, daemon.bundle().root(), &refs).map_err(|e| e.to_string())
         }
@@ -1005,16 +1002,20 @@ fn list_sessions(p: &Parsed, daemon: &Daemon, agent: &str) -> ExecResult {
     let redactor = daemon.redactor();
     let limit = limit(p, SESSIONS_DEFAULT_LIMIT);
     let scope = bundle_scope(p, daemon);
-    let mut sessions = match saved_sessions(daemon) {
-        Ok(sessions) => sessions,
+    let page = match daemon.conversation_summaries(limit) {
+        Ok(page) => page,
         Err(e) => return finish(history_failure("sessions", &e), "", &redactor),
     };
-    let total = sessions.len();
-    sessions.truncate(limit);
+    let total = page.total;
+    let mut sessions: Vec<Value> = page.sessions.into_iter().map(saved_session).collect();
     let unnamed = add_who(&mut sessions, daemon).err();
-    let summary = match total {
-        0 => "no saved sessions yet".to_string(),
-        n => count(n, "saved session", "saved sessions"),
+    let summary = match &page.store_error {
+        Some(error) => format!(
+            "{} on disk; list incomplete because state/ouro.db could not be read: {error}",
+            count(total, "saved session", "saved sessions")
+        ),
+        None if total == 0 => "no saved sessions yet".to_string(),
+        None => count(total, "saved session", "saved sessions"),
     };
     let mut lines = Vec::new();
     if sessions.is_empty() {
@@ -1069,8 +1070,12 @@ fn list_sessions(p: &Parsed, daemon: &Daemon, agent: &str) -> ExecResult {
     out.target = Some(agent_ref(agent));
     out.postcondition = Postcondition {
         checked: true,
-        holds: Some(true),
-        how: "read every saved history under state/sessions, each under its canonical session id; message text redacted".into(),
+        holds: page.store_error.is_none().then_some(true),
+        how: if page.store_error.is_some() {
+            "only state/sessions was readable; state/ouro.db may contain more sessions or newer messages"
+        } else {
+            "listed saved histories in state/ouro.db and disk-only histories in state/sessions by canonical id; message text redacted"
+        }.into(),
     };
     out.data = Some(json!({
         "session_count": total,
@@ -1081,6 +1086,10 @@ fn list_sessions(p: &Parsed, daemon: &Daemon, agent: &str) -> ExecResult {
         "with_error": unnamed,
     }));
     out.next = match newest {
+        _ if page.store_error.is_some() => vec![next_step(
+            format!("{TOOL_NAME} doctor{scope} --json"),
+            "check why the database could not be read",
+        )],
         Some(id) => vec![next_step(
             format!("{TOOL_NAME} sessions --show {id}{scope} --json"),
             "read the newest session's recent messages",
@@ -1118,7 +1127,7 @@ fn show_session(p: &Parsed, daemon: &Daemon, requested: &str) -> ExecResult {
         session: Some(&session),
         ..Span::default()
     };
-    let store = open_store(daemon).ok().flatten();
+    let store = session_store(daemon).ok().flatten();
     let sent = store.and_then(|s| s.timeline(&span).ok());
     // The commands that print what a user turn holds: one turn can hold several messages, each on
     // lines of its own. Longest first, so a message that quotes a shorter one is not split.

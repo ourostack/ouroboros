@@ -261,6 +261,21 @@ impl ArcStore {
         )
     }
 
+    /// Only sessions with a saved history. Its last journal entry survives a database-only
+    /// restore; the mirror's modification time does not. Zero means no known time.
+    pub fn saved_history_times(&self) -> Result<Vec<(String, u64)>> {
+        self.spanned(
+            &Span::default(),
+            "SELECT substr(b.key, length('session_history:') + 1), coalesce(latest.at, 0)
+             FROM runtime_blobs b
+             LEFT JOIN (SELECT session, max(at) AS at FROM spanned GROUP BY session) latest
+               ON latest.session = substr(b.key, length('session_history:') + 1)
+             WHERE b.key GLOB 'session_history:*'",
+            &"",
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+    }
+
     fn moments(&self, span: &Span<'_>, tail: &str, arg: &dyn ToSql) -> Result<Vec<Moment>> {
         self.spanned(span, tail, arg, |r| {
             Ok(Moment {

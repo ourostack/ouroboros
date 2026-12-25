@@ -132,6 +132,8 @@ ouro-v2 migrate-arc --bundle ~/AgentBundles/<agent>.ouro --export --json
 ouro-v2 auth --bundle ~/AgentBundles/<agent>.ouro --provider anthropic --check --json
 ouro-v2 up --bundle ~/AgentBundles/<agent>.ouro --json
 ouro-v2 status --bundle ~/AgentBundles/<agent>.ouro --json
+ouro-v2 sessions --agent <agent> --json
+ouro-v2 sessions --agent <agent> --show <session-id>
 ouro-v2 run-turn --bundle ~/AgentBundles/<agent>.ouro --synthetic --message "status check" --json
 ouro-v2 restart --agent <agent> --json   # restart the daemon and its senses
 ouro-v2 cancel --agent <agent> --session <session> --json   # stop one running turn
@@ -140,6 +142,8 @@ ouro-v2 models --agent <agent> --json   # models the agent's credential can use,
 ouro-v2 models --agent <agent> --test --json   # ask each model the lanes have, live, and say how to fix one that doesn't answer
 ouro-v2 models --agent <agent> --use <model> --json   # test a model on each lane it moves, then switch; nothing changes if the test fails
 ```
+
+After restoring `state/ouro.db`, you can list and read conversations without starting the daemon or recreating `state/sessions`. The list uses the database history where one exists and includes histories saved only on disk. It orders stored conversations by their latest journal entry and disk-only conversations by file time. Conversations with no known time come last, in session ID order. Counts and previews exclude refused turns. If a history needs the journal to check for refusals and the journal is unavailable, the command reports an error rather than showing unchecked messages.
 
 A running daemon checks its lane providers' listings at startup and every six hours. When one lists a later release of a lane's model, the next Family turn is told once, with the `models --use` command; `state/models-told.json` remembers what it was told.
 

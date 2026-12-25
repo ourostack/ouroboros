@@ -6,6 +6,7 @@
 pub mod agent_json;
 pub mod composed_ui;
 pub mod control_api;
+mod conversations;
 pub mod credentials;
 pub mod friend_context;
 pub mod friends_living;
@@ -98,6 +99,7 @@ pub use control_api::{
     ControlClient, ControlConfig, ControlServer, DaemonDescriptor, EventBus, read_descriptor,
     remove_descriptor, write_descriptor,
 };
+pub use conversations::{ConversationPage, ConversationSummary};
 pub use credentials::{
     CredentialError, CredentialSource, CredentialStatus, KeychainBackend, MemoryKeychain,
     MemoryVaultBackend, OsKeychain, ResolvedCredential, VaultSecretBackend,
@@ -1170,7 +1172,25 @@ pub(crate) fn load_session_history_authoritative(
     session: &str,
     bundle_root: &Path,
 ) -> std::result::Result<LoadedHistory, String> {
-    let load = |id: &str| load_own_history(arc, id, &session_history_path(bundle_root, id));
+    session_history(arc, session, bundle_root, HistoryAccess::Reconcile)
+}
+
+#[derive(Clone, Copy)]
+enum HistoryAccess<'a> {
+    Inspect(&'a Path),
+    Reconcile,
+}
+
+fn session_history(
+    arc: &ArcStore,
+    session: &str,
+    bundle_root: &Path,
+    access: HistoryAccess<'_>,
+) -> std::result::Result<LoadedHistory, String> {
+    let load = |id: &str| match access {
+        HistoryAccess::Inspect(path) if id == session => load_own_history(arc, id, path, access),
+        _ => load_own_history(arc, id, &session_history_path(bundle_root, id), access),
+    };
     let mut loaded = load(session)?;
     if loaded.generation == 0 && loaded.messages.is_empty() {
         for past in past_sessions(bundle_root, session) {
@@ -1201,6 +1221,7 @@ fn load_own_history(
     arc: &ArcStore,
     session: &str,
     path: &Path,
+    access: HistoryAccess<'_>,
 ) -> std::result::Result<LoadedHistory, String> {
     const MAX_RECONCILE_ATTEMPTS: usize = 8;
     for _ in 0..MAX_RECONCILE_ATTEMPTS {
@@ -1251,6 +1272,12 @@ fn load_own_history(
                 ));
             }
         };
+        if matches!(access, HistoryAccess::Inspect(_)) {
+            return Ok(LoadedHistory {
+                messages: winning_msgs,
+                generation: stored.generation,
+            });
+        }
         if let Some(new_gen) =
             arc.reconcile_legacy_session_history_cas(session, &winning_json, stored.generation)?
         {
@@ -3648,81 +3675,14 @@ impl Daemon {
         sense_bridge::senses_snapshot(self, sense_host.or(attached.as_ref()))
     }
 
-    /// Every saved conversation, each under its canonical session id: the id its turns run
-    /// under, which a hashed file name only stands for.
-    pub fn list_conversations(&self) -> Result<Value> {
-        let dir = self.bundle().root().join("state").join("sessions");
-        let mut conversations = Vec::new();
-        if let Ok(entries) = std::fs::read_dir(&dir) {
-            let mut paths: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
-            paths.sort();
-            for path in paths {
-                let Some(fname) = path.file_name().and_then(|n| n.to_str()) else {
-                    continue;
-                };
-                let Some(name) = fname.strip_suffix(".history.json") else {
-                    continue;
-                };
-                let id = recorded_session_id(self.bundle().root(), name)
-                    .unwrap_or_else(|| name.to_string());
-                let history: Vec<Message> = std::fs::read_to_string(&path)
-                    .ok()
-                    .and_then(|t| serde_json::from_str(&t).ok())
-                    .unwrap_or_default();
-                let updated_at_ms = std::fs::metadata(&path)
-                    .ok()
-                    .and_then(|m| m.modified().ok())
-                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                    .map_or(0, |d| d.as_millis() as u64);
-                let last_preview = history
-                    .last()
-                    .map(|m| {
-                        self.redactor
-                            .redact(&spoken_text(m))
-                            .chars()
-                            .take(120)
-                            .collect::<String>()
-                    })
-                    .unwrap_or_default();
-                let last_role = history
-                    .last()
-                    .map(|m| format!("{:?}", m.role).to_lowercase());
-                let messages: Vec<Value> = history
-                    .iter()
-                    .enumerate()
-                    .map(|(idx, m)| {
-                        json!({
-                            "id": format!("{id}-m-{idx}"),
-                            "role": format!("{:?}", m.role).to_lowercase(),
-                            "text": self.redactor.redact(&spoken_text(m)),
-                        })
-                    })
-                    .collect();
-                conversations.push(json!({
-                    "id": id,
-                    "title": id,
-                    "preview": last_preview,
-                    "unread": false,
-                    "messages": messages,
-                    "message_count": history.len(),
-                    "last_role": last_role,
-                    "last_preview": last_preview,
-                    "updated_at_ms": updated_at_ms,
-                }));
-            }
-        }
-        Ok(json!({"conversations": conversations}))
-    }
-
     /// One conversation's messages, as the people in it said them (without the evidence the
     /// harness put in front of each user turn).
     pub fn read_conversation(&self, session: &str) -> Result<Value> {
         let canonical = self.canonical_session(session);
         let session: &str = &canonical;
-        let history = self.load_history(session)?;
+        let history = self.inspect_conversation(session)?;
         let messages: Vec<Value> = history
             .iter()
-            .filter(|m| m.removed.as_deref() != Some(resume::REFUSED))
             .map(|m| {
                 json!({
                     "role": format!("{:?}", m.role).to_lowercase(),
