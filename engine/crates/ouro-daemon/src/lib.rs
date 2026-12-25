@@ -3120,6 +3120,21 @@ impl Daemon {
         providers::check_sign_ins(&self.credentials, &ctx)
     }
 
+    /// Asks the agent's Copilot models with its second sign-in ([`providers::test_second_sign_in`]).
+    pub fn test_second_sign_in(&self) -> Value {
+        let ctx = ouro_providers::BuildContext {
+            transport: Arc::new(UreqTransport::new(&TransportConfig {
+                connect_timeout_ms: 5_000,
+                read_timeout_ms: 30_000,
+                ..TransportConfig::default()
+            })),
+            clock: self.clock(),
+            sink: self.sink.clone(),
+        };
+        let agent = &self.bundle().agent;
+        providers::test_second_sign_in(agent, &self.credentials, &ctx, &self.redactor())
+    }
+
     /// Asks each `wanted` model in each lane's chain, live ([`providers::probe_lane_models`]):
     /// what `doctor --probe` and `models --test` run. Short timeouts keep a provider that hangs
     /// from holding it up.

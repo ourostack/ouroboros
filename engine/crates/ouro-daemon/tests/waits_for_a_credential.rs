@@ -278,6 +278,31 @@ fn a_running_daemon_uses_a_replaced_credential_from_its_next_turn_once_told() {
     assert_eq!(told["lanes"], json!(["outward", "inner"]));
     assert_eq!(used("outward"), "Bearer gho_after_0123456789");
     assert_eq!(used("inner"), "Bearer gho_after_0123456789");
+
+    // The daemon asks with the second though the first works, and remembers how it went.
+    let test = || client.action("test_second_sign_in", &json!({})).unwrap()["tested"].clone();
+    assert_eq!(test()["stored"], false);
+    let second = json!({"token": "gho_spare_0123456789", "base_url": url}).to_string();
+    let (service, item) = ("ouroboros-v2.throwaway", "providers/github-copilot-second");
+    keychain.set(service, item, &second).unwrap();
+    client.reload_credential("github-copilot-second").unwrap();
+    asked.lock().unwrap().clear();
+    let tested = test();
+    assert!(tested["asked"][0]["answered_ms"].is_number(), "{tested}");
+    assert!(
+        asked
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|r| r.contains("gho_spare_"))
+    );
+    let status = client.status().unwrap();
+    let spare = status["sign_ins"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["credential"] == "github-copilot-second");
+    assert!(spare.unwrap()["answered_ms_ago"].is_number(), "{status}");
     assert_eq!(
         client
             .post("/v1/actions/reload_credential", &json!({}))

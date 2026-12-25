@@ -14,7 +14,7 @@ use crate::{DaemonError, Result};
 use ouro_core::telemetry::{Level, TelemetryEvent, TelemetrySink};
 use ouro_core::{CancelToken, Clock, ModelError, ModelExecutor, ModelRequest, ModelStream};
 use ouro_providers::{
-    BuildContext, HttpTransport, ProviderSettings, is_sign_in_turned_away, token_end,
+    BuildContext, CopilotAuth, HttpTransport, ProviderSettings, is_sign_in_turned_away, token_end,
 };
 use serde_json::{Value, json};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -258,6 +258,9 @@ impl SignedIn<ProviderSettings> {
             };
             token_kind(&held.with).filter(|kind| kind.ends_with("personal access token"))?;
             let end = match token_end(config, transport) {
+                _ if !matches!(config.auth, CopilotAuth::GitHubToken { .. }) => {
+                    Err("it has a base_url of its own, so GitHub wasn't asked".into())
+                }
                 Err(refused) if is_sign_in_turned_away(&refused) => return None,
                 Err(error) => Err(self.creds.redact(&error.to_string())),
                 Ok(said) => read_end(said.as_deref(), self.clock.now_ms()),

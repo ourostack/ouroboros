@@ -1,1 +1,2 @@
 - `ouro-v2 doctor` shows when a GitHub personal access token that an agent signs in to Copilot with ends, and turns red 14 days before, with the command that replaces it. When GitHub gives no date it says it can't tell.
+- `ouro-v2 models --test --second` asks each Copilot model an agent uses, web search included, with its second sign-in, even while the first works, so you can see that it runs them before you need it. The running daemon notes the result, and doctor goes by it.

@@ -15,11 +15,12 @@ use ouro_core::{
 };
 use ouro_mind::{AgentConfig, Diagnostic, LaneName, RepairActor, Severity};
 use ouro_providers::{
-    AnthropicConfig, BuildContext, CopilotConfig, FailoverChain, FailoverEntry, HttpTransport,
-    OpenAiCompatConfig, ProviderSettings, ResponsesConfig, RetryPolicy, RetryingExecutor, Sleeper,
-    ThreadSleeper, TransportConfig, UreqTransport, build_executor, is_retryable, model_catalog,
+    AnthropicConfig, BuildContext, CopilotConfig, CopilotProvider, FailoverChain, FailoverEntry,
+    HttpTransport, OpenAiCompatConfig, ProviderSettings, ResponsesConfig, RetryPolicy,
+    RetryingExecutor, Sleeper, ThreadSleeper, TransportConfig, UreqTransport, build_executor,
+    is_retryable, is_sign_in_turned_away, model_catalog,
 };
-use serde_json::Value;
+use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
@@ -806,6 +807,12 @@ pub fn test_model(
             DaemonError::CredentialRequired { provider } => SwitchError::NoCredential { provider },
             e => failed(e.to_string()),
         })?;
+    let request = test_request(agent, lane, model);
+    ask_once(executor.as_ref(), &request, ctx.clock.as_ref()).map_err(|e| failed(e.to_string()))
+}
+
+/// One short question to `model`, with `lane`'s effort and thinking settings.
+fn test_request(agent: &AgentConfig, lane: LaneName, model: &str) -> ModelRequest {
     let settings = agent.lane(lane);
     let mut request = ModelRequest::new(
         lane.as_str(),
@@ -816,7 +823,81 @@ pub fn test_model(
     request.max_tokens = settings.max_tokens.unwrap_or(4096).min(4096);
     request.effort = settings.effort;
     request.thinking = settings.thinking.clone();
-    ask_once(executor.as_ref(), &request, ctx.clock.as_ref()).map_err(|e| failed(e.to_string()))
+    request
+}
+
+/// Asks each Copilot model in the lanes' chains one short question, and web search one query, with
+/// the agent's second sign-in only, even while the first works. The credential manager then knows
+/// how GitHub took it, as for a turn. Each one of `asked` has `answered_ms` or `error`; `stored` is
+/// false when there is no second.
+pub fn test_second_sign_in(
+    agent: &AgentConfig,
+    creds: &Arc<CredentialManager>,
+    ctx: &BuildContext,
+    redactor: &ouro_core::redact::SecretRedactor,
+) -> Value {
+    let lookup = CredentialLookup::default();
+    let signed_in = match SignedIn::new(SECOND_COPILOT, creds, &lookup, ctx, |settings| settings) {
+        Ok(signed_in) => signed_in,
+        Err(DaemonError::CredentialRequired { .. }) => {
+            return json!({"credential": SECOND_COPILOT, "stored": false, "asked": []});
+        }
+        Err(error) => {
+            let why = redactor.redact(&error.to_string());
+            let asked = json!([{"what": "the stored sign-in", "error": why}]);
+            return json!({"credential": SECOND_COPILOT, "stored": true, "asked": asked});
+        }
+    };
+    let mut models: Vec<(LaneName, String)> = Vec::new();
+    for lane in [LaneName::Outward, LaneName::Inner] {
+        let selected = agent.lane(lane);
+        let first = selected.provider.clone().zip(selected.model.clone());
+        let fallbacks = parse_lane_fallbacks(agent, lane);
+        let chain = first
+            .into_iter()
+            .chain(fallbacks.into_iter().map(|t| (t.provider, t.model)));
+        for (provider, model) in chain {
+            if credentials::is_copilot(&provider) && !models.iter().any(|(_, m)| *m == model) {
+                models.push((lane, model));
+            }
+        }
+    }
+    let mut refused = None;
+    let mut told = |what: &str, answer: std::result::Result<u64, ModelError>| {
+        let error = answer.as_ref().err();
+        if let Some(turned_away) = error.filter(|e| is_sign_in_turned_away(e)) {
+            refused = Some(turned_away.clone());
+        }
+        json!({
+            "what": what,
+            "answered_ms": answer.as_ref().ok(),
+            "error": error.map(|e| redactor.redact(&e.to_string())),
+        })
+    };
+    let mut asked = Vec::new();
+    for (lane, model) in &models {
+        let request = test_request(agent, *lane, model);
+        let answer = signed_in.ask(|settings| {
+            let executor = build_executor(settings.clone(), ctx);
+            ask_once(executor.as_ref(), &request, ctx.clock.as_ref())
+        });
+        asked.push(told(model, answer));
+    }
+    let search = signed_in.ask(|settings| {
+        let ProviderSettings::Copilot(config) = settings else {
+            return Err(ModelError::Invalid("not a Copilot credential".into()));
+        };
+        let (transport, clock) = (Arc::clone(&ctx.transport), Arc::clone(&ctx.clock));
+        let began = clock.now_ms();
+        CopilotProvider::new(config.clone(), transport, clock).web_search("GitHub Copilot", 1)?;
+        Ok(ctx.clock.now_ms().saturating_sub(began))
+    });
+    asked.push(told("web search", search));
+    // One that answered after another was refused doesn't make the sign-in fine.
+    if let Some(error) = refused {
+        let _ = signed_in.ask(|_| Err::<(), _>(error.clone()));
+    }
+    json!({"credential": SECOND_COPILOT, "stored": true, "asked": asked})
 }
 
 /// The models a provider lists for this agent's own credential, with what the listing says of

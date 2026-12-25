@@ -972,9 +972,11 @@ fn copilot_lines(sign_ins: &Value) -> Vec<Line> {
                 let again = ouro_daemon::providers::sign_in(&agent, &name);
                 // Turns ask the first again by themselves, and the spare only when they need it.
                 let clears = if only_listed(s) && name == SECOND_COPILOT {
-                    ". Storing it again clears this, even the same token"
+                    format!(
+                        ". If it should work now, `ouro-v2 models --agent {agent} --test --second` asks its models with it, and clears this when they answer"
+                    )
                 } else {
-                    ""
+                    String::new()
                 };
                 format!("sign in again: {again}{clears}")
             }),
@@ -2991,7 +2993,7 @@ mod tests {
         assert!(!line.ok && line.says.starts_with(says), "{}", line.says);
         let fix = line.fix.as_deref().unwrap();
         assert!(
-            fix.ends_with("Storing it again clears this, even the same token"),
+            fix.contains("--test --second` asks its models with it"),
             "{fix}"
         );
 
