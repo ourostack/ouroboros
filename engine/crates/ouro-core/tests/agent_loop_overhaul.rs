@@ -193,6 +193,7 @@ impl ToolExecutor for Lab {
         vec![
             ToolDescriptor::new("read", "read", json!({})),
             ToolDescriptor::new("poll_status", "poll", json!({})),
+            ToolDescriptor::new("rest", "end the turn", json!({})),
             ToolDescriptor::new("web_search", "search", json!({})),
             ToolDescriptor::new("steer", "steer the turn", json!({})),
             ToolDescriptor::new("wait_for_cancel", "wait for cancel", json!({})),
@@ -250,6 +251,7 @@ impl ToolExecutor for Lab {
                 }
             }
             "poll_status" => ToolOutcome::ok("pending"),
+            "rest" => ToolOutcome::ok("rested"),
             "web_search" => ToolOutcome::error("search backend down"),
             "steer" => {
                 self.turn.steer(input["text"].as_str().unwrap());
@@ -1192,6 +1194,15 @@ fn a_saved_turn_says_the_reply_it_ended_with() {
         reply(&[call("rest"), done(false)]).as_deref(),
         Some(ouro_core::SILENT_REPLY)
     );
+    let both = Message::assistant(vec![
+        ContentBlock::tool_use("n", "note", json!({})),
+        ContentBlock::tool_use("c", "rest", json!({})),
+    ]);
+    assert_eq!(
+        reply(&[both.clone(), done(false)]).as_deref(),
+        Some(ouro_core::SILENT_REPLY)
+    );
+    assert_eq!(reply(&[both, done(true)]), None);
     for unfinished in [
         vec![],
         vec![done(false)],
@@ -1387,6 +1398,106 @@ fn answer(history: &[Message], id: &str) -> (String, bool) {
     let first = found.next().unwrap();
     assert_eq!(found.next(), None, "{id} was answered twice");
     first
+}
+
+#[test]
+fn rest_ends_the_turn_after_the_calls_beside_it() {
+    let rig = Rig::new(Scripted::new(vec![calls(&[
+        ("r", "rest", json!({})),
+        ("a", "read", json!({"tag": "a"})),
+        ("n", "write_note", json!({})),
+        ("again", "rest", json!({})),
+    ])]));
+    let mut config = cfg();
+    config.rest_enabled = true;
+    let mut history = Vec::new();
+    let out = rig.run(&config, &mut history);
+    assert!(
+        matches!(&out, TurnOutcome::Completed { text, steps: 1, .. } if text == ouro_core::SILENT_REPLY),
+        "{out:?}"
+    );
+    let ran = ["a", "n", "r"].map(|id| [format!("start:{id}"), format!("end:{id}")]);
+    assert_eq!(rig.tools.log(), ran.concat());
+    assert_eq!(answer(&history, "n"), ("written".into(), false));
+    assert!(answer(&history, "again").0.contains("already rested"));
+    assert_eq!(
+        ouro_core::turn::finished_reply(&history[1..]).as_deref(),
+        Some(ouro_core::SILENT_REPLY)
+    );
+}
+
+#[test]
+fn rest_waits_for_the_agent_to_read_a_call_beside_it_that_failed() {
+    let rig = Rig::new(Scripted::new(vec![
+        calls(&[
+            ("r", "rest", json!({})),
+            ("f", "web_search", json!({})),
+            ("n", "write_note", json!({})),
+        ]),
+        calls(&[("done", "rest", json!({}))]),
+    ]));
+    let mut config = cfg();
+    config.rest_enabled = true;
+    let mut history = Vec::new();
+    let out = rig.run(&config, &mut history);
+    assert!(
+        matches!(&out, TurnOutcome::Completed { text, steps: 2, .. } if text == ouro_core::SILENT_REPLY),
+        "{out:?}"
+    );
+    assert!(!rig.tools.started("r") && rig.tools.started("n"));
+    let (why, is_error) = answer(&history, "r");
+    assert!(is_error && why.contains("Call rest again"), "{why}");
+}
+
+#[test]
+fn rest_waits_for_the_agent_to_read_a_message_that_came_while_the_calls_ran() {
+    let rig = Rig::new(Scripted::new(vec![
+        calls(&[
+            ("s", "steer", json!({"text": "One more thing."})),
+            ("r", "rest", json!({})),
+        ]),
+        calls(&[("done", "rest", json!({}))]),
+    ]));
+    let mut config = cfg();
+    config.rest_enabled = true;
+    let mut history = Vec::new();
+    rig.run(&config, &mut history);
+    assert!(!rig.tools.started("r") && rig.tools.started("done"));
+    let requests = rig.model.requests();
+    let last = requests[1].messages.last().unwrap();
+    assert_eq!(texts(last), ["One more thing."]);
+}
+
+#[test]
+fn rest_beside_a_call_that_waited_for_approval_lets_the_agent_read_what_came_of_it() {
+    let rig = Rig::new(Scripted::new(vec![
+        calls(&[
+            ("r", "rest", json!({})),
+            ("s", "send_money", json!({"amount": 1})),
+        ]),
+        calls(&[("done", "rest", json!({}))]),
+    ]));
+    let mut config = cfg();
+    config.rest_enabled = true;
+    let mut history = Vec::new();
+    let TurnOutcome::AwaitingApproval(cp) = rig.run(&config, &mut history) else {
+        panic!("expected approval");
+    };
+    let yes = ApprovalAnswer {
+        checkpoint_id: cp.id.clone(),
+        digest: cp.digest.clone(),
+        approved: true,
+        actor_trust: Trust::Friend,
+    };
+    let observer = TurnObserver::default();
+    let out = resume_turn_observed(&rig.deps(), &config, &mut history, &yes, observer).unwrap();
+    assert!(
+        matches!(&out, TurnOutcome::Completed { text, .. } if text == ouro_core::SILENT_REPLY),
+        "{out:?}"
+    );
+    assert_eq!(answer(&history, "s"), ("sent".into(), false));
+    assert!(!rig.tools.started("r") && rig.tools.started("done"));
+    assert!(answer(&history, "r").0.contains("waited for an approval"));
 }
 
 #[test]
@@ -1666,6 +1777,7 @@ fn a_spawn_without_allowed_tools_grants_the_parents_read_only_tools() {
     let read_only = json!([
         "poll_status",
         "read",
+        "rest",
         "steer",
         "wait_for_cancel",
         "web_search"
