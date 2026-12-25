@@ -165,6 +165,8 @@ export interface AgentConfig {
     serverUrl?: string  // Vaultwarden URL, omit for Bitwarden Cloud
     /** Buddy agents that hold a copy of this vault's unlock secret (and whose copies this agent holds). No `ssh` = same machine. */
     escrow?: { holders?: Array<{ agent: string; ssh?: string }> }
+    /** Sign-ins its tools keep in the macOS login keychain, which ouro-v2 copies to the vault and puts back when macOS replaces that keychain. */
+    keychain?: Array<{ service: string; account?: string }>
   }
   sync?: {
     enabled?: boolean

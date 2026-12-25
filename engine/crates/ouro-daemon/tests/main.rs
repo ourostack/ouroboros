@@ -31,6 +31,8 @@ mod scheduler_config_wiring;
 mod scheduler_hot_reload;
 mod search_memory_friend;
 mod send_message_attachments;
+#[cfg(target_os = "macos")]
+mod sign_ins;
 mod state_upkeep;
 mod surface_usage;
 mod tasks_run_on_time;

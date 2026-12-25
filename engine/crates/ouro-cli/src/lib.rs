@@ -2374,6 +2374,7 @@ fn run_up(p: &Parsed, daemon: Daemon, lane: LaneName, stdin: &mut dyn Read) -> E
         std::thread::spawn(move || checking.log_lane_problems());
         let watching = Arc::downgrade(&daemon);
         std::thread::spawn(move || Daemon::watch_for_newer_models(watching));
+        ouro_daemon::heart::sign_ins::keep(&daemon);
         let sense_host = build_sense_host(Arc::clone(&daemon), Arc::clone(&model), lane, vec![])
             .ok()
             .map(Arc::new);

@@ -2,7 +2,8 @@
 //! a person saved on this machine; `ouro` reads and writes the same items.
 //!
 //! What v2 keeps there: the Copilot credential, the key the agent's copies encrypt their notes
-//! with, the agent's A2A key, and the account its people share logins with.
+//! with, the agent's A2A key, copies of its tools' sign-ins, and the account its people share logins
+//! with.
 
 mod client;
 mod crypto;
@@ -10,6 +11,7 @@ mod error;
 mod items;
 mod local;
 mod shared_logins;
+mod sign_ins;
 #[cfg(feature = "stand-in")]
 pub mod stand_in;
 mod unlock;
@@ -17,6 +19,7 @@ mod unlock;
 pub use error::{VaultError, VaultErrorKind};
 pub use items::{ItemText, copies_key_is_valid};
 pub use local::StoreKind;
+pub use sign_ins::{KeptSignIns, Looked, SignIn};
 pub use unlock::{Address, Unlocks};
 
 use client::{Client, Items};
