@@ -1,0 +1,1 @@
+An agent is now told that a message written in the main chat gets its answer there, and that answering it by its id would start a new reply thread under it. Before, a message that arrived while the agent was busy with something else, such as one with a video, now and then got its answer in a new thread.
