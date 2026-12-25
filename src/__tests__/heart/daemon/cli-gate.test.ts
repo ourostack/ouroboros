@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest"
 import { gateCommandArgs } from "../../../heart/daemon/cli-gate"
+import { parseOuroCommand } from "../../../heart/daemon/cli-parse"
 
 describe("the flag gate in front of the ouro CLI", () => {
   it("lets a command line the gate does not know pass to the dispatcher, unchanged", () => {
@@ -38,12 +39,34 @@ describe("the flag gate in front of the ouro CLI", () => {
     expect(gateCommandArgs(["hatch", "--human", "--answers", "answers.json"])).toMatchObject({ kind: "pass" })
   })
 
-  it("requires --why on a command other people see, and removes it before the dispatcher reads the words", () => {
+  it("requires --why even when msg has a claimed sender", () => {
     expect(gateCommandArgs(["msg", "--to", "inbox-agent", "hello"])).toMatchObject({ kind: "refuse", code: "needs-why" })
     expect(gateCommandArgs(["msg", "hello", "--why", "--to", "inbox-agent"])).toMatchObject({ kind: "refuse", code: "needs-why" })
-    expect(gateCommandArgs(["msg", "--to", "inbox-agent", "hello", "--why=Ari asked"])).toEqual({ kind: "pass", args: ["msg", "--to", "inbox-agent", "hello"] })
-    const result = gateCommandArgs(["msg", "--to", "inbox-agent", "hello", "--why", "they asked"])
-    expect(result).toEqual({ kind: "pass", args: ["msg", "--to", "inbox-agent", "hello"] })
+    expect(gateCommandArgs(["msg", "--to", "inbox-agent", "--from", "Relay", "hello"])).toMatchObject({ code: "needs-why" })
+  })
+
+  it.each([["--why", "check"], ["--why=check"], ["--why-file", "fixture"], ["--why-file=fixture"]])(
+    "refuses a missing sender before moving or stripping %s",
+    (...reason) => {
+      expect(gateCommandArgs(["msg", "--to", "fixture", "--from", ...reason, "hello", "world"]))
+        .toMatchObject({ kind: "refuse", code: "usage", message: expect.stringContaining("--from") })
+    },
+  )
+
+  it.each([
+    [["msg", "--why", "they asked"], "they asked"],
+    [["--why=--help", "msg"], "--help"],
+    [["msg", "--why=first=one", "--why", "second"], "first=one\nsecond"],
+  ] as const)("keeps %j separate from the message and the actual CLI sender", (words, why) => {
+    const gate = gateCommandArgs([...words, "--to", "fixture", "--from", "Relay", "  ping\n "])
+    expect(gate.kind === "pass" && parseOuroCommand(gate.args)).toMatchObject({
+      kind: "message.send", from: "ouro-cli", to: "fixture", content: "  ping\n ", caller: { claimedName: "Relay", why },
+    })
+  })
+
+  it("does not treat a --why-file path as the caller's words", () => {
+    const gate = gateCommandArgs(["msg", "--to", "fixture", "ping", "--why-file", "not-the-reason"])
+    expect(gate.kind === "pass" && parseOuroCommand(gate.args)).toEqual({ kind: "message.send", from: "ouro-cli", to: "fixture", content: "ping" })
   })
 
   it("finds the command by its words when a flag comes before them, so --why can't be skipped by moving --agent first", () => {

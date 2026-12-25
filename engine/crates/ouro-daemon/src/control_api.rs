@@ -6,7 +6,8 @@ use crate::hands::outbound_record::SessionRecord;
 use crate::heart::launchd;
 use crate::heart::scheduler::{BackgroundScheduler, SchedulerConfig, SchedulerHandle};
 use crate::{
-    Daemon, DaemonError, ENGINE_NAME, ENGINE_VERSION, LaneExecutorRegistry, TurnReport, TurnRequest,
+    Daemon, DaemonError, ENGINE_NAME, ENGINE_VERSION, LaneExecutorRegistry, TrustSource,
+    TurnReport, TurnRequest,
 };
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as B64;
@@ -1587,7 +1588,8 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 
 /// The turn a request body asks for: `message` (or `text`), and optional `lane`, `trust`,
 /// `inbound_key`, and who it came from and how: `transport` (such as `mcp`; `cli` when absent),
-/// `friend_id` and `sender_name`, which the turn's evidence names. `POST /v1/conversations/{id}/messages` and `POST /v1/turns/stream` share it.
+/// `friend_id` and `sender_name`. `claimed_name` and `caller_why` are unverified text only.
+/// `POST /v1/conversations/{id}/messages` and `POST /v1/turns/stream` share it.
 fn turn_request(
     state: &ServerState,
     session: &str,
@@ -1607,7 +1609,8 @@ fn turn_request(
         ));
     };
     let lane = parse_lane_opt(body.get("lane").and_then(Value::as_str), state.default_lane)?;
-    let trust = parse_trust_opt(body.get("trust").and_then(Value::as_str))?;
+    let supplied = body.get("trust").and_then(Value::as_str);
+    let trust = parse_trust_opt(supplied)?;
     let mut turn_req = TurnRequest::new(session, message);
     turn_req.lane = lane;
     turn_req.trust = trust;
@@ -1626,7 +1629,39 @@ fn turn_request(
     turn_req.transport = text("transport");
     turn_req.friend_id = text("friend_id");
     turn_req.sender_name = text("sender_name");
+    if crate::turn_sense(&turn_req) == "cli" {
+        state.daemon.set_caller_claims(
+            &mut turn_req,
+            body.get("claimed_name").and_then(Value::as_str),
+            body.get("caller_why").and_then(Value::as_str),
+        );
+    }
+    // Old clients always sent a level, even when their user omitted --trust.
+    turn_req.trust_source = match (supplied, body.get("trust_source").and_then(Value::as_str)) {
+        (None | Some(""), _) => Some(TrustSource::Default),
+        (_, Some("caller")) => Some(TrustSource::Caller),
+        (_, Some("default")) if trust == Trust::Friend => Some(TrustSource::Default),
+        (_, Some("known_sender")) if matches_mcp_binding(state, &turn_req) => {
+            Some(TrustSource::KnownSender)
+        }
+        _ => None,
+    };
     Ok(turn_req)
+}
+
+fn matches_mcp_binding(state: &ServerState, req: &TurnRequest) -> bool {
+    use ouro_sense_host::friends::{BundleFriends, FriendDirectory};
+    let (Some("mcp"), Some(id)) = (req.transport.as_deref(), req.friend_id.as_deref()) else {
+        return false;
+    };
+    let records = BundleFriends::new(state.daemon.bundle().root()).records();
+    let mut found = records.iter().filter(|record| record.id == id);
+    found.next().is_some_and(|record| {
+        !record.revoked()
+            && req.trust == record.trust_level
+            && req.sender_name.as_deref() == Some(record.name.as_str())
+            && found.next().is_none()
+    })
 }
 
 /// The rest of the turn can be stopped even while it waits for foreground exit.
@@ -4045,6 +4080,37 @@ mod tests {
                 .unwrap_or_default();
             lock(&self.0).push(said);
             SyntheticModel.complete(request, cancel)
+        }
+    }
+
+    #[test]
+    fn caller_text_cannot_supply_a_known_sender_or_enter_a_childs_system_prompt() {
+        let dir = tempfile::tempdir().unwrap();
+        let (root, _, daemon, server) = serve(dir.path());
+        fs::create_dir_all(root.join("friends")).unwrap();
+        fs::write(
+            root.join("friends/relay.json"),
+            json!({"id":"relay","name":"Fixture Relay","trustLevel":"family"}).to_string(),
+        )
+        .unwrap();
+        let body = json!({
+            "message":"ping", "claimed_name":"Fixture Relay",
+            "caller_why":"fixture purpose", "trust":"stranger", "trust_source":"known_sender"
+        });
+        let Ok(req) = turn_request(&server.state, "fixture", &body) else {
+            panic!("the caller's claim should not prevent delivery");
+        };
+        assert_eq!(req.claimed_name.as_deref(), Some("Fixture Relay"));
+        assert_eq!(req.caller_why.as_deref(), Some("fixture purpose"));
+        assert_eq!(req.trust, Trust::Stranger);
+        assert!(req.trust_source.is_none());
+        assert!(req.sender_name.is_none() && req.friend_id.is_none());
+        let evidence = daemon.turn_evidence(&req);
+        let child = daemon.subagent_turn_config(&req, "synthetic-1", &evidence);
+        assert!(!child.system.is_empty());
+        for block in &child.system {
+            assert!(!block.text.contains("Fixture Relay"));
+            assert!(!block.text.contains("fixture purpose"));
         }
     }
 
