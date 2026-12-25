@@ -882,7 +882,9 @@ impl PluginStore {
     }
 }
 
-/// Runs git in `dir` with hooks, prompts and submodules off, and returns what it printed.
+/// Runs git in `dir` with hooks, prompts and submodules off, and returns what it printed. A
+/// download that stands still for a minute fails, so whoever asked can try it again
+/// (plugins-load-on-install chose the minute on 2026-12-25; a guess, not measured).
 pub fn git(dir: &Path, args: &[&str]) -> Result<String, PluginError> {
     let null_device = if cfg!(windows) { "NUL" } else { "/dev/null" };
     let hooks = format!("core.hooksPath={null_device}");
@@ -896,6 +898,10 @@ pub fn git(dir: &Path, args: &[&str]) -> Result<String, PluginError> {
             "submodule.recurse=false",
             "-c",
             "core.autocrlf=false",
+            "-c",
+            "http.lowSpeedLimit=1",
+            "-c",
+            "http.lowSpeedTime=60",
         ])
         .args(args)
         .current_dir(dir)

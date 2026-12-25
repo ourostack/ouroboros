@@ -5,7 +5,9 @@
 //! bundle when an edit is broken, and runs `turnStart`, `preToolUse` and plugin hooks.
 
 use ouro_arc::parse_iso8601_utc_ms;
-use ouro_core::{CancelToken, ManualClock, ModelError, ModelExecutor, ModelRequest, ModelStream};
+use ouro_core::{
+    CancelToken, ManualClock, Message, ModelError, ModelExecutor, ModelRequest, ModelStream, Trust,
+};
 use ouro_daemon::{BackgroundScheduler, Daemon, SchedulerConfig, SyntheticModel, TurnRequest};
 use ouro_hands::plugins::tree_digest;
 use ouro_mind::bundle::BUNDLE_RELOAD_REJECTED;
@@ -103,6 +105,58 @@ fn a_skill_added_while_the_daemon_runs_loads_at_the_next_turn() {
         .unwrap();
     assert!(after.text.contains("# Skill: expenses"), "{}", after.text);
     assert!(d.extensions().skill_names().contains(&"expenses".into()));
+}
+
+/// Loads the skill `expenses` when a habit's prompt asks it to, and keeps what it was sent.
+#[derive(Default)]
+struct LoadsExpenses(Mutex<String>);
+
+impl ModelExecutor for LoadsExpenses {
+    fn complete(&self, r: &ModelRequest, c: &CancelToken) -> Result<ModelStream, ModelError> {
+        let mut r = r.clone();
+        let asked = r
+            .messages
+            .last()
+            .is_some_and(|m| m.text().contains("File expenses."));
+        if asked {
+            r.messages = vec![Message::user_text(
+                r#"/tool load_skill {"name":"expenses"}"#,
+            )];
+        }
+        self.0
+            .lock()
+            .unwrap()
+            .push_str(&format!("{:?}", r.messages));
+        SyntheticModel.complete(&r, c)
+    }
+}
+
+#[test]
+fn a_habit_the_agent_runs_by_hand_has_the_skills_of_now() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = bundle(dir.path());
+    let habit = "---\ntitle: File\ncadence: 1h\nstatus: active\n---\nFile expenses.\n";
+    write(&root, "habits/file.md", habit);
+    let d = Daemon::open(&root).unwrap();
+    let model = Arc::new(LoadsExpenses::default());
+    let run = |text: &str| {
+        let mut req = TurnRequest::new("s", text);
+        req.trust = Trust::Family;
+        let none = CancelToken::new();
+        d.run_turn_unjournaled_arc(&req, model.clone(), none)
+            .unwrap()
+            .text
+    };
+    run("hello");
+    write(
+        &root,
+        "skills/expenses/SKILL.md",
+        "---\nname: expenses\ndescription: Files expense reports.\n---\nAttach every receipt.\n",
+    );
+    let said = run(r#"/tool run_habit_now {"id":"file"}"#);
+    assert!(said.contains("completed"), "{said}");
+    let seen = model.0.lock().unwrap();
+    assert!(seen.contains("Attach every receipt."), "{seen}");
 }
 
 #[test]
