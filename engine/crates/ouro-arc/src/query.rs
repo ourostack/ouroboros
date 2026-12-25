@@ -532,11 +532,11 @@ fn execute_by_name(
         let ran = execute_readonly_stmt(conn, sql, bind.to_vec(), opts, parse_json_cols, &given);
         let msg = match ran {
             Ok(found) => return Ok(ReadOnlyQueryResult { read_as, ..found }),
-            Err(ArcError::Sqlite(rusqlite::Error::SqlInputError { msg, .. }))
-                if msg.starts_with("no such ") =>
-            {
-                msg
-            }
+            // SQLite says where a missing column is in the statement, but not a missing table.
+            Err(ArcError::Sqlite(
+                rusqlite::Error::SqlInputError { msg, .. }
+                | rusqlite::Error::SqliteFailure(_, Some(msg)),
+            )) if msg.starts_with("no such ") => msg,
             Err(other) => return Err(other),
         };
         let mut helped = false;
