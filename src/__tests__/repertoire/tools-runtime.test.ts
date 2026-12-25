@@ -14,8 +14,12 @@ const mockGetAgentName = vi.fn(() => "slugger")
 let stateRoot = ""
 vi.mock("../../heart/identity", () => ({
   getAgentName: () => mockGetAgentName(),
-  getAgentStateRoot: () => stateRoot,
+  getAgentRoot: () => stateRoot,
 }))
+
+const mockReadHealth = vi.fn()
+vi.mock("../../heart/daemon/daemon-health", () => ({ getDefaultHealthPath: () => "/tmp/health.json", readHealth: () => mockReadHealth() }))
+vi.mock("../../heart/daemon/agent-discovery", async (original) => ({ ...await original<object>(), listHomeBundleAgents: () => ["slugger"] }))
 
 const mockSendDaemonCommand = vi.fn()
 vi.mock("../../heart/daemon/socket-client", () => ({
@@ -27,6 +31,7 @@ vi.mock("../../heart/daemon/socket-client", () => ({
 import "../../repertoire/tools-base"
 import { runtimeToolDefinitions } from "../../repertoire/tools-runtime"
 import type { ToolContext } from "../../repertoire/tools-base"
+import { appendRunLedgerRecord, createRunLedgerRecord } from "../../heart/run-ledger"
 
 function findTool(name: string) {
   const def = runtimeToolDefinitions.find((d) => d.tool.function.name === name)
@@ -66,7 +71,6 @@ describe("Ouro AX cards", () => {
 describe("restart_runtime tool", () => {
   beforeEach(() => {
     vi.clearAllMocks()
-    stateRoot = fs.mkdtempSync(path.join(os.tmpdir(), "restart-runtime-"))
     nervesEvents.length = 0
     mockGetAgentName.mockReturnValue("slugger")
     mockSendDaemonCommand.mockResolvedValue({ ok: true, message: "daemon restarting — launchctl will respawn" })
@@ -152,6 +156,11 @@ describe("restart_runtime tool", () => {
       const t = findTool("restart_runtime")
       const result = JSON.parse(await t.handler({ reason: "x" }))
       expect(result.detail).toBe("daemon restart requested")
+    })
+
+    it("says so when the daemon turns the restart down", async () => {
+      mockSendDaemonCommand.mockResolvedValue({ ok: false, error: "nope" })
+      expect(JSON.parse(await findTool("restart_runtime").handler({ reason: "x" }))).toEqual({ requested: false, reason: "x", detail: "nope" })
     })
 
     it("returns error JSON when sendDaemonCommand throws", async () => {
@@ -427,70 +436,50 @@ describe("revive_sense tool", () => {
     })
   })
 
-  describe("autonomous-turn guard and cooldown", () => {
-    beforeEach(() => { stateRoot = fs.mkdtempSync(path.join(os.tmpdir(), "restart-runtime-")) })
+  describe("restart_runtime shows what a restart ends first", () => {
+    const daemonStartedAt = "2026-12-25T10:00:00.000Z"
+    const run = (target: string, startedAt: string, lifecycle: "started" | "completed") => appendRunLedgerRecord(stateRoot, createRunLedgerRecord({
+      agent: "slugger", triggerType: "habit", sourceKind: "private-runtime", senseOrHabit: target, target, startedAt, lifecycle,
+    }))
 
-    it.each(["await", "habit", "instinct", "external-event", "scheduler"] as const)("refuses in a %s turn without touching the daemon", async (kind) => {
-      const t = findTool("restart_runtime")
-      const result = JSON.parse(await t.handler({ reason: "runtime unavailable" }, { signin: vi.fn(), autonomousTurnKind: kind }))
-      expect(result).toMatchObject({ refused: true, code: "autonomous-restart-refused" })
-      expect(result.error).toContain(kind)
-      expect(mockSendDaemonCommand).not.toHaveBeenCalled()
-      expect(nervesEvents.some((e) => e.event === "repertoire.runtime_restart_refused")).toBe(true)
+    beforeEach(() => {
+      stateRoot = fs.mkdtempSync(path.join(os.tmpdir(), "restart-runtime-"))
+      mockReadHealth.mockReturnValue({ startedAt: daemonStartedAt })
     })
 
-    it("allows an owner turn and then refuses inside the 6 hour cooldown", async () => {
+    it.each(["await", "habit", "instinct", "external-event", "scheduler", undefined] as const)("shows the note, then restarts on the same call (%s turn)", async (autonomousTurnKind) => {
+      run("before-the-daemon", "2026-12-25T09:00:00.000Z", "started")
+      run("health", "2026-12-25T10:05:00.000Z", "started")
+      run("finished", "2026-12-25T10:06:00.000Z", "started")
+      run("finished", "2026-12-25T10:06:00.000Z", "completed")
+      run("cli", "2026-12-25T10:07:00.000Z", "started")
+      const ctx: ToolContext = { signin: vi.fn(), autonomousTurnKind, notesShown: new Set() }
       const t = findTool("restart_runtime")
-      const first = JSON.parse(await t.handler({ reason: "wedged" }, familyCtx()))
-      expect(first.requested).toBe(true)
-      const second = JSON.parse(await t.handler({ reason: "wedged again" }, familyCtx()))
-      expect(second).toMatchObject({ refused: true, code: "restart-cooldown" })
-      expect(second.retryAfterMs).toBeGreaterThan(0)
+
+      const shown = JSON.parse(await t.handler({ reason: "runtime unavailable" }, ctx))
+      expect(shown).toMatchObject({ requested: false, daemonStartedAt })
+      expect(shown.turns).toEqual([{ agent: "slugger", triggerType: "habit", senseOrHabit: "health", startedAt: "2026-12-25T10:05:00.000Z" }])
+      expect(shown.note).toContain("A failed or missing tool doesn't mean the daemon is down")
+      expect(shown.note).toContain("call restart_runtime again")
+      expect(mockSendDaemonCommand).not.toHaveBeenCalled()
+
+      expect(JSON.parse(await t.handler({ reason: "runtime unavailable" }, ctx)).requested).toBe(true)
       expect(mockSendDaemonCommand).toHaveBeenCalledTimes(1)
     })
 
-    it("a failed daemon command leaves no cooldown", async () => {
+    it("lists every unfinished turn when it can't tell when the daemon started", async () => {
+      mockReadHealth.mockReturnValue(null)
+      run("health", "2026-12-25T09:00:00.000Z", "started")
+      const shown = JSON.parse(await findTool("restart_runtime").handler({ reason: "x" }, { signin: vi.fn(), notesShown: new Set() }))
+      expect(shown.daemonStartedAt).toBeNull()
+      expect(shown.turns).toHaveLength(1)
+    })
+
+    it("restarts again right after a restart, and at once when the turn keeps no memory of the note", async () => {
       const t = findTool("restart_runtime")
-      mockSendDaemonCommand.mockRejectedValueOnce(new Error("socket down"))
-      expect(JSON.parse(await t.handler({ reason: "x" }, familyCtx())).error).toContain("failed to reach daemon")
-      mockSendDaemonCommand.mockResolvedValueOnce({ ok: false, error: "nope" })
-      await t.handler({ reason: "x" }, familyCtx())
-      expect(fs.existsSync(path.join(stateRoot, "daemon", "restart-runtime-cooldown.json"))).toBe(false)
-      expect(JSON.parse(await t.handler({ reason: "x" }, familyCtx())).requested).toBe(true)
-    })
-
-    it("treats a future-dated cooldown record as expired", async () => {
-      fs.mkdirSync(path.join(stateRoot, "daemon"), { recursive: true })
-      fs.writeFileSync(path.join(stateRoot, "daemon", "restart-runtime-cooldown.json"), JSON.stringify({ requestedAtMs: Date.now() + 10 * 60 * 60 * 1000 }))
-      expect(JSON.parse(await findTool("restart_runtime").handler({ reason: "x" }, familyCtx())).requested).toBe(true)
-    })
-
-    it("a refused autonomous call writes no cooldown file", async () => {
-      await findTool("restart_runtime").handler({ reason: "x" }, { signin: vi.fn(), autonomousTurnKind: "await" })
-      expect(fs.existsSync(path.join(stateRoot, "daemon", "restart-runtime-cooldown.json"))).toBe(false)
-    })
-
-    it("persists the cooldown across a module reload and expires it after 6 hours", async () => {
-      await findTool("restart_runtime").handler({ reason: "wedged" }, familyCtx())
-      vi.resetModules()
-      // tools-base assembles every tool module and tools-runtime imports withCode from it, so load tools-base first, as the runtime does.
-      await import("../../repertoire/tools-base")
-      const reloaded = (await import("../../repertoire/tools-runtime")).runtimeToolDefinitions.find((d) => d.tool.function.name === "restart_runtime")!
-      expect(JSON.parse(await reloaded.handler({ reason: "again" }, familyCtx()))).toMatchObject({ code: "restart-cooldown" })
-      const file = path.join(stateRoot, "daemon", "restart-runtime-cooldown.json")
-      fs.writeFileSync(file, JSON.stringify({ requestedAtMs: Date.now() - 7 * 60 * 60 * 1000 }))
-      expect(JSON.parse(await reloaded.handler({ reason: "later" }, familyCtx())).requested).toBe(true)
-    })
-
-    it("ignores a corrupt cooldown file and still restarts when the state dir is unwritable", async () => {
-      fs.mkdirSync(path.join(stateRoot, "daemon"), { recursive: true })
-      fs.writeFileSync(path.join(stateRoot, "daemon", "restart-runtime-cooldown.json"), "{nope")
-      expect(JSON.parse(await findTool("restart_runtime").handler({ reason: "x" }, familyCtx())).requested).toBe(true)
-      fs.writeFileSync(path.join(stateRoot, "daemon", "restart-runtime-cooldown.json"), JSON.stringify({ requestedAtMs: "bad" }))
-      expect(JSON.parse(await findTool("restart_runtime").handler({ reason: "z" }, familyCtx())).requested).toBe(true)
-      fs.rmSync(path.join(stateRoot, "daemon"), { recursive: true })
-      fs.writeFileSync(path.join(stateRoot, "daemon"), "file blocks mkdir")
-      expect(JSON.parse(await findTool("restart_runtime").handler({ reason: "y" }, familyCtx())).requested).toBe(true)
+      expect(JSON.parse(await t.handler({ reason: "wedged" }, familyCtx())).requested).toBe(true)
+      expect(JSON.parse(await t.handler({ reason: "wedged again" }, familyCtx())).requested).toBe(true)
+      expect(mockSendDaemonCommand).toHaveBeenCalledTimes(2)
     })
   })
 })

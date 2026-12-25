@@ -125,6 +125,8 @@ export interface ToolContext extends ProductToolContext {
   attachToolImages?: (images: ToolResultImage[]) => void;
   /** Set by the engine for one tool call: called once every guard has passed, just before the handler runs. */
   beforeHandler?: () => void | Promise<void>;
+  /** Tools whose "before you do this" note this turn has already shown; core starts one set per turn. */
+  readonly notesShown?: Set<string>;
   /** A validated immutable terminal locator, not relationship authority. */
   readonly currentShepherdSurface?: import("../senses/shepherd/surface").ShepherdSession;
   /** Trusted turn-local subtraction from the normal engine menu; never grants a tool. */

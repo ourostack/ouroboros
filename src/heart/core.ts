@@ -2295,6 +2295,7 @@ async function runCountedTurn(
         ...(habitSession ? { habitSession } : {}),
         toolSelection,
         selectCurrentTools,
+        notesShown: new Set(),
       };
   const trustedToolContext = options?.toolContext || turnOrientationFrame || habitSession ? augmentedToolContext : undefined
   // For one call: executeTool calls beforeHandler only once its guards pass, just before the handler runs.
