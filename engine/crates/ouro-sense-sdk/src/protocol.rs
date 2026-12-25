@@ -16,6 +16,9 @@ pub mod method {
     pub const SHUTDOWN: &str = "sense.shutdown";
     pub const INBOUND: &str = "sense.inbound";
     pub const OUTBOUND: &str = "sense.outbound";
+    /// A verified retry, never an instruction to start a send with no local record.
+    /// A distinct method keeps older plugins from treating it as a fresh message.
+    pub const RECOVER_OUTBOUND: &str = "sense.outbound.recover";
     pub const TYPING: &str = "sense.typing";
     pub const REACTION: &str = "sense.reaction";
     pub const MEDIA_UPLOAD: &str = "sense.media.upload";
@@ -296,6 +299,9 @@ pub struct HandshakeResult {
     /// The non-LLM pause switch was already engaged when the plugin connected.
     #[serde(default)]
     pub paused: bool,
+    /// The host separates recovery requests from first sends for this connection.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub outbound_recovery: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

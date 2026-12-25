@@ -516,6 +516,50 @@ fn stuck_sending(rig: &Rig, transport: &str, key: &str, at_ms: u64, supports_ide
 }
 
 #[test]
+fn an_imessage_sender_without_recovery_never_gets_a_normal_replay() {
+    for reconnect in [true, false] {
+        let rig = rig_with(streaming_runner(Arc::default()), |c| {
+            c.senses[0] = ouro_sense_host::config::SenseBinding::new(
+                "imessage",
+                "tok-imessage",
+                vec![ouro_sense_host::config::TransportBinding {
+                    transport: "imessage".into(),
+                    trust_ceiling: ouro_core::exec::Trust::Friend,
+                }],
+                true,
+            );
+        });
+        let key = "out:imessage:imessage:legacy:1";
+        let attempted = || stuck_on(&rig, "imessage", key, now_ms() - 60_000);
+        if reconnect {
+            attempted();
+        }
+        let old = Scripted::new(|_, _| Ok(()));
+        let client = connect_as(&rig, "imessage", old.clone());
+        assert!(rig.host.wait_idle(T));
+        if !reconnect {
+            attempted();
+            assert_eq!(rig.host.sweep_stuck_outbound(), 1);
+        }
+        assert!(
+            old.kinds().is_empty(),
+            "replayed as fresh: {:?}",
+            old.kinds()
+        );
+        let row = rig.store.get_side_effect(key).unwrap().unwrap();
+        assert_eq!(row.status, SideEffectStatus::Unknown);
+        assert!(row.receipt.is_none());
+        assert!(
+            rig.host
+                .take_alerts()
+                .iter()
+                .any(|a| a.key == key && a.kind == "outbound_failed")
+        );
+        client.shutdown();
+    }
+}
+
+#[test]
 fn the_sweep_resends_a_recent_stuck_answer_and_gives_up_a_stale_one_telling_the_agent() {
     let (rig, turns) = rig_and_turns();
     let sense = Scripted::new(|_, _| Ok(()));

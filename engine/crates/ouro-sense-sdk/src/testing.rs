@@ -97,6 +97,7 @@ fn serve(inner: &MockHostInner, conn: Connection) {
         session_nonce: NONCE.into(),
         limits: inner.limits.clone(),
         paused: false,
+        outbound_recovery: true,
     };
     *lock(&inner.to_plugin) = Some(writer);
     if let Some(w) = lock(&inner.to_plugin).as_mut() {

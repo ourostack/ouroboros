@@ -133,6 +133,7 @@ fn serve(state: &HostState, conn: Connection) {
         session_nonce: NONCE.into(),
         limits: Limits::default(),
         paused: false,
+        outbound_recovery: false,
     };
     state.send(&Frame::ok(id, &hello));
     while let Ok(Some(frame)) = frames.next_frame() {
