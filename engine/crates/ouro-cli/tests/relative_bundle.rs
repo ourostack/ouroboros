@@ -176,6 +176,9 @@ fn a_command_with_no_flag_finds_the_only_agent_on_ouro_v2() {
         several["error"]["fix"],
         "run it again with `--agent 'my pal'` or `--agent twin`"
     );
+    let nobody = typed(&home, &elsewhere, &["status", "--agent", "nobody"]);
+    let fix = nobody["error"]["fix"].as_str().unwrap();
+    assert!(fix.contains("--agent 'my pal'"), "{fix}");
     assert_eq!(
         typed(&home, &elsewhere, &["status", "--agent", "twin"])["data"]["agent"],
         "twin"
