@@ -1093,6 +1093,8 @@ const NO_SHEPHERD = { why: "which keeps no Shepherd composer, mandates or pauses
 const HABIT_RUNS = { why: "whose habit runs this command can't read. Ask it instead." }
 const WAKES = { why: "which runs its own habits and can't be woken from here. Ask it instead." }
 
+const NO_GRANTS = { why: "which keeps no such grants. What another agent can get it to do follows from how far it trusts that friend.", run: "friend list" }
+
 const NO_LETTERS = { why: "which files no letters: its person answers it in a chat. Ask it where the question stands." }
 /** ouro-v2 asks its person in a chat and keeps no letters, so each letter command names what does its job there. */
 const LETTERS: Record<import("../letters/doors").MailboxActionId, { why: string; run?: string }> = {
@@ -1132,6 +1134,9 @@ const V1_ONLY: Partial<Record<OuroCliCommand["kind"], { why: string; run?: strin
   "voice.join": NO_LOCAL_AUDIO,
   "voice.leave": NO_LOCAL_AUDIO,
   "voice.status": NO_LOCAL_AUDIO,
+  "a2a.serve": { why: "which serves other agents itself once that is set up.", run: "connect a2a" },
+  "a2a.escalation": NO_GRANTS,
+  "a2a.delegatedCommands": NO_GRANTS,
   "shepherd.chat": NO_SHEPHERD,
   "shepherd.status": NO_SHEPHERD,
   "shepherd.inspect": NO_SHEPHERD,
@@ -8092,7 +8097,59 @@ async function executeFriendLinkCode(command: Extract<FriendCliCommand, { kind: 
   ].join("\n")
 }
 
+/** The card an ouro-v2 agent serves, asked of the agent, so what is handed out is what other agents get. */
+async function a2aCardOnV2(command: Extract<A2ACliCommand, { kind: "a2a.card" }> & { agent: string }, deps: OuroCliDeps): Promise<string> {
+  const { agent } = command
+  const { a2aListen, liveA2ACard } = await import("./connect-v2")
+  const setUp = `ouro connect a2a --agent ${shellArg(agent)}`
+  if (command.baseUrl) {
+    throw Object.assign(new Error(`--base-url works only for agents on v1. ${agent} runs on ouro-v2, whose card names the address it was set up with. To change that, run: ${setUp} --public-url ${command.baseUrl.startsWith("https://") ? shellArg(command.baseUrl) : "<https address that leads here>"}`), { code: "v1-only-flag" })
+  }
+  const listen = a2aListen(agent, deps)
+  if (!listen) throw Object.assign(new Error(`${agent} doesn't take messages from other agents yet, so it has no card. Run: ${setUp}`), { code: "a2a-off" })
+  const card = await liveA2ACard(agent, deps)
+  if (!card) {
+    throw Object.assign(new Error(`${agent} is set up to serve its card at ${listen}, and nothing there answers with it on this machine. Run: ouro doctor --agent ${shellArg(agent)}`), { code: "a2a-silent" })
+  }
+  const local = card.address !== undefined && ["localhost", "127.0.0.1", "[::1]"].includes(new URL(card.address).hostname)
+  const text = command.json ? JSON.stringify(card.served, null, 2) : [
+    ...(card.address ? [`card: ${card.address}`] : []),
+    `did: ${card.did}`,
+    card.address === undefined ? "It is reached through its relay, so other agents need the DID."
+      : local ? `Only agents on this machine can open that card. For others, run: ${setUp} --public-url <https address that leads here>`
+        : "Give the card's address to other agents.",
+  ].join("\n")
+  deps.writeStdout(text)
+  return text
+}
+
+/** The DID an ouro-v2 agent publishes. Its key is ouro-v2's: looking for v1's would make a second one. */
+async function a2aIdentityOnV2(command: Extract<A2AClientCliCommand, { kind: "a2a.identity" }> & { agent: string }, deps: OuroCliDeps): Promise<string> {
+  const { agent } = command
+  const root = agentBundleRoot(agent, deps)
+  const { readPublishedA2ADid } = await import("../../a2a/identity")
+  const did = readPublishedA2ADid(root)
+  if (!did) throw Object.assign(new Error(`${agent} doesn't take messages from other agents yet, so it has no DID. Run: ouro connect a2a --agent ${shellArg(agent)}`), { code: "a2a-off" })
+  if (command.changeKey) {
+    const program = `sense-a2a identity --agent-name ${shellArg(agent)}`
+    /* v8 ignore next -- production default: tests name a home of their own @preserve */
+    const home = deps.homeDir ?? os.homedir()
+    // ouro-v2 changes only a key it keeps in this folder; `ouro connect a2a` leaves the key in the login keychain.
+    const movable = !fs.existsSync(path.join(home, ".ouro-cli", "a2a", "identities", `${agent}.identity`))
+    throw Object.assign(new Error([
+      `${agent} runs on ouro-v2, whose own A2A program changes the key. Nothing was changed. Run:`,
+      ...(movable ? [`${program} --keep-off-keychain ${did}`] : []),
+      `${program} --change-key ${shellArg(root)}`,
+      `Do what that prints first (an agent on a relay has to join it again), then run: ouro restart --agent ${shellArg(agent)}`,
+    ].join("\n")), { code: "runs-on-v2" })
+  }
+  const text = command.json ? JSON.stringify({ did, agent }) : `did: ${did}`
+  deps.writeStdout(text)
+  return text
+}
+
 async function executeA2AClientCommand(command: A2AClientCliCommand, deps: OuroCliDeps): Promise<string> {
+  if (command.kind === "a2a.identity" && command.agent && !command.copyForV2 && runsOnV2(command.agent, deps)) return a2aIdentityOnV2({ ...command, agent: command.agent }, deps)
   const { changeSelfA2AKey, copyA2AIdentityForV2, defaultA2AIdentityFile, loadOrMintA2AIdentityFile, loadSelfA2AIdentity } = await import("../../a2a/identity")
   if (command.kind === "a2a.identity" && command.agent && command.changeKey) {
     const changed = await changeSelfA2AKey({ agentName: command.agent })
@@ -8168,6 +8225,7 @@ async function executeA2AClientCommand(command: A2AClientCliCommand, deps: OuroC
 }
 
 async function executeA2ACommand(command: A2ACliCommand & { agent: string }, deps: OuroCliDeps): Promise<string> {
+  if (command.kind === "a2a.card" && runsOnV2(command.agent, deps)) return a2aCardOnV2(command, deps)
   if (command.kind === "a2a.card") {
     const { buildA2AAgentCard } = await import("../../a2a/card")
     const { defaultA2APort } = await import("../../a2a/config")
