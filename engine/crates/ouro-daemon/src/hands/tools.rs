@@ -86,10 +86,6 @@ pub struct RuntimeIntrospection {
     pub agent_name: String,
     pub lanes: Value,
     pub configured_senses: BTreeMap<String, bool>,
-    pub plugins: Vec<Value>,
-    pub plugin_diagnostics: Vec<String>,
-    pub skill_count: usize,
-    pub skill_notes: Vec<String>,
     pub habit_runner: HabitRunnerSlot,
 }
 
@@ -1704,13 +1700,6 @@ impl DaemonTools {
             },
             "mcp_servers": mcp_snapshot,
             "friction": crate::nerves::friction::Backlog::scan(&self.bundle_root).summary(),
-            "extensions": {
-                "plugins_count": self.runtime_info.plugins.len(),
-                "plugins": self.runtime_info.plugins,
-                "plugin_diagnostics": self.runtime_info.plugin_diagnostics,
-                "skills_count": self.runtime_info.skill_count,
-                "skill_notes": self.runtime_info.skill_notes,
-            },
             "database": db_stats,
         });
         let scrubbed = self.redactor.redact_value(&payload);
@@ -2159,9 +2148,45 @@ pub struct BundleExtensions {
     pub plugin_diagnostics: Vec<String>,
     /// Non-blocking informational notes for legacy v1 bundle skills or skipped entries.
     pub skill_notes: Vec<String>,
+    /// The plugins `agent.json` names that weren't on this machine when these were loaded, and
+    /// the home folder they come to.
+    pub(crate) absent: Vec<(PathBuf, String)>,
 }
 
 impl BundleExtensions {
+    /// What is wrong with the plugins now: those that didn't load, and those still missing.
+    pub fn plugin_problems(&self) -> Vec<String> {
+        let absent = self.absent.iter().map(|(home, name)| {
+            crate::hands::desk::missing(home, name).unwrap_or_else(|| {
+                format!("plugin `{name}` has arrived: its skills work from the next turn")
+            })
+        });
+        self.plugin_diagnostics
+            .iter()
+            .cloned()
+            .chain(absent)
+            .collect()
+    }
+
+    /// The plugins and skills, as `sense_status` shows them.
+    pub fn report(&self) -> Value {
+        let plugins = self.plugins.iter().map(|p| {
+            json!({
+                "name": p.name,
+                "version": p.version,
+                "skills_count": p.skills.len(),
+                "mcp_servers_count": p.mcp_servers.len(),
+            })
+        });
+        json!({
+            "plugins_count": self.plugins.len(),
+            "plugins": plugins.collect::<Vec<_>>(),
+            "plugin_diagnostics": self.plugin_problems(),
+            "skills_count": self.skill_names().len(),
+            "skill_notes": self.skill_notes,
+        })
+    }
+
     /// The bundle's plugins and skills, with the built-in Desk when the agent has it and the
     /// plugins `agent.json` names, or why one of those is missing.
     pub fn load(bundle_root: &Path, from_desk: Vec<Result<Plugin, String>>) -> Self {
@@ -2223,6 +2248,7 @@ impl BundleExtensions {
             skills,
             plugin_diagnostics,
             skill_notes,
+            absent: Vec::new(),
         }
     }
 

@@ -532,7 +532,7 @@ struct SharedState {
 /// (a bundle is its text files, typically tens of kilobytes) until the daemon restarts.
 struct BundleVersion {
     bundle: Bundle,
-    /// Shared with the version before when no skill changed.
+    /// Shared with the version before when no skill or plugin changed.
     extensions: Arc<BundleExtensions>,
     /// `list_skills` and `load_skill` over `extensions`, built when a turn first needs them.
     skill_tools: OnceLock<Arc<SkillTools>>,
@@ -563,12 +563,29 @@ impl BundleVersion {
             .get_or_init(|| Arc::new(SkillTools::new(Arc::new(self.extensions.skills.clone()))));
         Arc::clone(tools)
     }
+
+    /// `tools`, telling of the newest version's skills and plugins.
+    fn live_tools(
+        &self,
+        tools: Arc<dyn ToolExecutor>,
+        sink: &Arc<surface_usage::LedgerSink>,
+        clock: &Arc<dyn Clock>,
+    ) -> Arc<dyn ToolExecutor> {
+        let version = self.latest();
+        Arc::new(LiveSkills {
+            tools,
+            skills: version.skill_tools(),
+            extensions: Arc::clone(&version.extensions),
+            sink: Arc::clone(sink),
+            clock: Arc::clone(clock),
+        })
+    }
 }
 
-/// The daemon's tools, with `list_skills` and `load_skill` answered from the newest bundle
-/// version, so a skill added or edited while the daemon runs is listed and loads from the next
-/// turn on. Each `load_skill` counts as a use of that skill in the usage ledger; a name that
-/// is no skill counts as `unknown`, so no model-written text reaches the ledger.
+/// The daemon's tools, with `list_skills`, `load_skill` and the plugins in `sense_status` answered
+/// from the newest bundle version, so a skill added or edited while the daemon runs is listed and
+/// loads from the next turn on. Each `load_skill` counts as a use of that skill in the usage
+/// ledger; a name that is no skill counts as `unknown`, so no model-written text reaches it.
 struct LiveSkills {
     tools: Arc<dyn ToolExecutor>,
     skills: Arc<SkillTools>,
@@ -582,8 +599,25 @@ impl LiveSkills {
         matches!(call.name.as_str(), "list_skills" | "load_skill")
     }
 
+    /// Adds what is known now of the plugins to a tool's answer that tells of them.
+    fn with_plugins(&self, tool: &str, mut out: ouro_core::ToolOutcome) -> ouro_core::ToolOutcome {
+        let (key, value) = match tool {
+            "sense_status" => ("extensions", self.extensions.report()),
+            "list_skills" => match self.extensions.plugin_problems() {
+                none if none.is_empty() => return out,
+                problems => ("plugin_problems", json!(problems)),
+            },
+            _ => return out,
+        };
+        if let Ok(Value::Object(mut answer)) = serde_json::from_str(&out.content) {
+            answer.insert(key.into(), value);
+            out.content = Value::Object(answer).to_string();
+        }
+        out
+    }
+
     fn answer(&self, call: &ouro_core::ToolCall, ctx: &ToolContext) -> ouro_core::ToolOutcome {
-        let out = self.skills.execute(call, ctx);
+        let out = self.with_plugins(&call.name, self.skills.execute(call, ctx));
         if call.name == "load_skill" {
             let asked = call.input.get("name").and_then(Value::as_str).unwrap_or("");
             let skill = if self.extensions.skills.get(asked).is_some() {
@@ -612,7 +646,7 @@ impl ToolExecutor for LiveSkills {
         if Self::serves(call) {
             return self.answer(call, ctx);
         }
-        self.tools.execute(call, ctx)
+        self.with_plugins(&call.name, self.tools.execute(call, ctx))
     }
 
     fn execute_cancellable(
@@ -624,7 +658,8 @@ impl ToolExecutor for LiveSkills {
         if Self::serves(call) {
             return self.answer(call, ctx);
         }
-        self.tools.execute_cancellable(call, ctx, cancel)
+        let out = self.tools.execute_cancellable(call, ctx, cancel);
+        self.with_plugins(&call.name, out)
     }
 }
 
@@ -746,15 +781,19 @@ impl Drop for OwnTurnListing<'_> {
     }
 }
 
+type PluginFetcher = Arc<dyn Fn(&Path, &[String]) -> std::result::Result<(), String> + Send + Sync>;
+
 pub struct Daemon {
     /// The bundle versions the daemon has run on, oldest first; [`Daemon::bundle`] is the
     /// newest.
-    versions: BundleVersion,
+    versions: Arc<BundleVersion>,
     /// Notices edits to the bundle's files between turns ([`Daemon::refresh_bundle`]).
     watcher: Mutex<BundleWatcher>,
     workspace_root: PathBuf,
     /// The home folder whose copy of Desk this daemon uses ([`Self::with_desk`]).
     desk_home: Option<PathBuf>,
+    /// Downloads plugins; tests put their own here. A download that runs holds a second count.
+    plugin_fetcher: PluginFetcher,
     /// [`STATIC_INSTRUCTIONS`], and how to use Desk when the agent has its tools.
     instructions: Arc<str>,
     clock: Arc<dyn Clock>,
@@ -2017,9 +2056,10 @@ impl Daemon {
         Ok(Self {
             live_lanes,
             watcher: Mutex::new(BundleWatcher::new(bundle.clone())),
-            versions: BundleVersion::new(bundle, extensions),
+            versions: Arc::new(BundleVersion::new(bundle, extensions)),
             workspace_root,
             desk_home: None,
+            plugin_fetcher: Arc::new(hands::desk::fetch_plugins),
             instructions: STATIC_INSTRUCTIONS.into(),
             clock,
             redactor,
@@ -2189,8 +2229,8 @@ impl Daemon {
     pub fn with_desk(mut self, home: Option<PathBuf>) -> Self {
         self.desk_home = home;
         let bundle = self.bundle().clone();
-        let extensions = Arc::new(BundleExtensions::load(bundle.root(), self.desk_plugins()));
-        self.versions = BundleVersion::new(bundle, extensions);
+        let extensions = self.load_extensions(&bundle);
+        self.versions = Arc::new(BundleVersion::new(bundle, extensions));
         self.with_configured_mcp()
     }
 
@@ -2205,18 +2245,52 @@ impl Daemon {
         on.then(|| hands::desk::load(home))
     }
 
-    /// The agent's Desk, when this machine has it, then each plugin `agent.json` names.
-    fn desk_plugins(&self) -> Vec<std::result::Result<ouro_hands::plugins::Plugin, String>> {
-        let Some(home) = self.desk_home.as_deref() else {
-            return Vec::new();
-        };
-        let named = self.versions.latest().bundle.agent.plugins.clone();
-        let named = named.iter().map(|name| hands::desk::load_named(home, name));
-        self.desk()
+    /// The skills and plugins of `bundle`, with the agent's Desk and the plugins `agent.json`
+    /// names when this machine has them.
+    fn load_extensions(&self, bundle: &Bundle) -> Arc<BundleExtensions> {
+        let mut plugins: Vec<_> = self
+            .desk()
             .filter(|desk| desk.is_ok())
             .into_iter()
-            .chain(named)
-            .collect()
+            .collect();
+        let mut absent = Vec::new();
+        for (home, name) in self.named_plugins(bundle) {
+            if hands::desk::missing(home, name).is_some() {
+                absent.push((home.to_path_buf(), name.clone()));
+            } else {
+                plugins.push(hands::desk::load_named(home, name));
+            }
+        }
+        let mut extensions = BundleExtensions::load(bundle.root(), plugins);
+        extensions.absent = absent;
+        Arc::new(extensions)
+    }
+
+    /// The plugins `agent.json` names, each with the home folder it is kept in.
+    fn named_plugins<'a>(
+        &'a self,
+        bundle: &'a Bundle,
+    ) -> impl Iterator<Item = (&'a Path, &'a String)> {
+        let home = self.desk_home.as_deref();
+        home.into_iter()
+            .flat_map(|home| bundle.agent.plugins.iter().map(move |name| (home, name)))
+    }
+
+    /// Downloads the plugins the agent names that this machine lacks, on a thread of its own, so
+    /// no turn waits for it. The turn that starts after one has come loads it.
+    fn fetch_missing_plugins(&self, bundle: &Bundle) {
+        let due = self
+            .named_plugins(bundle)
+            .filter(|(home, name)| hands::desk::due(home, name));
+        let due: Vec<String> = due.map(|(_, name)| name.clone()).collect();
+        let Some(home) = self.desk_home.clone().filter(|_| !due.is_empty()) else {
+            return;
+        };
+        if Arc::strong_count(&self.plugin_fetcher) == 1 {
+            let fetch = Arc::clone(&self.plugin_fetcher);
+            // Why one didn't come is kept beside it, for the agent and `doctor`.
+            std::thread::spawn(move || fetch(&home, &due));
+        }
     }
 
     /// The MCP servers `agent.json` configures, then Desk's, and what is wrong with the former.
@@ -2252,12 +2326,11 @@ impl Daemon {
     /// Gets Desk again when one of its servers starts and its copy is gone.
     fn desk_restorer(&self) -> hands::mcp_client::BeforeStart {
         let home = self.desk_home.clone();
-        let plugins = self.bundle().agent.plugins.clone();
         Arc::new(move |entry| match (&home, &entry.transport) {
             (Some(home), hands::mcp_client::McpEntryTransport::Stdio { cwd: Some(cwd), .. })
                 if *cwd == hands::desk::root(home) =>
             {
-                hands::desk::restore(home, &plugins)
+                hands::desk::restore(home)
             }
             _ => Ok(()),
         })
@@ -2376,19 +2449,6 @@ impl Daemon {
                 "complete": lane.is_complete(),
             })
         };
-        let plugins: Vec<Value> = self
-            .extensions()
-            .plugins
-            .iter()
-            .map(|p| {
-                json!({
-                    "name": p.name,
-                    "version": p.version,
-                    "skills_count": p.skills.len(),
-                    "mcp_servers_count": p.mcp_servers.len(),
-                })
-            })
-            .collect();
         let configured_senses = self
             .bundle()
             .agent
@@ -2403,10 +2463,6 @@ impl Daemon {
                 "inner": lane(LaneName::Inner),
             }),
             configured_senses,
-            plugins,
-            plugin_diagnostics: self.extensions().plugin_diagnostics.clone(),
-            skill_count: self.extensions().skill_names().len(),
-            skill_notes: self.extensions().skill_notes.clone(),
             habit_runner: self.habit_runner_slot.clone(),
         }
     }
@@ -2474,7 +2530,7 @@ impl Daemon {
         let _ = DaemonSubagentSpawner::reconcile_interrupted(&arc);
         let base_tools = self.custom_tools.clone().unwrap_or(built_tools);
         let runner = Arc::new(LiveHabitRunner {
-            bundle: self.bundle().clone(),
+            versions: Arc::clone(&self.versions),
             instructions: Arc::clone(&self.instructions),
             store: Arc::clone(&arc),
             clock: Arc::clone(&self.clock),
@@ -2627,7 +2683,7 @@ impl Daemon {
         trust: Trust,
         call: &ouro_core::ToolCall,
     ) -> Result<ouro_core::ToolOutcome> {
-        let tools = &self.ensure_state()?.base_tools;
+        let tools = self.live_tools(self.ensure_state()?);
         let desc = tools
             .descriptors()
             .into_iter()
@@ -2698,10 +2754,12 @@ impl Daemon {
         }
     }
 
-    /// Writes what changed out as files when no daemon loop is there to
-    /// ([`Self::flush_snapshots_if_due`]). In the daemon a turn leaves it: the export reads every
-    /// record, and the turn's session would wait for it.
-    fn export_alone(&self) {
+    /// Picks up what a turn edited, so a plugin it named downloads before the next one, and writes
+    /// what changed out as files when no daemon loop is there to
+    /// ([`Self::flush_snapshots_if_due`]). In the daemon a turn leaves that: the export reads
+    /// every record, and the turn's session would wait for it.
+    fn after_turn(&self) {
+        self.refresh_bundle();
         if !self.serves.load(Ordering::SeqCst) {
             let _ = self.flush_snapshots_if_due();
         }
@@ -3018,13 +3076,22 @@ impl Daemon {
 
     pub fn doctor(&self) -> Value {
         let mut diagnostics = self.bundle().diagnostics().to_vec();
-        let plugin_ok = self.extensions().plugin_diagnostics.is_empty();
+        let plugin_problems = self.extensions().plugin_problems();
+        diagnostics.extend(plugin_problems.iter().map(|why| {
+            Diagnostic::new(
+                Severity::Error,
+                "plugin_not_loaded",
+                why.clone(),
+                RepairActor::AgentRunnable,
+                "wait if it is downloading; otherwise fix what it names",
+            )
+        }));
         let mut checks = vec![
             json!({"check": "bundle_loads", "ok": true}),
             json!({"check": "outward_lane_complete", "ok": self.bundle().agent.outward.is_complete()}),
             json!({"check": "inner_lane_complete", "ok": self.bundle().agent.inner.is_complete()}),
             json!({"check": "no_blocking_diagnostics", "ok": !self.bundle().has_errors()}),
-            json!({"check": "plugins_and_skills_valid", "ok": plugin_ok}),
+            json!({"check": "plugins_and_skills_valid", "ok": plugin_problems.is_empty()}),
         ];
         // What turns will run: a broken `hooks.json` stops every turn.
         let hooks = match self.load_hooks() {
@@ -3075,7 +3142,7 @@ impl Daemon {
             "ok": ok,
             "checks": checks,
             "diagnostics": diagnostics,
-            "plugin_diagnostics": self.extensions().plugin_diagnostics,
+            "plugin_diagnostics": plugin_problems,
             "skill_notes": self.extensions().skill_notes,
             "mcp_diagnostics": self.mcp_tools.diagnostics(),
             "sandbox": self.sandbox().capabilities().to_json(),
@@ -4378,7 +4445,7 @@ impl Daemon {
             #[cfg(windows)]
             foreground: self.foreground_scope(parent_session),
             model,
-            tools: Arc::clone(&shared.base_tools),
+            tools: self.live_tools(shared),
             policy: self.policy.clone(),
             hooks,
             redactor: Arc::clone(&self.redactor),
@@ -4856,13 +4923,17 @@ impl Daemon {
         let mut watcher = self.watcher.lock().unwrap_or_else(PoisonError::into_inner);
         let latest = self.versions.latest();
         let now = self.clock.now_ms();
-        let load =
-            |bundle: &Bundle| Arc::new(BundleExtensions::load(bundle.root(), self.desk_plugins()));
-        // Its copy was missing when these were loaded, and is here now.
-        let desk_came = latest.extensions.plugins.iter().all(|p| p.name != "desk")
-            && self.desk().is_some_and(|desk| desk.is_ok());
-        let extensions = match watcher.check() {
-            BundleReload::Unchanged if desk_came => load(watcher.bundle()),
+        let reload = watcher.check();
+        self.fetch_missing_plugins(watcher.bundle());
+        // Desk or a named plugin was missing when these were loaded, and is here now.
+        let absent = &latest.extensions.absent;
+        let came = absent
+            .iter()
+            .any(|(home, name)| hands::desk::missing(home, name).is_none())
+            || latest.extensions.plugins.iter().all(|p| p.name != "desk")
+                && self.desk().is_some_and(|desk| desk.is_ok());
+        let extensions = match reload {
+            BundleReload::Unchanged if came => self.load_extensions(watcher.bundle()),
             BundleReload::Unchanged => return,
             BundleReload::Unreadable(why) => {
                 self.sink.emit(
@@ -4881,8 +4952,11 @@ impl Daemon {
                 {
                     self.sync_habit_store(state, watcher.bundle());
                 }
-                if desk_came || changed.iter().any(|path| path.starts_with("skills/")) {
-                    load(watcher.bundle())
+                if came
+                    || changed.iter().any(|path| path.starts_with("skills/"))
+                    || watcher.bundle().agent.plugins != latest.bundle.agent.plugins
+                {
+                    self.load_extensions(watcher.bundle())
                 } else {
                     Arc::clone(&latest.extensions)
                 }
@@ -5635,7 +5709,7 @@ impl Daemon {
                 on_delta,
             )
         })?;
-        self.export_alone();
+        self.after_turn();
         Ok(result)
     }
 
@@ -5794,7 +5868,7 @@ impl Daemon {
             Ok(r) if r.status == "refused" => Ok(r),
             Ok(r) => {
                 arc.complete_turn(&key)?;
-                self.export_alone();
+                self.after_turn();
                 Ok(r)
             }
             Err(e) => {
@@ -6625,14 +6699,8 @@ impl Daemon {
     }
 
     fn live_tools(&self, shared: &SharedState) -> Arc<dyn ToolExecutor> {
-        let version = self.versions.latest();
-        Arc::new(LiveSkills {
-            tools: Arc::clone(&shared.base_tools),
-            skills: version.skill_tools(),
-            extensions: Arc::clone(&version.extensions),
-            sink: Arc::clone(&self.sink),
-            clock: Arc::clone(&self.clock),
-        })
+        let tools = Arc::clone(&shared.base_tools);
+        self.versions.live_tools(tools, &self.sink, &self.clock)
     }
 
     /// Resumes a suspended turn on the caller's `cancel` token: steering it, and guidance left
@@ -7025,7 +7093,7 @@ impl Daemon {
         };
         self.save_measured_prompt_tokens(&req.session, looped.measured_prompt_tokens());
         self.drain_outbound_records(&req.session);
-        self.export_alone();
+        self.after_turn();
         let mut report = self.render("resume", outcome, 0);
         looped.annotate(&mut report);
         report.delivered = deliveries(history.get(opened..).unwrap_or_default());
@@ -8895,6 +8963,43 @@ mod skill_usage_tests {
         assert_eq!(used("skill-management"), Some((1, 0)));
         assert_eq!(used("unknown"), Some((1, 1)));
         assert_eq!(used("no-such-skill"), None);
+    }
+
+    #[test]
+    fn the_agent_sees_which_plugin_is_missing_and_why() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("a.ouro");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(
+            root.join("agent.json"),
+            r#"{"name":"a","plugins":["No Such"]}"#,
+        )
+        .unwrap();
+        let daemon = Daemon::open(&root)
+            .unwrap()
+            .with_desk(Some(dir.path().into()));
+        for (tool, at) in [
+            ("list_skills", "/plugin_problems/0"),
+            ("sense_status", "/extensions/plugin_diagnostics/0"),
+        ] {
+            let call = ouro_core::ToolCall {
+                id: "c1".into(),
+                name: tool.into(),
+                input: json!({}),
+            };
+            let out = daemon
+                .run_tool_unattended("s1", Trust::Family, &call)
+                .unwrap();
+            let answer: Value = serde_json::from_str(&out.content).unwrap();
+            let why = answer
+                .pointer(at)
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            assert!(
+                why.contains("`No Such` can't be a plugin's name"),
+                "{answer}"
+            );
+        }
     }
 
     #[test]

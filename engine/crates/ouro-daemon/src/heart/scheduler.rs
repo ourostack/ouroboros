@@ -45,7 +45,7 @@ use ouro_core::turn::{TurnConfig, TurnDeps, TurnObserver, TurnOutcome, run_turn_
 use ouro_core::{
     CancelToken, Clock, Message, ModelExecutor, OsRng, SystemBlock, ToolExecutor, Trust, random_hex,
 };
-use ouro_mind::{Bundle, ContextBudget, LaneName};
+use ouro_mind::{ContextBudget, LaneName};
 use ouro_providers::model_context_window;
 use ouro_sense_host::friends::{BundleFriends, FriendDirectory};
 use serde_json::{Value, json};
@@ -1647,7 +1647,8 @@ impl Drop for SchedulerHandle {
 /// Live [`HabitRunner`] attached by `Daemon::ensure_state` using `Weak` handles to avoid `Arc`
 /// cycles with `SharedState`.
 pub(crate) struct LiveHabitRunner {
-    pub(crate) bundle: Bundle,
+    /// The daemon's own, so a habit runs on the bundle as it is now.
+    pub(crate) versions: Arc<crate::BundleVersion>,
     pub(crate) instructions: Arc<str>,
     pub(crate) store: Arc<ArcStore>,
     pub(crate) clock: Arc<dyn Clock>,
@@ -1668,7 +1669,8 @@ impl LiveHabitRunner {
     }
 
     fn history_path(&self, session: &str) -> PathBuf {
-        self.bundle
+        let bundle = &self.versions.latest().bundle;
+        bundle
             .root()
             .join("state")
             .join("sessions")
@@ -1678,6 +1680,7 @@ impl LiveHabitRunner {
 
 impl HabitRunner for LiveHabitRunner {
     fn run_habit_now(&self, habit_id: &str) -> std::result::Result<HabitRunOutcome, String> {
+        let bundle = &self.versions.latest().bundle;
         let rec = self
             .store
             .get_record(KIND_HABITS, habit_id)
@@ -1686,12 +1689,12 @@ impl HabitRunner for LiveHabitRunner {
         let trust =
             resolve_habit_trust(&rec.body).map_err(|e| format!("habit `{habit_id}`: {e}"))?;
 
-        let lane = if self.bundle.agent.inner.is_complete() {
+        let lane = if bundle.agent.inner.is_complete() {
             LaneName::Inner
         } else {
             LaneName::Outward
         };
-        let lane_cfg = self.bundle.agent.lane(lane);
+        let lane_cfg = bundle.agent.lane(lane);
         let model_name = lane_cfg
             .model
             .clone()
@@ -1713,6 +1716,7 @@ impl HabitRunner for LiveHabitRunner {
             .base_tools
             .upgrade()
             .ok_or_else(|| "daemon toolset is no longer active".to_string())?;
+        let tools = self.versions.live_tools(tools, &self.sink, &self.clock);
 
         let session = format!("habit:{habit_id}");
         let rest = crate::rest::Rest::local(
@@ -1729,11 +1733,9 @@ impl HabitRunner for LiveHabitRunner {
         };
 
         // What other sessions told this one while it was idle.
-        if let Err(error) = crate::outbound_record::drain_pending_with_store(
-            self.bundle.root(),
-            &self.store,
-            &session,
-        ) {
+        if let Err(error) =
+            crate::outbound_record::drain_pending_with_store(bundle.root(), &self.store, &session)
+        {
             self.sink.emit(
                 TelemetryEvent::new(
                     "daemon",
@@ -1746,12 +1748,12 @@ impl HabitRunner for LiveHabitRunner {
             );
         }
         let hist_path = self.history_path(&session);
-        let loaded = load_session_history_authoritative(&self.store, &session, self.bundle.root())?;
+        let loaded = load_session_history_authoritative(&self.store, &session, bundle.root())?;
         let mut history: Vec<Message> = loaded.messages;
         let own = history.len();
         let history_gen = std::cell::Cell::new(loaded.generation);
 
-        let hooks = match std::fs::read_to_string(self.bundle.root().join("hooks.json")) {
+        let hooks = match std::fs::read_to_string(bundle.root().join("hooks.json")) {
             Ok(text) => {
                 Hooks::from_json(&text, Arc::clone(&self.redactor)).map_err(|e| e.to_string())?
             }
@@ -1775,12 +1777,7 @@ impl HabitRunner for LiveHabitRunner {
             .to_string();
         let prompt = build_habit_prompt(habit_id, &title, cadence.as_deref(), &body, now_ms);
 
-        let mut cfg = TurnConfig::new(
-            &self.bundle.agent.name,
-            &session,
-            lane.as_str(),
-            &model_name,
-        );
+        let mut cfg = TurnConfig::new(&bundle.agent.name, &session, lane.as_str(), &model_name);
         cfg.trust = trust;
         cfg.rest_enabled = true;
         if let Some(mt) = lane_cfg.max_tokens {
@@ -1790,11 +1787,11 @@ impl HabitRunner for LiveHabitRunner {
         cfg.thinking = lane_cfg.thinking.clone();
 
         let model_window = model_context_window(&model_name);
-        let context_window = match self.bundle.agent.context.max_tokens {
+        let context_window = match bundle.agent.context.max_tokens {
             Some(configured) => configured.min(model_window),
             None => model_window,
         };
-        let budget = ContextBudget::from_settings(context_window, &self.bundle.agent.context);
+        let budget = ContextBudget::from_settings(context_window, &bundle.agent.context);
         let mut evidence = format!(
             "time_utc: {}\nsense: habit\ntrust: {}",
             format_utc_iso8601(now_ms),
@@ -1803,12 +1800,12 @@ impl HabitRunner for LiveHabitRunner {
         let view = crate::proprioception::now_board::View {
             arc: &self.store,
             copies: self.copies.get().map(Arc::as_ref),
-            bundle_root: self.bundle.root(),
+            bundle_root: bundle.root(),
             steering: &self.steering,
             session: &session,
             friend_id: None,
             whole: trust == Trust::Family,
-            hours: self.bundle.agent.context.now_board_hours,
+            hours: bundle.agent.context.now_board_hours,
         };
         let limits = crate::proprioception::limits::told(&view, "", now_ms, &self.redactor);
         crate::push_line(&mut evidence, &limits.unwrap_or_default());
@@ -1820,7 +1817,7 @@ impl HabitRunner for LiveHabitRunner {
             crate::push_line(&mut evidence, &self.redactor.redact(&text));
         }
         let prompt_input = ouro_mind::PromptInput::new(
-            &self.bundle,
+            bundle,
             &self.instructions,
             tools.descriptors(),
             &history,
@@ -1830,7 +1827,7 @@ impl HabitRunner for LiveHabitRunner {
         if cfg.system.is_empty() {
             cfg.system
                 .push(SystemBlock::cached(ouro_mind::prompt::stable_system_text(
-                    &self.bundle,
+                    bundle,
                     &self.instructions,
                 )));
         }
@@ -1839,7 +1836,7 @@ impl HabitRunner for LiveHabitRunner {
         let cancel = CancelToken::new();
         let model = SessionMediaExecutor::new(
             model.as_ref(),
-            self.bundle.root(),
+            bundle.root(),
             self.sink.as_ref(),
             self.clock.as_ref(),
         );
@@ -1863,7 +1860,7 @@ impl HabitRunner for LiveHabitRunner {
         // keeps what it did while a stale writer never overwrites newer history.
         let mut checkpoint = |history: &[Message]| match persist_session_history_cas(
             &self.store,
-            self.bundle.root(),
+            bundle.root(),
             &hist_path,
             history,
             &session,
@@ -1914,7 +1911,7 @@ impl HabitRunner for LiveHabitRunner {
         let outcome = outcome.map_err(|e| e.to_string())?;
         let new_gen = persist_session_history_cas(
             &self.store,
-            self.bundle.root(),
+            bundle.root(),
             &hist_path,
             &history,
             &session,
@@ -1924,7 +1921,7 @@ impl HabitRunner for LiveHabitRunner {
         )
         .map_err(|error| {
             let kept = crate::outbound_record::keep_unsaved(
-                self.bundle.root(),
+                bundle.root(),
                 &self.store,
                 &session,
                 history.get(own..).unwrap_or_default(),

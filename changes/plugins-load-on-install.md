@@ -1,0 +1,1 @@
+A name added to `plugins` in an ouro-v2 agent's `agent.json` works from the agent's next turn, with no restart, and its skills go when the name is taken out. A plugin the machine has never had downloads in the background, and a failed download is tried again. `list_skills`, `sense_status` and `ouro-v2 doctor` say which plugin is missing and why.

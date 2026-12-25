@@ -11,7 +11,8 @@
 //! Both are at `~/.cache/ouroboros/desk-v2/<commit>/<name>`, Desk's own under `desk`. v1 keeps its
 //! copies beside that folder, in `desk`, and deletes there what no v1 version runs. [`fetch`] gets
 //! the release when a daemon starts, and [`restore`] gets it again when one of Desk's servers
-//! starts and the copy is gone.
+//! starts and the copy is gone. A plugin named later, or one that didn't come, downloads while the
+//! agent works ([`fetch_plugins`]); a file beside it says why it isn't here yet ([`missing`]).
 
 use crate::STATIC_INSTRUCTIONS;
 use crate::hands::mcp_client::{McpEntryTransport, McpServerEntry};
@@ -39,6 +40,11 @@ const USED: &str = ".used";
 /// a week on 2026-12-25 (ouroboros#3618): agents on one machine move to a new build within hours,
 /// and an older daemon whose copy went gets it again. A guess, not measured.
 const KEPT: Duration = Duration::from_secs(7 * 24 * 60 * 60);
+
+/// How long after a plugin's download began, or failed, a running agent tries it again.
+/// plugins-load-on-install chose a minute on 2026-12-25, as long as Node waits
+/// (`ouro-cli::prepare_desk`). A guess, not measured.
+const TRY_AGAIN: Duration = Duration::from_secs(60);
 
 #[derive(Debug, Clone, Deserialize)]
 struct Lock {
@@ -86,19 +92,17 @@ pub fn fetch(home: &Path, desk: bool, plugins: &[String]) -> Result<(), String> 
     fetched
 }
 
-/// Fetches Desk again, with the plugins the agent names, if its copy is gone.
-pub(crate) fn restore(home: &Path, plugins: &[String]) -> Result<(), String> {
+/// Fetches Desk again if its copy is gone.
+pub(crate) fn restore(home: &Path) -> Result<(), String> {
     let lock = lock();
-    restore_from(&url(&lock), &lock, &cache(home), plugins)
+    fetch_from(&url(&lock), &lock, &cache(home))
+        .map_err(|e| format!("cannot fetch Desk {}: {e}", lock.version))
 }
 
-fn restore_from(url: &str, lock: &Lock, cache: &Path, plugins: &[String]) -> Result<(), String> {
-    if holds(&cache.join(&lock.commit).join(SERVER), &lock.tree) {
-        return Ok(());
-    }
-    // Desk works without them, and doctor tells of one that is missing.
-    let _ = fetch_plugins_from(url, lock, cache, plugins);
-    fetch_from(url, lock, cache).map_err(|e| format!("cannot fetch Desk {}: {e}", lock.version))
+/// Fetches the plugins an agent names, unless this machine has them.
+pub(crate) fn fetch_plugins(home: &Path, plugins: &[String]) -> Result<(), String> {
+    let lock = lock();
+    fetch_plugins_from(&url(&lock), &lock, &cache(home), plugins)
 }
 
 fn url(lock: &Lock) -> String {
@@ -176,7 +180,8 @@ fn fetch_into(url: &str, lock: &Lock, scratch: &Path, target: &Path) -> Result<(
     }
 }
 
-/// Fetches the plugins an agent names from the pinned commit, unless this machine has them.
+/// Fetches the plugins an agent names from the pinned commit, unless this machine has them, and
+/// keeps why one didn't come where [`missing`] finds it.
 fn fetch_plugins_from(
     url: &str,
     lock: &Lock,
@@ -185,43 +190,99 @@ fn fetch_plugins_from(
 ) -> Result<(), String> {
     let kept = cache.join(&lock.commit);
     let missing = |name: &&String| is_kebab_name(name) && !kept.join(name).is_dir();
-    if !names.iter().any(|name| missing(&name)) {
+    let names: Vec<&String> = names.iter().filter(missing).collect();
+    if names.is_empty() {
         return Ok(());
     }
     std::fs::create_dir_all(&kept).map_err(|e| format!("{}: {e}", kept.display()))?;
+    // Written first, so a disk that takes no files ends this before the download. Why the last try
+    // failed stays until this one ends.
+    for name in &names {
+        let note = note(&kept, name);
+        let why = std::fs::read_to_string(&note);
+        std::fs::write(&note, why.unwrap_or_else(|_| "it is downloading".into()))
+            .map_err(|e| format!("{}: {e}", note.display()))?;
+    }
     let scratch = scratch(cache);
     let fetched = fetch_pinned_git(url, &lock.commit, &scratch).map_err(|e| e.to_string());
-    let moved = fetched.and_then(|()| {
-        // One the repository lacks doesn't keep the agent from the rest.
-        let mut result = Ok(());
-        for name in names.iter().filter(missing) {
-            let from = scratch.join("plugins").join(name);
-            let to = kept.join(name);
-            if !from.is_dir() {
-                result = Err(format!("{} has no plugin `{name}`", lock.repository));
-            } else if let Err(e) = std::fs::rename(&from, &to)
-                && !to.is_dir()
-            {
-                // Another daemon may have put its own copy there first.
-                result = Err(format!("{}: {e}", to.display()));
-            }
-        }
-        result
-    });
+    let mut result = Ok(());
+    // One the repository lacks doesn't keep the agent from the rest.
+    for name in names {
+        let (from, to) = (scratch.join("plugins").join(name), kept.join(name));
+        let got = fetched.clone().and_then(|()| match from.is_dir() {
+            true => std::fs::rename(&from, &to).map_err(|e| format!("{}: {e}", to.display())),
+            false => Err(not_in_repository(lock, name)),
+        });
+        // Another daemon may have put its own copy there first, or the agent named it twice.
+        let got = if to.is_dir() { Ok(()) } else { got };
+        let _ = match &got {
+            Ok(()) => std::fs::remove_file(note(&kept, name)),
+            Err(why) => std::fs::write(note(&kept, name), why),
+        };
+        result = result.and(got);
+    }
     let _ = std::fs::remove_dir_all(&scratch);
-    moved
+    result
+}
+
+/// Why the plugin `name` isn't in `kept` yet. Its age says when it was last tried.
+fn note(kept: &Path, name: &str) -> PathBuf {
+    kept.join(format!(".{name}.missing"))
+}
+
+fn not_in_repository(lock: &Lock, name: &str) -> String {
+    format!(
+        "{} has no plugin `{name}` at Desk {}: correct the name in `plugins` in agent.json, or take it out",
+        lock.repository, lock.version
+    )
+}
+
+/// Why this machine doesn't have the plugin `name`, or `None` when it does.
+pub(crate) fn missing(home: &Path, name: &str) -> Option<String> {
+    let lock = lock();
+    let kept = cache(home).join(&lock.commit);
+    if !is_kebab_name(name) {
+        return Some(format!(
+            "`{name}` can't be a plugin's name: correct it in `plugins` in agent.json, or take it out"
+        ));
+    }
+    if kept.join(name).is_dir() {
+        return None;
+    }
+    let why = std::fs::read_to_string(note(&kept, name));
+    let why = why.unwrap_or_else(|_| {
+        let kept = kept.display();
+        format!("its download hasn't begun (if it never does, check that {kept} can be written)")
+    });
+    if why == not_in_repository(&lock, name) {
+        return Some(why);
+    }
+    Some(format!(
+        "plugin `{name}` isn't on this machine yet: {why}. The running agent gets it by itself, and its skills work from the first turn after that"
+    ))
+}
+
+/// Whether to fetch the plugin `name` now: it is missing, the repository may have it, and it
+/// wasn't tried in the last [`TRY_AGAIN`].
+pub(crate) fn due(home: &Path, name: &str) -> bool {
+    let lock = lock();
+    let kept = cache(home).join(&lock.commit);
+    if !is_kebab_name(name) || kept.join(name).is_dir() {
+        return false;
+    }
+    let note = note(&kept, name);
+    let tried = std::fs::metadata(&note).and_then(|m| m.modified()).ok();
+    let lately = tried.is_some_and(|at| at.elapsed().is_ok_and(|age| age < TRY_AGAIN));
+    !lately && std::fs::read_to_string(note).ok() != Some(not_in_repository(&lock, name))
 }
 
 /// A plugin the agent names, from the pinned commit, or why it has none.
 pub fn load_named(home: &Path, name: &str) -> Result<Plugin, String> {
+    if let Some(why) = missing(home, name) {
+        return Err(why);
+    }
     let lock = lock();
     let root = cache(home).join(&lock.commit).join(name);
-    if !is_kebab_name(name) || !root.is_dir() {
-        return Err(format!(
-            "plugin `{name}` is not on this machine: check that {} has it at Desk {}, then run `ouro-v2 restart`",
-            lock.repository, lock.version
-        ));
-    }
     let skills = load_skills_dir(&root.join("skills"), &Source::Plugin(name.into()))
         .map_err(|e| format!("plugin `{name}`: {e}"))?;
     Ok(Plugin {
@@ -422,18 +483,22 @@ mod tests {
         fetch_from("/no/such/repo", &pin, &cache).unwrap();
 
         // A plugin beside Desk comes from the same commit, once.
-        let names = ["people-skills".to_string()];
+        let names = ["people-skills".to_string(), "people-skills".to_string()];
         fetch_plugins_from(&url, &pin, &cache, &names).unwrap();
         let kept = cache.join(&pin.commit).join("people-skills");
         assert!(kept.join("skills/listen/SKILL.md").is_file());
         fetch_plugins_from("/no/such/repo", &pin, &cache, &names).unwrap();
         let why = fetch_plugins_from(&url, &pin, &cache, &["no-such".into()]).unwrap_err();
-        assert_eq!(why, "ourostack/desk has no plugin `no-such`");
+        assert_eq!(why, not_in_repository(&pin, "no-such"));
+        assert!(!note(&cache.join(&pin.commit), "people-skills").exists());
+        fetch_plugins_from("/no/such/repo", &pin, &cache, &["later".into()]).unwrap_err();
+        let failed = fs::read_to_string(note(&cache.join(&pin.commit), "later")).unwrap();
+        assert!(failed.contains("`git fetch` failed"), "{failed}");
         assert_eq!(left(), 1);
     }
 
     #[test]
-    fn a_copy_that_went_comes_back_whole_when_both_servers_start_at_once() {
+    fn a_copy_that_went_comes_back_whole_when_two_fetch_it_at_once() {
         let dir = tempfile::tempdir().unwrap();
         let (url, pin) = desk_repo(dir.path());
         let cache = dir.path().join("cache");
@@ -441,7 +506,10 @@ mod tests {
         let release = cache.join(&pin.commit);
         for _ in 0..2 {
             std::thread::scope(|scope| {
-                let start = || restore_from(&url, &pin, &cache, &names);
+                let start = || {
+                    fetch_from(&url, &pin, &cache)
+                        .and_then(|()| fetch_plugins_from(&url, &pin, &cache, &names))
+                };
                 let both = [scope.spawn(start), scope.spawn(start)];
                 assert_eq!(both.map(|start| start.join().unwrap()), [Ok(()), Ok(())]);
             });
@@ -452,11 +520,8 @@ mod tests {
                     .is_file()
             );
             assert_eq!(fs::read_dir(&cache).unwrap().count(), 1);
-            restore_from("/no/such/repo", &pin, &cache, &names).unwrap();
             fs::remove_dir_all(&release).unwrap();
         }
-        let why = restore_from("/no/such/repo", &pin, &cache, &names).unwrap_err();
-        assert!(why.starts_with("cannot fetch Desk 1.0.0: "), "{why}");
     }
 
     #[test]
@@ -523,8 +588,134 @@ mod tests {
         let had = daemon.extensions();
         assert!(had.skills.get("listen").is_some());
         assert_eq!(had.skills.get("mine").unwrap().description, "my own");
-        assert_eq!(had.plugin_diagnostics.len(), 2);
-        assert!(had.plugin_diagnostics[0].contains("`no-such` is not on this machine"));
+        let problems = had.plugin_problems();
+        assert_eq!(problems.len(), 2);
+        assert!(problems[0].contains("`no-such` isn't on this machine yet"));
+        assert!(problems[1].contains("`../desk` can't be a plugin's name"));
+    }
+
+    #[test]
+    fn a_plugin_named_while_the_daemon_runs_loads_from_the_next_turn_and_goes_with_its_name() {
+        let home = home_with_desk();
+        let at = root(home.path()).with_file_name("people-skills");
+        skill(&at.join("skills"), "listen", "from the plugin");
+        let bundle = agent(json!({"name": "a"}));
+        let daemon = Daemon::open(bundle.path()).unwrap();
+        let daemon = daemon.with_desk(Some(home.path().into()));
+        let name = |plugins: serde_json::Value| {
+            let config = json!({"name": "a", "plugins": plugins}).to_string();
+            fs::write(bundle.path().join("agent.json"), config).unwrap();
+            daemon.refresh_bundle();
+        };
+        let has = |skill: &str| daemon.extensions().skills.get(skill).is_some();
+        name(json!(["people-skills"]));
+        assert!(has("listen"));
+        name(json!([]));
+        assert!(!has("listen"));
+        assert!(has("start-task") && has("mine"));
+    }
+
+    #[test]
+    fn a_plugin_this_machine_never_had_downloads_beside_the_turns_and_a_failure_is_told_and_retried()
+     {
+        use std::sync::mpsc::channel;
+        let source = tempfile::tempdir().unwrap();
+        let (url, pin) = desk_repo(source.path());
+        // The repository stands in for the one this build pins.
+        let release = move |home: &Path| cache(home).join(lock().commit);
+        let home = home_with_desk();
+        let bundle = agent(json!({"name": "a"}));
+        let daemon = Daemon::open(bundle.path()).unwrap();
+        let mut daemon = daemon.with_desk(Some(home.path().into()));
+        let (go, wait) = channel::<bool>();
+        let (tell, done) = channel();
+        let (wait, tell) = (std::sync::Mutex::new(wait), std::sync::Mutex::new(tell));
+        daemon.plugin_fetcher = Arc::new(move |home: &Path, names: &[String]| {
+            let online = wait.lock().unwrap().recv().unwrap();
+            let from = if online { &url } else { "/no/such/repo" };
+            let fetched = tempfile::tempdir().unwrap();
+            let got = fetch_plugins_from(from, &pin, fetched.path(), names);
+            fs::create_dir_all(release(home)).unwrap();
+            for entry in fs::read_dir(fetched.path().join(&pin.commit)).unwrap() {
+                let entry = entry.unwrap();
+                fs::rename(entry.path(), release(home).join(entry.file_name())).unwrap();
+            }
+            tell.lock().unwrap().send(()).unwrap();
+            got
+        });
+        let has = || daemon.extensions().skills.get("listen").is_some();
+        let settled = || {
+            done.recv().unwrap();
+            while Arc::strong_count(&daemon.plugin_fetcher) > 1 {
+                std::thread::yield_now();
+            }
+            daemon.refresh_bundle();
+        };
+        let config = json!({"name": "a", "plugins": ["people-skills"]}).to_string();
+        fs::write(bundle.path().join("agent.json"), config).unwrap();
+
+        // The download hasn't ended: turns start all the same, with what they had, and none
+        // starts another.
+        daemon.refresh_bundle();
+        daemon.refresh_bundle();
+        assert!(!has() && daemon.extensions().skills.get("start-task").is_some());
+        assert_eq!(Arc::strong_count(&daemon.plugin_fetcher), 2);
+
+        go.send(false).unwrap();
+        settled();
+        let problems = daemon.extensions().plugin_problems();
+        assert_eq!(problems.len(), 1);
+        assert!(problems[0].contains("`git fetch` failed"), "{problems:?}");
+        let doctor = daemon.doctor();
+        assert_eq!(doctor["plugin_diagnostics"], json!(problems));
+        let named = |d: &serde_json::Value| d["message"] == json!(problems[0]);
+        assert!(doctor["diagnostics"].as_array().unwrap().iter().any(named));
+        assert!(!doctor.to_string().contains("restart"), "{doctor}");
+
+        // Tried again once a while has passed, and not before.
+        assert_eq!(Arc::strong_count(&daemon.plugin_fetcher), 1);
+        let note = note(root(home.path()).parent().unwrap(), "people-skills");
+        let earlier = SystemTime::now() - TRY_AGAIN;
+        fs::File::options()
+            .write(true)
+            .open(&note)
+            .unwrap()
+            .set_modified(earlier)
+            .unwrap();
+        daemon.refresh_bundle();
+        let running = daemon.versions.latest();
+        go.send(true).unwrap();
+        settled();
+        assert!(has());
+        assert!(
+            running.extensions.skills.get("listen").is_none(),
+            "a running turn keeps its own"
+        );
+        assert!(daemon.extensions().plugin_problems().is_empty());
+    }
+
+    #[test]
+    fn a_name_the_repository_lacks_is_told_plainly_and_not_fetched_again() {
+        let home = tempfile::tempdir().unwrap();
+        let kept = cache(home.path()).join(lock().commit);
+        fs::create_dir_all(&kept).unwrap();
+        assert!(due(home.path(), "no-such"));
+        assert!(!due(home.path(), "../desk"));
+        let note = note(&kept, "no-such");
+        fs::write(&note, not_in_repository(&lock(), "no-such")).unwrap();
+        let earlier = SystemTime::now() - TRY_AGAIN * 2;
+        fs::File::options()
+            .write(true)
+            .open(&note)
+            .unwrap()
+            .set_modified(earlier)
+            .unwrap();
+        assert!(!due(home.path(), "no-such"));
+        let why = missing(home.path(), "no-such").unwrap();
+        assert!(
+            why.contains("has no plugin `no-such`") && !why.contains("restart"),
+            "{why}"
+        );
     }
 
     #[test]
