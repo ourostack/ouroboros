@@ -173,6 +173,14 @@ pub(super) struct Approved {
     pub summary: String,
 }
 
+impl Approved {
+    /// The trust its turn goes on with once `answerer` has answered: the asker's, if on record.
+    pub fn trust(&self, answerer: Trust) -> Trust {
+        let asker = self.origin.as_ref().map_or(Trust::Stranger, |o| o.trust);
+        asker.min(answerer)
+    }
+}
+
 /// Durable in-flight marker recorded before `runner.resume` runs for an approval decision.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub(super) struct Resuming {
@@ -489,5 +497,33 @@ impl Decisions<'_> {
             approvals,
             settled: stale.len(),
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_answered_card_goes_on_with_the_trust_on_its_record() {
+        let mut card = Approved {
+            origin: None,
+            session_id: "s".into(),
+            checkpoint_id: "c".into(),
+            digest: "d".into(),
+            approved: true,
+            actor_trust: Trust::Family,
+            summary: "Run it".into(),
+        };
+        assert_eq!(card.trust(Trust::Family), Trust::Stranger);
+        for trust in Trust::ALL {
+            card.origin = Some(ApprovalOrigin {
+                key: "k".into(),
+                friend_id: None,
+                trust,
+            });
+            assert_eq!(card.trust(Trust::Family), trust);
+            assert_eq!(card.trust(Trust::Stranger), Trust::Stranger);
+        }
     }
 }
