@@ -291,6 +291,13 @@ pub(crate) fn resolve_task_trust(task: &ScheduledTask) -> Trust {
     }
 }
 
+/// Whether `task` will still run, in a guest's turn, which can't open the agent's private folders.
+/// The agent's own tasks saved at `friend` before `own` existed do.
+pub(crate) fn will_run_as_guest(task: &ScheduledTask) -> bool {
+    matches!(task.status.as_str(), "active" | "running" | "watching")
+        && resolve_task_trust(task).is_guest()
+}
+
 /// The trust a habit's turn runs with. A bundle habit is the owner's own standing instruction, so
 /// it runs as Family unless it sets `trust` (in the frontmatter of `habits/<id>.md`, or at the top
 /// level of the record) to `friend`, `acquaintance` or `stranger`. No guest begins a habit, so

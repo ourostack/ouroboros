@@ -1735,6 +1735,54 @@ fn the_agent_tunes_its_own_habits_rhythm() {
     assert!(err && raw.contains("needs Family trust"), "{raw}");
 }
 
+/// Such a task still runs, so nothing else tells the agent that it now opens less.
+#[test]
+fn saved_tasks_that_run_as_a_guests_are_shown_and_left_alone() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = make_bundle(dir.path(), "saved", json!({}));
+    let clock = Arc::new(ManualClock::new(1_800_000_000_000));
+    let daemon = Daemon::open(&root).unwrap().with_clock(clock.clone());
+    let daemon = Arc::new(daemon);
+    assert!(daemon.doctor().get("guest_tasks").is_none());
+    let store = daemon.arc_store().unwrap();
+    for (id, trust, status) in [
+        ("old", "friend", "active"),
+        ("own", "own", "active"),
+        ("family", "family", "active"),
+        ("over", "friend", "completed"),
+    ] {
+        let task = serde_json::from_value(json!({
+            "id": id, "title": "Tidy", "prompt": "Tidy up.", "schedule": "1h", "enabled": true,
+            "one_shot": false, "status": status, "trust": trust,
+        }));
+        store.create_scheduled_task(&task.unwrap()).unwrap();
+    }
+    let before = store.list_scheduled_tasks().unwrap();
+    assert_eq!(daemon.doctor()["guest_tasks"], json!(["old"]));
+    // `ouro-v2 doctor` opens the bundle itself and only looks.
+    let looking = Daemon::open(&root).unwrap();
+    assert_eq!(looking.doctor()["guest_tasks"], json!(["old"]));
+    for (trust, input, marked) in [
+        (Trust::Own, "{}", vec!["old"]),
+        (Trust::Own, r#"{"id":"own"}"#, vec![]),
+        (Trust::Own, r#"{"id":"old"}"#, vec!["old"]),
+        (Trust::Friend, "{}", vec![]),
+        (Trust::Friend, r#"{"id":"old"}"#, vec![]),
+    ] {
+        clock.advance(1);
+        let mut turn = TurnRequest::new("owner", &format!("/tool list_scheduled_tasks {input}"));
+        turn.trust = trust;
+        daemon.run_turn(&turn, &SyntheticModel).unwrap();
+        let (raw, _) = last_tool_result_for_session(&root, "owner");
+        let listed: Value = serde_json::from_str(&raw).unwrap();
+        let tasks = listed["scheduled_tasks"].as_array().unwrap().iter();
+        let guests = tasks.filter(|t| t["runs_as"].is_string());
+        let guests: Vec<_> = guests.map(|t| t["id"].as_str().unwrap()).collect();
+        assert_eq!(guests, marked, "{raw}");
+    }
+    assert_eq!(store.list_scheduled_tasks().unwrap(), before);
+}
+
 #[test]
 fn hundreds_of_finished_tasks_are_counted_and_each_is_found_by_its_id() {
     let dir = tempfile::tempdir().unwrap();

@@ -6,7 +6,7 @@
 use crate::hands::tools::{CopiesSlot, others};
 use crate::heart::copies::{For, Place, Watch, home_name, machines};
 use crate::heart::monitors;
-use crate::heart::scheduler::resolve_habit_trust;
+use crate::heart::scheduler::{resolve_habit_trust, will_run_as_guest};
 use ouro_arc::{
     ArcStore, CronExpr, HabitReceipt, JobMonitor, KIND_HABITS, ScheduleExpr, ScheduledTask, WakeOn,
     extract_habit_status, format_iso8601_utc, parse_interval_ms, parse_iso8601_utc_ms,
@@ -462,9 +462,16 @@ impl ScheduleTools {
                 }
                 continue;
             }
+            let runs_as = (is_active && !ctx.trust.is_guest() && will_run_as_guest(&task)).then_some(
+                "a guest's turn, which can't open your private folders; if you made this for yourself (`id` shows the session it came from), schedule it again here, then cancel this one",
+            );
             if asked.is_none() {
                 let (machine, watch) = (machine.as_deref(), monitor.as_ref());
-                scheduled_tasks.push(self.brief_task(&task, status, machine, watch));
+                let mut brief = self.brief_task(&task, status, machine, watch);
+                if let Some(how) = runs_as {
+                    brief["runs_as"] = json!(how);
+                }
+                scheduled_tasks.push(brief);
                 continue;
             }
             let last_receipt = self.store.latest_habit_receipt(&task.id).ok().flatten();
@@ -483,6 +490,7 @@ impl ScheduleTools {
                 "target_sense": task.target_sense,
                 "target_conversation_id": task.target_conversation_id,
                 "created_by_session": task.created_by_session,
+                "runs_as": runs_as,
                 "machine": machine,
                 "last_receipt": last_receipt,
                 "watch": monitor.map(|m| {
