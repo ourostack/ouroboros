@@ -294,7 +294,7 @@ function runPackageE2ESuite(input, deps = defaultDeps()) {
       tarballPath: input.tarballPath,
       binName: "ouro",
       args: ["help"],
-      expectOutput: "Set up providers, portable integrations, and local senses from one guided screen",
+      expectOutput: "Set up how an agent is reached",
     }, deps),
     runLocalTarballSemanticOwnershipSmoke({
       tarballPath: input.tarballPath,
