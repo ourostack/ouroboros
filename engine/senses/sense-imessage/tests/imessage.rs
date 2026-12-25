@@ -1351,14 +1351,43 @@ fn imessage_attachments_stage_with_magic_mime_and_deliver_or_note_outbound() {
             },
         ],
     };
-    assert!(host.push(method::OUTBOUND, &out, Some(401)));
-    assert!(matches!(
-        host.recv(Duration::from_secs(2)),
+    assert!(
+        host.push(method::OUTBOUND, &out, Some(401)),
+        "could not send outbound attachment request 401"
+    );
+    // #3660 (2026-12-25): a 2.25 s delay in the stub upload exceeded the old 2 s wait.
+    // Use the roundtrip test's 10 s bound, still requiring the very next frame to be the receipt.
+    let wait = Duration::from_secs(10);
+    let started = std::time::Instant::now();
+    match host.recv(wait) {
         Some(Frame::Response {
             id: 401,
-            outcome: Ok(_)
-        })
-    ));
+            outcome: Ok(_),
+        }) => {}
+        Some(Frame::Response {
+            id,
+            outcome: Err(error),
+        }) => panic!(
+            "expected attachment success 401, got RPC error {} for {id}",
+            error.code
+        ),
+        Some(Frame::Response { id, outcome: Ok(_) }) => {
+            panic!("expected attachment success 401, got success for {id}")
+        }
+        Some(Frame::Request { id, .. }) => {
+            panic!("expected attachment success 401, got request {id}")
+        }
+        Some(Frame::Notification { method: name, .. }) if name == method::HEALTH => {
+            panic!("expected attachment success 401, got a heartbeat")
+        }
+        Some(Frame::Notification { .. }) => {
+            panic!("expected attachment success 401, got a notification")
+        }
+        None => panic!(
+            "no frame for attachment request 401 after {:?} (timeout {wait:?} or channel closed)",
+            started.elapsed()
+        ),
+    }
     let recorded = seen.lock().unwrap();
     assert!(
         recorded
@@ -1370,9 +1399,10 @@ fn imessage_attachments_stage_with_magic_mime_and_deliver_or_note_outbound() {
         recorded
             .iter()
             .any(|(u, b)| u.starts_with("/api/v1/message/text")
+                && b.contains("Here is the chart")
                 && b.contains("brief.pdf")
                 && b.contains("not delivered")),
-        "unbacked attachment must be noted, not silently dropped"
+        "the original message must include the missing attachment notice"
     );
 
     sense.stop();

@@ -592,7 +592,9 @@ describe("owner notices", () => {
 })
 
 describe("fix round 1", () => {
-  it("a global merge.autoStash=true has no effect", async () => {
+  // #3660 (2026-12-25): local timings put most of the cost in staging and unstaging
+  // 50 MiB on pull two. Allow twice the 7.45 s CI run for this case alone.
+  it("a global merge.autoStash=true has no effect", { timeout: 15_000 }, async () => {
     const { bundle, owner } = bundleWithRemote()
     ownerPush(owner, "big.jsonl", "{}\n")
     expect(await preTurnPull(bundle, CONFIG)).toEqual({ ok: true })
@@ -605,7 +607,9 @@ describe("fix round 1", () => {
     const result = await preTurnPull(bundle, CONFIG)
     expect(result.ok).toBe(false)
     expect(result.error).toContain("would be overwritten")
+    expect(pending(bundle)).toMatchObject({ error: result.error })
     expect(git(bundle, ["stash", "list"])).toBe("")
+    expect(fs.existsSync(path.join(bundle, ".git", "MERGE_AUTOSTASH"))).toBe(false)
     expect(fs.statSync(path.join(bundle, "big.jsonl")).size).toBe(SYNC_FILE_SIZE_LIMIT_BYTES + 1)
   })
 
