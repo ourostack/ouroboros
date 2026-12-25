@@ -802,6 +802,26 @@ describe("send_message tool", () => {
     expect(fs.writeFileSync).not.toHaveBeenCalled()
   })
 
+  it.each([
+    ["already_sent", "these exact words went to them in the last 15 minutes", "blocked", "repeated"],
+    ["duplicate", "so nothing was sent this time and they may not have it; word it differently", "blocked", "withheld"],
+    ["backoff", "it reads as a quota, timeout or missing-file error", "blocked", "withheld"],
+    ["paused", "they paused notices, so nothing was sent now", "queued", "paused"],
+  ])("says nothing was sent when Teams kept the message back as %s", async (suppressed, detail, recorded, rawStatus) => {
+    const recordSurfaceAttempt = vi.fn()
+    const { baseToolDefinitions } = await import("../../repertoire/tools-base")
+    const tool = baseToolDefinitions.find(d => d.tool.function.name === "send_message")!
+    mockSendProactiveTeamsMessageToSession.mockResolvedValue({ delivered: true, suppressed })
+
+    const result = await tool.handler({ friendId: "friend-uuid-4", channel: "teams", key: "target-thread", content: "Build 41 finished" }, makeTrustedTeamsTurnContext({ habitSession: { recordSurfaceAttempt } as any }))
+    expect(recordSurfaceAttempt).toHaveBeenCalledWith(expect.objectContaining({ result: recorded, rawStatus }))
+
+    expect(result).toContain("not sent now")
+    expect(result).toContain(detail)
+    expect(result).not.toContain("delivered now")
+    expect(fs.writeFileSync).not.toHaveBeenCalled()
+  })
+
   it("reports a blocked result when teams cannot resolve a routable target", async () => {
     const { baseToolDefinitions } = await import("../../repertoire/tools-base")
     const tool = baseToolDefinitions.find(d => d.tool.function.name === "send_message")!

@@ -180,7 +180,7 @@ export async function sendTeamsOffTurn(request: OffTurnTeamsSend, deps: OffTurnT
       message: "the same Teams message went to this friend moments ago; not sending it twice",
       meta: { friendId: request.friendId },
     })
-    return { delivered: true }
+    return { delivered: true, suppressed: "already_sent" }
   }
   const route = await offTurnTeamsRoute({ ...deps, friendId: request.friendId })
   if (route?.kind === "elsewhere") {
@@ -200,7 +200,7 @@ export async function sendTeamsOffTurn(request: OffTurnTeamsSend, deps: OffTurnT
     deliveryId: `off-turn:${repeatKey}`,
     origin: request.origin,
   }, { botApi, agentRoot: deps.agentRoot })
-  if (result.delivered) {
+  if (result.delivered && !result.suppressed) {
     ledger[repeatKey] = now
     writeLedger(deps.agentRoot, ledger)
   }

@@ -2205,6 +2205,15 @@ describe("Telegram sense", () => {
     expect(readObligation(f.agentRoot, obligation.id)?.status).toBe("fulfilled")
   })
 
+  it("says nothing was sent when the same words already went to the chat, and sends other words", async () => {
+    const f = fixture({ authorizeEffect: vi.fn(async () => ({ allowed: true, receiptId: "request-return", expiresAt: new Date(Date.now() + 60_000).toISOString(), transport: { chatId: "888" } })) })
+    const send = (content: string) => f.app.sendAwaitFollowUp({ friendId: "sibling", channel: "telegram", key: "telegram:777:888", requestId: "send-message", content, intent: "generic_outreach" })
+    expect(await send("On my way.")).toEqual({ status: "delivered_now", detail: "sent to the exact request-bound Telegram chat" })
+    expect(await send("On my way.")).toMatchObject({ status: "delivered_now", notSent: "repeated", detail: expect.stringMatching(/^these exact words already went to this chat \(\d{4}-.+\), so nothing was sent this time; word it differently to send it$/u) })
+    expect(f.api.request.mock.calls.filter(([method]: string[]) => method === "sendMessage")).toHaveLength(1)
+    expect(await send("On my way now.")).not.toHaveProperty("notSent")
+  })
+
   it("keeps a request obligation pending when its exact Telegram return is not accepted and recorded", async () => {
     const api = { request: vi.fn(async () => { throw new Error("Telegram unavailable") }), stop: vi.fn() }
     const f = fixture({ api, authorizeEffect: vi.fn(async () => ({ allowed: true, receiptId: "request-return", expiresAt: new Date(Date.now() + 60_000).toISOString(), transport: { chatId: "888" } })) })

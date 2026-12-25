@@ -23,16 +23,21 @@ export interface CrossChatDeliveryRequest {
   }
 }
 
+/** Settled, but nothing was sent this time: this chat already has the words, a guard kept them back, or they wait while notices are paused. `detail` says why. */
+export type CrossChatNotSent = "repeated" | "withheld" | "paused"
+
 export interface CrossChatDeliveryResult {
   status: "delivered_now" | "queued_for_later" | "blocked" | "failed"
   detail: string
   rawStatus?: CrossChatDirectDeliveryResult["status"] | "queued_for_later"
+  notSent?: CrossChatNotSent
 }
 
 export interface CrossChatDirectDeliveryResult {
   /** "forwarded": handed to the machine that runs the channel, which sends it; nothing is queued here. */
   status: "delivered_now" | "unavailable" | "blocked" | "failed" | "forwarded"
   detail: string
+  notSent?: CrossChatNotSent
 }
 
 export interface CrossChatDeliveryDeps {
@@ -138,6 +143,7 @@ export async function deliverCrossChatMessage(
       const result = {
         status: direct.status,
         detail: direct.detail,
+        ...(direct.notSent ? { notSent: direct.notSent } : {}),
       } satisfies CrossChatDeliveryResult
       emitNervesEvent({
         level: result.status === "failed" ? "error" : result.status === "blocked" ? "warn" : "info",

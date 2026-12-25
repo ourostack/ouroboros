@@ -227,11 +227,18 @@ describe("sendTeamsOffTurn", () => {
 
   it("does not send the same text twice inside the window, and does after it", async () => {
     await sendTeamsOffTurn(request, { agentRoot, now: () => 1_000 })
-    expect(await sendTeamsOffTurn(request, { agentRoot, now: () => 1_000 + OFF_TURN_REPEAT_WINDOW_MS - 1 })).toEqual({ delivered: true })
+    expect(await sendTeamsOffTurn(request, { agentRoot, now: () => 1_000 + OFF_TURN_REPEAT_WINDOW_MS - 1 })).toEqual({ delivered: true, suppressed: "already_sent" })
     expect(mocks.teamsSend).toHaveBeenCalledTimes(1)
     expect(mocks.events.some((e) => e.event === "senses.teams_off_turn_repeat_skipped")).toBe(true)
     await sendTeamsOffTurn(request, { agentRoot, now: () => 1_000 + OFF_TURN_REPEAT_WINDOW_MS })
     expect(mocks.teamsSend).toHaveBeenCalledTimes(2)
+  })
+
+  it("does not remember a message the notice guard kept back as sent", async () => {
+    const send = vi.fn().mockResolvedValueOnce({ delivered: true, suppressed: "backoff" }).mockResolvedValueOnce({ delivered: true })
+    expect(await sendTeamsOffTurn(request, { agentRoot, send, now: () => 1_000 })).toEqual({ delivered: true, suppressed: "backoff" })
+    expect(await sendTeamsOffTurn(request, { agentRoot, send, now: () => 1_001 })).toEqual({ delivered: true })
+    expect(send).toHaveBeenCalledTimes(2)
   })
 
   it("sends different text to the same friend", async () => {

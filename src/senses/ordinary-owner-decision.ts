@@ -26,7 +26,7 @@ export interface OrdinaryOwnerDecisionDeps {
   agentName: string
   agentRoot: string
   listFriends: () => Promise<FriendRecord[]>
-  route: (friendId: string, content: string) => Promise<{ status: "delivered" | "forwarded" | "unconfirmed" | "queued" | "deferred" | "failed"; detail?: string }>
+  route: (friendId: string, content: string) => Promise<{ status: "delivered" | "forwarded" | "repeated" | "withheld" | "unconfirmed" | "queued" | "deferred" | "failed"; detail?: string }>
   ownerUsername?: string | null
 }
 
@@ -79,9 +79,9 @@ export async function deliverOrdinaryOwnerDecision(deps: OrdinaryOwnerDecisionDe
   if (!owner) throw new Error("this agent has no single owner to tell: no active family friend is this machine's user, and it has more or fewer than one family friend")
   const effectKey = `ordinary-owner:${crypto.createHash("sha256").update(eventKey(input)).digest("hex").slice(0, 32)}`
   const routed = await deps.route(owner.id, input.text)
-  if (routed.status === "failed") throw new Error(`the owner message could not be delivered${routed.detail ? `: ${routed.detail}` : ""}`)
+  if (routed.status === "failed" || routed.status === "withheld") throw new Error(`the owner message could not be delivered${routed.detail ? `: ${routed.detail}` : ""}`)
 
-  const role = routed.status === "deferred" ? "saved" : "sent"
+  const role = routed.status === "deferred" || routed.status === "queued" ? "saved" : "sent"
   ledger[eventKey(input)] = { effectKey, role }
   for (const related of input.relatedEvents) ledger[eventKey(related)] ??= { effectKey, role: "covered" }
   writeLedger(deps.agentRoot, ledger)
@@ -91,5 +91,5 @@ export async function deliverOrdinaryOwnerDecision(deps: OrdinaryOwnerDecisionDe
     message: "external-event owner message sent through the agent's own senses",
     meta: { agentName: deps.agentName, source: input.source, eventId: input.eventId, ownerId: owner.id, route: routed.status, related: input.relatedEvents.length },
   })
-  return { status: role, effectKey }
+  return { status: routed.status === "repeated" ? "already_sent" : role, effectKey }
 }

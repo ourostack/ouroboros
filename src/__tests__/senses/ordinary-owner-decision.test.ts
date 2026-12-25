@@ -50,7 +50,7 @@ describe("deliverOrdinaryOwnerDecision", () => {
       agentName: "plainagent",
       agentRoot,
       listFriends: async () => [friend("ari", { externalIds: local("ari") })],
-      route: vi.fn(async () => ({ status: "queued" as const, detail: "for next interaction via teams" })),
+      route: vi.fn(async () => ({ status: "delivered" as const, detail: "sent to Teams now" })),
       ownerUsername: "ari",
       ...overrides,
     }
@@ -78,6 +78,13 @@ describe("deliverOrdinaryOwnerDecision", () => {
     await expect(deliverOrdinaryOwnerDecision(deps(root, { route: async () => ({ status: "failed" }) }), input)).rejects.toThrow(/^the owner message could not be delivered$/u)
     await expect(deliverOrdinaryOwnerDecision(deps(root, { route: async () => ({ status: "failed", detail: "Teams is down" }) }), input)).rejects.toThrow("the owner message could not be delivered: Teams is down")
     expect(fs.existsSync(path.join(root, "state", "external-events", "ordinary-owner-messages.json"))).toBe(false)
+  })
+
+  it("says what became of a message that was not sent this time", async () => {
+    const route = (status: "queued" | "repeated" | "withheld") => ({ route: async () => ({ status, detail: "word it differently to send it" }) })
+    expect((await deliverOrdinaryOwnerDecision(deps(tempRoot(), route("queued")), input)).status).toBe("saved")
+    expect((await deliverOrdinaryOwnerDecision(deps(tempRoot(), route("repeated")), input)).status).toBe("already_sent")
+    await expect(deliverOrdinaryOwnerDecision(deps(tempRoot(), route("withheld")), input)).rejects.toThrow("could not be delivered: word it differently to send it")
   })
 
   it("treats an unreadable or malformed ledger as empty", async () => {

@@ -798,13 +798,16 @@ export function unsentSurfaceResult(records: TurnToolRecord[]): string | null {
 }
 
 /**
- * The ACT: lines of this turn's shell results that no later send reached (or queued for) anyone after. A habit's scan prints them
- * for work it did or found that a person must hear about, so rest says once that nobody was told.
+ * The ACT: lines of this turn's shell results with no later send that reached someone, was queued, or was kept back (its
+ * reply already said so). A habit's scan prints them for work it did or found that a person must hear about, so rest says once that nobody was told.
  */
 export function unansweredActLines(records: TurnToolRecord[]): string | null {
   let lines: string[] = []
   for (const record of records) {
-    if (reachedSurfaceFriend(record) || (record.name === "send_message" && /^queued for later$/mu.test(record.result))) lines = []
+    const answered = reachedSurfaceFriend(record)
+      || (record.name === "send_message" && /^(?:queued for later|not sent now)$/mu.test(record.result))
+      || (record.name === "surface" && /^(?:repeated|withheld|queued)\b/u.test(record.result))
+    if (answered) lines = []
     else if (record.name === "shell") lines.push(...record.result.split("\n").map((line) => line.trim()).filter((line) => line.startsWith("ACT:")))
   }
   return lines.length > 0 ? lines.join("\n") : null
@@ -2698,7 +2701,7 @@ async function runCountedTurn(
           callbacks.onClearText?.();
           const retryableHistoricalTools = [...forcedHistoricalToolNames]
           if (historicalToolFailureRetries >= NO_TOOL_CALL_MAX_RETRIES) {
-            const blockedAnswer = "I could not finish the change that failed earlier: I didn't manage to try it again this time, so it is not done."
+            const blockedAnswer = "I stopped without confirming the change that failed earlier, so it may not be done."
             emitNervesEvent({
               level: "warn",
               component: "engine",
@@ -2781,7 +2784,7 @@ async function runCountedTurn(
             continue;
           }
 
-          const blockedAnswer = "I could not start the private pass. No private-attention packet was created, so no return work was queued.";
+          const blockedAnswer = "I haven't started separate work on this, so don't expect a follow-up from this message.";
           emitNervesEvent({
             level: "error",
             component: "engine",
