@@ -342,6 +342,12 @@ fn every_standard_command_emits_valid_single_line_ax_outcome() {
     assert_eq!(sen.exit, EXIT_DONE);
     let v = assert_valid_ax_outcome(&sen);
     assert_eq!(v["data"]["paused"], false);
+    let listed = call(&["senses", "--bundle", b]).stdout;
+    for sense in v["data"]["senses"].as_array().unwrap() {
+        let state = sense["status"].as_str().unwrap();
+        assert!(listed.contains(state), "{listed}");
+    }
+    assert!(listed.contains("the notices it sends are on"), "{listed}");
 
     let paused = call(&["senses", "--bundle", b, "--pause", "--json"]);
     assert_eq!(paused.exit, EXIT_DONE);

@@ -324,11 +324,11 @@ describe("ouro status", () => {
     v2Agent("ada", "live")
     v2Agent("bea", "stopped")
     v2Agent("cy", "cloned")
-    const { deps } = cli({ "status ada": ok("agent ada: ready (daemon up)\nlanes: fine\n"), "status bea": ok("agent bea: ready\nlanes: fine\n") })
+    const { deps } = cli({ "status ada": ok("agent ada: ready (daemon up)\nlanes: red; `ouro-v2 doctor --agent ada` says how to repair it\n"), "status bea": ok("agent bea: ready\nlanes: fine\n") })
     const text = await runOuroCli(["status"], deps)
     expect(text).toContain([
       "agent ada: ready (daemon up)",
-      "lanes: fine",
+      "lanes: red; `ouro doctor --agent ada` says how to repair it",
       "bea: stopped. Start it: ouro up --agent bea",
       "lanes: fine",
       "cy: hasn't run on this machine. Start it here: ouro up --agent cy",
@@ -410,6 +410,7 @@ describe("ouro doctor", () => {
       { area: "lanes", ok: true, says: "both answer", fix: null },
       { area: "vault", ok: false, says: "locked", fix: "ouro vault unlock" },
       { area: "disk", ok: false, says: "full" },
+      { area: "build", ok: false, says: "older", fix: "run `ouro-v2 restart`" },
     ] } }),
     stderr: "",
   }
@@ -432,6 +433,7 @@ describe("ouro doctor", () => {
       { label: "lanes", status: "pass", detail: "both answer" },
       { label: "vault", status: "fail", detail: "locked. Fix: ouro vault unlock" },
       { label: "disk", status: "fail", detail: "full" },
+      { label: "build", status: "fail", detail: "older. Fix: run `ouro restart --agent ada`" },
     ])
     expect(result.categories[2]!.checks[0]).toMatchObject({ status: "fail", detail: expect.stringContaining("whether bea runs is unknown") })
     expect(result.categories[3]!.checks[0]).toMatchObject({ status: "pass", label: expect.stringContaining("hasn't run on this machine") })

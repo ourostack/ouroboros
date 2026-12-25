@@ -348,7 +348,7 @@ export function usage(): string {
     "  ouro vault ops porkbun status [--agent <name>] [--account <account>]",
     "  ouro dns backup|plan|apply|verify|rollback|certificate [--agent <name>] --binding <path> [--output <path>] [--backup <path>] [--yes]",
     "  ouro chat <agent>",
-    "  ouro msg --to <agent> [--session <id>] [--task <ref>] <message>",
+    "  ouro msg --to <agent> --why <reason> [--session <id>] [--task <ref>] <message>",
     "  ouro event submit [--agent <agent>] --source <source> --type <event-type> --id <provider-id> [--summary <text>] [--evidence <path>] [--payload <path>] [--priority <high|normal|low>] [--no-wake]",
     "  ouro event repair --manifest <path>",
     "  ouro poke <agent> --task <task-id>",

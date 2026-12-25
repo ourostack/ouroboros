@@ -14,6 +14,8 @@ export interface CommandHelp {
   usage: string
   example?: string
   subcommands?: string[]
+  /** What each subcommand is for, where its name doesn't say. */
+  subcommandsDo?: Readonly<Record<string, string>>
   hidden?: boolean
 }
 
@@ -187,8 +189,8 @@ export const COMMAND_REGISTRY: Record<string, CommandHelp & { category: CommandC
   msg: {
     category: "Chat",
     description: "Send a single message to an agent, and print its reply when it runs on ouro-v2",
-    usage: "ouro msg --to <agent> [--session <id>] [--task <ref>] <message>",
-    example: "ouro msg --to ouroboros hello there",
+    usage: "ouro msg --to <agent> --why <reason> [--session <id>] [--task <ref>] <message>",
+    example: 'ouro msg --to ouroboros --why "Sam asked me to say hello" hello there',
   },
   event: {
     category: "Tasks",
@@ -272,7 +274,7 @@ export const COMMAND_REGISTRY: Record<string, CommandHelp & { category: CommandC
   friend: {
     category: "Friends",
     description: "Manage agent friends and identity links",
-    usage: "ouro friend <subcommand> [--agent <name>]  (link --channel <channel> issues a one-time code; merge/dedupe preview unless --apply)",
+    usage: "ouro friend <subcommand> [--agent <name>]  (link <agent> --friend <id> --provider <imessage-handle|aad|email-address|telegram-user|a2a-agent> --external-id <their phone number, address or id> says who someone is on a channel; link --channel <channel> issues a one-time code; merge/dedupe preview unless --apply)",
     example: "ouro friend link --agent ouroboros --channel teams",
     subcommands: ["list", "show", "create", "update", "link", "unlink", "merge", "dedupe"],
   },
@@ -291,17 +293,30 @@ export const COMMAND_REGISTRY: Record<string, CommandHelp & { category: CommandC
   },
   account: {
     category: "Auth",
-    description: "Ensure the agent's vault-backed work substrate account, including Mailroom setup",
+    description: "Give the agent its email address, as ouro connect mail does",
     usage: "ouro account ensure [--agent <name>]",
     example: "ouro account ensure --agent <agent>",
     subcommands: ["ensure"],
   },
   connect: {
     category: "Auth",
-    description: "Set up providers, portable integrations, and local senses from one guided screen",
+    description: "Set up how an agent is reached (texts, phone calls, email, Teams) and the models and services it uses, from one guided screen",
     usage: "ouro connect [providers|search|perplexity|embeddings|teams|imessage|mail|voice|a2a|telegram|workbench] [--agent <name>]",
-    example: "ouro connect",
+    example: "ouro connect imessage --agent ouroboros",
     subcommands: ["providers", "search", "perplexity", "embeddings", "teams", "imessage", "mail", "voice", "a2a", "telegram", "workbench"],
+    subcommandsDo: {
+      providers: "the models it thinks with",
+      search: "searching the web",
+      perplexity: "searching the web with a Perplexity key",
+      embeddings: "finding notes by meaning",
+      teams: "chat in Microsoft Teams",
+      imessage: "text messages",
+      mail: "an email address of its own",
+      voice: "phone calls",
+      a2a: "messages from other agents",
+      telegram: "a Telegram bot",
+      workbench: "Ouro Workbench on this machine",
+    },
   },
   a2a: {
     category: "Friends",
@@ -312,7 +327,7 @@ export const COMMAND_REGISTRY: Record<string, CommandHelp & { category: CommandC
   },
   mail: {
     category: "Auth",
-    description: "Repair hosted Mailroom indexes, the local search cache, or stray raw mail",
+    description: "Repair hosted Mailroom indexes, the local search cache, or stray raw mail. To give an agent an email address, run ouro connect mail",
     usage: "ouro mail <backfill-indexes|sync-cache|sweep-orphans> [--agent <name>]",
     example: "ouro mail sync-cache --agent <agent>",
     subcommands: ["backfill-indexes", "sync-cache", "sweep-orphans"],
@@ -1000,7 +1015,8 @@ export function getCommandHelp(name: string): string | null {
     lines.push("")
     lines.push("Subcommands:")
     for (const sub of entry.subcommands) {
-      lines.push(`  ${sub}`)
+      const does = entry.subcommandsDo?.[sub]
+      lines.push(does ? `  ${sub.padEnd(12)}${does}` : `  ${sub}`)
     }
   }
 

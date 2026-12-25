@@ -461,6 +461,9 @@ const READ_KEYS: &[&str] = &[
     "integrations",
     "smtp",
     "origins",
+    // `ouro` writes these two when it makes an agent, and reads them.
+    "version",
+    "enabled",
 ];
 /// Keys read inside `context`.
 const CONTEXT_KEYS: &[&str] = &[
