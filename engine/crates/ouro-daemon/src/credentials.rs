@@ -749,8 +749,6 @@ struct Refusal {
     why: String,
     since_ms: u64,
     last_ms: u64,
-    /// The provider didn't take the credential at all, as opposed to giving it no access.
-    signed_out: bool,
     /// Only listings were refused, so one that works ends it. A model's refusal ends when a model
     /// answers.
     of_listings: bool,
@@ -771,7 +769,6 @@ impl Standing {
             why: error.to_string(),
             since_ms: since.unwrap_or(now_ms),
             last_ms: now_ms,
-            signed_out: matches!(error, ModelError::SignInRefused { .. }),
             of_listings,
         });
         since.is_none()
@@ -945,7 +942,8 @@ impl CredentialManager {
                         "refused": refused.map(|refusal| json!({
                             "why": self.redact(&refusal.why),
                             "for_ms": ago(refusal.since_ms),
-                            "signed_out": refusal.signed_out,
+                            "last_ms_ago": ago(refusal.last_ms),
+                            "of_listings": refusal.of_listings,
                         })),
                     })
                 })

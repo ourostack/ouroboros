@@ -220,8 +220,8 @@ impl SignedIn<ProviderSettings> {
     }
 
     /// Asks `list` with both sign-ins, when the agent holds two: the credential manager then knows
-    /// how each was taken. Returns what kind of token each is and, for one that gave no answer
-    /// either way, why.
+    /// how each was taken. Returns what kind of token each is, whether the second is the first one
+    /// again and, for one that gave no answer either way, why.
     pub(crate) fn check_both(
         &self,
         list: impl Fn(&ProviderSettings) -> std::result::Result<(), ModelError>,
@@ -237,7 +237,13 @@ impl SignedIn<ProviderSettings> {
         };
         // Whether there is a second is unknown when the store can't be read, and custody says so.
         let second = self.look_up_second().ok()??;
-        Some(vec![check(&self.first), check(&second)])
+        let mut both = vec![check(&self.first), check(&second)];
+        let token = |held: &Held<ProviderSettings>| match &held.with {
+            ProviderSettings::Copilot(config) => Some(config.credential_token().to_string()),
+            _ => None,
+        };
+        both[1]["same_token"] = json!(token(&self.first) == token(&second));
+        Some(both)
     }
 }
 
