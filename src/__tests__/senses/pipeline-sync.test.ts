@@ -235,7 +235,7 @@ function makeInput(overrides: Partial<InboundTurnInput> = {}): InboundTurnInput 
 
 // ── Tests ────────────────────────────────────────────────────────
 
-import { baseToolDefinitions, editFileReadTracker } from "../../repertoire/tools-base"
+import { baseToolDefinitions } from "../../repertoire/tools-base"
 import type { PostTurnPushResult, SyncResult } from "../../heart/sync"
 
 describe("post-turn sync in the turn pipeline", () => {
@@ -339,7 +339,6 @@ describe("post-turn push against real git", () => {
     process.env.HOME = path.join(root, "empty-home")
     fs.mkdirSync(process.env.HOME)
     process.env.GIT_CONFIG_NOSYSTEM = "1"
-    editFileReadTracker.clear()
   })
 
   afterEach(() => {
@@ -347,7 +346,6 @@ describe("post-turn push against real git", () => {
     else process.env.HOME = savedHome
     if (savedNoSystem === undefined) delete process.env.GIT_CONFIG_NOSYSTEM
     else process.env.GIT_CONFIG_NOSYSTEM = savedNoSystem
-    editFileReadTracker.clear()
     fs.rmSync(root, { recursive: true, force: true })
   })
 
@@ -388,7 +386,6 @@ describe("post-turn push against real git", () => {
 
     // The next turn edits a file while that push is still in flight.
     const notes = path.join(agent, "notes.md")
-    editFileReadTracker.add(notes)
     const editFile = baseToolDefinitions.find((d) => d.tool.function.name === "edit_file")!.handler
     await editFile({ path: notes, old_string: "line two\n", new_string: "line two, edited\nan added line\n" }, { agentRoot: agent } as never)
     const edited = "line one\nline two, edited\nan added line\nline three\n"

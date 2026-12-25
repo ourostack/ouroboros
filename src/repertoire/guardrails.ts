@@ -9,7 +9,6 @@ import { getRepoRoot } from "../heart/identity"
 import { syncSecretDir } from "../heart/sync"
 
 export interface GuardContext {
-  readPaths: ReadonlySet<string>
   trustLevel?: TrustLevel
   agentRoot?: string
   friendId?: string
@@ -31,8 +30,6 @@ const allow: GuardResult = { allowed: true }
 // --- reason templates ---
 // Structural reasons (always-on, apply to everyone)
 const REASONS = {
-  readBeforeEdit: "i need to read that file first before i can edit it.",
-  readBeforeOverwrite: "i need to read that file first before i can overwrite it.",
   protectedPath: "that path is protected — i can read it but not modify it.",
   unresolvedCwd: "this call names a cwd, but no home is known to resolve it from; pass an absolute path instead.",
   unreadablePath: "that path is protected — i can't read it.",

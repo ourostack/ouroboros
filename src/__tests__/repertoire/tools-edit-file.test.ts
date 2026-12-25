@@ -2,7 +2,7 @@ import { describe, it, expect, beforeEach, afterEach } from "vitest"
 import * as fs from "node:fs"
 import * as os from "node:os"
 import * as path from "node:path"
-import { baseToolDefinitions, editFileReadTracker } from "../../repertoire/tools-base"
+import { baseToolDefinitions } from "../../repertoire/tools-base"
 import { getToolsForChannel } from "../../repertoire/tools"
 import { getChannelCapabilities } from "@ouro.bot/friends"
 import { makeOversizedAgentContent } from "../helpers/content-cap"
@@ -12,7 +12,6 @@ describe("edit_file tool", () => {
 
   beforeEach(() => {
     tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "edit-file-test-"))
-    editFileReadTracker.clear()
   })
 
   afterEach(() => {
@@ -22,12 +21,6 @@ describe("edit_file tool", () => {
   function getEditFileHandler() {
     const def = baseToolDefinitions.find((d) => d.tool.function.name === "edit_file")
     if (!def) throw new Error("edit_file tool not found in baseToolDefinitions")
-    return def.handler
-  }
-
-  function getReadFileHandler() {
-    const def = baseToolDefinitions.find((d) => d.tool.function.name === "read_file")
-    if (!def) throw new Error("read_file tool not found in baseToolDefinitions")
     return def.handler
   }
 
@@ -47,34 +40,28 @@ describe("edit_file tool", () => {
     expect(params.required).toEqual(expect.arrayContaining(["path", "old_string", "new_string"]))
   })
 
-  // --- Must-read-first guard ---
-
-  it("fails with clear error if file not previously read via read_file", async () => {
+  it("edits a file it was never shown, and the reply shows the lines around the change", async () => {
     const filePath = path.join(tmpDir, "unread.txt")
-    fs.writeFileSync(filePath, "some content", "utf-8")
+    fs.writeFileSync(filePath, "above\nsome content\nbelow", "utf-8")
 
-    const handler = getEditFileHandler()
-    const result = await handler({ path: filePath, old_string: "some", new_string: "other" })
+    const result = await getEditFileHandler()({ path: filePath, old_string: "some", new_string: "other" })
 
-    expect(result).toContain("must read")
-    expect(result.toLowerCase()).toContain("read_file")
+    expect(fs.readFileSync(filePath, "utf-8")).toBe("above\nother content\nbelow")
+    expect(result).toContain("above")
+    expect(result).toContain("other content")
+    expect(result).toContain("below")
   })
 
-  it("succeeds after read_file on the same path", async () => {
-    const filePath = path.join(tmpDir, "readable.txt")
-    fs.writeFileSync(filePath, "hello world", "utf-8")
+  it("leaves a file that isn't UTF-8 text as it was, and says why", async () => {
+    const filePath = path.join(tmpDir, "image.bin")
+    const bytes = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0xff, 0x00, 0x74, 0x61, 0x67])
+    fs.writeFileSync(filePath, bytes)
 
-    // Read first
-    const readHandler = getReadFileHandler()
-    readHandler({ path: filePath })
+    const result = await getEditFileHandler()({ path: filePath, old_string: "tag", new_string: "new" })
 
-    // Now edit should succeed
-    const handler = getEditFileHandler()
-    const result = await handler({ path: filePath, old_string: "hello", new_string: "goodbye" })
-
-    expect(result).not.toContain("must read")
-    const content = fs.readFileSync(filePath, "utf-8")
-    expect(content).toBe("goodbye world")
+    expect(result).toContain("isn't UTF-8 text")
+    expect(result).toContain("(code: not-text)")
+    expect(fs.readFileSync(filePath).equals(bytes)).toBe(true)
   })
 
   // --- Replacement behavior ---
@@ -82,8 +69,6 @@ describe("edit_file tool", () => {
   it("replaces old_string with new_string in file", async () => {
     const filePath = path.join(tmpDir, "replace.txt")
     fs.writeFileSync(filePath, "the quick brown fox", "utf-8")
-
-    editFileReadTracker.add(filePath)
 
     const handler = getEditFileHandler()
     await handler({ path: filePath, old_string: "quick brown", new_string: "slow red" })
@@ -95,7 +80,6 @@ describe("edit_file tool", () => {
   it("says it could not read a file that exists but can't be read", async () => {
     const filePath = path.join(tmpDir, "locked.txt")
     fs.writeFileSync(filePath, "secret", "utf-8")
-    editFileReadTracker.add(filePath)
     fs.chmodSync(filePath, 0o000)
     try {
       const result = await getEditFileHandler()({ path: filePath, old_string: "secret", new_string: "open" })
@@ -108,7 +92,6 @@ describe("edit_file tool", () => {
   it("preserves oversized replacement content exactly without applying the structured record cap", async () => {
     const filePath = path.join(tmpDir, "oversized-replace.txt")
     fs.writeFileSync(filePath, "before\nPLACEHOLDER\nafter", "utf-8")
-    editFileReadTracker.add(filePath)
     const oversized = makeOversizedAgentContent("edit-file replacement ")
 
     const handler = getEditFileHandler()
@@ -122,8 +105,6 @@ describe("edit_file tool", () => {
     const filePath = path.join(tmpDir, "notfound.txt")
     fs.writeFileSync(filePath, "hello world", "utf-8")
 
-    editFileReadTracker.add(filePath)
-
     const handler = getEditFileHandler()
     const result = await handler({ path: filePath, old_string: "nonexistent", new_string: "replacement" })
 
@@ -136,8 +117,6 @@ describe("edit_file tool", () => {
   it("fails if old_string matches multiple locations (ambiguous)", async () => {
     const filePath = path.join(tmpDir, "ambiguous.txt")
     fs.writeFileSync(filePath, "foo bar foo baz foo", "utf-8")
-
-    editFileReadTracker.add(filePath)
 
     const handler = getEditFileHandler()
     const result = await handler({ path: filePath, old_string: "foo", new_string: "qux" })
@@ -163,8 +142,6 @@ describe("edit_file tool", () => {
     const filePath = path.join(tmpDir, "diff.txt")
     fs.writeFileSync(filePath, lines.join("\n"), "utf-8")
 
-    editFileReadTracker.add(filePath)
-
     const handler = getEditFileHandler()
     const result = await handler({ path: filePath, old_string: "line 4 target", new_string: "line 4 replaced" })
 
@@ -172,37 +149,6 @@ describe("edit_file tool", () => {
     expect(result).toContain("line 3")
     expect(result).toContain("line 4 replaced")
     expect(result).toContain("line 5")
-  })
-
-  // --- Read-tracking state management ---
-
-  it("tracking is per-session and resettable", () => {
-    editFileReadTracker.add("/some/path.txt")
-    expect(editFileReadTracker.has("/some/path.txt")).toBe(true)
-
-    editFileReadTracker.clear()
-    expect(editFileReadTracker.has("/some/path.txt")).toBe(false)
-  })
-
-  it("different paths are tracked independently", async () => {
-    const filePath1 = path.join(tmpDir, "file1.txt")
-    const filePath2 = path.join(tmpDir, "file2.txt")
-    fs.writeFileSync(filePath1, "content one", "utf-8")
-    fs.writeFileSync(filePath2, "content two", "utf-8")
-
-    // Only read file1
-    const readHandler = getReadFileHandler()
-    readHandler({ path: filePath1 })
-
-    const handler = getEditFileHandler()
-
-    // file1 should succeed
-    const result1 = await handler({ path: filePath1, old_string: "content one", new_string: "edited one" })
-    expect(result1).not.toContain("must read")
-
-    // file2 should fail
-    const result2 = await handler({ path: filePath2, old_string: "content two", new_string: "edited two" })
-    expect(result2).toContain("must read")
   })
 
   // --- tool availability ---
@@ -218,7 +164,6 @@ describe("edit_file tool", () => {
 
   it("fails if file does not exist on disk", async () => {
     const filePath = path.join(tmpDir, "nonexistent.txt")
-    editFileReadTracker.add(filePath)
 
     const handler = getEditFileHandler()
     const result = await handler({ path: filePath, old_string: "anything", new_string: "anything" })
@@ -235,7 +180,6 @@ describe("file tools note a change to the agent's own psyche", () => {
     fs.mkdirSync(path.join(agentRoot, "psyche"))
     fs.writeFileSync(path.join(agentRoot, "psyche", "SOUL.md"), "I am calm.\n")
     fs.writeFileSync(path.join(agentRoot, "psyche", "TACIT.md"), "The router is in the closet.\n")
-    editFileReadTracker.clear()
   })
 
   afterEach(() => {
@@ -247,14 +191,12 @@ describe("file tools note a change to the agent's own psyche", () => {
 
   it("ends a successful edit_file on psyche/SOUL.md with the psyche edit note", async () => {
     const soul = path.join(agentRoot, "psyche", "SOUL.md")
-    editFileReadTracker.add(soul)
     const result = await handler("edit_file")({ path: soul, old_string: "calm", new_string: "warm" }, { agentRoot } as never)
     expect(result.endsWith(NOTE)).toBe(true)
   })
 
   it("leaves a successful edit_file on psyche/TACIT.md without the note", async () => {
     const tacit = path.join(agentRoot, "psyche", "TACIT.md")
-    editFileReadTracker.add(tacit)
     const result = await handler("edit_file")({ path: tacit, old_string: "closet", new_string: "hall" }, { agentRoot } as never)
     expect(result).not.toContain("psyche edit:")
   })

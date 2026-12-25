@@ -2,7 +2,7 @@ import type OpenAI from "openai";
 import { isDeepStrictEqual } from "node:util";
 import { toolCandidates } from "./tool-candidates";
 import { FIND_TOOLS_NAME } from "./tool-catalog";
-import { baseToolDefinitions, editFileReadTracker, routineActionDenied, withCode } from "./tools-base";
+import { baseToolDefinitions, routineActionDenied, withCode } from "./tools-base";
 import type { ToolApprovalPolicy, ToolContext, ToolDefinition, ToolExecutionOutcome, ToolSelection } from "./tools-base";
 import { teamsToolDefinitions } from "./tools-teams";
 import { CHAT_ACTION_TOOL_CHANNELS, chatToolDefinitions } from "./tools-chat";
@@ -512,7 +512,7 @@ export async function preflightToolCall(name: string, args: Record<string, strin
     }
     const group = ctx?.context && "isGroupChat" in ctx.context ? ctx.context.isGroupChat : undefined
     const guardContext = {
-      readPaths: editFileReadTracker, trustLevel: ctx?.context?.friend?.trustLevel,
+      trustLevel: ctx?.context?.friend?.trustLevel,
       agentRoot: ctx?.agentRoot ?? safeGetAgentRoot(), friendId: ctx?.context?.friend?.id,
       friendKind: ctx?.context?.friend?.kind, channel: ctx?.context?.channel?.channel,
       ...(def?.mcpServer ? { mcpServerName: def.mcpServer } : {}),

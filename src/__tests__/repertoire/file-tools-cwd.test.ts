@@ -5,7 +5,7 @@ import { afterEach, describe, expect, it } from "vitest"
 // The tool registry loads first, as it does at runtime, so the guard and the tools see each other fully loaded.
 import "../../repertoire/tools"
 import { fileToolDefinitions } from "../../repertoire/tools-files"
-import { editFileReadTracker, type ToolContext } from "../../repertoire/tools-base"
+import type { ToolContext } from "../../repertoire/tools-base"
 import { fileToolPath, guardInvocation, TACIT_REFUSAL } from "../../repertoire/guardrails"
 
 // Spec R11.2: relative paths start at the bundle, or at a cwd the call names; a path that names nothing says where it looked.
@@ -68,7 +68,6 @@ describe("file tools take a cwd and say where they looked", () => {
     expect(await handler("read_file")({ path: "a.md", cwd: "notes" }, ctx)).toBe("alpha\nbeta\n")
     expect(await handler("write_file")({ path: "b.md", cwd: "notes", content: "new\n" }, ctx)).toMatch(/^ok/)
     expect(fs.readFileSync(path.join(root, "notes", "b.md"), "utf8")).toBe("new\n")
-    expect(editFileReadTracker.has(path.join(root, "notes", "a.md"))).toBe(true)
     expect(await handler("edit_file")({ path: "a.md", cwd: "notes", old_string: "beta", new_string: "gamma" }, ctx)).toContain("gamma")
     expect(fs.readFileSync(path.join(root, "notes", "a.md"), "utf8")).toBe("alpha\ngamma\n")
     expect(await handler("read_file")({ path: "top.md" }, ctx)).toBe("top\n")

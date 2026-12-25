@@ -22,7 +22,7 @@ export const DISPATCH_ERRORS = [
   { code: "not-allowed", means: "The person this turn is for may not use this tool.", fix: "Use a tool this turn offers, or ask the person to do it." },
   { code: "tool-changed", means: "The tool changed or left this turn's tools after it was offered.", fix: "Pick again from the current tool list." },
   { code: "orientation-hold", means: "A correction hold blocks tools that change things until it clears.", fix: "Answer the correction first; read-only tools still work." },
-  { code: "guardrail-blocked", means: "A guardrail refused this call; the text says which.", fix: "Do what the text says, such as reading the file before editing it." },
+  { code: "guardrail-blocked", means: "A guardrail refused this call; the text says which.", fix: "Do what the text says, such as naming a path that isn't protected." },
   { code: "commerce-authority-required", means: "A purchase needs a commerce authority token from the person.", fix: "Ask the person to approve the purchase, then call it with the token." },
   { code: "not-run", means: "This X-ray door checked the call but runs no tool.", fix: "Nothing to fix: in a real turn the tool runs." },
   { code: "person-only", means: "Only the person can do this, so no agent may call it; the text says why and where the person does it.", fix: "Tell the person what the text says, and leave the step to them." },

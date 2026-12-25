@@ -5,7 +5,7 @@ import * as path from "node:path"
 const identityRoot = vi.hoisted(() => ({ value: "" }))
 vi.mock("../../heart/identity", async (importOriginal) => ({ ...(await importOriginal<typeof import("../../heart/identity")>()), getAgentRoot: () => identityRoot.value }))
 
-import { baseToolDefinitions, editFileReadTracker, type ToolContext } from "../../repertoire/tools-base"
+import { baseToolDefinitions, type ToolContext } from "../../repertoire/tools-base"
 import { execTool } from "../../repertoire/tools"
 import { TOOL_MAX_CHARS, TOOL_MAX_LINES, looksBinary } from "../../repertoire/tool-limits"
 
@@ -16,7 +16,6 @@ describe("file tools work from the agent's home", () => {
   beforeEach(() => {
     home = fs.mkdtempSync(path.join(os.tmpdir(), "home-files-test-"))
     ctx = { signin: async () => undefined, agentRoot: home }
-    editFileReadTracker.clear()
   })
   afterEach(() => fs.rmSync(home, { recursive: true, force: true }))
 
