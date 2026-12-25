@@ -2886,27 +2886,23 @@ fn spawn_detached_daemon(
     }
     #[cfg(not(windows))]
     {
+        let mut daemon = ProcessCommand::new(exe);
+        daemon
+            .args(args)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        // A terminal that closes, or Ctrl-C in it, ends everything in the group of what it runs.
+        ouro_core::hooks::own_process_group(&mut daemon);
         if let Some(cred) = credential_stdin {
-            let mut child = ProcessCommand::new(exe)
-                .args(args)
-                .stdin(Stdio::piped())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .spawn()?;
+            let mut child = daemon.stdin(Stdio::piped()).spawn()?;
             if let Some(mut child_stdin) = child.stdin.take() {
                 child_stdin.write_all(cred.as_bytes())?;
                 child_stdin.flush()?;
             }
-            Ok(())
         } else {
-            ProcessCommand::new(exe)
-                .args(args)
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .spawn()?;
-            Ok(())
+            daemon.stdin(Stdio::null()).spawn()?;
         }
+        Ok(())
     }
 }
 
