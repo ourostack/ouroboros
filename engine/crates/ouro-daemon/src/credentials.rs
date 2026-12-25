@@ -603,7 +603,7 @@ impl CredentialManager {
         self.note_wait(unread, turns, false, now_ms)
     }
 
-    /// Notes that a turn waits for a credential the provider doesn't refuse.
+    /// Notes that a turn waits for another credential, because the provider refuses this one.
     pub(crate) fn wait_for_sign_in(
         self: &Arc<Self>,
         refused: NotYet,
