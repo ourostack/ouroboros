@@ -19,7 +19,7 @@ mod unlock;
 pub use error::{VaultError, VaultErrorKind};
 pub use items::{ItemText, copies_key_is_valid};
 pub use local::StoreKind;
-pub use sign_ins::{KeptSignIns, Looked, SignIn};
+pub use sign_ins::{KeptSignIns, Looked, SignIn, Standing};
 pub use unlock::{Address, Unlocks};
 
 use client::{Client, Items};

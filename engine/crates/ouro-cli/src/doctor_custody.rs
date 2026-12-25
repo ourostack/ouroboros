@@ -20,7 +20,8 @@
 use ouro_daemon::Daemon;
 use ouro_daemon::credentials::{CredentialError, CredentialManager};
 use ouro_mind::{Bundle, Diagnostic, LaneName, RepairActor, Severity};
-use ouro_vault::AgentVault;
+use ouro_vault::{AgentVault, SignIn, Standing};
+use serde_json::{Value, json};
 use std::collections::BTreeSet;
 use std::path::Path;
 use std::time::{Duration, Instant};
@@ -34,16 +35,81 @@ const UNKNOWN: &str = "custody_provider_backup_unknown";
 // 30 s: drain worker 12-22, a vault sign-in and sync answers in seconds, and a remote `--probe` has 90 s for this and its live model calls; guess, not measured
 const VAULT_ASK_LIMIT: Duration = Duration::from_secs(30);
 
-pub(crate) fn probe(daemon: &Daemon) -> (Vec<Diagnostic>, Vec<String>) {
+/// What the probe found: findings, the providers whose copy v2 read, and [`sign_ins`].
+pub(crate) fn probe(daemon: &Daemon) -> (Vec<Diagnostic>, Vec<String>, Value) {
     let bundle = daemon.bundle();
     let home = ouro_mind::user_home_dir();
     let deadline = Instant::now() + VAULT_ASK_LIMIT;
     let known = known_as(bundle.root(), home.as_deref());
     let vault = AgentVault::of(bundle.root());
-    check_with_readable(bundle, daemon.credentials(), known, |provider| {
-        let vault = vault.as_ref().ok_or("doctor couldn't find the vault")?;
-        in_vault(vault, provider, deadline)
-    })
+    let (mut found, readable) =
+        check_with_readable(bundle, daemon.credentials(), known, |provider| {
+            let vault = vault.as_ref().ok_or("doctor couldn't find the vault")?;
+            in_vault(vault, provider, deadline)
+        });
+    let listed = SignIn::listed(bundle.root());
+    let mut standing = Value::Null;
+    if let Some(vault) = vault.filter(|_| cfg!(target_os = "macos") && !listed.is_empty()) {
+        let left = deadline.saturating_duration_since(Instant::now());
+        let ours = listed.clone();
+        let told = ouro_core::turn::local_machine_id()
+            .map_err(|e| e.to_string())
+            .and_then(|machine| {
+                vault
+                    .within(left, move |v| Standing::of(v, &machine, &ours))
+                    .map_err(|e| e.to_string())
+            })
+            .unwrap_or_else(|why| vec![Standing::Unknown(why); listed.len()]);
+        let (value, finding) = sign_ins(&listed, &told);
+        standing = value;
+        found.extend(finding);
+    }
+    (found, readable, standing)
+}
+
+/// Where the sign-ins `vault.keychain` lists stand on this machine, by name, and a finding when
+/// one of them wouldn't come back.
+fn sign_ins(listed: &[SignIn], told: &[Standing]) -> (Value, Option<Diagnostic>) {
+    let named = |which: &dyn Fn(&Standing) -> bool| -> Vec<String> {
+        let these = listed.iter().zip(told).filter(|(_, at)| which(at));
+        these
+            .map(|(one, _)| match one.account.as_str() {
+                "" => one.service.clone(),
+                account => format!("{} ({account})", one.service),
+            })
+            .collect()
+    };
+    let not_kept = named(&|at| *at == Standing::NotKept);
+    let unknown = named(&|at| matches!(at, Standing::Unknown(_)));
+    let why = told.iter().find_map(|at| match at {
+        Standing::Unknown(why) => Some(why),
+        _ => None,
+    });
+    let mut wrong = Vec::new();
+    if !not_kept.is_empty() {
+        wrong.push(format!(
+            "no copy in the agent's vault, so a replaced login keychain signs these tools out: {}",
+            not_kept.join(", ")
+        ));
+    }
+    if let Some(why) = why {
+        wrong.push(format!("can't tell for {}: {why}", unknown.join(", ")));
+    }
+    let finding = (!wrong.is_empty()).then(|| {
+        Diagnostic::new(
+            Severity::Error,
+            "custody_sign_ins_not_kept",
+            format!("tools' sign-ins: {}", wrong.join("; ")),
+            RepairActor::AgentRunnable,
+            "the running daemon copies a new sign-in within a minute; if this stays, `sign_ins_not_kept` in its log says why",
+        )
+    });
+    let value = json!({
+        "kept": named(&|at| *at == Standing::Kept),
+        "signed_out": named(&|at| *at == Standing::SignedOut),
+        "never_found": named(&|at| *at == Standing::NeverFound),
+    });
+    (value, finding)
 }
 
 /// Whether the vault has `provider`'s item, or why that can't be told before `deadline`.
@@ -240,7 +306,6 @@ mod tests {
     use super::*;
     use ouro_core::redact::SecretRedactor;
     use ouro_daemon::credentials::{MemoryKeychain, MemoryVaultBackend, VaultSecretBackend};
-    use serde_json::{Value, json};
     use std::sync::Arc;
 
     fn bundle(dir: &Path, name: &str, vault: Option<Value>) -> Bundle {
@@ -514,5 +579,25 @@ mod tests {
             ask(Duration::ZERO).unwrap_err(),
             "the vault did not answer in time"
         );
+    }
+
+    #[test]
+    fn a_listed_sign_in_without_a_copy_is_red_and_one_never_found_is_not() {
+        let one = |service: &str, account: &str| SignIn {
+            service: service.into(),
+            account: account.into(),
+        };
+        let listed = [one("gh", "ada"), one("hey", ""), one("typo", "x")];
+        use Standing::*;
+        let (value, finding) = sign_ins(&listed, &[Kept, SignedOut, NeverFound]);
+        assert_eq!(
+            value,
+            json!({"kept": ["gh (ada)"], "signed_out": ["hey"], "never_found": ["typo (x)"]})
+        );
+        assert!(finding.is_none());
+        let told = [NotKept, Unknown("no answer".into()), Kept];
+        let said = sign_ins(&listed, &told).1.unwrap().message;
+        assert!(said.contains("signs these tools out: gh (ada)"), "{said}");
+        assert!(said.contains("can't tell for hey: no answer"), "{said}");
     }
 }

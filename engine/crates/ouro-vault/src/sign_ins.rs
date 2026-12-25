@@ -279,6 +279,49 @@ impl KeptSignIns {
     }
 }
 
+/// Where one listed sign-in stands on this machine.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Standing {
+    /// The vault has a copy.
+    Kept,
+    /// In the keychain, and the vault has no copy.
+    NotKept,
+    /// It was here, and somebody signed out.
+    SignedOut,
+    /// Neither the keychain nor the vault has had it: another machine's, or a wrong name.
+    NeverFound,
+    /// Why it can't be told.
+    Unknown(String),
+}
+
+impl Standing {
+    /// Where each of `listed` stands. Reads no secret from the keychain.
+    pub fn of(
+        vault: &AgentVault,
+        machine: &str,
+        listed: &[SignIn],
+    ) -> Result<Vec<Self>, VaultError> {
+        let items = vault.read()?;
+        let one = |one: &SignIn| {
+            let copy = item_in(&items, &one.copy_name(machine))?;
+            if copy.as_ref().is_some_and(|c| !c.password.is_empty()) {
+                return Ok(Self::Kept);
+            }
+            if one.attributes()?.is_some() {
+                return Ok(Self::NotKept);
+            }
+            let was_here = copy.is_some() || one.mark(vault.agent()).attributes()?.is_some();
+            Ok(if was_here {
+                Self::SignedOut
+            } else {
+                Self::NeverFound
+            })
+        };
+        let told = |e: VaultError| Self::Unknown(e.to_string());
+        Ok(listed.iter().map(|s| one(s).unwrap_or_else(told)).collect())
+    }
+}
+
 const NOTE: &str = "A copy of a sign-in from this machine's login keychain. ouro-v2 keeps it current and puts it back when macOS replaces the keychain. Empty after a sign-out.";
 
 #[cfg(test)]

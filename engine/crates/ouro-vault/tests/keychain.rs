@@ -2,7 +2,7 @@
 //! and starts an empty one.
 
 use ouro_vault::stand_in::StandIn;
-use ouro_vault::{Address, AgentVault, KeptSignIns, SignIn, Unlocks, VaultErrorKind};
+use ouro_vault::{Address, AgentVault, KeptSignIns, SignIn, Standing, Unlocks, VaultErrorKind};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{Mutex, MutexGuard, PoisonError};
@@ -215,6 +215,14 @@ fn tools_are_signed_in_again_after_macos_sets_the_login_keychain_aside() {
     let looked = restarted.look(&vault, "mac-1", &listed).unwrap();
     assert!(looked.put_back.is_empty());
     assert_eq!(read(&out), None, "a sign-out isn't undone");
+
+    let stand = || Standing::of(&vault, "mac-1", &listed).unwrap();
+    use Standing::{Kept, NeverFound, NotKept, SignedOut};
+    let expected = [Kept, Kept, Kept, Kept, SignedOut, NeverFound, NotKept];
+    assert_eq!(stand(), expected);
+    // The docs name this to find an item's name.
+    let names = security(&["dump-keychain"]);
+    assert!(names.contains("gh:github.com") && !names.contains("gho_second"));
 
     set_login_keychain_aside();
     assert_eq!(gh_token(gh_config.path()), None, "gh is signed out");
