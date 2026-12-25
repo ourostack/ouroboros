@@ -1,0 +1,279 @@
+//! A provider asked with the agent's stored sign-in and, while the provider refuses that one, with
+//! the second the agent may hold ([`SECOND_COPILOT`]).
+//!
+//! The second is looked up only once the first is refused, so an agent with one sign-in never pays
+//! for looking. Nothing is locked while a provider answers: turns that find the same refusal at
+//! once each move to the second by themselves.
+
+use crate::credentials::{
+    CredentialError, CredentialLookup, CredentialManager, SECOND_COPILOT, Standing, is_copilot,
+};
+use crate::heart::refused_sign_in::ASK_AGAIN;
+use crate::providers::provider_settings;
+use crate::{DaemonError, Result};
+use ouro_core::telemetry::{Level, TelemetryEvent, TelemetrySink};
+use ouro_core::{CancelToken, Clock, ModelError, ModelExecutor, ModelRequest, ModelStream};
+use ouro_providers::{BuildContext, ProviderSettings, is_sign_in_turned_away};
+use serde_json::{Value, json};
+use std::sync::{Arc, Mutex, PoisonError};
+
+/// Makes the `P` of a sign-in, which is the spare one if the flag says so.
+type Make<P> = Box<dyn Fn(ProviderSettings, bool) -> P + Send + Sync>;
+
+/// What `P` makes of one stored credential.
+struct Held<P> {
+    name: String,
+    with: P,
+    standing: Arc<Standing>,
+}
+
+/// `P` for each of the agent's sign-ins with one provider.
+pub(crate) struct SignedIn<P> {
+    first: Held<P>,
+    creds: Arc<CredentialManager>,
+    make: Make<P>,
+    /// The second once it was looked up, or that there is none. A new one makes a new `SignedIn`
+    /// ([`crate::Daemon::reload_credential`]).
+    second: Mutex<Option<Option<Arc<Held<P>>>>>,
+    lists: bool,
+    clock: Arc<dyn Clock>,
+    sink: Arc<dyn TelemetrySink>,
+}
+
+fn hold<P>(
+    creds: &CredentialManager,
+    name: &str,
+    lookup: &CredentialLookup,
+    make: &Make<P>,
+) -> Result<Held<P>> {
+    // Taken first: a credential replaced from here on has a standing of its own.
+    let standing = creds.standing(name);
+    let provider = || name.to_string();
+    let found = creds.resolve(name, lookup).map_err(|error| match error {
+        CredentialError::Backend { backend, detail } => DaemonError::CredentialUnreadable {
+            provider: provider(),
+            backend,
+            why: detail,
+        },
+        _ => DaemonError::CredentialRequired {
+            provider: provider(),
+        },
+    })?;
+    let of = if name == SECOND_COPILOT {
+        "github-copilot"
+    } else {
+        name
+    };
+    let settings = provider_settings(of, found.secret.as_str())?;
+    if let ProviderSettings::Copilot(ref cfg) = settings {
+        creds.register_redaction(cfg.credential_token());
+    }
+    Ok(Held {
+        name: name.into(),
+        with: make(settings, name == SECOND_COPILOT),
+        standing,
+    })
+}
+
+impl<P> SignedIn<P> {
+    /// An agent that holds only the second sign-in uses that one.
+    pub(crate) fn new(
+        provider: &str,
+        creds: &Arc<CredentialManager>,
+        lookup: &CredentialLookup,
+        ctx: &BuildContext,
+        make: impl Fn(ProviderSettings, bool) -> P + Send + Sync + 'static,
+    ) -> Result<Self> {
+        let make: Make<P> = Box::new(make);
+        let (first, second) = match hold(creds, provider, lookup, &make) {
+            Err(missing @ DaemonError::CredentialRequired { .. }) if is_copilot(provider) => {
+                let only = hold(creds, SECOND_COPILOT, &CredentialLookup::default(), &make);
+                (only.map_err(|_| missing)?, Some(None))
+            }
+            first => (first?, (!is_copilot(provider)).then_some(None)),
+        };
+        Ok(Self {
+            first,
+            creds: Arc::clone(creds),
+            make,
+            second: Mutex::new(second),
+            lists: false,
+            clock: Arc::clone(&ctx.clock),
+            sink: Arc::clone(&ctx.sink),
+        })
+    }
+
+    fn look_up_second(&self) -> Result<Option<Arc<Held<P>>>> {
+        let mut second = self.second.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(looked_up) = &*second {
+            return Ok(looked_up.clone());
+        }
+        let lookup = CredentialLookup::default();
+        let found = match hold(&self.creds, SECOND_COPILOT, &lookup, &self.make) {
+            Ok(held) => Some(Arc::new(held)),
+            Err(DaemonError::CredentialRequired { .. }) => None,
+            // It may be readable the next time.
+            Err(error) => return Err(error),
+        };
+        Ok(second.insert(found).clone())
+    }
+
+    fn second(&self) -> Option<Arc<Held<P>>> {
+        self.look_up_second().unwrap_or_else(|error| {
+            self.tell("second_sign_in_unread", SECOND_COPILOT, &error.to_string());
+            None
+        })
+    }
+
+    fn tell(&self, event: &'static str, credential: &str, why: &str) {
+        self.sink.emit(
+            TelemetryEvent::new("daemon", event, Level::Warn, self.clock.now_ms())
+                .attr("credential", credential)
+                .attr("why", why),
+        );
+    }
+
+    fn first_refused_lately(&self) -> bool {
+        let refused = self.first.standing.refused_ms_ago(self.clock.now_ms());
+        refused.is_some_and(|ago| u128::from(ago) < ASK_AGAIN.as_millis())
+    }
+
+    fn ask_noting<T>(
+        &self,
+        held: &Held<P>,
+        ask: &impl Fn(&P) -> std::result::Result<T, ModelError>,
+    ) -> std::result::Result<T, ModelError> {
+        let answer = ask(&held.with);
+        let now = self.clock.now_ms();
+        match &answer {
+            Ok(_) if self.lists => held.standing.listed(now),
+            Ok(_) => held.standing.answered(now),
+            Err(error) if is_sign_in_turned_away(error) => {
+                if held.standing.refused(error, now) {
+                    self.tell("sign_in_refused", &held.name, &error.to_string());
+                }
+            }
+            Err(_) => {}
+        }
+        answer
+    }
+
+    /// What `ask` gets from the first sign-in or, while that one is turned away, from the second.
+    /// The first is asked again once a minute, and used from when it works. When neither helps,
+    /// the first counts as refused, so a turn waits as it does with one sign-in.
+    pub(crate) fn ask<T>(
+        &self,
+        ask: impl Fn(&P) -> std::result::Result<T, ModelError>,
+    ) -> std::result::Result<T, ModelError> {
+        // Only an answer, or an error the request itself caused, may end the turn. A second that is
+        // out of quota or unavailable must leave it no worse off than having none.
+        let ask_second = |second: &Held<P>| match self.ask_noting(second, &ask) {
+            Err(error) if !is_about_the_request(&error) => {
+                self.tell("second_sign_in_no_help", &second.name, &error.to_string());
+                None
+            }
+            answer => Some(answer),
+        };
+        let second_first = self.first_refused_lately();
+        if second_first
+            && let Some(second) = self.second()
+            && let Some(answer) = ask_second(&second)
+        {
+            return answer;
+        }
+        let answer = self.ask_noting(&self.first, &ask);
+        let Some(error) = answer.as_ref().err().filter(|e| is_sign_in_turned_away(e)) else {
+            return answer;
+        };
+        let Some(second) = self.second() else {
+            return answer;
+        };
+        if !second_first && let Some(stood_in) = ask_second(&second) {
+            return stood_in;
+        }
+        Err(match error {
+            ModelError::SignInRefused { .. } => error.clone(),
+            no_access => ModelError::SignInRefused {
+                provider: None,
+                why: no_access.to_string(),
+            },
+        })
+    }
+}
+
+fn is_about_the_request(error: &ModelError) -> bool {
+    matches!(
+        error,
+        ModelError::Refused(_)
+            | ModelError::ContextOverflow(_)
+            | ModelError::InvalidRequest(_)
+            | ModelError::Cancelled
+    )
+}
+
+impl SignedIn<ProviderSettings> {
+    /// Notes that what is asked is the model listing, which spends no model allowance and proves
+    /// only that GitHub takes the sign-in.
+    pub(crate) fn listing(mut self) -> Self {
+        self.lists = true;
+        self
+    }
+
+    /// Asks `list` with both sign-ins, when the agent holds two: the credential manager then knows
+    /// how each was taken. Returns what kind of token each is and, for one that gave no answer
+    /// either way, why.
+    pub(crate) fn check_both(
+        &self,
+        list: impl Fn(&ProviderSettings) -> std::result::Result<(), ModelError>,
+    ) -> Option<Vec<Value>> {
+        let check = |held: &Held<ProviderSettings>| {
+            let answer = self.ask_noting(held, &list);
+            let unchecked = answer.err().filter(|e| !is_sign_in_turned_away(e));
+            json!({
+                "credential": held.name,
+                "kind": token_kind(&held.with),
+                "unchecked": unchecked.map(|e| e.to_string()),
+            })
+        };
+        // Whether there is a second is unknown when the store can't be read, and custody says so.
+        let second = self.look_up_second().ok()??;
+        Some(vec![check(&self.first), check(&second)])
+    }
+}
+
+/// What kind of GitHub token a Copilot sign-in is, by its public prefix
+/// (<https://docs.github.com/en/authentication/keeping-your-account-and-data-secure/about-authentication-to-github#githubs-token-formats>).
+fn token_kind(settings: &ProviderSettings) -> Option<&'static str> {
+    let ProviderSettings::Copilot(config) = settings else {
+        return None;
+    };
+    let token = config.credential_token();
+    [
+        ("gho_", "OAuth app token"),
+        ("ghu_", "GitHub App user token"),
+        ("ghp_", "classic personal access token"),
+        ("github_pat_", "fine-grained personal access token"),
+    ]
+    .into_iter()
+    .find_map(|(prefix, kind)| token.starts_with(prefix).then_some(kind))
+}
+
+impl ModelExecutor for SignedIn<Box<dyn ModelExecutor>> {
+    fn cached_token_expiry_ms(&self) -> Option<u64> {
+        if self.first_refused_lately() {
+            let second = self.second.lock().ok()?;
+            if let Some(Some(second)) = &*second {
+                return second.with.cached_token_expiry_ms();
+            }
+        }
+        self.first.with.cached_token_expiry_ms()
+    }
+
+    fn complete(
+        &self,
+        request: &ModelRequest,
+        cancel: &CancelToken,
+    ) -> std::result::Result<ModelStream, ModelError> {
+        self.ask(|model| model.complete(request, cancel))
+    }
+}

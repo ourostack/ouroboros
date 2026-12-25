@@ -5,6 +5,7 @@ use ouro_vault::{Address, AgentVault, StoreKind, Unlocks, VaultErrorKind, copies
 use serde_json::{Value, json};
 use std::time::Duration;
 
+const COPILOT: &str = "providers/github-copilot";
 const EMAIL: &str = "ada@ouro.bot";
 
 /// A vault `ouro`'s own TypeScript client encrypted.
@@ -52,16 +53,22 @@ fn it_reads_a_vault_ouro_wrote() {
 fn a_copilot_credential_is_saved_in_ouros_record_and_replaced_in_place() {
     let (home, server) = (home(), StandIn::start(EMAIL, "one"));
     let vault = server.vault(home.path(), "ada");
-    assert!(vault.copilot_credential().unwrap().is_none());
-    vault.save_copilot_credential("ghu_first\n").unwrap();
+    assert!(vault.copilot_credential(COPILOT).unwrap().is_none());
+    vault
+        .save_copilot_credential(COPILOT, "ghu_first\n")
+        .unwrap();
     assert_eq!(
-        **vault.copilot_credential().unwrap().unwrap(),
+        **vault.copilot_credential(COPILOT).unwrap().unwrap(),
         *r#"{"githubToken":"ghu_first"}"#
     );
     vault
-        .save_copilot_credential(r#"{"token":"ghu_second","base_url":"https://x.example"}"#)
+        .save_copilot_credential(
+            COPILOT,
+            r#"{"token":"ghu_second","base_url":"https://x.example"}"#,
+        )
         .unwrap();
-    let read: Value = serde_json::from_str(&vault.copilot_credential().unwrap().unwrap()).unwrap();
+    let read: Value =
+        serde_json::from_str(&vault.copilot_credential(COPILOT).unwrap().unwrap()).unwrap();
     assert_eq!(
         read,
         json!({"githubToken": "ghu_second", "baseUrl": "https://x.example"})
@@ -81,9 +88,38 @@ fn a_copilot_credential_is_saved_in_ouros_record_and_replaced_in_place() {
         (r#"{"base_url":"https://x"}"#, "has no token"),
         ("{", "not readable JSON"),
     ] {
-        let said = vault.save_copilot_credential(text).unwrap_err().to_string();
+        let said = vault
+            .save_copilot_credential(COPILOT, text)
+            .unwrap_err()
+            .to_string();
         assert!(said.contains(why), "{said}");
     }
+}
+
+#[test]
+fn a_second_copilot_credential_has_its_own_item_and_keeps_its_integration_id() {
+    let (home, server) = (home(), StandIn::start(EMAIL, "two"));
+    let vault = server.vault(home.path(), "ada");
+    let second = "providers/github-copilot-second";
+    let with_id = r#"{"token":"ghu_second","integration_id":"some-app"}"#;
+    vault.save_copilot_credential(COPILOT, "gho_first").unwrap();
+    let first = password(&vault, COPILOT);
+    vault.save_copilot_credential(second, with_id).unwrap();
+    let read = vault.copilot_credential(second).unwrap().unwrap();
+    assert_eq!(
+        serde_json::from_str::<Value>(&read).unwrap(),
+        json!({"githubToken": "ghu_second", "integrationId": "some-app"})
+    );
+    // `ouro` reads the first, so that one's record takes nothing new.
+    assert!(vault.save_copilot_credential(COPILOT, with_id).is_err());
+
+    let refusal = json!({"message": "not now"});
+    server.account().instead = vec![("/api/ciphers/", 500, refusal)];
+    assert!(vault.remove(second).is_err());
+    server.account().instead.clear();
+    vault.remove(second).unwrap();
+    assert!(vault.copilot_credential(second).unwrap().is_none());
+    assert_eq!(password(&vault, COPILOT), first);
 }
 
 #[test]
@@ -101,7 +137,7 @@ fn a_copilot_record_that_is_wrong_or_there_twice_is_not_used() {
             server.put("providers/github-copilot", "", record);
         }
         let vault = server.vault(home.path(), "ada");
-        let said = vault.copilot_credential().unwrap_err().to_string();
+        let said = vault.copilot_credential(COPILOT).unwrap_err().to_string();
         assert!(said.contains(why), "{said}");
     }
 }
@@ -110,12 +146,14 @@ fn a_copilot_record_that_is_wrong_or_there_twice_is_not_used() {
 fn an_item_changed_elsewhere_since_it_was_read_is_not_overwritten() {
     let (home, server) = (home(), StandIn::start(EMAIL, "changed"));
     let vault = server.vault(home.path(), "ada");
-    vault.save_copilot_credential("ghu_first").unwrap();
+    vault.save_copilot_credential(COPILOT, "ghu_first").unwrap();
     let refusal = json!({"message": "The cipher you are updating is out of date."});
     server.account().instead = vec![("/api/ciphers/", 400, refusal)];
-    let said = vault.save_copilot_credential("ghu_second").unwrap_err();
+    let said = vault
+        .save_copilot_credential(COPILOT, "ghu_second")
+        .unwrap_err();
     assert!(said.to_string().contains("HTTP 400"), "{said}");
-    let kept = vault.copilot_credential().unwrap().unwrap();
+    let kept = vault.copilot_credential(COPILOT).unwrap().unwrap();
     assert!(kept.contains("ghu_first"));
 }
 
@@ -258,7 +296,7 @@ fn a_save_nobody_waits_for_any_more_writes_nothing() {
     // The server answers nothing while its account is held.
     let held = server.account();
     let saved = vault.within(Duration::from_millis(200), |v| {
-        v.save_copilot_credential("ghu_late")
+        v.save_copilot_credential(COPILOT, "ghu_late")
     });
     assert!(saved.unwrap_err().to_string().contains("in time"));
     drop(held);
@@ -269,7 +307,7 @@ fn a_save_nobody_waits_for_any_more_writes_nothing() {
         std::thread::sleep(Duration::from_millis(5));
     }
     // This waits its turn behind the save.
-    assert!(vault.copilot_credential().unwrap().is_none());
+    assert!(vault.copilot_credential(COPILOT).unwrap().is_none());
     assert_eq!(server.asked("/api/ciphers"), 0);
 }
 

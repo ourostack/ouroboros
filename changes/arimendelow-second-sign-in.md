@@ -1,0 +1,2 @@
+- An agent on ouro-v2 can hold a second GitHub Copilot sign-in, so one cancelled login no longer stops it. Add it with `ouro-v2 auth --agent <agent> --provider github-copilot --second --credential-stdin`, from another app or account. While GitHub refuses the first, turns and web searches use the second and people just get their answer. The first is used again once it works.
+- `ouro-v2 doctor` says which of the two sign-ins is in use, and turns red while GitHub refuses either one, with the command that fixes it.

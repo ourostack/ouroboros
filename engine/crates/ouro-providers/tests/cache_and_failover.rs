@@ -1,5 +1,5 @@
 //! Prompt-cache accounting and context-overflow classification on the wire: Anthropic, GitHub
-//! Copilot (all three of its routes) and OpenAI Responses, then through failover and pools.
+//! Copilot (all three of its routes) and OpenAI Responses, then through failover.
 
 use crate::common::*;
 use ouro_core::exec::{ManualClock, ModelError, ModelEvent, ModelExecutor, StopReason, Usage};
@@ -7,8 +7,7 @@ use ouro_core::telemetry::MemorySink;
 use ouro_providers::wire::{is_context_overflow, map_http_error, map_stream_error};
 use ouro_providers::{
     AnthropicConfig, AnthropicProvider, CopilotConfig, CopilotProvider, FailoverChain,
-    FailoverEntry, FakeResponse, FakeTransport, OpenAiResponsesProvider, PooledExecutor,
-    ResponsesConfig,
+    FailoverEntry, FakeResponse, FakeTransport, OpenAiResponsesProvider, ResponsesConfig,
 };
 use serde_json::{Value, json};
 use std::sync::Arc;
@@ -405,7 +404,7 @@ fn in_stream_errors_are_classified_by_their_code_then_their_words() {
 }
 
 // ---------------------------------------------------------------------------------------------
-// Failover and account pools
+// Failover
 // ---------------------------------------------------------------------------------------------
 
 fn anthropic_over(response: FakeResponse) -> (Arc<FakeTransport>, Arc<dyn ModelExecutor>) {
@@ -460,37 +459,4 @@ fn an_overflow_from_the_wire_never_fails_over_to_the_next_provider() {
         assert!(chain.transitions().is_empty());
         assert!(sink.events().is_empty());
     }
-}
-
-#[test]
-fn an_overflow_never_cools_an_account_down_but_a_rate_limit_does() {
-    let pool = |first: Arc<dyn ModelExecutor>, second: Arc<dyn ModelExecutor>| {
-        PooledExecutor::new(
-            vec![("first".into(), first), ("second".into(), second)],
-            Arc::new(ManualClock::new(0)),
-            10_000,
-            Arc::new(MemorySink::default()),
-        )
-    };
-    let (_, first) = anthropic_over(too_long_http());
-    let (second_wire, second) = anthropic_over(ok_stream());
-    let p = pool(first, second);
-    assert_overflow(&fail(&p, &req("claude-x")));
-    assert_eq!(p.pool().cooldown_remaining_ms(0), 0);
-    assert_eq!(second_wire.request_count(), 0);
-
-    // A 429 that mentions context length is a rate limit: the account cools down and the
-    // next one answers.
-    let (_, first) = anthropic_over(
-        FakeResponse::json(
-            429,
-            &json!({"type": "error", "error": {"type": "rate_limit_error", "message": "Request too large for this tier: context length limited to 30000 tokens per minute"}}),
-        )
-        .with_header("retry-after", "7"),
-    );
-    let (second_wire, second) = anthropic_over(ok_stream());
-    let p = pool(first, second);
-    assert_eq!(text_of(&events(&p, &req("claude-x"))), "hi");
-    assert_eq!(p.pool().cooldown_remaining_ms(0), 7_000);
-    assert_eq!(second_wire.request_count(), 1);
 }

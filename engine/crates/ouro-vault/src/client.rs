@@ -270,6 +270,23 @@ impl Client {
         Ok(())
     }
 
+    /// Moves every item called `name` to the trash, where the vault's owner can still restore it.
+    pub fn remove(&mut self, name: &str) -> Result<(), VaultError> {
+        let items = self.items()?;
+        crate::items::item_in(&items, name)?;
+        for item in items.all.iter().filter(|item| item.name == name) {
+            let id = text(&item.raw, "id").unwrap_or_default();
+            let path = format!("/api/ciphers/{}/delete", encoded(id));
+            let (answer, _) = self
+                .with_session(|client, session| client.send("PUT", &path, Some(session), None))?;
+            if !answer.ok() {
+                let what = format!("vault delete for {}", self.email);
+                return Err(VaultError::status(&what, answer.status));
+            }
+        }
+        Ok(())
+    }
+
     /// Asks with a login, once more with a new one if the server refuses the token.
     fn with_session(
         &mut self,

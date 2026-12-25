@@ -229,7 +229,7 @@ pub fn switch_lanes(
     root: &Path,
     agent: &AgentConfig,
     switch: &Switch,
-    creds: &CredentialManager,
+    creds: &Arc<CredentialManager>,
     transport: Arc<dyn HttpTransport>,
     clock: Arc<dyn Clock>,
     redactor: &SecretRedactor,

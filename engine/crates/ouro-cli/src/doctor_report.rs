@@ -8,6 +8,7 @@
 //! who fixes it.
 
 use ouro_core::ouro_cli::{agent_word, shell_word};
+use ouro_daemon::credentials::SECOND_COPILOT;
 use ouro_daemon::providers::{LaneProbe, Silence, lane_probe_diagnostics};
 use ouro_daemon::{Daemon, nerves::imessage_health};
 use ouro_mind::{Diagnostic, RepairActor, Severity};
@@ -289,6 +290,16 @@ pub(super) fn report_with(
             data["ok"] = json!(false);
         }
         data["credential_waits"] = json!(waits);
+    }
+    // After the models were asked, since this process then knows how each sign-in was taken too.
+    let checked = daemon.check_sign_ins();
+    let here = daemon.credentials().sign_ins(daemon.clock().now_ms());
+    let running = status.as_ref().map(|s| &s["sign_ins"]);
+    if let Some(sign_ins) = copilot_sign_ins(checked.as_deref(), &here, running, &folder) {
+        if copilot_lines(&sign_ins).iter().any(|line| !line.ok) {
+            data["ok"] = json!(false);
+        }
+        data["copilot_sign_ins"] = sign_ins;
     }
     if data["build"]["ok"] == json!(false) {
         data["ok"] = json!(false);
@@ -836,6 +847,127 @@ fn credential_wait_line(wait: &Value) -> Line {
         problem: Some(format!("credential_wait {provider}")),
         ..Line::default()
     }
+}
+
+/// The agent's two Copilot sign-ins, or `None` when it holds fewer: what doctor's own check made of
+/// each (`checked`, and `here` as the credential manager kept it) and what turns did in the
+/// `running` daemon.
+fn copilot_sign_ins(
+    checked: Option<&[Value]>,
+    here: &[Value],
+    running: Option<&Value>,
+    agent: &str,
+) -> Option<Value> {
+    let running = running
+        .and_then(Value::as_array)
+        .map_or(&[][..], Vec::as_slice);
+    let of = |from: &[Value], name: &str| {
+        let found = from.iter().find(|s| s["credential"] == name);
+        found.cloned().unwrap_or_default()
+    };
+    // An ssh login can't read them, but the daemon may have used the second.
+    if checked.is_none() && of(running, SECOND_COPILOT).is_null() {
+        return None;
+    }
+    let both = ["github-copilot", SECOND_COPILOT].map(|name| {
+        let (now, turns) = (of(here, name), of(running, name));
+        // GitHub lists models for it again, so it takes a sign-in that it refused before.
+        let over = !now["listed_ms_ago"].is_null() && turns["refused"]["signed_out"] == true;
+        let earlier = if over {
+            Value::Null
+        } else {
+            turns["refused"].clone()
+        };
+        let refused = [earlier, now["refused"].clone()];
+        let check = of(checked.unwrap_or_default(), name);
+        json!({
+            "credential": name,
+            "agent": agent,
+            "kind": check["kind"],
+            "unchecked": check["unchecked"],
+            "listed": !now["listed_ms_ago"].is_null(),
+            "answered_ms_ago": turns["answered_ms_ago"],
+            "refused": refused.into_iter().find(|r| !r.is_null()),
+        })
+    });
+    Some(json!(both))
+}
+
+/// One line per Copilot sign-in of an agent that holds two: red while GitHub refuses it, even when
+/// the other answers every turn, since the agent is then back to one.
+fn copilot_lines(sign_ins: &Value) -> Vec<Line> {
+    let empty = Vec::new();
+    let both = sign_ins.as_array().unwrap_or(&empty);
+    let refused = |s: &Value| s["refused"].is_object();
+    let used = both.iter().find(|s| !refused(s));
+    let answered = |s: &Value| {
+        let ago = s["answered_ms_ago"].as_u64().map(imessage_health::age_text);
+        ago.map_or_else(
+            || "no model has answered with it since the daemon started".to_string(),
+            |ago| format!("a model last answered with it {ago} ago"),
+        )
+    };
+    let line = |s: &Value| {
+        let name = text(&s["credential"]);
+        let ok = !refused(s);
+        let is_used = used.is_some_and(|used| used["credential"] == s["credential"]);
+        let says = if !ok {
+            let since = imessage_health::age_text(s["refused"]["for_ms"].as_u64().unwrap_or(0));
+            let then = match used {
+                Some(other) => format!("turns use `{}` meanwhile", text(&other["credential"])),
+                None => "the other is refused too, so turns wait".into(),
+            };
+            format!(
+                "GitHub refuses the `{name}` sign-in, first seen {since} ago ({}); {then}",
+                text(&s["refused"]["why"])
+            )
+        } else if is_used {
+            format!("`{name}` is in use; {}", answered(s))
+        } else if s["listed"] == true {
+            format!(
+                "`{name}` is the spare: GitHub just listed its models for it, which doesn't prove that they answer; {}",
+                answered(s)
+            )
+        } else {
+            let why = s["unchecked"].as_str().map(|why| format!(" ({why})"));
+            format!(
+                "`{name}` is the spare, not checked yet{}",
+                why.unwrap_or_default()
+            )
+        };
+        Line {
+            area: "copilot".into(),
+            ok,
+            says,
+            fix: (!ok).then(|| {
+                let agent = shell_word(&text(&s["agent"]));
+                format!(
+                    "sign in again: {}",
+                    ouro_daemon::providers::sign_in(&agent, &name)
+                )
+            }),
+            actor: (!ok).then(|| "agent-runnable".into()),
+            problem: Some(format!("sign_in_refused {name}")),
+            unread: ok && s["listed"] != true && s["answered_ms_ago"].is_null(),
+            ..Line::default()
+        }
+    };
+    let mut lines: Vec<Line> = both.iter().map(line).collect();
+    if let [first, second] = &both[..]
+        && let Some((one, other)) = first["kind"].as_str().zip(second["kind"].as_str())
+    {
+        let says = if one == other {
+            format!(
+                "both sign-ins are the same kind ({one}), and whether they share an app or an account can't be told from here, so one cancelled approval may end both"
+            )
+        } else {
+            format!(
+                "the sign-ins are of different kinds ({one}, {other}), so not from the same app; whether they share an account can't be told from here"
+            )
+        };
+        lines.push(Line::green("copilot", says));
+    }
+    lines
 }
 
 /// One line per turn whose client has gone: how long it has run and when it last made progress.
@@ -1915,6 +2047,7 @@ pub(crate) fn lines(data: &Value) -> Vec<Line> {
     out.extend(detached.iter().map(detached_line));
     let waits = data["credential_waits"].as_array().unwrap_or(&empty);
     out.extend(waits.iter().map(credential_wait_line));
+    out.extend(copilot_lines(&data["copilot_sign_ins"]));
 
     // A send with no receipt is already red on its sense's line; one problem, one red line.
     let sends_on_a_sense = sense_codes.contains(&"sense_sends_unconfirmed");
@@ -2638,6 +2771,90 @@ mod tests {
         );
         let sign_in = "`ouro auth --agent keeper --provider github-copilot`";
         assert_eq!(line.fix.unwrap(), format!("sign in again: {sign_in}"));
+    }
+
+    #[test]
+    fn two_copilot_sign_ins_have_a_line_each_and_a_refused_one_is_red() {
+        let first = |refused: Value| json!({"credential": "github-copilot", "answered_ms_ago": 60_000, "listed_ms_ago": null, "refused": refused});
+        let second = json!({"credential": SECOND_COPILOT, "answered_ms_ago": null, "listed_ms_ago": 0, "refused": null});
+        let refused = |out: bool| json!({"why": "HTTP 401: Bad credentials", "for_ms": 7_200_000, "signed_out": out});
+        let kinds = |unchecked: Value| {
+            vec![
+                json!({"credential": "github-copilot", "kind": "OAuth app token", "unchecked": null}),
+                json!({"credential": SECOND_COPILOT, "kind": "GitHub App user token", "unchecked": unchecked}),
+            ]
+        };
+        let read = |checked: Option<&[Value]>, here: &[Value], running: &Value| {
+            let data = copilot_sign_ins(checked, here, Some(running), "my agent").unwrap();
+            copilot_lines(&data)
+        };
+        assert_eq!(copilot_sign_ins(None, &[], None, "a"), None);
+        let one = json!([first(Value::Null)]);
+        assert_eq!(copilot_sign_ins(None, &[], Some(&one), "a"), None);
+
+        let checked = kinds(Value::Null);
+        let both = [first(Value::Null), second.clone()];
+        let fine = read(Some(&checked), &both, &one);
+        assert!(fine.iter().all(|line| line.ok && !line.unread), "{fine:?}");
+        assert!(fine[0].says.starts_with("`github-copilot` is in use"));
+        assert!(
+            fine[1].says.contains("doesn't prove that they answer"),
+            "{}",
+            fine[1].says
+        );
+        assert!(fine[2].says.contains("not from the same app"));
+
+        // GitHub down: nothing is known of the spare.
+        let down = read(Some(&kinds(json!("HTTP 503"))), &[], &one);
+        assert!(down[1].ok && down[1].unread);
+        assert!(down[1].says.ends_with("not checked yet (HTTP 503)"));
+
+        // Turns are answered on the second, and the first is still red.
+        let here = [first(refused(true)), second.clone()];
+        let lines = read(Some(&checked), &here, &json!([]));
+        assert!(!lines[0].ok && lines[1].ok);
+        assert!(
+            lines[0].says.contains("`github-copilot` sign-in")
+                && lines[0].says.contains("Bad credentials")
+                && lines[0].says.contains("turns use `github-copilot-second`"),
+            "{}",
+            lines[0].says
+        );
+        assert_eq!(
+            lines[0].problem.as_deref(),
+            Some("sign_in_refused github-copilot")
+        );
+        assert_eq!(
+            lines[0].fix.as_deref(),
+            Some("sign in again: `ouro auth --agent 'my agent' --provider github-copilot`")
+        );
+        assert!(lines[1].says.contains("is in use"));
+
+        // What only the running daemon saw counts, unless GitHub lists models for it again. A
+        // listing doesn't end a refusal for want of access.
+        let listed = json!({"credential": "github-copilot", "answered_ms_ago": null, "listed_ms_ago": 0, "refused": null});
+        let now = [listed, second.clone()];
+        for (signed_out, red) in [(true, false), (false, true)] {
+            let running = json!([first(refused(signed_out))]);
+            assert_eq!(!read(Some(&checked), &now, &running)[0].ok, red);
+        }
+
+        let mut spare = second;
+        spare["refused"] = refused(true);
+        let lines = read(None, &[], &json!([first(refused(true)), spare]));
+        assert_eq!(lines.len(), 2, "no kinds without the credentials");
+        assert!(
+            lines
+                .iter()
+                .all(|line| !line.ok && line.says.contains("so turns wait"))
+        );
+        assert!(
+            lines[1]
+                .fix
+                .as_ref()
+                .unwrap()
+                .contains("--provider github-copilot --second")
+        );
     }
 
     #[test]

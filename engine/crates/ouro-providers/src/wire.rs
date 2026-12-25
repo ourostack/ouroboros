@@ -97,8 +97,8 @@ fn has_context_hint(lower: &str) -> bool {
 }
 
 /// Whether `err` says the request did not fit the model's context window. Such a request needs
-/// compaction, not a retry or another provider: overflow is never an outage, so failover and
-/// account pools pass it straight back to the caller.
+/// compaction, not a retry or another provider: overflow is never an outage, so failover
+/// passes it straight back to the caller.
 pub fn is_context_overflow(err: &ModelError) -> bool {
     matches!(err, ModelError::ContextOverflow(_))
 }
@@ -864,7 +864,7 @@ impl<D: Decoder + 'static> Iterator for DecodedStream<D> {
 }
 
 /// Pulls the first item so an in-stream outage (e.g. an `overloaded_error` event) surfaces as a
-/// start failure that pools and failover chains can act on.
+/// start failure that failover chains can act on.
 pub fn prime_stream(mut stream: ModelStream) -> Result<ModelStream, ModelError> {
     match stream.next() {
         Some(Err(e)) => Err(e),

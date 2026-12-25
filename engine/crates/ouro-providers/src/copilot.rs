@@ -828,6 +828,19 @@ fn base_headers(c: &CopilotConfig, bearer: &str) -> Vec<(String, String)> {
     h
 }
 
+/// Whether Copilot said that this sign-in may not use it, rather than anything about the request.
+/// Those are a 401 and the two 403s GitHub Desktop tells apart by their text
+/// (<https://github.com/desktop/desktop/blob/development/app/src/lib/api.ts>, read 2026-12-25). Any
+/// other 403 may be a policy or content decision that a second sign-in must not get around.
+pub fn is_sign_in_turned_away(err: &ModelError) -> bool {
+    const NO_ACCESS: [&str; 2] = [
+        "authorization rejected (HTTP 403): unauthorized: not licensed to use Copilot",
+        "authorization rejected (HTTP 403): unauthorized: not authorized to use this Copilot feature",
+    ];
+    is_auth_rejected(err)
+        || matches!(err, ModelError::Invalid(why) if NO_ACCESS.iter().any(|no| why.starts_with(no)))
+}
+
 fn is_auth_rejected(err: &ModelError) -> bool {
     matches!(err, ModelError::SignInRefused { .. })
 }

@@ -5,10 +5,10 @@
 //! is held in zeroized process memory and registered with [`SecretRedactor`] so it cannot leak
 //! into logs, telemetry, errors, or HTTP responses.
 
-use ouro_core::NotYet;
 use ouro_core::macos_keychain as mac;
 pub(crate) use ouro_core::ouro_cli::output_by;
 use ouro_core::redact::SecretRedactor;
+use ouro_core::{ModelError, NotYet};
 use ouro_vault::AgentVault;
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -222,25 +222,39 @@ impl KeychainBackend for MemoryKeychain {
 #[derive(Debug, Default, Clone, Copy)]
 pub struct OsKeychain;
 
-/// The Copilot credential in an agent's own vault, read and saved with this machine's saved
-/// unlock. It is how a machine whose keychain lost v2's copy gets it back.
+/// The name an agent's second Copilot sign-in is stored under, beside `github-copilot`. It is used
+/// while GitHub refuses the first.
+pub const SECOND_COPILOT: &str = "github-copilot-second";
+
+/// Whether `provider` is a name a lane gives GitHub Copilot.
+pub(crate) fn is_copilot(provider: &str) -> bool {
+    matches!(provider, "github-copilot" | "copilot")
+}
+
+/// The Copilot credentials in an agent's own vault, read, saved and removed with this machine's
+/// saved unlock. It is how a machine whose keychain lost v2's copy gets it back.
 pub(crate) fn provider_vault(
     vault: AgentVault,
 ) -> (Arc<ProviderVaultReader>, Arc<ProviderVaultSaver>) {
     // 30 s: a first vault sync takes seconds (Ari's agents, 2026-12-23).
     const WAIT: std::time::Duration = std::time::Duration::from_secs(30);
     let keep = vault.clone();
-    let read = move || {
-        let Some(text) = vault.within(WAIT, |v| v.copilot_credential())? else {
+    let read = move |name: &str| {
+        let item = CredentialManager::item_path(name);
+        let Some(text) = vault.within(WAIT, move |v| v.copilot_credential(&item))? else {
             return Ok(None);
         };
         ouro_providers::CopilotConfig::from_credential_str(&text)
             .map_err(|_| "the vault holds an invalid Copilot credential")?;
         Ok(Some(text))
     };
-    let save = move |secret: &str| {
-        let secret = Zeroizing::new(secret.to_owned());
-        Ok(keep.within(WAIT, move |v| v.save_copilot_credential(&secret))?)
+    let save = move |name: &str, secret: Option<&str>| {
+        let item = CredentialManager::item_path(name);
+        let secret = secret.map(|secret| Zeroizing::new(secret.to_owned()));
+        Ok(keep.within(WAIT, move |v| match &secret {
+            Some(secret) => v.save_copilot_credential(&item, secret),
+            None => v.remove(&item),
+        })?)
     };
     (Arc::new(read), Arc::new(save))
 }
@@ -252,12 +266,25 @@ fn a_copilot_credential_goes_to_the_agents_vault_and_comes_back() {
     let home = tempfile::tempdir().unwrap();
     let server = ouro_vault::stand_in::StandIn::start("ada@ouro.bot", "open sesame");
     let (read, save) = provider_vault(server.vault(home.path(), "ada"));
-    assert_eq!(read(), Ok(None));
-    save(r#"{"githubToken":"synthetic","baseUrl":"https://copilot.invalid"}"#).unwrap();
-    let kept = read().unwrap().unwrap();
+    let first = "github-copilot";
+    assert_eq!(read(first), Ok(None));
+    let secret = r#"{"githubToken":"synthetic","baseUrl":"https://copilot.invalid"}"#;
+    save(first, Some(secret)).unwrap();
+    let kept = read(first).unwrap().unwrap();
     let kept = ouro_providers::CopilotConfig::from_credential_str(&kept).unwrap();
     assert_eq!(kept.base_url, "https://copilot.invalid");
-    assert!(save("{}").unwrap_err().contains("has no token"));
+    assert!(
+        save(first, Some("{}"))
+            .unwrap_err()
+            .contains("has no token")
+    );
+
+    save(SECOND_COPILOT, Some("gho_other")).unwrap();
+    assert!(read(SECOND_COPILOT).unwrap().unwrap().contains("gho_other"));
+    save(SECOND_COPILOT, None).unwrap();
+    save(SECOND_COPILOT, None).unwrap();
+    assert_eq!(read(SECOND_COPILOT), Ok(None));
+    assert!(read(first).unwrap().unwrap().contains("synthetic"));
 
     let locked = ouro_vault::AgentVault::at(
         ouro_vault::Unlocks::in_one_store(home.path().into(), ouro_vault::StoreKind::PlaintextFile),
@@ -265,11 +292,11 @@ fn a_copilot_credential_goes_to_the_agents_vault_and_comes_back() {
     );
     let (read, save) = provider_vault(locked);
     assert!(
-        read()
+        read(first)
             .unwrap_err()
             .contains("ouro vault unlock --agent bob")
     );
-    assert!(save("synthetic").is_err());
+    assert!(save(first, Some("synthetic")).is_err());
 }
 
 #[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
@@ -689,6 +716,8 @@ pub struct CredentialManager {
     redactor: Arc<SecretRedactor>,
     /// The turns waiting to read each provider's credential.
     waits: Mutex<BTreeMap<String, Waiting>>,
+    /// How the provider took each credential, until [`Self::forget`].
+    standings: Mutex<BTreeMap<String, Arc<Standing>>>,
     /// How often [`Self::forget`] ran for each provider, so whoever keeps something read before
     /// then knows it may be out of date.
     forgotten: Mutex<HashMap<String, u64>>,
@@ -700,6 +729,65 @@ struct Waiting {
     why: String,
     /// The provider refused the credential, which could be read.
     refused: bool,
+}
+
+/// How a provider took one credential since this process first used it. A credential that replaces
+/// it gets its own, so a late refusal of the old one says nothing about the new one.
+#[derive(Default)]
+pub(crate) struct Standing(Mutex<Taken>);
+
+#[derive(Default)]
+struct Taken {
+    refused: Option<Refusal>,
+    /// When a model last answered with it.
+    answered_ms: Option<u64>,
+    /// When the provider last listed its models for it.
+    listed_ms: Option<u64>,
+}
+
+struct Refusal {
+    why: String,
+    since_ms: u64,
+    last_ms: u64,
+    /// The provider didn't take the credential at all, so a listing for it shows that it does now.
+    /// A listing says nothing about one it took and gave no access.
+    signed_out: bool,
+}
+
+impl Standing {
+    fn taken(&self) -> MutexGuard<'_, Taken> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Notes a refusal, and says whether it is news.
+    pub(crate) fn refused(&self, error: &ModelError, now_ms: u64) -> bool {
+        let mut taken = self.taken();
+        let since = taken.refused.as_ref().map(|refusal| refusal.since_ms);
+        taken.refused = Some(Refusal {
+            why: error.to_string(),
+            since_ms: since.unwrap_or(now_ms),
+            last_ms: now_ms,
+            signed_out: matches!(error, ModelError::SignInRefused { .. }),
+        });
+        since.is_none()
+    }
+
+    pub(crate) fn answered(&self, now_ms: u64) {
+        let mut taken = self.taken();
+        taken.refused = None;
+        taken.answered_ms = Some(now_ms);
+    }
+
+    pub(crate) fn listed(&self, now_ms: u64) {
+        let mut taken = self.taken();
+        taken.refused.take_if(|refusal| refusal.signed_out);
+        taken.listed_ms = Some(now_ms);
+    }
+
+    pub(crate) fn refused_ms_ago(&self, now_ms: u64) -> Option<u64> {
+        let taken = self.taken();
+        Some(now_ms.saturating_sub(taken.refused.as_ref()?.last_ms))
+    }
 }
 
 /// Turns' wait for a credential, over when dropped.
@@ -721,33 +809,35 @@ impl Drop for CredentialWait {
     }
 }
 
-type ProviderVaultReader = dyn Fn() -> Result<Option<Zeroizing<String>>, String> + Send + Sync;
-type ProviderVaultSaver = dyn Fn(&str) -> Result<(), String> + Send + Sync;
+/// Reads the credential of that name.
+type ProviderVaultReader = dyn Fn(&str) -> ProviderVaultRead + Send + Sync;
+/// Saves the credential of that name, or removes it.
+type ProviderVaultSaver = dyn Fn(&str, Option<&str>) -> Result<(), String> + Send + Sync;
 type ProviderVaultRead = Result<Option<Zeroizing<String>>, String>;
 
 struct ReadOnlyProviderVault {
     read: Arc<ProviderVaultReader>,
-    /// The latest answer, with the `as_of` it was read for.
-    last: Mutex<Option<(Instant, u64, ProviderVaultRead)>>,
+    /// The latest answer for each credential, with the `as_of` it was read for.
+    last: Mutex<HashMap<String, (Instant, u64, ProviderVaultRead)>>,
 }
 
 impl ReadOnlyProviderVault {
     /// The vault's copy, from a recent read if that was for the same `as_of`: the credential's
     /// [`CredentialManager::times_forgotten`].
-    fn get(&self, as_of: u64) -> ProviderVaultRead {
+    fn get(&self, name: &str, as_of: u64) -> ProviderVaultRead {
         let mut last = self
             .last
             .lock()
             .map_err(|_| "provider vault reader is unavailable")?;
         // A single doctor probe reads both lanes and checks custody; share the vault response.
-        if let Some((at, read_for, result)) = &*last
+        if let Some((at, read_for, result)) = last.get(name)
             && *read_for == as_of
             && at.elapsed() < std::time::Duration::from_secs(30)
         {
             return result.clone();
         }
-        let result = (self.read)();
-        *last = Some((Instant::now(), as_of, result.clone()));
+        let result = (self.read)(name);
+        last.insert(name.into(), (Instant::now(), as_of, result.clone()));
         result
     }
 }
@@ -763,6 +853,7 @@ impl CredentialManager {
             keychain: Arc::new(OsKeychain),
             redactor,
             waits: Mutex::default(),
+            standings: Mutex::default(),
             forgotten: Mutex::default(),
         }
     }
@@ -814,6 +905,45 @@ impl CredentialManager {
         }
     }
 
+    /// How the provider takes the credential stored as `name` now.
+    pub(crate) fn standing(&self, name: &str) -> Arc<Standing> {
+        let mut standings = self.standings();
+        Arc::clone(standings.entry(name.into()).or_default())
+    }
+
+    fn standings(&self) -> MutexGuard<'_, BTreeMap<String, Arc<Standing>>> {
+        self.standings
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// How GitHub took each Copilot sign-in since this process started, as `GET /v1/status` shows
+    /// it. One that wasn't asked with yet isn't there.
+    pub fn sign_ins(&self, now_ms: u64) -> Vec<Value> {
+        let ago = |at: u64| now_ms.saturating_sub(at);
+        self.standings()
+            .iter()
+            .filter(|(name, _)| is_copilot(name) || *name == SECOND_COPILOT)
+            .filter_map(|(name, standing)| {
+                let taken = standing.taken();
+                let refused = taken.refused.as_ref();
+                let known = refused.is_some() || taken.answered_ms.or(taken.listed_ms).is_some();
+                known.then(|| {
+                    json!({
+                        "credential": name,
+                        "answered_ms_ago": taken.answered_ms.map(ago),
+                        "listed_ms_ago": taken.listed_ms.map(ago),
+                        "refused": refused.map(|refusal| json!({
+                            "why": self.redactor.redact(&refusal.why),
+                            "for_ms": ago(refusal.since_ms),
+                            "signed_out": refusal.signed_out,
+                        })),
+                    })
+                })
+            })
+            .collect()
+    }
+
     /// The credentials turns wait for, as `GET /v1/status` shows them.
     pub(crate) fn credential_waits(&self, now_ms: u64) -> Vec<Value> {
         self.waits()
@@ -844,7 +974,7 @@ impl CredentialManager {
     pub fn with_provider_vault(mut self, read: Arc<ProviderVaultReader>) -> Self {
         self.provider_vault = Some(ReadOnlyProviderVault {
             read,
-            last: Mutex::new(None),
+            last: Mutex::default(),
         });
         self
     }
@@ -1123,7 +1253,9 @@ impl CredentialManager {
     }
 
     pub fn vault_reads_provider(&self, provider: &str) -> bool {
-        self.vault_connected() || (provider == "github-copilot" && self.provider_vault.is_some())
+        self.vault_connected()
+            || (matches!(provider, "github-copilot" | SECOND_COPILOT)
+                && self.provider_vault.is_some())
     }
 
     fn read_provider_vault(
@@ -1131,14 +1263,12 @@ impl CredentialManager {
         provider: &str,
     ) -> Result<Option<Zeroizing<String>>, CredentialError> {
         match (&self.provider_vault, provider) {
-            (Some(vault), "github-copilot") => {
-                vault.get(self.times_forgotten(provider)).map_err(|detail| {
-                    CredentialError::Backend {
-                        backend: "vaultwarden",
-                        detail,
-                    }
-                })
-            }
+            (Some(vault), "github-copilot" | SECOND_COPILOT) => vault
+                .get(provider, self.times_forgotten(provider))
+                .map_err(|detail| CredentialError::Backend {
+                    backend: "vaultwarden",
+                    detail,
+                }),
             _ => Ok(None),
         }
     }
@@ -1159,13 +1289,23 @@ impl CredentialManager {
                 detail: "credential must not be empty".into(),
             });
         }
-        if matches!(provider, "github-copilot" | "copilot") {
-            ouro_providers::CopilotConfig::from_credential_str(trimmed).map_err(|e| {
-                CredentialError::Invalid {
-                    provider: provider.into(),
-                    detail: e.to_string(),
-                }
-            })?;
+        if is_copilot(provider) || provider == SECOND_COPILOT {
+            let invalid = |detail: String| CredentialError::Invalid {
+                provider: provider.into(),
+                detail,
+            };
+            let read = ouro_providers::CopilotConfig::from_credential_str;
+            let given = read(trimmed).map_err(|e| invalid(e.to_string()))?;
+            if provider == SECOND_COPILOT
+                && let Ok(first) = self.resolve("github-copilot", &CredentialLookup::default())
+                && let Ok(first) = read(&first.secret)
+                && first.credential_token() == given.credential_token()
+            {
+                return Err(invalid(
+                    "it is the same token as the `github-copilot` one, so both would stop at once"
+                        .into(),
+                ));
+            }
         }
         let item = Self::item_path(provider);
         let source = if let Some(vault) = &self.vault {
@@ -1200,22 +1340,43 @@ impl CredentialManager {
         secret: &str,
     ) -> Option<Result<(), String>> {
         let save = self.provider_vault_save.as_ref()?;
-        if self.vault.is_some() || !matches!(provider, "github-copilot" | "copilot") {
+        if self.vault.is_some() || !(is_copilot(provider) || provider == SECOND_COPILOT) {
             return None;
         }
-        let saved = save(secret.trim());
-        if saved.is_ok()
-            && let Some(vault) = &self.provider_vault
-            && let Ok(mut last) = vault.last.lock()
-        {
-            // The next custody check reads the vault again instead of an answer from before.
-            *last = None;
+        let name = if is_copilot(provider) {
+            "github-copilot"
+        } else {
+            provider
+        };
+        let saved = save(name, Some(secret.trim()));
+        if saved.is_ok() {
+            self.vault_answer_is_old(name);
         }
         Some(saved)
     }
 
-    /// Removes a provider credential from memory, vault, and keychain.
+    /// Has the next look at the vault read it again instead of using an answer from before.
+    fn vault_answer_is_old(&self, name: &str) {
+        if let Some(vault) = &self.provider_vault
+            && let Ok(mut last) = vault.last.lock()
+        {
+            last.remove(name);
+        }
+    }
+
+    /// Removes a provider credential from memory, vault, and keychain. `ouro` keeps
+    /// `github-copilot`'s record in the agent's vault too, so that one stays there. The second
+    /// sign-in's is only v2's, and left there it would come back.
     pub fn delete(&self, provider: &str) -> Result<(), CredentialError> {
+        if let Some(save) = &self.provider_vault_save
+            && provider == SECOND_COPILOT
+        {
+            save(provider, None).map_err(|detail| CredentialError::Backend {
+                backend: "vaultwarden",
+                detail,
+            })?;
+            self.vault_answer_is_old(provider);
+        }
         if let Ok(mut guard) = self.memory.write() {
             guard.remove(provider);
         }
@@ -1286,13 +1447,16 @@ impl CredentialManager {
         })
     }
 
-    /// The vault's Copilot record has no place for an integration id, so the one this machine keeps
+    /// The Copilot record `ouro` shares has no place for an integration id, so the one this machine keeps
     /// goes on with the new token.
     fn with_kept_integration(
         &self,
         provider: &str,
         secret: Zeroizing<String>,
     ) -> Zeroizing<String> {
+        if provider == SECOND_COPILOT {
+            return secret;
+        }
         let object = |text: &str| serde_json::from_str::<serde_json::Map<String, Value>>(text).ok();
         let names = ["integration_id", "integrationId"];
         let kept = self
@@ -1318,6 +1482,7 @@ impl CredentialManager {
     pub fn forget(&self, provider: &str) {
         let mut memory = self.memory.write().unwrap_or_else(PoisonError::into_inner);
         memory.remove(provider);
+        self.standings().remove(provider);
         // Under the lock, so nothing read before this is remembered after it.
         *self.counts().entry(provider.into()).or_default() += 1;
     }

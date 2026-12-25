@@ -71,7 +71,7 @@ fn a_lost_keychain_copy_comes_back_from_the_vault_and_is_put_back() {
     let count = reads.clone();
     let recovering = CredentialManager::new("reset-mac", Arc::new(SecretRedactor::new()))
         .with_keychain(keychain.clone())
-        .with_provider_vault(Arc::new(move || {
+        .with_provider_vault(Arc::new(move |_: &str| {
             count.fetch_add(1, Ordering::Relaxed);
             Ok(Some(zeroize::Zeroizing::new(payload.into())))
         }));
@@ -90,7 +90,7 @@ fn a_lost_keychain_copy_comes_back_from_the_vault_and_is_put_back() {
     // The next start finds it in the keychain and doesn't ask the vault.
     let restarted = CredentialManager::new("reset-mac", Arc::new(SecretRedactor::new()))
         .with_keychain(keychain.clone())
-        .with_provider_vault(Arc::new(|| Err("the vault isn't asked".into())));
+        .with_provider_vault(Arc::new(|_: &str| Err("the vault isn't asked".into())));
     let found = restarted
         .resolve("github-copilot", &CredentialLookup::default())
         .unwrap();
@@ -105,11 +105,13 @@ fn this_machine_takes_the_vaults_copy_and_leaves_the_vault_alone() {
     let keychain = Arc::new(MemoryKeychain::new());
     let manager = CredentialManager::new("taker", Arc::new(SecretRedactor::new()))
         .with_keychain(keychain.clone())
-        .with_provider_vault(Arc::new(move || {
+        .with_provider_vault(Arc::new(move |_: &str| {
             let answer: Result<Option<&str>, String> = read.lock().unwrap().clone();
             Ok(answer?.map(|token| json!({"token": token}).to_string().into()))
         }))
-        .with_provider_vault_save(Arc::new(|_: &str| panic!("the vault is only read")));
+        .with_provider_vault_save(Arc::new(|_: &str, _: Option<&str>| {
+            panic!("the vault is only read")
+        }));
     let kept = || {
         let found = manager.resolve("github-copilot", &CredentialLookup::default());
         found.unwrap().secret.to_string()
@@ -169,7 +171,7 @@ fn the_vaults_copy_is_used_where_the_keychain_cannot_be_written() {
     let manager = |keychain| {
         CredentialManager::new("no-keychain", Arc::new(SecretRedactor::new()))
             .with_keychain(Arc::new(ReadOnlyKeychain(keychain)))
-            .with_provider_vault(Arc::new(|| {
+            .with_provider_vault(Arc::new(|_: &str| {
                 Ok(Some(
                     r#"{"token":"gho_synthetic_vault"}"#.to_string().into(),
                 ))
@@ -241,7 +243,7 @@ fn a_slow_vault_read_does_not_undo_a_credential_stored_meanwhile() {
     let stored = keychain.clone();
     let manager = CredentialManager::new("slow-vault", Arc::new(SecretRedactor::new()))
         .with_keychain(keychain.clone())
-        .with_provider_vault(Arc::new(move || {
+        .with_provider_vault(Arc::new(move |_: &str| {
             stored
                 .set("ouroboros-v2.slow-vault", "providers/github-copilot", "new")
                 .unwrap();
@@ -264,8 +266,8 @@ fn auth_saves_a_copilot_copy_in_the_vault_and_says_when_it_could_not() {
     let into = saved.clone();
     let manager = CredentialManager::new("auth-copy", Arc::new(SecretRedactor::new()))
         .with_keychain(Arc::new(MemoryKeychain::new()))
-        .with_provider_vault_save(Arc::new(move |secret: &str| {
-            into.lock().unwrap().push(secret.to_string());
+        .with_provider_vault_save(Arc::new(move |_: &str, secret: Option<&str>| {
+            into.lock().unwrap().extend(secret.map(String::from));
             Ok(())
         }));
     let given = r#" {"token":"gho_synthetic_given"} "#;
@@ -288,7 +290,9 @@ fn auth_saves_a_copilot_copy_in_the_vault_and_says_when_it_could_not() {
 
     let refused = CredentialManager::new("auth-copy", Arc::new(SecretRedactor::new()))
         .with_keychain(Arc::new(MemoryKeychain::new()))
-        .with_provider_vault_save(Arc::new(|_: &str| Err("vault locked".into())));
+        .with_provider_vault_save(Arc::new(|_: &str, _: Option<&str>| {
+            Err("vault locked".into())
+        }));
     assert_eq!(
         refused.save_to_provider_vault("github-copilot", given),
         Some(Err("vault locked".into()))
@@ -297,7 +301,7 @@ fn auth_saves_a_copilot_copy_in_the_vault_and_says_when_it_could_not() {
     // A connected vault already took it in `store`.
     let connected = CredentialManager::new("auth-copy", Arc::new(SecretRedactor::new()))
         .with_vault(Arc::new(MemoryVaultBackend::new()))
-        .with_provider_vault_save(Arc::new(|_: &str| Err("not asked".into())));
+        .with_provider_vault_save(Arc::new(|_: &str, _: Option<&str>| Err("not asked".into())));
     assert_eq!(
         connected.save_to_provider_vault("github-copilot", given),
         None
@@ -806,7 +810,7 @@ fn github_copilot_json_credential_uses_direct_ghe_bearer_and_redacts_inner_token
     // 4. A new copy with only the vault can run both provider calls against the saved endpoint.
     let vault_creds = CredentialManager::new("fresh-copy", Arc::new(SecretRedactor::new()))
         .with_keychain(Arc::new(MemoryKeychain::new()))
-        .with_provider_vault(Arc::new(move || {
+        .with_provider_vault(Arc::new(move |_: &str| {
             Ok(Some(zeroize::Zeroizing::new(ghe_payload.clone())))
         }));
     let transport = Arc::new(FakeTransport::new());
@@ -831,7 +835,7 @@ fn github_copilot_json_credential_uses_direct_ghe_bearer_and_redacts_inner_token
     let exec = build_lane_executor(
         &bundle.agent,
         LaneName::Outward,
-        &vault_creds,
+        &Arc::new(vault_creds),
         &CredentialLookup::default(),
         transport.clone(),
         Arc::new(ManualClock::new(1_000)),
@@ -1763,6 +1767,7 @@ fn doctor_names_a_lane_model_its_provider_does_not_offer_and_fails_open_otherwis
                 .to_string(),
         )
         .unwrap();
+    let creds = Arc::new(creds);
     let models = |ids: &[&str]| {
         let data: Vec<Value> = ids.iter().map(|id| json!({"id": id})).collect();
         FakeResponse::json(200, &json!({ "data": data }))
@@ -1854,6 +1859,7 @@ fn lane_probe(
                 .to_string(),
         )
         .unwrap();
+    let creds = Arc::new(creds);
     let clock = Arc::new(ManualClock::new(1_000));
     let sleeper = Arc::new(RecordingSleeper::advancing(clock.clone()));
     let probes = ouro_daemon::providers::probe_lane_models(
@@ -2174,6 +2180,7 @@ fn a_turn_whose_every_model_is_rate_limited_midway_waits_and_completes() {
     let creds = CredentialManager::new("limited-agent", Arc::new(SecretRedactor::new()))
         .with_keychain(Arc::new(MemoryKeychain::new()));
     creds.store("anthropic", "sk-ant-synthetic-key").unwrap();
+    let creds = Arc::new(creds);
     let reply = |block: Value, delta: Value, stop: &str| {
         let events = [
             json!({"type":"message_start","message":{"usage":{"input_tokens":5}}}),

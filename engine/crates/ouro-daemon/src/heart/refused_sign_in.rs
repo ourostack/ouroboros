@@ -20,7 +20,7 @@ use std::time::{Duration, Instant};
 /// provider may have been wrong, and a fallback may be back.
 // 60 s: lane lost-sign-in-never-stops-us, 2026-12-25, a guess: `ouro-v2 auth` ends the wait within
 // seconds, so this only sets how late a turn hears of a change nobody told the daemon about.
-const ASK_AGAIN: Duration = Duration::from_secs(60);
+pub(crate) const ASK_AGAIN: Duration = Duration::from_secs(60);
 
 /// How soon a stop ends the wait.
 const STOP_CHECK: Duration = Duration::from_millis(50);

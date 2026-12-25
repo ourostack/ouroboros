@@ -220,6 +220,14 @@ impl Account {
     }
 
     fn save(&mut self, id: &str, body: &str) -> (u16, Value) {
+        if let Some(id) = id.strip_suffix("/delete") {
+            let ciphers = self.sync["ciphers"].as_array_mut().expect("a list");
+            let Some(cipher) = ciphers.iter_mut().find(|c| c["id"] == id) else {
+                return (404, Value::Null);
+            };
+            cipher["deletedDate"] = json!("2026-12-24T00:00:02Z");
+            return (200, Value::Null);
+        }
         let Ok(mut cipher) = serde_json::from_str::<Value>(body) else {
             return (400, Value::Null);
         };
