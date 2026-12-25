@@ -12,7 +12,7 @@
 //! step or consequential tool call, and a barge-in cancels the turn at its next step. Guidance
 //! the turn never saw is the host's to requeue or report, so the daemon leaves it on the token.
 
-use crate::friends_living;
+use crate::friends_living::{self, ToldSoFar};
 use crate::hands::outbound_record::{Sent, sent_text};
 use crate::proprioception::receipts;
 use crate::{Daemon, TurnRequest};
@@ -21,7 +21,7 @@ use ouro_core::{CancelToken, ModelExecutor, OsRng, Trust, random_hex};
 use ouro_mind::LaneName;
 use ouro_sense_host::config::{HostConfig, SenseBinding, TransportBinding, token_digest};
 use ouro_sense_host::friends::BundleFriends;
-use ouro_sense_host::host::{Host, HostParts, Said};
+use ouro_sense_host::host::{Host, HostParts, Said, Told};
 use ouro_sense_host::media::MediaPolicy;
 use ouro_sense_host::preview::Ffmpeg;
 use ouro_sense_host::relay::Handed;
@@ -170,35 +170,67 @@ fn reply_from_error(err: crate::DaemonError) -> TurnReply {
 impl DaemonTurnRunner {
     /// Runs the turn the host knows as `key`, telling friends each message it reads: those it
     /// opens with, or `opened` when the host keeps none for it, then each one that joins it, in
-    /// order and all of them before its answer.
+    /// order with what it writes in the room meanwhile, and all of them before its answer. Also
+    /// says what friends was told.
     fn telling<T>(
         &self,
         turn: &TurnRequest,
         key: &str,
         opened: Vec<Said>,
         run: impl FnOnce() -> T,
-    ) -> T {
+    ) -> (T, ToldSoFar) {
         let host = self.daemon.sense_host();
         let (opened, reads) = match host.as_ref().and_then(|host| host.said(key)) {
             Some((opened, reads)) => (opened, Some(reads)),
             None => (opened, None),
         };
         self.daemon.observe_said(turn, &opened);
+        let mut last_read = opened.last().and_then(|said| said.message_id.clone());
         std::thread::scope(|scope| {
-            scope.spawn(move || {
-                for said in reads.into_iter().flatten() {
-                    self.daemon.observe_said(turn, &[said]);
+            let telling = scope.spawn(move || {
+                // What the turn opened with may have come after what an earlier attempt wrote.
+                let mut so_far = ToldSoFar {
+                    wrote: 0,
+                    read_since: true,
+                };
+                for told in reads.into_iter().flatten() {
+                    match told {
+                        Told::Read(said) => {
+                            self.daemon.observe_said(turn, std::slice::from_ref(&said));
+                            last_read = said.message_id;
+                            so_far.read_since = true;
+                        }
+                        Told::Wrote {
+                            message_id,
+                            earlier,
+                            done,
+                        } => {
+                            // friends knows a message it has by its id. Without one it would
+                            // count it twice.
+                            if !earlier || message_id.is_some() {
+                                let (id, to) = (message_id.as_deref(), last_read.as_deref());
+                                self.daemon.observe_wrote(turn, id, to);
+                            }
+                            so_far.wrote += 1;
+                            so_far.read_since &= earlier;
+                            drop(done);
+                        }
+                    }
                 }
+                so_far
             });
-            let _end = AllSaid(host.as_ref(), key);
-            run()
+            let ran = {
+                let _end = AllSaid(host.as_ref(), key);
+                run()
+            };
+            (ran, telling.join().unwrap_or_default())
         })
     }
 
-    /// Tells friends what `turn` answered.
-    fn tell_answer(&self, turn: &TurnRequest, report: &crate::TurnReport) {
+    /// Tells friends what `turn` answered, less what it was `told` while the turn ran.
+    fn tell_answer(&self, turn: &TurnRequest, report: &crate::TurnReport, told: &ToldSoFar) {
         if observe_answer(turn, report) {
-            self.daemon.observe_answer(turn, report);
+            self.daemon.observe_answer(turn, report, told);
         }
     }
 
@@ -289,7 +321,7 @@ impl TurnRunner for DaemonTurnRunner {
         turn.clean_context = req.clean_context;
         turn.inbound_key = req.inbound_key.clone();
         let turn = &turn;
-        let ran = self.telling(turn, key, vec![friends_living::opening(turn)], || {
+        let (ran, so_far) = self.telling(turn, key, vec![friends_living::opening(turn)], || {
             self.daemon.run_turn_unjournaled_arc_streaming(
                 turn,
                 Arc::clone(&self.model),
@@ -299,7 +331,7 @@ impl TurnRunner for DaemonTurnRunner {
         });
         match ran {
             Ok(report) => {
-                self.tell_answer(turn, &report);
+                self.tell_answer(turn, &report, &so_far);
                 self.reply(report, turn)
             }
             Err(err) => {
@@ -353,7 +385,7 @@ impl TurnRunner for DaemonTurnRunner {
         let host = self.daemon.sense_host();
         let key = host.and_then(|host| host.mailbox_turn(cancel));
         let key = key.unwrap_or_default();
-        let outcome = self.telling(&told, &key, Vec::new(), || {
+        let (outcome, so_far) = self.telling(&told, &key, Vec::new(), || {
             self.daemon.resume_with_cancel_arc_detailed(
                 &req,
                 &answer,
@@ -377,7 +409,7 @@ impl TurnRunner for DaemonTurnRunner {
         );
         let reply = match outcome.result {
             Ok(report) => {
-                self.tell_answer(&told, &report);
+                self.tell_answer(&told, &report, &so_far);
                 self.reply(report, &req)
             }
             // The approval is still open: a replay carries on from the step that was answered.

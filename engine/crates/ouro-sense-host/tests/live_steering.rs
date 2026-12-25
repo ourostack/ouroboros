@@ -13,7 +13,7 @@ use ouro_core::{
     ToolOutcome,
 };
 use ouro_mind::testing::ScriptedModel;
-use ouro_sense_host::host::Said;
+use ouro_sense_host::host::{Said, Told};
 use ouro_sense_host::runner::{
     ApprovalDecision, ApprovalPrompt, CoreTurnRunner, TurnReply, TurnRequest, TurnRunner,
 };
@@ -21,6 +21,7 @@ use ouro_sense_host::steer::{self, ActiveTurn, QUEUE_MODE, STEER_MODE, SteerErro
 use ouro_sense_sdk::*;
 use serde_json::{Value, json};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{RecvError, TryRecvError};
 use std::sync::{Arc, Condvar, Mutex};
 
 /// Parks each caller until the test lets it go, in arrival order, so a test can act while a
@@ -1638,15 +1639,32 @@ fn a_turns_listener_hears_each_message_it_is_given_once() {
     assert_eq!(opened, [one("m1", "one"), one("m2", "two")]);
     say("m3", "three");
     rig.host.turn_saved(turn);
-    let early = reads.try_recv().ok();
-    assert_eq!(early, None, "the turn hasn't read it yet");
+    let early = reads.try_recv().is_err();
+    assert!(early, "the turn hasn't read it yet");
     gate.release();
     gate.wait_reached(2);
     rig.host.turn_saved(turn);
     rig.host.turn_saved(turn);
+    let wrote = vec![Some("a1".to_string()), None];
+    let told = rig.host.tell_wrote(turn, wrote, false).unwrap();
+    assert!(
+        rig.host
+            .tell_wrote("chat:chat-dm:other", vec![], false)
+            .is_none()
+    );
     rig.host.all_said(turn);
-    let read: Vec<_> = reads.iter().map(|m| said(&m)).collect();
-    assert_eq!(read, [one("m3", "three")]);
+    assert_eq!(told.try_recv(), Err(TryRecvError::Empty), "not told yet");
+    let heard: Vec<_> = (reads.iter())
+        .map(|told| match told {
+            Told::Read(read) => said(&read),
+            Told::Wrote { message_id, .. } => (message_id.unwrap_or_default(), "wrote".into()),
+        })
+        .collect();
+    assert_eq!(
+        heard,
+        [one("m3", "three"), one("a1", "wrote"), one("", "wrote")]
+    );
+    assert_eq!(told.recv(), Err(RecvError), "all told");
     gate.release();
     assert!(rig.host.wait_idle(T));
     client.shutdown();

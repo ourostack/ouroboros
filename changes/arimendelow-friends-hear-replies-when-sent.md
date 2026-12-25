@@ -1,0 +1,1 @@
+An agent whose chat turn is cut off by a restart is no longer told it still owes the messages it already answered. Friends now hears each message an agent sends in a chat as soon as it is sent and saved, tied to the last message the agent had read, instead of all of them when the turn ends.
