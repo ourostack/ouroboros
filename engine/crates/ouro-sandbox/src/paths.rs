@@ -52,7 +52,8 @@ pub fn resolve(spec: &SandboxSpec) -> Result<ResolvedPaths, SandboxError> {
     })
 }
 
-/// Directories every process needs to run at all (loaders, libraries, devices). Only paths
+/// Directories every process needs to run at all (loaders, libraries), and the devices, each by
+/// name, since `/dev` also holds what is other programs' business. Only paths
 /// that exist on this host are returned. Every one is read-only: backends only ever pass them to
 /// read rules, never to write rules.
 pub fn system_read_paths() -> Vec<PathBuf> {
@@ -66,7 +67,12 @@ pub fn system_read_paths() -> Vec<PathBuf> {
             "/private/etc",
             "/private/var/db",
             "/private/var/select",
-            "/dev",
+            "/dev/null",
+            "/dev/zero",
+            "/dev/random",
+            "/dev/urandom",
+            "/dev/fd",
+            "/dev/dtracehelper",
             // Homebrew's prefixes (Apple silicon, then Intel), so a sandboxed command can run
             // the tools and libraries installed with it, but never change them.
             "/opt/homebrew",
@@ -75,7 +81,19 @@ pub fn system_read_paths() -> Vec<PathBuf> {
         ]
     } else {
         &[
-            "/usr", "/bin", "/sbin", "/lib", "/lib32", "/lib64", "/libx32", "/etc", "/dev",
+            "/usr",
+            "/bin",
+            "/sbin",
+            "/lib",
+            "/lib32",
+            "/lib64",
+            "/libx32",
+            "/etc",
+            "/dev/null",
+            "/dev/zero",
+            "/dev/full",
+            "/dev/random",
+            "/dev/urandom",
         ]
     };
     candidates

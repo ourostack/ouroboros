@@ -455,6 +455,18 @@ fn real_host_makes_and_moves_only_plain_files_when_told_to() {
 }
 
 #[test]
+fn devices_are_named_one_by_one_and_the_everyday_ones_work() {
+    assert!(!system_read_paths().contains(&PathBuf::from("/dev")));
+    let work = tempfile::tempdir().unwrap();
+    let spec = SandboxSpec::locked_down("devices").writes(work.path());
+    let Some(sb) = real(&spec) else { return };
+    let read = "cat /dev/null && head -c 4 /dev/zero | wc -c && head -c 4 /dev/urandom | wc -c";
+    let out = run(&sb, &spec, work.path(), &["sh", "-c", read]);
+    let counts: Vec<_> = out.stdout.split_whitespace().collect();
+    assert_eq!(counts, ["4", "4"], "{out:?}");
+}
+
+#[test]
 fn real_host_confines_reads_and_writes() {
     let work = tempfile::tempdir().unwrap();
     let secret = tempfile::tempdir().unwrap();

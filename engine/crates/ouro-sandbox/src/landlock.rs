@@ -82,7 +82,8 @@ pub fn plan(abi: u32, resolved: &ResolvedPaths, system: &[PathBuf]) -> RulesetPl
     let read = read_rights(abi);
     for path in system.iter().chain(resolved.read.iter()) {
         if !resolved.write.contains(path) {
-            rules.push((path.clone(), read));
+            let device = path.starts_with("/dev");
+            rules.push((path.clone(), if device { file_only(read) } else { read }));
         }
     }
     for path in &resolved.write {
