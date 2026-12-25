@@ -603,19 +603,49 @@ pub fn user_home_dir() -> Option<PathBuf> {
 /// The desks holding the agent's cards: its bundle's own, which has no name, then each folder
 /// `agent.json` names under `desks`.
 pub fn desk_roots(bundle_root: &Path) -> Vec<(Option<String>, PathBuf)> {
-    let agent: Value = std::fs::read(bundle_root.join("agent.json"))
-        .ok()
-        .and_then(|raw| serde_json::from_slice(&raw).ok())
-        .unwrap_or_default();
-    let named = agent["desks"].as_object().into_iter().flatten();
-    let home = user_home_dir();
-    let named = named.filter_map(|(name, dir)| {
-        let dir = expand_tilde(dir.as_str()?, home.as_deref())?;
-        Some((Some(name.clone()), dir))
-    });
-    std::iter::once((None, bundle_root.join("desk")))
-        .chain(named)
-        .collect()
+    DeskRoots::read(bundle_root).roots
+}
+
+/// The usable desks, and whether the configuration left any unknown.
+pub struct DeskRoots {
+    pub roots: Vec<(Option<String>, PathBuf)>,
+    pub partial: bool,
+}
+
+impl DeskRoots {
+    pub fn read(bundle_root: &Path) -> Self {
+        let mut roots = vec![(None, bundle_root.join("desk"))];
+        let agent = fs::read(bundle_root.join("agent.json"))
+            .ok()
+            .and_then(|raw| serde_json::from_slice(&raw).ok());
+        let Some(Value::Object(agent)) = agent else {
+            return Self {
+                roots,
+                partial: true,
+            };
+        };
+        let Some(desks) = agent.get("desks") else {
+            return Self {
+                roots,
+                partial: false,
+            };
+        };
+        let Some(named) = desks.as_object() else {
+            return Self {
+                roots,
+                partial: true,
+            };
+        };
+        let home = user_home_dir();
+        let mut partial = false;
+        for (name, dir) in named {
+            match dir.as_str().and_then(|s| expand_tilde(s, home.as_deref())) {
+                Some(path) => roots.push((Some(name.clone()), path)),
+                None => partial = true,
+            }
+        }
+        Self { roots, partial }
+    }
 }
 
 /// Expands a leading `~`, `~/...`, or `~\...` against `home`. Rejects `~user` forms and NUL bytes.
