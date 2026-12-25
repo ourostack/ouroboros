@@ -689,6 +689,16 @@ fn clip(text: &str, max: usize) -> String {
     format!("{}\u{2026}", cut.trim_end())
 }
 
+/// What the person may have heard from the turn that failed.
+#[derive(Clone, Copy, PartialEq)]
+enum Heard {
+    Nothing,
+    /// It failed while checking whether earlier replies arrived.
+    Unsure,
+    /// It had written to the chat.
+    Wrote,
+}
+
 /// The message a recovery turn starts from: what failed, where in the request the provider
 /// pointed if it said, what the failed turn was asked and what the agent last sent in the chat.
 fn recovery_brief(
@@ -698,15 +708,14 @@ fn recovery_brief(
     earlier: Option<&str>,
     recent: &[(u64, String)],
     now_ms: u64,
-    check_first: bool,
-    wrote: bool,
+    heard: Heard,
 ) -> String {
-    let mut brief = if check_first {
+    let mut brief = if heard == Heard::Unsure {
         format!(
             "[harness: recovery] This turn failed while checking earlier replies. An iMessage may not have arrived, or it may already be there. {}\n\n",
             owed::CHECK_IMESSAGE
         )
-    } else if wrote {
+    } else if heard == Heard::Wrote {
         String::from(
             "[harness: recovery] Your turn answering the message below failed after you had \
              written to this chat, so they may have their answer already: what you sent is listed \
@@ -746,7 +755,7 @@ fn recovery_brief(
         }
     }
     if let Some(earlier) = earlier {
-        brief.push_str(if check_first {
+        brief.push_str(if heard == Heard::Unsure {
             "Earlier messages to check, oldest first:\n"
         } else {
             "Earlier messages in this chat that also went unanswered because turns failed, \
@@ -754,7 +763,7 @@ fn recovery_brief(
         });
         brief.push_str(earlier);
     }
-    if recent.is_empty() && !check_first {
+    if recent.is_empty() && heard != Heard::Unsure {
         brief.push_str("Nothing you sent in this chat is on record.\n");
     } else if !recent.is_empty() {
         brief.push_str("What you last sent in this chat, newest first:\n");
@@ -763,7 +772,7 @@ fn recovery_brief(
             brief.push_str(&format!("- {ago}: {}\n", clip(text, RECOVERY_SEND_CHARS)));
         }
     }
-    if check_first || wrote {
+    if heard != Heard::Nothing {
         brief.push_str("Reply NO_REPLY unless you know a question still needs an answer. Do not quote this error in the chat.");
         return brief;
     }
@@ -3123,6 +3132,11 @@ impl Host {
         let recent = self.recent_sends(&p.transport, &p.conversation_id);
         let (asked, earlier, check_first) = self.recovery_owed(ctx);
         let earlier = (!earlier.is_empty()).then(|| self.quote_owed(&earlier));
+        let heard = match (check_first, ctx.wrote) {
+            (true, _) => Heard::Unsure,
+            (false, true) => Heard::Wrote,
+            (false, false) => Heard::Nothing,
+        };
         let brief = recovery_brief(
             detail,
             streak,
@@ -3130,8 +3144,7 @@ impl Host {
             earlier.as_deref(),
             &recent,
             self.now(),
-            check_first,
-            ctx.wrote,
+            heard,
         );
         self.emit(
             "recovery_turn",
