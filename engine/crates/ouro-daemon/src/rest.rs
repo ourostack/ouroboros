@@ -1,4 +1,4 @@
-//! A per-turn tool: only the host can supply a tapback destination, or the call to hang up.
+//! A per-turn tool: only the host can supply a tapback's chat, or the call to hang up.
 
 use crate::{
     Daemon, Delivered, TurnRequest, hands::tools, push_line, recent_exchange, resume, send_results,
@@ -22,6 +22,9 @@ pub struct RestDecision {
     pub reason: String,
     /// Only a confirmed tapback, not merely the requested one.
     pub react: Option<String>,
+    /// The message that tapback is on.
+    #[serde(skip)]
+    pub(crate) react_to: Option<String>,
     #[serde(skip)]
     pub(crate) via_hook: bool,
 }
@@ -415,15 +418,22 @@ impl Rest {
         }
     }
 
-    fn react(&self, name: &str, trust: Trust) -> Result<(), String> {
+    /// Reacts to message `on`, or the one the turn answers. Returns its id.
+    fn react(&self, name: &str, on: &Value, trust: Trust) -> Result<String, String> {
         if trust < Trust::Friend {
             return Err("a tapback needs Friend trust".into());
         }
-        let to = self.reply.as_ref().ok_or("no message to react to")?;
+        let mut to = self.reply.clone().ok_or("no message to react to")?;
+        if !on.is_null() {
+            // A Telegram id can come as a number.
+            let id = on.as_str().map(str::trim);
+            to.message_id = Some(id.map_or_else(|| on.to_string(), Into::into));
+        }
         self.host
             .as_ref()
             .ok_or("no sense connected")?
-            .react_to_message(to, name, &self.key)
+            .react_to_message(&to, name, &self.key)?;
+        Ok(to.message_id.unwrap_or_default())
     }
 }
 
@@ -432,10 +442,11 @@ impl ToolExecutor for Rest {
         let mut args = json!({"type":"object","required":["reason"],"additionalProperties":false,
         "properties":{
             "reason":{"type":"string","minLength":1,"maxLength":160,"description":"Why stay quiet? For example: already answered, or they're off to bed."},
-            "react":{"type":"string","description":"Optional tapback, such as heart, thumbs_up or laugh. No text fallback."}
+            "react":{"type":"string","description":"Optional tapback, such as heart, thumbs_up or laugh. No text fallback."},
+            "react_to":{"type":"string","description":"The message the tapback goes on, by its id. Left out, it is the turn's `message_id`, not one that arrived later."}
         }});
         let mut about = String::from(
-            "End the turn without a message. Call alone with a short reason when listening, someone else was asked, or the conversation has run its course. Before you rest in a live conversation, ask whether it is alive, not only whether you owe an answer: with a friend, something you're curious about or want to tell them is reason enough to speak. If a heartbeat finds nothing surprising, rest rather than inventing work. An owed answer stays visible. Optionally react to this message on a supported chat (Friend trust).",
+            "End the turn without a message. Call alone with a short reason when listening, someone else was asked, or the conversation has run its course. Before you rest in a live conversation, ask whether it is alive, not only whether you owe an answer: with a friend, something you're curious about or want to tell them is reason enough to speak. If a heartbeat finds nothing surprising, rest rather than inventing work. An owed answer stays visible. Optionally react to a message on a supported chat (Friend trust).",
         );
         if self.call.is_some() {
             about.push_str(" On this phone call, rest alone keeps the line open and listens. To end the call, include hang_up.");
@@ -461,10 +472,10 @@ impl ToolExecutor for Rest {
         };
         if call.input.as_object().is_some_and(|args| {
             args.keys()
-                .any(|k| !matches!(k.as_str(), "reason" | "react" | "hang_up"))
+                .any(|k| !matches!(k.as_str(), "reason" | "react" | "react_to" | "hang_up"))
         }) {
             return ToolOutcome::error(
-                "Use only reason, optional react and, on a phone call, hang_up. A tapback can only reach this message.",
+                "Use only reason, react, react_to and, on a phone call, hang_up.",
             );
         }
         let reason = self
@@ -483,10 +494,11 @@ impl ToolExecutor for Rest {
                 );
             };
             receipt["react"] = json!(self.redactor.redact(name));
-            match self.react(name, ctx.trust) {
-                Ok(()) => {
+            match self.react(name, &call.input["react_to"], ctx.trust) {
+                Ok(id) => {
                     receipt["reacted"] = json!(true);
-                    result.push_str(&format!("; reacted with {name}"));
+                    result.push_str(&format!("; reacted with {name} to message {id}"));
+                    receipt["react_to"] = json!(id);
                 }
                 Err(e) => {
                     receipt["reacted"] = json!(false);
@@ -525,6 +537,7 @@ impl ToolExecutor for Rest {
                 .as_str()
                 .filter(|_| receipt["reacted"] == true)
                 .map(str::to_string),
+            react_to: receipt["react_to"].as_str().map(str::to_string),
             via_hook: false,
         });
         ToolOutcome::ok(result)

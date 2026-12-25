@@ -1,0 +1,1 @@
+When someone writes again while the agent is busy, the agent can now put its tapback on the message it means: `rest` takes `react_to`, a message id, and its result says which message got the tapback. Before, it always went on the message that started the turn, so a heart meant for "take your time" could land on an earlier complaint.
