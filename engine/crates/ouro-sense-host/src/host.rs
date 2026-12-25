@@ -2655,6 +2655,16 @@ impl Host {
         self.run_model(ctx, &ck, &session_id, text, pictures)
     }
 
+    /// The group `job` was sent in, if it was one.
+    fn group_of(&self, job: &Job) -> Option<identity::GroupChat> {
+        identity::group_chat(
+            self.inner.friends.as_ref(),
+            &job.params.transport,
+            tenant_of(&job.params),
+            &job.params.transport_meta,
+        )
+    }
+
     /// Runs the model on `text` in `session_id`, streaming, steerable and barge-in-able, and
     /// finishes the turn with its reply.
     fn run_model(
@@ -2683,12 +2693,7 @@ impl Host {
             attempt: ctx.attempt,
             cancel: cancel.clone(),
             media,
-            group: identity::group_chat(
-                self.inner.friends.as_ref(),
-                &job.params.transport,
-                tenant_of(&job.params),
-                &job.params.transport_meta,
-            ),
+            group: self.group_of(job),
             reply_to: self.reply_to(job, session_id),
             clean_context: ctx.recovering,
             inbound_key: Some(job.key.clone()),
@@ -3722,6 +3727,8 @@ impl Host {
                 digest: approved.digest.clone(),
                 approved: approved.approved,
                 actor_trust: approved.actor_trust,
+                sender: Some(ctx.sender.clone()),
+                group: self.group_of(ctx.job),
                 reply_to: self.reply_to(ctx.job, &approved.session_id),
             },
             &cancel,

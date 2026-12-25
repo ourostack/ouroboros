@@ -73,6 +73,12 @@ impl ToolExecutor for NoteTool {
         vec![
             ToolDescriptor::new("note", "Writes a note.", json!({"type": "object"}))
                 .with_effect(Effect::Write, false),
+            ToolDescriptor::new(
+                "sign",
+                "Writes a note someone okayed.",
+                json!({"type": "object"}),
+            )
+            .with_effect(Effect::Consequential, true),
         ]
     }
 
@@ -489,6 +495,8 @@ fn a_long_chat_turn_goes_on_after_a_restart_unless_it_stopped_long_ago() {
 /// its first call.
 struct TwoStepModel {
     stuck: Arc<Stuck>,
+    /// The tool it calls first, and `note` after it.
+    first: &'static str,
     /// How many of its requests may go on.
     go: Mutex<usize>,
     going: Condvar,
@@ -498,17 +506,18 @@ struct TwoStepModel {
 impl TwoStepModel {
     fn new(stuck: Arc<Stuck>) -> Arc<Self> {
         let go = if stuck.0.is_some() { 0 } else { usize::MAX };
-        Self::letting_on(stuck, go)
+        Self::letting_on(stuck, "note", go)
     }
 
     /// Nothing gets stuck, and each request waits for [`Self::let_on`].
-    fn holding() -> Arc<Self> {
-        Self::letting_on(Arc::new(Stuck(None)), 0)
+    fn holding(first: &'static str) -> Arc<Self> {
+        Self::letting_on(Arc::new(Stuck(None)), first, 0)
     }
 
-    fn letting_on(stuck: Arc<Stuck>, go: usize) -> Arc<Self> {
+    fn letting_on(stuck: Arc<Stuck>, first: &'static str, go: usize) -> Arc<Self> {
         Arc::new(Self {
             stuck,
+            first,
             go: Mutex::new(go),
             going: Condvar::new(),
             asked: Mutex::default(),
@@ -541,8 +550,9 @@ impl ModelExecutor for TwoStepModel {
             ]
         } else {
             let id = format!("call_{calls}");
+            let tool = if calls == 0 { self.first } else { "note" };
             vec![
-                ModelEvent::Block(ContentBlock::tool_use(id, "note", json!({}))),
+                ModelEvent::Block(ContentBlock::tool_use(id, tool, json!({}))),
                 ModelEvent::Stop(StopReason::ToolUse),
             ]
         };
@@ -758,12 +768,9 @@ fn serve_friends() {
     serve_stdio(&server, std::io::stdin(), std::io::stdout()).unwrap();
 }
 
-/// friends heard only the message a chat turn opened with, and none that joined it while it ran
-/// (ouroboros#3570).
-#[test]
-fn friends_hears_each_message_a_running_turn_reads_as_it_reads_it() {
-    let dir = tempfile::tempdir().unwrap();
-    let root = chat_bundle(dir.path());
+/// Gives `root` a friends server, and returns what it heard so far: who from, the message's id and
+/// its text.
+fn listened(root: &Path) -> impl Fn() -> Vec<(String, String, String)> {
     let path = root.join("agent.json");
     let mut agent: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
     agent["mcpServers"] = json!({"friends": {
@@ -771,19 +778,29 @@ fn friends_hears_each_message_a_running_turn_reads_as_it_reads_it() {
         "args": ["--ignored", "--exact", "restart_resumes_turns::serve_friends", "--nocapture"],
     }});
     std::fs::write(&path, agent.to_string()).unwrap();
-    let heard = || {
-        let heard = std::fs::read_to_string(root.join("heard.jsonl")).unwrap_or_default();
+    let heard = root.join("heard.jsonl");
+    move || {
+        let heard = std::fs::read_to_string(&heard).unwrap_or_default();
         let heard = heard.lines().map(|line| {
             let event: Value = serde_json::from_str(line).unwrap();
             let part = |name: &str| event[name].as_str().unwrap_or_default().to_string();
             (part("from"), part("messageId"), part("text"))
         });
-        heard.collect::<Vec<_>>()
-    };
+        heard.collect()
+    }
+}
+
+/// friends heard only the message a chat turn opened with, and none that joined it while it ran
+/// (ouroboros#3570).
+#[test]
+fn friends_hears_each_message_a_running_turn_reads_as_it_reads_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = chat_bundle(dir.path());
+    let heard = listened(&root);
     let sam = |id: &str, text: &str| ("sam".to_string(), id.to_string(), text.to_string());
     let mut expected = vec![sam("m1", "note it"), sam("m2", READ[0]), sam("m3", READ[1])];
 
-    let model = TwoStepModel::holding();
+    let model = TwoStepModel::holding("note");
     let brain = Arc::clone(&model) as Arc<dyn ModelExecutor>;
     let (host, sense, _outbox, _) = chatting(&root, Arc::new(Stuck(None)), brain, NOON);
     let give_up = Instant::now() + PATIENCE;
@@ -806,6 +823,51 @@ fn friends_hears_each_message_a_running_turn_reads_as_it_reads_it() {
     assert!(host.wait_idle(PATIENCE));
     expected.push(("agent".into(), String::new(), REPLY.into()));
     assert_eq!(heard(), expected);
+    sense.shutdown();
+    host.shutdown();
+}
+
+/// friends heard nothing more of a turn once it had stopped for an approval (ouroboros#3664).
+#[test]
+fn friends_hears_the_rest_of_a_turn_an_approval_lets_go_on() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = chat_bundle(dir.path());
+    let heard = listened(&root);
+    let model = TwoStepModel::holding("sign");
+    let brain = Arc::clone(&model) as Arc<dyn ModelExecutor>;
+    let (host, sense, outbox, _) = chatting(&root, Arc::new(Stuck(None)), brain, NOON);
+    let give_up = Instant::now() + PATIENCE;
+    let until = |what: &str, done: &dyn Fn() -> bool| {
+        while !done() {
+            assert!(Instant::now() < give_up, "{what}: {:?}", heard());
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    };
+    let asked = |requests: usize| model.asked.lock().unwrap().len() == requests;
+
+    model.let_on(1);
+    say(&sense, "m1", "note it", NOON);
+    until("no card", &|| outbox.0.lock().unwrap().len() == 1);
+    assert!(host.wait_idle(PATIENCE));
+    say(&sense, "m2", "approve", NOON);
+    until("the turn never went on", &|| asked(2));
+    say(&sense, "m3", READ[0], NOON);
+    model.let_on(2);
+    until("not heard while the turn runs", &|| heard().len() == 3);
+    model.let_on(3);
+    assert!(host.wait_idle(PATIENCE));
+
+    let sam = |id: &str, text: &str| ("sam".to_string(), id.to_string(), text.to_string());
+    let answer = ("agent".to_string(), String::new(), REPLY.to_string());
+    assert_eq!(
+        heard(),
+        [
+            sam("m1", "note it"),
+            sam("m2", "approve"),
+            sam("m3", READ[0]),
+            answer
+        ]
+    );
     sense.shutdown();
     host.shutdown();
 }
