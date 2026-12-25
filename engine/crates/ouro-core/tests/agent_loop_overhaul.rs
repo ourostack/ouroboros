@@ -1777,6 +1777,7 @@ fn a_spawn_without_allowed_tools_grants_the_parents_read_only_tools() {
     let read_only = json!([
         "poll_status",
         "read",
+        "rest",
         "steer",
         "wait_for_cancel",
         "web_search"
