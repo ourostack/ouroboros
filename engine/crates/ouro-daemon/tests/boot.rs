@@ -1103,7 +1103,97 @@ fn sense_bridge_forwards_transport_sender_name_and_friend_id_into_volatile_conte
         volatile.contains("sender: Alex (friend_id: friend-alex)"),
         "{volatile}"
     );
-    assert!(volatile.contains("trust: Family"), "{volatile}");
+    assert!(
+        volatile
+            .lines()
+            .any(|line| line.starts_with("trust: Family") && line.contains("known sender")),
+        "{volatile}"
+    );
+    assert!(!volatile.contains("program on this machine"), "{volatile}");
+    drop(seen);
+
+    let mut capped = sense_req;
+    capped.sender.ceiling = Trust::Friend;
+    capped.sender.effective = Trust::Friend;
+    capped.cancel = CancelToken::new();
+    capped.session_id = "teams:limited".into();
+    runner.run(&capped, &mut |_| {});
+    let seen = model.seen.lock().unwrap();
+    let limited = turn_context(&seen[1]);
+    assert!(limited.contains("sender: Alex (friend_id: friend-alex)"));
+    assert!(
+        limited.lines().any(|line| line.starts_with("trust: Friend")
+            && line.contains("known sender")
+            && line.contains("Family")
+            && line.contains("transport")),
+        "{limited}"
+    );
+}
+
+#[test]
+fn sense_bridge_does_not_credit_a_stranger_record_for_admission() {
+    use ouro_sense_host::config::{SenseBinding, TransportBinding};
+    use ouro_sense_host::friends::BundleFriends;
+    use ouro_sense_host::identity::bind_inbound;
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = synthetic_bundle(dir.path(), &agent(json!({})));
+    write(
+        &root,
+        "friends/relay.json",
+        r#"{"id":"relay","name":"Relay","trustLevel":"stranger","externalIds":[{"provider":"aad","externalId":"oid"}]}"#,
+    );
+    let friends = BundleFriends::new(&root);
+    let binding = SenseBinding::new(
+        "teams",
+        "fixture",
+        vec![TransportBinding {
+            transport: "teams".into(),
+            trust_ceiling: Trust::Family,
+        }],
+        true,
+    );
+    let model = CapturingSynthetic::new();
+    let runner = DaemonTurnRunner::new(
+        Arc::new(Daemon::open(&root).unwrap()),
+        Arc::clone(&model) as Arc<dyn ModelExecutor>,
+        LaneName::Outward,
+    );
+    for (session, admitted) in [("teams:admitted", true), ("teams:vouched", false)] {
+        let inbound = serde_json::from_value(json!({
+            "idempotency_key":session, "transport":"teams", "conversation_id":session,
+            "sender_external_id":"oid", "sent_at":0, "content_blocks":[],
+            "transport_meta":{"admitted":admitted}
+        }))
+        .unwrap();
+        let sender = bind_inbound(&binding, &friends, &inbound, || !admitted).unwrap();
+        assert_eq!(sender.effective, Trust::Acquaintance);
+        let req = SenseTurnRequest {
+            session_id: session.into(),
+            text: "ping".into(),
+            sender,
+            attempt: 1,
+            cancel: CancelToken::new(),
+            media: Vec::new(),
+            group: None,
+            reply_to: None,
+            clean_context: false,
+            inbound_key: None,
+        };
+        assert!(matches!(runner.run(&req, &mut |_| {}), TurnReply::Text(_)));
+        let received = model.seen.lock().unwrap().pop().unwrap();
+        let context = turn_context(&received);
+        assert!(
+            context.contains("sender: Relay (friend_id: relay)"),
+            "{context}"
+        );
+        assert!(
+            context
+                .lines()
+                .any(|line| line == "trust: Acquaintance (source unknown)"),
+            "{context}"
+        );
+    }
 }
 
 #[test]
