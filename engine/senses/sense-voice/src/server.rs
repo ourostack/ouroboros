@@ -8,7 +8,7 @@ use crate::twilio::{
     admit_incoming_call, is_outbound, parse_form_urlencoded, stream_failure_twiml,
     verify_twilio_signature,
 };
-use crate::{TRANSPORT_PSTN, VoiceConfig, capabilities, unconfigured_health_detail};
+use crate::{TRANSPORT_PSTN, VoiceConfig, capabilities};
 use ouro_sense_sdk::telemetry::{Level, TelemetryEvent, TelemetrySink};
 use ouro_sense_sdk::{HealthStatus, SenseClient, now_ms, random_token_hex};
 use ouro_voice_sense::auth::PendingCallRegistry;
@@ -183,12 +183,8 @@ fn health(st: &ServerState) -> (u16, Value) {
     let (status, detail) = if actuator.is_some() {
         st.client.health()
     } else {
-        (
-            HealthStatus::NeedsConfig,
-            Some(unconfigured_health_detail(
-                &st.handler.unconfigured_reason(),
-            )),
-        )
+        let (status, detail) = st.handler.down_health();
+        (status, Some(detail))
     };
     let ok = actuator.is_some() && matches!(status, HealthStatus::Ready | HealthStatus::Running);
     let body = json!({

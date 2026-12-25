@@ -11,8 +11,8 @@
 use crate::dial::{Dialer, OUTCOME_WAIT, PlacedCall};
 use ouro_sense_sdk::telemetry::{Level, TelemetryEvent, TelemetrySink};
 use ouro_sense_sdk::{
-    ActionRequest, ActionResult, DeliveryReceipt, InboundParams, OutboundParams, RpcError,
-    SenseClient, SenseHandler, code, now_ms, random_token_hex,
+    ActionRequest, ActionResult, DeliveryReceipt, HealthStatus, InboundParams, OutboundParams,
+    RpcError, SenseClient, SenseHandler, code, now_ms, random_token_hex,
 };
 use ouro_voice_sense::control::{VoiceControlCommand, decode_control_request};
 use ouro_voice_sense::floor::{
@@ -91,9 +91,9 @@ pub trait CallControlSink: Send + Sync {
     /// sense admits no calls, declares no realtime voice or call-control actions, and reports
     /// every voice effect unavailable.
     fn media_actuator(&self) -> Option<&str>;
-    /// Why there is no live actuator, for health and errors.
-    fn unconfigured_reason(&self) -> String {
-        NO_MEDIA_ACTUATOR.into()
+    /// What health says while there is no live actuator, and why there is none.
+    fn down(&self) -> (HealthStatus, String) {
+        (HealthStatus::NeedsConfig, NO_MEDIA_ACTUATOR.into())
     }
     /// Takes over an admitted call's media stream. An error means the call cannot be held.
     fn attach(&self, _leg: CallLeg) -> Result<(), RpcError> {
@@ -137,18 +137,24 @@ pub trait CallControlSink: Send + Sync {
 }
 
 /// The actuator `sense-voice` runs with when its media plane cannot run, carrying the reason
-/// (a missing or rejected credential). Every effect fails with `unavailable`, so nothing claims
-/// a caller heard a reply or a call moved.
-#[derive(Default)]
-pub struct UnconfiguredCallControl {
-    reason: Option<String>,
+/// (a missing or rejected credential, or a service out of reach). Every effect fails with
+/// `unavailable`, so nothing claims a caller heard a reply or a call moved.
+pub struct UnconfiguredCallControl(HealthStatus, String);
+
+impl Default for UnconfiguredCallControl {
+    fn default() -> Self {
+        Self::because(NO_MEDIA_ACTUATOR)
+    }
 }
 
 impl UnconfiguredCallControl {
     pub fn because(reason: impl Into<String>) -> Self {
-        Self {
-            reason: Some(reason.into()),
-        }
+        Self(HealthStatus::NeedsConfig, reason.into())
+    }
+
+    /// Nothing to set up: a service the sense needs is out of reach.
+    pub fn unreachable(reason: impl Into<String>) -> Self {
+        Self(HealthStatus::Error, reason.into())
     }
 }
 
@@ -156,10 +162,8 @@ impl CallControlSink for UnconfiguredCallControl {
     fn media_actuator(&self) -> Option<&str> {
         None
     }
-    fn unconfigured_reason(&self) -> String {
-        self.reason
-            .clone()
-            .unwrap_or_else(|| NO_MEDIA_ACTUATOR.into())
+    fn down(&self) -> (HealthStatus, String) {
+        (self.0, self.1.clone())
     }
     fn speak(&self, _call_id: &str, _response_id: &str, _text: &str) -> Result<(), RpcError> {
         Err(media_unavailable("voice speech"))
@@ -329,9 +333,12 @@ impl VoiceHandler {
         self.media_actuator().is_some()
     }
 
-    /// Why there is no live media actuator.
-    pub fn unconfigured_reason(&self) -> String {
-        self.control.unconfigured_reason()
+    /// The status and detail of health while no live media actuator is attached: why, and what
+    /// that means for callers and for the agent.
+    pub fn down_health(&self) -> (HealthStatus, String) {
+        let (status, reason) = self.control.down();
+        let means = "calls are refused, and speech and call control return unavailable";
+        (status, format!("{reason}: {means}"))
     }
 
     /// The calls this sense placed.
