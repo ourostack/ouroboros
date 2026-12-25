@@ -121,12 +121,7 @@ impl ModelExecutor for RecordingModel {
             let mut tools: Vec<_> = request.tools.iter().map(|t| t.name.as_str()).collect();
             tools.sort_unstable();
             assert_eq!(tools, ["arc_query", "sense_status"]);
-            assert!(
-                request
-                    .system
-                    .iter()
-                    .any(|b| b.text.contains("trust: Friend"))
-            );
+            assert!(request.system.iter().any(|b| b.text.contains("trust: Own")));
         }
         self.prompts.lock().unwrap().push(prompt);
         // The evidence rides on the user turn, or in the system prompt of a habit that
@@ -875,11 +870,10 @@ fn all_four_schedule_tools_trust_validation_cancel_and_run_habit_now_work_end_to
 
     // 5. Manually trigger synced habit via `run_habit_now` and verify durable receipt + budget update!
     clock.advance(10);
+    let mut run = TurnRequest::new("friend-sess", r#"/tool run_habit_now {"id":"daily-brief"}"#);
+    run.trust = Trust::Own;
     daemon
-        .run_turn_arc(
-            &TurnRequest::new("friend-sess", r#"/tool run_habit_now {"id":"daily-brief"}"#),
-            Arc::clone(&model) as Arc<dyn ModelExecutor>,
-        )
+        .run_turn_arc(&run, Arc::clone(&model) as Arc<dyn ModelExecutor>)
         .unwrap();
     let (run_raw, run_err) = last_tool_result_for_session(&root, "friend-sess");
     assert!(!run_err, "{run_raw}");
@@ -1015,11 +1009,11 @@ fn habits_run_with_family_trust_by_default_and_honor_an_explicit_downgrade() {
         SchedulerConfig::default(),
     );
 
-    // Owner-bundle habits run as Family, `trust: friend` downgrades, and a mistyped trust is
+    // Owner-bundle habits run as Family, `trust: friend` is the agent's own work, and a mistyped trust is
     // refused rather than guessed.
     let report = scheduler.tick();
     assert_eq!(report.habits_ran, vec!["owner-brief", "shared-digest"]);
-    assert_eq!(model.habit_trusts(), vec!["Family", "Friend"]);
+    assert_eq!(model.habit_trusts(), vec!["Family", "Own"]);
     let invalid: Vec<_> = daemon
         .telemetry()
         .into_iter()
@@ -1294,12 +1288,11 @@ fn a_turn_cannot_trigger_a_habit_that_runs_with_more_trust_than_it_has() {
     );
     assert!(is_err, "{raw}");
     assert!(raw.contains("runs with Family trust"), "{raw}");
+    let shared = r#"/tool run_habit_now {"id":"shared"}"#;
+    let (raw, is_err) = call("friend-sess", Trust::Friend, shared);
+    assert!(is_err && raw.contains("runs with Own"), "{raw}");
     assert!(model.habit_trusts().is_empty());
-    let (raw, is_err) = call(
-        "friend-sess",
-        Trust::Friend,
-        r#"/tool run_habit_now {"id":"shared"}"#,
-    );
+    let (raw, is_err) = call("own-sess", Trust::Own, shared);
     assert!(!is_err, "{raw}");
     let (raw, is_err) = call(
         "owner-sess",
@@ -1308,7 +1301,7 @@ fn a_turn_cannot_trigger_a_habit_that_runs_with_more_trust_than_it_has() {
     );
     assert!(!is_err, "{raw}");
     // The in-process runner gave each habit its own trust.
-    assert_eq!(model.habit_trusts(), vec!["Friend", "Family"]);
+    assert_eq!(model.habit_trusts(), vec!["Own", "Family"]);
 }
 
 #[test]
