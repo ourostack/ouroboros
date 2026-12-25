@@ -195,7 +195,7 @@ function isOutcome(v: unknown): v is Outcome {
  * - `done` never rests on a postcondition that failed; one not checked is a warning.
  * - `refused` and `failed` carry an error and never claim the effect holds.
  * - `queued` and `uncertain` carry a receipt and a next step, and `uncertain` cannot claim to know.
- * - an effect other people see carries a receipt with a why, unless nothing happened, and an audience that is not only you.
+ * - an effect other people see carries a receipt, unless nothing happened, and an audience that is not only you.
  * - `needs-human` carries the reason and the step that resumes.
  * - a next step is an exact command with its why.
  *
@@ -221,7 +221,6 @@ function validateOutcome(v: unknown): Validation {
   const rOk = r === null || (isRecord(r) && isText(r["id"]) && isText(r["at"]) && isText(r["by"]) && (r["why"] === null || typeof r["why"] === "string"));
   if (!rOk) errors.push("receipt needs id, at, by and why (or null)");
   else if (isRecord(r) && r["kind"] !== undefined && !(AGENT_KINDS as readonly unknown[]).includes(r["kind"])) errors.push(`receipt.kind is ${AGENT_KINDS.map((k) => `"${k}"`).join(" or ")}`);
-  const why = rOk && r !== null ? r["why"] : null;
   const hasReceipt = rOk && r !== null;
   const hasNext = Array.isArray(v.next) && v.next.length > 0;
   const e: unknown = v.error;
@@ -254,7 +253,7 @@ function validateOutcome(v: unknown): Validation {
       if (holds === true) errors.push("planned, but the postcondition says the effect holds");
       break;
   }
-  if (v.effect === "others" && (v.state === "done" || v.state === "queued" || v.state === "uncertain") && !isText(why)) errors.push("an effect other people see needs a receipt with a why");
+  if (v.effect === "others" && v.state === "done" && !hasReceipt) errors.push("an effect other people see needs a receipt");
   return { ok: errors.length === 0, errors, warnings };
 }
 
@@ -288,7 +287,7 @@ function outcomeText(o: Outcome, tool: string): string {
   if (o.postcondition.checked && o.postcondition.holds !== null) lines.push(`Checked: ${how}${o.postcondition.holds === false ? " (it does not hold)" : ""}.`);
   else if (how !== "not checked") lines.push(`Not checked yet: ${how}.`);
   if (o.receipt) {
-    const notes = [o.receipt.kind ? `${o.receipt.by} ${agentKindWords(o.receipt.kind)}` : "", o.effect === "others" && !o.audience.only ? `seen by ${o.audience.who.replace(/[.\s]+$/, "")}` : ""].filter(Boolean);
+    const notes = [o.receipt.kind ? `${o.receipt.by} ${agentKindWords(o.receipt.kind)}` : "", o.effect === "others" && !o.audience.only ? `seen by ${o.audience.who.replace(/[.\s]+$/, "")}` : "", o.effect === "others" && !o.receipt.why ? "no reason given" : ""].filter(Boolean);
     lines.push(`Receipt: ${o.receipt.id}${notes.length ? ` (${notes.join("; ")})` : ""}`);
   }
   if (o.human) lines.push(`Needs the person: ${o.human.reason.replace(/[.\s]+$/, "")}. Then: ${o.human.resume.command}`);
