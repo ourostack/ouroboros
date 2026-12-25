@@ -3958,12 +3958,25 @@ fn a_watch_made_after_both_copies_exist_is_listed_and_cancelled_from_either() {
     assert_eq!(listed_as.next().unwrap()["title"], "The film is cut.");
     cancelled_on(&w, &up, &second, made["watch_id"].as_str().unwrap()).unwrap();
 
-    // An ordinary task no note has yet has no job to speak of.
-    let input = json!({"title": "Oven", "prompt": "Look at it", "in_minutes": 90});
-    let made = tool_on(&first, "schedule_task", input).unwrap();
-    let done = cancelled_on(&w, &up, &second, made["task"]["id"].as_str().unwrap()).unwrap();
-    assert!(done.get("job").is_none(), "{done}");
-    assert_eq!(done["machine"], "mini");
+    // An ordinary task has no job to speak of, and its machine is named whether or not a note
+    // brought it here first.
+    for noted in [false, true] {
+        let input = json!({"title": "Oven", "prompt": "Look at it", "in_minutes": 90});
+        let made = tool_on(&first, "schedule_task", input).unwrap();
+        let id = made["task"]["id"].as_str().unwrap();
+        if noted {
+            w.pass(MINUTE, &up);
+            assert!(second.store.get_scheduled_task(id).unwrap().is_some());
+        }
+        let done = cancelled_on(&w, &up, &second, id).unwrap();
+        assert!(done.get("job").is_none(), "{done}");
+        assert_eq!(done["machine"], "mini", "noted: {noted}, {done}");
+        w.pass(MINUTE, &up);
+        let there = first.store.get_scheduled_task(id).unwrap().unwrap();
+        assert_eq!(there.body.status, "cancelled");
+        let own = tool_on(&first, "cancel_scheduled_task", json!({"id": id})).unwrap();
+        assert!(own.get("machine").is_none(), "{own}");
+    }
 
     // A job that ended by itself wasn't stopped, though its watch isn't over yet.
     let (id, _) = watch_on(&first, "sleep 600");
