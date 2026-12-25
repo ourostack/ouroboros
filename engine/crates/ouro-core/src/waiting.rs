@@ -9,6 +9,7 @@
 //! ([`NOT_SENT`]), so an answer written there is sent rather than lost.
 
 use crate::exec::ToolCall;
+use serde::{Deserialize, Serialize};
 
 /// What the model is told when it ends with text in a chat it already wrote to with
 /// `send_message`.
@@ -20,8 +21,8 @@ pub struct Waiting {
     /// How the line names the one person who waits: their display name, or "The person".
     /// `None` (a group, mail) shows no line.
     pub who: Option<String>,
-    /// When they started waiting: when they sent the message the turn answers (`Clock` ms).
-    pub since_ms: u64,
+    /// Where their wait stands as the turn starts, or goes on after a restart.
+    pub wait: Wait,
     /// The `send_message` arguments that reach them.
     pub sense: String,
     pub conversation_id: String,
@@ -29,6 +30,51 @@ pub struct Waiting {
     pub streams: bool,
     /// Whether an earlier attempt of the turn already wrote there with `send_message`.
     pub wrote: bool,
+}
+
+/// How long the person has waited, and when the agent last wrote to them. Kept with the turn's
+/// saved steps (`Message::wait`), so a restart doesn't lose it.
+///
+/// They wait since the oldest message the agent hasn't written to them after reading. When it has
+/// written since every one, nothing shows whether that was the answer or only a word on the way,
+/// so the count goes on until they write again.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Wait {
+    /// When they sent the message they wait on (`Clock` ms).
+    pub since_ms: u64,
+    /// When the agent last wrote to them, if it has this turn.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_word_ms: Option<u64>,
+    /// Whether it wrote after it read the newest of their messages.
+    #[serde(default)]
+    pub replied: bool,
+}
+
+impl Wait {
+    /// They sent the message a turn opens with at `sent_ms`.
+    pub fn since(sent_ms: u64) -> Self {
+        Self {
+            since_ms: sent_ms,
+            last_word_ms: None,
+            replied: false,
+        }
+    }
+
+    /// The turn read one more message of theirs, sent at `sent_ms`.
+    pub fn read(&mut self, sent_ms: u64) {
+        self.since_ms = if self.replied {
+            sent_ms
+        } else {
+            self.since_ms.min(sent_ms)
+        };
+        self.replied = false;
+    }
+
+    /// The agent wrote to them.
+    pub fn wrote(&mut self, now_ms: u64) {
+        self.last_word_ms = Some(now_ms);
+        self.replied = true;
+    }
 }
 
 impl Waiting {
@@ -47,10 +93,10 @@ impl Waiting {
 
     /// The line the model sees, e.g. `Ari has waited 47 s for your reply; you last wrote to
     /// them 30 s ago.` Once the turn `wrote` with `send_message`, it says that is its voice.
-    pub fn line(&self, now_ms: u64, last_word_ms: Option<u64>, wrote: bool) -> Option<String> {
+    pub fn line(&self, now_ms: u64, wait: &Wait, wrote: bool) -> Option<String> {
         let who = self.who.as_ref()?;
-        let waited = span(now_ms.saturating_sub(self.since_ms));
-        let last = match last_word_ms {
+        let waited = span(now_ms.saturating_sub(wait.since_ms));
+        let last = match wait.last_word_ms {
             Some(at) => format!(
                 "you last wrote to them {} ago",
                 span(now_ms.saturating_sub(at))
@@ -90,7 +136,7 @@ mod tests {
     fn ari() -> Waiting {
         Waiting {
             who: Some("Ari".into()),
-            since_ms: 1_000,
+            wait: Wait::since(1_000),
             sense: "teams".into(),
             conversation_id: "chat-1".into(),
             streams: true,
@@ -101,15 +147,17 @@ mod tests {
     #[test]
     fn says_how_long_they_have_waited_and_since_the_last_word() {
         assert_eq!(
-            ari().line(48_000, None, false).unwrap(),
+            ari().line(48_000, &ari().wait, false).unwrap(),
             "[Ari has waited 47 s for your reply; you have not written to them yet this turn.]"
         );
+        let mut wrote = ari().wait;
+        wrote.wrote(220_000);
         assert_eq!(
-            ari().line(400_000, Some(220_000), true).unwrap(),
+            ari().line(400_000, &wrote, true).unwrap(),
             "[Ari has waited 6 min for your reply; you last wrote to them 3 min ago. Only send_message reaches them now, so send anything more with it, then call rest.]"
         );
         let group = Waiting { who: None, ..ari() };
-        assert_eq!(group.line(48_000, None, true), None);
+        assert_eq!(group.line(48_000, &ari().wait, true), None);
     }
 
     #[test]

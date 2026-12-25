@@ -9,7 +9,7 @@ use ouro_core::policy::*;
 use ouro_core::redact::SecretRedactor;
 use ouro_core::telemetry::*;
 use ouro_core::turn::*;
-use ouro_core::waiting::{NOT_SENT, Waiting};
+use ouro_core::waiting::{NOT_SENT, Wait, Waiting};
 use serde_json::{Value, json};
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
@@ -17,14 +17,20 @@ use std::sync::{Arc, Mutex};
 /// Each scripted step moves the clock to its time (ms since the turn started) before replying.
 struct Steps {
     clock: Arc<ManualClock>,
+    /// When they send each message that joins the turn, during the step after it.
+    heard: Mutex<VecDeque<u64>>,
     steps: Mutex<VecDeque<(u64, Vec<ModelEvent>)>>,
 }
 
 impl ModelExecutor for Steps {
-    fn complete(&self, _: &ModelRequest, _: &CancelToken) -> Result<ModelStream, ModelError> {
+    fn complete(&self, _: &ModelRequest, turn: &CancelToken) -> Result<ModelStream, ModelError> {
         let (at, events) = self.steps.lock().unwrap().pop_front().unwrap();
         let now = self.clock.now_ms();
         self.clock.advance(at.saturating_sub(now));
+        let mut heard = self.heard.lock().unwrap();
+        while let Some(sent) = heard.pop_front_if(|sent| *sent <= at) {
+            turn.steer_said("and this", Vec::new(), sent);
+        }
         Ok(Box::new(events.into_iter().map(Ok)))
     }
 }
@@ -57,7 +63,7 @@ impl ToolExecutor for Tools {
 fn ari(streams: bool) -> Waiting {
     Waiting {
         who: Some("Ari".into()),
-        since_ms: 0,
+        wait: Wait::since(0),
         sense: "teams".into(),
         conversation_id: "c1".into(),
         streams,
@@ -71,9 +77,20 @@ fn run(
     streaming: bool,
     steps: Vec<(u64, Vec<ModelEvent>)>,
 ) -> (Vec<Message>, Vec<String>) {
+    run_hearing(waiting, streaming, steps, &[])
+}
+
+/// [`run`], while they send more messages at the times in `heard`.
+fn run_hearing(
+    waiting: Option<Waiting>,
+    streaming: bool,
+    steps: Vec<(u64, Vec<ModelEvent>)>,
+    heard: &[u64],
+) -> (Vec<Message>, Vec<String>) {
     let clock = Arc::new(ManualClock::new(0));
     let model = Steps {
         clock: Arc::clone(&clock),
+        heard: Mutex::new(heard.iter().copied().collect()),
         steps: Mutex::new(steps.into()),
     };
     let tools = Tools::default();
@@ -185,6 +202,39 @@ fn each_batch_says_how_long_they_have_waited_and_nothing_is_held() {
             "[Ari has waited 90 s for your reply; you last wrote to them 60 s ago. Only send_message reaches them now, so send anything more with it, then call rest.]",
         ]
     );
+}
+
+/// The wait of a message already answered went on counting when another came (ouroboros#3554).
+#[test]
+fn the_wait_counts_from_the_oldest_message_it_has_not_written_back_to() {
+    const MIN: u64 = 60_000;
+    let waits = |first: (&str, &'static str, Value), heard: &[u64]| {
+        let steps = vec![
+            (MIN, calls("", &[first])),
+            (5 * MIN, calls("", &[shell("s1")])),
+            (6 * MIN, calls("", &[shell("s2")])),
+            (7 * MIN, says("NO_REPLY")),
+        ];
+        let (history, _) = run_hearing(Some(ari(false)), false, steps, heard);
+        let lines = lines(&history);
+        let waited = lines.iter().map(|line| line.split(" for ").next().unwrap());
+        waited.map(str::to_string).collect::<Vec<_>>()
+    };
+    let min = |min: u64| format!("[Ari has waited {min} min");
+    let sec = |sec: u64| format!("[Ari has waited {sec} s");
+    // Answered, then two more came: the older of those.
+    assert_eq!(
+        waits(word("w", false), &[4 * MIN, 5 * MIN]),
+        [sec(60), min(5), min(2)]
+    );
+    // One it had not read when it wrote is not answered.
+    assert_eq!(
+        waits(word("w", false), &[30_000]),
+        [sec(60), min(4), min(5)]
+    );
+    // No word yet, or nothing new since the word: the message the turn opened with.
+    assert_eq!(waits(shell("s0"), &[4 * MIN]), [sec(60), min(5), min(6)]);
+    assert_eq!(waits(word("w", false), &[]), [sec(60), min(5), min(6)]);
 }
 
 #[test]

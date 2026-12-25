@@ -77,6 +77,18 @@ pub(crate) fn restore_read_notes(history: &[Message], key: &str, cancel: &ouro_c
     }
 }
 
+/// How long turn `key`'s person had waited at its last saved step to say.
+pub(crate) fn waited(history: &[Message], key: &str) -> Option<ouro_core::waiting::Wait> {
+    let (mut own, mut wait) = (false, None);
+    for message in history {
+        if let Some(turn) = turn_key(message) {
+            own = turn == key;
+        }
+        wait = message.wait.filter(|_| own).or(wait);
+    }
+    wait
+}
+
 pub(crate) fn restore_imessage_calls(
     history: &[Message],
     key: &str,
