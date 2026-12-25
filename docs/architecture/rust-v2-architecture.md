@@ -106,6 +106,8 @@ Every agent has [Desk](https://github.com/ourostack/desk) without configuring it
 
 `"plugins": ["people-skills"]` in `agent.json` adds the skills of other plugins in Desk's repository, by name. The skills work from the agent's next turn, and go from the next turn when the name is taken out; no restart is needed. A plugin this machine has never had downloads in the background first, usually within seconds, and its skills work from the first turn after it has come. If the download fails, the agent keeps what it had, and it is tried again about every minute while the agent runs. `list_skills`, `sense_status` and `ouro-v2 doctor` name the plugin that is missing and say why. Plugins come from the commit that pin names, so they move forward with Desk.
 
+Every turn, sub-agent and habit gets a line for each skill after its instructions: its name and its whole `description`, so the agent loads the one that fits without calling `list_skills` first. Write the description as when to use the skill. The list stays in the cached system prompt and changes only when a skill does.
+
 Add an `"mcpServers"` object to `<bundle>/agent.json` for stdio or HTTP MCP servers:
 
 ```json
