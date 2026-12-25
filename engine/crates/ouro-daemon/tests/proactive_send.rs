@@ -286,7 +286,7 @@ fn update_call(request: &ModelRequest) -> Option<Value> {
 }
 
 /// Connects a plugin for `sense` to `host` over an in-memory connection.
-fn connect(host: &Host, sense: &str, token: &str, outbox: Arc<Outbox>) -> SenseClient {
+fn connect(host: &Host, sense: &str, token: &str, outbox: Arc<impl SenseHandler>) -> SenseClient {
     let host = host.clone();
     let connector = move || -> std::io::Result<Connection> {
         let (plugin_end, host_end) = duplex();
@@ -309,6 +309,300 @@ fn connect(host: &Host, sense: &str, token: &str, outbox: Arc<Outbox>) -> SenseC
     );
     assert!(plugin.wait_connected(WAIT));
     plugin
+}
+
+fn keep_off_board(root: &Path, entries: Value) {
+    let mut agent: Value =
+        serde_json::from_slice(&std::fs::read(root.join("agent.json")).unwrap()).unwrap();
+    agent["senses"]["a2a"]["keepOffBoard"] = entries;
+    write_file(root, "agent.json", &agent.to_string());
+}
+
+#[test]
+fn a2a_board_changes_before_the_next_send_even_when_a_read_fails() {
+    use sha2::Digest;
+
+    struct Peer {
+        file: PathBuf,
+        boards: Mutex<Vec<Option<Value>>>,
+        messages: Outbox,
+    }
+    impl SenseHandler for Peer {
+        fn outbound(&self, params: OutboundParams) -> Result<DeliveryReceipt, RpcError> {
+            let board = sense_a2a::board_for(&self.file, &params.conversation_id);
+            self.boards.lock().unwrap().push(board);
+            self.messages.outbound(params)
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = bundle(dir.path());
+    let daemon = Arc::new(Daemon::open(&root).unwrap().with_machine("sender"));
+    let host = build_sense_host(
+        daemon.clone(),
+        Arc::new(SyntheticModel),
+        LaneName::Outward,
+        vec![],
+    )
+    .unwrap();
+    let (_, token) = ensure_sense_token(&root, "a2a").unwrap();
+    let peer = Arc::new(Peer {
+        file: root.join("state/senses/a2a/board.json"),
+        boards: Mutex::default(),
+        messages: Outbox::default(),
+    });
+    let plugin = connect(&host, "a2a", &token, peer.clone());
+    let send = |key: &str| {
+        host.send_proactive_with_attachments("a2a", PEER, None, key, &[], key)
+            .unwrap()
+    };
+    let task = |title: &str| {
+        write_file(
+            &root,
+            "desk/side-job/boat/task.md",
+            &format!("---\ntitle: {title}\nstatus: processing\n---\n\nSoon.\n"),
+        )
+    };
+    let log = "desk/side-job/boat/log.md";
+    task("Paint");
+    write_file(&root, log, "Blue\nHarbor");
+    keep_off_board(&root, json!(["job/", "Quill"]));
+    let receipt = send("one");
+    assert_eq!(send("one"), receipt);
+    task("Mend!");
+    send("two");
+    keep_off_board(
+        &root,
+        json!(["blue-harbor", "Harbor", "Blue Harbor", "job/", "", "job/"]),
+    );
+    send("three");
+    assert_eq!(
+        daemon.peer_board()["kept_off"]["unused"],
+        json!(["job/", "", "job/"])
+    );
+    write_file(&root, log, "Grey\nHarbor");
+    keep_off_board(&root, json!(["Blue Harbor"]));
+    send("four");
+    // An unreadable log could hide a match. A card without a log is still eligible.
+    std::fs::write(root.join(log), [0xff]).unwrap();
+    send("five");
+    std::fs::remove_file(root.join(log)).unwrap();
+    send("six");
+    std::fs::remove_file(root.join("agent.json")).unwrap();
+    send("seven");
+    std::fs::remove_file(root.join("friends/friend-biscuit.json")).unwrap();
+    send("eight");
+    plugin.shutdown();
+    assert_eq!(
+        peer.messages.sent(),
+        [
+            "one", "two", "three", "four", "five", "six", "seven", "eight"
+        ]
+        .map(|key| (PEER.to_owned(), key.to_owned()))
+    );
+    let mark = format!("{:x}", sha2::Sha256::digest(FAMILY_PHONE));
+    let board = |title: Option<&str>| {
+        let cards: Vec<_> = title
+            .into_iter()
+            .map(|title| {
+                json!({
+                    "id":"side-job/boat", "title":title, "status":"processing",
+                    "next":"", "waiting":[], "said":[]
+                })
+            })
+            .collect();
+        Some(json!({"cards":cards, "serves":[mark], "lessons":[], "limits":[]}))
+    };
+    assert_eq!(
+        *peer.boards.lock().unwrap(),
+        [
+            board(Some("Paint")),
+            board(Some("Mend!")),
+            board(None),
+            board(Some("Mend!")),
+            board(None),
+            board(Some("Mend!")),
+            board(None),
+            None
+        ]
+    );
+}
+
+#[test]
+fn a2a_board_on_a_large_desk() {
+    large_desk(1);
+}
+
+/// Time the whole hook between journaling a send and starting its transport timeout.
+#[test]
+#[cfg(not(debug_assertions))]
+fn a2a_board_wait_on_a_large_desk() {
+    let waits = large_desk(3);
+    // #3593 (2026-12-24) budgets about 100 ms per send on a desk this size in a release build.
+    assert!(
+        waits
+            .iter()
+            .all(|(_, wait)| *wait <= Duration::from_millis(100)),
+        "{waits:?}"
+    );
+}
+
+fn large_desk(rounds: usize) -> Vec<(&'static str, Duration)> {
+    use ouro_sense_host::runner::TurnRunner;
+    use sha2::Digest;
+    use std::time::{Instant, SystemTime};
+
+    // On the Linux runner, report time on CPU and runnable but waiting for CPU separately.
+    // Neither is subtracted from the wall clock. Other waits, including I/O, still count.
+    fn scheduling() -> Option<(Duration, Duration)> {
+        if !cfg!(target_os = "linux") {
+            return None;
+        }
+        let stat = std::fs::read_to_string("/proc/thread-self/schedstat").ok()?;
+        let mut fields = stat.split_whitespace();
+        let mut next = || Some(Duration::from_nanos(fields.next()?.parse().ok()?));
+        Some((next()?, next()?))
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = bundle(dir.path());
+    let daemon = Arc::new(Daemon::open(&root).unwrap().with_machine("sender"));
+    let store = daemon.arc_store().unwrap();
+    let runner = ouro_daemon::DaemonTurnRunner::new(
+        daemon.clone(),
+        Arc::new(SyntheticModel),
+        LaneName::Outward,
+    );
+    let file = root.join("state/senses/a2a/board.json");
+    let mark = format!("{:x}", sha2::Sha256::digest(FAMILY_PHONE));
+    let payload = json!({"sense_id": "a2a", "params": {
+        "conversation_id": PEER, "sender_external_id": PEER, "transport_meta": {
+            "peer": true, "board": {"serves": [mark], "cards": [{"id":"home/garden", "next":"x".repeat(32 * 1024)}]}
+        }
+    }});
+    for i in 0..256 {
+        store
+            .record_inbound(
+                &ouro_arc::InboundEvent {
+                    transport: "a2a",
+                    idempotency_key: &format!("a2a:{i}"),
+                    payload: &payload,
+                },
+                i,
+            )
+            .unwrap();
+    }
+    let log =
+        "Checked the paint, ordered the brushes and arranged to meet on the dock.\n".repeat(850);
+    let mut rows = Vec::new();
+    let mut ids = Vec::new();
+    let now = SystemTime::now();
+    for i in (0..64).rev() {
+        let id = format!("track{}/boat{i}", i % 4);
+        let card = format!("desk/{id}");
+        write_file(
+            &root,
+            &format!("{card}/task.md"),
+            &format!("---\ntitle: Boat {i}\nstatus: processing\n---\n\n**Next step:** Paint it.\n"),
+        );
+        write_file(
+            &root,
+            &format!("{card}/log.md"),
+            &format!("{log}Port-{}", i % 4),
+        );
+        for file in ["task.md", "log.md"] {
+            std::fs::File::options()
+                .write(true)
+                .open(root.join(&card).join(file))
+                .unwrap()
+                .set_modified(now - Duration::from_secs(64 - i))
+                .unwrap();
+        }
+        rows.push(
+            json!({"id":id, "title":format!("Boat {i}"), "status":"processing",
+            "next":"Paint it.", "waiting":[], "said":[]}),
+        );
+        ids.push(id);
+    }
+    write_file(
+        &root,
+        "psyche/TACIT.md",
+        "- Check the tide before calling Port 1.\n",
+    );
+    write_file(
+        &root,
+        "friends/_impressions/limits.json",
+        &json!([{
+            "about": {"person":"friend-ari"}, "saidBy":"friend-ari", "kind":"limit",
+            "basis":"stated", "text":"Do not call Port 2 after sunset."
+        }])
+        .to_string(),
+    );
+    // #3593 (2026-12-24): 95 exclusions on the sender; about 100 ms left for the board.
+    let misses: Vec<_> = (0..95)
+        .map(|i| match i % 3 {
+            0 => format!("other{i}/"),
+            1 => format!("Far Harbor {i}"),
+            _ => format!("藍港{i}"),
+        })
+        .collect();
+    let hits = ["Port 0", "Port 1", "Port 2", "Port 3"].map(String::from);
+    let mut early = misses.clone();
+    let mut late = misses.clone();
+    let tail = misses.len() - hits.len();
+    early[..hits.len()].clone_from_slice(&hits);
+    late[tail..].clone_from_slice(&hits);
+    let all = json!({"serves":[mark], "cards":rows,
+        "lessons":["- Check the tide before calling Port 1."],
+        "limits":[{"about":"Ari", "text":"Do not call Port 2 after sunset."}]});
+    let none = json!({"serves":[mark], "cards":[], "lessons":[], "limits":[]});
+    let cases = [
+        ("empty", json!([]), json!([]), &all),
+        (
+            "early hits",
+            json!(early),
+            json!(&misses[hits.len()..]),
+            &none,
+        ),
+        ("nonmatching", json!(misses), json!(misses), &all),
+        ("late hits", json!(late), json!(&misses[..tail]), &none),
+    ];
+    let mut waits = Vec::new();
+    for round in 1..=rounds {
+        for (case, list, _, expected) in &cases {
+            keep_off_board(&root, list.clone());
+            let before = scheduling();
+            let start = Instant::now();
+            runner.sending("a2a");
+            let elapsed = start.elapsed();
+            let usage =
+                before
+                    .zip(scheduling())
+                    .and_then(|((cpu, queue), (end_cpu, end_queue))| {
+                        Some((end_cpu.checked_sub(cpu)?, end_queue.checked_sub(queue)?))
+                    });
+            eprintln!("A2A board {round} {case}: wall={elapsed:?}, (cpu, runnable_wait)={usage:?}");
+            waits.push((*case, elapsed));
+            let saved: Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+            assert_eq!(saved, json!({"boards":{(PEER):expected}}), "{case}");
+        }
+    }
+    // The sender's private report isn't written to the peer's file. Check it outside the timer.
+    for (case, list, unused, expected) in cases {
+        keep_off_board(&root, list.clone());
+        let hidden = expected == &none;
+        let cards = if hidden { ids.as_slice() } else { &[] };
+        let count = usize::from(hidden);
+        assert_eq!(
+            daemon.peer_board(),
+            json!({
+                "boards":{(PEER):expected}, "names":{(PEER):"Biscuit"},
+                "kept_off":{"by":list, "unused":unused, "cards":cards, "lessons":count, "limits":count}
+            }),
+            "{case}"
+        );
+    }
+    waits
 }
 
 /// What went wrong: a text from a number nobody knows got a full model turn. Now it costs no

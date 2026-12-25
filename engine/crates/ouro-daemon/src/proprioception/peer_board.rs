@@ -135,13 +135,19 @@ fn words(line: &str, people: &[String]) -> Option<String> {
     })
 }
 
-fn row(id: &str, dir: &Path, people: &[String], redactor: &SecretRedactor) -> Option<Row> {
-    let page = Page::read(dir)?;
+/// Retain only what a peer could see, not every log in the look-back window. Which
+/// quotations can go with a row depends on whom that particular peer serves.
+fn card(id: String, page: &Page, log: &str, redactor: &SecretRedactor) -> (Row, Vec<String>) {
     let clean = |text: &str| redactor.redact(text.trim());
-    let log = std::fs::read_to_string(dir.join("log.md")).unwrap_or_default();
-    let quoted = page.body.lines().chain(log.lines().rev());
-    Some(Row {
-        id: id.into(),
+    let quoted = page
+        .body
+        .lines()
+        .chain(log.lines().rev())
+        .filter(|line| line.contains(['"', '\u{201c}', '\u{201d}']))
+        .map(str::to_owned)
+        .collect();
+    let row = Row {
+        id,
         title: clean(&page.field("title").unwrap_or_default()),
         status: clean(&page.field("status").unwrap_or_default()),
         next: clean(page.next_step().unwrap_or_default()),
@@ -155,12 +161,9 @@ fn row(id: &str, dir: &Path, people: &[String], redactor: &SecretRedactor) -> Op
             })
             .map(clean)
             .collect(),
-        said: quoted
-            .filter_map(|line| words(line, people))
-            .take(SAID)
-            .map(|said| clean(&said))
-            .collect(),
-    })
+        said: Vec::new(),
+    };
+    (row, quoted)
 }
 
 /// Whether `text` names someone on record here who is not one of `people`.
@@ -207,23 +210,67 @@ fn kept_off(bundle_root: &Path) -> Option<Vec<String>> {
     }
 }
 
-/// Whether `text` says `kept`, in any case and however it is wrapped or punctuated.
-fn says(text: &str, kept: &str) -> bool {
-    let (words, text) = (plain(text), text.to_lowercase());
-    let kept = kept.trim().to_lowercase();
-    // `desk/job/` is where the track `job` is on disk.
-    let track = kept.strip_suffix('/').and_then(|t| t.rsplit('/').next());
-    if let Some(track) = track.filter(|t| !t.is_empty()) {
-        let track = format!("{track}/");
-        let mut found = text.match_indices(&track);
-        return found.any(|(at, _)| {
-            !text[..at].ends_with(|c: char| c.is_alphanumeric() || "-_".contains(c))
-        });
+enum Exclusion {
+    Track(String),
+    Name {
+        words: String,
+        unspaced: Option<String>,
+    },
+}
+
+impl Exclusion {
+    fn new(kept: &str) -> Self {
+        let kept = kept.trim().to_lowercase();
+        // `desk/job/` is where the track `job` is on disk.
+        let track = kept.strip_suffix('/').and_then(|t| t.rsplit('/').next());
+        if let Some(track) = track.filter(|t| !t.is_empty()) {
+            return Self::Track(track.to_owned());
+        }
+        Self::Name {
+            words: plain(&kept),
+            // Not every script puts spaces between words.
+            unspaced: (!kept.is_ascii()).then_some(kept),
+        }
     }
-    let name = plain(&kept);
-    // Not every script puts spaces between words.
-    let unspaced = !kept.is_ascii() && text.contains(&kept);
-    !name.trim().is_empty() && (words.contains(&name) || unspaced)
+
+    fn matches(&self, text: &str, words: &str, paths: &[&str]) -> bool {
+        match self {
+            Self::Track(track) => paths.iter().any(|path| {
+                path.strip_suffix(track).is_some_and(|before| {
+                    !before.ends_with(|c: char| c.is_alphanumeric() || "-_".contains(c))
+                })
+            }),
+            Self::Name {
+                words: name,
+                unspaced,
+            } => {
+                !name.trim().is_empty()
+                    && (words.contains(name) || unspaced.as_ref().is_some_and(|s| text.contains(s)))
+            }
+        }
+    }
+}
+
+fn goes(text: &str, rules: &mut [(Exclusion, bool)]) -> bool {
+    if rules.is_empty() {
+        return true;
+    }
+    let words = plain(text);
+    let lower = text.to_lowercase();
+    // Only a slash can end a track. Find those positions once, even in a long log.
+    let paths: Vec<_> = lower
+        .match_indices('/')
+        .map(|(at, _)| &lower[..at])
+        .collect();
+    let mut allowed = true;
+    // A single match keeps the item off, but every matching entry counts as used.
+    for (rule, used) in rules {
+        if (allowed || !*used) && rule.matches(&lower, &words, &paths) {
+            *used = true;
+            allowed = false;
+        }
+    }
+    allowed
 }
 
 /// What each Family peer gets with a message sent now, by its DID: the cards touched in the hours
@@ -253,24 +300,49 @@ pub(crate) fn made(
     let mut lessons = lessons::own(bundle_root);
 
     let list = kept_off(bundle_root);
-    let mut unused = list.clone().unwrap_or_default();
-    let mut goes = |text: &str| {
-        unused.retain(|kept| !says(text, kept));
-        let mut list = list.iter().flatten();
-        !list.any(|kept| says(text, kept))
-    };
-    // All a card says counts, also what no board shows.
-    let (cards, off): (Vec<_>, Vec<_>) = cards.into_iter().partition(|(_, id, dir)| {
-        let read = |file: &str| std::fs::read_to_string(dir.join(file)).unwrap_or_default();
-        goes(&format!("{id}\n{}\n{}", read("task.md"), read("log.md"))) && list.is_some()
-    });
-    let off: Vec<_> = off.into_iter().map(|(_, id, _)| id).collect();
+    let mut rules: Vec<_> = list
+        .iter()
+        .flatten()
+        .map(|entry| (Exclusion::new(entry), false))
+        .collect();
+    let mut off = Vec::new();
+    let mut candidates = Vec::new();
+    let has_peers = peers(&friends).next().is_some();
+    for (_, id, dir) in cards {
+        if list.is_none() {
+            off.push(id);
+            continue;
+        }
+        // Only publish the bytes we checked. A missing log is normal; an unreadable one
+        // might hide an exclusion, even if nothing from it would appear on the board.
+        let read = |file: &str| match std::fs::read_to_string(dir.join(file)) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Some(String::new()),
+            result => result.ok(),
+        };
+        let (task, log) = (read("task.md"), read("log.md"));
+        let readable = task.is_some() && log.is_some();
+        // Even on a failed read the id and the readable part still count toward `unused`.
+        let (task, log) = (task.unwrap_or_default(), log.unwrap_or_default());
+        let allowed = rules.is_empty() || goes(&format!("{id}\n{task}\n{log}"), &mut rules);
+        if !allowed {
+            off.push(id);
+        } else if has_peers && let Some(page) = Page::parse(&task) {
+            let (row, quoted) = card(id, &page, &log, redactor);
+            candidates.push((row, quoted, readable));
+        }
+    }
     let all = (lessons.len(), limits.len());
-    lessons.retain(|line| goes(line) && list.is_some());
+    lessons.retain(|line| list.is_some() && goes(line, &mut rules));
     limits.retain(|l| {
         let by = l.said_by.as_deref().unwrap_or_default();
-        goes(&format!("{} {by} {}", l.about, l.text)) && list.is_some()
+        list.is_some() && goes(&format!("{} {by} {}", l.about, l.text), &mut rules)
     });
+    let unused: Vec<_> = list
+        .iter()
+        .flatten()
+        .zip(rules)
+        .filter_map(|(entry, (_, used))| (!used).then_some(entry))
+        .collect();
     let kept_off = json!({"by": list, "unused": unused, "cards": off,
         "lessons": all.0 - lessons.len(), "limits": all.1 - limits.len()});
 
@@ -301,11 +373,26 @@ pub(crate) fn made(
             })
             .take_while(|limit| fits(limit.text.len()))
             .collect();
-        let rows: Vec<Row> = cards
-            .iter()
-            .filter_map(|(_, id, dir)| row(id, dir, &people, redactor))
-            .take_while(|row| fits(serde_json::to_vec(row).map_or(usize::MAX, |v| v.len())))
-            .collect();
+        let mut rows = Vec::new();
+        for (base, quoted, readable) in &candidates {
+            let row = Row {
+                said: quoted
+                    .iter()
+                    .filter_map(|line| words(line, &people))
+                    .take(SAID)
+                    .map(|said| redactor.redact(said.trim()))
+                    .collect(),
+                ..base.clone()
+            };
+            // The old board counted a card with an unreadable log as if the log were
+            // empty. Reserve that same space so withholding it can't expose older work.
+            if !fits(serde_json::to_vec(&row).map_or(usize::MAX, |v| v.len())) {
+                break;
+            }
+            if *readable {
+                rows.push(row);
+            }
+        }
         // The room the cards leave.
         let lessons: Vec<String> = lessons
             .iter()
@@ -393,11 +480,268 @@ fn newest(arc: &ArcStore, friends: &[FriendRecord]) -> Vec<Board> {
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used)]
 mod tests {
-    use super::says;
+    use super::{Exclusion, goes, made};
+    use ouro_core::redact::SecretRedactor;
+    use serde_json::json;
+
+    #[test]
+    fn an_unreadable_log_neither_frees_board_space_nor_counts_as_an_exclusion() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        for name in ["friends", "psyche", "desk/home/new", "desk/home/old"] {
+            std::fs::create_dir_all(root.join(name)).unwrap();
+        }
+        let peer = "did:test:peer";
+        std::fs::write(
+            root.join("friends/peer.json"),
+            json!({
+                "id":"peer", "name":"Peer", "kind":"agent", "trustLevel":"family",
+                "externalIds":[{"provider":"a2a","externalId":peer}]
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let lesson = "- Check the weather before planning the next trip.";
+        std::fs::write(root.join("psyche/TACIT.md"), lesson).unwrap();
+        let older = root.join("desk/home/old/task.md");
+        std::fs::write(&older, "---\ntitle: Older\n---\n").unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&older)
+            .unwrap()
+            .set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(86_400))
+            .unwrap();
+        let newest = |next: &str| {
+            std::fs::write(
+                root.join("desk/home/new/task.md"),
+                format!("---\ntitle: Newer\n---\n**Next step:** {next}\n"),
+            )
+            .unwrap();
+        };
+        let redactor = SecretRedactor::new();
+        let read = || made(root, None, 24, 0, &redactor);
+        let rules = |list: serde_json::Value| {
+            std::fs::write(
+                root.join("agent.json"),
+                json!({"senses":{"a2a":{"keepOffBoard":list}}}).to_string(),
+            )
+            .unwrap();
+        };
+        newest(&"oar ".repeat(super::BOARD_BYTES / 4));
+        rules(json!([]));
+        let full = read();
+        assert_eq!(
+            full["boards"][peer],
+            json!({"cards":[], "serves":[], "lessons":[], "limits":[]})
+        );
+        std::fs::write(root.join("desk/home/new/log.md"), [0xff]).unwrap();
+        assert_eq!(read(), full);
+
+        // With space left, only the unreadable card disappears. A real rule match still
+        // keeps the named card out of the budget and is the only thing counted as such.
+        rules(json!(["Missing", "Newer"]));
+        let matched = read();
+        assert_eq!(matched["kept_off"]["cards"], json!(["home/new"]));
+        assert_eq!(matched["kept_off"]["unused"], json!(["Missing"]));
+        rules(json!([]));
+        newest("Paint it.");
+        let small = read();
+        assert_eq!(
+            small["boards"][peer]["cards"],
+            json!([{
+                "id":"home/old", "title":"Older", "status":"", "next":"", "waiting":[], "said":[]
+            }])
+        );
+        assert_eq!(small["boards"][peer]["lessons"], json!([lesson]));
+        assert_eq!(small["kept_off"]["cards"], json!([]));
+        assert_eq!(matched["boards"], small["boards"]);
+    }
+
+    #[test]
+    fn adding_exclusions_does_not_prepare_the_desk_again_for_each_rule() {
+        use super::super::related::PLAIN_BYTES;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let task = "---\ntitle: Boat\nstatus: processing\n---\n";
+        let log = "Checked the paint and brushes.\n".repeat(2_000);
+        let lesson = "- Check the tide before calling the harbour.";
+        let limit = "No phone calls after sunset.";
+        let mut bytes = lesson.len() + format!("Pat  {limit}").len();
+        for i in 0..64 {
+            let id = format!("home/boat{i}");
+            let card = root.join("desk").join(&id);
+            std::fs::create_dir_all(&card).unwrap();
+            std::fs::write(card.join("task.md"), task).unwrap();
+            std::fs::write(card.join("log.md"), &log).unwrap();
+            bytes += id.len() + task.len() + log.len() + 2;
+        }
+        std::fs::create_dir(root.join("psyche")).unwrap();
+        std::fs::write(root.join("psyche/TACIT.md"), lesson).unwrap();
+        std::fs::create_dir_all(root.join("friends/_impressions")).unwrap();
+        std::fs::write(
+            root.join("friends/pat.json"),
+            r#"{"id":"pat","name":"Pat","kind":"human","trustLevel":"family"}"#,
+        )
+        .unwrap();
+        std::fs::write(root.join("friends/_impressions/pat.json"), json!([{
+            "kind":"limit", "basis":"stated", "about":{"person":"pat"}, "saidBy":"pat", "text":limit
+        }]).to_string()).unwrap();
+        let rules: Vec<_> = (0..95).map(|i| format!("missing {i}")).collect();
+        let redactor = SecretRedactor::new();
+        for list in [&rules[..1], &rules[..]] {
+            std::fs::write(
+                root.join("agent.json"),
+                json!({"senses":{"a2a":{"keepOffBoard":list}}}).to_string(),
+            )
+            .unwrap();
+            PLAIN_BYTES.set(0);
+            let made = made(root, None, 24, 0, &redactor);
+            let prepared = PLAIN_BYTES.get();
+            assert_eq!(
+                made["kept_off"],
+                json!({"by":list, "unused":list, "cards":[], "lessons":0, "limits":0})
+            );
+            // One pass over the inputs and one over the rules, even when every rule misses.
+            assert_eq!(
+                prepared,
+                bytes + list.iter().map(String::len).sum::<usize>(),
+                "{} rules normalized {prepared} bytes for {bytes} bytes of work",
+                list.len()
+            );
+        }
+    }
+
+    // The rules at 099df4ea, including the order of splitting and lowercasing. Keep this
+    // independent of both the board matcher and related::plain.
+    fn original_says(text: &str, kept: &str) -> bool {
+        fn plain(text: &str) -> String {
+            let mut out = String::from(" ");
+            for word in text.split(|c: char| !c.is_alphanumeric()) {
+                if !word.is_empty() {
+                    out.push_str(&word.to_lowercase());
+                    out.push(' ');
+                }
+            }
+            out
+        }
+        let (words, text) = (plain(text), text.to_lowercase());
+        let kept = kept.trim().to_lowercase();
+        let track = kept.strip_suffix('/').and_then(|t| t.rsplit('/').next());
+        if let Some(track) = track.filter(|t| !t.is_empty()) {
+            let track = format!("{track}/");
+            let mut found = text.match_indices(&track);
+            return found.any(|(at, _)| {
+                !text[..at].ends_with(|c: char| c.is_alphanumeric() || "-_".contains(c))
+            });
+        }
+        let name = plain(&kept);
+        let unspaced = !kept.is_ascii() && text.contains(&kept);
+        !name.trim().is_empty() && (words.contains(&name) || unspaced)
+    }
+
+    #[test]
+    fn exclusions_agree_with_says_for_cards_lessons_limits_and_unused_entries() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let write = |file: &str, text: &str| {
+            let path = root.join(file);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, text).unwrap();
+        };
+        write(
+            "friends/pat.json",
+            r#"{"id":"pat","name":"Pat","kind":"human","trustLevel":"family","externalIds":[]}"#,
+        );
+        let redactor = SecretRedactor::new();
+        let entries = [
+            "Job/",
+            "desk/job/",
+            " Blue Harbor ",
+            "blue-harbor",
+            "Harbor",
+            "藍港",
+            "Ed",
+            "ΟΣ",
+            "İ",
+            "",
+            "/",
+            "desk/job/",
+            "missing",
+            "missing",
+            "Boat",
+            "tide",
+            "Pat",
+        ];
+        for text in [
+            "JOB/review",
+            "desk/job/offer",
+            "side-job/review",
+            "_job/work",
+            "étjob/work",
+            "side-job/offer and job/review",
+            "at BLUE—Harbor's office",
+            "a Blue\nHarbor office",
+            "在藍港辦公室",
+            "the edge",
+            "Ed",
+            "ΟΣ",
+            "İ",
+            "nothing here",
+        ] {
+            let task = "---\ntitle: Boat\nstatus: processing\n---\n";
+            let card = format!("home/boat\n{task}\n{text}");
+            let lesson = format!(
+                "- Check the tide before visiting {}.",
+                text.replace('\n', " ")
+            );
+            let limit = format!("Pat  {text}");
+            write("desk/home/boat/task.md", task);
+            write("desk/home/boat/log.md", text);
+            write("psyche/TACIT.md", &lesson);
+            write("friends/_impressions/pat.json", &json!([{
+                "kind": "limit", "basis": "stated", "about": {"person":"pat"}, "saidBy":"pat", "text":text
+            }]).to_string());
+            for list in
+                std::iter::once(entries.as_slice()).chain(entries.iter().map(std::slice::from_ref))
+            {
+                write(
+                    "agent.json",
+                    &json!({"senses":{"a2a":{"keepOffBoard":list}}}).to_string(),
+                );
+                let off = &made(root, None, 24, 0, &redactor)["kept_off"];
+                let excluded = |line: &str| list.iter().any(|entry| original_says(line, entry));
+                let unused: Vec<_> = list
+                    .iter()
+                    .filter(|entry| {
+                        ![&card, &lesson, &limit]
+                            .iter()
+                            .any(|line| original_says(line, entry))
+                    })
+                    .collect();
+                let cards: Vec<_> = excluded(&card).then_some("home/boat").into_iter().collect();
+                assert_eq!(
+                    off,
+                    &json!({"by":list, "unused":unused, "cards":cards,
+                    "lessons":usize::from(excluded(&lesson)), "limits":usize::from(excluded(&limit))}),
+                    "{text}: {list:?}"
+                );
+            }
+        }
+        for config in ["{", r#"{"senses":{"a2a":{"keepOffBoard":[12]}}}"#] {
+            write("agent.json", config);
+            let off = &made(root, None, 24, 0, &redactor)["kept_off"];
+            assert_eq!(
+                off,
+                &json!({"by":null,"unused":[],"cards":["home/boat"],"lessons":1,"limits":1})
+            );
+        }
+    }
 
     #[test]
     fn a_kind_of_work_is_told_by_its_track_or_its_name() {
+        let says = |text: &str, kept: &str| !goes(text, &mut [(Exclusion::new(kept), false)]);
         for (kept, text) in [
             ("job/", "job/review\n"),
             ("desk/job/", "job/review\n"),
