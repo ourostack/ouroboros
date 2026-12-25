@@ -334,8 +334,7 @@ Recommended `OURO_REAL_SMOKE_SECRETS_JSON` shape:
     }
   },
   "portableChecks": {
-    "perplexityApiKey": "replace-me",
-    "openaiEmbeddingsApiKey": "replace-me"
+    "perplexityApiKey": "replace-me"
   }
 }
 ```

@@ -27,7 +27,6 @@ describe("nightly-real-smoke", () => {
       },
       portableChecks: {
         perplexityApiKey: "pplx-secret",
-        openaiEmbeddingsApiKey: "emb-secret",
       },
     })
 
@@ -43,7 +42,6 @@ describe("nightly-real-smoke", () => {
       },
       portableChecks: {
         perplexityApiKey: "pplx-secret",
-        openaiEmbeddingsApiKey: "emb-secret",
       },
     })).toThrow("providerCheck.model")
   })
@@ -58,7 +56,6 @@ describe("nightly-real-smoke", () => {
         },
         portableChecks: {
           perplexityApiKey: "pplx-secret",
-          openaiEmbeddingsApiKey: "emb-secret",
         },
       })),
     }
@@ -95,7 +92,6 @@ describe("nightly-real-smoke", () => {
     const deps = {
       pingProvider: vi.fn(async () => ({ ok: true })),
       verifyPerplexityCapability: vi.fn(async () => ({ ok: true, summary: "live check passed" })),
-      verifyEmbeddingsCapability: vi.fn(async () => ({ ok: false, summary: "401 bad key" })),
     }
 
     const results = await runRealSmokeSuite({
@@ -106,25 +102,21 @@ describe("nightly-real-smoke", () => {
       },
       portableChecks: {
         perplexityApiKey: "pplx-secret",
-        openaiEmbeddingsApiKey: "emb-secret",
       },
     }, deps)
 
     expect(results).toEqual([
       { ok: true, label: "provider minimax / MiniMax-M2.5", message: "live check passed" },
       { ok: true, label: "Perplexity search", message: "live check passed" },
-      { ok: false, label: "embeddings", message: "401 bad key" },
     ])
     expect(deps.pingProvider).toHaveBeenCalledWith("minimax", { apiKey: "mini-secret" }, { model: "MiniMax-M2.5" })
     expect(deps.verifyPerplexityCapability).toHaveBeenCalledWith("pplx-secret")
-    expect(deps.verifyEmbeddingsCapability).toHaveBeenCalledWith("emb-secret")
   })
 
   it("redacts leaked secret echoes from checker failures before summarizing", async () => {
     const deps = {
       pingProvider: vi.fn(async () => ({ ok: false, message: "mini-secret was rejected" })),
       verifyPerplexityCapability: vi.fn(async () => ({ ok: false, summary: "pplx-secret expired" })),
-      verifyEmbeddingsCapability: vi.fn(async () => ({ ok: false, summary: "emb-secret expired" })),
     }
 
     const results = await runRealSmokeSuite({
@@ -135,7 +127,6 @@ describe("nightly-real-smoke", () => {
       },
       portableChecks: {
         perplexityApiKey: "pplx-secret",
-        openaiEmbeddingsApiKey: "emb-secret",
       },
     }, deps)
     const summary = summarizeRealSmokeSuite(results)
@@ -143,7 +134,6 @@ describe("nightly-real-smoke", () => {
 
     expect(joined).not.toContain("mini-secret")
     expect(joined).not.toContain("pplx-secret")
-    expect(joined).not.toContain("emb-secret")
     expect(joined).toContain("[redacted]")
     expect(summary.ok).toBe(false)
   })
