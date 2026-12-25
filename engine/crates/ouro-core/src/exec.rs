@@ -15,7 +15,10 @@ pub const MAX_SHELL_TIMEOUT_MS: u64 = 600_000;
 /// `PATH`, then the folders this computer's tools go in, which the `PATH` of an ssh or launchd run
 /// can lack. A helper started with it is found the same way whoever started `ouro-v2`.
 pub fn tool_path() -> std::ffi::OsString {
-    let path = std::env::var_os("PATH").unwrap_or_default();
+    with_tool_folders(std::env::var_os("PATH").unwrap_or_default())
+}
+
+fn with_tool_folders(path: std::ffi::OsString) -> std::ffi::OsString {
     if cfg!(windows) {
         return path;
     }
@@ -27,6 +30,9 @@ pub fn tool_path() -> std::ffi::OsString {
             "/opt/homebrew/opt/node@22/bin",
             "/usr/local/bin",
             "/usr/bin",
+            "/bin",
+            "/usr/sbin",
+            "/sbin",
         ]
         .map(Into::into),
     );
@@ -97,6 +103,17 @@ fn nvm_bin(home: &std::path::Path) -> Option<std::path::PathBuf> {
 
 #[cfg(test)]
 mod tool_path_tests {
+    /// A script that hid `lsof: command not found` took a busy folder for an idle one.
+    #[cfg(unix)]
+    #[test]
+    fn the_systems_own_tools_are_found_on_a_short_path() {
+        let path = super::with_tool_folders("/usr/bin:/bin".into());
+        let dirs: Vec<_> = std::env::split_paths(&path).collect();
+        for dir in ["/usr/sbin", "/sbin"] {
+            assert!(dirs.contains(&dir.into()), "{dir} is not in {dirs:?}");
+        }
+    }
+
     #[cfg(unix)]
     #[test]
     #[allow(clippy::unwrap_used)]
