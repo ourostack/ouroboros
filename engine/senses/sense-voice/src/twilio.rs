@@ -208,7 +208,7 @@ pub enum MediaFrameOutcome {
     Noop,
 }
 
-/// Processes one Twilio Media Streams JSON frame (`start`, `media`, `dtmf`, `mark`, `stop`).
+/// Processes one Twilio Media Streams JSON frame for an actuator ready to take replies.
 /// Enforces single-use `OuroToken` admission on `start` (refused outright without a live media
 /// actuator) and tells the host the call connected; on `media`, forwards the
 /// caller's audio; on `mark`, that a reply finished playing.
@@ -218,6 +218,32 @@ pub fn handle_media_stream_frame(
     pending: &PendingCallRegistry,
     handler: &VoiceHandler,
     client: Option<&SenseClient>,
+    active_call_id: &mut Option<String>,
+    now: u64,
+) -> MediaFrameOutcome {
+    process_media_stream_frame(
+        frame,
+        cfg,
+        pending,
+        handler,
+        |message| {
+            if let Some(client) = client {
+                handler.deliver(client, &message);
+            }
+        },
+        active_call_id,
+        now,
+    )
+}
+
+/// A socket can admit a call before it can play a reply. Give its owner the host message
+/// so it can finish attaching the call first.
+pub(crate) fn process_media_stream_frame(
+    frame: &Value,
+    cfg: &VoiceConfig,
+    pending: &PendingCallRegistry,
+    handler: &VoiceHandler,
+    inbound: impl FnOnce(InboundParams),
     active_call_id: &mut Option<String>,
     now: u64,
 ) -> MediaFrameOutcome {
@@ -267,25 +293,20 @@ pub fn handle_media_stream_frame(
             if placed.is_some() {
                 handler.mark_placed(&rec.call_id);
             }
-            if let Some(c) = client {
-                handler.deliver(
-                    c,
-                    &caller_inbound(
-                        &rec.call_id,
-                        &rec.caller_external_id,
-                        format!("voice:connected:{}", rec.call_id),
-                        connected_text(placed.as_ref()),
-                        now,
-                        json!({
-                            "call_id": rec.call_id,
-                            "dialed_line": rec.dialed_line,
-                            "direction": if placed.is_some() { "outbound" } else { "inbound" },
-                            "purpose": placed.and_then(|(_, purpose)| purpose),
-                            "pstn_trust_ceiling": PSTN_CALLER_ID_MAX_TRUST,
-                        }),
-                    ),
-                );
-            }
+            inbound(caller_inbound(
+                &rec.call_id,
+                &rec.caller_external_id,
+                format!("voice:connected:{}", rec.call_id),
+                connected_text(placed.as_ref()),
+                now,
+                json!({
+                    "call_id": rec.call_id,
+                    "dialed_line": rec.dialed_line,
+                    "direction": if placed.is_some() { "outbound" } else { "inbound" },
+                    "purpose": placed.and_then(|(_, purpose)| purpose),
+                    "pstn_trust_ceiling": PSTN_CALLER_ID_MAX_TRUST,
+                }),
+            ));
             MediaFrameOutcome::Admitted {
                 call_id: rec.call_id,
                 stream_sid: stream_sid.into(),
@@ -319,24 +340,19 @@ pub fn handle_media_stream_frame(
             if digit.is_empty() {
                 return MediaFrameOutcome::Noop;
             }
-            if let Some(c) = client
-                && let Some(caller) = handler.caller_external_id(call_id)
-            {
-                handler.deliver(
-                    c,
-                    &caller_inbound(
-                        call_id,
-                        &caller,
-                        format!("voice:dtmf:{call_id}:{now}:{digit}"),
-                        format!("[DTMF {digit}]"),
-                        now,
-                        json!({
-                            "call_id": call_id,
-                            "pstn_trust_ceiling": PSTN_CALLER_ID_MAX_TRUST,
-                            "dtmf_digit": digit,
-                        }),
-                    ),
-                );
+            if let Some(caller) = handler.caller_external_id(call_id) {
+                inbound(caller_inbound(
+                    call_id,
+                    &caller,
+                    format!("voice:dtmf:{call_id}:{now}:{digit}"),
+                    format!("[DTMF {digit}]"),
+                    now,
+                    json!({
+                        "call_id": call_id,
+                        "pstn_trust_ceiling": PSTN_CALLER_ID_MAX_TRUST,
+                        "dtmf_digit": digit,
+                    }),
+                ));
             }
             MediaFrameOutcome::Dtmf {
                 call_id: call_id.into(),
