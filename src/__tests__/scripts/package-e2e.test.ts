@@ -183,14 +183,14 @@ describe("package-e2e", () => {
   it("can smoke installed help output from the local tarball", () => {
     const { deps, calls } = makeDeps([
       "",
-      "Set up providers, portable integrations, and local senses from one guided screen\n",
+      "Set up how an agent is reached\n",
     ])
 
     const result = runLocalTarballCommandSmoke({
       tarballPath: "/tmp/ouro-cli-0.1.0-alpha.430.tgz",
       binName: "ouro",
       args: ["help"],
-      expectOutput: "Set up providers, portable integrations, and local senses from one guided screen",
+      expectOutput: "Set up how an agent is reached",
     }, deps)
 
     expect(result.ok).toBe(true)
@@ -245,7 +245,7 @@ describe("package-e2e", () => {
       "",
       "0.1.0-alpha.430\n",
       "",
-      "Set up providers, portable integrations, and local senses from one guided screen\n",
+      "Set up how an agent is reached\n",
       "",
       "semantic ownership sqlite verified\n",
       "",
@@ -274,7 +274,7 @@ describe("package-e2e", () => {
       "",
       "0.1.0-alpha.430\n",
       "",
-      "Set up providers, portable integrations, and local senses from one guided screen\n",
+      "Set up how an agent is reached\n",
       "",
       "semantic ownership sqlite verified\n",
       "",
