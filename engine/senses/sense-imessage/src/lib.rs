@@ -16,6 +16,7 @@
 pub mod api;
 pub mod balloon;
 pub mod catch_up;
+mod delivery;
 pub mod event;
 pub mod find_my;
 pub mod format;
@@ -151,14 +152,19 @@ impl IMessageSense {
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?,
         );
         let shutdown = Arc::new(ShutdownSignal::default());
-        let handler = Arc::new(IMessageHandler::new(
-            Arc::clone(&api),
-            cfg.outbound.clone(),
-            Arc::clone(&telemetry),
-            Arc::clone(&shutdown),
-        ));
+        let handler = Arc::new(
+            IMessageHandler::new(
+                Arc::clone(&api),
+                cfg.outbound.clone(),
+                Arc::clone(&telemetry),
+                Arc::clone(&shutdown),
+            )
+            .with_delivery_dir(cfg.staging_dir.clone()),
+        );
+        let mut client_config = ClientConfig::new(SENSE_ID, sense_token, capabilities());
+        client_config.require_outbound_recovery = true;
         let client = Arc::new(SenseClient::start(
-            ClientConfig::new(SENSE_ID, sense_token, capabilities()),
+            client_config,
             host,
             Arc::clone(&handler) as Arc<dyn ouro_sense_sdk::SenseHandler>,
             Arc::clone(&telemetry),

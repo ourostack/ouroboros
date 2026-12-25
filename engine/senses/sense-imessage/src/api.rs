@@ -42,6 +42,7 @@ pub struct ChatInfo {
 
 pub struct BlueBubblesApi {
     base: Url,
+    timeout: Duration,
     password: String,
     agent: ureq::Agent,
     send_health: Arc<SendHealth>,
@@ -89,6 +90,7 @@ impl BlueBubblesApi {
         send_health.register_secret(&cfg.password);
         Ok(Self {
             base,
+            timeout: cfg.timeout,
             password: cfg.password,
             agent,
             send_health,
@@ -97,6 +99,14 @@ impl BlueBubblesApi {
 
     pub fn send_health(&self) -> Arc<SendHealth> {
         Arc::clone(&self.send_health)
+    }
+
+    pub(crate) fn server(&self) -> &str {
+        self.base.as_str()
+    }
+
+    pub(crate) fn timeout(&self) -> Duration {
+        self.timeout
     }
 
     fn endpoint(&self, path: &str) -> Result<String, RpcError> {
@@ -210,6 +220,18 @@ impl BlueBubblesApi {
                 format!("cannot read attachment file: {}", e.kind()),
             )
         })?;
+        self.upload(chat_guid, &bytes, filename, mime, reply_to_guid, temp_guid)
+    }
+
+    pub(crate) fn upload(
+        &self,
+        chat_guid: &str,
+        bytes: &[u8],
+        filename: &str,
+        mime: &str,
+        reply_to_guid: Option<&str>,
+        temp_guid: &str,
+    ) -> Result<String, RpcError> {
         let path = "api/v1/message/attachment";
         let url = self.endpoint(path)?;
         let boundary = format!("ouro-bb-boundary-{}", now_ms());
@@ -250,7 +272,7 @@ impl BlueBubblesApi {
             )
             .as_bytes(),
         );
-        body.extend_from_slice(&bytes);
+        body.extend_from_slice(bytes);
         body.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
 
         let resp = self
@@ -329,12 +351,26 @@ impl BlueBubblesApi {
     }
 
     pub fn download_attachment(&self, guid: &str, max_bytes: u64) -> Result<Vec<u8>, RpcError> {
+        self.download(guid, max_bytes, None)
+    }
+
+    pub(crate) fn download(
+        &self,
+        guid: &str,
+        max_bytes: u64,
+        limit: Option<Duration>,
+    ) -> Result<Vec<u8>, RpcError> {
         let path = format!("api/v1/attachment/{}/download", encode_segment(guid));
         let url = self.endpoint(&path)?;
-        let resp = match self.agent.get(&url).call() {
+        let mut request = self.agent.get(&url);
+        if let Some(limit) = limit {
+            request = request.timeout(limit.min(self.timeout));
+        }
+        let resp = match request.call() {
             Ok(r) => r,
             Err(ureq::Error::Status(s, r)) => {
-                let detail = extract_response_error_detail(r, &self.password);
+                let detail =
+                    error_body(r).and_then(|body| extract_json_error_detail(&body, &self.password));
                 return Err(classify_status(&path, s, detail.as_deref()));
             }
             Err(ureq::Error::Transport(t)) => return Err(classify_transport(&path, &t)),
@@ -432,6 +468,35 @@ impl BlueBubblesApi {
                 && m["associatedMessageGuid"].is_null()
                 && m["dateCreated"].as_u64().is_some_and(|at| at > after_ms)
         }))
+    }
+
+    /// A full page cannot establish that the match is unique. Keep the same read bound
+    /// as catch-up, and include sends from the millisecond the intent was recorded.
+    pub(crate) fn recovery_rows(
+        &self,
+        chat: &str,
+        since: u64,
+        limit: Duration,
+    ) -> Result<Vec<Value>, RpcError> {
+        let path = format!("api/v1/chat/{}/message", encode_segment(chat));
+        let url = format!(
+            "{}&after={}&sort=DESC&limit={ROWS_PER_READ}&with=attachment",
+            self.endpoint(&path)?,
+            since.saturating_sub(1)
+        );
+        let mut body = self.get_json(&path, &url, Some(limit.min(self.timeout)))?;
+        if let Some(Value::Array(rows)) = body.get_mut("data").map(Value::take)
+            && (rows.len() as u64) < ROWS_PER_READ
+            && (body["metadata"]["total"].is_null()
+                || body["metadata"]["total"] == rows.len() as u64)
+            && body["metadata"]["hasMore"] != true
+        {
+            return Ok(rows);
+        }
+        Err(RpcError::new(
+            code::UNCONFIRMED,
+            "incomplete iMessage history",
+        ))
     }
 
     /// One message with the parts its webhook leaves out (`GET api/v1/message/<guid>?with=...`):
@@ -600,20 +665,31 @@ fn handle_json_response(
             if let Some(status) = parsed.get("status").and_then(Value::as_u64)
                 && (400..=599).contains(&status)
             {
-                let detail = extract_json_error_detail(&parsed, password);
-                return Err(classify_status(path, status as u16, detail.as_deref()));
+                return Err(response_error(path, status as u16, &parsed, password));
             }
             Ok(parsed)
         }
-        Err(ureq::Error::Status(status, r)) => {
-            let detail = extract_response_error_detail(r, password);
-            Err(classify_status(path, status, detail.as_deref()))
-        }
+        Err(ureq::Error::Status(status, r)) => Err(response_error(
+            path,
+            status,
+            &error_body(r).unwrap_or(Value::Null),
+            password,
+        )),
         Err(ureq::Error::Transport(t)) => Err(classify_transport(path, &t)),
     }
 }
 
-fn extract_response_error_detail(resp: ureq::Response, password: &str) -> Option<String> {
+fn response_error(path: &str, status: u16, body: &Value, password: &str) -> RpcError {
+    let detail = extract_json_error_detail(body, password);
+    let mut error = classify_status(path, status, detail.as_deref());
+    // A gateway or server error alone doesn't say whether Messages took the post.
+    if status == 429 || matches!(verdict_of(&body["data"]), Some(Err(_))) {
+        error.data = Some(json!({"not_sent": true}));
+    }
+    error
+}
+
+fn error_body(resp: ureq::Response) -> Option<Value> {
     let mut buf = Vec::new();
     if resp
         .into_reader()
@@ -623,8 +699,7 @@ fn extract_response_error_detail(resp: ureq::Response, password: &str) -> Option
     {
         return None;
     }
-    let parsed = serde_json::from_slice::<Value>(&buf).ok()?;
-    extract_json_error_detail(&parsed, password)
+    serde_json::from_slice(&buf).ok()
 }
 
 fn extract_json_error_detail(body: &Value, password: &str) -> Option<String> {
@@ -681,6 +756,12 @@ fn transport_cause(t: &ureq::Transport) -> Option<String> {
 
 fn classify_transport(path: &str, t: &ureq::Transport) -> RpcError {
     let mut err = classify_transport_kind(path, t);
+    if matches!(
+        t.kind(),
+        ureq::ErrorKind::Dns | ureq::ErrorKind::ConnectionFailed
+    ) {
+        err.data = Some(json!({"not_sent": true}));
+    }
     if let Some(cause) = transport_cause(t) {
         err.message = format!("{}: {cause}", err.message);
     }

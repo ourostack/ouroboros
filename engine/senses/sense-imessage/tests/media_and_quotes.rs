@@ -141,8 +141,9 @@ impl BlueBubbles {
                     }
                     _ => (200, String::new()),
                 };
-                let reply =
-                    json!({"status": status, "message": "scripted", "data": {"guid": guid}});
+                let reply = json!({"status": status, "message": "scripted", "data": {
+                    "guid": guid, "error": if status == 500 { 33 } else { 0 }
+                }});
                 let _ = req.respond(
                     tiny_http::Response::from_string(reply.to_string())
                         .with_status_code(tiny_http::StatusCode(status)),

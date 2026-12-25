@@ -39,7 +39,7 @@ pub struct StyleRange {
 }
 
 /// One iMessage: its text and how to show parts of it.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct Bubble {
     pub text: String,
     pub formatting: Vec<StyleRange>,

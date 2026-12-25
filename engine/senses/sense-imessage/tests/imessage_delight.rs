@@ -784,7 +784,7 @@ impl BlueBubbles {
                 let payload = json!({
                     "status": reply.status,
                     "message": "scripted",
-                    "data": {"guid": format!("bb-text-{texts}")},
+                    "data": {"guid": format!("bb-text-{texts}"), "error": if reply.status == 500 { 33 } else { 0 }},
                 })
                 .to_string();
                 let (shown, log) = (Arc::clone(&shown), Arc::clone(&calls));

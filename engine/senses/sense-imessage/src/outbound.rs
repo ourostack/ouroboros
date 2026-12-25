@@ -10,6 +10,7 @@
 //! in flight is cleared again once it lands.
 
 use crate::api::{BlueBubblesApi, canonical_to_tapback};
+use crate::delivery::{Book, Delivery, Part, hash, uncertain};
 use crate::find_my;
 use crate::format::{Bubble, render_imessage};
 use ouro_chat_sense::stream::{StreamSession, StreamThrottle};
@@ -22,7 +23,7 @@ use ouro_sense_sdk::{
 };
 use serde_json::json;
 use std::collections::{HashMap, VecDeque};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
@@ -124,12 +125,6 @@ impl<T> BoundedMap<T> {
     fn get(&self, k: &str) -> Option<&T> {
         self.items.get(k)
     }
-
-    fn remove(&mut self, k: &str) {
-        if self.items.remove(k).is_some() {
-            self.order.retain(|kept| kept != k);
-        }
-    }
 }
 
 struct Stream {
@@ -179,6 +174,8 @@ pub struct IMessageHandler {
     telemetry: Arc<dyn TelemetrySink>,
     shutdown: Arc<ShutdownSignal>,
     paused: AtomicBool,
+    delivery_dir: Option<PathBuf>,
+    deliveries: Mutex<Option<Book>>,
     receipts: Mutex<BoundedMap<DeliveryReceipt>>,
     streams: Mutex<HashMap<String, Arc<Mutex<Stream>>>>,
     typing: Mutex<TypingBook>,
@@ -199,10 +196,24 @@ impl IMessageHandler {
             telemetry,
             shutdown,
             paused: AtomicBool::new(false),
+            delivery_dir: None,
+            deliveries: Mutex::new(None),
             receipts: Mutex::new(BoundedMap::new(4096)),
             streams: Mutex::new(HashMap::new()),
             typing: Mutex::new(TypingBook::default()),
             webhook_url: std::sync::OnceLock::new(),
+        }
+    }
+
+    pub(crate) fn with_delivery_dir(mut self, dir: PathBuf) -> Self {
+        self.delivery_dir = Some(dir);
+        self
+    }
+
+    fn delivery_book<'a>(&self, book: &'a mut Option<Book>) -> Result<&'a Book, RpcError> {
+        match book {
+            Some(open) => Ok(open),
+            None => Ok(book.insert(Book::open(self.delivery_dir.as_deref())?)),
         }
     }
 
@@ -323,83 +334,113 @@ impl IMessageHandler {
         r
     }
 
-    /// Uploads a message's attachments, in order, before any of its text. One with no file
-    /// behind it is returned by name for the text to mention. One whose file can't be read,
-    /// or whose staged name is now a link, refuses the whole send before anything goes out, so
-    /// the agent hears the message failed instead of its caption arriving alone. Each upload
-    /// is remembered under the message's key, so a retry of the same message after a later
-    /// failure skips what already went out.
-    fn send_attachments(&self, p: &OutboundParams) -> Result<(Vec<String>, Vec<String>), RpcError> {
-        let (idempotency_key, attachments) = (&p.idempotency_key, &p.attachments);
-        for (idx, att) in attachments.iter().enumerate() {
-            let Some(path) = attachment_path(att) else {
+    /// Check every file before the first upload. Keep the hashes, not a second copy of
+    /// every file in memory, and check the actual upload bytes against them.
+    fn files(&self, p: &OutboundParams) -> Result<(Vec<Part>, Vec<String>), RpcError> {
+        let mut files = Vec::new();
+        let mut undelivered = Vec::new();
+        for (index, att) in p.attachments.iter().enumerate() {
+            let name = attachment_label(att, index);
+            if attachment_path(att).is_none() {
+                undelivered.push(name);
                 continue;
-            };
-            let readable = std::fs::symlink_metadata(path).is_ok_and(|m| m.is_file())
-                && std::fs::File::open(path).is_ok();
-            if !readable {
-                let label = attachment_label(att, idx);
-                self.emit("attachment_unreadable", Level::Warn, &label);
-                return Err(RpcError::new(
+            }
+            let data = staged_bytes(att).ok_or_else(|| {
+                self.emit("attachment_unreadable", Level::Warn, &name);
+                RpcError::new(
                     code::TERMINAL,
                     format!(
-                        "attachment `{label}` can't be read where it was staged; nothing was sent"
+                        "attachment `{name}` can't be read where it was staged; nothing was sent"
                     ),
-                ));
-            }
+                )
+            })?;
+            files.push(Part::File {
+                index,
+                name,
+                bytes: data.len() as u64,
+                digest: hash(&data),
+            });
         }
-        let mut guids = Vec::new();
-        let mut undelivered = Vec::new();
-        for (idx, att) in attachments.iter().enumerate() {
-            let label = attachment_label(att, idx);
-            let Some(path) = attachment_path(att) else {
-                undelivered.push(label);
-                continue;
-            };
-            let progress_key = format!("{idempotency_key}:att:{idx}");
-            let sent = lock(&self.receipts)
-                .get(&progress_key)
-                .map(|r| r.external_message_id.clone());
-            let guid = match sent {
-                Some(guid) => guid,
-                None => {
-                    let temp_guid = format!("ouro:att:{idempotency_key}:{idx}");
-                    let guid = self
-                        .api
-                        .send_attachment(
-                            &p.conversation_id,
-                            path,
-                            &label,
-                            &att.mime,
-                            p.in_reply_to.as_deref(),
-                            &temp_guid,
-                        )
-                        .map_err(|mut e| {
-                            e.message = format!(
-                                "attachment `{label}` ({} of {}) not sent: {}",
-                                idx + 1,
-                                attachments.len(),
-                                e.message
-                            );
-                            self.emit("attachment_send_failed", Level::Warn, &e.message);
-                            e
-                        })?;
-                    self.record_receipt(&progress_key, &guid);
-                    guid
-                }
-            };
-            guids.push(guid);
-        }
-        Ok((guids, undelivered))
+        Ok((files, undelivered))
     }
 
-    fn send_message(&self, p: &OutboundParams) -> Result<DeliveryReceipt, RpcError> {
+    fn post_parts(
+        &self,
+        p: &OutboundParams,
+        delivery: &Delivery<'_>,
+        parts: &[Part],
+        started: Instant,
+    ) -> Result<Vec<String>, RpcError> {
+        delivery.prepare(parts)?;
+        let mut guids = Vec::new();
+        for (slot, part) in parts.iter().enumerate() {
+            let guid = delivery.deliver(slot, part, started + VERDICT_BY, |temp| {
+                let chat = &p.conversation_id;
+                let reply = p.in_reply_to.as_deref();
+                match part {
+                    Part::Text { bubble, .. } => self.api.send_text(chat, bubble, reply, temp),
+                    Part::File {
+                        index,
+                        name,
+                        digest,
+                        ..
+                    } => {
+                        let att = &p.attachments[*index];
+                        let bytes = staged_bytes(att)
+                            .filter(|data| hash(data) == *digest)
+                            .ok_or_else(|| uncertain("the staged file changed"))?;
+                        self.api
+                            .upload(chat, &bytes, name, &att.mime, reply, temp)
+                            .map_err(|mut e| {
+                                let status =
+                                    if e.data.as_ref().is_some_and(|d| d["not_sent"] == true) {
+                                        "not sent"
+                                    } else {
+                                        "not confirmed"
+                                    };
+                                e.message = format!(
+                                    "attachment `{name}` ({} of {}) {status}: {}",
+                                    index + 1,
+                                    p.attachments.len(),
+                                    e.message
+                                );
+                                self.emit("attachment_send_failed", Level::Warn, &e.message);
+                                e
+                            })
+                    }
+                }
+            })?;
+            guids.push(guid);
+        }
+        Ok(guids)
+    }
+
+    fn send_message(
+        &self,
+        p: &OutboundParams,
+        recovering: bool,
+    ) -> Result<DeliveryReceipt, RpcError> {
         let started = Instant::now();
+        let mut books = lock(&self.deliveries);
+        let book = self.delivery_book(&mut books)?;
+        let delivery = book.lookup(&self.api, p, recovering)?;
+        if let Some(receipt) = delivery.receipt {
+            return Ok(receipt);
+        }
+        if self.paused.load(Ordering::SeqCst) {
+            return Err(RpcError::new(code::RETRYABLE, "sense is paused"));
+        }
         let mut text = p.text.clone();
         if let Some(ui) = &p.composed_ui {
             text = format_composed_ui(ui);
         }
-        let (mut guids, undelivered) = self.send_attachments(p)?;
+        let (mut parts, undelivered) = self.files(p).map_err(|e| {
+            if recovering {
+                uncertain("an interrupted upload can no longer be checked")
+            } else {
+                e
+            }
+        })?;
         if !undelivered.is_empty() {
             let note = format!(
                 "({} attachment(s) not delivered: {})",
@@ -413,42 +454,29 @@ impl IMessageHandler {
                 text.push_str(&note);
             }
         }
-        let parts = self.render(&text);
-        let has_text = parts.iter().any(|b| !b.text.trim().is_empty());
-        if !has_text && guids.is_empty() {
-            return Err(RpcError::new(code::TERMINAL, "message has no text"));
-        }
-        let mut first_guid = guids.first().cloned().unwrap_or_default();
-        if has_text {
-            for (idx, part) in parts.iter().enumerate() {
-                // A long reply goes out in parts. Each one sent is remembered under the
-                // message's key, so the host's retry after a later part fails sends only the rest.
-                let progress_key = format!("{}:part:{idx}", p.idempotency_key);
-                let sent = lock(&self.receipts)
-                    .get(&progress_key)
-                    .map(|r| r.external_message_id.clone());
-                let guid = match sent {
-                    Some(guid) => guid,
-                    None => {
-                        let temp_guid = format!("ouro:{}:{idx}", p.idempotency_key);
-                        let guid = self.api.send_text(
-                            &p.conversation_id,
-                            part,
-                            p.in_reply_to.as_deref(),
-                            &temp_guid,
-                        )?;
-                        self.record_receipt(&progress_key, &guid);
-                        guid
-                    }
-                };
-                if idx == 0 {
-                    first_guid.clone_from(&guid);
-                }
-                guids.push(guid);
+        let mut primary = 0;
+        if !text.trim().is_empty() {
+            let bubbles = self.render(&text);
+            if bubbles.iter().any(|b| !b.text.trim().is_empty()) {
+                primary = parts.len();
+                parts.extend(
+                    bubbles
+                        .into_iter()
+                        .enumerate()
+                        .map(|(index, bubble)| Part::Text { index, bubble }),
+                );
             }
         }
-        self.check_none_failed(p, parts.len(), started)?;
-        Ok(self.record_receipts(&p.idempotency_key, &first_guid, &guids))
+        if parts.is_empty() {
+            return Err(RpcError::new(code::TERMINAL, "message has no text"));
+        }
+        let mut guids = self.post_parts(p, &delivery, &parts, started)?;
+        self.check_none_failed(p, &delivery, &parts, &guids, started)?;
+        delivery.finish(DeliveryReceipt {
+            external_message_id: guids.remove(primary),
+            delivered_at: now_ms(),
+            other_message_ids: guids,
+        })
     }
 
     /// BlueBubbles accepts a text before Messages has sent it, and seldom posts that one failed,
@@ -457,7 +485,9 @@ impl IMessageHandler {
     fn check_none_failed(
         &self,
         p: &OutboundParams,
-        parts: usize,
+        delivery: &Delivery<'_>,
+        parts: &[Part],
+        guids: &[String],
         started: Instant,
     ) -> Result<(), RpcError> {
         let wait = VERDICT_BY
@@ -473,37 +503,26 @@ impl IMessageHandler {
         if wait.is_zero() || !self.api.is_imessage(&p.conversation_id, Some(limit())) {
             return Ok(());
         }
-        let key = &p.idempotency_key;
-        let files = (0..p.attachments.len()).map(|n| (format!("{key}:att:{n}"), "file", n + 1));
-        let texts = (0..parts).map(|n| (format!("{key}:part:{n}"), "text", n + 1));
-        let mut waiting: Vec<(String, String, String)> = {
-            let receipts = lock(&self.receipts);
-            files
-                .chain(texts)
-                .filter_map(|(k, kind, n)| {
-                    let guid = receipts.get(&k)?.external_message_id.clone();
-                    Some((guid, k, format!("{kind} {n}")))
-                })
-                .collect()
-        };
+        let mut waiting: Vec<usize> = (0..parts.len()).collect();
         let sent = waiting.len();
         let (mut failed, mut delivered, mut unknown) = (Vec::new(), Vec::new(), Vec::new());
         let mut why = None;
         loop {
-            waiting.retain(|(guid, key, name)| {
-                match self.api.look_up_verdict(guid, Some(limit())) {
-                    Ok(None) => return true,
+            let mut again = Vec::new();
+            for slot in waiting {
+                match self.api.look_up_verdict(&guids[slot], Some(limit())) {
+                    Ok(None) => again.push(slot),
                     Ok(Some(Err(error))) => {
-                        lock(&self.receipts).remove(key);
-                        failed.push(name.clone());
+                        delivery.failed(slot)?;
+                        failed.push(parts[slot].label());
                         why.get_or_insert(error);
                     }
-                    Ok(Some(Ok(_))) => delivered.push(name.clone()),
+                    Ok(Some(Ok(_))) => delivered.push(parts[slot].label()),
                     // BlueBubbles can't say, and asking again now won't help.
-                    Err(_) => unknown.push(name.clone()),
+                    Err(_) => unknown.push(parts[slot].label()),
                 }
-                false
-            });
+            }
+            waiting = again;
             if waiting.is_empty() || Instant::now() >= until {
                 break;
             }
@@ -513,7 +532,7 @@ impl IMessageHandler {
             return Ok(());
         };
         if sent > 1 {
-            unknown.extend(waiting.into_iter().map(|(_, _, name)| name));
+            unknown.extend(waiting.into_iter().map(|slot| parts[slot].label()));
             why = format!("{why}. Not sent: {}", failed.join(", "));
             for (said, names) in [("Delivered", delivered), ("Not known yet", unknown)] {
                 if !names.is_empty() {
@@ -604,13 +623,21 @@ impl IMessageHandler {
 
     fn stream_final(&self, p: &OutboundParams) -> Result<DeliveryReceipt, RpcError> {
         let Some(sid) = p.stream_id.as_deref() else {
-            return self.send_message(p);
+            return self.send_message(p, false);
         };
         let Some(stream) = lock(&self.streams).get(sid).cloned() else {
             // Never opened here, or dropped after its edits kept failing: send it whole.
-            return self.send_message(p);
+            return self.send_message(p, false);
         };
-        let (files, undelivered) = self.send_attachments(p)?;
+        let (parts, undelivered) = self.files(p)?;
+        let files = if parts.is_empty() {
+            Vec::new()
+        } else {
+            let mut books = lock(&self.deliveries);
+            let book = self.delivery_book(&mut books)?;
+            let delivery = book.lookup(&self.api, p, false)?;
+            self.post_parts(p, &delivery, &parts, Instant::now())?
+        };
         let mut s = lock(&stream);
         s.files = files;
         let now = now_ms();
@@ -789,18 +816,19 @@ impl SenseHandler for IMessageHandler {
     }
 
     fn outbound(&self, p: OutboundParams) -> Result<DeliveryReceipt, RpcError> {
-        if let Some(r) = lock(&self.receipts).get(&p.idempotency_key).cloned() {
+        if p.kind != OutboundKind::Message
+            && let Some(r) = lock(&self.receipts).get(&p.idempotency_key).cloned()
+        {
             return Ok(r);
         }
-        let opens_new = matches!(p.kind, OutboundKind::Message | OutboundKind::StreamStart);
-        if opens_new && self.paused.load(Ordering::SeqCst) {
+        if p.kind == OutboundKind::StreamStart && self.paused.load(Ordering::SeqCst) {
             return Err(RpcError::new(code::RETRYABLE, "sense is paused"));
         }
         // A send ends the chat's typing indicator whether it lands or fails. The keepalive
         // stops first, so no refresh goes out while the send is in flight.
         let was_typing = self.take_typing(&p.conversation_id);
         let result = match p.kind {
-            OutboundKind::Message => self.send_message(&p),
+            OutboundKind::Message => self.send_message(&p, false),
             OutboundKind::StreamStart => self.stream_start(&p),
             OutboundKind::StreamUpdate => self.stream_update(&p),
             OutboundKind::StreamFinal => self.stream_final(&p),
@@ -809,6 +837,14 @@ impl SenseHandler for IMessageHandler {
             self.clear_typing(&p.conversation_id, now_ms());
         }
         result
+    }
+
+    fn recover_outbound(&self, p: OutboundParams) -> Result<DeliveryReceipt, RpcError> {
+        if p.kind != OutboundKind::Message {
+            return Err(uncertain("cannot recover an interrupted stream"));
+        }
+        self.stop_typing(&p.conversation_id);
+        self.send_message(&p, true)
     }
 
     fn typing(&self, p: TypingParams) {
@@ -1002,6 +1038,14 @@ fn attachment_path(att: &AttachmentRef) -> Option<&Path> {
         .map(Path::new)
 }
 
+fn staged_bytes(att: &AttachmentRef) -> Option<Vec<u8>> {
+    let path = attachment_path(att)?;
+    if !std::fs::symlink_metadata(path).ok()?.is_file() {
+        return None;
+    }
+    std::fs::read(path).ok()
+}
+
 /// A card as iMessage shows it, in text: its title, body, facts and numbered actions.
 fn format_composed_ui(ui: &ouro_sense_sdk::ComposedUi) -> String {
     let mut lines = vec![ui.title.clone()];
@@ -1168,6 +1212,43 @@ mod tests {
         assert!(probe(signed_in, json!({})).is_ok());
         // Without its Private API, BlueBubbles can't tell.
         assert!(probe(json!({}), json!({})).is_ok());
+    }
+
+    #[test]
+    fn a_saved_receipt_survives_a_new_connection_but_not_a_different_request() {
+        let (url, sent) = bluebubbles();
+        let dir = tempfile::tempdir().unwrap();
+        let start = || {
+            let mut h = handler(&url).with_delivery_dir(dir.path().to_path_buf());
+            h.cfg.verdict_wait = Duration::ZERO;
+            h
+        };
+        let mut p = message("saved", "See you soon.", None);
+        let receipt = start().outbound(p.clone()).unwrap();
+        p.meta.nonce = "new".into();
+        p.meta.seq += 1;
+        let back = start();
+        assert_eq!(back.recover_outbound(p.clone()).unwrap(), receipt);
+        p.in_reply_to = Some("other".into());
+        assert_eq!(
+            back.recover_outbound(p).unwrap_err().code,
+            code::UNCONFIRMED
+        );
+        assert_eq!(lock(&sent).len(), 1);
+    }
+
+    #[test]
+    fn an_unreadable_or_busy_delivery_book_never_allows_a_post() {
+        let (url, sent) = bluebubbles();
+        let dir = tempfile::tempdir().unwrap();
+        let h = handler(&url).with_delivery_dir(dir.path().to_path_buf());
+        let owner = Book::open(Some(dir.path())).unwrap();
+        let attempt = || h.outbound(message("test", "Hello", None)).unwrap_err().code;
+        assert_eq!(attempt(), code::UNCONFIRMED);
+        drop(owner);
+        std::fs::write(dir.path().join("deliveries.db"), b"not a database").unwrap();
+        assert_eq!(attempt(), code::UNCONFIRMED);
+        assert!(lock(&sent).is_empty());
     }
 
     #[test]
