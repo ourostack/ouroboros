@@ -116,8 +116,8 @@ const OTHER_NAMES: &[(&str, &[&str], &str, &str)] = &[
         CAST(unixepoch(body->>'$.recordedAt', 'subsec') * 1000 AS INTEGER))", ""),
     ("jobs", &["id"], "job_id", ""),
     ("evolution_trace_lines", &["id"], "case_id", ""),
-    ("counters", &["id"], "name", ""),
-    ("control_flags", &["id"], "name", ""),
+    ("counters", &["id", "key"], "name", ""),
+    ("control_flags", &["id", "key"], "name", ""),
     ("migration_receipts", &["id"], "name", ""),
 ];
 
