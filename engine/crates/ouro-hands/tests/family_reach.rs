@@ -157,13 +157,12 @@ fn a_guest_never_writes_what_acts_for_the_owner() {
     );
     assert!(!read.is_error, "{}", read.content);
     assert!(!write(&bundle, Trust::Own, "desk/a.md").is_error);
-    for path in ["desk/a.md", "Tasks/a.md"] {
+    assert!(!write(&bundle, Trust::Own, "state/tmp/a.txt").is_error);
+    for path in ["desk/a.md", "Tasks/a.md", "state/tmp/a.txt"] {
         assert!(write(&bundle, Trust::Friend, path).is_error, "{path}");
     }
-    for path in ["new/a.md", "state/tmp/a.txt"] {
-        let done = write(&bundle, Trust::Friend, path);
-        assert!(!done.is_error, "{path}: {}", done.content);
-    }
+    let done = write(&bundle, Trust::Friend, "new/a.md");
+    assert!(!done.is_error, "{}", done.content);
     // An editor's repository has folders by these names too, and they are only folders.
     assert!(!write(&repo, Trust::Friend, "tools/a.sh").is_error);
     assert!(!write(&bundle, Trust::Family, "habits/x.md").is_error);

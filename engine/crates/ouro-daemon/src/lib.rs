@@ -4193,6 +4193,7 @@ impl Daemon {
                     .unwrap_or("companion");
                 let mut req = TurnRequest::new(session, message);
                 req.lane = default_lane;
+                req.trust = Trust::Own;
                 let r = match model_arc {
                     Some(m) => self.run_turn_arc(&req, m)?,
                     None => self.run_turn(&req, model)?,

@@ -2726,7 +2726,7 @@ pub fn build_base_tools_with_credentials(
     let patch = PatchTools::new(place.clone());
     let shell = ShellTools::new(
         place.clone(),
-        SandboxSpec::locked_down("workspace").temp_dir(spec.bundle_root.join("state/tmp")),
+        SandboxSpec::locked_down("workspace"),
         spec.sandbox,
         Arc::clone(&jobs),
     )
