@@ -15,6 +15,22 @@ fn inbound<'a>(key: &'a str, payload: &'a serde_json::Value) -> InboundEvent<'a>
 }
 
 #[test]
+fn a_send_binding_survives_restart_without_rebinding_to_a_changed_file() {
+    let b = bundle();
+    let first = store_in(b.path());
+    first.bind_send("step-and-call", "file-a").unwrap();
+    drop(first);
+    let back = store_in(b.path());
+    back.bind_send("step-and-call", "file-a").unwrap();
+    assert!(back.bind_send("step-and-call", "file-b").is_err());
+    assert_eq!(
+        back.bound_send("step-and-call").unwrap().as_deref(),
+        Some("file-a")
+    );
+    assert!(back.bound_send("other-step").unwrap().is_none());
+}
+
+#[test]
 fn duplicate_inbound_burst_yields_exactly_one_fresh() {
     let b = bundle();
     let s = store_in(b.path());

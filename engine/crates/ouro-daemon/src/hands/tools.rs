@@ -1237,6 +1237,16 @@ impl DaemonTools {
             }
         }
         let host = self.connected_host(sense)?;
+        if sense == IMESSAGE_SENSE && made_here && ctx.subagent_depth == 0 && !ctx.approved {
+            bind_imessage_call(
+                host.store(),
+                &ctx.session_id,
+                call_id,
+                input,
+                &idempotency_key,
+            )
+            .map_err(|e| format!("could not save the iMessage call before sending: {e}"))?;
+        }
         // Another agent also gets what this turn ran before it wrote; a retry, what went first.
         let ran = (self.steering.as_ref())
             .filter(|_| sense == receipts::PEERS)
@@ -2301,15 +2311,83 @@ pub(crate) fn sent_key(session_id: &str, call_id: &str, input: &Value) -> Option
     ))
 }
 
-/// The result of `send_message` call `call_id` when the journal has its receipt: the message
-/// went out, though the turn was cut off before it was told. `None` when nothing proves it, as
-/// for a message with files, whose key needs the files as they were.
+/// The step is assigned before its calls run. Model call ids alone can recur even in
+/// the same turn, and a path in the saved input doesn't identify the uploaded bytes.
+fn send_binding(session: &str, turn: &str, step: &str, id: &str, input: &Value) -> String {
+    let identity = ouro_sense_sdk::canonical_json(&json!([session, turn, step, id, input]));
+    format!("{:x}", Sha256::digest(identity.as_bytes()))
+}
+
+fn bind_imessage_call(
+    store: &ArcStore,
+    session: &str,
+    id: &str,
+    input: &Value,
+    key: &str,
+) -> ouro_arc::Result<()> {
+    let Some(saved) = store.session_history_blob(session)? else {
+        // Direct tool calls outside a turn have no saved step to resume.
+        return Ok(());
+    };
+    let history: Vec<Message> = serde_json::from_str(&saved)?;
+    let Some(last) = history.iter().rev().find(|m| !m.proactive_outbound) else {
+        return Ok(());
+    };
+    let (Some(turn), Some(step)) = (
+        history.iter().rev().find_map(crate::resume::turn_key),
+        last.id.as_deref(),
+    ) else {
+        return Ok(());
+    };
+    let calls = last.tool_uses();
+    if !calls.contains(&(id, "send_message", input)) {
+        return Ok(());
+    }
+    if calls.iter().filter(|c| c.0 == id).count() != 1 {
+        return Err(ouro_arc::ArcError::Invalid {
+            what: "send_message",
+            detail: "two calls have the same ID in this step".into(),
+        });
+    }
+    store.bind_send(&send_binding(session, turn, step, id, input), key)
+}
+
+/// The result of a call that went out before the turn was cut off. A saved iMessage
+/// step must have its own binding; never guess by re-reading the original file.
 pub(crate) fn sent_receipt(
     store: &ArcStore,
     session_id: &str,
+    turn: &str,
+    step: Option<&str>,
     call_id: &str,
     input: &Value,
 ) -> ouro_arc::Result<Option<String>> {
+    if let Some(step) = step
+        && let Ok(to) = destination(input)
+        && to.sense == IMESSAGE_SENSE
+    {
+        let binding = send_binding(session_id, turn, step, call_id, input);
+        let Some(key) = store.bound_send(&binding)? else {
+            return Ok(None);
+        };
+        let (Some(record), Some(sent)) = store.get_side_effect_and_payload(&key)? else {
+            return Ok(None);
+        };
+        let payload = &sent.payload;
+        let digest = Sha256::digest(ouro_sense_sdk::canonical_json(payload).as_bytes());
+        if record.action != ouro_sense_sdk::method::OUTBOUND
+            || record.status != ouro_arc::SideEffectStatus::Receipt
+            || record.digest != format!("{digest:x}")
+            || payload["idempotency_key"] != key
+            || payload["transport"] != IMESSAGE_SENSE
+            || payload["conversation_id"] != to.conversation_id
+            || payload["in_reply_to"] != json!(to.in_reply_to)
+            || payload["text"] != input["text"].as_str().unwrap_or_default()
+        {
+            return Ok(None);
+        }
+        return Ok(record.receipt.map(|receipt| said_receipt(input, &receipt)));
+    }
     let Some(key) = sent_key(session_id, call_id, input) else {
         return Ok(None);
     };
