@@ -616,6 +616,22 @@ fn a_monitor_whose_task_or_record_is_gone_is_retired_or_reported() {
 }
 
 #[test]
+fn a_monitor_runs_as_long_and_wakes_as_often_as_asked() {
+    let w = world();
+    let Some(id) = w.monitor(
+        "true",
+        json!({"wake_on": "line", "match": "hit", "max_wakes": 5_000,
+               "debounce_seconds": 7_200, "expires_in_minutes": 99_999}),
+    ) else {
+        return;
+    };
+    let kept = w.record(&id);
+    assert_eq!((kept.max_wakes, kept.debounce_ms), (5_000, 7_200_000));
+    let lasts = kept.expires_at_ms - w.daemon.clock().now_ms();
+    assert!(lasts > 99_998 * 60_000, "{lasts}");
+}
+
+#[test]
 fn shell_refuses_a_monitor_it_cannot_keep() {
     let w = world();
     for (input, says) in [
@@ -635,7 +651,7 @@ fn shell_refuses_a_monitor_it_cannot_keep() {
             "`max_wakes` must be",
         ),
         (
-            json!({"wake_on": "exit", "expires_in_minutes": 99_999}),
+            json!({"wake_on": "exit", "expires_in_minutes": 0}),
             "`expires_in_minutes` must be",
         ),
     ] {

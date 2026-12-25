@@ -12,8 +12,6 @@ use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-const MAX_PATCH_FILE_BYTES: u64 = 1 << 20;
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FileChangeKind {
     Added,
@@ -398,13 +396,6 @@ fn current_state(
         Ok(meta) => {
             if !meta.is_file() {
                 return Err(format!("`{}` is not a regular file", path.display()));
-            }
-            if meta.len() > MAX_PATCH_FILE_BYTES {
-                return Err(format!(
-                    "`{}` is {} bytes; the limit is {MAX_PATCH_FILE_BYTES}",
-                    path.display(),
-                    meta.len()
-                ));
             }
             let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
             let text = String::from_utf8(bytes)
