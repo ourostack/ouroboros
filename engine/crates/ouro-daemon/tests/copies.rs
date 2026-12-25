@@ -5290,7 +5290,7 @@ mod only_one_has {
 
         let up = [&home, &other];
         w.pass(MINUTE, &up);
-        let timed = |id: &str| {
+        let timed = |id: &str, kept_before: &[(String, Value)]| {
             // While the sense is away its machine says no addresses, and there is nothing to time.
             let watch = || {
                 let shown_ms = w.clock.now_ms();
@@ -5307,15 +5307,19 @@ mod only_one_has {
             let kept = home.store.list("texts_shown_elsewhere").unwrap();
             let kept: Vec<_> = kept.into_iter().map(|r| (r.id, r.body)).collect();
             let times = json!({"sent_ms": T0, "shown_ms": shown_ms, "on": "studio"});
-            assert_eq!(kept, [(id.to_string(), times)]);
+            let all = [kept_before, &[(id.to_string(), times)]].concat();
+            assert_eq!(kept, all);
+            kept
         };
-        timed("text-1");
+        let first = timed("text-1", &[]);
         let only_that_chat = json!(["watch.subscribe", {"chat_id": 3}]);
         assert_eq!(*watched.lock().unwrap(), [only_that_chat]);
 
-        // Doctor looks back a day, and no older times are kept.
-        w.clock.advance(25 * 60 * MINUTE);
-        timed("text-2");
+        // They outlast the day doctor looks back, and go after two weeks.
+        w.clock.advance(13 * 24 * 60 * MINUTE);
+        let both = timed("text-2", &first);
+        w.clock.advance(2 * 24 * 60 * MINUTE);
+        timed("text-3", &both[1..]);
     }
 
     #[test]
