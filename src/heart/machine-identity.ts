@@ -3,6 +3,7 @@ import * as fs from "fs"
 import * as os from "os"
 import * as path from "path"
 import { emitNervesEvent } from "../nerves/runtime"
+import { writeJsonAtomicSync } from "./atomic-file"
 
 export interface MachineIdentity {
   schemaVersion: 1
@@ -42,34 +43,34 @@ function normalizeAliases(value: unknown): string[] {
   return aliases
 }
 
-function parseMachineIdentity(value: unknown): MachineIdentity | null {
-  if (!value || typeof value !== "object" || Array.isArray(value)) return null
-  const record = value as Record<string, unknown>
-  const aliases = normalizeAliases(record.hostnameAliases)
-  if (
-    record.schemaVersion !== 1 ||
-    typeof record.machineId !== "string" ||
-    record.machineId.trim().length === 0 ||
-    typeof record.createdAt !== "string" ||
-    record.createdAt.trim().length === 0 ||
-    typeof record.updatedAt !== "string" ||
-    record.updatedAt.trim().length === 0
-  ) {
-    return null
-  }
-
-  return {
-    schemaVersion: 1,
-    machineId: record.machineId,
-    createdAt: record.createdAt,
-    updatedAt: record.updatedAt,
-    hostnameAliases: aliases,
-  }
+function nonEmptyId(value: unknown): string | undefined {
+  return typeof value === "string" ? value.trim() || undefined : undefined
 }
 
-function writeMachineIdentity(machinePath: string, identity: MachineIdentity): void {
-  fs.mkdirSync(path.dirname(machinePath), { recursive: true, mode: 0o700 })
-  fs.writeFileSync(machinePath, `${JSON.stringify(identity, null, 2)}\n`, { encoding: "utf-8", mode: 0o600 })
+function validDate(value: unknown): string | undefined {
+  return typeof value === "string" && Number.isFinite(Date.parse(value)) ? value : undefined
+}
+
+function parseMachineIdentity(text: string, fallbackDate: () => string): { identity: MachineIdentity; needsRepair: boolean } | null {
+  let value: unknown
+  try {
+    value = JSON.parse(text)
+  } catch {
+    return null
+  }
+  if (!value || typeof value !== "object" || Array.isArray(value)) return null
+  const record = value as Record<string, unknown>
+  const machineId = nonEmptyId(record.machineId) ?? nonEmptyId(record.machine_id)
+  if (!machineId) return null
+
+  // Early v2 files have no dates. The ID, not its metadata, owns machine-scoped state.
+  const updatedAt = validDate(record.updatedAt) ?? fallbackDate()
+  const createdAt = validDate(record.createdAt) ?? updatedAt
+  return {
+    identity: { schemaVersion: 1, machineId, createdAt, updatedAt, hostnameAliases: normalizeAliases(record.hostnameAliases) },
+    needsRepair: record.schemaVersion !== 1 || record.machineId !== machineId ||
+      record.createdAt !== createdAt || record.updatedAt !== updatedAt || !Array.isArray(record.hostnameAliases),
+  }
 }
 
 export function getMachineIdentityPath(homeDir: string = os.homedir()): string {
@@ -82,66 +83,15 @@ export function getMachineIdentityPath(homeDir: string = os.homedir()): string {
  * agent discovery) so looking never writes; the daemon creates the identity.
  */
 export function readMachineIdentity(homeDir: string = os.homedir()): MachineIdentity | null {
+  const machinePath = getMachineIdentityPath(homeDir)
   try {
-    return parseMachineIdentity(JSON.parse(fs.readFileSync(getMachineIdentityPath(homeDir), "utf-8")) as unknown)
+    return parseMachineIdentity(fs.readFileSync(machinePath, "utf-8"), () => fs.statSync(machinePath).mtime.toISOString())?.identity ?? null
   } catch {
     return null
   }
 }
 
-export function loadOrCreateMachineIdentity(deps: MachineIdentityDeps = {}): MachineIdentity {
-  const homeDir = deps.homeDir ?? os.homedir()
-  const machinePath = getMachineIdentityPath(homeDir)
-  const hostname = currentHostname(deps)
-
-  let existing: MachineIdentity | null = null
-  let hadInvalidFile = false
-  try {
-    existing = parseMachineIdentity(JSON.parse(fs.readFileSync(machinePath, "utf-8")) as unknown)
-    if (!existing) hadInvalidFile = true
-  } catch (error) {
-    const code = error && typeof error === "object" && "code" in error
-      ? (error as NodeJS.ErrnoException).code
-      : undefined
-    if (code !== "ENOENT") hadInvalidFile = true
-  }
-
-  if (hadInvalidFile) {
-    emitNervesEvent({
-      level: "warn",
-      component: "config/identity",
-      event: "config.machine_identity_invalid",
-      message: "machine identity file is invalid; replacing it",
-      meta: { path: machinePath },
-    })
-  }
-
-  if (existing) {
-    if (hostname && !existing.hostnameAliases.includes(hostname)) {
-      const updated = {
-        ...existing,
-        updatedAt: nowIso(deps),
-        hostnameAliases: [...existing.hostnameAliases, hostname],
-      }
-      writeMachineIdentity(machinePath, updated)
-      emitNervesEvent({
-        component: "config/identity",
-        event: "config.machine_identity_alias_added",
-        message: "recorded hostname alias for stable machine identity",
-        meta: { machineId: updated.machineId, hostname },
-      })
-      return updated
-    }
-
-    emitNervesEvent({
-      component: "config/identity",
-      event: "config.machine_identity_loaded",
-      message: "loaded stable machine identity",
-      meta: { machineId: existing.machineId },
-    })
-    return existing
-  }
-
+function createMachineIdentity(machinePath: string, hostname: string, deps: MachineIdentityDeps, createOnly: boolean): MachineIdentity {
   const timestamp = nowIso(deps)
   const identity: MachineIdentity = {
     schemaVersion: 1,
@@ -150,11 +100,66 @@ export function loadOrCreateMachineIdentity(deps: MachineIdentityDeps = {}): Mac
     updatedAt: timestamp,
     hostnameAliases: hostname ? [hostname] : [],
   }
-  writeMachineIdentity(machinePath, identity)
+  fs.mkdirSync(path.dirname(machinePath), { recursive: true, mode: 0o700 })
+  writeJsonAtomicSync(machinePath, identity, { createOnly })
   emitNervesEvent({
     component: "config/identity",
     event: "config.machine_identity_created",
     message: "created stable machine identity",
+    meta: { machineId: identity.machineId },
+  })
+  return identity
+}
+
+export function loadOrCreateMachineIdentity(deps: MachineIdentityDeps = {}): MachineIdentity {
+  const homeDir = deps.homeDir ?? os.homedir()
+  const machinePath = getMachineIdentityPath(homeDir)
+  const hostname = currentHostname(deps)
+
+  let text: string
+  try {
+    text = fs.readFileSync(machinePath, "utf-8")
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error
+    try {
+      return createMachineIdentity(machinePath, hostname, deps, true)
+    } catch (createError) {
+      if ((createError as NodeJS.ErrnoException).code !== "EEXIST") throw createError
+      text = fs.readFileSync(machinePath, "utf-8")
+    }
+  }
+
+  const parsed = parseMachineIdentity(text, () => nowIso(deps))
+  if (!parsed) {
+    emitNervesEvent({
+      level: "warn",
+      component: "config/identity",
+      event: "config.machine_identity_invalid",
+      message: "machine identity file is invalid; replacing it",
+      meta: { path: machinePath },
+    })
+    return createMachineIdentity(machinePath, hostname, deps, false)
+  }
+
+  const { identity, needsRepair } = parsed
+  if (hostname && !identity.hostnameAliases.includes(hostname)) {
+    identity.hostnameAliases.push(hostname)
+    if (!needsRepair) identity.updatedAt = nowIso(deps)
+    writeJsonAtomicSync(machinePath, identity)
+    emitNervesEvent({
+      component: "config/identity",
+      event: "config.machine_identity_alias_added",
+      message: "recorded hostname alias for stable machine identity",
+      meta: { machineId: identity.machineId, hostname },
+    })
+    return identity
+  }
+
+  if (needsRepair) writeJsonAtomicSync(machinePath, identity)
+  emitNervesEvent({
+    component: "config/identity",
+    event: "config.machine_identity_loaded",
+    message: "loaded stable machine identity",
     meta: { machineId: identity.machineId },
   })
   return identity

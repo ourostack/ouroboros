@@ -7,6 +7,10 @@ const mockEmitNervesEvent = vi.fn()
 vi.mock("../../nerves/runtime", () => ({
   emitNervesEvent: (...args: any[]) => mockEmitNervesEvent(...args),
 }))
+vi.mock("fs", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("fs")>()
+  return { ...actual, readFileSync: vi.fn(actual.readFileSync), fsyncSync: vi.fn(actual.fsyncSync) }
+})
 
 import {
   getMachineIdentityPath,
@@ -34,6 +38,97 @@ describe("machine identity", () => {
 
   afterEach(() => {
     fs.rmSync(homeDir, { recursive: true, force: true })
+  })
+
+  function putIdentity(record: unknown): string {
+    const file = getMachineIdentityPath(homeDir)
+    fs.mkdirSync(path.dirname(file), { recursive: true })
+    fs.writeFileSync(file, JSON.stringify(record))
+    return file
+  }
+
+  it("reads the exact ouro-v2 writer output without changing the file", () => {
+    emitTestEvent("machine identity v2 writer")
+    const file = getMachineIdentityPath(homeDir)
+    fs.mkdirSync(path.dirname(file), { recursive: true })
+    // The Rust writer test compares its file byte for byte with this fixture.
+    fs.copyFileSync("engine/crates/ouro-core/tests/fixtures/machine.json", file)
+    const before = fs.readFileSync(file)
+    const identity = loadOrCreateMachineIdentity({ homeDir, hostname: () => "unit-host" })
+    expect(identity.machineId).toBe("machine_000102030405060708090a0b0c0d0e0f")
+    expect(identity.createdAt).toBe("2026-04-12T17:40:00.123Z")
+    expect(identity.updatedAt).toBe(identity.createdAt)
+    expect(readMachineIdentity(homeDir)).toEqual(identity)
+    expect(fs.readFileSync(file)).toEqual(before)
+  })
+
+  it("recognizes the old undated v2 file read-only, then fills both dates once", () => {
+    emitTestEvent("machine identity undated v2")
+    const original = { schemaVersion: 1, machineId: "machine_0123", hostnameAliases: ["old-host", "unit-host"] }
+    const file = putIdentity(original)
+    expect(readMachineIdentity(homeDir)?.machineId).toBe(original.machineId)
+    expect(JSON.parse(fs.readFileSync(file, "utf8"))).toEqual(original)
+
+    const time = "2026-04-12T17:40:00.000Z"
+    const deps = { homeDir, hostname: () => "unit-host", now: () => new Date(time) }
+    const repaired = loadOrCreateMachineIdentity(deps)
+    expect(repaired).toEqual({ ...original, createdAt: time, updatedAt: time })
+    expect(JSON.parse(fs.readFileSync(file, "utf8"))).toEqual(repaired)
+    fs.utimesSync(file, 1, 1)
+    expect(loadOrCreateMachineIdentity({ ...deps, now: () => new Date("2026-12-25") })).toEqual(repaired)
+    expect(fs.statSync(file).mtimeMs).toBe(1000)
+  })
+
+  it("keeps the ID and known dates when other metadata is missing or invalid", () => {
+    emitTestEvent("machine identity incomplete metadata")
+    const early = "2026-04-01T00:00:00.000Z"
+    const now = "2026-04-12T17:40:00.000Z"
+    const deps = { homeDir, hostname: () => "", now: () => new Date(now) }
+    const file = putIdentity({ machineId: "machine_here", createdAt: early, updatedAt: " " })
+    expect(loadOrCreateMachineIdentity(deps)).toEqual({
+      schemaVersion: 1, machineId: "machine_here", createdAt: early, updatedAt: now, hostnameAliases: [],
+    })
+    putIdentity({ machine_id: " machine_here ", createdAt: 7, updatedAt: early, hostnameAliases: [" old ", "old", 1] })
+    const repaired = loadOrCreateMachineIdentity(deps)
+    expect(repaired).toEqual({
+      schemaVersion: 1, machineId: "machine_here", createdAt: early, updatedAt: early, hostnameAliases: ["old"],
+    })
+    expect(JSON.parse(fs.readFileSync(file, "utf8"))).toMatchObject(repaired)
+  })
+
+  it("does not replace an identity on a read error or a failed repair", () => {
+    emitTestEvent("machine identity I/O failure")
+    const file = putIdentity({ machineId: "machine_keep" })
+    const before = fs.readFileSync(file)
+    const deps = { homeDir, hostname: () => "unit-host" }
+    vi.mocked(fs.readFileSync).mockImplementationOnce(() => { throw Object.assign(new Error("read failed"), { code: "EIO" }) })
+    expect(() => loadOrCreateMachineIdentity(deps)).toThrow("read failed")
+    expect(fs.readFileSync(file)).toEqual(before)
+    vi.mocked(fs.fsyncSync).mockImplementationOnce(() => { throw new Error("disk full") })
+    expect(() => loadOrCreateMachineIdentity(deps)).toThrow("disk full")
+    expect(fs.readFileSync(file)).toEqual(before)
+    expect(loadOrCreateMachineIdentity(deps).machineId).toBe("machine_keep")
+  })
+
+  it("does not overwrite an identity another process created during first use", () => {
+    emitTestEvent("machine identity concurrent creation")
+    const loaded = loadOrCreateMachineIdentity({
+      homeDir,
+      hostname: () => "unit-host",
+      randomId: () => {
+        putIdentity({ schemaVersion: 1, machineId: "machine_first", hostnameAliases: ["unit-host"] })
+        return "machine_second"
+      },
+    })
+    expect(loaded.machineId).toBe("machine_first")
+    expect(readMachineIdentity(homeDir)?.machineId).toBe("machine_first")
+  })
+
+  it("reports a failed first write without leaving a partial machine file", () => {
+    emitTestEvent("machine identity failed creation")
+    vi.mocked(fs.fsyncSync).mockImplementationOnce(() => { throw new Error("disk full") })
+    expect(() => loadOrCreateMachineIdentity({ homeDir, hostname: () => "unit-host" })).toThrow("disk full")
+    expect(fs.readdirSync(path.dirname(getMachineIdentityPath(homeDir)))).toEqual([])
   })
 
   it("uses a stable machine.json path under the Ouro CLI home", () => {

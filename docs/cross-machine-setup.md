@@ -101,6 +101,8 @@ When two machines already share bundles, give each agent a home in this order so
 2. On each machine, claim the agents that belong there: `ouro move <agent> here`. From then on, that machine runs only the agents it claimed.
 3. Run `ouro up` on that machine and check `ouro status`: every agent shows `home: this machine`, `home: <machine>, not run here`, or `no home` with the claim command.
 
+`ouro` and `ouro-v2` share the same machine id. If an older `ouro-v2` left the dates out of `machine.json`, `ouro` fills them in on the next command that saves the identity. Machine-scoped settings stay under the same id.
+
 If a machine's identity is ever replaced (a new `machine.json`), the agents homed on the old id stop running there. `ouro status` points this out when an agent's home has this machine's name but a different id; run `ouro move <agent> here` to take it back.
 
 ### One agent on several machines at once (presence)
