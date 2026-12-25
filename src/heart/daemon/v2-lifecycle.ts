@@ -8,6 +8,7 @@ import { v2Missing } from "./cli-exec"
 import type { OuroCliDeps } from "./cli-types"
 import type { DoctorCategory, DoctorCheck } from "./doctor-types"
 import { shellArg } from "./mcp-canary"
+import { sayOuro } from "./say-ouro"
 import { agentsOnV2OnlyMachine, captureV2Command, findLiveV2Daemon, hasStartupOwnerFile, listChoosableAgents, listV2Agents, type V2Agent, type V2Answer, type V2Patience } from "./v2-daemon"
 
 type V2Verb = "up" | "down" | "status" | "doctor"
@@ -201,7 +202,7 @@ async function statusOf(agent: V2Agent, deps: OuroCliDeps, json: boolean): Promi
     if (agent.verifyStartup && !reported) return null
     if (skipped && !reported) return skipped
     const first = reported ? headline! : `${agent.name}: stopped. Start it: ${startIt(agent)}`
-    return { text: [first, ...details].join("\n"), json: {}, expected: true }
+    return { text: sayOuro([first, ...details].join("\n"), agent.name), json: {}, expected: true }
   } catch (error) {
     return failed((error as Error).message, true)
   }
@@ -312,7 +313,7 @@ async function doctorCategory(agent: V2Agent, deps: OuroCliDeps): Promise<Doctor
   try {
     // It exits 3 when something is wrong, and still answers in full.
     const answer = await askV2("doctor", agent, deps, true)
-    const lines = doctorLines(answer.stdout)
+    const lines = doctorLines(answer.stdout, agent.name)
     if (lines) {
       // ouro-v2 checks a stopped agent's settings and says nothing of it being stopped.
       const stopped: DoctorCheck[] = findLiveV2Daemon(agent.bundleRoot) ? [] : [{ label: "stopped", status: "warn", detail: `Start it: ${startIt(agent)}` }]
@@ -326,11 +327,11 @@ async function doctorCategory(agent: V2Agent, deps: OuroCliDeps): Promise<Doctor
   return { name: agent.name, checks: [{ label: "ouro-v2 doctor", status: "fail", detail: why }] }
 }
 
-function doctorLines(stdout: string): DoctorCheck[] | null {
+function doctorLines(stdout: string, agent: string): DoctorCheck[] | null {
   const lines = jsonData(stdout)?.lines
   if (!Array.isArray(lines)) return null
   return (lines as Array<{ area: string; ok: boolean; says: string; fix?: string | null }>)
-    .map(({ area, ok, says, fix }) => ({ label: area, status: ok ? "pass" : "fail", detail: fix && !ok ? `${says.replace(/\.?$/, ".")} Fix: ${fix}` : says }))
+    .map(({ area, ok, says, fix }) => ({ label: area, status: ok ? "pass" : "fail", detail: sayOuro(fix && !ok ? `${says.replace(/\.?$/, ".")} Fix: ${fix}` : says, agent) }))
 }
 
 const V1_SHARED = "the v1 daemon"

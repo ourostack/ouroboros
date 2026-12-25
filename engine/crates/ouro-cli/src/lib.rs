@@ -5144,8 +5144,11 @@ fn execute(
                 None => daemon.senses_snapshot(None),
             };
             let paused = data["paused"] == json!(true);
-            let n = data["senses"].as_array().map_or(0, Vec::len);
-            let mut text = format!("{n} sense(s); paused={paused}");
+            let mut text = format!(
+                "{}; the notices it sends are {}",
+                chat::senses_line(&json!({ "senses": data })),
+                if paused { "paused" } else { "on" },
+            );
             if silent {
                 text.push_str(
                     "; the daemon is running but not answering, so which are connected isn't known",

@@ -3,6 +3,7 @@ import { spawn, type ChildProcess } from "child_process"
 import * as fs from "fs"
 import * as os from "os"
 import * as path from "path"
+import { StringDecoder } from "string_decoder"
 import { emitNervesEvent } from "../../nerves/runtime"
 import { isLibraryKind, listAllBundleAgents, type AgentDiscoveryOptions } from "./agent-discovery"
 import { readJsonObject, runsOnOuroV2 } from "./v2-bundle"
@@ -136,6 +137,18 @@ export function v2AuthArgs(provider: string, from: "stdin" | "vault"): string[] 
 }
 
 /**
+ * The ouro-v2 commands whose answers are about the setup and suggest what to type next. The others print what an agent
+ * said, remembers or asks approval for, which must reach the reader as it is.
+ */
+const SUGGESTS = new Set(["auth", "backup", "cancel", "doctor", "models", "restart", "senses"])
+
+/** The agent whose answer should name `ouro` commands, or undefined when it is passed on untouched. */
+function suggestsFor(args: string[]): string | undefined {
+  const bundle = args[args.indexOf("--bundle") + 1]
+  return SUGGESTS.has(args[0]!) && args.includes("--bundle") && !args.includes("--json") && bundle ? path.basename(bundle, ".ouro") : undefined
+}
+
+/**
  * Runs one `ouro-v2` command line in this terminal and resolves with its exit code, or null when ouro-v2 isn't installed.
  * `input` goes to its stdin in place of the terminal's, so a secret stays out of its arguments.
  */
@@ -149,7 +162,7 @@ export async function runV2Command(name: string, args: string[], lookup: OuroV2L
     message: "handed a command to ouro-v2",
     meta: { command: name, binary },
   })
-  return await runInTerminal(binary, args, lookup.input)
+  return await runInTerminal(binary, args, lookup.input, suggestsFor(args))
 }
 
 /** How a captured `ouro-v2` command ended. */
@@ -223,7 +236,29 @@ export async function captureV2Command(args: string[], lookup: OuroV2Lookup & V2
   }
 }
 
-async function runInTerminal(binary: string, args: string[], input?: string): Promise<number> {
+/** Passes `from` on to `to` line by line, with ouro-v2's commands named as `ouro` ones. */
+function passOnAsOuro(from: NodeJS.ReadableStream, to: NodeJS.WritableStream, asOuro: (text: string) => string): void {
+  const decoder = new StringDecoder("utf-8")
+  let line = ""
+  from.on("data", (chunk: Buffer) => {
+    line += decoder.write(chunk)
+    const whole = line.lastIndexOf("\n") + 1
+    if (whole > 0) to.write(asOuro(line.slice(0, whole)))
+    line = line.slice(whole)
+  })
+  from.on("end", () => {
+    line += decoder.end()
+    if (line) to.write(asOuro(line))
+  })
+}
+
+async function runInTerminal(binary: string, args: string[], input?: string, suggestsForAgent?: string): Promise<number> {
+  let asOuro: ((text: string) => string) | undefined
+  if (suggestsForAgent !== undefined) {
+    // Loaded here because this file is part of every `ouro` start.
+    const { sayOuro } = await import("./say-ouro")
+    asOuro = (text) => sayOuro(text, suggestsForAgent)
+  }
   let child: ChildProcess | undefined
   // A coding tool stops its server by signalling this process alone, and must not leave ouro-v2 behind.
   const passOn = (signal: NodeJS.Signals): void => { child?.kill(signal) }
@@ -234,11 +269,17 @@ async function runInTerminal(binary: string, args: string[], input?: string): Pr
   process.on("SIGHUP", passOn)
   try {
     return await new Promise<number>((resolve, reject) => {
-      child = spawn(binary, args, { stdio: [input === undefined ? "inherit" : "pipe", "inherit", "inherit"] })
+      const output = asOuro === undefined ? "inherit" : "pipe"
+      child = spawn(binary, args, { stdio: [input === undefined ? "inherit" : "pipe", output, output] })
+      if (asOuro !== undefined) {
+        passOnAsOuro(child.stdout!, process.stdout, asOuro)
+        passOnAsOuro(child.stderr!, process.stderr, asOuro)
+      }
       // One that ends without reading its input says why itself, and its exit code comes back.
       child.stdin?.on("error", () => {}).end(input)
       child.once("error", reject)
-      child.once("exit", (code, signal) => resolve(code ?? 128 + os.constants.signals[signal!]))
+      // "close" comes once its output has been read to the end. Every daemon ouro-v2 starts has its own output, so none holds this one open.
+      child.once("close", (code, signal) => resolve(code ?? 128 + os.constants.signals[signal!]))
     })
   } finally {
     process.off("SIGINT", onInterrupt)

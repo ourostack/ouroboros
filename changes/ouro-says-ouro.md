@@ -1,0 +1,4 @@
+- `ouro` now names its own commands. When an agent runs on ouro-v2, what `ouro status`, `doctor`, `models`, `restart`, `senses`, `backup` and `auth` tell you to type next is an `ouro` command with the agent's name, wherever `ouro` has one that does the same job. Before, it named `ouro-v2` commands, some with the path of the agent's folder.
+- `ouro senses` lists each way people can reach an agent and whether it works. Before, it printed only how many there are.
+- `ouro connect --help` says what each name sets up, such as texts, phone calls or an email address, and `ouro msg --help` shows the `--why` it asks for.
+- `ouro doctor` no longer tells you to remove `version` and `enabled` from the `agent.json` of an agent on ouro-v2. `ouro` writes and reads both.

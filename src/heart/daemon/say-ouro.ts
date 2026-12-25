@@ -1,0 +1,73 @@
+// ouro-v2 names its own commands in what it prints, because a machine such as the v2 container has no `ouro`. Someone
+// who typed `ouro` is told the `ouro` command that does the same job.
+import * as path from "path"
+import { emitNervesEvent } from "../../nerves/runtime"
+import { shellArg } from "./mcp-canary"
+import { V2_COMMANDS } from "./cli-commands/v2"
+
+/** What a command is called under `ouro`, given the words after its name; null when `ouro` has nothing that does the same. */
+type Translate = (rest: string, agent: string) => string | null
+
+const alone = (build: (agent: string) => string): Translate => (rest, agent) => (rest === "" ? build(agent) : null)
+
+const RENAMED: Readonly<Record<string, Translate>> = {
+  "auth": (rest, agent) => {
+    // A search key goes in through `ouro connect search`. GitHub Copilot signs in, so it takes no piped credential.
+    const [, provider, piped] = /^--provider (anthropic|openai-codex|github-copilot|minimax)( --credential-stdin)?$/.exec(rest) ?? []
+    if (!provider || (piped && provider === "github-copilot")) return null
+    return `ouro auth --agent ${agent} --provider ${provider}${piped ? " --api-key-file /dev/stdin" : ""}`
+  },
+  "chat": alone((agent) => `ouro chat ${agent}`),
+  "connect-messages": alone(() => "ouro connect-messages"),
+  "doctor": (rest, agent) => {
+    if (rest === "") return `ouro doctor --agent ${agent}`
+    return rest === "--fix" || rest === "--fix --probe" ? `ouro repair --agent ${agent}` : null
+  },
+  "down": alone((agent) => `ouro stop --agent ${agent}`),
+  "status": alone((agent) => `ouro status --agent ${agent}`),
+  "up": alone((agent) => `ouro up --agent ${agent}`),
+  "update": (rest) => (rest === "" || rest === "--check" ? `ouro update ${rest}`.trimEnd() : null),
+}
+
+const SAME = new Set(V2_COMMANDS.filter((command) => command.v2 === "agent").map((command) => command.name))
+
+const WORD = /(?:'[^']*'|\\.|[^\s'\\])+/g
+
+function asOuro(typed: string, agent: string): string | null {
+  const words: string[] = typed.match(WORD) ?? []
+  // `ouro` puts other things in its JSON, so a line that says what to look for there would be wrong.
+  if (words.includes("--json")) return null
+  let named = shellArg(agent)
+  for (const flag of ["--agent", "--bundle"]) {
+    const at = words.indexOf(flag)
+    if (at < 0) continue
+    const [, value] = words.splice(at, 2)
+    if (value === undefined) return null
+    if (flag === "--agent") named = value
+    else if (path.basename(value.replaceAll("'", "")) !== `${agent}.ouro`) return null
+  }
+  const two = words.slice(0, 2).join(" ")
+  const name = SAME.has(two) ? two : words[0] ?? ""
+  const rest = words.slice(name.split(" ").length).join(" ")
+  if (SAME.has(name)) return `ouro ${name}${rest && ` ${rest}`} --agent ${named}`
+  return RENAMED[name]?.(rest, named) ?? null
+}
+
+/** `text` from ouro-v2 about `agent`, with each command it suggests given as the `ouro` one that does the same. */
+export function sayOuro(text: string, agent: string): string {
+  let changed = 0
+  const swap = (whole: string, before: string, typed: string, after: string): string => {
+    const instead = asOuro(typed, agent)
+    if (instead === null) return whole
+    changed += 1
+    return `${before}${instead}${after}`
+  }
+  const said = text
+    // "`…` there" and "`…` on attic" are for another machine, which may be a container without `ouro`.
+    .replace(/(`)ouro-v2 ([^`\n]+)(`)(?! (?:there|on)\b)/g, swap)
+    .replace(/(: )ouro-v2 ([^`\n]+?)(\.?)$/gm, swap)
+  if (changed > 0) {
+    emitNervesEvent({ component: "daemon", event: "daemon.v2_commands_said_as_ouro", message: "named ouro commands in ouro-v2's answer", meta: { agent, changed } })
+  }
+  return said
+}

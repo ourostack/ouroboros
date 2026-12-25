@@ -479,6 +479,8 @@ fn keys_the_engine_does_not_read_each_get_a_warning() {
         "reflection": {"auto": true},
         "sync": {"enabled": true},
         "tripsEnabled": false,
+        "version": 2,
+        "enabled": true,
     }));
     let unread: Vec<&str> = b
         .diagnostics()

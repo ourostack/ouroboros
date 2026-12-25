@@ -112,7 +112,7 @@ describe("getGroupedHelp()", () => {
     expect(result).toContain("poke")
     // connect should appear in the Auth section
     expect(result).toContain("connect")
-    expect(result).toContain("Set up providers, portable integrations, and local senses from one guided screen")
+    expect(result).toContain("Set up how an agent is reached (texts, phone calls, email, Teams)")
     // The old page's command is gone; the generated mailbox group lists only its own words.
     expect(result).not.toContain("outlook")
     expect(result).toMatch(/\n {4}mailbox +See the letters an agent has filed for you\n/)
@@ -221,6 +221,7 @@ describe("getCommandHelp()", () => {
 
   it("describes connect subcommands in terms of what travels with the agent versus this machine", () => {
     expect(COMMAND_REGISTRY["connect"].description).toContain("guided screen")
+    expect(getCommandHelp("connect")).toMatch(/\n {2}voice +phone calls\n/)
     expect(getCommandHelp("connect perplexity")).toContain("portable")
     expect(getCommandHelp("connect embeddings")).toContain("portable")
     expect(getCommandHelp("connect teams")).toContain("portable")
