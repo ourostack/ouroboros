@@ -1110,6 +1110,24 @@ fn sense_bridge_forwards_transport_sender_name_and_friend_id_into_volatile_conte
         "{volatile}"
     );
     assert!(!volatile.contains("program on this machine"), "{volatile}");
+    drop(seen);
+
+    let mut capped = sense_req;
+    capped.sender.ceiling = Trust::Friend;
+    capped.sender.effective = Trust::Friend;
+    capped.cancel = CancelToken::new();
+    capped.session_id = "teams:limited".into();
+    runner.run(&capped, &mut |_| {});
+    let seen = model.seen.lock().unwrap();
+    let limited = turn_context(&seen[1]);
+    assert!(limited.contains("sender: Alex (friend_id: friend-alex)"));
+    assert!(
+        limited.lines().any(|line| line.starts_with("trust: Friend")
+            && line.contains("known sender")
+            && line.contains("Family")
+            && line.contains("transport")),
+        "{limited}"
+    );
 }
 
 #[test]

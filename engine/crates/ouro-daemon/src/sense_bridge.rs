@@ -204,8 +204,17 @@ impl TurnRunner for DaemonTurnRunner {
         turn.inbound_key = Some(key.into());
         turn.lane = self.lane;
         turn.trust = req.sender.effective;
-        if req.sender.friend_id.is_some() {
-            turn.trust_source = Some(crate::TrustSource::KnownSender);
+        if req
+            .sender
+            .friend_id
+            .as_deref()
+            .is_some_and(|id| !id.trim().is_empty())
+        {
+            turn.trust_source = Some(if req.sender.effective < req.sender.friend_trust {
+                crate::TrustSource::TransportCapped(req.sender.friend_trust)
+            } else {
+                crate::TrustSource::KnownSender
+            });
         }
         turn.transport = Some(req.sender.transport.clone());
         turn.sender_name = req.sender.display_name.clone();

@@ -446,7 +446,7 @@ export function usage(): string {
     "  ouro approvals decide --checkpoint <id> --digest <digest> --why <reason> [--deny] [--session <id>] [--lane <outward|inner>] [--trust <stranger|acquaintance|friend|family>] [--agent <name>] [--dry-run] [--json]",
     "  ouro models [--agent <name>] [--use <model> | --test] [--lane outward|inner|both] [--provider <provider>] [--json]",
     "  ouro senses [--agent <name>] [--pause | --resume] [--json]",
-    "  ouro run-turn --message <text> [--session <id>] [--inbound-key <key>] [--lane outward|inner] [--trust stranger|acquaintance|friend|family] [--local] [--agent <name>] [--json]",
+    "  ouro run-turn --message <text> [--from <name>] [--why <reason>] [--session <id>] [--inbound-key <key>] [--lane outward|inner] [--trust stranger|acquaintance|friend|family] [--local] [--agent <name>] [--json]",
     "  ouro friction add --component <what> --severity <level> [--evidence <text>] [--suggested-fix <text>] [--fingerprint <id>] [--agent <name>] <what got in the way>",
     "  ouro db compact [--agent <name>] [--retain-days <n>] [--max-rows <n>] [--json]",
     "  ouro migrate-arc [--agent <name>] [--export [--prune-stale]] [--json]",

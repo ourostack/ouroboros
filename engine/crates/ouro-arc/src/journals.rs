@@ -613,9 +613,9 @@ impl ArcStore {
                 read.push((*key).to_string());
             }
             tx.conn().execute(
-                "UPDATE inbound_journal SET payload = json_set(payload, '$.waited', json(?1)) \
-                 WHERE idempotency_key = ?2",
-                params![serde_json::to_string(&waited)?, reader],
+                "UPDATE inbound_journal SET payload = json_set(payload, '$.waited', json(?1), \
+                 '$.waited_context', json(?2)) WHERE idempotency_key = ?3",
+                params![serde_json::to_string(&waited.messages)?, serde_json::to_string(&waited.context)?, reader],
             )?;
             Ok(read)
         })
@@ -632,7 +632,7 @@ impl ArcStore {
                 |r| r.get(0),
             )?;
             if is_set {
-                waited(tx, key)
+                Ok(waited(tx, key)?.messages)
             } else {
                 Ok(Vec::new())
             }
@@ -1420,16 +1420,37 @@ fn load_turn(tx: &Tx<'_>, key: &str) -> Result<Option<TurnAttempt>> {
     .transpose()
 }
 
-/// The messages turn `key` reads, each with when it came in: its own when it took in no other.
-fn waited(tx: &Tx<'_>, key: &str) -> Result<Vec<(String, u64)>> {
-    let list: String = tx.conn().query_row(
+/// Keep the original (message, time) pairs readable by older daemons. Append the matching
+/// attribution in the same order, even when a reader taking in a batch is itself taken in.
+struct Waited {
+    messages: Vec<(String, u64)>,
+    context: Vec<Value>,
+}
+
+impl Waited {
+    fn extend(&mut self, other: Self) {
+        self.messages.extend(other.messages);
+        self.context.extend(other.context);
+    }
+}
+
+fn waited(tx: &Tx<'_>, key: &str) -> Result<Waited> {
+    let (list, sources): (String, String) = tx.conn().query_row(
         "SELECT COALESCE(json_extract(payload, '$.waited'), \
-         json_array(json_array(json_extract(payload, '$.message'), received_at_ms))) \
+         json_array(json_array(json_extract(payload, '$.message'), received_at_ms))), \
+         COALESCE(json_extract(payload, '$.waited_context'), json_array(json_object(\
+         'trust_source', json_extract(payload, '$.trust_source'), \
+         'claimed_name', json_extract(payload, '$.claimed_name'), \
+         'caller_why', json_extract(payload, '$.caller_why')))) \
          FROM inbound_journal WHERE idempotency_key = ?1",
         [key],
-        |r| r.get(0),
+        |r| Ok((r.get(0)?, r.get(1)?)),
     )?;
-    Ok(serde_json::from_str(&list)?)
+    let messages: Vec<(String, u64)> = serde_json::from_str(&list)?;
+    let mut context: Vec<Value> = serde_json::from_str(&sources)?;
+    // An older daemon could have appended more messages without recording a source.
+    context.resize_with(messages.len(), || json!({}));
+    Ok(Waited { messages, context })
 }
 
 /// `last_error` says why the latest attempt failed, so starting an attempt (`started_ms`) clears

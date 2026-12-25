@@ -461,8 +461,8 @@ export const COMMAND_REGISTRY: Record<string, CommandHelp & { category: CommandC
   },
   "run-turn": {
     category: "Agents",
-    description: "Send an ouro-v2 agent one message from a script and print its reply",
-    usage: "ouro run-turn --message <text> [--agent <name>] [--session <id>] [--inbound-key <key>] [--json]",
+    description: "Send an ouro-v2 agent one message from a script. --from and --why are unverified and grant no access",
+    usage: "ouro run-turn --message <text> [--from <name>] [--why <reason>] [--agent <name>] [--session <id>] [--inbound-key <key>] [--json]",
     example: "ouro run-turn --message hello",
   },
   friction: {
