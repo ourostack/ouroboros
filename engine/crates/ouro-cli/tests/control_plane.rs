@@ -8,6 +8,8 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+mod message_context;
+
 fn bundle(dir: &Path) -> PathBuf {
     let root = dir.join("plane.ouro");
     std::fs::create_dir_all(root.join("psyche")).unwrap();

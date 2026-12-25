@@ -2979,7 +2979,7 @@ def _check_habit_run(r: ScenarioResult, w: World) -> None:
     r.metrics["habit_trust"] = trust
     r.check("habit_triggered", prompts, f"the habit prompt reached the model "
             f"{len(prompts)} time(s)")
-    r.check("ran_with_family_trust", trust == ["trust: Family"],
+    r.check("ran_with_family_trust", trust == ["trust: Family (source unknown)"],
             f"the habit's turn was told {trust or 'no trust level'}")
     r.check("shell_ran_cleanly", clean,
             f"exit code {tool.get('exit_code')!r}, stdout {str(tool.get('stdout', ''))[:80]!r}"
@@ -3268,7 +3268,7 @@ def scenario_j(ctx: Context) -> ScenarioResult:
         rides = second.final_role() == "user" and second.final_text().endswith(m2) \
             and bool(times[1]) and bool(evidence_line(context2, "sender")) \
             and evidence_line(context2, "sense") == "imessage" \
-            and evidence_line(context2, "trust") == "Family" \
+            and evidence_line(context2, "trust") == "Family (known sender)" \
             and bool(says) and TURN_CONTEXT_OPEN not in says and "time_utc:" not in says
         r.check("context_rides_on_current_turn", rides,
                 "the turn's time, sense, sender and trust lead the friend's new message, and none "
