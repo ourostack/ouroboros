@@ -428,7 +428,7 @@ function rootOwnedIdentity(sodium: Sodium, filePath: string, file: IdentityFile 
  * Sees to it that ouro-v2 answers as the agent others already know, before its A2A sense first runs: that sense uses whatever
  * key is in this machine's store, and makes one when none is known. The v1 key is copied there when it is the one others
  * know. `v1Config` reads this machine's v1 config, and is asked only when the key in the store doesn't settle it.
- * A key that would change who the agent is throws, with nothing changed.
+ * If only v2 could restore the published key, check for its copy before replacing the running job.
  * One kept off the keychain (`sense-a2a identity --keep-off-keychain`) is ouro-v2's own affair: its sense uses that and no other.
  */
 export async function keepA2AIdentityForV2(
@@ -436,6 +436,7 @@ export async function keepA2AIdentityForV2(
   agentRoot: string,
   homeDir: string,
   v1Config: () => Promise<RuntimeCredentialConfig>,
+  requireV2Key: (did: string) => Promise<void>,
 ): Promise<{ copiedTo?: string; v1Config?: RuntimeCredentialConfig }> {
   if (fs.existsSync(path.join(homeDir, ".ouro-cli", "a2a", "identities", `${agentName}.identity`))) return {}
   const sodium = await ready()
@@ -449,10 +450,11 @@ export async function keepA2AIdentityForV2(
   }
   const config = await v1Config()
   const seed = readStoredA2ASeed(config)
-  if (!seed) return { v1Config: config }
-  const own = deriveIdentity(sodium, decodeSeed(seed))
-  // The key was changed since on ouro-v2, which finds the newer one in the vault itself.
-  if (published && published !== own.did) return { v1Config: config }
+  const own = seed ? deriveIdentity(sodium, decodeSeed(seed)) : undefined
+  if (!own || (published && published !== own.did)) {
+    if (published) await requireV2Key(published)
+    return { v1Config: config }
+  }
   const copiedTo = await copyA2AIdentityForV2(agentName, own)
   return { v1Config: config, ...(keptDid ? {} : { copiedTo }) }
 }
