@@ -69,7 +69,7 @@ describe("ouro hatch on a machine whose agents run on ouro-v2", () => {
     expect(agent).toMatchObject({ enabled: true, outward: { provider: "anthropic" }, inner: { provider: "anthropic" } })
     for (const key of ["humanFacing", "agentFacing", "provider", "vault"]) expect(agent).not.toHaveProperty(key)
     expect(read(root, "bundle-meta.json")).toMatchObject({ engine: "rust-v2", bundleSchemaVersion: expect.any(Number) })
-    expect(fs.readFileSync(path.join(root, ".gitignore"), "utf-8")).toBe("state/\n")
+    expect(fs.readFileSync(path.join(root, ".gitignore"), "utf-8")).toBe("state/\ndesk/.state/\n")
     expect(deps.runV2Command).toHaveBeenCalledWith("auth", ["auth", "--provider", "anthropic", "--credential-stdin", "--bundle", root], { input: "sk-ant-api-1" })
     expect(deps.captureV2Command).toHaveBeenCalledWith(["up", "--bundle", root])
     expect(deps.startDaemonProcess).not.toHaveBeenCalled()
