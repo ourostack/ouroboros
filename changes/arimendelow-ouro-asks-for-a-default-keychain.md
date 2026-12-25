@@ -1,0 +1,1 @@
+On a Mac account whose default keychain is missing, `ouro` no longer opens macOS's dialog about resetting keychains when it saves a vault unlock or an A2A key. It saves nothing and says to choose a default keychain in Keychain Access.
