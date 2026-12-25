@@ -73,6 +73,9 @@ impl ChatHistory {
     }
 
     fn preview(&self, m: &Message) -> String {
+        if m.removed.as_deref() == Some(crate::resume::REFUSED) {
+            return "[refused turn]".into();
+        }
         let text = m
             .content
             .iter()
@@ -131,6 +134,14 @@ impl ChatHistory {
         let remove = self.item(input, "remove")?;
         let restore = self.item(input, "restore")?;
         let around = self.item(input, "around")?;
+        if remove
+            .or(restore)
+            .is_some_and(|i| self.stored[i].removed.as_deref() == Some(crate::resume::REFUSED))
+        {
+            return Err(
+                "The model refused that turn. Its contents cannot be restored or resent.".into(),
+            );
+        }
         let why = input
             .get("why")
             .and_then(Value::as_str)
@@ -226,6 +237,21 @@ mod tests {
             Message::user_text("the refused one"),
             Message::assistant_text("ok"),
         ]
+    }
+
+    #[test]
+    fn a_refused_turn_cannot_be_previewed_relabelled_or_restored() {
+        let mut private = Message::user_text("PRIVATE");
+        private.removed = Some(crate::resume::REFUSED.into());
+        let history = tool(vec![private]);
+        assert!(
+            !history
+                .run(&json!({"around":0}))
+                .unwrap()
+                .contains("PRIVATE")
+        );
+        assert!(history.run(&json!({"remove":0, "why":"other"})).is_err());
+        assert!(history.run(&json!({"restore":0})).is_err());
     }
 
     #[test]

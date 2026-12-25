@@ -229,6 +229,33 @@ fn a_hand_off_the_turn_ends_without_saying_is_sent_once_as_written() {
 }
 
 #[test]
+fn a_refusal_after_a_completed_hand_off_neither_reopens_nor_resends_it() {
+    let chat = Chat::running(
+        true,
+        Box::new(|rig, read| {
+            assert_eq!(read.len(), 1);
+            rig.host.turn_wrote("chat-dm:c1");
+            TurnReply::Refused {
+                reason: "safety".into(),
+                already_sent: true,
+            }
+        }),
+    );
+    assert_eq!(relay(&chat.rig, LINK, "sent"), Relayed::Handed);
+    let rig = chat.rig.clone();
+    assert!(chat.end().is_empty());
+    assert!(rig.store.turn_refused("chat:chat-dm:k2").unwrap());
+    let handed = rig
+        .store
+        .turn_attempt("chat:chat-dm:relay:sent")
+        .unwrap()
+        .unwrap();
+    assert_eq!(handed.status, ouro_arc::TurnStatus::Completed);
+    assert!(handed.last_error.is_none());
+    assert_eq!(rig.store.list_scheduled_tasks().unwrap().len(), 1);
+}
+
+#[test]
 fn a_hand_off_said_with_send_message_is_not_sent_again() {
     let chat = Chat::running(
         true,

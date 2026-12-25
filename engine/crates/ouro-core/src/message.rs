@@ -481,6 +481,7 @@ pub fn sendable_with_sources(messages: &[Message]) -> Vec<(Option<usize>, Messag
                     role: m.role,
                     content,
                     id: m.id.clone(),
+                    read_notes: Vec::new(),
                     proactive_outbound: m.proactive_outbound,
                     removed: None,
                 },
@@ -609,6 +610,9 @@ pub struct Message {
     /// prefix compaction that shifts absolute array indices. Never sent on provider wires.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub id: Option<String>,
+    /// Internal note IDs checkpointed with this turn's opening, never sent to a provider.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub read_notes: Vec<String>,
     /// Internal non-wire provenance flag marking assistant messages injected out-of-band by
     /// proactive outbound delivery recording (`outbound_record`). Never sent on provider wires,
     /// and never treated by approval recovery as a completed turn assistant reply.
@@ -627,6 +631,7 @@ impl Message {
             role: Role::User,
             content: vec![ContentBlock::text(text)],
             id: None,
+            read_notes: Vec::new(),
             proactive_outbound: false,
             removed: None,
         }
@@ -637,6 +642,7 @@ impl Message {
             role: Role::Assistant,
             content: vec![ContentBlock::text(text)],
             id: None,
+            read_notes: Vec::new(),
             proactive_outbound: false,
             removed: None,
         }
@@ -647,6 +653,7 @@ impl Message {
             role: Role::Assistant,
             content,
             id: None,
+            read_notes: Vec::new(),
             proactive_outbound: false,
             removed: None,
         }
@@ -657,6 +664,7 @@ impl Message {
             role: Role::User,
             content,
             id: None,
+            read_notes: Vec::new(),
             proactive_outbound: false,
             removed: None,
         }

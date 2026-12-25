@@ -132,6 +132,8 @@ enum Card {
         conversation: String,
         session_id: String,
         out_key: String,
+        #[serde(default)]
+        origin: Option<ApprovalOrigin>,
         checkpoint_id: String,
         digest: String,
         summary: String,
@@ -139,6 +141,14 @@ enum Card {
         expires_at_ms: u64,
         ui: ComposedUi,
     },
+}
+
+/// Approval changes who can authorize the tool, not whose message the turn answers.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(super) struct ApprovalOrigin {
+    pub key: String,
+    pub friend_id: Option<String>,
+    pub trust: Trust,
 }
 
 /// What a turn decided when it answered a card, recorded before the card is let go.
@@ -152,6 +162,8 @@ pub(super) enum Decided {
 /// An answer to a pending approval, as the session resumes with it.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub(super) struct Approved {
+    #[serde(default)]
+    pub origin: Option<ApprovalOrigin>,
     pub session_id: String,
     pub checkpoint_id: String,
     pub digest: String,
@@ -243,6 +255,7 @@ impl Decisions<'_> {
             conversation: conversation.into(),
             session_id: pending.session_id.clone(),
             out_key: pending.out_key.clone(),
+            origin: pending.origin.clone(),
             checkpoint_id: p.checkpoint_id.clone(),
             digest: p.digest.clone(),
             summary: p.summary.clone(),
@@ -365,6 +378,15 @@ impl Decisions<'_> {
         Ok(Some(serde_json::from_value(raw)?))
     }
 
+    /// This answer must not resume or carry on. It says nothing about which
+    /// owner won the checkpoint or what the tool did.
+    pub fn refused_answer_stopped(&self, turn_key: &str) -> Result<bool> {
+        Ok(self
+            .0
+            .side_effect_payload(&fact("refusal_stop", turn_key))?
+            .is_some())
+    }
+
     /// Records that the turn `turn_key` is recovering an approval whose prior attempt crashed
     /// while executing, so even a second crash before `decisions:resumed` preserves
     /// `InterruptedUnknown` on replay.
@@ -421,6 +443,7 @@ impl Decisions<'_> {
                     conversation,
                     session_id,
                     out_key,
+                    origin,
                     checkpoint_id,
                     digest,
                     summary,
@@ -432,6 +455,7 @@ impl Decisions<'_> {
                     let pending = PendingApproval {
                         id,
                         session_id,
+                        origin,
                         out_key,
                         prompt: ApprovalPrompt {
                             checkpoint_id,

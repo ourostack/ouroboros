@@ -286,6 +286,9 @@ pub(crate) fn resolve_task_trust(task: &ScheduledTask) -> Trust {
     match task.trust.as_deref() {
         Some("family") => Trust::Family,
         Some("friend") => Trust::Friend,
+        Some("acquaintance") => Trust::Acquaintance,
+        Some("stranger") => Trust::Stranger,
+        _ if task.id.starts_with("refusal-") => Trust::Stranger,
         _ if task.one_shot || task.target_sense.is_some() => Trust::Family,
         _ => Trust::Friend,
     }
@@ -1006,6 +1009,7 @@ impl BackgroundScheduler {
         req.lane = scheduler_lane(&self.daemon);
         req.trust = resolve_task_trust(&claimed.task);
         req.transport = Some("scheduler".into());
+        req.clean_context = claimed.task.id.starts_with("refusal-");
         let key = occurrence_key(arc, &run_session, occurrence_ms);
         req.inbound_key = Some(key.clone());
 
@@ -1077,6 +1081,14 @@ impl BackgroundScheduler {
             if !still_claimed {
                 let status = current.map_or_else(|| "deleted".to_string(), |t| t.status);
                 return ReminderVerdict::Skipped(status);
+            }
+            if outcome_str == "refused" {
+                return ReminderVerdict::Undelivered {
+                    why: "the model refused the turn".into(),
+                    diagnostic:
+                        "The model refused this reminder. Check what is still owed. Don't retry it."
+                            .into(),
+                };
             }
             // As the store has it, for a daemon that stopped before it settled the task.
             let rested = arc.get_side_effect(&format!("rest:{key}")).ok().flatten();
@@ -1881,7 +1893,7 @@ impl HabitRunner for LiveHabitRunner {
             let news = view.news(self.clock.now_ms());
             let mut news = Vec::from_iter(news.map(|text| self.redactor.redact(&text)));
             news.extend(own_jobs.news(history));
-            news
+            Ok(news)
         };
         let observer = TurnObserver {
             on_delta: None,

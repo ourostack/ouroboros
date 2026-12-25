@@ -413,6 +413,14 @@ impl V1Link {
             .unwrap_or_default())
     }
 
+    fn refusal_receipts(&self, key: Option<&str>) -> Result<usize, String> {
+        self.daemon
+            .arc_store()
+            .map_err(|e| e.to_string())?
+            .take_refusal_receipts(&self.session, key, self.daemon.clock().now_ms())
+            .map_err(|e| self.daemon.redactor().redact(&e.to_string()))
+    }
+
     fn task_files(&self) -> Result<Vec<String>, String> {
         let dir = self.root.join("tasks");
         if !dir.exists() {
@@ -504,9 +512,17 @@ impl V1Driver for V1Link {
                 let _ = self.mark_seen(&all);
             }
         }
+        let mut text = v["text"].as_str().unwrap_or_default().to_string();
+        if status == "refused"
+            && let Err(error) = self.refusal_receipts(body["inbound_key"].as_str())
+        {
+            text.push_str(&format!(
+                " Could not mark the receipt read: {error}. It may also appear in check_response."
+            ));
+        }
         Ok(TurnResult {
             status,
-            text: v["text"].as_str().unwrap_or_default().to_string(),
+            text,
             approval: v.get("approval").filter(|a| !a.is_null()).cloned(),
         })
     }
@@ -514,8 +530,15 @@ impl V1Driver for V1Link {
     fn pending(&self) -> Result<Vec<String>, String> {
         let all = self.messages()?;
         let start = pending_start(&all, self.cursor().as_ref());
-        let fresh = fresh_replies(&all, start);
+        let mut fresh = fresh_replies(&all, start);
         self.mark_seen(&all)?;
+        if ouro_arc::bundle_db_path(&self.root).is_file() {
+            let count = self.refusal_receipts(None)?;
+            fresh.extend(std::iter::repeat_n(
+                ouro_daemon::REFUSAL_REPLY.to_string(),
+                count,
+            ));
+        }
         Ok(fresh)
     }
 
@@ -864,6 +887,59 @@ mod tests {
             Err(LinkError::Failed(d)) => assert!(d.contains("gave up after 3 attempts"), "{d}"),
             other => panic!("{other:?}"),
         }
+    }
+
+    #[test]
+    fn check_response_returns_a_detached_refusal_once_without_its_private_reason() {
+        use ouro_core::ModelError;
+        use ouro_daemon::{ControlConfig, ControlServer};
+        use ouro_mind::testing::ScriptedModel;
+        let dir = tempfile::tempdir().unwrap();
+        let daemon = Arc::new(Daemon::open(bundle(dir.path())).unwrap());
+        daemon.set_paused(true).unwrap();
+        let model = Arc::new(ScriptedModel::failing(ModelError::Refused(
+            "private-category".into(),
+        )));
+        let server = ControlServer::start(
+            daemon.clone(),
+            model.clone(),
+            None,
+            ControlConfig::default(),
+        )
+        .unwrap();
+        let link = V1Link::new(daemon.clone(), None, "offline", LaneName::Outward, None);
+        let body = json!({"session":link.session(),"transport":"mcp","inbound_key":"lost","message":"test","unattended":true});
+        let stream = server.client().stream_turn(&body).unwrap();
+        drop(stream);
+        let end = std::time::Instant::now() + READ_TIMEOUT;
+        let pending = loop {
+            let replies = link.pending().unwrap();
+            if !replies.is_empty() {
+                break replies;
+            }
+            assert!(
+                std::time::Instant::now() < end,
+                "the lost reply never appeared"
+            );
+            std::thread::yield_now();
+        };
+        assert_eq!(pending.len(), 1);
+        assert!(pending[0].contains("refused") && !pending[0].contains("private-category"));
+        assert!(link.pending().unwrap().is_empty());
+        let duplicate = server.client().post_message(link.session(), &body).unwrap();
+        assert_eq!(duplicate["status"], "refused");
+        assert_eq!(duplicate["delivered"], json!([]));
+        assert!(link.pending().unwrap().is_empty());
+        assert_eq!(model.call_count(), 1);
+        assert_eq!(
+            daemon
+                .arc_store()
+                .unwrap()
+                .list_scheduled_tasks()
+                .unwrap()
+                .len(),
+            1
+        );
     }
 
     #[test]
