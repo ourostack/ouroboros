@@ -3,12 +3,29 @@ import { emitNervesEvent } from "../../nerves/runtime"
 import { v2Missing } from "./cli-exec"
 import type { OuroCliCommand, OuroCliDeps } from "./cli-types"
 import { shellArg } from "./mcp-canary"
+import { DEFAULT_DAEMON_STATUS_TIMEOUT_MS } from "./socket-client"
 import { findV2Agent, hasBundle, noAgent, v1AgentsHere, v2AgentsHere, v2Runner } from "./v2-lifecycle"
 
 // Origin: the agent session building #3238 chose 45 seconds on 2026-12-24, because Housesitter, the script that calls
 // `ouro msg` most, stops it after 60 (src/recovery.mjs there). The turn goes on after the wait, so a wrong guess costs a
 // second command and never an answer.
 const REPLY_WAIT_MS = 45_000
+
+/** Discover support before sending: retrying a failed turn without the flags could send it twice. */
+function turnFlags(stdout: string): string[] {
+  let help: unknown
+  try {
+    help = JSON.parse(stdout)
+  } catch (error) {
+    if (!(error instanceof SyntaxError)) throw error
+    return []
+  }
+  const record = (value: unknown): value is Record<string, unknown> => typeof value === "object" && value !== null
+  if (!record(help) || help.tool !== "ouro-v2" || !Array.isArray(help.commands)) return []
+  const turn = help.commands.filter(record).find(command => command.name === "run-turn")
+  if (!Array.isArray(turn?.flags)) return []
+  return turn.flags.filter(record).flatMap(flag => flag.takes_value === true && typeof flag.name === "string" ? [flag.name] : [])
+}
 
 /** Sends the message to the ouro-v2 agent it names and says what came back; null when its messages go through the v1 daemon. */
 export async function sendToV2Agent(command: Extract<OuroCliCommand, { kind: "message.send" }>, deps: OuroCliDeps): Promise<{ text: string; failed: boolean } | null> {
@@ -32,7 +49,27 @@ export async function sendToV2Agent(command: Extract<OuroCliCommand, { kind: "me
   const message = command.taskRef ? `${command.content}\n\nTask: ${command.taskRef}` : command.content
   // `--message=` because ouro-v2 would read a message that starts with `--` as a flag of its own.
   const args = ["run-turn", "--bundle", agent.bundleRoot, "--session", session, `--message=${message}`]
-  const answer = await v2Runner(deps)(args, { withinMs: REPLY_WAIT_MS, leaveRunning: true })
+  const run = v2Runner(deps)
+  if (command.caller) {
+    const help = await run(["help", "--json"], { withinMs: DEFAULT_DAEMON_STATUS_TIMEOUT_MS })
+    const flags = help?.exitCode === 0 ? turnFlags(help.stdout) : []
+    const omitted: string[] = []
+    for (const [flag, value] of [["--from", command.caller.claimedName], ["--why", command.caller.why]] as const) {
+      if (!value) continue
+      if (flags.includes(flag)) args.push(`${flag}=${value}`)
+      else omitted.push(flag)
+    }
+    if (omitted.length) {
+      emitNervesEvent({
+        level: "warn",
+        component: "daemon",
+        event: "daemon.v2_message_context_omitted",
+        message: "ouro-v2 did not advertise these run-turn flags; sending the original message without them",
+        meta: { omitted, helpExitCode: help?.exitCode },
+      })
+    }
+  }
+  const answer = await run(args, { withinMs: REPLY_WAIT_MS, leaveRunning: true })
   if (!answer) {
     throw v2Missing(`${agent.name} runs on ouro-v2`, "nothing was sent", `run-turn --bundle ${shellArg(agent.bundleRoot)} --message "<message>"`)
   }

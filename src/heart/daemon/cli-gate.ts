@@ -34,7 +34,7 @@ export const PARSER_FLAGS: readonly string[] = [
   "--silent-consent", "--since", "--socket", "--source", "--state", "--status", "--store", "--strict", "--summary",
   "--surface", "--switch", "--task", "--template", "--test", "--text", "--title", "--to", "--tool", "--topic", "--track", "--trigger",
   "--trust", "--trust-gateway", "--ttl-minutes", "--type", "--uid", "--unattended", "--upstream", "--use", "--username",
-  "--v1", "--value", "--value-file", "--verify", "--version", "--web", "--website", "--which", "--workbench-mcp", "--worker-idle-minutes", "--yes"
+  "--v1", "--value", "--value-file", "--verify", "--version", "--web", "--website", "--which", "--why", "--workbench-mcp", "--worker-idle-minutes", "--yes"
 ];
 
 /** The error codes the gate raises, as the commands' Ouro AX cards name them. */
@@ -244,7 +244,7 @@ export function gateCommandArgs(args: string[]): GateResult {
     }
   }
 
-  return { kind: "pass", args: withoutWhy(args) };
+  return { kind: "pass", args: dispatcherArgs(args, name) };
 }
 
 const whyFlag = (token: string): boolean => /^--why(-file)?(=|$)/.test(token);
@@ -260,14 +260,20 @@ function givesReason(args: readonly string[]): boolean {
   return flags.length > 0 && flags.every((index) => (wordAfterWhy(args, index) ?? args[index]!.split("=").slice(1).join("=")).trim() !== "");
 }
 
-function withoutWhy(args: string[]): string[] {
+function dispatcherArgs(args: string[], name: string): string[] {
   const out: string[] = [];
+  const reasons: string[] = [];
   for (let index = 0; index < args.length; index++) {
-    if (whyFlag(args[index]!)) {
-      if (wordAfterWhy(args, index) !== null) index++;
+    const token = args[index]!;
+    if (whyFlag(token)) {
+      const value = wordAfterWhy(args, index);
+      if (name === "msg" && !token.startsWith("--why-file")) reasons.push(value === null ? token : `--why=${value}`);
+      if (value !== null) index++;
       continue;
     }
-    out.push(args[index]!);
+    out.push(token);
   }
+  // --why can precede the command. Keep it one argument even when its text looks like a flag.
+  if (reasons.length) out.splice(commandWordIndexes(out)[0]! + 1, 0, ...reasons);
   return out;
 }

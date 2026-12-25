@@ -348,7 +348,7 @@ export function usage(): string {
     "  ouro vault ops porkbun status [--agent <name>] [--account <account>]",
     "  ouro dns backup|plan|apply|verify|rollback|certificate [--agent <name>] --binding <path> [--output <path>] [--backup <path>] [--yes]",
     "  ouro chat <agent>",
-    "  ouro msg --to <agent> [--session <id>] [--task <ref>] <message>",
+    "  ouro msg --to <agent> [--from <name>] [--session <id>] [--task <ref>] --why <reason> <message>",
     "  ouro event submit [--agent <agent>] --source <source> --type <event-type> --id <provider-id> [--summary <text>] [--evidence <path>] [--payload <path>] [--priority <high|normal|low>] [--no-wake]",
     "  ouro event repair --manifest <path>",
     "  ouro poke <agent> --task <task-id>",
@@ -488,6 +488,8 @@ export function usage(): string {
 
 function parseMessageCommand(args: string[]): OuroCliCommand {
   let to: string | undefined
+  let claimedName: string | undefined
+  let why: string | undefined
   let sessionId: string | undefined
   let taskRef: string | undefined
   const messageParts: string[] = []
@@ -497,6 +499,18 @@ function parseMessageCommand(args: string[]): OuroCliCommand {
     if (token === "--to") {
       to = args[i + 1]
       i += 1
+      continue
+    }
+    if (token === "--from") {
+      const name = args[++i]
+      if (claimedName || !name?.trim() || name.startsWith("--")) throw new Error("Usage: ouro msg takes one --from <name>. Give the sender's name or omit --from.")
+      claimedName = name
+      continue
+    }
+    if (token === "--why" || token.startsWith("--why=")) {
+      const value = token === "--why" ? args[++i] : token.slice("--why=".length)
+      if (!value?.trim()) throw new Error("Usage: ouro msg needs --why <reason>. Say who asked and what they said.")
+      why = why ? `${why}\n${value}` : value
       continue
     }
     if (token === "--session") {
@@ -512,12 +526,13 @@ function parseMessageCommand(args: string[]): OuroCliCommand {
     messageParts.push(token)
   }
 
-  const content = messageParts.join(" ").trim()
-  if (!to || !content) throw new Error(`Usage\n${usage()}`)
+  const content = messageParts.join(" ")
+  if (!to || !content.trim()) throw new Error(`Usage\n${usage()}`)
 
   return {
     kind: "message.send",
     from: "ouro-cli",
+    ...(claimedName || why ? { caller: { claimedName, why } } : {}),
     to,
     content,
     sessionId,

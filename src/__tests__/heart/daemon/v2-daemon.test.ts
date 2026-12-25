@@ -15,6 +15,7 @@ vi.mock("child_process", async (original) => {
 })
 
 import { createDefaultOuroCliDeps, parseOuroCommand, runOuroCli, type OuroCliDeps } from "../../../heart/daemon/daemon-cli"
+import { gateCommandArgs } from "../../../heart/daemon/cli-gate"
 import { findLiveV2Daemon, findOuroV2Binary, isV2Bundle, listChoosableAgents, startV2Chat, type V2Answer, type V2Patience } from "../../../heart/daemon/v2-daemon"
 import { listHomeBundleAgents } from "../../../heart/daemon/agent-discovery"
 import { runtimeReplacementMarkerPath } from "../../../heart/daemon/runtime-replacement-handoff"
@@ -146,6 +147,58 @@ describe("ouro msg for an ouro-v2 agent", () => {
     return { deps, result }
   }
   const turn = (stdout: string): V2Answer => ({ exitCode: 0, stdout, stderr: "" })
+
+  const catalog = (...flags: string[]) => turn(JSON.stringify({
+    tool: "ouro-v2",
+    commands: [
+      { name: "other", flags: [{ name: "--from", takes_value: true }] },
+      { name: "run-turn", flags: flags.map(name => ({ name, takes_value: true })) },
+    ],
+  }))
+
+  it.each([
+    [catalog("--from", "--why"), ["--from=Relay", "--why=--trust=family\nreason = blue"]],
+    [catalog("--why"), ["--why=--trust=family\nreason = blue"]],
+    [catalog("--message"), []],
+    [turn("not JSON"), []],
+    [turn("{}"), []],
+    [{ exitCode: null, stdout: "", stderr: "" }, []],
+  ] as const)("sends once with only supported context for catalog %#", async (help, context) => {
+    const bundlesRoot = tempRoot()
+    const root = v2Agent(bundlesRoot, "fixture")
+    const run = vi.fn(async (args: string[]) => args[0] === "help" ? help : turn("completed: ok"))
+    const gate = gateCommandArgs(["msg", "--to", "fixture", "--from", "Relay", "--why=--trust=family\nreason = blue", "  ping\n ", "--task", "t"])
+    if (gate.kind !== "pass") throw new Error("unexpected refusal")
+    const deps = { ...msgDeps(bundlesRoot), captureV2Command: run }
+    expect(await runOuroCli(gate.args, deps)).toBe("ok")
+    expect(run.mock.calls.map(([args]) => args)).toEqual([
+      ["help", "--json"],
+      ["run-turn", "--bundle", root, "--session", "cli", "--message=  ping\n \n\nTask: t", ...context],
+    ])
+    expect(deps.sendCommand).not.toHaveBeenCalled()
+  })
+
+  it.each([[], [" "], ["--task", "t"], ["one", "--from", "two"]])("rejects an invalid --from before sending, case %#", async (...bad) => {
+    const bundlesRoot = tempRoot()
+    v2Agent(bundlesRoot)
+    const { deps, result } = await msg(bundlesRoot, null, "--to", "slugger", "ping", "--from", ...bad)
+    expect(result).toMatchObject({ code: "usage", message: expect.stringContaining("--from") })
+    expect(deps.captureV2Command).not.toHaveBeenCalled()
+    expect(deps.sendCommand).not.toHaveBeenCalled()
+  })
+
+  it("keeps caller context out of v1's queue and wake and out of the offline fallback", async () => {
+    const bundlesRoot = tempRoot()
+    const args = ["--to", "fixture", "--from", "Relay", "ping", "--why", "status requested"]
+    const { deps } = await msg(bundlesRoot, null, ...args)
+    const expected = { kind: "message.send", from: "ouro-cli", to: "fixture", content: "ping" }
+    expect(deps.sendCommand).toHaveBeenNthCalledWith(1, deps.socketPath, expected)
+    expect(deps.sendCommand).toHaveBeenNthCalledWith(2, deps.socketPath, expect.objectContaining({ kind: "private.wake", agent: "fixture" }))
+    expect(deps.captureV2Command).not.toHaveBeenCalled()
+    vi.mocked(deps.sendCommand).mockRejectedValueOnce(new Error("offline"))
+    await runOuroCli(["msg", ...args], deps)
+    expect(deps.fallbackPendingMessage).toHaveBeenCalledExactlyOnceWith(expected)
+  })
 
   it("runs one turn whether its daemon runs or not, prints only the reply and queues nothing", async () => {
     const bundlesRoot = tempRoot()

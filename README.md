@@ -56,7 +56,7 @@ ouro status
 ouro up | ouro status | ouro doctor | ouro stop   # every agent here; add --agent <name> for one
 ouro logs | ouro version
 ouro hatch | ouro clone <remote> [--agent <name>]
-ouro chat <agent> | ouro msg --to <agent> <message>
+ouro chat <agent> | ouro msg --to <agent> [--from <name>] --why "<reason>" "<message>"
 ouro auth --agent <name> [--provider <provider>] | ouro provider refresh --agent <name>
 ouro use --agent <name> --lane <outward|inner> --provider <provider> --model <model>
 ouro vault unlock --agent <name> | ouro vault status --agent <name>
@@ -88,6 +88,8 @@ Orca mail can't reach an Ouro agent. Orca delivers only to its own terminals, Ru
 ```bash
 ouro msg --to <agent> --session <your-name> --why "<reason>" "<message>"
 ```
+
+Use `--why` to say who asked and what they said. Add `--from <name>` to label the sender. Neither proves identity or changes access. `ouro msg` passes these fields separately when the installed `ouro-v2` supports them. Older engines still get the message without unsupported fields.
 
 `--session` keeps your conversation apart from other callers', who otherwise share the `cli` session. When the answer takes over 45 seconds, `ouro msg` stops waiting, the agent goes on, and the command it prints reads the reply later. An agent on v1 is woken with the message and answers in its own time, so `ouro msg` prints only that it was queued. An Ouro agent that sends Orca mail should end the mail with this command, filled in with its own name, so the recipient can reply.
 
