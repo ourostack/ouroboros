@@ -28,16 +28,47 @@ pub fn output_fed_until(
     input: Option<Zeroizing<Vec<u8>>>,
     stop: &dyn Fn() -> bool,
 ) -> std::io::Result<std::process::Output> {
+    if stop() {
+        return Err(std::io::ErrorKind::TimedOut.into());
+    }
+    cmd.env("PATH", crate::exec::tool_path());
+    crate::exec::find_program(cmd);
+    capture(cmd, input, stop)
+}
+
+/// The vault's Linux fixture supplies an absolute stand-in and its own isolated PATH.
+#[cfg(all(target_os = "linux", feature = "stand-in"))]
+pub fn output_for_stand_in(
+    cmd: &mut Command,
+    input: Option<Zeroizing<Vec<u8>>>,
+    stop: &dyn Fn() -> bool,
+) -> std::io::Result<std::process::Output> {
+    if stop() {
+        return Err(std::io::ErrorKind::TimedOut.into());
+    }
+    let program = Path::new(cmd.get_program());
+    if program == Path::new("/usr/bin/python3") {
+        cmd.env_clear();
+    } else if !program.is_absolute()
+        || !cmd.get_envs().any(|(key, value)| {
+            key == "PATH" && value == program.parent().map(std::path::Path::as_os_str)
+        })
+    {
+        return Err(std::io::ErrorKind::InvalidInput.into());
+    }
+    capture(cmd, input, stop)
+}
+
+fn capture(
+    cmd: &mut Command,
+    input: Option<Zeroizing<Vec<u8>>>,
+    stop: &dyn Fn() -> bool,
+) -> std::io::Result<std::process::Output> {
     use std::io::{ErrorKind, Write};
     use std::process::Stdio;
     use std::sync::mpsc::{RecvTimeoutError, channel};
     use std::time::Duration;
 
-    if stop() {
-        return Err(ErrorKind::TimedOut.into());
-    }
-    cmd.env("PATH", crate::exec::tool_path());
-    crate::exec::find_program(cmd);
     crate::hooks::own_process_group(cmd);
     let mut child = cmd
         .stdin(if input.is_some() {

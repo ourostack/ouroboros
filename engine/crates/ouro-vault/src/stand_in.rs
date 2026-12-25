@@ -13,6 +13,9 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use tiny_http::{Method, Response, Server};
 use zeroize::Zeroizing;
 
+#[cfg(target_os = "linux")]
+pub mod security;
+
 /// The account's settings and what the server holds. Tests change it to make the server answer
 /// differently.
 pub struct Account {

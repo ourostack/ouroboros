@@ -5,6 +5,7 @@ use crate::crypto::sha256_hex;
 use crate::error::VaultError;
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
+use ouro_core::macos_keychain as mac;
 use ring::{aead, hkdf};
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
@@ -75,18 +76,16 @@ impl LocalStore {
 
     pub fn write(&self, slot: &Slot, secret: &str) -> Result<(), VaultError> {
         match self.kind {
-            StoreKind::MacosKeychain => {
-                // The secret goes in on standard input: any process can see another's arguments.
-                let mut line = Zeroizing::new(String::from("add-generic-password -U"));
-                for word in ["-s", slot.service, "-a", &slot.account, "-w", secret] {
-                    line.push(' ');
-                    line.push_str(&quoted(word)?);
-                }
-                line.push('\n');
-                let mut c = Command::new("security");
-                c.arg("-i");
-                keychain_write(c, &line, self.kind, slot)
-            }
+            StoreKind::MacosKeychain => write_macos(
+                || {
+                    let mut tool = Command::new("security");
+                    tool.env("PATH", ouro_core::exec::tool_path());
+                    ouro_core::exec::find_program(&mut tool);
+                    tool
+                },
+                slot,
+                secret,
+            ),
             StoreKind::LinuxSecretService => {
                 let mut c = Command::new("secret-tool");
                 c.args(["store", "--label", &slot.label]);
@@ -292,6 +291,53 @@ pub(crate) fn absent(kind: StoreKind, status: Option<i32>, detail: &str) -> bool
         _ => (status == Some(1) && said.is_empty()) || said.contains("not found"),
     };
     none && closed(detail).is_none()
+}
+
+fn write_macos(
+    security: impl Fn() -> Command,
+    slot: &Slot,
+    secret: &str,
+) -> Result<(), VaultError> {
+    // The secret goes in on standard input: any process can see another's arguments.
+    let mut line = Zeroizing::new(String::from("add-generic-password -U"));
+    for word in ["-s", slot.service, "-a", &slot.account, "-w", secret] {
+        line.push(' ');
+        line.push_str(&quoted(word)?);
+    }
+    line.push('\n');
+    let failure = |why: &str| VaultError::failed(format!("Couldn't save the {}: {why}", slot.noun));
+    let result = mac::save_with_command(security, line.as_bytes(), TOOL_WAIT);
+    let (action, reply) = match result {
+        Ok(out) if out.code == Some(0) => return Ok(()),
+        Ok(out) => (format!("store {} in", slot.noun), out),
+        Err(mac::SaveError::Probe(out)) => (
+            format!("check the default before storing {} in", slot.noun),
+            out,
+        ),
+        Err(mac::SaveError::NoDefault) => {
+            return Err(failure(&format!(
+                "{}. {}",
+                mac::NO_DEFAULT,
+                mac::CHOOSE_DEFAULT
+            )));
+        }
+        Err(mac::SaveError::Unconfirmed) => return Err(failure(mac::UNCONFIRMED)),
+        Err(mac::SaveError::ProbeTool(e) | mac::SaveError::Tool(e))
+            if e.kind() == std::io::ErrorKind::TimedOut =>
+        {
+            return Err(failure(mac::TIMED_OUT));
+        }
+        Err(mac::SaveError::ProbeTool(e)) => {
+            return Err(failure(&format!("{}{e}", mac::CHECK_FAILED)));
+        }
+        Err(mac::SaveError::Tool(e)) => return Err(failure(&format!("macOS Keychain: {e}"))),
+    };
+    let ran = Ran {
+        status: reply.code,
+        said: Secret::default(),
+        detail: String::from_utf8_lossy(&reply.stderr).trim().to_owned(),
+    };
+    Err(keychain_failed(&action, StoreKind::MacosKeychain, &ran))
 }
 
 fn keychain_write(
@@ -505,6 +551,46 @@ mod tests {
     fn security_reads_a_quoted_word_back_whole() {
         assert_eq!(*quoted(r#"a "b\c"#).unwrap(), r#""a \"b\\c""#);
         assert!(quoted("two\nlines").is_err());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn vault_saves_require_a_confirmed_default_keychain() {
+        use crate::stand_in::security::Security;
+
+        for mode in [
+            "uninstalled",
+            "non-executable",
+            "missing",
+            "refused",
+            "empty",
+            "malformed",
+            "valid",
+        ] {
+            Security::case(mode, |fake| {
+                let result = write_macos(|| fake.command(), &slot(), "synthetic");
+                match mode {
+                    "uninstalled" | "non-executable" => fake.assert_reaped(&[]),
+                    "valid" => {
+                        fake.assert_reaped(&["probe", "add"]);
+                        result.unwrap();
+                        return;
+                    }
+                    _ => fake.assert_reaped(&["probe"]),
+                }
+                let why = result.unwrap_err().to_string();
+                assert_eq!(
+                    why.contains("no default keychain"),
+                    mode == "missing",
+                    "{why}"
+                );
+                assert!(why.contains("vault unlock secret"), "{why}");
+                assert!(!why.contains("synthetic"));
+                if mode == "refused" {
+                    assert!(why.contains("User interaction is not allowed"), "{why}");
+                }
+            });
+        }
     }
 
     #[cfg(unix)]

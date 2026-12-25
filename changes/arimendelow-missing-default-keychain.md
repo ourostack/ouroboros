@@ -1,0 +1,1 @@
+On Macs without a default keychain, `ouro-v2 doctor --probe` and `auth --check` can use a credential from the vault without opening the keychain reset dialog. Explicit saves explain how to choose a default, and a stalled keychain save no longer waits indefinitely.

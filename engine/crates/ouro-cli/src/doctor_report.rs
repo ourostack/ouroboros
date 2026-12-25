@@ -18,6 +18,24 @@ use serde_json::{Value, json};
 /// With `probe`, each model in each lane's chain is also called once, live, and each green
 /// sense runs its own round trip ([`probe_senses`]).
 pub(crate) fn report(daemon: &Daemon, agent: &str, probe: bool) -> Value {
+    report_with(
+        daemon,
+        agent,
+        probe,
+        Daemon::model_offer_diagnostics,
+        |d| d.probe_lane_models(&|_, _| true),
+        &crate::doctor_build::gh_api,
+    )
+}
+
+pub(super) fn report_with(
+    daemon: &Daemon,
+    agent: &str,
+    probe: bool,
+    offers: impl FnOnce(&Daemon) -> Vec<Diagnostic>,
+    ask_models: impl FnOnce(&Daemon) -> Vec<ouro_daemon::providers::LaneProbe>,
+    github: crate::doctor_build::Github<'_>,
+) -> Value {
     let database = database_lock(daemon.bundle().root());
     if let Some((pid, false)) = database {
         let mut data = json!({"ok": false, "database": {"pid": pid, "locked": false}});
@@ -76,8 +94,7 @@ pub(crate) fn report(daemon: &Daemon, agent: &str, probe: bool) -> Value {
     }
     let held = status.as_ref().map(|s| &s["credentials_held"]);
     let over_ssh = std::env::var_os("SSH_CONNECTION").is_some();
-    let unoffered: Vec<_> = daemon
-        .model_offer_diagnostics()
+    let unoffered: Vec<_> = offers(daemon)
         .into_iter()
         .filter(|d| match d.code.as_str() {
             "lane_credential_not_stored" => probe || unheld(held, d),
@@ -121,7 +138,7 @@ pub(crate) fn report(daemon: &Daemon, agent: &str, probe: bool) -> Value {
         crate::doctor_fix::add_findings(&mut data, &custody);
     }
     if probe {
-        let probes = daemon.probe_lane_models(&|_, _| true);
+        let probes = ask_models(daemon);
         // A model never asked for want of a credential already has that credential's finding.
         let said = |p: &LaneProbe| {
             let credential = format!("`{}` credential", p.provider);
@@ -246,7 +263,6 @@ pub(crate) fn report(daemon: &Daemon, agent: &str, probe: bool) -> Value {
             data["ok"] = json!(false);
         }
     }
-    let github: crate::doctor_build::Github = &crate::doctor_build::gh_api;
     data["build"] = crate::doctor_build::report(status.as_ref(), probe.then_some(github));
     // As `--agent` takes it; agent.json may call the agent something else.
     let root = daemon.bundle().root();

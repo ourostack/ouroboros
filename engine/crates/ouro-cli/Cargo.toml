@@ -33,6 +33,8 @@ zeroize.workspace = true
 tempfile.workspace = true
 
 [dev-dependencies]
+ouro-daemon = { workspace = true, features = ["stand-in"] }
+ouro-sandbox.workspace = true
 ouro-vault = { workspace = true, features = ["stand-in"] }
 rusqlite.workspace = true
 tiny_http = "0.12"
