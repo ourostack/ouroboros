@@ -1,5 +1,5 @@
 //! The host and sense die together while BlueBubbles holds the HTTP response.
-//! Only the fake chat and the temporary bundle survive. No receipt is seeded.
+//! A second process reopens the synthetic bundle. Only the loopback chat stays up.
 
 use ouro_arc::{ArcStore, SideEffectRecord, SideEffectStatus};
 use ouro_core::exec::{CancelToken, SystemClock, Trust};
@@ -26,15 +26,39 @@ use tiny_http::{Method, Request, Response, Server};
 const CHAT: &str = "iMessage;-;+15550100";
 const QUESTION: &str = "Where should we meet?";
 const FILE: &str = "Meet at dock A.";
+const FILES: &[(&str, &str)] = &[
+    ("meeting.txt", FILE),
+    ("route.txt", "Take the ferry."),
+    ("return.txt", "Back by train."),
+];
 const REPLY_KEY: &str = "out:imessage:imessage:question:1";
 // As in ouro-sense-host/tests/common: outlast the host's 15 s send timeout on slow CI.
 const WAIT: Duration = Duration::from_secs(30);
+// Match restart_resumes_turns' polling interval to notice an exited child between HTTP requests.
+const POLL: Duration = Duration::from_millis(20);
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 enum Send {
     Reply,
     Tool,
     File,
+    Files,
+}
+
+impl Send {
+    fn files(self) -> &'static [(&'static str, &'static str)] {
+        match self {
+            Self::Reply | Self::Tool => &[],
+            Self::File => &FILES[..1],
+            Self::Files => FILES,
+        }
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+enum Phase {
+    Send(String),
+    Recover(String),
 }
 
 #[derive(Default)]
@@ -109,6 +133,8 @@ fn connect(
     );
     cfg.outbound.max_chars = 20;
     cfg.catch_up_every = WAIT;
+    // Use the sense's normal verdict budget for loopback HTTP, below the host's send timeout.
+    cfg.request_timeout = cfg.outbound.verdict_wait;
     let sense =
         IMessageSense::start(cfg, "test-token", Arc::new(connector), Arc::new(NullSink)).unwrap();
     assert!(sense.client().wait_connected(WAIT));
@@ -132,8 +158,13 @@ fn use_tool(root: &Path, host: &Host, text: &str, send: Send) {
     let mut input = json!({
         "sense": "imessage", "conversation_id": CHAT, "in_reply_to": "original", "text": text
     });
-    if send == Send::File {
-        input["attachments"] = json!([root.join("meeting.txt")]);
+    if !send.files().is_empty() {
+        input["attachments"] = json!(
+            send.files()
+                .iter()
+                .map(|(name, _)| root.join(name))
+                .collect::<Vec<_>>()
+        );
     }
     let model = ScriptedModel::new(Box::new(move |_, step| {
         assert_eq!(step, 0);
@@ -148,50 +179,133 @@ fn use_tool(root: &Path, host: &Host, text: &str, send: Send) {
     daemon.run_turn(&turn, &model).unwrap();
 }
 
-fn check_interrupted_tool(root: &Path, host: &Host) {
+fn check_tool_result(messages: &[Message], confirmed: Option<&str>) {
+    let mut results = messages
+        .iter()
+        .flat_map(|m| &m.content)
+        .filter_map(|b| match b {
+            Block::ToolResult {
+                tool_use_id,
+                content,
+                is_error,
+                ..
+            } if tool_use_id == "share" => Some((content, *is_error)),
+            _ => None,
+        });
+    let (content, error) = results.next().expect("the interrupted call needs a result");
+    assert!(results.next().is_none(), "the same call was answered twice");
+    if let Some(id) = confirmed {
+        assert!(
+            !error,
+            "the chat confirmed {id} but the agent saw: {content}"
+        );
+        let result: Value = serde_json::from_str(content).unwrap();
+        assert_eq!(result["delivered"], true);
+        assert_eq!(result["replayed"], true);
+        assert_eq!(result["message_id"], id);
+        assert_eq!(result["conversation_id"], CHAT);
+        assert_eq!(result["sense"], "imessage");
+    } else {
+        assert!(
+            error && content.contains("may or may not have finished") && content.contains("check"),
+            "the agent wasn't told to check the interrupted send: {content}"
+        );
+    }
+}
+
+fn check_interrupted_tool(root: &Path, host: &Host, confirmed: Option<&str>) {
     let daemon = daemon(root, host);
     let pending = daemon.interrupted_turns().unwrap();
     assert_eq!(pending.len(), 1);
     assert_eq!(pending[0].session, "trip");
     let model = ScriptedModel::new(Box::new(|_, _| {
         Ok(vec![
-            ModelEvent::TextDelta("I will check first.".into()),
+            ModelEvent::TextDelta("Noted.".into()),
             ModelEvent::Stop(StopReason::EndTurn),
         ])
     }));
     let report = daemon.run_turn(&pending[0], &model).unwrap();
     assert_eq!(report.status, "completed");
-    assert!(report.delivered.is_empty());
-    let warned = |messages: &[Message]| {
-        messages.iter().flat_map(|m| &m.content).any(|b| {
-            matches!(b, Block::ToolResult { tool_use_id, is_error: true, content, .. }
-            if tool_use_id == "share" && content.contains("may or may not have finished")
-                && content.contains("check"))
-        })
-    };
     let requests = model.requests();
     assert_eq!(requests.len(), 1);
-    assert!(
-        warned(&requests[0].messages),
-        "the resumed agent wasn't told"
-    );
+    check_tool_result(&requests[0].messages, confirmed);
+    if let Some(id) = confirmed {
+        assert_eq!(report.delivered.len(), 1);
+        assert!(report.delivered[0].is_to("imessage", CHAT));
+        assert_eq!(report.delivered[0].message_id.as_deref(), Some(id));
+    } else {
+        assert!(report.delivered.is_empty());
+    }
     drop(daemon);
     let saved = host.store().session_history_blob("trip").unwrap().unwrap();
-    assert!(
-        warned(&serde_json::from_str::<Vec<Message>>(&saved).unwrap()),
-        "{saved}"
+    check_tool_result(
+        &serde_json::from_str::<Vec<Message>>(&saved).unwrap(),
+        confirmed,
     );
 }
 
+fn recover(root: &Path, port: u16, send: Send, key: &str) {
+    let agent = Arc::new(Agent::default());
+    let log = Arc::new(MemorySink::default());
+    let (host, sense) = connect(root, port, agent.clone(), log.clone());
+    let row = host.store().get_side_effect(key).unwrap().unwrap();
+    let confirmed = match row.status {
+        SideEffectStatus::Receipt => Some(
+            row.receipt.as_ref().unwrap()["external_message_id"]
+                .as_str()
+                .unwrap(),
+        ),
+        SideEffectStatus::Unknown => {
+            assert!(row.receipt.is_none());
+            let errors = log.events();
+            assert!(
+                errors.iter().any(|event| event.name == "outbound_uncertain"
+                    && event.attrs["key"] == key
+                    && event.attrs["error"]
+                        .as_str()
+                        .is_some_and(|e| e.contains(&code::UNCONFIRMED.to_string()))),
+                "{errors:?}"
+            );
+            None
+        }
+        _ => panic!("recovery left the send unsettled: {row:?}"),
+    };
+    let heard = agent.heard.lock().unwrap().clone();
+    if send == Send::Reply && confirmed.is_none() {
+        assert_eq!(heard.len(), 1, "{heard:?}");
+        assert!(
+            heard[0].contains("may not have") && heard[0].contains(QUESTION),
+            "{heard:?}"
+        );
+    } else {
+        assert!(heard.is_empty(), "unexpected wake: {heard:?}");
+    }
+    if send != Send::Reply {
+        check_interrupted_tool(root, &host, confirmed);
+    }
+    sense.stop();
+    host.shutdown();
+}
+
 #[test]
-#[ignore = "child process stopped by restart() before BlueBubbles replies"]
-fn sender() {
+#[ignore = "run twice by restart(), first to send and then to recover"]
+fn participant() {
     let mut line = String::new();
     if std::io::stdin().read_line(&mut line).unwrap() == 0 {
         return;
     }
-    let (port, text, send): (u16, String, Send) = serde_json::from_str(&line).unwrap();
+    let (port, send, phase): (u16, Send, Phase) = serde_json::from_str(&line).unwrap();
     let root = std::env::current_dir().unwrap();
+    for name in ["HOME", "USERPROFILE"] {
+        assert_eq!(
+            std::fs::canonicalize(std::env::var_os(name).unwrap()).unwrap(),
+            root.parent().unwrap().canonicalize().unwrap()
+        );
+    }
+    let text = match phase {
+        Phase::Send(text) => text,
+        Phase::Recover(key) => return recover(&root, port, send, &key),
+    };
     let agent = Arc::new(Agent {
         answer: Some(text.clone()),
         ..Agent::default()
@@ -224,8 +338,10 @@ fn sender() {
 #[derive(Debug)]
 enum History {
     Actual,
+    Legacy,
     MissingLast,
     Offline,
+    Stalled,
     TwoMatches,
     Changed(&'static str, Value),
     OtherFile,
@@ -234,6 +350,7 @@ enum History {
 #[derive(Default)]
 struct Chat {
     posts: Vec<String>,
+    uploads: Vec<(usize, String)>,
     rows: Vec<Value>,
     reads_after: Vec<usize>,
 }
@@ -252,15 +369,17 @@ impl Chat {
             "dateDelivered": now_ms(), "text": null, "attachments": []
         });
         let upload = req.url().starts_with("/api/v1/message/attachment?");
-        assert_eq!(
-            upload,
-            send == Send::File && self.posts.is_empty(),
-            "{body}"
-        );
         if upload {
             assert!(body.contains(&format!("name=\"chatGuid\"\r\n\r\n{CHAT}\r\n")));
             assert!(body.contains("name=\"selectedMessageGuid\"\r\n\r\noriginal\r\n"));
-            assert!(body.contains("filename=\"meeting.txt\"\r\nContent-Type: text/plain"));
+            let name = body
+                .split_once("filename=\"")
+                .unwrap()
+                .1
+                .split_once("\"\r\n")
+                .unwrap()
+                .0;
+            self.uploads.push((self.posts.len(), name.into()));
             let bytes = body
                 .split_once("Content-Type: text/plain\r\n\r\n")
                 .unwrap()
@@ -270,7 +389,7 @@ impl Chat {
                 .0;
             self.posts.push(bytes.to_owned());
             row["attachments"] = json!([{
-                "guid": "blob", "transferName": "meeting.txt", "mimeType": "text/plain",
+                "guid": format!("blob-{}", self.posts.len()), "transferName": name, "mimeType": "text/plain",
                 "totalBytes": bytes.len()
             }]);
         } else {
@@ -290,6 +409,8 @@ impl Chat {
         let mut rows = self.rows.clone();
         match view {
             History::Actual | History::OtherFile => {}
+            History::Legacy => return (200, json!([])),
+            History::Stalled => unreachable!("held before the read is answered"),
             History::Offline => return (503, Value::Null),
             History::MissingLast => {
                 let hidden = rows.pop().unwrap();
@@ -328,14 +449,29 @@ impl Chat {
             }
             "/api/v1/chat/iMessage%3B-%3B%2B15550100/message" => {
                 assert_eq!(req.method(), &Method::Get);
+                if matches!(view, History::Stalled) {
+                    self.reads_after.push(self.posts.len());
+                    return Some(req);
+                }
                 self.history(view)
             }
-            "/api/v1/attachment/blob/download" => {
+            p if p.starts_with("/api/v1/attachment/blob-") => {
                 assert_eq!(req.method(), &Method::Get);
+                let n: usize = p
+                    .strip_prefix("/api/v1/attachment/blob-")
+                    .unwrap()
+                    .strip_suffix("/download")
+                    .unwrap()
+                    .parse()
+                    .unwrap();
+                assert_eq!(
+                    self.rows[n - 1]["attachments"][0]["guid"],
+                    format!("blob-{n}")
+                );
                 let bytes = if matches!(view, History::OtherFile) {
                     "Meet at dock B."
                 } else {
-                    FILE
+                    &self.posts[n - 1]
                 };
                 req.respond(Response::from_data(bytes.as_bytes())).unwrap();
                 return None;
@@ -361,27 +497,45 @@ impl Chat {
     }
 }
 
-struct Sender(Child);
+struct Participant(Child);
 
-impl Drop for Sender {
+impl Participant {
+    fn start(root: &Path, port: u16, send: Send, phase: Phase) -> Self {
+        let home = root.parent().unwrap();
+        let mut child = Self(
+            Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--ignored",
+                    "--exact",
+                    "imessage_restart::participant",
+                    "--nocapture",
+                ])
+                .current_dir(root)
+                .env("HOME", home)
+                .env("USERPROFILE", home)
+                .env("XDG_CONFIG_HOME", home.join("config"))
+                .env("XDG_DATA_HOME", home.join("data"))
+                .env("XDG_CACHE_HOME", home.join("cache"))
+                .env_remove("OURO_AGENT_HOME")
+                .stdin(Stdio::piped())
+                .spawn()
+                .unwrap(),
+        );
+        serde_json::to_writer(child.0.stdin.take().unwrap(), &(port, send, phase)).unwrap();
+        child
+    }
+}
+
+impl Drop for Participant {
     fn drop(&mut self) {
         let _ = self.0.kill();
         let _ = self.0.wait();
     }
 }
 
-struct StopServer<'a>(&'a Server);
-
-impl Drop for StopServer<'_> {
-    fn drop(&mut self) {
-        self.0.unblock();
-    }
-}
-
 struct Recovery {
     posts: Vec<String>,
     row: SideEffectRecord,
-    turns: Vec<String>,
 }
 
 fn restart(text: &str, send: Send, stop_at: usize, view: History) -> Recovery {
@@ -395,32 +549,32 @@ fn restart(text: &str, send: Send, stop_at: usize, view: History) -> Recovery {
     let agent = json!({"name": "testagent", "outward": lane, "inner": lane,
         "senses": {"cli": {"enabled": true}, "imessage": {"enabled": true}}});
     std::fs::write(root.join("agent.json"), agent.to_string()).unwrap();
-    if send == Send::File {
-        std::fs::write(root.join("meeting.txt"), FILE).unwrap();
+    for (name, bytes) in send.files() {
+        std::fs::write(root.join(name), bytes).unwrap();
     }
+    let staging = root.join("state/senses/imessage-staging");
+    std::fs::create_dir_all(&staging).unwrap();
     let server = Server::http("127.0.0.1:0").unwrap();
     let port = server.server_addr().to_ip().unwrap().port();
     let mut chat = Chat::default();
-    let mut child = Sender(
-        Command::new(std::env::current_exe().unwrap())
-            .args([
-                "--ignored",
-                "--exact",
-                "imessage_restart::sender",
-                "--nocapture",
-            ])
-            .current_dir(root)
-            .stdin(Stdio::piped())
-            .spawn()
-            .unwrap(),
-    );
-    serde_json::to_writer(child.0.stdin.take().unwrap(), &(port, text, send)).unwrap();
+    let mut child = Participant::start(root, port, send, Phase::Send(text.into()));
     let deadline = Instant::now() + WAIT;
     loop {
-        let req = server
-            .recv_timeout(deadline.saturating_duration_since(Instant::now()))
-            .unwrap()
-            .unwrap_or_else(|| panic!("missing post {stop_at} for {send:?}: {:?}", chat.posts));
+        let left = deadline.saturating_duration_since(Instant::now());
+        assert!(
+            !left.is_zero(),
+            "missing post {stop_at} for {send:?}: {:?}",
+            chat.posts
+        );
+        if let Some(status) = child.0.try_wait().unwrap() {
+            panic!(
+                "sender exited before post {stop_at}: {status}, {:?}",
+                chat.posts
+            );
+        }
+        let Some(req) = server.recv_timeout(left.min(POLL)).unwrap() else {
+            continue;
+        };
         if let Some(held) = chat.answer(req, send, &History::Actual, stop_at) {
             child.0.kill().unwrap();
             assert!(!child.0.wait().unwrap().success());
@@ -446,49 +600,62 @@ fn restart(text: &str, send: Send, stop_at: usize, view: History) -> Recovery {
     assert!(before.receipt.is_none() && before.supports_idempotency);
     chat.reads_after.clear();
 
-    let agent = Arc::new(Agent::default());
-    let log = Arc::new(MemorySink::default());
-    let row = std::thread::scope(|scope| {
-        scope.spawn(|| {
-            while let Ok(req) = server.recv() {
-                assert!(chat.answer(req, send, &view, 0).is_none());
-            }
-        });
-        let _stop = StopServer(&server);
-        let (host, sense) = connect(root, port, agent.clone(), log.clone());
-        let row = host.store().get_side_effect(key).unwrap().unwrap();
-        if send != Send::Reply && row.status == SideEffectStatus::Unknown {
-            assert!(agent.heard.lock().unwrap().is_empty(), "no extra wake");
-            check_interrupted_tool(root, &host);
+    if matches!(view, History::Legacy) {
+        // An upgrade keeps the host journal, but the old sense never wrote a delivery ledger.
+        std::fs::rename(&staging, root.join("old-staging")).unwrap();
+        std::fs::create_dir(&staging).unwrap();
+    }
+    let mut next = Participant::start(root, port, send, Phase::Recover(key.into()));
+    let deadline = Instant::now() + WAIT;
+    let mut held = Vec::new();
+    let status = loop {
+        if let Some(status) = next.0.try_wait().unwrap() {
+            break status;
         }
-        sense.stop();
-        host.shutdown();
-        row
-    });
-    assert_eq!(
-        chat.reads_after.first(),
-        Some(&stop_at),
-        "{view:?}: expected a chat read before any further post, got {} posts: {:?}",
-        chat.posts.len(),
-        chat.posts
-    );
-    assert_eq!(row.attempts, 2, "the host recovered the original key once");
-    if row.status == SideEffectStatus::Unknown {
-        let errors = log.events();
+        let left = deadline.saturating_duration_since(Instant::now());
         assert!(
-            errors.iter().any(|event| event.name == "outbound_uncertain"
-                && event.attrs["key"] == key
-                && event.attrs["error"]
-                    .as_str()
-                    .is_some_and(|e| e.contains(&code::UNCONFIRMED.to_string()))),
-            "{errors:?}"
+            !left.is_zero(),
+            "recovery stalled: {view:?}, posts: {:?}",
+            chat.posts
+        );
+        if let Some(req) = server.recv_timeout(left.min(POLL)).unwrap()
+            && let Some(pending) = chat.answer(req, send, &view, 0)
+        {
+            held.push(pending);
+        }
+    };
+    if !matches!(view, History::Legacy) {
+        assert_eq!(
+            chat.reads_after.first(),
+            Some(&stop_at),
+            "{view:?}: expected a chat read before any further post, got {} posts: {:?}",
+            chat.posts.len(),
+            chat.posts
         );
     }
-    let turns = agent.heard.lock().unwrap().clone();
+    assert!(
+        status.success(),
+        "recovery failed: {status}, {view:?}, posts: {:?}",
+        chat.posts
+    );
+    assert_eq!(
+        chat.uploads,
+        send.files()
+            .iter()
+            .enumerate()
+            .map(|(i, (name, _))| (i, name.to_string()))
+            .collect::<Vec<_>>(),
+        "files must precede text, once each and in order"
+    );
+    let row = ArcStore::open_bundle(root)
+        .unwrap()
+        .get_side_effect(key)
+        .unwrap()
+        .unwrap();
+    assert_eq!(row.attempts, 2, "the host recovered the original key once");
     Recovery {
         posts: chat.posts,
         row,
-        turns,
     }
 }
 
@@ -499,20 +666,11 @@ impl Recovery {
             serde_json::from_value(self.row.receipt.clone().unwrap()).unwrap();
         assert_eq!(receipt.external_message_id, primary);
         assert_eq!(receipt.other_message_ids, others);
-        assert!(self.turns.is_empty(), "answered again: {:?}", self.turns);
     }
 
     fn uncertain(&self) {
         assert_eq!(self.row.status, SideEffectStatus::Unknown);
         assert!(self.row.receipt.is_none());
-        if self.row.idempotency_key == REPLY_KEY {
-            assert_eq!(self.turns.len(), 1, "{:?}", self.turns);
-            assert!(
-                self.turns[0].contains("may not have") && self.turns[0].contains(QUESTION),
-                "agent was not told which answer is in doubt: {:?}",
-                self.turns
-            );
-        }
     }
 }
 
@@ -521,6 +679,20 @@ fn one_post_survives_a_crash_before_the_receipt() {
     let recovered = restart("**Meet at noon.**", Send::Reply, 1, History::Actual);
     assert_eq!(recovered.posts, ["Meet at noon."]);
     recovered.confirmed("message-1", &[]);
+}
+
+#[test]
+fn an_upgrade_never_reposts_a_legacy_attempt_without_a_sense_ledger() {
+    let recovered = restart("Meet at noon.", Send::Reply, 1, History::Legacy);
+    assert_eq!(recovered.posts, ["Meet at noon."]);
+    recovered.uncertain();
+}
+
+#[test]
+fn an_unanswered_history_request_settles_as_unconfirmed() {
+    let recovered = restart("Meet at noon.", Send::Reply, 1, History::Stalled);
+    assert_eq!(recovered.posts, ["Meet at noon."]);
+    recovered.uncertain();
 }
 
 #[test]
@@ -571,21 +743,69 @@ fn an_earlier_identical_part_cannot_confirm_the_next_or_release_the_tail() {
 }
 
 #[test]
-fn a_file_needs_matching_bytes_and_its_receipt_names_the_message_not_the_blob() {
+fn a_confirmed_tool_resumes_with_the_actual_text_message_id() {
+    let text = restart("Meet at noon.", Send::Tool, 1, History::Actual);
+    assert_eq!(text.posts, ["Meet at noon."]);
+    text.confirmed("message-1", &[]);
+}
+
+#[test]
+fn a_confirmed_file_tool_resumes_with_the_message_id_not_the_blob_id() {
     let recovered = restart("", Send::File, 1, History::Actual);
     assert_eq!(recovered.posts, [FILE]);
     recovered.confirmed("message-1", &[]);
+}
 
+#[test]
+fn matching_file_bytes_release_the_caption() {
+    let matched = restart("Map attached.", Send::File, 1, History::Actual);
+    assert_eq!(matched.posts, [FILE, "Map attached."]);
+    matched.confirmed("message-2", &["message-1"]);
+}
+
+#[test]
+fn different_bytes_with_the_same_name_size_and_caption_stop_the_send() {
     let other = restart("Map attached.", Send::File, 1, History::OtherFile);
     assert_eq!(other.posts, [FILE], "no second upload or orphan caption");
     other.uncertain();
 }
 
 #[test]
-fn the_interrupted_tool_turn_learns_of_an_uncertain_send_without_a_new_wake() {
+fn a_different_caption_cannot_release_the_rest_of_the_text() {
+    let other = restart(
+        "Here is the map.\n\nMeet at noon.",
+        Send::File,
+        2,
+        History::Changed("text", json!("Here is the key.")),
+    );
+    assert_eq!(other.posts, [FILE, "Here is the map."]);
+    other.uncertain();
+}
+
+#[test]
+fn the_middle_of_three_files_recovers_in_order_before_the_caption() {
+    let recovered = restart("Your itinerary.", Send::Files, 2, History::Actual);
+    assert_eq!(
+        recovered.posts,
+        [
+            "Meet at dock A.",
+            "Take the ferry.",
+            "Back by train.",
+            "Your itinerary."
+        ]
+    );
+    recovered.confirmed("message-4", &["message-1", "message-2", "message-3"]);
+}
+
+#[test]
+fn the_interrupted_file_tool_learns_of_an_uncertain_upload_without_a_new_wake() {
     let file = restart("", Send::File, 1, History::MissingLast);
     assert_eq!(file.posts, [FILE]);
     file.uncertain();
+}
+
+#[test]
+fn the_interrupted_text_tool_learns_of_an_ambiguous_send_without_a_new_wake() {
     let text = restart("Meet at noon.", Send::Tool, 1, History::TwoMatches);
     assert_eq!(text.posts, ["Meet at noon."]);
     text.uncertain();
