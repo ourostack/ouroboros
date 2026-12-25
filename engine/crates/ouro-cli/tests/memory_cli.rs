@@ -157,9 +157,41 @@ fn coffee_chat() -> Vec<Message> {
     ]
 }
 
+fn isolated(exe: impl AsRef<std::ffi::OsStr>, home: &Path) -> Command {
+    let mut cmd = Command::new(exe);
+    cmd.env_clear()
+        .env("HOME", home)
+        .env("USERPROFILE", home)
+        .env("TMPDIR", home)
+        .env("TEMP", home)
+        .env("TMP", home)
+        .current_dir(home)
+        .stdin(Stdio::null());
+    cmd
+}
+
 fn call(args: &[&str]) -> Output {
-    let owned: Vec<String> = args.iter().map(|s| (*s).to_string()).collect();
-    let out = run(&owned, &mut Cursor::new(Vec::new()));
+    let out = if args.first() == Some(&"sessions")
+        && let Some(bundle) = args.windows(2).find(|pair| pair[0] == "--bundle")
+    {
+        // A descriptor would let even the CLI usage counter contact a running daemon.
+        let root = Path::new(bundle[1]);
+        assert!(root.is_absolute() && !root.join("state/daemon.json").exists());
+        let home = tempfile::tempdir().unwrap();
+        let output = isolated(env!("CARGO_BIN_EXE_ouro-v2"), home.path())
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(!home.path().join(".ouro-cli/machine.json").exists());
+        Output {
+            exit: output.status.code().unwrap(),
+            stdout: String::from_utf8(output.stdout).unwrap(),
+            stderr: String::from_utf8(output.stderr).unwrap(),
+        }
+    } else {
+        let owned: Vec<String> = args.iter().map(|s| (*s).to_string()).collect();
+        run(&owned, &mut Cursor::new(Vec::new()))
+    };
     assert_no_secret(&out.stdout);
     assert_no_secret(&out.stderr);
     out
@@ -828,6 +860,567 @@ fn obligations_show_gives_one_promise_whole() {
         args.extend(narrows);
         assert_one_line_refusal(&call(&args), EXIT_USAGE);
     }
+}
+
+#[test]
+fn sessions_restore_lists_the_same_conversations_from_an_online_backup_alone() {
+    let dir = tempfile::tempdir().unwrap();
+    let original = bundle(&dir.path().join("original"));
+    let restored = bundle(&dir.path().join("restored"));
+    let store = ArcStore::open_bundle(&original).unwrap();
+    let chat = "teams:room:42";
+    // Copying the mirrors put them in the opposite order from the conversations.
+    for (id, when, modified) in [("alpha", JAN_2026, JUN_2026), (chat, JUN_2026, JAN_2026)] {
+        let history = [
+            Message::user_text(format!("hello {id}")),
+            Message::assistant_text(format!("reply to {id}: {GITHUB_TOKEN}")),
+        ];
+        let mut payload = json!({"session": id, "message": format!("hello {id}")});
+        if id == chat {
+            payload["params"] = json!({
+                "conversation_id": "room:42",
+                "transport_meta": {"chat_name": "Book club", "conversation_type": "groupChat"}
+            });
+        }
+        let event = InboundEvent {
+            idempotency_key: id,
+            transport: if id == chat { "teams" } else { "cli" },
+            payload: &payload,
+        };
+        store.record_inbound(&event, when * 1000).unwrap();
+        store
+            .put_session_history_blob_cas(id, &serde_json::to_string(&history).unwrap(), 0)
+            .unwrap()
+            .unwrap();
+        save_session(&original, id, &history, modified);
+    }
+    store
+        .record_steer("s1", "journal-only", "wait", JUN_2026 * 1000)
+        .unwrap();
+    let list = |root: &Path| {
+        let args = ["sessions", "--bundle", root.to_str().unwrap()];
+        let (out, v) = call_json(&args);
+        assert_eq!(out.exit, EXIT_DONE, "{out:?}");
+        (v["data"].clone(), call(&args).stdout)
+    };
+    let before = list(&original);
+    let backup = store.online_backup_at(1, JUN_2026 * 1000).unwrap();
+    std::fs::create_dir_all(restored.join("state")).unwrap();
+    let db = bundle_db_path(&restored);
+    std::fs::copy(backup.backup.path, &db).unwrap();
+    assert!(!restored.join("state/sessions").exists());
+    let observer =
+        rusqlite::Connection::open_with_flags(&db, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .unwrap();
+    let state = || {
+        let version: i64 = observer
+            .pragma_query_value(None, "data_version", |r| r.get(0))
+            .unwrap();
+        let mode: String = observer
+            .pragma_query_value(None, "journal_mode", |r| r.get(0))
+            .unwrap();
+        (version, mode)
+    };
+    let initial = state();
+    let after = list(&restored);
+    assert_eq!(after, before);
+    let sessions = &after.0["sessions"];
+    assert_eq!(ids(sessions), [chat, "alpha"]);
+    assert_eq!(sessions[0]["with"]["name"], "Book club");
+    assert_eq!(sessions[0]["updated_at_ms"], JUN_2026 * 1000);
+    assert_eq!(sessions[1]["updated_at_ms"], JAN_2026 * 1000);
+    assert_eq!(sessions[0]["message_count"], 2);
+    assert_eq!(
+        sessions[0]["last_message"],
+        "reply to teams:room:42: [REDACTED:github]"
+    );
+    assert_eq!(
+        state(),
+        initial,
+        "listing or enrichment wrote to the restored database"
+    );
+    assert!(!restored.join("state/sessions").exists());
+    assert!(!restored.join("state/session-ids").exists());
+
+    let (out, shown) = call_json(&[
+        "sessions",
+        "--show",
+        chat,
+        "--bundle",
+        restored.to_str().unwrap(),
+    ]);
+    assert_eq!(out.exit, EXIT_DONE, "{out:?}");
+    assert_eq!(shown["data"]["session"], chat);
+    assert_eq!(shown["data"]["message_count"], 2);
+    assert_eq!(
+        shown["data"]["messages"][1]["text"],
+        sessions[0]["last_message"]
+    );
+    assert_eq!(state(), initial, "--show wrote to the restored database");
+    assert!(!restored.join("state/sessions").exists());
+    assert!(!restored.join("state/session-ids").exists());
+}
+
+#[test]
+fn sessions_restore_keeps_undated_histories_after_dated_ones_without_inventing_a_time() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = bundle(dir.path());
+    let store = ArcStore::open_bundle(&root).unwrap();
+    let history = serde_json::to_string(&coffee_chat()).unwrap();
+    for (id, body) in [("zeta", "[]"), ("alpha", history.as_str())] {
+        store
+            .put_session_history_blob_cas(id, body, 0)
+            .unwrap()
+            .unwrap();
+    }
+    save_session(&root, "middle", &coffee_chat(), JAN_2026);
+    let (out, v) = call_json(&["sessions", "--bundle", root.to_str().unwrap()]);
+    assert_eq!(out.exit, EXIT_DONE, "{out:?}");
+    let rows = &v["data"]["sessions"];
+    assert_eq!(ids(rows), ["middle", "alpha", "zeta"]);
+    assert_eq!(rows[0]["updated_at_ms"], JAN_2026 * 1000);
+    for i in [1_usize, 2] {
+        assert_eq!(rows[i]["updated_at_ms"], 0);
+        assert_eq!(rows[i]["updated_at"], Value::Null);
+    }
+    assert_eq!(rows[1]["message_count"], 2);
+    assert_eq!(rows[2]["message_count"], 0);
+    assert_eq!(rows[2]["last_role"], Value::Null);
+    assert_eq!(rows[2]["last_message"], "");
+    let how = v["postcondition"]["how"].as_str().unwrap();
+    assert!(
+        how.contains("ouro.db") && how.contains("state/sessions"),
+        "{how}"
+    );
+}
+
+#[test]
+fn sessions_restore_merges_store_and_disk_once_even_without_the_id_record() {
+    isolated_reader("memory_cli::mixed_history_reader");
+}
+
+fn isolated_reader(test: &str) {
+    // The daemon library also resolves the home directory when opening a bundle.
+    let home = tempfile::tempdir().unwrap();
+    let out = isolated(std::env::current_exe().unwrap(), home.path())
+        .args(["--ignored", "--exact", test])
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        out.status.success() && stdout.contains("1 passed"),
+        "{stdout}\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(!home.path().join(".ouro-cli/machine.json").exists());
+}
+
+#[test]
+fn sessions_restore_projects_refusals_on_the_first_read_without_repair() {
+    isolated_reader("memory_cli::refused_history_reader");
+}
+
+#[test]
+#[ignore = "child-process helper for the refusal projection"]
+fn refused_history_reader() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = bundle(dir.path());
+    let b = root.to_str().unwrap();
+    let store = ArcStore::open_bundle(&root).unwrap();
+    let event = InboundEvent {
+        idempotency_key: "refused",
+        transport: "cli",
+        payload: &json!({"session":"chat", "message":"PRIVATE_REQUEST"}),
+    };
+    store.record_inbound(&event, 1).unwrap();
+    store.begin_turn("refused", 3, 2).unwrap();
+    let hidden = Message::user_text("PRIVATE_REQUEST").with_id("turn:refused");
+    let mut marked = Message::assistant_text("PRIVATE_MARKED");
+    marked.removed = Some("model refused the turn".into());
+    let history = [
+        hidden.clone(),
+        Message::assistant_text("PRIVATE_PARTIAL"),
+        Message::user_text("kept").with_id("turn:other"),
+        hidden.clone(),
+        Message::assistant_text("independent").with_proactive_outbound(),
+        Message::assistant_text("PRIVATE_TAIL"),
+    ];
+    for (id, messages) in [
+        ("chat", history.as_slice()),
+        ("only", std::slice::from_ref(&hidden)),
+        ("marked", std::slice::from_ref(&marked)),
+    ] {
+        store
+            .put_session_history_blob_cas(id, &serde_json::to_string(messages).unwrap(), 0)
+            .unwrap()
+            .unwrap();
+    }
+    let note = Message::user_text("PRIVATE_NOTE").with_id("note:one");
+    store
+        .put_session_history_blob_cas("notes", &serde_json::to_string(&[note]).unwrap(), 0)
+        .unwrap()
+        .unwrap();
+    let notes = ouro_core::SteerNotes {
+        read: Vec::new(),
+        unread: vec!["note:one".into()],
+    };
+    store
+        .refuse_turn("refused", "refusal", None, &[], &notes, 3)
+        .unwrap();
+    drop(store);
+
+    // The checkpoint predates the refusal. Reopen with only the journal as evidence.
+    let daemon = ouro_daemon::Daemon::open(&root)
+        .unwrap()
+        .with_machine("synthetic");
+    let list = ["sessions", "--bundle", b];
+    let show = ["sessions", "--show", "chat", "--bundle", b];
+    let (_, listed) = call_json(&list);
+    let (_, shown) = call_json(&show);
+    for args in [list.as_slice(), show.as_slice()] {
+        let out = call(args);
+        assert_eq!(out.exit, EXIT_DONE, "{out:?}");
+        assert!(out.stdout.contains("independent"));
+        assert!(!out.stdout.contains("PRIVATE_"));
+    }
+    let control = daemon.list_conversations().unwrap();
+    let direct = daemon.read_conversation("chat").unwrap();
+    for result in [&listed, &shown, &control, &direct] {
+        assert!(!result.to_string().contains("PRIVATE_"), "{result}");
+    }
+    let rows = &listed["data"]["sessions"];
+    assert_eq!(ids(rows), ["chat", "marked", "notes", "only"]);
+    assert_eq!(rows[0]["message_count"], 2);
+    assert_eq!(rows[0]["last_message"], "independent");
+    assert_eq!(rows[0]["last_role"], "assistant");
+    assert_eq!(control["conversations"][0]["preview"], "independent");
+    assert_eq!(control["conversations"][0]["message_count"], 2);
+    for (i, row) in rows.as_array().unwrap().iter().enumerate().skip(1) {
+        assert_eq!(row["message_count"], 0);
+        assert_eq!(row["last_message"], "");
+        assert_eq!(control["conversations"][i]["messages"], json!([]));
+    }
+    for result in [&shown["data"], &direct] {
+        assert_eq!(result["message_count"], 2);
+        assert_eq!(result["messages"][0]["text"], "kept");
+        assert_eq!(result["messages"][1]["text"], "independent");
+    }
+    assert!(!root.join("state/sessions").exists());
+    let reopened = ArcStore::open_for_status(&bundle_db_path(&root))
+        .unwrap()
+        .unwrap();
+    assert_eq!(reopened.machine(), None);
+    assert_eq!(
+        reopened.session_history_blob("chat").unwrap().unwrap(),
+        serde_json::to_string(&history).unwrap()
+    );
+    drop(reopened);
+
+    // A missing decision table must not turn a read error into permission to quote the tail.
+    let conn = rusqlite::Connection::open(bundle_db_path(&root)).unwrap();
+    conn.execute_batch("ALTER TABLE turn_attempts RENAME TO unavailable")
+        .unwrap();
+    drop(conn);
+    assert!(daemon.read_conversation("chat").is_err());
+    assert!(daemon.list_conversations().is_err());
+    for args in [list.as_slice(), show.as_slice()] {
+        let (out, v) = call_json(args);
+        assert_eq!(out.exit, EXIT_ERROR, "{v}");
+        assert!(!out.stdout.contains("PRIVATE_"));
+    }
+}
+
+#[test]
+#[ignore = "child-process helper for the mixed history reader"]
+fn mixed_history_reader() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = bundle(dir.path());
+    let daemon = ouro_daemon::Daemon::open(&root)
+        .unwrap()
+        .with_machine("synthetic");
+    save_session(&root, "legacy:room", &coffee_chat(), JAN_2026);
+    let disk = daemon.list_conversations().unwrap();
+    assert_eq!(ids(&disk["conversations"]), ["legacy:room"]);
+    assert!(!bundle_db_path(&root).exists());
+
+    let store = ArcStore::open_bundle(&root).unwrap();
+    let id = "teams:conv/1#thread:one";
+    let mirror = "state/sessions/teams_conv_1_thread_one-489d66db.history.json";
+    let stale = serde_json::to_string(&[Message::user_text("stale")]).unwrap();
+    write(&root, mirror, &stale);
+    for session in [id, "teamsZ"] {
+        let history = [
+            Message::user_text("question"),
+            Message::assistant_text(session),
+        ];
+        store
+            .put_session_history_blob_cas(session, &serde_json::to_string(&history).unwrap(), 0)
+            .unwrap()
+            .unwrap();
+    }
+    let listed = daemon.list_conversations().unwrap();
+    let rows = &listed["conversations"];
+    // The daemon orders by file name, even for the history that has no mirror.
+    assert_eq!(ids(rows), ["legacy:room", "teamsZ", id]);
+    assert_eq!(rows[0], disk["conversations"][0]);
+    assert_eq!(rows[2]["messages"][1]["id"], format!("{id}-m-1"));
+    assert_eq!(rows[2]["last_role"], "assistant");
+    assert_eq!(rows[2]["last_preview"], id);
+    assert_eq!(std::fs::read_to_string(root.join(mirror)).unwrap(), stale);
+    for row in rows.as_array().unwrap() {
+        let read = daemon
+            .read_conversation(row["id"].as_str().unwrap())
+            .unwrap();
+        assert_eq!(row["id"], read["id"]);
+        assert_eq!(row["message_count"], read["message_count"]);
+        for (i, message) in read["messages"].as_array().unwrap().iter().enumerate() {
+            assert_eq!(row["messages"][i]["role"], message["role"]);
+            assert_eq!(row["messages"][i]["text"], message["text"]);
+        }
+    }
+    assert_eq!(store.machine(), None, "the reader adopted the store");
+}
+
+#[test]
+fn sessions_restore_keeps_a_legacy_filename_but_lists_its_canonical_id_only_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = bundle(dir.path());
+    let b = root.to_str().unwrap();
+    let id = "foo.bar";
+    save_session(&root, id, &[Message::user_text("old file")], JAN_2026);
+    let check = |expected: &str| {
+        let (out, listed) = call_json(&["sessions", "--bundle", b]);
+        assert_eq!(out.exit, EXIT_DONE, "{out:?}");
+        assert_eq!(ids(&listed["data"]["sessions"]), [id]);
+        assert_eq!(listed["data"]["sessions"][0]["last_message"], expected);
+        let (out, shown) = call_json(&["sessions", "--show", id, "--bundle", b]);
+        assert_eq!(out.exit, EXIT_DONE, "{out:?}");
+        assert_eq!(shown["data"]["messages"][0]["text"], expected);
+    };
+    check("old file");
+    let store = ArcStore::open_bundle(&root).unwrap();
+    check("old file");
+
+    save_session(
+        &root,
+        "foo_bar-2595d08a",
+        &[Message::user_text("other file")],
+        JUN_2026,
+    );
+    write(
+        &root,
+        "state/session-ids/foo_bar-2595d08a.json",
+        r#"{"session_id":"foo.bar"}"#,
+    );
+    let (out, v) = call_json(&["sessions", "--show", id, "--bundle", b]);
+    assert_eq!(out.exit, EXIT_ERROR, "{v}");
+    assert_eq!(v["error"]["code"], "history_unreadable");
+    let (out, v) = call_json(&["sessions", "--bundle", b]);
+    assert_eq!(out.exit, EXIT_ERROR, "{v}");
+    assert_eq!(v["error"]["code"], "history_unreadable");
+
+    let body = serde_json::to_string(&[Message::assistant_text("stored")]).unwrap();
+    store
+        .put_session_history_blob_cas(id, &body, 0)
+        .unwrap()
+        .unwrap();
+    check("stored");
+    write(&root, "state/outside.history.json", &body);
+    let (_, v) = call_json(&["sessions", "--show", "../outside", "--bundle", b]);
+    assert_eq!(v["error"]["code"], "session_not_found");
+}
+
+#[test]
+fn sessions_restore_checks_membership_without_reading_an_unrelated_broken_history() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = bundle(dir.path());
+    let store = ArcStore::open_bundle(&root).unwrap();
+    for (id, body) in [("empty", "[]"), ("broken", "[{}]")] {
+        store
+            .put_session_history_blob_cas(id, body, 0)
+            .unwrap()
+            .unwrap();
+    }
+    let show =
+        |id: &str| call_json(&["sessions", "--show", id, "--bundle", root.to_str().unwrap()]);
+    let (out, v) = show("empty");
+    assert_eq!(out.exit, EXIT_DONE, "{v}");
+    assert_eq!(v["data"]["message_count"], 0);
+    let (out, v) = show("empti");
+    assert_eq!(out.exit, EXIT_ERROR, "{v}");
+    assert_eq!(v["error"]["code"], "session_not_found");
+    assert!(v["error"]["fix"].as_str().unwrap().contains("--show empty"));
+    assert_eq!(show("broken").0.exit, EXIT_ERROR);
+}
+
+#[test]
+fn sessions_restore_checks_legacy_prefixes_without_promoting_or_rewriting_them() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = bundle(dir.path());
+    let store = ArcStore::open_bundle(&root).unwrap();
+    let conn = rusqlite::Connection::open(store.path()).unwrap();
+    let history = coffee_chat();
+    conn.execute(
+        "INSERT INTO runtime_blobs (key, body, authoritative) VALUES ('session_history:old', ?1, 0)",
+        [serde_json::to_string(&history[..1]).unwrap()],
+    )
+    .unwrap();
+    let saved = || {
+        store
+            .session_history_blob_with_generation("old")
+            .unwrap()
+            .unwrap()
+    };
+    let initial = saved();
+    let args = ["sessions", "--bundle", root.to_str().unwrap()];
+    save_session(&root, "old", &history, JAN_2026);
+    let (_, v) = call_json(&args);
+    assert_eq!(v["data"]["sessions"][0]["message_count"], 2);
+    assert_eq!(saved(), initial);
+    let (_, shown) = call_json(&[
+        "sessions",
+        "--show",
+        "old",
+        "--bundle",
+        root.to_str().unwrap(),
+    ]);
+    assert_eq!(shown["data"]["message_count"], 2);
+    assert_eq!(saved(), initial, "--show promoted the legacy history");
+
+    save_session(&root, "old", &[Message::user_text("different")], JUN_2026);
+    let (out, v) = call_json(&args);
+    assert_eq!(out.exit, EXIT_ERROR, "{v}");
+    assert_eq!(saved(), initial);
+}
+
+#[test]
+fn sessions_restore_compares_an_unreconciled_row_with_the_actual_dotted_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = bundle(dir.path());
+    let b = root.to_str().unwrap();
+    let store = ArcStore::open_bundle(&root).unwrap();
+    let conn = rusqlite::Connection::open(store.path()).unwrap();
+    let history = coffee_chat();
+    conn.execute(
+        "INSERT INTO runtime_blobs (key, body, authoritative) VALUES ('session_history:foo.bar', ?1, 0)",
+        [serde_json::to_string(&history[..1]).unwrap()],
+    )
+    .unwrap();
+    let saved = || {
+        store
+            .session_history_blob_with_generation("foo.bar")
+            .unwrap()
+            .unwrap()
+    };
+    let initial = saved();
+    let list = ["sessions", "--bundle", b];
+    let show = ["sessions", "--show", "foo.bar", "--bundle", b];
+    save_session(&root, "foo.bar", &history, JAN_2026);
+    let (_, listed) = call_json(&list);
+    assert_eq!(ids(&listed["data"]["sessions"]), ["foo.bar"]);
+    assert_eq!(listed["data"]["sessions"][0]["message_count"], 2);
+    let (_, shown) = call_json(&show);
+    assert_eq!(shown["data"]["message_count"], 2);
+    assert_eq!(
+        shown["data"]["messages"][1]["text"],
+        listed["data"]["sessions"][0]["last_message"]
+    );
+    assert_eq!(saved(), initial);
+
+    save_session(
+        &root,
+        "foo.bar",
+        &[Message::user_text("divergent")],
+        JUN_2026,
+    );
+    for args in [list.as_slice(), show.as_slice()] {
+        let (out, v) = call_json(args);
+        assert_eq!(out.exit, EXIT_ERROR, "{v}");
+        assert_eq!(v["error"]["code"], "history_unreadable");
+        assert!(
+            v["error"]["problem"]
+                .as_str()
+                .unwrap()
+                .contains("divergent legacy")
+        );
+    }
+    assert_eq!(saved(), initial);
+    assert!(
+        !root
+            .join("state/sessions/foo_bar-2595d08a.history.json")
+            .exists()
+    );
+}
+
+#[test]
+fn sessions_restore_reports_an_unreadable_store_instead_of_an_empty_list() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = bundle(dir.path());
+    write(&root, "state/ouro.db", "not a database");
+    let (out, v) = call_json(&["sessions", "--bundle", root.to_str().unwrap()]);
+    assert_eq!(out.exit, EXIT_ERROR, "{v}");
+    assert_eq!(v["error"]["code"], "arc_store_error");
+    let fix = v["error"]["fix"].as_str().unwrap();
+    assert!(
+        fix.contains("ouro.db") && !fix.contains("move aside"),
+        "{fix}"
+    );
+    save_session(
+        &root,
+        "mirror",
+        &[Message::user_text("PRIVATE_MIRROR").with_id("turn:x")],
+        JAN_2026,
+    );
+    let (out, v) = call_json(&["sessions", "--bundle", root.to_str().unwrap()]);
+    assert_eq!(out.exit, EXIT_ERROR, "{v}");
+    assert!(!out.stdout.contains("PRIVATE_MIRROR"));
+}
+
+#[test]
+#[ignore = "measures a large synthetic store separately from the fast regression tests"]
+fn sessions_restore_measures_a_limited_list_at_the_reported_size() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = bundle(dir.path());
+    let store = ArcStore::open_bundle(&root).unwrap();
+    // #3605 had 750 histories and showed 96 messages in one. Size the text for
+    // roughly the 160 MB of stored history reported in #3604.
+    let mut history = vec![Message::user_text("x".repeat(2048)); 96];
+    let mut bytes = 0;
+    for i in 0..750 {
+        let id = format!("chat-{i:03}");
+        history[95] = Message::assistant_text(format!("latest in {id}"));
+        let body = serde_json::to_string(&history).unwrap();
+        bytes += body.len();
+        store
+            .put_session_history_blob_cas(&id, &body, 0)
+            .unwrap()
+            .unwrap();
+    }
+    let event = InboundEvent {
+        idempotency_key: "newest",
+        transport: "cli",
+        payload: &json!({"session": "chat-523", "message": "hello"}),
+    };
+    store.record_inbound(&event, JUN_2026 * 1000).unwrap();
+    let start = std::time::Instant::now();
+    let (out, v) = call_json(&[
+        "sessions",
+        "--limit",
+        "1",
+        "--bundle",
+        root.to_str().unwrap(),
+    ]);
+    eprintln!("{bytes} history bytes, listing took {:?}", start.elapsed());
+    assert_eq!(out.exit, EXIT_DONE, "{out:?}");
+    assert_eq!(v["data"]["session_count"], 750);
+    assert_eq!(v["data"]["more"], true);
+    assert_eq!(ids(&v["data"]["sessions"]), ["chat-523"]);
+    assert_eq!(v["data"]["sessions"][0]["message_count"], 96);
+    assert_eq!(
+        v["data"]["sessions"][0]["last_message"],
+        "latest in chat-523"
+    );
+    assert!(!root.join("state/sessions").exists());
 }
 
 #[test]

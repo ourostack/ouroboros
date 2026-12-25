@@ -81,7 +81,8 @@ pub use query::{
     inspect_db_stats, query_readonly_sql, query_readonly_table, resolve_queryable_table,
 };
 pub use runtime::{
-    FencedHistoryCommit, NoticeDecision, NoticePolicy, OutboundHistoryCommit, StoredSessionHistory,
+    FencedHistoryCommit, NoticeDecision, NoticePolicy, OutboundHistoryCommit, SessionHistoryTail,
+    StoredSessionHistory,
 };
 pub use schedule::{
     ClaimedScheduledTask, CronExpr, HabitDue, HabitReceipt, ScheduleExpr, ScheduledTask,

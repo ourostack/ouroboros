@@ -43,6 +43,14 @@ pub struct StoredSessionHistory {
     pub authoritative: bool,
 }
 
+/// A candidate preview. The reader must check the message ids against the refusal journal
+/// before it can use either the count or the last message.
+pub struct SessionHistoryTail {
+    pub count: usize,
+    pub last: Option<ouro_core::Message>,
+    pub ids: Vec<String>,
+}
+
 /// Outcome of an ownership-fenced, expected-generation CAS session history commit.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FencedHistoryCommit {
@@ -565,6 +573,59 @@ impl ArcStore {
                 params![key],
                 |r| r.get(0),
             )?)
+        })
+    }
+
+    /// Only an authoritative row can be read without checking the original history file.
+    pub fn has_authoritative_session_history(&self, session_id: &str) -> Result<bool> {
+        let key = session_history_blob_key(session_id);
+        self.read_transaction(|tx| {
+            Ok(tx.conn().query_row(
+                "SELECT EXISTS (SELECT 1 FROM runtime_blobs WHERE key = ?1 AND authoritative = 1)",
+                params![key],
+                |r| r.get(0),
+            )?)
+        })
+    }
+
+    /// The count and last message of an authoritative history, without loading earlier
+    /// messages. Legacy rows and histories containing removals need a full read.
+    pub fn session_history_tail(&self, session_id: &str) -> Result<Option<SessionHistoryTail>> {
+        let key = session_history_blob_key(session_id);
+        self.read_transaction(|tx| {
+            let mut stmt = tx.conn().prepare_cached(
+                "SELECT json_type(body), json_array_length(body), body -> '$[#-1]',
+                        (SELECT json_group_array(m.value ->> '$.id')
+                                FILTER (WHERE m.value ->> '$.id' IS NOT NULL)
+                         FROM json_each(body) m HAVING count(m.value ->> '$.removed') = 0)
+                 FROM runtime_blobs WHERE key = ?1 AND authoritative = 1 AND generation > 0",
+            )?;
+            let mut rows = stmt.query([&key])?;
+            let Some(row) = rows.next()? else {
+                return Ok(None);
+            };
+            let corrupt = |detail| ArcError::CorruptRow {
+                table: "runtime_blobs".into(),
+                id: key.clone(),
+                detail,
+            };
+            if row.get::<_, String>(0)? != "array" {
+                return Err(corrupt("expected a history array".into()));
+            }
+            let Some(ids) = row.get::<_, Option<String>>(3)? else {
+                return Ok(None);
+            };
+            let last = row.get::<_, Option<String>>(2)?;
+            let message = last
+                .as_deref()
+                .map(serde_json::from_str)
+                .transpose()
+                .map_err(|e| corrupt(e.to_string()))?;
+            Ok(Some(SessionHistoryTail {
+                count: row.get(1)?,
+                last: message,
+                ids: serde_json::from_str(&ids).map_err(|e| corrupt(e.to_string()))?,
+            }))
         })
     }
 

@@ -20,7 +20,26 @@ const OUTCOME_UNKNOWN: &str = "interrupted: this call was running when the turn 
      it again.";
 
 const MARK: &str = "turn:";
+const NOTE_MARK: &str = "note:";
 pub(crate) const REFUSED: &str = "model refused the turn";
+
+/// A refusal can hide a whole span, including messages with no id. Use the full projection
+/// for affected histories and for notes, which have independent receipt rules.
+pub(crate) fn needs_projection(store: &ArcStore, ids: &[String]) -> ouro_arc::Result<bool> {
+    if ids.iter().any(|id| id.starts_with(NOTE_MARK)) {
+        return Ok(true);
+    }
+    let keys: Vec<_> = ids.iter().filter_map(|id| id.strip_prefix(MARK)).collect();
+    Ok(!store.refused_keys(&keys)?.is_empty())
+}
+
+pub(crate) fn needs_journal(message: &Message) -> bool {
+    turn_key(message).is_some()
+        || message
+            .id
+            .as_deref()
+            .is_some_and(|id| id.starts_with(NOTE_MARK))
+}
 
 /// Checkpoints can predate the refusal. Project the journal's decision on every read,
 /// rather than relying on a second, fallible history write. A later attempt may follow
@@ -34,7 +53,7 @@ pub(crate) fn hide_refused(store: &ArcStore, history: &mut [Message]) -> ouro_ar
             hidden = refused.contains(key);
         }
         let suppress = match message.id.as_deref() {
-            Some(id) if id.starts_with("note:") => store.refused_steer_read(id)?.is_some(),
+            Some(id) if id.starts_with(NOTE_MARK) => store.refused_steer_read(id)?.is_some(),
             _ => hidden && !message.proactive_outbound,
         };
         if suppress {
