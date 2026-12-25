@@ -2,9 +2,9 @@
 //! and in-process sub-agents.
 //!
 //! Each step sends history to the model and runs the tool calls it asks for. Consecutive
-//! read-only calls run at the same time; every other call runs alone. Results always land in
-//! history in the order the model asked for them. A host steers a running turn through its
-//! [`CancelToken`] and watches it through a [`TurnObserver`].
+//! read-only calls run at the same time; every other call runs alone. Results land in
+//! history in the order the calls ran: as the model asked for them, with `rest` last. A host
+//! steers a running turn through its [`CancelToken`] and watches it through a [`TurnObserver`].
 
 use crate::breaker::{BreakReason, BreakerConfig, LoopBreaker};
 use crate::exec::{
@@ -5626,13 +5626,14 @@ fn completed_assistant_reply_for(
     })
 }
 
+/// The calls in `msg`, in the order they run: `rest` ends the turn, so it goes last.
 fn message_tool_calls(msg: &Message) -> Result<Vec<ToolCall>, TurnError> {
     if msg.role != Role::Assistant || !msg.has_tool_use() {
         return Err(TurnError::NotResumable(
             "history does not end in tool calls".into(),
         ));
     }
-    Ok(msg
+    let mut calls: Vec<ToolCall> = msg
         .tool_uses()
         .into_iter()
         .map(|(id, name, input)| ToolCall {
@@ -5640,7 +5641,9 @@ fn message_tool_calls(msg: &Message) -> Result<Vec<ToolCall>, TurnError> {
             name: name.into(),
             input: input.clone(),
         })
-        .collect())
+        .collect();
+    calls.sort_by_key(|call| call.name == "rest");
+    Ok(calls)
 }
 
 fn pending_calls(history: &[Message]) -> Result<Vec<ToolCall>, TurnError> {
@@ -6043,15 +6046,7 @@ fn drive(
                 serde_json::json!({"reason":"NO_REPLY"}),
             ));
         }
-        let calls: Vec<ToolCall> = message
-            .tool_uses()
-            .into_iter()
-            .map(|(id, name, input)| ToolCall {
-                id: id.into(),
-                name: name.into(),
-                input: input.clone(),
-            })
-            .collect();
+        let calls = message_tool_calls(&message).unwrap_or_default();
         if calls.is_empty() {
             // Explicit refusals have already ended the turn in the stream collector.
             let blank =
@@ -6134,25 +6129,6 @@ fn drive(
         }
         let said = continuing || !silent && !text.trim().is_empty();
         history.push(message);
-        if can_rest && calls.len() > 1 && calls.iter().any(|c| c.name == "rest") {
-            let mut results = vec![];
-            skipped(
-                &calls,
-                0,
-                &mut results,
-                "call rest alone to end the turn, or omit it to keep working",
-            );
-            results.extend(go_on(&calls));
-            history.push(Message::user(results));
-            commit_step(
-                history,
-                dctx.observer,
-                dctx.commit_history,
-                dctx.ownership_fence,
-            )?;
-            dctx.observer.step_end(said);
-            continue;
-        }
         if let Some(w) = &cfg.waiting
             && w.streams
             && dctx.observer.on_delta.is_some()
@@ -6272,10 +6248,10 @@ pub fn finished_reply(turn: &[Message]) -> Option<String> {
     let last = said.next()?;
     if last.role == Role::User {
         let calls = said.next()?.tool_uses();
-        let rested = matches!(calls[..], [(id, "rest", _)] if last.content.iter().any(|b| {
+        let rested = last.content.iter().any(|b| {
             matches!(b, ContentBlock::ToolResult { tool_use_id, is_error: false, .. }
-                if tool_use_id == id)
-        }));
+                if calls.iter().any(|(id, name, _)| *name == "rest" && tool_use_id == id))
+        });
         return rested.then(|| crate::SILENT_REPLY.into());
     }
     if last.has_tool_use() {
@@ -6376,6 +6352,11 @@ fn go_on(calls: &[ToolCall]) -> Option<ContentBlock> {
     let cut = calls.iter().any(|c| cut_off_call(&c.input).is_some());
     cut.then(|| ContentBlock::text(CUT_CALL_PROMPT))
 }
+
+/// Why a `rest` beside other calls didn't end the turn: there is something the agent hasn't seen.
+const NOT_RESTED: &str = "a call beside this one failed or waited for an approval, or a message came \
+                          while they ran, so the turn goes on and you can read it. Call rest again \
+                          to end it";
 
 fn skip(call: &ToolCall, why: &str) -> ContentBlock {
     let why = cut_off_call(&call.input).unwrap_or_else(|| format!("skipped: {why}"));
@@ -6622,7 +6603,7 @@ struct CallStep {
     forced_disposition: Option<ApprovalDisposition>,
 }
 
-/// Executes one assistant message's tool calls and returns their results in call order.
+/// Executes one assistant message's tool calls and returns their results in the order they ran.
 ///
 /// Hooks and policy run for each call in order. Consecutive read-only calls run together, up
 /// to `max_parallel_reads` at a time; every other call runs alone. `forced` carries the
@@ -6657,6 +6638,8 @@ fn process_calls(
             .is_none_or(|d| d.effect == Effect::Read)
     };
     let width = cfg.max_parallel_reads.max(1);
+    let is_rest = |call: &ToolCall| cfg.rest_enabled && call.name == "rest";
+    let waited = forced.is_some();
     let mut forced_disposition: Option<ApprovalDisposition> = None;
     let mut i = start;
     while i < calls.len() {
@@ -6682,6 +6665,15 @@ fn process_calls(
                 forced_disposition,
             };
         }
+        let failed =
+            |b: &ContentBlock| matches!(b, ContentBlock::ToolResult { is_error: true, .. });
+        let unread = waited
+            || results.iter().any(failed)
+            || !results.is_empty() && deps.cancel.has_steering();
+        if is_rest(&calls[i]) && forced.is_none() && unread {
+            skipped(calls, i, &mut results, NOT_RESTED);
+            break;
+        }
         let mut group: Vec<Prepared> = Vec::new();
         let mut approval: Option<ToolCall> = None;
         let mut group_forced: Option<bool> = None;
@@ -6699,7 +6691,8 @@ fn process_calls(
             });
         } else if is_read(&calls[i].name) {
             while let Some(next) = calls.get(i + group.len()) {
-                if group.len() >= width || !is_read(&next.name) {
+                let alone = is_rest(next) && !group.is_empty();
+                if group.len() >= width || !is_read(&next.name) || alone {
                     break;
                 }
                 match preflight(deps, cfg, &descriptors, next) {
@@ -6778,11 +6771,8 @@ fn process_calls(
             let raw_executor_failed = out.is_error;
             let content = settle(deps, cfg, &member.call, out, &member.context, &mut results);
             // Redacting the receipt in a post hook doesn't undo a successful rest or tapback.
-            if cfg.rest_enabled
-                && calls.len() == 1
-                && member.call.name == "rest"
-                && !raw_executor_failed
-            {
+            if is_rest(&member.call) && !raw_executor_failed {
+                skipped(calls, i + 1, &mut results, "the turn already rested");
                 return CallStep {
                     step: Step::Rested(results),
                     forced_disposition,
