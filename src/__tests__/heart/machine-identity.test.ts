@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 import * as fs from "fs"
 import * as os from "os"
 import * as path from "path"
+import { openDatabase } from "../../heart/sqlite"
 
 const mockEmitNervesEvent = vi.fn()
 vi.mock("../../nerves/runtime", () => ({
@@ -122,6 +123,63 @@ describe("machine identity", () => {
     })
     expect(loaded.machineId).toBe("machine_first")
     expect(readMachineIdentity(homeDir)?.machineId).toBe("machine_first")
+  })
+
+  it.each([
+    ["an ID-less record", {}],
+    ["an alias update", { machineId: "machine_first", hostnameAliases: ["old-host"] }],
+  ])("rereads %s after another writer has repaired it", (_, stale) => {
+    emitTestEvent("machine identity concurrent repair")
+    const file = putIdentity(stale)
+    const snapshot = fs.readFileSync(file, "utf8")
+    const winner = {
+      schemaVersion: 1, machineId: "machine_first", hostnameAliases: ["old-host", "first-host"],
+      createdAt: "2026-04-12T17:40:00.000Z", updatedAt: "2026-04-12T17:45:00.000Z",
+    }
+    vi.mocked(fs.readFileSync).mockImplementationOnce(() => {
+      putIdentity(winner)
+      return snapshot
+    })
+    const loaded = loadOrCreateMachineIdentity({
+      homeDir, hostname: () => "second-host", randomId: () => "machine_second",
+      now: () => new Date("2026-04-12T18:00:00.000Z"),
+    })
+    expect(loaded).toEqual({
+      ...winner, hostnameAliases: ["old-host", "first-host", "second-host"], updatedAt: "2026-04-12T18:00:00.000Z",
+    })
+    expect(readMachineIdentity(homeDir)).toEqual(loaded)
+  })
+
+  it("excludes a second repair until the new ID has been published", () => {
+    emitTestEvent("machine identity repair coordination")
+    const file = putIdentity({})
+    const other = openDatabase(`${file}.lock`, { timeout: 0 })
+    try {
+      const loaded = loadOrCreateMachineIdentity({
+        homeDir, hostname: () => "unit-host",
+        randomId: () => {
+          expect(() => other.exec("BEGIN IMMEDIATE")).toThrow(/locked/)
+          return "machine_winner"
+        },
+      })
+      other.exec("BEGIN IMMEDIATE")
+      expect(readMachineIdentity(homeDir)?.machineId).toBe(loaded.machineId)
+    } finally {
+      other.close()
+    }
+  })
+
+  it("leaves a completed repair alone when the other writer already added this host", () => {
+    emitTestEvent("machine identity repair already complete")
+    const file = putIdentity({
+      schemaVersion: 1, machineId: "machine_first", hostnameAliases: ["unit-host"],
+      createdAt: "2026-04-12T17:40:00.000Z", updatedAt: "2026-04-12T17:45:00.000Z",
+    })
+    fs.utimesSync(file, 1, 1)
+    vi.mocked(fs.readFileSync).mockReturnValueOnce("{}")
+    const loaded = loadOrCreateMachineIdentity({ homeDir, hostname: () => "unit-host" })
+    expect(loaded.machineId).toBe("machine_first")
+    expect(fs.statSync(file).mtimeMs).toBe(1000)
   })
 
   it("reports a failed first write without leaving a partial machine file", () => {

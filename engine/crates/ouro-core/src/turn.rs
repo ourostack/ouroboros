@@ -286,7 +286,7 @@ pub type PidLiveness<'a> = &'a dyn Fn(u32) -> bool;
 
 /// This machine's stable id, from `~/.ouro-cli/machine.json`; never writes it.
 pub fn read_local_machine_id() -> Option<String> {
-    read_machine_id(&machine_file()?).ok()
+    read_machine_id(&machine_file()?).ok().flatten()
 }
 
 /// The hostname this machine had when it got that id: a network can rename a Mac for a while.
@@ -307,12 +307,14 @@ fn local_machine_id_at(
     rng: &dyn Rng,
     now: jiff::Timestamp,
 ) -> std::io::Result<String> {
-    use std::io::{ErrorKind, Write};
+    use std::io::{Error, ErrorKind, Write};
 
-    match read_machine_id(path) {
-        Err(e) if e.kind() == ErrorKind::NotFound => {}
-        result => return result,
-    }
+    let missing = match read_machine_id(path) {
+        Ok(Some(id)) => return Ok(id),
+        Ok(None) => false,
+        Err(e) if e.kind() == ErrorKind::NotFound => true,
+        Err(e) => return Err(e),
+    };
     let dir = path.parent().ok_or(ErrorKind::InvalidInput)?;
     std::fs::create_dir_all(dir)?;
     let id = format!("machine_{}", random_hex(rng, 16));
@@ -324,11 +326,25 @@ fn local_machine_id_at(
     let mut pending = tempfile::NamedTempFile::new_in(dir)?;
     writeln!(pending, "{file:#}")?;
     pending.as_file().sync_all()?;
-    match pending.persist_noclobber(path) {
-        Ok(_) => Ok(id),
-        Err(e) if e.error.kind() == ErrorKind::AlreadyExists => read_machine_id(path),
-        Err(e) => Err(e.error),
+    if missing {
+        match pending.persist_noclobber(path) {
+            Ok(_) => return Ok(id),
+            Err(e) if e.error.kind() == ErrorKind::AlreadyExists => pending = e.file,
+            Err(e) => return Err(e.error),
+        }
     }
+    // As in src/heart/machine-identity.ts, serialize repairs, then reread before replacing.
+    // The transaction only holds the lock. The identity lives solely in machine.json.
+    let mut lock =
+        rusqlite::Connection::open(path.with_added_extension("lock")).map_err(Error::other)?;
+    let _guard = lock
+        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+        .map_err(Error::other)?;
+    if let Some(winner) = read_machine_id(path)? {
+        return Ok(winner);
+    }
+    pending.persist(path).map_err(|e| e.error)?;
+    Ok(id)
 }
 
 fn machine_file() -> Option<std::path::PathBuf> {
@@ -340,20 +356,20 @@ fn read_machine_file(path: &std::path::Path) -> std::io::Result<serde_json::Valu
     serde_json::from_slice(&std::fs::read(path)?).map_err(Into::into)
 }
 
-fn read_machine_id(path: &std::path::Path) -> std::io::Result<String> {
+fn read_machine_id(path: &std::path::Path) -> std::io::Result<Option<String>> {
     let file = read_machine_file(path)?;
-    ["machineId", "machine_id"]
+    if !file.is_object() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "machine.json is not an object",
+        ));
+    }
+    Ok(["machineId", "machine_id"]
         .into_iter()
         .filter_map(|key| file[key].as_str())
         .map(str::trim)
         .find(|id| !id.is_empty())
-        .map(String::from)
-        .ok_or_else(|| {
-            std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                "machine.json has no machine ID",
-            )
-        })
+        .map(String::from))
 }
 
 /// Returns a stable host identifier for the current machine, cached for the life of the process.
@@ -6884,22 +6900,53 @@ mod machine_identity_tests {
     }
 
     #[test]
-    fn keeps_an_id_published_while_preparing_the_first_write() {
+    fn creates_an_id_for_an_empty_object_but_does_not_replace_unreadable_json() {
         let home = tempfile::tempdir().unwrap();
         let path = home.path().join("machine.json");
-        let winner = r#"{"machineId":"machine_first"}"#;
-        let id = local_machine_id_at(
-            &path,
-            || {
-                fs::write(&path, winner).unwrap();
-                "unit-host"
-            },
-            &crate::SeqRng::default(),
-            "2026-04-12T17:40:00.123Z".parse().unwrap(),
-        )
-        .unwrap();
-        assert_eq!(id, "machine_first");
-        assert_eq!(fs::read_to_string(path).unwrap(), winner);
+        fs::write(&path, "{}").unwrap();
+        let id = first_use(&path).unwrap();
+        assert_eq!(id, "machine_000102030405060708090a0b0c0d0e0f");
+        assert_eq!(read_machine_file(&path).unwrap()["machineId"], id);
+        fs::write(&path, r#"{"machineId":"unfinished"#).unwrap();
+        assert!(first_use(&path).is_err());
+        assert_eq!(
+            fs::read_to_string(&path).unwrap(),
+            r#"{"machineId":"unfinished"#
+        );
+    }
+
+    #[test]
+    fn fails_an_uncoordinated_repair_without_changing_the_file() {
+        let home = tempfile::tempdir().unwrap();
+        let path = home.path().join("machine.json");
+        fs::write(&path, "{}").unwrap();
+        fs::create_dir(home.path().join("machine.json.lock")).unwrap();
+        assert!(first_use(&path).is_err());
+        assert_eq!(fs::read_to_string(path).unwrap(), "{}");
+    }
+
+    #[test]
+    fn keeps_an_id_published_while_preparing_creation_or_repair() {
+        for initial in [None, Some("{}")] {
+            let home = tempfile::tempdir().unwrap();
+            let path = home.path().join("machine.json");
+            if let Some(record) = initial {
+                fs::write(&path, record).unwrap();
+            }
+            let winner = r#"{"machineId":"machine_first","hostnameAliases":["first-host"]}"#;
+            let id = local_machine_id_at(
+                &path,
+                || {
+                    fs::write(&path, winner).unwrap();
+                    "unit-host"
+                },
+                &crate::SeqRng::default(),
+                "2026-04-12T17:40:00.123Z".parse().unwrap(),
+            )
+            .unwrap();
+            assert_eq!(id, "machine_first");
+            assert_eq!(fs::read_to_string(path).unwrap(), winner);
+        }
     }
 
     #[test]
