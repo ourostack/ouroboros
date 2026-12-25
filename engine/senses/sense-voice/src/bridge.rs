@@ -30,6 +30,7 @@ use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tungstenite::client::IntoClientRequest;
+use tungstenite::handshake::HandshakeError;
 use tungstenite::http::HeaderValue;
 use tungstenite::protocol::WebSocketConfig;
 use tungstenite::{Message, WebSocket};
@@ -48,7 +49,7 @@ const MAX_MODEL_FRAME: usize = 16 * 1024 * 1024;
 /// 20 ms of 8 kHz mu-law: the frame size Twilio plays.
 const TWILIO_FRAME_BYTES: usize = 160;
 
-/// Everything the media plane needs to reach Twilio and OpenAI.
+/// Everything the media plane needs to reach Twilio and the model, on OpenAI or Azure OpenAI.
 #[derive(Debug, Clone)]
 pub struct BridgeConfig {
     pub twilio_account_sid: String,
@@ -61,6 +62,8 @@ pub struct BridgeConfig {
     pub twilio_api_base: String,
     /// `https://api.openai.com`; `http://` here means a plain `ws://` Realtime socket.
     pub openai_api_base: String,
+    /// Azure OpenAI: the models are the names of its deployments, and the key goes in `api-key`.
+    pub azure: bool,
     pub reconnect: ReconnectConfig,
 }
 
@@ -75,17 +78,54 @@ impl BridgeConfig {
             transcription_model: DEFAULT_TRANSCRIPTION_MODEL.into(),
             twilio_api_base: TWILIO_API_BASE.into(),
             openai_api_base: OPENAI_API_BASE.into(),
+            azure: false,
             reconnect: ReconnectConfig::default(),
         }
     }
 
+    /// Talks to the Azure OpenAI resource at `endpoint` instead of OpenAI.
+    pub fn on_azure(&mut self, endpoint: &str) {
+        self.azure = true;
+        self.openai_api_base = format!("{}/openai", endpoint.trim().trim_end_matches('/'));
+    }
+
+    fn api(&self, path: &str) -> String {
+        format!("{}/v1/{path}", self.openai_api_base.trim_end_matches('/'))
+    }
+
+    /// The header the key goes in. Azure answers a Bearer key with a redirect that has the key in
+    /// its address, so it never gets one.
+    fn auth(&self) -> (&'static str, String) {
+        match self.azure {
+            true => ("api-key", self.openai_api_key.clone()),
+            false => ("Authorization", format!("Bearer {}", self.openai_api_key)),
+        }
+    }
+
+    /// The service refusing, or failing, to use `model` with this key.
+    fn turned_down(&self, model: &str, status: u16) -> CredentialProblem {
+        let (service, what) = match (self.azure, status) {
+            (false, _) => (
+                "OpenAI",
+                format!("the OpenAI API key's access to model {model}"),
+            ),
+            (true, 401 | 403) => ("Azure OpenAI", "the API key".into()),
+            (true, 400 | 404) => (
+                "Azure OpenAI",
+                format!("`{model}`, which is not a deployment there that can do this"),
+            ),
+            (true, _) => ("Azure OpenAI", format!("the deployment `{model}`")),
+        };
+        turned_down(service, &what, status)
+    }
+
     /// The Realtime websocket URL for this model.
     pub fn realtime_url(&self) -> String {
-        let base = self.openai_api_base.trim_end_matches('/');
-        let ws = base
+        let url = self.api("realtime");
+        let ws = url
             .replacen("https://", "wss://", 1)
             .replacen("http://", "ws://", 1);
-        format!("{ws}/v1/realtime?model={}", self.realtime_model)
+        format!("{ws}?model={}", self.realtime_model)
     }
 }
 
@@ -98,41 +138,72 @@ pub enum CredentialProblem {
     Unreachable(String),
 }
 
-/// Checks the Twilio account and auth token, and that the OpenAI key can use the Realtime
-/// model, before the sense says it can take calls.
-pub fn verify_credentials(cfg: &BridgeConfig) -> Result<(), CredentialProblem> {
-    check(
-        ureq::get(&twilio_url(cfg, ".json")).set("Authorization", &twilio_basic_auth(cfg)),
-        "Twilio",
-        "the Twilio account SID and auth token",
-    )?;
-    let model = format!(
-        "{}/v1/models/{}",
-        cfg.openai_api_base.trim_end_matches('/'),
-        cfg.realtime_model
-    );
-    check(
-        ureq::get(&model).set("Authorization", &format!("Bearer {}", cfg.openai_api_key)),
-        "OpenAI",
-        &format!(
-            "the OpenAI API key's access to model {}",
-            cfg.realtime_model
-        ),
-    )
+impl From<String> for CredentialProblem {
+    fn from(why: String) -> Self {
+        Self::Unreachable(why)
+    }
 }
 
-fn check(req: ureq::Request, service: &str, what: &str) -> Result<(), CredentialProblem> {
-    match req.timeout(REST_TIMEOUT).call() {
+impl std::fmt::Display for CredentialProblem {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let (Self::Rejected(why) | Self::Unreachable(why)) = self;
+        f.write_str(why)
+    }
+}
+
+/// Checks the Twilio account and auth token, and that the key can use the models, before the
+/// sense says it can take calls. Azure's list of models doesn't say what is deployed, so there it
+/// opens a call's session, and asks for a transcript without giving any audio.
+pub fn verify_credentials(cfg: &BridgeConfig) -> Result<(), CredentialProblem> {
+    let twilio = ureq::get(&twilio_url(cfg, ".json"))
+        .set("Authorization", &twilio_basic_auth(cfg))
+        .timeout(REST_TIMEOUT);
+    check(twilio.call(), "Twilio", |status| {
+        turned_down("Twilio", "the Twilio account SID and auth token", status)
+    })?;
+    let (header, key) = cfg.auth();
+    if !cfg.azure {
+        let model = ureq::get(&cfg.api(&format!("models/{}", cfg.realtime_model)))
+            .set(header, &key)
+            .timeout(REST_TIMEOUT);
+        return check(model.call(), "OpenAI", |status| {
+            cfg.turned_down(&cfg.realtime_model, status)
+        });
+    }
+    open_session(cfg)?;
+    let transcript = ureq::post(&cfg.api("audio/transcriptions"))
+        .set(header, &key)
+        .set("Content-Type", "application/json")
+        .timeout(REST_TIMEOUT)
+        .send_string(&json!({"model": cfg.transcription_model}).to_string());
+    match transcript {
+        // Only the audio is missing.
+        Err(ureq::Error::Status(400, _)) => Ok(()),
+        other => check(other, "Azure OpenAI", |status| {
+            cfg.turned_down(&cfg.transcription_model, status)
+        }),
+    }
+}
+
+fn check(
+    answer: Result<ureq::Response, ureq::Error>,
+    service: &str,
+    turned_down: impl Fn(u16) -> CredentialProblem,
+) -> Result<(), CredentialProblem> {
+    match answer {
         Ok(_) => Ok(()),
-        Err(ureq::Error::Status(status, _)) if status < 500 => Err(CredentialProblem::Rejected(
-            format!("{service} rejected {what} (HTTP {status})"),
-        )),
-        Err(ureq::Error::Status(status, _)) => Err(CredentialProblem::Unreachable(format!(
-            "{service} answered HTTP {status} while checking {what}"
-        ))),
-        Err(e) => Err(CredentialProblem::Unreachable(format!(
-            "could not reach {service} to check {what}: {e}"
-        ))),
+        Err(ureq::Error::Status(status, _)) => Err(turned_down(status)),
+        Err(e) => Err(format!("could not reach {service}: {e}").into()),
+    }
+}
+
+/// `service` answered `status` when asked to take `what`. Too many requests is over by
+/// itself, as an outage is.
+fn turned_down(service: &str, what: &str, status: u16) -> CredentialProblem {
+    if status < 500 && status != 429 {
+        CredentialProblem::Rejected(format!("{service} rejected {what} (HTTP {status})"))
+    } else {
+        format!("{service} answered HTTP {status} when asked for {what}").into()
     }
 }
 
@@ -262,7 +333,7 @@ impl CallControlSink for TwilioRealtimeBridge {
         let ws = open_session(&self.inner.cfg).map_err(|e| {
             RpcError::new(
                 code::RETRYABLE,
-                format!("could not open the OpenAI Realtime session: {e}"),
+                format!("could not open the Realtime session: {e}"),
             )
         })?;
         let (to_model, from_sense) = mpsc::channel();
@@ -521,7 +592,7 @@ fn caller_id(cfg: &BridgeConfig, answer_url: &str) -> Result<String, RpcError> {
         })
 }
 
-/// The model socket: plain for a local `ws://` peer, TLS for OpenAI.
+/// The model socket: plain for a local `ws://` peer, TLS for the real ones.
 pub(crate) enum ModelStream {
     Plain(TcpStream),
     Tls(Box<rustls::StreamOwned<rustls::ClientConnection, TcpStream>>),
@@ -564,16 +635,18 @@ impl Write for ModelStream {
 type ModelSocket = WebSocket<ModelStream>;
 
 /// Connects to the Realtime model and configures the call's session.
-fn open_session(cfg: &BridgeConfig) -> Result<ModelSocket, String> {
+fn open_session(cfg: &BridgeConfig) -> Result<ModelSocket, CredentialProblem> {
     let url_text = cfg.realtime_url();
-    let url = url::Url::parse(&url_text).map_err(|e| format!("bad Realtime URL: {e}"))?;
+    let url = url::Url::parse(&url_text).map_err(|e| {
+        CredentialProblem::Rejected(format!("{url_text} is not an address for the model: {e}"))
+    })?;
     let host = url
         .host_str()
-        .ok_or("Realtime URL has no host")?
+        .ok_or_else(|| format!("{url_text} has no host"))?
         .to_string();
     let port = url
         .port_or_known_default()
-        .ok_or("Realtime URL has no port")?;
+        .ok_or_else(|| format!("{url_text} has no port"))?;
     let addr = (host.as_str(), port)
         .to_socket_addrs()
         .map_err(|e| format!("cannot resolve {host}: {e}"))?
@@ -592,14 +665,20 @@ fn open_session(cfg: &BridgeConfig) -> Result<ModelSocket, String> {
     let mut request = url_text
         .into_client_request()
         .map_err(|e| format!("bad Realtime request: {e}"))?;
-    let bearer = HeaderValue::from_str(&format!("Bearer {}", cfg.openai_api_key))
-        .map_err(|_| "the OpenAI API key is not a valid header value".to_string())?;
-    request.headers_mut().insert("Authorization", bearer);
+    let (header, key) = cfg.auth();
+    let key = HeaderValue::from_str(&key)
+        .map_err(|_| CredentialProblem::Rejected("the API key has characters no key has".into()))?;
+    request.headers_mut().insert(header, key);
     let ws_cfg = WebSocketConfig::default()
         .max_message_size(Some(MAX_MODEL_FRAME))
         .max_frame_size(Some(MAX_MODEL_FRAME));
     let (mut ws, _) = tungstenite::client::client_with_config(request, stream, Some(ws_cfg))
-        .map_err(|e| format!("Realtime handshake failed: {e}"))?;
+        .map_err(|e| match e {
+            HandshakeError::Failure(tungstenite::Error::Http(answer)) => {
+                cfg.turned_down(&cfg.realtime_model, answer.status().as_u16())
+            }
+            e => format!("the Realtime handshake with {host} failed: {e}").into(),
+        })?;
     ws.send(Message::text(
         session_update(&cfg.voice, &cfg.transcription_model).to_string(),
     ))

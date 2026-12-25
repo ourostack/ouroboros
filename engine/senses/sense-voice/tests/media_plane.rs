@@ -47,8 +47,9 @@ struct HeldHandshake {
     release: Receiver<()>,
 }
 
-/// A fake of the two clouds the media plane talks to: OpenAI (`/v1/models/...` and the
-/// `/v1/realtime` websocket) and Twilio's REST API.
+/// A fake of the clouds the media plane talks to: OpenAI (`/v1/models/...` and the `/v1/realtime`
+/// websocket), an Azure OpenAI resource with the deployments `rt` and `ears`, answering as the real
+/// one did on 2026-12-25, and Twilio's REST API.
 #[derive(Default)]
 struct FakeCloud {
     /// Every frame the sense sent to a Realtime session, in order.
@@ -98,7 +99,14 @@ impl FakeCloud {
                         STANDARD.encode(format!("{ACCOUNT_SID}:{TWILIO_TOKEN}"))
                     );
                 let path = req.path().to_string();
-                let status = if path.starts_with("/v1/models/") {
+                let status = if path == "/openai/v1/audio/transcriptions" {
+                    let asked: Value = serde_json::from_slice(&req.body).unwrap();
+                    match (req.header("api-key"), asked["model"].as_str()) {
+                        (Some(OPENAI_KEY), Some("ears")) => 400,
+                        (Some(OPENAI_KEY), _) => 404,
+                        _ => 401,
+                    }
+                } else if path.starts_with("/v1/models/") {
                     if auth != format!("Bearer {OPENAI_KEY}") {
                         401
                     } else if path == "/v1/models/gpt-realtime" {
@@ -151,11 +159,23 @@ impl FakeCloud {
                 mut stream,
                 leftover,
             }) => {
-                assert_eq!(request.path(), "/v1/realtime");
-                assert_eq!(
-                    request.query_param("model").as_deref(),
-                    Some("gpt-realtime")
-                );
+                let model = request.query_param("model");
+                let bearer = request.header("Authorization");
+                let refusal = match (request.path(), request.header("api-key")) {
+                    ("/v1/realtime", None) => {
+                        assert_eq!(model.as_deref(), Some("gpt-realtime"));
+                        (bearer != Some("Bearer sk-test")).then_some(401)
+                    }
+                    ("/openai/v1/realtime", Some(key)) => {
+                        assert_eq!(bearer, None, "Azure would put it in an address");
+                        match model.as_deref() {
+                            _ if key != OPENAI_KEY => Some(401),
+                            Some("rt") => None,
+                            _ => Some(400),
+                        }
+                    }
+                    other => panic!("asked for {other:?}"),
+                };
                 if self.refuse_sessions.load(Ordering::SeqCst) {
                     let _ = write_response(
                         &mut stream,
@@ -163,11 +183,9 @@ impl FakeCloud {
                     );
                     return;
                 }
-                if request.header("Authorization") != Some("Bearer sk-test") {
-                    let _ = write_response(
-                        &mut stream,
-                        &sense_voice::http::HttpResponse::text(401, "bad key"),
-                    );
+                if let Some(status) = refusal {
+                    let refused = sense_voice::http::HttpResponse::text(status, "refused");
+                    let _ = write_response(&mut stream, &refused);
                     return;
                 }
                 let key = request.header("Sec-WebSocket-Key").unwrap();
@@ -581,19 +599,67 @@ fn credentials_are_checked_against_twilio_and_openai_before_the_sense_takes_call
 }
 
 #[test]
-fn a_sense_without_credentials_names_what_is_missing() {
-    let reason = "missing the Twilio account SID: pass --twilio-account-sid";
-    let (_host, sense, _audio) = start_sense(
-        Arc::new(UnconfiguredCallControl::because(reason)),
-        Arc::new(MemorySink::default()),
+fn azure_is_checked_by_opening_a_session_and_asking_for_a_transcript() {
+    let (cloud, addr) = FakeCloud::start();
+    let mut good = bridge_config(addr);
+    good.on_azure(&format!("http://{addr}/"));
+    good.realtime_model = "rt".into();
+    good.transcription_model = "ears".into();
+    assert_eq!(verify_credentials(&good), Ok(()));
+
+    let rejected = |change: fn(&mut BridgeConfig), says: &str| {
+        let mut cfg = good.clone();
+        change(&mut cfg);
+        let Err(CredentialProblem::Rejected(why)) = verify_credentials(&cfg) else {
+            panic!("must be rejected: {says}");
+        };
+        assert!(
+            why.starts_with("Azure OpenAI rejected") && why.contains(says),
+            "{why}"
+        );
+        assert!(!why.contains(&cfg.openai_api_key), "{why}");
+    };
+    rejected(
+        |c| c.openai_api_key = "sk-wrong".into(),
+        "the API key (HTTP 401)",
     );
+    rejected(
+        |c| c.realtime_model = "rt-nope".into(),
+        "`rt-nope`, which is not a deployment",
+    );
+    rejected(
+        |c| c.transcription_model = "ears-nope".into(),
+        "`ears-nope`, which is not a deployment",
+    );
+
+    cloud.refuse_sessions.store(true, Ordering::SeqCst);
+    let Err(CredentialProblem::Unreachable(why)) = verify_credentials(&good) else {
+        panic!("an outage is not a bad key");
+    };
+    assert!(why.starts_with("Azure OpenAI answered HTTP 503"), "{why}");
+}
+
+#[test]
+fn a_sense_without_a_media_plane_says_what_is_wrong() {
+    let missing = "missing the Twilio account SID: pass --twilio-account-sid";
+    says_in_health(
+        UnconfiguredCallControl::because(missing),
+        "needs_config",
+        missing,
+    );
+    let away = "cannot connect to azure.example.test: timed out";
+    says_in_health(UnconfiguredCallControl::unreachable(away), "error", away);
+}
+
+fn says_in_health(control: UnconfiguredCallControl, status: &str, reason: &str) {
+    let (_host, sense, _audio) = start_sense(Arc::new(control), Arc::new(MemorySink::default()));
     let listen = sense.local_addr().unwrap();
     let resp = match ureq::get(&format!("http://{listen}/health")).call() {
         Err(ureq::Error::Status(503, resp)) => resp,
         other => panic!("expected 503, got {other:?}"),
     };
     let health: Value = resp.into_json_value();
-    assert_eq!(health["status"], "needs_config");
+    assert_eq!(health["status"], status);
     assert_eq!(
         health["detail"],
         format!("{reason}: calls are refused, and speech and call control return unavailable")

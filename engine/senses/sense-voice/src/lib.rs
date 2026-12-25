@@ -9,9 +9,9 @@
 //!
 //! The sense is only as capable as its media actuator ([`CallControlSink`]). With a live one
 //! ([`bridge::TwilioRealtimeBridge`]) it declares realtime voice and the call-control actions.
-//! Without one ([`UnconfiguredCallControl`]) it declares neither, reports `needs_config` naming
-//! what is missing, refuses incoming calls, and answers speech and call control with
-//! `unavailable`.
+//! Without one ([`UnconfiguredCallControl`]) it declares neither, reports `needs_config`, or
+//! `error` when a service is out of reach, naming what is wrong, refuses incoming calls, and
+//! answers speech and call control with `unavailable`.
 
 pub mod bridge;
 pub mod dial;
@@ -68,12 +68,6 @@ pub fn capabilities(media_live: bool) -> Capabilities {
     }
 }
 
-/// The health detail while no live media actuator is attached: what is missing (`reason`), and
-/// what that means for callers and for the agent.
-pub fn unconfigured_health_detail(reason: &str) -> String {
-    format!("{reason}: calls are refused, and speech and call control return unavailable")
-}
-
 #[derive(Debug, Clone)]
 pub struct VoiceConfig {
     pub agent_id: String,
@@ -123,7 +117,6 @@ impl VoiceSense {
         telemetry: Arc<dyn TelemetrySink>,
     ) -> std::io::Result<Self> {
         let media_live = control.media_actuator().is_some();
-        let reason = control.unconfigured_reason();
         let pending = Arc::new(PendingCallRegistry::new(512));
         let shutdown = Arc::new(ShutdownSignal::default());
         let handler = Arc::new(VoiceHandler::new(
@@ -147,14 +140,14 @@ impl VoiceSense {
             Arc::clone(&telemetry),
         )?;
         let health_upkeep = (!media_live).then(|| {
-            let detail = unconfigured_health_detail(&reason);
+            let (status, detail) = handler.down_health();
             telemetry.emit(
                 TelemetryEvent::new("sense_voice", "media_unconfigured", Level::Warn, now_ms())
                     .attr("detail", detail.as_str()),
             );
             let client = Arc::downgrade(&client);
             let shutdown = Arc::clone(&shutdown);
-            std::thread::spawn(move || hold_unconfigured_health(&client, &shutdown, &detail))
+            std::thread::spawn(move || hold_down_health(&client, &shutdown, status, &detail))
         });
         Ok(Self {
             client,
@@ -182,8 +175,9 @@ impl VoiceSense {
         &self.pending
     }
 
-    pub fn wait_for_shutdown(&self) {
-        while !self.shutdown.wait(Duration::from_secs(1)) {}
+    /// Waits up to `for_up_to` for the host to shut the sense down, and says whether it did.
+    pub fn shut_down(&self, for_up_to: Duration) -> bool {
+        self.shutdown.wait(for_up_to)
     }
 
     pub fn stop(mut self) {
@@ -200,15 +194,20 @@ impl VoiceSense {
     }
 }
 
-/// Keeps an unconfigured sense reporting `needs_config` with `detail` until shutdown, putting it
+/// Keeps a sense with no media plane reporting `status` and `detail` until shutdown, putting them
 /// back after each (re)connection, which the SDK reports as `ready`.
-fn hold_unconfigured_health(client: &Weak<SenseClient>, shutdown: &ShutdownSignal, detail: &str) {
+fn hold_down_health(
+    client: &Weak<SenseClient>,
+    shutdown: &ShutdownSignal,
+    status: HealthStatus,
+    detail: &str,
+) {
     loop {
         let Some(c) = client.upgrade() else {
             return;
         };
         if c.health().0 == HealthStatus::Ready {
-            c.set_health(HealthStatus::NeedsConfig, Some(detail));
+            c.set_health(status, Some(detail));
         }
         drop(c);
         if shutdown.wait(HEALTH_UPKEEP_INTERVAL) {

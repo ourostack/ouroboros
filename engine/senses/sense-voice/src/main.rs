@@ -1,10 +1,12 @@
-//! `sense-voice`: phone calls over Twilio Media Streams with OpenAI Realtime as the call's ears
-//! and voice. Configured by CLI arguments and files only (zero environment variables).
+//! `sense-voice`: phone calls over Twilio Media Streams with a Realtime model, on OpenAI or
+//! Azure OpenAI, as the call's ears and voice. Configured by CLI arguments and files only (zero
+//! environment variables).
 //!
 //! With a Twilio account SID, auth token and OpenAI API key that check out, it runs the live
 //! media plane. With any of them missing or refused, it still runs, reports `needs_config`
-//! naming exactly which, and refuses calls. If Twilio or OpenAI cannot be reached at startup it
-//! exits non-zero so its supervisor starts it again.
+//! naming exactly which, and refuses calls. While Twilio or the model's service cannot be reached
+//! at startup it reports `error`; once that changes it exits non-zero so its supervisor starts it
+//! again.
 
 use ouro_sense_sdk::keychain::keychain_secret;
 use ouro_sense_sdk::telemetry::{TelemetryEvent, TelemetrySink};
@@ -14,20 +16,27 @@ use sense_voice::{CallControlSink, UnconfiguredCallControl, VoiceConfig, VoiceSe
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::Arc;
+use std::time::Duration;
 
 const USAGE: &str = "usage: sense-voice (--sense-socket <path> | --stdio) --token-file <path> \\
 --agent-id <id> --listen <addr:port> --public-base-url <url> \\
 (--keychain <service> | --twilio-auth-token-file <path> [--openai-api-key-file <path>]) \\
 --audio-root-dir <path> [--twilio-account-sid <AC...>] \\
-[--voice <name>] [--realtime-model <model>]
+[--voice <name>] [--realtime-model <model>] [--transcription-model <model>] \\
+[--azure-endpoint <url>]
 
   --keychain  read the Twilio auth token and the OpenAI API key from this service in the login
-              keychain, where `ouro-v2 senses --connect voice` saves them";
+              keychain, where `ouro-v2 senses --connect voice` saves them
+  --azure-endpoint  use this Azure OpenAI resource, such as https://<name>.openai.azure.com,
+              instead of OpenAI: the API key is that resource's, and --realtime-model and
+              --transcription-model name its deployments";
 
 /// Where the keychain holds each secret. `ouro-v2 senses --connect voice` saves them under the
 /// same names.
 const TWILIO_ACCOUNT: &str = "senses/voice-twilio";
 const OPENAI_ACCOUNT: &str = "senses/voice-openai";
+/// How long after finding a service out of reach the sense tries it again.
+const TRY_AGAIN: Duration = Duration::from_secs(5);
 
 struct StderrSink;
 
@@ -54,6 +63,8 @@ struct Args {
     openai_api_key_file: Option<PathBuf>,
     voice: Option<String>,
     realtime_model: Option<String>,
+    transcription_model: Option<String>,
+    azure_endpoint: Option<String>,
 }
 
 fn parse(mut it: impl Iterator<Item = String>) -> Result<Args, String> {
@@ -78,6 +89,8 @@ fn parse(mut it: impl Iterator<Item = String>) -> Result<Args, String> {
             }
             "--voice" => a.voice = Some(val("--voice")?),
             "--realtime-model" => a.realtime_model = Some(val("--realtime-model")?),
+            "--transcription-model" => a.transcription_model = Some(val("--transcription-model")?),
+            "--azure-endpoint" => a.azure_endpoint = Some(val("--azure-endpoint")?),
             other => return Err(format!("unknown argument {other}")),
         }
     }
@@ -160,6 +173,12 @@ fn media_plane(
     if let Some(m) = &a.realtime_model {
         cfg.realtime_model = m.clone();
     }
+    if let Some(m) = &a.transcription_model {
+        cfg.transcription_model = m.clone();
+    }
+    if let Some(endpoint) = &a.azure_endpoint {
+        cfg.on_azure(endpoint);
+    }
     match sense_voice::bridge::verify_credentials(&cfg) {
         Ok(()) => Ok(Arc::new(TwilioRealtimeBridge::new(
             cfg,
@@ -193,7 +212,9 @@ fn run() -> Result<(), String> {
         .clone()
         .ok_or("--audio-root-dir is required")?;
     let telemetry: Arc<dyn TelemetrySink> = Arc::new(StderrSink);
-    let control = media_plane(&a, &twilio_auth_token, &telemetry)?;
+    let plane = media_plane(&a, &twilio_auth_token, &telemetry);
+    let outage = plane.as_ref().err().cloned();
+    let control = plane.unwrap_or_else(|why| Arc::new(UnconfiguredCallControl::unreachable(why)));
 
     let cfg = VoiceConfig::new(
         &agent_id,
@@ -202,11 +223,24 @@ fn run() -> Result<(), String> {
         &twilio_auth_token,
         audio_root_dir,
     );
-    let sense = VoiceSense::start(cfg, &sense_token, connector, control, telemetry)
-        .map_err(|e| format!("cannot start: {e}"))?;
-    sense.wait_for_shutdown();
+    let sense = VoiceSense::start(
+        cfg,
+        &sense_token,
+        connector,
+        control,
+        Arc::clone(&telemetry),
+    )
+    .map_err(|e| format!("cannot start: {e}"))?;
+    // What the host may ask of a sense is settled as it connects, so a new answer needs a new start.
+    let mut over = false;
+    while !over && !sense.shut_down(TRY_AGAIN) {
+        over = outage.is_some() && media_plane(&a, &twilio_auth_token, &telemetry).err() != outage;
+    }
     sense.stop();
-    Ok(())
+    match outage.filter(|_| over) {
+        Some(was) => Err(format!("starting again, as this has changed: {was}")),
+        None => Ok(()),
+    }
 }
 
 fn main() -> ExitCode {

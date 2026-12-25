@@ -1,0 +1,2 @@
+- Phone calls on ouro-v2 can run on Azure OpenAI instead of OpenAI. Give `sense-voice` the resource's address with `--azure-endpoint`, its key in `--openai-api-key-file`, and the names of its deployments with `--realtime-model` and `--transcription-model`. Without `--azure-endpoint` it uses OpenAI as before.
+- When Twilio or the voice model can't be reached as the voice sense starts, its health now says which one and why, and it starts again by itself once that changes. Before, it kept exiting and only its log said why.
