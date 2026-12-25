@@ -1059,7 +1059,7 @@ mod tests {
             if args[0] == "print" && args[1].ends_with(LABEL) && !loaded {
                 return Err("not loaded".to_string());
             }
-            if program == "plutil" {
+            if program == "plutil" && args[0] == "-convert" {
                 std::fs::copy(args[4], args[3]).unwrap();
             }
             Ok("501".to_string())
