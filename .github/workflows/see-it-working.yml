@@ -1,0 +1,23 @@
+name: See released fixes working
+# After a release, one open issue lists the fixes in it, for an agent who made none of them to try. A run of its own, so it
+# can't hold up a release. The tool and its tests: ourostack/.github's tools/see-it-working.
+on:
+  workflow_run:
+    workflows: [coverage-gate, rust-v2-release]
+    types: [completed]
+    branches: [main, "v2-*"]
+  workflow_dispatch:
+permissions: {}
+jobs:
+  list:
+    if: github.event_name == 'workflow_dispatch' || (github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.event == 'push')
+    permissions:
+      contents: read
+      issues: write
+      pull-requests: read
+    uses: ourostack/.github/.github/workflows/see-it-working-reusable.yml@main
+    with:
+      # The engine's releases, then the npm package's: what each is built from.
+      ships: |
+        v2- engine/
+        v0. src/ skills/ assets/ SerpentGuide.ouro/ RepairGuide.ouro/ package.json npm-shrinkwrap.json upstream-sources.lock.json
