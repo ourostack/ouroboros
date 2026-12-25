@@ -4943,10 +4943,6 @@ impl Daemon {
         // `refresh_bundle` holds this while it replaces the lanes.
         let _watcher = self.watcher.lock().unwrap_or_else(PoisonError::into_inner);
         self.credentials.forget(provider);
-        let provider = match provider {
-            credentials::SECOND_COPILOT => "github-copilot",
-            provider => provider,
-        };
         let live = self.live_lanes();
         let lookup = self.stored_lookup();
         // A lane still on a model that reads no stored credential, as with `--synthetic`, keeps it.

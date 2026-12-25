@@ -256,6 +256,8 @@ fn a_second_that_cannot_help_leaves_the_turn_waiting_for_the_first() {
             OUT_OF_QUOTA,
             (403, "Forbidden"),
             (404, "model_not_found"),
+            (503, "down"),
+            (429, "busy"),
         ] {
             let agent = two();
             agent.github.set(FIRST, Takes::all(first));

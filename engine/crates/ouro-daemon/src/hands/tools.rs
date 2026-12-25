@@ -2614,31 +2614,25 @@ impl DaemonCopilotSearch {
         let make = |name| {
             let (transport, clock) = (Arc::clone(&ctx.transport), Arc::clone(&ctx.clock));
             let lookup = CredentialLookup::default();
-            SignedIn::new(
-                name,
-                &self.credentials,
-                &lookup,
-                &ctx,
-                move |settings, _| {
-                    let ProviderSettings::Copilot(config) = settings else {
-                        return Err(ModelError::Invalid("not a Copilot credential".into()));
-                    };
-                    Ok(CopilotProvider::new(
-                        config,
-                        transport.clone(),
-                        clock.clone(),
-                    ))
-                },
-            )
+            SignedIn::new(name, &self.credentials, &lookup, &ctx, move |settings| {
+                let ProviderSettings::Copilot(config) = settings else {
+                    return Err(ModelError::Invalid("not a Copilot credential".into()));
+                };
+                Ok(CopilotProvider::new(
+                    config,
+                    transport.clone(),
+                    clock.clone(),
+                ))
+            })
         };
-        let provider = make("github-copilot")
-            .or_else(|first| make("copilot").map_err(|_| first))
-            .map_err(|error| match error {
-                DaemonError::InvalidCredential { detail, .. } => {
-                    format!("the github-copilot credential is unusable: {detail}")
-                }
-                _ => "no github-copilot credential".into(),
-            })?;
+        let stored = |name: &&str| self.credentials.status(name, false).configured;
+        let name = COPILOT_CREDENTIALS.iter().find(|name| stored(name));
+        let provider = make(name.unwrap_or(&"github-copilot")).map_err(|error| match error {
+            DaemonError::InvalidCredential { detail, .. } => {
+                format!("the github-copilot credential is unusable: {detail}")
+            }
+            _ => "no github-copilot credential".into(),
+        })?;
         let provider = Arc::new(provider);
         *built = Some((forgotten, Arc::clone(&provider)));
         Ok(provider)
