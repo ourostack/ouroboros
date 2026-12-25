@@ -530,6 +530,26 @@ Hatch, `ouro vault create`, `ouro vault replace` and `ouro vault recover` resolv
 
 macOS can set the login keychain aside at a restart and start an empty one, which takes the saved vault unlock with it. So each time `ouro-v2` opens the vault with an unlock from the keychain, it keeps a copy as a `sealed-file`, encrypted to this machine as above, and opens the vault with that copy when the keychain has none. Nobody has to type the unlock again. A store named by `OURO_VAULT_UNLOCK_STORE` stays the only one. To forget the unlock on this Mac, delete both the keychain item and the file in `~/.ouro-cli/vault-unlock-sealed`.
 
+### Tools' own sign-ins on macOS, when the keychain is set aside
+
+`gh`, the HEY CLI and Claude Code keep their sign-ins in the login keychain too, so a new keychain signs them out. List the ones to keep in `agent.json`, by the keychain item's service and account:
+
+```json
+"vault": {
+  "email": "<agent>@ouro.bot",
+  "keychain": [
+    { "service": "gh:github.com", "account": "" },
+    { "service": "gh:github.com", "account": "<login>" }
+  ]
+}
+```
+
+The `ouro-v2` daemon looks once a minute whether the keychain changed. It copies a new or changed sign-in to the vault, as `runtime/machines/<machine-id>/keychain/<service>/<account>`, and puts it back when macOS has started an empty keychain. It tells the two apart by an item of its own, `ouro.sign-ins`: while that is there, a missing sign-in means somebody signed out, and its copy is emptied. A sign-in made since in the new keychain wins over the copy. Each machine has its own copies, because a tool may change its token as it uses it.
+
+- **List only sign-ins the tool saves through macOS's `security` command**, as those three do. macOS asks the person at the screen before it shows `security` any other app's item.
+- **A sign-in longer than about 4,000 characters** can't be put back that way, so no copy is kept. The daemon logs `sign_ins_not_kept` with the reason.
+- **After a refusal by the keychain** the daemon leaves it alone until it changes, so it never asks the person at the screen again and again.
+
 ### GitHub Copilot on v2, when the keychain loses it
 
 `ouro-v2` keeps the Copilot credential in the OS keychain (service `ouroboros-v2.<agent>`, account `providers/github-copilot`). When that copy is gone, say after a keychain reset, it opens the agent's vault instead, for an agent in `~/AgentBundles/<agent>.ouro` whose `agent.json` names a vault. It uses the unlock this machine has saved for that vault, in whichever local store holds it, reads `providers/github-copilot`, keeps the credential in memory and puts it back in the keychain, so the next start doesn't need the vault. On Windows v2 has no keychain to put it back in, so every start reads the vault. No person has to sign in again as long as the vault holds the item and this machine can still unlock the vault. v2 does this itself on macOS, Linux and Windows, so the machine needs no `ouro` or Node.js for it.

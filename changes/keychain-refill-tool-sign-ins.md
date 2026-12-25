@@ -1,0 +1,1 @@
+Tools stay signed in when macOS replaces the login keychain. List their keychain items under `vault.keychain` in `agent.json`, such as `gh`'s, and the `ouro-v2` daemon keeps a current copy of each in the agent's vault and puts it back into an empty keychain by itself. A sign-out stays a sign-out.
