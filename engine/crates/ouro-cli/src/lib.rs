@@ -3324,8 +3324,14 @@ fn run_auth(
 
     if has(p, "delete") {
         let deleted = creds.delete(provider);
+        // The keychain's own refusal isn't in that answer.
+        let kept = || creds.status(provider, false).configured;
+        let why = deleted.map_or_else(
+            |e| Some(e.to_string()),
+            |()| kept().then(|| "the keychain didn't remove it".into()),
+        );
         if provider == SECOND_COPILOT
-            && let Err(e) = deleted
+            && let Some(e) = why
         {
             return auth_refused(
                 format!("the second Copilot sign-in is still stored: {e}"),

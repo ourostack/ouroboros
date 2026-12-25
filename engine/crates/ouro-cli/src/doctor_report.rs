@@ -928,6 +928,8 @@ fn copilot_lines(sign_ins: &Value) -> Vec<Line> {
                 "`{name}` is the spare: GitHub just listed its models for it, which doesn't prove that they answer; {}",
                 answered(s)
             )
+        } else if !s["answered_ms_ago"].is_null() {
+            format!("`{name}` is the spare; {}", answered(s))
         } else {
             let why = s["unchecked"].as_str().map(|why| format!(" ({why})"));
             format!(
@@ -2808,6 +2810,20 @@ mod tests {
         let down = read(Some(&kinds(json!("HTTP 503"))), &[], &one);
         assert!(down[1].ok && down[1].unread);
         assert!(down[1].says.ends_with("not checked yet (HTTP 503)"));
+
+        let mut used = second.clone();
+        used["answered_ms_ago"] = json!(60_000);
+        let answered = read(
+            Some(&kinds(json!("HTTP 503"))),
+            &[],
+            &json!([first(Value::Null), used]),
+        );
+        assert!(answered[1].ok && !answered[1].unread);
+        assert!(
+            !answered[1].says.contains("not checked"),
+            "{}",
+            answered[1].says
+        );
 
         // Turns are answered on the second, and the first is still red.
         let here = [first(refused(true)), second.clone()];
