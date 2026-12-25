@@ -865,14 +865,19 @@ fn copilot_sign_ins(
         let found = from.iter().find(|s| s["credential"] == name);
         found.cloned().unwrap_or_default()
     };
-    // An ssh login can't read them, but the daemon may have used the second.
-    if checked.is_none() && of(running, SECOND_COPILOT).is_null() {
+    let names = ["github-copilot", SECOND_COPILOT];
+    // An ssh login can't read them, but the daemon may have used both.
+    if checked.is_none() && names.iter().any(|name| of(running, name).is_null()) {
         return None;
     }
-    let both = ["github-copilot", SECOND_COPILOT].map(|name| {
+    let both = names.map(|name| {
         let (now, turns) = (of(here, name), of(running, name));
-        // GitHub lists models for it again, so it takes a sign-in that it refused before.
-        let over = !now["listed_ms_ago"].is_null() && turns["refused"]["signed_out"] == true;
+        // Turns ask the first again within a minute, and only a model's answer ends its refusal.
+        // They don't ask the spare, so for that one a listing shows that GitHub takes it again.
+        let taken_again = name == SECOND_COPILOT
+            && !now["listed_ms_ago"].is_null()
+            && turns["refused"]["signed_out"] == true;
+        let over = taken_again || !now["answered_ms_ago"].is_null();
         let earlier = if over {
             Value::Null
         } else {
@@ -2850,14 +2855,24 @@ mod tests {
         );
         assert!(lines[1].says.contains("is the one turns try"));
 
-        // What only the running daemon saw counts, unless GitHub lists models for it again. A
-        // listing doesn't end a refusal for want of access.
-        let listed = json!({"credential": "github-copilot", "answered_ms_ago": null, "listed_ms_ago": 0, "refused": null});
-        let now = [listed, second.clone()];
-        for (signed_out, red) in [(true, false), (false, true)] {
-            let running = json!([first(refused(signed_out))]);
-            assert_eq!(!read(Some(&checked), &now, &running)[0].ok, red);
+        // A listing says nothing of what models told the first, which turns go on asking. It clears
+        // the spare that was signed out, and never one that has no access.
+        let now = |name: &str, answered: Value| json!({"credential": name, "answered_ms_ago": answered, "listed_ms_ago": 0, "refused": null});
+        let here = |answered| {
+            let first = now("github-copilot", answered);
+            [first, now(SECOND_COPILOT, Value::Null)]
+        };
+        for signed_out in [true, false] {
+            let mut spare = second.clone();
+            spare["refused"] = refused(signed_out);
+            let running = json!([first(refused(signed_out)), spare]);
+            let lines = read(Some(&checked), &here(Value::Null), &running);
+            assert_eq!((lines[0].ok, lines[1].ok), (false, signed_out));
+            assert!(read(Some(&checked), &here(json!(0)), &running)[0].ok);
         }
+        // An agent whose only sign-in is the second has nothing to compare.
+        let only = json!([now(SECOND_COPILOT, json!(0))]);
+        assert_eq!(copilot_sign_ins(None, &[], Some(&only), "a"), None);
 
         let mut spare = second;
         spare["refused"] = refused(true);

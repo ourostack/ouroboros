@@ -4,7 +4,7 @@
 //! [`LaneExecutorRegistry`] so every request runs on its own lane's provider. Cross-lane fallback
 //! is strictly forbidden.
 
-use crate::credentials::{CredentialLookup, CredentialManager, SECOND_COPILOT};
+use crate::credentials::{self, CredentialLookup, CredentialManager, SECOND_COPILOT};
 use crate::models::SwitchError;
 use crate::signed_in::SignedIn;
 use crate::synthetic::{SYNTHETIC_PROVIDER, SyntheticModel};
@@ -104,19 +104,8 @@ fn build_one(
         return Ok(Arc::new(SyntheticModel));
     }
     let build = ctx.clone();
-    let made = SignedIn::new(provider, creds, lookup, ctx, move |settings, second| {
-        let model = build_executor(settings, &build);
-        if !second {
-            return model;
-        }
-        // An outage is waited out here, because once this gives up the turn waits for the first.
-        let (clock, sink) = (Arc::clone(&build.clock), Arc::clone(&build.sink));
-        Box::new(waiting(
-            Arc::from(model),
-            clock,
-            Arc::new(ThreadSleeper),
-            sink,
-        ))
+    let made = SignedIn::new(provider, creds, lookup, ctx, move |settings| {
+        build_executor(settings, &build)
     })?;
     Ok(Arc::new(made))
 }
@@ -296,14 +285,18 @@ impl LiveLanes {
         }
     }
 
-    /// Whether `lane` asks `provider`, first or as a fallback.
+    /// Whether `lane` asks `provider`, first or as a fallback. The second Copilot sign-in belongs to
+    /// every lane that asks Copilot.
     pub(crate) fn uses(&self, lane: LaneName, provider: &str) -> bool {
         let configured = self.agent.lane(lane);
+        let asks = |name: &str| {
+            name == provider || (provider == SECOND_COPILOT && credentials::is_copilot(name))
+        };
         configured.is_complete()
-            && (configured.provider.as_deref() == Some(provider)
+            && (configured.provider.as_deref().is_some_and(asks)
                 || parse_lane_fallbacks(&self.agent, lane)
                     .iter()
-                    .any(|target| target.provider == provider))
+                    .any(|target| asks(&target.provider)))
     }
 
     /// The same lanes, with the new executor `build` gives for each one that uses `provider`. One it
@@ -869,7 +862,7 @@ fn asked_with(
     ctx: &BuildContext,
 ) -> Result<SignedIn<ProviderSettings>> {
     let lookup = CredentialLookup::default();
-    Ok(SignedIn::new(provider, creds, &lookup, ctx, |settings, _| settings)?.listing())
+    Ok(SignedIn::new(provider, creds, &lookup, ctx, |settings| settings)?.listing())
 }
 
 /// Has GitHub list its models for each of the agent's two Copilot sign-ins, so that one it no

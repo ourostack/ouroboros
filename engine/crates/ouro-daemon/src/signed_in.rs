@@ -17,8 +17,8 @@ use ouro_providers::{BuildContext, ProviderSettings, is_sign_in_turned_away};
 use serde_json::{Value, json};
 use std::sync::{Arc, Mutex, PoisonError};
 
-/// Makes the `P` of a sign-in, which is the spare one if the flag says so.
-type Make<P> = Box<dyn Fn(ProviderSettings, bool) -> P + Send + Sync>;
+/// Makes the `P` of a sign-in.
+type Make<P> = Box<dyn Fn(ProviderSettings) -> P + Send + Sync>;
 
 /// What `P` makes of one stored credential.
 struct Held<P> {
@@ -70,7 +70,7 @@ fn hold<P>(
     }
     Ok(Held {
         name: name.into(),
-        with: make(settings, name == SECOND_COPILOT),
+        with: make(settings),
         standing,
     })
 }
@@ -82,7 +82,7 @@ impl<P> SignedIn<P> {
         creds: &Arc<CredentialManager>,
         lookup: &CredentialLookup,
         ctx: &BuildContext,
-        make: impl Fn(ProviderSettings, bool) -> P + Send + Sync + 'static,
+        make: impl Fn(ProviderSettings) -> P + Send + Sync + 'static,
     ) -> Result<Self> {
         let make: Make<P> = Box::new(make);
         let (first, second) = match hold(creds, provider, lookup, &make) {
@@ -149,7 +149,7 @@ impl<P> SignedIn<P> {
             Ok(_) if self.lists => held.standing.listed(now),
             Ok(_) => held.standing.answered(now),
             Err(error) if is_sign_in_turned_away(error) => {
-                if held.standing.refused(error, now) {
+                if held.standing.refused(error, now, self.lists) {
                     self.tell("sign_in_refused", &held.name, &error.to_string());
                 }
             }
@@ -232,7 +232,7 @@ impl SignedIn<ProviderSettings> {
             json!({
                 "credential": held.name,
                 "kind": token_kind(&held.with),
-                "unchecked": unchecked.map(|e| e.to_string()),
+                "unchecked": unchecked.map(|e| self.creds.redact(&e.to_string())),
             })
         };
         // Whether there is a second is unknown when the store can't be read, and custody says so.

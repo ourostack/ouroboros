@@ -749,9 +749,11 @@ struct Refusal {
     why: String,
     since_ms: u64,
     last_ms: u64,
-    /// The provider didn't take the credential at all, so a listing for it shows that it does now.
-    /// A listing says nothing about one it took and gave no access.
+    /// The provider didn't take the credential at all, as opposed to giving it no access.
     signed_out: bool,
+    /// Only listings were refused, so one that works ends it. A model's refusal ends when a model
+    /// answers.
+    of_listings: bool,
 }
 
 impl Standing {
@@ -760,14 +762,17 @@ impl Standing {
     }
 
     /// Notes a refusal, and says whether it is news.
-    pub(crate) fn refused(&self, error: &ModelError, now_ms: u64) -> bool {
+    pub(crate) fn refused(&self, error: &ModelError, now_ms: u64, listing: bool) -> bool {
         let mut taken = self.taken();
-        let since = taken.refused.as_ref().map(|refusal| refusal.since_ms);
+        let before = taken.refused.as_ref();
+        let since = before.map(|refusal| refusal.since_ms);
+        let of_listings = listing && before.is_none_or(|refusal| refusal.of_listings);
         taken.refused = Some(Refusal {
             why: error.to_string(),
             since_ms: since.unwrap_or(now_ms),
             last_ms: now_ms,
             signed_out: matches!(error, ModelError::SignInRefused { .. }),
+            of_listings,
         });
         since.is_none()
     }
@@ -780,7 +785,7 @@ impl Standing {
 
     pub(crate) fn listed(&self, now_ms: u64) {
         let mut taken = self.taken();
-        taken.refused.take_if(|refusal| refusal.signed_out);
+        taken.refused.take_if(|refusal| refusal.of_listings);
         taken.listed_ms = Some(now_ms);
     }
 
@@ -917,6 +922,10 @@ impl CredentialManager {
             .unwrap_or_else(PoisonError::into_inner)
     }
 
+    pub(crate) fn redact(&self, text: &str) -> String {
+        self.redactor.redact(text)
+    }
+
     /// How GitHub took each Copilot sign-in since this process started, as `GET /v1/status` shows
     /// it. One that wasn't asked with yet isn't there.
     pub fn sign_ins(&self, now_ms: u64) -> Vec<Value> {
@@ -934,7 +943,7 @@ impl CredentialManager {
                         "answered_ms_ago": taken.answered_ms.map(ago),
                         "listed_ms_ago": taken.listed_ms.map(ago),
                         "refused": refused.map(|refusal| json!({
-                            "why": self.redactor.redact(&refusal.why),
+                            "why": self.redact(&refusal.why),
                             "for_ms": ago(refusal.since_ms),
                             "signed_out": refusal.signed_out,
                         })),
