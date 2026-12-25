@@ -9,7 +9,6 @@ use ouro_voice_sense::auth::{
     CallDirection, CallTokenClaims, CallTokenPurpose, PendingCallRecord, PendingCallRegistry,
     ct_eq, is_safe_voice_id, mint_call_token, verify_call_token,
 };
-use ouro_voice_sense::floor::BargeInCancel;
 use ouro_voice_sense::trust::PSTN_CALLER_ID_MAX_TRUST;
 use serde_json::{Value, json};
 use sha1::{Digest, Sha1};
@@ -194,7 +193,6 @@ pub enum MediaFrameOutcome {
         stream_sid: String,
     },
     Rejected(&'static str),
-    BargeIn(BargeInCancel),
     Dtmf {
         call_id: String,
         digit: String,
@@ -212,8 +210,8 @@ pub enum MediaFrameOutcome {
 
 /// Processes one Twilio Media Streams JSON frame (`start`, `media`, `dtmf`, `mark`, `stop`).
 /// Enforces single-use `OuroToken` admission on `start` (refused outright without a live media
-/// actuator) and tells the host the call connected; on `media`, calibrated barge-in and
-/// forwarding of the caller's audio; on `mark`, that a reply finished playing.
+/// actuator) and tells the host the call connected; on `media`, forwards the
+/// caller's audio; on `mark`, that a reply finished playing.
 pub fn handle_media_stream_frame(
     frame: &Value,
     cfg: &VoiceConfig,
@@ -305,12 +303,7 @@ pub fn handle_media_stream_frame(
             let Ok(mulaw) = STANDARD.decode(payload_b64) else {
                 return MediaFrameOutcome::Noop;
             };
-            if let Some(cancel) = handler.on_inbound_mulaw(call_id, &mulaw, 20, now) {
-                if let Some(c) = client {
-                    let _ = c.send_barge_in(&cancel.host_event);
-                }
-                return MediaFrameOutcome::BargeIn(cancel);
-            }
+            handler.on_inbound_mulaw(call_id, &mulaw, 20, now);
             MediaFrameOutcome::Noop
         }
         "dtmf" => {

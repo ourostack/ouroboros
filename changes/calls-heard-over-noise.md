@@ -1,0 +1,2 @@
+- On a phone call with a loud noise on the line, the agent is heard. Before, a loud noise such as a tone could count as the caller talking and hold everything the agent said, sometimes for the whole call. Now only speech the voice model hears stops or holds a reply, so talking over the agent still stops it at once.
+- The voice log now says what stopped a reply (`reply_stopped`) or held it back (`reply_held`).

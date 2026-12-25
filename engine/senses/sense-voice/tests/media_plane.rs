@@ -705,9 +705,7 @@ fn a_call_is_heard_answered_interrupted_and_ended_through_twilio_and_realtime() 
     assert!(recv_response(&host, 3, WAIT).is_ok());
     let heard_before = caller.heard.len();
     assert!(caller.hear_until(|h| of_event(&h[heard_before..], "media").len() == 1));
-    for frame in voiced_frames(12, 12_000.0) {
-        caller.media(&frame);
-    }
+    cloud.push(json!({"type": "input_audio_buffer.speech_started", "item_id": "item-1b"}));
     assert!(caller.hear_until(|h| !of_event(h, "clear").is_empty()));
     assert_eq!(of_event(&caller.heard, "clear")[0]["streamSid"], "MZ1");
     assert!(wait_until(WAIT, || !cloud
@@ -734,35 +732,13 @@ fn a_call_is_heard_answered_interrupted_and_ended_through_twilio_and_realtime() 
         &caller.heard[after_clear..]
     );
 
-    // The model's own speech detection interrupts a reply the same way.
     cloud.push(json!({
         "type": "conversation.item.input_audio_transcription.completed",
-        "item_id": "item-1b", "transcript": "Sorry, go on."
-    }));
-    assert_eq!(inbound_text(&host), "Sorry, go on.");
-    cloud.hold_next_reply.store(true, Ordering::SeqCst);
-    assert!(host.push(
-        method::OUTBOUND,
-        &outbound(&host, "CA1", "speak-2b", "As I was saying."),
-        Some(5)
-    ));
-    assert!(recv_response(&host, 5, WAIT).is_ok());
-    let clears = of_event(&caller.heard, "clear").len();
-    assert!(wait_until(WAIT, || cloud.replies.load(Ordering::SeqCst) == 3));
-    cloud.push(json!({"type": "input_audio_buffer.speech_started", "item_id": "item-2"}));
-    assert!(caller.hear_until(|h| of_event(h, "clear").len() == clears + 1));
-    assert!(wait_until(WAIT, || cloud
-        .frames_of("response.cancel")
-        .iter()
-        .any(|f| f["response_id"] == "rt-3")));
-    assert!(host.recv_method(method::BARGE_IN, WAIT).is_some());
-
-    // A reply the model refuses gets a mark at once, so it never holds the floor.
-    cloud.push(json!({
-        "type": "conversation.item.input_audio_transcription.completed",
-        "item_id": "item-2", "transcript": "Can I book a table?"
+        "item_id": "item-1b", "transcript": "Can I book a table?"
     }));
     assert_eq!(inbound_text(&host), "Can I book a table?");
+
+    // A reply the model refuses gets a mark at once, so it never holds the floor.
     cloud.refuse_next_reply.store(true, Ordering::SeqCst);
     assert!(host.push(
         method::OUTBOUND,
@@ -814,7 +790,7 @@ fn a_call_is_heard_answered_interrupted_and_ended_through_twilio_and_realtime() 
     assert!(caller.hear_until(|h| heard_mark(&h[heard_before..], "resp:speak-4")));
     assert_eq!(
         of_event(&caller.heard[heard_before..], "media")[0]["media"]["payload"],
-        reply_audio(4)
+        reply_audio(3)
     );
 
     // DTMF plays as keypad tones on the caller's line.
@@ -1471,4 +1447,130 @@ fn placing_a_call_says_what_is_wrong_when_no_number_answers_here_or_twilio_refus
         .place_call("+15550142", "a", "b")
         .unwrap_err();
     assert_eq!(none.data.unwrap()["reason"], "no_live_media_actuator");
+}
+
+/// What the NIST time line sounds like after each announcement, as recorded on a real call: an
+/// 820 ms tone, then a 40 ms tick every second. OpenAI's speech detection stays silent on it.
+fn time_line_noise() -> Vec<Vec<u8>> {
+    let loud = |frames| voiced_frames(frames, 25_000.0);
+    let quiet = |frames| vec![vec![0xff; 160]; frames];
+    let mut noise = [loud(41), quiet(9)].concat();
+    for _ in 0..3 {
+        noise.extend([loud(2), quiet(48)].concat());
+    }
+    noise
+}
+
+#[test]
+fn a_noisy_line_never_stops_or_holds_a_reply_but_a_talking_caller_does() {
+    let (cloud, cloud_addr) = FakeCloud::start();
+    let telemetry = Arc::new(MemorySink::default());
+    let bridge = Arc::new(TwilioRealtimeBridge::new(
+        bridge_config(cloud_addr),
+        Arc::clone(&telemetry) as _,
+    ));
+    let (host, sense, _audio) = start_sense(bridge, Arc::clone(&telemetry));
+    let mut caller = dial_in(sense.local_addr().unwrap(), "CA-NOISE");
+    assert_eq!(inbound_text(&host), "[call connected]");
+    let make_noise = |caller: &mut TwilioPeer| {
+        for frame in time_line_noise() {
+            caller.media(&frame);
+        }
+        // The key press follows the noise, so once the host has it the noise was handled.
+        caller.send(&json!({"event": "dtmf", "streamSid": "MZ1", "dtmf": {"digit": "2"}}));
+        assert_eq!(inbound_text(&host), "[DTMF 2]");
+    };
+    let say = |key: &str, id: u64| {
+        let reply = outbound(&host, "CA-NOISE", key, "Hello there.");
+        assert!(host.push(method::OUTBOUND, &reply, Some(id)));
+        recv_response(&host, id, WAIT)
+    };
+    let logged = |name: &str, attr: &str| -> Vec<Value> {
+        let mut events = telemetry.events();
+        events.retain(|e| e.name == name);
+        events.iter().map(|e| json!(e.attrs[attr])).collect()
+    };
+
+    // Noise before a reply doesn't hold it, and noise under it doesn't stop it.
+    make_noise(&mut caller);
+    say("one", 1).expect("noise must not hold the reply");
+    assert!(caller.hear_until(|h| heard_mark(h, "resp:one")));
+    make_noise(&mut caller);
+    caller.hear_within(Duration::from_millis(200), |_| false);
+    assert!(of_event(&caller.heard, "clear").is_empty());
+    assert!(cloud.frames_of("response.cancel").is_empty());
+    caller.acknowledge_mark(&host);
+
+    // A caller who talks stops the reply at once, and the log says so.
+    say("two", 2).unwrap();
+    assert!(caller.hear_until(|h| heard_mark(h, "resp:two")));
+    let started =
+        |item: &str| json!({"type": "input_audio_buffer.speech_started", "item_id": item});
+    let transcribed = |item: &str, text: &str| {
+        json!({"type": "conversation.item.input_audio_transcription.completed",
+            "item_id": item, "transcript": text})
+    };
+    cloud.push(started("item-1"));
+    assert!(caller.hear_until(|h| !of_event(h, "clear").is_empty()));
+    assert!(host.recv_method(method::BARGE_IN, WAIT).is_some());
+    assert_eq!(logged("reply_stopped", "response_id"), ["resp:two"]);
+    assert_eq!(logged("reply_stopped", "by"), ["caller_speech"]);
+
+    // They are on their next sentence when the first is transcribed: the floor is still theirs.
+    cloud.push(started("item-2"));
+    cloud.push(transcribed("item-1", "Hang on."));
+    assert_eq!(inbound_text(&host), "Hang on.");
+    let held = say("three", 3).unwrap_err();
+    assert!(
+        held.message.contains("caller_has_floor"),
+        "{}",
+        held.message
+    );
+    assert_eq!(logged("reply_held", "reason"), ["caller_has_floor"]);
+    cloud.push(transcribed("item-2", "Go on."));
+    assert_eq!(inbound_text(&host), "Go on.");
+
+    // Speech the model never gets to transcribe, because its link dropped, holds nothing.
+    say("four", 4).unwrap();
+    cloud.push(started("item-3"));
+    assert!(host.recv_method(method::BARGE_IN, WAIT).is_some());
+    cloud.drop_now.store(true, Ordering::SeqCst);
+    assert!(wait_until(WAIT, || telemetry
+        .names()
+        .iter()
+        .any(|n| n == "model_link_restored")));
+    let heard_before = caller.heard.len();
+    say("five", 5).expect("the lost speech must not hold the reply");
+    assert!(caller.hear_until(|h| heard_mark(&h[heard_before..], "resp:five")));
+    caller.acknowledge_mark(&host);
+
+    // Last words over the noise are heard to the end, and only then does the line drop.
+    let hung_up = || {
+        cloud
+            .rest_calls()
+            .iter()
+            .any(|(_, path, _)| path.ends_with("/Calls/CA-NOISE.json"))
+    };
+    let end = std::thread::scope(|scope| {
+        let end = scope.spawn(|| {
+            act(
+                &host,
+                "end",
+                ActionName::VoiceEndCall,
+                json!({"call_id": "CA-NOISE", "last_words": "Goodbye.", "reason": "done"}),
+            )
+        });
+        let heard_before = caller.heard.len();
+        assert!(caller.hear_until(|h| !of_event(&h[heard_before..], "mark").is_empty()));
+        for frame in time_line_noise() {
+            caller.media(&frame);
+        }
+        assert!(!hung_up());
+        let mark = caller.heard.last().unwrap().clone();
+        caller.send(&mark);
+        end.join().unwrap()
+    });
+    assert_eq!(end["status"], "ok", "{end}");
+    assert!(hung_up());
+    sense.stop();
 }

@@ -191,7 +191,7 @@ pub fn recv_response(host: &MockHost, id: u64, timeout: Duration) -> Result<Valu
     }
 }
 
-/// G.711 mu-law encoder (the inverse of `ouro_voice_sense::floor::mulaw_to_pcm16`).
+/// G.711 mu-law encoder.
 pub use ouro_voice_sense::floor::pcm16_to_mulaw as encode_mulaw;
 
 /// `frames` 20 ms frames (160 samples at 8 kHz) of a voiced, speech-like signal peaking at

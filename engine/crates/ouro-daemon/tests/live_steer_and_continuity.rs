@@ -604,7 +604,6 @@ fn a_barge_in_stops_a_sense_turn_and_the_next_message_starts_fresh() {
         .send_barge_in(&BargeIn {
             transport: "imessage".into(),
             call_id: SAM_CHAT.into(),
-            energy: 0.9,
         })
         .unwrap();
     wait_for("the barge-in", || {

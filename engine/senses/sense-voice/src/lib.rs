@@ -27,7 +27,6 @@ use ouro_sense_sdk::transport::Connector;
 use ouro_sense_sdk::{Capabilities, ClientConfig, HealthStatus, SenseClient, now_ms};
 use ouro_voice_sense::auth::PendingCallRegistry;
 use ouro_voice_sense::control::voice_action_capabilities;
-use ouro_voice_sense::floor::BargeInConfig;
 use ouro_voice_sense::reconnect::ReconnectConfig;
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -82,7 +81,6 @@ pub struct VoiceConfig {
     pub twilio_auth_token: String,
     pub audio_root_dir: PathBuf,
     pub max_audio_bytes: usize,
-    pub barge_in: BargeInConfig,
     pub reconnect: ReconnectConfig,
 }
 
@@ -101,7 +99,6 @@ impl VoiceConfig {
             twilio_auth_token: twilio_auth_token.into(),
             audio_root_dir,
             max_audio_bytes: 10 * 1024 * 1024,
-            barge_in: BargeInConfig::default(),
             reconnect: ReconnectConfig::default(),
         }
     }
@@ -130,7 +127,6 @@ impl VoiceSense {
         let shutdown = Arc::new(ShutdownSignal::default());
         let handler = Arc::new(VoiceHandler::new(
             &cfg.public_base_url,
-            cfg.barge_in,
             cfg.reconnect,
             control,
             Arc::clone(&telemetry),

@@ -1,7 +1,7 @@
 //! The voice sense is honest about its media actuator. Without one it refuses calls, advertises
 //! no realtime voice, reports `needs_config`, and answers every voice effect with an explicit
 //! `unavailable` error. With a loopback leg, synthetic caller audio reaches the model, replies
-//! play exactly as sent, and a barge-in stops playback on the frame that detects it.
+//! play exactly as sent, and a barge-in stops playback at once.
 
 use crate::support::{
     RecordingCallControl, media_frame, recv_response, twiml_token, voiced_frames, wait_until,
@@ -14,7 +14,6 @@ use ouro_sense_sdk::{
 };
 use ouro_voice_sense::auth::{CallDirection, CallTokenClaims, CallTokenPurpose, mint_call_token};
 use ouro_voice_sense::control::voice_action_capabilities;
-use ouro_voice_sense::floor::BargeInConfig;
 use ouro_voice_sense::reconnect::{LinkState, ReconnectConfig};
 use sense_voice::realtime::{RealtimeEventOutcome, handle_realtime_event};
 use sense_voice::twilio::{
@@ -358,10 +357,7 @@ fn without_a_media_actuator_calls_are_refused_and_every_voice_effect_is_unavaila
 
     // Caller audio has nowhere to go. That is reported once, not once per 20 ms frame.
     for frame in voiced_frames(3, 2_000.0) {
-        assert_eq!(
-            handler.on_inbound_mulaw("CA-DIRECT", &frame, 20, now_ms()),
-            None
-        );
+        handler.on_inbound_mulaw("CA-DIRECT", &frame, 20, now_ms());
     }
     let not_forwarded = telemetry
         .events()
@@ -484,26 +480,20 @@ fn with_a_loopback_leg_caller_audio_reaches_the_model_and_barge_in_stops_playbac
     assert_eq!(playing[0].response_id, "resp:speak-1");
     assert_eq!(playing[0].text, "We open at nine.");
 
-    // The caller talks over it. On the frame that completes 160 ms of speech the reply stops at
-    // once (Realtime `response.cancel` and Twilio `clear`) and the host hears `sense.barge_in`.
-    let interruption = voiced_frames(12, 12_000.0);
-    let mut barged_at = None;
-    for (i, frame) in interruption.iter().enumerate() {
-        match media(&media_frame(frame)) {
-            MediaFrameOutcome::Noop => assert_eq!(leg.playing("CA900").len(), 1),
-            MediaFrameOutcome::BargeIn(cancel) => {
-                assert_eq!(cancel.response_id.as_deref(), Some("resp:speak-1"));
-                assert!(
-                    leg.playing("CA900").is_empty(),
-                    "playback must stop at once"
-                );
-                barged_at = Some(i + 1);
-                break;
-            }
-            other => panic!("unexpected media outcome {other:?}"),
-        }
-    }
-    assert_eq!(barged_at, Some(8));
+    // The caller talks over it. As soon as the model hears them the reply stops (Realtime
+    // `response.cancel` and Twilio `clear`) and the host hears `sense.barge_in`.
+    let talks_over = || {
+        let started = json!({"type": "input_audio_buffer.speech_started", "item_id": "item-2"});
+        matches!(
+            handle_realtime_event("CA900", &started, handler, client, now_ms()),
+            RealtimeEventOutcome::BargeInSent(_)
+        )
+    };
+    assert!(talks_over());
+    assert!(
+        leg.playing("CA900").is_empty(),
+        "playback must stop at once"
+    );
     let events = leg.events();
     assert!(
         events.iter().any(|e| e == "cancel:CA900:resp:speak-1"),
@@ -518,8 +508,6 @@ fn with_a_loopback_leg_caller_audio_reaches_the_model_and_barge_in_stops_playbac
     };
     assert_eq!(params["call_id"], "CA900");
     assert_eq!(params["transport"], TRANSPORT_PSTN);
-    // The interrupting words went on to the model as well.
-    assert_eq!(leg.caller_audio("CA900").len(), 18);
 
     // The host answers the barge-in by cancelling the turn. That `response.cancel` leaves the
     // floor with the caller, so a reply sent now is held until their words are transcribed.
@@ -617,11 +605,7 @@ fn with_a_loopback_leg_caller_audio_reaches_the_model_and_barge_in_stops_playbac
 
     // The caller talks over them, so they may not be done: the line stays open, and the agent is
     // told so. While they go on, last words are refused rather than said over them.
-    assert!(
-        interruption
-            .iter()
-            .any(|f| matches!(media(&media_frame(f)), MediaFrameOutcome::BargeIn(_)))
-    );
+    assert!(talks_over());
     let kept = action_result(&host);
     assert_eq!(kept["status"], "error");
     let why = kept["error"]["message"].as_str().unwrap();
@@ -650,11 +634,7 @@ fn with_a_loopback_leg_caller_audio_reaches_the_model_and_barge_in_stops_playbac
     recv_response(&host, 84, WAIT).unwrap();
     hang_up("end-quiet", json!({"call_id": "CA900"}));
     std::thread::sleep(Duration::from_millis(100));
-    assert!(
-        interruption
-            .iter()
-            .any(|f| matches!(media(&media_frame(f)), MediaFrameOutcome::BargeIn(_)))
-    );
+    assert!(talks_over());
     assert_eq!(action_result(&host)["error"], kept["error"]);
     assert!(!hung_up());
     let said = leg.playback().len();
@@ -708,7 +688,6 @@ fn caller_audio_during_a_realtime_socket_drop_reaches_the_model_in_order_after_r
     let leg = Arc::new(RecordingCallControl::default());
     let handler = VoiceHandler::new(
         "https://voice.example.test",
-        BargeInConfig::default(),
         ReconnectConfig::default(),
         Arc::clone(&leg) as Arc<dyn CallControlSink>,
         Arc::new(NullSink),
@@ -729,7 +708,7 @@ fn caller_audio_during_a_realtime_socket_drop_reaches_the_model_in_order_after_r
             assert_eq!(leg.caller_audio("CA-DROP").len(), 10);
             assert_eq!(handler.on_realtime_reconnected("CA-DROP"), 10);
         }
-        assert_eq!(handler.on_inbound_mulaw("CA-DROP", frame, 20, now), None);
+        handler.on_inbound_mulaw("CA-DROP", frame, 20, now);
     }
 
     let heard = leg.caller_audio("CA-DROP");
