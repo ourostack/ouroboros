@@ -2,6 +2,7 @@ import { createHash } from "node:crypto"
 import * as fs from "node:fs"
 import * as path from "node:path"
 import { writeJsonAtomicSync } from "../heart/atomic-file"
+import type { CrossChatNotSent } from "../heart/cross-chat-delivery"
 import { emitNervesEvent } from "../nerves/runtime"
 
 /**
@@ -22,6 +23,17 @@ export type NoticeDecision =
   | { action: "send"; text: string }
   | { action: "suppress"; reason: "duplicate" | "backoff" }
   | { action: "hold"; reason: "paused" }
+
+/**
+ * What an agent is told when a Teams message it sent on purpose is kept back, and how it can still go out. The guard counts
+ * a try before the send is known to work, so its reasons never say the person has it; already_sent is words Teams accepted.
+ */
+export const NOT_SENT: Record<Exclude<NoticeDecision, { action: "send" }>["reason"] | "already_sent", { notSent: CrossChatNotSent; detail: string }> = {
+  already_sent: { notSent: "repeated", detail: "these exact words went to them in the last 15 minutes, so nothing was sent this time; word it differently to send it" },
+  duplicate: { notSent: "withheld", detail: "the same words, numbers aside, were sent or tried recently, so nothing was sent this time and they may not have it; word it differently to send it" },
+  backoff: { notSent: "withheld", detail: "it reads as a quota, timeout or missing-file error, and one like it was sent or tried recently, so nothing was sent this time and they may not have it; leave out words like quota, 429 or timed out to send it" },
+  paused: { notSent: "paused", detail: "they paused notices, so nothing was sent now; it is kept for their return summary" },
+}
 
 interface NoticeEntry {
   lastSentAt: number

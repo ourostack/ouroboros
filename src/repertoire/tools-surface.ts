@@ -12,6 +12,9 @@ import { getProactiveInternalContentBlockReason, isHeldForReturnReason, isReturn
 import { emitNervesEvent } from "../nerves/runtime";
 import * as path from "path";
 import type { AttentionItem } from "../arc/attention-types";
+import type { CrossChatDirectDeliveryResult } from "../heart/cross-chat-delivery";
+import { NOT_SENT } from "../senses/notice-guard";
+import type { ProactiveTeamsSessionSendResult } from "../senses/teams";
 import { placeTrustedFriendVoiceOutboundCall } from "../senses/voice/outbound";
 import type { ToolDefinition, ToolDoorCard, VoiceCallAudioRequest } from "./tools-base";
 import { withCode } from "./tool-error-code";
@@ -148,7 +151,7 @@ interface OutreachSession { friendId: string; friendName?: string; channel: stri
  * refused: the sense's content guard refused the text itself, so no other chat may carry it either.
  */
 type OutreachAttempt =
-  | { status: "delivered" | "forwarded" | "unconfirmed"; detail: string }
+  | { status: "delivered" | "forwarded" | "repeated" | "withheld" | "queued" | "unconfirmed"; detail: string }
   | { status: "unsent"; why: string }
   | { status: "refused"; why: string; imageProblem?: boolean }
 type OutreachSenders = Record<"bluebubbles" | "telegram" | "teams", (target: OutreachSession) => Promise<OutreachAttempt>>
@@ -213,10 +216,19 @@ export async function sendSpontaneousOutreach(
 const CONTENT_REFUSALS: ReadonlySet<string> = new Set(["internal_content_blocked", "blocked_meta_content"])
 const unconfirmedDetail = (sense: string): string =>
   `the ${sense} send failed partway, so it may have reached them; don't resend unless they say they didn't get it`
-const teamsForwardedDetail = (machine: string): string => `handed to ${machine}, which runs Teams; it sends on its next sync`
+const teamsForwardedDetail = (machine: string): string => `handed to ${machine}, which runs Teams; it sends on its next sync, unless it keeps it back as a repeat or because they paused notices`
 /** A Teams send_error may have gone out unless Teams said it was not sent. */
 const teamsSendMayHaveGoneOut = (sent: { reason?: string; delivery?: { state: string } }): boolean =>
   sent.delivery?.state === "unknown" || (sent.reason === "send_error" && sent.delivery?.state !== "not_sent")
+
+/** What a Teams or Telegram send that needs no retry came to: sent, or nothing sent this time and why. */
+const settledTeams = ({ suppressed }: Pick<ProactiveTeamsSessionSendResult, "suppressed">): { status: "delivered" | "repeated" | "withheld" | "queued"; detail: string } => {
+  if (!suppressed) return { status: "delivered", detail: "sent to Teams now" }
+  const { notSent, detail } = NOT_SENT[suppressed]
+  return { status: notSent === "paused" ? "queued" : notSent, detail }
+}
+const settledTelegram = ({ notSent, detail }: Pick<CrossChatDirectDeliveryResult, "notSent" | "detail">): { status: "delivered" | "repeated"; detail: string } =>
+  notSent ? { status: "repeated", detail } : { status: "delivered", detail: "sent to Telegram now" }
 
 /** How each push sense sends one spontaneous message, and what its outcome means. */
 export function spontaneousOutreachSenders(agentName: string, agentRoot: string, content: string, queueItem?: AttentionItem, imagePath?: string): OutreachSenders {
@@ -247,7 +259,7 @@ export function spontaneousOutreachSenders(agentName: string, agentRoot: string,
         deliveryId: queueItem?.obligationId ? `surface:${queueItem.obligationId}:${hash}` : `surface:${hash}`,
         intent: "generic_outreach",
       })
-      if (delivered.status === "delivered_now") return { status: "delivered", detail: "sent to Telegram now" }
+      if (delivered.status === "delivered_now") return settledTelegram(delivered)
       if (delivered.status === "forwarded") return { status: "forwarded", detail: `handed to the machine that runs Telegram: ${delivered.detail}` }
       return { status: "unsent", why: delivered.detail ?? delivered.status }
     },
@@ -257,7 +269,7 @@ export function spontaneousOutreachSenders(agentName: string, agentRoot: string,
       const { sendTeamsOffTurn } = await import("../senses/teams-off-turn")
       const sent = await sendTeamsOffTurn({ friendId: target.friendId, key: target.key, text: content, origin: "proactive", captureReceipt: true }, { agentRoot })
       if (sent?.forwardedTo) return { status: "forwarded", detail: teamsForwardedDetail(sent.forwardedTo) }
-      if (sent?.delivered) return { status: "delivered", detail: "sent to Teams now" }
+      if (sent?.delivered) return settledTeams(sent)
       if (sent && teamsSendMayHaveGoneOut(sent)) return { status: "unconfirmed", detail: unconfirmedDetail("Teams") }
       if (sent?.reason && CONTENT_REFUSALS.has(sent.reason)) return { status: "refused", why: sent.reason }
       return { status: "unsent", why: sent?.reason ?? "not available here" }
@@ -315,7 +327,7 @@ export async function routeSurfaceToFriend(agentName: string, friendId: string, 
         deliveryId,
         intent: "generic_outreach",
       })
-      if (delivered.status === "delivered_now") return { status: "delivered", detail: "sent to Telegram now" }
+      if (delivered.status === "delivered_now") return settledTelegram(delivered)
       if (delivered.status === "forwarded") return { status: "forwarded", detail: `handed to the machine that runs Telegram: ${delivered.detail}` }
       return queueToSession(target, detail)
     }
@@ -324,7 +336,7 @@ export async function routeSurfaceToFriend(agentName: string, friendId: string, 
       const { sendTeamsOffTurn } = await import("../senses/teams-off-turn")
       const sent = await sendTeamsOffTurn({ friendId: target.friendId, key: target.key, text: content, origin: "proactive", captureReceipt: true }, { agentRoot })
       if (sent?.forwardedTo) return { status: "forwarded", detail: teamsForwardedDetail(sent.forwardedTo) }
-      if (sent?.delivered) return { status: "delivered", detail: "sent to Teams now" }
+      if (sent?.delivered) return settledTeams(sent)
       if (sent && teamsSendMayHaveGoneOut(sent)) return { status: "unconfirmed", detail: unconfirmedDetail("Teams") }
       if (sent?.reason && CONTENT_REFUSALS.has(sent.reason)) {
         const held = getProactiveInternalContentBlockReason(content)
@@ -563,8 +575,8 @@ export const surfaceToolDefinition: ToolDefinition = {
           recipient: targetFriendId,
           channel: queueItem?.channel ?? args.channel ?? "surface",
           reason: result.status === "failed" ? "blocked" : "answer",
-          // forwarded and unconfirmed most likely reach them; deferred and queued wait for their next message.
-          result: result.status === "forwarded" || result.status === "unconfirmed" ? "sent" : result.status,
+          // forwarded and unconfirmed most likely reach them; repeated and withheld sent nothing; deferred and queued wait for their next message.
+          result: result.status === "forwarded" || result.status === "unconfirmed" ? "sent" : result.status === "repeated" || result.status === "withheld" ? "blocked" : result.status,
           rawStatus: result.status,
           ...(queueItem ? { routeKind: "originator" } : {}),
           ...(result.status === "failed" ? { error: result.detail ?? "surface route failed" } : {}),

@@ -6,9 +6,11 @@ import { emitNervesEvent } from "../nerves/runtime"
 export interface SurfaceRouteResult {
   /**
    * forwarded: handed to the machine that runs the sense, which sends it. deferred: not sent, saved for their next message.
+   * repeated: nothing was sent this time, since this chat already has these exact words.
+   * withheld: a guard kept it back and they may not have it, so a held thought stays held and can be sent in other words.
    * unconfirmed: the send failed partway and may have reached them, so nothing else is tried or saved.
    */
-  status: "delivered" | "forwarded" | "unconfirmed" | "queued" | "deferred" | "failed"
+  status: "delivered" | "forwarded" | "repeated" | "withheld" | "unconfirmed" | "queued" | "deferred" | "failed"
   detail?: string
 }
 
@@ -129,7 +131,7 @@ export async function handleSurface(input: HandleSurfaceInput): Promise<string> 
   // On successful routing with delegationId:
   // 1. Advance obligation to "returned" (disk FIRST — crash safety)
   // 2. Dequeue from process-local queue (AFTER obligation advance)
-  if (queueItem && result.status !== "failed") {
+  if (queueItem && result.status !== "failed" && result.status !== "withheld") {
     if (queueItem.obligationId) {
       advanceObligation(queueItem.obligationId, {
         status: "returned",

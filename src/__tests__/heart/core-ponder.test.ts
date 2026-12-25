@@ -1018,13 +1018,13 @@ describe("ponder packets in runAgent", () => {
 
     expect(mockCreate).toHaveBeenCalledTimes(3)
     expect(callbacks.onClearText).toHaveBeenCalledTimes(3)
-    expect(delivered.join("")).toBe("I could not start the private pass. No private-attention packet was created, so no return work was queued.")
+    expect(delivered.join("")).toBe("I haven't started separate work on this, so don't expect a follow-up from this message.")
     expect(mockCreatePonderPacket).not.toHaveBeenCalled()
     expect(mockCreateReturnObligation).not.toHaveBeenCalled()
     expectNoPonderWake()
     expect(result.outcome).toBe("blocked")
     expect(result.completion).toEqual({
-      answer: "I could not start the private pass. No private-attention packet was created, so no return work was queued.",
+      answer: "I haven't started separate work on this, so don't expect a follow-up from this message.",
       intent: "blocked",
     })
   })

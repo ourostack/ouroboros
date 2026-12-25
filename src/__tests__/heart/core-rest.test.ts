@@ -542,6 +542,9 @@ describe("rest tool in runAgent", () => {
     expect(unansweredActLines([scan])).toBe("ACT: revive lane-a\nACT: indented counts")
     expect(unansweredActLines([scan, sent])).toBeNull()
     expect(unansweredActLines([scan, { ...sent, result: "queued for later\nari isn't reachable now" }])).toBeNull()
+    expect(unansweredActLines([scan, { ...sent, result: "not sent now\nthese exact words already went to this chat" }])).toBeNull()
+    for (const kept of ["repeated", "withheld", "queued"]) expect(unansweredActLines([scan, { name: "surface", args: {}, result: `${kept} — nothing was sent` }])).toBeNull()
+    expect(unansweredActLines([scan, { name: "surface", args: {}, result: "deferred — not sent (code: surface-not-sent)" }])).not.toBeNull()
     // Quoted ACT: lines in a file read are not work this turn.
     expect(unansweredActLines([{ ...scan, name: "read_file" }])).toBeNull()
     expect(unansweredActLines([scan, { ...sent, result: "failed\nbluebubbles send failed (code: delivery-failed)" }])).not.toBeNull()
@@ -913,7 +916,7 @@ describe("rest tool in runAgent", () => {
 
     expect(mockCreate).toHaveBeenCalledTimes(3)
     expect(result).toMatchObject({ outcome: "blocked", completion: { intent: "blocked" } })
-    expect(callbacks.onTextChunk).toHaveBeenCalledWith(expect.stringContaining("I could not finish the change that failed earlier"))
+    expect(callbacks.onTextChunk).toHaveBeenCalledWith(expect.stringContaining("I stopped without confirming the change that failed earlier"))
     expect(result.completion?.answer).not.toContain("lane is healthy")
     // People never see raw tool names, and Telegram would render their underscores as italics.
     expect(result.completion?.answer).not.toContain("house_chore")

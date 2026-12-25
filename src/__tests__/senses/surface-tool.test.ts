@@ -1026,7 +1026,7 @@ describe("surface tool", () => {
       const { surfaceToolDefinition } = await import("../../repertoire/tools-surface")
       const result = await surfaceToolDefinition.handler({ content: "over to the mini", friendId: "ari", channel: "teams" }, { delegatedOrigins: [] } as any)
 
-      expect(result).toBe("forwarded — handed to aris-mac-mini, which runs Teams; it sends on its next sync")
+      expect(result).toBe("forwarded — handed to aris-mac-mini, which runs Teams; it sends on its next sync, unless it keeps it back as a repeat or because they paused notices")
       expect(fs.writeFileSync).not.toHaveBeenCalledWith(expect.stringMatching(/\/state\/pending\//), expect.anything())
     })
 
@@ -1174,7 +1174,7 @@ describe("surface tool", () => {
       const { surfaceToolDefinition } = await import("../../repertoire/tools-surface")
       const result = await surfaceToolDefinition.handler({ content: "over to the mini", friendId: "friend-1" }, { delegatedOrigins: [] } as any)
 
-      expect(result).toBe("forwarded — handed to mini-host, which runs Teams; it sends on its next sync")
+      expect(result).toBe("forwarded — handed to mini-host, which runs Teams; it sends on its next sync, unless it keeps it back as a repeat or because they paused notices")
       expect(fs.writeFileSync).not.toHaveBeenCalled()
     })
 
@@ -1313,6 +1313,34 @@ describe("surface tool", () => {
       expect(result).toBe("unconfirmed — the iMessage send failed partway, so it may have reached them; don't resend unless they say they didn't get it")
       expect(mockSendTelegramAwaitFollowUp).not.toHaveBeenCalled()
       expect(fs.writeFileSync).not.toHaveBeenCalled()
+    })
+
+    it.each([
+      ["telegram", "telegram_777_42", "repeated — these exact words already went to this chat", ""],
+      ["teams", "a:chat-1", "repeated — these exact words went to them in the last 15 minutes, so nothing was sent this time; word it differently to send it", "already_sent"],
+      ["teams", "a:chat-1", "withheld — the same words, numbers aside, were sent or tried recently, so nothing was sent this time and they may not have it; word it differently to send it", "duplicate"],
+    ])("surfaceToolDefinition says a repeat on %s was not sent again, outreach and held thought alike, and keeps a thought they may not have", async (channel, key, said, suppressed) => {
+      mockSendTelegramAwaitFollowUp.mockResolvedValue({ status: "delivered_now", notSent: "repeated", detail: "these exact words already went to this chat" })
+      mockSendTeamsOffTurn.mockResolvedValue({ delivered: true, suppressed })
+      mockListSessionActivity.mockReturnValue([session(channel, key)])
+      const recordSurfaceAttempt = vi.fn()
+
+      const { surfaceToolDefinition } = await import("../../repertoire/tools-surface")
+      expect(await surfaceToolDefinition.handler({ content: "the build is out", friendId: "friend-1" }, { delegatedOrigins: [], habitSession: { recordSurfaceAttempt } } as any)).toBe(said)
+      expect(recordSurfaceAttempt).toHaveBeenCalledWith(expect.objectContaining({ result: "blocked", rawStatus: said.split(" ")[0] }))
+      const held = { id: "held-1", friendId: "friend-1", friendName: "Robin", channel, key, delegatedContent: "think", source: "drained", timestamp: 1 }
+      const delegatedOrigins = [held]
+      expect(await surfaceToolDefinition.handler({ content: "the build is out", delegationId: "held-1" }, { delegatedOrigins } as any)).toBe(said)
+      expect(delegatedOrigins).toHaveLength(said.startsWith("withheld") ? 1 : 0)
+    })
+
+    it("surfaceToolDefinition says a paused Teams notice is kept, not sent", async () => {
+      mockSendTeamsOffTurn.mockResolvedValue({ delivered: true, suppressed: "paused" })
+      mockListSessionActivity.mockReturnValue([session("teams", "a:chat-1")])
+
+      const { surfaceToolDefinition } = await import("../../repertoire/tools-surface")
+      expect(await surfaceToolDefinition.handler({ content: "the build is out", friendId: "friend-1" }, { delegatedOrigins: [] } as any))
+        .toBe("queued — they paused notices, so nothing was sent now; it is kept for their return summary")
     })
 
     it("surfaceToolDefinition treats a Teams send that may have gone out as unconfirmed, and one Teams refused as not sent", async () => {

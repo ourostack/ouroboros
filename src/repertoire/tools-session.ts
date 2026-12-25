@@ -183,7 +183,7 @@ function renderCrossChatDeliveryStatus(
         ? "blocked"
         : "errored"
   const lead = result.status === "delivered_now"
-    ? "delivered now"
+    ? result.notSent ? "not sent now" : "delivered now"
     : result.status === "queued_for_later"
       ? "queued for later"
       : result.status === "blocked"
@@ -201,7 +201,8 @@ function renderCrossChatDeliveryStatus(
   return story
 }
 
-function normalizeHabitSendStatus(status: CrossChatDeliveryResult["status"]): "delivered_now" | "queued" | "blocked" | "failed" | "unavailable" {
+function normalizeHabitSendStatus({ status, notSent }: CrossChatDeliveryResult): "delivered_now" | "queued" | "blocked" | "failed" | "unavailable" {
+  if (notSent) return notSent === "paused" ? "queued" : "blocked"
   return status === "queued_for_later" ? "queued" : status
 }
 
@@ -210,8 +211,8 @@ function recordHabitSendAttempt(ctx: ToolContext | undefined, args: { friendId: 
     recipient: args.friendId,
     channel: args.channel,
     reason: result.status === "blocked" ? "blocked" : result.status === "failed" ? "other" : "status",
-    result: normalizeHabitSendStatus(result.status),
-    rawStatus: result.rawStatus ?? result.status,
+    result: normalizeHabitSendStatus(result),
+    rawStatus: result.notSent ?? result.rawStatus ?? result.status,
     ...(result.status === "blocked" || result.status === "failed" ? { error: result.detail } : {}),
   })
 }
@@ -935,8 +936,12 @@ export const sessionToolDefinitions: ToolDefinition[] = [
             if (result.forwardedTo) {
               return {
                 status: "forwarded",
-                detail: `forwarded to ${result.forwardedTo}, which runs Teams; it sends on its next sync, usually within a couple of minutes`,
+                detail: `forwarded to ${result.forwardedTo}, which runs Teams; it sends on its next sync, usually within a couple of minutes, unless it keeps it back as a repeat or because they paused notices`,
               } as const
+            }
+            if (result.suppressed) {
+              const { NOT_SENT } = await import("../senses/notice-guard")
+              return { status: "delivered_now", ...NOT_SENT[result.suppressed] } as const
             }
             if (result.delivered) {
               return {

@@ -2085,7 +2085,7 @@ export interface ProactiveTeamsSessionSendResult {
   delivered: boolean
   reason?: "friend_not_found" | "trust_skip" | "missing_target" | "send_error" | "internal_content_blocked"
   /** Set with `delivered: true` when the notice guard dropped or held the send on purpose. */
-  suppressed?: "duplicate" | "backoff" | "paused"
+  suppressed?: "already_sent" | "duplicate" | "backoff" | "paused"
   delivery?: {
     state: "accepted" | "not_sent" | "unknown"
     conversationId?: string

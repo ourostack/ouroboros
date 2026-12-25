@@ -1262,14 +1262,19 @@ export function createTelegramSenseApp(options: CreateTelegramSenseAppOptions): 
       const obligation = findPendingObligationForRequest(agentRoot, { requestId: request.requestId, owedTo: { friendId: request.friendId, channel: "telegram", key: requestedKey } })
       if (obligation && !obligation.returnReadyAt) markObligationReturnReady(agentRoot, obligation.id, request.deliveryId ?? `telegram-return:${request.requestId}`)
       const expiry = request.deliveryId?.endsWith(":expired") === true
+      const idempotencyKey = `await-${expiry ? "expiry-" : ""}follow-up:${request.requestId}:${createHash("sha256").update(request.deliveryId ?? request.content).digest("hex")}`
+      // The journal never sends one key twice, so a finished receipt here means that nothing goes out this time.
+      const earlier = getEffectJournal().readByIdempotencyKey(idempotencyKey)
+      const alreadySentAt = earlier?.parts.every((part) => part.state === "accepted" || part.state === "session_recorded") ? earlier.parts.at(-1)?.acceptedAt : undefined
       const artifact = await executeAuthorizedEffect({
-        idempotencyKey: `await-${expiry ? "expiry-" : ""}follow-up:${request.requestId}:${createHash("sha256").update(request.deliveryId ?? request.content).digest("hex")}`,
+        idempotencyKey,
         target: { kind: "approved_relationship", friendId: request.friendId, sessionKey, requestId: request.requestId },
         authorClass: "butler",
         effect: { kind: "text", text: request.content },
         ...(obligation ? { obligationReturnId: obligation.id } : {}),
       })
       await recordAcceptedEffects(getSenseSessionPath(options.agentName, request.friendId, "telegram", sessionKey, agentRoot), [artifact])
+      if (alreadySentAt) return { status: "delivered_now", notSent: "repeated", detail: `these exact words already went to this chat (${alreadySentAt}), so nothing was sent this time; word it differently to send it` }
       return { status: "delivered_now", detail: "sent to the exact request-bound Telegram chat" }
     } catch (error) {
       return { status: "blocked", detail: error instanceof Error ? error.message : String(error) }
