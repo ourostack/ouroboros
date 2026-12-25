@@ -415,7 +415,8 @@ impl Mailbox {
             let lines: Vec<String> = words.into_iter().chain(job.file_notes()).collect();
             let pictures = job.read().filter_map(|file| file.picture.as_ref());
             let pictures = pictures.map(|(_, block)| block.clone()).collect();
-            self.token.steer_with(lines.join("\n"), pictures);
+            let sent_ms = job.params.sent_at;
+            self.token.steer_said(lines.join("\n"), pictures, sent_ms);
         }
         self.steers.push(Some(job));
     }

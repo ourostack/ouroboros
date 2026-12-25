@@ -177,7 +177,7 @@ fn waiting(req: &TurnRequest, since_ms: u64) -> Option<ouro_core::waiting::Waiti
         .unwrap_or("The person");
     Some(ouro_core::waiting::Waiting {
         who: waits.then(|| who.into()),
-        since_ms,
+        wait: ouro_core::waiting::Wait::since(since_ms),
         sense: to.sense.clone(),
         conversation_id: to.conversation_id.clone(),
         streams: chat.is_some_and(|(_, streams, _)| *streams),
@@ -5965,6 +5965,9 @@ impl Daemon {
         if cut_off.is_some() {
             resume::restore_imessage_calls(&history, key, &cfg);
             wrote_already(&mut cfg, &resume::delivered(&history, key));
+            if let (Some(w), Some(wait)) = (&mut cfg.waiting, resume::waited(&history, key)) {
+                w.wait = wait;
+            }
         }
         let log = self.log_sink();
         let model = SessionMediaExecutor::new(
@@ -8584,7 +8587,11 @@ mod waiting_tests {
     fn a_one_to_one_chat_turn_shows_who_is_waiting() {
         let w = waiting(&dm("teams"), 7).unwrap();
         assert_eq!(
-            (w.who.as_deref(), w.since_ms, w.conversation_id.as_str()),
+            (
+                w.who.as_deref(),
+                w.wait.since_ms,
+                w.conversation_id.as_str()
+            ),
             (Some("Ari"), 7, "chat-1")
         );
         assert!(w.streams);

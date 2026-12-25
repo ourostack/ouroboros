@@ -348,7 +348,7 @@ fn chatting(
 ) -> (Host, SenseClient, Arc<Outbox>, Arc<ManualClock>) {
     let clock = Arc::new(ManualClock::new(now));
     let tool = NoteTool(root.join("notes.txt"), stuck);
-    let daemon = Daemon::open(root).unwrap().with_tools(Box::new(tool));
+    let daemon = Daemon::open(root).unwrap().with_extra_tools(Arc::new(tool));
     let daemon = Arc::new(daemon.with_clock(Arc::clone(&clock) as Arc<dyn Clock>));
     let mut config = host_config_from_daemon(&daemon, vec![]);
     config.typing_renew_ms = 20;
@@ -625,6 +625,98 @@ fn a_chat_turn_reads_no_message_twice_after_a_restart_and_hears_how_old_the_othe
         "{last}"
     );
     assert_eq!(*outbox.0.lock().unwrap(), [REPLY]);
+    sense.shutdown();
+    host.shutdown();
+}
+
+const ANSWER: &str = "it is noted";
+
+/// Answers with `send_message`, then calls `note`, where a stuck one stays, then rests.
+struct AnsweringModel {
+    stuck: Arc<Stuck>,
+    asked: Mutex<Vec<Vec<Message>>>,
+}
+
+impl AnsweringModel {
+    fn new(stuck: Arc<Stuck>) -> Arc<Self> {
+        let asked = Mutex::default();
+        Arc::new(Self { stuck, asked })
+    }
+}
+
+impl ModelExecutor for AnsweringModel {
+    fn complete(&self, req: &ModelRequest, _: &CancelToken) -> Result<ModelStream, ModelError> {
+        self.asked.lock().unwrap().push(req.messages.clone());
+        let calls = req.messages.iter().filter(|m| m.has_tool_use()).count();
+        let to = json!({"sense": "imessage", "conversation_id": "sam", "text": ANSWER});
+        let call = |name: &str, input: Value| {
+            vec![
+                ModelEvent::Block(ContentBlock::tool_use(format!("call_{calls}"), name, input)),
+                ModelEvent::Stop(StopReason::ToolUse),
+            ]
+        };
+        let events = match calls {
+            0 => call("send_message", to),
+            1 => {
+                self.stuck.stay();
+                call("note", json!({}))
+            }
+            _ => vec![
+                ModelEvent::TextDelta("NO_REPLY".into()),
+                ModelEvent::Stop(StopReason::EndTurn),
+            ],
+        };
+        Ok(Box::new(events.into_iter().map(Ok)))
+    }
+}
+
+/// Re-entered by the test below: a daemon killed after it answered the message its turn opened
+/// with, and before it read one sent four minutes later.
+#[test]
+#[ignore = "child-process helper; run by the test below"]
+fn daemon_that_dies_after_answering() {
+    let mut line = String::new();
+    std::io::stdin().read_line(&mut line).unwrap_or_default();
+    if line.trim().is_empty() {
+        return;
+    }
+    let root = Path::new(line.trim());
+    let stuck = Arc::new(Stuck(Some(Default::default())));
+    let brain = AnsweringModel::new(Arc::clone(&stuck)) as Arc<dyn ModelExecutor>;
+    let (_host, sense, outbox, clock) = chatting(root, Arc::clone(&stuck), brain, NOON);
+    say(&sense, "m1", "note it", NOON);
+    stuck.wait_for(1);
+    assert_eq!(*outbox.0.lock().unwrap(), [ANSWER]);
+    clock.advance(4 * MIN);
+    say(&sense, "m2", UNREAD, NOON + 4 * MIN);
+    println!("{STUCK}");
+    std::thread::sleep(PATIENCE);
+}
+
+/// After a restart the wait counted from noon, though that message had its answer (ouroboros#3554).
+#[test]
+fn a_chat_turn_that_goes_on_counts_the_wait_from_the_message_not_answered_yet() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = chat_bundle(dir.path());
+    killed_once_stuck(
+        "restart_resumes_turns::daemon_that_dies_after_answering",
+        &root,
+    );
+    let alive = Arc::new(Stuck(None));
+    let model = AnsweringModel::new(Arc::clone(&alive));
+    let brain = Arc::clone(&model) as Arc<dyn ModelExecutor>;
+    let (host, sense, outbox, _) = chatting(&root, alive, brain, NOON + 6 * MIN);
+    let store = ArcStore::open_bundle(&root).unwrap();
+    until_over(&store, &[CHAT, "imessage:imessage:m2"]);
+    assert!(host.wait_idle(PATIENCE));
+    let asked = model.asked.lock().unwrap();
+    let last = serde_json::to_string(asked.last().unwrap()).unwrap();
+    assert!(
+        last.contains("[Sam has waited 2 min for your reply; you last wrote to them 6 min ago."),
+        "{last}"
+    );
+    assert_eq!(last.matches("Sam has waited").count(), 2, "{last}");
+    assert!(outbox.0.lock().unwrap().is_empty(), "nothing is sent twice");
     sense.shutdown();
     host.shutdown();
 }

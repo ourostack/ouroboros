@@ -25,7 +25,7 @@ use crate::policy::{
 };
 use crate::redact::SecretRedactor;
 use crate::telemetry::{Level, TelemetryEvent, TelemetrySink};
-use crate::waiting::{NOT_SENT, Waiting};
+use crate::waiting::{NOT_SENT, Wait, Waiting};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -5762,10 +5762,24 @@ fn deliver_steering(
     cfg: &TurnConfig,
     history: &mut Vec<Message>,
     dctx: &mut DriveContext<'_, '_, '_>,
+    wait: &mut Option<Wait>,
 ) -> Result<(), TurnError> {
     let (count, read_before, blocks) = deps.cancel.preview_guidance();
+    let mut waits = *wait;
+    if let Some(waits) = &mut waits {
+        let now_ms = deps.clock.now_ms();
+        for sent_ms in deps.cancel.said(count) {
+            // A sense that doesn't say when, or whose clock is ahead, means now.
+            waits.read(if sent_ms == 0 {
+                now_ms
+            } else {
+                sent_ms.min(now_ms)
+            });
+        }
+    }
     let before = history.len();
     let tail = history.last().map_or(0, |m| m.content.len());
+    let waited = history.last().and_then(|m| m.wait);
     push_user_blocks(history, blocks);
     let mut prior_ids = None;
     let result = (|| {
@@ -5783,6 +5797,9 @@ fn deliver_steering(
                 deps.cancel.step_note_ids(count),
             ));
         }
+        if let Some(last) = history.last_mut() {
+            last.wait = waits;
+        }
         persist_step(history, dctx.commit_history, dctx.ownership_fence)?;
         // The host records which messages this checkpoint contains by counting
         // what remains in the mailbox. Later arrivals must still be there.
@@ -5798,9 +5815,11 @@ fn deliver_steering(
         history.truncate(before);
         if let Some(last) = history.last_mut() {
             last.content.truncate(tail);
+            last.wait = waited;
         }
         return Err(error);
     }
+    *wait = waits;
     if count > 0 {
         deps.telemetry
             .emit(event(deps, cfg, "turn_steered", Level::Info).attr("count", count));
@@ -5831,10 +5850,14 @@ fn drive(
     let mut ran_tool = dctx.prior_tool_effect;
     let mut empty_retried = false;
     let mut emitted_prior_step = false;
-    // When the agent last wrote to the person this turn answers (`cfg.waiting`).
-    let mut last_word_ms: Option<u64> = None;
+    // How long the person this turn answers (`cfg.waiting`) has waited.
+    let mut wait = cfg.waiting.as_ref().map(|w| w.wait);
     // Whether it wrote there with `send_message`: from then on its text goes nowhere.
     let mut wrote = (cfg.waiting.as_ref()).is_some_and(|w| w.wrote || just_spoke_to(w, history));
+    // An earlier attempt's word that its steps don't time.
+    if let Some(wait) = wait.as_mut().filter(|_| wrote) {
+        wait.replied |= wait.last_word_ms.is_none();
+    }
     // A resumed reply is streamed again from its start.
     if let (false, Some(so_far), Some(cb)) = (
         wrote,
@@ -5866,13 +5889,14 @@ fn drive(
         }
         breaker.begin_step();
         let steps_left = cfg.step_budget.is_none_or(|b| breaker.steps() < b);
-        deliver_steering(deps, cfg, history, dctx)?;
+        deliver_steering(deps, cfg, history, dctx, &mut wait)?;
         // The reply this step goes on with, when the output token limit cut it.
         let so_far = mid_reply(history).0;
         let continuing = so_far.is_some();
         let mut req_messages = history.clone();
         for message in &mut req_messages {
             message.read_notes.clear();
+            message.wait = None;
         }
         // A provider needs all of the running turn's thinking to go on with it. An earlier turn's
         // may be signed for another route, which refuses the request.
@@ -6134,7 +6158,7 @@ fn drive(
             && dctx.observer.on_delta.is_some()
             && !text.trim().is_empty()
         {
-            last_word_ms = Some(deps.clock.now_ms());
+            wait.iter_mut().for_each(|w| w.wrote(deps.clock.now_ms()));
         }
         // Saved before any call runs. A resumed approval saves under its own fence instead.
         if dctx.ownership_fence.is_none() {
@@ -6172,16 +6196,19 @@ fn drive(
             }
             Step::Done(mut results) | Step::Steered(mut results) => {
                 ran_tool = true;
-                if let Some(w) = &cfg.waiting {
+                if let (Some(w), Some(wait)) = (&cfg.waiting, &mut wait) {
                     let now = deps.clock.now_ms();
                     if spoke_to(w, &calls, &results) {
-                        last_word_ms = Some(now);
+                        wait.wrote(now);
                         wrote = true;
                     }
-                    results.extend(w.line(now, last_word_ms, wrote).map(ContentBlock::text));
+                    results.extend(w.line(now, wait, wrote).map(ContentBlock::text));
                 }
                 results.extend(go_on(&calls));
-                history.push(Message::user(results));
+                history.push(Message {
+                    wait,
+                    ..Message::user(results)
+                });
                 commit_step(
                     history,
                     dctx.observer,
