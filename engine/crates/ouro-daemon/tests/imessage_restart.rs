@@ -502,8 +502,14 @@ struct Participant(Child);
 impl Participant {
     fn start(root: &Path, port: u16, send: Send, phase: Phase) -> Self {
         let home = root.parent().unwrap();
+        let mut command = Command::new(std::env::current_exe().unwrap());
+        command.env_clear();
+        #[cfg(windows)]
+        if let Some(system) = std::env::var_os("SystemRoot") {
+            command.env("SystemRoot", system);
+        }
         let mut child = Self(
-            Command::new(std::env::current_exe().unwrap())
+            command
                 .args([
                     "--ignored",
                     "--exact",
@@ -516,7 +522,9 @@ impl Participant {
                 .env("XDG_CONFIG_HOME", home.join("config"))
                 .env("XDG_DATA_HOME", home.join("data"))
                 .env("XDG_CACHE_HOME", home.join("cache"))
-                .env_remove("OURO_AGENT_HOME")
+                .env("TMPDIR", home)
+                .env("TMP", home)
+                .env("TEMP", home)
                 .stdin(Stdio::piped())
                 .spawn()
                 .unwrap(),
@@ -600,6 +608,10 @@ fn restart(text: &str, send: Send, stop_at: usize, view: History) -> Recovery {
     assert!(before.receipt.is_none() && before.supports_idempotency);
     chat.reads_after.clear();
 
+    // Recovery must use the original staged bytes and key, never the current file at this path.
+    for (name, _) in send.files() {
+        std::fs::write(root.join(name), "A newer draft.").unwrap();
+    }
     if matches!(view, History::Legacy) {
         // An upgrade keeps the host journal, but the old sense never wrote a delivery ledger.
         std::fs::rename(&staging, root.join("old-staging")).unwrap();
@@ -703,6 +715,9 @@ fn missing_or_ambiguous_evidence_warns_the_agent_instead_of_resending() {
         History::TwoMatches,
         History::Changed("dateCreated", json!(1)),
         History::Changed("isFromMe", json!(false)),
+        History::Changed("tempGuid", json!("other-send")),
+        History::Changed("chatGuid", json!("another-chat")),
+        History::Changed("isSent", json!(false)),
         History::Changed("threadOriginatorGuid", json!("different-thread")),
         History::Changed("text", json!("Meet at one.")),
         History::Changed("associatedMessageGuid", json!("p:0/another-message")),
