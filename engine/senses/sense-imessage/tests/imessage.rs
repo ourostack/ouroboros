@@ -327,17 +327,26 @@ fn start_scripted_bb(replies: Vec<ScriptedReply>) -> std::io::Result<std::net::S
         .server_addr()
         .to_ip()
         .ok_or_else(|| std::io::Error::other("no ip"))?;
-    let queue = Arc::new(Mutex::new(VecDeque::from(replies)));
+    let mut replies = replies.into_iter();
     std::thread::spawn(move || {
         for mut req in server.incoming_requests() {
             let mut body = String::new();
             let _ = req.as_reader().read_to_string(&mut body);
-            // Looking a sent text up again isn't one of the scripted calls.
-            if *req.method() == tiny_http::Method::Get && req.url().starts_with("/api/v1/message/")
+            let path = req.url().split('?').next().unwrap();
+            if *req.method() == tiny_http::Method::Post && path == "/api/v1/message/query" {
+                let ask: Value = serde_json::from_str(&body).unwrap();
+                let reply = json!({"status": 200, "data": [], "metadata": {
+                    "offset": 0, "limit": ask["limit"], "total": 0, "count": 0
+                }});
+                let _ = req.respond(tiny_http::Response::from_string(reply.to_string()));
+                continue;
+            }
+            if *req.method() == tiny_http::Method::Get
+                && let Some(guid) = path.strip_prefix("/api/v1/message/")
             {
-                let guid = req.url()["/api/v1/message/".len()..].split('?').next();
-                let fate = guid.and_then(|g| g.split_once("-error-"));
-                let error = fate.and_then(|(_, n)| n.parse::<i64>().ok());
+                let error = guid
+                    .split_once("-error-")
+                    .and_then(|(_, n)| n.parse::<i64>().ok());
                 let (status, data) = match error {
                     Some(error) => (200, json!({"error": error, "dateDelivered": null})),
                     None => (404, Value::Null),
@@ -349,16 +358,13 @@ fn start_scripted_bb(replies: Vec<ScriptedReply>) -> std::io::Result<std::net::S
                 );
                 continue;
             }
-            let next = queue
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .pop_front()
-                .unwrap_or_else(|| {
-                    ScriptedReply::Status(
-                        200,
-                        json!({"status": 200, "data": {"guid": "bb-sent-ok"}}).to_string(),
-                    )
-                });
+            if *req.method() != tiny_http::Method::Post || path != "/api/v1/message/text" {
+                let _ = req.respond(tiny_http::Response::empty(404));
+                continue;
+            }
+            let next = replies.next().unwrap_or_else(|| {
+                ScriptedReply::Status(500, json!({"message": "unexpected text send"}).to_string())
+            });
             match next {
                 ScriptedReply::Status(code, payload) => {
                     let _ = req.respond(
@@ -857,11 +863,29 @@ fn a_send_failure_outlives_a_restart_until_a_receipt_or_a_later_message_disprove
         (host, sense, listen)
     };
 
+    let expect_refusal = |host: &MockHost, id| {
+        let err = send_outbound(host, id, &format!("k-{id}"), "hi")
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(err.code, code::RETRYABLE, "send {id}: {err}");
+        assert!(
+            err.message.contains("(Messages error 33)"),
+            "send {id}: {err}"
+        );
+    };
     let (host, sense, _) = start("tok-1");
     for id in [1, 2] {
-        let sent = send_outbound(&host, id, &format!("k-{id}"), "hi").unwrap();
-        assert!(sent.is_err());
+        expect_refusal(&host, id);
     }
+    // Run catch-up's first query between sends without waiting for its background timer.
+    let query = sense_imessage::BlueBubblesApi::new(sense_imessage::BlueBubblesConfig {
+        base_url: format!("http://{bb}"),
+        password: "bb-pass".into(),
+        allow_loopback_http: true,
+        timeout: sense_imessage::DEFAULT_REQUEST_TIMEOUT,
+    })
+    .unwrap()
+    .newest_row();
     sense.stop();
 
     let (host, sense, listen) = start("tok-2");
@@ -870,8 +894,11 @@ fn a_send_failure_outlives_a_restart_until_a_receipt_or_a_later_message_disprove
     assert_eq!(body["consecutive_send_failures"], 2);
     let error = body["last_error"].as_str().unwrap();
     assert!(error.contains("(Messages error 33)"), "got: {error}");
-    let sent = send_outbound(&host, 3, "k-3", "hi").unwrap();
-    assert!(sent.is_ok());
+    let sent = send_outbound(&host, 3, "k-3", "hi")
+        .unwrap()
+        .unwrap_or_else(|err| panic!("third send after restart refused: {err}"));
+    assert_eq!(sent["external_message_id"], "bb-1");
+    assert_eq!(query.unwrap(), None);
     assert_eq!(
         get_health(listen).unwrap().0,
         503,
@@ -885,8 +912,7 @@ fn a_send_failure_outlives_a_restart_until_a_receipt_or_a_later_message_disprove
     let (host, sense, listen) = start("tok-3");
     let (_, body) = get_health(listen).unwrap();
     assert_eq!(body["consecutive_send_failures"], 0, "a receipt cleared it");
-    let sent = send_outbound(&host, 4, "k-4", "hi").unwrap();
-    assert!(sent.is_err());
+    expect_refusal(&host, 4);
     let failures = || get_health(listen).unwrap().1["consecutive_send_failures"].clone();
     let failed_at = get_health(listen).unwrap().1["last_failure_ms"]
         .as_u64()
