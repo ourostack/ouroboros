@@ -6916,6 +6916,24 @@ mod machine_identity_tests {
         );
         assert_eq!(id, "machine_000102030405060708090a0b0c0d0e0f");
         assert_eq!(first_use(&path).unwrap(), id);
+        // The Ubuntu rust-v2 job has Node, but no npm install. Rust-only builds still check the bytes.
+        if cfg!(target_os = "linux") && std::env::var_os("GITHUB_ACTIONS").is_some() {
+            let status = std::process::Command::new("node")
+                .current_dir(env!("CARGO_MANIFEST_DIR"))
+                .env("HOME", home.path())
+                .env("USERPROFILE", home.path())
+                .env_remove("NODE_OPTIONS")
+                .args([
+                    "--no-addons",
+                    "--no-global-search-paths",
+                    "tests/read-machine-identity.mjs",
+                ])
+                .arg(home.path())
+                .arg(id)
+                .status()
+                .unwrap();
+            assert!(status.success());
+        }
         assert_eq!(fs::read_to_string(path).unwrap(), written);
     }
 
@@ -7005,35 +7023,5 @@ mod machine_identity_tests {
             assert_eq!(id, "machine_first");
             assert_eq!(fs::read_to_string(path).unwrap(), winner);
         }
-    }
-
-    #[test]
-    #[ignore = "requires npm run build at the repository root"]
-    fn v1_loads_the_file_just_written_by_v2() {
-        let home = tempfile::tempdir().unwrap();
-        let path = home.path().join(".ouro-cli/machine.json");
-        let id = first_use(&path).unwrap();
-        let before = fs::read(&path).unwrap();
-        let status = std::process::Command::new("node")
-            .current_dir(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.."))
-            .env("HOME", home.path())
-            .env("USERPROFILE", home.path())
-            .args([
-                "-e",
-                r#"
-                const { loadOrCreateMachineIdentity } = require("./dist/heart/machine-identity")
-                const identity = loadOrCreateMachineIdentity({
-                  homeDir: process.argv[1], hostname: () => "unit-host",
-                  randomId: () => { throw Error("v1 tried to replace the v2 ID") },
-                })
-                require("node:assert/strict").equal(identity.machineId, process.argv[2])
-            "#,
-            ])
-            .arg(home.path())
-            .arg(id)
-            .status()
-            .unwrap();
-        assert!(status.success());
-        assert_eq!(fs::read(path).unwrap(), before);
     }
 }
