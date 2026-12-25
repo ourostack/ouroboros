@@ -1115,6 +1115,7 @@ pub(crate) fn format_trust(trust: Trust) -> &'static str {
         Trust::Stranger => "Stranger",
         Trust::Acquaintance => "Acquaintance",
         Trust::Friend => "Friend",
+        Trust::Own => "Own (your own work)",
         Trust::Family => "Family",
     }
 }
@@ -4329,15 +4330,10 @@ impl Daemon {
                     }
                 };
                 let trust = match input.get("trust").and_then(Value::as_str) {
-                    Some("stranger") => Trust::Stranger,
-                    Some("acquaintance") => Trust::Acquaintance,
-                    Some("family") => Trust::Family,
-                    Some("friend") | None | Some("") => Trust::Friend,
-                    Some(other) => {
-                        return Err(DaemonError::InvalidActionInput(format!(
-                            "unknown trust `{other}`"
-                        )));
-                    }
+                    None | Some("") => Trust::Own,
+                    Some(name) => Trust::parse(name).ok_or_else(|| {
+                        DaemonError::InvalidActionInput(format!("unknown trust `{name}`"))
+                    })?,
                 };
                 let m = match lanes {
                     Some(lanes) => lanes.executor(lane),

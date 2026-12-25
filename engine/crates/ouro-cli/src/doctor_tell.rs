@@ -396,7 +396,6 @@ pub(crate) fn send(
             &json!({
                 "message": text,
                 "lane": "outward",
-                "trust": "friend",
                 "inbound_key": key,
                 "transport": "mcp",
             }),

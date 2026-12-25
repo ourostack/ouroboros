@@ -9,6 +9,7 @@ mod daemon_cache_and_context;
 mod events;
 mod experiments;
 mod family_shell;
+mod guest_reads;
 mod hot_reload_and_hooks;
 mod imessage_restart;
 mod lanes_reminders_checkpoints;

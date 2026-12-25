@@ -4,6 +4,7 @@
 //! answer from the bundle on disk, redacted as the daemon redacts, and work while the daemon is
 //! down. `--friend` binds the conversation to a friend record, as v1's did.
 
+use ouro_core::exec::effective_trust;
 use ouro_core::{OsRng, Trust, random_hex};
 use ouro_daemon::{ControlClient, Daemon, DaemonDescriptor, TrustSource, read_descriptor};
 use ouro_mcp::{LinkError, ReadReply, TurnResult, V1Driver};
@@ -38,25 +39,6 @@ pub struct FriendBinding {
     pub trust: Option<Trust>,
 }
 
-fn trust_of(level: &str) -> Option<Trust> {
-    match level {
-        "stranger" => Some(Trust::Stranger),
-        "acquaintance" => Some(Trust::Acquaintance),
-        "friend" => Some(Trust::Friend),
-        "family" => Some(Trust::Family),
-        _ => None,
-    }
-}
-
-fn trust_str(trust: Trust) -> &'static str {
-    match trust {
-        Trust::Stranger => "stranger",
-        Trust::Acquaintance => "acquaintance",
-        Trust::Friend => "friend",
-        Trust::Family => "family",
-    }
-}
-
 /// The friend `raw` names in the bundle's `friends/`: its id, its name (any case), or a
 /// `local` external id (with or without `local-`, or before an `@`), as v1 matched them.
 /// An id no record has is kept as given, as v1 kept it, at a stranger's trust.
@@ -88,7 +70,7 @@ pub fn resolve_friend(bundle_root: &Path, raw: &str) -> FriendBinding {
             return FriendBinding {
                 id: id.to_string(),
                 name: name.map(str::to_string),
-                trust: record["trustLevel"].as_str().and_then(trust_of),
+                trust: record["trustLevel"].as_str().and_then(Trust::parse),
             };
         }
     }
@@ -260,7 +242,7 @@ pub struct V1Link {
 
 impl V1Link {
     /// `trust` is the `--trust` the server was given; without one, the friend's own trust
-    /// level, else `friend`.
+    /// level, else `friend`, and `own` when it speaks for no friend.
     pub fn new(
         daemon: Arc<Daemon>,
         friend: Option<FriendBinding>,
@@ -274,7 +256,12 @@ impl V1Link {
         let (trust, trust_source) = match (trust, friend.as_ref().and_then(|f| f.trust)) {
             (Some(level), _) => (level, TrustSource::Caller),
             (None, Some(level)) => (level, TrustSource::KnownSender),
-            (None, None) => (Trust::Friend, TrustSource::Default),
+            (None, None) => (Trust::Own, TrustSource::Default),
+        };
+        // Whatever `--trust` or the record says, a friend is never the agent itself.
+        let trust = match friend {
+            Some(_) => effective_trust(trust, Trust::Family),
+            None => trust,
         };
         Self {
             session: format!("mcp:{who}:{session_key}"),
@@ -297,6 +284,11 @@ impl V1Link {
     pub fn with_reconnect_delays(mut self, delays: Vec<Duration>) -> Self {
         self.reconnect = delays;
         self
+    }
+
+    /// What this server's turns and delegated work run with.
+    pub fn trust(&self) -> Trust {
+        self.trust
     }
 
     /// The conversation this server's turns go to.
@@ -474,7 +466,7 @@ impl V1Link {
             env!("CARGO_PKG_VERSION"),
             std::process::id(),
             self.session,
-            trust_str(self.trust)
+            self.trust.as_str()
         )
     }
 
@@ -484,7 +476,7 @@ impl V1Link {
             "pid": std::process::id(),
             "session": self.session,
             "friend": self.friend.as_ref().map(|f| json!({"id": f.id, "name": f.name})),
-            "trust": trust_str(self.trust),
+            "trust": self.trust,
         })
     }
 }
@@ -495,7 +487,7 @@ impl V1Driver for V1Link {
         let mut body = json!({
             "message": message,
             "lane": self.lane.as_str(),
-            "trust": trust_str(self.trust),
+            "trust": crate::serve::named(self.trust),
             "trust_source": self.trust_source,
             "inbound_key": format!("mcp-v1:{}:{}-{seq}", self.session, self.key_nonce),
             "transport": "mcp",
@@ -1052,11 +1044,18 @@ mod tests {
             Some(Trust::Acquaintance),
         );
         assert_eq!(link.trust, Trust::Acquaintance);
+        for id in ["ari", "nobody"] {
+            let link = V1Link::new(
+                Arc::clone(&daemon),
+                Some(resolve_friend(&root, id)),
+                "k2",
+                LaneName::Outward,
+                Some(Trust::Own),
+            );
+            assert_eq!(link.trust, Trust::Friend, "{id} is not the agent");
+        }
         let link = V1Link::new(daemon, None, "k2", LaneName::Outward, None);
-        assert_eq!(
-            (link.trust, link.session()),
-            (Trust::Friend, "mcp:local:k2")
-        );
+        assert_eq!((link.trust, link.session()), (Trust::Own, "mcp:local:k2"));
     }
 
     #[cfg(unix)]

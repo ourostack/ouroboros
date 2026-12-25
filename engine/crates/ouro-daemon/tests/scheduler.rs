@@ -969,7 +969,7 @@ fn resolve_habit_trust_defaults_to_family_takes_the_lower_level_and_refuses_unkn
     );
     assert_eq!(
         resolve_habit_trust(&json!({"frontmatter": {"trust": " Friend "}})),
-        Ok(Trust::Friend)
+        Ok(Trust::Own)
     );
     assert_eq!(
         resolve_habit_trust(&json!({"trust": "acquaintance"})),

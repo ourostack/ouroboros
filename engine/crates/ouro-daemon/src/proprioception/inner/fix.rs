@@ -193,7 +193,7 @@ pub(crate) fn dispatch(
                 "habit:heartbeat",
                 &task,
                 LaneName::Inner,
-                Trust::Friend,
+                Trust::Own,
                 model,
                 Some(&["arc_query", "sense_status"]),
             )

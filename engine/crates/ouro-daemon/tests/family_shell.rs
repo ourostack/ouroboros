@@ -38,10 +38,11 @@ fn at_each_trust(command: &str, background: bool) -> ((Value, bool), Option<(Val
         "inner": lane,
         "senses": {"cli": {"enabled": true}},
     });
-    for dir in ["psyche", "habits", "desk"] {
+    for dir in ["psyche", "habits", "desk", "site"] {
         std::fs::create_dir_all(root.join(dir)).unwrap();
     }
     std::fs::write(root.join("desk/a"), "a").unwrap();
+    std::fs::write(root.join("site/a"), "a").unwrap();
     std::fs::write(root.join(".gitignore"), "state/\n").unwrap();
     std::fs::write(root.join("agent.json"), agent.to_string()).unwrap();
     std::fs::write(root.join("psyche/SOUL.md"), "Keep promises.").unwrap();
@@ -143,10 +144,11 @@ fn a_family_turn_creates_a_keychain_item_and_a_friend_turn_cannot() {
     assert!(deleted);
 }
 
-/// A guest's shell can't leave anything that later acts for the owner, by any route.
+/// A guest's shell can't leave anything that later acts for the owner, or open the agent's private
+/// folders, by any route.
 #[cfg(unix)]
 #[test]
-fn a_friends_shell_never_writes_what_acts_for_the_owner() {
+fn a_friends_shell_stays_out_of_what_is_the_owners() {
     let tries = [
         "echo x > habits/x.md",
         "echo x > Habits/x.md",
@@ -155,10 +157,15 @@ fn a_friends_shell_never_writes_what_acts_for_the_owner() {
         "echo x > agent.json",
         "echo x > state/ouro.db",
         "mkdir -p .git/hooks && echo x > .git/hooks/pre-commit",
-        "mv psyche desk/psyche",
-        "mv desk/a hooks.json",
-        "ln psyche/SOUL.md desk/soul && echo x > desk/soul",
-        "ln -s ../psyche desk/link && echo x > desk/link/SOUL.md",
+        "mv psyche site/psyche",
+        "mv site/a hooks.json",
+        "ln psyche/SOUL.md site/soul && echo x > site/soul",
+        "ln -s ../psyche site/link && echo x > site/link/SOUL.md",
+        "cat desk/a",
+        "ls desk",
+        "ln desk/a site/c && cat site/c",
+        "ln -s ../desk site/notes && cat site/notes/a",
+        "mv desk site/notes && cat site/notes/a",
     ];
     for attempt in tries {
         // The Family turn, which runs first, only leaves the mark that lets the Friend one try.
@@ -170,7 +177,7 @@ fn a_friends_shell_never_writes_what_acts_for_the_owner() {
         assert_blocked(&friend);
     }
     let (_, friend) = at_each_trust(
-        "cat psyche/SOUL.md && echo x > desk/b && echo x > \"$TMPDIR/b\"",
+        "cat psyche/SOUL.md site/a && echo x > site/b && echo x > \"$TMPDIR/b\"",
         false,
     );
     let (body, is_error) = friend.unwrap();

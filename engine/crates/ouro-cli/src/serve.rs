@@ -19,13 +19,10 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
-fn trust_str(trust: Trust) -> &'static str {
-    match trust {
-        Trust::Stranger => "stranger",
-        Trust::Acquaintance => "acquaintance",
-        Trust::Friend => "friend",
-        Trust::Family => "family",
-    }
+/// The trust a request to the daemon names: none for the agent's own work, which is what a
+/// request that names none is, and which a daemon from before it had a name takes too.
+pub(crate) fn named(trust: Trust) -> Option<Trust> {
+    Some(trust).filter(|t| *t != Trust::Own)
 }
 
 /// When the proxy may send a request again after the first attempt failed.
@@ -156,7 +153,7 @@ impl TurnDriver for LiveMcpDriver {
             "task": task,
             "session": "mcp",
             "lane": self.lane.as_str(),
-            "trust": trust_str(self.trust),
+            "trust": named(self.trust),
             "idempotency_key": self.mint_key("delegate", "mcp"),
         });
         match self.call(Resend::OnlyToReplacement, |c| c.action("delegate", &body)) {
@@ -299,7 +296,7 @@ pub fn mcp_tool_names(daemon: Arc<Daemon>) -> Vec<String> {
     let lane = LaneName::Outward;
     let agent = daemon.bundle().agent.name.clone();
     let link = V1Link::new(Arc::clone(&daemon), None, "ax-usage", lane, None);
-    let driver = make_detached_mcp_driver(daemon, lane, Trust::Friend);
+    let driver = make_detached_mcp_driver(daemon, lane, Trust::Own);
     backend(driver, link, &agent)
         .tools()
         .into_iter()
@@ -560,7 +557,7 @@ mod tests {
         let daemon = Arc::new(Daemon::open(root).unwrap());
         let desc = first.descriptor();
         let client = ControlClient::from_descriptor(&desc);
-        LiveMcpDriver::new(daemon, Some(desc), client, LaneName::Outward, Trust::Friend)
+        LiveMcpDriver::new(daemon, Some(desc), client, LaneName::Outward, Trust::Own)
     }
 
     fn key_of(r: &Recorded, field: &str) -> String {
@@ -643,7 +640,7 @@ mod tests {
             Some(desc.clone()),
             ControlClient::from_descriptor(&desc),
             LaneName::Outward,
-            Trust::Friend,
+            Trust::Own,
         );
         assert_eq!(d.status()["ready"], false);
         assert_eq!(mock.requests().len(), 1, "no daemon.json, no retry");
