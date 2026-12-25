@@ -189,9 +189,8 @@ impl OsKeychainKeyStore {
             self.tool.mac_save_step(args, input, end)
         })
         .map_err(|error| match error {
-            mac::SaveError::NoDefault => KeyStoreError::Backend(format!(
-                "Couldn't save the A2A key: {}. {}",
-                mac::NO_DEFAULT,
+            mac::SaveError::Missing(why) => KeyStoreError::Backend(format!(
+                "Couldn't save the A2A key: {why}. {}",
                 mac::CHOOSE_DEFAULT
             )),
             mac::SaveError::Unconfirmed => KeyStoreError::Backend(mac::UNCONFIRMED.into()),

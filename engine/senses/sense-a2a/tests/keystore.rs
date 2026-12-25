@@ -392,7 +392,7 @@ enum Mode {
     WritesFail(Option<i32>, &'static str),
     #[cfg(target_os = "linux")]
     /// Only the query for the default keychain receives this answer.
-    DefaultKeychain(i32, &'static str, &'static str),
+    DefaultKeychain(i32, String, &'static str),
     /// Reads succeed and print these bytes.
     ReadPrints(Vec<u8>),
 }
@@ -408,6 +408,7 @@ struct Call {
 /// the real tools use: `security` exits 44 when no item matches and 45 when one already
 /// exists; `secret-tool lookup` exits 1 and prints nothing when no item matches.
 struct FakeKeychain {
+    default: tempfile::NamedTempFile,
     items: Mutex<HashMap<(String, String), String>>,
     calls: Mutex<Vec<Call>>,
     mode: Mutex<Mode>,
@@ -416,6 +417,7 @@ struct FakeKeychain {
 impl FakeKeychain {
     fn new() -> Arc<Self> {
         Arc::new(Self {
+            default: tempfile::NamedTempFile::new().unwrap(),
             items: Mutex::default(),
             calls: Mutex::default(),
             mode: Mutex::new(Mode::Normal),
@@ -553,7 +555,7 @@ impl KeychainTool for FakeKeychain {
                 output(Some(*code), out, err)
             }
             (_, SECURITY, ["default-keychain"]) => {
-                output(Some(0), "    \"/synthetic/login.keychain-db\"\n", "")
+                printed(self.default.path().as_os_str().as_encoded_bytes())
             }
             (Mode::WritesFail(code, stderr), SECURITY, ["-i"])
             | (Mode::WritesFail(code, stderr), "secret-tool", ["store", ..]) => {
@@ -737,15 +739,18 @@ fn the_macos_keychain_keeps_a_new_key_and_never_sees_it_on_a_command_line() {
 #[test]
 fn a2a_never_adds_a_key_without_a_confirmed_default_keychain() {
     let missing = "security: SecKeychainCopyDefault: A default keychain could not be found.";
+    let dir = tempfile::tempdir().unwrap();
+    let gone = format!("    \"{}\"\n", dir.path().join("gone.db").display());
     for (code, stdout, stderr, absent) in [
         (1, "", missing, true),
+        (0, gone.as_str(), "", false),
         (1, "", "User interaction is not allowed.", false),
         (51, "", "", false),
         (0, "    \"\"\n", "", false),
         (0, "not a keychain path", "", false),
     ] {
         let fake = FakeKeychain::new();
-        fake.set_mode(Mode::DefaultKeychain(code, stdout, stderr));
+        fake.set_mode(Mode::DefaultKeychain(code, stdout.into(), stderr));
         let result = mac(&fake).store_seed("alice", &SEED);
         assert_eq!(fake.writes(), 0, "an add can raise the macOS reset dialog");
         let calls = fake.calls();
@@ -757,6 +762,10 @@ fn a2a_never_adds_a_key_without_a_confirmed_default_keychain() {
             panic!("a failed save must not select another key store")
         };
         assert_eq!(why.contains("no default keychain"), absent, "{why}");
+        if stdout == gone {
+            assert!(why.contains("default keychain file is missing"), "{why}");
+            assert!(why.contains("Keychain Access"), "{why}");
+        }
         assert!(!why.contains(&b64url(&SEED)));
     }
 }

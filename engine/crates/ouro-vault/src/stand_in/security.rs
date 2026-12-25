@@ -296,7 +296,17 @@ if op == 'probe':
         os.kill(os.getpid(), signal.SIGTERM)
     if mode == 'slow-probe':
         signal.pause()
-    print({'empty': '  ""', 'malformed': 'not a path'}.get(mode, '    "/synthetic/login.keychain-db"'))
+    if mode in ('empty', 'malformed'):
+        print('  ""' if mode == 'empty' else 'not a path')
+        sys.exit(0)
+    name = b'login \xff.keychain-db' if mode == 'non-utf8' else b'login keychain.db'
+    path = os.path.join(os.fsencode(folder), name)
+    if mode == 'directory':
+        os.mkdir(path)
+    elif mode != 'missing-file':
+        with open(path, 'xb'):
+            pass
+    sys.stdout.buffer.write(b'    "' + path + b'"\n')
 elif op == 'add':
     if mode == 'broken-pipe':
         os.close(0)
