@@ -2995,10 +2995,7 @@ impl Daemon {
         let mut running_jobs = 0usize;
         // When a person last messaged the agent (null: nobody has), left out when unreadable.
         let mut last_inbound = Some(Value::Null);
-        let store = match self.state.get() {
-            Some(state) => Some((*state.arc).clone()),
-            None => ArcStore::open_for_status(&db)?,
-        };
+        let store = self.report_store()?;
         let mut paused = false;
         let mut paused_senses = BTreeSet::new();
         if let Some(arc) = &store {
@@ -3166,6 +3163,13 @@ impl Daemon {
         });
         if let Some(health) = imessage_health_json {
             out["imessage_health"] = health;
+        }
+        let store = self.report_store().ok().flatten();
+        let tasks = store.and_then(|arc| arc.list_scheduled_tasks().ok());
+        let mut tasks = tasks.unwrap_or_default();
+        tasks.retain(heart::scheduler::will_run_as_guest);
+        if !tasks.is_empty() {
+            out["guest_tasks"] = tasks.into_iter().map(|t| t.id).collect();
         }
         out
     }

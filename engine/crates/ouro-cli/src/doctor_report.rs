@@ -2187,6 +2187,18 @@ pub(crate) fn lines(data: &Value) -> Vec<Line> {
         }
     }));
 
+    let guests = data["guest_tasks"].as_array().unwrap_or(&empty);
+    if !guests.is_empty() {
+        let ids: Vec<String> = guests.iter().map(|id| format!("`{}`", text(id))).collect();
+        out.push(Line::green(
+            "saved tasks",
+            format!(
+                "These run in a guest's turn, which can't open the agent's private folders: {}. If one is the agent's own work, have it schedule the task again and cancel the old one",
+                ids.join(", ")
+            ),
+        ));
+    }
+
     let behind_builds = |d: &Value| d["code"] == crate::launchd_check::BEHIND_BUILDS;
     let is_other = |d: &&Value| {
         let code = text(&d["code"]);
@@ -2547,6 +2559,25 @@ mod tests {
                 {"severity": "info", "code": "skill_note", "message": "m", "actor": "agent-runnable", "repair": ""},
             ],
         })
+    }
+
+    #[test]
+    fn saved_tasks_that_run_as_a_guests_are_named_and_not_a_fault() {
+        let about = |data: &Value| lines(data).into_iter().find(|l| l.area == "saved tasks");
+        let mut data = data();
+        assert!(about(&data).is_none());
+        data["guest_tasks"] = json!(["task-1", "task-2"]);
+        let line = about(&data).unwrap();
+        assert!(
+            line.ok && line.says.contains("`task-1`, `task-2`"),
+            "{}",
+            line.says
+        );
+        assert!(
+            line.says.contains("schedule the task again and cancel"),
+            "{}",
+            line.says
+        );
     }
 
     #[test]

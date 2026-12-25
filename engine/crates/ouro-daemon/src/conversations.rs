@@ -51,7 +51,8 @@ fn authoritative(store: Option<&ArcStore>, id: &str) -> Result<bool> {
 }
 
 impl Daemon {
-    fn conversation_store(&self) -> ouro_arc::Result<Option<ArcStore>> {
+    /// The store for a report, which never sets it up or writes to it; `None` when there is none.
+    pub(crate) fn report_store(&self) -> ouro_arc::Result<Option<ArcStore>> {
         match self.state.get() {
             Some(state) => Ok(Some((*state.arc).clone())),
             None => ArcStore::open_for_status(&bundle_db_path(self.bundle().root())),
@@ -59,7 +60,7 @@ impl Daemon {
     }
 
     pub(super) fn inspect_conversation(&self, id: &str) -> Result<Vec<Message>> {
-        let store = self.conversation_store()?;
+        let store = self.report_store()?;
         let path = self.history_path(id);
         // A legacy name is only ever taken from a regular directory entry. Never join
         // a caller's id (which can include slashes) onto the sessions directory.
@@ -192,7 +193,7 @@ impl Daemon {
 
     /// Membership and spelling suggestions need only the index, never another chat's messages.
     pub fn saved_conversation_ids(&self) -> Result<Vec<String>> {
-        let store = self.conversation_store()?;
+        let store = self.report_store()?;
         Ok(self
             .saved_histories(store.as_ref())?
             .into_iter()
@@ -213,7 +214,7 @@ impl Daemon {
 
     /// Most recent first. Fetch message counts and previews only for the requested page.
     pub fn conversation_summaries(&self, limit: usize) -> Result<ConversationPage> {
-        let (store, store_error) = match self.conversation_store() {
+        let (store, store_error) = match self.report_store() {
             Ok(store) => (store, None),
             Err(error) => (None, Some(error)),
         };
@@ -257,7 +258,7 @@ impl Daemon {
 
     /// The Control API includes every message, in the original mirror filename order.
     pub fn list_conversations(&self) -> Result<Value> {
-        let store = self.conversation_store()?;
+        let store = self.report_store()?;
         let mut saved = self.saved_histories(store.as_ref())?;
         saved.sort_by(|a, b| a.path.cmp(&b.path));
         let mut conversations = Vec::with_capacity(saved.len());
