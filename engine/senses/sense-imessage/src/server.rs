@@ -16,10 +16,14 @@ use tiny_http::{Header, Method, Response, Server, StatusCode};
 
 const MAX_BODY_BYTES: usize = 2 * 1024 * 1024;
 
+type FileJob = (tiny_http::Request, Message, Arc<Webhook>);
+
 pub struct WebhookServer {
     addr: SocketAddr,
     stop: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
+    #[cfg(test)]
+    pub(super) file_jobs: Sender<FileJob>,
 }
 
 impl WebhookServer {
@@ -37,10 +41,14 @@ impl WebhookServer {
         let stop = Arc::new(AtomicBool::new(false));
         let stop_flag = Arc::clone(&stop);
         // Messages with files have a thread of their own, so a slow download holds up only those.
-        let (files, waiting) = channel::<(tiny_http::Request, Message)>();
-        let (fetcher, health) = (Arc::clone(&webhook), Arc::clone(&send_health));
+        // Only queued work owns the webhook. An idle worker may outlive stop() and would
+        // otherwise keep the old client and its delivery lock alive across a restart.
+        let (files, waiting) = channel::<FileJob>();
+        #[cfg(test)]
+        let file_jobs = files.clone();
+        let health = Arc::clone(&send_health);
         std::thread::spawn(move || {
-            for (req, message) in waiting {
+            for (req, message, fetcher) in waiting {
                 answer(req, fetcher.hand_over(message), &health);
             }
         });
@@ -57,6 +65,8 @@ impl WebhookServer {
             addr,
             stop,
             thread: Some(thread),
+            #[cfg(test)]
+            file_jobs,
         })
     }
 
@@ -65,6 +75,8 @@ impl WebhookServer {
     }
 
     pub fn stop(mut self) {
+        #[cfg(test)]
+        drop(self.file_jobs);
         self.stop.store(true, Ordering::SeqCst);
         if let Some(t) = self.thread.take() {
             let _ = t.join();
@@ -125,9 +137,9 @@ fn record_and_log_webhook_rejection(
 
 fn serve_one(
     mut req: tiny_http::Request,
-    webhook: &Webhook,
+    webhook: &Arc<Webhook>,
     send_health: &SendHealth,
-    files: &Sender<(tiny_http::Request, Message)>,
+    files: &Sender<FileJob>,
 ) {
     let url_str = req.url().to_string();
     let method_str = req.method().to_string();
@@ -178,7 +190,7 @@ fn serve_one(
     }
     let reply = match webhook.open(secret.as_deref(), &buf) {
         Ok(message) if message.has_files() => {
-            let _ = files.send((req, message));
+            let _ = files.send((req, message, Arc::clone(webhook)));
             return;
         }
         Ok(message) => webhook.hand_over(message),

@@ -1,0 +1,1 @@
+An idle iMessage attachment worker no longer holds the previous sense's delivery lock across a restart, which could block the next send. The restart test now keeps catch-up queries separate from sends and reports the reason if the first send after restart is refused.

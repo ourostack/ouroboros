@@ -1359,6 +1359,50 @@ mod tests {
     }
 
     #[test]
+    fn a_restart_can_send_while_the_previous_file_worker_is_idle() {
+        use crate::{IMessageConfig, IMessageSense};
+        use ouro_sense_sdk::{Limits, method, testing::MockHost};
+
+        let (url, sent) = bluebubbles();
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = IMessageConfig::new("127.0.0.1:0", &url, "pass", "hook", dir.path().into());
+        cfg.outbound.verdict_wait = Duration::ZERO;
+        let timeout = cfg.request_timeout;
+        let send = |key: &str| {
+            let (host, connector) = MockHost::new(key, Limits::default(), true);
+            let sense =
+                IMessageSense::start(cfg.clone(), key, Arc::new(connector), Arc::new(NullSink))
+                    .unwrap();
+            assert!(sense.client().wait_connected(timeout));
+            assert!(host.push(method::OUTBOUND, &message(key, "Hello", None), Some(1)));
+            let receipt = host.recv_response(1, timeout).expect("outbound response");
+            (sense, receipt)
+        };
+        let (first, receipt) = send("before");
+        assert_eq!(receipt.unwrap()["external_message_id"], "bb-msg-1");
+
+        // Keep the old worker in its receive loop after the listener stops. Dropping the
+        // sender on either success or timeout releases it, including on a failed restart.
+        let idle = first.server.as_ref().unwrap().file_jobs.clone();
+        std::thread::scope(|scope| {
+            let (finished, result) = std::sync::mpsc::channel();
+            scope.spawn(move || {
+                first.stop();
+                let (second, receipt) = send("after");
+                second.stop();
+                let _ = finished.send(receipt);
+            });
+            let receipt = result.recv_timeout(timeout);
+            drop(idle);
+            let receipt = receipt
+                .expect("restart blocked on an idle file worker")
+                .unwrap_or_else(|err| panic!("send after restart refused: {err}"));
+            assert_eq!(receipt["external_message_id"], "bb-msg-2");
+        });
+        assert_eq!(lock(&sent).len(), 2);
+    }
+
+    #[test]
     fn a_message_is_inline_only_when_the_agent_names_a_message_and_then_all_of_it_is() {
         let (url, sent) = bluebubbles();
         let h = handler(&url);
