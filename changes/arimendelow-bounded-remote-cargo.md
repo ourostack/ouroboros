@@ -1,0 +1,1 @@
+With the updated `engine/tools/cargo` launcher, put `--remote-only` first to require a GitHub runner. `cargo --remote-only on-macos test` never falls back to a local build. It limits the wait, stops making API calls on a quota refusal and tells you where to check an unconfirmed run. This mode needs `timeout` or `gtimeout`.

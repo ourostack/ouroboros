@@ -6,34 +6,59 @@
 #
 #   cargo on-macos test …     run on a macOS runner (on-windows likewise)
 #   cargo on-host test …      run on this Mac
+#   cargo --remote-only on-macos test …   require a runner and bound the wait
 set -uo pipefail
 
 workflow=cargo-off-host.yml
 os=ubuntu-latest
-here() { exec -a cargo "${CARGO_HOME:-$HOME/.cargo}/bin/rustup" "$@"; }
+remote_only=
+if [ "${1-}" = --remote-only ]; then remote_only=1; shift; fi
 say() { echo "cargo-off-host: $*" >&2; }
-stop() { say "$*"; say "To run it on this Mac instead: cargo on-host ${args[*]}"; exit 1; }
+stop() {
+  say "$*"
+  [ -n "$remote_only" ] || say "To run it on this Mac instead: cargo on-host ${args[*]}"
+  exit 1
+}
+here() {
+  [ -z "$remote_only" ] || stop "--remote-only: $1. Cargo didn't run."
+  shift
+  exec -a cargo "${CARGO_HOME:-$HOME/.cargo}/bin/rustup" "$@"
+}
 
 case "${1-}" in
-  on-host) shift; here "$@" ;;
+  on-host) shift; here "on-host requires local Cargo" "$@" ;;
   on-macos) shift; os=macos-latest ;;
   on-windows) shift; os=windows-latest ;;
 esac
 args=("$@")
 
-case "${1-}" in test | t | check | c | clippy) ;; *) here "$@" ;; esac
+case "${1-}" in test | t | check | c | clippy) ;; *) here "the runner supports test, check and clippy" "$@" ;; esac
 # These leave something on disk, only print, or feed another program.
 for arg in "$@"; do
-  case "$arg" in --) break ;; --no-run | --fix | --target-dir* | --message-format* | --help | -h) here "$@" ;; esac
+  case "$arg" in --) break ;; --no-run | --fix | --target-dir* | --message-format* | --help | -h) here "$arg requires local Cargo" "$@" ;; esac
 done
 # The runner's build would ignore these. (Cargo sets the second for whatever it runs.)
-[ -z "${RUSTFLAGS-}${RUSTUP_TOOLCHAIN-}${CARGO_BUILD_TARGET-}${OURO_BUILD_COMMIT-}" ] || here "$@"
-root=$(git rev-parse --show-toplevel 2>/dev/null) || here "$@"
-git cat-file -e "origin/main:.github/workflows/$workflow" 2>/dev/null || here "$@"
-repo=$(git config --get remote.origin.url | sed -E 's#^.*github\.com[:/]##; s#\.git$##')
+[ -z "${RUSTFLAGS-}${RUSTUP_TOOLCHAIN-}${CARGO_BUILD_TARGET-}${OURO_BUILD_COMMIT-}" ] || here "the runner wouldn't see your build variables" "$@"
+root=$(git rev-parse --show-toplevel 2>/dev/null) || here "couldn't find the worktree" "$@"
+git cat-file -e "origin/main:.github/workflows/$workflow" 2>/dev/null || here "can't find $workflow on origin/main" "$@"
+remote=$(git config --get remote.origin.url) || stop "couldn't read origin."
+repo=$(sed -E 's#^.*github\.com[:/]##; s#\.git$##' <<< "$remote")
+if [ -n "$remote_only" ]; then
+  [[ "$remote" =~ ^(https://|git@|ssh://git@)github\.com[:/][[:alnum:]_.-]+/[[:alnum:]_.-]+$ ]] ||
+    stop "--remote-only: expected a GitHub repository at origin. Nothing dispatched."
+  command -v gh >/dev/null || stop "--remote-only needs gh. Nothing dispatched."
+  timer=$(command -v timeout || command -v gtimeout) || stop "--remote-only needs timeout or gtimeout. Nothing dispatched."
+fi
+
+# 30s: launcher author 2026-12-24, allow a slow transfer without hanging on Git or gh; guess.
+call_limit=30
+network() {
+  if [ -z "$remote_only" ]; then "$@"; return; fi
+  "$timer" -s KILL "$call_limit" "$@"
+}
 
 origin=$(git remote get-url origin) || stop "couldn't read origin."
-run='' ref='' owned='' dispatching=''
+run='' ref='' owned='' dispatching='' errors=''
 index=$(mktemp "${TMPDIR:-/tmp}/cargo-run.XXXXXXXXXX") || stop "couldn't create a temporary index."
 
 # Check the old and new IDs in the push itself. Git sends that old ID to
@@ -55,7 +80,7 @@ push_ref() {
     say "origin must push to the same single repository it reads."
     return 1
   fi
-  git "${config[@]}" push --porcelain --no-follow-tags --recurse-submodules=no origin "$2:$ref"
+  network git "${config[@]}" push --porcelain --no-follow-tags --recurse-submodules=no origin "$2:$ref"
 }
 
 retire_ref() {
@@ -64,7 +89,7 @@ retire_ref() {
     push_ref "$owner" "" >/dev/null || say "couldn't confirm deletion of $ref."
   fi
   if [ "$(git remote get-url origin)" != "$origin" ] ||
-    ! tip=$(git ls-remote --refs origin "$ref" | awk -v ref="$ref" '$2 == ref {print $1}'); then
+    ! tip=$(network git ls-remote --refs origin "$ref" | awk -v ref="$ref" '$2 == ref {print $1}'); then
     say "couldn't verify $ref. Check the original repository with git ls-remote --refs origin $ref"
   elif [ -n "$tip" ]; then
     say "origin still has $ref at $tip (this run: $owner)."
@@ -81,14 +106,22 @@ finish() {
   if [ -n "$dispatching" ]; then
     say "GitHub didn't confirm the run. It may have started; check https://github.com/$repo/actions/workflows/$workflow before retrying."
   elif [ -n "$run" ]; then
-    gh api -X POST "repos/$repo/actions/runs/$run/cancel" --silent || say "couldn't confirm cancellation of run $run."
+    if network gh api -X POST "repos/$repo/actions/runs/$run/cancel" --silent; then
+      [ -z "$remote_only" ] || say "requested cancellation; check $url before retrying."
+    else
+      say "couldn't confirm cancellation of run $run.${remote_only:+ It may still be running. Check $url before retrying.}"
+    fi
   fi
   if [ -n "$ref" ] && ! retire_ref && [ "$status" = 0 ]; then status=1; fi
   rm -f "$index"
+  [ -z "$errors" ] || rm -f "$errors"
   exit "$status"
 }
 trap 'finish "$?"' EXIT
 trap 'exit 130' INT TERM HUP
+if [ -n "$remote_only" ]; then
+  errors=$(mktemp "${TMPDIR:-/tmp}/cargo-errors.XXXXXXXXXX") || stop "couldn't create a file for GitHub errors."
+fi
 
 # The worktree as a commit of its own; the branch and the index stay as they are. Untracked files
 # go only from engine/, because the repository is public.
@@ -130,31 +163,96 @@ dispatching=1
 reply=$(jq -n --arg sha "$sha" --arg os "$os" --arg dir "${dir:-.}" --arg args "$json" \
   --arg seed "${OURO_SIM_SEED-}" --arg seeds "${OURO_SIM_SEEDS-}" \
   '{ref: "main", return_run_details: true, inputs: {sha: $sha, os: $os, dir: $dir, args: $args, "sim-seed": $seed, "sim-seeds": $seeds}}' |
-  gh api -X POST "repos/$repo/actions/workflows/$workflow/dispatches" --input - --jq .workflow_run_id) && [[ "$reply" =~ ^[1-9][0-9]*$ ]] || exit 1
-run=$reply dispatching=
-url=https://github.com/$repo/actions/runs/$run
+  network gh api -X POST "repos/$repo/actions/workflows/$workflow/dispatches" --input - --jq .workflow_run_id) && [[ "$reply" =~ ^[1-9][0-9]*$ ]] || exit 1
+url=https://github.com/$repo/actions/runs/$reply run=$reply dispatching=
 say "running on $os: $url"
+
+start_wait() {
+  local now
+  now=$(date +%s) || stop "couldn't read the clock while waiting for $url."
+  deadline=$((now + $1))
+}
+
+check_wait() {
+  local now
+  now=$(date +%s) || stop "couldn't read the clock while waiting for $url."
+  remaining=$((deadline - now))
+  [ "$remaining" -gt "$1" ] || stop "timed out waiting for $url."
+}
+
+# Keep the decision to cancel in the trapping shell. Never interpret a successful
+# log as an API error, even if the test itself printed "rate limit".
+read_api() {
+  local status=0 limit=$call_limit refusal
+  if [ -z "$remote_only" ]; then answer=$(gh api "$@" 2>&1); return; fi
+  check_wait 0
+  if [ "$remaining" -lt "$limit" ]; then limit=$remaining; fi
+  answer=$(call_limit=$limit network gh api "$@" 2>"$errors") || status=$?
+  case "$status" in 124 | 137) stop "GitHub request timed out: $url" ;; esac
+  if [ "$status" != 0 ]; then answer="$answer $(<"$errors")"; fi
+  if { [ "$status" != 0 ] || [ -n "$run" ]; } &&
+    refusal=$(grep -Eio 'HTTP (403|429)|rate[ _-]?limit|quota|too many requests' <<< "$answer" | tail -1); then
+    if [ -n "$run" ]; then
+      run=
+      say "No cancellation requested. The run may still be running."
+    fi
+    stop "GitHub refused the request ($refusal). Check $url before retrying."
+  fi
+  return "$status"
+}
+
 SECONDS=0 seen=
+# 300s: tooling drain 2026-12-24, protect shared quota; documented in #3644.
+# Four checks: launcher author 2026-12-24, allow 15 minutes of queueing; guess.
+# Even a stalled API gets at most four calls and three sleeps (17 minutes total).
+checks=4 interval=300
+[ -z "$remote_only" ] || start_wait "$((checks * call_limit + (checks - 1) * interval))"
 # A dropped connection is worth waiting out; a run or sign-in that is gone is not. GitHub can also
 # answer 404 for a run it has just made: three did on 2026-12-23. The minute it gets to show up is
 # this script's author's guess.
-until answer=$(gh api "repos/$repo/actions/runs/$run" --jq .status 2>&1); [ "$answer" = completed ]; do
+until read_api "repos/$repo/actions/runs/$run" --jq .status && [ "$answer" = completed ]; do
   case "$answer" in
     *"HTTP 401"*) stop "can't follow $url: $answer" ;;
     *"HTTP 404"*) [ -z "$seen" ] && [ "$SECONDS" -lt 60 ] || stop "can't follow $url: $answer" ;;
     queued | in_progress) seen=1 ;;
   esac
-  sleep 10
+  if [ -n "$remote_only" ]; then
+    # Even the first sleep takes us past the initial 404 grace period.
+    seen=1
+    checks=$((checks - 1))
+    [ "$checks" -gt 0 ] || stop "timed out waiting for $url (last reply: $answer)."
+    check_wait "$interval"
+    sleep "$interval" || stop "couldn't wait to check $url."
+  else
+    sleep 10
+  fi
 done
 id=$run run=
 
 # From 2.97 gh prints a log, which has colour codes in it, only when told to. An older one doesn't
 # know the flag.
-log=
+read_log() {
+  if [ -z "$remote_only" ]; then
+    job=repos/$repo/actions/jobs/$(gh api "repos/$repo/actions/runs/$id/jobs" --jq '.jobs[0].id')/logs
+    log=$(gh api --allow-escape-sequences "$job" 2>/dev/null || gh api "$job" 2>/dev/null)
+    return
+  fi
+  if [ -z "$job" ]; then
+    read_api "repos/$repo/actions/runs/$id/jobs" --jq '.jobs[0].id' && [[ "$answer" =~ ^[1-9][0-9]*$ ]] || return 1
+    job=repos/$repo/actions/jobs/$answer/logs
+  fi
+  if ! read_api --allow-escape-sequences "$job"; then
+    [[ "$answer" == *"unknown flag: --allow-escape-sequences"* ]] && read_api "$job" || return 1
+  fi
+  log=$answer
+}
+# 60s: launcher author 2026-12-24, share two request windows across job lookup and log retries; guess.
+[ -z "$remote_only" ] || start_wait 60
+log='' job=''
 for _ in 1 2 3 4 5 6; do
-  job=repos/$repo/actions/jobs/$(gh api "repos/$repo/actions/runs/$id/jobs" --jq '.jobs[0].id')/logs
-  log=$(gh api --allow-escape-sequences "$job" 2>/dev/null || gh api "$job" 2>/dev/null) && break
+  read_log && break
   log=
+  [ -z "$remote_only" ] || check_wait 5
   sleep 5
 done
 [ -n "$log" ] || stop "cargo's output couldn't be read; it is at $url"
@@ -165,6 +263,6 @@ sed -E 's/^[^ ]+ //; s/\r$//' <<< "$log" | awk -v root="$root" '
   on { while (i = index($0, far)) $0 = substr($0, 1, i - 1) root substr($0, i + length(far)); print }
   /^@@cargo-begin / { on = 1; far = substr($0, 15) }'
 skipped=
-[ "$os" = macos-latest ] || skipped=" macOS-only code was not compiled: cargo on-macos ${args[*]}"
+[ "$os" = macos-latest ] || skipped=" macOS-only code was not compiled: cargo ${remote_only:+--remote-only }on-macos ${args[*]}"
 say "exit $code after ${SECONDS}s on $os.$skipped"
 exit "$code"

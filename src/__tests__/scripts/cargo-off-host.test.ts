@@ -7,7 +7,7 @@ import { afterEach, describe, expect, it } from "vitest"
 
 const shim = path.resolve(__dirname, "../../../engine/tools/cargo")
 const tempDirs: string[] = []
-const env = { ...process.env, GIT_ALLOW_PROTOCOL: "file" }
+const env = { ...process.env, GIT_ALLOW_PROTOCOL: "file", GIT_CONFIG_GLOBAL: "/dev/null", GIT_CONFIG_NOSYSTEM: "1" }
 
 afterEach(() => {
   for (const dir of tempDirs.splice(0)) fs.rmSync(dir, { recursive: true, force: true })
@@ -44,7 +44,7 @@ function setUp({ workflowOnMain = true, code = 0, finishes = true, answers = [] 
   git(repo, "fetch", "-q", "origin")
 
   fs.mkdirSync(bin)
-  fs.writeFileSync(path.join(bin, "rustup"), '#!/bin/bash\necho "on this Mac: $*"\n', { mode: 0o755 })
+  fs.writeFileSync(path.join(bin, "rustup"), `#!/bin/bash\necho local >> "${base}/calls"\necho "on this Mac: $*"\n`, { mode: 0o755 })
   const log = [
     '2026-12-22T19:00:00.0Z echo "@@cargo-begin $GITHUB_WORKSPACE"',
     "2026-12-22T19:00:01.0Z @@cargo-begin /home/runner/work/w/w",
@@ -54,14 +54,43 @@ function setUp({ workflowOnMain = true, code = 0, finishes = true, answers = [] 
   ].join("\n")
   fs.writeFileSync(path.join(base, "log"), log)
   fs.writeFileSync(path.join(base, "calls"), "")
+  fs.writeFileSync(path.join(base, "trace"), "")
+  fs.writeFileSync(path.join(base, "clock"), "0")
+  fs.writeFileSync(path.join(bin, "date"), `#!/bin/bash\necho $((1700000000 + $(cat "${base}/clock")))\n`, { mode: 0o755 })
+  fs.writeFileSync(path.join(bin, "sleep"), `#!/bin/bash\necho $(($(cat "${base}/clock") + $1)) > "${base}/clock"\n`, { mode: 0o755 })
+  fs.writeFileSync(path.join(bin, "timeout"), `#!/bin/bash
+if [ "$1" = -s ] && [ "$2" = KILL ]; then shift 2; fi
+export CALL_LIMIT=$1
+shift
+exec "$@"
+`, { mode: 0o755 })
   fs.writeFileSync(
     path.join(bin, "gh"),
     `#!/bin/bash
+record() {
+  echo "$1 $(cat "${base}/clock") \${CALL_LIMIT:-unbounded}" >> "${base}/trace"
+  if [ -f "${base}/$1.delay" ]; then
+    delay=$(cat "${base}/$1.delay")
+    if [ "$delay" -ge "\${CALL_LIMIT:-9999}" ]; then sleep "$CALL_LIMIT"; exit 124; fi
+    sleep "$delay"
+  fi
+  if [ -f "${base}/$1.error" ]; then
+    echo "$(cat "${base}/$1.error")" >&2
+    mv "${base}/$1.error" "${base}/$1.failed"
+    exit 1
+  fi
+  if [ -f "${base}/$1.stall" ]; then
+    sleep "\${CALL_LIMIT:-9999}"
+    cat "${base}/$1.stall"
+    exit 124
+  fi
+}
 case "$*" in
   *dispatches*)
     echo dispatch >> "${base}/calls"
     cat > "${base}/request"
     git --git-dir="${bare}" for-each-ref --format='%(refname)' refs/run > "${base}/refs"
+    record dispatch
     case "${dispatch}" in
       move) git --git-dir="${bare}" update-ref "$(cat "${base}/refs")" refs/heads/main ;;
       replace)
@@ -81,16 +110,17 @@ case "$*" in
       unreadable) git config remote.origin.uploadpack false ;;
     esac
     echo 7 ;;
-  *runs/*/cancel*) echo "cancel $4" >> "${base}/calls" ;;
+  *runs/*/cancel*) echo "cancel $4" >> "${base}/calls"; record cancel ;;
   *jobs/9/logs*)
+    record log
     case "${ghLogs}, $*" in
       "refuses colours, "*--allow-escape-sequences*) ;;
       "refuses colours, "*) echo "the response contains terminal escape sequences" >&2; exit 1 ;;
       *--allow-escape-sequences*) echo "unknown flag: --allow-escape-sequences" >&2; exit 1 ;;
     esac
     cat "${base}/log" ;;
-  *runs/7/jobs*) echo 9 ;;
-  *runs/7*) next=$(head -1 "${base}/answers"); sed -i.bak 1d "${base}/answers"; echo "\${next:-completed}" ;;
+  *runs/7/jobs*) record jobs; echo "gh upgrade available" >&2; echo 9 ;;
+  *runs/7*) record status; next=$(head -1 "${base}/answers"); sed -i.bak 1d "${base}/answers"; echo "\${next:-completed}" ;;
   *runs/*) echo "unknown run (HTTP 401)" ;;
 esac
 `,
@@ -98,22 +128,153 @@ esac
   )
   // What GitHub says of the run, one answer a look, until it says it is completed.
   fs.writeFileSync(path.join(base, "answers"), answers.map((answer) => `${answer}\n`).join(""))
-  fs.writeFileSync(path.join(bin, "sleep"), "#!/bin/bash\n", { mode: 0o755 })
-
   const cargo = (args: string[], cwd = path.join(repo, "engine"), extra: NodeJS.ProcessEnv = {}) =>
     childProcess.spawnSync(shim, args, {
       cwd,
       encoding: "utf8",
-      env: { ...env, RUSTFLAGS: "", RUSTUP_TOOLCHAIN: "", ...extra, CARGO_HOME: base, PATH: `${bin}:${process.env.PATH}`, OURO_SIM_SEED: "42" },
+      env: {
+        ...env, RUSTFLAGS: "", RUSTUP_TOOLCHAIN: "", CARGO_BUILD_TARGET: "", OURO_BUILD_COMMIT: "", ...extra,
+        CARGO_HOME: base, PATH: `${bin}:${process.env.PATH}`, OURO_SIM_SEED: "42",
+      },
     })
   const request = () => JSON.parse(fs.readFileSync(path.join(base, "request"), "utf8"))
   const calls = () => fs.readFileSync(path.join(base, "calls"), "utf8").trim().split("\n").filter(Boolean)
+  const trace = () => fs.readFileSync(path.join(base, "trace"), "utf8").trim().split("\n").filter(Boolean)
   const ref = () => fs.readFileSync(path.join(base, "refs"), "utf8").trim()
-  return { base, bare, repo, cargo, request, calls, ref }
+  return { base, bare, repo, cargo, request, calls, ref, trace }
 }
 
 // Each test starts dozens of git processes, which a busy Mac runs slowly.
 describe("engine/tools/cargo", { timeout: 60_000 }, () => {
+  it("never invokes local Cargo when --remote-only cannot use the runner", () => {
+    const { base, cargo, calls } = setUp({ workflowOnMain: false })
+    for (const run of [
+      cargo(["--remote-only", "check"], base),
+      cargo(["--remote-only", "test"]),
+      cargo(["--remote-only", "on-macos", "clippy"], undefined, { RUSTFLAGS: "-D warnings" }),
+      cargo(["--remote-only", "test", "--no-run"]),
+      cargo(["--remote-only", "on-host", "check"]),
+      cargo(["--remote-only", "build"]),
+    ]) {
+      expect(run.status, run.stdout).toBe(1)
+      expect(run.stderr).toContain("--remote-only")
+      expect(run.stderr).not.toContain("cargo on-host")
+    }
+    expect(calls()).toEqual([])
+  })
+
+  it("refuses a remote-only request before pushing to an unsupported origin", () => {
+    const { repo, bare, cargo, calls } = setUp()
+    git(repo, "remote", "set-url", "origin", bare)
+    const run = cargo(["--remote-only", "check"])
+    expect(run.status).toBe(1)
+    expect(run.stderr).toContain("GitHub repository")
+    expect(calls()).toEqual([])
+    expect(git(bare, "for-each-ref", "refs/run")).toBe("")
+  })
+
+  it("spaces remote-only checks five minutes apart and returns the runner's output and exit code", () => {
+    const { cargo, calls, request, trace, repo } = setUp({ answers: ["gh: Not Found (HTTP 404)", "in_progress"], code: 101, ghLogs: "is older" })
+    const run = cargo(["--remote-only", "on-macos", "test", "--", "--help"])
+    expect(run.status, run.stderr).toBe(101)
+    expect(run.stdout).toBe(`error at ${repo}/engine/src/lib.rs\n`)
+    expect(request().inputs).toMatchObject({ os: "macos-latest", args: '["test","--","--help"]' })
+    expect(calls()).toEqual(["dispatch"])
+    expect(trace()).toEqual(["dispatch 0 30", "status 0 30", "status 300 30", "status 600 30", "jobs 600 30", "log 600 30", "log 600 30"])
+  })
+
+  it.each(["dispatch", "status", "jobs", "log"])("stops remote-only API calls after a quota refusal at %s", (stage) => {
+    const { base, bare, calls, cargo, trace } = setUp()
+    fs.writeFileSync(path.join(base, `${stage}.error`), stage === "status" ? "gh: API rate limit exceeded (HTTP 403)" : "gh: Too Many Requests (HTTP 429)")
+    const run = cargo(["--remote-only", "check"])
+    expect(run.status).toBe(1)
+    expect(run.stderr).toContain(stage === "status" ? "HTTP 403" : "HTTP 429")
+    expect(run.stderr).toContain(stage === "dispatch" ? "may have started" : "actions/runs/7")
+    if (stage === "status") expect(run.stderr).toContain("may still be running")
+    expect(calls()).toEqual(["dispatch"])
+    const stages = ["dispatch", "status", "jobs", "log"]
+    expect(trace().map((line) => line.split(" ")[0])).toEqual(stages.slice(0, stages.indexOf(stage) + 1))
+    expect(git(bare, "for-each-ref", "refs/run")).toBe("")
+  })
+
+  it("leaves a remote-only dispatch with a partial reply unresolved, without retry or cancellation", () => {
+    const { base, bare, cargo, calls, trace } = setUp()
+    fs.writeFileSync(path.join(base, "dispatch.stall"), "7")
+    const run = cargo(["--remote-only", "test"])
+    expect(run.status).toBe(1)
+    expect(run.stderr).toContain("may have started")
+    expect(calls()).toEqual(["dispatch"])
+    expect(trace()).toEqual(["dispatch 0 30"])
+    expect(git(bare, "for-each-ref", "refs/run")).toBe("")
+  })
+
+  it("bounds the remote-only wait, tries cancellation once and leaves a competing ref alone", () => {
+    const { base, bare, cargo, calls, trace, ref } = setUp({ answers: Array(10).fill("queued"), dispatch: "move" })
+    fs.writeFileSync(path.join(base, "cancel.stall"), "")
+    const run = cargo(["--remote-only", "test"])
+    expect(run.status).toBe(1)
+    expect(run.stderr).toContain("timed out")
+    expect(run.stderr).toContain("couldn't confirm cancellation")
+    expect(run.stderr).toContain(ref())
+    expect(git(bare, "rev-parse", ref())).toBe(git(bare, "rev-parse", "main"))
+    expect(calls()).toEqual(["dispatch", "cancel repos/acme/widgets/actions/runs/7/cancel"])
+    expect(trace()).toEqual(["dispatch 0 30", "status 0 30", "status 300 30", "status 600 30", "status 900 30", "cancel 900 30"])
+  })
+
+  it("does not trust a partial remote-only status or retry a refused cancellation", () => {
+    const { base, cargo, trace } = setUp()
+    fs.writeFileSync(path.join(base, "status.stall"), "completed")
+    fs.writeFileSync(path.join(base, "cancel.error"), "gh: Too Many Requests (HTTP 429)")
+    const run = cargo(["--remote-only", "check"])
+    expect(run.status).toBe(1)
+    expect(run.stderr).toContain("timed out")
+    expect(run.stderr).toContain("may still be running")
+    expect(trace()).toEqual(["dispatch 0 30", "status 0 30", "cancel 30 30"])
+  })
+
+  it("never treats a truncated remote-only log as success or retries it as a flag error", () => {
+    const { base, cargo, calls, trace } = setUp()
+    fs.copyFileSync(path.join(base, "log"), path.join(base, "log.stall"))
+    const run = cargo(["--remote-only", "check"])
+    expect(run.status).toBe(1)
+    expect(run.stderr).toContain("timed out")
+    expect(run.stdout).toBe("")
+    expect(calls()).toEqual(["dispatch"])
+    expect(trace()).toEqual(["dispatch 0 30", "status 0 30", "jobs 0 30", "log 0 30"])
+  })
+
+  it("bounds remote-only log retrieval across slow jobs, delayed logs and retries", () => {
+    const { base, cargo, trace, calls } = setUp()
+    fs.writeFileSync(path.join(base, "jobs.delay"), "29")
+    fs.writeFileSync(path.join(base, "log.delay"), "25")
+    fs.writeFileSync(path.join(base, "log.error"), "gh: Not Found (HTTP 404)")
+    const run = cargo(["--remote-only", "test"])
+    expect(run.status).toBe(1)
+    expect(run.stderr).toContain("timed out")
+    expect(calls()).toEqual(["dispatch"])
+    expect(trace()).toEqual(["dispatch 0 30", "status 0 30", "jobs 0 30", "log 29 30", "log 59 1"])
+  })
+
+  it("does not poll again after waking beyond the remote-only deadline", () => {
+    const { base, cargo, trace } = setUp({ answers: ["queued"] })
+    fs.writeFileSync(path.join(base, "bin/sleep"), `#!/bin/bash\necho 1800 > "${base}/clock"\n`)
+    const run = cargo(["--remote-only", "test"])
+    expect(run.status).toBe(1)
+    expect(run.stderr).toContain("timed out")
+    expect(trace()).toEqual(["dispatch 0 30", "status 0 30", "cancel 1800 30"])
+  })
+
+  it("accepts a remote-only success even when its test output mentions a quota failure", () => {
+    const { base, cargo, calls } = setUp()
+    const log = path.join(base, "log")
+    fs.writeFileSync(log, fs.readFileSync(log, "utf8").replace("error at", "HTTP 429 rate limit test passed at"))
+    const run = cargo(["--remote-only", "test"])
+    expect(run.status, run.stderr).toBe(0)
+    expect(run.stdout).toContain("rate limit test passed")
+    expect(run.stderr).toContain("cargo --remote-only on-macos test")
+    expect(calls()).toEqual(["dispatch"])
+  })
+
   it.each(["same commit", "ancestor"])("refuses an existing run at the %s before dispatch", (tip) => {
     const { base, bare, repo, cargo, calls, ref } = setUp()
     if (tip === "ancestor") fs.writeFileSync(path.join(repo, "engine/src/lib.rs"), "edited\n")
@@ -247,13 +408,14 @@ fi
     expect(run.stderr).toContain("may have started")
   })
 
-  it("cancels the active run on interruption and removes only its own ref", () => {
-    const { base, bare, cargo, calls } = setUp({ answers: ["queued"] })
+  it.each(["ordinary", "remote-only"])("cancels the active %s run on interruption and removes only its own ref", (mode) => {
+    const { base, bare, cargo, calls, trace } = setUp({ answers: ["queued"] })
     git(bare, "update-ref", "refs/run/other", "refs/heads/main")
     fs.writeFileSync(path.join(base, "bin/sleep"), '#!/bin/bash\nkill -TERM "$PPID"\n')
-    const run = cargo(["check"])
+    const run = cargo(mode === "ordinary" ? ["check"] : ["--remote-only", "check"])
     expect(run.status).toBe(130)
     expect(calls()).toEqual(["dispatch", "cancel repos/acme/widgets/actions/runs/7/cancel"])
+    if (mode === "remote-only") expect(trace()).toEqual(["dispatch 0 30", "status 0 30", "cancel 0 30"])
     expect(git(bare, "for-each-ref", "--format=%(refname)", "refs/run")).toBe("refs/run/other")
   })
 
