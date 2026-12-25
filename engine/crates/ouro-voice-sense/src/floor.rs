@@ -124,6 +124,17 @@ pub fn pcm16_to_mulaw(sample: i16) -> u8 {
     !((sign | (exponent << 4) | mantissa) as u8)
 }
 
+/// Decodes an ITU-T G.711 mu-law byte, the inverse of [`pcm16_to_mulaw`].
+pub fn mulaw_to_pcm16(byte: u8) -> i16 {
+    let byte = !byte;
+    let magnitude = ((i16::from(byte & 0x0f) << 3) + 0x84) << ((byte >> 4) & 7);
+    if byte & 0x80 == 0 {
+        magnitude - 0x84
+    } else {
+        0x84 - magnitude
+    }
+}
+
 /// Deterministic single-call floor controller governing turn-taking, barge-in cancellation,
 /// transcription failure recovery, and immediate hangup teardown.
 #[derive(Debug, Clone)]

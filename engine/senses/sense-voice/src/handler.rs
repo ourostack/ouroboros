@@ -105,6 +105,8 @@ pub trait CallControlSink: Send + Sync {
     fn speak(&self, call_id: &str, response_id: &str, text: &str) -> Result<(), RpcError>;
     /// Carries one chunk of caller audio to the model. Chunks for a call arrive in `seq` order.
     fn forward_caller_audio(&self, call_id: &str, chunk: &AudioChunk) -> Result<(), RpcError>;
+    /// A mark the actuator sent to time its audio's trip to the caller's line came back.
+    fn trip_mark_returned(&self, _call_id: &str, _name: &str) {}
     /// Stops a reply now. `cancel_frame` is the Realtime `response.cancel` for the model;
     /// `clear_frame`, when present, is the Twilio `clear` that flushes audio already queued for
     /// the caller.
@@ -459,6 +461,11 @@ impl VoiceHandler {
         if let Some(chunk) = chunk {
             self.deliver_caller_audio(call_id, &chunk);
         }
+    }
+
+    /// Hands back a mark the actuator timed its audio with.
+    pub fn on_trip_mark(&self, call_id: &str, name: &str) {
+        self.control.trip_mark_returned(call_id, name);
     }
 
     /// The model heard the caller start talking (`speech_started`) as conversation item

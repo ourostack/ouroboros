@@ -1,0 +1,1 @@
+On a phone call, the agent's own voice coming back down the line no longer counts as the caller, so it doesn't cut the agent off or hold back what it says next. Someone talking over the agent still stops it at once, also while the echo is there. A voice much fainter than the noise on the line may not stop it.

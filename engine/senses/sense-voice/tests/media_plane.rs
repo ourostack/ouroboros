@@ -11,10 +11,12 @@ use ouro_sense_sdk::{
     OutboundKind, OutboundParams, RpcError, code, method, now_ms,
 };
 use ouro_voice_sense::control::{dtmf_mulaw, voice_action_capabilities};
+use ouro_voice_sense::floor::{mulaw_to_pcm16, pcm16_to_mulaw};
 use ouro_voice_sense::reconnect::ReconnectConfig;
 use sense_voice::bridge::{
     BridgeConfig, CredentialProblem, MEDIA_ACTUATOR, TwilioRealtimeBridge, verify_credentials,
 };
+use sense_voice::echo::{LAG, TRIP_MARK};
 use sense_voice::http::{Incoming, read_request, write_response};
 use sense_voice::media_stream::websocket_accept;
 use sense_voice::twilio::compute_twilio_signature;
@@ -269,9 +271,25 @@ impl FakeCloud {
             .collect()
     }
 
+    /// The caller's side as the model gets it, in mu-law.
+    fn heard(&self) -> Vec<u8> {
+        self.frames_of("input_audio_buffer.append")
+            .iter()
+            .flat_map(|f| STANDARD.decode(f["audio"].as_str().unwrap()).unwrap())
+            .collect()
+    }
+
     fn rest_calls(&self) -> Vec<RestCall> {
         self.rest.lock().unwrap().clone()
     }
+}
+
+/// `frames` as they reach the model: byte for byte, [`LAG`] behind.
+fn a_moment_later(frames: &[Vec<u8>]) -> Vec<u8> {
+    let mut heard = vec![0xff; LAG];
+    heard.extend(frames.concat());
+    heard.truncate(frames.concat().len());
+    heard
 }
 
 /// The base64 mu-law the fake model "speaks" for its `n`th reply.
@@ -639,12 +657,7 @@ fn a_call_is_heard_answered_interrupted_and_ended_through_twilio_and_realtime() 
         .frames_of("input_audio_buffer.append")
         .len()
         == 5));
-    let appended: Vec<Vec<u8>> = cloud
-        .frames_of("input_audio_buffer.append")
-        .iter()
-        .map(|f| STANDARD.decode(f["audio"].as_str().unwrap()).unwrap())
-        .collect();
-    assert_eq!(appended, question);
+    assert_eq!(cloud.heard(), a_moment_later(&question));
 
     // The model's transcript reaches the host as the caller's words.
     cloud.push(json!({
@@ -679,15 +692,11 @@ fn a_call_is_heard_answered_interrupted_and_ended_through_twilio_and_realtime() 
             .unwrap()
             .ends_with("We open at nine.")
     );
-    assert!(caller.hear_until(|h| !of_event(h, "mark").is_empty()));
+    assert!(caller.hear_until(|h| heard_mark(h, "resp:speak-1")));
     let media = of_event(&caller.heard, "media");
     assert_eq!(media.len(), 1);
     assert_eq!(media[0]["media"]["payload"], reply_audio(1));
     assert_eq!(media[0]["streamSid"], "MZ1");
-    assert_eq!(
-        of_event(&caller.heard, "mark")[0]["mark"]["name"],
-        "resp:speak-1"
-    );
 
     // Until Twilio says the caller heard it all, the floor is the reply's.
     assert!(host.push(
@@ -956,12 +965,7 @@ fn a_dropped_model_socket_reconnects_and_the_callers_audio_arrives_in_order() {
         .frames_of("input_audio_buffer.append")
         .len()
         == 6));
-    let appended: Vec<Vec<u8>> = cloud
-        .frames_of("input_audio_buffer.append")
-        .iter()
-        .map(|f| STANDARD.decode(f["audio"].as_str().unwrap()).unwrap())
-        .collect();
-    assert_eq!(appended, audio);
+    assert_eq!(cloud.heard(), a_moment_later(&audio));
     assert_eq!(cloud.frames_of("session.update").len(), 2);
     assert!(
         telemetry
@@ -1623,5 +1627,113 @@ fn a_noisy_line_never_stops_or_holds_a_reply_but_a_talking_caller_does() {
     });
     assert_eq!(end["status"], "ok", "{end}");
     assert!(hung_up());
+    sense.stop();
+}
+
+/// A time-station call: a hum on the line, our own voice coming back faintly 0.4 s after Twilio
+/// plays it, and Twilio a fifth of a second away. The model must not be handed our voice as the
+/// caller's, from its first word on, and must still be handed a caller who talks over it.
+#[test]
+fn our_own_echo_never_reaches_the_model_and_a_caller_talking_over_it_does() {
+    const HUM: f64 = 500.0;
+    const OURS: f64 = 1_000.0;
+    const CALLER: f64 = 1_500.0;
+    let tone = |hz: f64, loud: f64, sample: usize| {
+        loud * (std::f64::consts::TAU * hz * sample as f64 / 8_000.0).sin()
+    };
+    // How loud `hz` is in what the model heard during the line's frames `from..to`.
+    let level = |heard: &[u8], hz: f64, from: usize, to: usize| {
+        let part = &heard[from * 160 + LAG..to * 160 + LAG];
+        let sum = |wave: fn(f64) -> f64| -> f64 {
+            let at = |i: usize| wave(std::f64::consts::TAU * hz * i as f64 / 8_000.0);
+            part.iter()
+                .enumerate()
+                .map(|(i, &b)| f64::from(mulaw_to_pcm16(b)) * at(i))
+                .sum()
+        };
+        2.0 * sum(f64::sin).hypot(sum(f64::cos)) / part.len() as f64
+    };
+
+    let (cloud, cloud_addr) = FakeCloud::start();
+    let telemetry = Arc::new(MemorySink::default());
+    let bridge = Arc::new(TwilioRealtimeBridge::new(
+        bridge_config(cloud_addr),
+        Arc::clone(&telemetry) as _,
+    ));
+    let (host, sense, _audio) = start_sense(bridge, Arc::clone(&telemetry));
+    let mut caller = dial_in(sense.local_addr().unwrap(), "CA-ECHO");
+    assert_eq!(inbound_text(&host), "[call connected]");
+
+    // We talk for a second from frame 50 of the line, so our echo is on frames 70 to 120.
+    // The caller talks over it on frames 95 to 105.
+    let line = |frame: usize| -> Vec<u8> {
+        (frame * 160..(frame + 1) * 160)
+            .map(|i| {
+                let mut sound = tone(HUM, 2_000.0, i);
+                if (70..120).contains(&frame) {
+                    sound += tone(OURS, 1_000.0, i);
+                }
+                if (95..105).contains(&frame) {
+                    sound += tone(CALLER, 2_000.0, i);
+                }
+                pcm16_to_mulaw(sound as i16)
+            })
+            .collect()
+    };
+    let appended = |n: usize| {
+        wait_until(WAIT, || {
+            cloud.frames_of("input_audio_buffer.append").len() == n
+        })
+    };
+    for frame in 0..40 {
+        caller.media(&line(frame));
+    }
+    assert!(appended(40));
+
+    cloud.hold_next_reply.store(true, Ordering::SeqCst);
+    let reply = outbound(&host, "CA-ECHO", "echoed", "Hello there.");
+    assert!(host.push(method::OUTBOUND, &reply, Some(1)));
+    assert!(recv_response(&host, 1, WAIT).is_ok());
+    assert!(caller.hear_until(|h| !of_event(h, "mark").is_empty()));
+    let ours: Vec<u8> = (0..49 * 160)
+        .map(|i| pcm16_to_mulaw(tone(OURS, 8_000.0, i) as i16))
+        .collect();
+    cloud.push(
+        json!({"type": "response.output_audio.delta", "response_id": "rt-1",
+        "delta": STANDARD.encode(ours)}),
+    );
+    assert!(caller.hear_until(|h| of_event(h, "media").len() == 3));
+    let trip = of_event(&caller.heard, "mark")[0].clone();
+    assert!(
+        trip["mark"]["name"]
+            .as_str()
+            .unwrap()
+            .starts_with(TRIP_MARK)
+    );
+
+    // Twilio returns the mark once it has played the reply's first 20 ms.
+    for frame in 40..130 {
+        if frame == 51 {
+            caller.send(&trip);
+        }
+        caller.media(&line(frame));
+    }
+    assert!(appended(130));
+    let events = telemetry.events();
+    let timed = events.iter().find(|e| e.name == "audio_trip").unwrap();
+    assert_eq!(timed.attrs["ms"], 200);
+    let heard = cloud.heard();
+    let echo = level(&heard, OURS, 70, 94);
+    assert!(echo < 100.0, "our echo reached the model at {echo:.0}");
+    let person = level(&heard, CALLER, 96, 104);
+    assert!(
+        person > 1_800.0,
+        "the caller was turned down to {person:.0}"
+    );
+    let hum = level(&heard, HUM, 70, 94);
+    assert!(
+        (1_800.0..2_200.0).contains(&hum),
+        "the line changed: {hum:.0}"
+    );
     sense.stop();
 }
