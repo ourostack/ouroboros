@@ -68,7 +68,7 @@ pub enum RealtimeEventOutcome {
 }
 
 /// Processes one OpenAI Realtime WebSocket event for an active call, wiring transcripts,
-/// calibrated barge-in `response.cancel`, and `transcription.failed` recovery cleanly.
+/// barge-in `response.cancel`, and `transcription.failed` recovery cleanly.
 pub fn handle_realtime_event(
     call_id: &str,
     event: &Value,
@@ -77,10 +77,13 @@ pub fn handle_realtime_event(
     now_ms: u64,
 ) -> RealtimeEventOutcome {
     let ty = event.get("type").and_then(Value::as_str).unwrap_or("");
+    let item_id = event
+        .get("item_id")
+        .and_then(Value::as_str)
+        .unwrap_or("item");
     match ty {
         "input_audio_buffer.speech_started" => {
-            let energy = event.get("energy").and_then(Value::as_f64).unwrap_or(0.2);
-            if let Some(cancel) = handler.on_calibrated_speech(call_id, energy) {
+            if let Some(cancel) = handler.on_caller_speech(call_id, item_id) {
                 if let Some(c) = client {
                     let _ = c.send_barge_in(&cancel.host_event);
                 }
@@ -95,11 +98,7 @@ pub fn handle_realtime_event(
                 .unwrap_or("")
                 .trim()
                 .to_string();
-            let item_id = event
-                .get("item_id")
-                .and_then(Value::as_str)
-                .unwrap_or("item");
-            handler.on_caller_transcript(call_id);
+            handler.on_caller_transcript(call_id, item_id);
             if transcript.is_empty() {
                 return RealtimeEventOutcome::Noop;
             }
@@ -129,12 +128,12 @@ pub fn handle_realtime_event(
             }
             RealtimeEventOutcome::TranscriptForwarded(transcript)
         }
-        "conversation.item.input_audio_transcription.failed" => {
-            handler.on_transcription_failed(call_id, now_ms).map_or(
+        "conversation.item.input_audio_transcription.failed" => handler
+            .on_transcription_failed(call_id, item_id, now_ms)
+            .map_or(
                 RealtimeEventOutcome::Noop,
                 RealtimeEventOutcome::TranscriptionRecovery,
-            )
-        }
+            ),
         _ => RealtimeEventOutcome::Noop,
     }
 }

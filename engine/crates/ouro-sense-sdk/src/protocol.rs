@@ -710,7 +710,6 @@ pub struct ActionAuthorize {
 pub struct BargeIn {
     pub transport: String,
     pub call_id: String,
-    pub energy: f64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

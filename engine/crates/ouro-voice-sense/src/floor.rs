@@ -1,8 +1,8 @@
-//! Deterministic voice floor controller and calibrated barge-in `response.cancel` dispatch.
+//! Deterministic voice floor controller and barge-in `response.cancel` dispatch.
 //!
 //! Closes the turn-taking and interruption defects by construction:
-//! - Weak background sounds below the calibrated RMS/duration threshold never cancel replies.
-//! - Real caller speech during assistant playback emits an explicit OpenAI Realtime
+//! - Only speech the model detects takes the floor, so noise never stops or holds a reply.
+//! - Caller speech during assistant playback emits an explicit OpenAI Realtime
 //!   `response.cancel` frame, a Twilio media `clear` frame, and a Sense Protocol `sense.barge_in`
 //!   notification.
 //! - Every `response.create` flows through `gate_response_create`; post-hangup or caller-floor
@@ -78,34 +78,11 @@ impl FloorDecision {
     }
 }
 
-/// Calibrated speech-energy threshold so weak clicks or room hiss cannot cancel a reply while
-/// genuine caller speech interrupts promptly.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct BargeInConfig {
-    /// Minimum normalized RMS energy in `[0.0, 1.0]` to count as caller speech (default `0.06`).
-    pub rms_threshold: f64,
-    /// Minimum consecutive milliseconds above threshold before interrupting (default `160 ms`).
-    pub min_speech_ms: u64,
-    /// Quiet period that resets an incomplete speech burst (default `120 ms`).
-    pub reset_silence_ms: u64,
-}
-
-impl Default for BargeInConfig {
-    fn default() -> Self {
-        Self {
-            rms_threshold: 0.06,
-            min_speech_ms: 160,
-            reset_silence_ms: 120,
-        }
-    }
-}
-
-/// Emitted when calibrated caller speech interrupts an active or pending assistant reply.
+/// Emitted when caller speech interrupts an active or pending assistant reply.
 #[derive(Debug, Clone, PartialEq)]
 pub struct BargeInCancel {
     pub call_id: String,
     pub response_id: Option<String>,
-    pub energy: f64,
     /// Concrete OpenAI Realtime `response.cancel` frame to dispatch on the upstream WS.
     pub realtime_cancel_frame: Value,
     /// Concrete Twilio Media Streams `clear` frame to flush queued outbound audio.
@@ -132,19 +109,7 @@ pub struct HangupTeardown {
     pub twilio_clear_frame: Option<Value>,
 }
 
-/// Decodes one ITU-T G.711 mu-law byte into signed 16-bit linear PCM.
-pub fn mulaw_to_pcm16(byte: u8) -> i16 {
-    let u = !byte;
-    let sign = u & 0x80;
-    let exponent = ((u >> 4) & 0x07) as i32;
-    let mantissa = (u & 0x0f) as i32;
-    let magnitude = (((mantissa << 3) + 0x84) << exponent) - 0x84;
-    let signed = if sign != 0 { -magnitude } else { magnitude };
-    signed.clamp(i16::MIN as i32, i16::MAX as i32) as i16
-}
-
-/// Encodes one signed 16-bit linear PCM sample as an ITU-T G.711 mu-law byte (the inverse of
-/// [`mulaw_to_pcm16`]).
+/// Encodes one signed 16-bit linear PCM sample as an ITU-T G.711 mu-law byte.
 pub fn pcm16_to_mulaw(sample: i16) -> u8 {
     const BIAS: i32 = 0x84;
     const CLIP: i32 = 32_635;
@@ -157,92 +122,6 @@ pub fn pcm16_to_mulaw(sample: i16) -> u8 {
     }
     let mantissa = (magnitude >> (exponent + 3)) & 0x0f;
     !((sign | (exponent << 4) | mantissa) as u8)
-}
-
-/// Computes normalized RMS energy in `[0.0, 1.0]` for an 8-bit mu-law audio frame.
-pub fn mulaw_rms_energy(samples: &[u8]) -> f64 {
-    if samples.is_empty() {
-        return 0.0;
-    }
-    let sum_sq: f64 = samples
-        .iter()
-        .map(|&b| {
-            let s = f64::from(mulaw_to_pcm16(b)) / 32768.0;
-            s * s
-        })
-        .sum();
-    (sum_sq / (samples.len() as f64)).sqrt()
-}
-
-/// Computes normalized RMS energy in `[0.0, 1.0]` for signed 16-bit PCM samples.
-pub fn pcm16_rms_energy(samples: &[i16]) -> f64 {
-    if samples.is_empty() {
-        return 0.0;
-    }
-    let sum_sq: f64 = samples
-        .iter()
-        .map(|&s| {
-            let v = f64::from(s) / 32768.0;
-            v * v
-        })
-        .sum();
-    (sum_sq / (samples.len() as f64)).sqrt()
-}
-
-/// Tracks caller speech bursts against calibrated RMS energy and duration thresholds.
-#[derive(Debug, Clone)]
-pub struct BargeInDetector {
-    cfg: BargeInConfig,
-    accumulated_ms: u64,
-    silence_ms: u64,
-    peak_energy: f64,
-}
-
-impl BargeInDetector {
-    pub fn new(cfg: BargeInConfig) -> Self {
-        Self {
-            cfg,
-            accumulated_ms: 0,
-            silence_ms: 0,
-            peak_energy: 0.0,
-        }
-    }
-
-    pub fn config(&self) -> BargeInConfig {
-        self.cfg
-    }
-
-    pub fn reset(&mut self) {
-        self.accumulated_ms = 0;
-        self.silence_ms = 0;
-        self.peak_energy = 0.0;
-    }
-
-    /// Feeds one audio frame's RMS energy and duration (`frame_ms`). Returns `Some(peak_energy)`
-    /// once sustained speech crosses the calibrated threshold.
-    pub fn observe_energy(&mut self, rms_energy: f64, frame_ms: u64) -> Option<f64> {
-        if !rms_energy.is_finite() || rms_energy < 0.0 {
-            return None;
-        }
-        if rms_energy >= self.cfg.rms_threshold {
-            self.silence_ms = 0;
-            self.accumulated_ms = self.accumulated_ms.saturating_add(frame_ms);
-            if rms_energy > self.peak_energy {
-                self.peak_energy = rms_energy;
-            }
-            if self.accumulated_ms >= self.cfg.min_speech_ms {
-                let peak = self.peak_energy;
-                self.reset();
-                return Some(peak);
-            }
-        } else {
-            self.silence_ms = self.silence_ms.saturating_add(frame_ms);
-            if self.silence_ms >= self.cfg.reset_silence_ms {
-                self.reset();
-            }
-        }
-        None
-    }
 }
 
 /// Deterministic single-call floor controller governing turn-taking, barge-in cancellation,
@@ -258,13 +137,14 @@ pub struct VoiceFloorController {
     hangup_requested: bool,
     active_response_id: Option<String>,
     pending_response_id: Option<String>,
-    detector: BargeInDetector,
+    /// What the caller is saying, from when they start until it is transcribed.
+    caller_item: Option<String>,
     consecutive_transcription_failures: u32,
     barge_in_count: u64,
 }
 
 impl VoiceFloorController {
-    pub fn new(call_id: &str, transport: &str, barge_in: BargeInConfig) -> Self {
+    pub fn new(call_id: &str, transport: &str) -> Self {
         Self {
             call_id: call_id.into(),
             transport: transport.into(),
@@ -275,7 +155,7 @@ impl VoiceFloorController {
             hangup_requested: false,
             active_response_id: None,
             pending_response_id: None,
-            detector: BargeInDetector::new(barge_in),
+            caller_item: None,
             consecutive_transcription_failures: 0,
             barge_in_count: 0,
         }
@@ -367,44 +247,24 @@ impl VoiceFloorController {
         }
     }
 
-    /// Evaluates an incoming caller audio energy sample for barge-in. Weak background noise
-    /// below the calibrated threshold does not cancel anything; sustained speech above threshold
-    /// emits a `response.cancel` frame + Twilio `clear` + `sense.barge_in` host notification.
-    pub fn on_caller_audio_energy(
-        &mut self,
-        rms_energy: f64,
-        frame_ms: u64,
-    ) -> Option<BargeInCancel> {
+    /// The model heard the caller start talking, as conversation item `item_id`. They have the
+    /// floor, and a playing or pending reply stops, until that item is transcribed. The model
+    /// tells speech from noise; loudness never decides, because a noise that took the floor would
+    /// keep it: no transcript of it ever comes.
+    pub fn on_caller_speech_started(&mut self, item_id: &str) -> Option<BargeInCancel> {
         if self.is_terminal() {
             return None;
         }
-        let peak = self.detector.observe_energy(rms_energy, frame_ms)?;
-        self.on_calibrated_caller_speech(peak)
-    }
-
-    pub fn on_caller_mulaw_frame(
-        &mut self,
-        samples: &[u8],
-        frame_ms: u64,
-    ) -> Option<BargeInCancel> {
-        self.on_caller_audio_energy(mulaw_rms_energy(samples), frame_ms)
-    }
-
-    /// Invoked once caller speech is confirmed above the calibrated barge-in threshold.
-    pub fn on_calibrated_caller_speech(&mut self, energy: f64) -> Option<BargeInCancel> {
-        if self.is_terminal() {
-            return None;
-        }
+        self.caller_item = Some(item_id.into());
+        self.owner = VoiceFloorOwner::Caller;
         let interrupted_response = self
             .active_response_id
             .take()
             .or_else(|| self.pending_response_id.take());
-        self.owner = VoiceFloorOwner::Caller;
-
         if interrupted_response.is_some() {
             self.phase = VoiceFloorPhase::Interrupted;
             self.barge_in_count += 1;
-            Some(self.build_barge_in_cancel(interrupted_response, energy))
+            Some(self.build_barge_in_cancel(interrupted_response))
         } else {
             self.phase = VoiceFloorPhase::CallerSpeaking;
             None
@@ -438,27 +298,36 @@ impl VoiceFloorController {
         realtime_response_cancel_frame(target.as_deref())
     }
 
-    pub fn on_caller_transcript_final(&mut self) {
-        if self.is_terminal() {
-            return;
-        }
+    pub fn on_caller_transcript_final(&mut self, item_id: &str) {
         self.consecutive_transcription_failures = 0;
-        self.detector.reset();
-        self.owner = VoiceFloorOwner::None;
-        self.phase = VoiceFloorPhase::Listening;
+        self.caller_item_over(item_id);
+    }
+
+    /// Frees the floor once what the caller said last is dealt with. An earlier item can be
+    /// transcribed while they are already on their next sentence.
+    fn caller_item_over(&mut self, item_id: &str) {
+        if self.caller_item.as_deref() == Some(item_id) {
+            self.on_caller_unheard();
+        }
+    }
+
+    /// The model link dropped, so whatever the caller was saying will not be transcribed.
+    pub fn on_caller_unheard(&mut self) {
+        if self.caller_item.take().is_some() && !self.is_terminal() {
+            self.owner = VoiceFloorOwner::None;
+            self.phase = VoiceFloorPhase::Listening;
+        }
     }
 
     /// Handles OpenAI Realtime `conversation.item.input_audio_transcription.failed` events so
     /// the call recovers gracefully instead of hanging in silence.
-    pub fn on_transcription_failed(&mut self) -> TranscriptionFailureOutcome {
+    pub fn on_transcription_failed(&mut self, item_id: &str) -> TranscriptionFailureOutcome {
         if self.is_terminal() {
             return TranscriptionFailureOutcome::IgnoredTerminal;
         }
         self.consecutive_transcription_failures =
             self.consecutive_transcription_failures.saturating_add(1);
-        self.detector.reset();
-        self.owner = VoiceFloorOwner::None;
-        self.phase = VoiceFloorPhase::Listening;
+        self.caller_item_over(item_id);
         let recovery_prompt = if self.consecutive_transcription_failures >= 3 {
             "I'm still having trouble hearing you clearly on this line. Could you repeat that slowly, or would you like me to transfer you?"
         } else {
@@ -499,7 +368,7 @@ impl VoiceFloorController {
         self.pending_response_id = None;
     }
 
-    fn build_barge_in_cancel(&self, response_id: Option<String>, energy: f64) -> BargeInCancel {
+    fn build_barge_in_cancel(&self, response_id: Option<String>) -> BargeInCancel {
         BargeInCancel {
             call_id: self.call_id.clone(),
             realtime_cancel_frame: realtime_response_cancel_frame(response_id.as_deref()),
@@ -507,10 +376,8 @@ impl VoiceFloorController {
             host_event: BargeIn {
                 transport: self.transport.clone(),
                 call_id: self.call_id.clone(),
-                energy,
             },
             response_id,
-            energy,
         }
     }
 }

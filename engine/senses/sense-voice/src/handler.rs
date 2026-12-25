@@ -16,8 +16,7 @@ use ouro_sense_sdk::{
 };
 use ouro_voice_sense::control::{VoiceControlCommand, decode_control_request};
 use ouro_voice_sense::floor::{
-    BargeInCancel, BargeInConfig, FloorDecision, GateAction, TranscriptionFailureOutcome,
-    VoiceFloorController,
+    BargeInCancel, FloorDecision, GateAction, TranscriptionFailureOutcome, VoiceFloorController,
 };
 use ouro_voice_sense::reconnect::{AudioChunk, LinkState, RealtimeSessionManager, ReconnectConfig};
 use serde_json::{Value, json};
@@ -242,7 +241,6 @@ fn still_open(why: &str) -> RpcError {
 pub struct VoiceHandler {
     public_base_url: String,
     dialer: Dialer,
-    barge_in: BargeInConfig,
     reconnect: ReconnectConfig,
     control: Arc<dyn CallControlSink>,
     telemetry: Arc<dyn TelemetrySink>,
@@ -261,7 +259,6 @@ impl VoiceHandler {
     /// A handler for a sense Twilio reaches at `public_base_url`.
     pub fn new(
         public_base_url: &str,
-        barge_in: BargeInConfig,
         reconnect: ReconnectConfig,
         control: Arc<dyn CallControlSink>,
         telemetry: Arc<dyn TelemetrySink>,
@@ -270,7 +267,6 @@ impl VoiceHandler {
         Self {
             public_base_url: public_base_url.trim_end_matches('/').into(),
             dialer: Dialer::default(),
-            barge_in,
             reconnect,
             control,
             telemetry,
@@ -372,7 +368,7 @@ impl VoiceHandler {
         caller_external_id: &str,
         stream_sid: Option<&str>,
     ) {
-        let mut floor = VoiceFloorController::new(call_id, transport, self.barge_in);
+        let mut floor = VoiceFloorController::new(call_id, transport);
         if let Some(sid) = stream_sid {
             floor.set_stream_sid(sid);
         }
@@ -411,56 +407,39 @@ impl VoiceHandler {
             .map(|c| (c.transport.clone(), c.caller_external_id.clone()))
     }
 
-    /// Takes one frame of caller audio from the media stream: listens for barge-in and carries
-    /// the audio on to the model. When the caller talks over a reply, the reply is stopped
-    /// before their audio goes on.
-    pub fn on_inbound_mulaw(
-        &self,
-        call_id: &str,
-        samples: &[u8],
-        frame_ms: u64,
-        now: u64,
-    ) -> Option<BargeInCancel> {
-        let turn = self.audio_turn(call_id)?;
-        let _in_order = lock(&turn);
-        let (chunk, cancel) = {
-            let mut calls = lock(&self.calls);
-            let call = calls.get_mut(call_id)?;
-            let chunk = call.link.on_inbound_audio(samples.to_vec(), frame_ms, now);
-            let cancel = call.floor.on_caller_mulaw_frame(samples, frame_ms);
-            (chunk, cancel)
+    /// Carries one frame of caller audio from the media stream on to the model.
+    pub fn on_inbound_mulaw(&self, call_id: &str, samples: &[u8], frame_ms: u64, now: u64) {
+        let Some(turn) = self.audio_turn(call_id) else {
+            return;
         };
-        if let Some(cancel) = &cancel {
-            let _ = self.stop_speech(
-                call_id,
-                &cancel.realtime_cancel_frame,
-                cancel.twilio_clear_frame.as_ref(),
-            );
-        }
+        let _in_order = lock(&turn);
+        let chunk = lock(&self.calls)
+            .get_mut(call_id)
+            .and_then(|c| c.link.on_inbound_audio(samples.to_vec(), frame_ms, now));
         if let Some(chunk) = chunk {
             self.deliver_caller_audio(call_id, &chunk);
         }
-        cancel
     }
 
-    /// Caller speech the Realtime server already detected (`speech_started`): a reply in
-    /// progress stops at once.
-    pub fn on_calibrated_speech(&self, call_id: &str, energy: f64) -> Option<BargeInCancel> {
+    /// The model heard the caller start talking (`speech_started`) as conversation item
+    /// `item_id`: a reply in progress stops at once.
+    pub fn on_caller_speech(&self, call_id: &str, item_id: &str) -> Option<BargeInCancel> {
         let cancel = lock(&self.calls)
             .get_mut(call_id)?
             .floor
-            .on_calibrated_caller_speech(energy)?;
+            .on_caller_speech_started(item_id)?;
         let _ = self.stop_speech(
             call_id,
+            "caller_speech",
             &cancel.realtime_cancel_frame,
             cancel.twilio_clear_frame.as_ref(),
         );
         Some(cancel)
     }
 
-    pub fn on_caller_transcript(&self, call_id: &str) {
+    pub fn on_caller_transcript(&self, call_id: &str, item_id: &str) {
         if let Some(call) = lock(&self.calls).get_mut(call_id) {
-            call.floor.on_caller_transcript_final();
+            call.floor.on_caller_transcript_final(item_id);
         }
     }
 
@@ -469,12 +448,13 @@ impl VoiceHandler {
     pub fn on_transcription_failed(
         &self,
         call_id: &str,
+        item_id: &str,
         now: u64,
     ) -> Option<TranscriptionRecovery> {
         let outcome = lock(&self.calls)
             .get_mut(call_id)?
             .floor
-            .on_transcription_failed();
+            .on_transcription_failed(item_id);
         let TranscriptionFailureOutcome::Recover {
             consecutive_failures,
             recovery_prompt,
@@ -523,6 +503,7 @@ impl VoiceHandler {
         let mut calls = lock(&self.calls);
         let call = calls.get_mut(call_id)?;
         let _ = call.link.on_socket_drop(now);
+        call.floor.on_caller_unheard();
         Some(call.link.state())
     }
 
@@ -622,7 +603,12 @@ impl VoiceHandler {
         };
         let teardown = call.floor.request_hangup();
         if let Some(frame) = &teardown.cancel_frame {
-            let _ = self.stop_speech(call_id, frame, teardown.twilio_clear_frame.as_ref());
+            let _ = self.stop_speech(
+                call_id,
+                "call_over",
+                frame,
+                teardown.twilio_clear_frame.as_ref(),
+            );
         }
         call.floor.on_call_ended();
         call.link.close();
@@ -657,7 +643,7 @@ impl VoiceHandler {
                     let clear = call.floor.clear_frame().filter(|_| stopped_playback);
                     (frame, clear)
                 };
-                self.stop_speech(&call_id, &frame, clear.as_ref())?;
+                self.stop_speech(&call_id, "agent", &frame, clear.as_ref())?;
                 Ok(json!({"cancelled": true, "frame": frame}))
             }
             VoiceControlCommand::VoiceSendDtmf { call_id, digits } => {
@@ -727,12 +713,15 @@ impl VoiceHandler {
             let call = calls.get_mut(call_id).ok_or_else(RpcError::call_ended)?;
             let gate = call.floor.gate_response_create(response_id);
             if !gate.allowed {
+                self.telemetry.emit(
+                    TelemetryEvent::new("sense_voice", "reply_held", Level::Info, now_ms())
+                        .attr("call_id", call_id)
+                        .attr("response_id", response_id)
+                        .attr("reason", gate.reason),
+                );
                 return Ok(Speech::Held(gate));
             }
-            let started = call.floor.on_assistant_speech_started(response_id);
-            if !started.allowed {
-                return Ok(Speech::Held(started));
-            }
+            call.floor.on_assistant_speech_started(response_id);
         }
         if let Err(e) = self.control.speak(call_id, response_id, text) {
             if let Some(call) = lock(&self.calls).get_mut(call_id)
@@ -746,10 +735,12 @@ impl VoiceHandler {
         Ok(Speech::Spoken)
     }
 
-    /// Stops a reply on the caller's line. A failure is reported, never hidden.
+    /// Stops a reply on the caller's line, and logs what stopped it (`by`). A failure is
+    /// reported, never hidden.
     fn stop_speech(
         &self,
         call_id: &str,
+        by: &str,
         cancel_frame: &Value,
         clear_frame: Option<&Value>,
     ) -> Result<(), RpcError> {
@@ -757,6 +748,14 @@ impl VoiceHandler {
             .control
             .cancel_response(call_id, cancel_frame, clear_frame);
         self.speech_over.notify_all();
+        if let Some(id) = cancel_frame["response_id"].as_str() {
+            self.telemetry.emit(
+                TelemetryEvent::new("sense_voice", "reply_stopped", Level::Info, now_ms())
+                    .attr("call_id", call_id)
+                    .attr("response_id", id)
+                    .attr("by", by),
+            );
+        }
         if let Err(e) = &result {
             self.telemetry.emit(
                 TelemetryEvent::new("sense_voice", "speech_stop_failed", Level::Warn, now_ms())

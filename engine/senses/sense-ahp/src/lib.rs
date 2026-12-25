@@ -289,7 +289,6 @@ fn deliver_loop(hub: &Hub, client: &SenseClient, work: &Receiver<Delivery>, time
                     let _ = client.send_barge_in(&BargeIn {
                         transport: TRANSPORT.into(),
                         call_id: chat,
-                        energy: 1.0,
                     });
                 }
             }

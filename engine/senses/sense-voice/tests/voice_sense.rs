@@ -1,6 +1,4 @@
 use crate::support::RecordingCallControl;
-use base64::Engine;
-use base64::engine::general_purpose::STANDARD;
 use ouro_sense_sdk::testing::MockHost;
 use ouro_sense_sdk::{
     ActionAuthorize, ActionName, ActionRequest, Decision, Frame, Limits, NullSink, OutboundKind,
@@ -150,7 +148,7 @@ fn voice_sense_wires_host_actions_barge_in_and_authenticated_audio_serving() {
         MediaFrameOutcome::Rejected("replayed_or_unknown_call")
     );
 
-    // 4. Outbound speech -> sustained loud caller mu-law frames trigger barge-in response.cancel + host notification.
+    // 4. Outbound speech -> the model hearing the caller triggers barge-in response.cancel + host notification.
     let out = OutboundParams {
         meta: host.meta(),
         idempotency_key: "speak-1".into(),
@@ -173,29 +171,17 @@ fn voice_sense_wires_host_actions_barge_in_and_authenticated_audio_serving() {
         })
     ));
 
-    // Loud mu-law byte 0x00 decodes to peak amplitude -> 9 * 20 ms = 180 ms crosses 160 ms threshold.
-    let loud_b64 = STANDARD.encode([0x00u8; 160]);
-    let mut barge_triggered = false;
-    for i in 0..10 {
-        let mf = json!({"event": "media", "media": {"payload": loud_b64}});
-        if let MediaFrameOutcome::BargeIn(cancel) = handle_media_stream_frame(
-            &mf,
-            &cfg,
-            sense.pending(),
-            sense.handler(),
-            Some(sense.client()),
-            &mut active_call,
-            now_ms() + i * 20,
-        ) {
-            assert_eq!(cancel.realtime_cancel_frame["type"], "response.cancel");
-            barge_triggered = true;
-            break;
-        }
-    }
-    assert!(
-        barge_triggered,
-        "sustained caller speech must emit response.cancel"
-    );
+    let talking = json!({"type": "input_audio_buffer.speech_started", "item_id": "item-1"});
+    let RealtimeEventOutcome::BargeInSent(cancel) = handle_realtime_event(
+        "CA777",
+        &talking,
+        sense.handler(),
+        Some(sense.client()),
+        now_ms(),
+    ) else {
+        panic!("caller speech must emit response.cancel");
+    };
+    assert_eq!(cancel["type"], "response.cancel");
     let barge_frame = host
         .recv_method(method::BARGE_IN, Duration::from_secs(2))
         .expect("host should receive sense.barge_in");

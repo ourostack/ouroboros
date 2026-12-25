@@ -7,8 +7,7 @@ use ouro_voice_sense::control::{
     VoiceControlCommand, decode_control_request, validate_dtmf_digits, validate_e164,
 };
 use ouro_voice_sense::floor::{
-    BargeInConfig, GateAction, TranscriptionFailureOutcome, VoiceFloorController, VoiceFloorOwner,
-    VoiceFloorPhase,
+    GateAction, TranscriptionFailureOutcome, VoiceFloorController, VoiceFloorOwner, VoiceFloorPhase,
 };
 use ouro_voice_sense::media::{AudioArtifactClaims, MediaError, handle_audio, mint_audio_token};
 use ouro_voice_sense::reconnect::{LinkState, RealtimeSessionManager, ReconnectConfig};
@@ -16,28 +15,16 @@ use ouro_voice_sense::trust::{PSTN_CALLER_ID_MAX_TRUST, VoiceTrustLevel};
 use serde_json::json;
 
 #[test]
-fn weak_noise_does_not_cancel_reply_but_real_speech_dispatches_response_cancel() {
-    let mut ctrl = VoiceFloorController::new("CA123", "voice_pstn", BargeInConfig::default());
+fn caller_speech_over_a_reply_dispatches_response_cancel() {
+    let mut ctrl = VoiceFloorController::new("CA123", "voice_pstn");
     ctrl.set_stream_sid("MZ999");
     ctrl.on_call_connected();
     assert!(ctrl.gate_response_create("resp-1").allowed);
     assert!(ctrl.on_assistant_speech_started("resp-1").allowed);
 
-    // Weak room noise / transient click below 0.06 RMS or shorter than 160 ms never cancels.
-    assert!(ctrl.on_caller_audio_energy(0.02, 40).is_none());
-    assert!(ctrl.on_caller_audio_energy(0.05, 200).is_none());
-    assert!(ctrl.on_caller_audio_energy(0.25, 60).is_none());
-    assert_eq!(ctrl.phase(), VoiceFloorPhase::Speaking);
-    assert_eq!(ctrl.active_response_id(), Some("resp-1"));
-
-    // Silence resets incomplete speech burst.
-    assert!(ctrl.on_caller_audio_energy(0.005, 150).is_none());
-
-    // Genuine sustained speech crosses 160 ms threshold -> emits response.cancel + Twilio clear.
-    assert!(ctrl.on_caller_audio_energy(0.18, 80).is_none());
     let cancel = ctrl
-        .on_caller_audio_energy(0.22, 100)
-        .expect("calibrated caller speech must trigger barge-in cancel");
+        .on_caller_speech_started("item-1")
+        .expect("caller speech must trigger barge-in cancel");
     assert_eq!(cancel.call_id, "CA123");
     assert_eq!(cancel.response_id.as_deref(), Some("resp-1"));
     assert_eq!(cancel.realtime_cancel_frame["type"], "response.cancel");
@@ -58,11 +45,11 @@ fn weak_noise_does_not_cancel_reply_but_real_speech_dispatches_response_cancel()
 
 #[test]
 fn floor_gate_blocks_post_hangup_speech() {
-    let mut ctrl = VoiceFloorController::new("CA456", "voice_sip", BargeInConfig::default());
+    let mut ctrl = VoiceFloorController::new("CA456", "voice_sip");
     ctrl.on_call_connected();
 
     // A reply held while the caller speaks is refused for good once the call hangs up.
-    ctrl.on_calibrated_caller_speech(0.25);
+    ctrl.on_caller_speech_started("item-1");
     assert_eq!(
         ctrl.gate_response_create("resp-delayed").action,
         GateAction::Delay
@@ -77,10 +64,10 @@ fn floor_gate_blocks_post_hangup_speech() {
 
 #[test]
 fn transcription_failed_recovers_without_killing_call() {
-    let mut ctrl = VoiceFloorController::new("CA789", "voice_pstn", BargeInConfig::default());
+    let mut ctrl = VoiceFloorController::new("CA789", "voice_pstn");
     ctrl.on_call_connected();
 
-    match ctrl.on_transcription_failed() {
+    match ctrl.on_transcription_failed("item-1") {
         TranscriptionFailureOutcome::Recover {
             consecutive_failures,
             recovery_prompt,
@@ -93,8 +80,8 @@ fn transcription_failed_recovers_without_killing_call() {
     assert!(!ctrl.is_terminal());
     assert_eq!(ctrl.phase(), VoiceFloorPhase::Listening);
 
-    let _ = ctrl.on_transcription_failed();
-    match ctrl.on_transcription_failed() {
+    let _ = ctrl.on_transcription_failed("item-1");
+    match ctrl.on_transcription_failed("item-1") {
         TranscriptionFailureOutcome::Recover {
             consecutive_failures,
             recovery_prompt,
@@ -378,15 +365,8 @@ fn single_use_call_tokens_and_control_actions() {
 }
 
 #[test]
-fn voice_edge_cases_energy_exhaustion_and_queued_flush() {
-    use ouro_voice_sense::floor::{mulaw_rms_energy, pcm16_rms_energy};
+fn voice_edge_cases_exhaustion_and_queued_flush() {
     use ouro_voice_sense::reconnect::AudioRingBuffer;
-
-    // Quiet mu-law silence (0xFF) has near-zero RMS; full-scale PCM16 has ~1.0 RMS.
-    assert!(mulaw_rms_energy(&[0xff; 160]) < 0.01);
-    assert!(pcm16_rms_energy(&[i16::MAX; 160]) > 0.9);
-    assert_eq!(mulaw_rms_energy(&[]), 0.0);
-    assert_eq!(pcm16_rms_energy(&[]), 0.0);
 
     // Oversized audio chunk is dropped cleanly instead of panicking or overflowing cap.
     let mut ring = AudioRingBuffer::new(4, 16);
@@ -411,21 +391,29 @@ fn voice_edge_cases_energy_exhaustion_and_queued_flush() {
     assert_eq!(mgr.state(), LinkState::Exhausted);
 
     // A held reply is allowed as soon as the caller finishes their turn.
-    let mut ctrl = VoiceFloorController::new("CA-Q", "voice_pstn", BargeInConfig::default());
+    let mut ctrl = VoiceFloorController::new("CA-Q", "voice_pstn");
     ctrl.on_call_connected();
-    ctrl.on_calibrated_caller_speech(0.3);
+    ctrl.on_caller_speech_started("item-1");
     assert_eq!(
         ctrl.gate_response_create("r-held").action,
         GateAction::Delay
     );
-    ctrl.on_caller_transcript_final();
+    ctrl.on_caller_transcript_final("item-1");
     assert!(ctrl.gate_response_create("r-held").allowed);
 }
 
 #[test]
 fn mulaw_encoding_inverts_decoding_and_dtmf_plays_as_keypad_tones() {
     use ouro_voice_sense::control::{MULAW_SILENCE, dtmf_frequencies, dtmf_mulaw};
-    use ouro_voice_sense::floor::{mulaw_rms_energy, mulaw_to_pcm16, pcm16_to_mulaw};
+    use ouro_voice_sense::floor::pcm16_to_mulaw;
+
+    // ITU-T G.711 mu-law decoding.
+    let mulaw_to_pcm16 = |byte: u8| {
+        let u = !byte;
+        let magnitude = (((i32::from(u & 0x0f) << 3) + 0x84) << ((u >> 4) & 0x07)) - 0x84;
+        (if u & 0x80 != 0 { -magnitude } else { magnitude }) as i16
+    };
+    let is_tone = |audio: &[u8]| audio.iter().filter(|&&b| b == MULAW_SILENCE).count() < 80;
 
     // Every mu-law byte survives a round trip (0x7f is the second encoding of zero).
     for byte in 0..=255u8 {
@@ -447,8 +435,8 @@ fn mulaw_encoding_inverts_decoding_and_dtmf_plays_as_keypad_tones() {
     // Each key is 100 ms of tone then 60 ms of silence; `w` waits 500 ms.
     let audio = dtmf_mulaw("1w#");
     assert_eq!(audio.len(), 2 * (800 + 480) + 4_000);
-    assert!(mulaw_rms_energy(&audio[..800]) > 0.2);
+    assert!(is_tone(&audio[..800]));
     assert!(audio[800..1_280].iter().all(|&b| b == MULAW_SILENCE));
     assert!(audio[1_280..5_280].iter().all(|&b| b == MULAW_SILENCE));
-    assert!(mulaw_rms_energy(&audio[5_280..6_080]) > 0.2);
+    assert!(is_tone(&audio[5_280..6_080]));
 }
