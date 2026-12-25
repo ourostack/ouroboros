@@ -13,7 +13,6 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::Duration;
 use subtle::ConstantTimeEq;
 
 pub trait InboundSink: Send + Sync {
@@ -29,32 +28,6 @@ impl InboundSink for SenseClient {
 /// How long a chat's looked-up members are reused, and how many chats are remembered.
 const CHAT_INFO_TTL_MS: u64 = 5 * 60 * 1000;
 const CHAT_INFO_CAP: usize = 256;
-
-/// 2 s: Claude 12-24, other messages wait while BlueBubbles names the account; guess, not measured.
-const OWN_HANDLES_LIMIT: Duration = Duration::from_secs(2);
-/// 15 s: Claude 12-24, so a BlueBubbles still starting is soon asked again; guess, not measured.
-const OWN_HANDLES_RETRY_MS: u64 = 15 * 1000;
-
-/// The account's own addresses, and when to ask for them again.
-#[derive(Default)]
-struct OwnHandles {
-    ask_at: u64,
-    handles: Vec<String>,
-}
-
-impl OwnHandles {
-    /// Asks when it is time. No answer, or one that names nobody, leaves the last ones in place.
-    fn refresh(&mut self, now: u64, ask: impl FnOnce() -> Option<Vec<String>>) {
-        if now < self.ask_at {
-            return;
-        }
-        self.ask_at = now + OWN_HANDLES_RETRY_MS;
-        if let Some(handles) = ask().filter(|handles| !handles.is_empty()) {
-            self.ask_at = now + CHAT_INFO_TTL_MS;
-            self.handles = handles;
-        }
-    }
-}
 
 #[derive(Debug, Clone)]
 pub struct WebhookConfig {
@@ -132,7 +105,6 @@ pub struct Webhook {
     pub(crate) telemetry: Arc<dyn TelemetrySink>,
     seen: Mutex<DedupeRing>,
     chats: Mutex<HashMap<String, (u64, ChatInfo)>>,
-    own_handles: Mutex<OwnHandles>,
 }
 
 impl Webhook {
@@ -149,7 +121,6 @@ impl Webhook {
             telemetry,
             seen: Mutex::new(DedupeRing::new(4096)),
             chats: Mutex::default(),
-            own_handles: Mutex::default(),
         }
     }
 
@@ -389,13 +360,10 @@ impl Webhook {
         if params.transport_meta["is_group"] != true {
             return false;
         }
-        let now = now_ms();
-        let mut own = lock(&self.own_handles);
-        own.refresh(now, || self.api.own_handles(OWN_HANDLES_LIMIT).ok());
-        let echo = own.handles.contains(&params.sender_external_id);
+        let echo = (self.api.own_handles()).contains(&params.sender_external_id);
         if echo {
             self.telemetry.emit(
-                TelemetryEvent::new("sense_imessage", "own_group_echo", Level::Warn, now)
+                TelemetryEvent::new("sense_imessage", "own_group_echo", Level::Warn, now_ms())
                     .attr("message_id", params.transport_meta["message_id"].clone()),
             );
         }
@@ -501,25 +469,4 @@ fn sanitize_filename(guid: &str, name: &str) -> String {
         .map(|b| format!("{b:02x}"))
         .collect();
     format!("{hash}-{clean}")
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn own_addresses_outlive_a_read_that_names_nobody_which_is_soon_tried_again() {
-        let mut own = OwnHandles::default();
-        let named = |name: &str| Some(vec![name.to_string()]);
-        own.refresh(1, || None);
-        own.refresh(2, || unreachable!("asked again at once"));
-        let asked = 1 + OWN_HANDLES_RETRY_MS;
-        own.refresh(asked, || named("ada"));
-        own.refresh(asked + OWN_HANDLES_RETRY_MS, || unreachable!("still fresh"));
-        let stale = asked + CHAT_INFO_TTL_MS;
-        own.refresh(stale, || Some(Vec::new()));
-        assert_eq!(own.handles, ["ada"]);
-        own.refresh(stale + OWN_HANDLES_RETRY_MS, || named("eve"));
-        assert_eq!(own.handles, ["eve"]);
-    }
 }

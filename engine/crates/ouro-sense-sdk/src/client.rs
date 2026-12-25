@@ -128,6 +128,11 @@ pub trait SenseHandler: Send + Sync + 'static {
         Vec::new()
     }
 
+    /// [`HealthReport::addresses`], asked at each heartbeat.
+    fn addresses(&self) -> Vec<String> {
+        Vec::new()
+    }
+
     /// A live round trip to the plugin's service that messages no person (`doctor --probe`),
     /// answering in plain words what it proved. Senses without one keep this default.
     fn probe(&self) -> Result<String, RpcError> {
@@ -618,6 +623,7 @@ fn heartbeat_loop(shared: &Shared, conn: &Conn, stop: &(Mutex<bool>, Condvar), i
             return;
         }
         let cannot = shared.handler.cannot();
+        let addresses = shared.handler.addresses();
         let report = {
             let st = lock(&shared.state);
             HealthReport {
@@ -626,6 +632,7 @@ fn heartbeat_loop(shared: &Shared, conn: &Conn, stop: &(Mutex<bool>, Condvar), i
                 inflight: st.inflight,
                 counters: lock(&shared.counters).clone(),
                 cannot,
+                addresses,
                 commit: ouro_core::build::commit().into(),
             }
         };

@@ -6,9 +6,10 @@
 //! connection to [`socket`]: it answers for itself, and its Developer ID keeps the grant across its
 //! own updates. [`install`] sets that up.
 //!
-//! `read_chat` is the only door to that socket. Nothing else, no shell and no other tool, should
+//! This file is the only door to that socket. Nothing else, no shell and no other tool, should
 //! connect to it: `imsg rpc` also serves `send` and `chats.delete`, which act as the person whose
-//! Mac this is, so a direct caller could send or delete their messages. This tool only reads.
+//! Mac this is, so a direct caller could send or delete their messages. This file only reads:
+//! `read_chat` for the agent, and [`watch_own_texts`] to time the texts its person sends the agent.
 
 use crate::hands::tools::{CopiesSlot, others};
 use crate::heart::copies::For;
@@ -112,6 +113,99 @@ fn ask(home: &Path, kvm: Kvm, method: &str, params: Value) -> Result<Value, Stri
 
 #[cfg(not(unix))]
 fn ask(_: &Path, _: Kvm, _: &str, _: Value) -> Result<Value, String> {
+    Err("Messages chats can only be read on a Mac.".into())
+}
+
+/// How often a watch looks whether it should stop.
+// 1 s: Claude 12-25, a daemon that stops waits for this; judgment
+#[cfg(unix)]
+const WATCH_LOOK: Duration = Duration::from_secs(1);
+
+/// Whether two ways to write an address are one phone number or email.
+#[cfg(unix)]
+fn same_address(a: &str, b: &str) -> bool {
+    match (phone(a), phone(b)) {
+        (Some(a), Some(b)) => a == b,
+        _ => a.eq_ignore_ascii_case(b),
+    }
+}
+
+/// Tells `shown` the message id and sent time of each text this Mac's person sends to one of
+/// `addresses` in a chat of just the two, as it shows up in Messages here. Reads no other chat's
+/// messages and keeps no words. A text that came while nothing watched isn't told: when it showed
+/// up can't be known. Returns once `stop` says so, or with why the reader ended.
+#[cfg(unix)]
+pub(crate) fn watch_own_texts(
+    home: &Path,
+    addresses: &[String],
+    stop: &dyn Fn() -> bool,
+    shown: &mut dyn FnMut(String, u64),
+) -> Result<(), String> {
+    use std::io::{BufRead, BufReader, ErrorKind, Write};
+    let chats = Chats::read(home, || None)?;
+    let theirs = |chat: &&Value| match chat["participants"].as_array().map(Vec::as_slice) {
+        Some([Value::String(one)]) => addresses.iter().any(|a| same_address(a, one)),
+        _ => false,
+    };
+    let ids: Vec<&Value> = (chats.list.iter().filter(theirs))
+        .map(|c| &c["id"])
+        .collect();
+    if ids.is_empty() {
+        return Err("this Mac's person has no chat with those addresses".into());
+    }
+    let io = |e: std::io::Error| format!("`imsg` stopped watching: {e}");
+    let mut stream = std::os::unix::net::UnixStream::connect(socket(home)).map_err(io)?;
+    stream.set_read_timeout(Some(WATCH_LOOK)).map_err(io)?;
+    for (n, id) in ids.iter().enumerate() {
+        let request = json!({"jsonrpc": "2.0", "id": n + 1, "method": "watch.subscribe",
+            "params": {"chat_id": id}});
+        writeln!(stream, "{request}").map_err(io)?;
+    }
+    let mut lines = BufReader::new(stream);
+    let mut line = Vec::new();
+    while !stop() {
+        match lines.read_until(b'\n', &mut line) {
+            Ok(0) => return Err("`imsg` stopped watching".into()),
+            Ok(_) => {}
+            // What it read of a line so far stays in `line`.
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    ErrorKind::WouldBlock | ErrorKind::TimedOut | ErrorKind::Interrupted
+                ) =>
+            {
+                continue;
+            }
+            Err(e) => return Err(io(e)),
+        }
+        let said: Value = serde_json::from_slice(&line).unwrap_or_default();
+        line.clear();
+        if !said["error"].is_null() || said["method"] == "watch.overflow" {
+            return Err(format!("`imsg` ended the watch: {said}"));
+        }
+        let text_sent = &said["params"]["message"];
+        // An edit or an unsend says so in `type`, and has its text's id.
+        if said["method"] != "message"
+            || text_sent["is_from_me"] != true
+            || !text_sent["type"].is_null()
+        {
+            continue;
+        }
+        let sent = text(text_sent, "created_at").and_then(|at| parse_iso8601_utc_ms(at).ok());
+        if let (Some(id), Some(sent_ms)) = (text(text_sent, "guid"), sent) {
+            shown(id.into(), sent_ms);
+        }
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+pub(crate) fn watch_own_texts(
+    _: &Path,
+    _: &[String],
+    _: &dyn Fn() -> bool,
+    _: &mut dyn FnMut(String, u64),
+) -> Result<(), String> {
     Err("Messages chats can only be read on a Mac.".into())
 }
 

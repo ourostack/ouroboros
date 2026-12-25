@@ -4,10 +4,11 @@
 use crate::event::normalize_handle;
 use crate::format::{Bubble, StyleRange};
 use crate::health::{SendHealth, Verdict, sanitize_error_message};
+use crate::outbound::lock;
 use ouro_sense_sdk::{RpcError, code, now_ms};
 use serde_json::{Value, json};
 use std::io::Read;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use url::Url;
 
@@ -43,12 +44,41 @@ pub struct ChatInfo {
     pub name: Option<String>,
 }
 
+/// 2 s: Claude 12-24, other messages wait while BlueBubbles names the account; guess, not measured.
+const OWN_HANDLES_LIMIT: Duration = Duration::from_secs(2);
+/// 15 s: Claude 12-24, so a BlueBubbles still starting is soon asked again; guess, not measured.
+const OWN_HANDLES_RETRY_MS: u64 = 15 * 1000;
+/// 5 min: Claude 12-24, as long as a chat's members are kept; guess, not measured.
+const OWN_HANDLES_TTL_MS: u64 = 5 * 60 * 1000;
+
+/// The account's own addresses, and when to ask for them again.
+#[derive(Default)]
+struct OwnHandles {
+    ask_at: u64,
+    handles: Vec<String>,
+}
+
+impl OwnHandles {
+    /// Asks when it is time. No answer, or one that names nobody, leaves the last ones in place.
+    fn refresh(&mut self, now: u64, ask: impl FnOnce() -> Option<Vec<String>>) {
+        if now < self.ask_at {
+            return;
+        }
+        self.ask_at = now + OWN_HANDLES_RETRY_MS;
+        if let Some(handles) = ask().filter(|handles| !handles.is_empty()) {
+            self.ask_at = now + OWN_HANDLES_TTL_MS;
+            self.handles = handles;
+        }
+    }
+}
+
 pub struct BlueBubblesApi {
     base: Url,
     timeout: Duration,
     password: String,
     agent: ureq::Agent,
     send_health: Arc<SendHealth>,
+    own: Mutex<OwnHandles>,
 }
 
 impl BlueBubblesApi {
@@ -97,6 +127,7 @@ impl BlueBubblesApi {
             password: cfg.password,
             agent,
             send_health,
+            own: Mutex::default(),
         })
     }
 
@@ -708,10 +739,16 @@ impl BlueBubblesApi {
         Ok(self.read("api/v1/icloud/account", limit)?["data"].take())
     }
 
-    /// The addresses people reach this Messages account at, normalized. BlueBubbles needs its
-    /// Private API to tell.
-    pub fn own_handles(&self, limit: Duration) -> Result<Vec<String>, RpcError> {
-        let account = self.account(Some(limit))?;
+    /// The addresses people reach this Messages account at, normalized, as last read. BlueBubbles
+    /// needs its Private API to tell; none when it can't.
+    pub fn own_handles(&self) -> Vec<String> {
+        let mut own = lock(&self.own);
+        own.refresh(now_ms(), || self.read_own_handles().ok());
+        own.handles.clone()
+    }
+
+    fn read_own_handles(&self) -> Result<Vec<String>, RpcError> {
+        let account = self.account(Some(OWN_HANDLES_LIMIT))?;
         let aliases = account["vetted_aliases"].as_array().into_iter().flatten();
         Ok(aliases
             .map(|alias| &alias["Alias"])
@@ -1031,5 +1068,26 @@ pub fn canonical_to_tapback(name: &str) -> Option<&'static str> {
         "emphasize" | "warning" => Some("emphasize"),
         "question" => Some("question"),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn own_addresses_outlive_a_read_that_names_nobody_which_is_soon_tried_again() {
+        let mut own = OwnHandles::default();
+        let named = |name: &str| Some(vec![name.to_string()]);
+        own.refresh(1, || None);
+        own.refresh(2, || unreachable!("asked again at once"));
+        let asked = 1 + OWN_HANDLES_RETRY_MS;
+        own.refresh(asked, || named("ada"));
+        own.refresh(asked + OWN_HANDLES_RETRY_MS, || unreachable!("still fresh"));
+        let stale = asked + OWN_HANDLES_TTL_MS;
+        own.refresh(stale, || Some(Vec::new()));
+        assert_eq!(own.handles, ["ada"]);
+        own.refresh(stale + OWN_HANDLES_RETRY_MS, || named("eve"));
+        assert_eq!(own.handles, ["eve"]);
     }
 }

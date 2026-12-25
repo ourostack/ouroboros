@@ -815,6 +815,10 @@ impl SenseHandler for IMessageHandler {
         Vec::from_iter(find_my::allowed().is_err().then_some(locate))
     }
 
+    fn addresses(&self) -> Vec<String> {
+        self.api.own_handles()
+    }
+
     fn outbound(&self, p: OutboundParams) -> Result<DeliveryReceipt, RpcError> {
         if p.kind != OutboundKind::Message
             && let Some(r) = lock(&self.receipts).get(&p.idempotency_key).cloned()
@@ -1127,6 +1131,21 @@ mod tests {
             Arc::new(NullSink),
             Arc::new(ShutdownSignal::default()),
         )
+    }
+
+    #[test]
+    fn the_sense_says_where_its_account_is_reached() {
+        let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", server.server_addr().to_ip().unwrap());
+        std::thread::spawn(move || {
+            let account = json!({"apple_id": "Ada@Example.com", "active_alias": "+15550100000"});
+            let reply = json!({"status": 200, "data": account}).to_string();
+            for req in server.incoming_requests() {
+                let _ = req.respond(tiny_http::Response::from_string(&reply));
+            }
+        });
+        let addresses = SenseHandler::addresses(&handler(&url));
+        assert_eq!(addresses, ["ada@example.com", "+15550100000"]);
     }
 
     fn message(key: &str, text: &str, ui: Option<ComposedUi>) -> OutboundParams {
