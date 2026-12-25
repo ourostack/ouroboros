@@ -8,7 +8,7 @@ import {
   resetSessionModifiedFiles,
   getPostImplementationScrutiny,
 } from "../../mind/scrutiny"
-import { baseToolDefinitions, editFileReadTracker } from "../../repertoire/tools-base"
+import { baseToolDefinitions } from "../../repertoire/tools-base"
 
 describe("post-implementation scrutiny module", () => {
   beforeEach(() => {
@@ -155,7 +155,6 @@ describe("post-implementation scrutiny handler integration", () => {
 
   beforeEach(() => {
     tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "scrutiny-test-"))
-    editFileReadTracker.clear()
     resetSessionModifiedFiles()
   })
 
@@ -166,7 +165,6 @@ describe("post-implementation scrutiny handler integration", () => {
   it("edit_file handler result includes short checklist after first file edit", async () => {
     const filePath = path.join(tmpDir, "a.ts")
     fs.writeFileSync(filePath, "hello world", "utf-8")
-    editFileReadTracker.add(filePath)
 
     const handler = getHandler("edit_file")
     const result = await handler({ path: filePath, old_string: "hello", new_string: "goodbye" })
@@ -179,14 +177,12 @@ describe("post-implementation scrutiny handler integration", () => {
     for (const name of ["a.ts", "b.ts", "c.ts"]) {
       const filePath = path.join(tmpDir, name)
       fs.writeFileSync(filePath, `content of ${name}`, "utf-8")
-      editFileReadTracker.add(filePath)
       const handler = getHandler("edit_file")
       await handler({ path: filePath, old_string: `content of ${name}`, new_string: `updated ${name}` })
     }
     // The third edit should have the full scrutiny prompts
     const filePath3 = path.join(tmpDir, "c2.ts")
     fs.writeFileSync(filePath3, "more content", "utf-8")
-    editFileReadTracker.add(filePath3)
     const result = await getHandler("edit_file")({ path: filePath3, old_string: "more content", new_string: "changed" })
     expect(result).toContain("stranger-with-candy pass")
     expect(result).toContain("tinfoil-hat pass")
@@ -203,7 +199,6 @@ describe("post-implementation scrutiny handler integration", () => {
   it("editing same file multiple times stays Tier 1", async () => {
     const filePath = path.join(tmpDir, "repeat.ts")
     fs.writeFileSync(filePath, "aaa bbb ccc", "utf-8")
-    editFileReadTracker.add(filePath)
 
     const handler = getHandler("edit_file")
     await handler({ path: filePath, old_string: "aaa", new_string: "AAA" })

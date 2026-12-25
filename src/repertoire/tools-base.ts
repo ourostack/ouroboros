@@ -377,10 +377,6 @@ export type ToolExecutionOutcome =
   | { kind: "handler_succeeded"; text: string }
   | { kind: "rejected_before_handler" | "handler_failed" | "handler_indeterminate"; text: string; error?: unknown };
 
-// Tracks which file paths have been read via read_file in this session.
-// edit_file requires a file to be read first (must-read-first guard).
-export const editFileReadTracker = new Set<string>();
-
 // Combined base tool definitions — assembled from category modules.
 // Order preserved: files, shell, notes, bridge, session, continuity, config, coding.
 export const baseToolDefinitions: ToolDefinition[] = [

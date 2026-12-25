@@ -1,0 +1,2 @@
+- `edit_file` no longer refuses a file the agent hasn't opened with `read_file`. The text it replaces must still match exactly one place, and the reply still shows the lines around the change.
+- `edit_file` leaves a file that isn't UTF-8 text alone and says so. An edit used to rewrite the whole file as text, which damaged it.

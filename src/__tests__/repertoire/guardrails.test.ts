@@ -22,23 +22,23 @@ describe("guardInvocation — structural guardrails", () => {
     vi.mocked(fs.existsSync).mockReturnValue(false)
   })
 
-  it("edit_file allows if path is in readPaths", async () => {
+  it("edit_file allows a file nobody has read", async () => {
     const { guardInvocation } = await import("../../repertoire/guardrails")
-    const result = guardInvocation("edit_file", { path: "/some/file.ts" }, { readPaths: new Set(["/some/file.ts"]) })
+    const result = guardInvocation("edit_file", { path: "/some/file.ts" }, {})
     expect(result.allowed).toBe(true)
   })
 
-  it("write_file allows new file (not on disk) without prior read", async () => {
+  it("write_file allows new file (not on disk)", async () => {
     vi.mocked(fs.existsSync).mockReturnValue(false)
     const { guardInvocation } = await import("../../repertoire/guardrails")
     const result = guardInvocation("write_file", { path: "/new/file.ts" }, { readPaths: new Set() })
     expect(result.allowed).toBe(true)
   })
 
-  it("write_file allows overwriting existing file if in readPaths", async () => {
+  it("write_file allows overwriting an existing file nobody has read", async () => {
     vi.mocked(fs.existsSync).mockReturnValue(true)
     const { guardInvocation } = await import("../../repertoire/guardrails")
-    const result = guardInvocation("write_file", { path: "/existing/file.ts" }, { readPaths: new Set(["/existing/file.ts"]) })
+    const result = guardInvocation("write_file", { path: "/existing/file.ts" }, {})
     expect(result.allowed).toBe(true)
   })
 

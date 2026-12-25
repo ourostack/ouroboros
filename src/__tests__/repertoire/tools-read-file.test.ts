@@ -2,14 +2,13 @@ import { describe, it, expect, beforeEach, afterEach } from "vitest"
 import * as fs from "node:fs"
 import * as os from "node:os"
 import * as path from "node:path"
-import { baseToolDefinitions, editFileReadTracker } from "../../repertoire/tools-base"
+import { baseToolDefinitions } from "../../repertoire/tools-base"
 
 describe("read_file offset/limit", () => {
   let tmpDir: string
 
   beforeEach(() => {
     tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "read-file-test-"))
-    editFileReadTracker.clear()
   })
 
   afterEach(() => {
@@ -129,17 +128,5 @@ describe("read_file offset/limit", () => {
 
     const result = await handler({ path: filePath, offset: "1" })
     expect(result).toBe(content)
-  })
-
-  // --- Still populates editFileReadTracker ---
-
-  it("populates editFileReadTracker even with offset/limit", async () => {
-    const content = tenLineContent()
-    const filePath = writeTestFile("tracker.txt", content)
-    const handler = getReadFileHandler()
-
-    expect(editFileReadTracker.has(filePath)).toBe(false)
-    await handler({ path: filePath, offset: "2", limit: "3" })
-    expect(editFileReadTracker.has(filePath)).toBe(true)
   })
 })

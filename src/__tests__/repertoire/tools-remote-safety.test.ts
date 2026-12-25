@@ -276,11 +276,8 @@ describe("execTool guardrail wiring", () => {
     } as unknown as ToolContext
 
     try {
-      // First read the file (populates editFileReadTracker via handler)
-      await execTool("read_file", { path: filePath }, ctx)
-      // Now edit should work
       const result = await execTool("edit_file", { path: filePath, old_string: "original", new_string: "modified" }, ctx)
-      expect(result).not.toMatch(/read.*file.*first/i)
+      expect(result).toContain("modified")
     } finally {
       fs.unlinkSync(filePath)
     }
