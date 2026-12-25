@@ -1,0 +1,1 @@
+The voice log now has a `caller_speech` line each time the voice model hears the caller start talking, with the item and where in the call's audio it began (`audio_start_ms`). When a reply is stopped or held on a call, a recording then shows which sound did it.

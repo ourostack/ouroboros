@@ -422,8 +422,20 @@ impl VoiceHandler {
     }
 
     /// The model heard the caller start talking (`speech_started`) as conversation item
-    /// `item_id`: a reply in progress stops at once.
-    pub fn on_caller_speech(&self, call_id: &str, item_id: &str) -> Option<BargeInCancel> {
+    /// `item_id`: a reply in progress stops at once. `audio_start_ms` is where in the call's
+    /// audio the model heard it start; the log keeps it, so a recording shows which sound it was.
+    pub fn on_caller_speech(
+        &self,
+        call_id: &str,
+        item_id: &str,
+        audio_start_ms: Option<u64>,
+    ) -> Option<BargeInCancel> {
+        self.telemetry.emit(
+            TelemetryEvent::new("sense_voice", "caller_speech", Level::Info, now_ms())
+                .attr("call_id", call_id)
+                .attr("item_id", item_id)
+                .attr("audio_start_ms", audio_start_ms),
+        );
         let cancel = lock(&self.calls)
             .get_mut(call_id)?
             .floor

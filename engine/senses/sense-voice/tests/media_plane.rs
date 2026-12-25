@@ -1504,8 +1504,7 @@ fn a_noisy_line_never_stops_or_holds_a_reply_but_a_talking_caller_does() {
     // A caller who talks stops the reply at once, and the log says so.
     say("two", 2).unwrap();
     assert!(caller.hear_until(|h| heard_mark(h, "resp:two")));
-    let started =
-        |item: &str| json!({"type": "input_audio_buffer.speech_started", "item_id": item});
+    let started = |item: &str| json!({"type": "input_audio_buffer.speech_started", "item_id": item, "audio_start_ms": 2804});
     let transcribed = |item: &str, text: &str| {
         json!({"type": "conversation.item.input_audio_transcription.completed",
             "item_id": item, "transcript": text})
@@ -1515,6 +1514,9 @@ fn a_noisy_line_never_stops_or_holds_a_reply_but_a_talking_caller_does() {
     assert!(host.recv_method(method::BARGE_IN, WAIT).is_some());
     assert_eq!(logged("reply_stopped", "response_id"), ["resp:two"]);
     assert_eq!(logged("reply_stopped", "by"), ["caller_speech"]);
+    // It also says which sound that was: the model's item, and where in the audio it began.
+    assert_eq!(logged("caller_speech", "item_id"), ["item-1"]);
+    assert_eq!(logged("caller_speech", "audio_start_ms"), [json!(2804)]);
 
     // They are on their next sentence when the first is transcribed: the floor is still theirs.
     cloud.push(started("item-2"));
