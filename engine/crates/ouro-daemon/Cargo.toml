@@ -6,6 +6,10 @@ license.workspace = true
 publish.workspace = true
 autotests = false
 
+[features]
+# The CLI's tests exercise this crate's macOS save path on Linux with a stand-in only.
+stand-in = ["ouro-vault/stand-in"]
+
 [dependencies]
 ouro-core.workspace = true
 jiff.workspace = true

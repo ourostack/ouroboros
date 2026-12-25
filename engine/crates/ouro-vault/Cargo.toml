@@ -9,7 +9,7 @@ autotests = false
 
 [features]
 # A vault server for tests, here and in the crates that use an agent's vault.
-stand-in = ["dep:tiny_http"]
+stand-in = ["dep:tiny_http", "ouro-core/stand-in"]
 
 [dependencies]
 ouro-core.workspace = true

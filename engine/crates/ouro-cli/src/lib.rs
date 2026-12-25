@@ -3168,6 +3168,16 @@ fn auth_refused(problem: String, fix: String, actor: &str) -> ExecResult {
     }
 }
 
+fn keychain_save_error(error: &CredentialError) -> Option<ExecResult> {
+    let (why, fix) = error.macos_save_repair()?;
+    let problem = if why == ouro_core::macos_keychain::TIMED_OUT {
+        format!("Couldn't confirm the credential was saved: {why}")
+    } else {
+        format!("Couldn't save the credential: {why}")
+    };
+    Some(auth_refused(problem, fix.into(), "human-required"))
+}
+
 /// `auth --from-vault`: this machine takes the credential the agent's vault holds now, after a
 /// sign-in through `ouro auth` or on another machine changed it there.
 fn auth_from_vault(
@@ -3207,6 +3217,9 @@ fn auth_from_vault(
             );
         }
         Err(e) => {
+            if let Some(failure) = keychain_save_error(&e) {
+                return failure;
+            }
             return auth_refused(
                 format!("this machine's `{provider}` credential is unchanged: {e}"),
                 format!(
@@ -3396,6 +3409,9 @@ fn run_auth(
                 }
             }
             Err(e) => {
+                if let Some(failure) = keychain_save_error(&e) {
+                    return failure;
+                }
                 let o = OutcomeBuilder::failed(
                     "auth",
                     AxErrorShape {
@@ -4395,8 +4411,6 @@ fn execute(
         return Ok(connect_messages());
     }
 
-    let lane = parse_lane(p);
-    let trust = parse_trust(p);
     let bundle_dir = match resolve_bundle_dir(p) {
         Ok(dir) => dir,
         Err(Ok(o)) => {
@@ -4431,6 +4445,18 @@ fn execute(
             });
         }
     };
+    execute_for_bundle(p, stdin, stdout, daemon, &doctor_report::report)
+}
+
+fn execute_for_bundle(
+    p: &Parsed,
+    stdin: &mut dyn Read,
+    stdout: Stdout,
+    daemon: Daemon,
+    report: &dyn Fn(&Daemon, &str, bool) -> Value,
+) -> std::result::Result<ExecResult, Usage> {
+    let lane = parse_lane(p);
+    let trust = parse_trust(p);
     let agent = daemon.bundle().agent.name.clone();
     if p.command == "status" && Startup::in_progress(daemon.bundle().root()) {
         return Ok(starting_status(agent));
@@ -4627,7 +4653,7 @@ fn execute(
             doctor_fix::run(&daemon, agent, has(p, "dry-run"), has(p, "probe"))
         }
         "doctor" => {
-            let mut data = doctor_report::report(&daemon, &agent, has(p, "probe"));
+            let mut data = report(&daemon, &agent, has(p, "probe"));
             if let Some(sense) = flag(p, "sense").filter(|_| !has(p, "probe")) {
                 doctor_report::probe_sense(&mut data, daemon.bundle().root(), sense);
             }
@@ -6261,6 +6287,196 @@ mod tests {
     fn keychain_only() -> CredentialManager {
         CredentialManager::new("ada", Arc::new(ouro_core::redact::SecretRedactor::new()))
             .with_keychain(Arc::new(ouro_daemon::MemoryKeychain::new()))
+    }
+
+    #[cfg(target_os = "linux")]
+    mod missing_default_keychain {
+        use super::*;
+        use ouro_core::ManualClock;
+        use ouro_providers::{FakeResponse, FakeTransport, RecordingSleeper};
+        use ouro_sandbox::{Capabilities, HostOs, Sandbox};
+        use ouro_vault::stand_in::security::Security;
+
+        const VALUE: &str = r#"{"token":"fixture-only","base_url":"https://fixture.invalid"}"#;
+
+        fn offline_report(daemon: &Daemon, agent: &str, probe: bool) -> Value {
+            let clock = Arc::new(ManualClock::new(1_000));
+            let transport = Arc::new(FakeTransport::new());
+            transport.route(
+                "/models",
+                FakeResponse::json(
+                    200,
+                    &json!({"data":[{"id":"m1","supported_endpoints":["/chat/completions"]}]}),
+                ),
+            );
+            transport.route(
+                "/chat/completions",
+                FakeResponse::sse(
+                    "data: {\"choices\":[{\"delta\":{\"content\":\"OK\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n",
+                ),
+            );
+            doctor_report::report_with(
+                daemon,
+                agent,
+                probe,
+                |d| {
+                    ouro_daemon::model_offer_diagnostics(
+                        &ouro_core::ouro_cli::agent_word(d.bundle().root()),
+                        &d.bundle().agent,
+                        d.credentials(),
+                        transport.clone(),
+                        clock.clone(),
+                    )
+                },
+                |d| {
+                    ouro_daemon::providers::probe_lane_models(
+                        &d.bundle().agent,
+                        &|_, _| true,
+                        d.credentials(),
+                        transport.clone(),
+                        clock.clone(),
+                        Arc::new(RecordingSleeper::advancing(clock.clone())),
+                        &d.redactor(),
+                    )
+                },
+                &|_, _| Err("offline fixture".into()),
+            )
+        }
+
+        fn check(args: &[&str], input: &str, verify: impl FnOnce(Output)) {
+            Security::case("missing", |fake| {
+                let fake = Arc::new(fake);
+                let out = handler(args, input, fake.clone());
+                fake.assert_reaped(&["probe"]);
+                verify(out);
+            });
+        }
+
+        fn handler(args: &[&str], input: &str, fake: Arc<Security>) -> Output {
+            let root = std::env::current_dir().unwrap().join("fixture.ouro");
+            std::fs::create_dir(&root).unwrap();
+            let lane = json!({"provider":"github-copilot","model":"m1"});
+            let agent = json!({"name":"fixture","desk":false,"outward":lane,"inner":lane});
+            std::fs::write(root.join("agent.json"), agent.to_string()).unwrap();
+            let daemon = Daemon::open(&root).unwrap();
+            // Only the provider-vault reader runs *after* the local miss, exercising backfill.
+            let creds = CredentialManager::new("fixture", daemon.redactor())
+                .with_keychain(fake)
+                .with_provider_vault(Arc::new(|| Ok(Some(Zeroizing::new(VALUE.into())))));
+            let sandbox = Sandbox::with_capabilities(Capabilities {
+                os: HostOs::Linux,
+                native: None,
+                containers: Vec::new(),
+            });
+            let daemon = daemon
+                .with_credentials(Arc::new(creds))
+                .with_sandbox(Arc::new(sandbox));
+            let words: Vec<String> = args
+                .iter()
+                .copied()
+                .chain(["--bundle", root.to_str().unwrap()])
+                .map(str::to_owned)
+                .collect();
+            let Ok(parsed) = parse(&words) else {
+                panic!("the check must parse")
+            };
+            let mut stdin = Cursor::new(input.as_bytes());
+            let Ok(ExecResult::Outcome { outcome, text }) =
+                execute_for_bundle(&parsed, &mut stdin, None, daemon, &offline_report)
+            else {
+                panic!("expected a command outcome")
+            };
+            let output = render_outcome(&outcome, text, parsed.json);
+            assert!(!output.stdout.contains("fixture-only"));
+            assert!(!output.stderr.contains("fixture-only"));
+            output
+        }
+
+        #[test]
+        fn auth_check_reports_the_vault_copy_without_adding_it() {
+            let args = ["auth", "--provider", "github-copilot", "--check", "--json"];
+            check(&args, "", |out| {
+                assert_eq!(out.exit, EXIT_DONE);
+                let answer: Value = serde_json::from_str(&out.stdout).unwrap();
+                assert_eq!(answer["data"]["configured"], true);
+                assert_eq!(answer["data"]["source"], "vault");
+            });
+        }
+
+        #[test]
+        fn doctor_probe_finishes_both_lanes_without_adding_the_vault_copy() {
+            check(&["doctor", "--probe", "--json"], "", |out| {
+                assert!(matches!(out.exit, EXIT_DONE | EXIT_FINDINGS));
+                let answer: Value = serde_json::from_str(&out.stdout).unwrap();
+                let data = &answer["data"];
+                assert_eq!(data["vault_provider_copies"], json!(["github-copilot"]));
+                let lanes = data["probe"]["lanes"].as_array().unwrap();
+                assert_eq!(lanes.len(), 2);
+                assert!(lanes.iter().all(|lane| lane["answered_ms"].is_number()));
+            });
+        }
+
+        fn refused_save(out: Output) {
+            assert_eq!(out.exit, EXIT_ERROR);
+            assert!(out.stderr.contains("no default keychain"));
+            assert!(out.stderr.contains("Keychain Access"));
+            assert!(!out.stderr.contains("run-turn"));
+        }
+
+        #[test]
+        fn auth_save_explains_the_missing_default() {
+            let args = ["auth", "--provider", "github-copilot", "--credential-stdin"];
+            check(&args, VALUE, refused_save);
+        }
+
+        #[test]
+        fn explicitly_restoring_a_local_copy_must_not_claim_it_was_saved() {
+            let args = ["auth", "--provider", "github-copilot", "--from-vault"];
+            check(&args, "", refused_save);
+        }
+
+        #[test]
+        fn failed_preflight_is_not_a_successful_vault_only_restore() {
+            let args = [
+                "auth",
+                "--provider",
+                "github-copilot",
+                "--from-vault",
+                "--json",
+            ];
+            for mode in [
+                "uninstalled",
+                "non-executable",
+                "refused",
+                "stopped",
+                "mixed",
+                "malformed",
+                "slow-probe",
+                "write-refused",
+            ] {
+                Security::case(mode, |fake| {
+                    let fake = Arc::new(fake);
+                    let out = handler(&args, "", fake.clone());
+                    let answer: Value = serde_json::from_str(&out.stdout).unwrap();
+                    if mode == "write-refused" {
+                        // An ordinary refusal *after* a valid probe retains #3478's behavior.
+                        fake.assert_reaped(&["probe", "add"]);
+                        assert_eq!(out.exit, EXIT_DONE);
+                        assert_eq!(answer["data"]["source"], "vault");
+                        return;
+                    }
+                    if matches!(mode, "uninstalled" | "non-executable") {
+                        fake.assert_reaped(&[]);
+                    } else {
+                        fake.assert_reaped(&["probe"]);
+                    }
+                    assert_eq!(out.exit, EXIT_ERROR, "{mode}");
+                    assert_ne!(answer["data"]["stored"], true);
+                    assert_eq!(answer["error"]["code"], "credential_error");
+                    assert!(!out.stdout.contains("no default keychain"));
+                });
+            }
+        }
     }
 
     const COPILOT: &str = r#"{"token":"gho_synthetic_0123456789"}"#;

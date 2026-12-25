@@ -6,6 +6,7 @@
 //! into logs, telemetry, errors, or HTTP responses.
 
 use ouro_core::NotYet;
+use ouro_core::macos_keychain as mac;
 pub(crate) use ouro_core::ouro_cli::output_by;
 use ouro_core::redact::SecretRedactor;
 use ouro_vault::AgentVault;
@@ -55,6 +56,36 @@ pub enum CredentialError {
     },
     #[error("invalid credential for `{provider}`: {detail}")]
     Invalid { provider: String, detail: String },
+}
+
+impl CredentialError {
+    /// The backend trait carries string errors. Only the Mac save adapter's own diagnostics
+    /// need a more specific repair than the existing credential-store guidance.
+    pub fn macos_save_repair(&self) -> Option<(&str, &'static str)> {
+        let Self::Backend {
+            backend: "macos-keychain",
+            detail,
+        } = self
+        else {
+            return None;
+        };
+        match detail.as_str() {
+            mac::NO_DEFAULT => Some((mac::NO_DEFAULT, mac::CHOOSE_DEFAULT)),
+            why if why.starts_with(mac::CHECK_FAILED) => Some((
+                why,
+                "Check access to the default keychain in Keychain Access, then retry the save",
+            )),
+            mac::UNCONFIRMED => Some((
+                mac::UNCONFIRMED,
+                "Check the default keychain in Keychain Access, then retry the save",
+            )),
+            mac::TIMED_OUT => Some((
+                mac::TIMED_OUT,
+                "Check whether the credential was saved before trying again",
+            )),
+            _ => None,
+        }
+    }
 }
 
 pub struct ResolvedCredential {
@@ -260,6 +291,112 @@ fn stalled_lookup_stops_and_reaps_the_helper() {
     assert!(ouro_sandbox::inspect_process(pid).is_none());
 }
 
+#[cfg(all(test, target_os = "linux"))]
+#[allow(clippy::unwrap_used)]
+mod macos_saves {
+    use super::*;
+    use ouro_vault::stand_in::security::Security;
+    use std::time::Duration;
+
+    #[test]
+    fn only_a_confirmed_default_allows_a_save() {
+        for mode in [
+            "uninstalled",
+            "non-executable",
+            "missing",
+            "empty",
+            "malformed",
+            "refused",
+            "mixed",
+            "stopped",
+            "valid",
+        ] {
+            Security::case(mode, |fake| {
+                let result = fake.set("fixture", "test", "synthetic");
+                match mode {
+                    "uninstalled" | "non-executable" => fake.assert_reaped(&[]),
+                    "valid" => {
+                        fake.assert_reaped(&["probe", "add"]);
+                        result.unwrap();
+                        return;
+                    }
+                    _ => fake.assert_reaped(&["probe"]),
+                }
+                let why = result.unwrap_err();
+                assert_eq!(
+                    why.contains("no default keychain"),
+                    mode == "missing",
+                    "{why}"
+                );
+                assert!(!why.contains("synthetic"));
+            });
+        }
+    }
+
+    #[test]
+    fn a_refused_or_cancelled_save_is_not_reported_as_saved() {
+        for mode in ["write-refused", "cancelled"] {
+            Security::case(mode, |fake| {
+                let result = fake.set("fixture", "test", "synthetic");
+                fake.assert_reaped(&["probe", "add"]);
+                let why = result.unwrap_err();
+                assert!(!why.contains("no default keychain"), "{why}");
+                assert!(!why.contains("synthetic"));
+            });
+        }
+    }
+
+    #[test]
+    fn an_early_success_cannot_hide_broken_input() {
+        Security::case("broken-pipe", |fake| {
+            // More than a pipe can hold, so closing stdin cannot look like a successful write.
+            let result = fake.set("fixture", "test", &"x".repeat(1 << 20));
+            fake.assert_reaped(&["probe", "add"]);
+            assert!(result.is_err());
+        });
+    }
+
+    fn stalled(mode: &str, expected: &[&str]) {
+        Security::case(mode, |fake| {
+            let input = "x".repeat(1 << 20);
+            let start = Instant::now();
+            let result = fake.set("fixture", "test", &input);
+            let elapsed = start.elapsed();
+            // The stalled lookup fixture's one-second deadline, plus one second to reap.
+            assert!(
+                elapsed < Duration::from_secs(2),
+                "keychain save exceeded deadline: {mode}"
+            );
+            fake.assert_reaped(expected);
+            let why = result.unwrap_err();
+            assert!(
+                why.contains("didn't respond") || why.contains("timed out"),
+                "{why}"
+            );
+        });
+    }
+
+    #[test]
+    fn a_stalled_probe_is_stopped_without_an_add() {
+        stalled("slow-probe", &["probe"]);
+    }
+
+    #[test]
+    fn a_save_that_never_reads_stdin_is_stopped_and_reaped() {
+        stalled("blocked-input", &["probe", "add"]);
+    }
+
+    #[test]
+    fn a_save_that_never_exits_is_stopped_and_reaped() {
+        stalled("slow-save", &["probe", "add"]);
+    }
+
+    #[test]
+    fn an_exited_writer_cannot_leave_a_child_holding_its_pipes() {
+        stalled("pipe-holder", &["probe", "add"]);
+    }
+}
+
 impl OsKeychain {
     fn lookup(
         &self,
@@ -313,6 +450,75 @@ impl OsKeychain {
     }
 }
 
+#[cfg(any(
+    target_os = "macos",
+    all(target_os = "linux", any(test, feature = "stand-in"))
+))]
+fn set_macos(
+    security: impl Fn() -> Command,
+    wait: std::time::Duration,
+    service: &str,
+    account: &str,
+    secret: &str,
+) -> Result<(), String> {
+    fn quote_security_arg(s: &str) -> Result<String, String> {
+        if s.bytes().any(|b| matches!(b, b'\r' | b'\n' | b'\0')) {
+            return Err("macOS keychain value must not contain control newlines".into());
+        }
+        let escaped = s.replace('\\', "\\\\").replace('"', "\\\"");
+        Ok(format!("\"{escaped}\""))
+    }
+    let cmd = Zeroizing::new(format!(
+        "add-generic-password -U -s {} -a {} -w {}\n",
+        quote_security_arg(service)?,
+        quote_security_arg(account)?,
+        quote_security_arg(secret)?
+    ));
+    match mac::save_with_command(security, cmd.as_bytes(), wait) {
+        Ok(out) if out.code == Some(0) => Ok(()),
+        Ok(_) => Err("macOS keychain refused credential write".into()),
+        Err(mac::SaveError::NoDefault) => Err(mac::NO_DEFAULT.into()),
+        Err(mac::SaveError::Unconfirmed) => Err(mac::UNCONFIRMED.into()),
+        Err(mac::SaveError::Probe(out)) => Err(match out.code {
+            Some(code) => format!("{}exit {code}", mac::CHECK_FAILED),
+            None => format!("{}the tool was stopped", mac::CHECK_FAILED),
+        }),
+        Err(mac::SaveError::ProbeTool(e) | mac::SaveError::Tool(e))
+            if e.kind() == std::io::ErrorKind::TimedOut =>
+        {
+            Err(mac::TIMED_OUT.into())
+        }
+        Err(mac::SaveError::ProbeTool(e)) => Err(format!("{}{e}", mac::CHECK_FAILED)),
+        Err(mac::SaveError::Tool(e)) => Err(format!("macOS keychain write failed: {e}")),
+    }
+}
+
+#[cfg(all(target_os = "linux", any(test, feature = "stand-in")))]
+impl KeychainBackend for ouro_vault::stand_in::security::Security {
+    fn get(&self, _: &str, _: &str) -> Result<Option<String>, String> {
+        Ok(None)
+    }
+
+    fn set(&self, service: &str, account: &str, secret: &str) -> Result<(), String> {
+        // Use the stalled lookup test's one-second budget, below the fake's own alarm.
+        set_macos(
+            || self.command(),
+            std::time::Duration::from_secs(1),
+            service,
+            account,
+            secret,
+        )
+    }
+
+    fn delete(&self, _: &str, _: &str) -> Result<(), String> {
+        Err("the stand-in does not delete items".into())
+    }
+
+    fn backend_name(&self) -> &'static str {
+        "macos-keychain"
+    }
+}
+
 impl KeychainBackend for OsKeychain {
     fn get(&self, service: &str, account: &str) -> Result<Option<String>, String> {
         self.lookup(service, account, None)
@@ -330,41 +536,13 @@ impl KeychainBackend for OsKeychain {
     fn set(&self, service: &str, account: &str, secret: &str) -> Result<(), String> {
         #[cfg(target_os = "macos")]
         {
-            use std::io::Write;
-            use std::process::Stdio;
-            fn quote_security_arg(s: &str) -> Result<String, String> {
-                if s.bytes().any(|b| matches!(b, b'\r' | b'\n' | b'\0')) {
-                    return Err("macOS keychain value must not contain control newlines".into());
-                }
-                let escaped = s.replace('\\', "\\\\").replace('"', "\\\"");
-                Ok(format!("\"{escaped}\""))
-            }
-            let cmd = Zeroizing::new(format!(
-                "add-generic-password -U -s {} -a {} -w {}\n",
-                quote_security_arg(service)?,
-                quote_security_arg(account)?,
-                quote_security_arg(secret)?
-            ));
-            let mut child = Command::new("security")
-                .arg("-i")
-                .stdin(Stdio::piped())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .spawn()
-                .map_err(|e| format!("macOS keychain write failed: {e}"))?;
-            if let Some(mut stdin) = child.stdin.take() {
-                stdin
-                    .write_all(cmd.as_bytes())
-                    .map_err(|e| format!("failed piping secret to macOS security: {e}"))?;
-            }
-            let status = child
-                .wait()
-                .map_err(|e| format!("macOS keychain wait failed: {e}"))?;
-            if status.success() {
-                Ok(())
-            } else {
-                Err("macOS keychain refused credential write".into())
-            }
+            set_macos(
+                || Command::new("security"),
+                mac::SAVE_WAIT,
+                service,
+                account,
+                secret,
+            )
         }
         #[cfg(target_os = "linux")]
         {
@@ -1090,6 +1268,9 @@ impl CredentialManager {
         }
         let secret = self.with_kept_integration(provider, secret);
         self.store(provider, &secret).or_else(|refused| {
+            if refused.macos_save_repair().is_some() {
+                return Err(refused);
+            }
             // Lookups go on to the vault when the keychain is known to hold nothing. An older
             // credential there would win, and one that can't be read now may be readable later.
             let item = Self::item_path(provider);

@@ -390,6 +390,9 @@ enum Mode {
     LoseWrites,
     /// Reads and deletes behave; every write exits with this code and prints this on stderr.
     WritesFail(Option<i32>, &'static str),
+    #[cfg(target_os = "linux")]
+    /// Only the query for the default keychain receives this answer.
+    DefaultKeychain(i32, &'static str, &'static str),
     /// Reads succeed and print these bytes.
     ReadPrints(Vec<u8>),
 }
@@ -545,6 +548,13 @@ impl KeychainTool for FakeKeychain {
             (Mode::Missing, ..) => return Err(std::io::ErrorKind::NotFound.into()),
             (Mode::CannotRun, ..) => return Err(std::io::ErrorKind::PermissionDenied.into()),
             (Mode::Fail(code, stderr), ..) => output(*code, "", stderr),
+            #[cfg(target_os = "linux")]
+            (Mode::DefaultKeychain(code, out, err), SECURITY, ["default-keychain"]) => {
+                output(Some(*code), out, err)
+            }
+            (_, SECURITY, ["default-keychain"]) => {
+                output(Some(0), "    \"/synthetic/login.keychain-db\"\n", "")
+            }
             (Mode::WritesFail(code, stderr), SECURITY, ["-i"])
             | (Mode::WritesFail(code, stderr), "secret-tool", ["store", ..]) => {
                 output(*code, "", stderr)
@@ -721,6 +731,34 @@ fn the_macos_keychain_keeps_a_new_key_and_never_sees_it_on_a_command_line() {
         !security_line_has_replace_flag(&line),
         "a write must never replace an item"
     );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a2a_never_adds_a_key_without_a_confirmed_default_keychain() {
+    let missing = "security: SecKeychainCopyDefault: A default keychain could not be found.";
+    for (code, stdout, stderr, absent) in [
+        (1, "", missing, true),
+        (1, "", "User interaction is not allowed.", false),
+        (51, "", "", false),
+        (0, "    \"\"\n", "", false),
+        (0, "not a keychain path", "", false),
+    ] {
+        let fake = FakeKeychain::new();
+        fake.set_mode(Mode::DefaultKeychain(code, stdout, stderr));
+        let result = mac(&fake).store_seed("alice", &SEED);
+        assert_eq!(fake.writes(), 0, "an add can raise the macOS reset dialog");
+        let calls = fake.calls();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].program, SECURITY);
+        assert_eq!(calls[0].args, ["default-keychain"]);
+        assert!(calls[0].stdin.is_empty());
+        let Err(KeyStoreError::Backend(why)) = result else {
+            panic!("a failed save must not select another key store")
+        };
+        assert_eq!(why.contains("no default keychain"), absent, "{why}");
+        assert!(!why.contains(&b64url(&SEED)));
+    }
 }
 
 #[test]

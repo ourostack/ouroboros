@@ -7,6 +7,10 @@ license.workspace = true
 publish.workspace = true
 autotests = false
 
+[features]
+# Only the Linux keychain fixtures opt into the stand-in runner.
+stand-in = []
+
 [dependencies]
 serde.workspace = true
 base64.workspace = true

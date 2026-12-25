@@ -1040,6 +1040,7 @@ dependencies = [
  "ouro-mcp",
  "ouro-mind",
  "ouro-providers",
+ "ouro-sandbox",
  "ouro-vault",
  "rusqlite",
  "serde",

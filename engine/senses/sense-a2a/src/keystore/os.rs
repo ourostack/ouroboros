@@ -6,6 +6,8 @@
 //! exit-code handling is tested everywhere with a scripted tool instead of the real keychain.
 
 use super::{A2AKeyStore, KeyCustody, KeyStoreError, decode_seed_b64, encode_seed_b64};
+use ouro_core::macos_keychain as mac;
+pub use ouro_core::macos_keychain::Reply as ToolOutput;
 use std::io::Write;
 use std::process::{Command, Stdio};
 use std::sync::Arc;
@@ -46,15 +48,6 @@ impl KeychainKind {
     }
 }
 
-/// What a keychain tool printed and how it exited.
-pub struct ToolOutput {
-    /// The exit code, or `None` when a signal stopped the tool.
-    pub code: Option<i32>,
-    /// Zeroized on drop: a read prints the seed here.
-    pub stdout: Zeroizing<Vec<u8>>,
-    pub stderr: Vec<u8>,
-}
-
 /// Runs a keychain tool. [`SystemKeychainTool`] spawns the real one; tests script it.
 pub trait KeychainTool: Send + Sync {
     /// Runs `program` with `args`, writing `stdin` to its standard input when given.
@@ -64,11 +57,31 @@ pub trait KeychainTool: Send + Sync {
         args: &[&str],
         stdin: Option<&[u8]>,
     ) -> std::io::Result<ToolOutput>;
+
+    fn mac_save_step(
+        &self,
+        args: &[&str],
+        stdin: Option<&[u8]>,
+        _deadline: std::time::Instant,
+    ) -> std::io::Result<ToolOutput> {
+        self.run(SECURITY, args, stdin)
+    }
 }
 
 pub struct SystemKeychainTool;
 
 impl KeychainTool for SystemKeychainTool {
+    fn mac_save_step(
+        &self,
+        args: &[&str],
+        stdin: Option<&[u8]>,
+        deadline: std::time::Instant,
+    ) -> std::io::Result<ToolOutput> {
+        let mut tool = Command::new(SECURITY);
+        tool.args(args);
+        mac::run(tool, stdin, deadline)
+    }
+
     fn run(
         &self,
         program: &str,
@@ -172,7 +185,29 @@ impl OsKeychainKeyStore {
             quote_security_arg(id)?,
             quote_security_arg(&encoded)?
         ));
-        let out = self.run(SECURITY, &["-i"], Some(line.as_bytes()))?;
+        let out = mac::save(line.as_bytes(), mac::SAVE_WAIT, |args, input, end| {
+            self.tool.mac_save_step(args, input, end)
+        })
+        .map_err(|error| match error {
+            mac::SaveError::NoDefault => KeyStoreError::Backend(format!(
+                "Couldn't save the A2A key: {}. {}",
+                mac::NO_DEFAULT,
+                mac::CHOOSE_DEFAULT
+            )),
+            mac::SaveError::Unconfirmed => KeyStoreError::Backend(mac::UNCONFIRMED.into()),
+            mac::SaveError::Probe(reply) => mac_error("default check", reply.code),
+            mac::SaveError::ProbeTool(e) | mac::SaveError::Tool(e)
+                if e.kind() == std::io::ErrorKind::TimedOut =>
+            {
+                KeyStoreError::Backend(mac::TIMED_OUT.into())
+            }
+            mac::SaveError::ProbeTool(e) => {
+                KeyStoreError::Backend(format!("{}{}", mac::CHECK_FAILED, e.kind()))
+            }
+            mac::SaveError::Tool(e) => {
+                KeyStoreError::Backend(format!("cannot run {SECURITY}: {}", e.kind()))
+            }
+        })?;
         match out.code {
             Some(0) => Ok(()),
             Some(MAC_DUPLICATE) => Err(KeyStoreError::AlreadyStored {
