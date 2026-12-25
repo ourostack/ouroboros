@@ -4,6 +4,7 @@ import * as os from "os"
 import * as path from "path"
 import { emitNervesEvent } from "../nerves/runtime"
 import { writeJsonAtomicSync } from "./atomic-file"
+import { openDatabase } from "./sqlite"
 
 export interface MachineIdentity {
   schemaVersion: 1
@@ -130,6 +131,22 @@ export function loadOrCreateMachineIdentity(deps: MachineIdentityDeps = {}): Mac
   }
 
   const parsed = parseMachineIdentity(text, () => nowIso(deps))
+  if (parsed && !parsed.needsRepair && (!hostname || parsed.identity.hostnameAliases.includes(hostname))) {
+    return loadedIdentity(parsed.identity)
+  }
+
+  // Both runtimes take the same SQLite write lock for repairs. It holds no identity data
+  // and the OS releases it if a writer dies. Only the read under the lock can authorize a write.
+  const lock = openDatabase(`${machinePath}.lock`)
+  try {
+    return lock.transaction(() => repairMachineIdentity(machinePath, hostname, deps)).immediate()
+  } finally {
+    lock.close()
+  }
+}
+
+function repairMachineIdentity(machinePath: string, hostname: string, deps: MachineIdentityDeps): MachineIdentity {
+  const parsed = parseMachineIdentity(fs.readFileSync(machinePath, "utf-8"), () => nowIso(deps))
   if (!parsed) {
     emitNervesEvent({
       level: "warn",
@@ -156,6 +173,10 @@ export function loadOrCreateMachineIdentity(deps: MachineIdentityDeps = {}): Mac
   }
 
   if (needsRepair) writeJsonAtomicSync(machinePath, identity)
+  return loadedIdentity(identity)
+}
+
+function loadedIdentity(identity: MachineIdentity): MachineIdentity {
   emitNervesEvent({
     component: "config/identity",
     event: "config.machine_identity_loaded",
