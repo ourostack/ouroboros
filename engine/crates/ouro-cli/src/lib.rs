@@ -6446,7 +6446,7 @@ mod tests {
             // Only the provider-vault reader runs *after* the local miss, exercising backfill.
             let creds = CredentialManager::new("fixture", daemon.redactor())
                 .with_keychain(fake)
-                .with_provider_vault(Arc::new(|| Ok(Some(Zeroizing::new(VALUE.into())))));
+                .with_provider_vault(Arc::new(|_: &str| Ok(Some(Zeroizing::new(VALUE.into())))));
             let sandbox = Sandbox::with_capabilities(Capabilities {
                 os: HostOs::Linux,
                 native: None,
