@@ -1,0 +1,3 @@
+- When `send_message` would repeat words that went to the same chat in the last 10 minutes, the first call sends nothing and says when they went and as which message. The same call again sends them. It used to refuse every time, so the agent could only reword or wait.
+- A message handed to a chat's running turn is no longer dropped without a word because the same words went there before it was handed over.
+- The Control API (`ouro-v2`'s own HTTP door) sends what it is given, a repeat included.

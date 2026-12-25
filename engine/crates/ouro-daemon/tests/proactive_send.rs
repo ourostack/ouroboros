@@ -1406,13 +1406,36 @@ fn a_long_last_message_does_not_hide_the_turn_running_in_the_chat() {
 }
 
 #[test]
-fn a_refused_repeat_is_not_called_a_harness_gap() {
+fn words_that_already_went_are_pointed_out_once_and_then_sent_again() {
     let world = World::new();
-    world.send_message("one", "chat-6", "Dinner is at 7.");
-    let refused = world.send_message_text("two", "chat-6", "Dinner is at 7.");
-    assert!(refused.contains("not sent"), "{refused}");
-    assert!(!refused.contains("harness gap"), "{refused}");
-    assert_eq!(world.outbox.sent().len(), 1);
+    let first = world.send_message("one", "chat-6", "Dinner is at 7.");
+    let mut last = first["message_id"].as_str().unwrap().to_string();
+    // A session that didn't send them is told before they go twice, and so is each other one.
+    for (session, sent) in [("two", 1), ("three", 2)] {
+        let told = world.send_message_text(session, "chat-6", "Dinner is at 7.");
+        assert!(told.contains("not sent yet"), "{told}");
+        assert!(told.contains(&last), "{told}");
+        assert!(told.contains("make the same call again"), "{told}");
+        assert!(!told.contains("harness gap"), "{told}");
+        assert_eq!(world.outbox.sent().len(), sent);
+        // It means it.
+        let again = world.send_message(session, "chat-6", "Dinner is at 7.");
+        assert_eq!(again["delivered"], true, "{again}");
+        assert_eq!(world.outbox.sent().len(), sent + 1);
+        last = again["message_id"].as_str().unwrap().to_string();
+    }
+    // What a session was told of one copy says nothing of a later one.
+    let told = world.send_message_text("four", "chat-6", "Dinner is at 7.");
+    assert!(told.contains(&last), "{told}");
+    let other = world.send_message_text("two", "chat-6", "Dinner is at 7.");
+    assert!(other.contains(&last), "{other}");
+    let sent = world.send_message("two", "chat-6", "Dinner is at 7.");
+    let newest = sent["message_id"].as_str().unwrap();
+    let told = world.send_message_text("four", "chat-6", "Dinner is at 7.");
+    assert!(
+        told.contains("not sent yet") && told.contains(newest),
+        "{told}"
+    );
 }
 
 #[test]
@@ -1683,7 +1706,7 @@ fn a_message_to_another_agent_says_what_its_turn_ran() {
             .iter()
             .all(|r| !r.contains("[harness: before"))
     );
-    // The same words again are still a repeat.
+    // The same words again are pointed out first, whatever the mark says.
     let again = from("cli:two");
     assert_eq!(outbox.sent().len(), 3, "{again}");
 
@@ -1792,12 +1815,12 @@ fn a_peer_that_changed_its_key_keeps_its_chat_and_its_old_address() {
         assert_eq!(task.body.status, "completed", "{what}");
     }
 
-    // What it was sent before the change isn't sent again, under either DID. That send's own key
-    // still answers with it.
+    // What it was sent before the change is known under either DID. That send's own key still
+    // answers with it.
     assert_eq!(hello(PEER, "hello-1"), first);
     for did in [PEER, NOW] {
-        let again = hello(did, "hello-2").unwrap_err();
-        assert!(again.starts_with("not sent"), "{again}");
+        let went = host.sent_already("a2a", did, None, "Hello.", "hello-2");
+        assert!(went.is_some(), "{did}");
     }
 
     let session = format!("a2a:{NOW}");

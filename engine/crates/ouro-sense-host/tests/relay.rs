@@ -1,10 +1,10 @@
 //! One voice per chat: a message another session hands to a chat goes out through the turn
 //! running there, once and with no model turn of its own, or is declined so the caller sends it
-//! itself. The same text never goes to a chat twice in a short window.
+//! itself. The host can say whether the same text went to a chat lately; it never refuses one.
 
 use crate::common::*;
 use ouro_arc::{ArcStore, InboundEvent, SideEffectAttempt, TurnStatus};
-use ouro_core::exec::{Clock, ManualClock, Trust};
+use ouro_core::exec::{ManualClock, Trust};
 use ouro_core::telemetry::MemorySink;
 use ouro_sense_host::config::{SenseBinding, TransportBinding};
 use ouro_sense_host::friends::StaticFriends;
@@ -325,14 +325,32 @@ fn the_chats_own_session_and_a_send_that_already_went_are_not_handed() {
     let host = &chat.rig.host;
     host.send_proactive("chat", "c1", LINK, "h9").unwrap();
     assert_eq!(relay(&chat.rig, LINK, "h9"), Relayed::NoRunningTurn);
-    // Nor are the same words under another key: the send refuses the repeat.
-    assert_eq!(relay(&chat.rig, LINK, "h9b"), Relayed::NoRunningTurn);
     // Nor is one to a chat or a sense with no turn at all.
     for (sense, conversation) in [("chat", "nobody-here"), ("ghost", "c1")] {
         let item = handed("hello", "h10");
         let relayed = host.relay(sense, conversation, &item, Trust::Family);
         assert_eq!(relayed, Ok(Relayed::NoRunningTurn), "{sense}");
     }
+    assert_eq!(chat.end(), [LINK, "done"]);
+}
+
+#[test]
+fn a_hand_off_goes_out_though_the_same_words_went_before_it() {
+    let chat = Chat::running(false, Box::new(|_, _| TurnReply::Text("done".into())));
+    let host = &chat.rig.host;
+    host.send_proactive("chat", "c1", LINK, "h11").unwrap();
+    // The two are told apart by when they came.
+    std::thread::sleep(std::time::Duration::from_millis(5));
+    assert_eq!(relay(&chat.rig, LINK, "h12"), Relayed::Handed);
+    assert_eq!(chat.end(), [LINK, "done", LINK]);
+}
+
+#[test]
+fn a_hand_off_someone_else_said_meanwhile_is_not_sent_again() {
+    let chat = Chat::running(false, Box::new(|_, _| TurnReply::Text("done".into())));
+    assert_eq!(relay(&chat.rig, LINK, "h13"), Relayed::Handed);
+    let host = &chat.rig.host;
+    host.send_proactive("chat", "c1", LINK, "h13b").unwrap();
     assert_eq!(chat.end(), [LINK, "done"]);
 }
 
@@ -514,7 +532,7 @@ fn a_hand_off_that_waited_out_a_restart_joins_no_turn() {
 }
 
 #[test]
-fn the_same_text_to_the_same_chat_goes_once_per_window() {
+fn the_same_text_goes_again_and_the_host_knows_it_went_before() {
     let dir = tempfile::tempdir().unwrap();
     std::fs::create_dir_all(dir.path().join("staging")).unwrap();
     let store = ArcStore::open_bundle(dir.path()).unwrap();
@@ -541,42 +559,23 @@ fn the_same_text_to_the_same_chat_goes_once_per_window() {
     host.send_proactive("chat", "c1", "Thanks, that did it.", "a")
         .unwrap();
     clock.advance(30_000);
-    let err = host
-        .send_proactive("chat", "c1", " Thanks, that did it. ", "b")
-        .unwrap_err();
-    assert_eq!(
-        err,
-        "not sent: this exact text went to this chat 30s ago (message ext-1), so they already \
-         have it. Send something new, or nothing."
-    );
-    // Other words, another chat, or the same words answering a message inline still go.
-    host.send_proactive("chat", "c1", "One more thing.", "c")
-        .unwrap();
-    host.send_proactive("chat", "c2", "Thanks, that did it.", "d")
-        .unwrap();
-    host.send_proactive_with_attachments(
-        "chat",
-        "c1",
-        Some("m9"),
-        "Thanks, that did it.",
-        &[],
-        "r",
-    )
-    .unwrap();
+    let went = |chat, answers, text| host.sent_already("chat", chat, answers, text, "b");
+    let first = Some(("ext-1".to_string(), 30_000));
+    assert_eq!(went("c1", None, " Thanks, that did it. "), first);
+    // Its own send, other words, another chat and an inline answer are none of them a repeat.
+    let own = host.sent_already("chat", "c1", None, "Thanks, that did it.", "a");
+    assert_eq!(own, None);
+    assert_eq!(went("c1", None, "One more thing."), None);
+    assert_eq!(went("c2", None, "Thanks, that did it."), None);
+    assert_eq!(went("c1", Some("m9"), "Thanks, that did it."), None);
     // Past the window it is news again.
     clock.advance(REPEAT_WINDOW_MS);
-    host.send_proactive("chat", "c1", "Thanks, that did it.", "e")
+    assert_eq!(went("c1", None, "Thanks, that did it."), None);
+    // Only the caller chooses whether it goes again.
+    host.send_proactive("chat", "c1", "Thanks, that did it.", "c")
         .unwrap();
-    assert_eq!(
-        rec.texts(),
-        vec![
-            "Thanks, that did it.",
-            "One more thing.",
-            "Thanks, that did it.",
-            "Thanks, that did it.",
-            "Thanks, that did it.",
-        ]
-    );
-    assert!(clock.now_ms() > 0);
+    host.send_proactive("chat", "c1", "Thanks, that did it.", "d")
+        .unwrap();
+    assert_eq!(rec.texts(), vec!["Thanks, that did it."; 3]);
     client.shutdown();
 }
