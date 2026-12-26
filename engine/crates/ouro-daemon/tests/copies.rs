@@ -2579,9 +2579,10 @@ fn a_teams_or_a2a_message_that_reaches_both_copies_is_answered_by_both_whatever_
 }
 
 /// Only the copy a Teams message reached knows of it. While that copy is stuck on the answer, no
-/// other copy takes it over: the answer comes late, once, from that copy.
+/// other copy takes it over: the same copy says how it stands beside the stuck turn, and that
+/// turn's own answer comes when it can.
 #[test]
-fn a_teams_message_whose_copy_is_stuck_is_answered_late_by_that_copy_alone() {
+fn a_teams_message_whose_copy_is_stuck_is_answered_by_that_copy_alone() {
     let w = World::new();
     let (a, b) = (w.start("mini"), w.start("studio"));
     let reach = w.reach(&[&a, &b]);
@@ -2591,13 +2592,18 @@ fn a_teams_message_whose_copy_is_stuck_is_answered_late_by_that_copy_alone() {
     reach.teams_to(&a, &reach.teams_message("one"), now);
     // Twice as long as a copy waits on work it knows another copy is stuck on.
     w.pass_for_chats_while_busy(6 * MINUTE, &[&a, &b]);
-    assert_eq!((a.asked("question one"), b.asked("question one")), (1, 0));
-    assert!(reach.teams().is_empty());
+    // The stuck turn asked, and the one beside it.
+    assert_eq!((a.asked("question one"), b.asked("question one")), (2, 0));
+    let chat = reach.teams();
+    assert_eq!(by(&chat), ["mini"]);
+    // Due at 45 seconds, by a clock that moves half a minute at a time.
+    assert!(chat[0].at_ms < now + 90 * SECOND, "{chat:?}");
     hangs.store(false, SeqCst);
     assert!(a.host.wait_idle(Duration::from_secs(30)));
     let chat = reach.teams();
-    assert_eq!(by(&chat), ["mini"]);
-    assert!(chat[0].at_ms >= now + 6 * MINUTE, "{chat:?}");
+    assert_eq!(by(&chat), ["mini", "mini"]);
+    assert!(chat[1].at_ms >= now + 6 * MINUTE, "{chat:?}");
+    assert_eq!(b.asked("question one"), 0);
 }
 
 /// A machine's own Teams, and what it sent there.
