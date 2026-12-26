@@ -3701,7 +3701,7 @@ def scenario_n(ctx: Context) -> ScenarioResult:
         done = wait_until(lambda: w.bb.agent_bubbles_with(last), 45)
         time.sleep(GRACE_SECONDS)
         bubbles = [b.text for b in w.bb.agent_bubbles_after("li-n-2")]
-        everything = [b.text for b in w.bb.agent_bubbles_after("li-n-1")]
+        everything = [b.text for b in w.bb.agent_bubbles_after("li-n-1")] + bubbles
         told = [q for q in w.model.requests_where(lambda q: q.rule == "copied")
                 if any(answer in text for text in q.all_texts())]
         r.metrics.update({"seconds_to_first_word": seconds, "person_sees": everything,
