@@ -1116,10 +1116,12 @@ fn a_side_turn_sees_what_the_busy_one_is_at_and_starts_nothing_that_is_not_its_o
     });
 }
 
-/// A side turn books something and then its model fails. The busy turn takes the message back, and
-/// knows of the booking before it could book again.
-#[test]
-fn a_busy_turn_is_told_what_its_failed_side_turn_already_did() {
+/// Sam's chat, busy with a lookup when he asks for a booking, which its side turn makes before it
+/// takes `then`. The chat's own turns book whatever they are asked to, unless they are told of a
+/// booking.
+fn after_a_side_turn_books(
+    then: impl Fn() -> Result<Vec<ModelEvent>, ModelError> + Send + Sync + 'static,
+) -> (SenseWorld, String) {
     let clock = Arc::new(ManualClock::new(NOW));
     let calls = |name: &str| {
         vec![
@@ -1133,12 +1135,15 @@ fn a_busy_turn_is_told_what_its_failed_side_turn_already_did() {
     };
     let model = ScriptedModel::new(Box::new(move |req, call| {
         let beside = |m: &Message| own_words(m).contains("answering beside yourself");
+        let read: Vec<String> = req.messages.iter().map(own_words).collect();
+        let read = read.join("\n");
         match req.messages.iter().any(beside) {
             true if req.messages.last().is_some_and(beside) => Ok(calls("book")),
-            true => Err(ModelError::Refused("it breaks here".into())),
+            true => then(),
             false if call == 0 => Ok(calls("lookup")),
+            false if read.contains("and book it") && !read.contains("book {") => Ok(calls("book")),
             false => Ok(vec![
-                ModelEvent::TextDelta("Booked for two.".into()),
+                ModelEvent::TextDelta("NO_REPLY".into()),
                 ModelEvent::Stop(StopReason::EndTurn),
             ]),
         }
@@ -1153,7 +1158,6 @@ fn a_busy_turn_is_told_what_its_failed_side_turn_already_did() {
     clock.advance(1_000);
     w.sam_writes("k2", "and book it for two");
     clock.advance(46_000);
-    wait_for("the side turn's booking", || w.tools.ran() == ["book"]);
     wait_for("the side turn's end", || {
         events(&w.daemon, "sense_host", "side_turn").len() == 1
     });
@@ -1161,8 +1165,31 @@ fn a_busy_turn_is_told_what_its_failed_side_turn_already_did() {
     assert!(w.host.wait_idle(WAIT));
     let asked = w.model.requests().pop().unwrap();
     let read: Vec<String> = asked.messages.iter().map(own_words).collect();
-    let read = read.join("\n");
+    (w, read.join("\n"))
+}
+
+/// A side turn books something and then its model fails. The busy turn takes the message back, and
+/// knows of the booking before it could book again.
+#[test]
+fn a_busy_turn_is_told_what_its_failed_side_turn_already_did() {
+    let (w, read) = after_a_side_turn_books(|| Err(ModelError::Refused("it breaks here".into())));
     assert!(read.contains("and book it for two"), "{read}");
     assert!(read.contains(r#"book {"table":"for two"}"#), "{read}");
     assert_eq!(w.tools.ran(), ["book", "lookup"]);
+}
+
+/// The side turn did all he asked and said so: his message comes back with that, and nothing is
+/// booked or said again.
+#[test]
+fn what_a_side_turn_finished_is_not_done_again() {
+    let (w, read) = after_a_side_turn_books(|| {
+        Ok(vec![
+            ModelEvent::TextDelta("Booked for two.".into()),
+            ModelEvent::Stop(StopReason::EndTurn),
+        ])
+    });
+    assert!(read.contains(r#"It told them "Booked for two.""#), "{read}");
+    assert_eq!(w.tools.ran(), ["book", "lookup"]);
+    let got: Vec<String> = w.outbox.sent().into_iter().map(|(_, text)| text).collect();
+    assert_eq!(got, ["Looking now.", "Booked for two."]);
 }

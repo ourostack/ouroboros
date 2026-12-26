@@ -585,6 +585,62 @@ fn a_message_whose_side_turn_fails_after_the_busy_one_ended_is_still_answered() 
     }
 }
 
+/// The side turn leaves a booking to the busy turn and tells her it comes next, but the busy turn
+/// is over. A turn starts by itself with her message and what she was told.
+#[test]
+fn what_a_side_turn_only_promised_gets_a_turn_by_itself() {
+    const PROMISE: &str = "I'll book that next.";
+    let (gate, beside) = (Arc::new(Gate::default()), Arc::new(Gate::default()));
+    let (busy, held) = (gate.clone(), beside.clone());
+    let booked = Arc::new(Mutex::new(Vec::new()));
+    let books = booked.clone();
+    let runner = FnRunner::new(move |req, _| {
+        if req.session_id == SIDE {
+            held.pass();
+            return TurnReply::Text(PROMISE.into());
+        }
+        if req.text.contains("make the album") {
+            busy.pass();
+            let read = req.cancel.take_steering().join("\n");
+            assert!(read.contains("book a table for two"), "{read}");
+            return TurnReply::Silent;
+        }
+        books.lock().unwrap().push(req.text.clone());
+        TurnReply::Text("Booked, at eight.".into())
+    });
+    let clock = Arc::new(ManualClock::new(1_800_000_000_000));
+    let rig = rig_on(clock.clone(), runner, |c| c.settle_ms = 0);
+    let (client, rec) = connect(&rig.host, "chat", "tok-chat", typing());
+    assert!(client.wait_connected(T));
+    let nora = |key: &str, text: &str| {
+        let said = inbound("chat-dm", "c1", "alice-ext", key, text);
+        client.send_inbound(&said).unwrap();
+    };
+    nora("k1", "make the album");
+    gate.wait_reached(1);
+    clock.advance(SEC);
+    let host = &rig.host;
+    host.send_proactive("chat", "c1", "On it.", "w1").unwrap();
+    clock.advance(SEC);
+    nora("k2", "book a table for two");
+    clock.advance(46 * SEC);
+    beside.wait_reached(1);
+    gate.release();
+    wait_for("the busy turn's end", || {
+        host.active_turns_snapshot().is_empty()
+    });
+    beside.release();
+    let all = ["On it.", PROMISE, "Booked, at eight."];
+    wait_for("the booking", || rec.texts() == all);
+    assert!(host.wait_idle(T));
+    assert_eq!(rec.texts(), all);
+    let booked = booked.lock().unwrap().join("\n");
+    assert!(booked.contains("book a table for two"), "{booked}");
+    let told = format!("It told them \"{PROMISE}\"");
+    assert!(booked.contains(&told), "{booked}");
+    client.shutdown();
+}
+
 /// Nobody knows whether the side turn's words arrived, so the busy turn hears what they were, and
 /// not that nothing was said.
 #[test]
