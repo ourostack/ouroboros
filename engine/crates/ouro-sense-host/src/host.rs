@@ -1482,31 +1482,16 @@ impl Host {
     fn send_handed(&self, ctx: &Ctx<'_>, handed: &Handed<'_>) -> bool {
         let (job, store) = (ctx.job, &self.inner.store);
         let conversation_id = &job.params.conversation_id;
-        let sent = |which: &str| {
+        let sent = |which| {
             let (since, all) = (job.params.sent_at, DEFAULT_QUERY_MAX_ROWS);
             self.recent_sends(which, &job.params.transport, conversation_id, since, all)
         };
         let says = |sends: &[(u64, String)]| sends.iter().any(|(_, t)| handed.is_said_in(t));
-        // The turn that wrote something after reading it.
-        let turn = store.joined_turn(&job.key).ok().flatten();
-        let landed = if turn.is_some() {
-            sent(LANDED)
-        } else {
-            let answers = sql_text(handed.in_reply_to.unwrap_or_default());
-            sent(&format!(
-                "{LANDED} AND coalesce(json_extract(p.payload, '$.in_reply_to'), '') = {answers}"
-            ))
-        };
-        // Whoever hadn't read it can't have meant to say it, so only the same message counts,
-        // answering the same one. A lost send is matched on its words all the same: that can't
-        // settle it as said, only keep the host from sending a second copy.
-        let said = match turn {
-            Some(_) => says(&landed),
-            None => landed.iter().any(|(_, text)| handed.is(text)),
-        };
-        if said {
+        let landed = sent(LANDED);
+        if says(&landed) {
             return true;
         }
+        let turn = store.joined_turn(&job.key).ok().flatten();
         let tries_again = |turn: &String| {
             let turn = store.turn_attempt(turn).ok().flatten();
             turn.is_some_and(|turn| turn.status == TurnStatus::Pending)
@@ -1521,8 +1506,7 @@ impl Host {
         // Nothing sends an `unknown` one again, and it may have arrived. The person's message can
         // be owed again for it, but no turn for that is sure to come ([`Self::replay_owed`]).
         let mut unsure = says(&sent("j.status = 'unknown'"));
-        let wrote = |turn: &String| !landed.is_empty() || self.answered(turn);
-        if !unsure && !turn.as_ref().is_some_and(wrote) {
+        if !unsure && !turn.is_some_and(|turn| !landed.is_empty() || self.answered(&turn)) {
             let runner = &self.inner.runner;
             let sent = runner.send_handed(self, &job.sense_id, conversation_id, handed);
             let Err(error) = sent else {

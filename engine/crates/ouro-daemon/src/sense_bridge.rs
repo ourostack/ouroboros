@@ -521,12 +521,6 @@ impl TurnRunner for DaemonTurnRunner {
             _ if unsure => "It went there in a message that may not have arrived, and nothing \
                  sends that again."
                 .into(),
-            got if trust < Trust::Family && got.iter().any(|text| handed.has_words_in(text)) => {
-                "That turn read it, and what they got since has these words, inside something \
-                 longer which this turn may not be shown. So they most likely have it, unless the \
-                 rest changes what it says."
-                    .into()
-            }
             _ if trust < Trust::Family => "That turn read it, but it wrote something else there \
                  instead, which this turn may not be shown."
                 .into(),
