@@ -9,7 +9,7 @@
  *  - Media trust rungs (spec R12): a friend may do everything that finds media and makes it available; some arguments are
  *    family-only. The rung is the caller's trust level, not its profile, so an agent peer gets the rung of its friend record.
  *    A family-only argument from a friend returns the policy result `{ result: "family_only", tool, argument }`.
- *  - The quality and release profile tools stamp the caller into the arguments, so the tool's audit line names who asked.
+ *  - The quality profile, release profile and audio rule tools stamp the caller into the arguments, so the tool's audit line names who asked.
  */
 import { isReplayIdentity } from "../a2a/replay-harness"
 import { emitNervesEvent } from "../nerves/runtime"
@@ -19,7 +19,7 @@ import { getAgentRoot } from "../heart/identity"
 import { hasRelationshipRole } from "../heart/product/active"
 
 /** MCP tools whose applied writes are family-only, and which stamp the caller for their audit line. */
-export const OWNER_ONLY_WRITE_TOOLS: ReadonlySet<string> = new Set(["media_quality_profile", "media_release_profile", "media_blocklist"])
+export const OWNER_ONLY_WRITE_TOOLS: ReadonlySet<string> = new Set(["media_quality_profile", "media_release_profile", "media_audio_rule", "media_blocklist"])
 
 export type Rung = "family" | "friend"
 
@@ -35,6 +35,7 @@ const applies = (args: Record<string, unknown>): boolean => args.dry_run !== tru
 export const FAMILY_ONLY_ARGUMENTS: Readonly<Record<string, { argument: string | ((args: Record<string, unknown>) => string); used: (args: Record<string, unknown>) => boolean }>> = {
   media_quality_profile: { argument: "dry_run", used: applies },
   media_release_profile: { argument: "dry_run", used: applies },
+  media_audio_rule: { argument: "dry_run", used: applies },
   // Taking a release off the blocklist, or deleting a file on the shelf (reject_file with the owner's words), is family-only; a friend may still preview a reject_file (the tool reads the stamped rung, since it acts unasked on measured evidence).
   media_blocklist: {
     argument: (args) => (nonEmpty(args.remove_ids) ? "remove_ids" : "owner_words"),

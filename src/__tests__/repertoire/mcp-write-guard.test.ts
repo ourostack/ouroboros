@@ -24,8 +24,8 @@ const ctxFor = (friendId: string, profileId = "sanctuary-agent-peer", name = "Fr
 const write = { kind: "movie", action: "set_upgrade", dry_run: false, owner_words: "do it" }
 
 describe("guardMcpArgs", () => {
-  it("only the media quality and release profile tools and the blocklist are owner-only", () => {
-    expect([...OWNER_ONLY_WRITE_TOOLS]).toEqual(["media_quality_profile", "media_release_profile", "media_blocklist"])
+  it("only the media quality profile, release profile, audio rule and blocklist tools are owner-only", () => {
+    expect([...OWNER_ONLY_WRITE_TOOLS]).toEqual(["media_quality_profile", "media_release_profile", "media_audio_rule", "media_blocklist"])
   })
 
   it("lets the owner apply and stamps who asked, ignoring any caller the model wrote", () => {
@@ -89,7 +89,7 @@ describe("guardMcpArgs", () => {
   })
 
   it("refuses a replay identity every media write tool that has no dry run, and lets others call them", () => {
-    expect([...REPLAY_REFUSED_WRITE_TOOLS].sort()).toEqual(["media_blocklist", "media_blocklist_stalled", "media_fill_missing", "media_manual_import", "media_monitor", "media_release_grab", "media_request", "media_search_now"])
+    expect([...REPLAY_REFUSED_WRITE_TOOLS].sort()).toEqual(["media_audio_rule", "media_blocklist", "media_blocklist_stalled", "media_fill_missing", "media_manual_import", "media_monitor", "media_release_grab", "media_request", "media_search_now"])
     for (const toolName of ["media_request", "media_search_now", "media_blocklist", "media_blocklist_stalled", "media_fill_missing", "media_release_grab"]) {
       expect(guardMcpArgs({ toolName, declaresDryRun: false, args: {}, ctx: ctxFor("replay-1", "sanctuary-owner") }), toolName).toMatchObject({ rejected: expect.stringContaining("no dry run") })
       // The owner never sees this refusal, so it must not become a hedge in the rehearsed reply.
@@ -114,6 +114,7 @@ describe("guardMcpArgs", () => {
       ["media_quality_profile", { kind: "movie", action: "set_upgrade", dry_run: false }, "dry_run"],
       ["media_quality_profile", { kind: "movie", action: "set_upgrade" }, "dry_run"],
       ["media_release_profile", { kind: "series", action: "set", dry_run: "false" }, "dry_run"],
+      ["media_audio_rule", { action: "fix_shelf", dry_run: false, owner_words: "do it" }, "dry_run"],
       ["media_blocklist", { kind: "series", service_id: 3, remove_ids: [7] }, "remove_ids"],
       // A bare id instead of a list is still a removal.
       ["media_blocklist", { kind: "series", service_id: 3, remove_ids: 7 }, "remove_ids"],
@@ -174,7 +175,7 @@ describe("guardMcpArgs", () => {
       expect(callerRung(friend)).toBe("friend")
       expect(callerRung(ctxFor("x"))).toBe("friend")
       expect(callerRung(undefined)).toBe("friend")
-      expect(Object.keys(FAMILY_ONLY_ARGUMENTS).sort()).toEqual(["media_blocklist", "media_blocklist_stalled", "media_fill_missing", "media_quality_profile", "media_release_profile"])
+      expect(Object.keys(FAMILY_ONLY_ARGUMENTS).sort()).toEqual(["media_audio_rule", "media_blocklist", "media_blocklist_stalled", "media_fill_missing", "media_quality_profile", "media_release_profile"])
     })
   })
 })

@@ -1,0 +1,1 @@
+A house Butler's new audio rule, which can remove dubs from films and shows for good, can only be turned on or run by the owner and people trusted as family. A friend can look at it, and a rehearsal only ever previews it.
