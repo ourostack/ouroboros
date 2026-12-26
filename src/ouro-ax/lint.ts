@@ -4,13 +4,12 @@ export type { LintOptions, LintReport };
 // The export list comes first because the shadcn CLI drops comments before a file's
 // first statement, which would take the JSDoc below with it.
 
-import { flagsOf, invocation, type Cli } from "./ax-command.ts";
-import { WHY_FLAG } from "./effects.ts";
+import { invocation, type Cli } from "./ax-command.ts";
 import { DEFAULT_WIDTH, renderCommand, renderOverview } from "./help.ts";
 
 /**
  * The kit's check of a tool's declarations: what an agent needs from every declared command (a summary, an example,
- * described arguments and flags, `--why` and a preview where other people see it, help that fits the width), and,
+ * described arguments and flags, a preview where other people see it, help that fits the width), and,
  * against the tool's own command inventory, that every command it registers runs through its declaration.
  *
  * @claim "what an agent needs from every declared command" registry/ouro/ax/lint.test.mts verify:testExists(registry/ouro/ax/lint.test.mts::each missing piece is one line with its fix, and loose commands are counted)
@@ -58,7 +57,6 @@ function lintCli(cli: Cli, options: LintOptions = {}): LintReport {
     const thing = cmd === cli.defaultCommand ? "" : cmd.name;
     if (!cmd.summary.trim()) say(thing, "has no summary", 'summary: "<what it does, in one line>"');
     if (!cmd.examples?.length) say(thing, "has no example", `examples: ["${invocation(cli, cmd)} ..."]`);
-    if (cmd.effect === "others" && flagsOf(cli, cmd)[WHY_FLAG]?.required !== true) say(thing, "reaches other people without a required --why", 'drop why: "optional"');
     if (cmd.effect === "others" && !cmd.plan) say(thing, "reaches other people with no preview for --dry-run", 'plan: (input) => outcome({ state: "planned", ... })');
     if (cmd.effect === "others" && cmd.readOnly) say(thing, "is a read that other people see", 'effect: "private", or drop readOnly');
     for (const a of cmd.args ?? []) if (!a.description.trim()) say(thing, `<${a.name}> has no description`, `{ name: "${a.name}", description: "<what it is>" }`);

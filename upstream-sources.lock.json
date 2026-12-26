@@ -4,7 +4,7 @@
     {
       "id": "ourostack-ouro-ui-ax",
       "repository": "ourostack/ouro-ui",
-      "commit": "9ce01a57eab308ac0b8c5c7dacabef0d63a0e99c",
+      "commit": "bea08a9a9d5f3dc60b3fcf63e9492b10c239f779",
       "license": "MIT",
       "files": [
         {
@@ -20,7 +20,7 @@
         {
           "sourcePath": "registry/ouro/ax/ax-claims.ts",
           "generatedPath": "src/ouro-ax/ax-claims.ts",
-          "sha256": "76e44d4205d5c6d05435fa9230ffa1f21c7d87b8fc30b1a8be0b3502e23b04b6"
+          "sha256": "57868ef7001a3f9b81960cb76a43bcdf53b978e462a9ed539fd00532006403ab"
         },
         {
           "sourcePath": "registry/ouro/ax/cli.ts",
@@ -30,7 +30,7 @@
         {
           "sourcePath": "registry/ouro/ax/ax-command.ts",
           "generatedPath": "src/ouro-ax/ax-command.ts",
-          "sha256": "b7bdc02614c21187bf6c3147bce2d52865af869a64d46474ad94c876c857bba2"
+          "sha256": "4ea84909c2e3fbf97b3fe5952d64c76cc57389f3e89427ae984749b71e211d4e"
         },
         {
           "sourcePath": "registry/ouro/ax/component.ts",
@@ -50,12 +50,12 @@
         {
           "sourcePath": "registry/ouro/ax/effects.ts",
           "generatedPath": "src/ouro-ax/effects.ts",
-          "sha256": "d462eea03b86cfe2ee789c708c6c9b932d423804057804adc158140536cefeb7"
+          "sha256": "3cb78086416f3154f69792bb2020f6a98741cc7d1fbbc38217658ff8a4a67692"
         },
         {
           "sourcePath": "registry/ouro/ax/example-cli.ts",
           "generatedPath": "src/ouro-ax/example-cli.ts",
-          "sha256": "4b26f40e1df179edd2bfc4ca612328cf7f213805343c048b747c2c3bf7d80971"
+          "sha256": "9f51426f9271db6b2fa85e224d70858d027e1cb06b070a5d72c28288458f3c28"
         },
         {
           "sourcePath": "registry/ouro/ax/exit-codes.ts",
@@ -65,7 +65,7 @@
         {
           "sourcePath": "registry/ouro/ax/feedback-command.ts",
           "generatedPath": "src/ouro-ax/feedback-command.ts",
-          "sha256": "184e962a964fab38f11633f435625153589403c684b3b0ef29bbd1ecee90b696"
+          "sha256": "0e094a7b9c06a77cc0b8396868ab7b15caf6bbe6d1726e328e6ff08bdfba145b"
         },
         {
           "sourcePath": "registry/ouro/ax/flows.kit.mts",
@@ -80,22 +80,22 @@
         {
           "sourcePath": "registry/ouro/ax/help.ts",
           "generatedPath": "src/ouro-ax/help.ts",
-          "sha256": "0cef4cdd06665944ff4717a0f5203fbd6f7928010f5c371c2cfe87d4e11719f8"
+          "sha256": "74aaffb53a1d85529d0dd4421b49bfc9bde91e1b7b1feeb64a8dded37cad1f99"
         },
         {
           "sourcePath": "registry/ouro/ax/lint.ts",
           "generatedPath": "src/ouro-ax/lint.ts",
-          "sha256": "3379729899c27eb11484d31cf1be0c0781aa54f68d6f95573b87d2dab39e5b44"
+          "sha256": "cdd17777a18011c491e2fe4beb03410a41cd4bcb1e21f3346cc9df000c46252b"
         },
         {
           "sourcePath": "registry/ouro/ax/mcp.ts",
           "generatedPath": "src/ouro-ax/mcp.ts",
-          "sha256": "62ba2c31a6777edc7a8f582432ff832289b08bd6225aef72aa9f3a5ecbcb195c"
+          "sha256": "31dd3695aaf3c039ed8254461ec103fc9f82619173cd763f530383f895a21f29"
         },
         {
           "sourcePath": "registry/ouro/ax/outcome.ts",
           "generatedPath": "src/ouro-ax/outcome.ts",
-          "sha256": "88531d9ffa98b42ec426222d50a1a17b695ea1d5a46e3199629c2d4bc87b5c53"
+          "sha256": "14e5645a34a866c7519a613c15ae63ec57add99dc4688d8f20cf21c0a9a57b32"
         },
         {
           "sourcePath": "registry/ouro/ax/output.ts",
@@ -110,7 +110,7 @@
         {
           "sourcePath": "registry/ouro/ax/problem.ts",
           "generatedPath": "src/ouro-ax/problem.ts",
-          "sha256": "9111ff46141639413bb5532262d567f88361c95690ddee7391c0efa4e2d1eee4"
+          "sha256": "d870eca162fce0b81d0a69a0547ee3962ad2eb1c3abbe34afc3ce609364c04fe"
         },
         {
           "sourcePath": "registry/ouro/ax/redact.ts",
@@ -155,7 +155,7 @@
         {
           "sourcePath": "registry/ouro/ax/xray.ts",
           "generatedPath": "src/ouro-ax/xray.ts",
-          "sha256": "c00172d1adc26eaef916b4f5f24214006eea99ad856c8b9cc73252e715f89e1a"
+          "sha256": "9cd8ff2e63edbf0906639bf6c2046a8ef854a6f2a24815dcfec6c1421e77025f"
         },
         {
           "sourcePath": "scripts/ouro-census/dist-manifest.json",

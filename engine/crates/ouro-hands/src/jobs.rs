@@ -10,6 +10,7 @@ use ouro_sandbox::{
     inspect_process, kill_tree,
 };
 use serde_json::{Value, json};
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -58,11 +59,10 @@ fn exit_file(dir: &Path, id: &str) -> PathBuf {
 }
 
 fn read_exit(dir: &Path, id: &str) -> Option<i32> {
-    std::fs::read_to_string(exit_file(dir, id))
-        .ok()?
-        .trim()
-        .parse()
-        .ok()
+    // The command may write this file too, so no more of it is read than an exit code takes.
+    let file = std::fs::File::open(exit_file(dir, id)).ok()?;
+    let code = std::io::read_to_string(file.take(16)).ok()?;
+    code.trim().parse().ok()
 }
 
 /// The container a job runs in, recovered from its recorded backend, so a restarted daemon can

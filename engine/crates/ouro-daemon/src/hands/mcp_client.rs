@@ -29,7 +29,7 @@
 //! - Resolves `vault:<item>/<field>` (required) and `vault?:<item>/<field>` (optional, omitted if
 //!   missing) env/header values via [`CredentialManager`], registering every resolved secret with
 //!   [`SecretRedactor`].
-//! - Namespaces discovered tools as `mcp__<server>__<tool>` with `Trust::Friend` minimum policy
+//! - Namespaces discovered tools as `mcp__<server>__<tool>` with `Trust::Own` minimum policy
 //!   gating, `SecretRedactor` output scrubbing, and clean child-process teardown on `Drop`.
 
 use crate::ENGINE_VERSION;
@@ -142,13 +142,13 @@ pub struct McpServerEntry {
 /// Classifies an MCP tool's `(Effect, confirm)` pair from its MCP annotations and per-server
 /// `requireApproval` setting:
 /// - `readOnlyHint == true` -> `(Effect::Read, false)` (`McpClientTools::execute` still enforces
-///   `Trust::Friend` minimum).
+///   `Trust::Own` minimum).
 /// - `destructiveHint == true` (and `readOnlyHint != true`) -> `(Effect::Consequential, require_approval)`
-///   so Friend/Family can use configured MCP servers (such as Playwright browser tools) without
+///   so the agent and its Family can use configured MCP servers (such as Playwright browser tools) without
 ///   approval spam by default (matching `shell`), while servers configured with
 ///   `"requireApproval": true` still suspend for digest-bound human approval.
 /// - Otherwise (unannotated or `destructiveHint == false`) -> `(Effect::Write, false)` (allowed
-///   for Friend/Family without approval, denied for Stranger/Acquaintance).
+///   for the agent and its Family without approval, denied to every guest).
 pub fn classify_tool_effect(tool: &Tool, require_approval: bool) -> (Effect, bool) {
     if tool.read_only_hint() {
         (Effect::Read, false)
@@ -1660,7 +1660,7 @@ fn tool_description(server: &str, tool: &Tool) -> String {
         format!("{base}.")
     };
     format!(
-        "{ended} Runs through the configured `{server}` MCP server (`{}`). Requires Friend or Family trust, and all returned outputs are scrubbed through SecretRedactor. Prefer this over shell or fetch_url when interacting with capabilities owned by `{server}`.",
+        "{ended} Runs through the configured `{server}` MCP server (`{}`). A guest's turn can't use it, and all returned outputs are scrubbed through SecretRedactor. Prefer this over shell or fetch_url when interacting with capabilities owned by `{server}`.",
         tool.name
     )
 }
@@ -2994,11 +2994,8 @@ impl McpClientTools {
         cancel: &CancelToken,
         limit: Option<Duration>,
     ) -> ToolOutcome {
-        if ctx.trust < Trust::Friend {
-            return ToolOutcome::error(format!(
-                "`{}` requires Friend or Family trust; effective trust is {:?}",
-                call.name, ctx.trust
-            ));
+        if let Err(why) = ctx.needs_own(&call.name) {
+            return ToolOutcome::error(why);
         }
         self.ensure_connected();
         let found = {

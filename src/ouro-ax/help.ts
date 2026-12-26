@@ -153,7 +153,7 @@ function sharedFlagLines(cli: Cli, cmd: CommandDef, width: number = DEFAULT_WIDT
  */
 function renderCommand(cli: Cli, cmd: CommandDef, width: number = DEFAULT_WIDTH): string {
   const lines = [
-    ...(cmd.effect === "others" ? [...wrap(`${cli.headings.others}: record the reason with --${WHY_FLAG}.`, 0, 0, width), ""] : []),
+    ...(cmd.effect === "others" ? [...wrap(`${cli.headings.others}${WHY_FLAG in flagsOf(cli, cmd) ? `: record the reason with --${WHY_FLAG}` : ""}.`, 0, 0, width), ""] : []),
     ...(cmd.needs !== undefined ? [...wrap(`Needs the ${cmd.needs} switch, which only the person turns on, ${cli.switches[cmd.needs]!.how}. Refused while it is off.`, 0, 0, width), ""] : []),
     ...wrap(`${invocation(cli, cmd)}: ${cmd.summary}`, 2, 0, width),
     "",

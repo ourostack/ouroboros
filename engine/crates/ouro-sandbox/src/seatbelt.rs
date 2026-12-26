@@ -77,7 +77,10 @@ pub fn profile(
 
 pub fn prepare(spec: &SandboxSpec, cmd: &CommandSpec) -> Result<Launch, SandboxError> {
     let resolved = paths::resolve(spec)?;
-    let profile = profile(&resolved, &paths::system_read_paths(), spec.network);
+    let mut profile = profile(&resolved, &paths::system_read_paths(), spec.network);
+    if spec.plain_files {
+        profile.push_str("(deny file-write-create (vnode-type SYMLINK) (vnode-type FIFO))\n");
+    }
     let mut command = Command::new(SANDBOX_EXEC);
     command
         .arg("-p")

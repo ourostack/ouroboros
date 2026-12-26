@@ -761,7 +761,7 @@ fn all_four_schedule_tools_trust_validation_cancel_and_run_habit_now_work_end_to
     let daemon = Arc::new(Daemon::open(&root).unwrap().with_clock(clock.clone()));
     let model = Arc::new(RecordingModel::new());
 
-    // 1. Trust gates: Stranger cannot write/cancel/trigger, but can read `list_scheduled_tasks`.
+    // 1. Trust gates: Stranger cannot write/cancel/trigger, but can list its own chat's tasks.
     let mut stranger_sched = TurnRequest::new(
         "stranger-sess",
         r#"/tool schedule_task {"title":"Bad","prompt":"Nope","in_minutes":5}"#,
@@ -787,14 +787,7 @@ fn all_four_schedule_tools_trust_validation_cancel_and_run_habit_now_work_end_to
     assert!(!l_err, "{l_out}");
     let listed: Value = serde_json::from_str(&l_out).unwrap();
     assert_eq!(listed["budget"], Value::Null);
-    assert!(
-        listed["habits"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|h| h["id"] == "daily-brief"),
-        "{listed}"
-    );
+    assert!(listed["habits"].as_array().unwrap().is_empty(), "{listed}");
 
     // 2. Validation errors on `schedule_task` (multiple selectors, past timestamp, impossible cron, half target).
     for bad_call in [
@@ -906,15 +899,13 @@ fn all_four_schedule_tools_trust_validation_cancel_and_run_habit_now_work_end_to
 
     // Verify `list_scheduled_tasks` reflects the updated budget (used=1, remaining=4) & last_receipt!
     clock.advance(10);
-    daemon
-        .run_turn_arc(
-            &TurnRequest::new(
-                "friend-sess",
-                r#"/tool list_scheduled_tasks {"include_completed":false}"#,
-            ),
-            Arc::clone(&model) as Arc<dyn ModelExecutor>,
-        )
-        .unwrap();
+    let list = |input: &str| {
+        let ask = format!("/tool list_scheduled_tasks {input}");
+        let mut turn = TurnRequest::new("friend-sess", &ask);
+        turn.trust = Trust::Own;
+        daemon.run_turn_arc(&turn, model.clone()).unwrap();
+    };
+    list(r#"{"include_completed":false}"#);
     let (after_raw, after_err) = last_tool_result_for_session(&root, "friend-sess");
     assert!(!after_err, "{after_raw}");
     let after_json: Value = serde_json::from_str(&after_raw).unwrap();
@@ -925,13 +916,7 @@ fn all_four_schedule_tools_trust_validation_cancel_and_run_habit_now_work_end_to
     assert!(brief["last_outcome"].is_string(), "{brief}");
     assert!(brief.get("last_receipt").is_none(), "{brief}");
     clock.advance(10);
-    let whole = r#"/tool list_scheduled_tasks {"id":"daily-brief"}"#;
-    daemon
-        .run_turn_arc(
-            &TurnRequest::new("friend-sess", whole),
-            Arc::clone(&model) as Arc<dyn ModelExecutor>,
-        )
-        .unwrap();
+    list(r#"{"id":"daily-brief"}"#);
     let (whole, _) = last_tool_result_for_session(&root, "friend-sess");
     let whole: Value = serde_json::from_str(&whole).unwrap();
     assert_eq!(

@@ -280,7 +280,7 @@ fn call(mcp: &McpClientTools, tool: &str, text: &str) -> ToolOutcome {
         &ToolContext {
             bundle_id: "mock".into(),
             session_id: "cli:resilience".into(),
-            trust: Trust::Friend,
+            trust: Trust::Own,
             approved: false,
             subagent_depth: 0,
             action_key: None,

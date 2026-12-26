@@ -1,4 +1,4 @@
-export { AGENT_KINDS, agentKindWords, audienceLines, DEFAULT_HEADINGS, DRY_RUN_FLAG, effectAnnotations, isGateSource, namesLine, ONLY_YOU, privateResult, WHY_FLAG, WHY_PLACEHOLDER };
+export { AGENT_KINDS, agentKindWords, audienceLines, DEFAULT_HEADINGS, DRY_RUN_FLAG, effectAnnotations, isGateSource, namesLine, ONLY_YOU, privateResult, WHY_FLAG, WHY_PLACEHOLDER, whyIn };
 export type { AgentKind, Audience, Effect, EffectHeadings };
 
 // The export list comes first because the shadcn CLI drops comments before a file's
@@ -6,8 +6,8 @@ export type { AgentKind, Audience, Effect, EffectHeadings };
 
 /**
  * Effect classes: a command either touches only the person's own space ("private") or reaches other people
- * ("others"). Help groups commands under those headings, an "others" command needs `--why` and previews its
- * audience before it acts, and its result says who can see it. `readOnly` marks reads, which change nothing.
+ * ("others"). Help groups commands under those headings, an "others" command takes `--why`, a reason its
+ * receipt keeps, and previews its audience, and its result says who can see it. `readOnly` marks reads, which change nothing.
  */
 type Effect = "private" | "others";
 
@@ -29,6 +29,12 @@ const ONLY_YOU: Audience = Object.freeze({ only: true, who: "only you" });
 /** The flag an "others" command takes to record its reason. */
 const WHY_FLAG = "why";
 const WHY_PLACEHOLDER = "<reason and requester, if any>";
+
+/** The reason a call gave, for its receipt, or null when it is blank or left out. */
+const whyIn = (input: Readonly<Record<string, unknown>>): string | null => {
+  const why = input[WHY_FLAG];
+  return typeof why === "string" && why.trim() ? why : null;
+};
 
 /** The flag that previews an "others" command's effect and audience without acting. */
 const DRY_RUN_FLAG = "dry-run";

@@ -18,7 +18,7 @@ import { isGateSource } from "./xray.kit.mts";
  * agent would, and reports
  * which claims hold on which surface, with the fix where a claim does not hold. It checks from outside, never by
  * importing the interface's code. Reads run freely; what other people see is called only on paths that must refuse (a made-up
- * target, no `--why`) or that act on nothing (`--dry-run`), and only against a target that proves it is a mock.
+ * target) or that act on nothing (`--dry-run`), and only against a target that proves it is a mock.
  *
  *   node xray.ts --cli "<command>" [--http <url> --routes <manifest.json>] [--mcp "<command>"] [--tools "<command>"] [options]
  *
@@ -32,7 +32,7 @@ import { isGateSource } from "./xray.kit.mts";
  * @claim "never by importing the interface's code" registry/ouro/ax/xray.test.mts verify:testExists(registry/ouro/ax/xray.test.mts::the kit's example tool conforms, and the X-ray acts on nothing)
  * @claim "only against a target that proves it is a mock" registry/ouro/ax/xray.test.mts verify:testExists(registry/ouro/ax/xray.test.mts::without proof of a mock, nothing other people see is called, and it does not conform)
  */
-const XRAY_VERSION = "1.10.0";
+const XRAY_VERSION = "1.11.0";
 
 type Verdict = "pass" | "fail" | "skip";
 
@@ -1089,7 +1089,7 @@ async function checkCli(ctx: Context) {
   const others = commands.filter((c) => c.effect === "others");
   const fill = (word: string, value: (key: string) => string | undefined) => word.replace(/<([^>]+)>/g, (_, p: string) => (/^name$/i.test(p) ? "ax-xray" : (value(placeholderKey(`<${p}>`)) ?? BOGUS)));
   if (others.length && !ctx.safety.ok) {
-    for (const cmd of others) for (const id of ["cli.others-need-why", "cli.wrong-ref-first", "cli.others-preview", "cli.outcome", "cli.fact-before-voice", "cli.audience-named"]) rec.add(id, cmd.name, "skip", refusedNote(ctx.safety));
+    for (const cmd of others) for (const id of ["cli.wrong-ref-first", "cli.others-preview", "cli.outcome", "cli.fact-before-voice", "cli.audience-named"]) rec.add(id, cmd.name, "skip", refusedNote(ctx.safety));
   }
   for (const cmd of ctx.safety.ok ? others : []) {
     const head = cmd.words;
@@ -1108,11 +1108,8 @@ async function checkCli(ctx: Context) {
     // Every reference is made up, even where a sample exists, so the call must be refused.
     const bogus = target.map((w) => fill(w, () => undefined));
     const pre = stateBefore ? await snapshot() : null;
-    const noWhy = await call([...head, ...bogus], input);
-    const whyOk = noWhy.code !== 0 && !noWhy.timedOut && /--why\b|\bwhy\b/i.test(noWhy.stderr);
-    rec.add("cli.others-need-why", cmd.name, whyOk ? "pass" : "fail", brief(noWhy));
-    if (noWhy.code !== 0 && !noWhy.timedOut) errorChecks(`${cmd.name} (no --why)`, noWhy);
-    const wrong = await call([...head, ...bogus, "--why", WHY], input);
+    const why = [...cmd.usage, helpText[cmd.name]!].some((text) => /--why\b/.test(text)) ? ["--why", WHY] : [];
+    const wrong = await call([...head, ...bogus, ...why], input);
     const wrongOk = wrong.code !== 0 && !wrong.timedOut && teaches(wrong.stderr);
     rec.add("cli.wrong-ref-first", cmd.name, wrongOk ? "pass" : "fail", brief(wrong));
     if (wrong.code !== 0 && !wrong.timedOut) errorChecks(`${cmd.name} (wrong ref)`, wrong);
@@ -1150,8 +1147,8 @@ async function checkCli(ctx: Context) {
     }
     const real = target.map(realWord);
     const before = stateBefore ? await snapshot() : null;
-    const dry = await call([...head, ...real, "--why", WHY, "--dry-run"], input);
-    const dryJson = await call([...head, ...real, "--why", WHY, "--dry-run", "--json"], input);
+    const dry = await call([...head, ...real, ...why, "--dry-run"], input);
+    const dryJson = await call([...head, ...real, ...why, "--dry-run", "--json"], input);
     const after = stateBefore ? await snapshot() : null;
     const known = !!(before?.state && after?.state);
     const unchanged = !known || JSON.stringify(before!.state) === JSON.stringify(after!.state);
@@ -1671,19 +1668,14 @@ async function checkHttp(ctx: Context) {
   for (const probe of manifest.others ?? []) {
     const label = `${probe.route}${typeof probe.body?.["action"] === "string" ? ` (${probe.body["action"]})` : ""}`;
     if (!ctx.safety.ok) {
-      for (const id of ["http.others-need-why", "http.wrong-ref-first"]) rec.add(id, label, "skip", refusedNote(ctx.safety));
+      rec.add("http.wrong-ref-first", label, "skip", refusedNote(ctx.safety));
       continue;
     }
     const pre = stateBefore ? await snapshot() : null;
     const [method = "POST", p = ""] = probe.route.split(" ");
     const real = p.replace(/\{[^}]+\}/g, BOGUS);
     const body = JSON.parse(JSON.stringify(probe.body ?? {}).replaceAll("{ref}", BOGUS)) as Record<string, unknown>;
-    const whyField = probe.why ?? "why";
-    const noWhy = await req(method, real, body);
-    const whyOk = noWhy.status >= 400 && noWhy.status < 500 && noWhy.text.includes(whyField);
-    rec.add("http.others-need-why", label, whyOk ? "pass" : "fail", brief(method, real, noWhy));
-    if (noWhy.status >= 400) errorChecks(`${label} (no ${whyField})`, method, real, noWhy);
-    const wrong = await req(method, real, { ...body, [whyField]: WHY });
+    const wrong = await req(method, real, { ...body, [probe.why ?? "why"]: WHY });
     const error = errorOf(wrong);
     const wrongOk = wrong.status >= 400 && wrong.status < 500 && error !== null && teaches(error);
     rec.add("http.wrong-ref-first", label, wrongOk ? "pass" : "fail", brief(method, real, wrong));
