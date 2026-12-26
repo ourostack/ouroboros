@@ -41,7 +41,7 @@ export interface ToolCard {
   destructive?: true;
   idempotent?: true;
   confirm?: string;
-  /** The link to who asked that the person confirm it: the declaration's `source`, which web's X-ray reads as `ax.approvalSource`. */
+  /** The link to whose decision it is that the person confirms it: the declaration's `source`, which web's X-ray reads as `ax.approvalSource`. */
   approvalSource?: string;
 }
 

@@ -82,7 +82,7 @@ function audienceLines(a: { doing: string; done: string; where: string; as: stri
 }
 
 /**
- * Whether a gate's `source` links to who asked for it: one HTTPS address of a specific page (a decision record, an
+ * Whether a gate's `source` links to whose decision it is: one HTTPS address of a specific page (a decision record, an
  * issue, a provider's policy), not a bare host and not a sentence.
  *
  * @example isGateSource("https://github.com/acme/call/issues/12") // true
