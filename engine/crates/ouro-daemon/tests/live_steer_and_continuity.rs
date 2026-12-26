@@ -1120,7 +1120,7 @@ fn after_a_handed_train_line(steps: Vec<Vec<ModelEvent>>) -> (Vec<String>, Vec<S
                 ModelEvent::Block(ouro_core::ContentBlock::tool_use("t1", "lookup", json!({}))),
                 ModelEvent::Stop(StopReason::ToolUse),
             ],
-            Some(step) => steps[step as usize].clone(),
+            Some(step) => steps[step].clone(),
         })
     }))));
     w.sam_writes("k1", "find a table for tonight");

@@ -554,7 +554,8 @@ fn a_restart_sends_a_hand_off_no_turn_said_and_wakes_the_agent_about_one_left_ou
         if said {
             // The turn that read it answered, and what it said wasn't kept.
             let store = &rig.store;
-            store.join_turn("chat:chat-dm:k0", &journaled, 1).unwrap();
+            let now = std::time::UNIX_EPOCH.elapsed().unwrap().as_millis() as u64;
+            (store.join_turn("chat:chat-dm:k0", &journaled, now)).unwrap();
             let answer = SideEffectAttempt {
                 idempotency_key: "out:chat:chat-dm:k0:1",
                 action: "outbound",
