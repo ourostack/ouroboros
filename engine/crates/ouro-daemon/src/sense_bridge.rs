@@ -32,6 +32,7 @@ use ouro_sense_host::runner::{
 };
 use ouro_sense_host::transcribe::Whisper;
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use std::io::Write;
 #[cfg(unix)]
 use std::os::unix::net::{UnixListener as SocketListener, UnixStream as SocketStream};
