@@ -1287,6 +1287,70 @@ fn a_handed_line_the_reply_says_wakes_nobody() {
     assert!(woken.is_empty(), "{woken:?}");
 }
 
+/// The turn reads the line, does `then` and loses its model. The line is settled there and then:
+/// the agent is woken if the turn wrote something else, and it goes out as written if not. The
+/// retry still has it in its saved steps, asking to be said.
+#[test]
+fn a_retried_turn_leaves_a_line_it_was_handed_alone() {
+    let table = "There's a table at 8.";
+    let send = json!({"sense": "imessage", "conversation_id": SAM_CHAT, "text": table});
+    for (tool, input, wakes) in [("send_message", send, 1), ("lookup", json!({}), 0)] {
+        let model = ScriptedModel::new(Box::new(move |request, call| {
+            let retried = asked(request).contains("You were cut off");
+            let (id, name, input) = match call {
+                _ if retried => return Ok(says("Anything else?")),
+                0 => ("t1", "lookup", json!({})),
+                1 => ("t2", tool, input.clone()),
+                _ => return Err(ModelError::Unreachable("no network".into())),
+            };
+            Ok(vec![
+                ModelEvent::Block(ouro_core::ContentBlock::tool_use(id, name, input)),
+                ModelEvent::Stop(StopReason::ToolUse),
+            ])
+        }));
+        let clock = Arc::new(ManualClock::new(NOW));
+        let w = SenseWorld::with(Arc::new(model), clock.clone());
+        w.sam_writes("k1", "find a table for tonight");
+        w.gate.wait_reached(1);
+        let handed = Handed {
+            from: "cli",
+            text: TRAIN,
+            in_reply_to: None,
+            key: "train",
+        };
+        let relayed = (w.host).relay("imessage", SAM_CHAT, &handed, Trust::Family);
+        assert_eq!(relayed, Ok(Relayed::Handed));
+        w.gate.release();
+        assert!(w.host.wait_idle(WAIT));
+        let woken = w.daemon.arc_store().unwrap().list_scheduled_tasks();
+        assert_eq!(woken.unwrap().len(), wakes, "{tool}");
+        let began = Instant::now();
+        while !w.outbox.sent().iter().any(|(_, t)| t == "Anything else?") {
+            assert!(began.elapsed() < WAIT, "{tool}: no retry");
+            clock.advance(60_000);
+            w.host.poll_outage_replays();
+            assert!(w.host.wait_idle(WAIT));
+        }
+        let retry = w.model.requests().pop().unwrap();
+        let read = serde_json::to_string(&retry).unwrap();
+        assert!(read.contains(TRAIN), "{tool}: {read}");
+        let ask = asked(&retry);
+        assert!(ask.contains("Leave it out"), "{tool}: {ask}");
+        let first = if wakes == 1 { table } else { TRAIN };
+        let got: Vec<String> = w.outbox.sent().into_iter().map(|(_, text)| text).collect();
+        assert_eq!(got, [first, "Anything else?"], "{tool}");
+    }
+}
+
+/// What the newest message of `request` says.
+fn asked(request: &ouro_core::ModelRequest) -> String {
+    request
+        .messages
+        .last()
+        .map(Message::text)
+        .unwrap_or_default()
+}
+
 /// The turn that judges a left-out line is trusted as much as the session that wrote it, and only
 /// Family is shown what the person was told.
 #[test]
@@ -1302,8 +1366,13 @@ fn a_left_out_line_comes_back_with_its_writers_trust() {
         };
         let told = (chat.runner).left_out("imessage", SAM_CHAT, &handed, trust, &[table.into()]);
         assert_eq!(told, Ok(()));
+        // A restart between the wake-up and settling the line tells it again.
+        let again = (chat.runner).left_out("imessage", SAM_CHAT, &handed, trust, &[]);
+        assert_eq!(again, Ok(()));
         let woken = (chat.daemon.arc_store().unwrap()).list_scheduled_tasks();
-        let woken = woken.unwrap().pop().unwrap();
+        let [woken] = &woken.unwrap()[..] else {
+            panic!("one wake-up expected");
+        };
         assert_eq!(woken.trust.as_deref(), Some(trust.as_str()));
         assert!(woken.prompt.contains(TRAIN), "{woken:?}");
         assert_eq!(woken.prompt.contains(table), shown, "{woken:?}");

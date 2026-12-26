@@ -371,6 +371,27 @@ fn a_hand_off_the_turn_leaves_out_wakes_the_agent() {
     }
 }
 
+/// Its words turning up in what the turn wrote doesn't always mean that they were said.
+#[test]
+fn a_hand_off_is_said_only_by_its_own_words() {
+    let cases = [
+        ("Yes", "yes, still looking", false),
+        ("Yes", "**Yes.**", true),
+        ("it's -5 out", "Careful, it's 5 out!", false),
+        ("it's -5 out", "Careful, it\u{2019}s **-5** out!", true),
+        ("lunch is at 1.30", "Lunch is at 1:30.", false),
+        ("lunch is at 1.30", "See you: _lunch is at 1.30_, ok?", true),
+    ];
+    for (text, reply, said) in cases {
+        let chat = Chat::running(true, Box::new(|_, _| TurnReply::Text(reply.into())));
+        assert_eq!(relay(&chat.rig, text, "h9"), Relayed::Handed, "{reply}");
+        let runner = chat.runner.clone();
+        chat.end();
+        let woken = runner.left_out.lock().unwrap();
+        assert_eq!(woken.is_empty(), said, "{text} in {reply}: {woken:?}");
+    }
+}
+
 #[test]
 fn a_less_trusted_senders_words_stay_out_of_the_turn_and_follow_it() {
     let chat = Chat::running(
