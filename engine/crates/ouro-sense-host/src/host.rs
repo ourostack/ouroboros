@@ -1239,8 +1239,8 @@ impl Host {
 
     /// Hands a message to the turn running in a chat instead of sending it past that turn (see
     /// [`relay`]). The session it comes from is trusted at `trust`. With no turn there, or from
-    /// the chat's own session or its side turn, answers [`Relayed::NoRunningTurn`] having journaled nothing, and
-    /// the caller sends it. Refused while outbound messaging is paused.
+    /// the chat's own session or its side turn, answers [`Relayed::NoRunningTurn`] having
+    /// journaled nothing, and the caller sends it. Refused while outbound messaging is paused.
     pub fn relay(
         &self,
         sense_id: &str,

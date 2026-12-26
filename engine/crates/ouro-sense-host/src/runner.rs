@@ -238,11 +238,6 @@ pub struct FrictionNote {
     pub evidence: String,
 }
 
-/// Runs a turn for the host. The host steers and cancels a running turn through the
-/// [`CancelToken`] it passes (`TurnRequest::cancel`, or `cancel` on resume): a runner that hands
-/// that token to the turn loop gets live steering and barge-in with nothing more to do. Guidance
-/// still queued on the token when the runner returns is the host's to settle; a runner leaves it
-/// there.
 /// The busy turn that [`TurnRunner::run_beside`] answers for.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Beside {
@@ -253,6 +248,11 @@ pub struct Beside {
     pub takes: bool,
 }
 
+/// Runs a turn for the host. The host steers and cancels a running turn through the
+/// [`CancelToken`] it passes (`TurnRequest::cancel`, or `cancel` on resume): a runner that hands
+/// that token to the turn loop gets live steering and barge-in with nothing more to do. Guidance
+/// still queued on the token when the runner returns is the host's to settle; a runner leaves it
+/// there.
 pub trait TurnRunner: Send + Sync {
     /// Waits for the old Windows foreground tree before taking another attempt.
     /// False only when the server is shutting down.

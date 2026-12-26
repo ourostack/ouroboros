@@ -3670,12 +3670,16 @@ def scenario_n(ctx: Context) -> ScenarioResult:
     note = "The van comes at 15:40."
     answer = "The van comes at 15:40. The photos are still copying."
     last = "The photo archive is copied."
-    side = "You are answering beside yourself."
+    first = "Copying them now."
+    side = when_user_says("You are answering beside yourself.")
     with World("N", ctx) as w:
         (w.bundle / "notes").mkdir(exist_ok=True)
         (w.bundle / "notes" / "van.md").write_text(note + "\n")
         copied = w.root / "copied"
-        w.model.add_rule("side", when_user_says(side), Reply(
+        # Forty-five seconds in, they have heard nothing about the photos either.
+        w.model.add_rule("side", lambda q: side(q) and second not in q.final_text(),
+                         Reply(text=first))
+        w.model.add_rule("side-van", side, Reply(
             tool_name="read_file", tool_args={"path": "notes/van.md"}))
         w.model.add_rule("noted", when_tool_returns(note), Reply(text=answer))
         w.model.add_rule("ask", when_user_ends_with(ask), Reply(
@@ -3697,9 +3701,10 @@ def scenario_n(ctx: Context) -> ScenarioResult:
         done = wait_until(lambda: w.bb.agent_bubbles_with(last), 45)
         time.sleep(GRACE_SECONDS)
         bubbles = [b.text for b in w.bb.agent_bubbles_after("li-n-2")]
+        everything = [b.text for b in w.bb.agent_bubbles_after("li-n-1")]
         told = [q for q in w.model.requests_where(lambda q: q.rule == "copied")
                 if any(answer in text for text in q.all_texts())]
-        r.metrics.update({"seconds_to_first_word": seconds, "person_sees": bubbles,
+        r.metrics.update({"seconds_to_first_word": seconds, "person_sees": everything,
                           "model_calls": [q.rule for q in w.model.requests_where(lambda _: True)]})
         r.check("the_tool_was_still_running", asked and busy not in (None, "completed"),
                 f"the first turn was {busy!r} when the second message had been answered or given up")
@@ -3708,8 +3713,8 @@ def scenario_n(ctx: Context) -> ScenarioResult:
         r.check("the_word_is_true", bubbles[:1] == [answer], f"they saw {bubbles!r}")
         r.check("the_busy_turn_is_told", told, "the first turn read what was said meanwhile"
                 if told else "the first turn never saw what was said meanwhile")
-        r.check("each_thing_is_said_once", done and bubbles == [answer, last],
-                f"they saw {bubbles!r}")
+        r.check("each_thing_is_said_once", done and everything == [first, answer, last],
+                f"they saw {everything!r}")
     return r
 
 

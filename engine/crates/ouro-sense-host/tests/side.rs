@@ -228,7 +228,7 @@ fn there_is_one_side_strand_per_chat() {
     chat.pass(46);
     let asked = chat.side(2);
     assert!(asked.contains("or umbrellas?"), "{asked}");
-    assert!(!asked.contains("raining"), "{asked}");
+    assert!(!wrote(&asked).contains("raining"), "{asked}");
     chat.beside.release();
     chat.end(&gate);
 }
