@@ -4,7 +4,7 @@
 
 use crate::common::*;
 use ouro_arc::{ArcStore, InboundEvent, SideEffectAttempt, TurnStatus};
-use ouro_core::exec::{ManualClock, Trust};
+use ouro_core::exec::{Clock, ManualClock, SystemClock, Trust};
 use ouro_core::telemetry::MemorySink;
 use ouro_sense_host::config::{SenseBinding, TransportBinding};
 use ouro_sense_host::friends::StaticFriends;
@@ -131,6 +131,10 @@ struct Chat {
 
 impl Chat {
     fn running(reads: bool, then: Then) -> Self {
+        Self::on(Arc::new(SystemClock), reads, then)
+    }
+
+    fn on(clock: Arc<dyn Clock>, reads: bool, then: Then) -> Self {
         let hold = Arc::new(Hold::default());
         let asked = Arc::new(Mutex::new(Vec::new()));
         let seen = Arc::new(std::sync::OnceLock::<std::sync::Weak<Rig>>::new());
@@ -149,7 +153,7 @@ impl Chat {
             };
             then(&r.get().unwrap().upgrade().unwrap(), &read)
         };
-        let rig = Arc::new(rig_with(FnRunner::new(run), |_| {}));
+        let rig = Arc::new(rig_on(clock, FnRunner::new(run), |_| {}));
         assert!(seen.set(Arc::downgrade(&rig)).is_ok());
         let (client, rec) = chat_with_alice(&rig);
         client.send_inbound(&dm("k2", "is it done?")).unwrap();
@@ -352,6 +356,34 @@ fn a_hand_off_someone_else_said_meanwhile_is_not_sent_again() {
     let host = &chat.rig.host;
     host.send_proactive("chat", "c1", LINK, "h13b").unwrap();
     assert_eq!(chat.end(), [LINK, "done"]);
+}
+
+/// However long the step took, and whether the turn then rests or goes on.
+#[test]
+fn a_hand_off_whose_words_went_meanwhile_is_not_called_unseen() {
+    for (minutes, replies) in [(1, true), (9, false), (11, false)] {
+        let clock = Arc::new(ManualClock::new(1_800_000_000_000));
+        let seen = Arc::new(Mutex::new(String::new()));
+        let reads = seen.clone();
+        let then: Then = Box::new(move |_, read| {
+            *reads.lock().unwrap() = read.join("\n");
+            match replies {
+                true => TurnReply::Text("done".into()),
+                false => TurnReply::Silent,
+            }
+        });
+        let chat = Chat::on(clock.clone(), true, then);
+        assert_eq!(relay(&chat.rig, LINK, "h14"), Relayed::Handed);
+        clock.advance(1_000);
+        let host = &chat.rig.host;
+        host.send_proactive("chat", "c1", LINK, "h14b").unwrap();
+        clock.advance(minutes * 60_000);
+        let sent = chat.end();
+        assert_eq!(sent.iter().filter(|text| *text == LINK).count(), 1);
+        let seen = seen.lock().unwrap();
+        assert!(!seen.contains("hasn't seen it"), "{minutes}: {seen}");
+        assert!(seen.contains("they have it"), "{minutes}: {seen}");
+    }
 }
 
 #[test]
