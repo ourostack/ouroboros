@@ -109,6 +109,8 @@ fn bundle(dir: &Path) -> PathBuf {
 struct Outbox {
     sent: Mutex<Vec<(String, String)>>,
     reactions: Mutex<Vec<ReactionParams>>,
+    /// Each send's files, as `(name, bytes at the sense)`.
+    files: Mutex<Vec<Vec<(String, u64)>>>,
     arrived: Condvar,
 }
 
@@ -143,6 +145,12 @@ impl SenseHandler for Outbox {
 
     fn outbound(&self, params: OutboundParams) -> Result<DeliveryReceipt, RpcError> {
         let mut sent = self.sent.lock().unwrap();
+        println!("SENSE GOT {}: {}", sent.len() + 1, serde_json::to_string(&params).unwrap());
+        self.files.lock().unwrap().push(
+            (params.attachments.iter())
+                .map(|a| (a.name.clone().unwrap_or_default(), a.bytes))
+                .collect(),
+        );
         sent.push((params.conversation_id, params.text));
         let external_message_id = format!("imsg-{}", sent.len());
         self.arrived.notify_all();
@@ -246,6 +254,12 @@ impl ModelExecutor for SeeingModel {
     }
 }
 
+/// The step the stuck chat's turn is inside.
+static LONG_STEP: (Mutex<Hold>, Condvar) = (
+    Mutex::new(Hold { waiting: false, released: false }),
+    Condvar::new(),
+);
+
 /// Books a table, once a person approved it.
 struct Book;
 
@@ -254,10 +268,22 @@ impl ToolExecutor for Book {
         vec![
             ToolDescriptor::new("book", "Book a table.", json!({"type": "object"}))
                 .with_effect(Effect::Consequential, true),
+            ToolDescriptor::new("long_step", "Take a long time.", json!({"type": "object"})),
         ]
     }
 
-    fn execute(&self, _: &ToolCall, ctx: &ToolContext) -> ToolOutcome {
+    fn execute(&self, call: &ToolCall, ctx: &ToolContext) -> ToolOutcome {
+        if call.name == "long_step" {
+            let mut hold = LONG_STEP.0.lock().unwrap();
+            hold.waiting = true;
+            LONG_STEP.1.notify_all();
+            let (hold, waited) = (LONG_STEP.1)
+                .wait_timeout_while(hold, Duration::from_secs(60), |h| !h.released)
+                .unwrap();
+            drop(hold);
+            assert!(!waited.timed_out(), "nobody let the step end");
+            return ToolOutcome::ok("the long step is over");
+        }
         assert!(ctx.approved);
         ToolOutcome::ok("booked")
     }
@@ -1840,4 +1866,67 @@ fn a_peer_that_changed_its_key_keeps_its_chat_and_its_old_address() {
         .map(|with| json!(with)["name"].clone())
         .collect();
     assert_eq!(names, ["Biscuit", "Biscuit"]);
+}
+
+/// What reaches a person while their chat's turn is stuck inside one tool step, when another
+/// Family session writes there: a text with a small picture, and the same without one.
+#[test]
+fn a_picture_and_text_against_a_text_alone_while_the_turn_is_inside_one_step() {
+    let world = World::new();
+    let chat = "chat-20";
+    world.deliver_from(FAMILY_PHONE, chat, "/tool long_step {}");
+    {
+        let hold = LONG_STEP.0.lock().unwrap();
+        let (_hold, waited) = (LONG_STEP.1)
+            .wait_timeout_while(hold, WAIT, |h| !h.waiting)
+            .unwrap();
+        assert!(!waited.timed_out(), "the turn never started its step");
+    }
+    let asked = world.model.requests.lock().unwrap().len();
+    let picture = world.root.join("dot.png");
+    std::fs::write(&picture, b"\x89PNG\r\n\x1a\ndot").unwrap();
+    let send = |session: &str, call: Value| -> Value {
+        let mut req = TurnRequest::new(session, &format!("/tool send_message {call}"));
+        req.trust = Trust::Family;
+        req.inbound_key = Some(world.next_key("turn"));
+        let model: Arc<dyn ModelExecutor> = world.model.clone();
+        let began = std::time::Instant::now();
+        let report = world.daemon.run_turn_arc(&req, model).unwrap();
+        println!("SENDER {session}, {} ms: {}", began.elapsed().as_millis(), report.text);
+        serde_json::from_str(report.text.strip_prefix("synthetic: tool result: ").unwrap()).unwrap()
+    };
+
+    // The comparison goes first, so nothing about the picture can have held it back.
+    let alone = "Words alone: your train is at 9.";
+    let plain = send("mcp:friend-ari:worker-1", json!({"sense": "imessage", "conversation_id": chat, "text": alone}));
+    std::thread::sleep(Duration::from_secs(3));
+    println!("HELD, 3 s after the text alone: the sense has {:?}", world.outbox.sent());
+    let plain_waits = world.outbox.sent().is_empty();
+
+    let beside = "With a picture: it leaves from platform 2.";
+    let pictured = send("mcp:friend-ari:worker-2", json!({"sense": "imessage", "conversation_id": chat, "text": beside, "attachments": [{"path": picture}]}));
+    let held = !LONG_STEP.0.lock().unwrap().released;
+    let while_held = world.outbox.sent();
+    println!("HELD={held}: the sense has {while_held:?}, files {:?}", world.outbox.files.lock().unwrap());
+    assert_eq!(asked + 4, world.model.requests.lock().unwrap().len(), "only the two senders asked the model");
+
+    LONG_STEP.0.lock().unwrap().released = true;
+    LONG_STEP.1.notify_all();
+    assert!(world.daemon.sense_host().unwrap().wait_idle(WAIT));
+    let after = world.outbox.sent();
+    println!("AFTER THE TURN: the sense has {after:?}");
+    let requests = world.model.requests.lock().unwrap();
+    let next = &requests[asked + 4];
+    let added = next.messages.last().unwrap();
+    println!("THE TURN'S NEXT STEP READS: {}", serde_json::to_string(added).unwrap());
+    println!("CHAT HISTORY RECORDS: {:?}", world.records(&format!("imessage:{chat}")));
+
+    assert!(plain_waits && plain["handed"] == true, "the text alone waits: {plain}");
+    assert_eq!(while_held, [(chat.to_string(), beside.to_string())]);
+    assert!(held && pictured["delivered"] == true, "{pictured}");
+    assert_eq!(world.outbox.files.lock().unwrap()[0].len(), 1);
+    let told = serde_json::to_string(added).unwrap();
+    assert!(told.contains("the long step is over"), "{told}");
+    assert!(told.contains(beside), "the turn wasn't told of the picture and its text: {told}");
+    assert!(told.contains(alone), "the turn wasn't handed the text alone: {told}");
 }
