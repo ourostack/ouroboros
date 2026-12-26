@@ -1,5 +1,5 @@
 use ouro_arc::ArcStore;
-use ouro_core::exec::{CancelToken, SystemClock, Trust};
+use ouro_core::exec::{CancelToken, Clock, SystemClock, Trust};
 use ouro_core::telemetry::MemorySink;
 use ouro_sense_host::config::{HostConfig, SenseBinding, TransportBinding};
 use ouro_sense_host::friends::{ExternalId, FriendRecord, StaticFriends};
@@ -8,7 +8,7 @@ use ouro_sense_host::media::MediaPolicy;
 use ouro_sense_host::runner::{ApprovalDecision, FrictionNote, TurnReply, TurnRequest, TurnRunner};
 use ouro_sense_sdk::transport::{Connection, duplex};
 use ouro_sense_sdk::*;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 /// How long a test waits for the host before failing. It returns as soon as the condition
@@ -95,6 +95,40 @@ pub fn wait_for(what: &str, cond: impl Fn() -> bool) {
         std::thread::sleep(Duration::from_millis(10));
     }
     panic!("timed out waiting for {what}");
+}
+
+/// Parks each caller until the test lets it go, in arrival order, so a test can act while a
+/// turn is provably in the middle of running.
+#[derive(Default)]
+pub struct Gate {
+    /// Arrivals so far, and how many of them the test has let go.
+    state: Mutex<(usize, usize)>,
+    cv: Condvar,
+}
+
+impl Gate {
+    pub fn pass(&self) {
+        let mut state = self.state.lock().unwrap();
+        state.0 += 1;
+        let me = state.0;
+        self.cv.notify_all();
+        let (_state, wait) = self.cv.wait_timeout_while(state, T, |s| s.1 < me).unwrap();
+        assert!(!wait.timed_out(), "arrival {me} was never let go");
+    }
+
+    pub fn wait_reached(&self, n: usize) {
+        let state = self.state.lock().unwrap();
+        let (_state, wait) = self.cv.wait_timeout_while(state, T, |s| s.0 < n).unwrap();
+        assert!(
+            !wait.timed_out(),
+            "fewer than {n} arrivals reached the gate"
+        );
+    }
+
+    pub fn release(&self) {
+        self.state.lock().unwrap().1 += 1;
+        self.cv.notify_all();
+    }
 }
 
 pub fn friend(id: &str, trust: Trust, transport: &str, ext: &str) -> FriendRecord {
@@ -186,14 +220,25 @@ pub fn rig_with_friends(
 ) -> Rig {
     let dir = tempfile::tempdir().unwrap();
     std::fs::create_dir_all(dir.path().join("staging")).unwrap();
-    rig_in(dir, runner, tweak, friends)
+    rig_in(dir, runner, tweak, friends, Arc::new(SystemClock))
+}
+
+/// [`rig_with`], on the test's own `clock`.
+pub fn rig_on(
+    clock: Arc<dyn Clock>,
+    runner: Arc<dyn TurnRunner>,
+    tweak: impl FnOnce(&mut HostConfig),
+) -> Rig {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(dir.path().join("staging")).unwrap();
+    rig_in(dir, runner, tweak, friends(), clock)
 }
 
 /// A new host on `rig`'s bundle, as after a restart: the store is opened again from disk.
 pub fn reopen(rig: Rig, runner: Arc<dyn TurnRunner>) -> Rig {
     let Rig { dir, host, .. } = rig;
     drop(host);
-    rig_in(dir, runner, |_| {}, friends())
+    rig_in(dir, runner, |_| {}, friends(), Arc::new(SystemClock))
 }
 
 fn rig_in(
@@ -201,6 +246,7 @@ fn rig_in(
     runner: Arc<dyn TurnRunner>,
     tweak: impl FnOnce(&mut HostConfig),
     friends: Vec<FriendRecord>,
+    clock: Arc<dyn Clock>,
 ) -> Rig {
     let store = ArcStore::open_bundle(dir.path()).unwrap();
     let mut cfg = config(dir.path());
@@ -212,7 +258,7 @@ fn rig_in(
         store: store.clone(),
         friends: Arc::new(friends),
         runner,
-        clock: Arc::new(SystemClock),
+        clock,
         telemetry: sink.clone(),
     });
     Rig {

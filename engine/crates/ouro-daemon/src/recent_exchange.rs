@@ -54,6 +54,16 @@ pub fn recent_exchange(daemon: &Daemon, session: &str, now_ms: u64) -> String {
     daemon.redactor().redact(&text)
 }
 
+/// The tool the turn running in `session` called last, redacted. Calls are saved before they run.
+pub(crate) fn last_tool(daemon: &Daemon, session: &str) -> Option<String> {
+    let arc = daemon.arc_store().ok()?;
+    let history = chat_history(&arc, daemon.bundle().root(), session).ok()?;
+    let turn = &history[crate::resume::opened(&history)..];
+    let (_, tool, input) = turn.iter().rev().find_map(|m| m.tool_uses().pop())?;
+    let input: String = input.to_string().chars().take(RECENT_TEXT_CHARS).collect();
+    Some(daemon.redactor().redact(&format!("{tool} {input}")))
+}
+
 /// The chat's stored history, read without changing anything: the SQLite copy when there is
 /// one (a legacy copy is at worst a little behind), otherwise the on-disk mirror.
 fn chat_history(arc: &ArcStore, bundle_root: &Path, session: &str) -> Result<Vec<Message>, String> {

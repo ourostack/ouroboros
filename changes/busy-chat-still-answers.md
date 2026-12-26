@@ -1,0 +1,3 @@
+When you write while the agent is busy or stuck in your chat, you now hear something true within about a minute. If nothing has reached you 45 seconds after your last message, a second turn answers beside the busy one from what it knows and can look up. The busy turn is told what was said, and neither starts work the other has. It waits while you're still writing, says nothing in a group unless you wrote to the agent, and stays quiet while the model itself is down.
+
+A message another session hands to a busy chat is no longer described to that turn as unseen once the same words have reached the person, so they aren't sent twice.
