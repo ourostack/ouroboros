@@ -6012,6 +6012,12 @@ impl Host {
         let (sent, now) = (params.sent_at, self.now());
         let waited = (sent > 0 && !relay::is_relay(&params.transport_meta))
             .then(|| format!("[Sent {}]", owed::ago(now, sent)));
+        let back = t.payload["side_turn"].as_str();
+        let back = back.map(|side| self.handed_back(&params, side));
+        let waited = match (back, waited) {
+            (Some(back), Some(waited)) => Some(format!("{back}\n{waited}")),
+            (back, waited) => back.or(waited),
+        };
         let steer = joins.then(|| self.steer_guidance(&params)).flatten();
         let steer = steer.map(|words| match &waited {
             Some(waited) => format!("{waited}\n{words}"),
@@ -6050,6 +6056,11 @@ impl Host {
                 Level::Info,
                 &[("key", json!(job.key))],
             );
+            return false;
+        }
+        // One a side turn took goes on under the key it comes in again with, if it has to.
+        if let Ok(Some(_)) = self.inner.store.turn_attempt(&side::back_key(&job.key)) {
+            let _ = self.inner.store.complete_turn(&job.key);
             return false;
         }
         // A message that joined a turn was answered by that turn's answer.

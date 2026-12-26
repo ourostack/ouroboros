@@ -4,6 +4,7 @@
 //! agent. There is one per chat, and the busy turn is told what it said.
 
 use crate::common::*;
+use ouro_arc::InboundEvent;
 use ouro_core::exec::ManualClock;
 use ouro_sense_host::runner::{TurnReply, TurnRequest};
 use ouro_sense_sdk::{Capabilities, InboundParams, RpcError, SenseClient, code};
@@ -521,7 +522,10 @@ fn a_side_strand_that_fails_leaves_the_message_to_the_busy_turn() {
     gate.release();
     assert!(rig.host.wait_idle(T));
     let read = read.lock().unwrap().join("\n");
-    assert!(read.contains("so what it took is yours"), "{read}");
+    assert!(
+        read.contains("didn't finish it, so it's yours now"),
+        "{read}"
+    );
     assert!(rec.texts().is_empty());
     client.shutdown();
 }
@@ -613,6 +617,44 @@ fn a_side_answer_that_may_have_arrived_is_not_called_unsaid() {
         read.contains("\"side: 1\", which may have arrived"),
         "{read}"
     );
+}
+
+/// The daemon stops while a side turn is on a message: the next start answers it once, and that
+/// turn knows it can't tell what the side turn did.
+#[test]
+fn a_restart_answers_what_a_side_turn_had_taken_once() {
+    let asked = Arc::new(Mutex::new(Vec::new()));
+    let heard = asked.clone();
+    let rig = rig(FnRunner::new(move |req, _| {
+        heard.lock().unwrap().push(req.text.clone());
+        TurnReply::Text("At two.".into())
+    }));
+    let said = inbound("chat-dm", "c1", "alice-ext", "k2", "what time's the van?");
+    let own = "chat:chat-dm:k2";
+    for (key, side_turn) in [
+        (own.to_string(), Value::Null),
+        (format!("back:{own}"), json!(format!("side:{own}"))),
+    ] {
+        let payload = json!({
+            "sense_id": "chat", "key": key, "params": said, "bound_approval": null,
+            "side_turn": side_turn,
+        });
+        let event = InboundEvent {
+            transport: "chat-dm",
+            idempotency_key: &key,
+            payload: &payload,
+        };
+        rig.store.record_inbound(&event, 1).unwrap();
+    }
+    let (client, rec) = connect(&rig.host, "chat", "tok-chat", typing());
+    assert!(client.wait_connected(T));
+    wait_for("an answer", || !rec.texts().is_empty());
+    assert!(rig.host.wait_idle(T));
+    assert_eq!(rec.texts(), ["At two."]);
+    let asked = asked.lock().unwrap().join("\n");
+    assert!(asked.contains("What it did can't be known"), "{asked}");
+    assert_eq!(asked.matches("what time's the van?").count(), 1, "{asked}");
+    client.shutdown();
 }
 
 /// How each side turn that is over ended.

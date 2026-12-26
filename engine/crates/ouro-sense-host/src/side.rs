@@ -11,6 +11,10 @@
 //! turn has read stays its own, and the side turn can only look things up and say how it stands.
 //! What it hasn't read is marked as taken before the side turn starts, and the side turn may do
 //! something small.
+//!
+//! What a side turn took and didn't finish comes in again as a message of its own ([`BACK`]), with
+//! what that turn wrote and did: the running turn reads it, or it starts one. It is journaled
+//! before the side turn starts, so a restart brings it in too.
 
 use super::*;
 use crate::runner::{Beside, SILENT_REPLY};
@@ -33,7 +37,16 @@ const LOOK_EVERY: Duration = Duration::from_secs(1);
 
 /// Added to a message the busy turn hasn't read when a side turn takes it.
 const TAKEN: &str = "[Your side turn is on this one, because you were busy. What it says to them \
-     shows up here, so don't start the same work; if nothing shows up, it's yours.]";
+     shows up here, so leave it be: if that turn doesn't finish, this comes to you again with what \
+     it did.]";
+
+/// Starts the journal key of a message a side turn took, followed by the message's own.
+const BACK: &str = "back:";
+
+/// The journal key a message comes in again under when the side turn that took it doesn't finish.
+pub(super) fn back_key(key: &str) -> String {
+    format!("{BACK}{key}")
+}
 
 /// The session a chat's side turns run in.
 pub(super) fn session(ck: &str) -> String {
@@ -71,8 +84,8 @@ struct Errand {
     jobs: Vec<Job>,
     /// When the first came.
     since_ms: u64,
-    /// Whether the busy turn has read none of them, so what they ask is the side turn's to do.
-    takes: bool,
+    /// How many of them, from the first, the busy turn hadn't read, so they are marked as taken.
+    taken: usize,
     /// The busy turn's session, and what it runs on.
     chat: String,
     /// How long it has run, and how long since anything in it moved.
@@ -80,6 +93,18 @@ struct Errand {
     still_ms: u64,
     /// The message it opened with, when that isn't one of `jobs`.
     asked: Option<String>,
+}
+
+impl Errand {
+    /// Whether the busy turn has read none of them, so what they ask is the side turn's to do.
+    fn takes(&self) -> bool {
+        self.taken == self.jobs.len()
+    }
+
+    /// The key of the side turn, and of the message it sends.
+    fn key(&self) -> String {
+        format!("side:{}", self.jobs[0].key)
+    }
 }
 
 impl Job {
@@ -131,7 +156,7 @@ impl Conv {
             });
         self.unheard.waiting = others;
         let jobs: Vec<Job> = jobs.into_iter().map(|(_, job)| job).collect();
-        let takes = jobs.iter().all(|job| self.take(&job.key));
+        let taken = jobs.iter().take_while(|job| self.take(&job.key)).count();
         let busy = self.snapshot(now_ms);
         let opening = &self.turn.opening;
         let asked = (jobs.iter().all(|job| job.key != opening.key))
@@ -140,7 +165,7 @@ impl Conv {
         Some(Errand {
             jobs,
             since_ms,
-            takes,
+            taken,
             chat: busy.session_id,
             ran_ms: now_ms.saturating_sub(busy.started_ms),
             still_ms: busy.still_ms,
@@ -189,6 +214,8 @@ impl Host {
         typed
             && (job.said().is_some() || !job.files.is_empty())
             && !(answers_card || job.is_handed() || owed::is_owed_replay(&job.key))
+            // A side turn has tried it: the turn that has it now sees it through.
+            && !job.key.starts_with(BACK)
             && !(job.is_late_file() || job.is_control() || job.is_bare_reaction())
             && self.reply_to(job, &session_of(ck, p)).is_some()
             && (!identity::is_group(&p.transport, &p.transport_meta) || self.is_for_me(p))
@@ -283,6 +310,7 @@ impl Host {
         }
         self.inner.queued.fetch_add(1, Ordering::SeqCst);
         let errand = self.on_conv(ck, |conv| conv.errand(ck, now)).flatten();
+        errand.iter().for_each(|errand| self.keep_back(errand));
         let (host, ck) = (self.clone(), ck.to_string());
         std::thread::spawn(move || {
             if let Some(errand) = errand {
@@ -321,11 +349,11 @@ impl Host {
             group: self.group_of(first),
             reply_to: to.clone(),
             clean_context: true,
-            inbound_key: None,
+            inbound_key: Some(errand.key()),
         };
         let beside = Beside {
             chat: errand.chat.clone(),
-            takes: errand.takes,
+            takes: errand.takes(),
         };
         let text = match self.inner.runner.run_beside(&request, &beside) {
             TurnReply::Text(text) => text,
@@ -334,24 +362,116 @@ impl Host {
             _ => return "failed",
         };
         // The busy turn had these too, and has spoken: a second answer would only repeat it.
-        if !errand.takes && self.reached(p, began).is_some() {
+        if !errand.takes() && self.reached(p, began).is_some() {
             return "overtaken";
         }
         let handed = Handed {
             from: side,
             text: &text,
             in_reply_to: to.as_ref().and_then(|to| to.in_reply_to.as_deref()),
-            key: &format!("side:{}", first.key),
+            key: &errand.key(),
         };
         let runner = &self.inner.runner;
         match runner.send_handed(self, &first.sense_id, &p.conversation_id, &handed) {
             Ok(()) => "said",
+            // It arrived, and only its record failed.
+            Err(_) if self.side_words(&errand.key()).is_some_and(|(at, _)| at) => "said",
             Err(_) => "not delivered",
         }
     }
 
-    /// Counts the side turn, and starts the clock again for what came while it ran: its words
-    /// answered none of that.
+    /// Journals what `errand` took, to come in again unless its side turn finishes. Active until
+    /// then, so a sense that reconnects leaves it alone.
+    fn keep_back(&self, errand: &Errand) {
+        for job in &errand.jobs[..errand.taken] {
+            let key = back_key(&job.key);
+            let payload = json!({
+                "sense_id": job.sense_id,
+                "key": key,
+                "params": job.params,
+                "bound_approval": Option::<InboundApprovalBinding>::None,
+                "side_turn": errand.key(),
+            });
+            let event = InboundEvent {
+                transport: &job.params.transport,
+                idempotency_key: &key,
+                payload: &payload,
+            };
+            lock(&self.inner.active_keys).insert(key.clone());
+            if let Err(e) = self.inner.store.record_inbound(&event, self.now()) {
+                self.alert("side_turn_unrecorded", &key, &e.to_string());
+            }
+        }
+    }
+
+    /// Brings `job`, which a side turn took and didn't finish, in again: the running turn reads
+    /// it, or it starts one.
+    fn give_again(&self, job: &Job, side_turn: &str) {
+        let key = back_key(&job.key);
+        let turn = ReplayTurn {
+            inbound_key: key.clone(),
+            transport: job.params.transport.clone(),
+            payload: json!({"params": job.params, "bound_approval": null, "side_turn": side_turn}),
+            attempts: 0,
+            last_started_ms: None,
+            last_error: None,
+            machine_id: None,
+        };
+        let again = self.replay_job(&job.sense_id, turn);
+        lock(&self.inner.active_keys).remove(&key);
+        // A host that is closing leaves it to the next start.
+        if let Some(mut again) = again.filter(|_| !self.inner.closed.load(Ordering::SeqCst)) {
+            // Several come in together, as they did the first time.
+            again.burst = Some(String::new());
+            self.start(again);
+        }
+    }
+
+    /// What the side turn `key` sent the chat, and whether it is known to have arrived. `None`
+    /// when nothing went out.
+    fn side_words(&self, key: &str) -> Option<(bool, String)> {
+        let (sent, stored) = self.inner.store.get_side_effect_and_payload(key).ok()?;
+        let sent = sent.filter(|sent| sent.status != SideEffectStatus::Cleared)?;
+        let text = stored?.payload["text"].as_str()?.to_string();
+        Some((sent.receipt.is_some(), text))
+    }
+
+    /// What the side turn `key` wrote to the chat, for a turn that may otherwise say it again.
+    fn side_wrote(&self, key: &str) -> Option<String> {
+        let (arrived, text) = self.side_words(key)?;
+        let text = clip(&text, RECOVERY_SEND_CHARS);
+        Some(match arrived {
+            true => format!("It told them \"{text}\"."),
+            false => format!(
+                "It wrote \"{text}\", which may have arrived: look in the chat first, and say it \
+                 again only if you know it didn't."
+            ),
+        })
+    }
+
+    /// What a turn is told of a message of `p`'s chat that the side turn `key` took and didn't
+    /// finish.
+    pub(super) fn handed_back(&self, p: &InboundParams, key: &str) -> String {
+        let side = session(&conv_key(&p.transport, &p.conversation_id));
+        let did = match self.inner.runner.did_beside(&side, key) {
+            Some(calls) if calls.is_empty() => "It called no tools.".into(),
+            Some(calls) => format!(
+                "It made these calls, which may have taken effect, so check before you do any of \
+                 it again: {}.",
+                calls.join("; ")
+            ),
+            None => "What it did can't be known, so check before you do what this asks.".into(),
+        };
+        let wrote = self.side_wrote(key).map(|wrote| format!(" {wrote}"));
+        format!(
+            "[Your side turn took this one while you were busy, and didn't finish it, so it's \
+             yours now.{} {did}]",
+            wrote.unwrap_or_default()
+        )
+    }
+
+    /// Counts the side turn, gives back what it took and didn't finish, and starts the clock again
+    /// for what came while it ran: its words answered none of that.
     fn end_beside(&self, ck: &str, errand: &Errand, ended: &str) {
         let (now, p) = (self.now(), &errand.jobs[0].params);
         self.on_conv(ck, |conv| {
@@ -359,9 +479,24 @@ impl Host {
                 *came = (*came).max(now + 1);
             }
         });
-        if errand.takes && ended != "said" {
-            let yours = "[Your side turn ended without a word to them, so what it took is yours.]";
-            let _ = self.steer_active_turn(&p.transport, &p.conversation_id, yours);
+        let (side, finished) = (errand.key(), errand.takes() && ended == "said");
+        for job in &errand.jobs[..errand.taken] {
+            if finished {
+                let key = back_key(&job.key);
+                let _ = self.inner.store.complete_turn(&key);
+                lock(&self.inner.active_keys).remove(&key);
+            } else {
+                self.give_again(job, &side);
+            }
+        }
+        // It was the busy turn's all along, which may be about to say the same.
+        if errand.taken == 0
+            && ended == "not delivered"
+            && let Some(wrote) = self.side_wrote(&side)
+        {
+            let note = format!("[Your side turn tried to tell them how it stands. {wrote}]");
+            // With no turn there, nobody is about to.
+            let _ = self.steer_active_turn(&p.transport, &p.conversation_id, &note);
         }
         self.emit(
             "side_turn",
@@ -370,7 +505,7 @@ impl Host {
                 ("sense_id", json!(errand.jobs[0].sense_id)),
                 ("conversation_id", json!(p.conversation_id)),
                 ("messages", json!(errand.jobs.len())),
-                ("took", json!(errand.takes)),
+                ("took", json!(errand.takes())),
                 ("ended", json!(ended)),
                 ("waited_ms", json!(now.saturating_sub(errand.since_ms))),
             ],
@@ -384,7 +519,7 @@ impl Host {
             1 => "a minute".to_string(),
             n => format!("{n} minutes"),
         };
-        let may = if errand.takes {
+        let may = if errand.takes() {
             "Answer what you know or can look up, and do something small if they ask for it. Leave \
              anything long, and anything that spends, books, needs approval or writes to someone \
              else, to that turn, and tell them it comes next."
