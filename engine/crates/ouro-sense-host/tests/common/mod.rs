@@ -321,13 +321,16 @@ pub fn inbound(transport: &str, conv: &str, sender: &str, key: &str, text: &str)
 type RunFn = dyn Fn(&TurnRequest, &mut dyn FnMut(&str)) -> TurnReply + Send + Sync;
 type ResumeFn = dyn Fn(&ApprovalDecision) -> TurnReply + Send + Sync;
 
+/// A handed message the agent was woken about, what the person got instead, and whether it may
+/// have arrived.
+pub type LeftOut = (String, Vec<String>, bool);
+
 pub struct FnRunner {
     pub run: Box<RunFn>,
     pub resume: Box<ResumeFn>,
     /// What the host recorded as friction.
     pub friction: Mutex<Vec<FrictionNote>>,
-    /// The handed messages the agent was woken about, each with what the person got instead.
-    pub left_out: Mutex<Vec<(String, Vec<String>)>>,
+    pub left_out: Mutex<Vec<LeftOut>>,
     /// Whether its turns wrote to the chat with `send_message`.
     pub wrote: std::sync::atomic::AtomicBool,
 }
@@ -368,8 +371,9 @@ impl TurnRunner for FnRunner {
         handed: &ouro_sense_host::relay::Handed<'_>,
         _: Trust,
         got: &[String],
+        unsure: bool,
     ) -> Result<(), String> {
-        let told = (handed.text.to_string(), got.to_vec());
+        let told = (handed.text.to_string(), got.to_vec(), unsure);
         self.left_out.lock().unwrap().push(told);
         Ok(())
     }
