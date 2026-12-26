@@ -59,6 +59,15 @@ use std::time::Duration;
 pub const DEFAULT_SCHEDULER_TICK: Duration = Duration::from_secs(30);
 /// How often the scheduler thread reads job monitors between ticks.
 const MONITOR_SCAN_INTERVAL: Duration = Duration::from_secs(1);
+
+/// When this process's scheduler thread last went round, by the daemon's clock; 0 before it runs.
+static TICKED_MS: AtomicU64 = AtomicU64::new(0);
+
+/// How long ago the scheduler last went round, for `/v1/health`; `None` when none runs here.
+pub fn ticked_ms_ago(now_ms: u64) -> Option<u64> {
+    let at = TICKED_MS.load(Ordering::Relaxed);
+    (at > 0).then(|| now_ms.saturating_sub(at))
+}
 const DEFAULT_MAX_RUNS_PER_TICK: usize = 8;
 const MAX_SUMMARY_CHARS: usize = 1_000;
 /// Runs a reminder with a delivery target gets before it is reported as undelivered.
@@ -1595,8 +1604,12 @@ impl BackgroundScheduler {
                             })
                             .map(|_| ())
                     };
+                    let ticked =
+                        || TICKED_MS.store(this.daemon.clock().now_ms(), Ordering::Relaxed);
+                    ticked();
                     while wait(interval, &kicked) {
                         this.tick_tasks(Some(&start));
+                        ticked();
                     }
                 });
             })

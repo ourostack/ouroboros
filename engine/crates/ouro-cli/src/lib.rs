@@ -28,6 +28,7 @@ mod launchd_check;
 mod mcp_cli;
 mod memory;
 mod memory_cli;
+mod minder;
 mod models_cli;
 mod ouro_update;
 mod peer_board_cli;
@@ -333,6 +334,25 @@ const COMMANDS: &[Command] = &[
         ],
         refusals: &["bundle_unreadable", "restart_failed"],
         example: "ouro-v2 restart --agent me --json",
+    },
+    Command {
+        name: "mind",
+        aliases: &[],
+        summary: "Look at the daemon from outside it, as the job `up` writes does every minute: one that runs and doesn't answer, or whose timers stopped, three looks running is stopped and started again, and a build that freezes twice in ten minutes is first put back. A daemon that isn't running is left alone",
+        effect: AxEffect::Private,
+        read_only: false,
+        protocol: false,
+        args: &[],
+        flags: &[
+            BUNDLE,
+            AGENT,
+            Flag::str_opt(
+                "wait",
+                "Seconds the daemon has to answer each look (default: 30)",
+            ),
+        ],
+        refusals: &["bundle_unreadable"],
+        example: "ouro-v2 mind --agent me --json",
     },
     Command {
         name: "connect-messages",
@@ -1933,7 +1953,7 @@ impl Reached {
 
 /// Whether the daemon `desc` names is still there. One that is only slow doesn't refuse a
 /// connection; where one is refused, its process id may be another program's by now.
-fn still_runs(desc: &ouro_daemon::DaemonDescriptor) -> bool {
+pub(crate) fn still_runs(desc: &ouro_daemon::DaemonDescriptor) -> bool {
     ouro_core::turn::is_os_pid_alive(desc.pid) && !nobody_listens(&desc.addr)
 }
 
@@ -1993,7 +2013,7 @@ fn wait_for_daemon(
 }
 
 /// Whether `addr` refuses a connection. A daemon that is only slow doesn't.
-fn nobody_listens(addr: &str) -> bool {
+pub(crate) fn nobody_listens(addr: &str) -> bool {
     let Ok(addr) = addr.parse() else {
         return true;
     };
@@ -2312,6 +2332,19 @@ fn run_up(p: &Parsed, daemon: Daemon, lane: LaneName, stdin: &mut dyn Read) -> E
             outcome: Box::new(out),
         };
     }
+    let uses_synthetic = has(p, "synthetic")
+        || daemon.bundle().agent.lane(lane).provider.as_deref() == Some(SYNTHETIC_PROVIDER);
+    // Only an agent kept where agents live gets a minder, never a throwaway or synthetic one.
+    let minded = || {
+        let folders = agent_folders(env_agent_home().as_deref(), user_home_dir().as_deref());
+        let kept = folders.iter().any(|f| root.parent() == Some(f.as_path()));
+        let wanted = kept && !uses_synthetic && !has(p, "foreground");
+        if wanted {
+            minder::for_up(&root, &agent)
+        } else {
+            String::new()
+        }
+    };
     // Never a second daemon beside one that is only slow.
     let running = if previous_daemon_exited(&root) {
         None
@@ -2334,10 +2367,11 @@ fn run_up(p: &Parsed, daemon: Daemon, lane: LaneName, stdin: &mut dyn Read) -> E
         }
     };
     if let Some((desc, _)) = running {
+        let minder = minded();
         let mut out = OutcomeBuilder::done(
             "up",
             format!(
-                "Daemon for `{agent}` is already running at http://{}.",
+                "Daemon for `{agent}` is already running at http://{}.{minder}",
                 desc.addr
             ),
         );
@@ -2370,13 +2404,15 @@ fn run_up(p: &Parsed, daemon: Daemon, lane: LaneName, stdin: &mut dyn Read) -> E
             ),
         ];
         return ExecResult::Outcome {
-            text: format!("daemon {agent} already running at http://{}", desc.addr),
+            text: format!(
+                "daemon {agent} already running at http://{}{}",
+                desc.addr,
+                after(minder.trim_end_matches('.'))
+            ),
             outcome: Box::new(out),
         };
     }
 
-    let uses_synthetic = has(p, "synthetic")
-        || daemon.bundle().agent.lane(lane).provider.as_deref() == Some(SYNTHETIC_PROVIDER);
     if has(p, "foreground") {
         let starting = match Startup::begin(&root) {
             Ok(starting) => starting,
@@ -2670,6 +2706,7 @@ fn run_up(p: &Parsed, daemon: Daemon, lane: LaneName, stdin: &mut dyn Read) -> E
     let deadline = Instant::now() + UP_ANSWERS;
     while Instant::now() < deadline {
         if let Some((desc, _)) = live_client_for(&root) {
+            let how = format!("{how}{}", minded());
             let mut out = OutcomeBuilder::done(
                 "up",
                 format!("Started daemon for `{agent}` at http://{}.{how}", desc.addr),
@@ -4485,6 +4522,10 @@ fn execute(
         }
         Err(Err(usage)) => return Err(usage),
     };
+    // Before the bundle is opened: a frozen daemon may hold its database.
+    if p.command == "mind" {
+        return Ok(minder::command(&bundle_dir, flag(p, "wait")));
+    }
     let daemon = match Daemon::open(&bundle_dir) {
         Ok(d) => d,
         Err(e) => {
