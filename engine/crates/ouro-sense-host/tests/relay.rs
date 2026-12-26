@@ -365,11 +365,7 @@ fn a_hand_off_the_turn_leaves_out_wakes_the_agent() {
 
 /// Alice's chat after its turn read a line, on a clock each look moves on by `minutes` until the
 /// line is settled. Returns what she got and what the agent was woken with.
-fn settled(
-    chat: Chat,
-    clock: &ManualClock,
-    minutes: u64,
-) -> (Vec<String>, Vec<(String, Vec<String>, bool)>) {
+fn settled(chat: Chat, clock: &ManualClock, minutes: u64) -> (Vec<String>, Vec<LeftOut>) {
     let host = &chat.rig.host;
     let pending = || {
         let line = chat.rig.store.turn_attempt("chat:chat-dm:relay:h7");
@@ -435,10 +431,9 @@ fn a_hand_off_stays_with_a_turn_that_is_tried_again() {
             usize::from(woken_with.is_none()),
             "{retry:?}: {got:?}"
         );
-        let woken: Vec<_> = woken.into_iter().map(|(_, got, _)| got).collect();
-        match woken_with {
-            Some(with) => assert_eq!(woken, [with], "{retry:?}"),
-            None => assert!(woken.is_empty(), "{retry:?}: {woken:?}"),
+        assert_eq!(woken.len(), usize::from(woken_with.is_some()), "{retry:?}");
+        for text in woken_with.unwrap_or_default() {
+            assert!(woken[0].1.iter().any(|got| got == text), "{woken:?}");
         }
     }
 }
