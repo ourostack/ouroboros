@@ -320,6 +320,8 @@ pub struct FnRunner {
     pub resume: Box<ResumeFn>,
     /// What the host recorded as friction.
     pub friction: Mutex<Vec<FrictionNote>>,
+    /// The handed messages the agent was woken about, each with what the person got instead.
+    pub left_out: Mutex<Vec<(String, Vec<String>)>>,
     /// Whether its turns wrote to the chat with `send_message`.
     pub wrote: std::sync::atomic::AtomicBool,
 }
@@ -332,6 +334,7 @@ impl FnRunner {
             run: Box::new(run),
             resume: Box::new(|_| TurnReply::Silent),
             friction: Mutex::default(),
+            left_out: Mutex::default(),
             wrote: false.into(),
         })
     }
@@ -351,6 +354,17 @@ impl TurnRunner for FnRunner {
     }
     fn resume(&self, _s: &str, d: &ApprovalDecision, _c: &CancelToken) -> TurnReply {
         (self.resume)(d)
+    }
+    fn left_out(
+        &self,
+        _: &str,
+        _: &str,
+        handed: &ouro_sense_host::relay::Handed<'_>,
+        got: &[String],
+    ) -> Result<(), String> {
+        let told = (handed.text.to_string(), got.to_vec());
+        self.left_out.lock().unwrap().push(told);
+        Ok(())
     }
     fn report_friction(&self, note: &FrictionNote) {
         self.friction.lock().unwrap().push(note.clone());

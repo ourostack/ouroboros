@@ -345,6 +345,19 @@ pub trait TurnRunner: Send + Sync {
         .map(|_| host.pass_on(sense, conversation_id, handed))
     }
 
+    /// Wakes the agent to judge a handed message: the turn in its chat read it, and the person has
+    /// since got `got`, oldest first, which doesn't hold its words. An error has the host try
+    /// again later.
+    fn left_out(
+        &self,
+        _sense: &str,
+        _conversation_id: &str,
+        _handed: &Handed<'_>,
+        _got: &[String],
+    ) -> Result<(), String> {
+        Err("this runner has no agent to wake".into())
+    }
+
     /// Records `note` where the agent's `report_friction` tool writes. A runner with no friction
     /// queue drops it.
     fn report_friction(&self, _note: &FrictionNote) {}

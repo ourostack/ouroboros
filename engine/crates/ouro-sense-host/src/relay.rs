@@ -5,7 +5,8 @@
 //! the turn says it in its own next message. It costs no model turn of its own, ever: what the
 //! turn ends without saying (it never read it, rested, failed, or waits on an approval) is sent
 //! as written, once, right after it. So is a message from a session trusted below the person the
-//! turn answers, which the turn never reads.
+//! turn answers, which the turn never reads. When the turn read it and wrote something without
+//! it, the agent is woken to judge: [`crate::runner::TurnRunner::left_out`].
 //!
 //! With no turn in the chat, relay declines with [`Relayed::NoRunningTurn`] and journals nothing,
 //! and the caller sends the message itself.
@@ -75,14 +76,30 @@ impl<'a> Handed<'a> {
     /// The words the chat's turn reads: one line saying what this is, then the message.
     pub fn framed(&self) -> String {
         self.headed(
-            "the person here didn't write it and hasn't seen it. Include it in your next message; \
-             if you send none, it goes out as written.",
+            "the person here didn't write it and hasn't seen it. Say it in your next message, in \
+             these words where you can; if you send none, it goes out as written, and if you \
+             leave it out, you are woken about it.",
         )
     }
 
     /// The words it reads instead once the message has gone out some other way.
     pub(crate) fn went(&self) -> String {
         self.headed("it has gone out since, so they have it. Don't send it again.")
+    }
+
+    /// Whether `text` holds its words, however either is punctuated or set.
+    pub(crate) fn is_said_in(&self, text: &str) -> bool {
+        let words = |text: &str| {
+            let words = text.split(|c: char| !c.is_alphanumeric());
+            let words = words.filter(|word| !word.is_empty());
+            format!(" {} ", words.collect::<Vec<_>>().join(" ").to_lowercase())
+        };
+        let own = self.text.split(crate::host::RAN_MARK).next();
+        let own = own.unwrap_or_default().trim();
+        match words(own) {
+            none if none.trim().is_empty() => text.contains(own),
+            own => words(text).contains(&own),
+        }
     }
 
     fn headed(&self, so: &str) -> String {

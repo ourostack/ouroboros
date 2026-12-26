@@ -1,0 +1,1 @@
+When one of the agent's sessions gives a message to a chat that is busy, and the turn there replies without it, the message is no longer lost without anyone knowing. The agent is woken with the message and with what the person got instead, and decides whether they still need it. A turn that says it in its own words isn't followed by the original.

@@ -5,7 +5,8 @@
 
 use crate::common::*;
 use ouro_arc::InboundEvent;
-use ouro_core::exec::ManualClock;
+use ouro_core::exec::{ManualClock, Trust};
+use ouro_sense_host::relay::{Handed, Relayed};
 use ouro_sense_host::runner::{TurnReply, TurnRequest};
 use ouro_sense_sdk::{Capabilities, InboundParams, RpcError, SenseClient, code};
 use serde_json::{Value, json};
@@ -716,6 +717,65 @@ fn a_busy_turn_is_told_newer_words_win_over_what_comes_back() {
 #[test]
 fn a_new_turn_is_told_newer_words_win_over_what_comes_back() {
     comes_back_after_a_cancelling(false);
+}
+
+/// The busy turn has a line from another session to say. A side turn writes meanwhile, and gives
+/// back what it took: neither is the busy turn's say on that line. It rests, so the line goes out
+/// as written, and the agent isn't woken over it.
+#[test]
+fn a_side_turns_words_do_not_settle_a_line_the_busy_turn_was_handed() {
+    const LINE: &str = "Your train is at 9.";
+    let (gate, beside) = (Arc::new(Gate::default()), Arc::new(Gate::default()));
+    let (busy, held) = (gate.clone(), beside.clone());
+    let read = Arc::new(Mutex::new(String::new()));
+    let reads = read.clone();
+    let runner = FnRunner::new(move |req, _| {
+        if req.session_id == SIDE {
+            held.pass();
+            return TurnReply::Text("I'll book that next.".into());
+        }
+        busy.pass();
+        *reads.lock().unwrap() = req.cancel.take_steering().join("\n");
+        TurnReply::Silent
+    });
+    let clock = Arc::new(ManualClock::new(1_800_000_000_000));
+    let rig = rig_on(clock.clone(), runner.clone(), |c| c.settle_ms = 0);
+    let (client, rec) = connect(&rig.host, "chat", "tok-chat", typing());
+    assert!(client.wait_connected(T));
+    let nora = |key: &str, text: &str| {
+        let said = inbound("chat-dm", "c1", "alice-ext", key, text);
+        client.send_inbound(&said).unwrap();
+    };
+    nora("k1", "make the album");
+    gate.wait_reached(1);
+    clock.advance(SEC);
+    let host = &rig.host;
+    host.send_proactive("chat", "c1", "On it.", "w1").unwrap();
+    clock.advance(SEC);
+    nora("k2", "book a table for two");
+    let handed = Handed {
+        from: "cli",
+        text: LINE,
+        in_reply_to: None,
+        key: "train",
+    };
+    let relayed = host.relay("chat", "c1", &handed, Trust::Family);
+    assert_eq!(relayed, Ok(Relayed::Handed));
+    clock.advance(46 * SEC);
+    beside.wait_reached(1);
+    beside.release();
+    wait_for("the side turn's end", || ended(&rig).len() == 1);
+    gate.release();
+    let all = ["On it.", "I'll book that next.", LINE];
+    wait_for("the line", || rec.texts() == all);
+    assert!(host.wait_idle(T));
+    assert_eq!(rec.texts(), all);
+    let read = read.lock().unwrap();
+    assert!(read.contains(LINE), "{read}");
+    assert!(read.contains("what is left of it is yours now"), "{read}");
+    let woken = runner.left_out.lock().unwrap();
+    assert!(woken.is_empty(), "{woken:?}");
+    client.shutdown();
 }
 
 /// Nobody knows whether the side turn's words arrived, so the busy turn hears what they were, and
