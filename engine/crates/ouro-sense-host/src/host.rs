@@ -1282,7 +1282,7 @@ impl Host {
         } else {
             steer::STEER_MODE
         };
-        let mut transport_meta = json!({relay::RELAY_META: handed.meta(), "mode": mode});
+        let mut transport_meta = json!({relay::RELAY_META: handed.meta(trust), "mode": mode});
         for field in [
             "tenant_id",
             "tenantId",
@@ -1520,7 +1520,8 @@ impl Host {
     /// Wakes the agent about a handed message its chat's turn left out of `got`.
     fn tell_left_out(&self, ctx: &Ctx<'_>, handed: &Handed<'_>, got: &[String]) -> bool {
         let (job, runner) = (ctx.job, &self.inner.runner);
-        let told = runner.left_out(&job.sense_id, &job.params.conversation_id, handed, got);
+        let (chat, trust) = (&job.params.conversation_id, Handed::trust_of(&job.params));
+        let told = runner.left_out(&job.sense_id, chat, handed, trust, got);
         if let Err(error) = &told {
             let max = self.inner.config.max_turn_attempts;
             let _ = self.inner.store.fail_turn(&job.key, error, max);

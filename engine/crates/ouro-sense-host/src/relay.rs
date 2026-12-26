@@ -15,6 +15,7 @@
 //! used, so a retry or a restart never says it twice. It is marked `transport_meta.relay`, so it
 //! is never taken for the person's words.
 
+use ouro_core::exec::Trust;
 use ouro_sense_sdk::{ContentBlock, InboundParams};
 use serde_json::{Value, json};
 
@@ -69,8 +70,15 @@ impl<'a> Handed<'a> {
         journal_key(self.key)
     }
 
-    pub fn meta(&self) -> Value {
-        json!({"from": self.from, "in_reply_to": self.in_reply_to})
+    pub fn meta(&self, trust: Trust) -> Value {
+        json!({"from": self.from, "in_reply_to": self.in_reply_to, "trust": trust.as_str()})
+    }
+
+    /// The trust of the session that wrote the message `p` journals. A message an older build
+    /// journaled doesn't say, so it gets the least.
+    pub(crate) fn trust_of(p: &InboundParams) -> Trust {
+        let trust = p.transport_meta[RELAY_META]["trust"].as_str();
+        trust.and_then(Trust::parse).unwrap_or(Trust::Stranger)
     }
 
     /// The words the chat's turn reads: one line saying what this is, then the message.
@@ -78,7 +86,7 @@ impl<'a> Handed<'a> {
         self.headed(
             "the person here didn't write it and hasn't seen it. Say it in your next message, in \
              these words where you can; if you send none, it goes out as written, and if you \
-             leave it out, you are woken about it.",
+             leave it out, it comes back to you later.",
         )
     }
 

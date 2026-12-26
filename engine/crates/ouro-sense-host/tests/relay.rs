@@ -288,6 +288,46 @@ fn a_hand_off_said_with_send_message_is_not_sent_again() {
     assert!(runner.left_out.lock().unwrap().is_empty());
 }
 
+/// It is handed over as the turn ends: once the reply is written, while that is being delivered,
+/// or just after. The turn never read it, so it goes out as written, once, and nobody is woken.
+#[test]
+fn a_hand_off_as_the_turn_ends_reaches_the_person_once() {
+    let send = |rig: &Rig| {
+        if relay(rig, LINK, "h8") == Relayed::NoRunningTurn {
+            // What the caller does then.
+            (rig.host.send_proactive("chat", "c1", LINK, "h8")).unwrap();
+        }
+    };
+    for when in ["written", "being delivered", "delivered"] {
+        let then: Then = match when {
+            "written" => Box::new(|rig, _| {
+                assert_eq!(relay(rig, LINK, "h8"), Relayed::Handed);
+                TurnReply::Text("not yet".into())
+            }),
+            _ => Box::new(|_, _| TurnReply::Text("not yet".into())),
+        };
+        let chat = Chat::running(true, then);
+        let (rig, runner) = (chat.rig.clone(), chat.runner.clone());
+        match when {
+            "being delivered" => {
+                let rig = rig.clone();
+                *chat.rec.during.lock().unwrap() = Some(Box::new(move || {
+                    assert_eq!(relay(&rig, LINK, "h8"), Relayed::Handed);
+                }));
+            }
+            "delivered" => {
+                chat.hold.release();
+                wait_for("the reply", || chat.rec.texts().len() == 2);
+                send(&rig);
+            }
+            _ => {}
+        }
+        assert_eq!(chat.end(), ["not yet", LINK], "{when}");
+        let woken = runner.left_out.lock().unwrap();
+        assert!(woken.is_empty(), "{when}: {woken:?}");
+    }
+}
+
 /// The turn read it and wrote something else. It may have had a reason, or have said it in its
 /// own words, so nothing more goes out and the agent is woken, once, with what the person got.
 #[test]
@@ -543,7 +583,7 @@ fn a_restart_sends_a_hand_off_no_turn_said_and_wakes_the_agent_about_one_left_ou
             ..handed(text, key)
         };
         let mut params = dm(&item.journal_key(), &item.framed());
-        params.transport_meta = json!({"relay": item.meta()});
+        params.transport_meta = json!({"relay": item.meta(Trust::Family)});
         let journaled = format!("chat:chat-dm:{}", item.journal_key());
         let event = InboundEvent {
             transport: "chat-dm",
@@ -611,7 +651,7 @@ fn a_hand_off_that_waited_out_a_restart_joins_no_turn() {
     let now = std::time::UNIX_EPOCH.elapsed().unwrap().as_millis() as u64;
     rig.store.begin_turn(&started, 3, now).unwrap();
     let mut params = dm(&item.journal_key(), &item.framed());
-    params.transport_meta = json!({"relay": item.meta()});
+    params.transport_meta = json!({"relay": item.meta(Trust::Family)});
     journal(params);
 
     let (client, rec) = connect(&rig.host, "chat", "tok-chat", text_caps());

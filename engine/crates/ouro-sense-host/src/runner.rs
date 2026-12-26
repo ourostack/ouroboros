@@ -345,14 +345,16 @@ pub trait TurnRunner: Send + Sync {
         .map(|_| host.pass_on(sense, conversation_id, handed))
     }
 
-    /// Wakes the agent to judge a handed message: the turn in its chat read it, and the person has
-    /// since got `got`, oldest first, which doesn't hold its words. An error has the host try
-    /// again later.
+    /// Gives a handed message back to the agent to judge: the turn in its chat read it, and the
+    /// person has since got `got`, oldest first, which doesn't hold its words. It was written by a
+    /// session of `trust`, so the turn it starts has that and no more, and only Family is shown
+    /// `got`. An error has the host try again later.
     fn left_out(
         &self,
         _sense: &str,
         _conversation_id: &str,
         _handed: &Handed<'_>,
+        _trust: Trust,
         _got: &[String],
     ) -> Result<(), String> {
         Err("this runner has no agent to wake".into())

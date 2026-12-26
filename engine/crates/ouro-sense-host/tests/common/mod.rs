@@ -20,6 +20,8 @@ pub const T: Duration = Duration::from_secs(30);
 
 #[derive(Default)]
 pub struct Recorder {
+    /// Runs once, while the next message is being delivered.
+    pub during: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     pub outbound: Mutex<Vec<OutboundParams>>,
     pub refusal: Mutex<Option<RpcError>>,
     pub typing: Mutex<Vec<TypingState>>,
@@ -36,6 +38,10 @@ pub struct Recorder {
 
 impl SenseHandler for Recorder {
     fn outbound(&self, p: OutboundParams) -> Result<DeliveryReceipt, RpcError> {
+        let during = self.during.lock().unwrap().take();
+        if let Some(during) = during {
+            during();
+        }
         self.outbound.lock().unwrap().push(p);
         if let Some(error) = self.refusal.lock().unwrap().clone() {
             return Err(error);
@@ -360,6 +366,7 @@ impl TurnRunner for FnRunner {
         _: &str,
         _: &str,
         handed: &ouro_sense_host::relay::Handed<'_>,
+        _: Trust,
         got: &[String],
     ) -> Result<(), String> {
         let told = (handed.text.to_string(), got.to_vec());
