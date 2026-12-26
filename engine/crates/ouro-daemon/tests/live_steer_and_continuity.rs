@@ -1287,11 +1287,11 @@ fn a_handed_line_the_reply_says_wakes_nobody() {
     assert!(woken.is_empty(), "{woken:?}");
 }
 
-/// The turn reads the line, does `then` and loses its model. The line is settled there and then:
-/// the agent is woken if the turn wrote something else, and it goes out as written if not. The
-/// retry still has it in its saved steps, asking to be said.
+/// The turn reads the line and loses its model. If it wrote something else first, the line waits
+/// for the retry. If not, it has gone out as written, and the retry, whose saved steps still ask
+/// for it, is told to leave it out.
 #[test]
-fn a_retried_turn_leaves_a_line_it_was_handed_alone() {
+fn a_retried_turn_knows_whether_a_line_is_still_its_to_say() {
     let table = "There's a table at 8.";
     let send = json!({"sense": "imessage", "conversation_id": SAM_CHAT, "text": table});
     for (tool, input, wakes) in [("send_message", send, 1), ("lookup", json!({}), 0)] {
@@ -1322,10 +1322,11 @@ fn a_retried_turn_leaves_a_line_it_was_handed_alone() {
         assert_eq!(relayed, Ok(Relayed::Handed));
         w.gate.release();
         assert!(w.host.wait_idle(WAIT));
-        let woken = w.daemon.arc_store().unwrap().list_scheduled_tasks();
-        assert_eq!(woken.unwrap().len(), wakes, "{tool}");
+        let store = w.daemon.arc_store().unwrap();
+        let woken = || store.list_scheduled_tasks().unwrap().len();
+        assert_eq!(woken(), 0, "{tool}");
         let began = Instant::now();
-        while !w.outbox.sent().iter().any(|(_, t)| t == "Anything else?") {
+        while w.outbox.sent().len() < 2 || woken() < wakes {
             assert!(began.elapsed() < WAIT, "{tool}: no retry");
             clock.advance(60_000);
             w.host.poll_outage_replays();
@@ -1335,7 +1336,7 @@ fn a_retried_turn_leaves_a_line_it_was_handed_alone() {
         let read = serde_json::to_string(&retry).unwrap();
         assert!(read.contains(TRAIN), "{tool}: {read}");
         let ask = asked(&retry);
-        assert!(ask.contains("Leave it out"), "{tool}: {ask}");
+        assert_eq!(ask.contains("Leave it out"), wakes == 0, "{tool}: {ask}");
         let first = if wakes == 1 { table } else { TRAIN };
         let got: Vec<String> = w.outbox.sent().into_iter().map(|(_, text)| text).collect();
         assert_eq!(got, [first, "Anything else?"], "{tool}");
@@ -1364,10 +1365,11 @@ fn a_left_out_line_comes_back_with_its_writers_trust() {
             in_reply_to: None,
             key: "train",
         };
-        let told = (chat.runner).left_out("imessage", SAM_CHAT, &handed, trust, &[table.into()]);
+        let told =
+            (chat.runner).left_out("imessage", SAM_CHAT, &handed, trust, &[table.into()], false);
         assert_eq!(told, Ok(()));
         // A restart between the wake-up and settling the line tells it again.
-        let again = (chat.runner).left_out("imessage", SAM_CHAT, &handed, trust, &[]);
+        let again = (chat.runner).left_out("imessage", SAM_CHAT, &handed, trust, &[], false);
         assert_eq!(again, Ok(()));
         let woken = (chat.daemon.arc_store().unwrap()).list_scheduled_tasks();
         let [woken] = &woken.unwrap()[..] else {
@@ -1376,5 +1378,14 @@ fn a_left_out_line_comes_back_with_its_writers_trust() {
         assert_eq!(woken.trust.as_deref(), Some(trust.as_str()));
         assert!(woken.prompt.contains(TRAIN), "{woken:?}");
         assert_eq!(woken.prompt.contains(table), shown, "{woken:?}");
+        let unsure = Handed {
+            key: "bus",
+            ..handed
+        };
+        let told = (chat.runner).left_out("imessage", SAM_CHAT, &unsure, trust, &[], true);
+        assert_eq!(told, Ok(()));
+        let woken = chat.daemon.arc_store().unwrap().list_scheduled_tasks();
+        let mut woken = woken.unwrap().into_iter();
+        assert!(woken.any(|task| task.prompt.contains("may not have arrived")));
     }
 }

@@ -11,6 +11,7 @@ use ouro_sense_host::friends::StaticFriends;
 use ouro_sense_host::host::{Copies, Host, HostParts, REPEAT_WINDOW_MS, Say};
 use ouro_sense_host::relay::{Handed, Relayed};
 use ouro_sense_host::runner::{ApprovalPrompt, TurnReply, TurnRequest};
+use ouro_sense_sdk::{RpcError, code};
 use serde_json::json;
 use std::sync::{Arc, Condvar, Mutex};
 
@@ -150,6 +151,9 @@ impl Chat {
         let (h, a, r) = (hold.clone(), asked.clone(), seen.clone());
         let run = move |req: &TurnRequest, _: &mut dyn FnMut(&str)| {
             a.lock().unwrap().push(req.text.clone());
+            if req.text.starts_with("[harness: owed]") {
+                return then(&r.get().unwrap().upgrade().unwrap(), &[]);
+            }
             if req.text != "is it done?" {
                 return TurnReply::Text(format!("echo: {}", req.text));
             }
@@ -332,25 +336,13 @@ fn a_hand_off_as_the_turn_ends_reaches_the_person_once() {
 /// own words, so nothing more goes out and the agent is woken, once, with what the person got.
 #[test]
 fn a_hand_off_the_turn_leaves_out_wakes_the_agent() {
-    let failed = || TurnReply::Failed {
-        retryable: true,
-        outage: true,
-        detail: "provider unreachable".into(),
-    };
-    let cases: [(&str, Then); 3] = [
+    let cases: [(&str, Then); 2] = [
         ("reply", Box::new(|_, _| TurnReply::Text("not yet".into()))),
         (
             "send_message",
             Box::new(|rig, _| {
                 writes(rig, "not yet");
                 TurnReply::Sent
-            }),
-        ),
-        (
-            "failed after it",
-            Box::new(move |rig, _| {
-                writes(rig, "not yet");
-                failed()
             }),
         ),
     ];
@@ -368,6 +360,173 @@ fn a_hand_off_the_turn_leaves_out_wakes_the_agent() {
         let settled = settled.map(|t| t.status);
         assert_eq!(settled, Some(TurnStatus::Completed), "{case}");
         assert_eq!(relay(&rig, LINK, "h7"), Relayed::AlreadyHanded, "{case}");
+    }
+}
+
+/// Alice's chat after its turn read a line, on a clock each look moves on by `minutes` until the
+/// line is settled. Returns what she got and what the agent was woken with.
+fn settled(
+    chat: Chat,
+    clock: &ManualClock,
+    minutes: u64,
+) -> (Vec<String>, Vec<(String, Vec<String>, bool)>) {
+    let host = &chat.rig.host;
+    let pending = || {
+        let line = chat.rig.store.turn_attempt("chat:chat-dm:relay:h7");
+        line.unwrap().unwrap().status != TurnStatus::Completed
+    };
+    chat.hold.release();
+    assert!(host.wait_idle(T));
+    assert!(
+        pending(),
+        "it was settled before anyone knew how that ended"
+    );
+    assert!(chat.runner.left_out.lock().unwrap().is_empty());
+    *chat.rec.refusal.lock().unwrap() = None;
+    wait_for("the line to be settled", || {
+        clock.advance(minutes * 60_000);
+        host.sweep_stuck_outbound();
+        host.poll_outage_replays();
+        assert!(host.wait_idle(T));
+        !pending()
+    });
+    chat.client.shutdown();
+    let woken = chat.runner.left_out.lock().unwrap().clone();
+    (chat.rec.texts().split_off(1), woken)
+}
+
+/// The turn reads the line, writes something else and loses its model. Its steps still ask it to
+/// say the line, so the line stays with it until it has been tried again, or given up.
+#[test]
+fn a_hand_off_stays_with_a_turn_that_is_tried_again() {
+    let with_it = format!("There's a table at 8. {LINK}");
+    let cases = [
+        (Some(&with_it[..]), None),
+        (
+            Some("There's a table at 8."),
+            Some(vec!["not yet", "There's a table at 8."]),
+        ),
+        (None, Some(vec!["not yet"])),
+    ];
+    for (retry, woken_with) in cases {
+        let clock = Arc::new(ManualClock::new(1_800_000_000_000));
+        let again = retry.map(String::from);
+        let tried = Mutex::new(false);
+        let then: Then = Box::new(move |rig, _| {
+            let first = !std::mem::replace(&mut *tried.lock().unwrap(), true);
+            if first {
+                writes(rig, "not yet");
+            }
+            match &again {
+                Some(text) if !first => TurnReply::Text(text.clone()),
+                _ => TurnReply::Failed {
+                    retryable: true,
+                    outage: true,
+                    detail: "provider unreachable".into(),
+                },
+            }
+        });
+        let chat = Chat::on(clock.clone(), true, then);
+        assert_eq!(relay(&chat.rig, LINK, "h7"), Relayed::Handed);
+        let (got, woken) = settled(chat, &clock, 1);
+        let held = got.iter().filter(|text| text.contains(LINK)).count();
+        assert_eq!(
+            held,
+            usize::from(woken_with.is_none()),
+            "{retry:?}: {got:?}"
+        );
+        let woken: Vec<_> = woken.into_iter().map(|(_, got, _)| got).collect();
+        match woken_with {
+            Some(with) => assert_eq!(woken, [with], "{retry:?}"),
+            None => assert!(woken.is_empty(), "{retry:?}: {woken:?}"),
+        }
+    }
+}
+
+/// The reply says it, and nobody knows yet whether that arrived. The host is still trying, and
+/// once it has, the person has the line.
+#[test]
+fn a_hand_off_in_a_reply_still_being_sent_waits_for_it() {
+    let reply = format!("It works. {LINK}");
+    let clock = Arc::new(ManualClock::new(1_800_000_000_000));
+    let then: Then = Box::new(move |_, _| TurnReply::Text(format!("It works. {LINK}")));
+    let chat = Chat::on(clock.clone(), true, then);
+    let lost = RpcError::new(code::INTERNAL_ERROR, "the line dropped");
+    *chat.rec.refusal.lock().unwrap() = Some(lost);
+    assert_eq!(relay(&chat.rig, LINK, "h7"), Relayed::Handed);
+    let (got, woken) = settled(chat, &clock, 1);
+    // The one that was lost, and the same send tried again.
+    assert_eq!(got, [&reply[..], &reply[..]]);
+    assert!(woken.is_empty(), "{woken:?}");
+}
+
+/// Nothing sends the reply that says it again, given up at once or once it is too old. The person
+/// is owed an answer, so the chat gets a turn for that, and the line waits for what it says.
+#[test]
+fn a_hand_off_in_a_reply_that_was_lost_waits_for_the_turn_that_answers_again() {
+    let with_it = format!("Did this reach you? {LINK}");
+    for (code, minutes) in [(code::UNCONFIRMED, 1), (code::INTERNAL_ERROR, 11)] {
+        for again in [&with_it[..], "Did that reach you?"] {
+            let clock = Arc::new(ManualClock::new(1_800_000_000_000));
+            let (next, tried) = (again.to_string(), Mutex::new(false));
+            let then: Then = Box::new(move |_, _| {
+                let first = !std::mem::replace(&mut *tried.lock().unwrap(), true);
+                TurnReply::Text(if first {
+                    format!("It works. {LINK}")
+                } else {
+                    next.clone()
+                })
+            });
+            let chat = Chat::on(clock.clone(), true, then);
+            let lost = RpcError::new(code, "the line dropped");
+            *chat.rec.refusal.lock().unwrap() = Some(lost);
+            assert_eq!(relay(&chat.rig, LINK, "h7"), Relayed::Handed);
+            let (got, woken) = settled(chat, &clock, minutes);
+            let lost = format!("It works. {LINK}");
+            assert_eq!(got, [&lost[..], again], "{code}");
+            if again == with_it {
+                assert!(woken.is_empty(), "{code}: {woken:?}");
+            } else {
+                let told = (LINK.to_string(), vec![again.to_string()], true);
+                assert_eq!(woken, [told], "{code}");
+            }
+        }
+    }
+}
+
+/// The turn says it with `send_message` and that is lost. Nothing tries that send again and it
+/// may have arrived, so no second copy goes out: the agent judges, unless the turn said it again.
+#[test]
+fn a_hand_off_in_a_send_that_was_lost_comes_back_as_unsure() {
+    for again in [false, true] {
+        let line = Arc::new(Mutex::new(None::<Arc<Recorder>>));
+        let to = line.clone();
+        let then: Then = Box::new(move |rig, _| {
+            let rec = to.lock().unwrap().clone().unwrap();
+            let lost = RpcError::new(code::INTERNAL_ERROR, "the line dropped");
+            *rec.refusal.lock().unwrap() = Some(lost);
+            let text = format!("It works. {LINK}");
+            (rig.host)
+                .send_proactive_with_receipt("chat", "c1", None, &text, &[], "lost")
+                .unwrap_err();
+            *rec.refusal.lock().unwrap() = None;
+            if again {
+                return TurnReply::Text(text);
+            }
+            TurnReply::Silent
+        });
+        let chat = Chat::running(true, then);
+        *line.lock().unwrap() = Some(chat.rec.clone());
+        assert_eq!(relay(&chat.rig, LINK, "h7"), Relayed::Handed);
+        let runner = chat.runner.clone();
+        let sent = 1 + usize::from(again);
+        assert_eq!(chat.end(), vec![format!("It works. {LINK}"); sent]);
+        let woken = runner.left_out.lock().unwrap();
+        if again {
+            assert!(woken.is_empty(), "{woken:?}");
+        } else {
+            assert_eq!(*woken, [(LINK.to_string(), vec![], true)]);
+        }
     }
 }
 
