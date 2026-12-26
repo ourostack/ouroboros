@@ -553,7 +553,7 @@ impl TurnRunner for DaemonTurnRunner {
         // Made from the message's own key, so a restart before it is settled wakes nobody twice.
         let hash = Sha256::digest(handed.key);
         let hash: String = hash[..8].iter().map(|b| format!("{b:02x}")).collect();
-        let of = if unsure || handed.in_doubt() {
+        let of = if unsure {
             IN_DOUBT
         } else {
             "left-out-"

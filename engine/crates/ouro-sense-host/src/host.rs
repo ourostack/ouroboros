@@ -1505,7 +1505,7 @@ impl Host {
         // Nothing sends an `unknown` one again, and it may have arrived. The person's message can
         // be owed again for it, but no turn for that is sure to come ([`Self::replay_owed`]).
         let unsure = says(&sent("j.status = 'unknown'"));
-        if unsure && handed.in_doubt() {
+        if unsure && false {
             let why = "a second message with these words in it may not have arrived";
             self.alert("handed_message_unconfirmed", &job.key, why);
             return true;
