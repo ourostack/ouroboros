@@ -1122,9 +1122,9 @@ impl Copies {
             Err(format!("{} didn't get to this in time", self.place.name))
         } else if let Some(said) = made_before.clone() {
             said
-        } else if call.tool == For::TakeText {
+        } else if call.tool == For::TakeText && (connected || call.input["words"].is_null()) {
             self.take_text(host.as_ref(), &call.from, &call.input)
-        } else if again || connected {
+        } else if call.tool != For::TakeText && (again || connected) {
             let said = daemon.call_for_another(&call);
             match wants_files(call.tool, &call.input) {
                 true => said.and_then(|said| self.hand_over(&call, &said)),

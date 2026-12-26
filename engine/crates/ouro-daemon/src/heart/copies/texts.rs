@@ -105,10 +105,16 @@ impl Copies {
     fn see_it_there(&self, text: &OwnText, shown_ms: u64) {
         let mut next = shown_ms.saturating_add(MISSING_AFTER);
         while self.rests_until(next) && next.saturating_sub(shown_ms) < TOLD_FOR {
-            if self.hand_over_if_missing(text).is_ok() {
+            let Err(why) = self.hand_over_if_missing(text) else {
                 return;
-            }
-            next = (self.clock.now_ms()).saturating_add(TRY_AGAIN.as_millis() as u64);
+            };
+            let now = self.clock.now_ms();
+            self.log.emit(
+                TelemetryEvent::new("copies", "text_not_handed_over", Level::Warn, now)
+                    .attr("id", text.id.as_str())
+                    .attr("error", why),
+            );
+            next = now.saturating_add(TRY_AGAIN.as_millis() as u64);
         }
     }
 
@@ -143,6 +149,8 @@ impl Copies {
             return Ok(());
         }
         ask(json!({
+            // It waits there until this one is connected.
+            "sense": "imessage",
             "id": text.id,
             "sent_ms": text.sent_ms,
             "from": text.from,
