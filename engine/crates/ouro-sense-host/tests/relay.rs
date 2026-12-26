@@ -460,38 +460,65 @@ fn a_hand_off_in_a_reply_still_being_sent_waits_for_it() {
     assert!(woken.is_empty(), "{woken:?}");
 }
 
-/// Nothing sends the reply that says it again, given up at once or once it is too old. The person
-/// is owed an answer, so the chat gets a turn for that, and the line waits for what it says.
+/// The reply that says it is given up, at once or when it is too old to try again, and nobody
+/// writes there again. It may have arrived, so the agent judges and no second copy goes out.
 #[test]
-fn a_hand_off_in_a_reply_that_was_lost_waits_for_the_turn_that_answers_again() {
-    let with_it = format!("Did this reach you? {LINK}");
-    for (code, minutes) in [(code::UNCONFIRMED, 1), (code::INTERNAL_ERROR, 11)] {
-        for again in [&with_it[..], "Did that reach you?"] {
-            let clock = Arc::new(ManualClock::new(1_800_000_000_000));
-            let (next, tried) = (again.to_string(), Mutex::new(false));
-            let then: Then = Box::new(move |_, _| {
-                let first = !std::mem::replace(&mut *tried.lock().unwrap(), true);
-                TurnReply::Text(if first {
-                    format!("It works. {LINK}")
-                } else {
-                    next.clone()
-                })
-            });
-            let chat = Chat::on(clock.clone(), true, then);
-            let lost = RpcError::new(code, "the line dropped");
-            *chat.rec.refusal.lock().unwrap() = Some(lost);
-            assert_eq!(relay(&chat.rig, LINK, "h7"), Relayed::Handed);
-            let (got, woken) = settled(chat, &clock, minutes);
-            let lost = format!("It works. {LINK}");
-            assert_eq!(got, [&lost[..], again], "{code}");
-            if again == with_it {
-                assert!(woken.is_empty(), "{code}: {woken:?}");
-            } else {
-                let told = (LINK.to_string(), vec![again.to_string()], true);
-                assert_eq!(woken, [told], "{code}");
+fn a_hand_off_in_a_reply_that_was_lost_comes_back_as_unsure() {
+    for code in [code::UNCONFIRMED, code::INTERNAL_ERROR] {
+        let clock = Arc::new(ManualClock::new(1_800_000_000_000));
+        let first = Mutex::new(true);
+        let then: Then = Box::new(move |_, _| {
+            // The person's message can be owed again, and that turn leaves it out.
+            match std::mem::replace(&mut *first.lock().unwrap(), false) {
+                true => TurnReply::Text(format!("It works. {LINK}")),
+                false => TurnReply::Text("Did that reach you?".into()),
             }
-        }
+        });
+        let chat = Chat::on(clock.clone(), true, then);
+        *chat.rec.refusal.lock().unwrap() = Some(RpcError::new(code, "the line dropped"));
+        assert_eq!(relay(&chat.rig, LINK, "h7"), Relayed::Handed);
+        let (got, woken) = if code == code::UNCONFIRMED {
+            let runner = chat.runner.clone();
+            let got = chat.end();
+            let woken = runner.left_out.lock().unwrap().clone();
+            (got, woken)
+        } else {
+            settled(chat, &clock, 11)
+        };
+        let copies = got.iter().filter(|text| text.contains(LINK)).count();
+        assert_eq!(copies, 1, "{code}: {got:?}");
+        assert_eq!(woken.len(), 1, "{code}: {woken:?}");
+        assert!(woken[0].2, "{code}: {woken:?}");
     }
+}
+
+/// The agent, woken about a line in a lost reply, sends it while the chat answers the person
+/// again: that turn is handed it, and they get it once.
+#[test]
+fn a_line_sent_again_joins_the_turn_that_answers_again() {
+    let first = Mutex::new(true);
+    let then: Then = Box::new(move |rig, _| {
+        if std::mem::replace(&mut *first.lock().unwrap(), false) {
+            return TurnReply::Text(format!("It works. {LINK}"));
+        }
+        assert_eq!(relay(rig, LINK, "h8"), Relayed::Handed);
+        TurnReply::Text("Did that reach you?".into())
+    });
+    let chat = Chat::running(true, then);
+    let lost = RpcError::new(code::UNCONFIRMED, "the line dropped");
+    *chat.rec.refusal.lock().unwrap() = Some(lost);
+    assert_eq!(relay(&chat.rig, LINK, "h7"), Relayed::Handed);
+    chat.hold.release();
+    let host = &chat.rig.host;
+    assert!(host.wait_idle(T));
+    assert_eq!(chat.runner.left_out.lock().unwrap().len(), 1);
+    *chat.rec.refusal.lock().unwrap() = None;
+    assert_eq!(host.replay_owed("chat"), 1);
+    assert!(host.wait_idle(T));
+    let since = chat.rec.texts().split_off(2);
+    let copies = since.iter().filter(|text| text.contains(LINK)).count();
+    assert_eq!(copies, 1, "{since:?}");
+    chat.client.shutdown();
 }
 
 /// The turn says it with `send_message` and that is lost. Nothing tries that send again and it

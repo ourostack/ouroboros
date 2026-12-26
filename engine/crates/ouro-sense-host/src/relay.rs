@@ -6,7 +6,9 @@
 //! turn ends without saying (it never read it, rested, failed, or waits on an approval) is sent
 //! as written, once, right after it. So is a message from a session trusted below the person the
 //! turn answers, which the turn never reads. When the turn read it and wrote something without
-//! it, the agent is woken to judge: [`crate::runner::TurnRunner::left_out`].
+//! it, or a message holding it may not have arrived, the agent is woken to judge
+//! ([`crate::runner::TurnRunner::left_out`]), once no send still being tried and no failed
+//! turn's next attempt can say it.
 //!
 //! With no turn in the chat, relay declines with [`Relayed::NoRunningTurn`] and journals nothing,
 //! and the caller sends the message itself.
@@ -24,6 +26,15 @@ pub const RELAY_META: &str = "relay";
 
 /// What starts the journal key of a handed message, before its send's own key.
 const KEY_PREFIX: &str = "relay:";
+
+/// What a turn reads first of a handed message.
+const HEAD: &str = "[from your session ";
+
+/// What a turn tried again reads when its saved steps hold a handed message ([`holds_handed`])
+/// that it wrote nothing after: the host didn't leave that one with it, so saying it too would
+/// tell the person twice. One it did write after waits for it.
+pub const SEEN_TO: &str = "What another of your sessions gave you to say here, above, since you \
+     last wrote to them is seen to apart from this turn now. Leave it out.";
 
 /// What [`crate::host::Host::relay`] did with an item.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -75,10 +86,10 @@ impl<'a> Handed<'a> {
     }
 
     /// The trust of the session that wrote the message `p` journals. A message an older build
-    /// journaled doesn't say, so it gets the least.
+    /// journaled doesn't say, so it gets the least that may hand one over.
     pub(crate) fn trust_of(p: &InboundParams) -> Trust {
         let trust = p.transport_meta[RELAY_META]["trust"].as_str();
-        trust.and_then(Trust::parse).unwrap_or(Trust::Stranger)
+        trust.and_then(Trust::parse).unwrap_or(Trust::Friend)
     }
 
     /// The words the chat's turn reads: one line saying what this is, then the message.
@@ -95,18 +106,30 @@ impl<'a> Handed<'a> {
         self.headed("it has gone out since, so they have it. Don't send it again.")
     }
 
-    /// Whether `text` holds its words, however either is punctuated or set.
+    /// Whether `text` holds its words, in a row, however they are set or their sentences end. A
+    /// sign or a mark inside a word or a number counts: "-5" isn't "5". One or two words turn up
+    /// in other sentences ("yes" in "yes, still looking"), so they must be all `text` says
+    /// (Slugger, 2026-12-26, reviewing ouroboros#3830: a wrong "not said" costs one turn, a wrong
+    /// "said" loses the message).
     pub(crate) fn is_said_in(&self, text: &str) -> bool {
-        let words = |text: &str| {
-            let words = text.split(|c: char| !c.is_alphanumeric());
-            let words = words.filter(|word| !word.is_empty());
-            format!(" {} ", words.collect::<Vec<_>>().join(" ").to_lowercase())
+        const AROUND: &[char] = &[
+            '*', '_', '`', '"', '\'', '(', ')', '[', ']', '\u{201c}', '\u{201d}',
+        ];
+        const AFTER: &[char] = &['.', ',', '!', '?', ';', ':', '\u{2026}'];
+        let words = |text: &str| -> Vec<String> {
+            let text = text.replace(['\u{2018}', '\u{2019}'], "'").to_lowercase();
+            let words = text.split_whitespace().map(|word| {
+                word.trim_start_matches(AROUND)
+                    .trim_end_matches(|c| AROUND.contains(&c) || AFTER.contains(&c))
+                    .to_string()
+            });
+            words.filter(|word| !word.is_empty()).collect()
         };
         let own = self.text.split(crate::host::RAN_MARK).next();
-        let own = own.unwrap_or_default().trim();
-        match words(own) {
-            none if none.trim().is_empty() => text.contains(own),
-            own => words(text).contains(&own),
+        let (own, text) = (words(own.unwrap_or_default()), words(text));
+        match own.len() {
+            0..=2 => own == text,
+            len => text.windows(len).any(|said| said == own),
         }
     }
 
@@ -116,10 +139,15 @@ impl<'a> Handed<'a> {
             .map(|id| format!(", answering message {id}"))
             .unwrap_or_default();
         format!(
-            "[from your session {}, for this chat{answers}; {so}]\n{}",
+            "{HEAD}{}, for this chat{answers}; {so}]\n{}",
             self.from, self.text
         )
     }
+}
+
+/// Whether `text` is a handed message as a turn reads it.
+pub fn holds_handed(text: &str) -> bool {
+    text.starts_with(HEAD)
 }
 
 /// Whether an inbound item was relayed from another session.

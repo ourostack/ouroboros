@@ -1378,14 +1378,23 @@ fn a_left_out_line_comes_back_with_its_writers_trust() {
         assert_eq!(woken.trust.as_deref(), Some(trust.as_str()));
         assert!(woken.prompt.contains(TRAIN), "{woken:?}");
         assert_eq!(woken.prompt.contains(table), shown, "{woken:?}");
-        let unsure = Handed {
-            key: "bus",
-            ..handed
-        };
-        let told = (chat.runner).left_out("imessage", SAM_CHAT, &unsure, trust, &[], true);
-        assert_eq!(told, Ok(()));
-        let woken = chat.daemon.arc_store().unwrap().list_scheduled_tasks();
-        let mut woken = woken.unwrap().into_iter();
-        assert!(woken.any(|task| task.prompt.contains("may not have arrived")));
+        // In a message that was lost, it may have arrived all the same.
+        for (sense, rule) in [
+            ("imessage", "Do not resend an unconfirmed iMessage"),
+            ("teams", "Read that chat before you send anything"),
+        ] {
+            let key = format!("lost on {sense}");
+            let lost = Handed {
+                key: &key,
+                ..handed
+            };
+            let told = (chat.runner).left_out(sense, SAM_CHAT, &lost, trust, &[], true);
+            assert_eq!(told, Ok(()));
+            let woken = chat.daemon.arc_store().unwrap().list_scheduled_tasks();
+            let mut woken = woken.unwrap().into_iter().map(|task| task.prompt);
+            let told =
+                |prompt: &String| prompt.contains("may not have arrived") && prompt.contains(rule);
+            assert_eq!(woken.by_ref().filter(told).count(), 1, "{sense}");
+        }
     }
 }
