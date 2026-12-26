@@ -14,41 +14,23 @@ pub mod scheduler;
 pub mod sign_ins;
 pub mod upkeep;
 
-use ouro_arc::ArcError;
-use ouro_core::exec::Trust;
 use ouro_core::{OsRng, random_hex};
 
 impl crate::Daemon {
     /// Wakes the agent once, now, with `prompt`: a one-shot scheduled task of its own, so it
     /// waits for no chat. Answers the task's id.
     pub(crate) fn wake_agent(&self, title: String, prompt: String) -> crate::Result<String> {
-        let id = format!("task-{}-{}", self.clock().now_ms(), random_hex(&OsRng, 4));
-        self.wake_agent_as(id.clone(), Trust::Family, title, prompt)?;
-        Ok(id)
-    }
-
-    /// [`wake_agent`](Self::wake_agent) for something a session of `trust` began: its turn runs
-    /// with that trust, never more. Asking again under the same `id` changes nothing.
-    pub(crate) fn wake_agent_as(
-        &self,
-        id: String,
-        trust: Trust,
-        title: String,
-        prompt: String,
-    ) -> crate::Result<()> {
-        let store = self.arc_store()?;
         let now_ms = self.clock().now_ms();
-        match store.create_scheduled_task(&store.wake_task(
-            id,
+        let id = format!("task-{now_ms}-{}", random_hex(&OsRng, 4));
+        let store = self.arc_store()?;
+        store.create_scheduled_task(&store.wake_task(
+            id.clone(),
             title,
             prompt,
-            trust.as_str(),
+            "family",
             now_ms,
-        )) {
-            Err(ArcError::AlreadyExists { .. }) => return Ok(()),
-            made => made?,
-        };
+        ))?;
         self.mark_snapshots_dirty();
-        Ok(())
+        Ok(id)
     }
 }
