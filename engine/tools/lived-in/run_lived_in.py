@@ -69,11 +69,12 @@ FRIEND_HANDLE = "+12025550143"
 CHAT_GUID = f"iMessage;-;{FRIEND_HANDLE}"
 # The second sense of the cross-sense scenario: a real sense that needs nothing but a loopback port.
 SECOND_SENSE = "ahp"
-SCENARIO_IDS = ("A", "B", "C", "D", "E", "F", "G", "H", "I", "J", "K", "L", "M", "O", "P",
+SCENARIO_IDS = ("A", "B", "C", "D", "E", "F", "G", "H", "I", "J", "K", "L", "M", "N", "O", "P",
                 "R", "S", "T", "U", "V", "W", "X", "Y", "Z")
 # Scenarios that spend minutes waiting on the agent's own clocks run on a thread of their own,
-# beside the others, each in worlds of its own (`run`): V waits for one copy to take over another.
-ALONGSIDE = frozenset({"V"})
+# beside the others, each in worlds of its own (`run`): N lets a tool run for minutes, and V waits
+# for one copy to take over another.
+ALONGSIDE = frozenset({"N", "V"})
 # The provider token in the world's credential file: the fake model ignores it, but no command,
 # report or reply may ever show it.
 PROVIDER_TOKEN = "lived-in-synthetic-token"
@@ -122,6 +123,9 @@ HOOK_NOTE = "Owner note from a hook: travelling this week."
 # Scenario M: the Markdown markers its reply holds before `sense-imessage` formats it for a phone,
 # and none after (the reply has no `#` of its own, so any `#` left is a heading marker).
 MARKDOWN_MARKERS = ("#", "**", "](")
+# Scenario N: how long the tool has run when the friend writes, and how soon they hear something.
+BUSY_SECONDS = 120.0
+WORD_WITHIN_SECONDS = 60.0
 # Scenario O: the wait a rate-limiting provider asks for. A failed turn's note goes only to the
 # owner, in their own chat, and starts with this (`ouro_sense_host::host`); a friend who is not
 # the owner hears nothing about it.
@@ -3660,6 +3664,60 @@ def scenario_m(ctx: Context) -> ScenarioResult:
     return r
 
 
+def scenario_n(ctx: Context) -> ScenarioResult:
+    r = ScenarioResult("N", TITLES["N"])
+    ask, second = "Copy the photo archive over, please.", "what time's the van?"
+    note = "The van comes at 15:40."
+    answer = "The van comes at 15:40. The photos are still copying."
+    last = "The photo archive is copied."
+    first = "Copying them now."
+    side = when_user_says("You are answering beside yourself.")
+    with World("N", ctx) as w:
+        (w.bundle / "notes").mkdir(exist_ok=True)
+        (w.bundle / "notes" / "van.md").write_text(note + "\n")
+        copied = w.root / "copied"
+        # Forty-five seconds in, they have heard nothing about the photos either.
+        w.model.add_rule("side", lambda q: side(q) and second not in q.final_text(),
+                         Reply(text=first))
+        w.model.add_rule("side-van", side, Reply(
+            tool_name="read_file", tool_args={"path": "notes/van.md"}))
+        w.model.add_rule("noted", when_tool_returns(note), Reply(text=answer))
+        w.model.add_rule("ask", when_user_ends_with(ask), Reply(
+            tool_name="shell", tool_args={
+                "command": f"while [ ! -e '{copied}' ]; do sleep 1; done; echo copied",
+                "timeout_ms": 600_000}))
+        w.model.add_rule("copied", lambda _: True, Reply(text=last))
+        w.start()
+        w.deliver("li-n-1", ask)
+        asked = wait_until(lambda: w.model.asked(ask), 30)
+        time.sleep(BUSY_SECONDS)
+        w.deliver("li-n-2", second)
+        wrote = time.monotonic()
+        heard = wait_until(lambda: w.bb.agent_bubbles_after("li-n-2"),
+                           WORD_WITHIN_SECONDS + SETTLE_SECONDS, 0.25)
+        seconds = round(time.monotonic() - wrote, 1) if heard else None
+        busy = w.turn_status(imessage_turn_key("li-n-1"))
+        copied.touch()
+        done = wait_until(lambda: w.bb.agent_bubbles_with(last), 45)
+        time.sleep(GRACE_SECONDS)
+        bubbles = [b.text for b in w.bb.agent_bubbles_after("li-n-2")]
+        everything = [b.text for b in w.bb.agent_bubbles_after("li-n-1")] + bubbles
+        told = [q for q in w.model.requests_where(lambda q: q.rule == "copied")
+                if any(answer in text for text in q.all_texts())]
+        r.metrics.update({"seconds_to_first_word": seconds, "person_sees": everything,
+                          "model_calls": [q.rule for q in w.model.requests_where(lambda _: True)]})
+        r.check("the_tool_was_still_running", asked and busy not in (None, "completed"),
+                f"the first turn was {busy!r} when the second message had been answered or given up")
+        r.check("heard_within_a_minute", heard and seconds <= WORD_WITHIN_SECONDS,
+                f"the first word came after {seconds}s" if heard else "they heard nothing")
+        r.check("the_word_is_true", bubbles[:1] == [answer], f"they saw {bubbles!r}")
+        r.check("the_busy_turn_is_told", told, "the first turn read what was said meanwhile"
+                if told else "the first turn never saw what was said meanwhile")
+        r.check("each_thing_is_said_once", done and everything == [first, answer, last],
+                f"they saw {everything!r}")
+    return r
+
+
 def scenario_o(ctx: Context) -> ScenarioResult:
     r = ScenarioResult("O", TITLES["O"])
     ask = "Please add oat milk to the shopping list."
@@ -5129,6 +5187,7 @@ SCENARIOS: Dict[str, Callable[[Context], ScenarioResult]] = {
     "K": scenario_k,
     "L": scenario_l,
     "M": scenario_m,
+    "N": scenario_n,
     "O": scenario_o,
     "P": scenario_p,
     "R": scenario_r,
@@ -5155,6 +5214,7 @@ TITLES = {
     "K": "The doctor counts work in flight, then finds nothing left to repair",
     "L": "Edits to the psyche and hooks reach the next turn without a restart",
     "M": "A Markdown reply reads cleanly on a phone, and a tapback wakes no reply",
+    "N": "A friend who writes while a tool runs for minutes hears a true answer within a minute",
     "O": "A rate limit, then a stream cut mid-tool-call, never run a partial call or lose the answer",
     "P": "An MCP server that crashes after a call is restarted by the next one, in the same ouro-v2",
     "R": "doctor --fix previews, then makes, exactly the repairs a restored bundle needs",
