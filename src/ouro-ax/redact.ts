@@ -1,4 +1,4 @@
-export { isPersonKey, isSecretKey, leaks, redactEntries, REDACT_RULES, redactLine, redactText, redactValue };
+export { isPersonKey, isSecretKey, leaks, redactEntries, REDACT_RULES, redactLine, redactShapes, redactText, redactValue };
 export type { RedactOptions, RedactRule };
 
 // The export list comes first because the shadcn CLI drops comments before a file's
@@ -7,8 +7,8 @@ export type { RedactOptions, RedactRule };
 /**
  * Redaction for a diagnostics bundle: what leaves the computer for an agent to read or attach keeps categories, counts,
  * times, versions and the tool's own words, and drops tokens, cookies, ids, email addresses, paths in a person's home
- * and what anyone wrote. `redactText` replaces each shape, and `leaks` checks that none is left, which ax-bundle checks
- * before it writes.
+ * and what anyone wrote. `redactText` replaces each shape, and `leaks` checks that none is left, so ax-bundle
+ * can say so when one is.
  *
  * @claim "`redactText` replaces each shape, and `leaks` checks that none is left" registry/ouro/ax/redact.test.mts verify:testExists(registry/ouro/ax/redact.test.mts::leaks names each shape left in a text, an app's own included, and nothing in what redaction leaves)
  * @claim "drops tokens, cookies, ids, email addresses, paths in a person's home and what anyone wrote" registry/ouro/ax/redact.test.mts verify:testExists(registry/ouro/ax/redact.test.mts::a log full of real-looking secrets comes out with none of them, and leaks finds nothing left)
@@ -73,10 +73,10 @@ function isPersonKey(key: string): boolean {
 }
 
 /**
- * Each shape that must never leave in a bundle, with what it becomes. Order matters: whole tokens before their parts,
+ * Each shape that redaction takes out, with what it becomes. Order matters: whole tokens before their parts,
  * and a URL before the email address its sign-in part would look like.
  *
- * @claim "Each shape that must never leave in a bundle" registry/ouro/ax/redact.test.mts verify:testExists(registry/ouro/ax/redact.test.mts::redactText replaces each shape with its category and keeps the words around it)
+ * @claim "Each shape that redaction takes out" registry/ouro/ax/redact.test.mts verify:testExists(registry/ouro/ax/redact.test.mts::redactText replaces each shape with its category and keeps the words around it)
  */
 const REDACT_RULES: readonly RedactRule[] = Object.freeze([
   { name: "private-key", re: /-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z ]*PRIVATE KEY-----|$)/g, to: "[private key]" },
@@ -155,8 +155,18 @@ function homePattern(home: string): RegExp {
 function redactText(s: string, { home, rules = [] }: RedactOptions = {}): string {
   let out = s.split("\n").map(cutLine).join("\n");
   if (home && home.length > 1) out = out.replace(homePattern(home), "~");
-  for (const r of [...rules, ...REDACT_RULES]) out = out.replace(r.re, r.to as string);
-  return redactQuotes(out);
+  return redactQuotes(redactShapes(out, { rules }));
+}
+
+/**
+ * What someone wrote, with each shape replaced as in `redactText`, but quoted words and long lines stay.
+ *
+ * @claim "with each shape replaced as in `redactText`, but quoted words and long lines stay" registry/ouro/ax/redact.test.mts verify:testExists(registry/ouro/ax/redact.test.mts::redactShapes replaces each shape and keeps everything else a person wrote)
+ * @example
+ * redactShapes('it said "try again" for jordan@contoso.com'); // 'it said "try again" for [email]'
+ */
+function redactShapes(s: string, { rules = [] }: Pick<RedactOptions, "rules"> = {}): string {
+  return [...rules, ...REDACT_RULES].reduce((out, r) => out.replace(r.re, r.to as string), s);
 }
 
 /**
@@ -222,15 +232,15 @@ function leftByRule(name: string, said: string): boolean {
   if (name === "header" || name === "secret") return /^[^:=]*[:=]\s*\[redacted\]/.test(said);
   if (name === "url") {
     const rest = said.slice(said.indexOf("://") + 3);
-    return !rest.includes("@") && !/\/[^…]/.test(rest);
+    return !rest.includes("@") && !/[/?#][^…]/.test(rest);
   }
   if (name === "opaque") return !isOpaque(said);
   return name === "user-path" && said.endsWith("[user]");
 }
 
 /**
- * The shapes still in `text` that must never leave, by name; empty when it is clean. A bundle runs it over its whole
- * text after redaction and refuses to write when it finds any (ax-bundle). An app's own `rules` count too.
+ * The shapes still in `text`, by name; empty when it is clean. A bundle runs it over its whole
+ * text after redaction and says what it finds (ax-bundle). An app's own `rules` count too.
  *
  * @claim "empty when it is clean" registry/ouro/ax/redact.test.mts verify:testExists(registry/ouro/ax/redact.test.mts::leaks names each shape left in a text, an app's own included, and nothing in what redaction leaves)
  * @example
