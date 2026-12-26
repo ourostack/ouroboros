@@ -25,7 +25,7 @@ use ouro_sense_host::friends::BundleFriends;
 use ouro_sense_host::host::{CHECK_IMESSAGE, Host, HostParts, Said, Told};
 use ouro_sense_host::media::MediaPolicy;
 use ouro_sense_host::preview::Ffmpeg;
-use ouro_sense_host::relay::Handed;
+use ouro_sense_host::relay::{Handed, IN_DOUBT};
 use ouro_sense_host::runner::{
     ApprovalDecision, ApprovalPrompt, Beside, FrictionNote, ReplyTo, ResumeReply, TurnReply,
     TurnRequest as SenseTurnRequest, TurnRunner,
@@ -553,7 +553,12 @@ impl TurnRunner for DaemonTurnRunner {
         // Made from the message's own key, so a restart before it is settled wakes nobody twice.
         let hash = Sha256::digest(handed.key);
         let hash: String = hash[..8].iter().map(|b| format!("{b:02x}")).collect();
-        let woken = (self.daemon).wake_agent_as(format!("left-out-{hash}"), trust, title, prompt);
+        let of = if unsure || handed.in_doubt() {
+            IN_DOUBT
+        } else {
+            "left-out-"
+        };
+        let woken = (self.daemon).wake_agent_as(format!("{of}{hash}"), trust, title, prompt);
         woken.map_err(|error| error.to_string())
     }
 

@@ -22,7 +22,7 @@ use ouro_mind::prompt::{TURN_CONTEXT_OPEN, turn_context_of};
 use ouro_mind::testing::ScriptedModel;
 use ouro_sense_host::host::Host;
 use ouro_sense_host::identity::BoundSender;
-use ouro_sense_host::relay::{Handed, Relayed};
+use ouro_sense_host::relay::{Handed, IN_DOUBT, Relayed};
 use ouro_sense_host::runner::{Beside, TurnReply, TurnRequest as SenseTurnRequest, TurnRunner};
 use ouro_sense_host::steer::SteerError;
 use ouro_sense_sdk::transport::{Connection, duplex};
@@ -1376,6 +1376,7 @@ fn a_left_out_line_comes_back_with_its_writers_trust() {
             panic!("one wake-up expected");
         };
         assert_eq!(woken.trust.as_deref(), Some(trust.as_str()));
+        assert!(woken.id.starts_with("left-out-"), "{woken:?}");
         assert!(woken.prompt.contains(TRAIN), "{woken:?}");
         assert_eq!(woken.prompt.contains(table), shown, "{woken:?}");
         // In a message that was lost, it may have arrived all the same.
@@ -1391,10 +1392,23 @@ fn a_left_out_line_comes_back_with_its_writers_trust() {
             let told = (chat.runner).left_out(sense, SAM_CHAT, &lost, trust, &[], true);
             assert_eq!(told, Ok(()));
             let woken = chat.daemon.arc_store().unwrap().list_scheduled_tasks();
-            let mut woken = woken.unwrap().into_iter().map(|task| task.prompt);
-            let told =
-                |prompt: &String| prompt.contains("may not have arrived") && prompt.contains(rule);
-            assert_eq!(woken.by_ref().filter(told).count(), 1, "{sense}");
+            let mut woken = woken.unwrap().into_iter();
+            let woken = woken.find(|task| task.prompt.contains(rule)).expect(sense);
+            assert!(woken.prompt.contains("may not have arrived"), "{woken:?}");
+            assert!(woken.id.starts_with(IN_DOUBT), "{woken:?}");
         }
+        // Left out by the next turn, it is in doubt all the same.
+        let from = format!("scheduled:{IN_DOUBT}1");
+        let again = Handed {
+            from: &from,
+            key: "again",
+            ..handed
+        };
+        let told = (chat.runner).left_out("imessage", SAM_CHAT, &again, trust, &[], false);
+        assert_eq!(told, Ok(()));
+        let woken = chat.daemon.arc_store().unwrap().list_scheduled_tasks();
+        let woken = woken.unwrap().into_iter();
+        let in_doubt = woken.filter(|task| task.id.starts_with(IN_DOUBT));
+        assert_eq!(in_doubt.count(), 3);
     }
 }

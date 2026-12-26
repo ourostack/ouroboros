@@ -8,7 +8,8 @@
 //! turn answers, which the turn never reads. When the turn read it and wrote something without
 //! it, or a message holding it may not have arrived, the agent is woken to judge
 //! ([`crate::runner::TurnRunner::left_out`]), once no send still being tried and no failed
-//! turn's next attempt can say it.
+//! turn's next attempt can say it. A message that may not have arrived wakes it once: see
+//! [`IN_DOUBT`].
 //!
 //! With no turn in the chat, relay declines with [`Relayed::NoRunningTurn`] and journals nothing,
 //! and the caller sends the message itself.
@@ -29,6 +30,11 @@ const KEY_PREFIX: &str = "relay:";
 
 /// What a turn reads first of a handed message.
 const HEAD: &str = "[from your session ";
+
+/// How the id of a task starts that wakes the agent about a message it may have said already: one
+/// held by a reply that may not have arrived, or left out after that. What its session hands to
+/// a chat wakes nobody when it ends in doubt again, or every lost reply could bring another copy.
+pub const IN_DOUBT: &str = "in-doubt-";
 
 /// What a turn tried again reads when its saved steps hold a handed message ([`holds_handed`])
 /// that it wrote nothing after: the host didn't leave that one with it, so saying it too would
@@ -92,8 +98,22 @@ impl<'a> Handed<'a> {
         trust.and_then(Trust::parse).unwrap_or(Trust::Friend)
     }
 
+    /// Whether an earlier copy may have arrived: its session was woken about that ([`IN_DOUBT`]).
+    pub fn in_doubt(&self) -> bool {
+        let task = self.from.strip_prefix("scheduled:");
+        task.is_some_and(|id| id.starts_with(IN_DOUBT))
+    }
+
     /// The words the chat's turn reads: one line saying what this is, then the message.
     pub fn framed(&self) -> String {
+        if self.in_doubt() {
+            return self.headed(
+                "the person here didn't write it and may already have it, from a message that \
+                 may not have arrived. If they do, leave it out of your next message, and it \
+                 comes back to you later. If not, say it there, in these words where you can. If \
+                 you send none, it goes out as written.",
+            );
+        }
         self.headed(
             "the person here didn't write it and hasn't seen it. Say it in your next message, in \
              these words where you can; if you send none, it goes out as written, and if you \
