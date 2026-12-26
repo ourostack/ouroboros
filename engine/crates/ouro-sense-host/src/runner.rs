@@ -238,16 +238,6 @@ pub struct FrictionNote {
     pub evidence: String,
 }
 
-/// The busy turn that [`TurnRunner::run_beside`] answers for.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Beside {
-    /// Its session.
-    pub chat: String,
-    /// Whether it has read none of the messages, so what they ask may be done here. Otherwise
-    /// this turn only looks things up.
-    pub takes: bool,
-}
-
 /// Runs a turn for the host. The host steers and cancels a running turn through the
 /// [`CancelToken`] it passes (`TurnRequest::cancel`, or `cancel` on resume): a runner that hands
 /// that token to the turn loop gets live steering and barge-in with nothing more to do. Guidance
@@ -284,11 +274,6 @@ pub trait TurnRunner: Send + Sync {
         on_delta: &mut dyn FnMut(&str),
     ) -> TurnReply {
         self.run(req, on_delta)
-    }
-    /// Answers a person whose chat's own turn is busy or stuck, beside that turn. Only its reply
-    /// goes out: it shows nothing while it runs, and can't ask for an approval.
-    fn run_beside(&self, req: &TurnRequest, _beside: &Beside) -> TurnReply {
-        self.run(req, &mut |_| {})
     }
     fn resume(
         &self,
@@ -337,7 +322,7 @@ pub trait TurnRunner: Send + Sync {
             &[],
             handed.key,
         )
-        .map(|_| host.pass_on(sense, conversation_id, handed))
+        .map(|_| ())
     }
 
     /// Records `note` where the agent's `report_friction` tool writes. A runner with no friction

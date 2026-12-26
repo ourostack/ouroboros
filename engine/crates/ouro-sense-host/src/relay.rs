@@ -74,24 +74,14 @@ impl<'a> Handed<'a> {
 
     /// The words the chat's turn reads: one line saying what this is, then the message.
     pub fn framed(&self) -> String {
-        self.headed(
-            "the person here didn't write it and hasn't seen it. Include it in your next message; \
-             if you send none, it goes out as written.",
-        )
-    }
-
-    /// The words it reads instead once the message has gone out some other way.
-    pub(crate) fn went(&self) -> String {
-        self.headed("it has gone out since, so they have it. Don't send it again.")
-    }
-
-    fn headed(&self, so: &str) -> String {
         let answers = self
             .in_reply_to
             .map(|id| format!(", answering message {id}"))
             .unwrap_or_default();
         format!(
-            "[from your session {}, for this chat{answers}; {so}]\n{}",
+            "[from your session {}, for this chat{answers}; the person here didn't write it and \
+             hasn't seen it. Include it in your next message; if you send none, it goes out as \
+             written.]\n{}",
             self.from, self.text
         )
     }
