@@ -186,10 +186,6 @@ interface CommandManifest {
   hidden: boolean;
   /** The switch the person owns that this command needs on; left out otherwise. */
   needs?: string;
-  /** `"self"` on a command an agent runs only on its own item (`--agent`); left out otherwise. */
-  scope?: "self";
-  /** The link to who asked for the self scope (`self.source`), when the CLI gives one. */
-  scopeSource?: string;
   /**
    * `true` on the word-less command: the one command of a tool defined with `command`, or the default command of one
    * defined with both.
@@ -217,8 +213,6 @@ function commandManifest(cli: Cli, cmd: CommandDef): CommandManifest {
     hidden: cmd.hidden === true,
     ...(cmd.protocol ? { protocol: true as const } : {}),
     ...(cmd.needs !== undefined ? { needs: cmd.needs } : {}),
-    ...(cmd.self ? { scope: "self" as const } : {}),
-    ...(cmd.self?.source !== undefined ? { scopeSource: cmd.self.source } : {}),
     ...(cmd === cli.defaultCommand ? { single: true as const } : {}),
   };
 }
