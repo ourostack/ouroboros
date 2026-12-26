@@ -33,10 +33,10 @@ use crate::runner::{
 use crate::steer::{self, ActiveTurn, SteerError, SteerReceipt};
 use crate::transcribe;
 use ouro_arc::{
-    ApprovalStop, ArcStore, DEFAULT_QUERY_MAX_BYTES, InboundEvent, InboundOutcome, OwedMessage,
-    QueryOptions, RecoveryDecision, ReplayTurn, SideEffectAttempt, SideEffectPayloadKind,
-    SideEffectRecord, SideEffectStatus, SideEffectWithPayloadOutcome, StoredSideEffectPayload,
-    TurnRecovery, TurnStart, TurnStatus,
+    ApprovalStop, ArcStore, DEFAULT_QUERY_MAX_BYTES, DEFAULT_QUERY_MAX_ROWS, InboundEvent,
+    InboundOutcome, OwedMessage, QueryOptions, RecoveryDecision, ReplayTurn, SideEffectAttempt,
+    SideEffectPayloadKind, SideEffectRecord, SideEffectStatus, SideEffectWithPayloadOutcome,
+    StoredSideEffectPayload, TurnRecovery, TurnStart, TurnStatus,
 };
 use ouro_core::exec::{CancelToken, Clock, Progress, Trust};
 use ouro_core::message::{request_pointer, stored_item};
@@ -74,7 +74,9 @@ mod decisions;
 #[path = "owed.rs"]
 mod owed;
 
-pub use owed::{OWED_ORIENT_AFTER_MS, OWED_WINDOW_MS, STALE_OWED_MS, owed_orientation};
+pub use owed::{
+    CHECK_IMESSAGE, OWED_ORIENT_AFTER_MS, OWED_WINDOW_MS, STALE_OWED_MS, owed_orientation,
+};
 
 #[path = "side.rs"]
 mod side;
@@ -705,6 +707,9 @@ const FAILURE_STREAK: u32 = 3;
 /// How many of the agent's last messages to a chat a recovery turn is shown.
 const RECENT_SENDS: usize = 3;
 
+/// Picks the sends known to have arrived, for [`Host::recent_sends`].
+const LANDED: &str = "j.receipt IS NOT NULL";
+
 /// How much of the unanswered message, and of each recent send, a recovery turn is shown: an
 /// oversized message may be what failed, so the brief never carries it whole.
 const RECOVERY_QUOTE_CHARS: usize = 2_000;
@@ -1282,7 +1287,7 @@ impl Host {
         } else {
             steer::STEER_MODE
         };
-        let mut transport_meta = json!({relay::RELAY_META: handed.meta(), "mode": mode});
+        let mut transport_meta = json!({relay::RELAY_META: handed.meta(trust), "mode": mode});
         for field in [
             "tenant_id",
             "tenantId",
@@ -1368,7 +1373,7 @@ impl Host {
     }
 
     /// Notes that the turn running in the chat `ck` (`transport:conversation`) just wrote there
-    /// with `send_message`: what it had been handed by then is said.
+    /// with `send_message`: it has had its say on what it had been handed by then.
     pub fn turn_wrote(&self, ck: &str) {
         let mut convs = lock(&self.inner.convs);
         let Some(conv) = convs.get_mut(ck) else {
@@ -1380,7 +1385,8 @@ impl Host {
         let read = (mailbox.steers.len()).saturating_sub(mailbox.token.steering_len());
         for job in mailbox.steers.drain(..read).flatten() {
             if job.is_handed() {
-                let _ = self.inner.store.complete_turn(&job.key);
+                let (store, now) = (&self.inner.store, self.now());
+                let _ = store.join_turn(&conv.turn.key, &job.key, now);
             }
             conv.turn.absorbed.push(job);
         }
@@ -1468,29 +1474,45 @@ impl Host {
         turns.find(|turn| turn.key == turn_key).map(f)
     }
 
-    /// Sends a handed message that no turn in its chat said, as written and once.
+    /// Settles a handed message once its chat's turn is over. If its words went out since it was
+    /// handed over, it is said. If the turn wrote something else after reading it, the agent is
+    /// woken to judge: it may have been left out for a reason, or be there in other words.
+    /// Otherwise it goes out here, as written and once.
     fn send_handed(&self, ctx: &Ctx<'_>, handed: &Handed<'_>) -> bool {
         let (job, store) = (ctx.job, &self.inner.store);
-        let joined = store.joined_turn(&job.key).ok().flatten();
-        if joined.is_some_and(|turn| self.answered(&turn)) {
-            // The turn that read it went on after a restart, and its answer landed.
+        let conversation_id = &job.params.conversation_id;
+        let sent = |which| {
+            let (since, all) = (job.params.sent_at, DEFAULT_QUERY_MAX_ROWS);
+            self.recent_sends(which, &job.params.transport, conversation_id, since, all)
+        };
+        let says = |sends: &[(u64, String)]| sends.iter().any(|(_, t)| handed.is_said_in(t));
+        let landed = sent(LANDED);
+        if says(&landed) {
             return true;
         }
-        let conversation_id = &job.params.conversation_id;
-        // Someone sent these words after they were handed over, so they have been said.
-        let they_have_it = self.sent_since(
-            &format!(
-                "(SELECT received_at_ms FROM inbound_journal WHERE idempotency_key = {})",
-                sql_text(&job.key)
-            ),
-            &job.params.transport,
-            conversation_id,
-            handed.in_reply_to,
-            handed.text,
-            handed.key,
-        );
-        if they_have_it.is_some() {
+        let turn = store.joined_turn(&job.key).ok().flatten();
+        let tries_again = |turn: &String| {
+            let turn = store.turn_attempt(turn).ok().flatten();
+            turn.is_some_and(|turn| turn.status == TurnStatus::Pending)
+        };
+        // A send still being tried may land with the words in it, and a failed turn goes on from
+        // steps that still ask it to say them. Judge once that is over, however long it takes.
+        if says(&sent("j.status = 'attempted'")) || turn.as_ref().is_some_and(tries_again) {
+            let _ = store.defer_waiting_turn(&job.key, ctx.attempt);
+            self.book_replay(job, ctx.attempt);
+            return false;
+        }
+        // Nothing sends an `unknown` one again, and it may have arrived. The person's message can
+        // be owed again for it, but no turn for that is sure to come ([`Self::replay_owed`]).
+        let unsure = says(&sent("j.status = 'unknown'"));
+        if unsure && handed.in_doubt() {
+            let why = "a second message with these words in it may not have arrived";
+            self.alert("handed_message_unconfirmed", &job.key, why);
             return true;
+        }
+        if unsure || turn.is_some_and(|turn| !landed.is_empty() || self.answered(&turn)) {
+            let got: Vec<_> = landed.into_iter().rev().map(|(_, text)| text).collect();
+            return self.tell_left_out(ctx, handed, &got, unsure);
         }
         let sent = (self.inner.runner).send_handed(self, &job.sense_id, conversation_id, handed);
         let Err(error) = sent else {
@@ -1504,6 +1526,33 @@ impl Host {
         }
         self.alert("handed_message_unconfirmed", &job.key, &error);
         true
+    }
+
+    /// Wakes the agent about a handed message ([`crate::runner::TurnRunner::left_out`]).
+    fn tell_left_out(
+        &self,
+        ctx: &Ctx<'_>,
+        handed: &Handed<'_>,
+        got: &[String],
+        unsure: bool,
+    ) -> bool {
+        let (job, runner) = (ctx.job, &self.inner.runner);
+        let (chat, trust) = (&job.params.conversation_id, Handed::trust_of(&job.params));
+        let told = runner.left_out(&job.sense_id, chat, handed, trust, got, unsure);
+        if let Err(error) = &told {
+            let max = self.inner.config.max_turn_attempts;
+            let _ = self.inner.store.fail_turn(&job.key, error, max);
+            self.book_replay(job, ctx.attempt);
+        }
+        self.emit(
+            "relay_left_out",
+            Level::Info,
+            &[
+                ("sense_id", json!(job.sense_id)),
+                ("told", json!(told.is_ok())),
+            ],
+        );
+        told.is_ok()
     }
 
     /// The last message someone wrote in a chat (not one the agent relayed into it): its
@@ -3239,7 +3288,7 @@ impl Host {
     fn recover(&self, ctx: &mut Ctx<'_>, detail: &str, streak: u32) {
         let p = &ctx.job.params;
         let ck = conv_key(&p.transport, &p.conversation_id);
-        let recent = self.recent_sends(&p.transport, &p.conversation_id);
+        let recent = self.recent_sends(LANDED, &p.transport, &p.conversation_id, 0, RECENT_SENDS);
         let (asked, earlier, check_first) = self.recovery_owed(ctx);
         let earlier = (!earlier.is_empty()).then(|| self.quote_owed(&earlier));
         let heard = match (check_first, ctx.wrote) {
@@ -3363,9 +3412,16 @@ impl Host {
         });
     }
 
-    /// The last [`RECENT_SENDS`] messages the agent delivered to a conversation, newest first:
-    /// when each went out (Unix ms) and its text.
-    fn recent_sends(&self, transport: &str, conversation_id: &str) -> Vec<(u64, String)> {
+    /// The last `most` messages the agent sent to a conversation from `since_ms` on, of those
+    /// the SQL condition `which` picks, newest first: when each went out (Unix ms) and its text.
+    fn recent_sends(
+        &self,
+        which: &str,
+        transport: &str,
+        conversation_id: &str,
+        since_ms: u64,
+        most: usize,
+    ) -> Vec<(u64, String)> {
         if [transport, conversation_id]
             .iter()
             .any(|v| v.contains('\0'))
@@ -3376,7 +3432,7 @@ impl Host {
             "SELECT j.attempted_at_ms AS at, json_extract(p.payload, '$.text') AS text \
              FROM side_effect_journal j \
              JOIN side_effect_payloads p ON p.idempotency_key = j.idempotency_key \
-             WHERE j.action = {action} AND j.receipt IS NOT NULL \
+             WHERE j.action = {action} AND {which} AND j.attempted_at_ms >= {since_ms} \
              AND json_extract(p.payload, '$.transport') = {transport} \
              AND json_extract(p.payload, '$.conversation_id') = {conversation} \
              AND trim(coalesce(json_extract(p.payload, '$.text'), '')) <> '' \
@@ -3384,12 +3440,12 @@ impl Host {
             action = sql_text(method::OUTBOUND),
             transport = sql_text(transport),
             conversation = sql_text(conversation_id),
-            limit = RECENT_SENDS,
+            limit = most,
         );
         let found = self.inner.store.query_readonly(
             &sql,
             QueryOptions {
-                max_rows: RECENT_SENDS,
+                max_rows: most,
                 max_bytes: DEFAULT_QUERY_MAX_BYTES,
             },
         );
@@ -4335,30 +4391,34 @@ impl Host {
         let unconfirmed = matches!(reply, TurnReply::RefusalUnconfirmed | TurnReply::Deferred);
         let closed = lock(&self.inner.convs).get_mut(ck).map(|conv| {
             let written = conv.turn.written_through;
-            let said = if heard { conv.turn.absorbed.len() } else { 0 };
             let unseen = conv.close();
             let own = Some(conv.turn.key.clone());
             let read = conv.turn.absorbed.iter().filter(|job| job.burst != own);
             let read: Vec<_> = read.map(|job| job.key.clone()).collect();
-            // A handed message it never said goes out next, as written. Nothing answers what a
-            // turn took in if nobody approves, so each runs next, as a message sent while the
-            // card waits does. The burst it opened with is part of what it asks about.
+            // A handed message is settled next, on what the turn wrote after reading it. Nothing
+            // answers what a turn took in if nobody approves, so each runs next, as a message
+            // sent while the card waits does. The burst it opened with is part of what it asks
+            // about.
+            let absorbed = conv.turn.absorbed.iter().enumerate();
+            let wrote = absorbed.filter(|(at, job)| job.is_handed() && (answers || *at < written));
+            let mut joined: Vec<_> = wrote.map(|(_, job)| job.key.clone()).collect();
             let burst = Some(conv.turn.key.clone());
-            conv.give_back(|at, job| match job.is_handed() {
+            conv.give_back(|at, job| match unconfirmed {
+                _ if job.is_handed() => false,
                 // A replay can have gathered the winner's messages before this
                 // attempt saved any steps. Its original group still belongs to it.
-                _ if unconfirmed => {
+                true => {
                     at < written
                         || (stop == Some(ApprovalStop::Superseded)
                             && (job.saved || job.burst == burst))
                 }
-                true => answers || at < said,
                 false => !asks || job.burst == burst,
             });
-            let joined = conv.turn.absorbed.iter().map(|job| job.key.clone());
-            (unseen, read, joined.collect::<Vec<_>>())
+            let handed = joined.len();
+            joined.extend(conv.turn.absorbed.iter().map(|job| job.key.clone()));
+            (unseen, read, joined, handed)
         });
-        if let Some((unseen, read, joined)) = closed {
+        if let Some((unseen, read, joined, handed)) = closed {
             // The guarded transaction owns the joins. A late callback must not
             // remove a replacement attempt's joins or answer its saved inputs.
             if stop.is_some() {
@@ -4366,8 +4426,10 @@ impl Host {
                 return;
             }
             let failed = unconfirmed || matches!(reply, TurnReply::Failed { .. });
-            // `turn_saved` joined them while the turn ran.
-            for key in read.iter().filter(|key| failed || !joined.contains(key)) {
+            // `turn_saved` joined them while the turn ran. What a failed turn wrote after reading
+            // a handed message went out all the same.
+            let keeps = if failed { &joined[..handed] } else { &joined };
+            for key in read.iter().filter(|key| !keeps.contains(key)) {
                 let _ = self.inner.store.leave_turn(&unseen.turn_key, key);
             }
             for key in joined.into_iter().filter(|_| !failed) {
@@ -4585,11 +4647,6 @@ impl Host {
     ) -> bool {
         ctx.sent += 1;
         if ctx.sent == 1 && self.answered_elsewhere(ctx.job) {
-            // The other copy was never handed what this one was.
-            let ck = conv_key(&ctx.job.params.transport, &ctx.job.params.conversation_id);
-            if let Some(conv) = lock(&self.inner.convs).get_mut(&ck) {
-                conv.give_back(|_, job| !job.is_handed());
-            }
             return true;
         }
         let key = answer_key(&ctx.job.key, ctx.sent);
@@ -5269,35 +5326,17 @@ impl Host {
         idempotency_key: &str,
     ) -> Option<(String, u64)> {
         let transport = self.unprompted_transport(sense_id);
-        self.sent_since(
-            &self.now().saturating_sub(REPEAT_WINDOW_MS).to_string(),
-            &transport,
-            &self.address_now(&transport, conversation_id),
-            in_reply_to,
-            text,
-            idempotency_key,
-        )
-    }
-
-    /// As [`Self::sent_already`], from the time the SQL expression `since` gives.
-    fn sent_since(
-        &self,
-        since: &str,
-        transport: &str,
-        conversation_id: &str,
-        in_reply_to: Option<&str>,
-        text: &str,
-        idempotency_key: &str,
-    ) -> Option<(String, u64)> {
+        let conversation_id = &self.address_now(&transport, conversation_id);
         let text = text.split(RAN_MARK).next().unwrap_or_default().trim();
         let answers = in_reply_to.unwrap_or_default();
-        if [transport, conversation_id, answers, text, idempotency_key]
+        if [&transport, conversation_id, answers, text, idempotency_key]
             .iter()
             .any(|v| v.contains('\0'))
         {
             return None;
         }
         let now = self.now();
+        let since = now.saturating_sub(REPEAT_WINDOW_MS);
         let mut conversations = vec![sql_text(conversation_id)];
         if transport == "a2a" {
             // The same chat, from before the peer changed its key.
@@ -5318,7 +5357,7 @@ impl Host {
              ORDER BY j.attempted_at_ms DESC LIMIT 1",
             action = sql_text(method::OUTBOUND),
             key = sql_text(idempotency_key),
-            transport = sql_text(transport),
+            transport = sql_text(&transport),
             conversations = conversations.join(", "),
             answers = sql_text(answers),
             text = sql_text(text),
@@ -6063,8 +6102,10 @@ impl Host {
             let _ = self.inner.store.complete_turn(&job.key);
             return false;
         }
-        // A message that joined a turn was answered by that turn's answer.
+        // A message that joined a turn was answered by that turn's answer. A handed one is
+        // settled on what the answer said.
         let joined = self.inner.store.joined_turn(&job.key).ok().flatten();
+        let joined = joined.filter(|_| !job.is_handed());
         let turn = joined.unwrap_or_else(|| job.key.clone());
         if self.answered(&job.key) || self.answered(&turn) {
             let completed = self.inner.store.complete_turn(&job.key).is_ok();

@@ -5,7 +5,7 @@
 //! promises and the relevant past episodes on its own user message while `system` stays
 //! byte-identical.
 
-use ouro_arc::{KIND_EPISODES, KIND_OBLIGATIONS, lifecycle_open};
+use ouro_arc::{KIND_EPISODES, KIND_OBLIGATIONS, ScheduledTask, lifecycle_open};
 use ouro_core::redact::SecretRedactor;
 use ouro_core::telemetry::{Level, TelemetryEvent};
 use ouro_core::{
@@ -22,6 +22,7 @@ use ouro_mind::prompt::{TURN_CONTEXT_OPEN, turn_context_of};
 use ouro_mind::testing::ScriptedModel;
 use ouro_sense_host::host::Host;
 use ouro_sense_host::identity::BoundSender;
+use ouro_sense_host::relay::{Handed, IN_DOUBT, Relayed};
 use ouro_sense_host::runner::{Beside, TurnReply, TurnRequest as SenseTurnRequest, TurnRunner};
 use ouro_sense_host::steer::SteerError;
 use ouro_sense_sdk::transport::{Connection, duplex};
@@ -325,6 +326,7 @@ impl SenseWorld {
             vec![],
         )
         .unwrap();
+        daemon.attach_sense_host(host.clone());
         let (_, token) = ensure_sense_token(&root, "imessage").unwrap();
         let outbox = Arc::new(Outbox::default());
         let plugin = connect(&host, &token, Arc::clone(&outbox));
@@ -1182,14 +1184,235 @@ fn a_busy_turn_is_told_what_its_failed_side_turn_already_did() {
 /// booked or said again.
 #[test]
 fn what_a_side_turn_finished_is_not_done_again() {
-    let (w, read) = after_a_side_turn_books(|| {
-        Ok(vec![
-            ModelEvent::TextDelta("Booked for two.".into()),
-            ModelEvent::Stop(StopReason::EndTurn),
-        ])
-    });
+    let (w, read) = after_a_side_turn_books(|| Ok(says("Booked for two.")));
     assert!(read.contains(r#"It told them "Booked for two.""#), "{read}");
     assert_eq!(w.tools.ran(), ["book", "lookup"]);
     let got: Vec<String> = w.outbox.sent().into_iter().map(|(_, text)| text).collect();
     assert_eq!(got, ["Looking now.", "Booked for two."]);
+}
+
+const TRAIN: &str = "Your train is at 9, from platform 2.";
+
+/// Sam's chat, busy with a lookup when another session gives it the train line to say. The turn
+/// reads the line, then takes `steps`. Returns what Sam got and what the agent is woken with.
+fn after_a_handed_train_line(steps: Vec<Vec<ModelEvent>>) -> (Vec<String>, Vec<ScheduledTask>) {
+    let model = ScriptedModel::new(Box::new(move |_, call| {
+        Ok(match call.checked_sub(1) {
+            None => vec![
+                ModelEvent::Block(ouro_core::ContentBlock::tool_use("t1", "lookup", json!({}))),
+                ModelEvent::Stop(StopReason::ToolUse),
+            ],
+            Some(step) => steps[step].clone(),
+        })
+    }));
+    let w = SenseWorld::with(Arc::new(model), Arc::new(SystemClock));
+    w.sam_writes("k1", "find a table for tonight");
+    w.gate.wait_reached(1);
+    let handed = Handed {
+        from: "cli",
+        text: TRAIN,
+        in_reply_to: None,
+        key: "train",
+    };
+    let relayed = w.host.relay("imessage", SAM_CHAT, &handed, Trust::Family);
+    assert_eq!(relayed, Ok(Relayed::Handed));
+    w.gate.release();
+    assert!(w.host.wait_idle(WAIT));
+    let asked = w.model.requests().pop().unwrap();
+    assert!(
+        serde_json::to_string(&asked).unwrap().contains(TRAIN),
+        "the turn read it"
+    );
+    let got = w.outbox.sent().into_iter().map(|(_, text)| text).collect();
+    let store = w.daemon.arc_store().unwrap();
+    (got, store.list_scheduled_tasks().unwrap())
+}
+
+fn says(text: &str) -> Vec<ModelEvent> {
+    vec![
+        ModelEvent::TextDelta(text.into()),
+        ModelEvent::Stop(StopReason::EndTurn),
+    ]
+}
+
+/// The turn that read another session's words answers without them: nobody would know.
+#[test]
+fn a_handed_line_an_ordinary_reply_leaves_out_wakes_the_agent() {
+    let (got, woken) = after_a_handed_train_line(vec![says("There's a table at 8.")]);
+    assert_eq!(got, ["There's a table at 8."]);
+    let [woken] = &woken[..] else {
+        panic!("one wake-up expected, got {woken:?}");
+    };
+    assert_eq!(woken.trust.as_deref(), Some("family"));
+    for part in [TRAIN, "There's a table at 8.", "`cli`", SAM_CHAT] {
+        assert!(woken.prompt.contains(part), "{part}: {woken:?}");
+    }
+}
+
+/// The same, for a turn that writes with `send_message` and then rests.
+#[test]
+fn a_handed_line_a_send_message_leaves_out_wakes_the_agent() {
+    let input = json!({
+        "sense": "imessage",
+        "conversation_id": SAM_CHAT,
+        "text": "There's a table at 8.",
+    });
+    let (got, woken) = after_a_handed_train_line(vec![
+        vec![
+            ModelEvent::Block(ouro_core::ContentBlock::tool_use(
+                "t2",
+                "send_message",
+                input,
+            )),
+            ModelEvent::Stop(StopReason::ToolUse),
+        ],
+        says("NO_REPLY"),
+    ]);
+    assert_eq!(got, ["There's a table at 8."]);
+    let [woken] = &woken[..] else {
+        panic!("one wake-up expected, got {woken:?}");
+    };
+    assert_eq!(woken.trust.as_deref(), Some("family"));
+    for part in [TRAIN, "There's a table at 8.", "`cli`", SAM_CHAT] {
+        assert!(woken.prompt.contains(part), "{part}: {woken:?}");
+    }
+}
+
+/// Said as written, however it is punctuated: nothing more goes out and nobody is woken.
+#[test]
+fn a_handed_line_the_reply_says_wakes_nobody() {
+    let reply = "There's a table at 8. **Your train is at 9, from platform 2!**";
+    let (got, woken) = after_a_handed_train_line(vec![says(reply)]);
+    assert_eq!(got, [reply]);
+    assert!(woken.is_empty(), "{woken:?}");
+}
+
+/// The turn reads the line and loses its model. If it wrote something else first, the line waits
+/// for the retry. If not, it has gone out as written, and the retry, whose saved steps still ask
+/// for it, is told to leave it out.
+#[test]
+fn a_retried_turn_knows_whether_a_line_is_still_its_to_say() {
+    let table = "There's a table at 8.";
+    let send = json!({"sense": "imessage", "conversation_id": SAM_CHAT, "text": table});
+    for (tool, input, wakes) in [("send_message", send, 1), ("book", json!({}), 0)] {
+        let model = ScriptedModel::new(Box::new(move |request, call| {
+            let retried = asked(request).contains("You were cut off");
+            let (id, name, input) = match call {
+                // A turn that wrote with `send_message` ends with `rest`.
+                _ if retried && tool == "send_message" => {
+                    ("t3", "rest", json!({"reason": "already answered"}))
+                }
+                _ if retried => return Ok(says("Anything else?")),
+                0 => ("t1", "lookup", json!({})),
+                1 => ("t2", tool, input.clone()),
+                _ => return Err(ModelError::Unreachable("no network".into())),
+            };
+            Ok(vec![
+                ModelEvent::Block(ouro_core::ContentBlock::tool_use(id, name, input)),
+                ModelEvent::Stop(StopReason::ToolUse),
+            ])
+        }));
+        let clock = Arc::new(ManualClock::new(NOW));
+        let w = SenseWorld::with(Arc::new(model), clock.clone());
+        w.sam_writes("k1", "find a table for tonight");
+        w.gate.wait_reached(1);
+        let handed = Handed {
+            from: "cli",
+            text: TRAIN,
+            in_reply_to: None,
+            key: "train",
+        };
+        let relayed = (w.host).relay("imessage", SAM_CHAT, &handed, Trust::Family);
+        assert_eq!(relayed, Ok(Relayed::Handed));
+        w.gate.release();
+        assert!(w.host.wait_idle(WAIT));
+        let store = w.daemon.arc_store().unwrap();
+        let woken = || store.list_scheduled_tasks().unwrap().len();
+        assert_eq!(woken(), 0, "{tool}");
+        let began = Instant::now();
+        while w.outbox.sent().len() + woken() < 2 {
+            assert!(began.elapsed() < WAIT, "{tool}: no retry");
+            clock.advance(60_000);
+            w.host.poll_outage_replays();
+            assert!(w.host.wait_idle(WAIT));
+        }
+        let retry = w.model.requests().pop().unwrap();
+        let read = serde_json::to_string(&retry).unwrap();
+        assert!(read.contains(TRAIN), "{tool}: {read}");
+        let ask = asked(&retry);
+        assert_eq!(ask.contains("Leave it out"), wakes == 0, "{tool}: {ask}");
+        let got: Vec<String> = w.outbox.sent().into_iter().map(|(_, text)| text).collect();
+        let said = [vec![TRAIN, "Anything else?"], vec![table]];
+        assert_eq!(got, said[wakes], "{tool}");
+    }
+}
+
+/// What the newest message of `request` says.
+fn asked(request: &ouro_core::ModelRequest) -> String {
+    request
+        .messages
+        .last()
+        .map(Message::text)
+        .unwrap_or_default()
+}
+
+/// The turn that judges a left-out line is trusted as much as the session that wrote it, and only
+/// Family is shown what the person was told.
+#[test]
+fn a_left_out_line_comes_back_with_its_writers_trust() {
+    let table = "There's a table at 8.";
+    for (trust, shown) in [(Trust::Family, true), (Trust::Friend, false)] {
+        let chat = Conversation::new(&[]);
+        let handed = Handed {
+            from: "imessage:chat-iris",
+            text: TRAIN,
+            in_reply_to: None,
+            key: "train",
+        };
+        let told =
+            (chat.runner).left_out("imessage", SAM_CHAT, &handed, trust, &[table.into()], false);
+        assert_eq!(told, Ok(()));
+        // A restart between the wake-up and settling the line tells it again.
+        let again = (chat.runner).left_out("imessage", SAM_CHAT, &handed, trust, &[], false);
+        assert_eq!(again, Ok(()));
+        let woken = (chat.daemon.arc_store().unwrap()).list_scheduled_tasks();
+        let [woken] = &woken.unwrap()[..] else {
+            panic!("one wake-up expected");
+        };
+        assert_eq!(woken.trust.as_deref(), Some(trust.as_str()));
+        assert!(woken.id.starts_with("left-out-"), "{woken:?}");
+        assert!(woken.prompt.contains(TRAIN), "{woken:?}");
+        assert_eq!(woken.prompt.contains(table), shown, "{woken:?}");
+        // In a message that was lost, it may have arrived all the same.
+        for (sense, rule) in [
+            ("imessage", "Do not resend an unconfirmed iMessage"),
+            ("teams", "Read that chat before you send anything"),
+        ] {
+            let key = format!("lost on {sense}");
+            let lost = Handed {
+                key: &key,
+                ..handed
+            };
+            let told = (chat.runner).left_out(sense, SAM_CHAT, &lost, trust, &[], true);
+            assert_eq!(told, Ok(()));
+            let woken = chat.daemon.arc_store().unwrap().list_scheduled_tasks();
+            let mut woken = woken.unwrap().into_iter();
+            let woken = woken.find(|task| task.prompt.contains(rule)).expect(sense);
+            assert!(woken.prompt.contains("may not have arrived"), "{woken:?}");
+            assert!(woken.id.starts_with(IN_DOUBT), "{woken:?}");
+        }
+        // Left out by the next turn, it is in doubt all the same.
+        let from = format!("scheduled:{IN_DOUBT}1");
+        let again = Handed {
+            from: &from,
+            key: "again",
+            ..handed
+        };
+        let told = (chat.runner).left_out("imessage", SAM_CHAT, &again, trust, &[], false);
+        assert_eq!(told, Ok(()));
+        let woken = chat.daemon.arc_store().unwrap().list_scheduled_tasks();
+        let woken = woken.unwrap().into_iter();
+        let in_doubt = woken.filter(|task| task.id.starts_with(IN_DOUBT));
+        assert_eq!(in_doubt.count(), 3);
+    }
 }
