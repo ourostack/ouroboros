@@ -2016,14 +2016,20 @@ impl Host {
     fn handle_inbound(&self, link: &Arc<SenseLink>, params: Value) -> Result<InboundAck, RpcError> {
         let p: InboundParams = serde_json::from_value(params)
             .map_err(|e| RpcError::new(code::INVALID_PARAMS, e.to_string()))?;
+        self.take_in(&link.sense_id, p)
+    }
+
+    /// Takes in a message as `sense_id` would send it, from the sense itself or from another
+    /// machine that has it first. One with a key that came before is a duplicate.
+    pub fn take_in(&self, sense_id: &str, p: InboundParams) -> Result<InboundAck, RpcError> {
         let binding = self
             .inner
             .config
-            .binding(&link.sense_id)
+            .binding(sense_id)
             .ok_or_else(|| RpcError::new(code::FORBIDDEN, "sense is not configured"))?;
         // The transport must be one the host bound to this plugin; nothing else is honoured.
         // A sense that checks its senders is asked once the turn starts, so here it may know them.
-        let may_vouch = || self.offers(&link.sense_id, ActionName::PersonVouch);
+        let may_vouch = || self.offers(sense_id, ActionName::PersonVouch);
         let sender = identity::bind_inbound(binding, self.inner.friends.as_ref(), &p, may_vouch)
             .map_err(|e| RpcError::new(code::FORBIDDEN, e.to_string()))?;
         if self.inner.queued.load(Ordering::SeqCst) >= self.inner.config.max_queued_turns {
@@ -2032,7 +2038,7 @@ impl Host {
         let bound_approval =
             self.capture_approval_binding(&conv_key(&p.transport, &p.conversation_id));
         let seq = self
-            .admit(&link.sense_id, p, bound_approval)
+            .admit(sense_id, p, bound_approval)
             .map_err(|e| RpcError::new(code::INTERNAL_ERROR, e))?;
         Ok(InboundAck {
             accepted: sender.friend_trust > Trust::Stranger,
@@ -2828,10 +2834,14 @@ impl Host {
             .iter()
             .find_map(|key| p.transport_meta.get(*key).and_then(id_text));
         let threaded = p.transport_meta[APART_META] != true && reply_target(p).is_some();
+        // A text another machine brought isn't in this one's Messages, so what it answers is all
+        // its answer can go under.
+        let brought = p.transport_meta.get("brought_by").and(reply_target(p));
+        let under = message_id.clone().or(brought);
         (session_id == sent_to).then(|| ReplyTo {
             sense: sense.clone(),
             conversation_id: p.conversation_id.clone(),
-            in_reply_to: message_id.clone().filter(|_| threaded),
+            in_reply_to: under.filter(|_| threaded),
             message_id,
         })
     }

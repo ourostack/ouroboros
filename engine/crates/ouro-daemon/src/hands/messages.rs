@@ -9,7 +9,7 @@
 //! This file is the only door to that socket. Nothing else, no shell and no other tool, should
 //! connect to it: `imsg rpc` also serves `send` and `chats.delete`, which act as the person whose
 //! Mac this is, so a direct caller could send or delete their messages. This file only reads:
-//! `read_chat` for the agent, and [`watch_own_texts`] to time the texts its person sends the agent.
+//! `read_chat` for the agent, and [`watch_own_texts`] for the texts its person sends the agent.
 
 use crate::hands::tools::{CopiesSlot, others};
 use crate::heart::copies::For;
@@ -122,24 +122,67 @@ fn ask(_: &Path, _: Kvm, _: &str, _: Value) -> Result<Value, String> {
 const WATCH_LOOK: Duration = Duration::from_secs(1);
 
 /// Whether two ways to write an address are one phone number or email.
-#[cfg(unix)]
-fn same_address(a: &str, b: &str) -> bool {
+pub(crate) fn same_address(a: &str, b: &str) -> bool {
     match (phone(a), phone(b)) {
         (Some(a), Some(b)) => a == b,
         _ => a.eq_ignore_ascii_case(b),
     }
 }
 
-/// Tells `shown` the message id and sent time of each text this Mac's person sends to one of
-/// `addresses` in a chat of just the two, as it shows up in Messages here. Reads no other chat's
-/// messages and keeps no words. A text that came while nothing watched isn't told: when it showed
-/// up can't be known. Returns once `stop` says so, or with why the reader ended.
+/// A text this Mac's person sent the agent, from their Messages here.
+#[cfg_attr(not(unix), allow(dead_code))]
+pub(crate) struct OwnText {
+    /// Its message id, the same on every machine.
+    pub(crate) id: String,
+    pub(crate) sent_ms: u64,
+    /// The address it was sent from, and the agent's address it was sent to.
+    pub(crate) from: String,
+    pub(crate) to: String,
+    /// The message that began the thread it answers in.
+    pub(crate) thread: Option<String>,
+    /// Its words, when it holds nothing else, such as a photo.
+    pub(crate) words: Option<String>,
+}
+
+/// How Messages marks a link's preview, which holds nothing the words don't.
+#[cfg(unix)]
+const LINK_PREVIEW: &str = "com.apple.messages.URLBalloonProvider";
+
+#[cfg(unix)]
+impl OwnText {
+    fn read(message: &Value) -> Option<Self> {
+        let own = |key| text(message, key).map(String::from);
+        let kind = text(message, "balloon_bundle_id").unwrap_or_default();
+        let files = message["attachments"].as_array().map(Vec::len);
+        // U+FFFC stands for a file among the words. A photo's caption can come without it.
+        let only_words = |words: &String| {
+            kind == LINK_PREVIEW
+                || kind.is_empty() && files == Some(0) && !words.contains('\u{fffc}')
+        };
+        Some(Self {
+            id: own("guid")?,
+            sent_ms: parse_iso8601_utc_ms(text(message, "created_at")?).ok()?,
+            from: own("destination_caller_id").unwrap_or_default(),
+            to: message["participants"][0]
+                .as_str()
+                .unwrap_or_default()
+                .into(),
+            thread: own("thread_originator_guid"),
+            words: own("text").filter(only_words),
+        })
+    }
+}
+
+/// Tells `shown` each text this Mac's person sends to one of `addresses` in a chat of just the
+/// two, as it shows up in Messages here. Reads no other chat's messages. A text that came while
+/// nothing watched isn't told: when it showed up can't be known. Returns once `stop` says so, or
+/// with why the reader ended.
 #[cfg(unix)]
 pub(crate) fn watch_own_texts(
     home: &Path,
     addresses: &[String],
     stop: &dyn Fn() -> bool,
-    shown: &mut dyn FnMut(String, u64),
+    shown: &mut dyn FnMut(OwnText),
 ) -> Result<(), String> {
     use std::io::{BufRead, BufReader, ErrorKind, Write};
     let chats = Chats::read(home, || None)?;
@@ -158,7 +201,7 @@ pub(crate) fn watch_own_texts(
     stream.set_read_timeout(Some(WATCH_LOOK)).map_err(io)?;
     for (n, id) in ids.iter().enumerate() {
         let request = json!({"jsonrpc": "2.0", "id": n + 1, "method": "watch.subscribe",
-            "params": {"chat_id": id}});
+            "params": {"chat_id": id, "attachments": true}});
         writeln!(stream, "{request}").map_err(io)?;
     }
     let mut lines = BufReader::new(stream);
@@ -191,9 +234,8 @@ pub(crate) fn watch_own_texts(
         {
             continue;
         }
-        let sent = text(text_sent, "created_at").and_then(|at| parse_iso8601_utc_ms(at).ok());
-        if let (Some(id), Some(sent_ms)) = (text(text_sent, "guid"), sent) {
-            shown(id.into(), sent_ms);
+        if let Some(own) = OwnText::read(text_sent) {
+            shown(own);
         }
     }
     Ok(())
@@ -204,7 +246,7 @@ pub(crate) fn watch_own_texts(
     _: &Path,
     _: &[String],
     _: &dyn Fn() -> bool,
-    _: &mut dyn FnMut(String, u64),
+    _: &mut dyn FnMut(OwnText),
 ) -> Result<(), String> {
     Err("Messages chats can only be read on a Mac.".into())
 }

@@ -1505,6 +1505,18 @@ fn a_turn_is_addressed_to_the_thread_it_was_written_in() {
         assert!(rig.host.wait_idle(T));
     }
     assert_eq!(rec.texts(), turns.map(|(_, to)| to));
+
+    // One another machine brought isn't here to answer, so the answer goes under what it answers.
+    for (key, thread) in [("m9", Some("a1")), ("m10", None)] {
+        let mut message = dm(key, "hm");
+        message.transport_meta = json!({"message_guid": key, "brought_by": "studio"});
+        if let Some(root) = thread {
+            message.transport_meta["reply_to"] = json!({"message_id": root});
+        }
+        client.send_inbound(&message).unwrap();
+        assert!(rig.host.wait_idle(T));
+    }
+    assert_eq!(rec.texts()[5..], ["a1", "main chat"]);
     client.shutdown();
 }
 

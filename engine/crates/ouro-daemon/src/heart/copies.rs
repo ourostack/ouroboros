@@ -146,6 +146,9 @@ struct Note {
     /// Its build reads and steers a session for another machine.
     #[serde(default)]
     takes_session_calls: bool,
+    /// Its build takes a text to the agent that another machine has first ([`texts`]).
+    #[serde(default)]
+    takes_texts: bool,
     /// The tools that read what only some machines have ([`Here::answers`]). Missing from a build
     /// that can't be asked.
     #[serde(default)]
@@ -978,6 +981,7 @@ impl Copies {
             takes_files: self.calls.made_here(),
             takes_phone_calls: self.calls.made_here() && here.phones,
             takes_session_calls: self.calls.made_here(),
+            takes_texts: self.calls.made_here(),
             answers: self.calls.made_here().then_some(here.answers),
             watches: self.calls.made_here().then_some(watches),
             watching,
